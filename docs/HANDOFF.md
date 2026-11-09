@@ -16,7 +16,7 @@ PureOffice 原本是一个 GPUI 分页写作器，现在正改造成 Office 365�
 
 ## 当前状态
 
-- 分支 `restructure/office-suite`，从 `main` 的 0c9aa3a 切出。全部工作在一个提交里，没有合并到 `main`。
+- 全部工作已合并到 `main`。
 - `scripts/check.sh` 通过，即 `cargo test --release` 加 clippy 零警告。
 - 只在 macOS 上构建和测试过；Windows 没有编译过，也没有 CI。
 
@@ -34,25 +34,18 @@ PureOffice 原本是一个 GPUI 分页写作器，现在正改造成 Office 365�
   - Ribbon 新增「形状格式」选项卡：排列、对齐、旋转、填充、轮廓。
 - **PDF 导出**：`pureoffice_core::pdf::Item::Poly` 在 Quartz（`pdf.rs`）和 krilla（`pdf_portable.rs`）两条路径都已实现。
 
-### 做到一半的事：演讲者备注
+### 演讲者备注（已完成）
 
-只读了代码，还没有改动。计划如下：
-
-1. `crates/slides/src/lib.rs`：`Slide` 加 `notes: String` 和 `notes_dirty: bool`。`read_slide` 沿 notesSlide 关系找到备注页，读出其中 `ph type="body"` 的文字。
-2. `save`：已有备注页时只替换 body 占位符的 txBody。没有备注页时新建 `ppt/notesSlides/notesSlideN.xml`，包含 sldImg 和 body 两个占位符，并建立到 notesMaster 和 slide 的关系，同时在 slide 的 rels 里加 notesSlide。如果包里没有 notesMaster，先建一个最小的（cSld 加 clrMap，theme 可以复用或复制一份），并在 presentation.xml 的 `sldMasterIdLst` 后面插入 `notesMasterIdLst`。content type 是 `…presentationml.notesSlide+xml` 和 `…notesMaster+xml`。
-3. `duplicate_slide` 目前会丢掉备注关系。改成复制备注文字，并把 `notes_dirty` 设为 true。
-4. 界面：画布下方加一个多行 `TextField` 作为备注栏，修改时写回模型并调用 `checkpoint`。
-5. 测试：新建演示，写入备注后保存，再打开读回；打开有备注的文件，只改备注，其余部分要逐字节不变。.ppt 的备注暂不处理。
+`Slide.notes` / `notes_dirty`：读取沿 notesSlide 关系取 body 占位符文字；保存时已有备注页就只替换 body 的 txBody，没有就新建备注页，必要时新建备注母版（带自己的 theme 副本，并写入 `notesMasterIdLst`）。复制幻灯片会把备注复制成独立的备注页，删除幻灯片会一并删掉它的备注页。界面在画布下方有备注栏，往返测试见 `crates/slides/src/tests.rs::speaker_notes_round_trip`。.ppt 的备注还没处理。
 
 ## 下一步建议（按价值排序）
 
-1. 完成演讲者备注（见上一节）。
-2. PDF 阅读器的文字搜索和选择。hayro 只负责渲染，需要先确认它或 hayro-syntax 能否取得文字和位置；不行就另选文本抽取方案（注意许可证）。
-3. 表格：自动筛选下拉、填充柄、选择性粘贴、条件格式。条件格式在 IronCalc 里没有模型，需要自己读写 xlsx 的 `conditionalFormatting` 并在渲染时求值。
-4. 文字：修订、脚注、分节、图片环绕。这部分在 `crates/core` 的编辑内核里，必须遵守 CLAUDE.md 的「改文档结构只经过 `editor::Core`」并补 fuzz 操作。
-5. 清理停用的笔记库代码（`src/app.rs` 等，目前用 `#[allow(dead_code)]` 压着）。
-6. Fluent 深色 token：目前 `settings::sync_dark` 被强制为浅色。
-7. 在 Windows 上构建，并加 CI。
+1. PDF 阅读器的文字搜索和选择。hayro 只负责渲染，需要先确认它或 hayro-syntax 能否取得文字和位置；不行就另选文本抽取方案（注意许可证）。
+2. 表格：自动筛选下拉、填充柄、选择性粘贴、条件格式。条件格式在 IronCalc 里没有模型，需要自己读写 xlsx 的 `conditionalFormatting` 并在渲染时求值。
+3. 文字：修订、脚注、分节、图片环绕。这部分在 `crates/core` 的编辑内核里，必须遵守 CLAUDE.md 的「改文档结构只经过 `editor::Core`」并补 fuzz 操作。
+4. 清理停用的笔记库代码（`src/app.rs` 等，目前用 `#[allow(dead_code)]` 压着）。
+5. Fluent 深色 token：目前 `settings::sync_dark` 被强制为浅色。
+6. 在 Windows 上构建，并加 CI。
 
 ## 怎么验证
 

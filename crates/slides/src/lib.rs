@@ -141,6 +141,10 @@ pub struct Slide {
     pub bg: Option<Rgb>,
     pub dirty: bool,
     src: String,
+    /// 备注: the notes page's body text, paragraphs joined by '\n'.
+    pub notes: String,
+    /// The notes changed (written on save, creating the page if needed).
+    pub notes_dirty: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -286,7 +290,8 @@ impl Presentation {
         let ctx = Ctx { theme: &self.theme, layout: layout.as_ref().and_then(|l| self.phs.get(l)), master: master.as_ref().and_then(|m| self.phs.get(m)), styles: master.as_ref().and_then(|m| self.styles.get(m)), rels: self.pkg.rels(part) };
         let bg = root.path(&["cSld", "bg", "bgPr"]).and_then(|b| fill(b, &self.theme));
         let shapes = root.path(&["cSld", "spTree"]).map(|t| t.kids.iter().filter_map(|k| read_shape(k, &src, &ctx)).collect()).unwrap_or_default();
-        Ok(Slide { part: part.into(), layout, shapes, bg, dirty: false, src })
+        let notes = self.pkg.rels(part).into_iter().find(|r| r.short_kind() == "notesSlide").and_then(|r| self.pkg.text(&r.target)).and_then(|x| parse(&x).and_then(|n| notes_body(&n).map(|b| b.els("p").map(|p| p.find_all_text()).collect::<Vec<_>>().join("\n")))).unwrap_or_default();
+        Ok(Slide { part: part.into(), layout, shapes, bg, dirty: false, src, notes, notes_dirty: false })
     }
 
     /// Effective background of slide `ix` (slide, then layout and master, else white).
@@ -390,6 +395,7 @@ impl Presentation {
         self.pkg.set_rels(&part, &rels.into_iter().filter(|r| r.short_kind() != "notesSlide").collect::<Vec<_>>());
         let mut copy = s;
         copy.part = part;
+        copy.notes_dirty = !copy.notes.is_empty();
         self.slides.insert(ix + 1, copy);
         self.order_dirty = true;
         ix + 1
@@ -418,6 +424,12 @@ impl Presentation {
     }
 
     pub fn save(&mut self) -> Vec<u8> {
+        for i in 0..self.slides.len() {
+            if self.slides[i].notes_dirty {
+                self.write_notes(i);
+                self.slides[i].notes_dirty = false;
+            }
+        }
         for s in &mut self.slides {
             if !s.dirty {
                 continue;
@@ -437,11 +449,84 @@ impl Presentation {
         self.pkg.write()
     }
 
+    /// Write slide `ix`'s notes: replace the body text of its notes page,
+    /// or create the page (and a notes master when the deck has none).
+    fn write_notes(&mut self, ix: usize) {
+        let part = self.slides[ix].part.clone();
+        let paras: String = self.slides[ix].notes.split('\n').map(|l| if l.is_empty() { r#"<a:p><a:endParaRPr lang="zh-CN"/></a:p>"#.to_string() } else { format!(r#"<a:p><a:r><a:rPr lang="zh-CN"/><a:t>{}</a:t></a:r></a:p>"#, esc(l)) }).collect();
+        let body = format!(r#"<p:txBody><a:bodyPr/><a:lstStyle/>{paras}</p:txBody>"#);
+        let mut rels = self.pkg.rels(&part);
+        if let Some(np) = rels.iter().find(|r| r.short_kind() == "notesSlide").map(|r| r.target.clone())
+            && let Some(x) = self.pkg.text(&np)
+            && let Some(root) = parse(&x)
+            && let Some(sp) = notes_body_sp(&root)
+        {
+            let new = match sp.el("txBody") {
+                Some(tb) => format!("{}{body}{}", &x[..tb.span.0], &x[tb.span.1..]),
+                None => {
+                    let close = x[..sp.span.1].rfind("</").unwrap_or(sp.span.1);
+                    format!("{}{body}{}", &x[..close], &x[close..])
+                }
+            };
+            self.pkg.put(&np, new, None);
+            return;
+        }
+        if self.slides[ix].notes.is_empty() {
+            return;
+        }
+        let master = self.notes_master();
+        let np = self.pkg.free_name("ppt/notesSlides", "notesSlide", "xml");
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{}<p:notes {NS}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image Placeholder 1"/><p:cNvSpPr><a:spLocks noGrp="1" noRot="1" noChangeAspect="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes Placeholder 2"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/>{body}</p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"#,
+            "\n"
+        );
+        self.pkg.put(&np, xml, Some("application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"));
+        self.pkg.set_rels(&np, &[Rel { id: "rId1".into(), kind: format!("{REL}/notesMaster"), target: master, external: false }, Rel { id: "rId2".into(), kind: format!("{REL}/slide"), target: part.clone(), external: false }]);
+        let id = next_rel_id(&rels);
+        rels.push(Rel { id, kind: format!("{REL}/notesSlide"), target: np, external: false });
+        self.pkg.set_rels(&part, &rels);
+    }
+
+    /// The deck's notes master, created (with its own theme copy) if missing.
+    fn notes_master(&mut self) -> String {
+        let mut rels = self.pkg.rels(&self.main);
+        if let Some(r) = rels.iter().find(|r| r.short_kind() == "notesMaster") {
+            return r.target.clone();
+        }
+        let part = self.pkg.free_name("ppt/notesMasters", "notesMaster", "xml");
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{}<p:notesMaster {NS}><p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image Placeholder 1"/><p:cNvSpPr><a:spLocks noGrp="1" noRot="1" noChangeAspect="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldImg" idx="2"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="685800" y="1143000"/><a:ext cx="5486400" cy="3086100"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln w="12700"><a:solidFill><a:prstClr val="black"/></a:solidFill></a:ln></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes Placeholder 2"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="body" sz="quarter" idx="3"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="685800" y="4400550"/><a:ext cx="5486400" cy="3600450"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="zh-CN"/><a:t>单击此处编辑母版文本样式</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/><p:notesStyle><a:lvl1pPr marL="0" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1200" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl1pPr></p:notesStyle></p:notesMaster>"#,
+            "\n"
+        );
+        self.pkg.put(&part, xml, Some("application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml"));
+        // The notes master gets its own theme part (PowerPoint expects one per master).
+        let theme_src = rels.iter().find(|r| r.short_kind() == "theme").and_then(|r| self.pkg.get(&r.target).map(|b| b.to_vec()));
+        if let Some(t) = theme_src {
+            let tp = self.pkg.free_name("ppt/theme", "theme", "xml");
+            self.pkg.put(&tp, t, Some("application/vnd.openxmlformats-officedocument.theme+xml"));
+            self.pkg.set_rels(&part, &[Rel { id: "rId1".into(), kind: format!("{REL}/theme"), target: tp, external: false }]);
+        }
+        let id = next_rel_id(&rels);
+        rels.push(Rel { id: id.clone(), kind: format!("{REL}/notesMaster"), target: part.clone(), external: false });
+        self.pkg.set_rels(&self.main, &rels);
+        if let Some(x) = self.pkg.text(&self.main) {
+            let list = format!(r#"<p:notesMasterIdLst><p:notesMasterId r:id="{id}"/></p:notesMasterIdLst>"#);
+            let at = x.find("</p:sldMasterIdLst>").map(|i| i + "</p:sldMasterIdLst>".len()).unwrap_or_else(|| x.find("<p:sldIdLst").or_else(|| x.find("<p:sldSz")).unwrap_or(x.len()));
+            self.pkg.put(&self.main, format!("{}{list}{}", &x[..at], &x[at..]), None);
+        }
+        part
+    }
+
     /// presentation.xml's slide list and rels after adds, moves, deletes.
     fn write_order(&mut self) {
         for part in std::mem::take(&mut self.removed) {
             if self.slides.iter().any(|s| s.part == part) {
                 continue;
+            }
+            // Its notes page points back at it: drop that too.
+            for n in self.pkg.rels(&part).into_iter().filter(|r| r.short_kind() == "notesSlide") {
+                self.pkg.remove(&n.target);
+                self.pkg.remove(&pureoffice_opc::rels_name(&n.target));
             }
             self.pkg.remove(&part);
             self.pkg.remove(&pureoffice_opc::rels_name(&part));
@@ -495,6 +580,15 @@ impl Ctx<'_> {
         }
         out
     }
+}
+
+/// A notes page's body placeholder (the speaker notes).
+fn notes_body_sp(root: &El) -> Option<&El> {
+    root.path(&["cSld", "spTree"])?.els("sp").find(|sp| sp.path(&["nvSpPr", "nvPr", "ph"]).is_some_and(|p| p.attr("type") == Some("body")))
+}
+
+fn notes_body(root: &El) -> Option<&El> {
+    notes_body_sp(root)?.el("txBody")
 }
 
 fn xfrm(x: &El) -> Option<(i64, i64, i64, i64)> {

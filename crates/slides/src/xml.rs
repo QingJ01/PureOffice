@@ -36,6 +36,18 @@ impl El {
     pub fn path(&self, p: &[&str]) -> Option<&El> {
         p.iter().try_fold(self, |e, n| e.el(n))
     }
+    /// The text of every `t` descendant, in order (a paragraph's plain text).
+    pub fn find_all_text(&self) -> String {
+        let mut out = String::new();
+        for k in &self.kids {
+            if k.local() == "t" {
+                out.push_str(&k.text);
+            } else {
+                out.push_str(&k.find_all_text());
+            }
+        }
+        out
+    }
     /// Depth-first search for the first descendant with this local name.
     pub fn find(&self, local: &str) -> Option<&El> {
         self.kids.iter().find_map(|k| if k.local() == local { Some(k) } else { k.find(local) })

@@ -19,6 +19,8 @@ use std::sync::Arc;
 const RAIL_W: f32 = 200.;
 const THUMB_W: f32 = 160.;
 const HANDLE: f32 = 8.;
+/// 备注栏 height.
+const NOTES_H: f32 = 96.;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
@@ -49,6 +51,9 @@ pub struct SlidesView {
     pub last_fill: u32,
     pub last_line: u32,
     pub last_font_color: u32,
+    /// 备注栏 under the canvas, and the slide its text belongs to.
+    notes: Entity<TextField>,
+    notes_for: Option<usize>,
     _subs: Vec<Subscription>,
 }
 
@@ -65,7 +70,26 @@ impl SlidesView {
                 v.end_edit(window, cx);
             }
         })];
-        SlidesView { pres, current: 0, selected: None, path, title, dirty: false, focus: cx.focus_handle(), field, editing: false, drag: None, scale: 0.0001, images: HashMap::new(), undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, _subs: subs }
+        let notes = cx.new(|cx| {
+            let mut f = TextField::new(crate::settings::tr("单击此处添加备注", "Click to add notes"), cx);
+            f.multiline = true;
+            f.wrap = true;
+            f.size = 13.;
+            f
+        });
+        let mut subs = subs;
+        subs.push(cx.subscribe_in(&notes, window, |v: &mut Self, f, ev: &TextFieldEvent, _, cx| {
+            if matches!(ev, TextFieldEvent::Changed)
+                && let Some(i) = v.notes_for
+                && let Some(s) = v.pres.slides.get_mut(i)
+            {
+                s.notes = f.read(cx).text.clone();
+                s.notes_dirty = true;
+                v.dirty = true;
+                cx.emit(DocViewEvent::Changed);
+            }
+        }));
+        SlidesView { pres, current: 0, selected: None, path, title, dirty: false, focus: cx.focus_handle(), field, editing: false, drag: None, scale: 0.0001, images: HashMap::new(), undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs }
     }
 
     /// Record the slides before a change (撤销).
@@ -103,7 +127,9 @@ impl SlidesView {
     fn after_history(&mut self, cx: &mut Context<Self>) {
         for s in &mut self.pres.slides {
             s.dirty = true;
+            s.notes_dirty = true;
         }
+        self.notes_for = None;
         self.current = self.current.min(self.pres.slides.len() - 1);
         self.selected = None;
         self.dirty = true;
@@ -493,7 +519,7 @@ impl SlidesView {
             cx.stop_propagation();
             return;
         }
-        if self.editing {
+        if self.editing || self.notes.focus_handle(cx).is_focused(window) {
             return;
         }
         let nudge = 12700 * if k.modifiers.shift { 10 } else { 1 };
@@ -680,11 +706,16 @@ impl Render for SlidesView {
         }
         // Canvas scale: fit the slide in the pane with a margin.
         let pane_w = f32::from(vp.width) - RAIL_W - 64.;
-        let pane_h = f32::from(vp.height) - crate::ribbon::TOTAL_H - 40. - 26. - 64.;
+        let pane_h = f32::from(vp.height) - crate::ribbon::TOTAL_H - 40. - 26. - 64. - NOTES_H;
         self.scale = (pane_w / sw).min(pane_h / sh).max(0.00001);
         let scale = self.scale;
         let n = self.pres.slides.len();
         self.current = self.current.min(n - 1);
+        if self.notes_for != Some(self.current) {
+            let t = self.pres.slides[self.current].notes.clone();
+            self.notes.update(cx, |f, cx| f.set_text(&t, cx));
+            self.notes_for = Some(self.current);
+        }
         let accent = fluent::accent(Family::Slides);
         let thumbs: Vec<AnyElement> = (0..n)
             .map(|i| {
@@ -801,7 +832,29 @@ impl Render for SlidesView {
             .key_context("Slides")
             .on_key_down(cx.listener(Self::on_key))
             .child(rail)
-            .child(div().flex_1().h_full().bg(hex(0xE6E6E6)).flex().items_center().justify_center().child(canvas))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().bg(hex(0xE6E6E6)).flex().items_center().justify_center().child(canvas))
+                    .child(
+                        div()
+                            .id("slide-notes")
+                            .h(px(NOTES_H))
+                            .flex_none()
+                            .px(px(16.))
+                            .py(px(8.))
+                            .bg(fluent::surface())
+                            .border_t_1()
+                            .border_color(fluent::divider())
+                            .overflow_y_scroll()
+                            .cursor_text()
+                            .on_click(cx.listener(|v, _, window, cx| window.focus(&v.notes.focus_handle(cx))))
+                            .child(self.notes.clone()),
+                    ),
+            )
             .into_any_element()
     }
 }

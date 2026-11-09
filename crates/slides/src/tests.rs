@@ -131,3 +131,34 @@ fn restyled_shapes_presets_and_fonts_round_trip() {
     assert!(a.arrow && a.flip_v && a.geom == "line");
     assert!(s.iter().any(|x| x.geom == "chevron"));
 }
+
+#[test]
+fn speaker_notes_round_trip() {
+    let mut p = Presentation::new();
+    p.slides[0].notes = "开场白\n提到 <预算> & 进度".into();
+    p.slides[0].notes_dirty = true;
+    let at = p.add_slide(None, None);
+    let bytes = p.save();
+    let mut q = Presentation::open(&bytes).unwrap();
+    assert_eq!(q.slides[0].notes, "开场白\n提到 <预算> & 进度");
+    assert_eq!(q.slides[at].notes, "");
+    // A notes master and its own theme were added once.
+    assert!(q.pkg.text("ppt/presentation.xml").unwrap().contains("notesMasterIdLst"));
+    // Editing existing notes rewrites only that page's body; a duplicate
+    // carries its notes into a page of its own.
+    q.slides[0].notes = "改过的备注".into();
+    q.slides[0].notes_dirty = true;
+    let d = q.duplicate_slide(0);
+    let r = Presentation::open(&q.save()).unwrap();
+    assert_eq!(r.slides[0].notes, "改过的备注");
+    assert_eq!(r.slides[d].notes, "改过的备注");
+    let masters = r.pkg.parts.iter().filter(|(n, _)| n.starts_with("ppt/notesMasters/") && n.ends_with(".xml")).count();
+    assert_eq!(masters, 1);
+    let pages: Vec<_> = r.pkg.parts.iter().filter(|(n, _)| n.starts_with("ppt/notesSlides/") && n.ends_with(".xml")).collect();
+    assert_eq!(pages.len(), 2, "the duplicate has its own notes page");
+    // Deleting a slide removes its notes page as well.
+    let mut r = r;
+    r.delete_slide(0);
+    let t = Presentation::open(&r.save()).unwrap();
+    assert_eq!(t.pkg.parts.iter().filter(|(n, _)| n.starts_with("ppt/notesSlides/") && n.ends_with(".xml")).count(), 1);
+}
