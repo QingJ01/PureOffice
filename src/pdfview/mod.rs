@@ -8,7 +8,7 @@ use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use crate::ribbon::{Cmd, Ctl, Ribbon, group, tab};
 use gpui::{prelude::FluentBuilder, *};
 use pureoffice_opc::Family;
-use pureoffice_pdf::{Hit, Pdf};
+use pureoffice_pdf::{Char, Hit, Pdf};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -39,6 +39,13 @@ pub struct PdfView {
     query: String,
     hits: Vec<Hit>,
     hit: usize,
+    /// Text of the pages touched by selections, by page.
+    chars: HashMap<usize, Rc<Vec<Char>>>,
+    /// The selection: page and the first / last character (drawing order).
+    sel: Option<(usize, usize, usize)>,
+    dragging: bool,
+    /// The scroll body's top-left in window px, from the last paint.
+    origin: Rc<std::cell::Cell<Point<Pixels>>>,
     _subs: Vec<Subscription>,
 }
 
@@ -65,6 +72,36 @@ impl PdfView {
             window.focus(&f.focus_handle(cx));
         }
         cx.notify();
+    }
+
+    /// The page under a window point and the point in that page's points.
+    fn locate(&self, p: Point<Pixels>) -> Option<(usize, f32, f32)> {
+        let pdf = self.pdf.as_ref()?;
+        let o = self.origin.get();
+        let y = f32::from(p.y - o.y) - f32::from(self.scroll.offset().y);
+        let (mut top, mut best) = (GAP, None);
+        for (i, &(w, h)) in pdf.pages.iter().enumerate() {
+            let ph = h * self.zoom;
+            // The page the point is on, else the nearest one above it.
+            if y >= top - GAP / 2. {
+                let left = (self.pane_w - w * self.zoom) / 2.;
+                best = Some((i, (f32::from(p.x - o.x) - left) / self.zoom, (y - top) / self.zoom));
+            }
+            top += ph + GAP;
+        }
+        best
+    }
+
+    fn page_chars(&mut self, page: usize) -> Rc<Vec<Char>> {
+        let pdf = self.pdf.clone();
+        self.chars.entry(page).or_insert_with(|| Rc::new(pdf.map(|p| p.chars(page)).unwrap_or_default())).clone()
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (page, a, b) = self.sel?;
+        let chars = self.chars.get(&page)?;
+        let (a, b) = (a.min(b), a.max(b));
+        Some(pureoffice_pdf::text_of(chars.get(a..=b)?))
     }
 
     /// Search when the query changed, then move to the next / previous hit.
@@ -114,6 +151,7 @@ impl PdfView {
     pub fn set_zoom(&mut self, z: f32, cx: &mut Context<Self>) {
         let page = self.current();
         self.fit_width = false;
+        self.sel = None;
         self.zoom = z.clamp(0.1, 6.);
         self.go(page, cx);
     }
@@ -175,7 +213,7 @@ impl DocView for PdfView {
             }
             _ => (None, None, "PDF".into(), None),
         };
-        PdfView { pdf, path, title, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: true, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, _subs: vec![] }
+        PdfView { pdf, path, title, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: true, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, chars: HashMap::new(), sel: None, dragging: false, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), _subs: vec![] }
     }
 
     fn title(&self, _cx: &App) -> SharedString {
@@ -285,6 +323,13 @@ impl Render for PdfView {
             } else {
                 vec![]
             };
+            let sel_marks: Vec<AnyElement> = match self.sel.filter(|s| s.0 == i && near) {
+                Some((_, a, b)) => {
+                    let z = self.zoom;
+                    self.chars.get(&i).and_then(|c| c.get(a.min(b)..=a.max(b))).map(|run| pureoffice_pdf::line_rects(run).into_iter().map(|(x, y, w, hh)| div().absolute().left(px(x * z)).top(px(y * z)).w(px(w * z)).h(px(hh * z)).bg(hsla(0.58, 0.9, 0.5, 0.3)).into_any_element()).collect()).unwrap_or_default()
+                }
+                None => vec![],
+            };
             pages.push(
                 div()
                     .relative()
@@ -294,6 +339,7 @@ impl Render for PdfView {
                     .bg(gpui::white())
                     .shadow_md()
                     .children(image.map(|im| img(ImageSource::Render(im)).size_full()))
+                    .children(sel_marks)
                     .children(marks),
             );
             y += phh + GAP;
@@ -306,6 +352,36 @@ impl Render for PdfView {
             .track_scroll(&self.scroll)
             .bg(hex(0xE6E6E6))
             .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, window, cx| {
+                window.focus(&v.focus);
+                v.dragging = false;
+                v.sel = None;
+                if let Some((page, x, y)) = v.locate(ev.position) {
+                    let chars = v.page_chars(page);
+                    if let Some(i) = pureoffice_pdf::nearest(&chars, x, y) {
+                        v.sel = Some((page, i, i));
+                        v.dragging = true;
+                    }
+                }
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+                if !v.dragging || ev.pressed_button != Some(MouseButton::Left) {
+                    v.dragging = false;
+                    return;
+                }
+                if let Some((page, a, _)) = v.sel
+                    && let Some((p, x, y)) = v.locate(ev.position)
+                    && p == page
+                    && let Some(i) = v.chars.get(&page).and_then(|c| pureoffice_pdf::nearest(c, x, y))
+                {
+                    v.sel = Some((page, a, i));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
+            .child(canvas({ let o = self.origin.clone(); move |b, _, _| o.set(b.origin) }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             .child(div().w_full().py(px(GAP)).flex().flex_col().items_center().gap(px(GAP)).children(pages));
         let current = self.current();
         let rail = self.thumbs.then(|| {
@@ -365,6 +441,15 @@ impl Render for PdfView {
             .flex()
             .track_focus(&self.focus)
             .key_context("Pdf")
+            // ⌘C is the writer's `Copy` action in the Office context.
+            .on_action(cx.listener(|v, _: &crate::writer::Copy, window, cx| {
+                if v.focus.is_focused(window)
+                    && let Some(t) = v.selected_text()
+                {
+                    crate::clipboard::write_text(t, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| match ev.keystroke.key.as_str() {
                 "pagedown" | "right" => {
                     let c = v.current();

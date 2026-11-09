@@ -38,9 +38,16 @@ PureOffice 原本是一个 GPUI 分页写作器，现在正改造成 Office 365�
 
 `Slide.notes` / `notes_dirty`：读取沿 notesSlide 关系取 body 占位符文字；保存时已有备注页就只替换 body 的 txBody，没有就新建备注页，必要时新建备注母版（带自己的 theme 副本，并写入 `notesMasterIdLst`）。复制幻灯片会把备注复制成独立的备注页，删除幻灯片会一并删掉它的备注页。界面在画布下方有备注栏，往返测试见 `crates/slides/src/tests.rs::speaker_notes_round_trip`。.ppt 的备注还没处理。
 
+### 做到一半：PDF 文本选择与复制
+
+- 引擎（`crates/pdf`）：`nearest`、`line_rects`、`text_of`，有测试 `selects_a_span_of_text`，通过。
+- 界面（`src/pdfview/mod.rs`）：在页面上拖选、蓝色高亮已经能用（脚本驱动截图确认过）。
+- **没验证**：⌘C 复制。⌘C 在 Office 上下文里绑定的是 writer 的 `Copy` action，会先于 `on_key_down` 被消耗，所以最后一处改动是给 `PdfView` 加了 `.on_action(&crate::writer::Copy)`。这处改动没有编译，也没有跑过检查（`scripts/check.sh` 没跑）。接手后先 `cargo build --release --features devtools`，再用脚本验证：拖选、`key cmd-c`、`key cmd-f`、`key cmd-v`，查找框里应出现选中的文字。
+- 还没做：跨页选择（现在选区限制在按下鼠标的那一页）、全选、双击选词、右键菜单。
+
 ## 下一步建议（按价值排序）
 
-1. PDF 阅读器的文本选择与复制。文字和位置已经能取到（`crates/pdf`：`Pdf::chars` / `text` / `search`，实现是自定义 hayro `Device` 收集 `draw_glyph_run`），搜索栏和高亮在 `src/pdfview/mod.rs`；选择要在页面上做命中测试，把 `Char` 框映射成选区并写入剪贴板。
+1. 收尾 PDF 文本选择与复制（见上一节）。文字和位置已经能取到（`crates/pdf`：`Pdf::chars` / `text` / `search`，实现是自定义 hayro `Device` 收集 `draw_glyph_run`），搜索栏和高亮在 `src/pdfview/mod.rs`；选择要在页面上做命中测试，把 `Char` 框映射成选区并写入剪贴板。
 2. 表格：自动筛选下拉、填充柄、选择性粘贴、条件格式。条件格式在 IronCalc 里没有模型，需要自己读写 xlsx 的 `conditionalFormatting` 并在渲染时求值。
 3. 文字：修订、脚注、分节、图片环绕。这部分在 `crates/core` 的编辑内核里，必须遵守 CLAUDE.md 的「改文档结构只经过 `editor::Core`」并补 fuzz 操作。
 4. 清理停用的笔记库代码（`src/app.rs` 等，目前用 `#[allow(dead_code)]` 压着）。

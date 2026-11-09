@@ -175,17 +175,8 @@ impl Pdf {
             let mut i = 0;
             while i + q.len() <= hay.len() {
                 if hay[i..i + q.len()] == q[..] {
-                    let mut rects: Vec<(f32, f32, f32, f32)> = vec![];
-                    for &c in owner[i..i + q.len()].iter().flatten() {
-                        let ch = &chars[c];
-                        match rects.last_mut() {
-                            Some(r) if (r.1 - ch.y).abs() < ch.h * 0.5 && ch.x >= r.0 - 1. => {
-                                let right = (ch.x + ch.w).max(r.0 + r.2);
-                                r.2 = right - r.0;
-                            }
-                            _ => rects.push((ch.x, ch.y, ch.w, ch.h)),
-                        }
-                    }
+                    let used: Vec<Char> = owner[i..i + q.len()].iter().flatten().map(|&c| chars[c].clone()).collect();
+                    let rects = line_rects(&used);
                     if !rects.is_empty() {
                         hits.push(Hit { page, rects });
                     }
@@ -197,6 +188,37 @@ impl Pdf {
         }
         hits
     }
+}
+
+/// One box per line for a run of characters (a selection or a match).
+pub fn line_rects(chars: &[Char]) -> Vec<(f32, f32, f32, f32)> {
+    let mut rects: Vec<(f32, f32, f32, f32)> = vec![];
+    for ch in chars {
+        match rects.last_mut() {
+            Some(r) if (r.1 - ch.y).abs() < ch.h * 0.5 && ch.x >= r.0 - 1. => {
+                let right = (ch.x + ch.w).max(r.0 + r.2);
+                r.2 = right - r.0;
+            }
+            _ => rects.push((ch.x, ch.y, ch.w, ch.h)),
+        }
+    }
+    rects
+}
+
+/// The text of `chars` as one string, with a newline where the line changes.
+pub fn text_of(chars: &[Char]) -> String {
+    join(chars).0
+}
+
+/// The character nearest to the point (x, y) in page points.
+pub fn nearest(chars: &[Char], x: f32, y: f32) -> Option<usize> {
+    let dist = |c: &Char| {
+        let dx = (c.x - x).max(0.).max(x - (c.x + c.w));
+        let dy = (c.y - y).max(0.).max(y - (c.y + c.h));
+        // Weigh the vertical miss more: picking the right line matters most.
+        dx * dx + 4. * dy * dy
+    };
+    chars.iter().enumerate().min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).map(|(i, _)| i)
 }
 
 /// The text of `chars` with line breaks, and for every character of it the
@@ -270,6 +292,22 @@ mod tests {
         let r = hits[0].rects[0];
         assert!(r.0 >= 0. && r.0 < w && r.1 >= -5. && r.1 < h && r.2 > 1. && r.3 > 3., "{r:?} on {w}×{h}");
         assert!(pdf.search("zzqx\u{1F600}nope").is_empty());
+    }
+
+    #[test]
+    fn selects_a_span_of_text() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../docs/artifacts/m2-sample.pdf")).unwrap();
+        let pdf = Pdf::open(bytes).unwrap();
+        let chars = pdf.chars(0);
+        let hit = pdf.search("列表项").into_iter().next().unwrap();
+        let (x, y, w, h) = hit.rects[0];
+        // The nearest character to the match's first point is its first char.
+        let a = nearest(&chars, x + 1., y + h / 2.).unwrap();
+        let b = nearest(&chars, x + w - 1., y + h / 2.).unwrap();
+        assert_eq!(text_of(&chars[a..=b]), "列表项");
+        assert_eq!(line_rects(&chars[a..=b]).len(), 1);
+        // Far below all text still lands on the last line, not nowhere.
+        assert!(nearest(&chars, 10., 5000.).is_some());
     }
 
     #[test]
