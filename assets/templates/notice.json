@@ -1,0 +1,7 @@
+{
+  "name": "公文通知",
+  "desc": "红头标题、仿宋正文、落款",
+  "thumb": ["red-title", "red-line", "title", "lines", "lines"],
+  "font": "仿宋 三号",
+  "page_setup": { "paper": "a4", "portrait": true, "margins": { "top": 139.87, "bottom": 132.27, "left": 105.8, "right": 98.27 } }
+}

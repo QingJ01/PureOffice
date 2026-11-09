@@ -1,0 +1,2242 @@
+//! The writer: a Word-like view of the same `pureoffice_core` document tree.
+//!
+//! PureOffice's writing mode is a pipeline of its own — `layout` paginates,
+//! `render` paints page by page, `WriterView` handles input — and this module
+//! follows that split instead of drawing paper behind the note editor's list.
+//! M1: A4 pages, margins, header/footer/page number, multi-page flow, typing.
+//! M2/M3 add the Ribbon commands, styles, tables and the DOCX bridge.
+
+mod comment; // M2-comment (writer-dialogs): 批注 rail + 题注 wiring
+pub mod dialogs;
+mod docview;
+pub(crate) mod equations;
+pub(crate) mod images; // M4-equation (task-19): KaTeX geometry + paint
+pub mod layout;
+pub mod pdf;
+pub mod render;
+pub mod ribbon;
+
+use crate::editor::core::{Core, EditKind, Pos, Selection};
+use crate::editor::table_ops::{CellSel, CellSelKind};
+use crate::model::{BlockId, ColorName, Document};
+use crate::page::PageSetup;
+use crate::theme::{self, Theme};
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+actions!(
+    writer,
+    [
+        MoveLeft,
+        MoveRight,
+        MoveUp,
+        MoveDown,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        LineStart,
+        LineEnd,
+        SelectAll,
+        Backspace,
+        Delete,
+        Enter,
+        Undo,
+        Redo,
+        Copy,
+        Cut,
+        Paste,
+        Bold,
+        Italic,
+        Underline,
+        Strike,
+        AddComment,
+        GrowFont,
+        ShrinkFont,
+        TableInsertRowBelow,
+        TableInsertColRight,
+        TableDeleteRow,
+        TableDeleteCol,
+        TableMerge,
+        TableSplit,
+        DismissTableMenu,
+        Heading1,
+        Heading2,
+        Heading3,
+        BodyText,
+    ]
+);
+
+/// Key bindings for the writing mode; scoped to the `Writer` key context so
+/// the note editor's bindings are untouched. Called from `main`.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("left", MoveLeft, Some("Writer")),
+        KeyBinding::new("right", MoveRight, Some("Writer")),
+        KeyBinding::new("up", MoveUp, Some("Writer")),
+        KeyBinding::new("down", MoveDown, Some("Writer")),
+        KeyBinding::new("shift-left", SelectLeft, Some("Writer")),
+        KeyBinding::new("shift-right", SelectRight, Some("Writer")),
+        KeyBinding::new("shift-up", SelectUp, Some("Writer")),
+        KeyBinding::new("shift-down", SelectDown, Some("Writer")),
+        KeyBinding::new("home", LineStart, Some("Writer")),
+        KeyBinding::new("end", LineEnd, Some("Writer")),
+        KeyBinding::new("cmd-a", SelectAll, Some("Writer")),
+        KeyBinding::new("backspace", Backspace, Some("Writer")),
+        KeyBinding::new("delete", Delete, Some("Writer")),
+        KeyBinding::new("enter", Enter, Some("Writer")),
+        KeyBinding::new("shift-enter", Enter, Some("Writer")),
+        KeyBinding::new("cmd-z", Undo, Some("Writer")),
+        KeyBinding::new("cmd-shift-z", Redo, Some("Writer")),
+        KeyBinding::new("cmd-c", Copy, Some("Writer")),
+        KeyBinding::new("cmd-x", Cut, Some("Writer")),
+        KeyBinding::new("cmd-v", Paste, Some("Writer")),
+        KeyBinding::new("cmd-b", Bold, Some("Writer")),
+        KeyBinding::new("cmd-i", Italic, Some("Writer")),
+        KeyBinding::new("cmd-u", Underline, Some("Writer")),
+        KeyBinding::new("cmd-shift-x", Strike, Some("Writer")),
+        KeyBinding::new("alt-cmd-m", AddComment, Some("Writer")),
+        KeyBinding::new("cmd-shift-.", GrowFont, Some("Writer")),
+        KeyBinding::new("cmd-shift-,", ShrinkFont, Some("Writer")),
+        KeyBinding::new("cmd-alt-enter", TableInsertRowBelow, Some("Writer")),
+        KeyBinding::new("cmd-alt-right", TableInsertColRight, Some("Writer")),
+        KeyBinding::new("cmd-alt-backspace", TableDeleteRow, Some("Writer")),
+        KeyBinding::new("cmd-alt-d", TableDeleteCol, Some("Writer")),
+        KeyBinding::new("cmd-alt-j", TableMerge, Some("Writer")),
+        KeyBinding::new("cmd-alt-k", TableSplit, Some("Writer")),
+        KeyBinding::new("escape", DismissTableMenu, Some("Writer")),
+        KeyBinding::new("cmd-alt-1", Heading1, Some("Writer")),
+        KeyBinding::new("cmd-alt-2", Heading2, Some("Writer")),
+        KeyBinding::new("cmd-alt-3", Heading3, Some("Writer")),
+        KeyBinding::new("ctrl-cmd-0", BodyText, Some("Writer")),
+    ]);
+    // The shell's root context: its menus dispatch the same commands.
+    cx.bind_keys([
+        KeyBinding::new("cmd-b", Bold, Some("Office")),
+        KeyBinding::new("cmd-i", Italic, Some("Office")),
+        KeyBinding::new("cmd-u", Underline, Some("Office")),
+        KeyBinding::new("cmd-shift-x", Strike, Some("Office")),
+        KeyBinding::new("cmd-a", SelectAll, Some("Office")),
+        KeyBinding::new("cmd-z", Undo, Some("Office")),
+        KeyBinding::new("cmd-shift-z", Redo, Some("Office")),
+        KeyBinding::new("cmd-c", Copy, Some("Office")),
+        KeyBinding::new("cmd-x", Cut, Some("Office")),
+        KeyBinding::new("cmd-v", Paste, Some("Office")),
+        KeyBinding::new("alt-cmd-m", AddComment, Some("Office")),
+        KeyBinding::new("cmd-shift-.", GrowFont, Some("Office")),
+        KeyBinding::new("cmd-shift-,", ShrinkFont, Some("Office")),
+        KeyBinding::new("cmd-alt-1", Heading1, Some("Office")),
+        KeyBinding::new("cmd-alt-2", Heading2, Some("Office")),
+        KeyBinding::new("cmd-alt-3", Heading3, Some("Office")),
+        KeyBinding::new("ctrl-cmd-0", BodyText, Some("Office")),
+    ]);
+}
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+/// Days since 1970-01-01 → (year, month, day); Howard Hinnant's civil_from_days.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// 页眉/页脚 in-place editing: which band of which sheet is live (M5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HfEdit {
+    pub page: usize,
+    pub footer: bool,
+}
+
+/// Structural table commands (context menu + keyboard).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableOp {
+    InsertRowAbove,
+    InsertRowBelow,
+    InsertColLeft,
+    InsertColRight,
+    DeleteRow,
+    DeleteCol,
+    Merge,
+    Split,
+    Distribute,
+    /// Selects every cell and removes the whole table.
+    DeleteTable,
+}
+
+/// 图片 commands (context menu + floating bar, 7.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // 左/中/右 are only scripted by the devtools image command
+pub enum ImageOp {
+    ZoomIn,
+    ZoomOut,
+    Reset,
+    Delete,
+    Caption,
+    Left,
+    Center,
+    Right,
+}
+
+pub struct WriterView {
+    pub core: Core,
+    pub setup: PageSetup,
+    pub pages: layout::Pages,
+    pub scroll: ScrollHandle,
+    pub focus: FocusHandle,
+    pub ribbon: ribbon::RibbonState,
+    /// 0 = 页宽 (fit the pane), otherwise a fixed scale.
+    pub zoom: f32,
+    /// The file this document came from, once io.rs exists (M2).
+    pub path: Option<PathBuf>,
+    /// Scale used by the last frame, for `current_page` and the status bar.
+    zoom_used: Cell<f32>,
+    /// Every painted line this frame's positions came from (filled in paint).
+    pub line_hits: Rc<RefCell<Vec<render::LineHit>>>,
+    /// Document order of every text block, for selection ranges.
+    unit_ix: RefCell<std::collections::HashMap<BlockId, usize>>,
+    /// A selection drag is in progress.
+    dragging: bool,
+    /// The document changed since `pages` was computed.
+    pub(super) pages_stale: bool,
+    /// The modal-dialog host, painted above the Ribbon and the pages.
+    pub dialogs: Entity<dialogs::Dialogs>,
+    /// Unsaved edits (the shell's tab dot and quit prompt read this).
+    pub(crate) dirty_flag: Cell<bool>,
+    /// A 纸张宽度/高度 the page-setup dialog got from a typed custom size.
+    pub(crate) custom_paper_mm: Option<(f32, f32)>,
+    /// Keeps the `DialogEvent` subscription alive.
+    dialog_sub: Option<Subscription>,
+    /// True inside `office::OfficeWindow`: the shell owns the tab strip, so the
+    /// view does not draw its own.
+    pub embedded: bool,
+    /// Headings and the page each one lands on, for the on-screen TOC.
+    pub toc: Vec<TocEntry>,
+    /// 查找替换 strip and its match list.
+    pub find: Option<Entity<dialogs::FindBar>>,
+    find_sub: Option<Subscription>,
+    find_matches: Vec<(BlockId, usize, usize)>,
+    find_ix: usize,
+    /// Painted table cells this frame (clicks, drags, column edges).
+    pub cell_hits: Rc<RefCell<Vec<render::CellHit>>>,
+    /// Last frame's cell geometry, for chrome built *before* this frame paints
+    /// (the floating table bar).
+    cell_snapshot: Vec<render::CellHit>,
+    /// 目录窗格 (M6): the left navigation pane listing headings.
+    pub nav_open: bool,
+    /// 编辑标记 (M6): ¶ / · / tab arrows painted behind the text.
+    pub format_marks: bool,
+    /// 格式刷: formatting picked up from the caret, applied to the next selection.
+    brush: Option<crate::model::Marks>,
+    /// 双击格式刷 (M9): locked — keeps applying to selections until Esc.
+    brush_sticky: bool,
+    /// 写作区 right-click menu: where it opened.
+    text_menu: Option<Point<Pixels>>,
+    /// 图片 right-click menu: where it opened (the image is `block_sel`).
+    pub img_menu: Option<Point<Pixels>>,
+    /// Painted image boxes this frame (the floating image bar anchors here).
+    pub img_hits: Rc<RefCell<Vec<images::ImgHit>>>,
+    /// Last frame's image geometry, like `cell_snapshot`.
+    img_snapshot: Vec<images::ImgHit>,
+    /// Table bar colour popover: (borders?) — an open swatch panel.
+    cell_palette: Option<bool>,
+    /// The table under the pointer (or with a cell selection): its floating bar.
+    hover_table: Option<BlockId>,
+    /// The cell under the pointer: palette ops seed a selection from it.
+    hover_cell: Option<(usize, usize)>,
+    /// 页眉/页脚 in-place edit (M5): which band of which page.
+    pub(crate) hf_edit: Option<HfEdit>,
+    /// An open 表格 context menu: where, which table and cell.
+    table_menu: Option<(Point<Pixels>, BlockId, usize, usize)>,
+    /// Dragging across cells (M4).
+    cell_drag: bool,
+    /// Dragging a column edge: (table, column, last pointer x).
+    col_drag: Option<(BlockId, usize, Pixels)>,
+    /// ↓/↑ keep this x (the "goal column") across lines.
+    goal_x: Option<Pixels>,
+    /// The caret moved: bring it into the viewport on the next frame.
+    autoscroll_pending: bool,
+    /// M2-comment (writer-dialogs): the 批注 rail toggle (`vw-comments`).
+    comments_visible: bool,
+    /// M4-equation (task-19): the equation a double-click opened the dialog
+    /// for — `InsertEquation` then edits in place instead of inserting.
+    pub(crate) eq_edit_pos: Option<Pos>,
+    /// First `katexEqnNo` per block, from the last `repaginate` — paint gives
+    /// every equation the number measuring counted out.
+    pub(crate) eq_nos: rustc_hash::FxHashMap<BlockId, u32>,
+}
+
+/// One line of the 目录: a heading, its level and the page it starts on.
+#[derive(Clone, Debug)]
+pub struct TocEntry {
+    pub level: u8,
+    pub text: String,
+    pub page: usize,
+}
+
+impl WriterView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (doc, path, setup) = open_initial(cx);
+        let mut view = Self::build(doc, path, setup, window, cx);
+        view.embedded = false;
+        view
+    }
+
+    /// Re-flow with the real text shaping (line breaks and painted widths
+    /// must agree, so both go through `shape_lines`).
+    pub(super) fn repaginate(&mut self, window: &mut Window) {
+        let pages = {
+            // M4-equation: the document's `katexEqnNo` counter, sequential
+            // across the blocks `chunks` measures (document order).
+            let mut eqno = 0u32;
+            layout::paginate(&self.core.doc, &self.setup, &mut |b, style, width| {
+                let spec = render::spec_for(style, 1.);
+                if b.text.text.is_empty() {
+                    return vec![layout::Line { start: 0, end: 0, h: 0. }];
+                }
+                // Equations shape as invisible stand-ins widened to their
+                // box, re-wrap, and report real row heights.
+                if let Some(lines) = equations::measure(&b.text, &spec, width, &mut eqno, window) {
+                    return lines;
+                }
+                let ts = window.text_system().clone();
+                let runs = crate::editor::text::build_runs(&b.text, &spec, None, None);
+                let wrapped = ts
+                    .shape_text(b.text.text.clone().into(), px(spec.size), &runs, Some(px(width.max(8.))), None)
+                    .unwrap_or_default();
+                // `WrappedLine::len()` is the *unwrapped* paragraph length; the
+                // visual lines are the wrap boundaries (byte index of the glyph
+                // before each break). Without this every paragraph painted as
+                // one overflowing line.
+                let mut out = vec![];
+                let mut start = 0;
+                for line in &wrapped {
+                    let total = line.text.len();
+                    let mut prev = 0;
+                    for b in &line.wrap_boundaries {
+                        let ix = line.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix].index;
+                        if ix > prev && ix <= total {
+                            out.push(layout::Line { start: start + prev, end: start + ix, h: 0. });
+                            prev = ix;
+                        }
+                    }
+                    if prev < total {
+                        out.push(layout::Line { start: start + prev, end: start + total, h: 0. });
+                    }
+                    start += total + 1;
+                }
+                if out.is_empty() {
+                    out.push(layout::Line { start: 0, end: b.text.text.len(), h: 0. });
+                }
+                out
+            })
+        };
+        self.pages = pages;
+        self.pages_stale = false;
+        self.eq_nos = equations::eq_numbers(&self.core.doc);
+        self.toc = self.collect_toc();
+    }
+
+    /// Headings (levels 1-3) in document order with the page they land on.
+    fn collect_toc(&self) -> Vec<TocEntry> {
+        let mut out = vec![];
+        for (page_ix, page) in self.pages.pages.iter().enumerate() {
+            for band in &page.bands {
+                for placed in &band.placements {
+                    if placed.continued {
+                        continue;
+                    }
+                    let Some(block) = render::find_block(&self.core.doc, placed.id) else { continue };
+                    if let crate::model::BlockKind::Heading { level, .. } = block.kind
+                        && level <= 3
+                    {
+                        out.push(TocEntry { level, text: block.text.plain_text(), page: page_ix + 1 });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // ------------------------------------------------------------- 表格 (M4)
+
+    /// The selected cell rectangle of `table`, in grid slots.
+    pub fn cell_selection(&self, table: BlockId) -> Option<(usize, usize, usize, usize)> {
+        let sel = self.core.cell_sel?;
+        if sel.table != table {
+            return None;
+        }
+        let t = self.core.table(table)?;
+        let r = sel.raw(t);
+        Some((r.top, r.left, r.bottom, r.right))
+    }
+
+    fn cell_at(&self, point: Point<Pixels>) -> Option<render::CellHit> {
+        let hits = self.cell_hits.borrow();
+        hits.iter().find(|h| h.bounds.contains(&point)).cloned()
+    }
+
+    fn on_table_click(&mut self, cell: &render::CellHit, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        // Column edge (right border) starts a width drag instead.
+        if !cell.last_col && (cell.bounds.right() - ev.position.x).abs() <= px(4.) {
+            self.col_drag = Some((cell.table, cell.col, ev.position.x));
+            return;
+        }
+        self.core.caret_in_cell(cell.table, cell.row, cell.col);
+        self.core.cell_sel = Some(CellSel { table: cell.table, anchor: (cell.row, cell.col), head: (cell.row, cell.col), kind: CellSelKind::Range });
+        self.cell_drag = true;
+        self.goal_x = None;
+        cx.notify();
+    }
+
+    fn on_table_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(cell) = self.cell_at(ev.position) {
+            self.hover_cell = Some((cell.row, cell.col));
+            if self.hover_table != Some(cell.table) {
+                self.hover_table = Some(cell.table);
+                cx.notify();
+            }
+        }
+        if let Some((table, col, last_x)) = self.col_drag {
+            let dx = f32::from(ev.position.x - last_x);
+            if dx.abs() > 0.01
+                && let Some(t) = self.core.table(table)
+                && let (Some(&wa), Some(&wb)) = (t.col_widths.get(col), t.col_widths.get(col + 1))
+            {
+                // Word's rule: the two neighbours trade width, the total stays.
+                let min = crate::model::Table::MIN_WIDTH;
+                let a = (wa + dx).clamp(min, wa + wb - min);
+                let b = wa + wb - a;
+                self.core.table_set_width(table, col, a);
+                self.core.table_set_width(table, col + 1, b);
+                self.col_drag = Some((table, col, ev.position.x));
+                self.changed(cx);
+            }
+            return;
+        }
+        if self.cell_drag
+            && let Some(cell) = self.cell_at(ev.position)
+            && let Some(sel) = self.core.cell_sel.as_mut()
+            && sel.table == cell.table
+        {
+            sel.head = (cell.row, cell.col);
+            cx.notify();
+        }
+    }
+
+    pub fn open_table_menu(&mut self, at: Point<Pixels>, cell: &render::CellHit, cx: &mut Context<Self>) {
+        self.core.cell_sel = Some(CellSel { table: cell.table, anchor: (cell.row, cell.col), head: (cell.row, cell.col), kind: CellSelKind::Range });
+        self.core.caret_in_cell(cell.table, cell.row, cell.col);
+        self.table_menu = Some((at, cell.table, cell.row, cell.col));
+        cx.notify();
+    }
+
+    fn table_row_op(&mut self, insert: bool, below: bool, cx: &mut Context<Self>) {
+        self.table_menu = None;
+        let op = match (insert, below) {
+            (true, false) => TableOp::InsertRowAbove,
+            (true, true) => TableOp::InsertRowBelow,
+            (false, _) => TableOp::DeleteRow,
+        };
+        self.table_op(op, cx);
+    }
+
+    fn table_col_op(&mut self, insert: bool, right: bool, cx: &mut Context<Self>) {
+        self.table_menu = None;
+        let op = match (insert, right) {
+            (true, false) => TableOp::InsertColLeft,
+            (true, true) => TableOp::InsertColRight,
+            (false, _) => TableOp::DeleteCol,
+        };
+        self.table_op(op, cx);
+    }
+
+    fn table_merge_op(&mut self, cx: &mut Context<Self>) {
+        self.table_menu = None;
+        self.table_op(TableOp::Merge, cx);
+    }
+
+    fn table_split_op(&mut self, cx: &mut Context<Self>) {
+        self.table_menu = None;
+        self.table_op(TableOp::Split, cx);
+    }
+
+    fn table_distribute_op(&mut self, cx: &mut Context<Self>) {
+        self.table_menu = None;
+        self.table_op(TableOp::Distribute, cx);
+    }
+
+    // ------------------------------------------------ 表格 bar ops (task-23)
+
+    /// The table the bar is about: a cell selection's table, else the
+    /// hovered one.
+    fn bar_table(&self) -> Option<BlockId> {
+        self.core.cell_sel.map(|s| s.table).or(self.hover_table)
+    }
+
+    /// No cell selection yet? Seed one at the hovered cell (or the table's
+    /// first cell) so style commands have a target.
+    fn table_seed_sel(&mut self) {
+        if self.core.cell_sel.is_some() {
+            return;
+        }
+        let Some(table) = self.hover_table else { return };
+        let (r, c) = self.hover_cell.unwrap_or((0, 0));
+        self.core.select_cells(CellSel { table, anchor: (r, c), head: (r, c), kind: CellSelKind::Range });
+    }
+
+    /// 标题行 / 标题列 toggle (existing `table_toggle_header_*` ops).
+    pub fn table_header_op(&mut self, col: bool, cx: &mut Context<Self>) {
+        if let Some(table) = self.bar_table() {
+            if col { self.core.table_toggle_header_col(table) } else { self.core.table_toggle_header_row(table) }
+            self.changed(cx);
+        }
+    }
+
+    /// 垂直对齐 for the selected cells ("middle"/"bottom"; top is None).
+    pub fn table_valign_op(&mut self, v: Option<&'static str>, cx: &mut Context<Self>) {
+        self.table_seed_sel();
+        self.core.table_set_valign(v);
+        self.changed(cx);
+    }
+
+    /// Open the 边框颜色 / 单元格背景 swatch panel under the bar.
+    pub fn table_palette_op(&mut self, borders: bool, cx: &mut Context<Self>) {
+        self.table_seed_sel();
+        self.cell_palette = Some(borders);
+        cx.notify();
+    }
+
+    /// A swatch pick: bg/border colour name or None (恢复默认).
+    pub fn table_color_op(&mut self, v: Option<ColorName>, cx: &mut Context<Self>) {
+        match self.cell_palette.take() {
+            Some(true) => self.core.table_set_border(v),
+            _ => self.core.table_set_bg(v),
+        }
+        self.changed(cx);
+    }
+
+    /// Scripted variant: `name` applies directly (no panel), `None` opens it.
+    pub fn table_color_cmd(&mut self, borders: bool, name: Option<ColorName>, cx: &mut Context<Self>) {
+        self.table_seed_sel();
+        if name.is_some() {
+            self.cell_palette = Some(borders);
+            self.table_color_op(name, cx);
+        } else {
+            self.table_palette_op(borders, cx);
+        }
+    }
+
+    /// ⌘⌥1/2/3 and ⌃⌘0: turn the selected blocks into a heading or body text.
+    pub fn set_heading(&mut self, level: Option<u8>, cx: &mut Context<Self>) {
+        let ids = self.core.selected_blocks();
+        if ids.is_empty() {
+            return;
+        }
+        self.core.checkpoint(EditKind::Other);
+        let kind = match level {
+            Some(n) => crate::model::BlockKind::Heading { level: n, seq_auto: false },
+            None => crate::model::BlockKind::Text,
+        };
+        self.core.turn_into(&ids, kind);
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    /// Which sheet's header/footer band a window point falls in.
+    fn hf_band_at(&self, point: Point<Pixels>) -> Option<(usize, bool)> {
+        let zoom = self.zoom_used.get();
+        let (_, page_h) = self.setup.size_px();
+        let m = self.setup.margins;
+        // Window point → stack coordinates: the scroll container's top, its
+        // scroll offset, and the 22px pad above the first sheet.
+        const TOP_PAD: f32 = 22.;
+        let container_top = f32::from(self.scroll.bounds().top());
+        let y = f32::from(point.y) - container_top - f32::from(self.scroll.offset().y) - TOP_PAD;
+        let pitch = page_h * zoom + render::PAGE_GAP;
+        if y < 0. {
+            return None;
+        }
+        let page = (y / pitch) as usize;
+        let in_page = y - page as f32 * pitch;
+        let header_end = (m.top.max(m.header + (self.setup.header.line_count() as f32 - 1.) * 14.) + 14.) * zoom;
+        let footer_start = (page_h - m.footer - 6. - (self.setup.footer.line_count() as f32 - 1.) * 14.) * zoom;
+        let x = f32::from(point.x);
+        if in_page <= header_end && x > (m.left * zoom) * 0.4 {
+            return Some((page, false));
+        }
+        if in_page >= footer_start {
+            return Some((page, true));
+        }
+        None
+    }
+
+    /// 页眉/页脚: double-click inside the band starts editing it in place.
+    pub(crate) fn start_hf_edit(&mut self, page: usize, footer: bool, cx: &mut Context<Self>) {
+        self.hf_edit = Some(HfEdit { page, footer });
+        self.dragging = false;
+        cx.notify();
+    }
+
+    fn hf_text_mut(&mut self) -> Option<&mut String> {
+        let hf = self.hf_edit?;
+        let hf_ref = if hf.footer { &mut self.setup.footer.text } else { &mut self.setup.header.text };
+        Some(hf_ref)
+    }
+
+    /// Scripted typing for the in-place 页眉/页脚 editor (devtools).
+    #[cfg(feature = "devtools")]
+    pub(crate) fn hf_type(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.hf_insert(text, cx);
+    }
+
+    fn hf_insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(t) = self.hf_text_mut() {
+            t.push_str(text);
+        }
+        self.commit_hf(cx);
+    }
+
+    fn hf_backspace(&mut self, cx: &mut Context<Self>) {
+        if let Some(t) = self.hf_text_mut() {
+            t.pop();
+        }
+        self.commit_hf(cx);
+    }
+
+    /// Re-lay out (the band is read from `self.setup`, persisted with the doc).
+    fn commit_hf(&mut self, cx: &mut Context<Self>) {
+        if self.hf_edit.is_none() {
+            return;
+        }
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    pub fn end_hf_edit(&mut self, cx: &mut Context<Self>) {
+        if self.hf_edit.take().is_some() {
+            self.commit_hf(cx);
+            cx.notify();
+        }
+    }
+
+    /// 行/列 insertion and deletion at the caret (⌥⌘ shortcuts + context menu).
+    pub fn table_op(&mut self, op: TableOp, cx: &mut Context<Self>) {
+        let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block) else { return };
+        match op {
+            TableOp::InsertRowBelow => self.core.table_insert(table, false, r + 1),
+            TableOp::InsertRowAbove => self.core.table_insert(table, false, r),
+            TableOp::InsertColRight => self.core.table_insert(table, true, c + 1),
+            TableOp::InsertColLeft => self.core.table_insert(table, true, c),
+            TableOp::DeleteRow => {
+                self.core.cell_sel = Some(CellSel { table, anchor: (r, 0), head: (r, 0), kind: CellSelKind::Rows });
+                self.core.table_delete_selected();
+            }
+            TableOp::DeleteCol => {
+                self.core.cell_sel = Some(CellSel { table, anchor: (0, c), head: (0, c), kind: CellSelKind::Cols });
+                self.core.table_delete_selected();
+            }
+            TableOp::Merge => self.core.table_merge(),
+            TableOp::Split => self.core.table_unmerge(),
+            TableOp::Distribute => self.core.table_distribute(table),
+            TableOp::DeleteTable => {
+                let t = self.core.table(table);
+                let (rows, cols) = t.map_or((0, 0), |t| (t.rows.len(), t.ncols()));
+                self.core.cell_sel = Some(CellSel { table, anchor: (0, 0), head: (rows.saturating_sub(1), cols.saturating_sub(1)), kind: CellSelKind::Rows });
+                self.core.table_delete_selected();
+            }
+        }
+        self.changed(cx);
+    }
+
+    /// 表格 shows in the Ribbon 插入 tab.
+    pub fn insert_table(&mut self, rows: usize, cols: usize, cx: &mut Context<Self>) {
+        self.core.checkpoint(EditKind::Other);
+        let table = crate::model::Table {
+            col_widths: vec![100.; cols.max(1)],
+            header_rows: 0,
+            header_col: false,
+            rows: (0..rows.max(1)).map(|_| (0..cols.max(1)).map(|_| crate::model::TableCell::empty()).collect()).collect(),
+        };
+        self.core.insert_blocks(vec![crate::model::Block::new(crate::model::BlockKind::Table(table), crate::model::RichText::default())]);
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    // ------------------------------------------------------------- 查找
+
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            let bar = cx.new(|cx| dialogs::FindBar::new(window, cx));
+            let sub = cx.subscribe_in(&bar, window, |this, _, ev: &dialogs::FindEvent, window, cx| {
+                this.on_find_event(ev, window, cx);
+            });
+            self.find_sub = Some(sub);
+            self.find = Some(bar);
+        }
+        if let Some(bar) = self.find.clone() {
+            let selected = self.core.selected_text();
+            if !selected.is_empty() && !selected.contains('\n') {
+                bar.update(cx, |f, cx| f.set_query(&selected, cx));
+            }
+            let field = bar.read(cx).find.clone();
+            window.focus(&field.read(cx).focus_handle(cx));
+            self.rescan(&selected, false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        self.find_sub = None;
+        self.find_matches.clear();
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn on_find_event(&mut self, ev: &dialogs::FindEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            dialogs::FindEvent::QueryChanged { query, case_sensitive } => self.rescan(query, *case_sensitive, cx),
+            dialogs::FindEvent::Step { forward } => self.step_match(*forward, cx),
+            dialogs::FindEvent::ReplaceCurrent { query, with, case_sensitive } => {
+                self.rescan(query, *case_sensitive, cx);
+                self.replace_current(with);
+                self.step_match(true, cx);
+            }
+            dialogs::FindEvent::ReplaceAll { query, with, case_sensitive } => {
+                self.rescan(query, *case_sensitive, cx);
+                self.replace_all(with);
+                self.rescan(query, *case_sensitive, cx);
+            }
+            dialogs::FindEvent::ReplaceToggled { .. } => {}
+            dialogs::FindEvent::Closed => self.close_find(window, cx),
+        }
+    }
+
+    /// All matches of `query` in document order: (block, start, end) bytes.
+    fn rescan(&mut self, query: &str, case_sensitive: bool, cx: &mut Context<Self>) {
+        self.find_matches.clear();
+        self.find_ix = 0;
+        if !query.is_empty() {
+            let needle = if case_sensitive { query.to_string() } else { query.to_lowercase() };
+            for unit in self.core.units() {
+                if !unit.text || unit.id == crate::editor::core::TITLE {
+                    continue;
+                }
+                let Some(text) = self.core.text_of(unit.id) else { continue };
+                let hay = if case_sensitive { text.text.clone() } else { text.text.to_lowercase() };
+                let mut from = 0usize;
+                while let Some(at) = hay[from..].find(&needle) {
+                    let start = from + at;
+                    let end = start + needle.len();
+                    if end > text.text.len() {
+                        break;
+                    }
+                    self.find_matches.push((unit.id, start, end));
+                    from = end.max(start + 1);
+                }
+            }
+        }
+        self.report_matches(cx);
+        if !self.find_matches.is_empty() {
+            self.select_match(0, cx);
+        }
+    }
+
+    fn report_matches(&self, cx: &mut Context<Self>) {
+        if let Some(bar) = &self.find {
+            let total = self.find_matches.len();
+            let done = if total == 0 { 0 } else { self.find_ix.min(total - 1) + 1 };
+            bar.update(cx, |f, cx| f.set_matches(done, total, cx));
+        }
+    }
+
+    fn select_match(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(&(id, start, end)) = self.find_matches.get(ix) else { return };
+        self.find_ix = ix;
+        self.core.sel = Selection { anchor: Pos::new(id, start), head: Pos::new(id, end) };
+        self.report_matches(cx);
+        cx.notify();
+    }
+
+    fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let n = self.find_matches.len();
+        let next = if forward { (self.find_ix + 1) % n } else { (self.find_ix + n - 1) % n };
+        self.select_match(next, cx);
+    }
+
+    fn replace_current(&mut self, with: &str) {
+        let Some(&(id, start, end)) = self.find_matches.get(self.find_ix) else { return };
+        self.core.checkpoint(EditKind::Typing);
+        self.core.replace_in_block(id, start..end, with);
+        self.core.dirty = false;
+    }
+
+    /// Replace every match; offsets per block are applied from the end so the
+    /// earlier ranges stay valid.
+    fn replace_all(&mut self, with: &str) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        self.core.checkpoint(EditKind::Typing);
+        let mut matches = self.find_matches.clone();
+        matches.reverse();
+        for (id, start, end) in matches {
+            self.core.replace_in_block(id, start..end, with);
+        }
+        self.core.dirty = false;
+    }
+
+    /// Scroll so `page` (0-based) starts at the top of the page area.
+    pub fn goto_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        let zoom = self.zoom_used.get().max(0.01);
+        let (_w, h) = self.setup.size_px();
+        let y = (22. + page as f32 * (h * zoom + render::PAGE_GAP)).max(0.);
+        self.scroll.set_offset(point(px(0.), px(-y)));
+        cx.notify();
+    }
+
+    fn flat_lines(&self) -> Vec<(BlockId, usize, usize)> {
+        let mut out = vec![];
+        for page in &self.pages.pages {
+            for band in &page.bands {
+                for placed in &band.placements {
+                    for line in &placed.lines {
+                        out.push((placed.id, line.start, line.end));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The line the caret is on, as an index into `flat_lines`.
+    fn caret_line(&self, flat: &[(BlockId, usize, usize)]) -> Option<usize> {
+        let head = self.core.sel.head;
+        flat.iter().position(|(id, start, end)| *id == head.block && head.offset >= *start && head.offset <= *end)
+    }
+
+    /// Re-flow after an edit or a page-setup change: the actual pagination
+    /// runs at the next `render`, where a `Window` (and its shaper) exists.
+    pub fn changed(&mut self, cx: &mut Context<Self>) {
+        self.pages_stale = true;
+        self.autoscroll_pending = true;
+        self.dirty_flag.set(true);
+        cx.emit(crate::office::DocViewEvent::Changed);
+        cx.notify();
+    }
+
+    /// 字数 for the shell's status bar.
+    pub(crate) fn document_word_count(&self) -> usize {
+        let text: String = self.core.doc.blocks.iter().map(|b| b.text.plain_text()).collect::<Vec<_>>().join("");
+        crate::docinfo::word_count(&text)
+    }
+
+    /// 1-based page under the top of the scroll viewport.
+    pub fn current_page(&self) -> usize {
+        let zoom = self.zoom_used.get().max(0.01);
+        let (_w, h) = self.setup.size_px();
+        let sheet = h * zoom + render::PAGE_GAP;
+        // Scroll offsets are negative past the top (see `home_scrollbar`).
+        let top = (-f32::from(self.scroll.offset().y)).max(0.);
+        ((top / sheet).floor() as usize + 1).min(self.pages.len().max(1))
+    }
+
+    /// Scale of the last frame (fit-width before the first one).
+    pub fn zoom_used(&self) -> f32 {
+        self.zoom_used.get()
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.zoom = zoom.max(0.);
+        cx.notify();
+    }
+
+    /// Caret offset inside this line, relative to the line's start bytes.
+    pub fn caret_in(&self, id: BlockId, line: &layout::Line) -> Option<usize> {
+        let head = self.core.sel.head;
+        (head.block == id && head.offset >= line.start && head.offset <= line.end).then(|| head.offset - line.start)
+    }
+
+    /// The selected byte range inside this line (relative offsets), if any.
+    pub fn selection_in(&self, id: BlockId, line: &layout::Line) -> Option<(usize, usize)> {
+        let (start, end) = self.core.ordered();
+        if start == end {
+            return None;
+        }
+        let order = self.unit_ix.borrow();
+        let me = *order.get(&id)?;
+        let a = (*order.get(&start.block)?, start.offset);
+        let b = (*order.get(&end.block)?, end.offset);
+        let lo = a.max((me, line.start));
+        let hi = b.min((me, line.end));
+        (lo < hi).then(|| (lo.1 - line.start, hi.1 - line.start))
+    }
+
+    /// Move the caret to `pos`, extending the selection when `extend`.
+    pub(crate) fn move_to(&mut self, pos: Pos, extend: bool, cx: &mut Context<Self>) {
+        if extend {
+            self.core.sel.head = pos;
+        } else {
+            self.core.sel = Selection::caret(pos);
+        }
+        self.core.reveal_caret();
+        self.autoscroll_pending = true;
+        cx.notify();
+    }
+
+    /// ←/→ across lines and blocks.
+    pub(crate) fn step(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
+        let flat = self.flat_lines();
+        let head = self.core.sel.head;
+        let text = self.core.text_of(head.block).map(|t| t.text.clone()).unwrap_or_default();
+        let mut pos = head;
+        if forward {
+            let end = self.core.len_of(head.block);
+            if head.offset < end {
+                pos = Pos::new(head.block, next_grapheme(&text, head.offset));
+            } else if let Some(i) = self.caret_line(&flat).or_else(|| flat.iter().rposition(|(id, _, _)| *id == head.block))
+                && let Some((id, start, _)) = flat.get(i + 1)
+            {
+                pos = Pos::new(*id, *start);
+            }
+        } else if head.offset > 0 {
+            pos = Pos::new(head.block, crate::editor::core::prev_grapheme(&text, head.offset));
+        } else if let Some(i) = self.caret_line(&flat).or_else(|| flat.iter().position(|(id, _, _)| *id == head.block))
+            && i > 0
+            && let Some((id, _, end)) = flat.get(i - 1)
+        {
+            pos = Pos::new(*id, *end);
+        }
+        if pos != head {
+            self.goal_x = None;
+            self.move_to(pos, extend, cx);
+        }
+    }
+
+    /// ↑/↓ one visual line, keeping the x reached from (the goal column).
+    pub(crate) fn step_line(&mut self, down: bool, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let flat = self.flat_lines();
+        let Some(i) = self.caret_line(&flat) else { return };
+        let goal = self.goal_x.or_else(|| self.caret_x(window)).unwrap_or(px(0.));
+        self.goal_x = Some(goal);
+        let target = if down { flat.get(i + 1) } else if i == 0 { None } else { flat.get(i - 1) };
+        let Some(&t) = target else { return };
+        if let Some(pos) = self.caret_at_x(t, goal, window) {
+            self.move_to(pos, extend, cx);
+        }
+    }
+
+    /// The caret's x inside the text column, for the goal column.
+    fn caret_x(&self, window: &mut Window) -> Option<Pixels> {
+        let flat = self.flat_lines();
+        let i = self.caret_line(&flat)?;
+        let (id, start, end) = flat[i];
+        let block = render::find_block(&self.core.doc, id)?;
+        let style = layout::run_style(&block.kind, 0);
+        let spec = render::spec_for(&style, self.zoom_used.get());
+        let slice = render::slice_rich(&block.text, start..end);
+        let runs = crate::editor::text::build_runs(&slice, &spec, None, None);
+        let shaped = window.text_system().shape_line(slice.text.clone().into(), px(spec.size), &runs, None);
+        let off = self.core.sel.head.offset.clamp(start, end) - start;
+        Some(shaped.x_for_index(off))
+    }
+
+    /// The caret position in `line` closest to `goal` px.
+    fn caret_at_x(&self, line: (BlockId, usize, usize), goal: Pixels, window: &mut Window) -> Option<Pos> {
+        let (id, start, end) = line;
+        let block = render::find_block(&self.core.doc, id)?;
+        let style = layout::run_style(&block.kind, 0);
+        let spec = render::spec_for(&style, self.zoom_used.get());
+        let slice = render::slice_rich(&block.text, start..end);
+        let runs = crate::editor::text::build_runs(&slice, &spec, None, None);
+        let shaped = window.text_system().shape_line(slice.text.clone().into(), px(spec.size), &runs, None);
+        let rel = shaped.index_for_x(goal).unwrap_or(slice.text.len()).min(slice.text.len());
+        Some(Pos::new(id, start + rel))
+    }
+
+    /// Keep the caret inside the visible part of the page area.
+    fn ensure_caret_visible(&mut self, zoom: f32) {
+        let Some(y) = self.caret_abs_y(zoom) else { return };
+        let top = -f32::from(self.scroll.offset().y);
+        let view_h = f32::from(self.scroll.bounds().size.height);
+        if view_h <= 1. {
+            return;
+        }
+        const EDGE: f32 = 28.;
+        if y < top + EDGE {
+            self.scroll.set_offset(point(px(0.), px(-(y - EDGE).max(0.))));
+        } else if y > top + view_h - EDGE {
+            self.scroll.set_offset(point(px(0.), px(-(y - view_h + EDGE).max(0.))));
+        }
+    }
+
+    /// Absolute y of the caret's line inside the scrolled stack.
+    fn caret_abs_y(&self, zoom: f32) -> Option<f32> {
+        let head = self.core.sel.head;
+        let (_w, page_h) = self.setup.size_px();
+        for (page_ix, page) in self.pages.pages.iter().enumerate() {
+            for band in &page.bands {
+                for placed in &band.placements {
+                    if placed.id != head.block {
+                        continue;
+                    }
+                    let line_ix = placed
+                        .lines
+                        .iter()
+                        .position(|l| head.offset >= l.start && head.offset <= l.end)
+                        .unwrap_or(0);
+                    return Some(
+                        22. + page_ix as f32 * (page_h * zoom + render::PAGE_GAP)
+                            + (self.setup.margins.top + placed.y + placed.lines[..line_ix].iter().map(|l| l.h_or(placed.style.line)).sum::<f32>()) * zoom,
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    /// Home / End of the caret's line.
+    pub(crate) fn line_edge(&mut self, end: bool, extend: bool, cx: &mut Context<Self>) {
+        self.goal_x = None;
+        let flat = self.flat_lines();
+        let Some(i) = self.caret_line(&flat) else { return };
+        let (id, s, e) = flat[i];
+        self.move_to(Pos::new(id, if end { e } else { s }), extend, cx);
+    }
+
+    // ------------------------------------------------------------- pointing
+
+    /// The caret position under a window point, if it is over a painted line.
+    fn pos_at(&self, point: Point<Pixels>, window: &mut Window) -> Option<Pos> {
+        let hits = self.line_hits.borrow();
+        let hit = hits.iter().find(|h| point.y >= h.bounds.top() && point.y < h.bounds.bottom()
+            && point.x >= h.bounds.left() - px(4.) && point.x <= h.bounds.right() + px(4.))?;
+        let block = hit.block;
+        Some(Pos::new(block, hit.offset_at(point.x, window)))
+    }
+
+    fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Clicking the page takes the keyboard (the shell's Ribbon is outside
+        // this view, so the focus must be claimed here).
+        window.focus(&self.focus);
+        if let Some(cell) = self.cell_at(ev.position) {
+            self.on_table_click(&cell, ev, cx);
+            return;
+        }
+        if ev.click_count == 2
+            && let Some((page, footer)) = self.hf_band_at(ev.position)
+        {
+            self.start_hf_edit(page, footer, cx);
+            return;
+        }
+        self.table_menu = None;
+        self.text_menu = None;
+        self.img_menu = None;
+        self.cell_palette = None;
+        self.core.cell_sel = None;
+        self.hover_table = None;
+        self.hover_cell = None;
+        if self.hf_edit.take().is_some() {
+            self.commit_hf(cx);
+        }
+        if let Some(pos) = self.pos_at(ev.position, window) {
+            // M4-equation: double-clicking a formula reopens its dialog with
+            // the current LaTeX (the result edits in place via eq_edit_pos).
+            if ev.click_count == 2
+                && let Some((eq_pos, src)) = equations::eq_source_at(&self.core, pos)
+            {
+                self.eq_edit_pos = Some(eq_pos);
+                self.core.sel = Selection::caret(Pos::new(pos.block, eq_pos.offset));
+                self.dialogs.update(cx, |d, cx| d.open_equation_dialog(&src, window, cx));
+                cx.notify();
+                return;
+            }
+            self.core.break_coalescing();
+            self.core.sel = Selection::caret(pos);
+            self.goal_x = None;
+            self.dragging = true;
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_table_move(ev, cx);
+        if !self.dragging {
+            return;
+        }
+        if let Some(pos) = self.pos_at(ev.position, window) {
+            self.core.sel.head = pos;
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let dragged = self.dragging;
+        self.dragging = false;
+        self.cell_drag = false;
+        self.col_drag = None;
+        // 格式刷 (M9): a finished selection consumes the brush; a locked
+        // (double-clicked) one stays armed for the next selection.
+        if dragged && self.brush.is_some() && !self.core.sel.is_collapsed() {
+            self.apply_brush(cx);
+        }
+        cx.notify();
+    }
+
+    fn on_right_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        if let Some(cell) = self.cell_at(ev.position) {
+            self.open_table_menu(ev.position, &cell, cx);
+            return;
+        }
+        // 正文: place the caret at the click, then open the text menu.
+        if let Some(pos) = self.pos_at(ev.position, window) {
+            self.core.break_coalescing();
+            self.core.sel = Selection::caret(pos);
+            self.core.cell_sel = None;
+            self.goal_x = None;
+            self.text_menu = Some(ev.position);
+            cx.notify();
+        } else {
+            self.text_menu = Some(ev.position);
+            cx.notify();
+        }
+    }
+
+    // ---------------------------------------------------------------- editing
+
+    pub fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        if self.hf_edit.is_some() {
+            self.hf_insert(text, cx);
+            return;
+        }
+        self.core.checkpoint(EditKind::Typing);
+        self.core.insert_text(text);
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    pub fn backspace(&mut self, cx: &mut Context<Self>) {
+        if self.hf_edit.is_some() {
+            self.hf_backspace(cx);
+            return;
+        }
+        self.core.checkpoint(EditKind::Delete);
+        self.core.backspace();
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    pub fn delete_forward(&mut self, cx: &mut Context<Self>) {
+        self.core.checkpoint(EditKind::Delete);
+        self.core.delete_forward();
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    pub fn enter(&mut self, cx: &mut Context<Self>) {
+        // M9: inside 页眉/页脚 editing, Enter (and Shift-Enter) adds a line.
+        if self.hf_edit.is_some() {
+            self.hf_insert("\n", cx);
+            return;
+        }
+        self.core.checkpoint(EditKind::Other);
+        self.core.enter();
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.core.undo() {
+            self.changed(cx);
+        }
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        if self.core.redo() {
+            self.changed(cx);
+        }
+    }
+
+    /// ← / → inside the caret's block (block boundaries: M2).
+    fn toggle_marks(&mut self, f: impl Fn(&mut crate::model::Marks) + std::marker::Copy, cx: &mut Context<Self>) {
+        self.core.checkpoint(EditKind::Typing);
+        if self.core.sel.is_collapsed() {
+            let mut marks = self.core.pending_marks.take().unwrap_or_default();
+            f(&mut marks);
+            self.core.pending_marks = Some(marks);
+        } else {
+            self.core.apply_marks(f);
+        }
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    /// ⌥⌘M / Ribbon 新建批注: the dialog needs a selection first.
+    pub fn comment_at_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_comment_dialog(window, cx);
+    }
+
+    /// Ribbon 删除批注: the comment anchored on the caret's block.
+    pub fn delete_comment_at_caret(&mut self, cx: &mut Context<Self>) {
+        let head = self.core.sel.head.block;
+        let found = self
+            .core
+            .doc
+            .comments
+            .iter()
+            .find(|c| crate::model::comment_anchor(&self.core.doc.blocks, &c.id).map(|(b, _)| b) == Some(head))
+            .map(|c| c.id.clone());
+        if let Some(id) = found {
+            self.delete_comment(&id, cx);
+        }
+    }
+
+    /// 列表 buttons: bullet / numbered / todo (multi-level maps to numbered),
+    /// toggling the same kind again turns the blocks back into text.
+    pub fn set_list(&mut self, kind: u8, cx: &mut Context<Self>) {
+        use crate::model::BlockKind;
+        let ids = self.core.selected_blocks();
+        if ids.is_empty() {
+            return;
+        }
+        self.core.checkpoint(EditKind::Other);
+        let already = ids.iter().all(|id| match self.core.block(*id).map(|b| &b.kind) {
+            Some(BlockKind::Bullet) => kind == 0,
+            Some(BlockKind::Ordered { .. }) => kind == 1 || kind == 3,
+            Some(BlockKind::Todo { .. }) => kind == 2,
+            _ => false,
+        });
+        let target = if already {
+            BlockKind::Text
+        } else {
+            match kind {
+                0 => BlockKind::Bullet,
+                2 => BlockKind::Todo { done: false },
+                _ => BlockKind::Ordered { seq: None },
+            }
+        };
+        self.core.turn_into(&ids, target);
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    /// 缩进 增/减 (Ribbon ⇤ ⇥).
+    pub fn indent(&mut self, out: bool, cx: &mut Context<Self>) {
+        self.core.checkpoint(EditKind::Other);
+        if out { self.core.outdent() } else { self.core.indent() }
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    /// 格式刷: copy the caret's run formatting. `sticky` is the Word
+    /// double-click: the brush keeps applying to selections until Esc;
+    /// a single click is consumed by the next one.
+    pub fn copy_format(&mut self, sticky: bool, cx: &mut Context<Self>) {
+        let head = self.core.sel.head;
+        let marks = self
+            .core
+            .block(head.block)
+            .map(|b| b.text.marks_at(head.offset))
+            .unwrap_or_default();
+        self.brush = Some(marks);
+        self.brush_sticky = sticky;
+        cx.notify();
+    }
+
+    /// Drop the brush (Esc, or a one-shot brush released after applying).
+    fn clear_brush(&mut self) {
+        self.brush = None;
+        self.brush_sticky = false;
+    }
+
+    /// Apply the 格式刷 (a non-empty text selection consumes it unless sticky).
+    pub fn apply_brush(&mut self, cx: &mut Context<Self>) {
+        let Some(brush) = self.brush.as_ref() else { return };
+        if self.core.sel.is_collapsed() {
+            return;
+        }
+        let brush: &'static crate::model::Marks = Box::leak(Box::new(brush.clone()));
+        self.core.checkpoint(EditKind::Other);
+        self.core.apply_marks(move |m| {
+            m.bold = brush.bold;
+            m.italic = brush.italic;
+            m.underline = brush.underline;
+            m.strike = brush.strike;
+            m.size = brush.size;
+            m.font = brush.font.clone();
+            m.color_hex = brush.color_hex;
+            m.text_color = brush.text_color.clone();
+            m.bg_color = brush.bg_color.clone();
+            m.vert = brush.vert;
+        });
+        self.core.dirty = false;
+        if !self.brush_sticky {
+            self.clear_brush();
+        }
+        self.changed(cx);
+    }
+
+    /// 上标/下标. `Some(true)` superscript, `Some(false)` subscript, None clears.
+    pub fn set_vert(&mut self, vert: Option<crate::model::Vert>, cx: &mut Context<Self>) {
+        self.core.checkpoint(EditKind::Other);
+        self.core.apply_marks(move |m| {
+            m.vert = if m.vert == vert { None } else { vert };
+        });
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    /// 高亮: cycles 无 → 黄 → 无 (Ribbon A 高亮笔).
+    pub fn toggle_highlight(&mut self, cx: &mut Context<Self>) {
+        self.core.checkpoint(EditKind::Other);
+        self.core.apply_marks(|m| {
+            if m.bg_color.is_some() {
+                m.bg_color = None;
+            } else {
+                m.bg_color = Some(crate::model::ColorName("light-yellow".into()));
+            }
+        });
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    /// 分隔线 (Ribbon 插入 › 分隔线).
+    pub fn insert_divider(&mut self, cx: &mut Context<Self>) {
+        self.core.checkpoint(EditKind::Other);
+        self.core.insert_blocks(vec![crate::model::Block::new(crate::model::BlockKind::Divider, crate::model::RichText::default())]);
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    /// 日期 (Ribbon 插入 › 日期): today as 2026-11-08.
+    pub fn insert_date(&mut self, cx: &mut Context<Self>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0) as i64;
+        // Days since the epoch → civil date (avoid a chrono dependency here).
+        let (y, m, d) = civil_from_days(now / 86_400 + 719_468);
+        self.insert_text(&format!("{y:04}-{m:02}-{d:02}"), cx);
+    }
+
+    /// 页码 (Ribbon 插入 › 页码): the footer shows PAGE numbers.
+    pub fn toggle_page_number(&mut self, cx: &mut Context<Self>) {
+        self.setup.footer.page_number = !self.setup.footer.page_number;
+        self.changed(cx);
+    }
+
+    /// 纸张方向 (Ribbon 页面布局).
+    pub fn toggle_orientation(&mut self, cx: &mut Context<Self>) {
+        self.setup.portrait = !self.setup.portrait;
+        self.changed(cx);
+    }
+
+    /// 更新目录 (引用 › 更新目录): re-run the heading walk and repaginate.
+    pub fn update_toc(&mut self, cx: &mut Context<Self>) {
+        self.pages_stale = true;
+        self.changed(cx);
+    }
+
+    /// 字号增大/减小: adjusts the selection's runs (or the next typed text).
+    pub fn grow_font(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.core.checkpoint(EditKind::Typing);
+        self.core.apply_marks(move |m| {
+            let cur = m.size.unwrap_or(10.5);
+            m.size = Some((cur + delta).clamp(5., 72.));
+        });
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    /// Align the selected paragraphs (Ribbon 左/中/右).
+    pub fn align_selection(&mut self, align: crate::model::Align, cx: &mut Context<Self>) {
+        // Word applies paragraph alignment to the caret's paragraph too.
+        let mut ids = self.core.selected_blocks();
+        if ids.is_empty() {
+            ids = vec![self.core.sel.head.block];
+        }
+        self.core.checkpoint(EditKind::Other);
+        self.core.set_align(&ids, align);
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    pub fn bold(&mut self, cx: &mut Context<Self>) {
+        let on = !self.core.pending_marks.as_ref().is_some_and(|m| m.bold);
+        self.toggle_marks(move |m| m.bold = on, cx);
+    }
+
+    pub fn italic(&mut self, cx: &mut Context<Self>) {
+        let on = !self.core.pending_marks.as_ref().is_some_and(|m| m.italic);
+        self.toggle_marks(move |m| m.italic = on, cx);
+    }
+
+    pub fn underline(&mut self, cx: &mut Context<Self>) {
+        let on = !self.core.pending_marks.as_ref().is_some_and(|m| m.underline);
+        self.toggle_marks(move |m| m.underline = on, cx);
+    }
+
+    pub fn strike(&mut self, cx: &mut Context<Self>) {
+        let on = !self.core.pending_marks.as_ref().is_some_and(|m| m.strike);
+        self.toggle_marks(move |m| m.strike = on, cx);
+    }
+
+    pub fn copy(&mut self, cx: &mut Context<Self>) {
+        let text = self.core.selected_text();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        cx.notify();
+    }
+
+    pub fn cut(&mut self, cx: &mut Context<Self>) {
+        let text = self.core.selected_text();
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.core.checkpoint(EditKind::Delete);
+        self.core.delete_selection();
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    pub fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else { return };
+        self.insert_text(&text, cx);
+    }
+
+    /// ⇧⌘V / 只粘贴文本: clipboard text only, no Markdown parsing.
+    pub fn paste_plain(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else { return };
+        if self.hf_edit.is_some() {
+            self.hf_insert(&text, cx);
+            return;
+        }
+        self.core.checkpoint(EditKind::Typing);
+        self.core.paste_text(&text);
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    /// 清除格式: drop run formatting (keeps 批注 anchors and inline objects).
+    pub fn clear_format(&mut self, cx: &mut Context<Self>) {
+        self.core.checkpoint(EditKind::Other);
+        self.core.apply_marks(|m| {
+            m.bold = false;
+            m.italic = false;
+            m.underline = false;
+            m.strike = false;
+            m.code = false;
+            m.text_color = None;
+            m.bg_color = None;
+            m.size = None;
+            m.font = None;
+            m.color_hex = None;
+            m.vert = None;
+        });
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    /// ⌘A: the whole body as one text selection. `Core::select_all` escalates
+    /// to block selection, which the page painter does not draw.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        // In a table: first the cell, then the whole table, then the document.
+        if let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block) {
+            let whole = self.cell_selection(table).is_some_and(|(r0, c0, r1, c1)| {
+                self.core.table(table).is_some_and(|t| r0 == 0 && c0 == 0 && r1 + 1 >= t.rows.len() && c1 + 1 >= t.ncols())
+            });
+            if self.core.cell_sel.is_none() {
+                self.core.cell_sel = Some(CellSel { table, anchor: (r, c), head: (r, c), kind: CellSelKind::Range });
+                cx.notify();
+                return;
+            }
+            if !whole {
+                let rows = self.core.table(table).map_or(0, |t| t.rows.len());
+                let cols = self.core.table(table).map_or(0, |t| t.ncols());
+                self.core.cell_sel = Some(CellSel { table, anchor: (0, 0), head: (rows.saturating_sub(1), cols.saturating_sub(1)), kind: CellSelKind::Range });
+                cx.notify();
+                return;
+            }
+            self.core.cell_sel = None;
+        }
+        let units = self.core.units();
+        let body: Vec<_> = units.iter().filter(|u| u.text && u.id != crate::editor::core::TITLE).collect();
+        let (Some(first), Some(last)) = (body.first(), body.last()) else { return };
+        self.core.block_sel = None;
+        self.core.sel = Selection { anchor: Pos::new(first.id, 0), head: Pos::new(last.id, self.core.len_of(last.id)) };
+        cx.notify();
+    }
+
+    // ----------------------------------------------------------------- chrome
+
+    fn tab_bar(&self, _cx: &mut Context<Self>) -> AnyElement {
+        let name = if self.core.doc.title.text.trim().is_empty() { "文字文稿1".to_string() } else { self.core.doc.title.text.clone() };
+        div()
+            .flex_none()
+            .h(px(36.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .bg(crate::theme::c(crate::theme::craft::N100))
+            .border_b_1()
+            .border_color(Theme::line_border())
+            .child(tool_chip("wt-home", crate::settings::text("首页")))
+            .child(
+                div()
+                    .h(px(26.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded_t(px(4.))
+                    .bg(white())
+                    .text_size(px(12.))
+                    .text_color(Theme::text())
+                    .child(div().w(px(14.)).h(px(14.)).rounded(px(2.)).bg(Theme::primary_500()))
+                    .child(name),
+            )
+            .child(
+                div()
+                    .id("wt-new")
+                    .w(px(24.))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .text_size(px(14.))
+                    .text_color(Theme::text_caption())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Theme::fill_hover()))
+                    .child("+"),
+            )
+            .child(div().flex_1())
+            .child(div().text_size(px(12.)).text_color(Theme::text_disabled()).child("PureOffice"))
+            .into_any_element()
+    }
+
+    fn status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let parts = render::status_text(self);
+        let zoom = (self.zoom_used.get() / render::BASE_SCALE * 100.).round() / 100.;
+        let mut left = div().flex().items_center().gap(px(18.)).text_size(px(11.)).line_height(px(16.)).text_color(Theme::text_caption());
+        for p in parts {
+            left = left.child(p);
+        }
+        div()
+            .flex_none()
+            .h(px(26.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .border_t_1()
+            .border_color(Theme::line_border())
+            .bg(crate::theme::c(crate::theme::craft::N50))
+            .child(left)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(11.))
+                    .text_color(Theme::text_caption())
+                    .child(
+                        div()
+                            .id("wt-zoom-out")
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Theme::fill_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = (this.zoom_used() - 0.1).max(0.25);
+                                this.set_zoom(next, cx);
+                            }))
+                            .child("−"),
+                    )
+                    .child(format!("{:.0}%", zoom * 100.))
+                    .child(
+                        div()
+                            .id("wt-zoom-in")
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Theme::fill_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = (this.zoom_used() + 0.1).min(2.);
+                                this.set_zoom(next, cx);
+                            }))
+                            .child("+"),
+                    )
+                    .child(
+                        div()
+                            .id("wt-zoom-width")
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Theme::fill_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| this.set_zoom(0., cx)))
+                            .child("页宽"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 目录窗格 (M6): headings → level indent + page number, click to jump.
+    fn nav_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = div().flex().flex_col().gap(px(1.)).py(px(4.));
+        if self.toc.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(Theme::text_caption())
+                    .child(crate::settings::text("文档中没有标题。为段落设置“标题 1/2/3”样式后，会在这里显示文档结构。")),
+            );
+        } else {
+            for (i, e) in self.toc.iter().enumerate() {
+                let page = e.page;
+                list = list.child(
+                    div()
+                        .id(("nav-row", i))
+                        .h(px(23.))
+                        .pl(px(10. + (e.level.max(1) as f32 - 1.) * 12.))
+                        .pr(px(8.))
+                        .mx(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(px(3.))
+                        .text_size(px(11.5))
+                        .text_color(Theme::text())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Theme::fill_hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.goto_page(page, cx)))
+                        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(e.text.clone()))
+                        .child(div().flex_none().text_color(Theme::text_caption()).child(e.page.to_string())),
+                );
+            }
+        }
+        div()
+            .w(px(196.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(Theme::line_border())
+            .bg(Theme::window())
+            .child(
+                div()
+                    .h(px(28.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.))
+                    .text_color(Theme::text_caption())
+                    .child(crate::settings::text("导航")),
+            )
+            .child(div().id("nav-scroll").flex_1().min_h_0().overflow_y_scroll().child(list))
+            .into_any_element()
+    }
+
+    /// 编辑标记 (M6): ¶ at paragraph ends, · for spaces, → for tabs.
+    pub fn toggle_format_marks(&mut self, cx: &mut Context<Self>) {
+        self.format_marks = !self.format_marks;
+        cx.notify();
+    }
+
+    /// `ToggleNav` (status bar ｜ Ribbon 视图 › 导航): show/hide the TOC pane.
+    pub fn toggle_nav(&mut self, cx: &mut Context<Self>) {
+        self.nav_open = !self.nav_open;
+        cx.notify();
+    }
+
+    /// 写作区 right-click (M6): cut/copy/paste/plain paste/font/paragraph/
+    /// comment/link/clear formatting.
+    fn text_menu_el(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pos = self.text_menu?;
+        let item = |id: &'static str, label: &'static str, hint: &'static str| {
+            div()
+                .id(id)
+                .h(px(27.))
+                .mx(px(4.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(18.))
+                .rounded(px(4.))
+                .text_size(px(12.))
+                .text_color(Theme::text())
+                .cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover()))
+                .child(label)
+                .child(div().text_size(px(10.5)).text_color(Theme::text_caption()).child(hint))
+        };
+        Some(
+            deferred(
+                anchored()
+                    .anchor(Corner::TopLeft)
+                    .position(pos)
+                    .child(
+                        crate::ui::popover()
+                            .id("text-menu")
+                            .occlude()
+                            .w(px(220.))
+                            .py(px(4.))
+                            .children([
+                                item("tm-cut", "剪切", "⌘X").on_click(cx.listener(|this, _, _, cx| this.cut(cx))).into_any_element(),
+                                item("tm-copy", "复制", "⌘C").on_click(cx.listener(|this, _, _, cx| this.copy(cx))).into_any_element(),
+                                item("tm-paste", "粘贴", "⌘V").on_click(cx.listener(|this, _, _, cx| this.paste(cx))).into_any_element(),
+                                item("tm-paste-plain", "只粘贴文本", "⇧⌘V").on_click(cx.listener(|this, _, _, cx| this.paste_plain(cx))).into_any_element(),
+                                div().h(px(1.)).mx(px(8.)).my(px(3.)).bg(Theme::line_border()).into_any_element(),
+                                item("tm-font", "字体…", "⌘T").on_click(cx.listener(|this, _, window, cx| this.open_font_dialog(window, cx))).into_any_element(),
+                                item("tm-para", "段落…", "").on_click(cx.listener(|this, _, window, cx| this.open_para_dialog(window, cx))).into_any_element(),
+                                item("tm-comment", "插入批注", "⌥⌘M").on_click(cx.listener(|this, _, window, cx| this.open_comment_dialog(window, cx))).into_any_element(),
+                                item("tm-link", "超链接…", "⌘K").on_click(cx.listener(|this, _, window, cx| this.open_link_dialog(window, cx))).into_any_element(),
+                                item("tm-clear", "清除格式", "").on_click(cx.listener(|this, _, _, cx| this.clear_format(cx))).into_any_element(),
+                            ]),
+                    ),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
+    }
+
+    /// 表格 floating bar (M5/task-23): sits above the hovered / selected
+    /// table. Structure ops plus 标题/对齐/颜色/删除表格 (feature-map 7.12).
+    fn table_bar_el(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let table = self.core.cell_sel.map(|s| s.table).or(self.hover_table)?;
+        let (mut left, mut top): (Option<Pixels>, Option<Pixels>) = (None, None);
+        for h in self.cell_snapshot.iter().filter(|h| h.table == table) {
+            left = Some(left.map_or(h.bounds.left(), |v: Pixels| v.min(h.bounds.left())));
+            top = Some(top.map_or(h.bounds.top(), |v: Pixels| v.min(h.bounds.top())));
+        }
+        let op_btn_color = |id: &'static str, label: &'static str, borders: bool| {
+            div()
+                .id(id)
+                .h(px(22.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .rounded(px(3.))
+                .text_size(px(11.))
+                .text_color(Theme::text())
+                .cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover()))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.table_color_cmd(borders, None, cx)))
+        };
+        let (left, top) = (left?, top?);
+        let mk = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .h(px(22.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .rounded(px(3.))
+                .text_size(px(11.))
+                .text_color(Theme::text())
+                .cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover()))
+                .child(label)
+        };
+        let op_btn = |id, label, op: TableOp| mk(id, label).on_click(cx.listener(move |this, _, _, cx| this.table_op(op, cx)));
+        let cmd = |id, label, f: fn(&mut Self, &mut Context<Self>)| mk(id, label).on_click(cx.listener(move |this, _, _, cx| f(this, cx)));
+        Some(
+            deferred(
+                anchored()
+                    .anchor(Corner::TopLeft)
+                    .position(point(left, top - px(30.)))
+                    .child(
+                        crate::ui::popover()
+                            .id("table-bar")
+                            .flex()
+                            .gap(px(1.))
+                            .p(px(3.))
+                            .children([
+                                cmd("tb-hrow", "标题行", |this, cx| this.table_header_op(false, cx)).into_any_element(),
+                                cmd("tb-hcol", "标题列", |this, cx| this.table_header_op(true, cx)).into_any_element(),
+                                op_btn_color("tb-border", "边框色", true).into_any_element(),
+                                op_btn_color("tb-fill", "底纹", false).into_any_element(),
+                                op_btn("tb-merge", "合并", TableOp::Merge).into_any_element(),
+                                op_btn("tb-split", "拆分", TableOp::Split).into_any_element(),
+                                op_btn("tb-row", "＋行", TableOp::InsertRowBelow).into_any_element(),
+                                op_btn("tb-col", "＋列", TableOp::InsertColRight).into_any_element(),
+                                op_btn("tb-delr", "−行", TableOp::DeleteRow).into_any_element(),
+                                op_btn("tb-delc", "−列", TableOp::DeleteCol).into_any_element(),
+                                op_btn("tb-even", "均分", TableOp::Distribute).into_any_element(),
+                                cmd("tb-vtop", "顶部对齐", |this, cx| this.table_valign_op(None, cx)).into_any_element(),
+                                cmd("tb-vmid", "垂直居中", |this, cx| this.table_valign_op(Some("middle"), cx)).into_any_element(),
+                                cmd("tb-vbot", "底部对齐", |this, cx| this.table_valign_op(Some("bottom"), cx)).into_any_element(),
+                                cmd("tb-border", "边框颜色", |this, cx| this.table_palette_op(true, cx)).into_any_element(),
+                                cmd("tb-bg", "单元格背景", |this, cx| this.table_palette_op(false, cx)).into_any_element(),
+                                op_btn("tb-del", "删除表格", TableOp::DeleteTable).into_any_element(),
+                            ]),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
+    /// The swatch panel the table bar's 边框颜色 / 单元格背景 opens.
+    fn table_palette_el(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let borders = self.cell_palette?;
+        let table = self.bar_table()?;
+        let (mut left, mut top): (Option<Pixels>, Option<Pixels>) = (None, None);
+        for h in self.cell_snapshot.iter().filter(|h| h.table == table) {
+            left = Some(left.map_or(h.bounds.left(), |v: Pixels| v.min(h.bounds.left())));
+            top = Some(top.map_or(h.bounds.top(), |v: Pixels| v.min(h.bounds.top())));
+        }
+        let (left, top) = (left?, top?);
+        let sw = |i: usize, name: Option<&'static str>, fill: Option<Hsla>| {
+            div()
+                .id(("tbsw", i))
+                .w(px(20.))
+                .h(px(20.))
+                .rounded(px(3.))
+                .border_1()
+                .border_color(Theme::line_border())
+                .cursor_pointer()
+                .hover(|s| s.border_color(Theme::text_caption()))
+                .when_some(fill, |d, c| d.bg(c))
+                .on_click(cx.listener(move |this, _, _, cx| this.table_color_op(name.map(|n| ColorName(n.to_string())), cx)))
+        };
+        let mut grid = div().flex().flex_wrap().gap(px(4.));
+        for (i, name) in theme::CELL_BG_COLORS.iter().enumerate() {
+            let fill = name.and_then(|n| if borders { theme::callout_border_swatch(n) } else { theme::bg_swatch(n) });
+            grid = grid.child(sw(i, *name, fill));
+        }
+        Some(
+            deferred(
+                anchored()
+                    .anchor(Corner::TopLeft)
+                    .position(point(left, top - px(4.)))
+                    .child(
+                        crate::ui::popover()
+                            .id("cell-palette")
+                            .occlude()
+                            .w(px(196.))
+                            .p(px(8.))
+                            .child(grid),
+                    ),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
+    }
+
+    /// 图片 right-click menu (7.12): zoom / reset / delete on the selected
+    /// image (`block_sel`, set by the click that opened it).
+    fn image_menu_el(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pos = self.img_menu?;
+        let item = |id: &'static str, label: &'static str, op: ImageOp| {
+            div()
+                .id(id)
+                .h(px(28.))
+                .mx(px(4.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .text_size(px(12.))
+                .text_color(Theme::text())
+                .cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover()))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.image_op(op, cx)))
+        };
+        Some(
+            deferred(
+                anchored()
+                    .anchor(Corner::TopLeft)
+                    .position(pos)
+                    .child(
+                        crate::ui::popover()
+                            .id("image-menu")
+                            .occlude()
+                            .w(px(170.))
+                            .py(px(4.))
+                            .children([
+                                item("im-zoom-in", "放大图片 (+25%)", ImageOp::ZoomIn).into_any_element(),
+                                item("im-zoom-out", "缩小图片 (-20%)", ImageOp::ZoomOut).into_any_element(),
+                                item("im-reset", "重置大小", ImageOp::Reset).into_any_element(),
+                                div().h(px(1.)).mx(px(8.)).my(px(3.)).bg(Theme::line_border()).into_any_element(),
+                                item("im-del", "删除图片", ImageOp::Delete).into_any_element(),
+                            ]),
+                    ),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
+    }
+
+    /// 图片 floating bar (7.12): sits above the selected image. 添加描述 /
+    /// 编辑描述 opens the caption dialog (描述 == 题注文本 in this app).
+    fn image_bar_el(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.selected_image()?;
+        if !self.core.in_block_mode() {
+            return None;
+        }
+        let hit = self.img_snapshot.iter().find(|h| h.id == id)?;
+        let at = hit.bounds.origin;
+        let caption = self.core.block(id).and_then(|b| match &b.kind {
+            crate::model::BlockKind::Image { caption, .. } => caption.clone(),
+            _ => None,
+        });
+        let desc = if caption.as_deref().is_some_and(|c| !c.is_empty()) { "编辑描述" } else { "添加描述" };
+        let btn = |id: &'static str, label: SharedString, op: ImageOp| {
+            div()
+                .id(id)
+                .h(px(22.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .rounded(px(3.))
+                .text_size(px(11.))
+                .text_color(Theme::text())
+                .cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover()))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.image_op_win(op, window, cx)))
+        };
+        Some(
+            deferred(
+                anchored()
+                    .anchor(Corner::TopLeft)
+                    .position(point(at.x, at.y - px(30.)))
+                    .child(
+                        crate::ui::popover()
+                            .id("image-bar")
+                            .flex()
+                            .gap(px(1.))
+                            .p(px(3.))
+                            .children([
+                                btn("ib-reset", "重置图片".into(), ImageOp::Reset).into_any_element(),
+                                btn("ib-desc", desc.into(), ImageOp::Caption).into_any_element(),
+                                btn("ib-center", "居中".into(), ImageOp::Center).into_any_element(),
+                                btn("ib-right", "右对齐".into(), ImageOp::Right).into_any_element(),
+                            ]),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
+    /// 表格 context menu (right-click on a cell): structure edits.
+    fn table_menu_el(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (pos, _table, _row, _col) = self.table_menu?;
+        let item = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .h(px(28.))
+                .mx(px(4.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .text_size(px(12.))
+                .text_color(Theme::text())
+                .cursor_pointer()
+                .hover(|s| s.bg(Theme::fill_hover()))
+                .child(label)
+        };
+        Some(
+            deferred(
+                anchored()
+                    .anchor(Corner::TopLeft)
+                    .position(pos)
+                    .child(
+                        crate::ui::popover()
+                            .id("table-menu")
+                            .occlude()
+                            .w(px(180.))
+                            .py(px(4.))
+                            .children([
+                                item("tm-row-above", "上方插入行").on_click(cx.listener(|this, _, _, cx| this.table_row_op(true, false, cx))).into_any_element(),
+                                item("tm-row-below", "下方插入行").on_click(cx.listener(|this, _, _, cx| this.table_row_op(true, true, cx))).into_any_element(),
+                                item("tm-col-left", "左侧插入列").on_click(cx.listener(|this, _, _, cx| this.table_col_op(true, false, cx))).into_any_element(),
+                                item("tm-col-right", "右侧插入列").on_click(cx.listener(|this, _, _, cx| this.table_col_op(true, true, cx))).into_any_element(),
+                                item("tm-row-del", "删除行").on_click(cx.listener(|this, _, _, cx| this.table_row_op(false, false, cx))).into_any_element(),
+                                item("tm-col-del", "删除列").on_click(cx.listener(|this, _, _, cx| this.table_col_op(false, false, cx))).into_any_element(),
+                                item("tm-merge", "合并单元格").on_click(cx.listener(|this, _, _, cx| this.table_merge_op(cx))).into_any_element(),
+                                item("tm-split", "拆分单元格").on_click(cx.listener(|this, _, _, cx| this.table_split_op(cx))).into_any_element(),
+                                item("tm-distribute", "均分列宽").on_click(cx.listener(|this, _, _, cx| this.table_distribute_op(cx))).into_any_element(),
+                                div().h(px(1.)).mx(px(8.)).my(px(3.)).bg(Theme::line_border()).into_any_element(),
+                                item("tm-del", "删除表格").on_click(cx.listener(|this, _, _, cx| this.table_op(TableOp::DeleteTable, cx))).into_any_element(),
+                            ]),
+                    ),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
+    }
+
+    fn page_area(&self, zoom: f32, cx: &mut Context<Self>) -> AnyElement {
+        let pages = render::render_pages(self, zoom, cx);
+        let entity = cx.entity();
+        let focus = self.focus.clone();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .bg(render::desk())
+            .child(
+                div()
+                    .id("writer-pages")
+                    .size_full()
+                    .relative() // M2-comment: the rail anchors against this
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(pages)
+                    .children(self.comment_rail(zoom, cx)),
+            )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element()
+    }
+}
+
+fn tool_chip(id: &'static str, label: &'static str) -> AnyElement {
+    div()
+        .id(id)
+        .h(px(26.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .rounded(px(4.))
+        .text_size(px(12.))
+        .text_color(Theme::text())
+        .cursor_pointer()
+        .hover(|s| s.bg(Theme::fill_hover()))
+        .child(label)
+        .into_any_element()
+}
+
+impl Render for WriterView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.unit_ix.borrow_mut().clear();
+        {
+            let mut order = self.unit_ix.borrow_mut();
+            for (i, u) in self.core.units().into_iter().enumerate() {
+                order.insert(u.id, i);
+            }
+        }
+        if self.pages_stale || self.pages.pages.is_empty() {
+            self.repaginate(window);
+        }
+        // Filled again while painting; clicks read last frame's positions.
+        self.line_hits.borrow_mut().clear();
+        self.cell_snapshot = self.cell_hits.borrow().clone();
+        self.cell_hits.borrow_mut().clear();
+        self.img_snapshot = self.img_hits.borrow().clone();
+        self.img_hits.borrow_mut().clear();
+        let viewport = window.viewport_size();
+        let pane = (f32::from(viewport.width), f32::from(viewport.height) - ribbon::TABS_H - ribbon::BODY_H - 36. - 26.);
+        let page = self.setup.size_px();
+        // `zoom` is the displayed percentage; the page is laid out at 72 dpi.
+        let zoom = if self.zoom > 0. { self.zoom } else { render::fit_page(pane, page) };
+        let scale = zoom * render::BASE_SCALE;
+        self.zoom_used.set(scale);
+        if std::mem::take(&mut self.autoscroll_pending) {
+            self.ensure_caret_visible(scale);
+        }
+        // A Word page is paper: it stays light even when the app is dark.
+        crate::theme::light(|| {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .font_family(theme::UI_FONT)
+                .text_color(Theme::text())
+                .bg(render::desk())
+                .track_focus(&self.focus)
+                .key_context("Writer")
+                .on_action(cx.listener(|this, _: &MoveLeft, _, cx| this.step(false, false, cx)))
+                .on_action(cx.listener(|this, _: &MoveRight, _, cx| this.step(true, false, cx)))
+                .on_action(cx.listener(|this, _: &MoveUp, window, cx| this.step_line(false, false, window, cx)))
+                .on_action(cx.listener(|this, _: &MoveDown, window, cx| this.step_line(true, false, window, cx)))
+                .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.step(false, true, cx)))
+                .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.step(true, true, cx)))
+                .on_action(cx.listener(|this, _: &SelectUp, window, cx| this.step_line(false, true, window, cx)))
+                .on_action(cx.listener(|this, _: &SelectDown, window, cx| this.step_line(true, true, window, cx)))
+                .on_action(cx.listener(|this, _: &LineStart, _, cx| this.line_edge(false, false, cx)))
+                .on_action(cx.listener(|this, _: &LineEnd, _, cx| this.line_edge(true, false, cx)))
+                .on_action(cx.listener(|this, _: &Backspace, _, cx| this.backspace(cx)))
+                .on_action(cx.listener(|this, _: &Delete, _, cx| this.delete_forward(cx)))
+                .on_action(cx.listener(|this, _: &Enter, _, cx| this.enter(cx)))
+                .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
+                .on_action(cx.listener(|this, _: &Redo, _, cx| this.redo(cx)))
+                .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
+                .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
+                .on_action(cx.listener(|this, _: &Cut, _, cx| this.cut(cx)))
+                .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
+                .on_action(cx.listener(|this, _: &Bold, _, cx| this.bold(cx)))
+                .on_action(cx.listener(|this, _: &Italic, _, cx| this.italic(cx)))
+                .on_action(cx.listener(|this, _: &Underline, _, cx| this.underline(cx)))
+                .on_action(cx.listener(|this, _: &Strike, _, cx| this.strike(cx)))
+                .on_action(cx.listener(|this, _: &AddComment, window, cx| this.comment_at_caret(window, cx)))
+                .on_action(cx.listener(|this, _: &TableInsertRowBelow, _, cx| this.table_op(TableOp::InsertRowBelow, cx)))
+                .on_action(cx.listener(|this, _: &TableInsertColRight, _, cx| this.table_op(TableOp::InsertColRight, cx)))
+                .on_action(cx.listener(|this, _: &TableDeleteRow, _, cx| this.table_op(TableOp::DeleteRow, cx)))
+                .on_action(cx.listener(|this, _: &TableDeleteCol, _, cx| this.table_op(TableOp::DeleteCol, cx)))
+                .on_action(cx.listener(|this, _: &TableMerge, _, cx| this.table_op(TableOp::Merge, cx)))
+                .on_action(cx.listener(|this, _: &TableSplit, _, cx| this.table_op(TableOp::Split, cx)))
+                .on_action(cx.listener(|this, _: &Heading1, _, cx| this.set_heading(Some(1), cx)))
+                .on_action(cx.listener(|this, _: &Heading2, _, cx| this.set_heading(Some(2), cx)))
+                .on_action(cx.listener(|this, _: &Heading3, _, cx| this.set_heading(Some(3), cx)))
+                .on_action(cx.listener(|this, _: &BodyText, _, cx| this.set_heading(None, cx)))
+                .on_action(cx.listener(|this, _: &DismissTableMenu, _, cx| {
+                    let closed = this.table_menu.take().is_some()
+                        | this.text_menu.take().is_some()
+                        | this.img_menu.take().is_some()
+                        | this.cell_palette.take().is_some()
+                        | this.brush.take().is_some();
+                    this.brush_sticky = false;
+                    if this.hf_edit.is_some() {
+                        this.end_hf_edit(cx);
+                    }
+                    if closed {
+                        cx.notify();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &GrowFont, _, cx| this.grow_font(2., cx)))
+                .on_action(cx.listener(|this, _: &ShrinkFont, _, cx| this.grow_font(-2., cx)))
+                // The office menus dispatch the editor's actions.
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Bold, _, cx| this.bold(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Italic, _, cx| this.italic(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Underline, _, cx| this.underline(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Strike, _, cx| this.strike(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::SelectAll, _, cx| this.select_all(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Undo, _, cx| this.undo(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Redo, _, cx| this.redo(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Cut, _, cx| this.cut(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Copy, _, cx| this.copy(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Paste, _, cx| this.paste(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Copy, _, cx| this.copy(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Cut, _, cx| this.cut(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Paste, _, cx| this.paste(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Undo, _, cx| this.undo(cx)))
+                .on_action(cx.listener(|this, _: &crate::editor::keymap::Redo, _, cx| this.redo(cx)))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+                .on_mouse_move(cx.listener(Self::on_mouse_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                .when(!self.embedded, |d| d.child(self.tab_bar(cx)))
+                // The shell owns the Ribbon when the view is embedded (M3/D1).
+                .when(!self.embedded, |d| d.child(ribbon::render_ribbon(self, cx)))
+                .when_some(self.find.clone(), |d, bar| d.child(bar))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .when(self.nav_open, |d| d.child(self.nav_pane(cx)))
+                        .child(self.page_area(scale, cx)),
+                )
+                // The shell draws the status bar when the view is embedded.
+                .when(!self.embedded, |d| d.child(self.status_bar(cx)))
+                .children(self.table_bar_el(cx))
+                .children(self.table_palette_el(cx))
+                .children(self.table_menu_el(cx))
+                .children(self.table_palette_el(cx))
+                .children(self.text_menu_el(cx))
+                .children(self.image_menu_el(cx))
+                .children(self.image_bar_el(cx))
+                .child(self.dialogs.clone())
+        })
+    }
+}
+
+impl EntityInputHandler for WriterView {
+    fn text_for_range(&mut self, _range: std::ops::Range<usize>, _adjusted: &mut Option<std::ops::Range<usize>>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(&mut self, _ignore_disabled_input: bool, _window: &mut Window, _cx: &mut Context<Self>) -> Option<UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    fn replace_text_in_range(&mut self, _range: Option<std::ops::Range<usize>>, text: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_text(text, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_text(new_text, cx);
+    }
+
+    fn bounds_for_range(&mut self, _range_utf16: std::ops::Range<usize>, _element_bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(&mut self, _point: Point<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+}
+
+/// Next grapheme boundary after `offset` (the core exports the other direction).
+fn next_grapheme(text: &str, offset: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.grapheme_indices(true).map(|(i, g)| i + g.len()).find(|i| *i > offset).unwrap_or(text.len())
+}
+
+/// The document PureOffice would open on launch: the most recently modified
+/// library entry, with its 页面设置; a blank page when the library is empty.
+fn open_initial(cx: &mut Context<WriterView>) -> (Document, Option<PathBuf>, PageSetup) {
+    let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+        return (Document::default(), None, PageSetup::default());
+    };
+    let entries = store.list();
+    for e in entries.iter().filter(|e| e.meta.folder.is_none()) {
+        if let Ok(doc) = store.load(&e.id) {
+            return (doc, None, e.meta.page.clone());
+        }
+    }
+    (Document::default(), None, PageSetup::default())
+}

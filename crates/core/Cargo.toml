@@ -1,0 +1,39 @@
+# The document engine: model, DocxXML, the editing core, the library on
+# disk, import and export. No GPUI, so it builds and tests on its own.
+[package]
+name = "pureoffice_core"
+version = "0.1.0"
+edition = "2024"
+description = "The document engine behind PureOffice: model, DocxXML, editing core, library, docx"
+license = "MIT"
+readme = "../../README.md"
+authors = ["PureOffice"]
+
+[dependencies]
+anyhow = "1.0.104"
+dirs = "7.0.0"
+quick-xml = "0.37"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+unicode-segmentation = "1.13.3"
+uuid = { version = "1.28.0", features = ["v4"] }
+rustc-hash = "2.1"
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# zip's `deflate-flate2` pulls flate2 without a compression backend; the pure
+# Rust one keeps the build dependency-free of system zlib (added by office-plan).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# OMML export (src/docx/omml.rs): the same KaTeX crate the app previews with;
+# only its parse tree is used (LaTeX → OMML). Same version as the app.
+katex-rs = { version = "0.3", default-features = false }
+
+# PDF export (src/pdf.rs): Quartz PDFContext + NSAttributedString text, macOS only.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "=0.10.0"
+core-graphics = "0.24"
+foreign-types = "0.5"
+objc = "0.2"
+
+[lints]
+workspace = true

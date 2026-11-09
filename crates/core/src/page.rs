@@ -1,0 +1,408 @@
+//! Page geometry: paper, margins, header/footer and the unit conversions the
+//! writer, the DOCX exporter and the PDF exporter all share. No GPUI here.
+//!
+//! Units: the model works in px at 96 dpi (1 in = 96 px); DOCX wants twips
+//! (1 in = 1440 twips, so 1 px = 15 twips); printing wants points (1 pt =
+//! 96/72 px). A4 in twips is 11906 × 16838 and Word's default margins are
+//! 1440 / 1800 twips — the same numbers PureOffice writes into `w:pgMar`.
+
+use serde::{Deserialize, Serialize};
+
+/// 96 dpi: one inch is 1440 twips and 96 px.
+pub const TWIPS_PER_PX: f32 = 15.;
+pub const PX_PER_PT: f32 = 96. / 72.;
+/// mm → px at 96 dpi.
+pub const PX_PER_MM: f32 = 96. / 25.4;
+
+pub fn px_to_twips(px: f32) -> i32 {
+    (px * TWIPS_PER_PX).round() as i32
+}
+
+pub fn twips_to_px(tw: i32) -> f32 {
+    tw as f32 / TWIPS_PER_PX
+}
+
+pub fn px_to_pt(px: f32) -> f32 {
+    px / PX_PER_PT
+}
+
+pub fn pt_to_px(pt: f32) -> f32 {
+    pt * PX_PER_PT
+}
+
+pub fn mm_to_px(mm: f32) -> f32 {
+    mm * PX_PER_MM
+}
+
+pub fn px_to_mm(px: f32) -> f32 {
+    px / PX_PER_MM
+}
+
+/// Paper sizes, in millimetres (the list PureOffice's 页面布局 offers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Paper {
+    #[default]
+    A4,
+    A3,
+    A5,
+    /// B5 (JIS): 182 × 257 mm.
+    B5,
+    /// 16 开: 184 × 260 mm.
+    K16,
+    Letter,
+    Legal,
+}
+
+impl Paper {
+    /// (width, height) in mm, portrait.
+    pub fn mm(self) -> (f32, f32) {
+        match self {
+            Paper::A4 => (210., 297.),
+            Paper::A3 => (297., 420.),
+            Paper::A5 => (148., 210.),
+            Paper::B5 => (182., 257.),
+            Paper::K16 => (184., 260.),
+            Paper::Letter => (215.9, 279.4),
+            Paper::Legal => (215.9, 355.6),
+        }
+    }
+
+    /// The label the Ribbon shows (`A4`, `16 开`, …).
+    pub fn label(self) -> &'static str {
+        match self {
+            Paper::A4 => "A4",
+            Paper::A3 => "A3",
+            Paper::A5 => "A5",
+            Paper::B5 => "B5",
+            Paper::K16 => "16 开",
+            Paper::Letter => "Letter",
+            Paper::Legal => "Legal",
+        }
+    }
+
+    /// Portrait size in px at 96 dpi.
+    pub fn px(self) -> (f32, f32) {
+        let (w, h) = self.mm();
+        (mm_to_px(w), mm_to_px(h))
+    }
+}
+
+/// Page margins, in px at 96 dpi. `header`/`footer` are the distances from the
+/// paper edge to the header/footer baseline area.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Margins {
+    pub top: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
+    /// 1.5 cm, Word's default (`w:pgMar/@w:header` = 850 twips).
+    pub header: f32,
+    /// 1.75 cm, Word's default (`w:pgMar/@w:footer` = 992 twips).
+    pub footer: f32,
+}
+
+impl Default for Margins {
+    fn default() -> Self {
+        // Word zh-CN 默认：上下 2.54 cm，左右 3.17 cm；页眉 1.5 cm，页脚 1.75 cm。
+        Margins { top: 96., bottom: 96., left: 120., right: 120., header: 850. / TWIPS_PER_PX, footer: 992. / TWIPS_PER_PX }
+    }
+}
+
+impl Margins {
+    pub fn all(px: f32) -> Self {
+        Margins { top: px, bottom: px, left: px, right: px, ..Default::default() }
+    }
+
+    pub fn from_mm(top: f32, bottom: f32, left: f32, right: f32) -> Self {
+        Margins { top: mm_to_px(top), bottom: mm_to_px(bottom), left: mm_to_px(left), right: mm_to_px(right), ..Default::default() }
+    }
+
+    /// The presets are Word's twip values, so a round trip through DOCX keeps
+    /// them exact (`1440` / `1800`, not `1440` / `1803`).
+    pub fn from_twips(top: i32, bottom: i32, left: i32, right: i32) -> Self {
+        Margins { top: twips_to_px(top), bottom: twips_to_px(bottom), left: twips_to_px(left), right: twips_to_px(right), ..Default::default() }
+    }
+
+    /// 普通：上下 2.54 / 左右 3.18 cm（Word 1440 / 1800 twips）.
+    pub fn normal() -> Self {
+        Self::from_twips(1440, 1440, 1800, 1800)
+    }
+
+    /// 窄：四周 1.27 cm（720 twips）.
+    pub fn narrow() -> Self {
+        Self::from_twips(720, 720, 720, 720)
+    }
+
+    /// 适中：上下 2.54 / 左右 1.91 cm（1440 / 1080 twips）.
+    pub fn moderate() -> Self {
+        Self::from_twips(1440, 1440, 1080, 1080)
+    }
+
+    /// 宽：上下 2.54 / 左右 5.08 cm（1440 / 2880 twips）.
+    pub fn wide() -> Self {
+        Self::from_twips(1440, 1440, 2880, 2880)
+    }
+
+    /// 公文（GB/T 9704）：上 3.7 / 下 3.5 / 左 2.8 / 右 2.6 cm.
+    pub fn gongwen() -> Self {
+        Self::from_twips(2098, 1984, 1587, 1474)
+    }
+
+    /// The label for the 页边距 dropdown.
+    pub fn label(&self) -> &'static str {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        if near(self.top, 96.) && near(self.left, 120.) {
+            "普通"
+        } else if near(self.top, 48.) && near(self.left, 48.) {
+            "窄"
+        } else if near(self.top, 96.) && near(self.left, 72.) {
+            "适中"
+        } else if near(self.top, 96.) && near(self.left, 192.) {
+            "宽"
+        } else {
+            "自定义"
+        }
+    }
+}
+
+/// 页眉 / 页脚: one line of text, optionally with the page number.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HeaderFooter {
+    /// `{page}` / `{total}` are substituted when drawn and exported.
+    pub text: String,
+    /// Draw/emit the page number field as well.
+    pub page_number: bool,
+    /// "left" | "center" | "right".
+    pub align: String,
+}
+
+impl HeaderFooter {
+    pub fn centered(number: bool) -> Self {
+        HeaderFooter { text: String::new(), page_number: number, align: "center".into() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && !self.page_number
+    }
+
+    /// The line as displayed for page `page` of `total`.
+    pub fn render(&self, page: usize, total: usize) -> String {
+        let mut out = self.text.replace("{page}", &page.to_string()).replace("{total}", &total.to_string());
+        if self.page_number {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            out.push_str(&format!("{page}"));
+        }
+        out
+    }
+
+    /// M9: `text` may carry `\n` — the painter lays out each line and the
+    /// band grows by line count. The page number stays on the last line.
+    pub fn render_lines(&self, page: usize, total: usize) -> Vec<String> {
+        self.render(page, total).split('\n').map(|s| s.to_string()).collect()
+    }
+
+    /// M9: line count the band needs (for its on-screen height).
+    pub fn line_count(&self) -> usize {
+        self.text.lines().count().max(1)
+    }
+}
+
+/// Everything about a page that is not the document body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PageSetup {
+    pub paper: Paper,
+    /// false: 横向 (width and height swap).
+    pub portrait: bool,
+    pub margins: Margins,
+    pub header: HeaderFooter,
+    pub footer: HeaderFooter,
+    /// 首页不同 (`w:titlePg`).
+    pub title_page: bool,
+    /// 奇偶页不同 (`w:evenAndOddHeaders` in settings.xml). When true, Word
+    /// shows `header`/`footer` on odd pages and `header_even`/`footer_even`
+    /// on even pages.
+    pub even_odd: bool,
+    /// Even-page header/footer (`w:type="even"` references). Inert unless
+    /// `even_odd`; `header` keeps covering every page when off.
+    pub header_even: HeaderFooter,
+    pub footer_even: HeaderFooter,
+}
+
+impl Default for PageSetup {
+    fn default() -> Self {
+        PageSetup {
+            paper: Paper::A4,
+            portrait: true,
+            margins: Margins::default(),
+            header: HeaderFooter::default(),
+            footer: HeaderFooter::centered(true),
+            title_page: false,
+            even_odd: false,
+            header_even: HeaderFooter::default(),
+            footer_even: HeaderFooter::default(),
+        }
+    }
+}
+
+/// The twips `w:sectPr` needs, in the order DOCX writes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SectPr {
+    pub pg_w: i32,
+    pub pg_h: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub left: i32,
+    pub header: i32,
+    pub footer: i32,
+}
+
+impl PageSetup {
+    /// Paper size in px, honouring the orientation.
+    pub fn size_px(&self) -> (f32, f32) {
+        let (w, h) = self.paper.px();
+        if self.portrait { (w, h) } else { (h, w) }
+    }
+
+    /// Text column width in px (paper minus left/right margins).
+    pub fn content_w(&self) -> f32 {
+        (self.size_px().0 - self.margins.left - self.margins.right).max(0.)
+    }
+
+    /// Text column height in px (paper minus top/bottom margins). Headers and
+    /// footers live inside the margins, so they do not shrink this.
+    pub fn content_h(&self) -> f32 {
+        (self.size_px().1 - self.margins.top - self.margins.bottom).max(0.)
+    }
+
+    /// "A4 (21.0 × 29.7 厘米)" for the Ribbon's 当前 summary.
+    pub fn summary(&self) -> String {
+        let (w, h) = self.paper.mm();
+        let (l, r, t, b) = (px_to_mm(self.margins.left), px_to_mm(self.margins.right), px_to_mm(self.margins.top), px_to_mm(self.margins.bottom));
+        format!(
+            "纸张: {} ({:.1} × {:.1} 厘米)\n上下边距: {:.2} / {:.2} 厘米\n左右边距: {:.2} / {:.2} 厘米",
+            self.paper.label(),
+            w / 10.,
+            h / 10.,
+            t / 10.,
+            b / 10.,
+            l / 10.,
+            r / 10.,
+        )
+    }
+
+    /// The `w:pgSz` / `w:pgMar` numbers (PureOffice writes 11906 × 16838 and
+    /// 1440 / 1800 / 850 / 992 for the defaults).
+    pub fn sect_pr(&self) -> SectPr {
+        let (w, h) = self.size_px();
+        SectPr {
+            pg_w: px_to_twips(w),
+            pg_h: px_to_twips(h),
+            top: px_to_twips(self.margins.top),
+            right: px_to_twips(self.margins.right),
+            bottom: px_to_twips(self.margins.bottom),
+            left: px_to_twips(self.margins.left),
+            header: px_to_twips(self.margins.header),
+            footer: px_to_twips(self.margins.footer),
+        }
+    }
+
+    /// True for the stock A4 setup — lets `Meta` skip writing the default.
+    pub fn is_word_default(&self) -> bool {
+        *self == PageSetup::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn px_and_twips_round_trip() {
+        assert_eq!(px_to_twips(96.), 1440);
+        assert_eq!(px_to_twips(120.), 1800);
+        assert!((twips_to_px(1440) - 96.).abs() < 1e-4);
+        assert!((px_to_pt(96.) - 72.).abs() < 1e-4);
+        assert!((pt_to_px(72.) - 96.).abs() < 1e-4);
+        assert!((mm_to_px(25.4) - 96.).abs() < 1e-3);
+        assert!((px_to_mm(96.) - 25.4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a4_is_11906_by_16838_twips() {
+        let s = PageSetup::default().sect_pr();
+        assert_eq!((s.pg_w, s.pg_h), (11906, 16838));
+        assert_eq!((s.top, s.bottom, s.left, s.right), (1440, 1440, 1800, 1800));
+        assert_eq!((s.header, s.footer), (850, 992));
+    }
+
+    #[test]
+    fn a4_content_box() {
+        let p = PageSetup::default();
+        let (w, h) = p.size_px();
+        assert!((w - 793.7).abs() < 0.5, "A4 width {w}");
+        assert!((h - 1122.5).abs() < 0.5, "A4 height {h}");
+        assert!((p.content_w() - (w - 240.)).abs() < 1e-3);
+        assert!((p.content_h() - (h - 192.)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn landscape_swaps_the_sides() {
+        let mut p = PageSetup::default();
+        let portrait = p.size_px();
+        p.portrait = false;
+        let landscape = p.size_px();
+        assert_eq!((landscape.0, landscape.1), (portrait.1, portrait.0));
+        assert!(p.sect_pr().pg_w > p.sect_pr().pg_h);
+    }
+
+    #[test]
+    fn margin_presets_match_word() {
+        assert_eq!(Margins::normal().label(), "普通");
+        assert_eq!(Margins::narrow().label(), "窄");
+        assert_eq!(Margins::moderate().label(), "适中");
+        assert_eq!(Margins::wide().label(), "宽");
+        assert_eq!(Margins::gongwen().label(), "自定义");
+        assert_eq!(px_to_twips(Margins::narrow().top), 720); // 1.27 cm
+        assert_eq!(px_to_twips(Margins::moderate().left), 1080); // 1.91 cm
+    }
+
+    #[test]
+    fn footer_page_number() {
+        let mut f = HeaderFooter::centered(true);
+        assert_eq!(f.render(1, 3), "1");
+        assert_eq!(f.render(2, 3), "2");
+        f.text = "第 {page} 页，共 {total} 页".into();
+        f.page_number = false;
+        assert_eq!(f.render(2, 3), "第 2 页，共 3 页");
+        assert!(HeaderFooter::default().is_empty());
+    }
+
+    #[test]
+    fn serde_round_trip_and_missing_fields() {
+        let p = PageSetup::default();
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<PageSetup>(&json).unwrap(), p);
+        // An older index.json has no page setup at all.
+        assert_eq!(serde_json::from_str::<PageSetup>("{}").unwrap(), PageSetup::default());
+        // A partial object keeps the defaults for what it omits.
+        let partial: PageSetup = serde_json::from_str(r#"{"paper":"a3","portrait":false}"#).unwrap();
+        assert_eq!(partial.paper, Paper::A3);
+        assert!(!partial.portrait);
+        assert_eq!(partial.margins, Margins::default());
+    }
+
+    #[test]
+    fn default_is_the_stock_setup() {
+        let mut p = PageSetup::default();
+        assert!(p.is_word_default());
+        p.margins = Margins::narrow();
+        assert!(!p.is_word_default());
+    }
+}

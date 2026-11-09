@@ -1,0 +1,15 @@
+/target
+/dist
+/dist-preview
+.DS_Store
+/archive/
+/guides/*
+!/guides/library/
+!/guides/src/
+!/guides/assets/
+!/guides/build.py
+!/guides/shots/
+!/guides/backdrop.swift
+
+/dist-release.*
+.wrangler/

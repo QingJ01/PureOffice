@@ -1,0 +1,7 @@
+{
+  "name": "个人简历",
+  "desc": "基本信息、教育与工作经历",
+  "thumb": ["title", "accent-bar", "table", "accent-bar", "lines"],
+  "font": "宋体 五号",
+  "page_setup": { "paper": "a4", "portrait": true }
+}

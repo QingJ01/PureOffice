@@ -1,0 +1,7 @@
+{
+  "name": "学术论文",
+  "desc": "摘要、关键词、章节与公式",
+  "thumb": ["title", "lines", "accent-bar", "lines", "lines"],
+  "font": "宋体 五号",
+  "page_setup": { "paper": "a4", "portrait": true }
+}

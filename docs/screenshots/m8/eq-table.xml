@@ -1,0 +1,16 @@
+<title>公式表格测试</title>
+<p>单元格内的公式渲染</p>
+<table>
+  <colgroup><col width="150"/><col width="150"/></colgroup>
+  <tbody>
+    <tr>
+      <td><p><latex>E=mc^2</latex></p></td>
+      <td><p><latex>\frac{a+b}{c}</latex></p></td>
+    </tr>
+    <tr>
+      <td><p><latex>\begin{equation}x=\frac{-b\pm\sqrt{b^2-4ac}}{2a}\end{equation}</latex></p></td>
+      <td><p>质能方程 <latex>E=mc^2</latex> 成立</p></td>
+    </tr>
+  </tbody>
+</table>
+<p>表格之后</p>

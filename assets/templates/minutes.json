@@ -1,0 +1,7 @@
+{
+  "name": "会议纪要",
+  "desc": "会议信息表、议题与决议、待办事项",
+  "thumb": ["title", "table", "accent-bar", "lines"],
+  "font": "宋体 五号",
+  "page_setup": { "paper": "a4", "portrait": true }
+}

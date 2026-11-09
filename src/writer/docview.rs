@@ -1,0 +1,651 @@
+//! `DocView` for [`WriterView`]: how the office shell opens, titles, saves and
+//! backs up a writing-mode document, plus the dialog results and the
+//! `writer::*` / `editor::*` action handlers the shell's menus dispatch.
+//!
+//! Kept apart from `mod.rs` so the view stays a view: everything here is
+//! plumbing between `office::{DocOpen, DocView, DocViewEvent}`, `pureoffice_core` and
+//! `writer::dialogs`.
+
+use super::dialogs::{DialogEvent, DialogResult};
+use super::{images, layout, render, ImageOp, WriterView};
+use crate::editor::core::{Core, EditKind, Pos, Selection};
+use crate::model::{Align, Block, BlockKind, Document, Marks, RichText};
+use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
+use crate::page::PageSetup;
+use gpui::*;
+use std::cell::Cell;
+use std::path::PathBuf;
+
+/// The metadata sidecar next to `assets/templates/{id}.xml`.
+#[derive(serde::Deserialize, Default)]
+struct TemplateMeta {
+    #[serde(default)]
+    page_setup: PageSetup,
+}
+
+fn template_meta(id: &str) -> TemplateMeta {
+    let want = format!("templates/{id}.json");
+    crate::assets::FILES
+        .iter()
+        .find(|(name, _)| *name == want.as_str())
+        .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
+}
+
+fn file_stem(path: &std::path::Path) -> String {
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or("文档").to_string()
+}
+
+fn read_text(path: &std::path::Path) -> Option<String> {
+    std::fs::read(path).ok().and_then(|b| String::from_utf8(b).ok())
+}
+
+impl WriterView {
+    /// The constructor for every `DocOpen` the shell can send.
+    pub(crate) fn from_open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (doc, path, setup) = match open {
+            DocOpen::Blank => (Document::default(), None, PageSetup::default()),
+            DocOpen::Template { id, xml, .. } => {
+                let doc = xml
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .and_then(|s| crate::docxml::parse(s).ok())
+                    .unwrap_or_default();
+                // `<toc levels="…"/>` stays a `Raw` block for now; M2 turns it
+                // into a live TOC block (see docs/m2a.md).
+                (doc, None, template_meta(id).page_setup)
+            }
+            DocOpen::File(p) => {
+                let (doc, setup) = open_path(p);
+                (doc, Some(p.clone()), setup)
+            }
+            DocOpen::Backup(meta, bytes) => {
+                let doc = std::str::from_utf8(bytes).ok().and_then(|s| crate::docxml::parse(s).ok()).unwrap_or_default();
+                (doc, meta.path.clone(), PageSetup::default())
+            }
+        };
+        Self::build(doc, path, setup, window, cx)
+    }
+
+    /// Shared constructor: document + binding + page setup.
+    pub(crate) fn build(doc: Document, path: Option<PathBuf>, setup: PageSetup, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        let dialogs = cx.new(|cx| super::dialogs::Dialogs::new(window, cx));
+        // M2-comment: docs that already carry 批注 open with the rail on.
+        let comments_visible = !doc.comments.is_empty();
+        let mut view = WriterView {
+            core: Core::new(doc),
+            setup,
+            pages: layout::Pages::default(),
+            scroll: ScrollHandle::new(),
+            focus,
+            ribbon: super::ribbon::RibbonState::default(),
+            zoom: 0.,
+            path,
+            zoom_used: Cell::new(1.),
+            line_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
+            cell_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
+            cell_snapshot: vec![],
+            nav_open: true,
+            format_marks: false,
+            brush: None,
+            brush_sticky: false,
+            text_menu: None,
+            img_menu: None,
+            img_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
+            img_snapshot: vec![],
+            cell_palette: None,
+            hover_cell: None,
+            hover_table: None,
+            hf_edit: None,
+            table_menu: None,
+            cell_drag: false,
+            col_drag: None,
+            unit_ix: Default::default(),
+            dragging: false,
+            pages_stale: true,
+            embedded: true,
+            toc: vec![],
+            find: None,
+            find_sub: None,
+            find_matches: vec![],
+            find_ix: 0,
+            goal_x: None,
+            autoscroll_pending: false,
+            dialogs,
+            dirty_flag: Cell::new(false),
+            custom_paper_mm: None,
+            dialog_sub: None,
+            comments_visible,
+            eq_edit_pos: None,
+            eq_nos: Default::default(),
+        };
+        let sub = cx.subscribe_in(&view.dialogs, window, |this, _, ev: &DialogEvent, window, cx| match ev {
+            DialogEvent::Result(result) => this.apply_dialog_result(result, window, cx),
+            DialogEvent::Cancelled => {
+                this.eq_edit_pos = None;
+                this.focus.focus(window);
+                cx.notify();
+            }
+        });
+        view.dialog_sub = Some(sub);
+        // A new document's title is a tab label here, not a first paragraph:
+        // typing starts in the body (Word puts the caret on the first line).
+        if let Some(first) = view.core.units().iter().find(|u| u.text && u.id != crate::editor::core::TITLE) {
+            view.core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(first.id, 0));
+        }
+        view.repaginate(window);
+        view
+    }
+
+    // ------------------------------------------------------------- dialogs
+
+    fn toast(&mut self, _message: &'static str) {
+        // The shell owns the toast strip; M2 routes these through
+        // `office::show_toast` once the view can reach it.
+    }
+
+    pub fn open_page_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let setup = self.setup.clone();
+        let custom = self.custom_paper_mm;
+        self.dialogs.update(cx, |d, cx| d.open_page_setup(&setup, custom, window, cx));
+    }
+
+    pub fn open_font_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialogs.update(cx, |d, cx| d.open_font_dialog(Default::default(), window, cx));
+    }
+
+    pub fn open_para_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialogs.update(cx, |d, cx| d.open_para_dialog(Default::default(), window, cx));
+    }
+
+    pub fn open_table_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialogs.update(cx, |d, cx| d.open_table_dialog(window, cx));
+    }
+
+    pub fn open_equation_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialogs.update(cx, |d, cx| d.open_equation_dialog("", window, cx));
+    }
+
+    pub fn open_link_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.core.selected_text();
+        self.dialogs.update(cx, |d, cx| d.open_link_dialog(Some(&selected), window, cx));
+    }
+
+    pub fn open_header_footer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let setup = self.setup.clone();
+        self.dialogs.update(cx, |d, cx| d.open_header_footer(&setup, window, cx));
+    }
+
+    pub fn open_toc_level(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialogs.update(cx, |d, cx| d.open_toc_level(3, window, cx));
+    }
+
+    pub fn open_word_count(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let counts = super::dialogs::Dialogs::count(&self.core.doc.blocks, self.pages.len());
+        self.dialogs.update(cx, |d, cx| d.open_word_count(counts, window, cx));
+    }
+
+    pub fn open_comment_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // M2-comment: cell selection gets its own message (feature-map §7.11).
+        if self.core.selected_text().is_empty() {
+            if self.core.is_in_table(self.core.sel.head.block) {
+                self.toast("请在单元格内选择文字后添加批注");
+            } else {
+                self.toast("请先选择要批注的文字");
+            }
+            return;
+        }
+        self.dialogs.update(cx, |d, cx| d.open_comment_dialog(window, cx));
+    }
+
+    pub fn open_caption_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_image().is_none() {
+            self.toast("请先选中一张图片");
+            return;
+        }
+        self.dialogs.update(cx, |d, cx| d.open_caption_dialog(window, cx));
+    }
+
+    /// 插入 → 图片 (task-20): NSOpenPanel (the harness answers `pick`
+    /// first), then `insert_image_path` copies the file into the library's
+    /// `assets/` and inserts the block.
+    pub fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = crate::devtools::take_pick().and_then(|paths| paths.into_iter().next()) {
+            self.insert_image_path(&p, cx);
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(crate::settings::text("插入图片").into()),
+            extensions: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |e, _window, cx| e.insert_image_path(&p, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Read one picked file, store it under `assets/` (format/size/dimension
+    /// checks upstream's), insert the block. Failures toast, like uploads.
+    fn insert_image_path(&mut self, p: &std::path::Path, cx: &mut Context<Self>) {
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("png").to_string();
+        match std::fs::read(p).ok().and_then(|b| crate::editor::image::image_block_from(&b, &ext).ok()) {
+            Some(b) => self.insert_image_block(b, cx),
+            None => self.toast(crate::settings::text("识别图片宽高失败")),
+        }
+    }
+
+    /// An image block goes after the caret (or over an empty paragraph);
+    /// typing continues on a fresh paragraph under it.
+    fn insert_image_block(&mut self, b: Block, cx: &mut Context<Self>) {
+        self.core.checkpoint(EditKind::Other);
+        let nid = self.core.insert_block(b);
+        let p = self.core.ensure_paragraph_after(nid);
+        self.core.sel = Selection::caret(Pos::new(p, 0));
+        self.core.dirty = false;
+        self.changed(cx);
+    }
+
+    /// 图片 menu/bar op (task-23, 7.12) on the block-selected image; the
+    /// non-window variant used by the context menu.
+    pub fn image_op(&mut self, op: ImageOp, cx: &mut Context<Self>) {
+        self.img_menu = None;
+        let Some(id) = self.selected_image() else { return };
+        self.core.checkpoint(EditKind::Other);
+        match op {
+            ImageOp::Delete => {
+                self.core.block_sel = None;
+                self.core.delete_block(id);
+                self.changed(cx);
+                return;
+            }
+            ImageOp::Caption => return,
+            _ => {}
+        }
+        let nat = self.core.block(id).map(images::natural_wh).unwrap_or_default();
+        if let Some(b) = self.core.block_mut(id)
+            && let BlockKind::Image { width, height, .. } = &mut b.kind
+        {
+            match op {
+                ImageOp::ZoomIn | ImageOp::ZoomOut => {
+                    let f = if op == ImageOp::ZoomIn { 1.25 } else { 0.8 };
+                    let (nw, nh) = match (*width, *height) {
+                        (Some(w), Some(h)) => (w, h),
+                        _ => nat,
+                    };
+                    *width = Some((nw * f).max(images::MIN));
+                    *height = Some((nh * f).max(images::MIN));
+                }
+                ImageOp::Reset => {
+                    *width = None;
+                    *height = None;
+                }
+                _ => {}
+            }
+        }
+        self.changed(cx);
+    }
+
+    /// Menu/bar op variant that needs the window (描述 → 题注对话框, 对齐).
+    pub fn image_op_win(&mut self, op: ImageOp, window: &mut Window, cx: &mut Context<Self>) {
+        match op {
+            ImageOp::Caption => self.dialogs.update(cx, |d, cx| d.open_caption_dialog(window, cx)),
+            ImageOp::Center | ImageOp::Right | ImageOp::Left => {
+                let Some(id) = self.selected_image() else { return };
+                self.core.checkpoint(EditKind::Other);
+                if let Some(b) = self.core.block_mut(id) {
+                    b.align = match op {
+                        ImageOp::Center => Align::Center,
+                        ImageOp::Right => Align::Right,
+                        _ => Align::Left,
+                    };
+                }
+                self.changed(cx);
+            }
+            _ => self.image_op(op, cx),
+        }
+    }
+
+    pub fn apply_dialog_result(&mut self, result: &DialogResult, window: &mut Window, cx: &mut Context<Self>) {
+        match result {
+            DialogResult::PageSetup { setup, custom_paper_mm } => {
+                self.setup = setup.clone();
+                self.custom_paper_mm = *custom_paper_mm;
+                self.changed(cx);
+            }
+            DialogResult::HeaderFooter(hf) => {
+                self.setup = hf.setup.clone();
+                self.changed(cx);
+            }
+            DialogResult::InsertTable { rows, cols } => self.insert_table(*rows, *cols, cx),
+            DialogResult::InsertEquation { latex, .. } => {
+                // M4-equation: a dialog opened by double-clicking an equation
+                // edits it in place (`EditKind::Equation` coalesces keystrokes).
+                self.core.checkpoint(EditKind::Other);
+                if let Some(pos) = self.eq_edit_pos.take() {
+                    self.core.set_equation_source(pos, latex);
+                } else {
+                    self.core.insert_equation(latex);
+                }
+                self.core.dirty = false;
+                self.changed(cx);
+            }
+            DialogResult::InsertLink { url, text } => {
+                // M2a inserts the display text carrying the link mark (a
+                // selection is replaced by it). Wrapping an existing selection
+                // needs a marks-range API the core does not expose yet.
+                self.core.checkpoint(EditKind::Typing);
+                let mut marks = Marks::default();
+                marks.link = Some(url.clone());
+                self.core.pending_marks = Some(marks);
+                self.core.insert_text(text);
+                self.core.dirty = false;
+                self.changed(cx);
+            }
+            DialogResult::InsertToc { levels } => {
+                // A `Raw` block keeps the request in the file; M2 turns it into
+                // a real TOC block with page numbers.
+                let xml = format!("<toc levels=\"1-{levels}\"/>");
+                self.core.checkpoint(EditKind::Other);
+                self.core.insert_blocks(vec![Block::new(BlockKind::Raw { tag: "toc".into(), xml }, RichText::default())]);
+                self.core.dirty = false;
+                self.changed(cx);
+            }
+            DialogResult::FontStyle(fs) => {
+                self.apply_font_style(fs);
+                self.changed(cx);
+            }
+            DialogResult::Paragraph(para) => {
+                self.apply_paragraph(para);
+                self.changed(cx);
+            }
+            // task-12 (writer-dialogs): 批注 note → 批注 list + anchor mark +
+            // rail; 题注 → `图 {n} {text}` on the selected image.
+            DialogResult::InsertComment { text, date } => self.add_comment(text, date, cx),
+            DialogResult::EditComment { id, text } => self.edit_comment(id, text, cx),
+            DialogResult::InsertCaption { text } => self.insert_caption(text, cx),
+            DialogResult::FromTemplate { .. } => {
+                self.toast("从模板新建由首页处理");
+            }
+        }
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    // --------------------------------------------------------------- saving
+
+    pub(crate) fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("docx").to_ascii_lowercase();
+        let root = crate::store::Store::root_dir();
+        let written = match ext.as_str() {
+            "xml" | "docxxml" => std::fs::write(&path, crate::docxml::serialize(&self.core.doc)),
+            "md" | "markdown" => {
+                let out = crate::markdown::export(&self.core.doc, &crate::markdown::Options::default());
+                std::fs::write(&path, out.text)
+            }
+            "txt" => {
+                let text: Vec<String> = self.core.doc.blocks.iter().map(|b| b.text.plain_text()).collect();
+                std::fs::write(&path, text.join("\n"))
+            }
+            _ => {
+                let out = crate::docx::export(
+                    &self.core.doc,
+                    &crate::docx::Options { library_root: Some(&root), sub_pages: &[], page: Some(&self.setup), toc: true },
+                );
+                std::fs::write(&path, out.bytes)
+            }
+        };
+        if written.is_ok() {
+            if self.core.doc.title.text.trim().is_empty()
+                && let Some(first) = self.core.doc.blocks.first()
+                && !first.text.text.trim().is_empty()
+            {
+                let line = first.text.text.lines().next().unwrap_or_default().trim().to_string();
+                self.core.checkpoint(crate::editor::core::EditKind::Other);
+                self.core.doc.title = RichText::plain(line);
+                self.core.dirty = false;
+            }
+            self.path = Some(path);
+            self.dirty_flag.set(false);
+            cx.emit(DocViewEvent::Saved);
+        }
+        cx.notify();
+    }
+
+    /// 字体与字形效果 → marks (M3: every field lands now).
+    fn apply_font_style(&mut self, fs: &crate::writer::dialogs::FontStyleResult) {
+        self.core.checkpoint(EditKind::Typing);
+        for (on, set) in [(fs.bold, 0usize), (fs.italic, 1), (fs.underline, 2), (fs.strike, 3)] {
+            if let Some(on) = on {
+                self.core.apply_marks(move |m| match set {
+                    0 => m.bold = on,
+                    1 => m.italic = on,
+                    2 => m.underline = on,
+                    _ => m.strike = on,
+                });
+            }
+        }
+        if let Some(size) = fs.size_pt {
+            let size = size.clamp(1., 400.);
+            self.core.apply_marks(move |m| m.size = Some(size));
+        }
+        if let Some(name) = &fs.font {
+            let name: &'static str = Box::leak(name.clone().into_boxed_str());
+            self.core.apply_marks(move |m| m.font = Some(name.to_string()));
+        }
+        if let Some(hex) = fs.color.as_ref().and_then(|c| crate::docxml::parse_hex_public(c)) {
+            self.core.apply_marks(move |m| m.color_hex = Some(hex));
+        }
+        match (fs.superscript, fs.subscript) {
+            (Some(true), _) => self.core.apply_marks(|m| m.vert = Some(crate::model::Vert::Superscript)),
+            (_, Some(true)) => self.core.apply_marks(|m| m.vert = Some(crate::model::Vert::Subscript)),
+            (Some(false), Some(false)) => self.core.apply_marks(|m| m.vert = None),
+            _ => {}
+        }
+        self.core.dirty = false;
+    }
+
+    /// 段落 → alignment + 段落属性 (M3).
+    fn apply_paragraph(&mut self, para: &crate::writer::dialogs::ParaResult) {
+        if self.core.sel.is_collapsed() {
+            return;
+        }
+        let ids = self.core.selected_blocks();
+        self.core.checkpoint(EditKind::Other);
+        if let Some(kind) = para.align {
+            let align = match kind {
+                "center" => crate::model::Align::Center,
+                "right" => crate::model::Align::Right,
+                "justify" => crate::model::Align::Justify,
+                _ => crate::model::Align::Left,
+            };
+            self.core.set_align(&ids, align);
+        }
+        for id in ids {
+            let Some(block) = self.core.block_mut(id) else { continue };
+            let p = &mut block.para;
+            // The dialog speaks 字符 for indents and 磅 for spacing.
+            let ch = 14.;
+            if let Some(v) = para.indent_left_chars {
+                p.indent_left = v * ch;
+            }
+            if let Some(v) = para.indent_right_chars {
+                p.indent_right = v * ch;
+            }
+            if let Some(v) = para.first_line_chars {
+                p.indent_first = v * ch;
+            }
+            if let Some(v) = para.space_before_pt {
+                p.space_before = crate::page::pt_to_px(v);
+            }
+            if let Some(v) = para.space_after_pt {
+                p.space_after = crate::page::pt_to_px(v);
+            }
+            if let Some(v) = para.line_spacing {
+                p.line_spacing = v.max(0.);
+            }
+        }
+        self.core.dirty = false;
+    }
+
+    pub(crate) fn document_title(&self) -> String {
+        let t = self.core.doc.title.text.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+        if let Some(p) = &self.path {
+            return file_stem(p);
+        }
+        "文字文稿1".to_string()
+    }
+}
+
+/// Load a file the shell was asked to open: .docx through the OOXML reader,
+/// DocxXML/Markdown/text as themselves.
+fn open_path(path: &std::path::Path) -> (Document, PageSetup) {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "docx" => {
+            let root = crate::store::Store::root_dir();
+            match std::fs::read(path) {
+                Ok(bytes) => match crate::docx::import(&bytes, &crate::docx::ImportOptions { library_root: Some(&root) }) {
+                    Ok(imported) => (imported.doc, imported.page),
+                    Err(_) => (Document::default(), PageSetup::default()),
+                },
+                Err(_) => (Document::default(), PageSetup::default()),
+            }
+        }
+        "md" | "markdown" | "mark" => {
+            let doc = read_text(path).map(|t| Document { blocks: crate::paste::markdown_to_blocks(&t, crate::paste::Off { file: true, ..Default::default() }), ..Default::default() });
+            (doc.unwrap_or_default(), PageSetup::default())
+        }
+        "txt" => {
+            let doc = read_text(path).map(|t| {
+                let mut blocks: Vec<Block> = t.lines().filter(|l| !l.trim().is_empty()).map(Block::text).collect();
+                if blocks.is_empty() {
+                    blocks.push(Block::text(""));
+                }
+                Document { blocks, ..Default::default() }
+            });
+            (doc.unwrap_or_default(), PageSetup::default())
+        }
+        _ => {
+            let doc = read_text(path).and_then(|t| crate::docxml::parse(&t).ok());
+            (doc.unwrap_or_default(), PageSetup::default())
+        }
+    }
+}
+
+impl Focusable for WriterView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl EventEmitter<DocViewEvent> for WriterView {}
+
+impl DocView for WriterView {
+    fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::from_open(open, window, cx)
+    }
+
+    fn title(&self, _cx: &App) -> SharedString {
+        self.document_title().into()
+    }
+
+    fn path(&self) -> Option<PathBuf> {
+        self.path.clone()
+    }
+
+    fn dirty(&self, _cx: &App) -> bool {
+        self.dirty_flag.get()
+    }
+
+    fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !as_copy && let Some(path) = self.path.clone() {
+            return self.save_to(path, cx);
+        }
+        let name = format!("{}.docx", self.document_title().replace(['/', ':', '\\'], "_"));
+        // `transfer::save_path` is the app's single save channel: devtools `pick`
+        // answers it first, the system panel otherwise.
+        let rx = crate::transfer::save_path(&name, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(path) = rx.await else { return };
+            this.update(cx, |view, cx| view.save_to(path, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn command(&mut self, command: DocCommand, _window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            DocCommand::ZoomIn => self.set_zoom(self.zoom_used() + 0.1, cx),
+            DocCommand::ZoomOut => self.set_zoom((self.zoom_used() - 0.1).max(0.25), cx),
+            DocCommand::ZoomReset => self.set_zoom(1.0, cx),
+            DocCommand::ZoomPageWidth => self.set_zoom(0., cx),
+            DocCommand::InsertPageBreak => {
+                self.core.checkpoint(EditKind::Other);
+                self.core.insert_blocks(vec![Block::new(BlockKind::PageBreak, RichText::default())]);
+                self.core.dirty = false;
+                self.changed(cx);
+            }
+            DocCommand::Find | DocCommand::Replace => self.open_find(_window, cx),
+            // The remaining commands open from the Ribbon (M2).
+            DocCommand::ExportPdf => super::pdf::export_pdf(self, _window, cx),
+            DocCommand::Print => super::pdf::print_doc(self, _window, cx),
+            DocCommand::DocInfo | DocCommand::ClearFormat | DocCommand::InsertComment | DocCommand::ToggleNav => {}
+        }
+    }
+
+    fn ribbon(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        Some(super::ribbon::render_ribbon(self, cx))
+    }
+
+    fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
+        // DocxXML round-trips the whole block tree, so a restored tab keeps its
+        // content (`DocOpen::Backup` parses it back).
+        Some(crate::docxml::serialize(&self.core.doc).into_bytes())
+    }
+
+    fn page_info(&self, _cx: &App) -> (usize, usize) {
+        (self.current_page().max(1), self.pages.len().max(1))
+    }
+
+    fn word_count(&self, _cx: &App) -> usize {
+        self.document_word_count()
+    }
+
+    fn kind_label(&self, _cx: &App) -> &'static str {
+        match self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+            Some("docx") => "DOCX",
+            Some("xml") => "DocxXML",
+            Some("md") | Some("markdown") => "Markdown",
+            Some("txt") => "纯文本",
+            _ => "DocxXML",
+        }
+    }
+
+    fn zoom_pct(&self, _cx: &App) -> u32 {
+        ((self.zoom_used() / render::BASE_SCALE) * 100.).round() as u32
+    }
+}
+
+
+/// Ribbon entry points for the trait-owned commands (they are private to this
+/// module, the Ribbon lives in a sibling one).
+impl WriterView {
+    pub fn save_doc(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.save(as_copy, window, cx)
+    }
+
+    pub fn send_command(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
+        self.command(command, window, cx)
+    }
+}

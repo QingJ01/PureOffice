@@ -1,0 +1,39 @@
+<title>个人简历</title>
+<p align="center"><b>个人简历</b></p>
+<h1>基本信息</h1>
+<table>
+  <colgroup><col width="80"/><col width="140"/><col width="80"/><col width="140"/></colgroup>
+  <tbody>
+    <tr><td><p><b>姓名</b></p></td><td><p></p></td><td><p><b>性别</b></p></td><td><p></p></td></tr>
+    <tr><td><p><b>出生年月</b></p></td><td><p></p></td><td><p><b>政治面貌</b></p></td><td><p></p></td></tr>
+    <tr><td><p><b>联系电话</b></p></td><td><p></p></td><td><p><b>电子邮箱</b></p></td><td><p></p></td></tr>
+    <tr><td><p><b>求职意向</b></p></td><td><p></p></td><td><p><b>期望城市</b></p></td><td><p></p></td></tr>
+  </tbody>
+</table>
+<h1>教育背景</h1>
+<table>
+  <colgroup><col width="140"/><col width="120"/><col width="120"/><col width="60"/></colgroup>
+  <thead>
+    <tr><th><p>时间</p></th><th><p>学校</p></th><th><p>专业</p></th><th><p>学历</p></th></tr>
+  </thead>
+  <tbody>
+    <tr><td><p>2018.09-2022.06</p></td><td><p>××大学</p></td><td><p>××专业</p></td><td><p>本科</p></td></tr>
+  </tbody>
+</table>
+<h1>工作经历</h1>
+<table>
+  <colgroup><col width="140"/><col width="120"/><col width="120"/><col width="60"/></colgroup>
+  <thead>
+    <tr><th><p>时间</p></th><th><p>单位</p></th><th><p>岗位</p></th><th><p>主要职责</p></th></tr>
+  </thead>
+  <tbody>
+    <tr><td><p>2022.07 至今</p></td><td><p>××公司</p></td><td><p>××岗位</p></td><td><p>＿＿＿＿</p></td></tr>
+  </tbody>
+</table>
+<h1>专业技能</h1>
+<ul>
+  <li>熟练掌握＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿</li>
+  <li>熟悉＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿</li>
+</ul>
+<h1>自我评价</h1>
+<p>＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿</p>

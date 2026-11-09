@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    # Docs-only pushes skip CI. Pull requests always run: main requires
+    # both checks, and a skipped workflow never reports them.
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'site/**'
+      - 'tools/promo/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: test + clippy
+    # Exercise AppKit and Metal on macOS; Windows checks run separately.
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # rust-toolchain.toml pins the channel and asks for clippy; rustup
+      # installs both here, so local and CI use the same compiler.
+      - name: Install toolchain
+        run: |
+          rustup component add clippy
+          rustup target add x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          env-vars: MACOSX_DEPLOYMENT_TARGET
+
+      - name: Build application
+        run: cargo build --release --locked
+
+      - name: Tests, bundled guides and clippy
+        run: scripts/check.sh
+
+      # Both packages share this ARM runner; do not allocate a second Mac job.
+      # Ad-hoc CI packages are for validation, not public distribution.
+      - name: Package Apple Silicon
+        env:
+          SIGNING_IDENTITY: '-'
+        run: scripts/release.sh
+
+      - name: Cross-compile and package Intel
+        env:
+          SIGNING_IDENTITY: '-'
+          MACOS_TARGET: x86_64-apple-darwin
+        run: scripts/release.sh
+
+      - name: Test Intel update validation under Rosetta
+        run: |
+          sudo softwareupdate --install-rosetta --agree-to-license
+          cargo test --release --locked --target x86_64-apple-darwin --bin pureoffice update::tests
+
+      - name: Upload macOS validation packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-validation-packages
+          path: |
+            dist-release.*/pureoffice-*-macos-*-unsigned.zip
+            dist-release.*/pureoffice-*-macos-*-unsigned.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-build:
+    name: Windows x64 build
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install toolchain
+        run: rustup component add clippy
+
+      - name: Build and check with Windows SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ tools were not found' }
+          Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          & cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
+          & python scripts/check.py
+          if ($LASTEXITCODE -ne 0) { throw 'Windows checks failed' }
+
+  linux-build:
+    name: Linux x64 build + checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libwayland-dev libx11-xcb-dev libvulkan-dev libssl-dev python3 imagemagick fonts-noto-core fonts-noto-cjk
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Build application
+        run: cargo build --release --locked
+
+      - name: Install clippy
+        run: rustup component add clippy
+
+      - name: Tests, bundled guides and clippy
+        run: python3 scripts/check.py
+
+      - name: Verify Linux package
+        run: scripts/package-linux.sh

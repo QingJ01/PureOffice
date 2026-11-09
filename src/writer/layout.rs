@@ -1,0 +1,678 @@
+//! The writer's pagination engine: flow the block tree into pages.
+//!
+//! Deliberately free of GPUI and of any text shaper — line breaking is a
+//! width estimate (CJK = 1em, Latin = 0.5em) so `paginate` is deterministic and
+//! unit tested. `render` paints what this module placed; M1.5 replaces the
+//! estimate with real shaping (`Window::text_system`), which only changes
+//! `para_lines` and the numbers, not the page model.
+//!
+//! Structures follow the reference implementation's names (`Pages`, `Band`,
+//! `Chunk`, `Line`, `Placed`, `can_break`, `paginate`): a page is a list of
+//! bands, a band is a run of chunks that must stay together, a chunk is a
+//! (possibly split) block, a line is a byte range inside that block's text.
+
+use super::images;
+use crate::model::{Align, Block, BlockId, BlockKind, Document};
+use crate::page::PageSetup;
+
+/// Metrics of one paragraph style, in px at 96 dpi.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunStyle {
+    pub size: f32,
+    pub line: f32,
+    /// Space above the block (dropped at the top of a page).
+    pub before: f32,
+    /// Space below the block.
+    pub after: f32,
+    /// Left indent inside the text column.
+    pub indent: f32,
+    pub bold: bool,
+    pub mono: bool,
+    /// Draw the caret/list marker in this style.
+    pub strike: bool,
+}
+
+impl RunStyle {
+    fn new(size: f32, line: f32, before: f32, after: f32) -> Self {
+        RunStyle { size, line, before, after, indent: 0., bold: false, mono: false, strike: false }
+    }
+}
+
+/// Body text: 五号 (10.5 pt ≈ 14 px), 1.5 line spacing (21 px, rounded to 22).
+pub const BODY_SIZE: f32 = 14.;
+pub const BODY_LINE: f32 = 22.;
+
+pub fn run_style(kind: &BlockKind, depth: usize) -> RunStyle {
+    let mut s = match kind {
+        BlockKind::Heading { level, .. } => match level {
+            1 => RunStyle { bold: true, ..RunStyle::new(22., 32., 24., 12.) },
+            2 => RunStyle { bold: true, ..RunStyle::new(18., 28., 20., 10.) },
+            3 => RunStyle { bold: true, ..RunStyle::new(16., 24., 14., 8.) },
+            _ => RunStyle { bold: true, ..RunStyle::new(BODY_SIZE, BODY_LINE, 10., 6.) },
+        },
+        BlockKind::Code { .. } => RunStyle { mono: true, indent: 0., ..RunStyle::new(12., 20., 8., 8.) },
+        BlockKind::Quote => RunStyle { indent: 24., ..RunStyle::new(BODY_SIZE, BODY_LINE, 8., 8.) },
+        BlockKind::Callout { .. } => RunStyle { indent: 12., ..RunStyle::new(BODY_SIZE, BODY_LINE, 8., 8.) },
+        BlockKind::Todo { done: true } => RunStyle { strike: true, ..RunStyle::new(BODY_SIZE, BODY_LINE, 2., 2.) },
+        BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => RunStyle::new(BODY_SIZE, BODY_LINE, 2., 2.),
+        BlockKind::Text => RunStyle::new(BODY_SIZE, BODY_LINE, 6., 6.),
+        _ => RunStyle::new(BODY_SIZE, BODY_LINE, 6., 6.),
+    };
+    // List nesting: 18 px per level, plus room for the marker.
+    if kind.is_list() || (depth > 0 && kind.nests()) {
+        s.indent += 18. * depth as f32;
+    }
+    s
+}
+
+/// One laid-out line of a chunk: the byte range inside `Block::text`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Line {
+    pub start: usize,
+    pub end: usize,
+    /// Row height (unzoomed px); `0.` means the paragraph's `style.line`.
+    /// Equations make their row taller (M4-equation).
+    pub h: f32,
+}
+
+impl Line {
+    /// The row's height: `h` when the measurer filled it, else the default.
+    pub fn h_or(&self, line: f32) -> f32 {
+        if self.h > 0. { self.h } else { line }
+    }
+}
+
+/// A block, or the part of one that fits on a page.
+#[derive(Clone, Debug)]
+pub struct Placed {
+    pub id: BlockId,
+    pub style: RunStyle,
+    /// The lines this placement draws (byte ranges); empty for atomic blocks.
+    pub lines: Vec<Line>,
+    /// Top of the chunk inside the text column.
+    pub y: f32,
+    pub x: f32,
+    /// Bullet / number / checkbox drawn before the first line.
+    pub marker: Option<String>,
+    /// Block that cannot be split (table, image, divider); `h` is its height.
+    pub atomic: bool,
+    pub h: f32,
+    /// Tail of a chunk that started on the previous page.
+    pub continued: bool,
+    /// Paragraph alignment (`Block.align`), applied when painting the line.
+    pub align: Align,
+    /// 首行缩进 and 右缩进 (px), applied when painting the lines.
+    pub indent_first: f32,
+    pub indent_right: f32,
+}
+
+impl Placed {
+    pub fn height(&self) -> f32 {
+        if self.atomic { self.h } else { self.lines.iter().map(|l| l.h_or(self.style.line)).sum() }
+    }
+}
+
+/// A run of placements that must stay on one page (a heading and the first
+/// line it introduces, a paragraph that fits whole, …).
+#[derive(Clone, Debug, Default)]
+pub struct Band {
+    pub placements: Vec<Placed>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Page {
+    pub bands: Vec<Band>,
+    /// Height used by the content on this page (for 超高块 overflow checks).
+    pub used: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Pages {
+    pub pages: Vec<Page>,
+    pub content_w: f32,
+    /// Kept for table splitting (M2) and the tests.
+    #[allow(dead_code)]
+    pub content_h: f32,
+    /// Cheap key: repaginate only when it changes (used by the tests and, from M2,
+    /// by the page-map cache).
+    #[allow(dead_code)]
+    pub fingerprint: u64,
+}
+
+impl Pages {
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+}
+
+/// Whether a block may be split across a page boundary.
+pub fn can_break(kind: &BlockKind) -> bool {
+    matches!(
+        kind,
+        BlockKind::Text | BlockKind::Heading { .. } | BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } | BlockKind::Code { .. } | BlockKind::Quote
+    )
+}
+
+/// Estimate one line's width in px: CJK full width, Latin half, space a quarter.
+/// Only the tests and the (unused) fallback measure path use this — the writer
+/// shapes with GPUI's text system.
+#[allow(dead_code)]
+fn char_w(c: char, size: f32) -> f32 {
+    match c {
+        '\n' | '\r' => 0.,
+        '\t' => size * 2.,
+        ' ' => size * 0.28,
+        c if (c as u32) < 0x2E80 => size * 0.52,
+        _ => size,
+    }
+}
+
+/// Break `text` into lines no wider than `width`, at spaces for Latin runs and
+/// between characters otherwise. Never returns an empty list: an empty block
+/// is one empty line. Tests use it; the writer uses real shaping.
+#[allow(dead_code)]
+pub fn para_lines(text: &str, style: &RunStyle, width: f32) -> Vec<Line> {
+    let width = width.max(style.size * 2.);
+    let mut out: Vec<Line> = vec![];
+    let mut start = 0usize;
+    let mut used = 0f32;
+    let mut last_break: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        if c == '\n' {
+            out.push(Line { start, end: i, h: 0. });
+            start = i + 1;
+            used = 0.;
+            last_break = None;
+            continue;
+        }
+        let w = char_w(c, style.size);
+        if used + w > width && i > start {
+            let cut = last_break.filter(|b| *b > start).unwrap_or(i);
+            out.push(Line { start, end: cut, h: 0. });
+            start = cut + usize::from(cut < text.len() && text.as_bytes().get(cut) == Some(&b' '));
+            used = 0.;
+            last_break = None;
+            // Re-measure what is now the head of the new line.
+            for ch in text[start..i].chars() {
+                used += char_w(ch, style.size);
+            }
+        }
+        if c == ' ' {
+            last_break = Some(i + 1);
+        }
+        used += w;
+    }
+    out.push(Line { start, end: text.len(), h: 0. });
+    out
+}
+
+/// One row of the flow: a block and its nesting depth (`nests()`/container
+/// children become rows of their own, like the note editor does).
+struct Row<'a> {
+    block: &'a Block,
+    depth: usize,
+}
+
+fn flatten<'a>(blocks: &'a [Block], depth: usize, out: &mut Vec<Row<'a>>) {
+    for b in blocks {
+        out.push(Row { block: b, depth });
+        if b.folded {
+            continue;
+        }
+        if b.kind.nests() || b.kind.is_container() {
+            flatten(&b.children, depth + 1, out);
+        }
+    }
+}
+
+/// Height of a list marker (`•` / `1.` / `☐`) in px.
+pub const MARKER_W: f32 = 18.;
+
+fn marker_for(kind: &BlockKind, counters: &mut [u32]) -> Option<String> {
+    match kind {
+        BlockKind::Bullet => Some("•".into()),
+        BlockKind::Todo { done } => Some(if *done { "☑".into() } else { "☐".into() }),
+        BlockKind::Ordered { seq } => {
+            let c = &mut counters[0];
+            *c += 1;
+            Some(format!("{}.", seq.unwrap_or(*c)))
+        }
+        _ => None,
+    }
+}
+
+/// Fingerprint of everything pagination depends on.
+fn fingerprint(doc: &Document, setup: &PageSetup) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    };
+    mix(crate::page::px_to_twips(setup.content_w()) as u64);
+    mix(crate::page::px_to_twips(setup.content_h()) as u64);
+    for b in &doc.blocks {
+        mix(b.id.0);
+        mix(b.text.text.len() as u64);
+        mix(b.children.len() as u64);
+        mix(b.folded as u64);
+        mix(match &b.kind {
+            BlockKind::Heading { level, .. } => *level as u64 + 1,
+            BlockKind::Bullet => 2,
+            BlockKind::Ordered { seq } => 3 + seq.unwrap_or(0) as u64,
+            BlockKind::Todo { done } => 4 + *done as u64,
+            BlockKind::Code { .. } => 6,
+            BlockKind::Quote => 7,
+            BlockKind::Callout { .. } => 8,
+            BlockKind::Divider => 9,
+            BlockKind::PageBreak => 19,
+            BlockKind::Image { width, height, .. } => 10 + width.map(|w| w as u64).unwrap_or(0) + height.map(|h| h as u64).unwrap_or(0),
+            BlockKind::Table(t) => 12 + t.rows.len() as u64,
+            BlockKind::Grid | BlockKind::Column { .. } => 14,
+            BlockKind::SubPageList => 15,
+            BlockKind::Countdown(_) => 16,
+            BlockKind::File(_) => 17,
+            BlockKind::Raw { .. } => 18,
+            BlockKind::Text => 0,
+        });
+    }
+    h
+}
+
+/// Atomic block height in px. Images measure the real file (`images::block_h`
+/// fits the column and the page); the rest stays an estimate.
+fn atomic_h(block: &Block, container: f32, content_h: f32) -> f32 {
+    match &block.kind {
+        BlockKind::Divider => 14.,
+        BlockKind::Image { .. } => images::block_h(block, container, content_h),
+        BlockKind::Table(t) => (t.rows.len().max(1) as f32 * 30. + 4.).min(900.),
+        BlockKind::Grid => 60.,
+        BlockKind::File(_) => 44.,
+        BlockKind::SubPageList => 44.,
+        BlockKind::Countdown(_) => 44.,
+        _ => 24.,
+    }
+}
+
+/// A chunk: the indivisible unit the flow places, possibly split into lines.
+#[derive(Clone, Debug)]
+struct Chunk {
+    id: BlockId,
+    style: RunStyle,
+    lines: Vec<Line>,
+    marker: Option<String>,
+    atomic: bool,
+    h: f32,
+    before: f32,
+    after: f32,
+    /// Forces a page break instead of drawing.
+    page_break: bool,
+    x: f32,
+    align: Align,
+    indent_first: f32,
+    indent_right: f32,
+}
+
+fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure) -> Vec<Chunk> {
+    let mut rows = vec![];
+    flatten(&doc.blocks, 0, &mut rows);
+    let mut out = Vec::with_capacity(rows.len());
+    let mut counters: Vec<u32> = vec![0];
+    // `<toc/>` reserves one line per heading (levels 1-3); render fills them.
+    let mut headings = 0usize;
+    doc.for_each_block(|b| {
+        if matches!(b.kind, BlockKind::Heading { level, .. } if level <= 3) {
+            headings += 1;
+        }
+    });
+    for row in rows {
+        let b = row.block;
+        if matches!(b.kind, BlockKind::PageBreak) {
+            out.push(Chunk { id: b.id, style: RunStyle::new(BODY_SIZE, BODY_LINE, 0., 0.), lines: vec![], marker: None, atomic: true, h: 0., before: 0., after: 0., page_break: true, x: 0., align: Align::Left, indent_first: 0., indent_right: 0. });
+            continue;
+        }
+        let mut style = run_style(&b.kind, row.depth);
+        // 段落属性 (M3): spaced before/after, line spacing and indents.
+        let para = b.para;
+        if para.line_spacing > 0. {
+            style.line *= para.line_spacing;
+        }
+        style.before += para.space_before;
+        style.after += para.space_after;
+        style.indent += para.indent_left.max(0.);
+        let marker = marker_for(&b.kind, &mut counters);
+        let marker_w = if marker.is_some() { MARKER_W } else { 0. };
+        // 首行缩进 narrows every measured line (paint shifts only the first);
+        // 右缩进 narrows the column as a whole.
+        let right = para.indent_right.max(0.);
+        if !can_break(&b.kind) {
+            let h = if matches!(&b.kind, BlockKind::Raw { tag, .. } if tag == "toc") {
+                12. + headings as f32 * 22.
+            } else {
+                atomic_h(b, (content_w - style.indent - right).max(8.), content_h)
+            };
+            out.push(Chunk {
+                id: b.id,
+                style,
+                lines: vec![],
+                marker,
+                atomic: true,
+                h,
+                before: style.before,
+                after: style.after,
+                page_break: false,
+                x: style.indent,
+                align: b.align,
+                indent_first: 0.,
+                indent_right: right,
+            });
+            continue;
+        }
+        let lines = measure(b, &style, (content_w - style.indent - marker_w - right - para.indent_first.max(0.)).max(8.));
+        let h: f32 = lines.iter().map(|l| l.h_or(style.line)).sum();
+        out.push(Chunk { id: b.id, style, lines, marker, atomic: false, h, before: style.before, after: style.after, page_break: false, x: style.indent, align: b.align, indent_first: para.indent_first.max(0.), indent_right: right });
+    }
+    out
+}
+
+/// How a block is broken into lines: the writer passes GPUI text shaping,
+/// the tests pass `para_lines`. The width is the text column left for that
+/// block (already minus indent and marker).
+pub type Measure<'a> = &'a mut dyn FnMut(&Block, &RunStyle, f32) -> Vec<Line>;
+
+/// Flow `doc` into pages for `setup`.
+pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
+    let content_w = setup.content_w();
+    let content_h = setup.content_h();
+    let list = chunks(doc, content_w, content_h, measure);
+    let mut pages: Vec<Page> = vec![];
+    let mut page = Page::default();
+    let mut y = 0f32;
+    let mut i = 0usize;
+
+    let flush = |pages: &mut Vec<Page>, page: &mut Page, y: &mut f32| {
+        pages.push(std::mem::take(page));
+        *y = 0.;
+    };
+
+    while i < list.len() {
+        let c = &list[i];
+        if c.page_break {
+            if y > 0. {
+                flush(&mut pages, &mut page, &mut y);
+            }
+            i += 1;
+            continue;
+        }
+        // Keep-with-next: a heading stays with the first line it introduces.
+        if !c.atomic
+            && matches!(c.style.size, s if s > BODY_SIZE)
+            && y > 0.
+            && let Some(next) = list.get(i + 1)
+        {
+            let next_line = next.lines.first().map_or(next.style.line, |l| l.h_or(next.style.line));
+            let need = c.before + c.h + c.after + next.before.max(0.) + next_line;
+            if y + need > content_h && page.used > 0. {
+                flush(&mut pages, &mut page, &mut y);
+            }
+        }
+        let before = if y == 0. { 0. } else { c.before };
+        let avail = content_h - y - before;
+        if c.atomic {
+            if c.h + before > avail && y > 0. {
+                flush(&mut pages, &mut page, &mut y);
+                continue;
+            }
+            let placed = Placed {
+                id: c.id,
+                style: c.style,
+                lines: vec![],
+                y: y + before,
+                x: c.x,
+                marker: c.marker.clone(),
+                atomic: true,
+                h: c.h,
+                continued: false,
+                align: c.align,
+                indent_first: c.indent_first,
+                indent_right: c.indent_right,
+            };
+            push_placed(&mut page, placed);
+            y += before + c.h + if c.h + before > content_h { 0. } else { c.after };
+            i += 1;
+            continue;
+        }
+        // Split by whole lines. A tail that starts a page drops its space
+        // before (before must be recomputed after every flush).
+        let mut line_ix = 0usize;
+        let mut continued = false;
+        loop {
+            let before = if y == 0. || line_ix > 0 { 0. } else { c.before };
+            let avail = (content_h - y - before).max(0.);
+            // Rows have real heights (equations inflate theirs): take as many
+            // whole lines as fit, but always at least one on a fresh page.
+            let mut fit = 0usize;
+            let mut used = 0f32;
+            for l in &c.lines[line_ix..] {
+                let lh = l.h_or(c.style.line);
+                if used + lh > avail + 0.01 {
+                    break;
+                }
+                fit += 1;
+                used += lh;
+            }
+            if fit == 0 {
+                if y > 0. {
+                    flush(&mut pages, &mut page, &mut y);
+                    continued = true;
+                    continue;
+                }
+                fit = 1; // a page shorter than one line still shows that line
+            }
+            let remain = c.lines.len() - line_ix;
+            let n = fit.min(remain);
+            let slice: Vec<Line> = c.lines[line_ix..line_ix + n].to_vec();
+            let slice_h: f32 = slice.iter().map(|l| l.h_or(c.style.line)).sum();
+            let last = line_ix + n >= c.lines.len();
+            let placed = Placed {
+                id: c.id,
+                style: c.style,
+                lines: slice,
+                y: y + before,
+                x: c.x,
+                marker: if line_ix == 0 { c.marker.clone() } else { None },
+                atomic: false,
+                h: slice_h,
+                continued,
+                align: c.align,
+                indent_first: c.indent_first,
+                indent_right: c.indent_right,
+            };
+            push_placed(&mut page, placed);
+            y += before + slice_h + if last { c.after } else { 0. };
+            line_ix += n;
+            if last {
+                break;
+            }
+            flush(&mut pages, &mut page, &mut y);
+            continued = true;
+        }
+        i += 1;
+    }
+    if y > 0. || pages.is_empty() {
+        pages.push(page);
+    }
+    Pages { pages, content_w, content_h, fingerprint: fingerprint(doc, setup) }
+}
+
+/// Append a placement, starting a new band at a page break or a big gap.
+fn push_placed(page: &mut Page, placed: Placed) {
+    let start_new = page
+        .bands
+        .last()
+        .and_then(|b| b.placements.last())
+        .is_none_or(|last| placed.continued || placed.y > last.y + last.height() + 0.01 || placed.styles_differ(last));
+    if start_new {
+        page.bands.push(Band::default());
+    }
+    if let Some(band) = page.bands.last_mut() {
+        page.used = page.used.max(placed.y + placed.height());
+        band.placements.push(placed);
+    }
+}
+
+impl Placed {
+    fn styles_differ(&self, other: &Placed) -> bool {
+        self.style != other.style || self.atomic != other.atomic
+    }
+}
+
+/// Byte ranges of every line of `pages`, for tests (concatenating them must
+/// give back the document's text).
+#[cfg(test)]
+pub fn all_lines(pages: &Pages) -> Vec<(BlockId, std::ops::Range<usize>)> {
+    let mut out = vec![];
+    for p in &pages.pages {
+        for b in &p.bands {
+            for placed in &b.placements {
+                for l in &placed.lines {
+                    out.push((placed.id, l.start..l.end));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::RichText;
+
+    fn para(text: &str) -> Block {
+        Block::new(BlockKind::Text, RichText::plain(text))
+    }
+
+    fn heading(level: u8, text: &str) -> Block {
+        Block::new(BlockKind::Heading { level, seq_auto: false }, RichText::plain(text))
+    }
+
+    fn doc(blocks: Vec<Block>) -> Document {
+        Document { blocks, ..Default::default() }
+    }
+
+    /// The estimate shaper: what the tests use (the writer passes real shaping).
+    fn paginate_est(d: &Document, setup: &PageSetup) -> Pages {
+        paginate(d, setup, &mut |b, s, w| para_lines(&b.text.text, s, w))
+    }
+
+    #[test]
+    fn para_lines_break_at_width() {
+        let style = run_style(&BlockKind::Text, 0);
+        let text = "这是一段很长的中文段落，用来验证断行是否按照宽度切分，且不丢字。";
+        let lines = para_lines(text, &style, 200.);
+        assert!(lines.len() > 1);
+        assert_eq!(lines.first().unwrap().start, 0);
+        assert_eq!(lines.last().unwrap().end, text.len());
+        for pair in lines.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start, "lines must be contiguous");
+        }
+        // No line may be wider than the column.
+        for l in &lines {
+            let w: f32 = text[l.start..l.end].chars().map(|c| char_w(c, style.size)).sum();
+            assert!(w <= 200. + style.size, "line too wide: {w}");
+        }
+    }
+
+    #[test]
+    fn para_lines_keeps_empty_paragraphs() {
+        let style = run_style(&BlockKind::Text, 0);
+        let lines = para_lines("", &style, 200.);
+        assert_eq!(lines, vec![Line { start: 0, end: 0, h: 0. }]);
+    }
+
+    #[test]
+    fn paragraphs_split_across_pages_and_keep_all_text() {
+        let blocks = (0..12).map(|i| para(&format!("第 {i} 段：{}", "内容".repeat(120)))).collect();
+        let d = doc(blocks);
+        let pages = paginate_est(&d, &PageSetup::default());
+        assert!(pages.len() > 1, "expected several pages, got {}", pages.len());
+        for (n, p) in pages.pages.iter().enumerate() {
+            let bottom = p.bands.iter().flat_map(|b| &b.placements).map(|p| p.y + p.height()).fold(0f32, f32::max);
+            assert!(bottom <= pages.content_h + 0.01, "page {n} overflows: {bottom} > {}", pages.content_h);
+        }
+        let total: usize = all_lines(&pages).len();
+        let expected: usize = d.blocks.iter().map(|b| para_lines(&b.text.text, &run_style(&b.kind, 0), pages.content_w - 0.).len()).sum();
+        assert_eq!(total, expected, "every line must be placed exactly once");
+    }
+
+    #[test]
+    fn page_top_drops_the_space_before() {
+        let blocks: Vec<Block> = (0..30).map(|i| para(&format!("段落 {i} {}", "字".repeat(60)))).collect();
+        let pages = paginate_est(&doc(blocks), &PageSetup::default());
+        for (n, page) in pages.pages.iter().enumerate() {
+            let first = page.bands.first().and_then(|b| b.placements.first()).expect("a page with content");
+            assert_eq!(first.y, 0., "page {n} starts at the top margin, not after {first:?}");
+        }
+    }
+
+    #[test]
+    fn heading_is_not_orphaned_at_the_bottom_of_a_page() {
+        let filler = "字".repeat(700);
+        let blocks = vec![para(&filler), para(&filler), para(&filler), heading(1, "孤行标题"), para(&filler)];
+        let pages = paginate_est(&doc(blocks), &PageSetup::default());
+        assert!(pages.len() >= 2, "the fixture must span pages");
+        for (n, page) in pages.pages.iter().enumerate() {
+            let all: Vec<&Placed> = page.bands.iter().flat_map(|b| &b.placements).collect();
+            for (k, p) in all.iter().enumerate() {
+                if p.style.size > BODY_SIZE && k + 1 == all.len() && n + 1 < pages.len() {
+                    panic!("heading orphaned at the bottom of page {n}: {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn page_break_forces_a_new_page() {
+        let mut blocks = vec![para("第一页"), Block::new(BlockKind::PageBreak, RichText::default()), para("第二页")];
+        blocks.push(para("继续"));
+        let pages = paginate_est(&doc(blocks), &PageSetup::default());
+        assert_eq!(pages.len(), 2);
+        let second_first = pages.pages[1].bands[0].placements[0].y;
+        assert_eq!(second_first, 0.);
+    }
+
+    #[test]
+    fn atomic_blocks_get_their_own_placement() {
+        let mut blocks = vec![para("前言")];
+        blocks.push(Block::new(BlockKind::Divider, RichText::default()));
+        blocks.push(para("后记"));
+        let pages = paginate_est(&doc(blocks), &PageSetup::default());
+        let all: Vec<&Placed> = pages.pages.iter().flat_map(|p| &p.bands).flat_map(|b| &b.placements).collect();
+        assert_eq!(all.len(), 3);
+        assert!(all[1].atomic);
+    }
+
+    #[test]
+    fn fingerprint_changes_with_text_and_margins() {
+        let d = doc(vec![para("一"), para("二")]);
+        let a = paginate_est(&d, &PageSetup::default()).fingerprint;
+        let b = paginate_est(&doc(vec![para("一"), para("二改")]), &PageSetup::default()).fingerprint;
+        let mut setup = PageSetup::default();
+        setup.margins = crate::page::Margins::narrow();
+        let c = paginate_est(&d, &setup).fingerprint;
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a, paginate_est(&d, &PageSetup::default()).fingerprint);
+    }
+
+    #[test]
+    fn empty_document_is_one_page() {
+        let pages = paginate_est(&Document::default(), &PageSetup::default());
+        assert_eq!(pages.len(), 1);
+    }
+}

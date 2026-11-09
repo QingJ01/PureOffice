@@ -1,0 +1,7 @@
+{
+  "name": "工作报告",
+  "desc": "标题、目录、分章节正文与数据表",
+  "thumb": ["title", "accent-bar", "lines", "table", "lines"],
+  "font": "宋体 五号",
+  "page_setup": { "paper": "a4", "portrait": true }
+}

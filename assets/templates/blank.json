@@ -1,0 +1,7 @@
+{
+  "name": "空白文档",
+  "desc": "A4 · 宋体五号 · 标准页边距",
+  "thumb": ["blank"],
+  "font": "宋体 五号",
+  "page_setup": { "paper": "a4", "portrait": true }
+}

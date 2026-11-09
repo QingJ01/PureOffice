@@ -1,0 +1,40 @@
+<title>会议纪要</title>
+<p align="center"><b>会议纪要</b></p>
+<table>
+  <colgroup><col width="120"/><col width="300"/></colgroup>
+  <tbody>
+    <tr><th><p>会议名称</p></th><td><p>＿＿＿＿＿＿＿＿</p></td></tr>
+    <tr><th><p>会议时间</p></th><td><p>__年__月__日　__时__分至__时__分</p></td></tr>
+    <tr><th><p>会议地点</p></th><td><p>＿＿＿＿＿＿＿＿</p></td></tr>
+    <tr><th><p>主持人</p></th><td><p>＿＿＿＿＿＿＿＿</p></td></tr>
+    <tr><th><p>参会人员</p></th><td><p>＿＿＿＿＿＿＿＿</p></td></tr>
+    <tr><th><p>记录人</p></th><td><p>＿＿＿＿＿＿＿＿</p></td></tr>
+  </tbody>
+</table>
+<h1>一、会议议题</h1>
+<ol>
+  <li>＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿</li>
+  <li>＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿</li>
+</ol>
+<h1>二、讨论内容</h1>
+<p>围绕上述议题，与会人员进行了充分讨论。主要意见如下：</p>
+<ol>
+  <li>关于议题一：＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿</li>
+  <li>关于议题二：＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿</li>
+</ol>
+<h1>三、会议决议</h1>
+<ol>
+  <li>经讨论，一致同意：＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿</li>
+  <li>经讨论，决定：＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿＿</li>
+</ol>
+<h1>四、待办事项</h1>
+<table>
+  <colgroup><col width="160"/><col width="80"/><col width="100"/><col width="80"/></colgroup>
+  <thead>
+    <tr><th><p>事项</p></th><th><p>负责人</p></th><th><p>完成时间</p></th><th><p>状态</p></th></tr>
+  </thead>
+  <tbody>
+    <tr><td><p>＿＿＿＿＿＿＿＿</p></td><td><p>＿＿＿＿</p></td><td><p>＿＿＿＿</p></td><td><p>进行中</p></td></tr>
+    <tr><td><p>＿＿＿＿＿＿＿＿</p></td><td><p>＿＿＿＿</p></td><td><p>＿＿＿＿</p></td><td><p>未开始</p></td></tr>
+  </tbody>
+</table>

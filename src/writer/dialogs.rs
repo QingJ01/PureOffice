@@ -1,0 +1,857 @@
+//! The Writer's modal dialogs: overlays matching the reference
+//! implementation (`src/writer/dialogs.rs` in the binary, with `Dialog`,
+//! `render_dialog`, `open_page_setup`, `open_table_dialog`, …).
+//!
+//! Every dialog is an overlay drawn by [`Dialogs`] (render it on top of the
+//! page surface, inside the writer's root element). The host owns all
+//! `TextField` entities up front and emits a single [`DialogEvent::Result`]
+//! carrying a [`DialogResult`] when the user confirms; `ESC` / clicking the
+//! scrim emits `DialogEvent::Cancelled`. `WriterView` opens a dialog with the
+//! `open_*` methods, subscribes once, applies the result to the document,
+//! then ignores what it doesn't need.
+//!
+//! The find/replace strip is NOT a modal — it is [`FindBar`], a separate
+//! entity rendered docked under the ribbon (like `editor/find.rs`), that
+//! streams [`FindEvent`]s while it stays open.
+
+// The WriterView wiring lands with office-plan; until a caller exists the
+// public API is unused on purpose.
+#![allow(dead_code)]
+
+mod find;
+mod forms;
+mod panels;
+mod widgets;
+
+use crate::input::{TextField, TextFieldEvent};
+use crate::model::{Block, BlockKind};
+use crate::page::{Margins, PageSetup, Paper};
+use gpui::*;
+use std::collections::HashMap;
+
+#[allow(unused_imports)] // the API WriterView wires up (nothing imports it yet)
+pub use find::{FindBar, FindEvent};
+#[allow(unused_imports)]
+pub use forms::*;
+#[allow(unused_imports)]
+pub use panels::*;
+use widgets::render_host;
+
+actions!(writer_dialog, [DialogConfirm, DialogCancel, DialogTab, DialogShiftTab]);
+
+/// Register the dialog keys (enter / escape / tab). Called once by the app
+/// wiring alongside `crate::input::bind_keys`.
+pub fn bind_keys(cx: &mut App) {
+    let c = Some("WriterDialog");
+    cx.bind_keys([
+        KeyBinding::new("enter", DialogConfirm, c),
+        KeyBinding::new("escape", DialogCancel, c),
+        KeyBinding::new("tab", DialogTab, c),
+        KeyBinding::new("shift-tab", DialogShiftTab, c),
+    ]);
+}
+
+// ------------------------------------------------------------------ results
+
+/// What a dialog leaves behind when confirmed. The variants carry already
+/// validated, already converted data — `WriterView` maps it onto the
+/// document model (marks, `PageSetup`, DocxXML blocks) at its own
+/// integration point.
+#[derive(Clone, Debug)]
+pub enum DialogResult {
+    /// 页面设置: full page geometry; `custom_paper_mm` is `Some` when the
+    /// user typed a 纸张宽度/高度 that matches no preset — the writer keeps
+    /// it as its own custom size (DOCX export writes it, `PageSetup.paper`
+    /// keeps the nearest preset for labelling).
+    PageSetup { setup: PageSetup, custom_paper_mm: Option<(f32, f32)> },
+    /// 字体与字形效果: only non-`None` fields change.
+    FontStyle(FontStyleResult),
+    /// 段落 (the binary's `open_para_dialog`): only non-`None` fields change.
+    Paragraph(ParaResult),
+    /// 插入表格: rows × cols (validated 1..=200 × 1..=40).
+    InsertTable { rows: usize, cols: usize },
+    /// 插入公式: LaTeX source, `display` = 独立成行.
+    InsertEquation { latex: String, display: bool },
+    /// 超链接: target + text to insert when nothing was selected.
+    InsertLink { url: String, text: String },
+    /// 插入批注: comment text (+ the captured date, for display).
+    InsertComment { text: String, date: String },
+    /// 编辑批注: new text for the comment `id`.
+    EditComment { id: String, text: String },
+    /// 图片题注.
+    InsertCaption { text: String },
+    /// 页眉和页脚.
+    HeaderFooter(HeaderFooterResult),
+    /// 插入目录: 标题级别深度 1-3.
+    InsertToc { levels: usize },
+    /// 从模板新建: the chosen template id (`builtin_templates` or the
+    /// caller-supplied list).
+    FromTemplate { id: SharedString },
+}
+
+/// Event the [`Dialogs`] host emits.
+#[derive(Clone, Debug)]
+pub enum DialogEvent {
+    /// The user pressed 确定 / Enter and the fields validated.
+    Result(DialogResult),
+    /// ESC, 取消, the close disc or the scrim.
+    Cancelled,
+}
+
+// ------------------------------------------------------------------ dialog
+
+/// The opened dialog. Field slots are opaque indices into
+/// [`Dialogs::field`]; the per-dialog structs hold toggles and seeded
+/// document state only.
+#[derive(Clone)]
+pub enum Dialog {
+    PageSetup(PageSetupDialog),
+    FontStyle(FontStyleDialog),
+    Paragraph(ParagraphDialog),
+    TableSize,
+    TableGrid,
+    Equation(EquationDialog),
+    WordCount(WordCounts),
+    Link(LinkDialog),
+    Comment(CommentDialog),
+    EditComment(CommentDialog),
+    Caption(CaptionDialog),
+    HeaderFooter(HeaderFooterDialog),
+    TocLevel(TocLevelDialog),
+    About(AboutInfo),
+    FromTemplate(TemplateDialog),
+}
+
+impl Dialog {
+    fn kind(&self) -> DialogKind {
+        use Dialog::*;
+        match self {
+            PageSetup(_) => DialogKind::PageSetup,
+            FontStyle(_) => DialogKind::FontStyle,
+            Paragraph(_) => DialogKind::Paragraph,
+            TableSize => DialogKind::TableSize,
+            TableGrid => DialogKind::TableGrid,
+            Equation(_) => DialogKind::Equation,
+            WordCount(_) => DialogKind::WordCount,
+            Link(_) => DialogKind::Link,
+            Comment(_) => DialogKind::Comment,
+            EditComment(_) => DialogKind::EditComment,
+            Caption(_) => DialogKind::Caption,
+            HeaderFooter(_) => DialogKind::HeaderFooter,
+            TocLevel(_) => DialogKind::TocLevel,
+            About(_) => DialogKind::About,
+            FromTemplate(_) => DialogKind::FromTemplate,
+        }
+    }
+
+    fn error_slot(&mut self) -> Option<&mut Option<&'static str>> {
+        use Dialog::*;
+        match self {
+            PageSetup(d) => Some(&mut d.error),
+            FontStyle(d) => Some(&mut d.error),
+            Paragraph(d) => Some(&mut d.error),
+            Equation(d) => Some(&mut d.error),
+            Link(d) => Some(&mut d.error),
+            Comment(d) | EditComment(d) => Some(&mut d.error),
+            Caption(d) => Some(&mut d.error),
+            HeaderFooter(d) => Some(&mut d.error),
+            TocLevel(d) => Some(&mut d.error),
+            TableSize | TableGrid | WordCount(_) | About(_) | FromTemplate(_) => None,
+        }
+    }
+}
+
+/// Stable ids for the dialog kinds (also element-id prefixes so the harness
+/// can drive them: `dlg-pagesetup`, `dlg-ok`, `dlg-cancel`, …).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DialogKind {
+    PageSetup,
+    FontStyle,
+    Paragraph,
+    TableSize,
+    TableGrid,
+    Equation,
+    WordCount,
+    Link,
+    Comment,
+    EditComment,
+    Caption,
+    HeaderFooter,
+    TocLevel,
+    About,
+    FromTemplate,
+}
+
+impl DialogKind {
+    pub fn id(&self) -> &'static str {
+        use DialogKind::*;
+        match self {
+            PageSetup => "dlg-pagesetup",
+            FontStyle => "dlg-font",
+            Paragraph => "dlg-para",
+            TableSize => "dlg-table",
+            TableGrid => "dlg-tablegrid",
+            Equation => "dlg-equation",
+            WordCount => "dlg-wordcount",
+            Link => "dlg-link",
+            Comment => "dlg-comment",
+            EditComment => "dlg-comment-edit",
+            Caption => "dlg-caption",
+            HeaderFooter => "dlg-hf",
+            TocLevel => "dlg-toclevel",
+            About => "dlg-about",
+            FromTemplate => "dlg-fromtemplate",
+        }
+    }
+
+    /// Field order for tab cycling and primary focus.
+    fn fields(&self) -> &'static [FieldSlot] {
+        use FieldSlot::*;
+        match self {
+            DialogKind::PageSetup => &[TopCm, BottomCm, LeftCm, RightCm, PaperW, PaperH, HeaderEdge, FooterEdge],
+            DialogKind::FontStyle => &[FontName, FontSize, FontColor],
+            DialogKind::Paragraph => &[ParaLeft, ParaRight, ParaFirst, ParaBefore, ParaAfter, ParaLine],
+            DialogKind::TableSize => &[TableRows, TableCols],
+            DialogKind::Equation => &[Equation],
+            DialogKind::Link => &[LinkUrl, LinkText],
+            DialogKind::Comment | DialogKind::EditComment => &[Comment],
+            DialogKind::Caption => &[Caption],
+            DialogKind::HeaderFooter => &[HeaderText, FooterText],
+            DialogKind::TableGrid | DialogKind::WordCount | DialogKind::TocLevel | DialogKind::About | DialogKind::FromTemplate => &[],
+        }
+    }
+}
+
+// ------------------------------------------------------------------ host
+
+/// Owns the open dialog, every `TextField` it uses and the focus/key
+/// handling. `WriterView` keeps one of these next to its editor state:
+///
+/// ```ignore
+/// let dialogs = cx.new(|cx| Dialogs::new(window, cx));
+/// cx.subscribe_in(&dialogs, window, |w, _, ev, window, cx| match ev {
+///     DialogEvent::Result(r) => w.apply_dialog(r.clone(), window, cx),
+///     DialogEvent::Cancelled => w.close_dialog(window, cx),
+/// });
+/// ```
+pub struct Dialogs {
+    pub active: Option<Dialog>,
+    /// All field entities, addressed by `FieldSlot`.
+    fields: HashMap<FieldSlot, Entity<TextField>>,
+    /// Anchor (px from the writer view's top-left) of the table-grid
+    /// popover — it's a popover, not a modal.
+    pub grid_anchor: Point<Pixels>,
+    /// Hovered (rows, cols) of the 10×10 grid; drives the highlight + the
+    /// `N 行 × M 列 表格` caption.
+    pub grid_hover: (usize, usize),
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<DialogEvent> for Dialogs {}
+
+impl Focusable for Dialogs {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Dialogs {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        let mut fields = HashMap::new();
+        let mut subs = vec![];
+        for slot in FieldSlot::ALL {
+            let slot = *slot;
+            // TextField bakes Theme tokens in at construction; build them
+            // under the Writer's forced-light override (render re-applies it).
+            let f = cx.new(|cx| crate::theme::light(|| {
+                let mut f = TextField::new(slot.placeholder(), cx);
+                f.size = 13.;
+                f.line_height = 20.;
+                f.tab_events = true;
+                if matches!(slot, FieldSlot::Comment | FieldSlot::HeaderText | FieldSlot::FooterText) {
+                    f.multiline = true;
+                }
+                if matches!(slot, FieldSlot::FontSize | FieldSlot::TableRows | FieldSlot::TableCols) {
+                    f.digits = true;
+                }
+                f
+            }));
+            // Field events collapse into dialog semantics — the active
+            // dialog decides what each one means.
+            subs.push(cx.subscribe_in(&f, window, move |this, _, ev: &TextFieldEvent, window, cx| {
+                this.on_field_event(slot, ev, window, cx);
+            }));
+            fields.insert(slot, f);
+        }
+        Dialogs { active: None, fields, grid_anchor: point(px(0.), px(0.)), grid_hover: (1, 1), focus, _subs: subs }
+    }
+
+    /// The field entity for a slot.
+    pub fn field(&self, slot: FieldSlot) -> &Entity<TextField> {
+        self.fields.get(&slot).expect("field slot exists")
+    }
+
+    /// Field contents, trimmed.
+    fn text(&self, slot: FieldSlot, cx: &App) -> String {
+        self.field(slot).read(cx).text.trim().to_string()
+    }
+
+    fn set_text(&self, slot: FieldSlot, s: impl AsRef<str>, cx: &mut Context<Self>) {
+        let s = s.as_ref().to_string();
+        self.field(slot).update(cx, |f, cx| f.set_text(&s, cx));
+    }
+
+    /// Open a dialog: seeds its fields, focuses the first one (or the dialog
+    /// shell for read-only ones) and notifies.
+    fn open(&mut self, mut dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(e) = dialog.error_slot() {
+            *e = None;
+        }
+        dialog.seed(self, cx);
+        let first = dialog.kind().fields().first().copied();
+        self.active = Some(dialog);
+        if let Some(slot) = first {
+            let f = self.field(slot).clone();
+            window.focus(&f.focus_handle(cx));
+            f.update(cx, |f, cx| f.select_all_text(cx));
+        } else {
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    /// Close and emit `Cancelled` — WriterView restores its editor focus.
+    pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = None;
+        window.focus(&self.focus);
+        cx.emit(DialogEvent::Cancelled);
+        cx.notify();
+    }
+
+    /// Emit a result and close (grid-cell and template clicks emit directly,
+    /// skipping field validation).
+    fn finish(&mut self, result: DialogResult, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = None;
+        window.focus(&self.focus);
+        cx.emit(DialogEvent::Result(result));
+        cx.notify();
+    }
+
+    /// Validate the open dialog and emit `DialogEvent::Result` on success;
+    /// on failure it stays open with the error string set (校验文案来自
+    /// feature-map §7).
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.active.clone() else { return };
+        match dialog.validate(self, window, cx) {
+            Ok(result) => {
+                self.active = None;
+                window.focus(&self.focus);
+                cx.emit(DialogEvent::Result(result));
+            }
+            Err(err) => {
+                if let Some(e) = self.active.as_mut().and_then(|d| d.error_slot()) {
+                    *e = Some(err);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// The error currently shown under the fields, if any.
+    pub fn error(&self) -> Option<&'static str> {
+        let mut d = self.active.clone()?;
+        *d.error_slot()?
+    }
+
+    /// TextField events bubble up as dialog semantics: Enter confirms,
+    /// ESC cancels, Tab walks the field order, edits clear errors and
+    /// refresh live state (equation preview).
+    fn on_field_event(&mut self, _slot: FieldSlot, ev: &TextFieldEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active.is_none() {
+            return;
+        }
+        match ev {
+            TextFieldEvent::Submit | TextFieldEvent::ShiftSubmit => self.confirm(window, cx),
+            TextFieldEvent::Cancel => self.cancel(window, cx),
+            TextFieldEvent::Tab => self.focus_step(true, window, cx),
+            TextFieldEvent::ShiftTab => self.focus_step(false, window, cx),
+            TextFieldEvent::Changed => {
+                if let Some(e) = self.active.as_mut().and_then(|d| d.error_slot()) {
+                    *e = None;
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Tab order walks only the fields the open dialog actually shows.
+    fn focus_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.active.as_ref().map(|d| d.kind()) else { return };
+        let order = kind.fields();
+        if order.is_empty() {
+            return;
+        }
+        let at = order.iter().position(|s| self.field(*s).read(cx).is_focused(window)).unwrap_or(0);
+        let next = if forward { (at + 1) % order.len() } else { (at + order.len() - 1) % order.len() };
+        let f = self.field(order[next]).clone();
+        window.focus(&f.focus_handle(cx));
+        f.update(cx, |f, cx| f.select_all_text(cx));
+        cx.notify();
+    }
+
+    /// Focus the primary field of the open dialog (harness/devtools entry).
+    pub fn focus_first(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(slot) = self.active.as_ref().and_then(|d| d.kind().fields().first().copied()) {
+            let f = self.field(slot).clone();
+            window.focus(&f.focus_handle(cx));
+        } else {
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ openers
+    //
+    // One `open_*` per reference implementation entry point. Callers in
+    // WriterView pass the document state they already hold; the dialog
+    // never reaches back into the document itself.
+
+    /// 页面设置 (7.1). `setup` is the live `PageSetup`; `custom_mm` is the
+    /// writer's remembered custom paper size, if the user overrode it.
+    pub fn open_page_setup(&mut self, setup: &PageSetup, custom_mm: Option<(f32, f32)>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::PageSetup(PageSetupDialog::from_setup(setup, custom_mm)), window, cx);
+    }
+
+    /// 字体与字形效果 (7.2). `current` pre-fills the toggles from the
+    /// caret's marks.
+    pub fn open_font_dialog(&mut self, current: FontStyleResult, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::FontStyle(FontStyleDialog { current, ..Default::default() }), window, cx);
+    }
+
+    /// 段落 (7.3, the binary's `open_para_dialog`). `current` seeds the
+    /// indents and spacing of the paragraph under the caret.
+    pub fn open_para_dialog(&mut self, current: ParaResult, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::Paragraph(ParagraphDialog { current, ..Default::default() }), window, cx);
+    }
+
+    /// 插入表格… (7.4): the full 行数/列数 dialog.
+    pub fn open_table_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::TableSize, window, cx);
+    }
+
+    /// The 10×10 pick grid (7.4). Renders as a popover at `anchor` — under
+    /// the 表格 ribbon button — not a modal.
+    pub fn open_table_grid(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        self.active = Some(Dialog::TableGrid);
+        self.grid_anchor = anchor;
+        cx.notify();
+    }
+
+    /// 插入公式 (7.5). `latex` pre-fills when editing an existing formula.
+    pub fn open_equation_dialog(&mut self, latex: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::Equation(EquationDialog { latex: latex.to_string(), display: crate::editor::math::is_block(latex), ..Default::default() }), window, cx);
+    }
+
+    /// 字数统计 (7.7) — a read-only card, 关闭 only.
+    pub fn open_word_count(&mut self, counts: WordCounts, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::WordCount(counts), window, cx);
+    }
+
+    /// 字数统计 helper: counts over a DocxXML block tree (children and
+    /// table cells included). `pages` comes from `layout::Pages::len()`
+    /// since pagination decides the printed page count.
+    pub fn count(doc_blocks: &[Block], pages: usize) -> WordCounts {
+        let mut text = String::new();
+        let mut paras = 0usize;
+        fn walk(blocks: &[Block], text: &mut String, paras: &mut usize) {
+            for b in blocks {
+                *paras += 1;
+                if !text.is_empty() && !b.text.text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&b.text.text);
+                walk(&b.children, text, paras);
+                if let BlockKind::Table(t) = &b.kind {
+                    for row in &t.rows {
+                        for cell in row {
+                            walk(&cell.blocks, text, paras);
+                        }
+                    }
+                }
+            }
+        }
+        walk(doc_blocks, &mut text, &mut paras);
+        WordCounts {
+            pages,
+            words: crate::docinfo::word_count(&text),
+            chars_no_space: crate::docinfo::char_count(&text),
+            chars: text.chars().filter(|c| *c != '\u{fffc}').count(),
+            paragraphs: paras,
+        }
+    }
+
+    /// 超链接 (7.8). `selected_text` seeds 显示文字.
+    pub fn open_link_dialog(&mut self, selected_text: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::Link(LinkDialog { selected: selected_text.map(str::to_string), ..Default::default() }), window, cx);
+    }
+
+    /// 插入批注 (7.9). WriterView validates a non-empty selection first and
+    /// shows `请先选择要批注的文字` itself (the dialog only knows
+    /// 批注内容 + 批注日期).
+    pub fn open_comment_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::Comment(CommentDialog::default()), window, cx);
+    }
+
+    /// 编辑批注: `id` identifies the comment block, `text` its current body.
+    pub fn open_comment_edit(&mut self, id: impl Into<String>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::EditComment(CommentDialog { id: id.into(), existing: Some(text.to_string()), ..Default::default() }), window, cx);
+    }
+
+    /// 图片题注 (7.11). WriterView checks an image is selected first
+    /// (`请先选中一张图片`).
+    pub fn open_caption_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::Caption(CaptionDialog::default()), window, cx);
+    }
+
+    /// 页眉和页脚 (7.10). Seeds from the live `PageSetup`.
+    pub fn open_header_footer(&mut self, setup: &PageSetup, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::HeaderFooter(HeaderFooterDialog::from_setup(setup)), window, cx);
+    }
+
+    /// 插入目录级别 (引用→目录). `levels` = current TOC depth (1-3).
+    pub fn open_toc_level(&mut self, levels: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::TocLevel(TocLevelDialog { levels: levels.clamp(1, 3), ..Default::default() }), window, cx);
+    }
+
+    /// 关于 PureOffice (1.3): the version card.
+    pub fn open_about(&mut self, version: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::About(AboutInfo { version: version.into() }), window, cx);
+    }
+
+    /// 从模板新建. `templates` defaults to [`builtin_templates`] when empty.
+    pub fn open_from_template(&mut self, templates: Vec<TemplateInfo>, window: &mut Window, cx: &mut Context<Self>) {
+        let templates = if templates.is_empty() { builtin_templates() } else { templates };
+        self.open(Dialog::FromTemplate(TemplateDialog { templates, selected: None }), window, cx);
+    }
+}
+
+impl Render for Dialogs {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The Writer root forces light chrome; the overlay entity is drawn
+        // after that closure returns, so it must re-apply the override.
+        crate::theme::light(|| render_host(self, window, cx))
+    }
+}
+
+// ------------------------------------------------------------------ shared
+
+/// Field identity: which `TextField` a row uses. One enum instead of a
+/// `Vec<Entity>` keeps `Dialog` cheap to clone (the render pass clones it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FieldSlot {
+    TopCm,
+    BottomCm,
+    LeftCm,
+    RightCm,
+    PaperW,
+    PaperH,
+    HeaderEdge,
+    FooterEdge,
+    FontName,
+    FontSize,
+    FontColor,
+    ParaLeft,
+    ParaRight,
+    ParaFirst,
+    ParaBefore,
+    ParaAfter,
+    ParaLine,
+    TableRows,
+    TableCols,
+    Equation,
+    LinkUrl,
+    LinkText,
+    Comment,
+    Caption,
+    HeaderText,
+    FooterText,
+}
+
+impl FieldSlot {
+    const ALL: &'static [FieldSlot] = &[
+        Self::TopCm, Self::BottomCm, Self::LeftCm, Self::RightCm, Self::PaperW, Self::PaperH, Self::HeaderEdge, Self::FooterEdge,
+        Self::FontName, Self::FontSize, Self::FontColor,
+        Self::ParaLeft, Self::ParaRight, Self::ParaFirst, Self::ParaBefore, Self::ParaAfter, Self::ParaLine,
+        Self::TableRows, Self::TableCols, Self::Equation, Self::LinkUrl, Self::LinkText,
+        Self::Comment, Self::Caption, Self::HeaderText, Self::FooterText,
+    ];
+
+    fn placeholder(self) -> &'static str {
+        use FieldSlot::*;
+        match self {
+            TopCm | BottomCm | LeftCm | RightCm | PaperW | PaperH | HeaderEdge | FooterEdge => "厘米",
+            FontName => "字体名",
+            FontSize => "磅",
+            FontColor => "#RRGGBB",
+            ParaLeft | ParaRight | ParaFirst => "字符",
+            ParaBefore | ParaAfter => "磅",
+            ParaLine => "倍",
+            TableRows => "1-200",
+            TableCols => "1-40",
+            Equation => "请输入公式",
+            LinkUrl => "https://",
+            LinkText => "显示文字",
+            Comment => "批注内容",
+            Caption => "题注",
+            HeaderText => "页眉文字",
+            FooterText => "页脚文字",
+        }
+    }
+}
+
+// ------------------------------------------------------------- validation
+
+/// One number field parsed as centimetres: `Err` shows 请输入有效的厘米数.
+fn cm_field(d: &Dialogs, slot: FieldSlot, cx: &App) -> Result<f32, &'static str> {
+    let s = d.text(slot, cx);
+    let v: f32 = s.parse().map_err(|_| crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"))?;
+    if !(0.0..=50.).contains(&v) {
+        return Err(crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"));
+    }
+    Ok(v)
+}
+
+impl Dialog {
+    /// Pre-fill fields for this dialog (called by `Dialogs::open`).
+    fn seed(&self, d: &Dialogs, cx: &mut Context<Dialogs>) {
+        use Dialog::*;
+        // cm formatting: 2.54 / 3.18 / 21 / 29.7 — no trailing zeros.
+        let cm = |v: f32| {
+            let s = format!("{v:.2}");
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        };
+        match self {
+            PageSetup(p) => {
+                d.set_text(FieldSlot::TopCm, cm(crate::page::px_to_mm(p.setup.margins.top) / 10.), cx);
+                d.set_text(FieldSlot::BottomCm, cm(crate::page::px_to_mm(p.setup.margins.bottom) / 10.), cx);
+                d.set_text(FieldSlot::LeftCm, cm(crate::page::px_to_mm(p.setup.margins.left) / 10.), cx);
+                d.set_text(FieldSlot::RightCm, cm(crate::page::px_to_mm(p.setup.margins.right) / 10.), cx);
+                let (w, h) = p.custom_mm.unwrap_or_else(|| p.setup.paper.mm());
+                d.set_text(FieldSlot::PaperW, cm(w / 10.), cx);
+                d.set_text(FieldSlot::PaperH, cm(h / 10.), cx);
+                d.set_text(FieldSlot::HeaderEdge, cm(crate::page::px_to_mm(p.setup.margins.header) / 10.), cx);
+                d.set_text(FieldSlot::FooterEdge, cm(crate::page::px_to_mm(p.setup.margins.footer) / 10.), cx);
+            }
+            FontStyle(s) => {
+                d.set_text(FieldSlot::FontName, s.current.font.as_deref().unwrap_or(""), cx);
+                d.set_text(FieldSlot::FontSize, s.current.size_pt.map(cm).unwrap_or_default(), cx);
+                d.set_text(FieldSlot::FontColor, s.current.color.as_deref().unwrap_or(""), cx);
+            }
+            Paragraph(s) => {
+                let c = &s.current;
+                let mut put = |slot: FieldSlot, v: Option<f32>| d.set_text(slot, v.map(cm).unwrap_or_default(), cx);
+                put(FieldSlot::ParaLeft, c.indent_left_chars);
+                put(FieldSlot::ParaRight, c.indent_right_chars);
+                put(FieldSlot::ParaFirst, c.first_line_chars);
+                put(FieldSlot::ParaBefore, c.space_before_pt);
+                put(FieldSlot::ParaAfter, c.space_after_pt);
+                put(FieldSlot::ParaLine, c.line_spacing);
+            }
+            TableSize => {
+                d.set_text(FieldSlot::TableRows, "3", cx);
+                d.set_text(FieldSlot::TableCols, "3", cx);
+            }
+            Equation(e) => d.set_text(FieldSlot::Equation, e.latex.clone(), cx),
+            Link(l) => {
+                d.set_text(FieldSlot::LinkUrl, "", cx);
+                d.set_text(FieldSlot::LinkText, l.selected.clone().unwrap_or_default(), cx);
+            }
+            Comment(c) | EditComment(c) => d.set_text(FieldSlot::Comment, c.existing.clone().unwrap_or_default(), cx),
+            Caption(c) => d.set_text(FieldSlot::Caption, c.existing.clone().unwrap_or_default(), cx),
+            HeaderFooter(h) => {
+                d.set_text(FieldSlot::HeaderText, h.result.setup.header.text.clone(), cx);
+                d.set_text(FieldSlot::FooterText, h.result.setup.footer.text.clone(), cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Validate + build the result; `Err` keeps the dialog open.
+    fn validate(&self, d: &Dialogs, _window: &Window, cx: &App) -> Result<DialogResult, &'static str> {
+        use Dialog::*;
+        Ok(match self {
+            PageSetup(p) => {
+                let top = cm_field(d, FieldSlot::TopCm, cx)?;
+                let bottom = cm_field(d, FieldSlot::BottomCm, cx)?;
+                let left = cm_field(d, FieldSlot::LeftCm, cx)?;
+                let right = cm_field(d, FieldSlot::RightCm, cx)?;
+                let w = cm_field(d, FieldSlot::PaperW, cx)?;
+                let h = cm_field(d, FieldSlot::PaperH, cx)?;
+                let header = cm_field(d, FieldSlot::HeaderEdge, cx)?;
+                let footer = cm_field(d, FieldSlot::FooterEdge, cx)?;
+                if top <= 0. || bottom <= 0. || w <= 0. || h <= 0. {
+                    return Err(crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"));
+                }
+                // 页边距过大或纸张过小
+                let (pw, ph) = if p.setup.portrait { (w, h) } else { (h, w) };
+                if left + right >= pw || top + bottom >= ph {
+                    return Err(crate::settings::tr("页边距过大或纸张过小", "Margins too large for this paper"));
+                }
+                // Nearest preset keeps the Ribbon label honest; a custom
+                // size rides along in `custom_paper_mm`.
+                let preset = [Paper::A4, Paper::A3, Paper::A5, Paper::B5, Paper::K16, Paper::Letter, Paper::Legal]
+                    .iter()
+                    .find(|p| {
+                        let (mw, mh) = p.mm();
+                        (mw / 10. - w).abs() < 0.05 && (mh / 10. - h).abs() < 0.05
+                    })
+                    .copied();
+                let custom = match preset {
+                    Some(_) => None,
+                    None => Some((w * 10., h * 10.)),
+                };
+                let mut setup = p.setup.clone();
+                if let Some(paper) = preset {
+                    setup.paper = paper;
+                }
+                setup.margins = Margins {
+                    top: crate::page::mm_to_px(top * 10.),
+                    bottom: crate::page::mm_to_px(bottom * 10.),
+                    left: crate::page::mm_to_px(left * 10.),
+                    right: crate::page::mm_to_px(right * 10.),
+                    header: crate::page::mm_to_px(header * 10.),
+                    footer: crate::page::mm_to_px(footer * 10.),
+                };
+                let mut place = PageSetupDialog::from_setup(&setup, custom);
+                place.header_place = p.header_place;
+                place.footer_place = p.footer_place;
+                place.header_place.apply(&mut setup.header);
+                place.footer_place.apply(&mut setup.footer);
+                DialogResult::PageSetup { setup, custom_paper_mm: custom }
+            }
+            FontStyle(s) => {
+                let mut out = s.current.clone();
+                let font = d.text(FieldSlot::FontName, cx);
+                if !font.is_empty() {
+                    out.font = Some(font);
+                }
+                let size_s = d.text(FieldSlot::FontSize, cx);
+                if !size_s.is_empty() {
+                    let v: f32 = size_s.parse().map_err(|_| crate::settings::tr("字号或颜色无效", "Invalid size or colour"))?;
+                    if !(1.0..=400.).contains(&v) {
+                        return Err(crate::settings::tr("字号或颜色无效", "Invalid size or colour"));
+                    }
+                    out.size_pt = Some(v);
+                }
+                let color = d.text(FieldSlot::FontColor, cx);
+                if !color.is_empty() {
+                    if parse_hex(&color).is_none() {
+                        return Err(crate::settings::tr("字号或颜色无效", "Invalid size or colour"));
+                    }
+                    out.color = Some(normalize_hex(&color));
+                }
+                out.bold = s.bold.or(out.bold);
+                out.italic = s.italic.or(out.italic);
+                out.underline = s.underline.or(out.underline);
+                out.strike = s.strike.or(out.strike);
+                out.superscript = s.superscript.or(out.superscript);
+                out.subscript = s.subscript.or(out.subscript);
+                DialogResult::FontStyle(out)
+            }
+            Paragraph(p) => {
+                let num = |slot: FieldSlot| -> Result<Option<f32>, &'static str> {
+                    let s = d.text(slot, cx);
+                    if s.is_empty() {
+                        return Ok(None);
+                    }
+                    s.parse::<f32>().map(Some).map_err(|_| crate::settings::tr("请输入有效数值", "Enter a number"))
+                };
+                let mut out = p.current.clone();
+                out.indent_left_chars = num(FieldSlot::ParaLeft)?;
+                out.indent_right_chars = num(FieldSlot::ParaRight)?;
+                out.first_line_chars = num(FieldSlot::ParaFirst)?;
+                out.space_before_pt = num(FieldSlot::ParaBefore)?;
+                out.space_after_pt = num(FieldSlot::ParaAfter)?;
+                out.line_spacing = num(FieldSlot::ParaLine)?;
+                out.align = p.align.or(out.align);
+                DialogResult::Paragraph(out)
+            }
+            TableSize => {
+                let rows: usize = d.text(FieldSlot::TableRows, cx).parse().unwrap_or(0);
+                let cols: usize = d.text(FieldSlot::TableCols, cx).parse().unwrap_or(0);
+                if !(1..=200).contains(&rows) || !(1..=40).contains(&cols) {
+                    return Err(crate::settings::tr("行数 1～200，列数 1～40", "Rows 1-200, columns 1-40"));
+                }
+                DialogResult::InsertTable { rows, cols }
+            }
+            Equation(e) => {
+                let latex = d.text(FieldSlot::Equation, cx);
+                if latex.is_empty() {
+                    return Err(crate::settings::tr("请输入公式", "Enter an equation"));
+                }
+                if crate::editor::math::mathml(&latex).is_none() {
+                    return Err(crate::settings::tr("公式无法解析", "The equation can't be parsed"));
+                }
+                DialogResult::InsertEquation { latex, display: e.display }
+            }
+            Link(_) => {
+                let url = d.text(FieldSlot::LinkUrl, cx);
+                if !valid_url(&url) {
+                    return Err(crate::settings::tr("请输入有效的链接", "Enter a valid link"));
+                }
+                DialogResult::InsertLink { url, text: d.text(FieldSlot::LinkText, cx) }
+            }
+            Comment(c) | EditComment(c) => {
+                let text = d.text(FieldSlot::Comment, cx);
+                if text.is_empty() {
+                    return Err(crate::settings::tr("批注内容不能为空", "The comment can't be empty"));
+                }
+                if matches!(self, EditComment(_)) {
+                    DialogResult::EditComment { id: c.id.clone(), text }
+                } else {
+                    DialogResult::InsertComment { text, date: c.date.clone() }
+                }
+            }
+            Caption(_) => DialogResult::InsertCaption { text: d.text(FieldSlot::Caption, cx) },
+            HeaderFooter(h) => {
+                let mut out = h.result.clone();
+                out.setup.header.text = d.text(FieldSlot::HeaderText, cx);
+                out.setup.footer.text = d.text(FieldSlot::FooterText, cx);
+                DialogResult::HeaderFooter(out)
+            }
+            TocLevel(t) => DialogResult::InsertToc { levels: t.levels },
+            TableGrid | WordCount(_) | About(_) | FromTemplate(_) => {
+                // Never reached through a field: grid/template clicks emit
+                // directly, read-only cards only close.
+                return Ok(DialogResult::InsertToc { levels: 3 });
+            }
+        })
+    }
+}
+
+/// `#RRGGBB` / `RRGGBB` → `0xRRGGBB`.
+fn parse_hex(s: &str) -> Option<u32> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() == 6 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+        u32::from_str_radix(s, 16).ok()
+    } else {
+        None
+    }
+}
+
+fn normalize_hex(s: &str) -> String {
+    format!("#{}", s.trim().trim_start_matches('#').to_uppercase())
+}
+
+/// A link the reference accepts: `http(s)://…`, `mailto:…`, an anchor, or
+/// anything with a dot and no spaces.
+fn valid_url(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    s.starts_with("http://") || s.starts_with("https://") || s.starts_with("mailto:") || s.starts_with('#') || s.contains('.')
+}
