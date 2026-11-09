@@ -231,7 +231,7 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 | 文字 | 新 Ribbon；docx / docm / dotx / dotm、rtf（读写）、doc（读写）、wps / odt / html（读入，兼容模式） | `crates/core/src/{doc,doc_write,rtf,odt}.rs`、`src/writer` |
 | 表格 | IronCalc 计算；xlsx / xlsm / xltx 读写并保留图表、批注、数据验证、宏等部件；csv / tsv（编码与分隔符检测）；xls 读写；xlsb / et / ods 读入；网格编辑、公式栏、多工作表、格式、排序、冻结、PDF 导出；字体 / 字号下拉、调色板、边框菜单、数字格式列表、隐藏行列、按所选值筛选、查找替换栏 | `crates/sheet`、`src/sheet` |
 | 演示 | pptx 模型与读写（占位符 / 主题继承，未改动形状原样保留）；ppt 读写；编辑、缩略图、放映、PDF 导出；22 种预设形状（含直线、箭头）、旋转与翻转、填充 / 轮廓 / 线宽 / 箭头、字体与字号、排列层级、对齐、项目符号、按版式新建（空白演示自带 6 种版式） | `crates/slides`（`geom.rs`）、`src/slides` |
-| PDF | hayro 阅读（缩略图、缩放、翻页）；krilla 跨平台导出 | `crates/pdf`、`crates/core/src/pdf_portable.rs`、`src/pdfview` |
+| PDF | hayro 阅读（缩略图、缩放、翻页、文字搜索）；krilla 跨平台导出 | `crates/pdf`、`crates/core/src/pdf_portable.rs`、`src/pdfview` |
 | Markdown | 块编辑器直接编辑 .md，保存时原样往返 | `src/mdview` |
 
 已知差距（下一步）：
@@ -243,7 +243,7 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 - 表格：图表、条件格式、数据透视表、自动筛选下拉（目前是按所选值筛选）、填充柄、选择性粘贴、打印设置待做。字体名经 `on_paste_styles` 写入，整列选区按已用区域截断。
 - 文字：修订、脚注尾注、分节、图片环绕、文本框与形状待做。
 - 三个组件都还没有打印预览。
-- PDF 阅读器还没有文本选择、搜索和批注；页面操作（旋转、删除、合并）待做。
+- PDF 阅读器：文字搜索已做（⌘F，高亮、上一个 / 下一个、中文可用；文字来自 hayro 的 `Device` 钩子，没有 ToUnicode 的字体搜不到，扫描件无文字层）。文本选择与复制、批注、页面操作（旋转、删除、合并）待做。
 - 笔记库窗口已停用，`app.rs` 等文档库代码仍在仓库中，需要单独清理。
 - 深色模式：Fluent 深色 token 未做，暂时整体使用浅色。
 - Windows：代码路径已跨平台（PDF 导出、字体候选、CFB），尚未在 Windows 上构建验证，CI 未加。

@@ -40,7 +40,7 @@ PureOffice 原本是一个 GPUI 分页写作器，现在正改造成 Office 365�
 
 ## 下一步建议（按价值排序）
 
-1. PDF 阅读器的文字搜索和选择。hayro 只负责渲染，需要先确认它或 hayro-syntax 能否取得文字和位置；不行就另选文本抽取方案（注意许可证）。
+1. PDF 阅读器的文本选择与复制。文字和位置已经能取到（`crates/pdf`：`Pdf::chars` / `text` / `search`，实现是自定义 hayro `Device` 收集 `draw_glyph_run`），搜索栏和高亮在 `src/pdfview/mod.rs`；选择要在页面上做命中测试，把 `Char` 框映射成选区并写入剪贴板。
 2. 表格：自动筛选下拉、填充柄、选择性粘贴、条件格式。条件格式在 IronCalc 里没有模型，需要自己读写 xlsx 的 `conditionalFormatting` 并在渲染时求值。
 3. 文字：修订、脚注、分节、图片环绕。这部分在 `crates/core` 的编辑内核里，必须遵守 CLAUDE.md 的「改文档结构只经过 `editor::Core`」并补 fuzz 操作。
 4. 清理停用的笔记库代码（`src/app.rs` 等，目前用 `#[allow(dead_code)]` 压着）。

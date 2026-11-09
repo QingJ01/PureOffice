@@ -3,11 +3,12 @@
 //! per zoom level; only pages near the viewport are rendered.
 
 use crate::fluent;
+use crate::input::{TextField, TextFieldEvent};
 use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use crate::ribbon::{Cmd, Ctl, Ribbon, group, tab};
 use gpui::{prelude::FluentBuilder, *};
 use pureoffice_opc::Family;
-use pureoffice_pdf::Pdf;
+use pureoffice_pdf::{Hit, Pdf};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -33,9 +34,56 @@ pub struct PdfView {
     pending: HashSet<(usize, u32)>,
     pub ribbon: crate::ribbon::RibbonState,
     note: Option<SharedString>,
+    /// 查找 bar: the field, the query the hits belong to, the hits, and the current one.
+    find: Option<Entity<TextField>>,
+    query: String,
+    hits: Vec<Hit>,
+    hit: usize,
+    _subs: Vec<Subscription>,
 }
 
 impl PdfView {
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            let f = cx.new(|cx| TextField::new(crate::settings::tr("查找内容", "Find"), cx));
+            let sub = cx.subscribe_in(&f, window, |v, f, ev: &TextFieldEvent, window, cx| match ev {
+                TextFieldEvent::Submit => v.step(1, f.read(cx).text.clone(), cx),
+                TextFieldEvent::ShiftSubmit => v.step(-1, f.read(cx).text.clone(), cx),
+                TextFieldEvent::Cancel => {
+                    v.find = None;
+                    v.hits.clear();
+                    v.query.clear();
+                    window.focus(&v.focus);
+                    cx.notify();
+                }
+                _ => {}
+            });
+            self._subs.push(sub);
+            self.find = Some(f);
+        }
+        if let Some(f) = &self.find {
+            window.focus(&f.focus_handle(cx));
+        }
+        cx.notify();
+    }
+
+    /// Search when the query changed, then move to the next / previous hit.
+    fn step(&mut self, dir: i32, query: String, cx: &mut Context<Self>) {
+        if query != self.query {
+            self.hits = self.pdf.as_ref().map(|p| p.search(&query)).unwrap_or_default();
+            self.query = query;
+            self.hit = if dir > 0 { 0 } else { self.hits.len().saturating_sub(1) };
+        } else if !self.hits.is_empty() {
+            self.hit = (self.hit as i32 + dir).rem_euclid(self.hits.len() as i32) as usize;
+        }
+        if let Some(h) = self.hits.get(self.hit) {
+            // Scroll so the match sits a third of the way down the pane.
+            let y = self.y_of(h.page) + h.rects[0].1 * self.zoom - 160.;
+            self.scroll.set_offset(point(px(0.), px(-y.max(0.))));
+        }
+        cx.notify();
+    }
+
     fn y_of(&self, ix: usize) -> f32 {
         let pdf = self.pdf.as_ref().map(|p| &p.pages[..]).unwrap_or(&[]);
         pdf.iter().take(ix).map(|p| p.1 * self.zoom + GAP).sum::<f32>() + GAP
@@ -127,7 +175,7 @@ impl DocView for PdfView {
             }
             _ => (None, None, "PDF".into(), None),
         };
-        PdfView { pdf, path, title, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: true, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), ribbon: Default::default(), note }
+        PdfView { pdf, path, title, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: true, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, _subs: vec![] }
     }
 
     fn title(&self, _cx: &App) -> SharedString {
@@ -154,8 +202,9 @@ impl DocView for PdfView {
         .detach();
     }
 
-    fn command(&mut self, command: DocCommand, _window: &mut Window, cx: &mut Context<Self>) {
+    fn command(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
         match command {
+            DocCommand::Find => self.open_find(window, cx),
             DocCommand::ZoomIn => self.set_zoom(self.zoom * 1.2, cx),
             DocCommand::ZoomOut => self.set_zoom(self.zoom / 1.2, cx),
             DocCommand::ZoomReset => self.set_zoom(1., cx),
@@ -227,14 +276,25 @@ impl Render for PdfView {
                 self.request(i, key, scale, window, cx);
             }
             let image = near.then(|| self.cache.get(&(i, key)).cloned()).flatten();
+            let marks: Vec<AnyElement> = if near {
+                let (z, current) = (self.zoom, self.hit);
+                self.hits.iter().enumerate().filter(|(_, h)| h.page == i).flat_map(|(n, h)| {
+                    let cur = n == current;
+                    h.rects.iter().map(move |&(x, y, w, hh)| div().absolute().left(px(x * z)).top(px(y * z)).w(px(w * z)).h(px(hh * z)).bg(if cur { hsla(0.08, 1., 0.5, 0.45) } else { hsla(0.14, 1., 0.5, 0.35) }).into_any_element())
+                }).collect()
+            } else {
+                vec![]
+            };
             pages.push(
                 div()
+                    .relative()
                     .w(px(pw))
                     .h(px(phh))
                     .flex_none()
                     .bg(gpui::white())
                     .shadow_md()
-                    .children(image.map(|im| img(ImageSource::Render(im)).size_full())),
+                    .children(image.map(|im| img(ImageSource::Render(im)).size_full()))
+                    .children(marks),
             );
             y += phh + GAP;
         }
@@ -278,6 +338,28 @@ impl Render for PdfView {
                 .collect();
             div().id("pdf-rail").w(px(RAIL_W)).h_full().flex_none().overflow_y_scroll().bg(fluent::window_bg()).border_r_1().border_color(fluent::divider()).py(px(8.)).flex().flex_col().items_center().children(thumbs)
         });
+        let status = (!self.query.is_empty()).then(|| if self.hits.is_empty() { crate::settings::tr("无匹配", "No matches").to_string() } else { format!("{} / {}", self.hit + 1, self.hits.len()) });
+        let bar = self.find.clone().map(|f| {
+            let btn = |id: &'static str, icon: &'static str| div().id(id).size(px(24.)).flex().items_center().justify_center().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(fluent::hover())).child(fluent::icon(icon, 14., fluent::text_secondary()));
+            div()
+                .h(px(36.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .bg(fluent::window_bg())
+                .border_b_1()
+                .border_color(fluent::divider())
+                .child(fluent::icon("search", 16., fluent::text_secondary()))
+                .child(div().w(px(240.)).h(px(24.)).px(px(6.)).flex().items_center().bg(fluent::surface()).border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()))
+                .child(btn("pdf-find-prev", "chevron_up").on_click(cx.listener(|v, _, _, cx| { let q = v.find.as_ref().map(|f| f.read(cx).text.clone()).unwrap_or_default(); v.step(-1, q, cx) })))
+                .child(btn("pdf-find-next", "chevron_down").on_click(cx.listener(|v, _, _, cx| { let q = v.find.as_ref().map(|f| f.read(cx).text.clone()).unwrap_or_default(); v.step(1, q, cx) })))
+                .child(div().text_size(px(12.)).text_color(fluent::text_secondary()).children(status))
+                .child(div().flex_1())
+                .child(btn("pdf-find-close", "dismiss").on_click(cx.listener(|v, _, window, cx| { v.find = None; v.hits.clear(); v.query.clear(); window.focus(&v.focus); cx.notify() })))
+        });
+        let content = div().flex_1().min_w_0().h_full().flex().flex_col().children(bar).child(body);
         div()
             .size_full()
             .flex()
@@ -297,7 +379,7 @@ impl Render for PdfView {
                 _ => {}
             }))
             .children(rail)
-            .child(body)
+            .child(content)
             .into_any_element()
     }
 }
@@ -326,6 +408,7 @@ fn ribbon() -> Ribbon<PdfView> {
                 Ctl::Small(C::new("pdf-fit", "适合宽度", "Fit width", "document_one_page", |v, _, cx| v.fit(cx))),
             ]),
         ]),
+        group("查找", "Find", "search", vec![Ctl::Big(C::new("pdf-find", "查找", "Find", "search", |v, w, cx| v.open_find(w, cx)).keys("⌘F"))]),
         group("显示", "Show", "panel_left", vec![Ctl::Big(C::new("pdf-thumbs", "缩略图", "Thumbnails", "panel_left", |v, _, cx| { v.thumbs = !v.thumbs; cx.notify() }).on(|v| v.thumbs))]),
     ]);
     Ribbon { family: Family::Pdf, tabs: vec![home], file: Rc::new(|_v: &mut PdfView, _, _, cx| cx.emit(DocViewEvent::Backstage)), state: |v| &mut v.ribbon }
