@@ -53,31 +53,27 @@ impl std::fmt::Display for ImportError {
 impl std::error::Error for ImportError {}
 
 pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportError> {
-    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| ImportError::NotDocx)?;
-    let read = |z: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str| -> Option<String> {
-        let mut f = z.by_name(name).ok()?;
-        let mut s = String::new();
-        std::io::Read::read_to_string(&mut f, &mut s).ok()?;
-        Some(s)
-    };
-    let doc_xml = read(&mut z, "word/document.xml").ok_or(ImportError::NotDocx)?;
-    let styles_xml = read(&mut z, "word/styles.xml").unwrap_or_default();
-    let numbering_xml = read(&mut z, "word/numbering.xml").unwrap_or_default();
-    let rels_xml = read(&mut z, "word/_rels/document.xml.rels").unwrap_or_default();
-    let core_xml = read(&mut z, "docProps/core.xml").unwrap_or_default();
-    let comments_xml = read(&mut z, "word/comments.xml").unwrap_or_default();
-    let footnotes_xml = read(&mut z, "word/footnotes.xml").unwrap_or_default();
-    let endnotes_xml = read(&mut z, "word/endnotes.xml").unwrap_or_default();
-    let settings_xml = read(&mut z, "word/settings.xml").unwrap_or_default();
-    // Embedded media by their rel target (`media/image1.png`).
+    let z = pureoffice_opc::Package::read(bytes).map_err(|_| ImportError::NotDocx)?;
+    let main = z.main_part().unwrap_or_else(|| "word/document.xml".into());
+    let read = |z: &pureoffice_opc::Package, name: &str| z.text(name);
+    let doc_xml = read(&z, &main).ok_or(ImportError::NotDocx)?;
+    let rel_of = |kind: &str| z.rels(&main).into_iter().find(|r| r.short_kind() == kind).map(|r| r.target);
+    let part = |kind: &str, fallback: &str| read(&z, &rel_of(kind).unwrap_or_else(|| fallback.into())).unwrap_or_default();
+    let styles_xml = part("styles", "word/styles.xml");
+    let numbering_xml = part("numbering", "word/numbering.xml");
+    let rels_xml = read(&z, &pureoffice_opc::rels_name(&main)).unwrap_or_default();
+    let core_xml = read(&z, "docProps/core.xml").unwrap_or_default();
+    let comments_xml = part("comments", "word/comments.xml");
+    let footnotes_xml = part("footnotes", "word/footnotes.xml");
+    let endnotes_xml = part("endnotes", "word/endnotes.xml");
+    let settings_xml = part("settings", "word/settings.xml");
+    // Embedded media by their rel target relative to the main part's folder
+    // (`media/image1.png`).
+    let dir = main.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
     let mut media: FxHashMap<String, Vec<u8>> = FxHashMap::default();
-    for name in z.file_names().filter_map(|n| n.ok().map(|c| c.into_owned())).collect::<Vec<_>>() {
-        if let Some(stripped) = name.strip_prefix("word/") {
-            let mut f = z.by_name(&name).map_err(|_| ImportError::Malformed(name.clone()))?;
-            let mut b = vec![];
-            if std::io::Read::read_to_end(&mut f, &mut b).is_ok() {
-                media.insert(stripped.to_string(), b);
-            }
+    for (name, b) in &z.parts {
+        if let Some(stripped) = name.strip_prefix(dir.as_str()) {
+            media.insert(stripped.to_string(), b.clone());
         }
     }
     let mut imp = Imp {
@@ -117,7 +113,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                 // model), the last one's `sectPr` produces `page`.
                 if let Some(sp) = el.el("w:pPr").and_then(|p| p.el("w:sectPr")) {
                     imp.extra_sections.push(serialize_el(sp));
-                    page = imp.sect_pr(sp, &mut z);
+                    page = imp.sect_pr(sp, &z);
                 }
                 items.push(Item::Para(imp.para(el)));
             }
@@ -136,7 +132,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                     }
                 }
             }
-            "w:sectPr" => page = imp.sect_pr(el, &mut z),
+            "w:sectPr" => page = imp.sect_pr(el, &z),
             _ => {}
         }
     }
@@ -1083,7 +1079,7 @@ impl Imp<'_> {
 
     // ---------- sectPr ----------
 
-    fn sect_pr(&mut self, s: &El, z: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> PageSetup {
+    fn sect_pr(&mut self, s: &El, z: &pureoffice_opc::Package) -> PageSetup {
         let mut page = PageSetup::default();
         if let Some(pg) = s.el("w:pgSz") {
             let (w, h) = (int(pg.attr("w:w")), int(pg.attr("w:h")));
@@ -1159,10 +1155,8 @@ impl Imp<'_> {
 
     /// header*.xml / footer*.xml → HeaderFooter (PAGE → {page}, NUMPAGES →
     /// {total}; a trailing page field beyond the text → page_number).
-    fn hf_part(&mut self, name: &str, z: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> Option<HeaderFooter> {
-        let mut xml = String::new();
-        let mut f = z.by_name(name).ok()?;
-        std::io::Read::read_to_string(&mut f, &mut xml).ok()?;
+    fn hf_part(&mut self, name: &str, z: &pureoffice_opc::Package) -> Option<HeaderFooter> {
+        let xml = z.text(name)?;
         let dom = parse_dom(&xml).ok()?;
         let root = dom.iter().find_map(Node::el)?;
         let mut hf = HeaderFooter::default();

@@ -10,8 +10,11 @@
 //!
 //! Layout mirrors the binary evidence (`src/office/mod.rs` symbols):
 //! `OfficeWindow`, `TabTip`, actions `NewDoc, OpenDoc, OpenFile, SaveDoc,
-//! PrevTab, NextTab, CloseTab, OpenNotes, ImportDocx, ExportPdf, …`.
+//! PrevTab, NextTab, CloseTab, ImportDocx, ExportPdf, …`.
 
+mod chrome;
+mod handle;
+pub use handle::{Doc, DocHandle, open_doc};
 #[allow(dead_code)]
 mod stub;
 #[allow(unused_imports)]
@@ -67,8 +70,6 @@ actions!(
         NextTab,
         /// 首页（显示首页标签）.
         ShowHome,
-        /// 笔记库（pureoffice）.
-        OpenNotes,
         /// 窗口/系统动作.
         HideApp,
         HideOthers,
@@ -254,6 +255,8 @@ pub fn push_open(path: PathBuf) {
 pub enum DocOpen {
     /// A blank document (新建文字文档 › 空白文档).
     Blank,
+    /// A blank document of another component (新建表格 / 演示 / Markdown).
+    New(pureoffice_opc::Family),
     /// One of [`templates()`]; `xml` is the embedded DocxXML when present
     /// (`assets/templates/{id}.xml`, filled by the templates milestone).
     Template { id: &'static str, name: &'static str, xml: Option<&'static [u8]> },
@@ -267,6 +270,23 @@ pub enum DocOpen {
 #[allow(dead_code)]
 impl DocOpen {
     /// The path this open is bound to, for tab de-duplication and recents.
+    /// Which component opens this: by content for files (the extension only
+    /// breaks ties), the writer for everything else.
+    pub fn family(&self) -> pureoffice_opc::Family {
+        use pureoffice_opc::{Family, FileKind};
+        match self {
+            DocOpen::File(p) => {
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let head = std::fs::File::open(p).ok().map(|f| { let mut b = vec![]; let _ = std::io::Read::read_to_end(&mut std::io::Read::take(f, 1 << 20), &mut b); b }).unwrap_or_default();
+                let kind = match FileKind::from_ext(ext) { k @ (FileKind::Markdown | FileKind::Csv | FileKind::Tsv | FileKind::Pdf) => k, _ if head.starts_with(b"PK") => { let all = std::fs::read(p).unwrap_or_default(); pureoffice_opc::sniff(&all, ext) } _ => pureoffice_opc::sniff(&head, ext) };
+                kind.family().unwrap_or(Family::Writer)
+            }
+            DocOpen::New(f) => *f,
+            DocOpen::Backup(m, _) => FileKind::from_ext(&m.kind).family().unwrap_or(Family::Writer),
+            _ => Family::Writer,
+        }
+    }
+
     pub fn path(&self) -> Option<PathBuf> {
         match self {
             DocOpen::File(p) => Some(p.clone()),
@@ -279,6 +299,8 @@ impl DocOpen {
 /// Everything the shell needs from a document view. `writer::WriterView`
 /// implements this when it lands; [`StubDoc`] does meanwhile.
 pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
+    /// The component this view is (tab icon, accent colour, file dialogs).
+    const FAMILY: pureoffice_opc::Family;
     /// Build the view for this open request.
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self;
     /// The tab label (文字文稿1, 会议纪要.docx, …).
@@ -304,6 +326,11 @@ pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
         None
     }
+    /// The format of [`DocView::backup_snapshot`] (picks the component on
+    /// restore).
+    fn backup_ext(&self) -> &'static str {
+        "xml"
+    }
     // ---- status bar fields (§6.7) ----
     /// 页码: current page / page count.
     fn page_info(&self, _cx: &App) -> (usize, usize) {
@@ -312,6 +339,12 @@ pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
     /// 字数.
     fn word_count(&self, _cx: &App) -> usize {
         0
+    }
+    /// The status bar's left-hand fields: 页码/字数 for text, 第 n 张 for
+    /// slides, 求和/平均/计数 for a sheet selection.
+    fn status_items(&self, cx: &App) -> Vec<SharedString> {
+        let (p, n) = self.page_info(cx);
+        vec![crate::localized_format!("页码: {}/{}", "Page {}/{}", p, n).into(), crate::localized_format!("字数: {}", "Words: {}", self.word_count(cx)).into()]
     }
     /// 文档类型 badge (`DOCX` / `DocxXML` / `纯文本`).
     fn kind_label(&self, _cx: &App) -> &'static str {
@@ -331,6 +364,12 @@ pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
     fn language_label(&self, _cx: &App) -> SharedString {
         crate::settings::tr("中文(中国)", "Chinese (China)").into()
     }
+    /// Every Ribbon command, for the title bar's command search.
+    fn commands(&self) -> Vec<crate::ribbon::CmdInfo> {
+        vec![]
+    }
+    /// Run a command from [`DocView::commands`].
+    fn run_command(&mut self, _id: &str, _window: &mut Window, _cx: &mut Context<Self>) {}
     /// 缩放 percentage shown right in the status bar.
     fn zoom_pct(&self, _cx: &App) -> u32 {
         100
@@ -343,6 +382,8 @@ pub enum DocViewEvent {
     Changed,
     /// A save completed (clears the dirty dot, drops the pending backup).
     Saved,
+    /// The Ribbon's 文件 button: show the Backstage.
+    Backstage,
 }
 
 /// Commands the shell forwards into the focused tab via [`DocView::command`].
@@ -364,14 +405,6 @@ pub enum DocCommand {
     ExportPdf,
 }
 
-/// What the window reports to whoever created it (`main.rs` wiring):
-/// 笔记库 opens the upstream `app::Workspace`.
-#[derive(Clone)]
-pub enum OfficeEvent {
-    /// 笔记库（pureoffice）: open/reveal the notes workspace.
-    OpenNotes,
-}
-
 /// One row of `recent.json`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RecentDoc {
@@ -389,6 +422,9 @@ pub struct BackupMeta {
     /// The original file, when the tab was bound to one.
     pub path: Option<PathBuf>,
     pub saved_at: u64,
+    /// The snapshot's format (`xml` = DocxXML, `xlsx`, `pptx`, `md`).
+    #[serde(default)]
+    pub kind: String,
 }
 
 /// The app-private data directory (`~/Library/Application Support/PureOffice`).
@@ -453,8 +489,8 @@ pub fn backups() -> Vec<BackupMeta> {
 
 /// Write (or rewrite) the backup pair for a tab. `bytes` is the view's
 /// [`DocView::backup_snapshot`].
-fn write_backup(id: &str, title: &str, path: Option<&PathBuf>, bytes: &[u8]) {
-    let meta = BackupMeta { id: id.into(), title: title.into(), path: path.cloned(), saved_at: crate::time::now() };
+fn write_backup(id: &str, title: &str, path: Option<&PathBuf>, kind: &str, bytes: &[u8]) {
+    let meta = BackupMeta { id: id.into(), title: title.into(), path: path.cloned(), saved_at: crate::time::now(), kind: kind.into() };
     let dir = recovery_dir();
     if let Ok(json) = serde_json::to_vec_pretty(&meta) {
         let _ = std::fs::write(dir.join(format!("{id}.json")), json);
@@ -544,15 +580,14 @@ enum HomeNav {
 }
 
 /// A document tab: the view plus a stable id the backup files hang on.
-struct Tab<D: DocView> {
+struct Tab {
     backup_id: String,
-    view: Entity<D>,
+    view: Doc,
 }
 
 /// A snapshot of the focused tab's status bar fields.
 pub struct StatusLine {
-    pub page: (usize, usize),
-    pub words: usize,
+    pub items: Vec<SharedString>,
     pub kind: &'static str,
     pub save: SharedString,
     pub language: SharedString,
@@ -561,11 +596,11 @@ pub struct StatusLine {
 
 /// The office shell window: tab strip + (start page | document) + status bar.
 /// `D` is the document view implementing [`DocView`].
-pub struct OfficeWindow<D: DocView> {
+pub struct OfficeWindow {
     focus: FocusHandle,
     /// `None` = 首页.
     active: Option<usize>,
-    tabs: Vec<Tab<D>>,
+    tabs: Vec<Tab>,
     subs: Vec<Subscription>,
     /// Serialises `DocOpen::Blank`/`Backup` tabs' backup file names.
     serial: usize,
@@ -581,13 +616,27 @@ pub struct OfficeWindow<D: DocView> {
     about: bool,
     /// 帮助 › 键盘快捷键 sheet.
     shortcuts: bool,
+    /// The title bar's ＋ menu is open.
+    new_menu: bool,
+    /// 文件 → Backstage over the active document.
+    backstage: bool,
+    /// The title bar's command search (告诉我你想做什么).
+    search: Entity<crate::input::TextField>,
+    search_ix: usize,
+    _search_sub: Subscription,
 }
 
-impl<D: DocView> EventEmitter<OfficeEvent> for OfficeWindow<D> {}
 
-impl<D: DocView> OfficeWindow<D> {
+impl OfficeWindow {
     /// A window with the start page and whatever `push_open` queued.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| {
+            let mut f = crate::input::TextField::new(crate::settings::tr("搜索命令", "Search commands"), cx);
+            f.size = 12.;
+            f.line_height = 18.;
+            f
+        });
+        let search_sub = cx.subscribe_in(&search, window, |w: &mut Self, _, ev: &crate::input::TextFieldEvent, window, cx| w.on_search(*ev, window, cx));
         let mut this = OfficeWindow {
             focus: cx.focus_handle(),
             active: None,
@@ -603,6 +652,11 @@ impl<D: DocView> OfficeWindow<D> {
             confirm_quit: false,
             about: false,
             shortcuts: false,
+            new_menu: false,
+            backstage: false,
+            search,
+            search_ix: 0,
+            _search_sub: search_sub,
         };
         // The shell must hold keyboard focus itself: the start page has no
         // child that takes it (office-plan, M2a).
@@ -619,7 +673,7 @@ impl<D: DocView> OfficeWindow<D> {
     /// Open a file as a tab (Finder open, 最近使用, 打开…). Existing tabs
     /// for the same path activate instead of duplicating.
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tabs.iter().position(|t| t.view.read(cx).path().as_ref() == Some(&path)) {
+        if let Some(ix) = self.tabs.iter().position(|t| t.view.path(cx).as_ref() == Some(&path)) {
             return self.switch_tab(ix, window, cx);
         }
         push_recent(&path);
@@ -629,12 +683,19 @@ impl<D: DocView> OfficeWindow<D> {
 
     /// The 打开… system panel.
     pub fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Scripted runs answer the panel with `pick` (tools/harness).
+        if let Some(paths) = crate::devtools::take_pick() {
+            for p in paths {
+                self.open_path(p, window, cx);
+            }
+            return;
+        }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some(crate::settings::text("打开").into()),
-            extensions: Some(vec!["docx".into(), "docxxml".into(), "xml".into(), "md".into(), "txt".into()]),
+            extensions: Some(chrome::open_extensions()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -670,7 +731,7 @@ impl<D: DocView> OfficeWindow<D> {
             return;
         }
         self.active = Some(ix);
-        let handle = self.tabs[ix].view.read(cx).focus_handle(cx);
+        let handle = self.tabs[ix].view.focus_handle(cx);
         window.focus(&handle);
         cx.notify();
     }
@@ -702,7 +763,7 @@ impl<D: DocView> OfficeWindow<D> {
         if ix >= self.tabs.len() {
             return;
         }
-        if !self.tabs[ix].view.read(cx).dirty(cx) {
+        if !self.tabs[ix].view.dirty(cx) {
             let id = self.tabs[ix].backup_id.clone();
             discard_backup(&id);
         }
@@ -715,7 +776,7 @@ impl<D: DocView> OfficeWindow<D> {
             other => other,
         };
         if let Some(i) = self.active {
-            let handle = self.tabs[i].view.read(cx).focus_handle(cx);
+            let handle = self.tabs[i].view.focus_handle(cx);
             window.focus(&handle);
         }
         cx.notify();
@@ -743,22 +804,14 @@ impl<D: DocView> OfficeWindow<D> {
     /// ⌘S on the focused tab.
     pub fn save_active(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.active_tab() {
-            t.view.update(cx, |d, cx| d.save(as_copy, window, cx));
+            t.view.save(as_copy, window, cx);
         }
     }
 
     /// What the status bar shows for the focused document (§6.7).
     pub fn status(&self, cx: &App) -> Option<StatusLine> {
         let t = self.active.and_then(|i| self.tabs.get(i))?;
-        let d = t.view.read(cx);
-        Some(StatusLine {
-            page: d.page_info(cx),
-            words: d.word_count(cx),
-            kind: d.kind_label(cx),
-            save: d.save_state(cx),
-            language: d.language_label(cx),
-            zoom: d.zoom_pct(cx),
-        })
+        Some(t.view.status(cx))
     }
 
     /// The window-level toast (import errors, restore failures, …).
@@ -779,20 +832,14 @@ impl<D: DocView> OfficeWindow<D> {
 
     // ---------- internals ----------
 
-    fn active_tab(&self) -> Option<&Tab<D>> {
+    fn active_tab(&self) -> Option<&Tab> {
         self.active.and_then(|i| self.tabs.get(i))
     }
 
     fn add_tab(&mut self, open: DocOpen, window: &mut Window, cx: &mut Context<Self>) {
         self.serial += 1;
-        let view = cx.new(|cx| D::open(&open, window, cx));
-        self.subs.push(cx.subscribe_in(&view, window, |this, _view, ev: &DocViewEvent, _window, cx| match ev {
-            DocViewEvent::Changed => {
-                this.arm_backup(cx);
-                cx.notify();
-            }
-            DocViewEvent::Saved => cx.notify(),
-        }));
+        let view = open_doc(open.family(), &open, window, cx);
+        self.subs.push(view.subscribe(window, cx));
         let backup_id = match &open {
             DocOpen::Backup(m, _) => format!("backup-{}", m.id),
             DocOpen::File(_) => format!("file-{}", self.serial),
@@ -800,7 +847,7 @@ impl<D: DocView> OfficeWindow<D> {
         };
         self.tabs.push(Tab { backup_id, view });
         self.active = Some(self.tabs.len() - 1);
-        let handle = self.tabs[self.tabs.len() - 1].view.read(cx).focus_handle(cx);
+        let handle = self.tabs[self.tabs.len() - 1].view.focus_handle(cx);
         window.focus(&handle);
         cx.notify();
     }
@@ -819,19 +866,19 @@ impl<D: DocView> OfficeWindow<D> {
     fn write_backup_now(&mut self, cx: &mut Context<Self>) {
         let Some(ix) = self.active else { return };
         let Some(t) = self.tabs.get(ix) else { return };
-        let d = t.view.read(cx);
+        let d = &t.view;
         if !d.dirty(cx) {
             return;
         }
         let Some(bytes) = d.backup_snapshot(cx) else { return };
         let title = d.title(cx).to_string();
-        let path = d.path();
-        write_backup(&t.backup_id, &title, path.as_ref(), &bytes);
+        let path = d.path(cx);
+        write_backup(&t.backup_id, &title, path.as_ref(), d.backup_ext(cx), &bytes);
     }
 
     fn command_active(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.active_tab() {
-            t.view.update(cx, |d, cx| d.command(command, window, cx));
+            t.view.command(command, window, cx);
         }
     }
 
@@ -845,7 +892,7 @@ impl<D: DocView> OfficeWindow<D> {
 
     /// 退出: the save prompt when tabs are dirty, else quit now.
     fn try_quit(&mut self, cx: &mut Context<Self>) {
-        if self.tabs.iter().any(|t| t.view.read(cx).dirty(cx)) {
+        if self.tabs.iter().any(|t| t.view.dirty(cx)) {
             self.confirm_quit = true;
             cx.notify();
         } else {
@@ -856,7 +903,7 @@ impl<D: DocView> OfficeWindow<D> {
     fn quit_save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_quit = false;
         for t in &self.tabs {
-            t.view.update(cx, |d, cx| d.save(false, window, cx));
+            t.view.save(false, window, cx);
         }
         cx.quit();
     }
@@ -868,334 +915,8 @@ impl<D: DocView> OfficeWindow<D> {
 
     // ---------- rendering ----------
 
-    fn tab_strip(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let on_home = self.active.is_none();
-        let mut strip = div().w_full().h(px(34.)).flex().items_center().pl(px(TRAFFIC_GAP)).pr(px(8.)).title_bar().bg(Theme::window());
-        // 首页
-        strip = strip.child(
-            div()
-                .id("tab-home")
-                .no_drag()
-                .h(px(28.))
-                .px(px(12.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .rounded_t(px(6.))
-                .cursor_pointer()
-                .when(on_home, |d| d.bg(c(0xffffff)).text_color(Theme::text()))
-                .when(!on_home, |d| d.text_color(Theme::sidebar_text()))
-                .on_click(cx.listener(|w, _, _, cx| w.show_home(cx)))
-                .child(icon("home", 15., Theme::icon()))
-                .child(div().text_size(px(13.)).child(ui_text(crate::settings::tr("首页", "Home")))),
-        );
-        // Document tabs.
-        for ix in 0..self.tabs.len() {
-            let (title, path, dirty) = {
-                let d = self.tabs[ix].view.read(cx);
-                (d.title(cx), d.path(), d.dirty(cx))
-            };
-            let on = self.active == Some(ix);
-            let tip_title = title.clone();
-            let tip_path = path.clone();
-            strip = strip.child(
-                div()
-                    .id(("tab", ix))
-                    .no_drag()
-                    .h(px(28.))
-                    .max_w(px(220.))
-                    .pl(px(10.))
-                    .pr(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded_t(px(6.))
-                    .cursor_pointer()
-                    .when(on, |d| d.bg(c(0xffffff)).shadow_sm().text_color(Theme::text()))
-                    .when(!on, |d| d.text_color(Theme::sidebar_text()))
-                    .on_click(cx.listener(move |w, _, window, cx| w.switch_tab(ix, window, cx)))
-                    .tooltip(move |_window, cx| tab_tip(tip_title.clone(), tip_path.clone(), dirty, cx))
-                    .child(svg().path("office-icons/word.svg").size(px(15.)).flex_shrink_0())
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .text_size(px(13.))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(ui_text(title)),
-                    )
-                    .when(dirty, |d| d.child(div().size(px(6.)).rounded_full().bg(c(craft::B500)).flex_shrink_0()))
-                    .child(
-                        div()
-                            .id(("tab-close", ix))
-                            .size(px(18.))
-                            .rounded(px(4.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(Theme::sidebar_hover()))
-                            .on_click(cx.listener(move |w, ev, window, cx| {
-                                cx.stop_propagation();
-                                let _ = ev;
-                                w.close_tab(ix, window, cx);
-                            }))
-                            .child(icon("x", 12., Theme::icon())),
-                    ),
-            );
-        }
-        // ＋
-        strip = strip.child(
-            div()
-                .id("tab-new")
-                .no_drag()
-                .ml(px(4.))
-                .size(px(24.))
-                .rounded(px(5.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|d| d.bg(Theme::sidebar_hover()))
-                .tip(crate::settings::tr("新建文档", "New document"), None)
-                .on_click(cx.listener(|w, _, window, cx| w.new_doc(window, cx)))
-                .child(icon("plus", 15., Theme::icon())),
-        );
-        strip.child(div().flex_1()).child(
-            div().no_drag().pr(px(8.)).text_size(px(13.)).text_color(theme::rgbaf(0x99, 0x99, 0x99, 1.)).child(APP_NAME),
-        )
-    }
-
-    fn nav_row(&mut self, which: HomeNav, icon_name: &'static str, office: bool, label: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
-        let on = self.nav == which;
-        div()
-            .id(("nav", which as u8 as usize))
-            .h(px(34.))
-            .mx(px(10.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .when(on, |d| d.bg(Theme::sidebar_selected()))
-            .when(!on, |d| d.hover(|h| h.bg(Theme::sidebar_hover())))
-            .on_click(cx.listener(move |w, _, _, cx| {
-                w.nav = which;
-                cx.notify();
-            }))
-            .child(if office {
-                svg().path(SharedString::from(format!("office-icons/{icon_name}.svg"))).size(px(16.)).text_color(Theme::icon()).into_any_element()
-            } else {
-                icon(icon_name, 16., Theme::icon()).into_any_element()
-            })
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(if on { c(craft::B500) } else { Theme::sidebar_text() })
-                    .child(ui_text(label)),
-            )
-    }
-
-    fn home_pane(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut nav = div().w(px(NAV_W)).h_full().flex_shrink_0().flex().flex_col().pt(px(12.)).gap(px(2.)).bg(Theme::window());
-        // 新建文字文档
-        nav = nav.child(
-            div()
-                .id("home-new-doc")
-                .h(px(38.))
-                .mx(px(10.))
-                .mb(px(10.))
-                .px(px(12.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .bg(c(craft::B500))
-                .hover(|d| d.bg(c(0x2f6fe4)))
-                .on_click(cx.listener(|w, _, window, cx| w.new_doc(window, cx)))
-                .child(svg().path("office-icons/file-plus.svg").size(px(16.)).text_color(c(0xffffff)))
-                .child(div().text_size(px(14.)).text_color(c(0xffffff)).child(crate::settings::tr("新建文字文档", "New text document"))),
-        );
-        nav = nav.child(
-            div()
-                .id("home-open")
-                .h(px(34.))
-                .mx(px(10.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .hover(|d| d.bg(Theme::sidebar_hover()))
-                .on_click(cx.listener(|w, _, window, cx| w.open_dialog(window, cx)))
-                .child(svg().path("office-icons/folder-open.svg").size(px(16.)).text_color(Theme::icon()))
-                .child(div().text_size(px(13.)).text_color(Theme::sidebar_text()).child(crate::settings::tr("打开", "Open"))),
-        );
-        nav = nav
-            .child(self.nav_row(HomeNav::Start, "home", false, crate::settings::tr("开始", "Start"), cx))
-            .child(self.nav_row(HomeNav::Recent, "recent", true, crate::settings::tr("最近使用", "Recent"), cx))
-            .child(self.nav_row(HomeNav::Templates, "template", true, crate::settings::tr("模板", "Templates"), cx))
-            .child(self.nav_row(HomeNav::Recovery, "recent", true, crate::settings::tr("文档恢复", "Document recovery"), cx));
-        // 笔记库（pureoffice） pinned to the bottom.
-        nav = nav.child(div().flex_1()).child(
-            div()
-                .id("home-notes")
-                .h(px(40.))
-                .mx(px(10.))
-                .mb(px(10.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .hover(|d| d.bg(Theme::sidebar_hover()))
-                .on_click(cx.listener(|_w, _, _, cx| {
-                    cx.emit(OfficeEvent::OpenNotes);
-                }))
-                .child(svg().path("editor-icons/library.svg").size(px(16.)).text_color(Theme::icon()))
-                .child(div().text_size(px(13.)).text_color(Theme::sidebar_text()).child("笔记库（pureoffice）")),
-        );
-
-        let content = div()
-            .id("home-content")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .bg(c(0xffffff))
-            .px(px(48.))
-            .py(px(36.))
-            .flex()
-            .flex_col()
-            .child(match self.nav {
-                HomeNav::Start => self.home_start(cx).into_any_element(),
-                HomeNav::Recent => self.home_recent(cx).into_any_element(),
-                HomeNav::Templates => self.home_templates(cx).into_any_element(),
-                HomeNav::Recovery => self.home_recovery(cx).into_any_element(),
-            });
-        div().flex_1().min_h_0().w_full().flex().child(nav).child(content)
-    }
-
-    fn section(zh: &'static str, en: &'static str) -> Div {
-        div()
-            .text_size(px(18.))
-            .line_height(px(26.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(Theme::text())
-            .pb(px(16.))
-            .child(crate::settings::tr(zh, en))
-    }
-
-    fn tile(t: &'static Template, cx: &mut Context<Self>, prefix: &'static str) -> impl IntoElement {
-        let id = t.id;
-        div()
-            .id((prefix, t.thumb as usize))
-            .w(px(170.))
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .cursor_pointer()
-            .on_click(cx.listener(move |w, _, window, cx| w.new_from_template(id, window, cx)))
-            .child(
-                div()
-                    .w(px(170.))
-                    .h(px(210.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(crate::ui::list_line())
-                    .bg(c(0xffffff))
-                    .overflow_hidden()
-                    .hover(|d| d.border_color(c(craft::B500)))
-                    .child(template_thumb(t.thumb)),
-            )
-            .child(div().text_size(px(14.)).text_color(Theme::text()).child(ui_text(t.name)))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .text_color(theme::rgbaf(0x99, 0x99, 0x99, 1.))
-                    .child(ui_text(t.desc)),
-            )
-    }
-
-    fn home_start(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut grid = div().flex().flex_row().flex_wrap().gap(px(28.));
-        for t in templates() {
-            grid = grid.child(Self::tile(t, cx, "tpl"));
-        }
-        div()
-            .flex()
-            .flex_col()
-            .child(Self::section("新建", "New"))
-            .child(grid)
-            .child(div().pt(px(36.)).child(Self::section("最近使用", "Recent")))
-            .child(self.recent_list(cx))
-    }
-
-    fn home_templates(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        // The same tile grid, without the 空白文档 tile.
-        let mut grid = div().flex().flex_row().flex_wrap().gap(px(28.));
-        for t in templates().iter().filter(|t| t.thumb != 0) {
-            grid = grid.child(Self::tile(t, cx, "tplb"));
-        }
-        div().flex().flex_col().child(Self::section("模板", "Templates")).child(grid)
-    }
-
-    fn recent_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.recent.is_empty() {
-            return div()
-                .pt(px(4.))
-                .text_size(px(13.))
-                .text_color(theme::rgbaf(0x99, 0x99, 0x99, 1.))
-                .child(crate::settings::tr("还没有最近使用的文档。打开或保存文档后会显示在这里。", "No recent documents yet. Documents you open or save show up here."));
-        }
-        let mut list = div().flex().flex_col();
-        for doc in self.recent.iter().take(20) {
-            let path = doc.path.clone();
-            let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-            let dir = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
-            let when = fmt_time(doc.opened);
-            list = list.child(
-                div()
-                    .id(("recent", doc.opened as usize))
-                    .h(px(52.))
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(Theme::sidebar_hover()))
-                    .on_click(cx.listener(move |w, _, window, cx| w.open_path(path.clone(), window, cx)))
-                    .child(svg().path("office-icons/word.svg").size(px(26.)).flex_shrink_0())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_size(px(13.)).text_color(Theme::text()).child(ui_text(name)))
-                            .child(div().text_size(px(11.)).text_color(theme::rgbaf(0x99, 0x99, 0x99, 1.)).child(ui_text(dir))),
-                    )
-                    .child(div().text_size(px(11.)).text_color(theme::rgbaf(0x99, 0x99, 0x99, 1.)).child(ui_text(when))),
-            );
-        }
-        list
-    }
-
-    fn home_recent(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        div().flex().flex_col().child(Self::section("最近使用", "Recent")).child(self.recent_list(cx))
-    }
-
     fn home_recovery(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = div().flex().flex_col().child(Self::section("文档恢复", "Document recovery"));
+        let page = div().flex().flex_col().child(Self::heading("文档恢复", "Document recovery"));
         if self.backup_list.is_empty() {
             return page.child(
                 div()
@@ -1275,87 +996,6 @@ impl<D: DocView> OfficeWindow<D> {
         page.child(list)
     }
 
-    fn status_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let st = self.status(cx)?;
-        Some(
-            div()
-                .w_full()
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .px(px(12.))
-                .gap(px(14.))
-                .border_t_1()
-                .border_color(crate::ui::list_line())
-                .bg(c(0xffffff))
-                .text_size(px(11.))
-                .text_color(Theme::sidebar_text())
-                .child(ui_text(format!("页码: {}/{}", st.page.0, st.page.1)))
-                .child(ui_text(format!("字数: {}", st.words)))
-                .child(ui_text(st.kind))
-                .child(ui_text(st.save))
-                .child(ui_text(st.language))
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .id("st-nav")
-                        .size(px(22.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .tip(crate::settings::tr("导航窗格", "Navigation pane"), None)
-                        .hover(|d| d.bg(Theme::sidebar_hover()))
-                        .on_click(cx.listener(|w, _, window, cx| w.command_active(DocCommand::ToggleNav, window, cx)))
-                        .child(icon("panel-left-open", 14., Theme::icon())),
-                )
-                .child(
-                    div()
-                        .id("st-page-width")
-                        .size(px(22.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .tip(crate::settings::tr("页宽", "Page width"), None)
-                        .hover(|d| d.bg(Theme::sidebar_hover()))
-                        .on_click(cx.listener(|w, _, window, cx| w.command_active(DocCommand::ZoomPageWidth, window, cx)))
-                        .child(icon("page-width", 14., Theme::icon())),
-                )
-                .child(
-                    div()
-                        .id("st-out")
-                        .size(px(22.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .tip(crate::settings::tr("缩小", "Zoom out"), None)
-                        .hover(|d| d.bg(Theme::sidebar_hover()))
-                        .on_click(cx.listener(|w, _, window, cx| w.command_active(DocCommand::ZoomOut, window, cx)))
-                        .child(icon("minus", 14., Theme::icon())),
-                )
-                .child(
-                    div()
-                        .id("st-in")
-                        .size(px(22.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .tip(crate::settings::tr("放大", "Zoom in"), None)
-                        .hover(|d| d.bg(Theme::sidebar_hover()))
-                        .on_click(cx.listener(|w, _, window, cx| w.command_active(DocCommand::ZoomIn, window, cx)))
-                        .child(icon("plus", 14., Theme::icon())),
-                )
-                .child(ui_text(format!("{}%", st.zoom))),
-        )
-    }
-
     /// The centered cards: About, 键盘快捷键 and the 退出保存确认 (§5).
     fn overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.about {
@@ -1368,8 +1008,8 @@ impl<D: DocView> OfficeWindow<D> {
             let dirty: Vec<String> = self
                 .tabs
                 .iter()
-                .filter(|t| t.view.read(cx).dirty(cx))
-                .map(|t| t.view.read(cx).title(cx).to_string())
+                .filter(|t| t.view.dirty(cx))
+                .map(|t| t.view.title(cx).to_string())
                 .collect();
             let message = if dirty.len() == 1 {
                 crate::localized_format!("是否保存对“{}”的更改？", "Do you want to save changes to “{}”?", dirty[0].clone())
@@ -1502,7 +1142,7 @@ impl<D: DocView> OfficeWindow<D> {
         let caption = theme::rgbaf(0x99, 0x99, 0x99, 1.);
         let mut rows = div().flex().flex_col().gap(px(2.)).pb(px(8.));
         for (group, entries) in SHORTCUT_GROUPS {
-            rows = rows.child(Self::section(group, ""));
+            rows = rows.child(Self::heading(group, group));
             for (keys, zh, en) in *entries {
                 rows = rows.child(
                     div()
@@ -1737,13 +1377,13 @@ fn template_thumb(kind: u8) -> impl IntoElement {
     card
 }
 
-impl<D: DocView> Focusable for OfficeWindow<D> {
+impl Focusable for OfficeWindow {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
     }
 }
 
-impl<D: DocView> Render for OfficeWindow<D> {
+impl Render for OfficeWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // PureOffice is a light-mode product: the shell and the start page
         // keep their paper look whatever the app appearance is set to.
@@ -1751,23 +1391,24 @@ impl<D: DocView> Render for OfficeWindow<D> {
     }
 }
 
-impl<D: DocView> OfficeWindow<D> {
+impl OfficeWindow {
     fn render_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // Expire the toast mid-frame cheaply (the timer task also clears it).
         if self.toast.borrow().as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4)) {
             *self.toast.borrow_mut() = None;
         }
         let body: AnyElement = match self.active {
-            Some(ix) => self.tabs.get(ix).map(|t| t.view.clone().into_any_element()).unwrap_or_else(|| div().into_any_element()),
-            None => self.home_pane(window, cx).into_any_element(),
+            Some(ix) => self.tabs.get(ix).map(|t| t.view.view().into_any_element()).unwrap_or_else(|| div().into_any_element()),
+            None => self.start_page(window, cx).into_any_element(),
         };
+        let body = match self.backstage { true => self.backstage_page(cx).unwrap_or(body), false => body };
         // The Ribbon belongs to the window (M3/D1): the active tab supplies it.
-        let ribbon: Option<AnyElement> = match self.active {
+        let ribbon: Option<AnyElement> = match self.active.filter(|_| !self.backstage) {
             Some(ix) => self
                 .tabs
                 .get(ix)
                 .map(|t| t.view.clone())
-                .and_then(|view| view.update(cx, |v, cx| v.ribbon(window, cx))),
+                .and_then(|view| view.ribbon(window, cx)),
             None => None,
         };
         let toast = self.toast.borrow().as_ref().map(|(text, _)| {
@@ -1837,9 +1478,6 @@ impl<D: DocView> OfficeWindow<D> {
             .on_action(cx.listener(|w, _: &PrevTab, window, cx| w.cycle_tab(true, window, cx)))
             .on_action(cx.listener(|w, _: &NextTab, window, cx| w.cycle_tab(false, window, cx)))
             .on_action(cx.listener(|w, _: &ShowHome, _, cx| w.show_home(cx)))
-            .on_action(cx.listener(|_w, _: &OpenNotes, _, cx| {
-                cx.emit(OfficeEvent::OpenNotes);
-            }))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
@@ -1863,12 +1501,24 @@ impl<D: DocView> OfficeWindow<D> {
             .on_action(cx.listener(|w, _: &ZoomReset, window, cx| w.command_active(DocCommand::ZoomReset, window, cx)))
             .on_action(cx.listener(|w, _: &ZoomPageWidth, window, cx| w.command_active(DocCommand::ZoomPageWidth, window, cx)))
             .on_action(cx.listener(|w, _: &ToggleNav, window, cx| w.command_active(DocCommand::ToggleNav, window, cx)))
-            .child(self.tab_strip(cx))
+            .child(self.title_bar(cx))
             .children(ribbon)
             .child(body)
-            .children(self.status_bar(cx))
+            .children(self.fluent_status(cx))
             .children(toast)
             .children(self.overlay(cx))
             .into_any_element()
+    }
+}
+
+/// The tab strip / start page glyph of a component.
+pub fn family_icon(f: pureoffice_opc::Family) -> &'static str {
+    use pureoffice_opc::Family::*;
+    match f {
+        Writer => "office-icons/word.svg",
+        Sheet => "office-icons/sheet.svg",
+        Slides => "office-icons/slides.svg",
+        Pdf => "office-icons/pdf.svg",
+        Markdown => "office-icons/markdown.svg",
     }
 }

@@ -69,9 +69,10 @@ impl StubDoc {
 impl EventEmitter<DocViewEvent> for StubDoc {}
 
 impl DocView for StubDoc {
+    const FAMILY: pureoffice_opc::Family = pureoffice_opc::Family::Writer;
     fn open(open: &DocOpen, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (title, path, text) = match open {
-            DocOpen::Blank => (crate::settings::tr("文字文稿1", "Document 1").to_string(), None, String::new()),
+            DocOpen::Blank | DocOpen::New(_) => (crate::settings::tr("文字文稿1", "Document 1").to_string(), None, String::new()),
             DocOpen::Template { name, xml, .. } => {
                 let _ = xml;
                 (name.to_string(), None, String::new())

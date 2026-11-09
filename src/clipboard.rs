@@ -32,3 +32,26 @@ pub fn clipboard_html() -> Option<String> {
 pub fn clipboard_html() -> Option<String> {
     None
 }
+
+/// Scripted runs (`FDL_SCRIPT`) use [`FAKE_CLIPBOARD`] instead of the
+/// shared system pasteboard.
+fn scripted() -> bool {
+    std::env::var_os("FDL_SCRIPT").is_some()
+}
+
+/// Put plain text on the clipboard.
+pub fn write_text(text: String, cx: &mut gpui::App) {
+    if scripted() {
+        *FAKE_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()) = Some((None, text));
+    } else {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+    }
+}
+
+/// The clipboard's plain text.
+pub fn read_text(cx: &mut gpui::App) -> Option<String> {
+    if scripted() {
+        return FAKE_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| c.1.clone());
+    }
+    cx.read_from_clipboard().and_then(|i| i.text())
+}

@@ -1,0 +1,100 @@
+//! One tab's document, whatever component draws it. [`DocView`] is the
+//! per-component trait (not object safe: `open` returns `Self`); [`Doc`] is
+//! the object-safe handle the shell keeps, implemented once for every
+//! `Entity<D: DocView>`.
+
+use super::{DocCommand, DocOpen, DocView, DocViewEvent, OfficeWindow, StatusLine};
+use gpui::*;
+use pureoffice_opc::Family;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+pub type Doc = Rc<dyn DocHandle>;
+
+pub trait DocHandle {
+    fn family(&self) -> Family;
+    fn view(&self) -> AnyView;
+    fn title(&self, cx: &App) -> SharedString;
+    fn path(&self, cx: &App) -> Option<PathBuf>;
+    fn dirty(&self, cx: &App) -> bool;
+    fn focus_handle(&self, cx: &App) -> FocusHandle;
+    fn save(&self, as_copy: bool, window: &mut Window, cx: &mut App);
+    fn command(&self, command: DocCommand, window: &mut Window, cx: &mut App);
+    fn ribbon(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
+    fn backup_snapshot(&self, cx: &App) -> Option<Vec<u8>>;
+    fn backup_ext(&self, cx: &App) -> &'static str;
+    fn status(&self, cx: &App) -> StatusLine;
+    fn commands(&self, cx: &App) -> Vec<crate::ribbon::CmdInfo>;
+    fn run_command(&self, id: &str, window: &mut Window, cx: &mut App);
+    fn subscribe(&self, window: &mut Window, cx: &mut Context<OfficeWindow>) -> Subscription;
+}
+
+impl<D: DocView> DocHandle for Entity<D> {
+    fn family(&self) -> Family {
+        D::FAMILY
+    }
+    fn view(&self) -> AnyView {
+        self.clone().into()
+    }
+    fn title(&self, cx: &App) -> SharedString {
+        self.read(cx).title(cx)
+    }
+    fn path(&self, cx: &App) -> Option<PathBuf> {
+        self.read(cx).path()
+    }
+    fn dirty(&self, cx: &App) -> bool {
+        self.read(cx).dirty(cx)
+    }
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.read(cx).focus_handle(cx)
+    }
+    fn save(&self, as_copy: bool, window: &mut Window, cx: &mut App) {
+        self.update(cx, |d, cx| d.save(as_copy, window, cx));
+    }
+    fn command(&self, command: DocCommand, window: &mut Window, cx: &mut App) {
+        self.update(cx, |d, cx| d.command(command, window, cx));
+    }
+    fn ribbon(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        self.update(cx, |d, cx| d.ribbon(window, cx))
+    }
+    fn backup_snapshot(&self, cx: &App) -> Option<Vec<u8>> {
+        self.read(cx).backup_snapshot(cx)
+    }
+    fn backup_ext(&self, cx: &App) -> &'static str {
+        self.read(cx).backup_ext()
+    }
+    fn status(&self, cx: &App) -> StatusLine {
+        let d = self.read(cx);
+        StatusLine { items: d.status_items(cx), kind: d.kind_label(cx), save: d.save_state(cx), language: d.language_label(cx), zoom: d.zoom_pct(cx) }
+    }
+    fn commands(&self, cx: &App) -> Vec<crate::ribbon::CmdInfo> {
+        self.read(cx).commands()
+    }
+    fn run_command(&self, id: &str, window: &mut Window, cx: &mut App) {
+        self.update(cx, |d, cx| d.run_command(id, window, cx));
+    }
+    fn subscribe(&self, window: &mut Window, cx: &mut Context<OfficeWindow>) -> Subscription {
+        cx.subscribe_in(self, window, |this, _view, ev: &DocViewEvent, _window, cx| match ev {
+            DocViewEvent::Changed => {
+                this.arm_backup(cx);
+                cx.notify();
+            }
+            DocViewEvent::Saved => cx.notify(),
+            DocViewEvent::Backstage => {
+                this.backstage = true;
+                cx.notify();
+            }
+        })
+    }
+}
+
+/// Build the view for `open` in the component `family`.
+pub fn open_doc(family: Family, open: &DocOpen, window: &mut Window, cx: &mut App) -> Doc {
+    match family {
+        Family::Sheet => Rc::new(cx.new(|cx| crate::sheet::SheetView::open(open, window, cx))),
+        Family::Markdown => Rc::new(cx.new(|cx| crate::mdview::MdView::open(open, window, cx))),
+        Family::Pdf => Rc::new(cx.new(|cx| crate::pdfview::PdfView::open(open, window, cx))),
+        Family::Slides => Rc::new(cx.new(|cx| crate::slides::SlidesView::open(open, window, cx))),
+        Family::Writer => Rc::new(cx.new(|cx| crate::writer::WriterView::open(open, window, cx))),
+    }
+}

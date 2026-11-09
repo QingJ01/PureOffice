@@ -1,0 +1,17 @@
+# Presentations: the slide/shape model and .pptx reading and writing.
+# No GPUI.
+[package]
+name = "pureoffice_slides"
+version = "0.1.0"
+edition = "2024"
+description = "Presentation model and pptx reading/writing for PureOffice"
+license = "MIT"
+authors = ["PureOffice"]
+
+[dependencies]
+pureoffice_opc = { path = "../opc" }
+quick-xml = "0.37"
+cfb = "0.16"
+
+[lints]
+workspace = true

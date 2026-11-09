@@ -1,0 +1,78 @@
+//! The suite's Fluent-style chrome tokens: neutral surfaces of the title
+//! bar, Ribbon and status bar, and each component's accent. Document
+//! content keeps using `Theme::*`; these are only for the shell around it.
+
+use gpui::*;
+use pureoffice_opc::Family;
+
+fn hex(v: u32) -> Hsla {
+    rgb(v).into()
+}
+
+/// The window behind the Ribbon card and the document canvas.
+pub fn window_bg() -> Hsla {
+    hex(0xF3F3F3)
+}
+/// Ribbon card, menus, status bar.
+pub fn surface() -> Hsla {
+    hex(0xFFFFFF)
+}
+pub fn hover() -> Hsla {
+    hex(0xF0F0F0)
+}
+pub fn pressed() -> Hsla {
+    hex(0xE0E0E0)
+}
+/// A toggled-on command (bold while the caret is in bold text).
+pub fn checked() -> Hsla {
+    hex(0xE6E6E6)
+}
+pub fn divider() -> Hsla {
+    hex(0xE1E1E1)
+}
+pub fn stroke() -> Hsla {
+    hex(0xD1D1D1)
+}
+pub fn text() -> Hsla {
+    hex(0x242424)
+}
+pub fn text_secondary() -> Hsla {
+    hex(0x616161)
+}
+pub fn text_disabled() -> Hsla {
+    hex(0xBDBDBD)
+}
+
+/// Each component's accent: title bar band, selected Ribbon tab, tab glyph.
+pub fn accent(f: Family) -> Hsla {
+    hex(match f {
+        Family::Writer => 0x2B6CD8,
+        Family::Sheet => 0x1E8A4C,
+        Family::Slides => 0xD2552A,
+        Family::Pdf => 0xC8323A,
+        Family::Markdown => 0x6A5ACD,
+    })
+}
+
+/// The accent at low strength (selected cells, hover on accent controls).
+pub fn accent_soft(f: Family) -> Hsla {
+    let mut c = accent(f);
+    c.a = 0.12;
+    c
+}
+
+/// A Fluent icon from `assets/fluent/` (20px regular set).
+pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
+    svg().path(SharedString::from(format!("fluent/{name}.svg"))).size(px(size)).flex_none().text_color(color)
+}
+
+/// Component names the UI shows (never the Microsoft product names).
+pub fn family_name(f: Family) -> &'static str {
+    match f {
+        Family::Writer => crate::settings::tr("文字", "Document"),
+        Family::Sheet => crate::settings::tr("表格", "Spreadsheet"),
+        Family::Slides => crate::settings::tr("演示", "Presentation"),
+        Family::Pdf => "PDF",
+        Family::Markdown => "Markdown",
+    }
+}

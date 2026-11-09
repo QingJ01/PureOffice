@@ -192,11 +192,14 @@ pub struct WriterView {
     pub pages: layout::Pages,
     pub scroll: ScrollHandle,
     pub focus: FocusHandle,
-    pub ribbon: ribbon::RibbonState,
+    pub ribbon: crate::ribbon::RibbonState,
     /// 0 = 页宽 (fit the pane), otherwise a fixed scale.
     pub zoom: f32,
     /// The file this document came from, once io.rs exists (M2).
     pub path: Option<PathBuf>,
+    /// The file a 兼容模式 document came from (.doc, .odt …): its name and
+    /// format until it is saved as .docx.
+    pub origin: Option<PathBuf>,
     /// Scale used by the last frame, for `current_page` and the status bar.
     zoom_used: Cell<f32>,
     /// Every painted line this frame's positions came from (filled in paint).
@@ -2065,7 +2068,7 @@ impl Render for WriterView {
         self.img_snapshot = self.img_hits.borrow().clone();
         self.img_hits.borrow_mut().clear();
         let viewport = window.viewport_size();
-        let pane = (f32::from(viewport.width), f32::from(viewport.height) - ribbon::TABS_H - ribbon::BODY_H - 36. - 26.);
+        let pane = (f32::from(viewport.width), f32::from(viewport.height) - crate::ribbon::TOTAL_H - 36. - 26.);
         let page = self.setup.size_px();
         // `zoom` is the displayed percentage; the page is laid out at 72 dpi.
         let zoom = if self.zoom > 0. { self.zoom } else { render::fit_page(pane, page) };
@@ -2157,7 +2160,7 @@ impl Render for WriterView {
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .when(!self.embedded, |d| d.child(self.tab_bar(cx)))
                 // The shell owns the Ribbon when the view is embedded (M3/D1).
-                .when(!self.embedded, |d| d.child(ribbon::render_ribbon(self, cx)))
+                .when(!self.embedded, |d| d.child(ribbon::render_ribbon(self, window, cx)))
                 .when_some(self.find.clone(), |d, bar| d.child(bar))
                 .child(
                     div()

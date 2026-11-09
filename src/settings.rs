@@ -95,11 +95,10 @@ pub fn apply_appearance(pref: &str) {
 
 /// Draw light or dark as the preference and the system say; true when the look changed.
 pub fn sync_dark(cx: &App) -> bool {
-    let on = match prefs().appearance.as_str() {
-        "light" => false,
-        "dark" => true,
-        _ => matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
-    };
+    // The office chrome has light Fluent tokens only, so document content
+    // stays light too until a dark token set exists (docs/RESTRUCTURE.md §3.4).
+    let _ = (prefs().appearance, cx.window_appearance(), WindowAppearance::Dark);
+    let on = false;
     let changed = theme::set_dark(on);
     if changed { themes::touch(); }
     changed

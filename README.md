@@ -1,6 +1,16 @@
 # PureOffice
 
-一个快速、本地优先的文档写作应用：A4 分页排版、Ribbon 工具栏、完整的 DOCX 读写，使用 Rust + GPUI 绘制。
+一个快速、本地优先的办公套件：文字、表格、演示、PDF、Markdown 在同一个窗口的标签里打开，Fluent 风格的 Ribbon 界面，使用 Rust + GPUI 绘制，面向 macOS 和 Windows。
+
+## 组件与格式
+
+| 组件 | 读写 | 读入（兼容模式） |
+|---|---|---|
+| 文字 | docx、docm、dotx、dotm、doc、rtf、md、txt | wps、odt、html |
+| 表格 | xlsx、xlsm、xltx、xls、csv、tsv | xlsb、et、ods |
+| 演示 | pptx、pptm、potx、ppsx、ppt | dps |
+| PDF | 阅读；三个组件都能导出 PDF | |
+| Markdown | md | |
 
 ## 特性
 
@@ -28,11 +38,14 @@ scripts/package.sh
 ## 目录结构
 
 - `src/` —— GPUI 界面（`office/` 外壳+首页，`writer/` 分页写作器，`editor/` 笔记编辑器）
-- `crates/core/` —— `pureoffice_core`：文档模型、DocxXML、DOCX 读写、PDF、打印、库管理（无 GPUI 依赖）
+- `crates/core/` —— `pureoffice_core`：文档模型、DocxXML、DOCX / DOC / RTF / ODT、PDF 导出、打印（无 GPUI 依赖）
+- `crates/opc/`、`crates/sheet/`、`crates/slides/`、`crates/pdf/` —— OPC 与格式识别、表格、演示、PDF 渲染引擎
+- `src/office/`、`src/ribbon.rs`、`src/fluent.rs` —— 外壳、Ribbon 框架、Fluent token
+- `src/sheet/`、`src/slides/`、`src/pdfview/`、`src/mdview/` —— 各组件视图
 - `assets/` —— 模板、图标、主题
 - `tools/harness/` —— 无头 UI 驱动脚本（FDL_SCRIPT）
 - `docs/` —— 架构、格式、里程碑与验收记录
 
 ## License
 
-[MIT](LICENSE)。含 quiet.md 的部分代码（见 NOTICE）。
+[MIT](LICENSE)。含 quiet.md 的部分代码；图标、IronCalc、hayro、krilla 等第三方部分见 NOTICE。

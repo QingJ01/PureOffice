@@ -1,2 +1,13 @@
 PureOffice includes portions of quiet.md (https://github.com/s1dashu/quiet-md),
 used under the MIT License.
+
+assets/fluent/ — Fluent UI System Icons, Copyright (c) 2020 Microsoft
+Corporation, MIT License (assets/fluent/LICENSE-fluentui).
+
+The spreadsheet engine uses IronCalc (MIT OR Apache-2.0) and calamine (MIT)
+as Cargo dependencies.
+
+crates/slides/assets/empty.ppt — the blank presentation from Apache POI
+(https://poi.apache.org), Apache License 2.0; the .ppt writer starts from it.
+crates/core/assets/base.doc — a minimal Word 97 document generated with
+macOS textutil; the .doc writer starts from it.

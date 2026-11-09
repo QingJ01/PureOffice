@@ -37,15 +37,12 @@ fn file_stem(path: &std::path::Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("文档").to_string()
 }
 
-fn read_text(path: &std::path::Path) -> Option<String> {
-    std::fs::read(path).ok().and_then(|b| String::from_utf8(b).ok())
-}
 
 impl WriterView {
     /// The constructor for every `DocOpen` the shell can send.
     pub(crate) fn from_open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (doc, path, setup) = match open {
-            DocOpen::Blank => (Document::default(), None, PageSetup::default()),
+            DocOpen::Blank | DocOpen::New(_) => (Document::default(), None, PageSetup::default()),
             DocOpen::Template { id, xml, .. } => {
                 let doc = xml
                     .and_then(|b| std::str::from_utf8(b).ok())
@@ -56,7 +53,13 @@ impl WriterView {
                 (doc, None, template_meta(id).page_setup)
             }
             DocOpen::File(p) => {
-                let (doc, setup) = open_path(p);
+                let (doc, setup, keep) = open_path(p);
+                // 兼容模式: formats saved as .docx open unbound (保存 asks for a name).
+                if !keep {
+                    let mut v = Self::build(doc, None, setup, window, cx);
+                    v.origin = Some(p.clone());
+                    return v;
+                }
                 (doc, Some(p.clone()), setup)
             }
             DocOpen::Backup(meta, bytes) => {
@@ -80,9 +83,10 @@ impl WriterView {
             pages: layout::Pages::default(),
             scroll: ScrollHandle::new(),
             focus,
-            ribbon: super::ribbon::RibbonState::default(),
+            ribbon: crate::ribbon::RibbonState::default(),
             zoom: 0.,
             path,
+            origin: None,
             zoom_used: Cell::new(1.),
             line_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
             cell_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
@@ -384,8 +388,10 @@ impl WriterView {
 
     pub(crate) fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("docx").to_ascii_lowercase();
-        let root = crate::store::Store::root_dir();
+        let root = media_root();
         let written = match ext.as_str() {
+            "rtf" => std::fs::write(&path, pureoffice_core::rtf::export(&self.core.doc)),
+            "doc" => std::fs::write(&path, pureoffice_core::doc_write::export(&self.core.doc)),
             "xml" | "docxxml" => std::fs::write(&path, crate::docxml::serialize(&self.core.doc)),
             "md" | "markdown" => {
                 let out = crate::markdown::export(&self.core.doc, &crate::markdown::Options::default());
@@ -414,6 +420,7 @@ impl WriterView {
                 self.core.dirty = false;
             }
             self.path = Some(path);
+            self.origin = None;
             self.dirty_flag.set(false);
             cx.emit(DocViewEvent::Saved);
         }
@@ -501,47 +508,56 @@ impl WriterView {
         if !t.is_empty() {
             return t.to_string();
         }
-        if let Some(p) = &self.path {
+        if let Some(p) = self.path.as_ref().or(self.origin.as_ref()) {
             return file_stem(p);
         }
         "文字文稿1".to_string()
     }
 }
 
-/// Load a file the shell was asked to open: .docx through the OOXML reader,
-/// DocxXML/Markdown/text as themselves.
-fn open_path(path: &std::path::Path) -> (Document, PageSetup) {
+/// Where imported documents' embedded images are written (`assets/…`
+/// under it): the app's data folder, never the user's document folders.
+pub(crate) fn media_root() -> PathBuf {
+    crate::office::app_dir()
+}
+
+/// Load a file the shell was asked to open, by its content: .docx family
+/// through the OOXML reader, .doc/.wps, .rtf and .odt through their readers,
+/// DocxXML/Markdown/HTML/text as themselves. The flag is false for formats
+/// saved as .docx instead of themselves (Word 97, WPS, ODT, templates,
+/// macro documents).
+fn open_path(path: &std::path::Path) -> (Document, PageSetup, bool) {
+    use pureoffice_opc::FileKind as K;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "docx" => {
-            let root = crate::store::Store::root_dir();
-            match std::fs::read(path) {
-                Ok(bytes) => match crate::docx::import(&bytes, &crate::docx::ImportOptions { library_root: Some(&root) }) {
-                    Ok(imported) => (imported.doc, imported.page),
-                    Err(_) => (Document::default(), PageSetup::default()),
-                },
-                Err(_) => (Document::default(), PageSetup::default()),
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let kind = pureoffice_opc::sniff(&bytes, &ext);
+    let text = || String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string();
+    let doc = |d: Document| (d, PageSetup::default());
+    let (r, keep) = match kind {
+        K::Docx | K::Docm | K::Dotx | K::Dotm => {
+            let root = media_root();
+            let r = match crate::docx::import(&bytes, &crate::docx::ImportOptions { library_root: Some(&root) }) {
+                Ok(imported) => (imported.doc, imported.page),
+                Err(_) => doc(Document::default()),
+            };
+            (r, kind == K::Docx)
+        }
+        K::Doc | K::Wps => (doc(pureoffice_core::doc::import(&bytes).unwrap_or_default()), kind == K::Doc),
+        K::Rtf => (doc(pureoffice_core::rtf::import(&bytes)), true),
+        K::Odt => (doc(pureoffice_core::odt::import(&bytes).unwrap_or_default()), false),
+        K::Html => (doc(Document { blocks: crate::paste::html_to_blocks(&text()), ..Default::default() }), false),
+        K::Markdown => (doc(Document { blocks: crate::paste::markdown_to_blocks(&text(), crate::paste::Off { file: true, ..Default::default() }), ..Default::default() }), true),
+        K::Txt if ext == "txt" || ext.is_empty() => {
+            let t = text();
+            let mut blocks: Vec<Block> = t.lines().filter(|l| !l.trim().is_empty()).map(Block::text).collect();
+            if blocks.is_empty() {
+                blocks.push(Block::text(""));
             }
+            (doc(Document { blocks, ..Default::default() }), true)
         }
-        "md" | "markdown" | "mark" => {
-            let doc = read_text(path).map(|t| Document { blocks: crate::paste::markdown_to_blocks(&t, crate::paste::Off { file: true, ..Default::default() }), ..Default::default() });
-            (doc.unwrap_or_default(), PageSetup::default())
-        }
-        "txt" => {
-            let doc = read_text(path).map(|t| {
-                let mut blocks: Vec<Block> = t.lines().filter(|l| !l.trim().is_empty()).map(Block::text).collect();
-                if blocks.is_empty() {
-                    blocks.push(Block::text(""));
-                }
-                Document { blocks, ..Default::default() }
-            });
-            (doc.unwrap_or_default(), PageSetup::default())
-        }
-        _ => {
-            let doc = read_text(path).and_then(|t| crate::docxml::parse(&t).ok());
-            (doc.unwrap_or_default(), PageSetup::default())
-        }
-    }
+        _ => (doc(crate::docxml::parse(&text()).unwrap_or_default()), true),
+    };
+    (r.0, r.1, keep)
 }
 
 impl Focusable for WriterView {
@@ -553,6 +569,7 @@ impl Focusable for WriterView {
 impl EventEmitter<DocViewEvent> for WriterView {}
 
 impl DocView for WriterView {
+    const FAMILY: pureoffice_opc::Family = pureoffice_opc::Family::Writer;
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::from_open(open, window, cx)
     }
@@ -605,7 +622,7 @@ impl DocView for WriterView {
     }
 
     fn ribbon(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        Some(super::ribbon::render_ribbon(self, cx))
+        Some(super::ribbon::render_ribbon(self, _window, cx))
     }
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
@@ -623,13 +640,35 @@ impl DocView for WriterView {
     }
 
     fn kind_label(&self, _cx: &App) -> &'static str {
+        if self.path.is_none()
+            && let Some(o) = &self.origin
+        {
+            return match o.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+                Some("doc") => "DOC · 兼容模式",
+                Some("wps") => "WPS · 兼容模式",
+                Some("odt") => "ODT · 兼容模式",
+                Some("dotx") | Some("dotm") => "模板",
+                Some("docm") => "DOCM · 宏未保留",
+                _ => "兼容模式",
+            };
+        }
         match self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
             Some("docx") => "DOCX",
             Some("xml") => "DocxXML",
             Some("md") | Some("markdown") => "Markdown",
             Some("txt") => "纯文本",
+            Some("rtf") => "RTF",
+            Some("doc") => "DOC",
             _ => "DocxXML",
         }
+    }
+
+    fn commands(&self) -> Vec<crate::ribbon::CmdInfo> {
+        super::ribbon::ribbon().infos()
+    }
+
+    fn run_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        super::ribbon::ribbon().run(id, self, window, cx)
     }
 
     fn zoom_pct(&self, _cx: &App) -> u32 {
@@ -641,10 +680,6 @@ impl DocView for WriterView {
 /// Ribbon entry points for the trait-owned commands (they are private to this
 /// module, the Ribbon lives in a sibling one).
 impl WriterView {
-    pub fn save_doc(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.save(as_copy, window, cx)
-    }
-
     pub fn send_command(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
         self.command(command, window, cx)
     }

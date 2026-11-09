@@ -20,6 +20,11 @@ uuid = { version = "1.28.0", features = ["v4"] }
 rustc-hash = "2.1"
 html5ever = "0.27"
 markup5ever_rcdom = "0.3"
+pureoffice_opc = { path = "../opc" }
+encoding_rs = "0.8"
+cfb = "0.16"
+krilla = "0.8"
+ttf-parser = "0.25"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # zip's `deflate-flate2` pulls flate2 without a compression backend; the pure
 # Rust one keeps the build dependency-free of system zlib (added by office-plan).
@@ -34,6 +39,9 @@ core-foundation = "=0.10.0"
 core-graphics = "0.24"
 foreign-types = "0.5"
 objc = "0.2"
+
+[dev-dependencies]
+pureoffice_pdf = { path = "../pdf" }
 
 [lints]
 workspace = true

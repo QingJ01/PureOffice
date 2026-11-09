@@ -2,17 +2,23 @@
 //! reading and writing, the editing core with undo, the library on disk,
 //! and Markdown / HTML import plus Markdown export.
 
+pub mod doc;
+pub mod doc_write;
 pub mod docx;
 pub mod docxml;
 pub mod editor;
 pub mod emoji;
 pub mod lang;
+pub mod legacy;
 pub mod markdown;
 pub mod model;
+pub mod odt;
 pub mod page;
 pub mod palette;
 pub mod pdf;
+pub mod pdf_portable;
 pub mod paste;
 pub mod print;
+pub mod rtf;
 pub mod store;
 pub mod time;

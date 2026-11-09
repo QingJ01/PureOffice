@@ -5,7 +5,6 @@
 use crate::model::*;
 use crate::page::PageSetup;
 use std::fmt::Write as _;
-use std::io::Write;
 
 mod import;
 mod omml;
@@ -64,16 +63,9 @@ pub fn export(doc: &Document, opts: &Options) -> ExportDocx {
     let numbering = w.numbering();
     // 批注 part is only written when the document has comments.
     let comments = (!doc.comments.is_empty()).then(|| w.comments_xml(doc));
-    let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
-    let put = |z: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, name: &str, data: &[u8]| {
-        let o = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .unix_permissions(0o644);
-        if z.start_file(name, o).is_ok() {
-            let _ = z.write_all(data);
-        }
-    };
-    put(&mut z, "[Content_Types].xml", w.content_types().as_bytes());
+    // The package: content types as the writer lists them, then the parts.
+    let mut z = pureoffice_opc::Package { content_types: pureoffice_opc::ContentTypes::parse(&w.content_types()).unwrap_or_default(), parts: vec![] };
+    let put = |z: &mut pureoffice_opc::Package, name: &str, data: &[u8]| z.parts.push((name.to_string(), data.to_vec()));
     put(&mut z, "_rels/.rels", ROOT_RELS.as_bytes());
     put(&mut z, "docProps/core.xml", w.core_props(doc).as_bytes());
     put(&mut z, "docProps/app.xml", APP_PROPS.as_bytes());
@@ -108,7 +100,7 @@ pub fn export(doc: &Document, opts: &Options) -> ExportDocx {
     for img in &w.images {
         put(&mut z, &format!("word/media/{}", img.name), &img.bytes);
     }
-    let bytes = z.finish().map(|c| c.into_inner()).unwrap_or_default();
+    let bytes = z.write();
     ExportDocx { bytes, missing: w.missing, warnings: w.warnings }
 }
 

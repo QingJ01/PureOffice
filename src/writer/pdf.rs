@@ -318,7 +318,7 @@ fn image_bytes(src: &str) -> Option<Vec<u8>> {
     if src.starts_with("http://") || src.starts_with("https://") {
         return None;
     }
-    let root = crate::store::Store::root_dir();
+    let root = super::docview::media_root();
     let path = crate::store::export_path_in(&root, src)?;
     crate::store::read_bounded(&path, crate::store::EXPORT_FILE_LIMIT).ok()
 }

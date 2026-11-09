@@ -10,6 +10,7 @@ mod assets;
 mod changelog;
 mod guides;
 mod clipboard;
+mod fonts;
 #[cfg(feature = "devtools")]
 mod devtools;
 /// Without the `devtools` feature (release builds) nothing reads FDL_SCRIPT.
@@ -58,6 +59,13 @@ mod ui;
 mod office;
 mod update;
 mod writer;
+mod fluent;
+mod ribbon;
+mod sheet;
+mod mdview;
+mod pdfview;
+mod slides;
+mod export_pdf;
 
 use pureoffice_core::{docx, docxml, lang, markdown, model, page, palette, paste, store, time};
 
@@ -108,43 +116,10 @@ fn open_main_window(scripted: bool, cx: &mut App) {
     } else {
         cx.open_window(options(), |window, cx| {
             devtools::start(window, cx);
-            let office = cx.new(|cx| office::OfficeWindow::<writer::WriterView>::new(window, cx));
-            // 笔记库: the office shell hands the note library back to the app.
-            cx.subscribe(&office, |_, ev: &office::OfficeEvent, cx| {
-                if matches!(ev, office::OfficeEvent::OpenNotes) {
-                    open_notes_window(cx);
-                }
-            })
-            .detach();
-            office
+            cx.new(|cx| office::OfficeWindow::new(window, cx))
         })
         .expect("open window");
     }
-}
-
-/// 笔记库 opened from the office shell: the upstream pureoffice workspace.
-fn open_notes_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, quick_note::main_window_size(cx), cx);
-    cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_background: crate::theme::window_background(),
-            app_id: Some(crate::APP_ID.into()),
-            titlebar: Some(TitlebarOptions {
-                title: Some("PureOffice".into()),
-                appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
-                traffic_light_position: Some(point(px(20.), px(app::HEADER_H / 2. - 7.))),
-            }),
-            window_min_size: Some(size(px(480.), px(480.))),
-            focus: true,
-            ..Default::default()
-        },
-        |window, cx| {
-            devtools::start(window, cx);
-            cx.new(|cx| app::Workspace::new(window, cx))
-        },
-    )
-    .ok();
 }
 
 /// `PURE_OFFICE_WRITER=1`: a bare writing view without the office shell (dev).

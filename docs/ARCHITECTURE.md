@@ -1,5 +1,26 @@
 # 架构
 
+> 2026-11 起 PureOffice 是多组件套件（见 RESTRUCTURE.md）。本文后半部分描述的块编辑器现在是 Markdown 组件的内核，文字组件的分页视图在 `src/writer/`。
+
+## 套件总览
+
+```
+src/office/   OfficeWindow：标签（Doc 句柄）、标题栏与命令搜索、首页、Backstage、状态栏
+  └─ handle.rs  DocHandle：每个组件的 Entity<V: DocView> 的对象安全句柄；open_doc 按 Family 建视图
+src/ribbon.rs 数据驱动 Ribbon（Tab → Group → Ctl → Cmd），经典/简化、按宽度收缩
+src/fluent.rs 外壳 token、组件主题色、Fluent 图标
+src/writer/   文字（分页）     ← crates/core：docx / doc / rtf / odt / DocxXML，pdf 导出
+src/sheet/    表格             ← crates/sheet：IronCalc + xlsx 部件保留 / csv / xls
+src/slides/   演示             ← crates/slides：pptx 模型与读写、ppt
+src/pdfview/  PDF 阅读         ← crates/pdf：hayro 渲染
+src/mdview/   Markdown         ← editor::Editor（下文的块编辑器）+ core::markdown
+src/export_pdf.rs  表格、演示 → core::pdf 绘制指令 → Quartz（macOS）/ krilla（其他平台）
+crates/opc/   OPC 包、sniff 格式识别、cfb_read 容错复合文档读取（所有引擎共用）
+```
+
+打开文件：`DocOpen::family()` 用 `sniff` 判断组件 → `open_doc` → 视图自己的 `DocView::open` 按 `FileKind` 选读取器。保存：视图按目标扩展名选写出器；兼容模式（只能读入的格式）不绑定路径，保存时另存为新格式。
+
+
 PureOffice 是一个单进程 GPUI 应用（Rust，约 4 万行）。一篇文档在内存里是一棵 block 树（`model.rs`），在磁盘上是一份 DocxXML 文件（`docxml.rs`）。编辑器把这棵树画成一个虚拟化列表。
 
 仓库是一个 Cargo workspace，分两个 crate：

@@ -310,6 +310,9 @@ fn notify_system(title: &str, body: &str) {
     std::thread::spawn(move || std::process::Command::new("osascript").arg("-e").arg(script).status());
 }
 
+// The notes-library window is retired (Markdown files open as tabs); its
+// views stay until the library code is removed (docs/RESTRUCTURE.md §10).
+#[allow(dead_code)]
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_window(false, window, cx)

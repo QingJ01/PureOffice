@@ -1,0 +1,185 @@
+//! 表格's Ribbon: 开始 / 插入 / 公式 / 数据 / 视图.
+
+use super::SheetView;
+use crate::ribbon::{Cmd, Ctl, Item, Items, Ribbon, fixed, group, palette, tab};
+use pureoffice_sheet::Edges;
+use pureoffice_opc::Family;
+use std::rc::Rc;
+
+type C = Cmd<SheetView>;
+
+fn style(id: &'static str, zh: &'static str, en: &'static str, icon: &'static str, path: &'static str, value: &'static str) -> C {
+    C::new(id, zh, en, icon, move |v, _, cx| v.set_style(path, value, cx))
+}
+
+fn quick(id: &'static str, zh: &'static str, en: &'static str, icon: &'static str, f: &'static str) -> C {
+    C::new(id, zh, en, icon, move |v, _, cx| v.quick_function(f, cx))
+}
+
+pub fn ribbon() -> Ribbon<SheetView> {
+    let bold = C::new("sh-b", "加粗", "Bold", "text_bold", |v, _, cx| v.toggle_style("font.b", |s| s.font.b, cx)).keys("⌘B").on(|v| v.active_style().font.b);
+    let italic = C::new("sh-i", "倾斜", "Italic", "text_italic", |v, _, cx| v.toggle_style("font.i", |s| s.font.i, cx)).keys("⌘I").on(|v| v.active_style().font.i);
+    let under = C::new("sh-u", "下划线", "Underline", "text_underline", |v, _, cx| v.toggle_style("font.u", |s| s.font.u, cx)).keys("⌘U").on(|v| v.active_style().font.u);
+    let strike = C::new("sh-s", "删除线", "Strikethrough", "text_strikethrough", |v, _, cx| v.toggle_style("font.strike", |s| s.font.strike, cx)).on(|v| v.active_style().font.strike);
+    let home = tab(
+        "sh-tab-home",
+        "开始",
+        "Home",
+        vec![
+            group("剪贴板", "Clipboard", "clipboard_paste", vec![
+                Ctl::Big(C::new("sh-paste", "粘贴", "Paste", "clipboard_paste", |v, _, cx| v.paste(cx)).keys("⌘V")),
+                Ctl::Col(vec![Ctl::Small(C::new("sh-cut", "剪切", "Cut", "cut", |v, _, cx| v.copy(true, cx)).keys("⌘X")), Ctl::Small(C::new("sh-copy", "复制", "Copy", "copy", |v, _, cx| v.copy(false, cx)).keys("⌘C"))]),
+            ]),
+            group("字体", "Font", "text_font", vec![Ctl::Col(vec![
+                Ctl::Row(vec![
+                    Ctl::Combo { id: "sh-font", width: 110., value: Rc::new(|v: &SheetView| v.active_font()), items: fixed(crate::fonts::NAMES.iter().map(|&n| Item::new(n, n, None, move |v: &mut SheetView, _, cx| v.set_font_name(n, cx)).font(crate::fonts::family(n).unwrap_or(n))).collect()) },
+                    Ctl::Combo { id: "sh-size", width: 48., value: Rc::new(|v: &SheetView| { let s = v.active_style().font.sz; if s > 0 { s.to_string() } else { "11".into() } }), items: fixed(crate::fonts::SIZES.iter().map(|&l| Item::new(l, l, None, move |v: &mut SheetView, _, cx| v.set_style("font.size", l, cx))).collect()) },
+                    Ctl::Icon(C::new("sh-grow", "增大字号", "Increase font size", "font_increase", |v, _, cx| v.set_style("font.size_delta", "1", cx))),
+                    Ctl::Icon(C::new("sh-shrink", "减小字号", "Decrease font size", "font_decrease", |v, _, cx| v.set_style("font.size_delta", "-1", cx))),
+                ]),
+                Ctl::Row(vec![
+                    Ctl::Icon(bold), Ctl::Icon(italic), Ctl::Icon(under), Ctl::Icon(strike),
+                    Ctl::Menu { cmd: C::new("sh-border", "边框", "Borders", "border_all", |v, _, cx| v.border(Edges::All, "thin", cx)), items: borders(), big: false },
+                    Ctl::Menu { cmd: C::new("sh-fill", "填充颜色", "Fill color", "highlight", |v, _, cx| { let c = v.fill_color; v.set_color(true, Some(c), cx) }), items: palette(Some(("无填充", "No fill")), |v: &mut SheetView, c, _, cx| v.set_color(true, c, cx)), big: false },
+                    Ctl::Menu { cmd: C::new("sh-color", "字体颜色", "Font color", "text_color", |v, _, cx| { let c = v.font_color; v.set_color(false, Some(c), cx) }), items: palette(Some(("自动", "Automatic")), |v: &mut SheetView, c, _, cx| v.set_color(false, c, cx)), big: false },
+                ]),
+            ])]),
+            group("对齐方式", "Alignment", "text_align_center", vec![Ctl::Col(vec![
+                Ctl::Row(vec![
+                    Ctl::Icon(style("sh-al", "左对齐", "Align left", "text_align_left", "alignment.horizontal", "left")),
+                    Ctl::Icon(style("sh-ac", "居中", "Center", "text_align_center", "alignment.horizontal", "center")),
+                    Ctl::Icon(style("sh-ar", "右对齐", "Align right", "text_align_right", "alignment.horizontal", "right")),
+                ]),
+                Ctl::Row(vec![
+                    Ctl::Small(C::new("sh-wrap", "自动换行", "Wrap text", "text_wrap", |v, _, cx| {
+                        let on = v.active_style().alignment.is_some_and(|a| a.wrap_text);
+                        v.set_style("alignment.wrap_text", if on { "false" } else { "true" }, cx)
+                    }).on(|v| v.active_style().alignment.is_some_and(|a| a.wrap_text))),
+                ]),
+                Ctl::Small(C::new("sh-merge", "合并居中", "Merge & center", "table_cells_merge", |v, _, cx| v.merge_center(cx))),
+            ])]),
+            group("数字", "Number", "number_symbol", vec![Ctl::Col(vec![
+                Ctl::Combo { id: "sh-numfmt", width: 110., value: Rc::new(|v: &SheetView| format_name(&v.active_style().num_fmt).into()), items: fixed(FORMATS.iter().map(|&(zh, en, f)| Item::new(zh, en, None, move |v: &mut SheetView, _, cx| v.set_style("num_fmt", f, cx))).collect()) },
+                Ctl::Row(vec![
+                    Ctl::Icon(style("sh-cny", "货币", "Currency", "money", "num_fmt", "\"¥\"#,##0.00")),
+                    Ctl::Icon(style("sh-pct", "百分比", "Percent", "percent", "num_fmt", "0%")),
+                    Ctl::Icon(style("sh-thou", "千位分隔", "Comma style", "text_number_format", "num_fmt", "#,##0.00")),
+                ]),
+            ])]),
+            group("单元格", "Cells", "table", vec![
+                Ctl::Col(vec![
+                    Ctl::Small(C::new("sh-ins-row", "插入行", "Insert rows", "table_insert_row", |v, _, cx| v.insert_rows(cx))),
+                    Ctl::Small(C::new("sh-ins-col", "插入列", "Insert columns", "table_insert_column", |v, _, cx| v.insert_cols(cx))),
+                ]),
+                Ctl::Col(vec![
+                    Ctl::Small(C::new("sh-del-row", "删除行", "Delete rows", "table_delete_row", |v, _, cx| v.delete_rows(cx))),
+                    Ctl::Small(C::new("sh-del-col", "删除列", "Delete columns", "table_delete_column", |v, _, cx| v.delete_cols(cx))),
+                ]),
+                Ctl::Menu { cmd: C::new("sh-hide", "隐藏行", "Hide rows", "eye", |v, _, cx| v.hide(true, true, cx)), items: fixed(vec![
+                    Item::new("隐藏行", "Hide rows", None, |v: &mut SheetView, _, cx| v.hide(true, true, cx)),
+                    Item::new("取消隐藏行", "Unhide rows", None, |v: &mut SheetView, _, cx| v.hide(true, false, cx)),
+                    Item::new("隐藏列", "Hide columns", None, |v: &mut SheetView, _, cx| v.hide(false, true, cx)),
+                    Item::new("取消隐藏列", "Unhide columns", None, |v: &mut SheetView, _, cx| v.hide(false, false, cx)),
+                ]), big: false },
+            ]),
+            group("编辑", "Editing", "autosum", vec![
+                Ctl::Big(quick("sh-sum", "自动求和", "AutoSum", "autosum", "SUM")),
+                Ctl::Col(vec![
+                    Ctl::Small(C::new("sh-sort-asc", "升序", "Sort A→Z", "arrow_sort", |v, _, cx| v.sort(false, cx))),
+                    Ctl::Small(C::new("sh-clear", "清除格式", "Clear formats", "text_clear_formatting", |v, _, cx| v.clear_format(cx))),
+                    Ctl::Small(C::new("sh-find", "查找替换", "Find & replace", "search", |v, w, cx| v.open_find(w, cx)).keys("⌘F")),
+                ]),
+            ]),
+        ],
+    );
+    let insert = tab("sh-tab-insert", "插入", "Insert", vec![
+        group("工作表", "Sheets", "add", vec![
+            Ctl::Big(C::new("sh-new-sheet", "新建工作表", "New sheet", "add", |v, _, cx| v.add_sheet(cx))),
+            Ctl::Big(C::new("sh-del-sheet", "删除工作表", "Delete sheet", "delete", |v, _, cx| v.delete_sheet(cx)).enabled(|v| v.wb.sheet_names().len() > 1)),
+        ]),
+        group("行和列", "Rows & columns", "table_insert_row", vec![
+            Ctl::Big(C::new("sh-ins-row2", "插入行", "Insert rows", "table_insert_row", |v, _, cx| v.insert_rows(cx))),
+            Ctl::Big(C::new("sh-ins-col2", "插入列", "Insert columns", "table_insert_column", |v, _, cx| v.insert_cols(cx))),
+        ]),
+    ]);
+    let formulas = tab("sh-tab-formulas", "公式", "Formulas", vec![group("函数库", "Function library", "math_formula", vec![
+        Ctl::Big(quick("sh-f-sum", "求和", "Sum", "autosum", "SUM")),
+        Ctl::Big(quick("sh-f-avg", "平均值", "Average", "calculator", "AVERAGE")),
+        Ctl::Big(quick("sh-f-count", "计数", "Count", "number_symbol", "COUNT")),
+        Ctl::Big(quick("sh-f-max", "最大值", "Max", "arrow_sort", "MAX")),
+        Ctl::Big(quick("sh-f-min", "最小值", "Min", "arrow_sort", "MIN")),
+    ])]);
+    let data = tab("sh-tab-data", "数据", "Data", vec![
+        group("排序", "Sort", "arrow_sort", vec![
+            Ctl::Big(C::new("sh-asc", "升序", "Sort A→Z", "arrow_sort", |v, _, cx| v.sort(false, cx))),
+            Ctl::Big(C::new("sh-desc", "降序", "Sort Z→A", "arrow_sort", |v, _, cx| v.sort(true, cx))),
+        ]),
+        group("筛选", "Filter", "filter", vec![
+            Ctl::Big(C::new("sh-filter", "按所选值筛选", "Filter by selection", "filter", |v, _, cx| v.filter(cx))),
+            Ctl::Big(C::new("sh-filter-clear", "清除筛选", "Clear filter", "dismiss", |v, _, cx| v.clear_filter(cx))),
+        ]),
+        group("查找", "Find", "search", vec![Ctl::Big(C::new("sh-find2", "查找替换", "Find & replace", "search", |v, w, cx| v.open_find(w, cx)))]),
+    ]);
+    let view = tab("sh-tab-view", "视图", "View", vec![
+        group("冻结窗格", "Freeze panes", "table_freeze_row", vec![
+            Ctl::Big(C::new("sh-freeze-pane", "冻结窗格", "Freeze panes", "table_freeze_row", |v, _, cx| {
+                let (r, c) = v.cursor();
+                v.freeze(r - 1, c - 1, cx)
+            })),
+            Ctl::Col(vec![
+                Ctl::Small(C::new("sh-freeze-row", "冻结首行", "Freeze top row", "table_freeze_row", |v, _, cx| v.freeze(1, 0, cx))),
+                Ctl::Small(C::new("sh-freeze-col", "冻结首列", "Freeze first column", "table_freeze_row", |v, _, cx| v.freeze(0, 1, cx))),
+                Ctl::Small(C::new("sh-unfreeze", "取消冻结", "Unfreeze", "dismiss", |v, _, cx| v.freeze(0, 0, cx))),
+            ]),
+        ]),
+        group("显示", "Show", "grid", vec![Ctl::Big(C::new("sh-grid", "网格线", "Gridlines", "grid", |v, _, cx| v.toggle_grid(cx)).on(|v| v.wb.model.get_show_grid_lines(v.sheet()).unwrap_or(true)))]),
+        group("缩放", "Zoom", "zoom_in", vec![
+            Ctl::Big(C::new("sh-zoom-in", "放大", "Zoom in", "zoom_in", |v, _, cx| v.set_zoom(v.zoom + 0.1, cx))),
+            Ctl::Big(C::new("sh-zoom-out", "缩小", "Zoom out", "zoom_out", |v, _, cx| v.set_zoom(v.zoom - 0.1, cx))),
+            Ctl::Big(C::new("sh-zoom-100", "100%", "100%", "page_fit", |v, _, cx| v.set_zoom(1., cx))),
+        ]),
+    ]);
+    Ribbon {
+        family: Family::Sheet,
+        tabs: vec![home, insert, formulas, data, view],
+        file: Rc::new(|_v: &mut SheetView, _, _, cx| cx.emit(crate::office::DocViewEvent::Backstage)),
+        state: |v| &mut v.ribbon,
+    }
+}
+
+fn borders() -> Items<SheetView> {
+    let b = |zh, en, e: Edges, st: &'static str| Item::new(zh, en, Some("border_all"), move |v: &mut SheetView, _, cx| v.border(e, st, cx));
+    fixed(vec![
+        b("所有框线", "All borders", Edges::All, "thin"),
+        b("外侧框线", "Outside borders", Edges::Outer, "thin"),
+        b("粗外侧框线", "Thick outside borders", Edges::Outer, "thick"),
+        b("内部框线", "Inside borders", Edges::Inner, "thin"),
+        b("上框线", "Top border", Edges::Top, "thin"),
+        b("下框线", "Bottom border", Edges::Bottom, "thin"),
+        b("粗下框线", "Thick bottom border", Edges::Bottom, "thick"),
+        b("双下框线", "Double bottom border", Edges::Bottom, "double"),
+        b("左框线", "Left border", Edges::Left, "thin"),
+        b("右框线", "Right border", Edges::Right, "thin"),
+        b("无框线", "No border", Edges::None, "thin"),
+    ])
+}
+
+/// 数字格式 list: (zh, en, format code).
+const FORMATS: [(&str, &str, &str); 12] = [
+    ("常规", "General", "general"),
+    ("数值", "Number", "0.00"),
+    ("货币", "Currency", "\"¥\"#,##0.00"),
+    ("会计专用", "Accounting", "_ \"¥\"* #,##0.00_ ;_ \"¥\"* -#,##0.00_ ;_ \"¥\"* \"-\"??_ ;_ @_ "),
+    ("短日期", "Short date", "yyyy/m/d"),
+    ("长日期", "Long date", "yyyy\"年\"m\"月\"d\"日\""),
+    ("时间", "Time", "h:mm:ss"),
+    ("百分比", "Percentage", "0.00%"),
+    ("分数", "Fraction", "# ?/?"),
+    ("科学记数", "Scientific", "0.00E+00"),
+    ("文本", "Text", "@"),
+    ("千位分隔", "Comma", "#,##0.00"),
+];
+
+fn format_name(code: &str) -> &'static str {
+    FORMATS.iter().find(|f| f.2 == code).map(|f| crate::settings::tr(f.0, f.1)).unwrap_or(if code.is_empty() || code == "general" { crate::settings::tr("常规", "General") } else { crate::settings::tr("自定义", "Custom") })
+}

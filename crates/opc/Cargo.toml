@@ -1,0 +1,20 @@
+# OPC packages (the zip container behind docx / xlsx / pptx) and file-kind
+# sniffing. No GPUI and no document model: every format engine builds on it.
+[package]
+name = "pureoffice_opc"
+version = "0.1.0"
+edition = "2024"
+description = "OPC package reading/writing and office file sniffing for PureOffice"
+license = "MIT"
+authors = ["PureOffice"]
+
+[dependencies]
+quick-xml = "0.37"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[dev-dependencies]
+cfb = "0.16"
+
+[lints]
+workspace = true

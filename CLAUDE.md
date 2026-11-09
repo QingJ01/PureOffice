@@ -2,18 +2,21 @@
 
 先读 README.md 和 docs/ARCHITECTURE.md。本文件与 AGENTS.md 内容相同，修改时两份一起改。
 
-## 当前重点：准备首次开源发布
+## 当前重点：多组件办公套件
 
-接下来一段时间，重点是把仓库整理到可以公开：代码、内置指南、文档和资源都只在这一份里维护。界面细节以代码里的 `Theme` token 和现有实现为准，不再另设设计参考文档；和代码对不上时，以代码为准。
+按 docs/RESTRUCTURE.md 推进：一个窗口里的文字、表格、演示、PDF、Markdown 五个组件，Office 365（Fluent）风格界面，交互参考 WPS。进度和已知差距见该文档第 10 节。
 
 ## 产品原则
 
-- 保持现有元素、顺序、行为、快捷键和文案；视觉使用现有 Theme 语义 token。
-- 唯一的结构性偏离：侧栏沉在窗口底色上（无面板、无边框、无阴影），笔记是贴齐窗口上/右/下边的白色平面（无 gutter、圆角、边框、阴影）。
+- 外壳（标题栏、Ribbon、首页、Backstage、状态栏）用 `fluent::*` token 和 `assets/fluent` 图标；文档内容仍用 `Theme::*`。
+- 每个组件实现 `office::DocView`，Ribbon 用 `ribbon::Ribbon` 数据声明，命令自动进入标题栏搜索。
+- 不使用 Microsoft / Office 的产品名、商标和产品图标；组件名用「文字 / 表格 / 演示」。
+- 打开文件按内容识别（`pureoffice_opc::sniff`），扩展名只用来区分纯文本类和 WPS 同构格式。只能读入的格式以兼容模式打开，保存时另存为新格式。
 
 ## 代码
 
 - **不跑 rustfmt。** 代码是刻意的紧凑风格，新代码照周围代码的风格写，注释密度也一样。
+- **引擎 crate 都不依赖 GPUI**：`crates/opc`（OPC 包、格式识别、CFB 读取）、`crates/core`（文字与 Markdown、doc/rtf/odt、PDF 导出）、`crates/sheet`（表格，IronCalc）、`crates/slides`（演示，pptx/ppt）、`crates/pdf`（PDF 渲染，hayro）。格式读写改动必须带往返测试。
 - **文档引擎在 `crates/core`（`pureoffice_core`），不依赖 GPUI。** 模型、格式、编辑内核、文档库、导入和 Markdown 导出放这里，只能引用 core 里的模块；界面代码放根 crate。见 docs/ARCHITECTURE.md。
 - **改文档结构只经过 `editor::Core`。** 顺序是：`checkpoint` → Core 方法 → `Editor::changed()`。新增结构性操作时，同时在 `fuzz_tests.rs` 的 `step` 里加一种随机操作。
 - 能有子级的只有 `BlockKind::nests()` 的 block 和容器（引用、高亮块、分栏、列）。代码块里没有样式和行内对象。
@@ -38,7 +41,7 @@ scripts/check.sh        # cargo test --release + clippy --all-targets 零警告
 
 ## 用户数据（绝对不要碰）
 
-- 产品名 PureOffice，二进制 `pureoffice`，默认文档库 `~/Documents/PureOffice`。那是使用者的真实数据：不要提交进仓库，不要删改里面的文件。别的应用的进程和数据一律不碰，结束进程只能匹配本仓库自己编译出来的二进制。
+- 产品名 PureOffice，二进制 `pureoffice`，默认文档库 `~/Documents/PureOffice`。那是使用者的真实数据：不要提交进仓库，不要删改里面的文件。导入文档时提取的图片写到应用数据目录（`office::app_dir()`），不写进用户的文档文件夹。别的应用的进程和数据一律不碰，结束进程只能匹配本仓库自己编译出来的二进制。
 - 本地预览版是 `dist-preview/PureOffice.app`，用 `scripts/preview.sh` 启动或更新，用的也是默认文档库。应用首次启动时，由 `src/guides.rs` 在空文档库中初始化编入二进制的「开始指南」，不覆盖已有文档库。
 - 
 - 

@@ -13,8 +13,8 @@
 use crate::palette::Rgba;
 use std::path::Path;
 
-/// Only macOS has a Quartz PDFContext.
-pub const SUPPORTED: bool = cfg!(target_os = "macos");
+/// Quartz on macOS, krilla (`pdf_portable`) everywhere else.
+pub const SUPPORTED: bool = true;
 
 /// One styled text fragment (a `RichText` run, clipped to the drawn line).
 #[derive(Clone, Debug)]
@@ -51,6 +51,9 @@ pub enum Item {
     Rect { x: f32, y: f32, w: f32, h: f32, fill: Option<Rgba>, stroke: Option<Rgba> },
     /// A straight segment.
     Line { x0: f32, y0: f32, x1: f32, y1: f32, color: Rgba, width: f32 },
+    /// A polygon (`closed`) or polyline through `pts`, filled and/or
+    /// stroked at `width`.
+    Poly { pts: Vec<(f32, f32)>, closed: bool, fill: Option<Rgba>, stroke: Option<Rgba>, width: f32 },
     /// An image fitted into (x, y, w, h); `crop` removes edge fractions like
     /// OOXML's a:srcRect (l, t, r, b in 0..=1).
     Image { bytes: Vec<u8>, x: f32, y: f32, w: f32, h: f32, crop: Option<[f32; 4]> },
@@ -83,10 +86,10 @@ pub fn render(doc: &PdfDoc) -> std::io::Result<Vec<u8>> {
     out
 }
 
-/// Non-macOS stub.
+/// Windows / Linux: the krilla renderer.
 #[cfg(not(target_os = "macos"))]
-pub fn render(_doc: &PdfDoc) -> std::io::Result<Vec<u8>> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Quartz PDFContext is macOS only"))
+pub fn render(doc: &PdfDoc) -> std::io::Result<Vec<u8>> {
+    crate::pdf_portable::render(doc)
 }
 
 /// Write `doc` to `path`.
@@ -314,6 +317,31 @@ pub(crate) mod macos {
                 cx.move_to_point(pt(*x0, doc), doc.h as f64 - pt(*y0, doc));
                 cx.add_line_to_point(pt(*x1, doc), doc.h as f64 - pt(*y1, doc));
                 cx.stroke_path();
+            }
+            Item::Poly { pts, closed, fill, stroke, width } => {
+                let trace = || {
+                    cx.begin_path();
+                    for (i, &(x, y)) in pts.iter().enumerate() {
+                        let (px_, py) = (pt(x, doc), doc.h as f64 - pt(y, doc));
+                        if i == 0 { cx.move_to_point(px_, py) } else { cx.add_line_to_point(px_, py) }
+                    }
+                    if *closed {
+                        cx.close_path();
+                    }
+                };
+                if let Some(c) = fill.filter(|_| *closed) {
+                    let (r_, g, b, a) = rgba(&c);
+                    cx.set_rgb_fill_color(r_, g, b, a);
+                    trace();
+                    cx.fill_path();
+                }
+                if let Some(c) = stroke {
+                    let (r_, g, b, a) = rgba(c);
+                    cx.set_rgb_stroke_color(r_, g, b, a);
+                    cx.set_line_width(pt(*width, doc));
+                    trace();
+                    cx.stroke_path();
+                }
             }
             Item::Image { bytes, x, y, w, h, crop } => {
                 let data = CFData::from_buffer(bytes);

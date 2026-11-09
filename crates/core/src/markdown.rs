@@ -51,9 +51,13 @@ impl Writer<'_> {
     fn blocks(&mut self, bs: &[Block]) -> String {
         let mut out = String::new();
         let mut prev_list = false;
+        let mut prev_class = 0u8;
         let mut seq = 0u32;
         for b in bs {
             let list = b.kind.is_list();
+            // `-` lists (bullets, tasks) and `1.` lists: a change of marker
+            // starts a new list, which needs the blank line.
+            let class = match b.kind { BlockKind::Ordered { .. } => 2, _ if list => 1, _ => 0 };
             match &b.kind {
                 BlockKind::Ordered { seq: Some(n) } => seq = *n,
                 BlockKind::Ordered { seq: None } => seq = if prev_list && seq > 0 { seq + 1 } else { 1 },
@@ -64,21 +68,29 @@ impl Writer<'_> {
                 continue;
             }
             if !out.is_empty() {
-                out.push_str(if list && prev_list { "\n" } else { "\n\n" });
+                out.push_str(if list && prev_list && class == prev_class { "\n" } else { "\n\n" });
             }
             out.push_str(&s);
             prev_list = list;
+            prev_class = class;
         }
         out
     }
 
     fn block(&mut self, b: &Block, seq: u32) -> String {
         let text = inline(&b.text, &mut |f| self.file_link(f));
+        // List children indent by the marker's width (CommonMark), other
+        // nesting by four spaces.
+        let pad = match &b.kind {
+            BlockKind::Bullet | BlockKind::Todo { .. } => "  ".to_string(),
+            BlockKind::Ordered { .. } => " ".repeat(format!("{seq}. ").len()),
+            _ => "    ".to_string(),
+        };
         let nested = |w: &mut Self, head: String| -> String {
             if b.children.is_empty() {
                 return head;
             }
-            format!("{head}\n{}", indent(&w.blocks(&b.children), "    "))
+            format!("{head}\n{}", indent(&w.blocks(&b.children), &pad))
         };
         match &b.kind {
             BlockKind::Text => nested(self, text),
@@ -324,7 +336,7 @@ mod tests {
         let md = to_markdown(&doc);
         assert_eq!(
             md,
-            "# 标题\n\n## 小节\n\na **bold** [link](https://x.y)\n\n1. one\n    - sub\n2. two\n- [x] done\n\n```rust\nfn main() {}\n```\n\n> q\n\n---\n"
+            "# 标题\n\n## 小节\n\na **bold** [link](https://x.y)\n\n1. one\n   - sub\n2. two\n\n- [x] done\n\n```rust\nfn main() {}\n```\n\n> q\n\n---\n"
         );
     }
 
@@ -333,5 +345,21 @@ mod tests {
         let cell = |s: &str| TableCell { blocks: vec![Block::text(s)], ..TableCell::empty() };
         let t = Table { col_widths: vec![], header_rows: 1, header_col: false, rows: vec![vec![cell("a"), cell("b|c")], vec![cell("1")]] };
         assert_eq!(table(&t, &mut |_| None), "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
+    }
+}
+
+#[cfg(test)]
+mod round_trip {
+    use super::*;
+
+    /// Opening a .md file and saving it unchanged gives back the same text
+    /// for the constructs the Markdown component edits.
+    #[test]
+    fn markdown_file_round_trips() {
+        let src = "# 周报\n\n本周完成了 **表格组件** 和 *Markdown* 组件，`code` 与 ~~删除~~。\n\n- 外壳重构\n- 命令搜索\n  - 嵌套\n\n1. 第一\n2. 第二\n\n- [ ] 待办\n- [x] 完成\n\n> 引用\n\n| 项目 | 状态 |\n| --- | --- |\n| 表格 | 完成 |\n\n```rust\nfn main() {}\n```\n\n---\n\n[链接](https://example.com)\n";
+        let blocks = crate::paste::markdown_to_blocks(src, crate::paste::Off { file: true, ..Default::default() });
+        let doc = Document { blocks, ..Default::default() };
+        let out = export(&doc, &Options { assets: Some("assets"), ..Default::default() }).text;
+        assert_eq!(out, src);
     }
 }
