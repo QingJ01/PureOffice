@@ -413,7 +413,6 @@ impl Theme {
     pub fn code_border() -> Hsla { c(0xeaebeb) }
     pub fn code_line_number() -> Hsla { c(0xc2c2c3) }
     /// Captions under media and code (weight 300).
-    #[allow(dead_code)]
     pub fn caption() -> Hsla { c(0x7e8287) }
     /// Menu row highlight (native NSMenu: accent, white label).
     pub fn menu_highlight() -> Hsla { c(craft::B500) }

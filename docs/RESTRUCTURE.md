@@ -229,7 +229,7 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 | 外壳 | 多组件标签（`Doc` 句柄）、Fluent 标题栏与命令搜索、首页（按类型新建、模板、最近）、Backstage、状态栏、自绘文件类型图标、Fluent UI System Icons | `src/office`、`src/fluent.rs`、`assets/fluent`、`assets/office-icons` |
 | Ribbon 框架 | 数据驱动、经典 / 简化两种形态、按宽度逐级收缩、命令注册与搜索；拆分按钮下拉（`Ctl::Menu`）、组合框（`Ctl::Combo`）、Office 调色板（`palette`），下拉项按视图状态生成 | `src/ribbon.rs`、`src/fonts.rs` |
 | 文字 | 新 Ribbon；docx / docm / dotx / dotm、rtf（读写）、doc（读写）、wps / odt / html（读入，兼容模式） | `crates/core/src/{doc,doc_write,rtf,odt}.rs`、`src/writer` |
-| 表格 | IronCalc 计算；xlsx / xlsm / xltx 读写并保留图表、批注、数据验证、宏等部件；csv / tsv（编码与分隔符检测）；xls 读写；xlsb / et / ods 读入；网格编辑、公式栏、多工作表、格式、排序、冻结、PDF 导出；字体 / 字号下拉、调色板、边框菜单、数字格式列表、隐藏行列、按所选值筛选、查找替换栏 | `crates/sheet`、`src/sheet` |
+| 表格 | IronCalc 计算；xlsx / xlsm / xltx 读写并保留图表、批注、数据验证、宏等部件；csv / tsv（编码与分隔符检测）；xls 读写；xlsb / et / ods 读入；网格编辑、公式栏、多工作表、格式、排序、冻结、PDF 导出；字体 / 字号下拉、调色板、边框菜单、数字格式列表、隐藏行列、按所选值筛选、查找替换栏；自动筛选（表头下拉、值列表、自定义条件、xlsx autoFilter 往返）、填充柄（序列 / 复制填充）、条件格式（cellIs、色阶、数据条，读写随 IronCalc）、选择性粘贴（公式 / 数值 / 格式） | `crates/sheet`、`src/sheet` |
 | 演示 | pptx 模型与读写（占位符 / 主题继承，未改动形状原样保留）；ppt 读写；编辑、缩略图、放映、PDF 导出；22 种预设形状（含直线、箭头）、旋转与翻转、填充 / 轮廓 / 线宽 / 箭头、字体与字号、排列层级、对齐、项目符号、按版式新建（空白演示自带 6 种版式） | `crates/slides`（`geom.rs`）、`src/slides` |
 | PDF | hayro 阅读（缩略图、缩放、翻页、文字搜索）；krilla 跨平台导出 | `crates/pdf`、`crates/core/src/pdf_portable.rs`、`src/pdfview` |
 | Markdown | 块编辑器直接编辑 .md，保存时原样往返 | `src/mdview` |
@@ -240,10 +240,11 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 - ppt 读入不含图片和母版样式；ppt 写出把表格写成文本框。
 - doc 写出不含图片、脚注和批注；doc 读入不含列表编号和图片。
 - 演示：渐变、阴影、自由曲线、多选与组合、表格编辑、动画与切换、演讲者视图待做（演讲者备注已做：pptx 读写，画布下方有备注栏；.ppt 的备注未处理）；旋转后的文字仍水平绘制；图表、SmartArt 显示为占位框。
-- 表格：图表、条件格式、数据透视表、自动筛选下拉（目前是按所选值筛选）、填充柄、选择性粘贴、打印设置待做。字体名经 `on_paste_styles` 写入，整列选区按已用区域截断。
+- 表格：图表、数据透视表、打印设置待做。条件格式有 cellIs / 色阶 / 数据条（无公式与图标集规则编辑界面）；自动筛选的值列表与单条件自定义筛选可用，top10 / 动态 / 颜色筛选原样保留但不能编辑；填充柄沿长轴填充；选择性粘贴的「仅公式」不重算引用。字体名经 `on_paste_styles` 写入，整列选区按已用区域截断。
 - 文字：修订、脚注尾注、分节、图片环绕、文本框与形状待做。
 - 三个组件都还没有打印预览。
 - PDF 阅读器：文字搜索已做（⌘F，高亮、上一个 / 下一个、中文可用；文字来自 hayro 的 `Device` 钩子，没有 ToUnicode 的字体搜不到，扫描件无文字层）。文本选择与复制、批注、页面操作（旋转、删除、合并）待做。
 - 笔记库窗口已停用，`app.rs` 等文档库代码仍在仓库中，需要单独清理。
-- 深色模式：Fluent 深色 token 未做，暂时整体使用浅色。
+- 深色模式：已做。设置 › 外观可选跟随系统 / 浅色 / 深色（`settings::sync_dark` → `theme::set_dark`）；外壳用 `fluent::*` 的 Fluent 2 深色 token（窗口 0x1F1F1F、卡片 0x2D2D2D），文档内容经 `theme::adapt` 自动反相，纸面仍白。截图见 docs/screenshots/dark/。
+- 表格新功能截图：自动筛选面板与筛选结果（`sheet-autofilter-panel.png` / `sheet-autofilter-filtered.png`）、排序（`sheet-sort.png`）、填充柄（`sheet-fill-handle.png`）、条件格式对话框 / cellIs / 色阶 + 数据条（`sheet-cf-*.png`）、选择性粘贴菜单与结果（`sheet-paste-special-*.png`），都在 docs/screenshots/。
 - Windows：代码路径已跨平台（PDF 导出、字体候选、CFB），尚未在 Windows 上构建验证，CI 未加。

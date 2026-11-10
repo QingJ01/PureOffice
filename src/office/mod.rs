@@ -245,13 +245,11 @@ pub fn bind_keys(cx: &mut App) {
 static PENDING_OPEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// Queue a file path the next `OfficeWindow` opens as a tab.
-#[allow(dead_code)]
 pub fn push_open(path: PathBuf) {
     PENDING_OPEN.lock().unwrap_or_else(|e| e.into_inner()).push(path);
 }
 
 /// What a new document tab opens from.
-#[allow(dead_code)]
 pub enum DocOpen {
     /// A blank document (新建文字文档 › 空白文档).
     Blank,
@@ -267,9 +265,7 @@ pub enum DocOpen {
     Backup(BackupMeta, Vec<u8>),
 }
 
-#[allow(dead_code)]
 impl DocOpen {
-    /// The path this open is bound to, for tab de-duplication and recents.
     /// Which component opens this: by content for files (the extension only
     /// breaks ties), the writer for everything else.
     pub fn family(&self) -> pureoffice_opc::Family {
@@ -284,14 +280,6 @@ impl DocOpen {
             DocOpen::New(f) => *f,
             DocOpen::Backup(m, _) => FileKind::from_ext(&m.kind).family().unwrap_or(Family::Writer),
             _ => Family::Writer,
-        }
-    }
-
-    pub fn path(&self) -> Option<PathBuf> {
-        match self {
-            DocOpen::File(p) => Some(p.clone()),
-            DocOpen::Backup(m, _) => m.path.clone(),
-            _ => None,
         }
     }
 }
@@ -637,11 +625,13 @@ impl OfficeWindow {
             f
         });
         let search_sub = cx.subscribe_in(&search, window, |w: &mut Self, _, ev: &crate::input::TextFieldEvent, window, cx| w.on_search(*ev, window, cx));
+        // The system switched between light and dark (or the app's own look changed).
+        let appear_sub = cx.observe_window_appearance(window, |_, _, cx| if crate::settings::sync_dark(cx) { cx.notify(); });
         let mut this = OfficeWindow {
             focus: cx.focus_handle(),
             active: None,
             tabs: vec![],
-            subs: vec![],
+            subs: vec![appear_sub],
             serial: 0,
             nav: HomeNav::Start,
             recent: recent_docs(),
@@ -834,6 +824,12 @@ impl OfficeWindow {
 
     fn active_tab(&self) -> Option<&Tab> {
         self.active.and_then(|i| self.tabs.get(i))
+    }
+
+    /// The active tab's PDF view, if it is one (devtools `pdf-*` commands).
+    #[cfg(feature = "devtools")]
+    pub fn pdf_view(&self) -> Option<Entity<crate::pdfview::PdfView>> {
+        self.active_tab().and_then(|t| t.view.view().downcast::<crate::pdfview::PdfView>().ok())
     }
 
     fn add_tab(&mut self, open: DocOpen, window: &mut Window, cx: &mut Context<Self>) {
@@ -1067,7 +1063,7 @@ impl OfficeWindow {
         div()
             .w(px(400.))
             .rounded(px(14.))
-            .bg(c(0xffffff))
+            .bg(theme::raised(c(0xffffff)))
             .shadow_lg()
             .flex()
             .flex_col()
@@ -1158,7 +1154,7 @@ impl OfficeWindow {
         div()
             .w(px(440.))
             .rounded(px(14.))
-            .bg(c(0xffffff))
+            .bg(theme::raised(c(0xffffff)))
             .shadow_lg()
             .flex()
             .flex_col()
@@ -1184,7 +1180,7 @@ impl OfficeWindow {
         div()
             .w(px(360.))
             .rounded(px(12.))
-            .bg(c(0xffffff))
+            .bg(theme::raised(c(0xffffff)))
             .shadow_lg()
             .flex()
             .flex_col()
@@ -1385,9 +1381,7 @@ impl Focusable for OfficeWindow {
 
 impl Render for OfficeWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // PureOffice is a light-mode product: the shell and the start page
-        // keep their paper look whatever the app appearance is set to.
-        crate::theme::light(|| self.render_window(window, cx))
+        self.render_window(window, cx)
     }
 }
 
@@ -1424,8 +1418,8 @@ impl OfficeWindow {
                             .px(px(14.))
                             .py(px(8.))
                             .rounded(px(8.))
-                            .bg(c(0x333333))
-                            .text_color(c(0xffffff))
+                            .bg(theme::rgbaf(0x33, 0x33, 0x33, 1.))
+                            .text_color(theme::rgbaf(0xff, 0xff, 0xff, 1.))
                             .text_size(px(12.))
                             .shadow_lg()
                             .child(ui_text(text.clone())),

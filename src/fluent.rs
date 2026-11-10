@@ -9,42 +9,58 @@ fn hex(v: u32) -> Hsla {
     rgb(v).into()
 }
 
+/// The Fluent 2 neutral ramp, light and dark: [light, dark]. Dark values
+/// are the ramp's grey counterparts (window 0x1F1F1F, card 0x2D2D2D).
+fn pair(light: u32, dark: u32) -> Hsla {
+    hex(if crate::theme::dark() { dark } else { light })
+}
+
 /// The window behind the Ribbon card and the document canvas.
 pub fn window_bg() -> Hsla {
-    hex(0xF3F3F3)
+    pair(0xF3F3F3, 0x1F1F1F)
 }
 /// Ribbon card, menus, status bar.
 pub fn surface() -> Hsla {
-    hex(0xFFFFFF)
+    pair(0xFFFFFF, 0x2D2D2D)
 }
 pub fn hover() -> Hsla {
-    hex(0xF0F0F0)
+    pair(0xF0F0F0, 0x383838)
 }
 pub fn pressed() -> Hsla {
-    hex(0xE0E0E0)
+    pair(0xE0E0E0, 0x4D4D4D)
 }
 /// A toggled-on command (bold while the caret is in bold text).
 pub fn checked() -> Hsla {
-    hex(0xE6E6E6)
+    pair(0xE6E6E6, 0x454545)
 }
 pub fn divider() -> Hsla {
-    hex(0xE1E1E1)
+    pair(0xE1E1E1, 0x3D3D3D)
 }
 pub fn stroke() -> Hsla {
-    hex(0xD1D1D1)
+    pair(0xD1D1D1, 0x4D4D4D)
 }
 pub fn text() -> Hsla {
-    hex(0x242424)
+    pair(0x242424, 0xFFFFFF)
 }
 pub fn text_secondary() -> Hsla {
-    hex(0x616161)
+    pair(0x616161, 0xADADAD)
 }
 pub fn text_disabled() -> Hsla {
-    hex(0xBDBDBD)
+    pair(0xBDBDBD, 0x5C5C5C)
 }
 
 /// Each component's accent: title bar band, selected Ribbon tab, tab glyph.
+/// The dark set is brightened a step so accents read on dark chrome.
 pub fn accent(f: Family) -> Hsla {
+    if crate::theme::dark() {
+        return hex(match f {
+            Family::Writer => 0x5B90E8,
+            Family::Sheet => 0x3CA96A,
+            Family::Slides => 0xE8805B,
+            Family::Pdf => 0xE45760,
+            Family::Markdown => 0x8F83E8,
+        });
+    }
     hex(match f {
         Family::Writer => 0x2B6CD8,
         Family::Sheet => 0x1E8A4C,

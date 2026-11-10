@@ -95,10 +95,11 @@ pub fn apply_appearance(pref: &str) {
 
 /// Draw light or dark as the preference and the system say; true when the look changed.
 pub fn sync_dark(cx: &App) -> bool {
-    // The office chrome has light Fluent tokens only, so document content
-    // stays light too until a dark token set exists (docs/RESTRUCTURE.md §3.4).
-    let _ = (prefs().appearance, cx.window_appearance(), WindowAppearance::Dark);
-    let on = false;
+    let on = match prefs().appearance.as_str() {
+        "light" => false,
+        "dark" => true,
+        _ => matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
+    };
     let changed = theme::set_dark(on);
     if changed { themes::touch(); }
     changed
@@ -1216,6 +1217,11 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "打开" => "Open",
         "首页" => "Home",
         "分页符" => "Page break",
+        "分节符（下一页）" => "Section break (next page)",
+        "光标处不能插入注释" => "Can't insert a note here",
+        "分节符只能放在正文顶层" => "Section breaks belong at the top level",
+        "光标处没有修订" => "No revision at the caret",
+        "文档中没有修订" => "No revisions in the document",
         "目录（M2 由标题生成）" => "Table of contents (generated in M2)",
         "请先选择要批注的文字" => "Select the text to comment on first",
         "从模板新建由首页处理" => "New-from-template is on the start page",

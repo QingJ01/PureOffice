@@ -310,18 +310,10 @@ fn notify_system(title: &str, body: &str) {
     std::thread::spawn(move || std::process::Command::new("osascript").arg("-e").arg(script).status());
 }
 
-// The notes-library window is retired (Markdown files open as tabs); its
-// views stay until the library code is removed (docs/RESTRUCTURE.md §10).
-#[allow(dead_code)]
+// The notes-library window is retired (Markdown files open as tabs);
+// `Workspace` remains as the quick-note window, which only ever shows a
+// document (docs/RESTRUCTURE.md §10).
 impl Workspace {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_window(false, window, cx)
-    }
-
-    pub fn new_window(quick: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build_window(quick, None, window, cx)
-    }
-
     pub fn new_document_window(document: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::build_window(true, document, window, cx)
     }
