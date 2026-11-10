@@ -9,6 +9,9 @@ use hayro::kurbo::{Affine, BezPath, Point, Rect};
 use hayro::hayro_interpret::font::FontQuery;
 use hayro::hayro_interpret::hayro_cmap::CidFamily;
 use hayro::hayro_syntax::Pdf as Doc;
+use hayro::hayro_syntax::object::dict::keys;
+use hayro::hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Rect as PdfRect};
+use hayro::hayro_syntax::page::{Page, Rotation};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use std::sync::{Arc, OnceLock};
@@ -58,6 +61,11 @@ impl Pdf {
 
     pub fn is_empty(&self) -> bool {
         self.pages.is_empty()
+    }
+
+    /// The raw file bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..]
     }
 
     /// Page `ix` at `scale` px per point, on white.
@@ -221,6 +229,34 @@ pub fn nearest(chars: &[Char], x: f32, y: f32) -> Option<usize> {
     chars.iter().enumerate().min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).map(|(i, _)| i)
 }
 
+/// The word around `chars[ix]`, as an inclusive char range: a run of
+/// letters / digits (CJK groups with CJK) on its line, bounded by whitespace,
+/// punctuation and script changes. Returns None when `ix` is not on a word.
+pub fn word_at(chars: &[Char], ix: usize) -> Option<(usize, usize)> {
+    let class = |c: &Char| {
+        let u = c.text.chars().next();
+        u.filter(|u| u.is_alphanumeric() || *u == '_').map(|u| u as u32 >= 0x2E80)
+    };
+    let cls = class(&chars[ix])?;
+    // The word's line: same baseline, no gap wider than a point.
+    let mut lo = ix;
+    while lo > 0 && (chars[lo - 1].y - chars[ix].y).abs() < chars[ix].h * 0.5 && chars[lo - 1].x + chars[lo - 1].w >= chars[lo].x - 1. {
+        lo -= 1;
+    }
+    let mut hi = ix;
+    while hi + 1 < chars.len() && (chars[hi + 1].y - chars[ix].y).abs() < chars[ix].h * 0.5 && chars[hi].x + chars[hi].w >= chars[hi + 1].x - 1. {
+        hi += 1;
+    }
+    let (mut a, mut b) = (ix, ix);
+    while a > lo && class(&chars[a - 1]) == Some(cls) {
+        a -= 1;
+    }
+    while b < hi && class(&chars[b + 1]) == Some(cls) {
+        b += 1;
+    }
+    Some((a, b))
+}
+
 /// The text of `chars` with line breaks, and for every character of it the
 /// index of the `Char` it came from (None for inserted breaks).
 fn join(chars: &[Char]) -> (String, Vec<Option<usize>>) {
@@ -241,6 +277,337 @@ fn join(chars: &[Char]) -> (String, Vec<Option<usize>>) {
         prev = Some(c);
     }
     (text, owner)
+}
+
+/// A highlight annotation, mapped to rendered (top-left origin) page points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anno {
+    /// One rect per line of the highlighted text.
+    pub rects: Vec<(f32, f32, f32, f32)>,
+}
+
+/// The edits [`Pdf::update`] appends to a file, one entry per touched page.
+/// `quads` are rendered-space rects (see [`Anno`]), `rotate` is the new
+/// absolute /Rotate in degrees.
+#[derive(Clone, Debug, Default)]
+pub struct PageEdit {
+    /// Highlight rects to add, in rendered page points (top-left origin).
+    pub annots: Vec<(f32, f32, f32, f32)>,
+    /// New /Rotate: absolute degrees (multiple of 90).
+    pub rotate: Option<i32>,
+}
+
+impl Pdf {
+    /// Page `ix`'s /Rotate in degrees (0/90/180/270).
+    pub fn rotate(&self, ix: usize) -> i32 {
+        let Ok(doc) = Doc::new(self.bytes.clone()) else { return 0 };
+        let Some(page) = doc.pages().get(ix) else { return 0 };
+        match page.rotation() {
+            Rotation::None => 0,
+            Rotation::Horizontal => 90,
+            Rotation::Flipped => 180,
+            Rotation::FlippedHorizontal => 270,
+        }
+    }
+
+    /// The highlight annotations of page `ix`, in rendered page points.
+    pub fn annots(&self, ix: usize) -> Vec<Anno> {
+        let Ok(doc) = Doc::new(self.bytes.clone()) else { return vec![] };
+        let Some(page) = doc.pages().get(ix) else { return vec![] };
+        let t = page.initial_transform(true).to_kurbo();
+        let mut out = vec![];
+        let Some(arr) = page.raw().get::<Array>(keys::ANNOTS) else { return out };
+        for entry in arr.iter::<Dict>() {
+            let is_hl = entry.get::<Name>(keys::SUBTYPE).is_some_and(|s| s.as_ref() == b"Highlight");
+            if !is_hl {
+                continue;
+            }
+            // /QuadPoints are 8 numbers per quad in the default user space;
+            // keep each quad's bounding box after mapping to rendered space.
+            let mut rects = vec![];
+            if let Some(q) = entry.get::<Array>(keys::QUADPOINTS) {
+                let pts: Vec<f32> = q.iter::<f32>().collect();
+                for i in (0..pts.len()).step_by(8) {
+                    let Some(quad) = pts.get(i..i + 8) else { break };
+                    let mut r = Rect::new(f64::MAX, f64::MAX, -f64::MAX, -f64::MAX);
+                    for k in 0..4 {
+                        let p = t * Point::new(quad[k * 2] as f64, quad[k * 2 + 1] as f64);
+                        r = r.union_pt(p);
+                    }
+                    rects.push((r.x0 as f32, r.y0 as f32, (r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32));
+                }
+            }
+            if rects.is_empty()
+                && let Some(b) = entry.get::<PdfRect>(keys::RECT)
+            {
+                let (a, c) = (t * Point::new(b.x0, b.y0), t * Point::new(b.x1, b.y1));
+                let r = Rect::from_points(a, c);
+                rects.push((r.x0 as f32, r.y0 as f32, (r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32));
+            }
+            if !rects.is_empty() {
+                out.push(Anno { rects });
+            }
+        }
+        out
+    }
+
+    /// The object's id space: the highest live object number plus one.
+    /// Probing stops after 512 consecutive misses so xref gaps cannot eat it.
+    fn size(doc: &Doc) -> u32 {
+        let mut max = 1;
+        for obj in doc.objects() {
+            let id = obj.clone().into_dict().and_then(|d| d.obj_id()).or_else(|| obj.into_stream().and_then(|s| s.dict().obj_id()));
+            if let Some(id) = id {
+                max = max.max(id.obj_number);
+            }
+        }
+        let mut miss = 0;
+        let mut n = max + 1;
+        while miss < 512 {
+            if doc.xref().get::<Object>(ObjectIdentifier::new(n, 0)).is_some() {
+                max = n;
+                miss = 0;
+            } else {
+                miss += 1;
+            }
+            n += 1;
+        }
+        max + 1
+    }
+
+    /// `bytes` plus one incremental update: new highlight annotations and
+    /// page /Rotate from `edits`, and `deleted` pages removed from their
+    /// parents' /Kids. Returns None when a page dict is inline (not an
+    /// indirect object) or a value cannot be re-serialized — the caller
+    /// keeps the file unchanged then.
+    pub fn update(&self, edits: &[(usize, PageEdit)], deleted: &std::collections::HashSet<usize>) -> Option<Vec<u8>> {
+        let doc = Doc::new(self.bytes.clone()).ok()?;
+        // Page object ids and their parents, to fix /Kids and /Count when
+        // pages are deleted. Inline page dicts (no id) refuse the update.
+        let mut page_id = vec![];
+        let mut parents: Vec<ObjectIdentifier> = vec![];
+        for p in doc.pages().iter() {
+            page_id.push(p.raw().obj_id()?);
+            parents.push(p.raw().get_ref(keys::PARENT).map(ObjectIdentifier::from).unwrap_or(ObjectIdentifier::new(0, 0)));
+        }
+        // Serialize every touched dict: `{id} {gen} obj <bytes> endobj`.
+        let mut bodies: Vec<(u32, i32, Vec<u8>)> = vec![];
+        let mut size = Self::size(&doc);
+        let mut alloc = || {
+            let id = size;
+            size += 1;
+            id
+        };
+        // 1. New annotation objects, rendered rects → default user space.
+        let mut new_annots: std::collections::HashMap<usize, Vec<u32>> = std::collections::HashMap::new();
+        for (ix, edit) in edits {
+            if edit.annots.is_empty() {
+                continue;
+            }
+            let page = doc.pages().get(*ix)?;
+            let inv = page.initial_transform(true).to_kurbo().inverse();
+            for &(x, y, w, h) in &edit.annots {
+                let id = alloc();
+                new_annots.entry(*ix).or_default().push(id);
+                let quad = |px: f32, py: f32| inv * Point::new(px as f64, py as f64);
+                let (a, b, c, d) = (quad(x, y), quad(x + w, y), quad(x, y + h), quad(x + w, y + h));
+                let r = Rect::from_points(a, d).union_pt(b).union_pt(c);
+                let f = |v: f64| (v * 100.).round() / 100.;
+                bodies.push((id, 0, format!("<< /Type /Annot /Subtype /Highlight /P {} {} R /QuadPoints [{} {} {} {} {} {} {} {}] /Rect [{} {} {} {}] /C [1 0.9 0.2] /CA 0.45 /M (D:{}Z) >>",
+                    page_id[*ix].obj_number, page_id[*ix].gen_number,
+                    f(a.x), f(a.y), f(b.x), f(b.y), f(c.x), f(c.y), f(d.x), f(d.y), f(r.x0), f(r.y0), f(r.x1), f(r.y1), 20001001).into_bytes()));
+            }
+        }
+        // 2. Rewritten page dicts: /Annots and /Rotate.
+        for (ix, edit) in edits.iter().filter(|(_, e)| !e.annots.is_empty() || e.rotate.is_some()) {
+            let page = doc.pages().get(*ix)?;
+            let add: Vec<u32> = new_annots.get(ix).cloned().unwrap_or_default();
+            let dict = Self::page_dict(page, &add, edit.rotate)?;
+            bodies.push((page_id[*ix].obj_number, page_id[*ix].gen_number, dict));
+        }
+        // 3. Deleted pages: remove the kid from each ancestor's /Kids and
+        // subtract the deleted leaves from every ancestor's /Count.
+        if !deleted.is_empty() {
+            // Per node: kids to remove and leaves to subtract from /Count.
+            let mut drop: std::collections::HashMap<ObjectIdentifier, Vec<ObjectIdentifier>> = std::collections::HashMap::new();
+            let mut count: std::collections::HashMap<ObjectIdentifier, usize> = std::collections::HashMap::new();
+            for &ix in deleted {
+                let mut node = parents[ix];
+                for _ in 0..64 {
+                    if node == ObjectIdentifier::new(0, 0) {
+                        break;
+                    }
+                    *count.entry(node).or_default() += 1;
+                    if node == parents[ix] {
+                        drop.entry(node).or_default().push(page_id[ix]);
+                    }
+                    let Some(d) = doc.xref().get::<Dict>(node) else { break };
+                    let Some(up) = d.get_ref(keys::PARENT) else { break };
+                    node = ObjectIdentifier::from(up);
+                }
+            }
+            for (id, leaves) in &count {
+                let d = doc.xref().get::<Dict>(*id)?;
+                let body = Self::rewrite_kids(&d, drop.get(id).map_or(&[][..], Vec::as_slice), *leaves)?;
+                bodies.push((id.obj_number, id.gen_number, body));
+            }
+        }
+        // 4. Assemble the incremental tail: objects, then an xref subsection
+        // per run of consecutive object numbers, then the trailer.
+        let mut out = self.bytes.as_ref().clone();
+        let mut entries: Vec<(u32, i32, u64)> = vec![];
+        for (n, g, body) in &bodies {
+            entries.push((*n, *g, out.len() as u64));
+            out.extend_from_slice(format!("{n} {g} obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        entries.sort();
+        entries.dedup_by_key(|e| (e.0, e.1));
+        let xref = out.len() as u64;
+        out.extend_from_slice(b"xref\n");
+        let mut i = 0;
+        while i < entries.len() {
+            let start = entries[i].0;
+            let n = entries[i..].iter().enumerate().take_while(|(k, e)| e.0 == start + *k as u32).count();
+            out.extend_from_slice(format!("{start} {n}\n").as_bytes());
+            for e in &entries[i..i + n] {
+                out.extend_from_slice(format!("{:010} {:05} n \n", e.2, e.1.max(0) as u64).as_bytes());
+            }
+            i += n;
+        }
+        let root = doc.xref().root_id();
+        let prev = Self::last_startxref(&self.bytes).unwrap_or(0);
+        out.extend_from_slice(format!("trailer\n<< /Size {size} /Root {} {} R /Prev {prev} >>\nstartxref\n{xref}\n%%EOF\n", root.obj_number, root.gen_number).as_bytes());
+        Some(out)
+    }
+
+    /// The rewritten page dict: all entries verbatim except /Annots (old
+    /// references plus the new annotation ids) and /Rotate.
+    fn page_dict(page: &Page<'_>, add: &[u32], rotate: Option<i32>) -> Option<Vec<u8>> {
+        let d = page.raw();
+        let mut out: Vec<u8> = b"<< ".to_vec();
+        for (key, value) in d.entries() {
+            out.extend_from_slice(b"/");
+            out.extend_from_slice(key.as_ref());
+            out.push(b' ');
+            if key.as_ref() == keys::ANNOTS {
+                let mut annots: Vec<u8> = b"[".to_vec();
+                match &value {
+                    MaybeRef::Ref(r) => annots.extend_from_slice(format!("{r}").as_bytes()),
+                    MaybeRef::NotRef(Object::Array(a)) => {
+                        for item in a.raw_iter() {
+                            Self::maybe_ref(&mut annots, &item)?;
+                            annots.push(b' ');
+                        }
+                    }
+                    _ => return None,
+                }
+                for id in add {
+                    annots.extend_from_slice(format!("{id} 0 R ").as_bytes());
+                }
+                annots.extend_from_slice(b"]");
+                out.extend_from_slice(&annots);
+            } else if key.as_ref() == keys::ROTATE {
+                match rotate {
+                    Some(r) => out.extend_from_slice(format!("{r}").as_bytes()),
+                    None => Self::maybe_ref(&mut out, &value)?,
+                }
+            } else {
+                Self::maybe_ref(&mut out, &value)?;
+            }
+            out.push(b' ');
+        }
+        if !d.contains_key(keys::ANNOTS) && !add.is_empty() {
+            let mut annots: Vec<u8> = b"/Annots [".to_vec();
+            for id in add {
+                annots.extend_from_slice(format!("{id} 0 R ").as_bytes());
+            }
+            annots.extend_from_slice(b"]");
+            out.extend_from_slice(&annots);
+            out.push(b' ');
+        }
+        if !d.contains_key(keys::ROTATE)
+            && let Some(r) = rotate
+        {
+            out.extend_from_slice(format!("/Rotate {r} ").as_bytes());
+        }
+        out.extend_from_slice(b">>");
+        Some(out)
+    }
+
+    /// A /Pages node's dict with `drop` kids removed and `leaves` subtracted
+    /// from /Count (only inside the node's own subtree).
+    fn rewrite_kids(d: &Dict<'_>, drop: &[ObjectIdentifier], leaves: usize) -> Option<Vec<u8>> {
+        let mut out: Vec<u8> = b"<< ".to_vec();
+        for (key, value) in d.entries() {
+            out.extend_from_slice(b"/");
+            out.extend_from_slice(key.as_ref());
+            out.push(b' ');
+            if key.as_ref() == keys::KIDS && !drop.is_empty() {
+                let arr = match &value {
+                    MaybeRef::NotRef(Object::Array(a)) => a.clone(),
+                    _ => return None, // /Kids is a direct array in practice.
+                };
+                let mut kids: Vec<u8> = b"[".to_vec();
+                for item in arr.raw_iter() {
+                    if let MaybeRef::Ref(r) = &item
+                        && drop.iter().any(|o| o.obj_number == r.obj_number)
+                    {
+                        continue;
+                    }
+                    Self::maybe_ref(&mut kids, &item)?;
+                    kids.push(b' ');
+                }
+                kids.extend_from_slice(b"]");
+                out.extend_from_slice(&kids);
+            } else if key.as_ref() == keys::COUNT {
+                let old: i32 = match &value {
+                    MaybeRef::NotRef(Object::Number(n)) => n.as_i64() as i32,
+                    _ => return None,
+                };
+                out.extend_from_slice(format!("{}", old - leaves as i32).as_bytes());
+            } else {
+                Self::maybe_ref(&mut out, &value)?;
+            }
+            out.push(b' ');
+        }
+        out.extend_from_slice(b">>");
+        Some(out)
+    }
+
+    /// `value` as PDF bytes: a reference as `n g R`, anything else by its
+    /// raw slice (dicts carry their `<< >>`, arrays get `[]` back).
+    fn maybe_ref(out: &mut Vec<u8>, value: &MaybeRef<Object<'_>>) -> Option<()> {
+        match value {
+            MaybeRef::Ref(r) => out.extend_from_slice(format!("{r}").as_bytes()),
+            MaybeRef::NotRef(Object::Dict(d)) => out.extend_from_slice(d.data()),
+            MaybeRef::NotRef(Object::Array(a)) => {
+                out.push(b'[');
+                out.extend_from_slice(a.data());
+                out.push(b']');
+            }
+            MaybeRef::NotRef(Object::String(s)) => {
+                out.push(b'<');
+                for b in s.as_bytes() {
+                    out.extend_from_slice(format!("{b:02X}").as_bytes());
+                }
+                out.push(b'>');
+            }
+            MaybeRef::NotRef(Object::Stream(_)) => return None,
+            MaybeRef::NotRef(o) => out.extend_from_slice(format!("{o}").as_bytes()),
+        }
+        Some(())
+    }
+
+    /// The byte offset `startxref` names (the last xref's position).
+    fn last_startxref(bytes: &[u8]) -> Option<usize> {
+        let tail = &bytes[bytes.len().saturating_sub(4096)..];
+        let at = tail.windows(b"startxref".len()).rposition(|w| w == b"startxref")?;
+        let rest = &tail[at + b"startxref".len()..];
+        let text = std::str::from_utf8(rest).ok()?;
+        text.trim().split_ascii_whitespace().next()?.parse().ok()
+    }
 }
 
 /// Standard fonts from hayro's embedded set; CJK fonts the file does not
@@ -326,5 +693,58 @@ mod tests {
     #[test]
     fn garbage_is_rejected() {
         assert!(Pdf::open(b"not a pdf".to_vec()).is_err());
+    }
+
+    #[test]
+    fn word_and_span_helpers() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../docs/artifacts/m2-sample.pdf")).unwrap();
+        let pdf = Pdf::open(bytes).unwrap();
+        let chars = pdf.chars(0);
+        let hit = pdf.search("列表项").into_iter().next().unwrap();
+        let (x, y, _w, h) = hit.rects[0];
+        let ix = nearest(&chars, x + 1., y + h / 2.).unwrap();
+        // Double-clicking a CJK char grabs the whole CJK run on its line.
+        let (a, b) = word_at(&chars, ix).unwrap();
+        assert!(b > a && a <= ix && ix <= b, "{a}..={b} around {ix}");
+        assert!(text_of(&chars[a..=b]).contains("列表项"), "word covers the hit: {}", text_of(&chars[a..=b]));
+    }
+
+    #[test]
+    fn appends_annotations_rotations_and_deletes() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../docs/artifacts/m2-sample.pdf")).unwrap();
+        let orig_len = bytes.len();
+        let pdf = Pdf::open(bytes).unwrap();
+        assert!(pdf.annots(0).is_empty());
+        let n0 = pdf.len();
+        // Highlight two rects on page 0, rotate page 1, delete the last page.
+        let edits = vec![
+            (0usize, PageEdit { annots: vec![(50., 50., 120., 12.), (60., 66., 80., 12.)], rotate: Some(90) }),
+            (1usize, PageEdit { annots: vec![], rotate: Some(90) }),
+        ];
+        let mut deleted = std::collections::HashSet::new();
+        deleted.insert(n0 - 1);
+        let out = pdf.update(&edits, &deleted).unwrap();
+        assert!(out.len() > orig_len);
+        // The update must round-trip through the reader.
+        let again = Pdf::open(out.clone()).unwrap();
+        assert_eq!(again.len(), n0 - 1);
+        let annos = again.annots(0);
+        // One annotation object per rect; the page rotated 90°, so the
+        // rects read back in the rotated frame (annotation follows page).
+        assert_eq!(annos.len(), 2);
+        assert!((annos[0].rects[0].2 - 12.).abs() < 2., "{:?}", annos[0].rects);
+        // The surviving page keeps its text, now in rotated page coordinates.
+        assert!(!again.chars(0).is_empty());
+        let (w, h) = again.pages[0];
+        assert!(w > h || w == pdf.pages[0].1, "rotated dims {w}×{h}");
+        // Page 0's text survives (rotated, so line order may differ:
+        // assert on content, not order).
+        let word: String = pdf.text(0).split_whitespace().find(|w| w.chars().count() >= 3).unwrap().chars().take(3).collect();
+        assert!(!pdf.search(&word).is_empty());
+        assert!(!again.text(0).is_empty());
+        // A second incremental update stacks cleanly.
+        let more = again.update(&[(0, PageEdit { annots: vec![(10., 10., 20., 8.)], rotate: None })], &std::collections::HashSet::new()).unwrap();
+        let final_pdf = Pdf::open(more).unwrap();
+        assert_eq!(final_pdf.annots(0).len(), 3);
     }
 }

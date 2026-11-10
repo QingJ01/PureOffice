@@ -323,6 +323,42 @@ pub fn start(window: &mut Window, cx: &mut App) {
             // `writer-hf <header|footer> [text…]`: start the in-place band
             // editor on page 1; with text, types it (`\\n` = Enter inside the
             // band, the multi-line feature M9 adds). No text: just opens it.
+            // `pdf-scroll <dy>`: nudges the page scroller so a drag can start
+            // on one page and land on the next (harness can't scroll while it
+            // holds the button down).
+            if cmd == "pdf-scroll" {
+                let n = nums(rest);
+                if let Some(&dy) = n.first() {
+                    cx.update(|cx| {
+                        if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::office::OfficeWindow>())
+                            && let Ok(Some(v)) = h.update(cx, |w, _window, _cx| w.pdf_view())
+                        {
+                            v.update(cx, |v, cx| v.harness_scroll(dy, cx));
+                        }
+                    })
+                    .ok();
+                }
+                continue;
+            }
+            // `pdf-select <a_page> <a_char> <c_page> <c_char>`: seeds a selection
+            // so screenshots can show cross-page marks without a flaky drag.
+            if cmd == "pdf-select" {
+                let n = nums(rest);
+                if n.len() >= 4 {
+                    cx.update(|cx| {
+                        if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::office::OfficeWindow>())
+                            && let Ok(Some(v)) = h.update(cx, |w, _window, _cx| w.pdf_view())
+                        {
+                            eprintln!("devtools: pdf-select a={}.{} c={}.{}", n[0] as usize, n[1] as usize, n[2] as usize, n[3] as usize);
+                            v.update(cx, |v, cx| v.harness_select(n[0] as usize, n[1] as usize, n[2] as usize, n[3] as usize, cx));
+                        } else {
+                            eprintln!("devtools: pdf-select no pdf view");
+                        }
+                    })
+                    .ok();
+                }
+                continue;
+            }
             if cmd == "writer-hf" {
                 let mut parts = rest.splitn(2, ' ');
                 let which = parts.next().unwrap_or("");
