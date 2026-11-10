@@ -2,7 +2,7 @@
 # file layer (xlsx with part preservation, csv/tsv, legacy readers). No GPUI.
 [package]
 name = "pureoffice_sheet"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Spreadsheet engine and file formats for PureOffice"
 license = "MIT"

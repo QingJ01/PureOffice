@@ -15,6 +15,14 @@ const RADIUS: f32 = 12.;
 /// Each version's notes: (version, [(中文, English)]). Only the running
 /// version's are shown; a version without notes shows nothing.
 const NOTES: &[(&str, &[(&str, &str)])] = &[
+    ("0.2.0", &[
+        ("五组件办公套件：文字、表格、演示、PDF、Markdown，一页标签混开", "Office suite in one window: Writer, Sheet, Slides, PDF and Markdown tabs"),
+        ("Fluent 风格外壳：Ribbon、首页、Backstage、命令搜索、深色模式", "Fluent shell: Ribbon, home and Backstage, command search, dark mode"),
+        ("文字：修订、脚注尾注、分节、图片环绕", "Writer: tracked changes, footnotes, section breaks, image wrap"),
+        ("表格：自动筛选、填充柄、条件格式、选择性粘贴", "Sheet: auto-filter, fill handle, conditional formatting, paste special"),
+        ("演示：多选组合、表格、切换动画", "Slides: multi-select and grouping, tables, slide transitions"),
+        ("PDF：跨页选择、批注高亮、页面旋转与删除", "PDF: cross-page selection, highlight annotations, rotate and delete pages"),
+    ]),
     ("0.1.0", &[
         ("首个版本：A4 分页写作、DOCX 读写、页眉页脚、目录、表格、公式、打印", "First release: paged A4 writing, DOCX round-trip, headers and footers, TOC, tables, equations, printing"),
     ]),

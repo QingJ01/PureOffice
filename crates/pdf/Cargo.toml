@@ -2,7 +2,7 @@
 # same code runs on macOS and Windows with nothing to ship). No GPUI.
 [package]
 name = "pureoffice_pdf"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "PDF page rendering for PureOffice"
 license = "MIT"
