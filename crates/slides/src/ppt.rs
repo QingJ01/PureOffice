@@ -619,6 +619,21 @@ pub fn export(p: &Presentation) -> Vec<u8> {
                     rh(&mut list, 0, 0, 0x03F3, &a);
                 }
                 rh(&mut dbody, 0xF, 0, 0x0FF0, &list);
+                // 备注: a second SlideListWithText (instance 6) listing the notes
+                // text of every slide in slide order (instance 0 is the slides).
+                if n > 0 {
+                    let mut notes = vec![];
+                    for i in 0..n {
+                        // TextHeaderAtom: textType 6 = notes.
+                        rh(&mut notes, 0, 6, 0x0F9F, &6u32.to_le_bytes());
+                        let text = &p.slides[i as usize].notes;
+                        if !text.is_empty() {
+                            let u: Vec<u8> = text.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+                            rh(&mut notes, 0, 0, 0x0FA0, &u);
+                        }
+                    }
+                    rh(&mut dbody, 0xF, 6, 0x0FF0, &notes);
+                }
                 dbody.extend_from_slice(raw);
             }
             _ => dbody.extend_from_slice(raw),

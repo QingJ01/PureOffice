@@ -171,9 +171,14 @@ pub fn ribbon() -> Ribbon<SlidesView> {
             ]),
         ]),
     ]);
-    let show = tab("sl-show", "放映", "Slide Show", vec![group("开始放映", "Start", "play", vec![
-        Ctl::Big(C::new("sl-play", "从头开始", "From beginning", "play", |v, w, cx| v.start_show(0, w, cx)).keys("F5")),
-        Ctl::Big(C::new("sl-play-here", "从当前开始", "From current", "play", |v, w, cx| { let c = v.current; v.start_show(c, w, cx) })),
-    ])]);
+    let show = tab("sl-show", "放映", "Slide Show", vec![
+        group("开始放映", "Start", "play", vec![
+            Ctl::Big(C::new("sl-play", "从头开始", "From beginning", "play", |v, w, cx| v.start_show(0, w, cx)).keys("F5")),
+            Ctl::Big(C::new("sl-play-here", "从当前开始", "From current", "play", |v, w, cx| { let c = v.current; v.start_show(c, w, cx) })),
+        ]),
+        group("打印", "Print", "print", vec![
+            Ctl::Big(C::new("sl-print-preview", "打印预览", "Print preview", "print", |_, _, cx| cx.emit(crate::office::DocViewEvent::PrintPreview)).keys("⌘P")),
+        ]),
+    ]);
     Ribbon { family: Family::Slides, tabs: vec![home, insert, format, show], file: Rc::new(|_v: &mut SlidesView, _, _, cx| cx.emit(DocViewEvent::Backstage)), state: |v| &mut v.ribbon }
 }

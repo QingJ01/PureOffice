@@ -263,3 +263,49 @@ fn write_demo_deck() {
     }
     std::fs::write(&path, p.save()).expect("write deck");
 }
+
+#[test]
+fn ppt_notes_round_trip() {
+    let mut p = Presentation::new();
+    p.slides[0].notes = "讲稿第一页：开场".into();
+    let at = p.add_slide(None, None);
+    p.slides[at].notes = "讲稿第二页：数据".into();
+    let bytes = ppt::export(&p);
+    let q = ppt::import(&bytes).expect("ppt import");
+    assert!(q.slides.len() >= 2);
+    assert_eq!(q.slides[0].notes, "讲稿第一页：开场");
+    assert_eq!(q.slides[1].notes, "讲稿第二页：数据");
+}
+
+#[test]
+fn table_column_widths_round_trip() {
+    let mut p = Presentation::new();
+    let mut t = Shape::new(2, "表格 1", "rect", (1_000_000, 1_000_000, 6_000_000, 2_000_000));
+    t.kind = Kind::Table;
+    t.table = vec![vec![text("A", 16.), text("B", 16.), text("C", 16.)]];
+    t.table_cols = vec![1_000_000, 2_000_000, 3_000_000];
+    p.slides[0].shapes.push(t);
+    p.slides[0].dirty = true;
+    let q = Presentation::open(&p.save()).unwrap();
+    let t = q.slides[0].shapes.iter().find(|s| s.kind == Kind::Table).expect("table");
+    assert_eq!(t.table_cols, vec![1_000_000, 2_000_000, 3_000_000]);
+}
+
+#[test]
+fn nested_groups_round_trip() {
+    let mut p = Presentation::new();
+    let mut inner = Shape::new(30, "内组", "rect", (1_100_000, 1_100_000, 2_000_000, 1_200_000));
+    inner.kind = Kind::Group;
+    inner.children = vec![Shape::new(31, "a", "ellipse", (1_200_000, 1_200_000, 700_000, 700_000))];
+    let mut outer = Shape::new(20, "外组", "rect", (1_000_000, 1_000_000, 3_000_000, 2_000_000));
+    outer.kind = Kind::Group;
+    outer.children = vec![inner, Shape::new(32, "b", "rect", (2_000_000, 2_000_000, 600_000, 500_000))];
+    p.slides[0].shapes.push(outer);
+    p.slides[0].dirty = true;
+    let q = Presentation::open(&p.save()).unwrap();
+    let g = q.slides[0].shapes.iter().find(|s| s.kind == Kind::Group).expect("outer group");
+    assert_eq!(g.children.len(), 2);
+    let inner = g.children.iter().find(|s| s.kind == Kind::Group).expect("inner group");
+    assert_eq!(inner.children.len(), 1);
+    assert_eq!(inner.children[0].geom, "ellipse");
+}

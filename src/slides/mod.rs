@@ -48,6 +48,14 @@ pub struct SlidesView {
     edit_cell: Option<(usize, usize, usize)>,
     /// The table cell last clicked (row/col inserts and deletes use it).
     pub tcell: (usize, usize),
+    /// 组合嵌套编辑: indices of the groups we entered (empty = the slide).
+    pub group_stack: Vec<usize>,
+    /// 单元格选区: (shape id, r0, c0, r1, c1).
+    pub cell_sel: Option<(u32, usize, usize, usize, usize)>,
+    /// 表格列宽拖动: (shape index, column, start pointer x).
+    col_drag: Option<(usize, i64, f32)>,
+    /// Dragging a 单元格选区 rectangle.
+    cell_drag: bool,
     drag: Option<Drag>,
     /// px per EMU on the canvas, from the last frame.
     scale: f32,
@@ -101,7 +109,7 @@ impl SlidesView {
                 cx.emit(DocViewEvent::Changed);
             }
         }));
-        SlidesView { pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), drag: None, scale: 0.0001, images: HashMap::new(), show_anim: None, undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs }
+        SlidesView { pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, scale: 0.0001, images: HashMap::new(), show_anim: None, undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs }
     }
 
     /// Record the slides before a change (撤销).
@@ -137,6 +145,7 @@ impl SlidesView {
     }
 
     fn after_history(&mut self, cx: &mut Context<Self>) {
+        self.group_stack.clear();
         for s in &mut self.pres.slides {
             s.dirty = true;
             s.notes_dirty = true;
@@ -151,7 +160,7 @@ impl SlidesView {
 
     /// Every selected shape index, primary first.
     pub fn sel_ixs(&self) -> Vec<usize> {
-        let n = self.pres.slides.get(self.current).map_or(0, |s| s.shapes.len());
+        let n = self.active_shapes().len();
         let mut v: Vec<usize> = self.extra_sel.iter().copied().filter(|i| *i < n).collect();
         if let Some(p) = self.selected.filter(|p| *p < n) {
             v.retain(|i| *i != p);
@@ -193,7 +202,7 @@ impl SlidesView {
             return;
         }
         self.checkpoint();
-        let shapes = &self.pres.slides[self.current].shapes;
+        let shapes = self.active_shapes();
         let min_x = ixs.iter().map(|&i| shapes[i].x).min().unwrap_or(0);
         let min_y = ixs.iter().map(|&i| shapes[i].y).min().unwrap_or(0);
         let max_x = ixs.iter().map(|&i| shapes[i].x + shapes[i].w).max().unwrap_or(0);
@@ -205,11 +214,12 @@ impl SlidesView {
         let at = *ixs.iter().min().unwrap();
         let mut sorted = ixs.clone();
         sorted.sort_unstable_by(|a, b| b.cmp(a));
-        let slide = &mut self.pres.slides[self.current];
-        for i in sorted {
-            slide.shapes.remove(i);
+        if let Some(v) = self.active_vec_mut() {
+            for i in sorted {
+                v.remove(i);
+            }
+            v.insert(at, g);
         }
-        slide.shapes.insert(at, g);
         self.set_sel(vec![at]);
         self.changed(cx);
     }
@@ -220,7 +230,7 @@ impl SlidesView {
         let groups: Vec<usize> = ixs
             .iter()
             .copied()
-            .filter(|&i| self.pres.slides[self.current].shapes.get(i).is_some_and(|s| s.kind == Kind::Group))
+            .filter(|&i| self.active_shape(i).is_some_and(|s| s.kind == Kind::Group))
             .collect();
         if groups.is_empty() {
             return;
@@ -231,18 +241,18 @@ impl SlidesView {
         let mut offset = 0i64;
         for i in groups {
             let at = i as i64 + offset;
-            let slide = &mut self.pres.slides[self.current];
-            let Some(g) = slide.shapes.get(at as usize).cloned() else { continue };
+            let Some(v) = self.active_vec_mut() else { continue };
+            let Some(g) = v.get(at as usize).cloned() else { continue };
             let kids = g.children;
             if kids.is_empty() {
                 continue;
             }
             first_at = first_at.min(at as usize);
-            slide.shapes.remove(at as usize);
+            v.remove(at as usize);
             let n = kids.len() as i64;
             for (k, mut c) in kids.into_iter().enumerate() {
                 c.dirty = true;
-                slide.shapes.insert((at + k as i64) as usize, c);
+                v.insert((at + k as i64) as usize, c);
                 added.push((at + k as i64) as usize);
             }
             offset += n - 1;
@@ -253,9 +263,44 @@ impl SlidesView {
         }
     }
 
+    /// Shapes of the current editing context: the slide, or a group's children.
+    fn active_shapes(&self) -> &[Shape] {
+        let mut list: &[Shape] = match self.pres.slides.get(self.current) {
+            Some(s) => &s.shapes,
+            None => return &[],
+        };
+        for g in &self.group_stack {
+            let Some(s) = list.get(*g) else { return &[] };
+            list = &s.children;
+        }
+        list
+    }
+
+    fn active_vec_mut(&mut self) -> Option<&mut Vec<Shape>> {
+        let stack = self.group_stack.clone();
+        let mut v = &mut self.pres.slides.get_mut(self.current)?.shapes;
+        for g in stack {
+            v = &mut v.get_mut(g)?.children;
+        }
+        Some(v)
+    }
+
+    fn active_shape(&self, i: usize) -> Option<&Shape> {
+        self.active_shapes().get(i)
+    }
+
+    fn active_shape_mut(&mut self, i: usize) -> Option<&mut Shape> {
+        let stack = self.group_stack.clone();
+        let mut v = &mut self.pres.slides.get_mut(self.current)?.shapes;
+        for g in stack {
+            v = &mut v.get_mut(g)?.children;
+        }
+        v.get_mut(i)
+    }
+
     fn shape_mut(&mut self) -> Option<&mut Shape> {
         let i = self.selected?;
-        self.pres.slides.get_mut(self.current)?.shapes.get_mut(i)
+        self.active_shape_mut(i)
     }
 
     pub fn image(&mut self, part: &str) -> Option<Arc<RenderImage>> {
@@ -276,6 +321,8 @@ impl SlidesView {
 
     pub fn new_slide(&mut self, cx: &mut Context<Self>) {
         self.checkpoint();
+        self.group_stack.clear();
+        self.cell_sel = None;
         self.current = self.pres.add_slide(Some(self.current), None);
         self.selected = None;
         self.changed(cx);
@@ -283,6 +330,8 @@ impl SlidesView {
 
     pub fn duplicate_slide(&mut self, cx: &mut Context<Self>) {
         self.checkpoint();
+        self.group_stack.clear();
+        self.cell_sel = None;
         self.current = self.pres.duplicate_slide(self.current);
         self.changed(cx);
     }
@@ -290,6 +339,8 @@ impl SlidesView {
     pub fn delete_slide(&mut self, cx: &mut Context<Self>) {
         if self.pres.slides.len() > 1 {
             self.checkpoint();
+            self.group_stack.clear();
+            self.cell_sel = None;
             self.pres.delete_slide(self.current);
             self.current = self.current.min(self.pres.slides.len() - 1);
             self.selected = None;
@@ -327,9 +378,10 @@ impl SlidesView {
             s.line = None;
             s.text = Some(TextBody { paras: vec![Para { def_size: 18., align: pureoffice_slides::Align::Center, ..Default::default() }], anchor: pureoffice_slides::Anchor::Middle, scale: 1., color: 0xFFFFFF });
         }
-        let slide = &mut self.pres.slides[self.current];
-        slide.shapes.push(s);
-        self.selected = Some(slide.shapes.len() - 1);
+        if let Some(v) = self.active_vec_mut() {
+            v.push(s);
+            self.selected = Some(v.len() - 1);
+        }
         self.changed(cx);
     }
 
@@ -356,9 +408,10 @@ impl SlidesView {
                 s.kind = Kind::Picture;
                 s.image = Some(part);
                 s.embed = Some(rid);
-                let slide = &mut v.pres.slides[v.current];
-                slide.shapes.push(s);
-                v.selected = Some(slide.shapes.len() - 1);
+                if let Some(list) = v.active_vec_mut() {
+                    list.push(s);
+                    v.selected = Some(list.len() - 1);
+                }
                 v.changed(cx);
             })
             .ok();
@@ -366,14 +419,55 @@ impl SlidesView {
         .detach();
     }
 
+    /// The current table's width vector in EMU (padded to `cols`).
+    fn table_widths(s: &Shape, cols: usize) -> Vec<i64> {
+        let mut w: Vec<i64> = s.table_cols.iter().copied().take(cols).collect();
+        if w.len() < cols {
+            let cw = (s.w / cols.max(1) as i64).max(1);
+            w.resize(cols, cw);
+        }
+        w
+    }
+
+    /// A canvas point inside the selected table: (row, col, is column edge).
+    fn table_hit(&self, ex: i64, ey: i64) -> Option<(usize, usize, Option<usize>)> {
+        let s = self.active_shape(self.selected?)?;
+        if s.kind != Kind::Table || s.w <= 0 || s.h <= 0 {
+            return None;
+        }
+        if ex < s.x || ex > s.x + s.w || ey < s.y || ey > s.y + s.h {
+            return None;
+        }
+        let rows = s.table.len().max(1);
+        let cols = s.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+        let widths = Self::table_widths(s, cols);
+        let row = (((ey - s.y) as f32 / s.h as f32) * rows as f32) as usize;
+        let mut x = s.x;
+        let mut edge = None;
+        let mut col = cols - 1;
+        let tol = (self.scale.recip() * 5.) as i64;
+        for (i, w) in widths.iter().enumerate() {
+            x += *w;
+            if i + 1 < cols && (ex - x).abs() <= tol {
+                edge = Some(i);
+            }
+            if ex < x {
+                col = i;
+                break;
+            }
+        }
+        Some((row.min(rows - 1), col, edge))
+    }
+
     /// Is the primary selection a 表格?
     pub fn is_table(&self) -> bool {
-        self.selected.and_then(|i| self.pres.slides.get(self.current)?.shapes.get(i)).is_some_and(|s| s.kind == Kind::Table)
+        self.selected.and_then(|i| self.active_shape(i)).is_some_and(|s| s.kind == Kind::Table)
     }
 
     fn table_shape_mut(&mut self) -> Option<&mut Shape> {
         let i = self.selected?;
-        self.pres.slides.get_mut(self.current)?.shapes.get_mut(i).filter(|s| s.kind == Kind::Table)
+        let s = self.active_shape_mut(i)?;
+        (s.kind == Kind::Table).then_some(s)
     }
 
     /// 表格: insert a row/column after the current cell (once when already there).
@@ -437,9 +531,11 @@ impl SlidesView {
         }
         self.checkpoint();
         ixs.sort_unstable_by(|a, b| b.cmp(a));
-        for i in ixs {
-            if i < self.pres.slides[self.current].shapes.len() {
-                self.pres.slides[self.current].shapes.remove(i);
+        if let Some(v) = self.active_vec_mut() {
+            for i in ixs {
+                if i < v.len() {
+                    v.remove(i);
+                }
             }
         }
         self.clear_sel();
@@ -606,7 +702,7 @@ impl SlidesView {
     }
 
     fn begin_table_cell(&mut self, shape: usize, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(sh) = self.pres.slides[self.current].shapes.get(shape) else { return };
+        let Some(sh) = self.active_shape(shape) else { return };
         let text = sh.table.get(row).and_then(|r| r.get(col)).map(|c| c.plain()).unwrap_or_default();
         self.field.update(cx, |f, cx| {
             f.set_text(&text, cx);
@@ -648,10 +744,10 @@ impl SlidesView {
         self.editing = false;
         let text = self.field.read(cx).text.clone();
         if let Some((shape, row, col)) = self.edit_cell.take() {
-            let before = self.pres.slides[self.current].shapes.get(shape).and_then(|s| s.table.get(row)).and_then(|r| r.get(col)).map(|c| c.plain()).unwrap_or_default();
+            let before = self.active_shape(shape).and_then(|s| s.table.get(row)).and_then(|r| r.get(col)).map(|c| c.plain()).unwrap_or_default();
             if text != before {
                 self.checkpoint();
-                if let Some(cell) = self.pres.slides[self.current].shapes.get_mut(shape).and_then(|s| s.table.get_mut(row)).and_then(|r| r.get_mut(col)) {
+                if let Some(cell) = self.active_shape_mut(shape).and_then(|s| s.table.get_mut(row)).and_then(|r| r.get_mut(col)) {
                     let proto = cell.paras.first().cloned().unwrap_or_default();
                     let proto_r = proto.runs.first().cloned().unwrap_or_default();
                     cell.paras = text
@@ -659,7 +755,7 @@ impl SlidesView {
                         .map(|line| Para { runs: if line.is_empty() { vec![] } else { vec![Run { text: line.into(), ..proto_r.clone() }] }, ..Default::default() })
                         .collect();
                 }
-                if let Some(s) = self.pres.slides[self.current].shapes.get_mut(shape) {
+                if let Some(s) = self.active_shape_mut(shape) {
                     s.dirty = true;
                 }
                 self.changed(cx);
@@ -800,7 +896,10 @@ impl SlidesView {
         match (k.key.as_str(), cmd) {
             ("backspace" | "delete", false) => self.delete_shape(cx),
             ("escape", false) => {
+                // Esc leaves the current group first, then clears the selection.
+                self.group_stack.pop();
                 self.clear_sel();
+                self.cell_sel = None;
                 cx.notify();
             }
             ("enter" | "f2", false) if self.selected.is_some() => self.begin_edit(window, cx),
@@ -915,6 +1014,11 @@ impl DocView for SlidesView {
             let stem = self.title.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| self.title.clone());
             crate::export_pdf::save(format!("{stem}.pdf"), crate::export_pdf::slides_doc(&self.pres), window, cx);
         }
+    }
+
+    /// 打印预览: the same paint ops as ExportPdf, as bytes.
+    fn pdf_bytes(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Vec<u8>> {
+        pureoffice_core::pdf::render(&crate::export_pdf::slides_doc(&self.pres)).ok()
     }
 
     fn ribbon(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1046,7 +1150,7 @@ impl Render for SlidesView {
         for (ix, sel) in self
             .sel_ixs()
             .into_iter()
-            .filter_map(|i| self.pres.slides[self.current].shapes.get(i).map(|s| (i, s)))
+            .filter_map(|i| self.active_shape(i).map(|s| (i, s)))
             .collect::<Vec<_>>()
         {
             let (x, y, w, h) = (sel.x as f32 * scale, sel.y as f32 * scale, sel.w as f32 * scale, sel.h as f32 * scale);
@@ -1058,7 +1162,7 @@ impl Render for SlidesView {
             let (x1, y1) = (f32::from(a.x.max(b.x)), f32::from(a.y.max(b.y)));
             canvas = canvas.child(div().absolute().left(px(x0)).top(px(y0)).w(px((x1 - x0).max(1.))).h(px((y1 - y0).max(1.))).bg(accent.opacity(0.12)).border_1().border_color(accent));
         }
-        if let Some(sel) = self.selected.and_then(|i| self.pres.slides[self.current].shapes.get(i)) {
+        if let Some(sel) = self.selected.and_then(|i| self.active_shape(i)) {
             let (x, y, w, h) = (sel.x as f32 * scale, sel.y as f32 * scale, sel.w as f32 * scale, sel.h as f32 * scale);
             canvas = canvas.child(div().absolute().left(px(x + w - HANDLE / 2.)).top(px(y + h - HANDLE / 2.)).size(px(HANDLE)).bg(gpui::white()).border_1().border_color(accent).cursor(CursorStyle::ResizeUpLeftDownRight));
             if self.editing && let Some((_, er, ec)) = self.edit_cell {
@@ -1096,7 +1200,34 @@ impl Render for SlidesView {
                 }
                 let (ex, ey) = ((mx / s) as i64, (my / s) as i64);
                 let tol = (6. / s) as i64;
-                let hit = v.pres.slides[v.current].shapes.iter().rposition(|sh| ex >= sh.x - tol && ex <= sh.x + sh.w + tol && ey >= sh.y - tol && ey <= sh.y + sh.h + tol);
+                // A 表格: column edges resize, cells select (before the shape hit).
+                if let Some((row, col, edge)) = v.table_hit(ex, ey) {
+                    let (id, cols) = v
+                        .selected
+                        .and_then(|i| v.pres.slides[v.current].shapes.get(i))
+                        .map(|s| (s.id, s.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1)))
+                        .unwrap_or((0, 1));
+                    if let Some(c) = edge {
+                        v.tcell = (row, col);
+                        v.col_drag = Some((v.selected.unwrap(), c as i64, f32::from(ev.position.x)));
+                        window.focus(&v.focus);
+                        return;
+                    }
+                    v.tcell = (row, col);
+                    v.cell_sel = Some((id, row, col, row, col));
+                    v.cell_drag = true;
+                    v.extra_sel.clear();
+                    if ev.click_count >= 2 {
+                        let at = v.selected.unwrap();
+                        v.begin_table_cell(at, row, col, window, cx);
+                        return;
+                    }
+                    let _ = cols;
+                    window.focus(&v.focus);
+                    cx.notify();
+                    return;
+                }
+                let hit = v.active_shapes().iter().rposition(|sh| ex >= sh.x - tol && ex <= sh.x + sh.w + tol && ey >= sh.y - tol && ey <= sh.y + sh.h + tol);
                 if let (Some(i), true) = (hit, ev.modifiers.shift) {
                     v.end_edit(window, cx);
                     v.toggle_sel(i);
@@ -1118,6 +1249,7 @@ impl Render for SlidesView {
                     return;
                 }
                 v.extra_sel.clear();
+                v.cell_sel = None;
                 v.selected = hit;
                 if let Some(sh) = hit.map(|i| &v.pres.slides[v.current].shapes[i]) {
                     if ev.click_count >= 2 {
@@ -1127,6 +1259,14 @@ impl Render for SlidesView {
                         let cols = sh.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
                         let at = hit.unwrap();
                         eprintln!("DCLICK table at {at} size {rows}x{cols}");
+                        if kind == Kind::Group {
+                            v.group_stack.push(at);
+                            v.clear_sel();
+                            v.cell_sel = None;
+                            v.dirty = false;
+                            cx.notify();
+                            return;
+                        }
                         if kind == Kind::Table {
                             let rx = ((ex - sx) as f32 / sw2 as f32).clamp(0., 1.);
                             let ry = ((ey - sy) as f32 / sh2 as f32).clamp(0., 1.);
@@ -1147,6 +1287,47 @@ impl Render for SlidesView {
             }))
             .on_mouse_move(cx.listener(move |v, ev: &MouseMoveEvent, _, cx| {
                 let _ = o3.get();
+                if v.cell_drag
+                    && let (Some(sel), Some(sh)) = (v.cell_sel, v.selected.and_then(|i| v.active_shape(i)).cloned())
+                {
+                    let o = o3.get();
+                    let (mx, my) = (f32::from(ev.position.x - o.x), f32::from(ev.position.y - o.y));
+                    let (ex, ey) = ((mx / v.scale) as i64, (my / v.scale) as i64);
+                    let rows = sh.table.len().max(1);
+                    let cols = sh.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+                    let rx = ((ex - sh.x) as f32 / sh.w.max(1) as f32).clamp(0., 1.);
+                    let ry = ((ey - sh.y) as f32 / sh.h.max(1) as f32).clamp(0., 1.);
+                    let r1 = ((ry * rows as f32) as usize).min(rows - 1);
+                    let c1 = ((rx * cols as f32) as usize).min(cols - 1);
+                    if sel.4 != r1 || sel.3 != c1 {
+                        v.cell_sel = Some((sel.0, sel.1, sel.2, r1, c1));
+                        v.tcell = (r1, c1);
+                        cx.notify();
+                    }
+                    return;
+                }
+                if let Some((ix, col, start_x)) = v.col_drag {
+                    let dx = (f32::from(ev.position.x) - start_x) / v.scale.max(1e-9);
+                    if dx.abs() > 0.5
+                        && let Some(s) = v.pres.slides[v.current].shapes.get_mut(ix)
+                    {
+                        let cols = s.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+                        let mut widths = Self::table_widths(s, cols);
+                        let (a, b) = (widths[col as usize], widths[((col as usize) + 1).min(cols - 1)]);
+                        let total = (a + b).max(2);
+                        let min = 12700 * 8;
+                        let na = (a + dx as i64).clamp(min, total - min);
+                        widths[col as usize] = na;
+                        if (col as usize) + 1 < cols {
+                            widths[col as usize + 1] = total - na;
+                        }
+                        s.table_cols = widths;
+                        s.dirty = true;
+                        v.col_drag = Some((ix, col, f32::from(ev.position.x)));
+                        v.changed(cx);
+                    }
+                    return;
+                }
                 if let Some((start, _)) = v.marquee {
                     v.marquee = Some((start, ev.position));
                     cx.notify();
@@ -1182,8 +1363,8 @@ impl Render for SlidesView {
                     if (x1 - x0).abs() > 3. && (y1 - y0).abs() > 3. {
                         let s = v.scale.max(1e-9);
                         let (ex0, ey0, ex1, ey1) = ((x0 / s) as i64, (y0 / s) as i64, (x1 / s) as i64, (y1 / s) as i64);
-                        let hits: Vec<usize> = v.pres.slides[v.current]
-                            .shapes
+                        let hits: Vec<usize> = v
+                            .active_shapes()
                             .iter()
                             .enumerate()
                             .filter(|(_, sh)| sh.x < ex1 && sh.x + sh.w > ex0 && sh.y < ey1 && sh.y + sh.h > ey0)
@@ -1195,6 +1376,11 @@ impl Render for SlidesView {
                     return;
                 }
                 let _ = ev;
+                v.cell_drag = false;
+                if v.col_drag.take().is_some() {
+                    cx.notify();
+                    return;
+                }
                 if v.drag.take().is_some() {
                     // A click without movement leaves an empty undo step; drop it.
                     if v.undo.last().is_some_and(|u| u.len() == v.pres.slides.len() && slides_equal(u, &v.pres.slides)) {

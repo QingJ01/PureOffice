@@ -119,6 +119,8 @@ pub struct Shape {
     /// Picture made here: its relationship id in the slide's rels.
     pub embed: Option<String>,
     pub table: Vec<Vec<TextBody>>,
+    /// Column widths in EMU (`a:gridCol/@w`); empty = evenly divided.
+    pub table_cols: Vec<i64>,
     pub children: Vec<Shape>,
     /// The original XML ("" for shapes made here).
     raw: String,
@@ -129,7 +131,7 @@ pub struct Shape {
 
 impl Shape {
     pub fn new(id: u32, name: &str, geom: &str, (x, y, w, h): (i64, i64, i64, i64)) -> Shape {
-        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, line: None, arrow: false, text: None, ph: None, image: None, embed: None, table: vec![], children: vec![], raw: String::new(), dirty: true, restyled: true }
+        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, line: None, arrow: false, text: None, ph: None, image: None, embed: None, table: vec![], table_cols: vec![], children: vec![], raw: String::new(), dirty: true, restyled: true }
     }
 }
 
@@ -787,7 +789,7 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
     let flag = |a: &str| own_xfrm.and_then(|x| x.attr(a)).is_some_and(|v| v == "1" || v == "true");
     let (flip_h, flip_v) = (flag("flipH"), flag("flipV"));
     let arrow = ln.and_then(|l| l.el("tailEnd")).and_then(|t| t.attr("type")).is_some_and(|t| t != "none");
-    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, line, arrow, text: None, ph: ph.clone(), image: None, embed: None, table: vec![], children: vec![], raw, dirty: false, restyled: false };
+    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, line, arrow, text: None, ph: ph.clone(), image: None, embed: None, table: vec![], table_cols: vec![], children: vec![], raw, dirty: false, restyled: false };
     match e.local() {
         "sp" | "cxnSp" => {
             s.text = e.el("txBody").map(|t| read_text(t, ctx, ph.as_ref().map(|(a, b)| (a.as_str(), *b)), style_text));
@@ -801,6 +803,7 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
             if let Some(tbl) = e.find("tbl") {
                 s.kind = Kind::Table;
                 s.table = tbl.els("tr").map(|tr| tr.els("tc").map(|tc| tc.el("txBody").map(|t| read_text(t, ctx, None, None)).unwrap_or_default()).collect()).collect();
+                s.table_cols = tbl.el("tblGrid").map(|g| g.els("gridCol").filter_map(|c| c.int("w")).collect()).unwrap_or_default();
             } else {
                 s.kind = Kind::Other;
             }
@@ -1048,9 +1051,13 @@ fn shape_xml(s: &Shape) -> String {
         Kind::Table => {
             let rows = s.table.len().max(1);
             let cols = s.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-            let cw = s.w / cols as i64;
             let rh = s.h / rows as i64;
-            let grid: String = (0..cols).map(|_| format!(r#"<a:gridCol w="{cw}"/>"#)).collect();
+            let mut widths: Vec<i64> = s.table_cols.iter().copied().take(cols).collect();
+            if widths.len() < cols {
+                let cw = s.w / cols as i64;
+                widths.resize(cols, cw);
+            }
+            let grid: String = widths.iter().map(|w| format!(r#"<a:gridCol w="{w}"/>"#)).collect();
             let trs: String = s
                 .table
                 .iter()
