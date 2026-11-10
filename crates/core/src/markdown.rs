@@ -119,6 +119,8 @@ impl Writer<'_> {
                 }
                 None => String::new(),
             },
+            // 文本框: Markdown has no box — the body quotes as a note.
+            BlockKind::TextBox(_) => indent(&text, "> "),
             BlockKind::Table(t) => table(t, &mut |f| self.file_link(f)),
             BlockKind::Grid | BlockKind::Column { .. } => self.blocks(&b.children),
             // An add-on block: Markdown has nothing for it.

@@ -782,6 +782,66 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx
                 )
                 .into_any_element()
         }
+        // task-35: a text box — bordered box with its body; double-click
+        // edits the body (and later geometry) via the shared text dialog.
+        BlockKind::TextBox(t) => {
+            let id = block.id;
+            let bw = (t.w.unwrap_or(200.).min(w)) * zoom;
+            let fill = t.fill.as_ref().and_then(|c| box_color(&c.0));
+            let edge = t.stroke.as_ref().and_then(|c| box_color(&c.0)).unwrap_or_else(Theme::line_border);
+            let mut box_ = div()
+                .w(px(bw))
+                .h(px(placed.h * zoom))
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .cursor_pointer()
+                .text_size(px(11. * zoom))
+                .text_color(Theme::text());
+            match t.shape {
+                crate::model::BoxShape::Line => {
+                    // 直线形状: a stroked line across the box's width.
+                    box_ = box_.child(div().w_full().h(px((t.stroke_w.max(1.) * zoom).max(1.))).bg(edge));
+                }
+                _ => {
+                    let mut inner = div()
+                        .flex_1()
+                        .h_full()
+                        .px(px(8. * zoom))
+                        .py(px(4. * zoom))
+                        .whitespace_nowrap()
+                        .overflow_hidden();
+                    if let Some(f) = fill {
+                        inner = inner.bg(f);
+                    }
+                    let bw_px = t.stroke_w.max(0.) * zoom;
+                    if bw_px > 0. {
+                        inner = inner.border(px(bw_px)).border_color(edge);
+                    }
+                    if t.shape == crate::model::BoxShape::Ellipse {
+                        inner = inner.rounded_full();
+                    } else {
+                        inner = inner.rounded(px(2.));
+                    }
+                    if t.shape == crate::model::BoxShape::Arrow {
+                        inner = inner.child("➜ ");
+                    }
+                    inner = inner.child(block.text.plain_text());
+                    box_ = box_.child(inner);
+                }
+            }
+            box_.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, ev: &MouseDownEvent, _window, cx| {
+                        if ev.click_count == 2 {
+                            cx.stop_propagation();
+                            v.open_textbox_edit(id, _window, cx);
+                        }
+                    }),
+                )
+                .into_any_element()
+        }
         _ => div()
             .w(px(w * zoom))
             .h(px(placed.h * zoom))
@@ -793,6 +853,16 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx
             .child(if matches!(block.kind, BlockKind::PageBreak) { crate::settings::text("分页符") } else { "—" })
             .into_any_element(),
     }
+}
+
+/// A text box's stored color: `#rrggbb` reads hex, anything else a theme
+/// palette name (callout fill works for both token sets).
+fn box_color(s: &str) -> Option<Hsla> {
+    let h = s.strip_prefix('#').unwrap_or(s);
+    if h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return u32::from_str_radix(h, 16).ok().map(crate::theme::c);
+    }
+    crate::editor_theme::callout_bg(s)
 }
 
 /// One sheet, its header/footer and everything placed on it.
@@ -808,7 +878,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
         // band grow by line count (the footer grows upward).
         let header_lines = view.setup.header.render_lines(number, total);
         if editing(false) {
-            let lines = view.setup.header.text.lines().count().max(1) as f32;
+            let lines = view.setup.header.text.split('\n').count().max(1) as f32;
             let raw = if view.setup.header.text.is_empty() { "页眉…".to_string() } else { view.setup.header.text.clone() };
             sheet = sheet.child(
                 div()
@@ -843,7 +913,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
         let footer_lines = view.setup.footer.render_lines(number, total);
         let footer_n = footer_lines.len() as f32;
         if editing(true) {
-            let lines = view.setup.footer.text.lines().count().max(1) as f32;
+            let lines = view.setup.footer.text.split('\n').count().max(1) as f32;
             let raw = if view.setup.footer.text.is_empty() { "页脚…".to_string() } else { view.setup.footer.text.clone() };
             sheet = sheet.child(
                 div()

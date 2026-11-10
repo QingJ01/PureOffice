@@ -320,7 +320,9 @@ impl R<'_> {
             self.targets.borrow_mut().push(b.id);
         }
         let content: AnyElement = match &b.kind {
-            BlockKind::Text | BlockKind::Heading { .. } => self.text_block(b, env, cx),
+            // A text box reads like text on this canvas; writer lays its
+            // geometry out itself.
+            BlockKind::Text | BlockKind::Heading { .. } | BlockKind::TextBox(_) => self.text_block(b, env, cx),
             BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => self.list_item(b, siblings, idx, env, cx),
             BlockKind::Code { lang, wrap, .. } => self.code_block(b, lang, *wrap, cx),
             // The focus decoration: a 4pt bar at the column edge, the text
@@ -1700,7 +1702,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
             self.targets.borrow_mut().push(b.id);
         }
         let content: AnyElement = match &b.kind {
-            BlockKind::Text | BlockKind::Heading { .. } => self.text_block(b, env, cx),
+            BlockKind::Text | BlockKind::Heading { .. } | BlockKind::TextBox(_) => self.text_block(b, env, cx),
             BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => self.list_item(b, siblings, idx, env, cx),
             BlockKind::Code { lang, wrap, .. } => self.code_block(b, lang, *wrap, cx),
             BlockKind::Quote => div()

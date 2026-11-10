@@ -138,6 +138,7 @@ fn is_block_tag(name: &str) -> bool {
             | "checkbox" | "blockquote" | "hr" | "pre" | "img" | "table" | "grid" | "column"
             | "callout" | "whiteboard" | "source" | "figure" | "sheet" | "task" | "chat_card"
             | "bookmark" | "html5-block" | "okr" | "sub-page-list" | "countdown" | "section"
+            | "text-box"
     )
 }
 
@@ -326,14 +327,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
                     height: e.attr("height").and_then(|v| v.parse().ok()),
                     caption: e.attr("caption").filter(|c| !c.is_empty()).map(str::to_string),
                     crop: e.attr("crop").and_then(parse_crop),
-                    wrap: match e.attr("wrap") {
-                        Some("square") => Some(crate::model::ImageWrap::Square),
-                        Some("tight") => Some(crate::model::ImageWrap::Tight),
-                        Some("top-bottom") => Some(crate::model::ImageWrap::TopBottom),
-                        Some("front") => Some(crate::model::ImageWrap::InFront),
-                        Some("behind") => Some(crate::model::ImageWrap::Behind),
-                        _ => None,
-                    },
+                    wrap: wrap_of(e.attr("wrap")),
                 },
                 RichText::default(),
             )
@@ -365,6 +359,20 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
             Block::new(BlockKind::Grid, RichText::default()).with_children(cols)
         }
         "table" => Block::new(BlockKind::Table(parse_table(e)), RichText::default()),
+        // <text-box shape w h fill stroke wrap><inline/></text-box> (task-35):
+        // the block's own `text` is the box body.
+        "text-box" => {
+            let t = crate::model::TextBox {
+                shape: crate::model::BoxShape::of(e.attr("shape").unwrap_or("rect")),
+                w: e.attr("width").and_then(parse_px),
+                h: e.attr("height").and_then(parse_px),
+                fill: e.attr("fill").map(|s| ColorName(s.into())),
+                stroke: e.attr("stroke").map(|s| ColorName(s.into())),
+                stroke_w: e.attr("stroke-width").and_then(parse_px).unwrap_or(1.),
+                wrap: wrap_of(e.attr("wrap")),
+            };
+            Block::new(BlockKind::TextBox(t), inline_text(&e.children))
+        }
         "source" => Block::new(BlockKind::File(file_of(e, FileView::Card)), RichText::default()),
         "figure" if figure_source(e).is_some() => {
             let view = if e.attr("view-type").is_some_and(|v| v.eq_ignore_ascii_case("preview")) { FileView::Preview } else { FileView::Card };
@@ -1080,13 +1088,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 s.push_str(&format!(" crop=\"{}\"", v.join(",")));
             }
             if let Some(w) = wrap {
-                s.push_str(&format!(" wrap=\"{}\"", match w {
-                    crate::model::ImageWrap::Square => "square",
-                    crate::model::ImageWrap::Tight => "tight",
-                    crate::model::ImageWrap::TopBottom => "top-bottom",
-                    crate::model::ImageWrap::InFront => "front",
-                    crate::model::ImageWrap::Behind => "behind",
-                }));
+                s.push_str(&format!(" wrap=\"{}\"", wrap_name(*w)));
             }
             // Written even when left: a missing align reads as centred.
             s.push_str(match b.align {
@@ -1167,6 +1169,55 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             }
             s.push_str("</section>\n");
         }
+        BlockKind::TextBox(t) => {
+            // 文本框/形状 (task-35): body is one <p> of inline text; geometry
+            // rides on the tag's attrs. `shape`/`wrap` mirror docx.
+            s.push_str(&format!("<text-box shape=\"{}\"", t.shape.name()));
+            if let Some(w) = t.w {
+                s.push_str(&format!(" width=\"{}\"", fmt_num(w)));
+            }
+            if let Some(h) = t.h {
+                s.push_str(&format!(" height=\"{}\"", fmt_num(h)));
+            }
+            if let Some(c) = &t.fill {
+                s.push_str(&format!(" fill=\"{}\"", esc_attr(&c.0)));
+            }
+            if let Some(c) = &t.stroke {
+                s.push_str(&format!(" stroke=\"{}\"", esc_attr(&c.0)));
+            }
+            if t.stroke_w != 1. {
+                s.push_str(&format!(" stroke-width=\"{}\"", fmt_num(t.stroke_w)));
+            }
+            if let Some(w) = t.wrap {
+                s.push_str(&format!(" wrap=\"{}\"", wrap_name(w)));
+            }
+            s.push('>');
+            write_inline(&b.text, s);
+            s.push_str("</text-box>\n");
+        }
+    }
+}
+
+/// `wrap` attr → `ImageWrap` (img + text-box share the values).
+fn wrap_of(v: Option<&str>) -> Option<crate::model::ImageWrap> {
+    match v {
+        Some("square") => Some(crate::model::ImageWrap::Square),
+        Some("tight") => Some(crate::model::ImageWrap::Tight),
+        Some("top-bottom") => Some(crate::model::ImageWrap::TopBottom),
+        Some("front") => Some(crate::model::ImageWrap::InFront),
+        Some("behind") => Some(crate::model::ImageWrap::Behind),
+        _ => None,
+    }
+}
+
+/// `ImageWrap` → its `wrap` attr value.
+fn wrap_name(w: crate::model::ImageWrap) -> &'static str {
+    match w {
+        crate::model::ImageWrap::Square => "square",
+        crate::model::ImageWrap::Tight => "tight",
+        crate::model::ImageWrap::TopBottom => "top-bottom",
+        crate::model::ImageWrap::InFront => "front",
+        crate::model::ImageWrap::Behind => "behind",
     }
 }
 

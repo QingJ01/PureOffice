@@ -634,9 +634,10 @@ pub(super) fn render_header_footer(d: &Dialogs, h: &HeaderFooterDialog, cx: &mut
         cx.notify();
     });
     modal(tr("页眉和页脚", "Header and Footer"), px(620.), cx)
-        .child(dlg_field(d, tr("页眉文字", "Header text"), FieldSlot::HeaderText))
+        // 多行 (M9): the text boxes grow — Enter adds a line like in-place edit.
+        .child(dlg_row(tr("页眉文字", "Header text"), field_box(d.field(FieldSlot::HeaderText)).flex_1().into_any_element()))
         .child(dlg_row(tr("页眉位置", "Header place"), chip("dlg-hf-hplace", h.header_place.label(), h.header_place != HeaderPlace::None).on_click(cycle("h"))))
-        .child(dlg_field(d, tr("页脚文字", "Footer text"), FieldSlot::FooterText))
+        .child(dlg_row(tr("页脚文字", "Footer text"), field_box(d.field(FieldSlot::FooterText)).flex_1().into_any_element()))
         .child(dlg_row(tr("页脚位置", "Footer place"), chip("dlg-hf-fplace", h.footer_place.label(), h.footer_place != HeaderPlace::None).on_click(cycle("f"))))
         .child(dlg_row(
             tr("首页不同", "Different first page"),

@@ -6,7 +6,7 @@ use crate::model::*;
 use crate::page::PageSetup;
 use std::fmt::Write as _;
 
-mod import;
+pub(crate) mod import;
 mod omml;
 
 pub use import::{ImportDocx, ImportError, ImportOptions, import};
@@ -174,7 +174,11 @@ impl DocxWriter<'_> {
         out.push_str(" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\"");
         out.push_str(" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"");
         out.push_str(" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"");
-        out.push_str(" xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">");
+        out.push_str(" xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"");
+        // task-44: mc:AlternateContent (text boxes) needs both mc: and v:.
+        out.push_str(" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"");
+        out.push_str(" xmlns:v=\"urn:schemas-microsoft-com:vml\"");
+        out.push_str(" xmlns:o=\"urn:schemas-microsoft-com:office:office\">");
         out.push_str("<w:body>");
         // A TOC field over zero headings renders as an empty 目录 in Word.
         if self.opts.toc && has_heading(&doc.blocks) {
@@ -384,7 +388,9 @@ impl DocxWriter<'_> {
                 // runs inside one w:p; id assigned in document order.
                 let body = self.note_body(n);
                 let (ref_tag, sink) = if n.end { ("w:endnoteReference", &mut self.endnotes) } else { ("w:footnoteReference", &mut self.footnotes) };
-                let id = sink.len() as u32;
+                // task-44: Word convention — body ids start at 1 (0 is the
+                // continuationSeparator).
+                let id = sink.len() as u32 + 1;
                 sink.push(format!("<w:{} w:id=\"{}\"><w:p>{}</w:p>", if n.end { "endnote" } else { "footnote" }, id, body));
                 format!("<w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><{ref_tag} w:id=\"{id}\"/></w:r>")
             }
@@ -394,7 +400,7 @@ impl DocxWriter<'_> {
                 // Inner XML = between the first `>` and the closing `</tag`.
                 let body = obj.xml.find('>').zip(obj.xml.rfind("</")).map(|(a, b)| obj.xml[a + 1..b].to_string());
                 let (ref_tag, sink) = if tag == "footnote" { ("w:footnoteReference", &mut self.footnotes) } else { ("w:endnoteReference", &mut self.endnotes) };
-                let id = sink.len() as u32;
+                let id = sink.len() as u32 + 1;
                 if let Some(b) = body {
                     sink.push(format!("<w:{tag} w:id=\"{id}\">{b}"));
                 }
@@ -538,6 +544,10 @@ impl DocxWriter<'_> {
                 BlockKind::Section { setup, raw } => {
                     seq = None;
                     out.push_str(&self.section_break(raw, setup));
+                }
+                BlockKind::TextBox(t) => {
+                    seq = None;
+                    out.push_str(&self.textbox(b, t));
                 }
                 BlockKind::Image { src, width, height, caption, crop, .. } => {
                     seq = None;
@@ -829,6 +839,74 @@ impl DocxWriter<'_> {
         )
     }
 
+    /// 文本框/形状 (task-35): w:drawing > mc:AlternateContent with a
+    /// DrawingML `wps:wsp` (txbxContent) choice and a VML `v:shape` fallback.
+    fn textbox(&mut self, b: &Block, t: &crate::model::TextBox) -> String {
+        let w_px = t.w.unwrap_or(200.);
+        let h_px = t.h.unwrap_or(80.);
+        let (cx, cy) = ((w_px * 9525.) as u32, (h_px * 9525.) as u32);
+        let body = self.runs(&b.text);
+        let sppr_fill = t.fill.as_ref().map(|c| format!("<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>", color_hex(&c.0))).unwrap_or_else(|| "<a:noFill/>".into());
+        let ln = match &t.stroke {
+            Some(c) => format!("<a:ln w=\"{}\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill></a:ln>", (t.stroke_w.max(0.5) * 12700.) as u32, color_hex(&c.0)),
+            None if t.stroke_w > 0. => format!("<a:ln w=\"{}\"><a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill></a:ln>", (t.stroke_w * 12700.) as u32),
+            None => "<a:ln><a:noFill/></a:ln>".into(),
+        };
+        // VML fallback: plain v:shape (rect-ish) with style attrs.
+        let fill_attr = t.fill.as_ref().map(|c| format!(" fillcolor=\"#{}\"", color_hex(&c.0))).unwrap_or_default();
+        let stroke_attr = t.stroke.as_ref().map(|c| format!(" strokecolor=\"#{}\"", color_hex(&c.0))).unwrap_or_default();
+        let stroked = if t.stroke.is_some() || t.stroke_w > 0. { "t" } else { "f" };
+        let vml = format!(
+            "<v:shape id=\"tb{}\" o:spid=\"_x0000_s{}\" type=\"#_x0000_t75\" style=\"width:{}pt;height:{}pt\"{fill_attr}{stroke_attr} stroked=\"{stroked}\">\
+             <v:textbox><w:txbxContent><w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape>",
+            self.images.len() + 1,
+            1026 + self.images.len() as u32,
+            w_px * 0.75,
+            h_px * 0.75,
+            xml(&b.text.plain_text())
+        );
+        let wps = format!(
+            "<wps:wsp><wps:cNvSpPr txBox=\"1\"/><wps:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
+             <a:prstGeom prst=\"{}\"><a:avLst/></a:prstGeom>{sppr_fill}{ln}</wps:spPr>\
+             <wps:txbx><w:txbxContent><w:p>{}</w:p></w:txbxContent></wps:txbx>\
+             <wps:bodyPr rot=\"0\" spcFirstLastPara=\"0\" vertOverflow=\"overflow\" horzOverflow=\"overflow\" vert=\"horz\" wrap=\"none\" lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\" numCol=\"1\" spcCol=\"0\" rtlCol=\"0\" anchor=\"t\"/></wps:wsp>",
+            t.shape.name(),
+            body
+        );
+        let graphic = format!(
+            "<a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\">{wps}</a:graphicData></a:graphic>"
+        );
+        let doc_pr = self.images.len() + 900;
+        let ppr = self.ppr(b, None, 0, None);
+        let drawing = if let Some(wrap) = t.wrap {
+            let behind = wrap == crate::model::ImageWrap::Behind;
+            let wrap_el = wrap.elem();
+            format!(
+                "<wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" relativeHeight=\"251658240\" behindDoc=\"{}\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\">\
+                 <wp:simplePos x=\"0\" y=\"0\"/>\
+                 <wp:positionH relativeFrom=\"column\"><wp:posOffset>0</wp:posOffset></wp:positionH>\
+                 <wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>0</wp:posOffset></wp:positionV>\
+                 <wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>\
+                 <{wrap_el}/><wp:docPr id=\"{doc_pr}\" name=\"文本框 {doc_pr}\"/><wp:cNvGraphicFramePr/>\
+                 {graphic}</wp:anchor>",
+                behind as i32
+            )
+        } else {
+            format!(
+                "<wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">\
+                 <wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{doc_pr}\" name=\"文本框 {doc_pr}\"/>\
+                 {graphic}</wp:inline>"
+            )
+        };
+        format!(
+            "<w:p>{ppr}<w:r><mc:AlternateContent>\
+             <mc:Choice xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" Requires=\"wps\">\
+             <w:drawing>{drawing}</w:drawing></mc:Choice>\
+             <mc:Fallback><w:pict>{vml}</w:pict></mc:Fallback>\
+             </mc:AlternateContent></w:r></w:p>"
+        )
+    }
+
     // ---------- TOC field ----------
 
     /// `TOC \o "1-3" \h \z \u` inside a sdt, with cached PAGEREF entries so
@@ -1012,6 +1090,15 @@ fn hex6(c: crate::palette::Rgba) -> String {
     format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b)
 }
 
+/// A stored color (`#rrggbb` or a palette name) → DrawingML hex.
+fn color_hex(s: &str) -> String {
+    let h = s.strip_prefix('#').unwrap_or(s);
+    if h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return h.to_uppercase();
+    }
+    crate::palette::bg_color(s).or_else(|| crate::palette::text_color(s)).map(hex6).unwrap_or_else(|| "000000".into())
+}
+
 /// `<w:rPr>` fragment for a run's marks ("" when plain). Child order is
 /// schema-fixed: rStyle, rFonts, b, i, u, strike, color, shd.
 fn run_props(m: &Marks) -> String {
@@ -1137,14 +1224,15 @@ fn has_heading(blocks: &[Block]) -> bool {
     blocks.iter().any(|b| matches!(b.kind, BlockKind::Heading { .. }) || has_heading(&b.children))
 }
 
-/// footnotes.xml / endnotes.xml part: the two separator notes (fixed ids
-/// -2/-1) then each body; `bodies[i]` holds `<w:footnote w:id="i">…w:p…`
-/// so the close tag is appended here.
+/// footnotes.xml / endnotes.xml part: the two separator notes (Word
+/// convention: -1 separator, 0 continuationSeparator; bodies start at 1).
+/// `bodies[i]` holds `<w:footnote w:id="i+1">…w:p…` so the close tag is
+/// appended here.
 fn notes_xml(root: &str, tag: &str, bodies: &[String]) -> String {
     let mut s = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
         <{root} xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">");
     for (i, t) in ["separator", "continuationSeparator"].iter().enumerate() {
-        s.push_str(&format!("<{tag} w:type=\"{t}\" w:id=\"{}\"><w:p><w:r><w:{t}/></w:r></w:p></{tag}>", i as i32 - 2));
+        s.push_str(&format!("<{tag} w:type=\"{t}\" w:id=\"{}\"><w:p><w:r><w:{t}/></w:r></w:p></{tag}>", i as i32 - 1));
     }
     for b in bodies {
         s.push_str(b);
@@ -1250,7 +1338,7 @@ const APP_PROPS: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"y
 // control CJK line-breaking/punctuation, so they are copied 1:1) plus
 // updateFields so Word refreshes the TOC page numbers on open.
 const SETTINGS: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-    <w:settings xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"\
+    <w:settings xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
     xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">\
     <w:zoom w:percent=\"100\"/><w:bordersDoNotSurroundHeader/><w:bordersDoNotSurroundFooter/>\
     <w:defaultTabStop w:val=\"420\"/><w:drawingGridVerticalSpacing w:val=\"156\"/>\
@@ -1347,21 +1435,12 @@ mod tests {
         out
     }
 
-    /// Every part parses as XML and the tree is balanced.
+    /// task-44: every part parses under a **strict** XML parser (roxmltree —
+    /// catches mangled attribute syntax like `main"xmlns:m` that lenient
+    /// readers such as textutil/quick-xml slide past).
     fn check_xml(parts: &std::collections::HashMap<String, String>) {
         for (name, text) in parts {
-            let mut r = quick_xml::Reader::from_str(text);
-            let mut depth = 0i32;
-            loop {
-                match r.read_event() {
-                    Ok(quick_xml::events::Event::Start(_)) => depth += 1,
-                    Ok(quick_xml::events::Event::End(_)) => depth -= 1,
-                    Ok(quick_xml::events::Event::Eof) => break,
-                    Err(e) => panic!("{name}: {e}"),
-                    _ => {}
-                }
-            }
-            assert_eq!(depth, 0, "{name} unbalanced");
+            roxmltree::Document::parse(text).unwrap_or_else(|e| panic!("{name} not well-formed: {e}\n{text}"));
         }
     }
 
@@ -1807,12 +1886,72 @@ mod tests {
         let parts = unzip(&bytes);
         let fn_xml = &parts["word/footnotes.xml"];
         assert!(fn_xml.contains("原始脚注") && fn_xml.contains("separator"), "{fn_xml}");
-        assert!(parts["word/document.xml"].contains("<w:footnoteReference w:id="), "{}", parts["word/document.xml"]);
+        // task-44: Word convention — separator=-1, continuationSeparator=0,
+        // bodies from 1; the in-body reference matches.
+        assert!(fn_xml.contains("w:id=\"-1\"") && fn_xml.contains("w:id=\"0\"") && fn_xml.contains("w:id=\"1\""), "{fn_xml}");
+        assert!(parts["word/document.xml"].contains("<w:footnoteReference w:id=\"1\""), "{}", parts["word/document.xml"]);
         assert!(parts["word/_rels/document.xml.rels"].contains("footnotes.xml"));
         // Re-import: the note survives as an inline again.
         let back = import(&bytes, &ImportOptions::default()).unwrap();
         let t = &back.doc.blocks[0].text;
         assert!(t.spans().any(|(_, m)| m.inline.as_ref().is_some_and(|i| i.xml.contains("原始脚注"))));
+    }
+
+    /// task-35: a TextBox block writes wps:wsp txbxContent (+ VML fallback)
+    /// and reads back with its geometry and body.
+    #[test]
+    fn textbox_round_trip() {
+        let tb = crate::model::TextBox {
+            w: Some(240.), h: Some(120.),
+            fill: Some(ColorName("#AABBCC".into())),
+            stroke: Some(ColorName("#112233".into())),
+            stroke_w: 1.5,
+            shape: crate::model::BoxShape::Ellipse,
+            wrap: Some(crate::model::ImageWrap::Square),
+        };
+        let mut body = RichText::plain("框内 ");
+        body.push("加粗", Marks { bold: true, ..Default::default() });
+        let doc = Document {
+            title: RichText::plain("tb"),
+            blocks: vec![
+                Block::new(BlockKind::TextBox(tb.clone()), body),
+                Block::new(BlockKind::Text, RichText::plain("后文")),
+            ],
+            ..Default::default()
+        };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let parts = unzip(&bytes);
+        let body_xml = &parts["word/document.xml"];
+        check_xml(&parts);
+        assert!(body_xml.contains("wps:wsp") && body_xml.contains("w:txbxContent"), "{body_xml}");
+        assert!(body_xml.contains("prst=\"ellipse\"") && body_xml.contains("wrapSquare"));
+        assert!(body_xml.contains("srgbClr val=\"AABBCC\"") && body_xml.contains("srgbClr val=\"112233\""));
+        assert!(body_xml.contains("v:shape") && body_xml.contains("mc:Fallback"));
+        let back = import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(t) = &back.doc.blocks[0].kind else { panic!("{:?}", back.doc.blocks[0].kind) };
+        assert_eq!(t.shape, crate::model::BoxShape::Ellipse);
+        assert!((t.w.unwrap() - 240.).abs() < 1. && (t.h.unwrap() - 120.).abs() < 1., "{t:?}");
+        assert_eq!(t.fill.as_ref().map(|c| c.0.as_str()), Some("AABBCC"));
+        assert_eq!(t.stroke.as_ref().map(|c| c.0.as_str()), Some("112233"));
+        assert_eq!(t.wrap, Some(crate::model::ImageWrap::Square));
+        assert_eq!(back.doc.blocks[0].text.text, "框内 加粗");
+        assert!(back.doc.blocks[0].text.spans().any(|(r, m)| &back.doc.blocks[0].text.text[r] == "加粗" && m.bold));
+    }
+
+    /// VML-only 文本框 (Word older path): v:shape + v:textbox.
+    #[test]
+    fn import_vml_textbox() {
+        let bytes = mk_docx(&[
+            ("word/document.xml", r##"<?xml version="1.0"?><w:document xmlns:w="x" xmlns:v="v"><w:body>
+                <w:p><w:r><w:pict><v:shape style="width:150pt;height:60pt" fillcolor="#FFEE00" strokecolor="#333333"><v:textbox><w:txbxContent><w:p><w:r><w:t>VML正文</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>
+                <w:p><w:r><w:t>后</w:t></w:r></w:p>
+            </w:body></w:document>"##),
+        ]);
+        let out = import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(t) = &out.doc.blocks[0].kind else { panic!("{:?}", out.doc.blocks[0].kind) };
+        assert!((t.w.unwrap() - 200.).abs() < 1. && (t.h.unwrap() - 80.).abs() < 1., "{t:?}");
+        assert_eq!(t.fill.as_ref().map(|c| c.0.as_str()), Some("FFEE00"));
+        assert_eq!(out.doc.blocks[0].text.text, "VML正文");
     }
 
     #[test]

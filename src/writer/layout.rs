@@ -275,6 +275,8 @@ fn fingerprint(doc: &Document, setup: &PageSetup) -> u64 {
             BlockKind::Divider => 9,
             BlockKind::PageBreak => 19,
             BlockKind::Section { .. } => 20,
+            // task-35: geometry + wrap feed the style hash.
+            BlockKind::TextBox(t) => 21 + t.w.map(|v| v as u64).unwrap_or(0) * 31 + t.h.map(|v| v as u64).unwrap_or(0) + t.wrap.is_some() as u64,
             BlockKind::Image { width, height, .. } => 10 + width.map(|w| w as u64).unwrap_or(0) + height.map(|h| h as u64).unwrap_or(0),
             BlockKind::Table(t) => 12 + t.rows.len() as u64,
             BlockKind::Grid | BlockKind::Column { .. } => 14,
@@ -294,6 +296,12 @@ fn atomic_h(block: &Block, container: f32, content_h: f32) -> f32 {
     match &block.kind {
         BlockKind::Divider => 14.,
         BlockKind::Section { .. } => 26.,
+        // task-35: a text box measures like its size (default 200×80); the
+        // box itself caps at the column width, body lines can grow it.
+        BlockKind::TextBox(t) => {
+            let body_lines = block.text.text.split('\n').count().max(1) as f32;
+            (t.h.unwrap_or(80.)).max(14. + body_lines * BODY_LINE + 14.).min(content_h * 0.8)
+        }
         BlockKind::Image { .. } => images::block_h(block, container, content_h),
         BlockKind::Table(t) => (t.rows.len().max(1) as f32 * 30. + 4.).min(900.),
         BlockKind::Grid => 60.,
@@ -373,7 +381,12 @@ fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure) -> V
                 before: style.before,
                 after: style.after,
                 page_break: false,
-                wrap: if let BlockKind::Image { wrap, .. } = &b.kind { *wrap } else { None },
+                wrap: match &b.kind {
+                    BlockKind::Image { wrap, .. } => *wrap,
+                    // task-35: a floating text box overlays like an image.
+                    BlockKind::TextBox(t) => t.wrap,
+                    _ => None,
+                },
                 x: style.indent,
                 align: b.align,
                 indent_first: 0.,
@@ -472,7 +485,12 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
                 let top = placed.y;
                 push_placed(&mut page, placed);
                 if matches!(c.wrap, Some(crate::model::ImageWrap::Square) | Some(crate::model::ImageWrap::Tight)) {
-                    let w = find(&doc.blocks, c.id).map(|b| images::block_w(b, content_w)).unwrap_or(c.h);
+                    let w = find(&doc.blocks, c.id)
+                        .map(|b| match &b.kind {
+                            BlockKind::TextBox(t) => t.w.unwrap_or(200.).min(content_w),
+                            _ => images::block_w(b, content_w),
+                        })
+                        .unwrap_or(c.h);
                     float_y = top + c.h;
                     float_w = w + 8.;
                 }

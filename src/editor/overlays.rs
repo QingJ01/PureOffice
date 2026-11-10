@@ -81,6 +81,7 @@ pub fn kind_icon(k: &BlockKind) -> &'static str {
         BlockKind::PageBreak => "divider",
         BlockKind::Section { .. } => "columns-2",
         BlockKind::Image { .. } => "image",
+        BlockKind::TextBox(_) => "text_box_settings",
         BlockKind::Table(_) => "table",
         BlockKind::Grid | BlockKind::Column { .. } => "columns-2",
         BlockKind::Raw { .. } => "file-text",

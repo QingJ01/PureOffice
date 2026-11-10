@@ -206,9 +206,10 @@ impl HeaderFooter {
         self.render(page, total).split('\n').map(|s| s.to_string()).collect()
     }
 
-    /// M9: line count the band needs (for its on-screen height).
+    /// M9: line count the band needs (for its on-screen height). Same
+    /// `split('\n')` as `render_lines` so a trailing newline counts too.
     pub fn line_count(&self) -> usize {
-        self.text.lines().count().max(1)
+        self.text.split('\n').count().max(1)
     }
 }
 
@@ -382,6 +383,25 @@ mod tests {
         f.page_number = false;
         assert_eq!(f.render(2, 3), "第 2 页，共 3 页");
         assert!(HeaderFooter::default().is_empty());
+    }
+
+    #[test]
+    fn multiline_header_footer() {
+        // M9: '\n' splits lines; the band height follows render_lines exactly,
+        // including a trailing newline, and the page number lands on the last line.
+        let mut f = HeaderFooter::default();
+        f.text = "标题行\n副标题".into();
+        assert_eq!(f.line_count(), 2);
+        assert_eq!(f.render_lines(1, 2), vec!["标题行", "副标题"]);
+        f.text.push('\n');
+        assert_eq!(f.line_count(), 3);
+        assert_eq!(f.render_lines(1, 2), vec!["标题行", "副标题", ""]);
+        f.text = "第 {page} 页\n共 {total} 页".into();
+        f.page_number = true;
+        assert_eq!(f.render_lines(2, 5), vec!["第 2 页", "共 5 页 2"]);
+        f.page_number = false;
+        assert_eq!(f.render_lines(0, 0), vec!["第 0 页", "共 0 页"]);
+        assert_eq!(HeaderFooter::default().line_count(), 1);
     }
 
     #[test]

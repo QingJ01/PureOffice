@@ -861,6 +861,10 @@ pub enum BlockKind {
         setup: Box<PageSetup>,
         raw: String,
     },
+    /// 文本框/形状 (task-35): an atomic box whose `text` is the body
+    /// (one RichText; docx `w:txbxContent` / `v:textbox`). Edited through a
+    /// dialog — `has_text` stays false so the caret never enters it.
+    TextBox(TextBox),
     Table(Table),
     Grid,
     /// One column of a grid; children hold content.
@@ -913,6 +917,73 @@ impl BlockKind {
             self,
             BlockKind::Text | BlockKind::Heading { .. } | BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } | BlockKind::Quote
         )
+    }
+}
+
+/// A text box / preset shape (docx `wps:wsp`, VML `v:shape`).
+/// The body lives on `Block::text`; `TextBox` carries only the geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextBox {
+    /// Box width/height in px (docx `wp:extent`/`v:shape` style); `None`
+    /// autosizes to the body.
+    pub w: Option<f32>,
+    pub h: Option<f32>,
+    /// Solid fill (`solidFill`/`fillcolor`); `None` = the theme surface.
+    pub fill: Option<ColorName>,
+    /// Outline color (`a:ln`/`strokecolor`); `None` = the theme line.
+    pub stroke: Option<ColorName>,
+    /// 0 = none; px of the outline.
+    pub stroke_w: f32,
+    /// The preset geometry.
+    pub shape: BoxShape,
+    /// Floating wrap like an Image (`wp:anchor`); `None` = 嵌入型.
+    pub wrap: Option<ImageWrap>,
+}
+
+impl Default for TextBox {
+    fn default() -> Self {
+        TextBox { w: Some(200.), h: Some(80.), fill: None, stroke: None, stroke_w: 1., shape: BoxShape::Rect, wrap: None }
+    }
+}
+
+/// Preset shapes we draw + round-trip (`a:prstGeom` / VML `o:shapeType` or
+/// `path`): rect, ellipse, horizontal line, right arrow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoxShape {
+    #[default]
+    Rect,
+    Ellipse,
+    /// `line`: a stroked line (w = its length, h ignored).
+    Line,
+    Arrow,
+}
+
+impl BoxShape {
+    /// `a:prstGeom` / docxml `shape` value.
+    pub fn name(self) -> &'static str {
+        match self {
+            BoxShape::Rect => "rect",
+            BoxShape::Ellipse => "ellipse",
+            BoxShape::Line => "line",
+            BoxShape::Arrow => "rightArrow",
+        }
+    }
+    pub fn of(s: &str) -> Self {
+        match s {
+            "ellipse" | "oval" => BoxShape::Ellipse,
+            "line" | "straightConnector1" => BoxShape::Line,
+            "rightArrow" | "arrow" => BoxShape::Arrow,
+            _ => BoxShape::Rect,
+        }
+    }
+    /// VML `o:shapeType` (plain `v:shape` ≈ rect).
+    pub fn vml(self) -> &'static str {
+        match self {
+            BoxShape::Rect => "rect",
+            BoxShape::Ellipse => "ellipse",
+            BoxShape::Line => "line",
+            BoxShape::Arrow => "rightArrow",
+        }
     }
 }
 

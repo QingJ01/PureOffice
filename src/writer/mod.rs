@@ -19,7 +19,7 @@ pub mod ribbon;
 
 use crate::editor::core::{Core, EditKind, Pos, Selection};
 use crate::editor::table_ops::{CellSel, CellSelKind};
-use crate::model::{BlockId, ColorName, Document};
+use crate::model::{BlockId, BlockKind, ColorName, Document};
 use crate::page::PageSetup;
 use crate::theme::{self, Theme};
 use gpui::prelude::FluentBuilder;
@@ -281,6 +281,9 @@ pub struct WriterView {
     /// task-34: set while a 分节符's 页面设置 dialog is open — the
     /// `DialogResult::PageSetup` routes to `set_section_page` for this id.
     pub(crate) sect_edit: Option<crate::model::BlockId>,
+    /// task-35: set while a text box's body dialog is open — `EditComment`
+    /// then writes `set_textbox_body` for this id.
+    pub(crate) textbox_edit: Option<crate::model::BlockId>,
     /// First `katexEqnNo` per block, from the last `repaginate` — paint gives
     /// every equation the number measuring counted out.
     pub(crate) eq_nos: rustc_hash::FxHashMap<BlockId, u32>,
@@ -1289,6 +1292,11 @@ impl WriterView {
         self.brush_sticky = false;
     }
 
+    /// The ribbon 格式刷 chip's active state: a picked-up format, sticky or not.
+    pub fn brush_active(&self) -> bool {
+        self.brush.is_some()
+    }
+
     /// Apply the 格式刷 (a non-empty text selection consumes it unless sticky).
     pub fn apply_brush(&mut self, cx: &mut Context<Self>) {
         let Some(brush) = self.brush.as_ref() else { return };
@@ -1404,6 +1412,23 @@ impl WriterView {
         } else {
             self.toast("所选范围没有修订");
         }
+    }
+
+    /// task-35: insert a 文本框 at the caret (插入 › 文本框).
+    pub fn insert_textbox(&mut self, cx: &mut Context<Self>) {
+        if self.core.insert_textbox(crate::model::TextBox::default()).is_some() {
+            self.changed(cx);
+        }
+    }
+
+    /// task-35: open the body editor for the TextBox `id` (dblclick).
+    /// Reuses the comment-edit dialog; `textbox_edit` routes the result.
+    pub fn open_textbox_edit(&mut self, id: crate::model::BlockId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = self.core.block(id).filter(|b| matches!(b.kind, BlockKind::TextBox(_))) else { return };
+        let body = b.text.plain_text();
+        self.textbox_edit = Some(id);
+        self.dialogs.update(cx, |d, cx| d.open_comment_edit("textbox", &body, window, cx));
+        cx.notify();
     }
 
     /// task-34: open the note body editor for the marker at `n_pos` (the

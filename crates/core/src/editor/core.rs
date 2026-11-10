@@ -1206,6 +1206,51 @@ impl Core {
         Some(next_id)
     }
 
+    /// 插入文本框 (task-35): an atomic TextBox block after the caret's
+    /// block; a fresh empty paragraph follows so there's somewhere to type.
+    /// Returns the text box's BlockId.
+    pub fn insert_textbox(&mut self, t: crate::model::TextBox) -> Option<BlockId> {
+        // Top-level only (like Section) — a box inside a cell/container's
+        // paragraph would nest under <p> and lose its block identity.
+        let at = self.sel.head.block;
+        if at == TITLE || self.path(at).is_none_or(|p| p.len() != 1) {
+            return None;
+        }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let p = self.delete_selection_inner();
+        let tb = Block::new(BlockKind::TextBox(t), RichText::default());
+        let id = tb.id;
+        let next = Block::text("");
+        let next_id = next.id;
+        self.insert_after(p.block, tb);
+        self.insert_after(id, next);
+        self.sel = Selection::caret(Pos::new(next_id, 0));
+        Some(id)
+    }
+
+    /// The TextBox's geometry (for the edit dialog).
+    pub fn textbox(&self, id: BlockId) -> Option<crate::model::TextBox> {
+        match &self.block(id)?.kind {
+            BlockKind::TextBox(t) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    /// Edit a TextBox's body (dialog): replaces its `text` with plain text.
+    pub fn set_textbox_body(&mut self, id: BlockId, body: &str) {
+        if !matches!(self.block(id).map(|b| &b.kind), Some(BlockKind::TextBox(_))) || self.block(id).is_some_and(|b| b.text.plain_text() == body) {
+            return;
+        }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if let Some(b) = self.block_mut(id)
+            && matches!(b.kind, BlockKind::TextBox(_))
+        {
+            b.text = RichText::plain(body);
+        }
+    }
+
     /// The Section block's setup (for the 页面设置 dialog).
     pub fn section_setup(&self, id: BlockId) -> Option<crate::page::PageSetup> {
         match &self.block(id)?.kind {

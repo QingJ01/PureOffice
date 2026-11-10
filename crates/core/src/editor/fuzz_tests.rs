@@ -213,27 +213,38 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
         21 => object_step(c, rng),
         22 => {
             // task-30: note / section / tracked-change ops.
-            match rng.below(6) {
+            match rng.below(7) {
                 0 => {
                     c.insert_note(rng.chance(30), "注文");
                     "insert_note".into()
                 }
+                // task-35: text box insert + body edit.
                 1 => {
+                    let t = crate::model::TextBox { shape: crate::model::BoxShape::of(rng.pick(&["rect", "ellipse", "line", "rightArrow"])), ..Default::default() };
+                    match c.insert_textbox(t) {
+                        Some(id) if rng.chance(50) => {
+                            c.set_textbox_body(id, "框内文字");
+                            format!("insert_textbox + body ({id:?})")
+                        }
+                        _ => "insert_textbox".into(),
+                    }
+                }
+                2 => {
                     c.insert_section_break(crate::page::PageSetup::default());
                     "insert_section_break".into()
                 }
-                2 => {
+                3 => {
                     let a = rng.chance(50);
                     c.review_all(a);
                     format!("review_all({a})")
                 }
-                3 => {
+                4 => {
                     let id = any(rng);
                     c.set_image_wrap(id, if rng.chance(50) { Some(crate::model::ImageWrap::Square) } else { None });
                     format!("set_image_wrap({id:?})")
                 }
                 // task-34: range accept/reject + tracked navigation.
-                4 => {
+                5 => {
                     let (a, b) = (c.sel.anchor, c.sel.head);
                     c.review_range(a, b, rng.chance(50));
                     "review_range".into()

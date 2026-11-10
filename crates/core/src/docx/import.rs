@@ -224,6 +224,12 @@ impl Node {
     }
 }
 
+/// All text inside an XML fragment (task-40: raw w: footnote bodies →
+/// their visible text for the .doc writer).
+pub(crate) fn xml_text(xml: &str) -> String {
+    parse_dom(xml).ok().map(|dom| dom.iter().map(|n| match n { Node::El(e) => e.text_all(), Node::Text(t) => t.clone() }).collect()).unwrap_or_default()
+}
+
 pub(crate) fn parse_dom(xml: &str) -> Result<Vec<Node>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -529,11 +535,13 @@ struct Para {
     page_break: bool,
     /// Runs carried an image (drawing); emitted as its own block.
     images: Vec<ImageSpec>,
+    /// 文本框 runs (task-35): each becomes its own TextBox block.
+    textboxes: Vec<(crate::model::TextBox, RichText)>,
 }
 
 impl Default for Para {
     fn default() -> Self {
-        Para { text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, divider: false, baked: false, page_break: false, images: vec![] }
+        Para { text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, divider: false, baked: false, page_break: false, images: vec![], textboxes: vec![] }
     }
 }
 
@@ -560,6 +568,8 @@ enum Item {
 enum Seg {
     T(String, Marks),
     Img(ImageSpec),
+    /// 文本框/形状 (task-35): `wps:wsp`/`v:shape` with `w:txbxContent`.
+    TBox(crate::model::TextBox, RichText),
     /// A `w:br w:type="page"` inside the paragraph.
     PageBreak,
 }
@@ -642,6 +652,7 @@ impl Imp<'_> {
             match s {
                 Seg::T(t, m) => out.text.push(&t, m),
                 Seg::Img(i) => out.images.push(i),
+                Seg::TBox(tb, body) => out.textboxes.push((tb, body)),
                 Seg::PageBreak => out.page_break = true,
             }
         }
@@ -850,13 +861,18 @@ impl Imp<'_> {
                 "w:cr" => out.push(seg("\n", link)),
                 "w:softHyphen" => out.push(seg("\u{ad}", link)),
                 "w:noBreakHyphen" => out.push(seg("-", link)),
-                "w:drawing" => {
-                    if let Some(img) = self.drawing(c) {
-                        out.push(Seg::Img(img));
-                    }
-                }
-                "w:pict" => {
-                    if let Some(img) = self.pict(c) {
+                "w:drawing" | "w:pict" | "mc:AlternateContent" => {
+                    // task-35: txbxContent wins (a drawing may carry both a
+                    // wps:wsp choice and a v:shape fallback — same box);
+                    // an AlternateContent without a textbox still yields
+                    // its drawing image (or the VML pict fallback).
+                    if let Some(tb) = self.textbox_of(c) {
+                        out.push(Seg::TBox(tb.0, tb.1));
+                    } else if let Some(img) = c
+                        .find("w:drawing")
+                        .and_then(|d| self.drawing(d))
+                        .or_else(|| c.find("w:pict").and_then(|p| self.pict(p)))
+                    {
                         out.push(Seg::Img(img));
                     }
                 }
@@ -929,6 +945,93 @@ impl Imp<'_> {
             }
         });
         Some(ImageSpec { src: target, external, cx: (cx as u32), cy: (cy as u32), crop, wrap })
+    }
+
+    /// 文本框/形状 (task-35): a w:drawing/w:pict containing w:txbxContent.
+    /// DrawingML (wps:wsp > a:prstGeom + solidFill + ln) or VML (v:shape
+    /// style + fillcolor/strokecolor); body = the txbxContent's w:p runs.
+    fn textbox_of(&mut self, d: &El) -> Option<(crate::model::TextBox, RichText)> {
+        let content = d.find("w:txbxContent")?;
+        let mut tb = crate::model::TextBox::default();
+        // Size: wp:extent (EMU) or VML style width/height (pt/px).
+        if let Some(e) = d.find("wp:extent") {
+            tb.w = Some(int(e.attr("cx")) as f32 / 9525.);
+            tb.h = Some(int(e.attr("cy")) as f32 / 9525.);
+        }
+        if let Some(vs) = d.find("v:shape") {
+            if let Some(style) = vs.attr("style") {
+                let dim = |k: &str| {
+                    style.split(';').find_map(|p| p.trim().strip_prefix(k).and_then(|v| v.strip_suffix("pt").or(v.strip_suffix("px")).or(Some(v))).and_then(|v| v.trim().parse::<f32>().ok()))
+                };
+                if tb.w.is_none() {
+                    tb.w = dim("width:").map(|v| v / 0.75);
+                    tb.h = dim("height:").map(|v| v / 0.75);
+                }
+            }
+            if tb.fill.is_none() {
+                tb.fill = vs.attr("fillcolor").filter(|c| *c != "none").map(|c| crate::model::ColorName(c.trim_start_matches('#').into()));
+            }
+            if tb.stroke.is_none() {
+                tb.stroke = vs.attr("strokecolor").map(|c| crate::model::ColorName(c.trim_start_matches('#').into()));
+                if vs.attr("stroked") == Some("f") {
+                    tb.stroke = None;
+                    tb.stroke_w = 0.;
+                }
+            }
+            tb.shape = crate::model::BoxShape::of(vs.attr("o:shapeType").or(Some(vs.name.as_str())).unwrap_or("rect"));
+        }
+        // DrawingML prstGeom beats the VML fallback's coarse name.
+        if let Some(g) = d.find("a:prstGeom") {
+            tb.shape = crate::model::BoxShape::of(g.attr("prst").unwrap_or("rect"));
+        }
+        if let Some(solid) = d.find("a:solidFill")
+            && tb.fill.is_none()
+            && let Some(c) = solid.find("a:srgbClr").and_then(|c| c.attr("val"))
+        {
+            tb.fill = Some(crate::model::ColorName(c.into()));
+        }
+        if let Some(ln) = d.find("a:ln") {
+            tb.stroke_w = int(ln.attr("w")) as f32 / 12700.;
+            if let Some(c) = ln.find("a:srgbClr").and_then(|c| c.attr("val")) {
+                tb.stroke = Some(crate::model::ColorName(c.into()));
+            }
+            if ln.find("a:noFill").is_some() {
+                tb.stroke = None;
+                tb.stroke_w = 0.;
+            }
+        }
+        // Wrap: wp:anchor like images (wp:inline → None).
+        if let Some(a) = d.find("wp:anchor") {
+            use crate::model::ImageWrap::*;
+            tb.wrap = Some(if a.attr("behindDoc") == Some("1") {
+                Behind
+            } else if a.el("wrapTopAndBottom").is_some() {
+                TopBottom
+            } else if a.el("wrapTight").is_some() || a.el("wrapThrough").is_some() {
+                Tight
+            } else if a.el("wrapNone").is_some() {
+                InFront
+            } else {
+                Square
+            });
+        }
+        // Body: each w:p's text, '\n' between paragraphs.
+        let mut body = RichText::default();
+        for (i, n) in content.children.iter().enumerate() {
+            let Some(e) = n.el().filter(|e| e.name == "w:p") else { continue };
+            if i > 0 {
+                body.push("\n", Marks::default());
+            }
+            let mut segs: Vec<Seg> = vec![];
+            let mut fld: Option<Field> = None;
+            self.walk(&e.children, None, &mut segs, &mut fld);
+            for s in segs {
+                if let Seg::T(t, m) = s {
+                    body.push(&t, m);
+                }
+            }
+        }
+        Some((tb, body))
     }
 
     fn pict(&mut self, p: &El) -> Option<ImageSpec> {
@@ -1334,6 +1437,10 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                 for img in p.images {
                     flush_quote(&mut doc, &mut quote);
                     doc.blocks.push(imp.image_block(img, caption.take(), p.align));
+                }
+                for (tb, body) in p.textboxes {
+                    flush_quote(&mut doc, &mut quote);
+                    doc.blocks.push(Block::new(BlockKind::TextBox(tb), body));
                 }
                 if p.page_break {
                     flush_quote(&mut doc, &mut quote);

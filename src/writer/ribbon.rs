@@ -33,7 +33,9 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Col(vec![
                 Ctl::Small(C::new("rb-cut", "剪切", "Cut", "cut", |v, _, cx| v.cut(cx)).keys("⌘X")),
                 Ctl::Small(C::new("rb-copy", "复制", "Copy", "copy", |v, _, cx| v.copy(cx)).keys("⌘C")),
-                Ctl::Small(C::click("rb-brush", "格式刷", "Format painter", "paint_brush", |v, n, _, cx| v.copy_format(n >= 2, cx))),
+                // M9: lit while the brush holds copied format — clearer
+                // affordance for the sticky (double-click) state.
+                Ctl::Small(C::click("rb-brush", "格式刷", "Format painter", "paint_brush", |v, n, _, cx| v.copy_format(n >= 2, cx)).on(|v| v.brush_active())),
             ]),
         ]),
         group("字体", "Font", "text_font", vec![Ctl::Col(vec![
@@ -86,6 +88,7 @@ pub fn ribbon() -> Ribbon<WriterView> {
         group("插图", "Illustrations", "image", vec![
             Ctl::Big(C::new("rb-img", "图片", "Picture", "image", |v, w, cx| v.pick_image(w, cx))),
             Ctl::Big(C::new("rb-eq", "公式", "Equation", "math_formula", |v, w, cx| v.open_equation_dialog(w, cx))),
+            Ctl::Big(C::new("rb-tbox", "文本框", "Text box", "text_box_settings", |v, _, cx| v.insert_textbox(cx))),
         ]),
         group("页", "Pages", "document_page_break", vec![
             Ctl::Big(C::new("rb-break", "分页", "Page break", "document_page_break", |v, w, cx| v.send_command(DocCommand::InsertPageBreak, w, cx))),

@@ -127,6 +127,7 @@ impl WriterView {
             eq_edit_pos: None,
             note_edit_pos: None,
             sect_edit: None,
+            textbox_edit: None,
             eq_nos: Default::default(),
             note_nos: Default::default(),
         };
@@ -135,6 +136,8 @@ impl WriterView {
             DialogEvent::Cancelled => {
                 this.eq_edit_pos = None;
                 this.sect_edit = None;
+                this.textbox_edit = None;
+                this.note_edit_pos = None;
                 this.focus.focus(window);
                 cx.notify();
             }
@@ -402,7 +405,11 @@ impl WriterView {
             DialogResult::EditComment { id, text } => {
                 // task-30: a double-clicked note marker reuses this dialog —
                 // `note_edit_pos` (not the comment id) decides the target.
-                if let Some(p) = self.note_edit_pos.take() {
+                // task-35: a dblclicked text box edits via `textbox_edit`.
+                if let Some(tb) = self.textbox_edit.take() {
+                    self.core.set_textbox_body(tb, text);
+                    self.changed(cx);
+                } else if let Some(p) = self.note_edit_pos.take() {
                     self.core.set_note_body(p, text);
                     self.changed(cx);
                 } else {
@@ -425,7 +432,7 @@ impl WriterView {
         let root = media_root();
         let written = match ext.as_str() {
             "rtf" => std::fs::write(&path, pureoffice_core::rtf::export(&self.core.doc)),
-            "doc" => std::fs::write(&path, pureoffice_core::doc_write::export(&self.core.doc)),
+            "doc" => std::fs::write(&path, pureoffice_core::doc_write::export_with(&self.core.doc, Some(&root))),
             "xml" | "docxxml" => std::fs::write(&path, crate::docxml::serialize(&self.core.doc)),
             "md" | "markdown" => {
                 let out = crate::markdown::export(&self.core.doc, &crate::markdown::Options::default());
@@ -576,7 +583,10 @@ fn open_path(path: &std::path::Path) -> (Document, PageSetup, bool) {
             };
             (r, kind == K::Docx)
         }
-        K::Doc | K::Wps => (doc(pureoffice_core::doc::import(&bytes).unwrap_or_default()), kind == K::Doc),
+        K::Doc | K::Wps => {
+            let root = media_root();
+            (doc(pureoffice_core::doc::import_opts(&bytes, &pureoffice_core::doc::ImportOptions { library_root: Some(&root) }).unwrap_or_default()), kind == K::Doc)
+        }
         K::Rtf => (doc(pureoffice_core::rtf::import(&bytes)), true),
         K::Odt => (doc(pureoffice_core::odt::import(&bytes).unwrap_or_default()), false),
         K::Html => (doc(Document { blocks: crate::paste::html_to_blocks(&text()), ..Default::default() }), false),
