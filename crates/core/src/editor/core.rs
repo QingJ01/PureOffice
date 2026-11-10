@@ -1107,6 +1107,82 @@ impl Core {
         })
     }
 
+    /// task-34: accept/reject the tracked spans inside `from..=to` (selection
+    /// range). `from` and `to` are unordered — document order is decided from
+    /// the unit list. Returns how many blocks had spans rewritten.
+    pub fn review_range(&mut self, from: Pos, to: Pos, accept: bool) -> usize {
+        let saved = self.sel;
+        self.sel = Selection { anchor: from, head: to };
+        let units = self.units();
+        let mut n = 0;
+        for id in self.text_block_ids() {
+            let Some(sel_r) = self.range_in(id, &units) else { continue };
+            let Some(t) = self.text_of(id).cloned() else { continue };
+            let mut out = RichText::default();
+            let mut changed = false;
+            for (r, m) in t.spans() {
+                let hits = r.start < sel_r.end && sel_r.start < r.end;
+                let seg = &t.text[r];
+                match (hits, m.tracked.as_ref().map(|t| t.kind)) {
+                    (true, Some(crate::model::TrackKind::Del)) if accept => changed = true,
+                    (true, Some(crate::model::TrackKind::Ins)) if !accept => changed = true,
+                    (true, Some(_)) => {
+                        let mut m = m.clone();
+                        m.tracked = None;
+                        out.push(seg, m);
+                        changed = true;
+                    }
+                    _ => out.push(seg, m.clone()),
+                }
+            }
+            if changed {
+                n += 1;
+                if let Some(t) = self.text_mut(id) {
+                    *t = out;
+                }
+            }
+        }
+        self.sel = saved;
+        if n > 0 {
+            self.fix_selection();
+        }
+        n
+    }
+
+    /// task-34: the next (or previous) tracked-change start after `p`, in
+    /// document order, wrapping at both ends. Returns the Pos the caret
+    /// should land on (the start of the span).
+    pub fn next_tracked(&self, p: Pos, forward: bool) -> Option<Pos> {
+        let ids = self.text_block_ids();
+        let mut out: Vec<(usize, usize)> = vec![];
+        for (bi, id) in ids.iter().enumerate() {
+            if let Some(t) = self.text_of(*id) {
+                for (r, m) in t.spans() {
+                    if m.tracked.is_some() {
+                        out.push((bi, r.start));
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            return None;
+        }
+        let pi = ids.iter().position(|id| *id == p.block).unwrap_or(0);
+        let next = if forward {
+            out.iter()
+                .find(|(bi, off)| *bi > pi || (*bi == pi && *off > p.offset))
+                .copied()
+                .unwrap_or(out[0])
+        } else {
+            out.iter()
+                .rev()
+                .find(|(bi, off)| *bi < pi || (*bi == pi && *off < p.offset))
+                .copied()
+                .unwrap_or(*out.last().unwrap())
+        };
+        Some(Pos::new(ids[next.0], next.1))
+    }
+
     // ---------- 分节符 ----------
 
     /// Insert a 分节符 (next-page Section break) at the caret and land the
@@ -3495,6 +3571,48 @@ mod tests {
 
     fn id(c: &Core, n: usize) -> BlockId {
         c.units()[n].id
+    }
+
+    #[test]
+    fn review_range_accepts_only_in_range() {
+        // Two tracked spans, accept range covering only the first → the
+        // second keeps its mark.
+        let mut c = doc("<title>t</title><p>甲<span track=\"ins\">乙</span>丙<span track=\"del\">丁</span>戊</p>");
+        let p = id(&c, 1);
+        // 甲=0..1, 乙(ins)=1..2, 丙=2..3, 丁(del)=3..4, 戊=4..5 (byte offsets 甲/乙 are 3-byte CJK)
+        let (x, y) = (Pos::new(p, 3), Pos::new(p, 6));
+        let n = c.review_range(x, y, true);
+        assert!(n >= 1);
+        let t = c.text_of(p).unwrap();
+        // ins accepted → text kept without mark; del outside range stays marked.
+        // Accepted ins loses its mark and merges into plain text; 丁 (del)
+        // was outside the range and stays marked.
+        assert!(t.text.contains('乙'));
+        assert!(!t.spans().any(|(_, m)| m.tracked.as_ref().map(|t| t.kind) == Some(crate::model::TrackKind::Ins)));
+        assert!(t.spans().any(|(r, m)| t.text[r.clone()] == *"丁" && m.tracked.is_some()));
+        // Rejecting the del range keeps the text but drops the mark.
+        let (x, y) = (Pos::new(p, 9), Pos::new(p, 12));
+        c.review_range(x, y, false);
+        let t = c.text_of(p).unwrap();
+        assert!(t.text.contains('丁'));
+        assert!(!t.spans().any(|(_, m)| m.tracked.is_some()));
+    }
+
+    #[test]
+    fn next_tracked_walks_the_changes() {
+        let mut c = doc("<title>t</title><p>一<span track=\"ins\">二</span>三</p><p>四<span track=\"del\">五</span>六</p>");
+        let p1 = id(&c, 1);
+        let p2 = id(&c, 2);
+        c.sel = Selection::caret(Pos::new(p1, 0));
+        // Forward wraps to the ins at p1 offset 3.
+        assert_eq!(c.next_tracked(c.sel.head, true), Some(Pos::new(p1, 3)));
+        // From the ins onward → del at p2 offset 3.
+        assert_eq!(c.next_tracked(Pos::new(p1, 4), true), Some(Pos::new(p2, 3)));
+        // Backward from end wraps to the last change.
+        assert_eq!(c.next_tracked(Pos::new(p2, 9), false), Some(Pos::new(p2, 3)));
+        // No marks → None.
+        c.review_all(true);
+        assert_eq!(c.next_tracked(Pos::new(p1, 0), true), None);
     }
 
     #[test]

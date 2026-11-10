@@ -278,6 +278,9 @@ pub struct WriterView {
     /// task-30: a double-clicked 脚注/尾注 ref — `EditComment` then writes
     /// the note body instead of a 批注.
     pub(crate) note_edit_pos: Option<Pos>,
+    /// task-34: set while a 分节符's 页面设置 dialog is open — the
+    /// `DialogResult::PageSetup` routes to `set_section_page` for this id.
+    pub(crate) sect_edit: Option<crate::model::BlockId>,
     /// First `katexEqnNo` per block, from the last `repaginate` — paint gives
     /// every equation the number measuring counted out.
     pub(crate) eq_nos: rustc_hash::FxHashMap<BlockId, u32>,
@@ -1079,12 +1082,9 @@ impl WriterView {
             // editing (the EditComment dialog is reused; note_edit_pos
             // routes the result to `set_note_body`).
             if ev.click_count == 2
-                && let Some((n_pos, n)) = notes::note_at(&self.core, pos)
+                && let Some((n_pos, _)) = notes::note_at(&self.core, pos)
             {
-                self.note_edit_pos = Some(n_pos);
-                self.core.sel = Selection::caret(Pos::new(pos.block, n_pos.offset));
-                self.dialogs.update(cx, |d, cx| d.open_comment_edit("note", &n.body.text, window, cx));
-                cx.notify();
+                self.open_note_edit(n_pos, window, cx);
                 return;
             }
             self.core.break_coalescing();
@@ -1387,6 +1387,43 @@ impl WriterView {
     pub fn review_all(&mut self, accept: bool, cx: &mut Context<Self>) {
         if self.core.review_all(accept) > 0 {
             self.changed(cx);
+        } else {
+            self.toast("文档中没有修订");
+        }
+    }
+
+    /// task-34 审阅 › 接受/拒绝所选修订: applies the review only inside the
+    /// selection (a collapsed caret toasts like review_at_caret).
+    pub fn review_selection(&mut self, accept: bool, cx: &mut Context<Self>) {
+        if self.core.sel.is_collapsed() {
+            self.toast("请先选择一段文字");
+            return;
+        }
+        if self.core.review_range(self.core.sel.anchor, self.core.sel.head, accept) > 0 {
+            self.changed(cx);
+        } else {
+            self.toast("所选范围没有修订");
+        }
+    }
+
+    /// task-34: open the note body editor for the marker at `n_pos` (the
+    /// U+FFFC Pos). Shared by the marker dblclick and the rail row dblclick.
+    pub fn open_note_edit(&mut self, n_pos: Pos, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(n) = self.core.note_at(n_pos) else { return };
+        self.note_edit_pos = Some(n_pos);
+        self.core.sel = Selection::caret(n_pos);
+        self.dialogs.update(cx, |d, cx| d.open_comment_edit("note", &n.body.text, window, cx));
+        cx.notify();
+    }
+
+    /// task-34 审阅 › 上一条/下一条修订: caret jumps to the tracked span in
+    /// document order (wrapping) and selects it.
+    pub fn step_tracked(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(p) = self.core.next_tracked(self.core.sel.head, forward) {
+            self.core.sel = Selection::caret(p);
+            self.core.reveal_caret();
+            self.autoscroll_pending = true;
+            cx.notify();
         } else {
             self.toast("文档中没有修订");
         }

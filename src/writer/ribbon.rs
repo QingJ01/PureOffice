@@ -155,6 +155,14 @@ pub fn ribbon() -> Ribbon<WriterView> {
                 Ctl::Small(C::new("rb-rv-accall", "全部接受", "Accept all", "checkmark_all", |v, _, cx| v.review_all(true, cx))),
                 Ctl::Small(C::new("rb-rv-rejall", "全部拒绝", "Reject all", "dismiss_all", |v, _, cx| v.review_all(false, cx))),
             ]),
+            Ctl::Col(vec![
+                Ctl::Small(C::new("rb-rv-accsel", "接受所选", "Accept selection", "checkmark", |v, _, cx| v.review_selection(true, cx))),
+                Ctl::Small(C::new("rb-rv-rejsel", "拒绝所选", "Reject selection", "dismiss", |v, _, cx| v.review_selection(false, cx))),
+            ]),
+            Ctl::Col(vec![
+                Ctl::Small(C::new("rb-rv-tprev", "上一条修订", "Previous change", "chevron_up", |v, _, cx| v.step_tracked(false, cx))),
+                Ctl::Small(C::new("rb-rv-tnext", "下一条修订", "Next change", "chevron_down", |v, _, cx| v.step_tracked(true, cx))),
+            ]),
         ]),
         group("校对", "Proofing", "text_t", vec![Ctl::Big(C::new("rb-word-count", "字数统计", "Word count", "text_t", |v, w, cx| v.open_word_count(w, cx)))]),
     ]);
@@ -171,6 +179,9 @@ pub fn ribbon() -> Ribbon<WriterView> {
                 Ctl::Small(C::new("rb-zoom-in", "放大", "Zoom in", "zoom_in", |v, _, cx| { let z = (v.zoom_used() + 0.1).min(2.); v.set_zoom(z, cx) })),
                 Ctl::Small(C::new("rb-zoom-out", "缩小", "Zoom out", "zoom_out", |v, _, cx| { let z = (v.zoom_used() - 0.1).max(0.25); v.set_zoom(z, cx) })),
             ]),
+        ]),
+        group("打印", "Print", "print", vec![
+            Ctl::Big(C::new("rb-print-preview", "打印预览", "Print preview", "print", |_, _, cx| cx.emit(crate::office::DocViewEvent::PrintPreview)).keys("⌘P")),
         ]),
     ]);
     Ribbon {

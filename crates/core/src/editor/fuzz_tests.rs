@@ -213,7 +213,7 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
         21 => object_step(c, rng),
         22 => {
             // task-30: note / section / tracked-change ops.
-            match rng.below(4) {
+            match rng.below(6) {
                 0 => {
                     c.insert_note(rng.chance(30), "注文");
                     "insert_note".into()
@@ -227,10 +227,21 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
                     c.review_all(a);
                     format!("review_all({a})")
                 }
-                _ => {
+                3 => {
                     let id = any(rng);
                     c.set_image_wrap(id, if rng.chance(50) { Some(crate::model::ImageWrap::Square) } else { None });
                     format!("set_image_wrap({id:?})")
+                }
+                // task-34: range accept/reject + tracked navigation.
+                4 => {
+                    let (a, b) = (c.sel.anchor, c.sel.head);
+                    c.review_range(a, b, rng.chance(50));
+                    "review_range".into()
+                }
+                _ => {
+                    let forward = rng.chance(50);
+                    let _ = c.next_tracked(c.sel.head, forward);
+                    format!("next_tracked({forward})")
                 }
             }
         }

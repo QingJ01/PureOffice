@@ -756,16 +756,32 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx
             }
             list.into_any_element()
         }
-        BlockKind::Section { .. } => div()
-            .w(px(w * zoom))
-            .h(px(placed.h * zoom))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(11. * zoom))
-            .text_color(Theme::text_caption())
-            .child(crate::settings::text("分节符（下一页）"))
-            .into_any_element(),
+        // task-34: double-clicking the section marker opens 页面设置 seeded
+        // with this section's PageSetup (the result routes to
+        // `set_section_page` via `sect_edit`).
+        BlockKind::Section { .. } => {
+            let sect_id = block.id;
+            div()
+                .w(px(w * zoom))
+                .h(px(placed.h * zoom))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11. * zoom))
+                .text_color(Theme::text_caption())
+                .cursor_pointer()
+                .child(crate::settings::text("分节符（下一页）"))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, ev: &MouseDownEvent, _window, cx| {
+                        if ev.click_count == 2 {
+                            cx.stop_propagation();
+                            v.open_section_setup(sect_id, _window, cx);
+                        }
+                    }),
+                )
+                .into_any_element()
+        }
         _ => div()
             .w(px(w * zoom))
             .h(px(placed.h * zoom))
@@ -916,14 +932,14 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
 
     // task-30 脚注: the page rail — a thin rule over the note bodies of every
     // footnote ref on this sheet (document-order numbers like the markers).
-    let mut notes: Vec<(u32, String)> = vec![];
+    let mut notes: Vec<(u32, crate::editor::core::Pos, String)> = vec![];
     for band in &page.bands {
         for placed in &band.placements {
             let Some(block) = find_block(&view.core.doc, placed.id) else { continue };
             let mut n = view.note_nos.get(&block.id).copied().unwrap_or(1);
-            for (_, end, body) in crate::writer::notes::note_spans(&block.text) {
+            for (off, end, body) in crate::writer::notes::note_spans(&block.text) {
                 if !end {
-                    notes.push((n, body));
+                    notes.push((n, crate::editor::core::Pos::new(block.id, off), body));
                     n += 1;
                 }
             }
@@ -932,8 +948,11 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
     if !notes.is_empty() {
         let rail_h = (18. + notes.len() as f32 * 16.).min(m.bottom * 0.6);
         let mut rows = div().flex().flex_col().gap(px(1. * zoom));
-        for (no, body) in notes.iter().take(6) {
+        for (no, n_pos, body) in notes.iter().take(6) {
+            let n_pos = *n_pos;
             let line = format!("{no} {}", if body.is_empty() { "…" } else { body.as_str() });
+            // task-34: a rail row click selects the marker; double-click
+            // edits the note body in place (EditComment dialog).
             rows = rows.child(
                 div()
                     .h(px(16. * zoom))
@@ -944,7 +963,22 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
                     .text_size(px(10.5 * zoom))
                     .line_height(px(14. * zoom))
                     .text_color(Theme::text())
-                    .child(line),
+                    .cursor_pointer()
+                    .child(line)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count == 2 {
+                                v.open_note_edit(n_pos, window, cx);
+                            } else {
+                                v.core.sel = crate::editor::core::Selection::caret(n_pos);
+                                v.core.reveal_caret();
+                                v.autoscroll_pending = true;
+                                cx.notify();
+                            }
+                        }),
+                    ),
             );
         }
         sheet = sheet.child(
