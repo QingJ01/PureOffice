@@ -2,6 +2,8 @@
 //! of IronCalc's model; one hidden [`TextField`] keeps keyboard focus the
 //! whole time, so typing (IME included) starts editing the active cell the
 //! way Excel and WPS do, while navigation keys are caught before it.
+//!
+//! compile-clean 2026-11-09 (task-28 UI: 自动筛选 / 填充柄 / 条件格式 / 选择性粘贴)
 
 mod ribbon;
 
@@ -17,6 +19,16 @@ const HEAD_H: f32 = 24.;
 const ROW_HEAD_W: f32 = 46.;
 const TABS_H: f32 = 30.;
 const FORMULA_H: f32 = 30.;
+/// cellIs 规则的条件 (→ `ValueOperator` in apply_cf) and the 自定义筛选's.
+const CF_OPS: [(&str, &str); 6] = [("大于", ">"), ("小于", "<"), ("等于", "="), ("介于", "between"), ("大于等于", ">="), ("小于等于", "<=")];
+const F_OPS: [(&str, &str); 6] = [("大于", ">"), ("小于", "<"), ("等于", "="), ("大于等于", ">="), ("小于等于", "<="), ("不等于", "≠")];
+/// 突出显示 presets (fill, font; Excel's light fill / dark text sets).
+const CF_PRESETS: [(&str, &str, Option<u32>, Option<u32>); 4] = [
+    ("浅红填充色深红色文本", "Light red fill, dark red text", Some(0xFFC7CE), Some(0x9C0006)),
+    ("黄填充色深黄色文本", "Yellow fill, dark yellow text", Some(0xFFEB9C), Some(0x9C6500)),
+    ("绿填充色深绿色文本", "Green fill, dark green text", Some(0xC6EFCE), Some(0x006100)),
+    ("红色文本", "Red text only", None, Some(0x9C0006)),
+];
 /// IronCalc's default sizes in px (`constants.rs`, not re-exported).
 const DEF_ROW_H: f64 = 25.;
 const DEF_COL_W: f64 = 90.;
@@ -53,7 +65,21 @@ pub struct SheetView {
     /// The last color a 字体颜色 / 填充颜色 face applies.
     pub font_color: u32,
     pub fill_color: u32,
+    /// The open 自动筛选 dropdown: the column it belongs to.
+    filter_menu: Option<i32>,
+    /// Fill-handle drag in progress: the cell under the pointer.
+    filling: Option<(i32, i32)>,
+    /// The open 条件格式 / 自定义筛选 dialog (fields created on open).
+    dlg: Option<Dlg>,
     _subs: Vec<Subscription>,
+}
+
+/// A modal dialog over the grid; its TextFields hold the rule's operands.
+pub enum Dlg {
+    /// cellIs 规则: (条件, 值1, 值2(between only), preset index).
+    CellIs(usize, Entity<TextField>, Entity<TextField>, usize),
+    /// 自定义筛选 for column i32: (op index, value field).
+    Filter(i32, usize, Entity<TextField>),
 }
 
 impl SheetView {
@@ -65,7 +91,7 @@ impl SheetView {
             f
         });
         let subs = vec![cx.subscribe_in(&field, window, |this, _f, ev: &TextFieldEvent, window, cx| this.on_field(*ev, window, cx))];
-        let mut v = SheetView { wb, field, mode: Mode::Ready, path, title, dirty: false, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, _subs: subs };
+        let mut v = SheetView { wb, field, mode: Mode::Ready, path, title, dirty: false, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, filling: None, dlg: None, _subs: subs };
         let (_, r, c) = v.wb.model.get_selected_cell();
         v.anchor = (r, c);
         v
@@ -424,6 +450,167 @@ impl SheetView {
         }
     }
 
+    /// 筛选 toggle: add an autoFilter around the cursor's table, or remove
+    /// the one the cursor is in.
+    pub fn toggle_filter(&mut self, cx: &mut Context<Self>) {
+        match self.wb.toggle_filter() {
+            Ok(_) => self.changed(cx),
+            Err(e) => {
+                self.note = Some(e.into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Apply a value checklist to `col` (`None` = show all again).
+    pub fn filter_values(&mut self, col: i32, keep: Option<std::collections::HashSet<String>>, cx: &mut Context<Self>) {
+        if self.wb.filter_values(col, keep).is_ok() {
+            self.changed(cx);
+        }
+    }
+
+    /// The distinct values a filter column lists in its dropdown.
+    pub fn filter_options(&self, col: i32) -> (Vec<String>, Option<std::collections::HashSet<String>>) {
+        let cur = self.wb.auto_filter(self.sheet()).and_then(|f| match f.on(col) {
+            Some(pureoffice_sheet::FilterCol::Values { values, .. }) => Some(values.clone()),
+            _ => None,
+        });
+        (self.wb.filter_column_values(col), cur)
+    }
+
+    /// Toggle one value in `col`'s checklist (`None` when every value shows).
+    pub fn toggle_filter_value(&mut self, col: i32, val: String, cx: &mut Context<Self>) {
+        let (vals, cur) = self.filter_options(col);
+        let mut keep = cur.unwrap_or_else(|| vals.iter().cloned().collect());
+        if !keep.remove(&val) {
+            keep.insert(val);
+        }
+        let all = vals.iter().all(|v| keep.contains(v));
+        self.filter_values(col, if all { None } else { Some(keep) }, cx);
+    }
+
+    /// Sort the filter's table by `col` (dropdown rows call this).
+    pub fn filter_sort(&mut self, col: i32, desc: bool, cx: &mut Context<Self>) {
+        match self.wb.sort_filter_col(col, desc) {
+            Ok(()) => self.changed(cx),
+            Err(e) => self.note = Some(e.into()),
+        }
+    }
+
+    /// 选择性粘贴: `rows` is `&Clip::text` (formulas) or `&Clip::vals`
+    /// (values); `formats` writes only the styles.
+    pub fn paste_part(&mut self, values: bool, formulas: bool, formats: bool, cx: &mut Context<Self>) {
+        let Some((clip, _)) = &self.clip else { return };
+        let clip = clip.clone();
+        let rows = if values { Some(&clip.vals) } else if formulas { Some(&clip.text) } else { None };
+        match self.wb.paste_part(&clip, rows, formats) {
+            Ok(()) => {
+                self.wb.model.evaluate();
+                self.changed(cx)
+            }
+            Err(e) => self.note = Some(e.into()),
+        }
+    }
+
+    /// 条件格式: add a rule over the selection and re-evaluate.
+    pub fn cf_add(&mut self, rule: calc::cf_types::CfRuleInput, cx: &mut Context<Self>) {
+        match self.wb.cf_add(rule) {
+            Ok(()) => {
+                self.wb.model.evaluate();
+                self.changed(cx)
+            }
+            Err(e) => self.note = Some(e.into()),
+        }
+    }
+
+    /// 清除规则: every rule touching the selection; returns how many.
+    pub fn cf_clear(&mut self, cx: &mut Context<Self>) {
+        let n = self.wb.cf_clear();
+        if n > 0 {
+            self.note = Some(format!("{} {n} {}", crate::settings::tr("已清除", "Cleared"), crate::settings::tr("条规则", "rules")).into());
+            self.changed(cx)
+        } else {
+            self.note = Some(crate::settings::tr("没有条件格式规则", "No conditional formatting").into());
+            cx.notify();
+        }
+    }
+
+    /// Open the cellIs dialog with `op` (0..5) and `preset` (0..3).
+    pub fn open_cf(&mut self, op: usize, preset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let f1 = cx.new(|cx| TextField::new(crate::settings::tr("值", "Value"), cx));
+        let f2 = cx.new(|cx| TextField::new(crate::settings::tr("到", "and"), cx));
+        let sub = cx.subscribe_in(&f1, window, |v, _, ev: &TextFieldEvent, window, cx| match ev {
+            TextFieldEvent::Submit => v.apply_cf(window, cx),
+            TextFieldEvent::Cancel => v.close_dlg(window, cx),
+            _ => {}
+        });
+        let sub2 = cx.subscribe_in(&f2, window, |v, _, ev: &TextFieldEvent, window, cx| match ev {
+            TextFieldEvent::Submit => v.apply_cf(window, cx),
+            TextFieldEvent::Cancel => v.close_dlg(window, cx),
+            _ => {}
+        });
+        self._subs.extend([sub, sub2]);
+        self.dlg = Some(Dlg::CellIs(op, f1.clone(), f2, preset));
+        window.focus(&f1.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// Open the 自定义筛选 dialog for `col`.
+    pub fn open_custom_filter(&mut self, col: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let f = cx.new(|cx| TextField::new(crate::settings::tr("值", "Value"), cx));
+        let sub = cx.subscribe_in(&f, window, |v, _, ev: &TextFieldEvent, window, cx| match ev {
+            TextFieldEvent::Submit => v.apply_custom_filter(window, cx),
+            TextFieldEvent::Cancel => v.close_dlg(window, cx),
+            _ => {}
+        });
+        self._subs.push(sub);
+        self.dlg = Some(Dlg::Filter(col, 0, f.clone()));
+        window.focus(&f.focus_handle(cx));
+        cx.notify();
+    }
+
+    fn close_dlg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dlg = None;
+        window.focus(&self.field.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// Commit the cellIs dialog into a CF rule on the selection.
+    fn apply_cf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dlg::CellIs(op, f1, f2, preset)) = &self.dlg else { return };
+        let (op, v1, v2, preset) = (*op, f1.read(cx).text.clone(), f2.read(cx).text.clone(), *preset);
+        use calc::cf_types::ValueOperator as O;
+        let (operator, formula2) = match op {
+            0 => (O::GreaterThan, None),
+            1 => (O::LessThan, None),
+            2 => (O::Equal, None),
+            3 => (O::Between, Some(v2)),
+            4 => (O::GreaterThanOrEqual, None),
+            _ => (O::LessThanOrEqual, None),
+        };
+        let p = CF_PRESETS[preset];
+        let format = pureoffice_sheet::fill_style(p.2.map(|c| format!("#{c:06X}")).as_deref(), p.3.map(|f| format!("#{f:06X}")).as_deref());
+        if let Err(e) = self.wb.cf_add(calc::cf_types::CfRuleInput::CellIs { operator, formula: v1, formula2, format, stop_if_true: false }) {
+            self.note = Some(e.into());
+        }
+        self.wb.model.evaluate();
+        self.close_dlg(window, cx);
+        self.changed(cx);
+    }
+
+    /// Commit the 自定义筛选 dialog.
+    fn apply_custom_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dlg::Filter(col, op, f)) = &self.dlg else { return };
+        let (col, op, val) = (*col, *op, f.read(cx).text.clone());
+        use pureoffice_sheet::Cmp;
+        let c = [Cmp::Gt, Cmp::Lt, Cmp::Eq, Cmp::Ge, Cmp::Le, Cmp::Ne][op];
+        if let Err(e) = self.wb.filter_custom(col, Some((c, val))) {
+            self.note = Some(e.into());
+        }
+        self.close_dlg(window, cx);
+        self.changed(cx);
+    }
+
     pub fn hide(&mut self, rows: bool, hidden: bool, cx: &mut Context<Self>) {
         let (r1, c1, r2, c2) = self.wb.selection();
         let sheet = self.sheet();
@@ -572,35 +759,10 @@ impl SheetView {
         let sheet = self.sheet();
         let (r1, c1, r2, c2) = self.wb.selection();
         let (ur, uc) = self.wb.used(sheet);
-        let (r2, c2) = (r2.min(ur), c2.min(uc));
-        if r2 <= r1 {
-            return;
-        }
         let key = self.cursor().1.clamp(c1, c2);
-        let m = &self.wb.model;
-        let mut rows: Vec<(calc::cell::CellValue, Vec<std::string::String>)> = (r1..=r2)
-            .map(|r| (m.get_model().get_cell_value_by_index(sheet, r, key).unwrap_or(calc::cell::CellValue::None), (c1..=c2).map(|c| m.get_cell_content(sheet, r, c).unwrap_or_default()).collect()))
-            .collect();
-        use calc::cell::CellValue::*;
-        let rank = |v: &calc::cell::CellValue| match v { Number(_) => 0, String(_) => 1, Boolean(_) => 2, None => 3 };
-        rows.sort_by(|a, b| {
-            let o = match (&a.0, &b.0) {
-                (Number(x), Number(y)) => x.total_cmp(y),
-                (String(x), String(y)) => x.cmp(y),
-                (x, y) => rank(x).cmp(&rank(y)),
-            };
-            // Blanks stay last either way.
-            if matches!(a.0, None) || matches!(b.0, None) { o } else if desc { o.reverse() } else { o }
-        });
-        self.wb.model.pause_evaluation();
-        for (i, (_, cells)) in rows.iter().enumerate() {
-            for (j, v) in cells.iter().enumerate() {
-                let _ = self.wb.model.set_user_input(sheet, r1 + i as i32, c1 + j as i32, v);
-            }
+        if self.wb.sort_rows(sheet, r1, r2.min(ur), c1, c2.min(uc), key, desc, false).is_ok() {
+            self.changed(cx);
         }
-        self.wb.model.resume_evaluation();
-        self.wb.model.evaluate();
-        self.changed(cx);
     }
 
     pub fn freeze(&mut self, rows: i32, cols: i32, cx: &mut Context<Self>) {
@@ -634,6 +796,145 @@ impl SheetView {
         if self.wb.sheet_names().len() > 1 && self.wb.model.delete_sheet(self.sheet()).is_ok() {
             self.changed(cx);
         }
+    }
+
+    /// The dropdown under a filter arrow at grid position (x, y).
+    fn filter_menu_el(&mut self, col: i32, x: f32, y: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let accent = fluent::accent(Family::Sheet);
+        let vp = window.viewport_size();
+        let (vals, cur) = self.filter_options(col);
+        let active = self.wb.auto_filter(self.sheet()).is_some_and(|f| f.filters_column(col));
+        let group: SharedString = "fl".into();
+        let close = |v: &mut Self, cx: &mut Context<Self>| {
+            v.filter_menu = None;
+            cx.notify();
+        };
+        let backdrop = deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(
+            div().id("fl-backdrop").occlude().w(vp.width).h(vp.height).on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| close(v, cx))),
+        ))
+        .with_priority(1);
+        let menu_row = |id: &'static str, label: &'static str| -> Stateful<Div> { crate::ui::menu_row(id, group.clone()).child(div().text_size(px(13.)).whitespace_nowrap().text_color(fluent::text()).child(label)) };
+        let mut rows: Vec<AnyElement> = vec![
+            menu_row("fl-asc", crate::settings::tr("升序", "Sort A to Z")).on_click(cx.listener(move |v, _, _, cx| { v.filter_menu = None; v.filter_sort(col, false, cx); })).into_any_element(),
+            menu_row("fl-desc", crate::settings::tr("降序", "Sort Z to A")).on_click(cx.listener(move |v, _, _, cx| { v.filter_menu = None; v.filter_sort(col, true, cx); })).into_any_element(),
+            menu_row("fl-custom", crate::settings::tr("自定义筛选…", "Custom Filter…")).on_click(cx.listener(move |v, _, w, cx| { v.filter_menu = None; v.open_custom_filter(col, w, cx); })).into_any_element(),
+        ];
+        if active {
+            rows.push(menu_row("fl-clear", crate::settings::tr("清除筛选", "Clear Filter")).on_click(cx.listener(move |v, _, _, cx| { v.filter_menu = None; v.filter_values(col, None, cx); })).into_any_element());
+        }
+        rows.push(div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(fluent::divider()).into_any_element());
+        // Checklist rows: a box + the value, whole row toggles it.
+        let check = |on: bool| -> Div {
+            div().size(px(14.)).flex_none().rounded(px(3.)).border_1().border_color(if on { accent } else { fluent::stroke() }).when(on, |d| d.bg(accent)).flex().items_center().justify_center().text_size(px(10.)).text_color(gpui::white()).child(if on { "✓" } else { "" })
+        };
+        let all = vals.iter().all(|v| cur.as_ref().map(|k| k.contains(v)).unwrap_or(true));
+        let none_vals: std::collections::HashSet<String> = Default::default();
+        rows.push(
+            crate::ui::menu_row("fl-all", group.clone())
+                .child(check(all))
+                .child(div().text_size(px(13.)).whitespace_nowrap().text_color(fluent::text()).child(crate::settings::tr("（全选）", "(Select All)")))
+                .on_click(cx.listener(move |v, _, _, cx| v.filter_values(col, if all { Some(none_vals.clone()) } else { None }, cx)))
+                .into_any_element(),
+        );
+        let mut list = vec![];
+        for (i, val) in vals.iter().enumerate() {
+            let val = val.clone();
+            let label = if val.is_empty() { crate::settings::tr("（空白）", "(Blanks)").to_string() } else { val.clone() };
+            let on = cur.as_ref().map(|k| k.contains(&val)).unwrap_or(true);
+            list.push(
+                crate::ui::menu_row(("fl-v", i as u32), group.clone())
+                    .child(check(on))
+                    .child(div().text_size(px(13.)).whitespace_nowrap().overflow_hidden().text_color(fluent::text()).child(label))
+                    .on_click(cx.listener(move |v, _, _, cx| v.toggle_filter_value(col, val.clone(), cx)))
+                    .into_any_element(),
+            );
+        }
+        let panel = deferred(anchored().snap_to_window_with_margin(px(8.)).child(
+            crate::ui::popover()
+                .id("fl-panel")
+                .occlude()
+                .mt(px(2.))
+                .py(px(4.))
+                .w(px(230.))
+                .children(rows)
+                .child(div().id("fl-list").max_h(px(200.)).overflow_y_scroll().children(list)),
+        ))
+        .with_priority(2);
+        div().absolute().left(px(x)).top(px(y)).size(px(0.)).child(backdrop).child(panel).into_any_element()
+    }
+
+    /// The modal dialog for 突出显示规则 / 自定义筛选, over a scrim.
+    fn dialog_el(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let accent = fluent::accent(Family::Sheet);
+        let (title, body, ok) = match &self.dlg {
+            Some(Dlg::CellIs(op, f1, f2, preset)) => {
+                let op = *op;
+                let preset = *preset;
+                let ops: Vec<AnyElement> = CF_OPS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (zh, en))| {
+                        let label = crate::settings::tr(zh, en);
+                        div().id(("cf-op", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).border_1().border_color(if i == op { accent } else { fluent::stroke() }).text_size(px(12.)).text_color(if i == op { accent } else { fluent::text() }).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::CellIs(o, ..)) = &mut v.dlg { *o = i } cx.notify(); })).child(label).into_any_element()
+                    })
+                    .collect();
+                let presets: Vec<AnyElement> = CF_PRESETS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let sel = i == preset;
+                        div().id(("cf-preset", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).text_size(px(12.)).cursor_pointer().when_some(p.2, |d, c| d.bg(rgb(c))).text_color(p.3.map(|f| rgb(f).into()).unwrap_or_else(fluent::text)).border_1().border_color(if sel { accent } else { transparent_black() }).when(sel, |d| d.border_2()).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::CellIs(_, _, _, pr)) = &mut v.dlg { *pr = i } cx.notify(); })).child(crate::settings::tr(p.0, p.1)).into_any_element()
+                    })
+                    .collect();
+                let bx = |f: &Entity<TextField>| div().w(px(150.)).h(px(26.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()).into_any_element();
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(div().flex().flex_wrap().gap(px(6.)).children(ops))
+                    .child(div().flex().gap(px(8.)).child(bx(f1)).when(op == 3, |d| d.child(bx(f2))))
+                    .child(div().flex().flex_wrap().gap(px(6.)).children(presets));
+                (crate::settings::tr("突出显示单元格规则", "Highlight Cells Rules"), body.into_any_element(), "cf-ok")
+            }
+            Some(Dlg::Filter(col, op, f)) => {
+                let col = *col;
+                let op = *op;
+                let ops: Vec<AnyElement> = F_OPS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (zh, en))| {
+                        let label = crate::settings::tr(zh, en);
+                        div().id(("f-op", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).border_1().border_color(if i == op { accent } else { fluent::stroke() }).text_size(px(12.)).text_color(if i == op { accent } else { fluent::text() }).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::Filter(_, o, _)) = &mut v.dlg { *o = i } cx.notify(); })).child(label).into_any_element()
+                    })
+                    .collect();
+                let _ = col;
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(div().flex().flex_wrap().gap(px(6.)).children(ops))
+                    .child(div().w(px(200.)).h(px(26.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()));
+                (crate::settings::tr("自定义筛选", "Custom Filter"), body.into_any_element(), "f-ok")
+            }
+            None => return div().into_any_element(),
+        };
+        let card = crate::ui::dialog("sheet-dlg")
+            .w(px(360.))
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(body)
+            .child(div().flex().justify_end().gap(px(8.)).children([
+                crate::ui::secondary_button("dlg-cancel", "取消 / Cancel").on_click(cx.listener(|v, _, w, cx| v.close_dlg(w, cx))).into_any_element(),
+                crate::ui::primary_button(ok, "确定 / OK").on_click(cx.listener(|v, _, w, cx| match &v.dlg {
+                    Some(Dlg::CellIs(..)) => v.apply_cf(w, cx),
+                    Some(Dlg::Filter(..)) => v.apply_custom_filter(w, cx),
+                    None => {}
+                })).into_any_element(),
+            ]));
+        deferred(div().absolute().inset_0().flex().items_center().justify_center().bg(crate::ui::scrim()).child(card)).into_any_element()
     }
 
     fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -862,11 +1163,28 @@ impl Render for SheetView {
         for &(r, ry, rh) in &rows {
             for &(c, cx_, cw) in &cols {
                 let text = self.wb.model.get_formatted_cell_value(sheet, r, c).unwrap_or_default();
-                let style = self.wb.model.get_cell_style(sheet, r, c).ok();
-                let fill = style.as_ref().and_then(|s| (s.fill.color != calc::types::Color::None).then(|| self.wb.model.resolve_color(&s.fill.color))).and_then(|s| parse_color(&s));
-                let bordered = style.as_ref().is_some_and(|s| s.border.top.is_some() || s.border.bottom.is_some() || s.border.left.is_some() || s.border.right.is_some());
-                if text.is_empty() && fill.is_none() && !grid_lines && !bordered {
+                // Extended style: conditional formatting (dxf, color scale)
+                // overlays the base style; data bars paint under the text.
+                let ext = self.wb.model.get_extended_cell_style(sheet, r, c).ok();
+                let style = ext.as_ref().map(|e| &e.style);
+                let fill = style.and_then(|s| (s.fill.color != calc::types::Color::None).then(|| self.wb.model.resolve_color(&s.fill.color))).and_then(|s| parse_color(&s));
+                let bordered = style.is_some_and(|s| s.border.top.is_some() || s.border.bottom.is_some() || s.border.left.is_some() || s.border.right.is_some());
+                let bar = ext.as_ref().and_then(|e| e.data_bar.as_ref()).and_then(|b| {
+                    let col = parse_color(&self.wb.model.resolve_color(&b.positive_color))?;
+                    // `value` is the fill proportion of the span; `axis_position`
+                    // is where zero falls (0 = all-positive range).
+                    let (x, w) = if b.axis_position > 0.0 && b.value < b.axis_position {
+                        ((cw - 2.) * b.axis_position as f32, (cw - 2.) * (b.axis_position - b.value) as f32)
+                    } else {
+                        ((cw - 2.) * b.axis_position as f32, (cw - 2.) * (b.value - b.axis_position) as f32)
+                    };
+                    Some((cx_ + 1. + x, w.max(1.), col))
+                });
+                if text.is_empty() && fill.is_none() && !grid_lines && !bordered && bar.is_none() {
                     continue;
+                }
+                if let Some((bx, bw, bcol)) = bar {
+                    cells.push(div().absolute().left(px(bx)).top(px(ry + 3.)).w(px(bw)).h(px(rh - 6.)).bg(bcol).into_any_element());
                 }
                 let ty = if text.is_empty() { None } else { self.wb.model.get_cell_type(sheet, r, c).ok() };
                 let mut el = div().absolute().left(px(cx_)).top(px(ry)).w(px(cw)).h(px(rh)).px(px(3. * z)).flex().items_end().pb(px(3. * z)).overflow_hidden().text_size(px(font)).line_height(px(font + 4.)).text_color(fluent::text());
@@ -948,7 +1266,56 @@ impl Render for SheetView {
             let inside: Vec<_> = v.iter().filter(|e| e.0 >= lo && e.0 <= hi).collect();
             Some((inside.first()?.1, inside.last().map(|e| e.1 + e.2)?))
         };
-        let sel = span(r1, r2, &rows).zip(span(c1, c2, &cols)).map(|((y0, y1), (x0, x1))| div().absolute().left(px(x0 - 1.)).top(px(y0 - 1.)).w(px(x1 - x0 + 1.)).h(px(y1 - y0 + 1.)).border_2().border_color(accent).when((r1, c1) != (r2, c2), |d| d.bg(fluent::accent_soft(Family::Sheet))));
+        let sel_rect = span(r1, r2, &rows).zip(span(c1, c2, &cols));
+        let sel = sel_rect.map(|((y0, y1), (x0, x1))| div().absolute().left(px(x0 - 1.)).top(px(y0 - 1.)).w(px(x1 - x0 + 1.)).h(px(y1 - y0 + 1.)).border_2().border_color(accent).when((r1, c1) != (r2, c2), |d| d.bg(fluent::accent_soft(Family::Sheet))));
+        // The 填充柄: a small square on the selection's bottom-right corner,
+        // plus the outline of where an in-progress drag would fill to.
+        let handle = sel_rect.map(|((_, y1), (_, x1))| div().absolute().left(px(x1 - 4.)).top(px(y1 - 4.)).size(px(6.)).bg(accent).border_1().border_color(gpui::white()));
+        let fill_prev = self.filling.and_then(|(fr, fc)| {
+            let (fy0, fy1) = span(fr.min(r1), fr.max(r2), &rows)?;
+            let (fx0, fx1) = span(fc.min(c1), fc.max(c2), &cols)?;
+            Some(div().absolute().left(px(fx0)).top(px(fy0)).w(px(fx1 - fx0)).h(px(fy1 - fy0)).border_1().border_color(accent).into_any_element())
+        });
+        // 自动筛选: one arrow per header cell of the filter's range, and the
+        // dropdown of the open one (sort / checklist / 自定义筛选).
+        let mut arrows: Vec<AnyElement> = vec![];
+        let mut filter_panel: Option<AnyElement> = None;
+        if let Some(f) = self.wb.auto_filter(sheet).cloned() {
+            for c in f.range.1..=f.range.3 {
+                let Some((_, y1)) = span(f.range.0, f.range.0, &rows) else { continue };
+                let Some((x0, x1)) = span(c, c, &cols) else { continue };
+                let on = f.filters_column(c);
+                let open = self.filter_menu == Some(c);
+                arrows.push(
+                    div()
+                        .id(("f-arrow", c as usize))
+                        .absolute()
+                        .left(px(x1 - 16.))
+                        .top(px(y1 - 17.))
+                        .size(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(3.))
+                        .occlude()
+                        .cursor_pointer()
+                        .bg(fluent::surface())
+                        .border_1()
+                        .border_color(if on { accent } else { fluent::divider() })
+                        .when(open, |d| d.bg(fluent::accent_soft(Family::Sheet)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.filter_menu = if open { None } else { Some(c) };
+                            cx.notify();
+                        }))
+                        .child(fluent::icon("chevron_down", 9., if on { accent } else { fluent::text_secondary() }))
+                        .into_any_element(),
+                );
+                if open {
+                    filter_panel = Some(self.filter_menu_el(c, x0, y1, window, cx));
+                }
+            }
+        }
         // The cell editor over the active cell.
         let editing = self.mode != Mode::Ready;
         let editor = span(cr, cr, &rows).zip(span(cc, cc, &cols)).filter(|_| editing).map(|((y0, y1), (x0, x1))| {
@@ -968,6 +1335,7 @@ impl Render for SheetView {
         let origin = Rc2::default();
         let o1 = origin.clone();
         let o2 = origin.clone();
+        let handle_xy = sel_rect.map(|((_, y1), (_, x1))| (x1, y1));
         let (h1, h2) = (hit.clone(), hit);
         let grid = div()
             .id("sheet-grid")
@@ -978,8 +1346,23 @@ impl Render for SheetView {
             .child(canvas(move |b, _, _| o1.set(b.origin), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             .children(cells)
             .children(sel)
+            .children(handle)
+            .children(fill_prev)
+            .children(arrows)
             .children(editor)
+            .children(filter_panel)
             .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
+                // The fill handle sits over the corner cell; grab it first.
+                if let Some((hx, hy)) = handle_xy {
+                    let p = ev.position - o2.get();
+                    if (f32::from(p.x) - hx).abs() <= 6. && (f32::from(p.y) - hy).abs() <= 6. {
+                        v.filling = h1(ev.position, o2.get());
+                        v.dragging = false;
+                        window.focus(&v.field.focus_handle(cx));
+                        cx.notify();
+                        return;
+                    }
+                }
                 let Some(cell) = h1(ev.position, o2.get()) else { return };
                 if v.mode != Mode::Ready {
                     v.commit(cx);
@@ -1000,6 +1383,16 @@ impl Render for SheetView {
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(move |v, ev: &MouseMoveEvent, _, cx| {
+                if v.filling.is_some() {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    if let Some(cell) = h2(ev.position, origin.get()) {
+                        v.filling = Some(cell);
+                        cx.notify();
+                    }
+                    return;
+                }
                 if !v.dragging || ev.pressed_button != Some(MouseButton::Left) {
                     v.dragging = false;
                     return;
@@ -1010,7 +1403,22 @@ impl Render for SheetView {
                     cx.notify();
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, cx| {
+                v.dragging = false;
+                if let Some((r, c)) = v.filling.take() {
+                    match v.wb.fill_to(r, c) {
+                        Ok(Some((a, b, x, y))) => {
+                            v.wb.select((a, b), (x, y));
+                            v.changed(cx);
+                        }
+                        Ok(None) => cx.notify(),
+                        Err(e) => {
+                            v.note = Some(e.into());
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
             .on_scroll_wheel(cx.listener(|v, ev: &ScrollWheelEvent, _, cx| {
                 let d = ev.delta.pixel_delta(px(20.));
                 v.wheel.0 -= f32::from(d.y);
@@ -1200,6 +1608,7 @@ impl Render for SheetView {
             .child(div().flex().flex_1().min_h_0().child(row_heads).child(grid))
             .child(tabs)
             .children(hidden_field)
+            .when(self.dlg.is_some(), |d| d.child(self.dialog_el(window, cx)))
     }
 }
 

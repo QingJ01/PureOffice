@@ -3,15 +3,18 @@
 //! (the original OPC package for xlsx, the text encoding and delimiter for
 //! csv). Engines and views only talk to [`Workbook`].
 
+pub mod autofilter;
 pub mod csv;
 mod legacy;
 mod preserve;
 pub mod xls;
 mod xls_formula;
 
+pub use autofilter::{AutoFilter, Cmp, FilterCol};
 pub use ironcalc::base::UserModel;
 pub use ironcalc::base as calc;
 use pureoffice_opc::{FileKind, Package};
+use std::collections::HashMap;
 
 /// IronCalc keeps `&'a str` ids for its language tables; ours live forever.
 pub const LANG: &str = "en";
@@ -52,12 +55,14 @@ pub struct Workbook {
     pub model: UserModel<'static>,
     pub kind: FileKind,
     pub source: Source,
+    /// Worksheet `<autoFilter>`s keyed by sheet name (IronCalc keeps none).
+    pub filters: HashMap<String, AutoFilter>,
 }
 
 impl Workbook {
     pub fn new(name: &str) -> Workbook {
         let model = UserModel::new_empty(Box::leak(name.to_string().into_boxed_str()), LOCALE, TZ, LANG).expect("empty workbook");
-        Workbook { model, kind: FileKind::Xlsx, source: Source::New }
+        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new() }
     }
 
     /// Open `bytes` as `kind` (from [`pureoffice_opc::sniff`]).
@@ -70,7 +75,18 @@ impl Workbook {
                 let model = calc::Model::from_workbook(wb, LANG).map_err(Error::Corrupt)?;
                 let mut model = UserModel::from_model(model);
                 model.evaluate();
-                Ok(Workbook { model, kind, source: Source::Ooxml(pkg) })
+                // Sheet-level <autoFilter>s: IronCalc keeps none, and the
+                // preservation splice only copies the original verbatim, so
+                // the editable copy lives on the Workbook.
+                let mut filters = HashMap::new();
+                if let Some(main) = pkg.main_part() {
+                    for (name, part) in preserve::sheet_parts(&pkg, &main) {
+                        if let Some(xml) = pkg.text(&part) && let Some(f) = autofilter::parse(&xml) {
+                            filters.insert(name, f);
+                        }
+                    }
+                }
+                Ok(Workbook { model, kind, source: Source::Ooxml(pkg), filters })
             }
             Csv | Tsv => {
                 let (rows, fmt) = csv::read(bytes, kind == Tsv);
@@ -100,10 +116,12 @@ impl Workbook {
         match kind {
             Xlsx | Xlsm | Xltx => {
                 let fresh = ironcalc::export::save_xlsx_to_writer(self.model.get_model(), std::io::Cursor::new(vec![])).map_err(|e| Error::Corrupt(e.to_string()))?.into_inner();
-                match &self.source {
-                    Source::Ooxml(orig) => Ok(preserve::merge(orig, &fresh, kind).write()),
-                    _ => Ok(preserve::retype(&fresh, kind).write()),
-                }
+                let mut pkg = match &self.source {
+                    Source::Ooxml(orig) => preserve::merge(orig, &fresh, kind),
+                    _ => preserve::retype(&fresh, kind),
+                };
+                autofilter::apply(&mut pkg, self);
+                Ok(pkg.write())
             }
             Xls => Ok(xls::export(self)),
             Csv | Tsv => {
@@ -153,15 +171,28 @@ impl Workbook {
     pub fn sheet_names(&self) -> Vec<String> {
         self.model.get_worksheets_properties().into_iter().map(|p| p.name).collect()
     }
+
+    /// The name of `sheet` (filters are keyed by it so renames keep them).
+    pub fn sheet_name(&self, sheet: u32) -> Option<String> {
+        self.sheet_names().get(sheet as usize).cloned()
+    }
 }
 
 /// A copied range: the tab-separated text that goes on the system
-/// clipboard, and IronCalc's own payload (formulas shift, styles travel)
-/// used when the same text is pasted back.
+/// clipboard, IronCalc's own payload (formulas shift, styles travel) used
+/// when the same text is pasted back, and the copies selective paste needs
+/// (`text` = raw input, `vals` = displayed, `styles` = cell styles).
 #[derive(Clone)]
 pub struct Clip {
     pub csv: String,
     json: serde_json::Value,
+    range: (i32, i32, i32, i32),
+    /// Raw input per cell (`=…` formulas) for 选择性粘贴 ▸ 公式.
+    pub text: Vec<Vec<String>>,
+    /// Displayed values for 选择性粘贴 ▸ 数值.
+    pub vals: Vec<Vec<String>>,
+    /// Cell styles for 选择性粘贴 ▸ 格式.
+    pub styles: Vec<Vec<calc::types::Style>>,
 }
 
 /// Count, numeric count, sum and average of a selection (status bar).
@@ -193,7 +224,15 @@ impl Workbook {
     pub fn copy(&self) -> Option<Clip> {
         let c = self.model.copy_to_clipboard().ok()?;
         let json = serde_json::to_value(&c).ok()?;
-        Some(Clip { csv: json.get("csv")?.as_str()?.to_string(), json })
+        let sheet = self.model.get_selected_sheet();
+        let range = self.selection();
+        let (r1, c1, r2, c2) = range;
+        let m = &self.model;
+        let cells = |f: &dyn Fn(i32, i32) -> String| (r1..=r2).map(|r| (c1..=c2).map(|c| f(r, c)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let text = cells(&|r, c| m.get_cell_content(sheet, r, c).unwrap_or_default());
+        let vals = cells(&|r, c| m.get_formatted_cell_value(sheet, r, c).unwrap_or_default());
+        let styles = (r1..=r2).map(|r| (c1..=c2).map(|c| m.get_cell_style(sheet, r, c).unwrap_or_default()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        Some(Clip { csv: json.get("csv")?.as_str()?.to_string(), json, range, text, vals, styles })
     }
 
     /// Paste at the selection: our own clip when `text` is what it put on
@@ -210,6 +249,29 @@ impl Workbook {
         let (r1, c1, r2, c2) = self.selection();
         let area = calc::expressions::types::Area { sheet: self.model.get_selected_sheet(), row: r1, column: c1, width: c2 - c1 + 1, height: r2 - r1 + 1 };
         self.model.paste_csv_string(&area, text)
+    }
+
+    /// Selective paste of our own clip at the selection anchor. `rows` are
+    /// the clip's `text` (raw input: formulas re-parse as `=…`) or `vals`
+    /// (displayed); `styles` alone writes only the copied styles.
+    pub fn paste_part(&mut self, clip: &Clip, rows: Option<&Vec<Vec<String>>>, styles: bool) -> Result<(), String> {
+        let sheet = self.model.get_selected_sheet();
+        let (ar, ac, _, _) = self.selection();
+        if let Some(rows) = rows {
+            let fmt = csv::TextFormat::default_for(true);
+            let tsv = String::from_utf8_lossy(&csv::write(rows, &fmt)).into_owned();
+            let (h, w) = (clip.range.2 - clip.range.0 + 1, clip.range.3 - clip.range.1 + 1);
+            let area = calc::expressions::types::Area { sheet, row: ar, column: ac, width: w, height: h };
+            self.model.paste_csv_string(&area, &tsv)?;
+        }
+        if styles {
+            // on_paste_styles re-selects the pasted area; restore after.
+            let (r1, c1, r2, c2) = self.selection();
+            let (_, fr, fc) = self.model.get_selected_cell();
+            self.model.on_paste_styles(&clip.styles)?;
+            self.select((fr, fc), (if fr == r1 { r2 } else { r1 }, if fc == c1 { c2 } else { c1 }));
+        }
+        Ok(())
     }
 
     pub fn stats(&self) -> Stats {
@@ -362,6 +424,80 @@ impl Workbook {
         }
         Ok(())
     }
+
+    /// Fill-handle drag: extend the current selection to `(row, col)`,
+    /// series-filling numbers/dates or copying plain values (IronCalc's
+    /// auto_fill). Returns the filled bounds (r1, c1, r2, c2); `Ok(None)`
+    /// when the drag stays inside the selection.
+    pub fn fill_to(&mut self, row: i32, col: i32) -> Result<Option<(i32, i32, i32, i32)>, String> {
+        let sheet = self.model.get_selected_sheet();
+        let (r1, c1, r2, c2) = self.selection();
+        let area = calc::expressions::types::Area { sheet, row: r1, column: c1, width: c2 - c1 + 1, height: r2 - r1 + 1 };
+        let dr = if row > r2 { row - r2 } else if row < r1 { r1 - row } else { 0 };
+        let dc = if col > c2 { col - c2 } else if col < c1 { c1 - col } else { 0 };
+        if dr == 0 && dc == 0 {
+            return Ok(None);
+        }
+        // Excel fills along the dominant axis of the drag; ties go vertical.
+        if dr >= dc {
+            self.model.auto_fill_rows(&area, row)?;
+            let (na, nb) = if row > r2 { (r1, row) } else { (row, r2) };
+            Ok(Some((na, c1, nb, c2)))
+        } else {
+            self.model.auto_fill_columns(&area, col)?;
+            let (na, nb) = if col > c2 { (c1, col) } else { (col, c2) };
+            Ok(Some((r1, na, r2, nb)))
+        }
+    }
+
+    /// The sheet's conditional-formatting rules (priority order).
+    pub fn cf_list(&self, sheet: u32) -> Vec<calc::cf_types::ConditionalFormattingView> {
+        self.model.get_conditional_formatting_list(sheet).unwrap_or_default()
+    }
+
+    /// Add a CF rule over the current selection; the range is sqref text.
+    pub fn cf_add(&mut self, rule: calc::cf_types::CfRuleInput) -> Result<(), String> {
+        let (r1, c1, r2, c2) = self.selection();
+        let sheet = self.model.get_selected_sheet();
+        let range = if (r1, c1) == (r2, c2) {
+            format!("{}{}", column_name(c1), r1)
+        } else {
+            format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2)
+        };
+        self.model.add_conditional_formatting(sheet, &range, rule)
+    }
+
+    /// Delete every CF rule of `sheet` whose range touches the selection.
+    pub fn cf_clear(&mut self) -> usize {
+        let sheet = self.model.get_selected_sheet();
+        let (r1, c1, r2, c2) = self.selection();
+        let mut done = vec![];
+        for cf in self.cf_list(sheet) {
+            if cf.range.split_whitespace().any(|sq| {
+                autofilter::ref_range(sq).is_some_and(|(a, b, c, d)| a <= r2 && c >= r1 && b <= c2 && d >= c1)
+            }) {
+                done.push(cf.index as u32);
+            }
+        }
+        done.sort_unstable_by(|a, b| b.cmp(a));
+        for i in &done {
+            let _ = self.model.delete_conditional_formatting(sheet, *i);
+        }
+        if !done.is_empty() {
+            self.model.evaluate();
+        }
+        done.len()
+    }
+}
+
+/// A `Dxf` with just a solid background (and optional font color): the
+/// preset formats conditional-formatting rules paint.
+pub fn fill_style(rgb: Option<&str>, font_rgb: Option<&str>) -> calc::types::Dxf {
+    calc::types::Dxf {
+        font: font_rgb.map(|c| calc::types::DxfFont { color: calc::types::Color::Rgb(c.to_string()), ..Default::default() }),
+        fill: rgb.map(|c| calc::types::Fill { color: calc::types::Color::Rgb(c.to_string()) }),
+        ..Default::default()
+    }
 }
 
 /// `A`, `B`, … `Z`, `AA` for 1-based column numbers.
@@ -455,5 +591,94 @@ mod tests {
         let w = Workbook::new("m");
         let bytes = w.save(FileKind::Xlsm).unwrap();
         assert_eq!(pureoffice_opc::sniff(&bytes, "xlsm"), FileKind::Xlsm);
+    }
+
+    #[test]
+    fn fill_handle_series_copy_and_up() {
+        let mut w = Workbook::new("h");
+        w.model.set_user_input(0, 1, 1, "1").unwrap();
+        w.model.set_user_input(0, 2, 1, "2").unwrap();
+        // Drag down over a 2-cell series: 3, 4.
+        w.select((1, 1), (2, 1));
+        assert_eq!(w.fill_to(4, 1).unwrap(), Some((1, 1, 4, 1)));
+        w.model.evaluate();
+        assert_eq!(w.model.get_formatted_cell_value(0, 4, 1).unwrap(), "4");
+        // One cell drags sideways as a copy of its content.
+        w.select((1, 2), (1, 2));
+        w.model.set_user_input(0, 1, 2, "x").unwrap();
+        assert_eq!(w.fill_to(1, 4).unwrap(), Some((1, 2, 1, 4)));
+        assert_eq!(w.model.get_cell_content(0, 1, 4).unwrap(), "x");
+        // Up-drag from a series extends it backwards.
+        w.select((3, 1), (4, 1));
+        assert_eq!(w.fill_to(1, 1).unwrap(), Some((1, 1, 4, 1)));
+        // A drag that never leaves the selection fills nothing.
+        w.select((2, 2), (3, 3));
+        assert_eq!(w.fill_to(2, 3).unwrap(), None);
+    }
+
+    #[test]
+    fn paste_parts() {
+        let mut w = Workbook::new("p");
+        w.model.set_user_input(0, 1, 1, "5").unwrap();
+        w.model.set_user_input(0, 1, 2, "=A1*2").unwrap();
+        w.model.evaluate();
+        w.select((1, 1), (1, 2));
+        let clip = w.copy().unwrap();
+        // Values only: the formatted "10", not the formula.
+        w.select((3, 1), (3, 1));
+        w.paste_part(&clip, Some(&clip.vals), false).unwrap();
+        assert_eq!(w.model.get_formatted_cell_value(0, 3, 2).unwrap(), "10");
+        assert_eq!(w.model.get_cell_content(0, 3, 2).unwrap(), "10");
+        // Formulas only: the =… text re-parses (same refs, not shifted).
+        w.select((5, 1), (5, 1));
+        w.paste_part(&clip, Some(&clip.text), false).unwrap();
+        assert_eq!(w.model.get_cell_content(0, 5, 2).unwrap(), "=A1*2");
+        // Styles only: B1's font lands on C7 without touching its value.
+        w.model.set_user_input(0, 7, 3, "keep").unwrap();
+        w.select((1, 1), (1, 2));
+        w.set_font_name("黑体").unwrap();
+        let clip2 = w.copy().unwrap();
+        w.select((7, 3), (7, 3));
+        w.paste_part(&clip2, None, true).unwrap();
+        assert_eq!(w.model.get_cell_content(0, 7, 3).unwrap(), "keep");
+        assert_eq!(w.model.get_cell_style(0, 7, 3).unwrap().font.name, "黑体");
+        // on_paste_styles reselects; ours restores the target cell.
+        assert_eq!(w.selection(), (7, 3, 7, 3));
+    }
+
+    #[test]
+    fn conditional_formats_apply_clear_and_survive_xlsx() {
+        use calc::cf_types::{CfRuleInput, Cfvo, ColorScaleThreshold, ValueOperator};
+        let mut w = Workbook::new("cf");
+        w.fill(0, &[vec!["1".into()], vec!["5".into()], vec!["9".into()]]).unwrap();
+        // cellIs >4 → the two big cells get the preset's light red fill.
+        w.select((1, 1), (3, 1));
+        w.cf_add(CfRuleInput::CellIs { operator: ValueOperator::GreaterThan, formula: "4".into(), formula2: None, format: fill_style(Some("#FFC7CE"), Some("#9C0006")), stop_if_true: false }).unwrap();
+        w.model.evaluate();
+        let hi = w.model.get_extended_cell_style(0, 2, 1).unwrap();
+        assert_eq!(w.model.resolve_color(&hi.style.fill.color), "#FFC7CE");
+        assert_eq!(w.model.resolve_color(&w.model.get_extended_cell_style(0, 1, 1).unwrap().style.fill.color), "");
+        // Color scale gives the top cell its max color.
+        w.cf_add(CfRuleInput::ColorScale { thresholds: vec![
+            ColorScaleThreshold { cfvo: Cfvo::Min, color: calc::types::Color::Rgb("#63BE7B".into()) },
+            ColorScaleThreshold { cfvo: Cfvo::Max, color: calc::types::Color::Rgb("#F8696B".into()) },
+        ] }).unwrap();
+        w.model.evaluate();
+        assert_eq!(w.cf_list(0).len(), 2);
+        assert!(w.model.get_extended_cell_style(0, 3, 1).unwrap().data_bar.is_none());
+        // The scale outranks the earlier rule's fill on cells both cover.
+        let top = w.model.get_extended_cell_style(0, 3, 1).unwrap();
+        assert_eq!(w.model.resolve_color(&top.style.fill.color), "#F8696B");
+        // The rules round-trip through xlsx and still apply after open.
+        let bytes = w.save(FileKind::Xlsx).unwrap();
+        let r = Workbook::open(&bytes, FileKind::Xlsx, "cf").unwrap();
+        assert_eq!(r.cf_list(0).len(), 2);
+        let hi = r.model.get_extended_cell_style(0, 3, 1).unwrap();
+        assert_eq!(r.model.resolve_color(&hi.style.fill.color), "#F8696B");
+        // cf_clear drops every rule touching the selection.
+        let mut r = r;
+        r.select((2, 1), (3, 1));
+        assert_eq!(r.cf_clear(), 2);
+        assert!(r.cf_list(0).is_empty());
     }
 }

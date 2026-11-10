@@ -14,7 +14,7 @@ use quick_xml::events::Event;
 use std::collections::{HashMap, HashSet};
 
 /// CT_Worksheet child order (ECMA-376 Part 1, 18.3.1.99).
-const SHEET_ORDER: &[&str] = &[
+pub(crate) const SHEET_ORDER: &[&str] = &[
     "sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData", "sheetCalcPr", "sheetProtection", "protectedRanges", "scenarios",
     "autoFilter", "sortState", "dataConsolidate", "customSheetViews", "mergeCells", "phoneticPr", "conditionalFormatting", "dataValidations",
     "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "customProperties", "cellWatches",
@@ -147,7 +147,7 @@ fn merge_rels(orig: &Package, src_part: &str, out: &mut Package, dst_part: &str,
 }
 
 /// (sheet name, part) in workbook order.
-fn sheet_parts(p: &Package, main: &str) -> Vec<(String, String)> {
+pub(crate) fn sheet_parts(p: &Package, main: &str) -> Vec<(String, String)> {
     let Some(xml) = p.text(main) else { return vec![] };
     let rels = p.rels(main);
     let mut r = Reader::from_str(&xml);
@@ -176,14 +176,14 @@ fn sheet_parts(p: &Package, main: &str) -> Vec<(String, String)> {
     out
 }
 
-struct Child {
+pub(crate) struct Child {
     name: String,
     start: usize,
     end: usize,
 }
 
 /// The root element's start tag span and its direct children's spans.
-fn outline(xml: &str) -> Option<((usize, usize), Vec<Child>, usize)> {
+pub(crate) fn outline(xml: &str) -> Option<((usize, usize), Vec<Child>, usize)> {
     let mut r = Reader::from_str(xml);
     let mut depth = 0usize;
     let mut root = None;
@@ -291,6 +291,35 @@ fn renumber(frag: &str, ids: &HashMap<String, String>) -> String {
         s = s.replace(&format!("\"\u{1}{i}\u{1}\""), &format!("\"{}\"", ids[old]));
     }
     s
+}
+
+/// Set the root's `name` child to `frag`: any existing `name` children are
+/// removed first, then `frag` is inserted after the last child that ranks
+/// no higher in `order` (`None` just removes).
+pub(crate) fn set_child(xml: &str, name: &str, order: &[&str], frag: Option<&str>) -> String {
+    let Some((_, kids, close)) = outline(xml) else { return xml.to_string() };
+    let rank = |n: &str| order.iter().position(|o| *o == n).unwrap_or(order.len());
+    let target = rank(name);
+    let at = kids.iter().rev().find(|k| rank(&k.name) <= target).map(|k| k.end).or_else(|| kids.first().map(|k| k.start)).unwrap_or(close);
+    let mut edits: Vec<(usize, usize, Option<&str>)> = kids.iter().filter(|k| k.name == name).map(|k| (k.start, k.end, None)).collect();
+    if let Some(f) = frag {
+        edits.push((at, at, Some(f)));
+    }
+    if edits.is_empty() {
+        return xml.to_string();
+    }
+    edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(xml.len() + frag.map_or(0, str::len));
+    let mut pos = 0;
+    for (s, e, rep) in edits {
+        out.push_str(&xml[pos..s]);
+        if let Some(f) = rep {
+            out.push_str(f);
+        }
+        pos = e;
+    }
+    out.push_str(&xml[pos..]);
+    out
 }
 
 #[cfg(test)]

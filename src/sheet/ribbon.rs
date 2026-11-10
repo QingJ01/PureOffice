@@ -27,7 +27,12 @@ pub fn ribbon() -> Ribbon<SheetView> {
         "Home",
         vec![
             group("剪贴板", "Clipboard", "clipboard_paste", vec![
-                Ctl::Big(C::new("sh-paste", "粘贴", "Paste", "clipboard_paste", |v, _, cx| v.paste(cx)).keys("⌘V")),
+                Ctl::Menu { cmd: C::new("sh-paste", "粘贴", "Paste", "clipboard_paste", |v, _, cx| v.paste(cx)).keys("⌘V"), items: fixed(vec![
+                    Item::new("粘贴", "Paste", Some("clipboard_paste"), |v: &mut SheetView, _, cx| v.paste(cx)),
+                    Item::new("仅公式", "Formulas only", Some("math_formula"), |v: &mut SheetView, _, cx| v.paste_part(false, true, false, cx)),
+                    Item::new("仅数值", "Values only", Some("text_number_format"), |v: &mut SheetView, _, cx| v.paste_part(true, false, false, cx)),
+                    Item::new("仅格式", "Formats only", Some("paint_brush"), |v: &mut SheetView, _, cx| v.paste_part(false, false, true, cx)),
+                ]), big: true },
                 Ctl::Col(vec![Ctl::Small(C::new("sh-cut", "剪切", "Cut", "cut", |v, _, cx| v.copy(true, cx)).keys("⌘X")), Ctl::Small(C::new("sh-copy", "复制", "Copy", "copy", |v, _, cx| v.copy(false, cx)).keys("⌘C"))]),
             ]),
             group("字体", "Font", "text_font", vec![Ctl::Col(vec![
@@ -65,6 +70,10 @@ pub fn ribbon() -> Ribbon<SheetView> {
                     Ctl::Icon(style("sh-pct", "百分比", "Percent", "percent", "num_fmt", "0%")),
                     Ctl::Icon(style("sh-thou", "千位分隔", "Comma style", "text_number_format", "num_fmt", "#,##0.00")),
                 ]),
+            ])]),
+            group("样式", "Styles", "table_simple", vec![Ctl::Col(vec![
+                Ctl::Menu { cmd: C::new("sh-cf", "条件格式", "Conditional formatting", "table_simple", |v, w, cx| v.open_cf(0, 0, w, cx)), items: cf_items(), big: false },
+                Ctl::Small(C::new("sh-cf-clear", "清除规则", "Clear rules", "dismiss", |v, _, cx| v.cf_clear(cx))),
             ])]),
             group("单元格", "Cells", "table", vec![
                 Ctl::Col(vec![
@@ -115,8 +124,11 @@ pub fn ribbon() -> Ribbon<SheetView> {
             Ctl::Big(C::new("sh-desc", "降序", "Sort Z→A", "arrow_sort", |v, _, cx| v.sort(true, cx))),
         ]),
         group("筛选", "Filter", "filter", vec![
-            Ctl::Big(C::new("sh-filter", "按所选值筛选", "Filter by selection", "filter", |v, _, cx| v.filter(cx))),
-            Ctl::Big(C::new("sh-filter-clear", "清除筛选", "Clear filter", "dismiss", |v, _, cx| v.clear_filter(cx))),
+            Ctl::Big(C::new("sh-autofilter", "自动筛选", "AutoFilter", "filter", |v, _, cx| v.toggle_filter(cx)).on(|v| v.wb.auto_filter(v.sheet()).is_some())),
+            Ctl::Col(vec![
+                Ctl::Small(C::new("sh-filter", "按所选值筛选", "Filter by selection", "filter", |v, _, cx| v.filter(cx))),
+                Ctl::Small(C::new("sh-filter-clear", "清除筛选", "Clear filter", "dismiss", |v, _, cx| v.clear_filter(cx))),
+            ]),
         ]),
         group("查找", "Find", "search", vec![Ctl::Big(C::new("sh-find2", "查找替换", "Find & replace", "search", |v, w, cx| v.open_find(w, cx)))]),
     ]);
@@ -161,6 +173,33 @@ fn borders() -> Items<SheetView> {
         b("左框线", "Left border", Edges::Left, "thin"),
         b("右框线", "Right border", Edges::Right, "thin"),
         b("无框线", "No border", Edges::None, "thin"),
+    ])
+}
+
+/// 条件格式 menu: highlight presets open the cellIs dialog; color scale and
+/// data bar write their rules straight onto the selection.
+fn cf_items() -> Items<SheetView> {
+    use pureoffice_sheet::calc::cf_types::{CfRuleInput, Cfvo, ColorScaleThreshold};
+    use pureoffice_sheet::calc::types::Color;
+    let th = |cfvo: Cfvo, c: u32| ColorScaleThreshold { cfvo, color: Color::Rgb(format!("#{c:06X}")) };
+    let scale = move |mid: Option<u32>, lo: u32, hi: u32| {
+        let mut t = vec![th(Cfvo::Min, lo)];
+        if let Some(m) = mid {
+            t.push(th(Cfvo::Percent(50.), m));
+        }
+        t.push(th(Cfvo::Max, hi));
+        CfRuleInput::ColorScale { thresholds: t }
+    };
+    let bar = |c: u32, g: bool| CfRuleInput::DataBar { min: None, max: None, positive_color: Color::Rgb(format!("#{c:06X}")), negative_color: Color::Rgb("#FF0000".into()), is_gradient: g, show_value: true };
+    fixed(vec![
+        Item::new("突出显示单元格规则…", "Highlight Cells Rules…", Some("table_simple"), |v: &mut SheetView, w, cx| v.open_cf(0, 0, w, cx)),
+        Item::new("介于…", "Between…", None, |v: &mut SheetView, w, cx| v.open_cf(3, 0, w, cx)),
+        Item::new("绿 - 白 - 红色阶", "Green-white-red scale", None, move |v: &mut SheetView, _, cx| v.cf_add(scale(Some(0xFFEB84), 0x63BE7B, 0xF8696B), cx)),
+        Item::new("红 - 白 - 绿色阶", "Red-white-green scale", None, move |v: &mut SheetView, _, cx| v.cf_add(scale(Some(0xFFEB84), 0xF8696B, 0x63BE7B), cx)),
+        Item::new("绿 - 黄色阶", "Green-yellow scale", None, move |v: &mut SheetView, _, cx| v.cf_add(scale(None, 0x63BE7B, 0xFFEB84), cx)),
+        Item::new("蓝色数据条", "Blue data bars", Some("data_bar_vertical"), move |v: &mut SheetView, _, cx| v.cf_add(bar(0x638EC6, true), cx)),
+        Item::new("绿色数据条", "Green data bars", Some("data_bar_vertical"), move |v: &mut SheetView, _, cx| v.cf_add(bar(0x63BE7B, true), cx)),
+        Item::new("清除所选规则", "Clear rules on selection", Some("dismiss"), |v: &mut SheetView, _, cx| v.cf_clear(cx)),
     ])
 }
 
