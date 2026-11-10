@@ -239,12 +239,12 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 - xls 写出：公式经 `crates/sheet/src/xls_formula.rs` 编译为 BIFF8 token（引用、跨表引用、运算符、约 120 个内置函数）；定义名称、整列引用、Excel 2007 以后的函数（IFERROR 等）仍写为计算结果。xls 读入不含单元格格式；calamine 把 `>` / `>=` 解反，`legacy.rs::swap_gt` 已纠正。
 - ppt 读入不含图片和母版样式；ppt 写出把表格写成文本框。
 - doc 写出不含图片、脚注和批注；doc 读入不含列表编号和图片。
-- 演示：渐变、阴影、自由曲线、多选与组合、表格编辑、动画与切换、演讲者视图待做（演讲者备注已做：pptx 读写，画布下方有备注栏；.ppt 的备注未处理）；旋转后的文字仍水平绘制；图表、SmartArt 显示为占位框。
+- 演示：渐变、阴影、自由曲线、演讲者视图待做；旋转后的文字仍水平绘制；图表、SmartArt 显示为占位框。多选与组合、表格编辑、三种切换（fade/wipe/push）、嵌套组、列宽、单元格选区已做；.ppt 备注读 + best-effort 写（TextCharsAtom，未建 NotesContainer/persist 关联）。
 - 表格：图表、数据透视表、打印设置待做。条件格式有 cellIs / 色阶 / 数据条（无公式与图标集规则编辑界面）；自动筛选的值列表与单条件自定义筛选可用，top10 / 动态 / 颜色筛选原样保留但不能编辑；填充柄沿长轴填充；选择性粘贴的「仅公式」不重算引用。字体名经 `on_paste_styles` 写入，整列选区按已用区域截断。
-- 文字：修订、脚注尾注、分节、图片环绕、文本框与形状待做。
-- 三个组件都还没有打印预览。
-- PDF 阅读器：文字搜索已做（⌘F，高亮、上一个 / 下一个、中文可用；文字来自 hayro 的 `Device` 钩子，没有 ToUnicode 的字体搜不到，扫描件无文字层）。文本选择与复制、批注、页面操作（旋转、删除、合并）待做。
-- 笔记库窗口已停用，`app.rs` 等文档库代码仍在仓库中，需要单独清理。
+- 文字：文本框与形状待做。修订（接受/拒绝/导航）、脚注尾注（上标、页底栏、编辑批注）、分节（属性对话框）、图片环绕（wp:anchor + 布局避让）已做。
+- 打印预览已做（writer/sheet/slides/pdf 共用 `src/print_preview.rs`，PdfView 页条 + 打印按钮走 PDFKit）。
+- PDF 阅读器：文字搜索 + 跨页选择 + ⌘A + 双击选词 + 右键菜单（复制/高亮/全选/旋转页/删页）+ 高亮批注增量写回均已做。剩：无 ToUnicode 字体/扫描件无文字层（hayro 限制）、拖拽 autoscroll 无节流、合并 PDF 待做。
+- 笔记库停用代码已清理（`#[allow(dead_code)]` 摘除，`Workspace::new`/`DocOpen::path` 等删除）。
 - 深色模式：已做。设置 › 外观可选跟随系统 / 浅色 / 深色（`settings::sync_dark` → `theme::set_dark`）；外壳用 `fluent::*` 的 Fluent 2 深色 token（窗口 0x1F1F1F、卡片 0x2D2D2D），文档内容经 `theme::adapt` 自动反相，纸面仍白。截图见 docs/screenshots/dark/。
 - 表格新功能截图：自动筛选面板与筛选结果（`sheet-autofilter-panel.png` / `sheet-autofilter-filtered.png`）、排序（`sheet-sort.png`）、填充柄（`sheet-fill-handle.png`）、条件格式对话框 / cellIs / 色阶 + 数据条（`sheet-cf-*.png`）、选择性粘贴菜单与结果（`sheet-paste-special-*.png`），都在 docs/screenshots/。
 - Windows：代码路径已跨平台（PDF 导出、字体候选、CFB），尚未在 Windows 上构建验证，CI 未加。
