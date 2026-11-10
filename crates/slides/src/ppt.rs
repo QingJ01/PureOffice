@@ -361,6 +361,31 @@ pub fn import(bytes: &[u8]) -> Result<Presentation, Error> {
         }
         slide.dirty = true;
     }
+    // 演讲者备注: the notes SlideListWithText (instance 6) holds one entry per
+    // slide, in slide order. Only the text atoms are used (the notes page's
+    // OfficeArt shapes stay untouched because we never rewrite them).
+    if let Some(l) = records(&doc, dc.start, dc.end).into_iter().find(|r| r.ty == 0x0FF0 && r.inst == 6) {
+        let mut notes: Vec<String> = vec![];
+        for r in records(&doc, l.start, l.end) {
+            match r.ty {
+                0x0F9F => notes.push(String::new()),
+                0x0FA0 | 0x0FA8 => {
+                    if let (Some(last), Some(t)) = (notes.last_mut(), text_of(&doc, &r)) {
+                        if !last.is_empty() {
+                            last.push('\n');
+                        }
+                        last.push_str(&t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (i, n) in notes.into_iter().enumerate() {
+            if i < p.slides.len() {
+                p.slides[i].notes = n;
+            }
+        }
+    }
     if p.slides.is_empty() {
         p.add_slide(None, None);
     }

@@ -133,12 +133,36 @@ impl Shape {
     }
 }
 
+/// 切换效果: how the next slide enters in 放映.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum TransitionKind {
+    #[default]
+    None,
+    Fade,
+    Wipe,
+    Push,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transition {
+    pub kind: TransitionKind,
+    /// Seconds (p:transition/@spd: slow 1.0, med 0.45, fast 0.25).
+    pub speed: f32,
+}
+
+impl Default for Transition {
+    fn default() -> Self {
+        Transition { kind: TransitionKind::None, speed: 0.45 }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Slide {
     pub part: String,
     pub layout: Option<String>,
     pub shapes: Vec<Shape>,
     pub bg: Option<Rgb>,
+    pub transition: Transition,
     pub dirty: bool,
     src: String,
     /// 备注: the notes page's body text, paragraphs joined by '\n'.
@@ -290,8 +314,9 @@ impl Presentation {
         let ctx = Ctx { theme: &self.theme, layout: layout.as_ref().and_then(|l| self.phs.get(l)), master: master.as_ref().and_then(|m| self.phs.get(m)), styles: master.as_ref().and_then(|m| self.styles.get(m)), rels: self.pkg.rels(part) };
         let bg = root.path(&["cSld", "bg", "bgPr"]).and_then(|b| fill(b, &self.theme));
         let shapes = root.path(&["cSld", "spTree"]).map(|t| t.kids.iter().filter_map(|k| read_shape(k, &src, &ctx)).collect()).unwrap_or_default();
+        let transition = read_transition(&root);
         let notes = self.pkg.rels(part).into_iter().find(|r| r.short_kind() == "notesSlide").and_then(|r| self.pkg.text(&r.target)).and_then(|x| parse(&x).and_then(|n| notes_body(&n).map(|b| b.els("p").map(|p| p.find_all_text()).collect::<Vec<_>>().join("\n")))).unwrap_or_default();
-        Ok(Slide { part: part.into(), layout, shapes, bg, dirty: false, src, notes, notes_dirty: false })
+        Ok(Slide { part: part.into(), layout, shapes, bg, transition, dirty: false, src, notes, notes_dirty: false })
     }
 
     /// Effective background of slide `ix` (slide, then layout and master, else white).
@@ -835,7 +860,61 @@ fn write_slide(s: &Slide, _pkg: &Package) -> String {
     }
     let close = src[..tree.span.1].rfind("</").unwrap_or(tree.span.1);
     out.push_str(&src[close..]);
+    apply_transition(&mut out, s.transition);
     out
+}
+
+fn read_transition(root: &El) -> Transition {
+    let Some(t) = root.el("transition") else { return Transition::default() };
+    let speed = match t.attr("spd") {
+        Some("slow") => 1.0,
+        Some("fast") => 0.25,
+        _ => 0.45,
+    };
+    let kind = if t.el("fade").is_some() {
+        TransitionKind::Fade
+    } else if t.el("wipe").is_some() {
+        TransitionKind::Wipe
+    } else if t.el("push").is_some() {
+        TransitionKind::Push
+    } else {
+        TransitionKind::None
+    };
+    Transition { kind, speed }
+}
+
+fn transition_xml(t: Transition) -> String {
+    let spd = if t.speed >= 0.8 { "slow" } else if t.speed <= 0.3 { "fast" } else { "med" };
+    match t.kind {
+        TransitionKind::None => String::new(),
+        TransitionKind::Fade => format!(r#"<p:transition spd="{spd}"><p:fade/></p:transition>"#),
+        TransitionKind::Wipe => format!(r#"<p:transition spd="{spd}"><p:wipe dir="l"/></p:transition>"#),
+        TransitionKind::Push => format!(r#"<p:transition spd="{spd}"><p:push dir="u"/></p:transition>"#),
+    }
+}
+
+/// Replace (or drop, or insert) the slide's `<p:transition>`; the schema wants it
+/// after `p:clrMapOvr` and before `p:timing`.
+fn apply_transition(xml: &mut String, t: Transition) {
+    let Some(root) = parse(xml) else { return };
+    let new = transition_xml(t);
+    match (root.el("transition"), new.is_empty()) {
+        (Some(e), true) => {
+            xml.replace_range(e.span.0..e.span.1, "");
+        }
+        (Some(e), false) => {
+            xml.replace_range(e.span.0..e.span.1, &new);
+        }
+        (None, false) => {
+            let pos = xml
+                .find("</p:clrMapOvr>")
+                .map(|i| i + "</p:clrMapOvr>".len())
+                .or_else(|| xml.find("</p:sld>"))
+                .unwrap_or(xml.len());
+            xml.insert_str(pos, &new);
+        }
+        (None, true) => {}
+    }
 }
 
 fn xfrm_xml(s: &Shape) -> String {
@@ -948,6 +1027,48 @@ fn shape_xml(s: &Shape) -> String {
         return out;
     }
     match s.kind {
+        Kind::Group => {
+            // Children live in absolute coordinates; with chOff = the group's
+            // origin and chExt = its size the mapping is the identity.
+            let kids: String = s.children.iter().map(shape_xml).collect();
+            format!(
+                r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{}" name="{}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/><a:chOff x="{}" y="{}"/><a:chExt cx="{}" cy="{}"/></a:xfrm></p:grpSpPr>{kids}</p:grpSp>"#,
+                s.id,
+                esc(&s.name),
+                s.x,
+                s.y,
+                s.w.max(0),
+                s.h.max(0),
+                s.x,
+                s.y,
+                s.w.max(1),
+                s.h.max(1)
+            )
+        }
+        Kind::Table => {
+            let rows = s.table.len().max(1);
+            let cols = s.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+            let cw = s.w / cols as i64;
+            let rh = s.h / rows as i64;
+            let grid: String = (0..cols).map(|_| format!(r#"<a:gridCol w="{cw}"/>"#)).collect();
+            let trs: String = s
+                .table
+                .iter()
+                .map(|row| {
+                    let tcs: String = row.iter().map(|cell| format!("<a:tc>{}</a:tcPr>", txbody_xml(cell, "a:txBody"))).map(|t| t.replace("</a:tcPr>", "<a:tcPr/></a:tc>")).collect();
+                    format!(r#"<a:tr h="{rh}">{tcs}</a:tr>"#)
+                })
+                .collect();
+            format!(
+                r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{}" name="{}"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1"/><a:tblGrid>{grid}</a:tblGrid>{trs}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#,
+                s.id,
+                esc(&s.name),
+                s.x,
+                s.y,
+                s.w.max(0),
+                s.h.max(0)
+            )
+        }
         Kind::Picture => format!(
             r#"<p:pic><p:nvPicPr><p:cNvPr id="{}" name="{}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="{}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#,
             s.id,

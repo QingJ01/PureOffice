@@ -9,6 +9,8 @@ use std::rc::Rc;
 
 type C = Cmd<SlidesView>;
 
+fn is_table(v: &SlidesView) -> bool { v.is_table() }
+
 fn has_sel(v: &SlidesView) -> bool {
     v.selected.is_some()
 }
@@ -139,6 +141,12 @@ pub fn ribbon() -> Ribbon<SlidesView> {
         group("幻灯片", "Slides", "slide_add", vec![Ctl::Menu { cmd: C::new("sl-new2", "新建幻灯片", "New slide", "slide_add", |v, _, cx| v.new_slide(cx)), items: layouts(), big: true }]),
         group("文本", "Text", "textbox", vec![Ctl::Big(C::new("sl-textbox", "文本框", "Text box", "textbox", |v, _, cx| v.insert_shape("rect", true, cx)))]),
         group("图像", "Images", "image", vec![Ctl::Big(C::new("sl-picture", "图片", "Picture", "image", |v, w, cx| v.insert_picture(w, cx)))]),
+        group("表格行与列", "Table rows & columns", "table", vec![
+            Ctl::Small(C::new("sl-trow", "插入行", "Insert row", "row_insert", |v, _, cx| v.table_insert(true, cx)).enabled(is_table)),
+            Ctl::Small(C::new("sl-tcol", "插入列", "Insert column", "column_insert", |v, _, cx| v.table_insert(false, cx)).enabled(is_table)),
+            Ctl::Small(C::new("sl-trowdel", "删除行", "Delete row", "row_delete", |v, _, cx| v.table_delete(true, cx)).enabled(is_table)),
+            Ctl::Small(C::new("sl-tcoldel", "删除列", "Delete column", "column_delete", |v, _, cx| v.table_delete(false, cx)).enabled(is_table)),
+        ]),
         group("插图", "Illustrations", "shapes", vec![
             Ctl::Menu { cmd: C::new("sl-shapes2", "形状", "Shapes", "shapes", |v, _, cx| v.insert_shape("rect", false, cx)), items: shapes(), big: true },
             Ctl::Big(C::new("sl-line-ins", "直线", "Line", "line", |v, _, cx| v.insert_shape("line", false, cx))),
@@ -157,6 +165,10 @@ pub fn ribbon() -> Ribbon<SlidesView> {
             ]),
             Ctl::Menu { cmd: C::new("sl-align2", "对齐", "Align", "align_left", |v, _, cx| v.align_shape("center", cx)).enabled(has_sel), items: aligns(), big: true },
             Ctl::Menu { cmd: C::new("sl-rotate2", "旋转", "Rotate", "arrow_rotate_clockwise", |v, _, cx| v.rotate(90., cx)).enabled(has_sel), items: rotations(), big: true },
+            Ctl::Col(vec![
+                Ctl::Small(C::new("sl-group", "组合", "Group", "group", |v, _, cx| v.group_selected(cx)).enabled(has_sel).keys("⌘G")),
+                Ctl::Small(C::new("sl-ungroup", "取消组合", "Ungroup", "ungroup", |v, _, cx| v.ungroup_selected(cx)).enabled(has_sel)),
+            ]),
         ]),
     ]);
     let show = tab("sl-show", "放映", "Slide Show", vec![group("开始放映", "Start", "play", vec![

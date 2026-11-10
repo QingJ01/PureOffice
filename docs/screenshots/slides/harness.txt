@@ -1,0 +1,33 @@
+move 40 700
+wait 2500
+pick /tmp/slides-demo.pptx
+click 58 141
+wait 2500
+shot slides-deck
+dclick 485 489
+wait 700
+type 预算
+wait 300
+shot slides-cell-edit
+click 1160 720
+wait 500
+drag 390 280 800 590
+wait 500
+shot slides-marquee
+key cmd-g
+wait 700
+shot slides-group
+key escape
+wait 400
+key f5
+wait 180
+shot slides-fade
+key right
+wait 260
+shot slides-wipe
+key right
+wait 260
+shot slides-push
+key escape
+wait 400
+quit

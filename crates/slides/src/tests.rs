@@ -162,3 +162,104 @@ fn speaker_notes_round_trip() {
     let t = Presentation::open(&r.save()).unwrap();
     assert_eq!(t.pkg.parts.iter().filter(|(n, _)| n.starts_with("ppt/notesSlides/") && n.ends_with(".xml")).count(), 1);
 }
+
+#[test]
+fn transition_round_trips() {
+    let mut p = Presentation::new();
+    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45 };
+    p.slides[0].dirty = true;
+    let mut q = Presentation::open(&p.save()).unwrap();
+    assert_eq!(q.slides[0].transition, Transition { kind: TransitionKind::Fade, speed: 0.45 });
+    q.slides[0].transition = Transition { kind: TransitionKind::Wipe, speed: 1.0 };
+    q.slides[0].dirty = true;
+    let r = Presentation::open(&q.save()).unwrap();
+    assert_eq!(r.slides[0].transition.kind, TransitionKind::Wipe);
+    // Clearing writes no transition element at all.
+    let mut r = r;
+    r.slides[0].transition = Transition::default();
+    r.slides[0].dirty = true;
+    let s = Presentation::open(&r.save()).unwrap();
+    assert_eq!(s.slides[0].transition.kind, TransitionKind::None);
+}
+
+#[test]
+fn group_round_trips() {
+    let mut p = Presentation::new();
+    let mut g = Shape::new(2, "组合 1", "rect", (1000000, 500000, 3000000, 2000000));
+    g.kind = Kind::Group;
+    g.children = vec![
+        Shape::new(3, "a", "rect", (1200000, 700000, 800000, 600000)),
+        Shape::new(4, "b", "ellipse", (2200000, 900000, 900000, 700000)),
+    ];
+    p.slides[0].shapes.push(g);
+    p.slides[0].dirty = true;
+    let q = Presentation::open(&p.save()).unwrap();
+    let g = q.slides[0].shapes.iter().find(|s| s.kind == Kind::Group).expect("group survives");
+    assert_eq!(g.kind, Kind::Group);
+    assert_eq!(g.children.len(), 2);
+    // chOff/chExt = the group's origin/size, so child coordinates survive.
+    assert_eq!((g.children[0].x, g.children[0].y), (1200000, 700000));
+    assert_eq!(g.children[1].geom, "ellipse");
+}
+
+#[test]
+fn table_round_trips() {
+    let mut p = Presentation::new();
+    let mut t = Shape::new(2, "表格 1", "rect", (1000000, 1000000, 4000000, 2000000));
+    t.kind = Kind::Table;
+    t.table = vec![vec![text("A", 18.), text("B", 18.)], vec![text("1", 18.), text("2", 18.)]];
+    p.slides[0].shapes.push(t);
+    p.slides[0].dirty = true;
+    let q = Presentation::open(&p.save()).unwrap();
+    let t = q.slides[0].shapes.iter().find(|s| s.kind == Kind::Table).expect("table survives");
+    assert_eq!(t.kind, Kind::Table);
+    assert_eq!((t.x, t.y, t.w, t.h), (1000000, 1000000, 4000000, 2000000));
+    assert_eq!(t.table.len(), 2);
+    assert_eq!(t.table[0][1].plain(), "B");
+    assert_eq!(t.table[1][0].plain(), "1");
+}
+
+/// Writes a small demo deck for the harness (groups, a table, transitions):
+/// `SLIDES_DEMO_DECK=/tmp/demo.pptx cargo test --release -p pureoffice_slides write_demo_deck -- --ignored`
+#[test]
+#[ignore]
+fn write_demo_deck() {
+    let Ok(path) = std::env::var("SLIDES_DEMO_DECK") else { return };
+    let mut p = Presentation::new();
+    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45 };
+    let mut g = Shape::new(10, "组合 1", "rect", (900_000, 1_400_000, 4_200_000, 1_600_000));
+    g.kind = Kind::Group;
+    let mut a = Shape::new(11, "矩形 2", "roundRect", (1_000_000, 1_500_000, 1_800_000, 1_300_000));
+    a.fill = Some(0x2B6CD8);
+    let mut b = Shape::new(12, "椭圆 3", "ellipse", (3_100_000, 1_600_000, 1_700_000, 1_200_000));
+    b.fill = Some(0xE81123);
+    g.children = vec![a, b];
+    p.slides[0].shapes.push(g);
+    let mut t = Shape::new(20, "表格 1", "rect", (900_000, 3_600_000, 5_600_000, 2_100_000));
+    t.kind = Kind::Table;
+    t.table = vec![
+        vec![text("指标", 16.), text("完成率", 16.)],
+        vec![text("营业收入", 16.), text("98%", 16.)],
+        vec![text("利润总额", 16.), text("102%", 16.)],
+    ];
+    p.slides[0].shapes.push(t);
+    p.slides[0].dirty = true;
+    let w = p.add_slide(None, None);
+    p.slides[w].transition = Transition { kind: TransitionKind::Wipe, speed: 0.6 };
+    let psh = p.add_slide(None, None);
+    p.slides[psh].transition = Transition { kind: TransitionKind::Push, speed: 0.6 };
+    // Full-bleed coloured slides so the animation is visible in the harness.
+    for (ix, color, label) in [(w, 0x2B6CD8, "擦除 Wipe"), (psh, 0xE81123, "推进 Push")] {
+        let mut r = Shape::new(30 + ix as u32, "色块", "rect", (0, 0, p.size.0, p.size.1));
+        r.fill = Some(color);
+        r.text = Some(TextBody {
+            paras: vec![Para { runs: vec![Run { text: label.into(), size: Some(54.), color: Some(0xFFFFFF), bold: true, ..Default::default() }], align: crate::Align::Center, def_size: 54., ..Default::default() }],
+            anchor: crate::Anchor::Middle,
+            scale: 1.,
+            color: 0xFFFFFF,
+        });
+        p.slides[ix].shapes.push(r);
+        p.slides[ix].dirty = true;
+    }
+    std::fs::write(&path, p.save()).expect("write deck");
+}
