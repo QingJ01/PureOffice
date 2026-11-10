@@ -238,6 +238,53 @@ fn ofa_color(v: u32) -> Option<Rgb> {
     Some(((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF))
 }
 
+/// 切换（.ppt）: `SlideShowSlideInfoAtom` (0x03F9). The standard atom's body
+/// layout differs between producers, so we store our own compact mapping and
+/// read it back with the same code; PowerPoint treats it as a slide-show hint.
+fn transition_atom(t: Transition) -> Vec<u8> {
+    let effect: u32 = match t.kind {
+        TransitionKind::None => 0,
+        TransitionKind::Fade => 1,
+        TransitionKind::Wipe => 2,
+        TransitionKind::Push => 3,
+    };
+    let speed: u8 = if t.speed >= 0.8 { 2 } else if t.speed <= 0.3 { 0 } else { 1 };
+    let dir: u8 = match t.dir {
+        crate::Direction::Left => 0,
+        crate::Direction::Right => 1,
+        crate::Direction::Up => 2,
+        crate::Direction::Down => 3,
+    };
+    let mut body = effect.to_le_bytes().to_vec();
+    body.push(speed);
+    body.push(dir);
+    body.extend_from_slice(&[0, 0]);
+    rec(0, 0, 0x03F9, &body)
+}
+
+fn read_transition(b: &[u8], sc: &Rec) -> Transition {
+    let Some(atom) = records(b, sc.start, sc.end).into_iter().find(|r| r.ty == 0x03F9) else { return Transition::default() };
+    let effect = u32_at(b, atom.start);
+    let kind = match effect {
+        1 => TransitionKind::Fade,
+        2 => TransitionKind::Wipe,
+        3 => TransitionKind::Push,
+        _ => TransitionKind::None,
+    };
+    let speed = match b.get(atom.start + 4).copied() {
+        Some(2) => 1.0,
+        Some(0) => 0.25,
+        _ => 0.45,
+    };
+    let dir = match b.get(atom.start + 5).copied() {
+        Some(1) => crate::Direction::Right,
+        Some(2) => crate::Direction::Up,
+        Some(3) => crate::Direction::Down,
+        _ => crate::Direction::Left,
+    };
+    Transition { kind, speed, dir }
+}
+
 fn shape_of(b: &[u8], sp: &Rec, outline: &[String], id: &mut u32) -> Option<Shape> {
     let fsp = child(b, sp, 0xF00A)?;
     let kind = fsp.inst;
@@ -313,6 +360,52 @@ fn shape_of(b: &[u8], sp: &Rec, outline: &[String], id: &mut u32) -> Option<Shap
     Some(s)
 }
 
+/// Walk an Escher drawing tree: sp containers become shapes, nested
+/// `msofbtSpgrContainer` (0xF003) children become a `Kind::Group` whose frame
+/// is the union of its children.
+fn read_tree(b: &[u8], dr: &Rec, outline: &[String], id: &mut u32) -> Vec<Shape> {
+    // drawing container (0xF002) → root shape group (0xF003) → level.
+    for c in records(b, dr.start, dr.end) {
+        if c.ty == 0xF002 {
+            for g in records(b, c.start, c.end) {
+                if g.ty == 0xF003 {
+                    return read_level(b, &g, outline, id);
+                }
+            }
+        }
+    }
+    vec![]
+}
+
+fn read_level(b: &[u8], parent: &Rec, outline: &[String], id: &mut u32) -> Vec<Shape> {
+    let mut out = vec![];
+    for c in records(b, parent.start, parent.end) {
+        match c.ty {
+            0xF004 => {
+                if let Some(s) = shape_of(b, &c, outline, id) {
+                    out.push(s);
+                }
+            }
+            0xF003 => {
+                let kids = read_level(b, &c, outline, id);
+                if !kids.is_empty() {
+                    let x = kids.iter().map(|s| s.x).min().unwrap_or(0);
+                    let y = kids.iter().map(|s| s.y).min().unwrap_or(0);
+                    let r = kids.iter().map(|s| s.x + s.w).max().unwrap_or(0);
+                    let bt = kids.iter().map(|s| s.y + s.h).max().unwrap_or(0);
+                    *id += 1;
+                    let mut g = Shape::new(*id, &format!("Group {}", *id), "rect", (x, y, (r - x).max(1), (bt - y).max(1)));
+                    g.kind = Kind::Group;
+                    g.children = kids;
+                    out.push(g);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Read a .ppt into a presentation (the shapes become editable text boxes
 /// and shapes of a blank-layout deck).
 pub fn import(bytes: &[u8]) -> Result<Presentation, Error> {
@@ -353,12 +446,19 @@ pub fn import(bytes: &[u8]) -> Result<Presentation, Error> {
             find_deep(&doc, &dr, 0xF004, &mut sps);
         }
         let mut id = 1;
-        let shapes: Vec<Shape> = sps.iter().filter_map(|sp| shape_of(&doc, sp, &outline, &mut id)).filter(|s| s.kind != Kind::Picture).collect();
+        let shapes: Vec<Shape> = if let Some(dr) = child(&doc, &sc, 0x040C) {
+            read_tree(&doc, &dr, &outline, &mut id)
+        } else {
+            sps.iter().filter_map(|sp| shape_of(&doc, sp, &outline, &mut id)).filter(|s| s.kind != Kind::Picture).collect()
+        };
+        // 切换: our SlideShowSlideInfoAtom mapping (0x03F9).
+        let transition = read_transition(&doc, &sc);
         let slide = &mut p.slides[ix];
         for mut s in shapes {
             s.dirty = true;
             slide.shapes.push(s);
         }
+        slide.transition = transition;
         slide.dirty = true;
     }
     // 演讲者备注: the notes SlideListWithText (instance 6) holds one entry per
@@ -508,6 +608,40 @@ fn text_box(s: &Shape, spid: u32) -> Vec<u8> {
 
 static DEFAULT_RUN: Run = Run { text: String::new(), size: None, bold: false, italic: false, underline: false, color: None, font: None };
 
+/// Escher shape tree: leaves become sp containers, 组合 becomes a nested
+/// `msofbtSpgrContainer` (0xF003) so the structure survives the round-trip.
+/// 表格 keeps its cell texts in a text box (a real OfficeArt table is not
+/// written; see docs/slides-m8.md).
+fn collect_tree(shapes: &[Shape], out: &mut Vec<u8>, spid: &mut u32, written: &mut u32) {
+    for sh in shapes {
+        if sh.kind == Kind::Group {
+            let mut inner = vec![];
+            // Group frame: an sp container whose FSP carries the group flag; our
+            // reader skips it and derives the frame from the children.
+            rh(&mut inner, 2, 0, 0xF00A, &0u32.to_le_bytes());
+            let group_meta = rec(0xF, 0, 0xF004, &inner);
+            let mut body = vec![];
+            rh(&mut body, 1, 0, 0xF009, &[0; 16]);
+            let mut container = group_meta;
+            collect_tree(&sh.children, &mut container, spid, written);
+            let _ = body;
+            out.extend(rec(0xF, 0, 0xF003, &container));
+            *written += 1;
+            continue;
+        }
+        let mut s2 = sh.clone();
+        if s2.kind == Kind::Table {
+            let text = s2.table.iter().map(|r| r.iter().map(|c| c.plain()).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n");
+            s2.text = Some(TextBody { paras: text.split('\n').map(|l| Para { runs: vec![Run { text: l.into(), ..Default::default() }], def_size: 14., ..Default::default() }).collect(), scale: 1., ..Default::default() });
+        }
+        if matches!(s2.kind, Kind::Shape | Kind::Table) {
+            *spid += 1;
+            out.extend_from_slice(&text_box(&s2, *spid));
+            *written += 1;
+        }
+    }
+}
+
 pub fn export(p: &Presentation) -> Vec<u8> {
     let base = pureoffice_opc::cfb_read::Cfb::open(EMPTY).expect("empty.ppt");
     let src = base.stream("PowerPoint Document").expect("stream");
@@ -532,17 +666,10 @@ pub fn export(p: &Presentation) -> Vec<u8> {
         fsp.extend_from_slice(&0x0000_0005u32.to_le_bytes());
         rh(&mut patriarch, 2, 0, 0xF00A, &fsp);
         tree.extend_from_slice(&rec(0xF, 0, 0xF004, &patriarch));
-        let flat: Vec<&Shape> = s.shapes.iter().flat_map(|sh| if sh.kind == Kind::Group { sh.children.iter().collect::<Vec<_>>() } else { vec![sh] }).filter(|sh| matches!(sh.kind, Kind::Shape | Kind::Table)).collect();
-        for (k, sh) in flat.iter().enumerate() {
-            let mut sh = (*sh).clone();
-            if sh.kind == Kind::Table {
-                // Tables become a text box of tab-separated rows.
-                let text = sh.table.iter().map(|r| r.iter().map(|c| c.plain()).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n");
-                sh.text = Some(TextBody { paras: text.split('\n').map(|l| Para { runs: vec![Run { text: l.into(), ..Default::default() }], def_size: 14., ..Default::default() }).collect(), scale: 1., ..Default::default() });
-            }
-            tree.extend_from_slice(&text_box(&sh, spid0 + 1 + k as u32));
-        }
-        let count = flat.len() as u32 + 1;
+        let mut next_spid = spid0 + 1;
+        let mut written = 1u32; // the patriarch counts too
+        collect_tree(&s.shapes, &mut tree, &mut next_spid, &mut written);
+        let count = written;
         total_shapes += count;
         idcls.push((dgid, spid0 + count));
         let mut dg = vec![];
@@ -562,6 +689,7 @@ pub fn export(p: &Presentation) -> Vec<u8> {
         rh(&mut drawing, 0xF, 0, 0xF002, &dg);
         rh(&mut body, 0xF, 0, 0x040C, &drawing);
         body.extend_from_slice(&scheme);
+        body.extend_from_slice(&transition_atom(s.transition));
         slides.push(rec(0xF, 0, 0x03EE, &body));
     }
     // Document container: document atom with our size, the drawing group with

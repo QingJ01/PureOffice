@@ -27,6 +27,7 @@ const NOTES_H: f32 = 96.;
 enum Drag {
     Move { start: Point<Pixels>, orig: (i64, i64) },
     Resize { start: Point<Pixels>, orig: (i64, i64) },
+    Rotate { center: Point<Pixels>, start_angle: f32, orig: f32 },
 }
 
 pub struct SlidesView {
@@ -65,6 +66,9 @@ pub struct SlidesView {
     pub show: Option<usize>,
     /// 切换 animation while 放映: kind, start, duration seconds.
     show_anim: Option<(TransitionKind, Instant, f32)>,
+    /// 演讲者视图 (`p` while 放映): current slide + notes + next + clock.
+    presenter: bool,
+    show_started: Option<Instant>,
     pub ribbon: crate::ribbon::RibbonState,
     note: Option<SharedString>,
     /// The colors the 填充 / 轮廓 / 字体颜色 faces apply.
@@ -109,7 +113,7 @@ impl SlidesView {
                 cx.emit(DocViewEvent::Changed);
             }
         }));
-        SlidesView { pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, scale: 0.0001, images: HashMap::new(), show_anim: None, undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs }
+        SlidesView { pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, scale: 0.0001, images: HashMap::new(), show_anim: None, presenter: false, show_started: None, undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs }
     }
 
     /// Record the slides before a change (撤销).
@@ -296,6 +300,15 @@ impl SlidesView {
             v = &mut v.get_mut(g)?.children;
         }
         v.get_mut(i)
+    }
+
+    /// The 旋转手柄's centre (above the selection's top edge, turned with it).
+    fn rotate_handle(s: &Shape, scale: f32) -> (f32, f32) {
+        let (cx, cy) = ((s.x + s.w / 2) as f32 * scale, (s.y + s.h / 2) as f32 * scale);
+        let (hx, hy) = ((s.x + s.w / 2) as f32 * scale, s.y as f32 * scale - HANDLE * 2.5);
+        let (dx, dy) = (hx - cx, hy - cy);
+        let r = s.rot.to_radians();
+        (cx + dx * r.cos() - dy * r.sin(), cy + dx * r.sin() + dy * r.cos())
     }
 
     fn shape_mut(&mut self) -> Option<&mut Shape> {
@@ -820,8 +833,31 @@ impl SlidesView {
         .detach();
     }
 
+    /// Keeps the 演讲者视图 clock ticking (one repaint per second).
+    fn begin_presenter_clock(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(1000)).await;
+                let more = this
+                    .update(cx, |v, cx| {
+                        if v.show.is_none() || !v.presenter {
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn start_show(&mut self, from: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.show = Some(from.min(self.pres.slides.len() - 1));
+        self.show_started = Some(Instant::now());
         self.begin_transition(cx);
         if !window.is_fullscreen() {
             window.toggle_fullscreen();
@@ -834,6 +870,8 @@ impl SlidesView {
         if let Some(i) = self.show.take() {
             self.current = i;
         }
+        self.presenter = false;
+        self.show_started = None;
         if window.is_fullscreen() {
             window.toggle_fullscreen();
         }
@@ -843,12 +881,14 @@ impl SlidesView {
     fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let ppt = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ppt"));
         let bytes = if ppt { pureoffice_slides::ppt::export(&self.pres) } else { self.pres.save() };
+        let tables = ppt && self.pres.slides.iter().any(|s| s.shapes.iter().any(|sh| sh.kind == Kind::Table));
         match std::fs::write(&path, bytes) {
             Ok(()) => {
                 self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.path = Some(path);
                 self.dirty = false;
-                self.note = None;
+                // .ppt cannot express our table model: say so where the user saves.
+                self.note = tables.then(|| crate::settings::tr("表格已按行列文本保存（.ppt 不支持表格结构）", "Tables saved as row/column text (.ppt has no table model)").to_string().into());
                 cx.emit(DocViewEvent::Saved);
             }
             Err(e) => self.note = Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()),
@@ -861,6 +901,7 @@ impl SlidesView {
         let cmd = k.modifiers.platform || (cfg!(not(target_os = "macos")) && k.modifiers.control);
         if let Some(i) = self.show {
             let n = self.pres.slides.len();
+            eprintln!("SHOW KEY {:?}", k.key);
             match k.key.as_str() {
                 "escape" => self.end_show(window, cx),
                 "right" | "down" | "space" | "enter" | "pagedown" => {
@@ -874,6 +915,12 @@ impl SlidesView {
                 "left" | "up" | "pageup" | "backspace" => {
                     self.show = Some(i.saturating_sub(1));
                     self.begin_transition(cx);
+                }
+                "p" => {
+                    self.presenter = !self.presenter;
+                    if self.presenter {
+                        self.begin_presenter_clock(cx);
+                    }
                 }
                 "home" => {
                     self.show = Some(0);
@@ -1070,19 +1117,76 @@ impl Render for SlidesView {
             let (sw_px, sh_px) = (sw * s, sh * s);
             let kind = self.pres.slides.get(i).map(|s| s.transition).unwrap_or_default();
             let progress = self.show_anim.and_then(|(k, started, dur)| (k == kind.kind).then(|| (started.elapsed().as_secs_f32() / dur).clamp(0., 1.)));
+            use pureoffice_slides::Direction;
             let slide = match (kind.kind, progress) {
                 (TransitionKind::Fade, Some(p)) => div().w(px(sw_px)).h(px(sh_px)).opacity(p).child(slide).into_any_element(),
-                (TransitionKind::Wipe, Some(p)) => div()
-                    .w(px(sw_px)).h(px(sh_px)).overflow_hidden()
-                    .child(div().w(px(sw_px)).h(px(sh_px)).relative().child(slide))
-                    .child(div().absolute().left(px(sw_px * p)).top(px(0.)).w(px(sw_px * (1. - p))).h(px(sh_px)).bg(gpui::black()))
-                    .into_any_element(),
-                (TransitionKind::Push, Some(p)) => div()
-                    .w(px(sw_px)).h(px(sh_px)).overflow_hidden()
-                    .child(div().w(px(sw_px)).h(px(sh_px)).relative().top(px(sh_px * (1. - p))).child(slide))
-                    .into_any_element(),
+                // 擦除: a black mask shrinks as the new slide is revealed.
+                (TransitionKind::Wipe, Some(p)) => {
+                    let (dx, dy, mw, mh, mx, my): (f32, f32, f32, f32, f32, f32) = match kind.dir {
+                        Direction::Left => (0., 0., sw_px * (1. - p), sh_px, sw_px * p, 0.),
+                        Direction::Right => (-sw_px * (1. - p), 0., sw_px * (1. - p), sh_px, 0., 0.),
+                        Direction::Up => (0., 0., sw_px, sh_px * (1. - p), 0., sh_px * p),
+                        Direction::Down => (0., -sh_px * (1. - p), sw_px, sh_px * (1. - p), 0., 0.),
+                    };
+                    div()
+                        .w(px(sw_px)).h(px(sh_px)).overflow_hidden()
+                        .child(div().w(px(sw_px)).h(px(sh_px)).relative().left(px(dx)).top(px(dy)).child(slide))
+                        .child(div().absolute().left(px(mx)).top(px(my)).w(px(mw)).h(px(mh)).bg(gpui::black()))
+                        .into_any_element()
+                }
+                // 推进: the new slide slides in from the direction's opposite edge.
+                (TransitionKind::Push, Some(p)) => {
+                    let (dx, dy) = match kind.dir {
+                        Direction::Left => (sw_px * (1. - p), 0.),
+                        Direction::Right => (-sw_px * (1. - p), 0.),
+                        Direction::Up => (0., sh_px * (1. - p)),
+                        Direction::Down => (0., -sh_px * (1. - p)),
+                    };
+                    div()
+                        .w(px(sw_px)).h(px(sh_px)).overflow_hidden()
+                        .child(div().w(px(sw_px)).h(px(sh_px)).relative().left(px(dx)).top(px(dy)).child(slide))
+                        .into_any_element()
+                }
                 _ => div().w(px(sw_px)).h(px(sh_px)).child(slide).into_any_element(),
             };
+            if self.presenter {
+                // 演讲者视图: current slide | notes + next preview + clock.
+                let notes = self.pres.slides.get(i).map(|s| s.notes.clone()).unwrap_or_default();
+                let next = (i + 1 < self.pres.slides.len()).then(|| self.pres.slides[i + 1].clone());
+                let elapsed = self.show_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                let clock = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
+                // The presenter slide fits the left 68%; the panel takes the rest.
+                let s2 = (f32::from(vp.width) * 0.68 / sw).min(f32::from(vp.height) / sh);
+                let (lw, lh) = (sw * s2, sh * s2);
+                let left = div().flex_1().h_full().flex().items_center().justify_center().child(div().w(px(lw)).h(px(lh)).child(draw::slide(self, i, s2, false)));
+                let mut right = div().w(px(f32::from(vp.width) * 0.32)).h_full().flex().flex_col().gap(px(12.)).p(px(18.)).bg(rgb(0x1E1E1E));
+                right = right
+                    .child(div().text_size(px(26.)).text_color(gpui::white()).child(clock))
+                    .child(div().text_size(px(13.)).text_color(rgb(0xAAAAAA)).child(crate::settings::tr("演讲者视图 · 按 P 退出", "Presenter view · press P to exit")))
+                    .child(div().id("presenter-notes").flex_1().min_h_0().overflow_y_scroll().text_size(px(15.)).line_height(px(22.)).text_color(gpui::white()).child(if notes.is_empty() { crate::settings::tr("此页没有备注", "No notes for this slide").to_string() } else { notes }))
+                    .child(div().text_size(px(12.)).text_color(rgb(0xAAAAAA)).child(crate::settings::tr("下一张", "Next slide")))
+                    .children(next.map(|n| {
+                        let mut nx = self.current;
+                        if let Some(pos) = self.pres.slides.iter().position(|s| s.part == n.part) { nx = pos; }
+                        let s2 = (f32::from(vp.width) * 0.28) / sw;
+                        div().w(px(sw * s2)).h(px(sh * s2)).child(draw::slide(self, nx, s2, false))
+                    }));
+                let presenter = div().size_full().bg(gpui::black()).flex().child(left).child(right).on_mouse_down(MouseButton::Left, cx.listener(|v, _, _, cx| {
+                    // A click still advances, like a clicker.
+                    let n = v.pres.slides.len();
+                    if let Some(i) = v.show && i + 1 < n {
+                        v.show = Some(i + 1);
+                        v.begin_transition(cx);
+                        cx.notify();
+                    }
+                }));
+                return div()
+                    .size_full()
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(Self::on_key))
+                    .child(deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(div().occlude().w(vp.width).h(vp.height).child(presenter))).with_priority(10))
+                    .into_any_element();
+            }
             let show = div()
                 .size_full()
                 .bg(gpui::black())
@@ -1164,6 +1268,20 @@ impl Render for SlidesView {
         }
         if let Some(sel) = self.selected.and_then(|i| self.active_shape(i)) {
             let (x, y, w, h) = (sel.x as f32 * scale, sel.y as f32 * scale, sel.w as f32 * scale, sel.h as f32 * scale);
+            // 旋转手柄: a small circle above the selection top edge.
+            let (rx, ry) = Self::rotate_handle(sel, scale);
+            canvas = canvas.child(
+                div()
+                    .absolute()
+                    .left(px(rx - HANDLE / 2.))
+                    .top(px(ry - HANDLE / 2.))
+                    .size(px(HANDLE))
+                    .rounded(px(HANDLE / 2.))
+                    .bg(gpui::white())
+                    .border_1()
+                    .border_color(accent)
+                    .cursor(CursorStyle::PointingHand),
+            );
             canvas = canvas.child(div().absolute().left(px(x + w - HANDLE / 2.)).top(px(y + h - HANDLE / 2.)).size(px(HANDLE)).bg(gpui::white()).border_1().border_color(accent).cursor(CursorStyle::ResizeUpLeftDownRight));
             if self.editing && let Some((_, er, ec)) = self.edit_cell {
                 let rows = sel.table.len().max(1);
@@ -1189,7 +1307,19 @@ impl Render for SlidesView {
                 let o = o2.get();
                 let (mx, my) = (f32::from(ev.position.x - o.x), f32::from(ev.position.y - o.y));
                 let s = v.scale;
-                // The resize handle of the current selection first.
+                // The 旋转手柄 (a circle above the selection) first.
+                if let Some(shape) = v.selected.and_then(|i| v.active_shape(i)).cloned() {
+                    let (rx, ry) = Self::rotate_handle(&shape, s);
+                    if (mx - rx).powi(2) + (my - ry).powi(2) <= (HANDLE * 1.6).powi(2) {
+                        let (ccx, ccy) = ((shape.x + shape.w / 2) as f32 * s, (shape.y + shape.h / 2) as f32 * s);
+                        let start_angle = (my - ccy).atan2(mx - ccx);
+                        v.checkpoint();
+                        v.drag = Some(Drag::Rotate { center: point(px(ccx), px(ccy)), start_angle, orig: shape.rot });
+                        window.focus(&v.focus);
+                        return;
+                    }
+                }
+                // The resize handle of the current selection.
                 if let Some((sx, sy, sw, sh)) = v.selected.and_then(|i| v.pres.slides[v.current].shapes.get(i)).map(|t| (t.x, t.y, t.w, t.h)) {
                     let (hx, hy) = ((sx + sw) as f32 * s, (sy + sh) as f32 * s);
                     if (mx - hx).abs() <= HANDLE && (my - hy).abs() <= HANDLE {
@@ -1348,6 +1478,14 @@ impl Render for SlidesView {
                     Drag::Resize { start, orig } => {
                         sh.w = (orig.0 + (f32::from(ev.position.x - start.x) / s) as i64).max(12700 * 4);
                         sh.h = (orig.1 + (f32::from(ev.position.y - start.y) / s) as i64).max(12700 * 4);
+                    }
+                    Drag::Rotate { center, start_angle, orig } => {
+                        let now = (f32::from(ev.position.y) - f32::from(center.y)).atan2(f32::from(ev.position.x) - f32::from(center.x));
+                        let mut deg = orig + (now - start_angle).to_degrees();
+                        if ev.modifiers.shift {
+                            deg = (deg / 15.).round() * 15.;
+                        }
+                        sh.rot = deg.rem_euclid(360.);
                     }
                 }
                 sh.dirty = true;

@@ -1,0 +1,11 @@
+move 40 700
+wait 2500
+pick /tmp/demo.ppt
+click 58 141
+wait 2500
+drag 610 430 640 450
+wait 400
+key cmd-s
+wait 900
+shot slides-ppt-save-note
+quit

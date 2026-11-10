@@ -1,0 +1,15 @@
+move 40 700
+wait 2500
+pick /tmp/slides-demo.pptx
+click 58 141
+wait 2500
+shot slides-grad-shadow
+shot slides-freeform
+key f5
+wait 900
+key p
+wait 1400
+shot slides-presenter
+key escape
+wait 500
+quit

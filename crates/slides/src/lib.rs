@@ -82,6 +82,26 @@ impl TextBody {
     }
 }
 
+/// 渐变填充: two or more stops, an angle in degrees, linear (or radial).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Gradient {
+    /// (colour, position 0..1)
+    pub stops: Vec<(Rgb, f32)>,
+    pub angle: f32,
+    pub radial: bool,
+}
+
+/// 阴影: `a:effectLst/a:outerShdw`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowSpec {
+    pub color: Rgb,
+    /// EMU
+    pub blur: i64,
+    pub dist: i64,
+    /// Degrees.
+    pub dir: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Shape,
@@ -108,6 +128,13 @@ pub struct Shape {
     pub flip_h: bool,
     pub flip_v: bool,
     pub fill: Option<Rgb>,
+    /// 渐变填充; takes precedence over `fill` when set.
+    pub fill_grad: Option<Gradient>,
+    /// 外阴影.
+    pub shadow: Option<ShadowSpec>,
+    /// 自由曲线 (`a:custGeom`): polyline in normalized frame coordinates
+    /// (0..1 of the shape's box); cubic segments keep only their endpoints.
+    pub path: Option<Vec<(f32, f32)>>,
     pub line: Option<(Rgb, f32)>,
     /// An arrowhead at the line's end (a:tailEnd).
     pub arrow: bool,
@@ -131,7 +158,17 @@ pub struct Shape {
 
 impl Shape {
     pub fn new(id: u32, name: &str, geom: &str, (x, y, w, h): (i64, i64, i64, i64)) -> Shape {
-        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, line: None, arrow: false, text: None, ph: None, image: None, embed: None, table: vec![], table_cols: vec![], children: vec![], raw: String::new(), dirty: true, restyled: true }
+        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, shadow: None, path: None, line: None, arrow: false, text: None, ph: None, image: None, embed: None, table: vec![], table_cols: vec![], children: vec![], raw: String::new(), dirty: true, restyled: true }
+    }
+
+    /// A shape kept verbatim from `xml` (used for tests and for shapes the model
+    /// only partly understands, e.g. 自由曲线).
+    pub fn from_xml(id: u32, name: &str, xml: &str) -> Shape {
+        let mut s = Shape::new(id, name, "rect", (0, 0, 1, 1));
+        s.raw = xml.into();
+        s.dirty = false;
+        s.restyled = false;
+        s
     }
 }
 
@@ -145,16 +182,46 @@ pub enum TransitionKind {
     Push,
 }
 
+/// 切换方向: `p:wipe/@dir` / `p:push/@dir`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Direction {
+    #[default]
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Direction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Direction::Left => "l",
+            Direction::Right => "r",
+            Direction::Up => "u",
+            Direction::Down => "d",
+        }
+    }
+    fn parse(v: Option<&str>) -> Direction {
+        match v {
+            Some("r") => Direction::Right,
+            Some("u") => Direction::Up,
+            Some("d") => Direction::Down,
+            _ => Direction::Left,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transition {
     pub kind: TransitionKind,
     /// Seconds (p:transition/@spd: slow 1.0, med 0.45, fast 0.25).
     pub speed: f32,
+    pub dir: Direction,
 }
 
 impl Default for Transition {
     fn default() -> Self {
-        Transition { kind: TransitionKind::None, speed: 0.45 }
+        Transition { kind: TransitionKind::None, speed: 0.45, dir: Direction::Left }
     }
 }
 
@@ -765,6 +832,67 @@ fn read_text(tb: &El, ctx: &Ctx, ph: Option<(&str, Option<u32>)>, style_color: O
     TextBody { paras, anchor, scale, color: style_color.or_else(|| ctx.theme.color("tx1")).unwrap_or(0) }
 }
 
+/// `a:custGeom` → polyline points normalized to the shape's frame.
+fn read_cust_geom(sppr: Option<&El>) -> Option<Vec<(f32, f32)>> {
+    let path = sppr?.el("custGeom")?.path(&["pathLst", "path"])?;
+    let w = path.int("w").unwrap_or(1).max(1) as f32;
+    let h = path.int("h").unwrap_or(1).max(1) as f32;
+    let mut pts: Vec<(f32, f32)> = vec![];
+    let push = |e: &El, pts: &mut Vec<(f32, f32)>| {
+        if let Some(p) = e.el("pt") {
+            let x = p.int("x").unwrap_or(0) as f32 / w;
+            let y = p.int("y").unwrap_or(0) as f32 / h;
+            pts.push((x, y));
+        }
+    };
+    for k in &path.kids {
+        match k.local() {
+            "moveTo" | "lnTo" | "cubicBezTo" | "quadBezTo" => push(k, &mut pts),
+            "close" => {
+                if let Some(first) = pts.first().copied() {
+                    pts.push(first);
+                }
+            }
+            _ => {}
+        }
+    }
+    (pts.len() >= 2).then_some(pts)
+}
+
+/// `a:gradFill` → Gradient (stops + linear angle / radial flag).
+fn read_grad(sppr: Option<&El>, theme: &Theme) -> Option<Gradient> {
+    let g = sppr?.el("gradFill")?;
+    let stops: Vec<(Rgb, f32)> = g
+        .el("gsLst")
+        .map(|l| {
+            l.els("gs")
+                .filter_map(|gs| {
+                    let pos = gs.int("pos").map(|p| p as f32 / 100000.).unwrap_or(0.);
+                    color(gs, theme).map(|c| (c, pos))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if stops.is_empty() {
+        return None;
+    }
+    let angle = g.el("lin").and_then(|l| l.int("ang")).map(|a| a as f32 / 60000.).unwrap_or(0.);
+    Some(Gradient { stops, angle, radial: g.el("path").is_some() })
+}
+
+/// `a:effectLst/a:outerShdw` → ShadowSpec.
+fn read_shadow(sppr: Option<&El>, theme: &Theme) -> Option<ShadowSpec> {
+    let sh = sppr?.el("effectLst")?.el("outerShdw")?;
+    let color = sh.el("srgbClr").and_then(|c| c.attr("val")).and_then(|v| u32::from_str_radix(v, 16).ok()).unwrap_or(0);
+    let _ = theme;
+    Some(ShadowSpec {
+        color,
+        blur: sh.int("blurRad").unwrap_or(0),
+        dist: sh.int("dist").unwrap_or(0),
+        dir: sh.int("dir").map(|d| d as f32 / 60000.).unwrap_or(45.),
+    })
+}
+
 fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
     let raw = src.get(e.span.0..e.span.1).unwrap_or("").to_string();
     let nv = e.kids.iter().find(|k| k.local().starts_with("nv"));
@@ -789,10 +917,11 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
     let flag = |a: &str| own_xfrm.and_then(|x| x.attr(a)).is_some_and(|v| v == "1" || v == "true");
     let (flip_h, flip_v) = (flag("flipH"), flag("flipV"));
     let arrow = ln.and_then(|l| l.el("tailEnd")).and_then(|t| t.attr("type")).is_some_and(|t| t != "none");
-    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, line, arrow, text: None, ph: ph.clone(), image: None, embed: None, table: vec![], table_cols: vec![], children: vec![], raw, dirty: false, restyled: false };
+    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, fill_grad: read_grad(sppr, ctx.theme), shadow: read_shadow(sppr, ctx.theme), path: None, line, arrow, text: None, ph: ph.clone(), image: None, embed: None, table: vec![], table_cols: vec![], children: vec![], raw, dirty: false, restyled: false };
     match e.local() {
         "sp" | "cxnSp" => {
             s.text = e.el("txBody").map(|t| read_text(t, ctx, ph.as_ref().map(|(a, b)| (a.as_str(), *b)), style_text));
+            s.path = read_cust_geom(sppr);
         }
         "pic" => {
             s.kind = Kind::Picture;
@@ -874,16 +1003,16 @@ fn read_transition(root: &El) -> Transition {
         Some("fast") => 0.25,
         _ => 0.45,
     };
-    let kind = if t.el("fade").is_some() {
-        TransitionKind::Fade
-    } else if t.el("wipe").is_some() {
-        TransitionKind::Wipe
-    } else if t.el("push").is_some() {
-        TransitionKind::Push
+    let (kind, dir) = if t.el("fade").is_some() {
+        (TransitionKind::Fade, Direction::Left)
+    } else if let Some(w) = t.el("wipe") {
+        (TransitionKind::Wipe, Direction::parse(w.attr("dir")))
+    } else if let Some(p) = t.el("push") {
+        (TransitionKind::Push, Direction::parse(p.attr("dir")))
     } else {
-        TransitionKind::None
+        (TransitionKind::None, Direction::Left)
     };
-    Transition { kind, speed }
+    Transition { kind, speed, dir }
 }
 
 fn transition_xml(t: Transition) -> String {
@@ -891,8 +1020,8 @@ fn transition_xml(t: Transition) -> String {
     match t.kind {
         TransitionKind::None => String::new(),
         TransitionKind::Fade => format!(r#"<p:transition spd="{spd}"><p:fade/></p:transition>"#),
-        TransitionKind::Wipe => format!(r#"<p:transition spd="{spd}"><p:wipe dir="l"/></p:transition>"#),
-        TransitionKind::Push => format!(r#"<p:transition spd="{spd}"><p:push dir="u"/></p:transition>"#),
+        TransitionKind::Wipe => format!(r#"<p:transition spd="{spd}"><p:wipe dir="{}"/></p:transition>"#, t.dir.as_str()),
+        TransitionKind::Push => format!(r#"<p:transition spd="{spd}"><p:push dir="{}"/></p:transition>"#, t.dir.as_str()),
     }
 }
 
@@ -974,12 +1103,41 @@ fn txbody_xml(t: &TextBody, tag: &str) -> String {
     s
 }
 
+fn grad_xml(g: &Gradient) -> String {
+    if g.stops.is_empty() {
+        return String::new();
+    }
+    let gs: String = g.stops.iter().map(|(c, pos)| format!(r#"<a:gs pos="{}"><a:srgbClr val="{}"/></a:gs>"#, (*pos * 100000.).round() as i64, hex(*c))).collect();
+    let tail = if g.radial {
+        r#"<a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>"#.to_string()
+    } else {
+        format!(r#"<a:lin ang="{}" scaled="1"/>"#, (g.angle.rem_euclid(360.) * 60000.) as i64)
+    };
+    format!(r#"<a:gradFill rotWithShape="1"><a:gsLst>{gs}</a:gsLst>{tail}</a:gradFill>"#)
+}
+
+fn shadow_xml(sh: &ShadowSpec) -> String {
+    format!(
+        r#"<a:effectLst><a:outerShdw blurRad="{}" dist="{}" dir="{}" algn="ctr" rotWithShape="0"><a:srgbClr val="{}"><a:alpha val="60000"/></a:srgbClr></a:outerShdw></a:effectLst>"#,
+        sh.blur,
+        sh.dist,
+        (sh.dir.rem_euclid(360.) * 60000.) as i64,
+        hex(sh.color)
+    )
+}
+
 fn sppr_xml(s: &Shape) -> String {
-    let fill = match s.fill { Some(c) => format!(r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#, hex(c)), None if s.ph.is_none() && s.kind == Kind::Shape => "<a:noFill/>".into(), None => String::new() };
+    let fill = match (s.fill_grad.as_ref(), s.fill) {
+        (Some(g), _) if !g.stops.is_empty() => grad_xml(g),
+        (_, Some(c)) => format!(r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#, hex(c)),
+        _ if s.ph.is_none() && s.kind == Kind::Shape => "<a:noFill/>".into(),
+        _ => String::new(),
+    };
     let tail = if s.arrow { r#"<a:tailEnd type="triangle"/>"# } else { "" };
     let ln = match s.line { Some((c, w)) => format!(r#"<a:ln w="{}"><a:solidFill><a:srgbClr val="{}"/></a:solidFill>{tail}</a:ln>"#, (w * EMU_PER_PT as f32) as i64, hex(c)), None if s.restyled && s.kind == Kind::Shape => "<a:ln><a:noFill/></a:ln>".into(), None => String::new() };
     let geom = if s.geom == "custom" { String::new() } else { format!(r#"<a:prstGeom prst="{}"><a:avLst/></a:prstGeom>"#, esc(&s.geom)) };
-    format!("<p:spPr>{}{geom}{fill}{ln}</p:spPr>", xfrm_xml(s))
+    let eff = s.shadow.map(|sh| shadow_xml(&sh)).unwrap_or_default();
+    format!("<p:spPr>{}{geom}{fill}{ln}{eff}</p:spPr>", xfrm_xml(s))
 }
 
 /// A shape's XML: the original when untouched; otherwise the original with

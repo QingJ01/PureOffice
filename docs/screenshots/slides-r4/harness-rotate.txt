@@ -1,0 +1,12 @@
+move 40 700
+wait 2500
+pick /tmp/slides-demo.pptx
+click 58 141
+wait 2500
+click 860 345
+wait 500
+shot slides-rotate-handle
+drag 889 280 950 320
+wait 600
+shot slides-rotated
+quit

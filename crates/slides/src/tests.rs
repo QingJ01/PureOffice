@@ -166,14 +166,15 @@ fn speaker_notes_round_trip() {
 #[test]
 fn transition_round_trips() {
     let mut p = Presentation::new();
-    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45 };
+    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left };
     p.slides[0].dirty = true;
     let mut q = Presentation::open(&p.save()).unwrap();
-    assert_eq!(q.slides[0].transition, Transition { kind: TransitionKind::Fade, speed: 0.45 });
-    q.slides[0].transition = Transition { kind: TransitionKind::Wipe, speed: 1.0 };
+    assert_eq!(q.slides[0].transition, Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left });
+    q.slides[0].transition = Transition { kind: TransitionKind::Wipe, speed: 1.0, dir: Direction::Right };
     q.slides[0].dirty = true;
     let r = Presentation::open(&q.save()).unwrap();
     assert_eq!(r.slides[0].transition.kind, TransitionKind::Wipe);
+    assert_eq!(r.slides[0].transition.dir, Direction::Right, "wipe direction survives");
     // Clearing writes no transition element at all.
     let mut r = r;
     r.slides[0].transition = Transition::default();
@@ -209,6 +210,13 @@ fn table_round_trips() {
     t.kind = Kind::Table;
     t.table = vec![vec![text("A", 18.), text("B", 18.)], vec![text("1", 18.), text("2", 18.)]];
     p.slides[0].shapes.push(t);
+    let mut grad = Shape::new(41, "渐变椭圆", "ellipse", (6_400_000, 1_400_000, 3_400_000, 1_600_000));
+    grad.fill_grad = Some(Gradient { stops: vec![(0x2B6CD8, 0.0), (0xF2A900, 1.0)], angle: 30., radial: false });
+    grad.shadow = Some(ShadowSpec { color: 0x000000, blur: 60000, dist: 45000, dir: 45. });
+    grad.rot = 20.;
+    p.slides[0].shapes.push(grad);
+    let tri = r#"<p:sp><p:nvSpPr><p:cNvPr id="61" name="自由曲线 1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="6000000" y="3200000"/><a:ext cx="3600000" cy="2250000"/></a:xfrm><a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="0" b="0"/><a:pathLst><a:path w="3600000" h="2250000"><a:moveTo><a:pt x="1800000" y="0"/></a:moveTo><a:lnTo><a:pt x="3600000" y="2250000"/></a:lnTo><a:lnTo><a:pt x="0" y="2250000"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom><a:solidFill><a:srgbClr val="00A86B"/></a:solidFill></p:spPr></p:sp>"#;
+    p.slides[0].shapes.push(Shape::from_xml(61, "自由曲线 1", tri));
     p.slides[0].dirty = true;
     let q = Presentation::open(&p.save()).unwrap();
     let t = q.slides[0].shapes.iter().find(|s| s.kind == Kind::Table).expect("table survives");
@@ -226,7 +234,7 @@ fn table_round_trips() {
 fn write_demo_deck() {
     let Ok(path) = std::env::var("SLIDES_DEMO_DECK") else { return };
     let mut p = Presentation::new();
-    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45 };
+    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left };
     let mut g = Shape::new(10, "组合 1", "rect", (900_000, 1_400_000, 4_200_000, 1_600_000));
     g.kind = Kind::Group;
     let mut a = Shape::new(11, "矩形 2", "roundRect", (1_000_000, 1_500_000, 1_800_000, 1_300_000));
@@ -243,11 +251,18 @@ fn write_demo_deck() {
         vec![text("利润总额", 16.), text("102%", 16.)],
     ];
     p.slides[0].shapes.push(t);
+    let mut grad = Shape::new(41, "渐变椭圆", "ellipse", (6_400_000, 1_400_000, 3_400_000, 1_600_000));
+    grad.fill_grad = Some(Gradient { stops: vec![(0x2B6CD8, 0.0), (0xF2A900, 1.0)], angle: 30., radial: false });
+    grad.shadow = Some(ShadowSpec { color: 0x000000, blur: 60000, dist: 45000, dir: 45. });
+    grad.rot = 20.;
+    p.slides[0].shapes.push(grad);
+    let tri = r#"<p:sp><p:nvSpPr><p:cNvPr id="61" name="自由曲线 1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="6000000" y="3200000"/><a:ext cx="3600000" cy="2250000"/></a:xfrm><a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="0" b="0"/><a:pathLst><a:path w="3600000" h="2250000"><a:moveTo><a:pt x="1800000" y="0"/></a:moveTo><a:lnTo><a:pt x="3600000" y="2250000"/></a:lnTo><a:lnTo><a:pt x="0" y="2250000"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom><a:solidFill><a:srgbClr val="00A86B"/></a:solidFill></p:spPr></p:sp>"#;
+    p.slides[0].shapes.push(Shape::from_xml(61, "自由曲线 1", tri));
     p.slides[0].dirty = true;
     let w = p.add_slide(None, None);
-    p.slides[w].transition = Transition { kind: TransitionKind::Wipe, speed: 0.6 };
+    p.slides[w].transition = Transition { kind: TransitionKind::Wipe, speed: 0.6, dir: Direction::Down };
     let psh = p.add_slide(None, None);
-    p.slides[psh].transition = Transition { kind: TransitionKind::Push, speed: 0.6 };
+    p.slides[psh].transition = Transition { kind: TransitionKind::Push, speed: 0.6, dir: Direction::Left };
     // Full-bleed coloured slides so the animation is visible in the harness.
     for (ix, color, label) in [(w, 0x2B6CD8, "擦除 Wipe"), (psh, 0xE81123, "推进 Push")] {
         let mut r = Shape::new(30 + ix as u32, "色块", "rect", (0, 0, p.size.0, p.size.1));
@@ -285,6 +300,11 @@ fn table_column_widths_round_trip() {
     t.table = vec![vec![text("A", 16.), text("B", 16.), text("C", 16.)]];
     t.table_cols = vec![1_000_000, 2_000_000, 3_000_000];
     p.slides[0].shapes.push(t);
+    let mut grad = Shape::new(41, "渐变椭圆", "ellipse", (6_400_000, 1_400_000, 3_400_000, 1_600_000));
+    grad.fill_grad = Some(Gradient { stops: vec![(0x2B6CD8, 0.0), (0xF2A900, 1.0)], angle: 30., radial: false });
+    grad.shadow = Some(ShadowSpec { color: 0x000000, blur: 60000, dist: 45000, dir: 45. });
+    grad.rot = 20.;
+    p.slides[0].shapes.push(grad);
     p.slides[0].dirty = true;
     let q = Presentation::open(&p.save()).unwrap();
     let t = q.slides[0].shapes.iter().find(|s| s.kind == Kind::Table).expect("table");
@@ -308,4 +328,111 @@ fn nested_groups_round_trip() {
     let inner = g.children.iter().find(|s| s.kind == Kind::Group).expect("inner group");
     assert_eq!(inner.children.len(), 1);
     assert_eq!(inner.children[0].geom, "ellipse");
+}
+
+#[test]
+fn gradient_and_shadow_round_trip() {
+    let mut p = Presentation::new();
+    let mut s = Shape::new(40, "渐变形状", "roundRect", (1_000_000, 1_000_000, 3_000_000, 2_000_000));
+    s.fill = Some(0x2B6CD8);
+    s.fill_grad = Some(Gradient { stops: vec![(0x2B6CD8, 0.0), (0xE81123, 1.0)], angle: 45., radial: false });
+    s.shadow = Some(ShadowSpec { color: 0x000000, blur: 40000, dist: 30000, dir: 45. });
+    p.slides[0].shapes.push(s);
+    p.slides[0].dirty = true;
+    let q = Presentation::open(&p.save()).unwrap();
+    let s = q.slides[0].shapes.iter().find(|s| s.name == "渐变形状").expect("shape");
+    let g = s.fill_grad.as_ref().expect("gradient survives");
+    assert_eq!(g.stops.len(), 2);
+    assert_eq!(g.stops[0].0, 0x2B6CD8);
+    assert_eq!(g.stops[1].0, 0xE81123);
+    assert!((g.angle - 45.).abs() < 0.1, "angle {}", g.angle);
+    assert!(!g.radial);
+    let sh = s.shadow.expect("shadow survives");
+    assert_eq!((sh.blur, sh.dist), (40000, 30000));
+}
+
+#[test]
+fn freeform_cust_geom_round_trips() {
+    // A triangle drawn with a:custGeom, kept verbatim on save and read back
+    // into the model's polyline.
+    let raw = r#"<p:sp><p:nvSpPr><p:cNvPr id="60" name="自由曲线 1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="3000000" cy="2000000"/></a:xfrm><a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="0" b="0"/><a:pathLst><a:path w="3000000" h="2000000"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="3000000" y="0"/></a:lnTo><a:lnTo><a:pt x="1500000" y="2000000"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom><a:solidFill><a:srgbClr val="2B6CD8"/></a:solidFill></p:spPr></p:sp>"#;
+    let mut p = Presentation::new();
+    p.slides[0].shapes.push(Shape::from_xml(60, "自由曲线 1", raw));
+    p.slides[0].dirty = true;
+    let q = Presentation::open(&p.save()).unwrap();
+    let s = q.slides[0].shapes.iter().find(|s| s.name == "自由曲线 1").expect("freeform");
+    let path = s.path.as_ref().expect("custGeom path");
+    assert_eq!(path.len(), 4, "triangle + closing point: {path:?}");
+    assert!((path[0].0).abs() < 0.001 && (path[0].1).abs() < 0.001);
+    assert!((path[1].0 - 1.0).abs() < 0.001);
+    assert!((path[3].0).abs() < 0.001, "closes back to the start");
+}
+
+#[test]
+fn ppt_keeps_table_cell_text() {
+    // .ppt cannot express our table model (no OfficeArt table writer): the
+    // exporter flattens it to a text box, but every cell text must survive.
+    let mut p = Presentation::new();
+    let mut t = Shape::new(2, "表格 1", "rect", (1_000_000, 1_000_000, 4_000_000, 2_000_000));
+    t.kind = Kind::Table;
+    t.table = vec![vec![text("指标", 16.), text("完成率", 16.)], vec![text("营业收入", 16.), text("98%", 16.)]];
+    p.slides[0].shapes.push(t);
+    p.slides[0].dirty = true;
+    let q = ppt::import(&ppt::export(&p)).expect("ppt import");
+    let all: String = q.slides[0]
+        .shapes
+        .iter()
+        .filter_map(|s| s.text.as_ref())
+        .map(|t| t.plain())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for cell in ["指标", "完成率", "营业收入", "98%"] {
+        assert!(all.contains(cell), "cell {cell} lost: {all}");
+    }
+}
+
+#[test]
+fn ppt_keeps_transitions_and_groups() {
+    let mut p = Presentation::new();
+    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left };
+    let mut g = Shape::new(10, "组合 1", "rect", (1_000_000, 1_000_000, 4_000_000, 2_000_000));
+    g.kind = Kind::Group;
+    let mut a = Shape::new(11, "a", "rect", (1_100_000, 1_100_000, 1_500_000, 1_000_000));
+    a.fill = Some(0x2B6CD8);
+    let mut b = Shape::new(12, "b", "ellipse", (3_000_000, 1_200_000, 1_200_000, 900_000));
+    b.fill = Some(0xE81123);
+    g.children = vec![a, b];
+    p.slides[0].shapes.push(g);
+    p.slides[0].dirty = true;
+    let q = ppt::import(&ppt::export(&p)).expect("ppt import");
+    assert_eq!(q.slides[0].transition.kind, TransitionKind::Fade, "transition written");
+    let groups: Vec<&Shape> = q.slides[0].shapes.iter().filter(|s| s.kind == Kind::Group).collect();
+    assert_eq!(groups.len(), 1, "group container preserved");
+    assert_eq!(groups[0].children.len(), 2);
+    let rect = groups[0].children.iter().find(|c| c.geom == "rect").expect("rect child");
+    assert!((rect.x - 1_100_000).abs() < 5000, "child offset kept: {}", rect.x);
+}
+
+/// Writes a .ppt fixture for the QuickLook check:
+/// `SLIDES_DEMO_PPT=/tmp/demo.ppt cargo test --release -p pureoffice_slides write_demo_ppt -- --ignored`
+#[test]
+#[ignore]
+fn write_demo_ppt() {
+    let Ok(path) = std::env::var("SLIDES_DEMO_PPT") else { return };
+    let mut p = Presentation::new();
+    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left };
+    let mut g = Shape::new(10, "组合 1", "rect", (1_000_000, 1_400_000, 4_200_000, 1_600_000));
+    g.kind = Kind::Group;
+    let mut a = Shape::new(11, "矩形 2", "roundRect", (1_100_000, 1_500_000, 1_800_000, 1_300_000));
+    a.fill = Some(0x2B6CD8);
+    let mut b = Shape::new(12, "椭圆 3", "ellipse", (3_100_000, 1_600_000, 1_700_000, 1_200_000));
+    b.fill = Some(0xE81123);
+    g.children = vec![a, b];
+    p.slides[0].shapes.push(g);
+    let mut t = Shape::new(20, "表格 1", "rect", (900_000, 3_600_000, 5_600_000, 2_100_000));
+    t.kind = Kind::Table;
+    t.table = vec![vec![text("指标", 16.), text("完成率", 16.)], vec![text("营业收入", 16.), text("98%", 16.)]];
+    p.slides[0].shapes.push(t);
+    p.slides[0].dirty = true;
+    std::fs::write(&path, ppt::export(&p)).expect("write ppt");
 }

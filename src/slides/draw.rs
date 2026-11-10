@@ -62,15 +62,43 @@ fn shape(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool) -> AnyElement 
         Kind::Shape => {}
     }
     let boxy = matches!(s.geom.as_str(), "rect" | "roundRect" | "ellipse" | "flowChartConnector" | "flowChartAlternateProcess" | "snipRoundRect" | "round2SameRect" | "round1Rect" | "custom");
-    let path = (!boxy || s.rot != 0. || s.flip_h || s.flip_v).then(|| geom::outline(if s.geom == "custom" { "rect" } else { &s.geom }, w, h)).flatten();
+    // 自由曲线: the model's normalized polyline, painted like a preset outline.
+    let custom: Option<geom::Outline> = s.path.as_ref().map(|pts| geom::Outline {
+        pts: pts.iter().map(|(x, y)| (x * w, y * h)).collect(),
+        closed: true,
+    });
+    let path = custom.or_else(|| (!boxy || s.rot != 0. || s.flip_h || s.flip_v).then(|| geom::outline(if s.geom == "custom" { "rect" } else { &s.geom }, w, h)).flatten());
     if let Some(o) = path {
         // Preset outline (or a turned box): painted as a path in the frame.
         let o = geom::transform(&o, w, h, s.rot, s.flip_h, s.flip_v);
         let (fill, line, arrow) = (s.fill.filter(|_| o.closed), s.line.map(|(c, lw)| (c, (lw * EMU_PER_PT as f32 * scale).max(0.75))), s.arrow);
         el = el.child(canvas(|_, _, _| {}, move |b, _, window, _| paint_outline(&o, b.origin, fill, line, arrow, window)).absolute().top_0().left_0().size_full());
     } else {
-        if let Some(f) = s.fill {
-            el = el.bg(rgb_of(f));
+        // 阴影 first (behind the fill), then 渐变/纯色 fill.
+        if let Some(sh) = s.shadow {
+            let d = sh.dist as f32 * scale;
+            let r = sh.dir.to_radians();
+            el = el.shadow(vec![BoxShadow {
+                color: rgb_of(sh.color).opacity(0.55),
+                offset: point(px(d * r.cos()), px(d * r.sin())),
+                blur_radius: px((sh.blur as f32 * scale).max(1.)),
+                spread_radius: px(0.),
+            }]);
+        }
+        match (&s.fill_grad, s.fill) {
+            (Some(g), _) if g.stops.len() >= 2 => {
+                // DrawingML: 0° points east; GPUI's 0° points up.
+                let a = g.stops[0];
+                let b = *g.stops.last().unwrap();
+                el = el.bg(linear_gradient(
+                    g.angle + 90.,
+                    linear_color_stop(rgb_of(a.0), a.1),
+                    linear_color_stop(rgb_of(b.0), b.1),
+                ));
+            }
+            (Some(g), _) if !g.stops.is_empty() => el = el.bg(rgb_of(g.stops[0].0)),
+            (_, Some(f)) => el = el.bg(rgb_of(f)),
+            _ => {}
         }
         if let Some((c, lw)) = s.line {
             let px_w = (lw * EMU_PER_PT as f32 * scale).max(0.5);
