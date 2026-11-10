@@ -972,6 +972,204 @@ impl Core {
         self.insert_object(InlineKind::DocLink(l.clone()))
     }
 
+    /// 插入脚注/尾注 (`InlineKind::Note`) at the caret; superscript like docx.
+    pub fn insert_note(&mut self, end: bool, body: &str) -> Option<Pos> {
+        self.insert_object(InlineKind::Note(crate::model::NoteBody { end, body: RichText::plain(body) }))
+    }
+
+    /// The footnote/endnote at `p` (body text for the editor dialog).
+    pub fn note_at(&self, p: Pos) -> Option<crate::model::NoteBody> {
+        match &self.object_at(p)?.kind {
+            InlineKind::Note(n) => Some(n.clone()),
+            _ => None,
+        }
+    }
+
+    /// Replace the note body at `p` (one undo step).
+    pub fn set_note_body(&mut self, p: Pos, body: &str) {
+        let Some(n) = self.note_at(p) else { return };
+        if n.body.text == body {
+            return;
+        }
+        self.set_object(p, InlineKind::Note(crate::model::NoteBody { end: n.end, body: RichText::plain(body) }));
+    }
+
+    // ---------- 修订 (tracked changes) ----------
+
+    /// Every text-holding block id, deepest-first not needed — review ops
+    /// rebuild texts only (id order irrelevant).
+    fn text_block_ids(&self) -> Vec<BlockId> {
+        fn walk(bs: &[Block], out: &mut Vec<BlockId>) {
+            for b in bs {
+                if b.kind.has_text() || matches!(b.kind, BlockKind::Callout { .. } | BlockKind::Section { .. }) {
+                    out.push(b.id);
+                }
+                walk(&b.children, out);
+                if let BlockKind::Table(t) = &b.kind {
+                    for row in &t.rows {
+                        for cell in row {
+                            walk(&cell.blocks, out);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(&self.doc.blocks, &mut out);
+        out
+    }
+
+    /// Accept (`ins` kept, `del` removed) or reject (`ins` removed, `del`
+    /// kept) every tracked change; `accept = false` is 拒绝. Marks that kept
+    /// their text lose `tracked`. Returns how many run spans changed.
+    pub fn review_all(&mut self, accept: bool) -> usize {
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let mut n = 0;
+        for id in self.text_block_ids() {
+            let Some(t) = self.text_of(id).cloned() else { continue };
+            let mut out = RichText::default();
+            let mut changed = false;
+            for (r, m) in t.spans() {
+                let seg = &t.text[r];
+                match m.tracked.as_ref().map(|t| t.kind) {
+                    Some(crate::model::TrackKind::Del) if accept => changed = true, // drop the deleted text
+                    Some(crate::model::TrackKind::Ins) if !accept => changed = true, // drop the inserted text
+                    Some(_) => {
+                        let mut m = m.clone();
+                        m.tracked = None;
+                        out.push(seg, m);
+                        changed = true;
+                    }
+                    None => out.push(seg, m.clone()),
+                }
+            }
+            if changed {
+                n += 1;
+                if let Some(t) = self.text_mut(id) {
+                    *t = out;
+                }
+            }
+        }
+        if n > 0 {
+            self.fix_selection();
+        }
+        n
+    }
+
+    /// The tracked-change kind at `p`, for 接受/拒绝 button state.
+    pub fn tracked_at(&self, p: Pos) -> Option<crate::model::TrackKind> {
+        let t = self.text_of(p.block)?;
+        let (_, m) = t.spans().find(|(r, _)| r.start <= p.offset && p.offset < r.end)?;
+        m.tracked.as_ref().map(|t| t.kind)
+    }
+
+    /// Accept/reject the tracked change covering `p` (its whole `w:id` when
+    /// set, else the contiguous same-kind range). Keeps caret sane via
+    /// fix_selection.
+    pub fn review_at(&mut self, p: Pos, accept: bool) -> bool {
+        let Some(t) = self.text_of(p.block).cloned() else { return false };
+        let Some((_, m0)) = t.spans().find(|(r, _)| r.start <= p.offset && p.offset < r.end) else { return false };
+        let Some(tr) = m0.tracked.clone() else { return false };
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        // The same change: matching w:id when present, else every tracked
+        // span of the same kind in this paragraph (no-id import writes only
+        // put contiguous runs under one change anyway).
+        let mut out = RichText::default();
+        for (r, m) in t.spans() {
+            let same = m.tracked.as_ref().is_some_and(|o| {
+                if !tr.id.is_empty() && !o.id.is_empty() { o.id == tr.id && o.kind == tr.kind } else { o.kind == tr.kind }
+            });
+            let seg = &t.text[r.clone()];
+            match (m.tracked.as_ref().map(|t| t.kind), same) {
+                (Some(crate::model::TrackKind::Del), true) if accept => {}
+                (Some(crate::model::TrackKind::Ins), true) if !accept => {}
+                (_, true) => {
+                    let mut m = m.clone();
+                    m.tracked = None;
+                    out.push(seg, m);
+                }
+                _ => out.push(seg, m.clone()),
+            }
+        }
+        if let Some(t) = self.text_mut(p.block) {
+            *t = out;
+        }
+        self.fix_selection();
+        true
+    }
+
+    /// Any tracked change left in the doc (toolbar badge / accept-all state).
+    pub fn has_tracked(&self) -> bool {
+        self.text_block_ids().iter().any(|id| {
+            self.text_of(*id).is_some_and(|t| t.spans().any(|(_, m)| m.tracked.is_some()))
+        })
+    }
+
+    // ---------- 分节符 ----------
+
+    /// Insert a 分节符 (next-page Section break) at the caret and land the
+    /// caret in a fresh paragraph after it. The new section inherits the
+    /// document page setup when `doc_page` is given.
+    pub fn insert_section_break(&mut self, setup: crate::page::PageSetup) -> Option<BlockId> {
+        // Top-level only — docx sections don't nest in cells or containers.
+        if self.path(self.sel.head.block).is_none_or(|p| p.len() != 1) {
+            return None;
+        }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let p = self.delete_selection_inner();
+        let sec = Block::new(BlockKind::Section { setup: Box::new(setup), raw: String::new() }, RichText::default());
+        let sec_id = sec.id;
+        let next = Block::text("");
+        let next_id = next.id;
+        self.insert_after(p.block, sec);
+        self.insert_after(sec_id, next);
+        self.sel = Selection::caret(Pos::new(next_id, 0));
+        Some(next_id)
+    }
+
+    /// The Section block's setup (for the 页面设置 dialog).
+    pub fn section_setup(&self, id: BlockId) -> Option<crate::page::PageSetup> {
+        match &self.block(id)?.kind {
+            BlockKind::Section { setup, .. } => Some((**setup).clone()),
+            _ => None,
+        }
+    }
+
+    /// Edit a Section block's page setup; clears the preserved raw sectPr
+    /// so the export regenerates it from `setup`.
+    pub fn set_section_page(&mut self, id: BlockId, setup: crate::page::PageSetup) {
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if let Some(b) = self.block_mut(id)
+            && let BlockKind::Section { setup: s, raw } = &mut b.kind
+        {
+            **s = setup;
+            raw.clear();
+        }
+    }
+
+    /// Set an Image block's text wrap (None = 嵌入型 inline).
+    pub fn set_image_wrap(&mut self, id: BlockId, wrap: Option<crate::model::ImageWrap>) {
+        if !matches!(self.block(id).map(|b| &b.kind), Some(BlockKind::Image { .. })) || self.image_wrap(id) == wrap {
+            return;
+        }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if let Some(b) = self.block_mut(id)
+            && let BlockKind::Image { wrap: w, .. } = &mut b.kind
+        {
+            *w = wrap;
+        }
+    }
+
+    /// The image's wrap kind, for the 环绕 menu's checkmark.
+    pub fn image_wrap(&self, id: BlockId) -> Option<crate::model::ImageWrap> {
+        if let BlockKind::Image { wrap, .. } = &self.block(id)?.kind { *wrap } else { None }
+    }
+
     fn insert_object(&mut self, kind: InlineKind) -> Option<Pos> {
         self.checkpoint(EditKind::Other);
         self.break_coalescing();

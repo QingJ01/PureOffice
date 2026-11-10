@@ -651,12 +651,22 @@ pub fn build_runs(
                 hl_italic = *it;
             }
             let in_marked = marked.is_some_and(|mr| mr.start <= a && b <= mr.end && mr.start < mr.end);
+            // 修订 (task-30): ins underlines in the accent colour, del strikes
+            // red (strike is painted in `paint_strikes`; colour here).
+            let track_c = m.tracked.as_ref().map(|t| match t.kind {
+                crate::model::TrackKind::Ins => theme::c(craft::B500),
+                crate::model::TrackKind::Del => theme::c(craft::R500),
+            });
+            if let Some(tc) = track_c {
+                color = tc;
+            }
             // `a { text-decoration: underline }`: links stay underlined, not
             // only while being edited.
             let link_line = m.link.is_some() && !m.underline && !in_marked && !crate::settings::feishu() && theme::style().flag("a.underline");
+            let ins_line = m.tracked.as_ref().is_some_and(|t| t.kind == crate::model::TrackKind::Ins);
             let underline = if link_line {
                 Some(UnderlineStyle { thickness: px(1.), color: Some(theme::style().color("a.underline-color").unwrap_or(color)), wavy: false })
-            } else if in_marked || m.underline || (spec.link_underline && m.link.is_some()) {
+            } else if in_marked || m.underline || ins_line || (spec.link_underline && m.link.is_some()) {
                 Some(UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false })
             } else {
                 None
@@ -1255,10 +1265,12 @@ impl RichTextElement {
         let font_h = self.spec.size * 1.3;
         let (thickness, at) = if self.spec.strike_all { (1.6, 0.56) } else { (1., 0.5) };
         for (range, m) in self.text.spans() {
-            if !(m.strike || self.spec.strike_all) || m.inline.is_some() {
+            let del = m.tracked.as_ref().is_some_and(|t| t.kind == crate::model::TrackKind::Del);
+            if !(m.strike || del || self.spec.strike_all) || m.inline.is_some() {
                 continue;
             }
-            let color = span_color(&self.spec, m);
+            // 修订删除: the red track colour, else the run colour.
+            let color = if del { theme::c(craft::R500) } else { span_color(&self.spec, m) };
             for r in layout.rects_for(range) {
                 let top = r.top() + (r.size.height - px(font_h)) / 2. + px(font_h * at - thickness / 2.);
                 window.paint_quad(fill(Bounds::new(point(r.left(), top), size(r.size.width, px(thickness))), color));

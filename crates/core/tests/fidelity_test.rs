@@ -107,6 +107,7 @@ fn export_features_for_audit() {
                     height: Some(36.),
                     caption: Some("图 1 裁剪示例".into()),
                     crop: Some([0.1, 0.2, 0.1, 0.2]),
+                    wrap: None,
                 },
                 RichText::default(),
             ),

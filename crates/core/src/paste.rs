@@ -592,7 +592,7 @@ fn image(n: &Handle) -> Option<Block> {
         percent_decode(p)
     };
     let mut b = Block::new(
-        BlockKind::Image { src_kind: "src".into(), src, width: None, height: None, caption: None, crop: None },
+        BlockKind::Image { src_kind: "src".into(), src, width: None, height: None, caption: None, crop: None, wrap: None },
         RichText::default(),
     );
     b.align = Align::Center;
@@ -981,7 +981,7 @@ fn md_blocks(lines: &[&str], off: Off) -> Vec<Block> {
         }
         if let Some(src) = image_line(body).filter(|_| off.file) {
             let mut b = Block::new(
-                BlockKind::Image { src_kind: "src".into(), src: src.to_string(), width: None, height: None, caption: None, crop: None },
+                BlockKind::Image { src_kind: "src".into(), src: src.to_string(), width: None, height: None, caption: None, crop: None, wrap: None },
                 RichText::default(),
             );
             b.align = crate::model::Align::Center;

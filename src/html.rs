@@ -200,6 +200,7 @@ impl Writer<'_> {
             }
             BlockKind::Divider => out.push_str("<hr>"),
             BlockKind::PageBreak => out.push_str("<hr class=\"page-break\" style=\"border:none;border-top:1px dashed #ccc\">"),
+            BlockKind::Section { .. } => out.push_str("<hr class=\"section-break\" style=\"border:none;border-top:1px double #ccc\">"),
             BlockKind::Image { src, width, height, caption, crop, .. } => {
                 let _ = write!(out, "<div class=\"img\"{align}>");
                 match data_uri(src) {

@@ -4,6 +4,8 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::page::PageSetup;
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -29,6 +31,33 @@ pub fn display_title(t: &str) -> String {
 /// Named palette color as used by DocxXML (`red`, `light-blue`, `medium-gray`, ...).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ColorName(pub String);
+
+/// 图片环绕方式 (`wp:anchor`'s wrap child); None = 嵌入型 inline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ImageWrap {
+    /// `wrapSquare` — text wraps a rectangle around the image.
+    Square,
+    /// `wrapTight` — wraps the image's opaque bounds (laid out as Square).
+    Tight,
+    /// `wrapTopAndBottom` — no text beside the image.
+    TopBottom,
+    /// `wrapNone` in front of text (`behindDoc=0`).
+    InFront,
+    /// `wrapNone` behind text (`behindDoc=1`).
+    Behind,
+}
+
+impl ImageWrap {
+    /// The `wrapX` element name, when the anchor uses a standard one.
+    pub fn elem(self) -> &'static str {
+        match self {
+            ImageWrap::Square => "wrapSquare",
+            ImageWrap::Tight => "wrapTight",
+            ImageWrap::TopBottom => "wrapTopAndBottom",
+            ImageWrap::InFront | ImageWrap::Behind => "wrapNone",
+        }
+    }
+}
 
 /// 上标 / 下标 (`Marks.vert`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,6 +94,26 @@ pub struct Marks {
     /// `text_color`); the writer and the DOCX exporter prefer this one.
     pub color_hex: Option<u32>,
     pub vert: Option<Vert>,
+    /// 修订: this run is an insertion/deletion under review (w:ins/w:del).
+    /// Metadata like `comment`, not styling.
+    pub tracked: Option<Tracked>,
+}
+
+/// A tracked change on a run (`w:ins`/`w:del` attrs + kind).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tracked {
+    pub kind: TrackKind,
+    /// `w:id` — groups the runs of one change; shared by import and the
+    /// accept/reject UI. Empty = no id round-trips.
+    pub id: String,
+    pub author: String,
+    pub date: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackKind {
+    Ins,
+    Del,
 }
 
 /// An inline object. `xml` is its element exactly as read or as
@@ -85,8 +134,19 @@ pub enum InlineKind {
     Button(InlineButton),
     Reminder(InlineReminder),
     DocLink(InlineDocLink),
+    /// 脚注/尾注 (`<footnote>`/`<endnote>`): editable plain-text body; the
+    /// DOCX round-trip is word/footnotes.xml via w:footnoteReference.
+    Note(NoteBody),
     /// Kept verbatim and shown as its text (`<cite type="user">`, ...).
     Other { tag: String },
+}
+
+/// A footnote/endnote's content: `end` marks the kind, `body` is the note's
+/// text (inline marks preserved across DOCX).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteBody {
+    pub end: bool,
+    pub body: RichText,
 }
 
 // `kind` follows from `xml`.
@@ -791,6 +851,15 @@ pub enum BlockKind {
         /// Visible part as [left, top, right, bottom] fractions of the full
         /// image (the `image.crop` attribute); None: uncropped.
         crop: Option<[f32; 4]>,
+        /// Text wrapping (docx `wp:anchor`): None = 嵌入型 (`wp:inline`).
+        wrap: Option<ImageWrap>,
+    },
+    /// 分节符: the section *ending here* (docx `w:pPr/w:sectPr`). `setup` is
+    /// the parsed page setup; `raw` keeps the imported `w:sectPr` verbatim
+    /// and is written back untouched unless `set_section_page` clears it.
+    Section {
+        setup: Box<PageSetup>,
+        raw: String,
     },
     Table(Table),
     Grid,

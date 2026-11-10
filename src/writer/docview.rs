@@ -123,7 +123,9 @@ impl WriterView {
             dialog_sub: None,
             comments_visible,
             eq_edit_pos: None,
+            note_edit_pos: None,
             eq_nos: Default::default(),
+            note_nos: Default::default(),
         };
         let sub = cx.subscribe_in(&view.dialogs, window, |this, _, ev: &DialogEvent, window, cx| match ev {
             DialogEvent::Result(result) => this.apply_dialog_result(result, window, cx),
@@ -145,7 +147,7 @@ impl WriterView {
 
     // ------------------------------------------------------------- dialogs
 
-    fn toast(&mut self, _message: &'static str) {
+    pub(crate) fn toast(&mut self, _message: &'static str) {
         // The shell owns the toast strip; M2 routes these through
         // `office::show_toast` once the view can reach it.
     }
@@ -274,6 +276,12 @@ impl WriterView {
             ImageOp::Caption => return,
             _ => {}
         }
+        if let ImageOp::Wrap(wrap) = op {
+            self.core.set_image_wrap(id, wrap);
+            self.core.dirty = false;
+            self.changed(cx);
+            return;
+        }
         let nat = self.core.block(id).map(images::natural_wh).unwrap_or_default();
         if let Some(b) = self.core.block_mut(id)
             && let BlockKind::Image { width, height, .. } = &mut b.kind
@@ -374,7 +382,16 @@ impl WriterView {
             // task-12 (writer-dialogs): 批注 note → 批注 list + anchor mark +
             // rail; 题注 → `图 {n} {text}` on the selected image.
             DialogResult::InsertComment { text, date } => self.add_comment(text, date, cx),
-            DialogResult::EditComment { id, text } => self.edit_comment(id, text, cx),
+            DialogResult::EditComment { id, text } => {
+                // task-30: a double-clicked note marker reuses this dialog —
+                // `note_edit_pos` (not the comment id) decides the target.
+                if let Some(p) = self.note_edit_pos.take() {
+                    self.core.set_note_body(p, text);
+                    self.changed(cx);
+                } else {
+                    self.edit_comment(id, text, cx);
+                }
+            }
             DialogResult::InsertCaption { text } => self.insert_caption(text, cx),
             DialogResult::FromTemplate { .. } => {
                 self.toast("从模板新建由首页处理");

@@ -11,6 +11,7 @@ pub mod dialogs;
 mod docview;
 pub(crate) mod equations;
 pub(crate) mod images; // M4-equation (task-19): KaTeX geometry + paint
+pub mod notes; // task-30: 脚注/尾注 markers + page rail
 pub mod layout;
 pub mod pdf;
 pub mod render;
@@ -184,6 +185,8 @@ pub enum ImageOp {
     Left,
     Center,
     Right,
+    /// task-30 环绕: `None` 嵌入型.
+    Wrap(Option<crate::model::ImageWrap>),
 }
 
 pub struct WriterView {
@@ -272,9 +275,14 @@ pub struct WriterView {
     /// M4-equation (task-19): the equation a double-click opened the dialog
     /// for — `InsertEquation` then edits in place instead of inserting.
     pub(crate) eq_edit_pos: Option<Pos>,
+    /// task-30: a double-clicked 脚注/尾注 ref — `EditComment` then writes
+    /// the note body instead of a 批注.
+    pub(crate) note_edit_pos: Option<Pos>,
     /// First `katexEqnNo` per block, from the last `repaginate` — paint gives
     /// every equation the number measuring counted out.
     pub(crate) eq_nos: rustc_hash::FxHashMap<BlockId, u32>,
+    /// task-30: first footnote number per block (`notes::note_numbers`).
+    pub(crate) note_nos: rustc_hash::FxHashMap<BlockId, u32>,
 }
 
 /// One line of the 目录: a heading, its level and the page it starts on.
@@ -345,6 +353,7 @@ impl WriterView {
         self.pages = pages;
         self.pages_stale = false;
         self.eq_nos = equations::eq_numbers(&self.core.doc);
+        self.note_nos = notes::note_numbers(&self.core.doc);
         self.toc = self.collect_toc();
     }
 
@@ -1066,6 +1075,18 @@ impl WriterView {
                 cx.notify();
                 return;
             }
+            // task-30: double-clicking a note marker opens its body for
+            // editing (the EditComment dialog is reused; note_edit_pos
+            // routes the result to `set_note_body`).
+            if ev.click_count == 2
+                && let Some((n_pos, n)) = notes::note_at(&self.core, pos)
+            {
+                self.note_edit_pos = Some(n_pos);
+                self.core.sel = Selection::caret(Pos::new(pos.block, n_pos.offset));
+                self.dialogs.update(cx, |d, cx| d.open_comment_edit("note", &n.body.text, window, cx));
+                cx.notify();
+                return;
+            }
             self.core.break_coalescing();
             self.core.sel = Selection::caret(pos);
             self.goal_x = None;
@@ -1325,6 +1346,50 @@ impl WriterView {
         self.core.insert_blocks(vec![crate::model::Block::new(crate::model::BlockKind::Divider, crate::model::RichText::default())]);
         self.core.dirty = false;
         self.changed(cx);
+    }
+
+    // ---------- task-30: 脚注/尾注, 修订, 分节符, 图片环绕 ----------
+
+    /// 插入脚注/尾注 (Ribbon 引用): an empty note at the caret — the marker
+    /// double-click (or the rail) edits its body later.
+    pub fn insert_note(&mut self, end: bool, cx: &mut Context<Self>) {
+        self.core.checkpoint(EditKind::Other);
+        if self.core.insert_note(end, "").is_some() {
+            self.core.dirty = false;
+            self.changed(cx);
+        } else {
+            self.toast("光标处不能插入注释");
+        }
+    }
+
+    /// 分节符（下一页）(Ribbon 页面布局 › 分隔符): a Section block after the
+    /// current paragraph; top level only (cells and containers refuse).
+    pub fn insert_section_break(&mut self, cx: &mut Context<Self>) {
+        self.core.checkpoint(EditKind::Other);
+        if self.core.insert_section_break(self.setup.clone()).is_some() {
+            self.core.dirty = false;
+            self.changed(cx);
+        } else {
+            self.toast("分节符只能放在正文顶层");
+        }
+    }
+
+    /// 审阅 › 接受/拒绝此处修订 at the caret (falls back to a toast).
+    pub fn review_at_caret(&mut self, accept: bool, cx: &mut Context<Self>) {
+        if self.core.review_at(self.core.sel.head, accept) {
+            self.changed(cx);
+        } else {
+            self.toast("光标处没有修订");
+        }
+    }
+
+    /// 审阅 › 接受/拒绝所有修订.
+    pub fn review_all(&mut self, accept: bool, cx: &mut Context<Self>) {
+        if self.core.review_all(accept) > 0 {
+            self.changed(cx);
+        } else {
+            self.toast("文档中没有修订");
+        }
     }
 
     /// 日期 (Ribbon 插入 › 日期): today as 2026-11-08.
@@ -1887,6 +1952,14 @@ impl WriterView {
                                 item("im-zoom-in", "放大图片 (+25%)", ImageOp::ZoomIn).into_any_element(),
                                 item("im-zoom-out", "缩小图片 (-20%)", ImageOp::ZoomOut).into_any_element(),
                                 item("im-reset", "重置大小", ImageOp::Reset).into_any_element(),
+                                div().h(px(1.)).mx(px(8.)).my(px(3.)).bg(Theme::line_border()).into_any_element(),
+                                // task-30 环绕方式
+                                item("im-wrap-inline", "嵌入型（在文字中）", ImageOp::Wrap(None)).into_any_element(),
+                                item("im-wrap-square", "四周型环绕", ImageOp::Wrap(Some(crate::model::ImageWrap::Square))).into_any_element(),
+                                item("im-wrap-tight", "紧密型环绕", ImageOp::Wrap(Some(crate::model::ImageWrap::Tight))).into_any_element(),
+                                item("im-wrap-top", "上下型环绕", ImageOp::Wrap(Some(crate::model::ImageWrap::TopBottom))).into_any_element(),
+                                item("im-wrap-front", "浮于文字上方", ImageOp::Wrap(Some(crate::model::ImageWrap::InFront))).into_any_element(),
+                                item("im-wrap-behind", "衬于文字下方", ImageOp::Wrap(Some(crate::model::ImageWrap::Behind))).into_any_element(),
                                 div().h(px(1.)).mx(px(8.)).my(px(3.)).bg(Theme::line_border()).into_any_element(),
                                 item("im-del", "删除图片", ImageOp::Delete).into_any_element(),
                             ]),

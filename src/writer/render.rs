@@ -295,27 +295,51 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
     if justify {
         raw = justify_pieces(raw);
     }
-    // Split each segment at equation runs: the object becomes its own piece.
+    // Split each segment at inline objects: equations become their own
+    // piece, note markers (task-30) become a superscript label piece.
     let mut pieces: Vec<(Seg, Option<(String, u32)>)> = vec![];
     {
         let mut no = view.eq_nos.get(&block.id).copied().unwrap_or(0);
+        let mut foot_no = view.note_nos.get(&block.id).copied().unwrap_or(1);
         for seg in raw {
-            let eqs = equations::eq_spans(&seg.rich);
-            if eqs.is_empty() {
+            // (rel ix in seg.rich, eq src | note label) — byte order.
+            let mut objs: Vec<(usize, Result<String, String>)> = equations::eq_spans(&seg.rich).into_iter().map(|(ix, src)| (ix, Ok(src))).collect();
+            for (ix, end, _) in crate::writer::notes::note_spans(&seg.rich) {
+                objs.push((ix, Err(crate::writer::notes::label(end, foot_no))));
+                if !end {
+                    foot_no += 1;
+                }
+            }
+            objs.sort_by_key(|(ix, _)| *ix);
+            if objs.is_empty() {
                 pieces.push((seg, None));
                 continue;
             }
             let mut cur = seg.rel_start;
-            for (ix, src) in eqs {
+            for (ix, obj) in objs {
                 let cl = seg.rich.text[ix..].chars().next().map_or(3, |c| c.len_utf8());
                 if ix > cur - seg.rel_start {
                     let rich = slice_rich(&seg.rich, cur - seg.rel_start..ix);
                     pieces.push((Seg { rel_start: cur, rel_end: seg.rel_start + ix, size: seg.size, vert: seg.vert, rich }, None));
                 }
-                let rich = slice_rich(&seg.rich, ix..ix + cl);
-                let count = crate::editor::math::numbers_in(&src);
-                pieces.push((Seg { rel_start: seg.rel_start + ix, rel_end: seg.rel_start + ix + cl, size: seg.size, vert: seg.vert, rich }, Some((src, no))));
-                no += count;
+                match obj {
+                    Ok(src) => {
+                        let rich = slice_rich(&seg.rich, ix..ix + cl);
+                        let count = crate::editor::math::numbers_in(&src);
+                        pieces.push((Seg { rel_start: seg.rel_start + ix, rel_end: seg.rel_start + ix + cl, size: seg.size, vert: seg.vert, rich }, Some((src, no))));
+                        no += count;
+                    }
+                    Err(label) => {
+                        // Superscript marker shaped as text in place of the
+                        // U+FFFC (same paint path as the cell notes).
+                        let mut m = seg.rich.marks_at(ix);
+                        m.inline = None;
+                        m.vert = Some(crate::model::Vert::Superscript);
+                        let mut rich = RichText::default();
+                        rich.push(&label, m);
+                        pieces.push((Seg { rel_start: seg.rel_start + ix, rel_end: seg.rel_start + ix + cl, size: seg.size, vert: Some(crate::model::Vert::Superscript), rich }, None));
+                    }
+                }
                 cur = seg.rel_start + ix + cl;
             }
             if cur < seg.rel_end {
@@ -732,6 +756,16 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx
             }
             list.into_any_element()
         }
+        BlockKind::Section { .. } => div()
+            .w(px(w * zoom))
+            .h(px(placed.h * zoom))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11. * zoom))
+            .text_color(Theme::text_caption())
+            .child(crate::settings::text("分节符（下一页）"))
+            .into_any_element(),
         _ => div()
             .w(px(w * zoom))
             .h(px(placed.h * zoom))
@@ -829,37 +863,100 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
         }
     }
 
+    let paint_placed = |view: &WriterView, placed: &layout::Placed, sheet: Div, zoom: f32, cx: &mut Context<WriterView>| {
+        let Some(block) = find_block(&view.core.doc, placed.id) else { return sheet };
+        let mut col = div()
+            .absolute()
+            .left(px((m.left + placed.x) * zoom))
+            .top(px((m.top + placed.y) * zoom))
+            .w(px((view.pages.content_w - placed.x - placed.indent_right.max(0.)).max(8.) * zoom));
+        if placed.atomic {
+            col = col.child(paint_atomic(view, block, placed, zoom, cx));
+        } else {
+            let mut row = div().flex().items_start().w_full();
+            if let Some(marker) = &placed.marker {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .w(px(layout::MARKER_W * zoom))
+                        .text_size(px(placed.style.size * zoom))
+                        .line_height(px(placed.style.line * zoom))
+                        .text_color(Theme::text())
+                        .child(marker.clone()),
+                );
+            }
+            let mut lines = div().flex().flex_col().flex_1().min_w_0();
+            for (i, line) in placed.lines.iter().enumerate() {
+                lines = lines.child(paint_line(view, block, line, placed, i == 0, i + 1 == placed.lines.len(), zoom));
+            }
+            col = col.child(row.child(lines));
+        }
+        sheet.child(col)
+    };
+
+    // task-30 环绕: 衬于文字下方 floats paint under the content, everything
+    // else on top of it.
+    let mut floats: Vec<&layout::Placed> = vec![];
+    for band in &page.bands {
+        for placed in &band.placements {
+            if placed.overlay
+                && find_block(&view.core.doc, placed.id).is_some_and(|b| matches!(b.kind, BlockKind::Image { wrap: Some(crate::model::ImageWrap::Behind), .. }))
+            {
+                sheet = paint_placed(view, placed, sheet, zoom, cx);
+            } else if placed.overlay {
+                floats.push(placed);
+            } else {
+                sheet = paint_placed(view, placed, sheet, zoom, cx);
+            }
+        }
+    }
+    for placed in floats {
+        sheet = paint_placed(view, placed, sheet, zoom, cx);
+    }
+
+    // task-30 脚注: the page rail — a thin rule over the note bodies of every
+    // footnote ref on this sheet (document-order numbers like the markers).
+    let mut notes: Vec<(u32, String)> = vec![];
     for band in &page.bands {
         for placed in &band.placements {
             let Some(block) = find_block(&view.core.doc, placed.id) else { continue };
-            let mut col = div()
-                .absolute()
-                .left(px((m.left + placed.x) * zoom))
-                .top(px((m.top + placed.y) * zoom))
-                .w(px((view.pages.content_w - placed.x - placed.indent_right.max(0.)).max(8.) * zoom));
-            if placed.atomic {
-                col = col.child(paint_atomic(view, block, placed, zoom, cx));
-            } else {
-                let mut row = div().flex().items_start().w_full();
-                if let Some(marker) = &placed.marker {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .w(px(layout::MARKER_W * zoom))
-                            .text_size(px(placed.style.size * zoom))
-                            .line_height(px(placed.style.line * zoom))
-                            .text_color(Theme::text())
-                            .child(marker.clone()),
-                    );
+            let mut n = view.note_nos.get(&block.id).copied().unwrap_or(1);
+            for (_, end, body) in crate::writer::notes::note_spans(&block.text) {
+                if !end {
+                    notes.push((n, body));
+                    n += 1;
                 }
-                let mut lines = div().flex().flex_col().flex_1().min_w_0();
-                for (i, line) in placed.lines.iter().enumerate() {
-                    lines = lines.child(paint_line(view, block, line, placed, i == 0, i + 1 == placed.lines.len(), zoom));
-                }
-                col = col.child(row.child(lines));
             }
-            sheet = sheet.child(col);
         }
+    }
+    if !notes.is_empty() {
+        let rail_h = (18. + notes.len() as f32 * 16.).min(m.bottom * 0.6);
+        let mut rows = div().flex().flex_col().gap(px(1. * zoom));
+        for (no, body) in notes.iter().take(6) {
+            let line = format!("{no} {}", if body.is_empty() { "…" } else { body.as_str() });
+            rows = rows.child(
+                div()
+                    .h(px(16. * zoom))
+                    .w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(10.5 * zoom))
+                    .line_height(px(14. * zoom))
+                    .text_color(Theme::text())
+                    .child(line),
+            );
+        }
+        sheet = sheet.child(
+            div()
+                .absolute()
+                .left(px(m.left * zoom))
+                .w(px((page_w - m.left - m.right) * zoom))
+                .top(px((page_h - m.bottom * 0.9) * zoom))
+                .h(px(rail_h * zoom))
+                .child(div().h(px(1.)).w(px(120. * zoom)).bg(Theme::line_border()))
+                .child(rows),
+        );
     }
     sheet.into_any_element()
 }

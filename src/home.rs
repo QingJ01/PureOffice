@@ -110,6 +110,7 @@ fn thumb_blocks(blocks: &[crate::model::Block], budget: &mut usize, depth: usize
                     } else { reminder.label(" ") }
                 },
                 crate::model::InlineKind::DocLink(doc) => display_title(&doc.title).to_string(),
+                crate::model::InlineKind::Note(n) => if n.end { "尾注".to_string() } else { format!("脚注 {}", n.body.text.chars().take(24).collect::<String>()) },
                 crate::model::InlineKind::Other { tag } => tag.clone(),
             }).map(|label| label.chars().take(160).collect::<String>());
             if let Some(inline) = &marks.inline { match &inline.kind {

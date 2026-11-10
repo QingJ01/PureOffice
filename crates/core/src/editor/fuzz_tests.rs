@@ -211,6 +211,29 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
         }
         20 => table_step(c, rng),
         21 => object_step(c, rng),
+        22 => {
+            // task-30: note / section / tracked-change ops.
+            match rng.below(4) {
+                0 => {
+                    c.insert_note(rng.chance(30), "注文");
+                    "insert_note".into()
+                }
+                1 => {
+                    c.insert_section_break(crate::page::PageSetup::default());
+                    "insert_section_break".into()
+                }
+                2 => {
+                    let a = rng.chance(50);
+                    c.review_all(a);
+                    format!("review_all({a})")
+                }
+                _ => {
+                    let id = any(rng);
+                    c.set_image_wrap(id, if rng.chance(50) { Some(crate::model::ImageWrap::Square) } else { None });
+                    format!("set_image_wrap({id:?})")
+                }
+            }
+        }
         _ => {
             c.trailing_line();
             "trailing_line".into()

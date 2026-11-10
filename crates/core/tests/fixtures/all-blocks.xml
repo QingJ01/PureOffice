@@ -86,6 +86,10 @@
   </tbody>
 </table>
 <img href="https://x/y.png" width="300" caption="图" align="center"/>
+<img href="https://x/y.png" width="300" wrap="square" align="right"/>
+<p>带注释<span track="ins" track-id="7" track-author="甲" track-date="2026-01-02">插的</span>和<span track="del">删的</span>文字<footnote>脚注正文</footnote>与<endnote>尾注正文</endnote></p>
+<section paper="A5" margin-top="96" margin-bottom="96" margin-left="120" margin-right="120" margin-header="56.667" margin-footer="66.133"><footer align="center" page-number="true"></footer></section>
+<p>分节后</p>
 <whiteboard type="blank"/>
 <sheet token="shtabc"/>
 <bookmark href="https://example.com" title="书签"/>

@@ -98,6 +98,7 @@ impl Writer<'_> {
             BlockKind::Bullet => nested(self, format!("- {text}")),
             BlockKind::Ordered { .. } => nested(self, format!("{seq}. {text}")),
             BlockKind::Todo { done } => nested(self, format!("- [{}] {text}", if *done { "x" } else { " " })),
+            BlockKind::Section { .. } => nested(self, text),
             BlockKind::Code { lang, .. } => {
                 let lang = if lang.eq_ignore_ascii_case("plain text") { String::new() } else { lang.to_lowercase().replace(' ', "") };
                 let fence = if b.text.text.contains("```") { "````" } else { "```" };

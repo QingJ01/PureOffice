@@ -89,9 +89,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         last_even_header: None,
         last_even_footer: None,
         extra_sections: vec![],
-        noted_foot: false,
         open_comments: vec![],
-        tracked: false,
+        cur_track: None,
         seen_nums: FxHashMap::default(),
         counters: FxHashMap::default(),
         counters_seen: FxHashMap::default(),
@@ -108,14 +107,18 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         let Node::El(el) = n else { continue };
         match el.name.as_str() {
             "w:p" => {
-                // A section break lives in this paragraph's pPr: every
-                // section before the last is preserved raw (single-PageSetup
-                // model), the last one's `sectPr` produces `page`.
-                if let Some(sp) = el.el("w:pPr").and_then(|p| p.el("w:sectPr")) {
-                    imp.extra_sections.push(serialize_el(sp));
-                    page = imp.sect_pr(sp, &z);
-                }
+                // A section break lives in this paragraph's pPr (task-30):
+                // it becomes a Section block after the para; the LAST
+                // sectPr also produces `page` (the body-level one wins by
+                // order, see the trailing w:sectPr arm).
                 items.push(Item::Para(imp.para(el)));
+                if let Some(sp) = el.el("w:pPr").and_then(|p| p.el("w:sectPr")) {
+                    page = imp.sect_pr(sp, &z);
+                    // The body's trailing sectPr is the final `page`; earlier
+                    // ones keep their raw XML both as API and as blocks.
+                    imp.extra_sections.push(serialize_el(sp));
+                    items.push(Item::Section { raw: serialize_el(sp), setup: page.clone() });
+                }
             }
             "w:tbl" => items.push(Item::Table(imp.table(el))),
             "w:sdt" => {
@@ -140,9 +143,6 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     // todo markers, heading numbers, list nesting).
     let mut doc = assemble(&mut imp, items);
     page.even_odd = imp.even_odd;
-    if !imp.extra_sections.is_empty() {
-        imp.warnings.push(format!("文档含 {} 个更早的分节，仅采用最后一节的页面设置（分节定义已保留在 extra_sections）", imp.extra_sections.len()));
-    }
     let extra_sections = std::mem::take(&mut imp.extra_sections);
     doc.comments = std::mem::take(&mut imp.comments).into_values().collect();
     doc.comments.sort_by_key(|c| c.id.parse::<u32>().unwrap_or(u32::MAX));
@@ -544,12 +544,17 @@ struct ImageSpec {
     cx: u32,
     cy: u32,
     crop: Option<[f32; 4]>,
+    /// `wp:anchor`'s wrap mode; None = `wp:inline` (嵌入型).
+    wrap: Option<crate::model::ImageWrap>,
 }
 
 enum Item {
     Para(Para),
     /// Already assembled (table / grid / callout).
     Table(Block),
+    /// A `w:pPr/w:sectPr` section break (task-30): this paragraph ends a
+    /// section; raw keeps the sectPr verbatim, setup the parsed page.
+    Section { raw: String, setup: PageSetup },
 }
 
 enum Seg {
@@ -582,12 +587,10 @@ struct Imp<'a> {
     last_even_footer: Option<HeaderFooter>,
     /// Raw sectPr XML of sections before the last (single-PageSetup model).
     extra_sections: Vec<String>,
-    /// Footnote/endnote import was reported once.
-    noted_foot: bool,
     /// comment ids whose range is currently open (inside the walk).
     open_comments: Vec<String>,
-    /// w:ins/w:del seen — one warning covers both.
-    tracked: bool,
+    /// The enclosing w:ins/w:del for runs being walked (task-30).
+    cur_track: Option<crate::model::Tracked>,
     /// numIds already given `seq`: continuation items get `seq: None`.
     seen_nums: FxHashMap<u32, ()>,
     /// Multilevel counter state: numId → [counters; 9] and which are live.
@@ -652,6 +655,22 @@ impl Imp<'_> {
             out.text = text;
             out.num = None;
             out.baked = true;
+        }
+        out
+    }
+
+    /// `<footnote id="…">w:p…</footnote>` (what `notes()` stored) → the
+    /// note's body as RichText: each w:p's runs, paras joined by a newline.
+    fn note_body(&mut self, xml: &str) -> RichText {
+        let mut out = RichText::default();
+        let Ok(dom) = parse_dom(xml) else { return out };
+        let Some(root) = dom.iter().find_map(Node::el) else { return out };
+        for (i, p) in root.els("w:p").enumerate() {
+            if i > 0 {
+                out.push("\n", Marks::default());
+            }
+            let para = self.para(p);
+            out.append(&para.text);
         }
         out
     }
@@ -730,16 +749,18 @@ impl Imp<'_> {
                     let url = e.attr("r:id").and_then(|id| self.rels.get(id).map(|(t, _)| t.clone())).filter(|u| crate::paste::link_ok(u));
                     self.walk(&e.children, url.as_deref().or(link), out, fld);
                 }
-                // Inline-level containers: dive in. w:ins content is kept as
-                // plain text; w:del's delText is kept with strike marks (raw
-                // preserve — nothing is dropped, but we don't model tracking).
-                "w:ins" => {
-                    self.note_tracked("w:ins");
+                // w:ins/w:del → Marks.tracked (task-30): we model tracking
+                // now, so runs keep kind + id + author + date for the
+                // accept/reject UI and the docx round-trip.
+                "w:ins" | "w:del" => {
+                    self.cur_track = Some(crate::model::Tracked {
+                        kind: if e.name == "w:ins" { crate::model::TrackKind::Ins } else { crate::model::TrackKind::Del },
+                        id: e.attr("w:id").unwrap_or_default().to_string(),
+                        author: e.attr("w:author").unwrap_or_default().to_string(),
+                        date: e.attr("w:date").unwrap_or_default().to_string(),
+                    });
                     self.walk(&e.children, link, out, fld);
-                }
-                "w:del" => {
-                    self.note_tracked("w:del");
-                    self.walk(&e.children, link, out, fld);
+                    self.cur_track = None;
                 }
                 "w:smartTag" | "w:proofErr" | "w:customXml" | "w:bookmarkStart" => self.walk(&e.children, link, out, fld),
                 "w:commentRangeStart" => {
@@ -780,29 +801,13 @@ impl Imp<'_> {
     }
 
     /// One warning for any footnote/endnote seen (raw-preserve import).
-    fn note_foot(&mut self) {
-        if !self.noted_foot {
-            self.noted_foot = true;
-            self.warnings.push("脚注/尾注以内联对象保留：正文原样随包往返，应用内暂无专属 UI".into());
-        }
-    }
-
     /// One warning for any w:ins/w:del seen (raw-preserve import).
-    fn note_tracked(&mut self, what: &str) {
-        if !self.tracked {
-            self.tracked = true;
-            self.warnings.push(format!("修订痕迹({what})已按保留导入：插入为正文、删除为删除线，未建模跟踪"));
-        }
-    }
-
     /// One `w:r`: marks from rPr, then its content children.
     fn run(&mut self, r: &El, link: Option<&str>, out: &mut Vec<Seg>, fld: &mut Option<Field>) {
         let mut m = marks_of(r.el("w:rPr"), link);
-        // Inside a w:del the text is deleted content — strike it so the
-        // review trail reads; comment anchors tag every covered run.
-        if r.find("w:delText").is_some() {
-            m.strike = true;
-        }
+        // Comment anchors tag every covered run; w:ins/w:del runs keep the
+        // tracked-change marks the walk set.
+        m.tracked = self.cur_track.clone();
         if let Some(id) = self.open_comments.first() {
             m.comment = Some(id.clone());
         }
@@ -810,14 +815,17 @@ impl Imp<'_> {
             let Node::El(c) = n else { continue };
             match c.name.as_str() {
                 "w:footnoteReference" | "w:endnoteReference" => {
-                    let tag = if c.name == "w:footnoteReference" { "footnote" } else { "endnote" };
+                    let end = c.name == "w:endnoteReference";
                     let id = c.attr("w:id").unwrap_or_default();
-                    let body = if tag == "footnote" { self.footnotes.get(id).cloned() } else { self.endnotes.get(id).cloned() };
+                    let body = if end { self.endnotes.get(id).cloned() } else { self.footnotes.get(id).cloned() };
                     if let Some(xml) = body {
-                        self.note_foot();
+                        // Task-30: model the note. `notes()` kept the body
+                        // verbatim as `<tag id>…w:p…</tag>`; parse the w:p
+                        // runs into RichText so the note is editable and
+                        // un-parseable bits stay as raw markup of the body.
                         let mut m2 = m.clone();
                         m2.vert = Some(Vert::Superscript);
-                        m2.inline = Some(Inline { kind: InlineKind::Other { tag: tag.into() }, xml });
+                        m2.inline = Some(Inline { kind: InlineKind::Note(crate::model::NoteBody { end, body: self.note_body(&xml) }), xml });
                         out.push(Seg::T("\u{fffc}".into(), m2));
                     }
                 }
@@ -904,14 +912,30 @@ impl Imp<'_> {
             let p = |k: &str| r.attr(k).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 100000.).unwrap_or(0.);
             [p("l"), p("t"), p("r"), p("b")]
         });
-        Some(ImageSpec { src: target, external, cx: (cx as u32), cy: (cy as u32), crop })
+        // wp:anchor → floating wrap; wp:inline → 嵌入型 (None).
+        let anchor = d.find("wp:anchor");
+        let wrap = anchor.map(|a| {
+            use crate::model::ImageWrap::*;
+            if a.attr("behindDoc") == Some("1") {
+                Behind
+            } else if a.el("wrapTopAndBottom").is_some() {
+                TopBottom
+            } else if a.el("wrapTight").is_some() || a.el("wrapThrough").is_some() {
+                Tight
+            } else if a.el("wrapNone").is_some() {
+                InFront
+            } else {
+                Square // wrapSquare + Word's "square" default.
+            }
+        });
+        Some(ImageSpec { src: target, external, cx: (cx as u32), cy: (cy as u32), crop, wrap })
     }
 
     fn pict(&mut self, p: &El) -> Option<ImageSpec> {
         let data = p.find("v:imagedata")?;
         let rid = data.attr("r:id")?;
         let (target, external) = self.rels.get(rid).cloned().unwrap_or_else(|| (rid.to_string(), false));
-        Some(ImageSpec { src: target, external, cx: 0, cy: 0, crop: None })
+        Some(ImageSpec { src: target, external, cx: 0, cy: 0, crop: None, wrap: None })
     }
 
     /// An image run → its block; library-local media is written to assets.
@@ -942,7 +966,7 @@ impl Imp<'_> {
         let (w, h) = (i.cx as f32 / 9525., i.cy as f32 / 9525.);
         let (w, h) = if w > 0. && h > 0. { (Some(w), Some(h)) } else { (None, None) };
         let mut b = Block::new(
-            BlockKind::Image { src_kind: "path".into(), src, width: w, height: h, caption, crop: i.crop },
+            BlockKind::Image { src_kind: "path".into(), src, width: w, height: h, caption, crop: i.crop, wrap: i.wrap },
             RichText::default(),
         );
         b.align = align;
@@ -1207,6 +1231,12 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
     }
     for item in items {
         match item {
+            Item::Section { raw, setup } => {
+                flush_quote(&mut doc, &mut quote);
+                // Task-30: 分节符 as a block — the break ends the section it
+                // carries; the paragraph itself still follows.
+                doc.blocks.push(Block::new(BlockKind::Section { setup: Box::new(setup), raw }, RichText::default()));
+            }
             Item::Table(b) => {
                 flush_quote(&mut doc, &mut quote);
                 if let Some(c) = caption.take() {

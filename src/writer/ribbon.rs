@@ -112,7 +112,10 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Big(C::new("rb-paper", "纸张大小", "Size", "document", |v, w, cx| v.open_page_setup(w, cx))),
             Ctl::Col(vec![Ctl::Small(C::new("rb-page-setup", "页面设置…", "Page setup…", "settings", |v, w, cx| v.open_page_setup(w, cx)))]),
         ]),
-        group("分隔符", "Breaks", "document_page_break", vec![Ctl::Big(C::new("rb-lay-break", "分页符", "Page break", "document_page_break", |v, w, cx| v.send_command(DocCommand::InsertPageBreak, w, cx)))]),
+        group("分隔符", "Breaks", "document_page_break", vec![
+            Ctl::Big(C::new("rb-lay-break", "分页符", "Page break", "document_page_break", |v, w, cx| v.send_command(DocCommand::InsertPageBreak, w, cx))),
+            Ctl::Big(C::new("rb-section", "分节符（下一页）", "Section break (next page)", "document_layout_top", |v, _, cx| v.insert_section_break(cx))),
+        ]),
         group("当前", "Current", "document", vec![Ctl::Custom { width: 160., render: Rc::new(|v: &WriterView, _, _| div().w(px(160.)).text_size(px(11.)).line_height(px(15.)).text_color(crate::fluent::text_secondary()).child(v.setup.summary()).into_any_element()) }]),
     ]);
     let refs = tab("tab-references", "引用", "References", vec![
@@ -127,6 +130,10 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Row(vec![Ctl::Small(heading("rb-lv1", "1 级", "Level 1", Some(1))), Ctl::Small(heading("rb-lv2", "2 级", "Level 2", Some(2)))]),
             Ctl::Row(vec![Ctl::Small(heading("rb-lv3", "3 级", "Level 3", Some(3))), Ctl::Small(heading("rb-lv0", "正文", "Body", None))]),
         ])]),
+        group("脚注", "Footnotes", "note", vec![
+            Ctl::Big(C::new("rb-footnote", "插入脚注", "Insert footnote", "note", |v, _, cx| v.insert_note(false, cx))),
+            Ctl::Big(C::new("rb-endnote", "插入尾注", "Insert endnote", "note_add", |v, _, cx| v.insert_note(true, cx))),
+        ]),
         group("题注", "Captions", "image", vec![Ctl::Big(C::new("rb-caption", "图片题注", "Insert caption", "image", |v, w, cx| v.open_caption_dialog(w, cx)))]),
     ]);
     let review = tab("tab-review", "审阅", "Review", vec![
@@ -138,6 +145,16 @@ pub fn ribbon() -> Ribbon<WriterView> {
                 Ctl::Small(C::new("rb-rv-next", "下一条", "Next", "chevron_down", |v, _, cx| v.step_comment(true, cx))),
             ]),
             Ctl::Big(C::new("rb-rv-show", "显示批注", "Show comments", "eye", |v, _, cx| v.toggle_comments(cx))),
+        ]),
+        group("修订", "Changes", "document_edit", vec![
+            Ctl::Col(vec![
+                Ctl::Small(C::new("rb-rv-acc", "接受修订", "Accept change", "checkmark", |v, _, cx| v.review_at_caret(true, cx))),
+                Ctl::Small(C::new("rb-rv-rej", "拒绝修订", "Reject change", "dismiss", |v, _, cx| v.review_at_caret(false, cx))),
+            ]),
+            Ctl::Col(vec![
+                Ctl::Small(C::new("rb-rv-accall", "全部接受", "Accept all", "checkmark_all", |v, _, cx| v.review_all(true, cx))),
+                Ctl::Small(C::new("rb-rv-rejall", "全部拒绝", "Reject all", "dismiss_all", |v, _, cx| v.review_all(false, cx))),
+            ]),
         ]),
         group("校对", "Proofing", "text_t", vec![Ctl::Big(C::new("rb-word-count", "字数统计", "Word count", "text_t", |v, w, cx| v.open_word_count(w, cx)))]),
     ]);

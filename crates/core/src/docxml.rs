@@ -137,7 +137,7 @@ fn is_block_tag(name: &str) -> bool {
         "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "h7" | "h8" | "h9" | "ul" | "ol" | "li"
             | "checkbox" | "blockquote" | "hr" | "pre" | "img" | "table" | "grid" | "column"
             | "callout" | "whiteboard" | "source" | "figure" | "sheet" | "task" | "chat_card"
-            | "bookmark" | "html5-block" | "okr" | "sub-page-list" | "countdown"
+            | "bookmark" | "html5-block" | "okr" | "sub-page-list" | "countdown" | "section"
     )
 }
 
@@ -233,6 +233,50 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
         }
         "blockquote" => Block::new(BlockKind::Quote, RichText::default()).with_children(non_empty(parse_blocks(&e.children))),
         "hr" => Block::new(BlockKind::Divider, RichText::default()),
+        // 分节符: ours (task-30). Attrs carry the section's PageSetup; a
+        // `sect` attr keeps the imported w:sectPr verbatim for docx export.
+        "section" => {
+            let mut setup = crate::page::PageSetup {
+                paper: match e.attr("paper") {
+                    Some("A3") => crate::page::Paper::A3,
+                    Some("A5") => crate::page::Paper::A5,
+                    Some("B5") => crate::page::Paper::B5,
+                    Some("16K") => crate::page::Paper::K16,
+                    Some("Letter") => crate::page::Paper::Letter,
+                    Some("Legal") => crate::page::Paper::Legal,
+                    _ => crate::page::Paper::A4,
+                },
+                portrait: e.attr("portrait") != Some("false"),
+                margins: crate::page::Margins {
+                    top: e.attr("margin-top").and_then(parse_px).unwrap_or(96.),
+                    bottom: e.attr("margin-bottom").and_then(parse_px).unwrap_or(96.),
+                    left: e.attr("margin-left").and_then(parse_px).unwrap_or(120.),
+                    right: e.attr("margin-right").and_then(parse_px).unwrap_or(120.),
+                    header: e.attr("margin-header").and_then(parse_px).unwrap_or(56.7),
+                    footer: e.attr("margin-footer").and_then(parse_px).unwrap_or(66.1),
+                },
+                title_page: e.attr("title-page") == Some("true"),
+                even_odd: e.attr("even-odd") == Some("true"),
+                ..Default::default()
+            };
+            let mut raw = e.attr("sect").unwrap_or_default().to_string();
+            // The stored page-attr block regenerates `raw`; an imported
+            // docx's `sect` attr is kept until set_section_page clears it.
+            for c in &e.children {
+                let Node::El(hf) = c else { continue };
+                let hdr = |name: &str| -> &str { hf.attr(name).unwrap_or_default() };
+                let part = crate::page::HeaderFooter { text: hf.children.first().and_then(|n| match n { Node::Text(t) => Some(t.clone()), _ => None }).unwrap_or_default(), page_number: hdr("page-number") == "true", align: hdr("align").to_string() };
+                match hf.name.as_str() {
+                    "header" => setup.header = part,
+                    "footer" => setup.footer = part,
+                    "header-even" => setup.header_even = part,
+                    "footer-even" => setup.footer_even = part,
+                    "w:sectPr" | "sectPr" if raw.is_empty() => raw = serialize_el(hf),
+                    _ => {}
+                }
+            }
+            Block::new(BlockKind::Section { setup: Box::new(setup), raw }, RichText::default())
+        }
         // 分页符: ours, not DocxXML (FORMAT.md 本地扩展).
         "page-break" => Block::new(BlockKind::PageBreak, RichText::default()),
         "sub-page-list" => Block::new(BlockKind::SubPageList, RichText::default()),
@@ -282,6 +326,14 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
                     height: e.attr("height").and_then(|v| v.parse().ok()),
                     caption: e.attr("caption").filter(|c| !c.is_empty()).map(str::to_string),
                     crop: e.attr("crop").and_then(parse_crop),
+                    wrap: match e.attr("wrap") {
+                        Some("square") => Some(crate::model::ImageWrap::Square),
+                        Some("tight") => Some(crate::model::ImageWrap::Tight),
+                        Some("top-bottom") => Some(crate::model::ImageWrap::TopBottom),
+                        Some("front") => Some(crate::model::ImageWrap::InFront),
+                        Some("behind") => Some(crate::model::ImageWrap::Behind),
+                        _ => None,
+                    },
                 },
                 RichText::default(),
             )
@@ -565,6 +617,12 @@ pub fn to_inline(kind: InlineKind) -> Inline {
             xml
         }
         InlineKind::DocLink(l) => format!("<cite type=\"doc\" doc-id=\"{}\" file-type=\"docx\">{}</cite>", esc_attr(&l.id), esc(&l.title)),
+        InlineKind::Note(n) => {
+            let tag = if n.end { "endnote" } else { "footnote" };
+            let mut inner = String::new();
+            write_inline(&n.body, &mut inner);
+            format!("<{tag}>{inner}</{tag}>")
+        }
         InlineKind::Other { tag } => format!("<{tag}/>"),
     };
     // Read back, so that both halves are exactly what a reload will give.
@@ -596,6 +654,11 @@ fn inline_of(e: &Element) -> Inline {
         "time" => reminder_of(e).map(InlineKind::Reminder),
         "cite" if e.attr("type") == Some("doc") => {
             e.attr("doc-id").map(|id| InlineKind::DocLink(InlineDocLink { id: id.to_string(), title: code_text(&e.children) }))
+        }
+        // <footnote>…rich…</footnote>: imported docx notes keep their raw
+        // w: XML (Other); ours and edited notes are inline text.
+        "footnote" | "endnote" if !e.children.iter().any(|n| matches!(n, Node::El(c) if c.name.starts_with("w:"))) => {
+            Some(InlineKind::Note(crate::model::NoteBody { end: e.name == "endnote", body: inline_text(&e.children) }))
         }
         _ => None,
     };
@@ -690,6 +753,20 @@ fn walk_inline(nodes: &[Node], marks: &Marks, out: &mut RichText) {
                             Some("sub") => Some(Vert::Subscript),
                             _ => None,
                         };
+                        // 修订 track="ins"/"del" (+author/date): w:ins/w:del's
+                        // DocxXML shape — a span attr, not a tag, so <del>
+                        // stays pure strike.
+                        if let Some(t) = e.attr("track") {
+                            let kind = match t { "ins" => Some(crate::model::TrackKind::Ins), "del" => Some(crate::model::TrackKind::Del), _ => None };
+                            if let Some(kind) = kind {
+                                m.tracked = Some(crate::model::Tracked {
+                                    kind,
+                                    id: e.attr("track-id").unwrap_or_default().to_string(),
+                                    author: e.attr("track-author").unwrap_or_default().to_string(),
+                                    date: e.attr("track-date").unwrap_or_default().to_string(),
+                                });
+                            }
+                        }
                     }
                     // <comment id="c1">…</comment>: a 批注 anchor around text.
                     // Only `id` marks the run; the note body lives in the
@@ -987,7 +1064,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             let view = if f.view == FileView::Preview { "Preview" } else { "Card" };
             s.push_str(&format!("<figure view-type=\"{view}\"{al}>{}</figure>\n", source_xml(f)));
         }
-        BlockKind::Image { src_kind, src, width, height, caption, crop } => {
+        BlockKind::Image { src_kind, src, width, height, caption, crop, wrap } => {
             s.push_str(&format!("<img {}=\"{}\"", src_kind, esc_attr(src)));
             if let Some(w) = width {
                 s.push_str(&format!(" width=\"{}\"", fmt_num(*w)));
@@ -1001,6 +1078,15 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             if let Some(c) = crop {
                 let v: Vec<String> = c.iter().map(|x| format!("{}", (x * 10000.).round() / 10000.)).collect();
                 s.push_str(&format!(" crop=\"{}\"", v.join(",")));
+            }
+            if let Some(w) = wrap {
+                s.push_str(&format!(" wrap=\"{}\"", match w {
+                    crate::model::ImageWrap::Square => "square",
+                    crate::model::ImageWrap::Tight => "tight",
+                    crate::model::ImageWrap::TopBottom => "top-bottom",
+                    crate::model::ImageWrap::InFront => "front",
+                    crate::model::ImageWrap::Behind => "behind",
+                }));
             }
             // Written even when left: a missing align reads as centred.
             s.push_str(match b.align {
@@ -1038,6 +1124,48 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 s.push_str(xml);
             }
             s.push('\n');
+        }
+        BlockKind::Section { setup, raw } => {
+            // 分节符: paper/orient/margins/flags + the 4 header/footer
+            // children (only when set); `sect` carries the imported
+            // w:sectPr verbatim until the page dialog clears it.
+            let paper = match setup.paper {
+                crate::page::Paper::A4 => "A4",
+                crate::page::Paper::A3 => "A3",
+                crate::page::Paper::A5 => "A5",
+                crate::page::Paper::B5 => "B5",
+                crate::page::Paper::K16 => "16K",
+                crate::page::Paper::Letter => "Letter",
+                crate::page::Paper::Legal => "Legal",
+            };
+            s.push_str(&format!("<section paper=\"{paper}\"", ));
+            if !setup.portrait {
+                s.push_str(" portrait=\"false\"");
+            }
+            for (k, v) in [("margin-top", setup.margins.top), ("margin-bottom", setup.margins.bottom), ("margin-left", setup.margins.left), ("margin-right", setup.margins.right), ("margin-header", setup.margins.header), ("margin-footer", setup.margins.footer)] {
+                s.push_str(&format!(" {k}=\"{}\"", fmt_num(v)));
+            }
+            if setup.title_page {
+                s.push_str(" title-page=\"true\"");
+            }
+            if setup.even_odd {
+                s.push_str(" even-odd=\"true\"");
+            }
+            if !raw.is_empty() {
+                s.push_str(&format!(" sect=\"{}\"", esc_attr(raw)));
+            }
+            s.push('>');
+            for (tag, hf) in [("header", &setup.header), ("footer", &setup.footer), ("header-even", &setup.header_even), ("footer-even", &setup.footer_even)] {
+                if hf.is_empty() && hf.align.is_empty() {
+                    continue;
+                }
+                s.push_str(&format!("<{tag} align=\"{}\"", hf.align));
+                if hf.page_number {
+                    s.push_str(" page-number=\"true\"");
+                }
+                s.push_str(&format!(">{}</{tag}>", esc(&hf.text)));
+            }
+            s.push_str("</section>\n");
         }
     }
 }
@@ -1124,7 +1252,7 @@ fn wrappers(m: &Marks) -> Vec<(String, &'static str)> {
     if let Some(id) = &m.comment {
         w.push((format!("<comment id=\"{}\">", esc_attr(id)), "</comment>"));
     }
-    if m.text_color.is_some() || m.bg_color.is_some() || m.size.is_some() || m.font.is_some() || m.color_hex.is_some() || m.vert.is_some() {
+    if m.text_color.is_some() || m.bg_color.is_some() || m.size.is_some() || m.font.is_some() || m.color_hex.is_some() || m.vert.is_some() || m.tracked.is_some() {
         let mut open = "<span".to_string();
         if let Some(c) = &m.text_color {
             open.push_str(&format!(" text-color=\"{}\"", esc_attr(&c.0)));
@@ -1146,6 +1274,18 @@ fn wrappers(m: &Marks) -> Vec<(String, &'static str)> {
                 Vert::Superscript => " vert=\"sup\"",
                 Vert::Subscript => " vert=\"sub\"",
             });
+        }
+        if let Some(t) = &m.tracked {
+            open.push_str(&format!(" track=\"{}\"", if t.kind == crate::model::TrackKind::Ins { "ins" } else { "del" }));
+            if !t.id.is_empty() {
+                open.push_str(&format!(" track-id=\"{}\"", esc_attr(&t.id)));
+            }
+            if !t.author.is_empty() {
+                open.push_str(&format!(" track-author=\"{}\"", esc_attr(&t.author)));
+            }
+            if !t.date.is_empty() {
+                open.push_str(&format!(" track-date=\"{}\"", esc_attr(&t.date)));
+            }
         }
         open.push('>');
         w.push((open, "</span>"));

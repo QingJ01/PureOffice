@@ -405,6 +405,19 @@ impl R<'_> {
                 .text_color(Theme::text_disabled())
                 .child(crate::settings::text("分页符"))
                 .into_any_element(),
+            // 分节符 (task-30): a labelled break like 分页符; the section's
+            // page setup opens the 页面设置 dialog via the context menu.
+            BlockKind::Section { .. } => div()
+                .relative()
+                .my(px(6.))
+                .h(px(14.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .text_color(Theme::text_disabled())
+                .child(crate::settings::text("分节符（下一页）"))
+                .into_any_element(),
             BlockKind::Divider => div()
                 .h(px(20.))
                 .w_full()
@@ -1760,6 +1773,19 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
                 .text_size(px(11.))
                 .text_color(Theme::text_disabled())
                 .child(crate::settings::text("分页符"))
+                .into_any_element(),
+            // 分节符 (task-30): a labelled break like 分页符; the section's
+            // page setup opens the 页面设置 dialog via the context menu.
+            BlockKind::Section { .. } => div()
+                .relative()
+                .my(px(6.))
+                .h(px(14.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .text_color(Theme::text_disabled())
+                .child(crate::settings::text("分节符（下一页）"))
                 .into_any_element(),
             BlockKind::Divider => div()
                 .h(px(25.))

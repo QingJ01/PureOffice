@@ -200,16 +200,22 @@ impl DocxWriter<'_> {
         if let Some(id) = &footer_even {
             write!(out, "<w:footerReference w:type=\"even\" r:id=\"{id}\"/>").unwrap();
         }
-        let s = self.page.sect_pr();
-        write!(out, "<w:pgSz w:w=\"{}\" w:h=\"{}\"{}/>", s.pg_w, s.pg_h, if self.page.portrait { "" } else { " w:orient=\"landscape\"" }).unwrap();
-        write!(out, "<w:pgMar w:top=\"{}\" w:right=\"{}\" w:bottom=\"{}\" w:left=\"{}\" w:header=\"{}\" w:footer=\"{}\" w:gutter=\"0\"/>", s.top, s.right, s.bottom, s.left, s.header, s.footer).unwrap();
-        out.push_str("<w:cols w:space=\"425\"/>");
-        if self.page.title_page {
-            out.push_str("<w:titlePg/>");
-        }
-        out.push_str("<w:docGrid w:type=\"lines\" w:linePitch=\"312\"/></w:sectPr>");
+        out.push_str(&sect_children(self.page));
+        out.push_str("</w:sectPr>");
         out.push_str("</w:body></w:document>");
         out
+    }
+
+    /// A `Section` block → `w:p` with `w:pPr/w:sectPr`: the section that
+    /// ends here. `raw` (the imported sectPr verbatim, until the page
+    /// dialog edits it) is written back untouched; else the setup makes one.
+    fn section_break(&mut self, raw: &str, setup: &crate::page::PageSetup) -> String {
+        if !raw.is_empty() {
+            return format!("<w:p><w:pPr>{raw}</w:pPr></w:p>");
+        }
+        // Header/footer refs: the model doesn't carry per-section ones yet —
+        // Word inherits the previous section's, which is the safe default.
+        format!("<w:p><w:pPr><w:sectPr>{}</w:sectPr></w:pPr></w:p>", sect_children(setup))
     }
 
     /// `w:p` with the given pPr fragment ("" for none) over a RichText.
@@ -295,14 +301,38 @@ impl DocxWriter<'_> {
                 out.push_str(&self.inline_obj(obj, marks));
             } else {
                 let rpr = run_props(marks);
-                match &marks.link {
-                    Some(url) if crate::paste::link_ok(url) => {
+                // 修订 (task-30): wrap the run set in w:ins/w:del.
+                let tracked = marks.tracked.as_ref().map(|t| {
+                    let mut a = String::new();
+                    if !t.id.is_empty() {
+                        write!(a, " w:id=\"{}\"", xml_attr(&t.id)).unwrap();
+                    }
+                    if !t.author.is_empty() {
+                        write!(a, " w:author=\"{}\"", xml_attr(&t.author)).unwrap();
+                    }
+                    if !t.date.is_empty() {
+                        write!(a, " w:date=\"{}\"", xml_attr(&iso_date(&t.date).unwrap_or_else(|| t.date.clone()))).unwrap();
+                    }
+                    (t.kind, a)
+                });
+                match (marks.link.as_ref().filter(|u| crate::paste::link_ok(u)), tracked) {
+                    (Some(url), _) => {
                         let rid = self.rel("hyperlink", url.clone(), true);
                         write!(out, "<w:hyperlink r:id=\"{rid}\" w:history=\"1\">").unwrap();
                         out.push_str(&run_text(&rpr, seg));
                         out.push_str("</w:hyperlink>");
                     }
-                    _ => out.push_str(&run_text(&rpr, seg)),
+                    (None, Some((crate::model::TrackKind::Ins, a))) => {
+                        write!(out, "<w:ins{a}>").unwrap();
+                        out.push_str(&run_text(&rpr, seg));
+                        out.push_str("</w:ins>");
+                    }
+                    (None, Some((crate::model::TrackKind::Del, a))) => {
+                        write!(out, "<w:del{a}>").unwrap();
+                        out.push_str(&run_text_el(&rpr, seg, "w:delText"));
+                        out.push_str("</w:del>");
+                    }
+                    (None, None) => out.push_str(&run_text(&rpr, seg)),
                 }
             }
             if let Some(id) = wid {
@@ -349,6 +379,15 @@ impl DocxWriter<'_> {
                 let rid = self.rel("hyperlink", b.src.clone(), true);
                 format!("<w:hyperlink r:id=\"{rid}\" w:history=\"1\">{}</w:hyperlink>", run_text(&rpr, &b.text))
             }
+            InlineKind::Note(n) => {
+                // Modelled note (task-30): body is RichText → a w:footnote's
+                // runs inside one w:p; id assigned in document order.
+                let body = self.note_body(n);
+                let (ref_tag, sink) = if n.end { ("w:endnoteReference", &mut self.endnotes) } else { ("w:footnoteReference", &mut self.footnotes) };
+                let id = sink.len() as u32;
+                sink.push(format!("<w:{} w:id=\"{}\"><w:p>{}</w:p>", if n.end { "endnote" } else { "footnote" }, id, body));
+                format!("<w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><{ref_tag} w:id=\"{id}\"/></w:r>")
+            }
             InlineKind::Other { tag } if tag == "footnote" || tag == "endnote" => {
                 // Raw-preserved note: strip the `<tag id="…">` wrapper and
                 // renumber (the imported w:id may clash with the separators).
@@ -374,6 +413,15 @@ impl DocxWriter<'_> {
                 }
             }
         }
+    }
+
+    /// A Note's body as the run set of one w:p.
+    fn note_body(&mut self, n: &crate::model::NoteBody) -> String {
+        let mut s = String::new();
+        // w:footnoteRef marker first, then the body runs.
+        s.push_str(if n.end { "<w:r><w:endnoteRef/></w:r>" } else { "<w:r><w:footnoteRef/></w:r>" });
+        s.push_str(&self.runs(&n.body));
+        s
     }
 
     /// An attachment: hyperlink to the file when it's inside the library,
@@ -486,6 +534,10 @@ impl DocxWriter<'_> {
                 BlockKind::PageBreak => {
                     seq = None;
                     out.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
+                }
+                BlockKind::Section { setup, raw } => {
+                    seq = None;
+                    out.push_str(&self.section_break(raw, setup));
                 }
                 BlockKind::Image { src, width, height, caption, crop, .. } => {
                     seq = None;
@@ -738,15 +790,41 @@ impl DocxWriter<'_> {
         }).unwrap_or_default();
         let doc_pr = self.images.len();
         let ppr = self.ppr(b, None, 0, None);
-        format!(
-            "<w:p>{}<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">\
-             <wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{doc_pr}\" name=\"图片 {doc_pr}\"/>\
-             <a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\
+        let pic = format!(
+            "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\
              <pic:pic><pic:nvPicPr><pic:cNvPr id=\"0\" name=\"media\"/><pic:cNvPicPr/></pic:nvPicPr>\
              <pic:blipFill><a:blip r:embed=\"{rid}\"/>{src_rect}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>\
              <pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
              <a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>\
-             </a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>",
+             </a:graphicData></a:graphic>"
+        );
+        if let Some(wrap) = image_wrap(b) {
+            // wp:anchor for 环绕图 (task-30): positioned relative to the
+            // paragraph's column / vertical — Word floats it and routes text.
+            let behind = wrap == crate::model::ImageWrap::Behind;
+            let rel_h: u32 = if behind { 0 } else { 251658240 };
+            let wrap_el = wrap.elem();
+            let wrap_attr = |a: &'static str| if a == "wrapSquare" || a == "wrapTight" { " w:wrapText=\"largest\"" } else { "" };
+            return format!(
+                "<w:p>{}<w:r><w:drawing>\
+                 <wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" relativeHeight=\"{rel_h}\" behindDoc=\"{}\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\">\
+                 <wp:simplePos x=\"0\" y=\"0\"/>\
+                 <wp:positionH relativeFrom=\"column\"><wp:posOffset>0</wp:posOffset></wp:positionH>\
+                 <wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>0</wp:posOffset></wp:positionV>\
+                 <wp:extent cx=\"{cx}\" cy=\"{cy}\"/>\
+                 <wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>\
+                 <{wrap_el}{}/><wp:docPr id=\"{doc_pr}\" name=\"图片 {doc_pr}\"/>\
+                 <wp:cNvGraphicFramePr/><wp:graphicFrameLocks xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" noChangeAspect=\"1\"/>\
+                 {pic}</wp:anchor></w:drawing></w:r></w:p>",
+                ppr,
+                behind as i32,
+                wrap_attr(wrap_el)
+            )
+        }
+        format!(
+            "<w:p>{}<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">\
+             <wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{doc_pr}\" name=\"图片 {doc_pr}\"/>\
+             {pic}</wp:inline></w:drawing></w:r></w:p>",
             ppr
         )
     }
@@ -988,12 +1066,17 @@ fn run_props(m: &Marks) -> String {
 
 /// `<w:r>` text with `\n` → `<w:br/>`.
 fn run_text(rpr: &str, s: &str) -> String {
+    run_text_el(rpr, s, "w:t")
+}
+
+/// Runs with text in `el` (`w:t` or `w:delText` for w:del content).
+fn run_text_el(rpr: &str, s: &str, el: &str) -> String {
     let mut out = String::new();
     for (i, line) in s.split('\n').enumerate() {
         if i > 0 {
             out.push_str("<w:r><w:br/></w:r>");
         }
-        write!(out, "<w:r>{rpr}<w:t xml:space=\"preserve\">{}</w:t></w:r>", xml(line)).unwrap();
+        write!(out, "<w:r>{rpr}<{el} xml:space=\"preserve\">{}</{el}></w:r>", xml(line)).unwrap();
     }
     out
 }
@@ -1069,6 +1152,26 @@ fn notes_xml(root: &str, tag: &str, bodies: &[String]) -> String {
     }
     s.push_str(&format!("</{root}>"));
     s
+}
+
+/// `b.kind`'s `wrap` when it's an Image block; for `image()`.
+fn image_wrap(b: &Block) -> Option<crate::model::ImageWrap> {
+    if let BlockKind::Image { wrap, .. } = &b.kind { *wrap } else { None }
+}
+
+/// `w:pgSz`/`w:pgMar`/`w:cols`/`w:titlePg`/`w:docGrid` — a sectPr's body,
+/// shared by the trailing section and Section blocks (task-30).
+fn sect_children(page: &crate::page::PageSetup) -> String {
+    let s = page.sect_pr();
+    let mut out = String::new();
+    write!(out, "<w:pgSz w:w=\"{}\" w:h=\"{}\"{}/>", s.pg_w, s.pg_h, if page.portrait { "" } else { " w:orient=\"landscape\"" }).unwrap();
+    write!(out, "<w:pgMar w:top=\"{}\" w:right=\"{}\" w:bottom=\"{}\" w:left=\"{}\" w:header=\"{}\" w:footer=\"{}\" w:gutter=\"0\"/>", s.top, s.right, s.bottom, s.left, s.header, s.footer).unwrap();
+    out.push_str("<w:cols w:space=\"425\"/>");
+    if page.title_page {
+        out.push_str("<w:titlePg/>");
+    }
+    out.push_str("<w:docGrid w:type=\"lines\" w:linePitch=\"312\"/>");
+    out
 }
 
 /// settings.xml; `w:evenAndOddHeaders` when the doc has odd/even headers.
@@ -1414,7 +1517,7 @@ mod tests {
         std::fs::create_dir_all(root.join("assets")).unwrap();
         std::fs::write(root.join("assets/pixel.png"), PNG).unwrap();
         let doc = Document {
-            blocks: vec![Block::new(BlockKind::Image { src_kind: "path".into(), src: "assets/pixel.png".into(), width: Some(1.), height: Some(1.), caption: Some("像素".into()), crop: None }, RichText::default())],
+            blocks: vec![Block::new(BlockKind::Image { src_kind: "path".into(), src: "assets/pixel.png".into(), width: Some(1.), height: Some(1.), caption: Some("像素".into()), crop: None, wrap: None }, RichText::default())],
             ..Default::default()
         };
         let out = export(&doc, &Options { library_root: Some(&root), ..Default::default() });
@@ -1432,7 +1535,7 @@ mod tests {
     #[test]
     fn missing_image_counts() {
         let doc = Document {
-            blocks: vec![Block::new(BlockKind::Image { src_kind: "path".into(), src: "assets/gone.png".into(), width: None, height: None, caption: None, crop: None }, RichText::default())],
+            blocks: vec![Block::new(BlockKind::Image { src_kind: "path".into(), src: "assets/gone.png".into(), width: None, height: None, caption: None, crop: None, wrap: None }, RichText::default())],
             ..Default::default()
         };
         let out = export(&doc, &Options { library_root: Some(std::path::Path::new("/nonexistent")), ..Default::default() });
@@ -1632,11 +1735,17 @@ mod tests {
         let out = import(&bytes, &ImportOptions::default()).unwrap();
         let t = &out.doc.blocks[0].text;
         assert_eq!(t.text, "旧删除词插入词文");
-        assert!(t.spans().any(|(r, m)| &t.text[r] == "删除词" && m.strike));
-        // Plain-marked runs merge: 插入词+文 is one unstriked span.
-        assert!(t.spans().any(|(r, m)| &t.text[r] == "插入词文" && !m.strike));
-        assert_eq!(out.warnings.len(), 1);
-        assert!(out.warnings[0].contains("修订"));
+        // Task-30: w:ins/w:del → Marks.tracked (renders like underline/strike).
+        assert!(t.spans().any(|(r, m)| &t.text[r] == "删除词" && m.tracked.as_ref().is_some_and(|t| t.kind == crate::model::TrackKind::Del)));
+        assert!(t.spans().any(|(r, m)| &t.text[r] == "插入词" && m.tracked.as_ref().is_some_and(|t| t.kind == crate::model::TrackKind::Ins)));
+        // The plain runs before/after stay untracked.
+        assert!(t.spans().filter(|(r, _)| { let s = &t.text[r.clone()]; s == "旧" || s == "文" }).all(|(_, m)| m.tracked.is_none()));
+        // Re-export: w:ins/w:del round-trip (delText element for deletions).
+        let bytes = export(&out.doc, &Options::default()).bytes;
+        let xml = unzip(&bytes);
+        let body = &xml["word/document.xml"];
+        assert!(body.contains("<w:ins"), "{body}");
+        assert!(body.contains("<w:del") && body.contains("w:delText"), "{body}");
     }
 
     #[test]
@@ -1678,12 +1787,12 @@ mod tests {
         assert_eq!(t.text, "正文\u{fffc}尾\u{fffc}");
         let objs: Vec<&Inline> = t.spans().filter_map(|(_, m)| m.inline.as_ref()).collect();
         assert_eq!(objs.len(), 2);
-        assert!(objs[0].xml.contains("脚注内容") && objs[0].xml.contains("<footnote"));
-        assert!(objs[1].xml.contains("尾注内容") && objs[1].xml.contains("<endnote"));
-        // Superscript mark + one warning.
+        // Task-30: notes are modelled — kind Note with a parsed body.
+        let InlineKind::Note(n) = &objs[0].kind else { panic!("{:?}", objs[0].kind) };
+        assert!(!n.end && n.body.text == "脚注内容", "{:?}", n.body.text);
+        let InlineKind::Note(n) = &objs[1].kind else { panic!("{:?}", objs[1].kind) };
+        assert!(n.end && n.body.text == "尾注内容", "{:?}", n.body.text);
         assert!(t.spans().all(|(_, m)| m.inline.is_none() || m.vert == Some(Vert::Superscript)));
-        assert_eq!(out.warnings.len(), 1);
-        assert!(out.warnings[0].contains("脚注"));
     }
 
     #[test]
@@ -1845,7 +1954,12 @@ mod tests {
         let out = import(&bytes, &ImportOptions::default()).unwrap();
         assert_eq!(out.extra_sections.len(), 1);
         assert!(out.extra_sections[0].contains("w:pgSz w:w=\"12240\""));
-        assert!(out.warnings.iter().any(|w| w.contains("分节")));
+        // Task-30: the earlier section survives as a Section block after
+        // its last paragraph, carrying the parsed 12240×15840 setup.
+        let sec = out.doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Section { .. })).expect("no Section block");
+        let BlockKind::Section { setup, raw } = &sec.kind else { unreachable!() };
+        assert!(raw.contains("w:pgSz w:w=\"12240\""));
+        assert!((setup.margins.top - crate::page::twips_to_px(100)).abs() < 0.1);
         // Last section wins: A4 defaults margins 1440 twips = 96px.
         assert!((out.page.margins.top - 96.).abs() < 0.1);
     }

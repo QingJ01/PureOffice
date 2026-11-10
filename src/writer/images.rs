@@ -75,7 +75,7 @@ pub fn natural_wh(b: &Block) -> (f32, f32) {
 /// natural size; capped to `container` wide and `max_h` tall (keeping the
 /// aspect) so a giant image fills its own page instead of overflowing.
 /// Returns (visible w, h, full w, h at that zoom, crop).
-fn display(width: Option<f32>, height: Option<f32>, crop: Option<[f32; 4]>, natural: Option<(f32, f32)>, container: f32, max_h: f32) -> (f32, f32, f32, f32, [f32; 4]) {
+pub(crate) fn display(width: Option<f32>, height: Option<f32>, crop: Option<[f32; 4]>, natural: Option<(f32, f32)>, container: f32, max_h: f32) -> (f32, f32, f32, f32, [f32; 4]) {
     let c = valid_crop(crop).unwrap_or(FULL);
     let (frw, frh) = (c[2] - c[0], c[3] - c[1]);
     let (w, h) = match (width, height, natural) {
@@ -94,6 +94,14 @@ fn display(width: Option<f32>, height: Option<f32>, crop: Option<[f32; 4]>, natu
         dh = max_h.max(MIN);
     }
     (dw, dh, dw / frw, dh / frh, c)
+}
+
+/// task-30 环绕: the image's display width in `container` — the lane a
+/// 四周型/紧密型 float reserves on its page.
+pub fn block_w(b: &Block, container: f32) -> f32 {
+    let BlockKind::Image { src, width, height, crop, .. } = &b.kind else { return 0. };
+    let natural = path_of(src).and_then(|p| dims(&p));
+    display(*width, *height, *crop, natural, container, f32::MAX).0
 }
 
 /// The block's layout height: image box (and the caption band). `max_h` is

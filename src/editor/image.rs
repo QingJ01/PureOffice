@@ -1954,7 +1954,7 @@ fn decode_rotated(path: &Path, crop: [f32; 4], rot: u8) -> Option<Arc<RenderImag
 pub(crate) fn image_block_from(bytes: &[u8], ext: &str) -> Result<Block, &'static str> {
     let path = store_image(bytes, ext)?;
     let mut b = Block::new(
-        BlockKind::Image { src_kind: "src".into(), src: path.to_string_lossy().to_string(), width: None, height: None, caption: None, crop: None },
+        BlockKind::Image { src_kind: "src".into(), src: path.to_string_lossy().to_string(), width: None, height: None, caption: None, wrap: None, crop: None },
         RichText::default(),
     );
     b.align = Align::Center;

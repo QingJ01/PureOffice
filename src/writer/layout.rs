@@ -96,6 +96,10 @@ pub struct Placed {
     pub marker: Option<String>,
     /// Block that cannot be split (table, image, divider); `h` is its height.
     pub atomic: bool,
+    /// task-30: an image with `wrap` — anchored at `y` but consuming no flow
+    /// height (浮于/衬于文字下方; 四周型 also narrows the rows after it via
+    /// `indent_right` until the picture's bottom passes).
+    pub overlay: bool,
     pub h: f32,
     /// Tail of a chunk that started on the previous page.
     pub continued: bool,
@@ -270,6 +274,7 @@ fn fingerprint(doc: &Document, setup: &PageSetup) -> u64 {
             BlockKind::Callout { .. } => 8,
             BlockKind::Divider => 9,
             BlockKind::PageBreak => 19,
+            BlockKind::Section { .. } => 20,
             BlockKind::Image { width, height, .. } => 10 + width.map(|w| w as u64).unwrap_or(0) + height.map(|h| h as u64).unwrap_or(0),
             BlockKind::Table(t) => 12 + t.rows.len() as u64,
             BlockKind::Grid | BlockKind::Column { .. } => 14,
@@ -288,6 +293,7 @@ fn fingerprint(doc: &Document, setup: &PageSetup) -> u64 {
 fn atomic_h(block: &Block, container: f32, content_h: f32) -> f32 {
     match &block.kind {
         BlockKind::Divider => 14.,
+        BlockKind::Section { .. } => 26.,
         BlockKind::Image { .. } => images::block_h(block, container, content_h),
         BlockKind::Table(t) => (t.rows.len().max(1) as f32 * 30. + 4.).min(900.),
         BlockKind::Grid => 60.,
@@ -311,6 +317,8 @@ struct Chunk {
     after: f32,
     /// Forces a page break instead of drawing.
     page_break: bool,
+    /// task-30: an image's text wrap — `Some` overlays it on the flow.
+    wrap: Option<crate::model::ImageWrap>,
     x: f32,
     align: Align,
     indent_first: f32,
@@ -332,7 +340,7 @@ fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure) -> V
     for row in rows {
         let b = row.block;
         if matches!(b.kind, BlockKind::PageBreak) {
-            out.push(Chunk { id: b.id, style: RunStyle::new(BODY_SIZE, BODY_LINE, 0., 0.), lines: vec![], marker: None, atomic: true, h: 0., before: 0., after: 0., page_break: true, x: 0., align: Align::Left, indent_first: 0., indent_right: 0. });
+            out.push(Chunk { id: b.id, style: RunStyle::new(BODY_SIZE, BODY_LINE, 0., 0.), lines: vec![], marker: None, atomic: true, h: 0., before: 0., after: 0., page_break: true, wrap: None, x: 0., align: Align::Left, indent_first: 0., indent_right: 0. });
             continue;
         }
         let mut style = run_style(&b.kind, row.depth);
@@ -365,6 +373,7 @@ fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure) -> V
                 before: style.before,
                 after: style.after,
                 page_break: false,
+                wrap: if let BlockKind::Image { wrap, .. } = &b.kind { *wrap } else { None },
                 x: style.indent,
                 align: b.align,
                 indent_first: 0.,
@@ -374,7 +383,7 @@ fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure) -> V
         }
         let lines = measure(b, &style, (content_w - style.indent - marker_w - right - para.indent_first.max(0.)).max(8.));
         let h: f32 = lines.iter().map(|l| l.h_or(style.line)).sum();
-        out.push(Chunk { id: b.id, style, lines, marker, atomic: false, h, before: style.before, after: style.after, page_break: false, x: style.indent, align: b.align, indent_first: para.indent_first.max(0.), indent_right: right });
+        out.push(Chunk { id: b.id, style, lines, marker, atomic: false, h, before: style.before, after: style.after, page_break: false, wrap: None, x: style.indent, align: b.align, indent_first: para.indent_first.max(0.), indent_right: right });
     }
     out
 }
@@ -393,17 +402,46 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     let mut page = Page::default();
     let mut y = 0f32;
     let mut i = 0usize;
+    // task-30 环绕: the bottom y and reserved lane of 四周型/紧密型 floats on
+    // this page; text chunks below it take `indent_right += lane` and the
+    // band clears once `y` climbs past `float_y`.
+    let mut float_y = 0f32;
+    let mut float_w = 0f32;
+    // The wrap lane needs remeasured lines — find the block by id (the walk
+    // mirrors `flatten`'s order so every chunk id resolves).
+    fn find(blocks: &[Block], id: BlockId) -> Option<&Block> {
+        for b in blocks {
+            if b.id == id {
+                return Some(b);
+            }
+            if let BlockKind::Table(t) = &b.kind {
+                for row in &t.rows {
+                    for cell in row {
+                        if let Some(x) = find(&cell.blocks, id) {
+                            return Some(x);
+                        }
+                    }
+                }
+            }
+            if let Some(x) = find(&b.children, id) {
+                return Some(x);
+            }
+        }
+        None
+    }
 
-    let flush = |pages: &mut Vec<Page>, page: &mut Page, y: &mut f32| {
+    let flush = |pages: &mut Vec<Page>, page: &mut Page, y: &mut f32, float_y: &mut f32, float_w: &mut f32| {
         pages.push(std::mem::take(page));
         *y = 0.;
+        *float_y = 0.;
+        *float_w = 0.;
     };
 
     while i < list.len() {
         let c = &list[i];
         if c.page_break {
             if y > 0. {
-                flush(&mut pages, &mut page, &mut y);
+                flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w);
             }
             i += 1;
             continue;
@@ -417,14 +455,32 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
             let next_line = next.lines.first().map_or(next.style.line, |l| l.h_or(next.style.line));
             let need = c.before + c.h + c.after + next.before.max(0.) + next_line;
             if y + need > content_h && page.used > 0. {
-                flush(&mut pages, &mut page, &mut y);
+                flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w);
             }
         }
         let before = if y == 0. { 0. } else { c.before };
         let avail = content_h - y - before;
         if c.atomic {
+            // 环绕 (task-30): the float anchors here and takes no flow height;
+            // 四周型/紧密型 also reserve the right lane until their bottom.
+            if c.wrap.is_some() {
+                let placed = Placed {
+                    id: c.id, style: c.style, lines: vec![], y: y + before, x: c.x,
+                    marker: c.marker.clone(), atomic: true, overlay: true, h: c.h,
+                    continued: false, align: c.align, indent_first: c.indent_first, indent_right: c.indent_right,
+                };
+                let top = placed.y;
+                push_placed(&mut page, placed);
+                if matches!(c.wrap, Some(crate::model::ImageWrap::Square) | Some(crate::model::ImageWrap::Tight)) {
+                    let w = find(&doc.blocks, c.id).map(|b| images::block_w(b, content_w)).unwrap_or(c.h);
+                    float_y = top + c.h;
+                    float_w = w + 8.;
+                }
+                i += 1;
+                continue;
+            }
             if c.h + before > avail && y > 0. {
-                flush(&mut pages, &mut page, &mut y);
+                flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w);
                 continue;
             }
             let placed = Placed {
@@ -435,6 +491,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
                 x: c.x,
                 marker: c.marker.clone(),
                 atomic: true,
+                overlay: false,
                 h: c.h,
                 continued: false,
                 align: c.align,
@@ -448,6 +505,19 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
         }
         // Split by whole lines. A tail that starts a page drops its space
         // before (before must be recomputed after every flush).
+        // task-30: while a 环绕 float band is live the column loses `float_w`
+        // on the right; the whole chunk remeasures at the narrowed width.
+        let mut indent_right = c.indent_right;
+        let mut lines: &[Line] = &c.lines;
+        let mut remeasured: Vec<Line> = vec![];
+        if float_w > 0. && float_y > y
+            && let Some(b) = find(&doc.blocks, c.id)
+        {
+            indent_right += float_w;
+            let marker_w = if c.marker.is_some() { MARKER_W } else { 0. };
+            remeasured = measure(b, &c.style, (content_w - c.x - marker_w - c.indent_right - c.indent_first - float_w).max(8.));
+            lines = &remeasured;
+        }
         let mut line_ix = 0usize;
         let mut continued = false;
         loop {
@@ -457,7 +527,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
             // whole lines as fit, but always at least one on a fresh page.
             let mut fit = 0usize;
             let mut used = 0f32;
-            for l in &c.lines[line_ix..] {
+            for l in &lines[line_ix..] {
                 let lh = l.h_or(c.style.line);
                 if used + lh > avail + 0.01 {
                     break;
@@ -467,15 +537,15 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
             }
             if fit == 0 {
                 if y > 0. {
-                    flush(&mut pages, &mut page, &mut y);
+                    flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w);
                     continued = true;
                     continue;
                 }
                 fit = 1; // a page shorter than one line still shows that line
             }
-            let remain = c.lines.len() - line_ix;
+            let remain = lines.len() - line_ix;
             let n = fit.min(remain);
-            let slice: Vec<Line> = c.lines[line_ix..line_ix + n].to_vec();
+            let slice: Vec<Line> = lines[line_ix..line_ix + n].to_vec();
             let slice_h: f32 = slice.iter().map(|l| l.h_or(c.style.line)).sum();
             let last = line_ix + n >= c.lines.len();
             let placed = Placed {
@@ -488,9 +558,10 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
                 atomic: false,
                 h: slice_h,
                 continued,
+                overlay: false,
                 align: c.align,
                 indent_first: c.indent_first,
-                indent_right: c.indent_right,
+                indent_right,
             };
             push_placed(&mut page, placed);
             y += before + slice_h + if last { c.after } else { 0. };
@@ -498,7 +569,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
             if last {
                 break;
             }
-            flush(&mut pages, &mut page, &mut y);
+            flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w);
             continued = true;
         }
         i += 1;
@@ -568,6 +639,22 @@ mod tests {
     /// The estimate shaper: what the tests use (the writer passes real shaping).
     fn paginate_est(d: &Document, setup: &PageSetup) -> Pages {
         paginate(d, setup, &mut |b, s, w| para_lines(&b.text.text, s, w))
+    }
+
+    /// task-30: a wrapped image overlays (keeps zero flow height) and the
+    /// following paragraphs still land on the page, narrowed by the lane.
+    #[test]
+    fn wrapped_image_overlays_text_flows() {
+        let mut img = para("");
+        img.kind = BlockKind::Image { src_kind: "href".into(), src: "/x.png".into(), width: Some(200.), height: Some(150.), caption: None, crop: None, wrap: Some(crate::model::ImageWrap::Square) };
+        let d = doc(vec![para("前"), img, para("这是一段跟随环绕图片的正文，应该在图片右侧留出通道后继续排布"), para("第二段正文也要出现")]);
+        let pages = paginate_est(&d, &PageSetup::default());
+        let placed: Vec<&Placed> = pages.pages.iter().flat_map(|p| p.bands.iter()).flat_map(|b| b.placements.iter()).collect();
+        assert_eq!(placed.len(), 4, "{placed:?}");
+        assert!(placed[1].overlay);
+        assert_eq!(placed[1].y, placed[2].y - 0. /*anchor at flow y*/);
+        assert!(placed.iter().skip(2).all(|p| !p.overlay && !p.lines.is_empty()));
+        assert!(placed[2].indent_right > 0., "lane indents the next block");
     }
 
     #[test]
