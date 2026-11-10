@@ -1,6 +1,6 @@
 [package]
 name = "pureoffice"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2024"
 description = "A fast, local-first document writer for macOS and Windows, drawn with GPUI, with paged A4 editing and DOCX round-trip"
 license = "MIT"
