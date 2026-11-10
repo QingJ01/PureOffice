@@ -131,7 +131,8 @@ impl Writer<'_> {
             Align::Justify => " style=\"text-align:justify\"",
         };
         match &b.kind {
-            BlockKind::Text => {
+            // A text box exports like a paragraph: geometry is visual only.
+            BlockKind::Text | BlockKind::TextBox(_) => {
                 // A paragraph holding just a display equation.
                 if let Some(src) = lone_equation(&b.text)
                     && crate::editor::math::is_block(&src)
