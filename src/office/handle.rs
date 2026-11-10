@@ -94,6 +94,7 @@ impl<D: DocView> DocHandle for Entity<D> {
                 cx.notify();
             }
             DocViewEvent::PrintPreview => this.open_print_preview(_window, cx),
+            DocViewEvent::Toast(t) => this.show_toast(t.clone(), cx),
         })
     }
 }

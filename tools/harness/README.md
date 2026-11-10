@@ -42,6 +42,7 @@ python3 tools/harness/compare.py tools/harness/examples/menus.txt <旧版二进�
 | `mark <文字>` / `commit <文字>` | 输入法组合文字 / 提交 |
 | `clip html|text <文件>` | 设置模拟剪贴板的内容，之后的 `key cmd-v` 粘贴它 |
 | `pick <路径>[|<路径>…]` | 预先回答下一次打开 / 保存对话框，不弹出系统面板 |
+| `backstage [off]` / `about [off]` | 打开外壳的 Backstage 页 / 关于卡片（「文件」按钮和原生菜单项在脚本够不到的地方） |
 | `writer-pick-image` | 走「插入 → 图片」插入上一条 `pick` 的文件（writer 根视图） |
 | `writer-caption <文字>` | 给当前选中的图片写 `图 n 文字` 题注（同题注对话框的确定） |
 | `writer-image-menu` | 模拟右键当前页第一张图：选中并弹图片菜单（7.12） |

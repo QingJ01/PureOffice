@@ -10,6 +10,8 @@
 //! For profiling: bench <n> <step> (runs the step n times, drawing a frame
 //!   synchronously after each, and prints step / frame / editor-render times) |
 //!   wheel x y dy [dx] (one scroll-wheel event; dx: sideways component).
+//! Shell shots: backstage [off] | about [off] (the 文件 button and the native
+//!   menu items are outside the harness's reach).
 //! For demo videos: glide x y ms (eased pointer move from the last position) |
 //!   scroll x y dy ms (eased wheel scroll) | record <file.mp4> | record stop |
 //!   caption <text> (a timed note in the pointer track, for titles).
@@ -39,6 +41,29 @@ static PICK: Mutex<Option<Vec<std::path::PathBuf>>> = Mutex::new(None);
 /// The scripted answer to the next open / save dialog, if any.
 pub fn take_pick() -> Option<Vec<std::path::PathBuf>> {
     PICK.lock().unwrap().take()
+}
+
+/// `writer-*` commands drive the Writer in the office shell's active tab; a
+/// standalone `PURE_OFFICE_WRITER` window still works. The callback sees the
+/// view plus that tab's window (the same GPUI `update_in` nesting).
+fn with_writer<R>(
+    cx: &mut App,
+    f: impl FnOnce(&mut crate::writer::WriterView, &mut Window, &mut Context<crate::writer::WriterView>) -> R,
+) -> Result<R> {
+    // The office shell keeps the Writer as a tab's AnyView; otherwise the
+    // window itself is a bare WriterView (PURE_OFFICE_WRITER=1).
+    if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::office::OfficeWindow>()) {
+        return h.update(cx, |w, window, cx| match w.writer_view() {
+            Some(v) => Ok(v.update(cx, |v, cx| f(v, window, cx))),
+            None => Err(anyhow::anyhow!("no writer tab")),
+        })?;
+    }
+    let h = cx
+        .windows()
+        .into_iter()
+        .find_map(|w| w.downcast::<crate::writer::WriterView>())
+        .ok_or_else(|| anyhow::anyhow!("no writer view"))?;
+    h.update(cx, |v, window, cx| f(v, window, cx))
 }
 
 fn log_pointer(x: f32, y: f32, what: &str) {
@@ -231,40 +256,28 @@ pub fn start(window: &mut Window, cx: &mut App) {
             // `writer-pick-image`: the 插入 → 图片 flow; the file comes from a
             // preceding `pick <path>` (NSOpenPanel can't be scripted).
             if cmd == "writer-pick-image" {
-                cx.update(|cx| {
-                    if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::writer::WriterView>()) {
-                        let _ = h.update(cx, |v, window, cx| v.pick_image(window, cx));
-                    }
-                })
+                cx.update(|cx| with_writer(cx, |v, window, cx| v.pick_image(window, cx)))
                 .ok();
                 continue;
             }
             // `writer-caption <text>`: what the 题注 dialog's 确定 does on the
             // selected image (clicking one selects the block first).
             if cmd == "writer-caption" {
-                cx.update(|cx| {
-                    if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::writer::WriterView>()) {
-                        let _ = h.update(cx, |v, _window, cx| v.insert_caption(rest.trim(), cx));
-                    }
-                })
+                cx.update(|cx| with_writer(cx, |v, _window, cx| v.insert_caption(rest.trim(), cx)))
                 .ok();
                 continue;
             }
             // `writer-image-menu`: what right-clicking an image does (opens the
             // menu at that image's box centre).
             if cmd == "writer-image-menu" {
-                cx.update(|cx| {
-                    if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::writer::WriterView>()) {
-                        let _ = h.update(cx, |v, _window, cx| {
+                cx.update(|cx| with_writer(cx, |v, _window, cx| {
                             let hits = v.img_hits.borrow().clone();
                             if let Some(hit) = hits.first() {
                                 v.core.select_block(hit.id);
                                 v.img_menu = Some(hit.bounds.center());
                             }
                             cx.notify();
-                        });
-                    }
-                })
+                        }))
                 .ok();
                 continue;
             }
@@ -284,11 +297,7 @@ pub fn start(window: &mut Window, cx: &mut App) {
                     _ => None,
                 };
                 if let Some(op) = op {
-                    cx.update(|cx| {
-                        if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::writer::WriterView>()) {
-                            let _ = h.update(cx, |v, window, cx| v.image_op_win(op, window, cx));
-                        }
-                    })
+                    cx.update(|cx| with_writer(cx, |v, window, cx| v.image_op_win(op, window, cx)))
                     .ok();
                 }
                 continue;
@@ -298,9 +307,7 @@ pub fn start(window: &mut Window, cx: &mut App) {
             // panel, `border <name>`/`bg <name>` then apply it).
             if cmd == "writer-table-op" {
                 let args: Vec<&str> = rest.split_whitespace().collect();
-                cx.update(|cx| {
-                    if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::writer::WriterView>()) {
-                        let _ = h.update(cx, |v, _window, cx| {
+                cx.update(|cx| with_writer(cx, |v, _window, cx| {
                             let name = args.get(1).map(|s| crate::model::ColorName((*s).to_string()));
                             match args.first().copied() {
                                 Some("hrow") => v.table_header_op(false, cx),
@@ -314,7 +321,29 @@ pub fn start(window: &mut Window, cx: &mut App) {
                                 _ => {}
                             }
                             cx.notify();
-                        });
+                        }))
+                .ok();
+                continue;
+            }
+            // `backstage [off]`: the 文件 tab's full-page view. The button lives
+            // in the titlebar drag row, so synthesized clicks can't open it.
+            if cmd == "backstage" {
+                let open = rest.trim() != "off";
+                cx.update(|cx| {
+                    if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::office::OfficeWindow>()) {
+                        let _ = h.update(cx, |w, _window, cx| w.harness_backstage(open, cx));
+                    }
+                })
+                .ok();
+                continue;
+            }
+            // `about [off]`: the 帮助 › 关于 card (native menu items are also
+            // out of the harness's reach).
+            if cmd == "about" {
+                let open = rest.trim() != "off";
+                cx.update(|cx| {
+                    if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::office::OfficeWindow>()) {
+                        let _ = h.update(cx, |w, _window, cx| w.harness_about(open, cx));
                     }
                 })
                 .ok();
@@ -363,37 +392,25 @@ pub fn start(window: &mut Window, cx: &mut App) {
                 let mut parts = rest.splitn(2, ' ');
                 let which = parts.next().unwrap_or("");
                 let text = parts.next().unwrap_or("").replace("\\n", "\n");
-                cx.update(|cx| {
-                    if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::writer::WriterView>()) {
-                        let _ = h.update(cx, |v, _window, cx| {
+                cx.update(|cx| with_writer(cx, |v, _window, cx| {
                             v.start_hf_edit(0, which == "footer", cx);
                             if !text.is_empty() {
                                 v.hf_type(&text, cx);
                             }
-                        });
-                    }
-                })
+                        }))
                 .ok();
                 continue;
             }
             // `writer-hf-dialog`: opens the 页眉页脚 ribbon dialog (multiline
             // fields, M9).
             if cmd == "writer-hf-dialog" {
-                cx.update(|cx| {
-                    if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::writer::WriterView>()) {
-                        let _ = h.update(cx, |v, window, cx| v.open_header_footer(window, cx));
-                    }
-                })
+                cx.update(|cx| with_writer(cx, |v, window, cx| v.open_header_footer(window, cx)))
                 .ok();
                 continue;
             }
             // `writer-hf-end`: commits the in-place band editor.
             if cmd == "writer-hf-end" {
-                cx.update(|cx| {
-                    if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::writer::WriterView>()) {
-                        let _ = h.update(cx, |v, _window, cx| v.end_hf_edit(cx));
-                    }
-                })
+                cx.update(|cx| with_writer(cx, |v, _window, cx| v.end_hf_edit(cx)))
                 .ok();
                 continue;
             }
@@ -402,17 +419,13 @@ pub fn start(window: &mut Window, cx: &mut App) {
             // until Esc); `apply` paints it onto the current selection.
             if cmd == "writer-brush" {
                 let arg = rest.trim();
-                cx.update(|cx| {
-                    if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::writer::WriterView>()) {
-                        let _ = h.update(cx, |v, _window, cx| {
+                cx.update(|cx| with_writer(cx, |v, _window, cx| {
                             if arg == "apply" {
                                 v.apply_brush(cx);
                             } else {
                                 v.copy_format(arg == "sticky", cx);
                             }
-                        });
-                    }
-                })
+                        }))
                 .ok();
                 continue;
             }
@@ -422,9 +435,7 @@ pub fn start(window: &mut Window, cx: &mut App) {
             if cmd == "writer-select" {
                 let n = nums(rest);
                 if n.len() >= 4 {
-                    cx.update(|cx| {
-                        if let Some(h) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::writer::WriterView>()) {
-                            let _ = h.update(cx, |v, _window, cx| {
+                    cx.update(|cx| with_writer(cx, |v, _window, cx| {
                                 let ids: Vec<_> = v.core.units().iter().filter(|u| u.text).map(|u| u.id).collect();
                                 if let (Some(a), Some(b)) = (ids.get(n[0] as usize), ids.get(n[2] as usize)) {
                                     v.core.sel = crate::editor::core::Selection {
@@ -434,9 +445,7 @@ pub fn start(window: &mut Window, cx: &mut App) {
                                     v.core.break_coalescing();
                                     cx.notify();
                                 }
-                            });
-                        }
-                    })
+                            }))
                     .ok();
                 }
                 continue;

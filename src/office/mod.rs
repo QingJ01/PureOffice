@@ -21,6 +21,7 @@ mod stub;
 pub use stub::StubDoc;
 
 use crate::theme::{self, Theme, craft, c};
+use crate::fluent;
 use crate::ui::{TipExt, TitleBarExt, icon, ui_text};
 use gpui::{prelude::FluentBuilder, *};
 use serde::{Deserialize, Serialize};
@@ -386,6 +387,8 @@ pub enum DocViewEvent {
     Cancel,
     /// A Ribbon 打印预览 item on the tab: open the overlay over this window.
     PrintPreview,
+    /// A view asks for the window toast (rejected PDF merge, …).
+    Toast(SharedString),
 }
 
 /// Commands the shell forwards into the focused tab via [`DocView::command`].
@@ -560,7 +563,7 @@ impl Render for TabTip {
             .flex_col()
             .gap(px(2.))
             .child(div().text_size(px(12.)).text_color(Theme::text()).child(ui_text(self.title.clone())))
-            .child(div().text_size(px(11.)).text_color(theme::rgbaf(0x99, 0x99, 0x99, 1.)).child(ui_text(line)))
+            .child(div().text_size(px(11.)).text_color(c(0x999999)).child(ui_text(line)))
             .when(self.dirty, |d| {
                 d.child(div().text_size(px(11.)).text_color(c(craft::B500)).child(crate::settings::tr("有未保存的修改", "Unsaved changes")))
             })
@@ -849,6 +852,28 @@ impl OfficeWindow {
         self.active_tab().and_then(|t| t.view.view().downcast::<crate::pdfview::PdfView>().ok())
     }
 
+    /// The active tab's Writer view, if it is one (devtools `writer-*` commands).
+    #[cfg(feature = "devtools")]
+    pub fn writer_view(&self) -> Option<Entity<crate::writer::WriterView>> {
+        self.active_tab().and_then(|t| t.view.view().downcast::<crate::writer::WriterView>().ok())
+    }
+
+    /// What the Ribbon's 文件 button does (devtools `backstage` command —
+    /// the button sits inside the titlebar-drag region, so synthesized clicks
+    /// can't reach it).
+    #[cfg(feature = "devtools")]
+    pub fn harness_backstage(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.backstage = open && self.active.is_some();
+        cx.notify();
+    }
+
+    /// The 帮助 › 关于 card (devtools `about` command, same as the menu item).
+    #[cfg(feature = "devtools")]
+    pub fn harness_about(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.about = open;
+        cx.notify();
+    }
+
     fn add_tab(&mut self, open: DocOpen, window: &mut Window, cx: &mut Context<Self>) {
         self.serial += 1;
         let view = open_doc(open.family(), &open, window, cx);
@@ -1004,7 +1029,7 @@ impl OfficeWindow {
                 div()
                     .pt(px(4.))
                     .text_size(px(13.))
-                    .text_color(theme::rgbaf(0x99, 0x99, 0x99, 1.))
+                    .text_color(c(0x999999))
                     .child(crate::settings::tr("没有可恢复的文档。", "No documents to recover.")),
             );
         }
@@ -1038,7 +1063,7 @@ impl OfficeWindow {
                             .child(
                                 div()
                                     .text_size(px(11.))
-                                    .text_color(theme::rgbaf(0x99, 0x99, 0x99, 1.))
+                                    .text_color(c(0x999999))
                                     .child(ui_text(format!("{where_} · {}", fmt_time(meta.saved_at)))),
                             ),
                     )
@@ -1117,8 +1142,8 @@ impl OfficeWindow {
             .justify_center()
             .rounded_full()
             .cursor_pointer()
-            .bg(theme::rgbaf(0x00, 0x00, 0x00, 0.06))
-            .hover(|d| d.bg(theme::rgbaf(0x00, 0x00, 0x00, 0.12)))
+            .bg(fluent::hover())
+            .hover(|d| d.bg(fluent::pressed()))
             .on_click(cx.listener(move |w, _, _, cx| {
                 close(w, cx);
                 cx.notify();
@@ -1190,7 +1215,7 @@ impl OfficeWindow {
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(theme::rgbaf(0x99, 0x99, 0x99, 1.))
+                                    .text_color(c(0x999999))
                                     .child(crate::localized_format!("文字文稿 · 版本 {}", "Word · Version {}", env!("CARGO_PKG_VERSION"))),
                             ),
                     ),
@@ -1209,7 +1234,7 @@ impl OfficeWindow {
                     .px(px(24.))
                     .pt(px(6.))
                     .text_size(px(11.))
-                    .text_color(theme::rgbaf(0x99, 0x99, 0x99, 1.))
+                    .text_color(c(0x999999))
                     .child("MIT License"),
             )
             .child(
@@ -1225,7 +1250,7 @@ impl OfficeWindow {
 
     /// 帮助 › 键盘快捷键: the same card shape as About, rows grouped 编辑/格式/视图/窗口.
     fn shortcuts_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let caption = theme::rgbaf(0x99, 0x99, 0x99, 1.);
+        let caption = c(0x999999);
         let mut rows = div().flex().flex_col().gap(px(2.)).pb(px(8.));
         for (group, entries) in SHORTCUT_GROUPS {
             rows = rows.child(Self::heading(group, group));
@@ -1508,7 +1533,7 @@ impl OfficeWindow {
                             .px(px(14.))
                             .py(px(8.))
                             .rounded(px(8.))
-                            .bg(theme::rgbaf(0x33, 0x33, 0x33, 1.))
+                            .bg(if theme::dark() { theme::rgbaf(0x3b, 0x3b, 0x3b, 1.) } else { theme::rgbaf(0x33, 0x33, 0x33, 1.) })
                             .text_color(theme::rgbaf(0xff, 0xff, 0xff, 1.))
                             .text_size(px(12.))
                             .shadow_lg()

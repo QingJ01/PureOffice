@@ -1,0 +1,15 @@
+[package]
+name = "verify-gen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# 独立 workspace：不从属于 app/Cargo.toml，避免把验证工具链进产品构建。
+[workspace]
+
+[dependencies]
+pureoffice_core = { path = "../../../crates/core" }
+pureoffice_sheet = { path = "../../../crates/sheet" }
+pureoffice_slides = { path = "../../../crates/slides" }
+pureoffice_opc = { path = "../../../crates/opc" }
+calamine = "0.38"

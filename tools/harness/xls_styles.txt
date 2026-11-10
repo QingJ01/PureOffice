@@ -1,0 +1,13 @@
+# task-38: xls 格式导入 + 页面设置对话框
+move 60 520
+wait 2500
+pick /tmp/po-styles.xls
+wait 300
+click 60 142
+wait 1200
+shot s1-xls-opened
+click 270 45
+wait 400
+click 423 122
+wait 400
+shot s3-pagesetup

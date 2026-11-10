@@ -448,15 +448,20 @@ impl Pdf {
             }
             for (id, leaves) in &count {
                 let d = doc.xref().get::<Dict>(*id)?;
-                let body = Self::rewrite_kids(&d, drop.get(id).map_or(&[][..], Vec::as_slice), *leaves)?;
+                let body = Self::rewrite_kids(&d, drop.get(id).map_or(&[][..], Vec::as_slice), &[], -(*leaves as i32), &doc)?;
                 bodies.push((id.obj_number, id.gen_number, body));
             }
         }
-        // 4. Assemble the incremental tail: objects, then an xref subsection
-        // per run of consecutive object numbers, then the trailer.
-        let mut out = self.bytes.as_ref().clone();
+        Some(Self::extend(&self.bytes, &doc, size, &bodies))
+    }
+
+    /// Assemble the incremental tail: objects, then an xref subsection per
+    /// run of consecutive object numbers, then the trailer. `update` and
+    /// `merge` both end here — `Size` covers every emitted id.
+    fn extend(bytes: &[u8], doc: &Doc, size: u32, bodies: &[(u32, i32, Vec<u8>)]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
         let mut entries: Vec<(u32, i32, u64)> = vec![];
-        for (n, g, body) in &bodies {
+        for (n, g, body) in bodies {
             entries.push((*n, *g, out.len() as u64));
             out.extend_from_slice(format!("{n} {g} obj\n").as_bytes());
             out.extend_from_slice(body);
@@ -477,9 +482,215 @@ impl Pdf {
             i += n;
         }
         let root = doc.xref().root_id();
-        let prev = Self::last_startxref(&self.bytes).unwrap_or(0);
+        let prev = Self::last_startxref(bytes).unwrap_or(0);
         out.extend_from_slice(format!("trailer\n<< /Size {size} /Root {} {} R /Prev {prev} >>\nstartxref\n{xref}\n%%EOF\n", root.obj_number, root.gen_number).as_bytes());
+        out
+    }
+
+    /// The file's pages plus every page of `other`, one incremental update:
+    /// each of their objects copies to a fresh id (`n + off`, references
+    /// rewritten to match, inline dicts/arrays recursed), their root /Pages
+    /// grafts under ours (/Kids append + /Count), our catalog wins. Returns
+    /// None when `other` is encrypted / empty, or any object refuses to
+    /// re-serialize — callers reject with a toast then.
+    pub fn merge(&self, other: &[u8]) -> Option<Vec<u8>> {
+        let doc = Doc::new(self.bytes.clone()).ok()?;
+        let other_doc = Doc::new(Arc::new(other.to_vec())).ok()?;
+        let their_count = other_doc.pages().iter().count();
+        if their_count == 0 {
+            return None;
+        }
+        // Their root /Pages: the catalog's /Pages ref; fall back to walking
+        // page 0's /Parent chain for a shape that inlines it.
+        let cat_id = other_doc.xref().root_id();
+        let their_root = other_doc
+            .xref()
+            .get::<Dict>(cat_id)
+            .and_then(|d| d.get_ref(keys::PAGES))
+            .map(ObjectIdentifier::from)
+            .or_else(|| {
+                let mut node = other_doc.pages().first()?.raw().get_ref(keys::PARENT).map(ObjectIdentifier::from)?;
+                for _ in 0..64 {
+                    let Some(d) = other_doc.xref().get::<Dict>(node) else { break };
+                    let Some(up) = d.get_ref(keys::PARENT) else { break };
+                    node = ObjectIdentifier::from(up);
+                }
+                Some(node)
+            })?;
+        let off = Self::size(&doc);
+        let their_size = Self::size(&other_doc);
+        // Their live ids: dict + stream ids from objects(), plus gen-0 probes
+        // for the indirect arrays/numbers/strings objects() doesn't yield.
+        let mut theirs: std::collections::BTreeMap<u32, i32> = Default::default();
+        for obj in other_doc.objects() {
+            let id = obj.clone().into_dict().and_then(|d| d.obj_id()).or_else(|| obj.into_stream().and_then(|s| s.dict().obj_id()));
+            if let Some(id) = id {
+                theirs.insert(id.obj_number, id.gen_number);
+            }
+        }
+        for n in 1..their_size {
+            if !theirs.contains_key(&n) && other_doc.xref().get::<Object>(ObjectIdentifier::new(n, 0)).is_some() {
+                theirs.insert(n, 0);
+            }
+        }
+        let mut bodies: Vec<(u32, i32, Vec<u8>)> = vec![];
+        for (&n, &g) in &theirs {
+            // Their catalog is never copied — our /Root still points at ours.
+            if n == cat_id.obj_number {
+                continue;
+            }
+            let obj = other_doc.xref().get::<Object>(ObjectIdentifier::new(n, g))?;
+            let body = Self::merge_obj(&other_doc, &obj, off, ObjectIdentifier::new(n, g) == their_root, doc.xref().root_id())?;
+            bodies.push((n + off, g, body));
+        }
+        // Our root /Pages gains their root as a kid and their page count.
+        let root = doc.xref().root_id();
+        let root_dict = doc.xref().get::<Dict>(root)?;
+        let pages_id = root_dict.get_ref(keys::PAGES).map(ObjectIdentifier::from)?;
+        let pages_dict = doc.xref().get::<Dict>(pages_id)?;
+        let kid = ObjectIdentifier::new(their_root.obj_number + off, their_root.gen_number);
+        let body = Self::rewrite_kids(&pages_dict, &[], &[kid], their_count as i32, &doc)?;
+        bodies.push((pages_id.obj_number, pages_id.gen_number, body));
+        Some(Self::extend(&self.bytes, &doc, off + their_size, &bodies))
+    }
+
+    /// The pages in a new order: `order` is a permutation of `0..len`, the
+    /// root /Pages dict is rewritten with its /Kids in that order via the
+    /// same incremental tail `update` appends. Only flat page trees reorder
+    /// — when a root kid isn't a leaf page, `None` and the file stays put.
+    pub fn reorder(&self, order: &[usize]) -> Option<Vec<u8>> {
+        let n = self.pages.len();
+        if order.len() != n {
+            return None;
+        }
+        let mut seen = vec![false; n];
+        for &i in order {
+            if i >= n || std::mem::replace(&mut seen[i], true) {
+                return None;
+            }
+        }
+        if order.iter().enumerate().all(|(i, &o)| i == o) {
+            return Some(self.bytes.to_vec());
+        }
+        let doc = Doc::new(self.bytes.clone()).ok()?;
+        let root = doc.xref().root_id();
+        let root_dict = doc.xref().get::<Dict>(root)?;
+        let pages_id = root_dict.get_ref(keys::PAGES).map(ObjectIdentifier::from)?;
+        let pages_dict = doc.xref().get::<Dict>(pages_id)?;
+        // The root's /Kids array (it may sit behind an indirect reference).
+        let mut kids_arr = None;
+        for (key, value) in pages_dict.entries() {
+            if key.as_ref() == keys::KIDS {
+                kids_arr = Some(match &value {
+                    MaybeRef::NotRef(Object::Array(a)) => a.clone(),
+                    MaybeRef::Ref(r) => doc.xref().get::<Array>(ObjectIdentifier::from(*r))?,
+                    _ => return None,
+                });
+            }
+        }
+        let kids_arr = kids_arr?;
+        let kid_refs: Vec<ObjectIdentifier> = kids_arr
+            .raw_iter()
+            .filter_map(|it| match it {
+                MaybeRef::Ref(r) => Some(ObjectIdentifier::from(r)),
+                _ => None,
+            })
+            .collect();
+        // Every kid must be one of the leaf page ids: a flat tree.
+        let leaf: Vec<ObjectIdentifier> = (0..n).map(|i| doc.pages().get(i).and_then(|p| p.raw().obj_id())).collect::<Option<Vec<_>>>()?;
+        if kid_refs.len() != n || kid_refs.iter().any(|k| !leaf.contains(k)) {
+            return None;
+        }
+        let kids: Vec<ObjectIdentifier> = order.iter().map(|&i| leaf[i]).collect();
+        let body = Self::rewrite_kids(&pages_dict, &kid_refs, &kids, 0, &doc)?;
+        Some(Self::extend(&self.bytes, &doc, Self::size(&doc), &[(pages_id.obj_number, pages_id.gen_number, body)]))
+    }
+
+    /// One copied object of `other`: every reference shifts `off`, dicts and
+    /// arrays recurse, strings hex-encode, streams keep their raw bytes. When
+    /// `is_root` the object is their root /Pages — /Parent repoints at ours.
+    fn merge_obj(doc: &Doc, obj: &Object<'_>, off: u32, is_root: bool, root: ObjectIdentifier) -> Option<Vec<u8>> {
+        let mut out = vec![];
+        match obj {
+            Object::Dict(d) => Self::merge_dict(&mut out, doc, d, off, is_root.then_some(root))?,
+            Object::Array(a) => Self::merge_array(&mut out, doc, a, off)?,
+            Object::Stream(st) => {
+                Self::merge_dict(&mut out, doc, st.dict(), off, None)?;
+                out.extend_from_slice(b"\nstream\n");
+                out.extend_from_slice(st.raw_data().as_ref());
+                out.extend_from_slice(b"\nendstream");
+            }
+            Object::String(s) => {
+                out.push(b'<');
+                for b in s.as_bytes() {
+                    out.extend_from_slice(format!("{b:02X}").as_bytes());
+                }
+                out.push(b'>');
+            }
+            o => out.extend_from_slice(format!("{o}").as_bytes()),
+        }
         Some(out)
+    }
+
+    /// A copied dict of `other` (value-level refs shift, `parent` rewrites /
+    /// injects /Parent for their root /Pages).
+    fn merge_dict(out: &mut Vec<u8>, doc: &Doc, d: &Dict<'_>, off: u32, parent: Option<ObjectIdentifier>) -> Option<()> {
+        out.extend_from_slice(b"<< ");
+        let mut has_parent = false;
+        for (key, value) in d.entries() {
+            out.push(b'/');
+            out.extend_from_slice(key.as_ref());
+            out.push(b' ');
+            if let Some(root) = parent
+                && key.as_ref() == keys::PARENT
+            {
+                has_parent = true;
+                out.extend_from_slice(format!("{} {} R", root.obj_number, root.gen_number).as_bytes());
+            } else {
+                Self::merge_ref(out, doc, &value, off)?;
+            }
+            out.push(b' ');
+        }
+        if let Some(root) = parent
+            && !has_parent
+        {
+            out.extend_from_slice(format!("/Parent {} {} R ", root.obj_number, root.gen_number).as_bytes());
+        }
+        out.extend_from_slice(b">>");
+        Some(())
+    }
+
+    /// A copied array of `other`.
+    fn merge_array(out: &mut Vec<u8>, doc: &Doc, a: &Array<'_>, off: u32) -> Option<()> {
+        out.push(b'[');
+        for item in a.raw_iter() {
+            Self::merge_ref(out, doc, &item, off)?;
+            out.push(b' ');
+        }
+        out.push(b']');
+        Some(())
+    }
+
+    /// A copied dict value / array item of `other`: a reference shifts `off`
+    /// (unresolvable targets become harmless dangling ids, like the PDF spec
+    /// expects for deleted objects), inline dicts/arrays recurse. A stream in
+    /// a value position is malformed — reject.
+    fn merge_ref(out: &mut Vec<u8>, doc: &Doc, value: &MaybeRef<Object<'_>>, off: u32) -> Option<()> {
+        match value {
+            MaybeRef::Ref(r) => out.extend_from_slice(format!("{} {} R", r.obj_number + off, r.gen_number).as_bytes()),
+            MaybeRef::NotRef(Object::Dict(d)) => Self::merge_dict(out, doc, d, off, None)?,
+            MaybeRef::NotRef(Object::Array(a)) => Self::merge_array(out, doc, a, off)?,
+            MaybeRef::NotRef(Object::Stream(_)) => return None,
+            MaybeRef::NotRef(Object::String(s)) => {
+                out.push(b'<');
+                for b in s.as_bytes() {
+                    out.extend_from_slice(format!("{b:02X}").as_bytes());
+                }
+                out.push(b'>');
+            }
+            MaybeRef::NotRef(o) => out.extend_from_slice(format!("{o}").as_bytes()),
+        }
+        Some(())
     }
 
     /// The rewritten page dict: all entries verbatim except /Annots (old
@@ -536,18 +747,23 @@ impl Pdf {
         Some(out)
     }
 
-    /// A /Pages node's dict with `drop` kids removed and `leaves` subtracted
-    /// from /Count (only inside the node's own subtree).
-    fn rewrite_kids(d: &Dict<'_>, drop: &[ObjectIdentifier], leaves: usize) -> Option<Vec<u8>> {
+    /// A /Pages node's dict with `drop` kids removed, `add` appended and
+    /// `delta` added to /Count (negative subtracts deleted leaves, positive
+    /// adds merged leaves) — only inside the node's own subtree.
+    fn rewrite_kids(d: &Dict<'_>, drop: &[ObjectIdentifier], add: &[ObjectIdentifier], delta: i32, doc: &Doc) -> Option<Vec<u8>> {
         let mut out: Vec<u8> = b"<< ".to_vec();
+        let (mut has_kids, mut has_count) = (false, false);
         for (key, value) in d.entries() {
             out.extend_from_slice(b"/");
             out.extend_from_slice(key.as_ref());
             out.push(b' ');
-            if key.as_ref() == keys::KIDS && !drop.is_empty() {
+            if key.as_ref() == keys::KIDS && (!drop.is_empty() || !add.is_empty()) {
+                has_kids = true;
                 let arr = match &value {
                     MaybeRef::NotRef(Object::Array(a)) => a.clone(),
-                    _ => return None, // /Kids is a direct array in practice.
+                    // /Kids behind a reference resolves in this document.
+                    MaybeRef::Ref(r) => doc.xref().get::<Array>(ObjectIdentifier::from(*r))?,
+                    _ => return None,
                 };
                 let mut kids: Vec<u8> = b"[".to_vec();
                 for item in arr.raw_iter() {
@@ -559,18 +775,36 @@ impl Pdf {
                     Self::maybe_ref(&mut kids, &item)?;
                     kids.push(b' ');
                 }
+                for k in add {
+                    kids.extend_from_slice(format!("{} {} R ", k.obj_number, k.gen_number).as_bytes());
+                }
                 kids.extend_from_slice(b"]");
                 out.extend_from_slice(&kids);
-            } else if key.as_ref() == keys::COUNT {
+            } else if key.as_ref() == keys::COUNT && delta != 0 {
+                has_count = true;
                 let old: i32 = match &value {
                     MaybeRef::NotRef(Object::Number(n)) => n.as_i64() as i32,
                     _ => return None,
                 };
-                out.extend_from_slice(format!("{}", old - leaves as i32).as_bytes());
+                out.extend_from_slice(format!("{}", old + delta).as_bytes());
             } else {
                 Self::maybe_ref(&mut out, &value)?;
             }
             out.push(b' ');
+        }
+        if !has_kids && !add.is_empty() {
+            out.push(b'/');
+            out.extend_from_slice(keys::KIDS);
+            out.extend_from_slice(b" [");
+            for k in add {
+                out.extend_from_slice(format!("{} {} R ", k.obj_number, k.gen_number).as_bytes());
+            }
+            out.extend_from_slice(b"] ");
+        }
+        if !has_count && delta != 0 {
+            out.push(b'/');
+            out.extend_from_slice(keys::COUNT);
+            out.extend_from_slice(format!(" {delta} ").as_bytes());
         }
         out.extend_from_slice(b">>");
         Some(out)

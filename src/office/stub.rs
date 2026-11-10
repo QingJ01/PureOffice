@@ -3,7 +3,7 @@
 //! `writer::WriterView`); the shell itself does not change.
 
 use super::{DocCommand, DocOpen, DocView, DocViewEvent};
-use crate::theme::{self, Theme, c};
+use crate::theme::{Theme, c};
 use crate::ui::ui_text;
 use gpui::*;
 use serde::{Deserialize, Serialize};
@@ -167,9 +167,11 @@ impl Render for StubDoc {
         // A4 at 96dpi is 794 × 1123 px; scaled by the zoom percentage.
         let (w, h) = (794. * scale, 1123. * scale);
         let line = c(0xd9d9d9);
-        div()
+        // The page placeholder is paper: it stays light even when the app
+        // is dark, same scope as the writer canvas (writer/mod.rs).
+        crate::theme::light(|| div()
             .size_full()
-            .bg(theme::rgbaf(0xef, 0xef, 0xef, 1.))
+            .bg(c(0xefefef))
             .track_focus(&self.focus)
             .child(
                 div()
@@ -201,7 +203,7 @@ impl Render for StubDoc {
                             .child(
                                 div()
                                     .text_size(px(12. * scale))
-                                    .text_color(theme::rgbaf(0x99, 0x99, 0x99, 1.))
+                                    .text_color(c(0x999999))
                                     .child(ui_text(if self.text.is_empty() {
                                         crate::settings::tr("（文档视图占位：等待 writer::WriterView）", "(document view placeholder: waiting for writer::WriterView)").to_string()
                                     } else {
@@ -216,6 +218,6 @@ impl Render for StubDoc {
                                     .bg(line)
                             })),
                     ),
-            )
+            ))
     }
 }

@@ -6,11 +6,15 @@
 
 | 操作 | 行为 |
 |---|---|
-| 按下拖动 | 从 `nearest` 字符锚点开始，跨页延伸选区（锚页→游标页之间整页填充）；靠近视口上下 60pt 自动滚动 |
+| 按下拖动 | 从 `nearest` 字符锚点开始，跨页延伸选区（锚页→游标页之间整页填充）；靠近页面条上下 60pt 自动滚动（≈600pt/s、单帧 ≤60pt、滚到底即停） |
 | 双击 | `word_at`：以命中字符的「词类」向两侧扩展（字母数字下划线 + CJK 标志，同行内最大间隙 1pt），拖住时按词边界延伸 |
 | ⌘A | 第一页首字符 → 末页末字符；为每页懒载 `chars` 后整页涂蓝 |
 | ⌘C | 选区逐页 `text_of` 以 `\n` 连接；`writer::Copy` action 复用 Office 上下文键绑 |
-| 右键 | 落在选区内保留选区；否则先词选再弹菜单（复制 / 高亮 / 全选 / 旋转页面 / 删除页面），`on_mouse_down_out` 与 Esc 关闭 |
+| 右键 | 落在选区内保留选区；否则先词选再弹菜单（复制 / 高亮 / 全选 / 旋转页面 / 删除页面 / 提取所选页… / 拆分 PDF / 合并 PDF…），`on_mouse_down_out` 与 Esc 关闭 |
+| 缩略图拖拽 | 按住缩略图拖到目标位（2px 插入条指示），松手 `move_thumb` 改 `order` 并标 dirty；落笔前 dry-run `Pdf::reorder`，不支持的页树直接弹回 toast |
+| 提取所选页… | `pick` 或系统面板选新文件 → `update` 反向用法：保留页之外全进 `gone`（选区覆盖的页码连续段，或菜单点击页）；只写新文件，本文档不变 |
+| 拆分 PDF | `pick` 或系统面板选目录 → 每页一个 `{标题}-{页号}.pdf`（按显示顺序），同上走 `update`+`gone` |
+| 合并 PDF… | `pick` 或系统面板选第二个文件 → `Pdf::merge` 页树追加；成功 toast「已合并 PDF」并标 dirty（save 走 `update` 增量写回），失败 toast 拒绝原文不动；未提交的旋转/删除/高亮按页号继续有效 |
 | Esc | 关菜单 |
 
 ## 引擎（`crates/pdf`）
@@ -24,6 +28,9 @@
   - 删页只做 /Kids 摘除 + /Parent 链 /Count 递减（空节点保留，`resolve_pages` 的 visited 去重兜底）；
   - 页字典取不到 `obj_id` 或遇到无法序列化的条目 → `None`（调用方保文件不变、显示提示）。
   - 每个高亮 rect 一个 Annot 对象（后续删除单条更简单）；`/P` 指向页，`/M` 固定 `D:20001001Z`。
+- `Pdf::merge(other) -> Option<Vec<u8>>`：把另一个文件的活对象整体重编号复制到 `off = size()` 之后，对方根 /Pages 挂到我们 /Kids 下并改写 /Count（合并走的是页树追加——`extend` 是从 `update` 抽出的增量尾拼法，两个调用方共用）；catalog 不拷贝、悬空的旧引用原样保留（无效值，标准允许）；流只接受间接对象、值位置的流直接拒绝。任何一步取不到 → `None`，视图 toast 跳过，原文不动。
+- `Pdf::reorder(order) -> Option<Vec<u8>>`：`order` 是 `0..len` 的排列；根 /Pages 的 /Kids 按此重写（摘除全部再加回新序）。只支持扁平页树——根 kid 若有一个不是叶子页 → `None`；恒等排列返回原字节。保存路径里 `order` 先按 `gone` 重编号到删除后的序号再应用；`reorder` 失败时视图回退 order 并 toast。
+- `rewrite_kids(d, drop, add, delta, doc)`：/Kids 重写——支持「摘除 + 追加」同一次完成（删页/合并/重排共用），/Count 加 `delta` 并让 `MaybeRef::Ref` 的 /Kids 先经 xref 解出再重串。
 
 ## 视图（`src/pdfview`）
 
@@ -34,9 +41,9 @@
 
 ## 验证
 
-`cargo test -p pureoffice_pdf`：`appends_annotations_rotations_and_deletes` 覆盖注解追加+二次叠加、旋转、删页 round-trip（annots 随页面旋转）。
+`cargo test -p pureoffice_pdf`：`appends_annotations_rotations_and_deletes` 覆盖注解追加+二次叠加、旋转、删页 round-trip（annots 随页面旋转）；`merge_two_files` / `merge_after_update` / `update_after_merge` / `merge_rejects_garbage` 覆盖页树合并往返（页数+文字+旋转、`update` 尾上再合并、垃圾输入拒绝）；`extract_keeps_only_wanted_pages` / `reorder_*` 覆盖提取与重排往返（排列/拒绝路径/嵌套页树拒绝/`update` 尾上再重排）。
 
-harness（`tools/harness/run.py /tmp/pdf-sel.txt`）截图见 `screenshots/pdf-*`：开档、拖选、双击词选、⌘A、右键菜单、高亮着色、旋转页、删页后页数、保存后重开。
+harness（`tools/harness/run.py /tmp/pdf-sel.txt`、`/tmp/merge-test.txt`、`/tmp/reorder-test.txt`）截图见 `screenshots/pdf-*` / `merge-*` / `reorder-*` / `split-extract-*` / `extract-*`：开档、拖选、双击词选、⌘A、右键菜单、高亮着色、旋转页、删页后页数、保存后重开；按住边缘 autoscroll、合并后末页 + toast、非 PDF 拒绝；提取另存（新文件 1 页「PAGE 1」）、拆分落盘三个单页文件、缩略图拖到首位的插入条、⌘S 后重开首页变 PAGE 3。
 
 ## 已知取舍
 

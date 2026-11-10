@@ -229,22 +229,22 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 | 外壳 | 多组件标签（`Doc` 句柄）、Fluent 标题栏与命令搜索、首页（按类型新建、模板、最近）、Backstage、状态栏、自绘文件类型图标、Fluent UI System Icons | `src/office`、`src/fluent.rs`、`assets/fluent`、`assets/office-icons` |
 | Ribbon 框架 | 数据驱动、经典 / 简化两种形态、按宽度逐级收缩、命令注册与搜索；拆分按钮下拉（`Ctl::Menu`）、组合框（`Ctl::Combo`）、Office 调色板（`palette`），下拉项按视图状态生成 | `src/ribbon.rs`、`src/fonts.rs` |
 | 文字 | 新 Ribbon；docx / docm / dotx / dotm、rtf（读写）、doc（读写）、wps / odt / html（读入，兼容模式） | `crates/core/src/{doc,doc_write,rtf,odt}.rs`、`src/writer` |
-| 表格 | IronCalc 计算；xlsx / xlsm / xltx 读写并保留图表、批注、数据验证、宏等部件；csv / tsv（编码与分隔符检测）；xls 读写；xlsb / et / ods 读入；网格编辑、公式栏、多工作表、格式、排序、冻结、PDF 导出；字体 / 字号下拉、调色板、边框菜单、数字格式列表、隐藏行列、按所选值筛选、查找替换栏；自动筛选（表头下拉、值列表、自定义条件、xlsx autoFilter 往返）、填充柄（序列 / 复制填充）、条件格式（cellIs、色阶、数据条，读写随 IronCalc）、选择性粘贴（公式 / 数值 / 格式） | `crates/sheet`、`src/sheet` |
+| 表格 | IronCalc 计算；xlsx / xlsm / xltx 读写并保留图表、批注、数据验证、宏等部件；csv / tsv（编码与分隔符检测）；xls 读写；xlsb / et / ods 读入；网格编辑、公式栏、多工作表、格式、排序、冻结、PDF 导出；字体 / 字号下拉、调色板、边框菜单、数字格式列表、隐藏行列、按所选值筛选、查找替换栏；自动筛选（表头下拉、值列表、自定义条件、top10 / 动态 / 颜色筛选编辑、xlsx autoFilter 往返）、填充柄（序列 / 复制填充，含矩形两轴）、条件格式（cellIs、色阶、数据条、图标集、公式规则，读写随 IronCalc）、选择性粘贴（公式重算引用 / 数值 / 格式）、单元格合并拆分（mergeCells 往返）、整列 / 整行选区 | `crates/sheet`、`src/sheet` |
 | 演示 | pptx 模型与读写（占位符 / 主题继承，未改动形状原样保留）；ppt 读写；编辑、缩略图、放映、PDF 导出；22 种预设形状（含直线、箭头）、旋转与翻转、填充 / 轮廓 / 线宽 / 箭头、字体与字号、排列层级、对齐、项目符号、按版式新建（空白演示自带 6 种版式） | `crates/slides`（`geom.rs`）、`src/slides` |
 | PDF | hayro 阅读（缩略图、缩放、翻页、文字搜索）；krilla 跨平台导出 | `crates/pdf`、`crates/core/src/pdf_portable.rs`、`src/pdfview` |
 | Markdown | 块编辑器直接编辑 .md，保存时原样往返 | `src/mdview` |
 
 已知差距（下一步）：
 
-- xls 写出：公式经 `crates/sheet/src/xls_formula.rs` 编译为 BIFF8 token（引用、跨表引用、运算符、约 120 个内置函数）；定义名称、整列引用、Excel 2007 以后的函数（IFERROR 等）仍写为计算结果。xls 读入不含单元格格式；calamine 把 `>` / `>=` 解反，`legacy.rs::swap_gt` 已纠正。
-- ppt 读入不含图片和母版样式；ppt 写出把表格写成文本框。
-- doc 写出不含图片、脚注和批注；doc 读入不含列表编号和图片。
+- xls 写出：公式经 `crates/sheet/src/xls_formula.rs` 编译为 BIFF8 token（引用、跨表引用、运算符、约 120 个内置函数）；定义名称、整列引用、Excel 2007 以后的函数（IFERROR 等）仍写为计算结果。xls 读入带单元格格式（`xls_styles.rs` 自写 BIFF8 样式表：字体 / 字号 / 粗斜 / 字色 / 填充色 / 对齐 / 边框 / 数字格式，行级 ghost xf 和列 xf 也生效）；calamine 把 `>` / `>=` 解反，`legacy.rs::swap_gt` 已纠正。页面设置（sheetPr pageSetUpPr + pageSetup / printOptions / 页边距）在 `pagesetup.rs` 读写，未动过的表按原样透传；「视图 › 页面设置」对话框编辑，单位厘米。
+- ppt 读入不含图片和母版样式；ppt 写出的表格仍是行列文本（OfficeArt 表格未写），组合（`msofbtSpgrContainer`）与切换（`SlideShowSlideInfoAtom`）已能往返。
+- doc 读写在 task-40 后已含图片（PICF+Data 流，矢量格式只读）、列表（PlfLst/PlfLfo）、脚注与批注（子文档 + PLCF 引用）、修订标记；剩余差距：endnote、批注作者/日期、bullet 用 Symbol 字体字形、缺外来 .doc 语料回归。
 - 演示：渐变、阴影、自由曲线、演讲者视图待做；旋转后的文字仍水平绘制；图表、SmartArt 显示为占位框。多选与组合、表格编辑、三种切换（fade/wipe/push）、嵌套组、列宽、单元格选区已做；.ppt 备注读 + best-effort 写（TextCharsAtom，未建 NotesContainer/persist 关联）。
-- 表格：图表、数据透视表、打印设置待做。条件格式有 cellIs / 色阶 / 数据条（无公式与图标集规则编辑界面）；自动筛选的值列表与单条件自定义筛选可用，top10 / 动态 / 颜色筛选原样保留但不能编辑；填充柄沿长轴填充；选择性粘贴的「仅公式」不重算引用。字体名经 `on_paste_styles` 写入，整列选区按已用区域截断。
+- 表格：图表、数据透视表、打印设置待做。条件格式、自动筛选（含 top10 / 动态 / 颜色编辑）、合并拆分、整列选区均已落地（task-41，见 docs/task-41.md）；填充柄沿长轴 + 短轴矩形填充；「仅公式」按目标偏移重算引用。字体名经 `on_paste_styles` 写入；整列复制只搬已用行。
 - 文字：文本框与形状待做。修订（接受/拒绝/导航）、脚注尾注（上标、页底栏、编辑批注）、分节（属性对话框）、图片环绕（wp:anchor + 布局避让）已做。
 - 打印预览已做（writer/sheet/slides/pdf 共用 `src/print_preview.rs`，PdfView 页条 + 打印按钮走 PDFKit）。
-- PDF 阅读器：文字搜索 + 跨页选择 + ⌘A + 双击选词 + 右键菜单（复制/高亮/全选/旋转页/删页）+ 高亮批注增量写回均已做。剩：无 ToUnicode 字体/扫描件无文字层（hayro 限制）、拖拽 autoscroll 无节流、合并 PDF 待做。
+- PDF 阅读器：文字搜索 + 跨页选择 + ⌘A + 双击选词 + 右键菜单（复制/高亮/全选/旋转页/删页/提取所选页/拆分/合并）+ 高亮批注增量写回 + 合并 PDF（页树追加）+ 提取/拆分（update 反向用法）+ 缩略图拖拽重排（/Kids 重写）+ 拖选 autoscroll 节流均已做。剩：无 ToUnicode 字体/扫描件无文字层（hayro 限制）。
 - 笔记库停用代码已清理（`#[allow(dead_code)]` 摘除，`Workspace::new`/`DocOpen::path` 等删除）。
-- 深色模式：已做。设置 › 外观可选跟随系统 / 浅色 / 深色（`settings::sync_dark` → `theme::set_dark`）；外壳用 `fluent::*` 的 Fluent 2 深色 token（窗口 0x1F1F1F、卡片 0x2D2D2D），文档内容经 `theme::adapt` 自动反相，纸面仍白。截图见 docs/screenshots/dark/。
+- 深色模式：已做。设置 › 外观可选跟随系统 / 浅色 / 深色（`settings::sync_dark` → `theme::set_dark`）；外壳用 `fluent::*` 的 Fluent 2 深色 token（窗口 0x1F1F1F、卡片 0x2D2D2D），文档内容经 `theme::adapt` 自动反相，纸面仍白。细节：对话框「×」走 `fluent::hover/pressed`（浅色 0xF0F0F0/0xE0E0E0 ↔ 深色 0x383838/0x4D4D4D）、说明文字走 `c(0x999999)` 适配、stub 占位页和 writer 纸面一样在 `theme::light` 区、toast 深色取 0x3B3B3B。截图见 docs/screenshots/dark/（d* 系列：首页 / Ribbon / 查找栏；m* 系列为旧笔记 UI）。
 - 表格新功能截图：自动筛选面板与筛选结果（`sheet-autofilter-panel.png` / `sheet-autofilter-filtered.png`）、排序（`sheet-sort.png`）、填充柄（`sheet-fill-handle.png`）、条件格式对话框 / cellIs / 色阶 + 数据条（`sheet-cf-*.png`）、选择性粘贴菜单与结果（`sheet-paste-special-*.png`），都在 docs/screenshots/。
 - Windows：代码路径已跨平台（PDF 导出、字体候选、CFB），尚未在 Windows 上构建验证，CI 未加。
