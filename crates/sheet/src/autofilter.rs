@@ -26,8 +26,18 @@ pub enum FilterCol {
     Values { col: u32, values: HashSet<String> },
     /// `<customFilters>` with a single comparison.
     Custom { col: u32, op: Cmp, val: String },
-    /// Anything we don't evaluate (top10, dynamic, color, date groups …):
-    /// kept verbatim so saving loses nothing. Rows stay shown.
+    /// `<top10>`: keep the `val` highest (`top=1`) or lowest rows;
+    /// `percent` takes a share of the count instead of a fixed number.
+    Top10 { col: u32, val: f64, top: bool, percent: bool },
+    /// `<dynamicFilter>`: the subset we evaluate — averages and the common
+    /// date windows (today/yesterday/tomorrow, this|last|next week|month|
+    /// year, yearToDate). Anything else stays `Raw`.
+    Dynamic { col: u32, kind: String },
+    /// `<colorFilter>`: `by_fill` compares the cell fill (cellColor="1"),
+    /// else the font color; `rgb` like "#FF0000".
+    Color { col: u32, dxf_id: u32, by_fill: bool, rgb: Option<String> },
+    /// Anything we don't evaluate (date groups, custom icons …): kept
+    /// verbatim so saving loses nothing. Rows stay shown.
     Raw(String),
 }
 
@@ -47,14 +57,14 @@ impl AutoFilter {
 
     /// Does a header cell of `col` show a filtered (not just filterable) arrow?
     pub fn filters_column(&self, col: i32) -> bool {
-        matches!(self.on(col), Some(FilterCol::Values { .. } | FilterCol::Custom { .. }))
+        matches!(self.on(col), Some(FilterCol::Values { .. } | FilterCol::Custom { .. } | FilterCol::Top10 { .. } | FilterCol::Dynamic { .. } | FilterCol::Color { .. }))
     }
 }
 
 impl FilterCol {
     pub fn col(&self) -> u32 {
         match self {
-            FilterCol::Values { col, .. } | FilterCol::Custom { col, .. } => *col,
+            FilterCol::Values { col, .. } | FilterCol::Custom { col, .. } | FilterCol::Top10 { col, .. } | FilterCol::Dynamic { col, .. } | FilterCol::Color { col, .. } => *col,
             FilterCol::Raw(f) => attrs(f).into_iter().find(|(k, _)| k == "colId").and_then(|(_, v)| v.parse().ok()).unwrap_or(u32::MAX),
         }
     }
@@ -147,6 +157,29 @@ pub fn parse(sheet_xml: &str) -> Option<AutoFilter> {
         }
         let col = at.iter().find(|(k, _)| k.as_str() == "colId").and_then(|(_, v)| v.parse().ok());
         let inner = kids(&frag);
+        // The typed single children we understand; each emits its own kind.
+        let get = |n: &str| inner.iter().find(|(name, ..)| name.as_str() == n);
+        if let (Some(c), Some((_, ta, _))) = (col, get("top10")) && inner.len() == 1 {
+            let num = |k: &str, d: &'static str| -> String { ta.iter().find(|(key, _)| key.as_str() == k).map(|(_, v)| v.clone()).unwrap_or_else(|| d.to_string()) };
+            f.cols.push(FilterCol::Top10 { col: c, val: num("val", "10").parse().unwrap_or(10.), top: num("top", "1") != "0", percent: num("percent", "0") == "1" });
+            continue;
+        }
+        if let (Some(c), Some((_, da, _))) = (col, get("dynamicFilter")) && inner.len() == 1 {
+            let kind = da.iter().find(|(k, _)| k.as_str() == "type").map(|(_, v)| v.clone()).unwrap_or_default();
+            const DYN: &[&str] = &["aboveAverage", "belowAverage", "today", "yesterday", "tomorrow", "thisWeek", "lastWeek", "nextWeek", "thisMonth", "lastMonth", "nextMonth", "thisQuarter", "lastQuarter", "nextQuarter", "thisYear", "lastYear", "nextYear", "yearToDate"];
+            if DYN.contains(&kind.as_str()) {
+                f.cols.push(FilterCol::Dynamic { col: c, kind });
+            } else {
+                f.cols.push(FilterCol::Raw(frag));
+            }
+            continue;
+        }
+        if let (Some(c), Some((_, ca, _))) = (col, get("colorFilter")) && inner.len() == 1 {
+            let dxf_id = ca.iter().find(|(k, _)| k.as_str() == "dxfId").and_then(|(_, v)| v.parse().ok()).unwrap_or(u32::MAX);
+            let by_fill = ca.iter().find(|(k, _)| k.as_str() == "cellColor").map(|(_, v)| v.as_str()).unwrap_or("1") == "1";
+            f.cols.push(FilterCol::Color { col: c, dxf_id, by_fill, rgb: None });
+            continue;
+        }
         let filters = inner.iter().find(|(n, ..)| n.as_str() == "filters");
         let custom = inner.iter().find(|(n, ..)| n.as_str() == "customFilters");
         match (col, filters, custom) {
@@ -217,6 +250,17 @@ pub fn to_xml(f: &AutoFilter) -> Option<String> {
                 };
                 s.push_str(&format!(r#"<filterColumn colId="{col}"><customFilters><customFilter operator="{o}" val="{}"/></customFilters></filterColumn>"#, esc(val)));
             }
+            FilterCol::Top10 { col, val, top, percent } => {
+                let v = if val.fract() == 0.0 { format!("{val:.0}") } else { format!("{val}") };
+                s.push_str(&format!(r#"<filterColumn colId="{col}"><top10 top="{}" percent="{}" val="{v}"/></filterColumn>"#, *top as u8, *percent as u8));
+            }
+            FilterCol::Dynamic { col, kind } => {
+                s.push_str(&format!(r#"<filterColumn colId="{col}"><dynamicFilter type="{kind}"/></filterColumn>"#));
+            }
+            FilterCol::Color { col, dxf_id, by_fill, .. } => {
+                let d = if *dxf_id == u32::MAX { 0 } else { *dxf_id };
+                s.push_str(&format!(r#"<filterColumn colId="{col}"><colorFilter dxfId="{d}" cellColor="{}"/></filterColumn>"#, *by_fill as u8));
+            }
             FilterCol::Raw(frag) => s.push_str(frag),
         }
     }
@@ -225,7 +269,9 @@ pub fn to_xml(f: &AutoFilter) -> Option<String> {
 }
 
 /// Does a cell showing `shown` (formatted) with raw content `raw` pass `f`?
-fn passes(f: &FilterCol, shown: &str, raw: &str) -> bool {
+/// `nums` is the column's numeric values (Top10 and averages need them);
+/// `today` is the current day as an Excel serial (dynamic date windows).
+fn passes(f: &FilterCol, shown: &str, raw: &str, nums: &[f64], today: i32) -> bool {
     match f {
         FilterCol::Values { values, .. } => values.contains(shown),
         FilterCol::Custom { op, val, .. } => {
@@ -236,8 +282,102 @@ fn passes(f: &FilterCol, shown: &str, raw: &str) -> bool {
             };
             matches!((op, ord), (Cmp::Eq, Some(Equal)) | (Cmp::Gt, Some(Greater)) | (Cmp::Ne, Some(Less | Greater)) | (Cmp::Ge, Some(Greater | Equal)) | (Cmp::Le, Some(Less | Equal)) | (Cmp::Lt, Some(Less)))
         }
+        FilterCol::Top10 { val, top, percent, .. } => {
+            let Ok(v) = raw.parse::<f64>() else { return false };
+            let mut s = nums.to_vec();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            if *percent {
+                let n = (nums.len() as f64 * val / 100.).ceil().max(1.) as usize;
+                if *top { v >= s[s.len().saturating_sub(n)] } else { v <= s[n.min(s.len()) - 1] }
+            } else {
+                let n = *val as usize;
+                if *top { s.iter().rev().take(n.max(1)).any(|&x| v == x) } else { s.iter().take(n.max(1)).any(|&x| v == x) }
+            }
+        }
+        FilterCol::Dynamic { kind, .. } => {
+            let Ok(v) = raw.parse::<f64>() else { return false };
+            match kind.as_str() {
+                "aboveAverage" => !nums.is_empty() && v > nums.iter().sum::<f64>() / nums.len() as f64,
+                "belowAverage" => !nums.is_empty() && v < nums.iter().sum::<f64>() / nums.len() as f64,
+                _ => {
+                    // Date window in Excel serials (1900 system).
+                    let d = v.floor() as i32;
+                    let (lo, hi) = date_window(kind, today);
+                    lo <= d && d <= hi
+                }
+            }
+        }
+        FilterCol::Color { .. } => true, // needs the cell style; apply_filter checks it
         FilterCol::Raw(_) => true,
     }
+}
+
+/// (first, last) Excel serial day of a `<dynamicFilter>` date window around
+/// `today` (day 1 = 1900-01-01). Unknown kinds pass nothing.
+fn date_window(kind: &str, today: i32) -> (i32, i32) {
+    // civil_from_days on z = serial - 25569 (serial of 1970-01-01).
+    let (y, m, wd) = {
+        let z = (today - 25569) as i64;
+        let z = z + 719468;
+        let era = z.div_euclid(146097);
+        let doe = z.rem_euclid(146097);
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let wd = ((today - 25569) as i64 + 4).rem_euclid(7) as i32; // 1970-01-01 = Thursday(4), 0=Sun
+        (if m <= 2 { y + 1 } else { y } as i32, m as i32, wd)
+    };
+    let days_from = |mut y: i32, m: i32, d: i32| -> i32 {
+        // days_from_civil + the 1900 offset.
+        y -= (m <= 2) as i32;
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let mp = if m > 2 { m - 3 } else { m + 9 };
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146097 + doe - 719468 + 25569
+    };
+    let month_start = days_from(y, m, 1);
+    let dim = |y: i32, m: i32| days_from(if m == 12 { y + 1 } else { y }, if m == 12 { 1 } else { m + 1 }, 1) - days_from(y, m, 1);
+    let quarter_start = |y: i32, q_off: i32| {
+        let q0 = (m - 1) / 3 * 3 + 1 + q_off * 3;
+        days_from(y + (q0 - 1) / 12, (q0 - 1) % 12 + 1, 1)
+    };
+    let match_wd = wd; // 0=Sunday .. 6=Saturday
+    let week_start = today - (match_wd + 6) % 7; // Monday of this week
+    match kind {
+        "today" => (today, today),
+        "yesterday" => (today - 1, today - 1),
+        "tomorrow" => (today + 1, today + 1),
+        "thisWeek" => (week_start, week_start + 6),
+        "lastWeek" => (week_start - 7, week_start - 1),
+        "nextWeek" => (week_start + 7, week_start + 13),
+        "thisMonth" => (month_start, month_start + dim(y, m) - 1),
+        "lastMonth" => {
+            let (py, pm) = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
+            (days_from(py, pm, 1), month_start - 1)
+        }
+        "nextMonth" => {
+            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            (month_start + dim(y, m), month_start + dim(y, m) + dim(ny, nm) - 1)
+        }
+        "thisQuarter" => (quarter_start(y, 0), quarter_start(y, 1) - 1),
+        "lastQuarter" => (quarter_start(y, -1), quarter_start(y, 0) - 1),
+        "nextQuarter" => (quarter_start(y, 1), quarter_start(y, 2) - 1),
+        "thisYear" => (days_from(y, 1, 1), days_from(y, 12, 31)),
+        "lastYear" => (days_from(y - 1, 1, 1), days_from(y - 1, 12, 31)),
+        "nextYear" => (days_from(y + 1, 1, 1), days_from(y + 1, 12, 31)),
+        "yearToDate" => (days_from(y, 1, 1), today),
+        _ => (0, -1),
+    }
+}
+
+/// `today` as an Excel serial (1900 date system, no leap-bug compensation).
+pub fn today_serial() -> i32 {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    (secs / 86400) as i32 + 25569
 }
 
 impl crate::Workbook {
@@ -331,18 +471,103 @@ impl crate::Workbook {
         self.apply_filter(sheet)
     }
 
+    /// A `<top10>` filter on `col`: the `val` highest (`top`) or lowest
+    /// rows; `percent` takes that share of the count. `None` clears.
+    pub fn filter_top10(&mut self, col: i32, cond: Option<(f64, bool, bool)>) -> Result<(), String> {
+        let sheet = self.model.get_selected_sheet();
+        let Some(name) = self.sheet_name(sheet).as_ref().cloned() else { return Ok(()) };
+        let Some(f) = self.filters.get_mut(&name) else { return Ok(()) };
+        let id = (col - f.range.1).max(0) as u32;
+        f.cols.retain(|x| x.col() != id);
+        if let Some((val, top, percent)) = cond {
+            f.cols.push(FilterCol::Top10 { col: id, val, top, percent });
+        }
+        self.apply_filter(sheet)
+    }
+
+    /// A `<dynamicFilter>` on `col` ("aboveAverage", "today", "thisMonth"
+    /// … the kinds we evaluate); `None` clears.
+    pub fn filter_dynamic(&mut self, col: i32, kind: Option<&str>) -> Result<(), String> {
+        let sheet = self.model.get_selected_sheet();
+        let Some(name) = self.sheet_name(sheet).as_ref().cloned() else { return Ok(()) };
+        let Some(f) = self.filters.get_mut(&name) else { return Ok(()) };
+        let id = (col - f.range.1).max(0) as u32;
+        f.cols.retain(|x| x.col() != id);
+        if let Some(k) = kind {
+            f.cols.push(FilterCol::Dynamic { col: id, kind: k.to_string() });
+        }
+        self.apply_filter(sheet)
+    }
+
+    /// A `<colorFilter>` on `col` matching the cell fill (`by_fill`) or
+    /// font color `rgb` (#RRGGBB); `None` clears. We remember `rgb` for the
+    /// in-session check and record a dxf so the file round-trips.
+    pub fn filter_color(&mut self, col: i32, cond: Option<(bool, String)>) -> Result<(), String> {
+        let sheet = self.model.get_selected_sheet();
+        let Some(name) = self.sheet_name(sheet).as_ref().cloned() else { return Ok(()) };
+        let dxf_id = if let Some((by_fill, rgb)) = &cond {
+            // Only CF rules allocate dxfs, so park a never-true formula rule
+            // on XFD1048576 long enough to register ours, then remove it.
+            let dxf = crate::calc::types::Dxf {
+                fill: by_fill.then(|| crate::calc::types::Fill { color: crate::calc::types::Color::Rgb(rgb.clone()) }),
+                font: (!*by_fill).then(|| crate::calc::types::DxfFont { color: crate::calc::types::Color::Rgb(rgb.clone()), ..Default::default() }),
+                ..Default::default()
+            };
+            let before = self.cf_list(sheet).into_iter().map(|v| v.index).max().map(|i| i + 1).unwrap_or(0);
+            self.model.add_conditional_formatting(sheet, "XFD1048576", crate::calc::cf_types::CfRuleInput::Formula { formula: "FALSE".to_string(), format: dxf, stop_if_true: false }).map_err(|e| e.to_string())?;
+            let view = self.cf_list(sheet).into_iter().find(|v| v.index == before);
+            let id = match view.map(|v| v.cf_rule) {
+                Some(crate::calc::cf_types::CfRule::Formula { dxf_id, .. }) => dxf_id,
+                _ => u32::MAX,
+            };
+            let _ = self.model.delete_conditional_formatting(sheet, before as u32);
+            id
+        } else {
+            u32::MAX
+        };
+        let Some(f) = self.filters.get_mut(&name) else { return Ok(()) };
+        let id_col = (col - f.range.1).max(0) as u32;
+        f.cols.retain(|x| x.col() != id_col);
+        if let Some((by_fill, rgb)) = cond {
+            f.cols.push(FilterCol::Color { col: id_col, dxf_id, by_fill, rgb: Some(rgb) });
+        }
+        self.apply_filter(sheet)
+    }
+
     /// Re-hide the rows of `sheet`'s filter ranges.
     fn apply_filter(&mut self, sheet: u32) -> Result<(), String> {
         let name = self.sheet_name(sheet);
         let Some(name) = name.as_ref() else { return Ok(()) };
         let Some(f) = self.filters.get(name).cloned() else { return Ok(()) };
         let (r1, c1, r2, _) = f.range;
+        let today = today_serial();
+        // Context each rule needs once: the column's numbers and, for color
+        // filters, the dxf's rgb (or the rgb we stored when adding it).
+        let ctx: Vec<(Vec<f64>, Option<String>)> = f.cols.iter().map(|fc| {
+            let c = c1 + fc.col() as i32;
+            let nums = (r1 + 1..=r2).filter_map(|r| self.model.get_cell_content(sheet, r, c).ok()?.parse::<f64>().ok()).collect();
+            let rgb = match fc {
+                FilterCol::Color { dxf_id, by_fill, rgb, .. } => rgb.clone().or_else(|| {
+                    let dxf = self.model.get_model().workbook.styles.dxfs.get(*dxf_id as usize)?;
+                    let col = if *by_fill { &dxf.fill.as_ref()?.color } else { &dxf.font.as_ref()?.color };
+                    (col != &crate::calc::types::Color::None).then(|| self.model.resolve_color(col))
+                }),
+                _ => None,
+            };
+            (nums, rgb)
+        }).collect();
         for r in r1 + 1..=r2 {
-            let show = f.cols.iter().all(|fc| {
+            let show = f.cols.iter().zip(&ctx).all(|(fc, (nums, frgb))| {
                 let c = c1 + fc.col() as i32;
+                if let FilterCol::Color { by_fill, .. } = fc {
+                    let Some(want) = frgb else { return true };
+                    let Ok(st) = self.model.get_cell_style(sheet, r, c) else { return true };
+                    let col = if *by_fill { &st.fill.color } else { &st.font.color };
+                    return self.model.resolve_color(col).eq_ignore_ascii_case(want);
+                }
                 let shown = self.model.get_formatted_cell_value(sheet, r, c).unwrap_or_default();
                 let raw = self.model.get_cell_content(sheet, r, c).unwrap_or_default();
-                passes(fc, &shown, &raw)
+                passes(fc, &shown, &raw, nums, today)
             });
             self.model.set_rows_hidden(sheet, r, r, !show)?;
         }
@@ -364,6 +589,27 @@ impl crate::Workbook {
         }
         v.sort_by(|a, b| (a.is_empty(), a).cmp(&(b.is_empty(), b)));
         v
+    }
+
+    /// Distinct (fill, font) colors across the filter column's data rows,
+    /// resolved to "#RRGGBB" — the swatches a color filter can pick.
+    pub fn filter_column_colors(&self, col: i32) -> (Vec<String>, Vec<String>) {
+        let sheet = self.model.get_selected_sheet();
+        let Some(f) = self.auto_filter(sheet) else { return (vec![], vec![]) };
+        let (mut fills, mut fonts) = (vec![], vec![]);
+        for r in f.range.0 + 1..=f.range.2 {
+            if let Ok(st) = self.model.get_cell_style(sheet, r, col) {
+                for (list, c) in [(&mut fills, &st.fill.color), (&mut fonts, &st.font.color)] {
+                    if *c != crate::calc::types::Color::None {
+                        let rgb = self.model.resolve_color(c);
+                        if !list.contains(&rgb) {
+                            list.push(rgb);
+                        }
+                    }
+                }
+            }
+        }
+        (fills, fonts)
     }
 
     /// Sort the sheet's filter range by `col`, keeping the header on top.
@@ -459,9 +705,9 @@ mod tests {
         assert_eq!(f.range, (2, 1, 5, 2));
         assert!(matches!(&f.cols[0], FilterCol::Values { col: 0, values } if values.contains("a")));
         assert!(matches!(&f.cols[1], FilterCol::Custom { col: 1, op: Cmp::Gt, .. }));
-        assert!(matches!(&f.cols[2], FilterCol::Raw(_)));
+        assert!(matches!(&f.cols[2], FilterCol::Top10 { col: 2, val, top: true, percent: false } if *val == 3.));
         let out = to_xml(&f).unwrap();
-        assert!(out.contains(r##"<autoFilter ref="A2:B5">"##) && out.contains("<top10 val=\"3\"/>"), "{out}");
+        assert!(out.contains(r##"<autoFilter ref="A2:B5">"##) && out.contains(r##"<top10 top="1" percent="0" val="3"/>"##), "{out}");
         let f2 = parse(&format!("<worksheet>{out}</worksheet>")).unwrap();
         assert_eq!(f.cols.len(), f2.cols.len());
     }
@@ -506,5 +752,44 @@ mod tests {
         w.toggle_filter().unwrap();
         w.filter_custom(2, Some((Cmp::Gt, "4".into()))).unwrap();
         assert!(w.model.get_model().is_row_hidden(0, 2).unwrap() && !w.model.get_model().is_row_hidden(0, 3).unwrap());
+    }
+
+    #[test]
+    fn top10_dynamic_color_filters() {
+        let mut w = Workbook::new("g");
+        w.fill(0, &[vec!["名称".into(), "数量".into()], vec!["a".into(), "3".into()], vec!["b".into(), "9".into()], vec!["c".into(), "6".into()], vec!["d".into(), "1".into()]]).unwrap();
+        w.model.set_selected_cell(1, 1).unwrap();
+        w.toggle_filter().unwrap();
+        // Top 2 keeps 9 and 6 (rows 3,4); 3 and 1 hide.
+        w.filter_top10(2, Some((2., true, false))).unwrap();
+        assert!(!w.model.get_model().is_row_hidden(0, 3).unwrap() && !w.model.get_model().is_row_hidden(0, 4).unwrap());
+        assert!(w.model.get_model().is_row_hidden(0, 2).unwrap() && w.model.get_model().is_row_hidden(0, 5).unwrap());
+        // Bottom 25% = 1 row (the 1).
+        w.filter_top10(2, Some((25., false, true))).unwrap();
+        assert!(!w.model.get_model().is_row_hidden(0, 5).unwrap() && w.model.get_model().is_row_hidden(0, 3).unwrap());
+        // aboveAverage: mean = 19/4 = 4.75 → 9 and 6 show.
+        w.filter_dynamic(2, Some("aboveAverage")).unwrap();
+        assert!(!w.model.get_model().is_row_hidden(0, 3).unwrap() && !w.model.get_model().is_row_hidden(0, 4).unwrap());
+        assert!(w.model.get_model().is_row_hidden(0, 2).unwrap() && w.model.get_model().is_row_hidden(0, 5).unwrap());
+        // today: a serial of today shows, today-10 hides.
+        let today = today_serial();
+        w.model.set_user_input(0, 2, 2, &today.to_string()).unwrap();
+        w.model.set_user_input(0, 3, 2, &(today - 10).to_string()).unwrap();
+        w.filter_dynamic(2, Some("today")).unwrap();
+        assert!(!w.model.get_model().is_row_hidden(0, 2).unwrap() && w.model.get_model().is_row_hidden(0, 3).unwrap());
+        // Color: paint row 4's fill red, filter to it.
+        w.model.update_range_style(&crate::calc::expressions::types::Area { sheet: 0, row: 4, column: 2, width: 1, height: 1 }, "fill.color", "#FF0000").unwrap();
+        let (fills, _) = w.filter_column_colors(2);
+        assert!(fills.iter().any(|c| c.eq_ignore_ascii_case("#FF0000")), "{fills:?}");
+        w.filter_color(2, Some((true, "#FF0000".into()))).unwrap();
+        assert!(!w.model.get_model().is_row_hidden(0, 4).unwrap() && w.model.get_model().is_row_hidden(0, 3).unwrap());
+        // All three kinds survive the xlsx round-trip. The date step left
+        // big serials in B2/B3, so top-2 keeps rows 2 and 3, hides 4 and 5.
+        w.filter_top10(2, Some((2., true, false))).unwrap();
+        let bytes = w.save(FileKind::Xlsx).unwrap();
+        let w2 = Workbook::open(&bytes, FileKind::Xlsx, "g").unwrap();
+        let f = w2.auto_filter(0).unwrap();
+        assert!(matches!(f.on(2), Some(FilterCol::Top10 { val, .. }) if *val == 2.), "{:?}", f.on(2));
+        assert!(w2.model.get_model().is_row_hidden(0, 4).unwrap() && w2.model.get_model().is_row_hidden(0, 5).unwrap() && !w2.model.get_model().is_row_hidden(0, 2).unwrap());
     }
 }

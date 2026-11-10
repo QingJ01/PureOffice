@@ -6,15 +6,18 @@
 pub mod autofilter;
 pub mod csv;
 mod legacy;
+pub mod pagesetup;
 mod preserve;
 pub mod xls;
 mod xls_formula;
+mod xls_styles;
 
 pub use autofilter::{AutoFilter, Cmp, FilterCol};
 pub use ironcalc::base::UserModel;
+pub use pagesetup::PageSetup;
 pub use ironcalc::base as calc;
 use pureoffice_opc::{FileKind, Package};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// IronCalc keeps `&'a str` ids for its language tables; ours live forever.
 pub const LANG: &str = "en";
@@ -57,12 +60,16 @@ pub struct Workbook {
     pub source: Source,
     /// Worksheet `<autoFilter>`s keyed by sheet name (IronCalc keeps none).
     pub filters: HashMap<String, AutoFilter>,
+    /// Print settings keyed by sheet name (parsed for the 页面设置 dialog).
+    pub print: HashMap<String, PageSetup>,
+    /// Sheets whose print settings were edited; only these are rewritten.
+    pub print_dirty: HashSet<String>,
 }
 
 impl Workbook {
     pub fn new(name: &str) -> Workbook {
         let model = UserModel::new_empty(Box::leak(name.to_string().into_boxed_str()), LOCALE, TZ, LANG).expect("empty workbook");
-        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new() }
+        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new() }
     }
 
     /// Open `bytes` as `kind` (from [`pureoffice_opc::sniff`]).
@@ -79,14 +86,20 @@ impl Workbook {
                 // preservation splice only copies the original verbatim, so
                 // the editable copy lives on the Workbook.
                 let mut filters = HashMap::new();
+                let mut print = HashMap::new();
                 if let Some(main) = pkg.main_part() {
                     for (name, part) in preserve::sheet_parts(&pkg, &main) {
-                        if let Some(xml) = pkg.text(&part) && let Some(f) = autofilter::parse(&xml) {
-                            filters.insert(name, f);
+                        if let Some(xml) = pkg.text(&part) {
+                            if let Some(f) = autofilter::parse(&xml) {
+                                filters.insert(name.clone(), f);
+                            }
+                            if let Some(ps) = pagesetup::parse(&xml) {
+                                print.insert(name, ps);
+                            }
                         }
                     }
                 }
-                Ok(Workbook { model, kind, source: Source::Ooxml(pkg), filters })
+                Ok(Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new() })
             }
             Csv | Tsv => {
                 let (rows, fmt) = csv::read(bytes, kind == Tsv);
@@ -121,6 +134,7 @@ impl Workbook {
                     _ => preserve::retype(&fresh, kind),
                 };
                 autofilter::apply(&mut pkg, self);
+                pagesetup::apply(&mut pkg, self);
                 Ok(pkg.write())
             }
             Xls => Ok(xls::export(self)),
@@ -176,6 +190,18 @@ impl Workbook {
     pub fn sheet_name(&self, sheet: u32) -> Option<String> {
         self.sheet_names().get(sheet as usize).cloned()
     }
+
+    /// Print settings of `sheet` (parsed ones, or Excel defaults).
+    pub fn page_setup(&self, sheet: u32) -> PageSetup {
+        self.sheet_name(sheet).and_then(|n| self.print.get(&n).cloned()).unwrap_or_default()
+    }
+
+    /// Set `sheet`'s print settings; `save` rewrites its four elements.
+    pub fn set_page_setup(&mut self, sheet: u32, ps: PageSetup) {
+        let Some(name) = self.sheet_name(sheet) else { return };
+        self.print.insert(name.clone(), ps);
+        self.print_dirty.insert(name);
+    }
 }
 
 /// A copied range: the tab-separated text that goes on the system
@@ -225,8 +251,13 @@ impl Workbook {
         let c = self.model.copy_to_clipboard().ok()?;
         let json = serde_json::to_value(&c).ok()?;
         let sheet = self.model.get_selected_sheet();
-        let range = self.selection();
-        let (r1, c1, r2, c2) = range;
+        let (r1, c1, sr2, sc2) = self.selection();
+        // The selection stays a full column/row (so re-selecting and headers
+        // behave), but the clip's cells only materialize the used part —
+        // Excel copies a million-row column as its handful of used rows.
+        let (ur, uc) = self.used(sheet);
+        let (r2, c2) = (sr2.min(ur.max(r1)), sc2.min(uc.max(c1)));
+        let range = (r1, c1, r2, c2);
         let m = &self.model;
         let cells = |f: &dyn Fn(i32, i32) -> String| (r1..=r2).map(|r| (c1..=c2).map(|c| f(r, c)).collect::<Vec<_>>()).collect::<Vec<_>>();
         let text = cells(&|r, c| m.get_cell_content(sheet, r, c).unwrap_or_default());
@@ -252,14 +283,21 @@ impl Workbook {
     }
 
     /// Selective paste of our own clip at the selection anchor. `rows` are
-    /// the clip's `text` (raw input: formulas re-parse as `=…`) or `vals`
-    /// (displayed); `styles` alone writes only the copied styles.
+    /// the clip's `text` (raw input: formulas re-parse as `=…`, relative
+    /// references shifted by the copy→paste offset like a normal paste) or
+    /// `vals` (displayed); `styles` alone writes only the copied styles.
     pub fn paste_part(&mut self, clip: &Clip, rows: Option<&Vec<Vec<String>>>, styles: bool) -> Result<(), String> {
         let sheet = self.model.get_selected_sheet();
         let (ar, ac, _, _) = self.selection();
         if let Some(rows) = rows {
+            let (dr, dc) = (ar - clip.range.0, ac - clip.range.1);
+            let rows: Vec<Vec<String>> = if dr == 0 && dc == 0 {
+                rows.clone()
+            } else {
+                rows.iter().map(|r| r.iter().map(|c| shift_formula(c, dr, dc)).collect()).collect()
+            };
             let fmt = csv::TextFormat::default_for(true);
-            let tsv = String::from_utf8_lossy(&csv::write(rows, &fmt)).into_owned();
+            let tsv = String::from_utf8_lossy(&csv::write(&rows, &fmt)).into_owned();
             let (h, w) = (clip.range.2 - clip.range.0 + 1, clip.range.3 - clip.range.1 + 1);
             let area = calc::expressions::types::Area { sheet, row: ar, column: ac, width: w, height: h };
             self.model.paste_csv_string(&area, &tsv)?;
@@ -428,26 +466,27 @@ impl Workbook {
     /// Fill-handle drag: extend the current selection to `(row, col)`,
     /// series-filling numbers/dates or copying plain values (IronCalc's
     /// auto_fill). Returns the filled bounds (r1, c1, r2, c2); `Ok(None)`
-    /// when the drag stays inside the selection.
+    /// when the drag stays inside the selection. Like Excel a diagonal drag
+    /// fills the whole rectangle: first rows, then the (now taller) columns.
     pub fn fill_to(&mut self, row: i32, col: i32) -> Result<Option<(i32, i32, i32, i32)>, String> {
+        use calc::expressions::types::Area;
         let sheet = self.model.get_selected_sheet();
         let (r1, c1, r2, c2) = self.selection();
-        let area = calc::expressions::types::Area { sheet, row: r1, column: c1, width: c2 - c1 + 1, height: r2 - r1 + 1 };
         let dr = if row > r2 { row - r2 } else if row < r1 { r1 - row } else { 0 };
         let dc = if col > c2 { col - c2 } else if col < c1 { c1 - col } else { 0 };
         if dr == 0 && dc == 0 {
             return Ok(None);
         }
-        // Excel fills along the dominant axis of the drag; ties go vertical.
-        if dr >= dc {
+        if dr > 0 {
+            let area = Area { sheet, row: r1, column: c1, width: c2 - c1 + 1, height: r2 - r1 + 1 };
             self.model.auto_fill_rows(&area, row)?;
-            let (na, nb) = if row > r2 { (r1, row) } else { (row, r2) };
-            Ok(Some((na, c1, nb, c2)))
-        } else {
-            self.model.auto_fill_columns(&area, col)?;
-            let (na, nb) = if col > c2 { (c1, col) } else { (col, c2) };
-            Ok(Some((r1, na, r2, nb)))
         }
+        if dc > 0 {
+            let (ra, rb) = (r1.min(row), r2.max(row));
+            let area = Area { sheet, row: ra, column: c1, width: c2 - c1 + 1, height: rb - ra + 1 };
+            self.model.auto_fill_columns(&area, col)?;
+        }
+        Ok(Some((r1.min(row), c1.min(col), r2.max(row), c2.max(col))))
     }
 
     /// The sheet's conditional-formatting rules (priority order).
@@ -510,6 +549,142 @@ pub fn column_name(mut c: i32) -> String {
     }
     s.reverse();
     String::from_utf8(s).unwrap_or_default()
+}
+
+/// Shift every relative A1 reference in a `=…` formula by (dr, dc), as a
+/// copy-paste does. `$` anchors pin that axis; a ref moved off the grid
+/// becomes `#REF!`. Strings ("…"), quoted sheet names ('…') and booleans
+/// (`TRUE`/`FALSE`) are left alone.
+pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
+    if !s.starts_with('=') {
+        return s.to_string();
+    }
+    const MAX_C: i32 = 16384;
+    const MAX_R: i32 = 1_048_576;
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 8);
+    let (mut i, mut in_str, mut in_quote) = (0, false, false);
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'$';
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            out.push(c as char);
+            // "" escapes a quote inside a string.
+            if c == b'"' {
+                in_str = b.get(i + 1) == Some(&b'"');
+                if in_str {
+                    out.push('"');
+                    i += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if in_quote {
+            out.push(c as char);
+            if c == b'\'' {
+                in_quote = b.get(i + 1) == Some(&b'\'');
+                if in_quote {
+                    out.push('\'');
+                    i += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' => {
+                in_str = true;
+                out.push('"');
+                i += 1;
+            }
+            b'\'' => {
+                in_quote = true;
+                out.push('\'');
+                i += 1;
+            }
+            // A ref candidate: [$] A..XFD [$] digits, not preceded by an
+            // identifier char (so `SUM(` and `LOG10` stay text) and not a
+            // function name itself.
+            b'A'..=b'Z' | b'a'..=b'z' | b'$' => {
+                let prev = if i == 0 { 0 } else { b[i - 1] };
+                if is_ident(prev) || prev == b']' {
+                    out.push(c as char);
+                    i += 1;
+                    continue;
+                }
+                let mut j = i;
+                let abs_c = b[j] == b'$';
+                if abs_c {
+                    j += 1;
+                }
+                let cs = j;
+                while j < b.len() && b[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                let n_letters = j - cs;
+                let abs_r = j < b.len() && b[j] == b'$';
+                if abs_r {
+                    j += 1;
+                }
+                let rs = j;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let n_digits = j - rs;
+                // column letters go beyond Z (AA..XFD) so cap 3; 1..=MAX_C;
+                // a row number; not immediately followed by ident char or (
+                // (function call like `SUM(`); not a boolean/defined name.
+                let txt = &s[i..j];
+                let is_ref = (1..=3).contains(&n_letters)
+                    && n_digits >= 1
+                    && b.get(j).is_none_or(|&n| !is_ident(n) && n != b'(')
+                    && !txt.eq_ignore_ascii_case("true")
+                    && !txt.eq_ignore_ascii_case("false");
+                if !is_ref {
+                    out.push(c as char);
+                    i += 1;
+                    continue;
+                }
+                let (col_txt, row_txt) = (&s[cs..cs + n_letters], &s[rs..rs + n_digits]);
+                let mut col = 0i32;
+                for &l in col_txt.as_bytes() {
+                    col = col * 26 + (l.to_ascii_uppercase() - b'A') as i32 + 1;
+                }
+                if col > MAX_C || row_txt.parse::<i32>().is_ok_and(|r| r > MAX_R) {
+                    out.push(c as char);
+                    i += 1;
+                    continue;
+                }
+                let mut row: i32 = row_txt.parse().unwrap_or(0);
+                let mut col2 = col;
+                if !abs_r {
+                    row += dr;
+                }
+                if !abs_c {
+                    col2 += dc;
+                }
+                if !(1..=MAX_R).contains(&row) || !(1..=MAX_C).contains(&col2) {
+                    out.push_str("#REF!");
+                } else {
+                    if abs_c {
+                        out.push('$');
+                    }
+                    out.push_str(&column_name(col2));
+                    if abs_r {
+                        out.push('$');
+                    }
+                    out.push_str(&row.to_string());
+                }
+                i = j;
+            }
+            _ => {
+                out.push(c as char);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -614,6 +789,18 @@ mod tests {
         // A drag that never leaves the selection fills nothing.
         w.select((2, 2), (3, 3));
         assert_eq!(w.fill_to(2, 3).unwrap(), None);
+        // Diagonal: fills the whole rectangle (rows first, then the taller
+        // columns), not just the dominant axis. One-row source copies down;
+        // each row then series-fills (1,10) → (19,28).
+        let mut w = Workbook::new("d");
+        w.model.set_user_input(0, 1, 1, "1").unwrap();
+        w.model.set_user_input(0, 1, 2, "10").unwrap();
+        w.select((1, 1), (1, 2));
+        assert_eq!(w.fill_to(3, 4).unwrap(), Some((1, 1, 3, 4)));
+        w.model.evaluate();
+        assert_eq!(w.model.get_formatted_cell_value(0, 3, 1).unwrap(), "1");
+        assert_eq!(w.model.get_formatted_cell_value(0, 3, 4).unwrap(), "28");
+        assert_eq!(w.model.get_formatted_cell_value(0, 1, 4).unwrap(), "28");
     }
 
     #[test]
@@ -629,10 +816,14 @@ mod tests {
         w.paste_part(&clip, Some(&clip.vals), false).unwrap();
         assert_eq!(w.model.get_formatted_cell_value(0, 3, 2).unwrap(), "10");
         assert_eq!(w.model.get_cell_content(0, 3, 2).unwrap(), "10");
-        // Formulas only: the =… text re-parses (same refs, not shifted).
+        // Formulas only: the =… text re-parses with relative refs shifted by
+        // the copy→paste delta (A1 in B1→B5 keeps pointing at the A column
+        // four rows up: A5).
         w.select((5, 1), (5, 1));
         w.paste_part(&clip, Some(&clip.text), false).unwrap();
-        assert_eq!(w.model.get_cell_content(0, 5, 2).unwrap(), "=A1*2");
+        assert_eq!(w.model.get_cell_content(0, 5, 2).unwrap(), "=A5*2");
+        w.model.evaluate();
+        assert_eq!(w.model.get_formatted_cell_value(0, 5, 2).unwrap(), "10");
         // Styles only: B1's font lands on C7 without touching its value.
         w.model.set_user_input(0, 7, 3, "keep").unwrap();
         w.select((1, 1), (1, 2));
@@ -644,6 +835,75 @@ mod tests {
         assert_eq!(w.model.get_cell_style(0, 7, 3).unwrap().font.name, "黑体");
         // on_paste_styles reselects; ours restores the target cell.
         assert_eq!(w.selection(), (7, 3, 7, 3));
+    }
+
+    #[test]
+    fn cf_iconset_and_formula_survive_xlsx() {
+        use calc::cf_types::{CfRule, CfRuleInput, Cfvo, IconThreshold, icon_set_icons};
+        let mut w = Workbook::new("cf");
+        w.model.set_user_input(0, 1, 1, "10").unwrap();
+        w.model.set_user_input(0, 2, 1, "50").unwrap();
+        w.model.set_user_input(0, 3, 1, "90").unwrap();
+        // Icon set at percent thirds over A1:A3.
+        w.select((1, 1), (3, 1));
+        let thresholds: Vec<IconThreshold> = icon_set_icons("3TrafficLights1").unwrap().into_iter().enumerate().map(|(i, (icon, color))| IconThreshold { icon, cfvo: Cfvo::Percent(i as f64 * 33.), color, is_strict: true }).collect();
+        w.cf_add(CfRuleInput::IconSet { thresholds, show_value: true }).unwrap();
+        // Formula rule on B1:B3.
+        w.select((1, 2), (3, 2));
+        w.cf_add(CfRuleInput::Formula { formula: "MOD(ROW(),2)=0".to_string(), format: fill_style(Some("#FFEB9C"), None), stop_if_true: false }).unwrap();
+        w.model.evaluate();
+        // Icon decorates A3 (top third).
+        let ext = w.model.get_extended_cell_style(0, 3, 1).unwrap();
+        assert!(ext.icon.is_some());
+        // Formula rule tints B2 (even row) but not B1.
+        assert_ne!(w.model.get_extended_cell_style(0, 2, 2).unwrap().style.fill.color, calc::types::Color::None);
+        assert_eq!(w.model.get_extended_cell_style(0, 1, 2).unwrap().style.fill.color, calc::types::Color::None);
+        // Round-trip keeps both rules.
+        let bytes = w.save(FileKind::Xlsx).unwrap();
+        let w2 = Workbook::open(&bytes, FileKind::Xlsx, "cf").unwrap();
+        let rules = w2.cf_list(0);
+        assert!(rules.iter().any(|c| matches!(c.cf_rule, CfRule::IconSet { .. })), "iconSet lost: {:?}", rules.iter().map(|c| &c.range).collect::<Vec<_>>());
+        assert!(rules.iter().any(|c| matches!(c.cf_rule, CfRule::Formula { .. })));
+    }
+
+    #[test]
+    fn merge_unmerge_survives_xlsx() {
+        use calc::expressions::types::Area;
+        let mut w = Workbook::new("m");
+        w.model.set_user_input(0, 1, 1, "top").unwrap();
+        let a = Area { sheet: 0, row: 1, column: 1, width: 3, height: 2 };
+        w.model.merge_cells_center(&a).unwrap();
+        assert_eq!(w.model.get_merged_cells(0).unwrap().len(), 1);
+        let m = &w.model.get_merged_cells(0).unwrap()[0];
+        assert_eq!((m.row, m.column, m.width, m.height), (1, 1, 3, 2));
+        // Round-trip through xlsx.
+        let bytes = w.save(FileKind::Xlsx).unwrap();
+        let mut w2 = Workbook::open(&bytes, FileKind::Xlsx, "m").unwrap();
+        let ms = w2.model.get_merged_cells(0).unwrap();
+        assert_eq!(ms.len(), 1);
+        assert_eq!((ms[0].row, ms[0].column, ms[0].width, ms[0].height), (1, 1, 3, 2));
+        assert_eq!(w2.model.get_cell_content(0, 1, 1).unwrap(), "top");
+        // 拆分: unmerge keeps the anchor's content.
+        w2.model.unmerge_cells(&a).unwrap();
+        assert!(w2.model.get_merged_cells(0).unwrap().is_empty());
+        assert_eq!(w2.model.get_cell_content(0, 1, 1).unwrap(), "top");
+    }
+
+    #[test]
+    fn shift_formula_refs() {
+        // Relative refs move; $ pins the axis; strings/sheet quotes/functions
+        // are untouched; out-of-range becomes #REF!.
+        assert_eq!(shift_formula("=A1*2", 4, 0), "=A5*2");
+        assert_eq!(shift_formula("=SUM(A1:B2)", 0, 2), "=SUM(C1:D2)");
+        assert_eq!(shift_formula("=$A$1+$B2+C$3", 1, 1), "=$A$1+$B3+D$3");
+        assert_eq!(shift_formula("=Sheet2!A1+'my s'!B2", 1, 0), "=Sheet2!A2+'my s'!B3");
+        assert_eq!(shift_formula("=\"a1\"&A1", 1, 0), "=\"a1\"&A2");
+        assert_eq!(shift_formula("=A1", -1, 0), "=#REF!");
+        assert_eq!(shift_formula("=LOG10(2)", 1, 1), "=LOG10(2)");
+        assert_eq!(shift_formula("x=A1", 1, 1), "x=A1");
+        assert_eq!(shift_formula("=TRUE+A1", 1, 1), "=TRUE+B2");
+        assert_eq!(shift_formula("=A1:A1048575", 1, 0), "=A2:A1048576");
+        assert_eq!(shift_formula("=A1048576", 1, 0), "=#REF!");
     }
 
     #[test]

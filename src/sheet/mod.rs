@@ -13,15 +13,17 @@ use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use gpui::{prelude::FluentBuilder, *};
 use pureoffice_opc::{Family, FileKind};
 use pureoffice_sheet::{Clip, Edges, Workbook, calc, column_name};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 const HEAD_H: f32 = 24.;
 const ROW_HEAD_W: f32 = 46.;
 const TABS_H: f32 = 30.;
 const FORMULA_H: f32 = 30.;
-/// cellIs 规则的条件 (→ `ValueOperator` in apply_cf) and the 自定义筛选's.
-const CF_OPS: [(&str, &str); 6] = [("大于", ">"), ("小于", "<"), ("等于", "="), ("介于", "between"), ("大于等于", ">="), ("小于等于", "<=")];
-const F_OPS: [(&str, &str); 6] = [("大于", ">"), ("小于", "<"), ("等于", "="), ("大于等于", ">="), ("小于等于", "<="), ("不等于", "≠")];
+/// cellIs 规则的条件 (→ `ValueOperator` in apply_cf) and the 自定义筛选's;
+/// the last entry is the 公式 rule (op index 6).
+const CF_OPS: [(&str, &str); 7] = [("大于", ">"), ("小于", "<"), ("等于", "="), ("介于", "between"), ("大于等于", ">="), ("小于等于", "<="), ("使用公式", "Use formula")];
+const F_OPS: [(&str, &str); 10] = [("大于", ">"), ("小于", "<"), ("等于", "="), ("大于等于", ">="), ("小于等于", "<="), ("不等于", "≠"), ("前 N 项", "Top N"), ("后 N 项", "Bottom N"), ("前 N %", "Top N %"), ("后 N %", "Bottom N %")];
 /// 突出显示 presets (fill, font; Excel's light fill / dark text sets).
 const CF_PRESETS: [(&str, &str, Option<u32>, Option<u32>); 4] = [
     ("浅红填充色深红色文本", "Light red fill, dark red text", Some(0xFFC7CE), Some(0x9C0006)),
@@ -80,6 +82,52 @@ pub enum Dlg {
     CellIs(usize, Entity<TextField>, Entity<TextField>, usize),
     /// 自定义筛选 for column i32: (op index, value field).
     Filter(i32, usize, Entity<TextField>),
+    /// 页面设置 for the active sheet.
+    PageSetup(PageSetupDlg),
+}
+
+/// 页面设置 dialog state: sel indices + the text fields (cm values).
+pub struct PageSetupDlg {
+    orient: usize,
+    paper: usize,
+    scale_mode: usize,
+    scale: Entity<TextField>,
+    fit_w: Entity<TextField>,
+    fit_h: Entity<TextField>,
+    m_top: Entity<TextField>,
+    m_bottom: Entity<TextField>,
+    m_left: Entity<TextField>,
+    m_right: Entity<TextField>,
+    m_head: Entity<TextField>,
+    m_foot: Entity<TextField>,
+    opts: usize, // bit0 grid, bit1 headings, bit2 hCenter, bit3 vCenter
+}
+
+const PAPERS: &[(&str, &str, i32)] = &[("A4", "A4", 9), ("A3", "A3", 8), ("Letter", "Letter", 1), ("Legal", "Legal", 5), ("B5", "B5", 13)];
+const PS_OPT: &[(&str, &str)] = &[("打印网格线", "Print gridlines"), ("打印行号列号", "Print headings"), ("水平居中", "Horiz. centered"), ("垂直居中", "Vert. centered")];
+
+fn fmt_cm(inch: f64) -> String {
+    let cm = inch * 2.54;
+    if (cm * 100.).round().fract() < 1e-6 { format!("{}", (cm * 100.).round() / 100.) } else { format!("{cm:.2}") }
+}
+
+/// Icon-set CF decorations as text glyphs (no extra svg assets needed).
+fn cf_icon_glyph(i: &calc::cf_types::Icon) -> &'static str {
+    use calc::cf_types::Icon as I;
+    match i {
+        I::ArrowUp => "↑", I::ArrowRight => "→", I::ArrowDown => "↓",
+        I::ArrowAngleUp => "↗", I::ArrowAngleDown => "↘",
+        I::Circle => "●", I::TriangleUp | I::TriangleUpFilled => "▲",
+        I::TriangleDown | I::TriangleDownFilled => "▼",
+        I::FlatRectangle => "■", I::Rhombus => "◆", I::Flag => "⚑",
+        I::Check => "✓", I::Cross => "✗", I::Exclamation => "!",
+        I::Star => "★", I::Heart => "♥", I::ThumbsUp => "👍", I::ThumbsDown => "👎",
+    }
+}
+
+/// One select-chip in the 页面设置 dialog.
+fn ps_chip(i: usize, cur: usize, zh: &'static str, en: &'static str, accent: Hsla, f: impl Fn(&mut PageSetupDlg) + 'static, cx: &mut Context<SheetView>) -> AnyElement {
+    div().id(("ps", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).border_1().border_color(if i == cur { accent } else { fluent::stroke() }).text_size(px(12.)).text_color(if i == cur { accent } else { fluent::text() }).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::PageSetup(d)) = &mut v.dlg { f(d) } cx.notify(); })).child(crate::settings::tr(zh, en)).into_any_element()
 }
 
 impl SheetView {
@@ -113,10 +161,16 @@ impl SheetView {
     }
 
     fn select(&mut self, anchor: (i32, i32), cursor: (i32, i32), cx: &mut Context<Self>) {
+        self.select2(anchor, cursor, false, cx)
+    }
+
+    /// `stay` keeps the viewport on the anchor side — column/row header
+    /// picks span to the sheet edge, whose far end would scroll it away.
+    fn select2(&mut self, anchor: (i32, i32), cursor: (i32, i32), stay: bool, cx: &mut Context<Self>) {
         self.anchor = anchor;
         self.wb.select(anchor, cursor);
         // IronCalc's selection keeps the anchor as active cell; ours too.
-        self.scroll_into_view(cursor);
+        self.scroll_into_view(if stay { anchor } else { cursor });
         cx.notify();
     }
 
@@ -497,6 +551,22 @@ impl SheetView {
         }
     }
 
+    /// One of the dynamic filters (`None` clears the column's rule).
+    pub fn filter_dynamic(&mut self, col: i32, kind: Option<&str>, cx: &mut Context<Self>) {
+        match self.wb.filter_dynamic(col, kind) {
+            Ok(()) => self.changed(cx),
+            Err(e) => self.note = Some(e.into()),
+        }
+    }
+
+    /// A color filter on `col`: (by_fill, "#RRGGBB"); `None` clears.
+    pub fn filter_color(&mut self, col: i32, cond: Option<(bool, String)>, cx: &mut Context<Self>) {
+        match self.wb.filter_color(col, cond) {
+            Ok(()) => self.changed(cx),
+            Err(e) => self.note = Some(e.into()),
+        }
+    }
+
     /// 选择性粘贴: `rows` is `&Clip::text` (formulas) or `&Clip::vals`
     /// (values); `formats` writes only the styles.
     pub fn paste_part(&mut self, values: bool, formulas: bool, formats: bool, cx: &mut Context<Self>) {
@@ -575,22 +645,92 @@ impl SheetView {
         cx.notify();
     }
 
+    /// Open 页面设置 for the active sheet, seeded from `wb.page_setup`.
+    pub fn open_page_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ps = self.wb.page_setup(self.sheet());
+        let mk = |v: &mut Self, s: String, ph: &'static str, cx: &mut Context<Self>| {
+            let f = cx.new(|cx| {
+                let mut f = TextField::new(ph, cx);
+                f.set_text(&s, cx);
+                f
+            });
+            let sub = cx.subscribe_in(&f, window, |v, _, ev: &TextFieldEvent, window, cx| match ev {
+                TextFieldEvent::Submit => v.apply_page_setup(window, cx),
+                TextFieldEvent::Cancel => v.close_dlg(window, cx),
+                _ => {}
+            });
+            v._subs.push(sub);
+            f
+        };
+        let cm = |x| fmt_cm(x);
+        let opts = (ps.grid as usize) | (ps.headings as usize) << 1 | (ps.h_center as usize) << 2 | (ps.v_center as usize) << 3;
+        let d = PageSetupDlg {
+            orient: ps.landscape as usize,
+            paper: PAPERS.iter().position(|p| p.2 == ps.paper).unwrap_or(0),
+            scale_mode: ps.fit as usize,
+            scale: mk(self, ps.scale.to_string(), "100", cx),
+            fit_w: mk(self, ps.fit_w.to_string(), "1", cx),
+            fit_h: mk(self, ps.fit_h.to_string(), "1", cx),
+            m_top: mk(self, cm(ps.margins[2]), "上 / Top", cx),
+            m_bottom: mk(self, cm(ps.margins[3]), "下 / Bottom", cx),
+            m_left: mk(self, cm(ps.margins[0]), "左 / Left", cx),
+            m_right: mk(self, cm(ps.margins[1]), "右 / Right", cx),
+            m_head: mk(self, cm(ps.margins[4]), "页眉 / Header", cx),
+            m_foot: mk(self, cm(ps.margins[5]), "页脚 / Footer", cx),
+            opts,
+        };
+        self.dlg = Some(Dlg::PageSetup(d));
+        if let Some(Dlg::PageSetup(d)) = &self.dlg {
+            window.focus(&d.scale.focus_handle(cx));
+        }
+        cx.notify();
+    }
+
+    /// Commit 页面设置: cm → inches, mark the sheet's print block dirty.
+    fn apply_page_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dlg::PageSetup(d)) = &self.dlg else { return };
+        let num = |f: &Entity<TextField>, dflt: f64| f.read(cx).text.trim().parse::<f64>().unwrap_or(dflt);
+        let mut ps = self.wb.page_setup(self.sheet());
+        ps.landscape = d.orient == 1;
+        ps.paper = PAPERS.get(d.paper).map(|p| p.2).unwrap_or(9);
+        ps.fit = d.scale_mode == 1;
+        ps.scale = num(&d.scale, 100.).round() as i32;
+        ps.fit_w = num(&d.fit_w, 1.).round().max(0.) as i32;
+        ps.fit_h = num(&d.fit_h, 1.).round().max(0.) as i32;
+        let cm = |f: &Entity<TextField>, dflt: f64| (num(f, dflt * 2.54) / 2.54).clamp(0., 49.);
+        ps.margins = [cm(&d.m_left, 0.7), cm(&d.m_right, 0.7), cm(&d.m_top, 0.75), cm(&d.m_bottom, 0.75), cm(&d.m_head, 0.3), cm(&d.m_foot, 0.3)];
+        ps.grid = d.opts & 1 != 0;
+        ps.headings = d.opts & 2 != 0;
+        ps.h_center = d.opts & 4 != 0;
+        ps.v_center = d.opts & 8 != 0;
+        self.wb.set_page_setup(self.sheet(), ps);
+        self.close_dlg(window, cx);
+        self.changed(cx);
+    }
+
     /// Commit the cellIs dialog into a CF rule on the selection.
     fn apply_cf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Dlg::CellIs(op, f1, f2, preset)) = &self.dlg else { return };
         let (op, v1, v2, preset) = (*op, f1.read(cx).text.clone(), f2.read(cx).text.clone(), *preset);
         use calc::cf_types::ValueOperator as O;
-        let (operator, formula2) = match op {
-            0 => (O::GreaterThan, None),
-            1 => (O::LessThan, None),
-            2 => (O::Equal, None),
-            3 => (O::Between, Some(v2)),
-            4 => (O::GreaterThanOrEqual, None),
-            _ => (O::LessThanOrEqual, None),
-        };
         let p = CF_PRESETS[preset];
         let format = pureoffice_sheet::fill_style(p.2.map(|c| format!("#{c:06X}")).as_deref(), p.3.map(|f| format!("#{f:06X}")).as_deref());
-        if let Err(e) = self.wb.cf_add(calc::cf_types::CfRuleInput::CellIs { operator, formula: v1, formula2, format, stop_if_true: false }) {
+        let rule = if op == 6 {
+            // 使用公式: the expression is evaluated per cell relative to the
+            // sqref anchor; a leading '=' the user typed is stripped.
+            calc::cf_types::CfRuleInput::Formula { formula: v1.trim().trim_start_matches('=').to_string(), format, stop_if_true: false }
+        } else {
+            let (operator, formula2) = match op {
+                0 => (O::GreaterThan, None),
+                1 => (O::LessThan, None),
+                2 => (O::Equal, None),
+                3 => (O::Between, Some(v2)),
+                4 => (O::GreaterThanOrEqual, None),
+                _ => (O::LessThanOrEqual, None),
+            };
+            calc::cf_types::CfRuleInput::CellIs { operator, formula: v1, formula2, format, stop_if_true: false }
+        };
+        if let Err(e) = self.wb.cf_add(rule) {
             self.note = Some(e.into());
         }
         self.wb.model.evaluate();
@@ -603,8 +743,13 @@ impl SheetView {
         let Some(Dlg::Filter(col, op, f)) = &self.dlg else { return };
         let (col, op, val) = (*col, *op, f.read(cx).text.clone());
         use pureoffice_sheet::Cmp;
-        let c = [Cmp::Gt, Cmp::Lt, Cmp::Eq, Cmp::Ge, Cmp::Le, Cmp::Ne][op];
-        if let Err(e) = self.wb.filter_custom(col, Some((c, val))) {
+        let res = if op < 6 {
+            let c = [Cmp::Gt, Cmp::Lt, Cmp::Eq, Cmp::Ge, Cmp::Le, Cmp::Ne][op];
+            self.wb.filter_custom(col, Some((c, val)))
+        } else {
+            self.wb.filter_top10(col, Some((val.trim().parse().unwrap_or(10.), op % 2 == 0, op >= 8)))
+        };
+        if let Err(e) = res {
             self.note = Some(e.into());
         }
         self.close_dlg(window, cx);
@@ -681,10 +826,17 @@ impl SheetView {
         }
     }
 
+    /// 合并居中 toggle: any merge intersecting the selection splits; a bare
+    /// multi-cell selection merges centred (and a single cell splits the
+    /// merge it's inside).
     pub fn merge_center(&mut self, cx: &mut Context<Self>) {
         let a = self.wb.area();
-        // A single cell toggles off the merge it belongs to.
-        let res = if a.width == 1 && a.height == 1 {
+        let (r1, c1, r2, c2) = self.wb.selection();
+        let sheet = self.sheet();
+        let overlap = self.wb.model.get_merged_cells(sheet).unwrap_or_default().iter().any(|m| {
+            m.row <= r2 && m.last_row() >= r1 && m.column <= c2 && m.last_column() >= c1
+        });
+        let res = if a.width == 1 && a.height == 1 || overlap {
             self.wb.model.unmerge_cells(&a)
         } else {
             self.wb.model.merge_cells_center(&a)
@@ -819,6 +971,34 @@ impl SheetView {
             menu_row("fl-desc", crate::settings::tr("降序", "Sort Z to A")).on_click(cx.listener(move |v, _, _, cx| { v.filter_menu = None; v.filter_sort(col, true, cx); })).into_any_element(),
             menu_row("fl-custom", crate::settings::tr("自定义筛选…", "Custom Filter…")).on_click(cx.listener(move |v, _, w, cx| { v.filter_menu = None; v.open_custom_filter(col, w, cx); })).into_any_element(),
         ];
+        // Dynamic filters: numeric averages and date windows (Excel's
+        // 数字筛选/日期筛选 entries); each is one menu row, not a submenu.
+        const DYN: [(&str, &str, &str); 6] = [
+            ("aboveAverage", "高于平均值", "Above Average"),
+            ("belowAverage", "低于平均值", "Below Average"),
+            ("today", "今天", "Today"),
+            ("yesterday", "昨天", "Yesterday"),
+            ("thisWeek", "本周", "This Week"),
+            ("thisMonth", "本月", "This Month"),
+        ];
+        for (i, &(kind, zh, en)) in DYN.iter().enumerate() {
+            rows.push(crate::ui::menu_row(("fl-dyn", i as u32), group.clone()).child(div().text_size(px(13.)).whitespace_nowrap().text_color(fluent::text()).child(crate::settings::tr(zh, en))).on_click(cx.listener(move |v, _, _, cx| { v.filter_menu = None; v.filter_dynamic(col, Some(kind), cx); })).into_any_element());
+        }
+        // Color filters: one swatch row per distinct fill / font color.
+        let (fills, fonts) = self.wb.filter_column_colors(col);
+        for (list, zh, en, by_fill) in [(fills, "按填充色筛选", "Filter by Fill Color", true), (fonts, "按字体颜色筛选", "Filter by Font Color", false)] {
+            for (i, rgb_s) in list.iter().enumerate() {
+                let c = u32::from_str_radix(rgb_s.trim_start_matches('#'), 16).unwrap_or(0);
+                let rgb_s = rgb_s.clone();
+                rows.push(
+                    crate::ui::menu_row(("fl-c", i as u32 + if by_fill { 0 } else { 64 }), group.clone())
+                        .child(div().size(px(14.)).flex_none().rounded(px(3.)).border_1().border_color(fluent::stroke()).bg(rgb(c)))
+                        .child(div().text_size(px(13.)).whitespace_nowrap().text_color(fluent::text()).child(crate::settings::tr(zh, en)))
+                        .on_click(cx.listener(move |v, _, _, cx| { v.filter_menu = None; v.filter_color(col, Some((by_fill, rgb_s.clone())), cx); }))
+                        .into_any_element(),
+                );
+            }
+        }
         if active {
             rows.push(menu_row("fl-clear", crate::settings::tr("清除筛选", "Clear Filter")).on_click(cx.listener(move |v, _, _, cx| { v.filter_menu = None; v.filter_values(col, None, cx); })).into_any_element());
         }
@@ -916,6 +1096,36 @@ impl SheetView {
                     .child(div().w(px(200.)).h(px(26.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()));
                 (crate::settings::tr("自定义筛选", "Custom Filter"), body.into_any_element(), "f-ok")
             }
+            Some(Dlg::PageSetup(d)) => {
+                let bx = |f: &Entity<TextField>| div().w(px(72.)).h(px(24.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()).into_any_element();
+                let row = |zh: &'static str, en: &'static str, f: &Entity<TextField>| {
+                    div().flex().gap(px(6.)).items_center().child(div().w(px(52.)).text_size(px(12.)).text_color(fluent::text()).child(crate::settings::tr(zh, en))).child(bx(f)).into_any_element()
+                };
+                let orients = vec![ps_chip(0, d.orient, "纵向", "Portrait", accent, |d| d.orient = 0, cx), ps_chip(1, d.orient, "横向", "Landscape", accent, |d| d.orient = 1, cx)];
+                let papers = PAPERS.iter().enumerate().map(|(i, p)| ps_chip(i, d.paper, p.0, p.1, accent, move |d: &mut PageSetupDlg| d.paper = i, cx)).collect::<Vec<_>>();
+                let modes = vec![ps_chip(0, d.scale_mode, "按比例", "Adjust scale", accent, |d| d.scale_mode = 0, cx), ps_chip(1, d.scale_mode, "调整为", "Fit to pages", accent, |d| d.scale_mode = 1, cx)];
+                let opts = PS_OPT.iter().enumerate().map(|(i, (zh, en))| {
+                    let on = d.opts >> i & 1 == 1;
+                    div().id(("ps-opt", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).border_1().border_color(if on { accent } else { fluent::stroke() }).text_size(px(12.)).text_color(if on { accent } else { fluent::text() }).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::PageSetup(d)) = &mut v.dlg { d.opts ^= 1 << i } cx.notify(); })).child(crate::settings::tr(zh, en)).into_any_element()
+                }).collect::<Vec<_>>();
+                let scale_row = if d.scale_mode == 0 {
+                    row("缩放", "Scale %", &d.scale)
+                } else {
+                    div().flex().gap(px(6.)).items_center().child(div().w(px(52.)).text_size(px(12.)).text_color(fluent::text()).child(crate::settings::tr("宽", "Wide"))).child(bx(&d.fit_w)).child(div().w(px(52.)).text_size(px(12.)).text_color(fluent::text()).child(crate::settings::tr("高", "Tall"))).child(bx(&d.fit_h)).into_any_element()
+                };
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().flex().gap(px(6.)).children(orients))
+                    .child(div().flex().flex_wrap().gap(px(6.)).children(papers))
+                    .child(div().flex().gap(px(6.)).children(modes))
+                    .child(scale_row)
+                    .child(div().flex().flex_wrap().gap(px(6.)).children([row("上", "Top", &d.m_top), row("下", "Bottom", &d.m_bottom), row("左", "Left", &d.m_left), row("右", "Right", &d.m_right)]))
+                    .child(div().flex().flex_wrap().gap(px(6.)).children([row("页眉", "Header", &d.m_head), row("页脚", "Footer", &d.m_foot)]))
+                    .child(div().flex().flex_wrap().gap(px(6.)).children(opts));
+                (crate::settings::tr("页面设置（单位：厘米）", "Page setup (cm)"), body.into_any_element(), "ps-ok")
+            }
             None => return div().into_any_element(),
         };
         let card = crate::ui::dialog("sheet-dlg")
@@ -931,6 +1141,7 @@ impl SheetView {
                 crate::ui::primary_button(ok, "确定 / OK").on_click(cx.listener(|v, _, w, cx| match &v.dlg {
                     Some(Dlg::CellIs(..)) => v.apply_cf(w, cx),
                     Some(Dlg::Filter(..)) => v.apply_custom_filter(w, cx),
+                    Some(Dlg::PageSetup(..)) => v.apply_page_setup(w, cx),
                     None => {}
                 })).into_any_element(),
             ]));
@@ -983,7 +1194,7 @@ impl DocView for SheetView {
                         if legacy {
                             v.note = Some(crate::settings::tr("兼容模式：保存时将另存为 .xlsx（单元格格式未导入）", "Compatibility mode: saves as .xlsx (cell formatting was not imported)").into());
                         } else if kind == FileKind::Xls {
-                            v.note = Some(crate::settings::tr("兼容模式：单元格格式未导入，保存时公式写为计算结果", "Compatibility mode: cell formatting was not imported; formulas save as their results").into());
+                            v.note = Some(crate::settings::tr("兼容模式：保存时公式写为计算结果", "Compatibility mode: formulas save as their results").into());
                         }
                         v
                     }
@@ -1164,16 +1375,80 @@ impl Render for SheetView {
         let grid_lines = self.wb.model.get_show_grid_lines(sheet).unwrap_or(true);
         let line = fluent::divider();
         let font = 13. * z;
+        // Merged cells: `cover` maps every covered (non-anchor) cell to its
+        // merge, `merges_at` anchors to the merge for the expanded box.
+        let merges = self.wb.model.get_merged_cells(sheet).unwrap_or_default();
+        let mut cover: HashMap<(i32, i32), &calc::types::MergedCell> = HashMap::new();
+        let mut merges_at: HashMap<(i32, i32), &calc::types::MergedCell> = HashMap::new();
+        for m in &merges {
+            merges_at.insert((m.row, m.column), m);
+            for r in m.row..=m.last_row() {
+                for c in m.column..=m.last_column() {
+                    if (r, c) != (m.row, m.column) {
+                        cover.insert((r, c), m);
+                    }
+                }
+            }
+        }
+        let merge_span = |m: &calc::types::MergedCell| -> Option<(f32, f32)> {
+            let rs: Vec<_> = rows.iter().filter(|e| e.0 >= m.row && e.0 <= m.last_row()).collect();
+            let cs: Vec<_> = cols.iter().filter(|e| e.0 >= m.column && e.0 <= m.last_column()).collect();
+            Some((cs.last().map(|e| e.1 + e.2)? - cs.first()?.1, rs.last().map(|e| e.1 + e.2)? - rs.first()?.1))
+        };
         let mut cells: Vec<AnyElement> = Vec::with_capacity(rows.len() * cols.len());
         for &(r, ry, rh) in &rows {
             for &(c, cx_, cw) in &cols {
-                let text = self.wb.model.get_formatted_cell_value(sheet, r, c).unwrap_or_default();
+                // Covered cells paint only the merge's perimeter edges.
+                if let Some(m) = cover.get(&(r, c)) {
+                    let style = self.wb.model.get_cell_style(sheet, r, c).ok();
+                    if let Some(b) = style.as_ref().map(|s| &s.border) {
+                        let edge = |it: &Option<calc::types::BorderItem>| {
+                            it.as_ref().map(|i| {
+                                use calc::types::BorderStyle as B;
+                                let w = match i.style { B::Medium | B::MediumDashed | B::MediumDashDot | B::MediumDashDotDot => 2., B::Thick | B::Double => 3., _ => 1. };
+                                let col = (i.color != calc::types::Color::None).then(|| parse_color(&self.wb.model.resolve_color(&i.color))).flatten().unwrap_or(hex(0x000000));
+                                (w, col)
+                            })
+                        };
+                        for (side, it) in [(0, &b.top), (1, &b.bottom), (2, &b.left), (3, &b.right)] {
+                            let on_edge = match side {
+                                0 => r == m.row,
+                                1 => r == m.last_row(),
+                                2 => c == m.column,
+                                _ => c == m.last_column(),
+                            };
+                            if !on_edge {
+                                continue;
+                            }
+                            let Some((w, col)) = edge(it) else { continue };
+                            let d = div().absolute().bg(col);
+                            let d = match side {
+                                0 => d.left(px(cx_ - 1.)).top(px(ry - w / 2.)).w(px(cw + 1.)).h(px(w)),
+                                1 => d.left(px(cx_ - 1.)).top(px(ry + rh - w / 2. - 0.5)).w(px(cw + 1.)).h(px(w)),
+                                2 => d.left(px(cx_ - w / 2.)).top(px(ry - 1.)).w(px(w)).h(px(rh + 1.)),
+                                _ => d.left(px(cx_ + cw - w / 2. - 0.5)).top(px(ry - 1.)).w(px(w)).h(px(rh + 1.)),
+                            };
+                            cells.push(d.into_any_element());
+                        }
+                    }
+                    continue;
+                }
                 // Extended style: conditional formatting (dxf, color scale)
-                // overlays the base style; data bars paint under the text.
+                // overlays the base style; data bars and icon sets decorate.
                 let ext = self.wb.model.get_extended_cell_style(sheet, r, c).ok();
+                // An icon-set rule with 仅图标 suppresses the value.
+                let text = match ext.as_ref().and_then(|e| e.icon.as_ref()) {
+                    Some(ic) if !ic.show_value => String::new(),
+                    _ => self.wb.model.get_formatted_cell_value(sheet, r, c).unwrap_or_default(),
+                };
                 let style = ext.as_ref().map(|e| &e.style);
                 let fill = style.and_then(|s| (s.fill.color != calc::types::Color::None).then(|| self.wb.model.resolve_color(&s.fill.color))).and_then(|s| parse_color(&s));
                 let bordered = style.is_some_and(|s| s.border.top.is_some() || s.border.bottom.is_some() || s.border.left.is_some() || s.border.right.is_some());
+                // A merge anchor paints over the whole merge rectangle.
+                let (mut cw, mut rh) = (cw, rh);
+                if let Some(m) = merges_at.get(&(r, c)) && let Some((w, h)) = merge_span(m) {
+                    (cw, rh) = (w, h);
+                }
                 let bar = ext.as_ref().and_then(|e| e.data_bar.as_ref()).and_then(|b| {
                     let col = parse_color(&self.wb.model.resolve_color(&b.positive_color))?;
                     // `value` is the fill proportion of the span; `axis_position`
@@ -1185,7 +1460,7 @@ impl Render for SheetView {
                     };
                     Some((cx_ + 1. + x, w.max(1.), col))
                 });
-                if text.is_empty() && fill.is_none() && !grid_lines && !bordered && bar.is_none() {
+                if text.is_empty() && fill.is_none() && !grid_lines && !bordered && bar.is_none() && !merges_at.contains_key(&(r, c)) {
                     continue;
                 }
                 if let Some((bx, bw, bcol)) = bar {
@@ -1237,6 +1512,11 @@ impl Render for SheetView {
                     } else {
                         el = el.whitespace_nowrap();
                     }
+                }
+                // Icon-set rule: glyph left, value pinned right (Excel style).
+                if let Some(ic) = ext.as_ref().and_then(|e| e.icon.as_ref()) {
+                    let col = parse_color(&self.wb.model.resolve_color(&ic.color)).unwrap_or_else(fluent::text);
+                    el = el.child(div().flex_none().mr(px(1.)).text_color(col).child(cf_icon_glyph(&ic.icon))).child(div().flex_1());
                 }
                 if !text.is_empty() {
                     el = el.child(text);
@@ -1458,7 +1738,7 @@ impl Render for SheetView {
                 .text_color(if on { accent } else { fluent::text_secondary() })
                 .when(on, |d| d.bg(fluent::accent_soft(Family::Sheet)).border_b_2().border_color(accent))
                 .cursor_pointer()
-                .on_click(cx.listener(move |v, _, _, cx| v.select((1, c), (1_048_576, c), cx)))
+                .on_click(cx.listener(move |v, _, _, cx| v.select2((1, c), (1_048_576, c), true, cx)))
                 .child(column_name(c))
         }));
         let row_heads = div().relative().w(px(ROW_HEAD_W)).h_full().overflow_hidden().bg(head_bg).border_r_1().border_color(fluent::stroke()).children(rows.iter().map(|&(r, y, h)| {
@@ -1478,7 +1758,7 @@ impl Render for SheetView {
                 .text_color(if on { accent } else { fluent::text_secondary() })
                 .when(on, |d| d.bg(fluent::accent_soft(Family::Sheet)))
                 .cursor_pointer()
-                .on_click(cx.listener(move |v, _, _, cx| v.select((r, 1), (r, 16384), cx)))
+                .on_click(cx.listener(move |v, _, _, cx| v.select2((r, 1), (r, 16384), true, cx)))
                 .child(r.to_string())
         }));
         // Formula bar: name box + content.

@@ -145,9 +145,10 @@ pub fn export(w: &Workbook) -> Vec<u8> {
                         let fk = FontKey { bold: s.font.b, italic: s.font.i, strike: s.font.strike, underline: s.font.u, height: (s.font.sz.max(1) * 20) as u16 };
                         let font = *font_ix.entry(fk).or_insert_with(|| {
                             fonts.push(fk);
-                            // Font index 4 does not exist in BIFF.
+                            // Font record position 4 is a dummy Excel
+                            // never references: ours live at 5+ (k + 4).
                             let i = fonts.len() as u16 - 1;
-                            if i >= 4 { i + 1 } else { i }
+                            if i == 0 { 0 } else { i + 4 }
                         });
                         let fmt = builtin_fmt(&s.num_fmt).unwrap_or_else(|| match formats.iter().find(|f| f.1 == s.num_fmt) {
                             Some(f) => f.0,
@@ -317,8 +318,9 @@ pub fn export(w: &Workbook) -> Vec<u8> {
         v.extend_from_slice(&ustr8("宋体"));
         v
     };
-    // Fonts 0–3 (index 4 is skipped by readers), then ours.
-    for _ in 0..4 {
+    // Fonts 0–4 are the default font (index 4 is a dummy no cell XF
+    // references); ours occupy positions 5+.
+    for _ in 0..5 {
         rec(&mut g, 0x0031, &font_rec(&fonts[0]));
     }
     for f in fonts.iter().skip(1) {
@@ -334,7 +336,7 @@ pub fn export(w: &Workbook) -> Vec<u8> {
         v.extend_from_slice(&font.to_le_bytes());
         v.extend_from_slice(&fmt.to_le_bytes());
         v.extend_from_slice(&(if style { 0xFFF5u16 } else { 0x0001 }).to_le_bytes());
-        v.extend_from_slice(&[align, 0, 0, if style { 0 } else { 0xF8 }]);
+        v.extend_from_slice(&[align, 0, 0, if style { 0 } else { 0x3F }]); // fAtr* all set: we own num/fnt/alc/bdr/pat/pro
         v.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         v.extend_from_slice(&0x20C0u16.to_le_bytes());
         v

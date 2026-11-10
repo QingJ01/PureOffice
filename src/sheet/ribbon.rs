@@ -151,6 +151,7 @@ pub fn ribbon() -> Ribbon<SheetView> {
             Ctl::Big(C::new("sh-zoom-100", "100%", "100%", "page_fit", |v, _, cx| v.set_zoom(1., cx))),
         ]),
         group("打印", "Print", "print", vec![
+            Ctl::Big(C::new("sh-page-setup", "页面设置", "Page setup", "document_margins", |v, w, cx| v.open_page_setup(w, cx))),
             Ctl::Big(C::new("sh-print-preview", "打印预览", "Print preview", "print", |_, _, cx| cx.emit(crate::office::DocViewEvent::PrintPreview)).keys("⌘P")),
         ]),
     ]);
@@ -182,7 +183,7 @@ fn borders() -> Items<SheetView> {
 /// 条件格式 menu: highlight presets open the cellIs dialog; color scale and
 /// data bar write their rules straight onto the selection.
 fn cf_items() -> Items<SheetView> {
-    use pureoffice_sheet::calc::cf_types::{CfRuleInput, Cfvo, ColorScaleThreshold};
+    use pureoffice_sheet::calc::cf_types::{CfRuleInput, Cfvo, ColorScaleThreshold, IconThreshold, icon_set_icons};
     use pureoffice_sheet::calc::types::Color;
     let th = |cfvo: Cfvo, c: u32| ColorScaleThreshold { cfvo, color: Color::Rgb(format!("#{c:06X}")) };
     let scale = move |mid: Option<u32>, lo: u32, hi: u32| {
@@ -194,14 +195,24 @@ fn cf_items() -> Items<SheetView> {
         CfRuleInput::ColorScale { thresholds: t }
     };
     let bar = |c: u32, g: bool| CfRuleInput::DataBar { min: None, max: None, positive_color: Color::Rgb(format!("#{c:06X}")), negative_color: Color::Rgb("#FF0000".into()), is_gradient: g, show_value: true };
+    // A built-in icon set at percent stops 0/33/67 (Excel's thirds).
+    let icons = |name: &'static str| CfRuleInput::IconSet {
+        thresholds: icon_set_icons(name).unwrap_or_default().into_iter().enumerate().map(|(i, (icon, color))| IconThreshold { icon, cfvo: Cfvo::Percent(i as f64 * 33.), color, is_strict: true }).collect(),
+        show_value: true,
+    };
     fixed(vec![
         Item::new("突出显示单元格规则…", "Highlight Cells Rules…", Some("table_simple"), |v: &mut SheetView, w, cx| v.open_cf(0, 0, w, cx)),
         Item::new("介于…", "Between…", None, |v: &mut SheetView, w, cx| v.open_cf(3, 0, w, cx)),
+        Item::new("使用公式…", "Use a formula…", Some("math_formula"), |v: &mut SheetView, w, cx| v.open_cf(6, 0, w, cx)),
         Item::new("绿 - 白 - 红色阶", "Green-white-red scale", None, move |v: &mut SheetView, _, cx| v.cf_add(scale(Some(0xFFEB84), 0x63BE7B, 0xF8696B), cx)),
         Item::new("红 - 白 - 绿色阶", "Red-white-green scale", None, move |v: &mut SheetView, _, cx| v.cf_add(scale(Some(0xFFEB84), 0xF8696B, 0x63BE7B), cx)),
         Item::new("绿 - 黄色阶", "Green-yellow scale", None, move |v: &mut SheetView, _, cx| v.cf_add(scale(None, 0x63BE7B, 0xFFEB84), cx)),
         Item::new("蓝色数据条", "Blue data bars", Some("data_bar_vertical"), move |v: &mut SheetView, _, cx| v.cf_add(bar(0x638EC6, true), cx)),
         Item::new("绿色数据条", "Green data bars", Some("data_bar_vertical"), move |v: &mut SheetView, _, cx| v.cf_add(bar(0x63BE7B, true), cx)),
+        Item::new("三色交通灯", "3 traffic lights", None, move |v: &mut SheetView, _, cx| v.cf_add(icons("3TrafficLights1"), cx)),
+        Item::new("三色箭头", "3 arrows", Some("arrow_right"), move |v: &mut SheetView, _, cx| v.cf_add(icons("3Arrows"), cx)),
+        Item::new("三色旗帜", "3 flags", None, move |v: &mut SheetView, _, cx| v.cf_add(icons("3Flags"), cx)),
+        Item::new("三色符号", "3 symbols", None, move |v: &mut SheetView, _, cx| v.cf_add(icons("3Symbols"), cx)),
         Item::new("清除所选规则", "Clear rules on selection", Some("dismiss"), |v: &mut SheetView, _, cx| v.cf_clear(cx)),
     ])
 }

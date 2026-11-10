@@ -1,7 +1,8 @@
 //! Read-only input from formats IronCalc cannot load: .xls / .et (BIFF8),
-//! .xlsb and .ods, through calamine. Values and formulas come across; cell
-//! formatting does not (calamine does not read styles), which the view
-//! reports when the file opens.
+//! .xlsb and .ods, through calamine. Values and formulas come across; for
+//! BIFF8 input [`crate::xls_styles`] also re-reads the CFB stream for cell
+//! styles (fonts, fills, borders, alignment, number formats) and column
+//! widths, since calamine reads none of those on .xls.
 
 use crate::{Error, Workbook};
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
@@ -50,6 +51,9 @@ pub fn read(w: &mut Workbook, bytes: &[u8], kind: FileKind) -> Result<(), Error>
     }
     w.model.resume_evaluation();
     w.model.evaluate();
+    if matches!(kind, FileKind::Xls | FileKind::Et) {
+        crate::xls_styles::apply(w, bytes)?;
+    }
     Ok(())
 }
 
