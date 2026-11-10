@@ -263,6 +263,9 @@ pub enum DocOpen {
     File(PathBuf),
     /// A crash/auto backup from [`recovery_dir`].
     Backup(BackupMeta, Vec<u8>),
+    /// 打印预览: raw PDF bytes rendered by `PdfView` inside the preview
+    /// overlay — never backed up, never a file tab.
+    Preview { title: String, bytes: Vec<u8> },
 }
 
 impl DocOpen {
@@ -278,6 +281,7 @@ impl DocOpen {
                 kind.family().unwrap_or(Family::Writer)
             }
             DocOpen::New(f) => *f,
+            DocOpen::Preview { .. } => Family::Pdf,
             DocOpen::Backup(m, _) => FileKind::from_ext(&m.kind).family().unwrap_or(Family::Writer),
             _ => Family::Writer,
         }
@@ -303,6 +307,11 @@ pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
     /// Menu/toolbar commands the shell does not handle itself. Defaults to
     /// a no-op so the stub can ignore the format/view menus.
     fn command(&mut self, _command: DocCommand, _window: &mut Window, _cx: &mut Context<Self>) {}
+    /// 打印预览: the document as PDF bytes (the same paint ops as PDF export).
+    /// `None` when the component cannot preview.
+    fn pdf_bytes(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Vec<u8>> {
+        None
+    }
     /// Window-level chrome this view contributes: the writing Ribbon. The shell
     /// paints it above the document body (one per window, like Word); views
     /// without one return `None`.
@@ -372,6 +381,11 @@ pub enum DocViewEvent {
     Saved,
     /// The Ribbon's 文件 button: show the Backstage.
     Backstage,
+    /// Esc inside a transient view (打印预览): close it. Only `PdfView`
+    /// embedded in `PrintPreview` emits this.
+    Cancel,
+    /// A Ribbon 打印预览 item on the tab: open the overlay over this window.
+    PrintPreview,
 }
 
 /// Commands the shell forwards into the focused tab via [`DocView::command`].
@@ -608,6 +622,8 @@ pub struct OfficeWindow {
     new_menu: bool,
     /// 文件 → Backstage over the active document.
     backstage: bool,
+    /// ⌘P 打印预览 overlay: the active doc rendered as a `PdfView` strip.
+    preview: Option<Entity<crate::print_preview::PrintPreview>>,
     /// The title bar's command search (告诉我你想做什么).
     search: Entity<crate::input::TextField>,
     search_ix: usize,
@@ -644,6 +660,7 @@ impl OfficeWindow {
             shortcuts: false,
             new_menu: false,
             backstage: false,
+            preview: None,
             search,
             search_ix: 0,
             _search_sub: search_sub,
@@ -873,9 +890,78 @@ impl OfficeWindow {
     }
 
     fn command_active(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
+        // ⌘P opens the print preview overlay for every component (the shell
+        // turns the doc into PDF bytes, `PdfView` draws them).
+        if matches!(command, DocCommand::Print) {
+            self.open_print_preview(window, cx);
+            return;
+        }
         if let Some(t) = self.active_tab() {
             t.view.command(command, window, cx);
         }
+    }
+
+    /// The print preview shell: `pdf_bytes` → `PrintPreview`, Esc/Close
+    /// drops it, 打印 sends the same bytes to the platform printer.
+    fn open_print_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.active_tab() else { return };
+        let title = t.view.title(cx).to_string();
+        let Some(bytes) = t.view.pdf_bytes(window, cx) else {
+            self.show_toast(crate::settings::tr("该组件不支持打印预览", "This component cannot print-preview").into(), cx);
+            return;
+        };
+        let view = cx.new(|cx| crate::pdfview::PdfView::open(&DocOpen::Preview { title: title.clone(), bytes: bytes.clone() }, window, cx));
+        // Focus the strip so its keys (pgup/pgdn, Esc→Cancel) reach it.
+        window.focus(&view.read(cx).focus_handle(cx));
+        let preview = cx.new(|_| crate::print_preview::PrintPreview::new(view.clone(), bytes, title));
+        // Esc inside the preview's PdfView closes the overlay (focus returns
+        // to the shell — the strip's FocusHandle dies with the entity).
+        let sub = cx.subscribe_in(&view, window, |this, _v, ev: &DocViewEvent, window, cx| {
+            if matches!(ev, DocViewEvent::Cancel) {
+                this.preview = None;
+                window.focus(&this.focus);
+                cx.notify();
+            }
+        });
+        self.subs.push(sub);
+        self.preview = Some(preview);
+        cx.notify();
+    }
+
+    /// 打印 inside the preview: the same bytes through the real print
+    /// pipeline (PDFKit's `printOperationForPrintInfo:` on macOS). The
+    /// harness never clicks this — the panel is native.
+    pub(crate) fn print_preview_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.preview else { return };
+        let (bytes, title) = p.read(cx).job();
+        let parent = crate::printing::parent_of(window);
+        self.show_toast(crate::settings::tr("文档打印中", "Printing…").into(), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = crate::print_preview::print_bytes(bytes, title, parent, cx).await;
+            let _ = this.update_in(cx, |w, _, cx| match res {
+                Ok(_) => {
+                    *w.toast.borrow_mut() = None;
+                    cx.notify();
+                }
+                Err(e) => w.show_toast(e.into(), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// 关闭 inside the preview (the Esc path emits `DocViewEvent::Cancel`).
+    pub(crate) fn close_print_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview = None;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    /// The preview card `overlay()` draws while `self.preview` is open.
+    fn print_preview_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Read the snapshot before `card` borrows `cx` mutably for listeners.
+        let p = self.preview.as_ref()?;
+        let (view, title) = { let r = p.read(cx); (r.view.clone(), r.title().to_string()) };
+        Some(crate::print_preview::card(view, &title, cx))
     }
 
     /// ⌘W: a document tab closes itself; the start page closes the window.
@@ -994,6 +1080,10 @@ impl OfficeWindow {
 
     /// The centered cards: About, 键盘快捷键 and the 退出保存确认 (§5).
     fn overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // 打印预览 covers everything when open.
+        if self.preview.is_some() {
+            return self.print_preview_card(cx);
+        }
         if self.about {
             return Some(mask(self.about_card(cx)));
         }

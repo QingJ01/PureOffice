@@ -4,6 +4,7 @@
 //! slideshow all use this.
 
 use super::{SlidesView, rgb_of};
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 use pureoffice_slides::{Align, Anchor, EMU_PER_PT, Kind, Shape, TextBody, geom};
 
@@ -30,12 +31,29 @@ fn shape(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool) -> AnyElement 
         Kind::Table => {
             let rows = s.table.len().max(1) as f32;
             let rh = h / rows;
+            let cols = s.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+            // `table_cols` (EMU) wins over even division; a short vec is padded.
+            let mut widths: Vec<f32> = s.table_cols.iter().take(cols).map(|w| *w as f32 * scale).collect();
+            if widths.len() < cols {
+                widths.resize(cols, w / cols as f32);
+            }
+            let sel = v.cell_sel.filter(|c| c.0 == s.id);
             return el
                 .flex()
                 .flex_col()
                 .children(s.table.iter().enumerate().map(|(ri, row)| {
-                    div().h(px(rh)).flex().children(row.iter().map(|cell| {
-                        div().flex_1().h_full().border_1().border_color(rgb(0x9E9E9E)).when_bg(ri == 0, rgb(0xDCE6F5)).overflow_hidden().child(text(cell, scale, 0.05))
+                    div().h(px(rh)).flex().children(row.iter().enumerate().map(|(ci, cell)| {
+                        let picked = sel.is_some_and(|(_, r0, c0, r1, c1)| ri >= r0 && ri <= r1 && ci >= c0 && ci <= c1);
+                        div()
+                            .flex_none()
+                            .w(px(widths.get(ci).copied().unwrap_or(w / cols as f32).max(4.)))
+                            .h_full()
+                            .border_1()
+                            .border_color(rgb(0x9E9E9E))
+                            .when_bg(ri == 0, rgb(0xDCE6F5))
+                            .when(picked, |d| d.bg(rgb(0xDCE8FB)))
+                            .overflow_hidden()
+                            .child(text(cell, scale, 0.05))
                     }))
                 }))
                 .into_any_element();

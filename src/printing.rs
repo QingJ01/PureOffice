@@ -93,7 +93,7 @@ mod native {
         decl.register()
     }
 
-    unsafe fn ns_string(s: &str) -> *mut Object {
+    pub(crate) unsafe fn ns_string(s: &str) -> *mut Object {
         unsafe {
             let o: *mut Object = msg_send![class!(NSString), alloc];
             let o: *mut Object = msg_send![o, initWithBytes: s.as_ptr() length: s.len() encoding: 4usize];
@@ -501,5 +501,67 @@ mod webview2 {
                 if wait(&done, None, cx).await.unwrap_or(false) { Ok(true) } else { Err(None) }
             }
         }
+    }
+}
+
+/// 打印预览's 打印 button: a rendered PDF goes through the real printer.
+/// macOS: PDFKit's `printOperationForPrintInfo:` paginates + shows the
+/// system panel as a sheet on the window. Other platforms don't reach it
+/// yet — they get the temp file in the system PDF viewer (or an error).
+pub async fn print_pdf(path: PathBuf, title: String, parent: usize, cx: &mut AsyncApp) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        pdf_macos::run(path, title, parent, cx).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, parent, cx);
+        Err(crate::settings::text("当前系统不支持").into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod pdf_macos {
+    use super::*;
+    use objc::runtime::{Object, Sel, YES};
+    use objc::{class, msg_send, sel, sel_impl};
+
+    #[link(name = "Quartz", kind = "framework")]
+    unsafe extern "C" {}
+
+    unsafe fn ns_url(path: &std::path::Path) -> *mut Object {
+        unsafe {
+            let s = native::ns_string(&path.to_string_lossy());
+            msg_send![class!(NSURL), fileURLWithPath: s]
+        }
+    }
+
+    /// `NSPrintOperation` over a `PDFDocument` — PDFKit paginates and shows
+    /// the system panel as a sheet on the window. Called on the async
+    /// executor, so the modal loop doesn't block the main thread.
+    pub async fn run(path: PathBuf, title: String, ns_view: usize, _cx: &mut AsyncApp) -> Result<(), String> {
+        unsafe {
+            let doc: *mut Object = msg_send![class!(PDFDocument), alloc];
+            let doc: *mut Object = msg_send![doc, initWithURL: ns_url(&path)];
+            if doc.is_null() {
+                return Err(crate::settings::text("打印失败，请重试").into());
+            }
+            let shared: *mut Object = msg_send![class!(NSPrintInfo), sharedPrintInfo];
+            let info: *mut Object = msg_send![shared, mutableCopy];
+            // kPDFPrintAutoRotateScaleDown — fit rotated pages to the sheet.
+            let op: *mut Object = msg_send![doc, printOperationForPrintInfo: info scalingMode: 2isize autoRotate: YES];
+            let _: () = msg_send![info, release];
+            if op.is_null() {
+                let _: () = msg_send![doc, release];
+                return Err(crate::settings::text("打印失败，请重试").into());
+            }
+            let _: () = msg_send![op, setShowsPrintPanel: YES];
+            let _: () = msg_send![op, setShowsProgressPanel: YES];
+            let _: () = msg_send![op, setJobTitle: native::ns_string(&title)];
+            let window: *mut Object = if ns_view != 0 { msg_send![ns_view as *mut Object, window] } else { std::ptr::null_mut() };
+            let _: bool = msg_send![op, runOperationModalForWindow: window delegate: std::ptr::null_mut::<Object>() didRunSelector: Sel::from_ptr(std::ptr::null()) contextInfo: std::ptr::null_mut::<std::ffi::c_void>()];
+            let _: () = msg_send![doc, release];
+        }
+        Ok(())
     }
 }

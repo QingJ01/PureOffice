@@ -85,6 +85,7 @@ impl DocView for StubDoc {
                 let snap: Snapshot = serde_json::from_slice(bytes).unwrap_or(Snapshot { title: meta.title.clone(), text: String::new(), path: meta.path.clone() });
                 (snap.title, snap.path, snap.text)
             }
+            DocOpen::Preview { .. } => (crate::settings::tr("文字文稿1", "Document 1").to_string(), None, String::new()),
         };
         StubDoc { focus: cx.focus_handle(), title, path, text, dirty: false, saved: false, zoom: 100, scroll: ScrollHandle::new() }
     }

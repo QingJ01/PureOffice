@@ -20,6 +20,7 @@ pub trait DocHandle {
     fn focus_handle(&self, cx: &App) -> FocusHandle;
     fn save(&self, as_copy: bool, window: &mut Window, cx: &mut App);
     fn command(&self, command: DocCommand, window: &mut Window, cx: &mut App);
+    fn pdf_bytes(&self, window: &mut Window, cx: &mut App) -> Option<Vec<u8>>;
     fn ribbon(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
     fn backup_snapshot(&self, cx: &App) -> Option<Vec<u8>>;
     fn backup_ext(&self, cx: &App) -> &'static str;
@@ -54,6 +55,9 @@ impl<D: DocView> DocHandle for Entity<D> {
     fn command(&self, command: DocCommand, window: &mut Window, cx: &mut App) {
         self.update(cx, |d, cx| d.command(command, window, cx));
     }
+    fn pdf_bytes(&self, window: &mut Window, cx: &mut App) -> Option<Vec<u8>> {
+        self.update(cx, |d, cx| d.pdf_bytes(window, cx))
+    }
     fn ribbon(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         self.update(cx, |d, cx| d.ribbon(window, cx))
     }
@@ -84,6 +88,12 @@ impl<D: DocView> DocHandle for Entity<D> {
                 this.backstage = true;
                 cx.notify();
             }
+            // Esc inside the print preview's PdfView — never emitted by a tab.
+            DocViewEvent::Cancel => {
+                this.preview = None;
+                cx.notify();
+            }
+            DocViewEvent::PrintPreview => this.open_print_preview(_window, cx),
         })
     }
 }

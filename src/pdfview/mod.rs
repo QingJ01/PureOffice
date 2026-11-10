@@ -67,6 +67,8 @@ pub struct PdfView {
     changed: bool,
     /// The scroll body's top-left in window px, from the last paint.
     origin: Rc<std::cell::Cell<Point<Pixels>>>,
+    /// Embedded in 打印预览: no thumbnail rail, Esc closes the overlay.
+    preview: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -452,8 +454,14 @@ impl DocView for PdfView {
                     Err(e) => (None, Some(p.clone()), title, Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into())),
                 }
             }
+            // 打印预览: in-memory bytes, no file to bind to.
+            DocOpen::Preview { title, bytes } => match Pdf::open(bytes.clone()) {
+                Ok(pdf) => (Some(pdf), None, title.clone(), None),
+                Err(e) => (None, None, title.clone(), Some(crate::localized_format!("无法预览：{}", "Cannot preview: {}", e).into())),
+            },
             _ => (None, None, "PDF".into(), None),
         };
+        let preview = matches!(open, DocOpen::Preview { .. });
         // `annots()` already maps to rendered (post-/Rotate) space, so the
         // view frame only differs by `self.rot` deltas — zero at open.
         let annots: HashMap<usize, Vec<Anno>> = pdf
@@ -467,7 +475,7 @@ impl DocView for PdfView {
                     .collect()
             })
             .unwrap_or_default();
-        PdfView { pdf, path, title, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: true, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, chars: HashMap::new(), sel: None, dragging: false, menu: None, annots, new_annots: HashMap::new(), rot: HashMap::new(), gone: HashSet::new(), changed: false, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), _subs: vec![] }
+        PdfView { pdf, path, title, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, chars: HashMap::new(), sel: None, dragging: false, menu: None, annots, new_annots: HashMap::new(), rot: HashMap::new(), gone: HashSet::new(), changed: false, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![] }
     }
 
     fn title(&self, _cx: &App) -> SharedString {
@@ -561,7 +569,18 @@ impl DocView for PdfView {
     }
 
     fn ribbon(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        Some(crate::ribbon::render(&ribbon(), self, window, cx))
+        (!self.preview).then(|| crate::ribbon::render(&ribbon(), self, window, cx))
+    }
+
+    /// 打印预览: the raw bytes plus the session's edits as one incremental
+    /// update (same bytes ⌘S would write).
+    fn pdf_bytes(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Vec<u8>> {
+        let pdf = self.pdf.as_ref()?;
+        if self.new_annots.is_empty() && self.rot.is_empty() && self.gone.is_empty() {
+            return Some(pdf.bytes().to_vec());
+        }
+        let (e, g) = self.edits();
+        Some(pdf.update(&e, &g).unwrap_or_else(|| pdf.bytes().to_vec()))
     }
 
     fn backup_ext(&self) -> &'static str {
@@ -839,8 +858,12 @@ impl Render for PdfView {
                 "home" => v.go(0, cx),
                 "end" => v.go(usize::MAX, cx),
                 "escape" => {
-                    v.menu = None;
-                    cx.notify();
+                    if v.preview {
+                        cx.emit(DocViewEvent::Cancel);
+                    } else {
+                        v.menu = None;
+                        cx.notify();
+                    }
                 }
                 _ => {}
             }))
@@ -921,6 +944,9 @@ fn ribbon() -> Ribbon<PdfView> {
         ]),
         group("查找", "Find", "search", vec![Ctl::Big(C::new("pdf-find", "查找", "Find", "search", |v, w, cx| v.open_find(w, cx)).keys("⌘F"))]),
         group("显示", "Show", "panel_left", vec![Ctl::Big(C::new("pdf-thumbs", "缩略图", "Thumbnails", "panel_left", |v, _, cx| { v.thumbs = !v.thumbs; cx.notify() }).on(|v| v.thumbs))]),
+        group("打印", "Print", "print", vec![
+            Ctl::Big(C::new("pdf-print-preview", "打印预览", "Print preview", "print", |_, _, cx| cx.emit(DocViewEvent::PrintPreview)).keys("⌘P")),
+        ]),
     ]);
     Ribbon { family: Family::Pdf, tabs: vec![home], file: Rc::new(|_v: &mut PdfView, _, _, cx| cx.emit(DocViewEvent::Backstage)), state: |v| &mut v.ribbon }
 }

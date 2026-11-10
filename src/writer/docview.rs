@@ -66,6 +66,8 @@ impl WriterView {
                 let doc = std::str::from_utf8(bytes).ok().and_then(|s| crate::docxml::parse(s).ok()).unwrap_or_default();
                 (doc, meta.path.clone(), PageSetup::default())
             }
+            // 打印预览 opens a PdfView, never a WriterView.
+            DocOpen::Preview { .. } => (Document::default(), None, PageSetup::default()),
         };
         Self::build(doc, path, setup, window, cx)
     }
@@ -124,6 +126,7 @@ impl WriterView {
             comments_visible,
             eq_edit_pos: None,
             note_edit_pos: None,
+            sect_edit: None,
             eq_nos: Default::default(),
             note_nos: Default::default(),
         };
@@ -131,6 +134,7 @@ impl WriterView {
             DialogEvent::Result(result) => this.apply_dialog_result(result, window, cx),
             DialogEvent::Cancelled => {
                 this.eq_edit_pos = None;
+                this.sect_edit = None;
                 this.focus.focus(window);
                 cx.notify();
             }
@@ -156,6 +160,14 @@ impl WriterView {
         let setup = self.setup.clone();
         let custom = self.custom_paper_mm;
         self.dialogs.update(cx, |d, cx| d.open_page_setup(&setup, custom, window, cx));
+    }
+
+    /// task-34: the same 页面设置 dialog, but for one 分节符 — the result is
+    /// routed to `set_section_page` instead of the document setup.
+    pub fn open_section_setup(&mut self, id: crate::model::BlockId, window: &mut Window, cx: &mut Context<Self>) {
+        let setup = self.core.section_setup(id).unwrap_or_else(|| self.setup.clone());
+        self.sect_edit = Some(id);
+        self.dialogs.update(cx, |d, cx| d.open_page_setup(&setup, self.custom_paper_mm, window, cx));
     }
 
     pub fn open_font_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -329,7 +341,12 @@ impl WriterView {
     pub fn apply_dialog_result(&mut self, result: &DialogResult, window: &mut Window, cx: &mut Context<Self>) {
         match result {
             DialogResult::PageSetup { setup, custom_paper_mm } => {
-                self.setup = setup.clone();
+                if let Some(id) = self.sect_edit.take() {
+                    // Section-properties dialog: write to the section only.
+                    self.core.set_section_page(id, setup.clone());
+                } else {
+                    self.setup = setup.clone();
+                }
                 self.custom_paper_mm = *custom_paper_mm;
                 self.changed(cx);
             }
@@ -636,6 +653,14 @@ impl DocView for WriterView {
             DocCommand::Print => super::pdf::print_doc(self, _window, cx),
             DocCommand::DocInfo | DocCommand::ClearFormat | DocCommand::InsertComment | DocCommand::ToggleNav => {}
         }
+    }
+
+    /// 打印预览: the same paint ops as ExportPdf, as bytes.
+    fn pdf_bytes(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> Option<Vec<u8>> {
+        if self.pages_stale || self.pages.pages.is_empty() {
+            self.repaginate(window);
+        }
+        pureoffice_core::pdf::render(&super::pdf::to_pdf_doc(self)).ok()
     }
 
     fn ribbon(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {

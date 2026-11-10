@@ -150,6 +150,9 @@ pub fn ribbon() -> Ribbon<SheetView> {
             Ctl::Big(C::new("sh-zoom-out", "缩小", "Zoom out", "zoom_out", |v, _, cx| v.set_zoom(v.zoom - 0.1, cx))),
             Ctl::Big(C::new("sh-zoom-100", "100%", "100%", "page_fit", |v, _, cx| v.set_zoom(1., cx))),
         ]),
+        group("打印", "Print", "print", vec![
+            Ctl::Big(C::new("sh-print-preview", "打印预览", "Print preview", "print", |_, _, cx| cx.emit(crate::office::DocViewEvent::PrintPreview)).keys("⌘P")),
+        ]),
     ]);
     Ribbon {
         family: Family::Sheet,

@@ -1046,6 +1046,11 @@ impl DocView for SheetView {
         }
     }
 
+    /// 打印预览: the same paint ops as ExportPdf, as bytes.
+    fn pdf_bytes(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Vec<u8>> {
+        pureoffice_core::pdf::render(&crate::export_pdf::sheet_doc(&self.wb)).ok()
+    }
+
     fn ribbon(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let r = ribbon::ribbon();
         Some(crate::ribbon::render(&r, self, window, cx))
