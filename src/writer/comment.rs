@@ -10,7 +10,7 @@
 //! marker.
 
 use super::{render, WriterView};
-use crate::editor::core::{EditKind, Pos, Selection};
+use crate::editor::core::{Core, EditKind, Pos, Selection};
 use crate::model::{BlockId, BlockKind, Comment, comment_anchor, each_text_mut};
 use crate::theme::{self, Theme};
 use gpui::prelude::FluentBuilder;
@@ -18,9 +18,46 @@ use gpui::*;
 
 /// Width of the rail + chips; the sheets sit to its left.
 const RAIL_W: f32 = 236.;
-/// Chips hang level with their anchor's first placed line, cascading downward
-/// when several land on one page.
-const CHIP_H: f32 = 96.;
+
+fn select_comment(core:&mut Core,id:&str) -> bool {
+    let Some((block,r))=comment_anchor(&core.doc.blocks,id) else {return false;};
+    core.block_sel=None;core.cell_sel=None;
+    core.sel=Selection {anchor:Pos::new(block,r.start),head:Pos::new(block,r.end)};
+    core.reveal_caret();true
+}
+
+fn next_comment(core:&Core,forward:bool) -> Option<String> {
+    let mut positions=rustc_hash::FxHashMap::default();
+    core.doc.for_each_block(|b| {positions.insert(b.id,positions.len());});
+    let mut order:Vec<_>=core.doc.comments.iter().filter_map(|c|comment_anchor(&core.doc.blocks,&c.id).map(|(b,r)|(&c.id,b,r))).collect();
+    order.sort_by_key(|(_,b,r)|(positions.get(b).copied().unwrap_or(usize::MAX),r.start));
+    if order.is_empty() {return None;}
+    let sel=core.sel;
+    let current=order.iter().position(|(_,b,r)|sel.anchor==Pos::new(*b,r.start)&&sel.head==Pos::new(*b,r.end))
+        .or_else(||order.iter().position(|(_,b,r)|*b==sel.head.block&&r.contains(&sel.head.offset)));
+    let next=match (current,forward) {(Some(i),true)=>(i+1)%order.len(),(Some(i),false)=>(i+order.len()-1)%order.len(),(None,true)=>0,(None,false)=>order.len()-1};
+    Some(order[next].0.clone())
+}
+
+pub(super) fn anchor_location(core:&Core,pages:&super::layout::Pages,pos:Pos) -> Option<(usize,f32)> {
+    let mut target=pos.block;let mut row_y=0.;
+    loop {
+        let mut end=None;
+        for (i,page) in pages.pages.iter().enumerate() {for band in &page.bands {for p in &band.placements {
+            if p.id!=target {continue;}
+            if p.atomic {return Some((i,p.y+row_y));}
+            let mut y=p.y;
+            for line in &p.lines {
+                if pos.offset>=line.start&&pos.offset<line.end {return Some((i,y));}
+                if pos.offset==line.end {end=Some((i,y));}
+                y+=line.h_or(p.style.line);
+            }
+        }}}
+        if end.is_some() {return end;}
+        let (table,row,_)=core.cell_of(target)?;
+        row_y=render::table_row_top(core.table(table)?,row,pages.table_rows.get(&table));target=table;
+    }
+}
 
 impl WriterView {
     /// `c1`, `c2`, … — never reuse an id a deleted comment had.
@@ -88,9 +125,8 @@ impl WriterView {
 
     /// Select the anchored text and bring it into view (chip click, 上/下一条).
     fn goto_comment(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some((block, r)) = comment_anchor(&self.core.doc.blocks, id) {
-            self.core.sel = Selection { anchor: Pos::new(block, r.start), head: Pos::new(block, r.end) };
-            self.core.reveal_caret();
+        if select_comment(&mut self.core,id) {
+            self.comments_visible=true;self.goal_x=None;
             self.autoscroll_pending = true;
             cx.notify();
         }
@@ -100,27 +136,7 @@ impl WriterView {
     /// (Ribbon `rv-prev`/`rv-next` — wired when office-plan lands them.)
     #[allow(dead_code)]
     pub fn step_comment(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let order: Vec<String> = self
-            .core
-            .doc
-            .comments
-            .iter()
-            .filter(|c| comment_anchor(&self.core.doc.blocks, &c.id).is_some())
-            .map(|c| c.id.clone())
-            .collect();
-        if order.is_empty() {
-            return;
-        }
-        let cur = order
-            .iter()
-            .position(|id| comment_anchor(&self.core.doc.blocks, id).map(|(b, _)| b) == Some(self.core.sel.head.block));
-        let next = match (cur, forward) {
-            (Some(i), true) => (i + 1) % order.len(),
-            (Some(i), false) => (i + order.len() - 1) % order.len(),
-            (None, true) => 0,
-            (None, false) => order.len() - 1,
-        };
-        self.goto_comment(&order[next], cx);
+        if let Some(id)=next_comment(&self.core,forward) {self.goto_comment(&id,cx);}
     }
 
     /// 视图 ribbon's 批注开关 (`vw-comments`).
@@ -133,8 +149,8 @@ impl WriterView {
     /// Rail 编辑: reopen the 编辑批注 dialog seeded with the note.
     pub fn open_comment_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(c) = self.core.doc.comments.iter().find(|c| c.id == id) {
-            let (id, text) = (c.id.clone(), c.text.clone());
-            self.dialogs.update(cx, |d, cx| d.open_comment_edit(id, &text, window, cx));
+            let (id,text,date)=(c.id.clone(),c.text.clone(),c.date.clone());
+            self.dialogs.update(cx,|d,cx|d.open_comment_edit_with_date(id,&text,&date,window,cx));
         }
     }
 
@@ -179,39 +195,27 @@ impl WriterView {
         if !self.comments_visible || self.core.doc.comments.is_empty() {
             return None;
         }
-        // Anchor block → (page index, y inside the page).
-        let mut place = rustc_hash::FxHashMap::default();
-        for (i, page) in self.pages.pages.iter().enumerate() {
-            for band in &page.bands {
-                for p in &band.placements {
-                    place.entry(p.id).or_insert((i, p.y));
-                }
-            }
-        }
         let (_, ph) = self.setup.size_px();
-        let slot = ph + render::PAGE_GAP;
         let mut chips: Vec<(&Comment, usize, f32)> = vec![];
         for c in &self.core.doc.comments {
-            if let Some((block, _)) = comment_anchor(&self.core.doc.blocks, &c.id)
-                && let Some(&(page, y)) = place.get(&block)
+            if let Some((block,r))=comment_anchor(&self.core.doc.blocks,&c.id)
+                && let Some((page,y))=anchor_location(&self.core,&self.pages,Pos::new(block,r.start))
             {
                 chips.push((c, page, y));
             }
         }
         chips.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)));
-        // Cascade chips that would overlap on one page.
-        let mut rail = div().absolute().right_0().top_0().w(px(RAIL_W));
-        let mut ends: rustc_hash::FxHashMap<usize, f32> = rustc_hash::FxHashMap::default();
-        for (c, page, y) in chips {
-            let natural = 22. + (page as f32 * slot + self.setup.margins.top + y) * zoom;
-            let top = natural.max(*ends.get(&page).unwrap_or(&0.));
-            ends.insert(page, top + CHIP_H);
-            rail = rail.child(self.comment_chip(c, top, cx));
+        let top=|page:usize,y:f32|22.+page as f32*(ph*zoom+render::PAGE_GAP)+(self.setup.margins.top+y)*zoom;
+        let (_,first_page,first_y)=*chips.first()?;
+        let mut rail=div().absolute().right_0().top(px(top(first_page,first_y))).w(px(RAIL_W)).flex().flex_col();
+        for (i,(c,page,y)) in chips.iter().enumerate() {
+            let gap=chips.get(i+1).map_or(0.,|(_,p,y2)|(top(*p,*y2)-top(*page,*y)).max(0.));
+            rail=rail.child(div().w_full().flex_none().min_h(px(gap)).pb(px(8.)).child(self.comment_chip(c,cx)));
         }
         Some(rail.into_any_element())
     }
 
-    fn comment_chip(&self, c: &Comment, top: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn comment_chip(&self, c: &Comment, cx: &mut Context<Self>) -> impl IntoElement {
         let id = SharedString::from(c.id.clone());
         let (eid, did, rid) = (
             SharedString::from(format!("c-edit-{}", c.id)),
@@ -221,9 +225,8 @@ impl WriterView {
         let (for_edit, for_del, for_res, for_jump) = (c.id.clone(), c.id.clone(), c.id.clone(), c.id.clone());
         div()
             .id(id)
-            .absolute()
-            .top(px(top))
-            .right(px(8.))
+            .relative()
+            .mx(px(8.))
             .w(px(RAIL_W - 16.))
             .p(px(8.))
             .rounded(px(6.))
@@ -235,10 +238,10 @@ impl WriterView {
             .when(c.resolved, |d| d.opacity(0.6))
             .on_click(cx.listener(move |this, _, _, cx| this.goto_comment(&for_jump, cx)))
             .child(
-                div().flex().items_center().gap(px(4.)).text_size(px(10.5)).text_color(Theme::text_caption()).child(
+                div().flex().flex_wrap().items_center().gap(px(4.)).text_size(px(10.5)).text_color(Theme::text_caption()).child(
                     div().w(px(6.)).h(px(6.)).rounded_full().flex_none().bg(theme::c(theme::craft::O500)),
                 )
-                .child(if c.author.is_empty() { crate::settings::text("我").to_string() } else { c.author.clone() })
+                .child(if c.author.is_empty() { crate::settings::tr("未知作者","Unknown author").to_string() } else { c.author.clone() })
                 .child(if c.date.is_empty() { String::new() } else { c.date.clone() })
                 .when(c.resolved, |d| d.child(crate::settings::text("已解决").to_string())),
             )
@@ -314,4 +317,39 @@ fn count_numbered(blocks: &[crate::model::Block], n: &mut usize, before: Option<
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{anchor_location, next_comment, select_comment};
+    use crate::editor::core::{Core, Pos, Selection};
+    use crate::model::{comment_anchor, Block, BlockKind, Comment, Document, Marks, RichText};
+
+    #[test]
+    fn comments_navigate_same_paragraph_and_table_on_later_page() {
+        let mut p=Block::text("");let paragraph=p.id;p.text.push("甲",Marks {comment:Some("a".into()),..Default::default()});p.text.push(" ",Marks::default());p.text.push("乙",Marks {comment:Some("b".into()),..Default::default()});
+        let mut t=pureoffice_core::legacy::table_block(vec![vec!["首行".into()],vec!["表内锚".into()]]);
+        let table=t.id;
+        if let BlockKind::Table(t)=&mut t.kind {t.rows[1][0].blocks[0].text.update_marks(0.."表内锚".len(),|m|m.comment=Some("c".into()));}
+        let d=Document {blocks:vec![p,Block::new(BlockKind::PageBreak,RichText::default()),t],comments:["c","b","a"].into_iter().map(|id|Comment::new(id,"","",id)).collect(),..Default::default()};
+        let mut core=Core::new(d);core.sel=Selection::caret(Pos::new(paragraph,0));
+        assert_eq!(next_comment(&core,true).as_deref(),Some("b"));
+        assert!(select_comment(&mut core,"b"));assert_eq!(next_comment(&core,true).as_deref(),Some("c"));
+        assert!(select_comment(&mut core,"c"));assert_eq!(next_comment(&core,true).as_deref(),Some("a"));assert_eq!(next_comment(&core,false).as_deref(),Some("b"));
+        assert_eq!(core.cell_of(core.sel.head.block),Some((table,1,0)));assert!(core.cell_sel.is_none());
+        let pages=super::super::layout::paginate(&core.doc,&crate::page::PageSetup::default(),&mut |b,s,w|super::super::layout::para_lines(&b.text.text,s,w));
+        let (page,y)=anchor_location(&core,&pages,core.sel.head).unwrap();assert_eq!(page,1);
+        let table_y=pages.pages[page].bands.iter().flat_map(|b|&b.placements).find(|p|p.id==table).unwrap().y;
+        assert_eq!(y,table_y+26.);
+        assert!(select_comment(&mut core,"a"));assert!(core.cell_sel.is_none());assert_eq!(next_comment(&core,true).as_deref(),Some("b"));
+    }
+
+    #[test]
+    fn comments_on_split_paragraphs_use_the_actual_anchor_page() {
+        let mut p=Block::text(&"字".repeat(20000));let end=p.text.len();p.text.update_marks(end-3..end,|m|m.comment=Some("a".into()));
+        let core=Core::new(Document {blocks:vec![p],comments:vec![Comment::new("a","","","尾部")],..Default::default()});
+        let pages=super::super::layout::paginate(&core.doc,&crate::page::PageSetup::default(),&mut |b,s,w|super::super::layout::para_lines(&b.text.text,s,w));
+        let (b,r)=comment_anchor(&core.doc.blocks,"a").unwrap();let (page,_)=anchor_location(&core,&pages,Pos::new(b,r.start)).unwrap();
+        assert!(page>0);assert_eq!(page,pages.pages.len()-1);
+    }
 }

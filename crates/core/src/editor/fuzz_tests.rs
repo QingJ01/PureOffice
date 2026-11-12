@@ -26,8 +26,10 @@ const SEED_DOC: &str = r#"<title>随机 <b>编辑</b></title>
 <grid><column width-ratio="0.5"><p>左</p></column><column width-ratio="0.5"><p>右</p><p>右二</p></column></grid>
 <table><colgroup><col width="120"/><col width="80"/><col width="80"/></colgroup><thead><tr><th><p>A</p></th><th><p>B</p></th><th><p>C</p></th></tr></thead><tbody><tr><td colspan="2" rowspan="2"><p>合并</p><ul><li>格内列表</li></ul></td><td><p>3</p></td></tr><tr><td><p>6</p></td></tr><tr><td><p>7</p></td><td><p>8</p></td><td><pre lang="text"><code>a
 b</code></pre></td></tr></tbody></table>
+<table><colgroup><col width="120" align="left"/><col width="80" align="center"/><col width="80" align="right"/></colgroup><thead><tr><th><p align="left">Left</p></th><th><p align="center">Center</p></th><th><p align="right">Right</p></th></tr></thead><tbody><tr><td><p align="left">1</p></td><td><p align="center">2</p></td><td><p align="right">3</p></td></tr></tbody></table>
 <p>公式 <latex>E=mc^2</latex> 结束</p>
 <p></p>
+<markdown-source>&lt;div&gt;保留&lt;/div&gt;</markdown-source>
 "#;
 
 const TEXTS: &[&str] = &["a", "中文", "😀", " ", "ab cd", "é", "👍🏽", "x"];
@@ -116,7 +118,18 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(23) {
+    match rng.below(25) {
+        24=>{if let Some(u)=us.iter().find(|u|u.text&&u.id!=TITLE) {let id=u.id;let end=c.len_of(id);c.sel=Selection {anchor:Pos::new(id,0),head:Pos::new(id,end)};c.apply_marks(|m| {m.size=Some(40.);m.color_hex=Some(0xFF0000);});c.sel=Selection::caret(Pos::new(id,end));c.enter();c.insert_text("Serif Style X2");}"styled_enter".into()},
+        23=>{
+            let raw=us.iter().find_map(|u|c.block(u.id).filter(|b|crate::markdown::raw_source(b).is_some()).map(|b|b.id));
+            let id=raw.unwrap_or_else(||{
+                let id=c.insert_block(crate::markdown::source_block("<div>初始</div>"));
+                c.sel=Selection::caret(Pos::new(id,0));id
+            });
+            c.checkpoint(EditKind::Other);
+            c.replace_markdown_source(id,rng.pick(&["<div>编辑 & 保留</div>","[^a]: **注释**",""]));
+            "replace_markdown_source".into()
+        }
         0..=2 => {
             let s = *rng.pick(TEXTS);
             c.insert_text(s);
@@ -222,9 +235,21 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
                 1 => {
                     let t = crate::model::TextBox { shape: crate::model::BoxShape::of(rng.pick(&["rect", "ellipse", "line", "rightArrow"])), ..Default::default() };
                     match c.insert_textbox(t) {
-                        Some(id) if rng.chance(50) => {
-                            c.set_textbox_body(id, "框内文字");
-                            format!("insert_textbox + body ({id:?})")
+                        Some(id) => {
+                            if rng.chance(50) { c.set_textbox_body(id, "框内文字"); }
+                            if rng.chance(30) {
+                                c.set_word_art(id, WordArt {
+                                    fill: ColorName("red".into()),
+                                    outline: rng.chance(50).then(|| ColorName("blue".into())),
+                                    outline_width: 2.,
+                                    shadow: rng.chance(50),
+                                    font_size: 36.,
+                                    gradient:rng.chance(50).then(||ColorName("purple".into())),
+                                    glow:rng.chance(50).then(||ColorName("blue".into())),
+                                    reflection:rng.chance(50),warp:if rng.chance(50) {WordArtWarp::Wave} else {WordArtWarp::Inflate},..Default::default()
+                                });
+                            }
+                            format!("insert_textbox + style ({id:?})")
                         }
                         _ => "insert_textbox".into(),
                     }
@@ -411,6 +436,9 @@ fn check_table(t: &Table, at: &str) -> Result<(), String> {
     let (nr, nc) = (t.rows.len(), t.ncols());
     if nr == 0 || nc == 0 {
         return Err(format!("{at}: empty table {nr}×{nc}"));
+    }
+    if !t.col_aligns.is_empty() && t.col_aligns.len() != nc {
+        return Err(format!("{at}: {} column alignments for {nc} columns", t.col_aligns.len()));
     }
     let mut count = vec![vec![0; nc]; nr];
     for (r, row) in t.rows.iter().enumerate() {

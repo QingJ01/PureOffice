@@ -30,6 +30,12 @@ fn fps() -> f64 {
 /// A script drives this run: other apps, dialogs and the updater stay out of it.
 pub fn scripted() -> bool { std::env::var_os("FDL_SCRIPT").is_some() }
 
+#[cfg(target_os = "macos")]
+pub fn inherit_scripted_window_level(parent:AnyWindowHandle,window:&Window,cx:&mut App) {
+    if !scripted() {return;}
+    if let Some(target)=ns_view_of(window)&&let Some(source)=parent.update(cx,|_,w,_|ns_view_of(w)).ok().flatten() {native::inherit_level(source,target);}
+}
+
 /// Time spent in the editor's `render` during the last benched frame.
 pub static RENDER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -559,6 +565,13 @@ mod native {
             // another Space or a full-screen app.
             let _: () = msg_send![win, setCollectionBehavior: (1usize | 1 << 4 | 1 << 6 | 1 << 8)];
             let _: () = msg_send![win, setFrameOrigin: origin];
+        }
+    }
+
+    pub fn inherit_level(source:usize,target:usize) {
+        unsafe {
+            let from:*mut Object=msg_send![source as *mut Object,window];let to:*mut Object=msg_send![target as *mut Object,window];
+            let level:isize=msg_send![from,level];let _:()=msg_send![to,setLevel:level];
         }
     }
 

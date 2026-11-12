@@ -143,6 +143,7 @@ fn writer_doc(root: &std::path::Path) -> Document {
         header_rows: 1,
         header_col: false,
         col_widths: vec![50., 50.],
+        col_aligns: vec![],
     });
 
     let mut doc = Document {

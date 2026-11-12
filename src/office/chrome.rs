@@ -507,6 +507,7 @@ impl OfficeWindow {
             div()
                 .w_full()
                 .h(px(26.))
+                .flex_none()
                 .flex()
                 .items_center()
                 .px(px(12.))

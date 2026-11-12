@@ -10,107 +10,138 @@ use pureoffice_slides::{Align, Anchor, EMU_PER_PT, Kind, Shape, TextBody, geom};
 
 /// `chrome`: draw editing aids (empty placeholder outlines and prompts).
 pub fn slide(v: &mut SlidesView, ix: usize, scale: f32, chrome: bool) -> AnyElement {
+    scene(v,ix,scale,chrome,false)
+}
+pub(super) fn playback(v:&mut SlidesView,ix:usize,scale:f32)->AnyElement {scene(v,ix,scale,false,true)}
+fn scene(v:&mut SlidesView,ix:usize,scale:f32,chrome:bool,animate:bool)->AnyElement {
     let (w, h) = (v.pres.size.0 as f32 * scale, v.pres.size.1 as f32 * scale);
     let bg = v.pres.background(ix);
-    let shapes = v.pres.slides.get(ix).map(|s| s.shapes.clone()).unwrap_or_default();
-    let els: Vec<AnyElement> = shapes.iter().map(|s| shape(v, s, scale, chrome)).collect();
+    let inherited=v.pres.background_picture(ix).into_iter().chain(v.pres.inherited_shapes(ix)).collect::<Vec<_>>();let mut els:Vec<AnyElement>=inherited.iter().map(|s|shape(v,s,scale,false,false)).collect();
+    let shapes = v.pres.slides.get(ix).map(|s| s.shapes.clone()).unwrap_or_default();els.extend(shapes.iter().map(|s|shape(v,s,scale,chrome,animate)));
     div().relative().w(px(w)).h(px(h)).flex_none().overflow_hidden().bg(rgb_of(bg)).children(els).into_any_element()
 }
 
-fn shape(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool) -> AnyElement {
+fn shape(v:&mut SlidesView,s:&Shape,scale:f32,chrome:bool,animate:bool)->AnyElement {
+    if !animate {return shape_body(v,s,scale,chrome,false);}
+    let state=v.show.and_then(|i|v.pres.slides.get(i)).map(|slide|slide.animations.frame(s.id,v.animation.build,v.build_elapsed())).unwrap_or_default();
+    if !state.visible||state.opacity<=0.||state.clip<=0.||state.scale<=0. {return div().into_any_element();}
+    let (sw,sh)=(v.pres.size.0 as f32*scale,v.pres.size.1 as f32*scale);
+    let dx=state.dx*(sw+s.w as f32*scale)+(s.x as f32+s.w as f32/2.)*scale*(1.-state.scale);
+    let dy=state.dy*(sh+s.h as f32*scale)+(s.y as f32+s.h as f32/2.)*scale*(1.-state.scale);
+    let body=shape_body(v,s,scale*state.scale,chrome,true);
+    let moved=div().absolute().left(px(dx)).top(px(dy)).w(px(sw)).h(px(sh)).opacity(state.opacity).child(body);
+    if state.clip<1. {
+        let (x,y,w,h)=(s.x as f32*scale,s.y as f32*scale,s.w as f32*scale,s.h as f32*scale);
+        let (cx,cy,cw,ch)=match state.direction {pureoffice_slides::Direction::Left=>(x,y,w*state.clip,h),pureoffice_slides::Direction::Right=>(x+w*(1.-state.clip),y,w*state.clip,h),pureoffice_slides::Direction::Up=>(x,y,w,h*state.clip),pureoffice_slides::Direction::Down=>(x,y+h*(1.-state.clip),w,h*state.clip)};
+        return div().absolute().left(px(cx)).top(px(cy)).w(px(cw)).h(px(ch)).overflow_hidden().child(div().absolute().left(px(-cx)).top(px(-cy)).w(px(sw)).h(px(sh)).child(moved)).into_any_element();
+    }
+    moved.into_any_element()
+}
+fn shape_body(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool,animate:bool) -> AnyElement {
     let (x, y, w, h) = (s.x as f32 * scale, s.y as f32 * scale, s.w as f32 * scale, s.h as f32 * scale);
     let mut el = div().absolute().left(px(x)).top(px(y)).w(px(w.max(1.))).h(px(h.max(1.)));
     match s.kind {
-        Kind::Group => return el.left(px(0.)).top(px(0.)).size_full().children(s.children.iter().map(|c| shape(v, c, scale, chrome)).collect::<Vec<_>>()).into_any_element(),
+        Kind::Chart => return el.children(s.chart.as_ref().map(|c| crate::charts::view(c,(w/600.).clamp(0.15,2.)))).into_any_element(),
+        Kind::SmartArt => return el.children(s.smart_art.as_ref().map(|d| super::diagrams::smartart_view(d,w,h))).into_any_element(),
+        Kind::Group => return el.left(px(0.)).top(px(0.)).size_full().children(s.children.iter().map(|c| shape(v, c, scale, chrome,animate)).collect::<Vec<_>>()).into_any_element(),
         Kind::Picture => {
             if let Some(img) = s.image.as_deref().and_then(|p| v.image(p)) {
-                return el.child(gpui::img(ImageSource::Render(img)).size_full()).into_any_element();
+                if let Some([dx,dy,iw,ih])=pureoffice_core::pdf::picture_bounds(w,h,s.picture_crop()) {
+                    return el.overflow_hidden().child(gpui::img(ImageSource::Render(img)).object_fit(ObjectFit::Fill).absolute().left(px(dx)).top(px(dy)).w(px(iw)).h(px(ih))).into_any_element();
+                }
+                return el.child(gpui::img(ImageSource::Render(img)).object_fit(ObjectFit::Fill).size_full()).into_any_element();
             }
             return el.bg(rgb(0xEEEEEE)).border_1().border_color(rgb(0xBBBBBB)).into_any_element();
         }
         Kind::Table => {
-            let rows = s.table.len().max(1) as f32;
-            let rh = h / rows;
-            let cols = s.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-            // `table_cols` (EMU) wins over even division; a short vec is padded.
-            let mut widths: Vec<f32> = s.table_cols.iter().take(cols).map(|w| *w as f32 * scale).collect();
-            if widths.len() < cols {
-                widths.resize(cols, w / cols as f32);
-            }
             let sel = v.cell_sel.filter(|c| c.0 == s.id);
+            let selected_range=sel.and_then(|(_,r0,c0,r1,c1)|s.table_selection(r0,c0,r1,c1));
             return el
-                .flex()
-                .flex_col()
-                .children(s.table.iter().enumerate().map(|(ri, row)| {
-                    div().h(px(rh)).flex().children(row.iter().enumerate().map(|(ci, cell)| {
-                        let picked = sel.is_some_and(|(_, r0, c0, r1, c1)| ri >= r0 && ri <= r1 && ci >= c0 && ci <= c1);
-                        div()
-                            .flex_none()
-                            .w(px(widths.get(ci).copied().unwrap_or(w / cols as f32).max(4.)))
-                            .h_full()
-                            .border_1()
-                            .border_color(rgb(0x9E9E9E))
-                            .when_bg(ri == 0, rgb(0xDCE6F5))
+                .children(s.table.iter().enumerate().flat_map(|(ri, row)| {
+                    row.iter().enumerate().filter_map(move |(ci, cell)| {
+                        let (cx,cy,cw,ch)=s.cell_rect(ri,ci)?;let style=s.cell_style(ri,ci);
+                        let picked = selected_range.is_some_and(|[r0,c0,r1,c1]| ri >= r0 && ri <= r1 && ci >= c0 && ci <= c1);
+                        let mut cell_el=div().absolute().left(px((cx-s.x) as f32*scale)).top(px((cy-s.y) as f32*scale)).w(px(cw as f32*scale)).h(px(ch as f32*scale))
+                            .when(style.fill.is_some(),|d|d.bg(rgb(style.fill.unwrap())))
                             .when(picked, |d| d.bg(rgb(0xDCE8FB)))
-                            .overflow_hidden()
-                            .child(text(cell, scale, 0.05))
-                    }))
+                            .overflow_hidden();
+                        cell_el=if let Some(layer)=super::text::table_preview(cell,cw as f32/EMU_PER_PT as f32,ch as f32/EMU_PER_PT as f32,scale*EMU_PER_PT as f32) {cell_el.child(gpui::img(ImageSource::Render(layer.image)).object_fit(ObjectFit::Fill).absolute().left(px(layer.x)).top(px(layer.y)).w(px(layer.w)).h(px(layer.h)))} else {cell_el.child(text(cell,scale,0.05))};
+                        for (side,b) in style.borders.into_iter().enumerate() {if let Some(b)=b {let thickness=(b.width*EMU_PER_PT as f32*scale).max(0.);let (cw,ch)=(cw as f32*scale,ch as f32*scale);let (x,y,bw,bh)=match side {0=>(0.,0.,thickness,ch),1=>(0.,0.,cw,thickness),2=>((cw-thickness).max(0.),0.,thickness,ch),_=>(0.,(ch-thickness).max(0.),cw,thickness)};cell_el=cell_el.child(div().absolute().left(px(x)).top(px(y)).w(px(bw)).h(px(bh)).bg(rgb(b.color)));}}Some(cell_el)
+                    })
                 }))
                 .into_any_element();
         }
         Kind::Other => return el.border_1().border_color(rgb(0xAAAAAA)).bg(rgb(0xF6F6F6)).into_any_element(),
         Kind::Shape => {}
     }
-    let boxy = matches!(s.geom.as_str(), "rect" | "roundRect" | "ellipse" | "flowChartConnector" | "flowChartAlternateProcess" | "snipRoundRect" | "round2SameRect" | "round1Rect" | "custom");
-    // 自由曲线: the model's normalized polyline, painted like a preset outline.
-    let custom: Option<geom::Outline> = s.path.as_ref().map(|pts| geom::Outline {
-        pts: pts.iter().map(|(x, y)| (x * w, y * h)).collect(),
-        closed: true,
-    });
-    let path = custom.or_else(|| (!boxy || s.rot != 0. || s.flip_h || s.flip_v).then(|| geom::outline(if s.geom == "custom" { "rect" } else { &s.geom }, w, h)).flatten());
-    if let Some(o) = path {
-        // Preset outline (or a turned box): painted as a path in the frame.
-        let o = geom::transform(&o, w, h, s.rot, s.flip_h, s.flip_v);
-        let (fill, line, arrow) = (s.fill.filter(|_| o.closed), s.line.map(|(c, lw)| (c, (lw * EMU_PER_PT as f32 * scale).max(0.75))), s.arrow);
-        el = el.child(canvas(|_, _, _| {}, move |b, _, window, _| paint_outline(&o, b.origin, fill, line, arrow, window)).absolute().top_0().left_0().size_full());
+    let hidden=chrome&&v.editing&&v.selected.and_then(|i|v.active_shape(i)).is_some_and(|selected|selected.id==s.id);
+    let text_layer=if !hidden {s.text.as_ref().and_then(|t|super::text::preview(t,s.w as f32/EMU_PER_PT as f32,s.h as f32/EMU_PER_PT as f32,s.rot,scale*EMU_PER_PT as f32))} else {None};
+    let shadow_layer=pureoffice_slides::shadow::layer(s,w,h,text_layer.as_ref().map(|t|&t.alpha));
+    let inner=s.shadow.is_some_and(|s|s.inner);
+    if !inner&&let Some(layer)=&shadow_layer {el=el.child(super::appearance::layer_image(layer));}
+    let body=if s.shadow.is_some() {pureoffice_slides::shadow::body(s,w,h)} else {pureoffice_slides::paint::gradient(s,w,h)};
+    if let Some(layer)=body {
+        if let Some(image)=super::appearance::image(&layer.png) {
+            el=el.child(gpui::img(ImageSource::Render(image)).absolute().left(px(layer.x)).top(px(layer.y)).w(px(layer.w)).h(px(layer.h)));
+        }
+    } else if let Some(g) = &s.freeform {
+        let outlines = g.outlines(w, h);
+        let arrow_at = outlines.iter().rposition(|p| p.stroke);
+        for (i, p) in outlines.into_iter().enumerate() {
+            let o = geom::transform(&p.outline, w, h, s.rot, s.flip_h, s.flip_v);
+            let fill = p.fill.then_some(s.fill).flatten();
+            let line = p.stroke.then_some(s.line).flatten().map(|(c, lw)| (c, (lw * EMU_PER_PT as f32 * scale).max(0.75)));
+            let arrow = s.arrow && Some(i) == arrow_at;
+            el = el.child(canvas(|_, _, _| {}, move |b, _, window, _| paint_outline(&o, b.origin, fill, line, arrow, window)).absolute().top_0().left_0().size_full());
+        }
     } else {
-        // 阴影 first (behind the fill), then 渐变/纯色 fill.
-        if let Some(sh) = s.shadow {
-            let d = sh.dist as f32 * scale;
-            let r = sh.dir.to_radians();
-            el = el.shadow(vec![BoxShadow {
-                color: rgb_of(sh.color).opacity(0.55),
-                offset: point(px(d * r.cos()), px(d * r.sin())),
-                blur_radius: px((sh.blur as f32 * scale).max(1.)),
-                spread_radius: px(0.),
-            }]);
-        }
-        match (&s.fill_grad, s.fill) {
-            (Some(g), _) if g.stops.len() >= 2 => {
-                // DrawingML: 0° points east; GPUI's 0° points up.
-                let a = g.stops[0];
-                let b = *g.stops.last().unwrap();
-                el = el.bg(linear_gradient(
-                    g.angle + 90.,
-                    linear_color_stop(rgb_of(a.0), a.1),
-                    linear_color_stop(rgb_of(b.0), b.1),
-                ));
+        let boxy = matches!(s.geom.as_str(), "rect" | "roundRect" | "ellipse" | "flowChartConnector" | "flowChartAlternateProcess" | "snipRoundRect" | "round2SameRect" | "round1Rect" | "custom");
+        let custom: Option<geom::Outline> = s.path.as_ref().map(|pts| geom::Outline {
+            pts: pts.iter().map(|(x, y)| (x * w, y * h)).collect(),
+            closed: true,
+        });
+        let path = custom.or_else(|| (!boxy || s.rot != 0. || s.flip_h || s.flip_v).then(|| geom::outline(if s.geom == "custom" { "rect" } else { &s.geom }, w, h)).flatten());
+        if let Some(o) = path {
+            let o = geom::transform(&o, w, h, s.rot, s.flip_h, s.flip_v);
+            let (fill, line, arrow) = (s.fill.filter(|_| o.closed), s.line.map(|(c, lw)| (c, (lw * EMU_PER_PT as f32 * scale).max(0.75))), s.arrow);
+            el = el.child(canvas(|_, _, _| {}, move |b, _, window, _| paint_outline(&o, b.origin, fill, line, arrow, window)).absolute().top_0().left_0().size_full());
+        } else {
+            if let Some(sh) = s.shadow.filter(|_|shadow_layer.is_none()) {
+                let d = sh.dist as f32 * scale;
+                let r = sh.dir.to_radians();
+                el = el.shadow(vec![BoxShadow {
+                    color: rgb_of(sh.color).opacity(sh.alpha),
+                    offset: point(px(d * r.cos()), px(d * r.sin())),
+                    blur_radius: px((sh.blur as f32 * scale).max(1.)),
+                    spread_radius: px(0.),
+                }]);
             }
-            (Some(g), _) if !g.stops.is_empty() => el = el.bg(rgb_of(g.stops[0].0)),
-            (_, Some(f)) => el = el.bg(rgb_of(f)),
-            _ => {}
+            match (&s.fill_grad, s.fill) {
+                (Some(g), _) if g.stops.len() >= 2 => {
+                    let a = g.stops[0];
+                    let b = *g.stops.last().unwrap();
+                    el = el.bg(linear_gradient(
+                        g.angle + 90.,
+                        linear_color_stop(rgb_of(a.0), a.1),
+                        linear_color_stop(rgb_of(b.0), b.1),
+                    ));
+                }
+                (Some(g), _) if !g.stops.is_empty() => el = el.bg(rgb_of(g.stops[0].0)),
+                (_, Some(f)) => el = el.bg(rgb_of(f)),
+                _ => {}
+            }
+            if let Some((c, lw)) = s.line {
+                let px_w = (lw * EMU_PER_PT as f32 * scale).max(0.5);
+                el = el.border(px(px_w)).border_color(rgb_of(c));
+            }
+            let r = w.min(h);
+            el = match s.geom.as_str() {
+                "ellipse" | "flowChartConnector" => el.rounded(px(r / 2.)),
+                "roundRect" | "flowChartAlternateProcess" => el.rounded(px(r * 0.1667)),
+                "snipRoundRect" | "round2SameRect" | "round1Rect" => el.rounded(px(r * 0.1)),
+                _ => el,
+            };
         }
-        if let Some((c, lw)) = s.line {
-            let px_w = (lw * EMU_PER_PT as f32 * scale).max(0.5);
-            el = el.border(px(px_w)).border_color(rgb_of(c));
-        }
-        let r = w.min(h);
-        el = match s.geom.as_str() {
-            "ellipse" | "flowChartConnector" => el.rounded(px(r / 2.)),
-            "roundRect" | "flowChartAlternateProcess" => el.rounded(px(r * 0.1667)),
-            "snipRoundRect" | "round2SameRect" | "round1Rect" => el.rounded(px(r * 0.1)),
-            _ => el,
-        };
     }
     let empty = s.text.as_ref().is_none_or(|t| t.plain().trim().is_empty());
     if let (true, true, Some((ty, _))) = (chrome, empty, &s.ph) {
@@ -126,11 +157,15 @@ fn shape(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool) -> AnyElement 
         if t.scale == 0. {
             t.scale = 1.;
         }
+        if inner&&let Some(layer)=&shadow_layer {el=el.child(super::appearance::layer_image(layer));}
         return el.border_1().border_dashed().border_color(rgb(0xA6A6A6)).child(text(&t, scale, 0.1)).into_any_element();
     }
     if let Some(t) = &s.text {
-        el = el.child(text(t, scale, 0.1));
+        if let Some(layer)=text_layer {
+            el=el.child(gpui::img(ImageSource::Render(layer.image)).absolute().left(px(layer.x)).top(px(layer.y)).w(px(layer.w)).h(px(layer.h)));
+        } else if !hidden {el=el.child(text(t,scale,0.1));}
     }
+    if inner&&let Some(layer)=&shadow_layer {el=el.child(super::appearance::layer_image(layer));}
     el.into_any_element()
 }
 
@@ -171,16 +206,6 @@ fn paint_outline(ol: &geom::Outline, o: Point<Pixels>, fill: Option<u32>, line: 
         if let Ok(p) = h.build() {
             window.paint_path(p, rgb_of(c));
         }
-    }
-}
-
-trait WhenBg {
-    fn when_bg(self, on: bool, c: Rgba) -> Self;
-}
-
-impl WhenBg for Div {
-    fn when_bg(self, on: bool, c: Rgba) -> Self {
-        if on { self.bg(c) } else { self }
     }
 }
 

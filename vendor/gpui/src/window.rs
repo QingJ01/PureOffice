@@ -1107,6 +1107,7 @@ impl Window {
 
                         SystemWindowTabController::update_last_active(cx, window.handle.id);
                     })
+                    .map_err(|e| e.context("window activation callback")) // pureoffice: lifecycle diagnostics.
                     .log_err();
             }
         }));
@@ -1126,6 +1127,7 @@ impl Window {
             Box::new(move |event| {
                 handle
                     .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .map_err(|e| e.context("window input callback")) // pureoffice: lifecycle diagnostics.
                     .log_err()
                     .unwrap_or(DispatchEventResult::default())
             })

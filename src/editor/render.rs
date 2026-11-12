@@ -110,6 +110,7 @@ fn hash_block(b: &Block, orders: &rustc_hash::FxHashMap<BlockId, String>, h: &mu
         }
         BlockKind::Column { ratio } => ratio.to_bits().hash(h),
         BlockKind::File(f) => (&f.src, &f.name, f.view).hash(h),
+        BlockKind::Raw {xml,..} => (xml.len(),&xml.as_bytes()[..xml.len().min(4096)]).hash(h),
         BlockKind::Table(t) => {
             t.col_widths.iter().for_each(|w| w.to_bits().hash(h));
             (t.header_rows, t.header_col).hash(h);
@@ -234,6 +235,15 @@ pub(crate) fn equation_numbers(doc: &crate::model::Document) -> HashMap<BlockId,
 }
 
 impl R<'_> {
+    fn markdown_source(&self,b:&Block,cx:&mut Context<Editor>)->AnyElement {
+        let id=b.id;let editable=self.ed.markdown_mode&&!self.ghost;
+        div().px(px(12.)).py(px(10.)).rounded(px(6.)).bg(Theme::bg_overlay()).text_size(px(13.)).line_height(px(20.))
+            .child(div().text_color(Theme::text_caption()).child("HTML / Markdown 源码块 · 双击编辑 / Double-click to edit"))
+            .child(div().text_color(Theme::text()).child(crate::markdown::raw_preview(b).unwrap_or_default()))
+            .on_mouse_down(MouseButton::Left,cx.listener(move|_,ev:&MouseDownEvent,w,cx| {
+                if editable&&ev.click_count==2 {w.prevent_default();cx.stop_propagation();cx.emit(super::view::EditorEvent::EditMarkdownSource(id));}
+            })).into_any_element()
+    }
     fn text_el(&self, id: BlockId, text: &RichText, mut spec: TextSpec, align: Align, placeholder: Option<SharedString>) -> RichTextElement {
         let core = &self.ed.core;
         let bm = core.in_block_mode() || self.ghost;
@@ -461,6 +471,7 @@ impl R<'_> {
             BlockKind::Table(t) => self.table(b, t, env.root, cx),
             BlockKind::Grid => self.grid(b, env, cx),
             BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
+            BlockKind::Raw { tag, .. } if tag=="markdown-source" => self.markdown_source(b,cx),
             BlockKind::Raw { tag, .. } => div()
                 .px(px(12.))
                 .py(px(8.))
@@ -1169,6 +1180,7 @@ impl Editor {
         let mut cover = None;
         let content = match item {
             Item::Header => {
+                if self.markdown_mode { return div().h(px(24.)).into_any_element(); }
                 // The page title above the document body.
                 let mut spec = TextSpec::body();
                 spec.size = theme::title().size;
@@ -1803,6 +1815,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
             BlockKind::Table(t) => self.table(b, t, env.root, cx),
             BlockKind::Grid => self.grid(b, env, cx),
             BlockKind::Column { .. } => self.blocks(&b.children, env, cx).into_any_element(),
+            BlockKind::Raw { tag, .. } if tag=="markdown-source" => self.markdown_source(b,cx),
             BlockKind::Raw { tag, .. } => div()
                 .px(px(12.))
                 .py(px(8.))

@@ -75,6 +75,7 @@ python3 tools/harness/compare.py tools/harness/examples/menus.txt <旧版二进�
 
 - 不用真实的 ⌘C / ⌘V 系统剪贴板；`key cmd-v` 只在 `clip` 之后使用。
 - 不抢焦点：不用 `activate`。窗口默认被挪到屏幕外渲染。
+- 多窗口验收：macOS 的 `place` 会提升主窗层级，普通新窗口可能被旧测试浮动窗遮住，AX Raise 不能越过窗口层级。脚本模式的演示观众窗口会继承控制窗层级；新增辅助窗口可复用 `devtools::inherit_scripted_window_level`，非脚本运行不受影响。不要调整受保护实例，也不能用主窗 harness 按键代替辅助窗口的键盘验收。
 - 不点：
   - 设置 › 文档库的「在访达中显示」按钮；
   - 链接、「网页搜索」、打开链接类按钮（会启动浏览器）；

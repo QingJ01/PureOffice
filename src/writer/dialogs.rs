@@ -310,6 +310,7 @@ impl Dialogs {
             *e = None;
         }
         dialog.seed(self, cx);
+        if let Dialog::Comment(c) | Dialog::EditComment(c)=&dialog { self.field(FieldSlot::Comment).update(cx,|f,cx|f.set_placeholder(if c.text_box { "文字内容" } else { "批注内容" },cx)); }
         let first = dialog.kind().fields().first().copied();
         self.active = Some(dialog);
         if let Some(slot) = first {
@@ -507,7 +508,15 @@ impl Dialogs {
 
     /// 编辑批注: `id` identifies the comment block, `text` its current body.
     pub fn open_comment_edit(&mut self, id: impl Into<String>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.open(Dialog::EditComment(CommentDialog { id: id.into(), existing: Some(text.to_string()), ..Default::default() }), window, cx);
+        self.open_comment_edit_with_date(id,text,"",window,cx);
+    }
+
+    pub fn open_comment_edit_with_date(&mut self,id:impl Into<String>,text:&str,date:&str,window:&mut Window,cx:&mut Context<Self>) {
+        self.open(Dialog::EditComment(CommentDialog {id:id.into(),date:date.into(),existing:Some(text.to_string()),..Default::default()}),window,cx);
+    }
+
+    pub fn open_textbox_edit(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::EditComment(CommentDialog { text_box:true,id:"textbox".into(),existing:Some(text.into()),..Default::default() }),window,cx);
     }
 
     /// 图片题注 (7.11). WriterView checks an image is selected first
@@ -807,7 +816,7 @@ impl Dialog {
             Comment(c) | EditComment(c) => {
                 let text = d.text(FieldSlot::Comment, cx);
                 if text.is_empty() {
-                    return Err(crate::settings::tr("批注内容不能为空", "The comment can't be empty"));
+                    return Err(if c.text_box { crate::settings::tr("文字内容不能为空", "The text can't be empty") } else { crate::settings::tr("批注内容不能为空", "The comment can't be empty") });
                 }
                 if matches!(self, EditComment(_)) {
                     DialogResult::EditComment { id: c.id.clone(), text }

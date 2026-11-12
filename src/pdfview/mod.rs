@@ -14,6 +14,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod annotations;
+use annotations::{EditState, Tool};
+use pureoffice_pdf::AnnoKind;
+use crate::writer::dialogs::{Dialogs, DialogEvent, DialogResult};
+
 const GAP: f32 = 16.;
 const THUMB_W: f32 = 120.;
 const RAIL_W: f32 = 168.;
@@ -25,6 +30,25 @@ struct Sel {
     a: (usize, usize),
     c: (usize, usize),
     word: bool,
+}
+
+fn ordered_selection(order:&[usize],s:Sel)->Option<(Sel,usize,usize)> {
+    let a=order.iter().position(|&p|p==s.a.0)?;let c=order.iter().position(|&p|p==s.c.0)?;
+    Some(if (a,s.a.1)<=(c,s.c.1) {(s,a,c)} else {(Sel {a:s.c,c:s.a,word:s.word},c,a)})
+}
+
+fn selection_after(order:&[usize],anchor:(usize,usize),at:(usize,usize))->bool {
+    let rank=|p|order.iter().position(|&v|v==p).unwrap_or(usize::MAX);
+    (rank(at.0),at.1)>=(rank(anchor.0),anchor.1)
+}
+
+fn page_at(pages:impl IntoIterator<Item=(usize,f32,f32)>,at:(f32,f32),scroll:f32,zoom:f32,width:f32)->Option<(usize,f32,f32)> {
+    let y=at.1-scroll;let (mut top,mut best)=(GAP,None);
+    for (i,w,h) in pages {
+        if y<top-GAP/2. {break;}
+        best=Some((i,(at.0-(width-w*zoom)/2.)/zoom,(y-top)/zoom));
+        top+=h*zoom+GAP;
+    }best
 }
 
 pub struct PdfView {
@@ -41,6 +65,8 @@ pub struct PdfView {
     pane_w: f32,
     cache: HashMap<(usize, u32), Arc<RenderImage>>,
     pending: HashSet<(usize, u32)>,
+    generation: u64,
+    pane_h: Rc<std::cell::Cell<f32>>,
     pub ribbon: crate::ribbon::RibbonState,
     note: Option<SharedString>,
     /// 查找 bar: the field, the query the hits belong to, the hits, and the current one.
@@ -63,7 +89,18 @@ pub struct PdfView {
     /// Highlight annotations per page (loaded + pending), in view space.
     annots: HashMap<usize, Vec<Anno>>,
     /// Highlights added this session, in view space, waiting for save.
-    new_annots: HashMap<usize, Vec<(f32, f32, f32, f32)>>,
+    new_annots: HashMap<usize, Vec<Anno>>,
+    removed_annots: HashMap<usize, Vec<usize>>,
+    undo: Vec<EditState>,
+    redo: Vec<EditState>,
+    saved_pdf: Option<Pdf>,
+    tool: Tool,
+    stroke: Option<(usize, Vec<(f32,f32)>)>,
+    annotations_open: bool,
+    outline_open: bool,
+    bookmarks: Vec<pureoffice_pdf::Bookmark>,
+    dialogs: Entity<Dialogs>,
+    note_target: Option<(usize, Option<usize>, (f32,f32))>,
     /// View rotation per page, degrees (0/90/180/270), unwritten so far.
     rot: HashMap<usize, i32>,
     /// Pages removed from the view, waiting for save.
@@ -149,20 +186,7 @@ impl PdfView {
     /// The page under a window point and the point in that page's points.
     fn locate(&self, p: Point<Pixels>) -> Option<(usize, f32, f32)> {
         let o = self.origin.get();
-        let y = f32::from(p.y - o.y) - f32::from(self.scroll.offset().y);
-        let (mut top, mut best) = (GAP, None);
-        for (i, w, h) in self.vis() {
-            let ph = h * self.zoom;
-            // Past this page's bottom? Stop: `best` already holds the page the
-            // point is on (or the nearest one above it).
-            if y < top - GAP / 2. {
-                break;
-            }
-            let left = (self.pane_w - w * self.zoom) / 2.;
-            best = Some((i, (f32::from(p.x - o.x) - left) / self.zoom, (y - top) / self.zoom));
-            top += ph + GAP;
-        }
-        best
+        page_at(self.vis(),(f32::from(p.x-o.x),f32::from(p.y-o.y)),f32::from(self.scroll.offset().y),self.zoom,self.pane_w)
     }
 
     /// The page's characters, rotated into the view frame when rotated.
@@ -177,9 +201,9 @@ impl PdfView {
                     let (w, h) = pdf.pages.get(page).copied().unwrap_or_default();
                     for c in &mut cs {
                         let (x, y, cw, ch) = Self::rot_rect((c.x, c.y, c.w, c.h), rot, w, h);
-                        *c = Char { text: std::mem::take(&mut c.text), x, y, w: cw, h: ch };
+                        c.x=x;c.y=y;c.w=cw;c.h=ch;
+                        for p in &mut c.quad {let (x,y,_,_)=Self::rot_rect((p.0,p.1,0.,0.),rot,w,h);*p=(x,y);}
                     }
-                    cs.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal).then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)));
                 }
                 Rc::new(cs)
             })
@@ -189,8 +213,8 @@ impl PdfView {
     /// The selection's char range on one page: the overlap between the
     /// anchor→cursor span and that page, or None.
     fn sel_range(&self, page: usize) -> Option<(usize, usize)> {
-        let s = self.sel?;
-        let (a, c) = if (s.a.0, s.a.1) <= (s.c.0, s.c.1) { (s.a, s.c) } else { (s.c, s.a) };
+        let (s,lo,hi)=ordered_selection(&self.order,self.sel?)?;
+        let (a,c)=(s.a,s.c);let at=self.order.iter().position(|&p|p==page)?;
         let chars = self.chars.get(&page)?;
         if chars.is_empty() {
             return None;
@@ -204,7 +228,7 @@ impl PdfView {
             (a.1, chars.len() - 1)
         } else if page == c.0 {
             (0, c.1)
-        } else if page > a.0 && page < c.0 {
+        } else if at > lo && at < hi {
             (0, chars.len() - 1)
         } else {
             return None;
@@ -234,20 +258,21 @@ impl PdfView {
     /// whole text is selected even though its chars aren't loaded yet).
     fn sel_spans(&self, p: usize) -> bool {
         let Some(s) = self.sel else { return false };
-        let (lo, hi) = if s.a.0 <= s.c.0 { (s.a.0, s.c.0) } else { (s.c.0, s.a.0) };
-        p > lo && p < hi
+        let Some((_,lo,hi))=ordered_selection(&self.order,s) else {return false};
+        self.order.iter().position(|&page|page==p).is_some_and(|at|at>lo&&at<hi)
     }
 
     /// ⌘A: first char of the first page through the last of the last.
     fn select_all(&mut self, cx: &mut Context<Self>) {
         let vis = self.vis();
-        let Some(&(first, _, _)) = vis.first() else { return };
-        let last = vis.last().unwrap().0;
         // Cross-page selections paint every page between anchor and cursor,
         // so their chars must all load.
-        for (p, _, _) in vis.iter().filter(|(p, _, _)| *p >= first && *p <= last) {
+        for (p, _, _) in &vis {
             self.page_chars(*p);
         }
+        let mut nonempty=vis.iter().filter(|(p,_,_)|self.chars.get(p).is_some_and(|c|!c.is_empty()));
+        let Some(&(first,_,_))=nonempty.next() else {return};
+        let last=nonempty.next_back().map_or(first,|p|p.0);
         let (Some(a), Some(b)) = (self.chars.get(&first).and_then(|c| (!c.is_empty()).then_some(0)), self.chars.get(&last).and_then(|c| c.len().checked_sub(1))) else { return };
         self.sel = Some(Sel { a: (first, a), c: (last, b), word: false });
         cx.notify();
@@ -255,7 +280,11 @@ impl PdfView {
 
     /// The selection as pending highlight rects (line boxes in view space).
     fn add_highlight(&mut self, cx: &mut Context<Self>) {
-        let mut added = false;
+        self.add_markup(false,cx);
+    }
+
+    fn add_markup(&mut self, underline:bool, cx: &mut Context<Self>) {
+        let mut additions = vec![];
         for (p, _, _) in self.vis() {
             if !self.sel_spans(p) && self.sel_range(p).is_none() {
                 continue;
@@ -263,34 +292,36 @@ impl PdfView {
             let chars = self.page_chars(p);
             let Some((a, b)) = self.sel_range(p) else { continue };
             let Some(run) = chars.get(a..=b) else { continue };
-            self.new_annots.entry(p).or_default().extend(pureoffice_pdf::line_rects(run));
-            self.annots.entry(p).or_default().push(Anno { rects: pureoffice_pdf::line_rects(run) });
-            added = true;
+            let rects=pureoffice_pdf::line_rects(run);
+            let quads=pureoffice_pdf::line_quads(run);
+            if !rects.is_empty() { additions.push((p,Anno {rects,quads,kind:if underline {AnnoKind::Underline} else {AnnoKind::Highlight},color:annotations::ink(if underline {"blue"} else {"yellow"}),..Default::default()})); }
         }
-        if added {
-            self.changed = true;
-            cx.emit(DocViewEvent::Changed);
-        }
+        if !additions.is_empty() {
+            self.checkpoint();
+            for (p,a) in additions { self.push_annotation(p,a); }
+            self.sel=None; self.annotation_changed(cx);
+        } else { self.note=Some(crate::settings::tr("请先选择 PDF 文字","Select PDF text first").into()); }
         cx.notify();
     }
 
     /// Rotate page `i` 90° clockwise in the view; written back on save.
     fn rotate_page(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.finish_stroke(cx);
+        self.checkpoint();
         let old = self.rot_of(i);
         let (w, h) = self.vis().iter().find(|(p, _, _)| *p == i).map(|&(_, w, h)| (w, h)).unwrap_or_default();
         *self.rot.entry(i).or_default() = (old + 90) % 360;
         self.cache.retain(|k, _| k.0 != i);
         self.chars.remove(&i);
         // Annotations rotate with the page content.
-        let map = |r: (f32, f32, f32, f32)| Self::rot_rect(r, 90, w, h);
         if let Some(as_) = self.annots.get_mut(&i) {
             for a in as_ {
-                a.rects = a.rects.iter().map(|&r| map(r)).collect();
+                annotations::rotate(a,90,w,h);
             }
         }
         if let Some(rs) = self.new_annots.get_mut(&i) {
             for r in rs.iter_mut() {
-                *r = map(*r);
+                annotations::rotate(r,90,w,h);
             }
         }
         self.sel = None;
@@ -304,6 +335,7 @@ impl PdfView {
     /// 「合并 PDF…」). `Pdf::merge` copies the other file's objects under
     /// fresh ids; when it returns None the merge is rejected with a toast.
     fn merge_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_stroke(cx);
         let picked = crate::devtools::take_pick();
         let rx = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(crate::settings::text("合并 PDF").into()), extensions: Some(vec!["pdf".into()]) }));
         cx.spawn_in(window, async move |this, cx| {
@@ -312,12 +344,15 @@ impl PdfView {
                 None => picked.and_then(|v| v.into_iter().next()),
             };
             let Some(path) = path else { return };
-            let Ok(bytes) = std::fs::read(&path) else { return };
+            let bytes = std::fs::read(&path);
             this.update_in(cx, |v, _window, cx| {
-                let merged = v.pdf.as_ref().and_then(|pdf| pdf.merge(&bytes)).and_then(|out| Pdf::open(out).ok());
+                let merged = bytes.ok().and_then(|bytes|v.snapshot().and_then(|b|Pdf::open(b).ok()).and_then(|pdf| pdf.merge(&bytes))).and_then(|out| Pdf::open(out).ok());
                 match merged {
                     Some(pdf) => {
+                        v.checkpoint();
                         v.pdf = Some(pdf);
+                        v.bookmarks=v.pdf.as_ref().map(Pdf::bookmarks).unwrap_or_default();
+                        v.generation=v.generation.wrapping_add(1); v.pending.clear();
                         v.cache.clear();
                         v.chars.clear();
                         v.hits.clear();
@@ -326,11 +361,11 @@ impl PdfView {
                         v.drag_at = None;
                         v.autoscrolled = None;
                         v.find = None;
+                        v.query.clear(); v.hit=0;
                         v.order = (0..v.pdf.as_ref().map(|p| p.len()).unwrap_or(0)).collect();
                         v.thumb_drag = None;
                         v.thumb_target = None;
-                        // Pending edits stay: they key by page index, which
-                        // the append leaves untouched.
+                        v.rot.clear(); v.new_annots.clear(); v.removed_annots.clear(); v.gone.clear();
                         v.annots = v
                             .pdf
                             .as_ref()
@@ -344,10 +379,12 @@ impl PdfView {
                             })
                             .unwrap_or_default();
                         v.changed = true;
+                        v.note=Some(crate::settings::tr("已合并 PDF，待保存修改已保留","PDF merged; pending edits retained").into());
                         cx.emit(DocViewEvent::Changed);
                         cx.emit(DocViewEvent::Toast(crate::settings::tr("已合并 PDF", "PDF merged").into()));
                     }
                     None => {
+                        v.note=Some(crate::settings::tr("无法完整合并 PDF；原文件和修改均保留","Cannot merge the complete edited PDF; original and pending edits retained").into());
                         cx.emit(DocViewEvent::Toast(crate::settings::tr("这个 PDF 暂时无法合并，已跳过", "This PDF can't be merged, skipped").into()));
                     }
                 }
@@ -359,6 +396,9 @@ impl PdfView {
     }
 
     fn delete_page(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.vis().len()<=1 { self.note=Some(crate::settings::tr("PDF 至少需要保留一页","Keep at least one page in the PDF").into()); cx.notify(); return; }
+        self.finish_stroke(cx);
+        self.checkpoint();
         self.gone.insert(i);
         self.sel = None;
         self.changed = true;
@@ -369,13 +409,12 @@ impl PdfView {
     /// The file-indexed pages the selection spans (display order), or the
     /// page the context menu opened on when it sits outside the selection.
     fn keep_pages(&self, clicked: usize) -> Vec<usize> {
+        let pages:Vec<_>=self.vis().into_iter().map(|p|p.0).collect();
         if let Some(s) = &self.sel
-            && s.a.0.min(s.c.0) <= clicked
-            && clicked <= s.a.0.max(s.c.0)
+            && let (Some(a),Some(c),Some(at))=(pages.iter().position(|p|*p==s.a.0),pages.iter().position(|p|*p==s.c.0),pages.iter().position(|p|*p==clicked))
+            && (a.min(c)..=a.max(c)).contains(&at)
         {
-            let lo = s.a.0.min(s.c.0);
-            let hi = s.a.0.max(s.c.0);
-            return (lo..=hi).filter(|i| !self.gone.contains(i)).collect();
+            return pages[a.min(c)..=a.max(c)].to_vec();
         }
         vec![clicked]
     }
@@ -384,16 +423,15 @@ impl PdfView {
     /// every other page in `gone`, saved under a picked name. The document
     /// itself doesn't change.
     fn extract_pdf(&mut self, clicked: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pdf) = self.pdf.clone() else { return };
+        let Some(pdf) = self.snapshot().and_then(|b|Pdf::open(b).ok()) else { self.note=Some(crate::settings::tr("无法提取完整修改；修改已保留","Cannot extract complete edits; pending edits retained").into()); cx.notify(); return };
         let keep: HashSet<usize> = self.keep_pages(clicked).into_iter().collect();
-        let gone: HashSet<usize> = (0..pdf.len()).filter(|i| !keep.contains(i)).collect();
-        let rx = crate::transfer::save_path(&format!("{}-提取", self.title.trim_end_matches(".pdf")), cx);
-        cx.spawn_in(window, async move |_, _| {
-            if let Some(to) = rx.await
-                && let Some(out) = pdf.update(&[], &gone)
-            {
-                let _ = std::fs::write(&to, out);
-            }
+        let gone: HashSet<usize> = self.vis().iter().enumerate().filter(|(_,p)|!keep.contains(&p.0)).map(|(i,_)|i).collect();
+        let out=pdf.update(&[], &gone);
+        let rx = crate::transfer::save_path(&format!("{}-提取.pdf", self.title.trim_end_matches(".pdf")), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(to)=rx.await else { return };
+            let result=out.ok_or_else(||"Cannot serialize extracted pages".to_string()).and_then(|out|pureoffice_core::store::write_atomic(&to,&out).map_err(|e|e.to_string()));
+            let _=this.update(cx,|v,cx| { v.note=Some(match result { Ok(())=>crate::settings::tr("页面已提取；当前文档未修改","Pages extracted; current document unchanged").into(),Err(e)=>crate::localized_format!("提取失败：{}","Extraction failed: {}",e).into() }); cx.notify(); });
         })
         .detach();
     }
@@ -401,22 +439,25 @@ impl PdfView {
     /// 「拆分 PDF」: one file per visible page, into the picked directory,
     /// named `{stem}-{view page}.pdf` in display order.
     fn split_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(pdf), pages) = (self.pdf.clone(), self.vis()) else { return };
+        let Some(pdf)=self.snapshot().and_then(|b|Pdf::open(b).ok()) else { self.note=Some(crate::settings::tr("无法拆分完整修改；修改已保留","Cannot split complete edits; pending edits retained").into()); cx.notify(); return };
         let stem = self.title.trim_end_matches(".pdf").to_string();
         let rx = crate::devtools::take_pick().and_then(|p| p.into_iter().next());
         let prompt = rx.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(crate::settings::text("拆分 PDF").into()), extensions: None }));
-        cx.spawn_in(window, async move |_, _| {
+        cx.spawn_in(window, async move |this, cx| {
             let dir = match prompt {
                 Some(p) => p.await.ok().and_then(Result::ok).flatten().and_then(|v| v.into_iter().next()),
                 None => rx,
             };
             let Some(dir) = dir else { return };
-            for (vix, (i, _, _)) in pages.iter().enumerate() {
-                let gone: HashSet<usize> = (0..pdf.len()).filter(|p| p != i).collect();
-                if let Some(out) = pdf.update(&[], &gone) {
-                    let _ = std::fs::write(dir.join(format!("{stem}-{}.pdf", vix + 1)), out);
-                }
-            }
+            let result=(|| -> Result<(),String> {
+                let paths:Vec<_>=(0..pdf.len()).map(|i|dir.join(format!("{stem}-{}.pdf",i+1))).collect();
+                if paths.iter().any(|p|p.exists()) { return Err("Destination contains existing split files; choose a different directory".into()); }
+                let bytes:Option<Vec<_>>=(0..pdf.len()).map(|i|pdf.update(&[],&(0..pdf.len()).filter(|p|*p!=i).collect())).collect();
+                let bytes=bytes.ok_or("Cannot serialize all split pages")?;
+                for (path,bytes) in paths.iter().zip(bytes) { pureoffice_core::store::write_atomic(path,&bytes).map_err(|e|format!("{}: {e}",path.display()))?; }
+                Ok(())
+            })();
+            let _=this.update(cx,|v,cx| { v.note=Some(match result { Ok(())=>crate::settings::tr("页面已拆分；当前文档未修改","Pages split; current document unchanged").into(),Err(e)=>crate::localized_format!("拆分未全部完成：{}","Split did not complete: {}",e).into() }); cx.notify(); });
         })
         .detach();
     }
@@ -432,15 +473,17 @@ impl PdfView {
         // `order` holds file indices (gone pages included): locate positions
         // by value, not by the visible slot.
         let Some(pos) = self.order.iter().position(|&p| p == vis[from]) else { return };
+        let previous=EditState::capture(self);
         let removed = self.order.remove(pos);
         let insert = if to == vis.len() { self.order.len() } else { self.order.iter().position(|&p| p == vis[to]).unwrap_or(self.order.len()) };
         self.order.insert(insert, removed);
         let ok = self.pdf.as_ref().is_some_and(|p| p.reorder(&self.order).is_some());
         if ok {
+            self.push_history(previous);
             self.changed = true;
             cx.emit(DocViewEvent::Changed);
         } else {
-            self.order = self.pdf.as_ref().map(|p| (0..p.len()).collect()).unwrap_or_default();
+            self.order = previous.order;
             cx.emit(DocViewEvent::Toast(crate::settings::tr("这个 PDF 的结构不支持重排", "This PDF's structure doesn't allow reordering").into()));
         }
         cx.notify();
@@ -457,19 +500,53 @@ impl PdfView {
                 // counter-rotation over the rotated size.
                 let (w, h) = if self.rot_of(*i) % 180 != 0 { (h, w) } else { (w, h) };
                 let inv = (360 - self.rot_of(*i)) % 360;
-                let annots = rects.iter().map(|&r| Self::rot_rect(r, inv, w, h)).collect();
-                edits.push((*i, PageEdit { annots, rotate: None }));
+                let annotations = rects.iter().cloned().map(|mut a| { annotations::rotate(&mut a,inv,w,h); a }).collect();
+                edits.push((*i, PageEdit { annotations, ..Default::default() }));
+            }
+            for (&i,removed) in &self.removed_annots {
+                if let Some(e)=edits.iter_mut().find(|e|e.0==i) {e.1.removed_annots=removed.clone();}
+                else {edits.push((i,PageEdit {removed_annots:removed.clone(),..Default::default()}));}
             }
             for (&i, &d) in &self.rot {
                 let rotate = (pdf.rotate(i) + d) % 360;
                 if let Some(e) = edits.iter_mut().find(|e| e.0 == i) {
                     e.1.rotate = Some(rotate);
                 } else {
-                    edits.push((i, PageEdit { annots: vec![], rotate: Some(rotate) }));
+                    edits.push((i, PageEdit { rotate: Some(rotate), ..Default::default() }));
                 }
             }
         }
         (edits, self.gone.clone())
+    }
+
+    fn snapshot(&self) -> Option<Vec<u8>> {
+        let (edits, gone) = self.edits();
+        self.pdf.as_ref()?.edited_bytes(&edits, &gone, &self.order)
+    }
+
+    fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.finish_stroke(cx);
+        let result = (|| -> Result<Pdf, String> {
+            let bytes = self.snapshot().ok_or_else(|| crate::settings::tr("无法完整保存 PDF 修改；原文件和修改均保留", "Cannot serialize all PDF edits; original and pending edits retained").to_string())?;
+            let fresh = Pdf::open(bytes.clone()).map_err(|e| e.to_string())?;
+            pureoffice_core::store::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
+            Ok(fresh)
+        })();
+        match result {
+            Ok(fresh) => {
+                self.bookmarks=fresh.bookmarks();
+                self.order = (0..fresh.len()).collect();
+                self.annots = (0..fresh.len()).filter_map(|i| { let a = fresh.annots(i); (!a.is_empty()).then_some((i, a)) }).collect();
+                self.title=path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||self.title.clone());
+                self.generation=self.generation.wrapping_add(1); self.pending.clear(); self.hits.clear(); self.query.clear(); self.hit=0;
+                self.saved_pdf=Some(fresh.clone()); self.pdf = Some(fresh); self.path = Some(path); self.cache.clear(); self.chars.clear();
+                self.new_annots.clear(); self.removed_annots.clear(); self.rot.clear(); self.gone.clear(); self.sel = None;
+                self.changed = false; self.note = None;
+                cx.emit(DocViewEvent::Saved);
+            }
+            Err(e) => { self.note = Some(crate::localized_format!("无法保存：{}；原文件和修改均保留", "Cannot save: {}; original and pending edits retained",e).into()); }
+        }
+        cx.notify();
     }
 
     /// Search when the query changed, then move to the next / previous hit.
@@ -501,19 +578,9 @@ impl PdfView {
         y
     }
 
-    /// The visible page at the top of the viewport (0-based among visible).
+    /// The page occupying the most of the viewport (0-based among visible).
     pub fn current(&self) -> usize {
-        let y = -f32::from(self.scroll.offset().y);
-        let mut acc = GAP;
-        let mut cur = 0;
-        for (vix, (_, _, h)) in self.vis().iter().enumerate() {
-            acc += h * self.zoom + GAP;
-            if acc > y + 40. {
-                return vix;
-            }
-            cur = vix;
-        }
-        cur
+        most_visible_page(self.vis().iter().map(|(_,_,h)|h*self.zoom),-f32::from(self.scroll.offset().y),self.pane_h.get())
     }
 
     /// Harness-only scroll nudge (devtools `pdf-scroll`), clamped to the
@@ -521,7 +588,7 @@ impl PdfView {
     #[cfg(feature = "devtools")]
     pub fn harness_scroll(&mut self, dy: f32, cx: &mut Context<Self>) {
         let off = f32::from(self.scroll.offset().y);
-        let max = self.vis().iter().map(|(_, _, h)| h * self.zoom + GAP).sum::<f32>() + GAP - 600.;
+        let max = self.vis().iter().map(|(_, _, h)| h * self.zoom + GAP).sum::<f32>() + GAP - self.pane_h.get();
         self.scroll.set_offset(point(px(0.), px((off + dy).clamp(-max.max(0.), 0.))));
         cx.notify();
     }
@@ -542,7 +609,7 @@ impl PdfView {
         let chars = self.page_chars(pg);
         let Some(i) = pureoffice_pdf::nearest(&chars, x, y) else { return false };
         // Word selections extend to word edges.
-        let i = if s.word { pureoffice_pdf::word_at(&chars, i).map(|(a, b)| if pg > s.a.0 || (pg == s.a.0 && i >= s.a.1) { b } else { a }).unwrap_or(i) } else { i };
+        let i = if s.word { pureoffice_pdf::word_at(&chars, i).map(|(a, b)| if selection_after(&self.order,s.a,(pg,i)) { b } else { a }).unwrap_or(i) } else { i };
         self.sel = Some(Sel { c: (pg, i), ..s });
         true
     }
@@ -558,9 +625,7 @@ impl PdfView {
         };
         let o = self.origin.get();
         let py = f32::from(at.y - o.y);
-        // The strip's own height (the window's minus the chrome above the
-        // scroll body): the bottom band has to live inside it to be held.
-        let h = f32::from(window.viewport_size().height) - f32::from(o.y);
+        let h = self.pane_h.get();
         let dir = if py < 60. { -1. } else if py > h - 60. { 1. } else { 0. };
         if dir == 0. {
             self.autoscrolled = None;
@@ -604,10 +669,12 @@ impl PdfView {
         if !self.pending.insert((ix, key)) {
             return;
         }
-        let task = cx.background_executor().spawn(async move { pdf.render(ix, scale) });
+        let generation=self.generation;
+        let task = cx.background_executor().spawn(async move { if key==THUMB_KEY {pdf.render(ix,scale)} else {pdf.render_editor(ix, scale)} });
         cx.spawn_in(window, async move |this, cx| {
             let bm = task.await;
             this.update(cx, |v, cx| {
+                if generation!=v.generation { return; }
                 v.pending.remove(&(ix, key));
                 if let Some(bm) = bm
                     && let Some(mut buf) = image::RgbaImage::from_raw(bm.width, bm.height, bm.rgba)
@@ -646,8 +713,9 @@ impl EventEmitter<DocViewEvent> for PdfView {}
 
 impl DocView for PdfView {
     const FAMILY: Family = Family::Pdf;
+    fn modal_open(&self, cx: &App) -> bool { self.dialogs.read(cx).active.is_some() }
 
-    fn open(open: &DocOpen, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (pdf, path, title, note) = match open {
             DocOpen::File(p) => {
                 let title = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -660,6 +728,10 @@ impl DocView for PdfView {
             DocOpen::Preview { title, bytes } => match Pdf::open(bytes.clone()) {
                 Ok(pdf) => (Some(pdf), None, title.clone(), None),
                 Err(e) => (None, None, title.clone(), Some(crate::localized_format!("无法预览：{}", "Cannot preview: {}", e).into())),
+            },
+            DocOpen::Backup(meta, bytes) => match Pdf::open(bytes.clone()) {
+                Ok(pdf) => (Some(pdf), None, meta.title.clone(), None),
+                Err(e) => (None, None, meta.title.clone(), Some(e.to_string().into())),
             },
             _ => (None, None, "PDF".into(), None),
         };
@@ -678,7 +750,19 @@ impl DocView for PdfView {
             })
             .unwrap_or_default();
         let order = pdf.as_ref().map(|p| (0..p.len()).collect()).unwrap_or_default();
-        PdfView { pdf, path, title, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, chars: HashMap::new(), sel: None, dragging: false, drag_at: None, autoscrolled: None, menu: None, annots, new_annots: HashMap::new(), rot: HashMap::new(), gone: HashSet::new(), order, rail_scroll: ScrollHandle::new(), rail_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), thumb_drag: None, thumb_target: None, changed: false, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![] }
+        let changed=matches!(open,DocOpen::Backup(..));
+        let saved_pdf=(!changed).then(||pdf.clone()).flatten();
+        let bookmarks=pdf.as_ref().map(Pdf::bookmarks).unwrap_or_default();
+        let dialogs=cx.new(|cx|Dialogs::new(window,cx));
+        let sub=cx.subscribe_in(&dialogs,window,|v,_,ev:&DialogEvent,window,cx| {
+            match ev {
+                DialogEvent::Result(DialogResult::EditComment {text,..})=>v.apply_note(text,cx),
+                DialogEvent::Cancelled=>v.note_target=None,
+                _=>{}
+            }
+            window.focus(&v.focus);cx.notify();
+        });
+        PdfView { pdf, path, title, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), generation:0, pane_h:Rc::new(std::cell::Cell::new(600.)), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, chars: HashMap::new(), sel: None, dragging: false, drag_at: None, autoscrolled: None, menu: None, annots, new_annots: HashMap::new(), removed_annots:HashMap::new(),undo:vec![],redo:vec![],saved_pdf,tool:Tool::Select,stroke:None,annotations_open:false,outline_open:false,bookmarks,dialogs,note_target:None, rot: HashMap::new(), gone: HashSet::new(), order, rail_scroll: ScrollHandle::new(), rail_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), thumb_drag: None, thumb_target: None, changed, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![sub] }
     }
 
     fn title(&self, _cx: &App) -> SharedString {
@@ -690,88 +774,29 @@ impl DocView for PdfView {
     }
 
     fn dirty(&self, _cx: &App) -> bool {
-        self.changed
+        self.changed || (self.pdf.is_some() && self.path.is_none() && !self.preview)
     }
 
     /// Annotations, rotations and deletions append one incremental update to
     /// the file (or to the 另存为 target). Read-only files keep the copy.
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
         if as_copy || self.path.is_none() {
-            let src = self.path.clone();
-            let edits = self.pdf.as_ref().map(|_| self.edits());
-            let pdf = self.pdf.clone();
             let rx = crate::transfer::save_path(&self.title, cx);
-            cx.spawn_in(window, async move |_, _| {
-                if let Some(to) = rx.await {
-                    match (&pdf, edits) {
-                        (Some(pdf), Some((e, g))) => {
-                            let out = pdf.update(&e, &g).unwrap_or_else(|| pdf.bytes().to_vec());
-                            let _ = std::fs::write(&to, out);
-                        }
-                        // Unopenable source still copies byte-for-byte.
-                        _ => {
-                            if let Some(src) = src {
-                                let _ = std::fs::copy(&src, &to);
-                            }
-                        }
-                    }
-                }
+            cx.spawn_in(window, async move |this, cx| {
+                let path=rx.await;
+                let _ = this.update_in(cx, |v,window,cx| {
+                    if let Some(to)=path {v.save_to(to,cx);}
+                    crate::office::restore_editor_focus(window,cx.entity_id(),cx);
+                });
             })
             .detach();
             return;
         }
-        let (Some(path), Some(pdf)) = (self.path.clone(), self.pdf.clone()) else { return };
+        let Some(path) = self.path.clone() else { return };
         if !self.changed {
             return;
         }
-        let (edits, gone) = self.edits();
-        let Some(out) = pdf.update(&edits, &gone) else {
-            self.note = Some(crate::settings::tr("这个 PDF 的结构不支持写回修改，请另存。", "This PDF's structure does not allow edits in place; use Save As.").into());
-            cx.notify();
-            return;
-        };
-        // Page order (if any) lands on top: `order` keys are pre-delete file
-        // indices, so remap them to the post-delete numbering first.
-        let rank = |i: usize| (0..i).filter(|p| !gone.contains(p)).count();
-        let new_order: Vec<usize> = self.order.iter().filter(|i| !gone.contains(i)).map(|&i| rank(i)).collect();
-        let mut out = out;
-        let mut reordered = true;
-        if new_order.iter().enumerate().any(|(i, &o)| i != o)
-            && let Ok(p) = Pdf::open(out.clone())
-        {
-            match p.reorder(&new_order) {
-                Some(bytes) => out = bytes,
-                None => reordered = false,
-            }
-        }
-        if std::fs::write(&path, &out).is_ok() && let Ok(fresh) = Pdf::open(out) {
-                self.order = (0..fresh.len()).collect();
-                self.pdf = Some(fresh);
-                self.cache.clear();
-                self.chars.clear();
-                self.new_annots.clear();
-                self.rot.clear();
-                self.gone.clear();
-                self.annots = self
-                    .pdf
-                    .as_ref()
-                    .map(|p| {
-                        (0..p.len())
-                            .filter_map(|i| {
-                                let a = p.annots(i);
-                                (!a.is_empty()).then_some((i, a))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.sel = None;
-                self.changed = false;
-                if !reordered {
-                    cx.emit(DocViewEvent::Toast(crate::settings::tr("页序已存为原顺序，这个 PDF 不支持重排", "This PDF didn't accept the new page order").into()));
-                }
-                cx.emit(DocViewEvent::Saved);
-        }
-        cx.notify();
+        self.save_to(path, cx);
     }
 
     fn command(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
@@ -796,21 +821,11 @@ impl DocView for PdfView {
     /// 打印预览: the raw bytes plus the session's edits as one incremental
     /// update (same bytes ⌘S would write).
     fn pdf_bytes(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Vec<u8>> {
-        let pdf = self.pdf.as_ref()?;
-        // `order` remapped to post-delete numbering, then applied on top.
-        let ordered = |bytes: Vec<u8>, g: &HashSet<usize>| -> Vec<u8> {
-            let rank = |i: usize| (0..i).filter(|p| !g.contains(p)).count();
-            let new_order: Vec<usize> = self.order.iter().filter(|i| !g.contains(i)).map(|&i| rank(i)).collect();
-            Pdf::open(bytes.clone()).ok().and_then(|p| p.reorder(&new_order)).unwrap_or(bytes)
-        };
-        if self.new_annots.is_empty() && self.rot.is_empty() && self.gone.is_empty() {
-            if self.order.iter().enumerate().all(|(i, &o)| i == o) {
-                return Some(pdf.bytes().to_vec());
-            }
-            return Some(ordered(pdf.bytes().to_vec(), &HashSet::new()));
-        }
-        let (e, g) = self.edits();
-        Some(pdf.update(&e, &g).map(|b| ordered(b, &g)).unwrap_or_else(|| pdf.bytes().to_vec()))
+        self.snapshot()
+    }
+
+    fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
+        self.snapshot()
     }
 
     fn backup_ext(&self) -> &'static str {
@@ -849,7 +864,7 @@ impl Render for PdfView {
         };
         self.autoscroll(window);
         let vp = window.viewport_size();
-        self.pane_w = f32::from(vp.width) - if self.thumbs { RAIL_W } else { 0. };
+        self.pane_w = (f32::from(vp.width) - if self.thumbs || self.outline_open { RAIL_W } else { 0. } - if self.annotations_open { annotations::PANEL_W } else {0.}).max(120.);
         if self.fit_width {
             let widest = self.vis().iter().map(|p| p.1).fold(1., f32::max);
             self.zoom = ((self.pane_w - 2. * GAP - 16.) / widest).clamp(0.1, 6.);
@@ -897,16 +912,7 @@ impl Render for PdfView {
                 vec![]
             };
             let anno_marks: Vec<AnyElement> = if near {
-                let z = self.zoom;
-                self.annots
-                    .get(&i)
-                    .map(|as_| {
-                        as_.iter()
-                            .flat_map(|a| a.rects.iter())
-                            .map(|&(x, y, w, hh)| div().absolute().left(px(x * z)).top(px(y * z)).w(px(w * z)).h(px(hh * z)).bg(hsla(0.13, 1., 0.55, 0.35)).into_any_element())
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                self.annotation_marks(i,self.zoom,cx)
             } else {
                 vec![]
             };
@@ -928,17 +934,19 @@ impl Render for PdfView {
         let body = div()
             .id("pdf-pages")
             .flex_1()
-            .h_full()
+            .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .bg(hex(0xE6E6E6))
             .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
             .cursor(CursorStyle::IBeam)
+            .when(self.tool!=Tool::Select,|d|d.cursor(CursorStyle::Crosshair))
             .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, window, cx| {
                 window.focus(&v.focus);
                 v.dragging = false;
                 v.menu = None;
                 v.sel = None;
+                if v.annotation_down(ev.position,window,cx) {return;}
                 if let Some((page, x, y)) = v.locate(ev.position) {
                     let chars = v.page_chars(page);
                     if let Some(i) = pureoffice_pdf::nearest(&chars, x, y) {
@@ -977,6 +985,7 @@ impl Render for PdfView {
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+                if v.annotation_move(ev.position,ev.pressed_button==Some(MouseButton::Left),cx) {return;}
                 if !v.dragging || ev.pressed_button != Some(MouseButton::Left) {
                     v.dragging = false;
                     v.drag_at = None;
@@ -989,21 +998,23 @@ impl Render for PdfView {
                     let chars = v.page_chars(p);
                     if let Some(i) = pureoffice_pdf::nearest(&chars, x, y) {
                         // Word selections extend to word edges.
-                        let i = if s.word { pureoffice_pdf::word_at(&chars, i).map(|(a, b)| if p > s.a.0 || (p == s.a.0 && i >= s.a.1) { b } else { a }).unwrap_or(i) } else { i };
+                        let i = if s.word { pureoffice_pdf::word_at(&chars, i).map(|(a, b)| if selection_after(&v.order,s.a,(p,i)) { b } else { a }).unwrap_or(i) } else { i };
                         v.sel = Some(Sel { c: (p, i), ..s });
                         cx.notify();
                     }
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| {
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, cx| {
+                v.finish_stroke(cx);
                 v.dragging = false;
                 v.drag_at = None;
                 v.autoscrolled = None;
             }))
-            .child(canvas({ let o = self.origin.clone(); move |b, _, _| o.set(b.origin) }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             .child(div().w_full().py(px(GAP)).flex().flex_col().items_center().gap(px(GAP)).children(pages));
+        let body=div().relative().flex_1().min_h_0().min_w_0().flex().flex_col().child(body)
+            .child(canvas({ let o=self.origin.clone();let h=self.pane_h.clone();move |b,_,_|{o.set(b.origin);h.set(f32::from(b.size.height));} },|_,_,_,_|{}).absolute().top_0().left_0().size_full());
         let current = self.current();
-        let rail = self.thumbs.then(|| {
+        let rail = (self.thumbs && !self.outline_open).then(|| {
             let mut thumbs: Vec<AnyElement> = vec![];
             // While dragging, a 2px accent bar marks the insertion slot.
             let target = self.thumb_target;
@@ -1043,7 +1054,7 @@ impl Render for PdfView {
             if let Some(m) = marker(vis.len(), THUMB_W + 12.) {
                 thumbs.push(m);
             }
-            div()
+            let rail=div()
                 .id("pdf-rail")
                 .w(px(RAIL_W))
                 .h_full()
@@ -1057,8 +1068,9 @@ impl Render for PdfView {
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(canvas({ let o = self.rail_origin.clone(); move |b, _, _| o.set(b.origin) }, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-                .children(thumbs)
+                .children(thumbs);
+            div().relative().w(px(RAIL_W)).h_full().flex_none().child(rail)
+                .child(canvas({let o=self.rail_origin.clone();move |b,_,_|o.set(b.origin)},|_,_,_,_|{}).absolute().top_0().left_0().size_full())
         });
         let status = (!self.query.is_empty()).then(|| if self.hits.is_empty() { crate::settings::tr("无匹配", "No matches").to_string() } else { format!("{} / {}", self.hit + 1, self.hits.len()) });
         let bar = self.find.clone().map(|f| {
@@ -1081,12 +1093,21 @@ impl Render for PdfView {
                 .child(div().flex_1())
                 .child(btn("pdf-find-close", "dismiss").on_click(cx.listener(|v, _, window, cx| { v.find = None; v.hits.clear(); v.query.clear(); window.focus(&v.focus); cx.notify() })))
         });
-        let content = div().flex_1().min_w_0().h_full().flex().flex_col().children(bar).child(body);
+        let notice=self.note.clone().map(|note|div().id("pdf-notice").flex_none().flex().items_center().gap(px(12.)).px(px(12.)).py(px(8.)).bg(fluent::surface()).text_color(fluent::text()).text_size(px(12.)).border_b_1().border_color(fluent::stroke()).child(div().flex_1().min_w_0().child(note)).child(div().id("pdf-notice-close").cursor_pointer().px(px(8.)).child(crate::settings::tr("关闭","Dismiss")).on_click(cx.listener(|v,_,_,cx| { v.note=None; cx.notify(); }))));
+        let content = div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col().children(notice).children(bar).child(body);
         div()
             .size_full()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .track_focus(&self.focus)
             .key_context("Pdf")
+            .on_action(cx.listener(|v,_:&crate::writer::Undo,window,cx|{if v.focus.is_focused(window) {v.history(false,cx);cx.stop_propagation();}}))
+            .on_action(cx.listener(|v,_:&crate::writer::Redo,window,cx|{if v.focus.is_focused(window) {v.history(true,cx);cx.stop_propagation();}}))
+            .on_action(cx.listener(|v,_:&crate::editor::keymap::Undo,window,cx|{if v.focus.is_focused(window) {v.history(false,cx);cx.stop_propagation();}}))
+            .on_action(cx.listener(|v,_:&crate::editor::keymap::Redo,window,cx|{if v.focus.is_focused(window) {v.history(true,cx);cx.stop_propagation();}}))
             // ⌘C is the writer's `Copy` action in the Office context.
             .on_action(cx.listener(|v, _: &crate::writer::Copy, window, cx| {
                 if v.focus.is_focused(window)
@@ -1133,6 +1154,7 @@ impl Render for PdfView {
                 cx.notify();
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|v, _ev: &MouseUpEvent, _, cx| {
+                v.finish_stroke(cx);
                 let Some(from) = v.thumb_drag.take() else { return };
                 let target = v.thumb_target.take();
                 v.thumb_drag = None;
@@ -1161,13 +1183,17 @@ impl Render for PdfView {
                         cx.emit(DocViewEvent::Cancel);
                     } else {
                         v.menu = None;
+                        v.stroke=None;v.tool=Tool::Select;v.note=None;
                         cx.notify();
                     }
                 }
                 _ => {}
             }))
             .children(rail)
+            .children(self.outline_panel(cx))
             .child(content)
+            .children(self.annotation_panel(cx))
+            .child(self.dialogs.clone())
             .children(self.menu.map(|(page, pos)| {
                 let row = |id: &'static str, glyph: &'static str, label: &'static str| {
                     crate::ui::menu_row(id, SharedString::from(id)).child(crate::ui::menu_glyph(glyph, 16., SharedString::from(id))).child(crate::ui::menu_label(label, SharedString::from(id), gpui::white()))
@@ -1189,6 +1215,9 @@ impl Render for PdfView {
                         .child(row("pdf-m-hi", "highlight", crate::settings::tr("高亮", "Highlight")).on_click(cx.listener(|v, _, _, cx| {
                             v.menu = None;
                             v.add_highlight(cx);
+                        })))
+                        .child(row("pdf-m-under", "text_underline", crate::settings::tr("下划线", "Underline")).on_click(cx.listener(|v, _, _, cx| {
+                            v.menu=None;v.add_markup(true,cx);
                         })));
                 }
                 deferred(
@@ -1232,6 +1261,15 @@ impl Render for PdfView {
     }
 }
 
+fn most_visible_page(heights: impl Iterator<Item=f32>,top:f32,height:f32) -> usize {
+    let (mut y,mut best,mut shown,mut last)=(GAP,0,0.,0);
+    for (i,h) in heights.enumerate() {
+        let overlap=((y+h).min(top+height.max(1.))-y.max(top)).max(0.);
+        if overlap>shown { shown=overlap; best=i; } last=i; y+=h+GAP;
+    }
+    if shown==0. && top>=y { last } else { best }
+}
+
 fn hex(v: u32) -> Hsla {
     rgb(v).into()
 }
@@ -1257,10 +1295,59 @@ fn ribbon() -> Ribbon<PdfView> {
             ]),
         ]),
         group("查找", "Find", "search", vec![Ctl::Big(C::new("pdf-find", "查找", "Find", "search", |v, w, cx| v.open_find(w, cx)).keys("⌘F"))]),
-        group("显示", "Show", "panel_left", vec![Ctl::Big(C::new("pdf-thumbs", "缩略图", "Thumbnails", "panel_left", |v, _, cx| { v.thumbs = !v.thumbs; cx.notify() }).on(|v| v.thumbs))]),
+        group("显示", "Show", "panel_left", vec![
+            Ctl::Big(C::new("pdf-thumbs", "缩略图", "Thumbnails", "panel_left", |v, _, cx| {v.thumbs = !v.thumbs;v.outline_open=false;cx.notify();}).on(|v|v.thumbs&&!v.outline_open)),
+            Ctl::Big(C::new("pdf-outline", "目录", "Outline", "book_open", |v, _, cx| {v.outline_open = !v.outline_open;cx.notify();}).on(|v|v.outline_open)),
+        ]),
         group("打印", "Print", "print", vec![
             Ctl::Big(C::new("pdf-print-preview", "打印预览", "Print preview", "print", |_, _, cx| cx.emit(DocViewEvent::PrintPreview)).keys("⌘P")),
         ]),
     ]);
-    Ribbon { family: Family::Pdf, tabs: vec![home], file: Rc::new(|_v: &mut PdfView, _, _, cx| cx.emit(DocViewEvent::Backstage)), state: |v| &mut v.ribbon }
+    let review=tab("pdf-review","批注","Annotate",vec![
+        group("文字批注","Text markup","highlight",vec![
+            Ctl::Big(C::new("pdf-highlight","高亮","Highlight","highlight",|v,_,cx|v.add_highlight(cx))),
+            Ctl::Big(C::new("pdf-underline","下划线","Underline","text_underline",|v,_,cx|v.add_markup(true,cx))),
+        ]),
+        group("添加","Add","comment",vec![
+            Ctl::Big(C::new("pdf-note","便签","Note","comment",|v,_,cx|v.set_tool(Tool::Note,cx)).on(|v|v.tool==Tool::Note)),
+            Ctl::Big(C::new("pdf-ink","手绘","Ink","pen",|v,_,cx|v.set_tool(Tool::Ink,cx)).on(|v|v.tool==Tool::Ink)),
+            Ctl::Big(C::new("pdf-select","选择","Select","select_all_on",|v,_,cx|v.set_tool(Tool::Select,cx)).on(|v|v.tool==Tool::Select)),
+        ]),
+        group("管理","Manage","panel_left",vec![Ctl::Big(C::new("pdf-annotations","批注窗格","Annotations","panel_left",|v,_,cx|{v.annotations_open = !v.annotations_open;cx.notify();}).on(|v|v.annotations_open))]),
+        group("历史","History","arrow_undo",vec![
+            Ctl::Big(C::new("pdf-undo","撤销","Undo","arrow_undo",|v,_,cx|v.history(false,cx)).enabled(|v|!v.undo.is_empty()).keys("⌘Z")),
+            Ctl::Big(C::new("pdf-redo","重做","Redo","arrow_redo",|v,_,cx|v.history(true,cx)).enabled(|v|!v.redo.is_empty()).keys("⇧⌘Z")),
+        ]),
+    ]);
+    Ribbon { family: Family::Pdf, tabs: vec![home,review], file: Rc::new(|_v: &mut PdfView, _, _, cx| cx.emit(DocViewEvent::Backstage)), state: |v| &mut v.ribbon }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::most_visible_page;
+    #[test]
+    fn pdf_hit_testing_uses_viewport_and_single_scroll_offset() {
+        use super::{page_at,GAP};
+        let pages=[(2,600.,800.),(0,600.,800.)];
+        assert_eq!(page_at(pages,(400.,300.),-450.,1.,1000.),Some((2,200.,750.-GAP)));
+        assert_eq!(page_at(pages,(400.,300.),-900.,1.,1000.),Some((0,200.,400.-2.*GAP)));
+        assert_eq!(page_at(pages,(400.,300.),-450.,2.,1400.),Some((2,150.,(750.-GAP)/2.)));
+    }
+    #[test]
+    fn pdf_selection_follows_reordered_pages() {
+        use super::{Sel,ordered_selection,selection_after};
+        let (s,a,c)=ordered_selection(&[2,0,1],Sel {a:(1,8),c:(2,3),word:false}).unwrap();
+        assert_eq!((s.a,s.c,a,c),((2,3),(1,8),0,2));
+        let (s,_,_)=ordered_selection(&[2,0,1],Sel {a:(0,8),c:(0,3),word:true}).unwrap();
+        assert_eq!((s.a,s.c),((0,3),(0,8)));
+        assert!(!selection_after(&[2,0,1],(1,8),(2,3)));
+        assert!(selection_after(&[2,0,1],(2,3),(1,8)));
+    }
+    #[test]
+    fn pdf_current_page_tracks_visible_area_not_previous_page_sliver() {
+        assert_eq!(most_visible_page([800.,600.].into_iter(),760.,500.),1);
+        assert_eq!(most_visible_page([800.,600.].into_iter(),0.,500.),0);
+        assert_eq!(most_visible_page([800.,600.].into_iter(),9000.,500.),1);
+        assert_eq!(most_visible_page([].into_iter(),0.,500.),0);
+    }
 }

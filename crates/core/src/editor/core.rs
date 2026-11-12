@@ -322,6 +322,7 @@ pub fn word_at(s: &str, offset: usize) -> Range<usize> {
 struct Snapshot {
     doc: Document,
     sel: Selection,
+    pending_marks: Option<Marks>,
     /// Rough heap size of `doc`, for the undo budget.
     bytes: usize,
 }
@@ -345,9 +346,9 @@ fn doc_bytes(doc: &Document) -> usize {
 }
 
 impl Snapshot {
-    fn new(doc: Document, sel: Selection) -> Self {
+    fn new(doc: Document, sel: Selection,pending_marks:Option<Marks>) -> Self {
         let bytes = doc_bytes(&doc);
-        Snapshot { doc, sel, bytes }
+        Snapshot { doc, sel, bytes,pending_marks }
     }
 }
 
@@ -506,6 +507,12 @@ impl Core {
         block_at_mut(&mut self.doc.blocks, &p)
     }
 
+    pub fn replace_markdown_source(&mut self,id:BlockId,source:&str)->bool {
+        let Some(b)=self.block_mut(id) else {return false;};
+        if crate::markdown::raw_source(b).is_none() {return false;}
+        b.kind=crate::markdown::source_block(source).kind;true
+    }
+
     pub fn parent_of(&self, id: BlockId) -> Option<&Block> {
         let p = self.path(id)?;
         let pp = parent_path(&p)?;
@@ -615,7 +622,7 @@ impl Core {
                 && (kind == EditKind::Equation || now.duration_since(t) < Duration::from_millis(700))
         );
         if !coalesce {
-            self.push_undo(Snapshot::new(self.doc.clone(), self.sel));
+            self.push_undo(Snapshot::new(self.doc.clone(), self.sel,self.pending_marks.clone()));
         }
         self.last_edit = Some((kind, now, block));
         self.redo.clear();
@@ -626,6 +633,7 @@ impl Core {
     pub fn restore(&mut self, doc: Document) {
         self.generation += 1;
         self.doc = doc;
+        self.pending_marks=None;
         self.block_sel = None;
         self.cell_sel = None;
         self.last_edit = None;
@@ -671,8 +679,9 @@ impl Core {
         self.generation += 1;
         let mut doc = s.doc.clone();
         keep_outside_history(&self.doc, &mut doc);
-        self.redo.push(std::sync::Arc::new(Snapshot::new(std::mem::replace(&mut self.doc, doc), self.sel)));
+        self.redo.push(std::sync::Arc::new(Snapshot::new(std::mem::replace(&mut self.doc, doc), self.sel,self.pending_marks.clone())));
         self.sel = s.sel;
+        self.pending_marks=s.pending_marks.clone();
         self.block_sel = None;
         self.cell_sel = None;
         self.last_edit = None;
@@ -686,9 +695,10 @@ impl Core {
         self.generation += 1;
         let mut doc = s.doc.clone();
         keep_outside_history(&self.doc, &mut doc);
-        let back = Snapshot::new(std::mem::replace(&mut self.doc, doc), self.sel);
+        let back = Snapshot::new(std::mem::replace(&mut self.doc, doc), self.sel,self.pending_marks.clone());
         self.push_undo(back);
         self.sel = s.sel;
+        self.pending_marks=s.pending_marks.clone();
         self.block_sel = None;
         self.cell_sel = None;
         self.last_edit = None;
@@ -1111,6 +1121,8 @@ impl Core {
     /// range). `from` and `to` are unordered — document order is decided from
     /// the unit list. Returns how many blocks had spans rewritten.
     pub fn review_range(&mut self, from: Pos, to: Pos, accept: bool) -> usize {
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
         let saved = self.sel;
         self.sel = Selection { anchor: from, head: to };
         let units = self.units();
@@ -1235,6 +1247,19 @@ impl Core {
             BlockKind::TextBox(t) => Some(t.clone()),
             _ => None,
         }
+    }
+
+    pub fn set_word_art(&mut self, id: BlockId, art: WordArt) -> bool {
+        if !matches!(self.block(id).map(|b| &b.kind), Some(BlockKind::TextBox(t)) if t.word_art.as_ref() != Some(&art)) { return false; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if let Some(b) = self.block_mut(id)
+            && let BlockKind::TextBox(t) = &mut b.kind
+        {
+            t.word_art = Some(art);
+            return true;
+        }
+        false
     }
 
     /// Edit a TextBox's body (dialog): replaces its `text` with plain text.
@@ -1554,7 +1579,9 @@ impl Core {
             self.sel = Selection::caret(Pos::new(p.block, 0));
             return;
         }
+        let mut typing=self.pending_marks.take().unwrap_or_else(||block.text.marks_at(p.offset));typing.inline=None;typing.link=None;typing.code=false;
         let tail = self.text_mut(p.block).unwrap().split_off(p.offset);
+        if tail.is_empty() {self.pending_marks=Some(typing);}
         let mut nb = Block::new(
             if tail.is_empty() { new_kind } else { block.kind.clone().reset_for_split() },
             tail,
@@ -2101,6 +2128,15 @@ impl Core {
         for id in ids {
             if let Some(b) = self.block_mut(*id) {
                 b.align = align;
+            }
+        }
+        let mut tables = vec![];
+        self.doc.for_each_block(|b| if matches!(b.kind, BlockKind::Table(_)) { tables.push(b.id) });
+        for id in tables {
+            if let Some(b) = self.block_mut(id)
+                && let BlockKind::Table(t) = &mut b.kind
+            {
+                t.sync_col_aligns();
             }
         }
     }
@@ -3606,6 +3642,12 @@ fn roman(mut n: u32) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn enter_inherits_inline_typing_marks_and_history_restores_empty_style() {
+        let marks=Marks {size:Some(40.),font:Some("Times New Roman".into()),color_hex:Some(0xFF0000),bold:true,italic:true,underline:true,strike:true,..Default::default()};let mut text=RichText::default();text.push("WRITER-RED-544",marks.clone());let b=Block::new(BlockKind::Text,text);let id=b.id;let mut c=Core::new(Document {blocks:vec![b],..Default::default()});c.sel=Selection::caret(Pos::new(id,c.len_of(id)));c.enter();assert_eq!(c.pending_marks,Some(marks.clone()));assert_eq!(c.doc.blocks.len(),2);c.insert_text("Serif Style X2");assert_eq!(c.doc.blocks[1].text.marks_at(1),marks);assert!(c.undo());assert!(c.doc.blocks[1].text.is_empty());assert_eq!(c.pending_marks,Some(marks.clone()));assert!(c.undo());assert_eq!(c.doc.blocks.len(),1);assert_eq!(c.pending_marks,None);assert!(c.redo());assert_eq!(c.pending_marks,Some(marks.clone()));assert!(c.redo());assert_eq!(c.doc.blocks[1].text.marks_at(1),marks);
+        c.sel=Selection::caret(Pos::new(id,0));c.enter();assert_eq!(c.doc.blocks.len(),3);assert_eq!(c.doc.blocks[1].text.text,"WRITER-RED-544");
+    }
+
     fn doc(xml: &str) -> Core {
         Core::new(crate::docxml::parse(xml).unwrap())
     }
@@ -3641,6 +3683,35 @@ mod tests {
         let t = c.text_of(p).unwrap();
         assert!(t.text.contains('丁'));
         assert!(!t.spans().any(|(_, m)| m.tracked.is_some()));
+    }
+
+    #[test]
+    fn review_range_is_undoable() {
+        let mut c = doc("<title>t</title><p>A<span track=\"del\">B</span>C</p>");
+        let p = id(&c, 1);
+        let before = xml(&c);
+        c.review_range(Pos::new(p, 1), Pos::new(p, 2), true);
+        assert_eq!(c.text_of(p).unwrap().text, "AC");
+        c.undo();
+        assert_eq!(xml(&c), before);
+        c.redo();
+        assert_eq!(c.text_of(p).unwrap().text, "AC");
+    }
+
+    #[test]
+    fn word_art_style_is_undoable() {
+        let mut c = doc("<title>t</title><text-box shape=\"rect\" width=\"200\" height=\"80\">框内</text-box><p>后文</p>");
+        let (box_id, text_id) = (c.doc.blocks[0].id, c.doc.blocks[1].id);
+        let before = xml(&c);
+        let art = WordArt { fill: ColorName("red".into()), outline: Some(ColorName("blue".into())), outline_width: 2., shadow: true, font_size: 48.,gradient:Some(ColorName("purple".into())),warp:WordArtWarp::Wave,glow:Some(ColorName("blue".into())),reflection:true,..Default::default() };
+        assert!(!c.set_word_art(text_id, art.clone()));
+        assert!(c.set_word_art(box_id, art.clone()));
+        assert!(!c.set_word_art(box_id, art.clone()));
+        assert_eq!(c.textbox(box_id).unwrap().word_art, Some(art.clone()));
+        assert!(c.undo());
+        assert_eq!(xml(&c), before);
+        assert!(c.redo());
+        assert_eq!(c.textbox(box_id).unwrap().word_art, Some(art));
     }
 
     #[test]
@@ -3783,7 +3854,7 @@ mod tests {
         assert_eq!(c.undo.len(), UNDO_STEPS);
         // Huge steps: memory wins, down to the minimum.
         for _ in 0..UNDO_MIN_STEPS + 5 {
-            c.push_undo(Snapshot { doc: Document::default(), sel: c.sel, bytes: UNDO_BYTES / 4 });
+            c.push_undo(Snapshot { doc: Document::default(), sel: c.sel, bytes: UNDO_BYTES / 4,pending_marks:None });
         }
         assert_eq!(c.undo.len(), UNDO_MIN_STEPS);
         assert!(c.undo());

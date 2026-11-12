@@ -13,6 +13,8 @@
 //! PrevTab, NextTab, CloseTab, ImportDocx, ExportPdf, …`.
 
 mod chrome;
+mod focus;
+pub(crate) use focus::{restore_editor_focus,restore_editor_focus_if_orphaned};
 mod handle;
 pub use handle::{Doc, DocHandle, open_doc};
 #[allow(dead_code)]
@@ -213,6 +215,9 @@ pub fn set_menus(cx: &mut App) {
 /// `key_context("Office")`; editor-context keys stay with the views.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("secondary-z", crate::editor::keymap::Undo, Some(SLIDES_HISTORY_KEY_CONTEXT)),
+        KeyBinding::new("secondary-shift-z", crate::editor::keymap::Redo, Some(SLIDES_HISTORY_KEY_CONTEXT)),
+        KeyBinding::new("secondary-y", crate::editor::keymap::Redo, Some(SLIDES_HISTORY_KEY_CONTEXT)),
         KeyBinding::new("cmd-n", NewDoc, Some("Office")),
         KeyBinding::new("cmd-o", OpenDoc, Some("Office")),
         KeyBinding::new("cmd-s", SaveDoc, Some("Office")),
@@ -278,14 +283,32 @@ impl DocOpen {
             DocOpen::File(p) => {
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
                 let head = std::fs::File::open(p).ok().map(|f| { let mut b = vec![]; let _ = std::io::Read::read_to_end(&mut std::io::Read::take(f, 1 << 20), &mut b); b }).unwrap_or_default();
-                let kind = match FileKind::from_ext(ext) { k @ (FileKind::Markdown | FileKind::Csv | FileKind::Tsv | FileKind::Pdf) => k, _ if head.starts_with(b"PK") => { let all = std::fs::read(p).unwrap_or_default(); pureoffice_opc::sniff(&all, ext) } _ => pureoffice_opc::sniff(&head, ext) };
+                let kind = if head.starts_with(b"PK") { let all=std::fs::read(p).unwrap_or_default(); pureoffice_opc::sniff(&all,ext) } else { pureoffice_opc::sniff(&head,ext) };
                 kind.family().unwrap_or(Family::Writer)
             }
             DocOpen::New(f) => *f,
             DocOpen::Preview { .. } => Family::Pdf,
-            DocOpen::Backup(m, _) => FileKind::from_ext(&m.kind).family().unwrap_or(Family::Writer),
+            DocOpen::Backup(m, _) => if m.kind=="md-recovery" { Family::Markdown } else { FileKind::from_ext(&m.kind).family().unwrap_or(Family::Writer) },
             _ => Family::Writer,
         }
+    }
+}
+
+fn valid_backup(kind: &str, title: &str, bytes: &[u8]) -> bool {
+    use pureoffice_opc::FileKind as K;
+    match kind {
+        "writer-recovery"=>pureoffice_core::recovery::read_writer(bytes).is_ok(),
+        "md-recovery"=>crate::mdview::read_recovery(bytes).is_ok(),
+        "md"=>std::str::from_utf8(bytes).is_ok(),
+        "xlsx"|"xlsm"|"xltx"=> {
+            let actual=pureoffice_opc::sniff(bytes,kind);
+            matches!(actual,K::Xlsx|K::Xlsm|K::Xltx)&&pureoffice_sheet::Workbook::open(bytes,actual,title).is_ok()
+        }
+        "pptx"|"pptm"|"potx"|"ppsx"=> {
+            matches!(pureoffice_opc::sniff(bytes,kind),K::Pptx|K::Pptm|K::Potx|K::Ppsx)&&pureoffice_slides::Presentation::open(bytes).is_ok()
+        }
+        "pdf"=>pureoffice_pdf::Pdf::open(bytes.to_vec()).is_ok(),
+        _=>std::str::from_utf8(bytes).ok().is_some_and(|s|crate::docxml::parse(s).is_ok()),
     }
 }
 
@@ -302,6 +325,7 @@ pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
     fn path(&self) -> Option<PathBuf>;
     /// Unsaved edits; drives the tab dot and the quit prompt.
     fn dirty(&self, cx: &App) -> bool;
+    fn modal_open(&self, _cx: &App) -> bool { false }
     /// 保存 ⌘S. `as_copy` forces a new file (另存为). The view owns the save
     /// prompt; emit [`DocViewEvent::Saved`] on success.
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>);
@@ -395,6 +419,8 @@ pub enum DocViewEvent {
 /// `writer::WriterView` maps these to its real actions once it exists.
 #[derive(Clone, Copy, Debug)]
 pub enum DocCommand {
+    Undo,
+    Redo,
     Find,
     Replace,
     DocInfo,
@@ -410,6 +436,23 @@ pub enum DocCommand {
     ExportPdf,
 }
 
+const SLIDES_HISTORY_KEY_CONTEXT:&str="Office && SlidesHistory";
+
+fn office_key_context(family:Option<pureoffice_opc::Family>)->&'static str {
+    if family==Some(pureoffice_opc::Family::Slides) {"Office SlidesHistory"} else {"Office"}
+}
+
+fn dispatch_history_shortcut(family:Option<pureoffice_opc::Family>,shell_input_focused:bool,redo:bool,dispatch:impl FnOnce(DocCommand))->bool {
+    if shell_input_focused {return false;}
+    let command=match (family,redo) {
+        (Some(pureoffice_opc::Family::Slides),false)=>DocCommand::Undo,
+        (Some(pureoffice_opc::Family::Slides),true)=>DocCommand::Redo,
+        _=>return false,
+    };
+    dispatch(command);
+    true
+}
+
 /// One row of `recent.json`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RecentDoc {
@@ -418,19 +461,7 @@ pub struct RecentDoc {
     pub opened: u64,
 }
 
-/// One recoverable backup: `doc-<n>.json` (this) + `doc-<n>.bak` (bytes).
-#[derive(Clone, Serialize, Deserialize)]
-pub struct BackupMeta {
-    /// Stable tab-local id (`doc-3`, `file-7`): backs the .bak file name.
-    pub id: String,
-    pub title: String,
-    /// The original file, when the tab was bound to one.
-    pub path: Option<PathBuf>,
-    pub saved_at: u64,
-    /// The snapshot's format (`xml` = DocxXML, `xlsx`, `pptx`, `md`).
-    #[serde(default)]
-    pub kind: String,
-}
+pub use pureoffice_core::recovery::BackupMeta;
 
 /// The app-private data directory (`~/Library/Application Support/PureOffice`).
 pub fn app_dir() -> PathBuf {
@@ -475,39 +506,19 @@ pub fn push_recent(path: &PathBuf) {
 
 /// All recoverable backups, newest first.
 pub fn backups() -> Vec<BackupMeta> {
-    let Ok(entries) = std::fs::read_dir(recovery_dir()) else {
-        return vec![];
-    };
-    let mut metas: Vec<BackupMeta> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("json") {
-                return None;
-            }
-            serde_json::from_slice(&std::fs::read(&p).ok()?).ok()
-        })
-        .collect();
-    metas.sort_by_key(|m| std::cmp::Reverse(m.saved_at));
-    metas
+    pureoffice_core::recovery::list(&recovery_dir())
 }
 
 /// Write (or rewrite) the backup pair for a tab. `bytes` is the view's
 /// [`DocView::backup_snapshot`].
-fn write_backup(id: &str, title: &str, path: Option<&PathBuf>, kind: &str, bytes: &[u8]) {
+fn write_backup(id: &str, title: &str, path: Option<&PathBuf>, kind: &str, bytes: &[u8]) -> anyhow::Result<()> {
     let meta = BackupMeta { id: id.into(), title: title.into(), path: path.cloned(), saved_at: crate::time::now(), kind: kind.into() };
-    let dir = recovery_dir();
-    if let Ok(json) = serde_json::to_vec_pretty(&meta) {
-        let _ = std::fs::write(dir.join(format!("{id}.json")), json);
-        let _ = std::fs::write(dir.join(format!("{id}.bak")), bytes);
-    }
+    pureoffice_core::recovery::write(&recovery_dir(), &meta, bytes)
 }
 
 /// Drop a backup pair (restored, or its document was saved).
 fn discard_backup(id: &str) {
-    let dir = recovery_dir();
-    let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
-    let _ = std::fs::remove_file(dir.join(format!("{id}.bak")));
+    pureoffice_core::recovery::discard(&recovery_dir(), id);
 }
 
 /// A template tile on the start page. `thumb` picks the skeleton pattern,
@@ -588,6 +599,7 @@ enum HomeNav {
 struct Tab {
     backup_id: String,
     view: Doc,
+    _sub: Subscription,
 }
 
 /// A snapshot of the focused tab's status bar fields.
@@ -606,14 +618,12 @@ pub struct OfficeWindow {
     /// `None` = 首页.
     active: Option<usize>,
     tabs: Vec<Tab>,
-    subs: Vec<Subscription>,
-    /// Serialises `DocOpen::Blank`/`Backup` tabs' backup file names.
-    serial: usize,
+    _subs: Vec<Subscription>,
     nav: HomeNav,
     recent: Vec<RecentDoc>,
     backup_list: Vec<BackupMeta>,
     scroll: ScrollHandle,
-    /// Debounced 30s auto-backup; dropped+re-armed on every change.
+    /// Bounded interval: continuous typing must not postpone recovery.
     backup_task: Option<Task<()>>,
     toast: RefCell<Option<(SharedString, Instant)>>,
     /// 退出确认 (§5: 关闭时如存在未保存的更改，弹出保存提示).
@@ -646,12 +656,15 @@ impl OfficeWindow {
         let search_sub = cx.subscribe_in(&search, window, |w: &mut Self, _, ev: &crate::input::TextFieldEvent, window, cx| w.on_search(*ev, window, cx));
         // The system switched between light and dark (or the app's own look changed).
         let appear_sub = cx.observe_window_appearance(window, |_, _, cx| if crate::settings::sync_dark(cx) { cx.notify(); });
+        let focus_sub = cx.on_focus_lost(window, |shell, window, cx| shell.restore_document_focus(None, false, window, cx));
+        let activation_sub = cx.observe_window_activation(window, |shell, window, cx| {
+            if window.is_window_active() { shell.restore_document_focus(None, false, window, cx); }
+        });
         let mut this = OfficeWindow {
             focus: cx.focus_handle(),
             active: None,
             tabs: vec![],
-            subs: vec![appear_sub],
-            serial: 0,
+            _subs: vec![appear_sub, focus_sub, activation_sub],
             nav: HomeNav::Start,
             recent: recent_docs(),
             backup_list: backups(),
@@ -740,6 +753,7 @@ impl OfficeWindow {
         if ix >= self.tabs.len() {
             return;
         }
+        if self.tabs[ix].view.dirty(cx) && !self.write_backup_now(cx) { return; }
         self.active = Some(ix);
         let handle = self.tabs[ix].view.focus_handle(cx);
         window.focus(&handle);
@@ -773,12 +787,13 @@ impl OfficeWindow {
         if ix >= self.tabs.len() {
             return;
         }
+        if self.tabs[ix].view.dirty(cx) && !self.write_backup_now(cx) { return; }
         if !self.tabs[ix].view.dirty(cx) {
             let id = self.tabs[ix].backup_id.clone();
             discard_backup(&id);
         }
         self.tabs.remove(ix);
-        let _ = self.subs.remove(ix);
+        self.backup_list = backups();
         self.active = match self.active {
             _ if self.tabs.is_empty() => None,
             Some(i) if i > ix => Some(i - 1),
@@ -794,13 +809,17 @@ impl OfficeWindow {
 
     /// 文档恢复 › 恢复: re-open the backup as a tab.
     pub fn restore_backup(&mut self, meta: &BackupMeta, window: &mut Window, cx: &mut Context<Self>) {
-        let bytes = std::fs::read(recovery_dir().join(format!("{}.bak", meta.id))).unwrap_or_default();
-        if bytes.is_empty() {
-            self.show_toast(crate::settings::tr("找不到备份内容", "Backup contents not found").into(), cx);
-            return;
-        }
-        self.add_tab(DocOpen::Backup(meta.clone(), bytes), window, cx);
-        discard_backup(&meta.id);
+        if let Some(ix) = self.tabs.iter().position(|t| t.backup_id == meta.id) { return self.switch_tab(ix, window, cx); }
+        let bytes = match pureoffice_core::recovery::read(&recovery_dir(), &meta.id) {
+            Ok(bytes) => bytes,
+            Err(e) => { self.show_toast(crate::localized_format!("无法恢复：{}", "Cannot restore: {}", e).into(), cx); return; }
+        };
+        let valid=valid_backup(&meta.kind,&meta.title,&bytes);
+        if !valid { self.show_toast(crate::settings::tr("备份已损坏，原备份保留", "Backup is damaged; original backup retained").into(), cx); return; }
+        let mut copy = meta.clone();
+        if copy.kind!="md" { copy.path = None; }
+        self.add_tab(DocOpen::Backup(copy, bytes), window, cx);
+        self.arm_backup(cx);
         self.backup_list = backups();
     }
 
@@ -875,15 +894,13 @@ impl OfficeWindow {
     }
 
     fn add_tab(&mut self, open: DocOpen, window: &mut Window, cx: &mut Context<Self>) {
-        self.serial += 1;
         let view = open_doc(open.family(), &open, window, cx);
-        self.subs.push(view.subscribe(window, cx));
+        let sub = view.subscribe(window, cx);
         let backup_id = match &open {
-            DocOpen::Backup(m, _) => format!("backup-{}", m.id),
-            DocOpen::File(_) => format!("file-{}", self.serial),
-            _ => format!("doc-{}", self.serial),
+            DocOpen::Backup(m, _) => m.id.clone(),
+            _ => uuid::Uuid::new_v4().to_string(),
         };
-        self.tabs.push(Tab { backup_id, view });
+        self.tabs.push(Tab { backup_id, view, _sub: sub });
         self.active = Some(self.tabs.len() - 1);
         let handle = self.tabs[self.tabs.len() - 1].view.focus_handle(cx);
         window.focus(&handle);
@@ -893,25 +910,29 @@ impl OfficeWindow {
     /// (Re)arm the 30s auto-backup for the focused tab (feature-map §5:
     /// "未命名文档在 文档恢复 中保留").
     fn arm_backup(&mut self, cx: &mut Context<Self>) {
+        if self.backup_task.is_some() { return; }
         let secs = std::env::var("PURE_OFFICE_AUTOSAVE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(BACKUP_SECS);
         self.backup_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(secs)).await;
-            let _ = this.update(cx, |w, cx| w.write_backup_now(cx));
+            let _ = this.update(cx, |w, cx| { w.backup_task = None; w.write_backup_now(cx); });
         }));
     }
 
-    /// Snapshot the focused tab into `recovery/` (called by the timer).
-    fn write_backup_now(&mut self, cx: &mut Context<Self>) {
-        let Some(ix) = self.active else { return };
-        let Some(t) = self.tabs.get(ix) else { return };
-        let d = &t.view;
-        if !d.dirty(cx) {
-            return;
+    /// Snapshot all dirty tabs, including background tabs and the home page.
+    fn write_backup_now(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut error = None;
+        for t in &self.tabs {
+            let d = &t.view;
+            if !d.dirty(cx) { continue; }
+            let Some(bytes) = d.backup_snapshot(cx) else { error = Some("Snapshot unavailable".to_string()); continue; };
+            if let Err(e) = write_backup(&t.backup_id, &d.title(cx), d.path(cx).as_ref(), d.backup_ext(cx), &bytes) { error = Some(e.to_string()); }
         }
-        let Some(bytes) = d.backup_snapshot(cx) else { return };
-        let title = d.title(cx).to_string();
-        let path = d.path(cx);
-        write_backup(&t.backup_id, &title, path.as_ref(), d.backup_ext(cx), &bytes);
+        self.backup_list = backups();
+        if let Some(e) = error {
+            self.show_toast(crate::localized_format!("自动恢复备份失败：{}", "Recovery backup failed: {}", e).into(), cx);
+            self.arm_backup(cx);
+            false
+        } else { true }
     }
 
     fn command_active(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
@@ -924,6 +945,12 @@ impl OfficeWindow {
         if let Some(t) = self.active_tab() {
             t.view.command(command, window, cx);
         }
+    }
+
+    fn dispatch_slides_history(&mut self,redo:bool,window:&mut Window,cx:&mut Context<Self>)->bool {
+        let family=self.active_tab().map(|tab|tab.view.family());
+        let shell_input_focused=self.search.read(cx).is_focused(window);
+        dispatch_history_shortcut(family,shell_input_focused,redo,|command|self.command_active(command,window,cx))
     }
 
     /// The print preview shell: `pdf_bytes` → `PrintPreview`, Esc/Close
@@ -948,7 +975,7 @@ impl OfficeWindow {
                 cx.notify();
             }
         });
-        self.subs.push(sub);
+        self._subs.push(sub);
         self.preview = Some(preview);
         cx.notify();
     }
@@ -1009,15 +1036,17 @@ impl OfficeWindow {
 
     fn quit_save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_quit = false;
+        if !self.write_backup_now(cx) { return; }
         for t in &self.tabs {
-            t.view.save(false, window, cx);
+            if t.view.dirty(cx) { t.view.save(false, window, cx); }
         }
-        cx.quit();
+        if self.tabs.iter().all(|t| !t.view.dirty(cx)) { cx.quit(); }
+        else { self.show_toast(crate::settings::tr("请完成保存后再退出；恢复副本已保留", "Finish saving before quitting; recovery copies retained").into(), cx); }
     }
 
     fn quit_without_saving(&mut self, cx: &mut Context<Self>) {
         self.confirm_quit = false;
-        cx.quit();
+        if self.write_backup_now(cx) { cx.quit(); }
     }
 
     // ---------- rendering ----------
@@ -1069,7 +1098,7 @@ impl OfficeWindow {
                     )
                     .child(
                         div()
-                            .id(("restore", meta.saved_at as usize))
+                            .id(SharedString::from(format!("restore-{}",meta.id)))
                             .h(px(28.))
                             .px(px(14.))
                             .flex()
@@ -1084,7 +1113,7 @@ impl OfficeWindow {
                     )
                     .child(
                         div()
-                            .id(("remove-backup", meta.saved_at as usize))
+                            .id(SharedString::from(format!("remove-backup-{}",meta.id)))
                             .h(px(28.))
                             .px(px(14.))
                             .flex()
@@ -1547,7 +1576,7 @@ impl OfficeWindow {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .key_context("Office")
+            .key_context(office_key_context(self.active_tab().map(|tab|tab.view.family())))
             .on_action(cx.listener(|w, _: &NewDoc, window, cx| w.new_doc(window, cx)))
             .on_action(cx.listener(|w, _: &OpenDoc, window, cx| w.open_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &OpenFile, window, cx| w.open_dialog(window, cx)))
@@ -1558,6 +1587,12 @@ impl OfficeWindow {
             }))
             .on_action(cx.listener(|w, _: &SaveDoc, window, cx| w.save_active(false, window, cx)))
             .on_action(cx.listener(|w, _: &SaveDocAs, window, cx| w.save_active(true, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::editor::keymap::Undo, window, cx| {
+                if w.dispatch_slides_history(false,window,cx) {cx.stop_propagation();} else {cx.propagate();}
+            }))
+            .on_action(cx.listener(|w, _: &crate::editor::keymap::Redo, window, cx| {
+                if w.dispatch_slides_history(true,window,cx) {cx.stop_propagation();} else {cx.propagate();}
+            }))
             .on_action(cx.listener(|_w, _: &ImportDocx, window, cx| {
                 let rx = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
@@ -1612,7 +1647,7 @@ impl OfficeWindow {
             .on_action(cx.listener(|w, _: &ToggleNav, window, cx| w.command_active(DocCommand::ToggleNav, window, cx)))
             .child(self.title_bar(cx))
             .children(ribbon)
-            .child(body)
+            .child(div().flex_1().min_h_0().min_w_0().w_full().flex().flex_col().child(body))
             .children(self.fluent_status(cx))
             .children(toast)
             .children(self.overlay(cx))
@@ -1629,5 +1664,71 @@ pub fn family_icon(f: pureoffice_opc::Family) -> &'static str {
         Slides => "office-icons/slides.svg",
         Pdf => "office-icons/pdf.svg",
         Markdown => "office-icons/markdown.svg",
+    }
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::{valid_backup,DocOpen,BackupMeta};
+    use pureoffice_opc::{FileKind,Family,Package};
+
+    #[test]
+    fn macro_backup_validation_and_routing() {
+        let w=pureoffice_sheet::Workbook::new("macro");
+        let mut sheet=Package::read(&w.save(FileKind::Xlsm).unwrap()).unwrap();
+        sheet.put("xl/vbaProject.bin",b"opaque sheet VBA".to_vec(),Some("application/vnd.ms-office.vbaProject"));
+        let mut p=pureoffice_slides::Presentation::new();
+        let mut slides=Package::read(&p.save_as(FileKind::Pptm).unwrap()).unwrap();
+        slides.put("ppt/vbaProject.bin",b"opaque slides VBA".to_vec(),Some("application/vnd.ms-office.vbaProject"));
+        let sb=sheet.write();let pb=slides.write();
+        for (kind,bytes,family) in [("xlsm",&sb,Family::Sheet),("xlsx",&sb,Family::Sheet),("pptm",&pb,Family::Slides),("pptx",&pb,Family::Slides)] {
+            let before=bytes.clone();assert!(valid_backup(kind,"macro",bytes));
+            let meta=BackupMeta {id:"macro-test".into(),title:"macro".into(),path:None,saved_at:0,kind:kind.into()};
+            assert_eq!(DocOpen::Backup(meta,bytes.clone()).family(),family);
+            assert_eq!(*bytes,before);
+        }
+        assert!(!valid_backup("xlsm","wrong family",&pb));
+        assert!(!valid_backup("pptm","wrong family",&sb));
+        assert!(!valid_backup("xlsm","broken",b"broken"));
+        assert!(!valid_backup("pptm","broken",b"broken"));
+        let restored=pureoffice_sheet::Workbook::open(&sb,pureoffice_opc::sniff(&sb,"xlsx"),"restored").unwrap();
+        assert_eq!(restored.kind,FileKind::Xlsm);
+        let saved=Package::read(&restored.save(FileKind::Xlsm).unwrap()).unwrap();
+        assert_eq!(saved.get("xl/vbaProject.bin"),Some(&b"opaque sheet VBA"[..]));
+    }
+}
+
+#[cfg(test)]
+mod history_shortcut_tests {
+    use super::{dispatch_history_shortcut,office_key_context,DocCommand};
+    use pureoffice_opc::Family;
+
+    #[test]
+    fn office_history_shortcut_dispatches_commands_only_for_slides() {
+        let mut commands=Vec::new();
+        assert_eq!(office_key_context(Some(Family::Slides)),"Office SlidesHistory");
+        assert_eq!(office_key_context(Some(Family::Writer)),"Office");
+        let slide_context=gpui::KeyContext::parse(office_key_context(Some(Family::Slides))).unwrap();
+        assert!(slide_context.contains("Office"));
+        assert!(slide_context.contains("SlidesHistory"));
+        assert!(!slide_context.contains("Slides"));
+        let writer_context=gpui::KeyContext::parse(office_key_context(Some(Family::Writer))).unwrap();
+        assert!(writer_context.contains("Office"));
+        assert!(!writer_context.contains("SlidesHistory"));
+        let binding=gpui::KeyBinding::new("secondary-z",crate::editor::keymap::Undo,Some(super::SLIDES_HISTORY_KEY_CONTEXT));
+        let predicate=binding.predicate().unwrap();
+        assert_eq!(predicate.depth_of(std::slice::from_ref(&slide_context)),Some(1));
+        assert!(predicate.depth_of(std::slice::from_ref(&writer_context)).is_none());
+        assert!(dispatch_history_shortcut(Some(Family::Slides),false,false,|command|commands.push(command)));
+        assert!(matches!(commands.as_slice(),[DocCommand::Undo]));
+        commands.clear();
+        assert!(dispatch_history_shortcut(Some(Family::Slides),false,true,|command|commands.push(command)));
+        assert!(matches!(commands.as_slice(),[DocCommand::Redo]));
+        commands.clear();
+        assert!(!dispatch_history_shortcut(Some(Family::Writer),false,false,|command|commands.push(command)));
+        assert!(commands.is_empty());
+        assert!(!dispatch_history_shortcut(None,false,true,|command|commands.push(command)));
+        assert!(!dispatch_history_shortcut(Some(Family::Slides),true,false,|command|commands.push(command)));
+        assert!(commands.is_empty());
     }
 }

@@ -45,7 +45,7 @@ fn merge_two_files() {
 #[test]
 fn merge_after_update() {
     let a = Pdf::open(doc("alpha")).unwrap();
-    let rotated = a.update(&[(0, pureoffice_pdf::PageEdit { annots: vec![], rotate: Some(90) })], &Default::default()).unwrap();
+    let rotated = a.update(&[(0, pureoffice_pdf::PageEdit { annots: vec![], rotate: Some(90), ..Default::default() })], &Default::default()).unwrap();
     let a2 = Pdf::open(rotated).unwrap();
     let merged = a2.merge(&doc("beta")).expect("merge over an incremental tail");
     let m = Pdf::open(merged).unwrap();
@@ -60,7 +60,7 @@ fn update_after_merge() {
     let m = Pdf::open(merged).unwrap();
     // An edit on the merged file lands on top: rotate the appended page,
     // both pages keep their text.
-    let out = m.update(&[(1, pureoffice_pdf::PageEdit { annots: vec![], rotate: Some(270) })], &Default::default()).unwrap();
+    let out = m.update(&[(1, pureoffice_pdf::PageEdit { annots: vec![], rotate: Some(270), ..Default::default() })], &Default::default()).unwrap();
     let r = Pdf::open(out).unwrap();
     assert_eq!(r.len(), 2);
     assert_eq!(r.rotate(1), 270);

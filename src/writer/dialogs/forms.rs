@@ -546,9 +546,10 @@ pub(super) fn render_link(d: &Dialogs, cx: &mut Context<Dialogs>) -> AnyElement 
 /// 插入/编辑批注 (7.9): 批注内容 + 批注日期.
 #[derive(Clone)]
 pub struct CommentDialog {
+    pub text_box: bool,
     /// Comment block id (edit only).
     pub id: String,
-    /// Date shown next to the field (today at open).
+    /// Original comment date when editing; today for a new comment.
     pub date: String,
     /// Existing body (edit only).
     pub existing: Option<String>,
@@ -557,17 +558,17 @@ pub struct CommentDialog {
 
 impl Default for CommentDialog {
     fn default() -> Self {
-        CommentDialog { id: String::new(), date: crate::ui::format_date(crate::time::now()), existing: None, error: None }
+        CommentDialog { text_box:false, id: String::new(), date: crate::ui::format_date(crate::time::now()), existing: None, error: None }
     }
 }
 
 pub(super) fn render_comment(d: &Dialogs, c: &CommentDialog, edit: bool, cx: &mut Context<Dialogs>) -> AnyElement {
-    modal(if edit { tr("编辑批注", "Edit Comment") } else { tr("插入批注", "New Comment") }, px(560.), cx)
-        .child(dlg_row(tr("批注内容", "Comment"), field_box(d.field(FieldSlot::Comment)).flex_1().into_any_element()))
-        .child(dlg_row(
+    modal(if c.text_box { tr("编辑文字", "Edit Text") } else if edit { tr("编辑批注", "Edit Comment") } else { tr("插入批注", "New Comment") }, px(560.), cx)
+        .child(dlg_row(if c.text_box { tr("文字内容", "Text") } else { tr("批注内容", "Comment") }, field_box(d.field(FieldSlot::Comment)).flex_1().into_any_element()))
+        .children((!c.text_box&&(!edit||!c.date.is_empty())).then(||dlg_row(
             tr("批注日期", "Date"),
             div().text_size(px(13.)).line_height(px(20.)).text_color(Theme::text_caption()).child(c.date.clone()),
-        ))
+        )))
         .child(error_line(d))
         .child(ok_cancel(cx))
         .into_any_element()

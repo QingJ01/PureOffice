@@ -132,6 +132,7 @@ pub fn parse(xml: &str) -> Result<Document> {
 }
 
 fn is_block_tag(name: &str) -> bool {
+    if name=="markdown-source" {return true;}
     matches!(
         name,
         "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "h7" | "h8" | "h9" | "ul" | "ol" | "li"
@@ -370,6 +371,19 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
                 stroke: e.attr("stroke").map(|s| ColorName(s.into())),
                 stroke_w: e.attr("stroke-width").and_then(parse_px).unwrap_or(1.),
                 wrap: wrap_of(e.attr("wrap")),
+                word_art: e.attr("art-fill").map(|fill| WordArt {
+                    fill: ColorName(fill.into()),
+                    outline: e.attr("art-outline").map(|s| ColorName(s.into())),
+                    outline_width: e.attr("art-outline-width").and_then(parse_px).unwrap_or(1.),
+                    shadow: e.attr("art-shadow") == Some("true"),
+                    font_size: e.attr("art-size").and_then(parse_px).unwrap_or(32.),
+                    gradient:e.attr("art-gradient").map(|s|ColorName(s.into())),
+                    warp:e.attr("art-warp").and_then(WordArtWarp::of).unwrap_or_default(),
+                    warp_amount:e.attr("art-warp-amount").and_then(parse_px),
+                    warp_shift:e.attr("art-warp-shift").and_then(parse_px).unwrap_or(0.),
+                    glow:e.attr("art-glow").map(|s|ColorName(s.into())),
+                    reflection:e.attr("art-reflection")==Some("true"),
+                }),
             };
             Block::new(BlockKind::TextBox(t), inline_text(&e.children))
         }
@@ -464,6 +478,7 @@ fn split_inline_and_blocks(children: &[Node]) -> (Vec<Node>, Vec<Block>) {
 
 fn parse_table(e: &Element) -> Table {
     let mut col_widths = vec![];
+    let mut col_aligns = vec![];
     let mut rows: Vec<Vec<TableCell>> = vec![];
     let mut header_rows;
     fn rows_of<'a>(e: &'a Element, out: &mut Vec<(&'a Element, bool)>, head: bool) {
@@ -486,8 +501,10 @@ fn parse_table(e: &Element) -> Table {
                 if let Node::El(col) = col {
                     let w = col.attr("width").and_then(|v| v.trim_end_matches("px").parse().ok()).unwrap_or(100.0);
                     let span: usize = col.attr("span").and_then(|v| v.parse().ok()).unwrap_or(1);
+                    let align=match col.attr("align") {Some("left")=>Some(Align::Left),Some("center")=>Some(Align::Center),Some("right")=>Some(Align::Right),Some("justify")=>Some(Align::Justify),_=>None};
                     for _ in 0..span.max(1) {
                         col_widths.push(w);
+                        col_aligns.push(align);
                     }
                 }
             }
@@ -562,6 +579,7 @@ fn parse_table(e: &Element) -> Table {
     while col_widths.len() < ncols {
         col_widths.push(Table::DEFAULT_WIDTH);
     }
+    if col_aligns.iter().all(Option::is_none) {col_aligns.clear();}
     // Slots nothing claimed (ragged rows) become empty cells.
     for (r, row) in rows.iter_mut().enumerate() {
         for (c, cell) in row.iter_mut().enumerate() {
@@ -570,7 +588,7 @@ fn parse_table(e: &Element) -> Table {
             }
         }
     }
-    let mut t = Table { col_widths, header_rows, header_col, rows };
+    let mut t = Table { col_widths, col_aligns, header_rows, header_col, rows };
     t.repair();
     t
 }
@@ -1191,6 +1209,19 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             if let Some(w) = t.wrap {
                 s.push_str(&format!(" wrap=\"{}\"", wrap_name(w)));
             }
+            if let Some(art) = &t.word_art {
+                s.push_str(&format!(" art-fill=\"{}\"", esc_attr(&art.fill.0)));
+                if let Some(c) = &art.outline {
+                    s.push_str(&format!(" art-outline=\"{}\"", esc_attr(&c.0)));
+                }
+                s.push_str(&format!(" art-outline-width=\"{}\" art-shadow=\"{}\" art-size=\"{}\"", fmt_num(art.outline_width), art.shadow, fmt_num(art.font_size)));
+                if let Some(c)=&art.gradient {s.push_str(&format!(" art-gradient=\"{}\"",esc_attr(&c.0)));}
+                if art.warp!=WordArtWarp::None {s.push_str(&format!(" art-warp=\"{}\"",art.warp.name()));}
+                if let Some(a)=art.warp_amount {s.push_str(&format!(" art-warp-amount=\"{a}\""));}
+                if art.warp_shift!=0. {s.push_str(&format!(" art-warp-shift=\"{}\"",art.warp_shift));}
+                if let Some(c)=&art.glow {s.push_str(&format!(" art-glow=\"{}\"",esc_attr(&c.0)));}
+                if art.reflection {s.push_str(" art-reflection=\"true\"");}
+            }
             s.push('>');
             write_inline(&b.text, s);
             s.push_str("</text-box>\n");
@@ -1237,8 +1268,10 @@ fn write_table(t: &Table, s: &mut String, depth: usize) {
     s.push_str("<table>\n");
     indent(s, depth + 1);
     s.push_str("<colgroup>");
-    for w in &t.col_widths {
-        s.push_str(&format!("<col width=\"{}\"/>", fmt_num(*w)));
+    for (i,w) in t.col_widths.iter().enumerate() {
+        s.push_str(&format!("<col width=\"{}\"", fmt_num(*w)));
+        if let Some(align)=t.col_aligns.get(i).copied().flatten() {s.push_str(match align {Align::Left=>" align=\"left\"",Align::Center=>" align=\"center\"",Align::Right=>" align=\"right\"",Align::Justify=>" align=\"justify\""});}
+        s.push_str("/>");
     }
     s.push_str("</colgroup>\n");
     let write_rows = |rows: &[Vec<TableCell>], head: bool, s: &mut String| {
@@ -1683,6 +1716,21 @@ mod tests {
         for s in ["被折叠的段落", "尾随空格 \n", "\n \n", "fn main() {\n    println!(\"<hi> & 'q'\");\n\n}", "a = 1\nb = 2", "\\frac{1}{2}", "空项下的段落"] {
             assert!(text.contains(s), "{s:?} missing from {text:?}");
         }
+    }
+
+    #[test]
+    fn word_art_docxml_round_trip() {
+        let x = include_str!("../tests/fixtures/all-blocks.xml");
+        let doc = parse(x).unwrap();
+        assert_eq!(serialize(&doc), x);
+        let art = doc.blocks.iter().find_map(|b| match &b.kind { BlockKind::TextBox(t) => t.word_art.as_ref(), _ => None }).unwrap();
+        assert_eq!(art.fill.0, "red");
+        assert_eq!(art.outline.as_ref().unwrap().0, "blue");
+        assert_eq!((art.outline_width, art.shadow, art.font_size), (2., true, 48.));
+        let plain = parse("<text-box shape=\"rect\" width=\"200\" height=\"80\" art-fill=\"green\" art-outline-width=\"1\" art-shadow=\"false\" art-size=\"36\">A</text-box>\n").unwrap();
+        assert_eq!(serialize(&plain), "<title></title>\n<text-box shape=\"rect\" width=\"200\" height=\"80\" art-fill=\"green\" art-outline-width=\"1\" art-shadow=\"false\" art-size=\"36\">A</text-box>\n");
+        let BlockKind::TextBox(t) = &plain.blocks[0].kind else { panic!("text box expected") };
+        assert_eq!(t.word_art.as_ref().unwrap().outline, None);
     }
 
     /// Older versions indented the blocks inside a cell; that layout is not content.

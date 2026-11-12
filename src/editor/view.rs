@@ -19,6 +19,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 pub enum EditorEvent {
+    EditMarkdownSource(BlockId),
     Changed,
     /// ⌘S: write to disk now instead of waiting for the autosave debounce.
     Save,
@@ -106,6 +107,7 @@ pub type BoundsMap = Rc<RefCell<HashMap<BlockId, Bounds<Pixels>>>>;
 
 pub struct Editor {
     pub core: Core,
+    pub markdown_mode: bool,
     pub focus: FocusHandle,
     pub cache: LayoutCache,
     /// Window bounds of every rendered block wrapper (last frame).
@@ -353,6 +355,7 @@ impl Editor {
         subs.extend(rm_subs);
         let mut e = Editor {
             core: Core::new(doc),
+            markdown_mode: false,
             focus: cx.focus_handle(),
             cache: Default::default(),
             block_bounds: Default::default(),
@@ -622,7 +625,7 @@ impl Editor {
         };
         let (grid, with_text) = (self.slash_grid(), self.slash_grid_text());
         let ranked: Vec<usize> =
-            ranked.into_iter().filter(|i| menus::SLASH_ITEMS[*i].group != 0 || menus::basic_visible(menus::SLASH_ITEMS[*i].kind, grid, with_text)).collect();
+            ranked.into_iter().filter(|i| !self.markdown_mode || menus::SLASH_ITEMS[*i].kind.markdown()).filter(|i| menus::SLASH_ITEMS[*i].group != 0 || menus::basic_visible(menus::SLASH_ITEMS[*i].kind, grid, with_text)).collect();
         let mut groups: Vec<usize> = vec![];
         for i in &ranked {
             let g = menus::SLASH_ITEMS[*i].group;
@@ -811,6 +814,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.markdown_mode && !kind.markdown() { return; }
         if let Some(s) = self.slash.take() {
             let end = self.core.sel.head.offset.max(s.start);
             self.core.sel = Selection { anchor: Pos::new(s.block, s.trigger), head: Pos::new(s.block, end) };
@@ -914,6 +918,7 @@ impl Editor {
     fn insert_table(&mut self, rows: usize, cols: usize) {
         let t = Table {
             col_widths: vec![100.; cols],
+            col_aligns: vec![],
             header_rows: 0,
             header_col: false,
             rows: (0..rows).map(|_| (0..cols).map(|_| TableCell::empty()).collect()).collect(),

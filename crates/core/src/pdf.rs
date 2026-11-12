@@ -44,9 +44,15 @@ pub enum PdfAlign {
 /// One paint op on a page; x/y are top-left px inside the page.
 #[derive(Clone, Debug)]
 pub enum Item {
+    /// Affine transform in top-left document coordinates: [a,b,c,d,tx,ty].
+    Transform { matrix:[f32;6],items:Vec<Item> },
+    /// Clip nested paint operations to the rectangle, restoring state afterward.
+    Clip { x:f32,y:f32,w:f32,h:f32,items:Vec<Item> },
     /// Text at (x, y); `w` is the column width Center/Right align against,
     /// `line` the line's px height to vertically centre in (0: draw at top).
     Text { x: f32, y: f32, w: f32, align: PdfAlign, line: f32, spans: Vec<Span> },
+    /// Inline groups with per-group vertical shifts; advances are backend-local.
+    TextRow { x:f32,y:f32,w:f32,align:PdfAlign,line:f32,groups:Vec<(Vec<Span>,f32)> },
     /// Filled and/or stroked rectangle.
     Rect { x: f32, y: f32, w: f32, h: f32, fill: Option<Rgba>, stroke: Option<Rgba> },
     /// A straight segment.
@@ -57,12 +63,29 @@ pub enum Item {
     /// An image fitted into (x, y, w, h); `crop` removes edge fractions like
     /// OOXML's a:srcRect (l, t, r, b in 0..=1).
     Image { bytes: Vec<u8>, x: f32, y: f32, w: f32, h: f32, crop: Option<[f32; 4]> },
+    /// A slide picture: stretch the cropped source rectangle onto the frame.
+    Picture { bytes: Vec<u8>, x:f32,y:f32,w:f32,h:f32,crop:Option<[f32;4]> },
+}
+
+/// Full-image bounds relative to a frame, before clipping to that frame.
+pub fn picture_bounds(w:f32,h:f32,crop:Option<[f32;4]>)->Option<[f32;4]> {
+    if !w.is_finite()||!h.is_finite()||w<=0.||h<=0. {return None;}
+    let [l,t,r,b]=crop.filter(|c|c.iter().all(|v|v.is_finite()&&(0. ..=1.).contains(v))&&c[0]+c[2]<1.&&c[1]+c[3]<1.).unwrap_or([0.;4]);
+    let (iw,ih)=(w/(1.-l-r),h/(1.-t-b));let bounds=[-l*iw,-t*ih,iw,ih];bounds.iter().all(|v|v.is_finite()).then_some(bounds)
 }
 
 /// One rendered page.
 #[derive(Clone, Debug, Default)]
 pub struct PagePaint {
     pub items: Vec<Item>,
+    /// Per-page media size in points; None uses the document default.
+    pub size: Option<(f32, f32)>,
+}
+
+pub(crate) fn text_row_items(item:&Item,measure:impl Fn(&[Span])->f32)->Vec<Item> {
+    let Item::TextRow {x,y,w,align,line,groups}=item else {return vec![]};
+    let widths:Vec<_>=groups.iter().map(|(s,_)|measure(s)).collect();let total=widths.iter().sum::<f32>();let mut x=x+match align {PdfAlign::Center=>(w-total).max(0.)/2.,PdfAlign::Right=>(w-total).max(0.),_=>0.};
+    groups.iter().zip(widths).map(|((spans,dy),width)| {let item=Item::Text {x,y:y+dy,w:width,align:PdfAlign::Left,line:*line,spans:spans.clone()};x+=width;item}).collect()
 }
 
 /// A whole document: one media size and a list of pages.
@@ -98,13 +121,20 @@ pub fn write(doc: &PdfDoc, path: &Path) -> std::io::Result<()> {
     std::fs::write(path, bytes)
 }
 
+pub fn text_width(spans:&[Span]) -> f32 {
+    #[cfg(target_os="macos")]
+    {let pool=macos::autorelease_pool_push();let width=macos::text_width(spans);macos::autorelease_pool_pop(pool);width}
+    #[cfg(not(target_os="macos"))]
+    {crate::pdf_portable::text_width(spans)}
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) mod macos {
     use super::{Item, PdfAlign, PdfDoc, Span};
     use core_foundation::base::TCFType;
     use core_foundation::data::CFData;
     use core_graphics::context::CGContext;
-    use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+    use core_graphics::geometry::{CGAffineTransform, CGPoint, CGRect, CGSize};
     use core_graphics::image::CGImage;
     use foreign_types::ForeignType;
     use objc::runtime::Object;
@@ -155,12 +185,18 @@ pub(crate) mod macos {
         fn CGImageSourceCreateImageAtIndex(src: CGImageSourceRef, index: usize, options: *const c_void) -> core_graphics::sys::CGImageRef;
     }
 
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        fn CTLineCreateWithAttributedString(s:*const c_void)->*const c_void;
+        fn CTLineGetTypographicBounds(line:*const c_void,ascent:*mut f64,descent:*mut f64,leading:*mut f64)->f64;
+        fn CTLineGetOffsetForStringIndex(line:*const c_void,index:isize,secondary:*mut f64)->f64;
+    }
+
     // NSString attribute keys live in AppKit.
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {
         static NSFontAttributeName: *const Object;
         static NSForegroundColorAttributeName: *const Object;
-        static NSBackgroundColorAttributeName: *const Object;
         static NSUnderlineStyleAttributeName: *const Object;
         static NSStrikethroughStyleAttributeName: *const Object;
     }
@@ -178,7 +214,7 @@ pub(crate) mod macos {
 
     fn ns_color(c: &super::Rgba) -> *mut Object {
         unsafe {
-            msg_send![class!(NSColor), colorWithCalibratedRed: (c.r as f64) / 255.0 green: (c.g as f64) / 255.0 blue: (c.b as f64) / 255.0 alpha: c.a as f64]
+            msg_send![class!(NSColor), colorWithSRGBRed: (c.r as f64) / 255.0 green: (c.g as f64) / 255.0 blue: (c.b as f64) / 255.0 alpha: c.a as f64]
         }
     }
 
@@ -226,10 +262,6 @@ pub(crate) mod macos {
             let _: () = msg_send![attrs, setObject: font forKey: NSFontAttributeName];
             let color = ns_color(&s.color);
             let _: () = msg_send![attrs, setObject: color forKey: NSForegroundColorAttributeName];
-            if let Some(bg) = &s.bg {
-                let c = ns_color(bg);
-                let _: () = msg_send![attrs, setObject: c forKey: NSBackgroundColorAttributeName];
-            }
             if s.underline || s.strike {
                 let one: *mut Object = msg_send![class!(NSNumber), numberWithInt: 1i32];
                 if s.underline {
@@ -254,6 +286,14 @@ pub(crate) mod macos {
         v as f64 * doc.scale as f64
     }
 
+    pub(super) fn text_width(spans:&[Span]) -> f32 {
+        unsafe {
+            let s:*mut Object=msg_send![class!(NSMutableAttributedString),alloc];let s:*mut Object=msg_send![s,init];
+            for span in spans {append_span(s,span);}
+            let size:CGSize=msg_send![s,size];let _:()=msg_send![s,release];size.width as f32
+        }
+    }
+
     /// Draw one attributed string; (x, y) is the line's top-left in px and
     /// `line` its px height — the text is vertically centred inside it.
     fn draw_text(cx: &CGContext, doc: &PdfDoc, x: f32, y: f32, w: f32, align: PdfAlign, line: f32, spans: &[Span]) {
@@ -267,22 +307,30 @@ pub(crate) mod macos {
             for sp in spans {
                 append_span(s, sp);
             }
-            let mut x = pt(x, doc);
-            let mut y = pt(y, doc);
+            let mut x = x as f64;
+            let mut y = y as f64;
             let size: CGSize = msg_send![s, size];
             if line > 0. {
-                y += (pt(line, doc) - size.height).max(0.) / 2.;
+                y += (line as f64 - size.height).max(0.) / 2.;
             }
             match align {
-                PdfAlign::Center => x += (pt(w, doc) - size.width).max(0.) / 2.,
-                PdfAlign::Right => x += (pt(w, doc) - size.width).max(0.),
+                PdfAlign::Center => x += (w as f64 - size.width).max(0.) / 2.,
+                PdfAlign::Right => x += (w as f64 - size.width).max(0.),
                 _ => {}
             }
             // NSStringDrawing needs a flipped (y-down) CTM to draw upright:
             // flip locally so (x, y) is the text's top-left in page px.
             cx.save();
             cx.translate(0., doc.h as f64);
-            cx.scale(1., -1.);
+            cx.scale(doc.scale as f64, -(doc.scale as f64));
+            if spans.iter().any(|s|s.bg.is_some()) {
+                let line=CTLineCreateWithAttributedString(s.cast());
+                if !line.is_null() {
+                    let (mut asc,mut desc,mut leading)=(0.,0.,0.);CTLineGetTypographicBounds(line,&mut asc,&mut desc,&mut leading);let base=y+size.height-desc;let mut start=0isize;
+                    for sp in spans {let end=start+sp.text.encode_utf16().count() as isize;if let Some(bg)=&sp.bg {let single:*mut Object=msg_send![class!(NSMutableAttributedString),alloc];let single:*mut Object=msg_send![single,init];append_span(single,sp);let run=CTLineCreateWithAttributedString(single.cast());if !run.is_null() {let (mut a,mut d,mut l)=(0.,0.,0.);CTLineGetTypographicBounds(run,&mut a,&mut d,&mut l);let left=CTLineGetOffsetForStringIndex(line,start,std::ptr::null_mut());let right=CTLineGetOffsetForStringIndex(line,end,std::ptr::null_mut());let (r,g,b,alpha)=rgba(bg);cx.set_rgb_fill_color(r,g,b,alpha);cx.fill_rect(CGRect::new(&CGPoint::new(x+left.min(right),base-a),&CGSize::new((right-left).abs(),a+d)));CFRelease(run);}let _:()=msg_send![single,release];}start=end;}
+                    CFRelease(line);
+                }
+            }
             let _: () = msg_send![s, drawAtPoint: CGPoint::new(x, y)];
             cx.restore();
         }
@@ -294,7 +342,24 @@ pub(crate) mod macos {
 
     fn draw_item(cx: &CGContext, doc: &PdfDoc, item: &Item) {
         match item {
+            Item::Transform {matrix,items} => {
+                if !matrix.iter().all(|v|v.is_finite()) {return;}
+                let [a,b,c,d,x,y]=matrix.map(|v|v as f64);let h=doc.h as f64;let s=doc.scale as f64;
+                cx.save();
+                // Conjugate the y-down document matrix by the PDF page flip.
+                cx.concat_ctm(CGAffineTransform::new(a,-b,-c,d,s*x+c*h,h*(1.-d)-s*y));
+                for item in items {draw_item(cx,doc,item);}
+                cx.restore();
+            }
+            Item::Clip { x,y,w,h,items } => {
+                if *w<=0. || *h<=0. { return; }
+                cx.save();
+                cx.clip_to_rect(CGRect::new(&CGPoint::new(pt(*x,doc),doc.h as f64-pt(*y,doc)-pt(*h,doc)),&CGSize::new(pt(*w,doc),pt(*h,doc))));
+                for item in items { draw_item(cx,doc,item); }
+                cx.restore();
+            }
             Item::Text { x, y, w, align, line, spans } => draw_text(cx, doc, *x, *y, *w, *align, *line, spans),
+            Item::TextRow {..} => for item in super::text_row_items(item,text_width) {draw_item(cx,doc,&item);},
             Item::Rect { x, y, w, h, fill, stroke } => {
                 let r = CGRect::new(&CGPoint::new(pt(*x, doc), doc.h as f64 - pt(*y, doc) - pt(*h, doc)), &CGSize::new(pt(*w, doc), pt(*h, doc)));
                 if let Some(c) = fill {
@@ -342,6 +407,14 @@ pub(crate) mod macos {
                     trace();
                     cx.stroke_path();
                 }
+            }
+            Item::Picture {bytes,x,y,w,h,crop}=>{
+                let Some([dx,dy,iw,ih])=super::picture_bounds(*w,*h,*crop) else {return;};
+                let data=CFData::from_buffer(bytes);let src=unsafe {CGImageSourceCreateWithData(data.as_concrete_TypeRef() as *const c_void,std::ptr::null())};if src.is_null() {return;}
+                let img=unsafe {CGImageSourceCreateImageAtIndex(src,0,std::ptr::null())};unsafe {CFRelease(src)};if img.is_null() {return;}
+                let img=unsafe {CGImage::from_ptr(img)};cx.save();
+                cx.clip_to_rect(CGRect::new(&CGPoint::new(pt(*x,doc),doc.h as f64-pt(*y+*h,doc)),&CGSize::new(pt(*w,doc),pt(*h,doc))));
+                cx.draw_image(CGRect::new(&CGPoint::new(pt(*x+dx,doc),doc.h as f64-pt(*y+dy+ih,doc)),&CGSize::new(pt(iw,doc),pt(ih,doc))),&img);cx.restore();
             }
             Item::Image { bytes, x, y, w, h, crop } => {
                 let data = CFData::from_buffer(bytes);
@@ -409,9 +482,12 @@ pub(crate) mod macos {
             let prev: *mut Object = msg_send![class!(NSGraphicsContext), currentContext];
             let _: () = msg_send![class!(NSGraphicsContext), setCurrentContext: gctx];
             for page in &doc.pages {
-                CGContextBeginPage(raw, std::ptr::null());
+                let (w,h) = page.size.unwrap_or((doc.w,doc.h));
+                let media = CGRect::new(&CGPoint::new(0.,0.), &CGSize::new(w as f64,h as f64));
+                let page_doc = PdfDoc { w,h,scale:doc.scale,pages:vec![] };
+                CGContextBeginPage(raw, &media as *const CGRect as *const c_void);
                 for item in &page.items {
-                    draw_item(&cx, doc, item);
+                    draw_item(&cx, &page_doc, item);
                 }
                 CGContextEndPage(raw);
             }
@@ -436,6 +512,64 @@ pub(crate) mod macos {
 mod tests {
     use super::*;
     use crate::palette;
+
+    #[test]
+    fn srgb_text_and_fill_colors_match_exactly_in_both_pdf_renderers() {
+        let colors=[0xFF0000,0x00FF00,0x0000FF,0xFF00FF,0x00FFFF,0xFFFF00,0xE8F2FF];
+        let pages=colors.into_iter().map(|color|PagePaint {size:None,items:vec![Item::Rect {x:0.,y:0.,w:240.,h:150.,fill:Some(palette::hex(0xFFFFFF)),stroke:None},Item::Rect {x:10.,y:10.,w:40.,h:40.,fill:Some(palette::hex(color)),stroke:None},Item::Text {x:10.,y:65.,w:220.,align:PdfAlign::Left,line:0.,spans:vec![Span {text:"MMMM".into(),font:"Arial".into(),size:60.,bold:true,italic:false,color:palette::hex(color),bg:None,underline:false,strike:false}]}]}).collect();
+        let doc=PdfDoc {w:240.,h:150.,scale:1.,pages};
+        for (name,renderer) in [("native",render as fn(&PdfDoc)->std::io::Result<Vec<u8>>),("portable",crate::pdf_portable::render)] {let pdf=pureoffice_pdf::Pdf::open(renderer(&doc).unwrap()).unwrap();for (i,color) in colors.into_iter().enumerate() {let bm=pdf.render(i,1.).unwrap();let rgb=[(color>>16) as u8,(color>>8) as u8,color as u8];let at=(20*bm.width as usize+20)*4;assert_eq!(&bm.rgba[at..at+3],rgb,"{name} fill {color:06X}");let mut counts=std::collections::HashMap::new();for y in 65..145 {for x in 10..230 {let at=(y*bm.width as usize+x)*4;let pixel=[bm.rgba[at],bm.rgba[at+1],bm.rgba[at+2]];if pixel!=[255,255,255] {*counts.entry(pixel).or_insert(0usize)+=1;}}}let dominant=counts.into_iter().max_by_key(|(_,count)|*count).unwrap();assert_eq!(dominant.0,rgb,"{name} text {color:06X}");assert!(dominant.1>100);}}
+    }
+
+    #[test]
+    fn picture_crop_maps_source_edges_to_frame_without_aspect_fit() {
+        for (w,h,crop) in [(384.,288.,Some([0.125,0.,0.,0.])),(384.,288.,Some([0.25,0.125,0.125,0.25])),(384.,288.,None),(96.,300.,None)] {
+            let [dx,dy,iw,ih]=picture_bounds(w,h,crop).unwrap();let [l,t,r,b]=crop.unwrap_or([0.;4]);
+            for error in [dx+l*iw,dy+t*ih,dx+(1.-r)*iw-w,dy+(1.-b)*ih-h] {assert!(error.abs()<0.0001);}
+        }
+        assert_eq!(picture_bounds(384.,288.,None),Some([-0.,-0.,384.,288.]));
+        for crop in [[f32::NAN,0.,0.,0.],[1.,0.,0.,0.],[-0.1,0.,0.,0.],[0.5,0.,0.5,0.]] {assert_eq!(picture_bounds(384.,288.,Some(crop)),picture_bounds(384.,288.,None));}
+        for (w,h) in [(0.,1.),(1.,-1.),(f32::INFINITY,1.)] {assert!(picture_bounds(w,h,None).is_none());}
+    }
+
+    #[test]
+    fn picture_crop_and_uncropped_stretch_fill_frame_in_both_pdf_renderers() {
+        let source=image::RgbImage::from_fn(8,8,|x,y|image::Rgb(if x==0 {[0,0,255]} else if y<4 {[255,0,0]} else {[0,255,0]}));
+        let mut png=std::io::Cursor::new(vec![]);source.write_to(&mut png,image::ImageFormat::Png).unwrap();let bytes=png.into_inner();
+        let pages=[Some([0.125,0.,0.,0.]),None].into_iter().map(|crop|PagePaint {size:None,items:vec![Item::Rect {x:0.,y:0.,w:180.,h:140.,fill:Some(palette::hex(0xFFFFFF)),stroke:None},Item::Picture {bytes:bytes.clone(),x:20.,y:20.,w:120.,h:90.,crop}]}).collect();
+        let doc=PdfDoc {w:180.,h:140.,scale:1.,pages};
+        for renderer in [render,crate::pdf_portable::render] {
+            let pdf=pureoffice_pdf::Pdf::open(renderer(&doc).unwrap()).unwrap();
+            for page in 0..2 {let bm=pdf.render(page,1.).unwrap();let pixel=|x:usize,y:usize| {let at=(y*bm.width as usize+x)*4;&bm.rgba[at..at+3]};
+                assert_eq!(pixel(138,22),[255,0,0]);assert_eq!(pixel(138,108),[0,255,0]);
+                let left=if page==0 {30} else {22};assert_eq!(pixel(left,22),if page==0 {[255,0,0]} else {[0,0,255]});assert_eq!(pixel(left,108),if page==0 {[0,255,0]} else {[0,0,255]});
+                for y in [22,108] {assert_ne!(pixel(21,y),[255,255,255]);}
+                for (x,y) in [(18,22),(142,22),(22,18),(22,112)] {assert_eq!(pixel(x,y),[255,255,255]);}
+            }
+        }
+    }
+
+    #[test]
+    fn cjk_actual_text_search_distinguishes_unified_characters_from_literal_radicals() {
+        let source="中文 ⽂ office";
+        let run=Span {text:source.into(),font:String::new(),size:16.,bold:false,italic:false,color:palette::hex(0),bg:None,underline:false,strike:false};
+        let doc=PdfDoc {w:400.,h:100.,scale:1.,pages:vec![PagePaint {size:None,items:vec![Item::Text {x:10.,y:10.,w:380.,align:PdfAlign::Left,line:20.,spans:vec![run]}]}]};
+        for render in [render,crate::pdf_portable::render] {
+            let pdf=pureoffice_pdf::Pdf::open(render(&doc).unwrap()).unwrap();
+            assert_eq!(pdf.text(0).trim(),source);assert_eq!(pdf.search("中文").len(),1);assert_eq!(pdf.search("⽂").len(),1);
+        }
+    }
+
+    #[test]
+    fn nested_pdf_clips_restore_state_in_both_renderers() {
+        let rect=|x,y,w,h,color|Item::Rect { x,y,w,h,fill:Some(palette::hex(color)),stroke:None };
+        let doc=PdfDoc { w:100.,h:100.,scale:1.,pages:vec![PagePaint { size:None,items:vec![rect(0.,0.,100.,100.,0xFFFFFF),Item::Clip { x:20.,y:20.,w:20.,h:20.,items:vec![Item::Clip { x:0.,y:0.,w:60.,h:60.,items:vec![rect(0.,0.,80.,80.,0xFF0000)] }] },rect(60.,60.,10.,10.,0x0000FF)] }] };
+        for renderer in [render,crate::pdf_portable::render] {
+            let pdf=pureoffice_pdf::Pdf::open(renderer(&doc).unwrap()).unwrap(); let bm=pdf.render(0,1.).unwrap();
+            let pixel=|x:usize,y:usize| { let at=(y*bm.width as usize+x)*4; &bm.rgba[at..at+3] };
+            assert_eq!(pixel(30,30),[255,0,0]); assert_eq!(pixel(10,10),[255,255,255]); assert_eq!(pixel(45,30),[255,255,255]); assert_eq!(pixel(65,65),[0,0,255]);
+        }
+    }
 
     fn fixture() -> PdfDoc {
         let ink = palette::hex(0x1f2329);

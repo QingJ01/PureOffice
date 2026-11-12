@@ -100,15 +100,35 @@ pub fn card(view: Entity<crate::pdfview::PdfView>, title: &str, cx: &mut Context
 /// Write `bytes` to a temp PDF and hand it to `printing::print_pdf`
 /// (PDFKit on macOS → the system print panel). Runs off the UI thread.
 pub async fn print_bytes(bytes: Arc<Vec<u8>>, title: String, parent: usize, cx: &mut AsyncApp) -> Result<(), String> {
-    let path = cx
+    let snapshot = cx
         .background_executor()
-        .spawn(async move {
-            let dir = std::env::temp_dir().join("pureoffice-print");
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let path = dir.join(format!("preview-{}.pdf", std::process::id()));
-            std::fs::write(&path, &*bytes).map_err(|e| e.to_string())?;
-            Ok::<_, String>(path)
-        })
+        .spawn(async move { PrintSnapshot::new(&bytes).map_err(|e|e.to_string()) })
         .await?;
-    crate::printing::print_pdf(path, title, parent, cx).await
+    crate::printing::print_pdf(snapshot.path(), title, parent, cx).await
+}
+
+struct PrintSnapshot(std::path::PathBuf);
+impl PrintSnapshot {
+    fn new(bytes:&[u8]) -> std::io::Result<Self> {
+        let dir=std::env::temp_dir().join(format!("pureoffice-print-{}",uuid::Uuid::new_v4()));
+        let mut builder=std::fs::DirBuilder::new();
+        #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
+        builder.create(&dir)?; let snapshot=Self(dir);
+        std::fs::write(snapshot.path(),bytes)?;
+        Ok(snapshot)
+    }
+    fn path(&self) -> std::path::PathBuf { self.0.join("snapshot.pdf") }
+}
+impl Drop for PrintSnapshot { fn drop(&mut self) { let _=std::fs::remove_file(self.path()); let _=std::fs::remove_dir(&self.0); } }
+
+#[cfg(test)]
+mod tests {
+    use super::PrintSnapshot;
+    #[test]
+    fn print_snapshots_are_private_distinct_and_cleaned_up() {
+        let a=PrintSnapshot::new(b"first").unwrap(); let b=PrintSnapshot::new(b"second").unwrap();
+        let path=a.path(); assert_ne!(path,b.path()); assert_eq!(std::fs::read(&path).unwrap(),b"first");
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&a.0).unwrap().permissions().mode()&0o777,0o700); }
+        drop(a); assert!(!path.exists()); assert_eq!(std::fs::read(b.path()).unwrap(),b"second");
+    }
 }

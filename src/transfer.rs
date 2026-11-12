@@ -110,7 +110,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// Relative and `file://` image links of an imported file, made absolute.
-fn resolve_images(blocks: &mut [Block], base: &Path) {
+pub(crate) fn resolve_images(blocks: &mut [Block], base: &Path) {
     for b in blocks.iter_mut() {
         resolve_images(&mut b.children, base);
         if let BlockKind::Table(t) = &mut b.kind {

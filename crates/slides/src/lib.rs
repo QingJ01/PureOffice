@@ -6,17 +6,40 @@
 //! shape that was not touched keeps its original XML.
 
 pub mod geom;
+pub mod freeform;
+pub mod paint;
+pub mod shadow;
+pub mod animation;
+mod compatibility;
+pub mod odp;
 pub mod ppt;
+pub mod tables;
+mod inheritance;
+pub mod smartart;
 mod template;
+mod smartart_ooxml;
 pub mod xml;
 
-use pureoffice_opc::{Package, REL, Rel, next_rel_id};
-use std::collections::HashMap;
+use pureoffice_opc::chart::Chart;
+use pureoffice_opc::{FileKind, Package, REL, Rel, next_rel_id};
+use std::collections::{HashMap,HashSet};
 use xml::{El, esc, parse};
 
 pub const EMU_PER_PT: f64 = 12700.;
 const NS: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main""#;
 const SLIDE_CT: &str = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
+const CHART_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+const CHART_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+const DIAGRAM_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+
+fn supported_chart(xml: &str) -> Option<Chart> {
+    let root = pureoffice_opc::xml::parse(xml)?;
+    let types: Vec<&str> = root.find("plotArea")?.children.iter().filter(|n| n.name.ends_with("Chart")).map(|n| n.name.as_str()).collect();
+    if types.len() != 1 || !matches!(types[0], "barChart" | "lineChart" | "pieChart") {
+        return None;
+    }
+    Chart::parse(xml)
+}
 
 pub type Rgb = u32;
 
@@ -83,15 +106,35 @@ impl TextBody {
 }
 
 /// 渐变填充: two or more stops, an angle in degrees, linear (or radial).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Gradient {
     /// (colour, position 0..1)
     pub stops: Vec<(Rgb, f32)>,
     pub angle: f32,
     pub radial: bool,
+    pub alpha: Vec<f32>,
+    pub path_kind: String,
+    pub focus: [f32;4],
+    pub scaled: bool,
+    pub rotate_with_shape: bool,
+    pub unsupported: bool,
 }
 
-/// 阴影: `a:effectLst/a:outerShdw`.
+impl Default for Gradient {
+    fn default() -> Self {Self {stops:vec![],angle:0.,radial:false,alpha:vec![],path_kind:"circle".into(),focus:[0.5;4],scaled:true,rotate_with_shape:true,unsupported:false}}
+}
+
+impl Gradient {
+    pub fn renderable(&self) -> bool {
+        !self.unsupported&&!self.stops.is_empty()&&self.stops.len()<=256&&self.angle.is_finite()
+            &&(!self.radial||matches!(self.path_kind.as_str(),"circle"|"rect"))
+            &&self.stops.iter().all(|(_,p)|p.is_finite()&&(0. ..=1.).contains(p))
+            &&(self.alpha.is_empty()||self.alpha.len()==self.stops.len())&&self.alpha.iter().all(|a|a.is_finite()&&(0. ..=1.).contains(a))
+            &&self.focus.iter().all(|f|f.is_finite()&&f.abs()<=10.)
+    }
+}
+
+/// A single inner or outer DrawingML shadow.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShadowSpec {
     pub color: Rgb,
@@ -100,6 +143,24 @@ pub struct ShadowSpec {
     pub dist: i64,
     /// Degrees.
     pub dir: f32,
+    pub alpha: f32,
+    pub inner: bool,
+    pub rotate_with_shape: bool,
+    pub scale: [f32;2],
+    pub skew: [f32;2],
+    pub align: u8,
+}
+
+pub const SHADOW_ALIGN:[&str;9]=["tl","t","tr","l","ctr","r","bl","b","br"];
+impl Default for ShadowSpec {
+    fn default() -> Self {Self {color:0,blur:0,dist:0,dir:0.,alpha:1.,inner:false,rotate_with_shape:true,scale:[1.;2],skew:[0.;2],align:7}}
+}
+impl ShadowSpec {
+    pub fn renderable(&self) -> bool {
+        self.dir.is_finite()&&self.alpha.is_finite()&&(0. ..=1.).contains(&self.alpha)&&(0..=12_700_000).contains(&self.blur)&&(0..=127_000_000).contains(&self.dist)&&self.align<9
+            &&self.scale.iter().all(|v|v.is_finite()&&v.abs()<=16.)&&self.skew.iter().all(|v|v.is_finite()&&v.abs()<=80.)
+            &&(self.inner||(self.scale[0]*self.scale[1]*(1.-self.skew[0].to_radians().tan()*self.skew[1].to_radians().tan())).abs()>1e-5)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,10 +168,84 @@ pub enum Kind {
     Shape,
     Picture,
     Table,
+    Chart,
+    SmartArt,
     Group,
-    /// Charts, SmartArt, OLE, media: drawn as a frame, kept verbatim.
+    /// Unsupported charts, SmartArt, OLE, media: kept verbatim.
     Other,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagramPart {
+    pub part: String,
+    pub rel_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagramParts {
+    pub data: DiagramPart,
+    pub layout: DiagramPart,
+    pub quick_style: DiagramPart,
+    pub colors: DiagramPart,
+    pub drawing: DiagramPart,
+    pub foreign_text: Option<ForeignSmartArtText>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ForeignTextSpan {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) self_closing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignSmartArtLabel {
+    source_id: String,
+    original: String,
+    text: String,
+    cache_child_id: u32,
+    data_span: ForeignTextSpan,
+    cache_span: ForeignTextSpan,
+}
+
+impl ForeignSmartArtLabel {
+    pub fn source_id(&self) -> &str { &self.source_id }
+    pub fn text(&self) -> &str { &self.text }
+    pub fn cache_child_id(&self) -> u32 { self.cache_child_id }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignSmartArtText {
+    labels: Vec<ForeignSmartArtLabel>,
+    read_only_reason: Option<String>,
+    original_data: String,
+    original_cache: String,
+}
+
+impl ForeignSmartArtText {
+    pub fn labels(&self) -> &[ForeignSmartArtLabel] { &self.labels }
+    pub fn read_only_reason(&self) -> Option<&str> { self.read_only_reason.as_deref() }
+    pub fn editable(&self) -> bool { self.read_only_reason.is_none() && !self.labels.is_empty() }
+    pub fn text(&self) -> String { self.labels.iter().map(|label| label.text.as_str()).collect::<Vec<_>>().join("\n") }
+    pub(crate) fn set_text(&mut self, text: &str) -> Result<(), String> {
+        if let Some(reason) = &self.read_only_reason { return Err(reason.clone()); }
+        let lines: Vec<_> = text.split('\n').collect();
+        if lines.len() != self.labels.len() { return Err(format!("必须保留 {} 行文字，不可增删节点 / Keep exactly {} text lines; nodes cannot be added or removed", self.labels.len(), self.labels.len())); }
+        if lines.iter().any(|line| line.contains('\r') || line.chars().any(|c| !xml_text_char(c))) { return Err("文字包含不支持的换行或 XML 控制字符 / Text contains an unsupported newline or XML control character".into()); }
+        for (label, text) in self.labels.iter_mut().zip(lines) { label.text = text.into(); }
+        Ok(())
+    }
+    pub(crate) fn readonly(reason: impl Into<String>) -> Self { Self { labels: vec![], read_only_reason: Some(reason.into()), original_data:String::new(), original_cache:String::new() } }
+    pub(crate) fn new_editable(labels: Vec<ForeignSmartArtLabel>, original_data:String, original_cache:String) -> Self { Self { labels, read_only_reason: None, original_data, original_cache } }
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if let Some(reason) = &self.read_only_reason { return Err(reason.clone()); }
+        if !(1..=32).contains(&self.labels.len()) { return Err("外来图示文字数量超出可编辑范围 / Foreign diagram text count is outside the editable range".into()); }
+        if self.labels.iter().any(|label| label.text.contains('\n') || label.text.contains('\r') || label.text.chars().any(|c| !xml_text_char(c))) { return Err("外来图示文字包含无效 XML 字符 / Foreign diagram text contains invalid XML characters".into()); }
+        Ok(())
+    }
+}
+
+fn xml_text_char(c: char) -> bool { let n=c as u32;matches!(n,0x9|0xA|0xD|0x20..=0xD7FF|0xE000..=0xFFFD|0x10000..=0x10FFFF)&&!(n>=0x10000&&n&0xFFFF>=0xFFFE) }
 
 #[derive(Clone, Debug)]
 pub struct Shape {
@@ -130,11 +265,16 @@ pub struct Shape {
     pub fill: Option<Rgb>,
     /// 渐变填充; takes precedence over `fill` when set.
     pub fill_grad: Option<Gradient>,
+    pub original_gradient: Option<Gradient>,
+    pub original_shadow: Option<ShadowSpec>,
+    pub shadow_changed: bool,
     /// 外阴影.
     pub shadow: Option<ShadowSpec>,
     /// 自由曲线 (`a:custGeom`): polyline in normalized frame coordinates
     /// (0..1 of the shape's box); cubic segments keep only their endpoints.
     pub path: Option<Vec<(f32, f32)>>,
+    /// Editable DrawingML freeform geometry; `path` remains for compatibility.
+    pub freeform: Option<freeform::Geometry>,
     pub line: Option<(Rgb, f32)>,
     /// An arrowhead at the line's end (a:tailEnd).
     pub arrow: bool,
@@ -143,11 +283,18 @@ pub struct Shape {
     pub ph: Option<(String, Option<u32>)>,
     /// Picture: the media part.
     pub image: Option<String>,
+    pub chart: Option<Chart>,
+    pub chart_part: Option<String>,
+    pub smart_art: Option<smartart::SmartArt>,
+    pub diagram_parts: Option<DiagramParts>,
     /// Picture made here: its relationship id in the slide's rels.
     pub embed: Option<String>,
     pub table: Vec<Vec<TextBody>>,
     /// Column widths in EMU (`a:gridCol/@w`); empty = evenly divided.
     pub table_cols: Vec<i64>,
+    pub table_rows: Vec<i64>,
+    pub table_cells: Vec<Vec<tables::CellStyle>>,
+    pub table_losses: Vec<String>,
     pub children: Vec<Shape>,
     /// The original XML ("" for shapes made here).
     raw: String,
@@ -158,7 +305,7 @@ pub struct Shape {
 
 impl Shape {
     pub fn new(id: u32, name: &str, geom: &str, (x, y, w, h): (i64, i64, i64, i64)) -> Shape {
-        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, shadow: None, path: None, line: None, arrow: false, text: None, ph: None, image: None, embed: None, table: vec![], table_cols: vec![], children: vec![], raw: String::new(), dirty: true, restyled: true }
+        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, text: None, ph: None, image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
     }
 
     /// A shape kept verbatim from `xml` (used for tests and for shapes the model
@@ -169,6 +316,30 @@ impl Shape {
         s.dirty = false;
         s.restyled = false;
         s
+    }
+
+    pub fn set_foreign_smartart_text(&mut self, text: &str) -> Result<bool, String> {
+        let mut next=self.diagram_parts.as_ref().and_then(|p|p.foreign_text.as_ref()).cloned().ok_or_else(||"所选对象不是外来图示文字 / selection has no foreign diagram text model".to_string())?;
+        next.set_text(text)?;
+        if self.diagram_parts.as_ref().and_then(|p|p.foreign_text.as_ref())==Some(&next) { return Ok(false); }
+        next.validate()?;
+        let updates:Vec<_>=next.labels.iter().map(|label|(label.cache_child_id,label.text.clone())).collect();
+        let mut indexes=Vec::new();
+        for (id,_) in &updates {
+            let Some(index)=self.children.iter().position(|child|child.id==*id&&child.text.as_ref().is_some_and(|t|t.paras.len()==1&&t.paras[0].runs.len()==1)) else { return Err("缓存文字形状已改变，拒绝部分编辑 / cached text mapping changed; edit rejected atomically".into()); };
+            indexes.push(index);
+        }
+        for (index,(_,value)) in indexes.into_iter().zip(updates) { self.children[index].text.as_mut().unwrap().paras[0].runs[0].text=value;self.children[index].dirty=true; }
+        self.diagram_parts.as_mut().unwrap().foreign_text=Some(next);
+        self.dirty=true;
+        Ok(true)
+    }
+
+    pub fn picture_crop(&self)->Option<[f32;4]> {
+        let root=parse(&self.raw)?;let rect=root.find("srcRect")?;
+        let mut crop=[0.;4];
+        for (i,key) in ["l","t","r","b"].iter().enumerate() {crop[i]=rect.attr(key).unwrap_or("0").parse::<f32>().ok()?/100000.;if !crop[i].is_finite()||!(0. ..=1.).contains(&crop[i]) {return None;}}
+        (crop[0]+crop[2]<1.&&crop[1]+crop[3]<1.).then_some(crop)
     }
 }
 
@@ -232,6 +403,7 @@ pub struct Slide {
     pub shapes: Vec<Shape>,
     pub bg: Option<Rgb>,
     pub transition: Transition,
+    pub animations: animation::Animations,
     pub dirty: bool,
     src: String,
     /// 备注: the notes page's body text, paragraphs joined by '\n'.
@@ -283,8 +455,12 @@ struct PhInfo {
     sizes: Vec<f32>,
     aligns: Vec<Option<Align>>,
     anchor: Option<Anchor>,
+    bolds:Vec<Option<bool>>,
+    colors:Vec<Option<Rgb>>,
+    bullets:Vec<Option<bool>>,
 }
 
+#[derive(Clone)]
 pub struct Presentation {
     pub pkg: Package,
     pub size: (i64, i64),
@@ -330,7 +506,34 @@ impl Presentation {
                 p.slides.push(slide);
             }
         }
+        p.mark_shared_foreign_diagrams();
         Ok(p)
+    }
+
+    fn mark_shared_foreign_diagrams(&mut self) {
+        let mut owners=HashMap::<String,usize>::new();
+        for slide in &self.slides {
+            let mut stack:Vec<_>=slide.shapes.iter().collect();
+            while let Some(shape)=stack.pop() {
+                if let Some(parts)=&shape.diagram_parts {
+                    *owners.entry(parts.data.part.clone()).or_default()+=1;
+                    *owners.entry(parts.drawing.part.clone()).or_default()+=1;
+                }
+                stack.extend(shape.children.iter());
+            }
+        }
+        for slide in &mut self.slides {
+            let mut stack:Vec<_>=slide.shapes.iter_mut().collect();
+            while let Some(shape)=stack.pop() {
+                if let Some(parts)=&mut shape.diagram_parts
+                    && (owners.get(&parts.data.part).copied().unwrap_or(0)>1||owners.get(&parts.drawing.part).copied().unwrap_or(0)>1)
+                    && let Some(model)=&mut parts.foreign_text
+                {
+                    model.read_only_reason=Some("图示数据或缓存绘图由多个图框共享，保持只读 / shared diagram data or cached drawing part; preserved read-only".into());
+                }
+                stack.extend(shape.children.iter_mut());
+            }
+        }
     }
 
     fn layout_of(&self, part: &str) -> Option<String> {
@@ -351,13 +554,16 @@ impl Presentation {
             if let Some(tree) = root.path(&["cSld", "spTree"]) {
                 for sp in tree.els("sp") {
                     let Some(ph) = sp.path(&["nvSpPr", "nvPr", "ph"]) else { continue };
+                    let t = ph.attr("type").unwrap_or("").to_string();let base=root.el("txStyles").and_then(|tx|tx.el(["titleStyle","bodyStyle","otherStyle"][ph_kind(&t)]));let own=sp.path(&["txBody","lstStyle"]);
                     let info = PhInfo {
                         xfrm: sp.path(&["spPr", "xfrm"]).and_then(xfrm),
                         sizes: sp.path(&["txBody", "lstStyle"]).map(lvl_sizes).unwrap_or_default(),
                         aligns: sp.path(&["txBody", "lstStyle"]).map(lvl_aligns).unwrap_or_default(),
                         anchor: sp.path(&["txBody", "bodyPr"]).and_then(|b| b.attr("anchor")).map(anchor),
+                        bolds:(1..=9).map(|l|[own,base].into_iter().flatten().find_map(|x|x.el(&format!("lvl{l}pPr")).and_then(|p|p.el("defRPr")).and_then(|r|r.attr("b")).map(|v|matches!(v,"1"|"true")))).collect(),
+                        colors:(1..=9).map(|l|[own,base].into_iter().flatten().find_map(|x|x.el(&format!("lvl{l}pPr")).and_then(|p|p.el("defRPr")).and_then(|r|fill(r,&self.theme)))).collect(),
+                        bullets:(1..=9).map(|l|[own,base].into_iter().flatten().find_map(|x|x.el(&format!("lvl{l}pPr")).and_then(|p|if p.el("buNone").is_some() {Some(false)}else if p.el("buChar").is_some()||p.el("buAutoNum").is_some() {Some(true)}else {None}))).collect(),
                     };
-                    let t = ph.attr("type").unwrap_or("").to_string();
                     if let Some(idx) = ph.attr("idx") {
                         map.entry(format!("idx:{idx}")).or_insert(info.clone());
                     }
@@ -367,6 +573,12 @@ impl Presentation {
             if let Some(tx) = root.el("txStyles") {
                 let s = |n: &str| tx.el(n).map(lvl_sizes).unwrap_or_default();
                 self.styles.insert(part.to_string(), [s("titleStyle"), s("bodyStyle"), s("otherStyle")]);
+                for (name,kind) in [("titleStyle","title"),("bodyStyle","body"),("otherStyle","other")] {if let Some(style)=tx.el(name) {map.entry(kind.into()).or_insert_with(||PhInfo {
+                    sizes:lvl_sizes(style),aligns:lvl_aligns(style),
+                    bolds:(1..=9).map(|l|style.el(&format!("lvl{l}pPr")).and_then(|p|p.el("defRPr")).and_then(|r|r.attr("b")).map(|v|matches!(v,"1"|"true"))).collect(),
+                    colors:(1..=9).map(|l|style.el(&format!("lvl{l}pPr")).and_then(|p|p.el("defRPr")).and_then(|r|fill(r,&self.theme))).collect(),
+                    bullets:(1..=9).map(|l|style.el(&format!("lvl{l}pPr")).and_then(|p|if p.el("buNone").is_some() {Some(false)} else if p.el("buChar").is_some()||p.el("buAutoNum").is_some() {Some(true)} else {None})).collect(),..Default::default()
+                });}}
             }
         }
         self.phs.insert(part.to_string(), map);
@@ -380,12 +592,13 @@ impl Presentation {
         for p in [&layout, &master].into_iter().flatten() {
             self.load_phs(p);
         }
-        let ctx = Ctx { theme: &self.theme, layout: layout.as_ref().and_then(|l| self.phs.get(l)), master: master.as_ref().and_then(|m| self.phs.get(m)), styles: master.as_ref().and_then(|m| self.styles.get(m)), rels: self.pkg.rels(part) };
+        let ctx = Ctx { theme: &self.theme, layout: layout.as_ref().and_then(|l| self.phs.get(l)), master: master.as_ref().and_then(|m| self.phs.get(m)), styles: master.as_ref().and_then(|m| self.styles.get(m)), rels: self.pkg.rels(part), pkg: &self.pkg };
         let bg = root.path(&["cSld", "bg", "bgPr"]).and_then(|b| fill(b, &self.theme));
-        let shapes = root.path(&["cSld", "spTree"]).map(|t| t.kids.iter().filter_map(|k| read_shape(k, &src, &ctx)).collect()).unwrap_or_default();
+        let shapes:Vec<Shape> = root.path(&["cSld", "spTree"]).map(|t| t.kids.iter().filter_map(|k| read_shape(k, &src, &ctx)).collect()).unwrap_or_default();
         let transition = read_transition(&root);
+        let animations = animation::read(&root,&shapes);
         let notes = self.pkg.rels(part).into_iter().find(|r| r.short_kind() == "notesSlide").and_then(|r| self.pkg.text(&r.target)).and_then(|x| parse(&x).and_then(|n| notes_body(&n).map(|b| b.els("p").map(|p| p.find_all_text()).collect::<Vec<_>>().join("\n")))).unwrap_or_default();
-        Ok(Slide { part: part.into(), layout, shapes, bg, transition, dirty: false, src, notes, notes_dirty: false })
+        Ok(Slide { part: part.into(), layout, shapes, bg, transition, animations, dirty: false, src, notes, notes_dirty: false })
     }
 
     /// Effective background of slide `ix` (slide, then layout and master, else white).
@@ -417,6 +630,14 @@ impl Presentation {
         }
     }
 
+    /// Turn a template package opened for editing into a regular presentation.
+    pub fn copy_from_template(&mut self) {
+        self.pkg.content_types.overrides.insert(
+            self.main.clone(),
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml".into(),
+        );
+    }
+
     pub fn layouts(&self) -> Vec<(String, String)> {
         let mut out = vec![];
         let masters: Vec<String> = self.pkg.rels(&self.main).into_iter().filter(|r| r.short_kind() == "slideMaster").map(|r| r.target).collect();
@@ -433,21 +654,22 @@ impl Presentation {
     /// title and body placeholders become empty text shapes.
     pub fn add_slide(&mut self, after: Option<usize>, layout: Option<&str>) -> usize {
         let layouts = self.layouts();
-        let layout = layout.map(String::from).or_else(|| layouts.iter().find(|l| l.1.contains("Title and Content") || l.1.contains("标题和内容")).or(layouts.get(1)).or(layouts.first()).map(|l| l.0.clone()));
+        let layout = layout.map(String::from).or_else(||self.insertion_layout(after)).or_else(|| layouts.iter().find(|l| l.1.contains("Title and Content") || l.1.contains("标题和内容")).or(layouts.get(1)).or(layouts.first()).map(|l| l.0.clone()));
         let part = self.pkg.free_name("ppt/slides", "slide", "xml");
         let mut tree = String::new();
-        if let Some(l) = layout.as_deref().and_then(|l| self.pkg.text(l)).and_then(|x| parse(&x)) {
+        let mut source=layout.as_deref().and_then(|l|self.pkg.text(l)).and_then(|x|parse(&x));
+        if source.as_ref().and_then(|r|r.path(&["cSld","spTree"])).is_some_and(|t|!t.els("sp").any(|s|s.path(&["nvSpPr","nvPr","ph"]).is_some()))&&let Some(master)=layout.as_deref().and_then(|l|self.master_of(l))&&let Some(id)=master.strip_prefix("ppt/slideMasters/legacyMaster").and_then(|s|s.strip_suffix(".xml"))&&self.pkg.get(&format!("pureoffice/legacy-ppt-master-{id}.bin")).is_some() {source=self.pkg.text(&master).and_then(|x|parse(&x));}
+        if let Some(l) = source {
             let mut id = 2;
             for sp in l.path(&["cSld", "spTree"]).map(|t| t.els("sp").collect::<Vec<_>>()).unwrap_or_default() {
                 let Some(ph) = sp.path(&["nvSpPr", "nvPr", "ph"]) else { continue };
-                let t = ph.attr("type").unwrap_or("body");
+                let t = ph.attr("type").unwrap_or("obj");
                 if !matches!(t, "title" | "ctrTitle" | "body" | "subTitle" | "obj") {
                     continue;
                 }
                 let idx = ph.attr("idx").map(|i| format!(r#" idx="{i}""#)).unwrap_or_default();
-                let ty = if t == "body" && idx.is_empty() { String::new() } else { format!(r#" type="{t}""#) };
-                let ty = if t == "obj" || t == "body" { ty.replace(r#" type="obj""#, "").replace(r#" type="body""#, "") } else { ty };
-                tree.push_str(&format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="{}"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph{ty}{idx}/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="zh-CN"/></a:p></p:txBody></p:sp>"#, esc(sp.path(&["nvSpPr", "cNvPr"]).and_then(|c| c.attr("name")).unwrap_or("Placeholder"))));
+                let ty = format!(r#" type="{t}""#);
+                tree.push_str(&format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="{}"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph{ty}{idx}/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr/><a:t></a:t></a:r><a:endParaRPr lang="zh-CN"/></a:p></p:txBody></p:sp>"#, esc(sp.path(&["nvSpPr", "cNvPr"]).and_then(|c| c.attr("name")).unwrap_or("Placeholder"))));
                 id += 1;
             }
         }
@@ -485,9 +707,40 @@ impl Presentation {
         let part = self.pkg.free_name("ppt/slides", "slide", "xml");
         let bytes = self.pkg.get(&s.part).map(|b| b.to_vec()).unwrap_or_default();
         self.pkg.put(&part, bytes, Some(SLIDE_CT));
-        let rels = self.pkg.rels(&s.part);
+        let mut rels = self.pkg.rels(&s.part);
+        let mut copies=HashMap::new();
+        for rel in &rels {
+            if rel.external || !matches!(rel.short_kind(),"chart"|"diagramData"|"diagramLayout"|"diagramQuickStyle"|"diagramColors"|"diagramDrawing") || copies.contains_key(&rel.target) { continue; }
+            let Some(bytes)=self.pkg.get(&rel.target).map(<[u8]>::to_vec) else {continue};
+            let (dir,file)=rel.target.rsplit_once('/').unwrap_or(("",rel.target.as_str())); let (stem,ext)=file.rsplit_once('.').unwrap_or((file,"xml"));
+            let target=self.pkg.free_name(dir,stem.trim_end_matches(|c:char|c.is_ascii_digit()),ext); let ct=self.pkg.content_type(&rel.target).map(str::to_string);
+            self.pkg.put(&target,bytes,ct.as_deref()); copies.insert(rel.target.clone(),target);
+        }
+        for (old,new) in &copies {
+            let mut nested=self.pkg.rels(old); for rel in &mut nested { if !rel.external && let Some(target)=copies.get(&rel.target) {rel.target=target.clone();} }
+            self.pkg.set_rels(new,&nested);
+        }
+        for rel in &mut rels { if !rel.external && let Some(target)=copies.get(&rel.target) {rel.target=target.clone();} }
         self.pkg.set_rels(&part, &rels.into_iter().filter(|r| r.short_kind() != "notesSlide").collect::<Vec<_>>());
         let mut copy = s;
+        if copy.animations.editable()&&!copy.animations.effects.is_empty() {
+            fn collect(shapes:&[Shape],ids:&mut Vec<u32>) {for s in shapes {ids.push(s.id);if s.diagram_parts.is_none(){collect(&s.children,ids);}}}
+            let mut ids=vec![];collect(&copy.shapes,&mut ids);
+            let base=ids.iter().copied().max().unwrap_or(1).saturating_add(1);
+            let map:HashMap<_,_>=ids.iter().copied().enumerate().filter_map(|(i,id)|base.checked_add(i as u32).map(|new|(id,new))).collect();
+            if map.len()==ids.len() {
+                fn change(shapes:&mut [Shape],map:&HashMap<u32,u32>) {for s in shapes {if let Some(id)=map.get(&s.id){s.id = *id;}s.raw=animation::remap_xml(&s.raw,map);if s.diagram_parts.is_none(){change(&mut s.children,map);}}}
+                change(&mut copy.shapes,&map);copy.src=animation::remap_xml(&copy.src,&map);
+                for a in &mut copy.animations.effects {a.shape=map[&a.shape];}
+                copy.animations.dirty=true;copy.dirty=true;
+            }
+        }
+        fn remap(shapes:&mut [Shape],parts:&HashMap<String,String>) { for shape in shapes {
+            if let Some(part)=&mut shape.chart_part && let Some(new)=parts.get(part) {*part=new.clone();}
+            if let Some(p)=&mut shape.diagram_parts {for part in [&mut p.data,&mut p.layout,&mut p.quick_style,&mut p.colors,&mut p.drawing] {if let Some(new)=parts.get(&part.part) {part.part=new.clone();}}}
+            remap(&mut shape.children,parts);
+        } }
+        remap(&mut copy.shapes,&copies);
         copy.part = part;
         copy.notes_dirty = !copy.notes.is_empty();
         self.slides.insert(ix + 1, copy);
@@ -510,6 +763,61 @@ impl Presentation {
         (part, id)
     }
 
+    /// Insert an editable native chart on slide `ix`; returns its shape id.
+    pub fn add_chart(&mut self, ix: usize, chart: Chart) -> u32 {
+        let part = self.pkg.free_name("ppt/charts", "chart", "xml");
+        self.pkg.put(&part, chart.to_xml(), Some(CHART_CT));
+        let slide = self.slides[ix].part.clone();
+        let mut rels = self.pkg.rels(&slide);
+        let rid = next_rel_id(&rels);
+        rels.push(Rel { id: rid.clone(), kind: format!("{REL}/chart"), target: part.clone(), external: false });
+        self.pkg.set_rels(&slide, &rels);
+        let id = self.next_shape_id(ix);
+        let mut shape = Shape::new(id, &format!("Chart {id}"), "rect", (1524000, 1524000, 6096000, 3657600));
+        shape.kind = Kind::Chart;
+        shape.chart = Some(chart);
+        shape.chart_part = Some(part);
+        shape.embed = Some(rid);
+        self.slides[ix].shapes.push(shape);
+        self.slides[ix].dirty = true;
+        id
+    }
+
+    /// Insert editable native SmartArt on slide `ix`; returns its shape id.
+    pub fn add_smart_art(&mut self, ix: usize, art: smartart::SmartArt) -> u32 {
+        let slide = self.slides[ix].part.clone();
+        let (x, y, w, h) = (1524000, 1524000, 6096000, 3657600);
+        let parts = smartart_ooxml::create(&mut self.pkg, &slide, &art, w, h);
+        let id = self.next_shape_id(ix);
+        let mut shape = Shape::new(id, &format!("SmartArt {id}"), "rect", (x, y, w, h));
+        shape.kind = Kind::SmartArt;
+        shape.smart_art = Some(art);
+        shape.diagram_parts = Some(parts);
+        self.slides[ix].shapes.push(shape);
+        self.slides[ix].dirty = true;
+        id
+    }
+
+    pub fn remove_chart(&mut self, ix: usize, id: u32) -> bool {
+        let Some(slide) = self.slides.get_mut(ix) else { return false };
+        let Some(at) = slide.shapes.iter().position(|s| s.id == id && s.kind == Kind::Chart) else { return false };
+        let shape = slide.shapes.remove(at);
+        slide.dirty = true;
+        if let Some(rid) = shape.embed
+            && !slide.shapes.iter().any(|s| s.embed.as_deref() == Some(&rid))
+        {
+            let mut rels = self.pkg.rels(&slide.part);
+            rels.retain(|r| r.id != rid);
+            self.pkg.set_rels(&slide.part, &rels);
+        }
+        if let Some(part) = shape.chart_part
+            && !self.slides.iter().flat_map(|s| &s.shapes).any(|s| s.chart_part.as_deref() == Some(&part))
+        {
+            self.pkg.remove(&part);
+        }
+        true
+    }
+
     pub fn next_shape_id(&self, ix: usize) -> u32 {
         fn max(v: &[Shape]) -> u32 {
             v.iter().map(|s| s.id.max(max(&s.children))).max().unwrap_or(1)
@@ -517,20 +825,69 @@ impl Presentation {
         max(&self.slides[ix].shapes) + 1
     }
 
-    pub fn save(&mut self) -> Vec<u8> {
+    pub fn save(&mut self) -> Result<Vec<u8>, String> {
+        fn prepare(shapes: &[Shape], seen: &mut HashSet<String>, writes: &mut Vec<(String,Vec<u8>,String,Vec<u8>)>) -> Result<(),String> {
+            for shape in shapes {
+                if let Some(parts)=&shape.diagram_parts
+                    && let Some((data_part,data,drawing_part,drawing))=smartart_ooxml::prepare_foreign_text(parts)?
+                {
+                    if !seen.insert(data_part.clone()) || !seen.insert(drawing_part.clone()) { return Err("外来图示数据或缓存部件由多个可编辑图框共享 / foreign diagram data or cache part is shared by editable frames".into()); }
+                    writes.push((data_part,data,drawing_part,drawing));
+                }
+                prepare(&shape.children,seen,writes)?;
+            }
+            Ok(())
+        }
+        let prepared = (|| {
+            let mut seen=HashSet::new();
+            let mut writes=Vec::new();
+            for slide in &self.slides { prepare(&slide.shapes,&mut seen,&mut writes)?; }
+            Ok::<_,String>(writes)
+        })();
+        let foreign_writes=prepared?;
+        for (data_part,data,drawing_part,drawing) in foreign_writes {
+            self.pkg.put(&data_part,data,Some("application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"));
+            self.pkg.put(&drawing_part,drawing,Some("application/vnd.ms-office.drawingml.diagramDrawing+xml"));
+        }
         for i in 0..self.slides.len() {
             if self.slides[i].notes_dirty {
                 self.write_notes(i);
                 self.slides[i].notes_dirty = false;
             }
         }
+        fn write_charts(pkg: &mut Package, shapes: &[Shape]) {
+            for sh in shapes {
+                if let (Some(part), Some(chart)) = (&sh.chart_part, &sh.chart)
+                    && pkg.text(part).and_then(|xml| supported_chart(&xml)).as_ref() != Some(chart)
+                {
+                    pkg.put(part, chart.to_xml(), Some(CHART_CT));
+                }
+                write_charts(pkg, &sh.children);
+            }
+        }
+        fn write_smart_art(pkg: &mut Package, shapes: &mut [Shape]) {
+            for sh in shapes {
+                if let (Some(art), Some(parts)) = (&sh.smart_art, &sh.diagram_parts)
+                    && smartart_ooxml::valid_parts(pkg, parts)
+                    && smartart_ooxml::layout(pkg, parts).is_some()
+                    && smartart_ooxml::model(pkg, parts).as_ref() != Some(art)
+                {
+                    smartart_ooxml::write(pkg, parts, art, sh.w, sh.h);
+                }
+                write_smart_art(pkg, &mut sh.children);
+            }
+        }
         for s in &mut self.slides {
-            if !s.dirty {
+            s.animations.reconcile(&s.shapes);
+            write_charts(&mut self.pkg, &s.shapes);
+            write_smart_art(&mut self.pkg, &mut s.shapes);
+            if !s.dirty&&!s.animations.dirty {
                 continue;
             }
             let xml = write_slide(s, &self.pkg);
             self.pkg.put(&s.part, xml.clone(), Some(SLIDE_CT));
             s.src = xml;
+            s.animations.dirty=false;
             for sh in &mut s.shapes {
                 sh.dirty = false;
             }
@@ -540,7 +897,23 @@ impl Presentation {
             self.write_order();
             self.order_dirty = false;
         }
-        self.pkg.write()
+        Ok(self.pkg.write())
+    }
+
+    /// Save to a supported presentation format, normalizing the main content type.
+    pub fn save_as(&mut self, kind: FileKind) -> Result<Vec<u8>, String> {
+        if let Some(e)=self.compatibility_report(kind).error() {return Err(e);}
+        let content_type = match kind {
+            FileKind::Pptx => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"),
+            FileKind::Pptm => Some("application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"),
+            FileKind::Potx => Some("application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"),
+            FileKind::Ppsx => Some("application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml"),
+            FileKind::Ppt => {let bytes=ppt::export(self);ppt::validate_export(&bytes)?;return Ok(bytes);}
+            _ => return Err(format!("Unsupported presentation output format: .{}", kind.ext())),
+        };
+        self.save()?;
+        if let Some(content_type) = content_type { self.pkg.content_types.overrides.insert(self.main.clone(), content_type.into()); }
+        Ok(self.pkg.write())
     }
 
     /// Write slide `ix`'s notes: replace the body text of its notes page,
@@ -660,6 +1033,7 @@ struct Ctx<'a> {
     master: Option<&'a HashMap<String, PhInfo>>,
     styles: Option<&'a [Vec<f32>; 3]>,
     rels: Vec<Rel>,
+    pkg: &'a Package,
 }
 
 impl Ctx<'_> {
@@ -805,7 +1179,7 @@ fn read_text(tb: &El, ctx: &Ctx, ph: Option<(&str, Option<u32>)>, style_color: O
             let level = ppr.and_then(|x| x.int("lvl")).unwrap_or(0).clamp(0, 8) as u8;
             let own_align = tb.el("lstStyle").map(lvl_aligns).and_then(|v| v.get(level as usize).copied().flatten());
             let align = ppr.and_then(|x| x.attr("algn")).map(align_of).or(own_align).or_else(|| infos.iter().find_map(|i| i.aligns.get(level as usize).copied().flatten())).unwrap_or_default();
-            let bullet = ppr.is_some_and(|x| x.el("buChar").is_some() || x.el("buAutoNum").is_some()) || (kind == 1 && ph.is_some_and(|p| p.0 == "body" || p.0.is_empty() || p.0 == "obj") && !ppr.is_some_and(|x| x.el("buNone").is_some()));
+            let bullet = if ppr.is_some_and(|x|x.el("buNone").is_some()) {false}else if ppr.is_some_and(|x|x.el("buChar").is_some()||x.el("buAutoNum").is_some()) {true}else {infos.iter().find_map(|i|i.bullets.get(level as usize).copied().flatten()).unwrap_or(kind==1&&ph.is_some_and(|p|p.0=="body"||p.0.is_empty()||p.0=="obj"))};
             let runs = p
                 .kids
                 .iter()
@@ -815,10 +1189,10 @@ fn read_text(tb: &El, ctx: &Ctx, ph: Option<(&str, Option<u32>)>, style_color: O
                         Some(Run {
                             text: r.el("t").map(|t| t.text.clone()).unwrap_or_default(),
                             size: rp.and_then(|x| x.int("sz")).map(|s| s as f32 / 100.),
-                            bold: rp.and_then(|x| x.attr("b")).is_some_and(|v| v == "1" || v == "true"),
+                            bold: rp.and_then(|x| x.attr("b")).map(|v|v=="1"||v=="true").or_else(||infos.iter().find_map(|i|i.bolds.get(level as usize).copied().flatten())).unwrap_or(false),
                             italic: rp.and_then(|x| x.attr("i")).is_some_and(|v| v == "1" || v == "true"),
                             underline: rp.and_then(|x| x.attr("u")).is_some_and(|v| v != "none"),
-                            color: rp.and_then(|x| fill(x, ctx.theme)),
+                            color: rp.and_then(|x| fill(x, ctx.theme)).or_else(||infos.iter().find_map(|i|i.colors.get(level as usize).copied().flatten())),
                             font: rp.and_then(|x| x.el("ea").or_else(|| x.el("latin"))).and_then(|f| f.attr("typeface")).filter(|t| !t.starts_with('+')).map(str::to_string),
                         })
                     }
@@ -826,7 +1200,7 @@ fn read_text(tb: &El, ctx: &Ctx, ph: Option<(&str, Option<u32>)>, style_color: O
                     _ => None,
                 })
                 .collect();
-            Para { runs, align, level, bullet, def_size: size_at(level as usize) }
+            Para { runs, align, level, bullet, def_size: ppr.and_then(|p|p.el("defRPr")).and_then(|r|r.int("sz")).filter(|s|*s>0).map(|s|s as f32/100.).unwrap_or_else(||size_at(level as usize)) }
         })
         .collect();
     TextBody { paras, anchor, scale, color: style_color.or_else(|| ctx.theme.color("tx1")).unwrap_or(0) }
@@ -862,13 +1236,14 @@ fn read_cust_geom(sppr: Option<&El>) -> Option<Vec<(f32, f32)>> {
 /// `a:gradFill` → Gradient (stops + linear angle / radial flag).
 fn read_grad(sppr: Option<&El>, theme: &Theme) -> Option<Gradient> {
     let g = sppr?.el("gradFill")?;
+    let mut alpha=Vec::new();
     let stops: Vec<(Rgb, f32)> = g
         .el("gsLst")
         .map(|l| {
             l.els("gs")
                 .filter_map(|gs| {
                     let pos = gs.int("pos").map(|p| p as f32 / 100000.).unwrap_or(0.);
-                    color(gs, theme).map(|c| (c, pos))
+                    color(gs, theme).map(|c| {alpha.push(color_alpha(gs));(c,pos)})
                 })
                 .collect()
         })
@@ -877,19 +1252,30 @@ fn read_grad(sppr: Option<&El>, theme: &Theme) -> Option<Gradient> {
         return None;
     }
     let angle = g.el("lin").and_then(|l| l.int("ang")).map(|a| a as f32 / 60000.).unwrap_or(0.);
-    Some(Gradient { stops, angle, radial: g.el("path").is_some() })
+    let path=g.el("path");let focus=path.and_then(|p|p.el("fillToRect"));
+    Some(Gradient { stops,alpha,angle,radial:path.is_some(),path_kind:path.and_then(|p|p.attr("path")).unwrap_or("circle").into(),
+        focus:if path.is_none() {[0.5;4]} else {["l","t","r","b"].map(|k|focus.and_then(|e|e.int(k)).unwrap_or(0) as f32/100000.)},
+        scaled:g.el("lin").and_then(|l|l.attr("scaled")).is_some_and(|v|matches!(v,"1"|"true")),rotate_with_shape:!matches!(g.attr("rotWithShape"),Some("0"|"false")),
+        unsupported:g.el("tileRect").is_some()||g.attr("flip").is_some_and(|v|v!="none") })
 }
 
-/// `a:effectLst/a:outerShdw` → ShadowSpec.
+fn color_alpha(e:&El) -> f32 {
+    let Some(c)=e.kids.iter().find(|c|matches!(c.local(),"srgbClr"|"schemeClr"|"sysClr"|"prstClr")) else {return 1.};
+    let mut alpha=1.;for m in &c.kids {let v=m.int("val").unwrap_or(0) as f32/100000.;match m.local() {"alpha"=>alpha=v,"alphaMod"=>alpha*=v,"alphaOff"=>alpha+=v,_=>{}}}alpha.clamp(0.,1.)
+}
+
 fn read_shadow(sppr: Option<&El>, theme: &Theme) -> Option<ShadowSpec> {
-    let sh = sppr?.el("effectLst")?.el("outerShdw")?;
-    let color = sh.el("srgbClr").and_then(|c| c.attr("val")).and_then(|v| u32::from_str_radix(v, 16).ok()).unwrap_or(0);
-    let _ = theme;
+    let effects=sppr?.el("effectLst")?;
+    let sh=effects.el("innerShdw").or_else(||effects.el("outerShdw"))?;
     Some(ShadowSpec {
-        color,
+        color:color(sh,theme).unwrap_or(0),alpha:color_alpha(sh),inner:sh.local()=="innerShdw",
         blur: sh.int("blurRad").unwrap_or(0),
         dist: sh.int("dist").unwrap_or(0),
-        dir: sh.int("dir").map(|d| d as f32 / 60000.).unwrap_or(45.),
+        dir: sh.int("dir").map(|d| d as f32 / 60000.).unwrap_or(0.),
+        rotate_with_shape:!matches!(sh.attr("rotWithShape"),Some("0"|"false")),
+        scale:["sx","sy"].map(|k|sh.int(k).unwrap_or(100000) as f32/100000.),
+        skew:["kx","ky"].map(|k|sh.int(k).unwrap_or(0) as f32/60000.),
+        align:SHADOW_ALIGN.iter().position(|v|Some(*v)==sh.attr("algn")).unwrap_or(7) as u8,
     })
 }
 
@@ -917,11 +1303,15 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
     let flag = |a: &str| own_xfrm.and_then(|x| x.attr(a)).is_some_and(|v| v == "1" || v == "true");
     let (flip_h, flip_v) = (flag("flipH"), flag("flipV"));
     let arrow = ln.and_then(|l| l.el("tailEnd")).and_then(|t| t.attr("type")).is_some_and(|t| t != "none");
-    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, fill_grad: read_grad(sppr, ctx.theme), shadow: read_shadow(sppr, ctx.theme), path: None, line, arrow, text: None, ph: ph.clone(), image: None, embed: None, table: vec![], table_cols: vec![], children: vec![], raw, dirty: false, restyled: false };
+    let fill_grad=read_grad(sppr,ctx.theme);let shadow=read_shadow(sppr,ctx.theme);
+    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, original_gradient:fill_grad.clone(),original_shadow:shadow,shadow_changed:false,fill_grad,shadow,path: None, freeform: None, line, arrow, text: None, ph: ph.clone(), image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![],table_rows:vec![],table_cells:vec![],table_losses:vec![], children: vec![], raw, dirty: false, restyled: false };
     match e.local() {
         "sp" | "cxnSp" => {
             s.text = e.el("txBody").map(|t| read_text(t, ctx, ph.as_ref().map(|(a, b)| (a.as_str(), *b)), style_text));
             s.path = read_cust_geom(sppr);
+            s.freeform = sppr.and_then(|p| p.el("custGeom")).and_then(|g| {
+                if g.el("gdLst").is_some_and(|list| list.els("gd").next().is_some()) { None } else { freeform::Geometry::read(g, s.w, s.h) }
+            });
         }
         "pic" => {
             s.kind = Kind::Picture;
@@ -933,8 +1323,36 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
                 s.kind = Kind::Table;
                 s.table = tbl.els("tr").map(|tr| tr.els("tc").map(|tc| tc.el("txBody").map(|t| read_text(t, ctx, None, None)).unwrap_or_default()).collect()).collect();
                 s.table_cols = tbl.el("tblGrid").map(|g| g.els("gridCol").filter_map(|c| c.int("w")).collect()).unwrap_or_default();
+                tables::read(&mut s,tbl,ctx);
             } else {
                 s.kind = Kind::Other;
+                if e.find("graphicData").is_some_and(|g| g.attr("uri") == Some(DIAGRAM_NS))
+                    && let Some(mut parts) = smartart_ooxml::resolve_parts(ctx.pkg, &ctx.rels, e)
+                    && smartart_ooxml::valid_parts(ctx.pkg, &parts)
+                {
+                    if let Some(model) = smartart_ooxml::model(ctx.pkg, &parts)
+                    {
+                        s.kind = Kind::SmartArt;
+                        s.smart_art = Some(model);
+                        s.diagram_parts = Some(parts);
+                    } else if let Some(drawing) = ctx.pkg.text(&parts.drawing.part)
+                        && let Some(children) = smartart_ooxml::cache_children(&drawing, (s.x, s.y, s.w, s.h), ctx)
+                    {
+                        s.kind = Kind::Group;
+                        parts.foreign_text = Some(if smartart_ooxml::layout(ctx.pkg,&parts).is_none() { smartart_ooxml::foreign_text_model(ctx.pkg, &parts, &children) } else { ForeignSmartArtText::readonly("已知布局的数据模型无效，保留为只读 / supported layout data model is invalid; preserved read-only") });
+                        s.children = children;
+                        s.diagram_parts = Some(parts);
+                    }
+                }
+                if let Some(rid) = e.find("chart").and_then(|c| c.attr("r:id"))
+                    && let Some(rel) = ctx.rels.iter().find(|r| r.id == rid && !r.external && r.short_kind() == "chart")
+                    && let Some(chart) = ctx.pkg.text(&rel.target).and_then(|x| supported_chart(&x))
+                {
+                    s.kind = Kind::Chart;
+                    s.chart = Some(chart);
+                    s.chart_part = Some(rel.target.clone());
+                    s.embed = Some(rid.to_string());
+                }
             }
         }
         "grpSp" => {
@@ -965,6 +1383,9 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
         }
         _ => return None,
     }
+    if let Some(losses)=e.el("extLst").and_then(|e|e.els("ext").find(|e|e.attr("uri")==Some("urn:pureoffice:table-losses"))).and_then(|e|e.el("tableLosses")) {
+        s.table_losses.extend(losses.els("loss").filter_map(|e|e.attr("value")).map(str::to_string));s.table_losses.sort();s.table_losses.dedup();if s.kind==Kind::Group {s.table_rows=losses.attr("rows").unwrap_or("").split_whitespace().take(256).filter_map(|v|v.parse::<i64>().ok().filter(|v|*v>0)).collect();}
+    }
     Some(s)
 }
 
@@ -993,6 +1414,8 @@ fn write_slide(s: &Slide, _pkg: &Package) -> String {
     let close = src[..tree.span.1].rfind("</").unwrap_or(tree.span.1);
     out.push_str(&src[close..]);
     apply_transition(&mut out, s.transition);
+    animation::apply(&mut out,&s.animations);
+    if let Some(c)=s.bg&&root.path(&["cSld","bg"]).is_none() {let bg=format!("<p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"{c:06X}\"/></a:solidFill></p:bgPr></p:bg>");out.insert_str(tree.span.0,&bg);}
     out
 }
 
@@ -1069,18 +1492,15 @@ fn txbody_xml(t: &TextBody, tag: &str) -> String {
     let mut s = format!(r#"<{tag}><a:bodyPr anchor="{anchor}"><a:normAutofit/></a:bodyPr><a:lstStyle/>"#);
     for p in &t.paras {
         let algn = match p.align { Align::Left => "l", Align::Center => "ctr", Align::Right => "r", Align::Justify => "just" };
-        s.push_str(&format!(r#"<a:p><a:pPr algn="{algn}"{}>{}</a:pPr>"#, if p.level > 0 { format!(r#" lvl="{}""#, p.level) } else { String::new() }, if p.bullet { "" } else { "<a:buNone/>" }));
+        s.push_str(&format!(r#"<a:p><a:pPr algn="{algn}"{}>{}<a:defRPr sz="{}"/></a:pPr>"#, if p.level > 0 { format!(r#" lvl="{}""#, p.level) } else { String::new() }, if p.bullet { "<a:buChar char=\"•\"/>" } else { "<a:buNone/>" }, (p.def_size*100.) as i64));
         for r in &p.runs {
             if r.text == "\n" {
                 s.push_str("<a:br/>");
                 continue;
             }
-            let mut attrs = String::from(r#" lang="zh-CN""#);
+            let mut attrs = format!(r#" lang="zh-CN" b="{}""#,u8::from(r.bold));
             if let Some(z) = r.size {
                 attrs.push_str(&format!(r#" sz="{}""#, (z * 100.) as i64));
-            }
-            if r.bold {
-                attrs.push_str(r#" b="1""#);
             }
             if r.italic {
                 attrs.push_str(r#" i="1""#);
@@ -1107,27 +1527,46 @@ fn grad_xml(g: &Gradient) -> String {
     if g.stops.is_empty() {
         return String::new();
     }
-    let gs: String = g.stops.iter().map(|(c, pos)| format!(r#"<a:gs pos="{}"><a:srgbClr val="{}"/></a:gs>"#, (*pos * 100000.).round() as i64, hex(*c))).collect();
+    let gs: String = g.stops.iter().enumerate().map(|(i,(c,pos))|format!(r#"<a:gs pos="{}"><a:srgbClr val="{}"><a:alpha val="{}"/></a:srgbClr></a:gs>"#,(*pos*100000.).round() as i64,hex(*c),(g.alpha.get(i).copied().unwrap_or(1.)*100000.).round() as i64)).collect();
     let tail = if g.radial {
-        r#"<a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>"#.to_string()
+        let [l,t,r,b]=g.focus.map(|p|(p*100000.).round() as i64);format!(r#"<a:path path="{}"><a:fillToRect l="{l}" t="{t}" r="{r}" b="{b}"/></a:path>"#,esc(&g.path_kind))
     } else {
-        format!(r#"<a:lin ang="{}" scaled="1"/>"#, (g.angle.rem_euclid(360.) * 60000.) as i64)
+        format!(r#"<a:lin ang="{}" scaled="{}"/>"#, (g.angle.rem_euclid(360.) * 60000.) as i64,u8::from(g.scaled))
     };
-    format!(r#"<a:gradFill rotWithShape="1"><a:gsLst>{gs}</a:gsLst>{tail}</a:gradFill>"#)
+    format!(r#"<a:gradFill rotWithShape="{}"><a:gsLst>{gs}</a:gsLst>{tail}</a:gradFill>"#,u8::from(g.rotate_with_shape))
 }
 
-fn shadow_xml(sh: &ShadowSpec) -> String {
-    format!(
-        r#"<a:effectLst><a:outerShdw blurRad="{}" dist="{}" dir="{}" algn="ctr" rotWithShape="0"><a:srgbClr val="{}"><a:alpha val="60000"/></a:srgbClr></a:outerShdw></a:effectLst>"#,
-        sh.blur,
-        sh.dist,
-        (sh.dir.rem_euclid(360.) * 60000.) as i64,
-        hex(sh.color)
-    )
+fn effects_xml(s:&Shape) -> String {
+    let source=parse(&s.raw);let sp=source.as_ref().and_then(|e|e.el("spPr"));let effects=sp.and_then(|p|p.el("effectLst"));
+    let raw=|e:&El|s.raw.get(e.span.0..e.span.1).unwrap_or("");
+    if let Some(dag)=sp.and_then(|p|p.el("effectDag")) {return raw(dag).into();}
+    if !s.shadow_changed&&s.shadow==s.original_shadow&&let Some(e)=effects {return raw(e).into();}
+    let shadow=s.shadow.map(|sh| {
+        let name=if sh.inner {"innerShdw"} else {"outerShdw"};
+        let prior=effects.and_then(|e|e.el("innerShdw").or_else(||e.el("outerShdw")));
+        let same_color=s.original_shadow.is_some_and(|old|old.color==sh.color&&old.alpha==sh.alpha);
+        let color=if same_color {prior.and_then(|p|p.kids.iter().find(|c|matches!(c.local(),"srgbClr"|"schemeClr"|"sysClr"|"prstClr"|"hslClr"|"scrgbClr"))).map(raw).map(str::to_string)} else {None}
+            .unwrap_or_else(||format!(r#"<a:srgbClr val="{}"><a:alpha val="{}"/></a:srgbClr>"#,hex(sh.color),(sh.alpha*100000.).round() as i64));
+        let attrs=if sh.inner {String::new()} else {format!(r#" sx="{}" sy="{}" kx="{}" ky="{}" algn="{}" rotWithShape="{}""#,(sh.scale[0]*100000.).round() as i64,(sh.scale[1]*100000.).round() as i64,(sh.skew[0]*60000.).round() as i64,(sh.skew[1]*60000.).round() as i64,SHADOW_ALIGN.get(sh.align as usize).unwrap_or(&"b"),u8::from(sh.rotate_with_shape))};
+        format!(r#"<a:{name} blurRad="{}" dist="{}" dir="{}"{attrs}>{color}</a:{name}>"#,sh.blur,sh.dist,(sh.dir.rem_euclid(360.)*60000.).round() as i64)
+    }).unwrap_or_default();
+    let mut content=String::new();let mut inserted=false;
+    if let Some(e)=effects {for child in &e.kids {
+        if matches!(child.local(),"innerShdw"|"outerShdw"|"prstShdw") {continue;}
+        if !inserted&&matches!(child.local(),"reflection"|"softEdge") {content.push_str(&shadow);inserted=true;}
+        content.push_str(raw(child));
+    }}
+    if !inserted {content.push_str(&shadow);}
+    if content.is_empty() {return String::new();}
+    let attrs=effects.map(|e|e.attrs.iter().map(|(k,v)|format!(" {}=\"{}\"",k,esc(v))).collect::<String>()).unwrap_or_default();
+    format!("<a:effectLst{attrs}>{content}</a:effectLst>")
 }
 
 fn sppr_xml(s: &Shape) -> String {
+    let original=parse(&s.raw);
+    let source=|name:&str|original.as_ref().and_then(|e|e.el("spPr")).and_then(|p|p.el(name)).and_then(|e|s.raw.get(e.span.0..e.span.1)).map(str::to_string);
     let fill = match (s.fill_grad.as_ref(), s.fill) {
+        (Some(g),_) if s.original_gradient.as_ref()==Some(g)&&source("gradFill").is_some()=>source("gradFill").unwrap(),
         (Some(g), _) if !g.stops.is_empty() => grad_xml(g),
         (_, Some(c)) => format!(r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#, hex(c)),
         _ if s.ph.is_none() && s.kind == Kind::Shape => "<a:noFill/>".into(),
@@ -1135,8 +1574,16 @@ fn sppr_xml(s: &Shape) -> String {
     };
     let tail = if s.arrow { r#"<a:tailEnd type="triangle"/>"# } else { "" };
     let ln = match s.line { Some((c, w)) => format!(r#"<a:ln w="{}"><a:solidFill><a:srgbClr val="{}"/></a:solidFill>{tail}</a:ln>"#, (w * EMU_PER_PT as f32) as i64, hex(c)), None if s.restyled && s.kind == Kind::Shape => "<a:ln><a:noFill/></a:ln>".into(), None => String::new() };
-    let geom = if s.geom == "custom" { String::new() } else { format!(r#"<a:prstGeom prst="{}"><a:avLst/></a:prstGeom>"#, esc(&s.geom)) };
-    let eff = s.shadow.map(|sh| shadow_xml(&sh)).unwrap_or_default();
+    let geom = if let Some(g) = &s.freeform {
+        g.xml()
+    } else if s.geom == "custom" {
+        parse(&s.raw)
+            .and_then(|e| e.el("spPr").and_then(|p| p.el("custGeom")).map(|g| s.raw.get(g.span.0..g.span.1).unwrap_or("").to_string()))
+            .unwrap_or_default()
+    } else {
+        format!(r#"<a:prstGeom prst="{}"><a:avLst/></a:prstGeom>"#, esc(&s.geom))
+    };
+    let eff=effects_xml(s);
     format!("<p:spPr>{}{geom}{fill}{ln}{eff}</p:spPr>", xfrm_xml(s))
 }
 
@@ -1146,7 +1593,7 @@ fn shape_xml(s: &Shape) -> String {
     if !s.dirty && !s.raw.is_empty() {
         return s.raw.clone();
     }
-    if !s.raw.is_empty()
+    if !s.raw.is_empty() && s.kind!=Kind::Table
         && let Some(e) = parse(&s.raw)
     {
         let mut edits: Vec<((usize, usize), String)> = vec![];
@@ -1154,8 +1601,6 @@ fn shape_xml(s: &Shape) -> String {
         let at = |x: &El| (x.span.0 - base, x.span.1 - base);
         let sppr = e.el("spPr");
         match sppr.and_then(|p| p.el("xfrm")) {
-            // Restyled: the whole spPr from the model (drops effects and
-            // gradients the user just replaced anyway).
             _ if s.restyled && s.kind == Kind::Shape && sppr.is_some() => edits.push((at(sppr.unwrap()), sppr_xml(s))),
             Some(x) => edits.push((at(x), xfrm_xml(s))),
             None => {
@@ -1192,8 +1637,9 @@ fn shape_xml(s: &Shape) -> String {
             // Children live in absolute coordinates; with chOff = the group's
             // origin and chExt = its size the mapping is the identity.
             let kids: String = s.children.iter().map(shape_xml).collect();
+            let losses=tables::losses_xml(s);
             format!(
-                r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{}" name="{}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/><a:chOff x="{}" y="{}"/><a:chExt cx="{}" cy="{}"/></a:xfrm></p:grpSpPr>{kids}</p:grpSp>"#,
+                r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{}" name="{}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/><a:chOff x="{}" y="{}"/><a:chExt cx="{}" cy="{}"/></a:xfrm></p:grpSpPr>{kids}{losses}</p:grpSp>"#,
                 s.id,
                 esc(&s.name),
                 s.x,
@@ -1207,33 +1653,19 @@ fn shape_xml(s: &Shape) -> String {
             )
         }
         Kind::Table => {
-            let rows = s.table.len().max(1);
-            let cols = s.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-            let rh = s.h / rows as i64;
-            let mut widths: Vec<i64> = s.table_cols.iter().copied().take(cols).collect();
-            if widths.len() < cols {
-                let cw = s.w / cols as i64;
-                widths.resize(cols, cw);
-            }
-            let grid: String = widths.iter().map(|w| format!(r#"<a:gridCol w="{w}"/>"#)).collect();
-            let trs: String = s
-                .table
-                .iter()
-                .map(|row| {
-                    let tcs: String = row.iter().map(|cell| format!("<a:tc>{}</a:tcPr>", txbody_xml(cell, "a:txBody"))).map(|t| t.replace("</a:tcPr>", "<a:tcPr/></a:tc>")).collect();
-                    format!(r#"<a:tr h="{rh}">{tcs}</a:tr>"#)
-                })
-                .collect();
-            format!(
-                r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{}" name="{}"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1"/><a:tblGrid>{grid}</a:tblGrid>{trs}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#,
-                s.id,
-                esc(&s.name),
-                s.x,
-                s.y,
-                s.w.max(0),
-                s.h.max(0)
-            )
+            tables::xml(s)
         }
+        Kind::Chart => format!(
+            r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{}" name="{}"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/></p:xfrm><a:graphic><a:graphicData uri="{CHART_NS}"><c:chart xmlns:c="{CHART_NS}" r:id="{}"/></a:graphicData></a:graphic></p:graphicFrame>"#,
+            s.id,
+            esc(&s.name),
+            s.x,
+            s.y,
+            s.w.max(0),
+            s.h.max(0),
+            esc(s.embed.as_deref().unwrap_or(""))
+        ),
+        Kind::SmartArt => smartart_ooxml::frame_xml(s, s.diagram_parts.as_ref().expect("native SmartArt has diagram parts")),
         Kind::Picture => format!(
             r#"<p:pic><p:nvPicPr><p:cNvPr id="{}" name="{}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="{}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#,
             s.id,
@@ -1244,10 +1676,15 @@ fn shape_xml(s: &Shape) -> String {
         _ => {
             let tx = if s.name.starts_with("TextBox") { r#" txBox="1""# } else { "" };
             let text = s.text.as_ref().map(|t| txbody_xml(t, "p:txBody")).unwrap_or_default();
-            format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{}" name="{}"/><p:cNvSpPr{tx}/><p:nvPr/></p:nvSpPr>{}{text}</p:sp>"#, s.id, esc(&s.name), sppr_xml(s))
+            let ph=s.ph.as_ref().map(|(t,i)|format!("<p:ph type=\"{}\"{}/>",esc(t),i.map(|i|format!(" idx=\"{i}\"")).unwrap_or_default())).unwrap_or_default();
+            format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{}" name="{}"/><p:cNvSpPr{tx}/><p:nvPr>{ph}</p:nvPr></p:nvSpPr>{}{text}</p:sp>"#, s.id, esc(&s.name), sppr_xml(s))
         }
     }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod animation_fixtures;
+#[cfg(test)]
+mod foreign_smartart_fixtures;

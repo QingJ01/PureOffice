@@ -92,7 +92,9 @@
 <p>分节后</p>
 <text-box shape="rect" width="240" height="120" fill="light-blue" stroke="blue" wrap="square">框内 <b>加粗</b>文字</text-box>
 <text-box shape="ellipse" width="120" height="60">椭圆</text-box>
+<text-box shape="rect" width="200" height="80" art-fill="red" art-outline="blue" art-outline-width="2" art-shadow="true" art-size="48">艺术字</text-box>
 <whiteboard type="blank"/>
 <sheet token="shtabc"/>
 <bookmark href="https://example.com" title="书签"/>
+<markdown-source>&lt;div data-kept="yes"&gt;保留 &amp; 内容&lt;/div&gt;</markdown-source>
 <p>结尾</p>

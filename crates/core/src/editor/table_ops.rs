@@ -353,6 +353,7 @@ impl Core {
         let Some(t) = self.table(id) else { return vec![] };
         let mut sub = Table {
             col_widths: t.col_widths[r.left..=r.right].to_vec(),
+            col_aligns: if t.col_aligns.is_empty() { vec![] } else { t.col_aligns[r.left..=r.right].to_vec() },
             header_rows: if r.top == 0 { t.header_rows } else { 0 },
             header_col: t.header_col && r.left == 0,
             rows: t.rows[r.top..=r.bottom].iter().map(|row| row[r.left..=r.right].to_vec()).collect(),
@@ -371,6 +372,7 @@ mod tests {
     fn core_with(nr: usize, nc: usize) -> (Core, BlockId) {
         let t = Table {
             col_widths: vec![Table::DEFAULT_WIDTH; nc],
+            col_aligns: vec![],
             header_rows: 0,
             header_col: false,
             rows: (0..nr)
@@ -381,6 +383,130 @@ mod tests {
         let id = b.id;
         let core = Core::new(Document { title: RichText::plain("t"), blocks: vec![b, Block::text("after")], ..Default::default() });
         (core, id)
+    }
+
+    fn aligned_core() -> (Core, BlockId) {
+        let aligns = [Align::Left, Align::Center, Align::Right];
+        let rows = (0..3).map(|r| (0..3).map(|c| {
+            let mut cell = TableCell { blocks: vec![Block::text(&format!("{r}{c}"))], ..TableCell::empty() };
+            cell.blocks[0].align = aligns[c];
+            cell
+        }).collect()).collect();
+        let t = Table { col_widths: vec![100.; 3], col_aligns: vec![Some(Align::Left), Some(Align::Center), Some(Align::Right)], header_rows: 1, header_col: false, rows };
+        let b = Block::new(BlockKind::Table(t), RichText::default());
+        let id = b.id;
+        let core = Core::new(Document { blocks: vec![b, Block::text("after")], ..Default::default() });
+        (core, id)
+    }
+
+    fn table_in(doc: &Document) -> &Table {
+        doc.blocks.iter().find_map(|b| if let BlockKind::Table(t) = &b.kind { Some(t) } else { None }).unwrap()
+    }
+
+    #[test]
+    fn aligned_column_metadata_follows_core_structure_history_copy_and_docxml() {
+        let (mut c, id) = aligned_core();
+        let original = vec![Some(Align::Left), Some(Align::Center), Some(Align::Right)];
+        c.table_insert(id, true, 1);
+        let inserted = vec![Some(Align::Left), None, Some(Align::Center), Some(Align::Right)];
+        assert_eq!(c.table(id).unwrap().col_aligns, inserted);
+        assert_eq!(c.table(id).unwrap().col_aligns.len(), c.table(id).unwrap().ncols());
+        assert!(c.undo());
+        assert_eq!(c.table(id).unwrap().col_aligns, original);
+        assert!(c.redo());
+        assert_eq!(c.table(id).unwrap().col_aligns, inserted);
+
+        c.select_cells(CellSel { table: id, anchor: (0, 1), head: (0, 1), kind: CellSelKind::Cols });
+        c.table_delete_selected();
+        assert_eq!(c.table(id).unwrap().col_aligns, original);
+        assert!(c.undo());
+        assert_eq!(c.table(id).unwrap().col_aligns, inserted);
+        assert!(c.redo());
+        assert_eq!(c.table(id).unwrap().col_aligns, original);
+
+        c.select_cells(CellSel { table: id, anchor: (0, 1), head: (0, 1), kind: CellSelKind::Cols });
+        assert!(c.table_move_selected(3));
+        let moved = vec![Some(Align::Left), Some(Align::Right), Some(Align::Center)];
+        assert_eq!(c.table(id).unwrap().col_aligns, moved);
+        assert_eq!(c.table(id).unwrap().col_aligns.len(), c.table(id).unwrap().ncols());
+        c.select_cells(CellSel { table: id, anchor: (0, 1), head: (1, 2), kind: CellSelKind::Range });
+        let copied = c.selected_cells_content();
+        let BlockKind::Table(copy) = &copied[0].kind else { panic!() };
+        assert_eq!(copy.col_aligns, vec![Some(Align::Right), Some(Align::Center)]);
+        assert_eq!(copy.col_aligns.len(), copy.ncols());
+
+        c.select_cells(CellSel { table: id, anchor: (0, 1), head: (0, 2), kind: CellSelKind::Range });
+        c.table_merge();
+        assert_eq!(c.table(id).unwrap().col_aligns, moved);
+        assert!(c.undo());
+        assert_eq!(c.table(id).unwrap().col_aligns, moved);
+        assert!(c.redo());
+        assert_eq!(c.table(id).unwrap().col_aligns, moved);
+        c.select_cells(CellSel { table: id, anchor: (0, 1), head: (0, 1), kind: CellSelKind::Range });
+        c.table_unmerge();
+        assert_eq!(c.table(id).unwrap().col_aligns, moved);
+        assert_eq!(c.table(id).unwrap().rows[0][2].blocks[0].align, Align::Center);
+        assert!(c.undo());
+        assert_eq!(c.table(id).unwrap().col_aligns, moved);
+        assert!(c.redo());
+        assert_eq!(c.table(id).unwrap().col_aligns, moved);
+
+        let roundtrip = crate::docxml::parse(&crate::docxml::serialize(&c.doc)).unwrap();
+        let t = table_in(&roundtrip);
+        assert_eq!(t.col_aligns, moved);
+        assert_eq!(t.col_aligns.len(), t.ncols());
+
+        let (mut plain, id) = core_with(2, 2);
+        assert!(plain.table(id).unwrap().col_aligns.is_empty());
+        let ids: Vec<BlockId> = plain.table(id).unwrap().rows.iter().map(|row| row[0].blocks[0].id).collect();
+        plain.set_align(&ids, Align::Center);
+        assert_eq!(plain.table(id).unwrap().col_aligns, vec![Some(Align::Center), None]);
+        plain.select_cells(CellSel { table: id, anchor: (0, 0), head: (0, 0), kind: CellSelKind::Cols });
+        plain.table_delete_selected();
+        assert!(plain.table(id).unwrap().col_aligns.is_empty());
+        assert!(plain.undo());
+        assert_eq!(plain.table(id).unwrap().col_aligns, vec![Some(Align::Center), None]);
+        assert!(plain.redo());
+        assert!(plain.table(id).unwrap().col_aligns.is_empty());
+        let roundtrip = crate::docxml::parse(&crate::docxml::serialize(&plain.doc)).unwrap();
+        assert!(table_in(&roundtrip).col_aligns.is_empty());
+    }
+
+    #[test]
+    fn core_alignment_syncs_gfm_columns_and_inserted_rows() {
+        let (mut c, id) = aligned_core();
+        let ids: Vec<BlockId> = c.table(id).unwrap().rows.iter().map(|row| row[1].blocks[0].id).collect();
+        c.set_align(&ids, Align::Right);
+        let aligned = vec![Some(Align::Left), Some(Align::Right), Some(Align::Right)];
+        assert_eq!(c.table(id).unwrap().col_aligns, aligned);
+        assert!(crate::markdown::to_markdown(&c.doc).contains("| :--- | ---: | ---: |"));
+
+        c.table_insert(id, false, 1);
+        let t = c.table(id).unwrap();
+        assert_eq!(t.col_aligns, aligned);
+        assert_eq!(t.col_aligns.len(), t.ncols());
+        assert_eq!(t.rows[1].iter().map(|cell| cell.blocks[0].align).collect::<Vec<_>>(), vec![Align::Left, Align::Right, Align::Right]);
+        let roundtrip = crate::docxml::parse(&crate::docxml::serialize(&c.doc)).unwrap();
+        let t = table_in(&roundtrip);
+        assert_eq!(t.col_aligns, aligned);
+        assert_eq!(t.rows[1].iter().map(|cell| cell.blocks[0].align).collect::<Vec<_>>(), vec![Align::Left, Align::Right, Align::Right]);
+        assert!(crate::markdown::to_markdown(&roundtrip).contains("| :--- | ---: | ---: |"));
+
+        assert!(c.undo());
+        assert_eq!(c.table(id).unwrap().col_aligns, aligned);
+        assert!(c.undo());
+        assert_eq!(c.table(id).unwrap().col_aligns, vec![Some(Align::Left), Some(Align::Center), Some(Align::Right)]);
+        assert!(c.redo());
+        assert_eq!(c.table(id).unwrap().col_aligns, aligned);
+        assert!(c.redo());
+        assert_eq!(c.table(id).unwrap().rows[1].iter().map(|cell| cell.blocks[0].align).collect::<Vec<_>>(), vec![Align::Left, Align::Right, Align::Right]);
+
+        let mixed = c.table(id).unwrap().rows[0][1].blocks[0].id;
+        c.set_align(&[mixed], Align::Left);
+        assert_eq!(c.table(id).unwrap().col_aligns, vec![Some(Align::Left), None, Some(Align::Right)]);
+        assert!(crate::markdown::to_markdown(&c.doc).contains("| :--- | --- | ---: |"));
+        let roundtrip = crate::docxml::parse(&crate::docxml::serialize(&c.doc)).unwrap();
+        assert_eq!(table_in(&roundtrip).col_aligns, vec![Some(Align::Left), None, Some(Align::Right)]);
     }
 
     /// `word/document.xml` of an export, for the grid/merge assertions.

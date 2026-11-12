@@ -25,6 +25,12 @@ pub enum SlashKind {
     Reminder,
 }
 
+impl SlashKind {
+    pub fn markdown(self) -> bool {
+        !matches!(self, Self::Grid | Self::Callout | Self::Countdown | Self::Button | Self::File | Self::Reminder)
+    }
+}
+
 pub struct SlashItem {
     pub kind: SlashKind,
     pub label: &'static str,

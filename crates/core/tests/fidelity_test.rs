@@ -85,6 +85,7 @@ fn export_features_for_audit() {
         header_rows: 1,
         header_col: false,
         col_widths: vec![50., 50.],
+        col_aligns: vec![],
     });
 
     let mut rich = RichText::plain("普通 锚点 公式 ");

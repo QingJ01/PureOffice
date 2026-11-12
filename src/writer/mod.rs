@@ -7,6 +7,7 @@
 //! M2/M3 add the Ribbon commands, styles, tables and the DOCX bridge.
 
 mod comment; // M2-comment (writer-dialogs): 批注 rail + 题注 wiring
+mod review;
 pub mod dialogs;
 mod docview;
 pub(crate) mod equations;
@@ -203,6 +204,8 @@ pub struct WriterView {
     /// The file a 兼容模式 document came from (.doc, .odt …): its name and
     /// format until it is saved as .docx.
     pub origin: Option<PathBuf>,
+    pub source_package: Option<pureoffice_opc::Package>,
+    pub notice: Option<SharedString>,
     /// Scale used by the last frame, for `current_page` and the status bar.
     zoom_used: Cell<f32>,
     /// Every painted line this frame's positions came from (filled in paint).
@@ -217,6 +220,7 @@ pub struct WriterView {
     pub dialogs: Entity<dialogs::Dialogs>,
     /// Unsaved edits (the shell's tab dot and quit prompt read this).
     pub(crate) dirty_flag: Cell<bool>,
+    save_pending: bool,
     /// A 纸张宽度/高度 the page-setup dialog got from a typed custom size.
     pub(crate) custom_paper_mm: Option<(f32, f32)>,
     /// Keeps the `DialogEvent` subscription alive.
@@ -272,6 +276,7 @@ pub struct WriterView {
     autoscroll_pending: bool,
     /// M2-comment (writer-dialogs): the 批注 rail toggle (`vw-comments`).
     comments_visible: bool,
+    review_visible: bool,
     /// M4-equation (task-19): the equation a double-click opened the dialog
     /// for — `InsertEquation` then edits in place instead of inserting.
     pub(crate) eq_edit_pos: Option<Pos>,
@@ -310,20 +315,23 @@ impl WriterView {
     /// Re-flow with the real text shaping (line breaks and painted widths
     /// must agree, so both go through `shape_lines`).
     pub(super) fn repaginate(&mut self, window: &mut Window) {
+        let pending=self.core.pending_marks.clone();let caret=self.core.sel.head.block;
         let pages = {
-            // M4-equation: the document's `katexEqnNo` counter, sequential
-            // across the blocks `chunks` measures (document order).
-            let mut eqno = 0u32;
+            let eq_nos=equations::eq_numbers(&self.core.doc);
             layout::paginate(&self.core.doc, &self.setup, &mut |b, style, width| {
+                let mut eqno=eq_nos.get(&b.id).copied().unwrap_or(0);
                 let spec = render::spec_for(style, 1.);
                 if b.text.text.is_empty() {
+                    if b.id==caret&&let Some(m)=&pending {let mut rt=crate::model::RichText::default();rt.push(" ",m.clone());let mut lines=render::measure_inline(&rt,style,width,window);for l in &mut lines {l.start=0;l.end=0;}return lines;}
                     return vec![layout::Line { start: 0, end: 0, h: 0. }];
                 }
                 // Equations shape as invisible stand-ins widened to their
                 // box, re-wrap, and report real row heights.
-                if let Some(lines) = equations::measure(&b.text, &spec, width, &mut eqno, window) {
+                if let Some(mut lines) = equations::measure(&b.text, &spec, width, &mut eqno, window) {
+                    for l in &mut lines {let rt=render::slice_rich(&b.text,l.start..l.end);let h=render::measure_inline(&rt,style,f32::MAX,window).iter().map(|l|l.h_or(style.line)).sum::<f32>();l.h=l.h.max(h);}
                     return lines;
                 }
+                if b.text.spans().any(|(_,m)|m.size.is_some()||m.font.is_some()||m.vert.is_some()) {return render::measure_inline(&b.text,style,width,window);}
                 let ts = window.text_system().clone();
                 let runs = crate::editor::text::build_runs(&b.text, &spec, None, None);
                 let wrapped = ts
@@ -341,12 +349,12 @@ impl WriterView {
                     for b in &line.wrap_boundaries {
                         let ix = line.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix].index;
                         if ix > prev && ix <= total {
-                            out.push(layout::Line { start: start + prev, end: start + ix, h: 0. });
+                            out.push(layout::Line { start: start + prev, end: start + ix, h: style.line.max(f32::from(line.unwrapped_layout.ascent+line.unwrapped_layout.descent)) });
                             prev = ix;
                         }
                     }
                     if prev < total {
-                        out.push(layout::Line { start: start + prev, end: start + total, h: 0. });
+                        out.push(layout::Line { start: start + prev, end: start + total, h: style.line.max(f32::from(line.unwrapped_layout.ascent+line.unwrapped_layout.descent)) });
                     }
                     start += total + 1;
                 }
@@ -680,6 +688,7 @@ impl WriterView {
         self.core.checkpoint(EditKind::Other);
         let table = crate::model::Table {
             col_widths: vec![100.; cols.max(1)],
+            col_aligns: vec![],
             header_rows: 0,
             header_col: false,
             rows: (0..rows.max(1)).map(|_| (0..cols.max(1)).map(|_| crate::model::TableCell::empty()).collect()).collect(),
@@ -881,6 +890,8 @@ impl WriterView {
         cx.notify();
     }
 
+    pub fn step_zoom(&mut self,delta:f32,cx:&mut Context<Self>) {self.set_zoom(render::next_zoom(self.zoom,self.zoom_used(),delta),cx);}
+
     /// Caret offset inside this line, relative to the line's start bytes.
     pub fn caret_in(&self, id: BlockId, line: &layout::Line) -> Option<usize> {
         let head = self.core.sel.head;
@@ -944,44 +955,30 @@ impl WriterView {
     }
 
     /// ↑/↓ one visual line, keeping the x reached from (the goal column).
-    pub(crate) fn step_line(&mut self, down: bool, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn step_line(&mut self, down: bool, extend: bool, _window: &mut Window, cx: &mut Context<Self>) {
         let flat = self.flat_lines();
         let Some(i) = self.caret_line(&flat) else { return };
-        let goal = self.goal_x.or_else(|| self.caret_x(window)).unwrap_or(px(0.));
+        let goal = self.goal_x.or_else(|| self.caret_x()).unwrap_or(px(0.));
         self.goal_x = Some(goal);
         let target = if down { flat.get(i + 1) } else if i == 0 { None } else { flat.get(i - 1) };
         let Some(&t) = target else { return };
-        if let Some(pos) = self.caret_at_x(t, goal, window) {
+        if let Some(pos) = self.caret_at_x(t, goal) {
             self.move_to(pos, extend, cx);
         }
     }
 
     /// The caret's x inside the text column, for the goal column.
-    fn caret_x(&self, window: &mut Window) -> Option<Pixels> {
+    fn caret_x(&self) -> Option<Pixels> {
         let flat = self.flat_lines();
         let i = self.caret_line(&flat)?;
         let (id, start, end) = flat[i];
-        let block = render::find_block(&self.core.doc, id)?;
-        let style = layout::run_style(&block.kind, 0);
-        let spec = render::spec_for(&style, self.zoom_used.get());
-        let slice = render::slice_rich(&block.text, start..end);
-        let runs = crate::editor::text::build_runs(&slice, &spec, None, None);
-        let shaped = window.text_system().shape_line(slice.text.clone().into(), px(spec.size), &runs, None);
-        let off = self.core.sel.head.offset.clamp(start, end) - start;
-        Some(shaped.x_for_index(off))
+        self.line_hits.borrow().iter().find(|h|h.block==id&&h.start==start&&h.end==end).map(|h|h.x_at(self.core.sel.head.offset))
     }
 
     /// The caret position in `line` closest to `goal` px.
-    fn caret_at_x(&self, line: (BlockId, usize, usize), goal: Pixels, window: &mut Window) -> Option<Pos> {
+    fn caret_at_x(&self, line: (BlockId, usize, usize), goal: Pixels) -> Option<Pos> {
         let (id, start, end) = line;
-        let block = render::find_block(&self.core.doc, id)?;
-        let style = layout::run_style(&block.kind, 0);
-        let spec = render::spec_for(&style, self.zoom_used.get());
-        let slice = render::slice_rich(&block.text, start..end);
-        let runs = crate::editor::text::build_runs(&slice, &spec, None, None);
-        let shaped = window.text_system().shape_line(slice.text.clone().into(), px(spec.size), &runs, None);
-        let rel = shaped.index_for_x(goal).unwrap_or(slice.text.len()).min(slice.text.len());
-        Some(Pos::new(id, start + rel))
+        self.line_hits.borrow().iter().find(|h|h.block==id&&h.start==start&&h.end==end).map(|h|Pos::new(id,h.offset_at(h.bounds.left()+goal)))
     }
 
     /// Keep the caret inside the visible part of the page area.
@@ -1002,27 +999,8 @@ impl WriterView {
 
     /// Absolute y of the caret's line inside the scrolled stack.
     fn caret_abs_y(&self, zoom: f32) -> Option<f32> {
-        let head = self.core.sel.head;
-        let (_w, page_h) = self.setup.size_px();
-        for (page_ix, page) in self.pages.pages.iter().enumerate() {
-            for band in &page.bands {
-                for placed in &band.placements {
-                    if placed.id != head.block {
-                        continue;
-                    }
-                    let line_ix = placed
-                        .lines
-                        .iter()
-                        .position(|l| head.offset >= l.start && head.offset <= l.end)
-                        .unwrap_or(0);
-                    return Some(
-                        22. + page_ix as f32 * (page_h * zoom + render::PAGE_GAP)
-                            + (self.setup.margins.top + placed.y + placed.lines[..line_ix].iter().map(|l| l.h_or(placed.style.line)).sum::<f32>()) * zoom,
-                    );
-                }
-            }
-        }
-        None
+        let (page,y)=comment::anchor_location(&self.core,&self.pages,self.core.sel.head)?;
+        Some(22.+page as f32*(self.setup.size_px().1*zoom+render::PAGE_GAP)+(self.setup.margins.top+y)*zoom)
     }
 
     /// Home / End of the caret's line.
@@ -1037,12 +1015,12 @@ impl WriterView {
     // ------------------------------------------------------------- pointing
 
     /// The caret position under a window point, if it is over a painted line.
-    fn pos_at(&self, point: Point<Pixels>, window: &mut Window) -> Option<Pos> {
+    fn pos_at(&self, point: Point<Pixels>, _window: &mut Window) -> Option<Pos> {
         let hits = self.line_hits.borrow();
         let hit = hits.iter().find(|h| point.y >= h.bounds.top() && point.y < h.bounds.bottom()
             && point.x >= h.bounds.left() - px(4.) && point.x <= h.bounds.right() + px(4.))?;
         let block = hit.block;
-        Some(Pos::new(block, hit.offset_at(point.x, window)))
+        Some(Pos::new(block, hit.offset_at(point.x)))
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1421,13 +1399,47 @@ impl WriterView {
         }
     }
 
+    pub fn word_art(&mut self, preset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::model::{ColorName, TextBox, WordArt};
+        let (fill, outline, shadow) = match preset { 1 => ("white", Some("blue"), false), 2 => ("orange", Some("red"), true), _ => ("blue", None, true) };
+        let id = self.core.sel.head.block;
+        let old=self.core.textbox(id).and_then(|t|t.word_art); let size=old.as_ref().map_or(40.,|a|a.font_size);
+        let art = WordArt { fill: ColorName(fill.into()), outline: outline.map(|c| ColorName(c.into())), outline_width: 1.5, shadow, font_size:size,..old.unwrap_or_default() };
+        if self.core.textbox(id).is_some() {
+            if self.core.set_word_art(id, art) { self.changed(cx); }
+        } else if let Some(id) = self.core.insert_textbox(TextBox { w: Some(320.), h: Some(90.), stroke_w: 0., word_art: Some(art), ..Default::default() }) {
+            self.changed(cx);
+            self.core.sel = Selection::caret(Pos::new(id, 0));
+            self.open_textbox_edit(id, window, cx);
+        }
+    }
+
+    pub fn word_art_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let id = self.core.sel.head.block;
+        if let Some(mut art) = self.core.textbox(id).and_then(|t| t.word_art.clone()) {
+            art.font_size = (art.font_size + delta).clamp(8., 144.);
+            if self.core.set_word_art(id, art) { self.changed(cx); }
+        } else { self.toast("请先选择艺术字"); }
+    }
+
+    fn edit_word_art(&mut self,f:impl FnOnce(&mut crate::model::WordArt),cx:&mut Context<Self>) {
+        let id=self.core.sel.head.block; if let Some(mut art)=self.core.textbox(id).and_then(|t|t.word_art) {f(&mut art); if self.core.set_word_art(id,art) {self.changed(cx);}} else {self.toast("请先选择艺术字 / Select WordArt first");}
+    }
+    pub fn word_art_warp(&mut self,warp:crate::model::WordArtWarp,cx:&mut Context<Self>) {self.edit_word_art(|a| {a.warp=warp; a.warp_amount=None; a.warp_shift=0.;},cx);}
+    pub fn word_art_effect(&mut self,effect:usize,cx:&mut Context<Self>) {self.edit_word_art(|a|match effect {
+        0=>a.gradient=if a.gradient.is_some() {None} else {Some(crate::model::ColorName("purple".into()))},
+        1=>a.glow=if a.glow.is_some() {None} else {Some(a.fill.clone())},
+        _=>a.reflection = !a.reflection,
+    },cx);}
+    pub fn word_art_bend(&mut self,delta:f32,cx:&mut Context<Self>) {self.edit_word_art(|a| {let (default,max)=a.warp.adjustment(); a.warp_amount=Some((a.warp_amount.unwrap_or(default)+delta).clamp(0.,max));},cx);}
+
     /// task-35: open the body editor for the TextBox `id` (dblclick).
     /// Reuses the comment-edit dialog; `textbox_edit` routes the result.
     pub fn open_textbox_edit(&mut self, id: crate::model::BlockId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = self.core.block(id).filter(|b| matches!(b.kind, BlockKind::TextBox(_))) else { return };
         let body = b.text.plain_text();
         self.textbox_edit = Some(id);
-        self.dialogs.update(cx, |d, cx| d.open_comment_edit("textbox", &body, window, cx));
+        self.dialogs.update(cx, |d, cx| d.open_textbox_edit(&body, window, cx));
         cx.notify();
     }
 
@@ -2142,13 +2154,14 @@ impl WriterView {
             .relative()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .bg(render::desk())
             .child(
                 div()
                     .id("writer-pages")
                     .size_full()
                     .relative() // M2-comment: the rail anchors against this
-                    .overflow_y_scroll()
+                    .overflow_scroll()
                     .track_scroll(&self.scroll)
                     .child(pages)
                     .children(self.comment_rail(zoom, cx)),
@@ -2216,6 +2229,8 @@ impl Render for WriterView {
         crate::theme::light(|| {
             div()
                 .size_full()
+                .min_h_0()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .font_family(theme::UI_FONT)
@@ -2296,6 +2311,7 @@ impl Render for WriterView {
                 .when(!self.embedded, |d| d.child(self.tab_bar(cx)))
                 // The shell owns the Ribbon when the view is embedded (M3/D1).
                 .when(!self.embedded, |d| d.child(ribbon::render_ribbon(self, window, cx)))
+                .when_some(self.notice.clone(),|d,note| d.child(div().id("writer-notice").flex().items_center().gap(px(12.)).px(px(12.)).py(px(8.)).bg(crate::fluent::surface()).text_color(crate::fluent::text()).text_size(px(12.)).border_b_1().border_color(crate::fluent::stroke()).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()).child(div().flex_1().child(note)).child(div().id("writer-notice-close").cursor_pointer().px(px(8.)).child(crate::settings::tr("关闭","Dismiss")).on_click(cx.listener(|v,_,_,cx| { v.notice=None; cx.notify(); })))))
                 .when_some(self.find.clone(), |d, bar| d.child(bar))
                 .child(
                     div()
@@ -2303,7 +2319,8 @@ impl Render for WriterView {
                         .flex_1()
                         .min_h_0()
                         .when(self.nav_open, |d| d.child(self.nav_pane(cx)))
-                        .child(self.page_area(scale, cx)),
+                        .child(self.page_area(scale, cx))
+                        .when(self.review_visible, |d| d.child(self.review_pane(cx))),
                 )
                 // The shell draws the status bar when the view is embedded.
                 .when(!self.embedded, |d| d.child(self.status_bar(cx)))

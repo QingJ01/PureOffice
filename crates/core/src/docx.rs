@@ -8,9 +8,11 @@ use std::fmt::Write as _;
 
 pub(crate) mod import;
 mod omml;
+mod preserve;
 
 pub use import::{ImportDocx, ImportError, ImportOptions, import};
 pub use omml::{latex_to_omml, omml_to_latex};
+pub use preserve::{export_preserving, has_macros};
 
 /// 导出 Word 设置.
 #[derive(Default)]
@@ -34,6 +36,10 @@ pub struct ExportDocx {
 }
 
 pub fn export(doc: &Document, opts: &Options) -> ExportDocx {
+    export_inner(doc,opts,None)
+}
+
+fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::Package>) -> ExportDocx {
     let default_page = PageSetup::default();
     let page = opts.page.unwrap_or(&default_page);
     let mut w = DocxWriter {
@@ -50,6 +56,7 @@ pub fn export(doc: &Document, opts: &Options) -> ExportDocx {
         comment_ids: doc.comments.iter().enumerate().map(|(i, c)| (c.id.clone(), i as u32)).collect(),
         footnotes: vec![],
         endnotes: vec![],
+        reserved: source.and_then(|p|p.main_part().map(|m|p.rels(&m))).unwrap_or_default().into_iter().map(|r|r.id).collect(),
     };
     let body = w.document(doc);
     // Footnote/endnote parts exist iff the body referenced any; their rels
@@ -135,13 +142,14 @@ struct DocxWriter<'a> {
     /// document.xml — they become the word/footnotes.xml parts.
     footnotes: Vec<String>,
     endnotes: Vec<String>,
+    reserved: std::collections::HashSet<String>,
 }
 
 const REL_OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 impl DocxWriter<'_> {
     fn rel(&mut self, kind: &'static str, target: impl Into<String>, external: bool) -> String {
-        let id = format!("rId{}", self.rels.len() + 1);
+        let id = (1..).map(|i|format!("rId{i}")).find(|id|!self.reserved.contains(id) && !self.rels.iter().any(|r|&r.0==id)).expect("free relationship id");
         self.rels.push((id.clone(), kind, target.into(), external));
         id
     }
@@ -178,7 +186,15 @@ impl DocxWriter<'_> {
         // task-44: mc:AlternateContent (text boxes) needs both mc: and v:.
         out.push_str(" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"");
         out.push_str(" xmlns:v=\"urn:schemas-microsoft-com:vml\"");
-        out.push_str(" xmlns:o=\"urn:schemas-microsoft-com:office:office\">");
+        out.push_str(" xmlns:o=\"urn:schemas-microsoft-com:office:office\"");
+        let mut has_word_art = false;
+        doc.for_each_block(|b| {
+            if matches!(&b.kind, BlockKind::TextBox(t) if t.word_art.is_some()) { has_word_art = true; }
+        });
+        if has_word_art {
+            out.push_str(" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" mc:Ignorable=\"w14\"");
+        }
+        out.push('>');
         out.push_str("<w:body>");
         // A TOC field over zero headings renders as an empty 目录 in Word.
         if self.opts.toc && has_heading(&doc.blocks) {
@@ -291,7 +307,12 @@ impl DocxWriter<'_> {
     /// Runs of a RichText; \u{fffc} runs emit their inline object. A marked
     /// 批注 span becomes `w:commentRangeStart/End` + `w:commentReference`.
     fn runs(&mut self, t: &RichText) -> String {
+        self.runs_with_art(t, None)
+    }
+
+    fn runs_with_art(&mut self, t: &RichText, art: Option<&WordArt>) -> String {
         let mut out = String::new();
+        let art_props = art.map(word_art_props);
         for (range, marks) in t.spans() {
             let seg = &t.text[range];
             if seg.is_empty() {
@@ -304,7 +325,13 @@ impl DocxWriter<'_> {
             if let Some(obj) = &marks.inline {
                 out.push_str(&self.inline_obj(obj, marks));
             } else {
-                let rpr = run_props(marks);
+                let rpr = if let Some(art) = art {
+                    let mut m = marks.clone();
+                    m.size = Some(art.font_size * 0.75);
+                    let base = run_props(&m);
+                    let base = base.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
+                    format!("{base}{}</w:rPr>", art_props.as_deref().unwrap_or_default())
+                } else { run_props(marks) };
                 // 修订 (task-30): wrap the run set in w:ins/w:del.
                 let tracked = marks.tracked.as_ref().map(|t| {
                     let mut a = String::new();
@@ -358,7 +385,7 @@ impl DocxWriter<'_> {
                 write!(s, " w:author=\"{}\"", xml_attr(&c.author)).unwrap();
             }
             if let Some(d) = iso_date(&c.date) {
-                write!(s, " w:date=\"{d}\"").unwrap();
+                write!(s, " w:date=\"{}\"",xml_attr(&d)).unwrap();
             }
             s.push('>');
             let text = if c.resolved { format!("【已解决】{}", c.text) } else { c.text.clone() };
@@ -845,7 +872,7 @@ impl DocxWriter<'_> {
         let w_px = t.w.unwrap_or(200.);
         let h_px = t.h.unwrap_or(80.);
         let (cx, cy) = ((w_px * 9525.) as u32, (h_px * 9525.) as u32);
-        let body = self.runs(&b.text);
+        let body = self.runs_with_art(&b.text, t.word_art.as_ref());
         let sppr_fill = t.fill.as_ref().map(|c| format!("<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>", color_hex(&c.0))).unwrap_or_else(|| "<a:noFill/>".into());
         let ln = match &t.stroke {
             Some(c) => format!("<a:ln w=\"{}\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill></a:ln>", (t.stroke_w.max(0.5) * 12700.) as u32, color_hex(&c.0)),
@@ -865,11 +892,16 @@ impl DocxWriter<'_> {
             h_px * 0.75,
             xml(&b.text.plain_text())
         );
+        let warp=t.word_art.as_ref().filter(|a|a.warp!=WordArtWarp::None).map(|a| {
+            let mut adjustments=String::new(); if let Some(v)=a.warp_amount {write!(adjustments,r#"<a:gd name="{}" fmla="val {}"/>"#,if a.warp==WordArtWarp::Wave {"adj1"} else {"adj"},(v*100000.).round() as i32).unwrap();}
+            if a.warp==WordArtWarp::Wave && a.warp_shift!=0. {write!(adjustments,r#"<a:gd name="adj2" fmla="val {}"/>"#,(a.warp_shift*100000.).round() as i32).unwrap();}
+            format!(r#"<a:prstTxWarp prst="{}"><a:avLst>{adjustments}</a:avLst></a:prstTxWarp>"#,a.warp.name())
+        }).unwrap_or_default();
         let wps = format!(
             "<wps:wsp><wps:cNvSpPr txBox=\"1\"/><wps:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
              <a:prstGeom prst=\"{}\"><a:avLst/></a:prstGeom>{sppr_fill}{ln}</wps:spPr>\
              <wps:txbx><w:txbxContent><w:p>{}</w:p></w:txbxContent></wps:txbx>\
-             <wps:bodyPr rot=\"0\" spcFirstLastPara=\"0\" vertOverflow=\"overflow\" horzOverflow=\"overflow\" vert=\"horz\" wrap=\"none\" lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\" numCol=\"1\" spcCol=\"0\" rtlCol=\"0\" anchor=\"t\"/></wps:wsp>",
+             <wps:bodyPr rot=\"0\" spcFirstLastPara=\"0\" vertOverflow=\"overflow\" horzOverflow=\"overflow\" vert=\"horz\" wrap=\"none\" lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\" numCol=\"1\" spcCol=\"0\" rtlCol=\"0\" anchor=\"t\">{warp}</wps:bodyPr></wps:wsp>",
             t.shape.name(),
             body
         );
@@ -1097,6 +1129,21 @@ fn color_hex(s: &str) -> String {
         return h.to_uppercase();
     }
     crate::palette::bg_color(s).or_else(|| crate::palette::text_color(s)).map(hex6).unwrap_or_else(|| "000000".into())
+}
+
+fn word_art_props(art: &WordArt) -> String {
+    let fill = color_hex(&art.fill.0);
+    let mut s=if let Some(end)=&art.gradient {format!(r#"<w14:textFill><w14:gradFill><w14:gsLst><w14:gs w14:pos="0"><w14:srgbClr w14:val="{fill}"/></w14:gs><w14:gs w14:pos="100000"><w14:srgbClr w14:val="{}"/></w14:gs></w14:gsLst><w14:lin w14:ang="5400000" w14:scaled="1"/></w14:gradFill></w14:textFill>"#,color_hex(&end.0))} else {format!("<w14:textFill><w14:solidFill><w14:srgbClr w14:val=\"{fill}\"/></w14:solidFill></w14:textFill>")};
+    if let Some(c) = &art.outline {
+        let width = (art.outline_width.max(0.) * 9525.).round() as u32;
+        write!(s, "<w14:textOutline w14:w=\"{width}\"><w14:solidFill><w14:srgbClr w14:val=\"{}\"/></w14:solidFill></w14:textOutline>", color_hex(&c.0)).unwrap();
+    }
+    if art.shadow {
+        s.push_str("<w14:shadow w14:blurRad=\"38100\" w14:dist=\"19050\" w14:dir=\"2700000\" w14:sx=\"100000\" w14:sy=\"100000\" w14:algn=\"ctr\"><w14:srgbClr w14:val=\"000000\"><w14:alpha w14:val=\"40000\"/></w14:srgbClr></w14:shadow>");
+    }
+    if let Some(c)=&art.glow {write!(s,r#"<w14:glow w14:rad="38100"><w14:srgbClr w14:val="{}"><w14:alpha w14:val="40000"/></w14:srgbClr></w14:glow>"#,color_hex(&c.0)).unwrap();}
+    if art.reflection {s.push_str(r#"<w14:reflection w14:blurRad="0" w14:stA="35000" w14:stPos="0" w14:endA="0" w14:endPos="70000" w14:dist="19050" w14:dir="5400000" w14:fadeDir="5400000" w14:sx="100000" w14:sy="-100000" w14:algn="b"/>"#);}
+    s
 }
 
 /// `<w:rPr>` fragment for a run's marks ("" when plain). Child order is
@@ -1515,6 +1562,7 @@ mod tests {
                 Block::new(BlockKind::Divider, RichText::default()),
                 Block::new(BlockKind::Table(Table {
                     col_widths: vec![100., 100.],
+                    col_aligns: vec![],
                     header_rows: 1,
                     header_col: false,
                     rows: vec![
@@ -1758,7 +1806,7 @@ mod tests {
         let doc = &out.doc;
         assert_eq!(doc.comments.len(), 2);
         assert_eq!(doc.comments[0].author, "张三");
-        assert_eq!(doc.comments[0].date, "2026-11-08");
+        assert_eq!(doc.comments[0].date, "2026-11-08T19:00:00Z");
         assert_eq!(doc.comments[0].text, "这条说了什么");
         assert!(!doc.comments[0].resolved);
         assert!(doc.comments[1].resolved);
@@ -1825,6 +1873,24 @@ mod tests {
         let body = &xml["word/document.xml"];
         assert!(body.contains("<w:ins"), "{body}");
         assert!(body.contains("<w:del") && body.contains("w:delText"), "{body}");
+    }
+
+    #[test]
+    fn comments_multiline_and_timestamp_round_trip() {
+        let bytes=mk_docx(&[
+            ("word/document.xml",r#"<w:document xmlns:w="x"><w:body><w:p><w:commentRangeStart w:id="0"/><w:r><w:t>锚点</w:t></w:r><w:commentRangeEnd w:id="0"/></w:p></w:body></w:document>"#),
+            ("word/comments.xml",r#"<w:comments xmlns:w="x"><w:comment w:id="0" w:author="作者😀" w:date="2024-02-29T13:45:32.25+08:00">
+                <w:p><w:r><w:t xml:space="preserve"> 正文一😀</w:t></w:r><w:r><w:br/><w:t>软换行</w:t><w:tab/><w:t>尾</w:t></w:r></w:p>
+                <w:p/><w:p><w:r><w:t xml:space="preserve">第二段 </w:t></w:r></w:p><w:p/>
+            </w:comment><w:comment w:id="1" w:date="2026-11-09T00:00:00Z"><w:p/></w:comment></w:comments>"#),
+        ]);
+        let first=import(&bytes,&ImportOptions::default()).unwrap().doc;
+        assert_eq!(first.comments[0].text," 正文一😀\n软换行\t尾\n\n第二段 \n");
+        assert_eq!(first.comments[0].date,"2024-02-29T13:45:32.25+08:00");
+        assert_eq!(first.comments[0].author,"作者😀");assert_eq!(first.comments[1].text,"");assert_eq!(first.comments[1].date,"2026-11-09");
+        let mut first=first;first.comments[0].resolved=true;
+        let second=import(&export(&first,&Options::default()).bytes,&ImportOptions::default()).unwrap().doc;
+        assert_eq!(first.comments,second.comments);
     }
 
     #[test]
@@ -1908,6 +1974,7 @@ mod tests {
             stroke_w: 1.5,
             shape: crate::model::BoxShape::Ellipse,
             wrap: Some(crate::model::ImageWrap::Square),
+            word_art: None,
         };
         let mut body = RichText::plain("框内 ");
         body.push("加粗", Marks { bold: true, ..Default::default() });
@@ -1936,6 +2003,79 @@ mod tests {
         assert_eq!(t.wrap, Some(crate::model::ImageWrap::Square));
         assert_eq!(back.doc.blocks[0].text.text, "框内 加粗");
         assert!(back.doc.blocks[0].text.spans().any(|(r, m)| &back.doc.blocks[0].text.text[r] == "加粗" && m.bold));
+        assert_eq!(t.word_art, None);
+    }
+
+    #[test]
+    fn word_art_docx_round_trip() {
+        let art = WordArt { fill: ColorName("#AABBCC".into()), outline: Some(ColorName("#112233".into())), outline_width: 2., shadow: true, font_size: 48., ..Default::default() };
+        let tb = TextBox { word_art: Some(art.clone()), ..Default::default() };
+        let mut text = RichText::plain("艺术 ");
+        text.push("加粗", Marks { bold: true, italic: true, ..Default::default() });
+        let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(tb), text)], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let parts = unzip(&bytes);
+        check_xml(&parts);
+        let xml = &parts["word/document.xml"];
+        assert!(xml.contains("xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" mc:Ignorable=\"w14\""), "{xml}");
+        assert!(xml.contains("<w14:textFill><w14:solidFill><w14:srgbClr w14:val=\"AABBCC\""), "{xml}");
+        assert!(xml.contains("<w14:textOutline w14:w=\"19050\"><w14:solidFill><w14:srgbClr w14:val=\"112233\""), "{xml}");
+        assert!(xml.contains("<w14:shadow") && xml.contains("<w:sz w:val=\"72\"/>"), "{xml}");
+        assert!(xml.contains("<w:b/><w:bCs/><w:i/><w:iCs/>"), "{xml}");
+        let back = import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(t) = &back.doc.blocks[0].kind else { panic!("{:?}", back.doc.blocks[0].kind) };
+        assert_eq!(t.word_art, Some(art));
+        assert_eq!(back.doc.blocks[0].text.text, "艺术 加粗");
+        assert!(back.doc.blocks[0].text.spans().any(|(r, m)| &back.doc.blocks[0].text.text[r] == "加粗" && m.bold && m.italic));
+        let plain = Document { blocks: vec![Block::new(BlockKind::TextBox(TextBox::default()), RichText::plain("普通"))], ..Default::default() };
+        let plain_bytes = export(&plain, &Options::default()).bytes;
+        let plain_xml = &unzip(&plain_bytes)["word/document.xml"];
+        assert!(!plain_xml.contains("w14:") && !plain_xml.contains("mc:Ignorable"), "{plain_xml}");
+        let plain_back = import(&plain_bytes, &ImportOptions::default()).unwrap();
+        assert!(matches!(&plain_back.doc.blocks[0].kind, BlockKind::TextBox(t) if t.word_art.is_none()));
+    }
+
+    #[test]
+    fn word_art_advanced_native_and_docxml_round_trip() {
+        for warp in [WordArtWarp::CurveUp,WordArtWarp::CurveDown,WordArtWarp::Wave,WordArtWarp::Inflate,WordArtWarp::Deflate] {
+            let art=WordArt {fill:ColorName("#1848A0".into()),gradient:Some(ColorName("#CA3465".into())),outline:Some(ColorName("#162E40".into())),glow:Some(ColorName("#8CAAEE".into())),reflection:true,shadow:true,warp,warp_amount:Some(0.15),warp_shift:if warp==WordArtWarp::Wave {0.05} else {0.},..Default::default()};
+            let doc=Document {blocks:vec![Block::new(BlockKind::TextBox(TextBox {word_art:Some(art.clone()),w:Some(320.),h:Some(90.),..Default::default()}),RichText::plain("艺术字 Wave"))],..Default::default()};
+            let canonical=crate::docxml::serialize(&doc); let parsed=crate::docxml::parse(&canonical).unwrap(); assert_eq!(crate::docxml::serialize(&parsed),canonical);
+            let bytes=export(&doc,&Options::default()).bytes; let parts=unzip(&bytes); check_xml(&parts); let xml=&parts["word/document.xml"];
+            for tag in ["w14:gradFill","w14:glow","w14:reflection","w14:textOutline","w14:shadow",warp.name()] {assert!(xml.contains(tag),"{tag}: {xml}");}
+            assert!(xml.contains("w14:ang=\"5400000\"")); assert!(xml.contains("fmla=\"val 15000\""));
+            let imported=import(&bytes,&ImportOptions::default()).unwrap(); let BlockKind::TextBox(tb)=&imported.doc.blocks[0].kind else {panic!()}; assert_eq!(tb.word_art,Some(art)); assert_eq!(imported.doc.blocks[0].text.plain_text(),"艺术字 Wave");
+            let again=export(&imported.doc,&Options::default()).bytes; let again=import(&again,&ImportOptions::default()).unwrap(); let BlockKind::TextBox(tb2)=&again.doc.blocks[0].kind else {panic!()}; assert_eq!(tb2.word_art,tb.word_art);
+        }
+    }
+
+    #[test]
+    fn word_art_named_ink_agrees_with_native_color() {
+        for name in ["blue","purple","orange","#123456","invalid"] {
+            assert_eq!(color_hex(name),hex6(crate::wordart::ink(name))); assert_eq!(crate::wordart::ink(name).a,1.);
+        }
+    }
+
+    #[test]
+    fn word_art_round_trip_keeps_blank_paragraphs_without_drawing_or_break_wrappers() {
+        let tb=TextBox {w:Some(320.),h:Some(90.),word_art:Some(WordArt {warp:WordArtWarp::CurveUp,gradient:Some(ColorName("#935AF6".into())),reflection:true,..Default::default()}),..Default::default()};
+        let mut doc=Document {blocks:vec![
+            Block::text(""),
+            Block::new(BlockKind::TextBox(tb),RichText::plain("Office 艺术字 QA")),
+            Block::text(""),
+            Block::new(BlockKind::PageBreak,RichText::default()),
+            Block::text(""),
+            Block::new(BlockKind::Section {setup:Box::default(),raw:String::new()},RichText::default()),
+            Block::text("末尾"),
+            Block::text(""),
+        ],..Default::default()};
+        let kinds:Vec<_>=doc.blocks.iter().map(|b| std::mem::discriminant(&b.kind)).collect();
+        let texts:Vec<_>=doc.blocks.iter().map(|b| b.text.plain_text()).collect();
+        for _ in 0..2 {
+            doc=import(&export(&doc,&Options::default()).bytes,&ImportOptions::default()).unwrap().doc;
+            assert_eq!(doc.blocks.iter().map(|b| std::mem::discriminant(&b.kind)).collect::<Vec<_>>(),kinds);
+            assert_eq!(doc.blocks.iter().map(|b| b.text.plain_text()).collect::<Vec<_>>(),texts);
+        }
     }
 
     /// VML-only 文本框 (Word older path): v:shape + v:textbox.
@@ -2038,8 +2178,11 @@ mod tests {
         // Round-trip: nested children preserved.
         let back = import(&bytes, &ImportOptions::default()).unwrap();
         let top = &back.doc.blocks;
-        assert_eq!(top.len(), 2);
-        let kids = &top[0].children;
+        assert_eq!(top.len(), 3);
+        assert!(matches!(top[0].kind, BlockKind::Text) && top[0].text.is_empty());
+        assert_eq!(top[1].text.plain_text(), "一级");
+        assert_eq!(top[2].text.plain_text(), "一级二");
+        let kids = &top[1].children;
         assert_eq!(kids.len(), 2);
         assert!(matches!(kids[0].kind, BlockKind::Bullet));
         assert_eq!(kids[1].children.len(), 1, "三级 nested");

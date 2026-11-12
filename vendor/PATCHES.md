@@ -1,6 +1,10 @@
 # vendor 补丁
 
-`vendor/gpui` 是 crates.io 的 gpui 0.2.2，`vendor/taffy` 是 taffy 0.9.0，`vendor/xattr` 是 xattr 0.2.3，都打了本地补丁。项目通过 `Cargo.toml` 的 `[patch.crates-io]` 使用这些目录。补丁处都带 `pureoffice:` 注释；完整列表以下表和 diff 为准。
+## calamine BIFF8 定义名称
+
+NAME 读入保留局部工作表作用域及 hidden 元数据，提供 `defined_names_with_scope`；在全局链接就绪后使用现有完整公式解码器解析名称公式，跨表 PtgName 显式加作用域。Print_Titles 的整行／整列保持轴引用，而非转成 XLS 边界的有限区域。名称长度决定公式起点，避免菜单／帮助尾串误作 token；BIFF2–5 引用解释不变。Sheet crate 的原始 BIFF、作用域、公式及重算往返覆盖该补丁。IronCalc 无 hidden 名称字段，PureOffice 目前不能往返 visibility。
+
+`vendor/gpui` 是 crates.io 的 gpui 0.2.2，`vendor/taffy` 是 taffy 0.9.0，`vendor/xattr` 是 xattr 0.2.3，`vendor/calamine` 是 calamine 0.38.0，都打了本地补丁。项目通过 `Cargo.toml` 的 `[patch.crates-io]` 使用这些目录。补丁处都带 `pureoffice:` 注释；完整列表以下表和 diff 为准。
 
 和上游对比：
 
@@ -8,6 +12,7 @@
 R=~/.cargo/registry/src/index.crates.io-*/
 diff -ru $R/gpui-0.2.2/src vendor/gpui/src
 diff -ru $R/taffy-0.9.0/src vendor/taffy/src
+diff -ru $R/calamine-0.38.0/src vendor/calamine/src
 ```
 
 升级上游时，按下表逐条重新打补丁，并在补丁处保留注释。
@@ -40,6 +45,7 @@ diff -ru $R/taffy-0.9.0/src vendor/taffy/src
 | 19 | `platform/mac/metal_renderer.rs`、`platform/windows/directx_renderer.rs` | 画路径用的两张整窗纹理（中间纹理和 4× MSAA 纹理）改为某一帧有路径时才创建，后续无路径帧距最后使用超过 1 秒时释放；窗口尺寸变化时丢掉，下次用到再按新尺寸建。Apple GPU 上 MSAA 纹理用 `Memoryless`（采样只在片上 tile 内存里，渲染过程里清空、只存 resolve 结果） | 原来每个窗口常驻这两张纹理，2560×1600 时约 80MB；路径只用于连续圆角、进度波浪和提示箭头，编辑器里平时一条都不画。抗锯齿不变 |
 | 20 | `elements/img.rs`、`elements/image_cache.rs` | 图片缓存增加不触发加载的 `peek`；显式尺寸图片可选择延迟到可见区域绘制时才解码 | 卡片裁剪范围之外的图片不再预先解码；原始像素、尺寸和动图播放保持不变 |
 | 21 | `platform/mac/metal_atlas.rs` | 删除图片时立即移除 tile 索引，再递减所属纹理的引用计数 | 避免共享纹理仍被使用时残留旧索引，导致重复删除或复用失效 tile |
+| 22 | `platform/mac/window.rs`、`window.rs` | 窗口释放时退役输入和异步激活回调；回调运行后不再回填已关闭窗口；关闭后忽略排队事件并停止合成拖动计时器；输入／激活错误附带回调上下文 | 避免放映窗口按 Esc／末页点击退出后，迟到的事件再访问已移除窗口（`window not found`） |
 
 
 ## taffy 0.9.0
@@ -53,6 +59,16 @@ diff -ru $R/taffy-0.9.0/src vendor/taffy/src
 | 文件 | 改动 | 用途 |
 |---|---|---|
 | `src/sys/mod.rs` | Linux/Android 下 `ENOATTR` 映射为 `::libc::ENODATA` | 解决现代 libc crate 在 Linux GNU 下没有 `ENOATTR` 常量导致的编译错误 |
+
+## calamine 0.38.0
+
+`src/xls.rs` 的 `PtgStr` 解码将字符串内容中的双引号转义为公式的双双引号，避免 CF 字符串常量在 XLS 重开时被前缀解析器截短。覆盖 BIFF5、BIFF8 压缩／UTF-16 字符串及 Sheet CF 常量往返。
+
+`src/xls.rs` 另保留工作簿公式解码上下文和各表作用域名称标签，公开 `decode_formula_tokens` 供表格适配层解码已校验的 CF token；复用实际 XTI、编码和局部名称，避免另造一个不识别外部表索引的公式 reader。`worksheet_rule_records` 提供筛选／CF／CF12 原始记录（排除嵌入图表等子流），`palette_record` 提供差分颜色表；记录解释及 RefN／AreaN 偏移在仓库适配层处理。
+
+| 文件 | 改动 | 用途 |
+|---|---|---|
+| `src/xls.rs` | 修正 BIFF8 `PtgRef`/`PtgArea` 的 `ColRelU` 绝对标志；同一工作簿、单一工作表的 BIFF8 `PtgRef3d`/`PtgArea3d` 按 `RgceLoc` 解码行列并经 XTI 的 `itab_first` 找工作表，按需引用/转义工作表名；为 BIFF8 这四种操作数增加最小长度检查。BIFF2–5 解码路径保持上游实现 | 保留 XLS 混合绝对引用、整行/整列引用、中文及含空格/撇号工作表名和单表 3D 引用；不扩展跨工作表范围或外部工作簿引用 |
 
 ## 删掉的上游文件
 

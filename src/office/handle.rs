@@ -17,6 +17,7 @@ pub trait DocHandle {
     fn title(&self, cx: &App) -> SharedString;
     fn path(&self, cx: &App) -> Option<PathBuf>;
     fn dirty(&self, cx: &App) -> bool;
+    fn modal_open(&self, cx: &App) -> bool;
     fn focus_handle(&self, cx: &App) -> FocusHandle;
     fn save(&self, as_copy: bool, window: &mut Window, cx: &mut App);
     fn command(&self, command: DocCommand, window: &mut Window, cx: &mut App);
@@ -46,11 +47,15 @@ impl<D: DocView> DocHandle for Entity<D> {
     fn dirty(&self, cx: &App) -> bool {
         self.read(cx).dirty(cx)
     }
+    fn modal_open(&self, cx: &App) -> bool {
+        self.read(cx).modal_open(cx)
+    }
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.read(cx).focus_handle(cx)
     }
     fn save(&self, as_copy: bool, window: &mut Window, cx: &mut App) {
         self.update(cx, |d, cx| d.save(as_copy, window, cx));
+        super::restore_editor_focus(window, self.entity_id(), cx);
     }
     fn command(&self, command: DocCommand, window: &mut Window, cx: &mut App) {
         self.update(cx, |d, cx| d.command(command, window, cx));
@@ -78,12 +83,18 @@ impl<D: DocView> DocHandle for Entity<D> {
         self.update(cx, |d, cx| d.run_command(id, window, cx));
     }
     fn subscribe(&self, window: &mut Window, cx: &mut Context<OfficeWindow>) -> Subscription {
-        cx.subscribe_in(self, window, |this, _view, ev: &DocViewEvent, _window, cx| match ev {
+        cx.subscribe_in(self, window, |this, view, ev: &DocViewEvent, _window, cx| match ev {
             DocViewEvent::Changed => {
                 this.arm_backup(cx);
                 cx.notify();
             }
-            DocViewEvent::Saved => cx.notify(),
+            DocViewEvent::Saved => {
+                if let Some(t) = this.tabs.iter().find(|t| t.view.view().entity_id() == view.entity_id())
+                    && !t.view.dirty(cx) { super::discard_backup(&t.backup_id); }
+                this.backup_list = super::backups();
+                this.restore_document_focus(Some(view.entity_id()), true, _window, cx);
+                cx.notify();
+            }
             DocViewEvent::Backstage => {
                 this.backstage = true;
                 cx.notify();
@@ -94,7 +105,10 @@ impl<D: DocView> DocHandle for Entity<D> {
                 cx.notify();
             }
             DocViewEvent::PrintPreview => this.open_print_preview(_window, cx),
-            DocViewEvent::Toast(t) => this.show_toast(t.clone(), cx),
+            DocViewEvent::Toast(t) => {
+                this.show_toast(t.clone(), cx);
+                this.restore_document_focus(Some(view.entity_id()), true, _window, cx);
+            }
         })
     }
 }

@@ -4,10 +4,21 @@ used under the MIT License.
 assets/fluent/ — Fluent UI System Icons, Copyright (c) 2020 Microsoft
 Corporation, MIT License (assets/fluent/LICENSE-fluentui).
 
-The spreadsheet engine uses IronCalc (MIT OR Apache-2.0) and calamine (MIT)
-as Cargo dependencies.
+The spreadsheet engine uses IronCalc (MIT OR Apache-2.0) and calamine 0.38.0
+(MIT, `vendor/calamine/LICENSE-MIT.md`) as Cargo dependencies. Calamine is
+vendored with a local BIFF8 formula reference-decoding patch.
 
 crates/slides/assets/empty.ppt — the blank presentation from Apache POI
 (https://poi.apache.org), Apache License 2.0; the .ppt writer starts from it.
 crates/core/assets/base.doc — a minimal Word 97 document generated with
 macOS textutil; the .doc writer starts from it.
+
+WordArt warp geometry follows ECMA-376 presetTextWarpDefinitions.xml and
+the arc-length mapping in DrawingML prstTxWarp; formula references from
+docx4j (https://github.com/plutext/docx4j), Apache License 2.0.
+
+Markdown parsing uses Comrak 0.29 (BSD-2-Clause).
+crates/core/tests/fixtures/commonmark-0.31.2.json contains the unmodified
+CommonMark 0.31.2 specification examples from https://spec.commonmark.org/0.31.2/spec.json,
+Copyright (C) 2014-16 John MacFarlane, CC-BY-SA 4.0:
+https://creativecommons.org/licenses/by-sa/4.0/ . The fixture retains that license.

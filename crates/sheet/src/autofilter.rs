@@ -20,7 +20,7 @@ pub enum Cmp {
 
 /// One `<filterColumn>` (a condition on the column `col` right of the
 /// filter's left edge).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FilterCol {
     /// `<filters>`: shown values as formatted text; `""` is the blank row.
     Values { col: u32, values: HashSet<String> },
@@ -41,7 +41,7 @@ pub enum FilterCol {
     Raw(String),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AutoFilter {
     /// `ref` attribute: `(r1, c1, r2, c2)`; row 1 is the header.
     pub range: (i32, i32, i32, i32),

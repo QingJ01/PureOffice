@@ -1,0 +1,439 @@
+use super::{SheetView,Dlg};
+use crate::{fluent,ui};
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use pureoffice_opc::chart::ChartKind;
+use pureoffice_sheet::pivot::{self,PivotSpec,Aggregate,PivotValue,PivotFilter,DateGrouping,DateUnit};
+use pureoffice_sheet::{ChartRect,ChartAnchor,column_name};
+use crate::input::{TextField,TextFieldEvent};
+use std::collections::BTreeSet;
+
+pub struct PivotDialog { pub spec:PivotSpec,headers:Vec<String>,raw_headers:Vec<String>,layout:pivot::LogicalFields,group_base:usize,data:Vec<Vec<serde_json::Value>>,edit:Option<String>,source:Entity<TextField>,range:Entity<TextField>,search:Entity<TextField>,fields_search:Entity<TextField>,error:Option<String> }
+pub struct ChartDialog { part:String,title:Entity<TextField>,range:Entity<TextField>,colors:Entity<TextField>,colors_text:String,kind:ChartKind,frame:Option<[Entity<TextField>;4]>,frame_text:Option<[String;4]>,error:Option<String> }
+pub struct ChartDrag { part:String,start:(f64,f64),rect:ChartRect,anchor:Option<ChartAnchor>,resize:bool }
+
+fn chart_range(text:&str) -> Result<Option<(i32,i32,i32,i32)>,String> { parse_range(text,true) }
+fn parse_range(text:&str,needs_value_col:bool) -> Result<Option<(i32,i32,i32,i32)>,String> {
+    let text=text.trim(); if text.is_empty() { return Ok(None); }
+    let cell=|s:&str| -> Option<(i32,i32)> {
+        let s=s.trim().replace('$',""); let at=s.find(|c:char|c.is_ascii_digit())?;
+        let (letters,digits)=s.split_at(at); if letters.is_empty() || letters.len()>3 || !letters.bytes().all(|b|b.is_ascii_alphabetic()) || !digits.bytes().all(|b|b.is_ascii_digit()) { return None; }
+        let col=letters.bytes().fold(0i32,|n,b|n*26+i32::from(b.to_ascii_uppercase()-b'A'+1));
+        let row=digits.parse::<i32>().ok()?; ((1..=1_048_576).contains(&row) && (1..=16_384).contains(&col)).then_some((row,col))
+    };
+    let (a,b)=text.split_once(':').ok_or("请输入 A1:C5 形式的数据范围 / Use A1:C5")?;
+    let (r1,c1)=cell(a).ok_or("起始单元格无效 / Invalid start cell")?; let (r2,c2)=cell(b).ok_or("结束单元格无效 / Invalid end cell")?;
+    if r2<=r1 || c2<c1 || (needs_value_col && c2==c1) { return Err("范围需要标题行和数据 / Include headers and data".into()); }
+    Ok(Some((r1,c1,r2,c2)))
+}
+fn chart_colors(text:&str) -> Result<Vec<Option<u32>>,String> {
+    if text.trim().is_empty() { return Ok(vec![]); }
+    text.split(',').map(|s| { let s=s.trim().trim_start_matches('#'); if s.is_empty() { return Ok(None); } else if s.len()==6 && let Ok(c)=u32::from_str_radix(s,16) { return Ok(Some(c)); } Err("配色须为六位 RGB，用逗号分隔 / Use comma-separated six-digit RGB colors".into()) }).collect()
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum DateGroupMode { None,Year,Quarter,Month,YearMonth,YearQuarter,QuarterMonth,YearQuarterMonth }
+const DATE_GROUP_MODES:[DateGroupMode;8]=[DateGroupMode::None,DateGroupMode::Year,DateGroupMode::Quarter,DateGroupMode::Month,DateGroupMode::YearMonth,DateGroupMode::YearQuarter,DateGroupMode::QuarterMonth,DateGroupMode::YearQuarterMonth];
+impl DateGroupMode {
+    fn units(self)->Option<Vec<DateUnit>> { Some(match self {
+        Self::None=>return None,Self::Year=>vec![DateUnit::Years],Self::Quarter=>vec![DateUnit::Quarters],Self::Month=>vec![DateUnit::Months],
+        Self::YearMonth=>vec![DateUnit::Years,DateUnit::Months],Self::YearQuarter=>vec![DateUnit::Years,DateUnit::Quarters],
+        Self::QuarterMonth=>vec![DateUnit::Quarters,DateUnit::Months],
+        Self::YearQuarterMonth=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months],
+    }) }
+    fn from_spec(spec:&PivotSpec)->Self { match spec.date_group.as_ref().map(|g|g.units.as_slice()) {
+        None=>Self::None,Some([DateUnit::Years])=>Self::Year,Some([DateUnit::Quarters])=>Self::Quarter,Some([DateUnit::Months])=>Self::Month,
+        Some([DateUnit::Years,DateUnit::Months])=>Self::YearMonth,Some([DateUnit::Years,DateUnit::Quarters])=>Self::YearQuarter,
+        Some([DateUnit::Quarters,DateUnit::Months])=>Self::QuarterMonth,Some([DateUnit::Years,DateUnit::Quarters,DateUnit::Months])=>Self::YearQuarterMonth,_=>Self::None,
+    } }
+    fn label(self)->&'static str { match self {
+        Self::None=>"无 / None",Self::Year=>"年 / Year",Self::Quarter=>"季度 / Quarter",Self::Month=>"月 / Month",
+        Self::YearMonth=>"年→月 / Year → Month",Self::YearQuarter=>"年→季度 / Year → Quarter",Self::QuarterMonth=>"季度→月 / Quarter → Month",Self::YearQuarterMonth=>"年→季度→月 / Year → Quarter → Month",
+    } }
+}
+fn replace_axis_fields(axis:&mut Vec<usize>,remove:&BTreeSet<usize>,insert:&[usize])->bool {
+    let Some(at)=axis.iter().position(|field|remove.contains(field)) else {return false};axis.retain(|field|!remove.contains(field));axis.splice(at..at,insert.iter().copied());true
+}
+fn hierarchy_fields(group:Option<&DateGrouping>,layout:&pivot::LogicalFields)->Result<Vec<usize>,String> {
+    group.map(|g|g.units.iter().map(|unit|layout.field_for_unit(*unit).ok_or_else(||"Date group field layout is incomplete / 日期分组字段不完整".to_string())).collect()).unwrap_or_else(||Ok(vec![]))
+}
+fn change_date_group(spec:&PivotSpec,raw_headers:&[String],data:&[Vec<serde_json::Value>],base:usize,mode:DateGroupMode)->Result<(PivotSpec,pivot::LogicalFields),String> {
+    if base>=raw_headers.len() {return Err("所选源字段已不存在 / Selected source header is missing".into());}
+    let old_layout=pivot::logical_fields(data,spec.date_group.as_ref()).map_err(|e|e.to_string())?;let old_group=spec.date_group.clone();
+    let units=mode.units();
+    if units.is_some()&&(spec.values.iter().any(|v|v.field==base)||spec.filters.iter().any(|f|f.field==base)) {return Err("请先移除此字段的值或报告筛选，再启用日期分组 / Remove this field from Values or Report filters before grouping".into());}
+    let bounds=old_group.as_ref().filter(|group|group.field==base).and_then(|group|group.bounds);
+    let mut next=spec.clone();next.date_group=units.map(|units|DateGrouping {field:base,units,bounds});
+    let new_layout=pivot::logical_fields(data,next.date_group.as_ref()).map_err(|e|e.to_string())?;let new_hierarchy=hierarchy_fields(next.date_group.as_ref(),&new_layout)?;
+    let mut rows=next.rows.clone();let mut columns=next.columns.clone();
+    if let Some(old)=&old_group {
+        let old_fields=old_layout.unit_fields.values().copied().collect::<BTreeSet<_>>();
+        let row_has=rows.iter().any(|field|old_fields.contains(field));let col_has=columns.iter().any(|field|old_fields.contains(field));
+        if row_has&&col_has {return Err("日期分组字段分散在行和列中，无法安全替换；请先将它们放到同一轴 / Group fields are split across Rows and Columns; move them to one axis before changing the grouping".into());}
+        if old.field==base {
+            let replacement=if next.date_group.is_some(){new_hierarchy.as_slice()}else{std::slice::from_ref(&old.field)};
+            if row_has {replace_axis_fields(&mut rows,&old_fields,replacement);} else if col_has {replace_axis_fields(&mut columns,&old_fields,replacement);} else if next.date_group.is_some(){rows.extend_from_slice(replacement);}
+        } else {
+            let base_field=[old.field];
+            if row_has {replace_axis_fields(&mut rows,&old_fields,&base_field);} else if col_has {replace_axis_fields(&mut columns,&old_fields,&base_field);}
+            if next.date_group.is_some() {
+                let row_base=rows.contains(&base);let col_base=columns.contains(&base);
+                if row_base&&col_base {return Err("所选源字段同时位于行和列 / Selected source field is on both Rows and Columns".into());}
+                if row_base {replace_axis_fields(&mut rows,&BTreeSet::from([base]),&new_hierarchy);} else if col_base {replace_axis_fields(&mut columns,&BTreeSet::from([base]),&new_hierarchy);} else {rows.extend_from_slice(&new_hierarchy);}
+            }
+        }
+    } else if next.date_group.is_some() {
+        let row_base=rows.contains(&base);let col_base=columns.contains(&base);
+        if row_base&&col_base {return Err("所选源字段同时位于行和列 / Selected source field is on both Rows and Columns".into());}
+        if row_base {replace_axis_fields(&mut rows,&BTreeSet::from([base]),&new_hierarchy);} else if col_base {replace_axis_fields(&mut columns,&BTreeSet::from([base]),&new_hierarchy);} else {rows.extend_from_slice(&new_hierarchy);}
+    }
+    next.rows=rows;next.columns=columns;Ok((next,new_layout))
+}
+fn rebind_pivot_fields(spec:&PivotSpec,old_raw_headers:&[String],old_layout:&pivot::LogicalFields,old_group_base:usize,new_data:&[Vec<serde_json::Value>])->Result<(PivotSpec,pivot::LogicalFields,usize),String> {
+    let new_raw_headers=new_data.first().ok_or_else(||"新范围缺少标题行 / New range has no header row".to_string())?.iter().map(pivot::label).collect::<Vec<_>>();
+    let map_raw=|field:usize|->Result<usize,String>{let header=old_raw_headers.get(field).ok_or_else(||"原字段索引无效 / Old source field index is invalid".to_string())?;new_raw_headers.iter().position(|candidate|candidate==header).ok_or_else(||format!("所选字段标题“{header}”已不存在，请恢复标题或重新配置 / Selected header “{header}” is missing; restore it or reconfigure the pivot"))};
+    let mut next=spec.clone();
+    let new_group_base=if let Some(old)=&spec.date_group {let field=map_raw(old.field)?;next.date_group=Some(DateGrouping {field,units:old.units.clone(),bounds:old.bounds});field} else {old_raw_headers.get(old_group_base).and_then(|header|new_raw_headers.iter().position(|candidate|candidate==header)).unwrap_or(0)};
+    let new_layout=pivot::logical_fields(new_data,next.date_group.as_ref()).map_err(|e|e.to_string())?;
+    let map_axis=|field:usize|->Result<usize,String>{if let Some(unit)=old_layout.unit_for_field(field){new_layout.field_for_unit(unit).ok_or_else(||format!("{unit:?} 分组字段无法重新绑定 / Cannot rebind {unit:?} group field"))}else{map_raw(field)}};
+    next.rows=spec.rows.iter().map(|field|map_axis(*field)).collect::<Result<_,_>>()?;
+    next.columns=spec.columns.iter().map(|field|map_axis(*field)).collect::<Result<_,_>>()?;
+    next.values=spec.values.iter().map(|value|map_raw(value.field).map(|field|PivotValue {field,aggregate:value.aggregate})).collect::<Result<_,_>>()?;
+    next.filters=spec.filters.iter().map(|filter|map_raw(filter.field).map(|field|PivotFilter {field,included:filter.included.clone()})).collect::<Result<_,_>>()?;
+    if !next.rows.is_empty()&&!next.values.is_empty(){pivot::validate_spec(new_data,&next).map_err(|e|e.to_string())?;}
+    Ok((next,new_layout,new_group_base))
+}
+fn toggle_pivot_field(spec:&mut PivotSpec,field:usize,axis:usize,layout:&pivot::LogicalFields)->Result<(),String> {
+    if field>=layout.headers.len()||axis>3 {return Err("字段或轴无效 / Invalid field or axis".into());}
+    if axis>=2&&layout.is_group_field(field){return Err("日期分组字段只能放在行或列，不能作为值或报告筛选 / Date-group fields can only be Rows or Columns, not Values or Report filters".into());}
+    if axis==2 {if spec.values.iter().any(|value|value.field==field){spec.values.retain(|value|value.field!=field);}else{spec.values.push(PivotValue {field,aggregate:Aggregate::Sum});}}
+    else {let active=match axis{0=>spec.rows.contains(&field),1=>spec.columns.contains(&field),_=>spec.filters.iter().any(|filter|filter.field==field)};spec.rows.retain(|&value|value!=field);spec.columns.retain(|&value|value!=field);spec.filters.retain(|filter|filter.field!=field);if !active {match axis{0=>spec.rows.push(field),1=>spec.columns.push(field),_=>spec.filters.push(PivotFilter {field,included:None})}}}
+    Ok(())
+}
+fn date_unit_title(unit:DateUnit)->&'static str { match unit {DateUnit::Years=>"年 / Year",DateUnit::Quarters=>"季度 / Quarter",DateUnit::Months=>"月 / Month"} }
+fn pivot_field_title(field:usize,headers:&[String],raw_headers:&[String],layout:&pivot::LogicalFields)->String {
+    layout.unit_for_field(field).map(|unit|format!("{} · {}",date_unit_title(unit),layout.group_base.and_then(|base|raw_headers.get(base)).map(String::as_str).unwrap_or("Date"))).unwrap_or_else(||headers.get(field).cloned().unwrap_or_default())
+}
+impl SheetView {
+    pub fn edit_chart(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        self.finish_chart_drag(cx); self.commit(cx);
+        let Some(obj)=self.chart_index.and_then(|i|self.wb.charts.get(i)).cloned() else { return };
+        let field=|text:String,cx:&mut Context<Self>|cx.new(|cx| { let mut f=TextField::new("",cx); f.text=text; f });
+        let title=field(obj.chart.title.clone(),cx);
+        let range=field(obj.range.map(|(r1,c1,r2,c2)|format!("{}{}:{}{}",column_name(c1),r1,column_name(c2),r2)).unwrap_or_default(),cx);
+        let colors_text=obj.chart.colors.iter().map(|c|c.map(|c|format!("{c:06X}")).unwrap_or_default()).collect::<Vec<_>>().join(","); let colors=field(colors_text.clone(),cx);
+        let frame_text=self.wb.chart_rect(&obj).map(|r|[r.x,r.y,r.width,r.height].map(|v|format!("{v:.2}")));
+        let frame=frame_text.as_ref().map(|values|values.clone().map(|value|field(value,cx)));
+        for f in [&title,&range,&colors].into_iter().chain(frame.iter().flatten()) {
+            self._subs.push(cx.subscribe_in(f,window,|v,_,ev,w,cx|match ev { TextFieldEvent::Submit=>v.apply_chart(w,cx),TextFieldEvent::Cancel=>v.close_dlg(w,cx),_=>{} }));
+        }
+        self.dlg=Some(Dlg::Chart(ChartDialog { part:obj.part,title:title.clone(),range,colors,colors_text,kind:obj.chart.kind,frame,frame_text,error:None }));
+        window.focus(&title.focus_handle(cx)); cx.notify();
+    }
+    pub(super) fn apply_chart(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        let Some(Dlg::Chart(d))=&self.dlg else { return };
+        let part=d.part.clone(); let title=d.title.read(cx).text.clone(); let kind=d.kind;
+        let parsed=(|| -> Result<_,String> {
+            let range=chart_range(&d.range.read(cx).text)?; let colors=if d.colors.read(cx).text==d.colors_text { None } else { Some(chart_colors(&d.colors.read(cx).text)?) };
+            let frame=if let Some(fields)=&d.frame && fields.iter().enumerate().any(|(i,f)|d.frame_text.as_ref().is_some_and(|v|v[i]!=f.read(cx).text)) { let mut values=[0.;4]; for (i,f) in fields.iter().enumerate() { values[i]=f.read(cx).text.trim().parse::<f64>().map_err(|_|"位置和尺寸须为数字 / Invalid position or size")?; } Some(ChartRect { x:values[0],y:values[1],width:values[2],height:values[3] }) } else { None };
+            Ok((range,colors,frame))
+        })();
+        let result=parsed.and_then(|(range,colors,frame)| {
+            let i=self.wb.charts.iter().position(|c|c.part==part).ok_or("图表已不存在 / Chart no longer exists")?; let old=self.wb.charts[i].clone();
+            let result=self.wb.configure_chart(&part,title,kind,range).and_then(|_| {
+                if let Some(r)=frame { self.wb.set_chart_rect(&part,r)?; }
+                if let Some(colors)=colors {
+                    let count=if kind==ChartKind::Pie {self.wb.charts[i].chart.categories.len()}else{self.wb.charts[i].chart.series.len()};
+                    let palette=if colors.is_empty(){vec![]}else{(0..count).map(|index|colors[index%colors.len()]).collect()};
+                    self.wb.set_chart_colors(&part,palette)?;
+                }
+                Ok(())
+            });
+            if let Err(e)=result {self.wb.charts[i]=old;return Err(e.to_string());}
+            Ok(())
+        });
+        match result { Ok(())=> { self.close_dlg(window,cx); self.changed(cx); },Err(e)=> { if let Some(Dlg::Chart(d))=&mut self.dlg { d.error=Some(e); } cx.notify(); } }
+    }
+    pub(super) fn chart_dialog(&self,cx:&mut Context<Self>) -> AnyElement {
+        let Some(Dlg::Chart(d))=&self.dlg else { return div().into_any_element() };
+        let field=|label:&'static str,f:&Entity<TextField>|div().flex().flex_col().gap(px(4.)).child(label).child(div().h(px(28.)).px(px(6.)).border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()));
+        let mut kinds=div().flex().gap(px(5.));
+        for (i,(kind,label)) in [(ChartKind::Column,"柱形 / Column"),(ChartKind::Bar,"条形 / Bar"),(ChartKind::Line,"折线 / Line"),(ChartKind::Pie,"饼图 / Pie")].into_iter().enumerate() {
+            kinds=kinds.child(div().id(("chart-kind",i)).px(px(6.)).py(px(5.)).border_1().border_color(fluent::stroke()).bg(if d.kind==kind { fluent::hover() } else { fluent::surface() }).cursor_pointer().child(label).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Chart(d))=&mut v.dlg { d.kind=kind; } cx.notify(); })));
+        }
+        let mut palettes=div().flex().gap(px(6.));
+        for (i,label) in ["标准 / Standard","冷色 / Cool","暖色 / Warm"].into_iter().enumerate() {
+            palettes=palettes.child(ui::secondary_button(["chart-palette-standard","chart-palette-cool","chart-palette-warm"][i],label).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Chart(d))=&v.dlg { let text=crate::charts::PALETTES[i].iter().map(|c|format!("{c:06X}")).collect::<Vec<_>>().join(","); d.colors.update(cx,|f,cx|f.set_text(&text,cx)); } })));
+        }
+        let mut body=div().flex().flex_col().gap(px(10.)).text_size(px(12.)).text_color(fluent::text()).child(field("标题 / Title",&d.title)).child(kinds).child(field("同工作表数据范围（留空保留当前数据）/ Range, blank keeps data",&d.range)).child(palettes).child(field("循环配色 RGB（逗号分隔；留空用默认色）/ Palette",&d.colors));
+        if let Some(fields)=&d.frame { let mut row=div().flex().gap(px(8.)); for (label,f) in ["X (px)","Y (px)","宽 / Width","高 / Height"].into_iter().zip(fields) { row=row.child(div().flex_1().min_w_0().child(field(label,f))); } body=body.child(row); }
+        else { body=body.child("此图表锚点无法编辑，原始位置保留 / Original anchor preserved"); }
+        body.children(d.error.as_ref().map(|e|div().p(px(8.)).bg(fluent::hover()).child(e.clone()))).into_any_element()
+    }
+    fn choose_chart(&mut self,i:usize,cx:&mut Context<Self>) {
+        let Some(obj)=self.wb.charts.get(i) else { return }; self.chart_index=Some(i);
+        let start=match obj.anchor {
+            Some(ChartAnchor::OneCell { from,.. }|ChartAnchor::TwoCell { from,.. })=>Some((from.row as i32+1,from.col as i32+1)),
+            _=>self.wb.chart_rect(obj).map(|rect| {
+                let index=|horizontal:bool,pos:f64| { let (mut lo,mut hi)=(1,if horizontal {16_384} else {1_048_576}); while lo<hi { let mid=lo+(hi-lo+1)/2; let at=self.wb.cell_origin(self.sheet(),if horizontal {1} else {mid},if horizontal {mid} else {1}).unwrap_or_default(); if (if horizontal {at.0} else {at.1})<=pos { lo=mid; } else { hi=mid-1; } } lo };
+                (index(false,rect.y),index(true,rect.x))
+            }),
+        };
+        if let Some((row,col))=start { let _=self.wb.model.set_top_left_visible_cell(row,col); } cx.notify();
+    }
+    fn chart_world_point(&self,position:Point<Pixels>) -> (f64,f64) {
+        let p=position-self.grid_origin.get(); let (x,y)=(f64::from(f32::from(p.x)/self.zoom),f64::from(f32::from(p.y)/self.zoom));
+        let fr=self.wb.model.get_frozen_rows_count(self.sheet()).unwrap_or(0); let fc=self.wb.model.get_frozen_columns_count(self.sheet()).unwrap_or(0); let view=self.wb.model.get_selected_view();
+        let (fx,fy)=self.wb.cell_origin(self.sheet(),(fr+1).min(1_048_576),(fc+1).min(16_384)).unwrap_or_default();
+        let (sx,sy)=self.wb.cell_origin(self.sheet(),view.top_row.max(fr+1).min(1_048_576),view.left_column.max(fc+1).min(16_384)).unwrap_or_default();
+        (if x<fx {x} else {sx+x-fx},if y<fy {y} else {sy+y-fy})
+    }
+    fn begin_chart_drag(&mut self,i:usize,resize:bool,position:Point<Pixels>,window:&mut Window,cx:&mut Context<Self>) {
+        self.commit(cx); let Some(obj)=self.wb.charts.get(i) else { return }; let Some(rect)=self.wb.chart_rect(obj) else { return };
+        self.chart_drag=Some(ChartDrag { part:obj.part.clone(),start:self.chart_world_point(position),rect,anchor:obj.anchor,resize }); self.chart_index=Some(i); self.dragging=false;
+        window.focus(&self.field.focus_handle(cx)); window.prevent_default(); cx.stop_propagation(); cx.notify();
+    }
+    pub(super) fn move_chart_drag(&mut self,ev:&MouseMoveEvent,cx:&mut Context<Self>) {
+        if ev.pressed_button!=Some(MouseButton::Left) { self.finish_chart_drag(cx); return; }
+        let Some(d)=&self.chart_drag else { return }; let p=self.chart_world_point(ev.position); let (dx,dy)=(p.0-d.start.0,p.1-d.start.1); let mut r=d.rect;
+        if d.resize { r.width=(r.width+dx).max(120.); r.height=(r.height+dy).max(80.); } else { r.x=(r.x+dx).max(0.); r.y=(r.y+dy).max(0.); }
+        if let Err(e)=self.wb.set_chart_rect(&d.part,r) { self.note=Some(e.to_string().into()); } cx.notify();
+    }
+    pub(super) fn finish_chart_drag(&mut self,cx:&mut Context<Self>) { if self.chart_drag.take().is_some() { self.changed(cx); } }
+    pub(super) fn cancel_chart_drag(&mut self,cx:&mut Context<Self>) -> bool { let Some(d)=self.chart_drag.take() else { return false }; if let Some(obj)=self.wb.charts.iter_mut().find(|c|c.part==d.part) { obj.anchor=d.anchor; } cx.notify(); true }
+    pub(super) fn floating_charts(&self,cols:&[(i32,f32,f32)],rows:&[(i32,f32,f32)],width:f32,height:f32,cx:&mut Context<Self>) -> Vec<AnyElement> {
+        let sheet=self.sheet(); let name=self.wb.sheet_name(sheet).unwrap_or_default(); let view=self.wb.model.get_selected_view(); let z=self.zoom;
+        let fr=self.wb.model.get_frozen_rows_count(sheet).unwrap_or(0); let fc=self.wb.model.get_frozen_columns_count(sheet).unwrap_or(0);
+        let fw=cols.iter().filter(|c|c.0<=fc).map(|c|c.2).sum::<f32>().min(width); let fh=rows.iter().filter(|r|r.0<=fr).map(|r|r.2).sum::<f32>().min(height);
+        let (sx,sy)=self.wb.cell_origin(sheet,view.top_row.max(fr+1).min(1_048_576),view.left_column.max(fc+1).min(16_384)).unwrap_or_default();
+        let mut panes=vec![];
+        for (q,(left,top,w,h,wx,wy)) in [(0.,0.,fw,fh,0.,0.),(fw,0.,width-fw,fh,sx,0.),(0.,fh,fw,height-fh,0.,sy),(fw,fh,width-fw,height-fh,sx,sy)].into_iter().enumerate() {
+            if w<=0. || h<=0. { continue; }
+            let mut charts=vec![];
+            for (i,obj) in self.wb.charts.iter().enumerate().filter(|(_,c)|c.sheet==name) {
+                let Some(r)=self.wb.chart_rect(obj) else { continue }; let (x,y,cw,ch)=(((r.x-wx) as f32)*z,((r.y-wy) as f32)*z,r.width as f32*z,r.height as f32*z);
+                if x+cw<=0. || y+ch<=0. || x>=w || y>=h { continue; }
+                let selected=self.chart_index==Some(i);
+                charts.push(div().id(("floating-chart",i*4+q)).absolute().left(px(x)).top(px(y)).w(px(cw)).h(px(ch)).occlude().border_1().border_color(if selected {fluent::accent(pureoffice_opc::Family::Sheet)} else {fluent::stroke()}).child(crate::charts::view(&obj.chart,z))
+                    .on_scroll_wheel(cx.listener(|v,ev,_,cx| { v.scroll_grid(ev,cx); cx.stop_propagation(); }))
+                    .on_mouse_down(MouseButton::Left,cx.listener(move |v,ev:&MouseDownEvent,window,cx| { if ev.click_count>=2 { v.chart_index=Some(i); v.edit_chart(window,cx); window.prevent_default(); cx.stop_propagation(); } else { v.begin_chart_drag(i,false,ev.position,window,cx); } }))
+                    .when(selected,|d|d.child(div().id(("chart-resize",i*4+q)).absolute().right_0().bottom_0().size(px(12.)).bg(fluent::accent(pureoffice_opc::Family::Sheet)).cursor_pointer().on_mouse_down(MouseButton::Left,cx.listener(move |v,ev:&MouseDownEvent,window,cx|v.begin_chart_drag(i,true,ev.position,window,cx)))))
+                    .into_any_element());
+            }
+            if !charts.is_empty() { panes.push(div().absolute().left(px(left)).top(px(top)).w(px(w)).h(px(h)).overflow_hidden().children(charts).into_any_element()); }
+        }
+        panes
+    }
+    pub fn open_pivot(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        self.commit(cx); let range=self.wb.selection(); let source=self.wb.sheet_name(self.sheet()).unwrap_or_default();
+        let data=match pivot::source_data(&self.wb,&source,range) { Ok(data)=>data,Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); return; } };
+        let field=(0..data[0].len()).rev().find(|&i|data.iter().skip(1).any(|r|r[i].is_number())).unwrap_or(data[0].len()-1);
+        let aggregate=if data[0].len()>1 && data.iter().skip(1).any(|r|r[field].is_number()) {Aggregate::Sum} else {Aggregate::Count};
+        self.set_pivot_dialog(PivotSpec { source,range,rows:vec![0],columns:vec![],values:vec![PivotValue { field,aggregate }],filters:vec![],date_group:None,target:String::new() },data,None,window,cx);
+    }
+    fn set_pivot_dialog(&mut self,spec:PivotSpec,data:Vec<Vec<serde_json::Value>>,edit:Option<String>,window:&mut Window,cx:&mut Context<Self>) {
+        let field=|text:String,cx:&mut Context<Self>|cx.new(|cx| { let mut f=TextField::new("",cx); f.set_text(&text,cx); f });
+        let source=field(spec.source.clone(),cx); let (r1,c1,r2,c2)=spec.range; let range=field(format!("{}{}:{}{}",column_name(c1),r1,column_name(c2),r2),cx); let search=field(String::new(),cx);
+        let fields_search=field(String::new(),cx);
+        for f in [&source,&range,&search,&fields_search] { self._subs.push(cx.subscribe_in(f,window,|v,_,ev,w,cx|match ev { TextFieldEvent::Cancel=>v.close_dlg(w,cx),TextFieldEvent::Changed=>cx.notify(),TextFieldEvent::Submit=>v.apply_pivot(w,cx),_=>{} })); }
+        let raw_headers=data[0].iter().map(pivot::label).collect::<Vec<_>>();
+        let layout=match pivot::logical_fields(&data,spec.date_group.as_ref()) {Ok(layout)=>layout,Err(e)=>{self.note=Some(e.to_string().into());cx.notify();return;}};
+        let headers=layout.headers.clone();let group_base=spec.date_group.as_ref().map_or(0,|group|group.field).min(raw_headers.len().saturating_sub(1));
+        self.dlg=Some(Dlg::Pivot(PivotDialog { spec,headers,raw_headers,layout,group_base,data,edit,source:source.clone(),range,search,fields_search,error:None })); window.focus(&source.focus_handle(cx)); cx.notify();
+    }
+    pub fn current_pivot(&self) -> Option<usize> {let name=self.wb.sheet_name(self.sheet())?;let matches=self.wb.pivots.iter().enumerate().filter(|(_,p)|p.spec.target==name).collect::<Vec<_>>();if matches.len()==1 {return Some(matches[0].0);}let (_,row,col)=self.wb.model.get_selected_cell();matches.into_iter().find(|(_,p)|p.foreign.as_ref().is_some_and(|f|row>=f.origin.0&&col>=f.origin.1&&row<f.origin.0+f.extent.0 as i32&&col<f.origin.1+f.extent.1 as i32)).map(|(i,_)|i)}
+    pub fn edit_pivot(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        self.commit(cx); let Some(p)=self.current_pivot().and_then(|i|self.wb.pivots.get(i)).cloned() else { return };
+        self.set_pivot_dialog(p.spec,p.snapshot,Some(p.part),window,cx);
+    }
+    fn load_pivot_fields(&mut self,cx:&mut Context<Self>) {
+        let Some(Dlg::Pivot(d))=&self.dlg else { return };
+        let source=d.source.read(cx).text.trim().to_string();let range_text=d.range.read(cx).text.clone();let spec=d.spec.clone();let old_raw_headers=d.raw_headers.clone();let old_layout=d.layout.clone();let old_group_base=d.group_base;
+        let result=parse_range(&range_text,false).and_then(|r|r.ok_or("请选择数据范围 / Select a data range".into())).and_then(|range|pivot::source_data(&self.wb,&source,range).map(|data|(range,data)).map_err(|e|e.to_string())).and_then(|(range,data)|rebind_pivot_fields(&spec,&old_raw_headers,&old_layout,old_group_base,&data).map(|(mut spec,layout,group_base)|{spec.source=source.clone();spec.range=range;let raw_headers=data[0].iter().map(pivot::label).collect();(spec,layout,group_base,raw_headers,data)}));
+        if let Some(Dlg::Pivot(d))=&mut self.dlg { match result {
+            Err(e)=>d.error=Some(e),Ok((spec,layout,group_base,raw_headers,data))=> {
+                d.headers=layout.headers.clone();d.layout=layout;d.raw_headers=raw_headers;d.data=data;d.spec=spec;d.group_base=group_base;d.error=None;
+            }
+        } } cx.notify();
+    }
+    pub fn apply_pivot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dlg::Pivot(d))=&self.dlg else { return };
+        let creating=d.edit.is_none(); let spec=d.spec.clone(); let part=d.edit.clone();
+        let result=if d.source.read(cx).text.trim()!=spec.source || parse_range(&d.range.read(cx).text,false).ok().flatten()!=Some(spec.range) { Err("源或范围已修改，请先点击读取字段 / Reload fields before applying".into()) }
+        else if let Some(part)=part { self.wb.pivots.iter().position(|p|p.part==part).ok_or("透视表已不存在 / Pivot no longer exists".into()).and_then(|i|self.wb.configure_pivot(i,spec).map_err(|e|e.to_string())) }
+        else { self.wb.create_pivot(spec).map(|_|()).map_err(|e|e.to_string()) };
+        match result { Ok(())=> { if creating { self.chart_index=None; self.anchor=(1,1); self.wb.select((1,1),(1,1)); } self.close_dlg(window,cx); self.changed(cx); },Err(e)=> { if let Some(Dlg::Pivot(d))=&mut self.dlg { d.error=Some(e); } cx.notify(); } }
+    }
+    pub fn delete_pivot(&mut self,part:&str,keep_values:bool,cx:&mut Context<Self>) {
+        self.commit(cx);
+        let Some(i)=self.wb.pivots.iter().position(|p|p.part==part) else { return };
+        match self.wb.remove_pivot(i,keep_values) { Ok(())=>self.changed(cx),Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); } }
+    }
+    pub fn refresh_pivots(&mut self, cx: &mut Context<Self>) {
+        let name=self.wb.sheet_name(self.sheet()).unwrap_or_default(); let ids: Vec<usize>=self.wb.pivots.iter().enumerate().filter(|(_,p)| p.spec.source==name || p.spec.target==name).map(|(i,_)|i).collect();
+        if ids.is_empty() { self.note=Some("当前工作表没有可刷新透视表 / No editable pivot".into()); cx.notify(); return; }
+        match self.wb.refresh_pivots(&ids) { Ok(())=>self.changed(cx),Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); } }
+    }
+    pub fn pivot_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(Dlg::Pivot(d))=&self.dlg else { return div().into_any_element() };
+        let field=|label:&'static str,f:&Entity<TextField>|div().flex_1().min_w_0().flex().flex_col().gap(px(3.)).child(label).child(div().h(px(28.)).px(px(6.)).border_1().border_color(fluent::stroke()).child(f.clone()));
+        let mut body=div().flex().flex_col().gap(px(10.)).text_size(px(12.)).text_color(fluent::text())
+            .child(if d.edit.is_some() {format!("编辑输出：{} / Edit output",d.spec.target)} else {"创建于新工作表 / Create on a new sheet".into()})
+            .child(div().flex().gap(px(8.)).child(field("源工作表 / Source sheet",&d.source)).child(field("含标题行的范围 / Range",&d.range)))
+            .child(ui::secondary_button("pivot-load-fields","读取字段 / Reload fields").on_click(cx.listener(|v,_,_,cx|v.load_pivot_fields(cx))))
+            .child(field("搜索字段（最多显示150个匹配列）/ Find fields",&d.fields_search));
+        let field_query=d.fields_search.read(cx).text.to_lowercase();let selected_mode=DateGroupMode::from_spec(&d.spec);let mut modes=div().flex().flex_wrap().gap(px(4.));
+        for (i,mode) in DATE_GROUP_MODES.into_iter().enumerate() {
+            let selected=mode==selected_mode;
+            modes=modes.child(div().id(("pivot-group-mode",i)).px(px(6.)).py(px(4.)).rounded(px(3.)).border_1().border_color(if selected {fluent::accent(pureoffice_opc::Family::Sheet)}else{fluent::stroke()}).bg(if selected {fluent::hover()}else{fluent::surface()}).cursor_pointer().child(mode.label()).on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {let result=change_date_group(&d.spec,&d.raw_headers,&d.data,d.group_base,mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.error=None;},Err(e)=>d.error=Some(e)}}cx.notify();})));
+        }
+        let matching_bases=d.raw_headers.iter().enumerate().filter(|(_,header)|header.to_lowercase().contains(&field_query)).map(|(i,_)|i).collect::<Vec<_>>();let mut base_indices=Vec::new();
+        if d.group_base<d.raw_headers.len() {base_indices.push(d.group_base);}
+        base_indices.extend(matching_bases.iter().copied().filter(|&i|i!=d.group_base).take(150usize.saturating_sub(base_indices.len())));
+        let visible_matches=matching_bases.iter().filter(|i|base_indices.contains(i)).count();let hidden_matches=matching_bases.len().saturating_sub(visible_matches);
+        let selected_base=d.raw_headers.get(d.group_base).cloned().unwrap_or_default();let mut bases=div().flex().flex_wrap().gap(px(4.));
+        for i in base_indices {let header=d.raw_headers[i].clone();let selected=d.group_base==i;bases=bases.child(div().id(("pivot-group-base",i)).px(px(6.)).py(px(4.)).rounded(px(3.)).border_1().border_color(if selected {fluent::accent(pureoffice_opc::Family::Sheet)}else{fluent::stroke()}).bg(if selected {fluent::hover()}else{fluent::surface()}).cursor_pointer().child(header).on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {let mode=DateGroupMode::from_spec(&d.spec);let result=change_date_group(&d.spec,&d.raw_headers,&d.data,i,mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.group_base=i;d.error=None;},Err(e)=>d.error=Some(e)}}cx.notify();})));}
+        let base_notice=(hidden_matches>0).then(||format!("另有 {hidden_matches} 个匹配源字段未显示 / {hidden_matches} more matching source fields not shown"));
+        let mut grouping=div().flex().flex_col().gap(px(4.)).child("日期分组 / Date grouping")
+            .child("请选择原始日期字段 / Source field: raw columns").child(format!("所选源字段 / Selected source: {selected_base}")).child(bases)
+            .children(base_notice.map(|notice|div().text_color(fluent::text()).child(notice))).child(modes)
+            .child("仅支持1900系统整数日期序列；不支持空白、时间或虚构日期60。仅按月会合并不同年份。 / 1900-system integer date serials only; no blanks, times, or fictitious date 60. Month-only grouping merges years.");
+        if let Some(group)=d.spec.date_group.as_ref() {
+            let bounds=group.bounds.map(|(start,end)|format!("{} – {}",pivot::date_serial_iso(start).unwrap_or_else(||"?".into()),pivot::date_serial_iso(end).unwrap_or_else(||"?".into()))).unwrap_or_else(||"自动 / Automatic".into());
+            grouping=grouping.child(div().flex().flex_wrap().items_center().gap(px(6.)).child(format!("范围 / Bounds: {bounds}")));
+            if group.bounds.is_some() {grouping=grouping.child(ui::secondary_button("pivot-group-auto-bounds","使用自动范围 / Use automatic bounds").on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::Pivot(d))=&mut v.dlg {let mut spec=d.spec.clone();if let Some(group)=&mut spec.date_group {group.bounds=None;}match pivot::logical_fields(&d.data,spec.date_group.as_ref()){Ok(layout)=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.error=None;},Err(e)=>d.error=Some(e.to_string())}}cx.notify();}))); }
+        } else {grouping=grouping.child("范围 / Bounds: 自动 / Automatic");}
+        body=body.child(grouping);
+        for (axis,name) in [(0,"行字段（点击顺序即层次）/ Rows in selection order"),(1,"列字段 / Columns"),(2,"值字段 / Values"),(3,"报告筛选字段 / Report filters")] {
+            let mut row=div().flex().flex_wrap().gap(px(4.));
+            for (i,_) in d.headers.iter().enumerate().filter(|(i,_)|pivot_field_title(*i,&d.headers,&d.raw_headers,&d.layout).to_lowercase().contains(&field_query)).take(150) {
+                let label=pivot_field_title(i,&d.headers,&d.raw_headers,&d.layout);
+                let order=match axis { 0=>d.spec.rows.iter().position(|&f|f==i),1=>d.spec.columns.iter().position(|&f|f==i),2=>d.spec.values.iter().position(|v|v.field==i),_=>d.spec.filters.iter().position(|f|f.field==i) };
+                let disabled=axis>=2&&d.layout.is_group_field(i);let label=if disabled {format!("{label} · 不可用 / unavailable")}else{order.map(|n|format!("{} · {label}",n+1)).unwrap_or(label)};
+                let chip=div().id(("pivot-field",axis*(d.headers.len()+1)+i)).px(px(6.)).py(px(4.)).rounded(px(3.)).opacity(if disabled {0.45}else{1.}).bg(if order.is_some() {fluent::hover()} else {fluent::surface()}).border_1().border_color(if order.is_some()&&!disabled {fluent::accent(pureoffice_opc::Family::Sheet)} else {fluent::stroke()}).when(!disabled,|chip|chip.cursor_pointer()).child(label);
+                row=row.child(chip.on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {if axis>=2&&d.layout.is_group_field(i){d.error=Some("日期分组字段不能作为值或报告筛选 / Date-group fields cannot be Values or Report filters".into());}else{match toggle_pivot_field(&mut d.spec,i,axis,&d.layout){Ok(())=>d.error=None,Err(e)=>d.error=Some(e)}}}cx.notify();})));
+            } body=body.child(name).child(row);
+        }
+        for (vi,value) in d.spec.values.iter().enumerate() {
+            let mut row=div().flex().flex_wrap().items_center().gap(px(4.)).child(format!("{} · {}",vi+1,d.raw_headers.get(value.field).cloned().unwrap_or_default()));
+            for (ai,(a,label)) in [(Aggregate::Sum,"求和"),(Aggregate::Count,"计数"),(Aggregate::Average,"平均值"),(Aggregate::Min,"最小值"),(Aggregate::Max,"最大值")].into_iter().enumerate() {
+                row=row.child(div().id(("pivot-aggregate",vi*5+ai)).px(px(6.)).py(px(4.)).border_1().border_color(fluent::stroke()).bg(if value.aggregate==a {fluent::hover()} else {fluent::surface()}).cursor_pointer().child(label).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { d.spec.values[vi].aggregate=a; d.error=None; } cx.notify(); })));
+            }
+            row=row.child(div().id(("pivot-add-measure",vi)).cursor_pointer().px(px(6.)).child("＋指标").on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { let field=d.spec.values[vi].field; if let Some(a)=[Aggregate::Sum,Aggregate::Count,Aggregate::Average,Aggregate::Min,Aggregate::Max].into_iter().find(|a|!d.spec.values.iter().any(|v|v.field==field && &v.aggregate==a)) { d.spec.values.push(PivotValue { field,aggregate:a }); } } cx.notify(); })))
+                .child(div().id(("pivot-remove-measure",vi)).cursor_pointer().px(px(6.)).child("移除").on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { d.spec.values.remove(vi); } cx.notify(); })));
+            body=body.child(row);
+        }
+        if !d.spec.filters.is_empty() { body=body.child(field("搜索筛选项（每字段最多显示150项）/ Search filter items",&d.search)); }
+        let query=d.search.read(cx).text.to_lowercase();
+        for (fi,filter) in d.spec.filters.iter().enumerate() {
+            let mut values=pivot::filter_values(&d.data,filter.field); for old in filter.included.iter().flatten() { if !values.iter().any(|v|pivot::same_value(v,old)) { values.push(old.clone()); } }
+            let all=std::rc::Rc::new(values.clone());
+            let mut row=div().flex().flex_wrap().gap(px(4.)).child(div().id(("pivot-filter-all",fi)).px(px(6.)).py(px(4.)).cursor_pointer().child(format!("{}：全部 / All",d.raw_headers.get(filter.field).cloned().unwrap_or_default())).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { d.spec.filters[fi].included=None; } cx.notify(); })));
+            for (vi,value) in values.into_iter().enumerate().filter(|(_,v)|pivot::label(v).to_lowercase().contains(&query)).take(150) {
+                let selected=filter.included.as_ref().is_none_or(|items|items.iter().any(|v|pivot::same_value(v,&value))); let options=all.clone(); let label=if value.is_null() || value.as_str()==Some("") {pivot::label(&value)} else {value.to_string()};
+                row=row.child(div().id(("pivot-filter-item",fi*100001+vi)).px(px(6.)).py(px(4.)).border_1().border_color(if selected {fluent::accent(pureoffice_opc::Family::Sheet)} else {fluent::stroke()}).bg(if selected {fluent::hover()} else {fluent::surface()}).cursor_pointer().child(format!("{} {label}",if selected {"[x]"} else {"[ ]"})).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { let f=&mut d.spec.filters[fi]; let mut items=f.included.clone().unwrap_or_else(||options.as_ref().clone()); if selected { items.retain(|v|!pivot::same_value(v,&value)); } else { items.push(value.clone()); } f.included=if items.len()==options.len() {None} else {Some(items)}; } cx.notify(); })));
+            }
+            body=body.child(row);
+        }
+        body.children(d.error.as_ref().map(|e|div().p(px(8.)).bg(fluent::hover()).child(e.clone()))).into_any_element()
+    }
+    pub fn pivot_panel(&self,cx:&mut Context<Self>) -> AnyElement {
+        let Some(i)=self.current_pivot() else { return div().into_any_element() }; let part=self.wb.pivots[i].part.clone(); let convert=part.clone();
+        div().flex().flex_wrap().flex_none().gap(px(8.)).p(px(5.)).bg(fluent::surface()).border_t_1().border_color(fluent::stroke()).text_color(fluent::text()).text_size(px(12.)).items_center().child("数据透视表 / Pivot")
+            .child(ui::secondary_button("pivot-edit","编辑配置 / Edit").on_click(cx.listener(|v,_,w,cx|v.edit_pivot(w,cx))))
+            .child(ui::secondary_button("pivot-refresh","刷新 / Refresh").on_click(cx.listener(|v,_,_,cx|v.refresh_pivots(cx))))
+            .child(ui::secondary_button("pivot-convert","转换为数值 / To values").on_click(cx.listener(move |v,_,_,cx|v.delete_pivot(&convert,true,cx))))
+            .child(ui::secondary_button("pivot-delete","删除 / Delete").on_click(cx.listener(move |v,_,_,cx| { v.dlg=Some(Dlg::PivotDelete(part.clone())); cx.notify(); }))).into_any_element()
+    }
+    pub fn insert_chart(&mut self, kind: ChartKind, cx: &mut Context<Self>) {
+        let range=self.wb.selection(); let sheet=self.sheet();
+        match self.wb.chart_from_range(sheet,range,kind) {
+            Ok(chart) => { if let Some(part)=self.wb.add_chart(sheet,chart,Some(range)) { self.chart_index=self.wb.charts.iter().position(|c|c.part==part); self.changed(cx); } },
+            Err(e) => { self.note=Some(e.to_string().into()); cx.notify(); }
+        }
+    }
+    pub fn show_chart(&mut self, cx: &mut Context<Self>) {
+        let name=self.wb.sheet_name(self.sheet()).unwrap_or_default(); self.chart_index=self.wb.charts.iter().position(|c|c.sheet==name);
+        if let Some(i)=self.chart_index { self.choose_chart(i,cx); } else { self.note=Some("当前工作表没有可编辑图表 / No editable charts".into()); } cx.notify();
+    }
+    pub fn refresh_chart(&mut self, cx: &mut Context<Self>) {
+        self.commit(cx);
+        let Some(i)=self.chart_index else { return }; let Some(obj)=self.wb.charts.get(i) else { return };
+        let part=obj.part.clone(); match self.wb.refresh_chart(&part) { Ok(())=>self.changed(cx),Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); } }
+    }
+    pub fn chart_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(i)=self.chart_index else { return div().into_any_element() }; let Some(obj)=self.wb.charts.get(i) else { return div().into_any_element() };
+        let name=obj.sheet.clone();
+        let indices:Vec<usize>=self.wb.charts.iter().enumerate().filter(|(_,c)|c.sheet==name).map(|(i,_)|i).collect();
+        let mut bar=div().flex().flex_wrap().gap(px(4.)).p(px(4.)).bg(fluent::surface()).text_color(fluent::text());
+        for j in indices { bar=bar.child(div().id(("chart-select",j)).px(px(8.)).py(px(4.)).text_size(px(12.)).cursor_pointer().child(format!("图表 {}",j+1)).on_click(cx.listener(move |v,_,_,cx|v.choose_chart(j,cx)))); }
+        bar=bar.child(ui::secondary_button("chart-properties","属性 / Properties").on_click(cx.listener(|v,_,w,cx|v.edit_chart(w,cx))))
+            .child(ui::secondary_button("chart-refresh","刷新").on_click(cx.listener(|v,_,_,cx|v.refresh_chart(cx))))
+            .child(ui::secondary_button("chart-delete","删除").on_click(cx.listener(move |v,_,_,cx| { if i<v.wb.charts.len() { v.wb.charts.remove(i); v.chart_index=None; v.changed(cx); } })))
+            .child(ui::secondary_button("chart-close","关闭").on_click(cx.listener(|v,_,_,cx| { v.chart_index=None; cx.notify(); })));
+        div().id("chart-panel").max_h(px(86.)).overflow_y_scroll().flex_none().border_t_1().border_color(fluent::stroke()).child(bar).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chart_range,chart_colors,change_date_group,rebind_pivot_fields,toggle_pivot_field,DateGroupMode,DATE_GROUP_MODES,pivot};
+    use pureoffice_sheet::pivot::{PivotSpec,DateGrouping,DateUnit,Aggregate,PivotValue,PivotFilter};
+    use serde_json::json;
+    fn pivot_spec()->PivotSpec {PivotSpec {source:"Data".into(),range:(1,1,4,3),rows:vec![0],columns:vec![],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:None,target:"Pivot".into()}}
+    fn pivot_data()->Vec<Vec<serde_json::Value>> {vec![vec![json!("Date"),json!("Amount"),json!("Region")],vec![json!(45292),json!(10),json!("East")],vec![json!(45323),json!(20),json!("West")],vec![json!(45658),json!(30),json!("East")]]}
+    fn raw_headers(data:&[Vec<serde_json::Value>])->Vec<String> {data[0].iter().map(pivot::label).collect()}
+    #[test]
+    fn chart_ui_validates_ranges_and_custom_colors() {
+        assert_eq!(chart_range(" $A$1 : C12 ").unwrap(),Some((1,1,12,3))); assert_eq!(chart_range("").unwrap(),None);
+        for bad in ["A1:A3","A3:B1","XFE1:XFF4","A0:C3","A1:B1048577","外1:C3","A1:B2:C3"] { assert!(chart_range(bad).is_err(),"{bad}"); }
+        assert_eq!(chart_colors("#123456,,ABCDEF").unwrap(),vec![Some(0x123456),None,Some(0xABCDEF)]); assert!(chart_colors("00gg00").is_err());
+    }
+    #[test]
+    fn date_group_modes_insert_ordered_units_and_clear_to_raw_base() {
+        let data=pivot_data();let headers=raw_headers(&data);let mut spec=pivot_spec();spec.rows=vec![0,2];
+        let (grouped,layout)=change_date_group(&spec,&headers,&data,0,DateGroupMode::YearMonth).unwrap();
+        assert_eq!(grouped.rows,vec![3,0,2]);assert_eq!(grouped.date_group.as_ref().unwrap().bounds,None);assert_eq!(layout.field_for_unit(DateUnit::Years),Some(3));assert_eq!(layout.field_for_unit(DateUnit::Months),Some(0));
+        let (hierarchy,layout)=change_date_group(&grouped,&headers,&data,0,DateGroupMode::YearQuarterMonth).unwrap();assert_eq!(hierarchy.rows,vec![4,3,0,2]);assert_eq!(layout.unit_for_field(4),Some(DateUnit::Years));assert_eq!(layout.unit_for_field(3),Some(DateUnit::Quarters));
+        let (cleared,layout)=change_date_group(&hierarchy,&headers,&data,0,DateGroupMode::None).unwrap();assert_eq!(cleared.rows,vec![0,2]);assert!(cleared.date_group.is_none());assert_eq!(layout.headers,headers);
+        let mut unselected=pivot_spec();unselected.rows=vec![2];let (appended,_)=change_date_group(&unselected,&headers,&data,0,DateGroupMode::Year).unwrap();assert_eq!(appended.rows,vec![2,0]);
+        let mut empty=pivot_spec();empty.rows.clear();empty.values.clear();let (draft,layout)=change_date_group(&empty,&headers,&data,0,DateGroupMode::YearMonth).unwrap();assert!(draft.rows.contains(&0));assert!(draft.values.is_empty());assert_eq!(layout.headers.len(),4);
+        let mut fixed=pivot_spec();fixed.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years],bounds:Some((45292,45658))});let (fixed_mode,_)=change_date_group(&fixed,&headers,&data,0,DateGroupMode::YearQuarterMonth).unwrap();assert_eq!(fixed_mode.date_group.unwrap().bounds,Some((45292,45658)));
+        let mut base_change=pivot_spec();base_change.values=vec![PivotValue {field:2,aggregate:Aggregate::Count}];let (old_group,_)=change_date_group(&base_change,&headers,&data,0,DateGroupMode::YearMonth).unwrap();let (new_group,_)=change_date_group(&old_group,&headers,&data,1,DateGroupMode::Year).unwrap();assert_eq!(new_group.rows,vec![0,1]);assert_eq!(new_group.date_group.unwrap().bounds,None);
+    }
+    #[test]
+    fn quarter_month_group_mode_is_selected_for_imported_specs() {
+        let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Quarters,DateUnit::Months],bounds:None});
+        assert_eq!(DateGroupMode::from_spec(&spec),DateGroupMode::QuarterMonth);assert!(DATE_GROUP_MODES.contains(&DateGroupMode::QuarterMonth));assert_eq!(DateGroupMode::QuarterMonth.units(),Some(vec![DateUnit::Quarters,DateUnit::Months]));
+    }
+    #[test]
+    fn date_group_mode_split_axes_and_measure_base_are_rejected_atomically() {
+        let data=pivot_data();let headers=raw_headers(&data);let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months],bounds:Some((45292,45658))});spec.rows=vec![0];spec.columns=vec![3];
+        let before=spec.clone();assert!(change_date_group(&spec,&headers,&data,0,DateGroupMode::Year).unwrap_err().contains("split across Rows"));assert_eq!(spec,before);
+        let mut measure=pivot_spec();measure.values=vec![PivotValue {field:0,aggregate:Aggregate::Count}];let before=measure.clone();assert!(change_date_group(&measure,&headers,&data,0,DateGroupMode::Year).unwrap_err().contains("Remove this field"));assert_eq!(measure,before);
+        let mut filtered=pivot_spec();filtered.filters=vec![PivotFilter {field:0,included:None}];assert!(change_date_group(&filtered,&headers,&data,0,DateGroupMode::Month).is_err());
+    }
+    #[test]
+    fn reload_rebinds_group_units_and_raw_selections_by_header() {
+        let data=pivot_data();let old_headers=raw_headers(&data);let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months],bounds:Some((45292,45658))});spec.rows=vec![3,0];spec.filters=vec![PivotFilter {field:2,included:Some(vec![json!("East")])}];
+        let old_layout=pivot::logical_fields(&data,spec.date_group.as_ref()).unwrap();
+        let reordered=vec![vec![json!("Region"),json!("Date"),json!("Amount")],vec![json!("East"),json!(45292),json!(10)],vec![json!("West"),json!(45323),json!(20)],vec![json!("East"),json!(45658),json!(30)]];
+        let (next,layout,base)=rebind_pivot_fields(&spec,&old_headers,&old_layout,0,&reordered).unwrap();
+        assert_eq!(base,1);assert_eq!(next.date_group.as_ref().unwrap().field,1);assert_eq!(next.date_group.as_ref().unwrap().bounds,Some((45292,45658)));assert_eq!(next.rows,vec![3,1]);assert_eq!(next.values[0].field,2);assert_eq!(next.filters[0].field,0);assert_eq!(next.filters[0].included,spec.filters[0].included);assert_eq!(layout.field_for_unit(DateUnit::Months),Some(1));assert_eq!(layout.field_for_unit(DateUnit::Years),Some(3));
+    }
+    #[test]
+    fn reload_missing_selected_or_group_header_returns_error_without_mutation() {
+        let data=pivot_data();let headers=raw_headers(&data);let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years],bounds:None});spec.rows=vec![0];spec.filters=vec![PivotFilter {field:2,included:None}];let layout=pivot::logical_fields(&data,spec.date_group.as_ref()).unwrap();let before=(spec.clone(),data.clone());
+        let missing_region=vec![vec![json!("Date"),json!("Amount")],vec![json!(45292),json!(10)],vec![json!(45323),json!(20)],vec![json!(45658),json!(30)]];
+        assert!(rebind_pivot_fields(&spec,&headers,&layout,0,&missing_region).unwrap_err().contains("Region"));assert_eq!((spec.clone(),data.clone()),before);
+        let missing_date=vec![vec![json!("Amount"),json!("Region")],vec![json!(10),json!("East")],vec![json!(20),json!("West")],vec![json!(30),json!("East")]];
+        assert!(rebind_pivot_fields(&spec,&headers,&layout,0,&missing_date).unwrap_err().contains("Date"));assert_eq!((spec.clone(),data.clone()),before);
+        let raw_layout=pivot::logical_fields(&data,None).unwrap();let no_group=pivot_spec();let (rebound,_,base)=rebind_pivot_fields(&no_group,&headers,&raw_layout,2,&missing_region).unwrap();assert_eq!(base,0);assert_eq!(rebound.rows,no_group.rows);assert_eq!(rebound.values,no_group.values);
+        let mut selected_missing=no_group.clone();selected_missing.filters=vec![PivotFilter {field:2,included:None}];assert!(rebind_pivot_fields(&selected_missing,&headers,&raw_layout,2,&missing_region).unwrap_err().contains("Region"));assert_eq!(selected_missing.filters[0].field,2);
+    }
+    #[test]
+    fn group_fields_are_guarded_from_values_and_filters_but_raw_pivot_toggles_remain() {
+        let data=pivot_data();let headers=raw_headers(&data);let grouped=pivot::logical_fields(&data,Some(&DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months],bounds:None})).unwrap();let mut spec=pivot_spec();let before=spec.clone();
+        assert!(toggle_pivot_field(&mut spec,3,2,&grouped).is_err());assert_eq!(spec,before);assert!(toggle_pivot_field(&mut spec,0,3,&grouped).is_err());assert!(toggle_pivot_field(&mut spec,3,3,&grouped).is_err());assert_eq!(spec,before);
+        let raw=pivot::logical_fields(&data,None).unwrap();toggle_pivot_field(&mut spec,2,1,&raw).unwrap();assert_eq!(spec.columns,vec![2]);toggle_pivot_field(&mut spec,2,3,&raw).unwrap();assert!(spec.columns.is_empty());assert_eq!(spec.filters[0].field,2);assert_eq!(spec.rows,vec![0]);assert_eq!(raw.headers,headers);
+    }
+}

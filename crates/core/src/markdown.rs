@@ -3,6 +3,9 @@
 use crate::model::*;
 use std::path::PathBuf;
 
+mod import;
+pub use import::{from_markdown, raw_source, raw_preview, source_block};
+
 /// 导出 Markdown 设置.
 #[derive(Default)]
 pub struct Options<'a> {
@@ -27,7 +30,15 @@ pub fn to_markdown(doc: &Document) -> String {
 }
 
 pub fn export(doc: &Document, opts: &Options) -> Export {
-    let mut w = Writer { opts, files: vec![], missing: 0 };
+    export_paths(doc,opts,false)
+}
+
+fn source_export(doc:&Document)->String {
+    export_paths(doc,&Options {assets:Some("assets"),..Default::default()},true).text
+}
+
+fn export_paths(doc:&Document,opts:&Options,source_paths:bool)->Export {
+    let mut w = Writer { opts, files: vec![], missing: 0, source_paths };
     let mut out = String::new();
     let title = doc.title.text.trim();
     if !title.is_empty() {
@@ -41,6 +52,7 @@ pub fn export(doc: &Document, opts: &Options) -> Export {
 }
 
 struct Writer<'a> {
+    source_paths: bool,
     missing: usize,
     opts: &'a Options<'a>,
     files: Vec<(PathBuf, String)>,
@@ -129,6 +141,7 @@ impl Writer<'_> {
             BlockKind::SubPageList => {
                 self.opts.sub_pages.iter().map(|t| format!("- {}", escape(&crate::model::display_title(t)))).collect::<Vec<_>>().join("\n")
             }
+            BlockKind::Raw { tag, .. } if tag=="markdown-source" => raw_source(b).unwrap_or_default(),
             BlockKind::Raw { xml, .. } => match crate::docxml::raw_summary(xml) {
                 (text, Some(link)) if crate::paste::link_ok(&link) => format!("[{}]({})", escape(if text.is_empty() { &link } else { &text }), link.replace(' ', "%20")),
                 (text, _) => escape(&text).replace('\n', "<br>"),
@@ -145,6 +158,7 @@ impl Writer<'_> {
     /// The link for an image: remote ones stay remote, local files get a
     /// copy in the assets folder (same name, numbered on clashes).
     fn image(&mut self, src: &str, dir: &str) -> String {
+        if self.source_paths {return src.to_string();}
         if src.starts_with("http://") || src.starts_with("https://") {
             return src.to_string();
         }
@@ -182,7 +196,8 @@ fn table(t: &Table, files: &mut impl FnMut(&FileBlock) -> Option<String>) -> Str
         Some(r) => lines.push(row(r)),
         None => lines.push(row(&vec![])),
     }
-    lines.push(format!("|{}", " --- |".repeat(cols)));
+    let separator=(0..cols).map(|c|t.markdown_column_align(c)).collect::<Vec<_>>();
+    lines.push(format!("|{}",separator.into_iter().map(|align|match align {Some(Align::Left)=>" :--- |",Some(Align::Center)=>" :---: |",Some(Align::Right)=>" ---: |",_=>" --- |"}).collect::<String>()));
     lines.extend(rows.map(row));
     lines.join("\n")
 }
@@ -303,7 +318,7 @@ mod tests {
         let mut text = RichText::plain("before ");
         text.push("\u{fffc}", Marks { inline: Some(crate::docxml::to_inline(InlineKind::File(file))), ..Default::default() });
         text.push(" after", Marks::default());
-        let mut table = Table { col_widths: vec![], header_rows: 0, header_col: false, rows: vec![vec![TableCell::empty()]] };
+        let mut table = Table { col_widths: vec![], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![TableCell::empty()]] };
         table.rows[0][0].blocks = vec![Block::new(BlockKind::Text, text.clone())];
         let doc = Document { blocks: vec![Block::new(BlockKind::Text, text), Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() };
         let out = export(&doc, &Options { assets: Some("out.assets"), library_root: Some(&root), ..Default::default() });
@@ -346,7 +361,7 @@ mod tests {
     #[test]
     fn exports_tables() {
         let cell = |s: &str| TableCell { blocks: vec![Block::text(s)], ..TableCell::empty() };
-        let t = Table { col_widths: vec![], header_rows: 1, header_col: false, rows: vec![vec![cell("a"), cell("b|c")], vec![cell("1")]] };
+        let t = Table { col_widths: vec![], col_aligns: vec![], header_rows: 1, header_col: false, rows: vec![vec![cell("a"), cell("b|c")], vec![cell("1")]] };
         assert_eq!(table(&t, &mut |_| None), "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
     }
 }

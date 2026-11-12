@@ -1,6 +1,6 @@
-# 交接说明（2026-11-09）
+# 交接说明
 
-给接手这个仓库的人或 AI。先读 `CLAUDE.md`（与 `AGENTS.md` 相同），再读 `docs/RESTRUCTURE.md`：方案在 §1–§9，进度和已知差距在 §10。本文只补充 §10 没写的上下文：做到哪一步、怎么验证、有哪些坑。
+本文只保留当前工作约定与交接状态，不按功能批次重复记录历史。组件支持范围和验证维度以 [RESTRUCTURE.md §10](RESTRUCTURE.md) 为准；自动化、macOS 原生、外部互操作与跨平台验收彼此独立。
 
 ## 背景和用户的要求
 
@@ -16,50 +16,36 @@ PureOffice 原本是一个 GPUI 分页写作器，现在正改造成 Office 365�
 
 ## 当前状态
 
-- 全部工作已合并到 `main`。
-- `scripts/check.sh` 通过，即 `cargo test --release` 加 clippy 零警告。
-- 只在 macOS 上构建和测试过；Windows 没有编译过，也没有 CI。
+- 本文面向接手者；方案与组件边界以 RESTRUCTURE.md §10 为准，本文不逐批记流水账。
+- 本会话自动化检查：Ribbon 下拉焦点、外来 SmartArt 文字编辑后的既有基线为 603 passed、0 failed、18 ignored；外来图表刷新矩阵扩展前基线为 605 passed、0 failed、18 ignored；图表调用方整合及工作表重命名 UI 回归（GFM QA 增量前）的 fresh-home `scripts/check.sh` 为 621 passed、0 failed、18 ignored。**621 是仓库自动化结果计数，不是原生图表场景数。**SmartArt 的主要文字编辑／撤销／保存／重开／复制／PDF／正常退出后重启恢复通过本会话 macOS 原生验收（测试代理执行）；动画、共享 parts、`prSet`／`presAssocID`／`presOf` 变体仅有自动化覆盖，失败序列化的原生行为未测。共享 data/drawing parts 及这些关联变体只读。外来 XLSX 图表 primary native batch（测试代理执行）通过刷新、属性、历史、保存、PDF、正常重启恢复及外部引用拒绝场景；工作表重命名的原生流程也已通过，包括标签和 Ribbon 模态隔离回归，恢复只验证正常退出后重启。以上不是完整图表矩阵，也不表示外部 Office/WPS 互操作通过。
+- 最新 fresh-home `scripts/check.sh`（日期系统安全回归后）：18 个 test-result 行合计 647 passed、0 failed、19 ignored；normal/devtools Clippy 完成，Bundled guide assets match their sources。图表原生验收范围仍按上一条所列场景，不以自动化测试总数代替场景数。
+- 本会话 macOS 原生验收（测试代理执行）：合并表格 UI、PPT/PPTX/PDF 与恢复；外来透视表重编辑、刷新、读回、删除、转值与恢复；五组件保存取消、Sheet 模态关闭后的焦点恢复；动画编辑／历史／放映／Presenter／复制删除／PDF；以及共享文本框换行，均通过。非网格母版／表格右边缘墨迹最多变化 4px，未换行或裁切。
+- 本会话自动化检查还验证了 PPTX 合并表格 cell span 与段落默认字号读写：20pt 默认字号重开不降为 18pt、表格行框保持一致。11 页独立 fixture 和 2 页供给演示经 PPTX 往返后，两条 PDF 后端的文本与像素回归相同。
+- Sheet 透视表删除／转值前提交待处理单元格编辑（`src/sheet/analysis.rs`）；每个操作保持单一 WorkbookHistory 步骤，保存不清空历史，首次撤销恢复透视定义、输出和缓存。
+- GFM 原生 QA 批次编号 630（非自动化测试总数）：实测对齐且含 escaped-pipe 的表格可编辑，Count 从 2 改为 3；Before 标题、嵌套任务即时撤销／重做，以及惰性 raw marker 的应用／撤销／重做／取消均通过。另存新 .md 后新进程打开成功；script/style 载荷除有意插入的 marker 外精确保留，普通退出重启恢复通过。此结果不代表 HTML 视觉渲染验收。
+- 独立 crash630 原生恢复批次通过 5/5：同一隔离应用的五个标签均有脏改动，先确认五份定时快照后才对已核验的仓库应用进程执行 SIGKILL。同一 home 的 Recovery 恢复了 Writer 段落、Sheet B1/B2 与已刷新图表、Slides SmartArt 文本、PDF 便签、Markdown 标题／计数／任务；原始输入哈希不变，备份保留到安全保存。随后另存五个本地文件并新进程重开 5/5。证据：/Users/devin/.devin-files/crash630/final-state630.json、sigkill-audit.json、restoration-audit.json、saved-file-audit.json；录屏已另行交付。
+- 独立 legacy-PPT rootfix 原生主批次（测试代理执行）：Animation Ribbon Preview→End to Automatic→Escape→Duplicate 后 Cmd-Z 3 张、Cmd-Shift-Z 4 张，无需画布重聚焦；Duration／命令搜索输入保护、Audience 直接关闭后的 Cmd-D／Cmd-Z、Writer 历史和动画字段历史也通过。独立 Wipe 文本场景的 Undo／Redo、复制／移动／删除，以及编辑后 PPTX 新进程读回通过。定时快照包含 Wipe 2.4 s、Left 和 `RECOVER_WIPE_ROOT`；仅对核验的仓库进程 PID 18955 执行 SIGKILL 后 Recovery 1/1，恢复播放方向为 left→right，Automatic 动画仍静态；另存恢复副本并新进程读回通过。原始 PPT 字节不变，警告只在第 3 页；四个进程均无应用／GPU 错误且已结束。证据：`/Users/devin/.devin-files/legacy-animation-native/run-rootfix`；录屏：`/Users/devin/screencasts/legacy-ppt-rootfix-native/legacy-ppt-rootfix-native-edited.mp4`。
+- SIGKILL 范围需分开理解：crash630 的五组件 5/5 矩阵不含动画；rootfix 只额外验证上述一个 legacy-PPT Wipe／Automatic 警告恢复样例，不代表完整动画矩阵或其他五组件场景。硬件断电、磁盘损坏仍未验证；Writer 修订／艺术字、Sheet 透视表、Fade／Appear、组／母版／现代时间树、其他方向的 Undo／Redo 与多效果重排的原生 SIGKILL 路径未验证。外部办公软件兼容、Windows/Linux 原生行为及真实打印也未验证。
+- 外来 XLSX 透视表的普通 worksheet cache、行／列／页字段与 sum/count/average/min/max 可编辑；分组、计算项、外部／OLAP、show-values-as、复杂扩展、切片器等只读保留并提示。动画只可编辑已建模的 appear/fade/fly/wipe/zoom 子集；未知 timing 树保留只读。PPT 母版、旧 PPT 表格网格推断和尺寸预算也只支持 §10 所列子集。
+- 先读 AGENTS.md，改代码不跑 rustfmt；测试 home 用临时 PURE_OFFICE_HOME，不碰 ~/Documents/PureOffice。未获授权不提交／推送。
 
-### 最近一轮做的事（RESTRUCTURE §10 表格里已登记）
+## 当前剩余差距（对照 pureoffice-remaining-audit.md）
 
-- **Ribbon 框架（`src/ribbon.rs`）**：新增 `Ctl::Menu`（拆分按钮加下拉）、`Ctl::Combo`（字体、字号这类组合框）、`palette()`（Office 色板）和 `Items<V>`（下拉项在打开时按视图状态生成）。字体列表和渲染映射在 `src/fonts.rs`。
-- **表格**：边框菜单、调色板、字体和字号、数字格式列表、隐藏行列、按所选值筛选、查找替换栏（⌘F 经 `DocCommand::Find` 路由）。引擎接口在 `crates/sheet/src/lib.rs`：`border`、`set_font_name`、`find`、`replace_all`、`filter_by_active`、`clear_filter`。
-- **表格 .xls 写出公式**：`crates/sheet/src/xls_formula.rs` 把 A1 公式编译成 BIFF8 rgce，`xls.rs` 写出 FORMULA 记录（带缓存结果，字符串结果另写 STRING 记录）以及 SUPBOOK / EXTERNSHEET。不能编译的公式退回按计算值写出。
-- **calamine 的比较运算符问题**：calamine 0.38 解码 .xls / .xlsb 时把 PtgGe（0x0C）和 PtgGt（0x0D）弄反了。`crates/sheet/src/legacy.rs::swap_gt` 在读入时纠正。升级 calamine 时要先确认它是否已经修好，修好了就删掉这个函数，否则会反向出错。
-- **演示**：
-  - `crates/slides/src/geom.rs` 提供 22 种预设几何的轮廓和旋转、翻转变换。
-  - 模型新增 `flip_h` / `flip_v` / `arrow` / `restyled`，以及 `Run.font`。`restyled` 为真时，保存会用模型重写整个 `spPr`，否则只替换 xfrm 和 txBody。
-  - .ppt 的形状类型与 MSOSPT 对照表、旋转、翻转、线宽、箭头都已读写。
-  - 空白模板的版式从 2 种增加到 6 种。
-  - Ribbon 新增「形状格式」选项卡：排列、对齐、旋转、填充、轮廓。
-- **PDF 导出**：`pureoffice_core::pdf::Item::Poly` 在 Quartz（`pdf.rs`）和 krilla（`pdf_portable.rs`）两条路径都已实现。
+已核对原审计中会重复开发或结论已过期的条目：Sheet 图表／透视撤销由 `crates/sheet/src/history.rs::WorkbookSnapshot` 同步快照，覆盖图表、透视、单元格模型；Sheet／Slides 图表及 SmartArt、Writer 文本框／WordArt 已有 PDF 绘制分支；PDF 恢复快照已实现；Windows PDF 打印后端已存在；外来透视、PPTX 动画、ODP 子集也已接入。勿把这些记作缺失功能。
 
-### 演讲者备注（已完成）
+1. **XLS 公式／名称语义仍为子集**：`crates/sheet/src/xls_names.rs::plan` 会为有效工作簿／工作表作用域名称写出 NAME 记录；支持定义为引用／区域并集的名称，`crates/sheet/src/xls_formula.rs::compile_with_names` 将公式中的名称写成 PtgName，实际写出路径在 `crates/sheet/src/xls.rs`。任意表达式型名称、未支持的内建名称、跨多工作表 3-D 跨度、外部工作簿引用及部分新函数（如 IFERROR）仍不支持；非法名称／不支持定义会警告或阻止保存。BIFF8 只容纳 65,536×256 范围；无法编译的公式须确认后降级为缓存值。
+2. **外来 Sheet 图表不是通用图表编辑器**：`crates/opc/src/chart.rs` 仅有 Column／Bar／Line／Pie，组合图表和完整样式不建模；公式刷新限本地单格／一维引用与一致类别轴，外部、3-D、名称、联合、结构化引用及不明确缓存拒绝刷新；刷新仅修补缓存，显式属性编辑会规范化未建模样式。
+3. **外来透视与演示保持子集边界**：日期／数值分组、计算字段／项、外部或 OLAP cache、show-values-as、切片器及复杂扩展保持只读并逐项报告（`crates/sheet/src/pivot_foreign.rs`、`crates/sheet/src/compatibility.rs`）；此外，XLSX／XLSM／XLTX 中 `workbookPr/@date1904=true` 或 `1` 会在 IronCalc 导入／evaluate 前以双语不支持错误拒绝，`false`／`0`／缺省按 1900 日期系统处理；这是 fail-closed 安全边界，不是 1904 日期支持或序列转换，透视日期分组仍未实现。未知 SmartArt 不转换布局，仅在数据节点与缓存形状的 `modelId` 一对一且简单文字相同时允许文本编辑，复杂／歧义项仍只读（`crates/slides/src/smartart_ooxml.rs`）。旧 PPT `AnimationInfo` 仅有界导入顶层唯一普通形状的手动点击、整对象构建且背景参与的 Cut／Appear、Fade、Wipe、Fly 子集；Fade／Wipe／Fly 使用明确的 500 ms 导入默认值（源 Atom 没有 duration），Cut／Appear 为 0 ms。未知、自动、分组／母版目标或现代时间树并存等不支持记录使整页静态只读并带页内警告；标记仅保存警告、不保留原始 PPT 动画字节，旧 PPT 动画写回不支持，外部软件可能丢弃警告扩展（`crates/slides/src/ppt_animation.rs`、`crates/slides/src/animation.rs`）。PPTX motion path、repeat、shape trigger 等仍保留只读并禁用该页动画编辑。
+4. **导入与阅读深度尚非完整互操作**：ODP 未知对象、母版绘图和动画会警告（`crates/slides/src/odp.rs`）；CommonMark 0.31.2 的 652 个样例通过。[GFM 0.29 fixture 来源](../crates/core/tests/fixtures/gfm-0.29-spec.README.md)：672 个围栏（670 启用、2 上游禁用），双 golden 矩阵为 661 个旧版匹配、9 个现代版本差异；源码／直接导出／DocxXML 三路径按所选 golden 检查。产品全扩展 672 源例 fidelity 通过；脚注是独立产品扩展。script/style 精确保留为惰性 raw-source span，Markdown／DocxXML 回归不代表 HTML 视觉渲染验收。PDF 扫描图无文本层时没有 OCR（`crates/pdf/src/lib.rs`）。
+5. **打印与格式待验证边界**：macOS／Windows 有 PDF 打印实现；Linux 分支明确返回不支持（`src/printing.rs::run`、`print_pdf`）。crash630 已对所列五类内容验证受控 SIGKILL；独立 rootfix 另覆盖一个 Wipe／Automatic legacy-PPT 动画恢复样例。两者均不代表完整动画 SIGKILL 支持；硬件断电／磁盘损坏、其他动画变体、Writer 修订／艺术字及 Sheet 透视表仍未验证。外部 Office/WPS 往返、Windows/Linux 原生交互与真实打印也未验证，不应由其他测试推断通过。
 
-`Slide.notes` / `notes_dirty`：读取沿 notesSlide 关系取 body 占位符文字；保存时已有备注页就只替换 body 的 txBody，没有就新建备注页，必要时新建备注母版（带自己的 theme 副本，并写入 `notesMasterIdLst`）。复制幻灯片会把备注复制成独立的备注页，删除幻灯片会一并删掉它的备注页。界面在画布下方有备注栏，往返测试见 `crates/slides/src/tests.rs::speaker_notes_round_trip`。.ppt 的备注还没处理。
-
-### 做到一半：PDF 文本选择与复制
-
-- 引擎（`crates/pdf`）：`nearest`、`line_rects`、`text_of`，有测试 `selects_a_span_of_text`，通过。
-- 界面（`src/pdfview/mod.rs`）：在页面上拖选、蓝色高亮已经能用（脚本驱动截图确认过）。
-- **没验证**：⌘C 复制。⌘C 在 Office 上下文里绑定的是 writer 的 `Copy` action，会先于 `on_key_down` 被消耗，所以最后一处改动是给 `PdfView` 加了 `.on_action(&crate::writer::Copy)`。这处改动没有编译，也没有跑过检查（`scripts/check.sh` 没跑）。接手后先 `cargo build --release --features devtools`，再用脚本验证：拖选、`key cmd-c`、`key cmd-f`、`key cmd-v`，查找框里应出现选中的文字。
-- 还没做：跨页选择（现在选区限制在按下鼠标的那一页）、全选、双击选词、右键菜单。
-
-## 下一步建议（按价值排序）
-
-1. 收尾 PDF 文本选择与复制（见上一节）。文字和位置已经能取到（`crates/pdf`：`Pdf::chars` / `text` / `search`，实现是自定义 hayro `Device` 收集 `draw_glyph_run`），搜索栏和高亮在 `src/pdfview/mod.rs`；选择要在页面上做命中测试，把 `Char` 框映射成选区并写入剪贴板。
-2. 表格：自动筛选下拉、填充柄、选择性粘贴、条件格式。条件格式在 IronCalc 里没有模型，需要自己读写 xlsx 的 `conditionalFormatting` 并在渲染时求值。
-3. 文字：修订、脚注、分节、图片环绕。这部分在 `crates/core` 的编辑内核里，必须遵守 CLAUDE.md 的「改文档结构只经过 `editor::Core`」并补 fuzz 操作。
-4. 清理停用的笔记库代码（`src/app.rs` 等，目前用 `#[allow(dead_code)]` 压着）。
-5. Fluent 深色 token：目前 `settings::sync_dark` 被强制为浅色。
-6. 在 Windows 上构建，并加 CI。
+以上按“代码确有缺口”与“只有验证缺口”分开；完整支持／限制及本会话测试代理执行的 macOS 原生结果见 [RESTRUCTURE.md §10](RESTRUCTURE.md)。
 
 ## 怎么验证
 
-- 单元测试：`scripts/check.sh`。改了格式读写必须带往返测试，CLAUDE.md 有要求。
-- 界面：`cargo build --release --features devtools`，再运行 `python3 tools/harness/run.py <脚本> tools/harness/lib_clean <输出目录>`。规则见 `tools/harness/README.md`：不碰真实剪贴板，不 `activate`，用 `pick` 选文件。截图是 2 倍分辨率，脚本坐标是窗口点，等于截图像素除以 2。首页点 (650, 223) 新建演示，`pick <文件>` 之后点 (58, 141) 打开文件。
-- 旧格式的独立校验：.doc 用 `textutil -convert html` 读回；.ppt 用 `qlmanage -t` 生成缩略图；.xls 用 calamine 读回（注意上面说的比较运算符问题）。
-- 还没有在真正的 Word、PowerPoint、Excel、WPS 里打开验证过生成的文件。这是目前最大的验证缺口，二进制格式尤其需要。
+- 自动化：使用临时目录设置 PURE_OFFICE_HOME 后运行 scripts/check.sh；格式修改还需定向往返测试。
+- 组件原生验证使用隔离文档库与 UI harness；具体规则见 tools/harness/README.md。日志／截图应能分辨打开、保存、恢复前后状态。
+- Office/WPS 外部互操作、跨平台运行、强制进程终止和真实打印必须分开标明，不能由内部往返推断。
 
 ## 坑
 
@@ -67,6 +53,6 @@ PureOffice 原本是一个 GPUI 分页写作器，现在正改造成 Office 365�
 - Ribbon 是每帧重新构建的。`Item` 的文字不要用 `Box::leak` 生成，要么用静态字符串，要么用 `Item::text(String)`。
 - 下拉面板用 `deferred` 加全窗口遮罩来关闭。折叠分组的弹层里不能再嵌套弹层，所以那里的 `Menu` 只显示主按钮。
 - IronCalc 的 `update_range_style` 没有字体名这个路径，字体名只能用 `on_paste_styles` 写入，它会改变选区，调用后要恢复选区。
-- 演示里旋转后的形状目前只有轮廓跟着旋转，文字仍水平绘制，选中框也不旋转。
+- 演示旋转文字通过透明预览层绘制，编辑时隐藏旧字形及其阴影，退出编辑后重绘；不要用不透明 PDF 预览替代透明层。
 - 引擎 crate 不依赖 GPUI；CLAUDE.md 要求不跑 rustfmt。
 - 用户数据在 `~/Documents/PureOffice`，绝对不要碰。测试用的文档库一律通过 `PURE_OFFICE_HOME` 指到临时目录。

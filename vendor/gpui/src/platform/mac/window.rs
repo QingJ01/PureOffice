@@ -395,6 +395,8 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
 }
 
 struct MacWindowState {
+    // pureoffice: AppKit can deliver queued input after GPUI releases the window.
+    closed: bool,
     handle: AnyWindowHandle,
     executor: ForegroundExecutor,
     native_window: id,
@@ -431,6 +433,10 @@ struct MacWindowState {
 }
 
 impl MacWindowState {
+    // pureoffice: a callback may have removed its own window while it ran.
+    fn restore_event_callback(&mut self, callback: Option<Box<dyn FnMut(PlatformInput) -> crate::DispatchEventResult>>) {
+        if !self.closed { self.event_callback = callback; }
+    }
     fn move_traffic_light(&self) {
         if let Some(traffic_light_position) = self.traffic_light_position {
             if self.is_fullscreen() {
@@ -692,6 +698,7 @@ impl MacWindow {
             assert!(!native_view.is_null());
 
             let mut window = Self(Arc::new(Mutex::new(MacWindowState {
+                closed: false,
                 handle,
                 executor,
                 native_window,
@@ -941,6 +948,10 @@ impl MacWindow {
 impl Drop for MacWindow {
     fn drop(&mut self) {
         let mut this = self.0.lock();
+        // pureoffice: retire input before the asynchronous native close.
+        this.closed = true;
+        this.event_callback.take();
+        this.activate_callback.take();
         this.renderer.destroy();
         let window = this.native_window;
         this.display_link.take();
@@ -1700,6 +1711,7 @@ extern "C" fn handle_key_up(this: &Object, _: Sel, native_event: id) {
 extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: bool) -> BOOL {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
+    if lock.closed { return YES; } // pureoffice: ignore input for a released GPUI window.
 
     let window_height = lock.content_size().height;
     let event = unsafe { PlatformInput::from_native(native_event, Some(window_height)) };
@@ -1715,7 +1727,7 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
         } else {
             NO
         };
-        window_state.as_ref().lock().event_callback = callback;
+        window_state.as_ref().lock().restore_event_callback(callback);
         handled
     };
 
@@ -1818,6 +1830,7 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
     let window_state = unsafe { get_window_state(this) };
     let weak_window_state = Arc::downgrade(&window_state);
     let mut lock = window_state.as_ref().lock();
+    if lock.closed { return; } // pureoffice: ignore input for a released GPUI window.
     let window_height = lock.content_size().height;
     let event = unsafe { PlatformInput::from_native(native_event, Some(window_height)) };
 
@@ -1939,7 +1952,7 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
         if let Some(mut callback) = lock.event_callback.take() {
             drop(lock);
             callback(event);
-            window_state.lock().event_callback = Some(callback);
+            window_state.lock().restore_event_callback(Some(callback));
         }
     }
 }
@@ -2069,6 +2082,7 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
     executor
         .spawn(async move {
             let mut lock = window_state.as_ref().lock();
+            if lock.closed { return; } // pureoffice: activation can be queued before a click closes the window.
             if is_active {
                 lock.move_traffic_light();
             }
@@ -2076,7 +2090,8 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
             if let Some(mut callback) = lock.activate_callback.take() {
                 drop(lock);
                 callback(is_active);
-                window_state.lock().activate_callback = Some(callback);
+                let mut lock = window_state.lock();
+                if !lock.closed { lock.activate_callback = Some(callback); }
             };
         })
         .detach();
@@ -2362,7 +2377,7 @@ extern "C" fn do_command_by_selector(this: &Object, _: Sel, _: Sel) {
         state.as_ref().lock().do_command_handled = Some(!handled.propagate);
     }
 
-    state.as_ref().lock().event_callback = event_callback;
+    state.as_ref().lock().restore_event_callback(event_callback);
 }
 
 extern "C" fn view_did_change_effective_appearance(this: &Object, _: Sel) {
@@ -2486,15 +2501,17 @@ async fn synthetic_drag(
         Timer::after(Duration::from_millis(16)).await;
         if let Some(window_state) = window_state.upgrade() {
             let mut lock = window_state.lock();
-            if lock.synthetic_drag_counter == drag_id {
+            if !lock.closed && lock.synthetic_drag_counter == drag_id { // pureoffice: stop after teardown.
                 if let Some(mut callback) = lock.event_callback.take() {
                     drop(lock);
                     callback(PlatformInput::MouseMove(event.clone()));
-                    window_state.lock().event_callback = Some(callback);
+                    window_state.lock().restore_event_callback(Some(callback));
                 }
             } else {
                 break;
             }
+        } else {
+            break; // pureoffice: do not keep a timer alive after the window is gone.
         }
     }
 }
@@ -2503,7 +2520,7 @@ fn send_new_event(window_state_lock: &Mutex<MacWindowState>, e: PlatformInput) -
     let window_state = window_state_lock.lock().event_callback.take();
     if let Some(mut callback) = window_state {
         callback(e);
-        window_state_lock.lock().event_callback = Some(callback);
+        window_state_lock.lock().restore_event_callback(Some(callback));
         true
     } else {
         false

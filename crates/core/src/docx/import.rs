@@ -376,10 +376,10 @@ fn comments(xml: &str) -> FxHashMap<String, Comment> {
     let Some(root) = dom.iter().find_map(Node::el) else { return out };
     for c in root.els("w:comment") {
         let Some(id) = c.attr("w:id") else { continue };
-        let mut text = c.text_all().trim().to_string();
+        let mut text = comment_text(c);
         let resolved = text.starts_with("【已解决】");
         if resolved {
-            text = text.trim_start_matches("【已解决】").trim_start().to_string();
+            text = text.strip_prefix("【已解决】").unwrap_or(&text).to_string();
         }
         let date = c.attr("w:date").and_then(iso_date).unwrap_or_else(|| c.attr("w:date").unwrap_or_default().to_string());
         out.insert(id.to_string(), Comment {
@@ -393,9 +393,27 @@ fn comments(xml: &str) -> FxHashMap<String, Comment> {
     out
 }
 
-/// `2026-11-08T19:00:00Z` → `2026-11-08` (Comment::date is the display form).
+fn comment_text(c:&El) -> String {
+    fn runs(e:&El,out:&mut String) {
+        match e.name.as_str() {
+            "w:t"|"w:delText"=>out.push_str(&e.text_all()),
+            "w:br"|"w:cr"=>out.push('\n'),
+            "w:tab"=>out.push('\t'),
+            "w:noBreakHyphen"=>out.push('\u{2011}'),
+            "w:softHyphen"=>out.push('\u{ad}'),
+            _=>for c in e.children.iter().filter_map(Node::el) {runs(c,out);},
+        }
+    }
+    fn paragraphs(e:&El,out:&mut Vec<String>) {
+        if e.name=="w:p" {let mut text=String::new();runs(e,&mut text);out.push(text);}
+        else {for c in e.children.iter().filter_map(Node::el) {paragraphs(c,out);}}
+    }
+    let mut text=vec![];paragraphs(c,&mut text);text.join("\n")
+}
+
+/// Undo only the canonical midnight suffix emitted for a date-only value.
 fn iso_date(s: &str) -> Option<String> {
-    s.get(..10).map(str::to_string)
+    s.strip_suffix("T00:00:00Z").filter(|d|d.len()==10).map(str::to_string)
 }
 
 /// footnotes.xml / endnotes.xml → w:id → raw inline `<footnote id="…">w:p…</footnote>`
@@ -535,13 +553,14 @@ struct Para {
     page_break: bool,
     /// Runs carried an image (drawing); emitted as its own block.
     images: Vec<ImageSpec>,
+    section_break: bool,
     /// 文本框 runs (task-35): each becomes its own TextBox block.
     textboxes: Vec<(crate::model::TextBox, RichText)>,
 }
 
 impl Default for Para {
     fn default() -> Self {
-        Para { text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, divider: false, baked: false, page_break: false, images: vec![], textboxes: vec![] }
+        Para { text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, divider: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![] }
     }
 }
 
@@ -617,6 +636,7 @@ impl Imp<'_> {
     fn para(&mut self, p: &El) -> Para {
         let mut out = Para::default();
         if let Some(ppr) = p.el("w:pPr") {
+            out.section_break = ppr.el("w:sectPr").is_some();
             if let Some(s) = ppr.el("w:pStyle") {
                 out.style = Some(s.val().to_string());
             }
@@ -1015,6 +1035,12 @@ impl Imp<'_> {
                 Square
             });
         }
+        tb.word_art = word_art_of(content);
+        if let Some(warp)=d.find("a:prstTxWarp") && let Some(kind)=warp.attr("prst").and_then(WordArtWarp::of) {
+            let art=tb.word_art.get_or_insert_with(WordArt::default); art.warp=kind;
+            let adjustment=|name:&str|warp.find("a:avLst").and_then(|list|list.children.iter().filter_map(|n|n.el()).find(|e|e.attr("name")==Some(name))).and_then(|e|e.attr("fmla")).and_then(|s|s.strip_prefix("val ")).and_then(|s|s.trim().parse::<f32>().ok()).map(|v|v/100000.);
+            art.warp_amount=adjustment(if kind==WordArtWarp::Wave {"adj1"} else {"adj"}); art.warp_shift=adjustment("adj2").unwrap_or(0.);
+        }
         // Body: each w:p's text, '\n' between paragraphs.
         let mut body = RichText::default();
         for (i, n) in content.children.iter().enumerate() {
@@ -1157,7 +1183,7 @@ impl Imp<'_> {
                 header_rows += 1;
             }
         }
-        let mut table = Table { col_widths: if grid.is_empty() { vec![Table::DEFAULT_WIDTH; ncols] } else { grid }, header_rows, header_col: false, rows };
+        let mut table = Table { col_widths: if grid.is_empty() { vec![Table::DEFAULT_WIDTH; ncols] } else { grid }, col_aligns: vec![], header_rows, header_col: false, rows };
         table.repair();
         Block::new(BlockKind::Table(table), RichText::default())
     }
@@ -1426,7 +1452,7 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         if let Some(c) = caption.take() {
                             doc.blocks.push(Block::new(BlockKind::Text, RichText::plain(c)));
                         }
-                        if !p.text.is_empty() || p.bg.is_some() {
+                        if !p.text.is_empty() || p.bg.is_some() || (p.images.is_empty() && p.textboxes.is_empty() && !p.page_break && !p.section_break) {
                             let mut b = Block::new(BlockKind::Text, p.text);
                             b.align = p.align;
                             b.bg = p.bg;
@@ -1625,6 +1651,28 @@ fn field_op(instr: &str) -> FieldOp {
 
 fn seg(s: &str, link: Option<&str>) -> Seg {
     Seg::T(s.to_string(), marks_of(None, link))
+}
+
+fn word_art_of(content: &El) -> Option<WordArt> {
+    fn effect_run(e: &El) -> Option<&El> {
+        if e.name == "w:rPr" && ["w14:textFill", "w14:textOutline", "w14:shadow","w14:glow","w14:reflection"].iter().any(|name| e.el(name).is_some()) { return Some(e); }
+        e.children.iter().find_map(|n| n.el().and_then(effect_run))
+    }
+    let r = effect_run(content)?;
+    let color = |el: &El| el.find("w14:srgbClr").and_then(|c| c.attr("w14:val")).map(|v| ColorName(format!("#{v}")));
+    let fill = r.el("w14:textFill").and_then(color)
+        .or_else(|| r.el("w:color").and_then(|c| c.attr("w:val")).map(|v| ColorName(format!("#{v}"))))
+        .unwrap_or_else(|| ColorName("#000000".into()));
+    let outline = r.el("w14:textOutline");
+    Some(WordArt {
+        fill,
+        outline: outline.and_then(color),
+        outline_width: outline.and_then(|e| e.attr("w14:w")).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 9525.).unwrap_or(0.),
+        shadow: r.el("w14:shadow").is_some(),
+        font_size: r.el("w:sz").and_then(|e| e.attr("w:val")).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 1.5).unwrap_or(16.),
+        gradient:r.el("w14:textFill").and_then(|f|f.find("w14:gsLst")).and_then(|gs|gs.children.iter().filter_map(|n|n.el()).next_back()).and_then(color),
+        glow:r.el("w14:glow").and_then(color),reflection:r.el("w14:reflection").is_some(),..Default::default()
+    })
 }
 
 /// `w:rPr` → Marks; `link` comes from the enclosing w:hyperlink.

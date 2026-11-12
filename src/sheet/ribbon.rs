@@ -4,6 +4,7 @@ use super::SheetView;
 use crate::ribbon::{Cmd, Ctl, Item, Items, Ribbon, fixed, group, palette, tab};
 use pureoffice_sheet::Edges;
 use pureoffice_opc::Family;
+use pureoffice_opc::chart::ChartKind;
 use std::rc::Rc;
 
 type C = Cmd<SheetView>;
@@ -73,6 +74,7 @@ pub fn ribbon() -> Ribbon<SheetView> {
             ])]),
             group("样式", "Styles", "table_simple", vec![Ctl::Col(vec![
                 Ctl::Menu { cmd: C::new("sh-cf", "条件格式", "Conditional formatting", "table_simple", |v, w, cx| v.open_cf(0, 0, w, cx)), items: cf_items(), big: false },
+                Ctl::Small(C::new("sh-cf-manager", "管理规则…", "Manage Rules…", "table_simple", |v, w, cx| v.open_cf_manager(w, cx))),
                 Ctl::Small(C::new("sh-cf-clear", "清除规则", "Clear rules", "dismiss", |v, _, cx| v.cf_clear(cx))),
             ])]),
             group("单元格", "Cells", "table", vec![
@@ -103,8 +105,21 @@ pub fn ribbon() -> Ribbon<SheetView> {
     );
     let insert = tab("sh-tab-insert", "插入", "Insert", vec![
         group("工作表", "Sheets", "add", vec![
-            Ctl::Big(C::new("sh-new-sheet", "新建工作表", "New sheet", "add", |v, _, cx| v.add_sheet(cx))),
-            Ctl::Big(C::new("sh-del-sheet", "删除工作表", "Delete sheet", "delete", |v, _, cx| v.delete_sheet(cx)).enabled(|v| v.wb.sheet_names().len() > 1)),
+            Ctl::Big(C::new("sh-new-sheet", "新建工作表", "New sheet", "add", |v, _, cx| if v.dlg.is_none(){v.add_sheet(cx)}).enabled(|v|v.dlg.is_none())),
+            Ctl::Big(C::new("sh-rename-sheet", "重命名工作表", "Rename sheet", "text_edit_style", |v,w,cx| {let sheet=v.sheet();v.open_rename_sheet(sheet,w,cx)}).enabled(|v|v.dlg.is_none())),
+            Ctl::Big(C::new("sh-del-sheet", "删除工作表", "Delete sheet", "delete", |v, _, cx| if v.dlg.is_none(){v.delete_sheet(cx)}).enabled(|v|v.dlg.is_none()&&v.wb.sheet_names().len() > 1)),
+        ]),
+        group("分析", "Analysis", "table", vec![
+            Ctl::Menu { cmd:C::new("sh-chart", "图表", "Chart", "table", |v,_,cx| v.insert_chart(ChartKind::Column,cx)), items:fixed(vec![
+                Item::new("柱形图", "Column", None, |v:&mut SheetView,_,cx| v.insert_chart(ChartKind::Column,cx)),
+                Item::new("条形图", "Bar", None, |v:&mut SheetView,_,cx| v.insert_chart(ChartKind::Bar,cx)),
+                Item::new("折线图", "Line", None, |v:&mut SheetView,_,cx| v.insert_chart(ChartKind::Line,cx)),
+                Item::new("饼图", "Pie", None, |v:&mut SheetView,_,cx| v.insert_chart(ChartKind::Pie,cx)),
+                Item::new("查看图表", "Show charts", None, |v:&mut SheetView,_,cx| v.show_chart(cx)),
+            ]),big:true },
+            Ctl::Big(C::new("sh-pivot", "数据透视表", "Pivot table", "table", |v,w,cx|v.open_pivot(w,cx))),
+            Ctl::Small(C::new("sh-pivot-edit","编辑透视表","Edit pivot","text_edit_style",|v,w,cx|v.edit_pivot(w,cx)).enabled(|v|v.current_pivot().is_some())),
+            Ctl::Small(C::new("sh-chart-edit","图表属性","Chart properties","text_edit_style",|v,w,cx|v.edit_chart(w,cx)).enabled(|v|v.chart_index.is_some())),
         ]),
         group("行和列", "Rows & columns", "table_insert_row", vec![
             Ctl::Big(C::new("sh-ins-row2", "插入行", "Insert rows", "table_insert_row", |v, _, cx| v.insert_rows(cx))),
@@ -117,8 +132,9 @@ pub fn ribbon() -> Ribbon<SheetView> {
         Ctl::Big(quick("sh-f-count", "计数", "Count", "number_symbol", "COUNT")),
         Ctl::Big(quick("sh-f-max", "最大值", "Max", "arrow_sort", "MAX")),
         Ctl::Big(quick("sh-f-min", "最小值", "Min", "arrow_sort", "MIN")),
-    ])]);
+    ]),group("定义名称","Defined names","table",vec![Ctl::Big(C::new("sh-name-manager","名称管理器","Name Manager","table",|v,w,cx|v.open_names(w,cx)))])]);
     let data = tab("sh-tab-data", "数据", "Data", vec![
+        group("数据透视表", "Pivot table", "table", vec![Ctl::Big(C::new("sh-pivot-refresh", "刷新透视表", "Refresh pivots", "arrow_sync", |v,_,cx|v.refresh_pivots(cx)))]),
         group("排序", "Sort", "arrow_sort", vec![
             Ctl::Big(C::new("sh-asc", "升序", "Sort A→Z", "arrow_sort", |v, _, cx| v.sort(false, cx))),
             Ctl::Big(C::new("sh-desc", "降序", "Sort Z→A", "arrow_sort", |v, _, cx| v.sort(true, cx))),
@@ -201,6 +217,7 @@ fn cf_items() -> Items<SheetView> {
         show_value: true,
     };
     fixed(vec![
+        Item::new("管理规则…", "Manage Rules…", Some("table_simple"), |v: &mut SheetView, w, cx| v.open_cf_manager(w, cx)),
         Item::new("突出显示单元格规则…", "Highlight Cells Rules…", Some("table_simple"), |v: &mut SheetView, w, cx| v.open_cf(0, 0, w, cx)),
         Item::new("介于…", "Between…", None, |v: &mut SheetView, w, cx| v.open_cf(3, 0, w, cx)),
         Item::new("使用公式…", "Use a formula…", Some("math_formula"), |v: &mut SheetView, w, cx| v.open_cf(6, 0, w, cx)),
