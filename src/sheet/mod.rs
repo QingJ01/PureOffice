@@ -88,6 +88,8 @@ pub struct SheetView {
     grid_size: (f32, f32),
     /// A message for the status line (import notes, errors).
     pub note: Option<SharedString>,
+    /// Open password for the next save (标题栏 › 加密); xlsx family only.
+    pub password: Option<String>,
     /// 查找和替换 bar: (find, replace with).
     find: Option<(Entity<TextField>, Entity<TextField>)>,
     /// The last color a 字体颜色 / 填充颜色 face applies.
@@ -311,7 +313,7 @@ impl SheetView {
             f
         });
         let subs = vec![cx.subscribe_in(&field, window, |this, _f, ev: &TextFieldEvent, window, cx| this.on_field(*ev, window, cx))];
-        let mut v = SheetView { wb, history, field, name_field, name_error:false, mode: Mode::Ready, path, title, dirty: false, save_pending: false, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, filling: None, dlg: None, chart_index: None, chart_drag:None,grid_origin:Rc2::default(), _subs: subs };
+        let mut v = SheetView { password: None, wb, history, field, name_field, name_error:false, mode: Mode::Ready, path, title, dirty: false, save_pending: false, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, filling: None, dlg: None, chart_index: None, chart_drag:None,grid_origin:Rc2::default(), _subs: subs };
         v._subs.push(name_sub);
         v._subs.push(name_focus);
         let (_, r, c) = v.wb.model.get_selected_cell();
@@ -1427,7 +1429,8 @@ impl SheetView {
 
     fn save_approved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let kind=Self::save_kind(&path);
-        match self.wb.save(kind).map_err(|e| e.to_string()).and_then(|b| pureoffice_core::store::write_atomic(&path,&b).map_err(|e| e.to_string())) {
+        let password=self.password.clone().filter(|_|matches!(kind,FileKind::Xlsx|FileKind::Xlsm|FileKind::Xltx));
+        match self.wb.save(kind).map_err(|e| e.to_string()).map(|b|crate::crypt::seal(b,password.as_deref())).and_then(|b| pureoffice_core::store::write_atomic(&path,&b).map_err(|e| e.to_string())) {
             Ok(()) => {
                 self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.path = Some(path);
@@ -1481,13 +1484,23 @@ mod sheet_modal_guard_tests {
 impl DocView for SheetView {
     const FAMILY: Family = Family::Sheet;
     fn modal_open(&self, _cx: &App) -> bool { sheet_modal_blocks_commands(self.dlg.is_some(),self.save_pending) }
+    fn can_encrypt(&self, _cx: &App) -> bool {
+        self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "xlsx" | "xlsm" | "xltx"))
+    }
+    fn encrypted(&self, _cx: &App) -> bool { self.password.is_some() }
+    fn set_password(&mut self, password: Option<String>, cx: &mut Context<Self>) {
+        if self.password != password {
+            self.password = password;
+            self.notify_changed(cx);
+        }
+    }
 
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let blank = || crate::settings::tr("工作簿1", "Book 1").to_string();
         match open {
             DocOpen::File(p) => {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank);
-                let bytes = std::fs::read(p).unwrap_or_default();
+                let (bytes, decrypted) = crate::crypt::read(p).unwrap_or_default();
                 let kind = pureoffice_opc::sniff(&bytes, p.extension().and_then(|e| e.to_str()).unwrap_or(""));
                 match Workbook::open(&bytes, kind, &name) {
                     Ok(mut wb) => {
@@ -1508,6 +1521,8 @@ impl DocView for SheetView {
                             v.note = Some(crate::settings::tr("兼容模式：保存时将另存为 .xlsx（单元格格式未导入）", "Compatibility mode: saves as .xlsx (cell formatting was not imported)").into());
                         } else if kind == FileKind::Xls {
                             v.note = Some(crate::settings::tr("XLS 兼容模式：保存前会提示已识别的损失", "XLS compatibility mode: identified losses are shown before saving").into());
+                        } else if decrypted {
+                            v.note = Some(crate::crypt::opened_note().into());
                         } else if v.wb.date1904_converted {
                             v.note = Some(crate::settings::tr("此文件使用 1904 日期系统，已换算为 1900 系统显示；保存后按 1900 系统存储", "This file uses the 1904 date system and was converted to 1900; it saves in the 1900 system").into());
                         }

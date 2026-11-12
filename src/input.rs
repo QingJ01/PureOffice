@@ -98,6 +98,8 @@ pub struct TextField {
     /// Draw no caret even when focused (a field that takes keys before it
     /// looks focused, like the emoji search).
     pub hide_caret: bool,
+    /// A password field: drawn as dots, never copied or cut.
+    pub mask: bool,
     selecting: bool,
     /// Typing hides the mouse pointer until it moves (see the editor's).
     pointer_hidden: bool,
@@ -136,6 +138,7 @@ impl TextField {
             tab_events: false,
             history_events: false,
             hide_caret: false,
+            mask: false,
             selecting: false,
             pointer_hidden: false,
         }
@@ -283,13 +286,13 @@ impl TextField {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.sel.is_empty() {
+        if !self.sel.is_empty() && !self.mask {
             crate::clipboard::write_text(self.text[self.sel.clone()].to_string(),cx);
         }
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.sel.is_empty() {
+        if !self.sel.is_empty() && !self.mask {
             crate::clipboard::write_text(self.text[self.sel.clone()].to_string(),cx);
             self.replace(self.sel.clone(), "", cx);
         }
@@ -505,6 +508,12 @@ impl EntityInputHandler for TextField {
     }
 }
 
+/// Dots in place of each character, keeping every character's UTF-8 width
+/// so the caret and selection offsets still line up.
+fn masked(text: &str) -> String {
+    text.chars().map(|c| match c.len_utf8() { 1 => '*', 2 => '·', 3 => '●', _ => '\u{1F311}' }).collect()
+}
+
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
@@ -517,7 +526,7 @@ impl Render for TextField {
         spec.mono = self.mono;
         let el = RichTextElement {
             id: self.id,
-            text: RichText::plain(self.text.clone()),
+            text: RichText::plain(if self.mask { masked(&self.text) } else { self.text.clone() }),
             spec,
             align: self.align,
             placeholder: Some(crate::settings::label(self.placeholder.clone()).into()),

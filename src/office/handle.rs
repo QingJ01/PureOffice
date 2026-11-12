@@ -18,6 +18,9 @@ pub trait DocHandle {
     fn path(&self, cx: &App) -> Option<PathBuf>;
     fn dirty(&self, cx: &App) -> bool;
     fn modal_open(&self, cx: &App) -> bool;
+    fn can_encrypt(&self, cx: &App) -> bool;
+    fn encrypted(&self, cx: &App) -> bool;
+    fn set_password(&self, password: Option<String>, cx: &mut App);
     fn focus_handle(&self, cx: &App) -> FocusHandle;
     fn save(&self, as_copy: bool, window: &mut Window, cx: &mut App);
     fn command(&self, command: DocCommand, window: &mut Window, cx: &mut App);
@@ -50,6 +53,15 @@ impl<D: DocView> DocHandle for Entity<D> {
     fn modal_open(&self, cx: &App) -> bool {
         self.read(cx).modal_open(cx)
     }
+    fn can_encrypt(&self, cx: &App) -> bool {
+        self.read(cx).can_encrypt(cx)
+    }
+    fn encrypted(&self, cx: &App) -> bool {
+        self.read(cx).encrypted(cx)
+    }
+    fn set_password(&self, password: Option<String>, cx: &mut App) {
+        self.update(cx, |d, cx| d.set_password(password, cx));
+    }
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.read(cx).focus_handle(cx)
     }
@@ -67,7 +79,9 @@ impl<D: DocView> DocHandle for Entity<D> {
         self.update(cx, |d, cx| d.ribbon(window, cx))
     }
     fn backup_snapshot(&self, cx: &App) -> Option<Vec<u8>> {
-        self.read(cx).backup_snapshot(cx)
+        // Recovery copies are plain files: none for a password-protected document.
+        let d = self.read(cx);
+        if d.encrypted(cx) { None } else { d.backup_snapshot(cx) }
     }
     fn backup_ext(&self, cx: &App) -> &'static str {
         self.read(cx).backup_ext()

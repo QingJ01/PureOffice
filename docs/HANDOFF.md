@@ -33,6 +33,12 @@ PureOffice 原本是一个 GPUI 分页写作器，现在正改造成 Office 365�
 
 所有组件的对话框、侧窗格和内嵌工具条都用 `src/fd.rs`（Fluent 弹窗组件）：卡片 8px 圆角、标题加 ✕、底部按钮右对齐且主按钮在最后，主按钮和选中态用组件主题色（`fluent::accent(Family)`）；输入框 32 高、4px 圆角，单位写在框内（`input_unit`）；选项用 `segments`/`segment`，可多选的用 `chip`，开关用 `checkbox`；提示和错误用 `message`/`error`；颜色用 `SWATCHES` 色板，不要求手输十六进制。界面文字用 `settings::tr(中文, English)`，不要写「中文 / English」并排；旧代码里的并排字符串在显示前过 `fd::bi`（状态栏已统一处理）。文字组件的对话框经 `writer/dialogs/widgets.rs` 适配到同一套组件。
 
+## 加密文档
+
+- 引擎在 `crates/opc/src/crypto.rs`：读 Agile（Office 2010 起，AES + SHA-1/256/384/512）和 Standard（Office 2007，AES-ECB + SHA-1）；写 Agile AES-256 / SHA-512、10 万次迭代，带完整性 HMAC 和 `\x06DataSpaces` 流。往返、错误密码和 HMAC 有单元测试；**没有用 Office/WPS 或其他实现交叉验证过**，Standard 读取也没有真实样本测试。
+- 打开：`OfficeWindow::open_path` 识别到加密 OOXML 时弹出密码框，解密后的字节经 `src/crypt.rs::park` 交给组件的 `crypt::read`。按产品决定，已加密文件打开后**默认不加密保存**，提示条会说明。
+- 加密：标题栏右侧的锁形按钮（仅 docx / xlsx / pptx 系列可用）设置、修改或移除打开密码，`DocView::set_password` 记在文档上，保存时由 `crypt::seal` 加密。设置了密码的文档不写崩溃恢复副本（恢复副本是明文）。
+
 ## 当前剩余差距（对照 pureoffice-remaining-audit.md）
 
 已核对原审计中会重复开发或结论已过期的条目：Sheet 图表／透视撤销由 `crates/sheet/src/history.rs::WorkbookSnapshot` 同步快照，覆盖图表、透视、单元格模型；Sheet／Slides 图表及 SmartArt、Writer 文本框／WordArt 已有 PDF 绘制分支；PDF 恢复快照已实现；Windows PDF 打印后端已存在；外来透视、PPTX 动画、ODP 子集也已接入。勿把这些记作缺失功能。

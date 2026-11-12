@@ -109,6 +109,8 @@ pub struct SlidesView {
     pub last_fill: u32,
     pub last_line: u32,
     pub last_font_color: u32,
+    /// Open password for the next save (标题栏 › 加密); pptx family only.
+    pub password: Option<String>,
     /// 备注栏 under the canvas, and the slide its text belongs to.
     notes: Entity<TextField>,
     notes_for: Option<usize>,
@@ -149,7 +151,7 @@ impl SlidesView {
                 cx.emit(DocViewEvent::Changed);
             }
         }));
-        SlidesView { animation:Default::default(),pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim: None, presenter: false, show_started: None, audience:None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None }
+        SlidesView { password:None,animation:Default::default(),pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim: None, presenter: false, show_started: None, audience:None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None }
     }
 
     /// Record the slides before a change (撤销).
@@ -1080,6 +1082,8 @@ impl SlidesView {
                 return;
             }
         };
+        let password = self.password.clone().filter(|_| matches!(kind, FileKind::Pptx | FileKind::Pptm | FileKind::Potx | FileKind::Ppsx));
+        let bytes = crate::crypt::seal(bytes, password.as_deref());
         match pureoffice_core::store::write_atomic(&path, &bytes) {
             Ok(()) => {
                 self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1191,6 +1195,18 @@ impl EventEmitter<DocViewEvent> for SlidesView {}
 
 impl DocView for SlidesView {
     const FAMILY: Family = Family::Slides;
+    fn can_encrypt(&self, _cx: &App) -> bool {
+        self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "pptx" | "pptm" | "potx" | "ppsx"))
+    }
+    fn encrypted(&self, _cx: &App) -> bool { self.password.is_some() }
+    fn set_password(&mut self, password: Option<String>, cx: &mut Context<Self>) {
+        if self.password != password {
+            self.password = password;
+            self.dirty = true;
+            cx.emit(DocViewEvent::Changed);
+            cx.notify();
+        }
+    }
     fn modal_open(&self, _cx: &App) -> bool { self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.show.is_some() }
 
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -1199,8 +1215,8 @@ impl DocView for SlidesView {
             DocOpen::File(p) => {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank);
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
-                match std::fs::read(p) {
-                    Ok(bytes) => {
+                match crate::crypt::read(p) {
+                    Ok((bytes, decrypted)) => {
                         let kind = pureoffice_opc::sniff(&bytes, &ext);
                         let loaded: Result<(Presentation, bool, Option<Vec<String>>), String> = match kind {
                             pureoffice_opc::FileKind::Ppt | pureoffice_opc::FileKind::Dps => pureoffice_slides::ppt::import(&bytes).map(|pres| (pres, false, None)).map_err(|e| e.to_string()),
@@ -1236,6 +1252,8 @@ impl DocView for SlidesView {
                                     v.note = Some(note.join(" · ").into());
                                 } else if kind == pureoffice_opc::FileKind::Potx {
                                     v.note = Some(crate::settings::tr("模板已作为新演示文稿打开；原 POTX 不会被修改。", "Template opened as a new presentation copy; the original POTX is unchanged.").into());
+                                } else if decrypted {
+                                    v.note = Some(crate::crypt::opened_note().into());
                                 }
                                 v
                             }

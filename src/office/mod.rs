@@ -326,6 +326,13 @@ pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
     /// Unsaved edits; drives the tab dot and the quit prompt.
     fn dirty(&self, cx: &App) -> bool;
     fn modal_open(&self, _cx: &App) -> bool { false }
+    /// Whether this document saves in a format that can carry an open
+    /// password (the OOXML family); drives the title bar's lock button.
+    fn can_encrypt(&self, _cx: &App) -> bool { false }
+    /// Whether an open password is set for the next save.
+    fn encrypted(&self, _cx: &App) -> bool { false }
+    /// Set or clear (None) the open password used by the next save.
+    fn set_password(&mut self, _password: Option<String>, _cx: &mut Context<Self>) {}
     /// 保存 ⌘S. `as_copy` forces a new file (另存为). The view owns the save
     /// prompt; emit [`DocViewEvent::Saved`] on success.
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>);
@@ -613,7 +620,25 @@ pub struct StatusLine {
 
 /// The office shell window: tab strip + (start page | document) + status bar.
 /// `D` is the document view implementing [`DocView`].
+/// The password prompt for an encrypted file being opened.
+struct Unlock {
+    path: PathBuf,
+    field: Entity<crate::input::TextField>,
+    error: Option<SharedString>,
+    _sub: Subscription,
+}
+
+/// 加密: set / change / remove the active document's open password.
+struct Protect {
+    password: Entity<crate::input::TextField>,
+    confirm: Entity<crate::input::TextField>,
+    error: Option<SharedString>,
+    _subs: [Subscription; 2],
+}
+
 pub struct OfficeWindow {
+    unlock: Option<Unlock>,
+    protect: Option<Protect>,
     focus: FocusHandle,
     /// `None` = 首页.
     active: Option<usize>,
@@ -672,6 +697,8 @@ impl OfficeWindow {
             backup_task: None,
             toast: RefCell::new(None),
             confirm_quit: false,
+            unlock: None,
+            protect: None,
             about: false,
             shortcuts: false,
             new_menu: false,
@@ -699,9 +726,162 @@ impl OfficeWindow {
         if let Some(ix) = self.tabs.iter().position(|t| t.view.path(cx).as_ref() == Some(&path)) {
             return self.switch_tab(ix, window, cx);
         }
+        // An encrypted OOXML file asks for its password first.
+        if std::fs::read(&path).is_ok_and(|b| pureoffice_opc::sniff(&b, path.extension().and_then(|e| e.to_str()).unwrap_or("")) == pureoffice_opc::FileKind::EncryptedOoxml) {
+            return self.ask_password(path, window, cx);
+        }
         push_recent(&path);
         self.recent = recent_docs();
         self.add_tab(DocOpen::File(path), window, cx);
+    }
+
+    fn password_field(window: &mut Window, cx: &mut Context<Self>, placeholder: &'static str) -> Entity<crate::input::TextField> {
+        let f = cx.new(|cx| {
+            let mut f = crate::input::TextField::new(placeholder, cx);
+            f.mask = true;
+            f
+        });
+        window.focus(&f.focus_handle(cx));
+        f
+    }
+
+    fn ask_password(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let field = Self::password_field(window, cx, crate::settings::tr("密码", "Password"));
+        let sub = cx.subscribe_in(&field, window, |w, _, ev: &crate::input::TextFieldEvent, window, cx| match ev {
+            crate::input::TextFieldEvent::Submit => w.unlock_ok(window, cx),
+            crate::input::TextFieldEvent::Cancel => { w.unlock = None; cx.notify(); }
+            crate::input::TextFieldEvent::Changed => { if let Some(u) = &mut w.unlock { u.error = None; } cx.notify(); }
+            _ => {}
+        });
+        self.unlock = Some(Unlock { path, field, error: None, _sub: sub });
+        cx.notify();
+    }
+
+    fn unlock_ok(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(u) = &self.unlock else { return };
+        let (path, password) = (u.path.clone(), u.field.read(cx).text.clone());
+        let result = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| pureoffice_opc::crypto::decrypt(&b, &password).map_err(|e| match e {
+            pureoffice_opc::crypto::CryptoError::WrongPassword => crate::settings::tr("密码不正确，请重试", "Wrong password; try again").to_string(),
+            pureoffice_opc::crypto::CryptoError::Unsupported(s) => crate::localized_format!("不支持这种加密方式（{}）", "This encryption isn't supported ({})", s),
+            other => other.to_string(),
+        }));
+        match result {
+            Ok(plain) => {
+                self.unlock = None;
+                crate::crypt::park(&path, plain);
+                push_recent(&path);
+                self.recent = recent_docs();
+                self.add_tab(DocOpen::File(path), window, cx);
+            }
+            Err(e) => {
+                if let Some(u) = &mut self.unlock { u.error = Some(e.into()); }
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_protect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let password = Self::password_field(window, cx, crate::settings::tr("密码", "Password"));
+        let confirm = cx.new(|cx| {
+            let mut f = crate::input::TextField::new(crate::settings::tr("再次输入密码", "Re-enter password"), cx);
+            f.mask = true;
+            f
+        });
+        let handler = |w: &mut Self, _: &Entity<crate::input::TextField>, ev: &crate::input::TextFieldEvent, window: &mut Window, cx: &mut Context<Self>| match ev {
+            crate::input::TextFieldEvent::Submit => w.protect_ok(window, cx),
+            crate::input::TextFieldEvent::Cancel => { w.protect = None; cx.notify(); }
+            crate::input::TextFieldEvent::Changed => { if let Some(p) = &mut w.protect { p.error = None; } cx.notify(); }
+            _ => {}
+        };
+        let subs = [cx.subscribe_in(&password, window, handler), cx.subscribe_in(&confirm, window, handler)];
+        self.protect = Some(Protect { password, confirm, error: None, _subs: subs });
+        cx.notify();
+    }
+
+    fn protect_ok(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.protect else { return };
+        let (a, b) = (p.password.read(cx).text.clone(), p.confirm.read(cx).text.clone());
+        let error = if a.is_empty() {
+            Some(crate::settings::tr("请输入密码", "Enter a password"))
+        } else if a != b {
+            Some(crate::settings::tr("两次输入的密码不一致", "The passwords don't match"))
+        } else {
+            None
+        };
+        if let Some(e) = error {
+            if let Some(p) = &mut self.protect { p.error = Some(e.into()); }
+            cx.notify();
+            return;
+        }
+        self.protect = None;
+        if let Some(view) = self.active.and_then(|i| self.tabs.get(i)).map(|t| t.view.clone()) {
+            view.set_password(Some(a), cx);
+            self.show_toast(crate::settings::tr("已设置打开密码，保存后生效", "Password set; it takes effect when you save").into(), cx);
+            self.restore_document_focus(Some(view.view().entity_id()), true, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn remove_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.protect = None;
+        if let Some(view) = self.active.and_then(|i| self.tabs.get(i)).map(|t| t.view.clone()) {
+            view.set_password(None, cx);
+            self.show_toast(crate::settings::tr("已移除打开密码，保存后生效", "Password removed; it takes effect when you save").into(), cx);
+            self.restore_document_focus(Some(view.view().entity_id()), true, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn unlock_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let u = self.unlock.as_ref()?;
+        let tr = crate::settings::tr;
+        let name = u.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let family = crate::office::chrome::path_family(&u.path);
+        Some(
+            crate::fd::card("unlock-card")
+                .w(px(420.))
+                .child(crate::fd::header(tr("输入密码", "Enter password"), cx.listener(|w, _, _, cx| { w.unlock = None; cx.notify(); })))
+                .child(
+                    crate::fd::body()
+                        .child(div().flex().items_center().gap(px(8.)).child(fluent::icon("lock_closed", 16., fluent::text_secondary())).child(div().text_size(px(13.)).child(crate::localized_format!("「{}」受密码保护。", "“{}” is password protected.", name))))
+                        .child(crate::fd::field(tr("密码", "Password"), crate::fd::input(&u.field)))
+                        .children(u.error.clone().map(crate::fd::error)),
+                )
+                .child(
+                    crate::fd::footer()
+                        .child(crate::fd::secondary("unlock-cancel", tr("取消", "Cancel")).on_click(cx.listener(|w, _, _, cx| { w.unlock = None; cx.notify(); })))
+                        .child(crate::fd::primary("unlock-ok", tr("打开", "Open"), family).on_click(cx.listener(|w, _, window, cx| w.unlock_ok(window, cx)))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn protect_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.protect.as_ref()?;
+        let tr = crate::settings::tr;
+        let tab = self.active.and_then(|i| self.tabs.get(i));
+        let family = tab.map(|t| t.view.family()).unwrap_or(pureoffice_opc::Family::Writer);
+        let on = tab.is_some_and(|t| t.view.encrypted(cx));
+        Some(
+            crate::fd::card("protect-card")
+                .w(px(440.))
+                .child(crate::fd::header(if on { tr("修改打开密码", "Change password") } else { tr("用密码加密", "Encrypt with password") }, cx.listener(|w, _, _, cx| { w.protect = None; cx.notify(); })))
+                .child(
+                    crate::fd::body()
+                        .child(crate::fd::hint(tr("打开此文档时需要输入密码。密码一旦遗忘无法找回，请妥善保管。", "The password is required to open this document. A forgotten password can't be recovered, so keep it safe.")))
+                        .child(crate::fd::field(tr("密码", "Password"), crate::fd::input(&p.password)))
+                        .child(crate::fd::field(tr("确认密码", "Confirm password"), crate::fd::input(&p.confirm)))
+                        .child(crate::fd::hint(tr("新设置的密码在下次保存时生效，加密使用 AES-256。", "The password takes effect at the next save and uses AES-256 encryption.")))
+                        .children(p.error.clone().map(crate::fd::error)),
+                )
+                .child(
+                    crate::fd::footer()
+                        .when(on, |f| f.child(crate::fd::secondary("protect-remove", tr("移除密码", "Remove password")).on_click(cx.listener(|w, _, window, cx| w.remove_password(window, cx)))).child(div().flex_1()))
+                        .child(crate::fd::secondary("protect-cancel", tr("取消", "Cancel")).on_click(cx.listener(|w, _, _, cx| { w.protect = None; cx.notify(); })))
+                        .child(crate::fd::primary("protect-ok", tr("确定", "OK"), family).on_click(cx.listener(|w, _, window, cx| w.protect_ok(window, cx)))),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The 打开… system panel.
@@ -1137,6 +1317,12 @@ impl OfficeWindow {
         // 打印预览 covers everything when open.
         if self.preview.is_some() {
             return self.print_preview_card(cx);
+        }
+        if let Some(card) = self.unlock_card(cx) {
+            return Some(mask(card));
+        }
+        if let Some(card) = self.protect_card(cx) {
+            return Some(mask(card));
         }
         if self.about {
             return Some(mask(self.about_card(cx)));

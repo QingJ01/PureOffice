@@ -12,9 +12,17 @@ authors = ["PureOffice"]
 quick-xml = "0.37"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Password-encrypted OOXML (crypto.rs).
+aes = "0.8"
+cbc = "0.1"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+getrandom = "0.2"
+cfb = "0.16"
 
 [dev-dependencies]
-cfb = "0.16"
 
 [lints]
 workspace = true

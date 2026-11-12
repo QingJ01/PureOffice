@@ -54,10 +54,11 @@ impl WriterView {
             }
             DocOpen::File(p) => {
                 match open_path(p) {
-                    Ok((doc,setup,keep,source))=>{
+                    Ok((doc,setup,keep,source,decrypted))=>{
                         let mut v=Self::build(doc,keep.then(||p.clone()),setup,window,cx); v.source_package=source;
                         if !keep { v.origin=Some(p.clone()); v.dirty_flag.set(true); }
-                        if v.macro_document() { v.toast(crate::settings::tr("宏已保留，但不会运行；保存使用 .docm", "VBA is preserved, never executed; save as .docm")); }
+                        if decrypted { v.toast(crate::crypt::opened_note()); }
+                        else if v.macro_document() { v.toast(crate::settings::tr("宏已保留，但不会运行；保存使用 .docm", "VBA is preserved, never executed; save as .docm")); }
                         else if !keep { v.toast(crate::settings::tr("已打开副本；保存不会覆盖源模板或兼容格式", "Opened a copy; saving will not overwrite the source template or compatibility file")); }
                         return v;
                     }
@@ -92,6 +93,7 @@ impl WriterView {
         // M2-comment: docs that already carry 批注 open with the rail on.
         let comments_visible = !doc.comments.is_empty();
         let mut view = WriterView {
+            password: None,
             core: Core::new(doc),
             setup,
             pages: layout::Pages::default(),
@@ -480,7 +482,9 @@ impl WriterView {
                 })
             }
         };
-        let written=bytes.and_then(|bytes|pureoffice_core::store::write_atomic(&path,&bytes).map_err(|e|e.to_string()));
+        // An open password applies to the docx family only.
+        let password=self.password.clone().filter(|_|matches!(ext.as_str(),"docx"|"docm"|"dotx"|"dotm"));
+        let written=bytes.map(|b|crate::crypt::seal(b,password.as_deref())).and_then(|bytes|pureoffice_core::store::write_atomic(&path,&bytes).map_err(|e|e.to_string()));
         if let Err(e)=written { self.toast(&e); }
         else {
             self.path = Some(path);
@@ -598,11 +602,12 @@ pub(crate) fn media_root() -> PathBuf {
 /// DocxXML/Markdown/HTML/text as themselves. The flag is false for formats
 /// saved as .docx instead of themselves (Word 97, WPS, ODT, templates,
 /// macro templates).
-type OpenedWriter=(Document,PageSetup,bool,Option<pureoffice_opc::Package>);
+/// (document, page setup, saves as itself, source package, was decrypted).
+type OpenedWriter=(Document,PageSetup,bool,Option<pureoffice_opc::Package>,bool);
 fn open_path(path: &std::path::Path) -> Result<OpenedWriter,String> {
     use pureoffice_opc::FileKind as K;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let bytes = std::fs::read(path).map_err(|e|e.to_string())?;
+    let (bytes,decrypted) = crate::crypt::read(path).map_err(|e|e.to_string())?;
     let kind = pureoffice_opc::sniff(&bytes, &ext);
     let text = || String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string();
     let doc = |d: Document| (d, PageSetup::default());
@@ -634,7 +639,7 @@ fn open_path(path: &std::path::Path) -> Result<OpenedWriter,String> {
         _ if matches!(ext.as_str(),"xml"|"docxxml") => (doc(crate::docxml::parse(&text()).map_err(|e|e.to_string())?), true),
         _=>return Err(crate::settings::tr("不支持此文件格式；未修改源文件", "Unsupported file format; source untouched").into()),
     };
-    Ok((r.0,r.1,keep,source))
+    Ok((r.0,r.1,keep,source,decrypted))
 }
 
 impl crate::compatibility::CompatibleSave for WriterView {
@@ -663,6 +668,19 @@ impl EventEmitter<DocViewEvent> for WriterView {}
 impl DocView for WriterView {
     const FAMILY: pureoffice_opc::Family = pureoffice_opc::Family::Writer;
     fn modal_open(&self, cx: &App) -> bool { self.save_pending||self.dialogs.read(cx).active.is_some() }
+    fn can_encrypt(&self, _cx: &App) -> bool {
+        // New documents save as .docx; files keep their own extension.
+        self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "docx" | "docm" | "dotx" | "dotm"))
+    }
+    fn encrypted(&self, _cx: &App) -> bool { self.password.is_some() }
+    fn set_password(&mut self, password: Option<String>, cx: &mut Context<Self>) {
+        if self.password != password {
+            self.password = password;
+            self.dirty_flag.set(true);
+            cx.emit(DocViewEvent::Changed);
+            cx.notify();
+        }
+    }
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::from_open(open, window, cx)
     }

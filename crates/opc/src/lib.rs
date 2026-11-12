@@ -6,6 +6,7 @@
 //! so an engine that only understands some parts can write the rest back
 //! untouched ([`Package::write`]).
 
+pub mod crypto;
 pub mod cfb_read;
 pub mod chart;
 pub mod compatibility;
