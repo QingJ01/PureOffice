@@ -11,10 +11,12 @@ use crate::editor::image::PictureExt;
 use crate::editor_theme::Theme;
 use crate::model::*;
 use crate::store::image_path;
+use base64::Engine as _;
 use gpui::{prelude::FluentBuilder, *};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Reserved for the caption under the image (PDF draws it in the same band).
 pub const CAPTION_H: f32 = 20.;
@@ -28,12 +30,47 @@ pub const FULL: [f32; 4] = [0., 0., 1., 1.];
 thread_local! {
     /// Pixel size per path — read once, then shared by layout and paint.
     static DIMS: RefCell<HashMap<PathBuf, Option<(f32, f32)>>> = RefCell::default();
+    static INLINE: RefCell<InlineImageCache> = RefCell::default();
+}
+
+const INLINE_CACHE_LIMIT:usize=64*1024*1024;
+
+#[derive(Default)]
+struct InlineImageCache {
+    images:HashMap<String,(Arc<RenderImage>,(f32,f32))>,
+    bytes:usize,
 }
 
 /// Local file for an image `src` (assets-relative or absolute); None for
 /// remote/missing sources — those fall to the placeholder box.
 fn path_of(src: &str) -> Option<PathBuf> {
     image_path(src).filter(|p| p.is_file())
+}
+
+fn inline_image(src:&str)->Option<(Arc<RenderImage>,(f32,f32))> {
+    if let Some(image)=INLINE.with(|m|m.borrow().images.get(src).cloned()) { return Some(image); }
+    let (header,payload)=src.strip_prefix("data:")?.split_once(',')?;
+    if !header.starts_with("image/")||!header.ends_with(";base64") { return None; }
+    let bytes=base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
+    let mut rgba=image::load_from_memory(&bytes).ok()?.to_rgba8();
+    rgba_to_bgra(&mut rgba);
+    let natural=(rgba.width() as f32,rgba.height() as f32);
+    let cost=rgba.as_raw().len().saturating_add(src.len());
+    let render=Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+    let decoded=(render,natural);
+    if cost<=INLINE_CACHE_LIMIT {
+        INLINE.with(|m| {
+            let mut cache=m.borrow_mut();
+            if cache.bytes.saturating_add(cost)>INLINE_CACHE_LIMIT { cache.images.clear(); cache.bytes=0; }
+            cache.images.insert(src.to_string(),decoded.clone());
+            cache.bytes+=cost;
+        });
+    }
+    Some(decoded)
+}
+
+fn rgba_to_bgra(image:&mut image::RgbaImage) {
+    for pixel in image.pixels_mut() { pixel.0.swap(0,2); }
 }
 
 /// Natural pixel size of a local image (cached; header read only).
@@ -48,6 +85,22 @@ pub fn dims(p: &Path) -> Option<(f32, f32)> {
         .map(|(w, h)| (w as f32, h as f32));
     DIMS.with(|m| m.borrow_mut().insert(p.to_path_buf(), d));
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+
+    #[test]
+    fn inline_image_converts_rgba_to_bgra_and_preserves_alpha() {
+        let rgba=image::RgbaImage::from_raw(3,1,vec![255,0,0,255,0,255,0,128,0,0,255,64]).unwrap();
+        let mut png=std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba).write_to(&mut png,image::ImageFormat::Png).unwrap();
+        let source=format!("data:image/png;base64,{}",base64::engine::general_purpose::STANDARD.encode(png.into_inner()));
+        let (render,dimensions)=super::inline_image(&source).unwrap();
+        assert_eq!(dimensions,(3.,1.));
+        assert_eq!(render.as_bytes(0).unwrap(),&[0,0,255,255,0,255,0,128,255,0,0,64]);
+    }
 }
 
 /// A crop that is in range, ordered and not the whole image.
@@ -68,7 +121,7 @@ pub struct ImgHit {
 pub fn natural_wh(b: &Block) -> (f32, f32) {
     let BlockKind::Image { src, crop, .. } = &b.kind else { return FALLBACK };
     let c = valid_crop(*crop).unwrap_or(FULL);
-    path_of(src).and_then(|p| dims(&p)).map(|(w, h)| (w * (c[2] - c[0]), h * (c[3] - c[1]))).unwrap_or(FALLBACK)
+    path_of(src).and_then(|p| dims(&p)).or_else(||inline_image(src).map(|(_,d)|d)).map(|(w, h)| (w * (c[2] - c[0]), h * (c[3] - c[1]))).unwrap_or(FALLBACK)
 }
 
 /// Display size of an image block: `width`/`height` when set, else the
@@ -100,7 +153,7 @@ pub(crate) fn display(width: Option<f32>, height: Option<f32>, crop: Option<[f32
 /// 四周型/紧密型 float reserves on its page.
 pub fn block_w(b: &Block, container: f32) -> f32 {
     let BlockKind::Image { src, width, height, crop, .. } = &b.kind else { return 0. };
-    let natural = path_of(src).and_then(|p| dims(&p));
+    let natural = path_of(src).and_then(|p| dims(&p)).or_else(||inline_image(src).map(|(_,d)|d));
     display(*width, *height, *crop, natural, container, f32::MAX).0
 }
 
@@ -109,7 +162,7 @@ pub fn block_w(b: &Block, container: f32) -> f32 {
 /// image its own page; capping here keeps the paint inside the sheet.
 pub fn block_h(b: &Block, container: f32, max_h: f32) -> f32 {
     let BlockKind::Image { src, width, height, caption, crop, .. } = &b.kind else { return 0. };
-    let natural = path_of(src).and_then(|p| dims(&p));
+    let natural = path_of(src).and_then(|p| dims(&p)).or_else(||inline_image(src).map(|(_,d)|d));
     let cap = caption.as_ref().is_some_and(|c| !c.is_empty());
     let (_, h, ..) = display(*width, *height, *crop, natural, container, (max_h - if cap { CAPTION_H } else { 0. }).max(MIN));
     h + if cap { CAPTION_H } else { 0. }
@@ -121,7 +174,8 @@ pub fn block_h(b: &Block, container: f32, max_h: f32) -> f32 {
 pub fn image_el(view: &super::WriterView, block: &Block, placed: &layout::Placed, container: f32, zoom: f32, cx: &mut Context<super::WriterView>) -> AnyElement {
     let BlockKind::Image { src, width, height, caption, crop, .. } = &block.kind else { return div().into_any_element() };
     let path = path_of(src);
-    let natural = path.as_deref().and_then(dims);
+    let inline=path.is_none().then(||inline_image(src)).flatten();
+    let natural = path.as_deref().and_then(dims).or_else(||inline.as_ref().map(|(_,d)|*d));
     let cap = caption.as_ref().filter(|c| !c.is_empty());
     let max_h = placed.h - if cap.is_some() { CAPTION_H } else { 0. };
     let (dw, dh, fw, fh, c) = display(*width, *height, *crop, natural, container, max_h.max(MIN));
@@ -142,8 +196,9 @@ pub fn image_el(view: &super::WriterView, block: &Block, placed: &layout::Placed
             .text_color(Theme::text_caption())
             .child(crate::settings::text("图片"))
     };
-    let content: AnyElement = match path {
-        Some(p) => {
+    let image_source:Option<ImageSource>=path.map(Into::into).or_else(||inline.as_ref().map(|(image,_)|image.clone().into()));
+    let content: AnyElement = match image_source {
+        Some(source) => {
             let (iw, ih, ix, iy) = if c != FULL {
                 (fw, fh, -c[0] * fw, -c[1] * fh)
             } else {
@@ -155,7 +210,7 @@ pub fn image_el(view: &super::WriterView, block: &Block, placed: &layout::Placed
                 .h(px(dh))
                 .overflow_hidden()
                 .child(
-                    img(p)
+                    img(source)
                         .doc_picture()
                         .absolute()
                         .left(px(ix))

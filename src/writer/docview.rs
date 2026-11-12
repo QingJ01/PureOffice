@@ -52,18 +52,23 @@ impl WriterView {
                 // into a live TOC block (see docs/m2a.md).
                 (doc, None, template_meta(id).page_setup)
             }
-            DocOpen::File(p) => {
-                match open_path(p) {
-                    Ok((doc,setup,keep,source,decrypted))=>{
+            DocOpen::File(_) | DocOpen::DecryptedFile { .. } => {
+                let (p,opened) = match crate::office::read_docopen_file(open) {
+                    Ok(pair) => pair,
+                    Err(e) => { let mut v=Self::build(Document::default(),None,PageSetup::default(),window,cx); v.toast(&e.to_string()); return v; }
+                };
+                match open_path(&p,&opened) {
+                    Ok((doc,setup,keep,source))=>{
                         let mut v=Self::build(doc,keep.then(||p.clone()),setup,window,cx); v.source_package=source;
+                        v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
                         if !keep { v.origin=Some(p.clone()); v.dirty_flag.set(true); }
-                        if decrypted { v.toast(crate::crypt::opened_note()); }
+                        if opened.protected_origin.is_some() { v.toast(crate::crypt::opened_note()); }
                         else if v.macro_document() { v.toast(crate::settings::tr("宏已保留，但不会运行；保存使用 .docm", "VBA is preserved, never executed; save as .docm")); }
                         else if !keep { v.toast(crate::settings::tr("已打开副本；保存不会覆盖源模板或兼容格式", "Opened a copy; saving will not overwrite the source template or compatibility file")); }
                         return v;
                     }
                     Err(e)=>{
-                        let mut v=Self::build(Document::default(),None,PageSetup::default(),window,cx); v.toast(&e); return v;
+                        let mut v=Self::build(Document::default(),None,PageSetup::default(),window,cx); v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone()); v.toast(&e); return v;
                     }
                 }
             }
@@ -93,7 +98,7 @@ impl WriterView {
         // M2-comment: docs that already carry 批注 open with the rail on.
         let comments_visible = !doc.comments.is_empty();
         let mut view = WriterView {
-            password: None,
+            protection: crate::crypt::ProtectionState::default(),
             core: Core::new(doc),
             setup,
             pages: layout::Pages::default(),
@@ -483,10 +488,15 @@ impl WriterView {
             }
         };
         // An open password applies to the docx family only.
-        let password=self.password.clone().filter(|_|matches!(ext.as_str(),"docx"|"docm"|"dotx"|"dotm"));
-        let written=bytes.map(|b|crate::crypt::seal(b,password.as_deref())).and_then(|bytes|pureoffice_core::store::write_atomic(&path,&bytes).map_err(|e|e.to_string()));
+        let kind=pureoffice_opc::FileKind::from_ext(&ext);
+        let password=self.protection.output_password(kind);
+        let written=bytes.map(|b|crate::crypt::seal(b,password)).and_then(|bytes| {
+            self.protection.authorize_save(&path,kind)?;
+            pureoffice_core::store::write_atomic(&path,&bytes).map_err(|e|e.to_string())
+        });
         if let Err(e)=written { self.toast(&e); }
         else {
+            if let Err(e)=self.protection.saved(&path,kind) { self.toast(&e); cx.notify(); return; }
             self.path = Some(path);
             self.origin = None;
             self.dirty_flag.set(false);
@@ -603,28 +613,29 @@ pub(crate) fn media_root() -> PathBuf {
 /// saved as .docx instead of themselves (Word 97, WPS, ODT, templates,
 /// macro templates).
 /// (document, page setup, saves as itself, source package, was decrypted).
-type OpenedWriter=(Document,PageSetup,bool,Option<pureoffice_opc::Package>,bool);
-fn open_path(path: &std::path::Path) -> Result<OpenedWriter,String> {
+type OpenedWriter=(Document,PageSetup,bool,Option<pureoffice_opc::Package>);
+fn open_path(path: &std::path::Path, opened: &crate::crypt::OpenedBytes) -> Result<OpenedWriter,String> {
     use pureoffice_opc::FileKind as K;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let (bytes,decrypted) = crate::crypt::read(path).map_err(|e|e.to_string())?;
-    let kind = pureoffice_opc::sniff(&bytes, &ext);
-    let text = || String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string();
+    let bytes=opened.bytes.as_slice();
+    let kind = opened.kind.unwrap_or_else(|| pureoffice_opc::sniff(bytes, &ext));
+    let text = || String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_string();
     let doc = |d: Document| (d, PageSetup::default());
     let mut source=None;
     let (r, keep) = match kind {
         K::Docx | K::Docm | K::Dotx | K::Dotm => {
             let root = media_root();
-            let imported=crate::docx::import(&bytes,&crate::docx::ImportOptions { library_root:Some(&root) }).map_err(|e|e.to_string())?;
-            source=Some(pureoffice_opc::Package::read(&bytes).map_err(|e|e.to_string())?);
+            let library_root=opened.protected_origin.is_none().then_some(root.as_path());
+            let imported=crate::docx::import(bytes,&crate::docx::ImportOptions { library_root }).map_err(|e|e.to_string())?;
+            source=Some(pureoffice_opc::Package::read(bytes).map_err(|e|e.to_string())?);
             ((imported.doc,imported.page),matches!(kind,K::Docx|K::Docm))
         }
         K::Doc | K::Wps => {
             let root = media_root();
-            (doc(pureoffice_core::doc::import_opts(&bytes, &pureoffice_core::doc::ImportOptions { library_root: Some(&root) }).map_err(|_| "Cannot parse legacy Word file; source retained")?), kind == K::Doc)
+            (doc(pureoffice_core::doc::import_opts(bytes, &pureoffice_core::doc::ImportOptions { library_root: Some(&root) }).map_err(|_| "Cannot parse legacy Word file; source retained")?), kind == K::Doc)
         }
-        K::Rtf => (doc(pureoffice_core::rtf::import(&bytes)), true),
-        K::Odt => (doc(pureoffice_core::odt::import(&bytes).ok_or("Cannot parse ODT; source retained")?), false),
+        K::Rtf => (doc(pureoffice_core::rtf::import(bytes)), true),
+        K::Odt => (doc(pureoffice_core::odt::import(bytes).ok_or("Cannot parse ODT; source retained")?), false),
         K::Html => (doc(Document { blocks: crate::paste::html_to_blocks(&text()), ..Default::default() }), false),
         K::Markdown => (doc(Document { blocks: crate::markdown::from_markdown(&text()), ..Default::default() }), true),
         K::Txt if ext == "txt" || ext.is_empty() => {
@@ -639,7 +650,7 @@ fn open_path(path: &std::path::Path) -> Result<OpenedWriter,String> {
         _ if matches!(ext.as_str(),"xml"|"docxxml") => (doc(crate::docxml::parse(&text()).map_err(|e|e.to_string())?), true),
         _=>return Err(crate::settings::tr("不支持此文件格式；未修改源文件", "Unsupported file format; source untouched").into()),
     };
-    Ok((r.0,r.1,keep,source,decrypted))
+    Ok((r.0,r.1,keep,source))
 }
 
 impl crate::compatibility::CompatibleSave for WriterView {
@@ -672,10 +683,11 @@ impl DocView for WriterView {
         // New documents save as .docx; files keep their own extension.
         self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "docx" | "docm" | "dotx" | "dotm"))
     }
-    fn encrypted(&self, _cx: &App) -> bool { self.password.is_some() }
+    fn encrypted(&self, _cx: &App) -> bool { self.protection.encrypted() }
+    fn recovery_sensitive(&self, _cx: &App) -> bool { self.protection.sensitive() }
     fn set_password(&mut self, password: Option<String>, cx: &mut Context<Self>) {
-        if self.password != password {
-            self.password = password;
+        if self.protection.password() != password.as_deref() {
+            self.protection.set_password(password);
             self.dirty_flag.set(true);
             cx.emit(DocViewEvent::Changed);
             cx.notify();
@@ -699,7 +711,8 @@ impl DocView for WriterView {
 
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.save_pending {return;}
-        if !as_copy && let Some(path) = self.path.clone() {
+        let protected_target=self.path.as_ref().is_some_and(|p|self.protection.is_protected_path(p)&&self.protection.output_password(pureoffice_opc::FileKind::from_ext(p.extension().and_then(|e|e.to_str()).unwrap_or(""))).is_none());
+        if !as_copy && !protected_target && let Some(path) = self.path.clone() {
             return self.save_to(path, window, cx);
         }
         let ext=if self.macro_document() { "docm" } else { "docx" };
@@ -751,6 +764,7 @@ impl DocView for WriterView {
     }
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
+        if self.protection.sensitive() { return None; }
         pureoffice_core::recovery::writer_snapshot(&self.core.doc,&self.setup,self.source_package.as_ref())
     }
 

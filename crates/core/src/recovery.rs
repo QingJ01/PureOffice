@@ -96,9 +96,16 @@ pub fn list(dir: &Path) -> Vec<BackupMeta> {
     metas
 }
 
-pub fn discard(dir: &Path, id: &str) {
-    if !valid_id(id) { return; }
-    for ext in ["recovery", "json", "bak"] { let _ = std::fs::remove_file(dir.join(format!("{id}.{ext}"))); }
+pub fn discard(dir: &Path, id: &str) -> std::io::Result<()> {
+    if !valid_id(id) { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid recovery id")); }
+    for ext in ["recovery", "json", "bak"] {
+        match std::fs::remove_file(dir.join(format!("{id}.{ext}"))) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -127,7 +134,7 @@ mod tests {
         write(&dir.0, &m, b"").unwrap();
         assert_eq!(list(&dir.0).len(), 1);
         assert_eq!(read(&dir.0, &m.id).unwrap(), b"");
-        discard(&dir.0, &m.id);
+        discard(&dir.0, &m.id).unwrap();
         assert!(list(&dir.0).is_empty());
     }
     #[test]
@@ -144,5 +151,24 @@ mod tests {
         std::fs::write(dir.0.join("broken.recovery"), [255; 8]).unwrap();
         assert_eq!(list(&dir.0).len(), 1);
         assert!(read(&dir.0, "../outside").is_err());
+    }
+
+    #[test]
+    fn discard_removes_only_the_named_backup_and_reports_failures() {
+        let dir=Temp::new(); let protected=meta(); let unrelated=meta();
+        write(&dir.0,&protected,b"plaintext protected snapshot").unwrap();
+        write(&dir.0,&unrelated,b"ordinary snapshot").unwrap();
+        discard(&dir.0,&protected.id).unwrap();
+        let remaining=list(&dir.0);
+        assert_eq!(remaining.len(),1); assert_eq!(remaining[0].id,unrelated.id);
+        assert!(discard(&dir.0,"../unrelated").is_err());
+    }
+
+    #[test]
+    fn discard_reports_filesystem_failure_for_backup_path() {
+        let dir=Temp::new(); let m=meta();
+        std::fs::create_dir_all(dir.0.join(format!("{}.recovery",m.id))).unwrap();
+        assert!(discard(&dir.0,&m.id).is_err());
+        assert!(dir.0.join(format!("{}.recovery",m.id)).is_dir());
     }
 }

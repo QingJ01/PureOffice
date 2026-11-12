@@ -110,7 +110,7 @@ pub struct SlidesView {
     pub last_line: u32,
     pub last_font_color: u32,
     /// Open password for the next save (标题栏 › 加密); pptx family only.
-    pub password: Option<String>,
+    pub protection: crate::crypt::ProtectionState,
     /// 备注栏 under the canvas, and the slide its text belongs to.
     notes: Entity<TextField>,
     notes_for: Option<usize>,
@@ -151,7 +151,7 @@ impl SlidesView {
                 cx.emit(DocViewEvent::Changed);
             }
         }));
-        SlidesView { password:None,animation:Default::default(),pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim: None, presenter: false, show_started: None, audience:None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None }
+        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim: None, presenter: false, show_started: None, audience:None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None }
     }
 
     /// Record the slides before a change (撤销).
@@ -1082,10 +1082,16 @@ impl SlidesView {
                 return;
             }
         };
-        let password = self.password.clone().filter(|_| matches!(kind, FileKind::Pptx | FileKind::Pptm | FileKind::Potx | FileKind::Ppsx));
-        let bytes = crate::crypt::seal(bytes, password.as_deref());
+        let password=self.protection.output_password(kind);
+        let bytes = crate::crypt::seal(bytes, password);
+        if let Err(e) = self.protection.authorize_save(&path, kind) {
+            self.note = Some(e.into());
+            cx.notify();
+            return;
+        }
         match pureoffice_core::store::write_atomic(&path, &bytes) {
             Ok(()) => {
+                if let Err(e) = self.protection.saved(&path, kind) { self.note = Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()); cx.notify(); return; }
                 self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.path = Some(path);
                 self.dirty = false;
@@ -1198,10 +1204,11 @@ impl DocView for SlidesView {
     fn can_encrypt(&self, _cx: &App) -> bool {
         self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "pptx" | "pptm" | "potx" | "ppsx"))
     }
-    fn encrypted(&self, _cx: &App) -> bool { self.password.is_some() }
+    fn encrypted(&self, _cx: &App) -> bool { self.protection.encrypted() }
+    fn recovery_sensitive(&self, _cx: &App) -> bool { self.protection.sensitive() }
     fn set_password(&mut self, password: Option<String>, cx: &mut Context<Self>) {
-        if self.password != password {
-            self.password = password;
+        if self.protection.password() != password.as_deref() {
+            self.protection.set_password(password);
             self.dirty = true;
             cx.emit(DocViewEvent::Changed);
             cx.notify();
@@ -1212,20 +1219,25 @@ impl DocView for SlidesView {
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let blank = || crate::settings::tr("演示文稿1", "Presentation 1").to_string();
         match open {
-            DocOpen::File(p) => {
+            DocOpen::File(_) | DocOpen::DecryptedFile { .. } => {
+                let (p, opened) = match crate::office::read_docopen_file(open) {
+                    Ok(file) => file,
+                    Err(e) => { let mut v = Self::build(Presentation::new(), None, blank(), window, cx); v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into()); return v; }
+                };
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank);
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
-                match crate::crypt::read(p) {
-                    Ok((bytes, decrypted)) => {
-                        let kind = pureoffice_opc::sniff(&bytes, &ext);
+                {
+                    let bytes = opened.bytes.as_slice();
+                    let decrypted = opened.protected_origin.is_some();
+                        let kind = opened.kind.unwrap_or_else(|| pureoffice_opc::sniff(bytes, &ext));
                         let loaded: Result<(Presentation, bool, Option<Vec<String>>), String> = match kind {
-                            pureoffice_opc::FileKind::Ppt | pureoffice_opc::FileKind::Dps => pureoffice_slides::ppt::import(&bytes).map(|pres| (pres, false, None)).map_err(|e| e.to_string()),
-                            pureoffice_opc::FileKind::Odp => pureoffice_slides::odp::import(&bytes).map(|(pres, warnings)| (pres, false, Some(warnings))),
-                            pureoffice_opc::FileKind::Potx => Presentation::open(&bytes).map(|mut pres| {
+                            pureoffice_opc::FileKind::Ppt | pureoffice_opc::FileKind::Dps => pureoffice_slides::ppt::import(bytes).map(|pres| (pres, false, None)).map_err(|e| e.to_string()),
+                            pureoffice_opc::FileKind::Odp => pureoffice_slides::odp::import(bytes).map(|(pres, warnings)| (pres, false, Some(warnings))),
+                            pureoffice_opc::FileKind::Potx => Presentation::open(bytes).map(|mut pres| {
                                 pres.copy_from_template();
                                 (pres, false, None)
                             }).map_err(|e| e.to_string()),
-                            k => Presentation::open(&bytes).map(|pres| (pres, k == pureoffice_opc::FileKind::Ppsx, None)).map_err(|e| e.to_string()),
+                            k => Presentation::open(bytes).map(|pres| (pres, k == pureoffice_opc::FileKind::Ppsx, None)).map_err(|e| e.to_string()),
                         };
                         let converted = matches!(kind, pureoffice_opc::FileKind::Odp | pureoffice_opc::FileKind::Potx);
                         let converted_title = || {
@@ -1238,6 +1250,7 @@ impl DocView for SlidesView {
                                 let keep = !converted && !ext.eq_ignore_ascii_case("dps");
                                 let title = if converted { converted_title() } else { name };
                                 let mut v = Self::build(pres, keep.then(|| p.clone()), title, window, cx);
+                                v.protection = crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
                                 if show {
                                     v.show = Some(0);
                                 }
@@ -1260,16 +1273,11 @@ impl DocView for SlidesView {
                             Err(e) => {
                                 let title = if converted { converted_title() } else { name };
                                 let mut v = Self::build(Presentation::new(), None, title, window, cx);
+                                v.protection = crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
                                 v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into());
                                 v
                             }
                         }
-                    }
-                    Err(e) => {
-                        let mut v = Self::build(Presentation::new(), None, name, window, cx);
-                        v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into());
-                        v
-                    }
                 }
             }
             DocOpen::Backup(meta, bytes) => {
@@ -1298,7 +1306,8 @@ impl DocView for SlidesView {
         if self.gradient_pending(cx) {return;}
         self.end_edit(window, cx);
         if self.editing { return; }
-        if !as_copy && let Some(p) = self.path.clone() {
+        let protected_target=self.path.as_ref().is_some_and(|p|self.protection.is_protected_path(p)&&self.protection.output_password(FileKind::from_ext(p.extension().and_then(|e|e.to_str()).unwrap_or(""))).is_none());
+        if !as_copy && !protected_target && let Some(p) = self.path.clone() {
             return self.save_to(p, window, cx);
         }
         let stem = self.title.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| self.title.clone());
@@ -1347,6 +1356,7 @@ impl DocView for SlidesView {
     }
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
+        if self.protection.sensitive() { return None; }
         self.col_drag.as_ref().map_or(&self.pres,|d|&d.before).clone().save().ok()
     }
 

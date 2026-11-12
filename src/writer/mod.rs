@@ -207,7 +207,7 @@ pub struct WriterView {
     pub source_package: Option<pureoffice_opc::Package>,
     pub notice: Option<SharedString>,
     /// Open password for the next save (标题栏 › 加密); docx family only.
-    pub password: Option<String>,
+    pub protection: crate::crypt::ProtectionState,
     /// Scale used by the last frame, for `current_page` and the status bar.
     zoom_used: Cell<f32>,
     /// Every painted line this frame's positions came from (filled in paint).

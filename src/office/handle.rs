@@ -20,6 +20,7 @@ pub trait DocHandle {
     fn modal_open(&self, cx: &App) -> bool;
     fn can_encrypt(&self, cx: &App) -> bool;
     fn encrypted(&self, cx: &App) -> bool;
+    fn recovery_sensitive(&self, cx: &App) -> bool;
     fn set_password(&self, password: Option<String>, cx: &mut App);
     fn focus_handle(&self, cx: &App) -> FocusHandle;
     fn save(&self, as_copy: bool, window: &mut Window, cx: &mut App);
@@ -59,6 +60,7 @@ impl<D: DocView> DocHandle for Entity<D> {
     fn encrypted(&self, cx: &App) -> bool {
         self.read(cx).encrypted(cx)
     }
+    fn recovery_sensitive(&self, cx: &App) -> bool { self.read(cx).recovery_sensitive(cx) }
     fn set_password(&self, password: Option<String>, cx: &mut App) {
         self.update(cx, |d, cx| d.set_password(password, cx));
     }
@@ -81,7 +83,7 @@ impl<D: DocView> DocHandle for Entity<D> {
     fn backup_snapshot(&self, cx: &App) -> Option<Vec<u8>> {
         // Recovery copies are plain files: none for a password-protected document.
         let d = self.read(cx);
-        if d.encrypted(cx) { None } else { d.backup_snapshot(cx) }
+        if d.recovery_sensitive(cx) { None } else { d.backup_snapshot(cx) }
     }
     fn backup_ext(&self, cx: &App) -> &'static str {
         self.read(cx).backup_ext()
@@ -100,11 +102,18 @@ impl<D: DocView> DocHandle for Entity<D> {
         cx.subscribe_in(self, window, |this, view, ev: &DocViewEvent, _window, cx| match ev {
             DocViewEvent::Changed => {
                 this.arm_backup(cx);
+                if let Some(t)=this.tabs.iter().find(|t|t.view.view().entity_id()==view.entity_id())
+                    && t.view.recovery_sensitive(cx)
+                    && let Err(e)=super::discard_backup(&t.backup_id) {
+                        this.show_toast(crate::localized_format!("受保护文档的旧恢复副本未能清理：{}", "A previous recovery copy for a protected document could not be removed: {}", e).into(),cx);
+                    }
                 cx.notify();
             }
             DocViewEvent::Saved => {
                 if let Some(t) = this.tabs.iter().find(|t| t.view.view().entity_id() == view.entity_id())
-                    && !t.view.dirty(cx) { super::discard_backup(&t.backup_id); }
+                    && !t.view.dirty(cx) && let Err(e)=super::discard_backup(&t.backup_id) {
+                        this.show_toast(crate::localized_format!("无法清理恢复副本：{}", "Could not remove recovery copy: {}", e).into(),cx);
+                    }
                 this.backup_list = super::backups();
                 this.restore_document_focus(Some(view.entity_id()), true, _window, cx);
                 cx.notify();

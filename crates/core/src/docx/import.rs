@@ -6,6 +6,7 @@
 use crate::model::*;
 use crate::page::{HeaderFooter, Margins, PageSetup, Paper, px_to_mm, twips_to_px};
 use anyhow::Result;
+use base64::Engine as _;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use rustc_hash::FxHashMap;
@@ -14,9 +15,7 @@ use rustc_hash::FxHashMap;
 #[derive(Default)]
 pub struct ImportOptions<'a> {
     /// The library's root directory (Store::root_dir): embedded media is
-    /// written under `<root>/assets` and the block's `src` becomes the
-    /// `assets/<name>` path the exporter understands. None keeps the media
-    /// name without writing a file (image block still points at it).
+    /// written under `<root>/assets`. None keeps embedded media in data URIs.
     pub library_root: Option<&'a std::path::Path>,
 }
 
@@ -70,10 +69,11 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     // Embedded media by their rel target relative to the main part's folder
     // (`media/image1.png`).
     let dir = main.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
-    let mut media: FxHashMap<String, Vec<u8>> = FxHashMap::default();
+    let mut media: FxHashMap<String, (Vec<u8>, String)> = FxHashMap::default();
     for (name, b) in &z.parts {
         if let Some(stripped) = name.strip_prefix(dir.as_str()) {
-            media.insert(stripped.to_string(), b.clone());
+            let content_type=z.content_type(name).unwrap_or("application/octet-stream").to_string();
+            media.insert(stripped.to_string(), (b.clone(),content_type));
         }
     }
     let mut imp = Imp {
@@ -602,7 +602,7 @@ struct Imp<'a> {
     /// abstractNum `w:pStyle` link: styleId → (numId, ilvl).
     style_nums: FxHashMap<String, (u32, u32)>,
     /// media target → bytes pulled out of the zip.
-    media: FxHashMap<String, Vec<u8>>,
+    media: FxHashMap<String, (Vec<u8>,String)>,
     /// w:id → 批注 (from comments.xml); the anchor marks quote this id.
     comments: FxHashMap<String, Comment>,
     /// w:id → raw `<footnote>` / `<endnote>` inline XML (body `w:p`s verbatim).
@@ -888,10 +888,9 @@ impl Imp<'_> {
                     // its drawing image (or the VML pict fallback).
                     if let Some(tb) = self.textbox_of(c) {
                         out.push(Seg::TBox(tb.0, tb.1));
-                    } else if let Some(img) = c
-                        .find("w:drawing")
+                    } else if let Some(img) = (if c.name=="w:drawing" { Some(c) } else { c.find("w:drawing") })
                         .and_then(|d| self.drawing(d))
-                        .or_else(|| c.find("w:pict").and_then(|p| self.pict(p)))
+                        .or_else(|| (if c.name=="w:pict" { Some(c) } else { c.find("w:pict") }).and_then(|p| self.pict(p)))
                     {
                         out.push(Seg::Img(img));
                     }
@@ -1073,8 +1072,12 @@ impl Imp<'_> {
             i.src.clone()
         } else {
             let name = i.src.rsplit('/').next().unwrap_or("image").replace(['\\', ':'], "_");
-            match self.opts.library_root.zip(self.media.get(&i.src)) {
-                Some((root, bytes)) => {
+            match self.media.get(&i.src) {
+                Some((bytes,mime)) if self.opts.library_root.is_none() && mime.starts_with("image/") => {
+                    format!("data:{mime};base64,{}",base64::engine::general_purpose::STANDARD.encode(bytes))
+                }
+                Some((bytes,_)) if self.opts.library_root.is_some() => {
+                    let root=self.opts.library_root.unwrap();
                     let unique = format!("{}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8], name);
                     let path = root.join("assets").join(&unique);
                     if std::fs::create_dir_all(path.parent().unwrap_or(root)).is_ok() && std::fs::write(&path, bytes).is_ok() {
@@ -1085,7 +1088,7 @@ impl Imp<'_> {
                         i.src.clone()
                     }
                 }
-                None => {
+                _ => {
                     self.missing += 1;
                     self.warnings.push(format!("图片未导入: {}", i.src));
                     i.src.clone()

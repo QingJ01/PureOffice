@@ -120,7 +120,7 @@ CI 加一个 Windows 构建和测试任务，从 P0 开始每个提交都要在�
 
 - **识别靠文件头，不靠扩展名。** `PK` 开头是 OPC 包，再看 `[Content_Types].xml` 判断是文字、表格还是演示；`D0 CF 11 E0` 是 CFB 复合文档（doc / xls / ppt / wps / et / dps，以及加密后的 docx / xlsx / pptx）；`%PDF` 是 PDF；其余按文本处理。扩展名和内容对不上时按内容打开，并提示用户。
 - **CFB 容器**：用 `cfb` crate 读取。.doc 和 .ppt 的解析在 Rust 里没有成熟方案，rwml、litchi、office_oxide 都还在 0.x 早期，先做一次评估：能用就封装，不能用就自己按 [MS-DOC] / [MS-PPT] 规范写读入，范围限定在正文、段落和字符格式、表格、图片、幻灯片里的文本框和图片。WPS 的 wps / et / dps 和 doc / xls / ppt 结构基本一致，用同一套解析，再处理 WPS 的扩展记录。
-- **加密文件**：Office 加密过的 docx / xlsx / pptx 外层是 CFB 包着 `EncryptedPackage`。已实现（`crates/opc/src/crypto.rs`，自行实现 Agile 读写与 Standard 读取）：打开时弹密码框；按产品决定默认不加密保存，标题栏锁形按钮可设置密码，保存时按 Agile AES-256 加密。
+- **加密文件**：加密 OOXML 使用 CFB 包裹 `EncryptedPackage`。实现支持 Agile/Standard 解密与 Agile AES-256 写入；后台解密后按明文 OOXML 内容路由。已加密源默认以明文编辑，但源文件身份会继续受保护：未显式选择有效加密密码时不能覆盖源文件或其别名；敏感文档不写明文恢复副本。加密 Writer 文档的内嵌图片以内存 data URI 保存并在导出时重新嵌入，不写入应用 assets。此处没有独立 Office/WPS 样本互操作验证，不能据此声称外部兼容性已确认。
 - **CSV / TSV**：编码自动检测（UTF-8、带 BOM 的 UTF-8、GBK / GB18030，用 encoding_rs + chardetng），保存时保持原编码；分隔符自动检测（逗号、分号、制表符）；打开时不自动把长数字转成科学计数法、不自动把 `001` 吃成 `1`（Excel 在这点上饱受诟病，WPS 会提示，我们照 WPS 做）。保存时提示只保存当前工作表、格式会丢失。
 - **WPS 生成的 OOXML**：WPS 会写入自己的命名空间和扩展元素，读入时按未知部件透传，不报错、不丢弃。
 - **往返规则**：所有 OOXML 格式里我们不认识的部件和元素原样保留，修改后写回时位置和内容不变。测试语料库要包含 Office、WPS、LibreOffice、Google Docs 导出的文件，每种来源都要覆盖。

@@ -101,7 +101,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-j", FocusSearch, None),
         KeyBinding::new("cmd-f", FindInDoc, None),
         KeyBinding::new("cmd-shift-h", ReplaceInDoc, None),
-        KeyBinding::new("cmd-q", Quit, None),
+        quit_key_binding(),
     ]);
     // macOS app and window keys. ⌥⌘H (隐藏其他) stays with the editor's
     // 应用上次的颜色, the Feishu shortcut; 隐藏其他 is in the menu. On Windows
@@ -131,21 +131,43 @@ pub fn bind_keys(cx: &mut App) {
             });
         }
     });
-    cx.on_action(|_: &Quit, cx| quit(cx));
+    cx.on_action(|_: &Quit, cx| cx.defer(quit));
     crate::modes::bind_keys(cx);
 }
+
+fn quit_key_binding() -> KeyBinding { KeyBinding::new("cmd-q", Quit, None) }
 
 /// 退出: the open document is saved first; when that fails its dialog asks
 /// (重试 / 放弃修改) and quits afterwards. Call it outside any window update
 /// (`cx.defer`): a window on the update stack cannot be asked to save.
 pub fn quit(cx: &mut App) {
+    quit_with_office_guard(cx,false);
+}
+
+pub(crate) fn quit_confirmed_office(cx:&mut App) {
+    quit_with_office_guard(cx,true);
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum OfficeQuitRoute { Prompt, ConfirmedDiscard }
+
+fn office_quit_route(office_discarded:bool)->OfficeQuitRoute {
+    if office_discarded { OfficeQuitRoute::ConfirmedDiscard } else { OfficeQuitRoute::Prompt }
+}
+
+fn quit_with_office_guard(cx: &mut App,office_discarded:bool) {
     let ready = cx
         .windows()
         .into_iter()
         .filter_map(|w| w.downcast::<Workspace>())
-        .map(|w| w.update(cx, |ws, _, cx| ws.save_before(cx, |_, _, cx| cx.defer(quit))).unwrap_or(false))
+        .map(|w| w.update(cx, |ws, _, cx| ws.save_before(cx, move |_, _, cx| cx.defer(move |cx| quit_with_office_guard(cx,office_discarded)))).unwrap_or(false))
         .fold(true, |ready, saved| ready & saved);
-    if ready {
+    if !ready { return; }
+    let office_ready=match office_quit_route(office_discarded) {
+        OfficeQuitRoute::Prompt=>crate::office::request_app_quit(cx),
+        OfficeQuitRoute::ConfirmedDiscard=>crate::office::prepare_confirmed_app_quit(cx),
+    };
+    if office_ready {
         cx.quit();
     }
 }
@@ -1558,5 +1580,25 @@ pub(crate) fn check_save_safety(phase: &str, cx: &mut App) {
         }).unwrap();
         eprintln!("save-safety: PASS; remaining conflict blocked quit; copy preserved; edit after reload saved cleanly");
         for (handle, _) in windows { handle.update(cx, |_, window, _| window.remove_window()).unwrap(); }
+    }
+}
+
+#[cfg(test)]
+mod quit_routing_tests {
+    use super::{office_quit_route,quit_key_binding,OfficeQuitRoute,Quit};
+    use gpui::Keystroke;
+
+    #[test]
+    fn cmd_q_routes_to_the_unscoped_app_quit_action() {
+        let binding=quit_key_binding();
+        assert_eq!(binding.match_keystrokes(&[Keystroke::parse("cmd-q").unwrap()]),Some(false));
+        assert!(binding.predicate().is_none());
+        assert!(binding.action().as_any().is::<Quit>());
+    }
+
+    #[test]
+    fn confirmed_office_discard_skips_a_second_office_prompt() {
+        assert_eq!(office_quit_route(false),OfficeQuitRoute::Prompt);
+        assert_eq!(office_quit_route(true),OfficeQuitRoute::ConfirmedDiscard);
     }
 }

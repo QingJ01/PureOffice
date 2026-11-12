@@ -4,6 +4,7 @@
 
 use crate::model::*;
 use crate::page::PageSetup;
+use base64::Engine as _;
 use std::fmt::Write as _;
 
 pub(crate) mod import;
@@ -781,10 +782,10 @@ impl DocxWriter<'_> {
         s
     }
 
-    /// w:drawing + media registration. `src` may be remote (link only,
-    /// not embedded) or a library path.
+    /// w:drawing + media registration. Remote images stay links; data URIs
+    /// and library paths are embedded.
     fn image(&mut self, b: &Block, src: &str, width: Option<f32>, height: Option<f32>, crop: Option<[f32; 4]>) -> String {
-        if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
+        if src.starts_with("http://") || src.starts_with("https://") {
             // Remote images are not embedded: keep a clickable link.
             let rid = self.rel("hyperlink", src.to_string(), true);
             let ppr = self.ppr(b, None, 0, None);
@@ -792,12 +793,19 @@ impl DocxWriter<'_> {
         }
         let library = crate::store::Store::root_dir();
         let root = self.opts.library_root.unwrap_or(&library);
-        let media = crate::store::export_path_in(root, src)
-            .and_then(|p| crate::store::read_bounded(&p, crate::store::EXPORT_FILE_LIMIT).ok().map(|bytes| (p, bytes)))
-            .and_then(|(p, bytes)| {
-                let (ext, mime, px) = sniff(&p, &bytes)?;
-                Some((ext, mime, px, bytes))
-            });
+        let media = if src.starts_with("data:") {
+            decode_inline_image(src).and_then(|(extension,bytes)| {
+                let path=std::path::PathBuf::from(format!("inline{extension}"));
+                sniff(&path,&bytes).map(|(ext,mime,px)|(ext,mime,px,bytes))
+            })
+        } else {
+            crate::store::export_path_in(root, src)
+                .and_then(|p| crate::store::read_bounded(&p, crate::store::EXPORT_FILE_LIMIT).ok().map(|bytes| (p, bytes)))
+                .and_then(|(p, bytes)| {
+                    let (ext, mime, px) = sniff(&p, &bytes)?;
+                    Some((ext, mime, px, bytes))
+                })
+        };
         let Some((ext, _mime, natural, bytes)) = media else {
             self.missing += 1;
             self.warnings.push(format!("图片未嵌入: {src}"));
@@ -991,7 +999,7 @@ impl DocxWriter<'_> {
             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
             <Default Extension=\"xml\" ContentType=\"application/xml\"/>");
-        for (ext, mime) in [("png", "image/png"), ("jpeg", "image/jpeg"), ("jpg", "image/jpeg"), ("gif", "image/gif"), ("bmp", "image/bmp"), ("webp", "image/webp"), ("tif", "image/tiff"), ("tiff", "image/tiff")] {
+        for (ext, mime) in [("png", "image/png"), ("jpeg", "image/jpeg"), ("jpg", "image/jpeg"), ("gif", "image/gif"), ("bmp", "image/bmp"), ("webp", "image/webp"), ("tif", "image/tiff"), ("tiff", "image/tiff"), ("svg", "image/svg+xml"), ("emf", "image/x-emf"), ("wmf", "image/x-wmf")] {
             if self.images.iter().any(|m| m.name.ends_with(&format!(".{ext}"))) {
                 write!(s, "<Default Extension=\"{ext}\" ContentType=\"{mime}\"/>").unwrap();
             }
@@ -1242,8 +1250,25 @@ fn sniff(path: &std::path::Path, bytes: &[u8]) -> Option<(&'static str, &'static
         Some("bmp") => Some((".bmp", "image/bmp", None)),
         Some("webp") => Some((".webp", "image/webp", None)),
         Some("tif" | "tiff") => Some((".tif", "image/tiff", None)),
+        Some("svg") => Some((".svg", "image/svg+xml", None)),
+        Some("emf") => Some((".emf", "image/x-emf", None)),
+        Some("wmf") => Some((".wmf", "image/x-wmf", None)),
         _ => None,
     }
+}
+
+fn decode_inline_image(src:&str)->Option<(String,Vec<u8>)> {
+    let (header,payload)=src.strip_prefix("data:")?.split_once(',')?;
+    let mut fields=header.split(';');
+    let mime=fields.next()?;
+    if fields.next()?!="base64"||fields.next().is_some() { return None; }
+    let extension=match mime {
+        "image/png"=>".png", "image/jpeg"=>".jpg", "image/gif"=>".gif", "image/bmp"=>".bmp",
+        "image/webp"=>".webp", "image/tiff"=>".tif", "image/svg+xml"=>".svg",
+        "image/x-emf"|"image/emf"=>".emf", "image/x-wmf"|"image/wmf"=>".wmf", _=>return None,
+    };
+    let bytes=base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
+    Some((extension.into(),bytes))
 }
 
 /// First SOF marker's frame size.
@@ -1656,6 +1681,34 @@ mod tests {
         let parts = unzip(&out.bytes);
         assert!(parts["word/document.xml"].contains("<w:drawing>") && parts["word/document.xml"].contains("wp:extent"));
         assert!(parts["[Content_Types].xml"].contains("Extension=\"png\""));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inline_imported_image_survives_docx_export_round_trip() {
+        const PNG:&[u8]=&[
+            0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+            0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1F,0x15,0xC4,
+            0x89,0x00,0x00,0x00,0x0D,0x49,0x44,0x41,0x54,0x78,0x9C,0x62,0x00,0x01,0x00,0x00,
+            0x05,0x00,0x01,0x0D,0x0A,0x2D,0xB4,0x00,0x00,0x00,0x00,0x49,0x45,0x4E,0x44,0xAE,0x42,0x60,0x82,
+        ];
+        let root=std::env::temp_dir().join(format!("pureoffice-inline-image-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/pixel.png"),PNG).unwrap();
+        let doc=Document { blocks:vec![Block::new(BlockKind::Image { src_kind:"path".into(),src:"assets/pixel.png".into(),width:Some(1.),height:Some(1.),caption:None,crop:None,wrap:None },RichText::default())],..Default::default() };
+        let input=export(&doc,&Options { library_root:Some(&root),..Default::default() }).bytes;
+        let imported=import(&input,&ImportOptions::default()).unwrap();
+        assert_eq!(imported.missing,0,"{:?}",imported.warnings);
+        let src=imported.doc.blocks.iter().find_map(|b| match &b.kind { BlockKind::Image { src,.. }=>Some(src.clone()), _=>None }).expect("image missing");
+        assert!(src.starts_with("data:image/png;base64,"));
+        let output=export(&imported.doc,&Options::default());
+        assert_eq!(output.missing,0,"{:?}",output.warnings);
+        let package=pureoffice_opc::Package::read(&output.bytes).unwrap();
+        assert_eq!(package.get("word/media/image1.png"),Some(PNG));
+        let round_trip=import(&output.bytes,&ImportOptions::default()).unwrap();
+        assert_eq!(round_trip.missing,0);
+        let round_trip_src=round_trip.doc.blocks.iter().find_map(|b| match &b.kind { BlockKind::Image { src,.. }=>Some(src), _=>None }).expect("round-trip image missing");
+        assert_eq!(round_trip_src,&src);
         std::fs::remove_dir_all(root).unwrap();
     }
 

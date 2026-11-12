@@ -89,7 +89,7 @@ pub struct SheetView {
     /// A message for the status line (import notes, errors).
     pub note: Option<SharedString>,
     /// Open password for the next save (标题栏 › 加密); xlsx family only.
-    pub password: Option<String>,
+    pub protection: crate::crypt::ProtectionState,
     /// 查找和替换 bar: (find, replace with).
     find: Option<(Entity<TextField>, Entity<TextField>)>,
     /// The last color a 字体颜色 / 填充颜色 face applies.
@@ -313,7 +313,7 @@ impl SheetView {
             f
         });
         let subs = vec![cx.subscribe_in(&field, window, |this, _f, ev: &TextFieldEvent, window, cx| this.on_field(*ev, window, cx))];
-        let mut v = SheetView { password: None, wb, history, field, name_field, name_error:false, mode: Mode::Ready, path, title, dirty: false, save_pending: false, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, filling: None, dlg: None, chart_index: None, chart_drag:None,grid_origin:Rc2::default(), _subs: subs };
+        let mut v = SheetView { protection: crate::crypt::ProtectionState::default(), wb, history, field, name_field, name_error:false, mode: Mode::Ready, path, title, dirty: false, save_pending: false, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, filling: None, dlg: None, chart_index: None, chart_drag:None,grid_origin:Rc2::default(), _subs: subs };
         v._subs.push(name_sub);
         v._subs.push(name_focus);
         let (_, r, c) = v.wb.model.get_selected_cell();
@@ -1429,9 +1429,14 @@ impl SheetView {
 
     fn save_approved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let kind=Self::save_kind(&path);
-        let password=self.password.clone().filter(|_|matches!(kind,FileKind::Xlsx|FileKind::Xlsm|FileKind::Xltx));
-        match self.wb.save(kind).map_err(|e| e.to_string()).map(|b|crate::crypt::seal(b,password.as_deref())).and_then(|b| pureoffice_core::store::write_atomic(&path,&b).map_err(|e| e.to_string())) {
+        let password=self.protection.output_password(kind);
+        let result=self.wb.save(kind).map_err(|e| e.to_string()).map(|b|crate::crypt::seal(b,password)).and_then(|b| {
+            self.protection.authorize_save(&path,kind)?;
+            pureoffice_core::store::write_atomic(&path,&b).map_err(|e|e.to_string())
+        });
+        match result {
             Ok(()) => {
+                if let Err(e)=self.protection.saved(&path,kind) { self.note=Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()); cx.notify(); return; }
                 self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.path = Some(path);
                 self.wb.kind = kind;
@@ -1487,10 +1492,11 @@ impl DocView for SheetView {
     fn can_encrypt(&self, _cx: &App) -> bool {
         self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "xlsx" | "xlsm" | "xltx"))
     }
-    fn encrypted(&self, _cx: &App) -> bool { self.password.is_some() }
+    fn encrypted(&self, _cx: &App) -> bool { self.protection.encrypted() }
+    fn recovery_sensitive(&self, _cx: &App) -> bool { self.protection.sensitive() }
     fn set_password(&mut self, password: Option<String>, cx: &mut Context<Self>) {
-        if self.password != password {
-            self.password = password;
+        if self.protection.password() != password.as_deref() {
+            self.protection.set_password(password);
             self.notify_changed(cx);
         }
     }
@@ -1498,11 +1504,16 @@ impl DocView for SheetView {
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let blank = || crate::settings::tr("工作簿1", "Book 1").to_string();
         match open {
-            DocOpen::File(p) => {
+            DocOpen::File(_) | DocOpen::DecryptedFile { .. } => {
+                let (p, opened) = match crate::office::read_docopen_file(open) {
+                    Ok(file) => file,
+                    Err(e) => { let mut v = Self::build(Workbook::new(&blank()), None, blank(), window, cx); v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into()); return v; }
+                };
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank);
-                let (bytes, decrypted) = crate::crypt::read(p).unwrap_or_default();
-                let kind = pureoffice_opc::sniff(&bytes, p.extension().and_then(|e| e.to_str()).unwrap_or(""));
-                match Workbook::open(&bytes, kind, &name) {
+                let bytes = opened.bytes.as_slice();
+                let decrypted = opened.protected_origin.is_some();
+                let kind = opened.kind.unwrap_or_else(|| pureoffice_opc::sniff(bytes, p.extension().and_then(|e| e.to_str()).unwrap_or("")));
+                match Workbook::open(bytes, kind, &name) {
                     Ok(mut wb) => {
                         let legacy = !kind.writable();
                         let template_copy = kind == FileKind::Xltx;
@@ -1514,7 +1525,8 @@ impl DocView for SheetView {
                         if template_copy {
                             wb.kind = FileKind::Xlsx;
                         }
-                        let mut v = Self::build(wb, (!legacy && !template_copy).then(|| p.clone()), title, window, cx);
+                let mut v = Self::build(wb, (!legacy && !template_copy).then(|| p.clone()), title, window, cx);
+                        v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
                         if template_copy {
                             v.note = Some(crate::settings::tr("模板已作为新工作簿打开；保存将创建 .xlsx 副本，原 XLTX 不会被修改。", "Template opened as a new workbook; saving creates an .xlsx copy and leaves the original XLTX unchanged.").into());
                         } else if legacy {
@@ -1530,6 +1542,7 @@ impl DocView for SheetView {
                     }
                     Err(e) => {
                         let mut v = Self::build(Workbook::new(&name), None, name, window, cx);
+                        v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
                         v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into());
                         v
                     }
@@ -1562,7 +1575,8 @@ impl DocView for SheetView {
         if self.save_pending {return;}
         self.commit(cx);
         let needs_xlsx=(!self.wb.charts.is_empty() || !self.wb.pivots.is_empty()) && !matches!(self.wb.kind,FileKind::Xlsx|FileKind::Xlsm|FileKind::Xltx);
-        if !as_copy && !needs_xlsx && let Some(p) = self.path.clone() {
+        let protected_target=self.path.as_ref().is_some_and(|p|self.protection.is_protected_path(p)&&self.protection.output_password(Self::save_kind(p)).is_none());
+        if !as_copy && !needs_xlsx && !protected_target && let Some(p) = self.path.clone() {
             return self.save_to(p, window, cx);
         }
         let stem = self.title.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| self.title.clone());
@@ -1610,6 +1624,7 @@ impl DocView for SheetView {
     }
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
+        if self.protection.sensitive() { return None; }
         self.wb.save(backup_kind(self.wb.has_macros())).ok()
     }
 

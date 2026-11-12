@@ -36,8 +36,9 @@ PureOffice 原本是一个 GPUI 分页写作器，现在正改造成 Office 365�
 ## 加密文档
 
 - 引擎在 `crates/opc/src/crypto.rs`：读 Agile（Office 2010 起，AES + SHA-1/256/384/512）和 Standard（Office 2007，AES-ECB + SHA-1）；写 Agile AES-256 / SHA-512、10 万次迭代，带完整性 HMAC 和 `\x06DataSpaces` 流。往返、错误密码和 HMAC 有单元测试；**没有用 Office/WPS 或其他实现交叉验证过**，Standard 读取也没有真实样本测试。
-- 打开：`OfficeWindow::open_path` 识别到加密 OOXML 时弹出密码框，解密后的字节经 `src/crypt.rs::park` 交给组件的 `crypt::read`。按产品决定，已加密文件打开后**默认不加密保存**，提示条会说明。
-- 加密：标题栏右侧的锁形按钮（仅 docx / xlsx / pptx 系列可用）设置、修改或移除打开密码，`DocView::set_password` 记在文档上，保存时由 `crypt::seal` 加密。设置了密码的文档不写崩溃恢复副本（恢复副本是明文）。
+- 打开：加密 CFB 文件在后台读取、解密并按解密后的 OOXML 内容路由；结果携带源文件身份，不经全局明文缓存。按产品决定，已加密文件打开后**默认不加密保存**，但未显式设置有效密码时不能覆盖受保护源文件或其文件别名。
+- 加密：标题栏锁形按钮（docx / xlsx / pptx 系列）设置、修改或移除下一次保存使用的密码。恢复副本为明文：加密源和启用密码后的文档不生成明文恢复副本；启用保护时仅清理当前标签自己的历史恢复文件，失败会阻止关闭／退出并显示错误。加密 Writer 文档的内嵌图片在内存中保留为 data URI，导出时重新嵌入，不写入应用 assets。关闭有未保存保护内容的标签会提示保存、丢弃或取消。
+- 边界：支持实现中的 Agile/Standard 读取与 Agile 写入；这不等于已通过独立 Office/WPS 样本互操作验证。加密格式覆盖、标准加密变体及外部兼容性仍需独立样本验证。
 
 ## 当前剩余差距（对照 pureoffice-remaining-audit.md）
 
