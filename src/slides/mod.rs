@@ -1850,6 +1850,11 @@ pub(crate) fn rgb_of(c: u32) -> Hsla {
     rgb(c & 0xFFFFFF).into()
 }
 
+/// A button on the presenter view's dark panel.
+fn presenter_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div().id(id).h(px(32.)).px(px(14.)).flex().items_center().rounded(px(4.)).cursor_pointer().text_size(px(13.)).text_color(gpui::white()).bg(hsla(0., 0., 1., 0.1)).hover(|s| s.bg(hsla(0., 0., 1., 0.18))).active(|s| s.bg(hsla(0., 0., 1., 0.24))).child(label)
+}
+
 #[cfg(test)]
 mod rotation_tests {
     use super::Drag;
@@ -1867,9 +1872,4 @@ mod rotation_tests {
             assert!((drag.degrees(at(angle+43.),true).unwrap()-(angle+45.).rem_euclid(360.)).abs()<0.001);
         }}}
     }
-}
-
-/// A button on the presenter view's dark panel.
-fn presenter_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div().id(id).h(px(32.)).px(px(14.)).flex().items_center().rounded(px(4.)).cursor_pointer().text_size(px(13.)).text_color(gpui::white()).bg(hsla(0., 0., 1., 0.1)).hover(|s| s.bg(hsla(0., 0., 1., 0.18))).active(|s| s.bg(hsla(0., 0., 1., 0.24))).child(label)
 }

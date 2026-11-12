@@ -523,8 +523,28 @@ pub async fn print_pdf(path: PathBuf, title: String, parent: usize, cx: &mut Asy
     }
     #[cfg(not(any(target_os = "macos",target_os = "windows")))]
     {
-        let _ = (path, title, parent, cx);
-        Err(crate::settings::text("当前系统不支持").into())
+        let _ = parent;
+        cx.background_executor().spawn(async move { lp(&path, &title) }).await
+    }
+}
+
+/// Linux and other Unix: hand the PDF to CUPS with `lp` (the default
+/// printer, one copy). `lp` spools a copy before it exits, so the caller
+/// may delete the file afterwards.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn lp(path: &std::path::Path, title: &str) -> Result<(), String> {
+    let out = std::process::Command::new("lp").arg("-t").arg(title).arg("--").arg(path).output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            crate::settings::tr("找不到打印命令 lp，请安装 CUPS 后重试", "The lp print command was not found; install CUPS and try again").to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if msg.is_empty() { crate::settings::tr("打印失败：没有可用的默认打印机", "Printing failed: no default printer").to_string() } else { msg })
     }
 }
 

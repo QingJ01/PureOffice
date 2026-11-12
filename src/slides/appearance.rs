@@ -61,7 +61,7 @@ impl SlidesView {
         let angle=self.gradient_field(num(base.angle),window,cx);
         let focus=std::array::from_fn(|i|self.gradient_field(num(base.focus[i]*100.),window,cx));
         let hex=self.gradient_field(format!("{:06X}",base.stops.first().map(|s|s.0).unwrap_or(0)),window,cx);
-        self._subs.push(cx.subscribe_in(&hex,window,|v,f,ev,_,cx|if matches!(ev,TextFieldEvent::Changed) {if let Some(c)=fd::parse_hex(&f.read(cx).text)&&let Some(d)=&mut v.gradient_dialog&&let Some(s)=d.stops.get_mut(d.sel) {s.color=c;cx.notify();}}));
+        self._subs.push(cx.subscribe_in(&hex,window,|v,f,ev,_,cx|if matches!(ev,TextFieldEvent::Changed)&&let Some(c)=fd::parse_hex(&f.read(cx).text)&&let Some(d)=&mut v.gradient_dialog&&let Some(s)=d.stops.get_mut(d.sel) {s.color=c;cx.notify();}));
         let mode=if !base.radial {0} else if base.path_kind=="rect" {2} else {1};
         let mut d=Dialog {mode,scaled:base.scaled,rotate:base.rotate_with_shape,base,stops,sel:0,hex,angle,focus,initial:Default::default(),target,error:None};
         d.initial=d.texts(cx);
@@ -143,8 +143,8 @@ impl SlidesView {
             body=body.child(fd::field(tr("中心位置（距各边）","Center inset from each edge"),row));
         }
         body=body.child(div().flex().flex_wrap().gap_x(px(20.))
-                .child(fd::checkbox("gradient-rotate",tr("随形状旋转","Rotate with shape"),d.rotate,F).on_click(cx.listener(|v,_,_,cx| {if let Some(d)=&mut v.gradient_dialog {d.rotate=!d.rotate;}cx.notify();})))
-                .child(fd::checkbox("gradient-scaled",tr("随形状缩放","Scale with shape"),d.scaled,F).on_click(cx.listener(|v,_,_,cx| {if let Some(d)=&mut v.gradient_dialog {d.scaled=!d.scaled;}cx.notify();}))))
+                .child(fd::checkbox("gradient-rotate",tr("随形状旋转","Rotate with shape"),d.rotate,F).on_click(cx.listener(|v,_,_,cx| {if let Some(d)=&mut v.gradient_dialog {d.rotate = !d.rotate;}cx.notify();})))
+                .child(fd::checkbox("gradient-scaled",tr("随形状缩放","Scale with shape"),d.scaled,F).on_click(cx.listener(|v,_,_,cx| {if let Some(d)=&mut v.gradient_dialog {d.scaled = !d.scaled;}cx.notify();}))))
             .children(d.error.as_ref().map(|e|fd::error(fd::bi(e))));
         let card=fd::card("gradient-dialog").w(px(560.)).max_h_full()
             .child(fd::header(tr("渐变填充","Gradient fill"),cx.listener(|v,_,w,cx|v.close_gradient(w,cx))))

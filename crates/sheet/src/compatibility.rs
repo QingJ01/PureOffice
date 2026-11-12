@@ -7,6 +7,7 @@ impl Workbook {
     pub fn compatibility_report(&self, kind: FileKind) -> Report {
         use FileKind::*;
         let mut r=Report::default();
+        if self.date1904_converted {r.add("sheet.date1904","此文件原为 1904 日期系统，已换算为 1900 系统：日期显示不变，保存后按 1900 系统存储；公式中直接写的日期序列号不会换算","This file used the 1904 date system and was converted to 1900: dates look the same and are saved in the 1900 system; serial numbers typed directly into formulas are not converted",false);}
         for warning in crate::pivot::foreign_warnings(self) {r.add_detail("sheet.pivots",format!("外部透视表：{warning}"),warning,false);}
         if let Source::Legacy {filters_lost,conditional_lost}=&self.source {
             if *filters_lost {r.add("sheet.filters","源 XLS 包含未能完整读入的筛选条件；行隐藏状态保留","Source XLS contains filter criteria that could not be fully imported; hidden rows are retained",false);}

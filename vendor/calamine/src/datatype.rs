@@ -721,6 +721,11 @@ impl ExcelDateTime {
         matches!(self.datetime_type, ExcelDateTimeType::TimeDelta)
     }
 
+    /// True if the serial counts from the 1904 epoch (PureOffice patch).
+    pub fn is_1904(&self) -> bool {
+        self.is_1904
+    }
+
     /// True if excel datetime has datetime format (not duration)
     pub fn is_datetime(&self) -> bool {
         matches!(self.datetime_type, ExcelDateTimeType::DateTime)

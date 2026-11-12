@@ -30,7 +30,7 @@ pub fn read(w: &mut Workbook, bytes: &[u8], kind: FileKind) -> Result<(), Error>
                         Data::Float(f) => f.to_string(),
                         Data::Int(n) => n.to_string(),
                         Data::Bool(b) => if *b { "TRUE".into() } else { "FALSE".into() },
-                        Data::DateTime(d) => d.as_f64().to_string(),
+                        Data::DateTime(d) => (d.as_f64() + if d.is_1904() && d.is_datetime() { crate::date_system::EPOCH_GAP } else { 0. }).to_string(),
                         Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
                         Data::Error(e) => format!("{e}"),
                     };

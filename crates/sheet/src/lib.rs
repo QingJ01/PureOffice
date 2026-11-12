@@ -61,7 +61,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Unsupported(k) => write!(f, "unsupported spreadsheet format: {}", k.ext()),
-            Error::UnsupportedDateSystem => f.write_str("unsupported workbook date system (1904): dates cannot be safely interpreted / 不支持 1904 工作簿日期系统：无法安全解释日期序列"),
+            Error::UnsupportedDateSystem => f.write_str("unsupported workbook date system / 不支持的工作簿日期系统"),
             Error::InvalidDateSystem => f.write_str("invalid workbook date-system metadata / 工作簿日期系统元数据无效"),
             Error::Corrupt(e) => write!(f, "damaged spreadsheet: {e}"),
             Error::Encrypted => write!(f, "the workbook is password protected"),
@@ -94,12 +94,15 @@ pub struct Workbook {
     pub print_dirty: HashSet<String>,
     pub charts: Vec<ChartObject>,
     pub pivots: Vec<pivot::Pivot>,
+    /// Opened from a 1904 workbook and converted to the 1900 date system;
+    /// the next save says so (cleared by the view once saved).
+    pub date1904_converted: bool,
 }
 
 impl Workbook {
     pub fn new(name: &str) -> Workbook {
         let model = UserModel::new_empty(Box::leak(name.to_string().into_boxed_str()), LOCALE, TZ, LANG).expect("empty workbook");
-        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new(), charts: vec![], pivots: vec![] }
+        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new(), charts: vec![], pivots: vec![], date1904_converted: false }
     }
 
     /// Open `bytes` as `kind` (from [`pureoffice_opc::sniff`]).
@@ -107,8 +110,11 @@ impl Workbook {
         use FileKind::*;
         match kind {
             Xlsx | Xlsm | Xltx => {
-                let pkg = Package::read(bytes).map_err(|e| Error::Corrupt(e.to_string()))?;
-                date_system::validate(&pkg)?;
+                let mut pkg = Package::read(bytes).map_err(|e| Error::Corrupt(e.to_string()))?;
+                let date1904 = date_system::validate(&pkg)?;
+                if date1904 {
+                    date_system::clear_flag(&mut pkg);
+                }
                 let mut wb = ironcalc::import::load_from_xlsx_bytes(bytes, name, LOCALE, TZ).map_err(|e| Error::Corrupt(e.to_string()))?;
                 preserve::restore_border_styles(&pkg, &mut wb)?;
                 preserve::restore_cf_styles(&pkg, &mut wb)?;
@@ -135,7 +141,10 @@ impl Workbook {
                 }
                 let charts = charts::read(&pkg);
                 let pivots = pivot::read(&pkg);
-                let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), charts, pivots };
+                let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), charts, pivots, date1904_converted: date1904 };
+                if date1904 {
+                    date_system::shift_dates(&mut workbook);
+                }
                 charts::format_loaded_categories(&mut workbook);
                 Ok(workbook)
             }

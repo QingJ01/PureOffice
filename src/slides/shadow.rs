@@ -86,7 +86,7 @@ impl SlidesView {
                 .child(div().flex().gap(px(12.)).child(num("水平缩放","Scale X",5,"%")).child(num("垂直缩放","Scale Y",6,"%")))
                 .child(div().flex().gap(px(12.)).child(num("水平斜切","Skew X",7,"°")).child(num("垂直斜切","Skew Y",8,"°")))
                 .child(fd::field(tr("对齐","Alignment"),div().flex().child(grid)))
-                .child(fd::checkbox("shadow-rotate",tr("随形状旋转","Rotate with shape"),d.rotate,F).on_click(cx.listener(|v,_,_,cx| {if let Some(d)=&mut v.shadow_dialog {d.rotate=!d.rotate;}cx.notify();})));
+                .child(fd::checkbox("shadow-rotate",tr("随形状旋转","Rotate with shape"),d.rotate,F).on_click(cx.listener(|v,_,_,cx| {if let Some(d)=&mut v.shadow_dialog {d.rotate = !d.rotate;}cx.notify();})));
         } else {body=body.child(fd::hint(tr("内部阴影始终随形状旋转，不使用缩放和斜切。","An inner shadow always rotates with the shape and has no scale or skew.")));}
         body=body.children(d.error.as_ref().map(|e|fd::error(fd::bi(e))));
         let card=fd::card("shadow-dialog").w(px(520.)).max_h_full()

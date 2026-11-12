@@ -70,6 +70,8 @@ diff -ru $R/calamine-0.38.0/src vendor/calamine/src
 |---|---|---|
 | `src/xls.rs` | 修正 BIFF8 `PtgRef`/`PtgArea` 的 `ColRelU` 绝对标志；同一工作簿、单一工作表的 BIFF8 `PtgRef3d`/`PtgArea3d` 按 `RgceLoc` 解码行列并经 XTI 的 `itab_first` 找工作表，按需引用/转义工作表名；为 BIFF8 这四种操作数增加最小长度检查。BIFF2–5 解码路径保持上游实现 | 保留 XLS 混合绝对引用、整行/整列引用、中文及含空格/撇号工作表名和单表 3D 引用；不扩展跨工作表范围或外部工作簿引用 |
 
+`src/datatype.rs` 为 `ExcelDateTime` 增加公开的 `is_1904()`：旧格式读入层需要知道序列号的纪元，才能把 1904 日期系统的日期换算到 1900 系统（时长不换算）。
+
 ## 删掉的上游文件
 
 `gpui/examples/image/black-cat-typing.gif`（4.3 MB）只在 `examples/gif_viewer.rs` 和 `examples/opacity.rs` 里用到，这两个示例不参与本项目的构建；为了减小仓库体积删掉了。

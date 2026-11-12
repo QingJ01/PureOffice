@@ -1432,6 +1432,7 @@ impl SheetView {
                 self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.path = Some(path);
                 self.wb.kind = kind;
+                self.wb.date1904_converted = false;
                 self.dirty = false;
                 self.note = None;
                 cx.emit(DocViewEvent::Saved);
@@ -1507,6 +1508,8 @@ impl DocView for SheetView {
                             v.note = Some(crate::settings::tr("兼容模式：保存时将另存为 .xlsx（单元格格式未导入）", "Compatibility mode: saves as .xlsx (cell formatting was not imported)").into());
                         } else if kind == FileKind::Xls {
                             v.note = Some(crate::settings::tr("XLS 兼容模式：保存前会提示已识别的损失", "XLS compatibility mode: identified losses are shown before saving").into());
+                        } else if v.wb.date1904_converted {
+                            v.note = Some(crate::settings::tr("此文件使用 1904 日期系统，已换算为 1900 系统显示；保存后按 1900 系统存储", "This file uses the 1904 date system and was converted to 1900; it saves in the 1900 system").into());
                         }
                         v
                     }

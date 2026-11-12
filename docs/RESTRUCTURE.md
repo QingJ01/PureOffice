@@ -260,7 +260,7 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 
 包含图表／透视的表格必须使用 XLSX 系列格式，包含图表／图示的演示必须使用 PPTX 系列格式；不静默写入丢失对象的旧格式。
 
-Sheet 日期系统安全的 macOS 原生检查使用上述合成夹具：1904 工作簿显示双语不支持状态，且无绑定表格的空白回退；Cmd-S 后由 AXCancel 取消保存面板，未产生文件。1900 工作簿将 B2 从 10 改为 11，Undo 恢复 10、Redo 恢复 11，另存并新进程读回；B2=11、原始数值 serial 0／1／1462 和 workbookPr date1904=0 均保留。三个测试进程无错误并已关闭。证据位于 `/Users/devin/.devin-files/date-system-native/run primary`，录屏为 `/Users/devin/screencasts/date-system-native/date-system-native-edited.mp4`。保存面板被 harness 浮窗遮挡，结果由 AX 检查而非像素确认；夹具使用 General 格式数值，不验证日期格式显示。
+Sheet 日期系统：1904 工作簿现在打开时换算为 1900 系统（见 HANDOFF「当前剩余差距」第 3 条）；以下是换算实现之前的原生检查记录，1904 部分已过时。旧记录：1904 工作簿显示双语不支持状态，且无绑定表格的空白回退；Cmd-S 后由 AXCancel 取消保存面板，未产生文件。1900 工作簿将 B2 从 10 改为 11，Undo 恢复 10、Redo 恢复 11，另存并新进程读回；B2=11、原始数值 serial 0／1／1462 和 workbookPr date1904=0 均保留。三个测试进程无错误并已关闭。证据位于 `/Users/devin/.devin-files/date-system-native/run primary`，录屏为 `/Users/devin/screencasts/date-system-native/date-system-native-edited.mp4`。保存面板被 harness 浮窗遮挡，结果由 AX 检查而非像素确认；夹具使用 General 格式数值，不验证日期格式显示。
 
 GFM 原生 QA 批次编号 630（非自动化测试总数）覆盖真实可编辑的对齐 escaped-pipe 表格（Count 2→3）、Before 标题、嵌套任务即时撤销／重做、惰性 raw marker 应用／撤销／重做／取消；新 .md 保存后新进程打开，script/style 除有意 marker 外精确保留，普通重启恢复通过。它不代表 HTML 视觉渲染验收。
 
@@ -272,7 +272,7 @@ crash630 原生批次在五个标签均有脏改动、且确认五份定时快�
 
 ### 其他组件与跨平台状态
 
-- 打印预览已做（writer/sheet/slides/pdf 共用 `src/print_preview.rs`；macOS 使用 PDFKit，Windows 有打印后端；Linux 实际打印仍未实现或验收）。
+- 打印预览已做（writer/sheet/slides/pdf 共用 `src/print_preview.rs`；macOS 使用 PDFKit，Windows 有打印后端，Linux 经 CUPS `lp` 打印到默认打印机；Linux 未实机验收）。
 - PDF 阅读器：文字搜索、跨页选择、双击选词、页旋转／删除／重排／合并／提取／拆分；高亮、下划线、便签和手绘写入原生批注与外观流，窗格可删除／编辑便签并撤销重做；支持只读本地目录书签。macOS 原生验收覆盖四类批注、保存后与新进程读回、90°／180°基线、滚动命中、保存失败保护及崩溃恢复副本。引擎测试还覆盖 270°／文字矩阵旋转、未知批注透传与外观、间接数组、畸形输入及循环书签；外部 URI 不导航。剩：无 ToUnicode 字体／扫描件无文字层，OCR 不在当前能力内；外部软件和真实打印未验证。
 - 笔记库停用代码已清理（`#[allow(dead_code)]` 摘除，`Workspace::new`/`DocOpen::path` 等删除）。
 - 深色模式：已做。设置 › 外观可选跟随系统 / 浅色 / 深色（`settings::sync_dark` → `theme::set_dark`）；外壳用 `fluent::*` 的 Fluent 2 深色 token（窗口 0x1F1F1F、卡片 0x2D2D2D），文档内容经 `theme::adapt` 自动反相，纸面仍白。细节：对话框「×」走 `fluent::hover/pressed`（浅色 0xF0F0F0/0xE0E0E0 ↔ 深色 0x383838/0x4D4D4D）、说明文字走 `c(0x999999)` 适配、stub 占位页和 writer 纸面一样在 `theme::light` 区、toast 深色取 0x3B3B3B。截图见 docs/screenshots/dark/（d* 系列：首页 / Ribbon / 查找栏；m* 系列为旧笔记 UI）。
