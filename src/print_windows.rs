@@ -55,7 +55,7 @@ fn spool(handle: usize,pdf: &pureoffice_pdf::Pdf,title: &str,ranges: &[(u32,u32)
     let info=DOCINFOW { cbSize:std::mem::size_of::<DOCINFOW>() as i32,lpszDocName:PCWSTR(name.as_ptr()),..Default::default() };
     unsafe {
         if StartDocW(job.dc,&info)<=0 { return Err("Printer could not start the document".into()); } job.started=true;
-        let paper=(GetDeviceCaps(job.dc,HORZRES),GetDeviceCaps(job.dc,VERTRES));
+        let paper=(GetDeviceCaps(Some(job.dc),HORZRES),GetDeviceCaps(Some(job.dc),VERTRES));
         let _=SetStretchBltMode(job.dc,HALFTONE); let _=SetBrushOrgEx(job.dc,0,0,None);
         for ix in pages {
             let (w,h)=pdf.pages[ix]; let scale=raster_scale(w,h).ok_or("Invalid PDF page size")?;
