@@ -605,6 +605,7 @@ mod tests {
         doc.pages.push(doc.pages[0].clone());
         if !SUPPORTED {
             assert!(render(&doc).is_err());
+            #[cfg(target_os = "macos")]
             return;
         }
         #[cfg(target_os = "macos")]
