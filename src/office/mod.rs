@@ -24,7 +24,7 @@ pub use stub::StubDoc;
 
 use crate::theme::{self, Theme, craft, c};
 use crate::fluent;
-use crate::ui::{TipExt, TitleBarExt, icon, ui_text};
+use crate::ui::{TipExt, TitleBarExt, ui_text};
 use gpui::{prelude::FluentBuilder, *};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -1161,201 +1161,58 @@ impl OfficeWindow {
         None
     }
 
-    /// The small × used at the top-right of the About / 快捷键 cards.
-    fn card_close(id: &'static str, cx: &mut Context<Self>, close: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> Stateful<Div> {
-        div()
-            .id(id)
-            .size(px(20.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .cursor_pointer()
-            .bg(fluent::hover())
-            .hover(|d| d.bg(fluent::pressed()))
-            .on_click(cx.listener(move |w, _, _, cx| {
-                close(w, cx);
-                cx.notify();
-            }))
-            .child(icon("search-clear", 10., Theme::text_caption()))
-    }
-
-    /// The blue "关闭" pinned to a card's bottom-right corner (dlg-about).
-    fn card_dismiss(id: &'static str, cx: &mut Context<Self>, close: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> Stateful<Div> {
-        div()
-            .id(id)
-            .h(px(32.))
-            .px(px(22.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .bg(c(craft::B500))
-            .text_color(c(0xffffff))
-            .text_size(px(13.))
-            .on_click(cx.listener(move |w, _, _, cx| {
-                close(w, cx);
-                cx.notify();
-            }))
-            .child(crate::settings::tr("关闭", "Close"))
-    }
-
-    /// dlg-about.png: title bar + icon/name/version row + one-line description,
-    /// MIT license line, blue 关闭 bottom-right.
+    /// About: icon, name, version, license; one 关闭.
     fn about_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(400.))
-            .rounded(px(14.))
-            .bg(theme::raised(c(0xffffff)))
-            .shadow_lg()
-            .flex()
-            .flex_col()
+        let tr = crate::settings::tr;
+        crate::fd::card("about-card")
+            .w(px(420.))
+            .child(crate::fd::header(tr("关于 PureOffice", "About PureOffice"), cx.listener(|w, _, _, cx| { w.about = false; cx.notify(); })))
             .child(
-                div()
-                    .w_full()
-                    .pl(px(24.))
-                    .pr(px(14.))
-                    .pt(px(18.))
-                    .pb(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(crate::ui::list_line())
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(crate::settings::tr("关于 PureOffice", "About PureOffice")))
-                    .child(Self::card_close("about-x", cx, |w, _| w.about = false)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(16.))
-                    .px(px(24.))
-                    .pt(px(20.))
-                    .child(img(about_icon()).size(px(64.)).flex_shrink_0())
+                crate::fd::body()
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(APP_NAME))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(c(0x999999))
-                                    .child(crate::localized_format!("文字文稿 · 版本 {}", "Word · Version {}", env!("CARGO_PKG_VERSION"))),
-                            ),
-                    ),
+                        div().flex().items_center().gap(px(16.))
+                            .child(img(about_icon()).size(px(64.)).flex_shrink_0())
+                            .child(div().flex().flex_col().gap(px(4.))
+                                .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(APP_NAME))
+                                .child(crate::fd::hint(crate::localized_format!("办公套件 · 版本 {}", "Office suite · Version {}", env!("CARGO_PKG_VERSION"))))),
+                    )
+                    .child(div().text_size(px(13.)).child(tr("一个窗口里的文字、表格、演示、PDF 和 Markdown。", "Documents, spreadsheets, presentations, PDF and Markdown in one window.")))
+                    .child(crate::fd::hint("MIT License")),
             )
-            .child(
-                div()
-                    .px(px(24.))
-                    .pt(px(14.))
-                    .pb(px(4.))
-                    .text_size(px(13.))
-                    .text_color(Theme::text())
-                    .child(crate::settings::tr("基于 pureoffice 编辑器内核的办公文档套件。", "An office document suite built on the pureoffice editor core.")),
-            )
-            .child(
-                div()
-                    .px(px(24.))
-                    .pt(px(6.))
-                    .text_size(px(11.))
-                    .text_color(c(0x999999))
-                    .child("MIT License"),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .px(px(24.))
-                    .pb(px(18.))
-                    .flex()
-                    .justify_end()
-                    .child(Self::card_dismiss("about-close", cx, |w, _| w.about = false)),
-            )
+            .child(crate::fd::footer().child(crate::fd::secondary("about-close", tr("关闭", "Close")).on_click(cx.listener(|w, _, _, cx| { w.about = false; cx.notify(); }))))
     }
 
-    /// 帮助 › 键盘快捷键: the same card shape as About, rows grouped 编辑/格式/视图/窗口.
+    /// 帮助 › 键盘快捷键: groups of (keys, action) rows.
     fn shortcuts_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let caption = c(0x999999);
-        let mut rows = div().flex().flex_col().gap(px(2.)).pb(px(8.));
+        let mut rows = div().flex().flex_col().gap(px(2.));
         for (group, entries) in SHORTCUT_GROUPS {
-            rows = rows.child(Self::heading(group, group));
+            rows = rows.child(crate::fd::section(crate::settings::label(group)).pt(px(10.)).pb(px(4.)));
             for (keys, zh, en) in *entries {
                 rows = rows.child(
-                    div()
-                        .px(px(24.))
-                        .h(px(24.))
-                        .flex()
-                        .items_center()
-                        .child(div().w(px(120.)).flex_shrink_0().text_size(px(12.)).text_color(caption).child(*keys))
-                        .child(div().text_size(px(13.)).text_color(Theme::text()).child(crate::settings::tr(zh, en))),
+                    div().h(px(28.)).flex().items_center().justify_between().border_b_1().border_color(fluent::divider())
+                        .child(div().text_size(px(13.)).child(crate::settings::tr(zh, en)))
+                        .child(div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(fluent::window_bg()).border_1().border_color(fluent::divider()).text_size(px(12.)).text_color(fluent::text_secondary()).child(*keys)),
                 );
             }
         }
-        div()
+        crate::fd::card("shortcuts-card")
             .w(px(440.))
-            .rounded(px(14.))
-            .bg(theme::raised(c(0xffffff)))
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .w_full()
-                    .pl(px(24.))
-                    .pr(px(14.))
-                    .pt(px(18.))
-                    .pb(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(crate::ui::list_line())
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(crate::settings::tr("键盘快捷键", "Keyboard Shortcuts")))
-                    .child(Self::card_close("shortcuts-x", cx, |w, _| w.shortcuts = false)),
-            )
-            .child(div().max_h(px(460.)).id("shortcuts-scroll").overflow_y_scroll().pt(px(8.)).child(rows))
+            .max_h(px(560.))
+            .child(crate::fd::header(crate::settings::tr("键盘快捷键", "Keyboard Shortcuts"), cx.listener(|w, _, _, cx| { w.shortcuts = false; cx.notify(); })))
+            .child(div().id("shortcuts-scroll").flex_1().min_h_0().overflow_y_scroll().px(px(24.)).pb(px(20.)).child(rows))
     }
 
     fn confirm_card(&self, message: String, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(360.))
-            .rounded(px(12.))
-            .bg(theme::raised(c(0xffffff)))
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .p(px(20.))
-            .child(div().text_size(px(14.)).text_color(Theme::text()).child(ui_text(message)))
+        let tr = crate::settings::tr;
+        crate::fd::card("quit-card")
+            .w(px(420.))
+            .child(crate::fd::header(tr("退出 PureOffice", "Quit PureOffice"), cx.listener(|w, _, _, cx| { w.confirm_quit = false; cx.notify(); })))
+            .child(crate::fd::body().child(div().text_size(px(13.)).child(ui_text(message))).child(crate::fd::hint(tr("不保存的更改会丢失；恢复副本会保留到下次启动。", "Unsaved changes will be lost; recovery copies are kept until the next launch."))))
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(ghost_btn("quit-cancel", crate::settings::tr("取消", "Cancel"), cx.listener(|w, _, _, cx| {
-                        w.confirm_quit = false;
-                        cx.notify();
-                    })))
-                    .child(ghost_btn("quit-discard", crate::settings::tr("不保存", "Don't Save"), cx.listener(|w, _, _, cx| w.quit_without_saving(cx))))
-                    .child(
-                        div()
-                            .id("quit-save")
-                            .h(px(28.))
-                            .px(px(14.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .bg(c(craft::B500))
-                            .text_color(c(0xffffff))
-                            .text_size(px(12.))
-                            .on_click(cx.listener(|w, _, window, cx| w.quit_save_all(window, cx)))
-                            .child(crate::settings::tr("全部保存", "Save All")),
-                    ),
+                crate::fd::footer()
+                    .child(crate::fd::secondary("quit-discard", tr("不保存", "Don't Save")).on_click(cx.listener(|w, _, _, cx| w.quit_without_saving(cx))))
+                    .child(crate::fd::secondary("quit-cancel", tr("取消", "Cancel")).on_click(cx.listener(|w, _, _, cx| { w.confirm_quit = false; cx.notify(); })))
+                    .child(crate::fd::primary("quit-save", tr("全部保存", "Save All"), pureoffice_opc::Family::Writer).on_click(cx.listener(|w, _, window, cx| w.quit_save_all(window, cx)))),
             )
     }
 }
@@ -1441,28 +1298,7 @@ const SHORTCUT_GROUPS: &[(&str, &[(&str, &str, &str)])] = &[
 
 /// The dim mask behind a centered card (same shape as transfer.rs's mask).
 fn mask(dialog: impl IntoElement) -> AnyElement {
-    deferred(div().absolute().inset_0().flex().items_center().justify_center().bg(crate::ui::scrim()).child(dialog)).into_any_element()
-}
-
-fn ghost_btn(
-    id: &'static str,
-    label: &'static str,
-    on: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(28.))
-        .px(px(14.))
-        .flex()
-        .items_center()
-        .rounded(px(6.))
-        .cursor_pointer()
-        .border_1()
-        .border_color(crate::ui::list_line())
-        .text_color(Theme::sidebar_text())
-        .text_size(px(12.))
-        .on_click(on)
-        .child(label)
+    deferred(div().absolute().inset_0().flex().items_center().justify_center().p(px(16.)).bg(crate::fd::scrim_color()).child(dialog)).into_any_element()
 }
 
 /// The paper-skeleton thumbnails the reference start page draws. `kind`

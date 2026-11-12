@@ -63,6 +63,7 @@ mod office;
 mod update;
 mod writer;
 mod fluent;
+mod fd;
 mod ribbon;
 mod sheet;
 mod mdview;

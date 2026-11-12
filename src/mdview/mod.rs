@@ -189,7 +189,7 @@ impl MdView {
     fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing_field().is_none() { self.editor.update(cx,|e,cx|e.open_find(replace,window,cx)); return; }
         if self.source_find.is_none() {
-            let query=cx.new(|cx|TextField::new("查找 / Find",cx)); let value=cx.new(|cx|TextField::new("替换为 / Replace with",cx));
+            let query=cx.new(|cx|TextField::new(crate::settings::tr("查找内容","Find"),cx)); let value=cx.new(|cx|TextField::new(crate::settings::tr("替换为","Replace with"),cx));
             self._subs.push(cx.subscribe_in(&query,window,|v,_,ev:&TextFieldEvent,w,cx| { if *ev==TextFieldEvent::Submit { v.find_source(false,w,cx); } }));
             self.source_find=Some((query,value));
         }
@@ -326,23 +326,28 @@ impl DocView for MdView {
 
 impl Render for MdView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tr=crate::settings::tr;const F:Family=Family::Markdown;
         let content=if let Some((_,field,_))=&self.raw_edit {
             div().size_full().flex().flex_col().p(px(16.)).gap(px(10.))
-                .child("源码块：保留 HTML、脚注与复杂语法；不执行脚本 / Preserved source block")
-                .child(div().flex().gap(px(8.))
-                    .child(crate::ui::secondary_button("md-raw-apply","应用 / Apply").on_click(cx.listener(|v,_,w,cx|v.finish_raw(true,w,cx))))
-                    .child(crate::ui::secondary_button("md-raw-cancel","取消 / Cancel").on_click(cx.listener(|v,_,w,cx|v.finish_raw(false,w,cx)))))
-                .child(div().id("md-raw-editor").flex_1().min_h_0().overflow_y_scroll().child(field.clone())).into_any_element()
+                .child(crate::fd::message(crate::fd::Tone::Info,tr("这是保留原样的源码块（HTML、脚注或复杂语法），不会执行其中的脚本。","This block is kept as source (HTML, footnotes or complex syntax); scripts in it are not run.")))
+                .child(div().id("md-raw-editor").flex_1().min_h_0().overflow_y_scroll().p(px(10.)).rounded(px(4.)).border_1().border_color(fluent::stroke()).bg(fluent::surface()).child(field.clone()))
+                .child(div().flex().justify_end().gap(px(8.))
+                    .child(crate::fd::secondary("md-raw-cancel",tr("取消","Cancel")).on_click(cx.listener(|v,_,w,cx|v.finish_raw(false,w,cx))))
+                    .child(crate::fd::primary("md-raw-apply",tr("应用","Apply"),F).on_click(cx.listener(|v,_,w,cx|v.finish_raw(true,w,cx))))).into_any_element()
         } else {match &self.source { Some(f)=>div().id("markdown-source").size_full().p(px(20.)).overflow_y_scroll().child(f.clone()).into_any_element(),None=>self.editor.clone().into_any_element() }};
-        let find=self.source_find.as_ref().map(|(q,r)| div().flex().gap(px(8.)).p(px(8.)).bg(fluent::surface())
-            .child(div().w(px(200.)).child(q.clone())).child(div().w(px(200.)).child(r.clone()))
-            .child(crate::ui::secondary_button("md-find-next","下一处").on_click(cx.listener(|v,_,w,cx|v.find_source(false,w,cx))))
-            .child(crate::ui::secondary_button("md-find-replace","替换").on_click(cx.listener(|v,_,w,cx|v.find_source(true,w,cx))))
-            .child(crate::ui::secondary_button("md-find-close","关闭").on_click(cx.listener(|v,_,_,cx|{ v.source_find=None; cx.notify(); }))));
+        let find=self.source_find.as_ref().map(|(q,r)| div().h(px(40.)).flex().items_center().gap(px(8.)).px(px(12.)).bg(fluent::window_bg()).border_b_1().border_color(fluent::divider())
+            .child(fluent::icon("search",16.,fluent::text_secondary()))
+            .child(crate::fd::input(q).w(px(220.))).child(crate::fd::secondary("md-find-next",tr("查找下一个","Find next")).on_click(cx.listener(|v,_,w,cx|v.find_source(false,w,cx))))
+            .child(crate::fd::input(r).w(px(220.))).child(crate::fd::secondary("md-find-replace",tr("替换","Replace")).on_click(cx.listener(|v,_,w,cx|v.find_source(true,w,cx))))
+            .child(div().flex_1())
+            .child(crate::fd::icon_button("md-find-close","dismiss","Close").on_click(cx.listener(|v,_,_,cx|{ v.source_find=None; cx.notify(); }))));
+        let source=self.source.is_some();
         div().size_full().flex().flex_col().bg(fluent::surface()).text_color(fluent::text())
             .on_action(cx.listener(|v,_:&crate::editor::keymap::Undo,_,cx| { if v.editing_field().is_some() { v.source_history(false,cx); } else { cx.propagate(); } }))
             .on_action(cx.listener(|v,_:&crate::editor::keymap::Redo,_,cx| { if v.editing_field().is_some() { v.source_history(true,cx); } else { cx.propagate(); } }))
-            .child(div().flex().items_center().gap(px(12.)).p(px(6.)).child(crate::ui::secondary_button("md-source-toggle",if self.source.is_some() { "可视化 / Visual" } else { "源码 / Source" }).on_click(cx.listener(|v,_,w,cx|v.toggle_source(w,cx)))).child(if self.source.is_some() { "源码模式：保留完整 Markdown 语法" } else { "可视化模式：复杂内容为源码块，双击编辑" }))
+            .child(div().flex_none().h(px(40.)).flex().items_center().gap(px(12.)).px(px(12.)).border_b_1().border_color(fluent::divider())
+                .child(crate::fd::segments().child(crate::fd::segment("md-mode-visual",tr("可视化","Visual"),!source,F).on_click(cx.listener(|v,_,w,cx|{if v.source.is_some(){v.toggle_source(w,cx);}}))).child(crate::fd::segment("md-source-toggle",tr("源码","Source"),source,F).on_click(cx.listener(|v,_,w,cx|{if v.source.is_none(){v.toggle_source(w,cx);}}))))
+                .child(crate::fd::hint(if source { tr("源码模式：完整保留 Markdown 语法","Source mode: the full Markdown syntax is kept") } else { tr("复杂内容显示为源码块，双击可编辑","Complex content shows as source blocks; double-click to edit") })))
             .children(find)
             .child(div().flex_1().min_h_0().child(content))
     }

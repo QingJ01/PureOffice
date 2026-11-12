@@ -153,7 +153,7 @@ pub fn build(doc: &Document, setup: &crate::page::PageSetup, pages: &layout::Pag
         }
         let spec=super::render::spec_for(&super::notes::style(),1.);
         if let Some(title)=page.note_title {
-            paint_rich(&mut out,&RichText::plain(title),&spec,(m.left,m.top,pages.content_w),PdfAlign::Left,20.);
+            paint_rich(&mut out,&RichText::plain(&crate::fd::bi(title)),&spec,(m.left,m.top,pages.content_w),PdfAlign::Left,20.);
         } else if let Some(first)=page.notes.first() {
             out.items.push(Item::Line {x0:m.left,y0:m.top+first.y-6.,x1:m.left+120.,y1:m.top+first.y-6.,color:rgba(Theme::line_border()),width:1.});
         }

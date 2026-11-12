@@ -753,7 +753,7 @@ impl DocView for PdfView {
         let changed=matches!(open,DocOpen::Backup(..));
         let saved_pdf=(!changed).then(||pdf.clone()).flatten();
         let bookmarks=pdf.as_ref().map(Pdf::bookmarks).unwrap_or_default();
-        let dialogs=cx.new(|cx|Dialogs::new(window,cx));
+        let dialogs=cx.new(|cx|{let mut d=Dialogs::new(window,cx);d.family=Family::Pdf;d});
         let sub=cx.subscribe_in(&dialogs,window,|v,_,ev:&DialogEvent,window,cx| {
             match ev {
                 DialogEvent::Result(DialogResult::EditComment {text,..})=>v.apply_note(text,cx),

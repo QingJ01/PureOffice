@@ -244,6 +244,8 @@ pub struct Dialogs {
     /// Hovered (rows, cols) of the 10×10 grid; drives the highlight + the
     /// `N 行 × M 列 表格` caption.
     pub grid_hover: (usize, usize),
+    /// Whose accent the primary button and selections use (文字 / PDF).
+    pub family: pureoffice_opc::Family,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -285,7 +287,7 @@ impl Dialogs {
             }));
             fields.insert(slot, f);
         }
-        Dialogs { active: None, fields, grid_anchor: point(px(0.), px(0.)), grid_hover: (1, 1), focus, _subs: subs }
+        Dialogs { active: None, fields, grid_anchor: point(px(0.), px(0.)), grid_hover: (1, 1), family: pureoffice_opc::Family::Writer, focus, _subs: subs }
     }
 
     /// The field entity for a slot.

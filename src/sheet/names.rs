@@ -20,7 +20,7 @@ impl SheetView {
         if self.dlg.is_some(){return;}
         let Some(original)=self.wb.sheet_name(sheet) else {return;};
         self.commit(cx);
-        let name=cx.new(|cx|{let mut f=TextField::new(crate::settings::tr("工作表名称 / Sheet name", "Sheet name"),cx);f.set_text(&original,cx);f.select_all_text(cx);f});
+        let name=cx.new(|cx|{let mut f=TextField::new(crate::settings::tr("工作表名称", "Sheet name"),cx);f.set_text(&original,cx);f.select_all_text(cx);f});
         let sub=cx.subscribe_in(&name,window,|v,_,ev:&TextFieldEvent,window,cx|match ev {
             TextFieldEvent::Submit=>v.apply_rename_sheet(window,cx),
             TextFieldEvent::Cancel=>v.close_dlg(window,cx),
@@ -42,17 +42,16 @@ impl SheetView {
 
     pub(super) fn rename_sheet_dialog(&self,_cx:&mut Context<Self>)->AnyElement {
         let Some(Dlg::RenameSheet(d))=&self.dlg else{return div().into_any_element();};
-        div().w_full().min_w_0().flex().flex_col().gap(px(8.)).text_size(px(12.))
-            .child(div().text_color(fluent::text_secondary()).child(crate::settings::tr("工作表名称", "Sheet name")))
-            .child(div().w_full().min_w_0().h(px(30.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).child(d.name.clone()))
-            .when_some(d.error.clone(),|e,error|e.child(errors::inline(error)))
+        div().w_full().min_w_0().flex().flex_col().gap(px(10.))
+            .child(crate::fd::field(crate::settings::tr("工作表名称", "Sheet name"),crate::fd::input(&d.name)))
+            .when_some(d.error.clone(),|e,error|e.child(crate::fd::error(error)))
             .into_any_element()
     }
 
     pub fn open_names(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         self.commit(cx);
-        let name=cx.new(|cx|TextField::new("名称 / Name",cx));
-        let refers=cx.new(|cx| {let mut f=TextField::new("引用位置 / Refers to",cx);f.set_text(&format!("={}",self.wb.selection_reference()),cx);f});
+        let name=cx.new(|cx|TextField::new(crate::settings::tr("名称","Name"),cx));
+        let refers=cx.new(|cx| {let mut f=TextField::new(crate::settings::tr("引用位置","Refers to"),cx);f.set_text(&format!("={}",self.wb.selection_reference()),cx);f});
         for field in [&name,&refers] {
             self._subs.push(cx.subscribe_in(field,window,|v,_,ev:&TextFieldEvent,w,cx|match ev {
                 TextFieldEvent::Submit=>v.apply_name(w,cx),
@@ -103,28 +102,30 @@ impl SheetView {
 
     pub(super) fn names_dialog(&self,cx:&mut Context<Self>) -> AnyElement {
         let Some(Dlg::Names(d))=&self.dlg else {return div().into_any_element();};
-        let sheets=self.wb.sheet_names();let current=d.scope;let accent=fluent::accent(Family::Sheet);
-        let mut scopes=vec![(None,crate::settings::tr("工作簿","Workbook").to_string())];scopes.extend(sheets.iter().enumerate().map(|(i,s)|(Some(i as u32),s.clone())));
-        let scope=scopes.into_iter().enumerate().map(|(i,(scope,label))|div().id(("name-scope",i)).px(px(8.)).py(px(3.)).rounded(px(4.)).border_1().border_color(if current==scope {accent} else {fluent::stroke()}).cursor_pointer().child(label).on_click(cx.listener(move |v,_,_,cx|{if let Some(Dlg::Names(d))=&mut v.dlg {d.scope=scope;d.error=None;}cx.notify();})).into_any_element()).collect::<Vec<_>>();
+        let tr=crate::settings::tr;
+        let sheets=self.wb.sheet_names();let current=d.scope;
+        let mut scopes=vec![(None,tr("工作簿","Workbook").to_string())];scopes.extend(sheets.iter().enumerate().map(|(i,s)|(Some(i as u32),s.clone())));
+        let scope=scopes.into_iter().enumerate().map(|(i,(scope,label))|crate::fd::chip(("name-scope",i),label,current==scope,Family::Sheet).on_click(cx.listener(move |v,_,_,cx|{if let Some(Dlg::Names(d))=&mut v.dlg {d.scope=scope;d.error=None;}cx.notify();})).into_any_element()).collect::<Vec<_>>();
         let entries=self.wb.defined_names();let empty=entries.is_empty();
+        let editing=d.old.clone();
+        let cols=|a:AnyElement,b:AnyElement,c:AnyElement,d_:AnyElement|div().w_full().min_w_0().flex().gap(px(8.)).items_center().child(div().w(px(130.)).flex_none().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(a)).child(div().w(px(90.)).flex_none().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(b)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(c)).child(div().w(px(64.)).flex_none().flex().justify_end().child(d_));
         let rows=entries.into_iter().enumerate().map(|(i,item)| {
-            let scope=item.1.and_then(|i|sheets.get(i as usize).cloned()).unwrap_or_else(||crate::settings::tr("工作簿","Workbook").into());
-            div().id(("defined-name",i)).w_full().min_w_0().flex().gap(px(8.)).items_center().border_b_1().border_color(fluent::divider()).py(px(5.))
-                .child(div().w(px(120.)).flex_none().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(item.0.clone()))
-                .child(div().w(px(85.)).flex_none().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(scope))
-                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(item.2.clone()))
-                .child(crate::ui::secondary_button("edit-name","编辑 / Edit").on_click(cx.listener(move |v,_,w,cx|v.name_form(Some(item.clone()),w,cx)))).into_any_element()
+            let scope=item.1.and_then(|i|sheets.get(i as usize).cloned()).unwrap_or_else(||tr("工作簿","Workbook").into());
+            let on=editing.as_ref().is_some_and(|o|o.0==item.0&&o.1==item.1);
+            div().id(("defined-name",i)).px(px(8.)).py(px(4.)).rounded(px(4.)).when(on,|d|d.bg(fluent::accent_soft(Family::Sheet))).hover(|s|s.bg(fluent::hover()))
+                .child(cols(item.0.clone().into_any_element(),div().text_color(fluent::text_secondary()).child(scope).into_any_element(),div().text_color(fluent::text_secondary()).child(item.2.clone()).into_any_element(),crate::fd::subtle(("edit-name",i),"edit",tr("编辑","Edit")).on_click(cx.listener(move |v,_,w,cx|v.name_form(Some(item.clone()),w,cx))).into_any_element())).into_any_element()
         }).collect::<Vec<_>>();
-        let bx=|f:&Entity<TextField>|div().w_full().min_w_0().h(px(28.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).overflow_hidden().child(f.clone());
-        let row=|title:&'static str,body:AnyElement|div().w_full().min_w_0().flex().gap(px(8.)).items_center().child(div().w(px(112.)).flex_none().text_color(fluent::text_secondary()).child(title)).child(div().flex_1().min_w_0().child(body)).into_any_element();
-        div().w_full().min_w_0().flex().flex_col().gap(px(10.)).text_size(px(12.))
-            .child(div().w_full().min_w_0().flex().gap(px(8.)).child(div().w(px(120.)).flex_none().child("名称 / Name")).child(div().w(px(85.)).flex_none().child("作用域 / Scope")).child(div().flex_1().min_w_0().child("引用位置 / Refers to")))
-            .child(div().id("defined-name-list").w_full().min_w_0().max_h(px(180.)).overflow_y_scroll().children(rows).when(empty,|d|d.child("无定义名称 / No defined names")))
-            .child(div().w_full().min_w_0().flex().flex_wrap().gap(px(8.)).child(crate::ui::secondary_button("new-name","新建 / New").on_click(cx.listener(|v,_,w,cx|v.name_form(None,w,cx)))).when(d.old.is_some(),|e|e.child(crate::ui::secondary_button("delete-name","删除 / Delete").on_click(cx.listener(|v,_,w,cx|v.delete_name(w,cx))))))
-            .child(row("名称 / Name",bx(&d.name).into_any_element()))
-            .child(row("作用域 / Scope",div().flex().flex_wrap().gap(px(4.)).children(scope).into_any_element()))
-            .child(row("引用位置 / Refers to",bx(&d.refers).into_any_element()))
-            .when_some(d.error.clone(),|e,error|e.child(errors::inline(error)))
+        let head=div().px(px(8.)).text_size(px(12.)).text_color(fluent::text_secondary()).child(cols(tr("名称","Name").into_any_element(),tr("作用域","Scope").into_any_element(),tr("引用位置","Refers to").into_any_element(),div().into_any_element()));
+        div().w_full().min_w_0().flex().flex_col().gap(px(10.))
+            .child(div().flex().flex_col().rounded(px(4.)).border_1().border_color(fluent::divider()).py(px(4.))
+                .child(head).child(crate::fd::divider().my(px(4.)))
+                .child(div().id("defined-name-list").w_full().min_w_0().max_h(px(180.)).overflow_y_scroll().px(px(4.)).children(rows).when(empty,|d|d.child(div().px(px(8.)).py(px(10.)).text_color(fluent::text_secondary()).child(tr("还没有定义名称","No defined names"))))))
+            .child(div().w_full().min_w_0().flex().flex_wrap().gap(px(4.)).child(crate::fd::subtle("new-name","add",tr("新建","New")).on_click(cx.listener(|v,_,w,cx|v.name_form(None,w,cx)))).when(d.old.is_some(),|e|e.child(crate::fd::subtle("delete-name","delete",tr("删除","Delete")).on_click(cx.listener(|v,_,w,cx|v.delete_name(w,cx))))))
+            .child(crate::fd::section(if d.old.is_some() {tr("编辑名称","Edit name")} else {tr("新建名称","New name")}))
+            .child(crate::fd::row(tr("名称","Name"),80.,crate::fd::input(&d.name)))
+            .child(crate::fd::row(tr("作用域","Scope"),80.,div().flex().flex_wrap().gap(px(4.)).children(scope)))
+            .child(crate::fd::row(tr("引用位置","Refers to"),80.,crate::fd::input(&d.refers)))
+            .when_some(d.error.clone(),|e,error|e.child(crate::fd::error(error)))
             .into_any_element()
     }
 }

@@ -1,5 +1,5 @@
 use super::{SheetView,Dlg};
-use crate::{fluent,ui};
+use crate::fluent;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use pureoffice_opc::chart::ChartKind;
@@ -155,19 +155,31 @@ impl SheetView {
     }
     pub(super) fn chart_dialog(&self,cx:&mut Context<Self>) -> AnyElement {
         let Some(Dlg::Chart(d))=&self.dlg else { return div().into_any_element() };
-        let field=|label:&'static str,f:&Entity<TextField>|div().flex().flex_col().gap(px(4.)).child(label).child(div().h(px(28.)).px(px(6.)).border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()));
-        let mut kinds=div().flex().gap(px(5.));
-        for (i,(kind,label)) in [(ChartKind::Column,"柱形 / Column"),(ChartKind::Bar,"条形 / Bar"),(ChartKind::Line,"折线 / Line"),(ChartKind::Pie,"饼图 / Pie")].into_iter().enumerate() {
-            kinds=kinds.child(div().id(("chart-kind",i)).px(px(6.)).py(px(5.)).border_1().border_color(fluent::stroke()).bg(if d.kind==kind { fluent::hover() } else { fluent::surface() }).cursor_pointer().child(label).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Chart(d))=&mut v.dlg { d.kind=kind; } cx.notify(); })));
+        let tr=crate::settings::tr; let fam=pureoffice_opc::Family::Sheet;
+        let mut kinds=crate::fd::segments();
+        for (i,(kind,zh,en)) in [(ChartKind::Column,"柱形图","Column"),(ChartKind::Bar,"条形图","Bar"),(ChartKind::Line,"折线图","Line"),(ChartKind::Pie,"饼图","Pie")].into_iter().enumerate() {
+            kinds=kinds.child(crate::fd::segment(("chart-kind",i),tr(zh,en),d.kind==kind,fam).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Chart(d))=&mut v.dlg { d.kind=kind; } cx.notify(); })));
         }
-        let mut palettes=div().flex().gap(px(6.));
-        for (i,label) in ["标准 / Standard","冷色 / Cool","暖色 / Warm"].into_iter().enumerate() {
-            palettes=palettes.child(ui::secondary_button(["chart-palette-standard","chart-palette-cool","chart-palette-warm"][i],label).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Chart(d))=&v.dlg { let text=crate::charts::PALETTES[i].iter().map(|c|format!("{c:06X}")).collect::<Vec<_>>().join(","); d.colors.update(cx,|f,cx|f.set_text(&text,cx)); } })));
+        let current=d.colors.read(cx).text.clone();
+        let mut palettes=div().flex().flex_wrap().gap(px(8.));
+        for (i,(zh,en)) in [("标准","Standard"),("冷色","Cool"),("暖色","Warm")].into_iter().enumerate() {
+            let text=crate::charts::PALETTES[i].iter().map(|c|format!("{c:06X}")).collect::<Vec<_>>().join(",");
+            let on=current.eq_ignore_ascii_case(&text);
+            let strip=div().flex().gap(px(1.)).children(crate::charts::PALETTES[i].iter().take(6).map(|&c|div().size(px(10.)).rounded(px(2.)).bg(rgb(c))));
+            palettes=palettes.child(crate::fd::chip(["chart-palette-standard","chart-palette-cool","chart-palette-warm"][i],tr(zh,en),on,fam).child(strip).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Chart(d))=&v.dlg { d.colors.update(cx,|f,cx|f.set_text(&text,cx)); } cx.notify(); })));
         }
-        let mut body=div().flex().flex_col().gap(px(10.)).text_size(px(12.)).text_color(fluent::text()).child(field("标题 / Title",&d.title)).child(kinds).child(field("同工作表数据范围（留空保留当前数据）/ Range, blank keeps data",&d.range)).child(palettes).child(field("循环配色 RGB（逗号分隔；留空用默认色）/ Palette",&d.colors));
-        if let Some(fields)=&d.frame { let mut row=div().flex().gap(px(8.)); for (label,f) in ["X (px)","Y (px)","宽 / Width","高 / Height"].into_iter().zip(fields) { row=row.child(div().flex_1().min_w_0().child(field(label,f))); } body=body.child(row); }
-        else { body=body.child("此图表锚点无法编辑，原始位置保留 / Original anchor preserved"); }
-        body.children(d.error.as_ref().map(|e|div().p(px(8.)).bg(fluent::hover()).child(e.clone()))).into_any_element()
+        let mut body=div().flex().flex_col().gap(px(12.))
+            .child(crate::fd::field(tr("标题","Title"),crate::fd::input(&d.title)))
+            .child(crate::fd::field(tr("图表类型","Chart type"),div().flex().child(kinds)))
+            .child(crate::fd::field(tr("数据区域","Data range"),crate::fd::input(&d.range))).child(crate::fd::hint(tr("同一工作表中的区域，如 A1:C12。留空则保留当前数据。","A range on this sheet, such as A1:C12. Leave blank to keep the current data.")))
+            .child(crate::fd::field(tr("配色","Colors"),palettes))
+            .child(crate::fd::field(tr("自定义配色","Custom colors"),crate::fd::input(&d.colors))).child(crate::fd::hint(tr("用逗号分隔的 RGB 值，依次循环使用；留空使用默认配色。","Comma-separated RGB values, used in turn. Leave blank for the default colors.")));
+        if let Some(fields)=&d.frame {
+            let mut row=div().flex().gap(px(8.));
+            for ((zh,en),f) in [("左","X"),("上","Y"),("宽","Width"),("高","Height")].into_iter().zip(fields) { row=row.child(div().flex_1().min_w_0().child(crate::fd::field(tr(zh,en),crate::fd::input_unit(f,"px")))); }
+            body=body.child(crate::fd::section(tr("位置和大小","Position and size"))).child(row);
+        } else { body=body.child(crate::fd::message(crate::fd::Tone::Info,tr("此图表的锚点无法编辑，保存时保留原始位置。","This chart's anchor can't be edited; its original position is kept."))); }
+        body.children(d.error.as_ref().map(|e|crate::fd::error(crate::fd::bi(e)))).into_any_element()
     }
     fn choose_chart(&mut self,i:usize,cx:&mut Context<Self>) {
         let Some(obj)=self.wb.charts.get(i) else { return }; self.chart_index=Some(i);
@@ -275,74 +287,80 @@ impl SheetView {
     }
     pub fn pivot_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(Dlg::Pivot(d))=&self.dlg else { return div().into_any_element() };
-        let field=|label:&'static str,f:&Entity<TextField>|div().flex_1().min_w_0().flex().flex_col().gap(px(3.)).child(label).child(div().h(px(28.)).px(px(6.)).border_1().border_color(fluent::stroke()).child(f.clone()));
-        let mut body=div().flex().flex_col().gap(px(10.)).text_size(px(12.)).text_color(fluent::text())
-            .child(if d.edit.is_some() {format!("编辑输出：{} / Edit output",d.spec.target)} else {"创建于新工作表 / Create on a new sheet".into()})
-            .child(div().flex().gap(px(8.)).child(field("源工作表 / Source sheet",&d.source)).child(field("含标题行的范围 / Range",&d.range)))
-            .child(ui::secondary_button("pivot-load-fields","读取字段 / Reload fields").on_click(cx.listener(|v,_,_,cx|v.load_pivot_fields(cx))))
-            .child(field("搜索字段（最多显示150个匹配列）/ Find fields",&d.fields_search));
+        let tr=crate::settings::tr; let bi=crate::fd::bi; let fam=pureoffice_opc::Family::Sheet;
+        let mut body=div().flex().flex_col().gap(px(12.))
+            .child(crate::fd::message(crate::fd::Tone::Info,if d.edit.is_some() {crate::localized_format!("编辑输出到「{}」的透视表","Editing the pivot that outputs to “{}”",d.spec.target)} else {tr("将在新工作表中创建透视表","The pivot will be created on a new sheet").to_string()}))
+            .child(div().flex().items_end().gap(px(8.)).child(div().flex_1().min_w_0().child(crate::fd::field(tr("源工作表","Source sheet"),crate::fd::input(&d.source)))).child(div().flex_1().min_w_0().child(crate::fd::field(tr("数据区域（含标题行）","Range (with headers)"),crate::fd::input(&d.range)))).child(crate::fd::secondary("pivot-load-fields",tr("读取字段","Reload fields")).on_click(cx.listener(|v,_,_,cx|v.load_pivot_fields(cx)))))
+            .child(crate::fd::field(tr("搜索字段","Find fields"),crate::fd::input(&d.fields_search)));
         let field_query=d.fields_search.read(cx).text.to_lowercase();let selected_mode=DateGroupMode::from_spec(&d.spec);let mut modes=div().flex().flex_wrap().gap(px(4.));
         for (i,mode) in DATE_GROUP_MODES.into_iter().enumerate() {
             let selected=mode==selected_mode;
-            modes=modes.child(div().id(("pivot-group-mode",i)).px(px(6.)).py(px(4.)).rounded(px(3.)).border_1().border_color(if selected {fluent::accent(pureoffice_opc::Family::Sheet)}else{fluent::stroke()}).bg(if selected {fluent::hover()}else{fluent::surface()}).cursor_pointer().child(mode.label()).on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {let result=change_date_group(&d.spec,&d.raw_headers,&d.data,d.group_base,mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.error=None;},Err(e)=>d.error=Some(e)}}cx.notify();})));
+            modes=modes.child(crate::fd::chip(("pivot-group-mode",i),bi(mode.label()),selected,fam).on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {let result=change_date_group(&d.spec,&d.raw_headers,&d.data,d.group_base,mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.error=None;},Err(e)=>d.error=Some(e)}}cx.notify();})));
         }
         let matching_bases=d.raw_headers.iter().enumerate().filter(|(_,header)|header.to_lowercase().contains(&field_query)).map(|(i,_)|i).collect::<Vec<_>>();let mut base_indices=Vec::new();
         if d.group_base<d.raw_headers.len() {base_indices.push(d.group_base);}
         base_indices.extend(matching_bases.iter().copied().filter(|&i|i!=d.group_base).take(150usize.saturating_sub(base_indices.len())));
         let visible_matches=matching_bases.iter().filter(|i|base_indices.contains(i)).count();let hidden_matches=matching_bases.len().saturating_sub(visible_matches);
-        let selected_base=d.raw_headers.get(d.group_base).cloned().unwrap_or_default();let mut bases=div().flex().flex_wrap().gap(px(4.));
-        for i in base_indices {let header=d.raw_headers[i].clone();let selected=d.group_base==i;bases=bases.child(div().id(("pivot-group-base",i)).px(px(6.)).py(px(4.)).rounded(px(3.)).border_1().border_color(if selected {fluent::accent(pureoffice_opc::Family::Sheet)}else{fluent::stroke()}).bg(if selected {fluent::hover()}else{fluent::surface()}).cursor_pointer().child(header).on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {let mode=DateGroupMode::from_spec(&d.spec);let result=change_date_group(&d.spec,&d.raw_headers,&d.data,i,mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.group_base=i;d.error=None;},Err(e)=>d.error=Some(e)}}cx.notify();})));}
-        let base_notice=(hidden_matches>0).then(||format!("另有 {hidden_matches} 个匹配源字段未显示 / {hidden_matches} more matching source fields not shown"));
-        let mut grouping=div().flex().flex_col().gap(px(4.)).child("日期分组 / Date grouping")
-            .child("请选择原始日期字段 / Source field: raw columns").child(format!("所选源字段 / Selected source: {selected_base}")).child(bases)
-            .children(base_notice.map(|notice|div().text_color(fluent::text()).child(notice))).child(modes)
-            .child("仅支持1900系统整数日期序列；不支持空白、时间或虚构日期60。仅按月会合并不同年份。 / 1900-system integer date serials only; no blanks, times, or fictitious date 60. Month-only grouping merges years.");
+        let mut bases=div().flex().flex_wrap().gap(px(4.));
+        for i in base_indices {let header=d.raw_headers[i].clone();let selected=d.group_base==i;bases=bases.child(crate::fd::chip(("pivot-group-base",i),header,selected,fam).on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {let mode=DateGroupMode::from_spec(&d.spec);let result=change_date_group(&d.spec,&d.raw_headers,&d.data,i,mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.group_base=i;d.error=None;},Err(e)=>d.error=Some(e)}}cx.notify();})));}
+        let base_notice=(hidden_matches>0).then(||crate::localized_format!("另有 {} 个匹配字段未显示，请用搜索缩小范围","{} more matching fields not shown; narrow the search",hidden_matches));
+        let mut grouping=div().flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(4.)).border_1().border_color(fluent::divider())
+            .child(crate::fd::field(tr("日期字段","Date field"),bases)).children(base_notice.map(crate::fd::hint))
+            .child(crate::fd::field(tr("分组方式","Group by"),modes))
+            .child(crate::fd::hint(tr("仅支持 1900 日期系统的整数日期，不支持空白、带时间的值和虚构日期 1900-02-29。只按月分组会合并不同年份。","Only whole dates in the 1900 date system; no blanks, times or the fictitious 1900-02-29. Grouping by month alone merges years.")));
         if let Some(group)=d.spec.date_group.as_ref() {
-            let bounds=group.bounds.map(|(start,end)|format!("{} – {}",pivot::date_serial_iso(start).unwrap_or_else(||"?".into()),pivot::date_serial_iso(end).unwrap_or_else(||"?".into()))).unwrap_or_else(||"自动 / Automatic".into());
-            grouping=grouping.child(div().flex().flex_wrap().items_center().gap(px(6.)).child(format!("范围 / Bounds: {bounds}")));
-            if group.bounds.is_some() {grouping=grouping.child(ui::secondary_button("pivot-group-auto-bounds","使用自动范围 / Use automatic bounds").on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::Pivot(d))=&mut v.dlg {let mut spec=d.spec.clone();if let Some(group)=&mut spec.date_group {group.bounds=None;}match pivot::logical_fields(&d.data,spec.date_group.as_ref()){Ok(layout)=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.error=None;},Err(e)=>d.error=Some(e.to_string())}}cx.notify();}))); }
-        } else {grouping=grouping.child("范围 / Bounds: 自动 / Automatic");}
-        body=body.child(grouping);
-        for (axis,name) in [(0,"行字段（点击顺序即层次）/ Rows in selection order"),(1,"列字段 / Columns"),(2,"值字段 / Values"),(3,"报告筛选字段 / Report filters")] {
+            let bounds=group.bounds.map(|(start,end)|format!("{} – {}",pivot::date_serial_iso(start).unwrap_or_else(||"?".into()),pivot::date_serial_iso(end).unwrap_or_else(||"?".into()))).unwrap_or_else(||tr("自动","Automatic").into());
+            let mut line=div().flex().flex_wrap().items_center().gap(px(8.)).child(div().text_color(fluent::text_secondary()).child(crate::localized_format!("范围：{}","Bounds: {}",bounds)));
+            if group.bounds.is_some() {line=line.child(crate::fd::subtle("pivot-group-auto-bounds","arrow_sync",tr("改用自动范围","Use automatic bounds")).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::Pivot(d))=&mut v.dlg {let mut spec=d.spec.clone();if let Some(group)=&mut spec.date_group {group.bounds=None;}match pivot::logical_fields(&d.data,spec.date_group.as_ref()){Ok(layout)=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.error=None;},Err(e)=>d.error=Some(e.to_string())}}cx.notify();}))); }
+            grouping=grouping.child(line);
+        }
+        body=body.child(crate::fd::section(tr("日期分组","Date grouping"))).child(grouping);
+        for (axis,zh,en) in [(0,"行","Rows"),(1,"列","Columns"),(2,"值","Values"),(3,"报表筛选","Report filters")] {
             let mut row=div().flex().flex_wrap().gap(px(4.));
             for (i,_) in d.headers.iter().enumerate().filter(|(i,_)|pivot_field_title(*i,&d.headers,&d.raw_headers,&d.layout).to_lowercase().contains(&field_query)).take(150) {
                 let label=pivot_field_title(i,&d.headers,&d.raw_headers,&d.layout);
                 let order=match axis { 0=>d.spec.rows.iter().position(|&f|f==i),1=>d.spec.columns.iter().position(|&f|f==i),2=>d.spec.values.iter().position(|v|v.field==i),_=>d.spec.filters.iter().position(|f|f.field==i) };
-                let disabled=axis>=2&&d.layout.is_group_field(i);let label=if disabled {format!("{label} · 不可用 / unavailable")}else{order.map(|n|format!("{} · {label}",n+1)).unwrap_or(label)};
-                let chip=div().id(("pivot-field",axis*(d.headers.len()+1)+i)).px(px(6.)).py(px(4.)).rounded(px(3.)).opacity(if disabled {0.45}else{1.}).bg(if order.is_some() {fluent::hover()} else {fluent::surface()}).border_1().border_color(if order.is_some()&&!disabled {fluent::accent(pureoffice_opc::Family::Sheet)} else {fluent::stroke()}).when(!disabled,|chip|chip.cursor_pointer()).child(label);
-                row=row.child(chip.on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {if axis>=2&&d.layout.is_group_field(i){d.error=Some("日期分组字段不能作为值或报告筛选 / Date-group fields cannot be Values or Report filters".into());}else{match toggle_pivot_field(&mut d.spec,i,axis,&d.layout){Ok(())=>d.error=None,Err(e)=>d.error=Some(e)}}}cx.notify();})));
-            } body=body.child(name).child(row);
+                let disabled=axis>=2&&d.layout.is_group_field(i);
+                let label=order.filter(|_|!disabled).map(|n|format!("{} {}",n+1,bi(&label))).unwrap_or_else(||bi(&label));
+                let chip=crate::fd::chip(("pivot-field",axis*(d.headers.len()+1)+i),label,order.is_some()&&!disabled,fam).when(disabled,|c|c.opacity(0.45).cursor_default());
+                row=row.child(chip.on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {if axis>=2&&d.layout.is_group_field(i){d.error=Some(tr("日期分组字段只能放在行或列。","Date-group fields can only go in Rows or Columns.").into());}else{match toggle_pivot_field(&mut d.spec,i,axis,&d.layout){Ok(())=>d.error=None,Err(e)=>d.error=Some(e)}}}cx.notify();})));
+            }
+            let hint=match axis {0=>tr("按点选顺序形成层次","Order of clicks sets the hierarchy"),2=>tr("同一字段可添加多个汇总方式","A field can have several summaries"),_=>""};
+            body=body.child(div().flex().flex_col().gap(px(6.)).child(div().flex().items_baseline().gap(px(8.)).child(crate::fd::section(tr(zh,en))).child(crate::fd::hint(hint))).child(row));
         }
         for (vi,value) in d.spec.values.iter().enumerate() {
-            let mut row=div().flex().flex_wrap().items_center().gap(px(4.)).child(format!("{} · {}",vi+1,d.raw_headers.get(value.field).cloned().unwrap_or_default()));
-            for (ai,(a,label)) in [(Aggregate::Sum,"求和"),(Aggregate::Count,"计数"),(Aggregate::Average,"平均值"),(Aggregate::Min,"最小值"),(Aggregate::Max,"最大值")].into_iter().enumerate() {
-                row=row.child(div().id(("pivot-aggregate",vi*5+ai)).px(px(6.)).py(px(4.)).border_1().border_color(fluent::stroke()).bg(if value.aggregate==a {fluent::hover()} else {fluent::surface()}).cursor_pointer().child(label).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { d.spec.values[vi].aggregate=a; d.error=None; } cx.notify(); })));
+            let mut aggs=crate::fd::segments();
+            for (ai,(a,zh,en)) in [(Aggregate::Sum,"求和","Sum"),(Aggregate::Count,"计数","Count"),(Aggregate::Average,"平均值","Average"),(Aggregate::Min,"最小值","Min"),(Aggregate::Max,"最大值","Max")].into_iter().enumerate() {
+                aggs=aggs.child(crate::fd::segment(("pivot-aggregate",vi*5+ai),tr(zh,en),value.aggregate==a,fam).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { d.spec.values[vi].aggregate=a; d.error=None; } cx.notify(); })));
             }
-            row=row.child(div().id(("pivot-add-measure",vi)).cursor_pointer().px(px(6.)).child("＋指标").on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { let field=d.spec.values[vi].field; if let Some(a)=[Aggregate::Sum,Aggregate::Count,Aggregate::Average,Aggregate::Min,Aggregate::Max].into_iter().find(|a|!d.spec.values.iter().any(|v|v.field==field && &v.aggregate==a)) { d.spec.values.push(PivotValue { field,aggregate:a }); } } cx.notify(); })))
-                .child(div().id(("pivot-remove-measure",vi)).cursor_pointer().px(px(6.)).child("移除").on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { d.spec.values.remove(vi); } cx.notify(); })));
+            let row=div().flex().flex_wrap().items_center().gap(px(8.)).child(div().w(px(120.)).flex_none().overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{}. {}",vi+1,d.raw_headers.get(value.field).cloned().unwrap_or_default()))).child(aggs)
+                .child(crate::fd::subtle(("pivot-add-measure",vi),"add",tr("再加一个汇总","Add summary")).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { let field=d.spec.values[vi].field; if let Some(a)=[Aggregate::Sum,Aggregate::Count,Aggregate::Average,Aggregate::Min,Aggregate::Max].into_iter().find(|a|!d.spec.values.iter().any(|v|v.field==field && &v.aggregate==a)) { d.spec.values.push(PivotValue { field,aggregate:a }); } } cx.notify(); })))
+                .child(crate::fd::subtle(("pivot-remove-measure",vi),"delete",tr("移除","Remove")).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { d.spec.values.remove(vi); } cx.notify(); })));
             body=body.child(row);
         }
-        if !d.spec.filters.is_empty() { body=body.child(field("搜索筛选项（每字段最多显示150项）/ Search filter items",&d.search)); }
+        if !d.spec.filters.is_empty() { body=body.child(crate::fd::section(tr("筛选项","Filter items"))).child(crate::fd::field(tr("搜索筛选项","Search items"),crate::fd::input(&d.search))); }
         let query=d.search.read(cx).text.to_lowercase();
         for (fi,filter) in d.spec.filters.iter().enumerate() {
             let mut values=pivot::filter_values(&d.data,filter.field); for old in filter.included.iter().flatten() { if !values.iter().any(|v|pivot::same_value(v,old)) { values.push(old.clone()); } }
             let all=std::rc::Rc::new(values.clone());
-            let mut row=div().flex().flex_wrap().gap(px(4.)).child(div().id(("pivot-filter-all",fi)).px(px(6.)).py(px(4.)).cursor_pointer().child(format!("{}：全部 / All",d.raw_headers.get(filter.field).cloned().unwrap_or_default())).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { d.spec.filters[fi].included=None; } cx.notify(); })));
+            let mut row=div().flex().flex_wrap().gap(px(2.)).child(crate::fd::checkbox(("pivot-filter-all",fi),crate::localized_format!("{}：全部","{}: all",d.raw_headers.get(filter.field).cloned().unwrap_or_default()),filter.included.is_none(),fam).mr(px(12.)).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { d.spec.filters[fi].included=None; } cx.notify(); })));
             for (vi,value) in values.into_iter().enumerate().filter(|(_,v)|pivot::label(v).to_lowercase().contains(&query)).take(150) {
                 let selected=filter.included.as_ref().is_none_or(|items|items.iter().any(|v|pivot::same_value(v,&value))); let options=all.clone(); let label=if value.is_null() || value.as_str()==Some("") {pivot::label(&value)} else {value.to_string()};
-                row=row.child(div().id(("pivot-filter-item",fi*100001+vi)).px(px(6.)).py(px(4.)).border_1().border_color(if selected {fluent::accent(pureoffice_opc::Family::Sheet)} else {fluent::stroke()}).bg(if selected {fluent::hover()} else {fluent::surface()}).cursor_pointer().child(format!("{} {label}",if selected {"[x]"} else {"[ ]"})).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { let f=&mut d.spec.filters[fi]; let mut items=f.included.clone().unwrap_or_else(||options.as_ref().clone()); if selected { items.retain(|v|!pivot::same_value(v,&value)); } else { items.push(value.clone()); } f.included=if items.len()==options.len() {None} else {Some(items)}; } cx.notify(); })));
+                row=row.child(crate::fd::checkbox(("pivot-filter-item",fi*100001+vi),label,selected,fam).mr(px(12.)).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Pivot(d))=&mut v.dlg { let f=&mut d.spec.filters[fi]; let mut items=f.included.clone().unwrap_or_else(||options.as_ref().clone()); if selected { items.retain(|v|!pivot::same_value(v,&value)); } else { items.push(value.clone()); } f.included=if items.len()==options.len() {None} else {Some(items)}; } cx.notify(); })));
             }
             body=body.child(row);
         }
-        body.children(d.error.as_ref().map(|e|div().p(px(8.)).bg(fluent::hover()).child(e.clone()))).into_any_element()
+        body.children(d.error.as_ref().map(|e|crate::fd::error(bi(e)))).into_any_element()
     }
     pub fn pivot_panel(&self,cx:&mut Context<Self>) -> AnyElement {
         let Some(i)=self.current_pivot() else { return div().into_any_element() }; let part=self.wb.pivots[i].part.clone(); let convert=part.clone();
-        div().flex().flex_wrap().flex_none().gap(px(8.)).p(px(5.)).bg(fluent::surface()).border_t_1().border_color(fluent::stroke()).text_color(fluent::text()).text_size(px(12.)).items_center().child("数据透视表 / Pivot")
-            .child(ui::secondary_button("pivot-edit","编辑配置 / Edit").on_click(cx.listener(|v,_,w,cx|v.edit_pivot(w,cx))))
-            .child(ui::secondary_button("pivot-refresh","刷新 / Refresh").on_click(cx.listener(|v,_,_,cx|v.refresh_pivots(cx))))
-            .child(ui::secondary_button("pivot-convert","转换为数值 / To values").on_click(cx.listener(move |v,_,_,cx|v.delete_pivot(&convert,true,cx))))
-            .child(ui::secondary_button("pivot-delete","删除 / Delete").on_click(cx.listener(move |v,_,_,cx| { v.dlg=Some(Dlg::PivotDelete(part.clone())); cx.notify(); }))).into_any_element()
+        let tr=crate::settings::tr;
+        div().flex().flex_wrap().flex_none().items_center().gap(px(2.)).px(px(8.)).py(px(4.)).bg(fluent::surface()).border_t_1().border_color(fluent::divider()).text_color(fluent::text()).text_size(px(12.))
+            .child(div().flex().items_center().gap(px(6.)).pr(px(8.)).child(fluent::icon("table",16.,fluent::accent(pureoffice_opc::Family::Sheet))).child(div().font_weight(FontWeight::SEMIBOLD).child(tr("数据透视表","Pivot table"))))
+            .child(crate::fd::subtle("pivot-edit","edit",tr("编辑","Edit")).on_click(cx.listener(|v,_,w,cx|v.edit_pivot(w,cx))))
+            .child(crate::fd::subtle("pivot-refresh","arrow_sync",tr("刷新","Refresh")).on_click(cx.listener(|v,_,_,cx|v.refresh_pivots(cx))))
+            .child(crate::fd::subtle("pivot-convert","document_text",tr("转换为数值","Convert to values")).on_click(cx.listener(move |v,_,_,cx|v.delete_pivot(&convert,true,cx))))
+            .child(crate::fd::subtle("pivot-delete","delete",tr("删除","Delete")).on_click(cx.listener(move |v,_,w,cx| { v.dlg=Some(Dlg::PivotDelete(part.clone())); w.focus(&v.field.focus_handle(cx)); cx.notify(); }))).into_any_element()
     }
     pub fn insert_chart(&mut self, kind: ChartKind, cx: &mut Context<Self>) {
         let range=self.wb.selection(); let sheet=self.sheet();
@@ -362,15 +380,18 @@ impl SheetView {
     }
     pub fn chart_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(i)=self.chart_index else { return div().into_any_element() }; let Some(obj)=self.wb.charts.get(i) else { return div().into_any_element() };
+        let tr=crate::settings::tr; let fam=pureoffice_opc::Family::Sheet;
         let name=obj.sheet.clone();
         let indices:Vec<usize>=self.wb.charts.iter().enumerate().filter(|(_,c)|c.sheet==name).map(|(i,_)|i).collect();
-        let mut bar=div().flex().flex_wrap().gap(px(4.)).p(px(4.)).bg(fluent::surface()).text_color(fluent::text());
-        for j in indices { bar=bar.child(div().id(("chart-select",j)).px(px(8.)).py(px(4.)).text_size(px(12.)).cursor_pointer().child(format!("图表 {}",j+1)).on_click(cx.listener(move |v,_,_,cx|v.choose_chart(j,cx)))); }
-        bar=bar.child(ui::secondary_button("chart-properties","属性 / Properties").on_click(cx.listener(|v,_,w,cx|v.edit_chart(w,cx))))
-            .child(ui::secondary_button("chart-refresh","刷新").on_click(cx.listener(|v,_,_,cx|v.refresh_chart(cx))))
-            .child(ui::secondary_button("chart-delete","删除").on_click(cx.listener(move |v,_,_,cx| { if i<v.wb.charts.len() { v.wb.charts.remove(i); v.chart_index=None; v.changed(cx); } })))
-            .child(ui::secondary_button("chart-close","关闭").on_click(cx.listener(|v,_,_,cx| { v.chart_index=None; cx.notify(); })));
-        div().id("chart-panel").max_h(px(86.)).overflow_y_scroll().flex_none().border_t_1().border_color(fluent::stroke()).child(bar).into_any_element()
+        let mut bar=div().flex().flex_wrap().items_center().gap(px(2.)).px(px(8.)).py(px(4.)).bg(fluent::surface()).text_color(fluent::text()).text_size(px(12.))
+            .child(div().flex().items_center().gap(px(6.)).pr(px(8.)).child(fluent::icon("data_bar_vertical",16.,fluent::accent(fam))).child(div().font_weight(FontWeight::SEMIBOLD).child(tr("图表","Chart"))));
+        if indices.len()>1 { let mut tabs=crate::fd::segments().mr(px(8.)); for j in indices { tabs=tabs.child(crate::fd::segment(("chart-select",j),crate::localized_format!("图表 {}","Chart {}",j+1),j==i,fam).on_click(cx.listener(move |v,_,_,cx|v.choose_chart(j,cx)))); } bar=bar.child(tabs); }
+        bar=bar.child(crate::fd::subtle("chart-properties","settings",tr("属性","Properties")).on_click(cx.listener(|v,_,w,cx|v.edit_chart(w,cx))))
+            .child(crate::fd::subtle("chart-refresh","arrow_sync",tr("刷新","Refresh")).on_click(cx.listener(|v,_,_,cx|v.refresh_chart(cx))))
+            .child(crate::fd::subtle("chart-delete","delete",tr("删除","Delete")).on_click(cx.listener(move |v,_,_,cx| { if i<v.wb.charts.len() { v.wb.charts.remove(i); v.chart_index=None; v.changed(cx); } })))
+            .child(div().flex_1())
+            .child(crate::fd::icon_button("chart-close","dismiss","Close").size(px(28.)).on_click(cx.listener(|v,_,_,cx| { v.chart_index=None; cx.notify(); })));
+        div().id("chart-panel").max_h(px(86.)).overflow_y_scroll().flex_none().border_t_1().border_color(fluent::divider()).child(bar).into_any_element()
     }
 }
 

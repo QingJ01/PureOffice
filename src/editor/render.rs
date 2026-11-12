@@ -238,7 +238,7 @@ impl R<'_> {
     fn markdown_source(&self,b:&Block,cx:&mut Context<Editor>)->AnyElement {
         let id=b.id;let editable=self.ed.markdown_mode&&!self.ghost;
         div().px(px(12.)).py(px(10.)).rounded(px(6.)).bg(Theme::bg_overlay()).text_size(px(13.)).line_height(px(20.))
-            .child(div().text_color(Theme::text_caption()).child("HTML / Markdown 源码块 · 双击编辑 / Double-click to edit"))
+            .child(div().text_color(Theme::text_caption()).child(crate::settings::tr("HTML / Markdown 源码块 · 双击编辑","HTML / Markdown source block · double-click to edit")))
             .child(div().text_color(Theme::text()).child(crate::markdown::raw_preview(b).unwrap_or_default()))
             .on_mouse_down(MouseButton::Left,cx.listener(move|_,ev:&MouseDownEvent,w,cx| {
                 if editable&&ev.click_count==2 {w.prevent_default();cx.stop_propagation();cx.emit(super::view::EditorEvent::EditMarkdownSource(id));}

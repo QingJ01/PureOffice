@@ -1385,9 +1385,9 @@ impl Render for SlidesView {
                     .child(div().text_size(px(26.)).text_color(gpui::white()).child(clock))
                     .child(div().text_size(px(13.)).text_color(rgb(0xAAAAAA)).child(if self.audience.is_some() {crate::settings::tr("独立放映窗口 · Esc 结束", "Separate output · Esc to end")} else {crate::settings::tr("演讲者视图 · 按 P 退出", "Presenter view · press P to exit")}))
                     .child(div().flex().flex_wrap().gap(px(4.))
-                        .child(crate::ui::secondary_button("presenter-prev",crate::settings::tr("上一张","Previous")).on_click(cx.listener(|v,_,w,cx| {v.navigate_show("left",w,cx);})))
-                        .child(crate::ui::secondary_button("presenter-next",crate::settings::tr("下一张","Next")).on_click(cx.listener(|v,_,w,cx| {v.navigate_show("right",w,cx);})))
-                        .child(crate::ui::secondary_button("presenter-end",crate::settings::tr("结束放映","End show")).on_click(cx.listener(|v,_,w,cx|v.end_show(w,cx)))))
+                        .child(presenter_button("presenter-prev",crate::settings::tr("上一张","Previous")).on_click(cx.listener(|v,_,w,cx| {v.navigate_show("left",w,cx);})))
+                        .child(presenter_button("presenter-next",crate::settings::tr("下一张","Next")).on_click(cx.listener(|v,_,w,cx| {v.navigate_show("right",w,cx);})))
+                        .child(presenter_button("presenter-end",crate::settings::tr("结束放映","End show")).on_click(cx.listener(|v,_,w,cx|v.end_show(w,cx)))))
                     .child(div().id("presenter-notes").flex_1().min_h_0().overflow_y_scroll().text_size(px(15.)).line_height(px(22.)).text_color(gpui::white()).child(if notes.is_empty() { crate::settings::tr("此页没有备注", "No notes for this slide").to_string() } else { notes }))
                     .child(div().text_size(px(12.)).text_color(rgb(0xAAAAAA)).child(crate::settings::tr("下一张", "Next slide")))
                     .children(next.map(|nx| {
@@ -1867,4 +1867,9 @@ mod rotation_tests {
             assert!((drag.degrees(at(angle+43.),true).unwrap()-(angle+45.).rem_euclid(360.)).abs()<0.001);
         }}}
     }
+}
+
+/// A button on the presenter view's dark panel.
+fn presenter_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div().id(id).h(px(32.)).px(px(14.)).flex().items_center().rounded(px(4.)).cursor_pointer().text_size(px(13.)).text_color(gpui::white()).bg(hsla(0., 0., 1., 0.1)).hover(|s| s.bg(hsla(0., 0., 1., 0.18))).active(|s| s.bg(hsla(0., 0., 1., 0.24))).child(label)
 }

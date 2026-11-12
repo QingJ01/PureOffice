@@ -174,11 +174,15 @@ impl PdfView {
             for (index,a) in self.annots.get(&page).into_iter().flatten().enumerate() {
                 let label=match &a.kind {AnnoKind::Highlight=>crate::settings::tr("高亮","Highlight"),AnnoKind::Underline=>crate::settings::tr("下划线","Underline"),AnnoKind::Text(_)=>crate::settings::tr("便签","Note"),AnnoKind::Ink(_)=>crate::settings::tr("手绘","Ink")};
                 let text=if let AnnoKind::Text(t)=&a.kind {t.clone()} else {label.to_string()};
-                rows.push(div().id(SharedString::from(format!("pdf-anno-row-{page}-{index}"))).p(px(8.)).border_b_1().border_color(fluent::divider()).flex().flex_col().gap(px(5.)).child(div().id(("pdf-anno-go",page*100000+index)).cursor_pointer().text_size(px(11.)).text_color(fluent::text_secondary()).child(format!("{} · {label}",vix+1)).on_click(cx.listener(move |v,_,_,cx|v.go(vix,cx)))).child(div().text_size(px(12.)).text_color(fluent::text()).child(text)).child(div().flex().gap(px(12.)).when(matches!(a.kind,AnnoKind::Text(_)),|d|d.child(div().id(("pdf-note-edit",page*100000+index)).cursor_pointer().text_size(px(12.)).child(crate::settings::tr("编辑","Edit")).on_click(cx.listener(move |v,_,w,cx|v.open_note(page,Some(index),(0.,0.),w,cx))))).child(div().id(("pdf-anno-delete",page*100000+index)).cursor_pointer().text_size(px(12.)).child(crate::settings::tr("删除","Delete")).on_click(cx.listener(move |v,_,_,cx|v.delete_annotation(page,index,cx))))).into_any_element());
+                let swatch=gpui::Rgba {r:a.color[0],g:a.color[1],b:a.color[2],a:1.};
+                rows.push(div().id(SharedString::from(format!("pdf-anno-row-{page}-{index}"))).mx(px(8.)).px(px(8.)).py(px(8.)).rounded(px(4.)).hover(|s|s.bg(fluent::hover())).flex().flex_col().gap(px(4.))
+                    .child(div().id(("pdf-anno-go",page*100000+index)).cursor_pointer().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(fluent::text_secondary()).child(div().size(px(10.)).rounded(px(2.)).bg(swatch)).child(crate::localized_format!("第 {} 页 · {}","Page {} · {}",vix+1,label)).on_click(cx.listener(move |v,_,_,cx|v.go(vix,cx))))
+                    .child(div().text_size(px(13.)).text_color(fluent::text()).whitespace_normal().child(text))
+                    .child(div().flex().gap(px(2.)).ml(px(-8.)).when(matches!(a.kind,AnnoKind::Text(_)),|d|d.child(crate::fd::subtle(("pdf-note-edit",page*100000+index),"edit",crate::settings::tr("编辑","Edit")).on_click(cx.listener(move |v,_,w,cx|v.open_note(page,Some(index),(0.,0.),w,cx))))).child(crate::fd::subtle(("pdf-anno-delete",page*100000+index),"delete",crate::settings::tr("删除","Delete")).on_click(cx.listener(move |v,_,_,cx|v.delete_annotation(page,index,cx))))).into_any_element());
             }
         }
-        if rows.is_empty() {rows.push(div().p(px(12.)).text_size(px(12.)).child(crate::settings::tr("尚无批注","No annotations")).into_any_element());}
-        Some(div().id("pdf-annotations").w(px(PANEL_W)).h_full().flex_none().overflow_y_scroll().bg(fluent::surface()).border_l_1().border_color(fluent::divider()).text_color(fluent::text()).child(div().p(px(10.)).text_size(px(14.)).child(crate::settings::tr("批注","Annotations"))).children(rows).into_any_element())
+        if rows.is_empty() {rows.push(div().px(px(16.)).child(crate::fd::hint(crate::settings::tr("还没有批注。用「批注」选项卡里的高亮、下划线、便签或手绘添加。","No annotations yet. Add highlights, underlines, notes or ink from the Annotate tab."))).into_any_element());}
+        Some(div().id("pdf-annotations").w(px(PANEL_W)).h_full().flex_none().overflow_y_scroll().bg(fluent::surface()).border_l_1().border_color(fluent::divider()).text_color(fluent::text()).child(div().h(px(44.)).px(px(16.)).flex().items_center().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(crate::settings::tr("批注","Annotations"))).children(rows).into_any_element())
     }
     pub(super) fn outline_panel(&self,cx:&mut Context<Self>)->Option<AnyElement> {
         if !self.outline_open {return None;}
@@ -187,10 +191,10 @@ impl PdfView {
         let vis=self.vis();let mut rows=vec![];
         for (i,(title,page,depth)) in entries.into_iter().enumerate() {
             let target=page.and_then(|p|vis.iter().position(|v|v.0==p));
-            rows.push(div().id(("pdf-outline",i)).py(px(7.)).pr(px(8.)).pl(px(8.+depth.min(6) as f32*12.)).text_size(px(12.)).text_color(if target.is_some() {fluent::text()} else {fluent::text_secondary()}).when_some(target,|d,at|d.cursor_pointer().hover(|s|s.bg(fluent::hover())).on_click(cx.listener(move |v,_,_,cx|v.go(at,cx)))).child(title).into_any_element());
+            rows.push(div().id(("pdf-outline",i)).mx(px(6.)).rounded(px(4.)).py(px(6.)).pr(px(8.)).pl(px(8.+depth.min(6) as f32*14.)).text_size(px(13.)).text_color(if target.is_some() {fluent::text()} else {fluent::text_secondary()}).when_some(target,|d,at|d.cursor_pointer().hover(|s|s.bg(fluent::hover())).on_click(cx.listener(move |v,_,_,cx|v.go(at,cx)))).child(title).into_any_element());
         }
-        if rows.is_empty() {rows.push(div().p(px(12.)).text_size(px(12.)).child(crate::settings::tr("此 PDF 没有目录书签","This PDF has no outline bookmarks")).into_any_element());}
-        Some(div().id("pdf-outline-rail").w(px(RAIL_W)).h_full().flex_none().overflow_y_scroll().bg(fluent::window_bg()).border_r_1().border_color(fluent::divider()).text_color(fluent::text()).child(div().p(px(10.)).text_size(px(14.)).child(crate::settings::tr("目录","Outline"))).children(rows).into_any_element())
+        if rows.is_empty() {rows.push(div().px(px(16.)).child(crate::fd::hint(crate::settings::tr("这个 PDF 没有目录书签","This PDF has no outline bookmarks"))).into_any_element());}
+        Some(div().id("pdf-outline-rail").w(px(RAIL_W)).h_full().flex_none().overflow_y_scroll().bg(fluent::window_bg()).border_r_1().border_color(fluent::divider()).text_color(fluent::text()).child(div().h(px(44.)).px(px(16.)).flex().items_center().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(crate::settings::tr("目录","Outline"))).children(rows).into_any_element())
     }
 }
 

@@ -1,5 +1,7 @@
 use super::SlidesView;
-use crate::{fluent,ui,input::{TextField,TextFieldEvent}};
+use crate::{fd,fluent,input::{TextField,TextFieldEvent}};
+use gpui::prelude::FluentBuilder;
+use pureoffice_opc::Family;
 use gpui::*;
 use pureoffice_slides::{Gradient,Kind};
 use std::{collections::VecDeque,sync::{Arc,Mutex,OnceLock}};
@@ -17,7 +19,19 @@ pub(super) fn image(png:&Arc<Vec<u8>>) -> Option<Arc<RenderImage>> {
     Some(image)
 }
 
-pub(super) struct Dialog {base:Gradient,mode:usize,scaled:bool,rotate:bool,fields:[Entity<TextField>;3],initial:[String;3],target:(usize,Vec<usize>,u32),error:Option<String>}
+/// One color stop row of the editor: its color (picked from the palette or
+/// typed as hex) and position / opacity fields.
+pub(super) struct Stop {color:u32,pos:Entity<TextField>,alpha:Entity<TextField>}
+pub(super) struct Dialog {base:Gradient,mode:usize,scaled:bool,rotate:bool,stops:Vec<Stop>,sel:usize,hex:Entity<TextField>,angle:Entity<TextField>,focus:[Entity<TextField>;4],initial:[String;3],target:(usize,Vec<usize>,u32),error:Option<String>}
+
+impl Dialog {
+    /// The editor as the three texts `values` validates: stop lines, angle,
+    /// focus insets.
+    fn texts(&self,cx:&App) -> [String;3] {
+        let stops=self.stops.iter().map(|s|format!("{} #{:06X} {}",s.pos.read(cx).text.trim().trim_end_matches('%'),s.color,s.alpha.read(cx).text.trim().trim_end_matches('%'))).collect::<Vec<_>>().join("\n");
+        [stops,self.angle.read(cx).text.clone(),self.focus.iter().map(|f|f.read(cx).text.trim().to_string()).collect::<Vec<_>>().join(" ")]
+    }
+}
 
 fn values(base:&Gradient,mode:usize,scaled:bool,rotate:bool,text:[&str;3]) -> Result<Gradient,String> {
     let number=|s:&str|s.trim().trim_end_matches('%').parse::<f32>().ok().filter(|v|v.is_finite());
@@ -25,12 +39,12 @@ fn values(base:&Gradient,mode:usize,scaled:bool,rotate:bool,text:[&str;3]) -> Re
     for (i,line) in text[0].lines().filter(|l|!l.trim().is_empty()).enumerate() {
         let a=line.split_whitespace().collect::<Vec<_>>();
         let valid=(|| {if a.len()!=3 {return None;}let p=number(a[0])?;let hex=a[1].trim_start_matches('#');if hex.len()!=6 {return None;}let color=u32::from_str_radix(hex,16).ok()?;let alpha=number(a[2])?;if !(0. ..=100.).contains(&p)||!(0. ..=100.).contains(&alpha) {return None;}Some((p/100.,color,alpha/100.))})();
-        let Some((p,c,a))=valid else {return Err(format!("第 {} 行：位置% #RRGGBB 不透明度% / Invalid stop",i+1));};g.stops.push((c,p));g.alpha.push(a);
+        let Some((p,c,a))=valid else {return Err(crate::localized_format!("色标 {} 无效：位置和不透明度须为 0–100 的数字","Stop {} is invalid: position and opacity must be numbers from 0 to 100",i+1));};g.stops.push((c,p));g.alpha.push(a);
     }
-    if !(2..=64).contains(&g.stops.len()) {return Err("请输入 2–64 个色标 / Enter 2–64 stops".into());}
-    g.angle=number(text[1]).ok_or("角度必须是数字 / Invalid angle")?.rem_euclid(360.);
-    let focus=text[2].split_whitespace().map(number).collect::<Option<Vec<_>>>().filter(|v|v.len()==4&&v.iter().all(|x|(0. ..=100.).contains(x))).ok_or("焦点须为四个 0–100 的边距 / Four inset percentages required")?;
-    g.focus=std::array::from_fn(|i|focus[i]/100.);if g.focus[0]+g.focus[2]>1.00001||g.focus[1]+g.focus[3]>1.00001 {return Err("相对边距之和不能超过 100% / Opposing insets must total at most 100%".into());}
+    if !(2..=64).contains(&g.stops.len()) {return Err(crate::settings::tr("渐变需要 2 到 64 个色标","A gradient needs 2 to 64 stops").into());}
+    g.angle=number(text[1]).ok_or(crate::settings::tr("角度须为数字","The angle must be a number"))?.rem_euclid(360.);
+    let focus=text[2].split_whitespace().map(number).collect::<Option<Vec<_>>>().filter(|v|v.len()==4&&v.iter().all(|x|(0. ..=100.).contains(x))).ok_or(crate::settings::tr("中心位置须为四个 0–100 的百分比","The center needs four percentages from 0 to 100"))?;
+    g.focus=std::array::from_fn(|i|focus[i]/100.);if g.focus[0]+g.focus[2]>1.00001||g.focus[1]+g.focus[3]>1.00001 {return Err(crate::settings::tr("相对两边的距离之和不能超过 100%","Opposite insets can add up to 100% at most").into());}
     Ok(g)
 }
 
@@ -40,45 +54,103 @@ impl SlidesView {
         self.end_edit(window,cx);if self.editing {return;}self.finish_curve_drag();
         let Some(s)=self.selected.and_then(|i|self.active_shape(i)).filter(|s|s.kind==Kind::Shape) else {return};
         let base=s.fill_grad.clone().unwrap_or_else(||Gradient {stops:vec![(s.fill.unwrap_or(self.last_fill),0.),(0xFFFFFF,1.)],..Default::default()});
-        if !base.renderable() {self.note=Some("复杂渐变保留原始数据，暂不支持直接编辑；可先改为纯色再新建渐变 / Complex gradient preserved; replace with solid fill before creating a new gradient".into());cx.notify();return;}
+        if !base.renderable() {self.note=Some(crate::settings::tr("这个渐变较复杂，已原样保留，暂不能直接编辑。可以先改成纯色填充，再新建渐变。","This gradient is complex and is kept as is; it can't be edited here. Switch to a solid fill first, then create a new gradient.").into());cx.notify();return;}
         let target=(self.current,self.group_stack.clone(),s.id);
-        let initial=[base.stops.iter().enumerate().map(|(i,(c,p))|format!("{} #{c:06X} {}",p*100.,base.alpha.get(i).copied().unwrap_or(1.)*100.)).collect::<Vec<_>>().join("\n"),base.angle.to_string(),base.focus.iter().map(|v|(v*100.).to_string()).collect::<Vec<_>>().join(" ")];
-        let fields=std::array::from_fn(|i|cx.new(|cx| {let mut f=TextField::new("",cx);f.text=initial[i].clone();f.multiline=i==0;f}));
-        for f in &fields {self._subs.push(cx.subscribe_in(f,window,|v,_,ev,w,cx|match ev {TextFieldEvent::Submit=>v.apply_gradient(w,cx),TextFieldEvent::Cancel=>v.close_gradient(w,cx),_=>{}}));}
-        window.focus(&fields[0].focus_handle(cx));let mode=if !base.radial {0} else if base.path_kind=="rect" {2} else {1};
-        self.gradient_dialog=Some(Dialog {mode,scaled:base.scaled,rotate:base.rotate_with_shape,base,fields,initial,target,error:None});cx.notify();
+        let num=|v:f32|{let r=(v*100.).round()/100.;if r.fract()==0. {format!("{r:.0}")} else {format!("{r}")}};
+        let stops=base.stops.iter().enumerate().map(|(i,(c,p))|self.gradient_stop(*c,num(p*100.),num(base.alpha.get(i).copied().unwrap_or(1.)*100.),window,cx)).collect::<Vec<_>>();
+        let angle=self.gradient_field(num(base.angle),window,cx);
+        let focus=std::array::from_fn(|i|self.gradient_field(num(base.focus[i]*100.),window,cx));
+        let hex=self.gradient_field(format!("{:06X}",base.stops.first().map(|s|s.0).unwrap_or(0)),window,cx);
+        self._subs.push(cx.subscribe_in(&hex,window,|v,f,ev,_,cx|if matches!(ev,TextFieldEvent::Changed) {if let Some(c)=fd::parse_hex(&f.read(cx).text)&&let Some(d)=&mut v.gradient_dialog&&let Some(s)=d.stops.get_mut(d.sel) {s.color=c;cx.notify();}}));
+        let mode=if !base.radial {0} else if base.path_kind=="rect" {2} else {1};
+        let mut d=Dialog {mode,scaled:base.scaled,rotate:base.rotate_with_shape,base,stops,sel:0,hex,angle,focus,initial:Default::default(),target,error:None};
+        d.initial=d.texts(cx);
+        if let Some(s)=d.stops.first() {window.focus(&s.pos.focus_handle(cx));}
+        self.gradient_dialog=Some(d);cx.notify();
+    }
+    fn gradient_field(&mut self,text:String,window:&mut Window,cx:&mut Context<Self>) -> Entity<TextField> {
+        let f=cx.new(|cx| {let mut f=TextField::new("",cx);f.text=text;f});
+        self._subs.push(cx.subscribe_in(&f,window,|v,_,ev,w,cx|match ev {TextFieldEvent::Submit=>v.apply_gradient(w,cx),TextFieldEvent::Cancel=>v.close_gradient(w,cx),_=>{}}));
+        f
+    }
+    fn gradient_stop(&mut self,color:u32,pos:String,alpha:String,window:&mut Window,cx:&mut Context<Self>) -> Stop {
+        Stop {color,pos:self.gradient_field(pos,window,cx),alpha:self.gradient_field(alpha,window,cx)}
+    }
+    fn add_gradient_stop(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        let Some(d)=&self.gradient_dialog else {return};
+        if d.stops.len()>=64 {return;}
+        // Halfway between the selected stop and the next one, in its color.
+        let at=|s:&Stop|s.pos.read(cx).text.trim().trim_end_matches('%').parse::<f32>().unwrap_or(0.);
+        let (cur,next)=(d.stops.get(d.sel).map(at).unwrap_or(0.),d.stops.get(d.sel+1).map(at).unwrap_or(100.));
+        let color=d.stops.get(d.sel).map(|s|s.color).unwrap_or(0xFFFFFF);let at_ix=d.sel+1;
+        let pos=format!("{}",((cur+next)/2.).round());
+        let stop=self.gradient_stop(color,pos,"100".into(),window,cx);
+        if let Some(d)=&mut self.gradient_dialog {d.stops.insert(at_ix.min(d.stops.len()),stop);d.sel=at_ix.min(d.stops.len()-1);d.error=None;}
+        self.sync_gradient_hex(cx);
+    }
+    fn sync_gradient_hex(&mut self,cx:&mut Context<Self>) {
+        if let Some(d)=&self.gradient_dialog {let c=d.stops.get(d.sel).map(|s|s.color).unwrap_or(0);d.hex.update(cx,|f,cx|f.set_text(&format!("{c:06X}"),cx));}
+        cx.notify();
     }
     pub(super) fn close_gradient(&mut self,window:&mut Window,cx:&mut Context<Self>) {self.gradient_dialog=None;window.focus(&self.focus);cx.notify();}
     pub(super) fn gradient_pending(&mut self,cx:&mut Context<Self>) -> bool {
-        if let Some(d)=&mut self.shadow_dialog {d.error=Some("请先应用或取消阴影设置 / Apply or cancel shadow settings first".into());cx.notify();return true;}
-        if let Some(d)=&mut self.gradient_dialog {d.error=Some("请先应用或取消渐变设置 / Apply or cancel gradient settings first".into());cx.notify();true} else {false}
+        if let Some(d)=&mut self.shadow_dialog {d.error=Some(crate::settings::tr("请先应用或取消阴影设置","Apply or cancel the shadow settings first").into());cx.notify();return true;}
+        if let Some(d)=&mut self.gradient_dialog {d.error=Some(crate::settings::tr("请先应用或取消渐变设置","Apply or cancel the gradient settings first").into());cx.notify();true} else {false}
     }
     fn apply_gradient(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         let Some(d)=&self.gradient_dialog else {return};
-        if self.current!=d.target.0||self.group_stack!=d.target.1||self.selected.and_then(|i|self.active_shape(i)).is_none_or(|s|s.id!=d.target.2) {if let Some(d)=&mut self.gradient_dialog {d.error=Some("对象已改变，请取消后重新打开 / Selection changed; cancel and reopen".into());}cx.notify();return;}
+        if self.current!=d.target.0||self.group_stack!=d.target.1||self.selected.and_then(|i|self.active_shape(i)).is_none_or(|s|s.id!=d.target.2) {if let Some(d)=&mut self.gradient_dialog {d.error=Some(crate::settings::tr("所选对象已改变，请取消后重新打开","The selection changed; cancel and open again").into());}cx.notify();return;}
         let original_mode=if !d.base.radial {0} else if d.base.path_kind=="rect" {2} else {1};
-        let unchanged=d.fields.iter().zip(&d.initial).all(|(f,t)|f.read(cx).text==*t)&&d.mode==original_mode&&d.scaled==d.base.scaled&&d.rotate==d.base.rotate_with_shape;
+        let texts=d.texts(cx);
+        let unchanged=texts==d.initial&&d.mode==original_mode&&d.scaled==d.base.scaled&&d.rotate==d.base.rotate_with_shape;
         if unchanged&&self.selected.and_then(|i|self.active_shape(i)).is_some_and(|s|s.fill_grad.is_some()) {self.close_gradient(window,cx);return;}
-        let text=d.fields.each_ref().map(|f|f.read(cx).text.as_str());
-        match values(&d.base,d.mode,d.scaled,d.rotate,text) {Ok(g)=> {self.close_gradient(window,cx);self.restyle(move |s|s.fill_grad=Some(g.clone()),cx);},Err(e)=> {if let Some(d)=&mut self.gradient_dialog {d.error=Some(e);}cx.notify();}}
+        match values(&d.base,d.mode,d.scaled,d.rotate,texts.each_ref().map(|t|t.as_str())) {Ok(g)=> {self.close_gradient(window,cx);self.restyle(move |s|s.fill_grad=Some(g.clone()),cx);},Err(e)=> {if let Some(d)=&mut self.gradient_dialog {d.error=Some(e);}cx.notify();}}
     }
     pub(super) fn gradient_dialog_el(&self,cx:&mut Context<Self>) -> AnyElement {
         let Some(d)=&self.gradient_dialog else {return div().into_any_element()};
-        let field=|label:&'static str,f:&Entity<TextField>,h:f32|div().flex().flex_col().gap(px(4.)).child(label).child(div().h(px(h)).flex_none().px(px(6.)).border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()));
-        let mut modes=div().flex().gap(px(8.));for (i,label) in ["线性 / Linear","径向 / Radial","矩形 / Rectangular"].into_iter().enumerate() {
-            modes=modes.child(div().id(("gradient-mode",i)).p(px(6.)).rounded(px(4.)).border_1().border_color(fluent::stroke()).bg(if d.mode==i {fluent::hover()} else {fluent::surface()}).cursor_pointer().child(label).on_click(cx.listener(move |v,_,_,cx| {if let Some(d)=&mut v.gradient_dialog {d.mode=i;}cx.notify();})));
+        let tr=crate::settings::tr;const F:Family=Family::Slides;
+        let mut modes=fd::segments();
+        for (i,(zh,en)) in [("线性","Linear"),("径向","Radial"),("矩形","Rectangular")].into_iter().enumerate() {
+            modes=modes.child(fd::segment(("gradient-mode",i),tr(zh,en),d.mode==i,F).on_click(cx.listener(move |v,_,_,cx| {if let Some(d)=&mut v.gradient_dialog {d.mode=i;}cx.notify();})));
         }
-        let toggle=|id:&'static str,label:&'static str,on:bool,which:bool|ui::secondary_button(id,label).child(if on {" ☑"} else {" ☐"}).on_click(cx.listener(move |v,_,_,cx| {if let Some(d)=&mut v.gradient_dialog {if which {d.rotate = !d.rotate;} else {d.scaled = !d.scaled;}}cx.notify();}));
-        let body=ui::dialog("gradient-dialog").w(px(520.)).max_h_full().overflow_y_scroll().p(px(16.)).flex().flex_col().gap(px(10.)).text_size(px(12.)).text_color(fluent::text())
-            .child(div().text_size(px(18.)).child("渐变设置 / Gradient settings"))
-            .child(div().text_color(fluent::text_secondary()).child("应用后修改文稿；取消不改变内容 / Changes apply only when confirmed"))
-            .child(modes).child(field("每行：位置% #RRGGBB 不透明度% / Position, RGB, opacity",&d.fields[0],140.))
-            .child(field("线性角度（顺时针）/ Linear angle, clockwise",&d.fields[1],28.))
-            .child(field("径向焦点边距：左 上 右 下 % / Focus insets L T R B",&d.fields[2],28.))
-            .child(div().flex().gap(px(8.)).child(toggle("gradient-scaled","随宽高缩放 / Scale bands",d.scaled,false)).child(toggle("gradient-rotate","随形状旋转 / Rotate with shape",d.rotate,true)))
-            .children(d.error.as_ref().map(|e|div().text_color(crate::theme::Theme::danger()).child(e.clone())))
-            .child(div().flex().justify_end().gap(px(8.)).child(ui::secondary_button("gradient-cancel","取消 / Cancel").on_click(cx.listener(|v,_,w,cx|v.close_gradient(w,cx)))).child(ui::primary_button("gradient-apply","应用 / Apply").on_click(cx.listener(|v,_,w,cx|v.apply_gradient(w,cx)))));
-        div().absolute().inset_0().bg(black().opacity(0.25)).flex().items_center().justify_center().p(px(12.)).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()).child(body).into_any_element()
+        // A preview strip: the stops in order, each band its color.
+        let preview=div().h(px(18.)).flex().rounded(px(3.)).overflow_hidden().border_1().border_color(fluent::stroke()).children(d.stops.iter().map(|s|div().flex_1().h_full().bg(rgb(s.color))));
+        let many=d.stops.len()>2;
+        let rows=d.stops.iter().enumerate().map(|(i,s)| {
+            let on=i==d.sel;
+            div().id(("gradient-stop",i)).flex().items_center().gap(px(8.)).px(px(6.)).py(px(4.)).rounded(px(4.)).cursor_pointer().when(on,|r|r.bg(fluent::accent_soft(F))).hover(|r|r.bg(fluent::hover()))
+                .on_click(cx.listener(move |v,_,_,cx| {if let Some(d)=&mut v.gradient_dialog {d.sel=i;}v.sync_gradient_hex(cx);}))
+                .child(div().size(px(22.)).flex_none().rounded(px(4.)).bg(rgb(s.color)).border_1().border_color(fluent::stroke()))
+                .child(div().w(px(56.)).flex_none().text_color(fluent::text_secondary()).child(crate::localized_format!("色标 {}","Stop {}",i+1)))
+                .child(div().flex().items_center().gap(px(4.)).child(fd::label(tr("位置","Position"))).child(fd::input_unit(&s.pos,"%").w(px(84.))))
+                .child(div().flex().items_center().gap(px(4.)).child(fd::label(tr("不透明度","Opacity"))).child(fd::input_unit(&s.alpha,"%").w(px(84.))))
+                .child(div().flex_1())
+                .when(many,|r|r.child(fd::icon_button(("gradient-stop-remove",i),"delete","Remove").size(px(28.)).on_click(cx.listener(move |v,_,_,cx| {cx.stop_propagation();if let Some(d)=&mut v.gradient_dialog&&d.stops.len()>2 {d.stops.remove(i);d.sel=d.sel.min(d.stops.len()-1);d.error=None;}v.sync_gradient_hex(cx);}))))
+        }).collect::<Vec<_>>();
+        let sel_color=d.stops.get(d.sel).map(|s|s.color);
+        let mut palette=div().w(px(222.)).flex().flex_wrap().gap(px(2.));
+        for (i,c) in fd::SWATCHES.iter().copied().enumerate() {
+            palette=palette.child(fd::swatch(("gradient-swatch",i),c,sel_color==Some(c),F).on_click(cx.listener(move |v,_,_,cx| {if let Some(d)=&mut v.gradient_dialog&&let Some(s)=d.stops.get_mut(d.sel) {s.color=c;}v.sync_gradient_hex(cx);})));
+        }
+        let mut body=fd::body()
+            .child(fd::field(tr("类型","Type"),div().flex().child(modes)))
+            .child(fd::field(tr("色标","Color stops"),div().flex().flex_col().gap(px(6.)).child(preview).child(div().flex().flex_col().children(rows)).child(div().flex().child(fd::subtle("gradient-stop-add","add",tr("添加色标","Add stop")).on_click(cx.listener(|v,_,w,cx|v.add_gradient_stop(w,cx)))))))
+            .child(fd::field(crate::localized_format!("色标 {} 的颜色","Color of stop {}",d.sel+1),div().flex().flex_col().gap(px(8.)).child(palette).child(div().flex().items_center().gap(px(4.)).child(div().text_color(fluent::text_secondary()).child("#")).child(fd::input(&d.hex).w(px(88.))))));
+        if d.mode==0 {body=body.child(fd::field(tr("角度（顺时针）","Angle (clockwise)"),fd::input_unit(&d.angle,"°").w(px(120.))));}
+        else {
+            let mut row=div().flex().gap(px(8.));
+            for (i,(zh,en)) in [("左","Left"),("上","Top"),("右","Right"),("下","Bottom")].into_iter().enumerate() {row=row.child(div().flex_1().min_w_0().child(fd::field(tr(zh,en),fd::input_unit(&d.focus[i],"%"))));}
+            body=body.child(fd::field(tr("中心位置（距各边）","Center inset from each edge"),row));
+        }
+        body=body.child(div().flex().flex_wrap().gap_x(px(20.))
+                .child(fd::checkbox("gradient-rotate",tr("随形状旋转","Rotate with shape"),d.rotate,F).on_click(cx.listener(|v,_,_,cx| {if let Some(d)=&mut v.gradient_dialog {d.rotate=!d.rotate;}cx.notify();})))
+                .child(fd::checkbox("gradient-scaled",tr("随形状缩放","Scale with shape"),d.scaled,F).on_click(cx.listener(|v,_,_,cx| {if let Some(d)=&mut v.gradient_dialog {d.scaled=!d.scaled;}cx.notify();}))))
+            .children(d.error.as_ref().map(|e|fd::error(fd::bi(e))));
+        let card=fd::card("gradient-dialog").w(px(560.)).max_h_full()
+            .child(fd::header(tr("渐变填充","Gradient fill"),cx.listener(|v,_,w,cx|v.close_gradient(w,cx))))
+            .child(div().id("gradient-body").flex_1().min_h_0().overflow_y_scroll().child(body))
+            .child(fd::footer().child(fd::secondary("gradient-cancel",tr("取消","Cancel")).on_click(cx.listener(|v,_,w,cx|v.close_gradient(w,cx)))).child(fd::primary("gradient-apply",tr("应用","Apply"),F).on_click(cx.listener(|v,_,w,cx|v.apply_gradient(w,cx)))));
+        div().absolute().inset_0().bg(fd::scrim_color()).flex().items_center().justify_center().p(px(16.)).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()).child(card).into_any_element()
     }
 }
 

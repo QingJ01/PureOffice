@@ -74,7 +74,7 @@ impl<D: DocView> DocHandle for Entity<D> {
     }
     fn status(&self, cx: &App) -> StatusLine {
         let d = self.read(cx);
-        StatusLine { items: d.status_items(cx), kind: d.kind_label(cx), save: d.save_state(cx), language: d.language_label(cx), zoom: d.zoom_pct(cx) }
+        StatusLine { items: d.status_items(cx).into_iter().map(|s| SharedString::from(crate::fd::bi(&s))).collect(), kind: d.kind_label(cx), save: d.save_state(cx), language: d.language_label(cx), zoom: d.zoom_pct(cx) }
     }
     fn commands(&self, cx: &App) -> Vec<crate::ribbon::CmdInfo> {
         self.read(cx).commands()

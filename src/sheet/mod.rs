@@ -29,7 +29,7 @@ const ROW_HEAD_W: f32 = 46.;
 const TABS_H: f32 = 30.;
 const FORMULA_H: f32 = 30.;
 fn manager_dialog_width(viewport:f32)->f32 {(viewport-80.).clamp(0.,640.)}
-fn sheet_dialog_max_height(viewport_height:Pixels,manager:bool)->Pixels {(viewport_height-px(if manager {96.} else {200.})).max(px(0.))}
+fn sheet_dialog_max_height(viewport_height:Pixels,_manager:bool)->Pixels {(viewport_height-px(200.)).max(px(0.))}
 /// cellIs 规则的条件 (→ `ValueOperator` in apply_cf) and the 自定义筛选's;
 /// the last entry is the 公式 rule (op index 6).
 const CF_OPS: [(&str, &str); 9] = [("大于", ">"), ("小于", "<"), ("等于", "="), ("介于", "between"), ("大于等于", ">="), ("小于等于", "<="), ("使用公式", "Use formula"), ("不等于", "<>"), ("不介于", "not between")];
@@ -186,15 +186,36 @@ fn cf_icon_glyph(i: &calc::cf_types::Icon) -> &'static str {
 }
 
 /// One select-chip in the 页面设置 dialog.
-fn ps_chip(i: usize, cur: usize, zh: &'static str, en: &'static str, accent: Hsla, f: impl Fn(&mut PageSetupDlg) + 'static, cx: &mut Context<SheetView>) -> AnyElement {
-    div().id(("ps", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).border_1().border_color(if i == cur { accent } else { fluent::stroke() }).text_size(px(12.)).text_color(if i == cur { accent } else { fluent::text() }).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::PageSetup(d)) = &mut v.dlg { f(d) } cx.notify(); })).child(crate::settings::tr(zh, en)).into_any_element()
+fn ps_chip(i: usize, cur: usize, zh: &'static str, en: &'static str, _accent: Hsla, f: impl Fn(&mut PageSetupDlg) + 'static, cx: &mut Context<SheetView>) -> AnyElement {
+    crate::fd::segment(("ps", i), crate::settings::tr(zh, en), i == cur, Family::Sheet).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::PageSetup(d)) = &mut v.dlg { f(d) } cx.notify(); })).into_any_element()
+}
+
+/// A row of palette swatches that writes `#RRGGBB` into `field` (and a
+/// 无 swatch that clears it): color fields are picked, not typed.
+pub(super) fn swatch_row(id: &'static str, field: &Entity<TextField>, cx: &mut Context<SheetView>) -> Div {
+    let current = crate::fd::parse_hex(&field.read(cx).text);
+    let clear = field.clone();
+    let mut row = div().flex().flex_wrap().items_center().gap(px(2.)).child(
+        div().id((id, 99usize)).h(px(20.)).px(px(6.)).flex().items_center().rounded(px(3.)).border_1().border_color(if current.is_none() { fluent::accent(Family::Sheet) } else { fluent::stroke() }).text_size(px(11.)).cursor_pointer().child(crate::settings::tr("无", "None"))
+            .on_click(cx.listener(move |_, _, _, cx| { clear.update(cx, |f, cx| f.set_text("", cx)); cx.notify(); })),
+    );
+    for (i, c) in crate::fd::SWATCHES.iter().copied().enumerate() {
+        let f = field.clone();
+        row = row.child(crate::fd::swatch((id, i), c, current == Some(c), Family::Sheet).on_click(cx.listener(move |_, _, _, cx| { f.update(cx, |t, cx| t.set_text(&format!("#{c:06X}"), cx)); cx.notify(); })));
+    }
+    row
 }
 
 impl SheetView {
-    pub fn open_cf_manager(&mut self,_window:&mut Window,cx:&mut Context<Self>) {
+    pub fn open_cf_manager(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         let mk=|cx:&mut App,ph:&'static str| cx.new(|cx|TextField::new(ph,cx));
-        let range=mk(cx,crate::settings::tr("应用于","Applies to"));let formula=mk(cx,crate::settings::tr("条件或公式","Condition or formula"));let formula2=mk(cx,"and");let fill=mk(cx,"填充 / Fill");let font=mk(cx,"字体颜色 / Font color");
+        let range=mk(cx,crate::settings::tr("应用于","Applies to"));let formula=mk(cx,crate::settings::tr("条件或公式","Condition or formula"));let formula2=mk(cx,crate::settings::tr("第二个值","Second value"));let fill=mk(cx,"#RRGGBB");let font=mk(cx,"#RRGGBB");
         let sheet=self.sheet();let first=self.wb.cf_list(sheet).first().map(|v|v.index);self.dlg=Some(Dlg::CfManager(CfManagerDialog {sheet,all:false,index:first,op:6,range,formula,formula2,fill,font,bold:None,italic:None,stop:true,error:None}));
+        if let Some(Dlg::CfManager(d))=&self.dlg {
+            let fields=[d.range.clone(),d.formula.clone(),d.formula2.clone(),d.fill.clone(),d.font.clone()];
+            for f in &fields {self._subs.push(cx.subscribe_in(f,window,|v,_,ev:&TextFieldEvent,w,cx|match ev {TextFieldEvent::Submit=>v.cf_manager_apply(cx),TextFieldEvent::Cancel=>v.close_dlg(w,cx),_=>{}}));}
+            window.focus(&fields[0].focus_handle(cx));
+        }
         self.select_cf_manager(first,cx);cx.notify();
     }
 
@@ -202,7 +223,7 @@ impl SheetView {
         let edit=index.and_then(|i|self.wb.cf_edit(self.sheet(),i).ok());
         if let Some(Dlg::CfManager(d))=&mut self.dlg {
             d.index=index;d.error=None;
-            if let Some(e)=edit {d.range.update(cx,|f,cx|f.set_text(&e.range,cx));d.formula.update(cx,|f,cx|f.set_text(&e.formula,cx));d.formula2.update(cx,|f,cx|f.set_text(e.formula2.as_deref().unwrap_or(""),cx));d.fill.update(cx,|f,cx|f.set_text(match e.format.fill.as_ref().map(|x|&x.color) {Some(calc::types::Color::Rgb(s))=>s.as_str(),_=>""},cx));d.font.update(cx,|f,cx|f.set_text(match e.format.font.as_ref().map(|x|&x.color) {Some(calc::types::Color::Rgb(s))=>s.as_str(),_=>""},cx));d.bold=e.format.font.as_ref().and_then(|f|f.b);d.italic=e.format.font.as_ref().and_then(|f|f.i);d.stop=e.stop_if_true;d.op=e.operator.map(|o|match o {calc::cf_types::ValueOperator::GreaterThan=>0,calc::cf_types::ValueOperator::LessThan=>1,calc::cf_types::ValueOperator::Equal=>2,calc::cf_types::ValueOperator::Between=>3,calc::cf_types::ValueOperator::GreaterThanOrEqual=>4,calc::cf_types::ValueOperator::LessThanOrEqual=>5,calc::cf_types::ValueOperator::NotEqual=>7,calc::cf_types::ValueOperator::NotBetween=>8}).unwrap_or(6)} else {d.error=Some(crate::settings::tr("数据条、色阶和图标规则只读，可删除或调整优先级。","Data bar, color scale and icon rules are read-only; delete or reorder them.").into());}
+            if let Some(e)=edit {d.range.update(cx,|f,cx|f.set_text(&e.range,cx));d.formula.update(cx,|f,cx|f.set_text(&e.formula,cx));d.formula2.update(cx,|f,cx|f.set_text(e.formula2.as_deref().unwrap_or(""),cx));d.fill.update(cx,|f,cx|f.set_text(match e.format.fill.as_ref().map(|x|&x.color) {Some(calc::types::Color::Rgb(s))=>s.as_str(),_=>""},cx));d.font.update(cx,|f,cx|f.set_text(match e.format.font.as_ref().map(|x|&x.color) {Some(calc::types::Color::Rgb(s))=>s.as_str(),_=>""},cx));d.bold=e.format.font.as_ref().and_then(|f|f.b);d.italic=e.format.font.as_ref().and_then(|f|f.i);d.stop=e.stop_if_true;d.op=e.operator.map(|o|match o {calc::cf_types::ValueOperator::GreaterThan=>0,calc::cf_types::ValueOperator::LessThan=>1,calc::cf_types::ValueOperator::Equal=>2,calc::cf_types::ValueOperator::Between=>3,calc::cf_types::ValueOperator::GreaterThanOrEqual=>4,calc::cf_types::ValueOperator::LessThanOrEqual=>5,calc::cf_types::ValueOperator::NotEqual=>7,calc::cf_types::ValueOperator::NotBetween=>8}).unwrap_or(6)} else if index.is_some() {d.error=Some(crate::settings::tr("数据条、色阶和图标规则只读，可删除或调整优先级。","Data bar, color scale and icon rules are read-only; delete or reorder them.").into());}
         }
         cx.notify();
     }
@@ -219,19 +240,19 @@ impl SheetView {
 
     fn cf_manager_body(&mut self,cx:&mut Context<Self>)->AnyElement {
         let Some(Dlg::CfManager(d))=&self.dlg else{return div().into_any_element()};
+        let tr=crate::settings::tr;
         let selected=d.index;let all=d.all;let sheet=d.sheet;let rules=self.wb.cf_list(sheet);
+        let kind_label=|r:&calc::cf_types::CfRule|match r {calc::cf_types::CfRule::CellIs {..}=>tr("单元格值","Cell value"),calc::cf_types::CfRule::Formula {..}=>tr("公式","Formula"),calc::cf_types::CfRule::DataBar {..}=>tr("数据条","Data bar"),calc::cf_types::CfRule::ColorScale {..}=>tr("色阶","Color scale"),calc::cf_types::CfRule::IconSet {..}|calc::cf_types::CfRule::IconRating {..}=>tr("图标集","Icon set"),_=>tr("其他","Other")};
+        let cols=|a:AnyElement,b:AnyElement,c:AnyElement,d_:AnyElement,e:AnyElement|div().w_full().min_w_0().flex().gap(px(8.)).items_center().child(div().w(px(36.)).flex_none().child(a)).child(div().w(px(84.)).flex_none().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(b)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(c)).child(div().w(px(100.)).flex_none().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(d_)).child(div().w(px(44.)).flex_none().child(e));
         let rows=rules.iter().filter(|r|all||r.range.split_whitespace().any(|s|pureoffice_sheet::autofilter::ref_range(s).is_some_and(|(a,b,c,e)|{let (r1,c1,r2,c2)=self.wb.selection();a<=r2&&c>=r1&&b<=c2&&e>=c1}))).enumerate().map(|(n,r)|{
             let i=r.index;
             let condition=match &r.cf_rule {
-                calc::cf_types::CfRule::CellIs {operator,formula,formula2,..}=>format!("值 {:?} {}{}",operator,formula,formula2.as_deref().map(|v|format!("; {v}")).unwrap_or_default()),
-                calc::cf_types::CfRule::Formula {formula,..}=>format!("公式 {formula}"),
-                calc::cf_types::CfRule::DataBar {..}=>"数据条 / Data bar".to_string(),
-                calc::cf_types::CfRule::ColorScale {..}=>"色阶 / Color scale".to_string(),
-                calc::cf_types::CfRule::IconSet {..}|calc::cf_types::CfRule::IconRating {..}=>"图标 / Icon set".to_string(),
-                _=>"其他规则 / Other".to_string(),
+                calc::cf_types::CfRule::CellIs {operator,formula,formula2,..}=>format!("{:?} {}{}",operator,formula,formula2.as_deref().map(|v|format!("; {v}")).unwrap_or_default()),
+                calc::cf_types::CfRule::Formula {formula,..}=>format!("={}",formula.trim_start_matches('=')),
+                other=>kind_label(other).to_string(),
             };
             let format=self.wb.model.get_dxf_for_conditional_formatting(sheet,i as u32).ok().flatten();
-            let mut preview=div().w(px(40.)).h(px(22.)).flex_none().flex().items_center().justify_center().rounded(px(3.)).border_1().border_color(fluent::stroke()).child("Aa");
+            let mut preview=div().w(px(40.)).h(px(22.)).flex_none().flex().items_center().justify_center().rounded(px(3.)).border_1().border_color(fluent::stroke()).text_size(px(12.)).child("Aa");
             if let Some(format)=format {
                 if let Some(calc::types::Fill {color:calc::types::Color::Rgb(s)})=format.fill && let Ok(c)=u32::from_str_radix(s.trim_start_matches('#'),16) {preview=preview.bg(rgb(c));}
                 if let Some(font)=format.font {
@@ -240,14 +261,38 @@ impl SheetView {
                     if let calc::types::Color::Rgb(s)=font.color && let Ok(c)=u32::from_str_radix(s.trim_start_matches('#'),16) {preview=preview.text_color(rgb(c));}
                 }
             }
-            div().id(("cf-manager-rule",n)).w_full().min_w_0().flex().gap(px(6.)).items_center().py(px(4.)).border_b_1().border_color(fluent::divider()).cursor_pointer().when(selected==Some(i),|x|x.bg(fluent::surface())).child(div().w(px(32.)).flex_none().text_ellipsis().child(format!("{}",r.priority))).child(div().w(px(112.)).flex_none().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(match &r.cf_rule {calc::cf_types::CfRule::CellIs {..}=>"值 / Cell",calc::cf_types::CfRule::Formula {..}=>"公式 / Formula",calc::cf_types::CfRule::DataBar {..}=>"数据条 / Data bar",calc::cf_types::CfRule::ColorScale {..}=>"色阶 / Color scale",calc::cf_types::CfRule::IconSet {..}|calc::cf_types::CfRule::IconRating {..}=>"图标 / Icon set",_=>"其他 / Other"})).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(condition)).child(div().w(px(110.)).flex_none().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.range.clone())).child(preview).on_click(cx.listener(move|v,_,_,cx|v.select_cf_manager(Some(i),cx))).into_any_element()
+            div().id(("cf-manager-rule",n)).px(px(8.)).py(px(4.)).rounded(px(4.)).cursor_pointer().when(selected==Some(i),|x|x.bg(fluent::accent_soft(Family::Sheet))).hover(|s|s.bg(fluent::hover()))
+                .child(cols(div().text_color(fluent::text_secondary()).child(format!("{}",r.priority)).into_any_element(),kind_label(&r.cf_rule).into_any_element(),condition.into_any_element(),div().text_color(fluent::text_secondary()).child(r.range.clone()).into_any_element(),preview.into_any_element()))
+                .on_click(cx.listener(move|v,_,_,cx|v.select_cf_manager(Some(i),cx))).into_any_element()
         }).collect::<Vec<_>>();
-        let bx=|f:&Entity<TextField>|div().w_full().min_w_0().h(px(28.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).overflow_hidden().child(f.clone());
-        let label=|s:&'static str|div().w(px(112.)).flex_none().text_color(fluent::text_secondary()).child(s);
-        let field_row=|s:&'static str,f:&Entity<TextField>|div().w_full().min_w_0().flex().gap(px(8.)).items_center().child(label(s)).child(div().flex_1().min_w_0().child(bx(f)));
-        let chips=CF_OPS.iter().enumerate().map(|(i,(zh,en))|div().id(("cfm-op",i)).px(px(6.)).py(px(3.)).border_1().border_color(if d.op==i {fluent::accent(Family::Sheet)} else {fluent::stroke()}).child(crate::settings::tr(zh,en)).cursor_pointer().on_click(cx.listener(move|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.op=i;}cx.notify()})).into_any_element()).collect::<Vec<_>>();
-        let editor=div().w_full().min_w_0().flex().flex_col().gap(px(8.)).child(field_row("应用于 / Applies to",&d.range)).child(div().w_full().min_w_0().flex().gap(px(8.)).items_center().child(label("运算符 / Operator")).child(div().flex_1().min_w_0().flex().flex_wrap().gap(px(4.)).children(chips))).child(field_row("条件或公式 / Condition or formula",&d.formula)).when(d.op==3||d.op==8,|x|x.child(field_row("第二个值 / Second value",&d.formula2))).child(field_row("填充 / Fill",&d.fill)).child(field_row("字体颜色 / Font color",&d.font)).child(div().w_full().flex().flex_wrap().gap(px(6.)).children([crate::ui::secondary_button("cfm-bold","加粗 / Bold").on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.bold=match d.bold {None=>Some(true),Some(true)=>Some(false),Some(false)=>None};}cx.notify()})),crate::ui::secondary_button("cfm-italic","倾斜 / Italic").on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.italic=match d.italic {None=>Some(true),Some(true)=>Some(false),Some(false)=>None};}cx.notify()})),crate::ui::secondary_button("cfm-stop","遇真停止 / Stop if true").on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.stop = ! d.stop;}cx.notify()}))])).when_some(d.error.clone(),|x,e|x.child(errors::inline(e)));
-        div().w_full().min_w_0().flex().flex_col().gap(px(10.)).child(div().w_full().min_w_0().flex().flex_wrap().gap(px(8.)).items_center().child(crate::ui::secondary_button("cfm-scope",if all {"整张表 / Whole sheet"} else {"当前选区 / Selection"}).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.all = ! d.all;}cx.notify()}))).child(div().flex_1().min_w_0().text_color(fluent::text_secondary()).overflow_hidden().whitespace_nowrap().text_ellipsis().child("规则 · 优先级 · 应用于 / Rules · Priority · Applies to"))).child(div().id("cf-manager-list").w_full().min_w_0().max_h(px(180.)).overflow_y_scroll().children(rows)).child(div().w_full().min_w_0().flex().flex_wrap().gap(px(6.)).children([crate::ui::secondary_button("cfm-up","上移 / Up").on_click(cx.listener(|v,_,_,cx|v.cf_manager_move(true,cx))),crate::ui::secondary_button("cfm-down","下移 / Down").on_click(cx.listener(|v,_,_,cx|v.cf_manager_move(false,cx))),crate::ui::secondary_button("cfm-delete","删除规则 / Delete rule").on_click(cx.listener(|v,_,_,cx|v.cf_manager_delete(cx)))])).child(editor).into_any_element()
+        let empty=rows.is_empty();
+        let head=div().px(px(8.)).text_size(px(12.)).text_color(fluent::text_secondary()).child(cols(tr("优先级","Order").into_any_element(),tr("类型","Type").into_any_element(),tr("条件","Condition").into_any_element(),tr("应用于","Applies to").into_any_element(),tr("格式","Format").into_any_element()));
+        let chips=CF_OPS.iter().enumerate().map(|(i,(zh,en))|crate::fd::chip(("cfm-op",i),tr(zh,en),d.op==i,Family::Sheet).on_click(cx.listener(move|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.op=i;}cx.notify()})).into_any_element()).collect::<Vec<_>>();
+        let tri=|v:Option<bool>,zh:&'static str,en:&'static str|match v {None=>format!("{}：{}",tr(zh,en),tr("不变","unchanged")),Some(true)=>format!("{}：{}",tr(zh,en),tr("是","on")),Some(false)=>format!("{}：{}",tr(zh,en),tr("否","off"))};
+        let (fill,font)=(d.fill.clone(),d.font.clone());
+        let editor=div().w_full().min_w_0().flex().flex_col().gap(px(10.))
+            .child(crate::fd::row(tr("应用于","Applies to"),96.,crate::fd::input(&d.range)))
+            .child(crate::fd::row(tr("条件","Condition"),96.,div().flex().flex_wrap().gap(px(4.)).children(chips)))
+            .child(crate::fd::row(if d.op==6 {tr("公式","Formula")} else {tr("值","Value")},96.,crate::fd::input(&d.formula)))
+            .when(d.op==3||d.op==8,|x|x.child(crate::fd::row(tr("第二个值","Second value"),96.,crate::fd::input(&d.formula2))))
+            .child(crate::fd::row(tr("填充颜色","Fill color"),96.,div().flex().flex_col().gap(px(4.)).child(swatch_row("cfm-fill",&fill,cx)).child(crate::fd::input(&fill).w(px(120.)))))
+            .child(crate::fd::row(tr("字体颜色","Font color"),96.,div().flex().flex_col().gap(px(4.)).child(swatch_row("cfm-font",&font,cx)).child(crate::fd::input(&font).w(px(120.)))))
+            .child(crate::fd::row(tr("字形","Font style"),96.,div().flex().flex_wrap().gap(px(6.))
+                .child(crate::fd::chip("cfm-bold",tri(d.bold,"加粗","Bold"),d.bold.is_some(),Family::Sheet).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.bold=match d.bold {None=>Some(true),Some(true)=>Some(false),Some(false)=>None};}cx.notify()})))
+                .child(crate::fd::chip("cfm-italic",tri(d.italic,"倾斜","Italic"),d.italic.is_some(),Family::Sheet).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.italic=match d.italic {None=>Some(true),Some(true)=>Some(false),Some(false)=>None};}cx.notify()})))))
+            .child(crate::fd::checkbox("cfm-stop",tr("如果为真则停止","Stop if true"),d.stop,Family::Sheet).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.stop = ! d.stop;}cx.notify()})))
+            .when_some(d.error.clone(),|x,e|x.child(crate::fd::error(e)));
+        div().w_full().min_w_0().flex().flex_col().gap(px(10.))
+            .child(div().flex().items_center().gap(px(8.)).child(crate::fd::label(tr("显示规则","Show rules for"))).child(crate::fd::segments().child(crate::fd::segment("cfm-scope-sel",tr("当前选区","Selection"),!all,Family::Sheet).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.all=false;}cx.notify()}))).child(crate::fd::segment("cfm-scope-all",tr("整张工作表","This sheet"),all,Family::Sheet).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.all=true;}cx.notify()})))))
+            .child(div().flex().flex_col().rounded(px(4.)).border_1().border_color(fluent::divider()).py(px(4.))
+                .child(head).child(crate::fd::divider().my(px(4.)))
+                .child(div().id("cf-manager-list").w_full().min_w_0().max_h(px(180.)).overflow_y_scroll().px(px(4.)).children(rows).when(empty,|d|d.child(div().px(px(8.)).py(px(10.)).text_color(fluent::text_secondary()).child(tr("没有规则","No rules"))))))
+            .child(div().flex().flex_wrap().gap(px(4.))
+                .child(crate::fd::subtle("cfm-up","arrow_up",tr("上移","Move up")).on_click(cx.listener(|v,_,_,cx|v.cf_manager_move(true,cx))))
+                .child(crate::fd::subtle("cfm-down","arrow_down",tr("下移","Move down")).on_click(cx.listener(|v,_,_,cx|v.cf_manager_move(false,cx))))
+                .child(crate::fd::subtle("cfm-delete","delete",tr("删除规则","Delete rule")).on_click(cx.listener(|v,_,_,cx|v.cf_manager_delete(cx)))))
+            .child(crate::fd::section(tr("编辑规则","Edit rule")))
+            .child(if selected.is_some() {editor.into_any_element()} else {crate::fd::hint(tr("在上面选择一条规则后在这里修改。新建规则请用「条件格式」菜单。","Select a rule above to edit it here. Create new rules from the Conditional Formatting menu.")).into_any_element()}).into_any_element()
     }
     fn build(wb: Workbook, path: Option<PathBuf>, title: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let history = WorkbookHistory::new(&wb);
@@ -425,7 +470,11 @@ impl SheetView {
 
     /// Keys the grid handles itself before the hidden field sees them.
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dlg.is_some() { return; }
+        if self.dlg.is_some() {
+            // Esc closes a dialog even when none of its fields has focus.
+            if ev.keystroke.key=="escape" { self.close_dlg(window,cx); window.prevent_default(); cx.stop_propagation(); }
+            return;
+        }
         if ev.keystroke.key=="escape" && self.cancel_chart_drag(cx) { window.prevent_default(); cx.stop_propagation(); return; }
         let k = &ev.keystroke;
         let m = k.modifiers;
@@ -842,12 +891,12 @@ impl SheetView {
             scale: mk(self, ps.scale.to_string(), "100", cx),
             fit_w: mk(self, ps.fit_w.to_string(), "1", cx),
             fit_h: mk(self, ps.fit_h.to_string(), "1", cx),
-            m_top: mk(self, cm(ps.margins[2]), "上 / Top", cx),
-            m_bottom: mk(self, cm(ps.margins[3]), "下 / Bottom", cx),
-            m_left: mk(self, cm(ps.margins[0]), "左 / Left", cx),
-            m_right: mk(self, cm(ps.margins[1]), "右 / Right", cx),
-            m_head: mk(self, cm(ps.margins[4]), "页眉 / Header", cx),
-            m_foot: mk(self, cm(ps.margins[5]), "页脚 / Footer", cx),
+            m_top: mk(self, cm(ps.margins[2]), crate::settings::tr("上","Top"), cx),
+            m_bottom: mk(self, cm(ps.margins[3]), crate::settings::tr("下","Bottom"), cx),
+            m_left: mk(self, cm(ps.margins[0]), crate::settings::tr("左","Left"), cx),
+            m_right: mk(self, cm(ps.margins[1]), crate::settings::tr("右","Right"), cx),
+            m_head: mk(self, cm(ps.margins[4]), crate::settings::tr("页眉","Header"), cx),
+            m_foot: mk(self, cm(ps.margins[5]), crate::settings::tr("页脚","Footer"), cx),
             opts,
         };
         self.dlg = Some(Dlg::PageSetup(d));
@@ -1197,7 +1246,7 @@ impl SheetView {
         rows.push(div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(fluent::divider()).into_any_element());
         // Checklist rows: a box + the value, whole row toggles it.
         let check = |on: bool| -> Div {
-            div().size(px(14.)).flex_none().rounded(px(3.)).border_1().border_color(if on { accent } else { fluent::stroke() }).when(on, |d| d.bg(accent)).flex().items_center().justify_center().text_size(px(10.)).text_color(gpui::white()).child(if on { "✓" } else { "" })
+            div().size(px(16.)).flex_none().rounded(px(3.)).border_1().border_color(if on { accent } else { fluent::text_secondary() }).when(on, |d| d.bg(accent).child(fluent::icon("checkmark", 12., gpui::white()))).flex().items_center().justify_center()
         };
         let all = vals.iter().all(|v| cur.as_ref().map(|k| k.contains(v)).unwrap_or(true));
         let none_vals: std::collections::HashSet<String> = Default::default();
@@ -1222,7 +1271,13 @@ impl SheetView {
             );
         }
         let panel = deferred(anchored().snap_to_window_with_margin(px(8.)).child(
-            crate::ui::popover()
+            div()
+                .bg(fluent::surface())
+                .border_1()
+                .border_color(fluent::divider())
+                .rounded(px(8.))
+                .shadow_lg()
+                .text_color(fluent::text())
                 .id("fl-panel")
                 .occlude()
                 .mt(px(2.))
@@ -1242,7 +1297,7 @@ impl SheetView {
             Some(Dlg::Names(_)) => (crate::settings::tr("名称管理器","Name Manager"),self.names_dialog(cx),"names-ok"),
             Some(Dlg::RenameSheet(_)) => (crate::settings::tr("重命名工作表","Rename sheet"),self.rename_sheet_dialog(cx),"rename-sheet-ok"),
             Some(Dlg::CfManager(_)) => (crate::settings::tr("条件格式规则管理器","Conditional Formatting Rules Manager"),self.cf_manager_body(cx),"cfm-ok"),
-            Some(Dlg::PivotDelete(_)) => (crate::settings::tr("删除透视表", "Delete pivot"),div().text_size(px(13.)).child("删除配置及其输出区域，保留工作表和区域外的数据。/ Remove this pivot and its output; keep other cells.").into_any_element(),"pivot-delete-ok"),
+            Some(Dlg::PivotDelete(_)) => (crate::settings::tr("删除透视表", "Delete pivot"),crate::fd::message(crate::fd::Tone::Warning,crate::settings::tr("将删除透视表的配置和输出区域。工作表本身和区域外的数据不受影响。","This removes the pivot and its output range. The sheet and cells outside it are kept.")).into_any_element(),"pivot-delete-ok"),
             Some(Dlg::Chart(_)) => (crate::settings::tr("图表属性", "Chart properties"), self.chart_dialog(cx), "chart-ok"),
             Some(Dlg::Pivot(_)) => (crate::settings::tr("数据透视表", "Pivot table"), self.pivot_dialog(cx), "pivot-ok"),
             Some(Dlg::CellIs(op, f1, f2, preset, error)) => {
@@ -1251,105 +1306,92 @@ impl SheetView {
                 let ops: Vec<AnyElement> = CF_OPS
                     .iter()
                     .enumerate()
-                    .map(|(i, (zh, en))| {
-                        let label = crate::settings::tr(zh, en);
-                        div().id(("cf-op", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).border_1().border_color(if i == op { accent } else { fluent::stroke() }).text_size(px(12.)).text_color(if i == op { accent } else { fluent::text() }).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::CellIs(o, ..)) = &mut v.dlg { *o = i } cx.notify(); })).child(label).into_any_element()
-                    })
+                    .map(|(i, (zh, en))| crate::fd::chip(("cf-op", i), crate::settings::tr(zh, en), i == op, Family::Sheet).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::CellIs(o, ..)) = &mut v.dlg { *o = i } cx.notify(); })).into_any_element())
                     .collect();
                 let presets: Vec<AnyElement> = CF_PRESETS
                     .iter()
                     .enumerate()
                     .map(|(i, p)| {
                         let sel = i == preset;
-                        div().id(("cf-preset", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).text_size(px(12.)).cursor_pointer().when_some(p.2, |d, c| d.bg(rgb(c))).text_color(p.3.map(|f| rgb(f).into()).unwrap_or_else(fluent::text)).border_1().border_color(if sel { accent } else { transparent_black() }).when(sel, |d| d.border_2()).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::CellIs(_, _, _, pr, _)) = &mut v.dlg { *pr = i } cx.notify(); })).child(crate::settings::tr(p.0, p.1)).into_any_element()
+                        div().id(("cf-preset", i)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(4.)).text_size(px(12.)).cursor_pointer().bg(fluent::surface()).when_some(p.2, |d, c| d.bg(rgb(c))).text_color(p.3.map(|f| rgb(f).into()).unwrap_or_else(fluent::text)).border_2().border_color(if sel { accent } else { fluent::divider() }).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::CellIs(_, _, _, pr, _)) = &mut v.dlg { *pr = i } cx.notify(); })).child(crate::settings::tr(p.0, p.1)).into_any_element()
                     })
                     .collect();
-                let bx = |f: &Entity<TextField>| div().w(px(150.)).h(px(26.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()).into_any_element();
+                let bx = |f: &Entity<TextField>| crate::fd::input(f).w(px(180.)).into_any_element();
                 let body = div()
                     .w_full().min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(ops))
-                    .child(div().flex().gap(px(8.)).child(bx(f1)).when(op == 3 || op == 8, |d| d.child(bx(f2))))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(presets))
-                    .when_some(error.clone(),|d,e|d.child(errors::inline(e)));
+                    .gap(px(12.))
+                    .child(crate::fd::field(crate::settings::tr("为满足以下条件的单元格设置格式", "Format cells that are"), div().flex().flex_wrap().gap(px(6.)).children(ops)))
+                    .child(crate::fd::field(crate::settings::tr("值", "Value"), div().flex().items_center().gap(px(8.)).child(bx(f1)).when(op == 3 || op == 8, |d| d.child(div().text_color(fluent::text_secondary()).child(crate::settings::tr("与", "and"))).child(bx(f2)))))
+                    .child(crate::fd::field(crate::settings::tr("设置为", "With"), div().flex().flex_wrap().gap(px(6.)).children(presets)))
+                    .when_some(error.clone(),|d,e|d.child(crate::fd::error(e)));
                 (crate::settings::tr("突出显示单元格规则", "Highlight Cells Rules"), body.into_any_element(), "cf-ok")
             }
             Some(Dlg::Filter(col, op, f)) => {
-                let col = *col;
+                let _ = *col;
                 let op = *op;
                 let ops: Vec<AnyElement> = F_OPS
                     .iter()
                     .enumerate()
-                    .map(|(i, (zh, en))| {
-                        let label = crate::settings::tr(zh, en);
-                        div().id(("f-op", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).border_1().border_color(if i == op { accent } else { fluent::stroke() }).text_size(px(12.)).text_color(if i == op { accent } else { fluent::text() }).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::Filter(_, o, _)) = &mut v.dlg { *o = i } cx.notify(); })).child(label).into_any_element()
-                    })
+                    .map(|(i, (zh, en))| crate::fd::chip(("f-op", i), crate::settings::tr(zh, en), i == op, Family::Sheet).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::Filter(_, o, _)) = &mut v.dlg { *o = i } cx.notify(); })).into_any_element())
                     .collect();
-                let _ = col;
                 let body = div()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(ops))
-                    .child(div().w(px(200.)).h(px(26.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()));
+                    .gap(px(12.))
+                    .child(crate::fd::field(crate::settings::tr("显示行，条件为", "Show rows where"), div().flex().flex_wrap().gap(px(6.)).children(ops)))
+                    .child(crate::fd::field(crate::settings::tr("值", "Value"), crate::fd::input(f).w(px(220.))));
                 (crate::settings::tr("自定义筛选", "Custom Filter"), body.into_any_element(), "f-ok")
             }
             Some(Dlg::PageSetup(d)) => {
-                let bx = |f: &Entity<TextField>| div().w(px(72.)).h(px(24.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()).into_any_element();
-                let row = |zh: &'static str, en: &'static str, f: &Entity<TextField>| {
-                    div().flex().gap(px(6.)).items_center().child(div().w(px(52.)).text_size(px(12.)).text_color(fluent::text()).child(crate::settings::tr(zh, en))).child(bx(f)).into_any_element()
-                };
+                let cm = |zh: &'static str, en: &'static str, f: &Entity<TextField>| crate::fd::row(crate::settings::tr(zh, en), 44., crate::fd::input_unit(f, "cm").w(px(110.))).into_any_element();
                 let orients = vec![ps_chip(0, d.orient, "纵向", "Portrait", accent, |d| d.orient = 0, cx), ps_chip(1, d.orient, "横向", "Landscape", accent, |d| d.orient = 1, cx)];
-                let papers = PAPERS.iter().enumerate().map(|(i, p)| ps_chip(i, d.paper, p.0, p.1, accent, move |d: &mut PageSetupDlg| d.paper = i, cx)).collect::<Vec<_>>();
-                let modes = vec![ps_chip(0, d.scale_mode, "按比例", "Adjust scale", accent, |d| d.scale_mode = 0, cx), ps_chip(1, d.scale_mode, "调整为", "Fit to pages", accent, |d| d.scale_mode = 1, cx)];
+                let papers = PAPERS.iter().enumerate().map(|(i, p)| ps_chip(i + 10, d.paper + 10, p.0, p.1, accent, move |d: &mut PageSetupDlg| d.paper = i, cx)).collect::<Vec<_>>();
+                let modes = vec![ps_chip(20, d.scale_mode + 20, "缩放比例", "Adjust to", accent, |d| d.scale_mode = 0, cx), ps_chip(21, d.scale_mode + 20, "调整为一页宽高", "Fit to", accent, |d| d.scale_mode = 1, cx)];
                 let opts = PS_OPT.iter().enumerate().map(|(i, (zh, en))| {
                     let on = d.opts >> i & 1 == 1;
-                    div().id(("ps-opt", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).border_1().border_color(if on { accent } else { fluent::stroke() }).text_size(px(12.)).text_color(if on { accent } else { fluent::text() }).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::PageSetup(d)) = &mut v.dlg { d.opts ^= 1 << i } cx.notify(); })).child(crate::settings::tr(zh, en)).into_any_element()
+                    crate::fd::checkbox(("ps-opt", i), crate::settings::tr(zh, en), on, Family::Sheet).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::PageSetup(d)) = &mut v.dlg { d.opts ^= 1 << i } cx.notify(); })).into_any_element()
                 }).collect::<Vec<_>>();
                 let scale_row = if d.scale_mode == 0 {
-                    row("缩放", "Scale %", &d.scale)
+                    div().flex().items_center().gap(px(8.)).child(crate::fd::input_unit(&d.scale, "%").w(px(110.))).into_any_element()
                 } else {
-                    div().flex().gap(px(6.)).items_center().child(div().w(px(52.)).text_size(px(12.)).text_color(fluent::text()).child(crate::settings::tr("宽", "Wide"))).child(bx(&d.fit_w)).child(div().w(px(52.)).text_size(px(12.)).text_color(fluent::text()).child(crate::settings::tr("高", "Tall"))).child(bx(&d.fit_h)).into_any_element()
+                    div().flex().items_center().gap(px(8.)).child(crate::fd::input(&d.fit_w).w(px(64.))).child(div().text_color(fluent::text_secondary()).child(crate::settings::tr("页宽 ×", "wide ×"))).child(crate::fd::input(&d.fit_h).w(px(64.))).child(div().text_color(fluent::text_secondary()).child(crate::settings::tr("页高", "tall"))).into_any_element()
                 };
+                let grid = |a: AnyElement, b: AnyElement| div().flex().gap(px(16.)).child(div().flex_1().child(a)).child(div().flex_1().child(b));
                 let body = div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
-                    .child(div().flex().gap(px(6.)).children(orients))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(papers))
-                    .child(div().flex().gap(px(6.)).children(modes))
-                    .child(scale_row)
-                    .child(div().flex().flex_wrap().gap(px(6.)).children([row("上", "Top", &d.m_top), row("下", "Bottom", &d.m_bottom), row("左", "Left", &d.m_left), row("右", "Right", &d.m_right)]))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children([row("页眉", "Header", &d.m_head), row("页脚", "Footer", &d.m_foot)]))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(opts));
-                (crate::settings::tr("页面设置（单位：厘米）", "Page setup (cm)"), body.into_any_element(), "ps-ok")
+                    .gap(px(12.))
+                    .child(crate::fd::field(crate::settings::tr("方向", "Orientation"), div().flex().child(crate::fd::segments().children(orients))))
+                    .child(crate::fd::field(crate::settings::tr("纸张大小", "Paper size"), div().flex().child(crate::fd::segments().children(papers))))
+                    .child(crate::fd::field(crate::settings::tr("缩放", "Scaling"), div().flex().flex_col().gap(px(8.)).child(div().flex().child(crate::fd::segments().children(modes))).child(scale_row)))
+                    .child(crate::fd::section(crate::settings::tr("页边距", "Margins")))
+                    .child(grid(cm("上", "Top", &d.m_top), cm("下", "Bottom", &d.m_bottom)))
+                    .child(grid(cm("左", "Left", &d.m_left), cm("右", "Right", &d.m_right)))
+                    .child(grid(cm("页眉", "Header", &d.m_head), cm("页脚", "Footer", &d.m_foot)))
+                    .child(crate::fd::section(crate::settings::tr("打印", "Print")))
+                    .child(div().flex().flex_wrap().gap_x(px(20.)).children(opts));
+                (crate::settings::tr("页面设置", "Page Setup"), body.into_any_element(), "ps-ok")
             }
             None => return div().into_any_element(),
         };
         let viewport_width=f32::from(_window.viewport_size().width);
         let manager=matches!(self.dlg,Some(Dlg::Names(_)|Dlg::CfManager(_)));
-        let pivot_dialog=matches!(self.dlg,Some(Dlg::Pivot(_)));
         let rename_backdrop=matches!(self.dlg,Some(Dlg::RenameSheet(_)));
-        let dialog_width=if manager {manager_dialog_width(viewport_width)} else {match self.dlg {Some(Dlg::Chart(_))=>460.,Some(Dlg::Pivot(_))=>650.,_=>360.}};
-        let card = crate::ui::dialog("sheet-dlg")
+        let dialog_width=if manager {manager_dialog_width(viewport_width)} else {match self.dlg {Some(Dlg::Chart(_))=>500.,Some(Dlg::Pivot(_))=>680.,Some(Dlg::PageSetup(_))=>520.,Some(Dlg::CellIs(..)|Dlg::Filter(..))=>480.,_=>400.}};
+        let ok_label=match self.dlg {Some(Dlg::RenameSheet(_))=>crate::settings::tr("重命名","Rename"),Some(Dlg::Names(_))=>crate::settings::tr("保存名称","Save name"),Some(Dlg::CfManager(_))=>crate::settings::tr("保存规则","Save rule"),Some(Dlg::PivotDelete(_))=>crate::settings::tr("删除","Delete"),_=>crate::settings::tr("确定","OK")};
+        let cancel_label=if manager {crate::settings::tr("关闭","Close")} else {crate::settings::tr("取消","Cancel")};
+        let card = crate::fd::card("sheet-dlg")
             .w(px(dialog_width))
             .max_w(px(dialog_width))
             .max_h(sheet_dialog_max_height(_window.viewport_size().height,manager))
-            .min_w_0()
-            .when(!pivot_dialog,|d|d.overflow_y_scroll())
-            .when(pivot_dialog,|d|d.min_h_0())
             .on_mouse_down(MouseButton::Left,|_,window,cx| { window.prevent_default(); cx.stop_propagation(); })
-            .p(px(16.))
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(div().w_full().min_w_0().when(pivot_dialog,|d|d.flex_none()).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(div().id("sheet-dialog-body").w_full().min_w_0().when(pivot_dialog,|d|d.flex_1().min_h_0().overflow_y_scroll()).child(body))
-            .child(div().w_full().min_w_0().flex().flex_wrap().justify_end().gap(px(8.)).when(pivot_dialog,|d|d.flex_none()).children([
-                crate::ui::secondary_button("dlg-cancel", if matches!(self.dlg,Some(Dlg::Names(_)|Dlg::CfManager(_))) {"关闭 / Close"} else {"取消 / Cancel"}).on_click(cx.listener(|v, _, w, cx| v.close_dlg(w, cx))).into_any_element(),
-                crate::ui::primary_button(ok, if matches!(self.dlg,Some(Dlg::RenameSheet(_))) {"重命名 / Rename"} else if matches!(self.dlg,Some(Dlg::Names(_))) {"保存名称 / Save name"} else if matches!(self.dlg,Some(Dlg::CfManager(_))) {"保存规则 / Save rule"} else {"确定 / OK"}).on_click(cx.listener(|v, _, w, cx| match &v.dlg {
+            .child(crate::fd::header(title, cx.listener(|v, _, w, cx| v.close_dlg(w, cx))))
+            .child(div().id("sheet-dialog-body").flex_1().min_h_0().overflow_y_scroll().child(crate::fd::body().child(body)))
+            .child(crate::fd::footer().children([
+                crate::fd::secondary("dlg-cancel", cancel_label).on_click(cx.listener(|v, _, w, cx| v.close_dlg(w, cx))).into_any_element(),
+                crate::fd::primary(ok, ok_label, Family::Sheet).on_click(cx.listener(|v, _, w, cx| match &v.dlg {
                     Some(Dlg::Names(_)) => v.apply_name(w,cx),
                     Some(Dlg::RenameSheet(_)) => v.apply_rename_sheet(w,cx),
                     Some(Dlg::CfManager(_)) => v.cf_manager_apply(cx),
@@ -1362,12 +1404,12 @@ impl SheetView {
                     None => {}
                 })).into_any_element(),
             ]));
-        let overlay=div().absolute().inset_0().flex().items_center().justify_center();
+        let overlay=div().absolute().inset_0().flex().items_center().justify_center().p(px(16.));
         if rename_backdrop {
             let backdrop=rename_backdrop_shield(cx.listener(|v,_,window,cx|{window.prevent_default();cx.stop_propagation();if matches!(v.dlg,Some(Dlg::RenameSheet(_))){v.close_dlg(window,cx);}}));
             deferred(overlay.child(backdrop).child(card)).into_any_element()
         } else {
-            deferred(overlay.bg(crate::ui::scrim()).child(card)).into_any_element()
+            deferred(overlay.bg(crate::fd::scrim_color()).child(card)).into_any_element()
         }
     }
 
@@ -2220,7 +2262,7 @@ impl Render for SheetView {
 }
 
 fn rename_backdrop_shield(on_click:impl Fn(&ClickEvent,&mut Window,&mut App)+'static)->impl IntoElement {
-    div().id("sheet-rename-backdrop").absolute().inset_0().bg(crate::ui::scrim())
+    div().id("sheet-rename-backdrop").absolute().inset_0().bg(crate::fd::scrim_color())
         .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
         .on_mouse_up(MouseButton::Left,|_,_,cx|cx.stop_propagation())
         .on_click(on_click)
@@ -2290,7 +2332,7 @@ mod manager_layout_tests {
             }
         }
         assert_eq!(f32::from(super::sheet_dialog_max_height(px(900.),false)),700.);
-        assert_eq!(f32::from(super::sheet_dialog_max_height(px(900.),true)),804.);
+        assert_eq!(f32::from(super::sheet_dialog_max_height(px(900.),true)),700.);
     }
 }
 

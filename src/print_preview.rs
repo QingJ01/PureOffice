@@ -1,6 +1,6 @@
 //! 打印预览: a modal sheet over the office window that renders the active
 //! component's PDF bytes with the existing `PdfView` (no new renderer) — a
-//! dark top bar (title + 打印 + 关闭) then a continuous strip of pages.
+//! Fluent top bar (返回 + title + 打印) then a continuous strip of pages.
 //!
 //! Opened by `OfficeWindow::open_print_preview` on `DocCommand::Print` (⌘P,
 //! app menu, Backstage). The bytes are snapshotted at open so the preview
@@ -11,9 +11,8 @@
 use gpui::*;
 use std::sync::Arc;
 
+use crate::fluent;
 use crate::office::OfficeWindow;
-use crate::theme::{self, c, craft};
-use crate::ui::icon;
 
 /// One open print preview: the `PdfView` that draws it and a snapshot of
 /// the bytes for the 打印 button (the view's own copy may differ once page
@@ -40,58 +39,34 @@ impl PrintPreview {
     }
 }
 
-/// The overlay card `OfficeWindow` draws over the whole window while a
-/// preview is open — `view` draws the page strip, `title` labels it.
+/// The overlay `OfficeWindow` draws over the whole window while a preview
+/// is open: a Fluent top bar (返回, title, 打印) over the page strip.
 pub fn card(view: Entity<crate::pdfview::PdfView>, title: &str, cx: &mut Context<OfficeWindow>) -> AnyElement {
+    let tr = crate::settings::tr;
     div()
         .absolute()
         .inset_0()
         .flex()
         .flex_col()
-        .bg(rgb(0x101010))
+        .bg(fluent::window_bg())
+        .text_color(fluent::text())
         .child(
             div()
-                .h(px(48.))
+                .h(px(52.))
                 .w_full()
-                .px(px(16.))
+                .flex_none()
+                .px(px(12.))
                 .flex()
                 .items_center()
-                .gap(px(10.))
-                .child(icon("print", 14., rgb(0xd4d4d4).into()))
-                .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(gpui::white()).child(title.to_string()))
-                .child(
-                    div()
-                        .id("pp-print")
-                        .h(px(30.))
-                        .px(px(18.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .bg(c(craft::B500))
-                        .text_color(gpui::white())
-                        .text_size(px(13.))
-                        .on_click(cx.listener(|w, _, window, cx| w.print_preview_job(window, cx)))
-                        .child(crate::settings::tr("打印", "Print")),
-                )
-                .child(
-                    div()
-                        .id("pp-close")
-                        .h(px(30.))
-                        .px(px(18.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .bg(theme::rgbaf(0xff, 0xff, 0xff, 0.12))
-                        .hover(|d| d.bg(theme::rgbaf(0xff, 0xff, 0xff, 0.2)))
-                        .text_color(gpui::white())
-                        .text_size(px(13.))
-                        .on_click(cx.listener(|w, _, window, cx| w.close_print_preview(window, cx)))
-                        .child(crate::settings::tr("关闭", "Close")),
-                ),
+                .gap(px(8.))
+                .bg(fluent::surface())
+                .border_b_1()
+                .border_color(fluent::divider())
+                .child(crate::fd::subtle("pp-close", "arrow_undo", tr("返回", "Back")).on_click(cx.listener(|w, _, window, cx| w.close_print_preview(window, cx))))
+                .child(div().w(px(1.)).h(px(20.)).bg(fluent::divider()))
+                .child(fluent::icon("print", 18., fluent::text_secondary()))
+                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(format!("{}  ·  {}", tr("打印预览", "Print preview"), title)))
+                .child(crate::fd::primary("pp-print", tr("打印…", "Print…"), pureoffice_opc::Family::Writer).on_click(cx.listener(|w, _, window, cx| w.print_preview_job(window, cx)))),
         )
         .child(div().flex_1().min_h_0().child(view))
         .into_any_element()

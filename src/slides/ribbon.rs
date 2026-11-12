@@ -25,10 +25,10 @@ fn animation_effects(add:bool)->Items<SlidesView> {
     }}fixed(items)
 }
 fn animation_directions()->Items<SlidesView> {
-    fixed([(pureoffice_slides::Direction::Left,"从左 / Left"),(pureoffice_slides::Direction::Right,"从右 / Right"),(pureoffice_slides::Direction::Up,"从上 / Up"),(pureoffice_slides::Direction::Down,"从下 / Down")].into_iter().map(|(dir,label)|Item::text(label,Some("arrow_right"),move |v:&mut SlidesView,_,cx|v.change_animation(|a| {if matches!(a.effect,Effect::Fly|Effect::Wipe) {a.direction=dir;}},cx))).collect())
+    fixed([(pureoffice_slides::Direction::Left,"从左 / Left"),(pureoffice_slides::Direction::Right,"从右 / Right"),(pureoffice_slides::Direction::Up,"从上 / Up"),(pureoffice_slides::Direction::Down,"从下 / Down")].into_iter().map(|(dir,label)|Item::text(crate::fd::bi(label),Some("arrow_right"),move |v:&mut SlidesView,_,cx|v.change_animation(|a| {if matches!(a.effect,Effect::Fly|Effect::Wipe) {a.direction=dir;}},cx))).collect())
 }
 fn animation_triggers()->Items<SlidesView> {
-    fixed([(Trigger::Click,"单击时 / On click"),(Trigger::WithPrevious,"与上一动画同时 / With previous"),(Trigger::AfterPrevious,"上一动画之后 / After previous")].into_iter().map(|(trigger,label)|Item::text(label,Some("play"),move |v:&mut SlidesView,_,cx|v.change_animation(|a|a.trigger=trigger,cx))).collect())
+    fixed([(Trigger::Click,"单击时 / On click"),(Trigger::WithPrevious,"与上一动画同时 / With previous"),(Trigger::AfterPrevious,"上一动画之后 / After previous")].into_iter().map(|(trigger,label)|Item::text(crate::fd::bi(label),Some("play"),move |v:&mut SlidesView,_,cx|v.change_animation(|a|a.trigger=trigger,cx))).collect())
 }
 fn has_smartart(v:&SlidesView) -> bool { v.selected.and_then(|i|v.active_shape(i)).is_some_and(|s|s.smart_art.is_some()) }
 

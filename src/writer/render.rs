@@ -1015,7 +1015,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
 
     let note_spec=spec_for(&super::notes::style(),zoom);
     if let Some(title)=page.note_title {
-        sheet=sheet.child(div().absolute().left(px(m.left*zoom)).top(px(m.top*zoom)).text_size(px(10.5*zoom)).text_color(Theme::text()).child(title));
+        sheet=sheet.child(div().absolute().left(px(m.left*zoom)).top(px(m.top*zoom)).text_size(px(10.5*zoom)).text_color(Theme::text()).child(crate::fd::bi(title)));
     } else if let Some(first)=page.notes.first() {
         sheet=sheet.child(div().absolute().left(px(m.left*zoom)).top(px((m.top+first.y-6.)*zoom)).h(px(zoom)).w(px(120.*zoom)).bg(Theme::line_border()));
     }

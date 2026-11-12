@@ -1,5 +1,5 @@
 use super::SlidesView;
-use crate::{fluent,ui,input::TextField};
+use crate::{fluent,input::TextField};
 use gpui::*;
 use gpui::prelude::FluentBuilder;
 use pureoffice_slides::{Presentation,animation::{Animation,Effect,Trigger}};
@@ -105,28 +105,39 @@ impl SlidesView {
     }
     pub fn apply_animation_time(&mut self,cx:&mut Context<Self>) {
         let Some(fields)=&self.animation.fields else {return;};
-        let Some((duration,delay))=milliseconds(&fields[0].read(cx).text).zip(milliseconds(&fields[1].read(cx).text)) else {self.note=Some("时间须为 0–60 秒 / Times must be 0–60 seconds".into());cx.notify();return;};
+        let Some((duration,delay))=milliseconds(&fields[0].read(cx).text).zip(milliseconds(&fields[1].read(cx).text)) else {self.note=Some(crate::settings::tr("时间须在 0 到 60 秒之间","Times must be between 0 and 60 seconds").into());cx.notify();return;};
         self.change_animation(|a| {a.duration_ms=duration;a.delay_ms=delay;},cx);
     }
     pub fn toggle_animation_pane(&mut self,cx:&mut Context<Self>) {self.animation.pane= !self.animation.pane;cx.notify();}
     pub(super) fn animation_pane(&self,cx:&mut Context<Self>)->AnyElement {
         let Some(s)=self.pres.slides.get(self.current) else {return div().into_any_element();};
+        let tr=crate::settings::tr;const F:pureoffice_opc::Family=pureoffice_opc::Family::Slides;
         let selected=self.animation_index();
-        let mut pane=div().id("animation-pane").w(px(280.)).h_full().flex_none().bg(fluent::surface()).border_l_1().border_color(fluent::divider()).p(px(12.)).flex().flex_col().gap(px(8.)).text_color(fluent::text()).text_size(px(12.))
-            .child(div().flex().justify_between().child("动画 / Animations").child(ui::close_button("animation-close").on_click(cx.listener(|v,_,window,cx| {v.animation.pane=false;crate::office::restore_editor_focus(window,cx.entity_id(),cx);cx.notify();}))));
-        if !s.animations.editable() {return pane.child("不支持的时间树：保留只读 / Unsupported timing: preserved read-only").children(s.animations.warnings.iter().cloned().map(|w|div().child(w))).into_any_element();}
+        let mut pane=div().id("animation-pane").w(px(300.)).h_full().flex_none().bg(fluent::surface()).border_l_1().border_color(fluent::divider()).flex().flex_col().text_color(fluent::text()).text_size(px(12.))
+            .child(div().flex_none().flex().items_center().justify_between().pl(px(16.)).pr(px(8.)).h(px(48.)).child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(tr("动画窗格","Animation pane"))).child(crate::fd::icon_button("animation-close","dismiss","Close").on_click(cx.listener(|v,_,window,cx| {v.animation.pane=false;crate::office::restore_editor_focus(window,cx.entity_id(),cx);cx.notify();}))));
+        if !s.animations.editable() {return pane.child(div().px(px(16.)).flex().flex_col().gap(px(8.)).child(crate::fd::message(crate::fd::Tone::Warning,tr("这一页的动画时间线较复杂，已原样保留，暂不能在这里编辑。","This slide's animation timeline is complex and is kept as is; it can't be edited here."))).children(s.animations.warnings.iter().cloned().map(|w|crate::fd::hint(crate::fd::bi(&w))))).into_any_element();}
         let rows=s.animations.effects.iter().enumerate().map(|(i,a)| {
-            let trigger=match a.trigger {Trigger::Click=>"点击 / Click",Trigger::WithPrevious=>"同时 / With",Trigger::AfterPrevious=>"之后 / After"};
-            div().id(("animation-row",i)).p(px(7.)).rounded(px(3.)).cursor_pointer().when(selected==Some(i),|d|d.bg(fluent::accent_soft(pureoffice_opc::Family::Slides))).child(format!("{}. #{} {} · {} · {}s + {}s",i+1,a.shape,effect_name(a.effect,a.exit),trigger,a.duration_ms as f64/1000.,a.delay_ms as f64/1000.))
+            let (trigger,icon)=match a.trigger {Trigger::Click=>(tr("单击时","On click"),"play"),Trigger::WithPrevious=>(tr("与上一动画同时","With previous"),"link"),Trigger::AfterPrevious=>(tr("上一动画之后","After previous"),"history")};
+            let on=selected==Some(i);
+            div().id(("animation-row",i)).mx(px(8.)).px(px(8.)).py(px(6.)).rounded(px(4.)).cursor_pointer().flex().items_center().gap(px(8.)).when(on,|d|d.bg(fluent::accent_soft(F))).hover(|d|d.bg(fluent::hover()))
+                .child(div().w(px(20.)).flex_none().text_color(fluent::text_secondary()).child(format!("{}",i+1)))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+                    .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{} · {}",crate::fd::bi(effect_name(a.effect,a.exit)),crate::localized_format!("对象 {}","Shape {}",a.shape))))
+                    .child(div().flex().items_center().gap(px(4.)).text_color(fluent::text_secondary()).child(fluent::icon(icon,12.,fluent::text_secondary())).child(format!("{} · {}s{}",trigger,a.duration_ms as f64/1000.,if a.delay_ms>0 {format!(" + {}s",a.delay_ms as f64/1000.)} else {String::new()}))))
                 .on_click(cx.listener(move |v,_,_,cx|v.pick_animation(i,cx))).into_any_element()
         }).collect::<Vec<_>>();
-        pane=pane.child(div().id("animation-order").flex_1().min_h_0().overflow_y_scroll().children(rows));
+        let empty=rows.is_empty();
+        pane=pane.child(div().id("animation-order").flex_1().min_h_0().overflow_y_scroll().children(rows).when(empty,|d|d.child(div().px(px(16.)).child(crate::fd::hint(tr("这一页还没有动画。选中对象后从「动画」选项卡添加。","No animations on this slide yet. Select an object and add one from the Animations tab."))))));
+        let mut foot=div().flex_none().flex().flex_col().gap(px(10.)).px(px(16.)).py(px(12.)).border_t_1().border_color(fluent::divider());
         if selected.is_some()&&let Some(fields)=&self.animation.fields {
-            pane=pane.child(div().flex().gap(px(8.)).children(fields.iter().enumerate().map(|(i,f)|div().flex_1().child(if i==0 {"时长(秒) / Duration"}else{"延迟(秒) / Delay"}).child(f.clone()))))
-                .child(ui::secondary_button("animation-time","应用时间 / Apply timing").on_click(cx.listener(|v,_,_,cx|v.apply_animation_time(cx))));
+            foot=foot.child(div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(crate::fd::field(tr("持续时间","Duration"),crate::fd::input_unit(&fields[0],tr("秒","s"))))).child(div().flex_1().min_w_0().child(crate::fd::field(tr("延迟","Delay"),crate::fd::input_unit(&fields[1],tr("秒","s"))))))
+                .child(div().flex().child(crate::fd::secondary("animation-time",tr("应用时间","Apply timing")).on_click(cx.listener(|v,_,_,cx|v.apply_animation_time(cx)))));
         }
-        pane.child(div().flex().gap(px(6.)).child(ui::secondary_button("animation-up","↑").on_click(cx.listener(|v,_,_,cx|v.move_animation(-1,cx)))).child(ui::secondary_button("animation-down","↓").on_click(cx.listener(|v,_,_,cx|v.move_animation(1,cx)))).child(ui::secondary_button("animation-delete","删除 / Delete").on_click(cx.listener(|v,_,_,cx|v.delete_animation(cx)))))
-            .child(ui::secondary_button("animation-preview","预览 / Preview").on_click(cx.listener(|v,_,w,cx|v.start_show(v.current,w,cx)))).into_any_element()
+        pane.child(foot.child(div().flex().flex_wrap().gap(px(2.))
+            .child(crate::fd::subtle("animation-up","arrow_up",tr("上移","Up")).on_click(cx.listener(|v,_,_,cx|v.move_animation(-1,cx))))
+            .child(crate::fd::subtle("animation-down","arrow_down",tr("下移","Down")).on_click(cx.listener(|v,_,_,cx|v.move_animation(1,cx))))
+            .child(crate::fd::subtle("animation-delete","delete",tr("删除","Delete")).on_click(cx.listener(|v,_,_,cx|v.delete_animation(cx))))
+            .child(crate::fd::subtle("animation-preview","play",tr("预览","Preview")).on_click(cx.listener(|v,_,w,cx|v.start_show(v.current,w,cx)))))).into_any_element()
     }
     pub(super) fn build_elapsed(&self)->u64 {self.animation.started.map_or(0,|s|s.elapsed().as_millis().min(u64::MAX as u128) as u64)}
     pub(super) fn start_object_build(&mut self,build:usize,complete:bool,cx:&mut Context<Self>) {

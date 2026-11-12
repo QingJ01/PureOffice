@@ -1,7 +1,8 @@
 use super::*;
 
+#[cfg(test)]
 pub(super) fn inline(message:SharedString)->Div {
-    div().w_full().min_w_0().flex_none().whitespace_normal().text_size(px(12.)).text_color(crate::theme::Theme::danger()).child(message)
+    crate::fd::error(message).w_full().flex_none().whitespace_normal()
 }
 
 fn conditional_labels(error:&str)->(&'static str,&'static str) {
