@@ -9,6 +9,9 @@
 未知布局 SmartArt 仍作为缓存图形组与原始五个 diagram parts 保留；仅在 `dsp:sp/@modelId` 与 `dgm:pt/@modelId` 一对一、简单文字内容完全一致时开放 1–32 节点的文字编辑。共享 data/drawing parts、`prSet`、`presAssocID`、`presOf`、歧义映射或复杂文字均保持只读并给出原因。布局、连接、节点结构、格式和缓存几何不建模；这一边界由 `crates/slides/src/smartart_ooxml.rs` 的跨度修补实现。
 
 表格外来透视表从标准 XLSX 定义与缓存映射至可编辑模型；删除／转值前先提交待保存的单元格编辑，使首次撤销恢复透视表。无 PureOffice range manifest 的标准分类图表可按其单元格公式刷新；只接受本地工作簿单格／一维引用，且刷新仅替换缓存 XML，保持 `numRef` 类型、公式、扩展、样式和轴不变。`numRef` 数值类别打开时只按缓存点值和原 `formatCode`（缺省按 `General`）格式化，不读取工作表源数据；显式刷新才重读源值，保存／重开前后保持一致。显式属性编辑会规范化未建模样式，但保留名称／类别／数值引用结构及缓存类型；范围重绑会替换原公式绑定。解析支持范围与只读项见 RESTRUCTURE §10。
+
+表格 1904 日期转换是有限的导入路径：XLSX 系列验证并从保存用包中清除 `workbookPr/@date1904`，只平移可识别日历格式的数值常量；XLS/ET 在恢复有效 XF 数字格式后按同一规则转换，时钟和时长不平移。XF 数字格式继承只按 CellXF 的 `fAtrNum` 与有效父 StyleXF 数字格式字段解析，不代表其他 `fAtr*` 字段均已实现。已有时钟格式单元格接受 24 小时制 `H:M[:S]` 输入为数值时刻；越界数字时刻（如 `6:60`）被拒绝，普通文本与 apostrophe 文本不转换；AM/PM、General／elapsed 文本不在此范围。IronCalc 1900 serial 0/1 与早期日期函数仍存在差异；月份单独格式、公式内字面序列号、图表／透视日期缓存及 XLSB/ODS 均不宣称完成，验收状态见 RESTRUCTURE §10。
+
 ## 套件总览
 
 ```

@@ -2,8 +2,8 @@
 //! XF's number-format id, so we re-read the `Workbook` stream ourselves —
 //! globals FONT / FORMAT / XF / PALETTE, then every sheet's ROW / COLINFO
 //! and per-cell ixfe — and stamp matching IronCalc [`Style`]s. Priority is
-//! cell xf > row xf (ghost) > column xf; XFs with fStyle=1 are style
-//! parents, merged in where a cell XF's fAtr* bit is clear.
+//! cell xf > row xf (ghost) > column xf; number formats inherit only when
+//! the cell fAtrNum bit requests it and the parent style marks the field valid.
 
 use crate::calc::types::{
     Alignment, Border, BorderItem, BorderStyle, Color, Fill, Font, FontScheme, HorizontalAlignment as Ha, Style,
@@ -120,9 +120,9 @@ struct RawXf {
     icv_back: u16,
 }
 
-/// XF/CellXF/StyleXF share the same 20-byte layout (BIFF8): byte 9 is the
-/// fAtr* opt-out flags (unused on style XFs — safe to read), the border
-/// and fill blocks are packed u32s at 10 and 14, colors a u16 at 18.
+/// XF/CellXF/StyleXF share the same 20-byte layout (BIFF8). Byte 9 carries
+/// CellXF's fAtr* flags; the border and fill blocks are packed u32s at 10 and
+/// 14, colors a u16 at 18.
 fn parse_xf(d: &[u8]) -> RawXf {
     let flags = u16_at(d, 4);
     let atr = d.get(9).copied().unwrap_or(0);
@@ -289,8 +289,15 @@ fn parse_sheet(b: &[u8]) -> SheetStyles {
     SheetStyles { cells, rows, cols, heights }
 }
 
-/// xf → [`Style`]; a clear fAtr* bit inherits that block from the parent
-/// style XF (ixfParent), one level deep like Excel.
+/// Resolve the number format: a clear fAtrNum bit requests inheritance from
+/// a valid parent StyleXF (ixfParent).
+fn inherited_ifmt(x:&RawXf,parent:Option<&RawXf>,mask:u8)->u16 {
+    if x.atr&mask==0 && let Some(parent)=parent.filter(|parent|parent.style&&parent.atr&mask==0) {
+        return parent.ifmt;
+    }
+    x.ifmt
+}
+
 fn to_style(g: &Globals, ix: u16) -> Option<Style> {
     let x = g.xfs.get(ix as usize)?;
     if x.style {
@@ -300,7 +307,7 @@ fn to_style(g: &Globals, ix: u16) -> Option<Style> {
     let attr_set = |legacy, standard| x.atr & if g.legacy_pureoffice { legacy } else { standard } != 0;
     let pick = |atr: bool| !atr && p.is_some();
     let ifnt = if pick(attr_set(0x02, 0x08)) { p.map_or(x.ifnt, |p| p.ifnt) } else { x.ifnt };
-    let ifmt = if pick(attr_set(0x01, 0x04)) { p.map_or(x.ifmt, |p| p.ifmt) } else { x.ifmt };
+    let ifmt=inherited_ifmt(x,p,if g.legacy_pureoffice {0x01} else {0x04});
     let font_ix = match (g.legacy_pureoffice, ifnt) {
         (false, 4) => 0,
         (false, n) if n > 4 => (n - 1) as usize,
@@ -542,6 +549,14 @@ mod tests {
         v.extend_from_slice(&fl.to_le_bytes());
         v.extend_from_slice(&icv.to_le_bytes());
         v
+    }
+
+    fn cell_xf(ifmt:u16,parent:u16,atr:u8)->Vec<u8> {
+        let mut v=xf(0,ifmt,false,0x20,atr,0,0,0);v[4..6].copy_from_slice(&(parent<<4).to_le_bytes());v
+    }
+
+    fn format_record(index:u16,format:&str)->Vec<u8> {
+        let chars:Vec<_>=format.encode_utf16().collect();let mut v=index.to_le_bytes().to_vec();v.extend_from_slice(&(chars.len() as u16).to_le_bytes());v.push(1);for c in chars {v.extend_from_slice(&c.to_le_bytes());}v
     }
 
     fn font(h: u16, grbit: u16, bold: u16, icv: u16, name: &str) -> Vec<u8> {
@@ -811,6 +826,23 @@ mod tests {
         assert_eq!(st.font.family, 3);
         assert!(st.font.b && st.font.u && st.font.strike);
         assert_eq!(st.num_fmt, "general", "{st:?}");
+    }
+
+    #[test]
+    fn xls_number_format_inheritance_checks_cell_and_parent_flags() {
+        let mut raw=vec![];rec(&mut raw,0x041E,&format_record(165,"yyyy-mm-dd"));
+        for i in 0..16 {let(ifmt,atr)=if i==0 {(165,0)}else if i==1 {(164,0x04)}else {(164,0)};rec(&mut raw,0x00E0,&xf(0,ifmt,true,0x20,atr,0,0,0));}
+        rec(&mut raw,0x00E0,&cell_xf(1,0,0));
+        rec(&mut raw,0x00E0,&cell_xf(1,1,0));
+        rec(&mut raw,0x00E0,&cell_xf(1,0,0x04));
+        rec(&mut raw,0x00E0,&cell_xf(1,30,0));
+        rec(&mut raw,0x00E0,&cell_xf(1,16,0));
+        let g=parse_globals(&raw);
+        assert_eq!(to_style(&g,16).unwrap().num_fmt,"yyyy-mm-dd");
+        assert_eq!(to_style(&g,17).unwrap().num_fmt,"0");
+        assert_eq!(to_style(&g,18).unwrap().num_fmt,"0");
+        assert_eq!(to_style(&g,19).unwrap().num_fmt,"0");
+        assert_eq!(to_style(&g,20).unwrap().num_fmt,"0");
     }
 
     #[test]

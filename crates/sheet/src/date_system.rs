@@ -1,5 +1,6 @@
 use crate::Error;
 use pureoffice_opc::{Package, xml};
+use quick_xml::{Reader, Writer, events::{BytesStart, Event}};
 
 /// Days between the 1900 and 1904 epochs (1904-01-01 is serial 1462 in the
 /// 1900 system).
@@ -33,14 +34,50 @@ pub(crate) fn validate(pkg:&Package)->Result<bool,Error> {
 
 /// The main part with `date1904` switched off, so the preserved package
 /// saves as a 1900 workbook after the dates were moved.
-pub(crate) fn clear_flag(pkg:&mut Package) {
-    let Some(main)=pkg.main_part() else {return};
-    let Some(xml)=pkg.text(&main) else {return};
-    let Some(start)=xml.find("<workbookPr") else {return};
-    let end=xml[start..].find('>').map(|e|start+e).unwrap_or(xml.len());
-    let tag=&xml[start..end];
-    let fixed=tag.replace("date1904=\"1\"","date1904=\"0\"").replace("date1904=\"true\"","date1904=\"0\"");
-    if fixed!=tag {pkg.put(&main,format!("{}{}{}",&xml[..start],fixed,&xml[end..]),None);}
+pub(crate) fn clear_flag(pkg:&mut Package)->Result<(),Error> {
+    let main=pkg.main_part().ok_or(Error::InvalidDateSystem)?;
+    let source=pkg.text(&main).ok_or(Error::InvalidDateSystem)?;
+    let root=xml::parse(&source).ok_or(Error::InvalidDateSystem)?;
+    if root.children.iter().filter(|node|node.name=="workbookPr").count()!=1 {return Err(Error::InvalidDateSystem);}
+    let mut reader=Reader::from_str(&source);let mut depth=0usize;
+    loop {
+        let start=reader.buffer_position() as usize;
+        let event=reader.read_event().map_err(|_|Error::InvalidDateSystem)?;
+        let end=reader.buffer_position() as usize;
+        match event {
+            Event::Start(tag) if depth==1&&tag.local_name().as_ref()==b"workbookPr"=>{
+                let rewritten=clear_start_tag(&tag,false)?;
+                let mut fixed=String::with_capacity(source.len()+rewritten.len().saturating_sub(end-start));fixed.push_str(&source[..start]);fixed.push_str(std::str::from_utf8(&rewritten).map_err(|_|Error::InvalidDateSystem)?);fixed.push_str(&source[end..]);pkg.put(&main,fixed,None);return Ok(());
+            }
+            Event::Start(_) => depth+=1,
+            Event::Empty(tag) if depth==1&&tag.local_name().as_ref()==b"workbookPr"=>{
+                let rewritten=clear_start_tag(&tag,true)?;
+                let mut fixed=String::with_capacity(source.len()+rewritten.len().saturating_sub(end-start));fixed.push_str(&source[..start]);fixed.push_str(std::str::from_utf8(&rewritten).map_err(|_|Error::InvalidDateSystem)?);fixed.push_str(&source[end..]);pkg.put(&main,fixed,None);return Ok(());
+            }
+            Event::End(_) => depth=depth.checked_sub(1).ok_or(Error::InvalidDateSystem)?,
+            Event::Eof => return Err(Error::InvalidDateSystem),
+            _=>(),
+        }
+    }
+}
+
+fn clear_start_tag(tag:&BytesStart<'_>,empty:bool)->Result<Vec<u8>,Error> {
+    let name=std::str::from_utf8(tag.name().as_ref()).map_err(|_|Error::InvalidDateSystem)?.to_owned();
+    let mut rewritten=BytesStart::new(name);let mut found=false;
+    for attribute in tag.attributes().with_checks(true) {
+        let attribute=attribute.map_err(|_|Error::InvalidDateSystem)?;
+        let key=std::str::from_utf8(attribute.key.as_ref()).map_err(|_|Error::InvalidDateSystem)?;
+        let value=attribute.unescape_value().map_err(|_|Error::InvalidDateSystem)?;
+        let value=if key=="date1904" {
+            if found||!matches!(value.as_ref(),"1"|"true") {return Err(Error::InvalidDateSystem);}
+            found=true;"0"
+        } else {value.as_ref()};
+        rewritten.push_attribute((key,value));
+    }
+    if !found {return Err(Error::InvalidDateSystem);}
+    let mut writer=Writer::new(Vec::new());
+    writer.write_event(if empty {Event::Empty(rewritten)} else {Event::Start(rewritten)}).map_err(|_|Error::InvalidDateSystem)?;
+    Ok(writer.into_inner())
 }
 
 /// Whether a number format shows a calendar date (has a year or day part),
@@ -108,35 +145,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn converts_1904_workbooks_to_the_1900_system() {
-        // 2024-01-15 is 43844 in the 1904 system and 45306 in the 1900 one.
+    fn conversion_fixture(workbook_pr:&str)->Vec<u8> {
         let mut wb=Workbook::new("1904");
-        wb.model.set_user_input(0,1,1,"43844").unwrap();
-        wb.model.set_user_input(0,1,2,"43844").unwrap();
-        wb.model.set_user_input(0,1,3,"0.5").unwrap();
-        wb.model.set_user_input(0,1,4,"=A1+1").unwrap();
-        let mut a=wb.area();a.row=1;a.column=1;a.width=1;a.height=1;
-        wb.model.update_range_style(&a,"num_fmt","yyyy-mm-dd").unwrap();
-        a.column=3;wb.model.update_range_style(&a,"num_fmt","[h]:mm").unwrap();
+        for (row,value) in [(1,"0"),(2,"1"),(3,"1462"),(4,"43844")] {wb.model.set_user_input(0,row,1,value).unwrap();}
+        for (col,value) in [(2,"43844"),(3,"0.5"),(4,"0.5"),(5,"=A4+1"),(6,"=43844+1")] {wb.model.set_user_input(0,1,col,value).unwrap();}
+        let mut area=wb.area();area.row=1;area.column=1;area.width=1;area.height=4;wb.model.update_range_style(&area,"num_fmt","yyyy-mm-dd").unwrap();
+        area.row=1;area.column=3;area.width=1;area.height=1;wb.model.update_range_style(&area,"num_fmt","h:mm").unwrap();
+        area.column=4;wb.model.update_range_style(&area,"num_fmt","[h]:mm").unwrap();
+        area.column=5;area.width=2;wb.model.update_range_style(&area,"num_fmt","yyyy-mm-dd").unwrap();
         let mut pkg=Package::read(&wb.save(FileKind::Xlsx).unwrap()).unwrap();
         let main=pkg.main_part().unwrap();
-        let xml=crate::preserve::set_child(&pkg.text(&main).unwrap(),"workbookPr",crate::preserve::BOOK_ORDER,Some("<workbookPr date1904=\"1\"/>"));
+        let xml=crate::preserve::set_child(&pkg.text(&main).unwrap(),"workbookPr",crate::preserve::BOOK_ORDER,Some(workbook_pr));
+        let xml=crate::preserve::set_child(&xml,"extLst",crate::preserve::BOOK_ORDER,Some("<extLst xmlns:x=\"urn:future\"><ext uri=\"urn:future\"><x:future/></ext></extLst>"));
         pkg.put(&main,xml,None);
-        let bytes=pkg.write();
+        pkg.write()
+    }
+
+    fn assert_converted_values(wb:&Workbook) {
+        for (row,value) in [(1,1462.),(2,1463.),(3,2924.),(4,45306.)] {assert_eq!(number(wb,row,1),value,"A{row}");}
+        assert_eq!(number(wb,1,2),43844.);
+        assert_eq!(number(wb,1,3),0.5);
+        assert_eq!(number(wb,1,4),0.5);
+        assert_eq!(number(wb,1,5),45307.);
+        assert_eq!(number(wb,1,6),43845.);
+        assert_eq!(wb.model.get_cell_content(0,1,5).unwrap(),"=A4+1");
+        assert_eq!(wb.model.get_cell_content(0,1,6).unwrap(),"=43844+1");
+        for (row,value) in [(1,"1904-01-01"),(2,"1904-01-02"),(3,"1908-01-02"),(4,"2024-01-15")] {assert_eq!(wb.model.get_formatted_cell_value(0,row,1).unwrap(),value,"A{row}");}
+        assert_eq!(wb.model.get_formatted_cell_value(0,1,3).unwrap(),"12:00");
+        assert_eq!(wb.model.get_formatted_cell_value(0,1,4).unwrap(),"12:00");
+        assert_eq!(wb.model.get_formatted_cell_value(0,1,5).unwrap(),"2024-01-16");
+        assert_eq!(wb.model.get_formatted_cell_value(0,1,6).unwrap(),"2020-01-15");
+    }
+
+    #[test]
+    fn converts_1904_workbooks_to_the_1900_system() {
+        let bytes=conversion_fixture("<workbookPr date1904=\"1\" codeName=\"DateBook\" filterPrivacy=\"1\"/>");
+        let original=bytes.clone();
         let opened=Workbook::open(&bytes,FileKind::Xlsx,"1904").unwrap();
         assert!(opened.date1904_converted);
-        assert_eq!(number(&opened,1,1),45306.,"the date moves to the 1900 epoch");
-        assert_eq!(number(&opened,1,2),43844.,"a plain number stays");
-        assert_eq!(number(&opened,1,3),0.5,"a duration stays");
-        assert_eq!(opened.model.get_formatted_cell_value(0,1,1).unwrap(),"2024-01-15");
+        assert_converted_values(&opened);
+        assert_eq!(bytes,original,"opening must not mutate the source package");
         let saved=opened.save(FileKind::Xlsx).unwrap();
         let pkg=Package::read(&saved).unwrap();
-        assert!(!pkg.text(&pkg.main_part().unwrap()).unwrap().contains("date1904=\"1\""));
+        assert!(!validate(&pkg).unwrap());
         let again=Workbook::open(&saved,FileKind::Xlsx,"1900 now").unwrap();
         assert!(!again.date1904_converted);
-        assert_eq!(again.model.get_formatted_cell_value(0,1,1).unwrap(),"2024-01-15");
+        assert_converted_values(&again);
+        let saved_again=again.save(FileKind::Xlsx).unwrap();
+        let twice=Workbook::open(&saved_again,FileKind::Xlsx,"1900 twice").unwrap();
+        assert!(!twice.date1904_converted);
+        assert_converted_values(&twice);
         assert!(opened.compatibility_report(FileKind::Xlsx).has("sheet.date1904"));
+    }
+
+    #[test]
+    fn clears_1904_xml_lexical_forms_and_preserves_metadata() {
+        for marker in [
+            "<workbookPr date1904 = 'true' codeName = 'Book&amp;Name' filterPrivacy = '1'/>",
+            "<workbookPr date1904 = \"&#49;\" codeName=\"DateBook\" filterPrivacy=\"1\"/>",
+            "<x:workbookPr xmlns:x='http://schemas.openxmlformats.org/spreadsheetml/2006/main' date1904 = '&#x31;' codeName='DateBook' filterPrivacy='1'/>",
+            "<x:workbookPr xmlns:x='http://schemas.openxmlformats.org/spreadsheetml/2006/main' date1904 = '&#x74;rue' codeName='DateBook' filterPrivacy='1'><x:future/></x:workbookPr>",
+        ] {
+            let bytes=conversion_fixture(marker);let original=bytes.clone();
+            let opened=Workbook::open(&bytes,FileKind::Xlsx,"1904 XML spelling").unwrap();
+            assert!(opened.date1904_converted,"{marker}");assert_converted_values(&opened);assert_eq!(bytes,original);
+            let saved=opened.save(FileKind::Xlsx).unwrap();let pkg=Package::read(&saved).unwrap();assert!(!validate(&pkg).unwrap());
+            let main=pkg.main_part().unwrap();let xml=pkg.text(&main).unwrap();let root=xml::parse(&xml).unwrap();let properties=root.child("workbookPr").unwrap();
+            assert_eq!(properties.attr("date1904"),Some("0"));
+            assert_eq!(properties.attr("codeName"),Some(if marker.contains("Book&amp;Name") {"Book&Name"} else {"DateBook"}));
+            assert_eq!(properties.attr("filterPrivacy"),Some("1"));
+            let extension=root.child("extLst").unwrap();
+            assert!(extension.children.iter().any(|ext|ext.name=="ext"&&ext.children.iter().any(|child|child.name=="future")),"unknown workbook extension lost: {xml}");
+            if marker.contains("xmlns:x") {assert!(properties.attrs.iter().any(|(name,value)|name=="xmlns:x"&&value=="http://schemas.openxmlformats.org/spreadsheetml/2006/main"));}
+            if marker.contains("<x:future") {assert!(properties.children.iter().any(|child|child.name=="future"),"unknown workbookPr child lost: {xml}");}
+            let reopened=Workbook::open(&saved,FileKind::Xlsx,"1900 after lexical conversion").unwrap();
+            assert!(!reopened.date1904_converted);assert_converted_values(&reopened);
+            let saved_twice=reopened.save(FileKind::Xlsx).unwrap();let twice=Workbook::open(&saved_twice,FileKind::Xlsx,"1900 after second save").unwrap();
+            assert!(!twice.date1904_converted);assert_converted_values(&twice);
+        }
+    }
+
+    #[test]
+    fn clear_flag_rejects_a_missing_workbook_properties_node() {
+        let mut pkg=Package::read(&fixture(Some("<workbookPr date1904=\"1\"/>"))).unwrap();
+        let main=pkg.main_part().unwrap();let source=pkg.text(&main).unwrap();
+        let source=crate::preserve::set_child(&source,"workbookPr",crate::preserve::BOOK_ORDER,None);
+        pkg.put(&main,source,None);
+        assert!(matches!(clear_flag(&mut pkg),Err(Error::InvalidDateSystem)));
     }
 
     #[test]

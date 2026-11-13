@@ -208,6 +208,47 @@ pub(super) fn swatch_row(id: &'static str, field: &Entity<TextField>, cx: &mut C
     row
 }
 
+fn submit_cell_input(wb:&mut Workbook,sheet:u32,row:i32,column:i32,text:&str)->Result<(),String> {
+    let style=wb.model.get_cell_style(sheet,row,column)?;
+    let value=if text.trim_start().starts_with('\'')||!time_only_format(&style.num_fmt) {text.to_owned()} else {
+        match parse_clock_input(text) {
+            Ok(Some(value))=>value.to_string(),
+            Ok(None)=>text.to_owned(),
+            Err(())=>return Err(crate::settings::tr("时间格式无效","Invalid time").into()),
+        }
+    };
+    wb.model.set_user_input(sheet,row,column,&value)
+}
+
+fn time_only_format(format:&str)->bool {
+    let(mut quoted,mut bracketed,mut escaped,mut elapsed)=(false,false,false,false);let mut tokens=String::new();let mut bracket=String::new();
+    for ch in format.chars() {
+        if escaped {escaped=false;continue;}
+        if ch=='\\' {escaped=true;continue;}
+        if ch=='"' {quoted = !quoted;continue;}
+        if quoted {continue;}
+        if ch=='[' {bracketed=true;bracket.clear();continue;}
+        if ch==']' {let value=bracket.to_ascii_lowercase();elapsed|=matches!(value.as_str(),"h"|"hh"|"m"|"mm"|"s"|"ss");bracketed=false;continue;}
+        if bracketed {bracket.push(ch);continue;}
+        tokens.push(ch.to_ascii_lowercase());
+    }
+    !elapsed&&!tokens.contains('y')&&!tokens.contains('d')&&(tokens.contains('h')||tokens.contains('s'))
+}
+
+fn parse_clock_input(text:&str)->Result<Option<f64>,()> {
+    if text.trim_start().starts_with('\'') {return Ok(None);}
+    let normalized=text.trim().replace('：',":");let parts:Vec<_>=normalized.split(':').map(str::trim).collect();
+    if parts.len()<2||parts.iter().any(|part|part.is_empty()||!part.bytes().all(|byte|byte.is_ascii_digit())) {return Ok(None);}
+    if parts.len()>3||parts.iter().any(|part|part.len()>2) {return Err(());}
+    let (Ok(hours),Ok(minutes))=(parts[0].parse::<u32>(),parts[1].parse::<u32>()) else {return Err(());};
+    if hours>23||minutes>59 {return Err(());}
+    let day=crate::editor::reminder::DAY as f64;
+    let fraction=if parts.len()==2 {crate::editor::reminder::parse_time(&normalized).ok_or(())? as f64/day} else {
+        let seconds=parts[2].parse::<u32>().map_err(|_|())?;if seconds>59 {return Err(());}f64::from(hours*3600+minutes*60+seconds)*1000./day
+    };
+    Ok(Some(fraction))
+}
+
 impl SheetView {
     pub fn open_cf_manager(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         let mk=|cx:&mut App,ph:&'static str| cx.new(|cx|TextField::new(ph,cx));
@@ -406,9 +447,10 @@ impl SheetView {
         let sheet = self.sheet();
         let before = self.wb.model.get_cell_content(sheet, r, c).unwrap_or_default();
         if text != before {
-            let _ = self.wb.model.set_user_input(sheet, r, c, &text);
-            self.wb.model.evaluate();
-            self.changed(cx);
+            match submit_cell_input(&mut self.wb, sheet, r, c, &text) {
+                Ok(()) => { self.wb.model.evaluate(); self.changed(cx); }
+                Err(e) => { self.note = Some(e.into()); cx.notify(); }
+            }
         }
         self.cancel(cx);
     }
@@ -1486,6 +1528,10 @@ mod sheet_modal_guard_tests {
     }
 }
 
+fn xls_open_note(date1904_converted:bool)->String {
+    if date1904_converted {crate::settings::tr("XLS 兼容模式 · 1904 日期已转为 1900；保存前将提示损失","XLS compatibility mode · 1904 dates converted to 1900; losses are shown before saving").into()} else {crate::settings::tr("XLS 兼容模式：保存前会提示已识别的损失","XLS compatibility mode: identified losses are shown before saving").into()}
+}
+
 impl DocView for SheetView {
     const FAMILY: Family = Family::Sheet;
     fn modal_open(&self, _cx: &App) -> bool { sheet_modal_blocks_commands(self.dlg.is_some(),self.save_pending) }
@@ -1532,7 +1578,7 @@ impl DocView for SheetView {
                         } else if legacy {
                             v.note = Some(crate::settings::tr("兼容模式：保存时将另存为 .xlsx（单元格格式未导入）", "Compatibility mode: saves as .xlsx (cell formatting was not imported)").into());
                         } else if kind == FileKind::Xls {
-                            v.note = Some(crate::settings::tr("XLS 兼容模式：保存前会提示已识别的损失", "XLS compatibility mode: identified losses are shown before saving").into());
+                            v.note = Some(xls_open_note(v.wb.date1904_converted).into());
                         } else if decrypted {
                             v.note = Some(crate::crypt::opened_note().into());
                         } else if v.wb.date1904_converted {
@@ -2495,6 +2541,73 @@ mod foreign_chart_recovery_tests {
         let opened=Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"Chart recovery").unwrap();let mut wb=opened;assert!(wb.charts[0].range.is_none());wb.model.set_user_input(0,3,2,"27").unwrap();wb.model.evaluate();wb.refresh_chart(&part).unwrap();let saved=wb.save(FileKind::Xlsx).unwrap();
         let id=format!("chart-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let dir=Temp(std::env::temp_dir().join(format!("pureoffice-{id}")));let meta=pureoffice_core::recovery::BackupMeta{id:id.clone(),title:"Chart recovery".into(),path:None,saved_at:1,kind:"xlsx".into()};pureoffice_core::recovery::write(&dir.0,&meta,&saved).unwrap();let bytes=pureoffice_core::recovery::read(&dir.0,&id).unwrap();let restored=Workbook::open(&bytes,FileKind::Xlsx,"Recovered chart").unwrap();
         assert!(restored.charts[0].range.is_none());assert_eq!(restored.charts[0].chart.categories,vec!["A","B","C"]);assert_eq!(restored.charts[0].chart.series[0].values,vec![Some(10.),Some(27.),Some(30.)]);assert_eq!(restored.charts[0].chart.series[0].value_formula.as_deref(),Some("'Data'!$B$2:$B$4"));
+    }
+}
+
+#[cfg(test)]
+mod time_input_tests {
+    use super::submit_cell_input;
+    use pureoffice_opc::FileKind;
+    use pureoffice_sheet::{Workbook,calc::cell::CellValue,calc::expressions::types::Area,history::WorkbookHistory};
+
+    fn workbook()->Workbook {
+        let mut wb=Workbook::new("time input");wb.model.set_user_input(0,4,3,"0.5").unwrap();wb.model.set_user_input(0,4,8,"=C4").unwrap();
+        for (column,format) in [(3,"h:mm"),(8,"0.00")] {wb.model.update_range_style(&Area {sheet:0,row:4,column,width:1,height:1},"num_fmt",format).unwrap();}
+        wb.model.evaluate();wb
+    }
+
+    fn number(wb:&Workbook,row:i32,column:i32)->f64 {
+        match wb.model.get_model().get_cell_value_by_index(0,row,column).unwrap() {CellValue::Number(value)=>value,other=>panic!("expected number, got {other:?}")}
+    }
+
+    fn cell(wb:&Workbook,row:i32,column:i32)->CellValue {
+        wb.model.get_model().get_cell_value_by_index(0,row,column).unwrap()
+    }
+
+    #[test]
+    fn typed_time_is_numeric_and_survives_undo_and_file_roundtrips() {
+        let mut wb=workbook();let mut history=WorkbookHistory::new(&wb);
+        submit_cell_input(&mut wb,0,4,3,"6:00").unwrap();wb.model.evaluate();assert!(history.record(&wb));
+        assert_eq!(number(&wb,4,3),0.25);assert_eq!(number(&wb,4,8),0.25);assert_eq!(wb.model.get_cell_content(0,4,3).unwrap(),"6:00");assert_eq!(wb.model.get_cell_content(0,4,8).unwrap(),"=C4");
+        assert_eq!(wb.model.get_cell_style(0,4,3).unwrap().num_fmt,"h:mm");assert_eq!(wb.model.get_formatted_cell_value(0,4,3).unwrap(),"6:00");assert_eq!(wb.model.get_formatted_cell_value(0,4,8).unwrap(),"0.25");
+        assert!(history.undo(&mut wb).unwrap());assert_eq!(number(&wb,4,3),0.5);assert_eq!(number(&wb,4,8),0.5);assert_eq!(wb.model.get_cell_style(0,4,3).unwrap().num_fmt,"h:mm");
+        assert!(history.redo(&mut wb).unwrap());assert_eq!(number(&wb,4,3),0.25);assert_eq!(number(&wb,4,8),0.25);
+        for kind in [FileKind::Xlsx,FileKind::Xls] {let bytes=wb.save(kind).unwrap();let reopened=Workbook::open(&bytes,kind,"time roundtrip").unwrap();assert_eq!(number(&reopened,4,3),0.25);assert_eq!(number(&reopened,4,8),0.25);assert_eq!(reopened.model.get_cell_content(0,4,8).unwrap(),"=C4");assert_eq!(reopened.model.get_cell_style(0,4,3).unwrap().num_fmt,"h:mm");}
+    }
+
+    #[test]
+    fn clock_input_boundaries_and_seconds_become_day_fractions() {
+        for (text,format,expected) in [("6:00","h:mm",0.25),("00:00","h:mm",0.),("23:59","h:mm",86340./86400.),("6:00:30","h:mm:ss",21630./86400.)] {
+            let mut wb=workbook();wb.model.update_range_style(&Area {sheet:0,row:4,column:3,width:1,height:1},"num_fmt",format).unwrap();
+            submit_cell_input(&mut wb,0,4,3,text).unwrap();wb.model.evaluate();assert!((number(&wb,4,3)-expected).abs()<1e-12,"{text}");assert_eq!(wb.model.get_cell_style(0,4,3).unwrap().num_fmt,format);assert_eq!(number(&wb,4,8),expected,"dependent formula for {text}");
+        }
+    }
+
+    #[test]
+    fn invalid_times_are_rejected_and_text_apostrophes_and_other_formats_stay_textual() {
+        let mut empty=workbook();submit_cell_input(&mut empty,0,4,3,"").unwrap();assert_eq!(empty.model.get_cell_content(0,4,3).unwrap(),"");
+        for text in ["24:00","25:00","6:60","6:00:60"] {
+            let mut wb=workbook();let before=wb.model.to_bytes();assert!(submit_cell_input(&mut wb,0,4,3,text).is_err(),"{text}");assert_eq!(wb.model.to_bytes(),before,"{text}");
+        }
+        for text in ["Meeting at 6:00","'6:00","6:00 PM"] {
+            let mut wb=workbook();submit_cell_input(&mut wb,0,4,3,text).unwrap();wb.model.evaluate();assert!(!matches!(cell(&wb,4,3),CellValue::Number(_)),"{text}");
+        }
+        let mut wb=workbook();
+        for (row,format,text) in [(5,"yyyy-mm-dd","43844"),(6,"General","6:00"),(7,"0.00","6:00"),(8,"[h]:mm","6:00"),(9,"yyyy-mm-dd h:mm","6:00")] {
+            wb.model.update_range_style(&Area {sheet:0,row,column:3,width:1,height:1},"num_fmt",format).unwrap();submit_cell_input(&mut wb,0,row,3,text).unwrap();
+        }
+        wb.model.evaluate();assert_eq!(number(&wb,5,3),43844.);assert!(matches!(cell(&wb,6,3),CellValue::String(_)));assert!(matches!(cell(&wb,7,3),CellValue::String(_)));assert!(matches!(cell(&wb,8,3),CellValue::String(_)));assert!(matches!(cell(&wb,9,3),CellValue::String(_)));
+        wb.model.update_range_style(&Area {sheet:0,row:10,column:3,width:1,height:1},"num_fmt","h:mm").unwrap();submit_cell_input(&mut wb,0,10,3,"0.5").unwrap();assert_eq!(number(&wb,10,3),0.5);
+    }
+}
+
+#[cfg(test)]
+mod xls_open_note_tests {
+    use super::xls_open_note;
+
+    #[test]
+    fn xls_1904_note_keeps_compatibility_and_conversion_notices() {
+        let note=xls_open_note(true);assert!(note.contains("XLS"));assert!(note.contains("1904"));assert!(!note.contains('\n'));assert!(!xls_open_note(false).contains("1904"));
     }
 }
 

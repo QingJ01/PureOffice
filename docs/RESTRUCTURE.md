@@ -251,7 +251,7 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 | 功能 | 已实现的操作与存储 | 边界 |
 |---|---|---|
 | 图表 | 共用模型与渲染；表格插入、属性重编辑、刷新、删除、配色、浮动拖动／缩放与分页 PDF；演示类型、配色与 CSV 数据编辑；标准外来 XLSX 分类图表按公式刷新；XLSX 绘图锚点、PPTX 图框及 chartSpace 往返 | 仅柱形、条形、折线、饼图；饼图限单系列非负数；组合图表与完整样式未建模；外来刷新仅接受本地单格／一维引用与一致类别绑定，拒绝外部／3-D／名称／联合／结构化引用；数值类别保持 `numRef`，以原缓存 `formatCode` 和 IronCalc 格式器展示；刷新只修补缓存，属性编辑规范化未建模样式；未知／混合类型保留原部件 |
-| 数据透视表 | 标准 XLSX pivotTableDefinition／pivotCacheDefinition／records 的 worksheet／defined-name／table 源、多行／列／页字段、所选项和 Sum / Count / Average / Min / Max；新建与外来导入均可重编辑、刷新、删除／转值、统一撤销，编辑外来部件使用独立缓存并保留未知部件；删除／转值先提交单元格编辑，使首次撤销恢复透视表 | 限制源与输出规模，布局／样式规范化；日期／数值分组仍未实现，导入时只读并逐项提示；计算项、外部／OLAP、show-values-as、复杂扩展、切片器和不支持的页筛选也保持只读。XLSX／XLSM／XLTX 的 workbookPr date1904=true／1 在 IronCalc 导入／evaluate 前拒绝；false／0／缺省仍走 1900 系统。这是 fail-closed 边界，不代表支持 1904 日期，也不做序列转换。 |
+| 数据透视表 | 标准 XLSX pivotTableDefinition／pivotCacheDefinition／records 的 worksheet／defined-name／table 源、多行／列／页字段、所选项和 Sum / Count / Average / Min / Max；新建与外来导入均可重编辑、刷新、删除／转值、统一撤销，编辑外来部件使用独立缓存并保留未知部件；删除／转值先提交单元格编辑，使首次撤销恢复透视表 | 限制源与输出规模，布局／样式规范化；日期分组的年／季度／月及其层级已有限支持（1900 整日序列），其他日期粒度与数值／手动分组等仍未完成并保持只读；计算项、外部／OLAP、show-values-as、复杂扩展、切片器和不支持的页筛选也保持只读。透视缓存不在工作表常量的 1904 epoch 转换范围内；日期缓存边界见下方 Sheet 日期说明。 |
 | SmartArt 图示 | 流程、层级、循环；文字编辑、三套配色、填充／轮廓／阴影、边界连线；PPTX 数据／样式／颜色／缓存绘图与 PDF 输出；复制页部件隔离，保存前后完整演示快照撤销重做；未知布局保留为缓存图形组，仅在 `dsp:sp/@modelId` 与 `dgm:pt/@modelId` 一对一时开放纯文字编辑 | 1–32 个简单标签；未知布局不重排／重解释，保持 geometry、format 和五个 diagram parts，复杂文字、复制／缺失／歧义 ID、未映射缓存文字或连接循环保持只读并报告原因；主要文字编辑／撤销／保存／重开／复制／PDF／正常退出后重启恢复通过本会话 macOS 原生验收（测试代理执行）；动画、共享 parts、`prSet`／`presAssocID`／`presOf` 变体仅自动化覆盖，失败序列化原生行为未测 |
 | 修订跟踪 | 正文段落和单个表格单元格内文字的插入／删除与替换；审阅列表显示作者、日期、文本，可定位并接受／拒绝；设置与修订标记支持撤销／重做，DOCX `w:trackRevisions`／`w:docVars`、DocxXML 和恢复往返 | 段落／跨段结构、硬回车／段落合并、多行结构粘贴、标题／页眉页脚、表格单元格结构、对象及格式修改均不建模；跟踪开启时拒绝并提示，关闭后可继续这些操作。不是所有外来修订类型的完整实现。macOS 原生主流程已验收：正文／单元格 Ins/Del；当前／全部／选区审阅及即时 Undo/Redo；FindBar／Replace All 计数 2→0→2→0；foreign Ins 内部及混合批量原子拒绝；DOCX 保存后新进程读回并继续编辑；PDF 插入蓝色下划线／删除红色删除线；精确 PID SIGKILL 后恢复作者设置与新增修订、恢复后审阅 Undo、另存后新进程读回。真实 IME composition、单行粘贴及外部办公软件互操作未测 |
 | 艺术字 | 填充、轮廓、阴影、字号、五种变形及强度、两色渐变、辉光、倒影；编辑／撤销、DOCX／DocxXML 往返；macOS 原生 UI 与内部 PDF 搜索验收 | 高级 PDF 为 4x 效果栅格层加可搜索文本，不是矢量艺术字；任意外来预设、自定义字体效果和外部软件互操作未完整验证 |
@@ -260,7 +260,11 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 
 包含图表／透视的表格必须使用 XLSX 系列格式，包含图表／图示的演示必须使用 PPTX 系列格式；不静默写入丢失对象的旧格式。
 
-Sheet 日期系统：1904 工作簿现在打开时换算为 1900 系统（见 HANDOFF「当前剩余差距」第 3 条）；以下是换算实现之前的原生检查记录，1904 部分已过时。旧记录：1904 工作簿显示双语不支持状态，且无绑定表格的空白回退；Cmd-S 后由 AXCancel 取消保存面板，未产生文件。1900 工作簿将 B2 从 10 改为 11，Undo 恢复 10、Redo 恢复 11，另存并新进程读回；B2=11、原始数值 serial 0／1／1462 和 workbookPr date1904=0 均保留。三个测试进程无错误并已关闭。证据位于 `/Users/devin/.devin-files/date-system-native/run primary`，录屏为 `/Users/devin/screencasts/date-system-native/date-system-native-edited.mp4`。保存面板被 harness 浮窗遮挡，结果由 AX 检查而非像素确认；夹具使用 General 格式数值，不验证日期格式显示。
+**Sheet 日期系统与时刻输入（有限支持）**：XLSX／XLSM／XLTX 对 `workbookPr/@date1904=1|true` 做 XML 验证，并在保存用包中清除标记；清除逻辑局部重写根 workbook 的直属 `workbookPr` 开始标签，支持合法元素前缀、单双引号、等号空白和 XML 字符引用，失败关闭。XLS／ET 在样式恢复后按 `fAtrNum` 与有效父 StyleXF 数字格式字段解析有效 XF 数字格式；DateMode=1 仅将识别到 `y` 或 `d` 的非公式数值常量加 1462，时钟／时长和普通数值不平移，之后重算公式并置转换标记。已有时钟格式单元格接受 24 小时 `H:M[:S]` 文本为数值；越界数字时刻（如 `6:60`）被拒绝，普通文本与 apostrophe 文本不转换。该路径不覆盖月份单独格式、其他 XF `fAtr*`、公式内字面序列号、AM/PM、General／elapsed 文本、图表／透视日期缓存或 XLSB／ODS。
+
+原生验收按场景记录而非整批宣称通过：本批 XLS／XLSX 主链及越界数字时刻／apostrophe 输入已通过；XLSX 三进程、两次保存只在前一 revision 通过，本 revision 未重跑。invalid metadata UI、当前 revision 的旧 XLSX smoke 与本批日期系统 SIGKILL 未执行。独立 1900 对照发现 serial 0 显示 `#VALUE!`，serial 1 显示 `1899-12-31`（Excel 1900 系统应为 `1900-01-01`）；IronCalc 的 `DATE`／`DAY`／`MONTH`／`YEAR` 早期日期行为也有差异，尚未修改其日期语义；serial 0 仍需核实兼容规则后统一修复。
+
+历史 1900 原生 smoke 将 B2 从 10 改为 11，Undo 恢复 10、Redo 恢复 11，另存并新进程读回；B2=11、原始数值 serial 0／1／1462 和 workbookPr date1904=0 均保留。三个测试进程无错误并已关闭。证据位于 `/Users/devin/.devin-files/date-system-native/run primary`，录屏为 `/Users/devin/screencasts/date-system-native/date-system-native-edited.mp4`。该夹具使用 General 格式数值，不验证日历格式显示，不能覆盖新的独立 1900 对照。换算实现前的 1904 smoke 显示双语不支持状态，且无绑定表格的空白回退；Cmd-S 后 AXCancel 取消保存面板，未产生文件。保存面板被 harness 浮窗遮挡，结果由 AX 检查而非像素确认。
 
 GFM 原生 QA 批次编号 630（非自动化测试总数）覆盖真实可编辑的对齐 escaped-pipe 表格（Count 2→3）、Before 标题、嵌套任务即时撤销／重做、惰性 raw marker 应用／撤销／重做／取消；新 .md 保存后新进程打开，script/style 除有意 marker 外精确保留，普通重启恢复通过。它不代表 HTML 视觉渲染验收。
 

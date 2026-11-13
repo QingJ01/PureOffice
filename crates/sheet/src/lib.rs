@@ -113,7 +113,7 @@ impl Workbook {
                 let mut pkg = Package::read(bytes).map_err(|e| Error::Corrupt(e.to_string()))?;
                 let date1904 = date_system::validate(&pkg)?;
                 if date1904 {
-                    date_system::clear_flag(&mut pkg);
+                    date_system::clear_flag(&mut pkg)?;
                 }
                 let mut wb = ironcalc::import::load_from_xlsx_bytes(bytes, name, LOCALE, TZ).map_err(|e| Error::Corrupt(e.to_string()))?;
                 preserve::restore_border_styles(&pkg, &mut wb)?;
