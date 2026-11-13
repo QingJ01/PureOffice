@@ -2,7 +2,8 @@
 //! Covers what spreadsheets mostly hold: numbers, strings, booleans, cell
 //! and area references (relative / $absolute, other sheets through
 //! EXTERNSHEET), the arithmetic, comparison, concatenation and percent
-//! operators, and the BIFF8 built-in functions in [`FUNCS`]. Anything else
+//! operators, BIFF8 built-in functions in [`FUNCS`], and the WEEKNUM add-in.
+//! Anything else
 //! (functions newer than Excel 2003) returns
 //! None and the cell is written as its value, as before.
 
@@ -389,9 +390,16 @@ impl P<'_> {
                 self.out.push(0x15);
             }
             Tok::Func(name) => {
-                let &(_, ix, fixed) = FUNCS.iter().find(|f| f.0 == name)?;
+                let weeknum=name.eq_ignore_ascii_case("WEEKNUM");
+                let (ix,fixed)=if weeknum {(0x00FF,None)} else {let &(_,ix,fixed)=FUNCS.iter().find(|f| f.0 == name)?;(ix,fixed)};
                 if self.next()? != Tok::LParen {
                     return None;
+                }
+                if weeknum {
+                    let ixti=u16::try_from(self.sheets.len()).ok()?;
+                    self.out.push(0x39);
+                    self.out.extend_from_slice(&ixti.to_le_bytes());
+                    self.out.extend_from_slice(&1u32.to_le_bytes());
                 }
                 let mut argc = 0u8;
                 if self.peek() == Some(&Tok::RParen) {
@@ -411,6 +419,7 @@ impl P<'_> {
                         }
                     }
                 }
+                if weeknum && !(1..=2).contains(&argc) {return None;}
                 match fixed {
                     Some(n) if n == argc => {
                         self.out.push(0x41);
@@ -418,6 +427,7 @@ impl P<'_> {
                     }
                     Some(_) => return None,
                     None => {
+                        if weeknum {argc=argc.checked_add(1)?;}
                         self.out.extend_from_slice(&[0x42, argc]);
                         self.out.extend_from_slice(&ix.to_le_bytes());
                     }
@@ -459,9 +469,13 @@ pub fn compile_with_names(formula:&str,sheets:&[String],names:&NameIndex,scope:u
     (p.at == p.toks.len() && p.out.len() < 1800).then_some(p.out)
 }
 
+pub fn uses_weeknum(formula:&str) -> bool {
+    lex(formula.strip_prefix('=').unwrap_or(formula)).is_some_and(|t|t.iter().any(|t|matches!(t,Tok::Func(n) if n.eq_ignore_ascii_case("WEEKNUM"))))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::compile;
+    use super::{compile,uses_weeknum};
 
     #[test]
     fn compiles_common_formulas() {
@@ -503,5 +517,16 @@ mod tests {
         let sheets=vec!["Sheet1".into()];
         assert!(compile("0:1",&sheets).is_none());
         assert!(compile("A:0",&sheets).is_none());
+    }
+
+    #[test]
+    fn weeknum_uses_the_biff_udf_token_and_name_reference() {
+        let sheets=vec!["Sheet1".into()];
+        assert_eq!(compile("=WEEKNUM(1)",&sheets).unwrap(),[0x39,1,0,1,0,0,0,0x1E,1,0,0x42,2,0xFF,0]);
+        assert_eq!(compile("=WEEKNUM(A1,14)",&sheets).unwrap(),[0x39,1,0,1,0,0,0,0x44,0,0,0,0xC0,0x1E,14,0,0x42,3,0xFF,0]);
+        assert!(compile("=1+WEEKNUM(A1+2,14)",&sheets).is_some());
+        assert!(compile("=WEEKNUM()",&sheets).is_none());
+        assert!(compile("=WEEKNUM(1,2,3)",&sheets).is_none());
+        assert!(uses_weeknum("=1+WEEKNUM(A1,14)"));
     }
 }

@@ -142,7 +142,6 @@ fn builtin_fmt(f: &str) -> Option<u16> {
         "0%" => 9,
         "0.00%" => 10,
         "0.00E+00" => 11,
-        "m/d/yy" | "m/d/yyyy" => 14,
         "@" => 49,
         _ => return None,
     })
@@ -501,6 +500,7 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
     let mut total_strings = 0u32;
     // Sheet bodies first (they decide the fonts, formats and strings).
     let mut sheets: Vec<Vec<u8>> = vec![];
+    let mut has_weeknum=false;
     for (si, _) in names.iter().enumerate() {
         let sheet = si as u32;
         let merges = m.get_merged_cells(sheet).map_err(crate::Error::Corrupt)?;
@@ -545,6 +545,7 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
                 head.extend_from_slice(&col.to_le_bytes());
                 head.extend_from_slice(&xf.to_le_bytes());
                 if let Some(rgce) = content.starts_with('=').then(|| crate::xls_formula::compile_with_names(&content,&names,&name_indexes,si)).flatten() {
+                    has_weeknum|=crate::xls_formula::uses_weeknum(&content);
                     // FORMULA: cached result, fAlwaysCalc | fCalcOnLoad, then the tokens.
                     let mut f = head;
                     let mut string = None;
@@ -748,11 +749,25 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
     let mut sb = (names.len() as u16).to_le_bytes().to_vec();
     sb.extend_from_slice(&[0x01, 0x04]);
     rec(&mut g, 0x01AE, &sb);
-    let mut es = (names.len() as u16).to_le_bytes().to_vec();
+    if has_weeknum {
+        let mut addin=(1u16).to_le_bytes().to_vec();
+        addin.extend_from_slice(&0x3A01u16.to_le_bytes());
+        rec(&mut g,0x01AE,&addin);
+        let mut external_name=vec![0,0,0,0,0,0,7,1];
+        for c in "WEEKNUM".encode_utf16() {external_name.extend_from_slice(&c.to_le_bytes());}
+        external_name.extend_from_slice(&0u16.to_le_bytes());
+        rec(&mut g,0x0023,&external_name);
+    }
+    let mut es = ((names.len()+usize::from(has_weeknum)) as u16).to_le_bytes().to_vec();
     for i in 0..names.len() as u16 {
         es.extend_from_slice(&0u16.to_le_bytes());
         es.extend_from_slice(&i.to_le_bytes());
         es.extend_from_slice(&i.to_le_bytes());
+    }
+    if has_weeknum {
+        es.extend_from_slice(&1u16.to_le_bytes());
+        es.extend_from_slice(&(-2i16).to_le_bytes());
+        es.extend_from_slice(&(-2i16).to_le_bytes());
     }
     rec(&mut g, 0x0017, &es);
     for data in defined.records() {rec(&mut g,0x0018,&data);}
@@ -958,6 +973,131 @@ mod tests {
             assert_eq!(r.model.get_formatted_cell_value(0, row, 3).unwrap(), w.model.get_formatted_cell_value(0, row, 3).unwrap(), "{f} → {got}");
         }
         assert_eq!(r.model.get_cell_content(0, 10, 3).unwrap(), "7");
+    }
+
+    #[test]
+    fn xls_date_format_patterns_use_custom_records_and_survive_xlsx() {
+        fn set_format(w:&mut Workbook,row:i32,col:i32,format:&str) {
+            let mut area=w.area();area.sheet=0;area.row=row;area.column=col;area.width=1;area.height=1;
+            w.model.update_range_style(&area,"num_fmt",format).unwrap();
+        }
+        let dates=[
+            (1,"=DATE(1900,1,1)",1.0,["1/1/1900","1/1/1900","1/1/00","1900-01-01"]),
+            (2,"=DATE(1900,2,29)",60.0,["2/29/1900","2/29/1900","2/29/00","1900-02-29"]),
+            (3,"=DATE(2024,1,1)",45292.0,["1/1/2024","1/1/2024","1/1/24","2024-01-01"]),
+        ];
+        let formats=["m/d/yyyy","m/d/yyyy","m/d/yy","yyyy-mm-dd"];
+        let mut w=Workbook::new("XLS date formats");
+        for (row,formula,_,_) in dates {for col in 1..=4 {w.model.set_user_input(0,row,col,formula).unwrap();}}
+        for (row,_,_,_) in dates {set_format(&mut w,row,2,formats[1]);set_format(&mut w,row,3,formats[2]);set_format(&mut w,row,4,formats[3]);}
+        w.model.evaluate();
+        let assert_cells=|book:&Workbook| {
+            for (row,formula,value,displays) in dates {
+                for (i,format) in formats.iter().enumerate() {
+                    let col=i as i32+1;
+                    assert_eq!(book.model.get_cell_content(0,row,col).unwrap(),formula);
+                    assert_eq!(book.model.get_model().get_cell_value_by_index(0,row,col).unwrap(),CellValue::Number(value));
+                    assert_eq!(book.model.get_cell_style(0,row,col).unwrap().num_fmt,*format);
+                    assert_eq!(book.model.get_formatted_cell_value(0,row,col).unwrap(),displays[i]);
+                }
+            }
+        };
+        assert_cells(&w);
+        assert!(!w.compatibility_report(FileKind::Xls).has("sheet.formulas"));
+        let bytes=w.save(FileKind::Xls).unwrap();
+        let records=merged_records(&bytes);
+        let format_records:Vec<_>=records.iter().filter(|r|r.0==0x041E).collect();
+        let custom_formats=["m/d/yyyy","m/d/yy","yyyy-mm-dd"];
+        assert_eq!(format_records.len(),custom_formats.len());
+        let custom_ids:HashMap<_,_>=custom_formats.iter().map(|&format| {
+            let encoded=ustr16(format);
+            let record=records.iter().find(|r|r.0==0x041E&&r.1.get(2..)==Some(encoded.as_slice())).unwrap();
+            let id=u16::from_le_bytes(record.1[..2].try_into().unwrap());
+            assert!(id>=164);
+            (format,id)
+        }).collect();
+        let xf_formats:Vec<_>=records.iter().filter(|r|r.0==0x00E0).map(|r|u16::from_le_bytes(r.1[2..4].try_into().unwrap())).collect();
+        for (row,_,_,_) in dates {
+            for (i,format) in formats.iter().enumerate() {
+                let col=i as i32+1;
+                let cell=records.iter().find(|r|r.0==0x0006&&u16::from_le_bytes(r.1[0..2].try_into().unwrap())==row as u16-1&&u16::from_le_bytes(r.1[2..4].try_into().unwrap())==col as u16-1).unwrap();
+                let xf=u16::from_le_bytes(cell.1[4..6].try_into().unwrap()) as usize;
+                assert_eq!(xf_formats[xf],custom_ids[*format]);
+            }
+        }
+        let back=Workbook::open(&bytes,FileKind::Xls,"XLS date formats").unwrap();
+        assert_cells(&back);
+        let xlsx=back.save(FileKind::Xlsx).unwrap();
+        let saved=Workbook::open(&xlsx,FileKind::Xlsx,"XLSX date formats").unwrap();
+        assert_cells(&saved);
+    }
+
+    #[test]
+    fn weeknum_udf_tokens_records_and_formulas_survive_xls_edits_and_xlsx() {
+        let mut w=Workbook::new("WEEKNUM");
+        w.model.set_user_input(0,1,1,"60").unwrap();
+        let formulas=[
+            (1,2,"=WEEKNUM(1)","1"),
+            (2,2,"=WEEKNUM(60)","9"),
+            (3,2,"=WEEKNUM(A1)","9"),
+            (4,2,"=WEEKNUM(A1,2)","10"),
+            (5,2,"=WEEKNUM(60,14)","9"),
+            (6,2,"=WEEKNUM(44561,14)","53"),
+            (7,2,"=1+WEEKNUM(A1+1,14)","11"),
+            (8,2,"=WEEKNUM(60,21)","#NUM!"),
+        ];
+        for (row,col,formula,_) in formulas {w.model.set_user_input(0,row,col,formula).unwrap();}
+        w.model.evaluate();
+        assert!(!w.compatibility_report(FileKind::Xls).has("sheet.formulas"));
+        let bytes=export(&w).unwrap();
+        let records=merged_records(&bytes);
+        let addin=records.iter().find(|r|r.0==0x01AE&&r.1.len()>=4&&r.1[2..4]==0x3A01u16.to_le_bytes()).unwrap();
+        assert_eq!(addin.1,&[1,0,1,0x3A]);
+        let name=records.iter().find(|r|r.0==0x0023).unwrap();
+        assert_eq!(&name.1[..8],&[0,0,0,0,0,0,7,1]);
+        assert_eq!(String::from_utf16(&name.1[8..22].as_chunks::<2>().0.iter().map(|b|u16::from_le_bytes(*b)).collect::<Vec<_>>()).unwrap(),"WEEKNUM");
+        assert_eq!(&name.1[22..24],&[0,0]);
+        let extern_sheet=records.iter().find(|r|r.0==0x0017).unwrap();
+        assert_eq!(u16::from_le_bytes(extern_sheet.1[..2].try_into().unwrap()),2);
+        assert_eq!(&extern_sheet.1[8..14],&[1,0,0xFE,0xFF,0xFE,0xFF]);
+        let raw=records.iter().find(|r|r.0==0x0006&&r.1[2..4]==[1,0]).unwrap();
+        let cce=u16::from_le_bytes(raw.1[20..22].try_into().unwrap()) as usize;
+        assert_eq!(&raw.1[22..22+cce],&[0x39,1,0,1,0,0,0,0x1E,1,0,0x42,2,0xFF,0]);
+        let two=records.iter().find(|r|r.0==0x0006&&r.1[0..2]==[3,0]&&r.1[2..4]==[1,0]).unwrap();
+        let cce=u16::from_le_bytes(two.1[20..22].try_into().unwrap()) as usize;
+        assert_eq!(&two.1[22..22+cce],&[0x39,1,0,1,0,0,0,0x44,0,0,0,0xC0,0x1E,2,0,0x42,3,0xFF,0]);
+
+        let mut back=Workbook::open(&bytes,FileKind::Xls,"weeknum").unwrap();
+        for (row,col,formula,result) in formulas {
+            assert_eq!(back.model.get_cell_content(0,row,col).unwrap(),formula);
+            assert_eq!(back.model.get_formatted_cell_value(0,row,col).unwrap(),result, "{formula}");
+        }
+        back.model.set_user_input(0,1,1,"67").unwrap();
+        back.model.evaluate();
+        assert_eq!(back.model.get_cell_content(0,3,2).unwrap(),"=WEEKNUM(A1)");
+        assert_eq!(back.model.get_formatted_cell_value(0,3,2).unwrap(),"10");
+        assert_eq!(back.model.get_formatted_cell_value(0,7,2).unwrap(),"12");
+        let xlsx=back.save(FileKind::Xlsx).unwrap();
+        let saved=Workbook::open(&xlsx,FileKind::Xlsx,"weeknum xlsx").unwrap();
+        assert_eq!(saved.model.get_cell_content(0,3,2).unwrap(),"=WEEKNUM(A1)");
+        assert_eq!(saved.model.get_formatted_cell_value(0,3,2).unwrap(),"10");
+        assert_eq!(saved.model.get_cell_content(0,8,2).unwrap(),"=WEEKNUM(60,21)");
+        assert_eq!(saved.model.get_formatted_cell_value(0,8,2).unwrap(),"#NUM!");
+    }
+
+    #[test]
+    fn weeknum_addin_xti_follows_all_sheet_xtis() {
+        let mut w=Workbook::new("WEEKNUM XTI");w.model.rename_sheet(0,"Data").unwrap();w.model.new_sheet().unwrap();w.model.rename_sheet(1,"Result").unwrap();
+        w.model.set_user_input(0,1,1,"60").unwrap();w.model.set_user_input(1,1,2,"=WEEKNUM(Data!A1,2)").unwrap();w.model.evaluate();
+        assert!(!w.compatibility_report(FileKind::Xls).has("sheet.formulas"));
+        let bytes=export(&w).unwrap();let records=merged_records(&bytes);
+        let extern_sheet=records.iter().find(|r|r.0==0x0017).unwrap();
+        assert_eq!(u16::from_le_bytes([extern_sheet.1[0],extern_sheet.1[1]]),3);
+        assert_eq!(&extern_sheet.1[2..14],&[0,0,0,0,0,0,0,0,1,0,1,0]);
+        assert_eq!(&extern_sheet.1[14..20],&[1,0,0xFE,0xFF,0xFE,0xFF]);
+        let back=Workbook::open(&bytes,FileKind::Xls,"WEEKNUM XTI").unwrap();
+        assert_eq!(back.model.get_cell_content(1,1,2).unwrap(),"=WEEKNUM(Data!A1,2)");
+        assert_eq!(back.model.get_formatted_cell_value(1,1,2).unwrap(),"10");
     }
 
     #[test]

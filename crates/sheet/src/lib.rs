@@ -818,6 +818,54 @@ mod tests {
     }
 
     #[test]
+    fn excel_1900_serials_and_formula_survive_xlsx_xls_and_history_restore() {
+        fn set_date_format(workbook: &mut Workbook, row: i32, column: i32) {
+            let mut area = workbook.area();
+            area.sheet = 0;
+            area.row = row;
+            area.column = column;
+            area.width = 1;
+            area.height = 1;
+            workbook.model.update_range_style(&area, "num_fmt", "yyyy-mm-dd").unwrap();
+        }
+        fn assert_cells(workbook: &Workbook) {
+            for (row, expected, display) in [(1, 0.0, "1900-01-00"), (2, 1.0, "1900-01-01"), (3, 59.0, "1900-02-28"), (4, 60.0, "1900-02-29"), (5, 61.0, "1900-03-01"), (6, 1.0, "1900-01-01"), (7, 60.0, "1900-02-29"), (8, 60.0, "1900-02-29"), (9, 29.0, "29"), (10, 2.0, "2"), (11, 1900.0, "1900")] {
+                assert_eq!(workbook.model.get_model().get_cell_value_by_index(0, row, 1), Ok(crate::calc::cell::CellValue::Number(expected)));
+                assert_eq!(workbook.model.get_formatted_cell_value(0, row, 1).unwrap(), display);
+            }
+            assert_eq!(workbook.model.get_cell_content(0, 6, 1).unwrap(), "=DATE(1900,1,1)");
+            assert_eq!(workbook.model.get_cell_content(0, 7, 1).unwrap(), "=DATE(1900,2,29)");
+            assert_eq!(workbook.model.get_cell_content(0, 8, 1).unwrap(), "=DATE(1900,3,0)");
+            assert_eq!(workbook.model.get_cell_content(0, 9, 1).unwrap(), "=DAY(A4)");
+            assert_eq!(workbook.model.get_cell_content(0, 10, 1).unwrap(), "=MONTH(A4)");
+            assert_eq!(workbook.model.get_cell_content(0, 11, 1).unwrap(), "=YEAR(A4)");
+        }
+
+        let mut workbook = Workbook::new("excel-1900-serials");
+        workbook.model.set_user_input(0, 1, 1, "0").unwrap();
+        for (row, value) in [(1, "0"), (2, "1"), (3, "59"), (4, "60"), (5, "61"), (6, "=DATE(1900,1,1)"), (7, "=DATE(1900,2,29)"), (8, "=DATE(1900,3,0)"), (9, "=DAY(A4)"), (10, "=MONTH(A4)"), (11, "=YEAR(A4)")] { workbook.model.set_user_input(0, row, 1, value).unwrap(); }
+        for row in 1..=8 { set_date_format(&mut workbook, row, 1); }
+        workbook.model.evaluate();
+        assert_cells(&workbook);
+
+        let first_save = workbook.save(FileKind::Xlsx).unwrap();
+        let first_read = Workbook::open(&first_save, FileKind::Xlsx, "first.xlsx").unwrap();
+        let second_save = first_read.save(FileKind::Xlsx).unwrap();
+        let second_read = Workbook::open(&second_save, FileKind::Xlsx, "second.xlsx").unwrap();
+        assert_cells(&second_read);
+
+        let xls = second_read.save(FileKind::Xls).unwrap();
+        let mut imported_xls = Workbook::open(&xls, FileKind::Xls, "serials.xls").unwrap();
+        assert_cells(&imported_xls);
+        let mut history = history::WorkbookHistory::new(&imported_xls);
+        imported_xls.model.set_user_input(0, 1, 1, "99").unwrap();
+        imported_xls.model.evaluate();
+        assert!(history.record(&imported_xls));
+        history.undo(&mut imported_xls).unwrap();
+        assert_cells(&imported_xls);
+    }
+
+    #[test]
     fn conditional_format_manager_edit_delete_reorder_history_and_roundtrip() {
         let mut w=Workbook::new("cf-manager");w.model.set_user_input(0,1,1,"5").unwrap();w.model.set_user_input(0,2,1,"9").unwrap();w.select((1,1),(2,1));
         w.cf_add(calc::cf_types::CfRuleInput::CellIs {operator:calc::cf_types::ValueOperator::GreaterThan,formula:"3".into(),formula2:None,format:fill_style(Some("#FF0000"),Some("#FFFFFF")),stop_if_true:false}).unwrap();

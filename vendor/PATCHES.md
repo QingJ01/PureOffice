@@ -1,5 +1,21 @@
 # vendor 补丁
 
+## IronCalc 0.9.1 1900 日期序列
+
+来源：crates.io `ironcalc_base 0.9.1`，原始归档 SHA-256：`ecf55ea346dcda5e0f0034d8300dc2d40ffbcb64e7c4db23bfa1d8a0cf11c738`。包声明 `MIT OR Apache-2.0`，两份许可证均随源码保留；将完整源码、测试和必要资源复制到 `vendor/ironcalc_base`，仅排除 Cargo registry 缓存元文件 `.cargo-ok` 与 `.cargo-checksum.json`。根 `Cargo.toml` 的 `[patch.crates-io]` 指向该目录，包版本仍为 0.9.1。
+
+修改集中于：`src/formatter/dates.rs` 增加有界 `ExcelDate`／组件分解、Excel weekday、虚构日拒绝的 `NaiveDate` adapter、统一正向 serial 转换和有界 DATE 规范化；`src/formatter/format.rs`、`src/functions/date_and_time.rs` 迁移日期格式、DAY/MONTH/YEAR、WEEKDAY、DAYS360、DATE／DATEVALUE、EDATE/EOMONTH 与工作日序列路径；`src/functions/financial/financial_bonds.rs` 和 `src/tz/{os_tz,browser_tz}.rs` 改用统一正向转换；`src/constants.rs` 移除仅供旧 epoch 算术使用的 `EXCEL_DATE_BASE`，保留用于公历消费者的最小 serial 常量。测试覆盖序列边界、正反向转换、DATE 极值无 panic、格式与时间分数、日期字符串／DATEVALUE、基础公式；与选定 serial 语义直接冲突的上游期望逐项更新。
+
+规则证据：Microsoft 官方说明确认 Excel 为兼容性保留 1900 闰年行为及 WEEKDAY 的已知早期缺陷（[说明](https://learn.microsoft.com/en-us/troubleshoot/microsoft-365-apps/excel/wrongly-assumes-1900-is-leap-year)）；serial 0=`1900-Jan-0`、MONTH(0)=1、YEAR(0)=1900 依据查证的 Pearson 第三方兼容参考（[Excel date/time](http://www.cpearson.com/excel/datetime.htm)）。本项目未直接运行或实测 Excel。独立期望表约束 serial 0、1、31、32、59、60、61、1462、2020 闰日及最大 serial，并拒绝负数和 MAX+1。
+
+边界：`from_excel_date` 仍返回 `NaiveDate`，对 serial 0 和 60 明确报错；WEEKNUM 非 ISO 类型基于共享 serial weekday 计算，serial 0 明确拒绝；ISO WEEKNUM 类型 21 与 ISOWEEKNUM 对 serial<61 明确拒绝。DATEDIF/YEARFRAC 与金融算法不声称具备完整早期 serial 兼容，工作日只对已覆盖场景验证。bitcode 错误文本受 `cfg(debug_assertions)` 控制，测试分别精确断言 debug/release 文案，不更改 decoder 行为。引擎测试与 native 验收分别记录；当前 macOS 原生日期/WEEKNUM 主链范围见 `docs/RESTRUCTURE.md`，不代表 Office/WPS 外部互操作通过。
+
+## XLS 日期格式与 WEEKNUM 子集
+
+`crates/sheet/src/xls.rs` 不再把 `m/d/yyyy`、`m/d/yy` 折叠到 built-in 14，而以自定义 FORMAT/XF 保留原串；`yyyy-mm-dd` 同样经自定义格式写出。回归审计原始 FORMAT ID 与 XF 引用，并覆盖 XLS 重开及再存 XLSX。此处只记录这些明确格式，不外推为所有格式保真。
+
+WEEKNUM 的写出／读回仅支持一或两个参数的单元格公式，经 BIFF add-in `PtgNameX`／`PtgFuncVar` 记录表达；来源校验只接受已验证 add-in SupBook/XTI。未知函数仍提示损失，条件格式与定义名称公式不支持。正常 add-in 来源正例已在所述 macOS 原生链覆盖；伪装来源 negative 和重复 metadata 排列只经自动化测试。真实 Office/WPS、跨平台、断电／损坏，以及早期 ISO<61 或虚构日金融语义仍未验证；详细 native 场景见 `docs/RESTRUCTURE.md`。
+
 ## calamine BIFF8 定义名称
 
 NAME 读入保留局部工作表作用域及 hidden 元数据，提供 `defined_names_with_scope`；在全局链接就绪后使用现有完整公式解码器解析名称公式，跨表 PtgName 显式加作用域。Print_Titles 的整行／整列保持轴引用，而非转成 XLS 边界的有限区域。名称长度决定公式起点，避免菜单／帮助尾串误作 token；BIFF2–5 引用解释不变。Sheet crate 的原始 BIFF、作用域、公式及重算往返覆盖该补丁。IronCalc 无 hidden 名称字段，PureOffice 目前不能往返 visibility。
@@ -71,6 +87,8 @@ diff -ru $R/calamine-0.38.0/src vendor/calamine/src
 | `src/xls.rs` | 修正 BIFF8 `PtgRef`/`PtgArea` 的 `ColRelU` 绝对标志；同一工作簿、单一工作表的 BIFF8 `PtgRef3d`/`PtgArea3d` 按 `RgceLoc` 解码行列并经 XTI 的 `itab_first` 找工作表，按需引用/转义工作表名；为 BIFF8 这四种操作数增加最小长度检查。BIFF2–5 解码路径保持上游实现 | 保留 XLS 混合绝对引用、整行/整列引用、中文及含空格/撇号工作表名和单表 3D 引用；不扩展跨工作表范围或外部工作簿引用 |
 
 `src/datatype.rs` 为 `ExcelDateTime` 增加公开的 `is_1904()`：旧格式读入层需要知道序列号的纪元，才能把 1904 日期系统的日期换算到 1900 系统（时长不换算）。
+
+`src/xls.rs` 仅当 PtgNameX 的 XTI 指向 add-in SupBook 且 XTI 的两个 sheet 标记均为 -2 时，解析 AddinUdf 名称；SupBook 需为 ctab=1/cch=0x3A01。ShortXLUnicodeString 只接受合法 compressed ASCII 或 UTF-16 编码，AddinUdf 只恢复带已验证 add-in 来源的 WEEKNUM 名称；PtgName、普通外部工作簿名称和未知 UDF 不按名称文本重解释。来源标记仅保留直接的 PtgNameX operand；该 operand 参与二元或百分号等运算时会清除标记。覆盖 PtgNameX 的 ref/value/array class token，截断 token/非法长度或 flag 不解析。写出端使用 PtgNameX、PtgFuncVar 和最小 add-in SupBook／ExternName／XTI 记录；范围仅为单／双参数单元格公式，CF 与定义名称公式编译仍不支持 WEEKNUM。依据 [AddinUdf](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-xls/3adbcd79-0922-41cd-9778-ee8f8ce031a4)、[ShortXLUnicodeString](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-xls/05162858-0ca9-44cb-bb07-a720928f63f8)、[PtgNameX](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-xls/f9eba5de-1ff6-4d52-9753-f9c1e446c774) 及 SupBook、ExternSheet/XTI、PtgFuncVar、Ftab 规范。此为本仓库内部的有限 XLS 读回路径，未测 Office/WPS 外部互操作。
 
 ## 删掉的上游文件
 

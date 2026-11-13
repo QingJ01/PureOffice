@@ -161,7 +161,10 @@ struct SheetData {
 }
 
 #[derive(Debug)]
-struct FormulaContext {sheets:Vec<String>,xtis:Vec<Xti>,encoding:XlsEncoding,biff:Biff}
+struct FormulaContext {sheets:Vec<String>,xtis:Vec<Xti>,supbooks:Vec<SupBook>,encoding:XlsEncoding,biff:Biff}
+
+#[derive(Debug, Clone, Default)]
+struct SupBook {addin:bool, names:Vec<Option<String>>}
 
 /// pureoffice: a BIFF8 defined name with worksheet scope and visibility.
 #[derive(Debug, Clone)]
@@ -212,7 +215,7 @@ impl<RS: Read + Seek> Xls<RS> {
         let names=&self.sheets.get(sheet).ok_or(XlsError::StackLen)?.formula_names;
         let len=u16::try_from(tokens.len()).map_err(|_|XlsError::StackLen)?;
         let mut data=len.to_le_bytes().to_vec();data.extend_from_slice(tokens);
-        parse_formula(&data,&context.sheets,names,&context.xtis,&context.encoding,context.biff)
+        parse_formula(&data,&context.sheets,names,&context.xtis,&context.supbooks,&context.encoding,context.biff)
     }
     /// pureoffice: BIFF8 names with zero-based local worksheet scope and visibility.
     pub fn defined_names_with_scope(&self) -> &[XlsDefinedName] {
@@ -533,9 +536,34 @@ impl<RS: Read + Seek> Reader<RS> for Xls<RS> {
 
 #[derive(Debug, Clone, Copy)]
 struct Xti {
-    _isup_book: u16,
+    isup_book: u16,
     itab_first: i16,
     _itab_last: i16,
+}
+
+fn addin_udf_name(data:&[u8]) -> Option<String> {
+    if data.len()<10||read_u32(data)!=0 {return None;}
+    let cch=data[6] as usize;
+    let flags=data[7];
+    if cch==0||flags>1 {return None;}
+    let width=usize::from(flags)+1;
+    let end=8usize.checked_add(cch.checked_mul(width)?)?;
+    if data.len()<end+2 {return None;}
+    let unused=usize::from(read_u16(&data[end..]));
+    if data.len()!=end.checked_add(2)?.checked_add(unused)? {return None;}
+    let name=if flags==0 {
+        let bytes=&data[8..end];
+        if !bytes.is_ascii() {return None;}
+        String::from_utf8(bytes.to_vec()).ok()?
+    } else {
+        let units=data[8..end].chunks_exact(2).map(|b|u16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>();
+        String::from_utf16(&units).ok()?
+    };
+    Some(name)
+}
+
+fn is_addin_supbook(data:&[u8]) -> bool {
+    data.len()==4&&read_u16(data)==1&&read_u16(&data[2..])==0x3A01
 }
 
 fn require_formula_operand(rgce: &[u8], expected: usize, typ: &'static str) -> Result<(), XlsError> {
@@ -620,6 +648,8 @@ impl<RS: Read + Seek> Xls<RS> {
         let mut defined_names = Vec::new();
         let mut name_records = Vec::new();
         let mut xtis = Vec::new();
+        let mut supbooks=Vec::new();
+        let mut current_supbook=None;
         let mut formats = BTreeMap::new();
         let mut xfs = Vec::new();
         let mut biff = Biff::Biff8; // Binary Interchange File Format (BIFF) version
@@ -681,6 +711,16 @@ impl<RS: Read + Seek> Xls<RS> {
                             name_records.push((scope.checked_sub(1).map(usize::from), read_u16(r.data), lbl_rgce(r.data, biff)?.to_vec()));
                         }
                     }
+                    0x01AE => {
+                        let addin=is_addin_supbook(r.data);
+                        current_supbook=Some(supbooks.len());
+                        supbooks.push(SupBook {addin,names:Vec::new()});
+                    }
+                    0x0023 => {
+                        if let Some(i)=current_supbook.filter(|i|supbooks[*i].addin) {
+                            supbooks[i].names.push(addin_udf_name(r.data));
+                        }
+                    }
                     // ExternSheet (MS-XLS 2.4.106)
                     0x0017 => xtis.extend(parse_extern_sheet(&r, biff)),
                     // SST (MS-XLS 2.4.265)
@@ -705,7 +745,7 @@ impl<RS: Read + Seek> Xls<RS> {
         {
             xtis = (0..sheet_names.len())
                 .map(|i| Xti {
-                    _isup_book: 0,
+                    isup_book: 0,
                     itab_first: i as i16,
                     _itab_last: i as i16,
                 })
@@ -760,13 +800,13 @@ impl<RS: Read + Seek> Xls<RS> {
             let labels = &labels_by_scope[scope];
             let mut data = (rgce.len() as u16).to_le_bytes().to_vec();
             data.extend_from_slice(rgce);
-            let formula = parse_formula(&data, &fmla_sheet_names, labels, &xtis, &encoding, biff)
+            let formula = parse_formula(&data, &fmla_sheet_names, labels, &xtis, &supbooks, &encoding, biff)
                 .unwrap_or_else(|_| defined_names[i].1.clone());
             let formula = if defined_names[i].0 == "_xlnm.Print_Titles" {print_titles(rgce, &fmla_sheet_names, &xtis, *scope).unwrap_or(formula)} else {formula};
             defined_names[i].1 = formula.clone();
             self.defined_names_scoped.push(XlsDefinedName {name: defined_names[i].0.clone(), scope: *scope, formula, hidden: flags & 1 != 0});
         }
-        self.formula_context=Some(FormulaContext {sheets:fmla_sheet_names.clone(),xtis:xtis.clone(),encoding:encoding.clone(),biff});
+        self.formula_context=Some(FormulaContext {sheets:fmla_sheet_names.clone(),xtis:xtis.clone(),supbooks:supbooks.clone(),encoding:encoding.clone(),biff});
         for (sheet_index, (pos, name)) in sheet_names.into_iter().enumerate() {
             let formula_names = scoped_names(&defined_names, &name_records, &fmla_sheet_names, Some(sheet_index));
             let sh = &stream[pos..];
@@ -847,6 +887,7 @@ impl<RS: Read + Seek> Xls<RS> {
                             &fmla_sheet_names,
                             &formula_names,
                             &xtis,
+                            &supbooks,
                             &encoding,
                             biff,
                         )
@@ -1045,7 +1086,7 @@ fn parse_extern_sheet(r: &Record<'_>, biff: Biff) -> Vec<Xti> {
                 .iter()
                 .take(cxti)
                 .map(|xti| Xti {
-                    _isup_book: read_u16(&xti[..2]),
+                    isup_book: read_u16(&xti[..2]),
                     itab_first: read_i16(&xti[2..4]),
                     _itab_last: read_i16(&xti[4..]),
                 })
@@ -1703,12 +1744,14 @@ fn parse_formula(
     sheets: &[String],
     names: &[(String, String)],
     xtis: &[Xti],
+    supbooks:&[SupBook],
     encoding: &XlsEncoding,
     biff: Biff,
 ) -> Result<String, XlsError> {
     let is_pre_biff8 = matches!(biff, Biff::Biff2 | Biff::Biff3 | Biff::Biff4 | Biff::Biff5);
     let mut stack = Vec::new();
     let mut formula = String::with_capacity(rgce.len());
+    let mut addin_weeknum_names=std::collections::HashSet::new();
     let cce = read_u16(rgce) as usize;
     rgce = &rgce[2..2 + cce];
     while !rgce.is_empty() {
@@ -1821,6 +1864,7 @@ fn parse_formula(
             0x03..=0x11 => {
                 // binary operation
                 let e2 = stack.pop().ok_or(XlsError::StackLen)?;
+                let e1=*stack.last().ok_or(XlsError::StackLen)?;
                 // imaginary 'e1' will actually already be the start of the binary op
                 let op = match ptg {
                     0x03 => "+",
@@ -1840,22 +1884,27 @@ fn parse_formula(
                     0x11 => ":",
                     _ => unreachable!(),
                 };
+                addin_weeknum_names.retain(|p|*p<e1);
                 let e2 = formula.split_off(e2);
                 write!(&mut formula, "{op}{e2}").unwrap();
             }
             0x12 => {
                 let e = stack.last().ok_or(XlsError::StackLen)?;
+                addin_weeknum_names.retain(|p|*p<*e);
                 formula.insert(*e, '+');
             }
             0x13 => {
                 let e = stack.last().ok_or(XlsError::StackLen)?;
+                addin_weeknum_names.retain(|p|*p<*e);
                 formula.insert(*e, '-');
             }
             0x14 => {
+                if let Some(e)=stack.last() {addin_weeknum_names.retain(|p|*p<*e);}
                 formula.push('%');
             }
             0x15 => {
                 let e = stack.last().ok_or(XlsError::StackLen)?;
+                addin_weeknum_names.retain(|p|*p<*e);
                 formula.insert(*e, '(');
                 formula.push(')');
             }
@@ -1913,6 +1962,7 @@ fn parse_formula(
                     0x10 => {
                         rgce = &rgce[2..];
                         let e = *stack.last().ok_or(XlsError::StackLen)?;
+                        addin_weeknum_names.retain(|p|*p<e);
                         let e = formula.split_off(e);
                         write!(&mut formula, "SUM({e})").unwrap();
                     }
@@ -2004,13 +2054,21 @@ fn parse_formula(
                 if argc > 0 {
                     let args_start = stack.len() - argc;
                     let mut args = stack.split_off(args_start);
+                    let addin_weeknum=addin_weeknum_names.remove(&args[0]);
                     let start = args[0];
                     for s in &mut args {
                         *s -= start;
                     }
                     let fargs = formula.split_off(start);
+                    addin_weeknum_names.retain(|p|*p<start);
                     stack.push(formula.len());
                     args.push(fargs.len());
+                    if iftab==0x00FF&&addin_weeknum&&(3..=4).contains(&args.len())&&args.windows(2).all(|w|w[0]<=w[1]&&w[1]<=fargs.len()) {
+                        formula.push_str("WEEKNUM(");
+                        for w in args[1..].windows(2) {formula.push_str(&fargs[w[0]..w[1]]);formula.push(',');}
+                        formula.pop();formula.push(')');
+                        continue;
+                    }
                     formula.push_str(
                         crate::utils::FTAB
                             .get(iftab)
@@ -2106,10 +2164,16 @@ fn parse_formula(
                 formula.push_str("#REF!");
                 rgce = &rgce[if is_pre_biff8 { 6 } else { 8 }..];
             }
-            0x39 | 0x59 => {
+            0x39 | 0x59 | 0x79 => {
                 // PfgNameX
-                stack.push(formula.len());
-                formula.push_str("[PtgNameX]");
+                require_formula_operand(rgce,6,"PtgNameX")?;
+                let ixti=read_u16(rgce);
+                let nameindex=read_u32(&rgce[2..]);
+                let name=if nameindex>0 {xtis.get(ixti as usize).filter(|x|x.itab_first==-2&&x._itab_last==-2).and_then(|x|supbooks.get(x.isup_book as usize)).filter(|s|s.addin).and_then(|s|s.names.get(nameindex as usize-1)).and_then(Option::as_deref)} else {None};
+                let start=formula.len();
+                formula.push_str(name.unwrap_or("[PtgNameX]"));
+                stack.push(start);
+                if name.is_some_and(|n|n.eq_ignore_ascii_case("WEEKNUM")) {addin_weeknum_names.insert(start);}
                 rgce = &rgce[6..];
             }
             _ => {
@@ -2308,7 +2372,7 @@ mod tests {
         // cce = 8, then PtgStr(0x17) cch=6 "SCHUCH" - the literal ends the rgce.
         let mut rgce = vec![8u8, 0, 0x17, 6];
         rgce.extend_from_slice(b"SCHUCH");
-        let f = parse_formula(&rgce, &[], &[], &[], &enc, Biff::Biff5).unwrap();
+        let f = parse_formula(&rgce, &[], &[], &[], &[], &enc, Biff::Biff5).unwrap();
         assert_eq!(f, "\"SCHUCH\"");
     }
 
@@ -2320,7 +2384,7 @@ mod tests {
         // cce = 9, then PtgStr(0x17) cch=6, grbit=0 (compressed), "SCHUCH".
         let mut rgce = vec![9u8, 0, 0x17, 6, 0];
         rgce.extend_from_slice(b"SCHUCH");
-        let f = parse_formula(&rgce, &[], &[], &[], &enc, Biff::Biff8).unwrap();
+        let f = parse_formula(&rgce, &[], &[], &[], &[], &enc, Biff::Biff8).unwrap();
         assert_eq!(f, "\"SCHUCH\"");
     }
 
@@ -2331,7 +2395,7 @@ mod tests {
         // cce = 5 covers the whole token stream, but cch claims 6 bytes.
         let mut rgce = vec![5u8, 0, 0x17, 6];
         rgce.extend_from_slice(b"SCH");
-        parse_formula(&rgce, &[], &[], &[], &enc, Biff::Biff5).unwrap_err();
+        parse_formula(&rgce, &[], &[], &[], &[], &enc, Biff::Biff5).unwrap_err();
     }
 
     #[test]
@@ -2344,7 +2408,64 @@ mod tests {
             let enc = XlsEncoding::from_codepage(codepage).unwrap();
             let mut rgce = (tokens.len() as u16).to_le_bytes().to_vec();
             rgce.extend_from_slice(&tokens);
-            assert_eq!(parse_formula(&rgce, &[], &[], &[], &enc, biff).unwrap(), "\"a\"\"b\"");
+            assert_eq!(parse_formula(&rgce, &[], &[], &[], &[], &enc, biff).unwrap(), "\"a\"\"b\"");
         }
+    }
+
+    #[test]
+    fn test_parse_addin_weeknum_udf() {
+        let enc=XlsEncoding::from_codepage(1200).unwrap();
+        let mut tokens=vec![0x39,0,0,1,0,0,0,0x1E,1,0,0x42,2,0xFF,0];
+        let xtis=[Xti {isup_book:1,itab_first:-2,_itab_last:-2}];
+        let supbooks=[SupBook::default(),SupBook {addin:true,names:vec![Some("WEEKNUM".into())]}];
+        for class in [0x39,0x59,0x79] {
+            tokens[0]=class;
+            let mut formula=(tokens.len() as u16).to_le_bytes().to_vec();formula.extend_from_slice(&tokens);
+            assert_eq!(parse_formula(&formula,&[],&[],&xtis,&supbooks,&enc,Biff::Biff8).unwrap(),"WEEKNUM(1)");
+        }
+        let bad_xti=[Xti {isup_book:1,itab_first:0,_itab_last:-2}];
+        let mut formula=(tokens.len() as u16).to_le_bytes().to_vec();formula.extend_from_slice(&tokens);
+        assert_ne!(parse_formula(&formula,&[],&[] ,&bad_xti,&supbooks,&enc,Biff::Biff8).unwrap(),"WEEKNUM(1)");
+        let external=[SupBook::default(),SupBook {addin:false,names:vec![Some("WEEKNUM".into())]}];
+        assert_ne!(parse_formula(&formula,&[],&[] ,&xtis,&external,&enc,Biff::Biff8).unwrap(),"WEEKNUM(1)");
+        let defined=[("WEEKNUM".into(),String::new())];
+        let defined_tokens=[0x23,1,0,0,0,0x1E,1,0,0x42,2,0xFF,0];
+        let mut formula=(defined_tokens.len() as u16).to_le_bytes().to_vec();formula.extend_from_slice(&defined_tokens);
+        assert_ne!(parse_formula(&formula,&[],&defined,&xtis,&supbooks,&enc,Biff::Biff8).unwrap(),"WEEKNUM(1)");
+        let parse=|tokens:&[u8]| {
+            let mut formula=(tokens.len() as u16).to_le_bytes().to_vec();formula.extend_from_slice(tokens);
+            parse_formula(&formula,&[],&[],&xtis,&supbooks,&enc,Biff::Biff8).unwrap()
+        };
+        let nested=[0x39,0,0,1,0,0,0,0x39,0,0,1,0,0,0,0x1E,60,0,0x42,2,0xFF,0,0x42,2,0xFF,0];
+        assert_eq!(parse(&nested),"WEEKNUM(WEEKNUM(60))");
+        let sum=[0x39,0,0,1,0,0,0,0x1E,60,0,0x42,2,0xFF,0,0x39,0,0,1,0,0,0,0x1E,61,0,0x42,2,0xFF,0,0x03];
+        assert_eq!(parse(&sum),"WEEKNUM(60)+WEEKNUM(61)");
+        let added_name=[0x39,0,0,1,0,0,0,0x1E,1,0,0x03,0x1E,1,0,0x42,2,0xFF,0];
+        let parsed= parse(&added_name);assert!(!parsed.starts_with("WEEKNUM("));assert!(parsed.contains("WEEKNUM+1"));
+        let percent_name=[0x39,0,0,1,0,0,0,0x14,0x1E,1,0,0x42,2,0xFF,0];
+        let parsed=parse(&percent_name);assert!(!parsed.starts_with("WEEKNUM("));assert!(parsed.contains("WEEKNUM%"));
+    }
+
+    #[test]
+    fn test_parse_addin_udf_short_string_encodings_and_lengths() {
+        let mut compressed=vec![0,0,0,0,0,0,7,0];compressed.extend_from_slice(b"WEEKNUM");compressed.extend_from_slice(&[0,0]);
+        assert_eq!(addin_udf_name(&compressed).as_deref(),Some("WEEKNUM"));
+        let mut unicode=vec![0,0,0,0,0,0,7,1];for c in "WEEKNUM".encode_utf16() {unicode.extend_from_slice(&c.to_le_bytes());}unicode.extend_from_slice(&[0,0]);
+        assert_eq!(addin_udf_name(&unicode).as_deref(),Some("WEEKNUM"));
+        let mut bad_flag=compressed.clone();bad_flag[7]=2;assert!(addin_udf_name(&bad_flag).is_none());
+        let mut bad_len=compressed.clone();bad_len[6]=8;assert!(addin_udf_name(&bad_len).is_none());
+        let mut bad_cb=compressed.clone();bad_cb.extend_from_slice(&[0xFF]);assert!(addin_udf_name(&bad_cb).is_none());
+        let mut non_ascii=compressed.clone();non_ascii[8]=0xFF;assert!(addin_udf_name(&non_ascii).is_none());
+        let mut unused=compressed.clone();unused.truncate(unused.len()-2);unused.extend_from_slice(&[2,0,b'x',b'y']);assert_eq!(addin_udf_name(&unused).as_deref(),Some("WEEKNUM"));
+        assert!(is_addin_supbook(&[1,0,1,0x3A]));
+        assert!(!is_addin_supbook(&[2,0,1,0x3A]));
+        assert!(!is_addin_supbook(&[1,0,1,0x3A,0]));
+    }
+
+    #[test]
+    fn test_parse_addin_namex_rejects_truncated_token() {
+        let enc=XlsEncoding::from_codepage(1200).unwrap();
+        let formula=[1,0,0x39,0];
+        parse_formula(&formula,&[],&[],&[],&[],&enc,Biff::Biff8).unwrap_err();
     }
 }

@@ -262,9 +262,13 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 
 **Sheet 日期系统与时刻输入（有限支持）**：XLSX／XLSM／XLTX 对 `workbookPr/@date1904=1|true` 做 XML 验证，并在保存用包中清除标记；清除逻辑局部重写根 workbook 的直属 `workbookPr` 开始标签，支持合法元素前缀、单双引号、等号空白和 XML 字符引用，失败关闭。XLS／ET 在样式恢复后按 `fAtrNum` 与有效父 StyleXF 数字格式字段解析有效 XF 数字格式；DateMode=1 仅将识别到 `y` 或 `d` 的非公式数值常量加 1462，时钟／时长和普通数值不平移，之后重算公式并置转换标记。已有时钟格式单元格接受 24 小时 `H:M[:S]` 文本为数值；越界数字时刻（如 `6:60`）被拒绝，普通文本与 apostrophe 文本不转换。该路径不覆盖月份单独格式、其他 XF `fAtr*`、公式内字面序列号、AM/PM、General／elapsed 文本、图表／透视日期缓存或 XLSB／ODS。
 
-原生验收按场景记录而非整批宣称通过：本批 XLS／XLSX 主链及越界数字时刻／apostrophe 输入已通过；XLSX 三进程、两次保存只在前一 revision 通过，本 revision 未重跑。invalid metadata UI、当前 revision 的旧 XLSX smoke 与本批日期系统 SIGKILL 未执行。独立 1900 对照发现 serial 0 显示 `#VALUE!`，serial 1 显示 `1899-12-31`（Excel 1900 系统应为 `1900-01-01`）；IronCalc 的 `DATE`／`DAY`／`MONTH`／`YEAR` 早期日期行为也有差异，尚未修改其日期语义；serial 0 仍需核实兼容规则后统一修复。
+独立 1900 对照曾在引擎补丁前发现 serial 0 显示 `#VALUE!`、serial 1 显示 `1899-12-31`；固定版 `ironcalc_base 0.9.1` 本地补丁现使用共享序列日历处理 serial 0／虚构 serial 60，并迁移日期显示、基础公式、解析及月／工作日运算。`from_excel_date` 对 serial 0／60 明确报错；普通 WEEKNUM 基于共享 serial weekday 计算并拒绝 serial 0，ISO WEEKNUM 类型 21／ISOWEEKNUM 对 serial<61 明确返回 `#NUM!`。依赖真实公历日期的 DATEDIF／YEARFRAC 与金融算法不声明兼容虚构日；其他早期金融／ISO 周／工作日范围也未完整验证。规则依据为 Microsoft 1900 闰年说明与 Pearson 第三方兼容资料，未直接实测 Excel。月份单独格式、公式内字面序列号、图表／透视日期缓存及 XLSB／ODS 仍未完成或验收。
 
-历史 1900 原生 smoke 将 B2 从 10 改为 11，Undo 恢复 10、Redo 恢复 11，另存并新进程读回；B2=11、原始数值 serial 0／1／1462 和 workbookPr date1904=0 均保留。三个测试进程无错误并已关闭。证据位于 `/Users/devin/.devin-files/date-system-native/run primary`，录屏为 `/Users/devin/screencasts/date-system-native/date-system-native-edited.mp4`。该夹具使用 General 格式数值，不验证日历格式显示，不能覆盖新的独立 1900 对照。换算实现前的 1904 smoke 显示双语不支持状态，且无绑定表格的空白回退；Cmd-S 后 AXCancel 取消保存面板，未产生文件。保存面板被 harness 浮窗遮挡，结果由 AX 检查而非像素确认。
+历史 1900 原生 smoke（该本机检查发生于当前引擎补丁之前）将 B2 从 10 改为 11，Undo 恢复 10、Redo 恢复 11，另存并新进程读回；B2=11、原始数值 serial 0／1／1462 和 workbookPr date1904=0 均保留。三个测试进程无错误并已关闭。证据位于 `/Users/devin/.devin-files/date-system-native/run primary`，录屏为 `/Users/devin/screencasts/date-system-native/date-system-native-edited.mp4`。该夹具使用 General 格式数值，不验证日历格式显示，也不作为当前引擎补丁的 native 验收证据。换算实现前的 1904 smoke 显示双语不支持状态，且无绑定表格的空白回退；Cmd-S 后 AXCancel 取消保存面板，未产生文件。保存面板被 harness 浮窗遮挡，结果由 AX 检查而非像素确认。
+
+最新受限 macOS 原生批次使用 fresh binary SHA-256 `2e030067aaf945e0b40380201b5cc6f58e40b647e43e2928eb1c08771522e6d1`，计划主链均通过：冻结 1900 与边界/WEEKNUM、默认 DATE 格式 XLS/XLSX 新进程读回、多工作表、1904 连续两次保存与时钟输入、非法 `date1904=yes` 拒绝且取消后无产物、两类未保存工作簿实际 SIGKILL 后恢复／另存／新进程读回而无二次平移。正常 add-in 来源的 WEEKNUM 正例通过原生路径；伪装来源 negative 与重复 metadata 排列仅自动化覆盖。
+
+XLS 只保留一／二参数 WEEKNUM 单元格公式的 BIFF add-in 路径；未知函数仍报告损失，条件格式与定义名称公式不支持。`m/d/yyyy`、`m/d/yy`、`yyyy-mm-dd` 通过自定义 FORMAT/XF 保留并覆盖 XLS→重开→XLSX。上述原生批次不验证真实 Office/WPS、跨平台、断电／损坏、早期 ISO<61 的外部兼容或虚构日金融算法；这些仍是未完成边界。
 
 GFM 原生 QA 批次编号 630（非自动化测试总数）覆盖真实可编辑的对齐 escaped-pipe 表格（Count 2→3）、Before 标题、嵌套任务即时撤销／重做、惰性 raw marker 应用／撤销／重做／取消；新 .md 保存后新进程打开，script/style 除有意 marker 外精确保留，普通重启恢复通过。它不代表 HTML 视觉渲染验收。
 

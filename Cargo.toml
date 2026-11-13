@@ -20,6 +20,7 @@ devtools = []
 [workspace]
 members = ["crates/core", "crates/opc", "crates/sheet", "crates/pdf", "crates/slides"]
 default-members = [".", "crates/core", "crates/opc", "crates/sheet", "crates/pdf", "crates/slides"]
+exclude = ["vendor/ironcalc_base"]
 
 [dependencies]
 pureoffice_core = { path = "crates/core" }
@@ -71,6 +72,7 @@ gpui = { path = "vendor/gpui" }
 taffy = { path = "vendor/taffy" }
 xattr = { path = "vendor/xattr" }
 calamine = { path = "vendor/calamine" }
+ironcalc_base = { path = "vendor/ironcalc_base" }
 
 # `objc`'s msg_send! checks `feature = "cargo-clippy"`, which rustc no longer
 # knows about.

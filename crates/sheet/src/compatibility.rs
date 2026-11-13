@@ -138,6 +138,54 @@ mod tests {
             assert_eq!(w.model.get_cell_content(0,row,col).unwrap(),"keep");
         }
     }
+
+    #[test]
+    fn xls_date_formula_matrix_roundtrips_without_formula_loss_warning() {
+        let mut w=Workbook::new("date formula matrix");
+        let formulas=[
+            (1,1,"=DATE(1900,1,1)"),
+            (1,2,"=DAY(A1)"),
+            (1,3,"=MONTH(A1)"),
+            (1,4,"=YEAR(A1)"),
+            (1,5,"=TEXT(A1,\"yyyy-mm-dd\")"),
+            (1,6,"=DATEVALUE(\"1/1/1900\")"),
+            (1,7,"=WEEKNUM(1)"),
+            (1,8,"=WEEKNUM(60)"),
+        ];
+        for (row,col,formula) in formulas {w.model.set_user_input(0,row,col,formula).unwrap();}
+        w.model.evaluate();
+        let values:Vec<_>=formulas.iter().map(|&(row,col,_)| (
+            w.model.get_model().get_cell_value_by_index(0,row,col).unwrap(),
+            w.model.get_formatted_cell_value(0,row,col).unwrap(),
+        )).collect();
+        assert!(!w.compatibility_report(FileKind::Xls).has("sheet.formulas"));
+        let xls=w.save(FileKind::Xls).unwrap();
+        let back=Workbook::open(&xls,FileKind::Xls,"date formula matrix").unwrap();
+        for (i,(row,col,formula)) in formulas.iter().enumerate() {
+            assert_eq!(back.model.get_cell_content(0,*row,*col).unwrap(),*formula);
+            assert_eq!(back.model.get_model().get_cell_value_by_index(0,*row,*col).unwrap(),values[i].0);
+            assert_eq!(back.model.get_formatted_cell_value(0,*row,*col).unwrap(),values[i].1);
+        }
+    }
+
+    #[test]
+    fn unsupported_and_invalid_arity_functions_still_have_xls_formula_loss_warning() {
+        for formula in ["=IFERROR(1,0)","=WEEKNUM()"] {
+            let mut w=Workbook::new("unsupported formula");
+            w.model.set_user_input(0,1,1,formula).unwrap();
+            assert!(w.compatibility_report(FileKind::Xls).has("sheet.formulas"),"{formula}");
+        }
+    }
+
+    #[test]
+    fn weeknum_conditional_formatting_remains_unsupported() {
+        use crate::calc::cf_types::CfRuleInput;
+        let mut w=Workbook::new("weeknum conditional");
+        w.model.add_conditional_formatting(0,"A1",CfRuleInput::Formula {
+            formula:"WEEKNUM(A1)>0".into(),format:crate::fill_style(Some("#FFFF00"),None),stop_if_true:true,
+        }).unwrap();
+        assert!(w.compatibility_report(FileKind::Xls).has("sheet.conditional"));
+    }
     #[test]
     fn compatibility_macro_protection_and_safe_roundtrip() {
         let bytes=Workbook::new("macro").save(FileKind::Xlsm).unwrap();
