@@ -116,6 +116,18 @@ pub enum TrackKind {
     Del,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackSettings {
+    pub enabled: bool,
+    pub author: String,
+}
+
+impl Default for TrackSettings {
+    fn default() -> Self {
+        Self { enabled: false, author: "Local Author".into() }
+    }
+}
+
 /// An inline object. `xml` is its element exactly as read or as
 /// `docxml::to_inline` wrote it, and is what gets saved, so attributes we
 /// don't model survive; `kind` is what it means, parsed once on load.
@@ -1219,6 +1231,7 @@ pub struct Document {
     /// `Marks::comment`. Kept on the document (not Meta) so it travels with
     /// DocxXML round-trips, history snapshots and DOCX export.
     pub comments: Vec<Comment>,
+    pub tracking: TrackSettings,
 }
 
 /// 批注: one margin note anchored to a run of text.
@@ -1256,6 +1269,7 @@ impl Default for Document {
             cover: None,
             blocks: vec![Block::text("")],
             comments: vec![],
+            tracking: TrackSettings::default(),
         }
     }
 }

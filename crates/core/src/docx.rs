@@ -80,7 +80,7 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
     put(&mut z, "word/document.xml", body.as_bytes());
     put(&mut z, "word/_rels/document.xml.rels", w.document_rels().as_bytes());
     put(&mut z, "word/styles.xml", STYLES.as_bytes());
-    put(&mut z, "word/settings.xml", settings_xml(page).as_bytes());
+    put(&mut z, "word/settings.xml", settings_xml(page, &doc.tracking).as_bytes());
     put(&mut z, "word/fontTable.xml", FONT_TABLE.as_bytes());
     put(&mut z, "word/numbering.xml", numbering.as_bytes());
     put(&mut z, "word/theme/theme1.xml", THEME.as_bytes());
@@ -1335,13 +1335,24 @@ fn sect_children(page: &crate::page::PageSetup) -> String {
 }
 
 /// settings.xml; `w:evenAndOddHeaders` when the doc has odd/even headers.
-fn settings_xml(page: &crate::page::PageSetup) -> String {
-    // evenAndOddHeaders sits before compat (schema order); updateFields goes
-    // after the docGrid-era flags so Word refreshes TOC/page fields on open.
+fn settings_xml(page: &crate::page::PageSetup, tracking: &TrackSettings) -> String {
+    // CT_Settings orders trackRevisions before defaultTabStop, evenAndOddHeaders
+    // before drawing-grid settings, and docVars after compat.
     let eo = if page.even_odd { "<w:evenAndOddHeaders/>" } else { "" };
-    SETTINGS
-        .replace("<w:compat>", &format!("{eo}<w:compat>"))
-        .replace("</w:settings>", "<w:updateFields w:val=\"true\"/></w:settings>")
+    let track = if tracking.enabled { "<w:trackRevisions/>" } else { "" };
+    let default_author = TrackSettings::default().author;
+    let nondefault_tracking = tracking != &TrackSettings::default();
+    let update = "<w:updateFields w:val=\"true\"/>";
+    let update_before_compat = if nondefault_tracking { update } else { "" };
+    let author = if tracking.author != default_author {
+        format!("<w:docVars><w:docVar w:name=\"PureOffice.RevisionAuthor\" w:val=\"{}\"/></w:docVars>", xml_attr(&tracking.author))
+    } else { String::new() };
+    let settings = SETTINGS
+        .replace("<w:defaultTabStop", &format!("{track}<w:defaultTabStop"))
+        .replace("<w:drawingGridVerticalSpacing", &format!("{eo}<w:drawingGridVerticalSpacing"))
+        .replace("<w:compat>", &format!("{update_before_compat}<w:compat>"))
+        .replace("</w:compat>", &format!("</w:compat>{author}"));
+    if nondefault_tracking { settings } else { settings.replace("</w:settings>", &format!("{update}</w:settings>")) }
 }
 
 /// header1.xml / footer1.xml: a HeaderFooter as one paragraph, `{page}` /
@@ -1633,6 +1644,106 @@ mod tests {
         let rels = &parts["word/_rels/document.xml.rels"];
         assert!(rels.contains("Target=\"https://example.com\" TargetMode=\"External\""), "{rels}");
         assert!(rels.contains("header1.xml") && rels.contains("numbering.xml"));
+    }
+
+    #[test]
+    fn tracking_setting_round_trips_and_explicit_false_is_respected() {
+        let default = SETTINGS.replace("</w:settings>", "<w:updateFields w:val=\"true\"/></w:settings>");
+        assert_eq!(settings_xml(&PageSetup::default(), &TrackSettings::default()), default);
+        let mut doc = Document::default();
+        doc.tracking.enabled = true;
+        doc.tracking.author = "本地 & <评审> \"甲\"".into();
+        let out = export(&doc, &Options::default());
+        let pkg = pureoffice_opc::Package::read(&out.bytes).unwrap();
+        let settings = pkg.text("word/settings.xml").unwrap();
+        assert!(settings.contains("<w:trackRevisions/>"));
+        assert!(settings.contains("</w:compat><w:docVars><w:docVar w:name=\"PureOffice.RevisionAuthor\" w:val=\"本地 &amp; &lt;评审&gt; &quot;甲&quot;\"/></w:docVars>"));
+        assert!(settings.find("</w:compat><w:docVars>").unwrap() < settings.find("<m:mathPr>").unwrap());
+        assert!(settings.find("<w:updateFields").unwrap() < settings.find("<w:compat>").unwrap());
+        assert!(settings.find("<w:trackRevisions").unwrap() < settings.find("<w:defaultTabStop").unwrap());
+        let mut page = PageSetup::default();
+        page.even_odd = true;
+        let ordered = settings_xml(&page, &doc.tracking);
+        assert!(ordered.find("<w:defaultTabStop").unwrap() < ordered.find("<w:evenAndOddHeaders").unwrap());
+        assert!(ordered.find("<w:evenAndOddHeaders").unwrap() < ordered.find("<w:drawingGridVerticalSpacing").unwrap());
+        let default_core = pureoffice_opc::Package::read(&export(&Document::default(), &Options::default()).bytes).unwrap();
+        assert_eq!(pkg.text("docProps/core.xml"), default_core.text("docProps/core.xml"));
+        let imported = import(&out.bytes, &ImportOptions::default()).unwrap();
+        assert!(imported.doc.tracking.enabled);
+        assert_eq!(imported.doc.tracking.author, doc.tracking.author);
+
+        let mut pkg = pureoffice_opc::Package::read(&out.bytes).unwrap();
+        let settings = pkg.text("word/settings.xml").unwrap().replace("<w:trackRevisions/>", "<w:trackRevisions w:val=\"false\"/>");
+        pkg.put("word/settings.xml", settings, None);
+        let imported = import(&pkg.write(), &ImportOptions::default()).unwrap();
+        assert!(!imported.doc.tracking.enabled);
+        assert_eq!(imported.doc.tracking.author, doc.tracking.author);
+    }
+
+    #[test]
+    fn writer_revision_metadata_round_trips_through_docx() {
+        let mut doc = Document::default();
+        doc.tracking.enabled = true;
+        doc.tracking.author = "Local Author".into();
+        let mut text = RichText::default();
+        text.push("删除", Marks { bold: true, tracked: Some(Tracked { kind: TrackKind::Del, id: "73".into(), author: "Local Author".into(), date: "2026-02-03T04:05:06Z".into() }), ..Default::default() });
+        text.push("插入🙂", Marks { italic: true, tracked: Some(Tracked { kind: TrackKind::Ins, id: "74".into(), author: "Local Author".into(), date: "2026-02-03T04:05:07Z".into() }), ..Default::default() });
+        doc.blocks.push(Block::new(BlockKind::Text, text));
+        let bytes = export(&doc, &Options::default()).bytes;
+        let parts = unzip(&bytes);
+        let body = &parts["word/document.xml"];
+        assert!(body.contains("<w:del w:id=\"73\" w:author=\"Local Author\" w:date=\"2026-02-03T04:05:06Z\">"));
+        assert!(body.contains("<w:ins w:id=\"74\" w:author=\"Local Author\" w:date=\"2026-02-03T04:05:07Z\">"));
+        let imported = import(&bytes, &ImportOptions::default()).unwrap();
+        assert!(imported.doc.tracking.enabled);
+        assert_eq!(imported.doc.tracking.author, TrackSettings::default().author);
+        let paragraph = imported.doc.blocks.iter().find(|b| b.text.text == "删除插入🙂").unwrap();
+        let revisions: Vec<_> = paragraph.text.spans().filter_map(|(_, m)| m.tracked.clone()).collect();
+        assert_eq!(revisions, vec![
+            Tracked { kind: TrackKind::Del, id: "73".into(), author: "Local Author".into(), date: "2026-02-03T04:05:06Z".into() },
+            Tracked { kind: TrackKind::Ins, id: "74".into(), author: "Local Author".into(), date: "2026-02-03T04:05:07Z".into() },
+        ]);
+    }
+
+    #[test]
+    fn core_generated_revisions_and_local_author_survive_preserving_docx_saves() {
+        let source_doc = Document { blocks: vec![Block::text("前旧🙂后")], ..Default::default() };
+        let source_bytes = export(&source_doc, &Options::default()).bytes;
+        let source = pureoffice_opc::Package::read(&source_bytes).unwrap();
+        let imported = import(&source_bytes, &ImportOptions::default()).unwrap();
+        let author = "本地 & <评审> \"甲\"";
+        let mut core = crate::editor::core::Core::new(imported.doc);
+        let id = core.doc.blocks[0].id;
+        assert!(core.set_tracking(true, author));
+        core.sel = crate::editor::core::Selection { anchor: crate::editor::core::Pos::new(id, 3), head: crate::editor::core::Pos::new(id, 10) };
+        core.replace_in_block(id, 3..10, "新🙂");
+        let first: Vec<_> = core.text_of(id).unwrap().spans().filter_map(|(_, m)| m.tracked.clone()).collect();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first.iter().map(|t| t.kind).collect::<Vec<_>>(), vec![TrackKind::Del, TrackKind::Ins]);
+        assert!(first.iter().all(|t| t.author == author && t.id.parse::<u64>().is_ok() && t.date.ends_with('Z')));
+
+        let saved = export_preserving(&core.doc, &Options::default(), Some(&source), pureoffice_opc::FileKind::Docx).unwrap();
+        let saved_pkg = pureoffice_opc::Package::read(&saved.bytes).unwrap();
+        let main = saved_pkg.main_part().unwrap();
+        let settings_rel = saved_pkg.rels(&main).into_iter().find(|r| r.short_kind() == "settings").unwrap();
+        assert_ne!(settings_rel.target, "word/settings.xml");
+        let reopened = import(&saved.bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(reopened.doc.tracking.author, author);
+        let reopened_text = &reopened.doc.blocks[0].text;
+        assert_eq!(reopened_text.spans().filter_map(|(_, m)| m.tracked.clone()).collect::<Vec<_>>(), first);
+
+        let mut second = crate::editor::core::Core::new(reopened.doc);
+        let id = second.doc.blocks[0].id;
+        let end = second.text_of(id).unwrap().len();
+        second.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(id, end));
+        second.insert_text("末");
+        let expected: Vec<_> = second.text_of(id).unwrap().spans().filter_map(|(_, m)| m.tracked.clone()).collect();
+        assert_eq!(expected.len(), 3);
+        assert_ne!(expected[1].id, expected[2].id);
+        let saved_again = export_preserving(&second.doc, &Options::default(), Some(&saved_pkg), pureoffice_opc::FileKind::Docx).unwrap();
+        let reopened_again = import(&saved_again.bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(reopened_again.doc.tracking.author, author);
+        assert_eq!(reopened_again.doc.blocks[0].text.spans().filter_map(|(_, m)| m.tracked.clone()).collect::<Vec<_>>(), expected);
     }
 
     #[test]

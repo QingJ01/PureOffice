@@ -246,11 +246,11 @@ impl Focusable for Editor {
     }
 }
 
-fn to16(s: &str, o: usize) -> usize {
+pub(crate) fn to16(s: &str, o: usize) -> usize {
     s[..o.min(s.len())].encode_utf16().count()
 }
 
-fn from16(s: &str, o16: usize) -> usize {
+pub(crate) fn from16(s: &str, o16: usize) -> usize {
     let mut n = 0;
     for (i, ch) in s.char_indices() {
         if n >= o16 {

@@ -232,6 +232,10 @@ fn spans_for(rt: &RichText, spec: &TextSpec) -> Vec<Span> {
             if bg.is_some() {
                 color = rgba(theme::on_mark(Hsla::from(gpui::Rgba { r: color.r as f32 / 255., g: color.g as f32 / 255., b: color.b as f32 / 255., a: color.a })));
             }
+            let tracked_ins = m.tracked.as_ref().is_some_and(|t| t.kind == crate::model::TrackKind::Ins);
+            let tracked_del = m.tracked.as_ref().is_some_and(|t| t.kind == crate::model::TrackKind::Del);
+            if tracked_ins { color = rgba(theme::c(theme::craft::B500)); }
+            if tracked_del { color = rgba(theme::c(theme::craft::R500)); }
             // `strong`, quotes and CJK punctuation pick other faces; `code`
             // and mono styles take the mono face.
             let mut family = if spec.mono || m.code { editor_theme::mono_font().to_string() } else { m.font.clone().unwrap_or_else(||spec.font.map(str::to_string).unwrap_or_else(doc_font)) };
@@ -250,8 +254,8 @@ fn spans_for(rt: &RichText, spec: &TextSpec) -> Vec<Span> {
                 italic: m.italic || spec.italic,
                 color,
                 bg,
-                underline: link_line || m.underline,
-                strike: m.strike,
+                underline: link_line || m.underline || tracked_ins,
+                strike: m.strike || tracked_del,
             });
         }
     }
@@ -419,6 +423,9 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     fn item_spans(item:&super::Item)->Vec<&super::Span> {match item {super::Item::Text {spans,..}=>spans.iter().collect(),super::Item::TextRow {groups,..}=>groups.iter().flat_map(|(s,_)|s).collect(),_=>vec![]}}
+    fn suppress_decoration(spans:&mut [super::Span], suffix:&str, underline:bool, strike:bool) {for span in spans {if span.text.ends_with(suffix) {span.underline &= !underline;span.strike &= !strike;}}}
+    fn suppress_decoration_in(items:&mut [super::Item], suffix:&str, underline:bool, strike:bool) {for item in items {match item {super::Item::Text {spans,..}=>suppress_decoration(spans,suffix,underline,strike),super::Item::TextRow {groups,..}=>for (spans,_) in groups {suppress_decoration(spans,suffix,underline,strike)},super::Item::Clip {items,..}|super::Item::Transform {items,..}=>suppress_decoration_in(items,suffix,underline,strike),_=>{}}}}
+    fn differing_pixels(a:&[u8],b:&[u8])->usize {a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).filter(|(x,y)|x[..3]!=y[..3]).count()}
 
     #[test]
     fn times_bold_italic_highlight_superscript_advances_after_x_in_both_exporters() {
@@ -471,6 +478,75 @@ mod tests {
         let doc=Document {blocks:vec![table,textbox],..Default::default()};let setup=crate::page::PageSetup::default();let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w));let painted=build(&doc,&setup,&pages,&[]);
         for token in ["CELL","BOX"] {let s=painted.pages.iter().flat_map(|p|p.items.iter()).find_map(|i|if let Item::Text {spans,..}=i {spans.iter().find(|s|s.text==token)} else {None}).unwrap();assert_eq!(s.size,20.*crate::page::PX_PER_PT);assert_eq!(s.font,"Arial");assert_eq!(s.color,palette::hex(0xFF0000));assert!(s.bold&&s.italic&&s.underline&&s.strike);}
         for renderer in [pdf::render,pureoffice_core::pdf_portable::render] {let p=pureoffice_pdf::Pdf::open(renderer(&painted).unwrap()).unwrap();assert!(p.text(0).contains("CELL")&&p.text(0).contains("BOX"));let bm=p.render(0,1.).unwrap();assert!(bm.rgba.as_chunks::<4>().0.iter().filter(|p|p[..3]==[255,0,0]).count()>100);}
+    }
+
+    #[test]
+    fn writer_pdf_preserves_tracked_review_styles_in_body_and_cells() {
+        use super::*;
+        use crate::model::{TrackKind, TrackSettings, Tracked};
+        let ins = Tracked { kind: TrackKind::Ins, id: "1".into(), author: "Reviewer".into(), date: "2026-01-02T03:04:05Z".into() };
+        let del = Tracked { kind: TrackKind::Del, id: "2".into(), author: "Reviewer".into(), date: "2026-01-02T03:04:06Z".into() };
+        let reviewed = |prefix: &str| {
+            let mut text = RichText::default();
+            text.push(&format!("{prefix}-I1"), Marks { color_hex: Some(0xFF00FF), tracked: Some(ins.clone()), ..Default::default() });
+            text.push(&format!("{prefix}-I2"), Marks { bold: true, tracked: Some(ins.clone()), ..Default::default() });
+            text.push(&format!("{prefix}-D1"), Marks { color_hex: Some(0x00FFFF), underline: true, tracked: Some(del.clone()), ..Default::default() });
+            text.push(&format!("{prefix}-D2"), Marks { italic: true, tracked: Some(del.clone()), ..Default::default() });
+            text.push(&format!("{prefix}-N"), Marks { color_hex: Some(0x13804A), underline: true, strike: true, ..Default::default() });
+            text
+        };
+        let body = Block::new(BlockKind::Text, reviewed("BODY"));
+        let mut table = pureoffice_core::legacy::table_block(vec![vec!["CELL".into()]]);
+        if let BlockKind::Table(t) = &mut table.kind { t.rows[0][0].blocks[0].text = reviewed("CELL"); }
+        let doc = Document { blocks: vec![body, table], tracking: TrackSettings { enabled: true, author: "Reviewer".into() }, ..Default::default() };
+        let source = doc.clone();
+        let mut setup = crate::page::PageSetup::default(); setup.footer.page_number = false;
+        let pages = layout::paginate(&doc, &setup, &mut |b, s, w| layout::para_lines(&b.text.text, s, w));
+        let output = build(&doc, &setup, &pages, &[]);
+        let mut without_insert_lines = output.clone(); let mut without_delete_lines = output.clone();
+        for page in &mut without_insert_lines.pages { for suffix in ["-I1", "-I2"] { suppress_decoration_in(&mut page.items, suffix, true, false); } }
+        for page in &mut without_delete_lines.pages { for suffix in ["-D1", "-D2"] { suppress_decoration_in(&mut page.items, suffix, false, true); } }
+        assert_eq!(doc, source);
+        let spans: Vec<_> = output.pages.iter().flat_map(|p| &p.items).flat_map(item_spans).collect();
+        let blue = rgba(theme::c(theme::craft::B500));
+        let red = rgba(theme::c(theme::craft::R500));
+        for label in ["BODY-I1", "BODY-I2", "CELL-I1", "CELL-I2"] {
+            let s = spans.iter().find(|s| s.text == label).unwrap();
+            assert_eq!(s.color, blue, "{label}"); assert!(s.underline, "{label}"); assert!(!s.strike, "{label}");
+        }
+        for label in ["BODY-D1", "BODY-D2", "CELL-D1", "CELL-D2"] {
+            let s = spans.iter().find(|s| s.text == label).unwrap();
+            assert_eq!(s.color, red, "{label}"); assert!(s.strike, "{label}");
+        }
+        for label in ["BODY-N", "CELL-N"] {
+            let s = spans.iter().find(|s| s.text == label).unwrap();
+            assert_eq!(s.color, palette::hex(0x13804A), "{label}"); assert!(s.underline && s.strike, "{label}");
+        }
+        assert!(spans.iter().find(|s| s.text == "BODY-I2").unwrap().bold);
+        assert!(spans.iter().find(|s| s.text == "BODY-D2").unwrap().italic);
+        for (backend, renderer) in [pdf::render, pureoffice_core::pdf_portable::render].into_iter().enumerate() {
+            let rendered = pureoffice_pdf::Pdf::open(renderer(&output).unwrap()).unwrap();
+            let no_insert_lines = pureoffice_pdf::Pdf::open(renderer(&without_insert_lines).unwrap()).unwrap();
+            let no_delete_lines = pureoffice_pdf::Pdf::open(renderer(&without_delete_lines).unwrap()).unwrap();
+            let content = (0..rendered.len()).map(|i| rendered.text(i)).collect::<Vec<_>>().join("\n");
+            for label in ["BODY-I1", "BODY-I2", "BODY-D1", "BODY-D2", "BODY-N", "CELL-I1", "CELL-I2", "CELL-D1", "CELL-D2", "CELL-N"] {
+                assert!(content.contains(label), "backend {backend} dropped {label}: {content}");
+            }
+            let mut blue_pixels = 0; let mut red_pixels = 0; let mut underline_diff = 0; let mut strike_diff = 0;
+            for i in 0..rendered.len() {
+                let bitmap = rendered.render(i, 2.).unwrap();
+                underline_diff += differing_pixels(&bitmap.rgba, &no_insert_lines.render(i, 2.).unwrap().rgba);
+                strike_diff += differing_pixels(&bitmap.rgba, &no_delete_lines.render(i, 2.).unwrap().rgba);
+                for p in bitmap.rgba.as_chunks::<4>().0 {
+                    blue_pixels += (p[0].abs_diff(blue.r) < 12 && p[1].abs_diff(blue.g) < 12 && p[2].abs_diff(blue.b) < 12) as usize;
+                    red_pixels += (p[0].abs_diff(red.r) < 12 && p[1].abs_diff(red.g) < 12 && p[2].abs_diff(red.b) < 12) as usize;
+                }
+            }
+            assert!(blue_pixels > 4, "backend {backend} has no insertion review ink");
+            assert!(red_pixels > 4, "backend {backend} has no deletion review ink");
+            assert!(underline_diff > 0, "backend {backend} draws no insertion underline");
+            assert!(strike_diff > 0, "backend {backend} draws no deletion strike");
+        }
     }
 
     #[test]

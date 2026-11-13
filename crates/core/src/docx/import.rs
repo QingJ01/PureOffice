@@ -142,6 +142,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     // Second pass: assemble items into blocks (quote/code runs, captions,
     // todo markers, heading numbers, list nesting).
     let mut doc = assemble(&mut imp, items);
+    doc.tracking.enabled = track_revisions(&settings_xml);
+    doc.tracking.author = revision_author(&settings_xml).unwrap_or_else(|| TrackSettings::default().author);
     page.even_odd = imp.even_odd;
     let extra_sections = std::mem::take(&mut imp.extra_sections);
     doc.comments = std::mem::take(&mut imp.comments).into_values().collect();
@@ -444,6 +446,22 @@ fn even_odd(xml: &str) -> bool {
     let Ok(dom) = parse_dom(xml) else { return false };
     let Some(root) = dom.iter().find_map(Node::el) else { return false };
     root.els("w:evenAndOddHeaders").any(|e| e.on())
+}
+
+fn track_revisions(xml: &str) -> bool {
+    let Ok(dom) = parse_dom(xml) else { return false };
+    let Some(root) = dom.iter().find_map(Node::el) else { return false };
+    root.els("w:trackRevisions").any(El::on)
+}
+
+fn revision_author(xml: &str) -> Option<String> {
+    let dom = parse_dom(xml).ok()?;
+    let root = dom.iter().find_map(Node::el)?;
+    root.els("w:docVars")
+        .flat_map(|vars| vars.els("w:docVar"))
+        .find(|var| var.attr("w:name") == Some("PureOffice.RevisionAuthor"))
+        .and_then(|var| var.attr("w:val"))
+        .map(str::to_owned)
 }
 
 /// An `El` back to XML — same escape rules the parser accepts.

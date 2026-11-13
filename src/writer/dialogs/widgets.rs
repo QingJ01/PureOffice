@@ -42,6 +42,7 @@ pub(super) fn render_host(d: &mut Dialogs, window: &mut Window, cx: &mut Context
         Dialog::Comment(c) => forms::render_comment(d, c, false, cx),
         Dialog::EditComment(c) => forms::render_comment(d, c, true, cx),
         Dialog::Caption(_) => forms::render_caption(d, cx),
+        Dialog::TrackingAuthor => forms::render_tracking_author(d, cx),
         Dialog::HeaderFooter(h) => forms::render_header_footer(d, h, cx),
         Dialog::TocLevel(t) => panels::render_toc_level(d, t, cx),
         Dialog::About(a) => panels::render_about(d, a, cx),

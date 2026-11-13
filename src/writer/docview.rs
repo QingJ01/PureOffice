@@ -138,6 +138,7 @@ impl WriterView {
             find_sub: None,
             find_matches: vec![],
             find_ix: 0,
+            ime: None,
             goal_x: None,
             autoscroll_pending: false,
             dialogs,
@@ -255,6 +256,7 @@ impl WriterView {
     /// first), then `insert_image_path` copies the file into the library's
     /// `assets/` and inserts the block.
     pub fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         if let Some(p) = crate::devtools::take_pick().and_then(|paths| paths.into_iter().next()) {
             self.insert_image_path(&p, cx);
             return;
@@ -289,6 +291,7 @@ impl WriterView {
     /// An image block goes after the caret (or over an empty paragraph);
     /// typing continues on a fresh paragraph under it.
     fn insert_image_block(&mut self, b: Block, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         self.core.checkpoint(EditKind::Other);
         let nid = self.core.insert_block(b);
         let p = self.core.ensure_paragraph_after(nid);
@@ -300,6 +303,7 @@ impl WriterView {
     /// 图片 menu/bar op (task-23, 7.12) on the block-selected image; the
     /// non-window variant used by the context menu.
     pub fn image_op(&mut self, op: ImageOp, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         self.img_menu = None;
         let Some(id) = self.selected_image() else { return };
         self.core.checkpoint(EditKind::Other);
@@ -345,6 +349,7 @@ impl WriterView {
 
     /// Menu/bar op variant that needs the window (描述 → 题注对话框, 对齐).
     pub fn image_op_win(&mut self, op: ImageOp, window: &mut Window, cx: &mut Context<Self>) {
+        if op != ImageOp::Caption && self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         match op {
             ImageOp::Caption => self.dialogs.update(cx, |d, cx| d.open_caption_dialog(window, cx)),
             ImageOp::Center | ImageOp::Right | ImageOp::Left => {
@@ -364,6 +369,15 @@ impl WriterView {
     }
 
     pub fn apply_dialog_result(&mut self, result: &DialogResult, window: &mut Window, cx: &mut Context<Self>) {
+        let boundary = match result {
+            DialogResult::TrackingAuthor(_) | DialogResult::FromTemplate { .. } => None,
+            DialogResult::PageSetup { .. } | DialogResult::HeaderFooter(_) | DialogResult::InsertTable { .. } | DialogResult::InsertToc { .. } => Some(crate::editor::core::TrackEditError::Structure),
+            DialogResult::FontStyle(_) | DialogResult::Paragraph(_) | DialogResult::InsertLink { .. } => Some(crate::editor::core::TrackEditError::Formatting),
+            _ => Some(crate::editor::core::TrackEditError::Object),
+        };
+        if let Some(error) = boundary && self.reject_tracked_operation(error, cx) {
+            return;
+        }
         match result {
             DialogResult::PageSetup { setup, custom_paper_mm } => {
                 if let Some(id) = self.sect_edit.take() {
@@ -418,7 +432,7 @@ impl WriterView {
                 self.changed(cx);
             }
             DialogResult::Paragraph(para) => {
-                self.apply_paragraph(para);
+                self.apply_paragraph(para, cx);
                 self.changed(cx);
             }
             // task-12 (writer-dialogs): 批注 note → 批注 list + anchor mark +
@@ -439,6 +453,13 @@ impl WriterView {
                 }
             }
             DialogResult::InsertCaption { text } => self.insert_caption(text, cx),
+            DialogResult::TrackingAuthor(author) => {
+                let enabled = self.core.doc.tracking.enabled;
+                if self.core.set_tracking(enabled, author) {
+                    self.core.dirty = false;
+                    self.changed(cx);
+                }
+            }
             DialogResult::FromTemplate { .. } => {
                 self.toast("从模板新建由首页处理");
             }
@@ -514,6 +535,10 @@ impl WriterView {
 }
 
 pub(super) fn apply_font_style_to_core(core:&mut Core,fs:&crate::writer::dialogs::FontStyleResult) {
+        if core.doc.tracking.enabled {
+            core.reject_track_edit(crate::editor::core::TrackEditError::Formatting);
+            return;
+        }
         core.checkpoint(EditKind::Typing);
         for (on, set) in [(fs.bold, 0usize), (fs.italic, 1), (fs.underline, 2), (fs.strike, 3)] {
             if let Some(on) = on {
@@ -547,7 +572,8 @@ pub(super) fn apply_font_style_to_core(core:&mut Core,fs:&crate::writer::dialogs
 impl WriterView {
 
     /// 段落 → alignment + 段落属性 (M3).
-    fn apply_paragraph(&mut self, para: &crate::writer::dialogs::ParaResult) {
+    fn apply_paragraph(&mut self, para: &crate::writer::dialogs::ParaResult, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         if self.core.sel.is_collapsed() {
             return;
         }
@@ -737,6 +763,7 @@ impl DocView for WriterView {
             DocCommand::ZoomReset => self.set_zoom(1.0, cx),
             DocCommand::ZoomPageWidth => self.set_zoom(0., cx),
             DocCommand::InsertPageBreak => {
+                if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
                 self.core.checkpoint(EditKind::Other);
                 self.core.insert_blocks(vec![Block::new(BlockKind::PageBreak, RichText::default())]);
                 self.core.dirty = false;

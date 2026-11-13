@@ -591,6 +591,14 @@ pub(super) fn render_caption(d: &Dialogs, cx: &mut Context<Dialogs>) -> AnyEleme
         .into_any_element()
 }
 
+pub(super) fn render_tracking_author(d: &Dialogs, cx: &mut Context<Dialogs>) -> AnyElement {
+    modal(tr("修订作者", "Review author"), px(480.), cx)
+        .child(dlg_field(d, tr("本地作者", "Local author"), FieldSlot::TrackAuthor))
+        .child(error_line(d))
+        .child(ok_cancel(cx))
+        .into_any_element()
+}
+
 // ------------------------------------------------------------------ 页眉页脚
 
 /// 页眉和页脚 (7.10): 文字 + 位置 + 页码 + 首页不同.

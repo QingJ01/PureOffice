@@ -89,6 +89,10 @@ impl FindBar {
         self.find.read(cx).text.clone()
     }
 
+    pub fn search(&self, cx: &App) -> (String, bool) {
+        (self.query(cx), self.case_sensitive)
+    }
+
     fn with_text(&self, cx: &App) -> String {
         self.replace.read(cx).text.clone()
     }
@@ -145,6 +149,7 @@ impl FindBar {
         let btn = |id: &'static str, lbl: &'static str| {
             div()
                 .id(id)
+                .debug_selector(|| id.to_string())
                 .h(px(26.))
                 .px(px(10.))
                 .flex()
@@ -158,8 +163,10 @@ impl FindBar {
                 .hover(|s| s.bg(crate::fluent::hover()))
                 .child(lbl)
         };
-        let field = |e: &Entity<TextField>, w: f32| {
+        let field = |id: &'static str, e: &Entity<TextField>, w: f32| {
             div()
+                .debug_selector(|| id.to_string())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .h(px(26.))
                 .w(px(w))
                 .px(px(6.))
@@ -192,7 +199,7 @@ impl FindBar {
                     .items_center()
                     .gap(px(6.))
                     .child(div().w(px(56.)).flex_none().text_size(px(12.)).text_color(crate::fluent::text_secondary()).child(tr("查找内容", "Find")))
-                    .child(field(&self.find, 200.))
+                    .child(field("find-query-field", &self.find, 200.))
                     .child(
                         // 上一处 / 下一处
                         btn("find-prev", tr("上一处", "Previous")).on_click(cx.listener(|_, _, _, cx| cx.emit(FindEvent::Step { forward: false }))),
@@ -261,7 +268,7 @@ impl FindBar {
                     .items_center()
                     .gap(px(6.))
                     .child(div().w(px(56.)).flex_none().text_size(px(12.)).text_color(crate::fluent::text_secondary()).child(tr("替换为", "Replace")))
-                    .child(field(&self.replace, 200.))
+                    .child(field("find-replace-field", &self.replace, 200.))
                     .child(btn("find-replace", tr("替换", "Replace")).on_click(cx.listener(|this, _, _, cx| {
                         let (q, w, c) = (this.query(cx), this.with_text(cx), this.case_sensitive);
                         cx.emit(FindEvent::ReplaceCurrent { query: q, with: w, case_sensitive: c });

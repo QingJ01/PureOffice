@@ -77,6 +77,7 @@ impl WriterView {
     /// and append the note. `apply_marks` covers a multi-block selection;
     /// `target` already filtered out code blocks.
     pub fn add_comment(&mut self, text: &str, date: &str, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         let id = self.next_comment_id();
         let note = Comment::new(id.clone(), crate::settings::text("我"), date, text);
         // `apply_marks` takes a Copy closure; capture a &str.
@@ -90,6 +91,7 @@ impl WriterView {
 
     /// 编辑 (rail ✎): update the note, keep its anchor.
     pub fn edit_comment(&mut self, id: &str, text: &str, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         if self.core.doc.comments.iter().any(|c| c.id == id) {
             self.core.checkpoint(EditKind::Other);
             let c = self.core.doc.comments.iter_mut().find(|c| c.id == id).unwrap();
@@ -100,6 +102,7 @@ impl WriterView {
 
     /// 删除: drop the note and unwrap its anchor (text keeps its other marks).
     pub fn delete_comment(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         let id = id.to_string();
         self.core.checkpoint(EditKind::Other);
         self.core.doc.comments.retain(|c| c.id != id);
@@ -115,6 +118,7 @@ impl WriterView {
 
     /// 解决/重新打开: resolved chips dim and stay listed until 删除.
     pub fn toggle_resolve_comment(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         if self.core.doc.comments.iter().any(|c| c.id == id) {
             self.core.checkpoint(EditKind::Other);
             let c = self.core.doc.comments.iter_mut().find(|c| c.id == id).unwrap();
@@ -171,6 +175,7 @@ impl WriterView {
     /// 题注 result: `图 {n} {text}` on the selected image, n counting images
     /// with a non-empty caption before it (Word's auto-numbered caption).
     pub fn insert_caption(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         let Some(id) = self.selected_image() else { return };
         let mut n = 0usize;
         count_numbered(&self.core.doc.blocks, &mut n, Some(id));

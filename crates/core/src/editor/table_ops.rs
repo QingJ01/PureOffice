@@ -161,6 +161,7 @@ impl Core {
 
     /// One undo step changing table `id`; false when it isn't a table.
     fn edit_table(&mut self, id: BlockId, f: impl FnOnce(&mut Table)) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return false; }
         if self.table(id).is_none() {
             return false;
         }
@@ -225,6 +226,7 @@ impl Core {
 
     /// Deletes the selected rows / columns; all of them delete the table.
     pub fn table_delete_selected(&mut self) {
+        if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let Some(s) = self.cell_sel else { return };
         let Some(t) = self.table(s.table) else { return };
         let r = s.raw(t);
@@ -256,6 +258,7 @@ impl Core {
     }
 
     pub fn table_merge(&mut self) {
+        if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let Some((id, r)) = self.cell_range() else { return };
         if self.selected_cells().len() < 2 {
             return;
@@ -266,6 +269,7 @@ impl Core {
 
     /// Splits the selected merged cell; the former span stays selected.
     pub fn table_unmerge(&mut self) {
+        if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let Some((id, r, c)) = self.merged_selected() else { return };
         let cell = &self.table(id).unwrap().rows[r][c];
         let head = (r + cell.rowspan as usize - 1, c + cell.colspan as usize - 1);
@@ -296,6 +300,7 @@ impl Core {
 
     /// Empties the selected cells (Backspace, ⌘X); the selection stays.
     pub fn table_clear_cells(&mut self) {
+        if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let Some(s) = self.cell_sel else { return };
         self.edit_cells(|c| c.blocks = vec![Block::text("")]);
         self.caret_in_cell(s.table, s.anchor.0, s.anchor.1);
@@ -329,6 +334,7 @@ impl Core {
     /// Moves the selected rows / columns before boundary `to`; they stay
     /// selected. False when that leaves them where they are.
     pub fn table_move_selected(&mut self, to: usize) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return false; }
         let Some(s) = self.cell_sel else { return false };
         let Some((id, r)) = self.cell_range() else { return false };
         let cols = match s.kind {

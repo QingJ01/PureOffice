@@ -172,21 +172,25 @@ pub fn ribbon() -> Ribbon<WriterView> {
         group("修订", "Changes", "document_edit", vec![
             Ctl::Big(C::new("rb-rv-pane", "修订窗格", "Review pane", "panel_left", |v, _, cx| { v.review_visible = !v.review_visible; cx.notify(); }).on(|v| v.review_visible)),
             Ctl::Col(vec![
-                Ctl::Small(C::new("rb-rv-acc", "接受修订", "Accept change", "checkmark", |v, _, cx| v.review_at_caret(true, cx))),
-                Ctl::Small(C::new("rb-rv-rej", "拒绝修订", "Reject change", "dismiss", |v, _, cx| v.review_at_caret(false, cx))),
+                Ctl::Small(C::new("rb-rv-acc", "接受修订", "Accept change", "checkmark", |v, window, cx| { v.review_at_caret(true, cx); window.focus(&v.focus); })),
+                Ctl::Small(C::new("rb-rv-rej", "拒绝修订", "Reject change", "dismiss", |v, window, cx| { v.review_at_caret(false, cx); window.focus(&v.focus); })),
             ]),
             Ctl::Col(vec![
-                Ctl::Small(C::new("rb-rv-accall", "全部接受", "Accept all", "checkmark_all", |v, _, cx| v.review_all(true, cx))),
-                Ctl::Small(C::new("rb-rv-rejall", "全部拒绝", "Reject all", "dismiss_all", |v, _, cx| v.review_all(false, cx))),
+                Ctl::Small(C::new("rb-rv-accall", "全部接受", "Accept all", "checkmark_all", |v, window, cx| { v.review_all(true, cx); window.focus(&v.focus); })),
+                Ctl::Small(C::new("rb-rv-rejall", "全部拒绝", "Reject all", "dismiss_all", |v, window, cx| { v.review_all(false, cx); window.focus(&v.focus); })),
             ]),
             Ctl::Col(vec![
-                Ctl::Small(C::new("rb-rv-accsel", "接受所选", "Accept selection", "checkmark", |v, _, cx| v.review_selection(true, cx))),
-                Ctl::Small(C::new("rb-rv-rejsel", "拒绝所选", "Reject selection", "dismiss", |v, _, cx| v.review_selection(false, cx))),
+                Ctl::Small(C::new("rb-rv-accsel", "接受所选", "Accept selection", "checkmark", |v, window, cx| { v.review_selection(true, cx); window.focus(&v.focus); })),
+                Ctl::Small(C::new("rb-rv-rejsel", "拒绝所选", "Reject selection", "dismiss", |v, window, cx| { v.review_selection(false, cx); window.focus(&v.focus); })),
             ]),
             Ctl::Col(vec![
-                Ctl::Small(C::new("rb-rv-tprev", "上一条修订", "Previous change", "chevron_up", |v, _, cx| v.step_tracked(false, cx))),
-                Ctl::Small(C::new("rb-rv-tnext", "下一条修订", "Next change", "chevron_down", |v, _, cx| v.step_tracked(true, cx))),
+                Ctl::Small(C::new("rb-rv-tprev", "上一条修订", "Previous change", "chevron_up", |v, window, cx| { v.step_tracked(false, cx); window.focus(&v.focus); })),
+                Ctl::Small(C::new("rb-rv-tnext", "下一条修订", "Next change", "chevron_down", |v, window, cx| { v.step_tracked(true, cx); window.focus(&v.focus); })),
             ]),
+        ]),
+        group("修订设置", "Tracking", "document_edit", vec![
+            Ctl::Big(C::new("rb-rv-track", "跟踪修订", "Track changes", "document_edit", |v, w, cx| v.toggle_tracking(w, cx)).on(|v| v.core.doc.tracking.enabled)),
+            Ctl::Small(C::new("rb-rv-author", "修订作者…", "Review author…", "text_font", |v, w, cx| v.open_tracking_author(w, cx))),
         ]),
         group("校对", "Proofing", "text_t", vec![Ctl::Big(C::new("rb-word-count", "字数统计", "Word count", "text_t", |v, w, cx| v.open_word_count(w, cx)))]),
     ]);

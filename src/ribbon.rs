@@ -480,6 +480,7 @@ fn cmd_el<V: Render + 'static>(x: &Cmd<V>, kind: Kind, view: &V, cx: &mut Contex
             .child(fluent::icon(x.icon, 18., if enabled { fluent::text() } else { fluent::text_disabled() }))
             .when(kind == Kind::Small, |d| d.child(div().text_size(px(12.)).whitespace_nowrap().text_color(if enabled { fluent::text() } else { fluent::text_disabled() }).child(crate::ui::ui_text(label)))),
     };
+    let el = el.debug_selector(|| x.id.to_string());
     let tip = match kind {
         Kind::Icon => label,
         _ => "",

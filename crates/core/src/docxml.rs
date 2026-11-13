@@ -104,6 +104,15 @@ pub fn parse(xml: &str) -> Result<Document> {
             });
             continue;
         }
+        if let Node::El(e) = n
+            && e.name == "tracking"
+        {
+            doc.tracking.enabled = e.attr("enabled") == Some("true");
+            if let Some(author) = e.attr("author") {
+                doc.tracking.author = author.to_string();
+            }
+            continue;
+        }
         // <comments><comment id="…" author="…" date="…" resolved="true">…</comment></comments>
         if let Node::El(e) = n
             && e.name == "comments"
@@ -842,6 +851,9 @@ pub fn serialize(doc: &Document) -> String {
     s.push('>');
     write_inline(&doc.title, &mut s);
     s.push_str("</title>\n");
+    if doc.tracking != crate::model::TrackSettings::default() {
+        s.push_str(&format!("<tracking enabled=\"{}\" author=\"{}\"/>\n", doc.tracking.enabled, esc_attr(&doc.tracking.author)));
+    }
     // 批注 list right after the title; absent entirely when empty so files
     // without comments keep their byte layout.
     if !doc.comments.is_empty() {
@@ -1508,6 +1520,56 @@ mod tests {
             }
         }));
         assert_eq!(serialize(&gone), "<title>T</title>\n<comments>\n<comment id=\"c2\" resolved=\"true\">已解决的</comment>\n</comments>\n<p>普通 <b>重点</b>字 段落</p>\n");
+    }
+
+    #[test]
+    fn tracking_settings_round_trip_only_when_non_default() {
+        let mut doc = Document::default();
+        assert!(!serialize(&doc).contains("<tracking"));
+        doc.tracking.enabled = true;
+        doc.tracking.author = "Local <Writer> & 编辑者".into();
+        let xml = serialize(&doc);
+        let reopened = parse(&xml).unwrap();
+        assert_eq!(reopened.tracking, doc.tracking);
+        assert_eq!(serialize(&reopened), xml);
+    }
+
+    #[test]
+    fn tracked_revision_metadata_round_trips_without_changing_default_xml() {
+        let mut doc = Document::default();
+        assert!(!serialize(&doc).contains("<tracking"));
+        let mut text = RichText::default();
+        text.push("删除", Marks { tracked: Some(Tracked { kind: TrackKind::Del, id: "91".into(), author: "Editor A".into(), date: "2026-01-02T03:04:05Z".into() }), ..Default::default() });
+        text.push("插入", Marks { tracked: Some(Tracked { kind: TrackKind::Ins, id: "92".into(), author: "Editor B".into(), date: "2026-01-02T03:04:06Z".into() }), ..Default::default() });
+        doc.blocks.push(Block::new(BlockKind::Text, text));
+        let xml = serialize(&doc);
+        let reopened = parse(&xml).unwrap();
+        assert_eq!(serialize(&reopened), xml);
+        let paragraph = reopened.blocks.iter().find(|b| b.text.text == "删除插入").unwrap();
+        let metadata: Vec<_> = paragraph.text.spans().filter_map(|(_, m)| m.tracked.clone()).collect();
+        assert_eq!(metadata, vec![
+            Tracked { kind: TrackKind::Del, id: "91".into(), author: "Editor A".into(), date: "2026-01-02T03:04:05Z".into() },
+            Tracked { kind: TrackKind::Ins, id: "92".into(), author: "Editor B".into(), date: "2026-01-02T03:04:06Z".into() },
+        ]);
+    }
+
+    #[test]
+    fn core_generated_revision_metadata_round_trips_through_docxml() {
+        let doc = Document { blocks: vec![Block::text("前旧🙂后")], ..Default::default() };
+        let mut core = crate::editor::core::Core::new(doc);
+        let id = core.doc.blocks[0].id;
+        let author = "本地 <评审> & \"甲\"";
+        assert!(core.set_tracking(true, author));
+        core.sel = crate::editor::core::Selection { anchor: crate::editor::core::Pos::new(id, 3), head: crate::editor::core::Pos::new(id, 10) };
+        core.replace_in_block(id, 3..10, "新🙂");
+        let expected: Vec<_> = core.text_of(id).unwrap().spans().filter_map(|(_, m)| m.tracked.clone()).collect();
+        let xml = serialize(&core.doc);
+        assert!(xml.contains("本地 &lt;评审&gt; &amp; &quot;甲&quot;"));
+        let reopened = parse(&xml).unwrap();
+        assert_eq!(reopened.tracking, core.doc.tracking);
+        let metadata: Vec<_> = reopened.blocks[0].text.spans().filter_map(|(_, m)| m.tracked.clone()).collect();
+        assert_eq!(metadata, expected);
+        assert_eq!(serialize(&reopened), xml);
     }
 
     #[test]

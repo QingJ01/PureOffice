@@ -25,6 +25,8 @@ src/export_pdf.rs  表格、演示 → core::pdf 绘制指令 → Quartz（macOS
 crates/opc/   OPC 包、sniff 格式识别、cfb_read 容错复合文档读取（所有引擎共用）
 ```
 
+Writer 自身的修订跟踪在无 GPUI 的 `crates/core` 编辑内核中实现；目前只为正文段落和单个表格单元格的文字插入／删除建模，并保留插入／删除标记供审阅、撤销和重做。段落／跨段结构、多行结构粘贴、对象、格式及页眉页脚修改不建模，跟踪开启时由编辑入口拒绝并提示；这不是对所有外来修订类型的完整支持。DOCX 用 `w:trackRevisions` 和 `w:docVars` 中的 `PureOffice.RevisionAuthor` 保存本地设置，缺少该变量时使用本地默认作者；外来修订的作者不会覆盖本地设置。核心和格式往返有自动化覆盖；本批 macOS 原生主流程已验收，真实 IME composition、单行粘贴和外部办公软件互操作未测。
+
 打开文件：`DocOpen::family()` 用 `sniff` 判断组件 → `open_doc` → 视图自己的 `DocView::open` 按 `FileKind` 选读取器。保存：视图按目标扩展名选写出器；兼容模式（只能读入的格式）不绑定路径，保存时另存为新格式。
 
 文字／表格／演示的文件保存先经过 `src/compatibility.rs`：各引擎生成 GPUI-free 的 `opc::compatibility::Report`，已知损失须显式确认，阻止项不可绕过；取消不修改文件、路径或 dirty。等待期间拒绝重复保存，确认前重算报告，变化则重新询问，最后原子写入。报告只覆盖已识别的损失，不是完整保真保证。XLSM／PPTM 恢复包使用对应宏类型，恢复校验与表格读回按内容识别；成功恢复不绑定原路径，成功保存后才清理恢复记录。

@@ -118,7 +118,22 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(25) {
+    match rng.below(30) {
+        29 => { c.review_all(rng.chance(50)); "review_all".into() }
+        28 => { c.review_at(c.sel.head, rng.chance(50)); "review_at".into() }
+        27 => { if rng.chance(50) { c.undo(); "undo".into() } else { c.redo(); "redo".into() } }
+        26 => {
+            c.set_tracking(!c.doc.tracking.enabled, "Fuzz Author");
+            "tracking_toggle".into()
+        }
+        25 => {
+            let p = c.sel.head;
+            if p.block != TITLE && c.kind_of(p.block).is_some_and(|k| k.has_text()) {
+                let at = p.offset.min(c.len_of(p.block));
+                c.replace_in_block(p.block, at..at, rng.pick(TEXTS));
+            }
+            "tracked_replace_in_block".into()
+        }
         24=>{if let Some(u)=us.iter().find(|u|u.text&&u.id!=TITLE) {let id=u.id;let end=c.len_of(id);c.sel=Selection {anchor:Pos::new(id,0),head:Pos::new(id,end)};c.apply_marks(|m| {m.size=Some(40.);m.color_hex=Some(0xFF0000);});c.sel=Selection::caret(Pos::new(id,end));c.enter();c.insert_text("Serif Style X2");}"styled_enter".into()},
         23=>{
             let raw=us.iter().find_map(|u|c.block(u.id).filter(|b|crate::markdown::raw_source(b).is_some()).map(|b|b.id));
@@ -317,7 +332,9 @@ fn block_mode_step(c: &mut Core, rng: &mut Rng) -> String {
         }
         _ => {
             // Paste and Enter leave block mode at the end of the selection.
-            if let Some(&last) = ids.last() {
+            if !c.doc.tracking.enabled
+                && let Some(&last) = ids.last()
+            {
                 c.clear_block_sel();
                 c.caret_to_end_of(last);
             }

@@ -87,6 +87,7 @@ pub enum DialogResult {
     /// 从模板新建: the chosen template id (`builtin_templates` or the
     /// caller-supplied list).
     FromTemplate { id: SharedString },
+    TrackingAuthor(String),
 }
 
 /// Event the [`Dialogs`] host emits.
@@ -120,6 +121,7 @@ pub enum Dialog {
     TocLevel(TocLevelDialog),
     About(AboutInfo),
     FromTemplate(TemplateDialog),
+    TrackingAuthor,
 }
 
 impl Dialog {
@@ -141,6 +143,7 @@ impl Dialog {
             TocLevel(_) => DialogKind::TocLevel,
             About(_) => DialogKind::About,
             FromTemplate(_) => DialogKind::FromTemplate,
+            TrackingAuthor => DialogKind::TrackingAuthor,
         }
     }
 
@@ -156,7 +159,7 @@ impl Dialog {
             Caption(d) => Some(&mut d.error),
             HeaderFooter(d) => Some(&mut d.error),
             TocLevel(d) => Some(&mut d.error),
-            TableSize | TableGrid | WordCount(_) | About(_) | FromTemplate(_) => None,
+            TableSize | TableGrid | WordCount(_) | About(_) | FromTemplate(_) | TrackingAuthor => None,
         }
     }
 }
@@ -180,6 +183,7 @@ pub enum DialogKind {
     TocLevel,
     About,
     FromTemplate,
+    TrackingAuthor,
 }
 
 impl DialogKind {
@@ -201,6 +205,7 @@ impl DialogKind {
             TocLevel => "dlg-toclevel",
             About => "dlg-about",
             FromTemplate => "dlg-fromtemplate",
+            TrackingAuthor => "dlg-track-author",
         }
     }
 
@@ -216,6 +221,7 @@ impl DialogKind {
             DialogKind::Link => &[LinkUrl, LinkText],
             DialogKind::Comment | DialogKind::EditComment => &[Comment],
             DialogKind::Caption => &[Caption],
+            DialogKind::TrackingAuthor => &[TrackAuthor],
             DialogKind::HeaderFooter => &[HeaderText, FooterText],
             DialogKind::TableGrid | DialogKind::WordCount | DialogKind::TocLevel | DialogKind::About | DialogKind::FromTemplate => &[],
         }
@@ -527,6 +533,11 @@ impl Dialogs {
         self.open(Dialog::Caption(CaptionDialog::default()), window, cx);
     }
 
+    pub fn open_tracking_author(&mut self, author: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::TrackingAuthor, window, cx);
+        self.set_text(FieldSlot::TrackAuthor, author, cx);
+    }
+
     /// 页眉和页脚 (7.10). Seeds from the live `PageSetup`.
     pub fn open_header_footer(&mut self, setup: &PageSetup, window: &mut Window, cx: &mut Context<Self>) {
         self.open(Dialog::HeaderFooter(HeaderFooterDialog::from_setup(setup)), window, cx);
@@ -589,6 +600,7 @@ pub enum FieldSlot {
     Caption,
     HeaderText,
     FooterText,
+    TrackAuthor,
 }
 
 impl FieldSlot {
@@ -597,7 +609,7 @@ impl FieldSlot {
         Self::FontName, Self::FontSize, Self::FontColor,
         Self::ParaLeft, Self::ParaRight, Self::ParaFirst, Self::ParaBefore, Self::ParaAfter, Self::ParaLine,
         Self::TableRows, Self::TableCols, Self::Equation, Self::LinkUrl, Self::LinkText,
-        Self::Comment, Self::Caption, Self::HeaderText, Self::FooterText,
+        Self::Comment, Self::Caption, Self::HeaderText, Self::FooterText, Self::TrackAuthor,
     ];
 
     fn placeholder(self) -> &'static str {
@@ -619,6 +631,7 @@ impl FieldSlot {
             Caption => "题注",
             HeaderText => "页眉文字",
             FooterText => "页脚文字",
+            TrackAuthor => "Local Author",
         }
     }
 }
@@ -682,6 +695,7 @@ impl Dialog {
             }
             Comment(c) | EditComment(c) => d.set_text(FieldSlot::Comment, c.existing.clone().unwrap_or_default(), cx),
             Caption(c) => d.set_text(FieldSlot::Caption, c.existing.clone().unwrap_or_default(), cx),
+            TrackingAuthor => d.set_text(FieldSlot::TrackAuthor, "Local Author", cx),
             HeaderFooter(h) => {
                 d.set_text(FieldSlot::HeaderText, h.result.setup.header.text.clone(), cx);
                 d.set_text(FieldSlot::FooterText, h.result.setup.footer.text.clone(), cx);
@@ -827,6 +841,10 @@ impl Dialog {
                 }
             }
             Caption(_) => DialogResult::InsertCaption { text: d.text(FieldSlot::Caption, cx) },
+            TrackingAuthor => {
+                let author = d.text(FieldSlot::TrackAuthor, cx);
+                DialogResult::TrackingAuthor(if author.is_empty() { "Local Author".into() } else { author })
+            }
             HeaderFooter(h) => {
                 let mut out = h.result.clone();
                 out.setup.header.text = d.text(FieldSlot::HeaderText, cx);

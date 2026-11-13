@@ -48,6 +48,9 @@ minisign-verify = "0.3.0"
 log = "0.4"
 same-file = "1.0.6"
 
+[dev-dependencies]
+gpui = { version = "0.2.2", features = ["test-support"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.24"
 core-foundation = "=0.10.0"

@@ -137,6 +137,22 @@ mod tests {
         discard(&dir.0, &m.id).unwrap();
         assert!(list(&dir.0).is_empty());
     }
+
+    #[test]
+    fn writer_recovery_round_trips_tracking_settings() {
+        let doc = crate::model::Document { blocks: vec![crate::model::Block::text("前旧后")], ..Default::default() };
+        let mut core = crate::editor::core::Core::new(doc);
+        let id = core.doc.blocks[0].id;
+        let author = "本地 <恢复> & 作者";
+        assert!(core.set_tracking(true, author));
+        core.sel = crate::editor::core::Selection { anchor: crate::editor::core::Pos::new(id, 3), head: crate::editor::core::Pos::new(id, 6) };
+        core.replace_in_block(id, 3..6, "新");
+        let expected: Vec<_> = core.text_of(id).unwrap().spans().filter_map(|(_, m)| m.tracked.clone()).collect();
+        let bytes = writer_snapshot(&core.doc, &crate::page::PageSetup::default(), None).unwrap();
+        let restored = read_writer(&bytes).unwrap();
+        assert_eq!(restored.doc.tracking, core.doc.tracking);
+        assert_eq!(restored.doc.blocks[0].text.spans().filter_map(|(_, m)| m.tracked.clone()).collect::<Vec<_>>(), expected);
+    }
     #[test]
     fn recovery_legacy_and_corruption() {
         let dir = Temp::new(); std::fs::create_dir_all(&dir.0).unwrap(); let m = meta();
