@@ -134,7 +134,7 @@ pub fn ribbon() -> Ribbon<SheetView> {
         Ctl::Big(quick("sh-f-min", "最小值", "Min", "arrow_sort", "MIN")),
     ]),group("定义名称","Defined names","table",vec![Ctl::Big(C::new("sh-name-manager","名称管理器","Name Manager","table",|v,w,cx|v.open_names(w,cx)))])]);
     let data = tab("sh-tab-data", "数据", "Data", vec![
-        group("数据透视表", "Pivot table", "table", vec![Ctl::Big(C::new("sh-pivot-refresh", "刷新透视表", "Refresh pivots", "arrow_sync", |v,_,cx|v.refresh_pivots(cx)))]),
+        group("数据透视表", "Pivot table", "table", vec![Ctl::Big(C::new("sh-pivot-refresh", "刷新透视表", "Refresh pivots", "arrow_sync", |v,w,cx|v.refresh_pivots(w,cx)))]),
         group("排序", "Sort", "arrow_sort", vec![
             Ctl::Big(C::new("sh-asc", "升序", "Sort A→Z", "arrow_sort", |v, _, cx| v.sort(false, cx))),
             Ctl::Big(C::new("sh-desc", "降序", "Sort Z→A", "arrow_sort", |v, _, cx| v.sort(true, cx))),

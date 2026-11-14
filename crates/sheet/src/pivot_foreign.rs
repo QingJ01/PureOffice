@@ -86,7 +86,7 @@ fn import_grouping(fields:&Node,raw_width:usize)->Result<Option<ImportedGrouping
     let reported_bounds=bounds.unwrap();let units_in_order=units;
     for unit in &units_in_order {let index=fields_by_unit[unit];let values=&labels[&index];if *unit==DateUnit::Days {if !day_domain_matches(values,reported_bounds) {return Err(bad("Day groupItems do not match the ordered calendar month-day domain"));}}else if values.len()!=group_items(*unit,reported_bounds).len()||values.first().is_none_or(|s|!s.starts_with('<'))||values.last().is_none_or(|s|!s.starts_with('>')) {return Err(bad("Date groupItems do not match the expected ordered domain"));}}
     let cache_units=fields_by_unit.into_iter().map(|(unit,index)|(index,unit)).collect();
-    Ok(Some(ImportedGrouping {spec:DateGrouping {field:base,units:units_in_order,bounds:(!automatic.unwrap()).then_some(reported_bounds)},cache_units,labels,reported_bounds,automatic:automatic.unwrap()}))
+    Ok(Some(ImportedGrouping {spec:DateGrouping {field:base,units:units_in_order,bounds:(!automatic.unwrap()).then_some(reported_bounds),day_interval:1},cache_units,labels,reported_bounds,automatic:automatic.unwrap()}))
 }
 fn cache_to_logical(raw_width:usize,cache_width:usize,grouping:Option<&ImportedGrouping>)->Result<Vec<usize>,String> {
     let mut map=(0..raw_width).collect::<Vec<_>>();map.resize(cache_width,usize::MAX);

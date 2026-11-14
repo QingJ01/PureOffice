@@ -1432,10 +1432,10 @@ impl SheetView {
             .max_h(sheet_dialog_max_height(_window.viewport_size().height,manager))
             .on_mouse_down(MouseButton::Left,|_,window,cx| { window.prevent_default(); cx.stop_propagation(); })
             .child(crate::fd::header(title, cx.listener(|v, _, w, cx| v.close_dlg(w, cx))))
-            .child(div().id("sheet-dialog-body").flex_1().min_h_0().overflow_y_scroll().child(crate::fd::body().child(body)))
+            .child(div().id("sheet-dialog-body").debug_selector(||"sheet-dialog-body".to_string()).flex_1().min_h_0().overflow_y_scroll().child(crate::fd::body().child(body)))
             .child(crate::fd::footer().children([
                 crate::fd::secondary("dlg-cancel", cancel_label).on_click(cx.listener(|v, _, w, cx| v.close_dlg(w, cx))).into_any_element(),
-                crate::fd::primary(ok, ok_label, Family::Sheet).on_click(cx.listener(|v, _, w, cx| match &v.dlg {
+                crate::fd::primary(ok, ok_label, Family::Sheet).debug_selector(||"sheet-dialog-confirm".to_string()).on_click(cx.listener(|v, _, w, cx| match &v.dlg {
                     Some(Dlg::Names(_)) => v.apply_name(w,cx),
                     Some(Dlg::RenameSheet(_)) => v.apply_rename_sheet(w,cx),
                     Some(Dlg::CfManager(_)) => v.cf_manager_apply(cx),

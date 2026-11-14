@@ -431,6 +431,64 @@ mod tests {
         out
     }
 
+    fn text_box_for_label(items:&[Item],needle:&str)->Option<(f32,f32,f32)> {
+        for item in items {
+            match item {
+                Item::Clip {w,items,..}=>{
+                    for child in items {
+                        if let Item::Text {w:text_width,spans,..}=child
+                            && spans.iter().any(|span|span.text.contains(needle)) {
+                            return Some((*w,*text_width,pureoffice_core::pdf::text_width(spans)));
+                        }
+                    }
+                    if let Some(found)=text_box_for_label(items,needle) {return Some(found);}
+                }
+                Item::Transform {items,..}=>if let Some(found)=text_box_for_label(items,needle) {return Some(found);},
+                _=>{}
+            }
+        }
+        None
+    }
+
+    fn every_n_label_workbook(axis:&str)->Workbook {
+        use pureoffice_sheet::pivot::{Aggregate,DateGrouping,DateUnit,PivotSpec,PivotValue};
+        let mut wb=Workbook::new("Pivot labels");wb.fill(0,&[
+            vec!["Date".into(),"Amount".into(),"Region".into()],
+            vec!["45350".into(),"8".into(),axis.into()],
+            vec!["45351".into(),"18".into(),axis.into()],
+            vec!["45352".into(),"3".into(),axis.into()],
+            vec!["45353".into(),"4".into(),axis.into()],
+        ]).unwrap();
+        wb.create_pivot(PivotSpec {source:wb.sheet_name(0).unwrap(),range:(1,1,5,3),rows:vec![0],columns:vec![2],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:Some(DateGrouping {field:0,units:vec![DateUnit::Days],bounds:Some((45350,45353)),day_interval:2}),numeric_group:None,target:String::new()}).unwrap();wb
+    }
+
+    #[test]
+    fn pivot_labels_fit_model_widths_and_keep_other_clips() {
+        let axis="A very long column axis category";let label="2024-02-28 – 2024-02-29";let mut wb=every_n_label_workbook(axis);
+        crate::sheet::text::fit_pivot_label_columns(&mut wb,0,|style,label|{
+            let run=pureoffice_core::pdf::Span {font:crate::sheet::text::font_family(&style.font.name).into(),strike:style.font.strike,..super::span(label.into(),crate::sheet::text::font_px(style.font.sz),style.font.b,style.font.i,style.font.u,super::INK)};
+            pureoffice_core::pdf::text_width(std::slice::from_ref(&run))
+        });
+        let target=wb.sheet_names().iter().position(|name|name==&wb.pivots[0].spec.target).unwrap();
+        let doc=sheet_doc(&wb);
+        for needle in [label,axis] {
+            let (clip_width,text_width,measured_width)=text_box_for_label(&doc.pages[target].items,needle).unwrap();
+            assert!(measured_width<=text_width+0.01,"{needle}: measured {measured_width} exceeds text clip {text_width}");
+            assert!((clip_width-text_width-6.).abs()<0.01);
+        }
+        let pdf=pureoffice_pdf::Pdf::open(pureoffice_core::pdf::render(&doc).unwrap()).unwrap();assert!(pdf.text(target).contains(label));assert!(pdf.text(target).contains(axis));
+
+        let mut custom=every_n_label_workbook(axis);let target=custom.sheet_names().iter().position(|name|name==&custom.pivots[0].spec.target).unwrap() as u32;custom.model.set_columns_width(target,1,1,120.).unwrap();
+        crate::sheet::text::fit_pivot_label_columns(&mut custom,0,|style,label|{
+            let run=pureoffice_core::pdf::Span {font:crate::sheet::text::font_family(&style.font.name).into(),strike:style.font.strike,..super::span(label.into(),crate::sheet::text::font_px(style.font.sz),style.font.b,style.font.i,style.font.u,super::INK)};
+            pureoffice_core::pdf::text_width(std::slice::from_ref(&run))
+        });
+        assert_eq!(custom.model.get_column_width(target,1).unwrap(),120.);
+
+        let mut ordinary=Workbook::new("Ordinary sheet");ordinary.model.set_user_input(0,1,1,"'A long ordinary worksheet label").unwrap();let doc=sheet_doc(&ordinary);
+        let (clip_width,_,_)=text_box_for_label(&doc.pages[0].items,"A long ordinary worksheet label").unwrap();assert!((clip_width-90.).abs()<0.01);
+    }
+
     #[test]
     fn sheet_text_measured_word_cjk_grapheme_and_hard_breaks() {
         let mut run=span("alpha beta".into(),12.,false,false,false,0);

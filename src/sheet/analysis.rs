@@ -1,4 +1,5 @@
 use super::{SheetView,Dlg};
+use super::text;
 use crate::fluent;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -8,7 +9,7 @@ use pureoffice_sheet::{ChartRect,ChartAnchor,column_name};
 use crate::input::{TextField,TextFieldEvent};
 use std::collections::BTreeSet;
 
-pub struct PivotDialog { pub spec:PivotSpec,headers:Vec<String>,raw_headers:Vec<String>,layout:pivot::LogicalFields,group_base:usize,mode:DateGroupMode,numeric_group_allowed:bool,numeric_start:Entity<TextField>,numeric_end:Entity<TextField>,numeric_interval:Entity<TextField>,data:Vec<Vec<serde_json::Value>>,edit:Option<String>,source:Entity<TextField>,range:Entity<TextField>,search:Entity<TextField>,fields_search:Entity<TextField>,error:Option<String> }
+pub struct PivotDialog { pub spec:PivotSpec,headers:Vec<String>,raw_headers:Vec<String>,layout:pivot::LogicalFields,group_base:usize,mode:DateGroupMode,numeric_group_allowed:bool,day_interval_allowed:bool,numeric_start:Entity<TextField>,numeric_end:Entity<TextField>,numeric_interval:Entity<TextField>,day_start:Entity<TextField>,day_end:Entity<TextField>,day_interval:Entity<TextField>,data:Vec<Vec<serde_json::Value>>,edit:Option<String>,source:Entity<TextField>,range:Entity<TextField>,search:Entity<TextField>,fields_search:Entity<TextField>,error:Option<String> }
 pub struct ChartDialog { part:String,title:Entity<TextField>,range:Entity<TextField>,colors:Entity<TextField>,colors_text:String,kind:ChartKind,frame:Option<[Entity<TextField>;4]>,frame_text:Option<[String;4]>,error:Option<String> }
 pub struct ChartDrag { part:String,start:(f64,f64),rect:ChartRect,anchor:Option<ChartAnchor>,resize:bool }
 
@@ -31,26 +32,30 @@ fn chart_colors(text:&str) -> Result<Vec<Option<u32>>,String> {
     text.split(',').map(|s| { let s=s.trim().trim_start_matches('#'); if s.is_empty() { return Ok(None); } else if s.len()==6 && let Ok(c)=u32::from_str_radix(s,16) { return Ok(Some(c)); } Err("配色须为六位 RGB，用逗号分隔 / Use comma-separated six-digit RGB colors".into()) }).collect()
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum DateGroupMode { None,Year,Quarter,Month,Day,YearMonth,YearQuarter,QuarterMonth,YearDay,QuarterDay,MonthDay,YearQuarterMonth,YearQuarterDay,YearMonthDay,QuarterMonthDay,YearQuarterMonthDay,Numeric }
-const DATE_GROUP_MODES:[DateGroupMode;17]=[DateGroupMode::None,DateGroupMode::Year,DateGroupMode::Quarter,DateGroupMode::Month,DateGroupMode::Day,DateGroupMode::YearMonth,DateGroupMode::YearQuarter,DateGroupMode::QuarterMonth,DateGroupMode::YearDay,DateGroupMode::QuarterDay,DateGroupMode::MonthDay,DateGroupMode::YearQuarterMonth,DateGroupMode::YearQuarterDay,DateGroupMode::YearMonthDay,DateGroupMode::QuarterMonthDay,DateGroupMode::YearQuarterMonthDay,DateGroupMode::Numeric];
+enum DateGroupMode { None,Year,Quarter,Month,Day,YearMonth,YearQuarter,QuarterMonth,YearDay,QuarterDay,MonthDay,YearQuarterMonth,YearQuarterDay,YearMonthDay,QuarterMonthDay,YearQuarterMonthDay,EveryN,Numeric }
+const DATE_GROUP_MODES:[DateGroupMode;18]=[DateGroupMode::None,DateGroupMode::Year,DateGroupMode::Quarter,DateGroupMode::Month,DateGroupMode::Day,DateGroupMode::YearMonth,DateGroupMode::YearQuarter,DateGroupMode::QuarterMonth,DateGroupMode::YearDay,DateGroupMode::QuarterDay,DateGroupMode::MonthDay,DateGroupMode::YearQuarterMonth,DateGroupMode::YearQuarterDay,DateGroupMode::YearMonthDay,DateGroupMode::QuarterMonthDay,DateGroupMode::YearQuarterMonthDay,DateGroupMode::EveryN,DateGroupMode::Numeric];
 impl DateGroupMode {
     fn units(self)->Option<Vec<DateUnit>> { Some(match self {
         Self::None=>return None,Self::Year=>vec![DateUnit::Years],Self::Quarter=>vec![DateUnit::Quarters],Self::Month=>vec![DateUnit::Months],Self::Day=>vec![DateUnit::Days],
         Self::YearMonth=>vec![DateUnit::Years,DateUnit::Months],Self::YearQuarter=>vec![DateUnit::Years,DateUnit::Quarters],
         Self::QuarterMonth=>vec![DateUnit::Quarters,DateUnit::Months],Self::YearDay=>vec![DateUnit::Years,DateUnit::Days],Self::QuarterDay=>vec![DateUnit::Quarters,DateUnit::Days],Self::MonthDay=>vec![DateUnit::Months,DateUnit::Days],
-        Self::YearQuarterMonth=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months],Self::YearQuarterDay=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Days],Self::YearMonthDay=>vec![DateUnit::Years,DateUnit::Months,DateUnit::Days],Self::QuarterMonthDay=>vec![DateUnit::Quarters,DateUnit::Months,DateUnit::Days],Self::YearQuarterMonthDay=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months,DateUnit::Days],Self::Numeric=>return None,
+        Self::YearQuarterMonth=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months],Self::YearQuarterDay=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Days],Self::YearMonthDay=>vec![DateUnit::Years,DateUnit::Months,DateUnit::Days],Self::QuarterMonthDay=>vec![DateUnit::Quarters,DateUnit::Months,DateUnit::Days],Self::YearQuarterMonthDay=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months,DateUnit::Days],Self::EveryN|Self::Numeric=>return None,
     }) }
-    fn from_spec(spec:&PivotSpec)->Self { if spec.numeric_group.is_some(){return Self::Numeric;} match spec.date_group.as_ref().map(|g|g.units.as_slice()) {
+    fn from_spec(spec:&PivotSpec)->Self {
+        if spec.numeric_group.is_some(){return Self::Numeric;}
+        if spec.date_group.as_ref().is_some_and(|group|group.day_interval>1){return Self::EveryN;}
+        match spec.date_group.as_ref().map(|g|g.units.as_slice()) {
         None=>Self::None,Some([DateUnit::Years])=>Self::Year,Some([DateUnit::Quarters])=>Self::Quarter,Some([DateUnit::Months])=>Self::Month,
         Some([DateUnit::Days])=>Self::Day,Some([DateUnit::Years,DateUnit::Months])=>Self::YearMonth,Some([DateUnit::Years,DateUnit::Quarters])=>Self::YearQuarter,
         Some([DateUnit::Quarters,DateUnit::Months])=>Self::QuarterMonth,Some([DateUnit::Years,DateUnit::Days])=>Self::YearDay,Some([DateUnit::Quarters,DateUnit::Days])=>Self::QuarterDay,Some([DateUnit::Months,DateUnit::Days])=>Self::MonthDay,
         Some([DateUnit::Years,DateUnit::Quarters,DateUnit::Months])=>Self::YearQuarterMonth,Some([DateUnit::Years,DateUnit::Quarters,DateUnit::Days])=>Self::YearQuarterDay,Some([DateUnit::Years,DateUnit::Months,DateUnit::Days])=>Self::YearMonthDay,Some([DateUnit::Quarters,DateUnit::Months,DateUnit::Days])=>Self::QuarterMonthDay,Some([DateUnit::Years,DateUnit::Quarters,DateUnit::Months,DateUnit::Days])=>Self::YearQuarterMonthDay,_=>Self::None,
-    } }
+        }
+    }
     fn label(self)->&'static str { match self {
         Self::None=>"无 / None",Self::Year=>"年 / Year",Self::Quarter=>"季度 / Quarter",Self::Month=>"月 / Month",
         Self::Day=>"日（月-日）/ Day (month-day)",Self::YearMonth=>"年→月 / Year → Month",Self::YearQuarter=>"年→季度 / Year → Quarter",Self::QuarterMonth=>"季度→月 / Quarter → Month",
         Self::YearDay=>"年→日（月-日）/ Year → Day (month-day)",Self::QuarterDay=>"季度→日（月-日）/ Quarter → Day (month-day)",Self::MonthDay=>"月→日（月-日）/ Month → Day (month-day)",
-        Self::YearQuarterMonth=>"年→季度→月 / Year → Quarter → Month",Self::YearQuarterDay=>"年→季度→日（月-日）/ Year → Quarter → Day (month-day)",Self::YearMonthDay=>"年→月→日（月-日）/ Year → Month → Day (month-day)",Self::QuarterMonthDay=>"季度→月→日（月-日）/ Quarter → Month → Day (month-day)",Self::YearQuarterMonthDay=>"年→季度→月→日（月-日）/ Year → Quarter → Month → Day (month-day)",Self::Numeric=>"数值区间 / Numeric ranges",
+        Self::YearQuarterMonth=>"年→季度→月 / Year → Quarter → Month",Self::YearQuarterDay=>"年→季度→日（月-日）/ Year → Quarter → Day (month-day)",Self::YearMonthDay=>"年→月→日（月-日）/ Year → Month → Day (month-day)",Self::QuarterMonthDay=>"季度→月→日（月-日）/ Quarter → Month → Day (month-day)",Self::YearQuarterMonthDay=>"年→季度→月→日（月-日）/ Year → Quarter → Month → Day (month-day)",Self::EveryN=>"每N天 / Every N days",Self::Numeric=>"数值区间 / Numeric ranges",
     } }
 }
 fn replace_axis_fields(axis:&mut Vec<usize>,remove:&BTreeSet<usize>,insert:&[usize])->bool {
@@ -59,13 +64,21 @@ fn replace_axis_fields(axis:&mut Vec<usize>,remove:&BTreeSet<usize>,insert:&[usi
 fn hierarchy_fields(group:Option<&DateGrouping>,layout:&pivot::LogicalFields)->Result<Vec<usize>,String> {
     group.map(|g|g.units.iter().map(|unit|layout.field_for_unit(*unit).ok_or_else(||"Date group field layout is incomplete / 日期分组字段不完整".to_string())).collect()).unwrap_or_else(||Ok(vec![]))
 }
-fn change_date_group(spec:&PivotSpec,raw_headers:&[String],data:&[Vec<serde_json::Value>],base:usize,mode:DateGroupMode)->Result<(PivotSpec,pivot::LogicalFields),String> {
+fn effective_date_bounds(data:&[Vec<serde_json::Value>],field:usize,explicit:Option<(i32,i32)>)->Option<(String,String)> {
+    let (start,end)=explicit.or_else(||{let mut serials=data.iter().skip(1).filter_map(|row|{let value=row.get(field)?.as_f64()?;if !value.is_finite()||value.fract()!=0.||value<1.||value>2_958_465. {return None;}let serial=value as i32;pivot::date_serial_iso(serial).map(|_|serial)});let first=serials.next()?;Some(serials.fold((first,first),|(min,max),serial|(min.min(serial),max.max(serial))))})?;
+    Some((pivot::date_serial_iso(start)?,pivot::date_serial_iso(end)?))
+}
+fn date_interval_error_message(error:&str)->String {if error.contains("crossing fictitious serial 60"){"跨虚构日期 1900-02-29 的多日范围暂不支持 / Multi-day ranges crossing fictitious serial 60 are not currently supported".into()}else if error.contains("start before end"){"每N天分组要求起始日早于结束日；自动范围相同，请设置固定非空范围 / Every-N-days grouping requires start before end; equal automatic bounds require a fixed nonempty range".into()}else{error.to_string()}}
+fn parse_every_n_fields(start:&str,end:&str,interval:&str)->Result<(Option<(i32,i32)>,u16),String> {
+    let bounds=match (start.trim().is_empty(),end.trim().is_empty()) {(true,true)=>None,(false,false)=>Some((pivot::date_serial_from_iso(start).ok_or_else(||"起止日期必须是有效的 YYYY-MM-DD 真实日期 / Both dates must be valid real YYYY-MM-DD dates".to_string())?,pivot::date_serial_from_iso(end).ok_or_else(||"起止日期必须是有效的 YYYY-MM-DD 真实日期 / Both dates must be valid real YYYY-MM-DD dates".to_string())?)),_=>return Err("起始日和结束日必须同时填写，或同时留空使用自动范围 / Enter both dates or leave both blank for automatic bounds".into())};
+    let interval=interval.trim().parse::<u16>().ok().filter(|n|(2..=32767).contains(n)).ok_or_else(||"天数必须是 2 到 32767 的整数 / Days must be an integer from 2 through 32767".to_string())?;Ok((bounds,interval))
+}
+fn replace_date_group(spec:&PivotSpec,raw_headers:&[String],data:&[Vec<serde_json::Value>],base:usize,date_group:Option<DateGrouping>)->Result<(PivotSpec,pivot::LogicalFields),String> {
     if base>=raw_headers.len() {return Err("所选源字段已不存在 / Selected source header is missing".into());}
-    if mode==DateGroupMode::Numeric{return Err("请先应用数值分组参数再切换模式 / Apply numeric grouping parameters before changing the mode".into());}
-    let old_layout=pivot::logical_fields_for_spec(data,spec).map_err(|e|e.to_string())?;let old_base=old_layout.group_base;let old_fields=old_layout.group_fields();let old_group=spec.date_group.clone();let units=mode.units();
-    if units.is_some()&&(spec.values.iter().any(|v|v.field==base)||spec.filters.iter().any(|f|f.field==base)) {return Err("请先移除此字段的值或报告筛选，再启用分组 / Remove this field from Values or Report filters before grouping".into());}
-    let bounds=old_group.as_ref().filter(|group|group.field==base).and_then(|group|group.bounds);
-    let mut next=spec.clone();next.date_group=units.map(|units|DateGrouping {field:base,units,bounds});next.numeric_group=None;
+    if date_group.as_ref().is_some_and(|group|group.field!=base) {return Err("所选日期分组字段与草稿不一致 / Draft date-group field does not match the selected source field".into());}
+    if date_group.is_some()&&(spec.values.iter().any(|v|v.field==base)||spec.filters.iter().any(|f|f.field==base)) {return Err("请先移除此字段的值或报告筛选，再启用分组 / Remove this field from Values or Report filters before grouping".into());}
+    let old_layout=pivot::logical_fields_for_spec(data,spec).map_err(|e|e.to_string())?;let old_base=old_layout.group_base;let old_fields=old_layout.group_fields();
+    let mut next=spec.clone();next.date_group=date_group;next.numeric_group=None;
     let new_layout=pivot::logical_fields_for_spec(data,&next).map_err(|e|e.to_string())?;let new_hierarchy=hierarchy_fields(next.date_group.as_ref(),&new_layout)?;
     let mut rows=next.rows.clone();let mut columns=next.columns.clone();
     if let Some(old)=old_base {
@@ -89,6 +102,12 @@ fn change_date_group(spec:&PivotSpec,raw_headers:&[String],data:&[Vec<serde_json
         if row_base {replace_axis_fields(&mut rows,&BTreeSet::from([base]),&new_hierarchy);} else if col_base {replace_axis_fields(&mut columns,&BTreeSet::from([base]),&new_hierarchy);} else {rows.extend_from_slice(&new_hierarchy);}
     }
     next.rows=rows;next.columns=columns;Ok((next,new_layout))
+}
+fn change_date_group(spec:&PivotSpec,raw_headers:&[String],data:&[Vec<serde_json::Value>],base:usize,mode:DateGroupMode)->Result<(PivotSpec,pivot::LogicalFields),String> {
+    if mode==DateGroupMode::Numeric||mode==DateGroupMode::EveryN{return Err("请先应用分组参数再切换模式 / Apply grouping parameters before changing the mode".into());}
+    let bounds=spec.date_group.as_ref().filter(|group|group.field==base).and_then(|group|group.bounds);
+    let date_group=mode.units().map(|units|DateGrouping {field:base,units,bounds,day_interval:1});
+    replace_date_group(spec,raw_headers,data,base,date_group)
 }
 fn change_numeric_group(spec:&PivotSpec,raw_headers:&[String],data:&[Vec<serde_json::Value>],group:NumericGrouping)->Result<(PivotSpec,pivot::LogicalFields),String> {
     let base=group.field;if spec.values.iter().any(|v|v.field==base)||spec.filters.iter().any(|f|f.field==base){return Err("请先从值或报表筛选中移除此字段 / Remove this field from Values or Report filters first".into());}
@@ -128,7 +147,7 @@ fn rebind_pivot_fields(spec:&PivotSpec,old_raw_headers:&[String],old_layout:&piv
     let new_raw_headers=new_data.first().ok_or_else(||"新范围缺少标题行 / New range has no header row".to_string())?.iter().map(pivot::label).collect::<Vec<_>>();
     let map_raw=|field:usize|->Result<usize,String>{let header=old_raw_headers.get(field).ok_or_else(||"原字段索引无效 / Old source field index is invalid".to_string())?;new_raw_headers.iter().position(|candidate|candidate==header).ok_or_else(||format!("所选字段标题“{header}”已不存在，请恢复标题或重新配置 / Selected header “{header}” is missing; restore it or reconfigure the pivot"))};
     let mut next=spec.clone();
-    let new_group_base=if let Some(old)=&spec.date_group {let field=map_raw(old.field)?;next.date_group=Some(DateGrouping {field,units:old.units.clone(),bounds:old.bounds});field} else if let Some(old)=&spec.numeric_group {let field=map_raw(old.field)?;next.numeric_group=Some(NumericGrouping {field,interval:old.interval.clone(),start:old.start.clone(),end:old.end.clone()});field} else {old_raw_headers.get(old_group_base).and_then(|header|new_raw_headers.iter().position(|candidate|candidate==header)).unwrap_or(0)};
+    let new_group_base=if let Some(old)=&spec.date_group {let field=map_raw(old.field)?;next.date_group=Some(DateGrouping {field,units:old.units.clone(),bounds:old.bounds,day_interval:old.day_interval});field} else if let Some(old)=&spec.numeric_group {let field=map_raw(old.field)?;next.numeric_group=Some(NumericGrouping {field,interval:old.interval.clone(),start:old.start.clone(),end:old.end.clone()});field} else {old_raw_headers.get(old_group_base).and_then(|header|new_raw_headers.iter().position(|candidate|candidate==header)).unwrap_or(0)};
     let new_layout=pivot::logical_fields_for_spec(new_data,&next).map_err(|e|e.to_string())?;
     let map_axis=|field:usize|->Result<usize,String>{if let Some(unit)=old_layout.unit_for_field(field){new_layout.field_for_unit(unit).ok_or_else(||format!("{unit:?} 分组字段无法重新绑定 / Cannot rebind {unit:?} group field"))}else{map_raw(field)}};
     next.rows=spec.rows.iter().map(|field|map_axis(*field)).collect::<Result<_,_>>()?;
@@ -146,8 +165,8 @@ fn toggle_pivot_field(spec:&mut PivotSpec,field:usize,axis:usize,layout:&pivot::
     Ok(())
 }
 fn date_unit_title(unit:DateUnit)->&'static str { match unit {DateUnit::Years=>"年 / Year",DateUnit::Quarters=>"季度 / Quarter",DateUnit::Months=>"月 / Month",DateUnit::Days=>"日（月-日）/ Day (month-day)"} }
-fn pivot_field_title(field:usize,headers:&[String],raw_headers:&[String],layout:&pivot::LogicalFields)->String {
-    layout.unit_for_field(field).map(|unit|format!("{} · {}",date_unit_title(unit),layout.group_base.and_then(|base|raw_headers.get(base)).map(String::as_str).unwrap_or("Date"))).or_else(||(layout.numeric_field==Some(field)).then(||format!("Numeric range · {}",layout.group_base.and_then(|base|raw_headers.get(base)).map(String::as_str).unwrap_or("Value")))).unwrap_or_else(||headers.get(field).cloned().unwrap_or_default())
+fn pivot_field_title(field:usize,headers:&[String],raw_headers:&[String],layout:&pivot::LogicalFields,day_interval:u16)->String {
+    layout.unit_for_field(field).map(|unit|{let title=if unit==DateUnit::Days&&day_interval>1{format!("每{day_interval}天 / Every {day_interval} days")}else{date_unit_title(unit).into()};format!("{} · {}",title,layout.group_base.and_then(|base|raw_headers.get(base)).map(String::as_str).unwrap_or("Date"))}).or_else(||(layout.numeric_field==Some(field)).then(||format!("Numeric range · {}",layout.group_base.and_then(|base|raw_headers.get(base)).map(String::as_str).unwrap_or("Value")))).unwrap_or_else(||headers.get(field).cloned().unwrap_or_default())
 }
 impl SheetView {
     pub fn edit_chart(&mut self,window:&mut Window,cx:&mut Context<Self>) {
@@ -283,13 +302,16 @@ impl SheetView {
         let source=field(spec.source.clone(),cx); let (r1,c1,r2,c2)=spec.range; let range=field(format!("{}{}:{}{}",column_name(c1),r1,column_name(c2),r2),cx); let search=field(String::new(),cx);
         let fields_search=field(String::new(),cx);
         let numeric_start=field(spec.numeric_group.as_ref().and_then(|g|g.start.clone()).unwrap_or_default(),cx);let numeric_end=field(spec.numeric_group.as_ref().and_then(|g|g.end.clone()).unwrap_or_default(),cx);let numeric_interval=field(spec.numeric_group.as_ref().map(|g|g.interval.clone()).unwrap_or_else(||"1".into()),cx);
+        let day_start=field(spec.date_group.as_ref().and_then(|g|g.bounds).and_then(|(start,_)|pivot::date_serial_iso(start)).unwrap_or_default(),cx);let day_end=field(spec.date_group.as_ref().and_then(|g|g.bounds).and_then(|(_,end)|pivot::date_serial_iso(end)).unwrap_or_default(),cx);let day_interval=field(spec.date_group.as_ref().filter(|g|g.day_interval>1).map(|g|g.day_interval.to_string()).unwrap_or_else(||"7".into()),cx);
         for f in [&source,&range,&search,&fields_search] { self._subs.push(cx.subscribe_in(f,window,|v,_,ev,w,cx|match ev { TextFieldEvent::Cancel=>v.close_dlg(w,cx),TextFieldEvent::Changed=>cx.notify(),TextFieldEvent::Submit=>v.apply_pivot(w,cx),_=>{} })); }
         for f in [&numeric_start,&numeric_end,&numeric_interval] {self._subs.push(cx.subscribe_in(f,window,|v,_,ev,w,cx|match ev {TextFieldEvent::Cancel=>v.close_dlg(w,cx),TextFieldEvent::Changed=>cx.notify(),TextFieldEvent::Submit=>v.apply_numeric_group_draft(cx),_=>{}}));}
+        for f in [&day_start,&day_end,&day_interval] {self._subs.push(cx.subscribe_in(f,window,|v,_,ev,w,cx|match ev {TextFieldEvent::Cancel=>v.close_dlg(w,cx),TextFieldEvent::Changed=>cx.notify(),TextFieldEvent::Submit=>v.apply_day_interval_draft(cx),_=>{}}));}
         let numeric_group_allowed=edit.as_ref().and_then(|part|self.wb.pivots.iter().find(|p|&p.part==part)).is_none_or(|p|p.foreign.is_none());
+        let day_interval_allowed=numeric_group_allowed;
         let raw_headers=data[0].iter().map(pivot::label).collect::<Vec<_>>();
         let layout=match pivot::logical_fields_for_spec(&data,&spec) {Ok(layout)=>layout,Err(e)=>{self.note=Some(e.to_string().into());cx.notify();return;}};
         let headers=layout.headers.clone();let group_base=spec.date_group.as_ref().map(|g|g.field).or_else(||spec.numeric_group.as_ref().map(|g|g.field)).unwrap_or(0).min(raw_headers.len().saturating_sub(1));let mode=DateGroupMode::from_spec(&spec);
-        self.dlg=Some(Dlg::Pivot(PivotDialog { spec,headers,raw_headers,layout,group_base,mode,numeric_group_allowed,numeric_start,numeric_end,numeric_interval,data,edit,source:source.clone(),range,search,fields_search,error:None })); window.focus(&source.focus_handle(cx)); cx.notify();
+        self.dlg=Some(Dlg::Pivot(PivotDialog { spec,headers,raw_headers,layout,group_base,mode,numeric_group_allowed,day_interval_allowed,numeric_start,numeric_end,numeric_interval,day_start,day_end,day_interval,data,edit,source:source.clone(),range,search,fields_search,error:None })); window.focus(&source.focus_handle(cx)); cx.notify();
     }
     pub fn current_pivot(&self) -> Option<usize> {let name=self.wb.sheet_name(self.sheet())?;let matches=self.wb.pivots.iter().enumerate().filter(|(_,p)|p.spec.target==name).collect::<Vec<_>>();if matches.len()==1 {return Some(matches[0].0);}let (_,row,col)=self.wb.model.get_selected_cell();matches.into_iter().find(|(_,p)|p.foreign.as_ref().is_some_and(|f|row>=f.origin.0&&col>=f.origin.1&&row<f.origin.0+f.extent.0 as i32&&col<f.origin.1+f.extent.1 as i32)).map(|(i,_)|i)}
     pub fn edit_pivot(&mut self,window:&mut Window,cx:&mut Context<Self>) {
@@ -302,7 +324,16 @@ impl SheetView {
         let result=parse_range(&range_text,false).and_then(|r|r.ok_or("请选择数据范围 / Select a data range".into())).and_then(|range|pivot::source_data(&self.wb,&source,range).map(|data|(range,data)).map_err(|e|e.to_string())).and_then(|(range,data)|rebind_pivot_fields(&spec,&old_raw_headers,&old_layout,old_group_base,&data).map(|(mut spec,layout,group_base)|{spec.source=source.clone();spec.range=range;let raw_headers=data[0].iter().map(pivot::label).collect();(spec,layout,group_base,raw_headers,data)}));
         if let Some(Dlg::Pivot(d))=&mut self.dlg { match result {
             Err(e)=>d.error=Some(e),Ok((spec,layout,group_base,raw_headers,data))=> {
-                d.headers=layout.headers.clone();d.layout=layout;d.raw_headers=raw_headers;d.data=data;d.spec=spec;d.group_base=group_base;if d.mode!=DateGroupMode::Numeric{d.mode=DateGroupMode::from_spec(&d.spec);}d.error=None;
+                d.headers=layout.headers.clone();d.layout=layout;d.raw_headers=raw_headers;d.data=data;d.spec=spec;d.group_base=group_base;
+                if !matches!(d.mode,DateGroupMode::Numeric|DateGroupMode::EveryN) {
+                    d.mode=DateGroupMode::from_spec(&d.spec);
+                }
+                if d.mode==DateGroupMode::EveryN && let Some(group)=d.spec.date_group.as_ref().filter(|group|group.day_interval>1) {
+                    d.day_start.update(cx,|field,cx|field.set_text(&group.bounds.and_then(|(start,_)|pivot::date_serial_iso(start)).unwrap_or_default(),cx));
+                    d.day_end.update(cx,|field,cx|field.set_text(&group.bounds.and_then(|(_,end)|pivot::date_serial_iso(end)).unwrap_or_default(),cx));
+                    d.day_interval.update(cx,|field,cx|field.set_text(&group.day_interval.to_string(),cx));
+                }
+                d.error=None;
             }
         } } cx.notify();
     }
@@ -311,24 +342,41 @@ impl SheetView {
         let result=change_numeric_group(&d.spec,&d.raw_headers,&d.data,group);
         if let Some(Dlg::Pivot(d))=&mut self.dlg {match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.mode=DateGroupMode::Numeric;d.error=None;},Err(e)=>d.error=Some(numeric_error_message(&e))}}cx.notify();
     }
+    fn apply_day_interval_draft(&mut self,cx:&mut Context<Self>) {
+        let Some(Dlg::Pivot(d))=&self.dlg else {return};if d.mode!=DateGroupMode::EveryN||!d.day_interval_allowed{return;}
+        let start=d.day_start.read(cx).text.clone();let end=d.day_end.read(cx).text.clone();let interval=d.day_interval.read(cx).text.clone();
+        let result=parse_every_n_fields(&start,&end,&interval).and_then(|(bounds,interval)|{let group=DateGrouping {field:d.group_base,units:vec![DateUnit::Days],bounds,day_interval:interval};replace_date_group(&d.spec,&d.raw_headers,&d.data,d.group_base,Some(group)).map_err(|error|date_interval_error_message(&error))});
+        if let Some(Dlg::Pivot(d))=&mut self.dlg {match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.mode=DateGroupMode::EveryN;d.error=None;},Err(error)=>d.error=Some(error)}}cx.notify();
+    }
+    fn fit_pivot_output_columns(&mut self,index:usize,window:&Window) {
+        let base=window.text_style();let text_system=window.text_system().clone();
+        text::fit_pivot_label_columns(&mut self.wb,index,|style,label|{
+            let mut spec=base.clone();
+            if style.font.b {spec.font_weight=FontWeight::BOLD;}
+            if style.font.i {spec.font_style=FontStyle::Italic;}
+            spec.font_family=text::font_family(&style.font.name).into();
+            let size=text::font_px(style.font.sz);f32::from(text_system.shape_line(label.to_owned().into(),px(size),&[spec.to_run(label.len())],None).width)
+        });
+    }
     pub fn apply_pivot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.dlg.as_ref(),Some(Dlg::Pivot(d)) if d.mode==DateGroupMode::Numeric) {self.apply_numeric_group_draft(cx);if matches!(self.dlg.as_ref(),Some(Dlg::Pivot(d)) if d.error.is_some()){return;}}
+        if matches!(self.dlg.as_ref(),Some(Dlg::Pivot(d)) if d.mode==DateGroupMode::EveryN) {self.apply_day_interval_draft(cx);if matches!(self.dlg.as_ref(),Some(Dlg::Pivot(d)) if d.error.is_some()){return;}}
         let Some(Dlg::Pivot(d))=&self.dlg else { return };
         let creating=d.edit.is_none(); let spec=d.spec.clone(); let part=d.edit.clone();
-        let result=if d.source.read(cx).text.trim()!=spec.source || parse_range(&d.range.read(cx).text,false).ok().flatten()!=Some(spec.range) { Err("源或范围已修改，请先点击读取字段 / Reload fields before applying".into()) }
-        else if let Some(part)=part { self.wb.pivots.iter().position(|p|p.part==part).ok_or("透视表已不存在 / Pivot no longer exists".into()).and_then(|i|self.wb.configure_pivot(i,spec).map_err(|e|e.to_string())) }
-        else { self.wb.create_pivot(spec).map(|_|()).map_err(|e|e.to_string()) };
-        match result { Ok(())=> { if creating { self.chart_index=None; self.anchor=(1,1); self.wb.select((1,1),(1,1)); } self.close_dlg(window,cx); self.changed(cx); },Err(e)=> { if let Some(Dlg::Pivot(d))=&mut self.dlg { d.error=Some(e); } cx.notify(); } }
+        let result:Result<usize,String>=if d.source.read(cx).text.trim()!=spec.source || parse_range(&d.range.read(cx).text,false).ok().flatten()!=Some(spec.range) { Err("源或范围已修改，请先点击读取字段 / Reload fields before applying".into()) }
+        else if let Some(part)=part { self.wb.pivots.iter().position(|p|p.part==part).ok_or_else(||"透视表已不存在 / Pivot no longer exists".to_string()).and_then(|i|self.wb.configure_pivot(i,spec).map(|_|i).map_err(|e|e.to_string())) }
+        else { self.wb.create_pivot(spec).map_err(|e|e.to_string()) };
+        match result { Ok(i)=> { self.fit_pivot_output_columns(i,window);if creating { self.chart_index=None; self.anchor=(1,1); self.wb.select((1,1),(1,1)); } self.close_dlg(window,cx); self.changed(cx); },Err(e)=> { if let Some(Dlg::Pivot(d))=&mut self.dlg { d.error=Some(e); } cx.notify(); } }
     }
     pub fn delete_pivot(&mut self,part:&str,keep_values:bool,cx:&mut Context<Self>) {
         self.commit(cx);
         let Some(i)=self.wb.pivots.iter().position(|p|p.part==part) else { return };
         match self.wb.remove_pivot(i,keep_values) { Ok(())=>self.changed(cx),Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); } }
     }
-    pub fn refresh_pivots(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_pivots(&mut self,window:&mut Window,cx: &mut Context<Self>) {
         let name=self.wb.sheet_name(self.sheet()).unwrap_or_default(); let ids: Vec<usize>=self.wb.pivots.iter().enumerate().filter(|(_,p)| p.spec.source==name || p.spec.target==name).map(|(i,_)|i).collect();
         if ids.is_empty() { self.note=Some("当前工作表没有可刷新透视表 / No editable pivot".into()); cx.notify(); return; }
-        match self.wb.refresh_pivots(&ids) { Ok(())=>self.changed(cx),Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); } }
+        match self.wb.refresh_pivots(&ids) { Ok(())=>{for &i in &ids {self.fit_pivot_output_columns(i,window);}self.changed(cx)},Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); } }
     }
     pub fn pivot_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(Dlg::Pivot(d))=&self.dlg else { return div().into_any_element() };
@@ -339,27 +387,52 @@ impl SheetView {
             .child(crate::fd::field(tr("搜索字段","Find fields"),crate::fd::input(&d.fields_search)));
         let field_query=d.fields_search.read(cx).text.to_lowercase();let selected_mode=d.mode;let mut modes=div().flex().flex_wrap().gap(px(4.));
         for (i,mode) in DATE_GROUP_MODES.into_iter().enumerate() {
-            let selected=mode==selected_mode;let disabled=mode==DateGroupMode::Numeric&&!d.numeric_group_allowed;
-            let chip=crate::fd::chip(("pivot-group-mode",i),bi(mode.label()),selected,fam).debug_selector(||format!("pivot-group-mode-{i}")).when(!disabled,|c|c.on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {if mode==DateGroupMode::Numeric{d.mode=mode;d.error=None;}else{let result=change_date_group(&d.spec,&d.raw_headers,&d.data,d.group_base,mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.mode=mode;d.error=None;},Err(e)=>d.error=Some(e)}}}cx.notify();}))).when(disabled,|c|c.opacity(0.5));modes=modes.child(chip);
+            let selected=mode==selected_mode;let disabled=(mode==DateGroupMode::Numeric&&!d.numeric_group_allowed)||(mode==DateGroupMode::EveryN&&!d.day_interval_allowed);
+            let chip=crate::fd::chip(("pivot-group-mode",i),bi(mode.label()),selected,fam).debug_selector(||format!("pivot-group-mode-{i}")).when(!disabled,|c|c.on_click(cx.listener(move |v,_,_,cx| {
+                if let Some(Dlg::Pivot(d))=&mut v.dlg {match mode {
+                    DateGroupMode::Numeric=>{d.mode=mode;d.error=None;}
+                    DateGroupMode::EveryN=>{let group=d.spec.date_group.as_ref().filter(|group|group.field==d.group_base);let bounds=group.and_then(|group|group.bounds);let interval=group.filter(|group|group.day_interval>1).map(|group|group.day_interval).unwrap_or(7);d.mode=mode;d.day_start.update(cx,|field,cx|field.set_text(&bounds.and_then(|(start,_)|pivot::date_serial_iso(start)).unwrap_or_default(),cx));d.day_end.update(cx,|field,cx|field.set_text(&bounds.and_then(|(_,end)|pivot::date_serial_iso(end)).unwrap_or_default(),cx));d.day_interval.update(cx,|field,cx|field.set_text(&interval.to_string(),cx));d.error=None;}
+                    _=>match change_date_group(&d.spec,&d.raw_headers,&d.data,d.group_base,mode) {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.mode=mode;d.error=None;},Err(error)=>d.error=Some(error)},
+                }}
+                cx.notify();
+            }))).when(disabled,|c|c.opacity(0.5));modes=modes.child(chip);
         }
         let matching_bases=d.raw_headers.iter().enumerate().filter(|(_,header)|header.to_lowercase().contains(&field_query)).map(|(i,_)|i).collect::<Vec<_>>();let mut base_indices=Vec::new();
         if d.group_base<d.raw_headers.len() {base_indices.push(d.group_base);}
         base_indices.extend(matching_bases.iter().copied().filter(|&i|i!=d.group_base).take(150usize.saturating_sub(base_indices.len())));
         let visible_matches=matching_bases.iter().filter(|i|base_indices.contains(i)).count();let hidden_matches=matching_bases.len().saturating_sub(visible_matches);
         let mut bases=div().flex().flex_wrap().gap(px(4.));
-        for i in base_indices {let header=d.raw_headers[i].clone();let selected=d.group_base==i;bases=bases.child(crate::fd::chip(("pivot-group-base",i),header,selected,fam).on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {if d.mode==DateGroupMode::Numeric {d.group_base=i;d.error=None;}else{let result=change_date_group(&d.spec,&d.raw_headers,&d.data,i,d.mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.group_base=i;d.error=None;},Err(e)=>d.error=Some(e)}}}cx.notify();})));}
+        for i in base_indices {let header=d.raw_headers[i].clone();let selected=d.group_base==i;
+            bases=bases.child(crate::fd::chip(("pivot-group-base",i),header,selected,fam).debug_selector(move ||format!("pivot-group-base-{i}")).on_click(cx.listener(move |v,_,_,cx| {
+                if let Some(Dlg::Pivot(d))=&mut v.dlg {
+                    if matches!(d.mode,DateGroupMode::Numeric|DateGroupMode::EveryN) {d.group_base=i;d.error=None;}
+                    else {match change_date_group(&d.spec,&d.raw_headers,&d.data,i,d.mode) {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.group_base=i;d.error=None;},Err(e)=>d.error=Some(e)}}
+                }
+                cx.notify();
+            })));
+        }
         let base_notice=(hidden_matches>0).then(||crate::localized_format!("另有 {} 个匹配字段未显示，请用搜索缩小范围","{} more matching fields not shown; narrow the search",hidden_matches));
         let mut grouping=div().flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(4.)).border_1().border_color(fluent::divider())
             .child(crate::fd::field(if d.mode==DateGroupMode::Numeric{tr("数值字段","Numeric field")}else{tr("日期字段","Date field")},bases)).children(base_notice.map(crate::fd::hint))
             .child(crate::fd::field(tr("分组方式","Group by"),modes))
-            .child(crate::fd::hint(if d.mode==DateGroupMode::Numeric{tr("数值必须为有限十进制数；空白起点/终点分别自动取源最小值/最大值。桶为左闭右开，最后一桶包含终点。","Values must be finite decimals. Blank start/end use the source minimum/maximum independently. Buckets are left-closed/right-open; the final bucket includes the end.")}else{tr("仅支持 1900 日期系统的整数日期，不支持空白、带时间的值和虚构日期 1900-02-29。日（月-日）会合并不同年份的相同月日，可加年份区分；不支持每N天、ISO周或时间分组。","Only whole dates in the 1900 date system; no blanks, times or fictitious 1900-02-29. Day (month-day) combines the same month/day across years; add Year to distinguish them. Multi-day, ISO-week and time grouping are not supported.")}));
+            .child(crate::fd::hint(if d.mode==DateGroupMode::Numeric{tr("数值必须为有限十进制数；空白起点/终点分别自动取源最小值/最大值。桶为左闭右开，最后一桶包含终点。","Values must be finite decimals. Blank start/end use the source minimum/maximum independently. Buckets are left-closed/right-open; the final bucket includes the end.")}else if d.mode==DateGroupMode::EveryN{tr("每N天以起始日锚定，日期范围闭区间；两个日期必须同时填写或同时留空。仅支持真实的 1900 系统整数日期，不跨虚构序列 60；这不是 ISO 周。","N-day buckets are anchored at the start and use a closed date range. Enter both dates or leave both blank. Only whole 1900-system dates are supported; ranges crossing fictitious serial 60 are rejected. This is not an ISO week.")}else{tr("仅支持 1900 日期系统的整数日期，不支持空白、带时间的值和虚构日期 1900-02-29。日（月-日）会合并不同年份的相同月日，可加年份区分。","Only whole dates in the 1900 date system; no blanks, times or fictitious 1900-02-29. Day (month-day) combines the same month/day across years; add Year to distinguish them.")}));
         if !d.numeric_group_allowed {grouping=grouping.child(crate::fd::hint(tr("外来透视表暂不支持数值区间分组；请从源数据新建透视表。","Numeric grouping is not supported for imported pivots yet; create a new pivot from source data.")));}
+        if !d.day_interval_allowed {grouping=grouping.child(crate::fd::hint(tr("外来透视表不能添加每N天分组；请从源数据新建透视表。","Every-N-days grouping cannot be added to imported pivots; create a new pivot from source data.")));}
         if d.mode==DateGroupMode::Numeric {
             grouping=grouping.child(div().flex().flex_wrap().gap(px(8.)).child(div().flex_1().min_w_0().child(crate::fd::field(tr("起点（空=自动）","Start (blank=auto)"),crate::fd::input(&d.numeric_start)))).child(div().flex_1().min_w_0().child(crate::fd::field(tr("终点（空=自动）","End (blank=auto)"),crate::fd::input(&d.numeric_end)))).child(div().flex_1().min_w_0().child(crate::fd::field(tr("步长","Interval"),crate::fd::input(&d.numeric_interval)))));
             grouping=grouping.child(crate::fd::secondary("pivot-apply-numeric-group",tr("应用分组参数","Apply grouping parameters")).on_click(cx.listener(|v,_,_,cx|v.apply_numeric_group_draft(cx))));
             let bounds=(d.layout.group_base==Some(d.group_base)).then_some(d.layout.numeric_bounds.as_ref()).flatten().map(|(start,end)|crate::localized_format!("当前有效范围：{} 至 {}；范围外值进入小于起点/大于终点桶。","Current effective bounds: {} to {}; out-of-range values enter underflow/overflow buckets.",start,end)).unwrap_or_else(||tr("应用参数后显示有效范围；范围外值进入小于起点/大于终点桶。","Apply the parameters to show effective bounds; out-of-range values enter underflow/overflow buckets.").to_string());grouping=grouping.child(crate::fd::hint(bounds));
         }
-        if d.mode!=DateGroupMode::Numeric&&let Some(group)=d.spec.date_group.as_ref() {
+        if d.mode==DateGroupMode::EveryN {
+            grouping=grouping.child(crate::fd::hint(tr("字段标签反映当前已应用布局；应用参数或确认后才会更新。","Field labels reflect the currently applied layout until you apply these parameters or confirm.")));
+            let field=d.group_base;let start=d.day_start.read(cx).text.clone();let end=d.day_end.read(cx).text.clone();let interval_text=d.day_interval.read(cx).text.clone();let (bounds,interval)=match parse_every_n_fields(&start,&end,&interval_text){Ok((draft_bounds,interval))=>(effective_date_bounds(&d.data,field,draft_bounds).map(|(start,end)|format!("{start} – {end}")).unwrap_or_else(||tr("范围尚未应用","Bounds not available yet").into()),interval.to_string()),Err(_)=>(tr("输入无效，修正后显示范围","Invalid draft; correct inputs to preview bounds").into(),interval_text)};
+            grouping=grouping.child(div().flex().flex_wrap().gap(px(8.))
+                .child(div().flex_1().min_w_0().child(crate::fd::field(tr("起始日（YYYY-MM-DD）","Start date (YYYY-MM-DD)"),crate::fd::input(&d.day_start))))
+                .child(div().flex_1().min_w_0().child(crate::fd::field(tr("结束日（YYYY-MM-DD）","End date (YYYY-MM-DD)"),crate::fd::input(&d.day_end))))
+                .child(div().w(px(150.)).min_w_0().child(crate::fd::field(tr("天数（2–32767）","Days (2–32767)"),crate::fd::input(&d.day_interval)))));
+            grouping=grouping.child(div().flex().flex_wrap().items_center().gap(px(8.)).child(crate::fd::secondary("pivot-apply-day-interval",tr("应用分组参数","Apply grouping parameters")).on_click(cx.listener(|v,_,_,cx|v.apply_day_interval_draft(cx)))).child(crate::fd::subtle("pivot-day-interval-auto","arrow_sync",tr("改用自动范围","Use automatic bounds")).debug_selector(||"pivot-day-interval-auto".to_string()).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::Pivot(d))=&mut v.dlg {d.day_start.update(cx,|field,cx|field.set_text("",cx));d.day_end.update(cx,|field,cx|field.set_text("",cx));}v.apply_day_interval_draft(cx);}))).child(crate::fd::hint(crate::localized_format!("有效范围：{}；每 {} 天，末桶截到范围终点。","Effective bounds: {}; every {} days, with the last bucket clipped at the range end.",bounds,interval))));
+        }
+        if d.mode!=DateGroupMode::Numeric&&d.mode!=DateGroupMode::EveryN&&let Some(group)=d.spec.date_group.as_ref() {
             let bounds=group.bounds.map(|(start,end)|format!("{} – {}",pivot::date_serial_iso(start).unwrap_or_else(||"?".into()),pivot::date_serial_iso(end).unwrap_or_else(||"?".into()))).unwrap_or_else(||tr("自动","Automatic").into());
             let mut line=div().flex().flex_wrap().items_center().gap(px(8.)).child(div().text_color(fluent::text_secondary()).child(crate::localized_format!("范围：{}","Bounds: {}",bounds)));
             if group.bounds.is_some() {line=line.child(crate::fd::subtle("pivot-group-auto-bounds","arrow_sync",tr("改用自动范围","Use automatic bounds")).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::Pivot(d))=&mut v.dlg {let mut spec=d.spec.clone();if let Some(group)=&mut spec.date_group {group.bounds=None;}match pivot::logical_fields(&d.data,spec.date_group.as_ref()){Ok(layout)=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.error=None;},Err(e)=>d.error=Some(e.to_string())}}cx.notify();}))); }
@@ -368,8 +441,9 @@ impl SheetView {
         body=body.child(crate::fd::section(tr("分组设置","Grouping"))).child(grouping);
         for (axis,zh,en) in [(0,"行","Rows"),(1,"列","Columns"),(2,"值","Values"),(3,"报表筛选","Report filters")] {
             let mut row=div().flex().flex_wrap().gap(px(4.));
-            for (i,_) in d.headers.iter().enumerate().filter(|(i,_)|pivot_field_title(*i,&d.headers,&d.raw_headers,&d.layout).to_lowercase().contains(&field_query)).take(150) {
-                let label=pivot_field_title(i,&d.headers,&d.raw_headers,&d.layout);
+            let day_interval=d.spec.date_group.as_ref().map(|group|group.day_interval).unwrap_or(1);
+            for (i,_) in d.headers.iter().enumerate().filter(|(i,_)|pivot_field_title(*i,&d.headers,&d.raw_headers,&d.layout,day_interval).to_lowercase().contains(&field_query)).take(150) {
+                let label=pivot_field_title(i,&d.headers,&d.raw_headers,&d.layout,day_interval);
                 let order=match axis { 0=>d.spec.rows.iter().position(|&f|f==i),1=>d.spec.columns.iter().position(|&f|f==i),2=>d.spec.values.iter().position(|v|v.field==i),_=>d.spec.filters.iter().position(|f|f.field==i) };
                 let disabled=axis>=2&&d.layout.is_group_field(i);
                 let label=order.filter(|_|!disabled).map(|n|format!("{} {}",n+1,bi(&label))).unwrap_or_else(||bi(&label));
@@ -409,7 +483,7 @@ impl SheetView {
         div().flex().flex_wrap().flex_none().items_center().gap(px(2.)).px(px(8.)).py(px(4.)).bg(fluent::surface()).border_t_1().border_color(fluent::divider()).text_color(fluent::text()).text_size(px(12.))
             .child(div().flex().items_center().gap(px(6.)).pr(px(8.)).child(fluent::icon("table",16.,fluent::accent(pureoffice_opc::Family::Sheet))).child(div().font_weight(FontWeight::SEMIBOLD).child(tr("数据透视表","Pivot table"))))
             .child(crate::fd::subtle("pivot-edit","edit",tr("编辑","Edit")).on_click(cx.listener(|v,_,w,cx|v.edit_pivot(w,cx))))
-            .child(crate::fd::subtle("pivot-refresh","arrow_sync",tr("刷新","Refresh")).on_click(cx.listener(|v,_,_,cx|v.refresh_pivots(cx))))
+            .child(crate::fd::subtle("pivot-refresh","arrow_sync",tr("刷新","Refresh")).on_click(cx.listener(|v,_,window,cx|v.refresh_pivots(window,cx))))
             .child(crate::fd::subtle("pivot-convert","document_text",tr("转换为数值","Convert to values")).on_click(cx.listener(move |v,_,_,cx|v.delete_pivot(&convert,true,cx))))
             .child(crate::fd::subtle("pivot-delete","delete",tr("删除","Delete")).on_click(cx.listener(move |v,_,w,cx| { v.dlg=Some(Dlg::PivotDelete(part.clone())); w.focus(&v.field.focus_handle(cx)); cx.notify(); }))).into_any_element()
     }
@@ -448,7 +522,7 @@ impl SheetView {
 
 #[cfg(test)]
 mod tests {
-    use super::{chart_range,chart_colors,change_date_group,change_numeric_group,rebind_pivot_fields,toggle_pivot_field,DateGroupMode,DATE_GROUP_MODES,pivot};
+    use super::{chart_range,chart_colors,change_date_group,change_numeric_group,replace_date_group,parse_every_n_fields,rebind_pivot_fields,toggle_pivot_field,DateGroupMode,DATE_GROUP_MODES,pivot};
     use pureoffice_sheet::pivot::{PivotSpec,DateGrouping,DateUnit,NumericGrouping,Aggregate,PivotValue,PivotFilter};
     use serde_json::json;
     fn pivot_spec()->PivotSpec {PivotSpec {source:"Data".into(),range:(1,1,4,3),rows:vec![0],columns:vec![],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:None,numeric_group:None,target:"Pivot".into()}}
@@ -469,23 +543,44 @@ mod tests {
         let (cleared,layout)=change_date_group(&hierarchy,&headers,&data,0,DateGroupMode::None).unwrap();assert_eq!(cleared.rows,vec![0,2]);assert!(cleared.date_group.is_none());assert_eq!(layout.headers,headers);
         let mut unselected=pivot_spec();unselected.rows=vec![2];let (appended,_)=change_date_group(&unselected,&headers,&data,0,DateGroupMode::Year).unwrap();assert_eq!(appended.rows,vec![2,0]);
         let mut empty=pivot_spec();empty.rows.clear();empty.values.clear();let (draft,layout)=change_date_group(&empty,&headers,&data,0,DateGroupMode::YearMonth).unwrap();assert!(draft.rows.contains(&0));assert!(draft.values.is_empty());assert_eq!(layout.headers.len(),4);
-        let mut fixed=pivot_spec();fixed.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years],bounds:Some((45292,45658))});let (fixed_mode,_)=change_date_group(&fixed,&headers,&data,0,DateGroupMode::YearQuarterMonth).unwrap();assert_eq!(fixed_mode.date_group.unwrap().bounds,Some((45292,45658)));
+        let mut fixed=pivot_spec();fixed.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years],bounds:Some((45292,45658)),day_interval:1});let (fixed_mode,_)=change_date_group(&fixed,&headers,&data,0,DateGroupMode::YearQuarterMonth).unwrap();assert_eq!(fixed_mode.date_group.unwrap().bounds,Some((45292,45658)));
         let mut base_change=pivot_spec();base_change.values=vec![PivotValue {field:2,aggregate:Aggregate::Count}];let (old_group,_)=change_date_group(&base_change,&headers,&data,0,DateGroupMode::YearMonth).unwrap();let (new_group,_)=change_date_group(&old_group,&headers,&data,1,DateGroupMode::Year).unwrap();assert_eq!(new_group.rows,vec![0,1]);assert_eq!(new_group.date_group.unwrap().bounds,None);
     }
     #[test]
     fn quarter_month_group_mode_is_selected_for_imported_specs() {
-        let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Quarters,DateUnit::Months],bounds:None});
+        let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Quarters,DateUnit::Months],bounds:None,day_interval:1});
         assert_eq!(DateGroupMode::from_spec(&spec),DateGroupMode::QuarterMonth);assert!(DATE_GROUP_MODES.contains(&DateGroupMode::QuarterMonth));assert_eq!(DateGroupMode::QuarterMonth.units(),Some(vec![DateUnit::Quarters,DateUnit::Months]));
     }
     #[test]
     fn date_group_mode_mappings_cover_every_engine_hierarchy() {
         let modes=DATE_GROUP_MODES.iter().copied().filter(|mode|mode.units().is_some()).collect::<Vec<_>>();assert_eq!(modes.len(),15);
-        for mode in modes {let units=mode.units().unwrap();let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:units.clone(),bounds:None});assert_eq!(DateGroupMode::from_spec(&spec),mode,"{units:?}");}
+        for mode in modes {let units=mode.units().unwrap();let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:units.clone(),bounds:None,day_interval:1});assert_eq!(DateGroupMode::from_spec(&spec),mode,"{units:?}");}
+        let mut every_n=pivot_spec();every_n.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Days],bounds:None,day_interval:7});assert_eq!(DateGroupMode::from_spec(&every_n),DateGroupMode::EveryN);assert_eq!(DateGroupMode::EveryN.units(),None);assert_eq!(DateGroupMode::EveryN.label(),"每N天 / Every N days");assert_eq!(DATE_GROUP_MODES.len(),18);
         assert_eq!(DateGroupMode::Day.label(),"日（月-日）/ Day (month-day)");assert_eq!(DateGroupMode::MonthDay.units(),Some(vec![DateUnit::Months,DateUnit::Days]));assert_eq!(DateGroupMode::YearMonthDay.units(),Some(vec![DateUnit::Years,DateUnit::Months,DateUnit::Days]));assert_eq!(DateGroupMode::YearQuarterMonthDay.units(),Some(vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months,DateUnit::Days]));
     }
     #[test]
+    fn every_n_ui_helper_uses_final_interval_under_budget_and_reedits() {
+        let mut data=Vec::with_capacity(49_901);data.push(vec![json!("Date"),json!("Amount")]);
+        for index in 0..49_900 {data.push(vec![json!(45_292+(index%7) as i64),json!(10)]);}
+        let headers=raw_headers(&data);let mut spec=pivot_spec();spec.range=(1,1,49_901,2);spec.rows=vec![0];
+        assert!(change_date_group(&spec,&headers,&data,0,DateGroupMode::Day).is_err(),"Calendar Days must exceed the grouping budget for 49,900×2 source cells");
+        let applied_group=DateGrouping {field:0,units:vec![DateUnit::Days],bounds:None,day_interval:7};
+        let (applied,layout)=replace_date_group(&spec,&headers,&data,0,Some(applied_group)).expect("the short seven-day Every-N domain should fit");
+        assert_eq!(applied.date_group.as_ref().unwrap().day_interval,7);assert_eq!(layout.group_base,Some(0));
+        let edited_group=DateGrouping {field:0,units:vec![DateUnit::Days],bounds:Some((45_292,45_298)),day_interval:2};
+        let (edited,layout)=replace_date_group(&applied,&headers,&data,0,Some(edited_group)).expect("an applied Every-N group should re-edit against its final interval");
+        assert_eq!(edited.date_group.as_ref().unwrap().day_interval,2);assert_eq!(edited.date_group.as_ref().unwrap().bounds,Some((45_292,45_298)));assert_eq!(layout.group_base,Some(0));
+    }
+    #[test]
+    fn every_n_date_draft_parser_accepts_auto_and_fixed_ranges_only() {
+        assert_eq!(parse_every_n_fields("","","7").unwrap(),(None,7));assert_eq!(parse_every_n_fields("2024-01-01","2024-01-03","2").unwrap(),(Some((45292,45294)),2));assert_eq!(parse_every_n_fields(" "," ","32767").unwrap(),(None,32767));
+        assert!(parse_every_n_fields("2024-01-01","","7").unwrap_err().contains("同时填写"));assert!(parse_every_n_fields("","2024-01-03","7").is_err());
+        for date in ["1900-02-29","2024-02-30","2024-2-29","2024-02-29 "] {assert!(parse_every_n_fields(date,"2024-03-01","7").unwrap_err().contains("YYYY-MM-DD"),"accepted {date:?}");}
+        for interval in ["0","1","32768","-1","1.5","days"] {assert!(parse_every_n_fields("","",interval).unwrap_err().contains("2 到 32767"),"accepted interval {interval:?}");}
+    }
+    #[test]
     fn date_group_mode_split_axes_and_measure_base_are_rejected_atomically() {
-        let data=pivot_data();let headers=raw_headers(&data);let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months],bounds:Some((45292,45658))});spec.rows=vec![0];spec.columns=vec![3];
+        let data=pivot_data();let headers=raw_headers(&data);let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months],bounds:Some((45292,45658)),day_interval:1});spec.rows=vec![0];spec.columns=vec![3];
         let before=spec.clone();assert!(change_date_group(&spec,&headers,&data,0,DateGroupMode::Year).unwrap_err().contains("split across Rows"));assert_eq!(spec,before);
         let mut measure=pivot_spec();measure.values=vec![PivotValue {field:0,aggregate:Aggregate::Count}];let before=measure.clone();assert!(change_date_group(&measure,&headers,&data,0,DateGroupMode::Year).unwrap_err().contains("Remove this field"));assert_eq!(measure,before);
         let mut filtered=pivot_spec();filtered.filters=vec![PivotFilter {field:0,included:None}];assert!(change_date_group(&filtered,&headers,&data,0,DateGroupMode::Month).is_err());
@@ -497,6 +592,10 @@ mod tests {
         let before=grouped.clone();let mut invalid=group.clone();invalid.start=Some("0.3".into());invalid.end=Some("0.1".into());assert!(change_numeric_group(&grouped,&headers,&data,invalid).is_err());assert_eq!(grouped,before);
         let (cleared,raw)=change_date_group(&grouped,&headers,&data,0,DateGroupMode::None).unwrap();assert!(cleared.numeric_group.is_none());assert_eq!(cleared.rows,vec![0]);assert_eq!(raw.numeric_field,None);
         let old_layout=pivot::logical_fields_for_spec(&data,&grouped).unwrap();let reordered=vec![vec![json!("Region"),json!("Amount"),json!("Channel"),json!("Sales")],vec![json!("East"),json!(0.1),json!("A"),json!(1)],vec![json!("West"),json!(0.2),json!("B"),json!(2)],vec![json!("East"),json!(0.3),json!("A"),json!(3)]];let (next,new_layout,base)=rebind_pivot_fields(&grouped,&headers,&old_layout,0,&reordered).unwrap();assert_eq!(base,1);assert_eq!(next.numeric_group.as_ref().unwrap().field,1);assert_eq!(next.rows,vec![1]);assert_eq!(next.columns,vec![0]);assert_eq!(next.values[0].field,3);assert_eq!(next.filters[0].field,2);assert_eq!(new_layout.numeric_field,Some(1));
+    }
+    #[test]
+    fn reload_rebinds_every_n_interval_and_bounds_with_the_source_header() {
+        let data=pivot_data();let headers=raw_headers(&data);let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Days],bounds:Some((45292,45658)),day_interval:7});spec.rows=vec![0];let layout=pivot::logical_fields_for_spec(&data,&spec).unwrap();let reordered=vec![vec![json!("Region"),json!("Date"),json!("Amount")],vec![json!("East"),json!(45292),json!(10)],vec![json!("West"),json!(45323),json!(20)],vec![json!("East"),json!(45658),json!(30)]];let (rebound,_,base)=rebind_pivot_fields(&spec,&headers,&layout,0,&reordered).unwrap();let group=rebound.date_group.unwrap();assert_eq!(base,1);assert_eq!(group.field,1);assert_eq!(group.units,vec![DateUnit::Days]);assert_eq!(group.bounds,Some((45292,45658)));assert_eq!(group.day_interval,7);assert_eq!(rebound.rows,vec![1]);
     }
     #[gpui::test]
     fn numeric_pivot_window_submit_uses_latest_draft_and_escape_keeps_workbook_safe(cx:&mut gpui::TestAppContext) {
@@ -524,9 +623,37 @@ mod tests {
         click_mode(cx,DateGroupMode::Day);view.update(cx,|v,_|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("day switch closed dialog")};assert_eq!(d.spec.date_group.as_ref().unwrap().units,vec![DateUnit::Days]);assert_eq!(d.mode,DateGroupMode::Day);});click_mode(cx,DateGroupMode::MonthDay);view.update(cx,|v,_|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("month-day switch closed dialog")};assert_eq!(d.spec.date_group.as_ref().unwrap().units,vec![DateUnit::Months,DateUnit::Days]);assert_eq!(d.mode,DateGroupMode::MonthDay);});click_mode(cx,DateGroupMode::YearMonthDay);view.update(cx,|v,_|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("year-month-day switch closed dialog")};assert_eq!(d.spec.date_group.as_ref().unwrap().units,vec![DateUnit::Years,DateUnit::Months,DateUnit::Days]);assert_eq!(d.mode,DateGroupMode::YearMonthDay);});click_mode(cx,DateGroupMode::YearQuarterMonthDay);view.update(cx,|v,_|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("four-level switch closed dialog")};assert_eq!(d.spec.date_group.as_ref().unwrap().units,vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months,DateUnit::Days]);assert_eq!(d.mode,DateGroupMode::YearQuarterMonthDay);});click_mode(cx,DateGroupMode::None);
         view.update(cx,|v,cx|{v.wb.model.set_user_input(0,2,1,"60").unwrap();v.load_pivot_fields(cx);});cx.update(|window,app|window.draw(app).clear());click_mode(cx,DateGroupMode::Day);let before_cancel=view.update(cx,|v,cx|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("invalid day group closed dialog")};assert!(d.error.as_deref().is_some_and(|e|e.contains("fictitious")||e.contains("integer")),"unexpected day-group error: {:?}",d.error);assert!(d.spec.date_group.is_none());(v.wb.model.to_bytes(),v.wb.pivots.clone(),d.source.focus_handle(cx))});assert!(before_cancel.1.is_empty());cx.update(|window,_app|{window.focus(&before_cancel.2);});cx.simulate_keystrokes("escape");cx.update(|window,app|window.draw(app).clear());view.update(cx,|v,_|{assert!(v.dlg.is_none());assert_eq!(v.wb.model.to_bytes(),before_cancel.0);assert_eq!(v.wb.pivots,before_cancel.1);});
     }
+    #[gpui::test]
+    fn every_n_base_chip_is_draft_only_and_confirm_applies_selected_date_field(cx:&mut gpui::TestAppContext) {
+        use super::super::{Dlg,SheetView};use gpui::{point,px,size,Modifiers,ScrollDelta,ScrollWheelEvent};use pureoffice_sheet::Workbook;
+        cx.update(super::super::bind_keys);let mut wb=Workbook::new("Every N base draft");wb.fill(0,&[vec!["Date A".into(),"Date B".into(),"Amount".into()],vec!["45292".into(),"45292".into(),"10".into()],vec!["45294".into(),"45294".into(),"20".into()]]).unwrap();
+        let (view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Every N base draft".into(),window,cx));cx.simulate_resize(size(px(1500.),px(1000.)));cx.update(|window,app|window.draw(app).clear());cx.update(|window,app|view.update(app,|v,cx|{v.wb.select((1,1),(3,3));v.open_pivot(window,cx);}));cx.update(|window,app|window.draw(app).clear());
+        let mode=cx.debug_bounds("pivot-group-mode-16").expect("Every N mode chip should be visible");cx.simulate_click(mode.center(),Modifiers::default());cx.update(|window,app|window.draw(app).clear());
+        let before=view.update(cx,|v,cx|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("Every N dialog closed")};d.day_start.update(cx,|field,cx|field.set_text("2024-01-01",cx));d.day_end.update(cx,|field,cx|field.set_text("2024-01-03",cx));d.day_interval.update(cx,|field,cx|field.set_text("2",cx));(d.spec.clone(),d.layout.headers.clone(),d.layout.group_base,d.layout.group_fields(),d.day_start.read(cx).text.clone(),d.day_end.read(cx).text.clone())});
+        let mut base=cx.debug_bounds("pivot-group-base-1").expect("second date-field chip should be visible");let mut clip=cx.debug_bounds("sheet-dialog-body").expect("dialog scroll clip should be visible");let inside=|button:gpui::Bounds<gpui::Pixels>,clip:gpui::Bounds<gpui::Pixels>|button.left()>=clip.left()&&button.right()<=clip.right()&&button.top()>=clip.top()&&button.bottom()<=clip.bottom();
+        if !inside(base,clip){cx.simulate_event(ScrollWheelEvent {position:point(clip.left()+clip.size.width/2.,clip.top()+clip.size.height/2.),delta:ScrollDelta::Pixels(point(px(0.),px(-120.))),..Default::default()});cx.update(|window,app|window.draw(app).clear());base=cx.debug_bounds("pivot-group-base-1").unwrap();clip=cx.debug_bounds("sheet-dialog-body").unwrap();}
+        assert!(inside(base,clip),"base chip must be inside the visible scroll clip before clicking");cx.simulate_click(base.center(),Modifiers::default());cx.update(|window,app|window.draw(app).clear());
+        view.update(cx,|v,cx|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("base click closed dialog")};assert_eq!(d.group_base,1);assert_eq!(d.spec,before.0);assert_eq!(d.layout.headers,before.1);assert_eq!(d.layout.group_base,before.2);assert_eq!(d.layout.group_fields(),before.3);assert_eq!(d.day_start.read(cx).text,before.4);assert_eq!(d.day_end.read(cx).text,before.5);});
+        let confirm=cx.debug_bounds("sheet-dialog-confirm").expect("confirm button should be visible");cx.simulate_click(confirm.center(),Modifiers::default());cx.update(|window,app|window.draw(app).clear());view.update(cx,|v,_|{assert!(v.dlg.is_none());let group=v.wb.pivots.last().unwrap().spec.date_group.as_ref().unwrap();assert_eq!(group.field,1);assert_eq!(group.day_interval,2);assert_eq!(group.bounds,Some((45_292,45_294)));});
+    }
+    #[gpui::test]
+    fn every_n_days_window_uses_latest_fields_and_keeps_invalid_draft_atomic(cx:&mut gpui::TestAppContext) {
+        use super::super::{Dlg,SheetView};use gpui::{px,size,Focusable,Modifiers,VisualTestContext};use pureoffice_sheet::Workbook;
+        fn click_every_n(cx:&mut VisualTestContext){let bounds=cx.debug_bounds("pivot-group-mode-16").expect("Every N days chip should be visible");cx.simulate_click(bounds.center(),Modifiers::default());cx.update(|window,app|window.draw(app).clear());}
+        fn submit_source(view:&gpui::Entity<SheetView>,cx:&mut VisualTestContext){view.update(cx,|v,cx|if let Some(Dlg::Pivot(d))=&v.dlg {d.source.update(cx,|_,cx|cx.emit(super::TextFieldEvent::Submit));});cx.update(|window,app|window.draw(app).clear());}
+        cx.update(super::super::bind_keys);let mut wb=Workbook::new("Every N days UI");wb.fill(0,&[vec!["Date".into(),"Amount".into()],vec!["45292".into(),"10".into()],vec!["45294".into(),"20".into()]]).unwrap();let (view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Every N days UI".into(),window,cx));cx.simulate_resize(size(px(1500.),px(1000.)));cx.update(|window,app|window.draw(app).clear());cx.update(|window,app|view.update(app,|v,cx|{v.wb.select((1,1),(3,2));v.open_pivot(window,cx);}));cx.update(|window,app|window.draw(app).clear());click_every_n(cx);
+        let before=view.update(cx,|v,cx|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("Every N days mode closed dialog")};assert_eq!(d.mode,DateGroupMode::EveryN);assert_eq!(d.day_interval.read(cx).text,"7");d.day_start.update(cx,|field,cx|field.set_text("2024-01-01",cx));d.day_end.update(cx,|field,cx|field.set_text("",cx));(v.wb.model.to_bytes(),v.wb.pivots.clone(),d.day_start.focus_handle(cx))});submit_source(&view,cx);
+        view.update(cx,|v,cx|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("single-bound validation closed dialog")};assert!(d.error.as_deref().is_some_and(|error|error.contains("同时填写")));assert_eq!(d.day_start.read(cx).text,"2024-01-01");assert_eq!(v.wb.model.to_bytes(),before.0);assert_eq!(v.wb.pivots,before.1);});cx.update(|window,_app|window.focus(&before.2));cx.simulate_keystrokes("escape");cx.update(|window,app|window.draw(app).clear());view.update(cx,|v,_|{assert!(v.dlg.is_none());assert_eq!(v.wb.model.to_bytes(),before.0);assert_eq!(v.wb.pivots,before.1);});
+        cx.update(|window,app|view.update(app,|v,cx|{v.wb.model.set_selected_sheet(0).unwrap();v.wb.select((1,1),(3,2));v.open_pivot(window,cx);}));cx.update(|window,app|window.draw(app).clear());click_every_n(cx);view.update(cx,|v,cx|if let Some(Dlg::Pivot(d))=&mut v.dlg {d.day_start.update(cx,|field,cx|field.set_text("2024-01-01",cx));d.day_end.update(cx,|field,cx|field.set_text("2024-01-03",cx));d.day_interval.update(cx,|field,cx|field.set_text("2",cx));});submit_source(&view,cx);view.update(cx,|v,_|{assert!(v.dlg.is_none(),"valid latest draft did not submit");let group=v.wb.pivots[0].spec.date_group.as_ref().unwrap();assert_eq!(group.day_interval,2);assert_eq!(group.bounds,Some((45292,45294)));});
+    }
+    #[gpui::test]
+    fn every_n_auto_bounds_button_clears_both_draft_fields(cx:&mut gpui::TestAppContext) {
+        use super::super::{Dlg,SheetView};use gpui::{point,px,size,Modifiers,ScrollDelta,ScrollWheelEvent};use pureoffice_sheet::Workbook;
+        cx.update(super::super::bind_keys);let mut wb=Workbook::new("Every N auto bounds");wb.fill(0,&[vec!["Date".into(),"Amount".into()],vec!["45292".into(),"10".into()],vec!["45294".into(),"20".into()]]).unwrap();let (view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Every N auto bounds".into(),window,cx));cx.simulate_resize(size(px(1500.),px(1000.)));cx.update(|window,app|window.draw(app).clear());cx.update(|window,app|view.update(app,|v,cx|{v.wb.select((1,1),(3,2));v.open_pivot(window,cx);}));cx.update(|window,app|window.draw(app).clear());let mode=cx.debug_bounds("pivot-group-mode-16").unwrap();cx.simulate_click(mode.center(),Modifiers::default());cx.update(|window,app|window.draw(app).clear());view.update(cx,|v,cx|if let Some(Dlg::Pivot(d))=&mut v.dlg {d.day_start.update(cx,|field,cx|field.set_text("2024-02-01",cx));d.day_end.update(cx,|field,cx|field.set_text("2024-02-08",cx));});cx.update(|window,app|window.draw(app).clear());let initial_auto=cx.debug_bounds("pivot-day-interval-auto").unwrap();let initial_clip=cx.debug_bounds("sheet-dialog-body").unwrap();let inside=|button:gpui::Bounds<gpui::Pixels>,clip:gpui::Bounds<gpui::Pixels>|button.left()>=clip.left()&&button.right()<=clip.right()&&button.top()>=clip.top()&&button.bottom()<=clip.bottom();if !inside(initial_auto,initial_clip){let scroll_position=point(initial_clip.left()+initial_clip.size.width/2.,initial_clip.top()+initial_clip.size.height/2.);cx.simulate_event(ScrollWheelEvent {position:scroll_position,delta:ScrollDelta::Pixels(point(px(0.),px(-120.))),..Default::default()});cx.update(|window,app|window.draw(app).clear());}let auto=cx.debug_bounds("pivot-day-interval-auto").unwrap();let body=cx.debug_bounds("sheet-dialog-body").unwrap();assert!(inside(auto,body),"Every N auto-bounds control must be scrolled into the visible dialog clip before clicking: control={auto:?}, clip={body:?}");let (allowed,editing)=view.update(cx,|v,_|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("Every N dialog closed")};(d.day_interval_allowed,d.edit.is_some())});assert!(allowed);assert!(!editing);cx.simulate_click(auto.center(),Modifiers::default());cx.update(|window,app|window.draw(app).clear());view.update(cx,|v,cx|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("automatic bounds closed dialog")};assert_eq!(d.mode,DateGroupMode::EveryN);assert!(d.day_start.read(cx).text.is_empty());assert!(d.day_end.read(cx).text.is_empty());assert!(d.error.is_none(),"automatic bounds failed: {:?}",d.error);let group=d.spec.date_group.as_ref().unwrap();assert_eq!(group.bounds,None);assert_eq!(group.day_interval,7);assert!(v.wb.pivots.is_empty());});let confirm=cx.debug_bounds("sheet-dialog-confirm").expect("pivot confirmation button should be visible");cx.simulate_click(confirm.center(),Modifiers::default());cx.update(|window,app|window.draw(app).clear());view.update(cx,|v,_|{assert!(v.dlg.is_none(),"valid automatic Every N grouping did not confirm");assert_eq!(v.wb.pivots.len(),1);let pivot=&v.wb.pivots[0];let group=pivot.spec.date_group.as_ref().unwrap();assert_eq!(group.day_interval,7);assert_eq!(group.bounds,None);let target=v.wb.sheet_names().iter().position(|name|name==&pivot.spec.target).unwrap() as u32;assert_eq!(v.wb.model.get_formatted_cell_value(target,2,1).unwrap(),"2024-01-01 – 2024-01-03");});
+    }
     #[test]
     fn reload_rebinds_group_units_and_raw_selections_by_header() {
-        let data=pivot_data();let old_headers=raw_headers(&data);let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months],bounds:Some((45292,45658))});spec.rows=vec![3,0];spec.filters=vec![PivotFilter {field:2,included:Some(vec![json!("East")])}];
+        let data=pivot_data();let old_headers=raw_headers(&data);let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months],bounds:Some((45292,45658)),day_interval:1});spec.rows=vec![3,0];spec.filters=vec![PivotFilter {field:2,included:Some(vec![json!("East")])}];
         let old_layout=pivot::logical_fields(&data,spec.date_group.as_ref()).unwrap();
         let reordered=vec![vec![json!("Region"),json!("Date"),json!("Amount")],vec![json!("East"),json!(45292),json!(10)],vec![json!("West"),json!(45323),json!(20)],vec![json!("East"),json!(45658),json!(30)]];
         let (next,layout,base)=rebind_pivot_fields(&spec,&old_headers,&old_layout,0,&reordered).unwrap();
@@ -534,7 +661,7 @@ mod tests {
     }
     #[test]
     fn reload_missing_selected_or_group_header_returns_error_without_mutation() {
-        let data=pivot_data();let headers=raw_headers(&data);let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years],bounds:None});spec.rows=vec![0];spec.filters=vec![PivotFilter {field:2,included:None}];let layout=pivot::logical_fields(&data,spec.date_group.as_ref()).unwrap();let before=(spec.clone(),data.clone());
+        let data=pivot_data();let headers=raw_headers(&data);let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years],bounds:None,day_interval:1});spec.rows=vec![0];spec.filters=vec![PivotFilter {field:2,included:None}];let layout=pivot::logical_fields(&data,spec.date_group.as_ref()).unwrap();let before=(spec.clone(),data.clone());
         let missing_region=vec![vec![json!("Date"),json!("Amount")],vec![json!(45292),json!(10)],vec![json!(45323),json!(20)],vec![json!(45658),json!(30)]];
         assert!(rebind_pivot_fields(&spec,&headers,&layout,0,&missing_region).unwrap_err().contains("Region"));assert_eq!((spec.clone(),data.clone()),before);
         let missing_date=vec![vec![json!("Amount"),json!("Region")],vec![json!(10),json!("East")],vec![json!(20),json!("West")],vec![json!(30),json!("East")]];
@@ -544,7 +671,7 @@ mod tests {
     }
     #[test]
     fn group_fields_are_guarded_from_values_and_filters_but_raw_pivot_toggles_remain() {
-        let data=pivot_data();let headers=raw_headers(&data);let grouped=pivot::logical_fields(&data,Some(&DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months],bounds:None})).unwrap();let mut spec=pivot_spec();let before=spec.clone();
+        let data=pivot_data();let headers=raw_headers(&data);let grouped=pivot::logical_fields(&data,Some(&DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months],bounds:None,day_interval:1})).unwrap();let mut spec=pivot_spec();let before=spec.clone();
         assert!(toggle_pivot_field(&mut spec,3,2,&grouped).is_err());assert_eq!(spec,before);assert!(toggle_pivot_field(&mut spec,0,3,&grouped).is_err());assert!(toggle_pivot_field(&mut spec,3,3,&grouped).is_err());assert_eq!(spec,before);
         let raw=pivot::logical_fields(&data,None).unwrap();toggle_pivot_field(&mut spec,2,1,&raw).unwrap();assert_eq!(spec.columns,vec![2]);toggle_pivot_field(&mut spec,2,3,&raw).unwrap();assert!(spec.columns.is_empty());assert_eq!(spec.filters[0].field,2);assert_eq!(spec.rows,vec![0]);assert_eq!(raw.headers,headers);
     }
