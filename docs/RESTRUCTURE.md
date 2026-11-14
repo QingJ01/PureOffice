@@ -250,7 +250,7 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 
 自有日期透视输出列宽由根 UI 在创建、配置和刷新时测量，只扩展仍为默认宽度或实际宽度匹配自有自动拟合 witness 的模型列；列宽与透视操作一起进入 WorkbookHistory。XLSX `bestFit` 是 witness 的持久化来源，保存时仅标记仍匹配的自有输出列，手动改宽会使 witness 失效。没有 `bestFit` 的旧非默认宽度保持原样，不猜测为自动宽度；普通工作表和外来透视不会因该属性取得拟合权限。UI、图表锚点和内部 PDF 使用同一模型几何；纯 sheet engine 不做字体测量或自动扩宽。参见 [OOXML Column.bestFit](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.spreadsheet.column?view=openxml-3.0.1)，不代表外部应用互操作已验证。
 
-本批用户报告的原生增量验收区分两个 binary：宽度主链通过的较早 binary `7b1209d3…` 随后的 640×480 wheel 序列曾使背景从 row 7 变为 row 23；最终 wheel binary SHA-256 `97994016d1a2e73db0416461082e529812576a83e3ce4649a4b50e4a237144cd`（mapped inode `3802510`）通过 row 7 原序列及正文实际滚动、边界、scrim、title/footer、Cancel／Escape、1500×1000 和关闭后的正常 grid wheel。最终 wheel binary 未重跑宽度完整主链与其他先前日期／foreign 矩阵；详细覆盖、恢复记录及未验证边界见 [HANDOFF.md](HANDOFF.md)。这些受限 macOS 原生结果不代表外部 Office/WPS/LibreOffice 互操作，也不关闭本节其它高级功能 TODO。
+本会话执行的隔离 macOS 原生增量验收（不是用户自测）区分两个 binary：宽度主链通过的较早 binary `7b1209d3…` 随后的 640×480 wheel 序列曾使背景从 row 7 变为 row 23；最终 wheel binary SHA-256 `97994016d1a2e73db0416461082e529812576a83e3ce4649a4b50e4a237144cd`（mapped inode `3802510`）通过 row 7 原序列及正文实际滚动、边界、scrim、title/footer、Cancel／Escape、1500×1000 和关闭后的正常 grid wheel。最终 wheel binary 未重跑宽度完整主链与其他先前日期／foreign 矩阵；详细覆盖、恢复记录及未验证边界见 [HANDOFF.md](HANDOFF.md)。这些受限 macOS 原生结果不代表外部 Office/WPS/LibreOffice 互操作，也不关闭本节其它高级功能 TODO。
 
 | 功能 | 已实现的操作与存储 | 边界 |
 |---|---|---|
