@@ -31,23 +31,26 @@ fn chart_colors(text:&str) -> Result<Vec<Option<u32>>,String> {
     text.split(',').map(|s| { let s=s.trim().trim_start_matches('#'); if s.is_empty() { return Ok(None); } else if s.len()==6 && let Ok(c)=u32::from_str_radix(s,16) { return Ok(Some(c)); } Err("配色须为六位 RGB，用逗号分隔 / Use comma-separated six-digit RGB colors".into()) }).collect()
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum DateGroupMode { None,Year,Quarter,Month,YearMonth,YearQuarter,QuarterMonth,YearQuarterMonth,Numeric }
-const DATE_GROUP_MODES:[DateGroupMode;9]=[DateGroupMode::None,DateGroupMode::Year,DateGroupMode::Quarter,DateGroupMode::Month,DateGroupMode::YearMonth,DateGroupMode::YearQuarter,DateGroupMode::QuarterMonth,DateGroupMode::YearQuarterMonth,DateGroupMode::Numeric];
+enum DateGroupMode { None,Year,Quarter,Month,Day,YearMonth,YearQuarter,QuarterMonth,YearDay,QuarterDay,MonthDay,YearQuarterMonth,YearQuarterDay,YearMonthDay,QuarterMonthDay,YearQuarterMonthDay,Numeric }
+const DATE_GROUP_MODES:[DateGroupMode;17]=[DateGroupMode::None,DateGroupMode::Year,DateGroupMode::Quarter,DateGroupMode::Month,DateGroupMode::Day,DateGroupMode::YearMonth,DateGroupMode::YearQuarter,DateGroupMode::QuarterMonth,DateGroupMode::YearDay,DateGroupMode::QuarterDay,DateGroupMode::MonthDay,DateGroupMode::YearQuarterMonth,DateGroupMode::YearQuarterDay,DateGroupMode::YearMonthDay,DateGroupMode::QuarterMonthDay,DateGroupMode::YearQuarterMonthDay,DateGroupMode::Numeric];
 impl DateGroupMode {
     fn units(self)->Option<Vec<DateUnit>> { Some(match self {
-        Self::None=>return None,Self::Year=>vec![DateUnit::Years],Self::Quarter=>vec![DateUnit::Quarters],Self::Month=>vec![DateUnit::Months],
+        Self::None=>return None,Self::Year=>vec![DateUnit::Years],Self::Quarter=>vec![DateUnit::Quarters],Self::Month=>vec![DateUnit::Months],Self::Day=>vec![DateUnit::Days],
         Self::YearMonth=>vec![DateUnit::Years,DateUnit::Months],Self::YearQuarter=>vec![DateUnit::Years,DateUnit::Quarters],
-        Self::QuarterMonth=>vec![DateUnit::Quarters,DateUnit::Months],
-        Self::YearQuarterMonth=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months],Self::Numeric=>return None,
+        Self::QuarterMonth=>vec![DateUnit::Quarters,DateUnit::Months],Self::YearDay=>vec![DateUnit::Years,DateUnit::Days],Self::QuarterDay=>vec![DateUnit::Quarters,DateUnit::Days],Self::MonthDay=>vec![DateUnit::Months,DateUnit::Days],
+        Self::YearQuarterMonth=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months],Self::YearQuarterDay=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Days],Self::YearMonthDay=>vec![DateUnit::Years,DateUnit::Months,DateUnit::Days],Self::QuarterMonthDay=>vec![DateUnit::Quarters,DateUnit::Months,DateUnit::Days],Self::YearQuarterMonthDay=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months,DateUnit::Days],Self::Numeric=>return None,
     }) }
     fn from_spec(spec:&PivotSpec)->Self { if spec.numeric_group.is_some(){return Self::Numeric;} match spec.date_group.as_ref().map(|g|g.units.as_slice()) {
         None=>Self::None,Some([DateUnit::Years])=>Self::Year,Some([DateUnit::Quarters])=>Self::Quarter,Some([DateUnit::Months])=>Self::Month,
-        Some([DateUnit::Years,DateUnit::Months])=>Self::YearMonth,Some([DateUnit::Years,DateUnit::Quarters])=>Self::YearQuarter,
-        Some([DateUnit::Quarters,DateUnit::Months])=>Self::QuarterMonth,Some([DateUnit::Years,DateUnit::Quarters,DateUnit::Months])=>Self::YearQuarterMonth,_=>Self::None,
+        Some([DateUnit::Days])=>Self::Day,Some([DateUnit::Years,DateUnit::Months])=>Self::YearMonth,Some([DateUnit::Years,DateUnit::Quarters])=>Self::YearQuarter,
+        Some([DateUnit::Quarters,DateUnit::Months])=>Self::QuarterMonth,Some([DateUnit::Years,DateUnit::Days])=>Self::YearDay,Some([DateUnit::Quarters,DateUnit::Days])=>Self::QuarterDay,Some([DateUnit::Months,DateUnit::Days])=>Self::MonthDay,
+        Some([DateUnit::Years,DateUnit::Quarters,DateUnit::Months])=>Self::YearQuarterMonth,Some([DateUnit::Years,DateUnit::Quarters,DateUnit::Days])=>Self::YearQuarterDay,Some([DateUnit::Years,DateUnit::Months,DateUnit::Days])=>Self::YearMonthDay,Some([DateUnit::Quarters,DateUnit::Months,DateUnit::Days])=>Self::QuarterMonthDay,Some([DateUnit::Years,DateUnit::Quarters,DateUnit::Months,DateUnit::Days])=>Self::YearQuarterMonthDay,_=>Self::None,
     } }
     fn label(self)->&'static str { match self {
         Self::None=>"无 / None",Self::Year=>"年 / Year",Self::Quarter=>"季度 / Quarter",Self::Month=>"月 / Month",
-        Self::YearMonth=>"年→月 / Year → Month",Self::YearQuarter=>"年→季度 / Year → Quarter",Self::QuarterMonth=>"季度→月 / Quarter → Month",Self::YearQuarterMonth=>"年→季度→月 / Year → Quarter → Month",Self::Numeric=>"数值区间 / Numeric ranges",
+        Self::Day=>"日（月-日）/ Day (month-day)",Self::YearMonth=>"年→月 / Year → Month",Self::YearQuarter=>"年→季度 / Year → Quarter",Self::QuarterMonth=>"季度→月 / Quarter → Month",
+        Self::YearDay=>"年→日（月-日）/ Year → Day (month-day)",Self::QuarterDay=>"季度→日（月-日）/ Quarter → Day (month-day)",Self::MonthDay=>"月→日（月-日）/ Month → Day (month-day)",
+        Self::YearQuarterMonth=>"年→季度→月 / Year → Quarter → Month",Self::YearQuarterDay=>"年→季度→日（月-日）/ Year → Quarter → Day (month-day)",Self::YearMonthDay=>"年→月→日（月-日）/ Year → Month → Day (month-day)",Self::QuarterMonthDay=>"季度→月→日（月-日）/ Quarter → Month → Day (month-day)",Self::YearQuarterMonthDay=>"年→季度→月→日（月-日）/ Year → Quarter → Month → Day (month-day)",Self::Numeric=>"数值区间 / Numeric ranges",
     } }
 }
 fn replace_axis_fields(axis:&mut Vec<usize>,remove:&BTreeSet<usize>,insert:&[usize])->bool {
@@ -142,7 +145,7 @@ fn toggle_pivot_field(spec:&mut PivotSpec,field:usize,axis:usize,layout:&pivot::
     else {let active=match axis{0=>spec.rows.contains(&field),1=>spec.columns.contains(&field),_=>spec.filters.iter().any(|filter|filter.field==field)};spec.rows.retain(|&value|value!=field);spec.columns.retain(|&value|value!=field);spec.filters.retain(|filter|filter.field!=field);if !active {match axis{0=>spec.rows.push(field),1=>spec.columns.push(field),_=>spec.filters.push(PivotFilter {field,included:None})}}}
     Ok(())
 }
-fn date_unit_title(unit:DateUnit)->&'static str { match unit {DateUnit::Years=>"年 / Year",DateUnit::Quarters=>"季度 / Quarter",DateUnit::Months=>"月 / Month"} }
+fn date_unit_title(unit:DateUnit)->&'static str { match unit {DateUnit::Years=>"年 / Year",DateUnit::Quarters=>"季度 / Quarter",DateUnit::Months=>"月 / Month",DateUnit::Days=>"日（月-日）/ Day (month-day)"} }
 fn pivot_field_title(field:usize,headers:&[String],raw_headers:&[String],layout:&pivot::LogicalFields)->String {
     layout.unit_for_field(field).map(|unit|format!("{} · {}",date_unit_title(unit),layout.group_base.and_then(|base|raw_headers.get(base)).map(String::as_str).unwrap_or("Date"))).or_else(||(layout.numeric_field==Some(field)).then(||format!("Numeric range · {}",layout.group_base.and_then(|base|raw_headers.get(base)).map(String::as_str).unwrap_or("Value")))).unwrap_or_else(||headers.get(field).cloned().unwrap_or_default())
 }
@@ -337,7 +340,7 @@ impl SheetView {
         let field_query=d.fields_search.read(cx).text.to_lowercase();let selected_mode=d.mode;let mut modes=div().flex().flex_wrap().gap(px(4.));
         for (i,mode) in DATE_GROUP_MODES.into_iter().enumerate() {
             let selected=mode==selected_mode;let disabled=mode==DateGroupMode::Numeric&&!d.numeric_group_allowed;
-            let chip=crate::fd::chip(("pivot-group-mode",i),bi(mode.label()),selected,fam).when(!disabled,|c|c.on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {if mode==DateGroupMode::Numeric{d.mode=mode;d.error=None;}else{let result=change_date_group(&d.spec,&d.raw_headers,&d.data,d.group_base,mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.mode=mode;d.error=None;},Err(e)=>d.error=Some(e)}}}cx.notify();}))).when(disabled,|c|c.opacity(0.5));modes=modes.child(chip);
+            let chip=crate::fd::chip(("pivot-group-mode",i),bi(mode.label()),selected,fam).debug_selector(||format!("pivot-group-mode-{i}")).when(!disabled,|c|c.on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {if mode==DateGroupMode::Numeric{d.mode=mode;d.error=None;}else{let result=change_date_group(&d.spec,&d.raw_headers,&d.data,d.group_base,mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.mode=mode;d.error=None;},Err(e)=>d.error=Some(e)}}}cx.notify();}))).when(disabled,|c|c.opacity(0.5));modes=modes.child(chip);
         }
         let matching_bases=d.raw_headers.iter().enumerate().filter(|(_,header)|header.to_lowercase().contains(&field_query)).map(|(i,_)|i).collect::<Vec<_>>();let mut base_indices=Vec::new();
         if d.group_base<d.raw_headers.len() {base_indices.push(d.group_base);}
@@ -349,7 +352,7 @@ impl SheetView {
         let mut grouping=div().flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(4.)).border_1().border_color(fluent::divider())
             .child(crate::fd::field(if d.mode==DateGroupMode::Numeric{tr("数值字段","Numeric field")}else{tr("日期字段","Date field")},bases)).children(base_notice.map(crate::fd::hint))
             .child(crate::fd::field(tr("分组方式","Group by"),modes))
-            .child(crate::fd::hint(if d.mode==DateGroupMode::Numeric{tr("数值必须为有限十进制数；空白起点/终点分别自动取源最小值/最大值。桶为左闭右开，最后一桶包含终点。","Values must be finite decimals. Blank start/end use the source minimum/maximum independently. Buckets are left-closed/right-open; the final bucket includes the end.")}else{tr("仅支持 1900 日期系统的整数日期，不支持空白、带时间的值和虚构日期 1900-02-29。只按月分组会合并不同年份。","Only whole dates in the 1900 date system; no blanks, times or the fictitious 1900-02-29. Grouping by month alone merges years.")}));
+            .child(crate::fd::hint(if d.mode==DateGroupMode::Numeric{tr("数值必须为有限十进制数；空白起点/终点分别自动取源最小值/最大值。桶为左闭右开，最后一桶包含终点。","Values must be finite decimals. Blank start/end use the source minimum/maximum independently. Buckets are left-closed/right-open; the final bucket includes the end.")}else{tr("仅支持 1900 日期系统的整数日期，不支持空白、带时间的值和虚构日期 1900-02-29。日（月-日）会合并不同年份的相同月日，可加年份区分；不支持每N天、ISO周或时间分组。","Only whole dates in the 1900 date system; no blanks, times or fictitious 1900-02-29. Day (month-day) combines the same month/day across years; add Year to distinguish them. Multi-day, ISO-week and time grouping are not supported.")}));
         if !d.numeric_group_allowed {grouping=grouping.child(crate::fd::hint(tr("外来透视表暂不支持数值区间分组；请从源数据新建透视表。","Numeric grouping is not supported for imported pivots yet; create a new pivot from source data.")));}
         if d.mode==DateGroupMode::Numeric {
             grouping=grouping.child(div().flex().flex_wrap().gap(px(8.)).child(div().flex_1().min_w_0().child(crate::fd::field(tr("起点（空=自动）","Start (blank=auto)"),crate::fd::input(&d.numeric_start)))).child(div().flex_1().min_w_0().child(crate::fd::field(tr("终点（空=自动）","End (blank=auto)"),crate::fd::input(&d.numeric_end)))).child(div().flex_1().min_w_0().child(crate::fd::field(tr("步长","Interval"),crate::fd::input(&d.numeric_interval)))));
@@ -475,6 +478,12 @@ mod tests {
         assert_eq!(DateGroupMode::from_spec(&spec),DateGroupMode::QuarterMonth);assert!(DATE_GROUP_MODES.contains(&DateGroupMode::QuarterMonth));assert_eq!(DateGroupMode::QuarterMonth.units(),Some(vec![DateUnit::Quarters,DateUnit::Months]));
     }
     #[test]
+    fn date_group_mode_mappings_cover_every_engine_hierarchy() {
+        let modes=DATE_GROUP_MODES.iter().copied().filter(|mode|mode.units().is_some()).collect::<Vec<_>>();assert_eq!(modes.len(),15);
+        for mode in modes {let units=mode.units().unwrap();let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:units.clone(),bounds:None});assert_eq!(DateGroupMode::from_spec(&spec),mode,"{units:?}");}
+        assert_eq!(DateGroupMode::Day.label(),"日（月-日）/ Day (month-day)");assert_eq!(DateGroupMode::MonthDay.units(),Some(vec![DateUnit::Months,DateUnit::Days]));assert_eq!(DateGroupMode::YearMonthDay.units(),Some(vec![DateUnit::Years,DateUnit::Months,DateUnit::Days]));assert_eq!(DateGroupMode::YearQuarterMonthDay.units(),Some(vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months,DateUnit::Days]));
+    }
+    #[test]
     fn date_group_mode_split_axes_and_measure_base_are_rejected_atomically() {
         let data=pivot_data();let headers=raw_headers(&data);let mut spec=pivot_spec();spec.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months],bounds:Some((45292,45658))});spec.rows=vec![0];spec.columns=vec![3];
         let before=spec.clone();assert!(change_date_group(&spec,&headers,&data,0,DateGroupMode::Year).unwrap_err().contains("split across Rows"));assert_eq!(spec,before);
@@ -504,6 +513,16 @@ mod tests {
         cx.update(|w,a|view.update(a,|v,cx|if let Some(Dlg::Pivot(d))=&v.dlg {w.focus(&d.numeric_start.focus_handle(cx));}));cx.simulate_keystrokes("escape");cx.update(|w,a|w.draw(a).clear());view.update(cx,|v,_|{assert!(v.dlg.is_none());assert_eq!(v.wb.model.to_bytes(),prior.0);assert_eq!(v.wb.pivots,prior.1);});
         cx.update(|w,a|view.update(a,|v,cx|{v.wb.model.set_selected_sheet(0).unwrap();v.wb.select((1,1),(3,2));v.open_pivot(w,cx);}));cx.update(|w,a|w.draw(a).clear());assert!(view.update(cx,|v,_|v.dlg.is_some()),"third pivot dialog did not open");cx.update(|w,a|{view.update(a,|v,cx|{if let Some(Dlg::Pivot(d))=&mut v.dlg {d.mode=DateGroupMode::Numeric;d.numeric_start.update(cx,|f,cx|f.set_text("0",cx));d.numeric_end.update(cx,|f,cx|f.set_text("0.3",cx));d.numeric_interval.update(cx,|f,cx|f.set_text("0.1",cx));w.focus(&d.numeric_start.focus_handle(cx));}});});cx.update(|w,a|w.draw(a).clear());view.update(cx,|v,_|if let Some(Dlg::Pivot(d))=&mut v.dlg {let (spec,layout)=change_date_group(&d.spec,&d.raw_headers,&d.data,d.group_base,DateGroupMode::None).unwrap();d.spec=spec;d.layout=layout;d.mode=DateGroupMode::None;});cx.update(|w,a|w.draw(a).clear());
         submit_numeric(&view,cx);view.update(cx,|v,_|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("hidden-field submit closed dialog")};assert_eq!(d.mode,DateGroupMode::None);assert!(d.spec.numeric_group.is_none());});submit_source(&view,cx);assert!(view.update(cx,|v,_|v.wb.pivots.last().unwrap().spec.numeric_group.is_none()));
+    }
+    #[gpui::test]
+    fn calendar_day_group_window_modes_error_and_escape_are_safe(cx:&mut gpui::TestAppContext) {
+        use super::super::{Dlg,SheetView};use gpui::{px,size,Focusable,Modifiers,VisualTestContext};use pureoffice_sheet::Workbook;
+        fn selector(mode:DateGroupMode)->&'static str {match mode {DateGroupMode::None=>"pivot-group-mode-0",DateGroupMode::Day=>"pivot-group-mode-4",DateGroupMode::MonthDay=>"pivot-group-mode-10",DateGroupMode::YearMonthDay=>"pivot-group-mode-13",DateGroupMode::YearQuarterMonthDay=>"pivot-group-mode-15",_=>panic!("unexpected mode {mode:?}")}}
+        fn click_mode(cx:&mut VisualTestContext,mode:DateGroupMode){let bounds=cx.debug_bounds(selector(mode)).unwrap_or_else(||panic!("missing visible {mode:?} chip"));cx.simulate_click(bounds.center(),Modifiers::default());cx.update(|window,app|window.draw(app).clear());}
+        cx.update(super::super::bind_keys);let mut wb=Workbook::new("Calendar day UI");wb.fill(0,&[vec!["Date".into(),"Amount".into()],vec!["45292".into(),"10".into()],vec!["45350".into(),"20".into()],vec!["45351".into(),"30".into()],vec!["45352".into(),"40".into()]]).unwrap();let (view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Calendar day UI".into(),window,cx));cx.simulate_resize(size(px(1500.),px(1000.)));cx.update(|window,app|window.draw(app).clear());cx.update(|window,app|view.update(app,|v,cx|{v.wb.select((1,1),(5,2));v.open_pivot(window,cx);}));cx.update(|window,app|window.draw(app).clear());
+        for mode in [DateGroupMode::Day,DateGroupMode::MonthDay,DateGroupMode::YearMonthDay,DateGroupMode::YearQuarterMonthDay] {let b=cx.debug_bounds(selector(mode)).unwrap_or_else(||panic!("missing {mode:?} chip"));assert!(b.origin.x>=px(0.)&&b.origin.y>=px(0.)&&b.origin.x+b.size.width<=px(1500.)&&b.origin.y+b.size.height<=px(1000.),"{mode:?} chip is clipped: {b:?}");}
+        click_mode(cx,DateGroupMode::Day);view.update(cx,|v,_|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("day switch closed dialog")};assert_eq!(d.spec.date_group.as_ref().unwrap().units,vec![DateUnit::Days]);assert_eq!(d.mode,DateGroupMode::Day);});click_mode(cx,DateGroupMode::MonthDay);view.update(cx,|v,_|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("month-day switch closed dialog")};assert_eq!(d.spec.date_group.as_ref().unwrap().units,vec![DateUnit::Months,DateUnit::Days]);assert_eq!(d.mode,DateGroupMode::MonthDay);});click_mode(cx,DateGroupMode::YearMonthDay);view.update(cx,|v,_|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("year-month-day switch closed dialog")};assert_eq!(d.spec.date_group.as_ref().unwrap().units,vec![DateUnit::Years,DateUnit::Months,DateUnit::Days]);assert_eq!(d.mode,DateGroupMode::YearMonthDay);});click_mode(cx,DateGroupMode::YearQuarterMonthDay);view.update(cx,|v,_|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("four-level switch closed dialog")};assert_eq!(d.spec.date_group.as_ref().unwrap().units,vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months,DateUnit::Days]);assert_eq!(d.mode,DateGroupMode::YearQuarterMonthDay);});click_mode(cx,DateGroupMode::None);
+        view.update(cx,|v,cx|{v.wb.model.set_user_input(0,2,1,"60").unwrap();v.load_pivot_fields(cx);});cx.update(|window,app|window.draw(app).clear());click_mode(cx,DateGroupMode::Day);let before_cancel=view.update(cx,|v,cx|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("invalid day group closed dialog")};assert!(d.error.as_deref().is_some_and(|e|e.contains("fictitious")||e.contains("integer")),"unexpected day-group error: {:?}",d.error);assert!(d.spec.date_group.is_none());(v.wb.model.to_bytes(),v.wb.pivots.clone(),d.source.focus_handle(cx))});assert!(before_cancel.1.is_empty());cx.update(|window,_app|{window.focus(&before_cancel.2);});cx.simulate_keystrokes("escape");cx.update(|window,app|window.draw(app).clear());view.update(cx,|v,_|{assert!(v.dlg.is_none());assert_eq!(v.wb.model.to_bytes(),before_cancel.0);assert_eq!(v.wb.pivots,before_cancel.1);});
     }
     #[test]
     fn reload_rebinds_group_units_and_raw_selections_by_header() {

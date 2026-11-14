@@ -5,7 +5,7 @@ use num_bigint::{BigInt, Sign};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MANIFEST: &str = "xl/pureoffice/pivots.json";
+pub(super) const MANIFEST: &str = "xl/pureoffice/pivots.json";
 const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 #[path="pivot_foreign.rs"]
 mod foreign;
@@ -22,11 +22,11 @@ pub struct PivotValue { pub field:usize,pub aggregate:Aggregate }
 #[derive(Clone, Debug, PartialEq)]
 pub struct PivotFilter { pub field:usize,pub included:Option<Vec<Value>> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DateUnit { Years, Quarters, Months }
+pub enum DateUnit { Years, Quarters, Months, Days }
 impl DateUnit {
-    fn ooxml(self)->&'static str { match self {Self::Years=>"years",Self::Quarters=>"quarters",Self::Months=>"months"} }
-    pub fn label(self)->&'static str { match self {Self::Years=>"Year",Self::Quarters=>"Quarter",Self::Months=>"Month"} }
-    fn rank(self)->u8 { match self {Self::Years=>0,Self::Quarters=>1,Self::Months=>2} }
+    fn ooxml(self)->&'static str { match self {Self::Years=>"years",Self::Quarters=>"quarters",Self::Months=>"months",Self::Days=>"days"} }
+    pub fn label(self)->&'static str { match self {Self::Years=>"Year",Self::Quarters=>"Quarter",Self::Months=>"Month",Self::Days=>"Day"} }
+    fn rank(self)->u8 { match self {Self::Years=>0,Self::Quarters=>1,Self::Months=>2,Self::Days=>3} }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DateGrouping { pub field:usize,pub units:Vec<DateUnit>,pub bounds:Option<(i32,i32)> }
@@ -171,14 +171,15 @@ fn group_items(unit:DateUnit,bounds:(i32,i32))->Vec<String> {
         DateUnit::Years=>for year in start.0..=end.0 {out.push(format!("{year:04}"));},
         DateUnit::Quarters=>out.extend((1..=4).map(|n|format!("Q{n}"))),
         DateUnit::Months=>out.extend((1..=12).map(|n|format!("{n:02}"))),
+        DateUnit::Days=>for (month,count) in [31,29,31,30,31,30,31,31,30,31,30,31].into_iter().enumerate() {for day in 1..=count {out.push(format!("{:02}-{day:02}",month+1));}},
     }
     out.push(format!(">{}",iso_date(bounds.1)));out
 }
 fn date_bucket(serial:i32,unit:DateUnit,bounds:(i32,i32))->String {
     if serial<bounds.0 {return format!("<{}",iso_date(bounds.0));}
     if serial>bounds.1 {return format!(">{}",iso_date(bounds.1));}
-    let (year,month,_)=date_parts(serial);
-    match unit {DateUnit::Years=>format!("{year:04}"),DateUnit::Quarters=>format!("Q{}",(month-1)/3+1),DateUnit::Months=>format!("{month:02}")}
+    let (year,month,day)=date_parts(serial);
+    match unit {DateUnit::Years=>format!("{year:04}"),DateUnit::Quarters=>format!("Q{}",(month-1)/3+1),DateUnit::Months=>format!("{month:02}"),DateUnit::Days=>format!("{month:02}-{day:02}")}
 }
 fn numeric_group_bucket(value:&ExactDecimal,group:&PreparedNumericGroup)->Result<String,Error> {
     if value.compare(&group.start)==std::cmp::Ordering::Less {return Ok(group.items[0].clone());}
@@ -227,7 +228,7 @@ fn prepare_fields(data:&[Vec<Value>],group:Option<&DateGrouping>,numeric:Option<
     if group.is_some()&&numeric.is_some(){return Err(fail("Date and numeric grouping are mutually exclusive"));}
     let extra=if let Some(g)=group {
         if g.field>=raw_width {return Err(fail("Date grouping base field is out of range"));}
-        if g.units.is_empty()||g.units.len()>3||g.units.windows(2).any(|w|w[0].rank()>=w[1].rank()) {return Err(fail("Date grouping units must be unique and ordered Year, Quarter, Month"));}
+        if g.units.is_empty()||g.units.len()>4||g.units.windows(2).any(|w|w[0].rank()>=w[1].rank()) {return Err(fail("Date grouping units must be unique and ordered Year, Quarter, Month, Day"));}
         if let Some((a,b))=g.bounds&&(valid_date_serial(f64::from(a)).is_none()||valid_date_serial(f64::from(b)).is_none()||a>b) {return Err(fail("Date grouping bounds must be valid inclusive 1900-system dates"));}
         g.units.len()-1
     }else{0};
@@ -483,21 +484,27 @@ pub fn read(pkg: &Package) -> Vec<Pivot> {
 }
 fn read_manifest(pkg:&Package)->Vec<Pivot> {
     let Some(v) = pkg.text(MANIFEST).and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return vec![] };
-    v.as_array().into_iter().flatten().filter_map(|p| {
+    let Some(entries)=v.as_array() else {return vec![]};let mut part_counts=BTreeMap::new();for entry in entries {if let Some(part)=entry["part"].as_str(){*part_counts.entry(part.to_string()).or_insert(0usize)+=1;}}
+    entries.iter().filter_map(|p| {
+        let part=p["part"].as_str()?;if part_counts.get(part)!=Some(&1){return None;}
         let a = p["range"].as_array()?; if a.len() != 4 { return None; }
         let range = (i32::try_from(a[0].as_i64()?).ok()?, i32::try_from(a[1].as_i64()?).ok()?, i32::try_from(a[2].as_i64()?).ok()?, i32::try_from(a[3].as_i64()?).ok()?);
         let index=|v:&Value|usize::try_from(v.as_u64()?).ok();
         let (rows,columns,values,filters)=if p.get("version").is_some() {
-            if !matches!(p["version"].as_u64(),Some(2..=4)) { return None; }
+            if !matches!(p["version"].as_u64(),Some(2..=5)) { return None; }
             let fields=|v:&Value|v.as_array()?.iter().map(index).collect::<Option<Vec<_>>>();
             let values=p["values"].as_array()?.iter().map(|v|Some(PivotValue { field:index(&v["field"])?,aggregate:Aggregate::of(v["aggregate"].as_str()?)? })).collect::<Option<Vec<_>>>()?;
             let filters=p["filters"].as_array()?.iter().map(|v|Some(PivotFilter { field:index(&v["field"])?,included:if v["included"].is_null() { None } else { Some(v["included"].as_array()?.clone()) } })).collect::<Option<Vec<_>>>()?;
             (fields(&p["rows"])?,fields(&p["columns"])?,values,filters)
         } else { (vec![index(&p["row"])?],index(&p["column"]).into_iter().collect(),vec![PivotValue { field:index(&p["value"])?,aggregate:Aggregate::of(p["aggregate"].as_str()?)? }],vec![]) };
         if p["version"].as_u64()==Some(4)&&p.get("date_group").is_some_and(|v|!v.is_null()){return None;}
-        let date_group=if p["version"].as_u64()==Some(3) {let v=p.get("date_group")?;if v.is_null(){None}else{Some(parse_date_group(v)?)} }else{None};
+        let date_group=match p["version"].as_u64() {
+            Some(3)=>{let v=p.get("date_group")?;if v.is_null(){None}else{Some(parse_date_group(v,false)?)}},
+            Some(5)=>{let allowed=["version","part","source","target","range","rows","columns","values","filters","date_group","snapshot"];if p.as_object()?.keys().any(|key|!allowed.contains(&key.as_str()))||p.get("numeric_group").is_some(){return None;}let group=parse_date_group(p.get("date_group")?,true)?;if !group.units.contains(&DateUnit::Days){return None;}Some(group)},
+            _=>None,
+        };
         let numeric_group=if p["version"].as_u64()==Some(4) {Some(parse_numeric_group(p.get("numeric_group")?)?)}else{None};
-        if p["version"].as_u64()==Some(4)&&date_group.is_some(){return None;}
+        if p["version"].as_u64()==Some(4)&&date_group.is_some()||p["version"].as_u64()==Some(5)&&numeric_group.is_some(){return None;}
         let mut spec=PivotSpec { source:p["source"].as_str()?.into(),target:p["target"].as_str()?.into(),range,rows,columns,values,filters,date_group,numeric_group };
         normalize_spec(&mut spec).ok()?;
         let snapshot: Vec<Vec<Value>> = serde_json::from_value(p["snapshot"].clone()).ok()?;
@@ -506,9 +513,16 @@ fn read_manifest(pkg:&Package)->Vec<Pivot> {
         Some(Pivot { part, spec, snapshot,foreign:None })
     }).collect()
 }
-fn parse_date_group(v:&Value)->Option<DateGrouping> {
+pub(super) fn manifest_claims(pkg:&Package)->(BTreeSet<String>,BTreeSet<String>,bool) {
+    let valid=read_manifest(pkg).into_iter().map(|pivot|pivot.part).collect::<BTreeSet<_>>();if !pkg.has(MANIFEST){return (valid,BTreeSet::new(),false);}
+    let Some(text)=pkg.text(MANIFEST) else {return (valid,BTreeSet::new(),true)};let Ok(value)=serde_json::from_str::<Value>(&text) else {return (valid,BTreeSet::new(),true)};let Some(entries)=value.as_array() else {return (valid,BTreeSet::new(),true)};
+    let mut invalid=BTreeSet::new();let mut unlocatable=false;for entry in entries {if let Some(part)=entry.get("part").and_then(Value::as_str){if !valid.contains(part){invalid.insert(part.to_string());}}else{unlocatable=true;}}
+    (valid,invalid,unlocatable)
+}
+fn parse_date_group(v:&Value,allow_days:bool)->Option<DateGrouping> {
+    if allow_days&&v.as_object()?.len()!=3{return None;}
     let field=usize::try_from(v.get("field")?.as_u64()?).ok()?;
-    let units=v.get("units")?.as_array()?.iter().map(|u|match u.as_str()? {"years"=>Some(DateUnit::Years),"quarters"=>Some(DateUnit::Quarters),"months"=>Some(DateUnit::Months),_=>None}).collect::<Option<Vec<_>>>()?;
+    let units=v.get("units")?.as_array()?.iter().map(|u|match u.as_str()? {"years"=>Some(DateUnit::Years),"quarters"=>Some(DateUnit::Quarters),"months"=>Some(DateUnit::Months),"days" if allow_days=>Some(DateUnit::Days),_=>None}).collect::<Option<Vec<_>>>()?;
     let bounds=if v.get("bounds")?.is_null(){None}else{let a=v["bounds"].as_array()?;if a.len()!=2{return None;}Some((i32::try_from(a[0].as_i64()?).ok()?,i32::try_from(a[1].as_i64()?).ok()?))};
     Some(DateGrouping {field,units,bounds})
 }
@@ -569,7 +583,7 @@ pub fn apply(pkg: &mut Package, wb: &Workbook) {
         pkg.put(&records,rec,Some("application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"));
         let pivot=if p.foreign.is_some() {foreign::merge_root(pkg.text(&p.part).as_deref(),&pivot,true)}else{pivot};pkg.put(&p.part,pivot,Some("application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"));
         if p.foreign.is_some() {continue;}
-        let s = &p.spec;let version=if s.numeric_group.is_some(){4}else if s.date_group.is_some(){3}else{2};let mut entry=json!({"version":version,"part":p.part,"source":s.source,"target":s.target,"range":[s.range.0,s.range.1,s.range.2,s.range.3],"rows":s.rows,"columns":s.columns,"values":s.values.iter().map(|v|json!({"field":v.field,"aggregate":v.aggregate.name()})).collect::<Vec<_>>(),"filters":s.filters.iter().map(|f|json!({"field":f.field,"included":f.included})).collect::<Vec<_>>(),"snapshot":p.snapshot});if let Some(g)=&s.date_group {entry["date_group"]=json!({"field":g.field,"units":g.units.iter().map(|u|u.ooxml()).collect::<Vec<_>>(),"bounds":g.bounds.map(|(a,b)|vec![a,b])});}
+        let s = &p.spec;let version=if s.numeric_group.is_some(){4}else if s.date_group.as_ref().is_some_and(|g|g.units.contains(&DateUnit::Days)){5}else if s.date_group.is_some(){3}else{2};let mut entry=json!({"version":version,"part":p.part,"source":s.source,"target":s.target,"range":[s.range.0,s.range.1,s.range.2,s.range.3],"rows":s.rows,"columns":s.columns,"values":s.values.iter().map(|v|json!({"field":v.field,"aggregate":v.aggregate.name()})).collect::<Vec<_>>(),"filters":s.filters.iter().map(|f|json!({"field":f.field,"included":f.included})).collect::<Vec<_>>(),"snapshot":p.snapshot});if let Some(g)=&s.date_group {entry["date_group"]=json!({"field":g.field,"units":g.units.iter().map(|u|u.ooxml()).collect::<Vec<_>>(),"bounds":g.bounds.map(|(a,b)|vec![a,b])});}
         if let Some(g)=&s.numeric_group {entry["numeric_group"]=json!({"field":g.field,"interval":g.interval,"start":g.start,"end":g.end});}manifest.push(entry);
     }
     if manifest.is_empty() {pkg.remove(MANIFEST);}else{pkg.put(MANIFEST,json!(manifest).to_string(),Some("application/json"));}
@@ -825,6 +839,34 @@ mod tests {
         s.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Months],bounds:None});s.rows=vec![0];assert_eq!(summarize(&data,&s).unwrap()[1],vec![json!("01"),json!(80.)]);
     }
     #[test]
+    fn calendar_day_groups_use_the_full_month_day_domain() {
+        let data=vec![vec![json!("Date"),json!("Amount"),json!("Region")],vec![json!(44927),json!(2),json!("A")],vec![json!(45292),json!(3),json!("A")],vec![json!(45350),json!(5),json!("B")],vec![json!(45351),json!(7),json!("B")],vec![json!(45352),json!(11),json!("A")],vec![json!(44986),json!(13),json!("B")],vec![json!(45658),json!(17),json!("A")]];
+        let domain=group_items(DateUnit::Days,(1,MAX_DATE_SERIAL));assert_eq!(domain.len(),368);assert_eq!(domain[1],"01-01");assert_eq!(domain[59],"02-28");assert_eq!(domain[60],"02-29");assert_eq!(domain[61],"03-01");assert_eq!(domain[366],"12-31");assert!(domain[0].starts_with('<')&&domain[367].starts_with('>'));
+        assert_eq!(date_bucket(44927,DateUnit::Days,(1,MAX_DATE_SERIAL)),"01-01");assert_eq!(date_bucket(45292,DateUnit::Days,(1,MAX_DATE_SERIAL)),"01-01");assert_eq!(date_bucket(45658,DateUnit::Days,(1,MAX_DATE_SERIAL)),"01-01");assert_eq!(date_bucket(45351,DateUnit::Days,(1,MAX_DATE_SERIAL)),"02-29");assert_eq!(date_bucket(44986,DateUnit::Days,(1,MAX_DATE_SERIAL)),"03-01");assert_eq!(date_bucket(45352,DateUnit::Days,(1,MAX_DATE_SERIAL)),"03-01");assert_eq!(date_bucket(59,DateUnit::Days,(1,MAX_DATE_SERIAL)),"02-28");assert_eq!(valid_date_serial(60.),None);assert_eq!(date_bucket(61,DateUnit::Days,(1,MAX_DATE_SERIAL)),"03-01");assert_eq!(date_bucket(MAX_DATE_SERIAL,DateUnit::Days,(1,MAX_DATE_SERIAL)),"12-31");assert_eq!(date_bucket(45350,DateUnit::Days,(45351,45352)),"<2024-02-29");assert_eq!(date_bucket(45353,DateUnit::Days,(45351,45352)),">2024-03-01");
+        let mut s=spec();s.range=(1,1,8,3);s.columns.clear();s.rows=vec![0];s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum},PivotValue {field:1,aggregate:Aggregate::Count}];s.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Days],bounds:None});let out=summarize(&data,&s).unwrap();let jan=out.iter().find(|row|row.first()==Some(&json!("01-01"))).unwrap();assert_eq!(jan[1],json!(22.));assert_eq!(jan[2],json!(3));let feb28=out.iter().find(|row|row.first()==Some(&json!("02-28"))).unwrap();assert_eq!(feb28[1],json!(5.));let feb29=out.iter().find(|row|row.first()==Some(&json!("02-29"))).unwrap();assert_eq!(feb29[1],json!(7.));let mar1=out.iter().find(|row|row.first()==Some(&json!("03-01"))).unwrap();assert_eq!(mar1[1],json!(24.));let mut fractional=data.clone();fractional[2][0]=json!(45351.5);assert_eq!(valid_date_serial(45351.5),None);assert!(summarize(&fractional,&s).is_err());
+        s.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months,DateUnit::Days],bounds:None});s.rows=vec![4,3,0];let hierarchical=summarize(&data,&s).unwrap();assert!(hierarchical.iter().any(|r|r.first()==Some(&json!("2024"))&&r[1]==json!("01")&&r[2]==json!("01-01")&&r[3]==json!(3.)),"{hierarchical:?}");assert!(hierarchical.iter().any(|r|r.first()==Some(&json!("2025"))&&r[1]==json!("01")&&r[2]==json!("01-01")&&r[3]==json!(17.)),"{hierarchical:?}");
+        s.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months,DateUnit::Days],bounds:None});s.rows=vec![5,4,3,0];let fields=logical_fields(&data,s.date_group.as_ref()).unwrap();assert_eq!(fields.field_for_unit(DateUnit::Days),Some(0));assert_eq!(fields.field_for_unit(DateUnit::Months),Some(3));assert_eq!(fields.field_for_unit(DateUnit::Quarters),Some(4));assert_eq!(fields.field_for_unit(DateUnit::Years),Some(5));s.rows=vec![2];s.columns=vec![5,4,3,0];assert!(summarize(&data,&s).is_ok());let mut invalid=s.clone();invalid.values=vec![PivotValue {field:0,aggregate:Aggregate::Count}];assert!(summarize(&data,&invalid).is_err());invalid=s.clone();invalid.filters=vec![PivotFilter {field:5,included:None}];assert!(summarize(&data,&invalid).is_err());
+    }
+    #[test]
+    fn calendar_day_manifest_v5_round_trips_raw_cache_and_row_item_indices() {
+        let mut wb=Workbook::new("Calendar days");wb.fill(0,&[vec!["Date".into(),"Amount".into()],vec!["44927".into(),"2".into()],vec!["45292".into(),"3".into()],vec!["45350".into(),"5".into()],vec!["45351".into(),"7".into()],vec!["45352".into(),"11".into()],vec!["44986".into(),"13".into()],vec!["45658".into(),"17".into()]]).unwrap();let mut s=spec();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,8,2);s.rows=vec![0];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Days],bounds:None});wb.create_pivot(s.clone()).unwrap();
+        let first=wb.save(pureoffice_opc::FileKind::Xlsx).unwrap();let pkg=Package::read(&first).unwrap();let manifest=serde_json::from_str::<Value>(&pkg.text(MANIFEST).unwrap()).unwrap();assert_eq!(manifest[0]["version"],json!(5));assert_eq!(manifest[0]["date_group"]["units"],json!(["days"]));let cache=xml::parse(&pkg.text("xl/pivotCache/pureofficeCache1.xml").unwrap()).unwrap();let fields=cache.child("cacheFields").unwrap();let date_field=&fields.children[0];let shared=date_field.child("sharedItems").unwrap();assert_eq!(shared.attr("count"),Some("7"));assert_eq!(shared.children.iter().filter(|n|n.name=="d").count(),7);let group=date_field.child("fieldGroup").unwrap();let range=group.child("rangePr").unwrap();assert_eq!(range.attr("groupBy"),Some("days"));assert_eq!(range.attr("groupInterval"),None);let items=group.child("groupItems").unwrap();assert_eq!(items.attr("count"),Some("368"));assert_eq!(items.children[60].attr("v"),Some("02-29"));assert_eq!(items.children[61].attr("v"),Some("03-01"));let records=xml::parse(&pkg.text("xl/pivotCache/pureofficeRecords1.xml").unwrap()).unwrap();assert_eq!(records.children.len(),7);assert!(records.children.iter().all(|record|record.children.len()==2));let pivot=xml::parse(&pkg.text("xl/pivotTables/pureofficePivot1.xml").unwrap()).unwrap();let row_items=pivot.child("rowItems").unwrap();let refs=row_items.children.iter().flat_map(|item|item.children.iter()).filter_map(|item|item.attr("v")).collect::<BTreeSet<_>>();assert!(refs.contains("1"));assert!(refs.contains("60"));let item_refs=pivot.child("pivotFields").unwrap().children[0].child("items").unwrap().children.iter().filter_map(|item|item.attr("x")).collect::<BTreeSet<_>>();assert!(item_refs.contains("1"));assert!(item_refs.contains("60"));
+        let back=Workbook::open(&first,pureoffice_opc::FileKind::Xlsx,"Calendar days").unwrap();assert_eq!(back.pivots[0].spec.date_group,s.date_group);let second=back.save(pureoffice_opc::FileKind::Xlsx).unwrap();let twice=Workbook::open(&second,pureoffice_opc::FileKind::Xlsx,"Calendar days twice").unwrap();assert_eq!(twice.pivots[0].spec.date_group,s.date_group);assert_eq!(twice.pivots[0].snapshot,back.pivots[0].snapshot);
+    }
+    #[test]
+    fn calendar_day_pivot_mutations_are_atomic_and_history_restorable() {
+        let mut wb=Workbook::new("Calendar day history");wb.fill(0,&[vec!["Date".into(),"Amount".into()],vec!["45292".into(),"10".into()],vec!["45351".into(),"20".into()]]).unwrap();let mut s=spec();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,3,2);s.rows=vec![0];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.date_group=Some(DateGrouping {field:0,units:vec![DateUnit::Days],bounds:None});wb.create_pivot(s.clone()).unwrap();
+        let mut invalid=s.clone();invalid.values=vec![PivotValue {field:0,aggregate:Aggregate::Count}];let model=wb.model.get_model().workbook.clone();let pivots=wb.pivots.clone();assert!(wb.configure_pivot(0,invalid).is_err());assert_eq!(wb.model.get_model().workbook,model);assert_eq!(wb.pivots,pivots);
+        wb.model.set_user_input(0,3,1,"60").unwrap();let failed_model=wb.model.get_model().workbook.clone();let failed_pivots=wb.pivots.clone();assert!(wb.refresh_pivot(0).is_err());assert_eq!(wb.model.get_model().workbook,failed_model);assert_eq!(wb.pivots,failed_pivots);wb.model.set_user_input(0,3,1,"45351").unwrap();
+        let mut history=crate::history::WorkbookHistory::new(&wb);let mut changed=wb.pivots[0].spec.clone();changed.date_group.as_mut().unwrap().units=vec![DateUnit::Years,DateUnit::Months,DateUnit::Days];changed.rows=vec![3,2,0];wb.configure_pivot(0,changed).unwrap();history.record(&wb);history.undo(&mut wb).unwrap();assert_eq!(wb.pivots[0].spec.date_group,s.date_group);history.redo(&mut wb).unwrap();assert_eq!(wb.pivots[0].spec.date_group.as_ref().unwrap().units,vec![DateUnit::Years,DateUnit::Months,DateUnit::Days]);
+        let mut bad=Workbook::new("Invalid day create");bad.fill(0,&[vec!["Date".into(),"Amount".into()],vec!["60".into(),"1".into()]]).unwrap();let before=bad.model.get_model().workbook.clone();let mut bad_spec=s.clone();bad_spec.source=bad.sheet_name(0).unwrap();bad_spec.range=(1,1,2,2);assert!(bad.create_pivot(bad_spec).is_err());assert!(bad.pivots.is_empty());assert_eq!(bad.sheet_names().len(),1);assert_eq!(bad.model.get_model().workbook,before);
+        let mut deletion=crate::history::WorkbookHistory::new(&wb);wb.remove_pivot(0,true).unwrap();deletion.record(&wb);assert!(wb.pivots.is_empty());let converted=wb.model.get_cell_content(1,2,2).unwrap();assert!(!converted.is_empty());deletion.undo(&mut wb).unwrap();assert_eq!(wb.pivots[0].spec.date_group.as_ref().unwrap().units,vec![DateUnit::Years,DateUnit::Months,DateUnit::Days]);deletion.redo(&mut wb).unwrap();assert!(wb.pivots.is_empty());assert_eq!(wb.model.get_cell_content(1,2,2).unwrap(),converted);
+    }
+    #[test]
+    fn four_level_date_group_respects_logical_cell_budget() {
+        let mut data=Vec::with_capacity(19_001);data.push(vec![json!("Date"),json!("Amount")]);for _ in 0..18_999 {data.push(vec![json!(1),json!(1)]);}data.push(vec![json!(MAX_DATE_SERIAL),json!(1)]);let group=DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months,DateUnit::Days],bounds:None};assert!(logical_fields(&data,Some(&group)).unwrap_err().to_string().contains("100000"));
+    }
+    #[test]
     fn logical_fields_expose_group_units_without_axis_validation() {
         let data=vec![vec![json!("Date"),json!("Amount")],vec![json!(45292),json!(10)]];
         let grouping=DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months],bounds:None};
@@ -892,7 +934,7 @@ mod tests {
         let items=grouped.child("groupItems").unwrap();assert_eq!(items.children.iter().map(|n|n.attr("v").unwrap()).collect::<Vec<_>>(),vec!["<-0.2","[-0.2,-0.1)","[-0.1,0)","[0,0.1)","[0.1,0.2)","[0.2,0.3]",">0.3"]);
         let records=xml::parse(&pkg.text("xl/pivotCache/pureofficeRecords1.xml").unwrap()).unwrap();assert_eq!(records.attr("count"),Some(record_count.as_str()));assert_eq!(records.children.len(),data.len()-1);assert!(records.children.iter().all(|r|r.children.len()==2&&r.children.iter().all(|n|n.name=="x")));assert!(!pkg.text("xl/pivotCache/pureofficeRecords1.xml").unwrap().contains("[-0.2"));
         let back=Workbook::open(&first,pureoffice_opc::FileKind::Xlsx,"Numeric back").unwrap();assert_eq!(back.pivots[0].spec.numeric_group,spec_numeric(&s));assert_eq!(back.pivots[0].snapshot,wb.pivots[0].snapshot);let second=back.save(pureoffice_opc::FileKind::Xlsx).unwrap();let twice=Workbook::open(&second,pureoffice_opc::FileKind::Xlsx,"Numeric twice").unwrap();assert_eq!(twice.pivots[0].spec.numeric_group,back.pivots[0].spec.numeric_group);assert_eq!(twice.pivots[0].snapshot,back.pivots[0].snapshot);
-        for invalid_date in [json!({"field":0,"units":["years"],"bounds":null}),json!("malformed date grouping")] {let mut mixed=Package::read(&first).unwrap();let mut manifest=serde_json::from_str::<Value>(&mixed.text(MANIFEST).unwrap()).unwrap();manifest[0]["date_group"]=invalid_date;mixed.put(MANIFEST,manifest.to_string(),Some("application/json"));let names=["xl/pivotTables/pureofficePivot1.xml","xl/pivotCache/pureofficeCache1.xml","xl/pivotCache/pureofficeRecords1.xml"];let raw=names.map(|name|(name,mixed.text(name).unwrap().to_string()));let readonly=Workbook::open(&mixed.write(),pureoffice_opc::FileKind::Xlsx,"Mixed numeric manifest").unwrap();assert!(readonly.pivots.is_empty());assert!(foreign_warnings(&readonly).iter().any(|w|w.contains("Numeric range grouping")&&w.contains("read-only")));let saved=Package::read(&readonly.save(pureoffice_opc::FileKind::Xlsx).unwrap()).unwrap();for (name,xml) in raw {assert_eq!(saved.text(name).as_deref(),Some(xml.as_str()),"{name}");}}
+        for invalid_date in [json!({"field":0,"units":["years"],"bounds":null}),json!("malformed date grouping")] {let mut mixed=Package::read(&first).unwrap();let mut manifest=serde_json::from_str::<Value>(&mixed.text(MANIFEST).unwrap()).unwrap();manifest[0]["date_group"]=invalid_date;mixed.put(MANIFEST,manifest.to_string(),Some("application/json"));let names=["xl/pivotTables/pureofficePivot1.xml","xl/pivotCache/pureofficeCache1.xml","xl/pivotCache/pureofficeRecords1.xml"];let raw=names.map(|name|(name,mixed.text(name).unwrap().to_string()));let readonly=Workbook::open(&mixed.write(),pureoffice_opc::FileKind::Xlsx,"Mixed numeric manifest").unwrap();assert!(readonly.pivots.is_empty());assert!(foreign_warnings(&readonly).iter().any(|w|w.contains("PureOffice pivot manifest")&&w.contains("preserved read-only")));let saved=Package::read(&readonly.save(pureoffice_opc::FileKind::Xlsx).unwrap()).unwrap();for (name,xml) in raw {assert_eq!(saved.text(name).as_deref(),Some(xml.as_str()),"{name}");}}
         let mut foreign_pkg=Package::read(&first).unwrap();foreign_pkg.remove(MANIFEST);let cache_name="xl/pivotCache/pureofficeCache1.xml";let cache=foreign_pkg.text(cache_name).unwrap().replace(" groupBy=\"range\"","");foreign_pkg.put(cache_name,cache.into_bytes(),None);let parts=["xl/pivotTables/pureofficePivot1.xml",cache_name,"xl/pivotCache/pureofficeRecords1.xml"].map(|name|(name,foreign_pkg.text(name).unwrap().to_string()));let readonly=Workbook::open(&foreign_pkg.write(),pureoffice_opc::FileKind::Xlsx,"Numeric foreign").unwrap();assert!(readonly.pivots.is_empty());let warnings=foreign_warnings(&readonly);assert!(warnings.iter().any(|w|w.contains("Numeric range grouping")&&w.contains("read-only")),"foreign pivot warnings: {warnings:?}");
         let saved=Package::read(&readonly.save(pureoffice_opc::FileKind::Xlsx).unwrap()).unwrap();for (name,xml) in parts{assert_eq!(saved.text(name).as_deref(),Some(xml.as_str()));}
         assert!(readonly.compatibility_report(pureoffice_opc::FileKind::Xls).issues.iter().any(|i|i.code=="sheet.pivots.numeric_group"));
