@@ -185,7 +185,7 @@ mod tests {
     }
 
     fn spec(wb: &Workbook) -> PivotSpec {
-        PivotSpec { source: wb.sheet_name(0).unwrap(), range: (1, 1, 3, 2), rows:vec![0],columns:vec![],values:vec![crate::pivot::PivotValue { field:1,aggregate:Aggregate::Sum }],filters:vec![],date_group:None, target: String::new() }
+        PivotSpec { source: wb.sheet_name(0).unwrap(), range: (1, 1, 3, 2), rows:vec![0],columns:vec![],values:vec![crate::pivot::PivotValue { field:1,aggregate:Aggregate::Sum }],filters:vec![],date_group:None,numeric_group:None, target: String::new() }
     }
 
     #[test]
@@ -237,6 +237,19 @@ mod tests {
         assert!(history.redo(&mut wb).unwrap());
         assert_eq!(wb.model.get_formatted_cell_value(0, 3, 2).unwrap(), "25");
         assert_eq!(wb.pivots[0].snapshot, refreshed);
+    }
+
+    #[test]
+    fn numeric_group_configuration_refresh_failure_and_restore_roundtrip() {
+        let mut wb=Workbook::new("Numeric history");wb.fill(0,&[vec!["Amount".into(),"Sales".into()],vec!["0.1".into(),"1".into()],vec!["0.2".into(),"2".into()],vec!["0.3".into(),"3".into()]]).unwrap();
+        let mut spec=spec(&wb);spec.range=(1,1,4,2);spec.rows=vec![0];spec.numeric_group=Some(crate::pivot::NumericGrouping {field:0,interval:"0.1".into(),start:Some("0".into()),end:Some("0.3".into())});wb.create_pivot(spec).unwrap();
+        let first=wb.save(FileKind::Xlsx).unwrap();let mut restored=Workbook::open(&first,FileKind::Xlsx,"Restored numeric").unwrap();assert_eq!(restored.pivots[0].spec.numeric_group,wb.pivots[0].spec.numeric_group);
+        let initial=restored.pivots[0].spec.numeric_group.clone();let mut history=WorkbookHistory::new(&restored);let mut changed=restored.pivots[0].spec.clone();changed.numeric_group.as_mut().unwrap().interval="0.2".into();restored.configure_pivot(0,changed).unwrap();history.record(&restored);assert_eq!(restored.pivots[0].spec.numeric_group.as_ref().unwrap().interval,"0.2");
+        history.undo(&mut restored).unwrap();assert_eq!(restored.pivots[0].spec.numeric_group,initial);history.redo(&mut restored).unwrap();assert_eq!(restored.pivots[0].spec.numeric_group.as_ref().unwrap().interval,"0.2");
+        let mut invalid=restored.pivots[0].spec.clone();invalid.numeric_group.as_mut().unwrap().start=Some("1".into());invalid.numeric_group.as_mut().unwrap().end=Some("0".into());let before_model=restored.model.get_model().workbook.clone();let before_pivots=restored.pivots.clone();assert!(restored.configure_pivot(0,invalid).is_err());assert_eq!(restored.model.get_model().workbook,before_model);assert_eq!(restored.pivots,before_pivots);
+        restored.model.set_user_input(0,2,1,"not numeric").unwrap();let invalid_model=restored.model.get_model().workbook.clone();let before_pivots=restored.pivots.clone();assert!(restored.refresh_pivot(0).is_err());assert_eq!(restored.model.get_model().workbook,invalid_model);assert_eq!(restored.pivots,before_pivots);
+        let mut kept=Workbook::open(&first,FileKind::Xlsx,"Keep values").unwrap();let output=kept.model.get_cell_content(1,3,2).unwrap();kept.remove_pivot(0,true).unwrap();assert!(kept.pivots.is_empty());assert_eq!(kept.model.get_cell_content(1,3,2).unwrap(),output);
+        let mut deleted=Workbook::open(&first,FileKind::Xlsx,"Delete numeric").unwrap();deleted.remove_pivot(0,false).unwrap();assert!(deleted.pivots.is_empty());assert_eq!(deleted.model.get_cell_content(1,3,2).unwrap(),"");
     }
 
     #[test]

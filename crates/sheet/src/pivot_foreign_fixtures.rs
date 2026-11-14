@@ -75,6 +75,19 @@ fn foreign_standard_parts_import_refresh_edit_and_roundtrip_without_manifest() {
 }
 
 #[test]
+fn foreign_standard_and_date_pivots_reject_numeric_configuration_atomically() {
+    fn check(mut wb:Workbook,index:usize,parts:&[&str]) {
+        use crate::history::WorkbookHistory;
+        let before_pivots=wb.pivots.clone();let before_model=wb.model.to_bytes();let mut history=WorkbookHistory::new(&wb);let before=Package::read(&wb.save(FileKind::Xlsx).unwrap()).unwrap();let original=parts.iter().map(|name|(*name,before.text(name).unwrap().to_string())).collect::<Vec<_>>();
+        let mut numeric=wb.pivots[index].spec.clone();numeric.date_group=None;numeric.numeric_group=Some(NumericGrouping {field:0,interval:"1".into(),start:Some("0".into()),end:Some("10".into())});let error=wb.configure_pivot(index,numeric).unwrap_err().to_string();assert!(error.contains("Numeric grouping is supported only"));
+        assert_eq!(wb.pivots,before_pivots);assert_eq!(wb.model.to_bytes(),before_model);assert!(!history.record(&wb));assert!(!history.can_undo());let after=Package::read(&wb.save(FileKind::Xlsx).unwrap()).unwrap();for (name,text) in &original {assert_eq!(after.text(name).as_deref(),Some(text.as_str()),"{name}");}
+        let mut editable=wb.pivots[index].spec.clone();editable.values[0].aggregate=Aggregate::Average;wb.configure_pivot(index,editable).unwrap();let reopened=Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"foreign pivot edit").unwrap();let pivot=reopened.pivots.iter().find(|p|p.part==before_pivots[index].part).unwrap();assert!(pivot.foreign.is_some());assert!(pivot.spec.numeric_group.is_none());assert_eq!(pivot.spec.values[0].aggregate,Aggregate::Average);
+    }
+    let ordinary=open(&fixture());let ordinary_index=ordinary.pivots.iter().position(|p|p.foreign.as_ref().is_some_and(|f|f.name=="ForeignSales")).unwrap();check(ordinary,ordinary_index,&[PT,CACHE,RECORDS]);
+    let date=open(&grouped_fixture(false));let date_index=date.pivots.iter().position(|p|p.foreign.as_ref().is_some_and(|f|f.name=="ForeignYearDatePivot")).unwrap();check(date,date_index,&[VALID_GROUP_PT,VALID_GROUP_CACHE,VALID_GROUP_RECORDS]);
+}
+
+#[test]
 fn foreign_hidden_axis_items_grand_flags_empty_results_and_location_survive() {
     let mut p=fixture();edit(&mut p,PT,"rowGrandTotals=\"1\" colGrandTotals=\"1\"","rowGrandTotals=\"0\" colGrandTotals=\"0\"");edit(&mut p,PT,"<item x=\"1\"/></items></pivotField>","<item x=\"1\" h=\"1\"/></items></pivotField>");let mut w=open(&p);assert_eq!(w.pivots.len(),1);w.refresh_pivot(0).unwrap();let f=w.pivots[0].foreign.as_ref().unwrap();assert_eq!(f.extent,(5,6));assert_eq!(cell(&w,1,6,6),json!(5.));assert_eq!(cell(&w,1,9,8),Value::Null);let saved=w.save(FileKind::Xlsx).unwrap();let q=Workbook::open(&saved,FileKind::Xlsx,"flags").unwrap();assert!(!q.pivots[0].foreign.as_ref().unwrap().row_grand);assert!(!q.pivots[0].foreign.as_ref().unwrap().col_grand);assert_eq!(q.pivots[0].foreign.as_ref().unwrap().excluded,w.pivots[0].foreign.as_ref().unwrap().excluded);
     edit(&mut p,PT,"<item x=\"0\"/>","<item x=\"0\" h=\"1\"/>");let mut w=open(&p);w.refresh_pivot(0).unwrap();assert!(w.pivots[0].foreign.as_ref().unwrap().extent.0<=5);
@@ -161,7 +174,7 @@ fn foreign_unsupported_and_malformed_definitions_remain_opaque_with_specific_war
 fn pivot_delete_and_convert_are_one_history_step_across_save_undo_redo() {
     use crate::history::WorkbookHistory;
     for mode in 0..5 {for keep in [false,true] {for save_before_undo in [false,true] {
-        let mut w=if mode<2 {let mut w=Workbook::new("Native history");w.fill(0,&[vec!["Region".into(),"Sales".into()],vec!["East".into(),"10".into()],vec!["West".into(),"20".into()]]).unwrap();let spec=PivotSpec {source:w.sheet_name(0).unwrap(),range:(1,1,3,2),rows:vec![0],columns:vec![],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:None,target:String::new()};w.create_pivot(spec).unwrap();w}else{open(&fixture())};
+        let mut w=if mode<2 {let mut w=Workbook::new("Native history");w.fill(0,&[vec!["Region".into(),"Sales".into()],vec!["East".into(),"10".into()],vec!["West".into(),"20".into()]]).unwrap();let spec=PivotSpec {source:w.sheet_name(0).unwrap(),range:(1,1,3,2),rows:vec![0],columns:vec![],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:None,numeric_group:None,target:String::new()};w.create_pivot(spec).unwrap();w}else{open(&fixture())};
         if mode>=3 {w.model.set_user_input(0,2,5,"110").unwrap();w.refresh_pivot(0).unwrap();}
         if mode==1||mode==4 {w=Workbook::open(&w.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"saved cache history").unwrap();}
         let pivots=w.pivots.clone();let pivot=&pivots[0];let target=w.sheet_names().iter().position(|s|s==&pivot.spec.target).unwrap() as u32;let (rows,cols)=extent(pivot).unwrap();let origin=pivot.foreign.as_ref().map_or((1,1),|f|f.origin);let output=(0..rows).map(|r|(0..cols).map(|c|cell(&w,target,origin.0+r as i32,origin.1+c as i32)).collect::<Vec<_>>()).collect::<Vec<_>>();

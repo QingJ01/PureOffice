@@ -5095,6 +5095,7 @@ dependencies = [
  "chardetng",
  "encoding_rs",
  "ironcalc",
+ "num-bigint",
  "pureoffice_opc",
  "quick-xml 0.37.5",
  "serde_json",

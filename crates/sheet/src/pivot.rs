@@ -1,6 +1,7 @@
 //! Refreshable tabular pivots with multiple axes, measures and native OOXML caches.
 use crate::{Workbook, Error, calc, column_name};
 use pureoffice_opc::{Package, Rel, REL, next_rel_id, xml::{self, esc}};
+use num_bigint::{BigInt, Sign};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +16,7 @@ impl Aggregate {
     pub fn of(s: &str) -> Option<Self> { Some(match s { "sum" => Self::Sum, "count" => Self::Count, "average" => Self::Average, "min" => Self::Min, "max" => Self::Max, _ => return None }) }
 }
 #[derive(Clone, Debug, PartialEq)]
-pub struct PivotSpec { pub source:String,pub range:(i32,i32,i32,i32),pub rows:Vec<usize>,pub columns:Vec<usize>,pub values:Vec<PivotValue>,pub filters:Vec<PivotFilter>,pub date_group:Option<DateGrouping>,pub target:String }
+pub struct PivotSpec { pub source:String,pub range:(i32,i32,i32,i32),pub rows:Vec<usize>,pub columns:Vec<usize>,pub values:Vec<PivotValue>,pub filters:Vec<PivotFilter>,pub date_group:Option<DateGrouping>,pub numeric_group:Option<NumericGrouping>,pub target:String }
 #[derive(Clone, Debug, PartialEq)]
 pub struct PivotValue { pub field:usize,pub aggregate:Aggregate }
 #[derive(Clone, Debug, PartialEq)]
@@ -29,12 +30,15 @@ impl DateUnit {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DateGrouping { pub field:usize,pub units:Vec<DateUnit>,pub bounds:Option<(i32,i32)> }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NumericGrouping { pub field:usize,pub interval:String,pub start:Option<String>,pub end:Option<String> }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct LogicalFields { pub headers:Vec<String>,pub group_base:Option<usize>,pub unit_fields:BTreeMap<DateUnit,usize> }
+pub struct LogicalFields { pub headers:Vec<String>,pub group_base:Option<usize>,pub unit_fields:BTreeMap<DateUnit,usize>,pub numeric_field:Option<usize>,pub numeric_bounds:Option<(String,String)> }
 impl LogicalFields {
     pub fn field_for_unit(&self,unit:DateUnit)->Option<usize> { self.unit_fields.get(&unit).copied() }
     pub fn unit_for_field(&self,field:usize)->Option<DateUnit> { self.unit_fields.iter().find_map(|(unit,index)|(*index==field).then_some(*unit)) }
-    pub fn is_group_field(&self,field:usize)->bool { self.unit_for_field(field).is_some() }
+    pub fn is_group_field(&self,field:usize)->bool { self.unit_for_field(field).is_some()||self.numeric_field==Some(field) }
+    pub fn group_fields(&self)->BTreeSet<usize> { self.unit_fields.values().copied().chain(self.numeric_field).collect() }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pivot { pub part: String, pub spec: PivotSpec, pub snapshot: Vec<Vec<Value>>, pub foreign:Option<Foreign> }
@@ -62,6 +66,47 @@ impl Acc {
     } }
 }
 fn fail(s: &str) -> Error { Error::Corrupt(s.into()) }
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct ExactDecimal { coefficient:BigInt,scale:u32 }
+impl ExactDecimal {
+    fn parse(input:&str)->Result<Self,Error> {
+        let text=input.trim();if text.is_empty()||text.len()>128{return Err(fail("Numeric grouping accepts decimal values up to 128 characters"));}
+        let exp_at=text.find(['e','E']);let (mantissa,exponent)=if let Some(at)=exp_at {if text[at+1..].chars().any(|c|c=='e'||c=='E'){return Err(fail("Invalid decimal exponent"));}(&text[..at],text[at+1..].parse::<i32>().map_err(|_|fail("Invalid decimal exponent"))?)}else{(text,0)};
+        if !(-18..=100).contains(&exponent){return Err(fail("Numeric grouping supports decimal exponents from -18 to 100"));}
+        let (negative,mantissa)=if let Some(s)=mantissa.strip_prefix('-'){(true,s)}else if let Some(s)=mantissa.strip_prefix('+'){(false,s)}else{(false,mantissa)};
+        let (whole,fraction)=mantissa.split_once('.').unwrap_or((mantissa,""));
+        if whole.is_empty()&&fraction.is_empty()||!whole.bytes().all(|b|b.is_ascii_digit())||!fraction.bytes().all(|b|b.is_ascii_digit())||whole.len()+fraction.len()>128{return Err(fail("Numeric grouping requires a plain decimal number"));}
+        let digits=format!("{whole}{fraction}");let mut coefficient=digits.parse::<BigInt>().map_err(|_|fail("Invalid decimal value"))?;
+        let scale_i=fraction.len() as i32-exponent;
+        let scale=if scale_i<0 {coefficient*=BigInt::from(10u8).pow((-scale_i) as u32);0}else if scale_i>18{return Err(fail("Numeric grouping supports at most 18 decimal places"));}else{scale_i as u32};
+        if negative&&coefficient!=BigInt::from(0u8){coefficient = -coefficient;}
+        let mut value=Self {coefficient,scale};value.normalize();Ok(value)
+    }
+    fn from_value(value:&Value)->Result<Self,Error> { if !value.is_number(){return Err(fail("Numeric grouping requires numeric cells only; blanks, booleans and text are not supported"));}Self::parse(&value.to_string()) }
+    fn normalize(&mut self) {let ten=BigInt::from(10u8);while self.scale>0&&&self.coefficient%&ten==BigInt::from(0u8){self.coefficient/=&ten;self.scale-=1;}}
+    fn scaled(&self,scale:u32)->BigInt {&self.coefficient*BigInt::from(10u8).pow(scale-self.scale)}
+    fn compare(&self,other:&Self)->std::cmp::Ordering {let scale=self.scale.max(other.scale);self.scaled(scale).cmp(&other.scaled(scale))}
+    fn at_scale(coefficient:BigInt,scale:u32)->Self {let mut value=Self {coefficient,scale};value.normalize();value}
+    fn text(&self)->String {
+        let negative=self.coefficient.sign()==Sign::Minus;let digits=(if negative {-self.coefficient.clone()}else{self.coefficient.clone()}).to_string();
+        let number=if self.scale==0{digits}else if digits.len()<=self.scale as usize{format!("0.{}{}","0".repeat(self.scale as usize-digits.len()),digits)}else{let at=digits.len()-self.scale as usize;format!("{}.{}",&digits[..at],&digits[at..])};
+        if negative{format!("-{number}")}else{number}
+    }
+}
+fn canonical_decimal(input:&str)->Result<String,Error> {Ok(ExactDecimal::parse(input)?.text())}
+fn ooxml_double(value:&ExactDecimal)->Result<f64,Error> {
+    let number=value.text().parse::<f64>().map_err(|_|fail("Numeric grouping boundary is not representable as an OOXML double"))?;
+    if !number.is_finite()||ExactDecimal::parse(&number.to_string())?!=*value{return Err(fail("Numeric grouping boundary cannot round-trip through an OOXML double"));}Ok(number)
+}
+fn normalize_numeric_group(group:&mut NumericGrouping)->Result<(),Error> {
+    group.interval=canonical_decimal(&group.interval)?;
+    for bound in [&mut group.start,&mut group.end] {if let Some(value)=bound.as_ref() {if value.trim().is_empty(){*bound=None;}else{*bound=Some(canonical_decimal(value)?);}}}
+    Ok(())
+}
+fn normalize_spec(spec:&mut PivotSpec)->Result<(),Error> {
+    if spec.date_group.is_some()&&spec.numeric_group.is_some(){return Err(fail("Date and numeric grouping are mutually exclusive"));}
+    if let Some(group)=&mut spec.numeric_group{normalize_numeric_group(group)?;}Ok(())
+}
 pub fn label(v: &Value) -> String { match v { Value::Null => "(空白)".into(), Value::String(s) if s.is_empty() => "(空白)".into(), Value::String(s) => s.clone(), _ => v.to_string() } }
 fn key(v: &Value) -> String {
     if v.is_null() || v.as_str()==Some("") { return "null".into(); }
@@ -135,9 +180,51 @@ fn date_bucket(serial:i32,unit:DateUnit,bounds:(i32,i32))->String {
     let (year,month,_)=date_parts(serial);
     match unit {DateUnit::Years=>format!("{year:04}"),DateUnit::Quarters=>format!("Q{}",(month-1)/3+1),DateUnit::Months=>format!("{month:02}")}
 }
-fn prepare_fields(data:&[Vec<Value>],group:Option<&DateGrouping>)->Result<Prepared,Error> {
+fn numeric_group_bucket(value:&ExactDecimal,group:&PreparedNumericGroup)->Result<String,Error> {
+    if value.compare(&group.start)==std::cmp::Ordering::Less {return Ok(group.items[0].clone());}
+    if value.compare(&group.end)==std::cmp::Ordering::Greater {return Ok(group.items[group.items.len()-1].clone());}
+    let scale=value.scale.max(group.start.scale).max(group.end.scale).max(group.interval.scale);
+    let start=group.start.scaled(scale);let step=group.interval.scaled(scale);let number=value.scaled(scale);
+    let index=((number-start)/step).to_string().parse::<usize>().map_err(|_|fail("Numeric grouping bucket index overflow"))?.min(group.bucket_count-1);
+    Ok(group.items[index+1].clone())
+}
+fn prepare_numeric_group(data:&[Vec<Value>],group:&NumericGrouping,source_cells:usize)->Result<(PreparedNumericGroup,Vec<ExactDecimal>),Error> {
+    if group.field>=data[0].len(){return Err(fail("Numeric grouping base field is out of range"));}
+    if data.len()<2{return Err(fail("Numeric grouping needs at least one numeric source value"));}
+    let interval=ExactDecimal::parse(&group.interval)?;if interval.coefficient<=BigInt::from(0u8){return Err(fail("Numeric grouping interval must be greater than zero"));}
+    let values=data.iter().skip(1).map(|r|ExactDecimal::from_value(&r[group.field])).collect::<Result<Vec<_>,_>>()?;
+    let min=values.iter().min_by(|a,b|a.compare(b)).cloned().ok_or_else(||fail("Numeric grouping needs a nonempty source"))?;
+    let max=values.iter().max_by(|a,b|a.compare(b)).cloned().ok_or_else(||fail("Numeric grouping needs a nonempty source"))?;
+    let start_auto=group.start.as_deref().is_none_or(|s|s.trim().is_empty());let end_auto=group.end.as_deref().is_none_or(|s|s.trim().is_empty());
+    if start_auto&&end_auto&&min.compare(&max)==std::cmp::Ordering::Equal{return Err(fail("Automatic numeric grouping needs at least two distinct values; set fixed start and end"));}
+    let start=if start_auto{min}else{ExactDecimal::parse(group.start.as_deref().unwrap_or_default())?};
+    let end=if end_auto{max}else{ExactDecimal::parse(group.end.as_deref().unwrap_or_default())?};
+    if start.compare(&end)!=std::cmp::Ordering::Less{return Err(fail("Numeric grouping start must be less than end"));}
+    let start_double=ooxml_double(&start)?;let end_double=ooxml_double(&end)?;ooxml_double(&interval)?;
+    if start_double>=end_double{return Err(fail("Numeric grouping start and end collapse to the same OOXML double"));}
+    let scale=values.iter().map(|v|v.scale).chain([start.scale,end.scale,interval.scale]).max().unwrap_or(0);
+    let start_i=start.scaled(scale);let end_i=end.scaled(scale);let step_i=interval.scaled(scale);let difference=&end_i-&start_i;
+    let quotient=&difference/&step_i;let remainder=&difference%&step_i;let count=if remainder==BigInt::from(0u8){quotient}else{quotient+BigInt::from(1u8)};
+    if count<=BigInt::from(0u8)||count>BigInt::from(100_000u32){return Err(fail("Numeric grouping expands beyond the 100000-cell pivot budget"));}
+    let bucket_count=count.to_string().parse::<usize>().map_err(|_|fail("Numeric grouping bucket count is out of range"))?;
+    let item_count=bucket_count.checked_add(2).ok_or_else(||fail("Numeric grouping bucket count overflow"))?;
+    if source_cells.checked_add(item_count).is_none_or(|cells|cells>100_000){return Err(fail("Numeric grouping exceeds 100000 logical cells including group metadata"));}
+    let mut items=Vec::with_capacity(item_count);items.push(format!("<{}",start.text()));
+    for index in 0..bucket_count {
+        let lower=&start_i+&step_i*BigInt::from(index);let upper=(&lower+&step_i).min(end_i.clone());
+        let lower=ExactDecimal::at_scale(lower,scale);let upper=ExactDecimal::at_scale(upper,scale);let lower_double=ooxml_double(&lower)?;let upper_double=ooxml_double(&upper)?;
+        if lower_double>=upper_double{return Err(fail("Adjacent numeric grouping boundaries cannot be distinguished as OOXML doubles"));}
+        let lower=lower.text();let upper=upper.text();
+        items.push(if index+1==bucket_count{format!("[{lower},{upper}]")}else{format!("[{lower},{upper})")});
+    }
+    items.push(format!(">{}",end.text()));let positions=items.iter().enumerate().map(|(i,s)|(s.clone(),i)).collect();
+    Ok((PreparedNumericGroup {field:group.field,start,end,interval,start_auto,end_auto,bucket_count,items,positions},values))
+}
+fn prepare_fields(data:&[Vec<Value>],group:Option<&DateGrouping>,numeric:Option<&NumericGrouping>)->Result<Prepared,Error> {
     validate_headers(data)?;let headers=&data[0];let raw_width=headers.len();
     if data.iter().any(|r|r.len()!=raw_width) {return Err(fail("Pivot source rows have inconsistent widths"));}
+    if data.len()>1_048_576||raw_width>16_384{return Err(fail("Pivot source exceeds worksheet bounds"));}
+    if group.is_some()&&numeric.is_some(){return Err(fail("Date and numeric grouping are mutually exclusive"));}
     let extra=if let Some(g)=group {
         if g.field>=raw_width {return Err(fail("Date grouping base field is out of range"));}
         if g.units.is_empty()||g.units.len()>3||g.units.windows(2).any(|w|w[0].rank()>=w[1].rank()) {return Err(fail("Date grouping units must be unique and ordered Year, Quarter, Month"));}
@@ -146,7 +233,9 @@ fn prepare_fields(data:&[Vec<Value>],group:Option<&DateGrouping>)->Result<Prepar
     }else{0};
     let logical_width=raw_width.checked_add(extra).ok_or_else(||fail("Date grouping exceeds pivot budget"))?;
     if logical_width>16_384 {return Err(fail("Expanded date grouping exceeds worksheet width"));}
-    let mut logical=data.to_vec();let mut prepared_group=None;
+    let source_cells=data.len().checked_mul(logical_width).ok_or_else(||fail("Pivot logical-cell budget overflow"))?;
+    if (group.is_some()||numeric.is_some())&&source_cells>100_000{return Err(fail("Grouped pivot exceeds 100000 logical cells"));}
+    let mut prepared_group=None;let mut date_values=None;let mut prepared_numeric_group=None;let mut numeric_values=None;
     if let Some(g)=group {
         let serials=data.iter().skip(1).map(|r|r[g.field].as_f64().and_then(valid_date_serial).ok_or_else(||fail("Date grouping requires nonblank 1900-system integer date serials (excluding fictitious 60)"))).collect::<Result<Vec<_>,_>>()?;
         let Some(&min)=serials.iter().min() else {return Err(fail("Date grouping requires at least one source date"));};let max=*serials.iter().max().unwrap_or(&min);let bounds=g.bounds.unwrap_or((min,max));
@@ -158,31 +247,42 @@ fn prepare_fields(data:&[Vec<Value>],group:Option<&DateGrouping>)->Result<Prepar
         let items=g.units.iter().map(|u|(*u,group_items(*u,bounds))).collect::<BTreeMap<_,_>>();
         let positions=items.iter().map(|(unit,values)|(*unit,values.iter().enumerate().map(|(index,value)|(value.clone(),index)).collect())).collect();
         let item_count=items.values().map(Vec::len).sum::<usize>();
-        let logical_cells=data.len().checked_mul(logical_width).and_then(|n|n.checked_add(item_count)).ok_or_else(||fail("Date grouping exceeds pivot budget"))?;
+        let logical_cells=source_cells.checked_add(item_count).ok_or_else(||fail("Date grouping exceeds pivot budget"))?;
         if logical_cells>100_000 {return Err(fail("Expanded date grouping exceeds 100000-cell pivot budget"));}
-        for (i,row) in logical.iter_mut().enumerate().skip(1) {
-            let serial=serials[i-1];
-            row[g.field]=json!(date_bucket(serial,*g.units.last().unwrap(),bounds));
-            for unit in g.units.iter().take(g.units.len()-1).rev() {row.push(json!(date_bucket(serial,*unit,bounds)));}
-        }
-        for unit in g.units.iter().take(g.units.len()-1).rev() {logical[0].push(json!(format!("{base} ({})",unit.label())));}
         prepared_group=Some(PreparedGroup {field:g.field,units:g.units.clone(),bounds,unit_fields,items,positions});
+        date_values=Some(serials);
     }
-    Ok(Prepared {logical,group:prepared_group,raw_width})
+    if let Some(g)=numeric {let (prepared,values)=prepare_numeric_group(data,g,source_cells)?;prepared_numeric_group=Some(prepared);numeric_values=Some(values);}
+    let mut logical=data.to_vec();
+    if let (Some(g),Some(serials))=(prepared_group.as_ref(),date_values) {
+        for (i,row) in logical.iter_mut().enumerate().skip(1) {let serial=serials[i-1];row[g.field]=json!(date_bucket(serial,*g.units.last().unwrap(),g.bounds));for unit in g.units.iter().take(g.units.len()-1).rev(){row.push(json!(date_bucket(serial,*unit,g.bounds)));}}
+        let base=headers[g.field].as_str().unwrap();for unit in g.units.iter().take(g.units.len()-1).rev(){logical[0].push(json!(format!("{base} ({})",unit.label())));}
+    }
+    if let (Some(g),Some(values))=(prepared_numeric_group.as_ref(),numeric_values) {for (row,value) in logical.iter_mut().skip(1).zip(values){row[g.field]=json!(numeric_group_bucket(&value,g)?);}}
+    Ok(Prepared {logical,group:prepared_group,numeric_group:prepared_numeric_group,raw_width})
 }
 pub fn logical_fields(data:&[Vec<Value>],group:Option<&DateGrouping>)->Result<LogicalFields,Error> {
-    let prepared=prepare_fields(data,group)?;
-    Ok(LogicalFields {headers:prepared.logical[0].iter().map(label).collect(),group_base:prepared.group.as_ref().map(|g|g.field),unit_fields:prepared.group.map_or_else(BTreeMap::new,|g|g.unit_fields)})
+    logical_fields_for_groups(data,group,None)
+}
+pub fn logical_fields_for_spec(data:&[Vec<Value>],spec:&PivotSpec)->Result<LogicalFields,Error> {logical_fields_for_groups(data,spec.date_group.as_ref(),spec.numeric_group.as_ref())}
+fn logical_fields_for_groups(data:&[Vec<Value>],group:Option<&DateGrouping>,numeric:Option<&NumericGrouping>)->Result<LogicalFields,Error> {
+    let prepared=prepare_fields(data,group,numeric)?;
+    let numeric_bounds=prepared.numeric_group.as_ref().map(|g|(g.start.text(),g.end.text()));
+    Ok(LogicalFields {headers:prepared.logical[0].iter().map(label).collect(),group_base:prepared.group.as_ref().map(|g|g.field).or_else(||prepared.numeric_group.as_ref().map(|g|g.field)),unit_fields:prepared.group.map_or_else(BTreeMap::new,|g|g.unit_fields),numeric_field:prepared.numeric_group.map(|g|g.field),numeric_bounds})
 }
 pub fn validate_spec(data:&[Vec<Value>],s:&PivotSpec)->Result<(),Error> { prepare(data,s).map(|_|()) }
 fn prepare(data:&[Vec<Value>],s:&PivotSpec)->Result<Prepared,Error> {
-    let prepared=prepare_fields(data,s.date_group.as_ref())?;let raw_width=prepared.raw_width;let logical_width=prepared.logical[0].len();
+    let prepared=prepare_fields(data,s.date_group.as_ref(),s.numeric_group.as_ref())?;let raw_width=prepared.raw_width;let logical_width=prepared.logical[0].len();
     let rows=s.rows.iter().chain(&s.columns).copied().collect::<Vec<_>>();
     if s.rows.is_empty()||s.values.is_empty()||rows.iter().any(|&i|i>=logical_width)||rows.iter().collect::<BTreeSet<_>>().len()!=rows.len() {return Err(fail("Choose distinct row and column fields within the logical pivot fields"));}
     if s.values.iter().any(|v|v.field>=raw_width)||s.values.iter().map(|v|(v.field,v.aggregate)).collect::<BTreeSet<_>>().len()!=s.values.len() {return Err(fail("Pivot measures must reference distinct raw source fields"));}
     if s.date_group.is_some() {
         if s.values.iter().any(|v|prepared.group.as_ref().is_some_and(|p|p.unit_fields.values().any(|i|*i==v.field))) {return Err(fail("Date-group fields cannot be measures"));}
         if s.filters.iter().any(|f|prepared.group.as_ref().is_some_and(|p|p.unit_fields.values().any(|i|*i==f.field))) {return Err(fail("Date-group fields cannot be report filters"));}
+    }
+    if let Some(group)=prepared.numeric_group.as_ref() {
+        if s.values.iter().any(|v|v.field==group.field){return Err(fail("Numeric-group fields cannot be measures"));}
+        if s.filters.iter().any(|f|f.field==group.field){return Err(fail("Numeric-group fields cannot be report filters"));}
     }
     if s.filters.iter().any(|f|f.field>=raw_width||f.included.as_ref().is_some_and(|v|v.is_empty()||v.iter().any(|v|v.is_array()||v.is_object()))) {return Err(fail("Report filters must use raw fields and select at least one scalar item"));}
     let filter_axes=s.filters.iter().map(|f|f.field).collect::<Vec<_>>();
@@ -193,18 +293,20 @@ fn prepare(data:&[Vec<Value>],s:&PivotSpec)->Result<Prepared,Error> {
 fn validate(data:&[Vec<Value>],s:&PivotSpec)->Result<(),Error> {prepare(data,s).map(|_|())}
 type Groups=BTreeMap<Vec<String>,Vec<Value>>;
 struct PreparedGroup { field:usize,units:Vec<DateUnit>,bounds:(i32,i32),unit_fields:BTreeMap<DateUnit,usize>,items:BTreeMap<DateUnit,Vec<String>>,positions:BTreeMap<DateUnit,BTreeMap<String,usize>> }
-struct Prepared { logical:Vec<Vec<Value>>,group:Option<PreparedGroup>,raw_width:usize }
-fn group_key(v:&Value,field:usize,group:Option<&PreparedGroup>)->String {
+struct PreparedNumericGroup { field:usize,start:ExactDecimal,end:ExactDecimal,interval:ExactDecimal,start_auto:bool,end_auto:bool,bucket_count:usize,items:Vec<String>,positions:BTreeMap<String,usize> }
+struct Prepared { logical:Vec<Vec<Value>>,group:Option<PreparedGroup>,numeric_group:Option<PreparedNumericGroup>,raw_width:usize }
+fn group_key(v:&Value,field:usize,group:Option<&PreparedGroup>,numeric:Option<&PreparedNumericGroup>)->String {
     if let Some(g)=group && let Some((unit,_))=g.unit_fields.iter().find(|(_,i)|**i==field) {
         let value=label(v);let index=g.positions[unit].get(&value).copied().unwrap_or(0);return format!("g:{index:06}");
     }
+    if let Some(g)=numeric.filter(|g|g.field==field){let index=g.positions.get(&label(v)).copied().unwrap_or(0);return format!("g:{index:06}");}
     key(v)
 }
-fn groups(data: &[Vec<Value>], s: &PivotSpec,group:Option<&PreparedGroup>) -> (Groups,Groups) {
+fn groups(data: &[Vec<Value>], s: &PivotSpec,group:Option<&PreparedGroup>,numeric:Option<&PreparedNumericGroup>) -> (Groups,Groups) {
     let mut rows = BTreeMap::new(); let mut cols = BTreeMap::new();
     for r in data.iter().skip(1).filter(|r|accepts(r,s)) {
-        rows.insert(s.rows.iter().map(|&i|group_key(&r[i],i,group)).collect(),s.rows.iter().map(|&i|r[i].clone()).collect());
-        cols.insert(s.columns.iter().map(|&i|group_key(&r[i],i,group)).collect(),s.columns.iter().map(|&i|r[i].clone()).collect());
+        rows.insert(s.rows.iter().map(|&i|group_key(&r[i],i,group,numeric)).collect(),s.rows.iter().map(|&i|r[i].clone()).collect());
+        cols.insert(s.columns.iter().map(|&i|group_key(&r[i],i,group,numeric)).collect(),s.columns.iter().map(|&i|r[i].clone()).collect());
     }
     if s.columns.is_empty() { cols.insert(vec![],vec![]); }
     (rows, cols)
@@ -216,14 +318,14 @@ fn summary_prepared(prepared:&Prepared,s:&PivotSpec,foreign:Option<&Foreign>)->R
     if foreign.is_some_and(|f|f.excluded.iter().any(|(field,_)|*field>=prepared.logical[0].len())) {return Err(fail("Foreign pivot exclusion is out of bounds"));}
     let data=if let Some(f)=foreign {prepared.logical.iter().enumerate().filter(|(i,r)|*i==0||f.excluded.iter().all(|(field,items)|!items.iter().any(|v|same_value(v,&r[*field])))).map(|(_,r)|r.clone()).collect::<Vec<_>>()}else{prepared.logical.clone()};let data=&data;
     let row_grand=foreign.is_none_or(|f|f.row_grand);let col_grand=foreign.is_none_or(|f|f.col_grand);let caption=|i:usize|foreign.and_then(|f|f.captions.get(i)).filter(|s|!s.is_empty()).cloned().unwrap_or_else(||caption(data,&s.values[i]));
-    let (rows, cols) = groups(data,s,prepared.group.as_ref());
+    let (rows, cols) = groups(data,s,prepared.group.as_ref(),prepared.numeric_group.as_ref());
     let width=(s.rows.len()+(cols.len()+usize::from(!s.columns.is_empty()&&row_grand)).saturating_mul(s.values.len())).max(if s.filters.is_empty() {1}else{2});let total_caption=foreign.map(|f|f.total_caption.as_str()).unwrap_or("总计");
     let height=filter_rows(s)+header_rows(s)+rows.len()+usize::from(col_grand);
     if width>16_384 || height.saturating_mul(width)>100_000 { return Err(fail("Pivot result exceeds 100000 cells or worksheet width")); }
     type Cell=(Option<Vec<String>>,Option<Vec<String>>,usize);
     let mut cells:BTreeMap<Cell,Acc>=BTreeMap::new();
     for r in data.iter().skip(1).filter(|r|accepts(r,s)) {
-        let rk=s.rows.iter().map(|&i|group_key(&r[i],i,prepared.group.as_ref())).collect::<Vec<_>>(); let ck=s.columns.iter().map(|&i|group_key(&r[i],i,prepared.group.as_ref())).collect::<Vec<_>>();
+        let rk=s.rows.iter().map(|&i|group_key(&r[i],i,prepared.group.as_ref(),prepared.numeric_group.as_ref())).collect::<Vec<_>>(); let ck=s.columns.iter().map(|&i|group_key(&r[i],i,prepared.group.as_ref(),prepared.numeric_group.as_ref())).collect::<Vec<_>>();
         for (vi,v) in s.values.iter().enumerate() { for (row,col) in [(Some(rk.clone()),Some(ck.clone())),(Some(rk.clone()),None),(None,Some(ck.clone())),(None,None)] { cells.entry((row,col,vi)).or_default().add(&r[v.field]); } }
     }
     if cells.iter().any(|((_,_,i),a)|match s.values[*i].aggregate { Aggregate::Sum=>!a.sum.is_finite(),Aggregate::Average=>!a.sum.is_finite() && !a.mean.is_finite(),_=>false }) { return Err(fail("Numeric overflow in pivot aggregate")); }
@@ -271,6 +373,7 @@ impl Workbook {
     }
 
     fn create_pivot_inner(&mut self, mut spec: PivotSpec) -> Result<usize, Error> {
+        normalize_spec(&mut spec)?;
         let (data,prepared)=snapshot_prepared(self,&spec)?;let table=summary_prepared(&prepared,&spec,None)?;
         self.model.new_sheet().map_err(Error::Corrupt)?;
         let target = self.sheet_names().len() as u32 - 1; spec.target = self.sheet_name(target).unwrap_or_default();
@@ -314,7 +417,9 @@ impl Workbook {
     pub fn configure_pivot(&mut self,index:usize,mut spec:PivotSpec) -> Result<(),Error> {
         let before=crate::history::WorkbookSnapshot::capture(self);
         let result=(|| {
+            normalize_spec(&mut spec)?;
             let old=self.pivots.get(index).ok_or_else(||fail("Pivot not found"))?;
+            if old.foreign.is_some()&&spec.numeric_group.is_some(){return Err(fail("Numeric grouping is supported only for PureOffice-created pivots; create a new pivot from source data"));}
             if !spec.target.is_empty() && spec.target!=old.spec.target { return Err(fail("A pivot must stay on its output sheet")); }
             spec.target=old.spec.target.clone();
             let (data,prepared)=snapshot_prepared(self,&spec)?;let mut foreign=old.foreign.clone();if let Some(f)=&mut foreign {if spec.values!=old.spec.values {f.captions.clear();f.data_formats.clear();}
@@ -383,14 +488,18 @@ fn read_manifest(pkg:&Package)->Vec<Pivot> {
         let range = (i32::try_from(a[0].as_i64()?).ok()?, i32::try_from(a[1].as_i64()?).ok()?, i32::try_from(a[2].as_i64()?).ok()?, i32::try_from(a[3].as_i64()?).ok()?);
         let index=|v:&Value|usize::try_from(v.as_u64()?).ok();
         let (rows,columns,values,filters)=if p.get("version").is_some() {
-            if !matches!(p["version"].as_u64(),Some(2|3)) { return None; }
+            if !matches!(p["version"].as_u64(),Some(2..=4)) { return None; }
             let fields=|v:&Value|v.as_array()?.iter().map(index).collect::<Option<Vec<_>>>();
             let values=p["values"].as_array()?.iter().map(|v|Some(PivotValue { field:index(&v["field"])?,aggregate:Aggregate::of(v["aggregate"].as_str()?)? })).collect::<Option<Vec<_>>>()?;
             let filters=p["filters"].as_array()?.iter().map(|v|Some(PivotFilter { field:index(&v["field"])?,included:if v["included"].is_null() { None } else { Some(v["included"].as_array()?.clone()) } })).collect::<Option<Vec<_>>>()?;
             (fields(&p["rows"])?,fields(&p["columns"])?,values,filters)
         } else { (vec![index(&p["row"])?],index(&p["column"]).into_iter().collect(),vec![PivotValue { field:index(&p["value"])?,aggregate:Aggregate::of(p["aggregate"].as_str()?)? }],vec![]) };
+        if p["version"].as_u64()==Some(4)&&p.get("date_group").is_some_and(|v|!v.is_null()){return None;}
         let date_group=if p["version"].as_u64()==Some(3) {let v=p.get("date_group")?;if v.is_null(){None}else{Some(parse_date_group(v)?)} }else{None};
-        let spec=PivotSpec { source:p["source"].as_str()?.into(),target:p["target"].as_str()?.into(),range,rows,columns,values,filters,date_group };
+        let numeric_group=if p["version"].as_u64()==Some(4) {Some(parse_numeric_group(p.get("numeric_group")?)?)}else{None};
+        if p["version"].as_u64()==Some(4)&&date_group.is_some(){return None;}
+        let mut spec=PivotSpec { source:p["source"].as_str()?.into(),target:p["target"].as_str()?.into(),range,rows,columns,values,filters,date_group,numeric_group };
+        normalize_spec(&mut spec).ok()?;
         let snapshot: Vec<Vec<Value>> = serde_json::from_value(p["snapshot"].clone()).ok()?;
         validate(&snapshot, &spec).ok()?;
         let part = p["part"].as_str()?.to_string(); if !pkg.has(&part) || owned_id(&part).is_none() { return None; }
@@ -402,6 +511,9 @@ fn parse_date_group(v:&Value)->Option<DateGrouping> {
     let units=v.get("units")?.as_array()?.iter().map(|u|match u.as_str()? {"years"=>Some(DateUnit::Years),"quarters"=>Some(DateUnit::Quarters),"months"=>Some(DateUnit::Months),_=>None}).collect::<Option<Vec<_>>>()?;
     let bounds=if v.get("bounds")?.is_null(){None}else{let a=v["bounds"].as_array()?;if a.len()!=2{return None;}Some((i32::try_from(a[0].as_i64()?).ok()?,i32::try_from(a[1].as_i64()?).ok()?))};
     Some(DateGrouping {field,units,bounds})
+}
+fn parse_numeric_group(v:&Value)->Option<NumericGrouping> {
+    Some(NumericGrouping {field:usize::try_from(v.get("field")?.as_u64()?).ok()?,interval:v.get("interval")?.as_str()?.into(),start:if v.get("start")?.is_null(){None}else{Some(v["start"].as_str()?.into())},end:if v.get("end")?.is_null(){None}else{Some(v["end"].as_str()?.into())}})
 }
 fn owned_id(part:&str) -> Option<&str> { part.strip_prefix("xl/pivotTables/pureofficePivot").and_then(|s|s.strip_suffix(".xml")).filter(|s|!s.is_empty() && s.bytes().all(|b|b.is_ascii_digit())) }
 
@@ -452,12 +564,13 @@ pub fn apply(pkg: &mut Package, wb: &Workbook) {
             let body = existing.map(|n| n.children.iter().map(|c| &book[c.span.0..c.span.1]).collect::<String>()).unwrap_or_default();
             book = crate::preserve::set_child(&book,"pivotCaches", &["fileVersion","fileSharing","workbookPr","workbookProtection","bookViews","sheets","functionGroups","externalReferences","definedNames","calcPr","oleSize","customWorkbookViews","pivotCaches","smartTagPr","smartTagTypes","webPublishing","fileRecoveryPr","webPublishObjects","extLst"],Some(&format!("<pivotCaches>{body}{entry}</pivotCaches>"))); pkg.put(&main,book,None);
         }
-        let (definition, rec, pivot) = if prepared.group.is_some(){native_grouped(p,cache_id,&rec_id,&table,&prepared)}else{native_standard(p,cache_id,&rec_id,&table)};let definition=if p.foreign.is_some() {foreign::merge_root(foreign::cache_text(pkg,&p.part).as_deref(),&definition,false)}else{definition};
+        let (definition, rec, pivot) = if prepared.group.is_some()||prepared.numeric_group.is_some(){native_grouped(p,cache_id,&rec_id,&table,&prepared)}else{native_standard(p,cache_id,&rec_id,&table)};let definition=if p.foreign.is_some() {foreign::merge_root(foreign::cache_text(pkg,&p.part).as_deref(),&definition,false)}else{definition};
         pkg.put(&cache,definition,Some("application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"));
         pkg.put(&records,rec,Some("application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"));
         let pivot=if p.foreign.is_some() {foreign::merge_root(pkg.text(&p.part).as_deref(),&pivot,true)}else{pivot};pkg.put(&p.part,pivot,Some("application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"));
         if p.foreign.is_some() {continue;}
-        let s = &p.spec;let version=if s.date_group.is_some(){3}else{2};let mut entry=json!({"version":version,"part":p.part,"source":s.source,"target":s.target,"range":[s.range.0,s.range.1,s.range.2,s.range.3],"rows":s.rows,"columns":s.columns,"values":s.values.iter().map(|v|json!({"field":v.field,"aggregate":v.aggregate.name()})).collect::<Vec<_>>(),"filters":s.filters.iter().map(|f|json!({"field":f.field,"included":f.included})).collect::<Vec<_>>(),"snapshot":p.snapshot});if let Some(g)=&s.date_group {entry["date_group"]=json!({"field":g.field,"units":g.units.iter().map(|u|u.ooxml()).collect::<Vec<_>>(),"bounds":g.bounds.map(|(a,b)|vec![a,b])});}manifest.push(entry);
+        let s = &p.spec;let version=if s.numeric_group.is_some(){4}else if s.date_group.is_some(){3}else{2};let mut entry=json!({"version":version,"part":p.part,"source":s.source,"target":s.target,"range":[s.range.0,s.range.1,s.range.2,s.range.3],"rows":s.rows,"columns":s.columns,"values":s.values.iter().map(|v|json!({"field":v.field,"aggregate":v.aggregate.name()})).collect::<Vec<_>>(),"filters":s.filters.iter().map(|f|json!({"field":f.field,"included":f.included})).collect::<Vec<_>>(),"snapshot":p.snapshot});if let Some(g)=&s.date_group {entry["date_group"]=json!({"field":g.field,"units":g.units.iter().map(|u|u.ooxml()).collect::<Vec<_>>(),"bounds":g.bounds.map(|(a,b)|vec![a,b])});}
+        if let Some(g)=&s.numeric_group {entry["numeric_group"]=json!({"field":g.field,"interval":g.interval,"start":g.start,"end":g.end});}manifest.push(entry);
     }
     if manifest.is_empty() {pkg.remove(MANIFEST);}else{pkg.put(MANIFEST,json!(manifest).to_string(),Some("application/json"));}
 }
@@ -505,7 +618,7 @@ fn native_standard(p: &Pivot, cache_id: u32, rec_id: &str, table: &[Vec<Value>])
     let range = format!("{}{}:{}{}",column_name(s.range.1),s.range.0,column_name(s.range.3),s.range.2);
     let def = format!("<?xml version=\"1.0\"?><pivotCacheDefinition xmlns=\"{NS}\" xmlns:r=\"{REL}\" r:id=\"{rec_id}\" recordCount=\"{}\" refreshOnLoad=\"0\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{range}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{}\">{cache_fields}</cacheFields></pivotCacheDefinition>",data.len()-1,esc(&s.source),data[0].len());
     let rec = format!("<?xml version=\"1.0\"?><pivotCacheRecords xmlns=\"{NS}\" count=\"{}\">{records}</pivotCacheRecords>",data.len()-1);
-    let filtered=data.iter().enumerate().filter(|(i,r)|*i==0||meta.foreign().is_none_or(|f|f.excluded.iter().all(|(field,items)|r.get(*field).is_none_or(|value|!items.iter().any(|v|same_value(v,value)))))).map(|(_,r)|r.clone()).collect::<Vec<_>>();let (rows,cols)=groups(&filtered,s,None);let row_grand=meta.row_grand();let col_grand=meta.col_grand();
+    let filtered=data.iter().enumerate().filter(|(i,r)|*i==0||meta.foreign().is_none_or(|f|f.excluded.iter().all(|(field,items)|r.get(*field).is_none_or(|value|!items.iter().any(|v|same_value(v,value)))))).map(|(_,r)|r.clone()).collect::<Vec<_>>();let (rows,cols)=groups(&filtered,s,None,None);let row_grand=meta.row_grand();let col_grand=meta.col_grand();
     let axis_items=|fields:&[usize],keys:&[String]|fields.iter().zip(keys).map(|(&i,k)|format!("<x v=\"{}\"/>",shared[i][k])).collect::<String>();
     let rf=s.rows.iter().map(|i|format!("<field x=\"{i}\"/>")).collect::<String>();
     let mut ri=rows.keys().map(|k|format!("<i>{}</i>",axis_items(&s.rows,k))).collect::<String>();
@@ -524,25 +637,31 @@ fn native_standard(p: &Pivot, cache_id: u32, rec_id: &str, table: &[Vec<Value>])
     (def,rec,pivot)
 }
 fn native_grouped(p:&Pivot,cache_id:u32,rec_id:&str,table:&[Vec<Value>],prepared:&Prepared)->(String,String,String) {
-    let s=&p.spec;let data=&p.snapshot;let raw_width=data[0].len();let logical_width=prepared.logical[0].len();let g=prepared.group.as_ref().unwrap();let meta=NativeMetadata {pivot:p,cache_id};
+    let s=&p.spec;let data=&p.snapshot;let raw_width=data[0].len();let logical_width=prepared.logical[0].len();let g=prepared.group.as_ref();let ng=prepared.numeric_group.as_ref();let group_field=g.map(|g|g.field).or_else(||ng.map(|g|g.field)).unwrap_or(0);let meta=NativeMetadata {pivot:p,cache_id};
     let mut shared=vec![BTreeMap::<String,usize>::new();raw_width];let mut values=vec![vec![];raw_width];let mut records=String::new();
     for row in data.iter().skip(1) {records.push_str("<r>");for (i,v) in row.iter().enumerate(){let n=*shared[i].entry(key(v)).or_insert_with(||{let n=values[i].len();values[i].push(v.clone());n});records.push_str(&format!("<x v=\"{n}\"/>"));}records.push_str("</r>");}
     for filter in &s.filters {for value in filter.included.iter().flatten(){shared[filter.field].entry(key(value)).or_insert_with(||{let n=values[filter.field].len();values[filter.field].push(value.clone());n});}}
-    for (field,items) in meta.foreign().into_iter().flat_map(|f|&f.excluded) {if *field<raw_width&&!g.unit_fields.values().any(|i|i==field){for value in items {shared[*field].entry(key(value)).or_insert_with(||{let n=values[*field].len();values[*field].push(value.clone());n});}}}
+    for (field,items) in meta.foreign().into_iter().flat_map(|f|&f.excluded) {if *field<raw_width&&!g.is_some_and(|g|g.unit_fields.values().any(|i|i==field))&&ng.is_none_or(|g|g.field!=*field){for value in items {shared[*field].entry(key(value)).or_insert_with(||{let n=values[*field].len();values[*field].push(value.clone());n});}}}
     let mut domains=values.clone();domains.resize_with(logical_width,Vec::new);
-    for (unit,index) in &g.unit_fields {domains[*index]=g.items[unit].iter().map(|v|json!(v)).collect();}
+    if let Some(g)=g {for (unit,index) in &g.unit_fields {domains[*index]=g.items[unit].iter().map(|v|json!(v)).collect();}}
+    if let Some(g)=ng {domains[g.field]=g.items.iter().map(|v|json!(v)).collect();}
     let mut maps=vec![BTreeMap::<String,usize>::new();logical_width];
     for (i,vs) in domains.iter().enumerate(){for (n,v) in vs.iter().enumerate(){maps[i].insert(key(v),n);}}
     let mut cache_fields=String::new();let mut fields=String::new();
     for i in 0..logical_width {
-        let grouped=g.unit_fields.iter().find(|(_,index)|**index==i).map(|(u,_)|*u);
-        let is_base=i==g.field;let name=label(&prepared.logical[0][i]);
+        let grouped=g.and_then(|g|g.unit_fields.iter().find(|(_,index)|**index==i).map(|(u,_)|*u));
+        let numeric_group=ng.filter(|g|g.field==i);let is_base=i==group_field;let name=label(&prepared.logical[0][i]);
         if let Some(unit)=grouped {
-            let parent=if is_base&&g.units.len()>1 {format!(" par=\"{}\"",g.unit_fields[&g.units[0]])}else{String::new()};
+            let g=g.unwrap();let parent=if is_base&&g.units.len()>1 {format!(" par=\"{}\"",g.unit_fields[&g.units[0]])}else{String::new()};
             let dates=if is_base {let items=values[i].iter().map(|v|format!("<d v=\"{}T00:00:00\"/>",iso_date(valid_date_serial(v.as_f64().unwrap_or(f64::NAN)).unwrap()))).collect::<String>();format!("<sharedItems count=\"{}\" containsDate=\"1\" containsString=\"0\" containsNumber=\"0\" containsBlank=\"0\">{items}</sharedItems>",values[i].len())}else{String::new()};
             let item_xml=g.items[&unit].iter().map(|v|format!("<s v=\"{}\"/>",esc(v))).collect::<String>();
             let fixed=s.date_group.as_ref().and_then(|d|d.bounds).is_some();let rg=format!("<rangePr groupBy=\"{}\" autoStart=\"{}\" autoEnd=\"{}\" startDate=\"{}T00:00:00\" endDate=\"{}T00:00:00\"/>",unit.ooxml(),u8::from(!fixed),u8::from(!fixed),iso_date(g.bounds.0),iso_date(g.bounds.1));
             cache_fields.push_str(&format!("<cacheField name=\"{}\" numFmtId=\"{}\"{}>{dates}<fieldGroup base=\"{}\"{parent}>{rg}<groupItems count=\"{}\">{item_xml}</groupItems></fieldGroup></cacheField>",esc(&name),meta.cache_format(i,if is_base {14}else{0}),if is_base{String::new()}else{" databaseField=\"0\"".into()},g.field,g.items[&unit].len()));
+        }else if let Some(g)=numeric_group {
+            let raw=values[i].iter().map(|v|format!("<n v=\"{}\"/>",v)).collect::<String>();let items=g.items.iter().map(|v|format!("<s v=\"{}\"/>",esc(v))).collect::<String>();
+            let shared_items=format!("<sharedItems count=\"{}\" containsBlank=\"0\" containsString=\"0\" containsNumber=\"1\" containsMixedTypes=\"0\" containsSemiMixedTypes=\"0\">{raw}</sharedItems>",values[i].len());
+            let range=format!("<rangePr groupBy=\"range\" startNum=\"{}\" endNum=\"{}\" groupInterval=\"{}\" autoStart=\"{}\" autoEnd=\"{}\"/>",g.start.text(),g.end.text(),g.interval.text(),u8::from(g.start_auto),u8::from(g.end_auto));
+            cache_fields.push_str(&format!("<cacheField name=\"{}\" numFmtId=\"{}\">{shared_items}<fieldGroup base=\"{}\">{range}<groupItems count=\"{}\">{items}</groupItems></fieldGroup></cacheField>",esc(&name),meta.cache_format(i,0),i,g.items.len()));
         }else{
             let vs=&values[i];let item_xml=vs.iter().map(|v|match v {Value::Null=>"<m/>".into(),Value::String(v) if v.is_empty()=>"<m/>".into(),Value::String(v)=>format!("<s v=\"{}\"/>",esc(v)),Value::Bool(b)=>format!("<b v=\"{}\"/>",u8::from(*b)),_=>format!("<n v=\"{v}\"/>")}).collect::<String>();
             cache_fields.push_str(&format!("<cacheField name=\"{}\" numFmtId=\"{}\"><sharedItems count=\"{}\" containsBlank=\"{}\" containsString=\"{}\" containsNumber=\"{}\" containsMixedTypes=\"1\" containsSemiMixedTypes=\"1\">{item_xml}</sharedItems></cacheField>",esc(&name),meta.cache_format(i,0),vs.len(),u8::from(vs.iter().any(|v|v.is_null()||v.as_str()==Some(""))),u8::from(vs.iter().any(Value::is_string)),u8::from(vs.iter().any(Value::is_number))));
@@ -554,7 +673,7 @@ fn native_grouped(p:&Pivot,cache_id:u32,rec_id:&str,table:&[Vec<Value>],prepared
     let range=format!("{}{}:{}{}",column_name(s.range.1),s.range.0,column_name(s.range.3),s.range.2);
     let def=format!("<?xml version=\"1.0\"?><pivotCacheDefinition xmlns=\"{NS}\" xmlns:r=\"{REL}\" r:id=\"{rec_id}\" recordCount=\"{}\" refreshOnLoad=\"0\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{range}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{logical_width}\">{cache_fields}</cacheFields></pivotCacheDefinition>",data.len()-1,esc(&s.source));
     let rec=format!("<?xml version=\"1.0\"?><pivotCacheRecords xmlns=\"{NS}\" count=\"{}\">{records}</pivotCacheRecords>",data.len()-1);
-    let filtered=prepared.logical.iter().enumerate().filter(|(i,r)|*i==0||meta.foreign().is_none_or(|f|f.excluded.iter().all(|(field,items)|r.get(*field).is_none_or(|value|!items.iter().any(|v|same_value(v,value)))))).map(|(_,r)|r.clone()).collect::<Vec<_>>();let (rows,cols)=groups(&filtered,s,Some(g));let row_grand=meta.row_grand();let col_grand=meta.col_grand();let axis_items=|fs:&[usize],ks:&[String]|fs.iter().zip(ks).map(|(&i,k)|{let n=if g.unit_fields.values().any(|&field|field==i){k.strip_prefix("g:").and_then(|n|n.parse::<usize>().ok()).unwrap_or(0)}else{maps[i][k]};format!("<x v=\"{n}\"/>")}).collect::<String>();
+    let filtered=prepared.logical.iter().enumerate().filter(|(i,r)|*i==0||meta.foreign().is_none_or(|f|f.excluded.iter().all(|(field,items)|r.get(*field).is_none_or(|value|!items.iter().any(|v|same_value(v,value)))))).map(|(_,r)|r.clone()).collect::<Vec<_>>();let (rows,cols)=groups(&filtered,s,g,ng);let row_grand=meta.row_grand();let col_grand=meta.col_grand();let axis_items=|fs:&[usize],ks:&[String]|fs.iter().zip(ks).map(|(&i,k)|{let date_grouped=g.is_some_and(|g|g.unit_fields.values().any(|&field|field==i));let n=if date_grouped||ng.is_some_and(|g|g.field==i){k.strip_prefix("g:").and_then(|n|n.parse::<usize>().ok()).unwrap_or(0)}else{maps[i][k]};format!("<x v=\"{n}\"/>")}).collect::<String>();
     let rf=s.rows.iter().map(|i|format!("<field x=\"{i}\"/>" )).collect::<String>();let mut ri=rows.keys().map(|k|format!("<i>{}</i>",axis_items(&s.rows,k))).collect::<String>();if col_grand{ri.push_str(&format!("<i t=\"grand\">{}</i>","<x/>".repeat(s.rows.len())));}
     let df=meta.data_fields(data);
     let multi=s.values.len()>1;let mut col_fields=s.columns.iter().map(|i|format!("<field x=\"{i}\"/>" )).collect::<String>();if multi{col_fields.push_str("<field x=\"-2\"/>");}
@@ -572,7 +691,7 @@ mod foreign_fixtures;
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn spec() -> PivotSpec { PivotSpec { source:"Sheet1".into(),range:(1,1,5,3),rows:vec![0],columns:vec![1],values:vec![PivotValue { field:2,aggregate:Aggregate::Sum }],filters:vec![],date_group:None,target:String::new() } }
+    fn spec() -> PivotSpec { PivotSpec { source:"Sheet1".into(),range:(1,1,5,3),rows:vec![0],columns:vec![1],values:vec![PivotValue { field:2,aggregate:Aggregate::Sum }],filters:vec![],date_group:None,numeric_group:None,target:String::new() } }
     #[test]
     fn pivot_aggregates_and_grand_totals() {
         let data=vec![vec![json!("Region"),json!("Product"),json!("Sales")],vec![json!("East"),json!("A"),json!(10)],vec![json!("East"),json!("A"),json!(20)],vec![json!("West"),json!("B"),json!(-6)],vec![json!("East"),json!("B"),json!("text")]];
@@ -607,7 +726,7 @@ mod tests {
 
     fn multi() -> (Vec<Vec<Value>>,PivotSpec) {
         let data=vec![vec![json!("Region"),json!("City"),json!("Year"),json!("Product"),json!("Revenue"),json!("Units"),json!("Channel")],vec![json!("East"),json!("A"),json!(2025),json!("P"),json!(10),json!(1),json!("Retail")],vec![json!("East"),json!("A"),json!(2025),json!("P"),json!(20),json!(2),json!("Retail")],vec![json!("East"),json!("A"),json!(2025),json!("Q"),json!(30),json!(3),json!("Online")],vec![json!("East"),json!("B"),json!(2026),json!("P"),json!(40),json!(4),json!("Retail")],vec![json!("West"),json!("C"),json!(2025),json!("P"),json!(-5),json!(1),json!("Retail")],vec![json!("West"),json!("C"),json!(2026),json!("Q"),Value::Null,json!(2),json!("Retail")]];
-        let spec=PivotSpec { source:"Sheet1".into(),range:(1,1,7,7),rows:vec![0,1],columns:vec![2,3],values:vec![PivotValue { field:4,aggregate:Aggregate::Sum },PivotValue { field:4,aggregate:Aggregate::Average },PivotValue { field:5,aggregate:Aggregate::Count }],filters:vec![PivotFilter { field:6,included:Some(vec![json!("Retail")]) }],date_group:None,target:String::new() }; (data,spec)
+        let spec=PivotSpec { source:"Sheet1".into(),range:(1,1,7,7),rows:vec![0,1],columns:vec![2,3],values:vec![PivotValue { field:4,aggregate:Aggregate::Sum },PivotValue { field:4,aggregate:Aggregate::Average },PivotValue { field:5,aggregate:Aggregate::Count }],filters:vec![PivotFilter { field:6,included:Some(vec![json!("Retail")]) }],date_group:None,numeric_group:None,target:String::new() }; (data,spec)
     }
     #[test]
     fn pivot_multi_axis_measures_and_typed_filters() {
@@ -617,7 +736,7 @@ mod tests {
         assert_eq!(&out[8][11..],&[json!(65.),json!(16.25),json!(5)]);
         assert!((out[8][3].as_f64().unwrap()-25./3.).abs()<1e-12);
         let mut huge=vec![vec![json!("Group"),json!("Number")],vec![json!("X"),json!(1e308)],vec![json!("X"),json!(1e308)]];
-        let mut s=PivotSpec { source:String::new(),range:(1,1,3,2),rows:vec![0],columns:vec![],values:vec![PivotValue { field:1,aggregate:Aggregate::Average }],filters:vec![],date_group:None,target:String::new() };
+        let mut s=PivotSpec { source:String::new(),range:(1,1,3,2),rows:vec![0],columns:vec![],values:vec![PivotValue { field:1,aggregate:Aggregate::Average }],filters:vec![],date_group:None,numeric_group:None,target:String::new() };
         assert_eq!(summarize(&huge,&s).unwrap()[1][1],json!(1e308)); s.values[0].aggregate=Aggregate::Sum; assert!(summarize(&huge,&s).is_err());
         huge[1][0]=json!(2); huge[2][0]=json!(10); s.values[0].aggregate=Aggregate::Count; assert_eq!(summarize(&huge,&s).unwrap()[1][0],json!(2));
     }
@@ -728,6 +847,61 @@ mod tests {
         for bounds in [(60,61),(61,60),(0,61),(1,2_958_466)] {let mut bad=s.clone();bad.date_group.as_mut().unwrap().bounds=Some(bounds);assert!(summarize(&data,&bad).is_err());}
         let collision=vec![vec![json!("Date"),json!("Date (Year)"),json!("Amount")],vec![json!(45351),json!("x"),json!(1)]];let mut bad=s.clone();bad.values[0].field=2;bad.date_group.as_mut().unwrap().units=vec![DateUnit::Years,DateUnit::Months];assert!(summarize(&collision,&bad).is_err());
     }
+    fn numeric_sample()->(Vec<Vec<Value>>,PivotSpec) {
+        let data=vec![vec![json!("Amount"),json!("Sales")],vec![json!(-0.3),json!(7)],vec![json!(-0.2),json!(1)],vec![json!(-0.1),json!(2)],vec![json!(0.0),json!(3)],vec![json!(0.1),json!(4)],vec![json!(0.2),json!(5)],vec![json!(0.3),json!(6)],vec![json!(0.30000000000000004),json!(8)]];
+        let mut s=spec();s.rows=vec![0];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.numeric_group=Some(NumericGrouping {field:0,interval:"0.1".into(),start:Some("-0.2".into()),end:Some("0.3".into())});s.range=(1,1,data.len() as i32,2);(data,s)
+    }
+    #[test]
+    fn numeric_group_uses_exact_decimal_buckets_and_stable_order() {
+        let (data,s)=numeric_sample();let out=summarize(&data,&s).unwrap();let buckets=out.iter().skip(1).filter_map(|r|r[0].as_str().map(|s|(s,r[1].as_f64().unwrap()))).collect::<Vec<_>>();
+        assert_eq!(buckets,vec![("<-0.2",7.),("[-0.2,-0.1)",1.),("[-0.1,0)",2.),("[0,0.1)",3.),("[0.1,0.2)",4.),("[0.2,0.3]",11.),(">0.3",8.),("总计",36.)]);
+        let mut non_divisible=data.clone();non_divisible.retain(|r|r[0].as_f64().is_some_and(|v|(-0.2..=0.2).contains(&v))||r[0].as_str().is_some());non_divisible.push(vec![json!(0.25),json!(9)]);
+        let mut fixed=s.clone();fixed.numeric_group.as_mut().unwrap().start=Some("-0.2".into());fixed.numeric_group.as_mut().unwrap().end=Some("0.25".into());fixed.range.2=non_divisible.len() as i32;
+        let non_divisible_summary=summarize(&non_divisible,&fixed).unwrap();let labels=non_divisible_summary.iter().skip(1).filter_map(|r|r[0].as_str()).collect::<Vec<_>>();assert_eq!(labels,&["[-0.2,-0.1)","[-0.1,0)","[0,0.1)","[0.1,0.2)","[0.2,0.25]","总计"]);
+        let columns=vec![vec![json!("Amount"),json!("Region"),json!("Sales")],vec![json!(-0.1),json!("East"),json!(2)],vec![json!(0.1),json!("West"),json!(3)],vec![json!(0.3),json!("East"),json!(4)],vec![json!(0.31),json!("West"),json!(5)]];let mut column_spec=spec();column_spec.rows=vec![1];column_spec.columns=vec![0];column_spec.values=vec![PivotValue {field:2,aggregate:Aggregate::Sum}];column_spec.numeric_group=Some(NumericGrouping {field:0,interval:"0.1".into(),start:Some("0".into()),end:Some("0.3".into())});let column_summary=summarize(&columns,&column_spec).unwrap();let labels=column_summary.iter().flat_map(|r|r.iter()).filter_map(Value::as_str).collect::<Vec<_>>();assert!(labels.contains(&"<0")&&labels.contains(&"[0.2,0.3]")&&labels.contains(&">0.3"));assert!(column_summary.iter().flat_map(|r|r.iter()).any(|v|v.as_f64()==Some(14.)));
+    }
+    #[test]
+    fn numeric_group_auto_bounds_validation_precision_and_budgets() {
+        let mut data=vec![vec![json!("Amount"),json!("Sales")],vec![json!(-0.2),json!(1)],vec![json!(0.3),json!(2)]];let mut s=spec();s.rows=vec![0];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.numeric_group=Some(NumericGrouping {field:0,interval:"0.1".into(),start:Some("0".into()),end:None});
+        let out=summarize(&data,&s).unwrap();assert_eq!(out[1][0],json!("<0"));assert!(out.iter().any(|r|r[0]==json!("[0.2,0.3]")));
+        s.numeric_group.as_mut().unwrap().start=None;s.numeric_group.as_mut().unwrap().end=Some("0".into());assert!(summarize(&data,&s).unwrap().iter().any(|r|r[0]==json!(">0")));
+        s.numeric_group.as_mut().unwrap().start=None;s.numeric_group.as_mut().unwrap().end=None;data[2][0]=json!(-0.2);assert!(summarize(&data,&s).unwrap_err().to_string().contains("fixed start and end"));
+        data[2][0]=json!(0.3);
+        for invalid in [Value::Null,json!(true),json!("0.3"),json!("")] {let mut bad=data.clone();bad[2][0]=invalid;assert!(summarize(&bad,&s).is_err());}
+        for (interval,start,end) in [("0","0","1"),("-0.1","0","1"),("1e-19","0","1"),("1e101","0","1"),("0.1234567890123456789","0","1"),("0.1","1","1"),("0.1","2","1"),("0.000001","0","1"),("NaN","0","1"),("0.1","0","Inf")] {let mut bad=s.clone();bad.numeric_group=Some(NumericGrouping {field:0,interval:interval.into(),start:Some(start.into()),end:Some(end.into())});assert!(summarize(&data,&bad).is_err());}
+        for (interval,start,end) in [("0.000000000000000001","1.000000000000000001","1.000000000000000002"),("1","10000000000000000","10000000000000004")] {let mut bad=s.clone();bad.numeric_group=Some(NumericGrouping {field:0,interval:interval.into(),start:Some(start.into()),end:Some(end.into())});assert!(summarize(&data,&bad).unwrap_err().to_string().contains("OOXML double"));}
+        let large_auto=vec![vec![json!("Amount"),json!("Sales")],vec![json!(9_007_199_254_740_993u64),json!(1)],vec![json!(9_007_199_254_740_995u64),json!(2)]];let mut auto=s.clone();auto.numeric_group=Some(NumericGrouping {field:0,interval:"1".into(),start:None,end:None});assert!(summarize(&large_auto,&auto).unwrap_err().to_string().contains("OOXML double"));
+        assert_eq!(ooxml_double(&ExactDecimal::parse("0.1").unwrap()).unwrap().to_string(),"0.1");assert_eq!(ooxml_double(&ExactDecimal::parse("0.3").unwrap()).unwrap().to_string(),"0.3");
+        let mut negative_zero=s.clone();negative_zero.numeric_group=Some(NumericGrouping {field:0,interval:"0.1".into(),start:Some("-0".into()),end:Some("0.3".into())});normalize_spec(&mut negative_zero).unwrap();assert_eq!(negative_zero.numeric_group.as_ref().unwrap().start.as_deref(),Some("0"));
+        let empty=vec![vec![json!("Amount"),json!("Sales")]];s.numeric_group=Some(NumericGrouping {field:0,interval:"1".into(),start:Some("0".into()),end:Some("2".into())});assert!(summarize(&empty,&s).is_err());
+        let mut budget=Vec::with_capacity(50_001);budget.push(vec![json!("Amount"),json!("Sales")]);budget.extend((0..50_000).map(|i|vec![json!(i),json!(1)]));s.numeric_group=Some(NumericGrouping {field:0,interval:"1".into(),start:Some("0".into()),end:Some("1".into())});assert!(summarize(&budget,&s).unwrap_err().to_string().contains("100000"));
+        let mut metadata_budget=Vec::with_capacity(33_333);metadata_budget.push(vec![json!("Amount"),json!("Sales"),json!("Extra")]);metadata_budget.extend((0..33_332).map(|_|vec![json!(0.5),json!(1),json!("x")]));let mut grouped=spec();grouped.rows=vec![0];grouped.columns.clear();grouped.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];grouped.numeric_group=Some(NumericGrouping {field:0,interval:"1".into(),start:Some("0".into()),end:Some("1".into())});assert!(summarize(&metadata_budget,&grouped).unwrap_err().to_string().contains("including group metadata"));
+        let too_wide=vec![vec![json!("Amount");16_385],vec![json!(1);16_385]];assert!(logical_fields_for_spec(&too_wide,&s).is_err());
+    }
+    #[test]
+    fn numeric_group_negative_zero_and_decimal_xml_roundtrip_twice() {
+        let mut wb=Workbook::new("Numeric double edges");wb.fill(0,&[vec!["Amount".into(),"Sales".into()],vec!["0.1".into(),"1".into()],vec!["0.3".into(),"2".into()]]).unwrap();let mut s=spec();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,3,2);s.rows=vec![0];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.numeric_group=Some(NumericGrouping {field:0,interval:"0.1".into(),start:Some("-0".into()),end:Some("0.3".into())});wb.create_pivot(s).unwrap();
+        for bytes in [wb.save(pureoffice_opc::FileKind::Xlsx).unwrap(),Workbook::open(&wb.save(pureoffice_opc::FileKind::Xlsx).unwrap(),pureoffice_opc::FileKind::Xlsx,"first roundtrip").unwrap().save(pureoffice_opc::FileKind::Xlsx).unwrap()] {let pkg=Package::read(&bytes).unwrap();let cache=xml::parse(&pkg.text("xl/pivotCache/pureofficeCache1.xml").unwrap()).unwrap();let field=&cache.child("cacheFields").unwrap().children[0];let range=field.child("fieldGroup").unwrap().child("rangePr").unwrap();assert_eq!(range.attr("startNum"),Some("0"));assert_eq!(range.attr("endNum"),Some("0.3"));assert_eq!(range.attr("groupInterval"),Some("0.1"));let items=field.child("fieldGroup").unwrap().child("groupItems").unwrap();assert_eq!(items.children.iter().map(|n|n.attr("v").unwrap()).collect::<Vec<_>>(),vec!["<0","[0,0.1)","[0.1,0.2)","[0.2,0.3]",">0.3"]);}
+    }
+    #[test]
+    fn numeric_group_native_double_round_trip_and_foreign_read_only_preservation() {
+        let (data,mut s)=numeric_sample();let mut wb=Workbook::new("Numeric grouping");let cells=data.iter().map(|r|r.iter().map(|v|match v{Value::String(s)=>s.clone(),_=>v.to_string()}).collect::<Vec<_>>()).collect::<Vec<_>>();wb.fill(0,&cells).unwrap();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,cells.len() as i32,2);wb.create_pivot(s.clone()).unwrap();
+        let first=wb.save(pureoffice_opc::FileKind::Xlsx).unwrap();let pkg=Package::read(&first).unwrap();let manifest=serde_json::from_str::<Value>(&pkg.text(MANIFEST).unwrap()).unwrap();assert_eq!(manifest[0]["version"],json!(4));assert_eq!(manifest[0]["numeric_group"]["interval"],json!("0.1"));
+        let cache=xml::parse(&pkg.text("xl/pivotCache/pureofficeCache1.xml").unwrap()).unwrap();let fields=cache.child("cacheFields").unwrap();let record_count=(data.len()-1).to_string();assert_eq!(cache.attr("recordCount"),Some(record_count.as_str()));assert_eq!(fields.attr("count"),Some("2"));let source=fields.children[0].child("sharedItems").unwrap();let shared_count=source.children.len().to_string();assert_eq!(source.attr("count"),Some(shared_count.as_str()));assert_eq!(source.attr("containsString"),Some("0"));assert_eq!(source.attr("containsMixedTypes"),Some("0"));assert_eq!(source.attr("containsSemiMixedTypes"),Some("0"));assert_eq!(source.attr("containsNumber"),Some("1"));assert!(source.children.iter().all(|n|n.name=="n"));
+        let grouped=fields.children[0].child("fieldGroup").unwrap();assert_eq!(grouped.attr("base"),Some("0"));let range=grouped.child("rangePr").unwrap();assert_eq!(range.attr("groupBy"),Some("range"));assert_eq!(range.attr("startNum"),Some("-0.2"));assert_eq!(range.attr("endNum"),Some("0.3"));assert_eq!(range.attr("groupInterval"),Some("0.1"));assert_eq!(range.attr("autoStart"),Some("0"));assert_eq!(range.attr("autoEnd"),Some("0"));assert!(range.attr("startDate").is_none()&&range.attr("endDate").is_none());
+        let items=grouped.child("groupItems").unwrap();assert_eq!(items.children.iter().map(|n|n.attr("v").unwrap()).collect::<Vec<_>>(),vec!["<-0.2","[-0.2,-0.1)","[-0.1,0)","[0,0.1)","[0.1,0.2)","[0.2,0.3]",">0.3"]);
+        let records=xml::parse(&pkg.text("xl/pivotCache/pureofficeRecords1.xml").unwrap()).unwrap();assert_eq!(records.attr("count"),Some(record_count.as_str()));assert_eq!(records.children.len(),data.len()-1);assert!(records.children.iter().all(|r|r.children.len()==2&&r.children.iter().all(|n|n.name=="x")));assert!(!pkg.text("xl/pivotCache/pureofficeRecords1.xml").unwrap().contains("[-0.2"));
+        let back=Workbook::open(&first,pureoffice_opc::FileKind::Xlsx,"Numeric back").unwrap();assert_eq!(back.pivots[0].spec.numeric_group,spec_numeric(&s));assert_eq!(back.pivots[0].snapshot,wb.pivots[0].snapshot);let second=back.save(pureoffice_opc::FileKind::Xlsx).unwrap();let twice=Workbook::open(&second,pureoffice_opc::FileKind::Xlsx,"Numeric twice").unwrap();assert_eq!(twice.pivots[0].spec.numeric_group,back.pivots[0].spec.numeric_group);assert_eq!(twice.pivots[0].snapshot,back.pivots[0].snapshot);
+        for invalid_date in [json!({"field":0,"units":["years"],"bounds":null}),json!("malformed date grouping")] {let mut mixed=Package::read(&first).unwrap();let mut manifest=serde_json::from_str::<Value>(&mixed.text(MANIFEST).unwrap()).unwrap();manifest[0]["date_group"]=invalid_date;mixed.put(MANIFEST,manifest.to_string(),Some("application/json"));let names=["xl/pivotTables/pureofficePivot1.xml","xl/pivotCache/pureofficeCache1.xml","xl/pivotCache/pureofficeRecords1.xml"];let raw=names.map(|name|(name,mixed.text(name).unwrap().to_string()));let readonly=Workbook::open(&mixed.write(),pureoffice_opc::FileKind::Xlsx,"Mixed numeric manifest").unwrap();assert!(readonly.pivots.is_empty());assert!(foreign_warnings(&readonly).iter().any(|w|w.contains("Numeric range grouping")&&w.contains("read-only")));let saved=Package::read(&readonly.save(pureoffice_opc::FileKind::Xlsx).unwrap()).unwrap();for (name,xml) in raw {assert_eq!(saved.text(name).as_deref(),Some(xml.as_str()),"{name}");}}
+        let mut foreign_pkg=Package::read(&first).unwrap();foreign_pkg.remove(MANIFEST);let cache_name="xl/pivotCache/pureofficeCache1.xml";let cache=foreign_pkg.text(cache_name).unwrap().replace(" groupBy=\"range\"","");foreign_pkg.put(cache_name,cache.into_bytes(),None);let parts=["xl/pivotTables/pureofficePivot1.xml",cache_name,"xl/pivotCache/pureofficeRecords1.xml"].map(|name|(name,foreign_pkg.text(name).unwrap().to_string()));let readonly=Workbook::open(&foreign_pkg.write(),pureoffice_opc::FileKind::Xlsx,"Numeric foreign").unwrap();assert!(readonly.pivots.is_empty());let warnings=foreign_warnings(&readonly);assert!(warnings.iter().any(|w|w.contains("Numeric range grouping")&&w.contains("read-only")),"foreign pivot warnings: {warnings:?}");
+        let saved=Package::read(&readonly.save(pureoffice_opc::FileKind::Xlsx).unwrap()).unwrap();for (name,xml) in parts{assert_eq!(saved.text(name).as_deref(),Some(xml.as_str()));}
+        assert!(readonly.compatibility_report(pureoffice_opc::FileKind::Xls).issues.iter().any(|i|i.code=="sheet.pivots.numeric_group"));
+        let loss=wb.compatibility_report(pureoffice_opc::FileKind::Xls);assert!(loss.issues.iter().any(|i|i.code=="sheet.pivots.numeric_group"));
+        let mut automatic=Workbook::new("Automatic bounds");automatic.fill(0,&[vec!["Amount".into(),"Sales".into()],vec!["0.1".into(),"1".into()],vec!["0.3".into(),"2".into()]]).unwrap();let mut auto_spec=spec();auto_spec.source=automatic.sheet_name(0).unwrap();auto_spec.range=(1,1,3,2);auto_spec.rows=vec![0];auto_spec.columns.clear();auto_spec.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];auto_spec.numeric_group=Some(NumericGrouping {field:0,interval:"0.1".into(),start:Some("0".into()),end:None});automatic.create_pivot(auto_spec.clone()).unwrap();
+        let auto_pkg=Package::read(&automatic.save(pureoffice_opc::FileKind::Xlsx).unwrap()).unwrap();let auto_cache=xml::parse(&auto_pkg.text("xl/pivotCache/pureofficeCache1.xml").unwrap()).unwrap();let auto_range=auto_cache.child("cacheFields").unwrap().children[0].child("fieldGroup").unwrap().child("rangePr").unwrap();assert_eq!(auto_range.attr("autoStart"),Some("0"));assert_eq!(auto_range.attr("autoEnd"),Some("1"));assert_eq!(auto_range.attr("startNum"),Some("0"));assert_eq!(auto_range.attr("endNum"),Some("0.3"));
+        auto_spec.numeric_group.as_mut().unwrap().start=None;auto_spec.numeric_group.as_mut().unwrap().end=Some("0.3".into());automatic.configure_pivot(0,auto_spec).unwrap();let auto_pkg=Package::read(&automatic.save(pureoffice_opc::FileKind::Xlsx).unwrap()).unwrap();let auto_cache=xml::parse(&auto_pkg.text("xl/pivotCache/pureofficeCache1.xml").unwrap()).unwrap();let auto_range=auto_cache.child("cacheFields").unwrap().children[0].child("fieldGroup").unwrap().child("rangePr").unwrap();assert_eq!(auto_range.attr("autoStart"),Some("1"));assert_eq!(auto_range.attr("autoEnd"),Some("0"));assert_eq!(auto_range.attr("startNum"),Some("0.1"));assert_eq!(auto_range.attr("endNum"),Some("0.3"));
+    }
+    fn spec_numeric(s:&PivotSpec)->Option<NumericGrouping>{s.numeric_group.clone()}
     #[test]
     fn date_group_native_cache_uses_raw_records_and_v3_manifest() {
         let mut wb=Workbook::new("Grouped");wb.fill(0,&[vec!["Date".into(),"Amount".into()],vec!["45292".into(),"10".into()],vec!["45351".into(),"20".into()]]).unwrap();

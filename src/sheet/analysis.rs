@@ -3,12 +3,12 @@ use crate::fluent;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use pureoffice_opc::chart::ChartKind;
-use pureoffice_sheet::pivot::{self,PivotSpec,Aggregate,PivotValue,PivotFilter,DateGrouping,DateUnit};
+use pureoffice_sheet::pivot::{self,PivotSpec,Aggregate,PivotValue,PivotFilter,DateGrouping,DateUnit,NumericGrouping};
 use pureoffice_sheet::{ChartRect,ChartAnchor,column_name};
 use crate::input::{TextField,TextFieldEvent};
 use std::collections::BTreeSet;
 
-pub struct PivotDialog { pub spec:PivotSpec,headers:Vec<String>,raw_headers:Vec<String>,layout:pivot::LogicalFields,group_base:usize,data:Vec<Vec<serde_json::Value>>,edit:Option<String>,source:Entity<TextField>,range:Entity<TextField>,search:Entity<TextField>,fields_search:Entity<TextField>,error:Option<String> }
+pub struct PivotDialog { pub spec:PivotSpec,headers:Vec<String>,raw_headers:Vec<String>,layout:pivot::LogicalFields,group_base:usize,mode:DateGroupMode,numeric_group_allowed:bool,numeric_start:Entity<TextField>,numeric_end:Entity<TextField>,numeric_interval:Entity<TextField>,data:Vec<Vec<serde_json::Value>>,edit:Option<String>,source:Entity<TextField>,range:Entity<TextField>,search:Entity<TextField>,fields_search:Entity<TextField>,error:Option<String> }
 pub struct ChartDialog { part:String,title:Entity<TextField>,range:Entity<TextField>,colors:Entity<TextField>,colors_text:String,kind:ChartKind,frame:Option<[Entity<TextField>;4]>,frame_text:Option<[String;4]>,error:Option<String> }
 pub struct ChartDrag { part:String,start:(f64,f64),rect:ChartRect,anchor:Option<ChartAnchor>,resize:bool }
 
@@ -31,23 +31,23 @@ fn chart_colors(text:&str) -> Result<Vec<Option<u32>>,String> {
     text.split(',').map(|s| { let s=s.trim().trim_start_matches('#'); if s.is_empty() { return Ok(None); } else if s.len()==6 && let Ok(c)=u32::from_str_radix(s,16) { return Ok(Some(c)); } Err("配色须为六位 RGB，用逗号分隔 / Use comma-separated six-digit RGB colors".into()) }).collect()
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum DateGroupMode { None,Year,Quarter,Month,YearMonth,YearQuarter,QuarterMonth,YearQuarterMonth }
-const DATE_GROUP_MODES:[DateGroupMode;8]=[DateGroupMode::None,DateGroupMode::Year,DateGroupMode::Quarter,DateGroupMode::Month,DateGroupMode::YearMonth,DateGroupMode::YearQuarter,DateGroupMode::QuarterMonth,DateGroupMode::YearQuarterMonth];
+enum DateGroupMode { None,Year,Quarter,Month,YearMonth,YearQuarter,QuarterMonth,YearQuarterMonth,Numeric }
+const DATE_GROUP_MODES:[DateGroupMode;9]=[DateGroupMode::None,DateGroupMode::Year,DateGroupMode::Quarter,DateGroupMode::Month,DateGroupMode::YearMonth,DateGroupMode::YearQuarter,DateGroupMode::QuarterMonth,DateGroupMode::YearQuarterMonth,DateGroupMode::Numeric];
 impl DateGroupMode {
     fn units(self)->Option<Vec<DateUnit>> { Some(match self {
         Self::None=>return None,Self::Year=>vec![DateUnit::Years],Self::Quarter=>vec![DateUnit::Quarters],Self::Month=>vec![DateUnit::Months],
         Self::YearMonth=>vec![DateUnit::Years,DateUnit::Months],Self::YearQuarter=>vec![DateUnit::Years,DateUnit::Quarters],
         Self::QuarterMonth=>vec![DateUnit::Quarters,DateUnit::Months],
-        Self::YearQuarterMonth=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months],
+        Self::YearQuarterMonth=>vec![DateUnit::Years,DateUnit::Quarters,DateUnit::Months],Self::Numeric=>return None,
     }) }
-    fn from_spec(spec:&PivotSpec)->Self { match spec.date_group.as_ref().map(|g|g.units.as_slice()) {
+    fn from_spec(spec:&PivotSpec)->Self { if spec.numeric_group.is_some(){return Self::Numeric;} match spec.date_group.as_ref().map(|g|g.units.as_slice()) {
         None=>Self::None,Some([DateUnit::Years])=>Self::Year,Some([DateUnit::Quarters])=>Self::Quarter,Some([DateUnit::Months])=>Self::Month,
         Some([DateUnit::Years,DateUnit::Months])=>Self::YearMonth,Some([DateUnit::Years,DateUnit::Quarters])=>Self::YearQuarter,
         Some([DateUnit::Quarters,DateUnit::Months])=>Self::QuarterMonth,Some([DateUnit::Years,DateUnit::Quarters,DateUnit::Months])=>Self::YearQuarterMonth,_=>Self::None,
     } }
     fn label(self)->&'static str { match self {
         Self::None=>"无 / None",Self::Year=>"年 / Year",Self::Quarter=>"季度 / Quarter",Self::Month=>"月 / Month",
-        Self::YearMonth=>"年→月 / Year → Month",Self::YearQuarter=>"年→季度 / Year → Quarter",Self::QuarterMonth=>"季度→月 / Quarter → Month",Self::YearQuarterMonth=>"年→季度→月 / Year → Quarter → Month",
+        Self::YearMonth=>"年→月 / Year → Month",Self::YearQuarter=>"年→季度 / Year → Quarter",Self::QuarterMonth=>"季度→月 / Quarter → Month",Self::YearQuarterMonth=>"年→季度→月 / Year → Quarter → Month",Self::Numeric=>"数值区间 / Numeric ranges",
     } }
 }
 fn replace_axis_fields(axis:&mut Vec<usize>,remove:&BTreeSet<usize>,insert:&[usize])->bool {
@@ -58,22 +58,21 @@ fn hierarchy_fields(group:Option<&DateGrouping>,layout:&pivot::LogicalFields)->R
 }
 fn change_date_group(spec:&PivotSpec,raw_headers:&[String],data:&[Vec<serde_json::Value>],base:usize,mode:DateGroupMode)->Result<(PivotSpec,pivot::LogicalFields),String> {
     if base>=raw_headers.len() {return Err("所选源字段已不存在 / Selected source header is missing".into());}
-    let old_layout=pivot::logical_fields(data,spec.date_group.as_ref()).map_err(|e|e.to_string())?;let old_group=spec.date_group.clone();
-    let units=mode.units();
-    if units.is_some()&&(spec.values.iter().any(|v|v.field==base)||spec.filters.iter().any(|f|f.field==base)) {return Err("请先移除此字段的值或报告筛选，再启用日期分组 / Remove this field from Values or Report filters before grouping".into());}
+    if mode==DateGroupMode::Numeric{return Err("请先应用数值分组参数再切换模式 / Apply numeric grouping parameters before changing the mode".into());}
+    let old_layout=pivot::logical_fields_for_spec(data,spec).map_err(|e|e.to_string())?;let old_base=old_layout.group_base;let old_fields=old_layout.group_fields();let old_group=spec.date_group.clone();let units=mode.units();
+    if units.is_some()&&(spec.values.iter().any(|v|v.field==base)||spec.filters.iter().any(|f|f.field==base)) {return Err("请先移除此字段的值或报告筛选，再启用分组 / Remove this field from Values or Report filters before grouping".into());}
     let bounds=old_group.as_ref().filter(|group|group.field==base).and_then(|group|group.bounds);
-    let mut next=spec.clone();next.date_group=units.map(|units|DateGrouping {field:base,units,bounds});
-    let new_layout=pivot::logical_fields(data,next.date_group.as_ref()).map_err(|e|e.to_string())?;let new_hierarchy=hierarchy_fields(next.date_group.as_ref(),&new_layout)?;
+    let mut next=spec.clone();next.date_group=units.map(|units|DateGrouping {field:base,units,bounds});next.numeric_group=None;
+    let new_layout=pivot::logical_fields_for_spec(data,&next).map_err(|e|e.to_string())?;let new_hierarchy=hierarchy_fields(next.date_group.as_ref(),&new_layout)?;
     let mut rows=next.rows.clone();let mut columns=next.columns.clone();
-    if let Some(old)=&old_group {
-        let old_fields=old_layout.unit_fields.values().copied().collect::<BTreeSet<_>>();
+    if let Some(old)=old_base {
         let row_has=rows.iter().any(|field|old_fields.contains(field));let col_has=columns.iter().any(|field|old_fields.contains(field));
-        if row_has&&col_has {return Err("日期分组字段分散在行和列中，无法安全替换；请先将它们放到同一轴 / Group fields are split across Rows and Columns; move them to one axis before changing the grouping".into());}
-        if old.field==base {
-            let replacement=if next.date_group.is_some(){new_hierarchy.as_slice()}else{std::slice::from_ref(&old.field)};
+        if row_has&&col_has {return Err("分组字段分散在行和列中，无法安全替换；请先将它们放到同一轴 / Group fields are split across Rows and Columns; move them to one axis before changing the grouping".into());}
+        if old==base {
+            let replacement=if next.date_group.is_some(){new_hierarchy.as_slice()}else{std::slice::from_ref(&old)};
             if row_has {replace_axis_fields(&mut rows,&old_fields,replacement);} else if col_has {replace_axis_fields(&mut columns,&old_fields,replacement);} else if next.date_group.is_some(){rows.extend_from_slice(replacement);}
         } else {
-            let base_field=[old.field];
+            let base_field=[old];
             if row_has {replace_axis_fields(&mut rows,&old_fields,&base_field);} else if col_has {replace_axis_fields(&mut columns,&old_fields,&base_field);}
             if next.date_group.is_some() {
                 let row_base=rows.contains(&base);let col_base=columns.contains(&base);
@@ -88,12 +87,46 @@ fn change_date_group(spec:&PivotSpec,raw_headers:&[String],data:&[Vec<serde_json
     }
     next.rows=rows;next.columns=columns;Ok((next,new_layout))
 }
+fn change_numeric_group(spec:&PivotSpec,raw_headers:&[String],data:&[Vec<serde_json::Value>],group:NumericGrouping)->Result<(PivotSpec,pivot::LogicalFields),String> {
+    let base=group.field;if spec.values.iter().any(|v|v.field==base)||spec.filters.iter().any(|f|f.field==base){return Err("请先从值或报表筛选中移除此字段 / Remove this field from Values or Report filters first".into());}
+    let (mut next,_)=change_date_group(spec,raw_headers,data,base,DateGroupMode::None)?;next.numeric_group=Some(group);let layout=pivot::logical_fields_for_spec(data,&next).map_err(|e|e.to_string())?;
+    let fields=layout.group_fields();let row_has=next.rows.iter().any(|f|fields.contains(f));let col_has=next.columns.iter().any(|f|fields.contains(f));
+    if row_has&&col_has{return Err("数值分组字段分散在行和列中，无法安全替换 / Numeric grouping fields are split across Rows and Columns and cannot be safely replaced".into());}
+    if !row_has&&!col_has {next.rows.push(base);}
+    Ok((next,layout))
+}
+fn numeric_error_message(message:&str)->String {
+    let (zh,en)=match message {
+        "Numeric grouping accepts decimal values up to 128 characters"=>("数值分组仅接受最多 128 个字符的十进制数。","Numeric grouping accepts decimal values up to 128 characters."),
+        "Invalid decimal exponent"=>("十进制指数格式无效。","The decimal exponent is invalid."),
+        "Numeric grouping requires a plain decimal number"=>("数值分组要求有效的十进制数。","Numeric grouping requires a valid decimal number."),
+        "Invalid decimal value"=>("十进制数值无效。","The decimal value is invalid."),
+        "Numeric grouping needs at least one numeric source value"=>("数值分组需要至少一个数值源单元格。","Numeric grouping needs at least one numeric source cell."),
+        "Numeric grouping needs a nonempty source"=>("数值分组源不能为空。","Numeric grouping requires a nonempty source."),
+        "Numeric grouping base field is out of range"=>("数值分组字段超出源数据范围。","The numeric grouping field is outside the source range."),
+        "Numeric grouping interval must be greater than zero"=>("数值分组步长必须大于零。","Numeric grouping interval must be greater than zero."),
+        "Numeric grouping start must be less than end"=>("数值分组起点必须小于终点。","Numeric grouping start must be less than end."),
+        "Automatic numeric grouping needs at least two distinct values; set fixed start and end"=>("自动边界相等；请设置固定起点和终点，且起点小于终点。","Automatic bounds are equal; set fixed start and end with start less than end."),
+        "Numeric grouping start and end collapse to the same OOXML double"=>("起点和终点在 XLSX 数值精度下无法区分。","The start and end cannot be distinguished at XLSX numeric precision."),
+        "Numeric grouping boundary cannot round-trip through an OOXML double"=>("分组边界无法通过 XLSX 数值精度往返；请降低精度。","A grouping boundary cannot round-trip at XLSX numeric precision; reduce its precision."),
+        "Adjacent numeric grouping boundaries cannot be distinguished as OOXML doubles"=>("相邻分组边界在 XLSX 数值精度下无法区分；请增大步长。","Adjacent grouping boundaries cannot be distinguished at XLSX numeric precision; increase the interval."),
+        "Numeric grouping requires numeric cells only; blanks, booleans and text are not supported"=>("分组源只能包含数值；不支持空白、布尔值或文本。","Grouping requires numeric cells; blanks, booleans and text are not supported."),
+        "Numeric grouping supports at most 18 decimal places"=>("数值分组最多支持 18 位小数。","Numeric grouping supports at most 18 decimal places."),
+        "Numeric grouping supports decimal exponents from -18 to 100"=>("数值分组只支持 -18 到 100 的十进制指数。","Numeric grouping supports decimal exponents from -18 to 100."),
+        "Numeric grouping exceeds 100000 logical cells including group metadata"=>("数值分组超过 100000 个逻辑单元格和分组元数据的预算。","Numeric grouping exceeds the 100000 logical-cell and grouping-metadata budget."),
+        "Numeric grouping expands beyond the 100000-cell pivot budget"=>("数值分组超出 100000 个单元格的透视表预算。","Numeric grouping exceeds the 100000-cell pivot budget."),
+        "Numeric grouping bucket count is out of range"=>("数值分组桶数超出实现范围。","Numeric grouping bucket count is outside the supported range."),
+        "Numeric grouping bucket count overflow"=>("数值分组桶数溢出。","Numeric grouping bucket count overflowed."),
+        "Numeric grouping bucket index overflow"=>("数值分组桶索引溢出。","Numeric grouping bucket index overflowed."),
+        _=>return message.to_string(),
+    };crate::settings::tr(zh,en).to_string()
+}
 fn rebind_pivot_fields(spec:&PivotSpec,old_raw_headers:&[String],old_layout:&pivot::LogicalFields,old_group_base:usize,new_data:&[Vec<serde_json::Value>])->Result<(PivotSpec,pivot::LogicalFields,usize),String> {
     let new_raw_headers=new_data.first().ok_or_else(||"新范围缺少标题行 / New range has no header row".to_string())?.iter().map(pivot::label).collect::<Vec<_>>();
     let map_raw=|field:usize|->Result<usize,String>{let header=old_raw_headers.get(field).ok_or_else(||"原字段索引无效 / Old source field index is invalid".to_string())?;new_raw_headers.iter().position(|candidate|candidate==header).ok_or_else(||format!("所选字段标题“{header}”已不存在，请恢复标题或重新配置 / Selected header “{header}” is missing; restore it or reconfigure the pivot"))};
     let mut next=spec.clone();
-    let new_group_base=if let Some(old)=&spec.date_group {let field=map_raw(old.field)?;next.date_group=Some(DateGrouping {field,units:old.units.clone(),bounds:old.bounds});field} else {old_raw_headers.get(old_group_base).and_then(|header|new_raw_headers.iter().position(|candidate|candidate==header)).unwrap_or(0)};
-    let new_layout=pivot::logical_fields(new_data,next.date_group.as_ref()).map_err(|e|e.to_string())?;
+    let new_group_base=if let Some(old)=&spec.date_group {let field=map_raw(old.field)?;next.date_group=Some(DateGrouping {field,units:old.units.clone(),bounds:old.bounds});field} else if let Some(old)=&spec.numeric_group {let field=map_raw(old.field)?;next.numeric_group=Some(NumericGrouping {field,interval:old.interval.clone(),start:old.start.clone(),end:old.end.clone()});field} else {old_raw_headers.get(old_group_base).and_then(|header|new_raw_headers.iter().position(|candidate|candidate==header)).unwrap_or(0)};
+    let new_layout=pivot::logical_fields_for_spec(new_data,&next).map_err(|e|e.to_string())?;
     let map_axis=|field:usize|->Result<usize,String>{if let Some(unit)=old_layout.unit_for_field(field){new_layout.field_for_unit(unit).ok_or_else(||format!("{unit:?} 分组字段无法重新绑定 / Cannot rebind {unit:?} group field"))}else{map_raw(field)}};
     next.rows=spec.rows.iter().map(|field|map_axis(*field)).collect::<Result<_,_>>()?;
     next.columns=spec.columns.iter().map(|field|map_axis(*field)).collect::<Result<_,_>>()?;
@@ -104,14 +137,14 @@ fn rebind_pivot_fields(spec:&PivotSpec,old_raw_headers:&[String],old_layout:&piv
 }
 fn toggle_pivot_field(spec:&mut PivotSpec,field:usize,axis:usize,layout:&pivot::LogicalFields)->Result<(),String> {
     if field>=layout.headers.len()||axis>3 {return Err("字段或轴无效 / Invalid field or axis".into());}
-    if axis>=2&&layout.is_group_field(field){return Err("日期分组字段只能放在行或列，不能作为值或报告筛选 / Date-group fields can only be Rows or Columns, not Values or Report filters".into());}
+    if axis>=2&&layout.is_group_field(field){return Err("分组字段只能放在行或列，不能作为值或报告筛选 / Group fields can only be Rows or Columns, not Values or Report filters".into());}
     if axis==2 {if spec.values.iter().any(|value|value.field==field){spec.values.retain(|value|value.field!=field);}else{spec.values.push(PivotValue {field,aggregate:Aggregate::Sum});}}
     else {let active=match axis{0=>spec.rows.contains(&field),1=>spec.columns.contains(&field),_=>spec.filters.iter().any(|filter|filter.field==field)};spec.rows.retain(|&value|value!=field);spec.columns.retain(|&value|value!=field);spec.filters.retain(|filter|filter.field!=field);if !active {match axis{0=>spec.rows.push(field),1=>spec.columns.push(field),_=>spec.filters.push(PivotFilter {field,included:None})}}}
     Ok(())
 }
 fn date_unit_title(unit:DateUnit)->&'static str { match unit {DateUnit::Years=>"年 / Year",DateUnit::Quarters=>"季度 / Quarter",DateUnit::Months=>"月 / Month"} }
 fn pivot_field_title(field:usize,headers:&[String],raw_headers:&[String],layout:&pivot::LogicalFields)->String {
-    layout.unit_for_field(field).map(|unit|format!("{} · {}",date_unit_title(unit),layout.group_base.and_then(|base|raw_headers.get(base)).map(String::as_str).unwrap_or("Date"))).unwrap_or_else(||headers.get(field).cloned().unwrap_or_default())
+    layout.unit_for_field(field).map(|unit|format!("{} · {}",date_unit_title(unit),layout.group_base.and_then(|base|raw_headers.get(base)).map(String::as_str).unwrap_or("Date"))).or_else(||(layout.numeric_field==Some(field)).then(||format!("Numeric range · {}",layout.group_base.and_then(|base|raw_headers.get(base)).map(String::as_str).unwrap_or("Value")))).unwrap_or_else(||headers.get(field).cloned().unwrap_or_default())
 }
 impl SheetView {
     pub fn edit_chart(&mut self,window:&mut Window,cx:&mut Context<Self>) {
@@ -240,17 +273,20 @@ impl SheetView {
         let data=match pivot::source_data(&self.wb,&source,range) { Ok(data)=>data,Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); return; } };
         let field=(0..data[0].len()).rev().find(|&i|data.iter().skip(1).any(|r|r[i].is_number())).unwrap_or(data[0].len()-1);
         let aggregate=if data[0].len()>1 && data.iter().skip(1).any(|r|r[field].is_number()) {Aggregate::Sum} else {Aggregate::Count};
-        self.set_pivot_dialog(PivotSpec { source,range,rows:vec![0],columns:vec![],values:vec![PivotValue { field,aggregate }],filters:vec![],date_group:None,target:String::new() },data,None,window,cx);
+        self.set_pivot_dialog(PivotSpec { source,range,rows:vec![0],columns:vec![],values:vec![PivotValue { field,aggregate }],filters:vec![],date_group:None,numeric_group:None,target:String::new() },data,None,window,cx);
     }
     fn set_pivot_dialog(&mut self,spec:PivotSpec,data:Vec<Vec<serde_json::Value>>,edit:Option<String>,window:&mut Window,cx:&mut Context<Self>) {
         let field=|text:String,cx:&mut Context<Self>|cx.new(|cx| { let mut f=TextField::new("",cx); f.set_text(&text,cx); f });
         let source=field(spec.source.clone(),cx); let (r1,c1,r2,c2)=spec.range; let range=field(format!("{}{}:{}{}",column_name(c1),r1,column_name(c2),r2),cx); let search=field(String::new(),cx);
         let fields_search=field(String::new(),cx);
+        let numeric_start=field(spec.numeric_group.as_ref().and_then(|g|g.start.clone()).unwrap_or_default(),cx);let numeric_end=field(spec.numeric_group.as_ref().and_then(|g|g.end.clone()).unwrap_or_default(),cx);let numeric_interval=field(spec.numeric_group.as_ref().map(|g|g.interval.clone()).unwrap_or_else(||"1".into()),cx);
         for f in [&source,&range,&search,&fields_search] { self._subs.push(cx.subscribe_in(f,window,|v,_,ev,w,cx|match ev { TextFieldEvent::Cancel=>v.close_dlg(w,cx),TextFieldEvent::Changed=>cx.notify(),TextFieldEvent::Submit=>v.apply_pivot(w,cx),_=>{} })); }
+        for f in [&numeric_start,&numeric_end,&numeric_interval] {self._subs.push(cx.subscribe_in(f,window,|v,_,ev,w,cx|match ev {TextFieldEvent::Cancel=>v.close_dlg(w,cx),TextFieldEvent::Changed=>cx.notify(),TextFieldEvent::Submit=>v.apply_numeric_group_draft(cx),_=>{}}));}
+        let numeric_group_allowed=edit.as_ref().and_then(|part|self.wb.pivots.iter().find(|p|&p.part==part)).is_none_or(|p|p.foreign.is_none());
         let raw_headers=data[0].iter().map(pivot::label).collect::<Vec<_>>();
-        let layout=match pivot::logical_fields(&data,spec.date_group.as_ref()) {Ok(layout)=>layout,Err(e)=>{self.note=Some(e.to_string().into());cx.notify();return;}};
-        let headers=layout.headers.clone();let group_base=spec.date_group.as_ref().map_or(0,|group|group.field).min(raw_headers.len().saturating_sub(1));
-        self.dlg=Some(Dlg::Pivot(PivotDialog { spec,headers,raw_headers,layout,group_base,data,edit,source:source.clone(),range,search,fields_search,error:None })); window.focus(&source.focus_handle(cx)); cx.notify();
+        let layout=match pivot::logical_fields_for_spec(&data,&spec) {Ok(layout)=>layout,Err(e)=>{self.note=Some(e.to_string().into());cx.notify();return;}};
+        let headers=layout.headers.clone();let group_base=spec.date_group.as_ref().map(|g|g.field).or_else(||spec.numeric_group.as_ref().map(|g|g.field)).unwrap_or(0).min(raw_headers.len().saturating_sub(1));let mode=DateGroupMode::from_spec(&spec);
+        self.dlg=Some(Dlg::Pivot(PivotDialog { spec,headers,raw_headers,layout,group_base,mode,numeric_group_allowed,numeric_start,numeric_end,numeric_interval,data,edit,source:source.clone(),range,search,fields_search,error:None })); window.focus(&source.focus_handle(cx)); cx.notify();
     }
     pub fn current_pivot(&self) -> Option<usize> {let name=self.wb.sheet_name(self.sheet())?;let matches=self.wb.pivots.iter().enumerate().filter(|(_,p)|p.spec.target==name).collect::<Vec<_>>();if matches.len()==1 {return Some(matches[0].0);}let (_,row,col)=self.wb.model.get_selected_cell();matches.into_iter().find(|(_,p)|p.foreign.as_ref().is_some_and(|f|row>=f.origin.0&&col>=f.origin.1&&row<f.origin.0+f.extent.0 as i32&&col<f.origin.1+f.extent.1 as i32)).map(|(i,_)|i)}
     pub fn edit_pivot(&mut self,window:&mut Window,cx:&mut Context<Self>) {
@@ -263,11 +299,17 @@ impl SheetView {
         let result=parse_range(&range_text,false).and_then(|r|r.ok_or("请选择数据范围 / Select a data range".into())).and_then(|range|pivot::source_data(&self.wb,&source,range).map(|data|(range,data)).map_err(|e|e.to_string())).and_then(|(range,data)|rebind_pivot_fields(&spec,&old_raw_headers,&old_layout,old_group_base,&data).map(|(mut spec,layout,group_base)|{spec.source=source.clone();spec.range=range;let raw_headers=data[0].iter().map(pivot::label).collect();(spec,layout,group_base,raw_headers,data)}));
         if let Some(Dlg::Pivot(d))=&mut self.dlg { match result {
             Err(e)=>d.error=Some(e),Ok((spec,layout,group_base,raw_headers,data))=> {
-                d.headers=layout.headers.clone();d.layout=layout;d.raw_headers=raw_headers;d.data=data;d.spec=spec;d.group_base=group_base;d.error=None;
+                d.headers=layout.headers.clone();d.layout=layout;d.raw_headers=raw_headers;d.data=data;d.spec=spec;d.group_base=group_base;if d.mode!=DateGroupMode::Numeric{d.mode=DateGroupMode::from_spec(&d.spec);}d.error=None;
             }
         } } cx.notify();
     }
+    fn apply_numeric_group_draft(&mut self,cx:&mut Context<Self>) {
+        let Some(Dlg::Pivot(d))=&self.dlg else {return};if d.mode!=DateGroupMode::Numeric||!d.numeric_group_allowed{return;}let group=NumericGrouping {field:d.group_base,interval:d.numeric_interval.read(cx).text.trim().to_string(),start:match d.numeric_start.read(cx).text.trim(){""=>None,value=>Some(value.into())},end:match d.numeric_end.read(cx).text.trim(){""=>None,value=>Some(value.into())}};
+        let result=change_numeric_group(&d.spec,&d.raw_headers,&d.data,group);
+        if let Some(Dlg::Pivot(d))=&mut self.dlg {match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.mode=DateGroupMode::Numeric;d.error=None;},Err(e)=>d.error=Some(numeric_error_message(&e))}}cx.notify();
+    }
     pub fn apply_pivot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.dlg.as_ref(),Some(Dlg::Pivot(d)) if d.mode==DateGroupMode::Numeric) {self.apply_numeric_group_draft(cx);if matches!(self.dlg.as_ref(),Some(Dlg::Pivot(d)) if d.error.is_some()){return;}}
         let Some(Dlg::Pivot(d))=&self.dlg else { return };
         let creating=d.edit.is_none(); let spec=d.spec.clone(); let part=d.edit.clone();
         let result=if d.source.read(cx).text.trim()!=spec.source || parse_range(&d.range.read(cx).text,false).ok().flatten()!=Some(spec.range) { Err("源或范围已修改，请先点击读取字段 / Reload fields before applying".into()) }
@@ -292,29 +334,35 @@ impl SheetView {
             .child(crate::fd::message(crate::fd::Tone::Info,if d.edit.is_some() {crate::localized_format!("编辑输出到「{}」的透视表","Editing the pivot that outputs to “{}”",d.spec.target)} else {tr("将在新工作表中创建透视表","The pivot will be created on a new sheet").to_string()}))
             .child(div().flex().items_end().gap(px(8.)).child(div().flex_1().min_w_0().child(crate::fd::field(tr("源工作表","Source sheet"),crate::fd::input(&d.source)))).child(div().flex_1().min_w_0().child(crate::fd::field(tr("数据区域（含标题行）","Range (with headers)"),crate::fd::input(&d.range)))).child(crate::fd::secondary("pivot-load-fields",tr("读取字段","Reload fields")).on_click(cx.listener(|v,_,_,cx|v.load_pivot_fields(cx)))))
             .child(crate::fd::field(tr("搜索字段","Find fields"),crate::fd::input(&d.fields_search)));
-        let field_query=d.fields_search.read(cx).text.to_lowercase();let selected_mode=DateGroupMode::from_spec(&d.spec);let mut modes=div().flex().flex_wrap().gap(px(4.));
+        let field_query=d.fields_search.read(cx).text.to_lowercase();let selected_mode=d.mode;let mut modes=div().flex().flex_wrap().gap(px(4.));
         for (i,mode) in DATE_GROUP_MODES.into_iter().enumerate() {
-            let selected=mode==selected_mode;
-            modes=modes.child(crate::fd::chip(("pivot-group-mode",i),bi(mode.label()),selected,fam).on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {let result=change_date_group(&d.spec,&d.raw_headers,&d.data,d.group_base,mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.error=None;},Err(e)=>d.error=Some(e)}}cx.notify();})));
+            let selected=mode==selected_mode;let disabled=mode==DateGroupMode::Numeric&&!d.numeric_group_allowed;
+            let chip=crate::fd::chip(("pivot-group-mode",i),bi(mode.label()),selected,fam).when(!disabled,|c|c.on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {if mode==DateGroupMode::Numeric{d.mode=mode;d.error=None;}else{let result=change_date_group(&d.spec,&d.raw_headers,&d.data,d.group_base,mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.mode=mode;d.error=None;},Err(e)=>d.error=Some(e)}}}cx.notify();}))).when(disabled,|c|c.opacity(0.5));modes=modes.child(chip);
         }
         let matching_bases=d.raw_headers.iter().enumerate().filter(|(_,header)|header.to_lowercase().contains(&field_query)).map(|(i,_)|i).collect::<Vec<_>>();let mut base_indices=Vec::new();
         if d.group_base<d.raw_headers.len() {base_indices.push(d.group_base);}
         base_indices.extend(matching_bases.iter().copied().filter(|&i|i!=d.group_base).take(150usize.saturating_sub(base_indices.len())));
         let visible_matches=matching_bases.iter().filter(|i|base_indices.contains(i)).count();let hidden_matches=matching_bases.len().saturating_sub(visible_matches);
         let mut bases=div().flex().flex_wrap().gap(px(4.));
-        for i in base_indices {let header=d.raw_headers[i].clone();let selected=d.group_base==i;bases=bases.child(crate::fd::chip(("pivot-group-base",i),header,selected,fam).on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {let mode=DateGroupMode::from_spec(&d.spec);let result=change_date_group(&d.spec,&d.raw_headers,&d.data,i,mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.group_base=i;d.error=None;},Err(e)=>d.error=Some(e)}}cx.notify();})));}
+        for i in base_indices {let header=d.raw_headers[i].clone();let selected=d.group_base==i;bases=bases.child(crate::fd::chip(("pivot-group-base",i),header,selected,fam).on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {if d.mode==DateGroupMode::Numeric {d.group_base=i;d.error=None;}else{let result=change_date_group(&d.spec,&d.raw_headers,&d.data,i,d.mode);match result {Ok((spec,layout))=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.group_base=i;d.error=None;},Err(e)=>d.error=Some(e)}}}cx.notify();})));}
         let base_notice=(hidden_matches>0).then(||crate::localized_format!("另有 {} 个匹配字段未显示，请用搜索缩小范围","{} more matching fields not shown; narrow the search",hidden_matches));
         let mut grouping=div().flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(4.)).border_1().border_color(fluent::divider())
-            .child(crate::fd::field(tr("日期字段","Date field"),bases)).children(base_notice.map(crate::fd::hint))
+            .child(crate::fd::field(if d.mode==DateGroupMode::Numeric{tr("数值字段","Numeric field")}else{tr("日期字段","Date field")},bases)).children(base_notice.map(crate::fd::hint))
             .child(crate::fd::field(tr("分组方式","Group by"),modes))
-            .child(crate::fd::hint(tr("仅支持 1900 日期系统的整数日期，不支持空白、带时间的值和虚构日期 1900-02-29。只按月分组会合并不同年份。","Only whole dates in the 1900 date system; no blanks, times or the fictitious 1900-02-29. Grouping by month alone merges years.")));
-        if let Some(group)=d.spec.date_group.as_ref() {
+            .child(crate::fd::hint(if d.mode==DateGroupMode::Numeric{tr("数值必须为有限十进制数；空白起点/终点分别自动取源最小值/最大值。桶为左闭右开，最后一桶包含终点。","Values must be finite decimals. Blank start/end use the source minimum/maximum independently. Buckets are left-closed/right-open; the final bucket includes the end.")}else{tr("仅支持 1900 日期系统的整数日期，不支持空白、带时间的值和虚构日期 1900-02-29。只按月分组会合并不同年份。","Only whole dates in the 1900 date system; no blanks, times or the fictitious 1900-02-29. Grouping by month alone merges years.")}));
+        if !d.numeric_group_allowed {grouping=grouping.child(crate::fd::hint(tr("外来透视表暂不支持数值区间分组；请从源数据新建透视表。","Numeric grouping is not supported for imported pivots yet; create a new pivot from source data.")));}
+        if d.mode==DateGroupMode::Numeric {
+            grouping=grouping.child(div().flex().flex_wrap().gap(px(8.)).child(div().flex_1().min_w_0().child(crate::fd::field(tr("起点（空=自动）","Start (blank=auto)"),crate::fd::input(&d.numeric_start)))).child(div().flex_1().min_w_0().child(crate::fd::field(tr("终点（空=自动）","End (blank=auto)"),crate::fd::input(&d.numeric_end)))).child(div().flex_1().min_w_0().child(crate::fd::field(tr("步长","Interval"),crate::fd::input(&d.numeric_interval)))));
+            grouping=grouping.child(crate::fd::secondary("pivot-apply-numeric-group",tr("应用分组参数","Apply grouping parameters")).on_click(cx.listener(|v,_,_,cx|v.apply_numeric_group_draft(cx))));
+            let bounds=(d.layout.group_base==Some(d.group_base)).then_some(d.layout.numeric_bounds.as_ref()).flatten().map(|(start,end)|crate::localized_format!("当前有效范围：{} 至 {}；范围外值进入小于起点/大于终点桶。","Current effective bounds: {} to {}; out-of-range values enter underflow/overflow buckets.",start,end)).unwrap_or_else(||tr("应用参数后显示有效范围；范围外值进入小于起点/大于终点桶。","Apply the parameters to show effective bounds; out-of-range values enter underflow/overflow buckets.").to_string());grouping=grouping.child(crate::fd::hint(bounds));
+        }
+        if d.mode!=DateGroupMode::Numeric&&let Some(group)=d.spec.date_group.as_ref() {
             let bounds=group.bounds.map(|(start,end)|format!("{} – {}",pivot::date_serial_iso(start).unwrap_or_else(||"?".into()),pivot::date_serial_iso(end).unwrap_or_else(||"?".into()))).unwrap_or_else(||tr("自动","Automatic").into());
             let mut line=div().flex().flex_wrap().items_center().gap(px(8.)).child(div().text_color(fluent::text_secondary()).child(crate::localized_format!("范围：{}","Bounds: {}",bounds)));
             if group.bounds.is_some() {line=line.child(crate::fd::subtle("pivot-group-auto-bounds","arrow_sync",tr("改用自动范围","Use automatic bounds")).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::Pivot(d))=&mut v.dlg {let mut spec=d.spec.clone();if let Some(group)=&mut spec.date_group {group.bounds=None;}match pivot::logical_fields(&d.data,spec.date_group.as_ref()){Ok(layout)=>{d.headers=layout.headers.clone();d.layout=layout;d.spec=spec;d.error=None;},Err(e)=>d.error=Some(e.to_string())}}cx.notify();}))); }
             grouping=grouping.child(line);
         }
-        body=body.child(crate::fd::section(tr("日期分组","Date grouping"))).child(grouping);
+        body=body.child(crate::fd::section(tr("分组设置","Grouping"))).child(grouping);
         for (axis,zh,en) in [(0,"行","Rows"),(1,"列","Columns"),(2,"值","Values"),(3,"报表筛选","Report filters")] {
             let mut row=div().flex().flex_wrap().gap(px(4.));
             for (i,_) in d.headers.iter().enumerate().filter(|(i,_)|pivot_field_title(*i,&d.headers,&d.raw_headers,&d.layout).to_lowercase().contains(&field_query)).take(150) {
@@ -323,7 +371,7 @@ impl SheetView {
                 let disabled=axis>=2&&d.layout.is_group_field(i);
                 let label=order.filter(|_|!disabled).map(|n|format!("{} {}",n+1,bi(&label))).unwrap_or_else(||bi(&label));
                 let chip=crate::fd::chip(("pivot-field",axis*(d.headers.len()+1)+i),label,order.is_some()&&!disabled,fam).when(disabled,|c|c.opacity(0.45).cursor_default());
-                row=row.child(chip.on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {if axis>=2&&d.layout.is_group_field(i){d.error=Some(tr("日期分组字段只能放在行或列。","Date-group fields can only go in Rows or Columns.").into());}else{match toggle_pivot_field(&mut d.spec,i,axis,&d.layout){Ok(())=>d.error=None,Err(e)=>d.error=Some(e)}}}cx.notify();})));
+                row=row.child(chip.on_click(cx.listener(move |v,_,_,cx| {if let Some(Dlg::Pivot(d))=&mut v.dlg {if axis>=2&&d.layout.is_group_field(i){d.error=Some(tr("分组字段只能放在行或列。","Grouped fields can only go in Rows or Columns.").into());}else{match toggle_pivot_field(&mut d.spec,i,axis,&d.layout){Ok(())=>d.error=None,Err(e)=>d.error=Some(e)}}}cx.notify();})));
             }
             let hint=match axis {0=>tr("按点选顺序形成层次","Order of clicks sets the hierarchy"),2=>tr("同一字段可添加多个汇总方式","A field can have several summaries"),_=>""};
             body=body.child(div().flex().flex_col().gap(px(6.)).child(div().flex().items_baseline().gap(px(8.)).child(crate::fd::section(tr(zh,en))).child(crate::fd::hint(hint))).child(row));
@@ -397,10 +445,10 @@ impl SheetView {
 
 #[cfg(test)]
 mod tests {
-    use super::{chart_range,chart_colors,change_date_group,rebind_pivot_fields,toggle_pivot_field,DateGroupMode,DATE_GROUP_MODES,pivot};
-    use pureoffice_sheet::pivot::{PivotSpec,DateGrouping,DateUnit,Aggregate,PivotValue,PivotFilter};
+    use super::{chart_range,chart_colors,change_date_group,change_numeric_group,rebind_pivot_fields,toggle_pivot_field,DateGroupMode,DATE_GROUP_MODES,pivot};
+    use pureoffice_sheet::pivot::{PivotSpec,DateGrouping,DateUnit,NumericGrouping,Aggregate,PivotValue,PivotFilter};
     use serde_json::json;
-    fn pivot_spec()->PivotSpec {PivotSpec {source:"Data".into(),range:(1,1,4,3),rows:vec![0],columns:vec![],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:None,target:"Pivot".into()}}
+    fn pivot_spec()->PivotSpec {PivotSpec {source:"Data".into(),range:(1,1,4,3),rows:vec![0],columns:vec![],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:None,numeric_group:None,target:"Pivot".into()}}
     fn pivot_data()->Vec<Vec<serde_json::Value>> {vec![vec![json!("Date"),json!("Amount"),json!("Region")],vec![json!(45292),json!(10),json!("East")],vec![json!(45323),json!(20),json!("West")],vec![json!(45658),json!(30),json!("East")]]}
     fn raw_headers(data:&[Vec<serde_json::Value>])->Vec<String> {data[0].iter().map(pivot::label).collect()}
     #[test]
@@ -432,6 +480,30 @@ mod tests {
         let before=spec.clone();assert!(change_date_group(&spec,&headers,&data,0,DateGroupMode::Year).unwrap_err().contains("split across Rows"));assert_eq!(spec,before);
         let mut measure=pivot_spec();measure.values=vec![PivotValue {field:0,aggregate:Aggregate::Count}];let before=measure.clone();assert!(change_date_group(&measure,&headers,&data,0,DateGroupMode::Year).unwrap_err().contains("Remove this field"));assert_eq!(measure,before);
         let mut filtered=pivot_spec();filtered.filters=vec![PivotFilter {field:0,included:None}];assert!(change_date_group(&filtered,&headers,&data,0,DateGroupMode::Month).is_err());
+    }
+    #[test]
+    fn numeric_group_ui_helper_preserves_axes_and_rebinds_after_reload() {
+        let data=vec![vec![json!("Amount"),json!("Sales"),json!("Region"),json!("Channel")],vec![json!(0.1),json!(1),json!("East"),json!("A")],vec![json!(0.2),json!(2),json!("West"),json!("B")],vec![json!(0.3),json!(3),json!("East"),json!("A")]];let headers=raw_headers(&data);let mut spec=pivot_spec();spec.range=(1,1,4,4);spec.rows=vec![0];spec.columns=vec![2];spec.filters=vec![PivotFilter {field:3,included:Some(vec![json!("A")])}];
+        let group=NumericGrouping {field:0,interval:"0.1".into(),start:Some("0".into()),end:Some("0.3".into())};let (grouped,layout)=change_numeric_group(&spec,&headers,&data,group.clone()).unwrap();assert_eq!(grouped.rows,vec![0]);assert_eq!(grouped.columns,spec.columns);assert_eq!(grouped.filters,spec.filters);assert_eq!(layout.numeric_field,Some(0));assert_eq!(layout.numeric_bounds,Some(("0".into(),"0.3".into())));assert!(layout.is_group_field(0));assert_eq!(DateGroupMode::from_spec(&grouped),DateGroupMode::Numeric);assert!(DATE_GROUP_MODES.contains(&DateGroupMode::Numeric));
+        let before=grouped.clone();let mut invalid=group.clone();invalid.start=Some("0.3".into());invalid.end=Some("0.1".into());assert!(change_numeric_group(&grouped,&headers,&data,invalid).is_err());assert_eq!(grouped,before);
+        let (cleared,raw)=change_date_group(&grouped,&headers,&data,0,DateGroupMode::None).unwrap();assert!(cleared.numeric_group.is_none());assert_eq!(cleared.rows,vec![0]);assert_eq!(raw.numeric_field,None);
+        let old_layout=pivot::logical_fields_for_spec(&data,&grouped).unwrap();let reordered=vec![vec![json!("Region"),json!("Amount"),json!("Channel"),json!("Sales")],vec![json!("East"),json!(0.1),json!("A"),json!(1)],vec![json!("West"),json!(0.2),json!("B"),json!(2)],vec![json!("East"),json!(0.3),json!("A"),json!(3)]];let (next,new_layout,base)=rebind_pivot_fields(&grouped,&headers,&old_layout,0,&reordered).unwrap();assert_eq!(base,1);assert_eq!(next.numeric_group.as_ref().unwrap().field,1);assert_eq!(next.rows,vec![1]);assert_eq!(next.columns,vec![0]);assert_eq!(next.values[0].field,3);assert_eq!(next.filters[0].field,2);assert_eq!(new_layout.numeric_field,Some(1));
+    }
+    #[gpui::test]
+    fn numeric_pivot_window_submit_uses_latest_draft_and_escape_keeps_workbook_safe(cx:&mut gpui::TestAppContext) {
+        use super::super::{Dlg,SheetView};use gpui::{px,size,Focusable,VisualTestContext};use pureoffice_sheet::Workbook;
+        fn submit_source(view:&gpui::Entity<SheetView>,cx:&mut VisualTestContext){view.update(cx,|v,cx|if let Some(Dlg::Pivot(d))=&v.dlg {d.source.update(cx,|_,cx|cx.emit(super::TextFieldEvent::Submit));});cx.update(|w,a|w.draw(a).clear());}
+        fn submit_numeric(view:&gpui::Entity<SheetView>,cx:&mut VisualTestContext){view.update(cx,|v,cx|if let Some(Dlg::Pivot(d))=&v.dlg {d.numeric_start.update(cx,|_,cx|cx.emit(super::TextFieldEvent::Submit));});cx.update(|w,a|w.draw(a).clear());}
+        cx.update(super::super::bind_keys);let mut wb=Workbook::new("Pivot UI");wb.fill(0,&[vec!["Amount".into(),"Sales".into()],vec!["0.1".into(),"1".into()],vec!["0.3".into(),"2".into()]]).unwrap();
+        let (view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Pivot UI".into(),window,cx));cx.simulate_resize(size(px(1500.),px(1000.)));cx.update(|w,a|w.draw(a).clear());cx.update(|w,a|view.update(a,|v,cx|{v.wb.select((1,1),(3,2));v.open_pivot(w,cx);}));cx.update(|w,a|w.draw(a).clear());assert!(view.update(cx,|v,_|v.dlg.is_some()),"pivot dialog did not open: {:?}",view.update(cx,|v,_|v.wb.selection()));
+        view.update(cx,|v,cx|if let Some(Dlg::Pivot(d))=&mut v.dlg {d.mode=DateGroupMode::Numeric;d.numeric_start.update(cx,|f,cx|f.set_text("0",cx));d.numeric_end.update(cx,|f,cx|f.set_text("0.3",cx));d.numeric_interval.update(cx,|f,cx|f.set_text("0.1",cx));});submit_source(&view,cx);
+        assert_eq!(view.update(cx,|v,_|v.wb.pivots[0].spec.numeric_group.clone().unwrap()),NumericGrouping {field:0,interval:"0.1".into(),start:Some("0".into()),end:Some("0.3".into())});
+        cx.update(|w,a|view.update(a,|v,cx|{v.wb.model.set_selected_sheet(0).unwrap();v.wb.select((1,1),(3,2));v.open_pivot(w,cx);}));cx.update(|w,a|w.draw(a).clear());assert!(view.update(cx,|v,_|v.dlg.is_some()),"second pivot dialog did not open");let prior=view.update(cx,|v,_|(v.wb.model.to_bytes(),v.wb.pivots.clone()));
+        view.update(cx,|v,cx|if let Some(Dlg::Pivot(d))=&mut v.dlg {d.mode=DateGroupMode::Numeric;d.numeric_start.update(cx,|f,cx|f.set_text("0.3",cx));d.numeric_end.update(cx,|f,cx|f.set_text("0.1",cx));d.numeric_interval.update(cx,|f,cx|f.set_text("0.1",cx));});submit_source(&view,cx);
+        view.update(cx,|v,cx|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("invalid final confirmation closed dialog")};assert!(d.error.as_deref().is_some_and(|e|e.contains("起点")||e.contains("start must be less than end")),"unexpected numeric error: {:?}",d.error);assert_eq!(d.numeric_start.read(cx).text,"0.3");assert_eq!(v.wb.model.to_bytes(),prior.0);assert_eq!(v.wb.pivots,prior.1);});
+        cx.update(|w,a|view.update(a,|v,cx|if let Some(Dlg::Pivot(d))=&v.dlg {w.focus(&d.numeric_start.focus_handle(cx));}));cx.simulate_keystrokes("escape");cx.update(|w,a|w.draw(a).clear());view.update(cx,|v,_|{assert!(v.dlg.is_none());assert_eq!(v.wb.model.to_bytes(),prior.0);assert_eq!(v.wb.pivots,prior.1);});
+        cx.update(|w,a|view.update(a,|v,cx|{v.wb.model.set_selected_sheet(0).unwrap();v.wb.select((1,1),(3,2));v.open_pivot(w,cx);}));cx.update(|w,a|w.draw(a).clear());assert!(view.update(cx,|v,_|v.dlg.is_some()),"third pivot dialog did not open");cx.update(|w,a|{view.update(a,|v,cx|{if let Some(Dlg::Pivot(d))=&mut v.dlg {d.mode=DateGroupMode::Numeric;d.numeric_start.update(cx,|f,cx|f.set_text("0",cx));d.numeric_end.update(cx,|f,cx|f.set_text("0.3",cx));d.numeric_interval.update(cx,|f,cx|f.set_text("0.1",cx));w.focus(&d.numeric_start.focus_handle(cx));}});});cx.update(|w,a|w.draw(a).clear());view.update(cx,|v,_|if let Some(Dlg::Pivot(d))=&mut v.dlg {let (spec,layout)=change_date_group(&d.spec,&d.raw_headers,&d.data,d.group_base,DateGroupMode::None).unwrap();d.spec=spec;d.layout=layout;d.mode=DateGroupMode::None;});cx.update(|w,a|w.draw(a).clear());
+        submit_numeric(&view,cx);view.update(cx,|v,_|{let Some(Dlg::Pivot(d))=&v.dlg else{panic!("hidden-field submit closed dialog")};assert_eq!(d.mode,DateGroupMode::None);assert!(d.spec.numeric_group.is_none());});submit_source(&view,cx);assert!(view.update(cx,|v,_|v.wb.pivots.last().unwrap().spec.numeric_group.is_none()));
     }
     #[test]
     fn reload_rebinds_group_units_and_raw_selections_by_header() {

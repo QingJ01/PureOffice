@@ -8,12 +8,14 @@ impl Workbook {
         use FileKind::*;
         let mut r=Report::default();
         if self.date1904_converted {r.add("sheet.date1904","此文件原为 1904 日期系统，已换算为 1900 系统：日期显示不变，保存后按 1900 系统存储；公式中直接写的日期序列号不会换算","This file used the 1904 date system and was converted to 1900: dates look the same and are saved in the 1900 system; serial numbers typed directly into formulas are not converted",false);}
-        for warning in crate::pivot::foreign_warnings(self) {r.add_detail("sheet.pivots",format!("外部透视表：{warning}"),warning,false);}
+        let pivot_warnings=crate::pivot::foreign_warnings(self);
+        for warning in &pivot_warnings {r.add_detail("sheet.pivots",format!("外部透视表：{warning}"),warning.clone(),false);}
         if let Source::Legacy {filters_lost,conditional_lost}=&self.source {
             if *filters_lost {r.add("sheet.filters","源 XLS 包含未能完整读入的筛选条件；行隐藏状态保留","Source XLS contains filter criteria that could not be fully imported; hidden rows are retained",false);}
             if *conditional_lost {r.add("sheet.conditional","源 XLS 中有条件格式未能读入模型；本次保存无法恢复这些源记录","Some source XLS conditional-format records were not imported; saving cannot recover those source records",false);}
         }
         if self.has_macros()&&kind!=Xlsm {r.add("sheet.macros","宏格式或 VBA 部件必须保存为 .xlsm；不允许去掉宏","VBA or a macro-enabled workbook requires .xlsm; macro removal is blocked",true);}
+        if kind==Xls&&(self.pivots.iter().any(|p|p.spec.numeric_group.is_some())||pivot_warnings.iter().any(|warning|warning.contains("Numeric range grouping"))) {r.add("sheet.pivots.numeric_group","XLS 无法保留透视表数值区间分组；请另存为 XLSX","XLS cannot preserve numeric pivot grouping; save as XLSX",true);}
         if (!self.charts.is_empty()||!self.pivots.is_empty()||crate::pivot::has_foreign_parts(self))&&!matches!(kind,Xlsx|Xlsm|Xltx) {
             r.add("sheet.objects","图表和数据透视表必须使用 XLSX 系列格式","Charts and pivot tables require XLSX; save a copy as .xlsx",true);
         }
