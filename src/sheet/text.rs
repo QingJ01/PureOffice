@@ -8,21 +8,20 @@ pub fn font_px(size:i32)->f32 {(if size>0 {size} else {11}) as f32*13./11.}
 pub fn font_family(name:&str)->&'static str {crate::fonts::family(name).unwrap_or(crate::theme::UI_FONT)}
 
 pub(crate) fn fit_pivot_label_columns(wb:&mut pureoffice_sheet::Workbook,index:usize,mut measure:impl FnMut(&Style,&str)->f32) {
-    let Some(pivot)=wb.pivots.get(index) else{return;};if pivot.foreign.is_some(){return;}
-    let target=pivot.spec.target.clone();let Ok(table)=pureoffice_sheet::pivot::summarize(&pivot.snapshot,&pivot.spec) else{return;};
-    let Some(sheet)=wb.sheet_names().iter().position(|name|name==&target).map(|index|index as u32) else{return;};
-    let mut widths=BTreeMap::<i32,f32>::new();
+    let Some(pivot)=wb.pivots.get(index) else{return;};if pivot.foreign.is_some(){return;}let target=pivot.spec.target.clone();let snapshot=pivot.snapshot.clone();let spec=pivot.spec.clone();let mut witnesses=pivot.auto_fit_widths.clone();
+    let Ok(table)=pureoffice_sheet::pivot::summarize(&snapshot,&spec) else{return;};let output_width=table.first().map_or(0,|row|row.len()) as i32;witnesses.retain(|column,_|column>0&&column<=output_width);
+    let Some(sheet)=wb.sheet_names().iter().position(|name|name==&target).map(|index|index as u32) else{return;};let mut widths=BTreeMap::<i32,f32>::new();
     for (row,values) in table.iter().enumerate() {for (column,value) in values.iter().enumerate() {
         let Some(label)=value.as_str().filter(|label|!label.is_empty()) else{continue;};let column=column as i32+1;
-        let width=wb.model.get_column_width(sheet,column).unwrap_or(90.);if (width-90.).abs()>f64::EPSILON {continue;}
+        let width=wb.model.get_column_width(sheet,column).unwrap_or(90.);let is_default=pureoffice_sheet::pivot::auto_fit_width_matches(width,90.);let witnessed=witnesses.get(column).is_some_and(|expected|pureoffice_sheet::pivot::auto_fit_width_matches(width,expected));if witnesses.get(column).is_some()&&!witnessed{witnesses.remove(column);}
+        if !is_default&&!witnessed {continue;}
         let style=wb.model.get_cell_style(sheet,row as i32+1,column).unwrap_or_default();let required=measure(&style,label)+6.;
-        if required.is_finite()&&required>90. {widths.entry(column).and_modify(|width|*width=width.max(required)).or_insert(required);}
+        if required.is_finite()&&f64::from(required)>width {widths.entry(column).and_modify(|width|*width=width.max(required)).or_insert(required);}
     }}
     for (column,width) in widths {
-        if wb.model.get_column_width(sheet,column).is_ok_and(|width|(width-90.).abs()<=f64::EPSILON) {
-            let _=wb.model.set_columns_width(sheet,column,column,f64::from(width));
-        }
+        let current=wb.model.get_column_width(sheet,column).unwrap_or(90.);let is_default=pureoffice_sheet::pivot::auto_fit_width_matches(current,90.);let witnessed=witnesses.get(column).is_some_and(|expected|pureoffice_sheet::pivot::auto_fit_width_matches(current,expected));if (is_default||witnessed)&&wb.model.set_columns_width(sheet,column,column,f64::from(width)).is_ok()&&let Ok(actual)=wb.model.get_column_width(sheet,column)&&actual>current{witnesses.insert(column,actual);}
     }
+    if let Some(pivot)=wb.pivots.get_mut(index){pivot.auto_fit_widths=witnesses;}
 }
 
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -100,7 +99,7 @@ pub fn wrapped_layout(text:&str,width:f32,height:f32,line_height:f32,unit:f32,al
 mod tests {
     use super::*;
     use pureoffice_opc::{chart::{Chart,ChartKind,Series},FileKind};
-    use pureoffice_sheet::{history::WorkbookHistory,pivot::{Aggregate,DateGrouping,DateUnit,PivotSpec,PivotValue},Workbook};
+    use pureoffice_sheet::{history::WorkbookHistory,pivot::{Aggregate,DateBounds,DateGrouping,DateUnit,PivotSpec,PivotValue},Workbook};
 
     fn measure(s:&str) -> f32 {s.graphemes(true).count() as f32}
 
@@ -116,7 +115,7 @@ mod tests {
     }
 
     fn pivot_spec(wb:&Workbook,grouped:bool)->PivotSpec {
-        PivotSpec {source:wb.sheet_name(0).unwrap(),range:(1,1,5,3),rows:vec![0],columns:vec![2],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:grouped.then_some(DateGrouping {field:0,units:vec![DateUnit::Days],bounds:Some((45350,45353)),day_interval:2}),numeric_group:None,target:String::new()}
+        PivotSpec {source:wb.sheet_name(0).unwrap(),range:(1,1,5,3),rows:vec![0],columns:vec![2],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:grouped.then_some(DateGrouping {field:0,units:vec![DateUnit::Days],bounds:Some(DateBounds::Days((45350,45353))),day_interval:2}),numeric_group:None,target:String::new()}
     }
 
     fn every_n_output(axis:&str)->Workbook {let mut wb=source_workbook(axis);wb.create_pivot(pivot_spec(&wb,true)).unwrap();wb}
@@ -128,34 +127,45 @@ mod tests {
     #[test]
     fn pivot_label_widths_are_saved_and_chart_anchors_follow_model_coordinates() {
         let mut wb=source_workbook("A long column axis category");let mut history=WorkbookHistory::new(&wb);
-        wb.create_pivot(pivot_spec(&wb,true)).unwrap();fit_labels(&mut wb,0);assert!(history.record(&wb));
+        wb.create_pivot(pivot_spec(&wb,true)).unwrap();fit_labels(&mut wb,0);let witnesses=wb.pivots[0].auto_fit_widths.clone();assert!(witnesses.iter().next().is_some());assert!(history.record(&wb));
         let sheet=output_sheet(&wb);let target=wb.pivots[0].spec.target.clone();let row_width=wb.model.get_column_width(sheet,1).unwrap();let axis_width=wb.model.get_column_width(sheet,2).unwrap();
         assert!(row_width>90.);assert!(axis_width>90.);
         let bytes=wb.save(FileKind::Xlsx).unwrap();let reopened=Workbook::open(&bytes,FileKind::Xlsx,"Reloaded pivot labels").unwrap();let reopened_sheet=reopened.sheet_names().iter().position(|name|name==&target).unwrap() as u32;
         assert!((reopened.model.get_column_width(reopened_sheet,1).unwrap()-row_width).abs()<0.01);assert!((reopened.model.get_column_width(reopened_sheet,2).unwrap()-axis_width).abs()<0.01);
 
         assert!(history.undo(&mut wb).unwrap());assert!(wb.pivots.is_empty());assert_eq!(wb.sheet_names().len(),1);
-        assert!(history.redo(&mut wb).unwrap());let sheet=output_sheet(&wb);assert!(wb.model.get_column_width(sheet,1).unwrap()>90.);assert!(wb.model.get_column_width(sheet,2).unwrap()>90.);
+        assert!(history.redo(&mut wb).unwrap());assert_eq!(wb.pivots[0].auto_fit_widths,witnesses);let sheet=output_sheet(&wb);assert!(wb.model.get_column_width(sheet,1).unwrap()>90.);assert!(wb.model.get_column_width(sheet,2).unwrap()>90.);
         let chart=Chart {title:"Anchored".into(),kind:ChartKind::Column,categories:vec!["A".into()],series:vec![Series {name:"Value".into(),values:vec![Some(1.)],category_formula:None,value_formula:None}],colors:vec![]};
         let part=wb.add_chart(sheet,chart,Some((1,3,3,4))).unwrap();let object=wb.charts.iter().find(|chart|chart.part==part).unwrap();let rect=wb.chart_rect(object).unwrap();
         assert_eq!((rect.x,rect.y),wb.cell_origin(sheet,4,3).unwrap());assert!(rect.x>0.);
+    }
+    #[test]
+    fn datetime_pivot_full_sentinel_width_is_saved_and_undone_atomically() {
+        use pureoffice_sheet::pivot::datetime_serial_from_iso;
+        let start=datetime_serial_from_iso("2024-02-29T00:00:00").unwrap();let end=datetime_serial_from_iso("2024-03-01T00:00:00").unwrap();let source=["2024-02-28T23:59:59","2024-02-29T00:00:00","2024-03-01T00:00:00"].map(|value|(datetime_serial_from_iso(value).unwrap() as f64/86_400.).to_string());let mut wb=Workbook::new("Date-time pivot labels");wb.fill(0,&[vec!["Date".into(),"Amount".into(),"Region".into()],vec![source[0].clone(),"8".into(),"A long datetime column title".into()],vec![source[1].clone(),"18".into(),"A long datetime column title".into()],vec![source[2].clone(),"3".into(),"A long datetime column title".into()]]).unwrap();let spec=PivotSpec {source:wb.sheet_name(0).unwrap(),range:(1,1,4,3),rows:vec![0],columns:vec![2],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:Some(DateGrouping {field:0,units:vec![DateUnit::Seconds],bounds:Some(DateBounds::Seconds((start,end))),day_interval:1}),numeric_group:None,target:String::new()};let mut history=WorkbookHistory::new(&wb);wb.create_pivot(spec).unwrap();fit_labels(&mut wb,0);assert!(history.record(&wb));let target=wb.pivots[0].spec.target.clone();let sheet=output_sheet(&wb);let row_width=wb.model.get_column_width(sheet,1).unwrap();let axis_width=wb.model.get_column_width(sheet,2).unwrap();assert!(row_width>90.);assert!(axis_width>90.);let bytes=wb.save(FileKind::Xlsx).unwrap();let reopened=Workbook::open(&bytes,FileKind::Xlsx,"Reloaded date-time labels").unwrap();let reopened_sheet=reopened.sheet_names().iter().position(|name|name==&target).unwrap() as u32;assert!((reopened.model.get_column_width(reopened_sheet,1).unwrap()-row_width).abs()<0.01);assert!((reopened.model.get_column_width(reopened_sheet,2).unwrap()-axis_width).abs()<0.01);
+        assert!(history.undo(&mut wb).unwrap());assert!(wb.pivots.is_empty());assert_eq!(wb.sheet_names().len(),1);assert!(history.redo(&mut wb).unwrap());let sheet=output_sheet(&wb);assert!((wb.model.get_column_width(sheet,1).unwrap()-row_width).abs()<0.01);assert!((wb.model.get_column_width(sheet,2).unwrap()-axis_width).abs()<0.01);
     }
 
     #[test]
     fn pivot_label_widths_change_in_single_configure_and_refresh_history_steps() {
         let mut configured=source_workbook("Axis");configured.create_pivot(pivot_spec(&configured,false)).unwrap();let mut history=WorkbookHistory::new(&configured);
-        let mut spec=configured.pivots[0].spec.clone();spec.date_group=pivot_spec(&configured,true).date_group;configured.configure_pivot(0,spec).unwrap();fit_labels(&mut configured,0);assert!(history.record(&configured));
+        let mut spec=configured.pivots[0].spec.clone();spec.date_group=pivot_spec(&configured,true).date_group;configured.configure_pivot(0,spec).unwrap();fit_labels(&mut configured,0);let configured_witnesses=configured.pivots[0].auto_fit_widths.clone();assert!(configured_witnesses.iter().next().is_some());assert!(history.record(&configured));
         let sheet=output_sheet(&configured);assert!(configured.model.get_column_width(sheet,1).unwrap()>90.);
         assert!(history.undo(&mut configured).unwrap());assert!(configured.pivots[0].spec.date_group.is_none());assert_eq!(configured.model.get_column_width(output_sheet(&configured),1).unwrap(),90.);
-        assert!(history.redo(&mut configured).unwrap());assert!(configured.model.get_column_width(output_sheet(&configured),1).unwrap()>90.);
+        assert!(history.redo(&mut configured).unwrap());assert_eq!(configured.pivots[0].auto_fit_widths,configured_witnesses);assert!(configured.model.get_column_width(output_sheet(&configured),1).unwrap()>90.);
 
-        let mut refreshed=every_n_output("A");let sheet=output_sheet(&refreshed);fit_labels(&mut refreshed,0);let mut history=WorkbookHistory::new(&refreshed);
+        let mut refreshed=every_n_output("A");let sheet=output_sheet(&refreshed);fit_labels(&mut refreshed,0);let initial_witnesses=refreshed.pivots[0].auto_fit_widths.clone();let mut history=WorkbookHistory::new(&refreshed);
         for row in 2..=5 {refreshed.model.set_user_input(0,row,3,"'A much longer column axis label").unwrap();}refreshed.model.evaluate();assert!(history.record(&refreshed));
         assert_eq!(refreshed.model.get_column_width(sheet,2).unwrap(),90.);refreshed.refresh_pivot(0).unwrap();fit_labels(&mut refreshed,0);assert!(history.record(&refreshed));
-        let fitted=refreshed.model.get_column_width(sheet,2).unwrap();assert!(fitted>90.);
-        assert!(history.undo(&mut refreshed).unwrap());assert_eq!(refreshed.model.get_column_width(sheet,2).unwrap(),90.);
-        assert!(history.redo(&mut refreshed).unwrap());assert_eq!(refreshed.model.get_column_width(sheet,2).unwrap(),fitted);
-        refreshed.model.set_columns_width(sheet,2,2,75.).unwrap();fit_labels(&mut refreshed,0);assert_eq!(refreshed.model.get_column_width(sheet,2).unwrap(),75.);
+        let fitted=refreshed.model.get_column_width(sheet,2).unwrap();let fitted_witnesses=refreshed.pivots[0].auto_fit_widths.clone();assert!(fitted>90.);assert!(fitted_witnesses.iter().next().is_some());
+        assert!(history.undo(&mut refreshed).unwrap());assert_eq!(refreshed.model.get_column_width(sheet,2).unwrap(),90.);assert_eq!(refreshed.pivots[0].auto_fit_widths,initial_witnesses);
+        assert!(history.redo(&mut refreshed).unwrap());assert_eq!(refreshed.model.get_column_width(sheet,2).unwrap(),fitted);assert_eq!(refreshed.pivots[0].auto_fit_widths,fitted_witnesses);
+        refreshed.model.set_columns_width(sheet,2,2,75.).unwrap();fit_labels(&mut refreshed,0);assert_eq!(refreshed.model.get_column_width(sheet,2).unwrap(),75.);assert_eq!(refreshed.pivots[0].auto_fit_widths.get(2),None);
+    }
+
+    #[test]
+    fn pivot_auto_fit_width_witness_survives_remove_and_convert_history() {
+        for keep_values in [false,true] {let mut wb=every_n_output("A long category axis label");fit_labels(&mut wb,0);let sheet=output_sheet(&wb);let width=wb.model.get_column_width(sheet,2).unwrap();assert!(width>90.);let witnesses=wb.pivots[0].auto_fit_widths.clone();assert!(witnesses.iter().next().is_some());let mut history=WorkbookHistory::new(&wb);wb.remove_pivot(0,keep_values).unwrap();assert!(history.record(&wb));assert!(wb.pivots.is_empty());assert!(history.undo(&mut wb).unwrap());assert_eq!(wb.pivots[0].auto_fit_widths,witnesses);assert_eq!(wb.model.get_column_width(output_sheet(&wb),2).unwrap(),width);assert!(history.redo(&mut wb).unwrap());assert!(wb.pivots.is_empty());}
     }
 
     #[test]
@@ -163,6 +173,18 @@ mod tests {
         let mut wb=every_n_output("A long column axis category");let sheet=output_sheet(&wb);wb.model.set_columns_width(sheet,1,1,120.).unwrap();fit_labels(&mut wb,0);
         assert_eq!(wb.model.get_column_width(sheet,1).unwrap(),120.);assert!(wb.model.get_column_width(sheet,2).unwrap()>90.);
         fit_pivot_label_columns(&mut wb,99,|_,_|f32::MAX);assert_eq!(wb.model.get_column_width(0,1).unwrap(),90.);
+    }
+
+    #[test]
+    fn auto_fitted_hour_width_survives_save_and_grows_for_year_axis() {
+        use pureoffice_sheet::pivot::datetime_serial_from_iso;
+        use pureoffice_opc::Package;
+        fn best_fit_part(bytes:&[u8])->String {let pkg=Package::read(bytes).unwrap();pkg.parts.iter().filter(|(part,_)|part.starts_with("xl/worksheets/sheet")).find_map(|(part,_)|pkg.text(part).filter(|xml|xml.contains("bestFit=\"1\"")).map(|_|part.clone())).expect("owned pivot column bestFit")}
+        fn has_best_fit_column(pkg:&Package,part:&str,column:u32)->bool {pkg.text(part).and_then(|xml|pureoffice_opc::xml::parse(&xml)).and_then(|root|root.child("cols").map(|cols|cols.children.iter().any(|col|matches!(col.attr("bestFit"),Some("1"|"true"))&&col.attr("min").and_then(|value|value.parse::<u32>().ok()).is_some_and(|min|min<=column)&&col.attr("max").and_then(|value|value.parse::<u32>().ok()).is_some_and(|max|column<=max)))).unwrap_or(false)}
+        fn configure_ymdh(wb:&mut Workbook,start:i64,end:i64) {let group=DateGrouping {field:0,units:vec![DateUnit::Years,DateUnit::Months,DateUnit::Days,DateUnit::Hours],bounds:Some(DateBounds::Seconds((start,end))),day_interval:1};let layout=pureoffice_sheet::pivot::logical_fields(&wb.pivots[0].snapshot,Some(&group)).unwrap();let mut spec=wb.pivots[0].spec.clone();spec.date_group=Some(group.clone());spec.rows=group.units.iter().map(|unit|layout.field_for_unit(*unit).unwrap()).collect();wb.configure_pivot(0,spec).unwrap();}
+        let start=datetime_serial_from_iso("2024-01-01T12:00:00").unwrap();let end=datetime_serial_from_iso("2025-01-01T12:00:00").unwrap();let values=[start,end].map(|ticks|(ticks as f64/86_400.).to_string());let mut wb=Workbook::new("Pivot width witness");wb.fill(0,&[vec!["Observation timestamp UTC".into(),"Amount".into()],vec![values[0].clone(),"1".into()],vec![values[1].clone(),"2".into()]]).unwrap();let spec=PivotSpec {source:wb.sheet_name(0).unwrap(),range:(1,1,3,2),rows:vec![0],columns:vec![],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:Some(DateGrouping {field:0,units:vec![DateUnit::Hours],bounds:Some(DateBounds::Seconds((start,end))),day_interval:1}),numeric_group:None,target:String::new()};wb.create_pivot(spec).unwrap();fit_pivot_label_columns(&mut wb,0,|_,label|if label.len()>20 {140.}else{60.});let target=wb.pivots[0].spec.target.clone();let sheet=output_sheet(&wb);let hour_width=wb.model.get_column_width(sheet,1).unwrap();assert!(hour_width>90.);let bytes=wb.save(FileKind::Xlsx).unwrap();let part=best_fit_part(&bytes);let mut reopened=Workbook::open(&bytes,FileKind::Xlsx,"Reopened pivot width witness").unwrap();assert!(pureoffice_sheet::pivot::auto_fit_width_matches(reopened.pivots[0].auto_fit_widths.get(1).unwrap(),hour_width));configure_ymdh(&mut reopened,start,end);fit_pivot_label_columns(&mut reopened,0,|_,label|if label.contains("(Year)") {230.}else{60.});let year_width=reopened.model.get_column_width(output_sheet(&reopened),1).unwrap();assert!(year_width>hour_width,"Year axis should grow past the saved Hours witness");assert_eq!(reopened.sheet_names().iter().position(|name|name==&target).unwrap() as u32,output_sheet(&reopened));let configured=reopened.save(FileKind::Xlsx).unwrap();let once=Workbook::open(&configured,FileKind::Xlsx,"First configured save").unwrap();assert!(once.pivots[0].auto_fit_widths.get(1).is_some_and(|width|pureoffice_sheet::pivot::auto_fit_width_matches(width,year_width)));let second=once.save(FileKind::Xlsx).unwrap();let twice=Workbook::open(&second,FileKind::Xlsx,"Second configured save").unwrap();assert!(twice.pivots[0].auto_fit_widths.get(1).is_some_and(|width|pureoffice_sheet::pivot::auto_fit_width_matches(width,year_width)));let first_pkg=Package::read(&configured).unwrap();let second_pkg=Package::read(&second).unwrap();assert_eq!(first_pkg.text("xl/pureoffice/pivots.json"),second_pkg.text("xl/pureoffice/pivots.json"));assert_eq!(first_pkg.text("xl/pivotCache/pureofficeRecords1.xml"),second_pkg.text("xl/pivotCache/pureofficeRecords1.xml"));assert!(second_pkg.text(&part).is_some_and(|xml|xml.contains("bestFit=\"1\"")));
+        let mut manual=Workbook::open(&bytes,FileKind::Xlsx,"Manually resized witness").unwrap();let manual_sheet=output_sheet(&manual);let manual_width=hour_width+12.;manual.model.set_columns_width(manual_sheet,1,1,manual_width).unwrap();fit_pivot_label_columns(&mut manual,0,|_,_|230.);assert!(pureoffice_sheet::pivot::auto_fit_width_matches(manual.model.get_column_width(manual_sheet,1).unwrap(),manual_width));assert_eq!(manual.pivots[0].auto_fit_widths.get(1),None);let manual_saved=manual.save(FileKind::Xlsx).unwrap();assert!(!has_best_fit_column(&Package::read(&manual_saved).unwrap(),&part,1));let mut manual_reopen=Workbook::open(&manual_saved,FileKind::Xlsx,"Manual resize reopened").unwrap();configure_ymdh(&mut manual_reopen,start,end);fit_pivot_label_columns(&mut manual_reopen,0,|_,_|230.);assert!(pureoffice_sheet::pivot::auto_fit_width_matches(manual_reopen.model.get_column_width(output_sheet(&manual_reopen),1).unwrap(),manual_width));
+        let mut legacy_pkg=Package::read(&bytes).unwrap();let xml=legacy_pkg.text(&part).unwrap().replace(" bestFit=\"1\"","");legacy_pkg.put(&part,xml,None);let legacy_bytes=legacy_pkg.write();let mut legacy=Workbook::open(&legacy_bytes,FileKind::Xlsx,"Legacy unmarked width").unwrap();assert_eq!(legacy.pivots[0].auto_fit_widths.get(1),None);configure_ymdh(&mut legacy,start,end);fit_pivot_label_columns(&mut legacy,0,|_,_|230.);assert!(pureoffice_sheet::pivot::auto_fit_width_matches(legacy.model.get_column_width(output_sheet(&legacy),1).unwrap(),hour_width));
     }
 
     #[test]

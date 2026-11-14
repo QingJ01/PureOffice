@@ -1426,15 +1426,15 @@ impl SheetView {
         let dialog_width=if manager {manager_dialog_width(viewport_width)} else {match self.dlg {Some(Dlg::Chart(_))=>500.,Some(Dlg::Pivot(_))=>680.,Some(Dlg::PageSetup(_))=>520.,Some(Dlg::CellIs(..)|Dlg::Filter(..))=>480.,_=>400.}};
         let ok_label=match self.dlg {Some(Dlg::RenameSheet(_))=>crate::settings::tr("重命名","Rename"),Some(Dlg::Names(_))=>crate::settings::tr("保存名称","Save name"),Some(Dlg::CfManager(_))=>crate::settings::tr("保存规则","Save rule"),Some(Dlg::PivotDelete(_))=>crate::settings::tr("删除","Delete"),_=>crate::settings::tr("确定","OK")};
         let cancel_label=if manager {crate::settings::tr("关闭","Close")} else {crate::settings::tr("取消","Cancel")};
-        let card = crate::fd::card("sheet-dlg")
+        let card = crate::fd::card("sheet-dlg").debug_selector(||"sheet-dialog-card".to_string())
             .w(px(dialog_width))
             .max_w(px(dialog_width))
             .max_h(sheet_dialog_max_height(_window.viewport_size().height,manager))
             .on_mouse_down(MouseButton::Left,|_,window,cx| { window.prevent_default(); cx.stop_propagation(); })
-            .child(crate::fd::header(title, cx.listener(|v, _, w, cx| v.close_dlg(w, cx))))
+            .child(crate::fd::header(title, cx.listener(|v, _, w, cx| v.close_dlg(w, cx))).debug_selector(||"sheet-dialog-title".to_string()))
             .child(div().id("sheet-dialog-body").debug_selector(||"sheet-dialog-body".to_string()).flex_1().min_h_0().overflow_y_scroll().child(crate::fd::body().child(body)))
-            .child(crate::fd::footer().children([
-                crate::fd::secondary("dlg-cancel", cancel_label).on_click(cx.listener(|v, _, w, cx| v.close_dlg(w, cx))).into_any_element(),
+            .child(crate::fd::footer().debug_selector(||"sheet-dialog-footer".to_string()).children([
+                crate::fd::secondary("dlg-cancel", cancel_label).debug_selector(||"sheet-dialog-cancel".to_string()).on_click(cx.listener(|v, _, w, cx| v.close_dlg(w, cx))).into_any_element(),
                 crate::fd::primary(ok, ok_label, Family::Sheet).debug_selector(||"sheet-dialog-confirm".to_string()).on_click(cx.listener(|v, _, w, cx| match &v.dlg {
                     Some(Dlg::Names(_)) => v.apply_name(w,cx),
                     Some(Dlg::RenameSheet(_)) => v.apply_rename_sheet(w,cx),
@@ -1448,7 +1448,7 @@ impl SheetView {
                     None => {}
                 })).into_any_element(),
             ]));
-        let overlay=div().absolute().inset_0().flex().items_center().justify_center().p(px(16.));
+        let overlay=div().absolute().inset_0().flex().items_center().justify_center().p(px(16.)).on_scroll_wheel(|_,_,cx|cx.stop_propagation());
         if rename_backdrop {
             let backdrop=rename_backdrop_shield(cx.listener(|v,_,window,cx|{window.prevent_default();cx.stop_propagation();if matches!(v.dlg,Some(Dlg::RenameSheet(_))){v.close_dlg(window,cx);}}));
             deferred(overlay.child(backdrop).child(card)).into_any_element()
@@ -2038,6 +2038,7 @@ impl Render for SheetView {
         let (h1, h2) = (hit.clone(), hit);
         let grid = div()
             .id("sheet-grid")
+            .debug_selector(||"sheet-grid".to_string())
             .relative()
             .flex_1()
             .overflow_hidden()

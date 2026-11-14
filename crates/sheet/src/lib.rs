@@ -140,7 +140,7 @@ impl Workbook {
                     }
                 }
                 let charts = charts::read(&pkg);
-                let pivots = pivot::read(&pkg);
+                let pivots = pivot::read(&pkg,&model);
                 let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), charts, pivots, date1904_converted: date1904 };
                 if date1904 {
                     date_system::shift_dates(&mut workbook);

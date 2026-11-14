@@ -451,7 +451,7 @@ mod tests {
     }
 
     fn every_n_label_workbook(axis:&str)->Workbook {
-        use pureoffice_sheet::pivot::{Aggregate,DateGrouping,DateUnit,PivotSpec,PivotValue};
+        use pureoffice_sheet::pivot::{Aggregate,DateBounds,DateGrouping,DateUnit,PivotSpec,PivotValue};
         let mut wb=Workbook::new("Pivot labels");wb.fill(0,&[
             vec!["Date".into(),"Amount".into(),"Region".into()],
             vec!["45350".into(),"8".into(),axis.into()],
@@ -459,7 +459,7 @@ mod tests {
             vec!["45352".into(),"3".into(),axis.into()],
             vec!["45353".into(),"4".into(),axis.into()],
         ]).unwrap();
-        wb.create_pivot(PivotSpec {source:wb.sheet_name(0).unwrap(),range:(1,1,5,3),rows:vec![0],columns:vec![2],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:Some(DateGrouping {field:0,units:vec![DateUnit::Days],bounds:Some((45350,45353)),day_interval:2}),numeric_group:None,target:String::new()}).unwrap();wb
+        wb.create_pivot(PivotSpec {source:wb.sheet_name(0).unwrap(),range:(1,1,5,3),rows:vec![0],columns:vec![2],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:Some(DateGrouping {field:0,units:vec![DateUnit::Days],bounds:Some(DateBounds::Days((45350,45353))),day_interval:2}),numeric_group:None,target:String::new()}).unwrap();wb
     }
 
     #[test]
@@ -487,6 +487,12 @@ mod tests {
 
         let mut ordinary=Workbook::new("Ordinary sheet");ordinary.model.set_user_input(0,1,1,"'A long ordinary worksheet label").unwrap();let doc=sheet_doc(&ordinary);
         let (clip_width,_,_)=text_box_for_label(&doc.pages[0].items,"A long ordinary worksheet label").unwrap();assert!((clip_width-90.).abs()<0.01);
+    }
+    #[test]
+    fn datetime_pivot_full_iso_sentinel_and_axis_fit_pdf_model_clips() {
+        use pureoffice_sheet::pivot::{datetime_serial_from_iso,Aggregate,DateBounds,DateGrouping,DateUnit,PivotSpec,PivotValue};
+        let axis="A long datetime column axis title";let start=datetime_serial_from_iso("2024-02-29T00:00:00").unwrap();let end=datetime_serial_from_iso("2024-03-01T00:00:00").unwrap();let source=["2024-02-28T23:59:59","2024-02-29T00:00:00","2024-03-01T00:00:00"].map(|value|(datetime_serial_from_iso(value).unwrap() as f64/86_400.).to_string());let mut wb=Workbook::new("Date-time PDF labels");wb.fill(0,&[vec!["Date".into(),"Amount".into(),"Region".into()],vec![source[0].clone(),"8".into(),axis.into()],vec![source[1].clone(),"18".into(),axis.into()],vec![source[2].clone(),"3".into(),axis.into()]]).unwrap();wb.create_pivot(PivotSpec {source:wb.sheet_name(0).unwrap(),range:(1,1,4,3),rows:vec![0],columns:vec![2],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:Some(DateGrouping {field:0,units:vec![DateUnit::Seconds],bounds:Some(DateBounds::Seconds((start,end))),day_interval:1}),numeric_group:None,target:String::new()}).unwrap();
+        let sentinel="<2024-02-29T00:00:00";crate::sheet::text::fit_pivot_label_columns(&mut wb,0,|style,label|{let run=pureoffice_core::pdf::Span {font:crate::sheet::text::font_family(&style.font.name).into(),strike:style.font.strike,..super::span(label.into(),crate::sheet::text::font_px(style.font.sz),style.font.b,style.font.i,style.font.u,super::INK)};pureoffice_core::pdf::text_width(std::slice::from_ref(&run))});let target=wb.sheet_names().iter().position(|name|name==&wb.pivots[0].spec.target).unwrap();let doc=sheet_doc(&wb);for needle in [sentinel,axis] {let (clip_width,text_width,measured_width)=text_box_for_label(&doc.pages[target].items,needle).unwrap();assert!(measured_width<=text_width+0.01,"{needle}: measured {measured_width} exceeds clip {text_width}");assert!((clip_width-text_width-6.).abs()<0.01);}let pdf=pureoffice_pdf::Pdf::open(pureoffice_core::pdf::render(&doc).unwrap()).unwrap();assert!(pdf.text(target).contains(sentinel));assert!(pdf.text(target).contains(axis));
     }
 
     #[test]
