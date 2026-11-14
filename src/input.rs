@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     field,
-    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, Home, End, SelectAll, Copy, Cut, Paste, Submit, ShiftSubmit, Cancel, Up, Down, Swallow, Tab, ShiftTab]
+    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, Home, End, SelectAll, Copy, Cut, Paste, Submit, ShiftSubmit, Cancel, Up, Down, Undo, Redo, Tab, ShiftTab]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -40,14 +40,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-n", Down, c),
         KeyBinding::new("tab", Tab, c),
         KeyBinding::new("shift-tab", ShiftTab, c),
-        KeyBinding::new("cmd-z", Swallow, c),
-        KeyBinding::new("cmd-shift-z", Swallow, c),
+        KeyBinding::new("cmd-z", Undo, c),
+        KeyBinding::new("cmd-shift-z", Redo, c),
+        KeyBinding::new("cmd-y", Redo, c),
     ]);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextFieldEvent {
     Changed,
+    Undo,
+    Redo,
     Submit,
     /// Shift+Enter (查找: previous match).
     ShiftSubmit,
@@ -91,9 +94,12 @@ pub struct TextField {
     pub digits: bool,
     /// Tab / Shift+Tab emit events instead of reaching the parent.
     pub tab_events: bool,
+    pub history_events: bool,
     /// Draw no caret even when focused (a field that takes keys before it
     /// looks focused, like the emoji search).
     pub hide_caret: bool,
+    /// A password field: drawn as dots, never copied or cut.
+    pub mask: bool,
     selecting: bool,
     /// Typing hides the mouse pointer until it moves (see the editor's).
     pointer_hidden: bool,
@@ -130,7 +136,9 @@ impl TextField {
             max_len: None,
             digits: false,
             tab_events: false,
+            history_events: false,
             hide_caret: false,
+            mask: false,
             selecting: false,
             pointer_hidden: false,
         }
@@ -152,6 +160,17 @@ impl TextField {
         self.sel = 0..self.text.len();
         self.reversed = false;
         cx.notify();
+    }
+
+    pub fn find_text(&mut self, query: &str, replacement: Option<&str>, cx: &mut Context<Self>) -> bool {
+        if query.is_empty() { return false; }
+        if let Some(value)=replacement && self.text.get(self.sel.clone())==Some(query) { self.replace(self.sel.clone(),value,cx); return true; }
+        let start=self.sel.end.min(self.text.len());
+        let found=self.text[start..].find(query).map(|i|start+i).or_else(||self.text[..start].find(query));
+        let Some(at)=found else { return false };
+        self.sel=at..at+query.len(); self.reversed=false; self.marked=None;
+        if let Some(value)=replacement { self.replace(self.sel.clone(),value,cx); } else { cx.notify(); }
+        true
     }
 
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -267,20 +286,20 @@ impl TextField {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.sel.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.text[self.sel.clone()].to_string()));
+        if !self.sel.is_empty() && !self.mask {
+            crate::clipboard::write_text(self.text[self.sel.clone()].to_string(),cx);
         }
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.sel.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.text[self.sel.clone()].to_string()));
+        if !self.sel.is_empty() && !self.mask {
+            crate::clipboard::write_text(self.text[self.sel.clone()].to_string(),cx);
             self.replace(self.sel.clone(), "", cx);
         }
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+        if let Some(t) = crate::clipboard::read_text(cx) {
             self.replace(self.sel.clone(), &t, cx);
         }
     }
@@ -299,10 +318,12 @@ impl TextField {
         cx.emit(TextFieldEvent::ShiftSubmit);
     }
 
-    fn swallow(&mut self, _: &Swallow, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.multiline {
-            cx.propagate();
-        }
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.history_events { cx.emit(TextFieldEvent::Undo); } else if !self.multiline { cx.propagate(); }
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.history_events { cx.emit(TextFieldEvent::Redo); } else if !self.multiline { cx.propagate(); }
     }
 
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
@@ -487,6 +508,12 @@ impl EntityInputHandler for TextField {
     }
 }
 
+/// Dots in place of each character, keeping every character's UTF-8 width
+/// so the caret and selection offsets still line up.
+fn masked(text: &str) -> String {
+    text.chars().map(|c| match c.len_utf8() { 1 => '*', 2 => '·', 3 => '●', _ => '\u{1F311}' }).collect()
+}
+
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
@@ -499,7 +526,7 @@ impl Render for TextField {
         spec.mono = self.mono;
         let el = RichTextElement {
             id: self.id,
-            text: RichText::plain(self.text.clone()),
+            text: RichText::plain(if self.mask { masked(&self.text) } else { self.text.clone() }),
             spec,
             align: self.align,
             placeholder: Some(crate::settings::label(self.placeholder.clone()).into()),
@@ -544,7 +571,8 @@ impl Render for TextField {
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
-            .on_action(cx.listener(Self::swallow))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::tab))
             .on_action(cx.listener(Self::shift_tab))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))

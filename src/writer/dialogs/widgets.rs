@@ -1,12 +1,11 @@
-//! Shared dialog chrome: the modal shell, field rows, chips, checkboxes,
-//! the OK/Cancel button pair — plus `render_host`, the `Dialogs::render`
+//! Shared dialog chrome on the suite's Fluent kit ([`crate::fd`]): the
+//! modal shell, field rows, choices, checkboxes, the OK/Cancel pair — plus `render_host`, the `Dialogs::render`
 //! body that layers the scrim, the card and the popovers.
 
 use super::{forms, panels, Dialog, Dialogs, FieldSlot};
 use crate::input::TextField;
 use crate::settings::tr;
-use crate::theme::{self, Theme, craft};
-use crate::ui;
+use crate::fd;
 use gpui::*;
 
 /// Like `cx.listener` but built from a weak handle, so it can live inside
@@ -28,6 +27,7 @@ pub(super) fn render_host(d: &mut Dialogs, window: &mut Window, cx: &mut Context
     let Some(dialog) = d.active.clone() else {
         return div().into_any_element();
     };
+    FAMILY.with(|f| f.set(d.family));
     if let Dialog::TableGrid = dialog {
         return panels::render_table_grid(d, window, cx).into_any_element();
     }
@@ -42,6 +42,7 @@ pub(super) fn render_host(d: &mut Dialogs, window: &mut Window, cx: &mut Context
         Dialog::Comment(c) => forms::render_comment(d, c, false, cx),
         Dialog::EditComment(c) => forms::render_comment(d, c, true, cx),
         Dialog::Caption(_) => forms::render_caption(d, cx),
+        Dialog::TrackingAuthor => forms::render_tracking_author(d, cx),
         Dialog::HeaderFooter(h) => forms::render_header_footer(d, h, cx),
         Dialog::TocLevel(t) => panels::render_toc_level(d, t, cx),
         Dialog::About(a) => panels::render_about(d, a, cx),
@@ -58,7 +59,8 @@ pub(super) fn render_host(d: &mut Dialogs, window: &mut Window, cx: &mut Context
         .flex()
         .items_center()
         .justify_center()
-        .bg(ui::scrim())
+        .p(px(16.))
+        .bg(fd::scrim_color())
         .key_context("WriterDialog")
         .track_focus(&d.focus_handle(cx))
         .on_action(cx.listener(|d, _: &super::DialogConfirm, window, cx| d.confirm(window, cx)))
@@ -66,121 +68,61 @@ pub(super) fn render_host(d: &mut Dialogs, window: &mut Window, cx: &mut Context
         .on_action(cx.listener(|d, _: &super::DialogTab, window, cx| d.focus_step(true, window, cx)))
         .on_action(cx.listener(|d, _: &super::DialogShiftTab, window, cx| d.focus_step(false, window, cx)))
         .on_mouse_down(MouseButton::Left, cx.listener(|d, _, window, cx| d.cancel(window, cx)))
-        .child(div().id("dlg-card-wrap").on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(card))
+        .child(div().id("dlg-card-wrap").max_h_full().overflow_y_scroll().rounded(px(8.)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(card))
         .into_any_element()
 }
 
-/// The white card shell every modal uses: title row with the close disc,
-/// then the body rows the caller appends. `width` is the card width.
+/// The card every modal uses ([`crate::fd`]): title row with ✕, then the
+/// body rows the caller appends. `width` is the card width.
 pub(super) fn modal(title: impl Into<SharedString>, width: Pixels, cx: &mut Context<Dialogs>) -> Stateful<Div> {
-    ui::dialog("dlg-modal")
+    // The forms append their rows to the card itself, so the card carries
+    // the side padding; header and footer bleed back out to the edges.
+    fd::card("dlg-modal")
         .w(width)
-        .overflow_hidden()
-        // Header: bold title + ✕, hairline under it.
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .h(px(52.))
-                .px(px(24.))
-                .border_b_1()
-                .border_color(Theme::line_divider())
-                .child(div().text_size(px(15.)).line_height(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(title.into()))
-                .child(ui::close_button("dlg-x").on_click(cx.listener(|d, _, window, cx| d.cancel(window, cx)))),
-        )
-        .child(
-            div()
-                .id("dlg-body")
-                .px(px(24.))
-                .py(px(16.))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .max_h(px(560.))
-                .overflow_y_hidden(),
-        )
-        .occlude()
+        .max_w_full()
+        .px(px(24.))
+        .gap(px(8.))
+        .child(fd::header(title, cx.listener(|d, _, window, cx| d.cancel(window, cx))).mx(px(-24.)))
 }
 
-/// One `label [control]` row matching the reference: a 230px label column
-/// and the control on the right.
+/// One `label [control]` row: a fixed label column and the control.
 pub(super) fn dlg_row(lbl: impl Into<SharedString>, control: impl IntoElement) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(16.))
-        .child(
-            div()
-                .w(px(230.))
-                .flex_none()
-                .text_size(px(13.))
-                .line_height(px(20.))
-                .text_color(Theme::text())
-                .child(lbl.into()),
-        )
-        .child(div().flex_1().min_w_0().child(control))
+        .gap(px(12.))
+        .min_w_0()
+        .child(div().w(px(150.)).flex_none().text_size(px(13.)).child(lbl.into()))
+        .child(div().flex_1().min_w_0().max_w(px(280.)).child(control))
 }
 
-/// A field row: `dlg_row` with the `TextField` in its bordered box.
+/// A field row: `dlg_row` with the `TextField` in its input box.
 pub(super) fn dlg_field(d: &Dialogs, lbl: impl Into<SharedString>, slot: FieldSlot) -> Div {
     dlg_row(lbl, field_div(d.field(slot)).into_any_element())
 }
 
-/// The white rounded box the reference draws around each input: 30px high,
-/// a hairline border.
+/// Two labelled fields side by side with a unit (上 / 下 页边距).
+pub(super) fn dlg_pair(d: &Dialogs, a: (&'static str, FieldSlot), b: (&'static str, FieldSlot), unit: &'static str) -> Div {
+    let col = |(lbl, slot): (&'static str, FieldSlot)| div().flex_1().min_w_0().child(fd::field(lbl, fd::input_unit(d.field(slot), unit)));
+    div().flex().gap(px(16.)).child(col(a)).child(col(b))
+}
+
+/// The Fluent input box around a single-line field.
 pub(super) fn field_div(field: &Entity<TextField>) -> Div {
-    div()
-        .h(px(30.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .bg(theme::raised(Theme::bg_body()))
-        .border_1()
-        .border_color(Theme::line_border())
-        .rounded(px(5.))
-        .child(field.clone())
+    fd::input(field)
 }
 
 /// Same as [`field_div`] but sized for a multiline field (批注内容).
 pub(super) fn field_box(field: &Entity<TextField>) -> Div {
-    div()
-        .min_h(px(64.))
-        .px(px(8.))
-        .py(px(5.))
-        .bg(theme::raised(Theme::bg_body()))
-        .border_1()
-        .border_color(Theme::line_border())
-        .rounded(px(5.))
-        .child(field.clone())
+    fd::text_area(field, 72.)
 }
 
-/// A toggle chip (方向/对齐/字形 chips): blue border + accent tint while on.
+/// A toggle choice (方向/对齐/字形).
 pub(super) fn chip(id: impl Into<ElementId>, lbl: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    let mut e = div()
-        .id(id)
-        .h(px(30.))
-        .min_w(px(64.))
-        .px(px(12.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .border_1()
-        .rounded(px(5.))
-        .text_size(px(13.))
-        .line_height(px(20.))
-        .hover(|s| s.bg(Theme::fill_hover()))
-        .child(lbl.into());
-    if on {
-        e = e.border_color(Theme::primary()).text_color(Theme::primary()).bg(theme::c(craft::B50));
-    } else {
-        e = e.border_color(Theme::line_border()).text_color(Theme::text());
-    }
-    e
+    fd::chip(id, lbl, on, family()).h(px(30.)).min_w(px(64.)).justify_center().text_size(px(13.))
 }
 
-/// Two chips side by side (方向: 纵向/横向); each takes its own click.
+/// Two options as a segmented choice (方向: 纵向/横向); each takes its own click.
 pub(super) fn chip_pair(
     options: [(&'static str, &'static str); 2],
     first_on: bool,
@@ -191,61 +133,47 @@ pub(super) fn chip_pair(
     let (b_id, b) = options[1];
     div()
         .flex()
-        .gap(px(8.))
-        .child(chip(a_id, a, first_on).on_click(first))
-        .child(chip(b_id, b, !first_on).on_click(second))
+        .child(fd::segments().child(fd::segment(a_id, a, first_on, family()).on_click(first)).child(fd::segment(b_id, b, !first_on, family()).on_click(second)))
 }
 
 /// A labelled checkbox row (首页不同, 区分大小写, 独立成行).
 pub(super) fn checkbox(id: impl Into<ElementId>, on: bool, lbl: impl Into<SharedString>, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .cursor_pointer()
-        .child(ui::checkbox(on))
-        .child(div().text_size(px(13.)).line_height(px(20.)).text_color(Theme::text()).child(lbl.into()))
-        .on_click(on_click)
+    fd::checkbox(id, lbl, on, family()).on_click(on_click)
 }
 
 /// A smaller group heading inside a card (版式).
 pub(super) fn section(lbl: impl Into<SharedString>) -> Div {
-    div()
-        .mt(px(4.))
-        .text_size(px(12.))
-        .line_height(px(16.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(Theme::text_caption())
-        .child(lbl.into())
+    fd::section(lbl)
 }
 
-/// The validation error line under the fields (`页边距过大或纸张过小`, …).
+/// The validation message under the fields (`页边距过大或纸张过小`, …).
 pub(super) fn error_line(d: &Dialogs) -> Div {
-    div()
-        .min_h(px(18.))
-        .text_size(px(12.))
-        .line_height(px(18.))
-        .text_color(Theme::danger())
-        .children(d.error())
+    match d.error() {
+        Some(e) => fd::error(e),
+        None => div(),
+    }
 }
 
-/// `取消` / `确定` — the reference's button pair, right-aligned.
+/// `取消` / `确定`, right-aligned, primary last.
 pub(super) fn ok_cancel(cx: &mut Context<Dialogs>) -> Div {
-    div()
-        .mt(px(6.))
-        .flex()
-        .justify_end()
-        .gap(px(10.))
-        .child(ui::secondary_button("dlg-cancel", tr("取消", "Cancel")).on_click(cx.listener(|d, _, window, cx| d.cancel(window, cx))))
-        .child(ui::primary_button("dlg-ok", tr("确定", "OK")).on_click(cx.listener(|d, _, window, cx| d.confirm(window, cx))))
+    let fam = family();
+    fd::footer()
+        .mx(px(-24.))
+        .child(fd::secondary("dlg-cancel", tr("取消", "Cancel")).on_click(cx.listener(|d, _, window, cx| d.cancel(window, cx))))
+        .child(fd::primary("dlg-ok", tr("确定", "OK"), fam).on_click(cx.listener(|d, _, window, cx| d.confirm(window, cx))))
 }
 
 /// A single 关闭 button (字数统计, 关于).
 pub(super) fn close_row(cx: &mut Context<Dialogs>) -> Div {
-    div()
-        .mt(px(6.))
-        .flex()
-        .justify_end()
-        .child(ui::primary_button("dlg-close", tr("关闭", "Close")).on_click(cx.listener(|d, _, window, cx| d.cancel(window, cx))))
+    fd::footer().mx(px(-24.)).child(fd::secondary("dlg-close", tr("关闭", "Close")).on_click(cx.listener(|d, _, window, cx| d.cancel(window, cx))))
+}
+
+thread_local! {
+    static FAMILY: std::cell::Cell<pureoffice_opc::Family> = const { std::cell::Cell::new(pureoffice_opc::Family::Writer) };
+}
+
+/// The family of the dialog being drawn (set by `render_host`), for the
+/// helpers that have no `Dialogs` at hand.
+fn family() -> pureoffice_opc::Family {
+    FAMILY.with(|f| f.get())
 }

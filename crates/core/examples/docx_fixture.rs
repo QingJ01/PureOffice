@@ -49,6 +49,7 @@ fn main() {
             Block::new(BlockKind::Image { src_kind: "path".into(), src: "assets/pixel.png".into(), width: Some(64.), height: Some(64.), caption: Some("一张图片".into()), crop: None, wrap: None }, RichText::default()),
             Block::new(BlockKind::Table(Table {
                 col_widths: vec![100., 200.],
+                col_aligns: vec![],
                 header_rows: 1,
                 header_col: false,
                 rows: vec![

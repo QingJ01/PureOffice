@@ -6,6 +6,7 @@
 use crate::model::*;
 use crate::page::{HeaderFooter, Margins, PageSetup, Paper, px_to_mm, twips_to_px};
 use anyhow::Result;
+use base64::Engine as _;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use rustc_hash::FxHashMap;
@@ -14,9 +15,7 @@ use rustc_hash::FxHashMap;
 #[derive(Default)]
 pub struct ImportOptions<'a> {
     /// The library's root directory (Store::root_dir): embedded media is
-    /// written under `<root>/assets` and the block's `src` becomes the
-    /// `assets/<name>` path the exporter understands. None keeps the media
-    /// name without writing a file (image block still points at it).
+    /// written under `<root>/assets`. None keeps embedded media in data URIs.
     pub library_root: Option<&'a std::path::Path>,
 }
 
@@ -70,10 +69,11 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     // Embedded media by their rel target relative to the main part's folder
     // (`media/image1.png`).
     let dir = main.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
-    let mut media: FxHashMap<String, Vec<u8>> = FxHashMap::default();
+    let mut media: FxHashMap<String, (Vec<u8>, String)> = FxHashMap::default();
     for (name, b) in &z.parts {
         if let Some(stripped) = name.strip_prefix(dir.as_str()) {
-            media.insert(stripped.to_string(), b.clone());
+            let content_type=z.content_type(name).unwrap_or("application/octet-stream").to_string();
+            media.insert(stripped.to_string(), (b.clone(),content_type));
         }
     }
     let mut imp = Imp {
@@ -142,6 +142,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     // Second pass: assemble items into blocks (quote/code runs, captions,
     // todo markers, heading numbers, list nesting).
     let mut doc = assemble(&mut imp, items);
+    doc.tracking.enabled = track_revisions(&settings_xml);
+    doc.tracking.author = revision_author(&settings_xml).unwrap_or_else(|| TrackSettings::default().author);
     page.even_odd = imp.even_odd;
     let extra_sections = std::mem::take(&mut imp.extra_sections);
     doc.comments = std::mem::take(&mut imp.comments).into_values().collect();
@@ -376,10 +378,10 @@ fn comments(xml: &str) -> FxHashMap<String, Comment> {
     let Some(root) = dom.iter().find_map(Node::el) else { return out };
     for c in root.els("w:comment") {
         let Some(id) = c.attr("w:id") else { continue };
-        let mut text = c.text_all().trim().to_string();
+        let mut text = comment_text(c);
         let resolved = text.starts_with("【已解决】");
         if resolved {
-            text = text.trim_start_matches("【已解决】").trim_start().to_string();
+            text = text.strip_prefix("【已解决】").unwrap_or(&text).to_string();
         }
         let date = c.attr("w:date").and_then(iso_date).unwrap_or_else(|| c.attr("w:date").unwrap_or_default().to_string());
         out.insert(id.to_string(), Comment {
@@ -393,9 +395,27 @@ fn comments(xml: &str) -> FxHashMap<String, Comment> {
     out
 }
 
-/// `2026-11-08T19:00:00Z` → `2026-11-08` (Comment::date is the display form).
+fn comment_text(c:&El) -> String {
+    fn runs(e:&El,out:&mut String) {
+        match e.name.as_str() {
+            "w:t"|"w:delText"=>out.push_str(&e.text_all()),
+            "w:br"|"w:cr"=>out.push('\n'),
+            "w:tab"=>out.push('\t'),
+            "w:noBreakHyphen"=>out.push('\u{2011}'),
+            "w:softHyphen"=>out.push('\u{ad}'),
+            _=>for c in e.children.iter().filter_map(Node::el) {runs(c,out);},
+        }
+    }
+    fn paragraphs(e:&El,out:&mut Vec<String>) {
+        if e.name=="w:p" {let mut text=String::new();runs(e,&mut text);out.push(text);}
+        else {for c in e.children.iter().filter_map(Node::el) {paragraphs(c,out);}}
+    }
+    let mut text=vec![];paragraphs(c,&mut text);text.join("\n")
+}
+
+/// Undo only the canonical midnight suffix emitted for a date-only value.
 fn iso_date(s: &str) -> Option<String> {
-    s.get(..10).map(str::to_string)
+    s.strip_suffix("T00:00:00Z").filter(|d|d.len()==10).map(str::to_string)
 }
 
 /// footnotes.xml / endnotes.xml → w:id → raw inline `<footnote id="…">w:p…</footnote>`
@@ -426,6 +446,22 @@ fn even_odd(xml: &str) -> bool {
     let Ok(dom) = parse_dom(xml) else { return false };
     let Some(root) = dom.iter().find_map(Node::el) else { return false };
     root.els("w:evenAndOddHeaders").any(|e| e.on())
+}
+
+fn track_revisions(xml: &str) -> bool {
+    let Ok(dom) = parse_dom(xml) else { return false };
+    let Some(root) = dom.iter().find_map(Node::el) else { return false };
+    root.els("w:trackRevisions").any(El::on)
+}
+
+fn revision_author(xml: &str) -> Option<String> {
+    let dom = parse_dom(xml).ok()?;
+    let root = dom.iter().find_map(Node::el)?;
+    root.els("w:docVars")
+        .flat_map(|vars| vars.els("w:docVar"))
+        .find(|var| var.attr("w:name") == Some("PureOffice.RevisionAuthor"))
+        .and_then(|var| var.attr("w:val"))
+        .map(str::to_owned)
 }
 
 /// An `El` back to XML — same escape rules the parser accepts.
@@ -535,13 +571,14 @@ struct Para {
     page_break: bool,
     /// Runs carried an image (drawing); emitted as its own block.
     images: Vec<ImageSpec>,
+    section_break: bool,
     /// 文本框 runs (task-35): each becomes its own TextBox block.
     textboxes: Vec<(crate::model::TextBox, RichText)>,
 }
 
 impl Default for Para {
     fn default() -> Self {
-        Para { text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, divider: false, baked: false, page_break: false, images: vec![], textboxes: vec![] }
+        Para { text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, divider: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![] }
     }
 }
 
@@ -583,7 +620,7 @@ struct Imp<'a> {
     /// abstractNum `w:pStyle` link: styleId → (numId, ilvl).
     style_nums: FxHashMap<String, (u32, u32)>,
     /// media target → bytes pulled out of the zip.
-    media: FxHashMap<String, Vec<u8>>,
+    media: FxHashMap<String, (Vec<u8>,String)>,
     /// w:id → 批注 (from comments.xml); the anchor marks quote this id.
     comments: FxHashMap<String, Comment>,
     /// w:id → raw `<footnote>` / `<endnote>` inline XML (body `w:p`s verbatim).
@@ -617,6 +654,7 @@ impl Imp<'_> {
     fn para(&mut self, p: &El) -> Para {
         let mut out = Para::default();
         if let Some(ppr) = p.el("w:pPr") {
+            out.section_break = ppr.el("w:sectPr").is_some();
             if let Some(s) = ppr.el("w:pStyle") {
                 out.style = Some(s.val().to_string());
             }
@@ -868,10 +906,9 @@ impl Imp<'_> {
                     // its drawing image (or the VML pict fallback).
                     if let Some(tb) = self.textbox_of(c) {
                         out.push(Seg::TBox(tb.0, tb.1));
-                    } else if let Some(img) = c
-                        .find("w:drawing")
+                    } else if let Some(img) = (if c.name=="w:drawing" { Some(c) } else { c.find("w:drawing") })
                         .and_then(|d| self.drawing(d))
-                        .or_else(|| c.find("w:pict").and_then(|p| self.pict(p)))
+                        .or_else(|| (if c.name=="w:pict" { Some(c) } else { c.find("w:pict") }).and_then(|p| self.pict(p)))
                     {
                         out.push(Seg::Img(img));
                     }
@@ -1015,6 +1052,12 @@ impl Imp<'_> {
                 Square
             });
         }
+        tb.word_art = word_art_of(content);
+        if let Some(warp)=d.find("a:prstTxWarp") && let Some(kind)=warp.attr("prst").and_then(WordArtWarp::of) {
+            let art=tb.word_art.get_or_insert_with(WordArt::default); art.warp=kind;
+            let adjustment=|name:&str|warp.find("a:avLst").and_then(|list|list.children.iter().filter_map(|n|n.el()).find(|e|e.attr("name")==Some(name))).and_then(|e|e.attr("fmla")).and_then(|s|s.strip_prefix("val ")).and_then(|s|s.trim().parse::<f32>().ok()).map(|v|v/100000.);
+            art.warp_amount=adjustment(if kind==WordArtWarp::Wave {"adj1"} else {"adj"}); art.warp_shift=adjustment("adj2").unwrap_or(0.);
+        }
         // Body: each w:p's text, '\n' between paragraphs.
         let mut body = RichText::default();
         for (i, n) in content.children.iter().enumerate() {
@@ -1047,8 +1090,12 @@ impl Imp<'_> {
             i.src.clone()
         } else {
             let name = i.src.rsplit('/').next().unwrap_or("image").replace(['\\', ':'], "_");
-            match self.opts.library_root.zip(self.media.get(&i.src)) {
-                Some((root, bytes)) => {
+            match self.media.get(&i.src) {
+                Some((bytes,mime)) if self.opts.library_root.is_none() && mime.starts_with("image/") => {
+                    format!("data:{mime};base64,{}",base64::engine::general_purpose::STANDARD.encode(bytes))
+                }
+                Some((bytes,_)) if self.opts.library_root.is_some() => {
+                    let root=self.opts.library_root.unwrap();
                     let unique = format!("{}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8], name);
                     let path = root.join("assets").join(&unique);
                     if std::fs::create_dir_all(path.parent().unwrap_or(root)).is_ok() && std::fs::write(&path, bytes).is_ok() {
@@ -1059,7 +1106,7 @@ impl Imp<'_> {
                         i.src.clone()
                     }
                 }
-                None => {
+                _ => {
                     self.missing += 1;
                     self.warnings.push(format!("图片未导入: {}", i.src));
                     i.src.clone()
@@ -1157,7 +1204,7 @@ impl Imp<'_> {
                 header_rows += 1;
             }
         }
-        let mut table = Table { col_widths: if grid.is_empty() { vec![Table::DEFAULT_WIDTH; ncols] } else { grid }, header_rows, header_col: false, rows };
+        let mut table = Table { col_widths: if grid.is_empty() { vec![Table::DEFAULT_WIDTH; ncols] } else { grid }, col_aligns: vec![], header_rows, header_col: false, rows };
         table.repair();
         Block::new(BlockKind::Table(table), RichText::default())
     }
@@ -1426,7 +1473,7 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         if let Some(c) = caption.take() {
                             doc.blocks.push(Block::new(BlockKind::Text, RichText::plain(c)));
                         }
-                        if !p.text.is_empty() || p.bg.is_some() {
+                        if !p.text.is_empty() || p.bg.is_some() || (p.images.is_empty() && p.textboxes.is_empty() && !p.page_break && !p.section_break) {
                             let mut b = Block::new(BlockKind::Text, p.text);
                             b.align = p.align;
                             b.bg = p.bg;
@@ -1625,6 +1672,28 @@ fn field_op(instr: &str) -> FieldOp {
 
 fn seg(s: &str, link: Option<&str>) -> Seg {
     Seg::T(s.to_string(), marks_of(None, link))
+}
+
+fn word_art_of(content: &El) -> Option<WordArt> {
+    fn effect_run(e: &El) -> Option<&El> {
+        if e.name == "w:rPr" && ["w14:textFill", "w14:textOutline", "w14:shadow","w14:glow","w14:reflection"].iter().any(|name| e.el(name).is_some()) { return Some(e); }
+        e.children.iter().find_map(|n| n.el().and_then(effect_run))
+    }
+    let r = effect_run(content)?;
+    let color = |el: &El| el.find("w14:srgbClr").and_then(|c| c.attr("w14:val")).map(|v| ColorName(format!("#{v}")));
+    let fill = r.el("w14:textFill").and_then(color)
+        .or_else(|| r.el("w:color").and_then(|c| c.attr("w:val")).map(|v| ColorName(format!("#{v}"))))
+        .unwrap_or_else(|| ColorName("#000000".into()));
+    let outline = r.el("w14:textOutline");
+    Some(WordArt {
+        fill,
+        outline: outline.and_then(color),
+        outline_width: outline.and_then(|e| e.attr("w14:w")).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 9525.).unwrap_or(0.),
+        shadow: r.el("w14:shadow").is_some(),
+        font_size: r.el("w:sz").and_then(|e| e.attr("w:val")).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 1.5).unwrap_or(16.),
+        gradient:r.el("w14:textFill").and_then(|f|f.find("w14:gsLst")).and_then(|gs|gs.children.iter().filter_map(|n|n.el()).next_back()).and_then(color),
+        glow:r.el("w14:glow").and_then(color),reflection:r.el("w14:reflection").is_some(),..Default::default()
+    })
 }
 
 /// `w:rPr` → Marks; `link` comes from the enclosing w:hyperlink.

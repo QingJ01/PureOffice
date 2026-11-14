@@ -11,6 +11,7 @@ authors = ["PureOffice"]
 
 [dependencies]
 anyhow = "1.0.104"
+base64 = "0.22"
 dirs = "7.0.0"
 quick-xml = "0.37"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -22,11 +23,15 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 rustc-hash = "2.1"
 html5ever = "0.27"
 markup5ever_rcdom = "0.3"
+comrak = { version = "=0.29.0", default-features = false }
 pureoffice_opc = { path = "../opc" }
 encoding_rs = "0.8"
 cfb = "0.16"
 krilla = "0.8"
 ttf-parser = "0.25"
+fontdb = "=0.23.0"
+rustybuzz = "=0.20.1"
+tiny-skia = "=0.11.4"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # zip's `deflate-flate2` pulls flate2 without a compression backend; the pure
 # Rust one keeps the build dependency-free of system zlib (added by office-plan).

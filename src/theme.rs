@@ -298,6 +298,8 @@ pub fn shadow_button() -> Vec<BoxShadow> {
     vec![shadow(0.05, 1., 1.5, 0.)]
 }
 
+pub fn shadow_document() -> Vec<BoxShadow> { vec![BoxShadow { color:rgbaf(0,0,0,0.18),offset:point(px(2.),px(2.)),blur_radius:px(0.),spread_radius:px(0.) }] }
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub const UI_FONT: &str = ".SystemUIFont";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]

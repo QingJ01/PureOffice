@@ -3,8 +3,7 @@
 
 use super::{widgets::*, Dialog, DialogResult, Dialogs};
 use crate::settings::{label, tr};
-use crate::theme::{self, Theme, craft};
-use crate::ui;
+use crate::theme::{self, craft};
 use gpui::{prelude::FluentBuilder, *};
 
 // ------------------------------------------------------------------ 表格网格
@@ -27,10 +26,10 @@ pub(super) fn render_table_grid(d: &Dialogs, _window: &mut Window, cx: &mut Cont
                 .absolute()
                 .left(anchor.x)
                 .top(anchor.y)
-                .bg(theme::raised(Theme::popover_bg()))
+                .bg(crate::fluent::surface())
                 .border_1()
-                .border_color(Theme::line_border())
-                .rounded(px(ui::MENU_RADIUS))
+                .border_color(crate::fluent::stroke())
+                .rounded(px(8.))
                 .shadow(theme::shadow_menu())
                 .p(px(10.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -54,7 +53,7 @@ fn grid_body(d: &Dialogs, cx: &mut Context<Dialogs>) -> Stateful<Div> {
             div()
                 .text_size(px(13.))
                 .line_height(px(20.))
-                .text_color(Theme::text())
+                .text_color(crate::fluent::text())
                 .child(label(if crate::settings::english() {
                     format!("{hr} × {hc} table")
                 } else {
@@ -76,8 +75,8 @@ fn grid_body(d: &Dialogs, cx: &mut Context<Dialogs>) -> Stateful<Div> {
                         .rounded(px(3.))
                         .cursor_pointer()
                         .border_1()
-                        .when(on, |e| e.bg(theme::c(craft::B100)).border_color(Theme::primary()))
-                        .when(!on, |e| e.bg(theme::c(craft::N50)).border_color(Theme::line_divider()))
+                        .when(on, |e| e.bg(crate::fluent::accent_soft(pureoffice_opc::Family::Writer)).border_color(crate::fluent::accent(pureoffice_opc::Family::Writer)))
+                        .when(!on, |e| e.bg(crate::fluent::window_bg()).border_color(crate::fluent::divider()))
                         .on_mouse_move(cx.listener(move |d, _, _, cx| {
                             if d.grid_hover != (row, col) {
                                 d.grid_hover = (row, col);
@@ -96,10 +95,10 @@ fn grid_body(d: &Dialogs, cx: &mut Context<Dialogs>) -> Stateful<Div> {
                 .px(px(6.))
                 .flex()
                 .items_center()
-                .rounded(px(ui::ROW_RADIUS))
+                .rounded(px(4.))
                 .cursor_pointer()
                 .text_size(px(13.))
-                .hover(|s| s.bg(Theme::fill_hover()))
+                .hover(|s| s.bg(crate::fluent::hover()))
                 .child(tr("插入表格...", "Insert Table..."))
                 .on_click(cx.listener(|d, _, window, cx| d.open_table_dialog(window, cx))),
         )
@@ -126,7 +125,7 @@ pub(super) fn render_word_count(_d: &Dialogs, c: &WordCounts, cx: &mut Context<D
                 .justify_end()
                 .text_size(px(13.))
                 .line_height(px(20.))
-                .text_color(Theme::text())
+                .text_color(crate::fluent::text())
                 .child(label(format!("{v}"))),
         )
     };
@@ -174,7 +173,7 @@ pub(super) fn render_toc_level(d: &Dialogs, t: &TocLevelDialog, cx: &mut Context
             div()
                 .text_size(px(12.))
                 .line_height(px(18.))
-                .text_color(Theme::text_caption())
+                .text_color(crate::fluent::text_secondary())
                 .child(tr("为段落设置“标题 1/2/3”样式后，目录按所选级别生成。", "Headings 1-3 feed the TOC up to the chosen depth.")),
         )
         .child(ok_cancel(cx))
@@ -206,7 +205,7 @@ pub(super) fn render_about(d: &Dialogs, a: &AboutInfo, cx: &mut Context<Dialogs>
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(Theme::primary())
+                        .bg(crate::fluent::accent(pureoffice_opc::Family::Writer))
                         .text_color(gpui::white())
                         .text_size(px(20.))
                         .font_weight(FontWeight::BOLD)
@@ -217,8 +216,8 @@ pub(super) fn render_about(d: &Dialogs, a: &AboutInfo, cx: &mut Context<Dialogs>
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child("PureOffice"))
-                        .child(div().text_size(px(12.)).text_color(Theme::text_caption()).child(label(if crate::settings::english() {
+                        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(crate::fluent::text()).child("PureOffice"))
+                        .child(div().text_size(px(12.)).text_color(crate::fluent::text_secondary()).child(label(if crate::settings::english() {
                             format!("Writer · version {}", a.version)
                         } else {
                             format!("文字文稿 · 版本 {}", a.version)
@@ -230,7 +229,7 @@ pub(super) fn render_about(d: &Dialogs, a: &AboutInfo, cx: &mut Context<Dialogs>
                 .mt(px(4.))
                 .text_size(px(12.))
                 .line_height(px(18.))
-                .text_color(Theme::text_caption())
+                .text_color(crate::fluent::text_secondary())
                 .child(tr("基于 pureoffice 编辑器内核的办公文档套件。", "An office suite on the pureoffice engine.")),
         )
         .child(close_row(cx))
@@ -288,8 +287,8 @@ pub(super) fn render_template(d: &Dialogs, t: &TemplateDialog, cx: &mut Context<
                 .gap(px(6.))
                 .cursor_pointer()
                 .child(template_thumb(tp, on, i))
-                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(Theme::text()).child(tp.name.clone()))
-                .child(div().text_size(px(12.)).line_height(px(16.)).text_color(Theme::text_caption()).child(tp.desc.clone()))
+                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(crate::fluent::text()).child(tp.name.clone()))
+                .child(div().text_size(px(12.)).line_height(px(16.)).text_color(crate::fluent::text_secondary()).child(tp.desc.clone()))
                 .on_click(cx.listener(move |d, ev: &ClickEvent, window, cx| {
                     if let Some(Dialog::FromTemplate(t)) = d.active.as_mut() {
                         if t.selected == Some(i) || ev.click_count() >= 2 {
@@ -313,8 +312,8 @@ pub(super) fn render_template(d: &Dialogs, t: &TemplateDialog, cx: &mut Context<
                 .children(cards),
         )
         .child(div().mt(px(4.)).flex().justify_end().gap(px(10.))
-            .child(ui::secondary_button("dlg-cancel", tr("取消", "Cancel")).on_click(cx.listener(|d, _, window, cx| d.cancel(window, cx))))
-            .child(ui::primary_button("dlg-ok", tr("确定", "OK")).on_click(cx.listener(|d, _, window, cx| {
+            .child(crate::fd::secondary("dlg-cancel", tr("取消", "Cancel")).on_click(cx.listener(|d, _, window, cx| d.cancel(window, cx))))
+            .child(crate::fd::primary("dlg-ok", tr("确定", "OK"), pureoffice_opc::Family::Writer).on_click(cx.listener(|d, _, window, cx| {
                 let mut emit: Option<SharedString> = None;
                 if let Some(Dialog::FromTemplate(t)) = d.active.as_mut() {
                     emit = t.selected.map(|i| t.templates[i].id.clone());
@@ -364,16 +363,16 @@ fn template_thumb(tp: &TemplateInfo, on: bool, i: usize) -> Stateful<Div> {
         .id(("dlg-tpl-thumb", i))
         .h(px(140.))
         .w_full()
-        .bg(theme::raised(Theme::bg_body()))
+        .bg(crate::fluent::surface())
         .border_1()
         .rounded(px(6.))
         .overflow_hidden()
         .shadow(theme::shadow_button())
         .child(lines);
     if on {
-        e = e.border_color(Theme::primary()).border_2();
+        e = e.border_color(crate::fluent::accent(pureoffice_opc::Family::Writer)).border_2();
     } else {
-        e = e.border_color(Theme::line_border());
+        e = e.border_color(crate::fluent::stroke());
     }
     e
 }

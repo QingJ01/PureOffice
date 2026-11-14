@@ -5,9 +5,8 @@
 
 use crate::input::{TextField, TextFieldEvent};
 use crate::settings::tr;
-use crate::theme::{self, Theme};
-use crate::ui;
-use gpui::*;
+use crate::theme;
+use gpui::{prelude::FluentBuilder, *};
 
 /// Events the bar emits; `WriterView` handles the document side.
 #[derive(Clone, Debug)]
@@ -90,6 +89,10 @@ impl FindBar {
         self.find.read(cx).text.clone()
     }
 
+    pub fn search(&self, cx: &App) -> (String, bool) {
+        (self.query(cx), self.case_sensitive)
+    }
+
     fn with_text(&self, cx: &App) -> String {
         self.replace.read(cx).text.clone()
     }
@@ -146,6 +149,7 @@ impl FindBar {
         let btn = |id: &'static str, lbl: &'static str| {
             div()
                 .id(id)
+                .debug_selector(|| id.to_string())
                 .h(px(26.))
                 .px(px(10.))
                 .flex()
@@ -155,20 +159,22 @@ impl FindBar {
                 .cursor_pointer()
                 .text_size(px(12.))
                 .line_height(px(18.))
-                .text_color(Theme::text())
-                .hover(|s| s.bg(Theme::fill_hover()))
+                .text_color(crate::fluent::text())
+                .hover(|s| s.bg(crate::fluent::hover()))
                 .child(lbl)
         };
-        let field = |e: &Entity<TextField>, w: f32| {
+        let field = |id: &'static str, e: &Entity<TextField>, w: f32| {
             div()
+                .debug_selector(|| id.to_string())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .h(px(26.))
                 .w(px(w))
                 .px(px(6.))
                 .flex()
                 .items_center()
-                .bg(theme::raised(Theme::bg_body()))
+                .bg(crate::fluent::surface())
                 .border_1()
-                .border_color(Theme::line_border())
+                .border_color(crate::fluent::stroke())
                 .rounded(px(6.))
                 .child(e.clone())
         };
@@ -179,9 +185,9 @@ impl FindBar {
             .flex()
             .flex_col()
             .w(px(560.))
-            .bg(theme::raised(Theme::bg_body()))
+            .bg(crate::fluent::surface())
             .border_1()
-            .border_color(Theme::line_border())
+            .border_color(crate::fluent::stroke())
             .rounded(px(10.))
             .shadow(theme::shadow_menu())
             .py(px(6.))
@@ -192,8 +198,8 @@ impl FindBar {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(div().w(px(56.)).flex_none().text_size(px(12.)).text_color(Theme::text_caption()).child(tr("查找内容", "Find")))
-                    .child(field(&self.find, 200.))
+                    .child(div().w(px(56.)).flex_none().text_size(px(12.)).text_color(crate::fluent::text_secondary()).child(tr("查找内容", "Find")))
+                    .child(field("find-query-field", &self.find, 200.))
                     .child(
                         // 上一处 / 下一处
                         btn("find-prev", tr("上一处", "Previous")).on_click(cx.listener(|_, _, _, cx| cx.emit(FindEvent::Step { forward: false }))),
@@ -207,8 +213,8 @@ impl FindBar {
                             .items_center()
                             .gap(px(5.))
                             .cursor_pointer()
-                            .child(ui::checkbox(self.case_sensitive))
-                            .child(div().text_size(px(12.)).text_color(Theme::text_caption()).child(tr("区分大小写", "Aa")))
+                            .child(div().size(px(14.)).flex_none().flex().items_center().justify_center().rounded(px(3.)).border_1().border_color(if self.case_sensitive { crate::fluent::accent(pureoffice_opc::Family::Writer) } else { crate::fluent::text_secondary() }).when(self.case_sensitive, |d| d.bg(crate::fluent::accent(pureoffice_opc::Family::Writer)).child(crate::fluent::icon("checkmark", 10., gpui::white()))))
+                            .child(div().text_size(px(12.)).text_color(crate::fluent::text_secondary()).child(tr("区分大小写", "Aa")))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.case_sensitive = !this.case_sensitive;
                                 let query = this.query(cx);
@@ -237,8 +243,8 @@ impl FindBar {
                             .justify_center()
                             .rounded_full()
                             .cursor_pointer()
-                            .hover(|s| s.bg(Theme::fill_hover()))
-                            .child(ui::icon("x", 12., Theme::text_caption()))
+                            .hover(|s| s.bg(crate::fluent::hover()))
+                            .child(crate::fluent::icon("dismiss", 12., crate::fluent::text_secondary()))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(FindEvent::Closed))),
                     ),
             );
@@ -250,7 +256,7 @@ impl FindBar {
                     .pl(px(62.))
                     .text_size(px(12.))
                     .line_height(px(16.))
-                    .text_color(if none { Theme::danger() } else { Theme::text_caption() })
+                    .text_color(if none { Hsla::from(gpui::rgb(0xC50F1F)) } else { crate::fluent::text_secondary() })
                     .child(if none { tr("没有找到匹配项", "No matches").to_string() } else { format!("{done}/{total}") }),
             );
         }
@@ -261,8 +267,8 @@ impl FindBar {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(div().w(px(56.)).flex_none().text_size(px(12.)).text_color(Theme::text_caption()).child(tr("替换为", "Replace")))
-                    .child(field(&self.replace, 200.))
+                    .child(div().w(px(56.)).flex_none().text_size(px(12.)).text_color(crate::fluent::text_secondary()).child(tr("替换为", "Replace")))
+                    .child(field("find-replace-field", &self.replace, 200.))
                     .child(btn("find-replace", tr("替换", "Replace")).on_click(cx.listener(|this, _, _, cx| {
                         let (q, w, c) = (this.query(cx), this.with_text(cx), this.case_sensitive);
                         cx.emit(FindEvent::ReplaceCurrent { query: q, with: w, case_sensitive: c });

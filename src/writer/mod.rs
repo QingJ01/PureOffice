@@ -7,6 +7,7 @@
 //! M2/M3 add the Ribbon commands, styles, tables and the DOCX bridge.
 
 mod comment; // M2-comment (writer-dialogs): 批注 rail + 题注 wiring
+mod review;
 pub mod dialogs;
 mod docview;
 pub(crate) mod equations;
@@ -203,6 +204,10 @@ pub struct WriterView {
     /// The file a 兼容模式 document came from (.doc, .odt …): its name and
     /// format until it is saved as .docx.
     pub origin: Option<PathBuf>,
+    pub source_package: Option<pureoffice_opc::Package>,
+    pub notice: Option<SharedString>,
+    /// Open password for the next save (标题栏 › 加密); docx family only.
+    pub protection: crate::crypt::ProtectionState,
     /// Scale used by the last frame, for `current_page` and the status bar.
     zoom_used: Cell<f32>,
     /// Every painted line this frame's positions came from (filled in paint).
@@ -217,6 +222,7 @@ pub struct WriterView {
     pub dialogs: Entity<dialogs::Dialogs>,
     /// Unsaved edits (the shell's tab dot and quit prompt read this).
     pub(crate) dirty_flag: Cell<bool>,
+    save_pending: bool,
     /// A 纸张宽度/高度 the page-setup dialog got from a typed custom size.
     pub(crate) custom_paper_mm: Option<(f32, f32)>,
     /// Keeps the `DialogEvent` subscription alive.
@@ -231,6 +237,7 @@ pub struct WriterView {
     find_sub: Option<Subscription>,
     find_matches: Vec<(BlockId, usize, usize)>,
     find_ix: usize,
+    ime: Option<ImeState>,
     /// Painted table cells this frame (clicks, drags, column edges).
     pub cell_hits: Rc<RefCell<Vec<render::CellHit>>>,
     /// Last frame's cell geometry, for chrome built *before* this frame paints
@@ -272,6 +279,7 @@ pub struct WriterView {
     autoscroll_pending: bool,
     /// M2-comment (writer-dialogs): the 批注 rail toggle (`vw-comments`).
     comments_visible: bool,
+    review_visible: bool,
     /// M4-equation (task-19): the equation a double-click opened the dialog
     /// for — `InsertEquation` then edits in place instead of inserting.
     pub(crate) eq_edit_pos: Option<Pos>,
@@ -289,6 +297,14 @@ pub struct WriterView {
     pub(crate) eq_nos: rustc_hash::FxHashMap<BlockId, u32>,
     /// task-30: first footnote number per block (`notes::note_numbers`).
     pub(crate) note_nos: rustc_hash::FxHashMap<BlockId, u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ImeState {
+    block: BlockId,
+    range: std::ops::Range<usize>,
+    edited: bool,
+    generation: u64,
 }
 
 /// One line of the 目录: a heading, its level and the page it starts on.
@@ -310,20 +326,23 @@ impl WriterView {
     /// Re-flow with the real text shaping (line breaks and painted widths
     /// must agree, so both go through `shape_lines`).
     pub(super) fn repaginate(&mut self, window: &mut Window) {
+        let pending=self.core.pending_marks.clone();let caret=self.core.sel.head.block;
         let pages = {
-            // M4-equation: the document's `katexEqnNo` counter, sequential
-            // across the blocks `chunks` measures (document order).
-            let mut eqno = 0u32;
+            let eq_nos=equations::eq_numbers(&self.core.doc);
             layout::paginate(&self.core.doc, &self.setup, &mut |b, style, width| {
+                let mut eqno=eq_nos.get(&b.id).copied().unwrap_or(0);
                 let spec = render::spec_for(style, 1.);
                 if b.text.text.is_empty() {
+                    if b.id==caret&&let Some(m)=&pending {let mut rt=crate::model::RichText::default();rt.push(" ",m.clone());let mut lines=render::measure_inline(&rt,style,width,window);for l in &mut lines {l.start=0;l.end=0;}return lines;}
                     return vec![layout::Line { start: 0, end: 0, h: 0. }];
                 }
                 // Equations shape as invisible stand-ins widened to their
                 // box, re-wrap, and report real row heights.
-                if let Some(lines) = equations::measure(&b.text, &spec, width, &mut eqno, window) {
+                if let Some(mut lines) = equations::measure(&b.text, &spec, width, &mut eqno, window) {
+                    for l in &mut lines {let rt=render::slice_rich(&b.text,l.start..l.end);let h=render::measure_inline(&rt,style,f32::MAX,window).iter().map(|l|l.h_or(style.line)).sum::<f32>();l.h=l.h.max(h);}
                     return lines;
                 }
+                if b.text.spans().any(|(_,m)|m.size.is_some()||m.font.is_some()||m.vert.is_some()) {return render::measure_inline(&b.text,style,width,window);}
                 let ts = window.text_system().clone();
                 let runs = crate::editor::text::build_runs(&b.text, &spec, None, None);
                 let wrapped = ts
@@ -341,12 +360,12 @@ impl WriterView {
                     for b in &line.wrap_boundaries {
                         let ix = line.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix].index;
                         if ix > prev && ix <= total {
-                            out.push(layout::Line { start: start + prev, end: start + ix, h: 0. });
+                            out.push(layout::Line { start: start + prev, end: start + ix, h: style.line.max(f32::from(line.unwrapped_layout.ascent+line.unwrapped_layout.descent)) });
                             prev = ix;
                         }
                     }
                     if prev < total {
-                        out.push(layout::Line { start: start + prev, end: start + total, h: 0. });
+                        out.push(layout::Line { start: start + prev, end: start + total, h: style.line.max(f32::from(line.unwrapped_layout.ascent+line.unwrapped_layout.descent)) });
                     }
                     start += total + 1;
                 }
@@ -408,6 +427,7 @@ impl WriterView {
             self.col_drag = Some((cell.table, cell.col, ev.position.x));
             return;
         }
+        self.core.block_sel = None;
         self.core.caret_in_cell(cell.table, cell.row, cell.col);
         self.core.cell_sel = Some(CellSel { table: cell.table, anchor: (cell.row, cell.col), head: (cell.row, cell.col), kind: CellSelKind::Range });
         self.cell_drag = true;
@@ -513,6 +533,7 @@ impl WriterView {
 
     /// 标题行 / 标题列 toggle (existing `table_toggle_header_*` ops).
     pub fn table_header_op(&mut self, col: bool, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         if let Some(table) = self.bar_table() {
             if col { self.core.table_toggle_header_col(table) } else { self.core.table_toggle_header_row(table) }
             self.changed(cx);
@@ -521,6 +542,7 @@ impl WriterView {
 
     /// 垂直对齐 for the selected cells ("middle"/"bottom"; top is None).
     pub fn table_valign_op(&mut self, v: Option<&'static str>, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         self.table_seed_sel();
         self.core.table_set_valign(v);
         self.changed(cx);
@@ -535,6 +557,7 @@ impl WriterView {
 
     /// A swatch pick: bg/border colour name or None (恢复默认).
     pub fn table_color_op(&mut self, v: Option<ColorName>, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         match self.cell_palette.take() {
             Some(true) => self.core.table_set_border(v),
             _ => self.core.table_set_bg(v),
@@ -555,6 +578,7 @@ impl WriterView {
 
     /// ⌘⌥1/2/3 and ⌃⌘0: turn the selected blocks into a heading or body text.
     pub fn set_heading(&mut self, level: Option<u8>, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         let ids = self.core.selected_blocks();
         if ids.is_empty() {
             return;
@@ -599,6 +623,7 @@ impl WriterView {
 
     /// 页眉/页脚: double-click inside the band starts editing it in place.
     pub(crate) fn start_hf_edit(&mut self, page: usize, footer: bool, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::HeaderFooter, cx) { return; }
         self.hf_edit = Some(HfEdit { page, footer });
         self.dragging = false;
         cx.notify();
@@ -617,6 +642,7 @@ impl WriterView {
     }
 
     fn hf_insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::HeaderFooter, cx) { return; }
         if let Some(t) = self.hf_text_mut() {
             t.push_str(text);
         }
@@ -624,6 +650,7 @@ impl WriterView {
     }
 
     fn hf_backspace(&mut self, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::HeaderFooter, cx) { return; }
         if let Some(t) = self.hf_text_mut() {
             t.pop();
         }
@@ -648,6 +675,7 @@ impl WriterView {
 
     /// 行/列 insertion and deletion at the caret (⌥⌘ shortcuts + context menu).
     pub fn table_op(&mut self, op: TableOp, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block) else { return };
         match op {
             TableOp::InsertRowBelow => self.core.table_insert(table, false, r + 1),
@@ -677,9 +705,11 @@ impl WriterView {
 
     /// 表格 shows in the Ribbon 插入 tab.
     pub fn insert_table(&mut self, rows: usize, cols: usize, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         self.core.checkpoint(EditKind::Other);
         let table = crate::model::Table {
             col_widths: vec![100.; cols.max(1)],
+            col_aligns: vec![],
             header_rows: 0,
             header_col: false,
             rows: (0..rows.max(1)).map(|_| (0..cols.max(1)).map(|_| crate::model::TableCell::empty()).collect()).collect(),
@@ -727,12 +757,20 @@ impl WriterView {
             dialogs::FindEvent::ReplaceCurrent { query, with, case_sensitive } => {
                 self.rescan(query, *case_sensitive, cx);
                 self.replace_current(with);
+                self.changed(cx);
                 self.step_match(true, cx);
             }
             dialogs::FindEvent::ReplaceAll { query, with, case_sensitive } => {
+                let old_selection = self.core.sel;
                 self.rescan(query, *case_sensitive, cx);
-                self.replace_all(with);
-                self.rescan(query, *case_sensitive, cx);
+                if !self.find_matches.is_empty() {
+                    if self.replace_all(with) {
+                        self.changed(cx);
+                    } else {
+                        self.core.sel = old_selection;
+                        self.changed(cx);
+                    }
+                }
             }
             dialogs::FindEvent::ReplaceToggled { .. } => {}
             dialogs::FindEvent::Closed => self.close_find(window, cx),
@@ -741,8 +779,32 @@ impl WriterView {
 
     /// All matches of `query` in document order: (block, start, end) bytes.
     fn rescan(&mut self, query: &str, case_sensitive: bool, cx: &mut Context<Self>) {
-        self.find_matches.clear();
+        self.find_matches = self.matching_ranges(query, case_sensitive);
         self.find_ix = 0;
+        if self.find_matches.is_empty() {
+            self.report_matches(cx);
+        } else {
+            self.select_match(0, cx);
+        }
+    }
+
+    fn refresh_find_matches(&mut self, cx: &mut Context<Self>) {
+        let Some(bar) = self.find.clone() else { return };
+        let (query, case_sensitive) = bar.read(cx).search(cx);
+        let previous_ix = self.find_ix;
+        let previous_match = self.find_matches.get(previous_ix).copied();
+        self.find_matches = self.matching_ranges(&query, case_sensitive);
+        self.find_ix = if self.find_matches.is_empty() {
+            0
+        } else {
+            previous_match.and_then(|old| self.find_matches.iter().position(|&current| current == old))
+                .unwrap_or_else(|| previous_ix.min(self.find_matches.len() - 1))
+        };
+        self.report_matches(cx);
+    }
+
+    fn matching_ranges(&self, query: &str, case_sensitive: bool) -> Vec<(BlockId, usize, usize)> {
+        let mut matches = Vec::new();
         if !query.is_empty() {
             let needle = if case_sensitive { query.to_string() } else { query.to_lowercase() };
             for unit in self.core.units() {
@@ -758,15 +820,18 @@ impl WriterView {
                     if end > text.text.len() {
                         break;
                     }
-                    self.find_matches.push((unit.id, start, end));
+                    let deleted = text.spans().any(|(range, marks)| {
+                        range.start < end && start < range.end
+                            && marks.tracked.as_ref().is_some_and(|t| t.kind == crate::model::TrackKind::Del)
+                    });
+                    if !deleted {
+                        matches.push((unit.id, start, end));
+                    }
                     from = end.max(start + 1);
                 }
             }
         }
-        self.report_matches(cx);
-        if !self.find_matches.is_empty() {
-            self.select_match(0, cx);
-        }
+        matches
     }
 
     fn report_matches(&self, cx: &mut Context<Self>) {
@@ -796,24 +861,28 @@ impl WriterView {
 
     fn replace_current(&mut self, with: &str) {
         let Some(&(id, start, end)) = self.find_matches.get(self.find_ix) else { return };
-        self.core.checkpoint(EditKind::Typing);
+        if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Typing); }
         self.core.replace_in_block(id, start..end, with);
         self.core.dirty = false;
     }
 
     /// Replace every match; offsets per block are applied from the end so the
     /// earlier ranges stay valid.
-    fn replace_all(&mut self, with: &str) {
-        if self.find_matches.is_empty() {
-            return;
-        }
-        self.core.checkpoint(EditKind::Typing);
-        let mut matches = self.find_matches.clone();
-        matches.reverse();
-        for (id, start, end) in matches {
-            self.core.replace_in_block(id, start..end, with);
+    fn replace_all(&mut self, with: &str) -> bool {
+        let edits: Vec<_> = self.find_matches.iter().map(|(id, start, end)| (*id, *start..*end, with.to_string())).collect();
+        if self.core.doc.tracking.enabled {
+            if self.core.replace_tracked_ranges(&edits).is_err() {
+                return false;
+            }
+        } else {
+            self.core.begin_edit_batch();
+            for (id, range, replacement) in edits.iter().rev() {
+                self.core.replace_in_block(*id, range.clone(), replacement);
+            }
+            self.core.end_edit_batch();
         }
         self.core.dirty = false;
+        true
     }
 
     /// Scroll so `page` (0-based) starts at the top of the page area.
@@ -847,11 +916,33 @@ impl WriterView {
 
     /// Re-flow after an edit or a page-setup change: the actual pagination
     /// runs at the next `render`, where a `Window` (and its shaper) exists.
+    fn show_track_error(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(error) = self.core.take_track_error() else { return false };
+        let (zh, en) = error.message();
+        self.toast(crate::settings::tr(zh, en));
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn reject_tracked_operation(&mut self, error: crate::editor::core::TrackEditError, cx: &mut Context<Self>) -> bool {
+        if !self.core.doc.tracking.enabled {
+            return false;
+        }
+        self.core.reject_track_edit(error);
+        self.show_track_error(cx);
+        true
+    }
+
     pub fn changed(&mut self, cx: &mut Context<Self>) {
+        end_stale_ime(&mut self.core, &mut self.ime);
+        let rejected = self.show_track_error(cx);
         self.pages_stale = true;
         self.autoscroll_pending = true;
-        self.dirty_flag.set(true);
-        cx.emit(crate::office::DocViewEvent::Changed);
+        self.refresh_find_matches(cx);
+        if !rejected {
+            self.dirty_flag.set(true);
+            cx.emit(crate::office::DocViewEvent::Changed);
+        }
         cx.notify();
     }
 
@@ -881,6 +972,8 @@ impl WriterView {
         cx.notify();
     }
 
+    pub fn step_zoom(&mut self,delta:f32,cx:&mut Context<Self>) {self.set_zoom(render::next_zoom(self.zoom,self.zoom_used(),delta),cx);}
+
     /// Caret offset inside this line, relative to the line's start bytes.
     pub fn caret_in(&self, id: BlockId, line: &layout::Line) -> Option<usize> {
         let head = self.core.sel.head;
@@ -904,6 +997,8 @@ impl WriterView {
 
     /// Move the caret to `pos`, extending the selection when `extend`.
     pub(crate) fn move_to(&mut self, pos: Pos, extend: bool, cx: &mut Context<Self>) {
+        end_ime(&mut self.core, &mut self.ime);
+        self.core.cell_sel = None;
         if extend {
             self.core.sel.head = pos;
         } else {
@@ -916,6 +1011,7 @@ impl WriterView {
 
     /// ←/→ across lines and blocks.
     pub(crate) fn step(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
+        end_ime(&mut self.core, &mut self.ime);
         let flat = self.flat_lines();
         let head = self.core.sel.head;
         let text = self.core.text_of(head.block).map(|t| t.text.clone()).unwrap_or_default();
@@ -944,44 +1040,30 @@ impl WriterView {
     }
 
     /// ↑/↓ one visual line, keeping the x reached from (the goal column).
-    pub(crate) fn step_line(&mut self, down: bool, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn step_line(&mut self, down: bool, extend: bool, _window: &mut Window, cx: &mut Context<Self>) {
         let flat = self.flat_lines();
         let Some(i) = self.caret_line(&flat) else { return };
-        let goal = self.goal_x.or_else(|| self.caret_x(window)).unwrap_or(px(0.));
+        let goal = self.goal_x.or_else(|| self.caret_x()).unwrap_or(px(0.));
         self.goal_x = Some(goal);
         let target = if down { flat.get(i + 1) } else if i == 0 { None } else { flat.get(i - 1) };
         let Some(&t) = target else { return };
-        if let Some(pos) = self.caret_at_x(t, goal, window) {
+        if let Some(pos) = self.caret_at_x(t, goal) {
             self.move_to(pos, extend, cx);
         }
     }
 
     /// The caret's x inside the text column, for the goal column.
-    fn caret_x(&self, window: &mut Window) -> Option<Pixels> {
+    fn caret_x(&self) -> Option<Pixels> {
         let flat = self.flat_lines();
         let i = self.caret_line(&flat)?;
         let (id, start, end) = flat[i];
-        let block = render::find_block(&self.core.doc, id)?;
-        let style = layout::run_style(&block.kind, 0);
-        let spec = render::spec_for(&style, self.zoom_used.get());
-        let slice = render::slice_rich(&block.text, start..end);
-        let runs = crate::editor::text::build_runs(&slice, &spec, None, None);
-        let shaped = window.text_system().shape_line(slice.text.clone().into(), px(spec.size), &runs, None);
-        let off = self.core.sel.head.offset.clamp(start, end) - start;
-        Some(shaped.x_for_index(off))
+        self.line_hits.borrow().iter().find(|h|h.block==id&&h.start==start&&h.end==end).map(|h|h.x_at(self.core.sel.head.offset))
     }
 
     /// The caret position in `line` closest to `goal` px.
-    fn caret_at_x(&self, line: (BlockId, usize, usize), goal: Pixels, window: &mut Window) -> Option<Pos> {
+    fn caret_at_x(&self, line: (BlockId, usize, usize), goal: Pixels) -> Option<Pos> {
         let (id, start, end) = line;
-        let block = render::find_block(&self.core.doc, id)?;
-        let style = layout::run_style(&block.kind, 0);
-        let spec = render::spec_for(&style, self.zoom_used.get());
-        let slice = render::slice_rich(&block.text, start..end);
-        let runs = crate::editor::text::build_runs(&slice, &spec, None, None);
-        let shaped = window.text_system().shape_line(slice.text.clone().into(), px(spec.size), &runs, None);
-        let rel = shaped.index_for_x(goal).unwrap_or(slice.text.len()).min(slice.text.len());
-        Some(Pos::new(id, start + rel))
+        self.line_hits.borrow().iter().find(|h|h.block==id&&h.start==start&&h.end==end).map(|h|Pos::new(id,h.offset_at(h.bounds.left()+goal)))
     }
 
     /// Keep the caret inside the visible part of the page area.
@@ -1002,50 +1084,37 @@ impl WriterView {
 
     /// Absolute y of the caret's line inside the scrolled stack.
     fn caret_abs_y(&self, zoom: f32) -> Option<f32> {
-        let head = self.core.sel.head;
-        let (_w, page_h) = self.setup.size_px();
-        for (page_ix, page) in self.pages.pages.iter().enumerate() {
-            for band in &page.bands {
-                for placed in &band.placements {
-                    if placed.id != head.block {
-                        continue;
-                    }
-                    let line_ix = placed
-                        .lines
-                        .iter()
-                        .position(|l| head.offset >= l.start && head.offset <= l.end)
-                        .unwrap_or(0);
-                    return Some(
-                        22. + page_ix as f32 * (page_h * zoom + render::PAGE_GAP)
-                            + (self.setup.margins.top + placed.y + placed.lines[..line_ix].iter().map(|l| l.h_or(placed.style.line)).sum::<f32>()) * zoom,
-                    );
-                }
-            }
-        }
-        None
+        let (page,y)=comment::anchor_location(&self.core,&self.pages,self.core.sel.head)?;
+        Some(22.+page as f32*(self.setup.size_px().1*zoom+render::PAGE_GAP)+(self.setup.margins.top+y)*zoom)
     }
 
     /// Home / End of the caret's line.
     pub(crate) fn line_edge(&mut self, end: bool, extend: bool, cx: &mut Context<Self>) {
         self.goal_x = None;
         let flat = self.flat_lines();
-        let Some(i) = self.caret_line(&flat) else { return };
-        let (id, s, e) = flat[i];
+        let head = self.core.sel.head;
+        let line = self.caret_line(&flat).map(|i| flat[i]).or_else(|| {
+            self.pages.inlines.get(&head.block)?.iter()
+                .find(|line| head.offset >= line.start && head.offset <= line.end)
+                .map(|line| (head.block, line.start, line.end))
+        });
+        let Some((id, s, e)) = line else { return };
         self.move_to(Pos::new(id, if end { e } else { s }), extend, cx);
     }
 
     // ------------------------------------------------------------- pointing
 
     /// The caret position under a window point, if it is over a painted line.
-    fn pos_at(&self, point: Point<Pixels>, window: &mut Window) -> Option<Pos> {
+    fn pos_at(&self, point: Point<Pixels>, _window: &mut Window) -> Option<Pos> {
         let hits = self.line_hits.borrow();
         let hit = hits.iter().find(|h| point.y >= h.bounds.top() && point.y < h.bounds.bottom()
             && point.x >= h.bounds.left() - px(4.) && point.x <= h.bounds.right() + px(4.))?;
         let block = hit.block;
-        Some(Pos::new(block, hit.offset_at(point.x, window)))
+        Some(Pos::new(block, hit.offset_at(point.x)))
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        end_ime(&mut self.core, &mut self.ime);
         // Clicking the page takes the keyboard (the shell's Ribbon is outside
         // this view, so the focus must be claimed here).
         window.focus(&self.focus);
@@ -1145,56 +1214,82 @@ impl WriterView {
     // ---------------------------------------------------------------- editing
 
     pub fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        end_ime(&mut self.core, &mut self.ime);
         if text.is_empty() {
+            return;
+        }
+        if self.hf_edit.is_some() && self.core.doc.tracking.enabled {
+            self.core.reject_track_edit(crate::editor::core::TrackEditError::HeaderFooter);
+            self.changed(cx);
             return;
         }
         if self.hf_edit.is_some() {
             self.hf_insert(text, cx);
             return;
         }
-        self.core.checkpoint(EditKind::Typing);
+        if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Typing); }
         self.core.insert_text(text);
         self.core.dirty = false;
         self.changed(cx);
     }
 
     pub fn backspace(&mut self, cx: &mut Context<Self>) {
+        end_ime(&mut self.core, &mut self.ime);
+        if self.hf_edit.is_some() && self.core.doc.tracking.enabled {
+            self.core.reject_track_edit(crate::editor::core::TrackEditError::HeaderFooter);
+            self.changed(cx);
+            return;
+        }
         if self.hf_edit.is_some() {
             self.hf_backspace(cx);
             return;
         }
-        self.core.checkpoint(EditKind::Delete);
+        if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Delete); }
         self.core.backspace();
         self.core.dirty = false;
         self.changed(cx);
     }
 
     pub fn delete_forward(&mut self, cx: &mut Context<Self>) {
-        self.core.checkpoint(EditKind::Delete);
+        end_ime(&mut self.core, &mut self.ime);
+        if self.hf_edit.is_some() && self.core.doc.tracking.enabled {
+            self.core.reject_track_edit(crate::editor::core::TrackEditError::HeaderFooter);
+            self.changed(cx);
+            return;
+        }
+        if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Delete); }
         self.core.delete_forward();
         self.core.dirty = false;
         self.changed(cx);
     }
 
     pub fn enter(&mut self, cx: &mut Context<Self>) {
+        end_ime(&mut self.core, &mut self.ime);
+        if self.hf_edit.is_some() && self.core.doc.tracking.enabled {
+            self.core.reject_track_edit(crate::editor::core::TrackEditError::HeaderFooter);
+            self.changed(cx);
+            return;
+        }
         // M9: inside 页眉/页脚 editing, Enter (and Shift-Enter) adds a line.
         if self.hf_edit.is_some() {
             self.hf_insert("\n", cx);
             return;
         }
-        self.core.checkpoint(EditKind::Other);
+        if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Other); }
         self.core.enter();
         self.core.dirty = false;
         self.changed(cx);
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
+        end_ime(&mut self.core, &mut self.ime);
         if self.core.undo() {
             self.changed(cx);
         }
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
+        end_ime(&mut self.core, &mut self.ime);
         if self.core.redo() {
             self.changed(cx);
         }
@@ -1202,6 +1297,7 @@ impl WriterView {
 
     /// ← / → inside the caret's block (block boundaries: M2).
     fn toggle_marks(&mut self, f: impl Fn(&mut crate::model::Marks) + std::marker::Copy, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         self.core.checkpoint(EditKind::Typing);
         if self.core.sel.is_collapsed() {
             let mut marks = self.core.pending_marks.take().unwrap_or_default();
@@ -1216,11 +1312,13 @@ impl WriterView {
 
     /// ⌥⌘M / Ribbon 新建批注: the dialog needs a selection first.
     pub fn comment_at_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         self.open_comment_dialog(window, cx);
     }
 
     /// Ribbon 删除批注: the comment anchored on the caret's block.
     pub fn delete_comment_at_caret(&mut self, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         let head = self.core.sel.head.block;
         let found = self
             .core
@@ -1237,6 +1335,7 @@ impl WriterView {
     /// 列表 buttons: bullet / numbered / todo (multi-level maps to numbered),
     /// toggling the same kind again turns the blocks back into text.
     pub fn set_list(&mut self, kind: u8, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         use crate::model::BlockKind;
         let ids = self.core.selected_blocks();
         if ids.is_empty() {
@@ -1265,6 +1364,7 @@ impl WriterView {
 
     /// 缩进 增/减 (Ribbon ⇤ ⇥).
     pub fn indent(&mut self, out: bool, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         self.core.checkpoint(EditKind::Other);
         if out { self.core.outdent() } else { self.core.indent() }
         self.core.dirty = false;
@@ -1299,6 +1399,7 @@ impl WriterView {
 
     /// Apply the 格式刷 (a non-empty text selection consumes it unless sticky).
     pub fn apply_brush(&mut self, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         let Some(brush) = self.brush.as_ref() else { return };
         if self.core.sel.is_collapsed() {
             return;
@@ -1326,6 +1427,7 @@ impl WriterView {
 
     /// 上标/下标. `Some(true)` superscript, `Some(false)` subscript, None clears.
     pub fn set_vert(&mut self, vert: Option<crate::model::Vert>, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         self.core.checkpoint(EditKind::Other);
         self.core.apply_marks(move |m| {
             m.vert = if m.vert == vert { None } else { vert };
@@ -1336,6 +1438,7 @@ impl WriterView {
 
     /// 高亮: cycles 无 → 黄 → 无 (Ribbon A 高亮笔).
     pub fn toggle_highlight(&mut self, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         self.core.checkpoint(EditKind::Other);
         self.core.apply_marks(|m| {
             if m.bg_color.is_some() {
@@ -1350,6 +1453,7 @@ impl WriterView {
 
     /// 分隔线 (Ribbon 插入 › 分隔线).
     pub fn insert_divider(&mut self, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         self.core.checkpoint(EditKind::Other);
         self.core.insert_blocks(vec![crate::model::Block::new(crate::model::BlockKind::Divider, crate::model::RichText::default())]);
         self.core.dirty = false;
@@ -1361,11 +1465,12 @@ impl WriterView {
     /// 插入脚注/尾注 (Ribbon 引用): an empty note at the caret — the marker
     /// double-click (or the rail) edits its body later.
     pub fn insert_note(&mut self, end: bool, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         self.core.checkpoint(EditKind::Other);
         if self.core.insert_note(end, "").is_some() {
             self.core.dirty = false;
             self.changed(cx);
-        } else {
+        } else if !self.show_track_error(cx) {
             self.toast("光标处不能插入注释");
         }
     }
@@ -1373,11 +1478,12 @@ impl WriterView {
     /// 分节符（下一页）(Ribbon 页面布局 › 分隔符): a Section block after the
     /// current paragraph; top level only (cells and containers refuse).
     pub fn insert_section_break(&mut self, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         self.core.checkpoint(EditKind::Other);
         if self.core.insert_section_break(self.setup.clone()).is_some() {
             self.core.dirty = false;
             self.changed(cx);
-        } else {
+        } else if !self.show_track_error(cx) {
             self.toast("分节符只能放在正文顶层");
         }
     }
@@ -1416,10 +1522,49 @@ impl WriterView {
 
     /// task-35: insert a 文本框 at the caret (插入 › 文本框).
     pub fn insert_textbox(&mut self, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         if self.core.insert_textbox(crate::model::TextBox::default()).is_some() {
             self.changed(cx);
+        } else {
+            self.show_track_error(cx);
         }
     }
+
+    pub fn word_art(&mut self, preset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::model::{ColorName, TextBox, WordArt};
+        let (fill, outline, shadow) = match preset { 1 => ("white", Some("blue"), false), 2 => ("orange", Some("red"), true), _ => ("blue", None, true) };
+        let id = self.core.sel.head.block;
+        let old=self.core.textbox(id).and_then(|t|t.word_art); let size=old.as_ref().map_or(40.,|a|a.font_size);
+        let art = WordArt { fill: ColorName(fill.into()), outline: outline.map(|c| ColorName(c.into())), outline_width: 1.5, shadow, font_size:size,..old.unwrap_or_default() };
+        if self.core.textbox(id).is_some() {
+            if self.core.set_word_art(id, art) { self.changed(cx); } else { self.show_track_error(cx); }
+        } else if let Some(id) = self.core.insert_textbox(TextBox { w: Some(320.), h: Some(90.), stroke_w: 0., word_art: Some(art), ..Default::default() }) {
+            self.changed(cx);
+            self.core.sel = Selection::caret(Pos::new(id, 0));
+            self.open_textbox_edit(id, window, cx);
+        } else {
+            self.show_track_error(cx);
+        }
+    }
+
+    pub fn word_art_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let id = self.core.sel.head.block;
+        if let Some(mut art) = self.core.textbox(id).and_then(|t| t.word_art.clone()) {
+            art.font_size = (art.font_size + delta).clamp(8., 144.);
+            if self.core.set_word_art(id, art) { self.changed(cx); } else { self.show_track_error(cx); }
+        } else { self.toast("请先选择艺术字"); }
+    }
+
+    fn edit_word_art(&mut self,f:impl FnOnce(&mut crate::model::WordArt),cx:&mut Context<Self>) {
+        let id=self.core.sel.head.block; if let Some(mut art)=self.core.textbox(id).and_then(|t|t.word_art) {f(&mut art); if self.core.set_word_art(id,art) {self.changed(cx);} else {self.show_track_error(cx);}} else {self.toast("请先选择艺术字 / Select WordArt first");}
+    }
+    pub fn word_art_warp(&mut self,warp:crate::model::WordArtWarp,cx:&mut Context<Self>) {self.edit_word_art(|a| {a.warp=warp; a.warp_amount=None; a.warp_shift=0.;},cx);}
+    pub fn word_art_effect(&mut self,effect:usize,cx:&mut Context<Self>) {self.edit_word_art(|a|match effect {
+        0=>a.gradient=if a.gradient.is_some() {None} else {Some(crate::model::ColorName("purple".into()))},
+        1=>a.glow=if a.glow.is_some() {None} else {Some(a.fill.clone())},
+        _=>a.reflection = !a.reflection,
+    },cx);}
+    pub fn word_art_bend(&mut self,delta:f32,cx:&mut Context<Self>) {self.edit_word_art(|a| {let (default,max)=a.warp.adjustment(); a.warp_amount=Some((a.warp_amount.unwrap_or(default)+delta).clamp(0.,max));},cx);}
 
     /// task-35: open the body editor for the TextBox `id` (dblclick).
     /// Reuses the comment-edit dialog; `textbox_edit` routes the result.
@@ -1427,8 +1572,22 @@ impl WriterView {
         let Some(b) = self.core.block(id).filter(|b| matches!(b.kind, BlockKind::TextBox(_))) else { return };
         let body = b.text.plain_text();
         self.textbox_edit = Some(id);
-        self.dialogs.update(cx, |d, cx| d.open_comment_edit("textbox", &body, window, cx));
+        self.dialogs.update(cx, |d, cx| d.open_textbox_edit(&body, window, cx));
         cx.notify();
+    }
+
+    pub fn open_tracking_author(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let author = self.core.doc.tracking.author.clone();
+        self.dialogs.update(cx, |d, cx| d.open_tracking_author(&author, window, cx));
+    }
+
+    pub fn toggle_tracking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let enabled = !self.core.doc.tracking.enabled;
+        let author = self.core.doc.tracking.author.clone();
+        self.core.set_tracking(enabled, &author);
+        self.core.dirty = false;
+        self.changed(cx);
+        self.focus.focus(window);
     }
 
     /// task-34: open the note body editor for the marker at `n_pos` (the
@@ -1467,24 +1626,28 @@ impl WriterView {
 
     /// 页码 (Ribbon 插入 › 页码): the footer shows PAGE numbers.
     pub fn toggle_page_number(&mut self, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         self.setup.footer.page_number = !self.setup.footer.page_number;
         self.changed(cx);
     }
 
     /// 纸张方向 (Ribbon 页面布局).
     pub fn toggle_orientation(&mut self, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         self.setup.portrait = !self.setup.portrait;
         self.changed(cx);
     }
 
     /// 更新目录 (引用 › 更新目录): re-run the heading walk and repaginate.
     pub fn update_toc(&mut self, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         self.pages_stale = true;
         self.changed(cx);
     }
 
     /// 字号增大/减小: adjusts the selection's runs (or the next typed text).
     pub fn grow_font(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         self.core.checkpoint(EditKind::Typing);
         self.core.apply_marks(move |m| {
             let cur = m.size.unwrap_or(10.5);
@@ -1496,6 +1659,7 @@ impl WriterView {
 
     /// Align the selected paragraphs (Ribbon 左/中/右).
     pub fn align_selection(&mut self, align: crate::model::Align, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         // Word applies paragraph alignment to the caret's paragraph too.
         let mut ids = self.core.selected_blocks();
         if ids.is_empty() {
@@ -1536,12 +1700,17 @@ impl WriterView {
     }
 
     pub fn cut(&mut self, cx: &mut Context<Self>) {
+        if self.hf_edit.is_some() && self.core.doc.tracking.enabled {
+            self.core.reject_track_edit(crate::editor::core::TrackEditError::HeaderFooter);
+            self.changed(cx);
+            return;
+        }
         let text = self.core.selected_text();
         if text.is_empty() {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.core.checkpoint(EditKind::Delete);
+        if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Delete); }
         self.core.delete_selection();
         self.core.dirty = false;
         self.changed(cx);
@@ -1555,11 +1724,16 @@ impl WriterView {
     /// ⇧⌘V / 只粘贴文本: clipboard text only, no Markdown parsing.
     pub fn paste_plain(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else { return };
+        if self.hf_edit.is_some() && self.core.doc.tracking.enabled {
+            self.core.reject_track_edit(crate::editor::core::TrackEditError::HeaderFooter);
+            self.changed(cx);
+            return;
+        }
         if self.hf_edit.is_some() {
             self.hf_insert(&text, cx);
             return;
         }
-        self.core.checkpoint(EditKind::Typing);
+        if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Typing); }
         self.core.paste_text(&text);
         self.core.dirty = false;
         self.changed(cx);
@@ -1567,6 +1741,7 @@ impl WriterView {
 
     /// 清除格式: drop run formatting (keeps 批注 anchors and inline objects).
     pub fn clear_format(&mut self, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         self.core.checkpoint(EditKind::Other);
         self.core.apply_marks(|m| {
             m.bold = false;
@@ -2142,13 +2317,14 @@ impl WriterView {
             .relative()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .bg(render::desk())
             .child(
                 div()
                     .id("writer-pages")
                     .size_full()
                     .relative() // M2-comment: the rail anchors against this
-                    .overflow_y_scroll()
+                    .overflow_scroll()
                     .track_scroll(&self.scroll)
                     .child(pages)
                     .children(self.comment_rail(zoom, cx)),
@@ -2216,6 +2392,8 @@ impl Render for WriterView {
         crate::theme::light(|| {
             div()
                 .size_full()
+                .min_h_0()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .font_family(theme::UI_FONT)
@@ -2296,6 +2474,7 @@ impl Render for WriterView {
                 .when(!self.embedded, |d| d.child(self.tab_bar(cx)))
                 // The shell owns the Ribbon when the view is embedded (M3/D1).
                 .when(!self.embedded, |d| d.child(ribbon::render_ribbon(self, window, cx)))
+                .when_some(self.notice.clone(),|d,note| d.child(div().id("writer-notice").flex().items_center().gap(px(12.)).px(px(12.)).py(px(8.)).bg(crate::fluent::surface()).text_color(crate::fluent::text()).text_size(px(12.)).border_b_1().border_color(crate::fluent::stroke()).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()).child(div().flex_1().child(note)).child(div().id("writer-notice-close").cursor_pointer().px(px(8.)).child(crate::settings::tr("关闭","Dismiss")).on_click(cx.listener(|v,_,_,cx| { v.notice=None; cx.notify(); })))))
                 .when_some(self.find.clone(), |d, bar| d.child(bar))
                 .child(
                     div()
@@ -2303,7 +2482,8 @@ impl Render for WriterView {
                         .flex_1()
                         .min_h_0()
                         .when(self.nav_open, |d| d.child(self.nav_pane(cx)))
-                        .child(self.page_area(scale, cx)),
+                        .child(self.page_area(scale, cx))
+                        .when(self.review_visible, |d| d.child(self.review_pane(cx))),
                 )
                 // The shell draws the status bar when the view is embedded.
                 .when(!self.embedded, |d| d.child(self.status_bar(cx)))
@@ -2319,34 +2499,246 @@ impl Render for WriterView {
     }
 }
 
+fn ime_state_current(core: &Core, marked: &ImeState) -> bool {
+    marked.generation == core.generation
+        && core.sel.anchor.block == marked.block && core.sel.head.block == marked.block
+        && (marked.range.start..=marked.range.end).contains(&core.sel.anchor.offset)
+        && (marked.range.start..=marked.range.end).contains(&core.sel.head.offset)
+}
+
+fn end_ime(core: &mut Core, state: &mut Option<ImeState>) {
+    if state.take().is_some() { core.end_text_composition(); }
+}
+
+fn end_stale_ime(core: &mut Core, state: &mut Option<ImeState>) {
+    if state.as_ref().is_some_and(|marked| !ime_state_current(core, marked)) {
+        end_ime(core, state);
+    }
+}
+
+fn ime_target(core: &Core, state: &Option<ImeState>, requested: Option<std::ops::Range<usize>>) -> Result<(BlockId, std::ops::Range<usize>), crate::editor::core::TrackEditError> {
+    if let Some(marked) = state {
+        let text = core.text_of(marked.block).ok_or(crate::editor::core::TrackEditError::Structure)?;
+        if !ime_state_current(core, marked) { return Err(crate::editor::core::TrackEditError::InvalidRange); }
+        if let Some(r) = requested {
+            let current = crate::editor::view::to16(&text.text, marked.range.start)..crate::editor::view::to16(&text.text, marked.range.end);
+            if r != current { return Err(crate::editor::core::TrackEditError::InvalidRange); }
+        }
+        return Ok((marked.block, marked.range.clone()));
+    }
+    let selection = core.sel;
+    if selection.anchor.block != selection.head.block {
+        return Err(crate::editor::core::TrackEditError::CrossParagraph);
+    }
+    let id = selection.head.block;
+    let text = core.text_of(id).ok_or(crate::editor::core::TrackEditError::Structure)?;
+    Ok((id, requested.map(|r| crate::editor::view::from16(&text.text, r.start)..crate::editor::view::from16(&text.text, r.end))
+        .unwrap_or_else(|| { let (a, b) = core.ordered(); a.offset..b.offset })))
+}
+
+fn apply_ime_update(core: &mut Core, state: &mut Option<ImeState>, requested: Option<std::ops::Range<usize>>, text: &str) -> bool {
+    end_stale_ime(core, state);
+    if text.is_empty() {
+        return cancel_ime(core, state);
+    }
+    if state.is_none() && !core.doc.tracking.enabled && requested.is_none()
+        && (core.sel.anchor.block != core.sel.head.block || core.text_of(core.sel.head.block).is_none())
+    {
+        core.begin_text_composition();
+        let before = core.generation;
+        core.insert_text(text);
+        if let Some(error) = core.take_track_error() {
+            core.reject_track_edit(error);
+            core.end_text_composition();
+            return false;
+        }
+        let caret = core.sel.head;
+        *state = Some(ImeState { block: caret.block, range: caret.offset.saturating_sub(text.len())..caret.offset, edited: core.generation != before, generation: core.generation });
+        return true;
+    }
+    let (block, range) = match ime_target(core, state, requested) {
+        Ok(target) => target,
+        Err(error) => {
+            core.reject_track_edit(error);
+            return false;
+        }
+    };
+    if state.is_none() {
+        core.begin_text_composition();
+    }
+    let before = core.generation;
+    core.replace_in_block(block, range, text);
+    if let Some(error) = core.take_track_error() {
+        core.reject_track_edit(error);
+        if state.is_none() { core.end_text_composition(); }
+        return false;
+    }
+    let caret = core.sel.head;
+    let start = caret.offset.saturating_sub(text.len());
+    *state = Some(ImeState {
+        block,
+        range: start..caret.offset,
+        edited: state.as_ref().is_some_and(|s| s.edited) || core.generation != before,
+        generation: core.generation,
+    });
+    true
+}
+
+fn commit_ime(core: &mut Core, state: &mut Option<ImeState>, requested: Option<std::ops::Range<usize>>, text: &str) -> bool {
+    end_stale_ime(core, state);
+    if text.is_empty() && state.is_none() {
+        let (block, range) = match ime_target(core, state, requested) {
+            Ok(target) => target,
+            Err(error) => {
+                core.reject_track_edit(error);
+                return false;
+            }
+        };
+        if range.is_empty() { return false; }
+        let before = core.generation;
+        core.replace_in_block(block, range, "");
+        if let Some(error) = core.take_track_error() {
+            core.reject_track_edit(error);
+            return false;
+        }
+        return core.generation != before;
+    }
+    if !apply_ime_update(core, state, requested, text) {
+        return false;
+    }
+    core.end_text_composition();
+    *state = None;
+    true
+}
+
+fn cancel_ime(core: &mut Core, state: &mut Option<ImeState>) -> bool {
+    let Some(marked) = state.take() else { return false };
+    let can_undo = marked.edited && ime_state_current(core, &marked);
+    core.end_text_composition();
+    can_undo && core.undo()
+}
+
+fn select_ime_range(core: &mut Core, marked: &ImeState, selected: Option<std::ops::Range<usize>>) -> bool {
+    let Some(text) = core.text_of(marked.block) else { return false };
+    if let Some(selected) = selected {
+        let base = crate::editor::view::to16(&text.text, marked.range.start);
+        let limit = crate::editor::view::to16(&text.text, marked.range.end).saturating_sub(base);
+        if selected.start > selected.end || selected.end > limit { return false; }
+        let anchor = crate::editor::view::from16(&text.text, base + selected.start);
+        let head = crate::editor::view::from16(&text.text, base + selected.end);
+        if anchor < marked.range.start || head > marked.range.end { return false; }
+        core.sel = Selection { anchor: Pos::new(marked.block, anchor), head: Pos::new(marked.block, head) };
+    } else {
+        core.sel = Selection::caret(Pos::new(marked.block, marked.range.end));
+    }
+    true
+}
+
+fn input_text_for_range(core: &Core, block: BlockId, range16: std::ops::Range<usize>) -> Option<(String, std::ops::Range<usize>)> {
+    let text = core.text_of(block)?;
+    let bytes = crate::editor::view::from16(&text.text, range16.start)..crate::editor::view::from16(&text.text, range16.end);
+    if bytes.start > bytes.end { return None; }
+    let adjusted = crate::editor::view::to16(&text.text, bytes.start)..crate::editor::view::to16(&text.text, bytes.end);
+    Some((text.text[bytes].to_string(), adjusted))
+}
+
+fn marked_range16(core: &Core, marked: &ImeState) -> Option<std::ops::Range<usize>> {
+    let text = core.text_of(marked.block)?;
+    Some(crate::editor::view::to16(&text.text, marked.range.start)..crate::editor::view::to16(&text.text, marked.range.end))
+}
+
 impl EntityInputHandler for WriterView {
-    fn text_for_range(&mut self, _range: std::ops::Range<usize>, _adjusted: &mut Option<std::ops::Range<usize>>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<String> {
-        None
+    fn text_for_range(&mut self, range: std::ops::Range<usize>, adjusted: &mut Option<std::ops::Range<usize>>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<String> {
+        end_stale_ime(&mut self.core, &mut self.ime);
+        if self.hf_edit.is_some() { return None; }
+        let id = self.ime.as_ref().map_or(self.core.sel.head.block, |s| s.block);
+        let (text, range) = input_text_for_range(&self.core, id, range)?;
+        *adjusted = Some(range);
+        Some(text)
     }
 
     fn selected_text_range(&mut self, _ignore_disabled_input: bool, _window: &mut Window, _cx: &mut Context<Self>) -> Option<UTF16Selection> {
-        None
+        end_stale_ime(&mut self.core, &mut self.ime);
+        if self.hf_edit.is_some() { return None; }
+        let selection = self.core.sel;
+        if selection.anchor.block != selection.head.block { return None; }
+        let text = self.core.text_of(selection.head.block)?;
+        let (start, end) = if selection.anchor.offset <= selection.head.offset {
+            (selection.anchor.offset, selection.head.offset)
+        } else {
+            (selection.head.offset, selection.anchor.offset)
+        };
+        Some(UTF16Selection {
+            range: crate::editor::view::to16(&text.text, start)..crate::editor::view::to16(&text.text, end),
+            reversed: selection.anchor.offset > selection.head.offset,
+        })
     }
 
     fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
-        None
+        if self.hf_edit.is_some() { return None; }
+        let marked = self.ime.as_ref()?;
+        if !ime_state_current(&self.core, marked) { return None; }
+        marked_range16(&self.core, marked)
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        end_ime(&mut self.core, &mut self.ime);
+    }
 
-    fn replace_text_in_range(&mut self, _range: Option<std::ops::Range<usize>>, text: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        self.insert_text(text, cx);
+    fn replace_text_in_range(&mut self, range: Option<std::ops::Range<usize>>, text: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        end_stale_ime(&mut self.core, &mut self.ime);
+        if self.hf_edit.is_some() {
+            if self.reject_tracked_operation(crate::editor::core::TrackEditError::HeaderFooter, cx) { return; }
+            self.hf_insert(text, cx);
+            return;
+        }
+        let before = self.core.generation;
+        let changed = if self.ime.is_some() {
+            commit_ime(&mut self.core, &mut self.ime, range, text)
+        } else if let Some(range) = range {
+            let block = self.core.sel.head.block;
+            if let Some(source) = self.core.text_of(block) {
+                let bytes = crate::editor::view::from16(&source.text, range.start)..crate::editor::view::from16(&source.text, range.end);
+                self.core.replace_in_block(block, bytes, text);
+                self.core.generation != before
+            } else {
+                self.core.reject_track_edit(crate::editor::core::TrackEditError::Structure);
+                false
+            }
+        } else {
+            self.core.insert_text(text);
+            self.core.generation != before
+        };
+        let error = self.core.take_track_error();
+        if let Some(error) = error { self.core.reject_track_edit(error); }
+        if changed || error.is_some() {
+            self.changed(cx);
+        }
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        _range: Option<std::ops::Range<usize>>,
+        range: Option<std::ops::Range<usize>>,
         new_text: &str,
-        _new_selected_range: Option<std::ops::Range<usize>>,
+        new_selected_range: Option<std::ops::Range<usize>>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.insert_text(new_text, cx);
+        end_stale_ime(&mut self.core, &mut self.ime);
+        if self.hf_edit.is_some() {
+            if self.reject_tracked_operation(crate::editor::core::TrackEditError::HeaderFooter, cx) { return; }
+            self.hf_insert(new_text, cx);
+            return;
+        }
+        if apply_ime_update(&mut self.core, &mut self.ime, range, new_text) {
+            if let Some(marked) = self.ime.as_ref() {
+                select_ime_range(&mut self.core, marked, new_selected_range);
+            }
+            self.changed(cx);
+        } else if let Some(error) = self.core.take_track_error() {
+            self.core.reject_track_edit(error);
+            self.changed(cx);
+        }
     }
 
     fn bounds_for_range(&mut self, _range_utf16: std::ops::Range<usize>, _element_bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
@@ -2377,4 +2769,710 @@ fn open_initial(cx: &mut Context<WriterView>) -> (Document, Option<PathBuf>, Pag
         }
     }
     (Document::default(), None, PageSetup::default())
+}
+
+#[cfg(test)]
+mod ime_tests {
+    use super::{apply_ime_update, cancel_ime, commit_ime, end_ime, input_text_for_range, marked_range16, select_ime_range, WriterView};
+    use crate::editor::core::{Core, Pos, Selection};
+    use crate::model::{Block, BlockId, BlockKind, Document, RichText, TrackKind, TrackSettings};
+    use gpui::{Bounds, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent, TestAppContext, point, px, size};
+
+    fn tracked_core(value: &str) -> (Core, BlockId) {
+        let block = Block::text(value);
+        let id = block.id;
+        let core = Core::new(Document {
+            blocks: vec![block],
+            tracking: TrackSettings { enabled: true, author: "Local Author".into() },
+            ..Default::default()
+        });
+        (core, id)
+    }
+
+    #[::core::prelude::v1::test]
+    fn writer_ime_preedit_commit_cancel_and_utf16_ranges() {
+        let (mut core, id) = tracked_core("A🙂Z");
+        core.sel = Selection { anchor: Pos::new(id, 1), head: Pos::new(id, 5) };
+        let mut marked = None;
+        assert!(apply_ime_update(&mut core, &mut marked, Some(1..3), "临"));
+        assert_eq!(core.text_of(id).unwrap().text, "A🙂临Z");
+        let first = marked.as_ref().unwrap();
+        assert_eq!(marked_range16(&core, first), Some(3..4));
+        assert_eq!(input_text_for_range(&core, id, 1..3), Some(("🙂".into(), 1..3)));
+        assert!(select_ime_range(&mut core, first, Some(0..1)));
+        assert_eq!(core.sel, Selection { anchor: Pos::new(id, first.range.start), head: Pos::new(id, first.range.end) });
+
+        let before_mismatch = core.doc.clone();
+        assert!(!apply_ime_update(&mut core, &mut marked, Some(1..3), "錯"));
+        assert_eq!(core.doc, before_mismatch);
+        assert_eq!(core.take_track_error(), Some(crate::editor::core::TrackEditError::InvalidRange));
+        let first = marked.as_ref().unwrap();
+        let selection_before_invalid = core.sel;
+        assert!(!select_ime_range(&mut core, first, Some(0..2)));
+        assert_eq!(core.sel, selection_before_invalid);
+
+        let (mut edge_core, edge_id) = tracked_core("A");
+        edge_core.sel = Selection::caret(Pos::new(edge_id, 1));
+        let mut edge_marked = None;
+        assert!(apply_ime_update(&mut edge_core, &mut edge_marked, Some(1..1), "x"));
+        let before_mismatch = edge_core.doc.clone();
+        assert!(!apply_ime_update(&mut edge_core, &mut edge_marked, Some(1..99), "y"));
+        assert_eq!(edge_core.doc, before_mismatch);
+        assert_eq!(edge_core.take_track_error(), Some(crate::editor::core::TrackEditError::InvalidRange));
+
+        assert!(apply_ime_update(&mut core, &mut marked, Some(3..4), "語"));
+        assert_eq!(core.text_of(id).unwrap().text, "A🙂語Z");
+        assert!(commit_ime(&mut core, &mut marked, Some(3..4), "國"));
+        assert!(marked.is_none());
+        assert_eq!(core.text_of(id).unwrap().text, "A🙂國Z");
+        let revisions: Vec<_> = core.text_of(id).unwrap().spans().filter_map(|(_, m)| m.tracked.clone()).collect();
+        assert_eq!(revisions.iter().filter(|t| t.kind == TrackKind::Del).count(), 1);
+        assert_eq!(revisions.iter().filter(|t| t.kind == TrackKind::Ins).count(), 1);
+        assert!(core.undo());
+        let text = core.text_of(id).unwrap();
+        assert_eq!(text.text, "A🙂Z");
+        assert!(text.spans().all(|(_, m)| m.tracked.is_none()));
+
+        let (mut core, id) = tracked_core("中文");
+        core.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, "中文".len()) };
+        let mut marked = None;
+        assert!(apply_ime_update(&mut core, &mut marked, Some(0..2), "新"));
+        assert_eq!(core.text_of(id).unwrap().text, "中文新");
+        assert!(cancel_ime(&mut core, &mut marked));
+        assert!(marked.is_none());
+        let text = core.text_of(id).unwrap();
+        assert_eq!(text.text, "中文");
+        assert!(text.spans().all(|(_, m)| m.tracked.is_none()));
+
+        let (mut core, id) = tracked_core("a\u{301}b");
+        core.sel = Selection::caret(Pos::new(id, 1));
+        let before = core.doc.clone();
+        let mut marked = None;
+        assert!(!apply_ime_update(&mut core, &mut marked, Some(1..1), "x"));
+        assert_eq!(core.doc, before);
+        assert!(marked.is_none());
+        assert_eq!(core.take_track_error(), Some(crate::editor::core::TrackEditError::InvalidRange));
+
+        let (mut core, id) = tracked_core("x");
+        core.sel = Selection::caret(Pos::new(id, 1));
+        let mut marked = None;
+        assert!(apply_ime_update(&mut core, &mut marked, Some(1..1), "🙂"));
+        end_ime(&mut core, &mut marked);
+        assert!(marked.is_none());
+        assert_eq!(core.text_of(id).unwrap().text, "x🙂");
+
+        let (mut core, id) = tracked_core("A");
+        core.sel = Selection::caret(Pos::new(id, 1));
+        let mut marked = None;
+        assert!(apply_ime_update(&mut core, &mut marked, Some(1..1), "x"));
+        core.sel = Selection::caret(Pos::new(id, 0));
+        core.insert_text("Z");
+        assert!(!cancel_ime(&mut core, &mut marked));
+        assert_eq!(core.text_of(id).unwrap().text, "ZAx");
+
+        let (mut core, id) = tracked_core("A");
+        core.sel = Selection::caret(Pos::new(id, 1));
+        let mut marked = None;
+        assert!(apply_ime_update(&mut core, &mut marked, Some(1..1), "x"));
+        assert!(core.undo());
+        assert!(apply_ime_update(&mut core, &mut marked, Some(1..1), "y"));
+        assert_eq!(core.text_of(id).unwrap().text, "Ay");
+    }
+
+    #[gpui::test]
+    fn writer_entity_input_handler_preserves_plain_replace_and_ime_semantics(cx: &mut TestAppContext) {
+        let first = Block::text("ab");
+        let second = Block::text("cd");
+        let first_id = first.id;
+        let second_id = second.id;
+        let cross = cx.add_window(|window, cx| {
+            let mut view = WriterView::build(Document { blocks: vec![first, second], ..Default::default() }, None, Default::default(), window, cx);
+            view.core.sel = Selection { anchor: Pos::new(first_id, 1), head: Pos::new(second_id, 1) };
+            view
+        });
+        cross.update(cx, |view, window, cx| {
+            EntityInputHandler::replace_text_in_range(view, None, "X", window, cx);
+            assert_eq!(view.core.doc.blocks.iter().map(|b| b.text.plain_text()).collect::<Vec<_>>().join(""), "aXd");
+        }).unwrap();
+
+        let atomic = Block::new(BlockKind::PageBreak, RichText::default());
+        let atomic_id = atomic.id;
+        let atomic_view = cx.add_window(|window, cx| {
+            let mut view = WriterView::build(Document { blocks: vec![atomic], ..Default::default() }, None, Default::default(), window, cx);
+            view.core.sel = Selection::caret(Pos::new(atomic_id, 0));
+            view
+        });
+        atomic_view.update(cx, |view, window, cx| {
+            EntityInputHandler::replace_text_in_range(view, None, "X", window, cx);
+            assert!(view.core.doc.blocks.iter().any(|b| b.id != atomic_id && b.text.plain_text() == "X"));
+        }).unwrap();
+
+        let empty = Block::text("");
+        let empty_id = empty.id;
+        let typing = cx.add_window(|window, cx| {
+            let mut view = WriterView::build(Document { blocks: vec![empty], ..Default::default() }, None, Default::default(), window, cx);
+            view.core.sel = Selection::caret(Pos::new(empty_id, 0));
+            view
+        });
+        typing.update(cx, |view, window, cx| {
+            EntityInputHandler::replace_text_in_range(view, None, "a", window, cx);
+            EntityInputHandler::replace_text_in_range(view, None, "b", window, cx);
+            assert_eq!(view.core.text_of(empty_id).unwrap().text, "ab");
+            assert!(view.core.undo());
+            assert_eq!(view.core.text_of(empty_id).unwrap().text, "");
+        }).unwrap();
+
+        let block = Block::text("A🙂Z");
+        let id = block.id;
+        let tracked = cx.add_window(|window, cx| {
+            let mut view = WriterView::build(Document {
+                blocks: vec![block],
+                tracking: TrackSettings { enabled: true, author: "Local Author".into() },
+                ..Default::default()
+            }, None, Default::default(), window, cx);
+            view.core.sel = Selection { anchor: Pos::new(id, 1), head: Pos::new(id, 5) };
+            view
+        });
+        tracked.update(cx, |view, window, cx| {
+            EntityInputHandler::replace_and_mark_text_in_range(view, Some(1..3), "拼", None, window, cx);
+            let text = view.core.text_of(id).unwrap().text.clone();
+            assert_eq!(text, "A🙂拼Z");
+            assert_eq!(EntityInputHandler::marked_text_range(view, window, cx), Some(3..4));
+            EntityInputHandler::replace_and_mark_text_in_range(view, Some(1..3), "錯", None, window, cx);
+            assert_eq!(view.core.text_of(id).unwrap().text, text);
+            EntityInputHandler::unmark_text(view, window, cx);
+            assert_eq!(view.core.text_of(id).unwrap().text, text);
+            assert_eq!(EntityInputHandler::marked_text_range(view, window, cx), None);
+
+            EntityInputHandler::replace_and_mark_text_in_range(view, Some(3..4), "X", None, window, cx);
+            view.core.sel = Selection::caret(Pos::new(id, 0));
+            view.core.insert_text("Q");
+            let before_cancel = view.core.text_of(id).unwrap().text.clone();
+            EntityInputHandler::replace_and_mark_text_in_range(view, None, "", None, window, cx);
+            assert_eq!(view.core.text_of(id).unwrap().text, before_cancel);
+            assert_eq!(EntityInputHandler::marked_text_range(view, window, cx), None);
+
+            EntityInputHandler::replace_and_mark_text_in_range(view, Some(1..1), "U", None, window, cx);
+            assert!(EntityInputHandler::marked_text_range(view, window, cx).is_some());
+            view.dirty_flag.set(false);
+            view.core.reject_track_edit(crate::editor::core::TrackEditError::ParagraphBoundary);
+            assert!(view.core.undo());
+            assert_eq!(EntityInputHandler::marked_text_range(view, window, cx), None);
+            view.changed(cx);
+            assert!(view.dirty_flag.get());
+            EntityInputHandler::replace_text_in_range(view, None, "N", window, cx);
+            assert!(view.core.text_of(id).unwrap().text.contains('N'));
+            assert_eq!(EntityInputHandler::marked_text_range(view, window, cx), None);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn writer_entity_input_handler_tracks_text_after_table_click_and_end(cx: &mut TestAppContext) {
+        let cell = Block::text("CELL baseline");
+        let cell_id = cell.id;
+        let body = Block::text("TRACKING BASELINE");
+        let body_id = body.id;
+        let second_cell = Block::text("other");
+        let table = crate::model::Table {
+            col_widths: vec![50., 50.],
+            col_aligns: vec![None, None],
+            header_rows: 0,
+            header_col: false,
+            rows: vec![vec![
+                crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
+                crate::model::TableCell { blocks: vec![second_cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
+            ]],
+        };
+        let table = Block::new(BlockKind::Table(table), RichText::default());
+        let table_id = table.id;
+        let author = "审阅者<&>\"🙂";
+        let mut core = Core::new(Document {
+            blocks: vec![body, table],
+            tracking: TrackSettings { enabled: true, author: author.into() },
+            ..Default::default()
+        });
+        for inserted in ["1", "2", "3", "4", "5"] {
+            core.sel = Selection::caret(Pos::new(body_id, core.len_of(body_id)));
+            core.insert_text(inserted);
+            core.break_coalescing();
+        }
+        assert_eq!(core.text_of(body_id).unwrap().spans().filter(|(_, marks)| marks.tracked.is_some()).count(), 5);
+        let doc = core.doc;
+        let view = cx.add_window(|window, cx| {
+            WriterView::build(doc, None, Default::default(), window, cx)
+        });
+        view.update(cx, |view, window, cx| {
+            view.cell_hits.borrow_mut().push(super::render::CellHit {
+                table: table_id, row: 0, col: 0,
+                bounds: Bounds::new(point(px(10.), px(10.)), size(px(120.), px(30.))), last_col: false,
+            });
+            let click = MouseDownEvent {
+                button: MouseButton::Left,
+                position: point(px(30.), px(20.)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            };
+            view.on_mouse_down(&click, window, cx);
+            assert!(view.focus.is_focused(window));
+            assert_eq!(view.core.sel.head, Pos::new(cell_id, 0));
+            assert!(view.core.cell_sel.is_some_and(|s| s.anchor == (0, 0) && s.head == (0, 0)));
+
+            view.repaginate(window);
+            view.line_edge(true, false, cx);
+            assert_eq!(view.core.sel.head, Pos::new(cell_id, "CELL baseline".len()));
+            assert!(view.core.cell_sel.is_none());
+
+            EntityInputHandler::replace_text_in_range(view, None, "🙂", window, cx);
+            let text = view.core.text_of(cell_id).unwrap();
+            assert_eq!(text.text, "CELL baseline🙂");
+            assert!(text.spans().any(|(_, marks)| marks.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins && t.author == author)));
+
+            view.core.select_cells(super::CellSel { table: table_id, anchor: (0, 0), head: (0, 1), kind: super::CellSelKind::Range });
+            let before = view.core.doc.clone();
+            EntityInputHandler::replace_text_in_range(view, None, "blocked", window, cx);
+            assert_eq!(view.core.doc, before);
+            assert!(view.notice.is_some());
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn writer_platform_input_handler_tracks_cell_text_after_click_and_end(cx: &mut TestAppContext) {
+        let cell = Block::text("CELL baseline");
+        let cell_id = cell.id;
+        let body = Block::text("TRACKING BASELINE");
+        let body_id = body.id;
+        let second_cell = Block::text("other");
+        let table = crate::model::Table {
+            col_widths: vec![50., 50.],
+            col_aligns: vec![None, None],
+            header_rows: 0,
+            header_col: false,
+            rows: vec![vec![
+                crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
+                crate::model::TableCell { blocks: vec![second_cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
+            ]],
+        };
+        let table = Block::new(BlockKind::Table(table), RichText::default());
+        let table_id = table.id;
+        let author = "审阅者<&>\"🙂";
+        let mut core = Core::new(Document {
+            blocks: vec![body, table],
+            tracking: TrackSettings { enabled: true, author: author.into() },
+            ..Default::default()
+        });
+        for inserted in ["1", "2", "3", "4", "5"] {
+            core.sel = Selection::caret(Pos::new(body_id, core.len_of(body_id)));
+            core.insert_text(inserted);
+            core.break_coalescing();
+        }
+        let doc = core.doc;
+        cx.update(super::bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, Default::default(), window, cx));
+        cx.update(|window, app| window.draw(app).clear());
+
+        let cell_bounds = view.update(cx, |view, _| {
+            view.cell_hits.borrow().iter().find(|hit| hit.table == table_id && hit.row == 0 && hit.col == 0).unwrap().bounds
+        });
+        let cell_center = point(cell_bounds.left() + cell_bounds.size.width / 2., cell_bounds.top() + cell_bounds.size.height / 2.);
+        cx.simulate_click(cell_center, Modifiers::default());
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("end");
+        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|window, app| {
+            let view = view.read(app);
+            assert!(view.focus.is_focused(window));
+            assert_eq!(view.core.sel.head, Pos::new(cell_id, "CELL baseline".len()));
+            assert!(view.core.cell_sel.is_none());
+        });
+
+        cx.simulate_input("a");
+        view.update(cx, |view, _| assert_eq!(view.core.text_of(cell_id).unwrap().text, "CELL baselinea"));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_input("🙂");
+        view.update(cx, |view, _| {
+            let text = view.core.text_of(cell_id).unwrap();
+            assert_eq!(text.text, "CELL baselinea🙂");
+            assert_eq!(text.spans().filter(|(_, marks)| marks.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins && t.author == author)).count(), 2);
+        });
+    }
+
+    fn click_ribbon_control(cx: &mut gpui::VisualTestContext, id: &'static str) {
+        let bounds = cx.debug_bounds(id).unwrap_or_else(|| panic!("missing Ribbon control bounds for {id}"));
+        cx.simulate_click(point(bounds.left() + bounds.size.width / 2., bounds.top() + bounds.size.height / 2.), Modifiers::default());
+        cx.update(|window, app| window.draw(app).clear());
+    }
+
+    #[cfg(feature = "devtools")]
+    fn click_find_control(cx: &mut gpui::VisualTestContext, id: &'static str) {
+        let bounds = cx.debug_bounds(id).unwrap_or_else(|| panic!("missing FindBar control bounds for {id}"));
+        cx.simulate_click(point(bounds.left() + bounds.size.width / 2., bounds.top() + bounds.size.height / 2.), Modifiers::default());
+        cx.update(|window, app| window.draw(app).clear());
+    }
+
+    fn assert_review_undo_redo(cx: &mut gpui::VisualTestContext, view: &gpui::Entity<WriterView>, before: &Document, before_text: &str, id: crate::model::BlockId, control: &'static str, selection: bool, dispatch_action: bool) {
+        let start = before_text.rfind(" OK").unwrap();
+        let end = before_text.len();
+        view.update(cx, |view, _| {
+            view.core = Core::new(before.clone());
+            view.core.sel = if selection { Selection { anchor: Pos::new(id, start), head: Pos::new(id, end) } } else { Selection::caret(Pos::new(id, start)) };
+            view.dirty_flag.set(false);
+        });
+        cx.update(|window, app| {
+            view.update(app, |view, _| view.focus.focus(window));
+            window.draw(app).clear();
+        });
+        click_ribbon_control(cx, control);
+        let after = view.update(cx, |view, _| {
+            assert_ne!(view.core.doc, *before);
+            assert!(view.dirty_flag.get());
+            view.core.doc.clone()
+        });
+        cx.update(|window, app| assert!(view.read(app).focus.is_focused(window)));
+
+        if dispatch_action { cx.dispatch_action(crate::editor::keymap::Undo); } else { cx.simulate_keystrokes("cmd-z"); }
+        view.update(cx, |view, _| {
+            assert_eq!(view.core.doc, *before);
+            assert!(view.dirty_flag.get());
+        });
+        if dispatch_action { cx.dispatch_action(crate::editor::keymap::Redo); } else { cx.simulate_keystrokes("cmd-shift-z"); }
+        view.update(cx, |view, _| {
+            assert_eq!(view.core.doc, after);
+            assert!(view.dirty_flag.get());
+        });
+    }
+
+    #[gpui::test]
+    fn writer_review_reject_undo_redo_dispatches_after_navigation(cx: &mut TestAppContext) {
+        let cell = Block::text("中文 baseline");
+        let id = cell.id;
+        let table = crate::model::Table {
+            col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
+            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
+        };
+        let table = Block::new(BlockKind::Table(table), RichText::default());
+        let table_id = table.id;
+        let author = "审阅者<&>\"🙂";
+        let mut seed = Core::new(Document {
+            blocks: vec![table],
+            tracking: TrackSettings { enabled: true, author: author.into() },
+            ..Default::default()
+        });
+        let deletion = seed.text_of(id).unwrap().text.find("baseline").unwrap();
+        seed.sel = Selection { anchor: Pos::new(id, deletion), head: Pos::new(id, deletion + 1) };
+        seed.delete_selection();
+        seed.break_coalescing();
+        for inserted in ["甲", "乙", "丙", "丁", "戊", "己", "庚"] {
+            let end = seed.len_of(id);
+            seed.sel = Selection::caret(Pos::new(id, end));
+            seed.insert_text(inserted);
+            seed.break_coalescing();
+        }
+        let cell_end_before_input = seed.len_of(id);
+        let doc = seed.doc;
+        cx.update(super::bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = WriterView::build(doc, None, Default::default(), window, cx);
+            view.embedded = false;
+            view.ribbon.tab = 4;
+            view
+        });
+        cx.simulate_resize(size(px(2200.), px(1000.)));
+        cx.update(|window, app| window.draw(app).clear());
+        let cell_bounds = view.update(cx, |view, _| view.cell_hits.borrow().iter().find(|hit| hit.table == table_id && hit.row == 0 && hit.col == 0).unwrap().bounds);
+        cx.simulate_click(point(cell_bounds.left() + cell_bounds.size.width / 2., cell_bounds.top() + cell_bounds.size.height / 2.), Modifiers::default());
+        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|window, app| {
+            let view = view.read(app);
+            assert!(view.focus.is_focused(window));
+            assert_eq!(view.core.sel.head, Pos::new(id, 0));
+            assert!(view.core.cell_sel.is_some());
+        });
+        cx.simulate_keystrokes("end");
+        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|_window, app| {
+            let view = view.read(app);
+            assert_eq!(view.core.sel.head, Pos::new(id, cell_end_before_input));
+            assert!(view.core.cell_sel.is_none());
+        });
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                EntityInputHandler::replace_text_in_range(view, None, " OK", window, cx);
+                view.core.break_coalescing();
+                view.core.sel = Selection::caret(Pos::new(id, 0));
+            });
+            window.draw(app).clear();
+        });
+        let before_text = view.update(cx, |view, _| view.core.text_of(id).unwrap().text.clone());
+        let before_review = view.update(cx, |view, _| {
+            assert_eq!(view.core.text_of(id).unwrap().spans().filter(|(_, marks)| marks.tracked.is_some()).count(), 9);
+            view.core.doc.clone()
+        });
+
+        click_ribbon_control(cx, "rb-rv-tnext");
+        assert_eq!(view.update(cx, |view, _| view.core.sel.head), Pos::new(id, before_text.find("baseline").unwrap()));
+        cx.update(|window, app| assert!(view.read(app).focus.is_focused(window)));
+        click_ribbon_control(cx, "rb-rv-tprev");
+        let ok_start = before_text.rfind(" OK").unwrap();
+        assert_eq!(view.update(cx, |view, _| view.core.sel.head), Pos::new(id, ok_start));
+        cx.update(|window, app| assert!(view.read(app).focus.is_focused(window)));
+
+        view.update(cx, |view, _| view.dirty_flag.set(false));
+        click_ribbon_control(cx, "rb-rv-rej");
+        let after_review = view.update(cx, |view, _| view.core.doc.clone());
+        assert!(!view.update(cx, |view, _| view.core.text_of(id).unwrap().text.contains(" OK")));
+        assert!(view.update(cx, |view, _| view.dirty_flag.get()));
+        cx.update(|window, app| assert!(view.read(app).focus.is_focused(window)));
+
+        cx.simulate_keystrokes("cmd-z");
+        view.update(cx, |view, _| {
+            assert_eq!(view.core.doc, before_review);
+            assert!(view.dirty_flag.get());
+        });
+        cx.simulate_keystrokes("cmd-shift-z");
+        view.update(cx, |view, _| {
+            assert_eq!(view.core.doc, after_review);
+            assert!(view.dirty_flag.get());
+        });
+        cx.dispatch_action(crate::editor::keymap::Undo);
+        view.update(cx, |view, _| assert_eq!(view.core.doc, before_review));
+        cx.dispatch_action(crate::editor::keymap::Redo);
+        view.update(cx, |view, _| assert_eq!(view.core.doc, after_review));
+
+        for (ix, (control, selection)) in [
+            ("rb-rv-acc", false), ("rb-rv-rej", false),
+            ("rb-rv-accall", false), ("rb-rv-rejall", false),
+            ("rb-rv-accsel", true), ("rb-rv-rejsel", true),
+        ].into_iter().enumerate() {
+            assert_review_undo_redo(cx, &view, &before_review, &before_text, id, control, selection, ix % 2 == 0);
+        }
+    }
+
+    #[cfg(feature = "devtools")]
+    #[gpui::test]
+    fn writer_review_undo_redo_dispatches_through_office_window(cx: &mut TestAppContext) {
+        let cell = Block::text("中文 baseline");
+        let id = cell.id;
+        let table = crate::model::Table {
+            col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
+            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
+        };
+        let table = Block::new(BlockKind::Table(table), RichText::default());
+        let table_id = table.id;
+        let author = "审阅者<&>\"🙂";
+        let mut seed = Core::new(Document {
+            blocks: vec![table],
+            tracking: TrackSettings { enabled: true, author: author.into() },
+            ..Default::default()
+        });
+        let deletion = seed.text_of(id).unwrap().text.find("baseline").unwrap();
+        seed.sel = Selection { anchor: Pos::new(id, deletion), head: Pos::new(id, deletion + 1) };
+        seed.delete_selection();
+        seed.break_coalescing();
+        for inserted in ["甲", "乙", "丙", "丁", "戊", "己", "庚"] {
+            let end = seed.len_of(id);
+            seed.sel = Selection::caret(Pos::new(id, end));
+            seed.insert_text(inserted);
+            seed.break_coalescing();
+        }
+        let doc = seed.doc;
+
+        cx.update(super::bind_keys);
+        let (office, cx) = cx.add_window_view(crate::office::OfficeWindow::new);
+        cx.update(|window, app| {
+            office.update(app, |office, cx| office.new_doc(window, cx));
+            window.draw(app).clear();
+        });
+        let view = cx.update(|_, app| office.read(app).writer_view().unwrap());
+        cx.simulate_resize(size(px(2200.), px(1000.)));
+        cx.update(|window, app| {
+            view.update(app, |view, _| {
+                view.core = Core::new(doc);
+                view.pages_stale = true;
+                view.ribbon.tab = 4;
+            });
+            window.draw(app).clear();
+        });
+        let cell_bounds = view.update(cx, |view, _| view.cell_hits.borrow().iter().find(|hit| hit.table == table_id && hit.row == 0 && hit.col == 0).unwrap().bounds);
+        cx.simulate_click(point(cell_bounds.left() + cell_bounds.size.width / 2., cell_bounds.top() + cell_bounds.size.height / 2.), Modifiers::default());
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("end");
+        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|window, app| {
+            let view = view.read(app);
+            assert!(view.focus.is_focused(window));
+            assert_eq!(view.core.sel.head, Pos::new(id, view.core.text_of(id).unwrap().text.len()));
+            assert!(view.core.cell_sel.is_none());
+        });
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                EntityInputHandler::replace_text_in_range(view, None, " OK", window, cx);
+                view.core.break_coalescing();
+                view.core.sel = Selection::caret(Pos::new(id, 0));
+            });
+            window.draw(app).clear();
+        });
+        let before_text = view.update(cx, |view, _| view.core.text_of(id).unwrap().text.clone());
+        let before = view.update(cx, |view, _| {
+            assert_eq!(view.core.text_of(id).unwrap().spans().filter(|(_, marks)| marks.tracked.is_some()).count(), 9);
+            view.dirty_flag.set(false);
+            view.core.doc.clone()
+        });
+
+        click_ribbon_control(cx, "rb-rv-tnext");
+        assert_eq!(view.update(cx, |view, _| view.core.sel.head), Pos::new(id, before_text.find("baseline").unwrap()));
+        let focus_after_next = cx.update(|window, app| view.read(app).focus.is_focused(window));
+        click_ribbon_control(cx, "rb-rv-tprev");
+        assert_eq!(view.update(cx, |view, _| view.core.sel.head), Pos::new(id, before_text.rfind(" OK").unwrap()));
+        let focus_after_prev = cx.update(|window, app| view.read(app).focus.is_focused(window));
+
+        click_ribbon_control(cx, "rb-rv-rej");
+        let focus_after_review = cx.update(|window, app| view.read(app).focus.is_focused(window));
+        let after = view.update(cx, |view, _| {
+            assert!(view.dirty_flag.get());
+            view.core.doc.clone()
+        });
+        cx.simulate_keystrokes("cmd-z");
+        view.update(cx, |view, _| {
+            assert_eq!(view.core.doc, before);
+            assert!(view.dirty_flag.get());
+        });
+        assert!(focus_after_next && focus_after_prev && focus_after_review);
+        cx.simulate_keystrokes("cmd-shift-z");
+        view.update(cx, |view, _| assert_eq!(view.core.doc, after));
+        cx.dispatch_action(crate::editor::keymap::Undo);
+        view.update(cx, |view, _| assert_eq!(view.core.doc, before));
+        cx.dispatch_action(crate::editor::keymap::Redo);
+        view.update(cx, |view, _| assert_eq!(view.core.doc, after));
+    }
+
+    #[cfg(feature = "devtools")]
+    #[gpui::test]
+    fn writer_find_replace_field_click_routes_unicode_to_field_without_document_edit(cx: &mut TestAppContext) {
+        let body = Block::text("FindToken and FindToken");
+        let id = body.id;
+        let mut seed = Core::new(Document {
+            blocks: vec![body],
+            tracking: TrackSettings { enabled: true, author: "审阅者<&>\"🙂".into() },
+            ..Default::default()
+        });
+        let deleted = seed.text_of(id).unwrap().text.find("and").unwrap();
+        seed.sel = Selection { anchor: Pos::new(id, deleted), head: Pos::new(id, deleted + 1) };
+        seed.delete_selection();
+        seed.break_coalescing();
+        for inserted in ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛"] {
+            let end = seed.len_of(id);
+            seed.sel = Selection::caret(Pos::new(id, end));
+            seed.insert_text(inserted);
+            seed.break_coalescing();
+        }
+        let tracked = seed.text_of(id).unwrap().spans().filter(|(_, marks)| marks.tracked.is_some()).count();
+        assert_eq!(tracked, 9);
+        seed.dirty = false;
+        let before = seed.doc.clone();
+        let generation = seed.generation;
+        let history_reference = seed.clone();
+
+        cx.update(crate::office::bind_keys);
+        cx.update(super::bind_keys);
+        let (office, cx) = cx.add_window_view(crate::office::OfficeWindow::new);
+        cx.update(|window, app| {
+            office.update(app, |office, cx| office.new_doc(window, cx));
+            window.draw(app).clear();
+        });
+        let view = cx.update(|_, app| office.read(app).writer_view().unwrap());
+        cx.simulate_resize(size(px(2200.), px(1000.)));
+        cx.update(|window, app| {
+            view.update(app, |view, _| {
+                view.core = seed;
+                view.dirty_flag.set(false);
+                view.pages_stale = true;
+            });
+            window.draw(app).clear();
+        });
+
+        cx.simulate_keystrokes("cmd-f");
+        cx.update(|window, app| window.draw(app).clear());
+        let bar = cx.update(|_, app| view.read(app).find.clone().unwrap());
+        cx.simulate_input("FindToken");
+        cx.update(|window, app| window.draw(app).clear());
+        let (query, matches) = cx.update(|_, app| {
+            let bar = bar.read(app);
+            (bar.find.read(app).text.clone(), bar.matches)
+        });
+        assert_eq!(query, "FindToken");
+        assert_eq!(matches, Some((1, 2)));
+
+        click_find_control(cx, "find-toggle");
+        assert!(cx.update(|_, app| bar.read(app).replace_open));
+        click_find_control(cx, "find-replace-field");
+        cx.simulate_input("替换🙂");
+        cx.update(|window, app| window.draw(app).clear());
+
+        let (query, replacement, document, core_dirty, generation_after, dirty_flag) = cx.update(|_, app| {
+            let (query, replacement) = {
+                let bar = bar.read(app);
+                (bar.find.read(app).text.clone(), bar.replace.read(app).text.clone())
+            };
+            view.update(app, |view, _| (
+                query,
+                replacement,
+                view.core.doc.clone(),
+                view.core.dirty,
+                view.core.generation,
+                view.dirty_flag.get(),
+            ))
+        });
+        assert_eq!(document, before);
+        assert_eq!(query, "FindToken");
+        assert_eq!(replacement, "替换🙂");
+        assert!(!core_dirty);
+        assert_eq!(generation_after, generation);
+        assert!(!dirty_flag);
+
+        let mut expected_history = history_reference;
+        let mut actual_history = view.update(cx, |view, _| view.core.clone());
+        let mut expected_undos = Vec::new();
+        let mut actual_undos = Vec::new();
+        while expected_history.undo() { expected_undos.push(expected_history.doc.clone()); }
+        while actual_history.undo() { actual_undos.push(actual_history.doc.clone()); }
+        assert!(!expected_undos.is_empty());
+        assert_eq!(actual_undos, expected_undos);
+
+        let selection_before_replace = view.update(cx, |view, _| view.core.sel);
+        click_find_control(cx, "find-replace-all");
+        let (after_replace, selection_after_replace, revision_count) = view.update(cx, |view, _| (
+            view.core.doc.clone(),
+            view.core.sel,
+            view.core.doc.blocks[0].text.spans().filter(|(_, marks)| marks.tracked.is_some()).count(),
+        ));
+        let matches_after_replace = cx.update(|_, app| bar.read(app).matches);
+        assert_ne!(after_replace, before);
+        assert_eq!(matches_after_replace, Some((0, 0)));
+        assert_eq!(revision_count, 13);
+
+        cx.simulate_keystrokes("cmd-z");
+        let (after_undo, selection_after_undo) = view.update(cx, |view, _| (view.core.doc.clone(), view.core.sel));
+        let matches_after_undo = cx.update(|_, app| bar.read(app).matches);
+        assert_eq!(after_undo, before);
+        assert_eq!(selection_after_undo, selection_before_replace);
+        assert_eq!(matches_after_undo, Some((1, 2)));
+        assert_eq!(cx.update(|_, app| bar.read(app).find.read(app).text.clone()), "FindToken");
+
+        cx.simulate_keystrokes("cmd-shift-z");
+        let (after_redo, selection_after_redo) = view.update(cx, |view, _| (view.core.doc.clone(), view.core.sel));
+        let matches_after_redo = cx.update(|_, app| bar.read(app).matches);
+        assert_eq!(after_redo, after_replace);
+        assert_eq!(selection_after_redo, selection_after_replace);
+        assert_eq!(matches_after_redo, Some((0, 0)));
+        assert_eq!(cx.update(|_, app| bar.read(app).find.read(app).text.clone()), "FindToken");
+
+        view.update(cx, |view, cx| view.review_all(true, cx));
+        assert_eq!(cx.update(|_, app| bar.read(app).matches), Some((0, 0)));
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(view.update(cx, |view, _| view.core.doc.clone()), after_redo);
+        assert_eq!(cx.update(|_, app| bar.read(app).matches), Some((0, 0)));
+        view.update(cx, |view, cx| view.review_all(false, cx));
+        assert_eq!(cx.update(|_, app| bar.read(app).matches), Some((1, 2)));
+    }
 }

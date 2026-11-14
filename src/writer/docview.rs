@@ -52,24 +52,42 @@ impl WriterView {
                 // into a live TOC block (see docs/m2a.md).
                 (doc, None, template_meta(id).page_setup)
             }
-            DocOpen::File(p) => {
-                let (doc, setup, keep) = open_path(p);
-                // 兼容模式: formats saved as .docx open unbound (保存 asks for a name).
-                if !keep {
-                    let mut v = Self::build(doc, None, setup, window, cx);
-                    v.origin = Some(p.clone());
-                    return v;
+            DocOpen::File(_) | DocOpen::DecryptedFile { .. } => {
+                let (p,opened) = match crate::office::read_docopen_file(open) {
+                    Ok(pair) => pair,
+                    Err(e) => { let mut v=Self::build(Document::default(),None,PageSetup::default(),window,cx); v.toast(&e.to_string()); return v; }
+                };
+                match open_path(&p,&opened) {
+                    Ok((doc,setup,keep,source))=>{
+                        let mut v=Self::build(doc,keep.then(||p.clone()),setup,window,cx); v.source_package=source;
+                        v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
+                        if !keep { v.origin=Some(p.clone()); v.dirty_flag.set(true); }
+                        if opened.protected_origin.is_some() { v.toast(crate::crypt::opened_note()); }
+                        else if v.macro_document() { v.toast(crate::settings::tr("宏已保留，但不会运行；保存使用 .docm", "VBA is preserved, never executed; save as .docm")); }
+                        else if !keep { v.toast(crate::settings::tr("已打开副本；保存不会覆盖源模板或兼容格式", "Opened a copy; saving will not overwrite the source template or compatibility file")); }
+                        return v;
+                    }
+                    Err(e)=>{
+                        let mut v=Self::build(Document::default(),None,PageSetup::default(),window,cx); v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone()); v.toast(&e); return v;
+                    }
                 }
-                (doc, Some(p.clone()), setup)
             }
             DocOpen::Backup(meta, bytes) => {
+                if meta.kind=="writer-recovery" {
+                    return match pureoffice_core::recovery::read_writer(bytes) {
+                        Ok(saved)=>{ let mut v=Self::build(saved.doc,None,saved.page,window,cx); v.source_package=saved.source; v.dirty_flag.set(true); v }
+                        Err(e)=>{ let mut v=Self::build(Document::default(),None,PageSetup::default(),window,cx); v.toast(&e.to_string()); v }
+                    };
+                }
                 let doc = std::str::from_utf8(bytes).ok().and_then(|s| crate::docxml::parse(s).ok()).unwrap_or_default();
                 (doc, meta.path.clone(), PageSetup::default())
             }
             // 打印预览 opens a PdfView, never a WriterView.
             DocOpen::Preview { .. } => (Document::default(), None, PageSetup::default()),
         };
-        Self::build(doc, path, setup, window, cx)
+        let view = Self::build(doc, path, setup, window, cx);
+        if matches!(open, DocOpen::Backup(..)) { view.dirty_flag.set(true); }
+        view
     }
 
     /// Shared constructor: document + binding + page setup.
@@ -80,6 +98,7 @@ impl WriterView {
         // M2-comment: docs that already carry 批注 open with the rail on.
         let comments_visible = !doc.comments.is_empty();
         let mut view = WriterView {
+            protection: crate::crypt::ProtectionState::default(),
             core: Core::new(doc),
             setup,
             pages: layout::Pages::default(),
@@ -89,6 +108,8 @@ impl WriterView {
             zoom: 0.,
             path,
             origin: None,
+            source_package: None,
+            notice: None,
             zoom_used: Cell::new(1.),
             line_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
             cell_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
@@ -117,13 +138,16 @@ impl WriterView {
             find_sub: None,
             find_matches: vec![],
             find_ix: 0,
+            ime: None,
             goal_x: None,
             autoscroll_pending: false,
             dialogs,
             dirty_flag: Cell::new(false),
+            save_pending: false,
             custom_paper_mm: None,
             dialog_sub: None,
             comments_visible,
+            review_visible: false,
             eq_edit_pos: None,
             note_edit_pos: None,
             sect_edit: None,
@@ -154,9 +178,8 @@ impl WriterView {
 
     // ------------------------------------------------------------- dialogs
 
-    pub(crate) fn toast(&mut self, _message: &'static str) {
-        // The shell owns the toast strip; M2 routes these through
-        // `office::show_toast` once the view can reach it.
+    pub(crate) fn toast(&mut self, message: &str) {
+        self.notice=Some(message.to_string().into());
     }
 
     pub fn open_page_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -233,6 +256,7 @@ impl WriterView {
     /// first), then `insert_image_path` copies the file into the library's
     /// `assets/` and inserts the block.
     pub fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         if let Some(p) = crate::devtools::take_pick().and_then(|paths| paths.into_iter().next()) {
             self.insert_image_path(&p, cx);
             return;
@@ -267,6 +291,7 @@ impl WriterView {
     /// An image block goes after the caret (or over an empty paragraph);
     /// typing continues on a fresh paragraph under it.
     fn insert_image_block(&mut self, b: Block, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         self.core.checkpoint(EditKind::Other);
         let nid = self.core.insert_block(b);
         let p = self.core.ensure_paragraph_after(nid);
@@ -278,6 +303,7 @@ impl WriterView {
     /// 图片 menu/bar op (task-23, 7.12) on the block-selected image; the
     /// non-window variant used by the context menu.
     pub fn image_op(&mut self, op: ImageOp, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         self.img_menu = None;
         let Some(id) = self.selected_image() else { return };
         self.core.checkpoint(EditKind::Other);
@@ -323,6 +349,7 @@ impl WriterView {
 
     /// Menu/bar op variant that needs the window (描述 → 题注对话框, 对齐).
     pub fn image_op_win(&mut self, op: ImageOp, window: &mut Window, cx: &mut Context<Self>) {
+        if op != ImageOp::Caption && self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
         match op {
             ImageOp::Caption => self.dialogs.update(cx, |d, cx| d.open_caption_dialog(window, cx)),
             ImageOp::Center | ImageOp::Right | ImageOp::Left => {
@@ -342,6 +369,15 @@ impl WriterView {
     }
 
     pub fn apply_dialog_result(&mut self, result: &DialogResult, window: &mut Window, cx: &mut Context<Self>) {
+        let boundary = match result {
+            DialogResult::TrackingAuthor(_) | DialogResult::FromTemplate { .. } => None,
+            DialogResult::PageSetup { .. } | DialogResult::HeaderFooter(_) | DialogResult::InsertTable { .. } | DialogResult::InsertToc { .. } => Some(crate::editor::core::TrackEditError::Structure),
+            DialogResult::FontStyle(_) | DialogResult::Paragraph(_) | DialogResult::InsertLink { .. } => Some(crate::editor::core::TrackEditError::Formatting),
+            _ => Some(crate::editor::core::TrackEditError::Object),
+        };
+        if let Some(error) = boundary && self.reject_tracked_operation(error, cx) {
+            return;
+        }
         match result {
             DialogResult::PageSetup { setup, custom_paper_mm } => {
                 if let Some(id) = self.sect_edit.take() {
@@ -396,7 +432,7 @@ impl WriterView {
                 self.changed(cx);
             }
             DialogResult::Paragraph(para) => {
-                self.apply_paragraph(para);
+                self.apply_paragraph(para, cx);
                 self.changed(cx);
             }
             // task-12 (writer-dialogs): 批注 note → 批注 list + anchor mark +
@@ -417,6 +453,13 @@ impl WriterView {
                 }
             }
             DialogResult::InsertCaption { text } => self.insert_caption(text, cx),
+            DialogResult::TrackingAuthor(author) => {
+                let enabled = self.core.doc.tracking.enabled;
+                if self.core.set_tracking(enabled, author) {
+                    self.core.dirty = false;
+                    self.changed(cx);
+                }
+            }
             DialogResult::FromTemplate { .. } => {
                 self.toast("从模板新建由首页处理");
             }
@@ -427,42 +470,58 @@ impl WriterView {
 
     // --------------------------------------------------------------- saving
 
-    pub(crate) fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn macro_document(&self) -> bool {
+        self.source_package.as_ref().is_some_and(|p|crate::docx::has_macros(p) || p.main_part().and_then(|m|p.content_types.of(&m)).is_some_and(|ct|ct.contains("macroEnabled")))
+    }
+
+    pub(crate) fn save_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        crate::compatibility::request(self,path,window,cx);
+    }
+
+    fn save_approved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("docx").to_ascii_lowercase();
         let root = media_root();
-        let written = match ext.as_str() {
-            "rtf" => std::fs::write(&path, pureoffice_core::rtf::export(&self.core.doc)),
-            "doc" => std::fs::write(&path, pureoffice_core::doc_write::export_with(&self.core.doc, Some(&root))),
-            "xml" | "docxxml" => std::fs::write(&path, crate::docxml::serialize(&self.core.doc)),
+        if self.macro_document() && !matches!(ext.as_str(),"docm"|"dotm") {
+            self.toast(crate::settings::tr("此文档含宏，请另存为 .docm；原文件和修改均保留", "This document contains VBA; save as .docm. Original and edits retained")); cx.notify(); return;
+        }
+        let mut warnings=vec![];
+        let bytes:Result<Vec<u8>,String> = match ext.as_str() {
+            "rtf" => Ok(pureoffice_core::rtf::export(&self.core.doc).into_bytes()),
+            "doc" => Ok(pureoffice_core::doc_write::export_with(&self.core.doc, Some(&root))),
+            "xml" | "docxxml" => Ok(crate::docxml::serialize(&self.core.doc).into_bytes()),
             "md" | "markdown" => {
                 let out = crate::markdown::export(&self.core.doc, &crate::markdown::Options::default());
-                std::fs::write(&path, out.text)
+                Ok(out.text.into_bytes())
             }
             "txt" => {
                 let text: Vec<String> = self.core.doc.blocks.iter().map(|b| b.text.plain_text()).collect();
-                std::fs::write(&path, text.join("\n"))
+                Ok(text.join("\n").into_bytes())
             }
             _ => {
-                let out = crate::docx::export(
+                crate::docx::export_preserving(
                     &self.core.doc,
                     &crate::docx::Options { library_root: Some(&root), sub_pages: &[], page: Some(&self.setup), toc: true },
-                );
-                std::fs::write(&path, out.bytes)
+                    self.source_package.as_ref(),pureoffice_opc::FileKind::from_ext(&ext),
+                ).and_then(|out| {
+                    if out.missing>0 { return Err(format!("{} media items could not be embedded; original retained",out.missing)); }
+                    warnings=out.warnings; Ok(out.bytes)
+                })
             }
         };
-        if written.is_ok() {
-            if self.core.doc.title.text.trim().is_empty()
-                && let Some(first) = self.core.doc.blocks.first()
-                && !first.text.text.trim().is_empty()
-            {
-                let line = first.text.text.lines().next().unwrap_or_default().trim().to_string();
-                self.core.checkpoint(crate::editor::core::EditKind::Other);
-                self.core.doc.title = RichText::plain(line);
-                self.core.dirty = false;
-            }
+        // An open password applies to the docx family only.
+        let kind=pureoffice_opc::FileKind::from_ext(&ext);
+        let password=self.protection.output_password(kind);
+        let written=bytes.map(|b|crate::crypt::seal(b,password)).and_then(|bytes| {
+            self.protection.authorize_save(&path,kind)?;
+            pureoffice_core::store::write_atomic(&path,&bytes).map_err(|e|e.to_string())
+        });
+        if let Err(e)=written { self.toast(&e); }
+        else {
+            if let Err(e)=self.protection.saved(&path,kind) { self.toast(&e); cx.notify(); return; }
             self.path = Some(path);
             self.origin = None;
             self.dirty_flag.set(false);
+            if !warnings.is_empty() { self.toast(&warnings.join("; ")); }
             cx.emit(DocViewEvent::Saved);
         }
         cx.notify();
@@ -470,10 +529,20 @@ impl WriterView {
 
     /// 字体与字形效果 → marks (M3: every field lands now).
     fn apply_font_style(&mut self, fs: &crate::writer::dialogs::FontStyleResult) {
-        self.core.checkpoint(EditKind::Typing);
+        apply_font_style_to_core(&mut self.core,fs);
+    }
+
+}
+
+pub(super) fn apply_font_style_to_core(core:&mut Core,fs:&crate::writer::dialogs::FontStyleResult) {
+        if core.doc.tracking.enabled {
+            core.reject_track_edit(crate::editor::core::TrackEditError::Formatting);
+            return;
+        }
+        core.checkpoint(EditKind::Typing);
         for (on, set) in [(fs.bold, 0usize), (fs.italic, 1), (fs.underline, 2), (fs.strike, 3)] {
             if let Some(on) = on {
-                self.core.apply_marks(move |m| match set {
+                core.apply_marks(move |m| match set {
                     0 => m.bold = on,
                     1 => m.italic = on,
                     2 => m.underline = on,
@@ -483,26 +552,28 @@ impl WriterView {
         }
         if let Some(size) = fs.size_pt {
             let size = size.clamp(1., 400.);
-            self.core.apply_marks(move |m| m.size = Some(size));
+            core.apply_marks(move |m| m.size = Some(size));
         }
         if let Some(name) = &fs.font {
-            let name: &'static str = Box::leak(name.clone().into_boxed_str());
-            self.core.apply_marks(move |m| m.font = Some(name.to_string()));
+            core.apply_marks(move |m| m.font = Some(name.to_string()));
         }
         if let Some(hex) = fs.color.as_ref().and_then(|c| crate::docxml::parse_hex_public(c)) {
-            self.core.apply_marks(move |m| m.color_hex = Some(hex));
+            core.apply_marks(move |m| m.color_hex = Some(hex));
         }
         match (fs.superscript, fs.subscript) {
-            (Some(true), _) => self.core.apply_marks(|m| m.vert = Some(crate::model::Vert::Superscript)),
-            (_, Some(true)) => self.core.apply_marks(|m| m.vert = Some(crate::model::Vert::Subscript)),
-            (Some(false), Some(false)) => self.core.apply_marks(|m| m.vert = None),
+            (Some(true), _) => core.apply_marks(|m| m.vert = Some(crate::model::Vert::Superscript)),
+            (_, Some(true)) => core.apply_marks(|m| m.vert = Some(crate::model::Vert::Subscript)),
+            (Some(false), Some(false)) => core.apply_marks(|m| m.vert = None),
             _ => {}
         }
-        self.core.dirty = false;
-    }
+        core.dirty = false;
+}
+
+impl WriterView {
 
     /// 段落 → alignment + 段落属性 (M3).
-    fn apply_paragraph(&mut self, para: &crate::writer::dialogs::ParaResult) {
+    fn apply_paragraph(&mut self, para: &crate::writer::dialogs::ParaResult, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         if self.core.sel.is_collapsed() {
             return;
         }
@@ -566,31 +637,33 @@ pub(crate) fn media_root() -> PathBuf {
 /// through the OOXML reader, .doc/.wps, .rtf and .odt through their readers,
 /// DocxXML/Markdown/HTML/text as themselves. The flag is false for formats
 /// saved as .docx instead of themselves (Word 97, WPS, ODT, templates,
-/// macro documents).
-fn open_path(path: &std::path::Path) -> (Document, PageSetup, bool) {
+/// macro templates).
+/// (document, page setup, saves as itself, source package, was decrypted).
+type OpenedWriter=(Document,PageSetup,bool,Option<pureoffice_opc::Package>);
+fn open_path(path: &std::path::Path, opened: &crate::crypt::OpenedBytes) -> Result<OpenedWriter,String> {
     use pureoffice_opc::FileKind as K;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let bytes = std::fs::read(path).unwrap_or_default();
-    let kind = pureoffice_opc::sniff(&bytes, &ext);
-    let text = || String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string();
+    let bytes=opened.bytes.as_slice();
+    let kind = opened.kind.unwrap_or_else(|| pureoffice_opc::sniff(bytes, &ext));
+    let text = || String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_string();
     let doc = |d: Document| (d, PageSetup::default());
+    let mut source=None;
     let (r, keep) = match kind {
         K::Docx | K::Docm | K::Dotx | K::Dotm => {
             let root = media_root();
-            let r = match crate::docx::import(&bytes, &crate::docx::ImportOptions { library_root: Some(&root) }) {
-                Ok(imported) => (imported.doc, imported.page),
-                Err(_) => doc(Document::default()),
-            };
-            (r, kind == K::Docx)
+            let library_root=opened.protected_origin.is_none().then_some(root.as_path());
+            let imported=crate::docx::import(bytes,&crate::docx::ImportOptions { library_root }).map_err(|e|e.to_string())?;
+            source=Some(pureoffice_opc::Package::read(bytes).map_err(|e|e.to_string())?);
+            ((imported.doc,imported.page),matches!(kind,K::Docx|K::Docm))
         }
         K::Doc | K::Wps => {
             let root = media_root();
-            (doc(pureoffice_core::doc::import_opts(&bytes, &pureoffice_core::doc::ImportOptions { library_root: Some(&root) }).unwrap_or_default()), kind == K::Doc)
+            (doc(pureoffice_core::doc::import_opts(bytes, &pureoffice_core::doc::ImportOptions { library_root: Some(&root) }).map_err(|_| "Cannot parse legacy Word file; source retained")?), kind == K::Doc)
         }
-        K::Rtf => (doc(pureoffice_core::rtf::import(&bytes)), true),
-        K::Odt => (doc(pureoffice_core::odt::import(&bytes).unwrap_or_default()), false),
+        K::Rtf => (doc(pureoffice_core::rtf::import(bytes)), true),
+        K::Odt => (doc(pureoffice_core::odt::import(bytes).ok_or("Cannot parse ODT; source retained")?), false),
         K::Html => (doc(Document { blocks: crate::paste::html_to_blocks(&text()), ..Default::default() }), false),
-        K::Markdown => (doc(Document { blocks: crate::paste::markdown_to_blocks(&text(), crate::paste::Off { file: true, ..Default::default() }), ..Default::default() }), true),
+        K::Markdown => (doc(Document { blocks: crate::markdown::from_markdown(&text()), ..Default::default() }), true),
         K::Txt if ext == "txt" || ext.is_empty() => {
             let t = text();
             let mut blocks: Vec<Block> = t.lines().filter(|l| !l.trim().is_empty()).map(Block::text).collect();
@@ -599,9 +672,26 @@ fn open_path(path: &std::path::Path) -> (Document, PageSetup, bool) {
             }
             (doc(Document { blocks, ..Default::default() }), true)
         }
-        _ => (doc(crate::docxml::parse(&text()).unwrap_or_default()), true),
+        K::EncryptedOoxml=>return Err(crate::settings::tr("此文件已加密，需要密码解密后打开；未修改源文件", "This file is encrypted and must be decrypted with its password before opening; source untouched").into()),
+        _ if matches!(ext.as_str(),"xml"|"docxxml") => (doc(crate::docxml::parse(&text()).map_err(|e|e.to_string())?), true),
+        _=>return Err(crate::settings::tr("不支持此文件格式；未修改源文件", "Unsupported file format; source untouched").into()),
     };
-    (r.0, r.1, keep)
+    Ok((r.0,r.1,keep,source))
+}
+
+impl crate::compatibility::CompatibleSave for WriterView {
+    fn save_report(&self, path: &std::path::Path) -> pureoffice_opc::compatibility::Report {
+        let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let mut report=pureoffice_core::compatibility::report(&self.core.doc,pureoffice_opc::FileKind::from_ext(&ext));
+        if self.macro_document()&&!matches!(ext.as_str(),"docm"|"dotm") {
+            report.add("writer.macros","含宏文档必须保存为 .docm 或 .dotm；不允许去掉宏","Macro-enabled documents must be saved as .docm or .dotm; removing macros is blocked",true);
+        }
+        report
+    }
+
+    fn save_pending(&self) -> bool {self.save_pending}
+    fn set_save_pending(&mut self,pending:bool) {self.save_pending=pending;}
+    fn write_approved(&mut self,path:PathBuf,cx:&mut Context<Self>) {self.save_approved(path,cx);}
 }
 
 impl Focusable for WriterView {
@@ -614,6 +704,21 @@ impl EventEmitter<DocViewEvent> for WriterView {}
 
 impl DocView for WriterView {
     const FAMILY: pureoffice_opc::Family = pureoffice_opc::Family::Writer;
+    fn modal_open(&self, cx: &App) -> bool { self.save_pending||self.dialogs.read(cx).active.is_some() }
+    fn can_encrypt(&self, _cx: &App) -> bool {
+        // New documents save as .docx; files keep their own extension.
+        self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "docx" | "docm" | "dotx" | "dotm"))
+    }
+    fn encrypted(&self, _cx: &App) -> bool { self.protection.encrypted() }
+    fn recovery_sensitive(&self, _cx: &App) -> bool { self.protection.sensitive() }
+    fn set_password(&mut self, password: Option<String>, cx: &mut Context<Self>) {
+        if self.protection.password() != password.as_deref() {
+            self.protection.set_password(password);
+            self.dirty_flag.set(true);
+            cx.emit(DocViewEvent::Changed);
+            cx.notify();
+        }
+    }
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::from_open(open, window, cx)
     }
@@ -631,27 +736,34 @@ impl DocView for WriterView {
     }
 
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !as_copy && let Some(path) = self.path.clone() {
-            return self.save_to(path, cx);
+        if self.save_pending {return;}
+        let protected_target=self.path.as_ref().is_some_and(|p|self.protection.is_protected_path(p)&&self.protection.output_password(pureoffice_opc::FileKind::from_ext(p.extension().and_then(|e|e.to_str()).unwrap_or(""))).is_none());
+        if !as_copy && !protected_target && let Some(path) = self.path.clone() {
+            return self.save_to(path, window, cx);
         }
-        let name = format!("{}.docx", self.document_title().replace(['/', ':', '\\'], "_"));
+        let ext=if self.macro_document() { "docm" } else { "docx" };
+        let name = format!("{}.{ext}", self.document_title().replace(['/', ':', '\\'], "_"));
         // `transfer::save_path` is the app's single save channel: devtools `pick`
         // answers it first, the system panel otherwise.
         let rx = crate::transfer::save_path(&name, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let Some(path) = rx.await else { return };
-            this.update(cx, |view, cx| view.save_to(path, cx)).ok();
+            let path = rx.await;
+            this.update_in(cx, |view, window, cx| {
+                if let Some(path)=path {view.save_to(path, window, cx);}
+                crate::office::restore_editor_focus(window,cx.entity_id(),cx);
+            }).ok();
         })
         .detach();
     }
 
     fn command(&mut self, command: DocCommand, _window: &mut Window, cx: &mut Context<Self>) {
         match command {
-            DocCommand::ZoomIn => self.set_zoom(self.zoom_used() + 0.1, cx),
-            DocCommand::ZoomOut => self.set_zoom((self.zoom_used() - 0.1).max(0.25), cx),
+            DocCommand::ZoomIn => self.step_zoom(0.1, cx),
+            DocCommand::ZoomOut => self.step_zoom(-0.1, cx),
             DocCommand::ZoomReset => self.set_zoom(1.0, cx),
             DocCommand::ZoomPageWidth => self.set_zoom(0., cx),
             DocCommand::InsertPageBreak => {
+                if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
                 self.core.checkpoint(EditKind::Other);
                 self.core.insert_blocks(vec![Block::new(BlockKind::PageBreak, RichText::default())]);
                 self.core.dirty = false;
@@ -661,12 +773,13 @@ impl DocView for WriterView {
             // The remaining commands open from the Ribbon (M2).
             DocCommand::ExportPdf => super::pdf::export_pdf(self, _window, cx),
             DocCommand::Print => super::pdf::print_doc(self, _window, cx),
-            DocCommand::DocInfo | DocCommand::ClearFormat | DocCommand::InsertComment | DocCommand::ToggleNav => {}
+            DocCommand::Undo | DocCommand::Redo | DocCommand::DocInfo | DocCommand::ClearFormat | DocCommand::InsertComment | DocCommand::ToggleNav => {}
         }
     }
 
     /// 打印预览: the same paint ops as ExportPdf, as bytes.
-    fn pdf_bytes(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> Option<Vec<u8>> {
+    fn pdf_bytes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Vec<u8>> {
+        if let Err(e)=super::pdf::validate_word_art(&self.core.doc) {self.toast(&e); cx.notify(); return None;}
         if self.pages_stale || self.pages.pages.is_empty() {
             self.repaginate(window);
         }
@@ -678,10 +791,11 @@ impl DocView for WriterView {
     }
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
-        // DocxXML round-trips the whole block tree, so a restored tab keeps its
-        // content (`DocOpen::Backup` parses it back).
-        Some(crate::docxml::serialize(&self.core.doc).into_bytes())
+        if self.protection.sensitive() { return None; }
+        pureoffice_core::recovery::writer_snapshot(&self.core.doc,&self.setup,self.source_package.as_ref())
     }
+
+    fn backup_ext(&self) -> &'static str { "writer-recovery" }
 
     fn page_info(&self, _cx: &App) -> (usize, usize) {
         (self.current_page().max(1), self.pages.len().max(1))
@@ -700,12 +814,13 @@ impl DocView for WriterView {
                 Some("wps") => "WPS · 兼容模式",
                 Some("odt") => "ODT · 兼容模式",
                 Some("dotx") | Some("dotm") => "模板",
-                Some("docm") => "DOCM · 宏未保留",
+                Some("docm") => "DOCM · 宏已保留（不运行）",
                 _ => "兼容模式",
             };
         }
         match self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
             Some("docx") => "DOCX",
+            Some("docm") => "DOCM · 宏已保留（不运行）",
             Some("xml") => "DocxXML",
             Some("md") | Some("markdown") => "Markdown",
             Some("txt") => "纯文本",

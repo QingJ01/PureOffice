@@ -3,7 +3,7 @@
 
 use super::WriterView;
 use crate::office::{DocCommand, DocViewEvent};
-use crate::ribbon::{Cmd, Ctl, Ribbon, group, tab};
+use crate::ribbon::{Cmd, Ctl, Item, Ribbon, fixed, group, tab};
 use crate::model::{Align, Marks, Vert};
 use gpui::*;
 use pureoffice_opc::Family;
@@ -89,6 +89,26 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Big(C::new("rb-img", "图片", "Picture", "image", |v, w, cx| v.pick_image(w, cx))),
             Ctl::Big(C::new("rb-eq", "公式", "Equation", "math_formula", |v, w, cx| v.open_equation_dialog(w, cx))),
             Ctl::Big(C::new("rb-tbox", "文本框", "Text box", "text_box_settings", |v, _, cx| v.insert_textbox(cx))),
+            Ctl::Menu { cmd: C::new("rb-word-art", "艺术字", "Word art", "text_font", |v, w, cx| v.word_art(0, w, cx)), items: fixed(vec![
+                Item::new("蓝色阴影", "Blue shadow", None, |v: &mut WriterView, w, cx| v.word_art(0, w, cx)),
+                Item::new("蓝色轮廓", "Blue outline", None, |v: &mut WriterView, w, cx| v.word_art(1, w, cx)),
+                Item::new("橙色描边阴影", "Orange outline & shadow", None, |v: &mut WriterView, w, cx| v.word_art(2, w, cx)),
+                Item::new("增大艺术字", "Larger art text", None, |v: &mut WriterView, _, cx| v.word_art_size(4., cx)),
+                Item::new("缩小艺术字", "Smaller art text", None, |v: &mut WriterView, _, cx| v.word_art_size(-4., cx)),
+            ]), big: true },
+            Ctl::Menu {cmd:C::new("rb-word-art-effects","艺术字效果","Text effects","text_font",|v,_,cx|v.word_art_warp(crate::model::WordArtWarp::Wave,cx)),items:fixed(vec![
+                Item::new("无变形","No warp",None,|v:&mut WriterView,_,cx|v.word_art_warp(crate::model::WordArtWarp::None,cx)),
+                Item::new("上弯文字","Curve up",None,|v:&mut WriterView,_,cx|v.word_art_warp(crate::model::WordArtWarp::CurveUp,cx)),
+                Item::new("下弯文字","Curve down",None,|v:&mut WriterView,_,cx|v.word_art_warp(crate::model::WordArtWarp::CurveDown,cx)),
+                Item::new("波浪文字","Wave",None,|v:&mut WriterView,_,cx|v.word_art_warp(crate::model::WordArtWarp::Wave,cx)),
+                Item::new("膨胀文字","Inflate",None,|v:&mut WriterView,_,cx|v.word_art_warp(crate::model::WordArtWarp::Inflate,cx)),
+                Item::new("收缩文字","Deflate",None,|v:&mut WriterView,_,cx|v.word_art_warp(crate::model::WordArtWarp::Deflate,cx)),
+                Item::new("增加变形","More warp",None,|v:&mut WriterView,_,cx|v.word_art_bend(0.025,cx)),
+                Item::new("减少变形","Less warp",None,|v:&mut WriterView,_,cx|v.word_art_bend(-0.025,cx)),
+                Item::new("切换渐变","Toggle gradient",None,|v:&mut WriterView,_,cx|v.word_art_effect(0,cx)),
+                Item::new("切换辉光","Toggle glow",None,|v:&mut WriterView,_,cx|v.word_art_effect(1,cx)),
+                Item::new("切换倒影","Toggle reflection",None,|v:&mut WriterView,_,cx|v.word_art_effect(2,cx)),
+            ]),big:false},
         ]),
         group("页", "Pages", "document_page_break", vec![
             Ctl::Big(C::new("rb-break", "分页", "Page break", "document_page_break", |v, w, cx| v.send_command(DocCommand::InsertPageBreak, w, cx))),
@@ -150,22 +170,27 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Big(C::new("rb-rv-show", "显示批注", "Show comments", "eye", |v, _, cx| v.toggle_comments(cx))),
         ]),
         group("修订", "Changes", "document_edit", vec![
+            Ctl::Big(C::new("rb-rv-pane", "修订窗格", "Review pane", "panel_left", |v, _, cx| { v.review_visible = !v.review_visible; cx.notify(); }).on(|v| v.review_visible)),
             Ctl::Col(vec![
-                Ctl::Small(C::new("rb-rv-acc", "接受修订", "Accept change", "checkmark", |v, _, cx| v.review_at_caret(true, cx))),
-                Ctl::Small(C::new("rb-rv-rej", "拒绝修订", "Reject change", "dismiss", |v, _, cx| v.review_at_caret(false, cx))),
+                Ctl::Small(C::new("rb-rv-acc", "接受修订", "Accept change", "checkmark", |v, window, cx| { v.review_at_caret(true, cx); window.focus(&v.focus); })),
+                Ctl::Small(C::new("rb-rv-rej", "拒绝修订", "Reject change", "dismiss", |v, window, cx| { v.review_at_caret(false, cx); window.focus(&v.focus); })),
             ]),
             Ctl::Col(vec![
-                Ctl::Small(C::new("rb-rv-accall", "全部接受", "Accept all", "checkmark_all", |v, _, cx| v.review_all(true, cx))),
-                Ctl::Small(C::new("rb-rv-rejall", "全部拒绝", "Reject all", "dismiss_all", |v, _, cx| v.review_all(false, cx))),
+                Ctl::Small(C::new("rb-rv-accall", "全部接受", "Accept all", "checkmark_all", |v, window, cx| { v.review_all(true, cx); window.focus(&v.focus); })),
+                Ctl::Small(C::new("rb-rv-rejall", "全部拒绝", "Reject all", "dismiss_all", |v, window, cx| { v.review_all(false, cx); window.focus(&v.focus); })),
             ]),
             Ctl::Col(vec![
-                Ctl::Small(C::new("rb-rv-accsel", "接受所选", "Accept selection", "checkmark", |v, _, cx| v.review_selection(true, cx))),
-                Ctl::Small(C::new("rb-rv-rejsel", "拒绝所选", "Reject selection", "dismiss", |v, _, cx| v.review_selection(false, cx))),
+                Ctl::Small(C::new("rb-rv-accsel", "接受所选", "Accept selection", "checkmark", |v, window, cx| { v.review_selection(true, cx); window.focus(&v.focus); })),
+                Ctl::Small(C::new("rb-rv-rejsel", "拒绝所选", "Reject selection", "dismiss", |v, window, cx| { v.review_selection(false, cx); window.focus(&v.focus); })),
             ]),
             Ctl::Col(vec![
-                Ctl::Small(C::new("rb-rv-tprev", "上一条修订", "Previous change", "chevron_up", |v, _, cx| v.step_tracked(false, cx))),
-                Ctl::Small(C::new("rb-rv-tnext", "下一条修订", "Next change", "chevron_down", |v, _, cx| v.step_tracked(true, cx))),
+                Ctl::Small(C::new("rb-rv-tprev", "上一条修订", "Previous change", "chevron_up", |v, window, cx| { v.step_tracked(false, cx); window.focus(&v.focus); })),
+                Ctl::Small(C::new("rb-rv-tnext", "下一条修订", "Next change", "chevron_down", |v, window, cx| { v.step_tracked(true, cx); window.focus(&v.focus); })),
             ]),
+        ]),
+        group("修订设置", "Tracking", "document_edit", vec![
+            Ctl::Big(C::new("rb-rv-track", "跟踪修订", "Track changes", "document_edit", |v, w, cx| v.toggle_tracking(w, cx)).on(|v| v.core.doc.tracking.enabled)),
+            Ctl::Small(C::new("rb-rv-author", "修订作者…", "Review author…", "text_font", |v, w, cx| v.open_tracking_author(w, cx))),
         ]),
         group("校对", "Proofing", "text_t", vec![Ctl::Big(C::new("rb-word-count", "字数统计", "Word count", "text_t", |v, w, cx| v.open_word_count(w, cx)))]),
     ]);
@@ -179,8 +204,8 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Big(C::new("rb-zoom-100", "100%", "100%", "page_fit", |v, _, cx| v.set_zoom(1.0, cx))),
             Ctl::Big(C::new("rb-zoom-width", "页宽", "Page width", "document_one_page", |v, _, cx| v.set_zoom(0., cx))),
             Ctl::Col(vec![
-                Ctl::Small(C::new("rb-zoom-in", "放大", "Zoom in", "zoom_in", |v, _, cx| { let z = (v.zoom_used() + 0.1).min(2.); v.set_zoom(z, cx) })),
-                Ctl::Small(C::new("rb-zoom-out", "缩小", "Zoom out", "zoom_out", |v, _, cx| { let z = (v.zoom_used() - 0.1).max(0.25); v.set_zoom(z, cx) })),
+                Ctl::Small(C::new("rb-zoom-in", "放大", "Zoom in", "zoom_in", |v, _, cx| v.step_zoom(0.1, cx))),
+                Ctl::Small(C::new("rb-zoom-out", "缩小", "Zoom out", "zoom_out", |v, _, cx| v.step_zoom(-0.1, cx))),
             ]),
         ]),
         group("打印", "Print", "print", vec![

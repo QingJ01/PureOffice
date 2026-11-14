@@ -4,7 +4,10 @@ use super::SlidesView;
 use crate::office::DocViewEvent;
 use crate::ribbon::{Cmd, Ctl, Item, Items, Ribbon, fixed, group, palette, tab};
 use pureoffice_opc::Family;
-use pureoffice_slides::{Align, geom::GALLERY};
+use pureoffice_opc::chart::ChartKind;
+use pureoffice_slides::smartart::{Layout,Style};
+use pureoffice_slides::{Align,Kind,geom::GALLERY};
+use pureoffice_slides::animation::{Effect,Trigger};
 use std::rc::Rc;
 
 type C = Cmd<SlidesView>;
@@ -14,6 +17,20 @@ fn is_table(v: &SlidesView) -> bool { v.is_table() }
 fn has_sel(v: &SlidesView) -> bool {
     v.selected.is_some()
 }
+fn animation_selected(v:&SlidesView)->bool {v.animation_editable()&&v.animation_index().is_some()}
+fn animation_effects(add:bool)->Items<SlidesView> {
+    let mut items=vec![];
+    for exit in [false,true] {for effect in [Effect::Appear,Effect::Fade,Effect::Fly,Effect::Wipe,Effect::Zoom] {
+        items.push(Item::text(super::animation::effect_name(effect,exit),Some("play"),move |v:&mut SlidesView,w,cx| {if add {v.add_animation(effect,exit,w,cx);}else{v.change_animation(|a| {a.effect=effect;a.exit=exit;a.direction=pureoffice_slides::Direction::Left;},cx);}}));
+    }}fixed(items)
+}
+fn animation_directions()->Items<SlidesView> {
+    fixed([(pureoffice_slides::Direction::Left,"从左 / Left"),(pureoffice_slides::Direction::Right,"从右 / Right"),(pureoffice_slides::Direction::Up,"从上 / Up"),(pureoffice_slides::Direction::Down,"从下 / Down")].into_iter().map(|(dir,label)|Item::text(crate::fd::bi(label),Some("arrow_right"),move |v:&mut SlidesView,_,cx|v.change_animation(|a| {if matches!(a.effect,Effect::Fly|Effect::Wipe) {a.direction=dir;}},cx))).collect())
+}
+fn animation_triggers()->Items<SlidesView> {
+    fixed([(Trigger::Click,"单击时 / On click"),(Trigger::WithPrevious,"与上一动画同时 / With previous"),(Trigger::AfterPrevious,"上一动画之后 / After previous")].into_iter().map(|(trigger,label)|Item::text(crate::fd::bi(label),Some("play"),move |v:&mut SlidesView,_,cx|v.change_animation(|a|a.trigger=trigger,cx))).collect())
+}
+fn has_smartart(v:&SlidesView) -> bool { v.selected.and_then(|i|v.active_shape(i)).is_some_and(|s|s.smart_art.is_some()) }
 
 /// 新建幻灯片's list: this deck's own layouts.
 fn layouts() -> Items<SlidesView> {
@@ -21,7 +38,9 @@ fn layouts() -> Items<SlidesView> {
 }
 
 fn shapes() -> Items<SlidesView> {
-    fixed(GALLERY.iter().map(|&(g, zh, en)| Item::new(zh, en, Some(if matches!(g, "line" | "arrow") { "line" } else { "shapes" }), move |v: &mut SlidesView, _, cx| v.insert_shape(g, false, cx))).collect())
+    let mut items: Vec<_> = GALLERY.iter().map(|&(g, zh, en)| Item::new(zh, en, Some(if matches!(g, "line" | "arrow") { "line" } else { "shapes" }), move |v: &mut SlidesView, _, cx| v.insert_shape(g, false, cx))).collect();
+    items.push(Item::new("贝塞尔曲线", "Bezier curve", Some("shapes"), |v: &mut SlidesView, _, cx| v.insert_freeform(cx)));
+    fixed(items)
 }
 
 fn arrange() -> Items<SlidesView> {
@@ -94,16 +113,26 @@ fn drawing_group() -> crate::ribbon::Group<SlidesView> {
     group("绘图", "Drawing", "shapes", vec![
         Ctl::Menu { cmd: C::new("sl-shapes", "形状", "Shapes", "shapes", |v, _, cx| v.insert_shape("rect", false, cx)), items: shapes(), big: true },
         Ctl::Menu { cmd: C::new("sl-arrange", "排列", "Arrange", "position_to_front", |v, _, cx| v.arrange("front", cx)).enabled(has_sel), items: arrange(), big: true },
-        Ctl::Col(vec![
-            Ctl::Row(vec![
-                Ctl::Menu { cmd: C::new("sl-fill", "形状填充", "Shape fill", "paint_brush", |v, _, cx| { let c = v.last_fill; v.set_fill(Some(c), cx) }).enabled(has_sel), items: palette(Some(("无填充", "No fill")), |v: &mut SlidesView, c, _, cx| v.set_fill(c, cx)), big: false },
-                Ctl::Menu { cmd: C::new("sl-line", "形状轮廓", "Shape outline", "pen", |v, _, cx| { let c = v.last_line; v.set_line(Some(c), cx) }).enabled(has_sel), items: outline(), big: false },
+        Ctl::Row(vec![
+            Ctl::Col(vec![
+                Ctl::Row(vec![
+                    Ctl::Menu { cmd: C::new("sl-fill", "形状填充", "Shape fill", "paint_brush", |v, _, cx| { let c = v.last_fill; v.set_fill(Some(c), cx) }).enabled(has_sel), items: palette(Some(("无填充", "No fill")), |v: &mut SlidesView, c, _, cx| v.set_fill(c, cx)), big: false },
+                    Ctl::Menu { cmd: C::new("sl-line", "形状轮廓", "Shape outline", "pen", |v, _, cx| { let c = v.last_line; v.set_line(Some(c), cx) }).enabled(has_sel), items: outline(), big: false },
+                ]),
+                Ctl::Row(vec![
+                    Ctl::Menu { cmd: C::new("sl-align", "对齐", "Align", "align_left", |v, _, cx| v.align_shape("center", cx)).enabled(has_sel), items: aligns(), big: false },
+                    Ctl::Menu { cmd: C::new("sl-rotate", "旋转", "Rotate", "arrow_rotate_clockwise", |v, _, cx| v.rotate(90., cx)).enabled(has_sel), items: rotations(), big: false },
+                ]),
+                Ctl::Small(C::new("sl-del-shape", "删除对象", "Delete object", "delete", |v, _, cx| v.delete_shape(cx)).enabled(has_sel)),
             ]),
-            Ctl::Row(vec![
-                Ctl::Menu { cmd: C::new("sl-align", "对齐", "Align", "align_left", |v, _, cx| v.align_shape("center", cx)).enabled(has_sel), items: aligns(), big: false },
-                Ctl::Menu { cmd: C::new("sl-rotate", "旋转", "Rotate", "arrow_rotate_clockwise", |v, _, cx| v.rotate(90., cx)).enabled(has_sel), items: rotations(), big: false },
+            Ctl::Col(vec![
+                Ctl::Small(C::new("sl-curve-edit", "编辑顶点", "Edit points", "shapes", |v, _, cx| v.toggle_curve_mode(cx)).on(|v| v.curve_mode).enabled(has_sel)),
+                Ctl::Row(vec![
+                    Ctl::Icon(C::new("sl-curve-add-node", "添加节点", "Add node", "shapes", |v, _, cx| v.add_curve_node(cx)).enabled(|v| v.curve_mode)),
+                    Ctl::Icon(C::new("sl-curve-delete-node", "删除节点", "Delete node", "delete", |v, _, cx| v.delete_curve_node(cx)).enabled(|v| v.curve_mode)),
+                ]),
+                Ctl::Small(C::new("sl-curve-close", "开放 / 闭合路径", "Open / close path", "shapes", |v, _, cx| v.toggle_curve_closed(cx)).enabled(|v| v.curve_mode)),
             ]),
-            Ctl::Small(C::new("sl-del-shape", "删除对象", "Delete object", "delete", |v, _, cx| v.delete_shape(cx)).enabled(has_sel)),
         ]),
     ])
 }
@@ -142,10 +171,12 @@ pub fn ribbon() -> Ribbon<SlidesView> {
         group("文本", "Text", "textbox", vec![Ctl::Big(C::new("sl-textbox", "文本框", "Text box", "textbox", |v, _, cx| v.insert_shape("rect", true, cx)))]),
         group("图像", "Images", "image", vec![Ctl::Big(C::new("sl-picture", "图片", "Picture", "image", |v, w, cx| v.insert_picture(w, cx)))]),
         group("表格行与列", "Table rows & columns", "table", vec![
-            Ctl::Small(C::new("sl-trow", "插入行", "Insert row", "row_insert", |v, _, cx| v.table_insert(true, cx)).enabled(is_table)),
-            Ctl::Small(C::new("sl-tcol", "插入列", "Insert column", "column_insert", |v, _, cx| v.table_insert(false, cx)).enabled(is_table)),
-            Ctl::Small(C::new("sl-trowdel", "删除行", "Delete row", "row_delete", |v, _, cx| v.table_delete(true, cx)).enabled(is_table)),
-            Ctl::Small(C::new("sl-tcoldel", "删除列", "Delete column", "column_delete", |v, _, cx| v.table_delete(false, cx)).enabled(is_table)),
+            Ctl::Small(C::new("sl-trow", "插入行", "Insert row", "row_insert", |v, w, cx| v.table_insert(true, w, cx)).enabled(is_table)),
+            Ctl::Small(C::new("sl-tcol", "插入列", "Insert column", "column_insert", |v, w, cx| v.table_insert(false, w, cx)).enabled(is_table)),
+            Ctl::Small(C::new("sl-trowdel", "删除行", "Delete row", "row_delete", |v, w, cx| v.table_delete(true, w, cx)).enabled(is_table)),
+            Ctl::Small(C::new("sl-tcoldel", "删除列", "Delete column", "column_delete", |v, w, cx| v.table_delete(false, w, cx)).enabled(is_table)),
+            Ctl::Small(C::new("sl-tmerge", "合并单元格", "Merge cells", "table", |v, w, cx| v.table_merge(false, w, cx)).enabled(is_table)),
+            Ctl::Small(C::new("sl-tunmerge", "取消合并", "Unmerge cells", "table", |v, w, cx| v.table_merge(true, w, cx)).enabled(is_table)),
         ]),
         group("插图", "Illustrations", "shapes", vec![
             Ctl::Menu { cmd: C::new("sl-shapes2", "形状", "Shapes", "shapes", |v, _, cx| v.insert_shape("rect", false, cx)), items: shapes(), big: true },
@@ -154,7 +185,33 @@ pub fn ribbon() -> Ribbon<SlidesView> {
         ]),
     ]);
     let format = tab("sl-format", "形状格式", "Shape Format", vec![
+        group("图表与图示", "Charts & diagrams", "table", vec![
+            Ctl::Menu { cmd:C::new("sl-chart","图表","Chart","table",|v,w,cx|v.insert_chart(ChartKind::Column,w,cx)),items:fixed(vec![
+                Item::new("柱形图","Column",None,|v:&mut SlidesView,w,cx|v.insert_chart(ChartKind::Column,w,cx)),
+                Item::new("条形图","Bar",None,|v:&mut SlidesView,w,cx|v.insert_chart(ChartKind::Bar,w,cx)),
+                Item::new("折线图","Line",None,|v:&mut SlidesView,w,cx|v.insert_chart(ChartKind::Line,w,cx)),
+                Item::new("饼图","Pie",None,|v:&mut SlidesView,w,cx|v.insert_chart(ChartKind::Pie,w,cx)),
+            ]),big:true },
+            Ctl::Menu { cmd:C::new("sl-smartart","SmartArt","SmartArt","shapes",|v,w,cx|v.insert_smartart(Layout::Process,w,cx)),items:fixed(vec![
+                Item::new("流程图","Process",None,|v:&mut SlidesView,w,cx|v.insert_smartart(Layout::Process,w,cx)),
+                Item::new("层级图","Hierarchy",None,|v:&mut SlidesView,w,cx|v.insert_smartart(Layout::Hierarchy,w,cx)),
+                Item::new("循环图","Cycle",None,|v:&mut SlidesView,w,cx|v.insert_smartart(Layout::Cycle,w,cx)),
+            ]),big:true },
+            Ctl::Big(C::new("sl-diagram-edit","编辑数据","Edit data","text_edit_style",|v,w,cx|v.edit_diagram(w,cx)).enabled(has_sel)),
+            Ctl::Small(C::new("sl-chart-palette","图表配色","Chart colors","paint_brush",|v,w,cx|v.cycle_chart_colors(w,cx)).enabled(has_sel)),
+            Ctl::Small(C::new("sl-smartart-palette","图示配色","Diagram colors","paint_brush",|v,w,cx|v.cycle_smartart_colors(w,cx)).enabled(has_smartart)),
+            Ctl::Menu { cmd:C::new("sl-smartart-style","图示样式","Diagram style","shapes",|v,w,cx|v.smartart_style(Style::Flat,w,cx)).enabled(has_smartart),items:fixed(vec![
+                Item::new("彩色填充","Solid",None,|v:&mut SlidesView,w,cx|v.smartart_style(Style::Flat,w,cx)),
+                Item::new("彩色轮廓","Outline",None,|v:&mut SlidesView,w,cx|v.smartart_style(Style::Outline,w,cx)),
+                Item::new("阴影","Shadow",None,|v:&mut SlidesView,w,cx|v.smartart_style(Style::Shadow,w,cx)),
+            ]),big:false },
+        ]),
         group("形状样式", "Shape styles", "paint_brush", vec![
+            Ctl::Col(vec![
+            Ctl::Small(C::new("sl-gradient","渐变设置","Gradient settings","paint_brush",|v,w,cx|v.edit_gradient(w,cx)).enabled(|v|v.selected.and_then(|i|v.active_shape(i)).is_some_and(|s|s.kind==pureoffice_slides::Kind::Shape))),
+            Ctl::Small(C::new("sl-shadow","阴影设置","Shadow settings","paint_brush",|v,w,cx|v.edit_shadow(w,cx)).enabled(|v|v.selected.and_then(|i|v.active_shape(i)).is_some_and(|s|s.kind==pureoffice_slides::Kind::Shape))),
+            Ctl::Small(C::new("sl-shadow-remove","移除阴影","Remove shadow","dismiss",|v,w,cx|v.remove_shadow(w,cx)).enabled(|v|v.selected.and_then(|i|v.active_shape(i)).is_some_and(pureoffice_slides::shadow::present))),
+            ]),
             Ctl::Menu { cmd: C::new("sl-fill2", "形状填充", "Shape fill", "paint_brush", |v, _, cx| { let c = v.last_fill; v.set_fill(Some(c), cx) }).enabled(has_sel), items: palette(Some(("无填充", "No fill")), |v: &mut SlidesView, c, _, cx| v.set_fill(c, cx)), big: true },
             Ctl::Menu { cmd: C::new("sl-line2", "形状轮廓", "Shape outline", "pen", |v, _, cx| { let c = v.last_line; v.set_line(Some(c), cx) }).enabled(has_sel), items: outline(), big: true },
         ]),
@@ -167,7 +224,7 @@ pub fn ribbon() -> Ribbon<SlidesView> {
             Ctl::Menu { cmd: C::new("sl-rotate2", "旋转", "Rotate", "arrow_rotate_clockwise", |v, _, cx| v.rotate(90., cx)).enabled(has_sel), items: rotations(), big: true },
             Ctl::Col(vec![
                 Ctl::Small(C::new("sl-group", "组合", "Group", "group", |v, _, cx| v.group_selected(cx)).enabled(has_sel).keys("⌘G")),
-                Ctl::Small(C::new("sl-ungroup", "取消组合", "Ungroup", "ungroup", |v, _, cx| v.ungroup_selected(cx)).enabled(has_sel)),
+                Ctl::Small(C::new("sl-ungroup", "取消组合", "Ungroup", "ungroup", |v, _, cx| v.ungroup_selected(cx)).enabled(|v|has_sel(v)&&v.sel_ixs().iter().any(|&i|v.active_shape(i).is_some_and(|s|s.kind==Kind::Group&&s.diagram_parts.is_none())))),
             ]),
         ]),
     ]);
@@ -175,10 +232,26 @@ pub fn ribbon() -> Ribbon<SlidesView> {
         group("开始放映", "Start", "play", vec![
             Ctl::Big(C::new("sl-play", "从头开始", "From beginning", "play", |v, w, cx| v.start_show(0, w, cx)).keys("F5")),
             Ctl::Big(C::new("sl-play-here", "从当前开始", "From current", "play", |v, w, cx| { let c = v.current; v.start_show(c, w, cx) })),
+            Ctl::Big(C::new("sl-presenter", "演讲者视图", "Presenter view", "play", |v,w,cx|v.start_presenter(w,cx))),
         ]),
         group("打印", "Print", "print", vec![
             Ctl::Big(C::new("sl-print-preview", "打印预览", "Print preview", "print", |_, _, cx| cx.emit(crate::office::DocViewEvent::PrintPreview)).keys("⌘P")),
         ]),
     ]);
-    Ribbon { family: Family::Slides, tabs: vec![home, insert, format, show], file: Rc::new(|_v: &mut SlidesView, _, _, cx| cx.emit(DocViewEvent::Backstage)), state: |v| &mut v.ribbon }
+    let animations=tab("sl-animation","动画","Animations",vec![
+        group("对象动画","Object animation","play",vec![
+            Ctl::Menu {cmd:C::new("sl-animation-add","添加动画","Add animation","play",|v,w,cx|v.add_animation(Effect::Appear,false,w,cx)).enabled(|v|v.animation_editable()&&has_sel(v)),items:animation_effects(true),big:true},
+            Ctl::Menu {cmd:C::new("sl-animation-effect","效果","Effect","play",|v,_,cx|v.change_animation(|a| {a.effect=Effect::Fade;a.direction=pureoffice_slides::Direction::Left;},cx)).enabled(animation_selected),items:animation_effects(false),big:false},
+            Ctl::Menu {cmd:C::new("sl-animation-direction","方向","Direction","arrow_right",|v,_,cx|v.change_animation(|a|a.direction=pureoffice_slides::Direction::Left,cx)).enabled(|v|animation_selected(v)&&v.animation_index().is_some_and(|i|matches!(v.pres.slides[v.current].animations.effects[i].effect,Effect::Fly|Effect::Wipe))),items:animation_directions(),big:false},
+            Ctl::Menu {cmd:C::new("sl-animation-trigger","开始","Start","play",|v,_,cx|v.change_animation(|a|a.trigger=Trigger::Click,cx)).enabled(animation_selected),items:animation_triggers(),big:false},
+        ]),
+        group("管理","Manage","play",vec![
+            Ctl::Big(C::new("sl-animation-pane","动画窗格","Animation pane","play",|v,_,cx|v.toggle_animation_pane(cx)).on(|v|v.animation.pane)),
+            Ctl::Small(C::new("sl-animation-up","提前","Move earlier","arrow_up",|v,_,cx|v.move_animation(-1,cx)).enabled(animation_selected)),
+            Ctl::Small(C::new("sl-animation-down","推后","Move later","arrow_down",|v,_,cx|v.move_animation(1,cx)).enabled(animation_selected)),
+            Ctl::Small(C::new("sl-animation-delete","删除动画","Delete animation","dismiss",|v,_,cx|v.delete_animation(cx)).enabled(animation_selected)),
+            Ctl::Big(C::new("sl-animation-preview","预览","Preview","play",|v,w,cx|v.start_show(v.current,w,cx))),
+        ]),
+    ]);
+    Ribbon { family: Family::Slides, tabs: vec![home, insert, format, animations, show], file: Rc::new(|_v: &mut SlidesView, _, _, cx| cx.emit(DocViewEvent::Backstage)), state: |v| &mut v.ribbon }
 }

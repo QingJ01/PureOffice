@@ -11,6 +11,10 @@ use std::time::Duration;
 
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
+#[cfg(any(target_os="windows",test))]
+#[path="print_windows.rs"]
+mod pdf_windows;
+
 pub enum Job {
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))] // No backend elsewhere.
     Pdf(PathBuf),
@@ -506,25 +510,68 @@ mod webview2 {
 
 /// 打印预览's 打印 button: a rendered PDF goes through the real printer.
 /// macOS: PDFKit's `printOperationForPrintInfo:` paginates + shows the
-/// system panel as a sheet on the window. Other platforms don't reach it
-/// yet — they get the temp file in the system PDF viewer (or an error).
+/// system panel as a sheet on the window. Windows renders that same PDF
+/// through GDI with the selected printer's settings.
 pub async fn print_pdf(path: PathBuf, title: String, parent: usize, cx: &mut AsyncApp) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         pdf_macos::run(path, title, parent, cx).await
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
-        let _ = (title, parent, cx);
-        Err(crate::settings::text("当前系统不支持").into())
+        pdf_windows::run(path,title,parent,cx).await
+    }
+    #[cfg(not(any(target_os = "macos",target_os = "windows")))]
+    {
+        let _ = parent;
+        cx.background_executor().spawn(async move { lp(&path, &title) }).await
+    }
+}
+
+/// Linux and other Unix: hand the PDF to CUPS with `lp` (the default
+/// printer, one copy). `lp` spools a copy before it exits, so the caller
+/// may delete the file afterwards.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn lp(path: &std::path::Path, title: &str) -> Result<(), String> {
+    let out = std::process::Command::new("lp").arg("-t").arg(title).arg("--").arg(path).output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            crate::settings::tr("找不到打印命令 lp，请安装 CUPS 后重试", "The lp print command was not found; install CUPS and try again").to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if msg.is_empty() { crate::settings::tr("打印失败：没有可用的默认打印机", "Printing failed: no default printer").to_string() } else { msg })
     }
 }
 
 #[cfg(target_os = "macos")]
 mod pdf_macos {
     use super::*;
-    use objc::runtime::{Object, Sel, YES};
+    use objc::declare::ClassDecl;
+    use objc::runtime::{Object, Sel, Class, BOOL, YES};
     use objc::{class, msg_send, sel, sel_impl};
+    use std::sync::{Arc,atomic::{AtomicU8,Ordering}};
+
+    struct Completion { state:Arc<AtomicU8>,doc:usize,delegate:usize }
+    extern "C" fn did_run(_: &Object,_: Sel,_: *mut Object,success: BOOL,ctx: *mut std::ffi::c_void) {
+        if ctx.is_null() { return; }
+        unsafe {
+            let done=Box::from_raw(ctx.cast::<Completion>());
+            done.state.store(if success==YES { 1 } else { 2 },Ordering::Release);
+            let _:()=msg_send![done.doc as *mut Object,release];
+            let _:()=msg_send![done.delegate as *mut Object,release];
+        }
+    }
+    fn delegate_class() -> &'static Class {
+        if let Some(c)=Class::get("PureOfficePdfPrintDelegate") { return c; }
+        let mut decl=ClassDecl::new("PureOfficePdfPrintDelegate",class!(NSObject)).expect("PDF print delegate");
+        unsafe { decl.add_method(sel!(printOperationDidRun:success:contextInfo:),did_run as extern "C" fn(&Object,Sel,*mut Object,BOOL,*mut std::ffi::c_void)); }
+        decl.register()
+    }
 
     #[link(name = "Quartz", kind = "framework")]
     unsafe extern "C" {}
@@ -539,7 +586,8 @@ mod pdf_macos {
     /// `NSPrintOperation` over a `PDFDocument` — PDFKit paginates and shows
     /// the system panel as a sheet on the window. Called on the async
     /// executor, so the modal loop doesn't block the main thread.
-    pub async fn run(path: PathBuf, title: String, ns_view: usize, _cx: &mut AsyncApp) -> Result<(), String> {
+    pub async fn run(path: PathBuf, title: String, ns_view: usize, cx: &mut AsyncApp) -> Result<(), String> {
+        let state=Arc::new(AtomicU8::new(0));
         unsafe {
             let doc: *mut Object = msg_send![class!(PDFDocument), alloc];
             let doc: *mut Object = msg_send![doc, initWithURL: ns_url(&path)];
@@ -559,9 +607,12 @@ mod pdf_macos {
             let _: () = msg_send![op, setShowsProgressPanel: YES];
             let _: () = msg_send![op, setJobTitle: native::ns_string(&title)];
             let window: *mut Object = if ns_view != 0 { msg_send![ns_view as *mut Object, window] } else { std::ptr::null_mut() };
-            let _: bool = msg_send![op, runOperationModalForWindow: window delegate: std::ptr::null_mut::<Object>() didRunSelector: Sel::from_ptr(std::ptr::null()) contextInfo: std::ptr::null_mut::<std::ffi::c_void>()];
-            let _: () = msg_send![doc, release];
+            let delegate:*mut Object=msg_send![delegate_class(),new];
+            let done=Box::new(Completion { state:state.clone(),doc:doc as usize,delegate:delegate as usize });
+            let ctx=Box::into_raw(done).cast::<std::ffi::c_void>();
+            let _: () = msg_send![op, runOperationModalForWindow: window delegate: delegate didRunSelector: sel!(printOperationDidRun:success:contextInfo:) contextInfo: ctx];
         }
-        Ok(())
+        while state.load(Ordering::Acquire)==0 { cx.background_executor().timer(Duration::from_millis(50)).await; }
+        if state.load(Ordering::Acquire)==1 { Ok(()) } else { Err(crate::settings::tr("打印已取消或失败","Printing was cancelled or failed").into()) }
     }
 }

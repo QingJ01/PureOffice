@@ -4,13 +4,16 @@
 
 use crate::model::*;
 use crate::page::PageSetup;
+use base64::Engine as _;
 use std::fmt::Write as _;
 
 pub(crate) mod import;
 mod omml;
+mod preserve;
 
 pub use import::{ImportDocx, ImportError, ImportOptions, import};
 pub use omml::{latex_to_omml, omml_to_latex};
+pub use preserve::{export_preserving, has_macros};
 
 /// 导出 Word 设置.
 #[derive(Default)]
@@ -34,6 +37,10 @@ pub struct ExportDocx {
 }
 
 pub fn export(doc: &Document, opts: &Options) -> ExportDocx {
+    export_inner(doc,opts,None)
+}
+
+fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::Package>) -> ExportDocx {
     let default_page = PageSetup::default();
     let page = opts.page.unwrap_or(&default_page);
     let mut w = DocxWriter {
@@ -50,6 +57,7 @@ pub fn export(doc: &Document, opts: &Options) -> ExportDocx {
         comment_ids: doc.comments.iter().enumerate().map(|(i, c)| (c.id.clone(), i as u32)).collect(),
         footnotes: vec![],
         endnotes: vec![],
+        reserved: source.and_then(|p|p.main_part().map(|m|p.rels(&m))).unwrap_or_default().into_iter().map(|r|r.id).collect(),
     };
     let body = w.document(doc);
     // Footnote/endnote parts exist iff the body referenced any; their rels
@@ -72,7 +80,7 @@ pub fn export(doc: &Document, opts: &Options) -> ExportDocx {
     put(&mut z, "word/document.xml", body.as_bytes());
     put(&mut z, "word/_rels/document.xml.rels", w.document_rels().as_bytes());
     put(&mut z, "word/styles.xml", STYLES.as_bytes());
-    put(&mut z, "word/settings.xml", settings_xml(page).as_bytes());
+    put(&mut z, "word/settings.xml", settings_xml(page, &doc.tracking).as_bytes());
     put(&mut z, "word/fontTable.xml", FONT_TABLE.as_bytes());
     put(&mut z, "word/numbering.xml", numbering.as_bytes());
     put(&mut z, "word/theme/theme1.xml", THEME.as_bytes());
@@ -135,13 +143,14 @@ struct DocxWriter<'a> {
     /// document.xml — they become the word/footnotes.xml parts.
     footnotes: Vec<String>,
     endnotes: Vec<String>,
+    reserved: std::collections::HashSet<String>,
 }
 
 const REL_OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 impl DocxWriter<'_> {
     fn rel(&mut self, kind: &'static str, target: impl Into<String>, external: bool) -> String {
-        let id = format!("rId{}", self.rels.len() + 1);
+        let id = (1..).map(|i|format!("rId{i}")).find(|id|!self.reserved.contains(id) && !self.rels.iter().any(|r|&r.0==id)).expect("free relationship id");
         self.rels.push((id.clone(), kind, target.into(), external));
         id
     }
@@ -178,7 +187,15 @@ impl DocxWriter<'_> {
         // task-44: mc:AlternateContent (text boxes) needs both mc: and v:.
         out.push_str(" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"");
         out.push_str(" xmlns:v=\"urn:schemas-microsoft-com:vml\"");
-        out.push_str(" xmlns:o=\"urn:schemas-microsoft-com:office:office\">");
+        out.push_str(" xmlns:o=\"urn:schemas-microsoft-com:office:office\"");
+        let mut has_word_art = false;
+        doc.for_each_block(|b| {
+            if matches!(&b.kind, BlockKind::TextBox(t) if t.word_art.is_some()) { has_word_art = true; }
+        });
+        if has_word_art {
+            out.push_str(" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" mc:Ignorable=\"w14\"");
+        }
+        out.push('>');
         out.push_str("<w:body>");
         // A TOC field over zero headings renders as an empty 目录 in Word.
         if self.opts.toc && has_heading(&doc.blocks) {
@@ -291,7 +308,12 @@ impl DocxWriter<'_> {
     /// Runs of a RichText; \u{fffc} runs emit their inline object. A marked
     /// 批注 span becomes `w:commentRangeStart/End` + `w:commentReference`.
     fn runs(&mut self, t: &RichText) -> String {
+        self.runs_with_art(t, None)
+    }
+
+    fn runs_with_art(&mut self, t: &RichText, art: Option<&WordArt>) -> String {
         let mut out = String::new();
+        let art_props = art.map(word_art_props);
         for (range, marks) in t.spans() {
             let seg = &t.text[range];
             if seg.is_empty() {
@@ -304,7 +326,13 @@ impl DocxWriter<'_> {
             if let Some(obj) = &marks.inline {
                 out.push_str(&self.inline_obj(obj, marks));
             } else {
-                let rpr = run_props(marks);
+                let rpr = if let Some(art) = art {
+                    let mut m = marks.clone();
+                    m.size = Some(art.font_size * 0.75);
+                    let base = run_props(&m);
+                    let base = base.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
+                    format!("{base}{}</w:rPr>", art_props.as_deref().unwrap_or_default())
+                } else { run_props(marks) };
                 // 修订 (task-30): wrap the run set in w:ins/w:del.
                 let tracked = marks.tracked.as_ref().map(|t| {
                     let mut a = String::new();
@@ -358,7 +386,7 @@ impl DocxWriter<'_> {
                 write!(s, " w:author=\"{}\"", xml_attr(&c.author)).unwrap();
             }
             if let Some(d) = iso_date(&c.date) {
-                write!(s, " w:date=\"{d}\"").unwrap();
+                write!(s, " w:date=\"{}\"",xml_attr(&d)).unwrap();
             }
             s.push('>');
             let text = if c.resolved { format!("【已解决】{}", c.text) } else { c.text.clone() };
@@ -754,10 +782,10 @@ impl DocxWriter<'_> {
         s
     }
 
-    /// w:drawing + media registration. `src` may be remote (link only,
-    /// not embedded) or a library path.
+    /// w:drawing + media registration. Remote images stay links; data URIs
+    /// and library paths are embedded.
     fn image(&mut self, b: &Block, src: &str, width: Option<f32>, height: Option<f32>, crop: Option<[f32; 4]>) -> String {
-        if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
+        if src.starts_with("http://") || src.starts_with("https://") {
             // Remote images are not embedded: keep a clickable link.
             let rid = self.rel("hyperlink", src.to_string(), true);
             let ppr = self.ppr(b, None, 0, None);
@@ -765,12 +793,19 @@ impl DocxWriter<'_> {
         }
         let library = crate::store::Store::root_dir();
         let root = self.opts.library_root.unwrap_or(&library);
-        let media = crate::store::export_path_in(root, src)
-            .and_then(|p| crate::store::read_bounded(&p, crate::store::EXPORT_FILE_LIMIT).ok().map(|bytes| (p, bytes)))
-            .and_then(|(p, bytes)| {
-                let (ext, mime, px) = sniff(&p, &bytes)?;
-                Some((ext, mime, px, bytes))
-            });
+        let media = if src.starts_with("data:") {
+            decode_inline_image(src).and_then(|(extension,bytes)| {
+                let path=std::path::PathBuf::from(format!("inline{extension}"));
+                sniff(&path,&bytes).map(|(ext,mime,px)|(ext,mime,px,bytes))
+            })
+        } else {
+            crate::store::export_path_in(root, src)
+                .and_then(|p| crate::store::read_bounded(&p, crate::store::EXPORT_FILE_LIMIT).ok().map(|bytes| (p, bytes)))
+                .and_then(|(p, bytes)| {
+                    let (ext, mime, px) = sniff(&p, &bytes)?;
+                    Some((ext, mime, px, bytes))
+                })
+        };
         let Some((ext, _mime, natural, bytes)) = media else {
             self.missing += 1;
             self.warnings.push(format!("图片未嵌入: {src}"));
@@ -845,7 +880,7 @@ impl DocxWriter<'_> {
         let w_px = t.w.unwrap_or(200.);
         let h_px = t.h.unwrap_or(80.);
         let (cx, cy) = ((w_px * 9525.) as u32, (h_px * 9525.) as u32);
-        let body = self.runs(&b.text);
+        let body = self.runs_with_art(&b.text, t.word_art.as_ref());
         let sppr_fill = t.fill.as_ref().map(|c| format!("<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>", color_hex(&c.0))).unwrap_or_else(|| "<a:noFill/>".into());
         let ln = match &t.stroke {
             Some(c) => format!("<a:ln w=\"{}\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill></a:ln>", (t.stroke_w.max(0.5) * 12700.) as u32, color_hex(&c.0)),
@@ -865,11 +900,16 @@ impl DocxWriter<'_> {
             h_px * 0.75,
             xml(&b.text.plain_text())
         );
+        let warp=t.word_art.as_ref().filter(|a|a.warp!=WordArtWarp::None).map(|a| {
+            let mut adjustments=String::new(); if let Some(v)=a.warp_amount {write!(adjustments,r#"<a:gd name="{}" fmla="val {}"/>"#,if a.warp==WordArtWarp::Wave {"adj1"} else {"adj"},(v*100000.).round() as i32).unwrap();}
+            if a.warp==WordArtWarp::Wave && a.warp_shift!=0. {write!(adjustments,r#"<a:gd name="adj2" fmla="val {}"/>"#,(a.warp_shift*100000.).round() as i32).unwrap();}
+            format!(r#"<a:prstTxWarp prst="{}"><a:avLst>{adjustments}</a:avLst></a:prstTxWarp>"#,a.warp.name())
+        }).unwrap_or_default();
         let wps = format!(
             "<wps:wsp><wps:cNvSpPr txBox=\"1\"/><wps:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
              <a:prstGeom prst=\"{}\"><a:avLst/></a:prstGeom>{sppr_fill}{ln}</wps:spPr>\
              <wps:txbx><w:txbxContent><w:p>{}</w:p></w:txbxContent></wps:txbx>\
-             <wps:bodyPr rot=\"0\" spcFirstLastPara=\"0\" vertOverflow=\"overflow\" horzOverflow=\"overflow\" vert=\"horz\" wrap=\"none\" lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\" numCol=\"1\" spcCol=\"0\" rtlCol=\"0\" anchor=\"t\"/></wps:wsp>",
+             <wps:bodyPr rot=\"0\" spcFirstLastPara=\"0\" vertOverflow=\"overflow\" horzOverflow=\"overflow\" vert=\"horz\" wrap=\"none\" lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\" numCol=\"1\" spcCol=\"0\" rtlCol=\"0\" anchor=\"t\">{warp}</wps:bodyPr></wps:wsp>",
             t.shape.name(),
             body
         );
@@ -959,7 +999,7 @@ impl DocxWriter<'_> {
             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
             <Default Extension=\"xml\" ContentType=\"application/xml\"/>");
-        for (ext, mime) in [("png", "image/png"), ("jpeg", "image/jpeg"), ("jpg", "image/jpeg"), ("gif", "image/gif"), ("bmp", "image/bmp"), ("webp", "image/webp"), ("tif", "image/tiff"), ("tiff", "image/tiff")] {
+        for (ext, mime) in [("png", "image/png"), ("jpeg", "image/jpeg"), ("jpg", "image/jpeg"), ("gif", "image/gif"), ("bmp", "image/bmp"), ("webp", "image/webp"), ("tif", "image/tiff"), ("tiff", "image/tiff"), ("svg", "image/svg+xml"), ("emf", "image/x-emf"), ("wmf", "image/x-wmf")] {
             if self.images.iter().any(|m| m.name.ends_with(&format!(".{ext}"))) {
                 write!(s, "<Default Extension=\"{ext}\" ContentType=\"{mime}\"/>").unwrap();
             }
@@ -1099,6 +1139,21 @@ fn color_hex(s: &str) -> String {
     crate::palette::bg_color(s).or_else(|| crate::palette::text_color(s)).map(hex6).unwrap_or_else(|| "000000".into())
 }
 
+fn word_art_props(art: &WordArt) -> String {
+    let fill = color_hex(&art.fill.0);
+    let mut s=if let Some(end)=&art.gradient {format!(r#"<w14:textFill><w14:gradFill><w14:gsLst><w14:gs w14:pos="0"><w14:srgbClr w14:val="{fill}"/></w14:gs><w14:gs w14:pos="100000"><w14:srgbClr w14:val="{}"/></w14:gs></w14:gsLst><w14:lin w14:ang="5400000" w14:scaled="1"/></w14:gradFill></w14:textFill>"#,color_hex(&end.0))} else {format!("<w14:textFill><w14:solidFill><w14:srgbClr w14:val=\"{fill}\"/></w14:solidFill></w14:textFill>")};
+    if let Some(c) = &art.outline {
+        let width = (art.outline_width.max(0.) * 9525.).round() as u32;
+        write!(s, "<w14:textOutline w14:w=\"{width}\"><w14:solidFill><w14:srgbClr w14:val=\"{}\"/></w14:solidFill></w14:textOutline>", color_hex(&c.0)).unwrap();
+    }
+    if art.shadow {
+        s.push_str("<w14:shadow w14:blurRad=\"38100\" w14:dist=\"19050\" w14:dir=\"2700000\" w14:sx=\"100000\" w14:sy=\"100000\" w14:algn=\"ctr\"><w14:srgbClr w14:val=\"000000\"><w14:alpha w14:val=\"40000\"/></w14:srgbClr></w14:shadow>");
+    }
+    if let Some(c)=&art.glow {write!(s,r#"<w14:glow w14:rad="38100"><w14:srgbClr w14:val="{}"><w14:alpha w14:val="40000"/></w14:srgbClr></w14:glow>"#,color_hex(&c.0)).unwrap();}
+    if art.reflection {s.push_str(r#"<w14:reflection w14:blurRad="0" w14:stA="35000" w14:stPos="0" w14:endA="0" w14:endPos="70000" w14:dist="19050" w14:dir="5400000" w14:fadeDir="5400000" w14:sx="100000" w14:sy="-100000" w14:algn="b"/>"#);}
+    s
+}
+
 /// `<w:rPr>` fragment for a run's marks ("" when plain). Child order is
 /// schema-fixed: rStyle, rFonts, b, i, u, strike, color, shd.
 fn run_props(m: &Marks) -> String {
@@ -1195,8 +1250,25 @@ fn sniff(path: &std::path::Path, bytes: &[u8]) -> Option<(&'static str, &'static
         Some("bmp") => Some((".bmp", "image/bmp", None)),
         Some("webp") => Some((".webp", "image/webp", None)),
         Some("tif" | "tiff") => Some((".tif", "image/tiff", None)),
+        Some("svg") => Some((".svg", "image/svg+xml", None)),
+        Some("emf") => Some((".emf", "image/x-emf", None)),
+        Some("wmf") => Some((".wmf", "image/x-wmf", None)),
         _ => None,
     }
+}
+
+fn decode_inline_image(src:&str)->Option<(String,Vec<u8>)> {
+    let (header,payload)=src.strip_prefix("data:")?.split_once(',')?;
+    let mut fields=header.split(';');
+    let mime=fields.next()?;
+    if fields.next()?!="base64"||fields.next().is_some() { return None; }
+    let extension=match mime {
+        "image/png"=>".png", "image/jpeg"=>".jpg", "image/gif"=>".gif", "image/bmp"=>".bmp",
+        "image/webp"=>".webp", "image/tiff"=>".tif", "image/svg+xml"=>".svg",
+        "image/x-emf"|"image/emf"=>".emf", "image/x-wmf"|"image/wmf"=>".wmf", _=>return None,
+    };
+    let bytes=base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
+    Some((extension.into(),bytes))
 }
 
 /// First SOF marker's frame size.
@@ -1263,13 +1335,24 @@ fn sect_children(page: &crate::page::PageSetup) -> String {
 }
 
 /// settings.xml; `w:evenAndOddHeaders` when the doc has odd/even headers.
-fn settings_xml(page: &crate::page::PageSetup) -> String {
-    // evenAndOddHeaders sits before compat (schema order); updateFields goes
-    // after the docGrid-era flags so Word refreshes TOC/page fields on open.
+fn settings_xml(page: &crate::page::PageSetup, tracking: &TrackSettings) -> String {
+    // CT_Settings orders trackRevisions before defaultTabStop, evenAndOddHeaders
+    // before drawing-grid settings, and docVars after compat.
     let eo = if page.even_odd { "<w:evenAndOddHeaders/>" } else { "" };
-    SETTINGS
-        .replace("<w:compat>", &format!("{eo}<w:compat>"))
-        .replace("</w:settings>", "<w:updateFields w:val=\"true\"/></w:settings>")
+    let track = if tracking.enabled { "<w:trackRevisions/>" } else { "" };
+    let default_author = TrackSettings::default().author;
+    let nondefault_tracking = tracking != &TrackSettings::default();
+    let update = "<w:updateFields w:val=\"true\"/>";
+    let update_before_compat = if nondefault_tracking { update } else { "" };
+    let author = if tracking.author != default_author {
+        format!("<w:docVars><w:docVar w:name=\"PureOffice.RevisionAuthor\" w:val=\"{}\"/></w:docVars>", xml_attr(&tracking.author))
+    } else { String::new() };
+    let settings = SETTINGS
+        .replace("<w:defaultTabStop", &format!("{track}<w:defaultTabStop"))
+        .replace("<w:drawingGridVerticalSpacing", &format!("{eo}<w:drawingGridVerticalSpacing"))
+        .replace("<w:compat>", &format!("{update_before_compat}<w:compat>"))
+        .replace("</w:compat>", &format!("</w:compat>{author}"));
+    if nondefault_tracking { settings } else { settings.replace("</w:settings>", &format!("{update}</w:settings>")) }
 }
 
 /// header1.xml / footer1.xml: a HeaderFooter as one paragraph, `{page}` /
@@ -1515,6 +1598,7 @@ mod tests {
                 Block::new(BlockKind::Divider, RichText::default()),
                 Block::new(BlockKind::Table(Table {
                     col_widths: vec![100., 100.],
+                    col_aligns: vec![],
                     header_rows: 1,
                     header_col: false,
                     rows: vec![
@@ -1563,6 +1647,106 @@ mod tests {
     }
 
     #[test]
+    fn tracking_setting_round_trips_and_explicit_false_is_respected() {
+        let default = SETTINGS.replace("</w:settings>", "<w:updateFields w:val=\"true\"/></w:settings>");
+        assert_eq!(settings_xml(&PageSetup::default(), &TrackSettings::default()), default);
+        let mut doc = Document::default();
+        doc.tracking.enabled = true;
+        doc.tracking.author = "本地 & <评审> \"甲\"".into();
+        let out = export(&doc, &Options::default());
+        let pkg = pureoffice_opc::Package::read(&out.bytes).unwrap();
+        let settings = pkg.text("word/settings.xml").unwrap();
+        assert!(settings.contains("<w:trackRevisions/>"));
+        assert!(settings.contains("</w:compat><w:docVars><w:docVar w:name=\"PureOffice.RevisionAuthor\" w:val=\"本地 &amp; &lt;评审&gt; &quot;甲&quot;\"/></w:docVars>"));
+        assert!(settings.find("</w:compat><w:docVars>").unwrap() < settings.find("<m:mathPr>").unwrap());
+        assert!(settings.find("<w:updateFields").unwrap() < settings.find("<w:compat>").unwrap());
+        assert!(settings.find("<w:trackRevisions").unwrap() < settings.find("<w:defaultTabStop").unwrap());
+        let mut page = PageSetup::default();
+        page.even_odd = true;
+        let ordered = settings_xml(&page, &doc.tracking);
+        assert!(ordered.find("<w:defaultTabStop").unwrap() < ordered.find("<w:evenAndOddHeaders").unwrap());
+        assert!(ordered.find("<w:evenAndOddHeaders").unwrap() < ordered.find("<w:drawingGridVerticalSpacing").unwrap());
+        let default_core = pureoffice_opc::Package::read(&export(&Document::default(), &Options::default()).bytes).unwrap();
+        assert_eq!(pkg.text("docProps/core.xml"), default_core.text("docProps/core.xml"));
+        let imported = import(&out.bytes, &ImportOptions::default()).unwrap();
+        assert!(imported.doc.tracking.enabled);
+        assert_eq!(imported.doc.tracking.author, doc.tracking.author);
+
+        let mut pkg = pureoffice_opc::Package::read(&out.bytes).unwrap();
+        let settings = pkg.text("word/settings.xml").unwrap().replace("<w:trackRevisions/>", "<w:trackRevisions w:val=\"false\"/>");
+        pkg.put("word/settings.xml", settings, None);
+        let imported = import(&pkg.write(), &ImportOptions::default()).unwrap();
+        assert!(!imported.doc.tracking.enabled);
+        assert_eq!(imported.doc.tracking.author, doc.tracking.author);
+    }
+
+    #[test]
+    fn writer_revision_metadata_round_trips_through_docx() {
+        let mut doc = Document::default();
+        doc.tracking.enabled = true;
+        doc.tracking.author = "Local Author".into();
+        let mut text = RichText::default();
+        text.push("删除", Marks { bold: true, tracked: Some(Tracked { kind: TrackKind::Del, id: "73".into(), author: "Local Author".into(), date: "2026-02-03T04:05:06Z".into() }), ..Default::default() });
+        text.push("插入🙂", Marks { italic: true, tracked: Some(Tracked { kind: TrackKind::Ins, id: "74".into(), author: "Local Author".into(), date: "2026-02-03T04:05:07Z".into() }), ..Default::default() });
+        doc.blocks.push(Block::new(BlockKind::Text, text));
+        let bytes = export(&doc, &Options::default()).bytes;
+        let parts = unzip(&bytes);
+        let body = &parts["word/document.xml"];
+        assert!(body.contains("<w:del w:id=\"73\" w:author=\"Local Author\" w:date=\"2026-02-03T04:05:06Z\">"));
+        assert!(body.contains("<w:ins w:id=\"74\" w:author=\"Local Author\" w:date=\"2026-02-03T04:05:07Z\">"));
+        let imported = import(&bytes, &ImportOptions::default()).unwrap();
+        assert!(imported.doc.tracking.enabled);
+        assert_eq!(imported.doc.tracking.author, TrackSettings::default().author);
+        let paragraph = imported.doc.blocks.iter().find(|b| b.text.text == "删除插入🙂").unwrap();
+        let revisions: Vec<_> = paragraph.text.spans().filter_map(|(_, m)| m.tracked.clone()).collect();
+        assert_eq!(revisions, vec![
+            Tracked { kind: TrackKind::Del, id: "73".into(), author: "Local Author".into(), date: "2026-02-03T04:05:06Z".into() },
+            Tracked { kind: TrackKind::Ins, id: "74".into(), author: "Local Author".into(), date: "2026-02-03T04:05:07Z".into() },
+        ]);
+    }
+
+    #[test]
+    fn core_generated_revisions_and_local_author_survive_preserving_docx_saves() {
+        let source_doc = Document { blocks: vec![Block::text("前旧🙂后")], ..Default::default() };
+        let source_bytes = export(&source_doc, &Options::default()).bytes;
+        let source = pureoffice_opc::Package::read(&source_bytes).unwrap();
+        let imported = import(&source_bytes, &ImportOptions::default()).unwrap();
+        let author = "本地 & <评审> \"甲\"";
+        let mut core = crate::editor::core::Core::new(imported.doc);
+        let id = core.doc.blocks[0].id;
+        assert!(core.set_tracking(true, author));
+        core.sel = crate::editor::core::Selection { anchor: crate::editor::core::Pos::new(id, 3), head: crate::editor::core::Pos::new(id, 10) };
+        core.replace_in_block(id, 3..10, "新🙂");
+        let first: Vec<_> = core.text_of(id).unwrap().spans().filter_map(|(_, m)| m.tracked.clone()).collect();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first.iter().map(|t| t.kind).collect::<Vec<_>>(), vec![TrackKind::Del, TrackKind::Ins]);
+        assert!(first.iter().all(|t| t.author == author && t.id.parse::<u64>().is_ok() && t.date.ends_with('Z')));
+
+        let saved = export_preserving(&core.doc, &Options::default(), Some(&source), pureoffice_opc::FileKind::Docx).unwrap();
+        let saved_pkg = pureoffice_opc::Package::read(&saved.bytes).unwrap();
+        let main = saved_pkg.main_part().unwrap();
+        let settings_rel = saved_pkg.rels(&main).into_iter().find(|r| r.short_kind() == "settings").unwrap();
+        assert_ne!(settings_rel.target, "word/settings.xml");
+        let reopened = import(&saved.bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(reopened.doc.tracking.author, author);
+        let reopened_text = &reopened.doc.blocks[0].text;
+        assert_eq!(reopened_text.spans().filter_map(|(_, m)| m.tracked.clone()).collect::<Vec<_>>(), first);
+
+        let mut second = crate::editor::core::Core::new(reopened.doc);
+        let id = second.doc.blocks[0].id;
+        let end = second.text_of(id).unwrap().len();
+        second.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(id, end));
+        second.insert_text("末");
+        let expected: Vec<_> = second.text_of(id).unwrap().spans().filter_map(|(_, m)| m.tracked.clone()).collect();
+        assert_eq!(expected.len(), 3);
+        assert_ne!(expected[1].id, expected[2].id);
+        let saved_again = export_preserving(&second.doc, &Options::default(), Some(&saved_pkg), pureoffice_opc::FileKind::Docx).unwrap();
+        let reopened_again = import(&saved_again.bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(reopened_again.doc.tracking.author, author);
+        assert_eq!(reopened_again.doc.blocks[0].text.spans().filter_map(|(_, m)| m.tracked.clone()).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
     fn exports_omml_equation() {
         // A <latex> inline becomes real OMML structure, not a text shell.
         let mut rich = RichText::plain("前 ");
@@ -1608,6 +1792,34 @@ mod tests {
         let parts = unzip(&out.bytes);
         assert!(parts["word/document.xml"].contains("<w:drawing>") && parts["word/document.xml"].contains("wp:extent"));
         assert!(parts["[Content_Types].xml"].contains("Extension=\"png\""));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inline_imported_image_survives_docx_export_round_trip() {
+        const PNG:&[u8]=&[
+            0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+            0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1F,0x15,0xC4,
+            0x89,0x00,0x00,0x00,0x0D,0x49,0x44,0x41,0x54,0x78,0x9C,0x62,0x00,0x01,0x00,0x00,
+            0x05,0x00,0x01,0x0D,0x0A,0x2D,0xB4,0x00,0x00,0x00,0x00,0x49,0x45,0x4E,0x44,0xAE,0x42,0x60,0x82,
+        ];
+        let root=std::env::temp_dir().join(format!("pureoffice-inline-image-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/pixel.png"),PNG).unwrap();
+        let doc=Document { blocks:vec![Block::new(BlockKind::Image { src_kind:"path".into(),src:"assets/pixel.png".into(),width:Some(1.),height:Some(1.),caption:None,crop:None,wrap:None },RichText::default())],..Default::default() };
+        let input=export(&doc,&Options { library_root:Some(&root),..Default::default() }).bytes;
+        let imported=import(&input,&ImportOptions::default()).unwrap();
+        assert_eq!(imported.missing,0,"{:?}",imported.warnings);
+        let src=imported.doc.blocks.iter().find_map(|b| match &b.kind { BlockKind::Image { src,.. }=>Some(src.clone()), _=>None }).expect("image missing");
+        assert!(src.starts_with("data:image/png;base64,"));
+        let output=export(&imported.doc,&Options::default());
+        assert_eq!(output.missing,0,"{:?}",output.warnings);
+        let package=pureoffice_opc::Package::read(&output.bytes).unwrap();
+        assert_eq!(package.get("word/media/image1.png"),Some(PNG));
+        let round_trip=import(&output.bytes,&ImportOptions::default()).unwrap();
+        assert_eq!(round_trip.missing,0);
+        let round_trip_src=round_trip.doc.blocks.iter().find_map(|b| match &b.kind { BlockKind::Image { src,.. }=>Some(src), _=>None }).expect("round-trip image missing");
+        assert_eq!(round_trip_src,&src);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1758,7 +1970,7 @@ mod tests {
         let doc = &out.doc;
         assert_eq!(doc.comments.len(), 2);
         assert_eq!(doc.comments[0].author, "张三");
-        assert_eq!(doc.comments[0].date, "2026-11-08");
+        assert_eq!(doc.comments[0].date, "2026-11-08T19:00:00Z");
         assert_eq!(doc.comments[0].text, "这条说了什么");
         assert!(!doc.comments[0].resolved);
         assert!(doc.comments[1].resolved);
@@ -1825,6 +2037,24 @@ mod tests {
         let body = &xml["word/document.xml"];
         assert!(body.contains("<w:ins"), "{body}");
         assert!(body.contains("<w:del") && body.contains("w:delText"), "{body}");
+    }
+
+    #[test]
+    fn comments_multiline_and_timestamp_round_trip() {
+        let bytes=mk_docx(&[
+            ("word/document.xml",r#"<w:document xmlns:w="x"><w:body><w:p><w:commentRangeStart w:id="0"/><w:r><w:t>锚点</w:t></w:r><w:commentRangeEnd w:id="0"/></w:p></w:body></w:document>"#),
+            ("word/comments.xml",r#"<w:comments xmlns:w="x"><w:comment w:id="0" w:author="作者😀" w:date="2024-02-29T13:45:32.25+08:00">
+                <w:p><w:r><w:t xml:space="preserve"> 正文一😀</w:t></w:r><w:r><w:br/><w:t>软换行</w:t><w:tab/><w:t>尾</w:t></w:r></w:p>
+                <w:p/><w:p><w:r><w:t xml:space="preserve">第二段 </w:t></w:r></w:p><w:p/>
+            </w:comment><w:comment w:id="1" w:date="2026-11-09T00:00:00Z"><w:p/></w:comment></w:comments>"#),
+        ]);
+        let first=import(&bytes,&ImportOptions::default()).unwrap().doc;
+        assert_eq!(first.comments[0].text," 正文一😀\n软换行\t尾\n\n第二段 \n");
+        assert_eq!(first.comments[0].date,"2024-02-29T13:45:32.25+08:00");
+        assert_eq!(first.comments[0].author,"作者😀");assert_eq!(first.comments[1].text,"");assert_eq!(first.comments[1].date,"2026-11-09");
+        let mut first=first;first.comments[0].resolved=true;
+        let second=import(&export(&first,&Options::default()).bytes,&ImportOptions::default()).unwrap().doc;
+        assert_eq!(first.comments,second.comments);
     }
 
     #[test]
@@ -1908,6 +2138,7 @@ mod tests {
             stroke_w: 1.5,
             shape: crate::model::BoxShape::Ellipse,
             wrap: Some(crate::model::ImageWrap::Square),
+            word_art: None,
         };
         let mut body = RichText::plain("框内 ");
         body.push("加粗", Marks { bold: true, ..Default::default() });
@@ -1936,6 +2167,79 @@ mod tests {
         assert_eq!(t.wrap, Some(crate::model::ImageWrap::Square));
         assert_eq!(back.doc.blocks[0].text.text, "框内 加粗");
         assert!(back.doc.blocks[0].text.spans().any(|(r, m)| &back.doc.blocks[0].text.text[r] == "加粗" && m.bold));
+        assert_eq!(t.word_art, None);
+    }
+
+    #[test]
+    fn word_art_docx_round_trip() {
+        let art = WordArt { fill: ColorName("#AABBCC".into()), outline: Some(ColorName("#112233".into())), outline_width: 2., shadow: true, font_size: 48., ..Default::default() };
+        let tb = TextBox { word_art: Some(art.clone()), ..Default::default() };
+        let mut text = RichText::plain("艺术 ");
+        text.push("加粗", Marks { bold: true, italic: true, ..Default::default() });
+        let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(tb), text)], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let parts = unzip(&bytes);
+        check_xml(&parts);
+        let xml = &parts["word/document.xml"];
+        assert!(xml.contains("xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" mc:Ignorable=\"w14\""), "{xml}");
+        assert!(xml.contains("<w14:textFill><w14:solidFill><w14:srgbClr w14:val=\"AABBCC\""), "{xml}");
+        assert!(xml.contains("<w14:textOutline w14:w=\"19050\"><w14:solidFill><w14:srgbClr w14:val=\"112233\""), "{xml}");
+        assert!(xml.contains("<w14:shadow") && xml.contains("<w:sz w:val=\"72\"/>"), "{xml}");
+        assert!(xml.contains("<w:b/><w:bCs/><w:i/><w:iCs/>"), "{xml}");
+        let back = import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(t) = &back.doc.blocks[0].kind else { panic!("{:?}", back.doc.blocks[0].kind) };
+        assert_eq!(t.word_art, Some(art));
+        assert_eq!(back.doc.blocks[0].text.text, "艺术 加粗");
+        assert!(back.doc.blocks[0].text.spans().any(|(r, m)| &back.doc.blocks[0].text.text[r] == "加粗" && m.bold && m.italic));
+        let plain = Document { blocks: vec![Block::new(BlockKind::TextBox(TextBox::default()), RichText::plain("普通"))], ..Default::default() };
+        let plain_bytes = export(&plain, &Options::default()).bytes;
+        let plain_xml = &unzip(&plain_bytes)["word/document.xml"];
+        assert!(!plain_xml.contains("w14:") && !plain_xml.contains("mc:Ignorable"), "{plain_xml}");
+        let plain_back = import(&plain_bytes, &ImportOptions::default()).unwrap();
+        assert!(matches!(&plain_back.doc.blocks[0].kind, BlockKind::TextBox(t) if t.word_art.is_none()));
+    }
+
+    #[test]
+    fn word_art_advanced_native_and_docxml_round_trip() {
+        for warp in [WordArtWarp::CurveUp,WordArtWarp::CurveDown,WordArtWarp::Wave,WordArtWarp::Inflate,WordArtWarp::Deflate] {
+            let art=WordArt {fill:ColorName("#1848A0".into()),gradient:Some(ColorName("#CA3465".into())),outline:Some(ColorName("#162E40".into())),glow:Some(ColorName("#8CAAEE".into())),reflection:true,shadow:true,warp,warp_amount:Some(0.15),warp_shift:if warp==WordArtWarp::Wave {0.05} else {0.},..Default::default()};
+            let doc=Document {blocks:vec![Block::new(BlockKind::TextBox(TextBox {word_art:Some(art.clone()),w:Some(320.),h:Some(90.),..Default::default()}),RichText::plain("艺术字 Wave"))],..Default::default()};
+            let canonical=crate::docxml::serialize(&doc); let parsed=crate::docxml::parse(&canonical).unwrap(); assert_eq!(crate::docxml::serialize(&parsed),canonical);
+            let bytes=export(&doc,&Options::default()).bytes; let parts=unzip(&bytes); check_xml(&parts); let xml=&parts["word/document.xml"];
+            for tag in ["w14:gradFill","w14:glow","w14:reflection","w14:textOutline","w14:shadow",warp.name()] {assert!(xml.contains(tag),"{tag}: {xml}");}
+            assert!(xml.contains("w14:ang=\"5400000\"")); assert!(xml.contains("fmla=\"val 15000\""));
+            let imported=import(&bytes,&ImportOptions::default()).unwrap(); let BlockKind::TextBox(tb)=&imported.doc.blocks[0].kind else {panic!()}; assert_eq!(tb.word_art,Some(art)); assert_eq!(imported.doc.blocks[0].text.plain_text(),"艺术字 Wave");
+            let again=export(&imported.doc,&Options::default()).bytes; let again=import(&again,&ImportOptions::default()).unwrap(); let BlockKind::TextBox(tb2)=&again.doc.blocks[0].kind else {panic!()}; assert_eq!(tb2.word_art,tb.word_art);
+        }
+    }
+
+    #[test]
+    fn word_art_named_ink_agrees_with_native_color() {
+        for name in ["blue","purple","orange","#123456","invalid"] {
+            assert_eq!(color_hex(name),hex6(crate::wordart::ink(name))); assert_eq!(crate::wordart::ink(name).a,1.);
+        }
+    }
+
+    #[test]
+    fn word_art_round_trip_keeps_blank_paragraphs_without_drawing_or_break_wrappers() {
+        let tb=TextBox {w:Some(320.),h:Some(90.),word_art:Some(WordArt {warp:WordArtWarp::CurveUp,gradient:Some(ColorName("#935AF6".into())),reflection:true,..Default::default()}),..Default::default()};
+        let mut doc=Document {blocks:vec![
+            Block::text(""),
+            Block::new(BlockKind::TextBox(tb),RichText::plain("Office 艺术字 QA")),
+            Block::text(""),
+            Block::new(BlockKind::PageBreak,RichText::default()),
+            Block::text(""),
+            Block::new(BlockKind::Section {setup:Box::default(),raw:String::new()},RichText::default()),
+            Block::text("末尾"),
+            Block::text(""),
+        ],..Default::default()};
+        let kinds:Vec<_>=doc.blocks.iter().map(|b| std::mem::discriminant(&b.kind)).collect();
+        let texts:Vec<_>=doc.blocks.iter().map(|b| b.text.plain_text()).collect();
+        for _ in 0..2 {
+            doc=import(&export(&doc,&Options::default()).bytes,&ImportOptions::default()).unwrap().doc;
+            assert_eq!(doc.blocks.iter().map(|b| std::mem::discriminant(&b.kind)).collect::<Vec<_>>(),kinds);
+            assert_eq!(doc.blocks.iter().map(|b| b.text.plain_text()).collect::<Vec<_>>(),texts);
+        }
     }
 
     /// VML-only 文本框 (Word older path): v:shape + v:textbox.
@@ -2038,8 +2342,11 @@ mod tests {
         // Round-trip: nested children preserved.
         let back = import(&bytes, &ImportOptions::default()).unwrap();
         let top = &back.doc.blocks;
-        assert_eq!(top.len(), 2);
-        let kids = &top[0].children;
+        assert_eq!(top.len(), 3);
+        assert!(matches!(top[0].kind, BlockKind::Text) && top[0].text.is_empty());
+        assert_eq!(top[1].text.plain_text(), "一级");
+        assert_eq!(top[2].text.plain_text(), "一级二");
+        let kids = &top[1].children;
         assert_eq!(kids.len(), 2);
         assert!(matches!(kids[0].kind, BlockKind::Bullet));
         assert_eq!(kids[1].children.len(), 1, "三级 nested");

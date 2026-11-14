@@ -4,6 +4,10 @@ use crate::model::*;
 
 /// A table block from rows of cell text (a cell's `\n` separates paragraphs).
 pub fn table_block(rows: Vec<Vec<String>>) -> Block {
+    rich_table_block(rows.into_iter().map(|r|r.into_iter().map(RichText::plain).collect()).collect())
+}
+
+pub(crate) fn rich_table_block(rows: Vec<Vec<RichText>>) -> Block {
     let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
     let rows: Vec<Vec<TableCell>> = rows
         .into_iter()
@@ -12,7 +16,11 @@ pub fn table_block(rows: Vec<Vec<String>>) -> Block {
                 .into_iter()
                 .map(|t| {
                     let mut c = TableCell::empty();
-                    c.blocks = t.split('\n').map(Block::text).collect();
+                    let mut start=0;
+                    c.blocks=t.text.split('\n').map(|line| {
+                        let part=t.slice(start..start+line.len());start+=line.len()+1;
+                        Block::new(BlockKind::Text,part)
+                    }).collect();
                     c
                 })
                 .collect();
@@ -20,7 +28,7 @@ pub fn table_block(rows: Vec<Vec<String>>) -> Block {
             cells
         })
         .collect();
-    let mut t = Table { col_widths: vec![Table::DEFAULT_WIDTH; ncols], header_rows: 0, header_col: false, rows };
+    let mut t = Table { col_widths: vec![Table::DEFAULT_WIDTH; ncols], col_aligns: vec![], header_rows: 0, header_col: false, rows };
     t.repair();
     Block::new(BlockKind::Table(t), RichText::default())
 }

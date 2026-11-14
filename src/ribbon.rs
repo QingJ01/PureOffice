@@ -204,7 +204,7 @@ impl<V: 'static> Ribbon<V> {
 
     /// Run command `id` as a single click (search results).
     pub fn run(&self, id: &str, view: &mut V, window: &mut Window, cx: &mut Context<V>) {
-        if let Some(c) = self.commands().into_iter().find(|c| c.id == id && c.enabled.as_ref().is_none_or(|f| f(view))) {
+        if let Some(c) = self.commands().into_iter().find(|c| c.id == id && command_enabled(&c.enabled, view)) {
             (c.run)(view, 1, window, cx);
         }
     }
@@ -226,6 +226,14 @@ impl<V: 'static> Ribbon<V> {
         }
         out
     }
+}
+
+fn command_enabled<V>(enabled: &Option<Check<V>>, view: &V) -> bool {
+    enabled.as_ref().is_none_or(|f| f(view))
+}
+
+fn menu_open<V>(cmd: &Cmd<V>, open: Option<&'static str>, view: &V) -> bool {
+    command_enabled(&cmd.enabled, view) && open == Some(cmd.id)
 }
 
 const TABS_H: f32 = 36.;
@@ -455,7 +463,7 @@ enum Kind {
 
 fn cmd_el<V: Render + 'static>(x: &Cmd<V>, kind: Kind, view: &V, cx: &mut Context<V>) -> AnyElement {
     let on = x.on.as_ref().is_some_and(|f| f(view));
-    let enabled = x.enabled.as_ref().is_none_or(|f| f(view));
+    let enabled = command_enabled(&x.enabled, view);
     let run = x.run.clone();
     let label = x.label();
     let el = match kind {
@@ -472,6 +480,7 @@ fn cmd_el<V: Render + 'static>(x: &Cmd<V>, kind: Kind, view: &V, cx: &mut Contex
             .child(fluent::icon(x.icon, 18., if enabled { fluent::text() } else { fluent::text_disabled() }))
             .when(kind == Kind::Small, |d| d.child(div().text_size(px(12.)).whitespace_nowrap().text_color(if enabled { fluent::text() } else { fluent::text_disabled() }).child(crate::ui::ui_text(label)))),
     };
+    let el = el.debug_selector(|| x.id.to_string());
     let tip = match kind {
         Kind::Icon => label,
         _ => "",
@@ -525,16 +534,20 @@ fn big_button(id: SharedString, icon: &'static str, label: &'static str, caret: 
 
 /// The dropdown under a menu or combo: a window-wide backdrop that closes
 /// it on any click outside, then the panel itself.
-fn dropdown<V: Render + 'static>(items: &Items<V>, min_w: f32, env: Env<V>, view: &V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
+fn dropdown<V: Render + 'static>(items: &Items<V>, min_w: f32, env: Env<V>, enabled: Option<Check<V>>, view: &V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
     let items = items(view);
     let state = env.state;
+    let owner=cx.entity_id();
     let vp = window.viewport_size();
     let close = move |v: &mut V, cx: &mut Context<V>| {
         state(v).open_menu = None;
         cx.notify();
     };
     let backdrop = deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(
-        div().id("rb-backdrop").occlude().w(vp.width).h(vp.height).on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| close(v, cx))),
+        div().id("rb-backdrop").occlude().w(vp.width).h(vp.height).on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| {
+            close(v,cx);
+            crate::office::restore_editor_focus_if_orphaned(w,owner,cx);
+        })),
     ))
     .with_priority(1);
     let swatches: Vec<AnyElement> = items
@@ -543,6 +556,7 @@ fn dropdown<V: Render + 'static>(items: &Items<V>, min_w: f32, env: Env<V>, view
         .filter_map(|(i, it)| {
             let c = it.swatch?;
             let run = it.run.clone();
+            let enabled = enabled.clone();
             Some(
                 div()
                     .id(("rb-sw", i))
@@ -555,7 +569,8 @@ fn dropdown<V: Render + 'static>(items: &Items<V>, min_w: f32, env: Env<V>, view
                     .hover(|d| d.border_color(fluent::text()))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         close(v, cx);
-                        run(v, 1, w, cx)
+                        if command_enabled(&enabled, v) { run(v, 1, w, cx); }
+                        crate::office::restore_editor_focus_if_orphaned(w,owner,cx);
                     }))
                     .into_any_element(),
             )
@@ -567,6 +582,7 @@ fn dropdown<V: Render + 'static>(items: &Items<V>, min_w: f32, env: Env<V>, view
         .filter(|(_, it)| it.swatch.is_none())
         .map(|(i, it)| {
             let run = it.run.clone();
+            let enabled = enabled.clone();
             div()
                 .id(("rb-it", i))
                 .h(px(28.))
@@ -581,7 +597,8 @@ fn dropdown<V: Render + 'static>(items: &Items<V>, min_w: f32, env: Env<V>, view
                 .child(div().text_size(px(13.)).whitespace_nowrap().text_color(fluent::text()).when_some(it.font, |d, f| d.font_family(f)).child(it.label.clone()))
                 .on_click(cx.listener(move |v, _, w, cx| {
                     close(v, cx);
-                    run(v, 1, w, cx)
+                    if command_enabled(&enabled, v) { run(v, 1, w, cx); }
+                    crate::office::restore_editor_focus_if_orphaned(w,owner,cx);
                 }))
                 .into_any_element()
         })
@@ -609,9 +626,9 @@ fn dropdown<V: Render + 'static>(items: &Items<V>, min_w: f32, env: Env<V>, view
     div().child(backdrop).child(panel).into_any_element()
 }
 
-fn caret<V: Render + 'static>(id: &'static str, h: f32, env: Env<V>, cx: &mut Context<V>) -> Stateful<Div> {
+fn caret<V: Render + 'static>(id: &'static str, h: f32, env: Env<V>, enabled: bool, gate: Option<Check<V>>, cx: &mut Context<V>) -> Stateful<Div> {
     let state = env.state;
-    div()
+    let d = div()
         .id(SharedString::from(format!("{id}-caret")))
         .h(px(h))
         .w(px(14.))
@@ -619,24 +636,28 @@ fn caret<V: Render + 'static>(id: &'static str, h: f32, env: Env<V>, cx: &mut Co
         .items_center()
         .justify_center()
         .rounded(px(4.))
-        .cursor_pointer()
-        .hover(|d| d.bg(fluent::hover()))
-        .child(fluent::icon("chevron_down", 10., fluent::text_secondary()))
-        .on_click(cx.listener(move |v, _, _, cx| {
-            state(v).open_menu = Some(id);
-            cx.notify();
-        }))
+        .child(fluent::icon("chevron_down", 10., if enabled { fluent::text_secondary() } else { fluent::text_disabled() }));
+    if enabled {
+        d.cursor_pointer()
+            .hover(|d| d.bg(fluent::hover()))
+            .on_click(cx.listener(move |v, _, _, cx| {
+                if command_enabled(&gate, v) {
+                    state(v).open_menu = Some(id);
+                    cx.notify();
+                }
+            }))
+    } else { d }
 }
 
 fn menu_el<V: Render + 'static>(cmd: &Cmd<V>, items: &Items<V>, big: bool, env: Env<V>, view: &V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
     let face = cmd_el(cmd, if big { Kind::Big } else { Kind::Icon }, view, cx);
-    let open = env.open == Some(cmd.id);
+    let open = menu_open(cmd, env.open, view);
     let mut d = div().relative().flex().items_center().child(face);
     if !env.nested {
-        d = d.child(caret(cmd.id, if big { 70. } else { 26. }, env, cx));
+        d = d.child(caret(cmd.id, if big { 70. } else { 26. }, env, command_enabled(&cmd.enabled, view), cmd.enabled.clone(), cx));
     }
     if open {
-        d = d.child(div().absolute().left_0().top(relative(1.)).child(dropdown(items, 120., env, view, window, cx)));
+        d = d.child(div().absolute().left_0().top(relative(1.)).child(dropdown(items, 120., env, cmd.enabled.clone(), view, window, cx)));
     }
     d.into_any_element()
 }
@@ -668,6 +689,26 @@ fn combo_el<V: Render + 'static>(id: &'static str, width: f32, value: String, it
                     }))
                 }),
         )
-        .when(open, |d| d.child(dropdown(items, width, env, view, window, cx)))
+        .when(open, |d| d.child(dropdown(items, width, env, None, view, window, cx)))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cmd, command_enabled, menu_open};
+
+    #[test]
+    fn split_menu_gate_blocks_open_and_dispatch_when_disabled() {
+        let cmd = Cmd::new("menu", "菜单", "Menu", "play", |_, _, _| {}).enabled(|v: &bool| *v);
+        let open = Some("menu");
+        let mut editable = true;
+        assert!(menu_open(&cmd, open, &editable));
+        assert!(command_enabled(&cmd.enabled, &editable));
+        editable = false;
+        assert!(!menu_open(&cmd, open, &editable));
+        assert!(!command_enabled(&cmd.enabled, &editable));
+
+        let always_enabled = Cmd::new("always", "始终", "Always", "play", |_, _, _| {});
+        assert!(menu_open(&always_enabled, Some("always"), &editable));
+    }
 }

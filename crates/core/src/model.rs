@@ -116,6 +116,18 @@ pub enum TrackKind {
     Del,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackSettings {
+    pub enabled: bool,
+    pub author: String,
+}
+
+impl Default for TrackSettings {
+    fn default() -> Self {
+        Self { enabled: false, author: "Local Author".into() }
+    }
+}
+
 /// An inline object. `xml` is its element exactly as read or as
 /// `docxml::to_inline` wrote it, and is what gets saved, so attributes we
 /// don't model survive; `kind` is what it means, parsed once on load.
@@ -528,6 +540,7 @@ impl TableCell {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
     pub col_widths: Vec<f32>,
+    pub col_aligns: Vec<Option<Align>>,
     pub header_rows: usize,
     /// The first column is a header column (标题列).
     pub header_col: bool,
@@ -571,6 +584,10 @@ impl Table {
     pub fn repair(&mut self) {
         let n = self.rows.iter().map(|r| r.len()).max().unwrap_or(0).max(self.col_widths.len()).max(1);
         self.col_widths.resize(n, Self::DEFAULT_WIDTH);
+        if !self.col_aligns.is_empty() {
+            self.col_aligns.resize(n, None);
+            if self.col_aligns.iter().all(Option::is_none) { self.col_aligns.clear(); }
+        }
         if self.rows.is_empty() {
             self.rows.push(vec![]);
         }
@@ -606,6 +623,41 @@ impl Table {
             }
         }
         self.header_rows = self.header_rows.min(nrows);
+    }
+
+    fn uniform_column_align(&self, col: usize) -> Option<Align> {
+        let mut align = None;
+        for row in &self.rows {
+            let Some(cell) = row.get(col) else { continue };
+            if cell.is_covered() { continue; }
+            for block in &cell.blocks {
+                if align.is_some_and(|a| a != block.align) { return None; }
+                align = Some(block.align);
+            }
+        }
+        align
+    }
+
+    pub fn markdown_column_align(&self, col: usize) -> Option<Align> {
+        match self.uniform_column_align(col)? {
+            Align::Left if self.col_aligns.get(col).copied().flatten() == Some(Align::Left) => Some(Align::Left),
+            Align::Center => Some(Align::Center),
+            Align::Right => Some(Align::Right),
+            _ => None,
+        }
+    }
+
+    pub fn sync_col_aligns(&mut self) {
+        let old = std::mem::take(&mut self.col_aligns);
+        let aligns: Vec<Option<Align>> = (0..self.ncols()).map(|col| {
+            match self.uniform_column_align(col) {
+                Some(Align::Left) if old.get(col).copied().flatten().is_some() => Some(Align::Left),
+                Some(Align::Center) => Some(Align::Center),
+                Some(Align::Right) => Some(Align::Right),
+                _ => None,
+            }
+        }).collect();
+        if aligns.iter().any(Option::is_some) { self.col_aligns = aligns; }
     }
 
     /// Visible cells as `(top, left, rowspan, colspan, cell)`.
@@ -644,6 +696,11 @@ impl Table {
 
     /// A new empty row before row `at`; cells merged across that boundary grow.
     pub fn insert_row(&mut self, at: usize) {
+        let at = at.min(self.rows.len());
+        let reference = if at > 0 { self.rows.get(at - 1) } else { self.rows.first() };
+        let aligns: Vec<Align> = (0..self.ncols()).map(|col| {
+            reference.and_then(|row| row.get(col)).and_then(|cell| cell.blocks.first()).map(|block| block.align).or_else(|| self.col_aligns.get(col).copied().flatten()).unwrap_or(Align::Left)
+        }).collect();
         let nrows = self.rows.len() + 1;
         let cells = self.take_cells().into_iter().map(|(r, c, rs, cs, cell)| {
             let (top, end) = (r + (r >= at) as usize, r + rs + (r + rs > at) as usize);
@@ -651,6 +708,13 @@ impl Table {
         });
         let cells = cells.collect();
         self.put_cells(nrows, cells);
+        if let Some(row) = self.rows.get_mut(at) {
+            for (col, cell) in row.iter_mut().enumerate() {
+                if !cell.is_covered() {
+                    for block in &mut cell.blocks { block.align = aligns.get(col).copied().unwrap_or(Align::Left); }
+                }
+            }
+        }
     }
 
     /// A new empty column before column `at` (default width).
@@ -662,6 +726,7 @@ impl Table {
             (r, left, rs, end - left, cell)
         });
         let cells = cells.collect();
+        if !self.col_aligns.is_empty() { self.col_aligns.insert(at, None); }
         self.col_widths.insert(at, Self::DEFAULT_WIDTH);
         self.put_cells(nrows, cells);
     }
@@ -695,6 +760,7 @@ impl Table {
             (r, left, rs, end.saturating_sub(left), cell)
         });
         let cells = cells.collect();
+        if !self.col_aligns.is_empty() { self.col_aligns.drain(a..b); }
         self.col_widths.drain(a..b);
         self.put_cells(nrows, cells);
     }
@@ -710,6 +776,7 @@ impl Table {
 
     pub fn move_cols(&mut self, range: std::ops::Range<usize>, to: usize) {
         let order = reordered(self.col_widths.len(), range, to);
+        if !self.col_aligns.is_empty() { self.col_aligns = order.iter().map(|&i| self.col_aligns.get(i).copied().flatten()).collect(); }
         self.col_widths = order.iter().map(|&i| self.col_widths[i]).collect();
         for row in &mut self.rows {
             *row = permute(std::mem::take(row), &order);
@@ -773,14 +840,17 @@ impl Table {
 
     /// Splits the merged cell at `(r, c)`; its content stays in the first slot.
     pub fn unmerge(&mut self, r: usize, c: usize) {
-        let cell = &mut self.rows[r][c];
-        let (rs, cs) = (cell.rowspan as usize, cell.colspan as usize);
-        cell.rowspan = 1;
-        cell.colspan = 1;
+        let (rs, cs) = { let cell = &self.rows[r][c]; (cell.rowspan as usize, cell.colspan as usize) };
+        let aligns: Vec<Align> = (c..c + cs).map(|col| {
+            self.rows.iter().find_map(|row| row.get(col).filter(|cell| !cell.is_covered()).and_then(|cell| cell.blocks.first()).map(|block| block.align)).or_else(|| self.col_aligns.get(col).copied().flatten()).unwrap_or(Align::Left)
+        }).collect();
+        self.rows[r][c].rowspan = 1;
+        self.rows[r][c].colspan = 1;
         for row in self.rows.iter_mut().skip(r).take(rs) {
-            for slot in row.iter_mut().skip(c).take(cs) {
+            for (col_index, slot) in row.iter_mut().enumerate().skip(c).take(cs) {
                 if slot.is_covered() {
                     *slot = TableCell::empty();
+                    for block in &mut slot.blocks { block.align = aligns[col_index - c]; }
                 }
             }
         }
@@ -938,12 +1008,43 @@ pub struct TextBox {
     pub shape: BoxShape,
     /// Floating wrap like an Image (`wp:anchor`); `None` = 嵌入型.
     pub wrap: Option<ImageWrap>,
+    pub word_art: Option<WordArt>,
 }
 
 impl Default for TextBox {
     fn default() -> Self {
-        TextBox { w: Some(200.), h: Some(80.), fill: None, stroke: None, stroke_w: 1., shape: BoxShape::Rect, wrap: None }
+        TextBox { w: Some(200.), h: Some(80.), fill: None, stroke: None, stroke_w: 1., shape: BoxShape::Rect, wrap: None, word_art: None }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordArt {
+    pub fill: ColorName,
+    pub outline: Option<ColorName>,
+    pub outline_width: f32,
+    pub shadow: bool,
+    /// Text size in px.
+    pub font_size: f32,
+    pub gradient: Option<ColorName>,
+    pub warp: WordArtWarp,
+    pub warp_amount: Option<f32>,
+    pub warp_shift: f32,
+    pub glow: Option<ColorName>,
+    pub reflection: bool,
+}
+
+impl Default for WordArt {
+    fn default() -> Self { Self {fill:ColorName("blue".into()),outline:None,outline_width:1.,shadow:false,font_size:32.,gradient:None,warp:WordArtWarp::None,warp_amount:None,warp_shift:0.,glow:None,reflection:false} }
+}
+impl WordArt {
+    pub fn advanced(&self) -> bool {self.warp!=WordArtWarp::None || self.gradient.is_some() || self.glow.is_some() || self.reflection}
+}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum WordArtWarp { #[default] None, CurveUp, CurveDown, Wave, Inflate, Deflate }
+impl WordArtWarp {
+    pub fn name(self) -> &'static str {match self {Self::None=>"textNoShape",Self::CurveUp=>"textCurveUp",Self::CurveDown=>"textCurveDown",Self::Wave=>"textWave1",Self::Inflate=>"textInflate",Self::Deflate=>"textDeflate"}}
+    pub fn of(s:&str) -> Option<Self> {match s {"textNoShape"|"textPlain"=>Some(Self::None),"textCurveUp"=>Some(Self::CurveUp),"textCurveDown"=>Some(Self::CurveDown),"textWave1"=>Some(Self::Wave),"textInflate"=>Some(Self::Inflate),"textDeflate"=>Some(Self::Deflate),_=>None}}
+    pub fn adjustment(self) -> (f32,f32) {match self {Self::CurveUp|Self::CurveDown=>(0.45977,0.56338),Self::Wave=>(0.125,0.2),Self::Inflate=>(0.1875,0.2),Self::Deflate=>(0.1875,0.375),Self::None=>(0.,0.)}}
 }
 
 /// Preset shapes we draw + round-trip (`a:prstGeom` / VML `o:shapeType` or
@@ -1130,6 +1231,7 @@ pub struct Document {
     /// `Marks::comment`. Kept on the document (not Meta) so it travels with
     /// DocxXML round-trips, history snapshots and DOCX export.
     pub comments: Vec<Comment>,
+    pub tracking: TrackSettings,
 }
 
 /// 批注: one margin note anchored to a run of text.
@@ -1138,7 +1240,7 @@ pub struct Comment {
     /// Anchor id (`Marks::comment`); unique inside one document.
     pub id: String,
     pub author: String,
-    /// Display date as the 新建批注 dialog produced it (e.g. `2025-01-31`).
+    /// A date-only value from the dialog or an imported ISO timestamp.
     pub date: String,
     pub text: String,
     /// 已解决: the strip keeps it (grey) until 删除 removes the anchor too.
@@ -1167,6 +1269,7 @@ impl Default for Document {
             cover: None,
             blocks: vec![Block::text("")],
             comments: vec![],
+            tracking: TrackSettings::default(),
         }
     }
 }
@@ -1394,7 +1497,7 @@ mod tests {
         let rows = (0..nr)
             .map(|r| (0..nc).map(|c| TableCell { blocks: vec![Block::text(&format!("{r}{c}"))], ..TableCell::empty() }).collect())
             .collect();
-        Table { col_widths: vec![100.; nc], header_rows: 0, header_col: false, rows }
+        Table { col_widths: vec![100.; nc], col_aligns: vec![], header_rows: 0, header_col: false, rows }
     }
 
     fn text(t: &Table, r: usize, c: usize) -> String {

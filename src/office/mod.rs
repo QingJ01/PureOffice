@@ -13,6 +13,8 @@
 //! PrevTab, NextTab, CloseTab, ImportDocx, ExportPdf, …`.
 
 mod chrome;
+mod focus;
+pub(crate) use focus::{restore_editor_focus,restore_editor_focus_if_orphaned};
 mod handle;
 pub use handle::{Doc, DocHandle, open_doc};
 #[allow(dead_code)]
@@ -22,12 +24,13 @@ pub use stub::StubDoc;
 
 use crate::theme::{self, Theme, craft, c};
 use crate::fluent;
-use crate::ui::{TipExt, TitleBarExt, icon, ui_text};
+use crate::ui::{TipExt, TitleBarExt, ui_text};
 use gpui::{prelude::FluentBuilder, *};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 /// Shown in the tab strip's trailing corner and on the About card.
@@ -80,7 +83,6 @@ actions!(
         ToggleFullScreen,
         CloseWindow,
         About,
-        Quit,
         /// 帮助菜单: 欢迎页（首页）.
         ShowWelcome,
         /// 帮助菜单: 键盘快捷键清单.
@@ -116,7 +118,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action(tr("隐藏其他", "Hide Others"), HideOthers),
                 MenuItem::action(tr("全部显示", "Show All"), ShowAll),
                 MenuItem::separator(),
-                MenuItem::action(tr("退出 PureOffice", "Quit PureOffice"), Quit),
+                quit_menu_item(),
             ],
         },
         Menu {
@@ -213,6 +215,9 @@ pub fn set_menus(cx: &mut App) {
 /// `key_context("Office")`; editor-context keys stay with the views.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("secondary-z", crate::editor::keymap::Undo, Some(SLIDES_HISTORY_KEY_CONTEXT)),
+        KeyBinding::new("secondary-shift-z", crate::editor::keymap::Redo, Some(SLIDES_HISTORY_KEY_CONTEXT)),
+        KeyBinding::new("secondary-y", crate::editor::keymap::Redo, Some(SLIDES_HISTORY_KEY_CONTEXT)),
         KeyBinding::new("cmd-n", NewDoc, Some("Office")),
         KeyBinding::new("cmd-o", OpenDoc, Some("Office")),
         KeyBinding::new("cmd-s", SaveDoc, Some("Office")),
@@ -231,14 +236,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &CloseWindow, cx| {
-        if let Some(window) = cx.windows().first().copied() {
-            // Key dispatch already borrows the window; close after it returns.
-            cx.defer(move |cx| {
-                let _ = cx.update_window(window, |_, window, _| window.remove_window());
-            });
-        }
-    });
+    cx.on_action(|_: &CloseWindow, cx| request_close_active_window(cx));
 }
 
 /// Paths handed to the app outside a running window (Finder open, second
@@ -262,11 +260,24 @@ pub enum DocOpen {
     /// A file on disk (.docx, .md, .txt, .xml — the view decides what it can
     /// actually import).
     File(PathBuf),
+    /// A decrypted OOXML file. Its component and source identity were
+    /// determined from the bytes read from the encrypted source handle.
+    DecryptedFile { path: PathBuf, bytes: Arc<Vec<u8>>, kind: pureoffice_opc::FileKind, family: pureoffice_opc::Family, origin: crate::crypt::FileIdentity },
     /// A crash/auto backup from [`recovery_dir`].
     Backup(BackupMeta, Vec<u8>),
     /// 打印预览: raw PDF bytes rendered by `PdfView` inside the preview
     /// overlay — never backed up, never a file tab.
     Preview { title: String, bytes: Vec<u8> },
+}
+
+fn decrypted_family(kind:pureoffice_opc::FileKind)->Result<pureoffice_opc::Family,pureoffice_opc::crypto::CryptoError> {
+    use pureoffice_opc::{Family,FileKind::*};
+    match kind {
+        Docx|Docm|Dotx|Dotm=>Ok(Family::Writer),
+        Xlsx|Xlsm|Xltx=>Ok(Family::Sheet),
+        Pptx|Pptm|Potx|Ppsx=>Ok(Family::Slides),
+        _=>Err(pureoffice_opc::crypto::CryptoError::Unsupported("decrypted content is not a supported OOXML document".into())),
+    }
 }
 
 impl DocOpen {
@@ -278,14 +289,41 @@ impl DocOpen {
             DocOpen::File(p) => {
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
                 let head = std::fs::File::open(p).ok().map(|f| { let mut b = vec![]; let _ = std::io::Read::read_to_end(&mut std::io::Read::take(f, 1 << 20), &mut b); b }).unwrap_or_default();
-                let kind = match FileKind::from_ext(ext) { k @ (FileKind::Markdown | FileKind::Csv | FileKind::Tsv | FileKind::Pdf) => k, _ if head.starts_with(b"PK") => { let all = std::fs::read(p).unwrap_or_default(); pureoffice_opc::sniff(&all, ext) } _ => pureoffice_opc::sniff(&head, ext) };
+                let kind = if head.starts_with(b"PK") { let all=std::fs::read(p).unwrap_or_default(); pureoffice_opc::sniff(&all,ext) } else { pureoffice_opc::sniff(&head,ext) };
                 kind.family().unwrap_or(Family::Writer)
             }
+            DocOpen::DecryptedFile { family, .. } => *family,
             DocOpen::New(f) => *f,
             DocOpen::Preview { .. } => Family::Pdf,
-            DocOpen::Backup(m, _) => FileKind::from_ext(&m.kind).family().unwrap_or(Family::Writer),
+            DocOpen::Backup(m, _) => if m.kind=="md-recovery" { Family::Markdown } else { FileKind::from_ext(&m.kind).family().unwrap_or(Family::Writer) },
             _ => Family::Writer,
         }
+    }
+}
+
+pub(crate) fn read_docopen_file(open: &DocOpen) -> std::io::Result<(PathBuf, crate::crypt::OpenedBytes)> {
+    match open {
+        DocOpen::File(path) => Ok((path.clone(), crate::crypt::read(path)?)),
+        DocOpen::DecryptedFile { path, bytes, kind, origin, .. } => Ok((path.clone(), crate::crypt::OpenedBytes { bytes: bytes.clone(), protected_origin: Some(origin.clone()), kind: Some(*kind) })),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "document source is not a file")),
+    }
+}
+
+fn valid_backup(kind: &str, title: &str, bytes: &[u8]) -> bool {
+    use pureoffice_opc::FileKind as K;
+    match kind {
+        "writer-recovery"=>pureoffice_core::recovery::read_writer(bytes).is_ok(),
+        "md-recovery"=>crate::mdview::read_recovery(bytes).is_ok(),
+        "md"=>std::str::from_utf8(bytes).is_ok(),
+        "xlsx"|"xlsm"|"xltx"=> {
+            let actual=pureoffice_opc::sniff(bytes,kind);
+            matches!(actual,K::Xlsx|K::Xlsm|K::Xltx)&&pureoffice_sheet::Workbook::open(bytes,actual,title).is_ok()
+        }
+        "pptx"|"pptm"|"potx"|"ppsx"=> {
+            matches!(pureoffice_opc::sniff(bytes,kind),K::Pptx|K::Pptm|K::Potx|K::Ppsx)&&pureoffice_slides::Presentation::open(bytes).is_ok()
+        }
+        "pdf"=>pureoffice_pdf::Pdf::open(bytes.to_vec()).is_ok(),
+        _=>std::str::from_utf8(bytes).ok().is_some_and(|s|crate::docxml::parse(s).is_ok()),
     }
 }
 
@@ -302,6 +340,15 @@ pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
     fn path(&self) -> Option<PathBuf>;
     /// Unsaved edits; drives the tab dot and the quit prompt.
     fn dirty(&self, cx: &App) -> bool;
+    fn modal_open(&self, _cx: &App) -> bool { false }
+    /// Whether this document saves in a format that can carry an open
+    /// password (the OOXML family); drives the title bar's lock button.
+    fn can_encrypt(&self, _cx: &App) -> bool { false }
+    /// Whether an open password is set for the next save.
+    fn encrypted(&self, _cx: &App) -> bool { false }
+    fn recovery_sensitive(&self, cx: &App) -> bool { self.encrypted(cx) }
+    /// Set or clear (None) the open password used by the next save.
+    fn set_password(&mut self, _password: Option<String>, _cx: &mut Context<Self>) {}
     /// 保存 ⌘S. `as_copy` forces a new file (另存为). The view owns the save
     /// prompt; emit [`DocViewEvent::Saved`] on success.
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>);
@@ -395,6 +442,8 @@ pub enum DocViewEvent {
 /// `writer::WriterView` maps these to its real actions once it exists.
 #[derive(Clone, Copy, Debug)]
 pub enum DocCommand {
+    Undo,
+    Redo,
     Find,
     Replace,
     DocInfo,
@@ -410,6 +459,23 @@ pub enum DocCommand {
     ExportPdf,
 }
 
+const SLIDES_HISTORY_KEY_CONTEXT:&str="Office && SlidesHistory";
+
+fn office_key_context(family:Option<pureoffice_opc::Family>)->&'static str {
+    if family==Some(pureoffice_opc::Family::Slides) {"Office SlidesHistory"} else {"Office"}
+}
+
+fn dispatch_history_shortcut(family:Option<pureoffice_opc::Family>,shell_input_focused:bool,redo:bool,dispatch:impl FnOnce(DocCommand))->bool {
+    if shell_input_focused {return false;}
+    let command=match (family,redo) {
+        (Some(pureoffice_opc::Family::Slides),false)=>DocCommand::Undo,
+        (Some(pureoffice_opc::Family::Slides),true)=>DocCommand::Redo,
+        _=>return false,
+    };
+    dispatch(command);
+    true
+}
+
 /// One row of `recent.json`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RecentDoc {
@@ -418,19 +484,7 @@ pub struct RecentDoc {
     pub opened: u64,
 }
 
-/// One recoverable backup: `doc-<n>.json` (this) + `doc-<n>.bak` (bytes).
-#[derive(Clone, Serialize, Deserialize)]
-pub struct BackupMeta {
-    /// Stable tab-local id (`doc-3`, `file-7`): backs the .bak file name.
-    pub id: String,
-    pub title: String,
-    /// The original file, when the tab was bound to one.
-    pub path: Option<PathBuf>,
-    pub saved_at: u64,
-    /// The snapshot's format (`xml` = DocxXML, `xlsx`, `pptx`, `md`).
-    #[serde(default)]
-    pub kind: String,
-}
+pub use pureoffice_core::recovery::BackupMeta;
 
 /// The app-private data directory (`~/Library/Application Support/PureOffice`).
 pub fn app_dir() -> PathBuf {
@@ -475,39 +529,19 @@ pub fn push_recent(path: &PathBuf) {
 
 /// All recoverable backups, newest first.
 pub fn backups() -> Vec<BackupMeta> {
-    let Ok(entries) = std::fs::read_dir(recovery_dir()) else {
-        return vec![];
-    };
-    let mut metas: Vec<BackupMeta> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("json") {
-                return None;
-            }
-            serde_json::from_slice(&std::fs::read(&p).ok()?).ok()
-        })
-        .collect();
-    metas.sort_by_key(|m| std::cmp::Reverse(m.saved_at));
-    metas
+    pureoffice_core::recovery::list(&recovery_dir())
 }
 
 /// Write (or rewrite) the backup pair for a tab. `bytes` is the view's
 /// [`DocView::backup_snapshot`].
-fn write_backup(id: &str, title: &str, path: Option<&PathBuf>, kind: &str, bytes: &[u8]) {
+fn write_backup(id: &str, title: &str, path: Option<&PathBuf>, kind: &str, bytes: &[u8]) -> anyhow::Result<()> {
     let meta = BackupMeta { id: id.into(), title: title.into(), path: path.cloned(), saved_at: crate::time::now(), kind: kind.into() };
-    let dir = recovery_dir();
-    if let Ok(json) = serde_json::to_vec_pretty(&meta) {
-        let _ = std::fs::write(dir.join(format!("{id}.json")), json);
-        let _ = std::fs::write(dir.join(format!("{id}.bak")), bytes);
-    }
+    pureoffice_core::recovery::write(&recovery_dir(), &meta, bytes)
 }
 
 /// Drop a backup pair (restored, or its document was saved).
-fn discard_backup(id: &str) {
-    let dir = recovery_dir();
-    let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
-    let _ = std::fs::remove_file(dir.join(format!("{id}.bak")));
+fn discard_backup(id: &str) -> anyhow::Result<()> {
+    pureoffice_core::recovery::discard(&recovery_dir(), id).map_err(Into::into)
 }
 
 /// A template tile on the start page. `thumb` picks the skeleton pattern,
@@ -588,6 +622,7 @@ enum HomeNav {
 struct Tab {
     backup_id: String,
     view: Doc,
+    _sub: Subscription,
 }
 
 /// A snapshot of the focused tab's status bar fields.
@@ -601,23 +636,71 @@ pub struct StatusLine {
 
 /// The office shell window: tab strip + (start page | document) + status bar.
 /// `D` is the document view implementing [`DocView`].
+/// The password prompt for an encrypted file being opened.
+struct Unlock {
+    path: PathBuf,
+    source: crate::crypt::EncryptedSource,
+    request_id: u64,
+    cancelled: Arc<AtomicBool>,
+    busy: bool,
+    field: Entity<crate::input::TextField>,
+    error: Option<SharedString>,
+    _sub: Subscription,
+}
+
+/// 加密: set / change / remove the active document's open password.
+struct Protect {
+    password: Entity<crate::input::TextField>,
+    confirm: Entity<crate::input::TextField>,
+    error: Option<SharedString>,
+    _subs: [Subscription; 2],
+}
+
+#[derive(Default)]
+struct OpenRequests {
+    generation: u64,
+    paths: VecDeque<PathBuf>,
+}
+
+impl OpenRequests {
+    fn replace(&mut self, paths: impl IntoIterator<Item=PathBuf>) -> u64 {
+        self.generation=self.generation.wrapping_add(1);
+        self.paths=paths.into_iter().collect();
+        self.generation
+    }
+
+    fn invalidate(&mut self) {
+        self.generation=self.generation.wrapping_add(1);
+        self.paths.clear();
+    }
+
+    fn is_current(&self,generation:u64)->bool { self.generation==generation }
+}
+
 pub struct OfficeWindow {
+    unlock: Option<Unlock>,
+    unlock_generation: u64,
+    open_requests: OpenRequests,
+    open_probe_cancelled: Option<Arc<AtomicBool>>,
+    protect: Option<Protect>,
     focus: FocusHandle,
     /// `None` = 首页.
     active: Option<usize>,
     tabs: Vec<Tab>,
-    subs: Vec<Subscription>,
-    /// Serialises `DocOpen::Blank`/`Backup` tabs' backup file names.
-    serial: usize,
+    _subs: Vec<Subscription>,
     nav: HomeNav,
     recent: Vec<RecentDoc>,
     backup_list: Vec<BackupMeta>,
     scroll: ScrollHandle,
-    /// Debounced 30s auto-backup; dropped+re-armed on every change.
+    /// Bounded interval: continuous typing must not postpone recovery.
     backup_task: Option<Task<()>>,
     toast: RefCell<Option<(SharedString, Instant)>>,
     /// 退出确认 (§5: 关闭时如存在未保存的更改，弹出保存提示).
     confirm_quit: bool,
+    quit_dirty_titles: Vec<String>,
+    quit_has_sensitive_changes: bool,
+    confirm_window_close: bool,
+    confirm_close: Option<String>,
     about: bool,
     /// 帮助 › 键盘快捷键 sheet.
     shortcuts: bool,
@@ -646,12 +729,15 @@ impl OfficeWindow {
         let search_sub = cx.subscribe_in(&search, window, |w: &mut Self, _, ev: &crate::input::TextFieldEvent, window, cx| w.on_search(*ev, window, cx));
         // The system switched between light and dark (or the app's own look changed).
         let appear_sub = cx.observe_window_appearance(window, |_, _, cx| if crate::settings::sync_dark(cx) { cx.notify(); });
+        let focus_sub = cx.on_focus_lost(window, |shell, window, cx| shell.restore_document_focus(None, false, window, cx));
+        let activation_sub = cx.observe_window_activation(window, |shell, window, cx| {
+            if window.is_window_active() { shell.restore_document_focus(None, false, window, cx); }
+        });
         let mut this = OfficeWindow {
             focus: cx.focus_handle(),
             active: None,
             tabs: vec![],
-            subs: vec![appear_sub],
-            serial: 0,
+            _subs: vec![appear_sub, focus_sub, activation_sub],
             nav: HomeNav::Start,
             recent: recent_docs(),
             backup_list: backups(),
@@ -659,6 +745,15 @@ impl OfficeWindow {
             backup_task: None,
             toast: RefCell::new(None),
             confirm_quit: false,
+            quit_dirty_titles: Vec::new(),
+            quit_has_sensitive_changes: false,
+            confirm_window_close: false,
+            confirm_close: None,
+            unlock: None,
+            unlock_generation: 0,
+            open_requests: OpenRequests::default(),
+            open_probe_cancelled: None,
+            protect: None,
             about: false,
             shortcuts: false,
             new_menu: false,
@@ -671,10 +766,20 @@ impl OfficeWindow {
         // The shell must hold keyboard focus itself: the start page has no
         // child that takes it (office-plan, M2a).
         window.focus(&this.focus);
+        let close_guard=cx.weak_entity();
+        window.on_window_should_close(cx,move |_,app| {
+            close_guard.update(app,|office,cx| {
+                let dirty=office.tabs.iter().any(|t|t.view.dirty(cx));
+                let backup_ready=dirty||office.write_backup_now(cx);
+                match window_close_decision(dirty,backup_ready) {
+                    QuitGuardDecision::Allow=>true,
+                    QuitGuardDecision::Confirm=>{office.confirm_window_close=true;cx.notify();false},
+                    QuitGuardDecision::Block=>false,
+                }
+            }).unwrap_or(true)
+        });
         let pending = std::mem::take(&mut *PENDING_OPEN.lock().unwrap_or_else(|e| e.into_inner()));
-        for path in pending {
-            this.open_path(path, window, cx);
-        }
+        this.open_paths(pending, window, cx);
         this
     }
 
@@ -683,21 +788,267 @@ impl OfficeWindow {
     /// Open a file as a tab (Finder open, 最近使用, 打开…). Existing tabs
     /// for the same path activate instead of duplicating.
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tabs.iter().position(|t| t.view.path(cx).as_ref() == Some(&path)) {
-            return self.switch_tab(ix, window, cx);
+        self.open_paths(vec![path],window,cx);
+    }
+
+    fn open_paths(&mut self,paths:Vec<PathBuf>,window:&mut Window,cx:&mut Context<Self>) {
+        self.cancel_open_requests();
+        self.open_requests.replace(paths);
+        self.open_next(window,cx);
+    }
+
+    fn open_next(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        if self.unlock.is_some()||self.open_probe_cancelled.is_some() { return; }
+        while let Some(path)=self.open_requests.paths.pop_front() {
+            if let Some(ix)=self.tabs.iter().position(|t|t.view.path(cx).as_ref()==Some(&path)) {
+                self.switch_tab(ix,window,cx);
+                continue;
+            }
+            match crate::crypt::has_cfb_signature(&path) {
+                Ok(true) => {
+                    let generation=self.open_requests.generation;
+                    let probe_path=path.clone();
+                    let cancelled=Arc::new(AtomicBool::new(false));
+                    self.open_probe_cancelled=Some(cancelled.clone());
+                    let task=cx.background_executor().spawn(async move { crate::crypt::encrypted_candidate_cancellable(&probe_path,&cancelled) });
+                    cx.spawn_in(window,async move |this,cx| {
+                        let result=task.await;
+                        let _=this.update_in(cx,|w,window,cx| {
+                            if !w.open_requests.is_current(generation) { return; }
+                            w.open_probe_cancelled=None;
+                            match result {
+                                Ok(Some(source))=>w.ask_password(path,source,window,cx),
+                                Ok(None)=>{w.open_plain_path(path,window,cx);w.open_next(window,cx);},
+                                Err(e)=>{w.show_toast(crate::localized_format!("无法打开文件：{}","Cannot open file: {}",e).into(),cx);w.open_next(window,cx);}
+                            }
+                        });
+                    }).detach();
+                    return;
+                }
+                Ok(false)=>self.open_plain_path(path,window,cx),
+                Err(e)=>self.show_toast(crate::localized_format!("无法打开文件：{}","Cannot open file: {}",e).into(),cx),
+            }
         }
+    }
+
+    fn open_plain_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         push_recent(&path);
         self.recent = recent_docs();
         self.add_tab(DocOpen::File(path), window, cx);
+    }
+
+    fn password_field(window: &mut Window, cx: &mut Context<Self>, placeholder: &'static str) -> Entity<crate::input::TextField> {
+        let f = cx.new(|cx| {
+            let mut f = crate::input::TextField::new(placeholder, cx);
+            f.mask = true;
+            f
+        });
+        window.focus(&f.focus_handle(cx));
+        f
+    }
+
+    fn cancel_open_requests(&mut self) {
+        self.open_requests.invalidate();
+        if let Some(u) = self.unlock.take() { u.cancelled.store(true, Ordering::Relaxed); }
+        self.unlock_generation = self.unlock_generation.wrapping_add(1);
+        if let Some(cancelled)=self.open_probe_cancelled.take() {
+            cancelled.store(true,Ordering::Relaxed);
+        }
+    }
+
+    fn cancel_unlock_and_continue(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        if let Some(u)=self.unlock.take() { u.cancelled.store(true,Ordering::Relaxed); }
+        self.unlock_generation=self.unlock_generation.wrapping_add(1);
+        self.open_next(window,cx);
+        cx.notify();
+    }
+
+    fn invalidate_unlock_request(&mut self) {
+        self.unlock_generation = self.unlock_generation.wrapping_add(1);
+        if let Some(u) = &mut self.unlock {
+            u.cancelled.store(true, Ordering::Relaxed);
+            u.cancelled = Arc::new(AtomicBool::new(false));
+            u.request_id = self.unlock_generation;
+            u.busy = false;
+        }
+    }
+
+    fn ask_password(&mut self, path: PathBuf, source: crate::crypt::EncryptedSource, window: &mut Window, cx: &mut Context<Self>) {
+        self.unlock_generation=self.unlock_generation.wrapping_add(1);
+        let request_id = self.unlock_generation;
+        let field = Self::password_field(window, cx, crate::settings::tr("密码", "Password"));
+        let sub = cx.subscribe_in(&field, window, |w, _, ev: &crate::input::TextFieldEvent, window, cx| match ev {
+            crate::input::TextFieldEvent::Submit => w.unlock_ok(window, cx),
+            crate::input::TextFieldEvent::Cancel => w.cancel_unlock_and_continue(window,cx),
+            crate::input::TextFieldEvent::Changed => {
+                if w.unlock.as_ref().is_some_and(|u| u.busy) {
+                    w.invalidate_unlock_request();
+                } else if let Some(u) = &mut w.unlock { u.error = None; }
+                cx.notify();
+            }
+            _ => {}
+        });
+        self.unlock = Some(Unlock { path, source, request_id, cancelled: Arc::new(AtomicBool::new(false)), busy: false, field, error: None, _sub: sub });
+        cx.notify();
+    }
+
+    fn unlock_ok(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(u) = &mut self.unlock else { return };
+        if u.busy { return; }
+        let path = u.path.clone();
+        let password = u.field.read(cx).text.clone();
+        let bytes = u.source.bytes.clone();
+        let origin = u.source.identity.clone();
+        let cancelled = u.cancelled.clone();
+        let request_id = u.request_id;
+        u.busy = true;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let plain = pureoffice_opc::crypto::decrypt_cancellable(&bytes, &password, &cancelled)?;
+            let kind = pureoffice_opc::sniff(&plain, "");
+            let family = decrypted_family(kind)?;
+            Ok::<_, pureoffice_opc::crypto::CryptoError>((plain, kind, family, origin))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |w, window, cx| {
+                if w.unlock.as_ref().is_none_or(|u| u.request_id != request_id) { return; }
+                match result {
+                    Ok((plain, kind, family, origin)) => {
+                        w.unlock = None;
+                        push_recent(&path);
+                        w.recent = recent_docs();
+                        w.add_tab(DocOpen::DecryptedFile { path, bytes: Arc::new(plain), kind, family, origin }, window, cx);
+                        w.open_next(window,cx);
+                    }
+                    Err(pureoffice_opc::crypto::CryptoError::Cancelled) => {}
+                    Err(e) => {
+                        let message = match e {
+                            pureoffice_opc::crypto::CryptoError::WrongPassword => crate::settings::tr("密码不正确，请重试", "Wrong password; try again").to_string(),
+                            pureoffice_opc::crypto::CryptoError::Unsupported(s) => crate::localized_format!("不支持这种加密方式（{}）", "This encryption isn't supported ({})", s),
+                            other => other.to_string(),
+                        };
+                        if let Some(u) = &mut w.unlock { u.busy = false; u.error = Some(message.into()); }
+                        cx.notify();
+                    }
+                }
+            });
+        }).detach();
+    }
+
+    fn open_protect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let password = Self::password_field(window, cx, crate::settings::tr("密码", "Password"));
+        let confirm = cx.new(|cx| {
+            let mut f = crate::input::TextField::new(crate::settings::tr("再次输入密码", "Re-enter password"), cx);
+            f.mask = true;
+            f
+        });
+        let handler = |w: &mut Self, _: &Entity<crate::input::TextField>, ev: &crate::input::TextFieldEvent, window: &mut Window, cx: &mut Context<Self>| match ev {
+            crate::input::TextFieldEvent::Submit => w.protect_ok(window, cx),
+            crate::input::TextFieldEvent::Cancel => { w.protect = None; cx.notify(); }
+            crate::input::TextFieldEvent::Changed => { if let Some(p) = &mut w.protect { p.error = None; } cx.notify(); }
+            _ => {}
+        };
+        let subs = [cx.subscribe_in(&password, window, handler), cx.subscribe_in(&confirm, window, handler)];
+        self.protect = Some(Protect { password, confirm, error: None, _subs: subs });
+        cx.notify();
+    }
+
+    fn protect_ok(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.protect else { return };
+        let (a, b) = (p.password.read(cx).text.clone(), p.confirm.read(cx).text.clone());
+        let error = if a.is_empty() {
+            Some(crate::settings::tr("请输入密码", "Enter a password"))
+        } else if a != b {
+            Some(crate::settings::tr("两次输入的密码不一致", "The passwords don't match"))
+        } else {
+            None
+        };
+        if let Some(e) = error {
+            if let Some(p) = &mut self.protect { p.error = Some(e.into()); }
+            cx.notify();
+            return;
+        }
+        self.protect = None;
+        if let Some(view) = self.active.and_then(|i| self.tabs.get(i)).map(|t| t.view.clone()) {
+            view.set_password(Some(a), cx);
+            self.show_toast(crate::settings::tr("已设置打开密码，保存后生效", "Password set; it takes effect when you save").into(), cx);
+            self.restore_document_focus(Some(view.view().entity_id()), true, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn remove_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.protect = None;
+        if let Some(view) = self.active.and_then(|i| self.tabs.get(i)).map(|t| t.view.clone()) {
+            view.set_password(None, cx);
+            self.show_toast(crate::settings::tr("已移除打开密码，保存后生效", "Password removed; it takes effect when you save").into(), cx);
+            self.restore_document_focus(Some(view.view().entity_id()), true, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn unlock_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let u = self.unlock.as_ref()?;
+        let tr = crate::settings::tr;
+        let name = u.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let family = crate::office::chrome::path_family(&u.path);
+        Some(
+            crate::fd::card("unlock-card")
+                .w(px(420.))
+                .child(crate::fd::header(tr("输入密码", "Enter password"), cx.listener(|w, _, window, cx| w.cancel_unlock_and_continue(window,cx))))
+                .child(
+                    crate::fd::body()
+                        .child(div().flex().items_center().gap(px(8.)).child(fluent::icon("lock_closed", 16., fluent::text_secondary())).child(div().text_size(px(13.)).child(crate::localized_format!("「{}」受密码保护。", "“{}” is password protected.", name))))
+                        .child(crate::fd::field(tr("密码", "Password"), crate::fd::input(&u.field)))
+                        .children(u.error.clone().map(crate::fd::error)),
+                )
+                .child(
+                    crate::fd::footer()
+                        .child(crate::fd::secondary("unlock-cancel", tr("取消", "Cancel")).on_click(cx.listener(|w, _, window, cx| w.cancel_unlock_and_continue(window,cx))))
+                        .child(if u.busy {
+                            div().id("unlock-ok").h(px(32.)).min_w(px(88.)).px(px(14.)).flex().items_center().justify_center().rounded(px(4.)).border_1().border_color(fluent::stroke()).bg(fluent::surface()).text_size(px(13.)).text_color(fluent::text_secondary()).child(tr("正在打开…", "Opening…")).into_any_element()
+                        } else {
+                            crate::fd::primary("unlock-ok", tr("打开", "Open"), family).on_click(cx.listener(|w, _, window, cx| w.unlock_ok(window, cx))).into_any_element()
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn protect_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.protect.as_ref()?;
+        let tr = crate::settings::tr;
+        let tab = self.active.and_then(|i| self.tabs.get(i));
+        let family = tab.map(|t| t.view.family()).unwrap_or(pureoffice_opc::Family::Writer);
+        let on = tab.is_some_and(|t| t.view.encrypted(cx));
+        Some(
+            crate::fd::card("protect-card")
+                .w(px(440.))
+                .child(crate::fd::header(if on { tr("修改打开密码", "Change password") } else { tr("用密码加密", "Encrypt with password") }, cx.listener(|w, _, _, cx| { w.protect = None; cx.notify(); })))
+                .child(
+                    crate::fd::body()
+                        .child(crate::fd::hint(tr("打开此文档时需要输入密码。密码一旦遗忘无法找回，请妥善保管。", "The password is required to open this document. A forgotten password can't be recovered, so keep it safe.")))
+                        .child(crate::fd::field(tr("密码", "Password"), crate::fd::input(&p.password)))
+                        .child(crate::fd::field(tr("确认密码", "Confirm password"), crate::fd::input(&p.confirm)))
+                        .child(crate::fd::hint(tr("新设置的密码在下次保存时生效，加密使用 AES-256。未设置密码时，加密来源必须另存为未加密副本；敏感内容不会自动恢复。", "The password takes effect at the next save and uses AES-256. Without a password, encrypted sources must be saved as a separate unencrypted copy; sensitive content is not automatically recovered.")))
+                        .children(p.error.clone().map(crate::fd::error)),
+                )
+                .child(
+                    crate::fd::footer()
+                        .when(on, |f| f.child(crate::fd::secondary("protect-remove", tr("移除密码", "Remove password")).on_click(cx.listener(|w, _, window, cx| w.remove_password(window, cx)))).child(div().flex_1()))
+                        .child(crate::fd::secondary("protect-cancel", tr("取消", "Cancel")).on_click(cx.listener(|w, _, _, cx| { w.protect = None; cx.notify(); })))
+                        .child(crate::fd::primary("protect-ok", tr("确定", "OK"), family).on_click(cx.listener(|w, _, window, cx| w.protect_ok(window, cx)))),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The 打开… system panel.
     pub fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Scripted runs answer the panel with `pick` (tools/harness).
         if let Some(paths) = crate::devtools::take_pick() {
-            for p in paths {
-                self.open_path(p, window, cx);
-            }
+            self.open_paths(paths,window,cx);
             return;
         }
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -710,9 +1061,7 @@ impl OfficeWindow {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 this.update_in(cx, |w, window, cx| {
-                    for p in paths {
-                        w.open_path(p, window, cx);
-                    }
+                    w.open_paths(paths,window,cx);
                 })
                 .ok();
             }
@@ -740,6 +1089,7 @@ impl OfficeWindow {
         if ix >= self.tabs.len() {
             return;
         }
+        if self.tabs[ix].view.dirty(cx) && !self.write_backup_now(cx) { return; }
         self.active = Some(ix);
         let handle = self.tabs[ix].view.focus_handle(cx);
         window.focus(&handle);
@@ -773,12 +1123,26 @@ impl OfficeWindow {
         if ix >= self.tabs.len() {
             return;
         }
+        if self.tabs[ix].view.dirty(cx) && self.tabs[ix].view.recovery_sensitive(cx) {
+            self.confirm_close = Some(self.tabs[ix].backup_id.clone());
+            cx.notify();
+            return;
+        }
+        if self.tabs[ix].view.dirty(cx) && !self.write_backup_now(cx) { return; }
         if !self.tabs[ix].view.dirty(cx) {
             let id = self.tabs[ix].backup_id.clone();
-            discard_backup(&id);
+            if let Err(e)=discard_backup(&id) {
+                self.show_toast(crate::localized_format!("无法清理恢复副本，已阻止关闭：{}", "Could not remove the recovery copy; close was blocked: {}", e).into(), cx);
+                return;
+            }
         }
+        self.remove_tab(ix, window, cx);
+    }
+
+    fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix>=self.tabs.len() { return; }
         self.tabs.remove(ix);
-        let _ = self.subs.remove(ix);
+        self.backup_list = backups();
         self.active = match self.active {
             _ if self.tabs.is_empty() => None,
             Some(i) if i > ix => Some(i - 1),
@@ -792,21 +1156,40 @@ impl OfficeWindow {
         cx.notify();
     }
 
-    /// 文档恢复 › 恢复: re-open the backup as a tab.
-    pub fn restore_backup(&mut self, meta: &BackupMeta, window: &mut Window, cx: &mut Context<Self>) {
-        let bytes = std::fs::read(recovery_dir().join(format!("{}.bak", meta.id))).unwrap_or_default();
-        if bytes.is_empty() {
-            self.show_toast(crate::settings::tr("找不到备份内容", "Backup contents not found").into(), cx);
+    fn protected_close(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id)=self.confirm_close.take() else { return; };
+        let Some(ix)=self.tabs.iter().position(|t|t.backup_id==id) else { return; };
+        if save {
+            if let Some(t)=self.tabs.get(ix) { t.view.save(false,window,cx); }
             return;
         }
-        self.add_tab(DocOpen::Backup(meta.clone(), bytes), window, cx);
-        discard_backup(&meta.id);
+        if let Err(e)=discard_backup(&id) {
+            self.confirm_close=Some(id);
+            self.show_toast(crate::localized_format!("未能清理受保护文档的恢复副本，已阻止关闭：{}", "Could not remove the protected document's recovery copy; close was blocked: {}", e).into(),cx);
+            return;
+        }
+        self.remove_tab(ix,window,cx);
+    }
+
+    /// 文档恢复 › 恢复: re-open the backup as a tab.
+    pub fn restore_backup(&mut self, meta: &BackupMeta, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|t| t.backup_id == meta.id) { return self.switch_tab(ix, window, cx); }
+        let bytes = match pureoffice_core::recovery::read(&recovery_dir(), &meta.id) {
+            Ok(bytes) => bytes,
+            Err(e) => { self.show_toast(crate::localized_format!("无法恢复：{}", "Cannot restore: {}", e).into(), cx); return; }
+        };
+        let valid=valid_backup(&meta.kind,&meta.title,&bytes);
+        if !valid { self.show_toast(crate::settings::tr("备份已损坏，原备份保留", "Backup is damaged; original backup retained").into(), cx); return; }
+        let mut copy = meta.clone();
+        if copy.kind!="md" { copy.path = None; }
+        self.add_tab(DocOpen::Backup(copy, bytes), window, cx);
+        self.arm_backup(cx);
         self.backup_list = backups();
     }
 
     /// 文档恢复 › 删除.
     pub fn remove_backup(&mut self, meta: &BackupMeta, cx: &mut Context<Self>) {
-        discard_backup(&meta.id);
+        if let Err(e)=discard_backup(&meta.id) { self.show_toast(crate::localized_format!("无法删除恢复副本：{}", "Could not remove recovery copy: {}", e).into(),cx); }
         self.backup_list = backups();
         cx.notify();
     }
@@ -875,15 +1258,13 @@ impl OfficeWindow {
     }
 
     fn add_tab(&mut self, open: DocOpen, window: &mut Window, cx: &mut Context<Self>) {
-        self.serial += 1;
         let view = open_doc(open.family(), &open, window, cx);
-        self.subs.push(view.subscribe(window, cx));
+        let sub = view.subscribe(window, cx);
         let backup_id = match &open {
-            DocOpen::Backup(m, _) => format!("backup-{}", m.id),
-            DocOpen::File(_) => format!("file-{}", self.serial),
-            _ => format!("doc-{}", self.serial),
+            DocOpen::Backup(m, _) => m.id.clone(),
+            _ => uuid::Uuid::new_v4().to_string(),
         };
-        self.tabs.push(Tab { backup_id, view });
+        self.tabs.push(Tab { backup_id, view, _sub: sub });
         self.active = Some(self.tabs.len() - 1);
         let handle = self.tabs[self.tabs.len() - 1].view.focus_handle(cx);
         window.focus(&handle);
@@ -893,25 +1274,37 @@ impl OfficeWindow {
     /// (Re)arm the 30s auto-backup for the focused tab (feature-map §5:
     /// "未命名文档在 文档恢复 中保留").
     fn arm_backup(&mut self, cx: &mut Context<Self>) {
+        if self.backup_task.is_some() { return; }
         let secs = std::env::var("PURE_OFFICE_AUTOSAVE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(BACKUP_SECS);
         self.backup_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(secs)).await;
-            let _ = this.update(cx, |w, cx| w.write_backup_now(cx));
+            let _ = this.update(cx, |w, cx| { w.backup_task = None; w.write_backup_now(cx); });
         }));
     }
 
-    /// Snapshot the focused tab into `recovery/` (called by the timer).
-    fn write_backup_now(&mut self, cx: &mut Context<Self>) {
-        let Some(ix) = self.active else { return };
-        let Some(t) = self.tabs.get(ix) else { return };
-        let d = &t.view;
-        if !d.dirty(cx) {
-            return;
+    /// Snapshot all dirty tabs, including background tabs and the home page.
+    fn write_backup_now(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut error = None;
+        let mut cleanup_error = None;
+        for t in &self.tabs {
+            let d = &t.view;
+            if d.recovery_sensitive(cx)||!d.dirty(cx) {
+                if let Err(e)=discard_backup(&t.backup_id) { cleanup_error=Some(e.to_string()); }
+                continue;
+            }
+            let Some(bytes) = d.backup_snapshot(cx) else { error = Some("Snapshot unavailable".to_string()); continue; };
+            if let Err(e) = write_backup(&t.backup_id, &d.title(cx), d.path(cx).as_ref(), d.backup_ext(cx), &bytes) { error = Some(e.to_string()); }
         }
-        let Some(bytes) = d.backup_snapshot(cx) else { return };
-        let title = d.title(cx).to_string();
-        let path = d.path(cx);
-        write_backup(&t.backup_id, &title, path.as_ref(), d.backup_ext(cx), &bytes);
+        self.backup_list = backups();
+        if let Some(e)=cleanup_error {
+            self.show_toast(crate::localized_format!("未能清理受保护文档的旧恢复副本，已阻止关闭或退出：{}", "Could not remove an old recovery copy for a protected document; close or quit was blocked: {}", e).into(),cx);
+            return false;
+        }
+        if let Some(e) = error {
+            self.show_toast(crate::localized_format!("自动恢复备份失败：{}", "Recovery backup failed: {}", e).into(), cx);
+            self.arm_backup(cx);
+            false
+        } else { true }
     }
 
     fn command_active(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
@@ -924,6 +1317,12 @@ impl OfficeWindow {
         if let Some(t) = self.active_tab() {
             t.view.command(command, window, cx);
         }
+    }
+
+    fn dispatch_slides_history(&mut self,redo:bool,window:&mut Window,cx:&mut Context<Self>)->bool {
+        let family=self.active_tab().map(|tab|tab.view.family());
+        let shell_input_focused=self.search.read(cx).is_focused(window);
+        dispatch_history_shortcut(family,shell_input_focused,redo,|command|self.command_active(command,window,cx))
     }
 
     /// The print preview shell: `pdf_bytes` → `PrintPreview`, Esc/Close
@@ -948,7 +1347,7 @@ impl OfficeWindow {
                 cx.notify();
             }
         });
-        self.subs.push(sub);
+        self._subs.push(sub);
         self.preview = Some(preview);
         cx.notify();
     }
@@ -991,33 +1390,44 @@ impl OfficeWindow {
 
     /// ⌘W: a document tab closes itself; the start page closes the window.
     fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_open_requests();
         match self.active {
             Some(ix) => self.close_tab(ix, window, cx),
-            None => window.remove_window(),
+            None => self.request_window_close(window, cx),
         }
     }
 
-    /// 退出: the save prompt when tabs are dirty, else quit now.
-    fn try_quit(&mut self, cx: &mut Context<Self>) {
-        if self.tabs.iter().any(|t| t.view.dirty(cx)) {
-            self.confirm_quit = true;
-            cx.notify();
-        } else {
-            cx.quit();
+    fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dirty=self.tabs.iter().any(|t|t.view.dirty(cx));
+        let backup_ready=dirty||self.write_backup_now(cx);
+        match window_close_decision(dirty,backup_ready) {
+            QuitGuardDecision::Allow=>window.remove_window(),
+            QuitGuardDecision::Confirm=>{self.confirm_window_close=true;cx.notify();},
+            QuitGuardDecision::Block=>{},
         }
     }
 
-    fn quit_save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.confirm_quit = false;
-        for t in &self.tabs {
-            t.view.save(false, window, cx);
-        }
-        cx.quit();
+    fn discard_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.write_backup_now(cx) { return; }
+        self.confirm_window_close=false;cx.notify();window.remove_window();
+    }
+
+    fn save_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.write_backup_now(cx) { return; }
+        self.confirm_window_close=false;cx.notify();
+        for t in &self.tabs { if t.view.dirty(cx) { t.view.save(false,window,cx); } }
+        if self.tabs.iter().all(|t|!t.view.dirty(cx)) { window.remove_window(); }
+        else { self.show_toast(crate::settings::tr("请完成保存后再关闭窗口", "Finish saving before closing the window").into(),cx); }
+    }
+
+    fn quit_save_all(&mut self, cx: &mut Context<Self>) {
+        self.confirm_quit=false;self.quit_dirty_titles.clear();self.quit_has_sensitive_changes=false;cx.notify();
+        cx.defer(save_all_office_and_continue_quit);
     }
 
     fn quit_without_saving(&mut self, cx: &mut Context<Self>) {
-        self.confirm_quit = false;
-        cx.quit();
+        self.confirm_quit=false;self.quit_dirty_titles.clear();self.quit_has_sensitive_changes=false;cx.notify();
+        cx.defer(crate::app::quit_confirmed_office);
     }
 
     // ---------- rendering ----------
@@ -1069,7 +1479,7 @@ impl OfficeWindow {
                     )
                     .child(
                         div()
-                            .id(("restore", meta.saved_at as usize))
+                            .id(SharedString::from(format!("restore-{}",meta.id)))
                             .h(px(28.))
                             .px(px(14.))
                             .flex()
@@ -1084,7 +1494,7 @@ impl OfficeWindow {
                     )
                     .child(
                         div()
-                            .id(("remove-backup", meta.saved_at as usize))
+                            .id(SharedString::from(format!("remove-backup-{}",meta.id)))
                             .h(px(28.))
                             .px(px(14.))
                             .flex()
@@ -1109,226 +1519,251 @@ impl OfficeWindow {
         if self.preview.is_some() {
             return self.print_preview_card(cx);
         }
+        if let Some(card) = self.unlock_card(cx) {
+            return Some(mask(card));
+        }
+        if let Some(card) = self.protect_card(cx) {
+            return Some(mask(card));
+        }
         if self.about {
             return Some(mask(self.about_card(cx)));
         }
         if self.shortcuts {
             return Some(mask(self.shortcuts_card(cx)));
         }
+        if let Some(id)=&self.confirm_close { return Some(mask(self.close_card(id,cx))); }
         if self.confirm_quit {
-            let dirty: Vec<String> = self
-                .tabs
-                .iter()
-                .filter(|t| t.view.dirty(cx))
-                .map(|t| t.view.title(cx).to_string())
-                .collect();
-            let message = if dirty.len() == 1 {
+            let dirty: Vec<String> = if self.quit_dirty_titles.is_empty() {
+                self.tabs.iter().filter(|t|t.view.dirty(cx)).map(|t|t.view.title(cx).to_string()).collect()
+            } else { self.quit_dirty_titles.clone() };
+            let mut message = if dirty.len() == 1 {
                 crate::localized_format!("是否保存对“{}”的更改？", "Do you want to save changes to “{}”?", dirty[0].clone())
             } else {
                 crate::localized_format!("是否保存对 {} 个文档的更改？", "Do you want to save changes to {} documents?", dirty.len())
             };
+            if self.quit_has_sensitive_changes || self.tabs.iter().any(|t|t.view.dirty(cx)&&t.view.recovery_sensitive(cx)) {
+                message.push_str(crate::settings::tr("\n受保护文档的更改不会自动恢复。", "\nProtected document changes are not automatically recovered."));
+            }
             return Some(mask(self.confirm_card(message, cx)));
         }
+        if self.confirm_window_close { return Some(mask(self.window_close_card(cx))); }
         None
     }
 
-    /// The small × used at the top-right of the About / 快捷键 cards.
-    fn card_close(id: &'static str, cx: &mut Context<Self>, close: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> Stateful<Div> {
-        div()
-            .id(id)
-            .size(px(20.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .cursor_pointer()
-            .bg(fluent::hover())
-            .hover(|d| d.bg(fluent::pressed()))
-            .on_click(cx.listener(move |w, _, _, cx| {
-                close(w, cx);
-                cx.notify();
-            }))
-            .child(icon("search-clear", 10., Theme::text_caption()))
-    }
-
-    /// The blue "关闭" pinned to a card's bottom-right corner (dlg-about).
-    fn card_dismiss(id: &'static str, cx: &mut Context<Self>, close: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> Stateful<Div> {
-        div()
-            .id(id)
-            .h(px(32.))
-            .px(px(22.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .bg(c(craft::B500))
-            .text_color(c(0xffffff))
-            .text_size(px(13.))
-            .on_click(cx.listener(move |w, _, _, cx| {
-                close(w, cx);
-                cx.notify();
-            }))
-            .child(crate::settings::tr("关闭", "Close"))
-    }
-
-    /// dlg-about.png: title bar + icon/name/version row + one-line description,
-    /// MIT license line, blue 关闭 bottom-right.
+    /// About: icon, name, version, license; one 关闭.
     fn about_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(400.))
-            .rounded(px(14.))
-            .bg(theme::raised(c(0xffffff)))
-            .shadow_lg()
-            .flex()
-            .flex_col()
+        let tr = crate::settings::tr;
+        crate::fd::card("about-card")
+            .w(px(420.))
+            .child(crate::fd::header(tr("关于 PureOffice", "About PureOffice"), cx.listener(|w, _, _, cx| { w.about = false; cx.notify(); })))
             .child(
-                div()
-                    .w_full()
-                    .pl(px(24.))
-                    .pr(px(14.))
-                    .pt(px(18.))
-                    .pb(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(crate::ui::list_line())
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(crate::settings::tr("关于 PureOffice", "About PureOffice")))
-                    .child(Self::card_close("about-x", cx, |w, _| w.about = false)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(16.))
-                    .px(px(24.))
-                    .pt(px(20.))
-                    .child(img(about_icon()).size(px(64.)).flex_shrink_0())
+                crate::fd::body()
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(APP_NAME))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(c(0x999999))
-                                    .child(crate::localized_format!("文字文稿 · 版本 {}", "Word · Version {}", env!("CARGO_PKG_VERSION"))),
-                            ),
-                    ),
+                        div().flex().items_center().gap(px(16.))
+                            .child(img(about_icon()).size(px(64.)).flex_shrink_0())
+                            .child(div().flex().flex_col().gap(px(4.))
+                                .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(APP_NAME))
+                                .child(crate::fd::hint(crate::localized_format!("办公套件 · 版本 {}", "Office suite · Version {}", env!("CARGO_PKG_VERSION"))))),
+                    )
+                    .child(div().text_size(px(13.)).child(tr("一个窗口里的文字、表格、演示、PDF 和 Markdown。", "Documents, spreadsheets, presentations, PDF and Markdown in one window.")))
+                    .child(crate::fd::hint("MIT License")),
             )
-            .child(
-                div()
-                    .px(px(24.))
-                    .pt(px(14.))
-                    .pb(px(4.))
-                    .text_size(px(13.))
-                    .text_color(Theme::text())
-                    .child(crate::settings::tr("基于 pureoffice 编辑器内核的办公文档套件。", "An office document suite built on the pureoffice editor core.")),
-            )
-            .child(
-                div()
-                    .px(px(24.))
-                    .pt(px(6.))
-                    .text_size(px(11.))
-                    .text_color(c(0x999999))
-                    .child("MIT License"),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .px(px(24.))
-                    .pb(px(18.))
-                    .flex()
-                    .justify_end()
-                    .child(Self::card_dismiss("about-close", cx, |w, _| w.about = false)),
-            )
+            .child(crate::fd::footer().child(crate::fd::secondary("about-close", tr("关闭", "Close")).on_click(cx.listener(|w, _, _, cx| { w.about = false; cx.notify(); }))))
     }
 
-    /// 帮助 › 键盘快捷键: the same card shape as About, rows grouped 编辑/格式/视图/窗口.
+    /// 帮助 › 键盘快捷键: groups of (keys, action) rows.
     fn shortcuts_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let caption = c(0x999999);
-        let mut rows = div().flex().flex_col().gap(px(2.)).pb(px(8.));
+        let mut rows = div().flex().flex_col().gap(px(2.));
         for (group, entries) in SHORTCUT_GROUPS {
-            rows = rows.child(Self::heading(group, group));
+            rows = rows.child(crate::fd::section(crate::settings::label(group)).pt(px(10.)).pb(px(4.)));
             for (keys, zh, en) in *entries {
                 rows = rows.child(
-                    div()
-                        .px(px(24.))
-                        .h(px(24.))
-                        .flex()
-                        .items_center()
-                        .child(div().w(px(120.)).flex_shrink_0().text_size(px(12.)).text_color(caption).child(*keys))
-                        .child(div().text_size(px(13.)).text_color(Theme::text()).child(crate::settings::tr(zh, en))),
+                    div().h(px(28.)).flex().items_center().justify_between().border_b_1().border_color(fluent::divider())
+                        .child(div().text_size(px(13.)).child(crate::settings::tr(zh, en)))
+                        .child(div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(fluent::window_bg()).border_1().border_color(fluent::divider()).text_size(px(12.)).text_color(fluent::text_secondary()).child(*keys)),
                 );
             }
         }
-        div()
+        crate::fd::card("shortcuts-card")
             .w(px(440.))
-            .rounded(px(14.))
-            .bg(theme::raised(c(0xffffff)))
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .w_full()
-                    .pl(px(24.))
-                    .pr(px(14.))
-                    .pt(px(18.))
-                    .pb(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(crate::ui::list_line())
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(Theme::text()).child(crate::settings::tr("键盘快捷键", "Keyboard Shortcuts")))
-                    .child(Self::card_close("shortcuts-x", cx, |w, _| w.shortcuts = false)),
-            )
-            .child(div().max_h(px(460.)).id("shortcuts-scroll").overflow_y_scroll().pt(px(8.)).child(rows))
+            .max_h(px(560.))
+            .child(crate::fd::header(crate::settings::tr("键盘快捷键", "Keyboard Shortcuts"), cx.listener(|w, _, _, cx| { w.shortcuts = false; cx.notify(); })))
+            .child(div().id("shortcuts-scroll").flex_1().min_h_0().overflow_y_scroll().px(px(24.)).pb(px(20.)).child(rows))
     }
 
     fn confirm_card(&self, message: String, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(360.))
-            .rounded(px(12.))
-            .bg(theme::raised(c(0xffffff)))
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .p(px(20.))
-            .child(div().text_size(px(14.)).text_color(Theme::text()).child(ui_text(message)))
+        let tr = crate::settings::tr;
+        crate::fd::card("quit-card")
+            .w(px(420.))
+            .child(crate::fd::header(tr("退出 PureOffice", "Quit PureOffice"), cx.listener(|w, _, _, cx| { w.confirm_quit = false;w.quit_dirty_titles.clear();w.quit_has_sensitive_changes=false;cx.notify(); })))
+            .child(crate::fd::body().child(div().text_size(px(13.)).child(ui_text(message))).child(crate::fd::hint(tr("不保存会明确丢弃受保护文档的更改；普通文档的恢复副本会保留到下次启动。", "Don't Save explicitly discards protected-document changes; ordinary recovery copies are kept until the next launch."))))
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(ghost_btn("quit-cancel", crate::settings::tr("取消", "Cancel"), cx.listener(|w, _, _, cx| {
-                        w.confirm_quit = false;
-                        cx.notify();
-                    })))
-                    .child(ghost_btn("quit-discard", crate::settings::tr("不保存", "Don't Save"), cx.listener(|w, _, _, cx| w.quit_without_saving(cx))))
-                    .child(
-                        div()
-                            .id("quit-save")
-                            .h(px(28.))
-                            .px(px(14.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .bg(c(craft::B500))
-                            .text_color(c(0xffffff))
-                            .text_size(px(12.))
-                            .on_click(cx.listener(|w, _, window, cx| w.quit_save_all(window, cx)))
-                            .child(crate::settings::tr("全部保存", "Save All")),
-                    ),
+                crate::fd::footer()
+                    .child(crate::fd::secondary("quit-discard", tr("不保存", "Don't Save")).on_click(cx.listener(|w, _, _, cx| w.quit_without_saving(cx))))
+                    .child(crate::fd::secondary("quit-cancel", tr("取消", "Cancel")).on_click(cx.listener(|w, _, _, cx| { w.confirm_quit = false;w.quit_dirty_titles.clear();w.quit_has_sensitive_changes=false;cx.notify(); })))
+                    .child(crate::fd::primary("quit-save", tr("全部保存", "Save All"), pureoffice_opc::Family::Writer).on_click(cx.listener(|w, _, _, cx| w.quit_save_all(cx)))),
             )
     }
+
+    fn window_close_card(&self,cx:&mut Context<Self>)->impl IntoElement {
+        let tr=crate::settings::tr;
+        let dirty:Vec<String>=self.tabs.iter().filter(|t|t.view.dirty(cx)).map(|t|t.view.title(cx).to_string()).collect();
+        let mut message=if dirty.len()==1 {crate::localized_format!("是否保存对“{}”的更改？", "Do you want to save changes to “{}”?", dirty[0].clone())}
+            else {crate::localized_format!("是否保存对 {} 个文档的更改？", "Do you want to save changes to {} documents?", dirty.len())};
+        if self.tabs.iter().any(|t|t.view.dirty(cx)&&t.view.recovery_sensitive(cx)) {
+            message.push_str(tr("\n受保护文档的更改不会自动恢复。", "\nProtected document changes are not automatically recovered."));
+        }
+        crate::fd::card("window-close-card").w(px(420.))
+            .child(crate::fd::header(tr("关闭窗口", "Close window"),cx.listener(|w,_,_,cx|{w.confirm_window_close=false;cx.notify();})))
+            .child(crate::fd::body().child(div().text_size(px(13.)).child(ui_text(message)))
+                .child(crate::fd::hint(tr("不保存会明确丢弃受保护文档的更改；普通文档的恢复副本会保留。", "Discard explicitly loses protected-document changes; ordinary recovery copies are retained."))))
+            .child(crate::fd::footer()
+                .child(crate::fd::secondary("window-close-discard",tr("丢弃", "Discard")).on_click(cx.listener(|w,_,window,cx|w.discard_window_close(window,cx))))
+                .child(crate::fd::secondary("window-close-cancel",tr("取消", "Cancel")).on_click(cx.listener(|w,_,_,cx|{w.confirm_window_close=false;cx.notify();})))
+                .child(crate::fd::primary("window-close-save",tr("保存", "Save"),pureoffice_opc::Family::Writer).on_click(cx.listener(|w,_,window,cx|w.save_window_close(window,cx)))))
+    }
+
+    fn close_card(&self, id: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let title=self.tabs.iter().find(|t|t.backup_id==id).map(|t|t.view.title(cx).to_string()).unwrap_or_default();
+        crate::fd::card("protected-close-card").w(px(420.))
+            .child(crate::fd::header(crate::localized_format!("保存更改：{}", "Save changes: {}", title), cx.listener(|w,_,_,cx|{w.confirm_close=None;cx.notify();})))
+            .child(crate::fd::body().child(crate::fd::hint(crate::settings::tr("受保护文档没有恢复副本。保存会保留文档打开；保存成功后可再次关闭。", "Protected documents have no recovery copy. Save keeps the document open; close it again after saving succeeds."))))
+            .child(crate::fd::footer()
+                .child(crate::fd::secondary("protected-close-discard",crate::settings::tr("丢弃", "Discard")).on_click(cx.listener(|w,_,window,cx|w.protected_close(false,window,cx))))
+                .child(crate::fd::secondary("protected-close-cancel",crate::settings::tr("取消", "Cancel")).on_click(cx.listener(|w,_,_,cx|{w.confirm_close=None;cx.notify();})))
+                .child(crate::fd::primary("protected-close-save",crate::settings::tr("保存", "Save"),pureoffice_opc::Family::Writer).on_click(cx.listener(|w,_,window,cx|w.protected_close(true,window,cx)))))
+    }
+}
+
+fn quit_menu_item()->MenuItem {
+    MenuItem::action(crate::settings::tr("退出 PureOffice", "Quit PureOffice"),crate::app::Quit)
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum QuitGuardDecision { Allow, Confirm, Block }
+
+fn app_quit_decision(dirty_windows:usize,backup_ready:bool,explicitly_discarded:bool)->QuitGuardDecision {
+    if !backup_ready { QuitGuardDecision::Block }
+    else if dirty_windows>0&&!explicitly_discarded { QuitGuardDecision::Confirm }
+    else { QuitGuardDecision::Allow }
+}
+
+fn window_close_decision(dirty:bool,backup_ready:bool)->QuitGuardDecision {
+    if !backup_ready { QuitGuardDecision::Block }
+    else if dirty { QuitGuardDecision::Confirm }
+    else { QuitGuardDecision::Allow }
+}
+
+fn quit_save_retry_notice(sensitive:bool)->(&'static str,&'static str) {
+    if sensitive {
+        ("请完成保存后再退出；受保护文档的更改没有恢复副本","Finish saving before quitting; protected changes have no recovery copy")
+    } else {
+        ("请完成保存后再退出；恢复副本已保留","Finish saving before quitting; recovery copies were retained")
+    }
+}
+
+fn aggregate_quit_prompt(windows:impl IntoIterator<Item=(Vec<String>,bool)>)->(Vec<String>,bool) {
+    let mut titles=Vec::new();let mut sensitive=false;
+    for (mut window_titles,window_sensitive) in windows { titles.append(&mut window_titles);sensitive|=window_sensitive; }
+    (titles,sensitive)
+}
+
+struct DirtyOfficeWindow { handle:AnyWindowHandle, titles:Vec<String>, sensitive:bool }
+
+fn inspect_office_windows(cx:&mut App,write_backups:bool)->(Vec<DirtyOfficeWindow>,bool) {
+    let mut dirty=Vec::new();let mut backup_ready=true;
+    for handle in cx.windows() {
+        let result=cx.update_window(handle,|root,_,cx| {
+            let view=root.downcast::<OfficeWindow>().ok()?;
+            Some(view.update(cx,|office,cx| {
+                let ready=!write_backups||office.write_backup_now(cx);
+                let titles:Vec<String>=office.tabs.iter().filter(|t|t.view.dirty(cx)).map(|t|t.view.title(cx).to_string()).collect();
+                let sensitive=office.tabs.iter().any(|t|t.view.dirty(cx)&&t.view.recovery_sensitive(cx));
+                (ready,titles,sensitive)
+            }))
+        });
+        match result {
+            Ok(Some((ready,titles,sensitive)))=>{
+                backup_ready&=ready;
+                if !titles.is_empty() { dirty.push(DirtyOfficeWindow{handle,titles,sensitive}); }
+            }
+            Ok(None)=>{},
+            Err(_)=>backup_ready=false,
+        }
+    }
+    (dirty,backup_ready)
+}
+
+pub(crate) fn request_app_quit(cx:&mut App)->bool {
+    let (dirty,backup_ready)=inspect_office_windows(cx,true);
+    match app_quit_decision(dirty.len(),backup_ready,false) {
+        QuitGuardDecision::Allow=>true,
+        QuitGuardDecision::Block=>false,
+        QuitGuardDecision::Confirm=>{
+            let active=cx.active_window();
+            let target=dirty.iter().find(|w|active.as_ref().is_some_and(|a|a==&w.handle)).unwrap_or(&dirty[0]);
+            let activate=active!=Some(target.handle);
+            let (titles,sensitive)=aggregate_quit_prompt(dirty.iter().map(|w|(w.titles.clone(),w.sensitive)));
+            let _=cx.update_window(target.handle,|root,window,cx| {
+                if let Ok(view)=root.downcast::<OfficeWindow>() {
+                    view.update(cx,|office,cx| {
+                        office.confirm_quit=true;office.quit_dirty_titles=titles;office.quit_has_sensitive_changes=sensitive;
+                        window.focus(&office.focus);cx.notify();
+                    });
+                    if activate { window.activate_window(); }
+                }
+            });
+            false
+        }
+    }
+}
+
+pub(crate) fn prepare_confirmed_app_quit(cx:&mut App)->bool {
+    let (dirty,backup_ready)=inspect_office_windows(cx,true);
+    app_quit_decision(dirty.len(),backup_ready,true)==QuitGuardDecision::Allow
+}
+
+fn save_all_office_and_continue_quit(cx:&mut App) {
+    let mut backup_ready=true;
+    for handle in cx.windows() {
+        let result=cx.update_window(handle,|root,window,cx| {
+            let Ok(view)=root.downcast::<OfficeWindow>() else {return None;};
+            Some(view.update(cx,|office,cx| {
+                if !office.write_backup_now(cx) { return false; }
+                office.confirm_quit=false;office.quit_dirty_titles.clear();office.quit_has_sensitive_changes=false;
+                for t in &office.tabs { if t.view.dirty(cx) { t.view.save(false,window,cx); } }
+                cx.notify();true
+            }))
+        });
+        match result { Ok(Some(ready))=>backup_ready&=ready,Ok(None)=>{},Err(_)=>backup_ready=false }
+    }
+    if !backup_ready { return; }
+    let (dirty,backup_ready)=inspect_office_windows(cx,false);
+    match app_quit_decision(dirty.len(),backup_ready,false) {
+        QuitGuardDecision::Allow=>crate::app::quit(cx),
+        QuitGuardDecision::Confirm=>{
+            if let Some(target)=dirty.first() {
+                let notice=quit_save_retry_notice(dirty.iter().any(|w|w.sensitive));
+                let _=cx.update_window(target.handle,|root,_,cx| {
+                    if let Ok(view)=root.downcast::<OfficeWindow>() {
+                        view.update(cx,|office,cx|office.show_toast(crate::settings::tr(notice.0,notice.1).into(),cx));
+                    }
+                });
+            }
+        }
+        QuitGuardDecision::Block=>{}
+    }
+}
+
+pub(crate) fn request_close_active_window(cx:&mut App) {
+    let Some(handle)=cx.active_window() else { return; };
+    cx.defer(move |cx| {
+        let _=cx.update_window(handle,|root,window,cx| {
+            if let Ok(view)=root.downcast::<OfficeWindow>() {
+                view.update(cx,|office,cx|office.request_window_close(window,cx));
+            }
+        });
+    });
 }
 
 /// `HH:MM` `YYYY-MM-DD` via the core civil clock.
@@ -1412,28 +1847,7 @@ const SHORTCUT_GROUPS: &[(&str, &[(&str, &str, &str)])] = &[
 
 /// The dim mask behind a centered card (same shape as transfer.rs's mask).
 fn mask(dialog: impl IntoElement) -> AnyElement {
-    deferred(div().absolute().inset_0().flex().items_center().justify_center().bg(crate::ui::scrim()).child(dialog)).into_any_element()
-}
-
-fn ghost_btn(
-    id: &'static str,
-    label: &'static str,
-    on: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(28.))
-        .px(px(14.))
-        .flex()
-        .items_center()
-        .rounded(px(6.))
-        .cursor_pointer()
-        .border_1()
-        .border_color(crate::ui::list_line())
-        .text_color(Theme::sidebar_text())
-        .text_size(px(12.))
-        .on_click(on)
-        .child(label)
+    deferred(div().absolute().inset_0().flex().items_center().justify_center().p(px(16.)).bg(crate::fd::scrim_color()).child(dialog)).into_any_element()
 }
 
 /// The paper-skeleton thumbnails the reference start page draws. `kind`
@@ -1547,7 +1961,7 @@ impl OfficeWindow {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .key_context("Office")
+            .key_context(office_key_context(self.active_tab().map(|tab|tab.view.family())))
             .on_action(cx.listener(|w, _: &NewDoc, window, cx| w.new_doc(window, cx)))
             .on_action(cx.listener(|w, _: &OpenDoc, window, cx| w.open_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &OpenFile, window, cx| w.open_dialog(window, cx)))
@@ -1558,6 +1972,12 @@ impl OfficeWindow {
             }))
             .on_action(cx.listener(|w, _: &SaveDoc, window, cx| w.save_active(false, window, cx)))
             .on_action(cx.listener(|w, _: &SaveDocAs, window, cx| w.save_active(true, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::editor::keymap::Undo, window, cx| {
+                if w.dispatch_slides_history(false,window,cx) {cx.stop_propagation();} else {cx.propagate();}
+            }))
+            .on_action(cx.listener(|w, _: &crate::editor::keymap::Redo, window, cx| {
+                if w.dispatch_slides_history(true,window,cx) {cx.stop_propagation();} else {cx.propagate();}
+            }))
             .on_action(cx.listener(|_w, _: &ImportDocx, window, cx| {
                 let rx = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
@@ -1599,7 +2019,6 @@ impl OfficeWindow {
                 w.shortcuts = true;
                 cx.notify();
             }))
-            .on_action(cx.listener(|w, _: &Quit, _, cx| w.try_quit(cx)))
             .on_action(cx.listener(|w, _: &Find, window, cx| w.command_active(DocCommand::Find, window, cx)))
             .on_action(cx.listener(|w, _: &Replace, window, cx| w.command_active(DocCommand::Replace, window, cx)))
             .on_action(cx.listener(|w, _: &ClearFormat, window, cx| w.command_active(DocCommand::ClearFormat, window, cx)))
@@ -1612,7 +2031,7 @@ impl OfficeWindow {
             .on_action(cx.listener(|w, _: &ToggleNav, window, cx| w.command_active(DocCommand::ToggleNav, window, cx)))
             .child(self.title_bar(cx))
             .children(ribbon)
-            .child(body)
+            .child(div().flex_1().min_h_0().min_w_0().w_full().flex().flex_col().child(body))
             .children(self.fluent_status(cx))
             .children(toast)
             .children(self.overlay(cx))
@@ -1629,5 +2048,160 @@ pub fn family_icon(f: pureoffice_opc::Family) -> &'static str {
         Slides => "office-icons/slides.svg",
         Pdf => "office-icons/pdf.svg",
         Markdown => "office-icons/markdown.svg",
+    }
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::{decrypted_family,valid_backup,DocOpen,BackupMeta};
+    use pureoffice_opc::{FileKind,Family,Package};
+
+    #[test]
+    fn macro_backup_validation_and_routing() {
+        let w=pureoffice_sheet::Workbook::new("macro");
+        let mut sheet=Package::read(&w.save(FileKind::Xlsm).unwrap()).unwrap();
+        sheet.put("xl/vbaProject.bin",b"opaque sheet VBA".to_vec(),Some("application/vnd.ms-office.vbaProject"));
+        let mut p=pureoffice_slides::Presentation::new();
+        let mut slides=Package::read(&p.save_as(FileKind::Pptm).unwrap()).unwrap();
+        slides.put("ppt/vbaProject.bin",b"opaque slides VBA".to_vec(),Some("application/vnd.ms-office.vbaProject"));
+        let sb=sheet.write();let pb=slides.write();
+        for (kind,bytes,family) in [("xlsm",&sb,Family::Sheet),("xlsx",&sb,Family::Sheet),("pptm",&pb,Family::Slides),("pptx",&pb,Family::Slides)] {
+            let before=bytes.clone();assert!(valid_backup(kind,"macro",bytes));
+            let meta=BackupMeta {id:"macro-test".into(),title:"macro".into(),path:None,saved_at:0,kind:kind.into()};
+            assert_eq!(DocOpen::Backup(meta,bytes.clone()).family(),family);
+            assert_eq!(*bytes,before);
+        }
+        assert!(!valid_backup("xlsm","wrong family",&pb));
+        assert!(!valid_backup("pptm","wrong family",&sb));
+        assert!(!valid_backup("xlsm","broken",b"broken"));
+        assert!(!valid_backup("pptm","broken",b"broken"));
+        let restored=pureoffice_sheet::Workbook::open(&sb,pureoffice_opc::sniff(&sb,"xlsx"),"restored").unwrap();
+        assert_eq!(restored.kind,FileKind::Xlsm);
+        let saved=Package::read(&restored.save(FileKind::Xlsm).unwrap()).unwrap();
+        assert_eq!(saved.get("xl/vbaProject.bin"),Some(&b"opaque sheet VBA"[..]));
+    }
+
+    #[test]
+    fn decrypted_ooxml_routes_by_content_and_unknown_packages_do_not_use_extension() {
+        assert_eq!(decrypted_family(FileKind::Docx).unwrap(),Family::Writer);
+        assert_eq!(decrypted_family(FileKind::Xlsx).unwrap(),Family::Sheet);
+        assert_eq!(decrypted_family(FileKind::Pptx).unwrap(),Family::Slides);
+        let mut unknown=Package::new(); unknown.put("x/main.xml","<a/>",Some("application/vnd.example.unknown"));
+        let bytes=unknown.write();
+        assert_eq!(pureoffice_opc::sniff(&bytes,"docx"),FileKind::Docx);
+        let kind=pureoffice_opc::sniff(&bytes,"");
+        assert_eq!(kind,FileKind::Unknown);
+        assert!(decrypted_family(kind).is_err());
+    }
+}
+
+#[cfg(test)]
+mod history_shortcut_tests {
+    use super::{dispatch_history_shortcut,office_key_context,DocCommand};
+    use pureoffice_opc::Family;
+
+    #[test]
+    fn office_history_shortcut_dispatches_commands_only_for_slides() {
+        let mut commands=Vec::new();
+        assert_eq!(office_key_context(Some(Family::Slides)),"Office SlidesHistory");
+        assert_eq!(office_key_context(Some(Family::Writer)),"Office");
+        let slide_context=gpui::KeyContext::parse(office_key_context(Some(Family::Slides))).unwrap();
+        assert!(slide_context.contains("Office"));
+        assert!(slide_context.contains("SlidesHistory"));
+        assert!(!slide_context.contains("Slides"));
+        let writer_context=gpui::KeyContext::parse(office_key_context(Some(Family::Writer))).unwrap();
+        assert!(writer_context.contains("Office"));
+        assert!(!writer_context.contains("SlidesHistory"));
+        let binding=gpui::KeyBinding::new("secondary-z",crate::editor::keymap::Undo,Some(super::SLIDES_HISTORY_KEY_CONTEXT));
+        let predicate=binding.predicate().unwrap();
+        assert_eq!(predicate.depth_of(std::slice::from_ref(&slide_context)),Some(1));
+        assert!(predicate.depth_of(std::slice::from_ref(&writer_context)).is_none());
+        assert!(dispatch_history_shortcut(Some(Family::Slides),false,false,|command|commands.push(command)));
+        assert!(matches!(commands.as_slice(),[DocCommand::Undo]));
+        commands.clear();
+        assert!(dispatch_history_shortcut(Some(Family::Slides),false,true,|command|commands.push(command)));
+        assert!(matches!(commands.as_slice(),[DocCommand::Redo]));
+        commands.clear();
+        assert!(!dispatch_history_shortcut(Some(Family::Writer),false,false,|command|commands.push(command)));
+        assert!(commands.is_empty());
+        assert!(!dispatch_history_shortcut(None,false,true,|command|commands.push(command)));
+        assert!(!dispatch_history_shortcut(Some(Family::Slides),true,false,|command|commands.push(command)));
+        assert!(commands.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod open_request_tests {
+    use super::OpenRequests;
+    use std::path::PathBuf;
+
+    #[test]
+    fn batch_open_requests_keep_every_path_in_order() {
+        let mut requests=OpenRequests::default();
+        let first=PathBuf::from("one.doc");
+        let second=PathBuf::from("two.xls");
+        let third=PathBuf::from("three.ppt");
+        let generation=requests.replace(vec![first.clone(),second.clone(),third.clone()]);
+        assert!(requests.is_current(generation));
+        assert_eq!(requests.paths.pop_front(),Some(first));
+        assert_eq!(requests.paths.pop_front(),Some(second));
+        assert_eq!(requests.paths.pop_front(),Some(third));
+        assert!(requests.paths.is_empty());
+    }
+
+    #[test]
+    fn replacing_open_batch_rejects_stale_completion() {
+        let mut requests=OpenRequests::default();
+        let stale=requests.replace(vec![PathBuf::from("protected.docx"),PathBuf::from("later.doc")]);
+        assert_eq!(requests.paths.pop_front(),Some(PathBuf::from("protected.docx")));
+        let current=requests.replace(vec![PathBuf::from("replacement.xlsx")]);
+        assert!(!requests.is_current(stale));
+        assert!(requests.is_current(current));
+        assert_eq!(requests.paths.pop_front(),Some(PathBuf::from("replacement.xlsx")));
+        assert!(requests.paths.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod quit_guard_tests {
+    use super::{aggregate_quit_prompt,app_quit_decision,quit_menu_item,quit_save_retry_notice,window_close_decision,QuitGuardDecision};
+
+    #[test]
+    fn app_quit_requires_resolution_for_dirty_documents_in_every_office_window() {
+        assert_eq!(app_quit_decision(0,true,false),QuitGuardDecision::Allow);
+        assert_eq!(app_quit_decision(1,true,false),QuitGuardDecision::Confirm);
+        assert_eq!(app_quit_decision(2,true,false),QuitGuardDecision::Confirm);
+        assert_eq!(app_quit_decision(2,false,false),QuitGuardDecision::Block);
+    }
+
+    #[test]
+    fn explicit_discard_and_native_close_keep_their_distinct_policies() {
+        assert_eq!(app_quit_decision(2,true,true),QuitGuardDecision::Allow);
+        assert_eq!(app_quit_decision(2,false,true),QuitGuardDecision::Block);
+        assert_eq!(window_close_decision(false,true),QuitGuardDecision::Allow);
+        assert_eq!(window_close_decision(true,true),QuitGuardDecision::Confirm);
+        assert_eq!(window_close_decision(false,false),QuitGuardDecision::Block);
+    }
+
+    #[test]
+    fn quit_prompt_aggregates_dirty_titles_and_sensitive_state_across_windows() {
+        let (titles,sensitive)=aggregate_quit_prompt([
+            (vec!["one.docx".into()],false),
+            (vec!["two.xlsx".into(),"three.pptx".into()],true),
+        ]);
+        assert_eq!(titles,vec!["one.docx".to_string(),"two.xlsx".to_string(),"three.pptx".to_string()]);
+        assert!(sensitive);
+    }
+
+    #[test]
+    fn save_all_retry_notice_matches_recovery_policy() {
+        assert_eq!(quit_save_retry_notice(true).1,"Finish saving before quitting; protected changes have no recovery copy");
+        assert_eq!(quit_save_retry_notice(false).1,"Finish saving before quitting; recovery copies were retained");
+    }
+
+    #[test]
+    fn application_menu_uses_the_global_quit_action() {
+        let gpui::MenuItem::Action{action,..}=quit_menu_item() else { panic!("quit menu item must dispatch an action"); };
+        assert!(action.as_any().is::<crate::app::Quit>());
     }
 }

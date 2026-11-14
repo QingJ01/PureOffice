@@ -1,7 +1,220 @@
 use super::*;
+use pureoffice_opc::chart::{ChartKind, Series};
+use crate::smartart::{Layout, SmartArt};
 
 fn text(t: &str, size: f32) -> TextBody {
     TextBody { paras: vec![Para { runs: vec![Run { text: t.into(), size: Some(size), bold: true, ..Default::default() }], ..Default::default() }], scale: 1., ..Default::default() }
+}
+
+fn sample_chart() -> Chart {
+    Chart {
+        title: "Quarterly".into(),
+        kind: ChartKind::Line,
+        categories: vec!["Q1".into(), "Q2".into()],
+        series: vec![Series { name: "Sales".into(), values: vec![Some(2.), Some(4.)], category_formula: None, value_formula: None }],
+        colors: vec![],
+    }
+}
+
+#[test]
+fn chart_new_reopen_update_delete_keeps_unrelated_shapes() {
+    let mut p = Presentation::new();
+    let untouched = p.slides[0].shapes[0].raw.clone();
+    let id = p.add_chart(0, sample_chart());
+    let original = p.save().unwrap();
+    let mut p = Presentation::open(&original).unwrap();
+    let shape = p.slides[0].shapes.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(shape.kind, Kind::Chart);
+    let part = shape.chart_part.clone().unwrap();
+    let rid = shape.embed.clone().unwrap();
+    assert_eq!(shape.chart.as_ref().unwrap(), &sample_chart());
+    assert_eq!(p.pkg.content_type(&part), Some(CHART_CT));
+    assert_eq!(p.pkg.target(&p.slides[0].part, &rid).unwrap().target, part);
+    assert_eq!(p.slides[0].shapes[0].raw, untouched);
+    let original_part = p.pkg.get(&part).unwrap().to_vec();
+    p.save().unwrap();
+    assert_eq!(p.pkg.get(&part).unwrap(), original_part, "an untouched chart part remains unchanged");
+    p.slides[0].shapes.iter_mut().find(|s| s.id == id).unwrap().chart.as_mut().unwrap().title = "Revised".into();
+    let mut edited = Presentation::open(&p.save().unwrap()).unwrap();
+    assert_eq!(edited.slides[0].shapes.iter().find(|s| s.id == id).unwrap().chart.as_ref().unwrap().title, "Revised");
+    assert_ne!(edited.pkg.get(&part).unwrap(), &original_part);
+    assert_eq!(edited.slides[0].shapes[0].raw, untouched);
+    assert!(edited.remove_chart(0, id));
+    assert!(!edited.remove_chart(0, id));
+    let deleted = Presentation::open(&edited.save().unwrap()).unwrap();
+    assert_eq!(deleted.slides[0].shapes.len(), 2);
+    assert_eq!(deleted.slides[0].shapes[0].raw, untouched);
+    assert!(!deleted.pkg.has(&part));
+    assert!(deleted.pkg.target(&deleted.slides[0].part, &rid).is_none());
+}
+
+#[test]
+fn smartart_process_hierarchy_cycle_native_roundtrip_edit() {
+    for layout in [Layout::Process, Layout::Hierarchy, Layout::Cycle] {
+        let mut p = Presentation::new();
+        let untouched = p.slides[0].shapes[0].raw.clone();
+        let model = SmartArt::sample(layout);
+        let id = p.add_smart_art(0, model.clone());
+        let mut p = Presentation::open(&p.save().unwrap()).unwrap();
+        let shape = p.slides[0].shapes.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(shape.kind, Kind::SmartArt);
+        assert_eq!(shape.smart_art.as_ref(), Some(&model));
+        assert_eq!(p.slides[0].shapes[0].raw, untouched);
+
+        let parts = shape.diagram_parts.clone().unwrap();
+        for (part, kind, content_type) in [
+            (&parts.data, "diagramData", "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"),
+            (&parts.layout, "diagramLayout", "application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml"),
+            (&parts.quick_style, "diagramQuickStyle", "application/vnd.openxmlformats-officedocument.drawingml.diagramStyle+xml"),
+            (&parts.colors, "diagramColors", "application/vnd.openxmlformats-officedocument.drawingml.diagramColors+xml"),
+            (&parts.drawing, "diagramDrawing", "application/vnd.ms-office.drawingml.diagramDrawing+xml"),
+        ] {
+            assert_eq!(p.pkg.content_type(&part.part), Some(content_type));
+            let rel = p.pkg.target(&p.slides[0].part, &part.rel_id).unwrap();
+            assert_eq!(rel.short_kind(), kind);
+            assert_eq!(rel.target, part.part);
+        }
+        let data = p.pkg.text(&parts.data.part).unwrap();
+        assert!(data.contains(r#"<dgm:pt modelId="0" type="doc"/>"#));
+        assert!(data.contains(r#"type="parOf" srcId="0""#));
+        assert!(data.contains("<dgm:t><a:p><a:r>"));
+        let layout_xml = p.pkg.text(&parts.layout.part).unwrap();
+        assert!(layout_xml.contains(&format!(r#"uniqueId="urn:pureoffice:{}""#, layout.name())));
+        let cache = p.pkg.text(&parts.drawing.part).unwrap();
+        assert!(cache.contains("<dsp:spTree>"));
+        assert!(cache.contains("<a:prstGeom prst=\"roundRect\">"));
+        assert!(smartart_ooxml::node_texts(&cache).contains(&"开始".to_string()));
+        assert!(data.contains(&format!(r#"relId="{}""#, parts.drawing.rel_id)));
+        let original_data = p.pkg.get(&parts.data.part).unwrap().to_vec();
+        let original_cache = p.pkg.get(&parts.drawing.part).unwrap().to_vec();
+        p.save().unwrap();
+        assert_eq!(p.pkg.get(&parts.data.part).unwrap(), original_data);
+        assert_eq!(p.pkg.get(&parts.drawing.part).unwrap(), original_cache);
+
+        let shape = p.slides[0].shapes.iter_mut().find(|s| s.id == id).unwrap();
+        shape.smart_art.as_mut().unwrap().nodes[0].text = "Revised".into();
+        shape.x += 100;
+        shape.dirty = true;
+        p.slides[0].dirty = true;
+        let edited = Presentation::open(&p.save().unwrap()).unwrap();
+        let shape = edited.slides[0].shapes.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(shape.kind, Kind::SmartArt);
+        assert_eq!(shape.smart_art.as_ref().unwrap().nodes[0].text, "Revised");
+        assert_eq!(shape.diagram_parts.as_ref().unwrap(), &parts);
+        assert_eq!(edited.slides[0].shapes[0].raw, untouched);
+        assert_eq!(shape.x, 1524100);
+        assert!(edited.pkg.text(&parts.data.part).unwrap().contains("<a:t>Revised</a:t>"));
+        assert!(smartart_ooxml::node_texts(&edited.pkg.text(&parts.drawing.part).unwrap()).contains(&"Revised".to_string()));
+    }
+}
+
+#[test]
+fn unsupported_smartart_keeps_frame_parts_and_cached_shapes() {
+    let mut p = Presentation::new();
+    let id = p.add_smart_art(0, SmartArt::sample(Layout::Process));
+    let parts = p.slides[0].shapes.iter().find(|s| s.id == id).unwrap().diagram_parts.clone().unwrap();
+    let layout = p.pkg.text(&parts.layout.part).unwrap().replace("urn:pureoffice:process", "urn:external:unknown-layout");
+    p.pkg.put(&parts.layout.part, layout, Some("application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml"));
+    let mut p = Presentation::open(&p.save().unwrap()).unwrap();
+    let shape = p.slides[0].shapes.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(shape.kind, Kind::Group);
+    assert_eq!(shape.smart_art, None);
+    assert_eq!(shape.children.iter().filter(|s| s.text.is_some()).count(), 3);
+    assert!(shape.children.iter().any(|s| s.text.as_ref().is_some_and(|t| t.paras.iter().flat_map(|p| &p.runs).any(|r| r.text == "开始"))));
+    let frame = shape.raw.clone();
+    let data = p.pkg.get(&parts.data.part).unwrap().to_vec();
+    let layout = p.pkg.get(&parts.layout.part).unwrap().to_vec();
+    let rels = p.pkg.rels(&p.slides[0].part);
+
+    p.slides[0].shapes[0].x += 1;
+    p.slides[0].shapes[0].dirty = true;
+    p.slides[0].dirty = true;
+    let reopened = Presentation::open(&p.save().unwrap()).unwrap();
+    let shape = reopened.slides[0].shapes.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(shape.kind, Kind::Group);
+    assert_eq!(shape.raw, frame);
+    assert_eq!(reopened.pkg.get(&parts.data.part).unwrap(), data);
+    assert_eq!(reopened.pkg.get(&parts.layout.part).unwrap(), layout);
+    assert_eq!(reopened.pkg.rels(&reopened.slides[0].part), rels);
+    assert!(reopened.pkg.text(&reopened.slides[0].part).unwrap().contains("<dgm:relIds"));
+    assert!(!reopened.pkg.text(&reopened.slides[0].part).unwrap().contains("<p:grpSp>"));
+}
+
+#[test]
+fn smartart_palette_styles_native_data_cache_and_round_trip() {
+    use crate::smartart::Style;
+    for style in [Style::Flat,Style::Outline,Style::Shadow] {
+        let mut p=Presentation::new(); let mut art=SmartArt::sample(Layout::Hierarchy); art.colors=vec![0x112233,0xAABBCC]; art.style=style;
+        let id=p.add_smart_art(0,art.clone()); let mut back=Presentation::open(&p.save().unwrap()).unwrap(); let shape=back.slides[0].shapes.iter().find(|s|s.id==id).unwrap(); assert_eq!(shape.smart_art.as_ref(),Some(&art));
+        let parts=shape.diagram_parts.clone().unwrap(); let data=back.pkg.text(&parts.data.part).unwrap(); let cache=back.pkg.text(&parts.drawing.part).unwrap();
+        for xml in [&data,&cache] { assert!(xml.contains("112233") && xml.contains("AABBCC")); assert_eq!(xml.contains("outerShdw"),style==Style::Shadow); assert_eq!(xml.contains("<a:noFill/>"),style==Style::Outline); }
+        let original=back.pkg.get(&parts.drawing.part).unwrap().to_vec(); back.save().unwrap(); assert_eq!(back.pkg.get(&parts.drawing.part).unwrap(),original);
+        let shape=back.slides[0].shapes.iter_mut().find(|s|s.id==id).unwrap(); shape.smart_art=Some(art.with_text("Director\n  Engineering\n  Sales\n  Support").unwrap()); shape.dirty=true; back.slides[0].dirty=true;
+        let edited=Presentation::open(&back.save().unwrap()).unwrap(); let shape=edited.slides[0].shapes.iter().find(|s|s.id==id).unwrap(); assert_eq!(shape.smart_art.as_ref().unwrap().colors,art.colors); assert_eq!(shape.smart_art.as_ref().unwrap().style,style); assert_eq!(shape.smart_art.as_ref().unwrap().nodes.len(),4); assert_eq!(shape.diagram_parts.as_ref(),Some(&parts));
+    }
+}
+
+#[test]
+fn duplicate_slide_isolates_editable_chart_and_smartart_parts() {
+    use crate::smartart::Style;
+    let mut p=Presentation::new(); p.slides[0].shapes.clear();
+    let mut art=SmartArt::from_text(Layout::Process,"Start\nReview\nApprove\nFinish").unwrap(); art.style=Style::Outline; art.colors=vec![0x112233,0xAABBCC]; p.add_smart_art(0,art.clone()); p.add_chart(0,sample_chart());
+    let mut p=Presentation::open(&p.save().unwrap()).unwrap(); let original=p.slides[0].shapes[0].diagram_parts.clone().unwrap(); let original_xml=p.pkg.get(&original.data.part).unwrap().to_vec();
+    let b=p.duplicate_slide(0); let c=p.duplicate_slide(b);
+    let hierarchy=SmartArt {layout:Layout::Hierarchy,style:Style::Shadow,..art.with_text("Director\nEngineering\nSales").unwrap()};
+    let cycle=SmartArt {layout:Layout::Cycle,style:Style::Flat,..art.with_text("N1\nN2\nN3\nN4\nN5\nN6").unwrap()};
+    p.slides[b].shapes[0].smart_art=Some(hierarchy.clone()); p.slides[c].shapes[0].smart_art=Some(cycle.clone());
+    p.slides[b].shapes[1].chart.as_mut().unwrap().title="Second".into(); p.slides[c].shapes[1].chart.as_mut().unwrap().title="Third".into();
+    let mut back=Presentation::open(&p.save().unwrap()).unwrap();
+    for (i,expected) in [art,hierarchy,cycle].iter().enumerate() { assert_eq!(back.slides[i].shapes[0].smart_art.as_ref(),Some(expected)); assert_eq!(back.slides[i].shapes[1].chart.as_ref().unwrap().title,["Quarterly","Second","Third"][i]); }
+    assert_eq!(back.pkg.get(&original.data.part).unwrap(),original_xml);
+    let parts:Vec<_>=back.slides.iter().map(|s|s.shapes[0].diagram_parts.clone().unwrap()).collect(); assert_ne!(parts[0].data.part,parts[1].data.part); assert_ne!(parts[1].data.part,parts[2].data.part);
+    for slide in &back.slides { let p=slide.shapes[0].diagram_parts.as_ref().unwrap(); for part in [&p.data,&p.layout,&p.quick_style,&p.colors,&p.drawing] {assert_eq!(back.pkg.target(&slide.part,&part.rel_id).unwrap().target,part.part);} }
+    let again=Presentation::open(&back.save().unwrap()).unwrap(); for (a,b) in back.slides.iter().zip(&again.slides) {assert_eq!(a.shapes[0].smart_art,b.shapes[0].smart_art);}
+}
+
+#[test]
+fn duplicate_slide_preserves_unknown_diagram_parts_verbatim() {
+    let mut p=Presentation::new(); p.slides[0].shapes.clear(); p.add_smart_art(0,SmartArt::sample(Layout::Process)); let parts=p.slides[0].shapes[0].diagram_parts.clone().unwrap(); p.save().unwrap();
+    let layout=p.pkg.text(&parts.layout.part).unwrap().replace("urn:pureoffice:process","urn:foreign:complex"); p.pkg.put(&parts.layout.part,layout,None);
+    let mut p=Presentation::open(&p.pkg.write()).unwrap(); assert!(p.slides[0].shapes[0].smart_art.is_none()); p.duplicate_slide(0);
+    let q=Presentation::open(&p.save().unwrap()).unwrap(); let copy=q.slides[1].shapes[0].diagram_parts.as_ref().unwrap();
+    for (a,b) in [(&parts.data,&copy.data),(&parts.layout,&copy.layout),(&parts.quick_style,&copy.quick_style),(&parts.colors,&copy.colors),(&parts.drawing,&copy.drawing)] { assert_ne!(a.part,b.part); assert_eq!(q.pkg.get(&a.part),q.pkg.get(&b.part)); }
+    assert_eq!(q.slides[0].shapes[0].raw,q.slides[1].shapes[0].raw);
+}
+
+#[test]
+fn presentation_snapshot_restores_parts_order_and_size_after_save() {
+    let mut p=Presentation::new(); p.add_smart_art(0,SmartArt::sample(Layout::Process)); let before=p.clone(); let size=p.size;
+    let other=p.duplicate_slide(0); p.slides[other].shapes.iter_mut().find_map(|s|s.smart_art.as_mut()).unwrap().nodes[0].text="Copy".into(); p.set_size(size.0+12700,size.1+12700);
+    let recovery=Presentation::open(&p.clone().save().unwrap()).unwrap(); assert_eq!(recovery.slides.len(),2); assert_eq!(recovery.size,p.size);
+    p.save().unwrap(); let after=p.clone(); p=before; let undo=Presentation::open(&p.save().unwrap()).unwrap(); assert_eq!(undo.slides.len(),1); assert_eq!(undo.size,size);
+    p=after; let redo=Presentation::open(&p.save().unwrap()).unwrap(); assert_eq!(redo.slides.len(),2); assert_eq!(redo.slides[1].shapes.iter().find_map(|s|s.smart_art.as_ref()).unwrap().nodes[0].text,"Copy");
+    let before_delete=p.clone(); p.delete_slide(0); p.save().unwrap(); p=before_delete; let back=Presentation::open(&p.save().unwrap()).unwrap(); assert_eq!(back.slides.len(),2); assert!(back.slides[0].shapes.iter().any(|s|s.smart_art.is_some()));
+}
+
+#[test]
+fn unsupported_and_mixed_chart_frames_remain_other_and_verbatim() {
+    let mut p = Presentation::new();
+    let id = p.add_chart(0, sample_chart());
+    let mut pkg = Package::read(&p.save().unwrap()).unwrap();
+    let part = p.slides[0].shapes.iter().find(|s| s.id == id).unwrap().chart_part.as_ref().unwrap();
+    pkg.put(part, sample_chart().to_xml().replace("lineChart", "doughnutChart"), None);
+    let mut reopened = Presentation::open(&pkg.write()).unwrap();
+    assert_eq!(reopened.slides[0].shapes.iter().find(|s| s.id == id).unwrap().kind, Kind::Other);
+    let original_part = reopened.pkg.get(part).unwrap().to_vec();
+    reopened.slides[0].dirty = true;
+    let saved = Presentation::open(&reopened.save().unwrap()).unwrap();
+    assert_eq!(saved.pkg.get(part), Some(original_part.as_slice()));
+    assert_eq!(saved.slides[0].shapes.iter().find(|s| s.id == id).unwrap().kind, Kind::Other);
+    let mut mixed_pkg = saved.pkg;
+    let mixed = sample_chart().to_xml().replace("</c:plotArea>", "<c:doughnutChart/></c:plotArea>");
+    mixed_pkg.put(part, mixed.clone(), None);
+    let mut mixed_deck = Presentation::open(&mixed_pkg.write()).unwrap();
+    assert_eq!(mixed_deck.slides[0].shapes.iter().find(|s| s.id == id).unwrap().kind, Kind::Other);
+    mixed_deck.slides[0].dirty = true;
+    let roundtrip = Presentation::open(&mixed_deck.save().unwrap()).unwrap();
+    assert_eq!(roundtrip.pkg.text(part).as_deref(), Some(mixed.as_str()));
 }
 
 #[test]
@@ -24,7 +237,7 @@ fn blank_deck_reads_with_inherited_placeholders() {
     let blank = p.layouts()[5].0.clone();
     let at = p.add_slide(None, Some(&blank));
     assert!(p.slides[at].shapes.is_empty());
-    assert_eq!(Presentation::open(&p.save()).unwrap().slides.len(), 3);
+    assert_eq!(Presentation::open(&p.save().unwrap()).unwrap().slides.len(), 3);
 }
 
 #[test]
@@ -48,7 +261,7 @@ fn edits_round_trip_and_untouched_shapes_stay_verbatim() {
     box_.fill = Some(0xFFF2CC);
     p.slides[1].shapes.push(box_);
     p.slides[1].dirty = true;
-    let bytes = p.save();
+    let bytes = p.save().unwrap();
     let q = Presentation::open(&bytes).unwrap();
     assert_eq!(q.slides.len(), 2);
     let s = &q.slides[1];
@@ -72,7 +285,7 @@ fn reorder_duplicate_delete() {
     assert_eq!(p.slides.len(), 3);
     p.move_slide(2, 0);
     p.delete_slide(1);
-    let q = Presentation::open(&p.save()).unwrap();
+    let q = Presentation::open(&p.save().unwrap()).unwrap();
     assert_eq!(q.slides.len(), 2);
     assert_eq!(q.slides[1].shapes[0].text.as_ref().unwrap().plain(), "一");
     // The deleted slide's part is gone from the package.
@@ -97,7 +310,7 @@ fn pictures_and_theme_colors() {
     pic.embed = Some(rid);
     p.slides[0].shapes.push(pic);
     p.slides[0].dirty = true;
-    let q = Presentation::open(&p.save()).unwrap();
+    let q = Presentation::open(&p.save().unwrap()).unwrap();
     let s = q.slides[0].shapes.iter().find(|s| s.kind == Kind::Picture).unwrap();
     assert_eq!(s.image.as_deref(), Some(part.as_str()));
     assert_eq!(q.media(&part), Some(&png[..]));
@@ -123,7 +336,7 @@ fn restyled_shapes_presets_and_fonts_round_trip() {
     p.slides[0].shapes.push(a);
     p.slides[0].shapes.push(Shape::new(51, "Shape 51", "chevron", (10, 10, 1000, 1000)));
     p.slides[0].dirty = true;
-    let q = Presentation::open(&p.save()).unwrap();
+    let q = Presentation::open(&p.save().unwrap()).unwrap();
     let s = &q.slides[0].shapes;
     assert_eq!((s[0].fill, s[0].line.map(|l| l.0), s[0].rot), (Some(0x4472C4), Some(0), 15.));
     assert_eq!(s[0].text.as_ref().unwrap().paras[0].runs[0].font.as_deref(), Some("黑体"));
@@ -138,7 +351,7 @@ fn speaker_notes_round_trip() {
     p.slides[0].notes = "开场白\n提到 <预算> & 进度".into();
     p.slides[0].notes_dirty = true;
     let at = p.add_slide(None, None);
-    let bytes = p.save();
+    let bytes = p.save().unwrap();
     let mut q = Presentation::open(&bytes).unwrap();
     assert_eq!(q.slides[0].notes, "开场白\n提到 <预算> & 进度");
     assert_eq!(q.slides[at].notes, "");
@@ -149,7 +362,7 @@ fn speaker_notes_round_trip() {
     q.slides[0].notes = "改过的备注".into();
     q.slides[0].notes_dirty = true;
     let d = q.duplicate_slide(0);
-    let r = Presentation::open(&q.save()).unwrap();
+    let r = Presentation::open(&q.save().unwrap()).unwrap();
     assert_eq!(r.slides[0].notes, "改过的备注");
     assert_eq!(r.slides[d].notes, "改过的备注");
     let masters = r.pkg.parts.iter().filter(|(n, _)| n.starts_with("ppt/notesMasters/") && n.ends_with(".xml")).count();
@@ -159,7 +372,7 @@ fn speaker_notes_round_trip() {
     // Deleting a slide removes its notes page as well.
     let mut r = r;
     r.delete_slide(0);
-    let t = Presentation::open(&r.save()).unwrap();
+    let t = Presentation::open(&r.save().unwrap()).unwrap();
     assert_eq!(t.pkg.parts.iter().filter(|(n, _)| n.starts_with("ppt/notesSlides/") && n.ends_with(".xml")).count(), 1);
 }
 
@@ -168,18 +381,18 @@ fn transition_round_trips() {
     let mut p = Presentation::new();
     p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left };
     p.slides[0].dirty = true;
-    let mut q = Presentation::open(&p.save()).unwrap();
+    let mut q = Presentation::open(&p.save().unwrap()).unwrap();
     assert_eq!(q.slides[0].transition, Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left });
     q.slides[0].transition = Transition { kind: TransitionKind::Wipe, speed: 1.0, dir: Direction::Right };
     q.slides[0].dirty = true;
-    let r = Presentation::open(&q.save()).unwrap();
+    let r = Presentation::open(&q.save().unwrap()).unwrap();
     assert_eq!(r.slides[0].transition.kind, TransitionKind::Wipe);
     assert_eq!(r.slides[0].transition.dir, Direction::Right, "wipe direction survives");
     // Clearing writes no transition element at all.
     let mut r = r;
     r.slides[0].transition = Transition::default();
     r.slides[0].dirty = true;
-    let s = Presentation::open(&r.save()).unwrap();
+    let s = Presentation::open(&r.save().unwrap()).unwrap();
     assert_eq!(s.slides[0].transition.kind, TransitionKind::None);
 }
 
@@ -194,7 +407,7 @@ fn group_round_trips() {
     ];
     p.slides[0].shapes.push(g);
     p.slides[0].dirty = true;
-    let q = Presentation::open(&p.save()).unwrap();
+    let q = Presentation::open(&p.save().unwrap()).unwrap();
     let g = q.slides[0].shapes.iter().find(|s| s.kind == Kind::Group).expect("group survives");
     assert_eq!(g.kind, Kind::Group);
     assert_eq!(g.children.len(), 2);
@@ -211,20 +424,97 @@ fn table_round_trips() {
     t.table = vec![vec![text("A", 18.), text("B", 18.)], vec![text("1", 18.), text("2", 18.)]];
     p.slides[0].shapes.push(t);
     let mut grad = Shape::new(41, "渐变椭圆", "ellipse", (6_400_000, 1_400_000, 3_400_000, 1_600_000));
-    grad.fill_grad = Some(Gradient { stops: vec![(0x2B6CD8, 0.0), (0xF2A900, 1.0)], angle: 30., radial: false });
-    grad.shadow = Some(ShadowSpec { color: 0x000000, blur: 60000, dist: 45000, dir: 45. });
+    grad.fill_grad = Some(Gradient { stops: vec![(0x2B6CD8, 0.0), (0xF2A900, 1.0)], angle: 30., radial: false, ..Default::default() });
+    grad.shadow = Some(ShadowSpec { color: 0x000000, blur: 60000, dist: 45000, dir: 45., ..Default::default() });
     grad.rot = 20.;
     p.slides[0].shapes.push(grad);
     let tri = r#"<p:sp><p:nvSpPr><p:cNvPr id="61" name="自由曲线 1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="6000000" y="3200000"/><a:ext cx="3600000" cy="2250000"/></a:xfrm><a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="0" b="0"/><a:pathLst><a:path w="3600000" h="2250000"><a:moveTo><a:pt x="1800000" y="0"/></a:moveTo><a:lnTo><a:pt x="3600000" y="2250000"/></a:lnTo><a:lnTo><a:pt x="0" y="2250000"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom><a:solidFill><a:srgbClr val="00A86B"/></a:solidFill></p:spPr></p:sp>"#;
     p.slides[0].shapes.push(Shape::from_xml(61, "自由曲线 1", tri));
     p.slides[0].dirty = true;
-    let q = Presentation::open(&p.save()).unwrap();
+    let q = Presentation::open(&p.save().unwrap()).unwrap();
     let t = q.slides[0].shapes.iter().find(|s| s.kind == Kind::Table).expect("table survives");
     assert_eq!(t.kind, Kind::Table);
     assert_eq!((t.x, t.y, t.w, t.h), (1000000, 1000000, 4000000, 2000000));
     assert_eq!(t.table.len(), 2);
     assert_eq!(t.table[0][1].plain(), "B");
     assert_eq!(t.table[1][0].plain(), "1");
+}
+
+#[test]
+fn potx_template_copy_normalizes_the_presentation_main_content_type() {
+    const POTX_CT: &str = "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml";
+    const PPTX_CT: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml";
+    let mut template = Presentation::new();
+    let main = template.pkg.main_part().unwrap();
+    template.pkg.content_types.overrides.insert(main.clone(), POTX_CT.into());
+    let template_bytes = template.save().unwrap();
+    assert_eq!(pureoffice_opc::sniff(&template_bytes, "pptx"), pureoffice_opc::FileKind::Potx);
+
+    let mut copy = Presentation::open(&template_bytes).unwrap();
+    assert_eq!(copy.pkg.main_part().as_deref(), Some(main.as_str()));
+    assert_eq!(copy.pkg.content_type(&main), Some(POTX_CT));
+    copy.copy_from_template();
+    let saved = copy.save().unwrap();
+    let reopened = Presentation::open(&saved).unwrap();
+    assert_eq!(reopened.pkg.main_part().as_deref(), Some(main.as_str()));
+    assert_eq!(reopened.pkg.content_type(&main), Some(PPTX_CT));
+    assert_eq!(pureoffice_opc::sniff(&saved, "potx"), pureoffice_opc::FileKind::Pptx);
+}
+
+#[test]
+fn save_as_normalizes_supported_formats_exports_ppt_and_rejects_odp_without_mutating() {
+    let cases = [
+        (pureoffice_opc::FileKind::Pptx, "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"),
+        (pureoffice_opc::FileKind::Pptm, "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"),
+        (pureoffice_opc::FileKind::Potx, "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"),
+        (pureoffice_opc::FileKind::Ppsx, "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml"),
+    ];
+    for (kind, expected_type) in cases {
+        let mut presentation = Presentation::new();
+        let bytes = presentation.save_as(kind).unwrap();
+        let package = Package::read(&bytes).unwrap();
+        let main = package.main_part().unwrap();
+        assert_eq!(package.content_type(&main), Some(expected_type));
+        assert_eq!(pureoffice_opc::sniff(&bytes, kind.ext()), kind);
+    }
+
+    let mut legacy = Presentation::new();
+    let ppt = legacy.save_as(pureoffice_opc::FileKind::Ppt).unwrap();
+    assert_eq!(pureoffice_opc::sniff(&ppt, "ppt"), pureoffice_opc::FileKind::Ppt);
+
+    let mut odp = Presentation::new();
+    odp.pkg.put("ppt/pureoffice/source.odp", b"opaque ODP".to_vec(), Some("application/vnd.oasis.opendocument.presentation"));
+    let before = odp.pkg.write();
+    assert!(odp.save_as(pureoffice_opc::FileKind::Odp).unwrap_err().contains("Unsupported"));
+    assert_eq!(odp.pkg.write(), before);
+}
+
+#[test]
+fn save_as_preserves_vba_and_rejects_non_macro_outputs() {
+    const PPTM_CT: &str = "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml";
+    let mut source = Presentation::new();
+    let main = source.pkg.main_part().unwrap();
+    source.pkg.content_types.overrides.insert(main.clone(), PPTM_CT.into());
+    source.pkg.put("ppt/vbaProject.bin", b"opaque VBA".to_vec(), Some("application/vnd.ms-office.vbaProject"));
+    let mut rels = source.pkg.rels(&main);
+    rels.push(pureoffice_opc::Rel {
+        id: pureoffice_opc::next_rel_id(&rels),
+        kind: "http://schemas.microsoft.com/office/2006/relationships/vbaProject".into(),
+        target: "ppt/vbaProject.bin".into(),
+        external: false,
+    });
+    source.pkg.set_rels(&main, &rels);
+
+    let mut opened = Presentation::open(&source.pkg.write()).unwrap();
+    let before = opened.pkg.write();
+    assert!(opened.save_as(pureoffice_opc::FileKind::Pptx).unwrap_err().contains("VBA"));
+    assert_eq!(opened.pkg.write(), before);
+
+    let saved = opened.save_as(pureoffice_opc::FileKind::Pptm).unwrap();
+    let reopened = Package::read(&saved).unwrap();
+    let main = reopened.main_part().unwrap();
+    assert_eq!(reopened.content_type(&main), Some(PPTM_CT));
+    assert_eq!(reopened.get("ppt/vbaProject.bin"), Some(&b"opaque VBA"[..]));
 }
 
 /// Writes a small demo deck for the harness (groups, a table, transitions):
@@ -252,8 +542,8 @@ fn write_demo_deck() {
     ];
     p.slides[0].shapes.push(t);
     let mut grad = Shape::new(41, "渐变椭圆", "ellipse", (6_400_000, 1_400_000, 3_400_000, 1_600_000));
-    grad.fill_grad = Some(Gradient { stops: vec![(0x2B6CD8, 0.0), (0xF2A900, 1.0)], angle: 30., radial: false });
-    grad.shadow = Some(ShadowSpec { color: 0x000000, blur: 60000, dist: 45000, dir: 45. });
+    grad.fill_grad = Some(Gradient { stops: vec![(0x2B6CD8, 0.0), (0xF2A900, 1.0)], angle: 30., radial: false, ..Default::default() });
+    grad.shadow = Some(ShadowSpec { color: 0x000000, blur: 60000, dist: 45000, dir: 45., ..Default::default() });
     grad.rot = 20.;
     p.slides[0].shapes.push(grad);
     let tri = r#"<p:sp><p:nvSpPr><p:cNvPr id="61" name="自由曲线 1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="6000000" y="3200000"/><a:ext cx="3600000" cy="2250000"/></a:xfrm><a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="0" b="0"/><a:pathLst><a:path w="3600000" h="2250000"><a:moveTo><a:pt x="1800000" y="0"/></a:moveTo><a:lnTo><a:pt x="3600000" y="2250000"/></a:lnTo><a:lnTo><a:pt x="0" y="2250000"/></a:lnTo><a:close/></a:path></a:pathLst></a:custGeom><a:solidFill><a:srgbClr val="00A86B"/></a:solidFill></p:spPr></p:sp>"#;
@@ -276,7 +566,7 @@ fn write_demo_deck() {
         p.slides[ix].shapes.push(r);
         p.slides[ix].dirty = true;
     }
-    std::fs::write(&path, p.save()).expect("write deck");
+    std::fs::write(&path, p.save().unwrap()).expect("write deck");
 }
 
 #[test]
@@ -301,12 +591,12 @@ fn table_column_widths_round_trip() {
     t.table_cols = vec![1_000_000, 2_000_000, 3_000_000];
     p.slides[0].shapes.push(t);
     let mut grad = Shape::new(41, "渐变椭圆", "ellipse", (6_400_000, 1_400_000, 3_400_000, 1_600_000));
-    grad.fill_grad = Some(Gradient { stops: vec![(0x2B6CD8, 0.0), (0xF2A900, 1.0)], angle: 30., radial: false });
-    grad.shadow = Some(ShadowSpec { color: 0x000000, blur: 60000, dist: 45000, dir: 45. });
+    grad.fill_grad = Some(Gradient { stops: vec![(0x2B6CD8, 0.0), (0xF2A900, 1.0)], angle: 30., radial: false, ..Default::default() });
+    grad.shadow = Some(ShadowSpec { color: 0x000000, blur: 60000, dist: 45000, dir: 45., ..Default::default() });
     grad.rot = 20.;
     p.slides[0].shapes.push(grad);
     p.slides[0].dirty = true;
-    let q = Presentation::open(&p.save()).unwrap();
+    let q = Presentation::open(&p.save().unwrap()).unwrap();
     let t = q.slides[0].shapes.iter().find(|s| s.kind == Kind::Table).expect("table");
     assert_eq!(t.table_cols, vec![1_000_000, 2_000_000, 3_000_000]);
 }
@@ -322,7 +612,7 @@ fn nested_groups_round_trip() {
     outer.children = vec![inner, Shape::new(32, "b", "rect", (2_000_000, 2_000_000, 600_000, 500_000))];
     p.slides[0].shapes.push(outer);
     p.slides[0].dirty = true;
-    let q = Presentation::open(&p.save()).unwrap();
+    let q = Presentation::open(&p.save().unwrap()).unwrap();
     let g = q.slides[0].shapes.iter().find(|s| s.kind == Kind::Group).expect("outer group");
     assert_eq!(g.children.len(), 2);
     let inner = g.children.iter().find(|s| s.kind == Kind::Group).expect("inner group");
@@ -335,11 +625,11 @@ fn gradient_and_shadow_round_trip() {
     let mut p = Presentation::new();
     let mut s = Shape::new(40, "渐变形状", "roundRect", (1_000_000, 1_000_000, 3_000_000, 2_000_000));
     s.fill = Some(0x2B6CD8);
-    s.fill_grad = Some(Gradient { stops: vec![(0x2B6CD8, 0.0), (0xE81123, 1.0)], angle: 45., radial: false });
-    s.shadow = Some(ShadowSpec { color: 0x000000, blur: 40000, dist: 30000, dir: 45. });
+    s.fill_grad = Some(Gradient { stops: vec![(0x2B6CD8, 0.0), (0xE81123, 1.0)], angle: 45., radial: false, ..Default::default() });
+    s.shadow = Some(ShadowSpec { color: 0x000000, blur: 40000, dist: 30000, dir: 45., ..Default::default() });
     p.slides[0].shapes.push(s);
     p.slides[0].dirty = true;
-    let q = Presentation::open(&p.save()).unwrap();
+    let q = Presentation::open(&p.save().unwrap()).unwrap();
     let s = q.slides[0].shapes.iter().find(|s| s.name == "渐变形状").expect("shape");
     let g = s.fill_grad.as_ref().expect("gradient survives");
     assert_eq!(g.stops.len(), 2);
@@ -359,7 +649,7 @@ fn freeform_cust_geom_round_trips() {
     let mut p = Presentation::new();
     p.slides[0].shapes.push(Shape::from_xml(60, "自由曲线 1", raw));
     p.slides[0].dirty = true;
-    let q = Presentation::open(&p.save()).unwrap();
+    let q = Presentation::open(&p.save().unwrap()).unwrap();
     let s = q.slides[0].shapes.iter().find(|s| s.name == "自由曲线 1").expect("freeform");
     let path = s.path.as_ref().expect("custGeom path");
     assert_eq!(path.len(), 4, "triangle + closing point: {path:?}");
@@ -369,9 +659,67 @@ fn freeform_cust_geom_round_trips() {
 }
 
 #[test]
+fn freeform_geometry_edits_round_trip_and_unsupported_cust_geom_survives_restyle() {
+    use crate::freeform::{Geometry, Path, Segment};
+    let geometry = Geometry { paths: vec![
+        Path { segments: vec![Segment::Move((0.1, 0.5)), Segment::Cubic((0.2, 0.1), (0.8, 0.1), (0.9, 0.5)), Segment::Quad((0.5, 0.9), (0.1, 0.5)), Segment::Close], fill: true, stroke: true },
+        Path { segments: vec![Segment::Move((0.2, 0.2)), Segment::Line((0.8, 0.8))], fill: false, stroke: true },
+    ] };
+    let mut p = Presentation::new();
+    let mut shape = Shape::new(61, "Bezier", "custom", (1_000_000, 1_000_000, 3_000_000, 2_000_000));
+    shape.freeform = Some(geometry.clone());
+    shape.fill = Some(0x2B6CD8);
+    shape.line = Some((0x000000, 2.25));
+    p.slides[0].shapes.push(shape);
+    p.slides[0].dirty = true;
+    let mut loaded = Presentation::open(&p.save().unwrap()).unwrap();
+    let s = loaded.slides[0].shapes.iter().find(|s| s.id == 61).unwrap();
+    assert_eq!(s.freeform.as_ref(), Some(&geometry));
+    assert_eq!(s.freeform.as_ref().unwrap().paths.len(), 2);
+    let mut edited = geometry.clone();
+    let mut handle = edited.handles().into_iter().find(|h| h.control).unwrap();
+    handle.position = (0.24, 0.36);
+    assert!(edited.move_handle(handle, handle.position));
+    let s = loaded.slides[0].shapes.iter_mut().find(|s| s.id == 61).unwrap();
+    s.freeform = Some(edited.clone());
+    s.rot = 27.;
+    s.restyled = true;
+    s.dirty = true;
+    loaded.slides[0].dirty = true;
+    let loaded = Presentation::open(&loaded.save().unwrap()).unwrap();
+    let s = loaded.slides[0].shapes.iter().find(|s| s.id == 61).unwrap();
+    assert_eq!(s.freeform.as_ref(), Some(&edited));
+    assert!((s.rot - 27.).abs() < 0.001);
+
+    let raw = r#"<p:sp><p:nvSpPr><p:cNvPr id="62" name="Opaque curve"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="3000000" cy="2000000"/></a:xfrm><a:custGeom><a:avLst/><a:gdLst><a:gd name="guide" fmla="val 100"/></a:gdLst><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/><a:pathLst><a:path w="3000000" h="2000000"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:arcTo wR="1000000" hR="1000000" stAng="0" swAng="10800000"/></a:path></a:pathLst></a:custGeom></p:spPr></p:sp>"#;
+    let formula_raw = raw
+        .replace(r#"<a:arcTo wR="1000000" hR="1000000" stAng="0" swAng="10800000"/>"#, r#"<a:lnTo><a:pt x="3000000" y="2000000"/></a:lnTo>"#)
+        .replace("id=\"62\"", "id=\"63\"")
+        .replace("Opaque curve", "Formula curve");
+    let mut p = Presentation::new();
+    p.slides[0].shapes.push(Shape::from_xml(62, "Opaque curve", raw));
+    p.slides[0].shapes.push(Shape::from_xml(63, "Formula curve", &formula_raw));
+    p.slides[0].dirty = true;
+    let mut loaded = Presentation::open(&p.save().unwrap()).unwrap();
+    for s in loaded.slides[0].shapes.iter_mut().filter(|s| matches!(s.id, 62 | 63)) {
+        assert!(s.freeform.is_none());
+        s.fill = Some(0xE81123);
+        s.restyled = true;
+        s.dirty = true;
+    }
+    loaded.slides[0].dirty = true;
+    let loaded = Presentation::open(&loaded.save().unwrap()).unwrap();
+    let s = loaded.slides[0].shapes.iter().find(|s| s.id == 62).unwrap();
+    assert!(s.freeform.is_none());
+    assert!(s.raw.contains(r#"<a:gd name="guide" fmla="val 100"/>"#));
+    assert!(s.raw.contains("<a:arcTo"));
+    let s = loaded.slides[0].shapes.iter().find(|s| s.id == 63).unwrap();
+    assert!(s.freeform.is_none(), "custom geometry with formula guides stays opaque");
+    assert!(s.raw.contains(r#"<a:gd name="guide" fmla="val 100"/>"#));
+}
+
+#[test]
 fn ppt_keeps_table_cell_text() {
-    // .ppt cannot express our table model (no OfficeArt table writer): the
-    // exporter flattens it to a text box, but every cell text must survive.
     let mut p = Presentation::new();
     let mut t = Shape::new(2, "表格 1", "rect", (1_000_000, 1_000_000, 4_000_000, 2_000_000));
     t.kind = Kind::Table;
@@ -382,7 +730,8 @@ fn ppt_keeps_table_cell_text() {
     let all: String = q.slides[0]
         .shapes
         .iter()
-        .filter_map(|s| s.text.as_ref())
+        .filter(|s|s.kind==Kind::Table)
+        .flat_map(|s|s.table.iter().flatten())
         .map(|t| t.plain())
         .collect::<Vec<_>>()
         .join("\n");

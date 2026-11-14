@@ -677,6 +677,7 @@ fn table(n: &Handle, ctx: &Ctx) -> Option<Block> {
     let mut trs = vec![];
     rows_of(n, &mut trs, false);
     let mut rows: Vec<Vec<TableCell>> = vec![];
+    let mut col_aligns: Vec<Option<Align>> = vec![];
     let mut taken: Vec<Vec<bool>> = vec![];
     let mut all_th = vec![];
     for (r, (tr, _)) in trs.iter().enumerate() {
@@ -712,8 +713,11 @@ fn table(n: &Handle, ctx: &Ctx) -> Option<Block> {
                     taken[rr][cc] = true;
                 }
             }
+            let cell_align = align_of(td, &style(td)).or(ctx.align);
+            if r == 0 && col_aligns.len() < c + colspan { col_aligns.resize(c + colspan, None); }
+            if r == 0 { for cc in c..c + colspan { col_aligns[cc] = cell_align; } }
             let mut blocks = vec![];
-            container(td, &Ctx { align: align_of(td, &style(td)).or(ctx.align), ..Ctx::default() }, &mut blocks);
+            container(td, &Ctx { align: cell_align, ..Ctx::default() }, &mut blocks);
             // Cells hold no nested tables.
             blocks.retain(|b| !matches!(b.kind, BlockKind::Table(_)));
             if blocks.is_empty() {
@@ -738,7 +742,9 @@ fn table(n: &Handle, ctx: &Ctx) -> Option<Block> {
     }
     let head = trs.iter().take_while(|(_, h)| *h).count();
     let header_rows = if head > 0 { head } else { usize::from(all_th.first().copied().unwrap_or(false)) };
-    let mut t = Table { col_widths: col_widths(n, &trs, ncols), header_rows, header_col: false, rows };
+    col_aligns.resize(ncols, None);
+    if col_aligns.iter().all(Option::is_none) { col_aligns.clear(); }
+    let mut t = Table { col_widths: col_widths(n, &trs, ncols), col_aligns, header_rows, header_col: false, rows };
     t.repair();
     Some(Block::new(BlockKind::Table(t), RichText::default()))
 }
@@ -1057,12 +1063,13 @@ fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
     if ncols != seps.len() {
         return None;
     }
-    let aligns: Vec<Align> = seps
+    let aligns: Vec<Option<Align>> = seps
         .iter()
         .map(|c| match (c.starts_with(':'), c.ends_with(':')) {
-            (true, true) => Align::Center,
-            (false, true) => Align::Right,
-            _ => Align::Left,
+            (true, true) => Some(Align::Center),
+            (false, true) => Some(Align::Right),
+            (true, false) => Some(Align::Left),
+            _ => None,
         })
         .collect();
     let mut n = 2;
@@ -1080,13 +1087,14 @@ fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
             (0..ncols)
                 .map(|c| {
                     let mut b = Block::new(BlockKind::Text, md_inline(r.get(c).map_or("", String::as_str)));
-                    b.align = aligns[c];
+                    b.align = aligns[c].unwrap_or_default();
                     TableCell { blocks: vec![b], ..TableCell::empty() }
                 })
                 .collect()
         })
         .collect();
-    let mut t = Table { col_widths: vec![200.; ncols], header_rows: 1, header_col: false, rows };
+    let col_aligns = if aligns.iter().all(Option::is_none) { vec![] } else { aligns.clone() };
+    let mut t = Table { col_widths: vec![200.; ncols], col_aligns, header_rows: 1, header_col: false, rows };
     t.repair();
     Some((Block::new(BlockKind::Table(t), RichText::default()), n))
 }

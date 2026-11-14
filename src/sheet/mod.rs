@@ -6,13 +6,21 @@
 //! compile-clean 2026-11-09 (task-28 UI: 自动筛选 / 填充柄 / 条件格式 / 选择性粘贴)
 
 mod ribbon;
+mod analysis;
+mod names;
+mod errors;
+pub(crate) mod borders;
+pub(crate) mod text;
+use borders::{BorderRect, BorderSide};
+#[cfg(test)]
+use borders::cell_border_rect;
 
 use crate::fluent;
 use crate::input::{self as field, TextField, TextFieldEvent};
 use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use gpui::{prelude::FluentBuilder, *};
 use pureoffice_opc::{Family, FileKind};
-use pureoffice_sheet::{Clip, Edges, Workbook, calc, column_name};
+use pureoffice_sheet::{Clip, Edges, Workbook, calc, column_name, history::WorkbookHistory};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -20,9 +28,11 @@ const HEAD_H: f32 = 24.;
 const ROW_HEAD_W: f32 = 46.;
 const TABS_H: f32 = 30.;
 const FORMULA_H: f32 = 30.;
+fn manager_dialog_width(viewport:f32)->f32 {(viewport-80.).clamp(0.,640.)}
+fn sheet_dialog_max_height(viewport_height:Pixels,_manager:bool)->Pixels {(viewport_height-px(200.)).max(px(0.))}
 /// cellIs 规则的条件 (→ `ValueOperator` in apply_cf) and the 自定义筛选's;
 /// the last entry is the 公式 rule (op index 6).
-const CF_OPS: [(&str, &str); 7] = [("大于", ">"), ("小于", "<"), ("等于", "="), ("介于", "between"), ("大于等于", ">="), ("小于等于", "<="), ("使用公式", "Use formula")];
+const CF_OPS: [(&str, &str); 9] = [("大于", ">"), ("小于", "<"), ("等于", "="), ("介于", "between"), ("大于等于", ">="), ("小于等于", "<="), ("使用公式", "Use formula"), ("不等于", "<>"), ("不介于", "not between")];
 const F_OPS: [(&str, &str); 10] = [("大于", ">"), ("小于", "<"), ("等于", "="), ("大于等于", ">="), ("小于等于", "<="), ("不等于", "≠"), ("前 N 项", "Top N"), ("后 N 项", "Bottom N"), ("前 N %", "Top N %"), ("后 N %", "Bottom N %")];
 /// 突出显示 presets (fill, font; Excel's light fill / dark text sets).
 const CF_PRESETS: [(&str, &str, Option<u32>, Option<u32>); 4] = [
@@ -34,6 +44,18 @@ const CF_PRESETS: [(&str, &str, Option<u32>, Option<u32>); 4] = [
 /// IronCalc's default sizes in px (`constants.rs`, not re-exported).
 const DEF_ROW_H: f64 = 25.;
 const DEF_COL_W: f64 = 90.;
+
+fn save_as_ext(kind: FileKind, has_macros: bool, needs_xlsx: bool) -> &'static str {
+    if has_macros {"xlsm"} else if kind.writable() && !needs_xlsx {kind.ext()} else {"xlsx"}
+}
+
+fn backup_kind(has_macros: bool) -> FileKind {
+    if has_macros {FileKind::Xlsm} else {FileKind::Xlsx}
+}
+
+fn backup_ext(has_macros: bool) -> &'static str {
+    if has_macros {"xlsm"} else {"xlsx"}
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
@@ -47,11 +69,15 @@ pub enum Mode {
 
 pub struct SheetView {
     pub wb: Workbook,
+    history: WorkbookHistory,
     pub field: Entity<TextField>,
+    name_field: Entity<TextField>,
+    name_error: bool,
     pub mode: Mode,
     pub path: Option<PathBuf>,
     pub title: String,
     pub dirty: bool,
+    save_pending: bool,
     pub ribbon: crate::ribbon::RibbonState,
     pub zoom: f32,
     dragging: bool,
@@ -62,6 +88,8 @@ pub struct SheetView {
     grid_size: (f32, f32),
     /// A message for the status line (import notes, errors).
     pub note: Option<SharedString>,
+    /// Open password for the next save (标题栏 › 加密); xlsx family only.
+    pub protection: crate::crypt::ProtectionState,
     /// 查找和替换 bar: (find, replace with).
     find: Option<(Entity<TextField>, Entity<TextField>)>,
     /// The last color a 字体颜色 / 填充颜色 face applies.
@@ -73,17 +101,42 @@ pub struct SheetView {
     filling: Option<(i32, i32)>,
     /// The open 条件格式 / 自定义筛选 dialog (fields created on open).
     dlg: Option<Dlg>,
+    chart_index: Option<usize>,
+    chart_drag: Option<analysis::ChartDrag>,
+    grid_origin: Rc2,
     _subs: Vec<Subscription>,
 }
 
 /// A modal dialog over the grid; its TextFields hold the rule's operands.
 pub enum Dlg {
+    Names(names::NamesDialog),
+    RenameSheet(names::RenameSheetDialog),
+    CfManager(CfManagerDialog),
     /// cellIs 规则: (条件, 值1, 值2(between only), preset index).
-    CellIs(usize, Entity<TextField>, Entity<TextField>, usize),
+    CellIs(usize, Entity<TextField>, Entity<TextField>, usize, Option<SharedString>),
     /// 自定义筛选 for column i32: (op index, value field).
     Filter(i32, usize, Entity<TextField>),
     /// 页面设置 for the active sheet.
     PageSetup(PageSetupDlg),
+    Pivot(analysis::PivotDialog),
+    PivotDelete(String),
+    Chart(analysis::ChartDialog),
+}
+
+pub struct CfManagerDialog {
+    sheet:u32,
+    all:bool,
+    index:Option<usize>,
+    op:usize,
+    range:Entity<TextField>,
+    formula:Entity<TextField>,
+    formula2:Entity<TextField>,
+    fill:Entity<TextField>,
+    font:Entity<TextField>,
+    bold:Option<bool>,
+    italic:Option<bool>,
+    stop:bool,
+    error:Option<SharedString>,
 }
 
 /// 页面设置 dialog state: sel indices + the text fields (cm values).
@@ -104,6 +157,15 @@ pub struct PageSetupDlg {
 }
 
 const PAPERS: &[(&str, &str, i32)] = &[("A4", "A4", 9), ("A3", "A3", 8), ("Letter", "Letter", 1), ("Legal", "Legal", 5), ("B5", "B5", 13)];
+
+pub fn bind_keys(cx: &mut App) {
+    use crate::editor::keymap::{Undo,Redo};
+    cx.bind_keys([
+        KeyBinding::new("cmd-z",Undo,Some("Sheet")),
+        KeyBinding::new("cmd-shift-z",Redo,Some("Sheet")),
+        KeyBinding::new("cmd-y",Redo,Some("Sheet")),
+    ]);
+}
 const PS_OPT: &[(&str, &str)] = &[("打印网格线", "Print gridlines"), ("打印行号列号", "Print headings"), ("水平居中", "Horiz. centered"), ("垂直居中", "Vert. centered")];
 
 fn fmt_cm(inch: f64) -> String {
@@ -126,12 +188,165 @@ fn cf_icon_glyph(i: &calc::cf_types::Icon) -> &'static str {
 }
 
 /// One select-chip in the 页面设置 dialog.
-fn ps_chip(i: usize, cur: usize, zh: &'static str, en: &'static str, accent: Hsla, f: impl Fn(&mut PageSetupDlg) + 'static, cx: &mut Context<SheetView>) -> AnyElement {
-    div().id(("ps", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).border_1().border_color(if i == cur { accent } else { fluent::stroke() }).text_size(px(12.)).text_color(if i == cur { accent } else { fluent::text() }).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::PageSetup(d)) = &mut v.dlg { f(d) } cx.notify(); })).child(crate::settings::tr(zh, en)).into_any_element()
+fn ps_chip(i: usize, cur: usize, zh: &'static str, en: &'static str, _accent: Hsla, f: impl Fn(&mut PageSetupDlg) + 'static, cx: &mut Context<SheetView>) -> AnyElement {
+    crate::fd::segment(("ps", i), crate::settings::tr(zh, en), i == cur, Family::Sheet).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::PageSetup(d)) = &mut v.dlg { f(d) } cx.notify(); })).into_any_element()
+}
+
+/// A row of palette swatches that writes `#RRGGBB` into `field` (and a
+/// 无 swatch that clears it): color fields are picked, not typed.
+pub(super) fn swatch_row(id: &'static str, field: &Entity<TextField>, cx: &mut Context<SheetView>) -> Div {
+    let current = crate::fd::parse_hex(&field.read(cx).text);
+    let clear = field.clone();
+    let mut row = div().flex().flex_wrap().items_center().gap(px(2.)).child(
+        div().id((id, 99usize)).h(px(20.)).px(px(6.)).flex().items_center().rounded(px(3.)).border_1().border_color(if current.is_none() { fluent::accent(Family::Sheet) } else { fluent::stroke() }).text_size(px(11.)).cursor_pointer().child(crate::settings::tr("无", "None"))
+            .on_click(cx.listener(move |_, _, _, cx| { clear.update(cx, |f, cx| f.set_text("", cx)); cx.notify(); })),
+    );
+    for (i, c) in crate::fd::SWATCHES.iter().copied().enumerate() {
+        let f = field.clone();
+        row = row.child(crate::fd::swatch((id, i), c, current == Some(c), Family::Sheet).on_click(cx.listener(move |_, _, _, cx| { f.update(cx, |t, cx| t.set_text(&format!("#{c:06X}"), cx)); cx.notify(); })));
+    }
+    row
+}
+
+fn submit_cell_input(wb:&mut Workbook,sheet:u32,row:i32,column:i32,text:&str)->Result<(),String> {
+    let style=wb.model.get_cell_style(sheet,row,column)?;
+    let value=if text.trim_start().starts_with('\'')||!time_only_format(&style.num_fmt) {text.to_owned()} else {
+        match parse_clock_input(text) {
+            Ok(Some(value))=>value.to_string(),
+            Ok(None)=>text.to_owned(),
+            Err(())=>return Err(crate::settings::tr("时间格式无效","Invalid time").into()),
+        }
+    };
+    wb.model.set_user_input(sheet,row,column,&value)
+}
+
+fn time_only_format(format:&str)->bool {
+    let(mut quoted,mut bracketed,mut escaped,mut elapsed)=(false,false,false,false);let mut tokens=String::new();let mut bracket=String::new();
+    for ch in format.chars() {
+        if escaped {escaped=false;continue;}
+        if ch=='\\' {escaped=true;continue;}
+        if ch=='"' {quoted = !quoted;continue;}
+        if quoted {continue;}
+        if ch=='[' {bracketed=true;bracket.clear();continue;}
+        if ch==']' {let value=bracket.to_ascii_lowercase();elapsed|=matches!(value.as_str(),"h"|"hh"|"m"|"mm"|"s"|"ss");bracketed=false;continue;}
+        if bracketed {bracket.push(ch);continue;}
+        tokens.push(ch.to_ascii_lowercase());
+    }
+    !elapsed&&!tokens.contains('y')&&!tokens.contains('d')&&(tokens.contains('h')||tokens.contains('s'))
+}
+
+fn parse_clock_input(text:&str)->Result<Option<f64>,()> {
+    if text.trim_start().starts_with('\'') {return Ok(None);}
+    let normalized=text.trim().replace('：',":");let parts:Vec<_>=normalized.split(':').map(str::trim).collect();
+    if parts.len()<2||parts.iter().any(|part|part.is_empty()||!part.bytes().all(|byte|byte.is_ascii_digit())) {return Ok(None);}
+    if parts.len()>3||parts.iter().any(|part|part.len()>2) {return Err(());}
+    let (Ok(hours),Ok(minutes))=(parts[0].parse::<u32>(),parts[1].parse::<u32>()) else {return Err(());};
+    if hours>23||minutes>59 {return Err(());}
+    let day=crate::editor::reminder::DAY as f64;
+    let fraction=if parts.len()==2 {crate::editor::reminder::parse_time(&normalized).ok_or(())? as f64/day} else {
+        let seconds=parts[2].parse::<u32>().map_err(|_|())?;if seconds>59 {return Err(());}f64::from(hours*3600+minutes*60+seconds)*1000./day
+    };
+    Ok(Some(fraction))
 }
 
 impl SheetView {
+    pub fn open_cf_manager(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        let mk=|cx:&mut App,ph:&'static str| cx.new(|cx|TextField::new(ph,cx));
+        let range=mk(cx,crate::settings::tr("应用于","Applies to"));let formula=mk(cx,crate::settings::tr("条件或公式","Condition or formula"));let formula2=mk(cx,crate::settings::tr("第二个值","Second value"));let fill=mk(cx,"#RRGGBB");let font=mk(cx,"#RRGGBB");
+        let sheet=self.sheet();let first=self.wb.cf_list(sheet).first().map(|v|v.index);self.dlg=Some(Dlg::CfManager(CfManagerDialog {sheet,all:false,index:first,op:6,range,formula,formula2,fill,font,bold:None,italic:None,stop:true,error:None}));
+        if let Some(Dlg::CfManager(d))=&self.dlg {
+            let fields=[d.range.clone(),d.formula.clone(),d.formula2.clone(),d.fill.clone(),d.font.clone()];
+            for f in &fields {self._subs.push(cx.subscribe_in(f,window,|v,_,ev:&TextFieldEvent,w,cx|match ev {TextFieldEvent::Submit=>v.cf_manager_apply(cx),TextFieldEvent::Cancel=>v.close_dlg(w,cx),_=>{}}));}
+            window.focus(&fields[0].focus_handle(cx));
+        }
+        self.select_cf_manager(first,cx);cx.notify();
+    }
+
+    fn select_cf_manager(&mut self,index:Option<usize>,cx:&mut Context<Self>) {
+        let edit=index.and_then(|i|self.wb.cf_edit(self.sheet(),i).ok());
+        if let Some(Dlg::CfManager(d))=&mut self.dlg {
+            d.index=index;d.error=None;
+            if let Some(e)=edit {d.range.update(cx,|f,cx|f.set_text(&e.range,cx));d.formula.update(cx,|f,cx|f.set_text(&e.formula,cx));d.formula2.update(cx,|f,cx|f.set_text(e.formula2.as_deref().unwrap_or(""),cx));d.fill.update(cx,|f,cx|f.set_text(match e.format.fill.as_ref().map(|x|&x.color) {Some(calc::types::Color::Rgb(s))=>s.as_str(),_=>""},cx));d.font.update(cx,|f,cx|f.set_text(match e.format.font.as_ref().map(|x|&x.color) {Some(calc::types::Color::Rgb(s))=>s.as_str(),_=>""},cx));d.bold=e.format.font.as_ref().and_then(|f|f.b);d.italic=e.format.font.as_ref().and_then(|f|f.i);d.stop=e.stop_if_true;d.op=e.operator.map(|o|match o {calc::cf_types::ValueOperator::GreaterThan=>0,calc::cf_types::ValueOperator::LessThan=>1,calc::cf_types::ValueOperator::Equal=>2,calc::cf_types::ValueOperator::Between=>3,calc::cf_types::ValueOperator::GreaterThanOrEqual=>4,calc::cf_types::ValueOperator::LessThanOrEqual=>5,calc::cf_types::ValueOperator::NotEqual=>7,calc::cf_types::ValueOperator::NotBetween=>8}).unwrap_or(6)} else if index.is_some() {d.error=Some(crate::settings::tr("数据条、色阶和图标规则只读，可删除或调整优先级。","Data bar, color scale and icon rules are read-only; delete or reorder them.").into());}
+        }
+        cx.notify();
+    }
+
+    fn cf_manager_apply(&mut self,cx:&mut Context<Self>) {
+        let Some(Dlg::CfManager(d))=&self.dlg else{return};let Some(index)=d.index else{return};let (range,formula,formula2,fill,font,bold,italic,op,stop)=(d.range.read(cx).text.trim().to_string(),d.formula.read(cx).text.trim().to_string(),d.formula2.read(cx).text.trim().to_string(),d.fill.read(cx).text.trim().to_string(),d.font.read(cx).text.trim().to_string(),d.bold,d.italic,d.op,d.stop);let Ok(mut e)=self.wb.cf_edit(self.sheet(),index) else {return};
+        if !fill.is_empty() && (fill.len()!=7 || !fill.starts_with('#') || u32::from_str_radix(&fill[1..],16).is_err()) {if let Some(Dlg::CfManager(d))=&mut self.dlg {d.error=Some(crate::settings::tr("填充颜色必须是 #RRGGBB。","Fill color must be #RRGGBB.").into());}cx.notify();return;}
+        if !font.is_empty() && (font.len()!=7 || !font.starts_with('#') || u32::from_str_radix(&font[1..],16).is_err()) {if let Some(Dlg::CfManager(d))=&mut self.dlg {d.error=Some(crate::settings::tr("字体颜色必须是 #RRGGBB。","Font color must be #RRGGBB.").into());}cx.notify();return;}
+        e.range=range;e.formula=formula;e.formula2=(op==3||op==8).then_some(formula2).filter(|x|!x.is_empty());e.stop_if_true=stop;e.operator=match op {0=>Some(calc::cf_types::ValueOperator::GreaterThan),1=>Some(calc::cf_types::ValueOperator::LessThan),2=>Some(calc::cf_types::ValueOperator::Equal),3=>Some(calc::cf_types::ValueOperator::Between),4=>Some(calc::cf_types::ValueOperator::GreaterThanOrEqual),5=>Some(calc::cf_types::ValueOperator::LessThanOrEqual),7=>Some(calc::cf_types::ValueOperator::NotEqual),8=>Some(calc::cf_types::ValueOperator::NotBetween),_=>None};let mut f=e.format.font.unwrap_or_default();f.b=bold;f.i=italic;if !font.is_empty(){f.color=calc::types::Color::Rgb(font);}e.format.font=Some(f);if !fill.is_empty(){e.format.fill=Some(calc::types::Fill {color:calc::types::Color::Rgb(fill)});}let new_range=e.range.clone();match self.wb.cf_update(self.sheet(),index,&new_range,e) {Ok(())=>{self.wb.model.evaluate();self.changed(cx);self.select_cf_manager(Some(index),cx)},Err(err)=>{if let Some(Dlg::CfManager(d))=&mut self.dlg {d.error=Some(errors::conditional(&err));}cx.notify()}}
+    }
+
+    fn cf_manager_delete(&mut self,cx:&mut Context<Self>) {let Some(Dlg::CfManager(d))=&self.dlg else{return};let Some(i)=d.index else{return};match self.wb.cf_delete(self.sheet(),i) {Ok(())=>{self.changed(cx);let n=self.wb.cf_list(self.sheet()).first().map(|v|v.index);self.select_cf_manager(n,cx)},Err(e)=>{if let Some(Dlg::CfManager(d))=&mut self.dlg {d.error=Some(errors::conditional(&e));}cx.notify()}}}
+    fn cf_manager_move(&mut self,up:bool,cx:&mut Context<Self>) {let Some(Dlg::CfManager(d))=&self.dlg else{return};let Some(i)=d.index else{return};let r=if up {self.wb.cf_move_up(self.sheet(),i)} else {self.wb.cf_move_down(self.sheet(),i)};match r {Ok(())=>{self.changed(cx);self.select_cf_manager(Some(i),cx)},Err(e)=>{if let Some(Dlg::CfManager(d))=&mut self.dlg {d.error=Some(errors::conditional(&e));}cx.notify()}}}
+
+    fn cf_manager_body(&mut self,cx:&mut Context<Self>)->AnyElement {
+        let Some(Dlg::CfManager(d))=&self.dlg else{return div().into_any_element()};
+        let tr=crate::settings::tr;
+        let selected=d.index;let all=d.all;let sheet=d.sheet;let rules=self.wb.cf_list(sheet);
+        let kind_label=|r:&calc::cf_types::CfRule|match r {calc::cf_types::CfRule::CellIs {..}=>tr("单元格值","Cell value"),calc::cf_types::CfRule::Formula {..}=>tr("公式","Formula"),calc::cf_types::CfRule::DataBar {..}=>tr("数据条","Data bar"),calc::cf_types::CfRule::ColorScale {..}=>tr("色阶","Color scale"),calc::cf_types::CfRule::IconSet {..}|calc::cf_types::CfRule::IconRating {..}=>tr("图标集","Icon set"),_=>tr("其他","Other")};
+        let cols=|a:AnyElement,b:AnyElement,c:AnyElement,d_:AnyElement,e:AnyElement|div().w_full().min_w_0().flex().gap(px(8.)).items_center().child(div().w(px(36.)).flex_none().child(a)).child(div().w(px(84.)).flex_none().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(b)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(c)).child(div().w(px(100.)).flex_none().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(d_)).child(div().w(px(44.)).flex_none().child(e));
+        let rows=rules.iter().filter(|r|all||r.range.split_whitespace().any(|s|pureoffice_sheet::autofilter::ref_range(s).is_some_and(|(a,b,c,e)|{let (r1,c1,r2,c2)=self.wb.selection();a<=r2&&c>=r1&&b<=c2&&e>=c1}))).enumerate().map(|(n,r)|{
+            let i=r.index;
+            let condition=match &r.cf_rule {
+                calc::cf_types::CfRule::CellIs {operator,formula,formula2,..}=>format!("{:?} {}{}",operator,formula,formula2.as_deref().map(|v|format!("; {v}")).unwrap_or_default()),
+                calc::cf_types::CfRule::Formula {formula,..}=>format!("={}",formula.trim_start_matches('=')),
+                other=>kind_label(other).to_string(),
+            };
+            let format=self.wb.model.get_dxf_for_conditional_formatting(sheet,i as u32).ok().flatten();
+            let mut preview=div().w(px(40.)).h(px(22.)).flex_none().flex().items_center().justify_center().rounded(px(3.)).border_1().border_color(fluent::stroke()).text_size(px(12.)).child("Aa");
+            if let Some(format)=format {
+                if let Some(calc::types::Fill {color:calc::types::Color::Rgb(s)})=format.fill && let Ok(c)=u32::from_str_radix(s.trim_start_matches('#'),16) {preview=preview.bg(rgb(c));}
+                if let Some(font)=format.font {
+                    if font.b==Some(true) {preview=preview.font_weight(FontWeight::BOLD);}
+                    if font.i==Some(true) {preview=preview.italic();}
+                    if let calc::types::Color::Rgb(s)=font.color && let Ok(c)=u32::from_str_radix(s.trim_start_matches('#'),16) {preview=preview.text_color(rgb(c));}
+                }
+            }
+            div().id(("cf-manager-rule",n)).px(px(8.)).py(px(4.)).rounded(px(4.)).cursor_pointer().when(selected==Some(i),|x|x.bg(fluent::accent_soft(Family::Sheet))).hover(|s|s.bg(fluent::hover()))
+                .child(cols(div().text_color(fluent::text_secondary()).child(format!("{}",r.priority)).into_any_element(),kind_label(&r.cf_rule).into_any_element(),condition.into_any_element(),div().text_color(fluent::text_secondary()).child(r.range.clone()).into_any_element(),preview.into_any_element()))
+                .on_click(cx.listener(move|v,_,_,cx|v.select_cf_manager(Some(i),cx))).into_any_element()
+        }).collect::<Vec<_>>();
+        let empty=rows.is_empty();
+        let head=div().px(px(8.)).text_size(px(12.)).text_color(fluent::text_secondary()).child(cols(tr("优先级","Order").into_any_element(),tr("类型","Type").into_any_element(),tr("条件","Condition").into_any_element(),tr("应用于","Applies to").into_any_element(),tr("格式","Format").into_any_element()));
+        let chips=CF_OPS.iter().enumerate().map(|(i,(zh,en))|crate::fd::chip(("cfm-op",i),tr(zh,en),d.op==i,Family::Sheet).on_click(cx.listener(move|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.op=i;}cx.notify()})).into_any_element()).collect::<Vec<_>>();
+        let tri=|v:Option<bool>,zh:&'static str,en:&'static str|match v {None=>format!("{}：{}",tr(zh,en),tr("不变","unchanged")),Some(true)=>format!("{}：{}",tr(zh,en),tr("是","on")),Some(false)=>format!("{}：{}",tr(zh,en),tr("否","off"))};
+        let (fill,font)=(d.fill.clone(),d.font.clone());
+        let editor=div().w_full().min_w_0().flex().flex_col().gap(px(10.))
+            .child(crate::fd::row(tr("应用于","Applies to"),96.,crate::fd::input(&d.range)))
+            .child(crate::fd::row(tr("条件","Condition"),96.,div().flex().flex_wrap().gap(px(4.)).children(chips)))
+            .child(crate::fd::row(if d.op==6 {tr("公式","Formula")} else {tr("值","Value")},96.,crate::fd::input(&d.formula)))
+            .when(d.op==3||d.op==8,|x|x.child(crate::fd::row(tr("第二个值","Second value"),96.,crate::fd::input(&d.formula2))))
+            .child(crate::fd::row(tr("填充颜色","Fill color"),96.,div().flex().flex_col().gap(px(4.)).child(swatch_row("cfm-fill",&fill,cx)).child(crate::fd::input(&fill).w(px(120.)))))
+            .child(crate::fd::row(tr("字体颜色","Font color"),96.,div().flex().flex_col().gap(px(4.)).child(swatch_row("cfm-font",&font,cx)).child(crate::fd::input(&font).w(px(120.)))))
+            .child(crate::fd::row(tr("字形","Font style"),96.,div().flex().flex_wrap().gap(px(6.))
+                .child(crate::fd::chip("cfm-bold",tri(d.bold,"加粗","Bold"),d.bold.is_some(),Family::Sheet).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.bold=match d.bold {None=>Some(true),Some(true)=>Some(false),Some(false)=>None};}cx.notify()})))
+                .child(crate::fd::chip("cfm-italic",tri(d.italic,"倾斜","Italic"),d.italic.is_some(),Family::Sheet).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.italic=match d.italic {None=>Some(true),Some(true)=>Some(false),Some(false)=>None};}cx.notify()})))))
+            .child(crate::fd::checkbox("cfm-stop",tr("如果为真则停止","Stop if true"),d.stop,Family::Sheet).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.stop = ! d.stop;}cx.notify()})))
+            .when_some(d.error.clone(),|x,e|x.child(crate::fd::error(e)));
+        div().w_full().min_w_0().flex().flex_col().gap(px(10.))
+            .child(div().flex().items_center().gap(px(8.)).child(crate::fd::label(tr("显示规则","Show rules for"))).child(crate::fd::segments().child(crate::fd::segment("cfm-scope-sel",tr("当前选区","Selection"),!all,Family::Sheet).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.all=false;}cx.notify()}))).child(crate::fd::segment("cfm-scope-all",tr("整张工作表","This sheet"),all,Family::Sheet).on_click(cx.listener(|v,_,_,cx|{if let Some(Dlg::CfManager(d))=&mut v.dlg {d.all=true;}cx.notify()})))))
+            .child(div().flex().flex_col().rounded(px(4.)).border_1().border_color(fluent::divider()).py(px(4.))
+                .child(head).child(crate::fd::divider().my(px(4.)))
+                .child(div().id("cf-manager-list").w_full().min_w_0().max_h(px(180.)).overflow_y_scroll().px(px(4.)).children(rows).when(empty,|d|d.child(div().px(px(8.)).py(px(10.)).text_color(fluent::text_secondary()).child(tr("没有规则","No rules"))))))
+            .child(div().flex().flex_wrap().gap(px(4.))
+                .child(crate::fd::subtle("cfm-up","arrow_up",tr("上移","Move up")).on_click(cx.listener(|v,_,_,cx|v.cf_manager_move(true,cx))))
+                .child(crate::fd::subtle("cfm-down","arrow_down",tr("下移","Move down")).on_click(cx.listener(|v,_,_,cx|v.cf_manager_move(false,cx))))
+                .child(crate::fd::subtle("cfm-delete","delete",tr("删除规则","Delete rule")).on_click(cx.listener(|v,_,_,cx|v.cf_manager_delete(cx)))))
+            .child(crate::fd::section(tr("编辑规则","Edit rule")))
+            .child(if selected.is_some() {editor.into_any_element()} else {crate::fd::hint(tr("在上面选择一条规则后在这里修改。新建规则请用「条件格式」菜单。","Select a rule above to edit it here. Create new rules from the Conditional Formatting menu.")).into_any_element()}).into_any_element()
+    }
     fn build(wb: Workbook, path: Option<PathBuf>, title: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let history = WorkbookHistory::new(&wb);
+        let name_field=cx.new(|cx|TextField::new("名称 / 地址",cx));
+        let name_focus=cx.on_focus(&name_field.focus_handle(cx),window,|v,_,cx|v.name_field.update(cx,|f,cx|f.select_all_text(cx)));
+        let name_sub=cx.subscribe_in(&name_field,window,|v,_,ev:&TextFieldEvent,w,cx|match ev {
+            TextFieldEvent::Submit=>v.submit_name_box(w,cx),
+            TextFieldEvent::Cancel=>{v.name_error=false;v.note=None;w.focus(&v.field.focus_handle(cx));cx.notify();},
+            TextFieldEvent::Changed=>{v.name_error=false;cx.notify();},
+            _=>{},
+        });
         let field = cx.new(|cx| {
             let mut f = TextField::new("", cx);
             f.tab_events = true;
@@ -139,7 +354,9 @@ impl SheetView {
             f
         });
         let subs = vec![cx.subscribe_in(&field, window, |this, _f, ev: &TextFieldEvent, window, cx| this.on_field(*ev, window, cx))];
-        let mut v = SheetView { wb, field, mode: Mode::Ready, path, title, dirty: false, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, filling: None, dlg: None, _subs: subs };
+        let mut v = SheetView { protection: crate::crypt::ProtectionState::default(), wb, history, field, name_field, name_error:false, mode: Mode::Ready, path, title, dirty: false, save_pending: false, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, filling: None, dlg: None, chart_index: None, chart_drag:None,grid_origin:Rc2::default(), _subs: subs };
+        v._subs.push(name_sub);
+        v._subs.push(name_focus);
         let (_, r, c) = v.wb.model.get_selected_cell();
         v.anchor = (r, c);
         v
@@ -155,6 +372,14 @@ impl SheetView {
     }
 
     pub fn changed(&mut self, cx: &mut Context<Self>) {
+        if !self.history.record(&self.wb) {
+            cx.notify();
+            return;
+        }
+        self.notify_changed(cx);
+    }
+
+    fn notify_changed(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
         cx.emit(DocViewEvent::Changed);
         cx.notify();
@@ -169,6 +394,7 @@ impl SheetView {
     fn select2(&mut self, anchor: (i32, i32), cursor: (i32, i32), stay: bool, cx: &mut Context<Self>) {
         self.anchor = anchor;
         self.wb.select(anchor, cursor);
+        self.history.note_navigation(&self.wb);
         // IronCalc's selection keeps the anchor as active cell; ours too.
         self.scroll_into_view(if stay { anchor } else { cursor });
         cx.notify();
@@ -177,17 +403,18 @@ impl SheetView {
     fn scroll_into_view(&mut self, (r, c): (i32, i32)) {
         let v = self.wb.model.get_selected_view();
         let (rows, cols) = self.visible_counts();
-        let mut top = v.top_row;
-        let mut left = v.left_column;
-        if r < top {
+        let fr=self.wb.model.get_frozen_rows_count(self.sheet()).unwrap_or(0); let fc=self.wb.model.get_frozen_columns_count(self.sheet()).unwrap_or(0);
+        let mut top = scroll_start(v.top_row,fr,0,1_048_576);
+        let mut left = scroll_start(v.left_column,fc,0,16_384);
+        if r>fr && r < top {
             top = r;
-        } else if r >= top + rows - 1 {
-            top = (r - rows + 2).max(1);
+        } else if r>fr && r >= top + (rows-fr).max(2) - 1 {
+            top = (r - (rows-fr).max(2) + 2).max(fr+1).min(1_048_576);
         }
-        if c < left {
+        if c>fc && c < left {
             left = c;
-        } else if c >= left + cols - 1 {
-            left = (c - cols + 2).max(1);
+        } else if c>fc && c >= left + (cols-fc).max(2) - 1 {
+            left = (c - (cols-fc).max(2) + 2).max(fc+1).min(16_384);
         }
         if (top, left) != (v.top_row, v.left_column) {
             let _ = self.wb.model.set_top_left_visible_cell(top, left);
@@ -220,14 +447,16 @@ impl SheetView {
         let sheet = self.sheet();
         let before = self.wb.model.get_cell_content(sheet, r, c).unwrap_or_default();
         if text != before {
-            let _ = self.wb.model.set_user_input(sheet, r, c, &text);
-            self.wb.model.evaluate();
-            self.changed(cx);
+            match submit_cell_input(&mut self.wb, sheet, r, c, &text) {
+                Ok(()) => { self.wb.model.evaluate(); self.changed(cx); }
+                Err(e) => { self.note = Some(e.into()); cx.notify(); }
+            }
         }
         self.cancel(cx);
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_chart_drag(cx) { return; }
         self.mode = Mode::Ready;
         self.field.update(cx, |f, cx| f.set_text("", cx));
         cx.notify();
@@ -278,12 +507,19 @@ impl SheetView {
         let to = ((far.0 + dr).max(1), (far.1 + dc).max(1));
         self.anchor = a;
         self.wb.select(a, to);
+        self.history.note_navigation(&self.wb);
         self.scroll_into_view(to);
         cx.notify();
     }
 
     /// Keys the grid handles itself before the hidden field sees them.
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dlg.is_some() {
+            // Esc closes a dialog even when none of its fields has focus.
+            if ev.keystroke.key=="escape" { self.close_dlg(window,cx); window.prevent_default(); cx.stop_propagation(); }
+            return;
+        }
+        if ev.keystroke.key=="escape" && self.cancel_chart_drag(cx) { window.prevent_default(); cx.stop_propagation(); return; }
         let k = &ev.keystroke;
         let m = k.modifiers;
         let cmd = m.platform || (cfg!(not(target_os = "macos")) && m.control);
@@ -371,7 +607,8 @@ impl SheetView {
 
     /// An arrow from the field's bindings: moves the grid unless the cell
     /// is in 编辑 mode (then the caret moves).
-    fn grid_arrow(&mut self, dr: i32, dc: i32, extend: bool, cx: &mut Context<Self>) {
+    fn grid_arrow(&mut self, dr: i32, dc: i32, extend: bool, window:&Window,cx: &mut Context<Self>) {
+        if self.dlg.is_some() || !self.field.focus_handle(cx).is_focused(window) { return; }
         match self.mode {
             Mode::Edit => return,
             Mode::Enter if extend => return,
@@ -384,9 +621,16 @@ impl SheetView {
 
     /// Run `f` for a field-bound key while only a cell is selected.
     fn ready(&mut self, window: &Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Self, &mut Context<Self>)) {
-        if self.mode == Mode::Ready && self.field.focus_handle(cx).is_focused(window) {
+        if self.dlg.is_none() && self.mode == Mode::Ready && self.field.focus_handle(cx).is_focused(window) {
             f(self, cx);
             cx.stop_propagation();
+        }
+    }
+
+    fn retain_input_focus(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.default_prevented() {
+            window.focus(&self.field.focus_handle(cx));
+            window.prevent_default();
         }
     }
 
@@ -425,14 +669,34 @@ impl SheetView {
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
-        if self.wb.model.undo().is_ok() {
-            self.changed(cx);
+        self.finish_chart_drag(cx);
+        match self.history.undo(&mut self.wb) {
+            Ok(true) => {
+                self.anchor = self.cursor();
+                self.chart_index = None;
+                self.notify_changed(cx);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.note = Some(e.into());
+                cx.notify();
+            }
         }
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
-        if self.wb.model.redo().is_ok() {
-            self.changed(cx);
+        self.finish_chart_drag(cx);
+        match self.history.redo(&mut self.wb) {
+            Ok(true) => {
+                self.anchor = self.cursor();
+                self.chart_index = None;
+                self.notify_changed(cx);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.note = Some(e.into());
+                cx.notify();
+            }
         }
     }
 
@@ -620,7 +884,7 @@ impl SheetView {
             _ => {}
         });
         self._subs.extend([sub, sub2]);
-        self.dlg = Some(Dlg::CellIs(op, f1.clone(), f2, preset));
+        self.dlg = Some(Dlg::CellIs(op, f1.clone(), f2, preset, None));
         window.focus(&f1.focus_handle(cx));
         cx.notify();
     }
@@ -641,7 +905,7 @@ impl SheetView {
 
     fn close_dlg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dlg = None;
-        window.focus(&self.field.focus_handle(cx));
+        crate::office::restore_editor_focus(window,cx.entity_id(),cx);
         cx.notify();
     }
 
@@ -671,12 +935,12 @@ impl SheetView {
             scale: mk(self, ps.scale.to_string(), "100", cx),
             fit_w: mk(self, ps.fit_w.to_string(), "1", cx),
             fit_h: mk(self, ps.fit_h.to_string(), "1", cx),
-            m_top: mk(self, cm(ps.margins[2]), "上 / Top", cx),
-            m_bottom: mk(self, cm(ps.margins[3]), "下 / Bottom", cx),
-            m_left: mk(self, cm(ps.margins[0]), "左 / Left", cx),
-            m_right: mk(self, cm(ps.margins[1]), "右 / Right", cx),
-            m_head: mk(self, cm(ps.margins[4]), "页眉 / Header", cx),
-            m_foot: mk(self, cm(ps.margins[5]), "页脚 / Footer", cx),
+            m_top: mk(self, cm(ps.margins[2]), crate::settings::tr("上","Top"), cx),
+            m_bottom: mk(self, cm(ps.margins[3]), crate::settings::tr("下","Bottom"), cx),
+            m_left: mk(self, cm(ps.margins[0]), crate::settings::tr("左","Left"), cx),
+            m_right: mk(self, cm(ps.margins[1]), crate::settings::tr("右","Right"), cx),
+            m_head: mk(self, cm(ps.margins[4]), crate::settings::tr("页眉","Header"), cx),
+            m_foot: mk(self, cm(ps.margins[5]), crate::settings::tr("页脚","Footer"), cx),
             opts,
         };
         self.dlg = Some(Dlg::PageSetup(d));
@@ -710,15 +974,14 @@ impl SheetView {
 
     /// Commit the cellIs dialog into a CF rule on the selection.
     fn apply_cf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Dlg::CellIs(op, f1, f2, preset)) = &self.dlg else { return };
+        let Some(Dlg::CellIs(op, f1, f2, preset, _)) = &self.dlg else { return };
         let (op, v1, v2, preset) = (*op, f1.read(cx).text.clone(), f2.read(cx).text.clone(), *preset);
         use calc::cf_types::ValueOperator as O;
         let p = CF_PRESETS[preset];
         let format = pureoffice_sheet::fill_style(p.2.map(|c| format!("#{c:06X}")).as_deref(), p.3.map(|f| format!("#{f:06X}")).as_deref());
         let rule = if op == 6 {
-            // 使用公式: the expression is evaluated per cell relative to the
-            // sqref anchor; a leading '=' the user typed is stripped.
-            calc::cf_types::CfRuleInput::Formula { formula: v1.trim().trim_start_matches('=').to_string(), format, stop_if_true: false }
+            // 使用公式: evaluated per cell relative to the sqref anchor.
+            calc::cf_types::CfRuleInput::Formula { formula: v1.trim().to_string(), format, stop_if_true: false }
         } else {
             let (operator, formula2) = match op {
                 0 => (O::GreaterThan, None),
@@ -726,12 +989,15 @@ impl SheetView {
                 2 => (O::Equal, None),
                 3 => (O::Between, Some(v2)),
                 4 => (O::GreaterThanOrEqual, None),
-                _ => (O::LessThanOrEqual, None),
+                5 => (O::LessThanOrEqual, None),
+                7 => (O::NotEqual, None),
+                _ => (O::NotBetween, Some(v2)),
             };
             calc::cf_types::CfRuleInput::CellIs { operator, formula: v1, formula2, format, stop_if_true: false }
         };
         if let Err(e) = self.wb.cf_add(rule) {
-            self.note = Some(e.into());
+            if let Some(Dlg::CellIs(..,error))=&mut self.dlg {*error=Some(errors::conditional(&e));}
+            cx.notify();return;
         }
         self.wb.model.evaluate();
         self.close_dlg(window, cx);
@@ -921,7 +1187,20 @@ impl SheetView {
         let s = self.sheet();
         let _ = self.wb.model.set_frozen_rows_count(s, rows);
         let _ = self.wb.model.set_frozen_columns_count(s, cols);
+        let v=self.wb.model.get_selected_view();
+        let _=self.wb.model.set_top_left_visible_cell(scroll_start(v.top_row,rows,0,1_048_576),scroll_start(v.left_column,cols,0,16_384));
+        self.wheel=(0.,0.);
         self.changed(cx);
+    }
+
+    fn scroll_grid(&mut self,ev:&ScrollWheelEvent,cx:&mut Context<Self>) {
+        let d=ev.delta.pixel_delta(px(20.)); self.wheel.0-=f32::from(d.y); self.wheel.1-=f32::from(d.x);
+        let (rh,cw)=(DEF_ROW_H as f32*self.zoom,DEF_COL_W as f32*self.zoom);
+        let (dr,dc)=((self.wheel.0/rh) as i32,(self.wheel.1/cw) as i32);
+        if dr==0 && dc==0 { return; }
+        self.wheel.0-=dr as f32*rh; self.wheel.1-=dc as f32*cw;
+        let view=self.wb.model.get_selected_view(); let fr=self.wb.model.get_frozen_rows_count(self.sheet()).unwrap_or(0); let fc=self.wb.model.get_frozen_columns_count(self.sheet()).unwrap_or(0);
+        let _=self.wb.model.set_top_left_visible_cell(scroll_start(view.top_row,fr,dr,1_048_576),scroll_start(view.left_column,fc,dc,16_384)); cx.notify();
     }
 
     pub fn toggle_grid(&mut self, cx: &mut Context<Self>) {
@@ -945,8 +1224,14 @@ impl SheetView {
     }
 
     pub fn delete_sheet(&mut self, cx: &mut Context<Self>) {
-        if self.wb.sheet_names().len() > 1 && self.wb.model.delete_sheet(self.sheet()).is_ok() {
-            self.changed(cx);
+        if self.wb.sheet_names().len() > 1 {
+            match self.wb.delete_sheet(self.sheet()) {
+                Ok(()) => {
+                    self.chart_index = None;
+                    self.changed(cx);
+                }
+                Err(e) => self.note = Some(e.into()),
+            }
         }
     }
 
@@ -1005,7 +1290,7 @@ impl SheetView {
         rows.push(div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(fluent::divider()).into_any_element());
         // Checklist rows: a box + the value, whole row toggles it.
         let check = |on: bool| -> Div {
-            div().size(px(14.)).flex_none().rounded(px(3.)).border_1().border_color(if on { accent } else { fluent::stroke() }).when(on, |d| d.bg(accent)).flex().items_center().justify_center().text_size(px(10.)).text_color(gpui::white()).child(if on { "✓" } else { "" })
+            div().size(px(16.)).flex_none().rounded(px(3.)).border_1().border_color(if on { accent } else { fluent::text_secondary() }).when(on, |d| d.bg(accent).child(fluent::icon("checkmark", 12., gpui::white()))).flex().items_center().justify_center()
         };
         let all = vals.iter().all(|v| cur.as_ref().map(|k| k.contains(v)).unwrap_or(true));
         let none_vals: std::collections::HashSet<String> = Default::default();
@@ -1030,7 +1315,13 @@ impl SheetView {
             );
         }
         let panel = deferred(anchored().snap_to_window_with_margin(px(8.)).child(
-            crate::ui::popover()
+            div()
+                .bg(fluent::surface())
+                .border_1()
+                .border_color(fluent::divider())
+                .rounded(px(8.))
+                .shadow_lg()
+                .text_color(fluent::text())
                 .id("fl-panel")
                 .occlude()
                 .mt(px(2.))
@@ -1047,118 +1338,151 @@ impl SheetView {
     fn dialog_el(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let accent = fluent::accent(Family::Sheet);
         let (title, body, ok) = match &self.dlg {
-            Some(Dlg::CellIs(op, f1, f2, preset)) => {
+            Some(Dlg::Names(_)) => (crate::settings::tr("名称管理器","Name Manager"),self.names_dialog(cx),"names-ok"),
+            Some(Dlg::RenameSheet(_)) => (crate::settings::tr("重命名工作表","Rename sheet"),self.rename_sheet_dialog(cx),"rename-sheet-ok"),
+            Some(Dlg::CfManager(_)) => (crate::settings::tr("条件格式规则管理器","Conditional Formatting Rules Manager"),self.cf_manager_body(cx),"cfm-ok"),
+            Some(Dlg::PivotDelete(_)) => (crate::settings::tr("删除透视表", "Delete pivot"),crate::fd::message(crate::fd::Tone::Warning,crate::settings::tr("将删除透视表的配置和输出区域。工作表本身和区域外的数据不受影响。","This removes the pivot and its output range. The sheet and cells outside it are kept.")).into_any_element(),"pivot-delete-ok"),
+            Some(Dlg::Chart(_)) => (crate::settings::tr("图表属性", "Chart properties"), self.chart_dialog(cx), "chart-ok"),
+            Some(Dlg::Pivot(_)) => (crate::settings::tr("数据透视表", "Pivot table"), self.pivot_dialog(cx), "pivot-ok"),
+            Some(Dlg::CellIs(op, f1, f2, preset, error)) => {
                 let op = *op;
                 let preset = *preset;
                 let ops: Vec<AnyElement> = CF_OPS
                     .iter()
                     .enumerate()
-                    .map(|(i, (zh, en))| {
-                        let label = crate::settings::tr(zh, en);
-                        div().id(("cf-op", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).border_1().border_color(if i == op { accent } else { fluent::stroke() }).text_size(px(12.)).text_color(if i == op { accent } else { fluent::text() }).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::CellIs(o, ..)) = &mut v.dlg { *o = i } cx.notify(); })).child(label).into_any_element()
-                    })
+                    .map(|(i, (zh, en))| crate::fd::chip(("cf-op", i), crate::settings::tr(zh, en), i == op, Family::Sheet).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::CellIs(o, ..)) = &mut v.dlg { *o = i } cx.notify(); })).into_any_element())
                     .collect();
                 let presets: Vec<AnyElement> = CF_PRESETS
                     .iter()
                     .enumerate()
                     .map(|(i, p)| {
                         let sel = i == preset;
-                        div().id(("cf-preset", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).text_size(px(12.)).cursor_pointer().when_some(p.2, |d, c| d.bg(rgb(c))).text_color(p.3.map(|f| rgb(f).into()).unwrap_or_else(fluent::text)).border_1().border_color(if sel { accent } else { transparent_black() }).when(sel, |d| d.border_2()).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::CellIs(_, _, _, pr)) = &mut v.dlg { *pr = i } cx.notify(); })).child(crate::settings::tr(p.0, p.1)).into_any_element()
+                        div().id(("cf-preset", i)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(4.)).text_size(px(12.)).cursor_pointer().bg(fluent::surface()).when_some(p.2, |d, c| d.bg(rgb(c))).text_color(p.3.map(|f| rgb(f).into()).unwrap_or_else(fluent::text)).border_2().border_color(if sel { accent } else { fluent::divider() }).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::CellIs(_, _, _, pr, _)) = &mut v.dlg { *pr = i } cx.notify(); })).child(crate::settings::tr(p.0, p.1)).into_any_element()
                     })
                     .collect();
-                let bx = |f: &Entity<TextField>| div().w(px(150.)).h(px(26.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()).into_any_element();
+                let bx = |f: &Entity<TextField>| crate::fd::input(f).w(px(180.)).into_any_element();
                 let body = div()
+                    .w_full().min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(ops))
-                    .child(div().flex().gap(px(8.)).child(bx(f1)).when(op == 3, |d| d.child(bx(f2))))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(presets));
+                    .gap(px(12.))
+                    .child(crate::fd::field(crate::settings::tr("为满足以下条件的单元格设置格式", "Format cells that are"), div().flex().flex_wrap().gap(px(6.)).children(ops)))
+                    .child(crate::fd::field(crate::settings::tr("值", "Value"), div().flex().items_center().gap(px(8.)).child(bx(f1)).when(op == 3 || op == 8, |d| d.child(div().text_color(fluent::text_secondary()).child(crate::settings::tr("与", "and"))).child(bx(f2)))))
+                    .child(crate::fd::field(crate::settings::tr("设置为", "With"), div().flex().flex_wrap().gap(px(6.)).children(presets)))
+                    .when_some(error.clone(),|d,e|d.child(crate::fd::error(e)));
                 (crate::settings::tr("突出显示单元格规则", "Highlight Cells Rules"), body.into_any_element(), "cf-ok")
             }
             Some(Dlg::Filter(col, op, f)) => {
-                let col = *col;
+                let _ = *col;
                 let op = *op;
                 let ops: Vec<AnyElement> = F_OPS
                     .iter()
                     .enumerate()
-                    .map(|(i, (zh, en))| {
-                        let label = crate::settings::tr(zh, en);
-                        div().id(("f-op", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).border_1().border_color(if i == op { accent } else { fluent::stroke() }).text_size(px(12.)).text_color(if i == op { accent } else { fluent::text() }).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::Filter(_, o, _)) = &mut v.dlg { *o = i } cx.notify(); })).child(label).into_any_element()
-                    })
+                    .map(|(i, (zh, en))| crate::fd::chip(("f-op", i), crate::settings::tr(zh, en), i == op, Family::Sheet).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::Filter(_, o, _)) = &mut v.dlg { *o = i } cx.notify(); })).into_any_element())
                     .collect();
-                let _ = col;
                 let body = div()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(ops))
-                    .child(div().w(px(200.)).h(px(26.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()));
+                    .gap(px(12.))
+                    .child(crate::fd::field(crate::settings::tr("显示行，条件为", "Show rows where"), div().flex().flex_wrap().gap(px(6.)).children(ops)))
+                    .child(crate::fd::field(crate::settings::tr("值", "Value"), crate::fd::input(f).w(px(220.))));
                 (crate::settings::tr("自定义筛选", "Custom Filter"), body.into_any_element(), "f-ok")
             }
             Some(Dlg::PageSetup(d)) => {
-                let bx = |f: &Entity<TextField>| div().w(px(72.)).h(px(24.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).child(f.clone()).into_any_element();
-                let row = |zh: &'static str, en: &'static str, f: &Entity<TextField>| {
-                    div().flex().gap(px(6.)).items_center().child(div().w(px(52.)).text_size(px(12.)).text_color(fluent::text()).child(crate::settings::tr(zh, en))).child(bx(f)).into_any_element()
-                };
+                let cm = |zh: &'static str, en: &'static str, f: &Entity<TextField>| crate::fd::row(crate::settings::tr(zh, en), 44., crate::fd::input_unit(f, "cm").w(px(110.))).into_any_element();
                 let orients = vec![ps_chip(0, d.orient, "纵向", "Portrait", accent, |d| d.orient = 0, cx), ps_chip(1, d.orient, "横向", "Landscape", accent, |d| d.orient = 1, cx)];
-                let papers = PAPERS.iter().enumerate().map(|(i, p)| ps_chip(i, d.paper, p.0, p.1, accent, move |d: &mut PageSetupDlg| d.paper = i, cx)).collect::<Vec<_>>();
-                let modes = vec![ps_chip(0, d.scale_mode, "按比例", "Adjust scale", accent, |d| d.scale_mode = 0, cx), ps_chip(1, d.scale_mode, "调整为", "Fit to pages", accent, |d| d.scale_mode = 1, cx)];
+                let papers = PAPERS.iter().enumerate().map(|(i, p)| ps_chip(i + 10, d.paper + 10, p.0, p.1, accent, move |d: &mut PageSetupDlg| d.paper = i, cx)).collect::<Vec<_>>();
+                let modes = vec![ps_chip(20, d.scale_mode + 20, "缩放比例", "Adjust to", accent, |d| d.scale_mode = 0, cx), ps_chip(21, d.scale_mode + 20, "调整为一页宽高", "Fit to", accent, |d| d.scale_mode = 1, cx)];
                 let opts = PS_OPT.iter().enumerate().map(|(i, (zh, en))| {
                     let on = d.opts >> i & 1 == 1;
-                    div().id(("ps-opt", i)).h(px(24.)).px(px(8.)).flex().items_center().rounded(px(4.)).border_1().border_color(if on { accent } else { fluent::stroke() }).text_size(px(12.)).text_color(if on { accent } else { fluent::text() }).cursor_pointer().on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::PageSetup(d)) = &mut v.dlg { d.opts ^= 1 << i } cx.notify(); })).child(crate::settings::tr(zh, en)).into_any_element()
+                    crate::fd::checkbox(("ps-opt", i), crate::settings::tr(zh, en), on, Family::Sheet).on_click(cx.listener(move |v, _, _, cx| { if let Some(Dlg::PageSetup(d)) = &mut v.dlg { d.opts ^= 1 << i } cx.notify(); })).into_any_element()
                 }).collect::<Vec<_>>();
                 let scale_row = if d.scale_mode == 0 {
-                    row("缩放", "Scale %", &d.scale)
+                    div().flex().items_center().gap(px(8.)).child(crate::fd::input_unit(&d.scale, "%").w(px(110.))).into_any_element()
                 } else {
-                    div().flex().gap(px(6.)).items_center().child(div().w(px(52.)).text_size(px(12.)).text_color(fluent::text()).child(crate::settings::tr("宽", "Wide"))).child(bx(&d.fit_w)).child(div().w(px(52.)).text_size(px(12.)).text_color(fluent::text()).child(crate::settings::tr("高", "Tall"))).child(bx(&d.fit_h)).into_any_element()
+                    div().flex().items_center().gap(px(8.)).child(crate::fd::input(&d.fit_w).w(px(64.))).child(div().text_color(fluent::text_secondary()).child(crate::settings::tr("页宽 ×", "wide ×"))).child(crate::fd::input(&d.fit_h).w(px(64.))).child(div().text_color(fluent::text_secondary()).child(crate::settings::tr("页高", "tall"))).into_any_element()
                 };
+                let grid = |a: AnyElement, b: AnyElement| div().flex().gap(px(16.)).child(div().flex_1().child(a)).child(div().flex_1().child(b));
                 let body = div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
-                    .child(div().flex().gap(px(6.)).children(orients))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(papers))
-                    .child(div().flex().gap(px(6.)).children(modes))
-                    .child(scale_row)
-                    .child(div().flex().flex_wrap().gap(px(6.)).children([row("上", "Top", &d.m_top), row("下", "Bottom", &d.m_bottom), row("左", "Left", &d.m_left), row("右", "Right", &d.m_right)]))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children([row("页眉", "Header", &d.m_head), row("页脚", "Footer", &d.m_foot)]))
-                    .child(div().flex().flex_wrap().gap(px(6.)).children(opts));
-                (crate::settings::tr("页面设置（单位：厘米）", "Page setup (cm)"), body.into_any_element(), "ps-ok")
+                    .gap(px(12.))
+                    .child(crate::fd::field(crate::settings::tr("方向", "Orientation"), div().flex().child(crate::fd::segments().children(orients))))
+                    .child(crate::fd::field(crate::settings::tr("纸张大小", "Paper size"), div().flex().child(crate::fd::segments().children(papers))))
+                    .child(crate::fd::field(crate::settings::tr("缩放", "Scaling"), div().flex().flex_col().gap(px(8.)).child(div().flex().child(crate::fd::segments().children(modes))).child(scale_row)))
+                    .child(crate::fd::section(crate::settings::tr("页边距", "Margins")))
+                    .child(grid(cm("上", "Top", &d.m_top), cm("下", "Bottom", &d.m_bottom)))
+                    .child(grid(cm("左", "Left", &d.m_left), cm("右", "Right", &d.m_right)))
+                    .child(grid(cm("页眉", "Header", &d.m_head), cm("页脚", "Footer", &d.m_foot)))
+                    .child(crate::fd::section(crate::settings::tr("打印", "Print")))
+                    .child(div().flex().flex_wrap().gap_x(px(20.)).children(opts));
+                (crate::settings::tr("页面设置", "Page Setup"), body.into_any_element(), "ps-ok")
             }
             None => return div().into_any_element(),
         };
-        let card = crate::ui::dialog("sheet-dlg")
-            .w(px(360.))
-            .p(px(16.))
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(body)
-            .child(div().flex().justify_end().gap(px(8.)).children([
-                crate::ui::secondary_button("dlg-cancel", "取消 / Cancel").on_click(cx.listener(|v, _, w, cx| v.close_dlg(w, cx))).into_any_element(),
-                crate::ui::primary_button(ok, "确定 / OK").on_click(cx.listener(|v, _, w, cx| match &v.dlg {
+        let viewport_width=f32::from(_window.viewport_size().width);
+        let manager=matches!(self.dlg,Some(Dlg::Names(_)|Dlg::CfManager(_)));
+        let rename_backdrop=matches!(self.dlg,Some(Dlg::RenameSheet(_)));
+        let dialog_width=if manager {manager_dialog_width(viewport_width)} else {match self.dlg {Some(Dlg::Chart(_))=>500.,Some(Dlg::Pivot(_))=>680.,Some(Dlg::PageSetup(_))=>520.,Some(Dlg::CellIs(..)|Dlg::Filter(..))=>480.,_=>400.}};
+        let ok_label=match self.dlg {Some(Dlg::RenameSheet(_))=>crate::settings::tr("重命名","Rename"),Some(Dlg::Names(_))=>crate::settings::tr("保存名称","Save name"),Some(Dlg::CfManager(_))=>crate::settings::tr("保存规则","Save rule"),Some(Dlg::PivotDelete(_))=>crate::settings::tr("删除","Delete"),_=>crate::settings::tr("确定","OK")};
+        let cancel_label=if manager {crate::settings::tr("关闭","Close")} else {crate::settings::tr("取消","Cancel")};
+        let card = crate::fd::card("sheet-dlg").debug_selector(||"sheet-dialog-card".to_string())
+            .w(px(dialog_width))
+            .max_w(px(dialog_width))
+            .max_h(sheet_dialog_max_height(_window.viewport_size().height,manager))
+            .on_mouse_down(MouseButton::Left,|_,window,cx| { window.prevent_default(); cx.stop_propagation(); })
+            .child(crate::fd::header(title, cx.listener(|v, _, w, cx| v.close_dlg(w, cx))).debug_selector(||"sheet-dialog-title".to_string()))
+            .child(div().id("sheet-dialog-body").debug_selector(||"sheet-dialog-body".to_string()).flex_1().min_h_0().overflow_y_scroll().child(crate::fd::body().child(body)))
+            .child(crate::fd::footer().debug_selector(||"sheet-dialog-footer".to_string()).children([
+                crate::fd::secondary("dlg-cancel", cancel_label).debug_selector(||"sheet-dialog-cancel".to_string()).on_click(cx.listener(|v, _, w, cx| v.close_dlg(w, cx))).into_any_element(),
+                crate::fd::primary(ok, ok_label, Family::Sheet).debug_selector(||"sheet-dialog-confirm".to_string()).on_click(cx.listener(|v, _, w, cx| match &v.dlg {
+                    Some(Dlg::Names(_)) => v.apply_name(w,cx),
+                    Some(Dlg::RenameSheet(_)) => v.apply_rename_sheet(w,cx),
+                    Some(Dlg::CfManager(_)) => v.cf_manager_apply(cx),
                     Some(Dlg::CellIs(..)) => v.apply_cf(w, cx),
                     Some(Dlg::Filter(..)) => v.apply_custom_filter(w, cx),
                     Some(Dlg::PageSetup(..)) => v.apply_page_setup(w, cx),
+                    Some(Dlg::Pivot(..)) => v.apply_pivot(w, cx),
+                    Some(Dlg::PivotDelete(part)) => { let part=part.clone(); v.close_dlg(w,cx); v.delete_pivot(&part,false,cx); },
+                    Some(Dlg::Chart(..)) => v.apply_chart(w, cx),
                     None => {}
                 })).into_any_element(),
             ]));
-        deferred(div().absolute().inset_0().flex().items_center().justify_center().bg(crate::ui::scrim()).child(card)).into_any_element()
+        let overlay=div().absolute().inset_0().flex().items_center().justify_center().p(px(16.)).on_scroll_wheel(|_,_,cx|cx.stop_propagation());
+        if rename_backdrop {
+            let backdrop=rename_backdrop_shield(cx.listener(|v,_,window,cx|{window.prevent_default();cx.stop_propagation();if matches!(v.dlg,Some(Dlg::RenameSheet(_))){v.close_dlg(window,cx);}}));
+            deferred(overlay.child(backdrop).child(card)).into_any_element()
+        } else {
+            deferred(overlay.bg(crate::fd::scrim_color()).child(card)).into_any_element()
+        }
     }
 
-    fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn save_kind(path: &std::path::Path) -> FileKind {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("xlsx");
-        let kind = match FileKind::from_ext(ext) {
+        match FileKind::from_ext(ext) {
             k @ (FileKind::Xlsx | FileKind::Xlsm | FileKind::Xltx | FileKind::Xls | FileKind::Csv | FileKind::Tsv) => k,
             _ => FileKind::Xlsx,
-        };
-        match self.wb.save(kind).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
+        }
+    }
+
+    fn save_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        crate::compatibility::request(self,path,window,cx);
+    }
+
+    fn save_approved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let kind=Self::save_kind(&path);
+        let password=self.protection.output_password(kind);
+        let result=self.wb.save(kind).map_err(|e| e.to_string()).map(|b|crate::crypt::seal(b,password)).and_then(|b| {
+            self.protection.authorize_save(&path,kind)?;
+            pureoffice_core::store::write_atomic(&path,&b).map_err(|e|e.to_string())
+        });
+        match result {
             Ok(()) => {
+                if let Err(e)=self.protection.saved(&path,kind) { self.note=Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()); cx.notify(); return; }
                 self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.path = Some(path);
                 self.wb.kind = kind;
+                self.wb.date1904_converted = false;
                 self.dirty = false;
                 self.note = None;
                 cx.emit(DocViewEvent::Saved);
@@ -1169,6 +1493,16 @@ impl SheetView {
     }
 }
 
+impl crate::compatibility::CompatibleSave for SheetView {
+    fn save_report(&self, path: &std::path::Path) -> pureoffice_opc::compatibility::Report {
+        self.wb.compatibility_report(Self::save_kind(path))
+    }
+
+    fn save_pending(&self) -> bool {self.save_pending}
+    fn set_save_pending(&mut self,pending:bool) {self.save_pending=pending;}
+    fn write_approved(&mut self,path:PathBuf,cx:&mut Context<Self>) {self.save_approved(path,cx);}
+}
+
 impl Focusable for SheetView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.field.focus_handle(cx)
@@ -1177,36 +1511,92 @@ impl Focusable for SheetView {
 
 impl EventEmitter<DocViewEvent> for SheetView {}
 
+fn sheet_modal_blocks_commands(dialog_open:bool,save_pending:bool)->bool {
+    dialog_open||save_pending
+}
+
+#[cfg(test)]
+mod sheet_modal_guard_tests {
+    use super::sheet_modal_blocks_commands;
+
+    #[::core::prelude::v1::test]
+    fn sheet_modal_blocks_commands_while_dialog_or_save_confirmation_is_open() {
+        assert!(!sheet_modal_blocks_commands(false,false));
+        assert!(sheet_modal_blocks_commands(true,false));
+        assert!(sheet_modal_blocks_commands(false,true));
+        assert!(sheet_modal_blocks_commands(true,true));
+    }
+}
+
+fn xls_open_note(date1904_converted:bool)->String {
+    if date1904_converted {crate::settings::tr("XLS 兼容模式 · 1904 日期已转为 1900；保存前将提示损失","XLS compatibility mode · 1904 dates converted to 1900; losses are shown before saving").into()} else {crate::settings::tr("XLS 兼容模式：保存前会提示已识别的损失","XLS compatibility mode: identified losses are shown before saving").into()}
+}
+
 impl DocView for SheetView {
     const FAMILY: Family = Family::Sheet;
+    fn modal_open(&self, _cx: &App) -> bool { sheet_modal_blocks_commands(self.dlg.is_some(),self.save_pending) }
+    fn can_encrypt(&self, _cx: &App) -> bool {
+        self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "xlsx" | "xlsm" | "xltx"))
+    }
+    fn encrypted(&self, _cx: &App) -> bool { self.protection.encrypted() }
+    fn recovery_sensitive(&self, _cx: &App) -> bool { self.protection.sensitive() }
+    fn set_password(&mut self, password: Option<String>, cx: &mut Context<Self>) {
+        if self.protection.password() != password.as_deref() {
+            self.protection.set_password(password);
+            self.notify_changed(cx);
+        }
+    }
 
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let blank = || crate::settings::tr("工作簿1", "Book 1").to_string();
         match open {
-            DocOpen::File(p) => {
+            DocOpen::File(_) | DocOpen::DecryptedFile { .. } => {
+                let (p, opened) = match crate::office::read_docopen_file(open) {
+                    Ok(file) => file,
+                    Err(e) => { let mut v = Self::build(Workbook::new(&blank()), None, blank(), window, cx); v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into()); return v; }
+                };
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank);
-                let bytes = std::fs::read(p).unwrap_or_default();
-                let kind = pureoffice_opc::sniff(&bytes, p.extension().and_then(|e| e.to_str()).unwrap_or(""));
-                match Workbook::open(&bytes, kind, &name) {
-                    Ok(wb) => {
+                let bytes = opened.bytes.as_slice();
+                let decrypted = opened.protected_origin.is_some();
+                let kind = opened.kind.unwrap_or_else(|| pureoffice_opc::sniff(bytes, p.extension().and_then(|e| e.to_str()).unwrap_or("")));
+                match Workbook::open(bytes, kind, &name) {
+                    Ok(mut wb) => {
                         let legacy = !kind.writable();
-                        let mut v = Self::build(wb, (!legacy).then(|| p.clone()), name, window, cx);
-                        if legacy {
+                        let template_copy = kind == FileKind::Xltx;
+                        let title = if template_copy {
+                            format!("{}.xlsx", p.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Workbook".into()))
+                        } else {
+                            name
+                        };
+                        if template_copy {
+                            wb.kind = FileKind::Xlsx;
+                        }
+                let mut v = Self::build(wb, (!legacy && !template_copy).then(|| p.clone()), title, window, cx);
+                        v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
+                        if template_copy {
+                            v.note = Some(crate::settings::tr("模板已作为新工作簿打开；保存将创建 .xlsx 副本，原 XLTX 不会被修改。", "Template opened as a new workbook; saving creates an .xlsx copy and leaves the original XLTX unchanged.").into());
+                        } else if legacy {
                             v.note = Some(crate::settings::tr("兼容模式：保存时将另存为 .xlsx（单元格格式未导入）", "Compatibility mode: saves as .xlsx (cell formatting was not imported)").into());
                         } else if kind == FileKind::Xls {
-                            v.note = Some(crate::settings::tr("兼容模式：保存时公式写为计算结果", "Compatibility mode: formulas save as their results").into());
+                            v.note = Some(xls_open_note(v.wb.date1904_converted).into());
+                        } else if decrypted {
+                            v.note = Some(crate::crypt::opened_note().into());
+                        } else if v.wb.date1904_converted {
+                            v.note = Some(crate::settings::tr("此文件使用 1904 日期系统，已换算为 1900 系统显示；保存后按 1900 系统存储", "This file uses the 1904 date system and was converted to 1900; it saves in the 1900 system").into());
                         }
                         v
                     }
                     Err(e) => {
                         let mut v = Self::build(Workbook::new(&name), None, name, window, cx);
+                        v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
                         v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into());
                         v
                     }
                 }
             }
             DocOpen::Backup(meta, bytes) => {
-                let wb = Workbook::open(bytes, FileKind::Xlsx, &meta.title).unwrap_or_else(|_| Workbook::new(&meta.title));
+                let kind=pureoffice_opc::sniff(bytes,&meta.kind);
+                let wb = Workbook::open(bytes, kind, &meta.title).unwrap_or_else(|_| Workbook::new(&meta.title));
                 let mut v = Self::build(wb, meta.path.clone(), meta.title.clone(), window, cx);
                 v.dirty = true;
                 v
@@ -1228,21 +1618,28 @@ impl DocView for SheetView {
     }
 
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.save_pending {return;}
         self.commit(cx);
-        if !as_copy && let Some(p) = self.path.clone() {
-            return self.save_to(p, cx);
+        let needs_xlsx=(!self.wb.charts.is_empty() || !self.wb.pivots.is_empty()) && !matches!(self.wb.kind,FileKind::Xlsx|FileKind::Xlsm|FileKind::Xltx);
+        let protected_target=self.path.as_ref().is_some_and(|p|self.protection.is_protected_path(p)&&self.protection.output_password(Self::save_kind(p)).is_none());
+        if !as_copy && !needs_xlsx && !protected_target && let Some(p) = self.path.clone() {
+            return self.save_to(p, window, cx);
         }
         let stem = self.title.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| self.title.clone());
-        let ext = if self.wb.kind.writable() { self.wb.kind.ext() } else { "xlsx" };
+        let ext=save_as_ext(self.wb.kind,self.wb.has_macros(),needs_xlsx);
         let rx = crate::transfer::save_path(&format!("{stem}.{ext}"), cx);
         cx.spawn_in(window, async move |this, cx| {
-            let Some(path) = rx.await else { return };
-            this.update(cx, |v, cx| v.save_to(path, cx)).ok();
+            let path = rx.await;
+            this.update_in(cx, |v, window, cx| {
+                if let Some(path)=path {v.save_to(path, window, cx);}
+                crate::office::restore_editor_focus(window,cx.entity_id(),cx);
+            }).ok();
         })
         .detach();
     }
 
     fn command(&mut self, command: DocCommand, _window: &mut Window, cx: &mut Context<Self>) {
+        if sheet_modal_blocks_commands(self.dlg.is_some(),self.save_pending) {return;}
         match command {
             DocCommand::ZoomIn => self.set_zoom(self.zoom + 0.1, cx),
             DocCommand::ZoomOut => self.set_zoom(self.zoom - 0.1, cx),
@@ -1263,16 +1660,22 @@ impl DocView for SheetView {
     }
 
     fn ribbon(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal=sheet_modal_blocks_commands(self.dlg.is_some(),self.save_pending);
+        if modal {
+            self.ribbon.open_menu=None;
+            self.ribbon.open_group=None;
+        }
         let r = ribbon::ribbon();
-        Some(crate::ribbon::render(&r, self, window, cx))
+        Some(div().relative().w_full().on_mouse_down(MouseButton::Left,cx.listener(Self::retain_input_focus)).child(crate::ribbon::render(&r,self,window,cx)).when(modal,|d|d.child(sheet_ribbon_pointer_shield())).into_any_element())
     }
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
-        self.wb.save(FileKind::Xlsx).ok()
+        if self.protection.sensitive() { return None; }
+        self.wb.save(backup_kind(self.wb.has_macros())).ok()
     }
 
     fn backup_ext(&self) -> &'static str {
-        "xlsx"
+        backup_ext(self.wb.has_macros())
     }
 
     fn status_items(&self, _cx: &App) -> Vec<SharedString> {
@@ -1311,6 +1714,7 @@ impl DocView for SheetView {
     }
 
     fn run_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if sheet_modal_blocks_commands(self.dlg.is_some(),self.save_pending) {return;}
         ribbon::ribbon().run(id, self, window, cx)
     }
 
@@ -1342,7 +1746,7 @@ impl Render for SheetView {
         let fr = self.wb.model.get_frozen_rows_count(sheet).unwrap_or(0);
         let fc = self.wb.model.get_frozen_columns_count(sheet).unwrap_or(0);
         let grid_w = f32::from(vp.width) - ROW_HEAD_W;
-        let grid_h = f32::from(vp.height) - 220.;
+        let grid_h = f32::from(vp.height) - 220. - if self.chart_index.is_some() { 48. } else { 0. };
         self.grid_size = (grid_w, grid_h.max(100.));
         self.wb.model.set_window_width(grid_w as f64);
         self.wb.model.set_window_height(grid_h.max(100.) as f64);
@@ -1374,7 +1778,7 @@ impl Render for SheetView {
         }
         let grid_lines = self.wb.model.get_show_grid_lines(sheet).unwrap_or(true);
         let line = fluent::divider();
-        let font = 13. * z;
+        let font = text::font_px(11) * z;
         // Merged cells: `cover` maps every covered (non-anchor) cell to its
         // merge, `merges_at` anchors to the merge for the expanded box.
         let merges = self.wb.model.get_merged_cells(sheet).unwrap_or_default();
@@ -1390,45 +1794,31 @@ impl Render for SheetView {
                 }
             }
         }
-        let merge_span = |m: &calc::types::MergedCell| -> Option<(f32, f32)> {
-            let rs: Vec<_> = rows.iter().filter(|e| e.0 >= m.row && e.0 <= m.last_row()).collect();
-            let cs: Vec<_> = cols.iter().filter(|e| e.0 >= m.column && e.0 <= m.last_column()).collect();
-            Some((cs.last().map(|e| e.1 + e.2)? - cs.first()?.1, rs.last().map(|e| e.1 + e.2)? - rs.first()?.1))
-        };
+        let column_width=|c|if self.wb.model.get_model().is_column_hidden(sheet,c).unwrap_or(false) {0.} else {self.wb.model.get_column_width(sheet,c).unwrap_or(DEF_COL_W) as f32*z};
+        let row_height=|r|if self.wb.model.get_model().is_row_hidden(sheet,r).unwrap_or(false) {0.} else {self.wb.model.get_row_height(sheet,r).unwrap_or(DEF_ROW_H) as f32*z};
+        let merge_rects:HashMap<_,_>=merges.iter().filter_map(|m|borders::merged_rect((m.row,m.column,m.last_row(),m.last_column()),&rows,&cols,column_width,row_height).map(|r|((m.row,m.column),r))).collect();
         let mut cells: Vec<AnyElement> = Vec::with_capacity(rows.len() * cols.len());
+        let mut strokes = vec![];
         for &(r, ry, rh) in &rows {
             for &(c, cx_, cw) in &cols {
                 // Covered cells paint only the merge's perimeter edges.
                 if let Some(m) = cover.get(&(r, c)) {
                     let style = self.wb.model.get_cell_style(sheet, r, c).ok();
                     if let Some(b) = style.as_ref().map(|s| &s.border) {
-                        let edge = |it: &Option<calc::types::BorderItem>| {
-                            it.as_ref().map(|i| {
-                                use calc::types::BorderStyle as B;
-                                let w = match i.style { B::Medium | B::MediumDashed | B::MediumDashDot | B::MediumDashDotDot => 2., B::Thick | B::Double => 3., _ => 1. };
-                                let col = (i.color != calc::types::Color::None).then(|| parse_color(&self.wb.model.resolve_color(&i.color))).flatten().unwrap_or(hex(0x000000));
-                                (w, col)
-                            })
-                        };
-                        for (side, it) in [(0, &b.top), (1, &b.bottom), (2, &b.left), (3, &b.right)] {
+                        for (side, it) in [(BorderSide::Top, &b.top), (BorderSide::Bottom, &b.bottom), (BorderSide::Left, &b.left), (BorderSide::Right, &b.right)] {
                             let on_edge = match side {
-                                0 => r == m.row,
-                                1 => r == m.last_row(),
-                                2 => c == m.column,
-                                _ => c == m.last_column(),
+                                BorderSide::Top => r == m.row,
+                                BorderSide::Bottom => r == m.last_row(),
+                                BorderSide::Left => c == m.column,
+                                BorderSide::Right => c == m.last_column(),
                             };
                             if !on_edge {
                                 continue;
                             }
-                            let Some((w, col)) = edge(it) else { continue };
-                            let d = div().absolute().bg(col);
-                            let d = match side {
-                                0 => d.left(px(cx_ - 1.)).top(px(ry - w / 2.)).w(px(cw + 1.)).h(px(w)),
-                                1 => d.left(px(cx_ - 1.)).top(px(ry + rh - w / 2. - 0.5)).w(px(cw + 1.)).h(px(w)),
-                                2 => d.left(px(cx_ - w / 2.)).top(px(ry - 1.)).w(px(w)).h(px(rh + 1.)),
-                                _ => d.left(px(cx_ + cw - w / 2. - 0.5)).top(px(ry - 1.)).w(px(w)).h(px(rh + 1.)),
-                            };
-                            cells.push(d.into_any_element());
+                            let Some(i) = it else { continue };
+                            let color=borders::color(&self.wb.model.resolve_color(&i.color)).unwrap_or(0);
+                            let rect=BorderRect {left:cx_,top:ry,width:cw,height:rh};
+                            strokes.extend(borders::edge(side,rect,&i.style,color,z,self.grid_size).into_iter().map(|s|(s,None)));
                         }
                     }
                     continue;
@@ -1443,11 +1833,11 @@ impl Render for SheetView {
                 };
                 let style = ext.as_ref().map(|e| &e.style);
                 let fill = style.and_then(|s| (s.fill.color != calc::types::Color::None).then(|| self.wb.model.resolve_color(&s.fill.color))).and_then(|s| parse_color(&s));
-                let bordered = style.is_some_and(|s| s.border.top.is_some() || s.border.bottom.is_some() || s.border.left.is_some() || s.border.right.is_some());
+                let bordered = style.is_some_and(|s| s.border.top.is_some() || s.border.bottom.is_some() || s.border.left.is_some() || s.border.right.is_some() || s.border.diagonal.is_some());
                 // A merge anchor paints over the whole merge rectangle.
                 let (mut cw, mut rh) = (cw, rh);
-                if let Some(m) = merges_at.get(&(r, c)) && let Some((w, h)) = merge_span(m) {
-                    (cw, rh) = (w, h);
+                if let Some(rect)=merge_rects.get(&(r,c)) {
+                    (cw,rh)=(rect.width,rect.height);
                 }
                 let bar = ext.as_ref().and_then(|e| e.data_bar.as_ref()).and_then(|b| {
                     let col = parse_color(&self.wb.model.resolve_color(&b.positive_color))?;
@@ -1467,7 +1857,7 @@ impl Render for SheetView {
                     cells.push(div().absolute().left(px(bx)).top(px(ry + 3.)).w(px(bw)).h(px(rh - 6.)).bg(bcol).into_any_element());
                 }
                 let ty = if text.is_empty() { None } else { self.wb.model.get_cell_type(sheet, r, c).ok() };
-                let mut el = div().absolute().left(px(cx_)).top(px(ry)).w(px(cw)).h(px(rh)).px(px(3. * z)).flex().items_end().pb(px(3. * z)).overflow_hidden().text_size(px(font)).line_height(px(font + 4.)).text_color(fluent::text());
+                let mut el = div().absolute().left(px(cx_)).top(px(ry)).w(px(cw)).h(px(rh)).px(px(3. * z)).flex().items_end().pb(px(3. * z)).overflow_hidden().whitespace_nowrap().text_size(px(font)).line_height(px(font + 4.)).text_color(fluent::text());
                 if grid_lines {
                     el = el.border_r_1().border_b_1().border_color(line);
                 }
@@ -1491,11 +1881,9 @@ impl Render for SheetView {
                     if f.color != calc::types::Color::None && let Some(col) = parse_color(&self.wb.model.resolve_color(&f.color)) {
                         el = el.text_color(col);
                     }
-                    if let Some(fam) = crate::fonts::family(&f.name) {
-                        el = el.font_family(fam);
-                    }
+                    el = el.font_family(text::font_family(&f.name));
                     if f.sz > 0 && f.sz != 11 {
-                        let sz = f.sz as f32 * 13. / 11. * z;
+                        let sz = text::font_px(f.sz) * z;
                         el = el.text_size(px(sz)).line_height(px(sz + 4.));
                     }
                     use calc::types::HorizontalAlignment as H;
@@ -1507,11 +1895,7 @@ impl Render for SheetView {
                         H::General if matches!(ty, Some(calc::types::CellType::LogicalValue | calc::types::CellType::ErrorValue)) => el.justify_center(),
                         _ => el,
                     };
-                    if s.alignment.as_ref().is_some_and(|a| a.wrap_text) {
-                        el = el.items_start().pt(px(2.)).whitespace_normal();
-                    } else {
-                        el = el.whitespace_nowrap();
-                    }
+                    el = align_cell_vertical(el, s.alignment.as_ref(), z);
                 }
                 // Icon-set rule: glyph left, value pinned right (Excel style).
                 if let Some(ic) = ext.as_ref().and_then(|e| e.icon.as_ref()) {
@@ -1519,30 +1903,58 @@ impl Render for SheetView {
                     el = el.child(div().flex_none().mr(px(1.)).text_color(col).child(cf_icon_glyph(&ic.icon))).child(div().flex_1());
                 }
                 if !text.is_empty() {
-                    el = el.child(text);
+                    let alignment=style.and_then(|s|s.alignment.as_ref());
+                    if alignment.is_some_and(|a|a.wrap_text) {
+                        let mut spec=window.text_style();let mut size=font;
+                        if let Some(f)=style.map(|s|&s.font) {
+                            if f.b {spec.font_weight=FontWeight::BOLD;}
+                            if f.i {spec.font_style=FontStyle::Italic;}
+                            spec.font_family=text::font_family(&f.name).into();
+                            size=text::font_px(f.sz)*z;
+                        }
+                        let measure=|s:&str|f32::from(window.text_system().shape_line(s.to_owned().into(),px(size),&[spec.to_run(s.len())],None).width);
+                        let icon_width=ext.as_ref().and_then(|e|e.icon.as_ref()).map(|ic|measure(cf_icon_glyph(&ic.icon))+1.).unwrap_or(0.);
+                        let inset=if grid_lines {1.} else {0.};let height=(rh-inset).max(0.);
+                        let layout=text::wrapped_layout(&text,cw-6.*z-icon_width-inset,height,(size+4.*z).round(),z,alignment,measure);
+                        let horizontal=text::horizontal(alignment,ty);
+                        let mut block=div().absolute().left(px(3.*z+icon_width)).top_0().w(px(layout.width)).h(px(height)).line_height(px(layout.line_height)).overflow_hidden();
+                        for (y,line) in layout.visible_lines(height) {
+                            let row=div().absolute().left_0().top(px(y)).w_full().h(px(layout.line_height)).flex().items_center().overflow_hidden().child(div().flex_none().child(line.to_owned()));
+                            block=block.child(match horizontal {text::Horizontal::Left=>row,text::Horizontal::Center=>row.justify_center(),text::Horizontal::Right=>row.justify_end()});
+                        }
+                        el=el.child(block);
+                    } else {
+                        el=el.child(text::single_line(text));
+                    }
                 }
                 cells.push(el.into_any_element());
-                // Borders on top of the cell: one absolute line per edge.
+                // Explicit borders paint above cell content.
                 if let Some(b) = style.as_ref().map(|s| &s.border).filter(|_| bordered) {
-                    let edge = |it: &Option<calc::types::BorderItem>| {
-                        it.as_ref().map(|i| {
-                            use calc::types::BorderStyle as B;
-                            let w = match i.style { B::Medium | B::MediumDashed | B::MediumDashDot | B::MediumDashDotDot => 2., B::Thick | B::Double => 3., _ => 1. };
-                            let col = (i.color != calc::types::Color::None).then(|| parse_color(&self.wb.model.resolve_color(&i.color))).flatten().unwrap_or(hex(0x000000));
-                            (w, col)
-                        })
-                    };
-                    for (side, it) in [(0, &b.top), (1, &b.bottom), (2, &b.left), (3, &b.right)] {
-                        let Some((w, col)) = edge(it) else { continue };
-                        let d = div().absolute().bg(col);
-                        let d = match side {
-                            0 => d.left(px(cx_ - 1.)).top(px(ry - w / 2.)).w(px(cw + 1.)).h(px(w)),
-                            1 => d.left(px(cx_ - 1.)).top(px(ry + rh - w / 2. - 0.5)).w(px(cw + 1.)).h(px(w)),
-                            2 => d.left(px(cx_ - w / 2.)).top(px(ry - 1.)).w(px(w)).h(px(rh + 1.)),
-                            _ => d.left(px(cx_ + cw - w / 2. - 0.5)).top(px(ry - 1.)).w(px(w)).h(px(rh + 1.)),
-                        };
-                        cells.push(d.into_any_element());
+                    let rect=BorderRect {left:cx_,top:ry,width:cw,height:rh};
+                    for (side, it) in [(BorderSide::Top, &b.top), (BorderSide::Bottom, &b.bottom), (BorderSide::Left, &b.left), (BorderSide::Right, &b.right)] {
+                        let Some(i) = it else { continue };
+                        let color=borders::color(&self.wb.model.resolve_color(&i.color)).unwrap_or(0);
+                        strokes.extend(borders::edge(side,rect,&i.style,color,z,self.grid_size).into_iter().map(|s|(s,None)));
                     }
+                    if !merges_at.contains_key(&(r,c)) && let Some(i)=&b.diagonal {
+                        let color=borders::color(&self.wb.model.resolve_color(&i.color)).unwrap_or(0);
+                        for up in [false,true] {
+                            if if up {b.diagonal_up} else {b.diagonal_down} {
+                                let clip=BorderRect {left:0.,top:0.,width:grid_w,height:grid_h.max(100.)};
+                                strokes.extend(borders::diagonal(rect,up,&i.style,color,z,Some(clip)).into_iter().map(|s|(s,Some(rect))));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for m in &merges {
+            let Some(&rect)=merge_rects.get(&(m.row,m.column)) else {continue};
+            if let Ok(style)=self.wb.model.get_extended_cell_style(sheet,m.row,m.column) && let Some(i)=&style.style.border.diagonal {
+                let b=&style.style.border; let color=borders::color(&self.wb.model.resolve_color(&i.color)).unwrap_or(0);
+                let clip=BorderRect {left:0.,top:0.,width:grid_w,height:grid_h.max(100.)};
+                for up in [false,true] {
+                    if if up {b.diagonal_up} else {b.diagonal_down} {strokes.extend(borders::diagonal(rect,up,&i.style,color,z,Some(clip)).into_iter().map(|s|(s,Some(rect))));}
                 }
             }
         }
@@ -1618,23 +2030,49 @@ impl Render for SheetView {
             }
         };
         let origin = Rc2::default();
+        self.grid_origin=origin.clone();
         let o1 = origin.clone();
         let o2 = origin.clone();
+        let drag_view=cx.entity().downgrade();
         let handle_xy = sel_rect.map(|((_, y1), (_, x1))| (x1, y1));
         let (h1, h2) = (hit.clone(), hit);
         let grid = div()
             .id("sheet-grid")
+            .debug_selector(||"sheet-grid".to_string())
             .relative()
             .flex_1()
             .overflow_hidden()
             .bg(fluent::surface())
-            .child(canvas(move |b, _, _| o1.set(b.origin), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+            .child(canvas(move |b, _, _| o1.set(b.origin), move |_, _, window, _| {
+                let view=drag_view.clone();
+                window.on_mouse_event(move |ev:&MouseMoveEvent,phase,_,cx| {
+                    if phase==DispatchPhase::Capture { let _=view.update(cx,|v,cx| { if v.chart_drag.is_some() { v.move_chart_drag(ev,cx); cx.stop_propagation(); } }); }
+                });
+                let view=drag_view.clone();
+                window.on_mouse_event(move |ev:&MouseUpEvent,phase,_,cx| {
+                    if phase==DispatchPhase::Capture && ev.button==MouseButton::Left { let _=view.update(cx,|v,cx| { if v.chart_drag.is_some() { v.finish_chart_drag(cx); cx.stop_propagation(); } }); }
+                });
+            }).absolute().top_0().left_0().size_full())
             .children(cells)
+            .child(canvas(|_,_,_|{},move |b,_,window,_| {
+                for (s,clip) in &strokes {
+                    let pts=borders::polygon(*s,*clip);
+                    if pts.len()<3 {continue;}
+                    let mut path=PathBuilder::fill();
+                    for (i,(x,y)) in pts.into_iter().enumerate() {
+                        let p=b.origin+point(px(x),px(y));
+                        if i==0 {path.move_to(p);} else {path.line_to(p);}
+                    }
+                    path.close();
+                    if let Ok(path)=path.build() {window.paint_path(path,rgb(s.color));}
+                }
+            }).absolute().top_0().left_0().size_full())
             .children(sel)
             .children(handle)
             .children(fill_prev)
             .children(arrows)
             .children(editor)
+            .children(self.floating_charts(&cols,&rows,grid_w,grid_h.max(100.),cx))
             .children(filter_panel)
             .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
                 // The fill handle sits over the corner cell; grab it first.
@@ -1649,6 +2087,7 @@ impl Render for SheetView {
                     }
                 }
                 let Some(cell) = h1(ev.position, o2.get()) else { return };
+                v.chart_index=None;
                 if v.mode != Mode::Ready {
                     v.commit(cx);
                 }
@@ -1660,6 +2099,7 @@ impl Render for SheetView {
                 if ev.modifiers.shift {
                     let a = v.anchor;
                     v.wb.select(a, cell);
+                    v.history.note_navigation(&v.wb);
                 } else {
                     v.select(cell, cell, cx);
                 }
@@ -1685,6 +2125,7 @@ impl Render for SheetView {
                 if let Some(cell) = h2(ev.position, origin.get()) {
                     let a = v.anchor;
                     v.wb.select(a, cell);
+                    v.history.note_navigation(&v.wb);
                     cx.notify();
                 }
             }))
@@ -1694,6 +2135,7 @@ impl Render for SheetView {
                     match v.wb.fill_to(r, c) {
                         Ok(Some((a, b, x, y))) => {
                             v.wb.select((a, b), (x, y));
+                            v.history.note_navigation(&v.wb);
                             v.changed(cx);
                         }
                         Ok(None) => cx.notify(),
@@ -1705,19 +2147,7 @@ impl Render for SheetView {
                 }
             }))
             .on_scroll_wheel(cx.listener(|v, ev: &ScrollWheelEvent, _, cx| {
-                let d = ev.delta.pixel_delta(px(20.));
-                v.wheel.0 -= f32::from(d.y);
-                v.wheel.1 -= f32::from(d.x);
-                let rh = DEF_ROW_H as f32 * v.zoom;
-                let cw = DEF_COL_W as f32 * v.zoom;
-                let (dr, dc) = ((v.wheel.0 / rh) as i32, (v.wheel.1 / cw) as i32);
-                if dr != 0 || dc != 0 {
-                    v.wheel.0 -= dr as f32 * rh;
-                    v.wheel.1 -= dc as f32 * cw;
-                    let view = v.wb.model.get_selected_view();
-                    let _ = v.wb.model.set_top_left_visible_cell((view.top_row + dr).max(1), (view.left_column + dc).max(1));
-                    cx.notify();
-                }
+                v.scroll_grid(ev,cx);
             }));
         // Column and row headers.
         let head_bg = hex(0xF5F5F5);
@@ -1763,6 +2193,7 @@ impl Render for SheetView {
         }));
         // Formula bar: name box + content.
         let name = if (r1, c1) == (r2, c2) { format!("{}{}", column_name(cc), cr) } else { format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2) };
+        if !self.name_field.focus_handle(cx).is_focused(window) && self.name_field.read(cx).text!=name {self.name_field.update(cx,|f,cx|f.set_text(&name,cx));}
         let content: SharedString = if editing { self.field.read(cx).text.clone().into() } else { self.wb.model.get_cell_content(sheet, cr, cc).unwrap_or_default().into() };
         let formula = div()
             .h(px(FORMULA_H))
@@ -1773,7 +2204,7 @@ impl Render for SheetView {
             .bg(fluent::surface())
             .border_b_1()
             .border_color(fluent::divider())
-            .child(div().w(px(90.)).h(px(22.)).px(px(6.)).flex().items_center().border_1().border_color(fluent::stroke()).rounded(px(4.)).text_size(px(12.)).child(name))
+            .child(div().id("sheet-name-box").w(px(110.)).h(px(22.)).px(px(6.)).flex().items_center().border_1().border_color(if self.name_error {crate::theme::Theme::danger()} else {fluent::stroke()}).rounded(px(4.)).text_size(px(12.)).on_mouse_down(MouseButton::Left,cx.listener(|v,_,_,cx|{v.commit(cx);cx.stop_propagation();})).child(self.name_field.clone()))
             .child(div().text_color(fluent::text_secondary()).text_size(px(13.)).italic().child("fx"))
             .child(
                 div()
@@ -1821,9 +2252,13 @@ impl Render for SheetView {
                     .cursor_pointer()
                     .when(on, |d| d.bg(fluent::surface()).text_color(accent).font_weight(FontWeight::SEMIBOLD).border_b_2().border_color(accent))
                     .when(!on, |d| d.text_color(fluent::text_secondary()).hover(|d| d.bg(fluent::hover())))
+                    .on_mouse_down(MouseButton::Left,cx.listener(move |v,ev:&MouseDownEvent,window,cx|if ev.click_count>=2 {v.open_rename_sheet(i as u32,window,cx);window.prevent_default();cx.stop_propagation();}))
                     .on_click(cx.listener(move |v, _, _, cx| {
+                        if v.dlg.is_some(){return;}
                         v.commit(cx);
                         let _ = v.wb.model.set_selected_sheet(i as u32);
+                        v.history.note_navigation(&v.wb);
+                        v.chart_index=None;
                         let (_, r, c) = v.wb.model.get_selected_cell();
                         v.anchor = (r, c);
                         cx.notify();
@@ -1840,25 +2275,31 @@ impl Render for SheetView {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .hover(|d| d.bg(fluent::hover()))
-                    .on_click(cx.listener(|v, _, _, cx| v.add_sheet(cx)))
+                    .on_click(cx.listener(|v, _, _, cx| if v.dlg.is_none(){v.add_sheet(cx)}))
                     .child(fluent::icon("add", 14., fluent::text_secondary())),
             );
         // The field stays in the tree (it holds focus) even when hidden.
         let hidden_field = (!editing).then(|| div().absolute().size(px(1.)).overflow_hidden().opacity(0.).child(self.field.clone()));
         div()
             .size_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .key_context("Sheet")
+            .on_mouse_down(MouseButton::Left,cx.listener(Self::retain_input_focus))
+            .on_action(cx.listener(|v,_:&crate::editor::keymap::Undo,_,cx| { if v.dlg.is_none() { v.commit(cx); v.undo(cx); } }))
+            .on_action(cx.listener(|v,_:&crate::editor::keymap::Redo,_,cx| { if v.dlg.is_none() { v.commit(cx); v.redo(cx); } }))
             .capture_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| v.on_key(ev, window, cx)))
             // The field binds these itself; while a cell is only selected
             // (or being typed into, for arrows) they belong to the grid.
-            .capture_action(cx.listener(|v, _: &field::Up, _, cx| v.grid_arrow(-1, 0, false, cx)))
-            .capture_action(cx.listener(|v, _: &field::Down, _, cx| v.grid_arrow(1, 0, false, cx)))
-            .capture_action(cx.listener(|v, _: &field::Left, _, cx| v.grid_arrow(0, -1, false, cx)))
-            .capture_action(cx.listener(|v, _: &field::Right, _, cx| v.grid_arrow(0, 1, false, cx)))
-            .capture_action(cx.listener(|v, _: &field::SelectLeft, _, cx| v.grid_arrow(0, -1, true, cx)))
-            .capture_action(cx.listener(|v, _: &field::SelectRight, _, cx| v.grid_arrow(0, 1, true, cx)))
+            .capture_action(cx.listener(|v, _: &field::Up, w, cx| v.grid_arrow(-1, 0, false,w, cx)))
+            .capture_action(cx.listener(|v, _: &field::Down, w, cx| v.grid_arrow(1, 0, false,w, cx)))
+            .capture_action(cx.listener(|v, _: &field::Left, w, cx| v.grid_arrow(0, -1, false,w, cx)))
+            .capture_action(cx.listener(|v, _: &field::Right, w, cx| v.grid_arrow(0, 1, false,w, cx)))
+            .capture_action(cx.listener(|v, _: &field::SelectLeft, w, cx| v.grid_arrow(0, -1, true,w, cx)))
+            .capture_action(cx.listener(|v, _: &field::SelectRight, w, cx| v.grid_arrow(0, 1, true,w, cx)))
             .capture_action(cx.listener(|v, _: &field::Copy, w, cx| v.ready(w, cx, |v, cx| v.copy(false, cx))))
             .capture_action(cx.listener(|v, _: &field::Cut, w, cx| v.ready(w, cx, |v, cx| v.copy(true, cx))))
             .capture_action(cx.listener(|v, _: &field::Paste, w, cx| v.ready(w, cx, |v, cx| v.paste(cx))))
@@ -1866,7 +2307,8 @@ impl Render for SheetView {
             .capture_action(cx.listener(|v, _: &field::Backspace, w, cx| v.ready(w, cx, |v, cx| v.clear_contents(cx))))
             .capture_action(cx.listener(|v, _: &field::SelectAll, w, cx| v.ready(w, cx, |v, cx| { let (r, c) = v.wb.used(v.sheet()); v.select((1, 1), (r.max(1), c.max(1)), cx) })))
             .capture_action(cx.listener(|v, _: &field::Home, w, cx| v.ready(w, cx, |v, cx| { let r = v.cursor().0; v.select((r, 1), (r, 1), cx) })))
-            .capture_action(cx.listener(|v, _: &field::Swallow, w, cx| v.ready(w, cx, |v, cx| v.undo(cx))))
+            .capture_action(cx.listener(|v, _: &field::Undo, w, cx| v.ready(w, cx, |v, cx| v.undo(cx))))
+            .capture_action(cx.listener(|v, _: &field::Redo, w, cx| v.ready(w, cx, |v, cx| v.redo(cx))))
             .child(formula)
             .children(self.find.as_ref().map(|(f, r)| {
                 let bx = |e: &Entity<TextField>| div().w(px(200.)).h(px(24.)).px(px(6.)).flex().items_center().bg(fluent::surface()).border_1().border_color(fluent::stroke()).rounded(px(4.)).child(e.clone());
@@ -1892,13 +2334,282 @@ impl Render for SheetView {
             .child(div().flex().child(div().w(px(ROW_HEAD_W)).h(px(HEAD_H)).bg(head_bg).border_r_1().border_b_1().border_color(fluent::stroke())).child(col_heads))
             .child(div().flex().flex_1().min_h_0().child(row_heads).child(grid))
             .child(tabs)
+            .when(self.chart_index.is_some(), |d| d.child(self.chart_panel(cx)))
+            .when(self.current_pivot().is_some(),|d|d.child(self.pivot_panel(cx)))
             .children(hidden_field)
             .when(self.dlg.is_some(), |d| d.child(self.dialog_el(window, cx)))
     }
 }
 
+fn rename_backdrop_shield(on_click:impl Fn(&ClickEvent,&mut Window,&mut App)+'static)->impl IntoElement {
+    div().id("sheet-rename-backdrop").absolute().inset_0().bg(crate::fd::scrim_color())
+        .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left,|_,_,cx|cx.stop_propagation())
+        .on_click(on_click)
+}
+
+fn sheet_ribbon_pointer_shield()->impl IntoElement {
+    div().id("sheet-modal-ribbon-shield").absolute().inset_0().occlude()
+        .on_mouse_down(MouseButton::Left,|_,window,cx|{window.prevent_default();cx.stop_propagation();})
+        .on_mouse_up(MouseButton::Left,|_,window,cx|{window.prevent_default();cx.stop_propagation();})
+        .on_click(|_,window,cx|{window.prevent_default();cx.stop_propagation();})
+}
+
 fn hex(v: u32) -> Hsla {
     rgb(v).into()
+}
+
+fn align_cell_vertical(el:Div, alignment:Option<&calc::types::Alignment>, zoom:f32) -> Div {
+    use calc::types::VerticalAlignment as V;
+    match alignment.map(|a|&a.vertical) {
+        Some(V::Top | V::Justify) => el.items_start().pt(px(2.*zoom)),
+        Some(V::Center | V::Distributed) => el.items_center().pt(px(3.*zoom)),
+        _ => el.items_end(),
+    }
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::{align_cell_vertical, calc, div, AlignItems};
+    use gpui::Styled;
+
+    #[test]
+    fn cell_vertical_alignment_ignores_wrap_mode() {
+        use calc::types::{Alignment,VerticalAlignment as V};
+        for wrap_text in [false,true] {
+            for (vertical,expected) in [(V::Top,AlignItems::FlexStart),(V::Center,AlignItems::Center),(V::Bottom,AlignItems::FlexEnd)] {
+                let alignment=Alignment{vertical,wrap_text,..Default::default()};
+                let mut cell=align_cell_vertical(div(),Some(&alignment),1.);
+                assert_eq!(cell.style().align_items,Some(expected));
+            }
+        }
+        assert_eq!(align_cell_vertical(div(),None,1.).style().align_items,Some(AlignItems::FlexEnd));
+    }
+}
+
+#[cfg(test)]
+mod manager_layout_tests {
+    use gpui::px;
+
+    #[test]
+    fn manager_width_stays_within_viewport_and_caps_at_640() {
+        for viewport in [0.,80.,320.,480.,1024.,1600.] {
+            let width=super::manager_dialog_width(viewport);
+            assert!(width<=640.);
+            assert!(width<=(viewport-80.).max(0.));
+        }
+        assert_eq!(super::manager_dialog_width(1024.),640.);
+        assert_eq!(super::manager_dialog_width(1600.),640.);
+        assert_eq!(super::manager_dialog_width(480.),400.);
+    }
+
+    #[test]
+    fn dialog_height_stays_within_viewport_margin_policy() {
+        for height in [0.,80.,200.,600.,900.,1200.] {
+            for manager in [false,true] {
+                let max=f32::from(super::sheet_dialog_max_height(px(height),manager));
+                assert!((0. ..=height).contains(&max));
+            }
+        }
+        assert_eq!(f32::from(super::sheet_dialog_max_height(px(900.),false)),700.);
+        assert_eq!(f32::from(super::sheet_dialog_max_height(px(900.),true)),700.);
+    }
+}
+
+#[cfg(test)]
+mod border_geometry_tests {
+    use super::{BorderSide, cell_border_rect};
+
+    fn inside(rect: super::BorderRect, viewport: (f32, f32)) {
+        assert!(rect.left >= 0., "left: {rect:?}");
+        assert!(rect.top >= 0., "top: {rect:?}");
+        assert!(rect.left + rect.width <= viewport.0 + 0.001, "right: {rect:?}, viewport: {viewport:?}");
+        assert!(rect.top + rect.height <= viewport.1 + 0.001, "bottom: {rect:?}, viewport: {viewport:?}");
+    }
+
+    fn visible_stroke(rect: super::BorderRect, side: BorderSide, viewport: (f32, f32)) {
+        match side {
+            BorderSide::Top | BorderSide::Bottom => {
+                assert!(rect.top >= 0. && rect.top + rect.height <= viewport.1 + 0.001, "stroke: {rect:?}");
+                assert!(rect.left >= -1. && rect.left + rect.width <= viewport.0 + 0.001, "segment: {rect:?}");
+            }
+            BorderSide::Left | BorderSide::Right => {
+                assert!(rect.left >= 0. && rect.left + rect.width <= viewport.0 + 0.001, "stroke: {rect:?}");
+                assert!(rect.top >= -1. && rect.top + rect.height <= viewport.1 + 0.001, "segment: {rect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn normal_cell_thin_and_thick_borders_stay_visible_at_each_viewport_edge_and_zoom() {
+        for zoom in [0.5, 0.75, 1., 1.5, 2., 3.] {
+            let viewport = (800., 600.);
+            let width = 25. * zoom;
+            let height = 20. * zoom;
+            let cases = [
+                (BorderSide::Top, 30. * zoom, 0., width, height),
+                (BorderSide::Left, 0., 30. * zoom, width, height),
+                (BorderSide::Bottom, 30. * zoom, viewport.1 - height, width, height),
+                (BorderSide::Right, viewport.0 - width, 30. * zoom, width, height),
+            ];
+            for stroke in [1., 3.] {
+                for (side, x, y, width, height) in cases {
+                    let rect = cell_border_rect(side, x, y, width, height, stroke, viewport);
+                    inside(rect, viewport);
+                    match side {
+                        BorderSide::Top => { assert_eq!(rect.top, 0.); assert_eq!(rect.height, stroke); }
+                        BorderSide::Left => { assert_eq!(rect.left, 0.); assert_eq!(rect.width, stroke); }
+                        BorderSide::Bottom => { assert!((rect.top + rect.height - viewport.1).abs() < 0.001); assert_eq!(rect.height, stroke); }
+                        BorderSide::Right => { assert!((rect.left + rect.width - viewport.0).abs() < 0.001); assert_eq!(rect.width, stroke); }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merged_perimeter_edges_stay_inside_and_interior_edges_keep_centered_geometry() {
+        for zoom in [0.5, 1., 2., 3.] {
+            let viewport = (800., 600.);
+            let merged = (0., 0., viewport.0, viewport.1);
+            for stroke in [1., 3.] {
+                for side in [BorderSide::Top, BorderSide::Bottom, BorderSide::Left, BorderSide::Right] {
+                    visible_stroke(cell_border_rect(side, merged.0, merged.1, merged.2, merged.3, stroke, viewport), side, viewport);
+                }
+                let top_left = cell_border_rect(BorderSide::Top, 0., 0., 50. * zoom, 40. * zoom, stroke, viewport);
+                let top_right = cell_border_rect(BorderSide::Top, 50. * zoom, 0., 50. * zoom, 40. * zoom, stroke, viewport);
+                visible_stroke(top_left, BorderSide::Top, viewport);
+                visible_stroke(top_right, BorderSide::Top, viewport);
+                assert_eq!(top_left.top, 0.);
+                assert_eq!(top_right.top, 0.);
+            }
+            let interior = cell_border_rect(BorderSide::Top, 20. * zoom, 20. * zoom, 30. * zoom, 20. * zoom, 3., viewport);
+            assert!((interior.top - (20. * zoom - 1.5)).abs() < 0.001);
+        }
+    }
+}
+
+fn scroll_start(current:i32,frozen:i32,delta:i32,limit:i32) -> i32 {
+    let first=frozen.saturating_add(1).clamp(1,limit);
+    current.max(first).saturating_add(delta).clamp(first,limit)
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    #[test]
+    fn frozen_scroll_has_no_dead_zone_and_stays_in_sheet() {
+        use super::scroll_start;
+        assert_eq!(scroll_start(1,11,1,1_048_576),13);
+        assert_eq!(scroll_start(1,7,1,16_384),9);
+        assert_eq!(scroll_start(12,11,-1,1_048_576),12);
+        assert_eq!(scroll_start(20,11,-3,1_048_576),17);
+        assert_eq!(scroll_start(1,0,-1,1_048_576),1);
+        assert_eq!(scroll_start(16_384,0,i32::MAX,16_384),16_384);
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::{backup_ext,backup_kind,save_as_ext,SheetView};
+    use pureoffice_opc::FileKind;
+
+    #[test]
+    fn sheet_save_targets_keep_macro_format_and_kind_fallback() {
+        assert_eq!(SheetView::save_kind(std::path::Path::new("book.XLSM")),FileKind::Xlsm);
+        assert_eq!(SheetView::save_kind(std::path::Path::new("book.xml")),FileKind::Xlsx);
+        assert_eq!(save_as_ext(FileKind::Xlsx,true,false),"xlsm");
+        assert_eq!(backup_kind(true),FileKind::Xlsm);
+        assert_eq!(backup_ext(true),"xlsm");
+        assert_eq!(backup_kind(false),FileKind::Xlsx);
+        assert_eq!(backup_ext(false),"xlsx");
+    }
+}
+
+#[cfg(test)]
+mod foreign_chart_recovery_tests {
+    use pureoffice_opc::{FileKind, chart::{Chart,ChartKind,Series}};
+    use pureoffice_sheet::Workbook;
+    use std::path::PathBuf;
+
+    struct Temp(PathBuf);
+    impl Drop for Temp { fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); } }
+
+    #[test]
+    fn refreshed_chart_survives_recovery_serialization() {
+        let mut wb=Workbook::new("Chart recovery");wb.rename_sheet(0,"Data").unwrap();wb.model.new_sheet().unwrap();wb.rename_sheet(1,"Display").unwrap();
+        for (row,col,value) in [(1,1,"Category"),(2,1,"A"),(3,1,"B"),(4,1,"C"),(1,2,"Sales"),(2,2,"10"),(3,2,"20"),(4,2,"30")] {wb.model.set_user_input(0,row,col,value).unwrap();}
+        wb.model.evaluate();let chart=Chart{title:"Imported".into(),kind:ChartKind::Column,categories:vec!["old A".into(),"old B".into(),"old C".into()],series:vec![Series{name:"Sales".into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some("'Data'!$A$2:$A$4".into()),value_formula:Some("'Data'!$B$2:$B$4".into())}],colors:vec![]};let part=wb.add_chart(1,chart,None).unwrap();
+        let opened=Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"Chart recovery").unwrap();let mut wb=opened;assert!(wb.charts[0].range.is_none());wb.model.set_user_input(0,3,2,"27").unwrap();wb.model.evaluate();wb.refresh_chart(&part).unwrap();let saved=wb.save(FileKind::Xlsx).unwrap();
+        let id=format!("chart-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let dir=Temp(std::env::temp_dir().join(format!("pureoffice-{id}")));let meta=pureoffice_core::recovery::BackupMeta{id:id.clone(),title:"Chart recovery".into(),path:None,saved_at:1,kind:"xlsx".into()};pureoffice_core::recovery::write(&dir.0,&meta,&saved).unwrap();let bytes=pureoffice_core::recovery::read(&dir.0,&id).unwrap();let restored=Workbook::open(&bytes,FileKind::Xlsx,"Recovered chart").unwrap();
+        assert!(restored.charts[0].range.is_none());assert_eq!(restored.charts[0].chart.categories,vec!["A","B","C"]);assert_eq!(restored.charts[0].chart.series[0].values,vec![Some(10.),Some(27.),Some(30.)]);assert_eq!(restored.charts[0].chart.series[0].value_formula.as_deref(),Some("'Data'!$B$2:$B$4"));
+    }
+}
+
+#[cfg(test)]
+mod time_input_tests {
+    use super::submit_cell_input;
+    use pureoffice_opc::FileKind;
+    use pureoffice_sheet::{Workbook,calc::cell::CellValue,calc::expressions::types::Area,history::WorkbookHistory};
+
+    fn workbook()->Workbook {
+        let mut wb=Workbook::new("time input");wb.model.set_user_input(0,4,3,"0.5").unwrap();wb.model.set_user_input(0,4,8,"=C4").unwrap();
+        for (column,format) in [(3,"h:mm"),(8,"0.00")] {wb.model.update_range_style(&Area {sheet:0,row:4,column,width:1,height:1},"num_fmt",format).unwrap();}
+        wb.model.evaluate();wb
+    }
+
+    fn number(wb:&Workbook,row:i32,column:i32)->f64 {
+        match wb.model.get_model().get_cell_value_by_index(0,row,column).unwrap() {CellValue::Number(value)=>value,other=>panic!("expected number, got {other:?}")}
+    }
+
+    fn cell(wb:&Workbook,row:i32,column:i32)->CellValue {
+        wb.model.get_model().get_cell_value_by_index(0,row,column).unwrap()
+    }
+
+    #[test]
+    fn typed_time_is_numeric_and_survives_undo_and_file_roundtrips() {
+        let mut wb=workbook();let mut history=WorkbookHistory::new(&wb);
+        submit_cell_input(&mut wb,0,4,3,"6:00").unwrap();wb.model.evaluate();assert!(history.record(&wb));
+        assert_eq!(number(&wb,4,3),0.25);assert_eq!(number(&wb,4,8),0.25);assert_eq!(wb.model.get_cell_content(0,4,3).unwrap(),"6:00");assert_eq!(wb.model.get_cell_content(0,4,8).unwrap(),"=C4");
+        assert_eq!(wb.model.get_cell_style(0,4,3).unwrap().num_fmt,"h:mm");assert_eq!(wb.model.get_formatted_cell_value(0,4,3).unwrap(),"6:00");assert_eq!(wb.model.get_formatted_cell_value(0,4,8).unwrap(),"0.25");
+        assert!(history.undo(&mut wb).unwrap());assert_eq!(number(&wb,4,3),0.5);assert_eq!(number(&wb,4,8),0.5);assert_eq!(wb.model.get_cell_style(0,4,3).unwrap().num_fmt,"h:mm");
+        assert!(history.redo(&mut wb).unwrap());assert_eq!(number(&wb,4,3),0.25);assert_eq!(number(&wb,4,8),0.25);
+        for kind in [FileKind::Xlsx,FileKind::Xls] {let bytes=wb.save(kind).unwrap();let reopened=Workbook::open(&bytes,kind,"time roundtrip").unwrap();assert_eq!(number(&reopened,4,3),0.25);assert_eq!(number(&reopened,4,8),0.25);assert_eq!(reopened.model.get_cell_content(0,4,8).unwrap(),"=C4");assert_eq!(reopened.model.get_cell_style(0,4,3).unwrap().num_fmt,"h:mm");}
+    }
+
+    #[test]
+    fn clock_input_boundaries_and_seconds_become_day_fractions() {
+        for (text,format,expected) in [("6:00","h:mm",0.25),("00:00","h:mm",0.),("23:59","h:mm",86340./86400.),("6:00:30","h:mm:ss",21630./86400.)] {
+            let mut wb=workbook();wb.model.update_range_style(&Area {sheet:0,row:4,column:3,width:1,height:1},"num_fmt",format).unwrap();
+            submit_cell_input(&mut wb,0,4,3,text).unwrap();wb.model.evaluate();assert!((number(&wb,4,3)-expected).abs()<1e-12,"{text}");assert_eq!(wb.model.get_cell_style(0,4,3).unwrap().num_fmt,format);assert_eq!(number(&wb,4,8),expected,"dependent formula for {text}");
+        }
+    }
+
+    #[test]
+    fn invalid_times_are_rejected_and_text_apostrophes_and_other_formats_stay_textual() {
+        let mut empty=workbook();submit_cell_input(&mut empty,0,4,3,"").unwrap();assert_eq!(empty.model.get_cell_content(0,4,3).unwrap(),"");
+        for text in ["24:00","25:00","6:60","6:00:60"] {
+            let mut wb=workbook();let before=wb.model.to_bytes();assert!(submit_cell_input(&mut wb,0,4,3,text).is_err(),"{text}");assert_eq!(wb.model.to_bytes(),before,"{text}");
+        }
+        for text in ["Meeting at 6:00","'6:00","6:00 PM"] {
+            let mut wb=workbook();submit_cell_input(&mut wb,0,4,3,text).unwrap();wb.model.evaluate();assert!(!matches!(cell(&wb,4,3),CellValue::Number(_)),"{text}");
+        }
+        let mut wb=workbook();
+        for (row,format,text) in [(5,"yyyy-mm-dd","43844"),(6,"General","6:00"),(7,"0.00","6:00"),(8,"[h]:mm","6:00"),(9,"yyyy-mm-dd h:mm","6:00")] {
+            wb.model.update_range_style(&Area {sheet:0,row,column:3,width:1,height:1},"num_fmt",format).unwrap();submit_cell_input(&mut wb,0,row,3,text).unwrap();
+        }
+        wb.model.evaluate();assert_eq!(number(&wb,5,3),43844.);assert!(matches!(cell(&wb,6,3),CellValue::String(_)));assert!(matches!(cell(&wb,7,3),CellValue::String(_)));assert!(matches!(cell(&wb,8,3),CellValue::String(_)));assert!(matches!(cell(&wb,9,3),CellValue::String(_)));
+        wb.model.update_range_style(&Area {sheet:0,row:10,column:3,width:1,height:1},"num_fmt","h:mm").unwrap();submit_cell_input(&mut wb,0,10,3,"0.5").unwrap();assert_eq!(number(&wb,10,3),0.5);
+    }
+}
+
+#[cfg(test)]
+mod xls_open_note_tests {
+    use super::xls_open_note;
+
+    #[test]
+    fn xls_1904_note_keeps_compatibility_and_conversion_notices() {
+        let note=xls_open_note(true);assert!(note.contains("XLS"));assert!(note.contains("1904"));assert!(!note.contains('\n'));assert!(!xls_open_note(false).contains("1904"));
+    }
 }
 
 /// A shared, settable point: the grid layer's origin captured at paint.

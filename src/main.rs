@@ -8,8 +8,10 @@ mod shared_store;
 mod quick_note;
 mod assets;
 mod changelog;
+mod charts;
 mod guides;
 mod clipboard;
+mod compatibility;
 mod fonts;
 #[cfg(feature = "devtools")]
 mod devtools;
@@ -61,6 +63,8 @@ mod office;
 mod update;
 mod writer;
 mod fluent;
+mod fd;
+mod crypt;
 mod ribbon;
 mod sheet;
 mod mdview;
@@ -159,6 +163,7 @@ fn main() {
         editor::math::load_fonts(cx);
         editor::image::init_pictures(cx);
         input::bind_keys(cx);
+        sheet::bind_keys(cx);
         editor::keymap::bind_keys(cx);
         writer::bind_keys(cx);
         writer::dialogs::bind_keys(cx);

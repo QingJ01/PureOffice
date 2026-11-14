@@ -81,6 +81,7 @@ impl DocView for StubDoc {
                 let text = std::fs::read_to_string(p).unwrap_or_default();
                 (Self::file_title(p), Some(p.clone()), text)
             }
+            DocOpen::DecryptedFile { path, bytes, .. } => (Self::file_title(path), Some(path.clone()), String::from_utf8_lossy(bytes).into_owned()),
             DocOpen::Backup(meta, bytes) => {
                 let snap: Snapshot = serde_json::from_slice(bytes).unwrap_or(Snapshot { title: meta.title.clone(), text: String::new(), path: meta.path.clone() });
                 (snap.title, snap.path, snap.text)

@@ -1,21 +1,19 @@
 # 重构方案：Office 365 风格的多组件套件
 
-> 状态：方案草稿，未动代码。日期 2026-11-08。
-> 已定的前提：先做外壳再逐个做组件；xlsx / pptx 要求读写往返；macOS 与 Windows 同步支持；原笔记编辑器改造成 Markdown 组件，去掉独立的笔记库窗口。
-
+本方案仍记录长期目标与架构决策；§10 是当前能力和限制的唯一汇总。阶段已验证项按自动化、macOS 原生、外部互操作与跨平台分别标明；没有验证的维度不从其他维度的通过结果推定。
 ## 1. 目标
 
 一个窗口、一排标签，标签里可以混开五种文档：文字（docx）、表格（xlsx）、演示（pptx）、PDF、Markdown。视觉走 Office 365（Fluent 2）的路子：标题栏内嵌搜索框和快速访问工具栏，Ribbon 可以在完整和简化（单行）两种形态之间切换，「文件」进入 Backstage 全屏页，每个组件有自己的主题色。交互上参考 WPS：统一的首页和「新建」页按文档类型分区，不同类型的文档共用一排标签，最近文件跨类型列在一起。
 
 功能对齐 Office 是长期方向，每个组件先定一个够用的范围（见第 5 节），之后按使用频率逐步加深。
 
-## 2. 现状和需要改的地方
+## 2. 初始设计问题（历史背景，当前实现见 §10）
 
 **外壳已经有可用的接缝。** `src/office/mod.rs` 的 `DocView` trait 把标签、保存、备份、状态栏和 Ribbon 都抽象好了，这部分设计可以保留。问题在于 `OfficeWindow<D: DocView>` 是单一类型参数，一个窗口只能装一种视图；`DocView::open` 返回 `Self`，trait 也不是对象安全的。
 
 **Ribbon 是手写的。** `src/writer/ribbon.rs` 直接在渲染函数里拼按钮，命令状态（是否可用、是否按下）散在 `WriterView` 里。再加三个组件的话，每个都手写一遍不可行。
 
-**平台相关代码集中在几处。** 带 `cfg(target_os = "macos")` 的文件有 15 个，影响最大的是 `crates/core/src/pdf.rs`（Quartz 直绘 PDF）和 `print.rs`（NSPrintOperation），这两块在 Windows 上没有对应实现。其余（剪贴板、更新、日志、原生标题栏）多数已经有回退分支，需要逐个确认。
+**平台相关代码集中在几处（规划期观察，非当前状态）**：当时 macOS Quartz PDF／NSPrintOperation 没有 Windows 对应实现。当前打印分支已移至 `src/printing.rs`：macOS 与 Windows 有实现，Linux 明确不支持；当前验证状态见 §10，代码存在不等同于平台验收。
 
 **文档模型只有一种。** `pureoffice_core` 的 block 树适合文字和 Markdown，表格和演示需要全新的模型。
 
@@ -88,7 +86,7 @@ CI 加一个 Windows 构建和测试任务，从 P0 开始每个提交都要在�
 
 **文字**：现有引擎继续用。docx 读写的容器部分迁到 `opc`。分页排版逻辑（`writer/layout.rs`）中和 GPUI 无关的部分移到 `layout` crate，供 PDF 导出共用。
 
-**Markdown**：复用 block 编辑内核和 `paste.rs`（Markdown → block）、`markdown.rs`（block → Markdown）。改造点是存储：从文档库的 DocxXML 改成直接读写磁盘上的 `.md` 文件。Markdown 表达不了的 block（倒计时、按钮、提醒等）在这个组件里不提供，斜杠菜单按组件过滤。往返规则是：打开一个 .md、不做修改、保存，文件字节不变；需要一套 Markdown 往返测试集（CommonMark 规范用例 + GFM 表格、任务列表、脚注）。
+**Markdown**：复用 block 编辑内核；未编辑 `.md` 保存保留原始字节。兼容范围见 §10 与 [GFM fixture 来源说明](../crates/core/tests/fixtures/gfm-0.29-spec.README.md)。复杂 HTML 保留为惰性源码，不代表视觉渲染；脚注是产品扩展，不属于官方 GFM。
 
 **表格**：计算引擎采用 IronCalc（Rust，MIT/Apache 双许可，自带公式引擎和 xlsx 读写）。我们自己写的是网格视图：虚拟化渲染、选区、填充柄、编辑栏、格式、冻结窗格、筛选排序。要先做技术验证的一点是 IronCalc 的 xlsx 往返保真度，特别是它不认识的部件（图表、条件格式、数据验证、批注、透视表）会不会被丢掉。如果会丢，在 `opc` 层做部件透传：IronCalc 只负责工作表数据和公式，其余部件原样保留再写回。版本以 crates.io 当前版本为准，引入时锁定。
 
@@ -103,16 +101,18 @@ CI 加一个 Windows 构建和测试任务，从 P0 开始每个提交都要在�
 | 组件 | 读写 | 读入 | 说明 |
 |---|---|---|---|
 | 文字 | docx、docm、dotx / dotm（模板，打开即新建副本）、rtf、txt、md、html、doc | wps、odt | docm 里的宏原样保留，不执行 |
-| 表格 | xlsx、xlsm、xltx、csv、tsv、xls | xlsb、et、ods | xlsb / ods 用 calamine（MIT）读数据和公式；xls 因为要写出，读写都自己按 BIFF8 实现，样式一起读 |
+| 表格 | xlsx、xlsm、xltx、csv、tsv、xls | xlsb、et、ods | 旧格式数据和公式通过 calamine（MIT）读入；xls 由自身 BIFF8 writer 写出，样式另行解析；本地 calamine 补丁见 vendor/PATCHES.md |
 | 演示 | pptx、pptm、potx、ppsx（打开直接放映）、ppt | dps、odp | |
 | PDF | pdf | | |
 | Markdown | md、markdown、txt | | |
 
+当前格式增量已通过 macOS 原生验收：DOCM 编辑与恢复保留 VBA／未知包部件，含宏另存 DOCX 被阻止；DOTM／POTX 保存新副本且原件不变；ODP 导入两页样式、图片、表格、分组与备注后保存／重开 PPTX。ODP 的未知对象、母版绘图、动画等会报告未支持，不声称完整格式保真。宏仅保留而不执行；加密 OOXML 现在可用密码打开（见 HANDOFF「加密文档」）；外部软件兼容未验证。
+
 旧版二进制格式（.doc / .xls / .ppt）要能写出。做法：
 
 - **写出走自己的模型**：不管文件最初从什么格式打开，保存成旧格式时都从内存模型重新生成，不尝试保留原 .doc 里的二进制记录。CFB 容器的写出用 `cfb` crate（支持创建复合文档），里面的流（WordDocument / Workbook / PowerPoint Document 等）按 [MS-DOC] / [MS-XLS] / [MS-PPT] 规范自己写。
-- **兼容性检查**：保存成旧格式前先运行一遍检查，列出会丢失或降级的内容（比如旧格式不支持的新式图表、某些公式函数、单元格数量超过 65536 行 × 256 列、新版形状效果），让用户确认，Office 的「兼容性检查器」也是这个流程。检查规则写在各引擎里，和写出代码放在一起维护。
-- **范围**：文字写出正文、段落和字符格式、样式、列表、表格、图片、页眉页脚、分节和页面设置、脚注尾注、批注；公式写成 Equation 3.0 对象难度很高，先写成图片并在兼容性检查里提示。表格写出单元格值、公式（BIFF8 的公式是编译后的 token，需要自己写公式编译器）、样式、合并、列宽行高、冻结、多工作表。演示写出幻灯片、母版、版式、文本框、图片、基本形状、表格、备注。
+- **兼容性检查（已接入）**：各引擎生成已知损失报告，文字／表格／演示共用保存前提示；取消不写盘、不改路径／dirty，普通降级必须显式确认，确认前重算报告。宏丢弃、XLS 超过 65536 行 × 256 列、非现代格式的图表／透视／SmartArt 直接阻止；XLS 未支持公式转缓存值、CSV／TSV 只导出第一张等明确提示。macOS 原生验证了三组件取消／确认／读回、宏与超限阻止、XLSM／PPTM 恢复、原子写入失败后重试；报告变化重询和原生保存面板默认 PPTM 后缀尚未做 UI 验证。
+- **目标范围（尚未全部实现）**：文字写出正文、段落和字符格式、样式、列表、表格、图片、页眉页脚、分节和页面设置、脚注尾注、批注；公式写成 Equation 3.0 对象难度很高，计划先写成图片并在兼容性检查里提示。表格写出单元格值、公式（BIFF8 的公式是编译后的 token，需要自己写公式编译器）、样式、合并、列宽行高、冻结、多工作表。演示写出幻灯片、母版、版式、文本框、图片、基本形状、表格、备注。当前 DOC 的页面／复杂对象、XLS 的部分公式和高级结构、PPT 不支持的图片类型／复杂表格／母版等仍有损失；警告与内部往返不等于补齐这些能力。
 - **验证**：写出的文件必须能被 Office、WPS、LibreOffice 打开且内容正确。CI 上用 LibreOffice 无头模式把我们写出的文件转成 PDF 做比对（两个平台都能装），Windows CI 上有 Office 时再用它的自动化接口抽查。另外做「我们写 .doc → 我们读回」的往返测试和 fuzz。
 - wps / et / dps 和 odt / ods / odp 暂时只读入。WPS 本身能正常打开 doc / xls / ppt，用户需要给 WPS 用户发文件时存成这三种即可。
 
@@ -120,7 +120,7 @@ CI 加一个 Windows 构建和测试任务，从 P0 开始每个提交都要在�
 
 - **识别靠文件头，不靠扩展名。** `PK` 开头是 OPC 包，再看 `[Content_Types].xml` 判断是文字、表格还是演示；`D0 CF 11 E0` 是 CFB 复合文档（doc / xls / ppt / wps / et / dps，以及加密后的 docx / xlsx / pptx）；`%PDF` 是 PDF；其余按文本处理。扩展名和内容对不上时按内容打开，并提示用户。
 - **CFB 容器**：用 `cfb` crate 读取。.doc 和 .ppt 的解析在 Rust 里没有成熟方案，rwml、litchi、office_oxide 都还在 0.x 早期，先做一次评估：能用就封装，不能用就自己按 [MS-DOC] / [MS-PPT] 规范写读入，范围限定在正文、段落和字符格式、表格、图片、幻灯片里的文本框和图片。WPS 的 wps / et / dps 和 doc / xls / ppt 结构基本一致，用同一套解析，再处理 WPS 的扩展记录。
-- **加密文件**：Office 加密过的 docx / xlsx / pptx 外层是 CFB 包着 `EncryptedPackage`，打开时弹密码框，用 office-crypto 解密。保存时保持加密（需要自己实现加密写出，ECMA-376 Agile Encryption）。
+- **加密文件**：加密 OOXML 使用 CFB 包裹 `EncryptedPackage`。实现支持 Agile/Standard 解密与 Agile AES-256 写入；后台解密后按明文 OOXML 内容路由。已加密源默认以明文编辑，但源文件身份会继续受保护：未显式选择有效加密密码时不能覆盖源文件或其别名；敏感文档不写明文恢复副本。加密 Writer 文档的内嵌图片以内存 data URI 保存并在导出时重新嵌入，不写入应用 assets。此处没有独立 Office/WPS 样本互操作验证，不能据此声称外部兼容性已确认。
 - **CSV / TSV**：编码自动检测（UTF-8、带 BOM 的 UTF-8、GBK / GB18030，用 encoding_rs + chardetng），保存时保持原编码；分隔符自动检测（逗号、分号、制表符）；打开时不自动把长数字转成科学计数法、不自动把 `001` 吃成 `1`（Excel 在这点上饱受诟病，WPS 会提示，我们照 WPS 做）。保存时提示只保存当前工作表、格式会丢失。
 - **WPS 生成的 OOXML**：WPS 会写入自己的命名空间和扩展元素，读入时按未知部件透传，不报错、不丢弃。
 - **往返规则**：所有 OOXML 格式里我们不认识的部件和元素原样保留，修改后写回时位置和内容不变。测试语料库要包含 Office、WPS、LibreOffice、Google Docs 导出的文件，每种来源都要覆盖。
@@ -219,7 +219,7 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 
 `docs/office-layer-plan.md`、`docs/nativeoffice-feature-map.md`、`docs/parity-diff.md` 是以 NativeOffice 为对标对象写的。新方案的对标对象换成 Office 本身的公开行为和 OOXML 规范（ECMA-376），之后不再以那个二进制为参照，这些文档转为历史记录，开源发布前决定是否保留在仓库里。
 
-## 10. 进度（2026-11-09）
+## 10. 当前支持范围与验证状态
 
 已完成并有测试覆盖：
 
@@ -230,21 +230,69 @@ PureOffice 是 MIT 许可。MIT / Apache / BSD 许可的项目可以直接引用
 | Ribbon 框架 | 数据驱动、经典 / 简化两种形态、按宽度逐级收缩、命令注册与搜索；拆分按钮下拉（`Ctl::Menu`）、组合框（`Ctl::Combo`）、Office 调色板（`palette`），下拉项按视图状态生成 | `src/ribbon.rs`、`src/fonts.rs` |
 | 文字 | 新 Ribbon；docx / docm / dotx / dotm、rtf（读写）、doc（读写）、wps / odt / html（读入，兼容模式） | `crates/core/src/{doc,doc_write,rtf,odt}.rs`、`src/writer` |
 | 表格 | IronCalc 计算；xlsx / xlsm / xltx 读写并保留图表、批注、数据验证、宏等部件；csv / tsv（编码与分隔符检测）；xls 读写；xlsb / et / ods 读入；网格编辑、公式栏、多工作表、格式、排序、冻结、PDF 导出；字体 / 字号下拉、调色板、边框菜单、数字格式列表、隐藏行列、按所选值筛选、查找替换栏；自动筛选（表头下拉、值列表、自定义条件、top10 / 动态 / 颜色筛选编辑、xlsx autoFilter 往返）、填充柄（序列 / 复制填充，含矩形两轴）、条件格式（cellIs、色阶、数据条、图标集、公式规则，读写随 IronCalc）、选择性粘贴（公式重算引用 / 数值 / 格式）、单元格合并拆分（mergeCells 往返）、整列 / 整行选区 | `crates/sheet`、`src/sheet` |
-| 演示 | pptx 模型与读写（占位符 / 主题继承，未改动形状原样保留）；ppt 读写；编辑、缩略图、放映、PDF 导出；22 种预设形状（含直线、箭头）、旋转与翻转、填充 / 轮廓 / 线宽 / 箭头、字体与字号、排列层级、对齐、项目符号、按版式新建（空白演示自带 6 种版式） | `crates/slides`（`geom.rs`）、`src/slides` |
+| 演示 | PPTX 模型与读写（占位符／主题继承，未改形状原样保留）；PPT 读写；编辑、缩略图、放映、Presenter 与 PDF；合并表格网格（PPTX cell spans，旧 PPT 规则组推导网格）；段落 pPr/defRPr 默认字号读写；有界母版／布局继承；Animation pane 和可撤销的 appear/fade/fly/wipe/zoom 对象效果、点击／与前一效果／上一效果后触发、时长／延迟、重排／删除、播放、复制目标清理及最终态 PDF | `crates/slides`、`src/slides`；未知 PPTX timing 保留只读并逐项警告；旧 PPT AnimationInfo 有界导入顶层唯一普通形状的手动点击、整对象构建且背景参与的 Cut／Appear、Fade、Wipe、Fly 子集；Fade／Wipe／Fly 使用明确 500 ms 默认值（源 Atom 无 duration），Cut／Appear 为 0 ms。未知／自动／分组或母版目标／现代时间树并存等使整页静态只读并写入页内警告标记；标记不保存原始 PPT 动画字节，旧 PPT 动画写回不支持，外部软件可能丢弃警告扩展；非规则 PPT 表格组保留为 drawable group 并警告；其他预算见下文 |
 | PDF | hayro 阅读（缩略图、缩放、翻页、文字搜索）；krilla 跨平台导出 | `crates/pdf`、`crates/core/src/pdf_portable.rs`、`src/pdfview` |
 | Markdown | 块编辑器直接编辑 .md，保存时原样往返 | `src/mdview` |
 
 已知差距（下一步）：
 
-- xls 写出：公式经 `crates/sheet/src/xls_formula.rs` 编译为 BIFF8 token（引用、跨表引用、运算符、约 120 个内置函数）；定义名称、整列引用、Excel 2007 以后的函数（IFERROR 等）仍写为计算结果。xls 读入带单元格格式（`xls_styles.rs` 自写 BIFF8 样式表：字体 / 字号 / 粗斜 / 字色 / 填充色 / 对齐 / 边框 / 数字格式，行级 ghost xf 和列 xf 也生效）；calamine 把 `>` / `>=` 解反，`legacy.rs::swap_gt` 已纠正。页面设置（sheetPr pageSetUpPr + pageSetup / printOptions / 页边距）在 `pagesetup.rs` 读写，未动过的表按原样透传；「视图 › 页面设置」对话框编辑，单位厘米。
-- ppt 读入不含图片和母版样式；ppt 写出的表格仍是行列文本（OfficeArt 表格未写），组合（`msofbtSpgrContainer`）与切换（`SlideShowSlideInfoAtom`）已能往返。
-- doc 读写在 task-40 后已含图片（PICF+Data 流，矢量格式只读）、列表（PlfLst/PlfLfo）、脚注与批注（子文档 + PLCF 引用）、修订标记；剩余差距：endnote、批注作者/日期、bullet 用 Symbol 字体字形、缺外来 .doc 语料回归。
-- 演示：渐变、阴影、自由曲线、演讲者视图待做；旋转后的文字仍水平绘制；图表、SmartArt 显示为占位框。多选与组合、表格编辑、三种切换（fade/wipe/push）、嵌套组、列宽、单元格选区已做；.ppt 备注读 + best-effort 写（TextCharsAtom，未建 NotesContainer/persist 关联）。
-- 表格：图表、数据透视表、打印设置待做。条件格式、自动筛选（含 top10 / 动态 / 颜色编辑）、合并拆分、整列选区均已落地（task-41，见 docs/task-41.md）；填充柄沿长轴 + 短轴矩形填充；「仅公式」按目标偏移重算引用。字体名经 `on_paste_styles` 写入；整列复制只搬已用行。
-- 文字：文本框与形状待做。修订（接受/拒绝/导航）、脚注尾注（上标、页底栏、编辑批注）、分节（属性对话框）、图片环绕（wp:anchor + 布局避让）已做。
-- 打印预览已做（writer/sheet/slides/pdf 共用 `src/print_preview.rs`，PdfView 页条 + 打印按钮走 PDFKit）。
-- PDF 阅读器：文字搜索 + 跨页选择 + ⌘A + 双击选词 + 右键菜单（复制/高亮/全选/旋转页/删页/提取所选页/拆分/合并）+ 高亮批注增量写回 + 合并 PDF（页树追加）+ 提取/拆分（update 反向用法）+ 缩略图拖拽重排（/Kids 重写）+ 拖选 autoscroll 节流均已做。剩：无 ToUnicode 字体/扫描件无文字层（hayro 限制）。
+- xls 写出：公式经 `crates/sheet/src/xls_formula.rs` 编译为 BIFF8 token（引用、同工作簿跨表引用、整行／整列、运算符和支持的内建函数）；`crates/sheet/src/xls_names.rs::plan` 为受支持的工作簿／工作表作用域名称写 NAME 记录，引用／区域定义及公式中的 PtgName 引用有往返与重算覆盖，写出路径见 `crates/sheet/src/xls.rs`。名称定义限于引用／区域并集；任意表达式型名称和部分内建名称不保留，非法名称会阻止保存。跨多工作表 3-D 跨度、外部工作簿及部分新函数（如 IFERROR）仍不支持；未支持公式在确认后写为计算结果。整轴按 XLS 的 65536 行／256 列边界保存，不能跨格式保持无限范围语义。混合 `$` 与反向区域按两个坐标轴独立归一化。calamine 0.38.0 已 vendor，修正 BIFF8 四类引用 token 的列号／相对标志／最大行／XTI 映射及表名引用；`legacy.rs::swap_gt` 仍纠正 `>` / `>=`，但不改写字符串及带引号的表名。本会话 macOS 原生 XLSX→XLS、取消／确认、特殊表名、公式读回、改源数据重算、Undo/Redo、再次保存与新进程读回已验收；不是 Office/WPS 互操作验收。
+- XLS 基本样式与行布局：`xls.rs` 按标准 BIFF8 FONT 索引写出、`xls_styles.rs` 按该索引读入字体名／族／字号／粗体／斜体／下划线／删除线；XF15 在原始值／公式读入后安装为默认样式，也覆盖引号数字文本生成的 XF；数字格式字面内容保留大小写。仅精确匹配冻结旧版 PureOffice 特征时使用旧字体／XF 解释。稀疏 ROW 记录保留数据行及显式自定义／隐藏／空行元数据；引擎测试覆盖隐藏行、边界和空行元数据，原生验证行高为 48／32 磅。渲染时换行不再覆盖 Top／Center／Bottom 纵向对齐。默认空白不因字体差异扩散为海量 BLANK，显式格式化空白保留。Office/WPS 互操作、宋体安装及字形、GPU 启动根因和 Windows/Linux 均未由此批验证。页面设置（sheetPr pageSetUpPr + pageSetup / printOptions / 页边距）在 `pagesetup.rs` 读写，未动过的表按原样透传；「视图 › 页面设置」对话框编辑，单位厘米。
+- XLS 颜色与边框：`xls.rs` 从默认 XF 及实际引用的单元格／行／列样式构造确定性的共享 56 色 BIFF8 PALETTE，序列化字体、纯色填充、基本边框颜色、九种模型边框样式和对角线元数据；主题／tint 按当前 RGB 外观解析，不保留主题关系。`None` 按字体自动色／无填充／可见自动边框分别编码；无效 RGB／主题／tint 或超过 56 种有效颜色会阻止 XLS 保存。`xls_styles.rs` 分离固定内建色和可变调色板并读入对角线；非实心填充仍为既有前景色近似，不是完整图案支持。`preserve.rs` 在 XLSX 读写中保留标准 `diagonalUp`／`diagonalDown`，写出九种模型边框的规范名称并兼容旧小写名，未改 vendor。56 色通过、57 色阻止和旧字体回归通过本会话 macOS 原生验收。
+- 表格绘制与合并：界面单一 canvas 与 PDF 共用 `src/sheet/borders.rs` 的纯几何，绘制九种模型边框、双线间隙及上下对角线；`slantDashDot` 近似为中等 dash-dot。普通／合并单元格保留视口边界修正，合并周边按各格边缘绘制，对角线覆盖整块合并区域，不移动数据或表头。表格 PDF 新增纯色填充、字体颜色、边框与合并格，遵循隐藏行列、缩放、分页和网格开关。XLS 读入恢复合并区域，写出按每条 MERGEDCELLS 最多 1026 个区域分片，合并 XF 使用原始各格样式而非相邻格描边解析结果。macOS 原生验证了 50%／100%／200% 缩放、Ribbon 编辑与撤销、XLSX／XLS／XLS→XLSX 新进程读回及应用内 PDF。超过 1026 个合并区仅有引擎回归，未做原生验收；图案／渐变填充不支持完整模型绘制，Office/WPS、Windows/Linux 和 GPU 根因仍未验证，不代表整体旧格式保真完成。
+- ppt 已读写 PNG/JPEG 图片、标准备注关联、含矩形合并跨度的规则网格真表格及有界 MainMaster／TitleMaster 子集；组合（`msofbtSpgrContainer`）与切换（`SlideShowSlideInfoAtom`）可往返。旧 PPT AnimationInfo 仅按上表子集导入；页内扩展保存只读警告，不保留原始二进制动画，也不写回旧 PPT。重叠／缺口／内部绘图等不能映射的表格、超出五级或复杂母版属性、未支持媒体及未知记录仍明确报告，不声称任意 PPT 无损往返。
+- doc 读写含图片（PICF+Data 流，矢量格式只读）、列表（PlfLst/PlfLfo）、修订标记；脚注／尾注采用标准 CP-only 正文 PLC、相对子文档 CP、引用索引与 ccpEdn，支持 UTF-16／跨 piece 代理对及旧版输出兼容读取。批注采用 PlcfandTxt／PlcfandRef、作者表、annotation bookmark 与 ATRDPre10／Post10，支持跨样式／跨段落／表格内连续范围、Unicode 多行正文、作者和分钟级日期；冻结旧版批注也可读并转换。批注编辑／撤销、取消保存保护、显式确认及新进程读回、同段导航已通过 macOS 原生验收；脚注尾注编辑／往返及内部 PDF 也已验收。剩余差距：注释正文富文本／对象、自定义编号与分隔符、批注讨论树／重叠范围／精确零长度锚点／resolved 状态、日期秒与时区、bullet 的 Symbol 字形、更多外来 .doc 语料和外部互操作；已知限制在保存前提示。
+- 演示：多色标／透明／径向／矩形渐变，单一内／外阴影的透明度、模糊、偏移、比例／斜切／对齐／随形状旋转已接入属性编辑、PPTX、共享画布／PDF 图层及可搜索文字，并通过 macOS 原生验收；已应用未保存样式的崩溃恢复与键盘历史也通过。tiled／path-shape 渐变、effectDag／多重阴影等仍保留原始内容而非完整编辑。独立演讲者／观众窗口已实现，单屏双窗的同步、备注隔离、键鼠导航、重入、缩放及源标签／主窗关闭回收通过 macOS 原生验收；P 保留同窗口视图，编辑中 F5 先提交。自动选择其他显示器已有代码，真实双屏、OS 全屏及跨平台未验证。数值型二次／三次贝塞尔曲线支持新建、顶点编辑和 PPTX／PDF 往返；公式、arc 与复合填充仍原样保留。旋转文字已接入透明画布层及可搜索 PDF，任意角手柄、编辑撤销、PPTX 新进程重开和内部 PDF 搜索／选择通过 macOS 验收；未扩展完整竖排／upright 语义和混合 run 样式。支持的图表和图示已改为模型化编辑与绘制，范围见下表。多选与组合、表格编辑、三种切换（fade/wipe/push）、嵌套组、列宽、单元格选区已做；.ppt 标准 NotesContainer／persist 备注关联读写及旧 instance-6 兼容已完成。
+- 表格：图表与数据透视表已落地，范围见下表。条件格式、自动筛选（含 top10 / 动态 / 颜色编辑）、合并拆分、整列选区均已落地（task-41，见 docs/task-41.md）；填充柄沿长轴 + 短轴矩形填充；「仅公式」按目标偏移重算引用。字体名经 `on_paste_styles` 写入；整列复制只搬已用行。网格与 PDF 共用无 GPUI 的词／中日韩字符／字素断行规则；网格在普通／合并格内实测逐行绘制、横向及整块纵向对齐并裁切，未换行值单行裁切，编辑器和公式栏不变。表格 PDF 支持字体族、字号、粗斜体、下划线、删除线、颜色、换行、纵向对齐及单元格／合并格／分页带裁切。ActualText 修复 Quartz 共享中日韩字形的搜索歧义且保留真实部首；portable 字体族解析和逐字回退仅自动化验证。macOS 原生已验证 50%／100%／200%、编辑 Undo/Redo、PDF 搜索和新进程读回；跨页带裁切仅自动化覆盖，portable 原生、跨平台及外部软件互操作未验证。
+- 文字：文本框支持文字编辑，艺术字支持五种变形、两色渐变、辉光与倒影；任意外来预设和自定义字体效果仍非完整实现。修订可在正文段落和单个表格单元格内跟踪文字插入／删除，支持定位、接受／拒绝、撤销／重做；DOCX、DocxXML 和恢复格式保存本地作者及修订元数据。段落／跨段结构、硬回车与段落合并、多行结构粘贴、对象、格式和页眉页脚修改不建模，跟踪开启时拒绝并提示；不能据此视为支持全部外来修订类型。自动化往返已覆盖；本批 macOS 原生主流程已验收，真实 IME composition、单行粘贴及外部办公软件互操作未测。脚注尾注（引用、正文编辑、脚注预留／续页、尾注末页，界面和 PDF 共用分页）、分节（属性对话框）、图片环绕（wp:anchor + 布局避让）已做。
+
+### 七项功能支持范围
+
+自有日期透视输出列宽由根 UI 在创建、配置和刷新时测量，只扩展仍为默认宽度或实际宽度匹配自有自动拟合 witness 的模型列；列宽与透视操作一起进入 WorkbookHistory。XLSX `bestFit` 是 witness 的持久化来源，保存时仅标记仍匹配的自有输出列，手动改宽会使 witness 失效。没有 `bestFit` 的旧非默认宽度保持原样，不猜测为自动宽度；普通工作表和外来透视不会因该属性取得拟合权限。UI、图表锚点和内部 PDF 使用同一模型几何；纯 sheet engine 不做字体测量或自动扩宽。参见 [OOXML Column.bestFit](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.spreadsheet.column?view=openxml-3.0.1)，不代表外部应用互操作已验证。
+
+本会话执行的隔离 macOS 原生增量验收（不是用户自测）区分两个 binary：宽度主链通过的较早 binary `7b1209d3…` 随后的 640×480 wheel 序列曾使背景从 row 7 变为 row 23；最终 wheel binary SHA-256 `97994016d1a2e73db0416461082e529812576a83e3ce4649a4b50e4a237144cd`（mapped inode `3802510`）通过 row 7 原序列及正文实际滚动、边界、scrim、title/footer、Cancel／Escape、1500×1000 和关闭后的正常 grid wheel。最终 wheel binary 未重跑宽度完整主链与其他先前日期／foreign 矩阵；详细覆盖、恢复记录及未验证边界见 [HANDOFF.md](HANDOFF.md)。这些受限 macOS 原生结果不代表外部 Office/WPS/LibreOffice 互操作，也不关闭本节其它高级功能 TODO。
+
+| 功能 | 已实现的操作与存储 | 边界 |
+|---|---|---|
+| 图表 | 共用模型与渲染；表格插入、属性重编辑、刷新、删除、配色、浮动拖动／缩放与分页 PDF；演示类型、配色与 CSV 数据编辑；标准外来 XLSX 分类图表按公式刷新；XLSX 绘图锚点、PPTX 图框及 chartSpace 往返 | 仅柱形、条形、折线、饼图；饼图限单系列非负数；组合图表与完整样式未建模；外来刷新仅接受本地单格／一维引用与一致类别绑定，拒绝外部／3-D／名称／联合／结构化引用；数值类别保持 `numRef`，以原缓存 `formatCode` 和 IronCalc 格式器展示；刷新只修补缓存，属性编辑规范化未建模样式；未知／混合类型保留原部件 |
+| 数据透视表 | 标准 XLSX pivotTableDefinition／pivotCacheDefinition／records 的 worksheet／defined-name／table 源、多行／列／页字段、所选项和 Sum / Count / Average / Min / Max；新建与外来导入均可重编辑、刷新、删除／转值、统一撤销，编辑外来部件使用独立缓存并保留未知部件；删除／转值先提交单元格编辑，使首次撤销恢复透视表；应用内数值区间分组通过自有 manifest v4 与 raw numeric cache records 保存／往返；日期 Calendar Days（月-日）可与 Year／Quarter／Month 组成最多四层，自有配置使用 manifest v5；自有 Every N days（N=2..32767、仅 Days）使用 manifest v6，raw dates／records 保持原始结构；自有含时间单位的日期与时间组使用严格 manifest v7 | 限制源与输出规模，布局／样式规范化；应用内数值分组用精确十进制计算：S<E、I>0，普通桶 [L,U)，最后桶 [L,E]，超界值进入 <S／>E 哨兵桶；空起点／终点分别自动取源 min／max，自动 min=max 拒绝；长度≤128 字符、指数 -18..100、小数精度≤18；OOXML rangePr 起点／终点／步长，以及生成桶边界，均须经有限 double 最短往返字符串解析回 ExactDecimal 后与原值相等且相邻边界可区分；否则拒绝；超精度或 100000 逻辑单元格／桶预算也拒绝。外来任意数值分组仍只读；引擎拒绝向外来普通／日期透视表新增 numeric 分组，UI 禁用该模式并提示从源数据新建。日期限定为 1900 整数 serial（拒绝虚构的 1900-02-29 整天；含时间组拒绝 `60 <= serial < 61` 的全部值，包括 60.x）：Calendar Days 固定 366 个 `MM-DD` 日域、独立 Days 按月日跨年合并；Every N days 以 S 锚定闭区间 `[S+kN,min(S+(k+1)N-1,E)]`，要求 S<E，自动 min=max 拒绝、跨虚构的 1900-02-29 日期范围不支持，末桶截到 E，边界外进入独立哨兵，标签为完整 ISO 起止日期。外来 Days 仅接受逐项确证的 `MM-DD`／英文 `d-MMM` 域、午夜范围与 interval absent 或 1；外来 interval>1 保持只读，配置外来 pivot 新增 N>1 被拒绝。未声称 Excel/WPS 分桶兼容。纯时刻、小数秒、手工离散分组和高级透视仍未完成；自有日期时间组仅支持真实日期整秒。计算项、外部／OLAP、show-values-as、复杂扩展、切片器和不支持的页筛选也保持只读。XLS 不保留数值分组并给出明确兼容性损失；透视缓存不在工作表常量的 1904 epoch 转换范围内，日期缓存边界见下方 Sheet 日期说明。 |
+| SmartArt 图示 | 流程、层级、循环；文字编辑、三套配色、填充／轮廓／阴影、边界连线；PPTX 数据／样式／颜色／缓存绘图与 PDF 输出；复制页部件隔离，保存前后完整演示快照撤销重做；未知布局保留为缓存图形组，仅在 `dsp:sp/@modelId` 与 `dgm:pt/@modelId` 一对一时开放纯文字编辑 | 1–32 个简单标签；未知布局不重排／重解释，保持 geometry、format 和五个 diagram parts，复杂文字、复制／缺失／歧义 ID、未映射缓存文字或连接循环保持只读并报告原因；主要文字编辑／撤销／保存／重开／复制／PDF／正常退出后重启恢复通过本会话 macOS 原生验收（测试代理执行）；动画、共享 parts、`prSet`／`presAssocID`／`presOf` 变体仅自动化覆盖，失败序列化原生行为未测 |
+| 修订跟踪 | 正文段落和单个表格单元格内文字的插入／删除与替换；审阅列表显示作者、日期、文本，可定位并接受／拒绝；设置与修订标记支持撤销／重做，DOCX `w:trackRevisions`／`w:docVars`、DocxXML 和恢复往返 | 段落／跨段结构、硬回车／段落合并、多行结构粘贴、标题／页眉页脚、表格单元格结构、对象及格式修改均不建模；跟踪开启时拒绝并提示，关闭后可继续这些操作。不是所有外来修订类型的完整实现。macOS 原生主流程已验收：正文／单元格 Ins/Del；当前／全部／选区审阅及即时 Undo/Redo；FindBar／Replace All 计数 2→0→2→0；foreign Ins 内部及混合批量原子拒绝；DOCX 保存后新进程读回并继续编辑；PDF 插入蓝色下划线／删除红色删除线；精确 PID SIGKILL 后恢复作者设置与新增修订、恢复后审阅 Undo、另存后新进程读回。真实 IME composition、单行粘贴及外部办公软件互操作未测 |
+| 艺术字 | 填充、轮廓、阴影、字号、五种变形及强度、两色渐变、辉光、倒影；编辑／撤销、DOCX／DocxXML 往返；macOS 原生 UI 与内部 PDF 搜索验收 | 高级 PDF 为 4x 效果栅格层加可搜索文本，不是矢量艺术字；任意外来预设、自定义字体效果和外部软件互操作未完整验证 |
+| Markdown | CommonMark 0.31.2：652 个官方语义样例通过；[GFM 0.29 fixture／来源](../crates/core/tests/fixtures/gfm-0.29-spec.README.md)：672 个（670 启用、2 上游禁用），双 golden 矩阵为 661 个旧版匹配、9 个现代版本差异；源码／直接导出／DocxXML 三路径严格核对所选 golden。产品全扩展 672 源例 fidelity 通过；脚注单列为产品扩展。对齐 GFM 列可编辑并往返；单列单一一致的段落对齐可导出，混合 per-cell 对齐无法由 GFM 表示，按默认分隔符导出。script/style 精确 raw-source span 在可编辑标题前后通过 Markdown／DocxXML 回归（仅验证源码保真） | 复杂内容以惰性源码块保留，不执行 HTML／脚本或声称视觉渲染；未编辑字节/BOM/CRLF 与本地资源缺失／冲突保护仍保留 |
+| 崩溃恢复 | 全部脏标签定时备份、连续输入不延迟；元数据与内容单文件原子写；恢复校验、失败保留、成功保存清理；关闭前备份，失败阻止关闭 | 兼容旧双文件备份；恢复副本不自动覆盖原路径；正常重启及 crash630 五组件范围、rootfix 一个 PPT 动画子情景的 SIGKILL 已验收，覆盖面与未测边界见下文；恢复记录按唯一 ID 操作 |
+
+自有“日期与时间”分组保留一个逻辑字段布局：最细单位为源 base，derived fields 按从小到大追加；cache records 仅写 raw-width 项，不生成 Cartesian domain。含时间组要求至少一个时间单位、`day_interval=1` 且无 numeric group；seconds bounds 必须是递增 ticks，auto min=max 拒绝，范围可跨虚构的 1900-02-29 日期，但源值与端点拒绝整天（`60 <= serial < 61`，包括 60.x）。自动／固定 bounds 均为秒精度；仅允许最多一相邻 double ULP 来容纳精确整秒序列号的二进制表示误差，不会把小数秒普遍舍入为整秒；ISO 输入严格为 `YYYY-MM-DDTHH:mm:ss`（UI 接受一个空格分隔符并规范化），不接受 timezone、fractional seconds、纯时刻或非真实日期。v7 `date_group` 仅允许 `field`、`units`、`bounds_seconds`，旧 v3/v5/v6 manifest 结构保持不变。time sharedItems 保存整秒 `<d>` 原始日期时间，包含 date flags；不写 `groupInterval`。时间组的界限与桶逻辑只承诺 PureOffice 内部一致性，未声称外部兼容。规范参考：[OpenXML GroupByValues](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.spreadsheet.groupbyvalues?view=openxml-3.0.1)、[VBA Range.Group](https://learn.microsoft.com/en-us/office/vba/api/excel.range.group)、[MS-OI29500 rangePr](https://learn.microsoft.com/ms-my/openspecs/office_standards/ms-oi29500/26ccde01-7f1e-47eb-9973-80dad81e6e0e)。
+
+Calendar Days macOS 原生复测（fresh binary SHA-256 `266d747ec186305bf919c59851a63a97a88c49cec5fee33e79bda9815ff330b1`，mapped inode `3709942`）覆盖自有 Days／四层、小窗口、原子拒绝、manifest v5 两次保存与三个独立读回进程、PDF 和当前构建 SIGKILL；外来 Year/Month 加 Days 通过。外来 Days 手工 fixture 首轮缓存错误已由正确 fixture 重跑替代（未改产品代码）。v6 单字节变异只读，普通编辑保存后 manifest 与 7 个 parts 原样保留且新进程仍只读；Days→XLS 仅显示通用 pivot 提示，Cancel 才阻止继续；640×480 提示正文顶／底滚轮不影响背景 row 5。Office/WPS 互操作未验证，证据与录屏见 [HANDOFF.md](HANDOFF.md)。
+
+上文 Calendar Days 原生报告中的“v6 单字节变异只读”来自尚未实现 Every N 的历史构建；它当时把 v6 当作未知版本。当前合法 Every N 使用完整 manifest v6；仅将 v5 的 version 改为 6 而缺少 `day_interval` 的文件仍 fail-closed，当前复测保留 manifest 与 5 个 parts。旧报告不表示当前合法 v6 被拒绝。
+
+包含图表／透视的表格必须使用 XLSX 系列格式，包含图表／图示的演示必须使用 PPTX 系列格式；不静默写入丢失对象的旧格式。
+
+**Sheet 日期系统与时刻输入（有限支持）**：XLSX／XLSM／XLTX 对 `workbookPr/@date1904=1|true` 做 XML 验证，并在保存用包中清除标记；清除逻辑局部重写根 workbook 的直属 `workbookPr` 开始标签，支持合法元素前缀、单双引号、等号空白和 XML 字符引用，失败关闭。XLS／ET 在样式恢复后按 `fAtrNum` 与有效父 StyleXF 数字格式字段解析有效 XF 数字格式；DateMode=1 仅将识别到 `y` 或 `d` 的非公式数值常量加 1462，时钟／时长和普通数值不平移，之后重算公式并置转换标记。已有时钟格式单元格接受 24 小时 `H:M[:S]` 文本为数值；越界数字时刻（如 `6:60`）被拒绝，普通文本与 apostrophe 文本不转换。该路径不覆盖月份单独格式、其他 XF `fAtr*`、公式内字面序列号、AM/PM、General／elapsed 文本、图表／透视日期缓存或 XLSB／ODS。
+
+独立 1900 对照曾在引擎补丁前发现 serial 0 显示 `#VALUE!`、serial 1 显示 `1899-12-31`；固定版 `ironcalc_base 0.9.1` 本地补丁现使用共享序列日历处理 serial 0／虚构 serial 60，并迁移日期显示、基础公式、解析及月／工作日运算。`from_excel_date` 对 serial 0／60 明确报错；普通 WEEKNUM 基于共享 serial weekday 计算并拒绝 serial 0，ISO WEEKNUM 类型 21／ISOWEEKNUM 对 serial<61 明确返回 `#NUM!`。依赖真实公历日期的 DATEDIF／YEARFRAC 与金融算法不声明兼容虚构日；其他早期金融／ISO 周／工作日范围也未完整验证。规则依据为 Microsoft 1900 闰年说明与 Pearson 第三方兼容资料，未直接实测 Excel。月份单独格式、公式内字面序列号、图表／透视日期缓存及 XLSB／ODS 仍未完成或验收。
+
+历史 1900 原生 smoke（该本机检查发生于当前引擎补丁之前）将 B2 从 10 改为 11，Undo 恢复 10、Redo 恢复 11，另存并新进程读回；B2=11、原始数值 serial 0／1／1462 和 workbookPr date1904=0 均保留。三个测试进程无错误并已关闭。证据位于 `/Users/devin/.devin-files/date-system-native/run primary`，录屏为 `/Users/devin/screencasts/date-system-native/date-system-native-edited.mp4`。该夹具使用 General 格式数值，不验证日历格式显示，也不作为当前引擎补丁的 native 验收证据。换算实现前的 1904 smoke 显示双语不支持状态，且无绑定表格的空白回退；Cmd-S 后 AXCancel 取消保存面板，未产生文件。保存面板被 harness 浮窗遮挡，结果由 AX 检查而非像素确认。
+
+最新受限 macOS 原生批次使用 fresh binary SHA-256 `2e030067aaf945e0b40380201b5cc6f58e40b647e43e2928eb1c08771522e6d1`，计划主链均通过：冻结 1900 与边界/WEEKNUM、默认 DATE 格式 XLS/XLSX 新进程读回、多工作表、1904 连续两次保存与时钟输入、非法 `date1904=yes` 拒绝且取消后无产物、两类未保存工作簿实际 SIGKILL 后恢复／另存／新进程读回而无二次平移。正常 add-in 来源的 WEEKNUM 正例通过原生路径；伪装来源 negative 与重复 metadata 排列仅自动化覆盖。
+
+XLS 只保留一／二参数 WEEKNUM 单元格公式的 BIFF add-in 路径；未知函数仍报告损失，条件格式与定义名称公式不支持。`m/d/yyyy`、`m/d/yy`、`yyyy-mm-dd` 通过自定义 FORMAT/XF 保留并覆盖 XLS→重开→XLSX。上述原生批次不验证真实 Office/WPS、跨平台、断电／损坏、早期 ISO<61 的外部兼容或虚构日金融算法；这些仍是未完成边界。
+
+GFM 原生 QA 批次编号 630（非自动化测试总数）覆盖真实可编辑的对齐 escaped-pipe 表格（Count 2→3）、Before 标题、嵌套任务即时撤销／重做、惰性 raw marker 应用／撤销／重做／取消；新 .md 保存后新进程打开，script/style 除有意 marker 外精确保留，普通重启恢复通过。它不代表 HTML 视觉渲染验收。
+
+crash630 原生批次在五个标签均有脏改动、且确认五份定时快照后，对已核验的仓库进程执行 SIGKILL；同一 home Recovery、五个新本地保存文件和新进程重开均为 5/5。范围限 Writer 段落、Sheet B1/B2 与已刷新图表、Slides SmartArt 文本、PDF 便签及 Markdown 标题／计数／任务；输入哈希不变，备份只在安全保存后清除。证据位于 `/Users/devin/.devin-files/crash630/`（final-state630、sigkill、restoration、saved-file audit）；录屏已交付。此五组件矩阵不含动画。
+
+独立 legacy-PPT rootfix 原生批次另验证一个动画恢复子情景：Wipe 2.4 s、Left 与 `RECOVER_WIPE_ROOT` 已进入快照；核验并仅 SIGKILL PID 18955 后 Recovery 1/1，Wipe 恢复播放 left→right，slide 3 的 Automatic 动画保持静态并带只读警告；另存恢复副本及 PPTX 新进程读回通过。原始 PPT 字节未变。主流程还验证 Preview／Escape 后 Duplicate 的 Cmd-Z／Cmd-Shift-Z、动画字段与命令搜索焦点保护、Audience 直接关闭及 Writer 历史。证据在 `/Users/devin/.devin-files/legacy-animation-native/run-rootfix`，录屏在 `/Users/devin/screencasts/legacy-ppt-rootfix-native/legacy-ppt-rootfix-native-edited.mp4`。此结果只扩展一个具体场景，不表示完整动画 SIGKILL 支持；Fade／Appear、组／母版／现代时间树、其他方向 Undo／Redo、多效果重排，以及硬件断电／磁盘损坏仍未验收。
+
+本会话 macOS 原生验收（测试代理执行）还覆盖合并表格、外来透视、五组件焦点、动画编辑／历史／播放／Presenter 及文本框共享换行；rootfix 的单一 legacy-PPT 动画 SIGKILL 子情景单独限定如上。最新 fresh-home `scripts/check.sh` 结果见 HANDOFF；跨平台原生行为、Office/WPS 外部互操作和真实打印仍未验证；非网格表／母版右边缘墨迹变化最多 4px，未造成换行／裁切。
+
+### 其他组件与跨平台状态
+
+- 打印预览已做（writer/sheet/slides/pdf 共用 `src/print_preview.rs`；macOS 使用 PDFKit，Windows 有打印后端，Linux 经 CUPS `lp` 打印到默认打印机；Linux 未实机验收）。
+- PDF 阅读器：文字搜索、跨页选择、双击选词、页旋转／删除／重排／合并／提取／拆分；高亮、下划线、便签和手绘写入原生批注与外观流，窗格可删除／编辑便签并撤销重做；支持只读本地目录书签。macOS 原生验收覆盖四类批注、保存后与新进程读回、90°／180°基线、滚动命中、保存失败保护及崩溃恢复副本。引擎测试还覆盖 270°／文字矩阵旋转、未知批注透传与外观、间接数组、畸形输入及循环书签；外部 URI 不导航。剩：无 ToUnicode 字体／扫描件无文字层，OCR 不在当前能力内；外部软件和真实打印未验证。
 - 笔记库停用代码已清理（`#[allow(dead_code)]` 摘除，`Workspace::new`/`DocOpen::path` 等删除）。
 - 深色模式：已做。设置 › 外观可选跟随系统 / 浅色 / 深色（`settings::sync_dark` → `theme::set_dark`）；外壳用 `fluent::*` 的 Fluent 2 深色 token（窗口 0x1F1F1F、卡片 0x2D2D2D），文档内容经 `theme::adapt` 自动反相，纸面仍白。细节：对话框「×」走 `fluent::hover/pressed`（浅色 0xF0F0F0/0xE0E0E0 ↔ 深色 0x383838/0x4D4D4D）、说明文字走 `c(0x999999)` 适配、stub 占位页和 writer 纸面一样在 `theme::light` 区、toast 深色取 0x3B3B3B。截图见 docs/screenshots/dark/（d* 系列：首页 / Ribbon / 查找栏；m* 系列为旧笔记 UI）。
 - 表格新功能截图：自动筛选面板与筛选结果（`sheet-autofilter-panel.png` / `sheet-autofilter-filtered.png`）、排序（`sheet-sort.png`）、填充柄（`sheet-fill-handle.png`）、条件格式对话框 / cellIs / 色阶 + 数据条（`sheet-cf-*.png`）、选择性粘贴菜单与结果（`sheet-paste-special-*.png`），都在 docs/screenshots/。
-- Windows：代码路径已跨平台（PDF 导出、字体候选、CFB），尚未在 Windows 上构建验证，CI 未加。
+- Windows：已有 PDF 导出、字体候选、CFB 与原生打印代码；CI 包含 Windows 构建和 Linux 检查。本次会话仅在 macOS 运行，Windows 构建／实机／真实打印及外部办公软件互操作仍需独立验证。

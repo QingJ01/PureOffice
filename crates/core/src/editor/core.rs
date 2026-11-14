@@ -14,6 +14,98 @@ use unicode_segmentation::UnicodeSegmentation;
 pub const TITLE: BlockId = BlockId(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackEditError {
+    CrossParagraph,
+    ParagraphBoundary,
+    MultilinePaste,
+    DifferentAuthorInsertion,
+    Object,
+    Formatting,
+    CodeBlock,
+    Structure,
+    HeaderFooter,
+    InvalidRange,
+    IdExhausted,
+}
+
+impl TrackEditError {
+    pub fn message(self) -> (&'static str, &'static str) {
+        match self {
+            Self::CrossParagraph => ("跟踪修订暂不支持跨段落替换或删除", "Tracked changes do not yet support cross-paragraph replacement or deletion."),
+            Self::ParagraphBoundary => ("跟踪修订暂不支持硬回车或段落合并", "Tracked changes do not yet support paragraph breaks or merges."),
+            Self::MultilinePaste => ("跟踪修订暂不支持多行结构粘贴", "Tracked changes do not yet support multiline structural paste."),
+            Self::DifferentAuthorInsertion => ("无法在其他作者的插入修订中编辑；请先接受或拒绝该修订", "Cannot edit inside another author's insertion; accept or reject that change first."),
+            Self::Object => ("跟踪修订暂不支持行内对象修改", "Tracked changes do not yet support inline-object edits."),
+            Self::Formatting => ("跟踪修订暂不支持格式修改；请关闭跟踪后操作", "Formatting edits are not tracked; turn tracking off to make this change."),
+            Self::CodeBlock => ("代码块内的修订跟踪暂不支持", "Tracked editing is unsupported inside code blocks."),
+            Self::Structure => ("跟踪修订暂不支持结构或对象修改；请关闭跟踪后操作", "Structural and object edits are not tracked; turn tracking off to make this change."),
+            Self::HeaderFooter => ("跟踪修订暂不支持页眉或页脚修改；请关闭跟踪后操作", "Header and footer edits are not tracked; turn tracking off to make this change."),
+            Self::InvalidRange => ("跟踪修订无法处理此文字范围", "Tracked changes cannot process this text range."),
+            Self::IdExhausted => ("无法分配修订编号", "Could not allocate a revision ID."),
+        }
+    }
+}
+
+fn track_id_key(id: &str) -> Option<String> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let normalized = id.trim_start_matches('0');
+    Some(if normalized.is_empty() { "0".into() } else { normalized.into() })
+}
+
+fn tracked_ids(doc: &Document) -> HashSet<String> {
+    fn scan_text(text: &RichText, ids: &mut HashSet<String>) {
+        for run in &text.runs {
+            if let Some(id) = run.marks.tracked.as_ref().and_then(|t| track_id_key(&t.id)) {
+                ids.insert(id);
+            }
+        }
+    }
+    fn scan_blocks(blocks: &[Block], ids: &mut HashSet<String>) {
+        for block in blocks {
+            scan_text(&block.text, ids);
+            scan_blocks(&block.children, ids);
+            if let BlockKind::Table(table) = &block.kind {
+                for cell in table.rows.iter().flatten() {
+                    scan_blocks(&cell.blocks, ids);
+                }
+            }
+        }
+    }
+    let mut ids = HashSet::default();
+    scan_text(&doc.title, &mut ids);
+    scan_blocks(&doc.blocks, &mut ids);
+    ids
+}
+
+fn foreign_insertion_intersects(text: &RichText, range: &Range<usize>, author: &str) -> bool {
+    let mut insertions: Vec<(Range<usize>, String, String)> = Vec::new();
+    for (span, marks) in text.spans() {
+        let Some(tracked) = marks.tracked.as_ref().filter(|t| t.kind == TrackKind::Ins && t.author != author) else { continue };
+        if let Some((last, id, previous_author)) = insertions.last_mut()
+            && last.end == span.start && id == &tracked.id && previous_author == &tracked.author
+        {
+            last.end = span.end;
+        } else {
+            insertions.push((span, tracked.id.clone(), tracked.author.clone()));
+        }
+    }
+    insertions.iter().any(|(span, _, _)| {
+        if range.is_empty() {
+            span.start < range.start && range.start < span.end
+        } else {
+            range.start < span.end && span.start < range.end
+        }
+    })
+}
+
+fn marks_at_char(text: &RichText, offset: usize) -> Marks {
+    text.spans().find(|(range, _)| range.start <= offset && offset < range.end)
+        .map(|(_, marks)| marks.clone()).unwrap_or_default()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pos {
     pub block: BlockId,
     pub offset: usize,
@@ -322,6 +414,7 @@ pub fn word_at(s: &str, offset: usize) -> Range<usize> {
 struct Snapshot {
     doc: Document,
     sel: Selection,
+    pending_marks: Option<Marks>,
     /// Rough heap size of `doc`, for the undo budget.
     bytes: usize,
 }
@@ -345,9 +438,9 @@ fn doc_bytes(doc: &Document) -> usize {
 }
 
 impl Snapshot {
-    fn new(doc: Document, sel: Selection) -> Self {
+    fn new(doc: Document, sel: Selection,pending_marks:Option<Marks>) -> Self {
         let bytes = doc_bytes(&doc);
-        Snapshot { doc, sel, bytes }
+        Snapshot { doc, sel, bytes,pending_marks }
     }
 }
 
@@ -428,10 +521,16 @@ pub struct Core {
     path_misses: Cell<(u32, u32)>,
     /// A message for the view to toast (e.g. 当前位置不支持粘贴表格).
     pub notice: Option<&'static str>,
+    track_error: Option<TrackEditError>,
+    used_track_ids: HashSet<String>,
+    next_track_id: u128,
+    batch_active: bool,
+    composition_active: bool,
 }
 
 impl Core {
     pub fn new(doc: Document) -> Self {
+        let used_track_ids = tracked_ids(&doc);
         let first = units(&doc).get(1).map(|u| u.id).unwrap_or(TITLE);
         let start = if doc.title.is_empty() { TITLE } else { first };
         Core {
@@ -449,7 +548,31 @@ impl Core {
             path_hits: Cell::new(u32::MAX),
             path_misses: Cell::new((0, 1)),
             notice: None,
+            track_error: None,
+            used_track_ids,
+            next_track_id: 1,
+            batch_active: false,
+            composition_active: false,
         }
+    }
+
+    pub fn take_track_error(&mut self) -> Option<TrackEditError> {
+        self.track_error.take()
+    }
+
+    pub fn reject_track_edit(&mut self, error: TrackEditError) {
+        self.track_error = Some(error);
+    }
+
+    pub fn set_tracking(&mut self, enabled: bool, author: &str) -> bool {
+        let author = if author.trim().is_empty() { "Local Author" } else { author.trim() };
+        let settings = TrackSettings { enabled, author: author.to_string() };
+        if self.doc.tracking == settings {
+            return false;
+        }
+        self.checkpoint(EditKind::Other);
+        self.doc.tracking = settings;
+        true
     }
 
     // ---- lookup
@@ -504,6 +627,13 @@ impl Core {
         self.generation += 1;
         let p = self.path(id)?;
         block_at_mut(&mut self.doc.blocks, &p)
+    }
+
+    pub fn replace_markdown_source(&mut self,id:BlockId,source:&str)->bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return false; }
+        let Some(b)=self.block_mut(id) else {return false;};
+        if crate::markdown::raw_source(b).is_none() {return false;}
+        b.kind=crate::markdown::source_block(source).kind;true
     }
 
     pub fn parent_of(&self, id: BlockId) -> Option<&Block> {
@@ -606,16 +736,17 @@ impl Core {
     /// coalesces into one undo step while each keystroke follows the previous
     /// one within 700 ms (the window slides).
     pub fn checkpoint(&mut self, kind: EditKind) {
+        self.track_error = None;
         self.generation += 1;
         let now = Instant::now();
         let block = self.sel.head.block;
-        let coalesce = matches!(
+        let coalesce = self.batch_active || matches!(
             self.last_edit,
             Some((k, t, b)) if k == kind && kind != EditKind::Other && b == block
-                && (kind == EditKind::Equation || now.duration_since(t) < Duration::from_millis(700))
+                && (kind == EditKind::Equation || self.composition_active || now.duration_since(t) < Duration::from_millis(700))
         );
         if !coalesce {
-            self.push_undo(Snapshot::new(self.doc.clone(), self.sel));
+            self.push_undo(Snapshot::new(self.doc.clone(), self.sel,self.pending_marks.clone()));
         }
         self.last_edit = Some((kind, now, block));
         self.redo.clear();
@@ -625,16 +756,42 @@ impl Core {
     /// Put `doc` back outside the edit history (阅读模式 refusing an edit).
     pub fn restore(&mut self, doc: Document) {
         self.generation += 1;
+        self.used_track_ids.extend(tracked_ids(&doc));
         self.doc = doc;
+        self.pending_marks=None;
         self.block_sel = None;
         self.cell_sel = None;
         self.last_edit = None;
+        self.batch_active = false;
+        self.composition_active = false;
         self.dirty = false;
+        self.track_error = None;
         self.fix_selection();
     }
 
     pub fn break_coalescing(&mut self) {
         self.last_edit = None;
+    }
+
+    pub fn begin_edit_batch(&mut self) {
+        self.break_coalescing();
+        self.checkpoint(EditKind::Other);
+        self.batch_active = true;
+    }
+
+    pub fn end_edit_batch(&mut self) {
+        self.batch_active = false;
+        self.break_coalescing();
+    }
+
+    pub fn begin_text_composition(&mut self) {
+        self.break_coalescing();
+        self.composition_active = true;
+    }
+
+    pub fn end_text_composition(&mut self) {
+        self.composition_active = false;
+        self.break_coalescing();
     }
 
     fn push_undo(&mut self, s: Snapshot) {
@@ -668,11 +825,13 @@ impl Core {
 
     pub fn undo(&mut self) -> bool {
         let Some(s) = self.undo.pop_back() else { return false };
+        self.track_error = None;
         self.generation += 1;
         let mut doc = s.doc.clone();
         keep_outside_history(&self.doc, &mut doc);
-        self.redo.push(std::sync::Arc::new(Snapshot::new(std::mem::replace(&mut self.doc, doc), self.sel)));
+        self.redo.push(std::sync::Arc::new(Snapshot::new(std::mem::replace(&mut self.doc, doc), self.sel,self.pending_marks.clone())));
         self.sel = s.sel;
+        self.pending_marks=s.pending_marks.clone();
         self.block_sel = None;
         self.cell_sel = None;
         self.last_edit = None;
@@ -683,12 +842,14 @@ impl Core {
 
     pub fn redo(&mut self) -> bool {
         let Some(s) = self.redo.pop() else { return false };
+        self.track_error = None;
         self.generation += 1;
         let mut doc = s.doc.clone();
         keep_outside_history(&self.doc, &mut doc);
-        let back = Snapshot::new(std::mem::replace(&mut self.doc, doc), self.sel);
+        let back = Snapshot::new(std::mem::replace(&mut self.doc, doc), self.sel,self.pending_marks.clone());
         self.push_undo(back);
         self.sel = s.sel;
+        self.pending_marks=s.pending_marks.clone();
         self.block_sel = None;
         self.cell_sel = None;
         self.last_edit = None;
@@ -742,6 +903,7 @@ impl Core {
     }
 
     pub fn insert_after(&mut self, id: BlockId, b: Block) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         if id == TITLE {
             self.doc.blocks.insert(0, b);
             return;
@@ -810,6 +972,10 @@ impl Core {
 
     /// Delete the current selection (if any). Returns the collapsed caret.
     fn delete_selection_inner(&mut self) -> Pos {
+        if self.doc.tracking.enabled {
+            self.reject_track_edit(TrackEditError::Structure);
+            return self.sel.head;
+        }
         let (s, e) = self.ordered();
         if s == e {
             return s;
@@ -907,9 +1073,173 @@ impl Core {
         pos
     }
 
+    fn allocate_track_id(&mut self) -> Option<String> {
+        loop {
+            let id = u64::try_from(self.next_track_id).ok()?;
+            self.next_track_id += 1;
+            let text = id.to_string();
+            if self.used_track_ids.insert(text.clone()) {
+                return Some(text);
+            }
+        }
+    }
+
+    fn track_metadata(&self, kind: TrackKind, id: String) -> Tracked {
+        let secs = crate::time::now();
+        let utc_secs = (secs as i64 - crate::time::local_offset()).max(0) as u64;
+        let (year, month, day, hour, minute) = crate::time::civil(utc_secs);
+        Tracked {
+            kind,
+            id,
+            author: if self.doc.tracking.author.trim().is_empty() { "Local Author".into() } else { self.doc.tracking.author.trim().into() },
+            date: format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{:02}Z", secs % 60),
+        }
+    }
+
+    fn tracked_replace_range(&mut self, id: BlockId, range: Range<usize>, replacement: &str, kind: EditKind) {
+        self.track_error = None;
+        if self.block_sel.is_some() {
+            self.reject_track_edit(TrackEditError::Structure);
+            return;
+        }
+        if let Some(cell) = self.cell_sel {
+            let one_cell = cell.kind == super::table_ops::CellSelKind::Range
+                && cell.anchor == cell.head
+                && self.cell_of(id) == Some((cell.table, cell.anchor.0, cell.anchor.1));
+            if !one_cell {
+                self.reject_track_edit(TrackEditError::Structure);
+                return;
+            }
+        }
+        if id == TITLE {
+            self.reject_track_edit(TrackEditError::Structure);
+            return;
+        }
+        let Some(source) = self.text_of(id).cloned() else {
+            self.reject_track_edit(TrackEditError::Structure);
+            return;
+        };
+        if self.is_code(id) {
+            self.reject_track_edit(TrackEditError::CodeBlock);
+            return;
+        }
+        if self.block(id).is_none_or(|b| !b.kind.has_text()) {
+            self.reject_track_edit(TrackEditError::Structure);
+            return;
+        }
+        if range.start > range.end
+            || range.end > source.len()
+            || !source.text.is_char_boundary(range.start)
+            || !source.text.is_char_boundary(range.end)
+            || !source.text.grapheme_indices(true).any(|(i, _)| i == range.start)
+                && range.start != source.len()
+            || !source.text.grapheme_indices(true).any(|(i, _)| i == range.end)
+                && range.end != source.len()
+        {
+            self.reject_track_edit(TrackEditError::InvalidRange);
+            return;
+        }
+        if replacement.contains('\r') || replacement.contains('\n') && replacement != "\n" {
+            self.reject_track_edit(TrackEditError::MultilinePaste);
+            return;
+        }
+
+        let active_author = self.doc.tracking.author.trim().to_string();
+        if foreign_insertion_intersects(&source, &range, &active_author) {
+            self.reject_track_edit(TrackEditError::DifferentAuthorInsertion);
+            return;
+        }
+        let mut spans = source.spans().peekable();
+        let mut segments = Vec::new();
+        for (offset, grapheme) in source.text[range.clone()].grapheme_indices(true) {
+            let start = range.start + offset;
+            let end = start + grapheme.len();
+            while spans.peek().is_some_and(|(span, _)| span.end <= start) {
+                spans.next();
+            }
+            let marks = spans.peek()
+                .filter(|(span, _)| span.start <= start && start < span.end)
+                .map(|(_, marks)| (*marks).clone())
+                .unwrap_or_default();
+            if marks.inline.is_some() {
+                self.reject_track_edit(TrackEditError::Object);
+                return;
+            }
+            segments.push((start..end, marks));
+        }
+        let insertion_marks = source.marks_at(range.start);
+
+        let has_deletion = segments.iter().any(|(_, m)| m.tracked.is_none());
+        let removes_own_insert = segments.iter().any(|(_, m)| m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins));
+        if !has_deletion && !removes_own_insert && replacement.is_empty() {
+            return;
+        }
+        let deletion = if has_deletion {
+            let Some(id) = self.allocate_track_id() else {
+                self.reject_track_edit(TrackEditError::IdExhausted);
+                return;
+            };
+            Some(self.track_metadata(TrackKind::Del, id))
+        } else {
+            None
+        };
+        let insertion = if !replacement.is_empty() {
+            let Some(id) = self.allocate_track_id() else {
+                self.reject_track_edit(TrackEditError::IdExhausted);
+                return;
+            };
+            Some(self.track_metadata(TrackKind::Ins, id))
+        } else {
+            None
+        };
+
+        let mut changed_old = RichText::default();
+        for (segment, marks) in &segments {
+            if marks.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins && t.author == active_author) {
+                continue;
+            }
+            let mut piece = source.slice(segment.clone());
+            if marks.tracked.is_none()
+                && let Some(tracked) = deletion.clone()
+            {
+                piece.update_marks(0..piece.len(), |m| m.tracked = Some(tracked.clone()));
+            }
+            changed_old.append(&piece);
+        }
+        let mut inserted_marks = self.pending_marks.clone().unwrap_or(insertion_marks);
+        inserted_marks.tracked = None;
+        inserted_marks.inline = None;
+        if self.is_code(id) {
+            inserted_marks = Marks::default();
+        }
+        let mut replacement_text = source.slice(0..range.start);
+        replacement_text.append(&changed_old);
+        if let Some(tracked) = insertion {
+            inserted_marks.tracked = Some(tracked);
+            replacement_text.push(replacement, inserted_marks);
+        }
+        replacement_text.append(&source.slice(range.end..source.len()));
+        let caret = Pos::new(id, range.start + changed_old.len() + replacement.len());
+        self.checkpoint(kind);
+        if let Some(text) = self.text_mut(id) {
+            *text = replacement_text;
+        }
+        self.pending_marks = None;
+        self.sel = Selection::caret(caret);
+    }
+
     // ---- public editing commands
 
     pub fn delete_selection(&mut self) {
+        if self.doc.tracking.enabled {
+            let (start, end) = self.ordered();
+            if start.block != end.block {
+                self.reject_track_edit(TrackEditError::CrossParagraph);
+                return;
+            }
+            self.tracked_replace_range(start.block, start.offset..end.offset, "", EditKind::Delete);
+            return;
+        }
         if !self.sel.is_collapsed() {
             self.checkpoint(EditKind::Other);
             self.delete_selection_inner();
@@ -918,6 +1248,15 @@ impl Core {
 
     /// Insert text at the selection. `\n` in a text block is a soft break.
     pub fn insert_text(&mut self, s: &str) {
+        if self.doc.tracking.enabled {
+            let (start, end) = self.ordered();
+            if start.block != end.block {
+                self.reject_track_edit(TrackEditError::CrossParagraph);
+                return;
+            }
+            self.tracked_replace_range(start.block, start.offset..end.offset, s, EditKind::Typing);
+            return;
+        }
         self.checkpoint(EditKind::Typing);
         let mut p = self.delete_selection_inner();
         if self.text_of(p.block).is_none() {
@@ -931,6 +1270,8 @@ impl Core {
             Some(m) => m,
             None => self.text_of(p.block).map(|t| t.marks_at(p.offset)).unwrap_or_default(),
         };
+        let mut marks = marks;
+        marks.tracked = None;
         let marks = if self.is_code(p.block) || p.block == TITLE { Marks::default() } else { marks };
         if let Some(t) = self.text_mut(p.block) {
             t.insert_plain(p.offset, s, marks);
@@ -940,9 +1281,25 @@ impl Core {
 
     /// Replace `range` in the caret block (IME / input handler path).
     pub fn replace_in_block(&mut self, id: BlockId, range: Range<usize>, s: &str) {
+        self.track_error = None;
+        if self.doc.tracking.enabled {
+            self.tracked_replace_range(id, range, s, EditKind::Typing);
+            return;
+        }
+        let Some(source) = self.text_of(id) else {
+            self.reject_track_edit(TrackEditError::Structure);
+            return;
+        };
+        if range.start > range.end || range.end > source.len()
+            || !source.text.is_char_boundary(range.start) || !source.text.is_char_boundary(range.end)
+        {
+            self.reject_track_edit(TrackEditError::InvalidRange);
+            return;
+        }
         self.checkpoint(EditKind::Typing);
         let marks = self.text_of(id).map(|t| t.marks_at(range.start)).unwrap_or_default();
-        let marks = self.pending_marks.take().unwrap_or(marks);
+        let mut marks = self.pending_marks.take().unwrap_or(marks);
+        marks.tracked = None;
         let marks = if self.is_code(id) || id == TITLE { Marks::default() } else { marks };
         if let Some(t) = self.text_mut(id) {
             let mut ins = RichText::default();
@@ -950,6 +1307,42 @@ impl Core {
             t.replace(range.start..range.end.min(t.len()), &ins);
         }
         self.sel = Selection::caret(Pos::new(id, range.start + s.len()));
+    }
+
+    pub fn replace_tracked_ranges(&mut self, edits: &[(BlockId, Range<usize>, String)]) -> Result<(), TrackEditError> {
+        if !self.doc.tracking.enabled || edits.is_empty() {
+            return Ok(());
+        }
+        let mut probe = self.clone();
+        probe.block_sel = None;
+        probe.cell_sel = None;
+        for (id, range, replacement) in edits.iter().rev() {
+            probe.tracked_replace_range(*id, range.clone(), replacement, EditKind::Typing);
+            if let Some(error) = probe.take_track_error() {
+                self.track_error = Some(error);
+                return Err(error);
+            }
+        }
+        let block_sel = self.block_sel;
+        let cell_sel = self.cell_sel;
+        self.block_sel = None;
+        self.cell_sel = None;
+        self.begin_edit_batch();
+        for (id, range, replacement) in edits.iter().rev() {
+            self.tracked_replace_range(*id, range.clone(), replacement, EditKind::Typing);
+            if let Some(error) = self.take_track_error() {
+                self.end_edit_batch();
+                self.undo();
+                self.block_sel = block_sel;
+                self.cell_sel = cell_sel;
+                self.track_error = Some(error);
+                return Err(error);
+            }
+        }
+        self.end_edit_batch();
+        self.block_sel = block_sel;
+        self.cell_sel = cell_sel;
+        Ok(())
     }
 
     /// Insert an equation at the caret; returns its position.
@@ -987,6 +1380,7 @@ impl Core {
 
     /// Replace the note body at `p` (one undo step).
     pub fn set_note_body(&mut self, p: Pos, body: &str) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return; }
         let Some(n) = self.note_at(p) else { return };
         if n.body.text == body {
             return;
@@ -1111,6 +1505,8 @@ impl Core {
     /// range). `from` and `to` are unordered — document order is decided from
     /// the unit list. Returns how many blocks had spans rewritten.
     pub fn review_range(&mut self, from: Pos, to: Pos, accept: bool) -> usize {
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
         let saved = self.sel;
         self.sel = Selection { anchor: from, head: to };
         let units = self.units();
@@ -1189,6 +1585,7 @@ impl Core {
     /// caret in a fresh paragraph after it. The new section inherits the
     /// document page setup when `doc_page` is given.
     pub fn insert_section_break(&mut self, setup: crate::page::PageSetup) -> Option<BlockId> {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return None; }
         // Top-level only — docx sections don't nest in cells or containers.
         if self.path(self.sel.head.block).is_none_or(|p| p.len() != 1) {
             return None;
@@ -1210,6 +1607,7 @@ impl Core {
     /// block; a fresh empty paragraph follows so there's somewhere to type.
     /// Returns the text box's BlockId.
     pub fn insert_textbox(&mut self, t: crate::model::TextBox) -> Option<BlockId> {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return None; }
         // Top-level only (like Section) — a box inside a cell/container's
         // paragraph would nest under <p> and lose its block identity.
         let at = self.sel.head.block;
@@ -1237,8 +1635,23 @@ impl Core {
         }
     }
 
+    pub fn set_word_art(&mut self, id: BlockId, art: WordArt) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
+        if !matches!(self.block(id).map(|b| &b.kind), Some(BlockKind::TextBox(t)) if t.word_art.as_ref() != Some(&art)) { return false; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if let Some(b) = self.block_mut(id)
+            && let BlockKind::TextBox(t) = &mut b.kind
+        {
+            t.word_art = Some(art);
+            return true;
+        }
+        false
+    }
+
     /// Edit a TextBox's body (dialog): replaces its `text` with plain text.
     pub fn set_textbox_body(&mut self, id: BlockId, body: &str) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return; }
         if !matches!(self.block(id).map(|b| &b.kind), Some(BlockKind::TextBox(_))) || self.block(id).is_some_and(|b| b.text.plain_text() == body) {
             return;
         }
@@ -1262,6 +1675,7 @@ impl Core {
     /// Edit a Section block's page setup; clears the preserved raw sectPr
     /// so the export regenerates it from `setup`.
     pub fn set_section_page(&mut self, id: BlockId, setup: crate::page::PageSetup) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         if let Some(b) = self.block_mut(id)
@@ -1274,6 +1688,7 @@ impl Core {
 
     /// Set an Image block's text wrap (None = 嵌入型 inline).
     pub fn set_image_wrap(&mut self, id: BlockId, wrap: Option<crate::model::ImageWrap>) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return; }
         if !matches!(self.block(id).map(|b| &b.kind), Some(BlockKind::Image { .. })) || self.image_wrap(id) == wrap {
             return;
         }
@@ -1292,6 +1707,7 @@ impl Core {
     }
 
     fn insert_object(&mut self, kind: InlineKind) -> Option<Pos> {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return None; }
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         let p = self.delete_selection_inner();
@@ -1318,6 +1734,7 @@ impl Core {
     /// Replace the object at `p` with one of `kind` (one undo step, except
     /// that an equation's live edits coalesce).
     fn set_object(&mut self, p: Pos, kind: InlineKind) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return; }
         let obj = crate::docxml::to_inline(kind);
         if self.object_at(p).is_none_or(|old| old.kind == obj.kind) {
             return;
@@ -1360,6 +1777,7 @@ impl Core {
 
     /// Replace the 按钮 at `p` (one undo step).
     pub fn set_button(&mut self, p: Pos, b: &InlineButton) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return; }
         if self.button_at(p).is_some() {
             self.set_object(p, InlineKind::Button(b.clone()));
         }
@@ -1372,6 +1790,7 @@ impl Core {
 
     /// Replace the 日期提醒 at `p` (one undo step).
     pub fn set_reminder(&mut self, p: Pos, r: &InlineReminder) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return; }
         if self.reminder_at(p).is_some() {
             self.set_object(p, InlineKind::Reminder(*r));
         }
@@ -1384,6 +1803,7 @@ impl Core {
 
     /// 卡片视图 / 预览视图 of an attachment block.
     pub fn set_file_view(&mut self, id: BlockId, view: crate::model::FileView) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return; }
         if !matches!(self.kind_of(id), Some(BlockKind::File(f)) if f.view != view) {
             return;
         }
@@ -1397,6 +1817,7 @@ impl Core {
     /// 文本视图: the block becomes a paragraph holding the attachment
     /// inline (same alignment); the caret lands after it.
     pub fn file_to_inline(&mut self, id: BlockId) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return; }
         let Some(BlockKind::File(f)) = self.kind_of(id).cloned() else { return };
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
@@ -1415,6 +1836,7 @@ impl Core {
     /// paragraph into a block right after it (taking the paragraph's place
     /// when nothing else is left in it).
     pub fn inline_to_file(&mut self, p: Pos, view: crate::model::FileView) -> Option<BlockId> {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return None; }
         let mut f = self.file_at(p)?;
         f.view = view;
         self.checkpoint(EditKind::Other);
@@ -1441,6 +1863,7 @@ impl Core {
     /// Insert `blocks` in a row like `insert_block` (one undo step); the
     /// last one's id.
     pub fn insert_blocks(&mut self, blocks: Vec<Block>) -> Option<BlockId> {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return None; }
         let mut it = blocks.into_iter();
         let mut last = self.insert_block(it.next()?);
         for b in it {
@@ -1461,6 +1884,10 @@ impl Core {
 
     /// Enter.
     pub fn enter(&mut self) {
+        if self.doc.tracking.enabled {
+            self.reject_track_edit(TrackEditError::ParagraphBoundary);
+            return;
+        }
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         let p = self.delete_selection_inner();
@@ -1554,7 +1981,9 @@ impl Core {
             self.sel = Selection::caret(Pos::new(p.block, 0));
             return;
         }
+        let mut typing=self.pending_marks.take().unwrap_or_else(||block.text.marks_at(p.offset));typing.inline=None;typing.link=None;typing.code=false;
         let tail = self.text_mut(p.block).unwrap().split_off(p.offset);
+        if tail.is_empty() {self.pending_marks=Some(typing);}
         let mut nb = Block::new(
             if tail.is_empty() { new_kind } else { block.kind.clone().reset_for_split() },
             tail,
@@ -1582,6 +2011,34 @@ impl Core {
 
     /// Backspace.
     pub fn backspace(&mut self) {
+        if self.doc.tracking.enabled {
+            if !self.sel.is_collapsed() {
+                self.delete_selection();
+                return;
+            }
+            let p = self.sel.head;
+            if p.block == TITLE {
+                self.reject_track_edit(TrackEditError::Structure);
+                return;
+            }
+            let Some(text) = self.text_of(p.block).cloned() else {
+                self.reject_track_edit(TrackEditError::Structure);
+                return;
+            };
+            let mut start = p.offset.min(text.len());
+            while start > 0 {
+                start = prev_grapheme(&text.text, start);
+                if marks_at_char(&text, start).tracked.is_some_and(|t| t.kind == TrackKind::Del) {
+                    continue;
+                }
+                self.tracked_replace_range(p.block, start..p.offset, "", EditKind::Delete);
+                return;
+            }
+            if p.offset == 0 {
+                self.reject_track_edit(TrackEditError::ParagraphBoundary);
+            }
+            return;
+        }
         if !self.sel.is_collapsed() {
             self.checkpoint(EditKind::Delete);
             self.delete_selection_inner();
@@ -1728,6 +2185,34 @@ impl Core {
 
     /// Forward delete.
     pub fn delete_forward(&mut self) {
+        if self.doc.tracking.enabled {
+            if !self.sel.is_collapsed() {
+                self.delete_selection();
+                return;
+            }
+            let p = self.sel.head;
+            if p.block == TITLE {
+                self.reject_track_edit(TrackEditError::Structure);
+                return;
+            }
+            let Some(text) = self.text_of(p.block).cloned() else {
+                self.reject_track_edit(TrackEditError::Structure);
+                return;
+            };
+            let start = p.offset.min(text.len());
+            let mut end = start;
+            while end < text.len() {
+                let next = next_grapheme(&text.text, end);
+                if marks_at_char(&text, end).tracked.is_some_and(|t| t.kind == TrackKind::Del) {
+                    end = next;
+                    continue;
+                }
+                self.tracked_replace_range(p.block, start..next, "", EditKind::Delete);
+                return;
+            }
+            self.reject_track_edit(TrackEditError::ParagraphBoundary);
+            return;
+        }
         if !self.sel.is_collapsed() {
             self.checkpoint(EditKind::Delete);
             self.delete_selection_inner();
@@ -1785,6 +2270,15 @@ impl Core {
 
     /// Delete to start of the visual line is GUI-dependent; this deletes to block start.
     pub fn delete_to_start(&mut self) {
+        if self.doc.tracking.enabled {
+            if self.sel.is_collapsed() && self.sel.head.offset > 0 {
+                let p = self.sel.head;
+                self.tracked_replace_range(p.block, 0..p.offset, "", EditKind::Delete);
+            } else if !self.sel.is_collapsed() {
+                self.delete_selection();
+            }
+            return;
+        }
         let p = self.sel.head;
         if self.sel.is_collapsed() && p.offset > 0 {
             self.sel.anchor = Pos::new(p.block, 0);
@@ -1793,6 +2287,22 @@ impl Core {
     }
 
     pub fn delete_word_back(&mut self) {
+        if self.doc.tracking.enabled {
+            if self.sel.is_collapsed() {
+                let p = self.sel.head;
+                let Some(text) = self.text_of(p.block) else {
+                    self.reject_track_edit(TrackEditError::Structure);
+                    return;
+                };
+                let start = prev_word(&text.text, p.offset);
+                if start < p.offset {
+                    self.tracked_replace_range(p.block, start..p.offset, "", EditKind::Delete);
+                }
+            } else {
+                self.delete_selection();
+            }
+            return;
+        }
         let p = self.sel.head;
         if self.sel.is_collapsed() && p.offset > 0 {
             let t = &self.text_of(p.block).unwrap().text;
@@ -1820,6 +2330,7 @@ impl Core {
     }
 
     pub fn indent(&mut self) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         let ids = self.selected_blocks();
         if ids.is_empty() {
             return;
@@ -1882,6 +2393,7 @@ impl Core {
     }
 
     pub fn outdent(&mut self) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         let ids = self.selected_blocks();
         if ids.is_empty() {
             return;
@@ -1927,6 +2439,7 @@ impl Core {
     }
 
     pub fn set_ordered_number(&mut self, id: BlockId, value: u32, continue_previous: bool) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
         if value == 0 || self.ordered_number_options(id).is_none() { return }
         let seq = if continue_previous {
             let Some(path) = self.path(id) else { return };
@@ -1941,6 +2454,7 @@ impl Core {
     // ---- block kind changes
 
     pub fn turn_into(&mut self, ids: &[BlockId], kind: BlockKind) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
         let ids: Vec<BlockId> = ids.iter().copied().filter(|id| *id != TITLE).collect();
         if ids.is_empty() {
             return;
@@ -1961,6 +2475,7 @@ impl Core {
     /// Keyboard turn-into toggles: when every target already has the kind,
     /// it goes back to plain text (or leaves the quote).
     pub fn toggle_turn_into(&mut self, ids: &[BlockId], kind: BlockKind) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
         let same = |k: &BlockKind| match (k, &kind) {
             (BlockKind::Heading { level: a, .. }, BlockKind::Heading { level: b, .. }) => a == b,
             (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
@@ -1986,6 +2501,7 @@ impl Core {
 
     /// Move a container's children out in place of it.
     pub fn unwrap_container(&mut self, children: &[BlockId]) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         self.checkpoint(EditKind::Other);
         for c in children {
             self.lift_out_of_container(*c);
@@ -2097,15 +2613,26 @@ impl Core {
     }
 
     pub fn set_align(&mut self, ids: &[BlockId], align: Align) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
         self.checkpoint(EditKind::Other);
         for id in ids {
             if let Some(b) = self.block_mut(*id) {
                 b.align = align;
             }
         }
+        let mut tables = vec![];
+        self.doc.for_each_block(|b| if matches!(b.kind, BlockKind::Table(_)) { tables.push(b.id) });
+        for id in tables {
+            if let Some(b) = self.block_mut(id)
+                && let BlockKind::Table(t) = &mut b.kind
+            {
+                t.sync_col_aligns();
+            }
+        }
     }
 
     pub fn set_block_bg(&mut self, ids: &[BlockId], bg: Option<ColorName>) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
         self.checkpoint(EditKind::Other);
         for id in ids {
             if let Some(b) = self.block_mut(*id)
@@ -2117,6 +2644,7 @@ impl Core {
     }
 
     pub fn toggle_todo(&mut self, id: BlockId) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
         self.checkpoint(EditKind::Other);
         if let Some(b) = self.block_mut(id)
             && let BlockKind::Todo { done } = &mut b.kind
@@ -2282,6 +2810,7 @@ impl Core {
     /// Insert a new block after the caret block (or replace it when it's an
     /// empty paragraph), returning its id.
     pub fn insert_block(&mut self, b: Block) -> BlockId {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return self.sel.head.block; }
         self.checkpoint(EditKind::Other);
         let id = b.id;
         let at = self.sel.head.block;
@@ -2325,6 +2854,7 @@ impl Core {
     }
 
     pub fn delete_block(&mut self, id: BlockId) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         self.checkpoint(EditKind::Other);
         let us = self.units();
         let i = self.unit_index(&us, id).unwrap_or(0);
@@ -2337,6 +2867,7 @@ impl Core {
 
     /// Move block `id` before/after `target` (drag and drop).
     pub fn move_block(&mut self, id: BlockId, target: BlockId, after: bool) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         if id == target {
             return;
         }
@@ -2356,6 +2887,7 @@ impl Core {
     /// Drag and drop: move `ids` (top-most blocks, document order) next to
     /// `target` or in as its first children. False when nothing would change.
     pub fn move_blocks(&mut self, ids: &[BlockId], target: BlockId, place: DropPlace) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return false; }
         let Some(tp) = self.path(target) else { return false };
         if ids.iter().any(|id| self.path(*id).is_none_or(|p| tp.starts_with(&p))) {
             return false;
@@ -2398,6 +2930,7 @@ impl Core {
 
     /// New blocks (dropped files) placed relative to `target`, as one edit.
     pub fn insert_blocks_at(&mut self, blocks: Vec<Block>, target: BlockId, place: DropPlace) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         if blocks.is_empty() || self.path(target).is_none() {
             return;
         }
@@ -2454,6 +2987,7 @@ impl Core {
 
     /// Commit a column resize as one undo step.
     pub fn set_column_ratios(&mut self, grid: BlockId, ratios: &[f32]) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
         if self.column_ratios(grid) == ratios {
             return;
         }
@@ -2490,6 +3024,7 @@ impl Core {
     // ---- marks
 
     pub fn toggle_mark(&mut self, get: fn(&Marks) -> bool, set: fn(&mut Marks, bool)) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
         if self.sel.is_collapsed() {
             let p = self.sel.head;
             let mut m = self.pending_marks.clone().unwrap_or_else(|| self.text_of(p.block).map(|t| t.marks_at(p.offset)).unwrap_or_default());
@@ -2517,6 +3052,7 @@ impl Core {
 
     /// Apply a mark mutation to the selection (colors, links).
     pub fn apply_marks(&mut self, f: impl Fn(&mut Marks) + Copy) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
         let us = self.units();
         let targets: Vec<(BlockId, Range<usize>)> = us
             .iter()
@@ -2535,6 +3071,7 @@ impl Core {
 
     /// Apply to whole blocks (block menu → 颜色).
     pub fn apply_marks_to_blocks(&mut self, ids: &[BlockId], f: impl Fn(&mut Marks) + Copy) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
         self.checkpoint(EditKind::Other);
         for id in ids {
             if let Some(t) = self.text_mut(*id) {
@@ -2836,6 +3373,7 @@ impl Core {
 
     /// Backspace / Delete in block mode.
     pub fn delete_selected_blocks(&mut self) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         let ids = self.block_sel_ids();
         if ids.is_empty() {
             return;
@@ -3132,6 +3670,7 @@ impl Core {
     /// turns `**x**`, `__x__`, `*x*`, `_x_`, `***x***`, `~~x~~`, `~x~`
     /// (underline) and `` `x` `` into marks, in a fixed priority order.
     pub fn markdown_inline_shortcut(&mut self) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
         let p = self.sel.head;
         if !self.sel.is_collapsed() || !self.markdown_enabled(p.block) {
             return false;
@@ -3239,6 +3778,7 @@ impl Core {
     /// Paste blocks at the caret. The first pasted paragraph joins the text
     /// before the caret and the text after the caret joins the last one.
     pub fn paste_blocks(&mut self, blocks: Vec<Block>) {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         if blocks.is_empty() {
             return;
         }
@@ -3379,6 +3919,15 @@ impl Core {
     /// Paste plain text: newlines create paragraphs (or stay literal in code).
     pub fn paste_text(&mut self, s: &str) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        if self.doc.tracking.enabled {
+            if self.block_sel.is_some() {
+                self.reject_track_edit(TrackEditError::Structure);
+                return;
+            }
+            if s.contains('\n') { self.reject_track_edit(TrackEditError::MultilinePaste); return; }
+            self.insert_text(&s);
+            return;
+        }
         if !s.contains('\n') || self.is_code(self.sel.head.block) {
             self.break_coalescing();
             self.insert_text(&s);
@@ -3395,6 +3944,10 @@ impl Core {
     /// own kind.
     pub fn paste_markdown(&mut self, s: &str) {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        if self.doc.tracking.enabled {
+            self.paste_text(&s);
+            return;
+        }
         let id = self.sel.head.block;
         if id == TITLE || self.is_code(id) {
             return self.paste_text(&s);
@@ -3606,6 +4159,12 @@ fn roman(mut n: u32) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn enter_inherits_inline_typing_marks_and_history_restores_empty_style() {
+        let marks=Marks {size:Some(40.),font:Some("Times New Roman".into()),color_hex:Some(0xFF0000),bold:true,italic:true,underline:true,strike:true,..Default::default()};let mut text=RichText::default();text.push("WRITER-RED-544",marks.clone());let b=Block::new(BlockKind::Text,text);let id=b.id;let mut c=Core::new(Document {blocks:vec![b],..Default::default()});c.sel=Selection::caret(Pos::new(id,c.len_of(id)));c.enter();assert_eq!(c.pending_marks,Some(marks.clone()));assert_eq!(c.doc.blocks.len(),2);c.insert_text("Serif Style X2");assert_eq!(c.doc.blocks[1].text.marks_at(1),marks);assert!(c.undo());assert!(c.doc.blocks[1].text.is_empty());assert_eq!(c.pending_marks,Some(marks.clone()));assert!(c.undo());assert_eq!(c.doc.blocks.len(),1);assert_eq!(c.pending_marks,None);assert!(c.redo());assert_eq!(c.pending_marks,Some(marks.clone()));assert!(c.redo());assert_eq!(c.doc.blocks[1].text.marks_at(1),marks);
+        c.sel=Selection::caret(Pos::new(id,0));c.enter();assert_eq!(c.doc.blocks.len(),3);assert_eq!(c.doc.blocks[1].text.text,"WRITER-RED-544");
+    }
+
     fn doc(xml: &str) -> Core {
         Core::new(crate::docxml::parse(xml).unwrap())
     }
@@ -3641,6 +4200,35 @@ mod tests {
         let t = c.text_of(p).unwrap();
         assert!(t.text.contains('丁'));
         assert!(!t.spans().any(|(_, m)| m.tracked.is_some()));
+    }
+
+    #[test]
+    fn review_range_is_undoable() {
+        let mut c = doc("<title>t</title><p>A<span track=\"del\">B</span>C</p>");
+        let p = id(&c, 1);
+        let before = xml(&c);
+        c.review_range(Pos::new(p, 1), Pos::new(p, 2), true);
+        assert_eq!(c.text_of(p).unwrap().text, "AC");
+        c.undo();
+        assert_eq!(xml(&c), before);
+        c.redo();
+        assert_eq!(c.text_of(p).unwrap().text, "AC");
+    }
+
+    #[test]
+    fn word_art_style_is_undoable() {
+        let mut c = doc("<title>t</title><text-box shape=\"rect\" width=\"200\" height=\"80\">框内</text-box><p>后文</p>");
+        let (box_id, text_id) = (c.doc.blocks[0].id, c.doc.blocks[1].id);
+        let before = xml(&c);
+        let art = WordArt { fill: ColorName("red".into()), outline: Some(ColorName("blue".into())), outline_width: 2., shadow: true, font_size: 48.,gradient:Some(ColorName("purple".into())),warp:WordArtWarp::Wave,glow:Some(ColorName("blue".into())),reflection:true,..Default::default() };
+        assert!(!c.set_word_art(text_id, art.clone()));
+        assert!(c.set_word_art(box_id, art.clone()));
+        assert!(!c.set_word_art(box_id, art.clone()));
+        assert_eq!(c.textbox(box_id).unwrap().word_art, Some(art.clone()));
+        assert!(c.undo());
+        assert_eq!(xml(&c), before);
+        assert!(c.redo());
+        assert_eq!(c.textbox(box_id).unwrap().word_art, Some(art));
     }
 
     #[test]
@@ -3783,7 +4371,7 @@ mod tests {
         assert_eq!(c.undo.len(), UNDO_STEPS);
         // Huge steps: memory wins, down to the minimum.
         for _ in 0..UNDO_MIN_STEPS + 5 {
-            c.push_undo(Snapshot { doc: Document::default(), sel: c.sel, bytes: UNDO_BYTES / 4 });
+            c.push_undo(Snapshot { doc: Document::default(), sel: c.sel, bytes: UNDO_BYTES / 4,pending_marks:None });
         }
         assert_eq!(c.undo.len(), UNDO_MIN_STEPS);
         assert!(c.undo());
@@ -4265,5 +4853,259 @@ mod tests {
         c.select_block(hr);
         c.enter_from_block_sel();
         assert_eq!(c.units().len(), 4);
+    }
+
+    fn tracked_doc(text: RichText, author: &str) -> Core {
+        Core::new(Document {
+            blocks: vec![Block::new(BlockKind::Text, text)],
+            tracking: TrackSettings { enabled: true, author: author.into() },
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn tracked_replace_preserves_marks_and_uses_distinct_ids() {
+        let mut text = RichText::default();
+        text.push("甲", Marks { bold: true, comment: Some("c1".into()), ..Default::default() });
+        let mut c = tracked_doc(text, "Local Author");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 3) };
+        c.insert_text("🙂");
+        let runs: Vec<_> = c.text_of(id).unwrap().spans().map(|(r, m)| (r, m.clone())).collect();
+        let del = runs.iter().find(|(_, m)| m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Del)).unwrap();
+        assert!(del.1.bold);
+        assert_eq!(del.1.comment.as_deref(), Some("c1"));
+        let ins = runs.iter().find(|(_, m)| m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins)).unwrap();
+        assert!(ins.1.bold);
+        assert_eq!(ins.1.comment.as_deref(), Some("c1"));
+        let tracked = ins.1.tracked.as_ref().unwrap();
+        assert_eq!(tracked.author, "Local Author");
+        assert!(tracked.id.parse::<u64>().is_ok());
+        assert!(tracked.date.ends_with('Z'));
+        c.sel = Selection::caret(Pos::new(id, c.text_of(id).unwrap().len()));
+        c.insert_text("中");
+        let ids: Vec<_> = c.text_of(id).unwrap().spans().filter_map(|(_, m)| m.tracked.as_ref().map(|t| t.id.clone())).collect();
+        assert!(ids.windows(2).any(|pair| pair[0] != pair[1]));
+        c.backspace();
+        assert!(!c.text_of(id).unwrap().spans().any(|(_, m)| m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins && t.id == ids.last().unwrap().as_str())));
+    }
+
+    #[test]
+    fn tracked_backspace_skips_existing_deletions() {
+        let mut text = RichText::default();
+        text.push("A", Marks::default());
+        text.push("B", Marks { tracked: Some(Tracked { kind: TrackKind::Del, id: "41".into(), author: "Other".into(), date: "2026-01-01T00:00:00Z".into() }), ..Default::default() });
+        let mut c = tracked_doc(text, "Local Author");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(id, 2));
+        c.backspace();
+        let spans: Vec<_> = c.text_of(id).unwrap().spans().map(|(r, m)| (c.text_of(id).unwrap().text[r].to_string(), m.tracked.clone())).collect();
+        assert_eq!(spans.iter().map(|(s, _)| s.as_str()).collect::<String>(), "AB");
+        assert_eq!(spans[0].1.as_ref().unwrap().kind, TrackKind::Del);
+        assert_eq!(spans[1].1.as_ref().unwrap().id, "41");
+    }
+
+    #[test]
+    fn tracked_foreign_insert_and_paragraph_boundary_are_atomic() {
+        let mut text = RichText::default();
+        text.push("A", Marks { tracked: Some(Tracked { kind: TrackKind::Ins, id: "8".into(), author: "Other".into(), date: "2026-01-01T00:00:00Z".into() }), ..Default::default() });
+        let mut c = tracked_doc(text, "Local Author");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) };
+        let before = c.doc.clone();
+        c.insert_text("X");
+        assert_eq!(c.doc, before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::DifferentAuthorInsertion));
+        c.sel = Selection::caret(Pos::new(id, 1));
+        c.enter();
+        assert_eq!(c.doc, before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::ParagraphBoundary));
+    }
+
+    #[test]
+    fn foreign_insertion_boundaries_allow_adjacent_edits_but_reject_inside() {
+        let tracked = Tracked { kind: TrackKind::Ins, id: "8".into(), author: "Other".into(), date: "2026-01-01T00:00:00Z".into() };
+        let foreign_text = || {
+            let mut text = RichText::plain("L");
+            text.push("甲", Marks { bold: true, tracked: Some(tracked.clone()), ..Default::default() });
+            text.push("乙", Marks { italic: true, tracked: Some(tracked.clone()), ..Default::default() });
+            text.push("R", Marks::default());
+            text
+        };
+        for (range, replacement, expected) in [(0..1, "l", "Ll甲乙R"), (7..8, "r", "L甲乙Rr")] {
+            let mut c = tracked_doc(foreign_text(), "Local Author");
+            let id = c.doc.blocks[0].id;
+            c.replace_in_block(id, range, replacement);
+            assert_eq!(c.text_of(id).unwrap().text, expected);
+            assert_eq!(c.take_track_error(), None);
+            let foreign: Vec<_> = c.text_of(id).unwrap().spans().filter_map(|(_, m)| m.tracked.as_ref().filter(|t| t.id == "8").cloned()).collect();
+            assert_eq!(foreign, vec![tracked.clone(), tracked.clone()]);
+        }
+        for (offset, expected) in [(1, "Lx甲乙R"), (7, "L甲乙xR")] {
+            let mut c = tracked_doc(foreign_text(), "Local Author");
+            let id = c.doc.blocks[0].id;
+            c.replace_in_block(id, offset..offset, "x");
+            assert_eq!(c.text_of(id).unwrap().text, expected);
+            assert_eq!(c.take_track_error(), None);
+            assert!(c.text_of(id).unwrap().spans().any(|(r, m)| &c.text_of(id).unwrap().text[r] == "x" && m.tracked.as_ref().is_some_and(|t| t.author == "Local Author")));
+        }
+        let mut c = tracked_doc(foreign_text(), "Local Author");
+        let id = c.doc.blocks[0].id;
+        let before = c.doc.clone();
+        let history = c.undo.len();
+        c.replace_in_block(id, 4..4, "x");
+        assert_eq!(c.doc, before);
+        assert_eq!(c.undo.len(), history);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::DifferentAuthorInsertion));
+        c.replace_in_block(id, 1..4, "x");
+        assert_eq!(c.doc, before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::DifferentAuthorInsertion));
+    }
+
+    #[test]
+    fn successful_undo_and_redo_clear_prior_tracking_rejections() {
+        let mut c = tracked_doc(RichText::plain("A"), "Local Author");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(id, 1));
+        c.insert_text("B");
+        c.enter();
+        assert_eq!(c.take_track_error(), Some(TrackEditError::ParagraphBoundary));
+        assert!(c.undo());
+        assert_eq!(c.take_track_error(), None);
+        assert!(c.dirty);
+        assert_eq!(c.text_of(id).unwrap().text, "A");
+        c.enter();
+        assert_eq!(c.take_track_error(), Some(TrackEditError::ParagraphBoundary));
+        assert!(c.redo());
+        assert_eq!(c.take_track_error(), None);
+        assert!(c.dirty);
+        assert_eq!(c.text_of(id).unwrap().text, "AB");
+    }
+
+    #[test]
+    fn untracked_input_does_not_inherit_existing_revision() {
+        let mut text = RichText::default();
+        text.push("A", Marks { tracked: Some(Tracked { kind: TrackKind::Del, id: "4".into(), author: "Other".into(), date: "2026-01-01T00:00:00Z".into() }), ..Default::default() });
+        let b = Block::new(BlockKind::Text, text);
+        let id = b.id;
+        let mut c = Core::new(Document { blocks: vec![b], ..Default::default() });
+        c.sel = Selection::caret(Pos::new(id, 1));
+        c.insert_text("B");
+        assert!(c.text_of(id).unwrap().spans().any(|(r, m)| &c.text_of(id).unwrap().text[r] == "B" && m.tracked.is_none()));
+    }
+
+    #[test]
+    fn tracked_cell_text_and_invalid_grapheme_ranges() {
+        let cell_text = Block::text("中文🙂");
+        let cell_id = cell_text.id;
+        let cell = TableCell { blocks: vec![cell_text], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 };
+        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![cell]] };
+        let table_block = Block::new(BlockKind::Table(table), RichText::default());
+        let table_id = table_block.id;
+        let mut c = Core::new(Document { blocks: vec![table_block], tracking: TrackSettings { enabled: true, author: "Local Author".into() }, ..Default::default() });
+        c.cell_sel = Some(crate::editor::table_ops::CellSel { table: table_id, anchor: (0, 0), head: (0, 0), kind: crate::editor::table_ops::CellSelKind::Range });
+        c.sel = Selection::caret(Pos::new(cell_id, "中文".len()));
+        c.insert_text("語");
+        assert!(c.text_of(cell_id).unwrap().spans().any(|(r, m)| &c.text_of(cell_id).unwrap().text[r] == "語" && m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins)));
+
+        let mut c = tracked_doc(RichText::plain("a\u{301}b"), "Local Author");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(id, 1));
+        let before = c.doc.clone();
+        let history = c.undo.len();
+        c.insert_text("x");
+        assert_eq!(c.doc, before);
+        assert_eq!(c.undo.len(), history);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::InvalidRange));
+    }
+
+    #[test]
+    fn tracked_settings_undo_and_ids_are_core_local_and_never_reused() {
+        let mut text = RichText::default();
+        text.push("A", Marks { tracked: Some(Tracked { kind: TrackKind::Del, id: (u64::MAX - 1).to_string(), author: "Imported".into(), date: "2026-01-01T00:00:00Z".into() }), ..Default::default() });
+        text.push("B", Marks { tracked: Some(Tracked { kind: TrackKind::Del, id: "1".into(), author: "Imported".into(), date: "2026-01-01T00:00:00Z".into() }), ..Default::default() });
+        let mut c = tracked_doc(text, "Local Author");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(id, 2));
+        c.insert_text("X");
+        let first = c.text_of(id).unwrap().spans().find_map(|(_, m)| m.tracked.as_ref().filter(|t| t.kind == TrackKind::Ins).map(|t| t.id.clone())).unwrap();
+        assert_eq!(first, "2");
+        assert!(first.parse::<u64>().is_ok());
+        assert!(c.undo());
+        c.sel = Selection::caret(Pos::new(id, 2));
+        c.insert_text("Y");
+        let second = c.text_of(id).unwrap().spans().find_map(|(_, m)| m.tracked.as_ref().filter(|t| t.kind == TrackKind::Ins).map(|t| t.id.clone())).unwrap();
+        assert_ne!(first, second);
+
+        let mut other = tracked_doc(RichText::plain("A"), "Local Author");
+        let other_id = other.doc.blocks[0].id;
+        other.sel = Selection::caret(Pos::new(other_id, 1));
+        other.insert_text("Z");
+        assert_eq!(other.text_of(other_id).unwrap().spans().find_map(|(_, m)| m.tracked.as_ref().filter(|t| t.kind == TrackKind::Ins).map(|t| t.id.as_str())), Some("1"));
+
+        let mut settings = doc("<title>T</title><p>text</p>");
+        assert!(settings.set_tracking(true, "Reviewer"));
+        assert!(settings.undo());
+        assert!(!settings.doc.tracking.enabled);
+        assert!(settings.redo());
+        assert!(settings.doc.tracking.enabled);
+        assert_eq!(settings.doc.tracking.author, "Reviewer");
+    }
+
+    #[test]
+    fn tracked_replace_all_preflight_is_atomic() {
+        let mut text = RichText::default();
+        text.push("a", Marks::default());
+        text.push("b", Marks { tracked: Some(Tracked { kind: TrackKind::Ins, id: "77".into(), author: "Other".into(), date: "2026-01-01T00:00:00Z".into() }), ..Default::default() });
+        text.push("c", Marks::default());
+        let mut c = tracked_doc(text, "Local Author");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(id, 3));
+        let before = c.doc.clone();
+        let selection = c.sel;
+        let history = c.undo.len();
+        let generation = c.generation;
+        let edits = vec![(id, 0..1, "A".into()), (id, 1..2, "B".into())];
+        assert_eq!(c.replace_tracked_ranges(&edits), Err(TrackEditError::DifferentAuthorInsertion));
+        assert_eq!(c.doc, before);
+        assert_eq!(c.sel, selection);
+        assert_eq!(c.undo.len(), history);
+        assert_eq!(c.generation, generation);
+        assert!(!c.dirty);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::DifferentAuthorInsertion));
+
+        let mut c = tracked_doc(RichText::plain("aba"), "Local Author");
+        let id = c.doc.blocks[0].id;
+        let edits = vec![(id, 0..1, "A".into()), (id, 2..3, "A".into())];
+        assert!(c.replace_tracked_ranges(&edits).is_ok());
+        assert_eq!(c.doc.blocks[0].text.text, "aAbaA");
+        assert!(c.undo());
+        assert_eq!(c.doc.blocks[0].text.text, "aba");
+        assert!(c.doc.blocks[0].text.spans().all(|(_, m)| m.tracked.is_none()));
+    }
+
+    #[test]
+    fn tracking_can_reject_an_imported_foreign_insertion_without_losing_metadata() {
+        let tracked = Tracked { kind: TrackKind::Ins, id: "901".into(), author: "Another author".into(), date: "2025-10-04T02:03:04Z".into() };
+        let mut text = RichText::plain("外来");
+        text.update_marks(0..text.len(), |marks| marks.tracked = Some(tracked.clone()));
+        let mut c = tracked_doc(text, "Local Author");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, "外来".len()) };
+        let before = c.doc.clone();
+        c.delete_selection();
+        assert_eq!(c.doc, before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::DifferentAuthorInsertion));
+        assert_eq!(c.text_of(id).unwrap().spans().next().unwrap().1.tracked.as_ref(), Some(&tracked));
+    }
+
+    #[test]
+    fn review_rejects_a_foreign_authors_inserted_text() {
+        let mut text = RichText::plain("外来");
+        text.update_marks(0..text.len(), |marks| marks.tracked = Some(Tracked { kind: TrackKind::Ins, id: "902".into(), author: "Another author".into(), date: "2025-10-04T02:03:04Z".into() }));
+        let mut c = tracked_doc(text, "Local Author");
+        let id = c.doc.blocks[0].id;
+        assert!(c.review_at(Pos::new(id, 1), false));
+        assert_eq!(c.text_of(id).unwrap().text, "");
     }
 }

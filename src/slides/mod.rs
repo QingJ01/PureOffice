@@ -4,14 +4,25 @@
 //! the original package.
 
 mod draw;
+mod diagrams;
+mod freeform;
+mod appearance;
+mod shadow;
+mod presenter;
+mod animation;
+pub(crate) mod text;
 mod ribbon;
+mod table_history;
+mod history;
 
 use crate::fluent;
 use crate::input::{TextField, TextFieldEvent};
 use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use gpui::*;
-use pureoffice_opc::Family;
+use gpui::prelude::FluentBuilder;
+use pureoffice_opc::{Family, FileKind};
 use pureoffice_slides::{Kind, Para, Presentation, Run, Shape, Slide, TextBody, TransitionKind};
+use pureoffice_slides::freeform::{Geometry, Handle, Segment};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
@@ -30,6 +41,22 @@ enum Drag {
     Rotate { center: Point<Pixels>, start_angle: f32, orig: f32 },
 }
 
+impl Drag {
+    fn rotation(shape:&Shape,scale:f32,origin:Point<Pixels>,start:Point<Pixels>) -> Self {
+        let center=origin+point(px((shape.x+shape.w/2) as f32*scale),px((shape.y+shape.h/2) as f32*scale));
+        let start_angle=f32::from(start.y-center.y).atan2(f32::from(start.x-center.x));
+        Self::Rotate {center,start_angle,orig:shape.rot}
+    }
+
+    fn degrees(self,position:Point<Pixels>,snap:bool) -> Option<f32> {
+        let Self::Rotate {center,start_angle,orig}=self else {return None};
+        let angle=f32::from(position.y-center.y).atan2(f32::from(position.x-center.x));
+        let mut degrees=orig+(angle-start_angle).to_degrees();
+        if snap {degrees=(degrees/15.).round()*15.;}
+        Some(degrees.rem_euclid(360.))
+    }
+}
+
 pub struct SlidesView {
     pub pres: Presentation,
     pub current: usize,
@@ -42,6 +69,7 @@ pub struct SlidesView {
     path: Option<PathBuf>,
     title: String,
     pub dirty: bool,
+    save_pending: bool,
     focus: FocusHandle,
     field: Entity<TextField>,
     editing: bool,
@@ -53,32 +81,42 @@ pub struct SlidesView {
     pub group_stack: Vec<usize>,
     /// 单元格选区: (shape id, r0, c0, r1, c1).
     pub cell_sel: Option<(u32, usize, usize, usize, usize)>,
-    /// 表格列宽拖动: (shape index, column, start pointer x).
-    col_drag: Option<(usize, i64, f32)>,
+    col_drag: Option<table_history::Drag>,
     /// Dragging a 单元格选区 rectangle.
     cell_drag: bool,
     drag: Option<Drag>,
+    curve_mode: bool,
+    curve_handle: Option<Handle>,
+    curve_drag: Option<freeform::Drag>,
     /// px per EMU on the canvas, from the last frame.
     scale: f32,
     images: HashMap<String, Option<Arc<RenderImage>>>,
-    undo: Vec<Vec<Slide>>,
-    redo: Vec<Vec<Slide>>,
+    undo: Vec<Presentation>,
+    redo: Vec<Presentation>,
     pub show: Option<usize>,
     /// 切换 animation while 放映: kind, start, duration seconds.
     show_anim: Option<(TransitionKind, Instant, f32)>,
     /// 演讲者视图 (`p` while 放映): current slide + notes + next + clock.
     presenter: bool,
     show_started: Option<Instant>,
+    audience: Option<AnyWindowHandle>,
+    show_fullscreen: bool,
+    presenter_clock: u64,
+    animation: animation::Ui,
     pub ribbon: crate::ribbon::RibbonState,
     note: Option<SharedString>,
     /// The colors the 填充 / 轮廓 / 字体颜色 faces apply.
     pub last_fill: u32,
     pub last_line: u32,
     pub last_font_color: u32,
+    /// Open password for the next save (标题栏 › 加密); pptx family only.
+    pub protection: crate::crypt::ProtectionState,
     /// 备注栏 under the canvas, and the slide its text belongs to.
     notes: Entity<TextField>,
     notes_for: Option<usize>,
     _subs: Vec<Subscription>,
+    gradient_dialog: Option<appearance::Dialog>,
+    shadow_dialog: Option<shadow::Dialog>,
 }
 
 impl SlidesView {
@@ -113,20 +151,19 @@ impl SlidesView {
                 cx.emit(DocViewEvent::Changed);
             }
         }));
-        SlidesView { pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, scale: 0.0001, images: HashMap::new(), show_anim: None, presenter: false, show_started: None, undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs }
+        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim: None, presenter: false, show_started: None, audience:None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None }
     }
 
     /// Record the slides before a change (撤销).
     pub fn checkpoint(&mut self) {
-        self.undo.push(self.pres.slides.clone());
-        if self.undo.len() > 100 {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
+        self.finish_col_drag();
+        self.finish_curve_drag();
+        history::record(&mut self.undo,&mut self.redo,&self.pres);
     }
 
     pub fn changed(&mut self, cx: &mut Context<Self>) {
         if let Some(s) = self.pres.slides.get_mut(self.current) {
+            s.animations.reconcile(&s.shapes);
             s.dirty = true;
         }
         self.dirty = true;
@@ -135,27 +172,36 @@ impl SlidesView {
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
-        if let Some(prev) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.pres.slides, prev));
+        self.finish_col_drag();
+        self.finish_curve_drag();
+        self.clear_curve_mode();
+        if self.editing { return; }
+        if history::undo(&mut self.undo,&mut self.redo,&mut self.pres) {
             self.after_history(cx);
         }
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
-        if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.pres.slides, next));
+        self.finish_col_drag();
+        self.finish_curve_drag();
+        self.clear_curve_mode();
+        if self.editing { return; }
+        if history::redo(&mut self.undo,&mut self.redo,&mut self.pres) {
             self.after_history(cx);
         }
     }
 
     fn after_history(&mut self, cx: &mut Context<Self>) {
+        self.images.clear();
         self.group_stack.clear();
+        self.clear_curve_mode();
         for s in &mut self.pres.slides {
             s.dirty = true;
             s.notes_dirty = true;
         }
         self.notes_for = None;
         self.current = self.current.min(self.pres.slides.len() - 1);
+        self.sync_animation_selection_after_history(cx);
         self.selected = None;
         self.dirty = true;
         cx.emit(DocViewEvent::Changed);
@@ -174,17 +220,20 @@ impl SlidesView {
     }
 
     fn set_sel(&mut self, ixs: Vec<usize>) {
+        self.clear_curve_mode();
         self.extra_sel = ixs.iter().skip(1).copied().collect();
         self.selected = ixs.first().copied();
     }
 
     pub fn clear_sel(&mut self) {
+        self.clear_curve_mode();
         self.selected = None;
         self.extra_sel.clear();
     }
 
     /// ⇧-click: add/remove a shape from the selection.
     pub fn toggle_sel(&mut self, i: usize) {
+        self.clear_curve_mode();
         if self.extra_sel.remove(&i) {
             if self.selected == Some(i) {
                 self.selected = self.extra_sel.iter().next().copied();
@@ -201,6 +250,7 @@ impl SlidesView {
 
     /// 组合 (⌘G): wrap the selected shapes in a `grpSp`.
     pub fn group_selected(&mut self, cx: &mut Context<Self>) {
+        if self.editing { return; }
         let ixs = self.sel_ixs();
         if ixs.len() < 2 {
             return;
@@ -230,11 +280,12 @@ impl SlidesView {
 
     /// 取消组合 (⇧⌘G): replaces every selected group with its children.
     pub fn ungroup_selected(&mut self, cx: &mut Context<Self>) {
+        if !self.pres.slides[self.current].animations.editable() {self.note=Some("只读时间树：不能取消组合 / Read-only timing: cannot ungroup targets".into());cx.notify();return;}
         let ixs = self.sel_ixs();
         let groups: Vec<usize> = ixs
             .iter()
             .copied()
-            .filter(|&i| self.active_shape(i).is_some_and(|s| s.kind == Kind::Group))
+            .filter(|&i| self.active_shape(i).is_some_and(|s| s.kind == Kind::Group && s.diagram_parts.is_none()))
             .collect();
         if groups.is_empty() {
             return;
@@ -316,6 +367,129 @@ impl SlidesView {
         self.active_shape_mut(i)
     }
 
+    fn clear_curve_mode(&mut self) {
+        self.finish_curve_drag();
+        self.curve_mode = false;
+        self.curve_handle = None;
+    }
+
+    fn finish_curve_drag(&mut self) {
+        let Some(drag) = self.curve_drag.take() else { return };
+        if !slides_equal(&drag.before.slides, &self.pres.slides) {
+            self.undo.push(drag.before);
+            if self.undo.len() > 100 { self.undo.remove(0); }
+            self.redo.clear();
+        } else {
+            self.pres = drag.before;
+            self.dirty = drag.was_dirty;
+        }
+    }
+
+    fn cancel_curve_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.curve_drag.take() else { return };
+        self.pres = drag.before;
+        self.dirty = drag.was_dirty;
+        cx.emit(DocViewEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn toggle_curve_mode(&mut self, cx: &mut Context<Self>) {
+        self.finish_curve_drag();
+        if self.editing { return; }
+        if self.curve_mode { self.clear_curve_mode(); cx.notify(); return; }
+        let Some(s) = self.selected.and_then(|i| self.active_shape(i)) else { return };
+        let Some(g) = &s.freeform else {
+            self.note = Some(crate::settings::tr("此自定义形状的曲线格式暂不支持编辑", "This custom curve format is not supported for editing").into());
+            cx.notify();
+            return;
+        };
+        if !g.editable() {
+            self.note = Some(crate::settings::tr("此曲线包含过多控制点，暂不支持编辑", "This curve has too many control points to edit").into());
+            cx.notify();
+            return;
+        }
+        self.note = None;
+        self.curve_mode = true;
+        self.curve_handle = None;
+        cx.notify();
+    }
+
+    pub fn insert_freeform(&mut self, cx: &mut Context<Self>) {
+        self.finish_curve_drag();
+        if self.editing { return; }
+        self.checkpoint();
+        let (w, h) = self.pres.size;
+        let (sw, sh) = (w / 3, h / 3);
+        let id = self.pres.next_shape_id(self.current);
+        let mut s = Shape::new(id, &format!("Curve {id}"), "custom", ((w - sw) / 2, (h - sh) / 2, sw, sh));
+        s.freeform = Some(Geometry::sample());
+        s.fill = None;
+        s.line = Some((self.last_line, 2.25));
+        if let Some(v) = self.active_vec_mut() { v.push(s); self.selected = Some(v.len() - 1); }
+        self.note = None;
+        self.curve_mode = true;
+        self.curve_handle = None;
+        self.changed(cx);
+    }
+
+    pub fn add_curve_node(&mut self, cx: &mut Context<Self>) {
+        let Some(mut g) = self.selected.and_then(|i| self.active_shape(i)).and_then(|s| s.freeform.clone()) else {
+            self.note = Some(crate::settings::tr("当前对象没有可编辑的曲线", "The selected object has no editable curve").into());
+            cx.notify();
+            return;
+        };
+        let path = self.curve_handle.map(|h| h.path).unwrap_or(0);
+        let segments = match g.paths.get(path) { Some(p) => &p.segments, None => return };
+        let start = self.curve_handle.map(|h| h.segment + usize::from(matches!(segments.get(h.segment), Some(Segment::Move(_))))).unwrap_or(0);
+        let Some(segment) = (start..segments.len()).find(|&i| matches!(&segments[i], Segment::Line(_) | Segment::Quad(_, _) | Segment::Cubic(_, _, _))) else { return };
+        if !g.split_segment(path, segment) { return; }
+        let handle = g.handles().into_iter().find(|h| h.path == path && h.segment == segment && !h.control);
+        self.checkpoint();
+        if let Some(s) = self.shape_mut() { s.freeform = Some(g); s.restyled = true; s.dirty = true; }
+        self.note = None;
+        self.curve_mode = true;
+        self.curve_handle = handle;
+        self.changed(cx);
+    }
+
+    pub fn delete_curve_node(&mut self, cx: &mut Context<Self>) {
+        let Some(h) = self.curve_handle else {
+            self.note = Some(crate::settings::tr("请选择要删除的锚点", "Select an anchor point to delete").into());
+            cx.notify();
+            return;
+        };
+        if h.control {
+            self.note = Some(crate::settings::tr("控制柄不能删除；请选择锚点", "Control handles cannot be deleted; select an anchor point").into());
+            cx.notify();
+            return;
+        }
+        let Some(mut g) = self.selected.and_then(|i| self.active_shape(i)).and_then(|s| s.freeform.clone()) else {
+            self.note = Some(crate::settings::tr("当前对象没有可编辑的曲线", "The selected object has no editable curve").into());
+            cx.notify();
+            return;
+        };
+        if !g.remove_anchor(h) {
+            self.note = Some(crate::settings::tr("至少保留两个锚点；此路径目前不能删除该锚点", "Keep at least two anchors; this path cannot delete that anchor").into());
+            cx.notify();
+            return;
+        }
+        self.note = None;
+        self.checkpoint();
+        if let Some(s) = self.shape_mut() { s.freeform = Some(g); s.restyled = true; s.dirty = true; }
+        self.curve_handle = None;
+        self.changed(cx);
+    }
+
+    pub fn toggle_curve_closed(&mut self, cx: &mut Context<Self>) {
+        let path = self.curve_handle.map(|h| h.path).unwrap_or(0);
+        let Some(mut g) = self.selected.and_then(|i| self.active_shape(i)).and_then(|s| s.freeform.clone()) else { return };
+        if !g.toggle_closed(path) { return; }
+        self.checkpoint();
+        if let Some(s) = self.shape_mut() { s.freeform = Some(g); s.restyled = true; s.dirty = true; }
+        self.note = None;
+        self.changed(cx);
+    }
+
     pub fn image(&mut self, part: &str) -> Option<Arc<RenderImage>> {
         if !self.images.contains_key(part) {
             let img = self.pres.media(part).and_then(|b| image::load_from_memory(b).ok()).map(|i| {
@@ -333,40 +507,52 @@ impl SlidesView {
     // ---- slide commands
 
     pub fn new_slide(&mut self, cx: &mut Context<Self>) {
+        if self.editing { return; }
         self.checkpoint();
+        self.clear_curve_mode();
         self.group_stack.clear();
         self.cell_sel = None;
         self.current = self.pres.add_slide(Some(self.current), None);
+        self.clear_animation_selection();
         self.selected = None;
         self.changed(cx);
     }
 
     pub fn duplicate_slide(&mut self, cx: &mut Context<Self>) {
+        if self.editing { return; }
         self.checkpoint();
+        self.clear_curve_mode();
         self.group_stack.clear();
         self.cell_sel = None;
         self.current = self.pres.duplicate_slide(self.current);
+        self.clear_animation_selection();
         self.changed(cx);
     }
 
     pub fn delete_slide(&mut self, cx: &mut Context<Self>) {
+        if self.editing { return; }
         if self.pres.slides.len() > 1 {
             self.checkpoint();
+            self.clear_curve_mode();
             self.group_stack.clear();
             self.cell_sel = None;
             self.pres.delete_slide(self.current);
             self.current = self.current.min(self.pres.slides.len() - 1);
+            self.clear_animation_selection();
             self.selected = None;
             self.changed(cx);
         }
     }
 
     pub fn move_slide(&mut self, up: bool, cx: &mut Context<Self>) {
+        if self.editing { return; }
         let to = if up { self.current.checked_sub(1) } else { Some(self.current + 1).filter(|t| *t < self.pres.slides.len()) };
         if let Some(to) = to {
             self.checkpoint();
+            self.clear_curve_mode();
             self.pres.move_slide(self.current, to);
             self.current = to;
+            self.clear_animation_selection();
             self.changed(cx);
         }
     }
@@ -374,7 +560,9 @@ impl SlidesView {
     // ---- shape commands
 
     pub fn insert_shape(&mut self, geom: &str, text: bool, cx: &mut Context<Self>) {
+        if self.editing { return; }
         self.checkpoint();
+        self.clear_curve_mode();
         let (w, h) = self.pres.size;
         let id = self.pres.next_shape_id(self.current);
         let name = if text { format!("TextBox {id}") } else { format!("Shape {id}") };
@@ -399,6 +587,7 @@ impl SlidesView {
     }
 
     pub fn insert_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_edit(window,cx); if self.editing { return; }
         let picked = crate::devtools::take_pick();
         let rx = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None, extensions: Some(vec!["png".into(), "jpg".into(), "jpeg".into(), "gif".into(), "bmp".into()]) }));
         cx.spawn_in(window, async move |this, cx| {
@@ -421,6 +610,7 @@ impl SlidesView {
                 s.kind = Kind::Picture;
                 s.image = Some(part);
                 s.embed = Some(rid);
+                v.clear_curve_mode();
                 if let Some(list) = v.active_vec_mut() {
                     list.push(s);
                     v.selected = Some(list.len() - 1);
@@ -434,12 +624,7 @@ impl SlidesView {
 
     /// The current table's width vector in EMU (padded to `cols`).
     fn table_widths(s: &Shape, cols: usize) -> Vec<i64> {
-        let mut w: Vec<i64> = s.table_cols.iter().copied().take(cols).collect();
-        if w.len() < cols {
-            let cw = (s.w / cols.max(1) as i64).max(1);
-            w.resize(cols, cw);
-        }
-        w
+        pureoffice_slides::tables::sizes(s.w,&s.table_cols,cols)
     }
 
     /// A canvas point inside the selected table: (row, col, is column edge).
@@ -454,10 +639,9 @@ impl SlidesView {
         let rows = s.table.len().max(1);
         let cols = s.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
         let widths = Self::table_widths(s, cols);
-        let row = (((ey - s.y) as f32 / s.h as f32) * rows as f32) as usize;
+        let (row,col) = s.cell_at(ex,ey)?;
         let mut x = s.x;
         let mut edge = None;
-        let mut col = cols - 1;
         let tol = (self.scale.recip() * 5.) as i64;
         for (i, w) in widths.iter().enumerate() {
             x += *w;
@@ -465,7 +649,6 @@ impl SlidesView {
                 edge = Some(i);
             }
             if ex < x {
-                col = i;
                 break;
             }
         }
@@ -477,67 +660,48 @@ impl SlidesView {
         self.selected.and_then(|i| self.active_shape(i)).is_some_and(|s| s.kind == Kind::Table)
     }
 
-    fn table_shape_mut(&mut self) -> Option<&mut Shape> {
-        let i = self.selected?;
-        let s = self.active_shape_mut(i)?;
-        (s.kind == Kind::Table).then_some(s)
+    fn finish_col_drag(&mut self)->bool {
+        self.col_drag.take().is_some_and(|d|d.finish(&mut self.pres,&mut self.dirty,&mut self.undo,&mut self.redo))
+    }
+
+    fn table_mutation(&mut self,index:usize,f:impl FnOnce(&mut Shape),cx:&mut Context<Self>)->bool {
+        self.finish_col_drag();let mut path=self.group_stack.clone();path.push(index);
+        let changed=table_history::mutate(&mut self.pres,&mut self.undo,&mut self.redo,self.current,&path,f);if changed {self.changed(cx);}changed
     }
 
     /// 表格: insert a row/column after the current cell (once when already there).
-    pub fn table_insert(&mut self, row: bool, cx: &mut Context<Self>) {
+    pub fn table_insert(&mut self, row: bool, window:&mut Window, cx: &mut Context<Self>) {
+        self.end_edit(window,cx);if self.editing {return;}
+        let Some(s)=self.selected.and_then(|i|self.active_shape(i)).filter(|s|s.kind==Kind::Table) else {return;};let count=if row {s.table.len()} else {s.table.first().map_or(0,Vec::len)};if count==0||count>=256 {return;}
         let (r, c) = self.tcell;
-        self.checkpoint();
         let mut next = self.tcell;
-        if let Some(s) = self.table_shape_mut() {
-            if row {
-                let n = s.table.first().map_or(0, |x| x.len()).max(1);
-                let template: Vec<TextBody> = (0..n).map(|_| TextBody { scale: 1., ..Default::default() }).collect();
-                let at = (r + 1).min(s.table.len());
-                s.table.insert(at, template);
-                next = (at, c);
-            } else {
-                for line in &mut s.table {
-                    let at = (c + 1).min(line.len());
-                    line.insert(at, TextBody { scale: 1., ..Default::default() });
-                }
-                next = (r, c + 1);
-            }
-            s.dirty = true;
-        }
-        self.tcell = next;
-        self.changed(cx);
+        self.table_mutation(self.selected.unwrap(),|s| {
+            let st=s.cell_style(r,c);let at=if row {(r+st.row_span).min(s.table.len())} else {(c+st.grid_span).min(s.table.first().map_or(0,Vec::len))};
+            if s.table_axis(row,true,at) {next=if row {(at,c)} else {(r,at)};}
+        },cx);
+        self.tcell = self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.cell_anchor(next.0,next.1)).unwrap_or(next);
+        self.cell_sel=None;
     }
 
     /// 表格: delete the current row / column (the last one is kept).
-    pub fn table_delete(&mut self, row: bool, cx: &mut Context<Self>) {
+    pub fn table_delete(&mut self, row: bool, window:&mut Window, cx: &mut Context<Self>) {
+        self.end_edit(window,cx);if self.editing {return;}
+        let Some(s)=self.selected.and_then(|i|self.active_shape(i)).filter(|s|s.kind==Kind::Table) else {return;};if (if row {s.table.len()} else {s.table.first().map_or(0,Vec::len)})<=1 {return;}
         let (r, c) = self.tcell;
-        self.checkpoint();
         let mut next = self.tcell;
-        if let Some(s) = self.table_shape_mut() {
-            if row {
-                if s.table.len() > 1 {
-                    let at = r.min(s.table.len() - 1);
-                    s.table.remove(at);
-                    next = (at.min(s.table.len() - 1), c);
-                }
-            } else {
-                let n = s.table.first().map_or(0, |x| x.len());
-                if n > 1 {
-                    for line in &mut s.table {
-                        if c < line.len() {
-                            line.remove(c);
-                        }
-                    }
-                    next = (r, c.min(n - 2));
-                }
-            }
-            s.dirty = true;
-        }
-        self.tcell = next;
-        self.changed(cx);
+        self.table_mutation(self.selected.unwrap(),|s| {if s.table_axis(row,false,if row {r} else {c}) {next=(r.min(s.table.len()-1),c.min(s.table[0].len()-1));}},cx);
+        self.tcell = self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.cell_anchor(next.0,next.1)).unwrap_or(next);
+        self.cell_sel=None;
+    }
+
+    pub fn table_merge(&mut self,split:bool,window:&mut Window,cx:&mut Context<Self>) {
+        self.end_edit(window,cx);if self.editing {return;}let Some(index)=self.selected else {return;};let Some(s)=self.active_shape(index).filter(|s|s.kind==Kind::Table) else {return;};let id=s.id;let (r,c)=self.tcell;let (_,r0,c0,r1,c1)=self.cell_sel.filter(|sel|sel.0==id).unwrap_or((id,r,c,r,c));let Some(range)=s.table_selection(r0,c0,r1,c1) else {return;};
+        self.table_mutation(index,|s| {if split {s.table_unmerge(range);}else{s.table_merge(range);}},cx);self.tcell=(range[0],range[1]);self.cell_sel=Some((id,range[0],range[1],range[2],range[3]));cx.notify();
     }
 
     pub fn delete_shape(&mut self, cx: &mut Context<Self>) {
+        if self.editing { return; }
+        if !self.pres.slides[self.current].animations.editable() {self.note=Some("此页包含只读时间树，不能删除目标 / Read-only timing: shape deletion disabled to protect targets".into());cx.notify();return;}
         let mut ixs = self.sel_ixs();
         if ixs.is_empty() {
             return;
@@ -599,7 +763,8 @@ impl SlidesView {
         if let Some(c) = c {
             self.last_fill = c;
         }
-        self.restyle(move |s| s.fill = c, cx);
+        if self.is_table() {let (r,col)=self.tcell;self.table_mutation(self.selected.unwrap(),|s| {if s.table.get(r).and_then(|r|r.get(col)).is_some()&&s.cell_style(r,col).fill!=c {s.set_cell_fill(r,col,c);}},cx);return;}
+        self.restyle(move |s| {s.fill=c;s.fill_grad=None;}, cx);
     }
 
     /// Change the selected shape's look (fill, outline, geometry, turn).
@@ -654,6 +819,7 @@ impl SlidesView {
         let sh = slide.shapes.remove(i);
         slide.shapes.insert(j, sh);
         slide.dirty = true;
+        self.clear_curve_mode();
         self.selected = Some(j);
         self.changed(cx);
     }
@@ -708,19 +874,24 @@ impl SlidesView {
     }
 
     pub fn new_slide_layout(&mut self, layout: Option<String>, cx: &mut Context<Self>) {
+        if self.editing { return; }
         self.checkpoint();
+        self.clear_curve_mode();
         self.current = self.pres.add_slide(Some(self.current), layout.as_deref());
+        self.clear_animation_selection();
         self.selected = None;
         self.changed(cx);
     }
 
     fn begin_table_cell(&mut self, shape: usize, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sh) = self.active_shape(shape) else { return };
+        let Some((row,col))=sh.cell_anchor(row,col) else {return;};
         let text = sh.table.get(row).and_then(|r| r.get(col)).map(|c| c.plain()).unwrap_or_default();
         self.field.update(cx, |f, cx| {
             f.set_text(&text, cx);
             f.select_all_text(cx);
         });
+        self.clear_curve_mode();
         self.selected = Some(shape);
         self.tcell = (row, col);
         self.edit_cell = Some((shape, row, col));
@@ -731,6 +902,14 @@ impl SlidesView {
     }
 
     fn begin_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing { window.focus(&self.field.focus_handle(cx)); return; }
+        self.clear_curve_mode();
+        if let Some(reason)=self.diagram_read_only_reason() { self.note=Some(reason.into());cx.notify();return; }
+        if let Some(text)=self.diagram_text() {
+            self.field.update(cx,|f,cx| { f.set_text(&text,cx); f.select_all_text(cx); }); self.editing=true;
+            self.note=Some(self.diagram_hint().into());
+            let handle=self.field.focus_handle(cx); window.defer(cx,move |w,_|w.focus(&handle)); cx.notify(); return;
+        }
         let Some(s) = self.shape_mut() else { return };
         if !matches!(s.kind, Kind::Shape) {
             return;
@@ -751,27 +930,21 @@ impl SlidesView {
     /// Put the field's lines back as paragraphs, keeping the first run's
     /// and first paragraph's formatting.
     fn end_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_col_drag() {self.changed(cx);}
+        self.finish_curve_drag();
         if !self.editing {
             return;
         }
         self.editing = false;
         let text = self.field.read(cx).text.clone();
+        if let Some(result)=self.finish_diagram(&text,cx) {
+            match result { Ok(())=> { window.focus(&self.focus); self.note=None; }, Err(e)=> { self.note=Some(e.into()); self.editing=true; window.focus(&self.field.focus_handle(cx)); } }
+            cx.notify(); return;
+        }
         if let Some((shape, row, col)) = self.edit_cell.take() {
             let before = self.active_shape(shape).and_then(|s| s.table.get(row)).and_then(|r| r.get(col)).map(|c| c.plain()).unwrap_or_default();
             if text != before {
-                self.checkpoint();
-                if let Some(cell) = self.active_shape_mut(shape).and_then(|s| s.table.get_mut(row)).and_then(|r| r.get_mut(col)) {
-                    let proto = cell.paras.first().cloned().unwrap_or_default();
-                    let proto_r = proto.runs.first().cloned().unwrap_or_default();
-                    cell.paras = text
-                        .split('\n')
-                        .map(|line| Para { runs: if line.is_empty() { vec![] } else { vec![Run { text: line.into(), ..proto_r.clone() }] }, ..Default::default() })
-                        .collect();
-                }
-                if let Some(s) = self.active_shape_mut(shape) {
-                    s.dirty = true;
-                }
-                self.changed(cx);
+                self.table_mutation(shape,|s|table_history::set_text(s,row,col,&text),cx);
             }
             window.focus(&self.focus);
             cx.notify();
@@ -801,6 +974,7 @@ impl SlidesView {
     /// 切换: start the animation for the current slide (no-op for 无).
     fn begin_transition(&mut self, cx: &mut Context<Self>) {
         let Some(i) = self.show else { return };
+        self.start_object_build(0,false,cx);
         let t = self.pres.slides.get(i).map(|s| s.transition).unwrap_or_default();
         if t.kind == TransitionKind::None {
             self.show_anim = None;
@@ -835,12 +1009,13 @@ impl SlidesView {
 
     /// Keeps the 演讲者视图 clock ticking (one repaint per second).
     fn begin_presenter_clock(&mut self, cx: &mut Context<Self>) {
+        self.presenter_clock=self.presenter_clock.wrapping_add(1);let generation=self.presenter_clock;
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(1000)).await;
                 let more = this
                     .update(cx, |v, cx| {
-                        if v.show.is_none() || !v.presenter {
+                        if v.show.is_none() || !v.presenter || v.presenter_clock!=generation {
                             return false;
                         }
                         cx.notify();
@@ -856,10 +1031,16 @@ impl SlidesView {
     }
 
     pub fn start_show(&mut self, from: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show.is_some()||self.gradient_pending(cx) {return;}
+        self.end_edit(window,cx);if self.editing||self.pres.slides.is_empty() {return;}
+        self.close_audience(cx);
+        self.finish_curve_drag();
+        self.clear_curve_mode();
         self.show = Some(from.min(self.pres.slides.len() - 1));
         self.show_started = Some(Instant::now());
         self.begin_transition(cx);
-        if !window.is_fullscreen() {
+        self.show_fullscreen = !window.is_fullscreen();
+        if self.show_fullscreen {
             window.toggle_fullscreen();
         }
         window.focus(&self.focus);
@@ -867,28 +1048,54 @@ impl SlidesView {
     }
 
     fn end_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(i) = self.show.take() {
-            self.current = i;
-        }
-        self.presenter = false;
-        self.show_started = None;
-        if window.is_fullscreen() {
+        let restore_focus=presenter::restore_focus_after_exit(self.show.is_some(),self.editing||self.has_focused_text_field(window,cx));
+        self.close_audience(cx);self.clear_show_state();
+        if self.show_fullscreen&&window.is_fullscreen() {
             window.toggle_fullscreen();
         }
+        self.show_fullscreen=false;
+        if restore_focus {window.focus(&self.focus);}
         cx.notify();
     }
 
-    fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let ppt = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ppt"));
-        let bytes = if ppt { pureoffice_slides::ppt::export(&self.pres) } else { self.pres.save() };
-        let tables = ppt && self.pres.slides.iter().any(|s| s.shapes.iter().any(|sh| sh.kind == Kind::Table));
-        match std::fs::write(&path, bytes) {
+    fn has_focused_text_field(&self,window:&Window,cx:&App)->bool {
+        self.field.read(cx).is_focused(window)||self.notes.focus_handle(cx).is_focused(window)||self.has_focused_field(window,cx)
+    }
+
+    fn save_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        crate::compatibility::request(self,path,window,cx);
+    }
+
+    fn save_approved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.gradient_pending(cx) {return;}
+        if self.finish_col_drag() {self.changed(cx);}
+        self.finish_curve_drag();
+        let kind = FileKind::from_ext(path.extension().and_then(|e| e.to_str()).unwrap_or(""));
+        let ppt = kind == FileKind::Ppt;
+        fn diagrams(shapes: &[Shape]) -> bool { shapes.iter().any(|s|matches!(s.kind,Kind::Chart|Kind::SmartArt) || diagrams(&s.children)) }
+        if ppt && self.pres.slides.iter().any(|s|diagrams(&s.shapes)) { self.note=Some("图表和 SmartArt 请另存为 .pptx / Save charts and SmartArt as .pptx".into()); cx.notify(); return; }
+        let bytes = match self.pres.save_as(kind) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.note = Some(crate::localized_format!("无法保存：{}", "Cannot save: {}", e).into());
+                cx.notify();
+                return;
+            }
+        };
+        let password=self.protection.output_password(kind);
+        let bytes = crate::crypt::seal(bytes, password);
+        if let Err(e) = self.protection.authorize_save(&path, kind) {
+            self.note = Some(e.into());
+            cx.notify();
+            return;
+        }
+        match pureoffice_core::store::write_atomic(&path, &bytes) {
             Ok(()) => {
+                if let Err(e) = self.protection.saved(&path, kind) { self.note = Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()); cx.notify(); return; }
                 self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.path = Some(path);
                 self.dirty = false;
-                // .ppt cannot express our table model: say so where the user saves.
-                self.note = tables.then(|| crate::settings::tr("表格已按行列文本保存（.ppt 不支持表格结构）", "Tables saved as row/column text (.ppt has no table model)").to_string().into());
+                self.note = None;
                 cx.emit(DocViewEvent::Saved);
             }
             Err(e) => self.note = Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()),
@@ -897,52 +1104,41 @@ impl SlidesView {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.gradient_dialog.is_some()||self.shadow_dialog.is_some() {if ev.keystroke.key=="escape" {if self.gradient_dialog.is_some() {self.close_gradient(window,cx);} else {self.close_shadow(window,cx);}cx.stop_propagation();}return;}
         let k = &ev.keystroke;
         let cmd = k.modifiers.platform || (cfg!(not(target_os = "macos")) && k.modifiers.control);
-        if let Some(i) = self.show {
-            let n = self.pres.slides.len();
-            eprintln!("SHOW KEY {:?}", k.key);
-            match k.key.as_str() {
-                "escape" => self.end_show(window, cx),
-                "right" | "down" | "space" | "enter" | "pagedown" => {
-                    if i + 1 < n {
-                        self.show = Some(i + 1);
-                        self.begin_transition(cx);
-                    } else {
-                        self.end_show(window, cx)
-                    }
-                }
-                "left" | "up" | "pageup" | "backspace" => {
-                    self.show = Some(i.saturating_sub(1));
-                    self.begin_transition(cx);
-                }
-                "p" => {
+        if self.show.is_some() {
+            if k.key=="p" {
                     self.presenter = !self.presenter;
                     if self.presenter {
                         self.begin_presenter_clock(cx);
                     }
-                }
-                "home" => {
-                    self.show = Some(0);
-                    self.begin_transition(cx);
-                }
-                "end" => {
-                    self.show = Some(n - 1);
-                    self.begin_transition(cx);
-                }
-                _ => return,
-            }
+            } else if !self.navigate_show(&k.key,window,cx) {return;}
             cx.notify();
             cx.stop_propagation();
             return;
         }
-        if self.editing || self.notes.focus_handle(cx).is_focused(window) {
+        if k.key=="f5" {self.start_show(0,window,cx);cx.stop_propagation();return;}
+        if !presenter::shortcuts_allowed(self.editing,self.has_focused_text_field(window,cx)) {
             return;
         }
         let nudge = 12700 * if k.modifiers.shift { 10 } else { 1 };
         match (k.key.as_str(), cmd) {
+            ("backspace" | "delete", false) if self.curve_mode => self.delete_curve_node(cx),
             ("backspace" | "delete", false) => self.delete_shape(cx),
             ("escape", false) => {
+                if let Some(drag)=self.col_drag.take() {drag.cancel(&mut self.pres,&mut self.dirty);cx.notify();cx.stop_propagation();return;}
+                if self.curve_drag.is_some() {
+                    self.cancel_curve_drag(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.curve_mode {
+                    self.clear_curve_mode();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 // Esc leaves the current group first, then clears the selection.
                 self.group_stack.pop();
                 self.clear_sel();
@@ -962,7 +1158,6 @@ impl SlidesView {
             ("y", true) => self.redo(cx),
             ("d", true) => self.duplicate_slide(cx),
             ("m", true) => self.new_slide(cx),
-            ("f5", _) => self.start_show(0, window, cx),
             (dir @ ("up" | "down" | "left" | "right"), false) => {
                 if self.selected.is_some() {
                     self.checkpoint();
@@ -973,7 +1168,9 @@ impl SlidesView {
                     self.changed(cx);
                 } else {
                     let n = self.pres.slides.len();
-                    self.current = if matches!(dir, "up" | "left") { self.current.saturating_sub(1) } else { (self.current + 1).min(n - 1) };
+                    self.clear_curve_mode();
+                    let current=if matches!(dir, "up" | "left") { self.current.saturating_sub(1) } else { (self.current + 1).min(n - 1) };
+                    if current!=self.current {self.current=current;self.clear_animation_selection();}
                     cx.notify();
                 }
             }
@@ -981,6 +1178,17 @@ impl SlidesView {
         }
         cx.stop_propagation();
     }
+}
+
+impl crate::compatibility::CompatibleSave for SlidesView {
+    fn save_report(&self, path: &std::path::Path) -> pureoffice_opc::compatibility::Report {
+        let kind=FileKind::from_ext(path.extension().and_then(|e|e.to_str()).unwrap_or(""));
+        self.pres.compatibility_report(kind)
+    }
+
+    fn save_pending(&self) -> bool {self.save_pending}
+    fn set_save_pending(&mut self,pending:bool) {self.save_pending=pending;}
+    fn write_approved(&mut self,path:PathBuf,cx:&mut Context<Self>) {self.save_approved(path,cx);}
 }
 
 impl Focusable for SlidesView {
@@ -993,32 +1201,83 @@ impl EventEmitter<DocViewEvent> for SlidesView {}
 
 impl DocView for SlidesView {
     const FAMILY: Family = Family::Slides;
+    fn can_encrypt(&self, _cx: &App) -> bool {
+        self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "pptx" | "pptm" | "potx" | "ppsx"))
+    }
+    fn encrypted(&self, _cx: &App) -> bool { self.protection.encrypted() }
+    fn recovery_sensitive(&self, _cx: &App) -> bool { self.protection.sensitive() }
+    fn set_password(&mut self, password: Option<String>, cx: &mut Context<Self>) {
+        if self.protection.password() != password.as_deref() {
+            self.protection.set_password(password);
+            self.dirty = true;
+            cx.emit(DocViewEvent::Changed);
+            cx.notify();
+        }
+    }
+    fn modal_open(&self, _cx: &App) -> bool { self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.show.is_some() }
 
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let blank = || crate::settings::tr("演示文稿1", "Presentation 1").to_string();
         match open {
-            DocOpen::File(p) => {
+            DocOpen::File(_) | DocOpen::DecryptedFile { .. } => {
+                let (p, opened) = match crate::office::read_docopen_file(open) {
+                    Ok(file) => file,
+                    Err(e) => { let mut v = Self::build(Presentation::new(), None, blank(), window, cx); v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into()); return v; }
+                };
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank);
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
-                let read = |b: Vec<u8>| match pureoffice_opc::sniff(&b, &ext) {
-                    pureoffice_opc::FileKind::Ppt | pureoffice_opc::FileKind::Dps => pureoffice_slides::ppt::import(&b).map(|p| (p, false)),
-                    k => Presentation::open(&b).map(|p| (p, k == pureoffice_opc::FileKind::Ppsx)),
-                };
-                match std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| read(b).map_err(|e| e.to_string())) {
-                    Ok((pres, show)) => {
-                        // .dps saves as .ppt (same format, PowerPoint's name).
-                        let keep = !ext.eq_ignore_ascii_case("dps");
-                        let mut v = Self::build(pres, keep.then(|| p.clone()), name, window, cx);
-                        if show {
-                            v.show = Some(0);
+                {
+                    let bytes = opened.bytes.as_slice();
+                    let decrypted = opened.protected_origin.is_some();
+                        let kind = opened.kind.unwrap_or_else(|| pureoffice_opc::sniff(bytes, &ext));
+                        let loaded: Result<(Presentation, bool, Option<Vec<String>>), String> = match kind {
+                            pureoffice_opc::FileKind::Ppt | pureoffice_opc::FileKind::Dps => pureoffice_slides::ppt::import(bytes).map(|pres| (pres, false, None)).map_err(|e| e.to_string()),
+                            pureoffice_opc::FileKind::Odp => pureoffice_slides::odp::import(bytes).map(|(pres, warnings)| (pres, false, Some(warnings))),
+                            pureoffice_opc::FileKind::Potx => Presentation::open(bytes).map(|mut pres| {
+                                pres.copy_from_template();
+                                (pres, false, None)
+                            }).map_err(|e| e.to_string()),
+                            k => Presentation::open(bytes).map(|pres| (pres, k == pureoffice_opc::FileKind::Ppsx, None)).map_err(|e| e.to_string()),
+                        };
+                        let converted = matches!(kind, pureoffice_opc::FileKind::Odp | pureoffice_opc::FileKind::Potx);
+                        let converted_title = || {
+                            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Presentation".into());
+                            format!("{stem}.pptx")
+                        };
+                        match loaded {
+                            Ok((pres, show, warnings)) => {
+                                // .dps saves as .ppt (same format, PowerPoint's name).
+                                let keep = !converted && !ext.eq_ignore_ascii_case("dps");
+                                let title = if converted { converted_title() } else { name };
+                                let mut v = Self::build(pres, keep.then(|| p.clone()), title, window, cx);
+                                v.protection = crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
+                                if show {
+                                    v.show = Some(0);
+                                }
+                                if kind == pureoffice_opc::FileKind::Odp {
+                                    let mut note = vec![crate::settings::tr("兼容模式：ODP 已导入为新的 PPTX 副本，原文件不会被覆盖。", "Compatibility mode: ODP was imported as a new PPTX copy; the source will not be overwritten.").to_string()];
+                                    if let Some(warnings) = warnings {
+                                        note.extend(warnings.iter().take(8).cloned());
+                                        if warnings.len() > 8 {
+                                            note.push(format!("…and {} more import warnings", warnings.len() - 8));
+                                        }
+                                    }
+                                    v.note = Some(note.join(" · ").into());
+                                } else if kind == pureoffice_opc::FileKind::Potx {
+                                    v.note = Some(crate::settings::tr("模板已作为新演示文稿打开；原 POTX 不会被修改。", "Template opened as a new presentation copy; the original POTX is unchanged.").into());
+                                } else if decrypted {
+                                    v.note = Some(crate::crypt::opened_note().into());
+                                }
+                                v
+                            }
+                            Err(e) => {
+                                let title = if converted { converted_title() } else { name };
+                                let mut v = Self::build(Presentation::new(), None, title, window, cx);
+                                v.protection = crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
+                                v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into());
+                                v
+                            }
                         }
-                        v
-                    }
-                    Err(e) => {
-                        let mut v = Self::build(Presentation::new(), None, name, window, cx);
-                        v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into());
-                        v
-                    }
                 }
             }
             DocOpen::Backup(meta, bytes) => {
@@ -1043,43 +1302,66 @@ impl DocView for SlidesView {
     }
 
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.save_pending {return;}
+        if self.gradient_pending(cx) {return;}
         self.end_edit(window, cx);
-        if !as_copy && let Some(p) = self.path.clone() {
-            return self.save_to(p, cx);
+        if self.editing { return; }
+        let protected_target=self.path.as_ref().is_some_and(|p|self.protection.is_protected_path(p)&&self.protection.output_password(FileKind::from_ext(p.extension().and_then(|e|e.to_str()).unwrap_or(""))).is_none());
+        if !as_copy && !protected_target && let Some(p) = self.path.clone() {
+            return self.save_to(p, window, cx);
         }
         let stem = self.title.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| self.title.clone());
-        let rx = crate::transfer::save_path(&format!("{stem}.pptx"), cx);
+        let ext=if self.pres.has_macros() {"pptm"} else {"pptx"};
+        let rx = crate::transfer::save_path(&format!("{stem}.{ext}"), cx);
         cx.spawn_in(window, async move |this, cx| {
-            let Some(path) = rx.await else { return };
-            this.update(cx, |v, cx| v.save_to(path, cx)).ok();
+            let path = rx.await;
+            this.update_in(cx, |v, window, cx| {
+                if let Some(path)=path {v.save_to(path, window, cx);}
+                crate::office::restore_editor_focus(window,cx.entity_id(),cx);
+            }).ok();
         })
         .detach();
     }
 
     fn command(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
-        if let DocCommand::ExportPdf = command {
-            let stem = self.title.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| self.title.clone());
-            crate::export_pdf::save(format!("{stem}.pdf"), crate::export_pdf::slides_doc(&self.pres), window, cx);
+        if self.gradient_pending(cx) {return;}
+        let history_allowed=history::command_allowed(
+            self.show.is_some(),
+            self.editing,
+            self.has_focused_text_field(window,cx),
+            self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some(),
+        );
+        match command {
+            DocCommand::Undo if history_allowed=>self.undo(cx),
+            DocCommand::Redo if history_allowed=>self.redo(cx),
+            DocCommand::ExportPdf=> {
+                self.end_edit(window,cx); if self.editing { return; }
+                let stem = self.title.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| self.title.clone());
+                crate::export_pdf::save(format!("{stem}.pdf"), crate::export_pdf::slides_doc(&self.pres), window, cx);
+            }
+            _=>{}
         }
     }
 
     /// 打印预览: the same paint ops as ExportPdf, as bytes.
-    fn pdf_bytes(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Vec<u8>> {
+    fn pdf_bytes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Vec<u8>> {
+        if self.gradient_pending(cx) {return None;}
+        self.end_edit(window,cx); if self.editing { return None; }
         pureoffice_core::pdf::render(&crate::export_pdf::slides_doc(&self.pres)).ok()
     }
 
     fn ribbon(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        Some(crate::ribbon::render(&ribbon::ribbon(), self, window, cx))
+        let ribbon=crate::ribbon::render(&ribbon::ribbon(),self,window,cx);
+        Some(div().relative().child(ribbon).when(self.gradient_dialog.is_some()||self.shadow_dialog.is_some(),|d|d.child(div().absolute().inset_0().bg(fluent::surface().opacity(0.5)).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()))).into_any_element())
     }
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
-        let mut p = Presentation::open(&self.pres.pkg.write()).ok()?;
-        p.slides = self.pres.slides.clone();
-        Some(p.save())
+        if self.protection.sensitive() { return None; }
+        self.col_drag.as_ref().map_or(&self.pres,|d|&d.before).clone().save().ok()
     }
 
     fn backup_ext(&self) -> &'static str {
-        "pptx"
+        if self.pres.has_macros() {"pptm"} else {"pptx"}
     }
 
     fn status_items(&self, _cx: &App) -> Vec<SharedString> {
@@ -1089,6 +1371,7 @@ impl DocView for SlidesView {
     }
 
     fn kind_label(&self, _cx: &App) -> &'static str {
+        if self.pres.has_macros() {return "PPTM";}
         match self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
             Some("ppt") => "PPT",
             Some("ppsx") => "PPSX",
@@ -1102,6 +1385,7 @@ impl DocView for SlidesView {
     }
 
     fn run_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show.is_some()||self.gradient_pending(cx) {return;}
         ribbon::ribbon().run(id, self, window, cx)
     }
 }
@@ -1112,74 +1396,33 @@ impl Render for SlidesView {
         let (sw, sh) = (self.pres.size.0 as f32, self.pres.size.1 as f32);
         // Slideshow: the slide fitted to the whole window on black.
         if let Some(i) = self.show {
-            let s = (f32::from(vp.width) / sw).min(f32::from(vp.height) / sh);
-            let slide = draw::slide(self, i, s, false);
-            let (sw_px, sh_px) = (sw * s, sh * s);
-            let kind = self.pres.slides.get(i).map(|s| s.transition).unwrap_or_default();
-            let progress = self.show_anim.and_then(|(k, started, dur)| (k == kind.kind).then(|| (started.elapsed().as_secs_f32() / dur).clamp(0., 1.)));
-            use pureoffice_slides::Direction;
-            let slide = match (kind.kind, progress) {
-                (TransitionKind::Fade, Some(p)) => div().w(px(sw_px)).h(px(sh_px)).opacity(p).child(slide).into_any_element(),
-                // 擦除: a black mask shrinks as the new slide is revealed.
-                (TransitionKind::Wipe, Some(p)) => {
-                    let (dx, dy, mw, mh, mx, my): (f32, f32, f32, f32, f32, f32) = match kind.dir {
-                        Direction::Left => (0., 0., sw_px * (1. - p), sh_px, sw_px * p, 0.),
-                        Direction::Right => (-sw_px * (1. - p), 0., sw_px * (1. - p), sh_px, 0., 0.),
-                        Direction::Up => (0., 0., sw_px, sh_px * (1. - p), 0., sh_px * p),
-                        Direction::Down => (0., -sh_px * (1. - p), sw_px, sh_px * (1. - p), 0., 0.),
-                    };
-                    div()
-                        .w(px(sw_px)).h(px(sh_px)).overflow_hidden()
-                        .child(div().w(px(sw_px)).h(px(sh_px)).relative().left(px(dx)).top(px(dy)).child(slide))
-                        .child(div().absolute().left(px(mx)).top(px(my)).w(px(mw)).h(px(mh)).bg(gpui::black()))
-                        .into_any_element()
-                }
-                // 推进: the new slide slides in from the direction's opposite edge.
-                (TransitionKind::Push, Some(p)) => {
-                    let (dx, dy) = match kind.dir {
-                        Direction::Left => (sw_px * (1. - p), 0.),
-                        Direction::Right => (-sw_px * (1. - p), 0.),
-                        Direction::Up => (0., sh_px * (1. - p)),
-                        Direction::Down => (0., -sh_px * (1. - p)),
-                    };
-                    div()
-                        .w(px(sw_px)).h(px(sh_px)).overflow_hidden()
-                        .child(div().w(px(sw_px)).h(px(sh_px)).relative().left(px(dx)).top(px(dy)).child(slide))
-                        .into_any_element()
-                }
-                _ => div().w(px(sw_px)).h(px(sh_px)).child(slide).into_any_element(),
-            };
+            let slide=self.playback_frame(i,vp);
             if self.presenter {
                 // 演讲者视图: current slide | notes + next preview + clock.
                 let notes = self.pres.slides.get(i).map(|s| s.notes.clone()).unwrap_or_default();
-                let next = (i + 1 < self.pres.slides.len()).then(|| self.pres.slides[i + 1].clone());
+                let next = (i + 1 < self.pres.slides.len()).then_some(i+1);
                 let elapsed = self.show_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                 let clock = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
                 // The presenter slide fits the left 68%; the panel takes the rest.
                 let s2 = (f32::from(vp.width) * 0.68 / sw).min(f32::from(vp.height) / sh);
                 let (lw, lh) = (sw * s2, sh * s2);
-                let left = div().flex_1().h_full().flex().items_center().justify_center().child(div().w(px(lw)).h(px(lh)).child(draw::slide(self, i, s2, false)));
+                let left = div().flex_1().h_full().flex().items_center().justify_center().child(div().w(px(lw)).h(px(lh)).child(draw::playback(self, i, s2)))
+                    .on_mouse_down(MouseButton::Left,cx.listener(|v,_,w,cx| {w.focus(&v.focus);v.navigate_show("right",w,cx);}));
                 let mut right = div().w(px(f32::from(vp.width) * 0.32)).h_full().flex().flex_col().gap(px(12.)).p(px(18.)).bg(rgb(0x1E1E1E));
                 right = right
                     .child(div().text_size(px(26.)).text_color(gpui::white()).child(clock))
-                    .child(div().text_size(px(13.)).text_color(rgb(0xAAAAAA)).child(crate::settings::tr("演讲者视图 · 按 P 退出", "Presenter view · press P to exit")))
+                    .child(div().text_size(px(13.)).text_color(rgb(0xAAAAAA)).child(if self.audience.is_some() {crate::settings::tr("独立放映窗口 · Esc 结束", "Separate output · Esc to end")} else {crate::settings::tr("演讲者视图 · 按 P 退出", "Presenter view · press P to exit")}))
+                    .child(div().flex().flex_wrap().gap(px(4.))
+                        .child(presenter_button("presenter-prev",crate::settings::tr("上一张","Previous")).on_click(cx.listener(|v,_,w,cx| {v.navigate_show("left",w,cx);})))
+                        .child(presenter_button("presenter-next",crate::settings::tr("下一张","Next")).on_click(cx.listener(|v,_,w,cx| {v.navigate_show("right",w,cx);})))
+                        .child(presenter_button("presenter-end",crate::settings::tr("结束放映","End show")).on_click(cx.listener(|v,_,w,cx|v.end_show(w,cx)))))
                     .child(div().id("presenter-notes").flex_1().min_h_0().overflow_y_scroll().text_size(px(15.)).line_height(px(22.)).text_color(gpui::white()).child(if notes.is_empty() { crate::settings::tr("此页没有备注", "No notes for this slide").to_string() } else { notes }))
                     .child(div().text_size(px(12.)).text_color(rgb(0xAAAAAA)).child(crate::settings::tr("下一张", "Next slide")))
-                    .children(next.map(|n| {
-                        let mut nx = self.current;
-                        if let Some(pos) = self.pres.slides.iter().position(|s| s.part == n.part) { nx = pos; }
+                    .children(next.map(|nx| {
                         let s2 = (f32::from(vp.width) * 0.28) / sw;
                         div().w(px(sw * s2)).h(px(sh * s2)).child(draw::slide(self, nx, s2, false))
                     }));
-                let presenter = div().size_full().bg(gpui::black()).flex().child(left).child(right).on_mouse_down(MouseButton::Left, cx.listener(|v, _, _, cx| {
-                    // A click still advances, like a clicker.
-                    let n = v.pres.slides.len();
-                    if let Some(i) = v.show && i + 1 < n {
-                        v.show = Some(i + 1);
-                        v.begin_transition(cx);
-                        cx.notify();
-                    }
-                }));
+                let presenter = div().size_full().bg(gpui::black()).flex().child(left).child(right);
                 return div()
                     .size_full()
                     .track_focus(&self.focus)
@@ -1194,15 +1437,7 @@ impl Render for SlidesView {
                 .items_center()
                 .justify_center()
                 .on_mouse_down(MouseButton::Left, cx.listener(|v, _, window, cx| {
-                    let n = v.pres.slides.len();
-                    match v.show {
-                        Some(i) if i + 1 < n => {
-                            v.show = Some(i + 1);
-                            v.begin_transition(cx);
-                        }
-                        _ => v.end_show(window, cx),
-                    }
-                    cx.notify();
+                    v.navigate_show("right",window,cx);
                 }))
                 .child(slide);
             return div()
@@ -1213,12 +1448,12 @@ impl Render for SlidesView {
                 .into_any_element();
         }
         // Canvas scale: fit the slide in the pane with a margin.
-        let pane_w = f32::from(vp.width) - RAIL_W - 64.;
+        let pane_w = f32::from(vp.width) - RAIL_W - 64. - if self.animation.pane {280.}else{0.};
         let pane_h = f32::from(vp.height) - crate::ribbon::TOTAL_H - 40. - 26. - 64. - NOTES_H;
         self.scale = (pane_w / sw).min(pane_h / sh).max(0.00001);
         let scale = self.scale;
         let n = self.pres.slides.len();
-        self.current = self.current.min(n - 1);
+        let current=self.current.min(n-1);if current!=self.current {self.current=current;self.clear_animation_selection();}
         if self.notes_for != Some(self.current) {
             let t = self.pres.slides[self.current].notes.clone();
             self.notes.update(cx, |f, cx| f.set_text(&t, cx));
@@ -1238,7 +1473,9 @@ impl Render for SlidesView {
                     .cursor_pointer()
                     .on_click(cx.listener(move |v, _, window, cx| {
                         v.end_edit(window, cx);
-                        v.current = i;
+                        if v.editing { return; }
+                        v.clear_curve_mode();
+                        if v.current!=i {v.current=i;v.clear_animation_selection();}
                         v.selected = None;
                         window.focus(&v.focus);
                         cx.notify();
@@ -1284,10 +1521,7 @@ impl Render for SlidesView {
             );
             canvas = canvas.child(div().absolute().left(px(x + w - HANDLE / 2.)).top(px(y + h - HANDLE / 2.)).size(px(HANDLE)).bg(gpui::white()).border_1().border_color(accent).cursor(CursorStyle::ResizeUpLeftDownRight));
             if self.editing && let Some((_, er, ec)) = self.edit_cell {
-                let rows = sel.table.len().max(1);
-                let cols = sel.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-                let (cw, ch) = (w / cols as f32, h / rows as f32);
-                let (cx0, cy0) = (x + cw * ec as f32, y + ch * er as f32);
+                let (cx0,cy0,cw,ch)=sel.cell_rect(er,ec).unwrap_or((sel.x,sel.y,sel.w,sel.h));let (cx0,cy0,cw,ch)=(cx0 as f32*scale,cy0 as f32*scale,cw as f32*scale,ch as f32*scale);
                 canvas = canvas.child(div().absolute().left(px(cx0)).top(px(cy0)).w(px(cw)).h(px(ch)).p(px(4.)).bg(gpui::white().opacity(0.97)).border_2().border_color(accent).child(self.field.clone()));
             } else if self.editing {
                 let t = sel.text.as_ref();
@@ -1299,6 +1533,27 @@ impl Render for SlidesView {
                 canvas = canvas.child(div().absolute().left(px(x)).top(px(y)).w(px(w.max(80.))).min_h(px(h)).p(px(6.)).bg(gpui::white().opacity(0.96)).border_2().border_color(accent).child(self.field.clone()));
             }
         }
+        if self.curve_mode
+            && let Some(sel) = self.selected.and_then(|i| self.active_shape(i))
+            && let Some(g) = &sel.freeform
+        {
+            let guides = freeform::guides(g, sel, scale);
+            canvas = canvas.child(gpui::canvas(|_, _, _| {}, move |b, _, window, _| {
+                let mut p = PathBuilder::stroke(px(1.));
+                for (a, z) in guides {
+                    p.move_to(point(b.origin.x + px(a.0), b.origin.y + px(a.1)));
+                    p.line_to(point(b.origin.x + px(z.0), b.origin.y + px(z.1)));
+                }
+                if let Ok(path) = p.build() { window.paint_path(path, accent); }
+            }).absolute().top_0().left_0().size_full());
+            for (h, (x, y)) in freeform::handles(g, sel, scale) {
+                let size = HANDLE;
+                let selected = self.curve_handle.is_some_and(|selected| (selected.path, selected.segment, selected.point) == (h.path, h.segment, h.point));
+                let mut el = div().absolute().left(px(x - size / 2.)).top(px(y - size / 2.)).size(px(size)).bg(if selected { accent } else { gpui::white() }).border_1().border_color(accent);
+                if !h.control { el = el.rounded(px(size / 2.)); }
+                canvas = canvas.child(el);
+            }
+        }
         let origin = std::rc::Rc::new(std::cell::Cell::new(point(px(0.), px(0.))));
         let (o1, o2, o3) = (origin.clone(), origin.clone(), origin);
         let canvas = canvas
@@ -1307,22 +1562,56 @@ impl Render for SlidesView {
                 let o = o2.get();
                 let (mx, my) = (f32::from(ev.position.x - o.x), f32::from(ev.position.y - o.y));
                 let s = v.scale;
+                if v.curve_mode {
+                    if let Some(shape) = v.selected.and_then(|i| v.active_shape(i)).cloned()
+                        && let Some(g) = &shape.freeform
+                    {
+                        let handle = freeform::hit(g, &shape, s, (mx, my), HANDLE * 1.6);
+                        if let Some(handle) = handle {
+                            v.end_edit(window, cx);
+                            if v.editing { return; }
+                            v.curve_handle = Some(handle);
+                            v.curve_drag = Some(freeform::Drag { before: v.pres.clone(), was_dirty: v.dirty, handle });
+                            window.focus(&v.focus);
+                        } else {
+                            let local = freeform::inverse_point(&shape, (mx, my), s);
+                            if local.0 < 0. || local.0 > 1. || local.1 < 0. || local.1 > 1. {
+                                v.clear_curve_mode();
+                            } else {
+                                v.curve_handle = None;
+                                window.focus(&v.focus);
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        if v.curve_mode {
+                            window.focus(&v.focus);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    if v.curve_mode {
+                        v.note = Some(crate::settings::tr("此自定义形状的曲线格式暂不支持编辑", "This custom curve format is not supported for editing").into());
+                        cx.notify();
+                        return;
+                    }
+                }
                 // The 旋转手柄 (a circle above the selection) first.
                 if let Some(shape) = v.selected.and_then(|i| v.active_shape(i)).cloned() {
                     let (rx, ry) = Self::rotate_handle(&shape, s);
                     if (mx - rx).powi(2) + (my - ry).powi(2) <= (HANDLE * 1.6).powi(2) {
-                        let (ccx, ccy) = ((shape.x + shape.w / 2) as f32 * s, (shape.y + shape.h / 2) as f32 * s);
-                        let start_angle = (my - ccy).atan2(mx - ccx);
+                        v.end_edit(window,cx); if v.editing { return; }
                         v.checkpoint();
-                        v.drag = Some(Drag::Rotate { center: point(px(ccx), px(ccy)), start_angle, orig: shape.rot });
+                        v.drag = Some(Drag::rotation(&shape,s,o,ev.position));
                         window.focus(&v.focus);
                         return;
                     }
                 }
                 // The resize handle of the current selection.
-                if let Some((sx, sy, sw, sh)) = v.selected.and_then(|i| v.pres.slides[v.current].shapes.get(i)).map(|t| (t.x, t.y, t.w, t.h)) {
+                if let Some((sx, sy, sw, sh)) = v.selected.and_then(|i| v.active_shape(i)).map(|t| (t.x, t.y, t.w, t.h)) {
                     let (hx, hy) = ((sx + sw) as f32 * s, (sy + sh) as f32 * s);
                     if (mx - hx).abs() <= HANDLE && (my - hy).abs() <= HANDLE {
+                        v.end_edit(window,cx); if v.editing { return; }
                         v.checkpoint();
                         v.drag = Some(Drag::Resize { start: ev.position, orig: (sw, sh) });
                         return;
@@ -1334,17 +1623,19 @@ impl Render for SlidesView {
                 if let Some((row, col, edge)) = v.table_hit(ex, ey) {
                     let (id, cols) = v
                         .selected
-                        .and_then(|i| v.pres.slides[v.current].shapes.get(i))
+                        .and_then(|i| v.active_shape(i))
                         .map(|s| (s.id, s.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1)))
                         .unwrap_or((0, 1));
                     if let Some(c) = edge {
+                        v.end_edit(window,cx);if v.editing {return;}
                         v.tcell = (row, col);
-                        v.col_drag = Some((v.selected.unwrap(), c as i64, f32::from(ev.position.x)));
+                        let mut path=v.group_stack.clone();path.push(v.selected.unwrap());v.col_drag=table_history::Drag::new(&v.pres,v.dirty,v.current,path,c,f32::from(ev.position.x),v.scale);
                         window.focus(&v.focus);
                         return;
                     }
                     v.tcell = (row, col);
-                    v.cell_sel = Some((id, row, col, row, col));
+                    let (r0,c0)=if ev.modifiers.shift {v.cell_sel.filter(|s|s.0==id).map(|s|(s.1,s.2)).unwrap_or((row,col))}else{(row,col)};
+                    v.cell_sel = Some((id, r0, c0, row, col));
                     v.cell_drag = true;
                     v.extra_sel.clear();
                     if ev.click_count >= 2 {
@@ -1357,9 +1648,15 @@ impl Render for SlidesView {
                     cx.notify();
                     return;
                 }
-                let hit = v.active_shapes().iter().rposition(|sh| ex >= sh.x - tol && ex <= sh.x + sh.w + tol && ey >= sh.y - tol && ey <= sh.y + sh.h + tol);
+                let hit = v.active_shapes().iter().rposition(|sh| {
+                    if sh.kind==Kind::Shape&&sh.rot.rem_euclid(360.).abs()>0.01 {
+                        let (x,y)=freeform::inverse_point(sh,(mx,my),s);let (tx,ty)=(tol as f32/sh.w.max(1) as f32,tol as f32/sh.h.max(1) as f32);
+                        x>=-tx&&x<=1.+tx&&y>=-ty&&y<=1.+ty
+                    } else {ex>=sh.x-tol&&ex<=sh.x+sh.w+tol&&ey>=sh.y-tol&&ey<=sh.y+sh.h+tol}
+                });
                 if let (Some(i), true) = (hit, ev.modifiers.shift) {
                     v.end_edit(window, cx);
+                    if v.editing { return; }
                     v.toggle_sel(i);
                     window.focus(&v.focus);
                     cx.notify();
@@ -1369,6 +1666,7 @@ impl Render for SlidesView {
                     return;
                 }
                 v.end_edit(window, cx);
+                if v.editing { return; }
                 if hit.is_none() {
                     // An empty spot starts a 框选.
                     v.clear_sel();
@@ -1380,16 +1678,17 @@ impl Render for SlidesView {
                 }
                 v.extra_sel.clear();
                 v.cell_sel = None;
+                v.clear_curve_mode();
                 v.selected = hit;
-                if let Some(sh) = hit.map(|i| &v.pres.slides[v.current].shapes[i]) {
+                if let Some(sh) = hit.and_then(|i| v.active_shape(i)) {
                     if ev.click_count >= 2 {
                         let kind = sh.kind.clone();
-                        let (sx, sy, sw2, sh2) = (sh.x, sh.y, sh.w.max(1), sh.h.max(1));
                         let rows = sh.table.len().max(1);
                         let cols = sh.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
                         let at = hit.unwrap();
                         eprintln!("DCLICK table at {at} size {rows}x{cols}");
-                        if kind == Kind::Group {
+                        if kind == Kind::Group && v.active_shape(at).is_some_and(|s|s.diagram_parts.is_none()) {
+                            v.clear_curve_mode();
                             v.group_stack.push(at);
                             v.clear_sel();
                             v.cell_sel = None;
@@ -1398,10 +1697,7 @@ impl Render for SlidesView {
                             return;
                         }
                         if kind == Kind::Table {
-                            let rx = ((ex - sx) as f32 / sw2 as f32).clamp(0., 1.);
-                            let ry = ((ey - sy) as f32 / sh2 as f32).clamp(0., 1.);
-                            let row = ((ry * rows as f32) as usize).min(rows - 1);
-                            let col = ((rx * cols as f32) as usize).min(cols - 1);
+                            let (row,col)=sh.cell_at(ex,ey).unwrap_or((0,0));
                             v.begin_table_cell(at, row, col, window, cx);
                         } else {
                             v.begin_edit(window, cx);
@@ -1417,45 +1713,41 @@ impl Render for SlidesView {
             }))
             .on_mouse_move(cx.listener(move |v, ev: &MouseMoveEvent, _, cx| {
                 let _ = o3.get();
+                if let Some(handle) = v.curve_drag.as_ref().map(|d| d.handle) {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        v.finish_curve_drag();
+                        cx.notify();
+                        return;
+                    }
+                    let o = o3.get();
+                    let (mx, my) = (f32::from(ev.position.x - o.x), f32::from(ev.position.y - o.y));
+                    let scale = v.scale;
+                    let moved = if let Some(sh) = v.shape_mut() {
+                        let pos = freeform::inverse_point(sh, (mx, my), scale);
+                        let moved = sh.freeform.as_mut().is_some_and(|g| g.move_handle(handle, pos));
+                        if moved { sh.restyled = true; sh.dirty = true; }
+                        moved
+                    } else { false };
+                    if moved { v.note = None; v.changed(cx); }
+                    return;
+                }
                 if v.cell_drag
                     && let (Some(sel), Some(sh)) = (v.cell_sel, v.selected.and_then(|i| v.active_shape(i)).cloned())
                 {
                     let o = o3.get();
                     let (mx, my) = (f32::from(ev.position.x - o.x), f32::from(ev.position.y - o.y));
                     let (ex, ey) = ((mx / v.scale) as i64, (my / v.scale) as i64);
-                    let rows = sh.table.len().max(1);
-                    let cols = sh.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-                    let rx = ((ex - sh.x) as f32 / sh.w.max(1) as f32).clamp(0., 1.);
-                    let ry = ((ey - sh.y) as f32 / sh.h.max(1) as f32).clamp(0., 1.);
-                    let r1 = ((ry * rows as f32) as usize).min(rows - 1);
-                    let c1 = ((rx * cols as f32) as usize).min(cols - 1);
-                    if sel.4 != r1 || sel.3 != c1 {
+                    let ex=ex.clamp(sh.x,sh.x+sh.w.max(0));let ey=ey.clamp(sh.y,sh.y+sh.h.max(0));let (r1,c1)=sh.cell_at(ex,ey).unwrap_or((sel.1,sel.2));
+                    if sel.3 != r1 || sel.4 != c1 {
                         v.cell_sel = Some((sel.0, sel.1, sel.2, r1, c1));
                         v.tcell = (r1, c1);
                         cx.notify();
                     }
                     return;
                 }
-                if let Some((ix, col, start_x)) = v.col_drag {
-                    let dx = (f32::from(ev.position.x) - start_x) / v.scale.max(1e-9);
-                    if dx.abs() > 0.5
-                        && let Some(s) = v.pres.slides[v.current].shapes.get_mut(ix)
-                    {
-                        let cols = s.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-                        let mut widths = Self::table_widths(s, cols);
-                        let (a, b) = (widths[col as usize], widths[((col as usize) + 1).min(cols - 1)]);
-                        let total = (a + b).max(2);
-                        let min = 12700 * 8;
-                        let na = (a + dx as i64).clamp(min, total - min);
-                        widths[col as usize] = na;
-                        if (col as usize) + 1 < cols {
-                            widths[col as usize + 1] = total - na;
-                        }
-                        s.table_cols = widths;
-                        s.dirty = true;
-                        v.col_drag = Some((ix, col, f32::from(ev.position.x)));
-                        v.changed(cx);
-                    }
+                if let Some(drag)=v.col_drag.as_ref() {
+                    if ev.pressed_button!=Some(MouseButton::Left) {if v.finish_col_drag() {v.changed(cx);}return;}
+                    if drag.update(&mut v.pres,f32::from(ev.position.x)) {cx.notify();}
                     return;
                 }
                 if let Some((start, _)) = v.marquee {
@@ -1464,10 +1756,7 @@ impl Render for SlidesView {
                     return;
                 }
                 let Some(d) = v.drag else { return };
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    v.drag = None;
-                    return;
-                }
+                if ev.pressed_button != Some(MouseButton::Left) { v.drag = None; return; }
                 let s = v.scale;
                 let Some(sh) = v.shape_mut() else { return };
                 match d {
@@ -1479,19 +1768,13 @@ impl Render for SlidesView {
                         sh.w = (orig.0 + (f32::from(ev.position.x - start.x) / s) as i64).max(12700 * 4);
                         sh.h = (orig.1 + (f32::from(ev.position.y - start.y) / s) as i64).max(12700 * 4);
                     }
-                    Drag::Rotate { center, start_angle, orig } => {
-                        let now = (f32::from(ev.position.y) - f32::from(center.y)).atan2(f32::from(ev.position.x) - f32::from(center.x));
-                        let mut deg = orig + (now - start_angle).to_degrees();
-                        if ev.modifiers.shift {
-                            deg = (deg / 15.).round() * 15.;
-                        }
-                        sh.rot = deg.rem_euclid(360.);
-                    }
+                    Drag::Rotate {..} => sh.rot=d.degrees(ev.position,ev.modifiers.shift).unwrap_or(sh.rot),
                 }
                 sh.dirty = true;
                 v.changed(cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|v, ev, _, cx| {
+                if v.curve_drag.is_some() { v.finish_curve_drag(); cx.notify(); return; }
                 if let Some((a, b)) = v.marquee.take() {
                     eprintln!("MARQUEE up {:?} {:?} origin {:?} scale {}", a, b, v.marquee_origin, v.scale);
                     // 框选: everything the rubber band touches.
@@ -1515,17 +1798,22 @@ impl Render for SlidesView {
                 }
                 let _ = ev;
                 v.cell_drag = false;
-                if v.col_drag.take().is_some() {
+                if v.col_drag.is_some() {
+                    if v.finish_col_drag() {v.changed(cx);}
                     cx.notify();
                     return;
                 }
                 if v.drag.take().is_some() {
                     // A click without movement leaves an empty undo step; drop it.
-                    if v.undo.last().is_some_and(|u| u.len() == v.pres.slides.len() && slides_equal(u, &v.pres.slides)) {
+                    if v.undo.last().is_some_and(|u| u.slides.len() == v.pres.slides.len() && slides_equal(&u.slides, &v.pres.slides)) {
                         v.undo.pop();
                     }
                     cx.notify();
                 }
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, cx| {
+                if v.finish_col_drag() {v.changed(cx);}
+                if v.curve_drag.is_some() { v.finish_curve_drag(); cx.notify(); }
             }));
         div()
             .size_full()
@@ -1533,6 +1821,7 @@ impl Render for SlidesView {
             .track_focus(&self.focus)
             .key_context("Slides")
             .on_key_down(cx.listener(Self::on_key))
+            .relative()
             .child(rail)
             .child(
                 div()
@@ -1557,12 +1846,23 @@ impl Render for SlidesView {
                             .child(self.notes.clone()),
                     ),
             )
+            .when(self.animation.pane,|d|d.child(self.animation_pane(cx)))
+            .when(self.gradient_dialog.is_some(),|d|d.child(self.gradient_dialog_el(cx)))
+            .when(self.shadow_dialog.is_some(),|d|d.child(self.shadow_dialog_el(cx)))
             .into_any_element()
     }
 }
 
 fn slides_equal(a: &[Slide], b: &[Slide]) -> bool {
-    a.iter().zip(b).all(|(x, y)| x.shapes.len() == y.shapes.len() && x.shapes.iter().zip(&y.shapes).all(|(p, q)| (p.x, p.y, p.w, p.h) == (q.x, q.y, q.w, q.h) && p.text == q.text && p.fill == q.fill && p.line == q.line && p.rot == q.rot))
+    fn shape_equal(p: &Shape, q: &Shape) -> bool {
+        (p.x, p.y, p.w, p.h) == (q.x, q.y, q.w, q.h)
+            && p.text == q.text && p.fill == q.fill && p.line == q.line && p.rot == q.rot
+            && p.table==q.table&&p.table_cols==q.table_cols&&p.table_rows==q.table_rows&&p.table_cells==q.table_cells&&p.table_losses==q.table_losses
+            && p.fill_grad==q.fill_grad&&p.shadow==q.shadow&&p.shadow_changed==q.shadow_changed&&p.flip_h==q.flip_h&&p.flip_v==q.flip_v
+            && p.path == q.path && p.freeform == q.freeform && p.children.len() == q.children.len()
+            && p.children.iter().zip(&q.children).all(|(a, b)| shape_equal(a, b))
+    }
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.animations.effects==y.animations.effects&&x.animations.warnings==y.animations.warnings&&x.shapes.len() == y.shapes.len() && x.shapes.iter().zip(&y.shapes).all(|(p, q)| shape_equal(p, q)))
 }
 
 /// Records the canvas origin each paint (mouse positions are window-based).
@@ -1576,4 +1876,28 @@ fn hex(v: u32) -> Hsla {
 
 pub(crate) fn rgb_of(c: u32) -> Hsla {
     rgb(c & 0xFFFFFF).into()
+}
+
+/// A button on the presenter view's dark panel.
+fn presenter_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div().id(id).h(px(32.)).px(px(14.)).flex().items_center().rounded(px(4.)).cursor_pointer().text_size(px(13.)).text_color(gpui::white()).bg(hsla(0., 0., 1., 0.1)).hover(|s| s.bg(hsla(0., 0., 1., 0.18))).active(|s| s.bg(hsla(0., 0., 1., 0.24))).child(label)
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::Drag;
+    use gpui::{point, px};
+    use pureoffice_slides::Shape;
+    #[test]
+    fn rotation_drag_uses_window_coordinates_at_any_canvas_origin() {
+        let mut shape=Shape::new(1,"Text","rect",(100,100,200,100));
+        for origin in [point(px(0.),px(0.)),point(px(300.),px(200.))] {for scale in [1.,0.6] {for angle in [0_f32,90.,270.] {
+            shape.rot=angle;
+            let center=origin+point(px(200.*scale),px(150.*scale));
+            let at=|a:f32|center+point(px(a.to_radians().sin()*70.),px(-a.to_radians().cos()*70.));
+            let drag=Drag::rotation(&shape,scale,origin,at(angle));
+            assert!((drag.degrees(at(angle+45.),false).unwrap()-(angle+45.).rem_euclid(360.)).abs()<0.001);
+            assert!((drag.degrees(at(angle+43.),true).unwrap()-(angle+45.).rem_euclid(360.)).abs()<0.001);
+        }}}
+    }
 }

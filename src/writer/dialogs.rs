@@ -87,6 +87,7 @@ pub enum DialogResult {
     /// 从模板新建: the chosen template id (`builtin_templates` or the
     /// caller-supplied list).
     FromTemplate { id: SharedString },
+    TrackingAuthor(String),
 }
 
 /// Event the [`Dialogs`] host emits.
@@ -120,6 +121,7 @@ pub enum Dialog {
     TocLevel(TocLevelDialog),
     About(AboutInfo),
     FromTemplate(TemplateDialog),
+    TrackingAuthor,
 }
 
 impl Dialog {
@@ -141,6 +143,7 @@ impl Dialog {
             TocLevel(_) => DialogKind::TocLevel,
             About(_) => DialogKind::About,
             FromTemplate(_) => DialogKind::FromTemplate,
+            TrackingAuthor => DialogKind::TrackingAuthor,
         }
     }
 
@@ -156,7 +159,7 @@ impl Dialog {
             Caption(d) => Some(&mut d.error),
             HeaderFooter(d) => Some(&mut d.error),
             TocLevel(d) => Some(&mut d.error),
-            TableSize | TableGrid | WordCount(_) | About(_) | FromTemplate(_) => None,
+            TableSize | TableGrid | WordCount(_) | About(_) | FromTemplate(_) | TrackingAuthor => None,
         }
     }
 }
@@ -180,6 +183,7 @@ pub enum DialogKind {
     TocLevel,
     About,
     FromTemplate,
+    TrackingAuthor,
 }
 
 impl DialogKind {
@@ -201,6 +205,7 @@ impl DialogKind {
             TocLevel => "dlg-toclevel",
             About => "dlg-about",
             FromTemplate => "dlg-fromtemplate",
+            TrackingAuthor => "dlg-track-author",
         }
     }
 
@@ -216,6 +221,7 @@ impl DialogKind {
             DialogKind::Link => &[LinkUrl, LinkText],
             DialogKind::Comment | DialogKind::EditComment => &[Comment],
             DialogKind::Caption => &[Caption],
+            DialogKind::TrackingAuthor => &[TrackAuthor],
             DialogKind::HeaderFooter => &[HeaderText, FooterText],
             DialogKind::TableGrid | DialogKind::WordCount | DialogKind::TocLevel | DialogKind::About | DialogKind::FromTemplate => &[],
         }
@@ -244,6 +250,8 @@ pub struct Dialogs {
     /// Hovered (rows, cols) of the 10×10 grid; drives the highlight + the
     /// `N 行 × M 列 表格` caption.
     pub grid_hover: (usize, usize),
+    /// Whose accent the primary button and selections use (文字 / PDF).
+    pub family: pureoffice_opc::Family,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -285,7 +293,7 @@ impl Dialogs {
             }));
             fields.insert(slot, f);
         }
-        Dialogs { active: None, fields, grid_anchor: point(px(0.), px(0.)), grid_hover: (1, 1), focus, _subs: subs }
+        Dialogs { active: None, fields, grid_anchor: point(px(0.), px(0.)), grid_hover: (1, 1), family: pureoffice_opc::Family::Writer, focus, _subs: subs }
     }
 
     /// The field entity for a slot.
@@ -310,6 +318,7 @@ impl Dialogs {
             *e = None;
         }
         dialog.seed(self, cx);
+        if let Dialog::Comment(c) | Dialog::EditComment(c)=&dialog { self.field(FieldSlot::Comment).update(cx,|f,cx|f.set_placeholder(if c.text_box { "文字内容" } else { "批注内容" },cx)); }
         let first = dialog.kind().fields().first().copied();
         self.active = Some(dialog);
         if let Some(slot) = first {
@@ -507,13 +516,26 @@ impl Dialogs {
 
     /// 编辑批注: `id` identifies the comment block, `text` its current body.
     pub fn open_comment_edit(&mut self, id: impl Into<String>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.open(Dialog::EditComment(CommentDialog { id: id.into(), existing: Some(text.to_string()), ..Default::default() }), window, cx);
+        self.open_comment_edit_with_date(id,text,"",window,cx);
+    }
+
+    pub fn open_comment_edit_with_date(&mut self,id:impl Into<String>,text:&str,date:&str,window:&mut Window,cx:&mut Context<Self>) {
+        self.open(Dialog::EditComment(CommentDialog {id:id.into(),date:date.into(),existing:Some(text.to_string()),..Default::default()}),window,cx);
+    }
+
+    pub fn open_textbox_edit(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::EditComment(CommentDialog { text_box:true,id:"textbox".into(),existing:Some(text.into()),..Default::default() }),window,cx);
     }
 
     /// 图片题注 (7.11). WriterView checks an image is selected first
     /// (`请先选中一张图片`).
     pub fn open_caption_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open(Dialog::Caption(CaptionDialog::default()), window, cx);
+    }
+
+    pub fn open_tracking_author(&mut self, author: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::TrackingAuthor, window, cx);
+        self.set_text(FieldSlot::TrackAuthor, author, cx);
     }
 
     /// 页眉和页脚 (7.10). Seeds from the live `PageSetup`.
@@ -578,6 +600,7 @@ pub enum FieldSlot {
     Caption,
     HeaderText,
     FooterText,
+    TrackAuthor,
 }
 
 impl FieldSlot {
@@ -586,7 +609,7 @@ impl FieldSlot {
         Self::FontName, Self::FontSize, Self::FontColor,
         Self::ParaLeft, Self::ParaRight, Self::ParaFirst, Self::ParaBefore, Self::ParaAfter, Self::ParaLine,
         Self::TableRows, Self::TableCols, Self::Equation, Self::LinkUrl, Self::LinkText,
-        Self::Comment, Self::Caption, Self::HeaderText, Self::FooterText,
+        Self::Comment, Self::Caption, Self::HeaderText, Self::FooterText, Self::TrackAuthor,
     ];
 
     fn placeholder(self) -> &'static str {
@@ -608,6 +631,7 @@ impl FieldSlot {
             Caption => "题注",
             HeaderText => "页眉文字",
             FooterText => "页脚文字",
+            TrackAuthor => "Local Author",
         }
     }
 }
@@ -671,6 +695,7 @@ impl Dialog {
             }
             Comment(c) | EditComment(c) => d.set_text(FieldSlot::Comment, c.existing.clone().unwrap_or_default(), cx),
             Caption(c) => d.set_text(FieldSlot::Caption, c.existing.clone().unwrap_or_default(), cx),
+            TrackingAuthor => d.set_text(FieldSlot::TrackAuthor, "Local Author", cx),
             HeaderFooter(h) => {
                 d.set_text(FieldSlot::HeaderText, h.result.setup.header.text.clone(), cx);
                 d.set_text(FieldSlot::FooterText, h.result.setup.footer.text.clone(), cx);
@@ -807,7 +832,7 @@ impl Dialog {
             Comment(c) | EditComment(c) => {
                 let text = d.text(FieldSlot::Comment, cx);
                 if text.is_empty() {
-                    return Err(crate::settings::tr("批注内容不能为空", "The comment can't be empty"));
+                    return Err(if c.text_box { crate::settings::tr("文字内容不能为空", "The text can't be empty") } else { crate::settings::tr("批注内容不能为空", "The comment can't be empty") });
                 }
                 if matches!(self, EditComment(_)) {
                     DialogResult::EditComment { id: c.id.clone(), text }
@@ -816,6 +841,10 @@ impl Dialog {
                 }
             }
             Caption(_) => DialogResult::InsertCaption { text: d.text(FieldSlot::Caption, cx) },
+            TrackingAuthor => {
+                let author = d.text(FieldSlot::TrackAuthor, cx);
+                DialogResult::TrackingAuthor(if author.is_empty() { "Local Author".into() } else { author })
+            }
             HeaderFooter(h) => {
                 let mut out = h.result.clone();
                 out.setup.header.text = d.text(FieldSlot::HeaderText, cx);

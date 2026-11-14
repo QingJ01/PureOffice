@@ -14,6 +14,7 @@
 use super::images;
 use crate::model::{Align, Block, BlockId, BlockKind, Document};
 use crate::page::PageSetup;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Metrics of one paragraph style, in px at 96 dpi.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,6 +42,26 @@ impl RunStyle {
 /// Body text: 五号 (10.5 pt ≈ 14 px), 1.5 line spacing (21 px, rounded to 22).
 pub const BODY_SIZE: f32 = 14.;
 pub const BODY_LINE: f32 = 22.;
+
+pub fn vert_offset(vert:Option<crate::model::Vert>,size:f32)->f32 {match vert {Some(crate::model::Vert::Superscript)=>-size*0.32,Some(crate::model::Vert::Subscript)=>size*0.22,None=>0.}}
+
+pub fn line_box(line:f32,runs:impl Iterator<Item=(f32,f32,f32)>)->(f32,f32) {
+    let (mut up,mut down)=(0f32,0f32);for (asc,desc,dy) in runs {up=up.max(asc-dy);down=down.max(desc+dy);}let h=line.max(up+down);(h,(h-up-down)/2.+up)
+}
+
+pub fn rich_lines(rt:&crate::model::RichText,style:&RunStyle,width:f32,measure:&mut impl FnMut(&str,&crate::model::Marks,f32)->(f32,f32,f32))->Vec<Line> {
+    let mut out=vec![];let mut start=0;let (mut used,mut up,mut down)=(0f32,0f32,0f32);let width=width.max(1.);
+    for (range,m) in rt.spans() {let size=m.size.filter(|v|v.is_finite()&&*v>0.).map(|v|v*crate::page::PX_PER_PT).unwrap_or(style.size);let dy=vert_offset(m.vert,size);
+        for (off,word) in rt.text[range.clone()].split_word_bound_indices() {
+            let at=range.start+off;
+            let mut add=|at:usize,text:&str,metrics:(f32,f32,f32)| {let (w,asc,desc)=metrics;if text=="\n"||text=="\r\n" {up=up.max(asc-dy);down=down.max(desc+dy);out.push(Line {start,end:at,h:style.line.max(up+down)});start=at+text.len();used=0.;up=0.;down=0.;return;}
+                if used+w>width&&at>start {out.push(Line {start,end:at,h:style.line.max(up+down)});start=at;used=0.;up=0.;down=0.;}used+=w;up=up.max(asc-dy);down=down.max(desc+dy);};
+            let metrics=measure(if word=="\n"||word=="\r\n" {" "} else {word},m,size);if metrics.0>width&&word!="\n"&&word!="\r\n" {for (i,g) in word.grapheme_indices(true) {add(at+i,g,measure(g,m,size));}} else {add(at,word,metrics);}
+        }
+    }
+    if start==rt.len() {let m=rt.marks_at(rt.len());let size=m.size.filter(|v|v.is_finite()&&*v>0.).map(|v|v*crate::page::PX_PER_PT).unwrap_or(style.size);let (_,a,d)=measure(" ",&m,size);let dy=vert_offset(m.vert,size);up=a-dy;down=d+dy;}
+    out.push(Line {start,end:rt.text.len(),h:style.line.max(up+down)});out
+}
 
 pub fn run_style(kind: &BlockKind, depth: usize) -> RunStyle {
     let mut s = match kind {
@@ -126,6 +147,8 @@ pub struct Band {
 #[derive(Clone, Debug, Default)]
 pub struct Page {
     pub bands: Vec<Band>,
+    pub notes: Vec<super::notes::NoteLine>,
+    pub note_title: Option<&'static str>,
     /// Height used by the content on this page (for 超高块 overflow checks).
     pub used: f32,
 }
@@ -141,6 +164,8 @@ pub struct Pages {
     /// by the page-map cache).
     #[allow(dead_code)]
     pub fingerprint: u64,
+    pub inlines: std::collections::HashMap<BlockId,Vec<Line>>,
+    pub table_rows: std::collections::HashMap<BlockId,Vec<f32>>,
 }
 
 impl Pages {
@@ -287,6 +312,7 @@ fn fingerprint(doc: &Document, setup: &PageSetup) -> u64 {
             BlockKind::Text => 0,
         });
     }
+    doc.for_each_block(|b| {for byte in b.text.text.bytes() {mix(byte as u64);}for (_,m) in b.text.spans() {mix(m.size.map(f32::to_bits).unwrap_or(0) as u64);mix(m.bold as u64);mix(m.italic as u64);mix(match m.vert {Some(crate::model::Vert::Superscript)=>1,Some(crate::model::Vert::Subscript)=>2,None=>0});if let Some(font)=&m.font {for b in font.bytes() {mix(b as u64);}}}});
     h
 }
 
@@ -410,7 +436,14 @@ pub type Measure<'a> = &'a mut dyn FnMut(&Block, &RunStyle, f32) -> Vec<Line>;
 pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     let content_w = setup.content_w();
     let content_h = setup.content_h();
-    let list = chunks(doc, content_w, content_h, measure);
+    let mut inlines=std::collections::HashMap::new();let mut table_rows=std::collections::HashMap::new();
+    doc.for_each_block(|b|match &b.kind {
+        BlockKind::TextBox(t) if t.word_art.is_none()=>{let s=RunStyle::new(11.,14.,0.,0.);inlines.insert(b.id,measure(b,&s,(t.w.unwrap_or(200.).min(content_w)-16.).max(1.)));},
+        BlockKind::Table(t)=>{let total=t.col_widths.iter().sum::<f32>().max(1.);let mut heights=vec![26f32;t.rows.len()];let mut spans=vec![];for (r,row) in t.rows.iter().enumerate() {for (c,cell) in row.iter().enumerate().filter(|(_,c)|!c.is_covered()) {let w=(content_w*t.col_widths.iter().skip(c).take(cell.colspan.max(1) as usize).sum::<f32>()/total-12.).max(1.);let mut h=4.;for block in &cell.blocks {let s=run_style(&block.kind,0);let lines=measure(block,&s,w);h+=lines.iter().map(|l|l.h_or(s.line)).sum::<f32>();inlines.insert(block.id,lines);}let span=cell.rowspan.max(1) as usize;spans.push((r,span,h));}}for (r,span,h) in spans {let end=(r+span).min(heights.len());if end>r {let have=heights[r..end].iter().sum::<f32>();let extra=(h-have).max(0.)/(end-r) as f32;for row in &mut heights[r..end] {*row+=extra;}}}table_rows.insert(b.id,heights);},_=>{}
+    });
+    let mut list = chunks(doc, content_w, content_h, measure);for c in &mut list {if let Some(rows)=table_rows.get(&c.id) {c.h=rows.iter().sum::<f32>()+4.;}
+        if let Some(lines)=inlines.get(&c.id) {c.h=c.h.max(lines.iter().map(|l|l.h_or(14.)).sum::<f32>()+8.);}}
+    let mut notes=super::notes::Flow::new(doc,content_w,measure);
     let mut pages: Vec<Page> = vec![];
     let mut page = Page::default();
     let mut y = 0f32;
@@ -444,7 +477,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     }
 
     let flush = |pages: &mut Vec<Page>, page: &mut Page, y: &mut f32, float_y: &mut f32, float_w: &mut f32| {
-        pages.push(std::mem::take(page));
+        super::notes::finish_page(pages,std::mem::take(page),content_h);
         *y = 0.;
         *float_y = 0.;
         *float_w = 0.;
@@ -453,7 +486,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     while i < list.len() {
         let c = &list[i];
         if c.page_break {
-            if y > 0. {
+            if y > 0. || !page.bands.is_empty() {
                 flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w);
             }
             i += 1;
@@ -467,13 +500,18 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
         {
             let next_line = next.lines.first().map_or(next.style.line, |l| l.h_or(next.style.line));
             let need = c.before + c.h + c.after + next.before.max(0.) + next_line;
-            if y + need > content_h && page.used > 0. {
+            if y + need + super::notes::height(&page) > content_h && page.used > 0. {
                 flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w);
             }
         }
         let before = if y == 0. { 0. } else { c.before };
         let avail = content_h - y - before;
         if c.atomic {
+            let refs=find(&doc.blocks,c.id).map(|b|notes.atomic_refs(b)).unwrap_or_default();
+            let added=notes.height(&refs);
+            let reserve=if added>0.&&added+super::notes::GAP+c.h>content_h {notes.first_height(&refs)} else {added};
+            let note_h=super::notes::height(&page)+reserve;
+            let note_h=note_h+if page.notes.is_empty()&&note_h>0. {super::notes::GAP} else {0.};
             // 环绕 (task-30): the float anchors here and takes no flow height;
             // 四周型/紧密型 also reserve the right lane until their bottom.
             if c.wrap.is_some() {
@@ -483,6 +521,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
                     continued: false, align: c.align, indent_first: c.indent_first, indent_right: c.indent_right,
                 };
                 let top = placed.y;
+                notes.accept(&refs,&mut page);
                 push_placed(&mut page, placed);
                 if matches!(c.wrap, Some(crate::model::ImageWrap::Square) | Some(crate::model::ImageWrap::Tight)) {
                     let w = find(&doc.blocks, c.id)
@@ -497,7 +536,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
                 i += 1;
                 continue;
             }
-            if c.h + before > avail && y > 0. {
+            if c.h + before + note_h > avail && y > 0. {
                 flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w);
                 continue;
             }
@@ -516,6 +555,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
                 indent_first: c.indent_first,
                 indent_right: c.indent_right,
             };
+            notes.accept(&refs,&mut page);
             push_placed(&mut page, placed);
             y += before + c.h + if c.h + before > content_h { 0. } else { c.after };
             i += 1;
@@ -545,11 +585,19 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
             // whole lines as fit, but always at least one on a fresh page.
             let mut fit = 0usize;
             let mut used = 0f32;
+            let mut refs=vec![];let mut note_h=super::notes::height(&page);
             for l in &lines[line_ix..] {
                 let lh = l.h_or(c.style.line);
-                if used + lh > avail + 0.01 {
+                let next=notes.refs(c.id,l.start..l.end);let added=notes.height(&next);
+                let next_h=note_h+added+if note_h==0.&&added>0. {super::notes::GAP} else {0.};
+                // Notes too tall even for a fresh page can start here and continue.
+                let required=if added>0.&&added+super::notes::GAP+lh>content_h {
+                    note_h+notes.first_height(&next)+if note_h==0. {super::notes::GAP} else {0.}
+                } else {next_h};
+                if used + lh + required > avail + 0.01 {
                     break;
                 }
+                refs.extend(next);note_h=next_h;
                 fit += 1;
                 used += lh;
             }
@@ -560,12 +608,13 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
                     continue;
                 }
                 fit = 1; // a page shorter than one line still shows that line
+                refs=notes.refs(c.id,lines[line_ix].start..lines[line_ix].end);
             }
             let remain = lines.len() - line_ix;
             let n = fit.min(remain);
             let slice: Vec<Line> = lines[line_ix..line_ix + n].to_vec();
             let slice_h: f32 = slice.iter().map(|l| l.h_or(c.style.line)).sum();
-            let last = line_ix + n >= c.lines.len();
+            let last = line_ix + n >= lines.len();
             let placed = Placed {
                 id: c.id,
                 style: c.style,
@@ -581,6 +630,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
                 indent_first: c.indent_first,
                 indent_right,
             };
+            notes.accept(&refs,&mut page);
             push_placed(&mut page, placed);
             y += before + slice_h + if last { c.after } else { 0. };
             line_ix += n;
@@ -592,10 +642,11 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
         }
         i += 1;
     }
-    if y > 0. || pages.is_empty() {
-        pages.push(page);
+    if y > 0. || !page.bands.is_empty() || pages.is_empty() {
+        super::notes::finish_page(&mut pages,page,content_h);
     }
-    Pages { pages, content_w, content_h, fingerprint: fingerprint(doc, setup) }
+    notes.append_ends(&mut pages,content_h);
+    Pages { pages, content_w, content_h, fingerprint: fingerprint(doc, setup),inlines,table_rows }
 }
 
 /// Append a placement, starting a new band at a page break or a big gap.
@@ -639,6 +690,22 @@ pub fn all_lines(pages: &Pages) -> Vec<(BlockId, std::ops::Range<usize>)> {
 
 #[cfg(test)]
 mod tests {
+    fn rich_measure(b:&Block,s:&RunStyle,w:f32)->Vec<Line> {rich_lines(&b.text,s,w,&mut |text,_,size| (text.graphemes(true).count() as f32*size*0.55,size*0.8,size*0.2))}
+
+    #[test]
+    fn inline_sizes_wrap_grow_lines_and_paginate_without_overlap() {
+        let mut rich=crate::model::RichText::default();rich.push("WRITER-RED-544",crate::model::Marks {size:Some(40.),color_hex:Some(0xFF0000),..Default::default()});let first=Block::new(BlockKind::Text,rich);let second=Block::text("Serif Style X2");let d=Document {blocks:vec![first,second],..Default::default()};let setup=PageSetup::default();let p=paginate(&d,&setup,&mut rich_measure);let items:Vec<_>=p.pages[0].bands.iter().flat_map(|b|&b.placements).collect();assert!(items[0].height()>53.);assert!(items[1].y>=items[0].y+items[0].height());let lines=rich_measure(&d.blocks[0],&run_style(&BlockKind::Text,0),55.);assert!(lines.len()>3);assert!(lines.iter().all(|l|l.h>53.));
+        let mut small=setup.clone();small.margins.bottom+=small.content_h()-80.;let p=paginate(&d,&small,&mut rich_measure);assert_eq!(p.pages.len(),2);
+        let old=p.fingerprint;let mut changed=d.clone();changed.blocks[0].text.update_marks(0..1,|m|m.size=Some(60.));assert_ne!(paginate(&changed,&small,&mut rich_measure).fingerprint,old);
+    }
+
+    #[test]
+    fn inline_baselines_empty_unicode_and_container_rows_share_geometry() {
+        let (h,baseline)=line_box(22.,[(42.,12.,-17.),(10.,4.,0.)].into_iter());assert_eq!(h,63.);assert_eq!(baseline,59.);assert!(baseline-42.-17.>=0.);assert!(baseline+4.<=h);
+        let s=run_style(&BlockKind::Text,0);let empty=rich_lines(&crate::model::RichText::default(),&s,0.,&mut |_,_,_|(0.,10.,3.));assert_eq!(empty.len(),1);assert_eq!(empty[0].h,22.);let mut text=crate::model::RichText::default();text.push("中e\u{301}文\n尾",crate::model::Marks {size:Some(40.),..Default::default()});let b=Block::new(BlockKind::Text,text);for l in rich_measure(&b,&s,1.) {assert!(b.text.text.is_char_boundary(l.start)&&b.text.text.is_char_boundary(l.end));assert_ne!(&b.text.text[l.start..l.end],"\u{301}");}
+        let mut table=pureoffice_core::legacy::table_block(vec![vec!["CELL".into()],vec!["small".into()]]);if let BlockKind::Table(t)=&mut table.kind {t.rows[0][0].blocks[0].text.update_marks(0..4,|m|m.size=Some(40.));}let mut boxtext=crate::model::RichText::default();boxtext.push("BOX\nSECOND",crate::model::Marks {size:Some(40.),..Default::default()});let textbox=Block::new(BlockKind::TextBox(Default::default()),boxtext);let d=Document {blocks:vec![table,textbox],..Default::default()};let p=paginate(&d,&PageSetup::default(),&mut rich_measure);let rows=&p.table_rows[&d.blocks[0].id];assert!(rows[0]>rows[1]);let table=p.pages[0].bands.iter().flat_map(|b|&b.placements).find(|b|b.id==d.blocks[0].id).unwrap();assert_eq!(table.h,rows.iter().sum::<f32>()+4.);let bx=p.pages[0].bands.iter().flat_map(|b|&b.placements).find(|b|b.id==d.blocks[1].id).unwrap();assert!(bx.h>106.);
+    }
+
     use super::*;
     use crate::model::RichText;
 

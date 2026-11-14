@@ -6,8 +6,7 @@
 use super::{widgets::*, Dialog, Dialogs, FieldSlot};
 use crate::page::{HeaderFooter, PageSetup};
 use crate::settings::{label, tr};
-use crate::theme::{self, Theme};
-use crate::ui;
+use crate::theme;
 use gpui::*;
 
 // ------------------------------------------------------------------ 页面设置
@@ -127,7 +126,8 @@ pub(super) fn render_page_setup(d: &Dialogs, p: &PageSetupDialog, cx: &mut Conte
         }
         cx.notify();
     });
-    modal(tr("页面设置", "Page Setup"), px(760.), cx)
+    let cm = tr("厘米", "cm");
+    modal(tr("页面设置", "Page Setup"), px(560.), cx)
         .child(
             // 方向: 纵向 / 横向 chip pair (纵向 highlighted when active).
             dlg_row(tr("方向", "Orientation"), chip_pair(
@@ -137,20 +137,19 @@ pub(super) fn render_page_setup(d: &Dialogs, p: &PageSetupDialog, cx: &mut Conte
                 set_portrait(false),
             )),
         )
-        .child(dlg_field(d, tr("上（厘米）", "Top (cm)"), FieldSlot::TopCm))
-        .child(dlg_field(d, tr("下（厘米）", "Bottom (cm)"), FieldSlot::BottomCm))
-        .child(dlg_field(d, tr("左（厘米）", "Left (cm)"), FieldSlot::LeftCm))
-        .child(dlg_field(d, tr("右（厘米）", "Right (cm)"), FieldSlot::RightCm))
-        .child(dlg_field(d, tr("纸张宽度（厘米）", "Paper width (cm)"), FieldSlot::PaperW))
-        .child(dlg_field(d, tr("纸张高度（厘米）", "Paper height (cm)"), FieldSlot::PaperH))
-        .child(dlg_field(d, tr("页眉距边界（厘米）", "Header from edge (cm)"), FieldSlot::HeaderEdge))
-        .child(dlg_field(d, tr("页脚距边界（厘米）", "Footer from edge (cm)"), FieldSlot::FooterEdge))
+        .child(section(tr("页边距", "Margins")))
+        .child(dlg_pair(d, (tr("上", "Top"), FieldSlot::TopCm), (tr("下", "Bottom"), FieldSlot::BottomCm), cm))
+        .child(dlg_pair(d, (tr("左", "Left"), FieldSlot::LeftCm), (tr("右", "Right"), FieldSlot::RightCm), cm))
+        .child(section(tr("纸张大小", "Paper size")))
+        .child(dlg_pair(d, (tr("宽度", "Width"), FieldSlot::PaperW), (tr("高度", "Height"), FieldSlot::PaperH), cm))
+        .child(section(tr("页眉和页脚距边界", "Header and footer from edge")))
+        .child(dlg_pair(d, (tr("页眉", "Header"), FieldSlot::HeaderEdge), (tr("页脚", "Footer"), FieldSlot::FooterEdge), cm))
         .child(section(tr("版式", "Layout")))
-        .child(dlg_row(tr("页眉位置", "Header"), chip("dlg-ps-hplace", p.header_place.label(), p.header_place != HeaderPlace::None).on_click(cycle_place("h"))))
-        .child(dlg_row(tr("页脚位置", "Footer"), chip("dlg-ps-fplace", p.footer_place.label(), p.footer_place != HeaderPlace::None).on_click(cycle_place("f"))))
-        .child(dlg_row(
-            tr("首页不同", "Different first page"),
-            checkbox("dlg-ps-titlepg", p.setup.title_page, tr("首页不显示页眉页脚和页码", "No header/footer/page number on page 1"), listen(&weak, |d, _, _, cx| {
+        .child(div().flex().gap(px(16.))
+            .child(div().flex_1().min_w_0().child(crate::fd::field(tr("页眉位置（点击切换）", "Header (click to change)"), chip("dlg-ps-hplace", p.header_place.label(), p.header_place != HeaderPlace::None).on_click(cycle_place("h")))))
+            .child(div().flex_1().min_w_0().child(crate::fd::field(tr("页脚位置（点击切换）", "Footer (click to change)"), chip("dlg-ps-fplace", p.footer_place.label(), p.footer_place != HeaderPlace::None).on_click(cycle_place("f"))))))
+        .child(div().child(
+            checkbox("dlg-ps-titlepg", p.setup.title_page, tr("首页不同：第 1 页不显示页眉、页脚和页码", "Different first page: no header, footer or page number on page 1"), listen(&weak, |d, _, _, cx| {
                 if let Some(Dialog::PageSetup(p)) = d.active.as_mut() {
                     p.setup.title_page = !p.setup.title_page;
                 }
@@ -244,7 +243,7 @@ pub(super) fn render_font(d: &Dialogs, s: &FontStyleDialog, window: &mut Window,
                 .flex_none()
                 .text_size(px(13.))
                 .line_height(px(20.))
-                .text_color(Theme::text())
+                .text_color(crate::fluent::text())
                 .child(tr("字体", "Font")),
         )
         .child(
@@ -265,8 +264,8 @@ pub(super) fn render_font(d: &Dialogs, s: &FontStyleDialog, window: &mut Window,
                         .justify_center()
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(Theme::fill_hover()))
-                        .child(ui::icon("chevron-down", 14., Theme::text_caption()))
+                        .hover(|s| s.bg(crate::fluent::hover()))
+                        .child(crate::fluent::icon("chevron_down", 12., crate::fluent::text_secondary()))
                         .on_click(listen(&weak, |d, _, _, cx| {
                             if let Some(Dialog::FontStyle(s)) = d.active.as_mut() {
                                 s.fonts_open = !s.fonts_open;
@@ -322,9 +321,9 @@ fn font_dropdown(typed: &str, weak: &WeakEntity<Dialogs>, window: &Window) -> St
         .top(px(36.))
         .left(px(246.))
         .right_0()
-        .bg(theme::raised(Theme::popover_bg()))
+        .bg(crate::fluent::surface())
         .border_1()
-        .border_color(Theme::line_border())
+        .border_color(crate::fluent::stroke())
         .rounded(px(8.))
         .shadow(theme::shadow_menu())
         .py(px(4.))
@@ -341,7 +340,7 @@ fn font_dropdown(typed: &str, weak: &WeakEntity<Dialogs>, window: &Window) -> St
                 .rounded(px(6.))
                 .cursor_pointer()
                 .text_size(px(13.))
-                .hover(|s| s.bg(Theme::fill_hover()))
+                .hover(|s| s.bg(crate::fluent::hover()))
                 .child(label(name.clone()))
                 .on_click(listen(weak, move |d, _, _, cx| {
                     d.set_text(FieldSlot::FontName, &name, cx);
@@ -418,7 +417,7 @@ pub(super) fn render_table_size(d: &Dialogs, cx: &mut Context<Dialogs>) -> AnyEl
                 .mt(px(4.))
                 .text_size(px(12.))
                 .line_height(px(18.))
-                .text_color(Theme::text_caption())
+                .text_color(crate::fluent::text_secondary())
                 .child(tr("行数 1～200，列数 1～40", "Rows 1-200, columns 1-40")),
         )
         .child(error_line(d))
@@ -455,7 +454,7 @@ pub(super) fn render_equation(d: &Dialogs, e: &EquationDialog, window: &mut Wind
                         .pt(px(5.))
                         .text_size(px(13.))
                         .line_height(px(20.))
-                        .text_color(Theme::text())
+                        .text_color(crate::fluent::text())
                         .child(tr("LaTeX 公式（如 \\frac{a}{b}、x^2、\\sqrt{x}、\\sum_{i=1}^n i）", "LaTeX (e.g. \\frac{a}{b}, x^2, \\sqrt{x}, \\sum_{i=1}^n i)")),
                 )
                 .child(div().flex_1().min_w_0().child(field_div(d.field(FieldSlot::Equation)))),
@@ -471,7 +470,7 @@ pub(super) fn render_equation(d: &Dialogs, e: &EquationDialog, window: &mut Wind
                     .justify_center()
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(Theme::line_border())
+                    .border_color(crate::fluent::stroke())
                     .child(preview),
             ),
         )
@@ -494,11 +493,11 @@ fn equation_preview(latex: &str, display: bool, window: &Window) -> AnyElement {
     if latex.trim().is_empty() {
         return div()
             .text_size(px(13.))
-            .text_color(Theme::text_placeholder())
+            .text_color(crate::fluent::text_disabled())
             .child(tr("请输入公式", "Enter an equation"))
             .into_any_element();
     }
-    match crate::editor::math::layout(latex, display, crate::editor::math::FONT_PX, Theme::text(), 0, window) {
+    match crate::editor::math::layout(latex, display, crate::editor::math::FONT_PX, crate::fluent::text(), 0, window) {
         Some(math) => {
             let (w, h) = (math.width.max(40.) + 16., math.ascent + math.depth);
             canvas(
@@ -515,7 +514,7 @@ fn equation_preview(latex: &str, display: bool, window: &Window) -> AnyElement {
         }
         None => div()
             .text_size(px(13.))
-            .text_color(Theme::danger())
+            .text_color(Hsla::from(gpui::rgb(0xC50F1F)))
             .child(tr("公式无法解析", "The equation can't be parsed"))
             .into_any_element(),
     }
@@ -546,9 +545,10 @@ pub(super) fn render_link(d: &Dialogs, cx: &mut Context<Dialogs>) -> AnyElement 
 /// 插入/编辑批注 (7.9): 批注内容 + 批注日期.
 #[derive(Clone)]
 pub struct CommentDialog {
+    pub text_box: bool,
     /// Comment block id (edit only).
     pub id: String,
-    /// Date shown next to the field (today at open).
+    /// Original comment date when editing; today for a new comment.
     pub date: String,
     /// Existing body (edit only).
     pub existing: Option<String>,
@@ -557,17 +557,17 @@ pub struct CommentDialog {
 
 impl Default for CommentDialog {
     fn default() -> Self {
-        CommentDialog { id: String::new(), date: crate::ui::format_date(crate::time::now()), existing: None, error: None }
+        CommentDialog { text_box:false, id: String::new(), date: crate::ui::format_date(crate::time::now()), existing: None, error: None }
     }
 }
 
 pub(super) fn render_comment(d: &Dialogs, c: &CommentDialog, edit: bool, cx: &mut Context<Dialogs>) -> AnyElement {
-    modal(if edit { tr("编辑批注", "Edit Comment") } else { tr("插入批注", "New Comment") }, px(560.), cx)
-        .child(dlg_row(tr("批注内容", "Comment"), field_box(d.field(FieldSlot::Comment)).flex_1().into_any_element()))
-        .child(dlg_row(
+    modal(if c.text_box { tr("编辑文字", "Edit Text") } else if edit { tr("编辑批注", "Edit Comment") } else { tr("插入批注", "New Comment") }, px(560.), cx)
+        .child(dlg_row(if c.text_box { tr("文字内容", "Text") } else { tr("批注内容", "Comment") }, field_box(d.field(FieldSlot::Comment)).flex_1().into_any_element()))
+        .children((!c.text_box&&(!edit||!c.date.is_empty())).then(||dlg_row(
             tr("批注日期", "Date"),
-            div().text_size(px(13.)).line_height(px(20.)).text_color(Theme::text_caption()).child(c.date.clone()),
-        ))
+            div().text_size(px(13.)).line_height(px(20.)).text_color(crate::fluent::text_secondary()).child(c.date.clone()),
+        )))
         .child(error_line(d))
         .child(ok_cancel(cx))
         .into_any_element()
@@ -586,6 +586,14 @@ pub struct CaptionDialog {
 pub(super) fn render_caption(d: &Dialogs, cx: &mut Context<Dialogs>) -> AnyElement {
     modal(tr("图片题注", "Image Caption"), px(560.), cx)
         .child(dlg_field(d, tr("题注", "Caption"), FieldSlot::Caption))
+        .child(error_line(d))
+        .child(ok_cancel(cx))
+        .into_any_element()
+}
+
+pub(super) fn render_tracking_author(d: &Dialogs, cx: &mut Context<Dialogs>) -> AnyElement {
+    modal(tr("修订作者", "Review author"), px(480.), cx)
+        .child(dlg_field(d, tr("本地作者", "Local author"), FieldSlot::TrackAuthor))
         .child(error_line(d))
         .child(ok_cancel(cx))
         .into_any_element()

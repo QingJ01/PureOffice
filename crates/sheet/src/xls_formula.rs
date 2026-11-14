@@ -2,9 +2,23 @@
 //! Covers what spreadsheets mostly hold: numbers, strings, booleans, cell
 //! and area references (relative / $absolute, other sheets through
 //! EXTERNSHEET), the arithmetic, comparison, concatenation and percent
-//! operators, and the BIFF8 built-in functions in [`FUNCS`]. Anything else
-//! (whole-column ranges, names, functions newer than Excel 2003) returns
+//! operators, BIFF8 built-in functions in [`FUNCS`], and the WEEKNUM add-in.
+//! Anything else
+//! (functions newer than Excel 2003) returns
 //! None and the cell is written as its value, as before.
+
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub struct NameIndex(HashMap<String,Vec<(Option<usize>,u32)>>);
+
+impl NameIndex {
+    pub fn new(entries:impl IntoIterator<Item=(String,Option<usize>)>) -> Self {
+        let mut index=Self::default();
+        for (i,(name,scope)) in entries.into_iter().enumerate() {index.0.entry(name.to_uppercase()).or_default().push((scope,i as u32+1));}
+        index
+    }
+}
 
 /// (name, BIFF function index, fixed argument count; None = variable).
 const FUNCS: &[(&str, u16, Option<u8>)] = &[
@@ -37,6 +51,7 @@ enum Tok {
     /// (sheet, first (row, col, row_abs, col_abs), last for areas); 0-based.
     Ref(Option<String>, (u32, u32, bool, bool), Option<(u32, u32, bool, bool)>),
     Func(String),
+    Name(Option<String>,String),
     Op(&'static str),
     LParen,
     RParen,
@@ -76,6 +91,24 @@ fn cell(s: &str) -> Option<((u32, u32, bool, bool), usize)> {
     Some(((row - 1, col - 1, row_abs, col_abs), i))
 }
 
+fn whole_axis(s:&str) -> Option<((u32,u32,bool,bool),(u32,u32,bool,bool),usize)> {
+    fn part(s:&str,columns:bool) -> Option<(u32,bool,usize)> {
+        let abs=s.starts_with('$');let start=usize::from(abs);
+        let n=s.as_bytes()[start..].iter().take_while(|b|if columns {b.is_ascii_alphabetic()} else {b.is_ascii_digit()}).count();
+        if n==0 || (columns&&n>3) {return None;}
+        let value=if columns {s[start..start+n].bytes().fold(0,|v,c|v*26+u32::from(c.to_ascii_uppercase()-b'A'+1))} else {s[start..start+n].parse::<u32>().ok()?};
+        let limit=if columns {256} else {65536};
+        if value == 0 || value > limit { return None; }
+        Some((value-1,abs,start+n))
+    }
+    let columns=s.trim_start_matches('$').as_bytes().first()?.is_ascii_alphabetic();
+    let (a,aa,n)=part(s,columns)?;
+    let rest=s[n..].trim_start();let rest=rest.strip_prefix(':')?.trim_start();
+    let (b,ba,m)=part(rest,columns)?;let end=s.len()-rest.len()+m;
+    if s[end..].starts_with(|c:char|!c.is_whitespace()&&!"+-*/^&=<>%,)".contains(c)) {return None;}
+    Some(if columns {((0,a,true,aa),(65535,b,true,ba),end)} else {((a,0,aa,true),(b,255,ba,true),end)})
+}
+
 fn lex(src: &str) -> Option<Vec<Tok>> {
     let mut out = vec![];
     let s = src;
@@ -106,6 +139,9 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
             out.push(Tok::Str(t));
             i = j;
             continue;
+        }
+        if let Some((a,b,n))=whole_axis(rest) {
+            out.push(Tok::Ref(None,a,Some(b)));i+=n;continue;
         }
         if c.is_ascii_digit() || (c == '.' && rest[1..].starts_with(|d: char| d.is_ascii_digit())) {
             let mut j = i;
@@ -181,6 +217,9 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
                 j = end + 1;
             }
         }
+        if sheet.is_some()&&let Some((a,b,n))=whole_axis(&s[j..]) {
+            out.push(Tok::Ref(sheet,a,Some(b)));i=j+n;continue;
+        }
         if let Some((a, n)) = cell(&s[j..]) {
             let mut k = j + n;
             let mut b = None;
@@ -196,20 +235,17 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
                 continue;
             }
         }
-        if sheet.is_some() {
+        let end = s[j..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == '\\')).map(|e| j + e).unwrap_or(s.len());
+        if end == j {
             return None;
         }
-        let end = rest.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')).map(|e| i + e).unwrap_or(s.len());
-        if end == i {
-            return None;
-        }
-        let word = s[i..end].to_ascii_uppercase();
-        if s[end..].trim_start().starts_with('(') {
+        let word = s[j..end].to_uppercase();
+        if sheet.is_none() && s[end..].trim_start().starts_with('(') {
             out.push(Tok::Func(word));
-        } else if word == "TRUE" || word == "FALSE" {
+        } else if sheet.is_none() && (word == "TRUE" || word == "FALSE") {
             out.push(Tok::Bool(word == "TRUE"));
         } else {
-            return None; // a defined name
+            out.push(Tok::Name(sheet,word));
         }
         i = end;
     }
@@ -221,6 +257,8 @@ struct P<'a> {
     at: usize,
     out: Vec<u8>,
     sheets: &'a [String],
+    names: &'a NameIndex,
+    scope: usize,
 }
 
 impl P<'_> {
@@ -310,6 +348,14 @@ impl P<'_> {
                 u.iter().for_each(|c| self.out.extend_from_slice(&c.to_le_bytes()));
             }
             Tok::Bool(b) => self.out.extend_from_slice(&[0x1D, b as u8]),
+            Tok::Name(sheet,name) => {
+                let scope=match sheet {Some(ref s)=>self.sheets.iter().position(|n|n.eq_ignore_ascii_case(s))?,None=>self.scope};
+                let candidates=self.names.0.get(&name)?;
+                let local=candidates.iter().find(|(s,_)|*s==Some(scope));
+                let global=if sheet.is_none() {candidates.iter().find(|(s,_)|s.is_none())} else {None};
+                let index=local.or(global)?.1;
+                self.out.push(0x43);self.out.extend_from_slice(&index.to_le_bytes());
+            }
             Tok::Ref(sheet, a, b) => {
                 let ixti = match &sheet {
                     Some(n) => Some(self.sheets.iter().position(|s| s.eq_ignore_ascii_case(n))? as u16),
@@ -327,12 +373,12 @@ impl P<'_> {
                         self.out.extend_from_slice(&col(a).to_le_bytes());
                     }
                     Some(b) => {
-                        let (r0, r1) = (a.0.min(b.0) as u16, a.0.max(b.0) as u16);
-                        let (f, l) = if a.1 <= b.1 { (a, b) } else { (b, a) };
-                        self.out.extend_from_slice(&r0.to_le_bytes());
-                        self.out.extend_from_slice(&r1.to_le_bytes());
-                        self.out.extend_from_slice(&col(f).to_le_bytes());
-                        self.out.extend_from_slice(&col(l).to_le_bytes());
+                        let (r0,r1)=if a.0<=b.0 {(a,b)} else {(b,a)};
+                        let (c0,c1)=if a.1<=b.1 {(a,b)} else {(b,a)};
+                        self.out.extend_from_slice(&(r0.0 as u16).to_le_bytes());
+                        self.out.extend_from_slice(&(r1.0 as u16).to_le_bytes());
+                        self.out.extend_from_slice(&col((r0.0,c0.1,r0.2,c0.3)).to_le_bytes());
+                        self.out.extend_from_slice(&col((r1.0,c1.1,r1.2,c1.3)).to_le_bytes());
                     }
                 }
             }
@@ -344,9 +390,16 @@ impl P<'_> {
                 self.out.push(0x15);
             }
             Tok::Func(name) => {
-                let &(_, ix, fixed) = FUNCS.iter().find(|f| f.0 == name)?;
+                let weeknum=name.eq_ignore_ascii_case("WEEKNUM");
+                let (ix,fixed)=if weeknum {(0x00FF,None)} else {let &(_,ix,fixed)=FUNCS.iter().find(|f| f.0 == name)?;(ix,fixed)};
                 if self.next()? != Tok::LParen {
                     return None;
+                }
+                if weeknum {
+                    let ixti=u16::try_from(self.sheets.len()).ok()?;
+                    self.out.push(0x39);
+                    self.out.extend_from_slice(&ixti.to_le_bytes());
+                    self.out.extend_from_slice(&1u32.to_le_bytes());
                 }
                 let mut argc = 0u8;
                 if self.peek() == Some(&Tok::RParen) {
@@ -366,6 +419,7 @@ impl P<'_> {
                         }
                     }
                 }
+                if weeknum && !(1..=2).contains(&argc) {return None;}
                 match fixed {
                     Some(n) if n == argc => {
                         self.out.push(0x41);
@@ -373,6 +427,7 @@ impl P<'_> {
                     }
                     Some(_) => return None,
                     None => {
+                        if weeknum {argc=argc.checked_add(1)?;}
                         self.out.extend_from_slice(&[0x42, argc]);
                         self.out.extend_from_slice(&ix.to_le_bytes());
                     }
@@ -386,16 +441,41 @@ impl P<'_> {
 
 /// The rgce of `formula` (with or without the leading `=`), with sheet
 /// names resolved against `sheets` (their EXTERNSHEET indexes).
+#[cfg(test)]
 pub fn compile(formula: &str, sheets: &[String]) -> Option<Vec<u8>> {
+    compile_with_names(formula,sheets,&NameIndex::default(),0)
+}
+
+pub fn compile_references(formula:&str,sheets:&[String],scope:usize) -> Option<Vec<u8>> {
+    let mut toks=lex(formula.strip_prefix('=').unwrap_or(formula))?;
+    if toks.first()==Some(&Tok::LParen)&&toks.last()==Some(&Tok::RParen) {toks.remove(0);toks.pop();}
+    if toks.is_empty()||toks.len().is_multiple_of(2) {return None;}
+    for (i,t) in toks.iter_mut().enumerate() {
+        match t {
+            Tok::Ref(sheet,_,_) if i.is_multiple_of(2)=>{if sheet.is_none() {*sheet=Some(sheets.get(scope)?.clone());}},
+            Tok::Comma if i%2==1=>{},
+            _=>return None,
+        }
+    }
+    let empty=NameIndex::default();let mut p=P {toks,at:0,out:vec![],sheets,names:&empty,scope};p.binary(0)?;
+    while p.peek()==Some(&Tok::Comma) {p.at+=1;p.binary(0)?;p.out.push(0x10);}
+    (p.at==p.toks.len()&&p.out.len()<16384).then_some(p.out)
+}
+
+pub fn compile_with_names(formula:&str,sheets:&[String],names:&NameIndex,scope:usize) -> Option<Vec<u8>> {
     let src = formula.strip_prefix('=').unwrap_or(formula);
-    let mut p = P { toks: lex(src)?, at: 0, out: vec![], sheets };
+    let mut p = P { toks: lex(src)?, at: 0, out: vec![], sheets,names,scope };
     p.binary(0)?;
     (p.at == p.toks.len() && p.out.len() < 1800).then_some(p.out)
 }
 
+pub fn uses_weeknum(formula:&str) -> bool {
+    lex(formula.strip_prefix('=').unwrap_or(formula)).is_some_and(|t|t.iter().any(|t|matches!(t,Tok::Func(n) if n.eq_ignore_ascii_case("WEEKNUM"))))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::compile;
+    use super::{compile,uses_weeknum};
 
     #[test]
     fn compiles_common_formulas() {
@@ -411,10 +491,42 @@ mod tests {
         assert!(compile("=IF(A1>0,\"是\",\"否\")", &sheets).is_some());
         assert!(compile("='数据'!C2*10%", &sheets).unwrap().starts_with(&[0x5A, 1, 0]));
         assert!(compile("=ROUND(AVERAGE(B2:B9),2)", &sheets).is_some());
-        // Unsupported: names, whole columns, newer functions.
+        // Unsupported: names, newer functions.
         assert!(compile("=Total*2", &sheets).is_none());
-        assert!(compile("=SUM(A:A)", &sheets).is_none());
+        assert!(compile("=SUM(A:A)", &sheets).is_some());
         assert!(compile("=IFERROR(A1,0)", &sheets).is_none());
         assert!(compile("=ROUND(1)", &sheets).is_none());
+    }
+
+    #[test]
+    fn whole_axis_and_mixed_flags_match_biff8() {
+        let sheets=vec!["数据 O'Brien".into()];
+        assert_eq!(compile("A:A",&sheets).unwrap(),[0x25,0,0,255,255,0,0x40,0,0x40]);
+        assert_eq!(compile("$B : $C",&sheets).unwrap(),[0x25,0,0,255,255,1,0,2,0]);
+        assert_eq!(compile("$2:3",&sheets).unwrap(),[0x25,1,0,2,0,0,0,255,0x80]);
+        assert_eq!(compile("$3:1",&sheets).unwrap(),[0x25,0,0,2,0,0,0x80,255,0]);
+        assert_eq!(compile("A$3:$B1",&sheets).unwrap(),[0x25,0,0,2,0,0,0xC0,1,0]);
+        assert_eq!(compile("$B1:A$3",&sheets).unwrap(),compile("A$3:$B1",&sheets).unwrap());
+        assert!(compile("='数据 O''Brien'!IV:IV",&sheets).unwrap().starts_with(&[0x3B,0,0]));
+        assert!(compile("=SUM('数据 O''Brien'!65536:65536)",&sheets).is_some());
+        for bad in ["IW:IW","0:1","1:65537","A:1","1:B","A:A1","A:A_","1:2.5","A:A:C","$$A:B"] {assert!(compile(bad,&sheets).is_none(),"{bad}");}
+    }
+
+    #[test]
+    fn invalid_zero_axis_endpoint_does_not_wrap_to_a_valid_range() {
+        let sheets=vec!["Sheet1".into()];
+        assert!(compile("0:1",&sheets).is_none());
+        assert!(compile("A:0",&sheets).is_none());
+    }
+
+    #[test]
+    fn weeknum_uses_the_biff_udf_token_and_name_reference() {
+        let sheets=vec!["Sheet1".into()];
+        assert_eq!(compile("=WEEKNUM(1)",&sheets).unwrap(),[0x39,1,0,1,0,0,0,0x1E,1,0,0x42,2,0xFF,0]);
+        assert_eq!(compile("=WEEKNUM(A1,14)",&sheets).unwrap(),[0x39,1,0,1,0,0,0,0x44,0,0,0,0xC0,0x1E,14,0,0x42,3,0xFF,0]);
+        assert!(compile("=1+WEEKNUM(A1+2,14)",&sheets).is_some());
+        assert!(compile("=WEEKNUM()",&sheets).is_none());
+        assert!(compile("=WEEKNUM(1,2,3)",&sheets).is_none());
+        assert!(uses_weeknum("=1+WEEKNUM(A1,14)"));
     }
 }

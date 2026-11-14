@@ -3,6 +3,8 @@
 //! and Markdown / HTML import plus Markdown export.
 
 pub mod doc;
+mod doc_comments;
+pub mod compatibility;
 pub mod doc_write;
 pub mod docx;
 pub mod docxml;
@@ -19,6 +21,8 @@ pub mod pdf;
 pub mod pdf_portable;
 pub mod paste;
 pub mod print;
+pub mod recovery;
 pub mod rtf;
 pub mod store;
 pub mod time;
+pub mod wordart;

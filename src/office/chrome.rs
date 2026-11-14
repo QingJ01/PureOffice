@@ -171,7 +171,28 @@ impl OfficeWindow {
                 )
                 .children(menu),
         );
-        bar.child(div().flex_1()).children(self.search_box(cx)).child(div().flex_1()).child(div().no_drag().pr(px(6.)).text_size(px(12.)).text_color(fluent::text_secondary()).child(APP_NAME))
+        // 加密: shown for documents that save in a format with an open password.
+        let lock = self.active.and_then(|i| self.tabs.get(i)).filter(|t| t.view.can_encrypt(cx)).map(|t| {
+            let on = t.view.encrypted(cx);
+            let family = t.view.family();
+            div()
+                .id("title-encrypt")
+                .no_drag()
+                .h(px(28.))
+                .px(px(8.))
+                .mr(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|d| d.bg(fluent::hover()))
+                .tip(if on { crate::settings::tr("已设置打开密码，点击修改或移除", "Password protected; click to change or remove") } else { crate::settings::tr("用密码加密此文档", "Encrypt this document with a password") }, None)
+                .on_click(cx.listener(|w, _, window, cx| w.open_protect(window, cx)))
+                .child(fluent::icon(if on { "lock_closed" } else { "lock_open" }, 16., if on { fluent::accent(family) } else { fluent::text_secondary() }))
+                .child(div().text_size(px(12.)).text_color(if on { fluent::accent(family) } else { fluent::text_secondary() }).child(if on { crate::settings::tr("已加密", "Encrypted") } else { crate::settings::tr("加密", "Encrypt") }))
+        });
+        bar.child(div().flex_1()).children(self.search_box(cx)).child(div().flex_1()).children(lock).child(div().no_drag().pr(px(6.)).text_size(px(12.)).text_color(fluent::text_secondary()).child(APP_NAME))
     }
 
     /// Commands of the active document matching the search text.
@@ -507,6 +528,7 @@ impl OfficeWindow {
             div()
                 .w_full()
                 .h(px(26.))
+                .flex_none()
                 .flex()
                 .items_center()
                 .px(px(12.))

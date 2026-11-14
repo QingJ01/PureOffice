@@ -1,6 +1,24 @@
 # 架构
 
-> 2026-11 起 PureOffice 是多组件套件（见 RESTRUCTURE.md）。本文后半部分描述的块编辑器现在是 Markdown 组件的内核，文字组件的分页视图在 `src/writer/`。
+自有日期透视输出列宽由根 UI 在创建、配置和刷新路径测量，只增长仍为默认宽度或实际宽度匹配自有自动拟合 witness 的模型列，且与透视操作处于同一 WorkbookHistory 步骤。XLSX `bestFit` 是 witness 的持久化来源；保存仅标记仍匹配 witness 的自有输出列，手动改宽会使 witness 失效。旧文件里没有 `bestFit` 的非默认宽度保持原样、不猜测为自动宽度；普通工作表和外来透视不会从该属性取得拟合权限。UI、图表锚点和内部 PDF 共用模型几何；纯 sheet engine 不执行字体测量或自动列宽。`bestFit` 语义参见 [OOXML Column](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.spreadsheet.column?view=openxml-3.0.1)，不代表已验证外部应用互操作。
+
+本文说明 Markdown 编辑器的文档模型、渲染、撤销与保存边界。五组件的当前支持范围和验证状态以 [RESTRUCTURE.md §10](RESTRUCTURE.md) 为准，避免把阶段记录误作当前缺口。
+
+多组件保存与恢复由 `src/office/mod.rs` 的 `DocView` 协议协调；保存／模态关闭后恢复活动视图焦点的共用策略位于 `src/office/focus.rs`。
+
+演示引擎（`crates/slides`，无 GPUI）把规则表格合并保存为 OOXML 单元格跨度；PPTX `pPr/defRPr` 段落默认字号也由读写路径保留，避免默认字号变化造成表格行框漂移。动画模型及子集边界见 RESTRUCTURE §10。
+
+未知布局 SmartArt 仍作为缓存图形组与原始五个 diagram parts 保留；仅在 `dsp:sp/@modelId` 与 `dgm:pt/@modelId` 一对一、简单文字内容完全一致时开放 1–32 节点的文字编辑。共享 data/drawing parts、`prSet`、`presAssocID`、`presOf`、歧义映射或复杂文字均保持只读并给出原因。布局、连接、节点结构、格式和缓存几何不建模；这一边界由 `crates/slides/src/smartart_ooxml.rs` 的跨度修补实现。
+
+表格外来透视表从标准 XLSX 定义与缓存映射至可编辑模型；删除／转值前先提交待保存的单元格编辑，使首次撤销恢复透视表。无 PureOffice range manifest 的标准分类图表可按其单元格公式刷新；只接受本地工作簿单格／一维引用，且刷新仅替换缓存 XML，保持 `numRef` 类型、公式、扩展、样式和轴不变。`numRef` 数值类别打开时只按缓存点值和原 `formatCode`（缺省按 `General`）格式化，不读取工作表源数据；显式刷新才重读源值，保存／重开前后保持一致。显式属性编辑会规范化未建模样式，但保留名称／类别／数值引用结构及缓存类型；范围重绑会替换原公式绑定。解析支持范围与只读项见 RESTRUCTURE §10。
+
+应用内透视数值区间分组独立于日期分组，基于有界精确十进制边界计算；空起点／终点分别使用源最小值／最大值，普通桶左闭右开且最后桶包含终点，超界值进入哨兵桶。精度、100000 单元格预算超限，或 OOXML rangePr 起点／终点／步长，以及生成桶边界，均须经有限 double 最短往返字符串解析回 ExactDecimal 后与原值相等且相邻边界可区分；否则拒绝；外来普通／日期透视表不接受新增数值分组，须从源数据新建。PureOffice 自有 XLSX manifest v4 记录配置，native cache records 保留原始数值；没有自有 manifest 的外来数值分组仍只读，未据第三方桶结果验证 Excel/WPS 分桶兼容。细节和限制见 RESTRUCTURE §10。
+
+日期透视支持年／季度／月、Calendar Days（月-日）层级、自有透视表 Every N days（仅 `units=[Days]`、N=2..32767）及自有“日期与时间”组。Every N 以源 min/max 或固定范围 S 为锚点，按闭区间 `[S+kN, min(S+(k+1)N-1,E)]` 分桶；要求 S<E，自动 min=max 与跨虚构 serial 60 的范围拒绝。N>1 使用 manifest v6 和 `rangePr groupInterval=N`；v3/v5 与 v4 形状保持不变。Calendar Days 使用完整 366 项 `MM-DD` 域加 bounds 哨兵，独立 Days 按月日合并年份，自有配置使用 v5。时间组按秒精度验证真实日期序列值（`1 <= serial < MAX_DATE_SERIAL+1`，拒绝 serial 60、纯时刻及小数秒）；支持 Hours、Minutes、Seconds 与年／季度／月／日组合，时间分量在未选择日历单位时跨日期合并，不是 duration 或任意 N 分钟区间。时间 bounds 使用明确的秒 ticks，要求 S<E；自有含时间单位的配置使用严格 manifest v7，raw date sharedItems 与 cache records 保留原始日期／整秒时间，不添加派生记录字段。外来时间分组仍只读，未知或损坏 manifest fail-closed 并保留 opaque parts。小时域含 24 项与前后 sentinel，分钟／秒域各含 60 项与 sentinel；这些是本地分组域，不构成外部互操作承诺。纯时刻 serial 0..1、小数秒及 Excel/WPS 分桶互操作不支持／未验证。参考 [OpenXML `GroupByValues`](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.spreadsheet.groupbyvalues?view=openxml-3.0.1)、[VBA `Range.Group`](https://learn.microsoft.com/en-us/office/vba/api/excel.range.group) 与 [MS-OI29500 `rangePr`](https://learn.microsoft.com/ms-my/openspecs/office_standards/ms-oi29500/26ccde01-7f1e-47eb-9973-80dad81e6e0e)。外来 Days 仍仅在域顺序、午夜边界、auto flags、interval absent 或 1 及 raw 映射均可验证时可编辑；外来 interval>1 保持只读，未知 locale／caption、custom domain 或 malformed layout 保留只读。详见 RESTRUCTURE §10。
+
+表格 1904 日期转换是有限的导入路径：XLSX 系列验证并从保存用包中清除 `workbookPr/@date1904`，只平移可识别日历格式的数值常量；XLS/ET 在恢复有效 XF 数字格式后按同一规则转换，时钟和时长不平移。XF 数字格式继承只按 CellXF 的 `fAtrNum` 与有效父 StyleXF 数字格式字段解析，不代表其他 `fAtr*` 字段均已实现。已有时钟格式单元格接受 24 小时制 `H:M[:S]` 输入为数值时刻；越界数字时刻（如 `6:60`）被拒绝，普通文本与 apostrophe 文本不转换；AM/PM、General／elapsed 文本不在此范围。仓库固定版 `ironcalc_base 0.9.1` 补丁将 1900 serial 0／虚构 serial 60 保存在共享序列日期层，并迁移日期显示、基础日期公式、日期文本解析和序列月／工作日路径；ISO WEEKNUM type 21 与 ISOWEEKNUM 对 serial<61 明确拒绝，DATEDIF／YEARFRAC 与金融算法不声明完整支持早期 serial 或虚构日期。该规则参考 Microsoft 1900 闰年说明与第三方 Pearson 兼容说明，未直接实测 Excel/WPS；受限 macOS 原生主链的构建及场景见 RESTRUCTURE §10，不外推为外部办公软件互操作。具体证据、测试与边界见 `vendor/PATCHES.md`。月份单独格式、公式内字面序列号、图表／透视日期缓存及 XLSB/ODS 均不宣称完成，验收状态见 RESTRUCTURE §10。
+
+这些显式日期格式（`m/d/yyyy`、`m/d/yy`、`yyyy-mm-dd`）使用自定义 `FORMAT`／`XF`，避免斜杠日期格式折叠到内置 14；WEEKNUM 的 BIFF add-in 编码仅覆盖一或两个参数的单元格公式，不支持条件格式或定义名称。ISO WEEKNUM type 21 与 ISOWEEKNUM 对 serial<61 明确返回 `#NUM!`；早期 ISO 语义与虚构日期的金融兼容仍未验证。最新 macOS 原生日期/WEEKNUM 主链及未测范围见 RESTRUCTURE §10；没有据此宣称真实 Excel/WPS 或跨平台互操作。
 
 ## 套件总览
 
@@ -18,7 +36,25 @@ src/export_pdf.rs  表格、演示 → core::pdf 绘制指令 → Quartz（macOS
 crates/opc/   OPC 包、sniff 格式识别、cfb_read 容错复合文档读取（所有引擎共用）
 ```
 
+Writer 自身的修订跟踪在无 GPUI 的 `crates/core` 编辑内核中实现；目前只为正文段落和单个表格单元格的文字插入／删除建模，并保留插入／删除标记供审阅、撤销和重做。段落／跨段结构、多行结构粘贴、对象、格式及页眉页脚修改不建模，跟踪开启时由编辑入口拒绝并提示；这不是对所有外来修订类型的完整支持。DOCX 用 `w:trackRevisions` 和 `w:docVars` 中的 `PureOffice.RevisionAuthor` 保存本地设置，缺少该变量时使用本地默认作者；外来修订的作者不会覆盖本地设置。核心和格式往返有自动化覆盖；本批 macOS 原生主流程已验收，真实 IME composition、单行粘贴和外部办公软件互操作未测。
+
 打开文件：`DocOpen::family()` 用 `sniff` 判断组件 → `open_doc` → 视图自己的 `DocView::open` 按 `FileKind` 选读取器。保存：视图按目标扩展名选写出器；兼容模式（只能读入的格式）不绑定路径，保存时另存为新格式。
+
+文字／表格／演示的文件保存先经过 `src/compatibility.rs`：各引擎生成 GPUI-free 的 `opc::compatibility::Report`，已知损失须显式确认，阻止项不可绕过；取消不修改文件、路径或 dirty。等待期间拒绝重复保存，确认前重算报告，变化则重新询问，最后原子写入。报告只覆盖已识别的损失，不是完整保真保证。XLSM／PPTM 恢复包使用对应宏类型，恢复校验与表格读回按内容识别；成功恢复不绑定原路径，成功保存后才清理恢复记录。
+
+XLS 值／公式读入由 `legacy.rs` 经 vendored calamine 完成，样式由 `xls_styles.rs` 补读；`xls_formula.rs` 将支持的公式编译为 BIFF8 token。整轴限定在 XLS 的 65536×256 边界；区域坐标和各轴相对标志分别归一化，跨表 token 通过 XTI 解析。calamine 的 BIFF8 补丁不替代 `swap_gt` 比较运算纠正，也不扩展多表跨度／外部工作簿。导出空值且有效样式索引为 0 的坐标时不发 BLANK，避免把默认字体差异扩散为整个使用矩形的显式格式；非默认单元格／行／列样式仍经过原格式路径。
+
+BIFF8 样式使用标准 FONT 索引承载字体名／族／字号及粗体、斜体、下划线、删除线，并使用标准 cell-XF 属性位；XF15 默认样式在原始值／公式读入后安装，并同步到引号数字文本导入时生成的 XF。只有精确匹配冻结旧版 PureOffice 特征时才采用旧字体／XF 解释，数字格式字面大小写保留。XLS 行高通过稀疏 ROW 记录写出数据行及显式自定义／隐藏／空行元数据，读入后直接安装行属性；表格渲染中的 wrap 与纵向对齐独立处理。
+
+`xls.rs` 从默认及有效引用样式构造确定性的共享 56 色 BIFF8 调色板，写出字体、纯色填充、基本边框颜色、九种模型边框样式和对角线元数据；主题／tint 转为当前 RGB 外观，`None` 保持字体自动色、无填充和可见自动边框的不同语义，非法颜色或超过 56 色阻止 XLS 保存。`xls_styles.rs` 分离固定内建色和可变调色板并读取对角线；非实心填充仍为既有前景色近似。仓库内 `preserve.rs` 适配 XLSX 标准 `diagonalUp`／`diagonalDown` 与规范边框名称，同时读取先前的小写拼写，不改 vendor。
+
+界面 border canvas 和表格 PDF 共用 GPUI-free 的 `src/sheet/borders.rs`，把九种样式展开为实线段，保留双线间隙、上下对角线及普通／合并格的视口边界；`slantDashDot` 采用中等 dash-dot 近似。先裁取可见区间再展开图案，避免为离屏点线创建大量元素。合并对角线用锚点的完整区域，周边保留各格样式。表格 PDF 同时输出纯色填充、字体颜色、边框和合并区域，并处理隐藏行列、缩放、分页裁切与网格开关。XLS 的 `legacy.rs` 在 XF 绘制后恢复 calamine 读出的合并元数据，清空覆盖格内容但保留样式，避免调用会重铺样式的合并编辑 API；`xls.rs` 每 1026 个合并区写一条 MERGEDCELLS，合并格直接序列化模型中的 XF 样式，不把相邻格的显示边框写成内部边。
+
+macOS 原生已验证 50%／100%／200% 缩放、Ribbon 编辑／撤销、XLSX／XLS／XLS→XLSX 新进程读回及应用内 PDF。超过 1026 个合并区仅有引擎回归，未做原生验收；图案／渐变填充仍不支持完整模型绘制。此范围不证明 Office/WPS 互操作、Windows/Linux 实机、GPU 根因或整体旧格式完成。
+
+表格网格与 PDF 共用无 GPUI 的文本断行 helper：词边界、中日韩字符及长词字素回退，分别由 GPUI shaping 和 PDF 测量提供宽度。网格在普通／合并区域内显式逐行定位，保持横向及整块纵向对齐和裁切，未换行值仍为单行；编辑器、公式栏与命中区域不变。表格 PDF 传递字体族、字号、粗斜体、下划线、删除线和颜色，并处理换行、纵向对齐及单元格／合并格／分页带裁切。PDF reader 采用 ActualText 修复 Quartz 共享中日韩字形的搜索歧义，不做部首归一化；portable 按已安装字体族、粗斜体及逐字回退解析字体，只有自动化回归，未原生验收。macOS 原生覆盖 50%／100%／200%、编辑 Undo/Redo、PDF 搜索及新进程读回；跨页带裁切仅自动化覆盖，外部软件和其他平台未验证。
+
+DOC 批注的标准 PLC、作者／bookmark／日期二进制结构集中在 `crates/core/src/doc_comments.rs`；reader 保留冻结旧版结构的兼容分支，writer 在正文 flatten 后插入 reference 并统一调整段落、脚注、尾注和范围 CP。UI 的批注导航仍使用原块／字节范围，定位单元格时映射到外层表格的分页位置，不能把精确文字选区改成整单元格编辑选区。DOCX 批注按真实段落及显式换行读入，不用 `text_all().trim()` 拼接正文。
 
 
 PureOffice 是一个单进程 GPUI 应用（Rust，约 4 万行）。一篇文档在内存里是一棵 block 树（`model.rs`），在磁盘上是一份 DocxXML 文件（`docxml.rs`）。编辑器把这棵树画成一个虚拟化列表。

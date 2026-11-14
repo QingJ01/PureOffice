@@ -12,8 +12,23 @@
 //! directory, the user edit and the Current User stream.
 
 use crate::*;
-use std::collections::HashMap;
+use std::collections::{HashMap,HashSet};
 use std::io::Write;
+
+#[path="ppt_media.rs"]
+mod media;
+#[path="ppt_tables.rs"]
+mod tables;
+#[path="ppt_masters.rs"]
+mod masters;
+#[path="ppt_animation.rs"]
+mod animation_import;
+#[path="ppt_master_export.rs"]
+mod master_export;
+pub(crate) fn main_layout(p:&Presentation,layout:&str)->Option<String> {masters::main_layout(p,layout)}
+#[cfg(test)]
+#[path="ppt_fixtures.rs"]
+mod fixtures;
 
 const EMPTY: &[u8] = include_bytes!("../assets/empty.ppt");
 /// EMU per master unit (576 per inch).
@@ -41,15 +56,34 @@ struct Rec {
 
 fn records(b: &[u8], mut o: usize, end: usize) -> Vec<Rec> {
     let mut v = vec![];
-    while o + 8 <= end.min(b.len()) {
+    let end=end.min(b.len());
+    while o <= end && end-o>=8 && v.len()<100_000 {
         let vi = u16_at(b, o);
         let ty = u16_at(b, o + 2);
         let len = u32_at(b, o + 4) as usize;
-        let body_end = (o + 8 + len).min(b.len());
+        let Some(body_end)=(o+8).checked_add(len).filter(|e|*e<=end) else {break;};
         v.push(Rec { ver: vi & 0xF, inst: vi >> 4, ty, start: o + 8, end: body_end });
-        o = o + 8 + len;
+        o = body_end;
     }
     v
+}
+
+fn record_at(b:&[u8],o:usize)->Result<Rec,Error> {
+    let header=b.get(o..o.saturating_add(8)).ok_or_else(||Error::Corrupt("truncated PPT record".into()))?;
+    let end=o.checked_add(8).and_then(|s|s.checked_add(u32_at(header,4) as usize)).filter(|e|*e<=b.len()).ok_or_else(||Error::Corrupt("PPT record length".into()))?;
+    Ok(Rec {ver:u16_at(header,0)&15,inst:u16_at(header,0)>>4,ty:u16_at(header,2),start:o+8,end})
+}
+
+fn validate_records(b:&[u8],start:usize,end:usize,depth:usize,budget:&mut usize)->Result<(),Error> {
+    if depth>64 {return Err(Error::Corrupt("PPT nesting limit".into()));}
+    let mut at=start;
+    while at<end {
+        if end-at<8 && b[at..end].iter().all(|n|*n==0) {break;}
+        let r=record_at(b,at)?;
+        if r.end>end||*budget==0 {return Err(Error::Corrupt("PPT container or record-count limit".into()));}*budget-=1;
+        if r.ver==15 {validate_records(b,r.start,r.end,depth+1,budget)?;}
+        at=r.end;
+    }Ok(())
 }
 
 fn child(b: &[u8], r: &Rec, ty: u16) -> Option<Rec> {
@@ -67,36 +101,43 @@ fn find_deep(b: &[u8], r: &Rec, ty: u16, out: &mut Vec<Rec>) {
 }
 
 /// Persist id → stream offset, newest edit first wins.
-fn persist(doc: &[u8], mut edit: usize) -> (HashMap<u32, usize>, u32) {
+fn persist(doc: &[u8], mut edit: usize) -> Result<(HashMap<u32, usize>, u32),Error> {
     let mut map = HashMap::new();
     let mut doc_ref = 0;
     let mut guard = 0;
-    while edit + 8 + 28 <= doc.len() && u16_at(doc, edit + 2) == 0x0FF5 && guard < 1000 {
-        let body = edit + 8;
+    let mut visited=HashSet::new();
+    loop {
+        if guard>=1000||!visited.insert(edit) {return Err(Error::Corrupt("cyclic or oversized PPT edit chain".into()));}
+        let ue=record_at(doc,edit)?;
+        if ue.ty!=0x0FF5||ue.end-ue.start<28 {return Err(Error::Corrupt("PPT user edit".into()));}
+        let body = ue.start;
         if doc_ref == 0 {
             doc_ref = u32_at(doc, body + 16);
         }
         let dir = u32_at(doc, body + 12) as usize;
-        if u16_at(doc, dir + 2) == 0x1772 {
-            let len = u32_at(doc, dir + 4) as usize;
-            let mut o = dir + 8;
-            while o + 4 <= dir + 8 + len {
+        let directory=record_at(doc,dir)?;
+        if matches!(directory.ty,0x1771|0x1772) {
+            let mut o = directory.start;
+            while o<directory.end {
+                if directory.end-o<4 {return Err(Error::Corrupt("PPT persist directory".into()));}
                 let e = u32_at(doc, o);
                 let (id, n) = (e & 0xFFFFF, e >> 20);
+                if n==0||id==0||id+n>0x100000||directory.end-o-4<(n as usize)*4||map.len()+n as usize>65536 {return Err(Error::Corrupt("PPT persist limit".into()));}
                 for k in 0..n {
-                    map.entry(id + k).or_insert(u32_at(doc, o + 4 + k as usize * 4) as usize);
+                    let offset=u32_at(doc,o+4+k as usize*4) as usize;record_at(doc,offset)?;
+                    map.entry(id + k).or_insert(offset);
                 }
                 o += 4 + n as usize * 4;
             }
-        }
+        } else {return Err(Error::Corrupt("PPT persist directory type".into()));}
         let last = u32_at(doc, body + 8) as usize;
-        if last == 0 || last == edit {
+        if last == 0 {
             break;
         }
         edit = last;
         guard += 1;
     }
-    (map, doc_ref)
+    Ok((map, doc_ref))
 }
 
 fn text_of(b: &[u8], r: &Rec) -> Option<String> {
@@ -110,26 +151,34 @@ fn text_of(b: &[u8], r: &Rec) -> Option<String> {
 /// Paragraphs from text plus its StyleTextPropAtom (alignment, bold,
 /// italic, underline, size).
 fn text_body(text: &str, style: Option<&[u8]>, def_size: f32) -> TextBody {
+    text_body_inherited(text,style,def_size,&[])
+}
+
+fn text_body_inherited(text:&str,style:Option<&[u8]>,def_size:f32,defaults:&[masters::TextStyle])->TextBody {
     let chars: Vec<char> = text.chars().collect();
-    let n = chars.len() + 1;
+    let n = text.encode_utf16().count() + 1;
     let mut aligns = vec![Align::Left; n];
     let mut runs_props = vec![(false, false, false, None::<f32>, None::<Rgb>); n];
+    let mut levels=vec![0u8;n];let mut bullets=vec![None;n];let mut masks=vec![0u32;n];let mut own_align=vec![false;n];
     if let Some(s) = style {
         let mut o = 0;
         let mut at = 0;
         while at < n && o + 10 <= s.len() {
             let count = u32_at(s, o) as usize;
             let mask = u32_at(s, o + 6);
+            let level=u16_at(s,o+4).min(4) as u8;
             o += 10;
             let mut align = None;
             // PF fields in mask order; only alignment is used, the rest skipped.
-            let sizes: &[(u32, usize)] = &[(0x000F, 2), (0x0080, 4), (0x0010, 2), (0x0040, 2), (0x0020, 4), (0x0800, 2), (0x1000, 2), (0x2000, 2), (0x4000, 2), (0x8000, 2), (0x0100, 2), (0x0200, 2), (0x0400, 2), (0x10000, 2), (0x00E0_0000, 2), (0x0002_0000, 2), (0x0100_0000, 2), (0x0200_0000, 0)];
+            let mut bullet=None;
+            let sizes: &[(u32, usize)] = &[(0x000F, 2), (0x0080, 2), (0x0010, 2), (0x0040, 2), (0x0020, 4), (0x0800, 2), (0x1000, 2), (0x2000, 2), (0x4000, 2), (0x0100, 2), (0x0400, 2), (0x8000, 2), (0x100000, 0), (0x10000, 2), (0x000E_0000, 2), (0x0020_0000, 2)];
             for &(bit, len) in sizes {
                 if mask & bit != 0 {
+                    if bit==15&&mask&1!=0 {bullet=Some(u16_at(s,o)&1!=0);}
                     if bit == 0x0800 {
                         align = Some(match u16_at(s, o) { 1 => Align::Center, 2 => Align::Right, 3 => Align::Justify, _ => Align::Left });
                     }
-                    if bit == 0x0200_0000 {
+                    if bit == 0x100000 {
                         // tabStops: count then 4 bytes each.
                         o += 2 + u16_at(s, o) as usize * 4;
                     } else {
@@ -137,8 +186,8 @@ fn text_body(text: &str, style: Option<&[u8]>, def_size: f32) -> TextBody {
                     }
                 }
             }
-            for a in aligns.iter_mut().skip(at).take(count) {
-                *a = align.unwrap_or(Align::Left);
+            for i in at..at.saturating_add(count).min(n) {
+                aligns[i]=align.unwrap_or(Align::Left);own_align[i]=align.is_some();levels[i]=level;bullets[i]=bullet;
             }
             at += count.max(1);
         }
@@ -177,16 +226,23 @@ fn text_body(text: &str, style: Option<&[u8]>, def_size: f32) -> TextBody {
             for r in runs_props.iter_mut().skip(at).take(count) {
                 *r = (bold, italic, under, size, color);
             }
+            for m in masks.iter_mut().skip(at).take(count) {*m=mask;}
             at += count.max(1);
         }
     }
+    for i in 0..n {if let Some(d)=defaults.get(levels[i] as usize).or_else(||defaults.last()) {let (bold,_,_,size,color)=&mut runs_props[i];if masks[i]&1==0 {*bold=d.bold.unwrap_or(false);}
+    if size.is_none() {*size=d.size;}
+    if color.is_none() {*color=d.color;}
+    if !own_align[i] {aligns[i]=d.align.unwrap_or(Align::Left);}
+    if bullets[i].is_none() {bullets[i]=d.bullet;}}}
     let mut paras = vec![];
     let mut cur = Para { def_size, ..Default::default() };
     let mut run: Option<Run> = None;
     let mut first = true;
-    for (i, ch) in chars.iter().enumerate() {
+    let mut utf16=0;for ch in &chars {let i=utf16;utf16+=ch.len_utf16();
         if first {
             cur.align = aligns[i];
+            cur.level=levels[i];cur.bullet=bullets[i].unwrap_or(false);cur.def_size=defaults.get(levels[i] as usize).and_then(|d|d.size).unwrap_or(def_size);
             first = false;
         }
         if *ch == '\r' || *ch == '\u{b}' {
@@ -287,13 +343,16 @@ fn read_transition(b: &[u8], sc: &Rec) -> Transition {
 
 fn shape_of(b: &[u8], sp: &Rec, outline: &[String], id: &mut u32) -> Option<Shape> {
     let fsp = child(b, sp, 0xF00A)?;
+    if fsp.end-fsp.start<8 {return None;}
     let kind = fsp.inst;
     let flags = u32_at(b, fsp.start + 4);
     if flags & 0x1 != 0 {
         return None; // the group / patriarch
     }
-    let anchor = child(b, sp, 0xF010).or_else(|| child(b, sp, 0xF00F))?;
-    let (top, left, right, bottom) = if anchor.end - anchor.start >= 16 {
+    let placeholder=masters::ph(b,sp);let anchor = child(b, sp, 0xF010).or_else(|| child(b, sp, 0xF00F));
+    if anchor.is_none()&&placeholder.is_none() {return None;}let empty=Rec {start:0,end:0,ty:0,inst:0,ver:0};let anchor=anchor.as_ref().unwrap_or(&empty);
+    if anchor.end-anchor.start<8&&placeholder.is_none() {return None;}
+    let (top, left, right, bottom) = if anchor.end==anchor.start {(0,0,0,0)} else if anchor.end - anchor.start >= 16 {
         (u32_at(b, anchor.start + 4) as i32 as i64, u32_at(b, anchor.start) as i32 as i64, u32_at(b, anchor.start + 8) as i32 as i64, u32_at(b, anchor.start + 12) as i32 as i64)
     } else {
         (i16_at(b, anchor.start) as i64, i16_at(b, anchor.start + 2) as i64, i16_at(b, anchor.start + 4) as i64, i16_at(b, anchor.start + 6) as i64)
@@ -302,12 +361,15 @@ fn shape_of(b: &[u8], sp: &Rec, outline: &[String], id: &mut u32) -> Option<Shap
     let geom = SPT.iter().find(|x| x.0 == kind).map(|x| x.1).unwrap_or("rect");
     *id += 1;
     let mut s = Shape::new(*id, &format!("Shape {}", *id), geom, (mu(left), mu(top), mu(right - left), mu(bottom - top)));
+    s.id=u32_at(b,fsp.start);s.ph=placeholder;
     s.dirty = false;
     s.flip_h = flags & 0x40 != 0;
     s.flip_v = flags & 0x80 != 0;
     // FOPT: fill and line.
+    let mut text_anchor=None;
     if let Some(opt) = child(b, sp, 0xF00B) {
         let n = opt.inst as usize;
+        if opt.end-opt.start<n*6 {return None;}
         let mut filled = kind != 202;
         let mut lined = kind != 202;
         let (mut fill, mut line, mut lw) = (None, None, None);
@@ -316,6 +378,7 @@ fn shape_of(b: &[u8], sp: &Rec, outline: &[String], id: &mut u32) -> Option<Shap
             let pid = u16_at(b, o) & 0x3FFF;
             let val = u32_at(b, o + 2);
             match pid {
+                0x0087 => text_anchor=Some(match val {1|4=>Anchor::Middle,2|5|7=>Anchor::Bottom,_=>Anchor::Top}),
                 0x0181 => fill = ofa_color(val),
                 0x01C0 => line = ofa_color(val),
                 0x0004 => s.rot = val as i32 as f32 / 65536.,
@@ -323,6 +386,8 @@ fn shape_of(b: &[u8], sp: &Rec, outline: &[String], id: &mut u32) -> Option<Shap
                 0x01D1 => s.arrow = val != 0,
                 0x01BF => filled = val & 0x0010_0000 == 0 || val & 0x10 != 0,
                 0x01FF => lined = val & 0x0008_0000 == 0 || val & 0x8 != 0,
+                0x0104 => s.image=Some(format!("legacy-ppt:{val}")),
+                0x0186 if kind!=75 => s.image=Some(format!("legacy-ppt:{val}")),
                 _ => {}
             }
         }
@@ -345,17 +410,24 @@ fn shape_of(b: &[u8], sp: &Rec, outline: &[String], id: &mut u32) -> Option<Shap
             }
         }
     }
-    let ph = child(b, sp, 0xF011).and_then(|cd| child(b, &cd, 0x0BC3)).map(|p| b[p.start + 4]);
+    let ph = child(b, sp, 0xF011).and_then(|cd| child(b, &cd, 0x0BC3)).filter(|p|p.end-p.start>=8).map(|p| b[p.start + 4]);
     let is_title = matches!(ph, Some(0x0D) | Some(0x0F) | Some(0x11));
     if let Some(t) = text {
         let mut tb = text_body(&t, style.as_deref(), if is_title { 40. } else { 20. });
         if is_title {
             tb.anchor = Anchor::Middle;
         }
+        if let Some(anchor)=text_anchor {tb.anchor=anchor;}
         s.text = Some(tb);
     }
     if kind == 75 {
         s.kind = Kind::Picture;
+        if let Some(opt)=child(b,sp,0xF00B) {
+            let mut crop=[0i32;4];
+            for k in 0..usize::from(opt.inst) {let at=opt.start+k*6;let pid=u16_at(b,at)&0x3FFF;if (0x0100..=0x0103).contains(&pid) {crop[(pid-0x0100) as usize]=u32_at(b,at+2) as i32;}}
+            let pct=|fixed:i32|(f64::from(fixed)*100000./65536.).round() as i64;
+            s.raw=format!("<a:srcRect t=\"{}\" b=\"{}\" l=\"{}\" r=\"{}\"/>",pct(crop[0]),pct(crop[1]),pct(crop[2]),pct(crop[3]));
+        }
     }
     Some(s)
 }
@@ -397,6 +469,7 @@ fn read_level(b: &[u8], parent: &Rec, outline: &[String], id: &mut u32) -> Vec<S
                     let mut g = Shape::new(*id, &format!("Group {}", *id), "rect", (x, y, (r - x).max(1), (bt - y).max(1)));
                     g.kind = Kind::Group;
                     g.children = kids;
+                    tables::read(b,&c,&mut g);
                     out.push(g);
                 }
             }
@@ -411,9 +484,11 @@ fn read_level(b: &[u8], parent: &Rec, outline: &[String], id: &mut u32) -> Vec<S
 pub fn import(bytes: &[u8]) -> Result<Presentation, Error> {
     let cfb = pureoffice_opc::cfb_read::Cfb::open(bytes).ok_or_else(|| Error::Corrupt("not a compound file".into()))?;
     let doc = cfb.stream("PowerPoint Document").ok_or_else(|| Error::Corrupt("no PowerPoint Document stream".into()))?;
+    if doc.len()>128*1024*1024 {return Err(Error::Corrupt("PPT document size limit".into()));}
+    validate_records(&doc,0,doc.len(),0,&mut 100_000)?;
     let cu = cfb.stream("Current User").unwrap_or_default();
     let edit = u32_at(&cu, 16) as usize;
-    let (map, doc_ref) = persist(&doc, edit);
+    let (map, doc_ref) = persist(&doc, edit)?;
     let doc_at = *map.get(&doc_ref).ok_or_else(|| Error::Corrupt("document container".into()))?;
     let dc = records(&doc, doc_at, doc.len()).into_iter().next().filter(|r| r.ty == 0x03E8).ok_or_else(|| Error::Corrupt("document container".into()))?;
     let size = child(&doc, &dc, 0x03E9).map(|a| (u32_at(&doc, a.start) as i64, u32_at(&doc, a.start + 4) as i64)).unwrap_or((5760, 4320));
@@ -421,14 +496,14 @@ pub fn import(bytes: &[u8]) -> Result<Presentation, Error> {
     p.set_size((size.0 as f64 * EMU_PER_MU) as i64, (size.1 as f64 * EMU_PER_MU) as i64);
     p.slides.clear();
     let slwt = records(&doc, dc.start, dc.end).into_iter().find(|r| r.ty == 0x0FF0 && r.inst == 0);
-    let mut entries: Vec<(u32, Vec<String>)> = vec![];
+    let mut entries: Vec<(u32,u32, Vec<String>)> = vec![];
     if let Some(l) = slwt {
         for r in records(&doc, l.start, l.end) {
             match r.ty {
-                0x03F3 => entries.push((u32_at(&doc, r.start), vec![])),
+                0x03F3 if r.end-r.start>=20 => entries.push((u32_at(&doc, r.start),u32_at(&doc,r.start+12), vec![])),
                 0x0FA0 | 0x0FA8 => {
                     if let (Some(e), Some(t)) = (entries.last_mut(), text_of(&doc, &r)) {
-                        e.1.push(t);
+                        e.2.push(t);
                     }
                 }
                 _ => {}
@@ -436,7 +511,16 @@ pub fn import(bytes: &[u8]) -> Result<Presentation, Error> {
         }
     }
     let layout = p.layouts().first().map(|l| l.0.clone());
-    for (pid, outline) in entries {
+    let pictures=cfb.stream("Pictures").unwrap_or_default();
+    let images=media::read(&doc,&dc,&pictures);let mut warnings=vec![];
+    let masters=masters::Masters::read(&doc,&dc,&map,&mut p,&images,&mut warnings);
+    if !masters.items.is_empty() {if pictures.len()<=128*1024*1024 {p.pkg.put("pureoffice/legacy-master-pictures.bin",pictures.clone(),Some("application/octet-stream"));}else {warnings.push("母版原始图片流超过保留预算 / Source master picture stream exceeds preservation budget".into());}
+    if let Some(dgg)=child(&doc,&dc,0x040B) {p.pkg.put("pureoffice/legacy-master-resources.bin",doc[dgg.start-8..dgg.end].to_vec(),Some("application/octet-stream"));}}
+    let notes_list=records(&doc,dc.start,dc.end).into_iter().find(|r|r.ty==0x0FF0&&r.inst==2);
+    let mut note_entries:Vec<(u32,u32,Vec<String>)>=vec![];
+    if let Some(l)=notes_list {for r in records(&doc,l.start,l.end) {match r.ty {0x03F3 if r.end-r.start>=20=>note_entries.push((u32_at(&doc,r.start+12),u32_at(&doc,r.start),vec![])),0x0FA0|0x0FA8=>if let Some(entry)=note_entries.last_mut()&&let Some(t)=text_of(&doc,&r) {entry.2.push(t);},_=>{}}}}
+    let notes:HashMap<u32,(u32,Vec<String>)>=note_entries.into_iter().map(|(id,persist,text)|(id,(persist,text))).collect();
+    for (pid,slide_id, outline) in entries {
         let Some(&at) = map.get(&pid) else { continue };
         let Some(sc) = records(&doc, at, doc.len()).into_iter().next().filter(|r| r.ty == 0x03EE) else { continue };
         let ix = p.add_slide(None, layout.as_deref());
@@ -446,11 +530,33 @@ pub fn import(bytes: &[u8]) -> Result<Presentation, Error> {
             find_deep(&doc, &dr, 0xF004, &mut sps);
         }
         let mut id = 1;
-        let shapes: Vec<Shape> = if let Some(dr) = child(&doc, &sc, 0x040C) {
+        let mut shapes: Vec<Shape> = if let Some(dr) = child(&doc, &sc, 0x040C) {
             read_tree(&doc, &dr, &outline, &mut id)
         } else {
             sps.iter().filter_map(|sp| shape_of(&doc, sp, &outline, &mut id)).filter(|s| s.kind != Kind::Picture).collect()
         };
+        let inherited_animations=masters.slide(&doc,&sc,&mut p,ix,&mut shapes,&images,&mut warnings);
+        media::attach(&mut p,ix,&mut shapes,&images,&mut warnings);
+        let animations=animation_import::read_slide(&doc,&sc,&shapes,inherited_animations);
+        let note_id=child(&doc,&sc,0x03EF).filter(|r|r.end-r.start>=20).map(|r|u32_at(&doc,r.start+16)).unwrap_or(0);
+        if note_id!=0 {
+            let note=notes.get(&note_id).and_then(|entry|map.get(&entry.0)).and_then(|at|record_at(&doc,*at).ok()).filter(|r|r.ty==0x03F0);
+            if let Some(note)=note.filter(|r|child(&doc,r,0x03F1).is_some_and(|a|a.end-a.start>=6&&u32_at(&doc,a.start)==slide_id)) {
+                let mut bodies=vec![];find_deep(&doc,&note,0xF004,&mut bodies);
+                let mut texts=vec![];
+                for sp in bodies {
+                    let ph=child(&doc,&sp,0xF011).and_then(|r|child(&doc,&r,0x0BC3)).filter(|r|r.end-r.start>=8).map(|r|doc[r.start+4]);
+                    if let Some(textbox)=child(&doc,&sp,0xF00D) {
+                        let body=ph.map(|p|p==12).unwrap_or_else(||child(&doc,&textbox,0x0F9F).is_some_and(|r|r.end-r.start>=4&&u32_at(&doc,r.start)==6));
+                        if body {for r in records(&doc,textbox.start,textbox.end) {
+                            let text=if r.ty==0x0F9E&&r.end-r.start>=4 {notes.get(&note_id).and_then(|entry|entry.1.get(u32_at(&doc,r.start) as usize)).cloned()} else {text_of(&doc,&r)};
+                            if let Some(text)=text {texts.push(text.replace('\r',"\n"));}
+                        }}
+                    }
+                }
+                p.slides[ix].notes=texts.join("\n");p.slides[ix].notes_dirty=true;
+            } else {warnings.push(format!("幻灯片 {} 的备注关联无效 / Invalid notes association on slide {}",ix+1,ix+1));}
+        }
         // 切换: our SlideShowSlideInfoAtom mapping (0x03F9).
         let transition = read_transition(&doc, &sc);
         let slide = &mut p.slides[ix];
@@ -460,11 +566,15 @@ pub fn import(bytes: &[u8]) -> Result<Presentation, Error> {
         }
         slide.transition = transition;
         slide.dirty = true;
+        slide.animations=animations;
+        if !slide.animations.warnings.is_empty() {
+            let warning=slide.animations.warnings.join("; ");
+            slide.src=animation::set_legacy_warnings(&slide.src,&slide.animations.warnings)
+                .ok_or_else(||Error::Corrupt("could not persist slide-local legacy animation warning".into()))?;
+            warnings.push(format!("幻灯片 {} 动画：{} / Slide {} animation: {}",ix+1,warning,ix+1,warning));
+        }
     }
-    // 演讲者备注: the notes SlideListWithText (instance 6) holds one entry per
-    // slide, in slide order. Only the text atoms are used (the notes page's
-    // OfficeArt shapes stay untouched because we never rewrite them).
-    if let Some(l) = records(&doc, dc.start, dc.end).into_iter().find(|r| r.ty == 0x0FF0 && r.inst == 6) {
+    if notes_list.is_none()&&let Some(l) = records(&doc, dc.start, dc.end).into_iter().find(|r| r.ty == 0x0FF0 && r.inst == 6) {
         let mut notes: Vec<String> = vec![];
         for r in records(&doc, l.start, l.end) {
             match r.ty {
@@ -483,12 +593,14 @@ pub fn import(bytes: &[u8]) -> Result<Presentation, Error> {
         for (i, n) in notes.into_iter().enumerate() {
             if i < p.slides.len() {
                 p.slides[i].notes = n;
+                p.slides[i].notes_dirty=true;
             }
         }
     }
     if p.slides.is_empty() {
         p.add_slide(None, None);
     }
+    media::warnings(&mut p,&warnings);
     Ok(p)
 }
 
@@ -515,7 +627,7 @@ fn bgr(c: Rgb) -> u32 {
     ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
 }
 
-fn text_box(s: &Shape, spid: u32) -> Vec<u8> {
+fn text_box(s: &Shape, spid: u32, child_shape:bool,master:bool) -> Vec<u8> {
     let ty: u16 = match (SPT.iter().find(|x| x.1 == s.geom && x.0 != 202), s.fill.is_some() || s.line.is_some()) {
         (Some(&(t, _)), _) if t != 1 => t,
         (_, true) => 1,
@@ -523,7 +635,7 @@ fn text_box(s: &Shape, spid: u32) -> Vec<u8> {
     };
     let mut body = vec![];
     let mut fsp = spid.to_le_bytes().to_vec();
-    fsp.extend_from_slice(&(0x0000_0A00u32 | if s.flip_h { 0x40 } else { 0 } | if s.flip_v { 0x80 } else { 0 }).to_le_bytes());
+    fsp.extend_from_slice(&(0x0000_0A00u32 | if child_shape {2} else {0} | if s.flip_h { 0x40 } else { 0 } | if s.flip_v { 0x80 } else { 0 }).to_le_bytes());
     rh(&mut body, 2, ty, 0xF00A, &fsp);
     let mut props: Vec<(u16, u32)> = vec![];
     match s.fill {
@@ -547,54 +659,53 @@ fn text_box(s: &Shape, spid: u32) -> Vec<u8> {
         }
         None => props.push((0x01FF, 0x0008_0000)),
     }
+    if let Some(t)=&s.text {props.push((0x0087,match t.anchor {Anchor::Top=>0,Anchor::Middle=>1,Anchor::Bottom=>2}));}
+    props.sort_by_key(|(key,_)|*key&0x3FFF);
     let opt: Vec<u8> = props.iter().flat_map(|(p, v)| [p.to_le_bytes().to_vec(), v.to_le_bytes().to_vec()].concat()).collect();
     rh(&mut body, 3, props.len() as u16, 0xF00B, &opt);
-    let anchor: Vec<u8> = [mu(s.y), mu(s.x), mu(s.x + s.w), mu(s.y + s.h)].iter().flat_map(|v| v.to_le_bytes()).collect();
-    rh(&mut body, 0, 0, 0xF010, &anchor);
+    let anchor: Vec<u8> = [s.x,s.y,s.x+s.w,s.y+s.h].iter().flat_map(|v|if child_shape {((*v as f64/EMU_PER_MU).round() as i32).to_le_bytes()}else {i32::from(mu(*v)).to_le_bytes()}).collect();
+    rh(&mut body, 0, 0, if child_shape {0xF00F} else {0xF010}, &anchor);
     if let Some(t) = &s.text {
         let mut tb = vec![];
-        rh(&mut tb, 0, 0, 0x0F9F, &4u32.to_le_bytes());
+        let text_type=match s.ph.as_ref().map(|p|p.0.as_str()) {Some("notesBody")=>2,Some("title")=>0,Some("body")=>1,Some("ctrTitle")=>6,Some("subTitle")=>5,_=>4u32};
+        rh(&mut tb, 0, 0, 0x0F9F, &text_type.to_le_bytes());
         let mut text = String::new();
         let mut cf: Vec<(usize, &Run, f32)> = vec![];
-        let mut pf: Vec<(usize, Align)> = vec![];
+let mut pf: Vec<(usize, &Para)> = vec![];
         for (i, p) in t.paras.iter().enumerate() {
-            let start = text.chars().count();
+            let start = text.encode_utf16().count();
             for r in &p.runs {
                 let r_text = r.text.replace('\n', "\u{b}");
                 text.push_str(&r_text);
-                cf.push((r_text.chars().count(), r, p.def_size));
+cf.push((r_text.encode_utf16().count(), r, p.def_size));
             }
             if i + 1 < t.paras.len() {
                 text.push('\r');
                 cf.push((1, &DEFAULT_RUN, p.def_size));
             }
-            pf.push((text.chars().count() - start + 1, p.align));
+pf.push((text.encode_utf16().count() - start + usize::from(i+1==t.paras.len()), p));
         }
         let u: Vec<u8> = text.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
         rh(&mut tb, 0, 0, 0x0FA0, &u);
-        // StyleTextPropAtom: paragraph runs (alignment), then character runs.
+        // StyleTextPropAtom: paragraph runs, then character runs.
         let mut st = vec![];
-        for (n, a) in &pf {
+        for (n, p) in &pf {
             st.extend_from_slice(&(*n as u32).to_le_bytes());
-            st.extend_from_slice(&0u16.to_le_bytes());
-            st.extend_from_slice(&0x0800u32.to_le_bytes());
-            st.extend_from_slice(&(match a { Align::Left => 0u16, Align::Center => 1, Align::Right => 2, Align::Justify => 3 }).to_le_bytes());
+            st.extend_from_slice(&u16::from(p.level.min(4)).to_le_bytes());
+            st.extend_from_slice(&0x0801u32.to_le_bytes());
+            st.extend_from_slice(&u16::from(p.bullet).to_le_bytes());
+            st.extend_from_slice(&(match p.align { Align::Left => 0u16, Align::Center => 1, Align::Right => 2, Align::Justify => 3 }).to_le_bytes());
         }
         let last = cf.len().saturating_sub(1);
         for (k, (n, r, def)) in cf.iter().enumerate() {
             let n = if k == last { n + 1 } else { *n };
             st.extend_from_slice(&(n as u32).to_le_bytes());
-            let mut mask = 0x0000_0007u32 | 0x20000;
-            if r.color.is_some() {
-                mask |= 0x40000;
-            }
+            let mask = 0x0000_0007u32 | 0x20000 | 0x40000;
             st.extend_from_slice(&mask.to_le_bytes());
             let style = r.bold as u16 | (r.italic as u16) << 1 | (r.underline as u16) << 2;
             st.extend_from_slice(&style.to_le_bytes());
             st.extend_from_slice(&(r.size.unwrap_or(*def).round() as u16).to_le_bytes());
-            if let Some(c) = r.color {
-                st.extend_from_slice(&(bgr(c) | 0xFE00_0000).to_le_bytes());
-            }
+            st.extend_from_slice(&(bgr(r.color.unwrap_or(t.color)) | 0xFE00_0000).to_le_bytes());
         }
         if cf.is_empty() {
             st.extend_from_slice(&1u32.to_le_bytes());
@@ -603,6 +714,10 @@ fn text_box(s: &Shape, spid: u32) -> Vec<u8> {
         rh(&mut tb, 0, 0, 0x0FA1, &st);
         rh(&mut body, 0xF, 0, 0xF00D, &tb);
     }
+    if let Some((kind,idx))=&s.ph {
+        let native=match kind.as_str() {"title"=>if master {1}else {13},"body"=>if master {2}else {14},"ctrTitle"=>if master {3}else {15},"subTitle"=>if master {4}else {16},"dt"=>7,"sldNum"=>8,"ftr"=>9,"hdr"=>10,"notesBody"=>12,_=>0};
+        if native!=0 {let mut placeholder=idx.unwrap_or(0).to_le_bytes().to_vec();placeholder.extend_from_slice(&[native,0,0,0]);let data=rec(0,0,0x0BC3,&placeholder);rh(&mut body,15,0,0xF011,&data);}
+    }
     rec(0xF, 0, 0xF004, &body)
 }
 
@@ -610,87 +725,95 @@ static DEFAULT_RUN: Run = Run { text: String::new(), size: None, bold: false, it
 
 /// Escher shape tree: leaves become sp containers, 组合 becomes a nested
 /// `msofbtSpgrContainer` (0xF003) so the structure survives the round-trip.
-/// 表格 keeps its cell texts in a text box (a real OfficeArt table is not
-/// written; see docs/slides-m8.md).
-fn collect_tree(shapes: &[Shape], out: &mut Vec<u8>, spid: &mut u32, written: &mut u32) {
+/// 表格 emits cell and border shapes with the table group metadata.
+fn collect_tree(shapes: &[Shape], out: &mut Vec<u8>, spid: &mut u32, written: &mut u32,pictures:&media::ExportPlan,child_shape:bool,master:bool) {
     for sh in shapes {
-        if sh.kind == Kind::Group {
-            let mut inner = vec![];
-            // Group frame: an sp container whose FSP carries the group flag; our
-            // reader skips it and derives the frame from the children.
-            rh(&mut inner, 2, 0, 0xF00A, &0u32.to_le_bytes());
-            let group_meta = rec(0xF, 0, 0xF004, &inner);
-            let mut body = vec![];
-            rh(&mut body, 1, 0, 0xF009, &[0; 16]);
-            let mut container = group_meta;
-            collect_tree(&sh.children, &mut container, spid, written);
-            let _ = body;
+        if matches!(sh.kind,Kind::Group|Kind::Table) {
+            *spid+=1;
+            let mu=|v:i64|(v as f64/EMU_PER_MU).round() as i32;
+            let anchor:Vec<u8>=[mu(sh.x),mu(sh.y),mu(sh.x.saturating_add(sh.w)),mu(sh.y.saturating_add(sh.h))].iter().flat_map(|v|v.to_le_bytes()).collect();
+            let mut inner=rec(1,0,0xF009,&anchor);
+            let mut fsp=spid.to_le_bytes().to_vec();fsp.extend_from_slice(&(0xA01u32|if child_shape {2} else {0}).to_le_bytes());rh(&mut inner,2,0,0xF00A,&fsp);
+            let client=if sh.kind==Kind::Table&&!child_shape {[self::mu(sh.y),self::mu(sh.x),self::mu(sh.x+sh.w),self::mu(sh.y+sh.h)].into_iter().flat_map(i16::to_le_bytes).collect::<Vec<_>>()} else {anchor.clone()};
+            rh(&mut inner,0,0,if child_shape {0xF00F} else {0xF010},&client);
+            if sh.kind==Kind::Table||!sh.table_losses.is_empty() {inner.extend_from_slice(&tables::metadata(sh));}
+            let mut container=rec(15,0,0xF004,&inner);
+            let cells=if sh.kind==Kind::Table {tables::cells(sh)} else {vec![]};
+            collect_tree(if sh.kind==Kind::Table {&cells} else {&sh.children}, &mut container, spid, written,pictures,true,master);
             out.extend(rec(0xF, 0, 0xF003, &container));
             *written += 1;
             continue;
         }
-        let mut s2 = sh.clone();
-        if s2.kind == Kind::Table {
-            let text = s2.table.iter().map(|r| r.iter().map(|c| c.plain()).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n");
-            s2.text = Some(TextBody { paras: text.split('\n').map(|l| Para { runs: vec![Run { text: l.into(), ..Default::default() }], def_size: 14., ..Default::default() }).collect(), scale: 1., ..Default::default() });
+        if sh.kind==Kind::Picture {
+            if let Some(picture)=media::picture(sh,*spid+1,child_shape,pictures) {*spid+=1;out.extend_from_slice(&picture);*written+=1;}
+            continue;
         }
+        let s2 = sh.clone();
         if matches!(s2.kind, Kind::Shape | Kind::Table) {
             *spid += 1;
-            out.extend_from_slice(&text_box(&s2, *spid));
+            let shape=text_box(&s2,*spid,child_shape,master);
+            out.extend_from_slice(&shape);
             *written += 1;
         }
     }
 }
 
+pub(crate) fn picture_losses(p:&Presentation)->Vec<(String,String)> {media::export_plan(p).losses}
+pub(crate) fn master_losses(p:&Presentation)->Vec<(String,String,bool)> {master_export::plan(p).losses}
+
+pub(crate) fn validate_export(bytes:&[u8])->Result<(),String> {
+    let file=pureoffice_opc::cfb_read::Cfb::open(bytes).ok_or("Invalid exported CFB")?;let doc=file.stream("PowerPoint Document").ok_or("Missing PowerPoint Document")?;
+    validate_records(&doc,0,doc.len(),0,&mut 100_000).map_err(|e|format!("PPT 场景超出有界记录限制；请保存为 PPTX / PPT scene exceeds bounded record limits; save as PPTX: {e:?}"))
+}
+
+fn drawing_clusters(dgid:u32,start:u32,count:u32,clusters:&mut Vec<(u32,u32)>)->u32 {
+    for cluster in 0..count.div_ceil(1024) {clusters.push((dgid,(count-cluster*1024).min(1024)));}
+    start+count.div_ceil(1024)*1024
+}
+
 pub fn export(p: &Presentation) -> Vec<u8> {
+    let masters=master_export::plan(p);let pictures=media::export_with_masters(p,&masters);
     let base = pureoffice_opc::cfb_read::Cfb::open(EMPTY).expect("empty.ppt");
     let src = base.stream("PowerPoint Document").expect("stream");
     let cu = base.stream("Current User").expect("current user");
     let top = records(&src, 0, src.len());
     let dc = top.iter().find(|r| r.ty == 0x03E8).copied().expect("document");
     let master = top.iter().find(|r| r.ty == 0x03F8).copied().expect("master");
-    let master_bytes = &src[master.start - 8..master.end];
     let scheme = child(&src, &master, 0x07F0).map(|r| src[r.start - 8..r.end].to_vec()).unwrap_or_default();
     let n = p.slides.len() as u32;
-    // Slides: persist ids 3.., slide ids 256.., drawing ids 2.. (the master's is 1).
+    // Master/layout objects precede the slides and notes in the persist directory.
     let mut slides: Vec<Vec<u8>> = vec![];
+    let mut notes_pages=vec![];
     let mut idcls: Vec<(u32, u32)> = vec![];
     let mut total_shapes = 0u32;
+    let mut next_cluster=1024;let (master_bytes,master_shapes,mut spid_max)=master_export::records(&masters,&mut next_cluster,&mut idcls,&pictures);let master_count=master_bytes.len() as u32;let slide_pid=2+master_count;total_shapes+=master_shapes;
     for (i, s) in p.slides.iter().enumerate() {
-        let dgid = i as u32 + 2;
-        let spid0 = dgid * 1024;
-        let mut tree = vec![];
-        let mut patriarch = vec![];
-        rh(&mut patriarch, 1, 0, 0xF009, &[0; 16]);
-        let mut fsp = spid0.to_le_bytes().to_vec();
-        fsp.extend_from_slice(&0x0000_0005u32.to_le_bytes());
-        rh(&mut patriarch, 2, 0, 0xF00A, &fsp);
-        tree.extend_from_slice(&rec(0xF, 0, 0xF004, &patriarch));
-        let mut next_spid = spid0 + 1;
-        let mut written = 1u32; // the patriarch counts too
-        collect_tree(&s.shapes, &mut tree, &mut next_spid, &mut written);
-        let count = written;
-        total_shapes += count;
-        idcls.push((dgid, spid0 + count));
-        let mut dg = vec![];
-        let mut fdg = count.to_le_bytes().to_vec();
-        fdg.extend_from_slice(&(spid0 + count - 1).to_le_bytes());
-        rh(&mut dg, 0, dgid as u16, 0xF008, &fdg);
-        rh(&mut dg, 0xF, 0, 0xF003, &tree);
+        let dgid=i as u32+master_count+1;let (drawing,count,highest)=master_export::drawing(&s.shapes,masters.backgrounds[i].as_ref(),dgid,&mut next_cluster,&mut idcls,&pictures,false);total_shapes+=count;spid_max=spid_max.max(highest);
         let mut body = vec![];
         let mut atom = 0x10u32.to_le_bytes().to_vec();
         atom.extend_from_slice(&[0; 8]);
-        atom.extend_from_slice(&0x8000_0000u32.to_le_bytes());
-        atom.extend_from_slice(&0u32.to_le_bytes());
-        atom.extend_from_slice(&0x0007u16.to_le_bytes());
+        atom.extend_from_slice(&masters.slides[i].to_le_bytes());
+        atom.extend_from_slice(&(256+n+i as u32).to_le_bytes());
+        atom.extend_from_slice(&masters.flags[i].to_le_bytes());
         atom.extend_from_slice(&0u16.to_le_bytes());
         rh(&mut body, 2, 0, 0x03EF, &atom);
-        let mut drawing = vec![];
-        rh(&mut drawing, 0xF, 0, 0xF002, &dg);
-        rh(&mut body, 0xF, 0, 0x040C, &drawing);
+        body.extend_from_slice(&drawing);
         body.extend_from_slice(&scheme);
         body.extend_from_slice(&transition_atom(s.transition));
         slides.push(rec(0xF, 0, 0x03EE, &body));
+        let notes_dgid=master_count+n+i as u32+1;let notes_spid=next_cluster;
+        let mut patriarch=rec(1,0,0xF009,&[0;16]);
+        let mut fsp=notes_spid.to_le_bytes().to_vec();fsp.extend_from_slice(&5u32.to_le_bytes());rh(&mut patriarch,2,0,0xF00A,&fsp);
+        let mut tree=rec(15,0,0xF004,&patriarch);
+        let mut shape=Shape::new(1,"Notes body","rect",(914400,914400,4572000,5486400));shape.ph=Some(("notesBody".into(),None));
+        shape.text=Some(TextBody {paras:s.notes.split('\n').map(|text|Para {runs:vec![Run {text:text.into(),..Default::default()}],def_size:20.,..Default::default()}).collect(),scale:1.,..Default::default()});
+        tree.extend_from_slice(&text_box(&shape,notes_spid+1,false,false));
+        let mut fdg=2u32.to_le_bytes().to_vec();fdg.extend_from_slice(&(notes_spid+1).to_le_bytes());
+        let mut dg=rec(0,notes_dgid as u16,0xF008,&fdg);rh(&mut dg,15,0,0xF003,&tree);
+        let drawing=rec(15,0,0xF002,&dg);
+        let mut atom=(256+i as u32).to_le_bytes().to_vec();atom.extend_from_slice(&[0;4]);
+        let mut note=rec(0,0,0x03F1,&atom);rh(&mut note,15,0,0x040C,&drawing);
+        notes_pages.push(rec(15,0,0x03F0,&note));next_cluster=drawing_clusters(notes_dgid,notes_spid,2,&mut idcls);spid_max=spid_max.max(notes_spid+2);total_shapes+=2;
     }
     // Document container: document atom with our size, the drawing group with
     // our drawings' clusters, and a slide list before EndDocument.
@@ -713,33 +836,32 @@ pub fn export(p: &Presentation) -> Vec<u8> {
                 let dgg = child(&src, &r, 0xF000).expect("dgg container");
                 for c in records(&src, dgg.start, dgg.end) {
                     if c.ty == 0xF006 {
-                        let f = &src[c.start..c.end];
-                        let mut ids: Vec<(u32, u32)> = (0..(u32_at(f, 4).saturating_sub(1)) as usize).map(|k| (u32_at(f, 16 + k * 8), u32_at(f, 20 + k * 8))).collect();
-                        ids.extend(idcls.iter().copied());
+                        let ids=idcls.clone();
                         let mut nf = vec![];
-                        let spid_max = idcls.last().map(|l| l.1 + 1).unwrap_or(u32_at(f, 0)).max(u32_at(f, 0));
                         nf.extend_from_slice(&spid_max.to_le_bytes());
                         nf.extend_from_slice(&(ids.len() as u32 + 1).to_le_bytes());
-                        nf.extend_from_slice(&(u32_at(f, 8) + total_shapes).to_le_bytes());
-                        nf.extend_from_slice(&(u32_at(f, 12) + n).to_le_bytes());
+                        nf.extend_from_slice(&total_shapes.to_le_bytes());
+                        nf.extend_from_slice(&(master_count+n*2).to_le_bytes());
                         for (d, c2) in ids {
                             nf.extend_from_slice(&d.to_le_bytes());
                             nf.extend_from_slice(&c2.to_le_bytes());
                         }
                         rh(&mut dgg_body, c.ver, c.inst, c.ty, &nf);
-                    } else {
+                    } else if c.ty!=0xF001 {
                         dgg_body.extend_from_slice(&src[c.start - 8..c.end]);
                     }
                 }
+                dgg_body.extend_from_slice(&pictures.store);
                 let mut inner = vec![];
                 rh(&mut inner, 0xF, 0, 0xF000, &dgg_body);
                 rh(&mut dbody, r.ver, r.inst, r.ty, &inner);
             }
-            0x0FF0 if r.inst == 0 => {}
+            0x0FF0 if matches!(r.inst,0|1|2|6) => {}
             0x03EA => {
+                let mut master_list=vec![];for (i,m) in masters.parts.iter().enumerate() {let mut a=(2+i as u32).to_le_bytes().to_vec();a.extend([0;8]);a.extend(m.id.to_le_bytes());a.extend([0;4]);rh(&mut master_list,0,0,0x03F3,&a);}rh(&mut dbody,15,1,0x0FF0,&master_list);
                 let mut list = vec![];
                 for i in 0..n {
-                    let mut a = (3 + i).to_le_bytes().to_vec();
+                    let mut a = (slide_pid + i).to_le_bytes().to_vec();
                     a.extend_from_slice(&0u32.to_le_bytes());
                     a.extend_from_slice(&0i32.to_le_bytes());
                     a.extend_from_slice(&(256 + i).to_le_bytes());
@@ -747,20 +869,13 @@ pub fn export(p: &Presentation) -> Vec<u8> {
                     rh(&mut list, 0, 0, 0x03F3, &a);
                 }
                 rh(&mut dbody, 0xF, 0, 0x0FF0, &list);
-                // 备注: a second SlideListWithText (instance 6) listing the notes
-                // text of every slide in slide order (instance 0 is the slides).
                 if n > 0 {
                     let mut notes = vec![];
                     for i in 0..n {
-                        // TextHeaderAtom: textType 6 = notes.
-                        rh(&mut notes, 0, 6, 0x0F9F, &6u32.to_le_bytes());
-                        let text = &p.slides[i as usize].notes;
-                        if !text.is_empty() {
-                            let u: Vec<u8> = text.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
-                            rh(&mut notes, 0, 0, 0x0FA0, &u);
-                        }
+                        let mut a=(slide_pid+n+i).to_le_bytes().to_vec();a.extend_from_slice(&[0;8]);a.extend_from_slice(&(256+n+i).to_le_bytes());a.extend_from_slice(&[0;4]);
+                        rh(&mut notes,0,0,0x03F3,&a);
                     }
-                    rh(&mut dbody, 0xF, 6, 0x0FF0, &notes);
+                    rh(&mut dbody, 0xF, 2, 0x0FF0, &notes);
                 }
                 dbody.extend_from_slice(raw);
             }
@@ -768,9 +883,8 @@ pub fn export(p: &Presentation) -> Vec<u8> {
         }
     }
     let mut stream = rec(0xF, 0, 0x03E8, &dbody);
-    let mut offsets = vec![0u32, stream.len() as u32];
-    stream.extend_from_slice(master_bytes);
-    for s in &slides {
+    let mut offsets = vec![0u32];
+    for s in master_bytes.iter().chain(&slides).chain(&notes_pages) {
         offsets.push(stream.len() as u32);
         stream.extend_from_slice(s);
     }
@@ -785,7 +899,7 @@ pub fn export(p: &Presentation) -> Vec<u8> {
     ue[8..12].copy_from_slice(&0u32.to_le_bytes());
     ue[12..16].copy_from_slice(&dir_at.to_le_bytes());
     ue[16..20].copy_from_slice(&1u32.to_le_bytes());
-    ue[20..24].copy_from_slice(&(offsets.len() as u32).to_le_bytes());
+    ue[20..24].copy_from_slice(&(offsets.len() as u32+1).to_le_bytes());
     rh(&mut stream, old_edit.ver, old_edit.inst, 0x0FF5, &ue);
     let mut cur = cu.clone();
     cur[16..20].copy_from_slice(&edit_at.to_le_bytes());
@@ -797,6 +911,7 @@ pub fn export(p: &Presentation) -> Vec<u8> {
     };
     put("/PowerPoint Document", &stream);
     put("/Current User", &cur);
+    if !pictures.pictures.is_empty() {put("/Pictures",&pictures.pictures);}
     for name in ["\u{5}SummaryInformation", "\u{5}DocumentSummaryInformation"] {
         if let Some(s) = base.stream(name) {
             put(&format!("/{name}"), &s);

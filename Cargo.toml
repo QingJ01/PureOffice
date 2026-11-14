@@ -20,6 +20,7 @@ devtools = []
 [workspace]
 members = ["crates/core", "crates/opc", "crates/sheet", "crates/pdf", "crates/slides"]
 default-members = [".", "crates/core", "crates/opc", "crates/sheet", "crates/pdf", "crates/slides"]
+exclude = ["vendor/ironcalc_base"]
 
 [dependencies]
 pureoffice_core = { path = "crates/core" }
@@ -46,6 +47,10 @@ markup5ever_rcdom = "0.3"
 base64 = "0.22"
 minisign-verify = "0.3.0"
 log = "0.4"
+same-file = "1.0.6"
+
+[dev-dependencies]
+gpui = { version = "0.2.2", features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.24"
@@ -56,7 +61,7 @@ objc = "0.2"
 windows-registry = "0.5"
 # PDF and printing (printing.rs): WebView2, on the same `windows` as GPUI.
 webview2-com = "0.38"
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Memory", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_System_Com", "Win32_System_Memory", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
 
 # GPUI 0.2.2 with local changes: glyphs are rasterized without font
 # smoothing (Feishu's `-webkit-font-smoothing: antialiased`) and grids take
@@ -66,6 +71,8 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gd
 gpui = { path = "vendor/gpui" }
 taffy = { path = "vendor/taffy" }
 xattr = { path = "vendor/xattr" }
+calamine = { path = "vendor/calamine" }
+ironcalc_base = { path = "vendor/ironcalc_base" }
 
 # `objc`'s msg_send! checks `feature = "cargo-clippy"`, which rustc no longer
 # knows about.

@@ -1107,6 +1107,7 @@ impl Window {
 
                         SystemWindowTabController::update_last_active(cx, window.handle.id);
                     })
+                    .map_err(|e| e.context("window activation callback")) // pureoffice: lifecycle diagnostics.
                     .log_err();
             }
         }));
@@ -1126,6 +1127,7 @@ impl Window {
             Box::new(move |event| {
                 handle
                     .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .map_err(|e| e.context("window input callback")) // pureoffice: lifecycle diagnostics.
                     .log_err()
                     .unwrap_or(DispatchEventResult::default())
             })
@@ -4181,14 +4183,15 @@ impl Window {
             .iter()
             .map(|answer| answer.clone().into())
             .collect::<Vec<_>>();
+        let needs_scrollable_detail=detail.is_some_and(|detail|prompts::prompt_detail_requires_scroll(detail,self));
 
         let receiver = match &prompt_builder {
-            PromptBuilder::Default => self
-                .platform_window
-                .prompt(level, message, detail, &answers)
-                .unwrap_or_else(|| {
-                    self.build_custom_prompt(&prompt_builder, level, message, detail, &answers, cx)
-                }),
+            PromptBuilder::Default if needs_scrollable_detail => {
+                self.build_custom_prompt(&prompt_builder,level,message,detail,&answers,cx)
+            }
+            PromptBuilder::Default => self.platform_window.prompt(level,message,detail,&answers).unwrap_or_else(|| {
+                self.build_custom_prompt(&prompt_builder,level,message,detail,&answers,cx)
+            }),
             PromptBuilder::Custom(_) => {
                 self.build_custom_prompt(&prompt_builder, level, message, detail, &answers, cx)
             }

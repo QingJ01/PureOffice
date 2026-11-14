@@ -18,6 +18,7 @@ for image in source.rglob("*"):
         target = bundled / image.relative_to(source)
         assert target.read_bytes() == image.read_bytes(), f"Bundled guide asset is stale: {target}"
 print("Bundled guide assets match their sources")
+cargo("test", "--release", "--manifest-path", "vendor/ironcalc_base/Cargo.toml", "--locked", "--all-targets", "--target-dir", "target")
 cargo("clippy", "--release", "--workspace", "--locked", "--all-targets", "--", "-D", "warnings")
 # The harness build (script driver compiled in) must stay clean too.
 cargo("clippy", "--release", "--workspace", "--locked", "--all-targets", "--features", "devtools", "--", "-D", "warnings")

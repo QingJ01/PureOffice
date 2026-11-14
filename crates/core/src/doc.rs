@@ -4,7 +4,7 @@
 //! paragraph style and justification from the PAPX FKPs (headings by the
 //! built-in heading styles), tables from cell and row marks, and field
 //! results without their codes. Inline pictures come from the Data stream
-//! PICF records (task-40), footnotes from the footnote story, list
+//! PICF records (task-40), footnotes/endnotes through their reference PLCs, list
 //! membership from sprmPIlfo/sprmPIlvl + the PlfLst definitions.
 
 use crate::model::*;
@@ -206,7 +206,8 @@ pub fn import_opts(bytes: &[u8], opts: &ImportOptions) -> Result<Document, Error
     let ccp_text = u32_at(&word, lw + 2 + 3 * 4).ok_or(Error::Corrupt("fib"))?;
     let ccp_ftn = u32_at(&word, lw + 2 + 4 * 4).unwrap_or(0);
     let fclcb = lw + 2 + cslw * 4 + 2;
-    let pair = |i: usize| (u32_at(&word, fclcb + i * 8).unwrap_or(0), u32_at(&word, fclcb + i * 8 + 4).unwrap_or(0));
+    let pair_count=u16_at(&word,fclcb-2).ok_or(Error::Corrupt("fib"))? as usize;
+    let pair = |i: usize| if i>=pair_count {(0,0)} else {(u32_at(&word, fclcb + i * 8).unwrap_or(0), u32_at(&word, fclcb + i * 8 + 4).unwrap_or(0))};
     let (fc_clx, lcb_clx) = pair(33);
     let (fc_chpx, lcb_chpx) = pair(12);
     let (fc_papx, lcb_papx) = pair(13);
@@ -237,8 +238,8 @@ pub fn import_opts(bytes: &[u8], opts: &ImportOptions) -> Result<Document, Error
         });
         p
     });
-    // Walk the pieces: (char, its FC) for the main document text.
-    let mut chars: Vec<(char, u32)> = Vec::with_capacity(ccp_text as usize);
+    // Keep UTF-16 CPs and FCs even across surrogate pairs and piece boundaries.
+    let mut units=vec![];
     for k in 0..n {
         let (Some(cp0), Some(cp1)) = (u32_at(plc, k * 4), u32_at(plc, (k + 1) * 4)) else { break };
         if cp0 >= ccp_text {
@@ -249,27 +250,43 @@ pub fn import_opts(bytes: &[u8], opts: &ImportOptions) -> Result<Document, Error
         let fcv = u32_at(plc, pcd + 2).unwrap_or(0);
         let compressed = fcv & 0x4000_0000 != 0;
         let fc = fcv & 0x3FFF_FFFF;
-        let count = (cp1 - cp0) as usize;
+        let count = cp1.checked_sub(cp0).ok_or(Error::Corrupt("piece order"))? as usize;
         if compressed {
             let start = (fc / 2) as usize;
-            for j in 0..count {
-                let Some(&b) = word.get(start + j) else { break };
-                chars.push((compressed_char(b), (start + j) as u32));
+            let data=word.get(start..start+count).ok_or(Error::Corrupt("text range"))?;
+            for (j,&b) in data.iter().enumerate() {
+                units.push((compressed_char(b) as u16,(start+j) as u32,cp0+j as u32));
             }
         } else {
-            let u: Vec<u16> = (0..count).filter_map(|j| u16_at(&word, fc as usize + j * 2)).collect();
-            for (j, ch) in char::decode_utf16(u.iter().copied()).enumerate() {
-                chars.push((ch.unwrap_or('\u{fffd}'), fc + j as u32 * 2));
+            let data=word.get(fc as usize..fc as usize+count*2).ok_or(Error::Corrupt("text range"))?;
+            for (j,b) in data.as_chunks::<2>().0.iter().enumerate() {
+                units.push((u16::from_le_bytes([b[0],b[1]]),fc+j as u32*2,cp0+j as u32));
             }
         }
     }
+    let mut at=0;
+    let chars:Vec<(char,u32,u32)>=char::decode_utf16(units.iter().map(|u|u.0)).map(|c| {
+        let c=c.unwrap_or('\u{fffd}');let (_,fc,cp)=units[at];at+=c.len_utf16();(c,fc,cp)
+    }).collect();
+    drop(units);
     // Story chars for the footnote and annotation subdocuments (they
-    // follow the main text in cp space — see story_chars).
+    // follow the main text in CP space — see story_units).
     let ccp_hdd = u32_at(&word, lw + 2 + 5 * 4).unwrap_or(0);
     let ccp_atn = u32_at(&word, lw + 2 + 7 * 4).unwrap_or(0);
-    let ftn_chars = story_chars(&word, plc, n, ccp_text, ccp_ftn);
+    let ccp_edn=u32_at(&word,lw+2+8*4).unwrap_or(0);
+    let atn_base=ccp_text.checked_add(ccp_ftn).and_then(|x|x.checked_add(ccp_hdd)).ok_or(Error::Corrupt("stories"))?;
+    let edn_base=atn_base.checked_add(ccp_atn).ok_or(Error::Corrupt("stories"))?;
+    let ftn=story_units(&word,plc,n,ccp_text,ccp_ftn);
+    let edn=story_units(&word,plc,n,edn_base,ccp_edn);
+    if ftn.len()!=ccp_ftn as usize||edn.len()!=ccp_edn as usize {return Err(Error::Corrupt("note story"));}
+    let mut notes=std::collections::HashMap::new();
+    read_notes(&table,pair(2),pair(3),&ftn,ccp_text,false,&mut notes)?;
+    read_notes(&table,pair(46),pair(47),&edn,edn_base,true,&mut notes)?;
+    if chars.iter().filter(|c|notes.contains_key(&c.2)).count()!=notes.len() {return Err(Error::Corrupt("note reference"));}
     // Annotations sit after headers: ccpText + ccpFtn + ccpHdd.
-    let atn_chars = story_chars(&word, plc, n, ccp_text + ccp_ftn + ccp_hdd, ccp_atn);
+    let atn_units=story_units(&word,plc,n,atn_base,ccp_atn);
+    if atn_units.len()!=ccp_atn as usize {return Err(Error::Corrupt("annotation story"));}
+    let annotations=crate::doc_comments::read(&table,pair,&atn_units,atn_base,ccp_text,&chars)?;
     // task-40: picture FCs → extracted payloads, assets written up-front so
     // assemble can drop Image blocks at their anchors.
     let mut pics: std::collections::HashMap<u32, (String, f32, f32)> = std::collections::HashMap::new();
@@ -294,13 +311,14 @@ pub fn import_opts(bytes: &[u8], opts: &ImportOptions) -> Result<Document, Error
         }
     }
     let lists = list_kinds(&table, fc_lst, lcb_lst, fc_lfo, lcb_lfo);
-    Ok(assemble(&chars, &chpx, &papx, &pics, &lists, &ftn_chars, &atn_chars))
+    Ok(assemble(&chars, &chpx, &papx, &pics, &lists, &notes, &annotations))
 }
 
 /// Decode the chars of one subdocument story (cp range `cp0..cp0+len`)
 /// from the piece table — footnote and annotation stories (task-40).
-fn story_chars(word: &[u8], plc: &[u8], n: usize, cp0: u32, len: u32) -> Vec<char> {
+fn story_units(word: &[u8], plc: &[u8], n: usize, cp0: u32, len: u32) -> Vec<u16> {
     let mut out = vec![];
+    let Some(end)=cp0.checked_add(len) else {return out;};
     if len == 0 {
         return out;
     }
@@ -309,29 +327,24 @@ fn story_chars(word: &[u8], plc: &[u8], n: usize, cp0: u32, len: u32) -> Vec<cha
         if b <= cp0 {
             continue;
         }
-        if a >= cp0 + len {
+        if a >= end {
             break;
         }
         let pcd = (n + 1) * 4 + k * 8;
         let fcv = u32_at(plc, pcd + 2).unwrap_or(0);
         let compressed = fcv & 0x4000_0000 != 0;
-        let mut fc = (fcv & 0x3FFF_FFFF) as usize;
-        let mut count = (b - a) as usize;
-        if a < cp0 {
-            let skip = (cp0 - a) as usize;
-            fc += if compressed { skip } else { skip * 2 };
-            count -= skip;
-        }
-        let count = count.min((cp0 + len - a.max(cp0)) as usize);
+        let fc=(fcv&0x3FFF_FFFF) as usize/if compressed {2} else {1};
+        let skip=cp0.saturating_sub(a) as usize;
+        let Some(count)=b.min(end).checked_sub(a.max(cp0)) else {break;};
         if compressed {
-            for j in 0..count {
-                let Some(&x) = word.get(fc / 2 + j) else { break };
-                out.push(compressed_char(x));
+            for j in 0..count as usize {
+                let Some(&x) = word.get(fc+skip+j) else { break };
+                out.push(compressed_char(x) as u16);
             }
         } else {
-            for j in 0..count {
-                let Some(u) = u16_at(word, fc + j * 2) else { break };
-                out.push(char::decode_utf16(std::iter::once(u)).next().unwrap().unwrap_or('\u{fffd}'));
+            for j in 0..count as usize {
+                let Some(u) = u16_at(word,fc+(skip+j)*2) else { break };
+                out.push(u);
             }
         }
     }
@@ -448,74 +461,71 @@ fn lvl_bullet(lst: &[u8], o: usize, _c_lst: usize, _n: usize) -> Option<bool> {
     Some(lvl[4] != 0x17)
 }
 
-/// task-40: footnote story chars → note bodies, in order. Word writes
-/// separator / continuationSeparator / continuationNotice paragraphs first
-/// (each just 0x02 + mark); real notes follow, also 0x02-led.
-fn footnote_bodies(chars: &[char]) -> Vec<String> {
-    let mut paras: Vec<String> = vec![];
-    let mut cur = String::new();
-    for &c in chars {
-        match c {
-            '\r' | '\u{07}' => {
-                paras.push(std::mem::take(&mut cur));
+fn read_notes(table: &[u8], refs: (u32,u32), txt: (u32,u32), story: &[u16], base: u32, end: bool, notes: &mut std::collections::HashMap<u32,NoteBody>) -> Result<(),Error> {
+    if story.is_empty()&&refs.1==0&&txt.1==0 {return Ok(());}
+    let part=|(fc,len):(u32,u32)|if len==0 {Ok(&[][..])} else {table.get(fc as usize..).and_then(|b|b.get(..len as usize)).ok_or(Error::Corrupt("note table"))};
+    let refs=part(refs)?;let txt=part(txt)?;
+    if !refs.is_empty()&&(refs.len()<4||!(refs.len()-4).is_multiple_of(6)) {return Err(Error::Corrupt("note references"));}
+    let n=refs.len().saturating_sub(4)/6;
+    if story.is_empty()&&n==0&&txt.is_empty() {return Ok(());}
+    // Older PureOffice used absolute CPs plus three separator rows in a Plc16.
+    let legacy=!end&&n>0&&txt.len()==(n+3)*6+4&&u32_at(txt,0)==Some(base)
+        &&story.starts_with(&[2,13,2,13,2,13])
+        &&u32_at(txt,(n+3)*4)==base.checked_add(story.len() as u32)
+        &&(0..n+3).all(|i|u16_at(txt,(n+4)*4+i*2)==Some(i as u16))
+        &&(0..n).all(|i|u16_at(refs,(n+1)*4+i*2)==Some((i+3) as u16));
+    if !legacy&&(txt.len()!=(n+2)*4||u32_at(txt,n*4).map(|p|p as usize+1)!=Some(story.len())) {return Err(Error::Corrupt("note text positions"));}
+    let mut previous=None;
+    for i in 0..n {
+        let cp=u32_at(refs,i*4).ok_or(Error::Corrupt("note reference"))?;
+        if previous.is_some_and(|p|cp<=p) {return Err(Error::Corrupt("note reference order"));}
+        previous=Some(cp);
+        let k=if legacy {i+3} else {i};let origin=if legacy {base} else {0};
+        let a=u32_at(txt,k*4).and_then(|p|p.checked_sub(origin)).ok_or(Error::Corrupt("note start"))? as usize;
+        let b=u32_at(txt,(k+1)*4).and_then(|p|p.checked_sub(origin)).ok_or(Error::Corrupt("note end"))? as usize;
+        let range=story.get(a..b).filter(|s|s.last()==Some(&13)).ok_or(Error::Corrupt("note range"))?;
+        let range=&range[..range.len()-1];let range=range.strip_prefix(&[2]).unwrap_or(range);
+        let mut fields=vec![];let mut body=String::new();
+        for c in char::decode_utf16(range.iter().copied()).map(|c|c.unwrap_or('\u{fffd}')) {
+            match c {
+                '\u{13}'=>fields.push(true),
+                '\u{14}'=>if let Some(f)=fields.last_mut() {*f=false;},
+                '\u{15}'=>{fields.pop();}
+                _ if fields.iter().any(|f|*f)=>{}
+                '\r'|'\u{0b}'|'\u{07}'=>body.push('\n'),
+                c=>body.push(c),
             }
-            '\u{02}' | '\u{13}' | '\u{14}' | '\u{15}' => {}
-            c => cur.push(c),
         }
+        if notes.insert(cp,NoteBody {end,body:RichText::plain(body)}).is_some() {return Err(Error::Corrupt("duplicate note reference"));}
     }
-    if !cur.is_empty() {
-        paras.push(cur);
-    }
-    // Word emits exactly 3 leading separator paragraphs; extra refs guard
-    // files without them.
-    let mut bodies = paras;
-    let drop = 3.min(bodies.len());
-    bodies.drain(0..drop);
-    bodies
+    Ok(())
 }
 
-/// task-40: annotation story → comment bodies, in order. Each paragraph
-/// is `0x02 0x05` + text (the 0x02 is the comment-reference symbol, 0x05
-/// the object ref); we take the text only.
-fn comment_bodies(chars: &[char]) -> Vec<String> {
-    let mut out: Vec<String> = vec![];
-    let mut cur = String::new();
-    for &c in chars {
-        match c {
-            '\r' | '\u{07}' => {
-                let body: String = cur.chars().skip_while(|&c| c == '\u{02}' || c == '\u{05}').collect();
-                out.push(body);
-                cur.clear();
-            }
-            c => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur.chars().skip_while(|&c| c == '\u{02}' || c == '\u{05}').collect());
-    }
-    out.into_iter().filter(|s| !s.is_empty()).collect()
-}
-
-fn assemble(chars: &[(char, u32)], chpx: &[(u32, u32, Chp)], papx: &[(u32, u32, Pap)], pics: &std::collections::HashMap<u32, (String, f32, f32)>, lists: &std::collections::HashMap<u16, bool>, ftn_chars: &[char], atn_chars: &[char]) -> Document {
+fn assemble(chars: &[(char, u32, u32)], chpx: &[(u32, u32, Chp)], papx: &[(u32, u32, Pap)], pics: &std::collections::HashMap<u32, (String, f32, f32)>, lists: &std::collections::HashMap<u16, bool>, notes: &std::collections::HashMap<u32,NoteBody>, annotations: &crate::doc_comments::Annotations) -> Document {
     let mut blocks: Vec<Block> = vec![];
     let mut para = RichText::default();
     // Field nesting: true while inside codes (between 0x13 and 0x14).
     let mut fields: Vec<bool> = vec![];
-    let mut cell = String::new();
-    let mut row: Vec<String> = vec![];
-    let mut rows: Vec<Vec<String>> = vec![];
-    let mut notes = footnote_bodies(ftn_chars).into_iter();
-    let mut comments = comment_bodies(atn_chars).into_iter();
+    let mut cell=RichText::default();
+    let mut row: Vec<RichText> = vec![];
+    let mut rows: Vec<Vec<RichText>> = vec![];
     // task-40 批注: (index into doc.comments, para offset where it opened).
     let mut open_comment: Option<(usize, usize, bool)> = None;
     let mut comment_count = 0usize;
-    let mut comments_list: Vec<Comment> = vec![];
-    let flush_table = |rows: &mut Vec<Vec<String>>, blocks: &mut Vec<Block>| {
+    let comments_list=annotations.comments.clone();
+    let mut events:Vec<_>=annotations.ranges.iter().flat_map(|&(a,b,i)|[(a,true,i),(b,false,i)]).collect();events.sort_unstable();
+    let mut next_event=0;let mut active=std::collections::BTreeSet::new();
+    let flush_table = |rows: &mut Vec<Vec<RichText>>, blocks: &mut Vec<Block>| {
         if !rows.is_empty() {
-            blocks.push(crate::legacy::table_block(std::mem::take(rows)));
+            blocks.push(crate::legacy::rich_table_block(std::mem::take(rows)));
         }
     };
-    for &(ch, fc) in chars {
+    for &(ch,fc,cp) in chars {
+        while let Some(&(at,start,i))=events.get(next_event) {
+            if at>cp {break;}
+            if start {active.insert(i);} else {active.remove(&i);}next_event+=1;
+        }
+        let comment=active.last().and_then(|&i|comments_list.get(i)).map(|c|c.id.clone());
         match ch {
             '\u{13}' => {
                 fields.push(true);
@@ -534,6 +544,10 @@ fn assemble(chars: &[(char, u32)], chpx: &[(u32, u32, Chp)], papx: &[(u32, u32, 
             _ if fields.last() == Some(&true) => continue,
             _ => {}
         }
+        if let Some(note)=notes.get(&cp) {
+            para.push("\u{fffc}",Marks {comment,vert:Some(Vert::Superscript),inline:Some(crate::docxml::to_inline(InlineKind::Note(note.clone()))),..Default::default()});
+            continue;
+        }
         let chp = find(chpx, fc);
         let flush_para = |para: &mut RichText, blocks: &mut Vec<Block>| {
             if !para.text.is_empty() {
@@ -544,8 +558,8 @@ fn assemble(chars: &[(char, u32)], chpx: &[(u32, u32, Chp)], papx: &[(u32, u32, 
             '\r' | '\u{0c}' => {
                 let pap = find(papx, fc);
                 if pap.in_table {
-                    cell.push_str(&para.text);
-                    cell.push('\n');
+                    cell.append(&para);
+                    cell.push("\n",Marks::default());
                     para = RichText::default();
                     continue;
                 }
@@ -586,12 +600,10 @@ fn assemble(chars: &[(char, u32)], chpx: &[(u32, u32, Chp)], papx: &[(u32, u32, 
                             RichText::default(),
                         ));
                     }
-                } else if open_comment.is_none() {
+                } else if annotations.legacy&&open_comment.is_none()&&comment_count<comments_list.len() {
                     // 批注 range start (task-40): remember the para offset
                     // and this comment's index; its body is the next
                     // annotation paragraph.
-                    let body = comments.next().unwrap_or_default();
-                    comments_list.push(Comment::new(format!("c{comment_count}"), "", "", body));
                     open_comment = Some((comment_count, para.len(), true));
                     comment_count += 1;
                 }
@@ -603,32 +615,24 @@ fn assemble(chars: &[(char, u32)], chpx: &[(u32, u32, Chp)], papx: &[(u32, u32, 
                     para.update_marks(start..para.len().max(start), |m| m.comment = Some(id.clone()));
                 }
             }
-            '\u{02}' => {
-                // Footnote reference: attach the next note body.
-                if let Some(body) = notes.next() {
-                    para.push("\u{fffc}", Marks {
-                        vert: Some(Vert::Superscript),
-                        inline: Some(Inline { kind: InlineKind::Note(NoteBody { end: false, body: RichText::plain(&body) }), xml: String::new() }),
-                        ..Default::default()
-                    });
-                }
-            }
+            '\u{02}'=>{}
             '\u{07}' => {
                 // Cell mark, or (on a TTP paragraph) the end of the row.
                 let pap = find(papx, fc);
-                cell.push_str(&para.text);
+                cell.append(&para);
                 para = RichText::default();
                 if pap.ttp {
                     rows.push(std::mem::take(&mut row));
-                    cell.clear();
+                    cell=RichText::default();
                 } else {
-                    row.push(std::mem::take(&mut cell).trim_end_matches('\n').to_string());
+                    row.push(cell.slice(0..cell.text.trim_end_matches('\n').len()));
+                    cell=RichText::default();
                 }
             }
-            '\u{0b}' => para.push("\n", Marks::default()),
+            '\u{0b}' => para.push("\n", Marks {comment,..Default::default()}),
             '\u{08}' | '\u{1f}' => {}
-            '\u{1e}' => para.push("-", Marks::default()),
-            '\u{a0}' => para.push("\u{a0}", Marks::default()),
+            '\u{1e}' => para.push("-", Marks {comment,..Default::default()}),
+            '\u{a0}' => para.push("\u{a0}", Marks {comment,..Default::default()}),
             c if chp.vanish => {
                 let _ = c;
             }
@@ -640,7 +644,7 @@ fn assemble(chars: &[(char, u32)], chpx: &[(u32, u32, Chp)], papx: &[(u32, u32, 
                 } else {
                     chp.ins.then(|| Tracked { kind: TrackKind::Ins, id: String::new(), author: String::new(), date: String::new() })
                 };
-                let m = Marks { bold: chp.bold, italic: chp.italic, underline: chp.underline, strike: chp.strike || chp.del, size: (chp.hps > 0 && chp.hps != 21 && chp.hps != 24).then(|| chp.hps as f32 / 2.), tracked, ..Default::default() };
+                let m = Marks {comment,bold: chp.bold, italic: chp.italic, underline: chp.underline, strike: chp.strike || chp.del, size: (chp.hps > 0 && chp.hps != 21 && chp.hps != 24).then(|| chp.hps as f32 / 2.), tracked, ..Default::default() };
                 let mut buf = [0u8; 4];
                 para.push(c.encode_utf8(&mut buf), m);
             }
@@ -668,6 +672,48 @@ fn assemble(chars: &[(char, u32)], chpx: &[(u32, u32, Chp)], papx: &[(u32, u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_notes_unicode_compatibility() {
+        let doc=import(include_bytes!("../tests/fixtures/legacy-notes.doc")).unwrap();
+        assert!(doc.blocks[0].text.text.starts_with("旧版😀 加粗"));
+        assert!(doc.blocks[0].text.spans().any(|(r,m)|m.bold&&&doc.blocks[0].text.text[r]=="加粗"));
+        let notes:Vec<_>=doc.blocks[0].text.spans().filter_map(|(_,m)|match &m.inline {
+            Some(Inline {kind:InlineKind::Note(n),..})=>Some((n.end,n.body.text.as_str())),_=>None,
+        }).collect();
+        assert_eq!(notes,vec![(false,"脚注一😀\n第二行"),(false,"脚注二")]);
+        let converted=import(&crate::doc_write::export(&doc)).unwrap();
+        assert_eq!(converted.blocks[0].text,doc.blocks[0].text);
+    }
+
+    #[test]
+    fn note_story_ranges_utf16_and_compressed() {
+        let plc=|ends:&[u32],offsets:&[u32]| {
+            let mut p:Vec<u8>=ends.iter().flat_map(|x|x.to_le_bytes()).collect();
+            for &fc in offsets {p.extend_from_slice(&0u16.to_le_bytes());p.extend_from_slice(&fc.to_le_bytes());p.extend_from_slice(&0u16.to_le_bytes());}
+            p
+        };
+        let word=b"PREFIXbody\r";
+        let p=plc(&[0,word.len() as u32],&[0x4000_0000]);
+        assert_eq!(story_units(word,&p,1,6,5),"body\r".encode_utf16().collect::<Vec<_>>());
+        let word:Vec<u8>="前😀后".encode_utf16().flat_map(|u|u.to_le_bytes()).collect();
+        let p=plc(&[0,2,4],&[0,4]);
+        assert_eq!(String::from_utf16(&story_units(&word,&p,2,1,3)).unwrap(),"😀后");
+    }
+
+    #[test]
+    fn malformed_note_table_is_rejected() {
+        assert!(read_notes(&[0;4],(0,4),(u32::MAX,0),&[],0,false,&mut std::collections::HashMap::new()).is_ok());
+        let refs=[0u32.to_le_bytes(),1u32.to_le_bytes()].concat();
+        let mut table=[refs,1u16.to_le_bytes().to_vec()].concat();
+        let txt=table.len() as u32;
+        table.extend([0u32,3,4].iter().flat_map(|p|p.to_le_bytes()));
+        let mut out=std::collections::HashMap::new();
+        assert!(read_notes(&table,(0,10),(txt,12),&[2,65,13,13],0,false,&mut out).is_ok());
+        assert_eq!(out[&0].body.text,"A");
+        table[txt as usize..txt as usize+4].copy_from_slice(&4u32.to_le_bytes());
+        assert!(read_notes(&table,(0,10),(txt,12),&[2,65,13,13],0,false,&mut std::collections::HashMap::new()).is_err());
+    }
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/").to_string() + name).unwrap()

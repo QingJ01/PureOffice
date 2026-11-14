@@ -3,19 +3,43 @@
 //! (the original OPC package for xlsx, the text encoding and delimiter for
 //! csv). Engines and views only talk to [`Workbook`].
 
+mod analysis;
 pub mod autofilter;
+pub mod charts;
 pub mod csv;
+mod compatibility;
+mod date_system;
+pub mod history;
+pub mod names;
+mod xls_rules;
 mod legacy;
 pub mod pagesetup;
+pub mod pivot;
 mod preserve;
+mod validation;
 pub mod xls;
 mod xls_formula;
+mod xls_names;
 mod xls_styles;
 
 pub use autofilter::{AutoFilter, Cmp, FilterCol};
+pub use charts::{ChartAnchor, ChartMarker, ChartObject, ChartRect};
 pub use ironcalc::base::UserModel;
 pub use pagesetup::PageSetup;
 pub use ironcalc::base as calc;
+
+/// Editable portion of a classic conditional-formatting rule. Advanced rules
+/// remain visible in the manager but are intentionally read-only.
+#[derive(Clone, Debug)]
+pub struct CfEdit {
+    pub index: usize,
+    pub range: String,
+    pub operator: Option<calc::cf_types::ValueOperator>,
+    pub formula: String,
+    pub formula2: Option<String>,
+    pub format: calc::types::Dxf,
+    pub stop_if_true: bool,
+}
 use pureoffice_opc::{FileKind, Package};
 use std::collections::{HashMap, HashSet};
 
@@ -27,6 +51,8 @@ pub const TZ: &str = "Asia/Shanghai";
 #[derive(Debug)]
 pub enum Error {
     Unsupported(FileKind),
+    UnsupportedDateSystem,
+    InvalidDateSystem,
     Corrupt(String),
     Encrypted,
 }
@@ -35,6 +61,8 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Unsupported(k) => write!(f, "unsupported spreadsheet format: {}", k.ext()),
+            Error::UnsupportedDateSystem => f.write_str("unsupported workbook date system / 不支持的工作簿日期系统"),
+            Error::InvalidDateSystem => f.write_str("invalid workbook date-system metadata / 工作簿日期系统元数据无效"),
             Error::Corrupt(e) => write!(f, "damaged spreadsheet: {e}"),
             Error::Encrypted => write!(f, "the workbook is password protected"),
         }
@@ -50,8 +78,8 @@ pub enum Source {
     /// The package as read; parts IronCalc does not model are copied from it.
     Ooxml(Package),
     Text(csv::TextFormat),
-    /// Read-only legacy input (xls/xlsb/ods/et): saved as xlsx.
-    Legacy,
+    /// Legacy input has no OOXML package; remember unmodeled XLS records for loss reporting.
+    Legacy { filters_lost:bool, conditional_lost:bool },
 }
 
 pub struct Workbook {
@@ -64,12 +92,17 @@ pub struct Workbook {
     pub print: HashMap<String, PageSetup>,
     /// Sheets whose print settings were edited; only these are rewritten.
     pub print_dirty: HashSet<String>,
+    pub charts: Vec<ChartObject>,
+    pub pivots: Vec<pivot::Pivot>,
+    /// Opened from a 1904 workbook and converted to the 1900 date system;
+    /// the next save says so (cleared by the view once saved).
+    pub date1904_converted: bool,
 }
 
 impl Workbook {
     pub fn new(name: &str) -> Workbook {
         let model = UserModel::new_empty(Box::leak(name.to_string().into_boxed_str()), LOCALE, TZ, LANG).expect("empty workbook");
-        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new() }
+        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new(), charts: vec![], pivots: vec![], date1904_converted: false }
     }
 
     /// Open `bytes` as `kind` (from [`pureoffice_opc::sniff`]).
@@ -77,8 +110,15 @@ impl Workbook {
         use FileKind::*;
         match kind {
             Xlsx | Xlsm | Xltx => {
-                let pkg = Package::read(bytes).map_err(|e| Error::Corrupt(e.to_string()))?;
-                let wb = ironcalc::import::load_from_xlsx_bytes(bytes, name, LOCALE, TZ).map_err(|e| Error::Corrupt(e.to_string()))?;
+                let mut pkg = Package::read(bytes).map_err(|e| Error::Corrupt(e.to_string()))?;
+                let date1904 = date_system::validate(&pkg)?;
+                if date1904 {
+                    date_system::clear_flag(&mut pkg)?;
+                }
+                let mut wb = ironcalc::import::load_from_xlsx_bytes(bytes, name, LOCALE, TZ).map_err(|e| Error::Corrupt(e.to_string()))?;
+                preserve::restore_border_styles(&pkg, &mut wb)?;
+                preserve::restore_cf_styles(&pkg, &mut wb)?;
+                preserve::restore_print_name_unions(&pkg, &mut wb)?;
                 let model = calc::Model::from_workbook(wb, LANG).map_err(Error::Corrupt)?;
                 let mut model = UserModel::from_model(model);
                 model.evaluate();
@@ -99,7 +139,14 @@ impl Workbook {
                         }
                     }
                 }
-                Ok(Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new() })
+                let charts = charts::read(&pkg);
+                let pivots = pivot::read(&pkg,&model);
+                let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), charts, pivots, date1904_converted: date1904 };
+                if date1904 {
+                    date_system::shift_dates(&mut workbook);
+                }
+                charts::format_loaded_categories(&mut workbook);
+                Ok(workbook)
             }
             Csv | Tsv => {
                 let (rows, fmt) = csv::read(bytes, kind == Tsv);
@@ -111,9 +158,9 @@ impl Workbook {
             }
             Xls | Xlsb | Ods | Et => {
                 let mut w = Workbook::new(name);
+                w.source = Source::Legacy {filters_lost:false,conditional_lost:false};
                 legacy::read(&mut w, bytes, kind)?;
                 w.kind = kind;
-                w.source = Source::Legacy;
                 Ok(w)
             }
             EncryptedOoxml => Err(Error::Encrypted),
@@ -126,6 +173,7 @@ impl Workbook {
     /// source encoding.
     pub fn save(&self, kind: FileKind) -> Result<Vec<u8>, Error> {
         use FileKind::*;
+        if let Some(e)=self.compatibility_report(kind).error() {return Err(Error::Corrupt(e));}
         match kind {
             Xlsx | Xlsm | Xltx => {
                 let fresh = ironcalc::export::save_xlsx_to_writer(self.model.get_model(), std::io::Cursor::new(vec![])).map_err(|e| Error::Corrupt(e.to_string()))?.into_inner();
@@ -135,9 +183,14 @@ impl Workbook {
                 };
                 autofilter::apply(&mut pkg, self);
                 pagesetup::apply(&mut pkg, self);
+                charts::apply(&mut pkg, self);
+                pivot::apply(&mut pkg, self);
+                preserve::write_border_styles(&mut pkg, &self.model.get_model().workbook)?;
+                preserve::write_cf_styles(&mut pkg, &self.model.get_model().workbook)?;
+                preserve::write_print_name_unions(&mut pkg, &self.model.get_model().workbook)?;
                 Ok(pkg.write())
             }
-            Xls => Ok(xls::export(self)),
+            Xls => xls::export(self),
             Csv | Tsv => {
                 let fmt = match &self.source {
                     Source::Text(f) => f.clone(),
@@ -201,6 +254,33 @@ impl Workbook {
         let Some(name) = self.sheet_name(sheet) else { return };
         self.print.insert(name.clone(), ps);
         self.print_dirty.insert(name);
+    }
+
+    pub fn rename_sheet(&mut self, sheet: u32, new_name: &str) -> Result<(), String> {
+        let Some(old_name) = self.sheet_name(sheet) else { return Err(format!("Invalid worksheet index {sheet}")) };
+        if old_name == new_name { return Ok(()) }
+        let renamed_charts=charts::renamed_charts(&self.charts,&old_name,new_name).map_err(|e|e.to_string())?;
+        self.model.rename_sheet(sheet, new_name)?;
+        if let Some(filter) = self.filters.remove(&old_name) { self.filters.insert(new_name.to_string(), filter); }
+        if let Some(print) = self.print.remove(&old_name) { self.print.insert(new_name.to_string(), print); }
+        if self.print_dirty.remove(&old_name) { self.print_dirty.insert(new_name.to_string()); }
+        self.charts=renamed_charts;
+        for pivot in &mut self.pivots {
+            if pivot.spec.source == old_name { pivot.spec.source = new_name.to_string();if let Some(f)=&mut pivot.foreign {f.dirty=true;} }
+            if pivot.spec.target == old_name { pivot.spec.target = new_name.to_string();if let Some(f)=&mut pivot.foreign {f.dirty=true;} }
+        }
+        Ok(())
+    }
+
+    pub fn delete_sheet(&mut self, sheet: u32) -> Result<(), String> {
+        let Some(name) = self.sheet_name(sheet) else { return Err(format!("Invalid worksheet index {sheet}")) };
+        self.model.delete_sheet(sheet)?;
+        self.filters.remove(&name);
+        self.print.remove(&name);
+        self.print_dirty.remove(&name);
+        self.charts.retain(|chart| chart.sheet != name);
+        self.pivots.retain(|pivot| pivot.spec.source != name && pivot.spec.target != name);
+        Ok(())
     }
 }
 
@@ -498,6 +578,7 @@ impl Workbook {
     pub fn cf_add(&mut self, rule: calc::cf_types::CfRuleInput) -> Result<(), String> {
         let (r1, c1, r2, c2) = self.selection();
         let sheet = self.model.get_selected_sheet();
+        let rule=self.validate_cf_input(rule,sheet)?;
         let range = if (r1, c1) == (r2, c2) {
             format!("{}{}", column_name(c1), r1)
         } else {
@@ -505,6 +586,28 @@ impl Workbook {
         };
         self.model.add_conditional_formatting(sheet, &range, rule)
     }
+
+    pub fn cf_edit(&self, sheet:u32, index:usize) -> Result<CfEdit,String> {
+        let view=self.cf_list(sheet).into_iter().find(|v|v.index==index).ok_or("Conditional formatting rule not found")?;
+        let format=self.model.get_dxf_for_conditional_formatting(sheet,index as u32).map_err(|e|e.to_string())?.ok_or("This rule has no editable differential format")?;
+        match view.cf_rule {
+            calc::cf_types::CfRule::CellIs {operator,formula,formula2,stop_if_true,..}=>Ok(CfEdit {index,range:view.range,operator:Some(operator),formula:validation::cf_display_value(formula),formula2:formula2.map(validation::cf_display_value),format,stop_if_true}),
+            calc::cf_types::CfRule::Formula {formula,stop_if_true,..}=>Ok(CfEdit {index,range:view.range,operator:None,formula,formula2:None,format,stop_if_true}),
+            _=>Err("This conditional-format rule is read-only in the manager".into()),
+        }
+    }
+
+    pub fn cf_update(&mut self,sheet:u32,index:usize,range:&str,edit:CfEdit)->Result<(),String> {
+        if edit.index!=index {return Err("Conditional formatting rule changed; reopen the manager".into());}
+        let rule=if let Some(operator)=edit.operator {calc::cf_types::CfRuleInput::CellIs {operator,formula:edit.formula,formula2:edit.formula2,format:edit.format,stop_if_true:edit.stop_if_true}} else {calc::cf_types::CfRuleInput::Formula {formula:edit.formula,format:edit.format,stop_if_true:edit.stop_if_true}};
+        let rule=self.validate_cf_input(rule,sheet)?;
+        let mut check=UserModel::from_bytes(&self.model.to_bytes(),LANG)?;check.update_conditional_formatting(sheet,index as u32,range,rule.clone())?;
+        self.model.update_conditional_formatting(sheet,index as u32,range,rule)?;self.model.evaluate();Ok(())
+    }
+
+    pub fn cf_delete(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.delete_conditional_formatting(sheet,index as u32)?;self.model.evaluate();Ok(())}
+    pub fn cf_move_up(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.raise_conditional_formatting_priority(sheet,index as u32)?;self.model.evaluate();Ok(())}
+    pub fn cf_move_down(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.lower_conditional_formatting_priority(sheet,index as u32)?;self.model.evaluate();Ok(())}
 
     /// Delete every CF rule of `sheet` whose range touches the selection.
     pub fn cf_clear(&mut self) -> usize {
@@ -712,6 +815,85 @@ mod tests {
         let r = Workbook::open(&bytes, FileKind::Xlsx, "t").unwrap();
         assert_eq!(r.model.get_cell_content(0, 3, 1).unwrap(), "=SUM(A1:A2)");
         assert_eq!(r.model.get_formatted_cell_value(0, 3, 1).unwrap(), "5");
+    }
+
+    #[test]
+    fn excel_1900_serials_and_formula_survive_xlsx_xls_and_history_restore() {
+        fn set_date_format(workbook: &mut Workbook, row: i32, column: i32) {
+            let mut area = workbook.area();
+            area.sheet = 0;
+            area.row = row;
+            area.column = column;
+            area.width = 1;
+            area.height = 1;
+            workbook.model.update_range_style(&area, "num_fmt", "yyyy-mm-dd").unwrap();
+        }
+        fn assert_cells(workbook: &Workbook) {
+            for (row, expected, display) in [(1, 0.0, "1900-01-00"), (2, 1.0, "1900-01-01"), (3, 59.0, "1900-02-28"), (4, 60.0, "1900-02-29"), (5, 61.0, "1900-03-01"), (6, 1.0, "1900-01-01"), (7, 60.0, "1900-02-29"), (8, 60.0, "1900-02-29"), (9, 29.0, "29"), (10, 2.0, "2"), (11, 1900.0, "1900")] {
+                assert_eq!(workbook.model.get_model().get_cell_value_by_index(0, row, 1), Ok(crate::calc::cell::CellValue::Number(expected)));
+                assert_eq!(workbook.model.get_formatted_cell_value(0, row, 1).unwrap(), display);
+            }
+            assert_eq!(workbook.model.get_cell_content(0, 6, 1).unwrap(), "=DATE(1900,1,1)");
+            assert_eq!(workbook.model.get_cell_content(0, 7, 1).unwrap(), "=DATE(1900,2,29)");
+            assert_eq!(workbook.model.get_cell_content(0, 8, 1).unwrap(), "=DATE(1900,3,0)");
+            assert_eq!(workbook.model.get_cell_content(0, 9, 1).unwrap(), "=DAY(A4)");
+            assert_eq!(workbook.model.get_cell_content(0, 10, 1).unwrap(), "=MONTH(A4)");
+            assert_eq!(workbook.model.get_cell_content(0, 11, 1).unwrap(), "=YEAR(A4)");
+        }
+
+        let mut workbook = Workbook::new("excel-1900-serials");
+        workbook.model.set_user_input(0, 1, 1, "0").unwrap();
+        for (row, value) in [(1, "0"), (2, "1"), (3, "59"), (4, "60"), (5, "61"), (6, "=DATE(1900,1,1)"), (7, "=DATE(1900,2,29)"), (8, "=DATE(1900,3,0)"), (9, "=DAY(A4)"), (10, "=MONTH(A4)"), (11, "=YEAR(A4)")] { workbook.model.set_user_input(0, row, 1, value).unwrap(); }
+        for row in 1..=8 { set_date_format(&mut workbook, row, 1); }
+        workbook.model.evaluate();
+        assert_cells(&workbook);
+
+        let first_save = workbook.save(FileKind::Xlsx).unwrap();
+        let first_read = Workbook::open(&first_save, FileKind::Xlsx, "first.xlsx").unwrap();
+        let second_save = first_read.save(FileKind::Xlsx).unwrap();
+        let second_read = Workbook::open(&second_save, FileKind::Xlsx, "second.xlsx").unwrap();
+        assert_cells(&second_read);
+
+        let xls = second_read.save(FileKind::Xls).unwrap();
+        let mut imported_xls = Workbook::open(&xls, FileKind::Xls, "serials.xls").unwrap();
+        assert_cells(&imported_xls);
+        let mut history = history::WorkbookHistory::new(&imported_xls);
+        imported_xls.model.set_user_input(0, 1, 1, "99").unwrap();
+        imported_xls.model.evaluate();
+        assert!(history.record(&imported_xls));
+        history.undo(&mut imported_xls).unwrap();
+        assert_cells(&imported_xls);
+    }
+
+    #[test]
+    fn conditional_format_manager_edit_delete_reorder_history_and_roundtrip() {
+        let mut w=Workbook::new("cf-manager");w.model.set_user_input(0,1,1,"5").unwrap();w.model.set_user_input(0,2,1,"9").unwrap();w.select((1,1),(2,1));
+        w.cf_add(calc::cf_types::CfRuleInput::CellIs {operator:calc::cf_types::ValueOperator::GreaterThan,formula:"3".into(),formula2:None,format:fill_style(Some("#FF0000"),Some("#FFFFFF")),stop_if_true:false}).unwrap();
+        w.select((1,1),(2,2));w.cf_add(calc::cf_types::CfRuleInput::Formula {formula:"$A1>0".into(),format:fill_style(Some("#00FF00"),None),stop_if_true:true}).unwrap();
+        let mut history=history::WorkbookHistory::new(&w);let list=w.cf_list(0);assert_eq!(list.len(),2);let first=list[0].index;let before=w.model.to_bytes();let mut edit=w.cf_edit(0,first).unwrap();edit.formula="7".into();edit.stop_if_true=true;edit.format=fill_style(Some("#0000FF"),Some("#FFFFFF"));let range=edit.range.clone();w.cf_update(0,first,&range,edit).unwrap();assert!(history.record(&w));assert_eq!(w.cf_edit(0,first).unwrap().formula,"7");
+        let invalid=w.model.to_bytes();let mut bad=w.cf_edit(0,first).unwrap();bad.formula="(".into();assert!(w.cf_update(0,first,"bad!range",bad).is_err());assert_eq!(w.model.to_bytes(),invalid);
+        let invalid=w.model.to_bytes();let mut bad=w.cf_edit(0,first).unwrap();bad.formula="(".into();let good_range=bad.range.clone();assert!(w.cf_update(0,first,&good_range,bad).is_err());assert_eq!(w.model.to_bytes(),invalid);
+        w.cf_move_down(0,first).unwrap();assert!(history.record(&w));w.cf_move_up(0,first).unwrap();assert!(history.record(&w));w.cf_delete(0,first).unwrap();assert!(history.record(&w));assert_eq!(w.cf_list(0).len(),1);history.undo(&mut w).unwrap();assert_eq!(w.cf_list(0).len(),2);history.redo(&mut w).unwrap();assert_eq!(w.cf_list(0).len(),1);assert_ne!(before,w.model.to_bytes());
+        let xlsx=w.save(FileKind::Xlsx).unwrap();assert_eq!(Workbook::open(&xlsx,FileKind::Xlsx,"cf-manager").unwrap().cf_list(0).len(),1);let xls=w.save(FileKind::Xls).unwrap();assert_eq!(Workbook::open(&xls,FileKind::Xls,"cf-manager").unwrap().cf_list(0).len(),1);
+    }
+
+    #[test]
+    fn xltx_template_copy_retypes_as_xlsx() {
+        let mut template = Package::read(&Workbook::new("Template").save(FileKind::Xlsx).unwrap()).unwrap();
+        let main = template.main_part().unwrap();
+        template.content_types.overrides.insert(main.clone(), "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml".into());
+        let template_bytes = template.write();
+        let kind = pureoffice_opc::sniff(&template_bytes, "xlsx");
+        assert_eq!(kind, FileKind::Xltx);
+
+        let mut workbook = Workbook::open(&template_bytes, kind, "Template.xltx").unwrap();
+        workbook.kind = FileKind::Xlsx;
+        let copy = workbook.save(FileKind::Xlsx).unwrap();
+        let copy_package = Package::read(&copy).unwrap();
+        assert_eq!(copy_package.main_part().as_deref(), Some(main.as_str()));
+        assert_eq!(copy_package.content_type(&main), Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"));
+        assert_eq!(pureoffice_opc::sniff(&copy, "xltx"), FileKind::Xlsx);
+        assert_eq!(Workbook::open(&copy, FileKind::Xlsx, "Template.xlsx").unwrap().kind, FileKind::Xlsx);
     }
 
     #[test]

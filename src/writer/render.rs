@@ -8,6 +8,7 @@ use super::layout::{self, Line, Placed, RunStyle};
 use super::{WriterView, equations, images};
 use crate::editor::text::{build_runs, TextSpec};
 use std::rc::Rc;
+use unicode_segmentation::UnicodeSegmentation;
 use crate::model::{Block, BlockId, BlockKind, RichText, Run};
 use crate::theme::{self, Theme, craft};
 use gpui::{prelude::FluentBuilder, *};
@@ -28,6 +29,8 @@ pub fn fit_page(pane: (f32, f32), page: (f32, f32)) -> f32 {
     let by_h = (pane.1 - 2. * PAGE_GAP) / page.1;
     ((by_w.min(by_h) / BASE_SCALE).clamp(0.4, 1.0) * 100.).floor() / 100.
 }
+
+pub fn next_zoom(current:f32,rendered:f32,delta:f32) -> f32 {let current=if current>0. {current} else {rendered/BASE_SCALE}; ((current+delta)*100.).round().clamp(25.,200.)/100.}
 
 /// The block a placement came from.
 pub fn find_block(doc: &crate::model::Document, id: BlockId) -> Option<&Block> {
@@ -92,6 +95,16 @@ pub fn slice_rich(rt: &RichText, range: std::ops::Range<usize>) -> RichText {
     out
 }
 
+pub(super) fn measure_inline(rt:&RichText,style:&RunStyle,width:f32,window:&mut Window)->Vec<Line> {
+    layout::rich_lines(rt,style,width,&mut |text,marks,size| {let mut rich=RichText::default();rich.push(text,marks.clone());let spec=spec_for(&RunStyle {size,..*style},1.);let runs=build_runs(&rich,&spec,None,None);let s=window.text_system().shape_line(text.to_string().into(),px(size),&runs,None);(f32::from(s.width),f32::from(s.ascent),f32::from(s.descent))})
+}
+
+fn highlight_rects(runs:&[TextRun],origin:Point<Pixels>,height:Pixels,x_for:impl Fn(usize)->Pixels)->Vec<(Bounds<Pixels>,Hsla)> {
+    let mut out=vec![];let mut start=0usize;
+    for run in runs {let end=start.saturating_add(run.len);if let Some(color)=run.background_color {let (a,b)=(x_for(start),x_for(end));let width=(b-a).abs();if width>px(0.)&&height>px(0.) {out.push((Bounds::new(point(origin.x+a.min(b),origin.y),size(width,height)),color));}}start=end;}
+    out
+}
+
 /// One painted table cell, remembered for clicks / drags / the column edges.
 #[derive(Clone)]
 pub struct CellHit {
@@ -104,50 +117,37 @@ pub struct CellHit {
 }
 
 /// One painted line, remembered so a click can be turned into a caret.
+#[derive(Clone)]
 pub struct LineHit {
     pub block: BlockId,
     pub start: usize,
     /// End of the line's bytes (the caret may sit on it).
-    #[allow(dead_code)]
     pub end: usize,
     pub bounds: Bounds<Pixels>,
-    /// The line split by font size / vertical shift (M3): each segment can be
-    /// shaped on its own, so a run's own size does not break the line.
-    segs: Vec<HitSeg>,
+    dx: Pixels,
+    stops: Vec<(usize,Pixels)>,
 }
 
-struct HitSeg {
-    /// Byte offset inside the line where this segment starts.
-    rel_start: usize,
-    /// x of the segment inside the line's bounds.
-    x: Pixels,
-    width: Pixels,
-    size: Pixels,
-    text: SharedString,
-    runs: Vec<TextRun>,
+fn caret_stops(source:&str,display:&str,width:Pixels,x_for:impl Fn(usize)->Pixels)->Vec<(usize,Pixels)> {
+    if source!=display {return vec![(0,px(0.)),(source.len(),width)];}
+    source.grapheme_indices(true).map(|(i,_)|i).chain(std::iter::once(source.len())).map(|i|(i,x_for(i))).collect()
+}
+
+fn line_dx(align:crate::model::Align,width:Pixels,total:Pixels,extra:Pixels)->Pixels {
+    let room=(width-extra).max(px(0.));extra+match align {crate::model::Align::Center=>((room-total)/2.).max(px(0.)),crate::model::Align::Right=>(room-total).max(px(0.)),_=>px(0.)}
 }
 
 impl LineHit {
     /// The caret offset in the block for a click at `x`.
-    pub fn offset_at(&self, x: Pixels, window: &mut Window) -> usize {
-        let rel = (x - self.bounds.left()).max(px(0.));
-        if self.segs.is_empty() {
-            return self.start;
-        }
-        let mut seg = self.segs.last().expect("non-empty");
-        for s in &self.segs {
-            if rel < s.x + s.width {
-                seg = s;
-                break;
-            }
-        }
-        let local_x = (rel - seg.x).max(px(0.));
-        let shaped = window.text_system().shape_line(seg.text.clone(), seg.size, &seg.runs, None);
-        let idx = match shaped.index_for_x(local_x) {
-            Some(i) => i.min(seg.text.len()),
-            None => seg.text.len(),
-        };
-        self.start + seg.rel_start + idx
+    pub fn offset_at(&self, x: Pixels) -> usize {
+        let x=x-self.bounds.left()-self.dx;let mut best=(0,px(f32::INFINITY));
+        for &(offset,pos) in &self.stops {let distance=(x-pos).abs();if distance<best.1||distance==best.1&&x>=pos&&offset>best.0 {best=(offset,distance);}}
+        (self.start+best.0).min(self.end)
+    }
+
+    pub fn x_at(&self,offset:usize)->Pixels {
+        let rel=offset.clamp(self.start,self.end)-self.start;
+        self.dx+self.stops.iter().find(|(i,_)|*i>=rel).or_else(||self.stops.last()).map_or(px(0.),|(_,x)|*x)
     }
 }
 
@@ -212,32 +212,13 @@ struct Painted {
     caret: Option<usize>,
     /// 编辑标记: the ¶ that closes a paragraph.
     pilcrow: Option<ShapedLine>,
+    hit: LineHit,
 }
 
 /// Where a line-relative byte offset sits: inside a shaped segment or on the
 /// formula box an equation piece reserves.
 fn x_for_rel(p: &Painted, rel: usize) -> Pixels {
-    for (x, seg, start) in &p.segs {
-        let len = match seg {
-            PaintedSeg::Text(s) => s.text.len(),
-            PaintedSeg::Eq(_) => crate::editor::core::EQUATION.len(),
-        };
-        if rel >= *start && rel <= start + len {
-            return match seg {
-                PaintedSeg::Text(s) => *x + s.x_for_index((rel - start).min(len)),
-                PaintedSeg::Eq(i) => *x + p.eqs.get(*i).map_or(px(0.), |g| px(g.adv * ((rel - start) as f32 / len as f32))),
-            };
-        }
-    }
-    p.segs
-        .last()
-        .map(|(x, seg, _)| {
-            *x + match seg {
-                PaintedSeg::Text(s) => s.width,
-                PaintedSeg::Eq(i) => p.eqs.get(*i).map_or(px(0.), |g| px(g.adv)),
-            }
-        })
-        .unwrap_or(px(0.))
+    p.hit.x_at(p.hit.start+rel)-p.hit.dx
 }
 
 /// 两端对齐: split a line into pieces — one per CJK char, per space, per Latin
@@ -368,6 +349,7 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
     // Per-piece sizes for the equation middle (the paint closure can't borrow
     // `segments` — prepaint already moved it).
     let sizes: Vec<f32> = segments.iter().map(|(seg, ..)| seg.size).collect();
+    let backgrounds:Vec<Vec<TextRun>>=segments.iter().map(|(_,_,_,_,runs)|runs.clone()).collect();
     // 首行缩进 shifts only the first line of the paragraph.
     let extra = if first { px(placed.indent_first * zoom) } else { px(0.) };
     let selection = view.selection_in(block.id, line);
@@ -377,12 +359,12 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
     let block_id = block.id;
     let start = line.start;
     let line_end = line.end;
+    let source_text=slice_rich(&block.text,line.start..line.end).text;
     canvas(
         move |bounds, window, _cx| {
             let row_w = (f32::from(bounds.size.width) - f32::from(extra)).max(8.);
             let mut shaped_segs = vec![];
             let mut eqs: Vec<Rc<equations::EqGeom>> = vec![];
-            let mut hit_segs = vec![];
             let mut x = px(0.);
             for (seg, eq, spec, text, runs) in &segments {
                 if let Some((src, no)) = eq {
@@ -390,14 +372,12 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                     // a click lands at its start or end.
                     let geom = Rc::new(equations::eq_geom(seg.rel_start, src, crate::editor::math::FONT_PX * zoom, row_w, spec.color, *no, window));
                     let adv = px(geom.adv);
-                    hit_segs.push(HitSeg { rel_start: seg.rel_start, x, width: adv, size: px(spec.size), text: text.clone(), runs: vec![TextRun { len: text.len(), font: font(crate::editor_theme::body_font()), color: spec.color, background_color: None, underline: None, strikethrough: None }] });
                     shaped_segs.push((x, PaintedSeg::Eq(eqs.len()), seg.rel_start));
                     x += adv;
                     eqs.push(geom);
                     continue;
                 }
                 let shaped = window.text_system().shape_line(text.clone(), px(spec.size), runs, None);
-                hit_segs.push(HitSeg { rel_start: seg.rel_start, x, width: shaped.width, size: px(spec.size), text: text.clone(), runs: runs.clone() });
                 x += shaped.width;
                 shaped_segs.push((x - shaped.width, PaintedSeg::Text(shaped), seg.rel_start));
             }
@@ -409,25 +389,20 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                 let n = shaped_segs.len();
                 for i in 0..n {
                     shaped_segs[i].0 = cx0;
-                    let w = hit_segs[i].width;
+                    let w=match &shaped_segs[i].1 {PaintedSeg::Text(s)=>s.width,PaintedSeg::Eq(j)=>px(eqs[*j].adv)};
                     cx0 += w + if i + 1 < n { gap } else { px(0.) };
-                }
-                for i in 0..n {
-                    hit_segs[i].x = shaped_segs[i].0;
                 }
                 total_w = px(row_w);
             }
             let pilcrow = pilcrow_runs.as_ref().map(|runs| window.text_system().shape_line("\u{b6}".into(), px(11. * zoom), runs, None));
-            hit.borrow_mut().push(LineHit { block: block_id, start, end: line_end, bounds, segs: hit_segs });
-            Painted { segs: shaped_segs, eqs, total_w, selection, caret, pilcrow }
+            let mut stops=vec![];for ((seg,..),(x,shaped,_)) in segments.iter().zip(&shaped_segs) {let local=match shaped {PaintedSeg::Text(s)=>caret_stops(&source_text[seg.rel_start..seg.rel_end],&s.text,s.width,|i|s.x_for_index(i)),PaintedSeg::Eq(j)=>vec![(0,px(0.)),(seg.rel_end-seg.rel_start,px(eqs[*j].adv))]};for (off,pos) in local {stops.push((seg.rel_start+off,*x+pos));}}stops.dedup_by_key(|(i,_)|*i);
+            let geometry=LineHit {block:block_id,start,end:line_end,bounds,dx:line_dx(align,bounds.size.width,total_w,extra),stops};hit.borrow_mut().push(geometry.clone());
+            Painted { segs: shaped_segs, eqs, total_w, selection, caret, pilcrow,hit:geometry }
         },
         move |bounds, painted, window, cx| {
-            let room = (bounds.size.width - extra).max(px(0.));
-            let dx = extra + match align {
-                crate::model::Align::Center => ((room - painted.total_w) / 2.).max(px(0.)),
-                crate::model::Align::Right => (room - painted.total_w).max(px(0.)),
-                crate::model::Align::Left | crate::model::Align::Justify => px(0.),
-            };
+            let dx=painted.hit.dx;
+            let (_,baseline)=layout::line_box(f32::from(lh),painted.segs.iter().enumerate().filter_map(|(i,(_,seg,_))|if let PaintedSeg::Text(s)=seg {Some((f32::from(s.ascent),f32::from(s.descent),layout::vert_offset(verts.get(i).copied().flatten(),sizes.get(i).copied().unwrap_or(style.size*zoom))))} else {None}));
+            for (i,(x,seg,_)) in painted.segs.iter().enumerate() {let PaintedSeg::Text(s)=seg else {continue};let dy=layout::vert_offset(verts.get(i).copied().flatten(),sizes.get(i).copied().unwrap_or(style.size*zoom));let origin=point(bounds.left()+dx+*x,bounds.top()+px(baseline+dy)-s.ascent);for (rect,color) in highlight_rects(&backgrounds[i],origin,s.ascent+s.descent,|offset|s.x_for_index(offset)) {window.paint_quad(fill(rect,color));}}
             // Equations show their own selected background instead
             // (`.equation-leaf ::selection` is transparent).
             if let Some((a, b)) = painted.selection {
@@ -453,12 +428,8 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
             }
             for (i, (x, seg, _start)) in painted.segs.iter().enumerate() {
                 let PaintedSeg::Text(shaped) = seg else { continue };
-                let vert_dy = match verts.get(i).copied().flatten() {
-                    Some(crate::model::Vert::Superscript) => -lh * 0.32,
-                    Some(crate::model::Vert::Subscript) => lh * 0.22,
-                    None => px(0.),
-                };
-                let top = bounds.top() + ((lh - shaped.ascent - shaped.descent).max(px(0.))) / 2. + vert_dy;
+                let vert_dy=layout::vert_offset(verts.get(i).copied().flatten(),sizes.get(i).copied().unwrap_or(style.size*zoom));
+                let top = bounds.top()+px(baseline+vert_dy)-shaped.ascent;
                 let _ = shaped.paint(point(bounds.left() + dx + *x, top), shaped.ascent + shaped.descent, window, cx);
             }
             // The line's baseline approximated from its text runs: the box's
@@ -524,7 +495,7 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
 /// A table cell's content: text plus inline 公式 (`U+FFFC` runs). A cell that is
 /// just one formula renders it at the cell's size; a formula in mixed text gets
 /// its own row (flex-wrap), so it is never clipped mid-glyph.
-fn cell_rich(cell: &crate::model::TableCell, width: f32, height: f32, zoom: f32) -> AnyElement {
+fn cell_rich(view:&WriterView,placed:&Placed,cell: &crate::model::TableCell, width: f32, height: f32, zoom: f32,header:bool) -> AnyElement {
     let mut col = div().flex().flex_col().gap(px(1. * zoom)).w_full();
     for b in &cell.blocks {
         let spans: Vec<(std::ops::Range<usize>, Option<String>)> = b
@@ -539,6 +510,7 @@ fn cell_rich(cell: &crate::model::TableCell, width: f32, height: f32, zoom: f32)
             })
             .collect();
         let formulas = spans.iter().filter(|(_, s)| s.is_some()).count();
+        if formulas==0&&let Some(lines)=view.pages.inlines.get(&b.id) {let mut p=placed.clone();p.style=layout::run_style(&b.kind,0);p.style.bold|=header;p.align=b.align;for (i,l) in lines.iter().enumerate() {col=col.child(paint_line(view,b,l,&p,i==0,i+1==lines.len(),zoom));}continue;}
         let has_text = spans.iter().any(|(r, s)| s.is_none() && !b.text.text[r.clone()].trim().is_empty());
         if formulas == 1 && !has_text
             && let Some((_, Some(src))) = spans.iter().find(|(_, s)| s.is_some())
@@ -602,6 +574,15 @@ struct CellEq {
     geom: equations::EqGeom,
 }
 
+fn cell_height(cell:&crate::model::TableCell) -> f32 {
+    let base=match cell_eq_display(cell) {Some(true)=>56.,Some(false)=>38.,None=>26.};
+    base*cell.rowspan.max(1) as f32
+}
+
+pub(super) fn table_row_top(table:&crate::model::Table,row:usize,heights:Option<&Vec<f32>>) -> f32 {
+    heights.map(|h|h.iter().take(row).sum()).unwrap_or_else(||table.rows.iter().take(row).map(|r|r.iter().filter(|c|!c.is_covered()).map(cell_height).fold(0.,f32::max)).sum())
+}
+
 /// One formula inside a cell: laid out during paint prepaint (needs the window's
 /// text system) and painted at `bounds.origin`; the cell's `overflow_hidden`
 /// clips a display formula taller than the cell.
@@ -652,6 +633,7 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx
             let avail = (view.pages.content_w - placed.x).max(20.) * zoom;
             let total: f32 = t.col_widths.iter().sum::<f32>().max(1.);
             let sel = view.cell_selection(block.id);
+            let text_cell=(!view.core.sel.is_collapsed()&&view.core.sel.anchor.block==view.core.sel.head.block).then(||view.core.cell_of(view.core.sel.head.block)).flatten();
             let mut table = div().w_full().flex().flex_col();
             for (r, row) in t.rows.iter().enumerate() {
                 let mut tr = div().flex().w_full();
@@ -662,17 +644,12 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx
                     let span = cell.colspan.max(1) as usize;
                     let span_w: f32 = t.col_widths.iter().skip(c).take(span).sum();
                     let w = (avail * span_w / total).max(8.);
-                    let base = match cell_eq_display(cell) {
-                        Some(true) => 56.,
-                        Some(false) => 38.,
-                        None => 26.,
-                    };
-                    let h = base * zoom * cell.rowspan.max(1) as f32;
-                    let selected = sel.is_some_and(|(r0, c0, r1, c1)| r >= r0 && r <= r1 && c >= c0 && c <= c1);
+                    let h=view.pages.table_rows.get(&block.id).map(|rows|rows.iter().skip(r).take(cell.rowspan.max(1) as usize).sum::<f32>()).unwrap_or_else(||cell_height(cell))*zoom;
+                    let selected=sel.map_or(text_cell==Some((block.id,r,c)),|(r0,c0,r1,c1)|r>=r0&&r<=r1&&c>=c0&&c<=c1);
                     let header = r < t.header_rows || (t.header_col && c == 0);
                     let fill = cell.bg.as_ref().and_then(|n| theme::block_bg(&n.0)).or(header.then(Theme::table_header));
                     let line = cell.border.as_ref().and_then(|n| theme::callout_border_swatch(&n.0)).unwrap_or_else(Theme::line_border);
-                    let content = cell_rich(cell, w, h, zoom);
+                    let content = cell_rich(view,placed,cell, w, h, zoom,header);
                     let hits = view.cell_hits.clone();
                     let (table_id, rr, cc) = (block.id, r, c);
                     let last_col = c + span >= t.ncols();
@@ -799,7 +776,24 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx
                 .cursor_pointer()
                 .text_size(px(11. * zoom))
                 .text_color(Theme::text());
-            match t.shape {
+            if let Some(art) = &t.word_art {
+                if art.advanced() {
+                    box_=match word_art_png(art,&block.text.plain_text(),bw/zoom,placed.h).and_then(art_image) {
+                        Ok(image)=>box_.child(img(image).w_full().h_full()),
+                        Err(error)=>box_.child(format!("艺术字效果不可用 / Effect unavailable: {error}")),
+                    };
+                } else {
+                let text = block.text.plain_text();
+                let layer = |dx: f32, dy: f32, color: Hsla| div().absolute().left(px(dx)).top(px(dy)).size_full().flex().items_center().justify_center().text_size(px(art.font_size.clamp(8., 144.) * zoom)).font_weight(FontWeight::BOLD).text_color(color).child(text.clone());
+                let mut face = div().relative().size_full();
+                if art.shadow { face = face.child(layer(2. * zoom, 2. * zoom, Theme::text_caption().opacity(0.4))); }
+                if let Some(c) = art.outline.as_ref().map(|c| word_art_color(&c.0)) {
+                    let r = art.outline_width.clamp(0., 10.) * zoom;
+                    for (dx, dy) in [(r, 0.), (-r, 0.), (0., r), (0., -r), (r * 0.7, r * 0.7), (-r * 0.7, r * 0.7), (r * 0.7, -r * 0.7), (-r * 0.7, -r * 0.7)] { face = face.child(layer(dx, dy, c)); }
+                }
+                box_ = box_.child(face.child(layer(0., 0., word_art_color(&art.fill.0))));
+                }
+            } else { match t.shape {
                 crate::model::BoxShape::Line => {
                     // 直线形状: a stroked line across the box's width.
                     box_ = box_.child(div().w_full().h(px((t.stroke_w.max(1.) * zoom).max(1.))).bg(edge));
@@ -827,13 +821,17 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx
                     if t.shape == crate::model::BoxShape::Arrow {
                         inner = inner.child("➜ ");
                     }
-                    inner = inner.child(block.text.plain_text());
+                    if let Some(lines)=view.pages.inlines.get(&block.id) {let mut p=placed.clone();p.style=RunStyle {size:11.,line:14.,..p.style};for (i,l) in lines.iter().enumerate() {inner=inner.child(paint_line(view,block,l,&p,i==0,i+1==lines.len(),zoom));}} else {inner=inner.child(block.text.plain_text());}
                     box_ = box_.child(inner);
                 }
+            }
             }
             box_.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, ev: &MouseDownEvent, _window, cx| {
+                        v.core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(id, 0));
+                        cx.stop_propagation();
+                        cx.notify();
                         if ev.click_count == 2 {
                             cx.stop_propagation();
                             v.open_textbox_edit(id, _window, cx);
@@ -857,7 +855,22 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx
 
 /// A text box's stored color: `#rrggbb` reads hex, anything else a theme
 /// palette name (callout fill works for both token sets).
-fn box_color(s: &str) -> Option<Hsla> {
+pub(super) fn word_art_color(name:&str) -> Hsla {let c=pureoffice_core::wordart::ink(name); gpui::rgb((u32::from(c.r)<<16)|(u32::from(c.g)<<8)|u32::from(c.b)).into()}
+
+pub(super) fn word_art_png(art:&crate::model::WordArt,text:&str,w:f32,h:f32) -> Result<std::sync::Arc<Vec<u8>>,String> {
+    let col=|c:&crate::model::ColorName|pureoffice_core::wordart::ink(&c.0);
+    let fallback=pureoffice_core::palette::Rgba {r:0,g:0,b:0,a:1.};
+    pureoffice_core::wordart::render(art,text,w,h,&pureoffice_core::wordart::Colors {fill:col(&art.fill),gradient:art.gradient.as_ref().map(col),outline:art.outline.as_ref().map(col),glow:art.glow.as_ref().map(col),shadow:pureoffice_core::palette::Rgba {a:0.4,..fallback}})
+}
+
+fn art_image(png:std::sync::Arc<Vec<u8>>) -> Result<std::sync::Arc<RenderImage>,String> {
+    thread_local! {static CACHE:std::cell::RefCell<std::collections::VecDeque<(std::sync::Arc<Vec<u8>>,std::sync::Arc<RenderImage>)>>=const {std::cell::RefCell::new(std::collections::VecDeque::new())};}
+    CACHE.with(|cache| {let mut cache=cache.borrow_mut(); if let Some((_,image))=cache.iter().find(|(p,_)|std::sync::Arc::ptr_eq(p,&png)) {return Ok(image.clone());}
+        let mut data=image::load_from_memory(&png).map_err(|e|e.to_string())?.into_rgba8(); for p in data.pixels_mut() {p.0.swap(0,2);} let image=std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(data)])); cache.push_back((png,image.clone())); while cache.len()>12 {cache.pop_front();} Ok(image)
+    })
+}
+
+pub(super) fn box_color(s: &str) -> Option<Hsla> {
     let h = s.strip_prefix('#').unwrap_or(s);
     if h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit()) {
         return u32::from_str_radix(h, 16).ok().map(crate::theme::c);
@@ -1000,67 +1013,23 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
         sheet = paint_placed(view, placed, sheet, zoom, cx);
     }
 
-    // task-30 脚注: the page rail — a thin rule over the note bodies of every
-    // footnote ref on this sheet (document-order numbers like the markers).
-    let mut notes: Vec<(u32, crate::editor::core::Pos, String)> = vec![];
-    for band in &page.bands {
-        for placed in &band.placements {
-            let Some(block) = find_block(&view.core.doc, placed.id) else { continue };
-            let mut n = view.note_nos.get(&block.id).copied().unwrap_or(1);
-            for (off, end, body) in crate::writer::notes::note_spans(&block.text) {
-                if !end {
-                    notes.push((n, crate::editor::core::Pos::new(block.id, off), body));
-                    n += 1;
-                }
-            }
-        }
+    let note_spec=spec_for(&super::notes::style(),zoom);
+    if let Some(title)=page.note_title {
+        sheet=sheet.child(div().absolute().left(px(m.left*zoom)).top(px(m.top*zoom)).text_size(px(10.5*zoom)).text_color(Theme::text()).child(crate::fd::bi(title)));
+    } else if let Some(first)=page.notes.first() {
+        sheet=sheet.child(div().absolute().left(px(m.left*zoom)).top(px((m.top+first.y-6.)*zoom)).h(px(zoom)).w(px(120.*zoom)).bg(Theme::line_border()));
     }
-    if !notes.is_empty() {
-        let rail_h = (18. + notes.len() as f32 * 16.).min(m.bottom * 0.6);
-        let mut rows = div().flex().flex_col().gap(px(1. * zoom));
-        for (no, n_pos, body) in notes.iter().take(6) {
-            let n_pos = *n_pos;
-            let line = format!("{no} {}", if body.is_empty() { "…" } else { body.as_str() });
-            // task-34: a rail row click selects the marker; double-click
-            // edits the note body in place (EditComment dialog).
-            rows = rows.child(
-                div()
-                    .h(px(16. * zoom))
-                    .w_full()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(10.5 * zoom))
-                    .line_height(px(14. * zoom))
-                    .text_color(Theme::text())
-                    .cursor_pointer()
-                    .child(line)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            if ev.click_count == 2 {
-                                v.open_note_edit(n_pos, window, cx);
-                            } else {
-                                v.core.sel = crate::editor::core::Selection::caret(n_pos);
-                                v.core.reveal_caret();
-                                v.autoscroll_pending = true;
-                                cx.notify();
-                            }
-                        }),
-                    ),
-            );
-        }
-        sheet = sheet.child(
-            div()
-                .absolute()
-                .left(px(m.left * zoom))
-                .w(px((page_w - m.left - m.right) * zoom))
-                .top(px((page_h - m.bottom * 0.9) * zoom))
-                .h(px(rail_h * zoom))
-                .child(div().h(px(1.)).w(px(120. * zoom)).bg(Theme::line_border()))
-                .child(rows),
-        );
+    for note in &page.notes {
+        let pos=note.pos;
+        let text=StyledText::new(note.text.text.clone()).with_runs(build_runs(&note.text,&note_spec,None,None));
+        sheet=sheet.child(div().absolute().left(px(m.left*zoom)).top(px((m.top+note.y)*zoom))
+            .w(px(view.pages.content_w*zoom)).h(px(note.h*zoom)).whitespace_nowrap()
+            .text_size(px(note_spec.size)).line_height(px(note.h*zoom)).text_color(Theme::text()).cursor_pointer().child(text)
+            .on_mouse_down(MouseButton::Left,cx.listener(move|v,ev:&MouseDownEvent,window,cx| {
+                cx.stop_propagation();
+                if ev.click_count==2 {v.open_note_edit(pos,window,cx);}
+                else {v.core.sel=crate::editor::core::Selection::caret(pos);v.core.reveal_caret();v.autoscroll_pending=true;cx.notify();}
+            })));
     }
     sheet.into_any_element()
 }
@@ -1068,7 +1037,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
 /// The scrollable stack of sheets.
 pub fn render_pages(view: &WriterView, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
     let total = view.pages.len().max(1);
-    let mut stack = div().flex().flex_col().items_center().gap(px(PAGE_GAP)).py(px(22.)).w_full();
+    let mut stack = div().flex().flex_col().items_center().gap(px(PAGE_GAP)).py(px(22.)).w_full().min_w(px(view.setup.size_px().0*zoom+2.*SHEET_PAD));
     for (i, page) in view.pages.pages.iter().enumerate() {
         stack = stack.child(paint_page(view, page, i + 1, total, zoom, cx));
     }
@@ -1096,6 +1065,44 @@ pub fn status_text(view: &WriterView) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    fn measured_hit(block:&super::Block,line:&super::Line,zoom:f32,align:crate::model::Align)->super::LineHit {
+        use super::*;let mut stops=vec![];let mut advance=px(0.);for seg in line_segments(block,line,&layout::run_style(&block.kind,0),zoom) {let mut xs=vec![];let mut width=px(0.);for (i,g) in seg.rich.text.grapheme_indices(true) {xs.push((i,width));width+=px(seg.size*if g=="W" {0.9} else {0.5});}xs.push((seg.rich.len(),width));let local=caret_stops(&seg.rich.text,&seg.rich.text,width,|i|xs.iter().find(|(at,_)|*at>=i).unwrap().1);for (i,x) in local {stops.push((seg.rel_start+i,advance+x));}advance+=width;}stops.dedup_by_key(|(i,_)|*i);let bounds=Bounds::new(point(px(100.),px(50.)),size(px(900.*zoom),px(line.h*zoom)));LineHit {block:block.id,start:line.start,end:line.end,bounds,dx:line_dx(align,bounds.size.width,advance,px(12.*zoom)),stops}
+    }
+
+    #[test]
+    fn inline_hit_end_and_midpoints_share_painted_caret_selection_positions() {
+        use super::*;use crate::model::{Marks,Vert};let mut rt=RichText::default();rt.push("WRITER-RED-544",Marks {size:Some(40.),..Default::default()});let block=Block::new(BlockKind::Text,rt);let line=Line {start:0,end:block.text.len(),h:70.};
+        for zoom in [1.,2.] {for align in [crate::model::Align::Left,crate::model::Align::Center,crate::model::Align::Right] {let hit=measured_hit(&block,&line,zoom,align);let origin=hit.bounds.left();let end=hit.x_at(line.end);let before=hit.x_at(line.end-1);assert_eq!(hit.offset_at(origin+end+px(8.*zoom)),line.end);let anchor=hit.offset_at(origin+before+(end-before)*0.95);assert_eq!(anchor,line.end);assert_eq!(hit.offset_at(origin+before+(end-before)*0.1),line.end-1);assert_eq!(hit.offset_at(origin+hit.x_at(0)-px(8.)),0);for pair in hit.stops.windows(2) {let mid=origin+hit.dx+(pair[0].1+pair[1].1)/2.;assert_eq!(hit.offset_at(mid-px(0.1)),pair[0].0);assert_eq!(hit.offset_at(mid+px(0.1)),pair[1].0);}let mut head=anchor;for _ in 0..3 {head=crate::editor::core::prev_grapheme(&block.text.text,head);}assert_eq!(&block.text.text[head..anchor],"544");let p=Painted {segs:vec![],eqs:vec![],total_w:end,selection:Some((line.end-3,line.end)),caret:Some(line.end),pilcrow:None,hit:hit.clone()};assert_eq!(x_for_rel(&p,line.end)+hit.dx,end);assert_eq!(x_for_rel(&p,line.end)-x_for_rel(&p,line.end-3),hit.x_at(line.end)-hit.x_at(line.end-3));}}
+        let mut rt=RichText::default();rt.push("prefix ",Marks::default());rt.push("中e\u{301}",Marks {size:Some(40.),..Default::default()});rt.push("2",Marks {size:Some(14.),vert:Some(Vert::Superscript),..Default::default()});let b=Block::new(BlockKind::Text,rt);let line=Line {start:7,end:b.text.len(),h:80.};for zoom in [1.,2.] {let h=measured_hit(&b,&line,zoom,crate::model::Align::Left);for &(i,_) in &h.stops {let off=line.start+i;assert!(b.text.text.is_char_boundary(off));assert_ne!(off,11);assert_eq!(h.offset_at(h.bounds.left()+h.x_at(off)),off);}assert_eq!(h.offset_at(h.bounds.right()+px(100.)),line.end);}
+    }
+
+    #[test]
+    fn caret_stops_empty_and_inline_object_labels_keep_source_byte_boundaries() {
+        use super::*;assert_eq!(caret_stops("","",px(0.),|_|px(0.)),vec![(0,px(0.))]);for display in ["1","123","注"] {assert_eq!(caret_stops("\u{fffc}",display,px(30.),|_|panic!("objects use endpoints")),vec![(0,px(0.)),(3,px(30.))]);}let b=Block::text("");let line=Line {start:0,end:0,h:22.};let h=measured_hit(&b,&line,2.,crate::model::Align::Left);assert_eq!(h.offset_at(px(-100.)),0);assert_eq!(h.offset_at(px(9999.)),0);let clustered=LineHit {end:2,stops:vec![(0,px(0.)),(1,px(20.)),(2,px(20.))],..h};assert_eq!(clustered.offset_at(clustered.bounds.left()+clustered.dx+px(21.)),2);
+    }
+
+    #[test]
+    fn inline_highlight_rects_follow_styles_sizes_scripts_and_clipped_ranges() {
+        use super::*;use crate::model::{Marks,ColorName,Vert};
+        let color=theme::bg_color("light-yellow").unwrap();let mut rt=RichText::default();rt.push("A",Marks::default());rt.push("中",Marks {bg_color:Some(ColorName("light-yellow".into())),bold:true,italic:true,underline:true,size:Some(14.),..Default::default()});rt.push("2",Marks {bg_color:Some(ColorName("light-yellow".into())),size:Some(40.),vert:Some(Vert::Superscript),..Default::default()});
+        let block=Block::new(BlockKind::Text,rt.clone());let line=Line {start:0,end:rt.len(),h:100.};for zoom in [1.,2.] {let segs=line_segments(&block,&line,&layout::run_style(&BlockKind::Text,0),zoom);assert_eq!(segs.len(),3);for seg in segs {let spec=spec_for(&RunStyle {size:seg.size/zoom,..layout::run_style(&BlockKind::Text,0)},zoom);let runs=build_runs(&seg.rich,&spec,None,None);let dy=layout::vert_offset(seg.vert,seg.size);let origin=point(px(30.*zoom),px(100.*zoom+dy-seg.size*0.8));let rects=highlight_rects(&runs,origin,px(seg.size),|offset|px(offset as f32*7.*zoom));if seg.rich.text=="A" {assert!(rects.is_empty());} else {assert_eq!(rects.len(),1);assert_eq!(rects[0].1,color);assert_eq!(rects[0].0.origin,origin);assert_eq!(rects[0].0.size.height,px(seg.size));assert_eq!(rects[0].0.size.width,px(seg.rich.len() as f32*7.*zoom));}}}
+        let spec=spec_for(&layout::run_style(&BlockKind::Text,0),1.);let clipped=slice_rich(&rt,1..4);let runs=build_runs(&clipped,&spec,None,None);let rects=highlight_rects(&runs,point(px(4.),px(5.)),px(20.),|i|px(i as f32));assert_eq!(rects.len(),1);assert_eq!(rects[0].0.size.width,px(3.));assert!(highlight_rects(&runs,point(px(0.),px(0.)),px(0.),|_|px(0.)).is_empty());assert!(highlight_rects(&[],point(px(0.),px(0.)),px(20.),|_|px(0.)).is_empty());let mut invalid=RichText::default();invalid.push("x",Marks {bg_color:Some(ColorName("not-a-color".into())),..Default::default()});assert!(highlight_rects(&build_runs(&invalid,&spec,None,None),point(px(0.),px(0.)),px(20.),|i|px(i as f32)).is_empty());
+    }
+
+    #[test]
+    fn wordart_palette_is_opaque_native_ink_not_callout_background() {
+        use super::*; use crate::model::{WordArt,WordArtWarp};
+        let art=WordArt {warp:WordArtWarp::CurveUp,..Default::default()};
+        let c=gpui::Rgba::from(word_art_color("blue")); assert_eq!(((c.r*255.).round() as u8,(c.g*255.).round() as u8,(c.b*255.).round() as u8,c.a),(78,131,253,1.));
+        let png=word_art_png(&art,"WAVE",320.,90.).unwrap(); let img=image::load_from_memory(&png).unwrap().into_rgba8(); assert!(img.pixels().filter(|p|p.0==[78,131,253,255]).count()>100);
+    }
+    #[test]
+    fn writer_zoom_steps_use_logical_percentage() {
+        use super::*; let mut current=1.;
+        for i in 1..=10 {current=next_zoom(current,BASE_SCALE,0.1); assert!((current-(1.+i as f32*0.1)).abs()<0.0001);}
+        assert_eq!(next_zoom(current,BASE_SCALE*current,0.1),2.); assert_eq!(next_zoom(current,BASE_SCALE*current,-0.1),1.9);
+        assert_eq!(next_zoom(0.,BASE_SCALE*0.8,0.1),0.9); assert_eq!(next_zoom(0.25,BASE_SCALE*0.25,-0.1),0.25);
+    }
     use super::cell_eq_source;
 
     #[test]

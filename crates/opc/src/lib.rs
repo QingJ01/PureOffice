@@ -6,7 +6,11 @@
 //! so an engine that only understands some parts can write the rest back
 //! untouched ([`Package::write`]).
 
+pub mod crypto;
 pub mod cfb_read;
+pub mod chart;
+pub mod compatibility;
+pub mod xml;
 mod sniff;
 pub use sniff::{FileKind, Family, sniff};
 
@@ -109,6 +113,13 @@ pub struct Package {
 }
 
 impl Package {
+    pub fn has_macros(&self) -> bool {
+        let main=self.main_part();
+        main.as_ref().and_then(|p|self.content_type(p)).is_some_and(|ct|ct.to_ascii_lowercase().contains("macroenabled"))
+            || self.parts.iter().any(|(p,_)|p.to_ascii_lowercase().contains("vbaproject") || self.content_type(p).is_some_and(|ct|ct.to_ascii_lowercase().contains("vbaproject")))
+            || main.as_ref().is_some_and(|p|self.rels(p).iter().any(|r|r.short_kind().eq_ignore_ascii_case("vbaProject")))
+    }
+
     pub fn new() -> Package {
         let mut p = Package::default();
         p.content_types.defaults.insert("rels".into(), "application/vnd.openxmlformats-package.relationships+xml".into());

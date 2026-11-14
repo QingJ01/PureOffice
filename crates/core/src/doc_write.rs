@@ -14,8 +14,9 @@ const BASE: &[u8] = include_bytes!("../assets/base.doc");
 const KEEP: &[usize] = &[0, 1, 15, 31];
 const FND_REF: usize = 2;
 const FND_TXT: usize = 3;
-const AND_REF: usize = 4;
 const AND_TXT: usize = 5;
+const END_REF: usize = 46;
+const END_TXT: usize = 47;
 const SED: usize = 6;
 const BTE_CHPX: usize = 12;
 const BTE_PAPX: usize = 13;
@@ -145,16 +146,15 @@ struct Flat {
     root: Option<std::path::PathBuf>,
     /// cp of each U+0002 footnote-reference char in the main story.
     fnd_refs: Vec<u32>,
+    end_refs: Vec<u32>,
     /// cp of each U+0005 annotation-reference char (comment close anchor).
     and_refs: Vec<u32>,
     /// Comment bodies in reference order.
-    comments: Vec<String>,
-    /// Comment ids already anchored (dedupe the runs of one comment).
-    seen_comments: std::collections::HashSet<String>,
-    /// id → comment body text, for resolving `Marks::comment`.
-    comment_map: std::collections::HashMap<String, String>,
+    comments: Vec<Comment>,
+    comment_ranges: std::collections::HashMap<String,(u32,u32)>,
     /// Footnote bodies in reference order (the note's text).
     notes: Vec<String>,
+    endnotes: Vec<String>,
 }
 
 impl Flat {
@@ -214,6 +214,7 @@ impl Flat {
 
     fn rich(&mut self, t: &RichText, base: &Chp) {
         for (range, m) in t.spans() {
+            let start=self.text.len() as u32;
             let c = Chp { bold: base.bold || m.bold, italic: base.italic || m.italic, underline: m.underline, strike: m.strike, hps: m.size.map(|s| (s * 2.).round() as u16).unwrap_or(base.hps), del: m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Del), ins: m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins), ..Default::default() };
             // A run may carry an inline object (task-40: footnotes): split
             // at U+FFFC and emit each object as its special char.
@@ -221,38 +222,66 @@ impl Flat {
             while let Some(i) = rest.find('\u{fffc}') {
                 self.push(&rest[..i], &c);
                 let note_body = match &m.inline {
-                    Some(Inline { kind: InlineKind::Note(n), .. }) if !n.end => Some(n.body.text.clone()),
-                    // docx import keeps unedited notes as raw w: markup;
-                    // the text inside their w:t elements is close enough.
-                    Some(Inline { kind: InlineKind::Other { tag }, xml, .. }) if tag == "footnote" => Some(crate::docx::import::xml_text(xml)),
+                    Some(Inline { kind: InlineKind::Note(n), .. }) => Some((n.end,n.body.text.clone())),
+                    // Legacy DocxXML can carry an opaque OOXML note body.
+                    Some(Inline { kind: InlineKind::Other { tag }, xml, .. }) if tag == "footnote"||tag=="endnote" => Some((tag=="endnote",crate::docx::import::xml_text(xml))),
                     _ => None,
                 };
-                if let Some(body) = note_body {
-                    self.fnd_refs.push(self.text.len() as u32);
-                    self.notes.push(body);
+                if let Some((end,body)) = note_body {
+                    if end {self.end_refs.push(self.text.len() as u32);self.endnotes.push(body);}
+                    else {self.fnd_refs.push(self.text.len() as u32);self.notes.push(body);}
                     self.raw(0x02, &Chp { spec: true, ..c.clone() });
                 }
                 rest = &rest[i + 3..];
             }
-            // task-40 批注: a comment's range is bracketed by U+0001…U+0005
-            // special chars; the body goes to the annotation story. Only
-            // the first run of an id anchors (dedupe consecutive runs).
-            let is_comment = m.comment.as_ref().is_some_and(|id| self.comment_map.contains_key(id) && self.seen_comments.insert(id.clone()));
-            if is_comment {
-                self.raw(0x01, &Chp { spec: true, ..c.clone() });
-            }
             self.push(rest, &c);
-            if is_comment {
-                let id = m.comment.clone().unwrap_or_default();
-                self.and_refs.push(self.text.len() as u32);
-                self.comments.push(self.comment_map.get(&id).cloned().unwrap_or_default());
-                self.raw(0x05, &Chp { spec: true, ..c.clone() });
+            if let Some(id)=&m.comment {
+                let end=self.text.len() as u32;
+                self.comment_ranges.entry(id.clone()).and_modify(|r|r.1=end).or_insert((start,end));
             }
         }
     }
 
-    /// task-40: an Image block → U+0001 + PICF in the Data stream. Resolves
-    /// `src` under the library root; missing/undecodable → plain paragraph.
+    fn anchor_comments(&mut self,comments:&[Comment]) -> Vec<(u32,u32)> {
+        if comments.is_empty() {return vec![];}
+        let last=self.text.len().saturating_sub(1) as u32;
+        let mut ordered:Vec<_>=comments.iter().map(|c|(self.comment_ranges.get(&c.id).copied().unwrap_or((last,last)),c.clone())).collect();
+        ordered.sort_by_key(|(r,_)|r.1);
+        let insertions:Vec<_>=ordered.iter().map(|(r,_)|r.1).collect();
+        let shift=|cp:u32|cp+insertions.partition_point(|&at|at<=cp) as u32;
+        let text=std::mem::take(&mut self.text);let chp=std::mem::take(&mut self.chp);let mut next=0;
+        for (cp,(u,c)) in text.into_iter().zip(chp).enumerate() {
+            while insertions.get(next)==Some(&(cp as u32)) {
+                self.and_refs.push(self.text.len() as u32);self.raw(5,&Chp {spec:true,..Default::default()});next+=1;
+            }
+            self.push_u16(u,&c);
+        }
+        for (cp,_) in &mut self.paras {*cp=shift(*cp as u32) as usize;}
+        for cp in self.fnd_refs.iter_mut().chain(&mut self.end_refs) {*cp=shift(*cp);}
+        let ranges=ordered.iter().enumerate().map(|(i,(r,_))| {
+            if r.0==r.1 {(self.and_refs[i],self.and_refs[i])}
+            else {(shift(r.0),r.1+insertions.partition_point(|&at|at<r.1) as u32)}
+        }).collect();
+        self.comments=ordered.into_iter().map(|(_,c)|c).collect();ranges
+    }
+
+    fn note_story(&mut self, end: bool) -> Vec<u32> {
+        let bodies=if end {self.endnotes.clone()} else {self.notes.clone()};
+        if bodies.is_empty() {return vec![];}
+        let base=self.text.len();let mut cps=vec![];
+        for body in bodies {
+            cps.push((self.text.len()-base) as u32);
+            self.raw(0x02,&Chp {spec:true,..Default::default()});
+            self.push(&body,&Chp::default());self.mark(0x0D,Pap::default());
+        }
+        // MS-DOC 2.8.17/20: relative CPs, last range end, then an ignored sentinel.
+        cps.push((self.text.len()-base) as u32);
+        self.mark(0x0D,Pap::default());
+        cps.push((self.text.len()-base) as u32);
+        cps
+    }
+
+    /// Resolve an inline image into PICF data; missing images become plain text.
     fn image(&mut self, src: &str, width: Option<f32>, height: Option<f32>, jc: u8) {
         let Some(root) = self.root.clone() else {
             self.mark(0x0D, Pap { jc, ..Default::default() });
@@ -282,8 +311,10 @@ impl Flat {
                 BlockKind::Table(t) => {
                     for row in &t.rows {
                         for cell in row {
-                            let text: Vec<String> = cell.blocks.iter().map(|b| b.text.text.clone()).collect();
-                            self.push(&text.join("\n"), &Chp::default());
+                            for (i,b) in cell.blocks.iter().enumerate() {
+                                if i>0 {self.push("\n",&Chp::default());}
+                                self.rich(&b.text,&Chp::default());
+                            }
                             self.mark(0x07, Pap { in_table: true, ..Default::default() });
                         }
                         self.mark(0x07, Pap { in_table: true, row_end: Some(row.len()), ..Default::default() });
@@ -556,7 +587,6 @@ fn export_inner(doc: &Document, library_root: Option<&std::path::Path>) -> Vec<u
     let table_src = base.stream("1Table").expect("1Table");
     let mut flat = Flat::default();
     flat.root = library_root.map(|p| p.to_path_buf());
-    flat.comment_map = doc.comments.iter().filter(|c| !c.resolved).map(|c| (c.id.clone(), c.text.clone())).collect();
     let title = doc.title.text.trim();
     if !title.is_empty() {
         flat.push(title, &Chp { bold: true, hps: 44, ..Default::default() });
@@ -566,43 +596,30 @@ fn export_inner(doc: &Document, library_root: Option<&std::path::Path>) -> Vec<u
     if flat.paras.last().is_none_or(|p| flat.text[p.0] != 0x0D) {
         flat.mark(0x0D, Pap::default());
     }
-    // task-40: footnote story after the main text — separator,
-    // continuationSeparator and continuationNotice paragraphs, then each
-    // note body as its own 0x02-led paragraph.
+    let comment_ranges=flat.anchor_comments(&doc.comments);
     let ccp_main = flat.text.len();
-    let mut ftn_start: Vec<u32> = vec![];
-    if !flat.notes.is_empty() {
-        for _ in 0..3 {
-            ftn_start.push(flat.text.len() as u32);
-            flat.raw(0x02, &Chp { spec: true, ..Default::default() });
-            flat.mark(0x0D, Pap::default());
-        }
-        for note in flat.notes.clone() {
-            ftn_start.push(flat.text.len() as u32);
-            flat.raw(0x02, &Chp { spec: true, ..Default::default() });
-            flat.push(&note, &Chp::default());
-            flat.mark(0x0D, Pap::default());
-        }
-    }
+    let fnd_txt=flat.note_story(false);
     let ccp_ftn = flat.text.len() - ccp_main;
-    // task-40 批注: annotation story — each comment is a 0x02+0x05-led
-    // paragraph whose body is the comment text.
+    // PlcfandTxt CPs are relative to the annotation story.
     let mut atn_start: Vec<u32> = vec![];
-    for body in flat.comments.clone() {
-        atn_start.push(flat.text.len() as u32);
-        flat.raw(0x02, &Chp { spec: true, ..Default::default() });
+    let atn_base=flat.text.len();
+    for comment in flat.comments.clone() {
+        atn_start.push((flat.text.len()-atn_base) as u32);
         flat.raw(0x05, &Chp { spec: true, ..Default::default() });
-        flat.push(&body, &Chp::default());
+        flat.push(&comment.text, &Chp::default());
         flat.mark(0x0D, Pap::default());
     }
+    if !atn_start.is_empty() {
+        atn_start.push((flat.text.len()-atn_base) as u32);flat.mark(0x0D,Pap::default());
+        atn_start.push((flat.text.len()-atn_base) as u32);
+    }
     let ccp_atn = flat.text.len() - ccp_main - ccp_ftn;
-    // PlcffndTxt: one FRD per footnote paragraph (separators first), each
-    // numbering the index of its reference in PlcffndRef + 3 for
-    // separator/continuation/notice. PlcffndRef holds the main-story refs.
-    let fnd_txt: Vec<(u32, u16)> = ftn_start.iter().enumerate().map(|(i, &cp)| (cp, i as u16)).collect();
-    let fnd_ref: Vec<(u32, u16)> = flat.fnd_refs.iter().enumerate().map(|(i, &cp)| (cp, (i + 3) as u16)).collect();
-    let and_txt: Vec<(u32, u16)> = atn_start.iter().enumerate().map(|(i, &cp)| (cp, i as u16)).collect();
-    let and_ref: Vec<(u32, u16)> = flat.and_refs.iter().enumerate().map(|(i, &cp)| (cp, i as u16)).collect();
+    let end_txt=flat.note_story(true);
+    let ccp_edn=flat.text.len()-ccp_main-ccp_ftn-ccp_atn;
+    let fnd_ref: Vec<(u32,u16)>=flat.fnd_refs.iter().map(|&cp|(cp,1)).collect();
+    let end_ref: Vec<(u32,u16)>=flat.end_refs.iter().map(|&cp|(cp,1)).collect();
+    // PlcPcd's final CP includes one extra character when subdocuments exist.
+    if ccp_ftn+ccp_atn+ccp_edn>0 {flat.mark(0x0D,Pap::default());}
     // WordDocument: the FIB area of the reference, then text, then FKPs.
     let text_fc = 0x800u32;
     word.truncate(text_fc as usize);
@@ -610,7 +627,7 @@ fn export_inner(doc: &Document, library_root: Option<&std::path::Path>) -> Vec<u
     for u in &flat.text {
         word.extend_from_slice(&u.to_le_bytes());
     }
-    // ccp covers both stories; ccpText is the main story alone.
+    // ccp covers all stories; ccpText is the main story alone.
     let ccp = flat.text.len() as u32;
     let fc_of = |cp: usize| text_fc + cp as u32 * 2;
     // Character runs: merge equal neighbours.
@@ -675,8 +692,10 @@ fn export_inner(doc: &Document, library_root: Option<&std::path::Path>) -> Vec<u
     let lw = 34 + csw * 2;
     let cslw = u16_at(&word, lw) as usize;
     let fcl = lw + 2 + cslw * 4;
-    let count = u16_at(&word, fcl) as usize;
+    let count=136;
+    word[fcl..fcl+2].copy_from_slice(&(count as u16).to_le_bytes());
     let pairs = fcl + 2;
+    word[pairs+count*8..pairs+count*8+6].copy_from_slice(&[2,0,1,1,0,0]);
     let sed_src = {
         let f = u32::from_le_bytes(word[pairs + SED * 8..pairs + SED * 8 + 4].try_into().unwrap()) as usize;
         let l = u32::from_le_bytes(word[pairs + SED * 8 + 4..pairs + SED * 8 + 8].try_into().unwrap()) as usize;
@@ -699,13 +718,17 @@ fn export_inner(doc: &Document, library_root: Option<&std::path::Path>) -> Vec<u
         (CLX, place(&clx, &mut table)),
     ];
     // task-40: footnote PLCs and the list definitions our ilfo values use.
-    if !ftn_start.is_empty() {
-        new.push((FND_TXT, place(&plc16(&fnd_txt, (ccp_main + ccp_ftn) as u32), &mut table)));
+    if !fnd_txt.is_empty() {
+        new.push((FND_TXT, place(&fnd_txt.iter().flat_map(|cp|cp.to_le_bytes()).collect::<Vec<_>>(), &mut table)));
         new.push((FND_REF, place(&plc16(&fnd_ref, ccp_main as u32), &mut table)));
     }
+    if !end_txt.is_empty() {
+        new.push((END_TXT,place(&end_txt.iter().flat_map(|cp|cp.to_le_bytes()).collect::<Vec<_>>(),&mut table)));
+        new.push((END_REF,place(&plc16(&end_ref,ccp_main as u32),&mut table)));
+    }
     if !atn_start.is_empty() {
-        new.push((AND_TXT, place(&plc16(&and_txt, (ccp_main + ccp_ftn + ccp_atn) as u32), &mut table)));
-        new.push((AND_REF, place(&plc16(&and_ref, ccp_main as u32), &mut table)));
+        new.push((AND_TXT,place(&atn_start.iter().flat_map(|cp|cp.to_le_bytes()).collect::<Vec<_>>(),&mut table)));
+        for (index,bytes) in crate::doc_comments::tables(&flat.comments,&flat.and_refs,&comment_ranges,ccp_main as u32) {new.push((index,place(&bytes,&mut table)));}
     }
     new.push((PLF_LST, place(&plf_lst(), &mut table)));
     new.push((PLF_LFO, place(&plf_lfo(), &mut table)));
@@ -718,14 +741,15 @@ fn export_inner(doc: &Document, library_root: Option<&std::path::Path>) -> Vec<u
             put32(&mut word, o + 4, 0);
         }
     }
-    // FibRgLw97: cbMac, then ccpText, ccpFtn and ccpAtn (rest zero).
+    // FibRgLw97: cbMac and the emitted story lengths (unused stories zero).
     let cb_mac = word.len() as u32;
     put32(&mut word, lw + 2, cb_mac);
     put32(&mut word, lw + 2 + 12, ccp_main as u32);
     put32(&mut word, lw + 2 + 16, ccp_ftn as u32);
     put32(&mut word, lw + 2 + 28, ccp_atn as u32);
+    put32(&mut word,lw+2+32,ccp_edn as u32);
     for k in 5..=10 {
-        if k == 7 {
+        if k == 7||k==8 {
             continue;
         }
         put32(&mut word, lw + 2 + k * 4, 0);
@@ -760,6 +784,134 @@ fn export_inner(doc: &Document, library_root: Option<&std::path::Path>) -> Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn notes(doc: &Document) -> Vec<(bool,String)> {
+        fn collect(bs: &[Block],out: &mut Vec<(bool,String)>) {
+            for b in bs {
+                for (r,m) in b.text.spans() {if let Some(Inline {kind:InlineKind::Note(n),..})=&m.inline {for _ in b.text.text[r].matches('\u{fffc}') {out.push((n.end,n.body.text.clone()));}}}
+                if let BlockKind::Table(t)=&b.kind {for row in &t.rows {for c in row {collect(&c.blocks,out);}}}
+                collect(&b.children,out);
+            }
+        }
+        let mut out=vec![];collect(&doc.blocks,&mut out);out
+    }
+
+    #[test]
+    fn notes_unicode_tables_and_standard_positions_round_trip() {
+        let mut b=Block::text("前😀");b.text.push("粗",Marks {bold:true,..Default::default()});
+        let note=|end,body|Marks {inline:Some(crate::docxml::to_inline(InlineKind::Note(NoteBody {end,body:RichText::plain(body)}))),..Default::default()};
+        for (end,body) in [(true,"尾一😀\n续行"),(false,"脚一😀\n续行"),(true,""),(false,"脚二")] {b.text.push("\u{fffc}",note(end,body));}
+        let mut table=crate::legacy::table_block(vec![vec!["格😀".into()]]);
+        if let BlockKind::Table(t)=&mut table.kind {t.rows[0][0].blocks[0].text.push("\u{fffc}",note(true,"表内尾注"));}
+        let mut c=Block::text("");c.text.push("批注锚点",Marks {comment:Some("c1".into()),..Default::default()});
+        let doc=Document {blocks:vec![b,table,c],comments:vec![Comment::new("c1","作者","","批注😀")],..Default::default()};
+        let bytes=export(&doc);let back=crate::doc::import(&bytes).unwrap();
+        assert_eq!(notes(&back),notes(&doc));
+        assert_eq!(back.blocks[0].text.text,doc.blocks[0].text.text);
+        assert!(back.blocks[0].text.spans().any(|(r,m)|m.bold&&&back.blocks[0].text.text[r]=="粗"));
+        assert_eq!(back.comments[0].text,"批注😀");
+        assert_eq!(notes(&crate::doc::import(&export(&back)).unwrap()),notes(&doc));
+        let report=crate::compatibility::report(&doc,pureoffice_opc::FileKind::Doc);
+        assert!(report.has("writer.notes"));assert!(!report.has("writer.inline"));
+        let cfb=pureoffice_opc::cfb_read::Cfb::open(&bytes).unwrap();
+        let w=cfb.stream("WordDocument").unwrap();let t=cfb.stream("1Table").unwrap();
+        let u=|b:&[u8],i:usize|u32::from_le_bytes(b[i..i+4].try_into().unwrap());
+        let lw=34+u16_at(&w,32) as usize*2;let pairs=lw+2+u16_at(&w,lw) as usize*4+2;
+        let part=|i:usize|{let at=u(&w,pairs+i*8) as usize;let len=u(&w,pairs+i*8+4) as usize;&t[at..at+len]};
+        let main=u(&w,lw+2+12);let ftn=u(&w,lw+2+16);let atn=u(&w,lw+2+28);let edn=u(&w,lw+2+32);
+        let fc=u(&w,24) as usize;
+        for (reference,text,len,base,count) in [(FND_REF,FND_TXT,ftn,main,2),(END_REF,END_TXT,edn,main+ftn+atn,3)] {
+            let r=part(reference);let p=part(text);
+            assert_eq!(r.len(),count*6+4);assert_eq!(p.len(),(count+2)*4);
+            assert_eq!(u(p,0),0);assert_eq!(u(p,count*4),len-1);assert_eq!(u(p,(count+1)*4),len);
+            for i in 0..count {
+                let cp=u(r,i*4);assert!(cp<main);
+                assert_eq!(u16_at(&w,fc+cp as usize*2),2);
+                assert_ne!(u16_at(r,(count+1)*4+i*2),0);
+                let start=u(p,i*4);let end=u(p,(i+1)*4);assert!(start<end);
+                assert_eq!(u16_at(&w,fc+(base+start) as usize*2),2);
+                assert_eq!(u16_at(&w,fc+(base+end-1) as usize*2),13);
+            }
+        }
+        assert_eq!(u(part(CLX),9),main+ftn+atn+edn+1);
+        // Split the main-story surrogate pair across two Pcds without changing text.
+        let mut clx=vec![2u8];let mut pieces=vec![];
+        for cp in [0u32,2,main+ftn+atn+edn+1] {pieces.extend_from_slice(&cp.to_le_bytes());}
+        for offset in [fc as u32,fc as u32+4] {
+            pieces.extend_from_slice(&0u16.to_le_bytes());pieces.extend_from_slice(&offset.to_le_bytes());pieces.extend_from_slice(&0u16.to_le_bytes());
+        }
+        clx.extend_from_slice(&(pieces.len() as u32).to_le_bytes());clx.extend_from_slice(&pieces);
+        let mut word=w.clone();let mut table=t.clone();
+        put32(&mut word,pairs+CLX*8,table.len() as u32);put32(&mut word,pairs+CLX*8+4,clx.len() as u32);table.extend(clx);
+        let mut split=cfb::CompoundFile::create_with_version(cfb::Version::V3,std::io::Cursor::new(vec![])).unwrap();
+        for name in cfb.names() {
+            if let Some(data)=cfb.stream(name) {
+                let data=match name {"WordDocument"=>&word,"1Table"=>&table,_=>&data};
+                split.create_stream(format!("/{name}")).unwrap().write_all(data).unwrap();
+            }
+        }
+        split.flush().unwrap();let split=crate::doc::import(&split.into_inner().into_inner()).unwrap();
+        assert_eq!(split.blocks[0].text,back.blocks[0].text);assert_eq!(notes(&split),notes(&doc));
+    }
+
+    #[test]
+    fn comments_standard_metadata_ranges_and_legacy_round_trip() {
+        let mut a=Block::text("前😀 ");
+        a.text.push("甲😀",Marks {comment:Some("a".into()),bold:true,..Default::default()});
+        a.text.push("乙",Marks {comment:Some("a".into()),italic:true,..Default::default()});
+        let mut b=Block::text("");b.text.push("跨段",Marks {comment:Some("a".into()),..Default::default()});b.text.push(" 普通",Marks::default());
+        for end in [false,true] {b.text.push("\u{fffc}",Marks {inline:Some(crate::docxml::to_inline(InlineKind::Note(NoteBody {end,body:RichText::plain(if end {"尾注"} else {"脚注"})}))),..Default::default()});}
+        let mut table=crate::legacy::table_block(vec![vec!["表内锚".into()]]);
+        if let BlockKind::Table(t)=&mut table.kind {t.rows[0][0].blocks[0].text.update_marks(0.."表内锚".len(),|m|m.comment=Some("b".into()));}
+        let mut unanchored=Comment::new("c","作者丙","2026-11-10","未定位正文");unanchored.resolved=true;
+        let doc=Document {blocks:vec![a,b,table],comments:vec![Comment::new("a","甲乙丙丁戊己庚辛😀","2024-02-29T13:45:00","正文😀\n第二段"),Comment::new("b","作者乙","2026-11-09",""),unanchored],..Default::default()};
+        let bytes=export(&doc);let back=crate::doc::import(&bytes).unwrap();
+        assert_eq!(back.comments.len(),3);assert_eq!(notes(&back),notes(&doc));
+        for (a,b) in doc.comments.iter().zip(&back.comments) {assert_eq!((&a.author,&a.date,&a.text),(&b.author,&b.date,&b.text));assert!(!b.resolved);}
+        let anchor=|b:&Block,id:&str| b.text.spans().filter(|(_,m)|m.comment.as_deref()==Some(id)).map(|(r,_)|b.text.text[r].to_string()).collect::<String>();
+        assert_eq!(anchor(&back.blocks[0],&back.comments[0].id),"甲😀乙");
+        assert_eq!(anchor(&back.blocks[1],&back.comments[0].id),"跨段");
+        assert!(back.blocks[0].text.spans().any(|(r,m)|m.bold&&&back.blocks[0].text.text[r]=="甲😀"));
+        assert!(back.blocks[0].text.spans().any(|(r,m)|m.italic&&&back.blocks[0].text.text[r]=="乙"));
+        let BlockKind::Table(t)=&back.blocks[2].kind else {panic!("table")};
+        assert_eq!(anchor(&t.rows[0][0].blocks[0],&back.comments[1].id),"表内锚");
+        let twice=crate::doc::import(&export(&back)).unwrap();
+        assert_eq!(back.comments,twice.comments);assert_eq!(notes(&back),notes(&twice));
+        let cfb=pureoffice_opc::cfb_read::Cfb::open(&bytes).unwrap();let w=cfb.stream("WordDocument").unwrap();let t=cfb.stream("1Table").unwrap();
+        let u=|b:&[u8],p:usize|u32::from_le_bytes(b[p..p+4].try_into().unwrap());
+        let lw=34+u16_at(&w,32) as usize*2;let pairs=lw+2+u16_at(&w,lw) as usize*4+2;
+        let part=|i:usize|{let at=u(&w,pairs+i*8) as usize;let len=u(&w,pairs+i*8+4) as usize;&t[at..at+len]};
+        assert_eq!(u16_at(&w,pairs-2),136);assert_eq!(u16_at(&w,pairs+136*8),2);assert_eq!(u16_at(&w,pairs+136*8+2),0x101);
+        let refs=part(4);let txt=part(5);let extra=part(112);let main=u(&w,lw+2+12);let atn=u(&w,lw+2+28);let base=main+u(&w,lw+2+16);let fc=u(&w,24) as usize;
+        assert_eq!(refs.len(),3*34+4);assert_eq!(txt.len(),5*4);assert_eq!(extra.len(),3*18);
+        assert_eq!(u(txt,0),0);assert_eq!(u(txt,12),atn-1);assert_eq!(u(txt,16),atn);
+        for i in 0..3 {
+            assert_eq!(u16_at(&w,fc+u(refs,i*4) as usize*2),5);
+            assert_eq!(u16_at(&w,fc+(base+u(txt,i*4)) as usize*2),5);
+            assert_eq!(u16_at(&w,fc+(base+u(txt,(i+1)*4)-1) as usize*2),13);
+            assert_eq!(u16_at(refs,16+i*30+20),i as u16);
+            assert_eq!(&extra[i*18+4..(i+1)*18],&[0;14]);
+        }
+        assert_eq!(u16_at(refs,16),8,"initials cannot split a surrogate pair");
+        assert_eq!(u(refs,16+2*30+26),u32::MAX,"unanchored comment is a point reference");
+        assert_eq!(u(extra,0),45|(13<<6)|(29<<11)|(2<<16)|(124<<20)|(4<<29));
+        assert_eq!(part(37).len(),6+2*12);assert_eq!(u16_at(part(37),4),10);assert_eq!(part(42).len(),2*8+4);assert_eq!(part(43).len(),3*4);
+        let rebuild=|table:&[u8]| {
+            let mut c=cfb::CompoundFile::create_with_version(cfb::Version::V3,std::io::Cursor::new(vec![])).unwrap();
+            for (name,data) in [("/WordDocument",&w[..]),("/1Table",table)] {c.create_stream(name).unwrap().write_all(data).unwrap();}
+            c.flush().unwrap();c.into_inner().into_inner()
+        };
+        let mut broken=t.clone();let start=u(&w,pairs+42*8) as usize;put32(&mut broken,start,2);
+        assert!(crate::doc::import(&rebuild(&broken)).is_err(),"bookmark cannot split a surrogate pair");
+        let mut broken=t.clone();let owner=u(&w,pairs+4*8) as usize+16+20;broken[owner..owner+2].copy_from_slice(&99u16.to_le_bytes());
+        assert!(crate::doc::import(&rebuild(&broken)).is_err(),"invalid author index");
+        let legacy=crate::doc::import(include_bytes!("../tests/fixtures/legacy-comments.doc")).unwrap();
+        assert_eq!(legacy.comments.iter().map(|c|c.text.as_str()).collect::<Vec<_>>(),vec!["旧正文一😀\n第二行","旧正文二"]);
+        assert!(legacy.comments.iter().all(|c|c.author.is_empty()&&c.date.is_empty()));
+        assert_eq!(anchor(&legacy.blocks[0],&legacy.comments[0].id),"批注一锚点");
+        assert_eq!(anchor(&legacy.blocks[0],&legacy.comments[1].id),"批注二锚点");
+        assert_eq!(legacy.comments,crate::doc::import(&export(&legacy)).unwrap().comments);
+    }
 
     #[test]
     fn writes_what_the_reader_reads() {

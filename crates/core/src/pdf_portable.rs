@@ -1,24 +1,27 @@
 //! The same paint ops as the Quartz exporter, rendered with krilla: the PDF
-//! path on Windows and Linux (and usable on macOS too). Text uses a system
-//! CJK font (regular and bold faces), which also covers Latin; spans are
-//! measured with the font's advances for centring and right alignment.
+//! path on Windows and Linux (and usable on macOS too). Text uses the requested
+//! system font, falling back to a CJK font for missing families/glyphs;
+//! measurement and painting use the same resolved faces.
 
 use crate::pdf::{Item, PdfAlign, PdfDoc, Span};
 use krilla::Document;
 use krilla::color::rgb;
 use krilla::geom::{PathBuilder, Point, Rect, Size};
 use krilla::page::PageSettings;
-use krilla::paint::{Fill, Stroke};
+use krilla::paint::{Fill, Stroke,FillRule};
 use krilla::text::{Font, TextDirection};
-use std::sync::{Arc, OnceLock};
+use std::{collections::HashMap,sync::{Arc, Mutex, OnceLock}};
 
+#[derive(Clone)]
 struct Face {
     data: Arc<Vec<u8>>,
     index: u32,
+    bold:bool,
+    italic:bool,
 }
 
 fn load(candidates: &[(&str, u32)]) -> Option<Face> {
-    candidates.iter().find_map(|(p, i)| std::fs::read(p).ok().map(|d| Face { data: Arc::new(d), index: *i }))
+    candidates.iter().find_map(|(p, i)| std::fs::read(p).ok().map(|d| Face { data: Arc::new(d), index: *i,bold:false,italic:false }))
 }
 
 fn regular() -> Option<&'static Face> {
@@ -52,16 +55,52 @@ fn bold() -> Option<&'static Face> {
     .or_else(regular)
 }
 
-fn face(span: &Span) -> Option<&'static Face> {
-    if span.bold { bold() } else { regular() }
+fn face(span: &Span) -> Option<Face> {
+    {
+        static DB:OnceLock<fontdb::Database>=OnceLock::new();
+        static CACHE:OnceLock<Mutex<HashMap<(String,bool,bool),Option<Face>>>>=OnceLock::new();
+        let key=(span.font.clone(),span.bold,span.italic);
+        let cache=CACHE.get_or_init(Default::default);
+        if let Ok(c)=cache.lock() && let Some(f)=c.get(&key) {return f.clone().or_else(||if span.bold {bold()} else {regular()}.cloned());}
+        let db=DB.get_or_init(|| {let mut db=fontdb::Database::new();db.load_system_fonts();db});
+        let family=match span.font.as_str() {""|".SystemUIFont"=>if cfg!(target_os="macos") {fontdb::Family::Name(".SF NS")} else if cfg!(target_os="windows") {fontdb::Family::Name("Segoe UI")} else {fontdb::Family::SansSerif},".AppleSystemUIFontMonospaced"=>fontdb::Family::Monospace,name=>fontdb::Family::Name(name)};
+        let found=db.query(&fontdb::Query {families:&[family],weight:if span.bold {fontdb::Weight::BOLD} else {fontdb::Weight::NORMAL},style:if span.italic {fontdb::Style::Italic} else {fontdb::Style::Normal},..Default::default()})
+            .and_then(|id|db.with_face_data(id,|data,index|Face {data:Arc::new(data.to_vec()),index,bold:span.bold,italic:span.italic}));
+        if let Ok(mut c)=cache.lock() {if c.len()>=128 {c.clear();}c.insert(key,found.clone());}
+        if found.is_some() {return found;}
+    }
+    if span.bold {bold()} else {regular()}.cloned()
+}
+
+fn runs(span:&Span) -> Vec<(Face,&str)> {
+    let Some(primary)=face(span) else {return vec![]};
+    let fallback=if span.bold {bold()} else {regular()};
+    let parsed=ttf_parser::Face::parse(&primary.data,primary.index).ok();
+    let mut out:Vec<(Face,&str)>=vec![];let mut start=0;let mut previous=primary.clone();
+    for (i,ch) in span.text.char_indices() {
+        let selected=if parsed.as_ref().is_some_and(|f|f.glyph_index(ch).is_some()) {&primary} else {fallback.unwrap_or(&primary)};
+        if i>start&&(!Arc::ptr_eq(&previous.data,&selected.data)||previous.index!=selected.index) {out.push((previous,&span.text[start..i]));start=i;}
+        previous=selected.clone();
+    }
+    if start<span.text.len() {out.push((previous,&span.text[start..]));}out
+}
+
+pub(crate) fn outline_font() -> Option<(&'static [u8],u32)> {let f=bold()?; Some((&f.data,f.index))}
+
+fn variations(f:&Face,size:f32)->Vec<(ttf_parser::Tag,f32)> {
+    let Ok(face)=ttf_parser::Face::parse(&f.data,f.index) else {return vec![]};
+    face.variation_axes().into_iter().filter_map(|a| {let value=match &a.tag.to_bytes() {b"opsz"=>size,b"wght" if f.bold=>700.,b"ital" if f.italic=>1.,b"slnt" if f.italic=> -12.,_=>return None};Some((a.tag,value.clamp(a.min_value,a.max_value)))}).collect()
 }
 
 /// Advance width of `text` at `size` (pt).
 fn width(f: &Face, text: &str, size: f32) -> f32 {
-    let Ok(t) = ttf_parser::Face::parse(&f.data, f.index) else { return text.chars().count() as f32 * size * 0.6 };
-    let upem = t.units_per_em() as f32;
-    text.chars().map(|c| t.glyph_index(c).and_then(|g| t.glyph_hor_advance(g)).map(|a| a as f32 / upem * size).unwrap_or(size * 0.5)).sum()
+    let Some(mut face)=rustybuzz::Face::from_slice(&f.data,f.index) else {return text.chars().count() as f32*size*0.6};
+    face.set_variations(&variations(f,size).into_iter().map(|(tag,value)|rustybuzz::Variation {tag,value}).collect::<Vec<_>>());
+    let mut buffer=rustybuzz::UnicodeBuffer::new();buffer.push_str(text);buffer.guess_segment_properties();
+    rustybuzz::shape(&face,&[],buffer).glyph_positions().iter().map(|p|p.x_advance as f32/face.units_per_em() as f32*size).sum()
 }
+
+pub(crate) fn text_width(spans:&[Span]) -> f32 {spans.iter().map(|s| {let resolved=runs(s);if resolved.is_empty() {s.text.chars().count() as f32*s.size*0.6} else {resolved.iter().map(|(f,text)|width(f,text,s.size)).sum::<f32>()}}).sum()}
 
 fn color(c: crate::palette::Rgba) -> rgb::Color {
     rgb::Color::new(c.r, c.g, c.b)
@@ -73,14 +112,18 @@ fn rect_path(x: f32, y: f32, w: f32, h: f32) -> Option<krilla::geom::Path> {
     pb.finish()
 }
 
-pub fn render(doc: &PdfDoc) -> std::io::Result<Vec<u8>> {
-    let mut out = Document::new();
-    let s = doc.scale;
-    for page in &doc.pages {
-        let mut p = out.start_page_with(PageSettings::new(Size::from_wh(doc.w, doc.h).ok_or_else(|| std::io::Error::other("page size"))?));
-        let mut sf = p.surface();
-        for item in &page.items {
+fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
+        for item in items {
             match item {
+                Item::TextRow {..} => draw_items(sf,&crate::pdf::text_row_items(item,text_width),s),
+                Item::Transform {matrix,items} => {
+                    if matrix.iter().all(|v|v.is_finite()) {let [a,b,c,d,x,y]=*matrix;sf.push_transform(&krilla::geom::Transform::from_row(a,b,c,d,x*s,y*s));draw_items(sf,items,s);sf.pop();}
+                }
+                Item::Clip { x,y,w,h,items } => {
+                    if *w>0. && *h>0. && let Some(path)=rect_path(x*s,y*s,w*s,h*s) {
+                        sf.push_clip_path(&path,&FillRule::NonZero); draw_items(sf,items,s); sf.pop();
+                    }
+                }
                 Item::Rect { x, y, w, h, fill, stroke } => {
                     if let Some(path) = rect_path(x * s, y * s, w * s, h * s) {
                         sf.set_fill(fill.map(|c| Fill { paint: color(c).into(), ..Default::default() }));
@@ -114,6 +157,14 @@ pub fn render(doc: &PdfDoc) -> std::io::Result<Vec<u8>> {
                         sf.draw_path(&path);
                     }
                 }
+                Item::Picture {bytes,x,y,w,h,crop}=>{
+                    if let Some([dx,dy,iw,ih])=crate::pdf::picture_bounds(*w,*h,*crop) {
+                        let data:krilla::Data=bytes.clone().into();let image=krilla::image::Image::from_png(data.clone(),true).or_else(|_|krilla::image::Image::from_jpeg(data,true));
+                        if let (Ok(image),Some(size),Some(clip))=(image,Size::from_wh(iw*s,ih*s),rect_path(x*s,y*s,w*s,h*s)) {
+                            sf.push_clip_path(&clip,&FillRule::NonZero);sf.push_transform(&krilla::geom::Transform::from_translate((x+dx)*s,(y+dy)*s));sf.draw_image(image,size);sf.pop();sf.pop();
+                        }
+                    }
+                }
                 Item::Image { bytes, x, y, w, h, crop: _ } => {
                     let data: krilla::Data = bytes.clone().into();
                     let img = krilla::image::Image::from_png(data.clone(), true).or_else(|_| krilla::image::Image::from_jpeg(data, true));
@@ -124,7 +175,7 @@ pub fn render(doc: &PdfDoc) -> std::io::Result<Vec<u8>> {
                     }
                 }
                 Item::Text { x, y, w, align, line, spans } => {
-                    let total: f32 = spans.iter().filter_map(|sp| face(sp).map(|f| width(f, &sp.text, sp.size * s))).sum();
+                    let total=text_width(spans)*s;
                     let mut cx = match align {
                         PdfAlign::Left => x * s,
                         PdfAlign::Center => x * s + (w * s - total).max(0.) / 2.,
@@ -135,20 +186,25 @@ pub fn render(doc: &PdfDoc) -> std::io::Result<Vec<u8>> {
                     let top = y * s + if *line > 0. { (line * s - tallest * 1.2).max(0.) / 2. } else { 0. };
                     let base = top + tallest * 0.95;
                     for sp in spans {
-                        let Some(f) = face(sp) else { continue };
+                        let resolved=runs(sp);
                         let size = sp.size * s;
-                        let wsp = width(f, &sp.text, size);
+                        let wsp=resolved.iter().map(|(f,text)|width(f,text,sp.size)*s).sum::<f32>();
                         if let Some(bg) = sp.bg
-                            && let Some(path) = rect_path(cx, top, wsp, tallest * 1.2)
+                            && let Some(path) = rect_path(cx, base-size*0.95, wsp, size * 1.2)
                         {
                             sf.set_stroke(None);
                             sf.set_fill(Some(Fill { paint: color(bg).into(), ..Default::default() }));
                             sf.draw_path(&path);
                         }
-                        if let Some(font) = Font::new(krilla::Data::from(f.data.clone()), f.index) {
-                            sf.set_stroke(None);
-                            sf.set_fill(Some(Fill { paint: color(sp.color).into(), ..Default::default() }));
-                            sf.draw_text(Point::from_xy(cx, base), font, size, &sp.text, false, TextDirection::Auto);
+                        let mut run_x=cx;
+                        for (f,text) in resolved {
+                            let coords=variations(&f,sp.size).into_iter().map(|(tag,value)|(krilla::text::Tag::new(&tag.to_bytes()),value)).collect::<Vec<_>>();
+                            if let Some(font) = Font::new_variable(krilla::Data::from(f.data.clone()), f.index,&coords) {
+                                sf.set_stroke(None);
+                                sf.set_fill(Some(Fill { paint: color(sp.color).into(), ..Default::default() }));
+                                sf.draw_text(Point::from_xy(run_x, base), font, size, text, false, TextDirection::Auto);
+                            }
+                            run_x+=width(&f,text,sp.size)*s;
                         }
                         for (on, dy) in [(sp.underline, size * 0.12), (sp.strike, -size * 0.3)] {
                             if on {
@@ -167,6 +223,15 @@ pub fn render(doc: &PdfDoc) -> std::io::Result<Vec<u8>> {
                 }
             }
         }
+}
+
+pub fn render(doc: &PdfDoc) -> std::io::Result<Vec<u8>> {
+    let mut out = Document::new();
+    for page in &doc.pages {
+        let (w,h)=page.size.unwrap_or((doc.w,doc.h));
+        let mut p=out.start_page_with(PageSettings::new(Size::from_wh(w,h).ok_or_else(||std::io::Error::other("page size"))?));
+        let mut sf=p.surface();
+        draw_items(&mut sf,&page.items,doc.scale);
         sf.finish();
         p.finish();
     }
@@ -180,6 +245,34 @@ mod tests {
     use crate::pdf::PagePaint;
 
     #[test]
+    fn system_font_instances_keep_logical_advances_at_document_scales() {
+        for name in ["",".SystemUIFont"] {for size in [13.,40.] {for bold in [false,true] {for scale in [0.75,1.,2.] {
+            let mut run=Span {text:"Sheet556".into(),font:name.into(),size,bold,italic:false,color:crate::palette::hex(0),bg:None,underline:false,strike:false};let expected=text_width(std::slice::from_ref(&run))*scale;run.text.push('|');
+            let doc=PdfDoc {w:800.,h:400.,scale,pages:vec![PagePaint {size:None,items:vec![Item::Text {x:10.,y:10.,w:700.,align:PdfAlign::Left,line:60.,spans:vec![run]}]}]};let pdf=pureoffice_pdf::Pdf::open(render(&doc).unwrap()).unwrap();let chars=pdf.chars(0);assert_eq!(chars.iter().map(|c|c.text.as_str()).collect::<String>(),"Sheet556|");let advance=chars.last().unwrap().x-chars[0].x;assert!((advance-expected).abs()<0.02,"{name} size {size} bold {bold} scale {scale}: {advance} != {expected}");
+        }}}}
+    }
+
+    #[test]
+    fn named_font_faces_styles_metrics_and_cjk_fallback() {
+        let mut run=Span {text:"iiiiWWWW".into(),font:String::new(),size:16.,bold:false,italic:false,color:crate::palette::hex(0),bg:None,underline:false,strike:false};
+        let Some(name)=["Courier New","DejaVu Sans Mono","Liberation Mono"].into_iter().find(|name| {
+            run.font=(*name).into();face(&run).is_some_and(|f|ttf_parser::Face::parse(&f.data,f.index).unwrap().is_monospaced())
+        }) else {assert!(regular().is_none(),"install a monospaced system font");return;};
+        run.font=name.into();let mono=face(&run).unwrap();
+        assert!((width(&mono,"iiii",16.)-width(&mono,"WWWW",16.)).abs()<0.01);
+        run.bold=true;run.italic=true;let styled=face(&run).unwrap();let parsed=ttf_parser::Face::parse(&styled.data,styled.index).unwrap();
+        assert!(parsed.is_bold()&&parsed.is_italic());
+        run.bold=false;run.italic=false;run.text="i中文W".into();
+        let resolved=runs(&run);assert_eq!(resolved.iter().map(|(_,s)|*s).collect::<String>(),run.text);
+        assert!(resolved.len()>=3);assert_eq!(resolved[1].1,"中文");
+        assert!((text_width(std::slice::from_ref(&run))-resolved.iter().map(|(f,s)|width(f,s,run.size)).sum::<f32>()).abs()<0.01);
+        let doc=PdfDoc {w:250.,h:80.,scale:1.,pages:vec![PagePaint {size:None,items:vec![Item::Text {x:10.,y:10.,w:230.,align:PdfAlign::Left,line:20.,spans:vec![run.clone()]}]}]};
+        let pdf=pureoffice_pdf::Pdf::open(render(&doc).unwrap()).unwrap();assert_eq!(pdf.text(0).trim(),run.text);
+        run.font="PureOffice Missing Font".into();let fallback=face(&run).unwrap();assert!(Arc::ptr_eq(&fallback.data,&regular().unwrap().data));
+        run.text.clear();assert!(runs(&run).is_empty());assert_eq!(text_width(&[run]),0.);
+    }
+
+    #[test]
     fn renders_text_shapes_and_lines() {
         if regular().is_none() {
             return; // no CJK system font on this machine
@@ -187,6 +280,7 @@ mod tests {
         let ink = Rgba { r: 0x20, g: 0x20, b: 0x20, a: 1. };
         let span = |t: &str, bold| Span { text: t.into(), font: String::new(), size: 16., bold, italic: false, color: ink, bg: None, underline: true, strike: false };
         let page = PagePaint {
+            size: None,
             items: vec![
                 Item::Rect { x: 10., y: 10., w: 200., h: 40., fill: Some(Rgba { r: 0xEE, g: 0xEE, b: 0xEE, a: 1. }), stroke: Some(ink) },
                 Item::Line { x0: 0., y0: 60., x1: 300., y1: 60., color: ink, width: 1. },

@@ -17,6 +17,11 @@ pub trait DocHandle {
     fn title(&self, cx: &App) -> SharedString;
     fn path(&self, cx: &App) -> Option<PathBuf>;
     fn dirty(&self, cx: &App) -> bool;
+    fn modal_open(&self, cx: &App) -> bool;
+    fn can_encrypt(&self, cx: &App) -> bool;
+    fn encrypted(&self, cx: &App) -> bool;
+    fn recovery_sensitive(&self, cx: &App) -> bool;
+    fn set_password(&self, password: Option<String>, cx: &mut App);
     fn focus_handle(&self, cx: &App) -> FocusHandle;
     fn save(&self, as_copy: bool, window: &mut Window, cx: &mut App);
     fn command(&self, command: DocCommand, window: &mut Window, cx: &mut App);
@@ -46,11 +51,25 @@ impl<D: DocView> DocHandle for Entity<D> {
     fn dirty(&self, cx: &App) -> bool {
         self.read(cx).dirty(cx)
     }
+    fn modal_open(&self, cx: &App) -> bool {
+        self.read(cx).modal_open(cx)
+    }
+    fn can_encrypt(&self, cx: &App) -> bool {
+        self.read(cx).can_encrypt(cx)
+    }
+    fn encrypted(&self, cx: &App) -> bool {
+        self.read(cx).encrypted(cx)
+    }
+    fn recovery_sensitive(&self, cx: &App) -> bool { self.read(cx).recovery_sensitive(cx) }
+    fn set_password(&self, password: Option<String>, cx: &mut App) {
+        self.update(cx, |d, cx| d.set_password(password, cx));
+    }
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.read(cx).focus_handle(cx)
     }
     fn save(&self, as_copy: bool, window: &mut Window, cx: &mut App) {
         self.update(cx, |d, cx| d.save(as_copy, window, cx));
+        super::restore_editor_focus(window, self.entity_id(), cx);
     }
     fn command(&self, command: DocCommand, window: &mut Window, cx: &mut App) {
         self.update(cx, |d, cx| d.command(command, window, cx));
@@ -62,14 +81,16 @@ impl<D: DocView> DocHandle for Entity<D> {
         self.update(cx, |d, cx| d.ribbon(window, cx))
     }
     fn backup_snapshot(&self, cx: &App) -> Option<Vec<u8>> {
-        self.read(cx).backup_snapshot(cx)
+        // Recovery copies are plain files: none for a password-protected document.
+        let d = self.read(cx);
+        if d.recovery_sensitive(cx) { None } else { d.backup_snapshot(cx) }
     }
     fn backup_ext(&self, cx: &App) -> &'static str {
         self.read(cx).backup_ext()
     }
     fn status(&self, cx: &App) -> StatusLine {
         let d = self.read(cx);
-        StatusLine { items: d.status_items(cx), kind: d.kind_label(cx), save: d.save_state(cx), language: d.language_label(cx), zoom: d.zoom_pct(cx) }
+        StatusLine { items: d.status_items(cx).into_iter().map(|s| SharedString::from(crate::fd::bi(&s))).collect(), kind: d.kind_label(cx), save: d.save_state(cx), language: d.language_label(cx), zoom: d.zoom_pct(cx) }
     }
     fn commands(&self, cx: &App) -> Vec<crate::ribbon::CmdInfo> {
         self.read(cx).commands()
@@ -78,12 +99,25 @@ impl<D: DocView> DocHandle for Entity<D> {
         self.update(cx, |d, cx| d.run_command(id, window, cx));
     }
     fn subscribe(&self, window: &mut Window, cx: &mut Context<OfficeWindow>) -> Subscription {
-        cx.subscribe_in(self, window, |this, _view, ev: &DocViewEvent, _window, cx| match ev {
+        cx.subscribe_in(self, window, |this, view, ev: &DocViewEvent, _window, cx| match ev {
             DocViewEvent::Changed => {
                 this.arm_backup(cx);
+                if let Some(t)=this.tabs.iter().find(|t|t.view.view().entity_id()==view.entity_id())
+                    && t.view.recovery_sensitive(cx)
+                    && let Err(e)=super::discard_backup(&t.backup_id) {
+                        this.show_toast(crate::localized_format!("受保护文档的旧恢复副本未能清理：{}", "A previous recovery copy for a protected document could not be removed: {}", e).into(),cx);
+                    }
                 cx.notify();
             }
-            DocViewEvent::Saved => cx.notify(),
+            DocViewEvent::Saved => {
+                if let Some(t) = this.tabs.iter().find(|t| t.view.view().entity_id() == view.entity_id())
+                    && !t.view.dirty(cx) && let Err(e)=super::discard_backup(&t.backup_id) {
+                        this.show_toast(crate::localized_format!("无法清理恢复副本：{}", "Could not remove recovery copy: {}", e).into(),cx);
+                    }
+                this.backup_list = super::backups();
+                this.restore_document_focus(Some(view.entity_id()), true, _window, cx);
+                cx.notify();
+            }
             DocViewEvent::Backstage => {
                 this.backstage = true;
                 cx.notify();
@@ -94,7 +128,10 @@ impl<D: DocView> DocHandle for Entity<D> {
                 cx.notify();
             }
             DocViewEvent::PrintPreview => this.open_print_preview(_window, cx),
-            DocViewEvent::Toast(t) => this.show_toast(t.clone(), cx),
+            DocViewEvent::Toast(t) => {
+                this.show_toast(t.clone(), cx);
+                this.restore_document_focus(Some(view.entity_id()), true, _window, cx);
+            }
         })
     }
 }
