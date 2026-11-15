@@ -1,10 +1,11 @@
-use crate::smartart::{Layout, SmartArt,Style};
+use crate::smartart::{Connection, Frame, Layout, SmartArt,Style};
 use crate::{DiagramPart, DiagramParts, ForeignSmartArtLabel, ForeignSmartArtText, ForeignTextSpan, Shape};
 use pureoffice_opc::xml;
+use quick_xml::{Reader,events::Event};
 #[cfg(test)]
 use pureoffice_opc::xml::Node;
 use pureoffice_opc::{Package, REL, Rel, next_rel_id};
-use std::collections::HashSet;
+use std::collections::{HashMap,HashSet};
 
 const DGM: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
 const DSP: &str = "http://schemas.microsoft.com/office/drawing/2008/diagram";
@@ -14,7 +15,9 @@ const LAYOUT_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml
 const STYLE_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.diagramStyle+xml";
 const COLORS_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.diagramColors+xml";
 const DRAWING_CT: &str = "application/vnd.ms-office.drawingml.diagramDrawing+xml";
+const V2_EXT_URI: &str = "urn:pureoffice:smartart:v2";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const MAX_NATIVE_XML_BYTES:usize=1_048_576;
 
 fn path(stem: &str, i: usize) -> String {
     format!("ppt/diagrams/{stem}{i}.xml")
@@ -62,6 +65,8 @@ pub(super) fn resolve_parts(pkg: &Package, rels: &[Rel], frame: &crate::xml::El)
     let quick_style = target("qs", "diagramQuickStyle")?;
     let colors = target("cs", "diagramColors")?;
     let data_xml = pkg.text(&data.part)?;
+    let v2_marked=data_xml.contains(V2_EXT_URI)||pkg.text(&layout.part).is_some_and(|text|text.contains(V2_EXT_URI));
+    if v2_marked&&!bounded_xml_loose(&data_xml,"dgm:dataModel"){return None;}
     let root = xml::parse(&data_xml)?;
     let drawing_id = root.find("dataModelExt")?.attr("relId")?;
     let drawing = relationship(rels, drawing_id, "diagramDrawing")?;
@@ -107,6 +112,41 @@ const MAX_WALK_DEPTH:usize=64;
 const MAX_DATA_POINTS:usize=256;
 const MAX_CACHE_SHAPES:usize=256;
 const MAX_CONNECTIONS:usize=1024;
+
+fn scan_element(e:&quick_xml::events::BytesStart<'_>,empty:bool,root_name:&str,required_ns:Option<&[(&str,&str)]>,allow_optional_po:bool,validate_ns:bool,depth:&mut usize,root_seen:&mut bool,root_closed:&mut bool,nodes:&mut usize,namespaces:&mut HashMap<String,String>,v2_extensions:&mut usize,v2_models:&mut usize)->bool{
+    let name_bytes=e.name();let Ok(name)=std::str::from_utf8(name_bytes.as_ref())else{return false;};
+    if *depth==0{if *root_seen||*root_closed||name!=root_name{return false;}*root_seen=true;}else if *root_closed{return false;}
+    let mut seen=HashSet::new();let mut attributes=HashMap::new();
+    for attr in e.attributes().with_checks(true){let Ok(attr)=attr else{return false;};let Ok(key)=std::str::from_utf8(attr.key.as_ref())else{return false;};let Ok(value)=attr.unescape_value()else{return false;};if !seen.insert(key.to_string()){return false;}let value=value.into_owned();
+        if let Some(prefix)=key.strip_prefix("xmlns:"){if *depth!=0||namespaces.insert(prefix.to_string(),value.clone()).is_some(){return false;}attributes.insert(key.to_string(),value);continue;}
+        if key=="xmlns"{return false;}
+        if let Some((prefix,_))=key.split_once(':')&&prefix!="xml"&&!namespaces.contains_key(prefix){return false;}
+        attributes.insert(key.to_string(),value);
+    }
+    if *depth==0{
+        if let Some(required_ns)=required_ns&&required_ns.iter().any(|(prefix,uri)|namespaces.get(*prefix).map(String::as_str)!=Some(*uri)){return false;}
+        if validate_ns&&required_ns.is_some_and(|required_ns|namespaces.iter().any(|(prefix,uri)|!required_ns.iter().any(|(p,u)|prefix==p&&uri==u)&&!(allow_optional_po&&prefix=="po"&&uri==V2_EXT_URI))){return false;}
+    }else if e.attributes().any(|attr|attr.ok().is_some_and(|attr|attr.key.as_ref().starts_with(b"xmlns"))){return false;}
+    let Some((prefix,_))=name.split_once(':')else{return false;};if !namespaces.contains_key(prefix){return false;}
+    *nodes+=1;if *nodes>MAX_WALK_NODES{return false;}
+    if name=="dgm:ext"&&attributes.get("uri").is_some_and(|uri|uri==V2_EXT_URI){*v2_extensions+=1;}
+    if name=="po:smartArt"{if validate_ns&&attributes.get("version").map(String::as_str)!=Some("2"){return false;}*v2_models+=1;}
+    if !empty{*depth+=1;if *depth>MAX_WALK_DEPTH{return false;}}else if *depth==0{*root_closed=true;}
+    true
+}
+
+fn bounded_xml(raw:&str,root_name:&str,required_ns:&[(&str,&str)],allow_optional_po:bool,require_v2:bool)->bool{
+    if raw.len()>MAX_NATIVE_XML_BYTES{return false;}
+    let mut reader=Reader::from_str(raw);reader.config_mut().check_end_names=true;let mut depth=0usize;let mut root_seen=false;let mut root_closed=false;let mut nodes=0usize;let mut namespaces=HashMap::new();let mut v2_extensions=0usize;let mut v2_models=0usize;
+    loop{match reader.read_event(){Ok(Event::Start(e))=>if !scan_element(&e,false,root_name,Some(required_ns),allow_optional_po,true,&mut depth,&mut root_seen,&mut root_closed,&mut nodes,&mut namespaces,&mut v2_extensions,&mut v2_models){return false;},Ok(Event::Empty(e))=>if !scan_element(&e,true,root_name,Some(required_ns),allow_optional_po,true,&mut depth,&mut root_seen,&mut root_closed,&mut nodes,&mut namespaces,&mut v2_extensions,&mut v2_models){return false;},Ok(Event::End(_))=>{if depth==0{return false;}depth-=1;if depth==0{root_closed=true;}},Ok(Event::Text(text))=>{let Ok(text)=text.unescape()else{return false;};if depth==0&&!text.trim().is_empty(){return false;}},Ok(Event::CData(text))=>{let bytes:&[u8]=text.as_ref();if depth==0&&!bytes.iter().all(|byte|byte.is_ascii_whitespace()){return false;}},Ok(Event::DocType(_))=>return false,Ok(Event::Eof)=>return depth==0&&root_seen&&root_closed&&(!require_v2||(v2_extensions==1&&v2_models==1)),Ok(_)=>{},Err(_)=>return false}}
+}
+
+fn bounded_xml_loose(raw:&str,root_name:&str)->bool{
+    if raw.len()>MAX_NATIVE_XML_BYTES{return false;}let mut reader=Reader::from_str(raw);reader.config_mut().check_end_names=true;let mut depth=0usize;let mut root_seen=false;let mut root_closed=false;let mut nodes=0usize;let mut namespaces=HashMap::new();let mut v2_extensions=0usize;let mut v2_models=0usize;
+    loop{match reader.read_event(){Ok(Event::Start(e))=>if !scan_element(&e,false,root_name,None,false,false,&mut depth,&mut root_seen,&mut root_closed,&mut nodes,&mut namespaces,&mut v2_extensions,&mut v2_models){return false;},Ok(Event::Empty(e))=>if !scan_element(&e,true,root_name,None,false,false,&mut depth,&mut root_seen,&mut root_closed,&mut nodes,&mut namespaces,&mut v2_extensions,&mut v2_models){return false;},Ok(Event::End(_))=>{if depth==0{return false;}depth-=1;if depth==0{root_closed=true;}},Ok(Event::Text(text))=>{let Ok(text)=text.unescape()else{return false;};if depth==0&&!text.trim().is_empty(){return false;}},Ok(Event::CData(text))=>{let bytes:&[u8]=text.as_ref();if depth==0&&!bytes.iter().all(|byte|byte.is_ascii_whitespace()){return false;}},Ok(Event::DocType(_))=>return false,Ok(Event::Eof)=>return depth==0&&root_seen&&root_closed,Ok(_)=>{},Err(_)=>return false}}
+}
+
+fn parse_bounded(raw:&str,root_name:&str,required_ns:&[(&str,&str)],allow_optional_po:bool,require_v2:bool)->Option<xml::Node>{bounded_xml(raw,root_name,required_ns,allow_optional_po,require_v2).then(||xml::parse(raw)).flatten()}
 
 fn walk<'a>(node: &'a crate::xml::El, name: &str, out: &mut Vec<&'a crate::xml::El>) -> Result<(),String> {
     let mut pending=vec![(node,0usize)];
@@ -296,26 +336,88 @@ pub(super) fn prepare_foreign_text(parts: &DiagramParts) -> Result<Option<(Strin
     Ok(Some((parts.data.part.clone(), data.into_bytes(), parts.drawing.part.clone(), cache.into_bytes())))
 }
 
-pub(super) fn layout(pkg: &Package, parts: &DiagramParts) -> Option<Layout> {
-    let layout = xml::parse(&pkg.text(&parts.layout.part)?)?;
+fn layout_version(pkg:&Package,parts:&DiagramParts)->Option<(Layout,u8)> {
+    let layout_text=pkg.text(&parts.layout.part)?;let layout = parse_bounded(&layout_text,"dgm:layoutDef",&[("dgm",DGM)],true,false)?;
     let unique = layout.attr("uniqueId")?;
-    match unique {
-        "urn:pureoffice:process" => Some(Layout::Process),
-        "urn:pureoffice:hierarchy" => Some(Layout::Hierarchy),
-        "urn:pureoffice:cycle" => Some(Layout::Cycle),
+    let found=match unique {
+        "urn:pureoffice:process" => Some((Layout::Process,1)),
+        "urn:pureoffice:hierarchy" => Some((Layout::Hierarchy,1)),
+        "urn:pureoffice:cycle" => Some((Layout::Cycle,1)),
+        "urn:pureoffice:smartart:v2:process" => Some((Layout::Process,2)),
+        "urn:pureoffice:smartart:v2:hierarchy" => Some((Layout::Hierarchy,2)),
+        "urn:pureoffice:smartart:v2:cycle" => Some((Layout::Cycle,2)),
+        "urn:pureoffice:smartart:v2:list" => Some((Layout::List,2)),
+        "urn:pureoffice:smartart:v2:grid" => Some((Layout::Grid,2)),
+        "urn:pureoffice:smartart:v2:radial" => Some((Layout::Radial,2)),
+        "urn:pureoffice:smartart:v2:pyramid" => Some((Layout::Pyramid,2)),
         _ => None,
+    }?;
+    if found.1==2&&layout_text!=layout_xml(found.0){return None;}
+    if found.1==2&&matches!(found.0,Layout::List|Layout::Grid|Layout::Radial|Layout::Pyramid){let ext=layout.child("extLst")?;if ext.children.len()!=1{return None;}let item=&ext.children[0];let marker=item.child("cacheLayoutOnly")?;if item.name!="ext"||item.attr("uri")!=Some(V2_EXT_URI)||item.children.len()!=1||marker.attr("version")? != "2"||marker.attr("geometry")? != "normalized-cache"||!marker.children.is_empty()||marker.attrs.len()!=2||!attrs_allowed(marker,&["version","geometry"]){return None;}}
+    Some(found)
+}
+
+pub(super) fn layout(pkg:&Package,parts:&DiagramParts)->Option<Layout>{layout_version(pkg,parts).map(|(layout,_)|layout)}
+
+pub(super) fn opaque_v2_reason(pkg:&Package,parts:&DiagramParts)->Option<&'static str>{let layout_marked=pkg.text(&parts.layout.part).is_some_and(|text|text.contains("urn:pureoffice:smartart:v"));let data_marked=pkg.text(&parts.data.part).is_some_and(|data|data.contains("urn:pureoffice:smartart:v"));(layout_marked||data_marked).then_some("未知或损坏的自有 SmartArt 扩展，保留原部件为只读 / unsupported or malformed native SmartArt extension; preserved read-only")}
+
+fn stable_model_id(id:u32)->String{format!("{{00000000-0000-0000-0000-{id:012X}}}")}
+fn attrs_allowed(node:&xml::Node,allowed:&[&str])->bool{let mut seen=HashSet::new();node.attrs.iter().all(|(name,_)|allowed.contains(&name.as_str())&&seen.insert(name.as_str()))}
+fn escape_text(text:&str)->String{xml::esc(text).replace('\r',"&#13;")}
+
+fn collect_nodes<'a>(root:&'a xml::Node,name:&str)->Option<Vec<&'a xml::Node>>{
+    let mut pending=vec![(root,0usize)];let mut found=vec![];let mut visited=0usize;
+    while let Some((node,depth))=pending.pop(){
+        if depth>MAX_WALK_DEPTH{return None;}
+        visited+=1;
+        if visited>MAX_WALK_NODES{return None;}
+        if node.name==name{found.push(node);}
+        if depth==MAX_WALK_DEPTH&&!node.children.is_empty(){return None;}
+        if visited.saturating_add(pending.len()).saturating_add(node.children.len())>MAX_WALK_NODES{return None;}
+        pending.extend(node.children.iter().rev().map(|child|(child,depth+1)));
     }
+    Some(found)
+}
+fn integer(node:&xml::Node,key:&str)->Option<i64>{node.attr(key)?.parse().ok()}
+fn near_coordinate(value:i64,total:i64,expected:f32)->bool{total>0&&value>=0&&((value as f64/total as f64)-expected as f64).abs()<=(2.0/total as f64).max(1e-6)}
+fn contained_extent(offset:i64,size:i64,total:i64)->Option<i64>{if offset<0||size<=0||total<=0{return None;}let end=offset.checked_add(size)?;(end<=total).then_some(end)}
+
+fn validate_v2_cache(raw:&str,art:&SmartArt)->Option<()>{
+    let root=parse_bounded(raw,"dsp:drawing",&[("dsp",DSP),("a",A)],false,false)?;let tree=root.child("spTree")?;let children=&tree.children;if children.len()!=art.nodes.len()+art.edge_ids().len()+2||children.first()?.name!="nvGrpSpPr"||children.get(1)?.name!="grpSpPr"{return None;}
+    let group=children[1].child("xfrm")?;let group_off=group.child("off")?;let ch_off=group.child("chOff")?;let group_ext=group.child("ext")?;let ch_ext=group.child("chExt")?;let total_x=integer(ch_ext,"cx")?;let total_y=integer(ch_ext,"cy")?;if total_x<=0||total_y<=0||integer(group_off,"x")?!=0||integer(group_off,"y")?!=0||integer(ch_off,"x")?!=0||integer(ch_off,"y")?!=0||integer(group_ext,"cx")?!=total_x||integer(group_ext,"cy")?!=total_y{return None;}
+    let edges=art.edge_ids();let index_edges=art.edges();let connectors=art.connectors();if edges.len()!=index_edges.len()||edges.len()!=connectors.len(){return None;}
+    let mut nodes=HashMap::new();let mut cached_edges=HashMap::new();let mut model_ids=HashSet::new();let mut shape_ids=HashSet::new();
+    for shape in &children[2..]{let node=shape.name=="sp";if !node&&shape.name!="cxnSp"{return None;}let model_id=shape.attr("modelId")?;if model_id.is_empty()||!model_ids.insert(model_id.to_string()){return None;}let props=shape.child(if node{"nvSpPr"}else{"nvCxnSpPr"})?;let c_nv=props.child("cNvPr")?;let id=integer(c_nv,"id")?;if id<=0||!shape_ids.insert(id){return None;}let duplicate=if node{nodes.insert(model_id.to_string(),(shape,id)).is_some()}else{cached_edges.insert(model_id.to_string(),(shape,id)).is_some()};if duplicate{return None;}}
+    if nodes.len()!=art.nodes.len()||cached_edges.len()!=edges.len(){return None;}
+    let boxes=art.boxes();let node_shape_id=|index:usize|edges.len()+2+index;
+    for (i,node) in art.nodes.iter().enumerate(){let (shape,id)=nodes.get(&stable_model_id(node.id)).copied()?;if id!=node_shape_id(i) as i64{return None;}let tx=shape.child("txBody")?;let text_nodes=collect_nodes(tx,"t")?;if text_nodes.len()!=1||tx.texts()!=node.text{return None;}let frame=*boxes.get(i)?;let xfrm=shape.child("spPr")?.child("xfrm")?;let off=xfrm.child("off")?;let ext=xfrm.child("ext")?;let x=integer(off,"x")?;let y=integer(off,"y")?;let w=integer(ext,"cx")?;let h=integer(ext,"cy")?;contained_extent(x,w,total_x)?;contained_extent(y,h,total_y)?;if !near_coordinate(x,total_x,frame.0)||!near_coordinate(y,total_y,frame.1)||!near_coordinate(w,total_x,frame.2)||!near_coordinate(h,total_y,frame.3){return None;}}
+    for (i,edge) in edges.iter().enumerate(){let (shape,id)=cached_edges.get(&connection_model_id(*edge)).copied()?;if id!=i as i64+2{return None;}let (from,to)=*index_edges.get(i)?;let nv=shape.child("nvCxnSpPr")?.child("cNvCxnSpPr")?;let start=nv.child("stCxn")?;let end=nv.child("endCxn")?;if integer(start,"id")?!=node_shape_id(from) as i64||integer(end,"id")?!=node_shape_id(to) as i64||start.attr("idx")? != "0"||end.attr("idx")? != "0"{return None;}let (from,to)=*connectors.get(i)?;let xfrm=shape.child("spPr")?.child("xfrm")?;let from_x=emu(from.0,total_x);let to_x=emu(to.0,total_x);let from_y=emu(from.1,total_y);let to_y=emu(to.1,total_y);if (xfrm.attr("flipH")==Some("1"))!=(to_x<from_x)||(xfrm.attr("flipV")==Some("1"))!=(to_y<from_y){return None;}let off=xfrm.child("off")?;let ext=xfrm.child("ext")?;let x=integer(off,"x")?;let y=integer(off,"y")?;let w=integer(ext,"cx")?;let h=integer(ext,"cy")?;let expected_x=from.0.min(to.0);let expected_y=from.1.min(to.1);let expected_w=(to.0-from.0).abs();let expected_h=(to.1-from.1).abs();contained_extent(x,w,total_x)?;contained_extent(y,h,total_y)?;if !near_coordinate(x,total_x,expected_x)||!near_coordinate(y,total_y,expected_y)||!near_coordinate(w,total_x,expected_w)||!near_coordinate(h,total_y,expected_h){return None;}}
+    if drawing_xml(art,total_x,total_y)!=raw{return None;}Some(())
+}
+
+fn read_v2_extension(data:&str,art:&mut SmartArt,drawing_rel:&str)->Option<()> {
+    let root=parse_bounded(data,"dgm:dataModel",&[("dgm",DGM),("a",A),("dsp",DSP),("po",V2_EXT_URI)],false,true)?;let ext_list=root.child("extLst")?;if ext_list.children.len()!=2||ext_list.children.iter().any(|node|node.name!="ext"||node.attr("uri").is_none_or(|uri|uri!=V2_EXT_URI&&uri!=DSP)){return None;}let mut dsp_iter=ext_list.children.iter().filter(|node|node.name=="ext"&&node.attr("uri")==Some(DSP));let dsp=dsp_iter.next()?;if dsp_iter.next().is_some()||dsp.children.len()!=1||!attrs_allowed(dsp,&["uri"]){return None;}let data_ext=dsp.child("dataModelExt")?;if !data_ext.children.is_empty()||!attrs_allowed(data_ext,&["relId","minVer"])||data_ext.attr("relId")?!=drawing_rel||data_ext.attr("minVer")?!=DGM{return None;}let mut ext_iter=ext_list.children.iter().filter(|node|node.name=="ext"&&node.attr("uri")==Some(V2_EXT_URI));let ext=ext_iter.next()?;if ext_iter.next().is_some()||ext.children.len()!=1||!attrs_allowed(ext,&["uri"]){return None;}
+    let model=ext.child("smartArt")?;if model.attr("version")? != "2"||!attrs_allowed(model,&["version","nextNodeId"]){return None;}let next=model.attr("nextNodeId")?.parse::<u32>().ok()?;
+    let entries:Vec<_>=model.children.iter().filter(|node|node.name=="node").collect();if entries.len()!=art.nodes.len(){return None;}
+    let points=root.find("ptLst")?;let standard:Vec<_>=points.children.iter().filter(|node|node.name=="pt"&&node.attr("type")==Some("node")).collect();if standard.len()!=art.nodes.len(){return None;}
+    let mut ids=HashSet::new();
+    for (ix,(entry,point)) in entries.iter().zip(&standard).enumerate(){if !entry.children.is_empty()||!attrs_allowed(entry,&["id","modelId","x","y","w","h"]){return None;}let id=entry.attr("id")?.parse::<u32>().ok()?;let model_id=entry.attr("modelId")?;if id==0||!ids.insert(id)||model_id!=stable_model_id(id)||point.attr("modelId")!=Some(model_id){return None;}
+        let vals=[entry.attr("x"),entry.attr("y"),entry.attr("w"),entry.attr("h")];let count=vals.iter().filter(|v|v.is_some()).count();if count!=0&&count!=4{return None;}let frame=if count==4{Some(Frame::new(vals[0]?.parse().ok()?,vals[1]?.parse().ok()?,vals[2]?.parse().ok()?,vals[3]?.parse().ok()?))}else{None};art.nodes[ix].id=id;art.nodes[ix].frame=frame;}
+    art.next_node_id=next;
+    let mut lists=model.children.iter().filter(|node|node.name=="connections");art.connections=if let Some(list)=lists.next(){if lists.next().is_some()||list.children.len()>MAX_CONNECTIONS||list.children.iter().any(|node|node.name!="connection"||!node.children.is_empty()||!attrs_allowed(node,&["modelId","source","target"]))||!attrs_allowed(list,&[]){return None;}Some(list.children.iter().map(|node|{let edge=Connection{source:node.attr("source")?.parse().ok()?,target:node.attr("target")?.parse().ok()?};if node.attr("modelId")?!=connection_model_id(edge){return None;}Some(edge)}).collect::<Option<Vec<_>>>()?)}else{None};
+    if model.children.len()>MAX_DATA_POINTS||model.children.iter().any(|node|node.name!="node"&&node.name!="connections"){return None;}art.validate().ok()?;Some(())
 }
 
 pub(super) fn model(pkg: &Package, parts: &DiagramParts) -> Option<SmartArt> {
-    let layout = layout(pkg, parts)?;
-    let mut art=SmartArt::read(&pkg.text(&parts.data.part)?,layout)?;
-    if let Some(colors)=pkg.text(&parts.colors.part).and_then(|s|xml::parse(&s)) && let Some(list)=colors.find("fillClrLst") { art.colors=list.children.iter().filter(|n|n.name=="srgbClr").filter_map(|n|n.attr("val").filter(|s|s.len()==6).and_then(|s|u32::from_str_radix(s,16).ok())).collect(); }
-    if let Some(style)=pkg.text(&parts.quick_style.part).and_then(|s|xml::parse(&s)) { art.style=style.attr("uniqueId").and_then(|s|s.strip_prefix("urn:pureoffice:style:")).and_then(Style::of).unwrap_or_default(); }
-    Some(art)
+    let (layout,version)=layout_version(pkg, parts)?;let data=pkg.text(&parts.data.part)?;let data_ns=if version==2{&[("dgm",DGM),("a",A),("dsp",DSP),("po",V2_EXT_URI)][..]}else{&[("dgm",DGM),("a",A),("dsp",DSP)][..]};if !bounded_xml(&data,"dgm:dataModel",data_ns,version==1,version==2){return None;}let mut art=SmartArt::read(&data,layout)?;
+    match version{1=>{let root=parse_bounded(&data,"dgm:dataModel",data_ns,true,false)?;if root.child("extLst").is_some_and(|e|e.children.iter().any(|n|n.name!="ext"||n.attr("uri")!=Some(DSP))){return None;}},2=>read_v2_extension(&data,&mut art,&parts.drawing.rel_id)?,_=>return None}
+    let color_text=pkg.text(&parts.colors.part)?;let colors=parse_bounded(&color_text,"dgm:colorsDef",&[("dgm",DGM),("a",A)],false,false)?;let list=colors.find("fillClrLst")?;art.colors=list.children.iter().filter(|n|n.name=="srgbClr").filter_map(|n|n.attr("val").filter(|s|s.len()==6).and_then(|s|u32::from_str_radix(s,16).ok())).collect();
+    let style_text=pkg.text(&parts.quick_style.part)?;let style=parse_bounded(&style_text,"dgm:styleDef",&[("dgm",DGM),("a",A)],false,false)?;art.style=style.attr("uniqueId")?.strip_prefix("urn:pureoffice:style:").and_then(Style::of)?;
+    art.validate().ok()?;if version==2{if data_xml(&art,&parts.drawing.rel_id)!=data||style_xml(&art)!=style_text||colors_xml(&art)!=color_text{return None;}let cache=pkg.text(&parts.drawing.part)?;validate_v2_cache(&cache,&art)?;}Some(art)
 }
 
 fn layout_xml(layout: Layout) -> String {
+    let cache_only=matches!(layout,Layout::List|Layout::Grid|Layout::Radial|Layout::Pyramid);
     let (alg, tree) = match layout {
         Layout::Process => (
             "lin",
@@ -329,8 +431,13 @@ fn layout_xml(layout: Layout) -> String {
             "cycle",
             r#"<dgm:forEach axis="ch" ptType="node"><dgm:layoutNode name="node" styleLbl="node1"><dgm:alg type="composite"/><dgm:presOf/><dgm:layoutNode name="shape"><dgm:alg type="sp"/><dgm:shape type="roundRect"><dgm:adjLst/></dgm:shape><dgm:presOf axis="self"/></dgm:layoutNode><dgm:layoutNode name="text"><dgm:alg type="tx"/><dgm:presOf axis="self"/></dgm:layoutNode></dgm:layoutNode></dgm:forEach>"#,
         ),
+        Layout::List|Layout::Grid|Layout::Radial|Layout::Pyramid => (
+            "lin",
+            r#"<dgm:forEach axis="ch" ptType="node"><dgm:layoutNode name="node" styleLbl="node1"><dgm:alg type="composite"/><dgm:presOf/><dgm:layoutNode name="shape"><dgm:alg type="sp"/><dgm:shape type="roundRect"><dgm:adjLst/></dgm:shape><dgm:presOf axis="self"/></dgm:layoutNode><dgm:layoutNode name="text"><dgm:alg type="tx"/><dgm:presOf axis="self"/></dgm:layoutNode></dgm:layoutNode></dgm:forEach>"#,
+        ),
     };
-    format!(r#"<dgm:layoutDef xmlns:dgm="{DGM}" uniqueId="urn:pureoffice:{}"><dgm:title val="{}"/><dgm:desc val="PureOffice SmartArt layout"/><dgm:layoutNode name="diagram"><dgm:alg type="{alg}"/><dgm:presOf/>{tree}</dgm:layoutNode></dgm:layoutDef>"#, layout.name(), layout.name())
+    let namespace=if cache_only{format!(r#" xmlns:po="{V2_EXT_URI}""#)}else{String::new()};let marker=if cache_only{format!(r#"<dgm:extLst><dgm:ext uri="{V2_EXT_URI}"><po:cacheLayoutOnly version="2" geometry="normalized-cache"/></dgm:ext></dgm:extLst>"#)}else{String::new()};
+    format!(r#"<dgm:layoutDef xmlns:dgm="{DGM}"{namespace} uniqueId="urn:pureoffice:smartart:v2:{}"><dgm:title val="{}"/><dgm:desc val="PureOffice SmartArt layout"/><dgm:layoutNode name="diagram"><dgm:alg type="{alg}"/><dgm:presOf/>{tree}</dgm:layoutNode>{marker}</dgm:layoutDef>"#, layout.name(), layout.name())
 }
 
 fn node_color(art:&SmartArt,i:usize) -> String { art.color(i).map(|v|format!(r#"<a:srgbClr val="{v:06X}"/>"#)).unwrap_or_else(||r#"<a:schemeClr val="accent1"/>"#.into()) }
@@ -346,20 +453,23 @@ fn data_xml(art: &SmartArt, drawing_rel: &str) -> String {
     for (i, node) in art.nodes.iter().enumerate() {
         points.push_str(&format!(
             r#"<dgm:pt modelId="{}" type="node"><dgm:prSet phldr="0"/><dgm:spPr>{}</dgm:spPr><dgm:t><a:p><a:r><a:rPr lang="en-US" dirty="0"><a:solidFill>{}</a:solidFill></a:rPr><a:t>{}</a:t></a:r><a:endParaRPr lang="en-US"/></a:p></dgm:t></dgm:pt>"#,
-            i + 1,
+            stable_model_id(node.id),
             appearance(art,i),text_color(art,i),
-            xml::esc(&node.text)
+            escape_text(&node.text)
         ));
     }
     let mut connections = String::new();
     for (i, node) in art.nodes.iter().enumerate() {
-        let parent = node.parent.map_or(0, |p| p + 1);
+        let parent = node.parent.map_or_else(||"0".into(), |p| stable_model_id(art.nodes[p].id));
         let order = art.nodes[..i].iter().filter(|n| n.parent == node.parent).count();
         let model_id = art.nodes.len() + i + 1;
-        connections.push_str(&format!(r#"<dgm:cxn modelId="{model_id}" type="parOf" srcId="{parent}" destId="{}" srcOrd="{order}" destOrd="0"/>"#, i + 1));
+        connections.push_str(&format!(r#"<dgm:cxn modelId="{model_id}" type="parOf" srcId="{parent}" destId="{}" srcOrd="{order}" destOrd="0"/>"#, stable_model_id(node.id)));
     }
+    let mut ext_nodes=String::new();for node in &art.nodes {let frame=node.frame.map(|f|format!(" x=\"{}\" y=\"{}\" w=\"{}\" h=\"{}\"",f.x,f.y,f.w,f.h)).unwrap_or_default();ext_nodes.push_str(&format!(r#"<po:node id="{}" modelId="{}"{}/>"#,node.id,stable_model_id(node.id),frame));}
+    let explicit=art.connections.as_ref().map(|edges|format!(r#"<po:connections>{}</po:connections>"#,edges.iter().map(|e|format!(r#"<po:connection modelId="{}" source="{}" target="{}"/>"#,connection_model_id(*e),e.source,e.target)).collect::<String>())).unwrap_or_default();
     format!(
-        r#"<dgm:dataModel xmlns:dgm="{DGM}" xmlns:a="{A}" xmlns:dsp="{DSP}"><dgm:ptLst>{points}</dgm:ptLst><dgm:cxnLst>{connections}</dgm:cxnLst><dgm:extLst><a:ext uri="{DSP}"><dsp:dataModelExt relId="{drawing_rel}" minVer="{DGM}"/></a:ext></dgm:extLst></dgm:dataModel>"#
+        r#"<dgm:dataModel xmlns:dgm="{DGM}" xmlns:a="{A}" xmlns:dsp="{DSP}" xmlns:po="{V2_EXT_URI}"><dgm:ptLst>{points}</dgm:ptLst><dgm:cxnLst>{connections}</dgm:cxnLst><dgm:extLst><a:ext uri="{DSP}"><dsp:dataModelExt relId="{drawing_rel}" minVer="{DGM}"/></a:ext><dgm:ext uri="{V2_EXT_URI}"><po:smartArt version="2" nextNodeId="{}">{ext_nodes}{explicit}</po:smartArt></dgm:ext></dgm:extLst></dgm:dataModel>"#,
+        art.next_node_id
     )
 }
 
@@ -370,7 +480,7 @@ fn style_xml(art:&SmartArt) -> String {
 }
 
 fn colors_xml(art:&SmartArt) -> String {
-    let colors=if art.colors.is_empty() {r#"<a:schemeClr val="accent1"/>"#.into()} else {art.colors.iter().map(|v|format!(r#"<a:srgbClr val="{:06X}"/>"#,v&0xFFFFFF)).collect::<String>()};
+    let colors=if art.colors.is_empty() {r#"<a:schemeClr val="accent1"/>"#.into()} else {art.colors.iter().map(|v|format!(r#"<a:srgbClr val="{v:06X}"/>"#)).collect::<String>()};
     format!(
         r#"<dgm:colorsDef xmlns:dgm="{DGM}" xmlns:a="{A}" uniqueId="urn:pureoffice:colors"><dgm:title val="PureOffice"/><dgm:desc val=""/><dgm:catLst><dgm:cat type="accent1" pri="1"/></dgm:catLst><dgm:styleLbl name="node1"><dgm:fillClrLst meth="repeat">{colors}</dgm:fillClrLst><dgm:linClrLst meth="repeat">{colors}</dgm:linClrLst><dgm:effectClrLst/><dgm:txLinClrLst/><dgm:txFillClrLst/><dgm:txEffectClrLst/></dgm:styleLbl></dgm:colorsDef>"#
     )
@@ -380,7 +490,9 @@ fn emu(v: f32, extent: i64) -> i64 {
     (v.clamp(0., 1.) as f64 * extent.max(1) as f64).round() as i64
 }
 
-fn connector(id: usize, from: (f32, f32), to: (f32, f32), width: i64, height: i64,color:&str) -> String {
+fn connection_model_id(edge:Connection)->String{let value=(u64::from(edge.source)<<32)|u64::from(edge.target);format!("{{00000000-0000-0000-{:04X}-{:012X}}}",(value>>48)as u16,value&0x0000_FFFF_FFFF_FFFF)}
+
+fn connector(id: usize,model_id:&str,from_id:usize,to_id:usize, from: (f32, f32), to: (f32, f32), width: i64, height: i64,color:&str) -> String {
     let (x1, y1) = (emu(from.0, width), emu(from.1, height));
     let (x2, y2) = (emu(to.0, width), emu(to.1, height));
     let (left, top) = (x1.min(x2), y1.min(y2));
@@ -388,15 +500,15 @@ fn connector(id: usize, from: (f32, f32), to: (f32, f32), width: i64, height: i6
     let flip_h = if x2 < x1 { r#" flipH="1""# } else { "" };
     let flip_v = if y2 < y1 { r#" flipV="1""# } else { "" };
     format!(
-        r#"<dsp:cxnSp><dsp:nvCxnSpPr><dsp:cNvPr id="{id}" name="Connector {id}"/><dsp:cNvCxnSpPr/><dsp:nvPr/></dsp:nvCxnSpPr><dsp:spPr><a:xfrm{flip_h}{flip_v}><a:off x="{left}" y="{top}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln w="19050"><a:solidFill>{color}</a:solidFill></a:ln></dsp:spPr></dsp:cxnSp>"#
+        r#"<dsp:cxnSp modelId="{model_id}"><dsp:nvCxnSpPr><dsp:cNvPr id="{id}" name="Connector {id}"/><dsp:cNvCxnSpPr><a:stCxn id="{from_id}" idx="0"/><a:endCxn id="{to_id}" idx="0"/></dsp:cNvCxnSpPr><dsp:nvPr/></dsp:nvCxnSpPr><dsp:spPr><a:xfrm{flip_h}{flip_v}><a:off x="{left}" y="{top}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln w="19050"><a:solidFill>{color}</a:solidFill></a:ln></dsp:spPr></dsp:cxnSp>"#
     )
 }
 
-fn node_shape(id: usize, text: &str, (x, y, w, h): (f32, f32, f32, f32), width: i64, height: i64,art:&SmartArt,i:usize) -> String {
+fn node_shape(id: usize,model_id:&str, text: &str, (x, y, w, h): (f32, f32, f32, f32), width: i64, height: i64,art:&SmartArt,i:usize) -> String {
     let (x, y, w, h) = (emu(x, width), emu(y, height), emu(w, width), emu(h, height));
     format!(
-        r#"<dsp:sp><dsp:nvSpPr><dsp:cNvPr id="{id}" name="SmartArt Node {id}"/><dsp:cNvSpPr/><dsp:nvPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>{}</dsp:spPr><dsp:style><a:lnRef idx="2"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></dsp:style><dsp:txBody><a:bodyPr wrap="square" anchor="ctr" lIns="63500" tIns="25400" rIns="63500" bIns="25400"><a:spAutoFit/></a:bodyPr><a:lstStyle/><a:p><a:pPr algn="ctr"><a:buNone/></a:pPr><a:r><a:rPr lang="en-US" sz="1800"><a:solidFill>{}</a:solidFill></a:rPr><a:t>{}</a:t></a:r><a:endParaRPr lang="en-US"/></a:p></dsp:txBody></dsp:sp>"#,
-        appearance(art,i),text_color(art,i),xml::esc(text)
+        r#"<dsp:sp modelId="{model_id}"><dsp:nvSpPr><dsp:cNvPr id="{id}" name="SmartArt Node {id}"/><dsp:cNvSpPr/><dsp:nvPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>{}</dsp:spPr><dsp:style><a:lnRef idx="2"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></dsp:style><dsp:txBody><a:bodyPr wrap="square" anchor="ctr" lIns="63500" tIns="25400" rIns="63500" bIns="25400"><a:spAutoFit/></a:bodyPr><a:lstStyle/><a:p><a:pPr algn="ctr"><a:buNone/></a:pPr><a:r><a:rPr lang="en-US" sz="1800"><a:solidFill>{}</a:solidFill></a:rPr><a:t>{}</a:t></a:r><a:endParaRPr lang="en-US"/></a:p></dsp:txBody></dsp:sp>"#,
+        appearance(art,i),text_color(art,i),escape_text(text)
     )
 }
 
@@ -404,13 +516,15 @@ fn drawing_xml(art: &SmartArt, width: i64, height: i64) -> String {
     let boxes = art.boxes();
     let edges=art.connectors();
     let mut children = String::new();
-    for (i,(from,to)) in edges.iter().enumerate() {
-        children.push_str(&connector(i+2,*from,*to,width,height,&node_color(art,0)));
+    let edge_ids=art.edge_ids();let index_edges=art.edges();
+    let node_shape_id=|index:usize|edge_ids.len()+2+index;
+    for (i,(((from,to),(source,target)),edge)) in edges.iter().zip(&index_edges).zip(&edge_ids).enumerate() {
+        children.push_str(&connector(i+2,&connection_model_id(*edge),node_shape_id(*source),node_shape_id(*target),*from,*to,width,height,&node_color(art,0)));
     }
     let id = edges.len() + 2;
     for (i, node) in art.nodes.iter().enumerate() {
         if let Some(frame) = boxes.get(i) {
-            children.push_str(&node_shape(id + i, &node.text, *frame, width, height,art,i));
+            children.push_str(&node_shape(id + i, &stable_model_id(node.id), &node.text, *frame, width, height,art,i));
         }
     }
     format!(
@@ -418,21 +532,39 @@ fn drawing_xml(art: &SmartArt, width: i64, height: i64) -> String {
     )
 }
 
-pub(super) fn write(pkg: &mut Package, parts: &DiagramParts, art: &SmartArt, width: i64, height: i64) {
-    pkg.put(&parts.data.part, data_xml(art, &parts.drawing.rel_id), Some(DATA_CT));
-    pkg.put(&parts.layout.part, layout_xml(art.layout), Some(LAYOUT_CT));
-    pkg.put(&parts.quick_style.part, style_xml(art), Some(STYLE_CT));
-    pkg.put(&parts.colors.part, colors_xml(art), Some(COLORS_CT));
-    pkg.put(&parts.drawing.part, drawing_xml(art, width, height), Some(DRAWING_CT));
+struct GeneratedParts { data:String,layout:String,style:String,colors:String,drawing:String }
+
+fn generated_parts(art:&SmartArt,drawing_rel:&str,width:i64,height:i64)->Result<GeneratedParts,String>{
+    art.validate()?;
+    if width<=0||height<=0{return Err("SmartArt drawing extent must be positive".into());}
+    let text_bytes=art.nodes.iter().try_fold(0usize,|total,node|total.checked_add(node.text.len()).ok_or_else(||"SmartArt text size overflow".to_string()))?;
+    if text_bytes>MAX_NATIVE_XML_BYTES{return Err("SmartArt node text exceeds the native XML size budget".into());}
+    for (x,y,w,h) in art.boxes(){let(x,y,w,h)=(emu(x,width),emu(y,height),emu(w,width),emu(h,height));if contained_extent(x,w,width).is_none()||contained_extent(y,h,height).is_none(){return Err("SmartArt node frame is outside the drawing extent or rounds below one EMU".into());}}
+    let generated=GeneratedParts{data:data_xml(art,drawing_rel),layout:layout_xml(art.layout),style:style_xml(art),colors:colors_xml(art),drawing:drawing_xml(art,width,height)};
+    for (name,raw) in [("data",generated.data.as_str()),("layout",generated.layout.as_str()),("style",generated.style.as_str()),("colors",generated.colors.as_str()),("drawing",generated.drawing.as_str())]{if raw.len()>MAX_NATIVE_XML_BYTES{return Err(format!("Generated SmartArt {name} XML exceeds the 1 MiB native limit"));}}
+    if !bounded_xml(&generated.data,"dgm:dataModel",&[("dgm",DGM),("a",A),("dsp",DSP),("po",V2_EXT_URI)],false,true){return Err("Generated SmartArt data XML exceeds native depth/node limits or is structurally invalid".into());}
+    if !bounded_xml(&generated.layout,"dgm:layoutDef",&[("dgm",DGM)],true,false){return Err("Generated SmartArt layout XML exceeds native depth/node limits or is structurally invalid".into());}
+    if !bounded_xml(&generated.style,"dgm:styleDef",&[("dgm",DGM),("a",A)],false,false){return Err("Generated SmartArt style XML exceeds native depth/node limits or is structurally invalid".into());}
+    if !bounded_xml(&generated.colors,"dgm:colorsDef",&[("dgm",DGM),("a",A)],false,false){return Err("Generated SmartArt color XML exceeds native depth/node limits or is structurally invalid".into());}
+    if !bounded_xml(&generated.drawing,"dsp:drawing",&[("dsp",DSP),("a",A)],false,false){return Err("Generated SmartArt drawing XML exceeds native depth/node limits or is structurally invalid".into());}
+    Ok(generated)
 }
 
-pub(super) fn create(pkg: &mut Package, slide: &str, art: &SmartArt, width: i64, height: i64) -> DiagramParts {
-    let parts = add_parts(pkg, slide);
-    write(pkg, &parts, art, width, height);
-    parts
+fn put_generated(pkg:&mut Package,parts:&DiagramParts,generated:GeneratedParts){pkg.put(&parts.data.part,generated.data,Some(DATA_CT));pkg.put(&parts.layout.part,generated.layout,Some(LAYOUT_CT));pkg.put(&parts.quick_style.part,generated.style,Some(STYLE_CT));pkg.put(&parts.colors.part,generated.colors,Some(COLORS_CT));pkg.put(&parts.drawing.part,generated.drawing,Some(DRAWING_CT));}
+
+pub(super) fn prepare_write(pkg:&mut Package,parts:&DiagramParts,art:&SmartArt,width:i64,height:i64)->Result<(),String>{
+    let generated=generated_parts(art,&parts.drawing.rel_id,width,height)?;put_generated(pkg,parts,generated);
+    let Some(reopened)=model(pkg,parts)else{return Err("Generated SmartArt parts do not pass bounded read-back validation".into());};
+    if &reopened!=art{return Err("Generated SmartArt parts do not preserve the complete model".into());}Ok(())
+}
+
+pub(super) fn create(pkg: &mut Package, slide: &str, art: &SmartArt, width: i64, height: i64) -> Result<DiagramParts,String> {
+    let mut candidate=pkg.clone();let parts=add_parts(&mut candidate,slide);prepare_write(&mut candidate,&parts,art,width,height)?;*pkg=candidate;
+    Ok(parts)
 }
 
 pub(super) fn cache_children(xml: &str, frame: (i64, i64, i64, i64), ctx: &crate::Ctx<'_>) -> Option<Vec<Shape>> {
+    if !bounded_xml_loose(xml,"dsp:drawing"){return None;}
     let root = crate::xml::parse(xml)?;
     let tree = root.path(&["spTree"])?;
     let transform = tree.path(&["grpSpPr", "xfrm"]);
@@ -492,5 +624,29 @@ mod foreign_walk_tests {
         assert!(walk(&root,"target",&mut found).is_err());
         assert!(found.is_empty());
         assert!(find_bounded(&root,"target").is_err());
+    }
+}
+
+#[cfg(test)]
+mod native_xml_scan_tests {
+    use super::{bounded_xml,MAX_NATIVE_XML_BYTES,MAX_WALK_DEPTH,MAX_WALK_NODES,DGM,A,DSP,V2_EXT_URI};
+
+    #[test]
+    fn smartart_native_xml_scan_enforces_structure_and_resource_budgets(){
+        let valid=format!(r#"<dgm:dataModel xmlns:dgm="{DGM}" xmlns:a="{A}" xmlns:dsp="{DSP}" xmlns:po="{V2_EXT_URI}"><dgm:extLst><dgm:ext uri="{V2_EXT_URI}"><po:smartArt version="2"/></dgm:ext></dgm:extLst></dgm:dataModel>"#);let namespaces=[("dgm",DGM),("a",A),("dsp",DSP),("po",V2_EXT_URI)];assert!(bounded_xml(&valid,"dgm:dataModel",&namespaces,false,true));assert!(!bounded_xml(&valid.replace("version=\"2\"","version=\"3\""),"dgm:dataModel",&namespaces,false,true));assert!(!bounded_xml(&valid.replace(V2_EXT_URI,"urn:wrong"),"dgm:dataModel",&namespaces,false,true));assert!(!bounded_xml(&valid.replace("</dgm:dataModel>",&format!("</dgm:dataModel>{valid}")),"dgm:dataModel",&namespaces,false,true));
+        let duplicate=valid.replace("</dgm:extLst>",&format!("<dgm:ext uri=\"{V2_EXT_URI}\"><po:smartArt version=\"2\"/></dgm:ext></dgm:extLst>"));assert!(!bounded_xml(&duplicate,"dgm:dataModel",&namespaces,false,true));let doctype=valid.replace("<dgm:dataModel","<!DOCTYPE dgm:dataModel [<!ENTITY x \"x\">]><dgm:dataModel");assert!(!bounded_xml(&doctype,"dgm:dataModel",&namespaces,false,true));
+        let depth=MAX_WALK_DEPTH+2;let deep=format!(r#"<dgm:dataModel xmlns:dgm="{DGM}" xmlns:a="{A}" xmlns:dsp="{DSP}" xmlns:po="{V2_EXT_URI}"><dgm:extLst>{}<dgm:ext uri="{V2_EXT_URI}"><po:smartArt version="2"/></dgm:ext>{}</dgm:extLst></dgm:dataModel>"#,"<dgm:n>".repeat(depth),"</dgm:n>".repeat(depth));assert!(!bounded_xml(&deep,"dgm:dataModel",&namespaces,false,true));let many=format!(r#"<dgm:dataModel xmlns:dgm="{DGM}" xmlns:a="{A}" xmlns:dsp="{DSP}" xmlns:po="{V2_EXT_URI}">{}<dgm:extLst><dgm:ext uri="{V2_EXT_URI}"><po:smartArt version="2"/></dgm:ext></dgm:extLst></dgm:dataModel>"#,"<dgm:n/>".repeat(MAX_WALK_NODES));assert!(!bounded_xml(&many,"dgm:dataModel",&namespaces,false,true));assert!(!bounded_xml(&format!("{valid}{}"," ".repeat(MAX_NATIVE_XML_BYTES)),"dgm:dataModel",&namespaces,false,true));
+    }
+}
+
+#[cfg(test)]
+mod v2_model_tests {
+    use super::*;
+
+    #[test]
+    fn smartart_v2_generated_model_and_cache_stay_consistent(){
+        fn check(art:SmartArt){let mut p=crate::Presentation::new();let id=p.add_smart_art(0,art.clone()).unwrap();let shape=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let parts=shape.diagram_parts.as_ref().unwrap();let raw=p.pkg.text(&parts.layout.part).unwrap();let parsed=parse_bounded(&raw,"dgm:layoutDef",&[("dgm",DGM)],true,false).unwrap_or_else(||panic!("layout XML rejected: {raw}"));assert_eq!(raw,layout_xml(art.layout),"layout canonical XML");assert!(parsed.attr("uniqueId").is_some(),"layout uniqueId");if matches!(art.layout,Layout::List|Layout::Grid|Layout::Radial|Layout::Pyramid){let ext=parsed.child("extLst").unwrap_or_else(||panic!("layout extension absent: {raw}"));assert_eq!(ext.children.len(),1,"layout extension children");let item=&ext.children[0];assert_eq!(item.name,"ext");assert_eq!(item.attr("uri"),Some(V2_EXT_URI));assert_eq!(item.children.len(),1);let marker=item.child("cacheLayoutOnly").unwrap_or_else(||panic!("layout marker absent: {raw}"));assert_eq!(marker.attrs.len(),2);assert_eq!(marker.attr("version"),Some("2"));assert_eq!(marker.attr("geometry"),Some("normalized-cache"));}assert!(layout_version(&p.pkg,parts).is_some(),"layout {:?}",art.layout);assert_eq!(model(&p.pkg,parts),Some(art.clone()),"model {:?}",art.layout);}
+        for layout in [Layout::Process,Layout::List,Layout::Grid,Layout::Radial,Layout::Pyramid]{check(SmartArt::from_text(layout,"A\nB\nC").unwrap());}
+        let mut art=SmartArt::from_text(Layout::Radial,"A\nB\nC").unwrap();art.set_node_frame(2,Frame::new(0.1,0.2,0.25,0.2)).unwrap();art.set_connections(Some(vec![Connection{source:1,target:2},Connection{source:2,target:1}])).unwrap();art.remove_node(3).unwrap();art.add_node("D",None).unwrap();check(art);
     }
 }

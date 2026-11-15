@@ -1,6 +1,6 @@
 use super::*;
 use pureoffice_opc::chart::{ChartKind, Series};
-use crate::smartart::{Layout, SmartArt};
+use crate::smartart::{Connection, Frame, Layout, SmartArt};
 
 fn text(t: &str, size: f32) -> TextBody {
     TextBody { paras: vec![Para { runs: vec![Run { text: t.into(), size: Some(size), bold: true, ..Default::default() }], ..Default::default() }], scale: 1., ..Default::default() }
@@ -54,7 +54,7 @@ fn smartart_process_hierarchy_cycle_native_roundtrip_edit() {
         let mut p = Presentation::new();
         let untouched = p.slides[0].shapes[0].raw.clone();
         let model = SmartArt::sample(layout);
-        let id = p.add_smart_art(0, model.clone());
+        let id = p.add_smart_art(0, model.clone()).unwrap();
         let mut p = Presentation::open(&p.save().unwrap()).unwrap();
         let shape = p.slides[0].shapes.iter().find(|s| s.id == id).unwrap();
         assert_eq!(shape.kind, Kind::SmartArt);
@@ -79,7 +79,7 @@ fn smartart_process_hierarchy_cycle_native_roundtrip_edit() {
         assert!(data.contains(r#"type="parOf" srcId="0""#));
         assert!(data.contains("<dgm:t><a:p><a:r>"));
         let layout_xml = p.pkg.text(&parts.layout.part).unwrap();
-        assert!(layout_xml.contains(&format!(r#"uniqueId="urn:pureoffice:{}""#, layout.name())));
+        assert!(layout_xml.contains(&format!(r#"uniqueId="urn:pureoffice:smartart:v2:{}""#, layout.name())));
         let cache = p.pkg.text(&parts.drawing.part).unwrap();
         assert!(cache.contains("<dsp:spTree>"));
         assert!(cache.contains("<a:prstGeom prst=\"roundRect\">"));
@@ -110,12 +110,15 @@ fn smartart_process_hierarchy_cycle_native_roundtrip_edit() {
 
 #[test]
 fn unsupported_smartart_keeps_frame_parts_and_cached_shapes() {
-    let mut p = Presentation::new();
-    let id = p.add_smart_art(0, SmartArt::sample(Layout::Process));
+    let mut source = Presentation::new();
+    let id = source.add_smart_art(0, SmartArt::sample(Layout::Process)).unwrap();
+    let mut p = Presentation::open(&source.save().unwrap()).unwrap();
     let parts = p.slides[0].shapes.iter().find(|s| s.id == id).unwrap().diagram_parts.clone().unwrap();
-    let layout = p.pkg.text(&parts.layout.part).unwrap().replace("urn:pureoffice:process", "urn:external:unknown-layout");
+    let original_layout=p.pkg.text(&parts.layout.part).unwrap();
+    let layout = original_layout.replace("urn:pureoffice:smartart:v2:process", "urn:external:unknown-layout");
+    assert_ne!(layout,original_layout);
     p.pkg.put(&parts.layout.part, layout, Some("application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml"));
-    let mut p = Presentation::open(&p.save().unwrap()).unwrap();
+    let mut p = Presentation::open(&p.pkg.write()).unwrap();
     let shape = p.slides[0].shapes.iter().find(|s| s.id == id).unwrap();
     assert_eq!(shape.kind, Kind::Group);
     assert_eq!(shape.smart_art, None);
@@ -145,47 +148,196 @@ fn smartart_palette_styles_native_data_cache_and_round_trip() {
     use crate::smartart::Style;
     for style in [Style::Flat,Style::Outline,Style::Shadow] {
         let mut p=Presentation::new(); let mut art=SmartArt::sample(Layout::Hierarchy); art.colors=vec![0x112233,0xAABBCC]; art.style=style;
-        let id=p.add_smart_art(0,art.clone()); let mut back=Presentation::open(&p.save().unwrap()).unwrap(); let shape=back.slides[0].shapes.iter().find(|s|s.id==id).unwrap(); assert_eq!(shape.smart_art.as_ref(),Some(&art));
+        let id=p.add_smart_art(0,art.clone()).unwrap(); let mut back=Presentation::open(&p.save().unwrap()).unwrap(); let shape=back.slides[0].shapes.iter().find(|s|s.id==id).unwrap(); assert_eq!(shape.smart_art.as_ref(),Some(&art));
         let parts=shape.diagram_parts.clone().unwrap(); let data=back.pkg.text(&parts.data.part).unwrap(); let cache=back.pkg.text(&parts.drawing.part).unwrap();
         for xml in [&data,&cache] { assert!(xml.contains("112233") && xml.contains("AABBCC")); assert_eq!(xml.contains("outerShdw"),style==Style::Shadow); assert_eq!(xml.contains("<a:noFill/>"),style==Style::Outline); }
         let original=back.pkg.get(&parts.drawing.part).unwrap().to_vec(); back.save().unwrap(); assert_eq!(back.pkg.get(&parts.drawing.part).unwrap(),original);
-        let shape=back.slides[0].shapes.iter_mut().find(|s|s.id==id).unwrap(); shape.smart_art=Some(art.with_text("Director\n  Engineering\n  Sales\n  Support").unwrap()); shape.dirty=true; back.slides[0].dirty=true;
+        let mut edited=art.with_text("Director\n  Engineering\n  Sales").unwrap();edited.add_node("Support",Some(1)).unwrap();
+        let shape=back.slides[0].shapes.iter_mut().find(|s|s.id==id).unwrap(); shape.smart_art=Some(edited); shape.dirty=true; back.slides[0].dirty=true;
         let edited=Presentation::open(&back.save().unwrap()).unwrap(); let shape=edited.slides[0].shapes.iter().find(|s|s.id==id).unwrap(); assert_eq!(shape.smart_art.as_ref().unwrap().colors,art.colors); assert_eq!(shape.smart_art.as_ref().unwrap().style,style); assert_eq!(shape.smart_art.as_ref().unwrap().nodes.len(),4); assert_eq!(shape.diagram_parts.as_ref(),Some(&parts));
     }
+}
+
+#[test]
+fn smartart_v2_identity_frames_and_explicit_cycles_survive_two_round_trips(){
+    let mut art=SmartArt::from_text(Layout::Radial,"A\nB\nC").unwrap();art.set_node_text(1,"A\rline").unwrap();
+    art.set_node_frame(2,Frame::new(0.1,0.2,0.25,0.2)).unwrap();
+    art.set_connections(Some(vec![Connection{source:1,target:2},Connection{source:2,target:1}])).unwrap();
+    art.remove_node(3).unwrap();let new_id=art.add_node("D",None).unwrap();assert_eq!(new_id,4);
+    let mut p=Presentation::new();let shape_id=p.add_smart_art(0,art.clone()).unwrap();
+    let first=Presentation::open(&p.save().unwrap()).unwrap();
+    assert_eq!(first.slides[0].shapes.iter().find(|shape|shape.id==shape_id).unwrap().smart_art.as_ref(),Some(&art));
+    let second=Presentation::open(&first.clone().save().unwrap()).unwrap();
+    assert_eq!(second.slides[0].shapes.iter().find(|shape|shape.id==shape_id).unwrap().smart_art.as_ref(),Some(&art));
+    let parts=second.slides[0].shapes.iter().find(|shape|shape.id==shape_id).unwrap().diagram_parts.as_ref().unwrap();
+    let data=second.pkg.text(&parts.data.part).unwrap();let cache=second.pkg.text(&parts.drawing.part).unwrap();
+    assert!(data.contains("urn:pureoffice:smartart:v2")&&data.contains("nextNodeId=\"5\""));
+    assert!(data.contains("<po:connections>")&&cache.contains("modelId=\"{00000000-0000-0000-0000-000000000002}\""));
+    assert!(cache.contains("<a:stCxn")&&cache.contains("<a:endCxn"));
+}
+
+#[test]
+fn smartart_new_layouts_round_trip_with_exact_v2_urns(){
+    for layout in [Layout::List,Layout::Grid,Layout::Radial,Layout::Pyramid]{let mut p=Presentation::new();let mut art=SmartArt::from_text(layout,"A\nB\nC").unwrap();if layout==Layout::Grid{art.set_connections(Some(vec![])).unwrap();}let id=p.add_smart_art(0,art.clone()).unwrap();let reopened=Presentation::open(&p.save().unwrap()).unwrap();let shape=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.smart_art.as_ref(),Some(&art));let parts=shape.diagram_parts.as_ref().unwrap();let layout_xml=reopened.pkg.text(&parts.layout.part).unwrap();assert!(layout_xml.contains(&format!("urn:pureoffice:smartart:v2:{}",layout.name())));assert!(layout_xml.contains("cacheLayoutOnly"));}
+}
+
+#[test]
+fn smartart_legacy_v1_package_reads_without_upgrade_then_upgrades_on_edit(){
+    for layout in [Layout::Process,Layout::Hierarchy,Layout::Cycle] {
+        let mut source=Presentation::new();
+        let art=SmartArt::sample(layout);
+        let id=source.add_smart_art(0,art.clone()).unwrap();
+        let saved=source.save().unwrap();
+        let mut p=Presentation::open(&saved).unwrap();
+        let parts=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().diagram_parts.clone().unwrap();
+        let mut data=p.pkg.text(&parts.data.part).unwrap();
+        for node_id in 1..=art.nodes.len() {
+            let stable=format!("{{00000000-0000-0000-0000-{node_id:012X}}}");
+            data=data.replace(&stable,&node_id.to_string());
+        }
+        let start=data.find("<dgm:ext uri=\"urn:pureoffice:smartart:v2\">").unwrap();
+        let end=start+data[start..].find("</dgm:ext>").unwrap()+"</dgm:ext>".len();
+        data.replace_range(start..end,"");
+        p.pkg.put(&parts.data.part,data,None);
+        let v1_uri=format!("urn:pureoffice:{}",layout.name());
+        let v2_uri=format!("urn:pureoffice:smartart:v2:{}",layout.name());
+        let current_layout=p.pkg.text(&parts.layout.part).unwrap();
+        let layout_xml=current_layout.replace(&v2_uri,&v1_uri);
+        assert_ne!(layout_xml,current_layout);
+        p.pkg.put(&parts.layout.part,layout_xml,None);
+        let mut reopened=Presentation::open(&p.pkg.write()).unwrap();
+        assert_eq!(reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().smart_art.as_ref(),Some(&art));
+        let untouched=Presentation::open(&reopened.save().unwrap()).unwrap();
+        assert!(untouched.pkg.text(&parts.layout.part).unwrap().contains(&v1_uri));
+        reopened=untouched;
+        reopened.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap().smart_art.as_mut().unwrap().set_node_frame(1,Frame::new(0.1,0.2,0.3,0.25)).unwrap();
+        let upgraded=Presentation::open(&reopened.save().unwrap()).unwrap();
+        let shape=upgraded.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();
+        assert_eq!(shape.smart_art.as_ref().unwrap().nodes[0].frame,Some(Frame::new(0.1,0.2,0.3,0.25)));
+        assert!(upgraded.pkg.text(&parts.layout.part).unwrap().contains(&v2_uri));
+    }
+}
+#[test]
+fn smartart_invalid_save_and_untrusted_v2_parts_fail_closed(){
+    let mut source=Presentation::new();
+    let id=source.add_smart_art(0,SmartArt::sample(Layout::Process)).unwrap();
+    let original=source.save().unwrap();
+    let mut p=Presentation::open(&original).unwrap();
+    let parts=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().diagram_parts.clone().unwrap();
+    let original_package=p.pkg.write();
+    p.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap().smart_art.as_mut().unwrap().nodes[0].frame=Some(Frame::new(f32::NAN,0.1,0.2,0.2));
+    assert!(p.save().is_err());
+    assert_eq!(p.pkg.write(),original_package);
+    let mut nested=Presentation::open(&original).unwrap();
+    let index=nested.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap();
+    let mut child=nested.slides[0].shapes.remove(index);child.smart_art.as_mut().unwrap().nodes[0].frame=Some(Frame::new(f32::NAN,0.1,0.2,0.2));
+    let mut group=Shape::new(99,"nested","rect",(0,0,100,100));group.kind=Kind::Group;group.children.push(child);nested.slides[0].shapes.push(group);
+    let nested_original=nested.pkg.write();assert!(nested.save().is_err());assert_eq!(nested.pkg.write(),nested_original);
+    let part_list=[&parts.data,&parts.layout,&parts.quick_style,&parts.colors,&parts.drawing];
+    let mut damaged_base=Presentation::open(&original).unwrap();
+    let data=damaged_base.pkg.text(&parts.data.part).unwrap().replace("nextNodeId=\"4\"","nextNodeId=\"2\"");
+    damaged_base.pkg.put(&parts.data.part,data,None);
+    let damaged=damaged_base.pkg.write();
+    let damaged_parts:Vec<_>=part_list.iter().map(|part|damaged_base.pkg.get(&part.part).unwrap().to_vec()).collect();
+    let mut read=Presentation::open(&damaged).unwrap();
+    assert!(read.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().smart_art.is_none());
+    read.save().unwrap();
+    for (part,bytes) in part_list.iter().zip(&damaged_parts){assert_eq!(read.pkg.get(&part.part),Some(bytes.as_slice()));}
+    let mut mismatch_base=Presentation::open(&original).unwrap();
+    let old_layout=mismatch_base.pkg.text(&parts.layout.part).unwrap();
+    let layout=old_layout.replace("urn:pureoffice:smartart:v2:process","urn:pureoffice:process");
+    assert_ne!(layout,old_layout);mismatch_base.pkg.put(&parts.layout.part,layout,None);
+    let mismatch=mismatch_base.pkg.write();
+    let mismatch_parts:Vec<_>=part_list.iter().map(|part|mismatch_base.pkg.get(&part.part).unwrap().to_vec()).collect();
+    let mut read=Presentation::open(&mismatch).unwrap();
+    let shape=read.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();
+    assert!(shape.smart_art.is_none());
+    assert!(shape.diagram_parts.as_ref().unwrap().foreign_text.as_ref().unwrap().read_only_reason().is_some());
+    read.save().unwrap();
+    for (part,bytes) in part_list.iter().zip(&mismatch_parts){assert_eq!(read.pkg.get(&part.part),Some(bytes.as_slice()));}
+    let mut future_base=Presentation::open(&original).unwrap();
+    let old_layout=future_base.pkg.text(&parts.layout.part).unwrap();
+    let layout=old_layout.replace("urn:pureoffice:smartart:v2:process","urn:pureoffice:smartart:v3:process");
+    assert_ne!(layout,old_layout);future_base.pkg.put(&parts.layout.part,layout,None);
+    let future=future_base.pkg.write();
+    let future_parts:Vec<_>=part_list.iter().map(|part|future_base.pkg.get(&part.part).unwrap().to_vec()).collect();
+    let mut read=Presentation::open(&future).unwrap();
+    assert!(read.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().smart_art.is_none());
+    read.save().unwrap();
+    for (part,bytes) in part_list.iter().zip(&future_parts){assert_eq!(read.pkg.get(&part.part),Some(bytes.as_slice()));}
+    let mut corrupt_base=Presentation::open(&original).unwrap();
+    corrupt_base.pkg.put(&parts.layout.part,"<broken",None);
+    let corrupt=corrupt_base.pkg.write();
+    let corrupt_parts:Vec<_>=part_list.iter().map(|part|corrupt_base.pkg.get(&part.part).unwrap().to_vec()).collect();
+    let mut read=Presentation::open(&corrupt).unwrap();
+    assert!(read.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().smart_art.is_none());
+    read.save().unwrap();
+    for (part,bytes) in part_list.iter().zip(&corrupt_parts){assert_eq!(read.pkg.get(&part.part),Some(bytes.as_slice()));}
+}
+
+#[test]
+fn smartart_v2_cache_and_namespace_mismatches_remain_opaque(){
+    let mut source=Presentation::new();let id=source.add_smart_art(0,SmartArt::sample(Layout::Process)).unwrap();let original=source.save().unwrap();let opened=Presentation::open(&original).unwrap();let parts=opened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().diagram_parts.clone().unwrap();let part_list=[&parts.data,&parts.layout,&parts.quick_style,&parts.colors,&parts.drawing];
+    let base=Presentation::open(&original).unwrap();let stable="{00000000-0000-0000-0000-000000000001}";
+    let mut bad_model_id=base.clone();let cache=bad_model_id.pkg.text(&parts.drawing.part).unwrap();let changed=cache.replace(&format!(r#"<dsp:sp modelId="{stable}""#),r#"<dsp:sp modelId="not-the-node""#);assert_ne!(changed,cache);bad_model_id.pkg.put(&parts.drawing.part,changed,None);
+    let mut bad_text=base.clone();let cache=bad_text.pkg.text(&parts.drawing.part).unwrap();let changed=cache.replace("<a:t>开始</a:t>","<a:t>changed</a:t>");assert_ne!(changed,cache);bad_text.pkg.put(&parts.drawing.part,changed,None);
+    let mut bad_geometry=base.clone();let cache=bad_geometry.pkg.text(&parts.drawing.part).unwrap();let node_tag=format!(r#"<dsp:sp modelId="{stable}""#);let shape_at=cache.find(&node_tag).unwrap();let off_at=shape_at+cache[shape_at..].find("<a:off x=\"").unwrap();let off_end=off_at+cache[off_at..].find("/>").unwrap()+2;let changed_off=cache[off_at..off_end].replacen("x=\"","x=\"1",1);let changed=format!("{}{}{}",&cache[..off_at],changed_off,&cache[off_end..]);assert_ne!(changed,cache);bad_geometry.pkg.put(&parts.drawing.part,changed,None);
+    let mut bad_effect=base.clone();let cache=bad_effect.pkg.text(&parts.drawing.part).unwrap();let shape_at=cache.find(&format!(r#"<dsp:sp modelId="{stable}""#)).unwrap();let close=shape_at+cache[shape_at..].find("</dsp:spPr>").unwrap();let changed=format!("{}<a:effectLst><a:outerShdw blurRad=\"1\"/></a:effectLst>{}",&cache[..close],&cache[close..]);assert_ne!(changed,cache);bad_effect.pkg.put(&parts.drawing.part,changed,None);
+    let mut bad_rotation=base.clone();let cache=bad_rotation.pkg.text(&parts.drawing.part).unwrap();let shape_at=cache.find(&format!(r#"<dsp:sp modelId="{stable}""#)).unwrap();let xfrm_at=shape_at+cache[shape_at..].find("<a:xfrm>").unwrap();let changed=cache.replacen(&cache[xfrm_at..xfrm_at+8],"<a:xfrm rot=\"5400000\">",1);assert_ne!(changed,cache);bad_rotation.pkg.put(&parts.drawing.part,changed,None);
+    let mut bad_style=base.clone();let cache=bad_style.pkg.text(&parts.drawing.part).unwrap();let shape_at=cache.find(&format!(r#"<dsp:sp modelId="{stable}""#)).unwrap();let tail=&cache[shape_at..];let changed=format!("{}{}",&cache[..shape_at],tail.replacen("schemeClr val=\"accent1\"","schemeClr val=\"accent2\"",1));assert_ne!(changed,cache);bad_style.pkg.put(&parts.drawing.part,changed,None);
+    let mut bad_overflow=base.clone();let cache=bad_overflow.pkg.text(&parts.drawing.part).unwrap();let node_tag=format!(r#"<dsp:sp modelId="{stable}""#);let shape_at=cache.find(&node_tag).unwrap();let off_at=shape_at+cache[shape_at..].find("<a:off x=\"").unwrap();let off_end=off_at+cache[off_at..].find("/>").unwrap()+2;let changed_off=cache[off_at..off_end].replacen("x=\"","x=\"1",1);let cache=format!("{}{}{}",&cache[..off_at],changed_off,&cache[off_end..]);let ext_at=shape_at+cache[shape_at..].find("<a:ext cx=\"").unwrap();let ext_end=ext_at+cache[ext_at..].find("/>").unwrap()+2;let old_ext=&cache[ext_at..ext_end];let value_start=old_ext.find("cx=\"").unwrap()+4;let value_end=value_start+old_ext[value_start..].find('"').unwrap();let mut changed_ext=old_ext.to_string();changed_ext.replace_range(value_start..value_end,&i64::MAX.to_string());let changed=format!("{}{}{}",&cache[..ext_at],changed_ext,&cache[ext_end..]);assert_ne!(changed,cache);bad_overflow.pkg.put(&parts.drawing.part,changed,None);
+    let mut bad_namespace=base.clone();let data=bad_namespace.pkg.text(&parts.data.part).unwrap();let changed=data.replace(r#"xmlns:po="urn:pureoffice:smartart:v2""#,r#"xmlns:po="urn:wrong:namespace""#);assert_ne!(changed,data);bad_namespace.pkg.put(&parts.data.part,changed,None);
+    let mut bad_version=base.clone();let data=bad_version.pkg.text(&parts.data.part).unwrap();let changed=data.replace("po:smartArt version=\"2\"","po:smartArt version=\"99\"");assert_ne!(changed,data);bad_version.pkg.put(&parts.data.part,changed,None);
+    for damaged in [bad_model_id,bad_text,bad_geometry,bad_overflow,bad_effect,bad_rotation,bad_style,bad_namespace,bad_version]{let package=damaged.pkg.write();let before:Vec<_>=part_list.iter().map(|part|damaged.pkg.get(&part.part).unwrap().to_vec()).collect();let mut read=Presentation::open(&package).unwrap();let shape=read.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert!(shape.smart_art.is_none());assert!(shape.diagram_parts.as_ref().unwrap().foreign_text.as_ref().unwrap().read_only_reason().is_some());read.save().unwrap();for (part,bytes) in part_list.iter().zip(&before){assert_eq!(read.pkg.get(&part.part),Some(bytes.as_slice()));}}
+}
+
+#[test]
+fn smartart_add_rejects_invalid_models_without_package_or_slide_mutation(){let mut p=Presentation::new();let before=p.pkg.write();let shapes=p.slides[0].shapes.len();let mut art=SmartArt::sample(Layout::Process);art.nodes[0].id=0;assert!(p.add_smart_art(0,art).is_err());assert!(p.add_smart_art(9,SmartArt::sample(Layout::Process)).is_err());assert_eq!(p.slides[0].shapes.len(),shapes);assert_eq!(p.pkg.write(),before);p.slides[0].shapes.push(Shape::new(u32::MAX,"full","rect",(0,0,100,100)));let overflow_package=p.pkg.write();let overflow_shapes=p.slides[0].shapes.len();assert!(p.add_smart_art(0,SmartArt::sample(Layout::Process)).is_err());assert_eq!(p.slides[0].shapes.len(),overflow_shapes);assert_eq!(p.pkg.write(),overflow_package);}
+
+#[test]
+fn smartart_generated_parts_preflight_is_atomic_and_roundtrips_within_budgets(){
+    let mut large=SmartArt::sample(Layout::Process);large.nodes[0].text="x".repeat(500_000);let large_expected=large.clone();let mut p=Presentation::new();let large_id=p.add_smart_art(0,large).unwrap();for _ in 0..2{let bytes=p.save().unwrap();p=Presentation::open(&bytes).unwrap();assert_eq!(p.slides[0].shapes.iter().find(|shape|shape.id==large_id).unwrap().smart_art.as_ref(),Some(&large_expected));}
+    let mut oversized=SmartArt::sample(Layout::Process);oversized.nodes[0].text="x".repeat(1_048_577);let mut rejected=Presentation::new();let package=rejected.pkg.write();let shape_count=rejected.slides[0].shapes.len();assert!(rejected.add_smart_art(0,oversized.clone()).is_err());assert_eq!(rejected.pkg.write(),package);assert_eq!(rejected.slides[0].shapes.len(),shape_count);
+    let mut save_text=Presentation::new();let text_id=save_text.add_smart_art(0,SmartArt::sample(Layout::Process)).unwrap();let package=save_text.pkg.write();let shape=save_text.slides[0].shapes.iter_mut().find(|shape|shape.id==text_id).unwrap();shape.smart_art.as_mut().unwrap().nodes[0].text=oversized.nodes[0].text.clone();let text_before=shape.smart_art.clone();assert!(save_text.save().is_err());assert_eq!(save_text.pkg.write(),package);assert_eq!(save_text.slides[0].shapes.iter().find(|shape|shape.id==text_id).unwrap().smart_art,text_before);
+    let tiny_frame=Frame::new(0.1,0.1,f32::MIN_POSITIVE,0.2);let mut tiny=SmartArt::sample(Layout::Process);tiny.set_node_frame(1,tiny_frame).unwrap();let mut rejected=Presentation::new();let package=rejected.pkg.write();let shape_count=rejected.slides[0].shapes.len();assert!(rejected.add_smart_art(0,tiny.clone()).is_err());assert_eq!(rejected.pkg.write(),package);assert_eq!(rejected.slides[0].shapes.len(),shape_count);
+    let mut save_tiny=Presentation::new();let tiny_id=save_tiny.add_smart_art(0,SmartArt::sample(Layout::Process)).unwrap();let package=save_tiny.pkg.write();save_tiny.slides[0].shapes.iter_mut().find(|shape|shape.id==tiny_id).unwrap().smart_art.as_mut().unwrap().set_node_frame(1,tiny_frame).unwrap();assert!(save_tiny.save().is_err());assert_eq!(save_tiny.pkg.write(),package);
+    let dense_edges=(1..=32u32).flat_map(|source|(1..=32u32).filter(move|target|*target!=source).map(move|target|Connection{source,target})).collect::<Vec<_>>();let mut dense=SmartArt::from_text(Layout::Grid,&(1..=32).map(|i|format!("N{i}")).collect::<Vec<_>>().join("\n")).unwrap();dense.set_connections(Some(dense_edges.clone())).unwrap();let mut rejected=Presentation::new();let package=rejected.pkg.write();let shape_count=rejected.slides[0].shapes.len();assert!(rejected.add_smart_art(0,dense.clone()).is_err());assert_eq!(rejected.pkg.write(),package);assert_eq!(rejected.slides[0].shapes.len(),shape_count);
+    let mut multiple=Presentation::new();let multiple_art=SmartArt::from_text(Layout::Grid,&(1..=32).map(|i|format!("N{i}")).collect::<Vec<_>>().join("\n")).unwrap();let first=multiple.add_smart_art(0,multiple_art).unwrap();let second=multiple.add_smart_art(0,SmartArt::sample(Layout::Hierarchy)).unwrap();let package=multiple.pkg.write();let first_shape=multiple.slides[0].shapes.iter_mut().find(|shape|shape.id==first).unwrap();first_shape.smart_art.as_mut().unwrap().set_connections(Some(dense_edges)).unwrap();let second_shape=multiple.slides[0].shapes.iter_mut().find(|shape|shape.id==second).unwrap();second_shape.smart_art.as_mut().unwrap().set_node_text(1,"changed").unwrap();let first_before=multiple.slides[0].shapes.iter().find(|shape|shape.id==first).unwrap().smart_art.clone();let second_before=multiple.slides[0].shapes.iter().find(|shape|shape.id==second).unwrap().smart_art.clone();assert!(multiple.save().is_err());assert_eq!(multiple.pkg.write(),package);assert_eq!(multiple.slides[0].shapes.iter().find(|shape|shape.id==first).unwrap().smart_art,first_before);assert_eq!(multiple.slides[0].shapes.iter().find(|shape|shape.id==second).unwrap().smart_art,second_before);
+    let mut near_min=SmartArt::sample(Layout::Process);near_min.set_node_frame(1,Frame::new(0.1,0.1,1.1/6_096_000.0,1.1/3_657_600.0)).unwrap();let near_expected=near_min.clone();let mut p=Presentation::new();let id=p.add_smart_art(0,near_min).unwrap();for _ in 0..2{let bytes=p.save().unwrap();p=Presentation::open(&bytes).unwrap();assert_eq!(p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().smart_art.as_ref(),Some(&near_expected));}
 }
 
 #[test]
 fn duplicate_slide_isolates_editable_chart_and_smartart_parts() {
     use crate::smartart::Style;
     let mut p=Presentation::new(); p.slides[0].shapes.clear();
-    let mut art=SmartArt::from_text(Layout::Process,"Start\nReview\nApprove\nFinish").unwrap(); art.style=Style::Outline; art.colors=vec![0x112233,0xAABBCC]; p.add_smart_art(0,art.clone()); p.add_chart(0,sample_chart());
-    let mut p=Presentation::open(&p.save().unwrap()).unwrap(); let original=p.slides[0].shapes[0].diagram_parts.clone().unwrap(); let original_xml=p.pkg.get(&original.data.part).unwrap().to_vec();
+    let mut art=SmartArt::from_text(Layout::Process,"Start\nReview\nApprove\nFinish").unwrap();art.set_node_frame(1,Frame::new(0.05,0.1,0.15,0.2)).unwrap();art.set_connections(Some(vec![Connection{source:1,target:3},Connection{source:3,target:2},Connection{source:2,target:1}])).unwrap();art.style=Style::Outline; art.colors=vec![0x112233,0xAABBCC];let art_id=p.add_smart_art(0,art.clone()).unwrap();let chart_id=p.add_chart(0,sample_chart());
+    let mut p=Presentation::open(&p.save().unwrap()).unwrap(); let original=p.slides[0].shapes.iter().find(|shape|shape.id==art_id).unwrap().diagram_parts.clone().unwrap(); let original_xml=p.pkg.get(&original.data.part).unwrap().to_vec();
     let b=p.duplicate_slide(0); let c=p.duplicate_slide(b);
-    let hierarchy=SmartArt {layout:Layout::Hierarchy,style:Style::Shadow,..art.with_text("Director\nEngineering\nSales").unwrap()};
-    let cycle=SmartArt {layout:Layout::Cycle,style:Style::Flat,..art.with_text("N1\nN2\nN3\nN4\nN5\nN6").unwrap()};
-    p.slides[b].shapes[0].smart_art=Some(hierarchy.clone()); p.slides[c].shapes[0].smart_art=Some(cycle.clone());
-    p.slides[b].shapes[1].chart.as_mut().unwrap().title="Second".into(); p.slides[c].shapes[1].chart.as_mut().unwrap().title="Third".into();
+    let mut hierarchy=SmartArt::from_text(Layout::Hierarchy,"Director\n  Engineering\n  Sales").unwrap();hierarchy.style=Style::Shadow;hierarchy.set_node_frame(2,Frame::new(0.2,0.3,0.2,0.2)).unwrap();hierarchy.set_connections(Some(vec![Connection{source:1,target:2},Connection{source:2,target:1}])).unwrap();
+    let mut cycle=SmartArt::from_text(Layout::Cycle,"N1\nN2\nN3\nN4\nN5\nN6").unwrap();cycle.style=Style::Flat;cycle.set_node_frame(6,Frame::new(0.6,0.2,0.2,0.2)).unwrap();cycle.set_connections(Some(vec![Connection{source:6,target:1},Connection{source:1,target:4}])).unwrap();
+    p.slides[b].shapes.iter_mut().find(|shape|shape.id==art_id).unwrap().smart_art=Some(hierarchy.clone()); p.slides[c].shapes.iter_mut().find(|shape|shape.id==art_id).unwrap().smart_art=Some(cycle.clone());
+    p.slides[b].shapes.iter_mut().find(|shape|shape.id==chart_id).unwrap().chart.as_mut().unwrap().title="Second".into(); p.slides[c].shapes.iter_mut().find(|shape|shape.id==chart_id).unwrap().chart.as_mut().unwrap().title="Third".into();
     let mut back=Presentation::open(&p.save().unwrap()).unwrap();
-    for (i,expected) in [art,hierarchy,cycle].iter().enumerate() { assert_eq!(back.slides[i].shapes[0].smart_art.as_ref(),Some(expected)); assert_eq!(back.slides[i].shapes[1].chart.as_ref().unwrap().title,["Quarterly","Second","Third"][i]); }
+    for (i,expected) in [art,hierarchy,cycle].iter().enumerate() { assert_eq!(back.slides[i].shapes.iter().find(|shape|shape.id==art_id).unwrap().smart_art.as_ref(),Some(expected)); assert_eq!(back.slides[i].shapes.iter().find(|shape|shape.id==chart_id).unwrap().chart.as_ref().unwrap().title,["Quarterly","Second","Third"][i]); }
     assert_eq!(back.pkg.get(&original.data.part).unwrap(),original_xml);
-    let parts:Vec<_>=back.slides.iter().map(|s|s.shapes[0].diagram_parts.clone().unwrap()).collect(); assert_ne!(parts[0].data.part,parts[1].data.part); assert_ne!(parts[1].data.part,parts[2].data.part);
-    for slide in &back.slides { let p=slide.shapes[0].diagram_parts.as_ref().unwrap(); for part in [&p.data,&p.layout,&p.quick_style,&p.colors,&p.drawing] {assert_eq!(back.pkg.target(&slide.part,&part.rel_id).unwrap().target,part.part);} }
-    let again=Presentation::open(&back.save().unwrap()).unwrap(); for (a,b) in back.slides.iter().zip(&again.slides) {assert_eq!(a.shapes[0].smart_art,b.shapes[0].smart_art);}
+    let parts:Vec<_>=back.slides.iter().map(|slide|slide.shapes.iter().find(|shape|shape.id==art_id).unwrap().diagram_parts.clone().unwrap()).collect(); assert_ne!(parts[0].data.part,parts[1].data.part); assert_ne!(parts[1].data.part,parts[2].data.part);
+    for (slide,parts) in back.slides.iter().zip(&parts) { for part in [&parts.data,&parts.layout,&parts.quick_style,&parts.colors,&parts.drawing] {assert_eq!(back.pkg.target(&slide.part,&part.rel_id).unwrap().target,part.part);} }
+    let again=Presentation::open(&back.save().unwrap()).unwrap(); for (a,b) in back.slides.iter().zip(&again.slides) {assert_eq!(a.shapes.iter().find(|shape|shape.id==art_id).unwrap().smart_art,b.shapes.iter().find(|shape|shape.id==art_id).unwrap().smart_art);}
 }
 
 #[test]
 fn duplicate_slide_preserves_unknown_diagram_parts_verbatim() {
-    let mut p=Presentation::new(); p.slides[0].shapes.clear(); p.add_smart_art(0,SmartArt::sample(Layout::Process)); let parts=p.slides[0].shapes[0].diagram_parts.clone().unwrap(); p.save().unwrap();
-    let layout=p.pkg.text(&parts.layout.part).unwrap().replace("urn:pureoffice:process","urn:foreign:complex"); p.pkg.put(&parts.layout.part,layout,None);
-    let mut p=Presentation::open(&p.pkg.write()).unwrap(); assert!(p.slides[0].shapes[0].smart_art.is_none()); p.duplicate_slide(0);
-    let q=Presentation::open(&p.save().unwrap()).unwrap(); let copy=q.slides[1].shapes[0].diagram_parts.as_ref().unwrap();
+    let mut p=Presentation::new(); p.slides[0].shapes.clear(); let id=p.add_smart_art(0,SmartArt::sample(Layout::Process)).unwrap();let original=p.save().unwrap();let mut p=Presentation::open(&original).unwrap();let parts=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().diagram_parts.clone().unwrap();
+    let old_layout=p.pkg.text(&parts.layout.part).unwrap();let layout=old_layout.replace("urn:pureoffice:smartart:v2:process","urn:foreign:complex");assert_ne!(layout,old_layout);p.pkg.put(&parts.layout.part,layout,None);
+    let mut p=Presentation::open(&p.pkg.write()).unwrap(); assert!(p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().smart_art.is_none()); p.duplicate_slide(0);
+    let q=Presentation::open(&p.save().unwrap()).unwrap(); let copy=q.slides[1].shapes.iter().find(|shape|shape.id==id).unwrap().diagram_parts.as_ref().unwrap();
     for (a,b) in [(&parts.data,&copy.data),(&parts.layout,&copy.layout),(&parts.quick_style,&copy.quick_style),(&parts.colors,&copy.colors),(&parts.drawing,&copy.drawing)] { assert_ne!(a.part,b.part); assert_eq!(q.pkg.get(&a.part),q.pkg.get(&b.part)); }
-    assert_eq!(q.slides[0].shapes[0].raw,q.slides[1].shapes[0].raw);
+    assert_eq!(q.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().raw,q.slides[1].shapes.iter().find(|shape|shape.id==id).unwrap().raw);
 }
 
 #[test]
 fn presentation_snapshot_restores_parts_order_and_size_after_save() {
-    let mut p=Presentation::new(); p.add_smart_art(0,SmartArt::sample(Layout::Process)); let before=p.clone(); let size=p.size;
+    let mut p=Presentation::new(); p.add_smart_art(0,SmartArt::sample(Layout::Process)).unwrap(); let before=p.clone(); let size=p.size;
     let other=p.duplicate_slide(0); p.slides[other].shapes.iter_mut().find_map(|s|s.smart_art.as_mut()).unwrap().nodes[0].text="Copy".into(); p.set_size(size.0+12700,size.1+12700);
     let recovery=Presentation::open(&p.clone().save().unwrap()).unwrap(); assert_eq!(recovery.slides.len(),2); assert_eq!(recovery.size,p.size);
     p.save().unwrap(); let after=p.clone(); p=before; let undo=Presentation::open(&p.save().unwrap()).unwrap(); assert_eq!(undo.slides.len(),1); assert_eq!(undo.size,size);

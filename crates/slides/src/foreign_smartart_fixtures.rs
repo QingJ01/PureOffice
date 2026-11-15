@@ -17,7 +17,7 @@ fn cache_shape(model_id: &str, shape_id: u32, text: &str, x: i64) -> String {
 
 fn handwritten_fixture(variant: &str) -> Vec<u8> {
     let mut p=Presentation::new();
-    let id=p.add_smart_art(0,SmartArt::sample(Layout::Process));
+    let id=p.add_smart_art(0,SmartArt::sample(Layout::Process)).unwrap();
     let _=p.save().unwrap();
     let parts=p.slides[0].shapes.iter().find(|s|s.id==id).unwrap().diagram_parts.as_ref().unwrap().clone();
     let mut points=format!(r#"<dgm:pt modelId="{}" type="doc"/>"#,IDS[0]);

@@ -341,6 +341,7 @@ pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
     /// Unsaved edits; drives the tab dot and the quit prompt.
     fn dirty(&self, cx: &App) -> bool;
     fn modal_open(&self, _cx: &App) -> bool { false }
+    fn pending_editor_close(&mut self, _window:&mut Window, _cx:&mut Context<Self>) -> bool { false }
     /// Whether this document saves in a format that can carry an open
     /// password (the OOXML family); drives the title bar's lock button.
     fn can_encrypt(&self, _cx: &App) -> bool { false }
@@ -767,8 +768,9 @@ impl OfficeWindow {
         // child that takes it (office-plan, M2a).
         window.focus(&this.focus);
         let close_guard=cx.weak_entity();
-        window.on_window_should_close(cx,move |_,app| {
+        window.on_window_should_close(cx,move |window,app| {
             close_guard.update(app,|office,cx| {
+                if office.tabs.iter().any(|tab|tab.view.pending_editor_close(window,cx)) { return false; }
                 let dirty=office.tabs.iter().any(|t|t.view.dirty(cx));
                 let backup_ready=dirty||office.write_backup_now(cx);
                 match window_close_decision(dirty,backup_ready) {
@@ -1123,6 +1125,7 @@ impl OfficeWindow {
         if ix >= self.tabs.len() {
             return;
         }
+        if self.tabs[ix].view.pending_editor_close(window,cx) { return; }
         if self.tabs[ix].view.dirty(cx) && self.tabs[ix].view.recovery_sensitive(cx) {
             self.confirm_close = Some(self.tabs[ix].backup_id.clone());
             cx.notify();
@@ -1398,6 +1401,7 @@ impl OfficeWindow {
     }
 
     fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.iter().any(|tab|tab.view.pending_editor_close(window,cx)) { return; }
         let dirty=self.tabs.iter().any(|t|t.view.dirty(cx));
         let backup_ready=dirty||self.write_backup_now(cx);
         match window_close_decision(dirty,backup_ready) {
@@ -1694,7 +1698,19 @@ fn inspect_office_windows(cx:&mut App,write_backups:bool)->(Vec<DirtyOfficeWindo
     (dirty,backup_ready)
 }
 
+fn pending_editor_in_any_office_window(cx:&mut App)->bool {
+    for handle in cx.windows() {
+        let result=cx.update_window(handle,|root,window,cx| {
+            let view=root.downcast::<OfficeWindow>().ok()?;
+            Some(view.update(cx,|office,cx|office.tabs.iter().any(|tab|tab.view.pending_editor_close(window,cx))))
+        });
+        if matches!(result,Ok(Some(true))) { return true; }
+    }
+    false
+}
+
 pub(crate) fn request_app_quit(cx:&mut App)->bool {
+    if pending_editor_in_any_office_window(cx) { return false; }
     let (dirty,backup_ready)=inspect_office_windows(cx,true);
     match app_quit_decision(dirty.len(),backup_ready,false) {
         QuitGuardDecision::Allow=>true,
@@ -1719,6 +1735,7 @@ pub(crate) fn request_app_quit(cx:&mut App)->bool {
 }
 
 pub(crate) fn prepare_confirmed_app_quit(cx:&mut App)->bool {
+    if pending_editor_in_any_office_window(cx) { return false; }
     let (dirty,backup_ready)=inspect_office_windows(cx,true);
     app_quit_decision(dirty.len(),backup_ready,true)==QuitGuardDecision::Allow
 }

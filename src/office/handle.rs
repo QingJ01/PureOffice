@@ -18,6 +18,7 @@ pub trait DocHandle {
     fn path(&self, cx: &App) -> Option<PathBuf>;
     fn dirty(&self, cx: &App) -> bool;
     fn modal_open(&self, cx: &App) -> bool;
+    fn pending_editor_close(&self, window:&mut Window, cx:&mut App) -> bool;
     fn can_encrypt(&self, cx: &App) -> bool;
     fn encrypted(&self, cx: &App) -> bool;
     fn recovery_sensitive(&self, cx: &App) -> bool;
@@ -53,6 +54,9 @@ impl<D: DocView> DocHandle for Entity<D> {
     }
     fn modal_open(&self, cx: &App) -> bool {
         self.read(cx).modal_open(cx)
+    }
+    fn pending_editor_close(&self, window:&mut Window, cx:&mut App) -> bool {
+        self.update(cx,|view,cx|view.pending_editor_close(window,cx))
     }
     fn can_encrypt(&self, cx: &App) -> bool {
         self.read(cx).can_encrypt(cx)
