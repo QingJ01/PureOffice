@@ -184,6 +184,15 @@ mod tests {
     }
 
     #[gpui::test]
+    fn editor_command_search_blocks_new_slide_while_draft_pending(cx:&mut TestAppContext){
+        let mut pres=pureoffice_slides::Presentation::new();let shape_id=pres.add_smart_art(0,SmartArt::sample(Layout::Process)).unwrap();let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(pres,None,"SmartArt command guard test".into(),window,cx));cx.simulate_resize(size(px(1200.),px(900.)));
+        cx.update(|window,app|view.update(app,|v,cx|{v.selected=v.pres.slides[0].shapes.iter().position(|shape|shape.id==shape_id);v.edit_smartart(false,window,cx);}));draw(cx);let slides_before=view.update(cx,|v,_|v.pres.slides.len());
+        cx.update(|window,app|view.update(app,|v,cx|v.run_command("sl-new",window,cx)));draw(cx);cx.update(|window,app|view.update(app,|v,cx|v.run_command("sl-new2",window,cx)));draw(cx);
+        view.update(cx,|v,_|{assert_eq!(v.pres.slides.len(),slides_before,"command search must not change the presentation while SmartArt is pending");let dialog=v.smartart_editor.as_ref().expect("SmartArt draft remains open");assert!(dialog.error.as_deref().is_some_and(|error|error.contains("Apply or cancel")));});let history=view.update(cx,|v,_|v.undo.len());let apply=cx.debug_bounds("smartart-editor-apply").unwrap();cx.simulate_click(apply.center(),Modifiers::default());draw(cx);view.update(cx,|v,_|{assert!(v.smartart_editor.is_none(),"Apply must not report a stale target after a blocked command");assert_eq!(v.pres.slides.len(),slides_before);assert_eq!(v.undo.len(),history);});
+        cx.update(|window,app|view.update(app,|v,cx|v.edit_smartart(false,window,cx)));draw(cx);cx.update(|window,app|view.update(app,|v,cx|v.run_command("sl-new",window,cx)));draw(cx);cx.update(|window,app|view.update(app,|v,cx|v.run_command("sl-new2",window,cx)));draw(cx);let cancel=cx.debug_bounds("smartart-editor-cancel").unwrap();cx.simulate_click(cancel.center(),Modifiers::default());draw(cx);view.update(cx,|v,_|{assert!(v.smartart_editor.is_none(),"Cancel closes the draft after blocked commands");assert_eq!(v.pres.slides.len(),slides_before,"Cancel must not retain command-search changes");assert_eq!(v.undo.len(),history,"Cancel must not create history");});
+    }
+
+    #[gpui::test]
     fn editor_preserves_tiny_frames_and_scrolls_32_nodes_at_small_size(cx:&mut TestAppContext){
         cx.update(crate::input::bind_keys);
         let mut art=SmartArt::sample(Layout::Process);while art.nodes.len()<32{art.add_node(format!("Node {}",art.nodes.len()+1),None).unwrap();}let auto=art.boxes()[31];assert!(auto.2<MIN_FRAME,"32-node Process auto widths may be below the manual resize minimum");let first=art.nodes[0].id;let last=art.nodes[31].id;let tiny=Frame::new(0.99,0.99,0.009,0.009);art.set_node_frame(first,tiny).unwrap();let mut pres=pureoffice_slides::Presentation::new();let shape_id=pres.add_smart_art(0,art).unwrap();let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(pres,None,"SmartArt 32-node test".into(),window,cx));cx.simulate_resize(size(px(640.),px(480.)));

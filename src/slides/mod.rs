@@ -1389,7 +1389,7 @@ impl DocView for SlidesView {
     }
 
     fn run_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show.is_some()||self.gradient_pending(cx) {return;}
+        if self.show.is_some()||self.gradient_pending(cx)||self.smartart_pending(cx) {return;}
         ribbon::ribbon().run(id, self, window, cx)
     }
 }
