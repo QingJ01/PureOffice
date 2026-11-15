@@ -314,6 +314,13 @@ impl DocxWriter<'_> {
     fn runs_with_art(&mut self, t: &RichText, art: Option<&WordArt>) -> String {
         let mut out = String::new();
         let art_props = art.map(word_art_props);
+        if t.text.is_empty() && let Some(art) = art {
+            let marks = Marks { size: Some(art.font_size * 0.75), ..Default::default() };
+            let base = run_props(&marks);
+            let base = base.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
+            let rpr = format!("{base}{}</w:rPr>", art_props.as_deref().unwrap_or_default());
+            return run_text(&rpr, "");
+        }
         for (range, marks) in t.spans() {
             let seg = &t.text[range];
             if seg.is_empty() {
@@ -2214,6 +2221,37 @@ mod tests {
     }
 
     #[test]
+    fn authored_word_art_warp_effect_combinations_survive_two_docx_round_trips() {
+        for warp in [WordArtWarp::None, WordArtWarp::CurveUp, WordArtWarp::CurveDown, WordArtWarp::Wave, WordArtWarp::Inflate, WordArtWarp::Deflate] {
+            for effects in 0..32 {
+                let outline = (effects & 1 != 0).then(|| ColorName("#162E40".into()));
+                let art = WordArt {
+                    fill: ColorName("#1848A0".into()),
+                    outline_width: if outline.is_some() { 2. } else { 0. },
+                    outline,
+                    shadow: effects & 2 != 0,
+                    font_size: 48.,
+                    gradient: (effects & 4 != 0).then(|| ColorName("#CA3465".into())),
+                    warp,
+                    warp_amount: (warp != WordArtWarp::None).then_some(0.15),
+                    warp_shift: if warp == WordArtWarp::Wave { 0.05 } else { 0. },
+                    glow: (effects & 8 != 0).then(|| ColorName("#8CAAEE".into())),
+                    reflection: effects & 16 != 0,
+                };
+                let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(TextBox { word_art: Some(art.clone()), ..Default::default() }), RichText::plain("editable WordArt"))], ..Default::default() };
+                let mut bytes = export(&doc, &Options::default()).bytes;
+                for pass in 0..2 {
+                    let back = import(&bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("warp={warp:?} effects={effects} pass={pass}: {error}"));
+                    let BlockKind::TextBox(textbox) = &back.doc.blocks[0].kind else { panic!("textbox missing") };
+                    assert_eq!(textbox.word_art.as_ref(), Some(&art), "warp={warp:?} effects={effects} pass={pass}");
+                    assert_eq!(back.doc.blocks[0].text.plain_text(), "editable WordArt");
+                    bytes = export(&back.doc, &Options::default()).bytes;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn word_art_named_ink_agrees_with_native_color() {
         for name in ["blue","purple","orange","#123456","invalid"] {
             assert_eq!(color_hex(name),hex6(crate::wordart::ink(name))); assert_eq!(crate::wordart::ink(name).a,1.);
@@ -2267,7 +2305,7 @@ mod tests {
             </Relationships>"#),
             ("word/header1.xml", r#"<?xml version="1.0"?><w:hdr xmlns:w="x"><w:p><w:r><w:t>奇数页眉</w:t></w:r></w:p></w:hdr>"#),
             ("word/header2.xml", r#"<?xml version="1.0"?><w:hdr xmlns:w="x"><w:p><w:r><w:t>偶数页眉</w:t></w:r></w:p></w:hdr>"#),
-            ("word/document.xml", r#"<?xml version="1.0"?><w:document xmlns:w="x"><w:body>
+            ("word/document.xml", r#"<?xml version="1.0"?><w:document xmlns:w="x" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
                 <w:p><w:r><w:t>正文</w:t></w:r></w:p>
                 <w:sectPr><w:headerReference w:type="default" r:id="rId1"/><w:headerReference w:type="even" r:id="rId2"/></w:sectPr>
             </w:body></w:document>"#),
@@ -2377,7 +2415,7 @@ mod tests {
                 <Relationship Id="rId1" Type="x" Target="header2.xml"/>
             </Relationships>"#),
             ("word/header2.xml", r#"<?xml version="1.0"?><w:hdr xmlns:w="x"><w:p><w:r><w:t>偶数页眉</w:t></w:r></w:p></w:hdr>"#),
-            ("word/document.xml", r#"<?xml version="1.0"?><w:document xmlns:w="x"><w:body>
+            ("word/document.xml", r#"<?xml version="1.0"?><w:document xmlns:w="x" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
                 <w:p><w:pPr><w:sectPr><w:headerReference w:type="even" r:id="rId1"/><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr><w:r><w:t>第一节</w:t></w:r></w:p>
                 <w:p><w:r><w:t>第二节</w:t></w:r></w:p>
                 <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
