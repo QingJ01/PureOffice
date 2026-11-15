@@ -2394,6 +2394,27 @@ mod word_art_preflight_tests {
         })
     }
 
+    fn assert_wordart_docx_size_round_trips(half_points: u32, expected: f32) {
+        let mut current = rewrite_main(&authored_docx(crate::model::WordArtWarp::None, false), |xml| {
+            replace_once(xml, "<w:sz w:val=\"72\"/>", &format!("<w:sz w:val=\"{half_points}\"/>"));
+            replace_once(xml, "<w:szCs w:val=\"72\"/>", &format!("<w:szCs w:val=\"{half_points}\"/>"));
+        });
+        for pass in 0..2 {
+            let imported = super::import(&current, &ImportOptions::default()).unwrap_or_else(|error| panic!("w:sz={half_points} pass={pass}: {error}"));
+            let BlockKind::TextBox(textbox) = &imported.doc.blocks[0].kind else { panic!("textbox missing") };
+            let art = textbox.word_art.as_ref().expect("WordArt missing");
+            assert_eq!(art.font_size, expected, "w:sz={half_points} pass={pass}");
+            let canonical = crate::docxml::serialize(&imported.doc);
+            assert!(canonical.contains(&format!("art-size=\"{expected}\"")), "{canonical}");
+            let reopened = crate::docxml::parse(&canonical).unwrap_or_else(|error| panic!("w:sz={half_points} pass={pass} DocxXML: {error}; {canonical}"));
+            assert_eq!(crate::docxml::serialize(&reopened), canonical);
+            current = export(&reopened, &Options::default()).bytes;
+        }
+        let reopened = super::import(&current, &ImportOptions::default()).unwrap_or_else(|error| panic!("w:sz={half_points} final DOCX reopen: {error}"));
+        let BlockKind::TextBox(textbox) = &reopened.doc.blocks[0].kind else { panic!("textbox missing") };
+        assert_eq!(textbox.word_art.as_ref().unwrap().font_size, expected);
+    }
+
     fn assert_preflight_unsupported(bytes: &[u8]) {
         let package = Package::read(bytes).unwrap();
         let main = package.main_part().unwrap();
@@ -2703,6 +2724,16 @@ mod word_art_preflight_tests {
         let bytes = with_w14_checkbox(&authored_docx(crate::model::WordArtWarp::Wave, false));
         let imported = super::import(&bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("checkbox WordArt document rejected: {error}"));
         assert!(imported.doc.blocks.iter().any(|block| matches!(&block.kind, BlockKind::TextBox(textbox) if textbox.word_art.is_some())));
+    }
+
+    #[test]
+    fn wordart_docx_minimum_size_round_trips_through_docxml() {
+        assert_wordart_docx_size_round_trips(2, 2. / 1.5);
+    }
+
+    #[test]
+    fn wordart_docx_maximum_size_round_trips_through_docxml() {
+        assert_wordart_docx_size_round_trips(3276, 3276. / 1.5);
     }
 
     #[test]

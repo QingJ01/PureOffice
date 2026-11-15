@@ -944,6 +944,12 @@ fn validate_wordart_attributes(e: &Element) -> Result<()> {
             .ok_or_else(|| anyhow!("艺术字数值无效或超出支持范围 / Invalid or out-of-range WordArt number: {name}={raw}"))?;
         Ok(Some(value))
     }
+    fn art_size(e: &Element) -> Result<Option<f32>> {
+        let Some(raw) = e.attr("art-size") else { return Ok(None); };
+        let value = parse_px(raw).filter(|value| value.is_finite() && (*value >= 2. / 1.5 || *value == 1.333_f32) && *value <= 3276. / 1.5)
+            .ok_or_else(|| anyhow!("艺术字数值无效或超出支持范围 / Invalid or out-of-range WordArt number: art-size={raw}"))?;
+        Ok(Some(value))
+    }
     let art_attrs: Vec<_> = e.attrs.iter().filter(|(name, _)| name.starts_with("art-")).collect();
     for (name, _) in &art_attrs {
         if !ATTRS.contains(&name.as_str()) {
@@ -972,7 +978,7 @@ fn validate_wordart_attributes(e: &Element) -> Result<()> {
         }
     }
     number(e, "art-outline-width", 0., u32::MAX as f32 / 9525.)?;
-    number(e, "art-size", 2. / 1.5, 3276. / 1.5)?;
+    art_size(e)?;
     let amount = number(e, "art-warp-amount", 0., i32::MAX as f32 / 100000.)?;
     let shift = number(e, "art-warp-shift", i32::MIN as f32 / 100000., i32::MAX as f32 / 100000.)?;
     let warp = e.attr("art-warp").and_then(WordArtWarp::of).unwrap_or_default();
@@ -1271,7 +1277,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 if let Some(c) = &art.outline {
                     s.push_str(&format!(" art-outline=\"{}\"", esc_attr(&c.0)));
                 }
-                s.push_str(&format!(" art-outline-width=\"{}\" art-shadow=\"{}\" art-size=\"{}\"", fmt_num(art.outline_width), art.shadow, fmt_num(art.font_size)));
+                s.push_str(&format!(" art-outline-width=\"{}\" art-shadow=\"{}\" art-size=\"{}\"", fmt_num(art.outline_width), art.shadow, fmt_art_size(art.font_size)));
                 if let Some(c)=&art.gradient {s.push_str(&format!(" art-gradient=\"{}\"",esc_attr(&c.0)));}
                 if art.warp!=WordArtWarp::None {s.push_str(&format!(" art-warp=\"{}\"",art.warp.name()));}
                 if let Some(a)=art.warp_amount {s.push_str(&format!(" art-warp-amount=\"{a}\""));}
@@ -1320,6 +1326,8 @@ fn parse_crop(v: &str) -> Option<[f32; 4]> {
 fn fmt_num(v: f32) -> String {
     if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{}", (v * 1000.0).round() / 1000.0) }
 }
+
+fn fmt_art_size(v: f32) -> String { v.to_string() }
 
 fn write_table(t: &Table, s: &mut String, depth: usize) {
     s.push_str("<table>\n");
@@ -1847,6 +1855,7 @@ mod tests {
             "<text-box art-outline=\"blue\"/>",
             "<text-box art-fill=\"red\" art-warp=\"textUnknown\"/>",
             "<text-box art-fill=\"red\" art-outline-width=\"NaN\"/>",
+            "<text-box art-fill=\"red\" art-size=\"NaN\"/>",
             "<text-box art-fill=\"red\" art-size=\"Inf\"/>",
             "<text-box art-fill=\"red\" art-warp=\"textWave1\" art-warp-amount=\"NaN\"/>",
             "<text-box art-fill=\"red\" art-warp=\"textWave1\" art-warp-shift=\"-Inf\"/>",
@@ -1854,7 +1863,7 @@ mod tests {
         ] {
             assert!(parse(xml).is_err(), "accepted {xml}");
         }
-        for size in ["1.3333332", "2184.1"] {
+        for size in ["1.3333332", "1.3331", "2184.1"] {
             let xml = format!("<text-box art-fill=\"red\" art-size=\"{size}\"/>");
             assert!(parse(&xml).is_err(), "accepted {xml}");
         }
@@ -1862,6 +1871,10 @@ mod tests {
             let xml = format!("<text-box art-fill=\"red\" art-size=\"{size}\"/>");
             assert!(parse(&xml).is_ok(), "rejected {xml}");
         }
+        let legacy = parse("<text-box art-fill=\"red\" art-size=\"1.333\"/>").unwrap();
+        let legacy_xml = serialize(&legacy);
+        assert!(legacy_xml.contains("art-size=\"1.333\""), "{legacy_xml}");
+        assert_eq!(serialize(&parse(&legacy_xml).unwrap()), legacy_xml);
         let canonical = "<title></title>\n<text-box art-fill=\"red\" art-warp=\"textWave1\" art-warp-amount=\"0.15\" art-warp-shift=\"0.05\">A</text-box>\n";
         let doc = parse(canonical).unwrap();
         assert_eq!(serialize(&parse(&serialize(&doc)).unwrap()), serialize(&doc));
