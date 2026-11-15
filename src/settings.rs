@@ -111,6 +111,29 @@ pub fn prefs() -> Preferences {
     PREFS.read().unwrap().clone().unwrap_or_default()
 }
 
+#[cfg(test)]
+pub(crate) struct TestPreferencesGuard(Option<Preferences>);
+
+#[cfg(test)]
+pub(crate) fn test_preferences_guard() -> TestPreferencesGuard {
+    let mut prefs=PREFS.write().unwrap();
+    let previous=prefs.clone();
+    if prefs.is_none() {
+        let mut current=Preferences::default();
+        current.feishu=FEISHU.load(Ordering::Relaxed);
+        current.english=ENGLISH.load(Ordering::Relaxed);
+        current.motion=if MOTION_HIGH.load(Ordering::Relaxed) {"high"} else {""}.into();
+        current.appearance=if theme::dark() {"dark"} else {"light"}.into();
+        *prefs=Some(current);
+    }
+    TestPreferencesGuard(previous)
+}
+
+#[cfg(test)]
+impl Drop for TestPreferencesGuard {
+    fn drop(&mut self) { *PREFS.write().unwrap()=self.0.take(); }
+}
+
 pub(crate) fn save(p: &Preferences) -> anyhow::Result<()> {
     use std::io::Write;
     let root = crate::store::Store::root_dir();

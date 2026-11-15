@@ -16,7 +16,9 @@ mod chrome;
 mod focus;
 pub(crate) use focus::{restore_editor_focus,restore_editor_focus_if_orphaned};
 mod handle;
-pub use handle::{Doc, DocHandle, open_doc};
+pub use handle::{Doc, DocHandle};
+#[allow(unused_imports)]
+pub use handle::open_doc;
 #[allow(dead_code)]
 mod stub;
 #[allow(unused_imports)]
@@ -832,9 +834,11 @@ impl OfficeWindow {
     }
 
     fn open_plain_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        push_recent(&path);
-        self.recent = recent_docs();
-        self.add_tab(DocOpen::File(path), window, cx);
+        if self.add_tab(DocOpen::File(path.clone()), window, cx) {
+            push_recent(&path);
+            self.recent = recent_docs();
+            cx.notify();
+        }
     }
 
     fn password_field(window: &mut Window, cx: &mut Context<Self>, placeholder: &'static str) -> Entity<crate::input::TextField> {
@@ -916,9 +920,11 @@ impl OfficeWindow {
                 match result {
                     Ok((plain, kind, family, origin)) => {
                         w.unlock = None;
-                        push_recent(&path);
-                        w.recent = recent_docs();
-                        w.add_tab(DocOpen::DecryptedFile { path, bytes: Arc::new(plain), kind, family, origin }, window, cx);
+                        if w.add_tab(DocOpen::DecryptedFile { path: path.clone(), bytes: Arc::new(plain), kind, family, origin }, window, cx) {
+                            push_recent(&path);
+                            w.recent = recent_docs();
+                            cx.notify();
+                        }
                         w.open_next(window,cx);
                     }
                     Err(pureoffice_opc::crypto::CryptoError::Cancelled) => {}
@@ -1257,8 +1263,11 @@ impl OfficeWindow {
         cx.notify();
     }
 
-    fn add_tab(&mut self, open: DocOpen, window: &mut Window, cx: &mut Context<Self>) {
-        let view = open_doc(open.family(), &open, window, cx);
+    fn add_tab(&mut self, open: DocOpen, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let view = match handle::open_doc_checked(open.family(), &open, window, cx) {
+            Ok(view)=>view,
+            Err(error)=>{ self.show_toast(error.into(),cx);return false; }
+        };
         let sub = view.subscribe(window, cx);
         let backup_id = match &open {
             DocOpen::Backup(m, _) => m.id.clone(),
@@ -1269,6 +1278,7 @@ impl OfficeWindow {
         let handle = self.tabs[self.tabs.len() - 1].view.focus_handle(cx);
         window.focus(&handle);
         cx.notify();
+        true
     }
 
     /// (Re)arm the 30s auto-backup for the focused tab (feature-map §5:
@@ -2159,6 +2169,130 @@ mod open_request_tests {
         assert!(requests.is_current(current));
         assert_eq!(requests.paths.pop_front(),Some(PathBuf::from("replacement.xlsx")));
         assert!(requests.paths.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod open_failure_atomicity_tests {
+    use super::OfficeWindow;
+    use crate::model::{Block,Document};
+    use crate::writer::WriterView;
+    use gpui::TestAppContext;
+    use std::path::PathBuf;
+
+    struct Fixtures(PathBuf);
+
+    impl Fixtures {
+        fn new()->Self {
+            let path=std::env::temp_dir().join(format!("pureoffice-open-{}",uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn write(&self,name:&str,bytes:&[u8])->PathBuf {
+            let path=self.0.join(name);
+            std::fs::write(&path,bytes).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Fixtures {
+        fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn docx(text:&str)->Vec<u8> {
+        let doc=Document {blocks:vec![Block::text(text)],..Default::default()};
+        crate::docx::export(&doc,&crate::docx::Options::default()).bytes
+    }
+
+    fn unsupported_docx()->Vec<u8> {
+        let mut package=pureoffice_opc::Package::read(&docx("unsupported import")).unwrap();
+        let mut xml=package.text("word/document.xml").unwrap();
+        if !xml.contains("xmlns:w14=") {
+            xml=xml.replacen("<w:document","<w:document xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\"",1);
+        }
+        let marker="<w:p><w:r><w:rPr><w14:futureEffect/></w:rPr><w:t>unsupported</w:t></w:r></w:p>";
+        assert!(xml.contains("</w:body>"));
+        xml=xml.replace("</w:body>",&format!("{marker}</w:body>"));
+        package.put("word/document.xml",xml.into_bytes(),Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"));
+        package.write()
+    }
+
+    fn active_id(office:&OfficeWindow)->Option<gpui::EntityId> {
+        office.active.map(|ix|office.tabs[ix].view.view().entity_id())
+    }
+
+    #[gpui::test]
+    fn failed_writer_open_preserves_dirty_tab_and_success_still_opens(cx:&mut TestAppContext) {
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let unsupported_bytes=unsupported_docx();
+        let unsupported_error=match crate::docx::import(&unsupported_bytes,&crate::docx::ImportOptions::default()) {Ok(_)=>panic!("fixture must be unsupported"),Err(error)=>error.to_string()};
+        let unsupported=fixtures.write("unsupported.docx",&unsupported_bytes);
+        let malformed=fixtures.write("malformed.docxxml",b"<document><broken>");
+        let malformed_error=match crate::docxml::parse("<document><broken>") {Ok(_)=>panic!("fixture must be malformed"),Err(error)=>error.to_string()};
+        let successful=fixtures.write("success.docx",&docx("successful import"));
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app| {
+            office.update(app,|w,cx|w.new_doc(window,cx));
+            window.draw(app).clear();
+        });
+        let original=cx.update(|_,app|office.read(app).tabs[0].view.view().downcast::<WriterView>().unwrap());
+        cx.update(|_,app|original.update(app,|view,_|{
+            view.core.doc=Document {blocks:vec![Block::text("dirty original")],..Default::default()};
+            view.dirty_flag.set(true);
+        }));
+        let original_id=cx.update(|_,app|active_id(office.read(app)).unwrap());
+        let original_focus=cx.update(|_,app|original.read(app).focus.clone());
+
+        for (path,expected_error) in [(unsupported,unsupported_error),(malformed,malformed_error)] {
+            cx.update(|window,app| {
+                office.update(app,|w,cx|w.open_path(path,window,cx));
+                window.draw(app).clear();
+                let state=office.read(app);
+                assert_eq!(state.tabs.len(),1);
+                assert_eq!(state.active,Some(0));
+                assert_eq!(active_id(state),Some(original_id));
+                assert!(state.tabs[0].view.dirty(app));
+                assert_eq!(state.toast.borrow().as_ref().map(|(message,_)|message.to_string()),Some(expected_error.clone()));
+                assert!(original_focus.is_focused(window));
+                assert_eq!(original.read(app).core.doc.blocks[0].text.text,"dirty original");
+            });
+        }
+
+        cx.update(|window,app| {
+            office.update(app,|w,cx|w.open_path(successful,window,cx));
+            window.draw(app).clear();
+            let state=office.read(app);
+            assert_eq!(state.tabs.len(),2);
+            assert_eq!(state.active,Some(1));
+            assert_ne!(active_id(state),Some(original_id));
+            assert!(state.tabs[0].view.dirty(app));
+            assert_eq!(original.read(app).core.doc.blocks[0].text.text,"dirty original");
+            let opened=state.tabs[1].view.view().downcast::<WriterView>().unwrap();
+            assert!(opened.read(app).core.doc.blocks[0].text.text.contains("successful import"));
+            assert!(opened.read(app).focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn failed_initial_writer_open_leaves_home_without_a_tab(cx:&mut TestAppContext) {
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let unsupported_bytes=unsupported_docx();
+        let expected_error=match crate::docx::import(&unsupported_bytes,&crate::docx::ImportOptions::default()) {Ok(_)=>panic!("fixture must be unsupported"),Err(error)=>error.to_string()};
+        let unsupported=fixtures.write("unsupported.docx",&unsupported_bytes);
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        let home_focus=cx.update(|_,app|office.read(app).focus.clone());
+        cx.update(|window,app| {
+            office.update(app,|w,cx|w.open_path(unsupported,window,cx));
+            window.draw(app).clear();
+            let state=office.read(app);
+            assert!(state.tabs.is_empty());
+            assert_eq!(state.active,None);
+            assert_eq!(state.toast.borrow().as_ref().map(|(message,_)|message.to_string()),Some(expected_error.clone()));
+            assert!(home_focus.is_focused(window));
+        });
     }
 }
 

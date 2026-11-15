@@ -53,22 +53,13 @@ impl WriterView {
                 (doc, None, template_meta(id).page_setup)
             }
             DocOpen::File(_) | DocOpen::DecryptedFile { .. } => {
-                let (p,opened) = match crate::office::read_docopen_file(open) {
-                    Ok(pair) => pair,
-                    Err(e) => { let mut v=Self::build(Document::default(),None,PageSetup::default(),window,cx); v.toast(&e.to_string()); return v; }
-                };
-                match open_path(&p,&opened) {
-                    Ok((doc,setup,keep,source))=>{
-                        let mut v=Self::build(doc,keep.then(||p.clone()),setup,window,cx); v.source_package=source;
-                        v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
-                        if !keep { v.origin=Some(p.clone()); v.dirty_flag.set(true); }
-                        if opened.protected_origin.is_some() { v.toast(crate::crypt::opened_note()); }
-                        else if v.macro_document() { v.toast(crate::settings::tr("宏已保留，但不会运行；保存使用 .docm", "VBA is preserved, never executed; save as .docm")); }
-                        else if !keep { v.toast(crate::settings::tr("已打开副本；保存不会覆盖源模板或兼容格式", "Opened a copy; saving will not overwrite the source template or compatibility file")); }
-                        return v;
-                    }
+                match Self::prepare_file_open(open) {
+                    Ok(prepared)=>return Self::from_prepared_file(prepared,window,cx),
                     Err(e)=>{
-                        let mut v=Self::build(Document::default(),None,PageSetup::default(),window,cx); v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone()); v.toast(&e); return v;
+                        let mut v=Self::build(Document::default(),None,PageSetup::default(),window,cx);
+                        v.protection=crate::crypt::ProtectionState::opened(e.protected_origin);
+                        v.toast(&e.message);
+                        return v;
                     }
                 }
             }
@@ -640,6 +631,38 @@ pub(crate) fn media_root() -> PathBuf {
 /// macro templates).
 /// (document, page setup, saves as itself, source package, was decrypted).
 type OpenedWriter=(Document,PageSetup,bool,Option<pureoffice_opc::Package>);
+
+pub(crate) struct PreparedWriterFile {
+    path: PathBuf,
+    opened: crate::crypt::OpenedBytes,
+    imported: OpenedWriter,
+}
+
+pub(crate) struct WriterOpenError {
+    pub message: String,
+    protected_origin: Option<crate::crypt::FileIdentity>,
+}
+
+impl WriterView {
+    pub(crate) fn prepare_file_open(open:&DocOpen)->Result<PreparedWriterFile,WriterOpenError> {
+        let (path,opened)=crate::office::read_docopen_file(open).map_err(|e|WriterOpenError {message:e.to_string(),protected_origin:None})?;
+        let imported=open_path(&path,&opened).map_err(|message|WriterOpenError {message,protected_origin:opened.protected_origin.clone()})?;
+        Ok(PreparedWriterFile {path,opened,imported})
+    }
+
+    pub(crate) fn from_prepared_file(prepared:PreparedWriterFile,window:&mut Window,cx:&mut Context<Self>)->Self {
+        let PreparedWriterFile {path,opened,imported:(doc,setup,keep,source)}=prepared;
+        let mut v=Self::build(doc,keep.then(||path.clone()),setup,window,cx);
+        v.source_package=source;
+        v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
+        if !keep { v.origin=Some(path);v.dirty_flag.set(true); }
+        if opened.protected_origin.is_some() { v.toast(crate::crypt::opened_note()); }
+        else if v.macro_document() { v.toast(crate::settings::tr("宏已保留，但不会运行；保存使用 .docm", "VBA is preserved, never executed; save as .docm")); }
+        else if !keep { v.toast(crate::settings::tr("已打开副本；保存不会覆盖源模板或兼容格式", "Opened a copy; saving will not overwrite the source template or compatibility file")); }
+        v
+    }
+}
+
 fn open_path(path: &std::path::Path, opened: &crate::crypt::OpenedBytes) -> Result<OpenedWriter,String> {
     use pureoffice_opc::FileKind as K;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
