@@ -2,6 +2,8 @@ use crate::smartart::{Connection, Frame, Layout, SmartArt,Style};
 use crate::{DiagramPart, DiagramParts, ForeignSmartArtLabel, ForeignSmartArtText, ForeignTextSpan, Shape};
 use pureoffice_opc::xml;
 use quick_xml::{Reader,events::Event};
+use quick_xml::name::ResolveResult;
+use quick_xml::reader::NsReader;
 #[cfg(test)]
 use pureoffice_opc::xml::Node;
 use pureoffice_opc::{Package, REL, Rel, next_rel_id};
@@ -142,8 +144,47 @@ fn bounded_xml(raw:&str,root_name:&str,required_ns:&[(&str,&str)],allow_optional
 }
 
 fn bounded_xml_loose(raw:&str,root_name:&str)->bool{
-    if raw.len()>MAX_NATIVE_XML_BYTES{return false;}let mut reader=Reader::from_str(raw);reader.config_mut().check_end_names=true;let mut depth=0usize;let mut root_seen=false;let mut root_closed=false;let mut nodes=0usize;let mut namespaces=HashMap::new();let mut v2_extensions=0usize;let mut v2_models=0usize;
-    loop{match reader.read_event(){Ok(Event::Start(e))=>if !scan_element(&e,false,root_name,None,false,false,&mut depth,&mut root_seen,&mut root_closed,&mut nodes,&mut namespaces,&mut v2_extensions,&mut v2_models){return false;},Ok(Event::Empty(e))=>if !scan_element(&e,true,root_name,None,false,false,&mut depth,&mut root_seen,&mut root_closed,&mut nodes,&mut namespaces,&mut v2_extensions,&mut v2_models){return false;},Ok(Event::End(_))=>{if depth==0{return false;}depth-=1;if depth==0{root_closed=true;}},Ok(Event::Text(text))=>{let Ok(text)=text.unescape()else{return false;};if depth==0&&!text.trim().is_empty(){return false;}},Ok(Event::CData(text))=>{let bytes:&[u8]=text.as_ref();if depth==0&&!bytes.iter().all(|byte|byte.is_ascii_whitespace()){return false;}},Ok(Event::DocType(_))=>return false,Ok(Event::Eof)=>return depth==0&&root_seen&&root_closed,Ok(_)=>{},Err(_)=>return false}}
+    if raw.len()>MAX_NATIVE_XML_BYTES{return false;}
+    let Some((root_prefix,root_local))=root_name.split_once(':')else{return false;};let root_uri=match root_prefix{"dsp"=>DSP,"dgm"=>DGM,_=>return false};
+    let mut reader=NsReader::from_str(raw);reader.config_mut().check_end_names=true;
+    let mut depth=0usize;let mut root_seen=false;let mut root_closed=false;let mut nodes=0usize;
+    loop{match reader.read_event(){
+        Ok(Event::Start(e))=>{
+            if root_closed||depth==0&&root_seen{return false;}
+            let (namespace,local)=reader.resolve_element(e.name());let ResolveResult::Bound(namespace)=namespace else{return false;};
+            if namespace.as_ref().is_empty()||depth==0&&(namespace.as_ref()!=root_uri.as_bytes()||local.as_ref()!=root_local.as_bytes()){return false;}
+            let mut expanded_attributes=HashSet::new();
+            for attr in e.attributes().with_checks(true){let Ok(attr)=attr else{return false;};let key=attr.key.as_ref();
+                if key!=b"xmlns"&&!key.starts_with(b"xmlns:"){
+                    let (namespace,local)=reader.resolve_attribute(attr.key);let uri=match namespace{ResolveResult::Bound(namespace)=>namespace.as_ref().to_vec(),ResolveResult::Unbound if !key.contains(&b':')=>Vec::new(),_=>return false};
+                    if !expanded_attributes.insert((uri,local.as_ref().to_vec())){return false;}
+                }
+                if attr.unescape_value().is_err(){return false;}
+            }
+            root_seen=true;nodes+=1;if nodes>MAX_WALK_NODES{return false;}depth+=1;if depth>MAX_WALK_DEPTH{return false;}
+        },
+        Ok(Event::Empty(e))=>{
+            if root_closed||depth==0&&root_seen{return false;}
+            let (namespace,local)=reader.resolve_element(e.name());let ResolveResult::Bound(namespace)=namespace else{return false;};
+            if namespace.as_ref().is_empty()||depth==0&&(namespace.as_ref()!=root_uri.as_bytes()||local.as_ref()!=root_local.as_bytes()){return false;}
+            let mut expanded_attributes=HashSet::new();
+            for attr in e.attributes().with_checks(true){let Ok(attr)=attr else{return false;};let key=attr.key.as_ref();
+                if key!=b"xmlns"&&!key.starts_with(b"xmlns:"){
+                    let (namespace,local)=reader.resolve_attribute(attr.key);let uri=match namespace{ResolveResult::Bound(namespace)=>namespace.as_ref().to_vec(),ResolveResult::Unbound if !key.contains(&b':')=>Vec::new(),_=>return false};
+                    if !expanded_attributes.insert((uri,local.as_ref().to_vec())){return false;}
+                }
+                if attr.unescape_value().is_err(){return false;}
+            }
+            root_seen=true;nodes+=1;if nodes>MAX_WALK_NODES{return false;}
+            if depth==0{root_closed=true;}
+        },
+        Ok(Event::End(_))=>{if depth==0{return false;}depth-=1;if depth==0{root_closed=true;}},
+        Ok(Event::Text(text))=>{let Ok(text)=text.unescape()else{return false;};if depth==0&&!text.trim().is_empty(){return false;}},
+        Ok(Event::CData(text))=>{let bytes:&[u8]=text.as_ref();if depth==0&&!bytes.iter().all(|byte|byte.is_ascii_whitespace()){return false;}},
+        Ok(Event::DocType(_))=>return false,
+        Ok(Event::Eof)=>return depth==0&&root_seen&&root_closed,
+        Ok(_)=>{},Err(_)=>return false
+    }}
 }
 
 fn parse_bounded(raw:&str,root_name:&str,required_ns:&[(&str,&str)],allow_optional_po:bool,require_v2:bool)->Option<xml::Node>{bounded_xml(raw,root_name,required_ns,allow_optional_po,require_v2).then(||xml::parse(raw)).flatten()}
@@ -636,6 +677,26 @@ mod native_xml_scan_tests {
         let valid=format!(r#"<dgm:dataModel xmlns:dgm="{DGM}" xmlns:a="{A}" xmlns:dsp="{DSP}" xmlns:po="{V2_EXT_URI}"><dgm:extLst><dgm:ext uri="{V2_EXT_URI}"><po:smartArt version="2"/></dgm:ext></dgm:extLst></dgm:dataModel>"#);let namespaces=[("dgm",DGM),("a",A),("dsp",DSP),("po",V2_EXT_URI)];assert!(bounded_xml(&valid,"dgm:dataModel",&namespaces,false,true));assert!(!bounded_xml(&valid.replace("version=\"2\"","version=\"3\""),"dgm:dataModel",&namespaces,false,true));assert!(!bounded_xml(&valid.replace(V2_EXT_URI,"urn:wrong"),"dgm:dataModel",&namespaces,false,true));assert!(!bounded_xml(&valid.replace("</dgm:dataModel>",&format!("</dgm:dataModel>{valid}")),"dgm:dataModel",&namespaces,false,true));
         let duplicate=valid.replace("</dgm:extLst>",&format!("<dgm:ext uri=\"{V2_EXT_URI}\"><po:smartArt version=\"2\"/></dgm:ext></dgm:extLst>"));assert!(!bounded_xml(&duplicate,"dgm:dataModel",&namespaces,false,true));let doctype=valid.replace("<dgm:dataModel","<!DOCTYPE dgm:dataModel [<!ENTITY x \"x\">]><dgm:dataModel");assert!(!bounded_xml(&doctype,"dgm:dataModel",&namespaces,false,true));
         let depth=MAX_WALK_DEPTH+2;let deep=format!(r#"<dgm:dataModel xmlns:dgm="{DGM}" xmlns:a="{A}" xmlns:dsp="{DSP}" xmlns:po="{V2_EXT_URI}"><dgm:extLst>{}<dgm:ext uri="{V2_EXT_URI}"><po:smartArt version="2"/></dgm:ext>{}</dgm:extLst></dgm:dataModel>"#,"<dgm:n>".repeat(depth),"</dgm:n>".repeat(depth));assert!(!bounded_xml(&deep,"dgm:dataModel",&namespaces,false,true));let many=format!(r#"<dgm:dataModel xmlns:dgm="{DGM}" xmlns:a="{A}" xmlns:dsp="{DSP}" xmlns:po="{V2_EXT_URI}">{}<dgm:extLst><dgm:ext uri="{V2_EXT_URI}"><po:smartArt version="2"/></dgm:ext></dgm:extLst></dgm:dataModel>"#,"<dgm:n/>".repeat(MAX_WALK_NODES));assert!(!bounded_xml(&many,"dgm:dataModel",&namespaces,false,true));assert!(!bounded_xml(&format!("{valid}{}"," ".repeat(MAX_NATIVE_XML_BYTES)),"dgm:dataModel",&namespaces,false,true));
+    }
+}
+
+#[cfg(test)]
+mod foreign_xml_scan_tests {
+    use super::{bounded_xml_loose,MAX_NATIVE_XML_BYTES,MAX_WALK_DEPTH,MAX_WALK_NODES,DSP};
+
+    #[test]
+    fn foreign_xml_scan_keeps_root_and_resource_limits(){
+        let valid=format!(r#"<dsp:drawing xmlns:dsp="{DSP}"><dsp:spTree/></dsp:drawing>"#);assert!(bounded_xml_loose(&valid,"dsp:drawing"));assert!(!bounded_xml_loose(&valid.replace(DSP,"urn:wrong"),"dsp:drawing"));
+        let unbound=format!(r#"<dsp:drawing xmlns:dsp="{DSP}"><missing:sp/></dsp:drawing>"#);assert!(!bounded_xml_loose(&unbound,"dsp:drawing"));let doctype=format!(r#"<!DOCTYPE dsp:drawing [<!ENTITY x "x">]>{valid}"#);assert!(!bounded_xml_loose(&doctype,"dsp:drawing"));
+        let deep=format!(r#"<dsp:drawing xmlns:dsp="{DSP}">{}</dsp:drawing>"#,"<dsp:n>".repeat(MAX_WALK_DEPTH));assert!(!bounded_xml_loose(&deep,"dsp:drawing"));let many=format!(r#"<dsp:drawing xmlns:dsp="{DSP}">{}{}</dsp:drawing>"#,"<dsp:n/>".repeat(MAX_WALK_NODES),"");assert!(!bounded_xml_loose(&many,"dsp:drawing"));assert!(!bounded_xml_loose(&format!("{valid}{}"," ".repeat(MAX_NATIVE_XML_BYTES)),"dsp:drawing"));
+    }
+
+    #[test]
+    fn foreign_xml_scan_checks_namespace_rebinding_and_expanded_attribute_names(){
+        let rebound=format!(r#"<dsp:drawing xmlns:dsp="{DSP}" xmlns:a="urn:outer"><dsp:sp a:value="outer"/><dsp:sp xmlns:a="urn:inner" a:value="inner"><dsp:sp a:value="inner-child"/></dsp:sp><dsp:sp a:value="outer-again"/></dsp:drawing>"#);assert!(bounded_xml_loose(&rebound,"dsp:drawing"));
+        let unbound_attribute=format!(r#"<dsp:drawing xmlns:dsp="{DSP}" missing:value="x"/>"#);assert!(!bounded_xml_loose(&unbound_attribute,"dsp:drawing"));
+        let duplicate_expanded=format!(r#"<dsp:drawing xmlns:dsp="{DSP}" xmlns:a="urn:duplicate" xmlns:b="urn:duplicate" a:value="one" b:value="two"/>"#);assert!(!bounded_xml_loose(&duplicate_expanded,"dsp:drawing"));
+        let duplicate_qname=format!(r#"<dsp:drawing xmlns:dsp="{DSP}" xmlns:a="urn:duplicate" a:value="one" a:value="two"/>"#);assert!(!bounded_xml_loose(&duplicate_qname,"dsp:drawing"));
     }
 }
 
