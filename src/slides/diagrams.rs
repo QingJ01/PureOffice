@@ -81,7 +81,7 @@ impl SlidesView {
         if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.diagram_parts.as_ref()).and_then(|p|p.foreign_text.as_ref()).is_some_and(|text|text.editable()) { return "外来图示仅安全编辑文字；结构和布局不可转换 / Foreign diagrams support safe text editing only; structure and layout cannot be converted"; }
         match self.selected.and_then(|i|self.active_shape(i)).map(|s|&s.kind) {
             Some(Kind::Chart)=>"图表数据：首行 标题,系列名；其余行 类别,数值。点击画布保存。",
-            Some(Kind::SmartArt)=>"每行一个节点；层级图每层缩进两个空格。文字编辑仅改现有节点；请用「节点」和「连接」入口编辑结构。",
+            Some(Kind::SmartArt)=>"每行一个节点；层级图每层缩进两个空格。特殊标签用双引号，换行/回车写作 \\n / \\r；文字编辑仅改现有节点；请用「节点」和「连接」入口编辑结构。",
             _=>"",
         }
     }

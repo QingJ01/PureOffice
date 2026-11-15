@@ -177,6 +177,14 @@ fn smartart_v2_identity_frames_and_explicit_cycles_survive_two_round_trips(){
 }
 
 #[test]
+fn smartart_special_labels_survive_two_round_trips(){
+    let mut art=SmartArt::from_text(Layout::Hierarchy,"Root\n  First\n  Last").unwrap();
+    for label in ["","middle\nline","tail\n","carriage\rreturn","\ttab\t","  padded  ","\"quoted\" \\ slash",""]{art.add_node(label,Some(2)).unwrap();}
+    let expected=art.clone();let mut p=Presentation::new();let id=p.add_smart_art(0,art).unwrap();
+    for _ in 0..2{p=Presentation::open(&p.save().unwrap()).unwrap();let actual=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().smart_art.as_ref();assert_eq!(actual,Some(&expected));}
+}
+
+#[test]
 fn smartart_new_layouts_round_trip_with_exact_v2_urns(){
     for layout in [Layout::List,Layout::Grid,Layout::Radial,Layout::Pyramid]{let mut p=Presentation::new();let mut art=SmartArt::from_text(layout,"A\nB\nC").unwrap();if layout==Layout::Grid{art.set_connections(Some(vec![])).unwrap();}let id=p.add_smart_art(0,art.clone()).unwrap();let reopened=Presentation::open(&p.save().unwrap()).unwrap();let shape=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.smart_art.as_ref(),Some(&art));let parts=shape.diagram_parts.as_ref().unwrap();let layout_xml=reopened.pkg.text(&parts.layout.part).unwrap();assert!(layout_xml.contains(&format!("urn:pureoffice:smartart:v2:{}",layout.name())));assert!(layout_xml.contains("cacheLayoutOnly"));}
 }
