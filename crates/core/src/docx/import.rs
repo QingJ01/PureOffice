@@ -1558,11 +1558,14 @@ impl Imp<'_> {
         if let Some(g) = d.find("a:prstGeom") {
             tb.shape = crate::model::BoxShape::of(g.attr("prst").unwrap_or("rect"));
         }
-        if let Some(solid) = d.find("a:solidFill")
-            && tb.fill.is_none()
-            && let Some(c) = solid.find("a:srgbClr").and_then(|c| c.attr("val"))
-        {
-            tb.fill = Some(crate::model::ColorName(c.into()));
+        if let Some(sp_pr) = d.find("wps:spPr") {
+            if let Some(solid) = sp_pr.el("a:solidFill")
+                && let Some(c) = solid.find("a:srgbClr").and_then(|c| c.attr("val"))
+            {
+                tb.fill = Some(crate::model::ColorName(c.into()));
+            } else if sp_pr.el("a:noFill").is_some() {
+                tb.fill = None;
+            }
         }
         if let Some(ln) = d.find("a:ln") {
             tb.stroke_w = int(ln.attr("w")) as f32 / 12700.;
@@ -2789,6 +2792,35 @@ mod word_art_preflight_tests {
         let bytes = crate::docx::export(&ordinary, &Options::default()).bytes;
         let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
         assert!(imported.doc.blocks.iter().any(|block| block.text.plain_text() == "ordinary text"));
-        assert!(imported.doc.blocks.iter().any(|block| matches!(&block.kind, BlockKind::TextBox(textbox) if textbox.word_art.is_none())));
+        let textbox = imported.doc.blocks.iter().find_map(|block| match &block.kind {
+            BlockKind::TextBox(textbox) => Some(textbox),
+            _ => None,
+        }).unwrap();
+        assert!(textbox.word_art.is_none());
+        assert!(textbox.fill.is_none());
+        assert_eq!(textbox.stroke, Some(crate::model::ColorName("000000".into())));
+    }
+
+    #[test]
+    fn wps_no_fill_overrides_vml_fallback_fill() {
+        let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(TextBox::default()), RichText::plain("plain box"))], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let bytes = rewrite_main(&bytes, |xml| replace_once(xml, "<v:shape id=\"tb1\"", "<v:shape id=\"tb1\" fillcolor=\"#FF00FF\""));
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox) = &imported.doc.blocks[0].kind else { panic!("textbox missing") };
+        assert!(textbox.fill.is_none());
+        assert_eq!(textbox.stroke, Some(crate::model::ColorName("000000".into())));
+    }
+
+    #[test]
+    fn wps_solid_fill_overrides_vml_and_line_fills() {
+        let textbox = TextBox { fill: Some(ColorName("12AB34".into())), stroke: Some(ColorName("112233".into())), stroke_w: 1., ..Default::default() };
+        let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(textbox), RichText::plain("filled box"))], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let bytes = rewrite_main(&bytes, |xml| replace_once(xml, "fillcolor=\"#12AB34\"", "fillcolor=\"#FF00FF\""));
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox) = &imported.doc.blocks[0].kind else { panic!("textbox missing") };
+        assert_eq!(textbox.fill, Some(ColorName("12AB34".into())));
+        assert_eq!(textbox.stroke, Some(ColorName("112233".into())));
     }
 }
