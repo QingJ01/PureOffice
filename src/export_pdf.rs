@@ -890,7 +890,7 @@ mod tests {
         use pureoffice_slides::smartart::{SmartArt,Layout};
         let chart=Chart { title:"Revenue chart".into(),kind:ChartKind::Column,categories:vec!["North".into(),"South".into()],series:vec![Series { name:"Sales".into(),values:vec![Some(-5.),Some(12.)],category_formula:None,value_formula:None }],colors:vec![] };
         let mut p=Presentation::new(); p.slides[0].shapes.clear(); p.add_chart(0,chart.clone());
-        let diagram=SmartArt::from_text(Layout::Process,"Start\nFinish").unwrap(); p.add_smart_art(0,diagram);
+        let diagram=SmartArt::from_text(Layout::Process,"Start\nFinish").unwrap(); p.add_smart_art(0,diagram).unwrap();
         let mut inner=pureoffice_slides::Shape::new(100,"inner","rect",(0,0,1,1)); inner.kind=Kind::Group; inner.children=std::mem::take(&mut p.slides[0].shapes);
         let mut outer=pureoffice_slides::Shape::new(101,"outer","rect",(0,0,1,1)); outer.kind=Kind::Group; outer.children.push(inner); p.slides[0].shapes.push(outer);
         let doc=slides_doc(&p);

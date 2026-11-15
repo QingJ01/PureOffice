@@ -784,18 +784,20 @@ impl Presentation {
     }
 
     /// Insert editable native SmartArt on slide `ix`; returns its shape id.
-    pub fn add_smart_art(&mut self, ix: usize, art: smartart::SmartArt) -> u32 {
-        let slide = self.slides[ix].part.clone();
+    pub fn add_smart_art(&mut self, ix: usize, art: smartart::SmartArt) -> Result<u32,String> {
+        art.validate()?;
+        let slide = self.slides.get(ix).ok_or_else(||"SmartArt target slide does not exist".to_string())?.part.clone();
+        fn max_id(shapes:&[Shape])->u32{let mut max=1;let mut pending:Vec<_>=shapes.iter().collect();while let Some(shape)=pending.pop(){max=max.max(shape.id);pending.extend(shape.children.iter());}max}
+        let id=max_id(&self.slides[ix].shapes).checked_add(1).ok_or_else(||"Slide shape ID space is exhausted".to_string())?;
         let (x, y, w, h) = (1524000, 1524000, 6096000, 3657600);
-        let parts = smartart_ooxml::create(&mut self.pkg, &slide, &art, w, h);
-        let id = self.next_shape_id(ix);
+        let parts = smartart_ooxml::create(&mut self.pkg, &slide, &art, w, h)?;
         let mut shape = Shape::new(id, &format!("SmartArt {id}"), "rect", (x, y, w, h));
         shape.kind = Kind::SmartArt;
         shape.smart_art = Some(art);
         shape.diagram_parts = Some(parts);
         self.slides[ix].shapes.push(shape);
         self.slides[ix].dirty = true;
-        id
+        Ok(id)
     }
 
     pub fn remove_chart(&mut self, ix: usize, id: u32) -> bool {
@@ -826,6 +828,18 @@ impl Presentation {
     }
 
     pub fn save(&mut self) -> Result<Vec<u8>, String> {
+        fn validate_native(pkg:&Package,candidate:&mut Package,shapes:&[Shape])->Result<(),String>{
+            let mut pending:Vec<_>=shapes.iter().collect();
+            while let Some(shape)=pending.pop(){
+                if shape.kind==Kind::SmartArt&&shape.smart_art.is_none(){return Err("Native SmartArt is missing its model".into());}
+                if let Some(art)=&shape.smart_art{if shape.kind!=Kind::SmartArt{return Err("SmartArt model is attached to a non-SmartArt shape".into());}art.validate()?;let parts=shape.diagram_parts.as_ref().ok_or_else(||"Native SmartArt is missing its diagram parts".to_string())?;if !smartart_ooxml::valid_parts(pkg,parts){return Err("Native SmartArt diagram parts are invalid or incomplete".into());}let existing=smartart_ooxml::model(pkg,parts).ok_or_else(||"Native SmartArt diagram parts are invalid or incomplete".to_string())?;if existing!=*art{smartart_ooxml::prepare_write(candidate,parts,art,shape.w,shape.h)?;}}
+                pending.extend(shape.children.iter());
+            }
+            Ok(())
+        }
+        fn validate_native_candidate(pkg:&Package,shapes:&[Shape])->Result<(),String>{let mut pending:Vec<_>=shapes.iter().collect();while let Some(shape)=pending.pop(){if let Some(art)=&shape.smart_art{let parts=shape.diagram_parts.as_ref().ok_or_else(||"Native SmartArt is missing its diagram parts".to_string())?;if smartart_ooxml::model(pkg,parts).as_ref()!=Some(art){return Err("Native SmartArt candidate parts do not match their models".into());}}pending.extend(shape.children.iter());}Ok(())}
+        let mut native_candidate=self.pkg.clone();for slide in &self.slides{validate_native(&self.pkg,&mut native_candidate,&slide.shapes)?;}
+        for slide in &self.slides{validate_native_candidate(&native_candidate,&slide.shapes)?;}
         fn prepare(shapes: &[Shape], seen: &mut HashSet<String>, writes: &mut Vec<(String,Vec<u8>,String,Vec<u8>)>) -> Result<(),String> {
             for shape in shapes {
                 if let Some(parts)=&shape.diagram_parts
@@ -845,6 +859,7 @@ impl Presentation {
             Ok::<_,String>(writes)
         })();
         let foreign_writes=prepared?;
+        self.pkg=native_candidate;
         for (data_part,data,drawing_part,drawing) in foreign_writes {
             self.pkg.put(&data_part,data,Some("application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"));
             self.pkg.put(&drawing_part,drawing,Some("application/vnd.ms-office.drawingml.diagramDrawing+xml"));
@@ -865,22 +880,9 @@ impl Presentation {
                 write_charts(pkg, &sh.children);
             }
         }
-        fn write_smart_art(pkg: &mut Package, shapes: &mut [Shape]) {
-            for sh in shapes {
-                if let (Some(art), Some(parts)) = (&sh.smart_art, &sh.diagram_parts)
-                    && smartart_ooxml::valid_parts(pkg, parts)
-                    && smartart_ooxml::layout(pkg, parts).is_some()
-                    && smartart_ooxml::model(pkg, parts).as_ref() != Some(art)
-                {
-                    smartart_ooxml::write(pkg, parts, art, sh.w, sh.h);
-                }
-                write_smart_art(pkg, &mut sh.children);
-            }
-        }
         for s in &mut self.slides {
             s.animations.reconcile(&s.shapes);
             write_charts(&mut self.pkg, &s.shapes);
-            write_smart_art(&mut self.pkg, &mut s.shapes);
             if !s.dirty&&!s.animations.dirty {
                 continue;
             }
@@ -1339,7 +1341,7 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
                         && let Some(children) = smartart_ooxml::cache_children(&drawing, (s.x, s.y, s.w, s.h), ctx)
                     {
                         s.kind = Kind::Group;
-                        parts.foreign_text = Some(if smartart_ooxml::layout(ctx.pkg,&parts).is_none() { smartart_ooxml::foreign_text_model(ctx.pkg, &parts, &children) } else { ForeignSmartArtText::readonly("已知布局的数据模型无效，保留为只读 / supported layout data model is invalid; preserved read-only") });
+                        parts.foreign_text = Some(if let Some(reason)=smartart_ooxml::opaque_v2_reason(ctx.pkg,&parts) { ForeignSmartArtText::readonly(reason) } else if smartart_ooxml::layout(ctx.pkg,&parts).is_none() { smartart_ooxml::foreign_text_model(ctx.pkg, &parts, &children) } else { ForeignSmartArtText::readonly("已知布局的数据模型无效，保留为只读 / supported layout data model is invalid; preserved read-only") });
                         s.children = children;
                         s.diagram_parts = Some(parts);
                     }

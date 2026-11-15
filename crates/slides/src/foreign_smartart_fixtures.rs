@@ -17,7 +17,7 @@ fn cache_shape(model_id: &str, shape_id: u32, text: &str, x: i64) -> String {
 
 fn handwritten_fixture(variant: &str) -> Vec<u8> {
     let mut p=Presentation::new();
-    let id=p.add_smart_art(0,SmartArt::sample(Layout::Process));
+    let id=p.add_smart_art(0,SmartArt::sample(Layout::Process)).unwrap();
     let _=p.save().unwrap();
     let parts=p.slides[0].shapes.iter().find(|s|s.id==id).unwrap().diagram_parts.as_ref().unwrap().clone();
     let mut points=format!(r#"<dgm:pt modelId="{}" type="doc"/>"#,IDS[0]);
@@ -76,6 +76,12 @@ fn handwritten_fixture(variant: &str) -> Vec<u8> {
     }
     if variant=="cycle" { data=data.replace("</dgm:cxnLst>",&format!(r#"<dgm:cxn modelId="{{00000000-0000-0000-0000-000000000099}}" type="parOf" srcId="{}" destId="{}"/></dgm:cxnLst>"#,IDS[1],IDS[0])); }
     let drawing=format!(r#"<dsp:drawing xmlns:dsp="{DSP}" xmlns:a="{A}"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="1" name=""/><dsp:cNvGrpSpPr/><dsp:nvPr/></dsp:nvGrpSpPr><dsp:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="6096000" cy="3657600"/><a:chOff x="0" y="0"/><a:chExt cx="6096000" cy="3657600"/></a:xfrm></dsp:grpSpPr>{shapes}</dsp:spTree></dsp:drawing>"#);
+    let drawing=match variant {
+        "scoped-child-namespace"=>drawing.replacen("<a:xfrm>",&format!("<a:xfrm xmlns:a=\"{A}\">"),1),
+        "child-only-namespace"=>drawing.replace(&format!(" xmlns:a=\"{A}\""),"").replace("<dsp:grpSpPr>",&format!("<dsp:grpSpPr xmlns:a=\"{A}\">")).replace("<dsp:sp modelId=",&format!("<dsp:sp xmlns:a=\"{A}\" modelId=")),
+        "alternate-prefix"=>drawing.replace("xmlns:dsp=", "xmlns:d=").replace("dsp:","d:"),
+        _=>drawing,
+    };
     p.pkg.put(&parts.data.part,data,Some("application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"));
     p.pkg.put(&parts.layout.part,format!(r#"<dgm:layoutDef xmlns:dgm="{DGM}" uniqueId="urn:independent:vendor:timeline"><dgm:title val="Vendor Timeline"/></dgm:layoutDef>"#),Some("application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml"));
     p.pkg.put(&parts.quick_style.part,format!(r#"<dgm:styleDef xmlns:dgm="{DGM}" uniqueId="urn:independent:style"><dgm:title val="Vendor Style"/></dgm:styleDef>"#),Some("application/vnd.openxmlformats-officedocument.drawingml.diagramStyle+xml"));
@@ -187,6 +193,29 @@ fn ambiguous_foreign_smartart_is_preserved_readonly() {
         assert_eq!(p.pkg.get(&parts.data.part).unwrap(),original_data,"{variant}");
         assert_eq!(p.pkg.get(&parts.drawing.part).unwrap(),original_drawing,"{variant}");
     }
+}
+
+fn assert_foreign_smartart_drawing_cache_preserved(variant:&str) {
+    let mut p=open_variant(variant);
+    let (drawing_part,original)={let shape=diagram(&p,0);assert_eq!(shape.kind,Kind::Group,"{variant}");assert_eq!(shape.children.len(),3,"{variant}");let part=shape.diagram_parts.as_ref().unwrap().drawing.part.clone();(part.clone(),p.pkg.get(&part).unwrap().to_vec())};
+    let reopened=Presentation::open(&p.save().unwrap()).unwrap();
+    assert_eq!(diagram(&reopened,0).children.len(),3,"{variant}");
+    assert_eq!(reopened.pkg.get(&drawing_part),Some(original.as_slice()),"{variant}");
+}
+
+#[test]
+fn foreign_smartart_drawing_cache_accepts_scoped_child_namespace() {
+    assert_foreign_smartart_drawing_cache_preserved("scoped-child-namespace");
+}
+
+#[test]
+fn foreign_smartart_drawing_cache_accepts_child_only_namespace() {
+    assert_foreign_smartart_drawing_cache_preserved("child-only-namespace");
+}
+
+#[test]
+fn foreign_smartart_drawing_cache_accepts_alternate_prefix() {
+    assert_foreign_smartart_drawing_cache_preserved("alternate-prefix");
 }
 
 #[test]

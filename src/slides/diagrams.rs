@@ -28,9 +28,10 @@ impl SlidesView {
     pub fn insert_smartart(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
         self.end_edit(window,cx); if self.editing { return; }
         if self.shape_mut().is_some_and(|s|s.diagram_parts.as_ref().and_then(|p|p.foreign_text.as_ref()).is_some()) { self.note=Some("外来图示布局不可转换 / Foreign diagram layout cannot be converted".into());cx.notify();return; }
-        self.checkpoint();
-        if let Some(s)=self.shape_mut().filter(|s|s.smart_art.is_some()) { let d=s.smart_art.as_mut().unwrap(); d.layout=layout; s.dirty=true; }
-        else { self.group_stack.clear(); let mut art=SmartArt::sample(layout); art.colors=crate::charts::PALETTES[0].to_vec(); let id=self.pres.add_smart_art(self.current,art); self.selected=self.pres.slides[self.current].shapes.iter().position(|s|s.id==id); }
+        if let Some(mut art)=self.shape_mut().and_then(|s|s.smart_art.clone()) { if let Err(error)=art.set_layout(layout){self.note=Some(error.into());cx.notify();return;}
+
+            if self.shape_mut().and_then(|s|s.smart_art.as_ref())==Some(&art){return;}self.checkpoint();if let Some(s)=self.shape_mut(){s.smart_art=Some(art);s.dirty=true;} }
+        else { let mut candidate=self.pres.clone();let mut art=SmartArt::sample(layout);art.colors=crate::charts::PALETTES[0].to_vec();let id=match candidate.add_smart_art(self.current,art){Ok(id)=>id,Err(error)=>{self.note=Some(error.into());cx.notify();return;}};self.checkpoint();self.pres=candidate;self.selected=self.pres.slides[self.current].shapes.iter().position(|s|s.id==id);self.extra_sel.clear();self.group_stack.clear(); }
         self.changed(cx);
     }
     pub fn cycle_smartart_colors(&mut self,window:&mut Window,cx:&mut Context<Self>) {
@@ -77,10 +78,10 @@ impl SlidesView {
     }
     pub fn edit_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.begin_edit(window,cx); }
     pub fn diagram_hint(&self) -> &'static str {
-        if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.diagram_parts.as_ref()).and_then(|p|p.foreign_text.as_ref()).is_some_and(|text|text.editable()) { return "仅修改文字，不能增删/重排节点或改变布局"; }
+        if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.diagram_parts.as_ref()).and_then(|p|p.foreign_text.as_ref()).is_some_and(|text|text.editable()) { return "外来图示仅安全编辑文字；结构和布局不可转换 / Foreign diagrams support safe text editing only; structure and layout cannot be converted"; }
         match self.selected.and_then(|i|self.active_shape(i)).map(|s|&s.kind) {
             Some(Kind::Chart)=>"图表数据：首行 标题,系列名；其余行 类别,数值。点击画布保存。",
-            Some(Kind::SmartArt)=>"每行一个节点；层级图每层缩进两个空格。点击画布保存。",
+            Some(Kind::SmartArt)=>"每行一个节点；层级图每层缩进两个空格。特殊标签用双引号，换行/回车写作 \\n / \\r；文字编辑仅改现有节点；请用「节点」和「连接」入口编辑结构。",
             _=>"",
         }
     }
