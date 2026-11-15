@@ -382,6 +382,8 @@ fn inspect_wordart_start(event: &quick_xml::events::BytesStart<'_>, reader: &NsR
     let is_custom_warp = local == "custTxWarp" && (namespace == DRAWING_NS || prefix == "a");
     let is_effect = WORDART_EFFECTS.contains(&local.as_str()) && (namespace == W14_NS || prefix == "w14");
     let is_vml_textpath = local == "textpath" && (namespace == VML_NS || prefix == "v");
+    let in_run_properties = stack.iter().any(|parent| parent.local == "rPr" && (parent.namespace == WORD_NS || parent.prefix == "w"));
+    let in_effect = stack.last().is_some_and(|parent| parent.in_effect) || is_effect;
     if is_warp && (namespace != DRAWING_NS || prefix != "a") {
         return Err(unsupported_wordart("DrawingML preset warp uses an alternate or rebound namespace prefix / DrawingML 预设变形使用了别名或重绑定的命名空间前缀"));
     }
@@ -392,7 +394,8 @@ fn inspect_wordart_start(event: &quick_xml::events::BytesStart<'_>, reader: &NsR
         return Err(unsupported_wordart("VML textpath uses an alternate or rebound namespace prefix / VML textpath 使用了别名或重绑定的命名空间前缀"));
     }
     let w14_element = namespace == W14_NS || prefix == "w14";
-    if w14_element {
+    let wordart_w14_element = w14_element && (in_run_properties || in_effect);
+    if wordart_w14_element {
         if namespace != W14_NS || prefix != "w14" {
             return Err(unsupported_wordart("W14 element uses an alternate or rebound namespace prefix / W14 元素使用了别名或重绑定的命名空间前缀"));
         }
@@ -403,11 +406,10 @@ fn inspect_wordart_start(event: &quick_xml::events::BytesStart<'_>, reader: &NsR
             return Err(unsupported_wordart("W14 effect child is outside a recognized effect tree / W14 效果子项位于已知效果树之外"));
         }
     }
-    let in_effect = stack.last().is_some_and(|parent| parent.in_effect) || is_effect;
     let in_warp = stack.last().is_some_and(|parent| parent.in_warp) || is_warp;
     let element_namespace_mismatch = canonical_namespace(&prefix).is_some_and(|expected| expected != namespace)
         || canonical_prefix(&namespace).is_some_and(|expected| expected != prefix);
-    let protected_hit = w14_element || in_warp || is_vml_textpath;
+    let protected_hit = wordart_w14_element || in_warp || is_vml_textpath;
     let is_wps_shape = namespace == WPS_NS && local == "wsp";
     let mut frame = WordArtNsFrame {
         namespace,
@@ -445,7 +447,7 @@ fn inspect_wordart_start(event: &quick_xml::events::BytesStart<'_>, reader: &NsR
         let value = attr.unescape_value().map_err(|e| ImportError::Malformed(format!("XML attribute: {e}")))?;
         if is_warp && attr_namespace.is_empty() && attr_local == "prst" { warp_preset = Some(value.into_owned()); }
     }
-    frame.is_wordart_marker = w14_element || is_custom_warp || is_vml_textpath || (is_warp && warp_preset.as_deref() != Some("textNoShape"));
+    frame.is_wordart_marker = wordart_w14_element || is_custom_warp || is_vml_textpath || (is_warp && warp_preset.as_deref() != Some("textNoShape"));
     if reject_wordart { frame.has_wordart = is_wps_shape && frame.is_wordart_marker; }
     if protected_hit {
         if reject_wordart && frame.is_wordart_marker {
@@ -2382,6 +2384,16 @@ mod word_art_preflight_tests {
         package.write()
     }
 
+    fn with_w14_checkbox(bytes: &[u8]) -> Vec<u8> {
+        rewrite_main(bytes, |xml| {
+            if !xml.contains("xmlns:w14=") {
+                replace_once(xml, "<w:document ", &format!("<w:document xmlns:w14=\"{W14_NS}\" "));
+            }
+            let checkbox = r#"<w:sdt><w:sdtPr><w14:checkbox><w14:checked w14:val="1"/><w14:checkedState w14:val="2612" w14:font="MS Gothic"/><w14:uncheckedState w14:val="2610" w14:font="MS Gothic"/></w14:checkbox></w:sdtPr><w:sdtContent><w:p><w:r><w:t>checkbox</w:t></w:r></w:p></w:sdtContent></w:sdt>"#;
+            replace_once(xml, "</w:body>", &format!("{checkbox}</w:body>"));
+        })
+    }
+
     fn assert_preflight_unsupported(bytes: &[u8]) {
         let package = Package::read(bytes).unwrap();
         let main = package.main_part().unwrap();
@@ -2620,6 +2632,8 @@ mod word_art_preflight_tests {
         assert!(super::import(&scoped_w14, &ImportOptions::default()).is_ok());
         let alias_run = rewrite_main(&base, alias_art_run);
         assert_unsupported(&alias_run);
+        let rebound_rpr = rewrite_main(&base, |xml| edit_wps_textbox(xml, "<w:rPr>", "<w:rPr xmlns:w=\"urn:wrong\">"));
+        assert_unsupported(&rebound_rpr);
         let rebound_wps = rewrite_main(&base, |xml| replace_once(xml, "<wps:wsp>", "<wps:wsp xmlns:wps=\"urn:wrong\">"));
         assert_unsupported(&rebound_wps);
         let unknown_effect = rewrite_main(&base, |xml| replace_once(xml, "<w14:textFill>", "<w14:scene3d/><w14:textFill>"));
@@ -2675,6 +2689,20 @@ mod word_art_preflight_tests {
         assert!(matches!(preflight_wordart_namespaces(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p x:bad="1"/></w:document>"#, "word/document.xml", false), Err(ImportError::Malformed(_))));
         assert!(matches!(preflight_wordart_namespaces(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:a="urn:x" xmlns:b="urn:x"><w:p a:x="1" b:x="2"/></w:document>"#, "word/document.xml", false), Err(ImportError::Malformed(_))));
         assert!(matches!(preflight_wordart_namespaces("<!DOCTYPE w:document><w:document/>", "word/document.xml", false), Err(ImportError::Unsupported(_))));
+    }
+
+    #[test]
+    fn w14_checkbox_content_control_imports_without_wordart() {
+        let bytes = with_w14_checkbox(&export(&Document::default(), &Options::default()).bytes);
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("checkbox document rejected: {error}"));
+        assert!(imported.doc.blocks.iter().all(|block| !matches!(&block.kind, BlockKind::TextBox(textbox) if textbox.word_art.is_some())));
+    }
+
+    #[test]
+    fn w14_checkbox_content_control_coexists_with_authored_wordart() {
+        let bytes = with_w14_checkbox(&authored_docx(crate::model::WordArtWarp::Wave, false));
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("checkbox WordArt document rejected: {error}"));
+        assert!(imported.doc.blocks.iter().any(|block| matches!(&block.kind, BlockKind::TextBox(textbox) if textbox.word_art.is_some())));
     }
 
     #[test]
