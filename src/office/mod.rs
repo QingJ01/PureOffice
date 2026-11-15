@@ -2067,7 +2067,7 @@ impl OfficeWindow {
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(18.))
-                                    .hover(|s|s.bg(theme::rgbaf(0xff,0xff,0xff,0.18)))
+                                    .hover(|s|s.bg(theme::ca(if theme::dark() { craft::N1000 } else { craft::N00 },0.18)))
                                     .on_click(cx.listener(|w,_,_,cx|{w.dismiss_toast(cx);cx.stop_propagation();}))
                                     .child(ui_text("×")),
                             ))
