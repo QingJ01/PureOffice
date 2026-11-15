@@ -876,6 +876,10 @@ impl OfficeWindow {
         if let Some(u)=self.unlock.take() { u.cancelled.store(true,Ordering::Relaxed); }
         self.unlock_generation=self.unlock_generation.wrapping_add(1);
         self.open_next(window,cx);
+        if self.unlock.is_none() {
+            if self.active.is_some() { self.restore_document_focus(None,true,window,cx); }
+            else { window.focus(&self.focus); }
+        }
         cx.notify();
     }
 
@@ -931,13 +935,15 @@ impl OfficeWindow {
                 if w.unlock.as_ref().is_none_or(|u| u.request_id != request_id) { return; }
                 match result {
                     Ok((plain, kind, family, origin)) => {
-                        w.unlock = None;
                         if w.add_tab(DocOpen::DecryptedFile { path: path.clone(), bytes: Arc::new(plain), kind, family, origin }, window, cx) {
+                            w.unlock = None;
                             push_recent(&path);
                             w.recent = recent_docs();
                             cx.notify();
+                            w.open_next(window,cx);
+                        } else {
+                            w.cancel_unlock_and_continue(window,cx);
                         }
-                        w.open_next(window,cx);
                     }
                     Err(pureoffice_opc::crypto::CryptoError::Cancelled) => {}
                     Err(e) => {
@@ -2189,7 +2195,7 @@ mod open_failure_atomicity_tests {
     use super::OfficeWindow;
     use crate::model::{Block,Document};
     use crate::writer::WriterView;
-    use gpui::TestAppContext;
+    use gpui::{Focusable,TestAppContext};
     use std::path::PathBuf;
 
     static TEST_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
@@ -2232,8 +2238,38 @@ mod open_failure_atomicity_tests {
         package.write()
     }
 
+    fn malformed_docx()->Vec<u8> {
+        let mut package=pureoffice_opc::Package::read(&docx("malformed import")).unwrap();
+        package.put("word/document.xml",b"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>".to_vec(),Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"));
+        let bytes=package.write();
+        assert_eq!(pureoffice_opc::sniff(&bytes,""),pureoffice_opc::FileKind::Docx);
+        bytes
+    }
+
     fn active_id(office:&OfficeWindow)->Option<gpui::EntityId> {
         office.active.map(|ix|office.tabs[ix].view.view().entity_id())
+    }
+
+    const PASSWORD:&str="test-password";
+
+    fn encrypted(fixtures:&Fixtures,name:&str,bytes:Vec<u8>)->PathBuf {
+        fixtures.write(name,&crate::crypt::seal(bytes,Some(PASSWORD)))
+    }
+
+    fn submit_password(cx:&mut gpui::VisualTestContext,office:&gpui::Entity<OfficeWindow>) {
+        cx.update(|_,app|office.update(app,|w,cx|{
+            let field=w.unlock.as_ref().expect("password prompt").field.clone();
+            field.update(cx,|field,cx|{field.set_text(PASSWORD,cx);cx.emit(crate::input::TextFieldEvent::Submit);});
+        }));
+        cx.run_until_parked();
+    }
+
+    fn assert_password_focus(cx:&mut gpui::VisualTestContext,office:&gpui::Entity<OfficeWindow>) {
+        cx.update(|window,app|{
+            window.draw(app).clear();
+            let field=office.read(app).unlock.as_ref().expect("password prompt").field.clone();
+            assert!(field.read(app).focus_handle(app).is_focused(window));
+        });
     }
 
     #[gpui::test]
@@ -2311,6 +2347,86 @@ mod open_failure_atomicity_tests {
             assert_eq!(state.active,None);
             assert_eq!(state.toast.borrow().as_ref().map(|(message,_)|message.to_string()),Some(expected_error.clone()));
             assert!(home_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn decrypted_import_failures_restore_dirty_tab_focus_and_keep_queued_prompt_focused(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let first=encrypted(&fixtures,"unsupported.docx",unsupported_docx());
+        let second=encrypted(&fixtures,"malformed.docx",malformed_docx());
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app|{office.update(app,|w,cx|w.new_doc(window,cx));window.draw(app).clear();});
+        let original=cx.update(|_,app|office.read(app).tabs[0].view.view().downcast::<WriterView>().unwrap());
+        let (id,focus,dirty,undo_doc)=cx.update(|_,app|{
+            let id=active_id(office.read(app)).unwrap();
+            let focus=original.read(app).focus.clone();
+            original.update(app,|view,_|{
+                view.core=crate::editor::core::Core::new(Document {blocks:vec![Block::text("seed")],..Default::default()});
+                let block=view.core.doc.blocks[0].id;
+                view.core.sel=crate::editor::core::Selection::caret(crate::editor::core::Pos::new(block,0));
+                view.core.insert_text("dirty original");
+                view.dirty_flag.set(true);
+            });
+            let dirty=original.read(app).core.doc.clone();
+            let mut undone=original.read(app).core.clone();
+            assert!(undone.undo());
+            (id,focus,dirty,undone.doc)
+        });
+        cx.update(|window,app|{office.update(app,|w,cx|w.open_paths(vec![first.clone(),second.clone()],window,cx));window.draw(app).clear();});
+        cx.run_until_parked();
+        assert_password_focus(cx,&office);
+        submit_password(cx,&office);
+        assert_password_focus(cx,&office);
+        cx.update(|_,app|{
+            let state=office.read(app);
+            assert_eq!(state.unlock.as_ref().unwrap().path,second);
+            assert_eq!(state.tabs.len(),1);
+            assert_eq!(state.active,Some(0));
+            assert_eq!(active_id(state),Some(id));
+            assert!(state.tabs[0].view.dirty(app));
+            assert_eq!(original.read(app).core.doc,dirty);
+        });
+        submit_password(cx,&office);
+        cx.update(|window,app|{
+            window.draw(app).clear();
+            let state=office.read(app);
+            assert!(state.unlock.is_none());
+            assert_eq!(state.tabs.len(),1);
+            assert_eq!(state.active,Some(0));
+            assert_eq!(active_id(state),Some(id));
+            assert!(state.tabs[0].view.dirty(app));
+            assert_eq!(original.read(app).core.doc,dirty);
+            assert!(focus.is_focused(window));
+            let mut undone=original.read(app).core.clone();
+            assert!(undone.undo());
+            assert_eq!(undone.doc,undo_doc);
+            assert!(state.toast.borrow().is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn decrypted_import_failure_without_tabs_returns_focus_to_home(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let bad=encrypted(&fixtures,"unsupported.docx",unsupported_docx());
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        let home=cx.update(|_,app|office.read(app).focus.clone());
+        cx.update(|window,app|{office.update(app,|w,cx|w.open_paths(vec![bad],window,cx));window.draw(app).clear();});
+        cx.run_until_parked();
+        assert_password_focus(cx,&office);
+        submit_password(cx,&office);
+        cx.update(|window,app|{
+            window.draw(app).clear();
+            let state=office.read(app);
+            assert!(state.unlock.is_none());
+            assert!(state.tabs.is_empty());
+            assert_eq!(state.active,None);
+            assert!(state.toast.borrow().is_some());
+            assert!(home.is_focused(window));
         });
     }
 }
