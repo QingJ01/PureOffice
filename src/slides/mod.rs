@@ -14,6 +14,7 @@ pub(crate) mod text;
 mod ribbon;
 mod table_history;
 mod history;
+mod smartart_editor;
 
 use crate::fluent;
 use crate::input::{TextField, TextFieldEvent};
@@ -117,6 +118,7 @@ pub struct SlidesView {
     _subs: Vec<Subscription>,
     gradient_dialog: Option<appearance::Dialog>,
     shadow_dialog: Option<shadow::Dialog>,
+    smartart_editor: Option<smartart_editor::Dialog>,
 }
 
 impl SlidesView {
@@ -151,7 +153,7 @@ impl SlidesView {
                 cx.emit(DocViewEvent::Changed);
             }
         }));
-        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim: None, presenter: false, show_started: None, audience:None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None }
+        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim: None, presenter: false, show_started: None, audience:None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None,smartart_editor:None }
     }
 
     /// Record the slides before a change (撤销).
@@ -1031,7 +1033,7 @@ impl SlidesView {
     }
 
     pub fn start_show(&mut self, from: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show.is_some()||self.gradient_pending(cx) {return;}
+        if self.show.is_some()||self.gradient_pending(cx)||self.smartart_pending(cx) {return;}
         self.end_edit(window,cx);if self.editing||self.pres.slides.is_empty() {return;}
         self.close_audience(cx);
         self.finish_curve_drag();
@@ -1067,7 +1069,7 @@ impl SlidesView {
     }
 
     fn save_approved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.gradient_pending(cx) {return;}
+        if self.gradient_pending(cx)||self.smartart_pending(cx) {return;}
         if self.finish_col_drag() {self.changed(cx);}
         self.finish_curve_drag();
         let kind = FileKind::from_ext(path.extension().and_then(|e| e.to_str()).unwrap_or(""));
@@ -1104,6 +1106,7 @@ impl SlidesView {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog)=&self.smartart_editor {let text_focused=dialog.text_focused(window,cx);if ev.keystroke.key=="escape"{if !text_focused{self.smartart_escape(window,cx);}cx.stop_propagation();return;}let text_input=text_focused&&ev.keystroke.key_char.is_some()&&!ev.keystroke.modifiers.platform&&!ev.keystroke.modifiers.control;if !text_input{cx.stop_propagation();}return;}
         if self.gradient_dialog.is_some()||self.shadow_dialog.is_some() {if ev.keystroke.key=="escape" {if self.gradient_dialog.is_some() {self.close_gradient(window,cx);} else {self.close_shadow(window,cx);}cx.stop_propagation();}return;}
         let k = &ev.keystroke;
         let cmd = k.modifiers.platform || (cfg!(not(target_os = "macos")) && k.modifiers.control);
@@ -1214,7 +1217,8 @@ impl DocView for SlidesView {
             cx.notify();
         }
     }
-    fn modal_open(&self, _cx: &App) -> bool { self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.show.is_some() }
+    fn modal_open(&self, _cx: &App) -> bool { self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.smartart_editor.is_some()||self.show.is_some() }
+    fn pending_editor_close(&mut self,window:&mut Window,cx:&mut Context<Self>)->bool{if let Some(dialog)=&mut self.smartart_editor{dialog.error=Some("Apply or cancel the SmartArt editor before closing this tab or window".into());window.focus(&self.focus);cx.notify();true}else{false}}
 
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let blank = || crate::settings::tr("演示文稿1", "Presentation 1").to_string();
@@ -1303,7 +1307,7 @@ impl DocView for SlidesView {
 
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.save_pending {return;}
-        if self.gradient_pending(cx) {return;}
+        if self.gradient_pending(cx)||self.smartart_pending(cx) {return;}
         self.end_edit(window, cx);
         if self.editing { return; }
         let protected_target=self.path.as_ref().is_some_and(|p|self.protection.is_protected_path(p)&&self.protection.output_password(FileKind::from_ext(p.extension().and_then(|e|e.to_str()).unwrap_or(""))).is_none());
@@ -1324,12 +1328,12 @@ impl DocView for SlidesView {
     }
 
     fn command(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
-        if self.gradient_pending(cx) {return;}
+        if self.gradient_pending(cx)||self.smartart_pending(cx) {return;}
         let history_allowed=history::command_allowed(
             self.show.is_some(),
             self.editing,
             self.has_focused_text_field(window,cx),
-            self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some(),
+            self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.smartart_editor.is_some(),
         );
         match command {
             DocCommand::Undo if history_allowed=>self.undo(cx),
@@ -1345,14 +1349,14 @@ impl DocView for SlidesView {
 
     /// 打印预览: the same paint ops as ExportPdf, as bytes.
     fn pdf_bytes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Vec<u8>> {
-        if self.gradient_pending(cx) {return None;}
+        if self.gradient_pending(cx)||self.smartart_pending(cx) {return None;}
         self.end_edit(window,cx); if self.editing { return None; }
         pureoffice_core::pdf::render(&crate::export_pdf::slides_doc(&self.pres)).ok()
     }
 
     fn ribbon(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ribbon=crate::ribbon::render(&ribbon::ribbon(),self,window,cx);
-        Some(div().relative().child(ribbon).when(self.gradient_dialog.is_some()||self.shadow_dialog.is_some(),|d|d.child(div().absolute().inset_0().bg(fluent::surface().opacity(0.5)).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()))).into_any_element())
+        Some(div().relative().child(ribbon).when(self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.smartart_editor.is_some(),|d|d.child(div().absolute().inset_0().bg(fluent::surface().opacity(0.5)).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()))).into_any_element())
     }
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
@@ -1385,7 +1389,7 @@ impl DocView for SlidesView {
     }
 
     fn run_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show.is_some()||self.gradient_pending(cx) {return;}
+        if self.show.is_some()||self.gradient_pending(cx)||self.smartart_pending(cx) {return;}
         ribbon::ribbon().run(id, self, window, cx)
     }
 }
@@ -1849,6 +1853,7 @@ impl Render for SlidesView {
             .when(self.animation.pane,|d|d.child(self.animation_pane(cx)))
             .when(self.gradient_dialog.is_some(),|d|d.child(self.gradient_dialog_el(cx)))
             .when(self.shadow_dialog.is_some(),|d|d.child(self.shadow_dialog_el(cx)))
+            .when(self.smartart_editor.is_some(),|d|d.child(self.smartart_editor_el(cx)))
             .into_any_element()
     }
 }
@@ -1859,6 +1864,7 @@ fn slides_equal(a: &[Slide], b: &[Slide]) -> bool {
             && p.text == q.text && p.fill == q.fill && p.line == q.line && p.rot == q.rot
             && p.table==q.table&&p.table_cols==q.table_cols&&p.table_rows==q.table_rows&&p.table_cells==q.table_cells&&p.table_losses==q.table_losses
             && p.fill_grad==q.fill_grad&&p.shadow==q.shadow&&p.shadow_changed==q.shadow_changed&&p.flip_h==q.flip_h&&p.flip_v==q.flip_v
+            && p.smart_art==q.smart_art&&p.diagram_parts.as_ref().and_then(|parts|parts.foreign_text.as_ref())==q.diagram_parts.as_ref().and_then(|parts|parts.foreign_text.as_ref())
             && p.path == q.path && p.freeform == q.freeform && p.children.len() == q.children.len()
             && p.children.iter().zip(&q.children).all(|(a, b)| shape_equal(a, b))
     }
