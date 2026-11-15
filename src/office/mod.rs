@@ -489,12 +489,24 @@ pub struct RecentDoc {
 pub use pureoffice_core::recovery::BackupMeta;
 
 /// The app-private data directory (`~/Library/Application Support/PureOffice`).
+#[cfg(test)]
+fn default_app_dir() -> PathBuf {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        std::env::temp_dir().join(format!("pureoffice-app-test-{}-{stamp}",std::process::id()))
+    }).clone()
+}
+
+#[cfg(not(test))]
+fn default_app_dir() -> PathBuf {
+    dirs::data_dir().map(|d| d.join(APP_NAME)).unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub fn app_dir() -> PathBuf {
-    // `PURE_OFFICE_HOME` keeps tests (and portable installs) out of the real
-    // Application Support directory; the reference build has the same switch.
     let dir = match std::env::var_os("PURE_OFFICE_HOME") {
         Some(home) => PathBuf::from(home),
-        None => dirs::data_dir().map(|d| d.join(APP_NAME)).unwrap_or_else(|| PathBuf::from(".")),
+        None => default_app_dir(),
     };
     std::fs::create_dir_all(&dir).ok();
     dir
@@ -2180,6 +2192,8 @@ mod open_failure_atomicity_tests {
     use gpui::TestAppContext;
     use std::path::PathBuf;
 
+    static TEST_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+
     struct Fixtures(PathBuf);
 
     impl Fixtures {
@@ -2224,6 +2238,7 @@ mod open_failure_atomicity_tests {
 
     #[gpui::test]
     fn failed_writer_open_preserves_dirty_tab_and_success_still_opens(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
         let _settings=crate::settings::test_preferences_guard();
         let fixtures=Fixtures::new();
         let unsupported_bytes=unsupported_docx();
@@ -2272,11 +2287,15 @@ mod open_failure_atomicity_tests {
             let opened=state.tabs[1].view.view().downcast::<WriterView>().unwrap();
             assert!(opened.read(app).core.doc.blocks[0].text.text.contains("successful import"));
             assert!(opened.read(app).focus.is_focused(window));
+            let recent=super::app_dir().join("recent.json");
+            assert!(recent.is_file());
+            if std::env::var_os("PURE_OFFICE_HOME").is_none() { assert!(recent.starts_with(std::env::temp_dir())); }
         });
     }
 
     #[gpui::test]
     fn failed_initial_writer_open_leaves_home_without_a_tab(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
         let _settings=crate::settings::test_preferences_guard();
         let fixtures=Fixtures::new();
         let unsupported_bytes=unsupported_docx();

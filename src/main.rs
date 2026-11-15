@@ -146,7 +146,7 @@ fn main() {
     // No single-instance guard: copies may share a library (builds tested
     // side by side). `Store` rereads an index another copy rewrote before
     // writing its own, and `guides` seeds a new library only once.
-    let root = store::Store::root_dir();
+    let root = shared_store::library_dir();
     logging::write(&format!("library {}", root.display()));
     // A library that was here before this launch can show 更新日志.
     let existed = guides::seeded(&root).unwrap_or(false);
