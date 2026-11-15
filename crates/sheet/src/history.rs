@@ -185,7 +185,7 @@ mod tests {
     }
 
     fn spec(wb: &Workbook) -> PivotSpec {
-        PivotSpec { source: wb.sheet_name(0).unwrap(), range: (1, 1, 3, 2), rows:vec![0],columns:vec![],values:vec![crate::pivot::PivotValue { field:1,aggregate:Aggregate::Sum }],filters:vec![],date_group:None,numeric_group:None, target: String::new() }
+        PivotSpec { source: wb.sheet_name(0).unwrap(), range: (1, 1, 3, 2), rows:vec![0],columns:vec![],values:vec![crate::pivot::PivotValue { field:1,aggregate:Aggregate::Sum }],filters:vec![],date_group:None,numeric_group:None, manual_group:None,target: String::new() }
     }
 
     #[test]

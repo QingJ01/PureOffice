@@ -16,7 +16,7 @@ impl Aggregate {
     pub fn of(s: &str) -> Option<Self> { Some(match s { "sum" => Self::Sum, "count" => Self::Count, "average" => Self::Average, "min" => Self::Min, "max" => Self::Max, _ => return None }) }
 }
 #[derive(Clone, Debug, PartialEq)]
-pub struct PivotSpec { pub source:String,pub range:(i32,i32,i32,i32),pub rows:Vec<usize>,pub columns:Vec<usize>,pub values:Vec<PivotValue>,pub filters:Vec<PivotFilter>,pub date_group:Option<DateGrouping>,pub numeric_group:Option<NumericGrouping>,pub target:String }
+pub struct PivotSpec { pub source:String,pub range:(i32,i32,i32,i32),pub rows:Vec<usize>,pub columns:Vec<usize>,pub values:Vec<PivotValue>,pub filters:Vec<PivotFilter>,pub date_group:Option<DateGrouping>,pub numeric_group:Option<NumericGrouping>,pub manual_group:Option<ManualGrouping>,pub target:String }
 #[derive(Clone, Debug, PartialEq)]
 pub struct PivotValue { pub field:usize,pub aggregate:Aggregate }
 #[derive(Clone, Debug, PartialEq)]
@@ -34,13 +34,17 @@ pub enum DateBounds { Days((i32,i32)), Seconds((i64,i64)) }
 pub struct DateGrouping { pub field:usize,pub units:Vec<DateUnit>,pub bounds:Option<DateBounds>,pub day_interval:u16 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NumericGrouping { pub field:usize,pub interval:String,pub start:Option<String>,pub end:Option<String> }
+#[derive(Clone, Debug, PartialEq)]
+pub struct ManualGrouping { pub field:usize,pub groups:Vec<ManualGroup> }
+#[derive(Clone, Debug, PartialEq)]
+pub struct ManualGroup { pub name:String,pub members:Vec<Value> }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct LogicalFields { pub headers:Vec<String>,pub group_base:Option<usize>,pub unit_fields:BTreeMap<DateUnit,usize>,pub numeric_field:Option<usize>,pub numeric_bounds:Option<(String,String)> }
+pub struct LogicalFields { pub headers:Vec<String>,pub raw_width:usize,pub group_base:Option<usize>,pub unit_fields:BTreeMap<DateUnit,usize>,pub numeric_field:Option<usize>,pub numeric_bounds:Option<(String,String)>,pub manual_field:Option<usize> }
 impl LogicalFields {
     pub fn field_for_unit(&self,unit:DateUnit)->Option<usize> { self.unit_fields.get(&unit).copied() }
     pub fn unit_for_field(&self,field:usize)->Option<DateUnit> { self.unit_fields.iter().find_map(|(unit,index)|(*index==field).then_some(*unit)) }
-    pub fn is_group_field(&self,field:usize)->bool { self.unit_for_field(field).is_some()||self.numeric_field==Some(field) }
-    pub fn group_fields(&self)->BTreeSet<usize> { self.unit_fields.values().copied().chain(self.numeric_field).collect() }
+    pub fn is_group_field(&self,field:usize)->bool { self.unit_for_field(field).is_some()||self.numeric_field==Some(field)||self.manual_field==Some(field) }
+    pub fn group_fields(&self)->BTreeSet<usize> { self.unit_fields.values().copied().chain(self.numeric_field).chain(self.manual_field).collect() }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pivot { pub part: String, pub spec: PivotSpec, pub snapshot: Vec<Vec<Value>>, pub foreign:Option<Foreign>, pub auto_fit_widths:PivotAutoFitWidths }
@@ -114,17 +118,65 @@ fn normalize_numeric_group(group:&mut NumericGrouping)->Result<(),Error> {
     for bound in [&mut group.start,&mut group.end] {if let Some(value)=bound.as_ref() {if value.trim().is_empty(){*bound=None;}else{*bound=Some(canonical_decimal(value)?);}}}
     Ok(())
 }
+const MAX_PIVOT_BUDGET:usize=100_000;
+fn xml_char_is_valid(c:char)->bool { matches!(c,'\u{9}'|'\u{a}'|'\u{d}')||('\u{20}'..='\u{d7ff}').contains(&c)||('\u{e000}'..='\u{fffd}').contains(&c)||('\u{10000}'..='\u{10ffff}').contains(&c) }
+fn manual_scalar(value:&Value)->bool {value.is_null()||value.is_boolean()||value.as_str().is_some()||value.as_f64().is_some_and(f64::is_finite)}
+fn preflight_manual_shape(group:&ManualGrouping)->Result<(usize,usize),Error> {
+    if group.groups.is_empty(){return Err(fail("Manual grouping requires at least one named group"));}
+    let mut count=0usize;
+    for item in &group.groups {
+        if item.name.is_empty()||item.name.trim()!=item.name||!item.name.chars().all(xml_char_is_valid){return Err(fail("Manual group names must be nonempty, trimmed, and valid XML text"));}
+        if item.members.is_empty(){return Err(fail("Manual groups must contain at least one member"));}
+        count=count.checked_add(item.members.len()).ok_or_else(||fail("Manual grouping exceeds 100000-item budget"))?;
+        if count>MAX_PIVOT_BUDGET{return Err(fail("Manual grouping exceeds 100000-item budget"));}
+        for value in &item.members {
+            if !manual_scalar(value)||value.as_str().is_some_and(|text|!text.chars().all(xml_char_is_valid)){return Err(fail("Manual group members must be finite numbers, strings, booleans, or blanks with valid XML text"));}
+        }
+    }
+    Ok((group.groups.len(),count))
+}
 fn normalize_spec(spec:&mut PivotSpec)->Result<(),Error> {
-    if spec.date_group.is_some()&&spec.numeric_group.is_some(){return Err(fail("Date and numeric grouping are mutually exclusive"));}
-    if let Some(group)=&mut spec.numeric_group{normalize_numeric_group(group)?;}Ok(())
+    if (spec.date_group.is_some()&&spec.numeric_group.is_some())||((spec.date_group.is_some()||spec.numeric_group.is_some())&&spec.manual_group.is_some()){return Err(fail("Date, numeric, and manual grouping are mutually exclusive"));}
+    if let Some(group)=&mut spec.numeric_group{normalize_numeric_group(group)?;}
+    if let Some(group)=&spec.manual_group{preflight_manual_shape(group)?;}
+    Ok(())
+}
+fn budget_add(total:usize,amount:usize)->Result<usize,Error> {let next=total.checked_add(amount).ok_or_else(||fail("Manual grouping exceeds 100000-item budget"))?;if next>MAX_PIVOT_BUDGET{return Err(fail("Manual grouping exceeds 100000-cell/group/member/domain/map budget"));}Ok(next)}
+fn prepare_manual_group(data:&[Vec<Value>],manual:&ManualGrouping,filters:&[PivotFilter],raw_cells:usize,logical_cells:usize)->Result<PreparedManualGroup,Error> {
+    let (group_count,member_count)=preflight_manual_shape(manual)?;let raw_width=data[0].len();if manual.field>=raw_width{return Err(fail("Manual grouping base field is out of range"));}
+    let mut cost=budget_add(raw_cells,logical_cells)?;cost=budget_add(cost,group_count)?;cost=budget_add(cost,member_count)?;
+    let group_title=format!("{} (Group)",data[0][manual.field].as_str().unwrap());if data[0].iter().any(|header|label(header)==group_title){return Err(fail("Generated manual-group field name collides with a source header"));}
+    cost=budget_add(cost,group_count)?;let mut names=BTreeSet::new();for group in &manual.groups {if !names.insert(group.name.as_str()){return Err(fail("Manual group names must be unique"));}}
+    let mut member_groups=BTreeMap::new();
+    for (index,group) in manual.groups.iter().enumerate(){for member in &group.members {let member_key=key(member);if member_groups.contains_key(&member_key){return Err(fail("A manual-group member can appear only once across all groups"));}cost=budget_add(cost,1)?;member_groups.insert(member_key,index);}}
+    let mut cache_items=BTreeMap::new();
+    let mut add_cache_value=|value:&Value|->Result<(),Error>{
+        if !manual_scalar(value)||value.as_str().is_some_and(|text|!text.chars().all(xml_char_is_valid)){return Err(fail("Manual grouping cache items must be finite scalar values with valid XML text"));}
+        let value_key=key(value);if let std::collections::btree_map::Entry::Vacant(entry)=cache_items.entry(value_key){cost=budget_add(cost,1)?;entry.insert(value.clone());}Ok(())
+    };
+    for row in data.iter().skip(1){add_cache_value(&row[manual.field])?;}
+    for filter in filters.iter().filter(|filter|filter.field==manual.field){for value in filter.included.iter().flatten(){add_cache_value(value)?;}}
+    drop(add_cache_value);
+    if cache_items.iter().any(|(value_key,value)|!member_groups.contains_key(value_key)&&names.contains(manual_display_label(value).as_str())){return Err(fail("A manual group name matches an ungrouped item label; rename the group to avoid ambiguity"));}
+    let ungrouped_count=cache_items.iter().filter(|(value_key,_)|!member_groups.contains_key(*value_key)).count();let domain_count=group_count.checked_add(ungrouped_count).ok_or_else(||fail("Manual grouping exceeds 100000-item budget"))?;
+    cost=budget_add(cost,domain_count.checked_mul(2).ok_or_else(||fail("Manual grouping exceeds 100000-item budget"))?)?;budget_add(cost,cache_items.len())?;
+    let mut domain=Vec::with_capacity(domain_count);let mut domain_positions=BTreeMap::new();
+    for group in &manual.groups {let value=Value::String(group.name.clone());let value_key=key(&value);let index=domain.len();domain.push(value);domain_positions.insert(value_key,index);}
+    for (value_key,value) in &cache_items {if !member_groups.contains_key(value_key){let index=domain.len();domain.push(value.clone());domain_positions.insert(value_key.clone(),index);}}
+    let mut cache_positions=BTreeMap::new();
+    for value_key in cache_items.keys() {let index=if let Some(group)=member_groups.get(value_key){*group}else{*domain_positions.get(value_key).ok_or_else(||fail("Manual grouping cache item has no discrete domain mapping"))?};cache_positions.insert(value_key.clone(),index);}
+    Ok(PreparedManualGroup {field:manual.field,logical_field:raw_width,member_groups,domain,domain_positions,cache_positions})
 }
 pub fn label(v: &Value) -> String { match v { Value::Null => "(空白)".into(), Value::String(s) if s.is_empty() => "(空白)".into(), Value::String(s) => s.clone(), _ => v.to_string() } }
+fn manual_display_label(v:&Value)->String {if let Some(number)=v.as_f64(){crate::calc::number_format::format_number(number,"General",crate::LOCALE).text}else if let Some(boolean)=v.as_bool(){if boolean{"TRUE".into()}else{"FALSE".into()}}else{label(v)}}
+fn typed_item_xml(value:&Value)->String {match value {Value::Null=>"<m/>".into(),Value::String(value) if value.is_empty()=>"<m/>".into(),Value::String(value)=>format!("<s v=\"{}\"/>",esc(value)),Value::Bool(value)=>format!("<b v=\"{}\"/>",u8::from(*value)),_=>format!("<n v=\"{value}\"/>")}}
 fn key(v: &Value) -> String {
     if v.is_null() || v.as_str()==Some("") { return "null".into(); }
     if let Some(n)=v.as_f64() { let bits=(if n==0. {0.} else {n}).to_bits(); let ordered=if bits>>63==1 { !bits } else { bits^(1<<63) }; return format!("n:{ordered:016x}"); }
     v.to_string()
 }
 fn accepts(row:&[Value],s:&PivotSpec) -> bool { s.filters.iter().all(|f|f.included.as_ref().is_none_or(|values|values.iter().any(|v|key(v)==key(&row[f.field])))) }
+pub fn value_key(value:&Value)->String {key(value)}
 pub fn filter_values(data:&[Vec<Value>],field:usize) -> Vec<Value> { data.iter().skip(1).filter_map(|r|r.get(field)).map(|v|(key(v),v.clone())).collect::<BTreeMap<_,_>>().into_values().collect() }
 pub fn same_value(a:&Value,b:&Value) -> bool { key(a)==key(b) }
 fn header_rows(s:&PivotSpec) -> usize { (s.columns.len()+usize::from(s.values.len()>1)).max(1) }
@@ -164,6 +216,15 @@ pub fn source_data(wb:&Workbook,source:&str,range:(i32,i32,i32,i32)) -> Result<V
 pub fn snapshot(wb:&Workbook,spec:&PivotSpec) -> Result<Vec<Vec<Value>>,Error> { let data=source_data(wb,&spec.source,spec.range)?; prepare(&data,spec)?; Ok(data) }
 fn snapshot_prepared(wb:&Workbook,spec:&PivotSpec)->Result<(Vec<Vec<Value>>,Prepared),Error> {
     let data=source_data(wb,&spec.source,spec.range)?;let prepared=prepare(&data,spec)?;Ok((data,prepared))
+}
+fn rebind_manual_spec(old_data:&[Vec<Value>],new_data:&[Vec<Value>],spec:&mut PivotSpec)->Result<(),Error> {
+    let Some(base_field)=spec.manual_group.as_ref().map(|manual|manual.field) else{return Ok(())};validate_headers(old_data)?;validate_headers(new_data)?;
+    let old_width=old_data[0].len();let new_width=new_data[0].len();let mut fields=spec.rows.iter().chain(&spec.columns).copied().filter(|field|*field!=old_width).collect::<BTreeSet<_>>();
+    fields.extend(spec.values.iter().map(|value|value.field));fields.extend(spec.filters.iter().map(|filter|filter.field));fields.insert(base_field);
+    let mut mapped=BTreeMap::new();for field in fields {let header=old_data[0].get(field).and_then(Value::as_str).ok_or_else(||fail("Manual pivot field is outside its previous source headers"))?;let old_matches=old_data[0].iter().filter(|value|value.as_str()==Some(header)).count();if old_matches!=1{return Err(fail("Manual pivot source header is ambiguous in its previous snapshot"));}let matches=new_data[0].iter().enumerate().filter(|(_,value)|value.as_str()==Some(header)).map(|(index,_)|index).collect::<Vec<_>>();let index=match matches.as_slice(){[]=>return Err(fail("Manual pivot source header is missing after refresh")),[index]=>*index,_=>return Err(fail("Manual pivot source header is ambiguous after refresh"))};mapped.insert(field,index);}
+    let remap=|field:usize|if field==old_width {Ok(new_width)}else{mapped.get(&field).copied().ok_or_else(||fail("Manual pivot field could not be rebound by header"))};
+    for field in &mut spec.rows {*field=remap(*field)?;}for field in &mut spec.columns {*field=remap(*field)?;}for value in &mut spec.values {value.field=remap(value.field)?;}for filter in &mut spec.filters {filter.field=remap(filter.field)?;}spec.manual_group.as_mut().unwrap().field=remap(base_field)?;
+    Ok(())
 }
 fn validate_headers(data:&[Vec<Value>]) -> Result<(),Error> {
     let headers = data.first().ok_or_else(|| fail("No source data"))?;
@@ -292,11 +353,12 @@ fn prepare_numeric_group(data:&[Vec<Value>],group:&NumericGrouping,source_cells:
     items.push(format!(">{}",end.text()));let positions=items.iter().enumerate().map(|(i,s)|(s.clone(),i)).collect();
     Ok((PreparedNumericGroup {field:group.field,start,end,interval,start_auto,end_auto,bucket_count,items,positions},values))
 }
-fn prepare_fields(data:&[Vec<Value>],group:Option<&DateGrouping>,numeric:Option<&NumericGrouping>)->Result<Prepared,Error> {
+fn prepare_fields(data:&[Vec<Value>],group:Option<&DateGrouping>,numeric:Option<&NumericGrouping>)->Result<Prepared,Error> {prepare_fields_with_manual(data,group,numeric,None,&[])}
+fn prepare_fields_with_manual(data:&[Vec<Value>],group:Option<&DateGrouping>,numeric:Option<&NumericGrouping>,manual:Option<&ManualGrouping>,filters:&[PivotFilter])->Result<Prepared,Error> {
     validate_headers(data)?;let headers=&data[0];let raw_width=headers.len();
     if data.iter().any(|r|r.len()!=raw_width) {return Err(fail("Pivot source rows have inconsistent widths"));}
     if data.len()>1_048_576||raw_width>16_384{return Err(fail("Pivot source exceeds worksheet bounds"));}
-    if group.is_some()&&numeric.is_some(){return Err(fail("Date and numeric grouping are mutually exclusive"));}
+    if (group.is_some()&&numeric.is_some())||((group.is_some()||numeric.is_some())&&manual.is_some()){return Err(fail("Date, numeric, and manual grouping are mutually exclusive"));}
     let extra=if let Some(g)=group {
         if g.field>=raw_width {return Err(fail("Date grouping base field is out of range"));}
         let has_time=g.units.iter().any(|unit|is_time_unit(*unit));
@@ -312,8 +374,10 @@ fn prepare_fields(data:&[Vec<Value>],group:Option<&DateGrouping>,numeric:Option<
         }
         g.units.len()-1
     }else{0};
-    let logical_width=raw_width.checked_add(extra).ok_or_else(||fail("Date grouping exceeds pivot budget"))?;
-    if logical_width>16_384 {return Err(fail("Expanded date grouping exceeds worksheet width"));}
+    if let Some(g)=manual {if g.field>=raw_width{return Err(fail("Manual grouping base field is out of range"));}preflight_manual_shape(g)?;}
+    let extra=extra.checked_add(usize::from(manual.is_some())).ok_or_else(||fail("Pivot grouping exceeds pivot budget"))?;
+    let logical_width=raw_width.checked_add(extra).ok_or_else(||fail("Pivot grouping exceeds pivot budget"))?;
+    if logical_width>16_384 {return Err(fail("Expanded pivot grouping exceeds worksheet width"));}
     let source_cells=data.len().checked_mul(logical_width).ok_or_else(||fail("Pivot logical-cell budget overflow"))?;
     if (group.is_some()||numeric.is_some())&&source_cells>100_000{return Err(fail("Grouped pivot exceeds 100000 logical cells"));}
     let mut prepared_group=None;let mut date_values=None;let mut prepared_numeric_group=None;let mut numeric_values=None;
@@ -350,26 +414,31 @@ fn prepare_fields(data:&[Vec<Value>],group:Option<&DateGrouping>,numeric:Option<
         date_values=Some(values);
     }
     if let Some(g)=numeric {let (prepared,values)=prepare_numeric_group(data,g,source_cells)?;prepared_numeric_group=Some(prepared);numeric_values=Some(values);}
+    let prepared_manual_group=if let Some(g)=manual {let raw_cells=data.len().checked_mul(raw_width).ok_or_else(||fail("Pivot source-cell budget overflow"))?;Some(prepare_manual_group(data,g,filters,raw_cells,source_cells)?)}else{None};
     let mut logical=data.to_vec();
     if let (Some(g),Some(serials))=(prepared_group.as_ref(),date_values) {
         for (i,row) in logical.iter_mut().enumerate().skip(1) {let value=serials[i-1];row[g.field]=json!(date_bucket(value,*g.units.last().unwrap(),g.bounds,g.day_interval)?);for unit in g.units.iter().take(g.units.len()-1).rev(){row.push(json!(date_bucket(value,*unit,g.bounds,1)?));}}
         let base=headers[g.field].as_str().unwrap();for unit in g.units.iter().take(g.units.len()-1).rev(){logical[0].push(json!(format!("{base} ({})",unit.label())));}
     }
     if let (Some(g),Some(values))=(prepared_numeric_group.as_ref(),numeric_values) {for (row,value) in logical.iter_mut().skip(1).zip(values){row[g.field]=json!(numeric_group_bucket(&value,g)?);}}
-    Ok(Prepared {logical,group:prepared_group,numeric_group:prepared_numeric_group,raw_width})
+    if let (Some(g),Some(manual))=(manual,prepared_manual_group.as_ref()) {let base=headers[g.field].as_str().unwrap();logical[0].push(json!(format!("{base} (Group)")));for row in logical.iter_mut().skip(1){let value=&row[g.field];let value_key=key(value);row.push(manual.member_groups.get(&value_key).map(|index|json!(g.groups[*index].name)).unwrap_or_else(||value.clone()));}}
+    Ok(Prepared {logical,group:prepared_group,numeric_group:prepared_numeric_group,manual_group:prepared_manual_group,raw_width})
 }
 pub fn logical_fields(data:&[Vec<Value>],group:Option<&DateGrouping>)->Result<LogicalFields,Error> {
     logical_fields_for_groups(data,group,None)
 }
-pub fn logical_fields_for_spec(data:&[Vec<Value>],spec:&PivotSpec)->Result<LogicalFields,Error> {logical_fields_for_groups(data,spec.date_group.as_ref(),spec.numeric_group.as_ref())}
+pub fn logical_fields_for_spec(data:&[Vec<Value>],spec:&PivotSpec)->Result<LogicalFields,Error> {logical_fields_for_definition(data,spec.date_group.as_ref(),spec.numeric_group.as_ref(),spec.manual_group.as_ref(),&spec.filters)}
 fn logical_fields_for_groups(data:&[Vec<Value>],group:Option<&DateGrouping>,numeric:Option<&NumericGrouping>)->Result<LogicalFields,Error> {
-    let prepared=prepare_fields(data,group,numeric)?;
+    logical_fields_for_definition(data,group,numeric,None,&[])
+}
+fn logical_fields_for_definition(data:&[Vec<Value>],group:Option<&DateGrouping>,numeric:Option<&NumericGrouping>,manual:Option<&ManualGrouping>,filters:&[PivotFilter])->Result<LogicalFields,Error> {
+    let prepared=if manual.is_none()&&filters.is_empty(){prepare_fields(data,group,numeric)?}else{prepare_fields_with_manual(data,group,numeric,manual,filters)?};
     let numeric_bounds=prepared.numeric_group.as_ref().map(|g|(g.start.text(),g.end.text()));
-    Ok(LogicalFields {headers:prepared.logical[0].iter().map(label).collect(),group_base:prepared.group.as_ref().map(|g|g.field).or_else(||prepared.numeric_group.as_ref().map(|g|g.field)),unit_fields:prepared.group.map_or_else(BTreeMap::new,|g|g.unit_fields),numeric_field:prepared.numeric_group.map(|g|g.field),numeric_bounds})
+    Ok(LogicalFields {headers:prepared.logical[0].iter().map(label).collect(),raw_width:prepared.raw_width,group_base:prepared.group.as_ref().map(|g|g.field).or_else(||prepared.numeric_group.as_ref().map(|g|g.field)).or_else(||prepared.manual_group.as_ref().map(|g|g.field)),unit_fields:prepared.group.map_or_else(BTreeMap::new,|g|g.unit_fields),numeric_field:prepared.numeric_group.map(|g|g.field),numeric_bounds,manual_field:prepared.manual_group.map(|g|g.logical_field)})
 }
 pub fn validate_spec(data:&[Vec<Value>],s:&PivotSpec)->Result<(),Error> { prepare(data,s).map(|_|()) }
 fn prepare(data:&[Vec<Value>],s:&PivotSpec)->Result<Prepared,Error> {
-    let prepared=prepare_fields(data,s.date_group.as_ref(),s.numeric_group.as_ref())?;let raw_width=prepared.raw_width;let logical_width=prepared.logical[0].len();
+    let prepared=prepare_fields_with_manual(data,s.date_group.as_ref(),s.numeric_group.as_ref(),s.manual_group.as_ref(),&s.filters)?;let raw_width=prepared.raw_width;let logical_width=prepared.logical[0].len();
     let rows=s.rows.iter().chain(&s.columns).copied().collect::<Vec<_>>();
     if s.rows.is_empty()||s.values.is_empty()||rows.iter().any(|&i|i>=logical_width)||rows.iter().collect::<BTreeSet<_>>().len()!=rows.len() {return Err(fail("Choose distinct row and column fields within the logical pivot fields"));}
     if s.values.iter().any(|v|v.field>=raw_width)||s.values.iter().map(|v|(v.field,v.aggregate)).collect::<BTreeSet<_>>().len()!=s.values.len() {return Err(fail("Pivot measures must reference distinct raw source fields"));}
@@ -391,19 +460,23 @@ fn validate(data:&[Vec<Value>],s:&PivotSpec)->Result<(),Error> {prepare(data,s).
 type Groups=BTreeMap<Vec<String>,Vec<Value>>;
 struct PreparedGroup { field:usize,units:Vec<DateUnit>,bounds:DateBounds,day_interval:u16,unit_fields:BTreeMap<DateUnit,usize>,items:BTreeMap<DateUnit,Vec<String>>,positions:BTreeMap<DateUnit,BTreeMap<String,usize>> }
 struct PreparedNumericGroup { field:usize,start:ExactDecimal,end:ExactDecimal,interval:ExactDecimal,start_auto:bool,end_auto:bool,bucket_count:usize,items:Vec<String>,positions:BTreeMap<String,usize> }
-struct Prepared { logical:Vec<Vec<Value>>,group:Option<PreparedGroup>,numeric_group:Option<PreparedNumericGroup>,raw_width:usize }
-fn group_key(v:&Value,field:usize,group:Option<&PreparedGroup>,numeric:Option<&PreparedNumericGroup>)->String {
+struct PreparedManualGroup { field:usize,logical_field:usize,member_groups:BTreeMap<String,usize>,domain:Vec<Value>,domain_positions:BTreeMap<String,usize>,cache_positions:BTreeMap<String,usize> }
+struct Prepared { logical:Vec<Vec<Value>>,group:Option<PreparedGroup>,numeric_group:Option<PreparedNumericGroup>,manual_group:Option<PreparedManualGroup>,raw_width:usize }
+fn group_key(v:&Value,field:usize,group:Option<&PreparedGroup>,numeric:Option<&PreparedNumericGroup>,manual:Option<&PreparedManualGroup>)->String {
+    if let Some(g)=manual.filter(|g|g.logical_field==field){let index=g.domain_positions[&key(v)];return format!("g:{index:06}");}
     if let Some(g)=group && let Some((unit,_))=g.unit_fields.iter().find(|(_,i)|**i==field) {
         let value=label(v);let index=g.positions[unit].get(&value).copied().unwrap_or(0);return format!("g:{index:06}");
     }
     if let Some(g)=numeric.filter(|g|g.field==field){let index=g.positions.get(&label(v)).copied().unwrap_or(0);return format!("g:{index:06}");}
     key(v)
 }
-fn groups(data: &[Vec<Value>], s: &PivotSpec,group:Option<&PreparedGroup>,numeric:Option<&PreparedNumericGroup>) -> (Groups,Groups) {
+fn groups(data: &[Vec<Value>], s: &PivotSpec,group:Option<&PreparedGroup>,numeric:Option<&PreparedNumericGroup>,manual:Option<&PreparedManualGroup>) -> (Groups,Groups) {
     let mut rows = BTreeMap::new(); let mut cols = BTreeMap::new();
     for r in data.iter().skip(1).filter(|r|accepts(r,s)) {
-        rows.insert(s.rows.iter().map(|&i|group_key(&r[i],i,group,numeric)).collect(),s.rows.iter().map(|&i|r[i].clone()).collect());
-        cols.insert(s.columns.iter().map(|&i|group_key(&r[i],i,group,numeric)).collect(),s.columns.iter().map(|&i|r[i].clone()).collect());
+        let row_key=s.rows.iter().map(|&i|group_key(&r[i],i,group,numeric,manual)).collect::<Vec<_>>();
+        let column_key=s.columns.iter().map(|&i|group_key(&r[i],i,group,numeric,manual)).collect::<Vec<_>>();
+        rows.insert(row_key,s.rows.iter().map(|&i|r[i].clone()).collect());
+        cols.insert(column_key,s.columns.iter().map(|&i|r[i].clone()).collect());
     }
     if s.columns.is_empty() { cols.insert(vec![],vec![]); }
     (rows, cols)
@@ -415,28 +488,28 @@ fn summary_prepared(prepared:&Prepared,s:&PivotSpec,foreign:Option<&Foreign>)->R
     if foreign.is_some_and(|f|f.excluded.iter().any(|(field,_)|*field>=prepared.logical[0].len())) {return Err(fail("Foreign pivot exclusion is out of bounds"));}
     let data=if let Some(f)=foreign {prepared.logical.iter().enumerate().filter(|(i,r)|*i==0||f.excluded.iter().all(|(field,items)|!items.iter().any(|v|same_value(v,&r[*field])))).map(|(_,r)|r.clone()).collect::<Vec<_>>()}else{prepared.logical.clone()};let data=&data;
     let row_grand=foreign.is_none_or(|f|f.row_grand);let col_grand=foreign.is_none_or(|f|f.col_grand);let caption=|i:usize|foreign.and_then(|f|f.captions.get(i)).filter(|s|!s.is_empty()).cloned().unwrap_or_else(||caption(data,&s.values[i]));
-    let (rows, cols) = groups(data,s,prepared.group.as_ref(),prepared.numeric_group.as_ref());
+    let (rows, cols) = groups(data,s,prepared.group.as_ref(),prepared.numeric_group.as_ref(),prepared.manual_group.as_ref());
     let width=(s.rows.len()+(cols.len()+usize::from(!s.columns.is_empty()&&row_grand)).saturating_mul(s.values.len())).max(if s.filters.is_empty() {1}else{2});let total_caption=foreign.map(|f|f.total_caption.as_str()).unwrap_or("总计");
     let height=filter_rows(s)+header_rows(s)+rows.len()+usize::from(col_grand);
     if width>16_384 || height.saturating_mul(width)>100_000 { return Err(fail("Pivot result exceeds 100000 cells or worksheet width")); }
     type Cell=(Option<Vec<String>>,Option<Vec<String>>,usize);
     let mut cells:BTreeMap<Cell,Acc>=BTreeMap::new();
     for r in data.iter().skip(1).filter(|r|accepts(r,s)) {
-        let rk=s.rows.iter().map(|&i|group_key(&r[i],i,prepared.group.as_ref(),prepared.numeric_group.as_ref())).collect::<Vec<_>>(); let ck=s.columns.iter().map(|&i|group_key(&r[i],i,prepared.group.as_ref(),prepared.numeric_group.as_ref())).collect::<Vec<_>>();
+        let rk=s.rows.iter().map(|&i|group_key(&r[i],i,prepared.group.as_ref(),prepared.numeric_group.as_ref(),prepared.manual_group.as_ref())).collect::<Vec<_>>(); let ck=s.columns.iter().map(|&i|group_key(&r[i],i,prepared.group.as_ref(),prepared.numeric_group.as_ref(),prepared.manual_group.as_ref())).collect::<Vec<_>>();
         for (vi,v) in s.values.iter().enumerate() { for (row,col) in [(Some(rk.clone()),Some(ck.clone())),(Some(rk.clone()),None),(None,Some(ck.clone())),(None,None)] { cells.entry((row,col,vi)).or_default().add(&r[v.field]); } }
     }
     if cells.iter().any(|((_,_,i),a)|match s.values[*i].aggregate { Aggregate::Sum=>!a.sum.is_finite(),Aggregate::Average=>!a.sum.is_finite() && !a.mean.is_finite(),_=>false }) { return Err(fail("Numeric overflow in pivot aggregate")); }
     let val=|r:Option<Vec<String>>,c:Option<Vec<String>>,i:usize|cells.get(&(r,c,i)).map(|a|a.value(s.values[i].aggregate)).unwrap_or_else(||Acc::default().value(s.values[i].aggregate));
     let depth=header_rows(s); let mut head=vec![vec![Value::Null;width];depth];
     for (i,&field) in s.rows.iter().enumerate() { head[depth-1][i]=foreign.and_then(|f|f.field_captions.get(field)).and_then(|s|s.as_ref()).map(|s|json!(s)).unwrap_or_else(||data[0][field].clone()); }
-    let axis_label=|v:&Value|if v.is_null() || v.as_str()==Some("") {json!(label(v))} else {v.clone()};
-    for (ci,labels) in cols.values().enumerate() { for vi in 0..s.values.len() { let c=s.rows.len()+ci*s.values.len()+vi; for (r,label_) in labels.iter().enumerate() { head[r][c]=axis_label(label_); } if s.values.len()>1 || s.columns.is_empty() { head[depth-1][c]=json!(caption(vi)); } } }
+    let axis_label=|field:usize,v:&Value|if prepared.manual_group.as_ref().is_some_and(|g|g.logical_field==field){json!(manual_display_label(v))}else if v.is_null() || v.as_str()==Some("") {json!(label(v))} else {v.clone()};
+    for (ci,labels) in cols.values().enumerate() { for vi in 0..s.values.len() { let c=s.rows.len()+ci*s.values.len()+vi; for (r,label_) in labels.iter().enumerate() { head[r][c]=axis_label(s.columns[r],label_); } if s.values.len()>1 || s.columns.is_empty() { head[depth-1][c]=json!(caption(vi)); } } }
     if !s.columns.is_empty()&&row_grand { for vi in 0..s.values.len() { let c=s.rows.len()+cols.len()*s.values.len()+vi; head[0][c]=json!(total_caption); if s.values.len()>1 { head[depth-1][c]=json!(caption(vi)); } } }
     let mut out=vec![];
     for f in &s.filters { let mut row=vec![Value::Null;width]; row[0]=data[0][f.field].clone(); row[1]=json!(f.included.as_ref().map(|v|v.iter().map(label).collect::<Vec<_>>().join(", ")).unwrap_or_else(||"(全部)".into())); out.push(row); }
     if !s.filters.is_empty() { out.push(vec![Value::Null;width]); } out.extend(head);
     for (rk, rv) in &rows {
-        let mut row=rv.iter().map(axis_label).collect::<Vec<_>>();
+        let mut row=rv.iter().enumerate().map(|(i,value)|axis_label(s.rows[i],value)).collect::<Vec<_>>();
         for ck in cols.keys() { row.extend((0..s.values.len()).map(|i|val(Some(rk.clone()),Some(ck.clone()),i))); }
         if !s.columns.is_empty()&&row_grand { row.extend((0..s.values.len()).map(|i|val(Some(rk.clone()),None,i))); }
         out.push(row);
@@ -500,12 +573,13 @@ impl Workbook {
 
     fn refresh_pivot_inner(&mut self, index: usize) -> Result<(), Error> {
         let old=self.pivots.get(index).cloned().ok_or_else(||fail("Pivot not found"))?;
-        let (data,prepared)=snapshot_prepared(self,&old.spec)?;let mut foreign=old.foreign.clone();if let Some(f)=&mut foreign {let old_prepared=prepare(&old.snapshot,&old.spec)?;remap_foreign_fields(f,&old_prepared,&prepared,&old.spec);}
-        let table=summary_prepared(&prepared,&old.spec,foreign.as_ref())?;
+        let (data,prepared,spec)=if old.spec.manual_group.is_some(){let data=source_data(self,&old.spec.source,old.spec.range).map_err(|error|match error {Error::Corrupt(message) if message=="Headers must be nonempty and unique"=>fail("Manual pivot refresh requires unique source headers; duplicate headers are ambiguous"),error=>error})?;let mut spec=old.spec.clone();rebind_manual_spec(&old.snapshot,&data,&mut spec)?;let prepared=prepare(&data,&spec)?;(data,prepared,spec)}else{let (data,prepared)=snapshot_prepared(self,&old.spec)?;(data,prepared,old.spec.clone())};let mut foreign=old.foreign.clone();if let Some(f)=&mut foreign {let old_prepared=prepare(&old.snapshot,&old.spec)?;remap_foreign_fields(f,&old_prepared,&prepared,&spec);}
+        let table=summary_prepared(&prepared,&spec,foreign.as_ref())?;
         guard(self,index,&old,&table)?;let origin=old.foreign.as_ref().map_or((1,1),|f|f.origin);let extent=extent(&old)?;
-        let target = self.sheet_names().iter().position(|n| n == &old.spec.target).ok_or_else(|| fail("Pivot sheet is missing"))? as u32;
+        let target = self.sheet_names().iter().position(|n| n == &spec.target).ok_or_else(|| fail("Pivot sheet is missing"))? as u32;
         write_at(self,target,&table,extent,origin)?;
         if let Some(f)=&mut foreign {f.dirty=true;f.extent=(table.len(),table[0].len());}
+        self.pivots[index].spec=spec;
         self.pivots[index].foreign=foreign;
         self.pivots[index].snapshot = data;
         Ok(())
@@ -517,6 +591,7 @@ impl Workbook {
             normalize_spec(&mut spec)?;
             let old=self.pivots.get(index).ok_or_else(||fail("Pivot not found"))?;
             if old.foreign.is_some()&&spec.numeric_group.is_some(){return Err(fail("Numeric grouping is supported only for PureOffice-created pivots; create a new pivot from source data"));}
+            if old.foreign.is_some()&&spec.manual_group.is_some(){return Err(fail("Manual grouping is supported only for PureOffice-created pivots; create a new pivot from source data"));}
             if old.foreign.is_some()&&spec.date_group.as_ref().is_some_and(|group|group.units.iter().any(|unit|is_time_unit(*unit))){return Err(fail("Date and time grouping is supported only for new PureOffice pivots; create a new pivot from source data"));}
             if old.foreign.is_some()&&spec.date_group.as_ref().is_some_and(|group|group.day_interval>1){return Err(fail("Every-N-days grouping is supported only for new PureOffice pivots; create a new pivot from source data"));}
             if !spec.target.is_empty() && spec.target!=old.spec.target { return Err(fail("A pivot must stay on its output sheet")); }
@@ -607,7 +682,8 @@ fn read_manifest(pkg:&Package)->Vec<Pivot> {
         let range = (i32::try_from(a[0].as_i64()?).ok()?, i32::try_from(a[1].as_i64()?).ok()?, i32::try_from(a[2].as_i64()?).ok()?, i32::try_from(a[3].as_i64()?).ok()?);
         let index=|v:&Value|usize::try_from(v.as_u64()?).ok();
         let (rows,columns,values,filters)=if p.get("version").is_some() {
-            if !matches!(p["version"].as_u64(),Some(2..=7)) { return None; }
+            if !matches!(p["version"].as_u64(),Some(2..=8)) { return None; }
+            if p["version"].as_u64()!=Some(8)&&p.get("manual_group").is_some(){return None;}
             let fields=|v:&Value|v.as_array()?.iter().map(index).collect::<Option<Vec<_>>>();
             let values=p["values"].as_array()?.iter().map(|v|Some(PivotValue { field:index(&v["field"])?,aggregate:Aggregate::of(v["aggregate"].as_str()?)? })).collect::<Option<Vec<_>>>()?;
             let filters=p["filters"].as_array()?.iter().map(|v|Some(PivotFilter { field:index(&v["field"])?,included:if v["included"].is_null() { None } else { Some(v["included"].as_array()?.clone()) } })).collect::<Option<Vec<_>>>()?;
@@ -619,11 +695,14 @@ fn read_manifest(pkg:&Package)->Vec<Pivot> {
             Some(5)=>{let allowed=["version","part","source","target","range","rows","columns","values","filters","date_group","snapshot"];if p.as_object()?.keys().any(|key|!allowed.contains(&key.as_str()))||p.get("numeric_group").is_some(){return None;}let group=parse_date_group(p.get("date_group")?,5)?;if !group.units.contains(&DateUnit::Days){return None;}Some(group)},
             Some(6)=>{let allowed=["version","part","source","target","range","rows","columns","values","filters","date_group","snapshot"];if p.as_object()?.keys().any(|key|!allowed.contains(&key.as_str()))||p.get("numeric_group").is_some(){return None;}Some(parse_date_group(p.get("date_group")?,6)?)},
             Some(7)=>{let allowed=["version","part","source","target","range","rows","columns","values","filters","date_group","snapshot"];if p.as_object()?.keys().any(|key|!allowed.contains(&key.as_str()))||p.get("numeric_group").is_some(){return None;}let group=parse_date_group(p.get("date_group")?,7)?;if !group.units.iter().any(|unit|is_time_unit(*unit)){return None;}Some(group)},
+            Some(8)=>{let allowed=["version","part","source","target","range","rows","columns","values","filters","snapshot","manual_group"];if p.as_object()?.keys().any(|key|!allowed.contains(&key.as_str()))||p.get("date_group").is_some()||p.get("numeric_group").is_some(){return None;}None},
             _=>None,
         };
         let numeric_group=if p["version"].as_u64()==Some(4) {Some(parse_numeric_group(p.get("numeric_group")?)?)}else{None};
-        if p["version"].as_u64()==Some(4)&&date_group.is_some()||matches!(p["version"].as_u64(),Some(5..=7))&&numeric_group.is_some(){return None;}
-        let mut spec=PivotSpec { source:p["source"].as_str()?.into(),target:p["target"].as_str()?.into(),range,rows,columns,values,filters,date_group,numeric_group };
+        if p.get("version").is_none()&&p.get("manual_group").is_some(){return None;}
+        if p["version"].as_u64()==Some(4)&&date_group.is_some()||matches!(p["version"].as_u64(),Some(5..=8))&&numeric_group.is_some(){return None;}
+        let manual_group=if p["version"].as_u64()==Some(8){Some(parse_manual_group(p.get("manual_group")?)?)}else{None};
+        let mut spec=PivotSpec { source:p["source"].as_str()?.into(),target:p["target"].as_str()?.into(),range,rows,columns,values,filters,date_group,numeric_group,manual_group };
         normalize_spec(&mut spec).ok()?;
         let snapshot: Vec<Vec<Value>> = serde_json::from_value(p["snapshot"].clone()).ok()?;
         validate(&snapshot, &spec).ok()?;
@@ -651,6 +730,11 @@ fn parse_date_group(v:&Value,version:u64)->Option<DateGrouping> {
 }
 fn parse_numeric_group(v:&Value)->Option<NumericGrouping> {
     Some(NumericGrouping {field:usize::try_from(v.get("field")?.as_u64()?).ok()?,interval:v.get("interval")?.as_str()?.into(),start:if v.get("start")?.is_null(){None}else{Some(v["start"].as_str()?.into())},end:if v.get("end")?.is_null(){None}else{Some(v["end"].as_str()?.into())}})
+}
+fn parse_manual_group(v:&Value)->Option<ManualGrouping> {
+    let object=v.as_object()?;if object.len()!=2||object.keys().any(|key|!matches!(key.as_str(),"field"|"groups")){return None;}
+    let groups=v.get("groups")?.as_array()?.iter().map(|group|{let object=group.as_object()?;if object.len()!=2||object.keys().any(|key|!matches!(key.as_str(),"name"|"members")){return None;}Some(ManualGroup {name:group.get("name")?.as_str()?.into(),members:group.get("members")?.as_array()?.clone()})}).collect::<Option<Vec<_>>>()?;
+    Some(ManualGrouping {field:usize::try_from(v.get("field")?.as_u64()?).ok()?,groups})
 }
 fn owned_id(part:&str) -> Option<&str> { part.strip_prefix("xl/pivotTables/pureofficePivot").and_then(|s|s.strip_suffix(".xml")).filter(|s|!s.is_empty() && s.bytes().all(|b|b.is_ascii_digit())) }
 
@@ -720,13 +804,14 @@ pub fn apply(pkg: &mut Package, wb: &Workbook) {
             let body = existing.map(|n| n.children.iter().map(|c| &book[c.span.0..c.span.1]).collect::<String>()).unwrap_or_default();
             book = crate::preserve::set_child(&book,"pivotCaches", &["fileVersion","fileSharing","workbookPr","workbookProtection","bookViews","sheets","functionGroups","externalReferences","definedNames","calcPr","oleSize","customWorkbookViews","pivotCaches","smartTagPr","smartTagTypes","webPublishing","fileRecoveryPr","webPublishObjects","extLst"],Some(&format!("<pivotCaches>{body}{entry}</pivotCaches>"))); pkg.put(&main,book,None);
         }
-        let (definition, rec, pivot) = if prepared.group.is_some()||prepared.numeric_group.is_some(){native_grouped(p,cache_id,&rec_id,&table,&prepared)}else{native_standard(p,cache_id,&rec_id,&table)};let definition=if p.foreign.is_some() {foreign::merge_root(foreign::cache_text(pkg,&p.part).as_deref(),&definition,false)}else{definition};
+        let (definition, rec, pivot) = if prepared.group.is_some()||prepared.numeric_group.is_some()||prepared.manual_group.is_some(){native_grouped(p,cache_id,&rec_id,&table,&prepared)}else{native_standard(p,cache_id,&rec_id,&table)};let definition=if p.foreign.is_some() {foreign::merge_root(foreign::cache_text(pkg,&p.part).as_deref(),&definition,false)}else{definition};
         pkg.put(&cache,definition,Some("application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"));
         pkg.put(&records,rec,Some("application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"));
         let pivot=if p.foreign.is_some() {foreign::merge_root(pkg.text(&p.part).as_deref(),&pivot,true)}else{pivot};pkg.put(&p.part,pivot,Some("application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"));
         if p.foreign.is_some() {continue;}
-        let s = &p.spec;let has_time=s.date_group.as_ref().is_some_and(|g|g.units.iter().any(|unit|is_time_unit(*unit)));let version=if has_time{7}else if s.numeric_group.is_some(){4}else if s.date_group.as_ref().is_some_and(|g|g.day_interval>1){6}else if s.date_group.as_ref().is_some_and(|g|g.units.contains(&DateUnit::Days)){5}else if s.date_group.is_some(){3}else{2};let mut entry=json!({"version":version,"part":p.part,"source":s.source,"target":s.target,"range":[s.range.0,s.range.1,s.range.2,s.range.3],"rows":s.rows,"columns":s.columns,"values":s.values.iter().map(|v|json!({"field":v.field,"aggregate":v.aggregate.name()})).collect::<Vec<_>>(),"filters":s.filters.iter().map(|f|json!({"field":f.field,"included":f.included})).collect::<Vec<_>>(),"snapshot":p.snapshot});if let Some(g)=&s.date_group {entry["date_group"]=if has_time {json!({"field":g.field,"units":g.units.iter().map(|u|u.ooxml()).collect::<Vec<_>>(),"bounds_seconds":g.bounds.and_then(|bounds|if let DateBounds::Seconds((start,end))=bounds {Some(vec![start,end])}else{None})})}else if g.day_interval>1 {json!({"field":g.field,"units":g.units.iter().map(|u|u.ooxml()).collect::<Vec<_>>(),"bounds":g.bounds.and_then(|bounds|if let DateBounds::Days((start,end))=bounds {Some(vec![start,end])}else{None}),"day_interval":g.day_interval})}else{json!({"field":g.field,"units":g.units.iter().map(|u|u.ooxml()).collect::<Vec<_>>(),"bounds":g.bounds.and_then(|bounds|if let DateBounds::Days((start,end))=bounds {Some(vec![start,end])}else{None})})};}
+        let s = &p.spec;let has_time=s.date_group.as_ref().is_some_and(|g|g.units.iter().any(|unit|is_time_unit(*unit)));let version=if s.manual_group.is_some(){8}else if has_time{7}else if s.numeric_group.is_some(){4}else if s.date_group.as_ref().is_some_and(|g|g.day_interval>1){6}else if s.date_group.as_ref().is_some_and(|g|g.units.contains(&DateUnit::Days)){5}else if s.date_group.is_some(){3}else{2};let mut entry=json!({"version":version,"part":p.part,"source":s.source,"target":s.target,"range":[s.range.0,s.range.1,s.range.2,s.range.3],"rows":s.rows,"columns":s.columns,"values":s.values.iter().map(|v|json!({"field":v.field,"aggregate":v.aggregate.name()})).collect::<Vec<_>>(),"filters":s.filters.iter().map(|f|json!({"field":f.field,"included":f.included})).collect::<Vec<_>>(),"snapshot":p.snapshot});if let Some(g)=&s.date_group {entry["date_group"]=if has_time {json!({"field":g.field,"units":g.units.iter().map(|u|u.ooxml()).collect::<Vec<_>>(),"bounds_seconds":g.bounds.and_then(|bounds|if let DateBounds::Seconds((start,end))=bounds {Some(vec![start,end])}else{None})})}else if g.day_interval>1 {json!({"field":g.field,"units":g.units.iter().map(|u|u.ooxml()).collect::<Vec<_>>(),"bounds":g.bounds.and_then(|bounds|if let DateBounds::Days((start,end))=bounds {Some(vec![start,end])}else{None}),"day_interval":g.day_interval})}else{json!({"field":g.field,"units":g.units.iter().map(|u|u.ooxml()).collect::<Vec<_>>(),"bounds":g.bounds.and_then(|bounds|if let DateBounds::Days((start,end))=bounds {Some(vec![start,end])}else{None})})};}
         if let Some(g)=&s.numeric_group {entry["numeric_group"]=json!({"field":g.field,"interval":g.interval,"start":g.start,"end":g.end});}manifest.push(entry);
+        if let Some(g)=&s.manual_group {manifest.last_mut().unwrap()["manual_group"]=json!({"field":g.field,"groups":g.groups.iter().map(|group|json!({"name":group.name,"members":group.members})).collect::<Vec<_>>()});}
     }
     if manifest.is_empty() {pkg.remove(MANIFEST);}else{pkg.put(MANIFEST,json!(manifest).to_string(),Some("application/json"));}apply_best_fit_widths(pkg,wb,&previous);
 }
@@ -774,7 +859,7 @@ fn native_standard(p: &Pivot, cache_id: u32, rec_id: &str, table: &[Vec<Value>])
     let range = format!("{}{}:{}{}",column_name(s.range.1),s.range.0,column_name(s.range.3),s.range.2);
     let def = format!("<?xml version=\"1.0\"?><pivotCacheDefinition xmlns=\"{NS}\" xmlns:r=\"{REL}\" r:id=\"{rec_id}\" recordCount=\"{}\" refreshOnLoad=\"0\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{range}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{}\">{cache_fields}</cacheFields></pivotCacheDefinition>",data.len()-1,esc(&s.source),data[0].len());
     let rec = format!("<?xml version=\"1.0\"?><pivotCacheRecords xmlns=\"{NS}\" count=\"{}\">{records}</pivotCacheRecords>",data.len()-1);
-    let filtered=data.iter().enumerate().filter(|(i,r)|*i==0||meta.foreign().is_none_or(|f|f.excluded.iter().all(|(field,items)|r.get(*field).is_none_or(|value|!items.iter().any(|v|same_value(v,value)))))).map(|(_,r)|r.clone()).collect::<Vec<_>>();let (rows,cols)=groups(&filtered,s,None,None);let row_grand=meta.row_grand();let col_grand=meta.col_grand();
+    let filtered=data.iter().enumerate().filter(|(i,r)|*i==0||meta.foreign().is_none_or(|f|f.excluded.iter().all(|(field,items)|r.get(*field).is_none_or(|value|!items.iter().any(|v|same_value(v,value)))))).map(|(_,r)|r.clone()).collect::<Vec<_>>();let (rows,cols)=groups(&filtered,s,None,None,None);let row_grand=meta.row_grand();let col_grand=meta.col_grand();
     let axis_items=|fields:&[usize],keys:&[String]|fields.iter().zip(keys).map(|(&i,k)|format!("<x v=\"{}\"/>",shared[i][k])).collect::<String>();
     let rf=s.rows.iter().map(|i|format!("<field x=\"{i}\"/>")).collect::<String>();
     let mut ri=rows.keys().map(|k|format!("<i>{}</i>",axis_items(&s.rows,k))).collect::<String>();
@@ -793,7 +878,7 @@ fn native_standard(p: &Pivot, cache_id: u32, rec_id: &str, table: &[Vec<Value>])
     (def,rec,pivot)
 }
 fn native_grouped(p:&Pivot,cache_id:u32,rec_id:&str,table:&[Vec<Value>],prepared:&Prepared)->(String,String,String) {
-    let s=&p.spec;let data=&p.snapshot;let raw_width=data[0].len();let logical_width=prepared.logical[0].len();let g=prepared.group.as_ref();let ng=prepared.numeric_group.as_ref();let group_field=g.map(|g|g.field).or_else(||ng.map(|g|g.field)).unwrap_or(0);let meta=NativeMetadata {pivot:p,cache_id};
+    let s=&p.spec;let data=&p.snapshot;let raw_width=data[0].len();let logical_width=prepared.logical[0].len();let g=prepared.group.as_ref();let ng=prepared.numeric_group.as_ref();let mg=prepared.manual_group.as_ref();let group_field=g.map(|g|g.field).or_else(||ng.map(|g|g.field)).or_else(||mg.map(|g|g.field)).unwrap_or(0);let meta=NativeMetadata {pivot:p,cache_id};
     let mut shared=vec![BTreeMap::<String,usize>::new();raw_width];let mut values=vec![vec![];raw_width];let mut records=String::new();
     for row in data.iter().skip(1) {records.push_str("<r>");for (i,v) in row.iter().enumerate(){let n=*shared[i].entry(key(v)).or_insert_with(||{let n=values[i].len();values[i].push(v.clone());n});records.push_str(&format!("<x v=\"{n}\"/>"));}records.push_str("</r>");}
     for filter in &s.filters {for value in filter.included.iter().flatten(){shared[filter.field].entry(key(value)).or_insert_with(||{let n=values[filter.field].len();values[filter.field].push(value.clone());n});}}
@@ -801,6 +886,7 @@ fn native_grouped(p:&Pivot,cache_id:u32,rec_id:&str,table:&[Vec<Value>],prepared
     let mut domains=values.clone();domains.resize_with(logical_width,Vec::new);
     if let Some(g)=g {for (unit,index) in &g.unit_fields {domains[*index]=g.items[unit].iter().map(|v|json!(v)).collect();}}
     if let Some(g)=ng {domains[g.field]=g.items.iter().map(|v|json!(v)).collect();}
+    if let Some(g)=mg {domains[g.logical_field]=g.domain.clone();}
     let mut maps=vec![BTreeMap::<String,usize>::new();logical_width];
     for (i,vs) in domains.iter().enumerate(){for (n,v) in vs.iter().enumerate(){maps[i].insert(key(v),n);}}
     let mut cache_fields=String::new();let mut fields=String::new();
@@ -819,9 +905,11 @@ fn native_grouped(p:&Pivot,cache_id:u32,rec_id:&str,table:&[Vec<Value>],prepared
             let shared_items=format!("<sharedItems count=\"{}\" containsBlank=\"0\" containsString=\"0\" containsNumber=\"1\" containsMixedTypes=\"0\" containsSemiMixedTypes=\"0\">{raw}</sharedItems>",values[i].len());
             let range=format!("<rangePr groupBy=\"range\" startNum=\"{}\" endNum=\"{}\" groupInterval=\"{}\" autoStart=\"{}\" autoEnd=\"{}\"/>",g.start.text(),g.end.text(),g.interval.text(),u8::from(g.start_auto),u8::from(g.end_auto));
             cache_fields.push_str(&format!("<cacheField name=\"{}\" numFmtId=\"{}\">{shared_items}<fieldGroup base=\"{}\">{range}<groupItems count=\"{}\">{items}</groupItems></fieldGroup></cacheField>",esc(&name),meta.cache_format(i,0),i,g.items.len()));
+        }else if let Some(g)=mg.filter(|g|g.logical_field==i) {
+            let item_xml=g.domain.iter().map(typed_item_xml).collect::<String>();let discrete=values[g.field].iter().map(|value|format!("<x v=\"{}\"/>",g.cache_positions[&key(value)])).collect::<String>();cache_fields.push_str(&format!("<cacheField name=\"{}\" databaseField=\"0\"><fieldGroup base=\"{}\"><discretePr count=\"{}\">{discrete}</discretePr><groupItems count=\"{}\">{item_xml}</groupItems></fieldGroup></cacheField>",esc(&name),g.field,values[g.field].len(),g.domain.len()));
         }else{
             let vs=&values[i];let item_xml=vs.iter().map(|v|match v {Value::Null=>"<m/>".into(),Value::String(v) if v.is_empty()=>"<m/>".into(),Value::String(v)=>format!("<s v=\"{}\"/>",esc(v)),Value::Bool(b)=>format!("<b v=\"{}\"/>",u8::from(*b)),_=>format!("<n v=\"{v}\"/>")}).collect::<String>();
-            cache_fields.push_str(&format!("<cacheField name=\"{}\" numFmtId=\"{}\"><sharedItems count=\"{}\" containsBlank=\"{}\" containsString=\"{}\" containsNumber=\"{}\" containsMixedTypes=\"1\" containsSemiMixedTypes=\"1\">{item_xml}</sharedItems></cacheField>",esc(&name),meta.cache_format(i,0),vs.len(),u8::from(vs.iter().any(|v|v.is_null()||v.as_str()==Some(""))),u8::from(vs.iter().any(Value::is_string)),u8::from(vs.iter().any(Value::is_number))));
+            let parent=mg.filter(|g|g.field==i).map(|g|format!("<fieldGroup par=\"{}\"/>",g.logical_field)).unwrap_or_default();cache_fields.push_str(&format!("<cacheField name=\"{}\" numFmtId=\"{}\"><sharedItems count=\"{}\" containsBlank=\"{}\" containsString=\"{}\" containsNumber=\"{}\" containsMixedTypes=\"1\" containsSemiMixedTypes=\"1\">{item_xml}</sharedItems>{parent}</cacheField>",esc(&name),meta.cache_format(i,0),vs.len(),u8::from(vs.iter().any(|v|v.is_null()||v.as_str()==Some(""))),u8::from(vs.iter().any(Value::is_string)),u8::from(vs.iter().any(Value::is_number))));
         }
         let filter=s.filters.iter().find(|f|f.field==i);let axis=if s.rows.contains(&i){" axis=\"axisRow\""}else if s.columns.contains(&i){" axis=\"axisCol\""}else if filter.is_some(){" axis=\"axisPage\""}else{""};
         let flag=if s.values.iter().any(|v|v.field==i){" dataField=\"1\""}else{""};let multiple=if filter.is_some_and(|f|f.included.is_some()){" multipleItemSelectionAllowed=\"1\""}else{""};let items=domains[i].iter().enumerate().map(|(n,v)|{let hide=filter.and_then(|f|f.included.as_ref()).is_some_and(|xs|!xs.iter().any(|x|key(x)==key(v)))||meta.hidden(i,v);format!("<item x=\"{n}\"{}/>",if hide{" h=\"1\""}else{""})}).collect::<String>();
@@ -830,7 +918,7 @@ fn native_grouped(p:&Pivot,cache_id:u32,rec_id:&str,table:&[Vec<Value>],prepared
     let range=format!("{}{}:{}{}",column_name(s.range.1),s.range.0,column_name(s.range.3),s.range.2);
     let def=format!("<?xml version=\"1.0\"?><pivotCacheDefinition xmlns=\"{NS}\" xmlns:r=\"{REL}\" r:id=\"{rec_id}\" recordCount=\"{}\" refreshOnLoad=\"0\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{range}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{logical_width}\">{cache_fields}</cacheFields></pivotCacheDefinition>",data.len()-1,esc(&s.source));
     let rec=format!("<?xml version=\"1.0\"?><pivotCacheRecords xmlns=\"{NS}\" count=\"{}\">{records}</pivotCacheRecords>",data.len()-1);
-    let filtered=prepared.logical.iter().enumerate().filter(|(i,r)|*i==0||meta.foreign().is_none_or(|f|f.excluded.iter().all(|(field,items)|r.get(*field).is_none_or(|value|!items.iter().any(|v|same_value(v,value)))))).map(|(_,r)|r.clone()).collect::<Vec<_>>();let (rows,cols)=groups(&filtered,s,g,ng);let row_grand=meta.row_grand();let col_grand=meta.col_grand();let axis_items=|fs:&[usize],ks:&[String]|fs.iter().zip(ks).map(|(&i,k)|{let date_grouped=g.is_some_and(|g|g.unit_fields.values().any(|&field|field==i));let n=if date_grouped||ng.is_some_and(|g|g.field==i){k.strip_prefix("g:").and_then(|n|n.parse::<usize>().ok()).unwrap_or(0)}else{maps[i][k]};format!("<x v=\"{n}\"/>")}).collect::<String>();
+    let filtered=prepared.logical.iter().enumerate().filter(|(i,r)|*i==0||meta.foreign().is_none_or(|f|f.excluded.iter().all(|(field,items)|r.get(*field).is_none_or(|value|!items.iter().any(|v|same_value(v,value)))))).map(|(_,r)|r.clone()).collect::<Vec<_>>();let (rows,cols)=groups(&filtered,s,g,ng,mg);let row_grand=meta.row_grand();let col_grand=meta.col_grand();let axis_items=|fs:&[usize],ks:&[String]|fs.iter().zip(ks).map(|(&i,k)|{let date_grouped=g.is_some_and(|g|g.unit_fields.values().any(|&field|field==i));let manual_grouped=mg.is_some_and(|g|g.logical_field==i);let n=if manual_grouped{k.strip_prefix("g:").and_then(|n|n.parse::<usize>().ok()).expect("prepared manual domain index is valid")}else if date_grouped||ng.is_some_and(|g|g.field==i){k.strip_prefix("g:").and_then(|n|n.parse::<usize>().ok()).unwrap_or(0)}else{maps[i][k]};format!("<x v=\"{n}\"/>")}).collect::<String>();
     let rf=s.rows.iter().map(|i|format!("<field x=\"{i}\"/>" )).collect::<String>();let mut ri=rows.keys().map(|k|format!("<i>{}</i>",axis_items(&s.rows,k))).collect::<String>();if col_grand{ri.push_str(&format!("<i t=\"grand\">{}</i>","<x/>".repeat(s.rows.len())));}
     let df=meta.data_fields(data);
     let multi=s.values.len()>1;let mut col_fields=s.columns.iter().map(|i|format!("<field x=\"{i}\"/>" )).collect::<String>();if multi{col_fields.push_str("<field x=\"-2\"/>");}
@@ -848,7 +936,117 @@ mod foreign_fixtures;
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn spec() -> PivotSpec { PivotSpec { source:"Sheet1".into(),range:(1,1,5,3),rows:vec![0],columns:vec![1],values:vec![PivotValue { field:2,aggregate:Aggregate::Sum }],filters:vec![],date_group:None,numeric_group:None,target:String::new() } }
+    fn spec() -> PivotSpec { PivotSpec { source:"Sheet1".into(),range:(1,1,5,3),rows:vec![0],columns:vec![1],values:vec![PivotValue { field:2,aggregate:Aggregate::Sum }],filters:vec![],date_group:None,numeric_group:None,manual_group:None,target:String::new() } }
+    #[test]
+    fn manual_grouping_keeps_typed_members_unassigned_values_and_filter_cache_mapping() {
+        let data=vec![vec![json!("Category"),json!("Sales"),json!("Region")],vec![json!(1),json!(10),json!("E")],vec![json!("1"),json!(20),json!("E")],vec![json!(true),json!(30),json!("W")],vec![Value::Null,json!(40),json!("W")],vec![json!("(空白)"),json!(50),json!("W")]];
+        let manual=ManualGrouping {field:0,groups:vec![ManualGroup {name:"Number".into(),members:vec![json!(1.0)]},ManualGroup {name:"Boolean".into(),members:vec![json!(true)]}]};
+        let filter=PivotFilter {field:0,included:Some(vec![json!(1),json!(7)])};let mut s=spec();s.rows=vec![3];s.columns=vec![2];s.values=vec![PivotValue {field:0,aggregate:Aggregate::Sum},PivotValue {field:1,aggregate:Aggregate::Sum}];s.filters=vec![filter.clone()];s.manual_group=Some(manual.clone());
+        let prepared=prepare_fields_with_manual(&data,None,None,Some(&manual),&[filter]).unwrap();assert_eq!(prepared.logical[0][3],json!("Category (Group)"));assert_eq!(prepared.logical[1][3],json!("Number"));assert_eq!(prepared.logical[2][3],json!("1"));assert_eq!(prepared.logical[3][3],json!("Boolean"));assert!(prepared.manual_group.as_ref().unwrap().cache_positions.contains_key(&key(&json!(7))));
+        let table=summary_prepared(&prepared,&s,None).unwrap();let pivot=Pivot {part:"xl/pivotTables/pureofficePivot1.xml".into(),spec:s,snapshot:data.clone(),foreign:None,auto_fit_widths:PivotAutoFitWidths::default()};let (definition,records,_)=native_grouped(&pivot,1,"rId1",&table,&prepared);
+        assert!(definition.contains("<fieldGroup par=\"3\"/>"));assert!(definition.contains("<fieldGroup base=\"0\"><discretePr count=\"6\">"));assert!(definition.contains("<groupItems count=\"6\"><s v=\"Number\"/><s v=\"Boolean\"/>"));assert!(definition.contains("<n v=\"7\"/>"));assert_eq!(records.matches("<r>").count(),5);assert_eq!(records.matches("<x v=").count(),15);
+        let mut duplicate=manual.clone();duplicate.groups[1].members.push(json!(1));assert!(prepare_fields_with_manual(&data,None,None,Some(&duplicate),&[]).is_err_and(|error|error.to_string().contains("only once")));
+        let mut conflict=manual.clone();conflict.groups[0].name="1".into();assert!(prepare_fields_with_manual(&data,None,None,Some(&conflict),&[]).is_err_and(|error|error.to_string().contains("rename")));
+        let mut invalid=manual;invalid.groups[0].members.push(json!({"not":"scalar"}));assert!(prepare_fields_with_manual(&data,None,None,Some(&invalid),&[]).is_err());
+    }
+    #[test]
+    fn manual_display_label_collision_uses_public_numeric_source_values_atomically() {
+        fn base(wb:&Workbook,end:i32,name:&str)->PivotSpec {let mut s=spec();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,end,2);s.rows=vec![2];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.manual_group=Some(ManualGrouping {field:0,groups:vec![ManualGroup {name:name.into(),members:vec![json!(1),json!(2)]},ManualGroup {name:"Group 2".into(),members:vec![json!(3),json!(4)]}]});s}
+        let mut wb=Workbook::new("Manual display collision");wb.fill(0,&[vec!["DateSerial".into(),"Amount".into()],vec!["1".into(),"2".into()],vec!["2".into(),"3".into()],vec!["3".into(),"5".into()],vec!["4".into(),"7".into()],vec!["5".into(),"11".into()]]).unwrap();let source=wb.sheet_name(0).unwrap();let data=source_data(&wb,&source,(1,1,6,2)).unwrap();assert_eq!(data[5][0].as_f64(),Some(5.));assert_eq!(label(&data[5][0]),"5.0");assert_eq!(manual_display_label(&data[5][0]),"5");assert_eq!(wb.model.get_formatted_cell_value(0,6,1).unwrap(),"5");let mut scalars=Workbook::new("Manual scalar display");scalars.fill(0,&[vec!["Value".into()],vec!["1.25".into()],vec!["0".into()],vec!["-0".into()],vec!["TRUE".into()],vec!["".into()],vec!["(空白)".into()]]).unwrap();let scalar_source=scalars.sheet_name(0).unwrap();let scalar_data=source_data(&scalars,&scalar_source,(1,1,7,1)).unwrap();for row in [1usize,2,3,4] {let value=&scalar_data[row][0];assert_eq!(manual_display_label(value),scalars.model.get_formatted_cell_value(0,row as i32+1,1).unwrap(),"row {row} value {value}");}assert!(scalar_data[4][0].is_boolean());assert_eq!(manual_display_label(&json!(1.25)),"1.25");assert_eq!(manual_display_label(&json!(0.0)),"0");assert_eq!(manual_display_label(&json!(-0.0)),"0");assert_eq!(manual_display_label(&json!(true)),"TRUE");assert_eq!(manual_display_label(&json!(false)),"FALSE");assert_eq!(manual_display_label(&Value::Null),"(空白)");assert_eq!(manual_display_label(&json!("")),"(空白)");assert_eq!(manual_display_label(&json!("(空白)")),"(空白)");
+        let mut invalid=base(&wb,6,"5");let before=wb.model.to_bytes();assert!(wb.create_pivot(invalid.clone()).unwrap_err().to_string().contains("ungrouped item label"));assert_eq!(wb.model.to_bytes(),before);assert!(wb.pivots.is_empty());
+        invalid=base(&wb,6,"Group 1");wb.create_pivot(invalid).unwrap();let mut changed=wb.pivots[0].spec.clone();changed.manual_group.as_mut().unwrap().groups[0].name="5".into();let before=wb.model.to_bytes();let pivots=wb.pivots.clone();assert!(wb.configure_pivot(0,changed).unwrap_err().to_string().contains("ungrouped item label"));assert_eq!(wb.model.to_bytes(),before);assert_eq!(wb.pivots,pivots);
+        let mut refresh=Workbook::new("Manual display refresh");refresh.fill(0,&[vec!["DateSerial".into(),"Amount".into()],vec!["1".into(),"2".into()],vec!["2".into(),"3".into()],vec!["3".into(),"5".into()],vec!["4".into(),"7".into()]]).unwrap();let mut refresh_spec=base(&refresh,6,"5");refresh_spec.range=(1,1,6,2);refresh.create_pivot(refresh_spec).unwrap();refresh.model.set_user_input(0,6,1,"5").unwrap();refresh.model.set_user_input(0,6,2,"11").unwrap();let before=refresh.model.to_bytes();let pivots=refresh.pivots.clone();assert!(refresh.refresh_pivot(0).unwrap_err().to_string().contains("ungrouped item label"));assert_eq!(refresh.model.to_bytes(),before);assert_eq!(refresh.pivots,pivots);
+        let mut grouped=Workbook::new("Manual grouped same label");grouped.fill(0,&[vec!["DateSerial".into(),"Amount".into()],vec!["1".into(),"2".into()],vec!["2".into(),"3".into()],vec!["3".into(),"5".into()],vec!["4".into(),"7".into()],vec!["5".into(),"11".into()]]).unwrap();let mut legal=base(&grouped,6,"Group 1");legal.manual_group.as_mut().unwrap().groups.push(ManualGroup {name:"5".into(),members:vec![json!(5)]});grouped.create_pivot(legal).unwrap();assert_eq!(grouped.pivots.len(),1);
+    }
+
+    #[test]
+    fn manual_display_collision_matrix_matches_ironcalc_general_pivot_labels() {
+        for input in ["1e20","1e-9","1.2345678901234567","1.25","0","-0","TRUE","FALSE","","(空白)"] {
+            let mut wb=Workbook::new("Manual General display matrix");wb.fill(0,&[vec!["Value".into(),"Amount".into()],vec!["member".into(),"1".into()],vec![input.into(),"2".into()]]).unwrap();let source=wb.sheet_name(0).unwrap();let data=source_data(&wb,&source,(1,1,3,2)).unwrap();let value=&data[2][0];let display=manual_display_label(value);let mut s=spec();s.source=source;s.range=(1,1,3,2);s.rows=vec![2];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.manual_group=Some(ManualGrouping {field:0,groups:vec![ManualGroup {name:"Held".into(),members:vec![json!("member")]}]});wb.create_pivot(s).unwrap();let pivot=&wb.pivots[0];let table=summarize(&pivot.snapshot,&pivot.spec).unwrap();let target=wb.sheet_names().iter().position(|name|name==&pivot.spec.target).unwrap() as u32;let labels=(1..=table.len() as i32).map(|row|wb.model.get_formatted_cell_value(target,row,1).unwrap()).collect::<Vec<_>>();assert!(labels.contains(&display),"pivot label mismatch for {input}: expected {display:?}, saw {labels:?}");let mut changed=wb.pivots[0].spec.clone();changed.manual_group.as_mut().unwrap().groups[0].name=display.clone();let before=wb.model.to_bytes();let pivots=wb.pivots.clone();assert!(wb.configure_pivot(0,changed).unwrap_err().to_string().contains("ungrouped item label"),"{input}: {display}");assert_eq!(wb.model.to_bytes(),before);assert_eq!(wb.pivots,pivots);
+        }
+    }
+
+    #[test]
+    fn manual_group_base_field_remains_a_measure_and_report_filter_through_public_apis() {
+        let data=vec![vec![json!("Category"),json!("Sales")],vec![json!(1),json!(10)],vec![json!(2),json!(20)]];let mut s=spec();s.rows=vec![2];s.columns.clear();s.values=vec![PivotValue {field:0,aggregate:Aggregate::Sum},PivotValue {field:1,aggregate:Aggregate::Sum}];s.filters=vec![PivotFilter {field:0,included:Some(vec![json!(1),json!(9)])}];s.manual_group=Some(ManualGrouping {field:0,groups:vec![ManualGroup {name:"One".into(),members:vec![json!(1)]}]});assert!(validate_spec(&data,&s).is_ok());
+        let mut wb=Workbook::new("Manual base measure");wb.fill(0,&[vec!["Category".into(),"Sales".into()],vec!["1".into(),"10".into()],vec!["2".into(),"20".into()]]).unwrap();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,3,2);let index=wb.create_pivot(s).unwrap();let mut configured=wb.pivots[index].spec.clone();configured.manual_group.as_mut().unwrap().groups[0].name="Renamed".into();wb.configure_pivot(index,configured).unwrap();assert_eq!(wb.pivots[index].spec.values.len(),2);assert_eq!(wb.pivots[index].spec.filters[0].field,0);assert_eq!(wb.pivots[index].spec.manual_group.as_ref().unwrap().groups[0].name,"Renamed");
+    }
+    #[test]
+    fn manual_group_refresh_keeps_absent_definitions_and_reassigns_values() {
+        let mut wb=Workbook::new("Manual refresh");wb.fill(0,&[vec!["Category".into(),"Sales".into()],vec!["A".into(),"10".into()],vec!["B".into(),"20".into()]]).unwrap();let mut s=spec();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,3,2);s.rows=vec![2];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.manual_group=Some(ManualGrouping {field:0,groups:vec![ManualGroup {name:"Group A".into(),members:vec![json!("A")]},ManualGroup {name:"Group B".into(),members:vec![json!("B")]},ManualGroup {name:"Group C".into(),members:vec![json!("C")]}]});wb.create_pivot(s).unwrap();let summary=|wb:&Workbook|summarize(&wb.pivots[0].snapshot,&wb.pivots[0].spec).unwrap();assert!(summary(&wb).iter().all(|row|row.first()!=Some(&json!("Group C"))));
+        wb.model.set_user_input(0,2,1,"B").unwrap();wb.model.set_user_input(0,3,1,"C").unwrap();wb.refresh_pivot(0).unwrap();let refreshed=summary(&wb);assert!(refreshed.iter().all(|row|row.first()!=Some(&json!("Group A"))));assert!(refreshed.iter().any(|row|row.first()==Some(&json!("Group B"))));assert!(refreshed.iter().any(|row|row.first()==Some(&json!("Group C"))));let mut configured=wb.pivots[0].spec.clone();configured.manual_group.as_mut().unwrap().groups[1].name="Renamed B".into();configured.manual_group.as_mut().unwrap().groups[2].members=vec![json!("D")];wb.configure_pivot(0,configured.clone()).unwrap();let changed=summary(&wb);assert!(changed.iter().any(|row|row.first()==Some(&json!("Renamed B"))));assert!(changed.iter().any(|row|row.first()==Some(&json!("C"))));assert!(changed.iter().all(|row|row.first()!=Some(&json!("Group C"))));
+        wb.model.set_user_input(0,2,1,"A").unwrap();wb.model.set_user_input(0,3,1,"D").unwrap();wb.refresh_pivot(0).unwrap();let returned=summary(&wb);assert!(returned.iter().any(|row|row.first()==Some(&json!("Group A"))));assert!(returned.iter().any(|row|row.first()==Some(&json!("Group C"))));let bytes=wb.save(pureoffice_opc::FileKind::Xlsx).unwrap();let reopened=Workbook::open(&bytes,pureoffice_opc::FileKind::Xlsx,"Manual reopened").unwrap();assert_eq!(reopened.pivots[0].spec.manual_group,wb.pivots[0].spec.manual_group);
+    }
+    #[test]
+    fn manual_refresh_batch_rolls_back_prior_pivot_when_new_value_conflicts_with_group_name() {
+        let mut wb=Workbook::new("Manual batch rollback");wb.fill(0,&[vec!["Category".into(),"Sales".into()],vec!["A".into(),"10".into()],vec!["B".into(),"20".into()]]).unwrap();let mut ordinary=spec();ordinary.source=wb.sheet_name(0).unwrap();ordinary.range=(1,1,3,2);ordinary.rows=vec![0];ordinary.columns.clear();ordinary.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];let first=wb.create_pivot(ordinary).unwrap();let mut manual=spec();manual.source=wb.sheet_name(0).unwrap();manual.range=(1,1,3,2);manual.rows=vec![2];manual.columns.clear();manual.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];manual.manual_group=Some(ManualGrouping {field:0,groups:vec![ManualGroup {name:"Alpha".into(),members:vec![json!("A")]}]});let second=wb.create_pivot(manual).unwrap();assert_eq!((first,second),(0,1));let old_pivots=wb.pivots.clone();let old_model=wb.model.to_bytes();wb.model.set_user_input(0,3,1,"Alpha").unwrap();let changed_model=wb.model.to_bytes();assert!(wb.refresh_pivots(&[0,1]).is_err());assert_eq!(wb.pivots,old_pivots);assert_eq!(wb.model.to_bytes(),changed_model);assert_ne!(changed_model,old_model);
+    }
+    #[test]
+    fn manual_group_blank_and_zero_members_keep_existing_value_identity() {
+        let data=vec![vec![json!("Value")],vec![json!(-0.0)],vec![json!("")],vec![json!("0")]];let manual=ManualGrouping {field:0,groups:vec![ManualGroup {name:"Blank and zero".into(),members:vec![json!(0.0),Value::Null]}]};let prepared=prepare_fields_with_manual(&data,None,None,Some(&manual),&[]).unwrap();assert_eq!(prepared.logical[1][1],json!("Blank and zero"));assert_eq!(prepared.logical[2][1],json!("Blank and zero"));assert_eq!(prepared.logical[3][1],json!("0"));
+        let duplicates=ManualGrouping {field:0,groups:vec![ManualGroup {name:"A".into(),members:vec![json!(0.0),json!(-0.0)]}]};assert!(prepare_fields_with_manual(&data,None,None,Some(&duplicates),&[]).is_err());let blank_duplicates=ManualGrouping {field:0,groups:vec![ManualGroup {name:"A".into(),members:vec![Value::Null,json!("")]}]};assert!(prepare_fields_with_manual(&data,None,None,Some(&blank_duplicates),&[]).is_err());
+    }
+    #[test]
+    fn manual_group_budget_preflights_expanded_cells_maps_and_logical_width() {
+        let manual=ManualGrouping {field:0,groups:vec![ManualGroup {name:"A".into(),members:vec![json!("A")]}]};let make_data=|len:usize|{let mut data=Vec::with_capacity(len);data.push(vec![json!("Category"),json!("Sales")]);data.extend((1..len).map(|_|vec![json!("A"),json!(1)]));data};
+        assert!(prepare_fields_with_manual(&make_data(19_998),None,None,Some(&manual),&[]).is_ok());assert!(prepare_fields_with_manual(&make_data(19_999),None,None,Some(&manual),&[]).is_err());let mut s=spec();s.rows=vec![2];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.manual_group=Some(manual.clone());assert!(validate_spec(&make_data(19_998),&s).is_ok());assert!(validate_spec(&make_data(19_999),&s).is_err());
+        let headers=(0..16_384).map(|index|json!(format!("Field {index}"))).collect::<Vec<_>>();assert!(prepare_fields_with_manual(&[headers],None,None,Some(&manual),&[]).is_err_and(|error|error.to_string().contains("worksheet width")));
+    }
+    #[test]
+    fn manual_group_manifest_v8_round_trips_twice_without_legacy_group_keys() {
+        let mut wb=Workbook::new("Manual groups");wb.fill(0,&[vec!["Category".into(),"Sales".into()],vec!["1".into(),"10".into()],vec!["2".into(),"20".into()]]).unwrap();let mut s=spec();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,3,2);s.rows=vec![2];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.manual_group=Some(ManualGrouping {field:0,groups:vec![ManualGroup {name:"Primary".into(),members:vec![json!(1)]},ManualGroup {name:"Secondary".into(),members:vec![json!(2)]}]});wb.create_pivot(s.clone()).unwrap();
+        let first=wb.save(pureoffice_opc::FileKind::Xlsx).unwrap();let pkg=Package::read(&first).unwrap();let manifest=serde_json::from_str::<Value>(&pkg.text(MANIFEST).unwrap()).unwrap();assert_eq!(manifest[0]["version"],json!(8));assert!(!manifest[0].as_object().unwrap().contains_key("date_group"));assert!(!manifest[0].as_object().unwrap().contains_key("numeric_group"));assert_eq!(manifest[0]["manual_group"]["groups"][0]["members"],json!([1]));
+        let cache=xml::parse(&pkg.text("xl/pivotCache/pureofficeCache1.xml").unwrap()).unwrap();let fields=&cache.child("cacheFields").unwrap().children;assert_eq!(fields.len(),3);assert_eq!(fields[0].child("fieldGroup").unwrap().attr("par"),Some("2"));assert_eq!(fields[0].child("sharedItems").unwrap().children.iter().map(|item|item.attr("v")).collect::<Vec<_>>(),vec![Some("1.0"),Some("2.0")]);let discrete=fields[2].child("fieldGroup").unwrap();assert_eq!(discrete.attr("base"),Some("0"));assert_eq!(discrete.child("discretePr").unwrap().attr("count"),Some("2"));assert_eq!(discrete.child("discretePr").unwrap().children.iter().map(|item|item.attr("v")).collect::<Vec<_>>(),vec![Some("0"),Some("1")]);assert_eq!(discrete.child("groupItems").unwrap().children.len(),2);
+        let records=xml::parse(&pkg.text("xl/pivotCache/pureofficeRecords1.xml").unwrap()).unwrap();assert_eq!(records.children.iter().filter(|n|n.name=="r").count(),2);assert!(records.children.iter().filter(|n|n.name=="r").all(|row|row.children.len()==2));
+        let back=Workbook::open(&first,pureoffice_opc::FileKind::Xlsx,"Manual back").unwrap();assert_eq!(back.pivots[0].spec.manual_group,s.manual_group);let second=back.save(pureoffice_opc::FileKind::Xlsx).unwrap();let twice=Workbook::open(&second,pureoffice_opc::FileKind::Xlsx,"Manual twice").unwrap();assert_eq!(twice.pivots[0].spec.manual_group,s.manual_group);assert_eq!(twice.pivots[0].snapshot,back.pivots[0].snapshot);
+        for (version,field) in [(7,None),(9,None),(8,Some("date_group")),(8,Some("bad_group_key"))] {let mut damaged=manifest.clone();damaged[0]["version"]=json!(version);if version==7{damaged[0]["manual_group"]=manifest[0]["manual_group"].clone();}else if let Some(field)=field{if field=="date_group"{damaged[0][field]=Value::Null;}else{damaged[0]["manual_group"]["unexpected"]=json!(true);}}let mut bad=Package::read(&first).unwrap();bad.put(MANIFEST,serde_json::to_string(&damaged).unwrap(),None);assert!(read_manifest(&bad).is_empty(),"version={version} field={field:?}");}
+        let mut opaque=Package::read(&first).unwrap();opaque.remove(MANIFEST);let cache_part="xl/pivotCache/pureofficeCache1.xml";let original=opaque.get(cache_part).unwrap().to_vec();let reopened=Workbook::open(&opaque.write(),pureoffice_opc::FileKind::Xlsx,"Opaque discrete fixture").unwrap();let preserved=Package::read(&reopened.save(pureoffice_opc::FileKind::Xlsx).unwrap()).unwrap();assert_eq!(preserved.get(cache_part),Some(original.as_slice()));
+    }
+    fn manual_cache_value(item:&xml::Node)->Value {match item.name.as_str(){"m"=>Value::Null,"s"=>json!(item.attr("v").unwrap()),"n"=>json!(item.attr("v").unwrap().parse::<f64>().unwrap()),"b"=>json!(matches!(item.attr("v"),Some("1"|"true"))),_=>panic!("unexpected manual item {}",item.name)}}
+    #[test]
+    fn manual_group_public_cache_axes_and_external_filter_round_trip() {
+        let mut wb=Workbook::new("Manual typed cache");wb.fill(0,&[vec!["Category".into(),"Region".into(),"Sales".into(),"Units".into()],vec!["1".into(),"East".into(),"10".into(),"1".into()],vec!["1".into(),"West".into(),"20".into(),"2".into()],vec!["TRUE".into(),"East".into(),"30".into(),"3".into()],vec!["".into(),"West".into(),"40".into(),"4".into()],vec!["(空白)".into(),"East".into(),"50".into(),"5".into()],vec!["0".into(),"West".into(),"60".into(),"6".into()],vec!["A".into(),"East".into(),"70".into(),"7".into()]]).unwrap();wb.model.set_user_input(0,3,1,"'1").unwrap();wb.model.set_user_input(0,4,1,"TRUE").unwrap();wb.model.set_user_input(0,7,1,"-0").unwrap();
+        let mut s=spec();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,8,4);s.rows=vec![4];s.columns=vec![1];s.values=vec![PivotValue {field:0,aggregate:Aggregate::Sum},PivotValue {field:2,aggregate:Aggregate::Sum},PivotValue {field:3,aggregate:Aggregate::Count}];s.filters=vec![PivotFilter {field:0,included:Some(vec![json!(1),json!("1"),json!(true),Value::Null,json!("(空白)"),json!(0.0),json!("A"),json!(7)])}];s.manual_group=Some(ManualGrouping {field:0,groups:vec![ManualGroup {name:"Numeric one".into(),members:vec![json!(1.0)]},ManualGroup {name:"Text one".into(),members:vec![json!("1")]},ManualGroup {name:"Boolean".into(),members:vec![json!(true)]},ManualGroup {name:"Blank".into(),members:vec![Value::Null]},ManualGroup {name:"Zero".into(),members:vec![json!(0.0)]}]});
+        let snapshot=source_data(&wb,&s.source,s.range).unwrap();assert_eq!(snapshot[1][0].as_f64(),Some(1.));assert_eq!(snapshot[2][0].as_str(),Some("1"));assert_eq!(snapshot[3][0].as_bool(),Some(true));assert!(snapshot[4][0].is_null());assert_eq!(snapshot[5][0].as_str(),Some("(空白)"));assert_eq!(snapshot[6][0].as_f64(),Some(0.));
+        let index=wb.create_pivot(s.clone()).unwrap();let first=wb.save(pureoffice_opc::FileKind::Xlsx).unwrap();let pkg=Package::read(&first).unwrap();let manifest=serde_json::from_slice::<Value>(pkg.get(MANIFEST).unwrap()).unwrap();let pivot_part=manifest[0]["part"].as_str().unwrap();let cache_part=pkg.rels(pivot_part).into_iter().find(|rel|rel.short_kind()=="pivotCacheDefinition").unwrap().target;let records_part=pkg.rels(&cache_part).into_iter().find(|rel|rel.short_kind()=="pivotCacheRecords").unwrap().target;let cache=xml::parse(&pkg.text(&cache_part).unwrap()).unwrap();let fields=&cache.child("cacheFields").unwrap().children;assert_eq!(fields.len(),5);assert_eq!(fields[0].child("fieldGroup").unwrap().attr("par"),Some("4"));
+        let group=fields[4].child("fieldGroup").unwrap();assert_eq!(group.attr("base"),Some("0"));assert!(group.child("rangePr").is_none());let raw_items=&fields[0].child("sharedItems").unwrap().children;let discrete=&group.child("discretePr").unwrap().children;let domain=group.child("groupItems").unwrap().children.iter().map(manual_cache_value).collect::<Vec<_>>();assert_eq!(discrete.len(),raw_items.len());assert_eq!(group.child("discretePr").unwrap().attr("count").unwrap().parse::<usize>().unwrap(),raw_items.len());assert_eq!(&domain[..5],&s.manual_group.as_ref().unwrap().groups.iter().map(|group|json!(group.name)).collect::<Vec<_>>());
+        for (item,mapping) in raw_items.iter().zip(discrete) {let raw=manual_cache_value(item);let group_index=s.manual_group.as_ref().unwrap().groups.iter().position(|group|group.members.iter().any(|member|same_value(member,&raw)));let logical=group_index.map(|group|json!(s.manual_group.as_ref().unwrap().groups[group].name)).unwrap_or(raw.clone());let expected=domain.iter().position(|item|same_value(item,&logical)).unwrap();assert_eq!(mapping.attr("v").unwrap().parse::<usize>().unwrap(),expected,"shared item {raw}");}
+        assert!(raw_items.iter().any(|item|same_value(&manual_cache_value(item),&json!(7))));let records=xml::parse(&pkg.text(&records_part).unwrap()).unwrap();let rows=records.children.iter().filter(|node|node.name=="r").collect::<Vec<_>>();assert_eq!(rows.len(),7);assert!(rows.iter().all(|row|row.children.len()==4));
+        let pivot=xml::parse(&pkg.text(pivot_part).unwrap()).unwrap();let indices=|name:&str|pivot.child(name).unwrap().children.iter().filter_map(|field|field.attr("x").and_then(|value|value.parse::<i32>().ok())).collect::<Vec<_>>();assert_eq!(indices("rowFields"),vec![4]);assert_eq!(&indices("colFields")[..1],&[1]);assert_eq!(pivot.child("pageFields").unwrap().children[0].attr("fld"),Some("0"));assert_eq!(pivot.child("dataFields").unwrap().children.iter().map(|field|field.attr("fld").unwrap().parse::<usize>().unwrap()).collect::<Vec<_>>(),vec![0,2,3]);assert_eq!(pivot.child("pivotFields").unwrap().children.len(),5);
+        assert_eq!(manifest[0]["snapshot"].as_array().unwrap().len(),snapshot.len());assert!(manifest[0]["snapshot"].as_array().unwrap().iter().all(|row|row.as_array().unwrap().len()==4));let reopened=Workbook::open(&first,pureoffice_opc::FileKind::Xlsx,"Manual typed reopen").unwrap();assert_eq!(reopened.pivots[index].snapshot,snapshot);assert_eq!(reopened.pivots[index].spec.manual_group,s.manual_group);let second=reopened.save(pureoffice_opc::FileKind::Xlsx).unwrap();let twice=Workbook::open(&second,pureoffice_opc::FileKind::Xlsx,"Manual typed twice").unwrap();assert_eq!(twice.pivots[index].snapshot,snapshot);assert_eq!(twice.pivots[index].spec.rows,vec![4]);assert_eq!(twice.pivots[index].spec.columns,vec![1]);
+    }
+    #[test]
+    fn manual_refresh_rebinds_unique_headers_and_rejects_missing_or_ambiguous_headers() {
+        let mut wb=Workbook::new("Manual header rebind");wb.fill(0,&[vec!["Category".into(),"Region".into(),"Sales".into()],vec!["1".into(),"East".into(),"10".into()],vec!["2".into(),"West".into(),"20".into()]]).unwrap();let mut s=spec();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,3,3);s.rows=vec![3,0];s.columns=vec![1];s.values=vec![PivotValue {field:0,aggregate:Aggregate::Sum},PivotValue {field:2,aggregate:Aggregate::Sum}];s.manual_group=Some(ManualGrouping {field:0,groups:vec![ManualGroup {name:"One".into(),members:vec![json!(1)]},ManualGroup {name:"Two".into(),members:vec![json!(2)]}]});wb.create_pivot(s).unwrap();
+        for (row,values) in [["Region","Sales","Category"],["East","10","1"],["West","20","2"]].iter().enumerate(){for (column,value) in values.iter().enumerate(){wb.model.set_user_input(0,row as i32+1,column as i32+1,value).unwrap();}}
+        wb.refresh_pivot(0).unwrap();let rebound=&wb.pivots[0].spec;assert_eq!(rebound.manual_group.as_ref().unwrap().field,2);assert_eq!(rebound.rows,vec![3,2]);assert_eq!(rebound.columns,vec![0]);assert_eq!(rebound.values.iter().map(|value|value.field).collect::<Vec<_>>(),vec![2,1]);
+        wb.model.set_user_input(0,1,3,"Kind").unwrap();let before_model=wb.model.to_bytes();let before_pivots=wb.pivots.clone();let error=wb.refresh_pivot(0).unwrap_err().to_string();assert!(error.contains("missing"));assert_eq!(wb.model.to_bytes(),before_model);assert_eq!(wb.pivots,before_pivots);
+        wb.model.set_user_input(0,1,3,"Category").unwrap();wb.model.set_user_input(0,1,1,"Category").unwrap();let before_model=wb.model.to_bytes();let before_pivots=wb.pivots.clone();let error=wb.refresh_pivot(0).unwrap_err().to_string();assert!(error.contains("ambiguous"));assert_eq!(wb.model.to_bytes(),before_model);assert_eq!(wb.pivots,before_pivots);
+    }
+    #[test]
+    fn manual_group_history_tracks_create_configure_refresh_delete_and_convert() {
+        use crate::history::WorkbookHistory;
+        let mut wb=Workbook::new("Manual history");wb.fill(0,&[vec!["Category".into(),"Sales".into()],vec!["A".into(),"10".into()],vec!["B".into(),"20".into()]]).unwrap();let mut s=spec();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,3,2);s.rows=vec![2];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.manual_group=Some(ManualGrouping {field:0,groups:vec![ManualGroup {name:"Group A".into(),members:vec![json!("A")]},ManualGroup {name:"Group B".into(),members:vec![json!("B")]}]});let mut history=WorkbookHistory::new(&wb);wb.create_pivot(s).unwrap();assert!(history.record(&wb));assert!(history.undo(&mut wb).unwrap());assert!(wb.pivots.is_empty());assert!(history.redo(&mut wb).unwrap());assert_eq!(wb.pivots.len(),1);
+        let mut configured=wb.pivots[0].spec.clone();configured.manual_group.as_mut().unwrap().groups[0].name="Renamed A".into();wb.configure_pivot(0,configured).unwrap();assert!(history.record(&wb));assert!(history.undo(&mut wb).unwrap());assert_eq!(wb.pivots[0].spec.manual_group.as_ref().unwrap().groups[0].name,"Group A");assert!(history.redo(&mut wb).unwrap());assert_eq!(wb.pivots[0].spec.manual_group.as_ref().unwrap().groups[0].name,"Renamed A");
+        wb.model.set_user_input(0,3,1,"C").unwrap();wb.model.set_user_input(0,3,2,"30").unwrap();wb.refresh_pivot(0).unwrap();assert!(history.record(&wb));assert!(wb.pivots[0].snapshot.iter().any(|row|row.first()==Some(&json!("C"))));assert!(history.undo(&mut wb).unwrap());assert!(wb.pivots[0].snapshot.iter().any(|row|row.first()==Some(&json!("B"))));assert!(history.redo(&mut wb).unwrap());assert!(wb.pivots[0].snapshot.iter().any(|row|row.first()==Some(&json!("C"))));
+        wb.remove_pivot(0,false).unwrap();assert!(history.record(&wb));assert!(wb.pivots.is_empty());assert!(history.undo(&mut wb).unwrap());assert_eq!(wb.pivots.len(),1);assert!(history.redo(&mut wb).unwrap());assert!(wb.pivots.is_empty());assert!(history.undo(&mut wb).unwrap());let target=wb.sheet_names().iter().position(|name|name==&wb.pivots[0].spec.target).unwrap() as u32;let output=wb.model.get_cell_content(target,2,1).unwrap();wb.remove_pivot(0,true).unwrap();assert!(history.record(&wb));assert!(wb.pivots.is_empty());assert_eq!(wb.model.get_cell_content(target,2,1).unwrap(),output);assert!(history.undo(&mut wb).unwrap());assert_eq!(wb.pivots.len(),1);assert!(history.redo(&mut wb).unwrap());assert!(wb.pivots.is_empty());assert_eq!(wb.model.get_cell_content(target,2,1).unwrap(),output);
+    }
+    #[test]
+    fn manual_group_expansion_collision_rolls_back_refresh() {
+        let mut wb=Workbook::new("Manual expansion collision");wb.fill(0,&[vec!["Category".into(),"Visibility".into(),"Sales".into()],vec!["A".into(),"Keep".into(),"10".into()],vec!["B".into(),"Keep".into(),"20".into()],vec!["".into(),"Skip".into(),"0".into()]]).unwrap();let mut s=spec();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,4,3);s.rows=vec![3];s.columns.clear();s.values=vec![PivotValue {field:2,aggregate:Aggregate::Sum}];s.filters=vec![PivotFilter {field:1,included:Some(vec![json!("Keep")])}];s.manual_group=Some(ManualGrouping {field:0,groups:vec![ManualGroup {name:"Group A".into(),members:vec![json!("A")]},ManualGroup {name:"Group B".into(),members:vec![json!("B")]}]});wb.create_pivot(s).unwrap();let target=wb.sheet_names().iter().position(|name|name==&wb.pivots[0].spec.target).unwrap() as u32;let (old_rows,_)=extent(&wb.pivots[0]).unwrap();wb.model.set_user_input(target,old_rows as i32+1,1,"occupied").unwrap();wb.model.set_user_input(0,4,1,"C").unwrap();wb.model.set_user_input(0,4,2,"Keep").unwrap();wb.model.set_user_input(0,4,3,"30").unwrap();let before_model=wb.model.to_bytes();let before_pivots=wb.pivots.clone();let error=wb.refresh_pivot(0).unwrap_err().to_string();assert!(error.contains("overwrite"));assert_eq!(wb.model.to_bytes(),before_model);assert_eq!(wb.pivots,before_pivots);
+    }
+    #[test]
+    fn manual_group_configuration_can_remove_members_and_groups_without_losing_source_values() {
+        let mut wb=Workbook::new("Manual remove definitions");wb.fill(0,&[vec!["Category".into(),"Sales".into()],vec!["A".into(),"10".into()],vec!["A2".into(),"15".into()],vec!["B".into(),"20".into()]]).unwrap();let mut s=spec();s.source=wb.sheet_name(0).unwrap();s.range=(1,1,4,2);s.rows=vec![2];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.manual_group=Some(ManualGrouping {field:0,groups:vec![ManualGroup {name:"Group A".into(),members:vec![json!("A"),json!("A2")]},ManualGroup {name:"Group B".into(),members:vec![json!("B")]}]});wb.create_pivot(s).unwrap();let mut configured=wb.pivots[0].spec.clone();configured.manual_group.as_mut().unwrap().groups[0].members=vec![json!("A2")];configured.manual_group.as_mut().unwrap().groups.remove(1);wb.configure_pivot(0,configured).unwrap();let table=summarize(&wb.pivots[0].snapshot,&wb.pivots[0].spec).unwrap();let labels=table.iter().filter_map(|row|row.first().and_then(Value::as_str)).collect::<Vec<_>>();assert!(labels.contains(&"Group A"));assert!(labels.contains(&"A"));assert!(labels.contains(&"B"));assert!(!labels.contains(&"Group B"));assert_eq!(wb.pivots[0].spec.manual_group.as_ref().unwrap().groups,vec![ManualGroup {name:"Group A".into(),members:vec![json!("A2")] }]);assert_eq!(source_data(&wb,&wb.pivots[0].spec.source,wb.pivots[0].spec.range).unwrap()[1][0],json!("A"));
+    }
+    #[test]
+    fn manual_group_public_validation_matrix_and_budget_fail_atomically() {
+        let mut wb=Workbook::new("Manual validation");wb.fill(0,&[vec!["Category".into(),"Sales".into(),"Other".into()],vec!["A".into(),"10".into(),"x".into()]]).unwrap();let mut base=spec();base.source=wb.sheet_name(0).unwrap();base.range=(1,1,2,3);base.rows=vec![3];base.columns.clear();base.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];base.manual_group=Some(ManualGrouping {field:0,groups:vec![ManualGroup {name:"Group A".into(),members:vec![json!("A")]}]});
+        let mut cases=vec![];let mut bad=base.clone();bad.manual_group.as_mut().unwrap().groups.clear();cases.push(("no groups",bad));let mut bad=base.clone();bad.manual_group.as_mut().unwrap().groups[0].members.clear();cases.push(("empty members",bad));let mut bad=base.clone();bad.manual_group.as_mut().unwrap().groups.push(ManualGroup {name:"Group A".into(),members:vec![json!("x")]});cases.push(("duplicate names",bad));let mut bad=base.clone();bad.manual_group.as_mut().unwrap().groups.push(ManualGroup {name:"Other group".into(),members:vec![json!(1.0)]});bad.manual_group.as_mut().unwrap().groups[0].members=vec![json!(1)];cases.push(("duplicate typed members",bad));let mut bad=base.clone();bad.manual_group.as_mut().unwrap().groups[0].name=" Group A".into();cases.push(("untrimmed name",bad));let mut bad=base.clone();bad.manual_group.as_mut().unwrap().groups[0].name="bad\u{1}".into();cases.push(("invalid XML name",bad));let mut bad=base.clone();bad.manual_group.as_mut().unwrap().groups[0].members=vec![json!("bad\u{1}")];cases.push(("invalid XML member",bad));let mut bad=base.clone();bad.manual_group.as_mut().unwrap().groups[0].members=vec![json!(["A"])];cases.push(("array member",bad));let mut bad=base.clone();bad.manual_group.as_mut().unwrap().groups[0].members=vec![json!({"A":1})];cases.push(("object member",bad));let mut bad=base.clone();bad.manual_group.as_mut().unwrap().groups[0].name="A".into();bad.manual_group.as_mut().unwrap().groups[0].members=vec![json!("missing")];cases.push(("ungrouped label conflict",bad));let mut bad=base.clone();bad.manual_group.as_mut().unwrap().groups[0].members=vec![json!(0),json!(-0.0)];cases.push(("zero duplicate",bad));let mut bad=base.clone();bad.manual_group.as_mut().unwrap().groups[0].members=vec![Value::Null,json!("")];cases.push(("blank duplicate",bad));
+        for (name,bad) in cases {let model=wb.model.to_bytes();let pivots=wb.pivots.clone();assert!(wb.create_pivot(bad).is_err(),"{name}");assert_eq!(wb.model.to_bytes(),model,"{name}");assert_eq!(wb.pivots,pivots,"{name}");}
+        let mut collision=Workbook::new("Manual generated header collision");collision.fill(0,&[vec!["Category".into(),"Sales".into(),"Category (Group)".into()],vec!["A".into(),"10".into(),"x".into()]]).unwrap();base.source=collision.sheet_name(0).unwrap();base.range=(1,1,2,3);assert!(collision.create_pivot(base.clone()).is_err());assert!(collision.pivots.is_empty());
+        let mut large=base.clone();large.source=wb.sheet_name(0).unwrap();large.range=(1,1,2,3);large.manual_group.as_mut().unwrap().groups=vec![ManualGroup {name:"Large".into(),members:(0..100_000).map(|index|json!(index)).collect()}];let before=wb.model.to_bytes();assert!(wb.create_pivot(large).is_err());assert_eq!(wb.model.to_bytes(),before);assert!(wb.pivots.is_empty());
+    }
     #[test]
     fn pivot_aggregates_and_grand_totals() {
         let data=vec![vec![json!("Region"),json!("Product"),json!("Sales")],vec![json!("East"),json!("A"),json!(10)],vec![json!("East"),json!("A"),json!(20)],vec![json!("West"),json!("B"),json!(-6)],vec![json!("East"),json!("B"),json!("text")]];
@@ -883,7 +1081,7 @@ mod tests {
 
     fn multi() -> (Vec<Vec<Value>>,PivotSpec) {
         let data=vec![vec![json!("Region"),json!("City"),json!("Year"),json!("Product"),json!("Revenue"),json!("Units"),json!("Channel")],vec![json!("East"),json!("A"),json!(2025),json!("P"),json!(10),json!(1),json!("Retail")],vec![json!("East"),json!("A"),json!(2025),json!("P"),json!(20),json!(2),json!("Retail")],vec![json!("East"),json!("A"),json!(2025),json!("Q"),json!(30),json!(3),json!("Online")],vec![json!("East"),json!("B"),json!(2026),json!("P"),json!(40),json!(4),json!("Retail")],vec![json!("West"),json!("C"),json!(2025),json!("P"),json!(-5),json!(1),json!("Retail")],vec![json!("West"),json!("C"),json!(2026),json!("Q"),Value::Null,json!(2),json!("Retail")]];
-        let spec=PivotSpec { source:"Sheet1".into(),range:(1,1,7,7),rows:vec![0,1],columns:vec![2,3],values:vec![PivotValue { field:4,aggregate:Aggregate::Sum },PivotValue { field:4,aggregate:Aggregate::Average },PivotValue { field:5,aggregate:Aggregate::Count }],filters:vec![PivotFilter { field:6,included:Some(vec![json!("Retail")]) }],date_group:None,numeric_group:None,target:String::new() }; (data,spec)
+        let spec=PivotSpec { source:"Sheet1".into(),range:(1,1,7,7),rows:vec![0,1],columns:vec![2,3],values:vec![PivotValue { field:4,aggregate:Aggregate::Sum },PivotValue { field:4,aggregate:Aggregate::Average },PivotValue { field:5,aggregate:Aggregate::Count }],filters:vec![PivotFilter { field:6,included:Some(vec![json!("Retail")]) }],date_group:None,numeric_group:None,manual_group:None,target:String::new() }; (data,spec)
     }
     #[test]
     fn pivot_multi_axis_measures_and_typed_filters() {
@@ -893,7 +1091,7 @@ mod tests {
         assert_eq!(&out[8][11..],&[json!(65.),json!(16.25),json!(5)]);
         assert!((out[8][3].as_f64().unwrap()-25./3.).abs()<1e-12);
         let mut huge=vec![vec![json!("Group"),json!("Number")],vec![json!("X"),json!(1e308)],vec![json!("X"),json!(1e308)]];
-        let mut s=PivotSpec { source:String::new(),range:(1,1,3,2),rows:vec![0],columns:vec![],values:vec![PivotValue { field:1,aggregate:Aggregate::Average }],filters:vec![],date_group:None,numeric_group:None,target:String::new() };
+        let mut s=PivotSpec { source:String::new(),range:(1,1,3,2),rows:vec![0],columns:vec![],values:vec![PivotValue { field:1,aggregate:Aggregate::Average }],filters:vec![],date_group:None,numeric_group:None,manual_group:None,target:String::new() };
         assert_eq!(summarize(&huge,&s).unwrap()[1][1],json!(1e308)); s.values[0].aggregate=Aggregate::Sum; assert!(summarize(&huge,&s).is_err());
         huge[1][0]=json!(2); huge[2][0]=json!(10); s.values[0].aggregate=Aggregate::Count; assert_eq!(summarize(&huge,&s).unwrap()[1][0],json!(2));
     }
