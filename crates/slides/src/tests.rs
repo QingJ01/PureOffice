@@ -179,6 +179,7 @@ fn smartart_v2_identity_frames_and_explicit_cycles_survive_two_round_trips(){
 #[test]
 fn smartart_special_labels_survive_two_round_trips(){
     let mut art=SmartArt::from_text(Layout::Hierarchy,"Root\n  First\n  Last").unwrap();
+    art.set_node_text(1,"").unwrap();
     for label in ["","middle\nline","tail\n","carriage\rreturn","\ttab\t","  padded  ","\"quoted\" \\ slash",""]{art.add_node(label,Some(2)).unwrap();}
     let expected=art.clone();let mut p=Presentation::new();let id=p.add_smart_art(0,art).unwrap();
     for _ in 0..2{p=Presentation::open(&p.save().unwrap()).unwrap();let actual=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().smart_art.as_ref();assert_eq!(actual,Some(&expected));}

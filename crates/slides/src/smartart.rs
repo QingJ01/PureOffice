@@ -41,6 +41,7 @@ impl Style {
 pub struct SmartArt { pub layout:Layout,pub nodes:Vec<Node>,pub colors:Vec<u32>,pub style:Style,pub next_node_id:u32,pub connections:Option<Vec<Connection>> }
 
 fn valid_xml_text(text:&str)->bool { text.chars().all(|c|matches!(c as u32,0x9|0xA|0xD|0x20..=0xD7FF|0xE000..=0xFFFD|0x10000..=0x10FFFF)) }
+fn decode_label(text:&str)->Result<String,String> { if text.starts_with('"') { serde_json::from_str::<String>(text).map_err(|_|"Quoted SmartArt node text must be a JSON string".to_string()) } else { Ok(text.to_string()) } }
 
 fn scan_data_element(name_bytes:&[u8],empty:bool,depth:&mut usize,root_seen:&mut bool,root_closed:&mut bool,nodes:&mut usize)->bool{
     let Ok(name)=std::str::from_utf8(name_bytes)else{return false;};
@@ -70,10 +71,11 @@ impl SmartArt {
     pub fn sample(layout: Layout) -> Self { let text=if layout==Layout::Hierarchy {"开始\n  处理\n  完成"}else{"开始\n处理\n完成"};Self::from_text(layout,text).expect("built-in SmartArt sample is valid") }
     pub fn color(&self,i:usize) -> Option<u32> { (!self.colors.is_empty()).then(||self.colors[i%self.colors.len()]) }
     pub fn font_size(width:f32,node_width:f32,node_height:f32) -> f32 { (width/40.).min((node_width-8.).max(4.)).min((node_height-8.).max(4.)/1.2).clamp(4.,22.) }
-    pub fn text(&self) -> String { self.nodes.iter().enumerate().map(|(i,n)| {let label=if n.text.contains('\n')||n.text.contains('\r')||n.text.trim()!=n.text.as_str()||n.text.starts_with('"'){serde_json::to_string(&n.text).expect("SmartArt node text is serializable as JSON")}else{n.text.clone()};format!("{}{}","  ".repeat(self.depth(i)),label)}).collect::<Vec<_>>().join("\n") }
+    pub fn text(&self) -> String { self.nodes.iter().enumerate().map(|(i,n)| {let label=if n.text.is_empty()||n.text.contains('\n')||n.text.contains('\r')||n.text.trim()!=n.text.as_str()||n.text.starts_with('"'){serde_json::to_string(&n.text).expect("SmartArt node text is serializable as JSON")}else{n.text.clone()};format!("{}{}","  ".repeat(self.depth(i)),label)}).collect::<Vec<_>>().join("\n") }
     pub fn from_text(layout: Layout, text: &str) -> Result<Self,String> {
         let mut nodes:Vec<Node>=vec![]; let mut levels:Vec<usize>=vec![];
-        for line in text.lines().filter(|s|!s.trim().is_empty()) {
+        for line in text.lines() {
+            if line.trim().is_empty() { continue; }
             if nodes.len()==MAX_NODES { return Err("请输入 1–32 个节点 / Enter 1–32 nodes".into()); }
             if !valid_xml_text(line) { return Err("节点文字含无效 XML 字符 / Node text contains invalid XML characters".into()); }
             let spaces=line.chars().take_while(|c|*c==' ').count();
@@ -81,7 +83,9 @@ impl SmartArt {
             let depth=if layout==Layout::Hierarchy { spaces/2 } else { 0 };
             if depth>levels.len() { return Err("层级不能跳级 / Missing parent level".into()); }
             let parent=depth.checked_sub(1).map(|d|levels[d]); levels.truncate(depth); levels.push(nodes.len());
-            nodes.push(Node { id:(nodes.len()+1) as u32,text:line.trim().into(),parent,frame:None });
+            let label=decode_label(line.trim())?;
+            if !valid_xml_text(&label) { return Err("节点文字含无效 XML 字符 / Node text contains invalid XML characters".into()); }
+            nodes.push(Node { id:(nodes.len()+1) as u32,text:label,parent,frame:None });
         }
         if nodes.is_empty() || nodes.len()>MAX_NODES { return Err("请输入 1–32 个节点 / Enter 1–32 nodes".into()); }
         let next_node_id=(nodes.len()+1) as u32;
@@ -182,7 +186,7 @@ impl SmartArt {
         if lines.len()!=self.nodes.len() { return Err("Changing SmartArt node structure requires structural node operations".into()); }
         let mut next=self.clone();for (i,(node,line)) in next.nodes.iter_mut().zip(lines).enumerate() {
             let indent="  ".repeat(self.depth(i));let Some(label)=line.strip_prefix(&indent)else{return Err("Changing SmartArt node structure requires structural node operations".into());};
-            let label=if label.starts_with('"'){serde_json::from_str::<String>(label).map_err(|_|"Quoted SmartArt node text must be a JSON string".to_string())?}else{label.to_string()};
+            let label=decode_label(label)?;
             if !valid_xml_text(&label) { return Err("SmartArt node text contains invalid XML characters".into()); }
             node.text=label;
         }
@@ -277,9 +281,26 @@ fn all_auto_layouts_are_finite_bounded_and_nonoverlapping(){for layout in [Layou
     fn smartart_text_codec_preserves_special_labels_without_changing_structure(){
         let mut art=SmartArt::from_text(Layout::Hierarchy,"Root\n  First\n  Last").unwrap();
         for label in ["","middle\nline","tail\n","carriage\rreturn","\ttab\t","  padded  ","\"quoted\" \\ slash",""]{art.add_node(label,Some(2)).unwrap();}
-        let encoded=art.text();assert_eq!(encoded.split('\n').count(),art.nodes.len());assert!(encoded.starts_with("Root\n  First\n  Last\n    \n    \"middle\\nline\""));assert_eq!(art.with_text(&encoded).unwrap(),art);
+        let encoded=art.text();assert_eq!(encoded.split('\n').count(),art.nodes.len());assert!(encoded.starts_with("Root\n  First\n  Last\n    \"\"\n    \"middle\\nline\""));assert_eq!(art.with_text(&encoded).unwrap(),art);
         let plain=SmartArt::from_text(Layout::Hierarchy,"Root\n  Child").unwrap();assert_eq!(plain.text(),"Root\n  Child");
         let invalid=SmartArt::from_text(Layout::Process,"safe").unwrap();assert!(invalid.with_text(r#""\u0001""#).unwrap_err().contains("invalid XML characters"));
+    }
+    #[test]
+    fn smartart_from_text_round_trips_special_labels_and_keeps_manual_blank_lines_ignored(){
+        let mut quoted=SmartArt::from_text(Layout::Hierarchy,"Root\n  Child").unwrap();quoted.set_node_text(2,"\"quoted\"").unwrap();
+        let parsed_quoted=SmartArt::from_text(Layout::Hierarchy,&quoted.text()).unwrap();
+        assert_eq!(parsed_quoted.nodes.iter().map(|node|node.text.as_str()).collect::<Vec<_>>(),quoted.nodes.iter().map(|node|node.text.as_str()).collect::<Vec<_>>());
+        let mut art=SmartArt::from_text(Layout::Hierarchy,"Root\n  First\n  Last").unwrap();
+        art.set_node_text(1,"").unwrap();art.set_node_text(2,"").unwrap();
+        for label in ["middle\nline","tail\n","carriage\rreturn","\ttab\t","  padded  ","\"quoted\" \\ slash"]{art.add_node(label,Some(2)).unwrap();}
+        art.add_node("",Some(2)).unwrap();
+        let parsed=SmartArt::from_text(Layout::Hierarchy,&art.text()).unwrap();
+        assert_eq!(parsed.nodes.len(),art.nodes.len());
+        assert_eq!(parsed.nodes.iter().map(|node|node.text.as_str()).collect::<Vec<_>>(),art.nodes.iter().map(|node|node.text.as_str()).collect::<Vec<_>>());
+        let manual=SmartArt::from_text(Layout::Process,"first\n\nlast").unwrap();
+        assert_eq!(manual.nodes.iter().map(|node|node.text.as_str()).collect::<Vec<_>>(),["first","last"]);
+        assert!(SmartArt::from_text(Layout::Process,"\"unterminated").is_err());
+        assert!(SmartArt::from_text(Layout::Process,r#""\u0001""#).unwrap_err().contains("invalid XML characters"));
     }
     #[test]
 fn smartart_structure_mutations_are_stable_and_atomic(){let mut branches=sample_hierarchy();branches.remove_node(1).unwrap();assert_eq!(branches.nodes.iter().map(|n|n.id).collect::<Vec<_>>(),vec![2,3,4,5]);assert_eq!(branches.nodes[0].parent,None);assert_eq!(branches.nodes[1].parent,Some(0));assert_eq!(branches.nodes[2].parent,None);let mut art=sample_hierarchy();let before=art.clone();assert!(art.add_node("bad\u{1}",None).is_err());assert_eq!(art,before);assert!(art.set_node_text(1,"bad\u{1}").is_err());assert_eq!(art,before);assert!(art.reorder_node(1,4).is_err());assert_eq!(art,before);assert!(art.set_node_parent(2,Some(3)).is_err());assert_eq!(art,before);assert!(art.set_node_frame(1,Frame::new(0.9,0.1,0.2,0.2)).is_err());assert_eq!(art,before);art.reorder_node(4,2).unwrap();assert_eq!(art.nodes[2].id,4);art.set_node_parent(4,Some(2)).unwrap();assert_eq!(art.nodes[2].parent,Some(1));art.set_node_parent(4,Some(1)).unwrap();art.set_node_text(3,"renamed").unwrap();let id=art.add_node("new",Some(1)).unwrap();assert_eq!(id,6);art.set_connections(Some(vec![Connection{source:1,target:2},Connection{source:2,target:1}])).unwrap();art.remove_node(2).unwrap();assert_eq!(art.nodes.iter().find(|n|n.id==3).unwrap().parent,Some(0));assert!(!art.edge_ids().iter().any(|e|e.source==2||e.target==2));let removed=art.nodes.iter().map(|n|n.id).collect::<Vec<_>>();assert_eq!(removed,vec![1,4,3,5,6]);assert!(!removed.contains(&2));assert_eq!(art.next_node_id,7);let fresh=art.add_node("after",None).unwrap();assert_eq!(fresh,7);art.reset_connections().unwrap();assert_eq!(art.connections,None);art.set_connections(Some(vec![])).unwrap();let before=art.clone();assert!(art.set_connections(Some(vec![Connection{source:1,target:1}])).is_err());assert_eq!(art,before);art.set_layout(Layout::Radial).unwrap();assert_eq!(art.nodes.iter().map(|n|n.id).collect::<Vec<_>>(),vec![1,4,3,5,6,7]);assert_eq!(art.connections,before.connections);art.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();let frame=art.nodes[0].frame;art.set_layout(Layout::Grid).unwrap();assert_eq!(art.nodes[0].frame,frame);art.reset_node_frame(1).unwrap();assert!(art.nodes[0].frame.is_none());art.reset_auto_layout().unwrap();assert!(art.nodes.iter().all(|n|n.frame.is_none()));}
