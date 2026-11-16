@@ -33,9 +33,10 @@ impl SlidesView {
         self.end_edit(window,cx);if self.editing{return;}
         let Some(index)=self.selected else{return};
         let Some(shape)=self.active_shape(index).filter(|shape|shape.kind==Kind::Chart) else{return};
-        let Some(base)=shape.chart.clone() else{return};
-        let protected_names=shape.chart_part.as_deref().is_some_and(|part|has_referenced_series_names(&self.pres,part));
-        self.chart_editor=Some(Dialog{target:(self.current,self.group_stack.clone(),shape.id),draft:base.clone(),base,protected_names,error:None});
+        let shape_id=shape.id;let Some(base)=shape.chart.clone() else{return};let chart_part=shape.chart_part.clone();
+        let protected_names=chart_part.as_deref().is_some_and(|part|has_referenced_series_names(&self.pres,part));
+        self.ribbon.open_group=None;
+        self.chart_editor=Some(Dialog{target:(self.current,self.group_stack.clone(),shape_id),draft:base.clone(),base,protected_names,error:None});
         window.focus(&self.focus);cx.notify();
     }
 
@@ -75,7 +76,7 @@ impl SlidesView {
 
     pub(super) fn chart_editor_el(&self,window:&Window,cx:&mut Context<Self>)->AnyElement{
         let Some(dialog)=&self.chart_editor else{return div().into_any_element()};let tr=crate::settings::tr;const F:Family=Family::Slides;
-        let viewport=window.viewport_size();let width=(f32::from(viewport.width)-32.).clamp(0.,480.);let height=(f32::from(viewport.height)-32.).clamp(0.,640.);
+        let viewport=window.viewport_size();let width=(f32::from(viewport.width)-32.).clamp(0.,480.);
         let title=tr("图表系列设置","Chart series settings");
         let mut kinds=fd::segments();
         for (id,kind) in [("column",ChartKind::Column),("bar",ChartKind::Bar),("line",ChartKind::Line),("pie",ChartKind::Pie),("combo",ChartKind::Combo)]{
@@ -83,7 +84,7 @@ impl SlidesView {
             button=button.on_click(cx.listener(move|view,_,_,cx|view.chart_editor_change_kind(kind,cx)));kinds=kinds.child(button);
         }
         let warning=if dialog.protected_names{tr("此组合图含引用的系列名称；可以编辑类别和数值，但不能更改系列名称、数量或图表类型。","This Combo chart has referenced series names. You may edit categories and values, but cannot change series names, series count, or chart type.")}else{tr("未建模的图表格式可能会在应用时规范化。","Unmodeled chart formatting may be normalized when applied.")};
-        let mut body=div().flex().flex_col().gap(px(12.)).child(div().text_size(px(12.)).text_color(fluent::text_secondary()).child(warning)).child(div().flex().flex_wrap().gap(px(6.)).child(kinds));
+        let mut body=div().flex().flex_col().gap(px(12.)).child(div().debug_selector(||"slides-chart-editor-warning".to_string()).text_size(px(12.)).text_color(fluent::text_secondary()).child(warning)).child(div().flex().flex_wrap().gap(px(6.)).child(kinds));
         for (index,series) in dialog.draft.series.iter().enumerate(){
             let mut plots=fd::segments();
             for (id,plot,label) in [("column",SeriesPlot::Column,("柱形","Column")),("line",SeriesPlot::Line,("折线","Line"))]{
@@ -94,12 +95,12 @@ impl SlidesView {
         }
         if dialog.draft.series.is_empty(){body=body.child(div().text_size(px(13.)).child(tr("没有可编辑的系列。","There are no editable series.")));}
         if let Some(error)=&dialog.error{body=body.child(fd::error(fd::bi(error)));}
-        let card=fd::card("slides-chart-editor-card").debug_selector(||"slides-chart-editor-card".to_string()).w(px(width)).max_h(px(height)).flex().flex_col().occlude()
+        let card=fd::card("slides-chart-editor-card").debug_selector(||"slides-chart-editor-card".to_string()).w(px(width)).max_h_full().flex().flex_col().occlude()
             .child(fd::header(title,cx.listener(|view,_,window,cx|view.close_chart_editor(window,cx))).debug_selector(||"slides-chart-editor-header".to_string()))
             .child(div().id("slides-chart-editor-body").debug_selector(||"slides-chart-editor-body".to_string()).flex_1().min_h_0().overflow_y_scroll().child(body.flex_none()))
             .child(fd::footer().debug_selector(||"slides-chart-editor-footer".to_string()).child(fd::secondary("slides-chart-editor-cancel",tr("取消","Cancel")).debug_selector(||"slides-chart-editor-cancel".to_string()).on_click(cx.listener(|view,_,window,cx|view.close_chart_editor(window,cx))))
                 .child(fd::primary("slides-chart-editor-apply",tr("应用","Apply"),F).debug_selector(||"slides-chart-editor-apply".to_string()).on_click(cx.listener(|view,_,window,cx|view.apply_chart_editor(window,cx)))));
-        div().id("slides-chart-editor-overlay").debug_selector(||"slides-chart-editor-overlay".to_string()).absolute().inset_0().flex().items_center().justify_center().bg(fluent::surface().opacity(0.5))
+        div().id("slides-chart-editor-overlay").debug_selector(||"slides-chart-editor-overlay".to_string()).absolute().inset_0().flex().items_center().justify_center().p(px(10.)).bg(fluent::surface().opacity(0.5))
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()).occlude().child(div().absolute().inset_0().on_scroll_wheel(|_,_,cx|cx.stop_propagation()).occlude()).child(card).into_any_element()
     }
 }
@@ -109,6 +110,8 @@ mod tests {
     use super::SlidesView;
     use crate::office::DocView;
     use gpui::{Bounds,Entity,Modifiers,Pixels,Point,TestAppContext,VisualTestContext,point,px,size};
+    use gpui::{AppContext,Context,IntoElement,Render,Window,div};
+    use gpui::prelude::*;
     use pureoffice_opc::chart::{Chart,ChartKind,Series,SeriesPlot};
 
     fn combo_chart(count:usize)->Chart{
@@ -137,6 +140,19 @@ mod tests {
     fn select_chart(view:&Entity<SlidesView>,cx:&mut VisualTestContext,id:u32){view.update(cx,|view,_|{view.current=0;view.group_stack.clear();view.selected=Some(view.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());});}
     fn open_editor(view:&Entity<SlidesView>,cx:&mut VisualTestContext,id:u32){select_chart(view,cx,id);cx.update(|window,app|view.update(app,|view,cx|view.edit_chart_series(window,cx)));draw(cx);}
 
+    struct RibbonHost { slides:Entity<SlidesView> }
+
+    impl Render for RibbonHost {
+        fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+            let ribbon=self.slides.update(cx,|view,cx|view.ribbon(window,cx).expect("Slides ribbon"));let slides=self.slides.clone();
+            div().id("chart-editor-test-root").size_full().flex().flex_col()
+                .child(div().h(px(64.)).flex_none())
+                .child(ribbon)
+                .child(div().id("chart-editor-test-content").debug_selector(||"chart-editor-test-content".to_string()).flex_1().min_h_0().child(slides))
+                .child(div().h(px(24.)).flex_none())
+        }
+    }
+
     #[gpui::test]
     fn chart_series_editor_real_clicks_scroll_clamps_and_modal_isolation(cx:&mut TestAppContext){
         cx.update(crate::input::bind_keys);
@@ -159,6 +175,32 @@ mod tests {
             let cancel=cx.debug_bounds("slides-chart-editor-cancel").unwrap();cx.simulate_click(cancel.center(),Modifiers::default());draw(cx);
             assert!(view.update(cx,|view,_|view.chart_editor.is_none()));
         }
+    }
+
+    #[gpui::test]
+    fn chart_series_editor_fits_available_content_and_closes_folded_ribbon(cx:&mut TestAppContext){
+        cx.update(crate::input::bind_keys);let mut presentation=pureoffice_slides::Presentation::new();let id=presentation.add_chart(0,combo_chart(24)).unwrap();
+        let(host,cx)=cx.add_window_view(move|window,cx|{
+            let slides=cx.new(|cx|SlidesView::build(presentation,None,"Series editor host layout".into(),window,cx));
+            slides.update(cx,|view,_|{view.ribbon.tab=2;view.selected=Some(view.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());view.dirty=false;view.undo.clear();view.redo.clear();});
+            RibbonHost{slides}
+        });
+        let slides=host.update(cx,|host,_|host.slides.clone());
+        cx.simulate_resize(size(px(480.),px(480.)));draw(cx);slides.update(cx,|view,_|view.ribbon.open_group=Some(0));draw(cx);
+        assert_eq!(slides.update(cx,|view,_|view.ribbon.open_group),Some(0));let settings=cx.debug_bounds("sl-chart-series-settings").expect("series settings command is visible");cx.simulate_click(settings.center(),Modifiers::default());draw(cx);
+        assert_eq!(slides.update(cx,|view,_|(view.chart_editor.is_some(),view.ribbon.open_group)),(true,None),"series settings opens the editor and dismisses the folded-group popover");
+        let content=cx.debug_bounds("chart-editor-test-content").unwrap();let overlay=cx.debug_bounds("slides-chart-editor-overlay").unwrap();let card=cx.debug_bounds("slides-chart-editor-card").unwrap();let header=cx.debug_bounds("slides-chart-editor-header").unwrap();let body=cx.debug_bounds("slides-chart-editor-body").unwrap();let footer=cx.debug_bounds("slides-chart-editor-footer").unwrap();let cancel=cx.debug_bounds("slides-chart-editor-cancel").unwrap();let apply=cx.debug_bounds("slides-chart-editor-apply").unwrap();
+        assert!(inside(overlay,content)&&inside(card,overlay),"dialog is bounded by the available content area: content={content:?}, overlay={overlay:?}, card={card:?}");
+        let warning=cx.debug_bounds("slides-chart-editor-warning").unwrap();assert!(inside(header,card)&&inside(body,card)&&inside(warning,body)&&inside(footer,card)&&inside(cancel,footer)&&inside(apply,footer)&&body.size.height>px(0.),"header, warning, scrolling body, and both footer actions stay reachable");
+        let initial=cx.debug_bounds("slides-chart-series-0-column").unwrap();scroll_body(cx,-1200.);assert_ne!(cx.debug_bounds("slides-chart-series-0-column").unwrap(),initial,"series list scrolls within the constrained body");assert_eq!(cx.debug_bounds("slides-chart-editor-footer").unwrap(),footer,"footer remains fixed while the body scrolls");
+        cx.simulate_click(cancel.center(),Modifiers::default());draw(cx);slides.update(cx,|view,_|{assert!(view.chart_editor.is_none());assert!(view.undo.is_empty());assert!(!view.dirty);});
+
+        cx.simulate_resize(size(px(1200.),px(900.)));draw(cx);open_editor(&slides,cx,id);
+        let content=cx.debug_bounds("chart-editor-test-content").unwrap();let overlay=cx.debug_bounds("slides-chart-editor-overlay").unwrap();let card=cx.debug_bounds("slides-chart-editor-card").unwrap();let footer=cx.debug_bounds("slides-chart-editor-footer").unwrap();let cancel=cx.debug_bounds("slides-chart-editor-cancel").unwrap();let apply=cx.debug_bounds("slides-chart-editor-apply").unwrap();
+        assert!(inside(overlay,content)&&inside(card,overlay)&&inside(cancel,footer)&&inside(apply,footer),"wide layout also keeps both footer actions inside the available area");
+        cx.simulate_click(apply.center(),Modifiers::default());draw(cx);slides.update(cx,|view,_|{assert!(view.chart_editor.is_none());assert!(view.undo.is_empty(),"no-op Apply does not add history");assert!(!view.dirty);});
+        open_editor(&slides,cx,id);click_control(cx,"slides-chart-series-0-line");let apply=cx.debug_bounds("slides-chart-editor-apply").unwrap();cx.simulate_click(apply.center(),Modifiers::default());draw(cx);
+        slides.update(cx,|view,_|{assert!(view.chart_editor.is_none());assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().series[0].plot,Some(SeriesPlot::Line));assert_eq!(view.undo.len(),1);assert!(view.dirty);});
     }
 
     #[gpui::test]
