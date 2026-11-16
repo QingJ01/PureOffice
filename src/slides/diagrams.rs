@@ -6,6 +6,7 @@ use gpui::prelude::FluentBuilder;
 use crate::theme::{Theme,craft,c};
 
 fn validate_chart_csv(text:&str)->Result<(),String>{
+    let text=text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut chars=text.chars().peekable();let mut quoted=false;let mut closed=false;let mut field_start=true;
     while let Some(ch)=chars.next(){
         if quoted {if ch=='"'{if chars.peek()==Some(&'"'){chars.next();}else{quoted=false;closed=true;}}continue;}
@@ -148,6 +149,13 @@ mod tests {
         ],colors:vec![Some(0x123456),Some(0x234567),Some(0x345678)]}
     }
 
+    fn quoted_csv_chart()->Chart {
+        Chart{title:"Revenue, \"net\"\nactual".into(),kind:ChartKind::Combo,categories:vec!["Q1, \"early\"\nJan".into(),"Q2".into()],series:vec![
+            Series{name:"Sales, \"gross\"".into(),values:vec![Some(1.5),Some(2.5)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)},
+            Series{name:"Margin\npercent".into(),values:vec![Some(0.25),Some(0.5)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line)},
+        ],colors:vec![]}
+    }
+
     #[gpui::test]
     fn new_combo_chart_uses_default_series_plots(cx:&mut TestAppContext){
         let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(Presentation::new(),None,"Combo chart insertion".into(),window,cx));
@@ -183,8 +191,24 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn chart_csv_leading_bom_roundtrips_quoted_cells_and_keeps_true_noop_clean(cx:&mut TestAppContext){
+        let mut pres=Presentation::new();let chart=quoted_csv_chart();let id=pres.add_chart(0,chart.clone()).unwrap();let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(pres,None,"CSV BOM regression".into(),window,cx));
+        view.update(cx,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|s|s.id==id).unwrap());let undo_before=v.undo.len();let dirty_before=v.dirty;let slide_dirty_before=v.pres.slides[0].dirty;let generated=v.diagram_text().unwrap();
+            let csv=generated.strip_prefix('\u{FEFF}').expect("diagram_text emits a leading UTF-8 BOM");assert!(csv.starts_with('"'));let (rows,_)=pureoffice_sheet::csv::read(generated.as_bytes(),false);assert_eq!(rows[0][0],chart.title);assert_eq!(rows[0][1],chart.series[0].name);assert_eq!(rows[0][2],chart.series[1].name);assert_eq!(rows[1][0],chart.categories[0]);
+            let result=v.finish_diagram(&generated,cx).unwrap();assert!(result.is_ok(),"leading BOM must allow the generated quoted CSV to finish: {result:?}");
+            let unchanged=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(unchanged,&chart);assert_eq!(v.undo.len(),undo_before);assert_eq!(v.dirty,dirty_before);assert_eq!(v.pres.slides[0].dirty,slide_dirty_before);
+            let mut edited_rows=rows;edited_rows[1][1]="9.5".into();let edited=String::from_utf8(pureoffice_sheet::csv::write(&edited_rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&edited,cx).unwrap().is_ok());
+            let updated=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(updated.title,chart.title);assert_eq!(updated.categories,chart.categories);assert_eq!(updated.series[0].name,chart.series[0].name);assert_eq!(updated.series[1].name,chart.series[1].name);assert_eq!(updated.series[0].values[0],Some(9.5));assert!(updated.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));assert_eq!(v.undo.len(),undo_before+1);assert!(v.dirty);
+        });
+    }
+
     #[test]
     fn chart_csv_rejects_unclosed_quotes_without_touching_the_generic_parser(){
-        assert!(super::validate_chart_csv("Title,\"unclosed\nA,1").is_err());assert!(super::validate_chart_csv("Title,\"escaped \"\" quote\"\nA,1").is_ok());
+        assert!(super::validate_chart_csv("\u{FEFF}\"Title, \"\"quoted\"\"\nvalue\",Series\nA,1").is_ok());
+        assert!(super::validate_chart_csv("\u{FEFF}Title,\u{FEFF}\"misplaced\"\nA,1").is_err());
+        assert!(super::validate_chart_csv("\u{FEFF}Title,\"unclosed\nA,1").is_err());
+        assert!(super::validate_chart_csv("\u{FEFF}Title,\"closed\"x\nA,1").is_err());
+        assert!(super::validate_chart_csv("Title,\"escaped \"\" quote\"\nA,1").is_ok());
     }
 }
