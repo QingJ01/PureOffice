@@ -521,6 +521,14 @@ impl OfficeWindow {
             return None;
         }
         let st = self.status(cx)?;
+        #[cfg(test)]
+        if let Some(tab)=self.active.and_then(|ix| self.tabs.get(ix)) {
+            super::status_test_capture::record(
+                format!("{:?}",cx.entity_id()),
+                format!("{:?}",tab.view.view().entity_id()),
+                st.items.iter().map(ToString::to_string).collect(),
+            );
+        }
         let btn = |id: &'static str, icon: &'static str, tip: &'static str| {
             div().id(id).size(px(22.)).flex().items_center().justify_center().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(fluent::hover())).tip(tip, None).child(fluent::icon(icon, 14., fluent::text_secondary()))
         };
