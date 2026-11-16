@@ -118,7 +118,35 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(30) {
+    match rng.below(32) {
+        31 => {
+            let slot = match rng.below(4) {
+                0 => HeaderFooterSlot::Header,
+                1 => HeaderFooterSlot::HeaderEven,
+                2 => HeaderFooterSlot::Footer,
+                _ => HeaderFooterSlot::FooterEven,
+            };
+            if rng.chance(50) {
+                let text = if rng.chance(10) { "" } else { *rng.pick(TEXTS) };
+                c.insert_header_footer_text(slot, text);
+                "header_footer_insert".into()
+            } else {
+                c.delete_header_footer_text(slot);
+                "header_footer_delete".into()
+            }
+        }
+        30 => {
+            let state = c.page_state().clone();
+            let mut setup = state.setup().clone();
+            let mut custom = state.custom_paper_mm();
+            match rng.below(4) {
+                0 => setup.portrait = !setup.portrait,
+                1 => custom = if custom.is_some() { None } else { Some((211.234, 298.765)) },
+                _ => {}
+            }
+            c.set_page_state(setup, custom);
+            "page_state".into()
+        }
         29 => { c.review_all(rng.chance(50)); "review_all".into() }
         28 => { c.review_at(c.sel.head, rng.chance(50)); "review_at".into() }
         27 => { if rng.chance(50) { c.undo(); "undo".into() } else { c.redo(); "redo".into() } }
@@ -621,17 +649,18 @@ fn run(seed: u64, steps: usize) {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut c = Core::new(parse(SEED_DOC).unwrap());
     let start = unfolded(&c.doc);
+    let start_page_state = c.page_state().clone();
     let mut log: Vec<String> = vec![];
     let fail = |log: &[String], c: &Core, e: String| -> ! {
         let tail = log.iter().rev().take(12).rev().cloned().collect::<Vec<_>>().join("\n  ");
         panic!("seed {seed}, step {}: {e}\nlast steps:\n  {tail}\ndocument:\n{}", log.len(), serialize(&c.doc));
     };
     for i in 0..steps {
-        let (before, generation) = (c.doc.clone(), c.generation);
+        let (before, before_page_state, generation) = (c.doc.clone(), c.page_state().clone(), c.generation);
         log.push(step(&mut c, &mut rng));
         // The editor caches per-frame work against `generation`.
-        if c.generation == generation && c.doc != before {
-            fail(&log, &c, "the document changed without bumping `generation`".into());
+        if c.generation == generation && (c.doc != before || c.page_state() != &before_page_state) {
+            fail(&log, &c, "the document or page state changed without bumping `generation`".into());
         }
         // Editor::changed, after every command.
         c.reveal_caret();
@@ -653,13 +682,14 @@ fn run(seed: u64, steps: usize) {
     // Every change is undoable (steps < UNDO_STEPS), and redo replays it.
     while c.redo() {}
     let end = unfolded(&c.doc);
+    let end_page_state = c.page_state().clone();
     while c.undo() {}
-    if unfolded(&c.doc) != start {
-        fail(&log, &c, format!("undoing everything does not restore the seed document, {}", diff(&start, &unfolded(&c.doc))));
+    if unfolded(&c.doc) != start || c.page_state() != &start_page_state {
+        fail(&log, &c, format!("undoing everything does not restore the seed document and page state, {}", diff(&start, &unfolded(&c.doc))));
     }
     while c.redo() {}
-    if unfolded(&c.doc) != end {
-        fail(&log, &c, format!("redoing everything does not restore the final document, {}", diff(&end, &unfolded(&c.doc))));
+    if unfolded(&c.doc) != end || c.page_state() != &end_page_state {
+        fail(&log, &c, format!("redoing everything does not restore the final document and page state, {}", diff(&end, &unfolded(&c.doc))));
     }
 }
 

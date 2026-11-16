@@ -139,7 +139,7 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Big(C::new("rb-lay-break", "分页符", "Page break", "document_page_break", |v, w, cx| v.send_command(DocCommand::InsertPageBreak, w, cx))),
             Ctl::Big(C::new("rb-section", "分节符（下一页）", "Section break (next page)", "document_layout_top", |v, _, cx| v.insert_section_break(cx))),
         ]),
-        group("当前", "Current", "document", vec![Ctl::Custom { width: 160., render: Rc::new(|v: &WriterView, _, _| div().w(px(160.)).text_size(px(11.)).line_height(px(15.)).text_color(crate::fluent::text_secondary()).child(v.setup.summary()).into_any_element()) }]),
+        group("当前", "Current", "document", vec![Ctl::Custom { width: 160., render: Rc::new(|v: &WriterView, _, _| div().w(px(160.)).text_size(px(11.)).line_height(px(15.)).text_color(crate::fluent::text_secondary()).child(v.page_setup().summary()).into_any_element()) }]),
     ]);
     let refs = tab("tab-references", "引用", "References", vec![
         group("目录", "Table of contents", "text_bullet_list_square", vec![

@@ -77,7 +77,7 @@ pub fn print_doc(view: &mut WriterView, window: &mut Window, cx: &mut Context<Wr
 /// The view's document as paint ops (how `docs/artifacts/m2-sample.pdf` is
 /// produced: the test below builds `Pages` with `para_lines` and renders).
 pub fn to_pdf_doc(view: &WriterView) -> PdfDoc {
-    build(&view.core.doc, &view.setup, &view.pages, &view.toc)
+    build(&view.core.doc, view.page_setup(), &view.pages, &view.toc)
 }
 
 pub fn validate_word_art(doc:&Document) -> Result<(),String> {

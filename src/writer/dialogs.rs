@@ -60,9 +60,9 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone, Debug)]
 pub enum DialogResult {
     /// 页面设置: full page geometry; `custom_paper_mm` is `Some` when the
-    /// user typed a 纸张宽度/高度 that matches no preset — the writer keeps
-    /// it as its own custom size (DOCX export writes it, `PageSetup.paper`
-    /// keeps the nearest preset for labelling).
+    /// user typed a 纸张宽度/高度 that matches no preset. The writer keeps
+    /// it in runtime page state for reopening the dialog; it is not serialized
+    /// to DOCX or recovery, while `PageSetup.paper` keeps the current preset.
     PageSetup { setup: PageSetup, custom_paper_mm: Option<(f32, f32)> },
     /// 字体与字形效果: only non-`None` fields change.
     FontStyle(FontStyleResult),
@@ -648,15 +648,17 @@ fn cm_field(d: &Dialogs, slot: FieldSlot, cx: &App) -> Result<f32, &'static str>
     Ok(v)
 }
 
+fn cm_text(v: f32) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 impl Dialog {
     /// Pre-fill fields for this dialog (called by `Dialogs::open`).
     fn seed(&self, d: &Dialogs, cx: &mut Context<Dialogs>) {
         use Dialog::*;
         // cm formatting: 2.54 / 3.18 / 21 / 29.7 — no trailing zeros.
-        let cm = |v: f32| {
-            let s = format!("{v:.2}");
-            s.trim_end_matches('0').trim_end_matches('.').to_string()
-        };
+        let cm = cm_text;
         match self {
             PageSetup(p) => {
                 d.set_text(FieldSlot::TopCm, cm(crate::page::px_to_mm(p.setup.margins.top) / 10.), cx);
@@ -717,44 +719,60 @@ impl Dialog {
                 let h = cm_field(d, FieldSlot::PaperH, cx)?;
                 let header = cm_field(d, FieldSlot::HeaderEdge, cx)?;
                 let footer = cm_field(d, FieldSlot::FooterEdge, cx)?;
-                if top <= 0. || bottom <= 0. || w <= 0. || h <= 0. {
+                let original_mm = p.custom_mm.unwrap_or_else(|| p.setup.paper.mm());
+                let paper_w_mm = if d.text(FieldSlot::PaperW, cx) == cm_text(original_mm.0 / 10.) { original_mm.0 } else { w * 10. };
+                let paper_h_mm = if d.text(FieldSlot::PaperH, cx) == cm_text(original_mm.1 / 10.) { original_mm.1 } else { h * 10. };
+                let margin = |slot: FieldSlot, original_px: f32, parsed_cm: f32| {
+                    if d.text(slot, cx) == cm_text(crate::page::px_to_mm(original_px) / 10.) {
+                        (crate::page::px_to_mm(original_px) / 10., original_px)
+                    } else {
+                        (parsed_cm, crate::page::mm_to_px(parsed_cm * 10.))
+                    }
+                };
+                let (top, top_px) = margin(FieldSlot::TopCm, p.setup.margins.top, top);
+                let (bottom, bottom_px) = margin(FieldSlot::BottomCm, p.setup.margins.bottom, bottom);
+                let (left, left_px) = margin(FieldSlot::LeftCm, p.setup.margins.left, left);
+                let (right, right_px) = margin(FieldSlot::RightCm, p.setup.margins.right, right);
+                let (_, header_px) = margin(FieldSlot::HeaderEdge, p.setup.margins.header, header);
+                let (_, footer_px) = margin(FieldSlot::FooterEdge, p.setup.margins.footer, footer);
+                if top <= 0. || bottom <= 0. || paper_w_mm <= 0. || paper_h_mm <= 0. {
                     return Err(crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"));
                 }
                 // 页边距过大或纸张过小
-                let (pw, ph) = if p.setup.portrait { (w, h) } else { (h, w) };
+                let (pw, ph) = if p.setup.portrait { (paper_w_mm / 10., paper_h_mm / 10.) } else { (paper_h_mm / 10., paper_w_mm / 10.) };
                 if left + right >= pw || top + bottom >= ph {
                     return Err(crate::settings::tr("页边距过大或纸张过小", "Margins too large for this paper"));
                 }
-                // Nearest preset keeps the Ribbon label honest; a custom
-                // size rides along in `custom_paper_mm`.
+                // Custom sizes retain the current preset for the Ribbon label
+                // and ride along in `custom_paper_mm`.
                 let preset = [Paper::A4, Paper::A3, Paper::A5, Paper::B5, Paper::K16, Paper::Letter, Paper::Legal]
                     .iter()
                     .find(|p| {
                         let (mw, mh) = p.mm();
-                        (mw / 10. - w).abs() < 0.05 && (mh / 10. - h).abs() < 0.05
+                        (mw / 10. - paper_w_mm / 10.).abs() < 0.05 && (mh / 10. - paper_h_mm / 10.).abs() < 0.05
                     })
                     .copied();
                 let custom = match preset {
                     Some(_) => None,
-                    None => Some((w * 10., h * 10.)),
+                    None => Some((paper_w_mm, paper_h_mm)),
                 };
                 let mut setup = p.setup.clone();
                 if let Some(paper) = preset {
                     setup.paper = paper;
                 }
                 setup.margins = Margins {
-                    top: crate::page::mm_to_px(top * 10.),
-                    bottom: crate::page::mm_to_px(bottom * 10.),
-                    left: crate::page::mm_to_px(left * 10.),
-                    right: crate::page::mm_to_px(right * 10.),
-                    header: crate::page::mm_to_px(header * 10.),
-                    footer: crate::page::mm_to_px(footer * 10.),
+                    top: top_px,
+                    bottom: bottom_px,
+                    left: left_px,
+                    right: right_px,
+                    header: header_px,
+                    footer: footer_px,
                 };
                 let mut place = PageSetupDialog::from_setup(&setup, custom);
                 place.header_place = p.header_place;
                 place.footer_place = p.footer_place;
-                place.header_place.apply(&mut setup.header);
-                place.footer_place.apply(&mut setup.footer);
+                if place.header_place != HeaderPlace::of(&p.setup.header) { place.header_place.apply(&mut setup.header); }
+                if place.footer_place != HeaderPlace::of(&p.setup.footer) { place.footer_place.apply(&mut setup.footer); }
                 DialogResult::PageSetup { setup, custom_paper_mm: custom }
             }
             FontStyle(s) => {

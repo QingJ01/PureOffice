@@ -90,8 +90,7 @@ impl WriterView {
         let comments_visible = !doc.comments.is_empty();
         let mut view = WriterView {
             protection: crate::crypt::ProtectionState::default(),
-            core: Core::new(doc),
-            setup,
+            core: Core::with_page_state(doc, setup, None),
             pages: layout::Pages::default(),
             scroll: ScrollHandle::new(),
             focus,
@@ -135,7 +134,6 @@ impl WriterView {
             dialogs,
             dirty_flag: Cell::new(false),
             save_pending: false,
-            custom_paper_mm: None,
             dialog_sub: None,
             comments_visible,
             review_visible: false,
@@ -174,17 +172,17 @@ impl WriterView {
     }
 
     pub fn open_page_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let setup = self.setup.clone();
-        let custom = self.custom_paper_mm;
+        let setup = self.page_setup().clone();
+        let custom = self.core.page_state().custom_paper_mm();
         self.dialogs.update(cx, |d, cx| d.open_page_setup(&setup, custom, window, cx));
     }
 
     /// task-34: the same 页面设置 dialog, but for one 分节符 — the result is
     /// routed to `set_section_page` instead of the document setup.
     pub fn open_section_setup(&mut self, id: crate::model::BlockId, window: &mut Window, cx: &mut Context<Self>) {
-        let setup = self.core.section_setup(id).unwrap_or_else(|| self.setup.clone());
+        let Some(setup) = self.core.section_setup(id) else { self.sect_edit = None; return };
         self.sect_edit = Some(id);
-        self.dialogs.update(cx, |d, cx| d.open_page_setup(&setup, self.custom_paper_mm, window, cx));
+        self.dialogs.update(cx, |d, cx| d.open_page_setup(&setup, None, window, cx));
     }
 
     pub fn open_font_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -209,7 +207,7 @@ impl WriterView {
     }
 
     pub fn open_header_footer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let setup = self.setup.clone();
+        let setup = self.page_setup().clone();
         self.dialogs.update(cx, |d, cx| d.open_header_footer(&setup, window, cx));
     }
 
@@ -372,17 +370,18 @@ impl WriterView {
         match result {
             DialogResult::PageSetup { setup, custom_paper_mm } => {
                 if let Some(id) = self.sect_edit.take() {
-                    // Section-properties dialog: write to the section only.
-                    self.core.set_section_page(id, setup.clone());
+                    if self.core.set_section_page(id, setup.clone()) { self.changed(cx); }
+                    else { self.show_track_error(cx); }
                 } else {
-                    self.setup = setup.clone();
+                    let changed = self.core.set_page_state(setup.clone(), *custom_paper_mm);
+                    if changed { self.changed(cx); }
+                    else { self.show_track_error(cx); }
                 }
-                self.custom_paper_mm = *custom_paper_mm;
-                self.changed(cx);
             }
             DialogResult::HeaderFooter(hf) => {
-                self.setup = hf.setup.clone();
-                self.changed(cx);
+                let custom = self.core.page_state().custom_paper_mm();
+                if self.core.set_page_state(hf.setup.clone(), custom) { self.changed(cx); }
+                else { self.show_track_error(cx); }
             }
             DialogResult::InsertTable { rows, cols } => self.insert_table(*rows, *cols, cx),
             DialogResult::InsertEquation { latex, .. } => {
@@ -491,7 +490,7 @@ impl WriterView {
             _ => {
                 crate::docx::export_preserving(
                     &self.core.doc,
-                    &crate::docx::Options { library_root: Some(&root), sub_pages: &[], page: Some(&self.setup), toc: true },
+                    &crate::docx::Options { library_root: Some(&root), sub_pages: &[], page: Some(self.page_setup()), toc: true },
                     self.source_package.as_ref(),pureoffice_opc::FileKind::from_ext(&ext),
                 ).and_then(|out| {
                     if out.missing>0 { return Err(format!("{} media items could not be embedded; original retained",out.missing)); }
@@ -815,7 +814,7 @@ impl DocView for WriterView {
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
         if self.protection.sensitive() { return None; }
-        pureoffice_core::recovery::writer_snapshot(&self.core.doc,&self.setup,self.source_package.as_ref())
+        pureoffice_core::recovery::writer_snapshot(&self.core.doc,self.page_setup(),self.source_package.as_ref())
     }
 
     fn backup_ext(&self) -> &'static str { "writer-recovery" }

@@ -200,7 +200,8 @@ impl WriterView {
         if !self.comments_visible || self.core.doc.comments.is_empty() {
             return None;
         }
-        let (_, ph) = self.setup.size_px();
+        let setup = self.page_setup();
+        let (_, ph) = setup.size_px();
         let mut chips: Vec<(&Comment, usize, f32)> = vec![];
         for c in &self.core.doc.comments {
             if let Some((block,r))=comment_anchor(&self.core.doc.blocks,&c.id)
@@ -210,7 +211,7 @@ impl WriterView {
             }
         }
         chips.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)));
-        let top=|page:usize,y:f32|22.+page as f32*(ph*zoom+render::PAGE_GAP)+(self.setup.margins.top+y)*zoom;
+        let top=|page:usize,y:f32|22.+page as f32*(ph*zoom+render::PAGE_GAP)+(setup.margins.top+y)*zoom;
         let (_,first_page,first_y)=*chips.first()?;
         let mut rail=div().absolute().right_0().top(px(top(first_page,first_y))).w(px(RAIL_W)).flex().flex_col();
         for (i,(c,page,y)) in chips.iter().enumerate() {
