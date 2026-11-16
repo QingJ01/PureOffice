@@ -7,7 +7,6 @@ use crate::model::*;
 use crate::page::{HeaderFooter, Margins, PageSetup, Paper, px_to_mm, twips_to_px};
 use anyhow::Result;
 use base64::Engine as _;
-use quick_xml::Reader;
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
@@ -193,6 +192,7 @@ pub(crate) enum Node {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct El {
     pub(crate) name: String,
+    namespace_uri: String,
     pub(crate) attrs: Vec<(String, String)>,
     pub(crate) children: Vec<Node>,
 }
@@ -212,6 +212,12 @@ impl El {
     pub(crate) fn el(&self, name: &str) -> Option<&El> {
         self.children.iter().find_map(|n| match n { Node::El(e) if e.name == name => Some(e), _ => None })
     }
+    fn has_expanded_name(&self, namespace: &str, local: &str) -> bool {
+        self.namespace_uri == namespace && self.name.rsplit(':').next() == Some(local)
+    }
+    fn el_ns(&self, namespace: &str, local: &str) -> Option<&El> {
+        self.children.iter().find_map(|n| match n { Node::El(e) if e.has_expanded_name(namespace, local) => Some(e), _ => None })
+    }
     pub(crate) fn els(&self, name: &'static str) -> impl Iterator<Item = &El> {
         self.children.iter().filter_map(move |n| match n { Node::El(e) if e.name == name => Some(e), _ => None })
     }
@@ -224,6 +230,19 @@ impl El {
                 }
                 if let Some(f) = e.find(name) {
                     return Some(f);
+                }
+            }
+        }
+        None
+    }
+    fn find_ns(&self, namespace: &str, local: &str) -> Option<&El> {
+        for n in &self.children {
+            if let Node::El(e) = n {
+                if e.has_expanded_name(namespace, local) {
+                    return Some(e);
+                }
+                if let Some(found) = e.find_ns(namespace, local) {
+                    return Some(found);
                 }
             }
         }
@@ -255,13 +274,13 @@ pub(crate) fn xml_text(xml: &str) -> String {
 }
 
 pub(crate) fn parse_dom(xml: &str) -> Result<Vec<Node>> {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut stack: Vec<El> = vec![El { name: "#root".into(), ..Default::default() }];
     loop {
         match reader.read_event()? {
-            Event::Start(e) => stack.push(El { name: name_of(e.name().as_ref()), attrs: attrs_of(&e)?, children: vec![] }),
-            Event::Empty(e) => stack.last_mut().unwrap().children.push(Node::El(El { name: name_of(e.name().as_ref()), attrs: attrs_of(&e)?, children: vec![] })),
+            Event::Start(e) => stack.push(El { name: name_of(e.name().as_ref()), namespace_uri: namespace_of(&reader, e.name().as_ref()), attrs: attrs_of(&e)?, children: vec![] }),
+            Event::Empty(e) => stack.last_mut().unwrap().children.push(Node::El(El { name: name_of(e.name().as_ref()), namespace_uri: namespace_of(&reader, e.name().as_ref()), attrs: attrs_of(&e)?, children: vec![] })),
             Event::End(_) => {
                 let el = stack.pop().ok_or_else(|| anyhow::anyhow!("unbalanced xml"))?;
                 stack.last_mut().ok_or_else(|| anyhow::anyhow!("unbalanced xml"))?.children.push(Node::El(el));
@@ -273,6 +292,13 @@ pub(crate) fn parse_dom(xml: &str) -> Result<Vec<Node>> {
         }
     }
     Ok(stack.pop().unwrap_or_default().children)
+}
+
+fn namespace_of(reader: &NsReader<&[u8]>, raw: &[u8]) -> String {
+    match reader.resolve_element(quick_xml::name::QName(raw)).0 {
+        ResolveResult::Bound(namespace) => String::from_utf8_lossy(namespace.as_ref()).into_owned(),
+        _ => String::new(),
+    }
 }
 
 fn name_of(b: &[u8]) -> String {
@@ -1558,23 +1584,23 @@ impl Imp<'_> {
         if let Some(g) = d.find("a:prstGeom") {
             tb.shape = crate::model::BoxShape::of(g.attr("prst").unwrap_or("rect"));
         }
-        if let Some(sp_pr) = d.find("wps:spPr") {
-            if let Some(solid) = sp_pr.el("a:solidFill")
-                && let Some(c) = solid.find("a:srgbClr").and_then(|c| c.attr("val"))
+        if let Some(sp_pr) = d.find_ns(WPS_NS, "spPr") {
+            if let Some(solid) = sp_pr.el_ns(DRAWING_NS, "solidFill")
+                && let Some(c) = solid.find_ns(DRAWING_NS, "srgbClr").and_then(|c| c.attr("val"))
             {
                 tb.fill = Some(crate::model::ColorName(c.into()));
-            } else if sp_pr.el("a:noFill").is_some() {
+            } else if sp_pr.el_ns(DRAWING_NS, "noFill").is_some() {
                 tb.fill = None;
             }
-        }
-        if let Some(ln) = d.find("a:ln") {
-            tb.stroke_w = int(ln.attr("w")) as f32 / 12700.;
-            if let Some(c) = ln.find("a:srgbClr").and_then(|c| c.attr("val")) {
-                tb.stroke = Some(crate::model::ColorName(c.into()));
-            }
-            if ln.find("a:noFill").is_some() {
-                tb.stroke = None;
-                tb.stroke_w = 0.;
+            if let Some(ln) = sp_pr.el_ns(DRAWING_NS, "ln") {
+                tb.stroke_w = int(ln.attr("w")) as f32 / 12700.;
+                if let Some(c) = ln.find_ns(DRAWING_NS, "srgbClr").and_then(|c| c.attr("val")) {
+                    tb.stroke = Some(crate::model::ColorName(c.into()));
+                }
+                if ln.find_ns(DRAWING_NS, "noFill").is_some() {
+                    tb.stroke = None;
+                    tb.stroke_w = 0.;
+                }
             }
         }
         // Wrap: wp:anchor like images (wp:inline → None).
@@ -2431,6 +2457,23 @@ mod word_art_preflight_tests {
         xml.replace_range(at..at + from.len(), to);
     }
 
+    fn alias_wps_shape_properties(xml: &mut String) {
+        replace_once(xml, "<wps:wsp>", &format!("<wps:wsp xmlns:wps1=\"{WPS_NS}\">"));
+        replace_once(xml, "<wps:spPr>", "<wps1:spPr>");
+        replace_once(xml, "</wps:spPr>", "</wps1:spPr>");
+    }
+
+    fn default_drawing_shape_properties(xml: &mut String) {
+        let start = xml.find("<wps:spPr>").expect("missing WPS shape properties");
+        let end = xml[start..].find("</wps:spPr>").expect("unclosed WPS shape properties") + start + "</wps:spPr>".len();
+        let mut sp_pr = xml[start..end].to_string();
+        replace_once(&mut sp_pr, "<wps:spPr>", &format!("<wps:spPr xmlns=\"{DRAWING_NS}\">"));
+        sp_pr = sp_pr.replace("a:solidFill", "solidFill").replace("a:srgbClr", "srgbClr").replace("a:ln", "ln");
+        let line = sp_pr.find("<ln ").expect("missing line in WPS shape properties");
+        sp_pr.insert_str(line, "<ext xmlns=\"urn:spoof\"><ln w=\"999999\"><solidFill><srgbClr val=\"FF00FF\"/></solidFill></ln></ext>");
+        xml.replace_range(start..end, &sp_pr);
+    }
+
     fn remove_wordart_effects(xml: &mut String) {
         for name in WORDART_EFFECTS {
             let open = format!("<w14:{name}");
@@ -2813,6 +2856,66 @@ mod word_art_preflight_tests {
     }
 
     #[test]
+    fn wps_alias_solid_fill_imports_without_vml_fallback() {
+        let textbox = TextBox { fill: Some(ColorName("12AB34".into())), stroke: Some(ColorName("112233".into())), stroke_w: 1., ..Default::default() };
+        let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(textbox), RichText::plain("plain box"))], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let bytes = rewrite_main(&bytes, |xml| {
+            alias_wps_shape_properties(xml);
+            replace_once(xml, " fillcolor=\"#12AB34\"", "");
+        });
+        let package = Package::read(&bytes).unwrap();
+        let xml = package.text(&package.main_part().unwrap()).unwrap();
+        assert!(xml.contains("<wps1:spPr>"));
+        assert!(xml.contains(&format!("xmlns:wps1=\"{WPS_NS}\"")));
+        assert!(!xml.contains("fillcolor="));
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox) = &imported.doc.blocks[0].kind else { panic!("textbox missing") };
+        assert_eq!(textbox.fill, Some(ColorName("12AB34".into())));
+        assert_eq!(textbox.stroke, Some(ColorName("112233".into())));
+        let round_trip = export(&imported.doc, &Options::default()).bytes;
+        let reopened = super::import(&round_trip, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox) = &reopened.doc.blocks[0].kind else { panic!("round-trip textbox missing") };
+        assert_eq!(textbox.fill, Some(ColorName("12AB34".into())));
+        assert_eq!(textbox.stroke, Some(ColorName("112233".into())));
+    }
+
+    #[test]
+    fn wps_alias_no_fill_overrides_vml_and_keeps_line_stroke() {
+        let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(TextBox::default()), RichText::plain("plain box"))], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let bytes = rewrite_main(&bytes, |xml| {
+            alias_wps_shape_properties(xml);
+            replace_once(xml, "<v:shape id=\"tb1\"", "<v:shape id=\"tb1\" fillcolor=\"#FF00FF\"");
+        });
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox) = &imported.doc.blocks[0].kind else { panic!("textbox missing") };
+        assert!(textbox.fill.is_none());
+        assert_eq!(textbox.stroke, Some(ColorName("000000".into())));
+        let round_trip = export(&imported.doc, &Options::default()).bytes;
+        let reopened = super::import(&round_trip, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox) = &reopened.doc.blocks[0].kind else { panic!("round-trip textbox missing") };
+        assert!(textbox.fill.is_none());
+        assert_eq!(textbox.stroke, Some(ColorName("000000".into())));
+    }
+
+    #[test]
+    fn wrong_wps_alias_does_not_override_vml_fallback() {
+        let textbox = TextBox { fill: Some(ColorName("12AB34".into())), stroke: Some(ColorName("112233".into())), stroke_w: 1., ..Default::default() };
+        let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(textbox), RichText::plain("plain box"))], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let bytes = rewrite_main(&bytes, |xml| {
+            replace_once(xml, "<wps:spPr>", "<wps1:spPr xmlns:wps1=\"urn:spoof\">");
+            replace_once(xml, "</wps:spPr>", "</wps1:spPr>");
+            replace_once(xml, "fillcolor=\"#12AB34\"", "fillcolor=\"#FF00FF\"");
+        });
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox) = &imported.doc.blocks[0].kind else { panic!("textbox missing") };
+        assert_eq!(textbox.fill, Some(ColorName("FF00FF".into())));
+        assert_eq!(textbox.stroke, Some(ColorName("112233".into())));
+    }
+
+    #[test]
     fn wps_solid_fill_overrides_vml_and_line_fills() {
         let textbox = TextBox { fill: Some(ColorName("12AB34".into())), stroke: Some(ColorName("112233".into())), stroke_w: 1., ..Default::default() };
         let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(textbox), RichText::plain("filled box"))], ..Default::default() };
@@ -2822,5 +2925,31 @@ mod word_art_preflight_tests {
         let BlockKind::TextBox(textbox) = &imported.doc.blocks[0].kind else { panic!("textbox missing") };
         assert_eq!(textbox.fill, Some(ColorName("12AB34".into())));
         assert_eq!(textbox.stroke, Some(ColorName("112233".into())));
+    }
+
+    #[test]
+    fn scoped_drawing_default_namespace_fill_and_line_round_trip_after_rebind() {
+        let textbox = TextBox { fill: Some(ColorName("12AB34".into())), stroke: Some(ColorName("112233".into())), stroke_w: 1., ..Default::default() };
+        let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(textbox), RichText::plain("plain box"))], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let bytes = rewrite_main(&bytes, |xml| {
+            replace_once(xml, "fillcolor=\"#12AB34\"", "fillcolor=\"#FF00FF\"");
+            default_drawing_shape_properties(xml);
+        });
+        let package = Package::read(&bytes).unwrap();
+        let xml = package.text(&package.main_part().unwrap()).unwrap();
+        assert!(xml.contains(&format!("<wps:spPr xmlns=\"{DRAWING_NS}\">")));
+        assert!(xml.contains("<ext xmlns=\"urn:spoof\"><ln w=\"999999\">"));
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox) = &imported.doc.blocks[0].kind else { panic!("textbox missing") };
+        assert_eq!(textbox.fill, Some(ColorName("12AB34".into())));
+        assert_eq!(textbox.stroke, Some(ColorName("112233".into())));
+        assert_eq!(textbox.stroke_w, 1.);
+        let round_trip = export(&imported.doc, &Options::default()).bytes;
+        let reopened = super::import(&round_trip, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox) = &reopened.doc.blocks[0].kind else { panic!("round-trip textbox missing") };
+        assert_eq!(textbox.fill, Some(ColorName("12AB34".into())));
+        assert_eq!(textbox.stroke, Some(ColorName("112233".into())));
+        assert_eq!(textbox.stroke_w, 1.);
     }
 }
