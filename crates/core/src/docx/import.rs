@@ -98,6 +98,7 @@ struct RevisionFrame {
     namespace: String,
     is_section: bool,
     preserved_intermediate_section: bool,
+    tracked_token: bool,
     rpr_seen: bool,
     rpr_properties: HashSet<String>,
 }
@@ -214,11 +215,12 @@ fn unsupported_revision_context(part: &str, stack: &[RevisionFrame], fallback: &
     }
 }
 
-fn check_tracked_descendant(stack: &mut [RevisionFrame], frame: &RevisionFrame, attrs: &[RevisionAttribute], wrapper: &mut RevisionWrapper, part: &str) -> Result<(), ImportError> {
+fn check_tracked_descendant(stack: &mut [RevisionFrame], frame: &RevisionFrame, attrs: &[RevisionAttribute], wrapper: &mut RevisionWrapper, part: &str, empty: bool) -> Result<bool, ImportError> {
     if frame.namespace != WORD_NS || frame.raw != format!("w:{}", frame.local) {
         return Err(revision_unsupported(part, "tracked content uses a namespace alias or rebound name"));
     }
     let relative = stack.len().saturating_sub(wrapper.depth);
+    let mut tracked_token = false;
     match relative {
         0 if frame.local == "r" => {}
         1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "rPr" => {
@@ -228,6 +230,23 @@ fn check_tracked_descendant(stack: &mut [RevisionFrame], frame: &RevisionFrame, 
         }
         1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "t" && wrapper.insert => {}
         1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "delText" && !wrapper.insert => {}
+        1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && matches!(frame.local.as_str(), "tab" | "br") => {
+            if frame.local == "tab" {
+                if attrs.iter().any(|attr| attr.raw != "xmlns" && !attr.raw.starts_with("xmlns:")) {
+                    return Err(revision_unsupported(part, "tracked tab has unsupported attributes"));
+                }
+            } else {
+                let mut seen_type = false;
+                for attr in attrs.iter().filter(|attr| attr.raw != "xmlns" && !attr.raw.starts_with("xmlns:")) {
+                    if attr.raw != "w:type" || attr.namespace != WORD_NS || attr.local != "type" || attr.value != "textWrapping" || seen_type {
+                        return Err(revision_unsupported(part, "tracked break attributes are not consumed losslessly"));
+                    }
+                    seen_type = true;
+                }
+            }
+            if empty { wrapper.text_nodes += 1; }
+            tracked_token = true;
+        }
         2 if stack.last().is_some_and(|parent| parent.raw == "w:rPr") && matches!(frame.local.as_str(), "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "dstrike" | "rFonts" | "shd" | "color" | "sz" | "szCs" | "vertAlign" | "highlight") => {
             let properties = &mut stack.last_mut().unwrap().rpr_properties;
             if !properties.insert(frame.local.clone()) { return Err(revision_unsupported(part, "duplicate run property in tracked run")); }
@@ -235,7 +254,7 @@ fn check_tracked_descendant(stack: &mut [RevisionFrame], frame: &RevisionFrame, 
         }
         _ => return Err(revision_unsupported(part, "tracked wrapper contains non-text or unsupported inline content")),
     }
-    Ok(())
+    Ok(tracked_token)
 }
 
 fn capture_revision_story_ref(frame: &RevisionFrame, attrs: &[RevisionAttribute], stack: &[RevisionFrame], refs: &mut RevisionStoryRefs) {
@@ -275,7 +294,7 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
     let is_section = (is_wordprocessing_namespace(&namespace) && local == "sectPr") || raw == "w:sectPr";
     let preserved_intermediate_section = raw == "w:sectPr" && stack.len() == 4
         && stack.iter().map(|frame| frame.raw.as_str()).eq(["w:document", "w:body", "w:p", "w:pPr"]);
-    let frame = RevisionFrame { raw, local, namespace, is_section, preserved_intermediate_section, rpr_seen: false, rpr_properties: HashSet::new() };
+    let mut frame = RevisionFrame { raw, local, namespace, is_section, preserved_intermediate_section, tracked_token: false, rpr_seen: false, rpr_properties: HashSet::new() };
     let attrs = revision_attributes(reader, event, part)?;
     if is_main { capture_revision_story_ref(&frame, &attrs, stack, refs); }
     if matches!(frame.raw.as_str(), "w:ins" | "w:del") && frame.namespace == STRICT_WORD_NS {
@@ -297,7 +316,7 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
         if empty { return Err(revision_unsupported(part, "empty tracked wrapper has no text")); }
         *wrapper = Some(RevisionWrapper { depth, insert: frame.local == "ins", text_nodes: 0 });
     } else if let Some(active) = wrapper.as_mut() {
-        check_tracked_descendant(stack, &frame, &attrs, active, part)?;
+        frame.tracked_token = check_tracked_descendant(stack, &frame, &attrs, active, part, empty)?;
     }
     if frame.local == "delText" && frame.namespace == WORD_NS && wrapper.is_none() {
         return Err(unsupported_revision_context(part, stack, "orphan deleted text is not supported"));
@@ -345,6 +364,7 @@ fn scan_revision_part(xml: &str, part: &str, is_main: bool, limits: RevisionLimi
             Event::End(event) => {
                 let raw = String::from_utf8_lossy(event.name().as_ref()).into_owned();
                 if stack.last().is_none_or(|frame| frame.raw != raw) { return Err(ImportError::Malformed(format!("{part}: mismatched XML closing tag {raw}"))); }
+                if stack.last().is_some_and(|frame| frame.tracked_token) && let Some(active) = wrapper.as_mut() { active.text_nodes += 1; }
                 if wrapper.as_ref().is_some_and(|active| active.depth == stack.len()) {
                     if wrapper.as_ref().is_some_and(|active| active.text_nodes == 0) { return Err(revision_unsupported(part, "tracked wrapper has no text node")); }
                     wrapper = None;
@@ -352,6 +372,9 @@ fn scan_revision_part(xml: &str, part: &str, is_main: bool, limits: RevisionLimi
                 stack.pop();
             }
             Event::Text(text) => {
+                if wrapper.is_some() && stack.last().is_some_and(|frame| frame.tracked_token) {
+                    return Err(revision_unsupported(part, "tracked tab or break element has text content"));
+                }
                 let text = text.unescape().map_err(|e| ImportError::Malformed(format!("{part}: XML text: {e}")))?;
                 if stack.is_empty() && !text.trim().is_empty() { return Err(ImportError::Malformed(format!("{part}: non-whitespace text outside the XML root"))); }
                 if let Some(active) = wrapper.as_mut() {
@@ -364,12 +387,20 @@ fn scan_revision_part(xml: &str, part: &str, is_main: bool, limits: RevisionLimi
             }
             Event::CData(text) => {
                 if stack.is_empty() { return Err(ImportError::Malformed(format!("{part}: CDATA outside the XML root"))); }
+                if wrapper.is_some() && stack.last().is_some_and(|frame| frame.tracked_token) {
+                    return Err(revision_unsupported(part, "tracked tab or break element has CDATA content"));
+                }
                 if let Some(active) = wrapper.as_mut() {
                     if stack.last().is_some_and(|frame| frame.namespace == WORD_NS && matches!(frame.raw.as_str(), "w:t" | "w:delText")) {
                         if !text.into_inner().is_empty() { active.text_nodes += 1; }
                     } else {
                         return Err(revision_unsupported(part, "tracked wrapper contains CDATA outside a text node"));
                     }
+                }
+            }
+            Event::Comment(_) | Event::PI(_) => {
+                if wrapper.is_some() && stack.last().is_some_and(|frame| frame.tracked_token) {
+                    return Err(revision_unsupported(part, "tracked tab or break element has internal content"));
                 }
             }
             Event::DocType(_) => {}
@@ -518,10 +549,11 @@ fn table_is_callout(table: &El) -> bool {
 }
 
 fn validate_revision_semantics(document: &[Node], imp: &mut Imp, part: &str) -> Result<(), ImportError> {
-    fn walk(el: &El, imp: &mut Imp, projected_texts: &mut FxHashMap<usize, String>, part: &str) -> Result<(), ImportError> {
+    fn walk(el: &El, imp: &mut Imp, projected_texts: &mut FxHashMap<usize, (String, bool)>, part: &str) -> Result<(), ImportError> {
         if el.name == "w:p" {
             let projected = imp.para(el);
-            projected_texts.insert(el as *const El as usize, projected.text.text.clone());
+            let has_tracked_marks = projected.text.spans().any(|(_, marks)| marks.tracked.is_some());
+            projected_texts.insert(el as *const El as usize, (projected.text.text.clone(), has_tracked_marks));
             if has_tracked_revision(el) { validate_revision_paragraph(el, &projected, imp, part)?; }
             return Ok(());
         }
@@ -535,7 +567,7 @@ fn validate_revision_semantics(document: &[Node], imp: &mut Imp, part: &str) -> 
             }
             let items: Vec<_> = el.children.iter().filter_map(Node::el).filter(|child| matches!(child.name.as_str(), "w:p" | "w:tbl")).collect();
             for item in items.iter().rev() {
-                if item.name != "w:p" || !projected_texts.get(&(*item as *const El as usize)).is_some_and(|text| text.trim().is_empty()) { break; }
+                if item.name != "w:p" || !projected_texts.get(&(*item as *const El as usize)).is_some_and(|(text, has_tracked_marks)| text.trim().is_empty() && !has_tracked_marks) { break; }
                 if has_tracked_revision(item) { return Err(revision_unsupported(part, "tracked text in a trailing empty cell paragraph is discarded")); }
             }
         }
@@ -1971,12 +2003,12 @@ impl Imp<'_> {
                         out.push(Seg::T(t, m.clone()));
                     }
                 }
-                "w:tab" => out.push(seg("\t", link)),
+                "w:tab" => out.push(Seg::T("\t".into(), m.clone())),
                 "w:br" => {
                     if c.attr("w:type") == Some("page") {
                         out.push(Seg::PageBreak);
                     } else {
-                        out.push(seg("\n", link));
+                        out.push(Seg::T("\n".into(), m.clone()));
                     }
                 }
                 "w:cr" => out.push(seg("\n", link)),
@@ -2332,7 +2364,7 @@ impl Imp<'_> {
             }
         }
         let mut blocks = assemble(self, items).blocks;
-        while blocks.last().is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.text.trim().is_empty() && b.children.is_empty()) {
+        while blocks.last().is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.text.trim().is_empty() && b.children.is_empty() && !b.text.spans().any(|(_, marks)| marks.tracked.is_some())) {
             blocks.pop();
         }
         if blocks.is_empty() {
@@ -2994,6 +3026,147 @@ mod revision_import_preflight_tests {
         out
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TokenLocation { Body, Cell }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TrackedToken { Tab, Break, TextBreak }
+
+    impl TrackedToken {
+        fn xml(self) -> &'static str {
+            match self {
+                Self::Tab => "<w:tab/>",
+                Self::Break => "<w:br/>",
+                Self::TextBreak => "<w:br w:type=\"textWrapping\"/>",
+            }
+        }
+
+        fn text(self) -> &'static str {
+            match self { Self::Tab => "\t", Self::Break | Self::TextBreak => "\n" }
+        }
+    }
+
+    fn token_text(doc: &Document, location: TokenLocation) -> &RichText {
+        match location {
+            TokenLocation::Body => &doc.blocks[0].text,
+            TokenLocation::Cell => {
+                let BlockKind::Table(table) = &doc.blocks[0].kind else { panic!("expected one-cell table"); };
+                &table.rows[0][0].blocks[0].text
+            }
+        }
+    }
+
+    fn token_document(location: TokenLocation, text: &str) -> Document {
+        match location {
+            TokenLocation::Body => Document { blocks: vec![Block::text(text)], ..Default::default() },
+            TokenLocation::Cell => {
+                let cell = TableCell { blocks: vec![Block::text(text)], ..TableCell::empty() };
+                let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![cell]] };
+                Document { blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() }
+            }
+        }
+    }
+
+    fn tracked_token_package(location: TokenLocation, kind: crate::model::TrackKind, token: TrackedToken, pure: bool) -> Vec<u8> {
+        let text_tag = if kind == crate::model::TrackKind::Ins { "t" } else { "delText" };
+        let token_run = format!(r#"<w:r><w:rPr><w:i/><w:u w:val="single"/><w:sz w:val="24"/><w:color w:val="336699"/></w:rPr>{}</w:r>"#, token.xml());
+        let runs = if pure {
+            token_run
+        } else {
+            format!(r#"<w:r><w:rPr><w:b/><w:sz w:val="28"/><w:rFonts w:ascii="Noto Sans" w:eastAsia="Noto Sans"/></w:rPr><w:{text_tag}>甲</w:{text_tag}></w:r>{token_run}<w:r><w:rPr><w:strike/><w:color w:val="993366"/></w:rPr><w:{text_tag}>乙</w:{text_tag}></w:r>"#)
+        };
+        let wrapper = if kind == crate::model::TrackKind::Ins { "ins" } else { "del" };
+        let (prefix, suffix) = if pure { ("", "") } else { (r#"<w:r><w:t>前</w:t></w:r>"#, r#"<w:r><w:t>后</w:t></w:r>"#) };
+        let paragraph = format!(r#"<w:p>{prefix}<w:commentRangeStart w:id="4"/><w:{wrapper} w:id="77" w:author="Token probe" w:date="2024-05-06T07:08:09Z">{runs}</w:{wrapper}><w:commentRangeEnd w:id="4"/>{suffix}</w:p>"#);
+        let body = match location {
+            TokenLocation::Body => paragraph,
+            TokenLocation::Cell => format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p>{}</w:p></w:tc></w:tr></w:tbl>"#, paragraph.trim_start_matches("<w:p>").trim_end_matches("</w:p>")),
+        };
+        let main = wml(&body);
+        let comments = format!(r#"<w:comments xmlns:w="{WORD_NS}"><w:comment w:id="4" w:author="Reviewer" w:date="2024-05-06"><w:p><w:r><w:t>Token comment</w:t></w:r></w:p></w:comment></w:comments>"#);
+        related_docx("word/document.xml", &main, &[("comments", "word/comments.xml", &comments)])
+    }
+
+    fn ordinary_link_token_package() -> Vec<u8> {
+        let main = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}"><w:body><w:p><w:hyperlink r:id="rIdLink"><w:r><w:rPr><w:b/><w:sz w:val="28"/></w:rPr><w:tab/><w:br/><w:br w:type="textWrapping"/><w:t>尾</w:t></w:r></w:hyperlink></w:p></w:body></w:document>"#);
+        let mut package = Package::new();
+        package.put("word/document.xml", main.into_bytes(), None);
+        package.set_rels("", &[Rel { id: "rIdOfficeDocument".into(), kind: format!("{OFFICE_REL_NS}/officeDocument"), target: "word/document.xml".into(), external: false }]);
+        package.set_rels("word/document.xml", &[Rel { id: "rIdLink".into(), kind: format!("{OFFICE_REL_NS}/hyperlink"), target: "https://example.com/token".into(), external: true }]);
+        package.write()
+    }
+
+    fn expected_token_text(kind: crate::model::TrackKind, token: TrackedToken, pure: bool) -> RichText {
+        let tracked = crate::model::Tracked { kind, id: "77".into(), author: "Token probe".into(), date: "2024-05-06T07:08:09Z".into() };
+        let mut text = RichText::default();
+        if !pure { text.push("前", Marks::default()); }
+        if !pure {
+            text.push("甲", Marks { bold: true, size: Some(14.), font: Some("Noto Sans".into()), tracked: Some(tracked.clone()), ..Default::default() });
+        }
+        text.push(token.text(), Marks { italic: true, underline: true, size: Some(12.), color_hex: Some(0x336699), tracked: Some(tracked.clone()), ..Default::default() });
+        if !pure {
+            text.push("乙", Marks { strike: true, color_hex: Some(0x993366), tracked: Some(tracked), ..Default::default() });
+        }
+        if !pure { text.push("后", Marks::default()); }
+        text
+    }
+
+    fn without_comment(mut marks: Marks) -> Marks {
+        marks.comment = None;
+        marks
+    }
+
+    fn assert_tracked_token_doc(doc: &Document, location: TokenLocation, expected: &RichText, kind: crate::model::TrackKind) {
+        let text = token_text(doc, location);
+        let actual = charwise_marks(text).into_iter().map(|(ch, marks)| (ch, without_comment(marks))).collect::<Vec<_>>();
+        let expected = charwise_marks(expected).into_iter().map(|(ch, marks)| (ch, without_comment(marks))).collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert_eq!(doc.comments.len(), 1);
+        let comment_id = doc.comments[0].id.as_str();
+        for (_, marks) in text.spans() {
+            if let Some(tracked) = marks.tracked.as_ref() {
+                assert_eq!(tracked.kind, kind);
+                assert_eq!(tracked.id, "77");
+                assert_eq!(tracked.author, "Token probe");
+                assert_eq!(tracked.date, "2024-05-06T07:08:09Z");
+                assert_eq!(marks.comment.as_deref(), Some(comment_id));
+            } else {
+                assert!(marks.comment.is_none());
+            }
+        }
+    }
+
+    fn expected_reviewed_token_marks(expected: &RichText, accept: bool) -> Vec<(char, Marks)> {
+        charwise_marks(expected).into_iter().filter_map(|(ch, mut marks)| {
+            let keep = match marks.tracked.as_ref().map(|tracked| tracked.kind) {
+                Some(crate::model::TrackKind::Ins) => accept,
+                Some(crate::model::TrackKind::Del) => !accept,
+                None => true,
+            };
+            if !keep { return None; }
+            marks.tracked = None;
+            Some((ch, without_comment(marks)))
+        }).collect()
+    }
+
+    fn assert_tracked_token_review(doc: &Document, location: TokenLocation, expected: &RichText, kind: crate::model::TrackKind) {
+        for accept in [true, false] {
+            let expected_reviewed = expected_reviewed_token_marks(expected, accept);
+            let mut core = crate::editor::core::Core::new(doc.clone());
+            assert!(core.review_all(accept) > 0);
+            let reviewed = token_text(&core.doc, location);
+            let actual = charwise_marks(reviewed).into_iter().map(|(ch, marks)| (ch, without_comment(marks))).collect::<Vec<_>>();
+            assert_eq!(actual, expected_reviewed);
+            assert!(reviewed.runs.iter().all(|run| run.marks.tracked.is_none()));
+            assert!(core.undo());
+            assert_tracked_token_doc(&core.doc, location, expected, kind);
+            assert!(core.redo());
+            let redone = token_text(&core.doc, location);
+            let actual = charwise_marks(redone).into_iter().map(|(ch, marks)| (ch, without_comment(marks))).collect::<Vec<_>>();
+            assert_eq!(actual, expected_reviewed);
+        }
+    }
+
     fn revision_test_kinds() -> Vec<(&'static str, BlockKind)> {
         vec![
             ("heading-auto", BlockKind::Heading { level: 2, seq_auto: true }),
@@ -3105,8 +3278,6 @@ mod revision_import_preflight_tests {
             format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><w:fldSimple><w:r><w:t>x</w:t></w:r></w:fldSimple></w:r></w:ins></w:p></w:body></w:document>"#),
             format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:del w:id="1"><w:r><w:drawing/></w:r></w:del></w:p></w:body></w:document>"#),
             format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><w:object/></w:r></w:ins></w:p></w:body></w:document>"#),
-            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><w:tab/></w:r></w:ins></w:p></w:body></w:document>"#),
-            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><w:br/></w:r></w:ins></w:p></w:body></w:document>"#),
             format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1" w:future="x"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:body></w:document>"#),
             format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><w:delText>x</w:delText></w:r></w:ins></w:p></w:body></w:document>"#),
             format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:del w:id="1"><w:r><w:t>x</w:t></w:r></w:del></w:p></w:body></w:document>"#),
@@ -3121,6 +3292,10 @@ mod revision_import_preflight_tests {
     fn field_state_before_tracked_text_is_rejected() {
         let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:ins w:id="1" w:author="A"><w:r><w:t>tracked result</w:t></w:r></w:ins><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#);
         assert_unsupported(&main);
+        for token in ["<w:tab/>", "<w:br/>"] {
+            let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:ins w:id="2" w:author="A"><w:r>{token}</w:r></w:ins><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#);
+            assert_unsupported(&main);
+        }
     }
 
     #[test]
@@ -3234,6 +3409,193 @@ mod revision_import_preflight_tests {
         let mut accept_core = crate::editor::core::Core::new(imported.doc.clone());
         assert!(accept_core.review_all(true) > 0);
         assert!(tracked_projection(&accept_core.doc).iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn explicit_tracked_tab_and_break_tokens_preserve_text_marks_and_metadata() {
+        for location in [TokenLocation::Body, TokenLocation::Cell] {
+            for kind in [crate::model::TrackKind::Ins, crate::model::TrackKind::Del] {
+                for token in [TrackedToken::Tab, TrackedToken::Break, TrackedToken::TextBreak] {
+                    for pure in [true, false] {
+                        let bytes = tracked_token_package(location, kind, token, pure);
+                        let expected = expected_token_text(kind, token, pure);
+                        let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap_or_else(|error| {
+                            panic!("{location:?} {kind:?} {token:?} pure={pure}: {error}")
+                        });
+                        assert_tracked_token_doc(&imported.doc, location, &expected, kind);
+                        assert_tracked_token_review(&imported.doc, location, &expected, kind);
+                        let mut source = Package::read(&bytes).unwrap();
+                        for pass in 0..2 {
+                            let saved = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+                            source = Package::read(&saved.bytes).unwrap();
+                            imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| {
+                                panic!("{location:?} {kind:?} {token:?} pure={pure} preserving pass {pass}: {error}")
+                            });
+                            assert_tracked_token_doc(&imported.doc, location, &expected, kind);
+                            assert_tracked_token_review(&imported.doc, location, &expected, kind);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_empty_tracked_tab_and_break_tokens_are_supported() {
+        for location in [TokenLocation::Body, TokenLocation::Cell] {
+            for kind in [crate::model::TrackKind::Ins, crate::model::TrackKind::Del] {
+                for (token, empty, paired) in [
+                    (TrackedToken::Tab, "<w:tab/>", "<w:tab></w:tab>"),
+                    (TrackedToken::Break, "<w:br/>", "<w:br></w:br>"),
+                    (TrackedToken::TextBreak, "<w:br w:type=\"textWrapping\"/>", "<w:br w:type=\"textWrapping\"></w:br>"),
+                ] {
+                    let bytes = tracked_token_package(location, kind, token, true);
+                    let bytes = revision_test_rewrite_main(&bytes, |xml| {
+                        assert!(xml.contains(empty));
+                        *xml = xml.replace(empty, paired);
+                    });
+                    let imported = super::import(&bytes, &ImportOptions::default()).unwrap_or_else(|error| {
+                        panic!("{location:?} {kind:?} {token:?}: {error}")
+                    });
+                    let expected = expected_token_text(kind, token, true);
+                    assert_tracked_token_doc(&imported.doc, location, &expected, kind);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn model_tab_character_in_tracked_wt_remains_lossless() {
+        let marks = Marks { bold: true, tracked: Some(crate::model::Tracked {
+            kind: crate::model::TrackKind::Ins, id: "model-tab".into(), author: "Model tab".into(), date: "2024-05-06T07:08:09Z".into(),
+        }), ..Default::default() };
+        let mut text = RichText::default();
+        text.push("\t", marks);
+        let doc = Document { blocks: vec![Block::new(BlockKind::Text, text.clone())], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let package = Package::read(&bytes).unwrap();
+        let xml = package.text("word/document.xml").unwrap();
+        assert!(xml.contains("<w:t xml:space=\"preserve\">\t</w:t>"));
+        let mut source = package;
+        let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(charwise_marks(&imported.doc.blocks[0].text), charwise_marks(&text));
+        for pass in 0..2 {
+            let saved = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+            source = Package::read(&saved.bytes).unwrap();
+            imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("model tab preserving pass {pass}: {error}"));
+            assert_eq!(charwise_marks(&imported.doc.blocks[0].text), charwise_marks(&text), "pass {pass}");
+        }
+    }
+
+    #[test]
+    fn ordinary_tab_and_break_tokens_keep_run_and_hyperlink_marks() {
+        let imported = super::import(&ordinary_link_token_package(), &ImportOptions::default()).unwrap();
+        let text = &imported.doc.blocks[0].text;
+        assert_eq!(text.text, "\t\n\n尾");
+        let marks = Marks { bold: true, size: Some(14.), link: Some("https://example.com/token".into()), ..Default::default() };
+        let expected = vec![('\t', marks.clone()), ('\n', marks.clone()), ('\n', marks.clone()), ('尾', marks)];
+        assert_eq!(charwise_marks(text), expected);
+    }
+
+    #[test]
+    fn tracked_break_review_accept_reject_and_undo_preserve_character_semantics() {
+        for (location, kind, token) in [
+            (TokenLocation::Body, crate::model::TrackKind::Ins, TrackedToken::Tab),
+            (TokenLocation::Cell, crate::model::TrackKind::Del, TrackedToken::Break),
+        ] {
+            let bytes = tracked_token_package(location, kind, token, true);
+            let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+            let expected = expected_token_text(kind, token, true);
+            assert_tracked_token_review(&imported.doc, location, &expected, kind);
+        }
+    }
+
+    #[test]
+    fn core_created_single_softbreak_insertions_and_deletions_round_trip_in_body_and_cell() {
+        for location in [TokenLocation::Body, TokenLocation::Cell] {
+            for kind in [crate::model::TrackKind::Ins, crate::model::TrackKind::Del] {
+                let initial = if kind == crate::model::TrackKind::Ins { "左右" } else { "左\n右" };
+                let base = token_document(location, initial);
+                let original = export(&base, &Options::default()).bytes;
+                let mut source = Package::read(&original).unwrap();
+                let mut core = crate::editor::core::Core::new(base);
+                let block_id = match location {
+                    TokenLocation::Body => core.doc.blocks[0].id,
+                    TokenLocation::Cell => {
+                        let BlockKind::Table(table) = &core.doc.blocks[0].kind else { panic!("expected one-cell table"); };
+                        table.rows[0][0].blocks[0].id
+                    }
+                };
+                assert!(core.set_tracking(true, "Core softbreak"));
+                let mut selection = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(block_id, "左".len()));
+                if kind == crate::model::TrackKind::Del {
+                    selection.head = crate::editor::core::Pos::new(block_id, "左\n".len());
+                }
+                core.sel = selection;
+                if kind == crate::model::TrackKind::Ins { core.insert_text("\n"); } else { core.delete_selection(); }
+                assert!(core.take_track_error().is_none());
+                let expected = charwise_marks(token_text(&core.doc, location));
+                let newline = expected.iter().find(|(ch, marks)| *ch == '\n' && marks.tracked.is_some()).expect("Core softbreak was not tracked");
+                let tracked = newline.1.tracked.as_ref().unwrap();
+                assert_eq!(tracked.kind, kind);
+                assert_eq!(tracked.author, "Core softbreak");
+                let mut current = core.doc.clone();
+                for pass in 0..2 {
+                    let saved = export_preserving(&current, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+                    source = Package::read(&saved.bytes).unwrap();
+                    let imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("{location:?} {kind:?} preserving pass {pass}: {error}"));
+                    assert_eq!(charwise_marks(token_text(&imported.doc, location)), expected, "{location:?} {kind:?} pass {pass}");
+                    current = imported.doc;
+                }
+                let expected_text = token_text(&current, location).clone();
+                for accept in [true, false] {
+                    let expected_reviewed = expected_reviewed_token_marks(&expected_text, accept);
+                    let mut reviewer = crate::editor::core::Core::new(current.clone());
+                    assert!(reviewer.review_all(accept) > 0, "{location:?} {kind:?} accept={accept}");
+                    let reviewed = token_text(&reviewer.doc, location);
+                    let actual = charwise_marks(reviewed).into_iter().map(|(ch, marks)| (ch, without_comment(marks))).collect::<Vec<_>>();
+                    assert_eq!(actual, expected_reviewed, "{location:?} {kind:?} accept={accept}");
+                    assert!(reviewed.runs.iter().all(|run| run.marks.tracked.is_none()));
+                    assert!(reviewer.undo());
+                    assert_eq!(charwise_marks(token_text(&reviewer.doc, location)), charwise_marks(&expected_text));
+                    assert!(reviewer.redo());
+                    let redone = charwise_marks(token_text(&reviewer.doc, location)).into_iter().map(|(ch, marks)| (ch, without_comment(marks))).collect::<Vec<_>>();
+                    assert_eq!(redone, expected_reviewed, "{location:?} {kind:?} redo accept={accept}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tracked_tab_and_break_tokens_reject_unrepresentable_forms() {
+        let invalid_tokens = [
+            "<w:tab w:val=\"left\"/>",
+            "<w:tab><w:t>x</w:t></w:tab>",
+            "<w:tab> </w:tab>",
+            "<w:tab><![CDATA[]]></w:tab>",
+            "<w:tab>&#x20;</w:tab>",
+            "<w:tab><!--content--></w:tab>",
+            "<w:br w:type=\"page\"/>",
+            "<w:br w:type=\"column\"/>",
+            "<w:br w:type=\"unknown\"/>",
+            "<w:br w:type=\"textWrapping\" w:clear=\"left\"/>",
+            "<w:br w:clear=\"left\"/>",
+            "<w:br type=\"textWrapping\"/>",
+            "<w:br xmlns:x=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" x:type=\"textWrapping\"/>",
+            "<w:br xmlns:f=\"urn:foreign\" f:type=\"textWrapping\"/>",
+            "<w:br> </w:br>",
+            "<w:br><![CDATA[ ]]></w:br>",
+            "<w:br>&#x20;</w:br>",
+            "<w:br><w:t>x</w:t></w:br>",
+            "<w:br>text</w:br>",
+            "<w:cr/>",
+            "<w:softHyphen/>",
+            "<x:tab xmlns:x=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>",
+        ];
+        for token in invalid_tokens {
+            let xml = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r>{token}</w:r></w:ins></w:p></w:body></w:document>"#);
+            assert_unsupported(&xml);
+        }
     }
 
     #[test]
@@ -3520,7 +3882,21 @@ mod revision_import_preflight_tests {
         let borderless = wml(r#"<w:tbl><w:tblPr><w:tblBorders xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><top w:val="nil"/><left w:val="nil"/><bottom w:val="nil"/><right w:val="nil"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:p><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>"#);
         assert_unsupported(&borderless);
         let trailing_empty = wml(r#"<w:tbl><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:p><w:ins w:id="1"><w:r><w:t xml:space="preserve"> </w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl>"#);
-        assert_unsupported(&trailing_empty);
+        let trailing_empty_bytes = related_docx("word/document.xml", &trailing_empty, &[]);
+        let mut trailing_empty_doc = super::import(&trailing_empty_bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::Table(table) = &trailing_empty_doc.doc.blocks[0].kind else { panic!("expected whitespace cell table"); };
+        assert_eq!(table.rows[0][0].blocks[0].text.text, " ");
+        let expected_whitespace = tracked_runs(&table.rows[0][0].blocks[0].text);
+        assert_eq!(expected_whitespace.len(), 1);
+        let mut trailing_empty_source = Package::read(&trailing_empty_bytes).unwrap();
+        for pass in 0..2 {
+            let saved = export_preserving(&trailing_empty_doc.doc, &Options::default(), Some(&trailing_empty_source), FileKind::Docx).unwrap();
+            trailing_empty_source = Package::read(&saved.bytes).unwrap();
+            trailing_empty_doc = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("tracked trailing whitespace pass {pass}: {error}"));
+            let BlockKind::Table(table) = &trailing_empty_doc.doc.blocks[0].kind else { panic!("expected whitespace cell table on pass {pass}"); };
+            assert_eq!(table.rows[0][0].blocks[0].text.text, " ");
+            assert_eq!(tracked_runs(&table.rows[0][0].blocks[0].text), expected_whitespace, "pass {pass}");
+        }
         let vmerge = wml(r#"<w:tbl><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>top</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p><w:ins w:id="1"><w:r><w:t>lost</w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl>"#);
         assert_unsupported(&vmerge);
     }
@@ -3978,10 +4354,16 @@ mod word_art_preflight_tests {
     #[test]
     fn revisions_inside_wordart_textboxes_are_rejected() {
         let base = authored_docx(crate::model::WordArtWarp::Wave, false);
-        let revised = rewrite_main(&base, |xml| {
+        let revised_text = rewrite_main(&base, |xml| {
             edit_wps_textbox(xml, "<w:t xml:space=\"preserve\">first</w:t>", "<w:ins w:id=\"1\"><w:r><w:t>first</w:t></w:r></w:ins>");
         });
-        assert_unsupported(&revised);
+        assert_unsupported(&revised_text);
+        for token in ["<w:tab/>", "<w:br/>"] {
+            let revised = rewrite_main(&base, |xml| {
+                edit_wps_textbox(xml, "<w:t xml:space=\"preserve\">first</w:t>", &format!("<w:ins w:id=\"1\"><w:r>{token}</w:r></w:ins>"));
+            });
+            assert_unsupported(&revised);
+        }
     }
 
     #[test]

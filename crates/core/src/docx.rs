@@ -1223,7 +1223,7 @@ fn run_text_el(rpr: &str, s: &str, el: &str) -> String {
     let mut out = String::new();
     for (i, line) in s.split('\n').enumerate() {
         if i > 0 {
-            out.push_str("<w:r><w:br/></w:r>");
+            write!(out, "<w:r>{rpr}<w:br/></w:r>").unwrap();
         }
         write!(out, "<w:r>{rpr}<{el} xml:space=\"preserve\">{}</{el}></w:r>", xml(line)).unwrap();
     }
