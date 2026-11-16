@@ -3,15 +3,40 @@ use super::text;
 use crate::fluent;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use pureoffice_opc::chart::ChartKind;
+use pureoffice_opc::chart::{Chart,ChartKind,SeriesPlot};
 use pureoffice_sheet::pivot::{self,PivotSpec,Aggregate,PivotValue,PivotFilter,DateGrouping,DateBounds,DateUnit,NumericGrouping,ManualGrouping,ManualGroup};
 use pureoffice_sheet::{ChartRect,ChartAnchor,column_name};
 use crate::input::{TextField,TextFieldEvent};
 use std::collections::{BTreeMap,BTreeSet};
 
 pub struct PivotDialog { pub spec:PivotSpec,headers:Vec<String>,raw_headers:Vec<String>,layout:pivot::LogicalFields,group_base:usize,mode:DateGroupMode,time_units:Vec<DateUnit>,numeric_group_allowed:bool,day_interval_allowed:bool,manual_groups:Vec<ManualGroup>,manual_base:usize,manual_selected:Option<usize>,manual_name:Entity<TextField>,manual_group_search:Entity<TextField>,manual_member_search:Entity<TextField>,manual_group_page:usize,manual_member_page:usize,numeric_start:Entity<TextField>,numeric_end:Entity<TextField>,numeric_interval:Entity<TextField>,day_start:Entity<TextField>,day_end:Entity<TextField>,day_interval:Entity<TextField>,data:Vec<Vec<serde_json::Value>>,edit:Option<String>,source:Entity<TextField>,range:Entity<TextField>,search:Entity<TextField>,fields_search:Entity<TextField>,error:Option<String> }
-pub struct ChartDialog { part:String,title:Entity<TextField>,range:Entity<TextField>,colors:Entity<TextField>,colors_text:String,kind:ChartKind,frame:Option<[Entity<TextField>;4]>,frame_text:Option<[String;4]>,error:Option<String> }
+pub struct ChartDialog { part:String,base_range:Option<(i32,i32,i32,i32)>,title:Entity<TextField>,range:Entity<TextField>,colors:Entity<TextField>,colors_text:String,kind:ChartKind,draft:Chart,source_signature:Option<ChartSourceSignature>,retained_warning:bool,read_hint:Option<String>,frame:Option<[Entity<TextField>;4]>,frame_text:Option<[String;4]>,error:Option<String> }
 pub struct ChartDrag { part:String,start:(f64,f64),rect:ChartRect,anchor:Option<ChartAnchor>,resize:bool }
+
+#[derive(Clone,Debug,PartialEq)]
+struct ChartSourceSignature { range:Option<(i32,i32,i32,i32)>,categories:Vec<String>,series:Vec<ChartSeriesSignature> }
+#[derive(Clone,Debug,PartialEq)]
+struct ChartSeriesSignature { name:String,category_formula:Option<String>,value_formula:Option<String>,values:Vec<Option<f64>> }
+
+impl ChartSourceSignature {
+    fn new(range:Option<(i32,i32,i32,i32)>,chart:&Chart)->Self { Self { range,categories:chart.categories.clone(),series:chart.series.iter().map(|s|ChartSeriesSignature {name:s.name.clone(),category_formula:s.category_formula.clone(),value_formula:s.value_formula.clone(),values:s.values.clone()}).collect() } }
+}
+
+fn chart_source_chart(wb:&pureoffice_sheet::Workbook,part:&str,range:Option<(i32,i32,i32,i32)>,kind:ChartKind)->Result<Chart,String> {
+    if let Some(range)=range {
+        let object=wb.charts.iter().find(|chart|chart.part==part).ok_or("图表已不存在 / Chart no longer exists")?;
+        let sheet=wb.sheet_names().iter().position(|name|name==&object.sheet).ok_or("工作表已不存在 / Worksheet no longer exists")? as u32;
+        wb.chart_from_range(sheet,range,kind).map_err(|error|error.to_string())
+    } else {
+        let mut chart=wb.chart_source_snapshot(part).map_err(|error|error.to_string())?;
+        if chart.kind!=kind { chart.set_kind(kind).map_err(|error|error.to_string())?; }
+        Ok(chart)
+    }
+}
+
+fn chart_source_signature(wb:&pureoffice_sheet::Workbook,part:&str,range:Option<(i32,i32,i32,i32)>,kind:ChartKind)->Result<ChartSourceSignature,String> {
+    Ok(ChartSourceSignature::new(range,&chart_source_chart(wb,part,range,kind)?))
+}
 
 fn chart_range(text:&str) -> Result<Option<(i32,i32,i32,i32)>,String> { parse_range(text,true) }
 fn parse_range(text:&str,needs_value_col:bool) -> Result<Option<(i32,i32,i32,i32)>,String> {
@@ -248,6 +273,8 @@ impl SheetView {
     pub fn edit_chart(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         self.finish_chart_drag(cx); self.commit(cx);
         let Some(obj)=self.chart_index.and_then(|i|self.wb.charts.get(i)).cloned() else { return };
+        let retained_warning=obj.has_retained_source_xml();
+        let (source_signature,error)=match chart_source_signature(&self.wb,&obj.part,obj.range,obj.chart.kind) { Ok(signature)=>(Some(signature),None),Err(error)=>(None,Some(error)) };
         let field=|text:String,cx:&mut Context<Self>|cx.new(|cx| { let mut f=TextField::new("",cx); f.text=text; f });
         let title=field(obj.chart.title.clone(),cx);
         let range=field(obj.range.map(|(r1,c1,r2,c2)|format!("{}{}:{}{}",column_name(c1),r1,column_name(c2),r2)).unwrap_or_default(),cx);
@@ -257,20 +284,25 @@ impl SheetView {
         for f in [&title,&range,&colors].into_iter().chain(frame.iter().flatten()) {
             self._subs.push(cx.subscribe_in(f,window,|v,_,ev,w,cx|match ev { TextFieldEvent::Submit=>v.apply_chart(w,cx),TextFieldEvent::Cancel=>v.close_dlg(w,cx),_=>{} }));
         }
-        self.dlg=Some(Dlg::Chart(ChartDialog { part:obj.part,title:title.clone(),range,colors,colors_text,kind:obj.chart.kind,frame,frame_text,error:None }));
+        self.dlg=Some(Dlg::Chart(ChartDialog { part:obj.part,base_range:obj.range,title:title.clone(),range,colors,colors_text,kind:obj.chart.kind,draft:obj.chart.clone(),source_signature,retained_warning,read_hint:None,frame,frame_text,error }));
         window.focus(&title.focus_handle(cx)); cx.notify();
     }
     pub(super) fn apply_chart(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         let Some(Dlg::Chart(d))=&self.dlg else { return };
-        let part=d.part.clone(); let title=d.title.read(cx).text.clone(); let kind=d.kind;
+        let part=d.part.clone(); let title=d.title.read(cx).text.clone(); let kind=d.kind;let draft=d.draft.clone();let base_range=d.base_range;let source_signature=d.source_signature.clone();
         let parsed=(|| -> Result<_,String> {
             let range=chart_range(&d.range.read(cx).text)?; let colors=if d.colors.read(cx).text==d.colors_text { None } else { Some(chart_colors(&d.colors.read(cx).text)?) };
             let frame=if let Some(fields)=&d.frame && fields.iter().enumerate().any(|(i,f)|d.frame_text.as_ref().is_some_and(|v|v[i]!=f.read(cx).text)) { let mut values=[0.;4]; for (i,f) in fields.iter().enumerate() { values[i]=f.read(cx).text.trim().parse::<f64>().map_err(|_|"位置和尺寸须为数字 / Invalid position or size")?; } Some(ChartRect { x:values[0],y:values[1],width:values[2],height:values[3] }) } else { None };
-            Ok((range,colors,frame))
+            let source_range=range.or(base_range);let expected=source_signature.as_ref().ok_or("请读取系列数据后再应用 / Read series before applying")?;
+            if expected.range!=source_range { return Err("数据区域已更改，请重新读取系列 / Data range changed; read series again".into()); }
+            let current=chart_source_signature(&self.wb,&part,source_range,kind)?;
+            if &current!=expected { return Err("源数据已更改，请重新读取系列 / Source data changed; read series again".into()); }
+            let plots=if kind==ChartKind::Combo { Some(draft.series.iter().map(|series|series.plot.ok_or_else(||"每个系列都需要选择柱形或折线 / Choose Column or Line for every series".to_string())).collect::<Result<Vec<_>,_>>()?) } else { None };
+            Ok((range,colors,frame,plots))
         })();
-        let result=parsed.and_then(|(range,colors,frame)| {
+        let result=parsed.and_then(|(range,colors,frame,plots)| {
             let i=self.wb.charts.iter().position(|c|c.part==part).ok_or("图表已不存在 / Chart no longer exists")?; let old=self.wb.charts[i].clone();
-            let result=self.wb.configure_chart(&part,title,kind,range).and_then(|_| {
+            let result=self.wb.configure_chart_with_plots(&part,title,kind,range,plots).and_then(|_| {
                 if let Some(r)=frame { self.wb.set_chart_rect(&part,r)?; }
                 if let Some(colors)=colors {
                     let count=if kind==ChartKind::Pie {self.wb.charts[i].chart.categories.len()}else{self.wb.charts[i].chart.series.len()};
@@ -284,12 +316,41 @@ impl SheetView {
         });
         match result { Ok(())=> { self.close_dlg(window,cx); self.changed(cx); },Err(e)=> { if let Some(Dlg::Chart(d))=&mut self.dlg { d.error=Some(e); } cx.notify(); } }
     }
+    pub(super) fn read_chart_series(&mut self,cx:&mut Context<Self>) {
+        let Some(Dlg::Chart(d))=&self.dlg else { return };
+        let part=d.part.clone();let base_range=d.base_range;let kind=d.kind;let old=d.draft.clone();let text=d.range.read(cx).text.clone();
+        let result=(|| -> Result<_,String> {
+            let requested=chart_range(&text)?;let range=requested.or(base_range);let mut source=chart_source_chart(&self.wb,&part,range,kind)?;
+            let same_plots=kind==ChartKind::Combo&&old.kind==ChartKind::Combo&&old.series.len()==source.series.len();
+            if same_plots { for (next,previous) in source.series.iter_mut().zip(&old.series) { next.plot=previous.plot; } }
+            let changed_count=old.series.len()!=source.series.len();let signature=ChartSourceSignature::new(range,&source);
+            Ok((source,signature,changed_count))
+        })();
+        match result {
+            Ok((source,signature,changed_count))=>if let Some(Dlg::Chart(d))=&mut self.dlg {
+                if changed_count { d.draft.colors.truncate(source.series.len()); }
+                d.draft.kind=kind;d.draft.categories=source.categories;d.draft.series=source.series;d.source_signature=Some(signature);d.read_hint=if changed_count&&kind==ChartKind::Combo {Some("系列数量已变化，图表会重置为前 N−1 个柱形、最后一个折线。 / Series count changed; plots reset to Columns, then final Line.".into())} else {None};d.error=None;cx.notify();
+            },
+            Err(error)=>if let Some(Dlg::Chart(d))=&mut self.dlg { d.error=Some(error);cx.notify(); },
+        }
+    }
+    pub(super) fn set_chart_kind(&mut self,kind:ChartKind,cx:&mut Context<Self>) {
+        if let Some(Dlg::Chart(d))=&mut self.dlg && d.kind!=kind {
+            let mut candidate=d.draft.clone();
+            match candidate.set_kind(kind) { Ok(())=>{d.kind=kind;d.draft=candidate;d.error=None;},Err(error)=>d.error=Some(error.into()) }
+        }
+        cx.notify();
+    }
+    pub(super) fn set_chart_series_plot(&mut self,index:usize,plot:SeriesPlot,cx:&mut Context<Self>) {
+        if let Some(Dlg::Chart(d))=&mut self.dlg && d.kind==ChartKind::Combo && let Some(series)=d.draft.series.get_mut(index) { series.plot=Some(plot);d.error=None; }
+        cx.notify();
+    }
     pub(super) fn chart_dialog(&self,cx:&mut Context<Self>) -> AnyElement {
         let Some(Dlg::Chart(d))=&self.dlg else { return div().into_any_element() };
         let tr=crate::settings::tr; let fam=pureoffice_opc::Family::Sheet;
-        let mut kinds=crate::fd::segments();
-        for (i,(kind,zh,en)) in [(ChartKind::Column,"柱形图","Column"),(ChartKind::Bar,"条形图","Bar"),(ChartKind::Line,"折线图","Line"),(ChartKind::Pie,"饼图","Pie")].into_iter().enumerate() {
-            kinds=kinds.child(crate::fd::segment(("chart-kind",i),tr(zh,en),d.kind==kind,fam).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Chart(d))=&mut v.dlg { d.kind=kind; } cx.notify(); })));
+        let mut kinds=crate::fd::segments().flex_wrap();
+        for (i,(kind,zh,en)) in [(ChartKind::Column,"柱形图","Column"),(ChartKind::Bar,"条形图","Bar"),(ChartKind::Line,"折线图","Line"),(ChartKind::Pie,"饼图","Pie"),(ChartKind::Combo,"组合图","Combo")].into_iter().enumerate() {
+            kinds=kinds.child(crate::fd::segment(("chart-kind",i),tr(zh,en),d.kind==kind,fam).debug_selector(move ||format!("chart-kind-{i}")).on_click(cx.listener(move |v,_,_,cx|v.set_chart_kind(kind,cx))));
         }
         let current=d.colors.read(cx).text.clone();
         let mut palettes=div().flex().flex_wrap().gap(px(8.));
@@ -299,12 +360,26 @@ impl SheetView {
             let strip=div().flex().gap(px(1.)).children(crate::charts::PALETTES[i].iter().take(6).map(|&c|div().size(px(10.)).rounded(px(2.)).bg(rgb(c))));
             palettes=palettes.child(crate::fd::chip(["chart-palette-standard","chart-palette-cool","chart-palette-warm"][i],tr(zh,en),on,fam).child(strip).on_click(cx.listener(move |v,_,_,cx| { if let Some(Dlg::Chart(d))=&v.dlg { d.colors.update(cx,|f,cx|f.set_text(&text,cx)); } cx.notify(); })));
         }
+        let range_control=div().flex().gap(px(8.)).child(div().flex_1().min_w_0().child(crate::fd::input(&d.range))).child(crate::fd::secondary("chart-read-series",tr("读取系列","Read series")).debug_selector(||"chart-read-series".to_string()).on_click(cx.listener(|v,_,_,cx|v.read_chart_series(cx))));
         let mut body=div().flex().flex_col().gap(px(12.))
             .child(crate::fd::field(tr("标题","Title"),crate::fd::input(&d.title)))
-            .child(crate::fd::field(tr("图表类型","Chart type"),div().flex().child(kinds)))
-            .child(crate::fd::field(tr("数据区域","Data range"),crate::fd::input(&d.range))).child(crate::fd::hint(tr("同一工作表中的区域，如 A1:C12。留空则保留当前数据。","A range on this sheet, such as A1:C12. Leave blank to keep the current data.")))
+            .child(crate::fd::field(tr("图表类型","Chart type"),div().flex().flex_wrap().child(kinds)))
+            .child(crate::fd::field(tr("数据区域","Data range"),range_control)).child(crate::fd::hint(tr("同一工作表中的区域，如 A1:C12。留空则保留当前数据。","A range on this sheet, such as A1:C12. Leave blank to keep the current data.")));
+        if d.kind==ChartKind::Combo {
+            body=body.child(crate::fd::section(tr("系列绘图类型","Series plot types")));
+            for (index,series) in d.draft.series.iter().enumerate() {
+                let name=if series.name.is_empty() {format!("Series {}",index+1)} else {series.name.clone()};
+                let plots=crate::fd::segments().flex_wrap()
+                    .child(crate::fd::segment(("chart-series-column",index),tr("柱形","Column"),series.plot==Some(SeriesPlot::Column),fam).debug_selector(move ||format!("chart-series-{index}-column")).on_click(cx.listener(move |v,_,_,cx|v.set_chart_series_plot(index,SeriesPlot::Column,cx))))
+                    .child(crate::fd::segment(("chart-series-line",index),tr("折线","Line"),series.plot==Some(SeriesPlot::Line),fam).debug_selector(move ||format!("chart-series-{index}-line")).on_click(cx.listener(move |v,_,_,cx|v.set_chart_series_plot(index,SeriesPlot::Line,cx))));
+                body=body.child(div().flex().items_center().gap(px(8.)).child(div().flex_1().min_w_0().overflow_hidden().child(name)).child(plots));
+            }
+        }
+        body=body
             .child(crate::fd::field(tr("配色","Colors"),palettes))
             .child(crate::fd::field(tr("自定义配色","Custom colors"),crate::fd::input(&d.colors))).child(crate::fd::hint(tr("用逗号分隔的 RGB 值，依次循环使用；留空使用默认配色。","Comma-separated RGB values, used in turn. Leave blank for the default colors.")));
+        if let Some(hint)=&d.read_hint { body=body.child(crate::fd::hint(hint.clone())); }
+        if d.retained_warning { body=body.child(crate::fd::message(crate::fd::Tone::Info,tr("此导入图表含模型未表示的格式；应用属性更改时，未建模格式可能被规范化。","This imported chart has formatting not represented by the model; applying property changes may normalize unsupported formatting."))); }
         if let Some(fields)=&d.frame {
             let mut row=div().flex().gap(px(8.));
             for ((zh,en),f) in [("左","X"),("上","Y"),("宽","Width"),("高","Height")].into_iter().zip(fields) { row=row.child(div().flex_1().min_w_0().child(crate::fd::field(tr(zh,en),crate::fd::input_unit(f,"px")))); }
@@ -660,6 +735,7 @@ impl SheetView {
 #[cfg(test)]
 mod tests {
     use super::{chart_range,chart_colors,change_date_group,change_manual_group,change_numeric_group,manual_member_candidates,manual_value_label,rebind_manual_draft_base,replace_date_group,parse_every_n_fields,parse_datetime_fields,rebind_pivot_fields,toggle_pivot_field,time_group_error_message,DateGroupMode,Dlg,DATE_GROUP_MODES,pivot};
+    use pureoffice_opc::chart::{ChartKind,SeriesPlot};
     use pureoffice_sheet::pivot::{PivotSpec,DateBounds,DateGrouping,DateUnit,NumericGrouping,Aggregate,PivotValue,PivotFilter,ManualGrouping,ManualGroup};
     use serde_json::json;
     fn pivot_spec()->PivotSpec {PivotSpec {source:"Data".into(),range:(1,1,4,3),rows:vec![0],columns:vec![],values:vec![PivotValue {field:1,aggregate:Aggregate::Sum}],filters:vec![],date_group:None,numeric_group:None,manual_group:None,target:"Pivot".into()}}
@@ -671,11 +747,103 @@ mod tests {
         let mut last=None;for _ in 0..16 {cx.update(|window,app|window.draw(app).clear());let clip=cx.debug_bounds("sheet-dialog-body").expect("dialog body should be visible");let button=cx.debug_bounds(selector);last=Some((button,clip));if let Some(button)=button&&inside(button,clip){cx.simulate_click(button.center(),Modifiers::default());cx.update(|window,app|window.draw(app).clear());return;}let delta_y=button.map(|button|if button.bottom()<clip.top(){160.}else if button.top()>clip.bottom(){-160.}else if button.top()<clip.top(){160.}else{-160.}).unwrap_or(fallback_y);cx.simulate_event(ScrollWheelEvent {position:point(clip.left()+clip.size.width/2.,clip.top()+clip.size.height/2.),delta:ScrollDelta::Pixels(point(px(0.),px(delta_y))),..Default::default()});}
         panic!("{selector} did not become clickable inside the dialog clip: {last:?}");
     }
+    fn click_dialog_footer(cx:&mut gpui::VisualTestContext,selector:&'static str) {
+        use gpui::Modifiers;cx.update(|window,app|window.draw(app).clear());let bounds=cx.debug_bounds(selector).expect("dialog footer control should be visible");cx.simulate_click(bounds.center(),Modifiers::default());cx.update(|window,app|window.draw(app).clear());
+    }
+    fn combo_workbook(series_count:usize)->pureoffice_sheet::Workbook {
+        use pureoffice_opc::chart::ChartKind;use pureoffice_sheet::Workbook;
+        let mut wb=Workbook::new("Combo draft");let mut rows=vec![vec!["Category".to_string()]];rows[0].extend((0..series_count).map(|i|format!("Series {}",i+1)));
+        for row in 0..3 {let mut values=vec![format!("Category {}",row+1)];values.extend((0..series_count).map(|series|((row+1)*(series+1)).to_string()));rows.push(values);}
+        wb.fill(0,&rows).unwrap();let chart=wb.chart_from_range(0,(1,1,4,series_count as i32+1),ChartKind::Combo).unwrap();wb.add_chart(0,chart,Some((1,1,4,series_count as i32+1))).unwrap();wb
+    }
+    fn foreign_combo_workbook()->(pureoffice_sheet::Workbook,String) {
+        use pureoffice_opc::{FileKind,chart::{Chart,ChartKind,Series,SeriesPlot}};use pureoffice_sheet::Workbook;
+        let mut wb=Workbook::new("Foreign Combo");wb.rename_sheet(0,"Data").unwrap();wb.model.new_sheet().unwrap();wb.rename_sheet(1,"Display").unwrap();
+        for (row,col,value) in [(1,1,"Category"),(2,1,"A"),(3,1,"B"),(1,2,"Sales"),(2,2,"10"),(3,2,"20"),(1,3,"Profit"),(2,3,"2"),(3,3,"4")] {wb.model.set_user_input(0,row,col,value).unwrap();}wb.model.evaluate();
+        let chart=Chart {title:"Foreign Combo".into(),kind:ChartKind::Combo,categories:vec!["A".into(),"B".into()],series:vec![Series{name:"Sales".into(),values:vec![Some(10.),Some(20.)],category_formula:Some("'Data'!$A$2:$A$3".into()),value_formula:Some("'Data'!$B$2:$B$3".into()),plot:Some(SeriesPlot::Column)},Series{name:"Profit".into(),values:vec![Some(2.),Some(4.)],category_formula:Some("'Data'!$A$2:$A$3".into()),value_formula:Some("'Data'!$C$2:$C$3".into()),plot:Some(SeriesPlot::Line)}],colors:vec![]};let part=wb.add_chart(1,chart,None).unwrap();(Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"Foreign Combo").unwrap(),part)
+    }
     #[test]
     fn chart_ui_validates_ranges_and_custom_colors() {
         assert_eq!(chart_range(" $A$1 : C12 ").unwrap(),Some((1,1,12,3))); assert_eq!(chart_range("").unwrap(),None);
         for bad in ["A1:A3","A3:B1","XFE1:XFF4","A0:C3","A1:B1048577","外1:C3","A1:B2:C3"] { assert!(chart_range(bad).is_err(),"{bad}"); }
         assert_eq!(chart_colors("#123456,,ABCDEF").unwrap(),vec![Some(0x123456),None,Some(0xABCDEF)]); assert!(chart_colors("00gg00").is_err());
+    }
+    #[test]
+    fn chart_source_signature_uses_stored_foreign_values_without_refreshing() {
+        use pureoffice_opc::chart::ChartKind;let (mut wb,part)=foreign_combo_workbook();let before=wb.charts[0].chart.clone();assert!(wb.charts[0].has_retained_source_xml());wb.model.set_user_input(0,3,2,"25").unwrap();wb.model.evaluate();
+        let signature=super::chart_source_signature(&wb,&part,None,ChartKind::Combo).unwrap();assert_eq!(signature.series[0].value_formula.as_deref(),Some("'Data'!$B$2:$B$3"));assert_eq!(signature.series[0].values,before.series[0].values);assert_eq!(wb.charts[0].chart,before);
+    }
+    #[gpui::test]
+    fn combo_chart_dialog_blank_range_preserves_foreign_retained_source(cx:&mut gpui::TestAppContext) {
+        use super::super::SheetView;use gpui::{px,size};use pureoffice_opc::FileKind;
+        cx.update(crate::input::bind_keys);cx.update(super::super::bind_keys);let (wb,part)=foreign_combo_workbook();let original=wb.charts[0].clone();assert!(original.has_retained_source_xml());
+        let (view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Foreign Combo".into(),window,cx));cx.simulate_resize(size(px(900.),px(720.)));cx.update(|window,app|window.draw(app).clear());cx.update(|window,app|view.update(app,|v,cx|{v.chart_index=Some(0);v.edit_chart(window,cx);}));cx.update(|window,app|window.draw(app).clear());
+        view.update(cx,|v,cx|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert!(d.retained_warning);assert!(d.range.read(cx).text.is_empty());});click_dialog_footer(cx,"sheet-dialog-confirm");
+        let (saved,object)=view.update(cx,|v,_|{assert!(v.dlg.is_none());let object=&v.wb.charts[0];assert_eq!(object.part,part);assert_eq!(object.range,None);assert!(object.has_retained_source_xml());assert_eq!(object.chart,original.chart);assert!(!v.history.can_undo());assert!(!v.dirty);(v.wb.save(FileKind::Xlsx).unwrap(),object.clone())});let restored=pureoffice_sheet::Workbook::open(&saved,FileKind::Xlsx,"Foreign Combo").unwrap();assert_eq!(restored.charts[0].chart,original.chart);assert_eq!(restored.charts[0].part,part);assert!(restored.charts[0].has_retained_source_xml());assert_eq!(object.chart.series[0].value_formula.as_deref(),Some("'Data'!$B$2:$B$3"));
+    }
+    #[gpui::test]
+    fn foreign_chart_property_apply_succeeds_when_retained_reference_cannot_refresh(cx:&mut gpui::TestAppContext) {
+        use super::super::{Dlg,SheetView};use gpui::{px,size};use pureoffice_opc::{FileKind,Package};
+        cx.update(crate::input::bind_keys);cx.update(super::super::bind_keys);let (wb,part)=foreign_combo_workbook();let bytes=wb.save(FileKind::Xlsx).unwrap();let mut package=Package::read(&bytes).unwrap();let mut xml=package.text(&part).unwrap();let mut search=0;while let Some(relative)=xml[search..].find("<c:cat>"){let category=search+relative;let formula=category+xml[category..].find("<c:f>").unwrap()+5;let end=formula+xml[formula..].find("</c:f>").unwrap();xml.replace_range(formula..end,"[External.xlsx]Data!$A$2:$A$3");search=formula+"[External.xlsx]Data!$A$2:$A$3".len();}assert!(xml.contains("[External.xlsx]Data!$A$2:$A$3"));package.put(&part,xml,Some("application/vnd.openxmlformats-officedocument.drawingml.chart+xml"));let mut wb=pureoffice_sheet::Workbook::open(&package.write(),FileKind::Xlsx,"Unrefreshable Combo").unwrap();assert!(wb.refresh_chart(&part).is_err());let original=wb.charts[0].clone();
+        let (view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Unrefreshable Combo".into(),window,cx));cx.simulate_resize(size(px(900.),px(720.)));cx.update(|window,app|window.draw(app).clear());cx.update(|window,app|view.update(app,|v,cx|{v.chart_index=Some(0);v.edit_chart(window,cx);}));cx.update(|window,app|window.draw(app).clear());
+        view.update(cx,|v,cx|{let Dlg::Chart(dialog)=v.dlg.as_ref().unwrap()else{panic!("chart dialog missing")};assert!(dialog.retained_warning);dialog.title.update(cx,|field,cx|field.set_text("Title edited without refresh",cx));});click_dialog_footer(cx,"sheet-dialog-confirm");
+        let saved=view.update(cx,|v,_|{assert!(v.dlg.is_none());assert!(v.history.can_undo());assert!(v.dirty);assert_eq!(v.wb.charts[0].chart.title,"Title edited without refresh");v.wb.save(FileKind::Xlsx).unwrap()});let package=Package::read(&saved).unwrap();let xml=package.text(&part).unwrap();assert!(xml.contains("[External.xlsx]Data!$A$2:$A$3"));assert!(xml.contains("$B$2:$B$3"));assert!(xml.contains("$C$2:$C$3"));let reopened=pureoffice_sheet::Workbook::open(&saved,FileKind::Xlsx,"Unrefreshable properties applied").unwrap();assert_eq!(reopened.charts[0].chart.title,"Title edited without refresh");assert!(reopened.charts[0].chart.series.iter().all(|series|series.category_formula.as_deref()==Some("[External.xlsx]Data!$A$2:$A$3")));assert_eq!(reopened.charts[0].chart.series[0].value_formula.as_deref(),Some("'Data'!$B$2:$B$3"));assert_eq!(reopened.charts[0].chart.series[1].value_formula.as_deref(),Some("'Data'!$C$2:$C$3"));assert_eq!(original.chart.series[0].category_formula.as_deref(),Some("[External.xlsx]Data!$A$2:$A$3"));
+    }
+    #[gpui::test]
+    fn combo_chart_dialog_is_responsive_scroll_isolated_and_series_buttons_are_real(cx:&mut gpui::TestAppContext) {
+        use super::super::SheetView;use gpui::{point,px,size,ScrollDelta,ScrollWheelEvent};
+        cx.update(crate::input::bind_keys);cx.update(super::super::bind_keys);
+        for (width,height,cancel) in [(480.,480.,true),(1500.,1000.,false)] {
+            let wb=combo_workbook(50);let(view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Combo draft".into(),window,cx));cx.simulate_resize(size(px(width),px(height)));cx.update(|window,app|window.draw(app).clear());
+            let wheel=|cx:&mut gpui::VisualTestContext,p,delta:f32|{cx.simulate_event(ScrollWheelEvent {position:p,delta:ScrollDelta::Pixels(point(px(0.),px(delta))),..Default::default()});cx.update(|window,app|window.draw(app).clear());};
+            let grid=cx.debug_bounds("sheet-grid").expect("sheet grid bounds");for _ in 0..6 {wheel(cx,grid.center(),-120.);}let baseline_row=view.update(cx,|v,_|v.wb.model.get_selected_view().top_row);assert!(baseline_row>1,"background wheel must move before opening dialog");
+            cx.update(|window,app|view.update(app,|v,cx|{v.chart_index=Some(0);v.edit_chart(window,cx);}));
+            cx.update(|window,app|window.draw(app).clear());
+            let card=cx.debug_bounds("sheet-dialog-card").expect("chart dialog card");let body=cx.debug_bounds("sheet-dialog-body").expect("chart dialog body clip");let title=cx.debug_bounds("sheet-dialog-title").expect("chart dialog title");let footer=cx.debug_bounds("sheet-dialog-footer").expect("chart dialog footer");
+            assert!(card.left()>=px(0.)&&card.top()>=px(0.)&&card.right()<=px(width)&&card.bottom()<=px(height),"card is outside {width}x{height}: {card:?}");assert!(body.left()>=card.left()&&body.right()<=card.right()&&body.top()>=card.top()&&body.bottom()<=footer.top());assert!(title.top()>=card.top()&&title.bottom()<=body.top());assert!(footer.top()>=body.bottom()&&footer.bottom()<=card.bottom());
+            let before=view.update(cx,|v,_|(v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.history.can_redo(),v.dirty));
+            click_dialog_control(cx,"chart-series-0-line",-160.);click_dialog_control(cx,"chart-series-1-column",-160.);
+            view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog closed")};assert_eq!(d.draft.series[0].plot,Some(SeriesPlot::Line));assert_eq!(d.draft.series[1].plot,Some(SeriesPlot::Column));assert_eq!((v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.history.can_redo(),v.dirty),before);});
+            let marker=cx.debug_bounds("chart-series-0-column").expect("series row marker");wheel(cx,body.center(),-180.);let moved=cx.debug_bounds("chart-series-0-column").expect("series marker after wheel");assert!(moved.top()<marker.top(),"body wheel did not scroll: {marker:?} -> {moved:?}");assert_eq!(view.update(cx,|v,_|v.wb.model.get_selected_view().top_row),baseline_row);
+            let scrolled=cx.debug_bounds("chart-series-0-column").unwrap();let scrim=point((card.right()+px(width))/2.,card.top()+card.size.height/2.);wheel(cx,scrim,-120.);assert_eq!(cx.debug_bounds("chart-series-0-column").unwrap(),scrolled);assert_eq!(view.update(cx,|v,_|v.wb.model.get_selected_view().top_row),baseline_row);
+            for p in [title.center(),footer.center()] {wheel(cx,p,-120.);assert_eq!(cx.debug_bounds("chart-series-0-column").unwrap(),scrolled);assert_eq!(view.update(cx,|v,_|v.wb.model.get_selected_view().top_row),baseline_row);}
+            for _ in 0..24 {wheel(cx,body.center(),-800.);}let bottom=cx.debug_bounds("chart-series-0-column").unwrap();wheel(cx,body.center(),-800.);assert_eq!(cx.debug_bounds("chart-series-0-column").unwrap(),bottom,"body bottom should clamp");
+            for _ in 0..24 {wheel(cx,body.center(),800.);}let top=cx.debug_bounds("chart-series-0-column").unwrap();wheel(cx,body.center(),800.);assert_eq!(cx.debug_bounds("chart-series-0-column").unwrap(),top,"body top should clamp");assert_eq!(view.update(cx,|v,_|v.wb.model.get_selected_view().top_row),baseline_row);
+            if cancel {click_dialog_footer(cx,"sheet-dialog-cancel");}else{cx.simulate_keystrokes("escape");cx.update(|window,app|window.draw(app).clear());}
+            view.update(cx,|v,_|{assert!(v.dlg.is_none());assert_eq!(v.wb.model.to_bytes(),before.0);assert_eq!(v.wb.charts,before.1);assert_eq!((v.history.can_undo(),v.history.can_redo(),v.dirty),(before.2,before.3,before.4));assert_eq!(v.wb.model.get_selected_view().top_row,baseline_row);});
+            let grid=cx.debug_bounds("sheet-grid").unwrap();wheel(cx,grid.center(),-120.);assert_ne!(view.update(cx,|v,_|v.wb.model.get_selected_view().top_row),baseline_row,"wheel must reach background after dialog closes");
+        }
+    }
+    #[gpui::test]
+    fn combo_chart_read_with_fewer_series_truncates_draft_colors_but_keeps_palette_input(cx:&mut gpui::TestAppContext) {
+        use super::super::SheetView;use gpui::{px,size};
+        cx.update(crate::input::bind_keys);cx.update(super::super::bind_keys);let mut wb=combo_workbook(3);let colors=vec![Some(0x112233),Some(0x445566),Some(0x778899)];wb.charts[0].chart.colors=colors.clone();let(view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Shorter Combo read".into(),window,cx));cx.simulate_resize(size(px(1100.),px(820.)));cx.update(|window,app|window.draw(app).clear());
+        cx.update(|window,app|view.update(app,|v,cx|{v.chart_index=Some(0);v.edit_chart(window,cx);}));cx.update(|window,app|window.draw(app).clear());view.update(cx,|v,cx|{let Dlg::Chart(d)=v.dlg.as_mut().unwrap() else{panic!("chart dialog missing")};d.range.update(cx,|field,cx|field.set_text("A1:C4",cx));});click_dialog_control(cx,"chart-read-series",-160.);
+        view.update(cx,|v,cx|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert_eq!(d.draft.series.len(),2);assert_eq!(d.draft.colors.as_slice(),&colors[..2]);assert_eq!(d.colors.read(cx).text,"112233,445566,778899");});
+        click_dialog_control(cx,"chart-kind-0",-160.);click_dialog_control(cx,"chart-kind-4",-160.);view.update(cx,|v,cx|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert_eq!(d.kind,ChartKind::Combo);assert!(d.error.is_none());assert_eq!(d.draft.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);assert_eq!(d.draft.colors.as_slice(),&colors[..2]);assert_eq!(d.colors.read(cx).text,"112233,445566,778899");});
+        click_dialog_footer(cx,"sheet-dialog-cancel");view.update(cx,|v,_|{assert!(v.dlg.is_none());assert_eq!(v.wb.charts[0].chart.colors,colors);});
+    }
+
+    #[gpui::test]
+    fn combo_chart_draft_guards_range_and_source_and_applies_atomically_with_history(cx:&mut gpui::TestAppContext) {
+        use super::super::SheetView;use gpui::{px,size};
+        cx.update(crate::input::bind_keys);cx.update(super::super::bind_keys);let wb=combo_workbook(3);let(view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Combo draft".into(),window,cx));cx.simulate_resize(size(px(1100.),px(820.)));cx.update(|window,app|window.draw(app).clear());
+        cx.update(|window,app|view.update(app,|v,cx|{v.chart_index=Some(0);v.edit_chart(window,cx);}));cx.update(|window,app|window.draw(app).clear());let original_draft=view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};d.draft.clone()});view.update(cx,|v,cx|{let Dlg::Chart(d)=v.dlg.as_mut().unwrap() else{panic!("chart dialog missing")};d.range.update(cx,|field,cx|field.set_text("not a range",cx));});click_dialog_control(cx,"chart-read-series",-160.);view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert!(d.error.is_some());assert_eq!(d.draft,original_draft);});view.update(cx,|v,cx|{let Dlg::Chart(d)=v.dlg.as_mut().unwrap() else{panic!("chart dialog missing")};d.range.update(cx,|field,cx|field.set_text("A1:D4",cx));});click_dialog_control(cx,"chart-read-series",-160.);let baseline=view.update(cx,|v,_|(v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.history.can_redo(),v.dirty));
+        click_dialog_control(cx,"chart-series-0-line",-160.);click_dialog_control(cx,"chart-kind-4",-160.);view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert_eq!(d.draft.series[0].plot,Some(SeriesPlot::Line));});click_dialog_control(cx,"chart-kind-0",-160.);click_dialog_control(cx,"chart-kind-4",-160.);view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert_eq!(d.draft.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);});
+        view.update(cx,|v,cx|{v.wb.model.set_user_input(0,4,4,"111").unwrap();v.wb.model.evaluate();v.changed(cx);});let stale_base=view.update(cx,|v,_|(v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.history.can_redo(),v.dirty));assert_eq!(stale_base.1,baseline.1);click_dialog_footer(cx,"sheet-dialog-confirm");
+        view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().expect("base source change must keep dialog open") else{panic!("chart dialog missing")};assert!(d.error.as_deref().is_some_and(|e|e.contains("Source data changed")));assert_eq!((v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.history.can_redo(),v.dirty),stale_base);});click_dialog_control(cx,"chart-read-series",-160.);
+        view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert_eq!(d.draft.series.len(),3);assert_eq!(d.draft.series[2].values[2],Some(111.));assert_eq!(d.draft.series[0].plot,Some(SeriesPlot::Column));});
+        view.update(cx,|v,cx|{let Dlg::Chart(d)=v.dlg.as_mut().unwrap() else{panic!("chart dialog missing")};d.range.update(cx,|field,cx|field.set_text("A1:C4",cx));});click_dialog_footer(cx,"sheet-dialog-confirm");
+        view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().expect("changed range must keep dialog open") else{panic!("chart dialog missing")};assert!(d.error.as_deref().is_some_and(|e|e.contains("Data range changed")));assert_eq!((v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.history.can_redo(),v.dirty),stale_base);});
+        click_dialog_control(cx,"chart-read-series",-160.);view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert_eq!(d.draft.series.len(),2);assert_eq!(d.draft.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);assert!(d.read_hint.is_some());});
+        click_dialog_control(cx,"chart-series-0-line",-160.);click_dialog_footer(cx,"sheet-dialog-confirm");let after_invalid=view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().expect("invalid plots must keep dialog open") else{panic!("chart dialog missing")};assert!(d.error.is_some());assert_eq!(d.draft.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Line),Some(SeriesPlot::Line)]);(v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.dirty)});assert_eq!(after_invalid,(stale_base.0.clone(),stale_base.1.clone(),stale_base.2,stale_base.4));
+        click_dialog_control(cx,"chart-series-1-column",-160.);view.update(cx,|v,cx|{v.wb.model.set_user_input(0,3,3,"99").unwrap();v.wb.model.evaluate();v.changed(cx);});let stale=view.update(cx,|v,_|(v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.history.can_redo(),v.dirty));click_dialog_footer(cx,"sheet-dialog-confirm");
+        view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().expect("stale signature must keep dialog open") else{panic!("chart dialog missing")};assert!(d.error.as_deref().is_some_and(|e|e.contains("Source data changed")));assert_eq!((v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.history.can_redo(),v.dirty),stale);assert_eq!(d.draft.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Line),Some(SeriesPlot::Column)]);});
+        click_dialog_control(cx,"chart-read-series",-160.);view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert_eq!(d.draft.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Line),Some(SeriesPlot::Column)]);assert!(d.read_hint.is_none());});click_dialog_footer(cx,"sheet-dialog-confirm");
+        let applied=view.update(cx,|v,_|{assert!(v.dlg.is_none());let object=&v.wb.charts[0];assert_eq!(object.range,Some((1,1,4,3)));assert_eq!(object.chart.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Line),Some(SeriesPlot::Column)]);assert_eq!(object.chart.series[1].values[1],Some(99.));assert!(v.history.can_undo());assert!(v.dirty);(v.wb.model.to_bytes(),v.wb.charts.clone())});
+        view.update(cx,|v,_|{assert!(v.history.undo(&mut v.wb).unwrap());assert_eq!(v.wb.model.to_bytes(),stale.0);assert_eq!(v.wb.charts,stale.1);assert!(v.history.redo(&mut v.wb).unwrap());assert_eq!(v.wb.model.to_bytes(),applied.0);assert_eq!(v.wb.charts,applied.1);});
+        cx.update(|window,app|view.update(app,|v,cx|v.edit_chart(window,cx)));cx.update(|window,app|window.draw(app).clear());click_dialog_footer(cx,"sheet-dialog-confirm");
+        view.update(cx,|v,_|{assert!(v.dlg.is_none());assert_eq!((v.wb.model.to_bytes(),v.wb.charts.clone()),applied);assert!(v.history.undo(&mut v.wb).unwrap());assert_eq!(v.wb.model.to_bytes(),stale.0);assert_eq!(v.wb.charts,stale.1);});
     }
     #[test]
     fn date_group_modes_insert_ordered_units_and_clear_to_raw_base() {

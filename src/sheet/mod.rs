@@ -1423,7 +1423,7 @@ impl SheetView {
         let viewport_width=f32::from(_window.viewport_size().width);
         let manager=matches!(self.dlg,Some(Dlg::Names(_)|Dlg::CfManager(_)));
         let rename_backdrop=matches!(self.dlg,Some(Dlg::RenameSheet(_)));
-        let dialog_width=if manager {manager_dialog_width(viewport_width)} else {match self.dlg {Some(Dlg::Chart(_))=>500.,Some(Dlg::Pivot(_))=>680.,Some(Dlg::PageSetup(_))=>520.,Some(Dlg::CellIs(..)|Dlg::Filter(..))=>480.,_=>400.}};
+        let dialog_width=if manager {manager_dialog_width(viewport_width)} else {match self.dlg {Some(Dlg::Chart(_))=>(viewport_width-32.).min(720.),Some(Dlg::Pivot(_))=>680.,Some(Dlg::PageSetup(_))=>520.,Some(Dlg::CellIs(..)|Dlg::Filter(..))=>480.,_=>400.}};
         let ok_label=match self.dlg {Some(Dlg::RenameSheet(_))=>crate::settings::tr("重命名","Rename"),Some(Dlg::Names(_))=>crate::settings::tr("保存名称","Save name"),Some(Dlg::CfManager(_))=>crate::settings::tr("保存规则","Save rule"),Some(Dlg::PivotDelete(_))=>crate::settings::tr("删除","Delete"),_=>crate::settings::tr("确定","OK")};
         let cancel_label=if manager {crate::settings::tr("关闭","Close")} else {crate::settings::tr("取消","Cancel")};
         let card = crate::fd::card("sheet-dlg").debug_selector(||"sheet-dialog-card".to_string())
@@ -2527,21 +2527,42 @@ mod compatibility_tests {
 
 #[cfg(test)]
 mod foreign_chart_recovery_tests {
-    use pureoffice_opc::{FileKind, chart::{Chart,ChartKind,Series}};
+    use pureoffice_opc::{FileKind, chart::{Chart,ChartKind,Series,SeriesPlot}};
     use pureoffice_sheet::Workbook;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64,Ordering};
 
     struct Temp(PathBuf);
     impl Drop for Temp { fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); } }
+    static NEXT_HOME:AtomicU64=AtomicU64::new(0);
+    fn recovery_home(id:&str)->Temp {
+        let real_home=std::env::var_os("HOME").map(PathBuf::from).map(|home|home.join("Documents/PureOffice"));
+        let configured=std::env::var_os("PURE_OFFICE_HOME").map(PathBuf::from).filter(|candidate|!real_home.as_ref().is_some_and(|real|candidate==real||candidate.canonicalize().ok().zip(real.canonicalize().ok()).is_some_and(|(candidate,real)|candidate==real)));
+        let parent=configured.unwrap_or_else(std::env::temp_dir);
+        let dir=Temp(parent.join(format!("{id}-{}-{}",std::process::id(),NEXT_HOME.fetch_add(1,Ordering::Relaxed))));std::fs::create_dir_all(&dir.0).unwrap();dir
+    }
 
     #[test]
     fn refreshed_chart_survives_recovery_serialization() {
         let mut wb=Workbook::new("Chart recovery");wb.rename_sheet(0,"Data").unwrap();wb.model.new_sheet().unwrap();wb.rename_sheet(1,"Display").unwrap();
         for (row,col,value) in [(1,1,"Category"),(2,1,"A"),(3,1,"B"),(4,1,"C"),(1,2,"Sales"),(2,2,"10"),(3,2,"20"),(4,2,"30")] {wb.model.set_user_input(0,row,col,value).unwrap();}
-        wb.model.evaluate();let chart=Chart{title:"Imported".into(),kind:ChartKind::Column,categories:vec!["old A".into(),"old B".into(),"old C".into()],series:vec![Series{name:"Sales".into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some("'Data'!$A$2:$A$4".into()),value_formula:Some("'Data'!$B$2:$B$4".into())}],colors:vec![]};let part=wb.add_chart(1,chart,None).unwrap();
+        wb.model.evaluate();let chart=Chart{title:"Imported".into(),kind:ChartKind::Column,categories:vec!["old A".into(),"old B".into(),"old C".into()],series:vec![Series{name:"Sales".into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some("'Data'!$A$2:$A$4".into()),value_formula:Some("'Data'!$B$2:$B$4".into()),plot:None}],colors:vec![]};let part=wb.add_chart(1,chart,None).unwrap();
         let opened=Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"Chart recovery").unwrap();let mut wb=opened;assert!(wb.charts[0].range.is_none());wb.model.set_user_input(0,3,2,"27").unwrap();wb.model.evaluate();wb.refresh_chart(&part).unwrap();let saved=wb.save(FileKind::Xlsx).unwrap();
-        let id=format!("chart-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let dir=Temp(std::env::temp_dir().join(format!("pureoffice-{id}")));let meta=pureoffice_core::recovery::BackupMeta{id:id.clone(),title:"Chart recovery".into(),path:None,saved_at:1,kind:"xlsx".into()};pureoffice_core::recovery::write(&dir.0,&meta,&saved).unwrap();let bytes=pureoffice_core::recovery::read(&dir.0,&id).unwrap();let restored=Workbook::open(&bytes,FileKind::Xlsx,"Recovered chart").unwrap();
+        let id=format!("chart-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let dir=recovery_home(&id);let meta=pureoffice_core::recovery::BackupMeta{id:id.clone(),title:"Chart recovery".into(),path:None,saved_at:1,kind:"xlsx".into()};pureoffice_core::recovery::write(&dir.0,&meta,&saved).unwrap();let bytes=pureoffice_core::recovery::read(&dir.0,&id).unwrap();let restored=Workbook::open(&bytes,FileKind::Xlsx,"Recovered chart").unwrap();
         assert!(restored.charts[0].range.is_none());assert_eq!(restored.charts[0].chart.categories,vec!["A","B","C"]);assert_eq!(restored.charts[0].chart.series[0].values,vec![Some(10.),Some(27.),Some(30.)]);assert_eq!(restored.charts[0].chart.series[0].value_formula.as_deref(),Some("'Data'!$B$2:$B$4"));
+    }
+
+    #[test]
+    fn refreshed_combo_chart_survives_recovery_serialization() {
+        let mut wb=Workbook::new("Combo recovery");wb.rename_sheet(0,"Data").unwrap();wb.model.new_sheet().unwrap();wb.rename_sheet(1,"Display").unwrap();
+        for (row,col,value) in [(1,1,"Category"),(2,1,"A"),(3,1,"B"),(4,1,"C"),(1,2,"Sales"),(2,2,"10"),(3,2,"20"),(4,2,"30"),(1,3,"Profit"),(2,3,"2"),(3,3,"4"),(4,3,"6")] {wb.model.set_user_input(0,row,col,value).unwrap();}
+        wb.model.evaluate();let chart=Chart {title:"Imported Combo".into(),kind:ChartKind::Combo,categories:vec!["old A".into(),"old B".into(),"old C".into()],series:vec![
+            Series{name:"Sales".into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some("'Data'!$A$2:$A$4".into()),value_formula:Some("'Data'!$B$2:$B$4".into()),plot:Some(SeriesPlot::Column)},
+            Series{name:"Profit".into(),values:vec![Some(4.),Some(5.),Some(6.)],category_formula:Some("'Data'!$A$2:$A$4".into()),value_formula:Some("'Data'!$C$2:$C$4".into()),plot:Some(SeriesPlot::Line)},
+        ],colors:vec![Some(0x123456),Some(0x654321)]};let part=wb.add_chart(1,chart,None).unwrap();let mut wb=Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"Combo recovery").unwrap();
+        assert!(wb.charts[0].range.is_none());wb.model.set_user_input(0,3,3,"27").unwrap();wb.model.evaluate();wb.refresh_chart(&part).unwrap();let refreshed=wb.charts[0].chart.clone();let saved=wb.save(FileKind::Xlsx).unwrap();
+        let id=format!("combo-chart-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let dir=recovery_home(&id);let meta=pureoffice_core::recovery::BackupMeta{id:id.clone(),title:"Combo recovery".into(),path:None,saved_at:1,kind:"xlsx".into()};pureoffice_core::recovery::write(&dir.0,&meta,&saved).unwrap();let bytes=pureoffice_core::recovery::read(&dir.0,&id).unwrap();let restored=Workbook::open(&bytes,FileKind::Xlsx,"Recovered Combo chart").unwrap();
+        let chart=&restored.charts[0].chart;assert!(restored.charts[0].range.is_none());assert_eq!(chart.kind,ChartKind::Combo);assert_eq!(chart.categories,refreshed.categories);assert_eq!(chart.series,refreshed.series);assert_eq!(chart.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);assert_eq!(chart.series[0].value_formula.as_deref(),Some("'Data'!$B$2:$B$4"));assert_eq!(chart.series[1].values,vec![Some(2.),Some(27.),Some(6.)]);assert_eq!(chart.colors,vec![Some(0x123456),Some(0x654321)]);
     }
 }
 
