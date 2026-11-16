@@ -30,6 +30,12 @@ pub struct Node { pub id:u32,pub text:String,pub parent:Option<usize>,pub frame:
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Connection { pub source:u32,pub target:u32 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ElbowAxis { Horizontal,Vertical }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ConnectionRoute { pub edge:Connection,pub axis:ElbowAxis }
+
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum Style { #[default] Flat,Outline,Shadow }
 impl Style {
@@ -38,9 +44,10 @@ impl Style {
 }
 
 #[derive(Clone,Debug,PartialEq)]
-pub struct SmartArt { pub layout:Layout,pub nodes:Vec<Node>,pub colors:Vec<u32>,pub style:Style,pub next_node_id:u32,pub connections:Option<Vec<Connection>> }
+pub struct SmartArt { pub layout:Layout,pub nodes:Vec<Node>,pub colors:Vec<u32>,pub style:Style,pub next_node_id:u32,pub connections:Option<Vec<Connection>>,pub routes:Vec<ConnectionRoute> }
 
 fn valid_xml_text(text:&str)->bool { text.chars().all(|c|matches!(c as u32,0x9|0xA|0xD|0x20..=0xD7FF|0xE000..=0xFFFD|0x10000..=0x10FFFF)) }
+fn push_path_point(path:&mut Vec<(f32,f32)>,point:(f32,f32)){if path.last().copied()!=Some(point){path.push(point);}}
 fn decode_label(text:&str)->Result<String,String> { if text.starts_with('"') { serde_json::from_str::<String>(text).map_err(|_|"Quoted SmartArt node text must be a JSON string".to_string()) } else { Ok(text.to_string()) } }
 
 fn scan_data_element(name_bytes:&[u8],empty:bool,depth:&mut usize,root_seen:&mut bool,root_closed:&mut bool,nodes:&mut usize)->bool{
@@ -89,7 +96,7 @@ impl SmartArt {
         }
         if nodes.is_empty() || nodes.len()>MAX_NODES { return Err("请输入 1–32 个节点 / Enter 1–32 nodes".into()); }
         let next_node_id=(nodes.len()+1) as u32;
-        let art=Self {layout,nodes,colors:vec![],style:Style::Flat,next_node_id,connections:None};
+        let art=Self {layout,nodes,colors:vec![],style:Style::Flat,next_node_id,connections:None,routes:vec![]};
         art.validate()?;Ok(art)
     }
 
@@ -105,11 +112,21 @@ impl SmartArt {
         }
         if self.next_node_id==0||ids.iter().any(|id|self.next_node_id<=*id) { return Err("SmartArt next node ID must exceed every existing ID".into()); }
         if let Some(connections)=&self.connections {
+            if connections.len()>MAX_NODES*(MAX_NODES-1) { return Err("SmartArt 有向连接超过安全上限 / SmartArt connections exceed the directed edge limit".into()); }
             let mut unique=HashSet::new();
             for edge in connections {
                 if edge.source==edge.target||!ids.contains(&edge.source)||!ids.contains(&edge.target) { return Err("SmartArt connection endpoints must be distinct existing node IDs".into()); }
                 if !unique.insert(*edge) { return Err("SmartArt connections must not contain duplicate directed edges".into()); }
             }
+        }
+        let Some(connections)=self.connections.as_ref() else { if self.routes.is_empty(){return Ok(());}return Err("SmartArt 折线路由需要显式连接 / SmartArt routes require explicit connections".into()); };
+        if self.routes.len()>connections.len() { return Err("SmartArt 折线路由数不能超过显式连接数 / SmartArt routes cannot exceed explicit connections".into()); }
+        let mut previous=None;
+        for route in &self.routes {
+            let key=(route.edge.source,route.edge.target);
+            if previous.is_some_and(|previous|previous>=key) { return Err("SmartArt 折线路由必须按有向边唯一排序 / SmartArt routes must be uniquely sorted by directed edge".into()); }
+            if !connections.contains(&route.edge) { return Err("SmartArt 折线路由必须引用现存显式连接 / SmartArt routes must reference existing explicit connections".into()); }
+            previous=Some(key);
         }
         Ok(())
     }
@@ -141,6 +158,7 @@ impl SmartArt {
                 node.parent=parent.and_then(|parent_id|indices.get(&parent_id).copied());
             }
             if let Some(edges)=&mut candidate.connections { edges.retain(|edge|edge.source!=id&&edge.target!=id); }
+            candidate.routes.retain(|route|route.edge.source!=id&&route.edge.target!=id);
             Ok(())
         })
     }
@@ -178,8 +196,21 @@ impl SmartArt {
 
     pub fn set_layout(&mut self,layout:Layout)->Result<(),String> { self.transact(|candidate|{candidate.layout=layout;Ok(())}) }
     pub fn reset_auto_layout(&mut self)->Result<(),String> { self.transact(|candidate|{for node in &mut candidate.nodes {node.frame=None;}Ok(())}) }
-    pub fn set_connections(&mut self,connections:Option<Vec<Connection>>)->Result<(),String> { self.transact(|candidate|{candidate.connections=connections;Ok(())}) }
+    pub fn set_connections(&mut self,connections:Option<Vec<Connection>>)->Result<(),String> { self.transact(|candidate|{if let Some(edges)=&connections{candidate.routes.retain(|route|edges.contains(&route.edge));}else{candidate.routes.clear();}candidate.connections=connections;Ok(())}) }
     pub fn reset_connections(&mut self)->Result<(),String> { self.set_connections(None) }
+
+    pub fn set_connection_route(&mut self,edge:Connection,axis:Option<ElbowAxis>)->Result<bool,String>{
+        self.validate()?;
+        if !self.edge_ids().contains(&edge){return Err("未知 SmartArt 连接边 / Unknown SmartArt connection edge".into());}
+        let Some(axis)=axis else {
+            if self.connections.is_none()||!self.routes.iter().any(|route|route.edge==edge){return Ok(false);}
+            let mut candidate=self.clone();candidate.routes.retain(|route|route.edge!=edge);candidate.validate()?;*self=candidate;return Ok(true);
+        };
+        let mut candidate=self.clone();
+        if candidate.connections.is_none(){candidate.connections=Some(candidate.edge_ids());}
+        candidate.routes.retain(|route|route.edge!=edge);candidate.routes.push(ConnectionRoute{edge,axis});candidate.routes.sort_by_key(|route|(route.edge.source,route.edge.target));
+        candidate.validate()?;if candidate==*self{return Ok(false);}*self=candidate;Ok(true)
+    }
 
     pub fn with_text(&self,text:&str)->Result<Self,String> {
         let normalized=text.replace("\r\n","\n");let lines=normalized.split('\n').collect::<Vec<_>>();
@@ -242,6 +273,35 @@ impl SmartArt {
         }).collect()
     }
 
+    pub fn connector_paths(&self)->Vec<Vec<(f32,f32)>>{
+        let edges=self.edge_ids();let straight=self.connectors();let boxes=self.boxes();let mut paths=Vec::with_capacity(edges.len());
+        for (edge,(from,to)) in edges.into_iter().zip(straight){
+            let route=self.routes.binary_search_by_key(&(edge.source,edge.target),|route|(route.edge.source,route.edge.target)).ok().map(|index|self.routes[index].axis);
+            let mut path=Vec::with_capacity(4);
+            if let Some(axis)=route {
+                let Some(source)=self.nodes.iter().position(|node|node.id==edge.source).and_then(|index|boxes.get(index).copied()) else { continue };
+                let Some(target)=self.nodes.iter().position(|node|node.id==edge.target).and_then(|index|boxes.get(index).copied()) else { continue };
+                let (sx,sy,sw,sh)=source;let (tx,ty,tw,th)=target;
+                match axis {
+                    ElbowAxis::Horizontal=>{
+                        let source_center=sx+sw/2.;let target_center=tx+tw/2.;
+                        let right=target_center>source_center||(target_center==source_center&&edge.source<edge.target);
+                        let (a,b)=if right{((sx+sw,sy+sh/2.),(tx,ty+th/2.))}else{((sx,sy+sh/2.),(tx+tw,ty+th/2.))};
+                        let mid=(a.0+b.0)/2.;push_path_point(&mut path,a);push_path_point(&mut path,(mid,a.1));push_path_point(&mut path,(mid,b.1));push_path_point(&mut path,b);
+                    }
+                    ElbowAxis::Vertical=>{
+                        let source_center=sy+sh/2.;let target_center=ty+th/2.;
+                        let bottom=target_center>source_center||(target_center==source_center&&edge.source<edge.target);
+                        let (a,b)=if bottom{((sx+sw/2.,sy+sh),(tx+tw/2.,ty))}else{((sx+sw/2.,sy),(tx+tw/2.,ty+th))};
+                        let mid=(a.1+b.1)/2.;push_path_point(&mut path,a);push_path_point(&mut path,(a.0,mid));push_path_point(&mut path,(b.0,mid));push_path_point(&mut path,b);
+                    }
+                }
+            }else{push_path_point(&mut path,from);push_path_point(&mut path,to);}
+            paths.push(path);
+        }
+        paths
+    }
+
     pub fn read(data:&str,layout:Layout)->Option<Self>{
         if !bounded_data_xml(data){return None;}let root=xml::parse(data)?;if root.children.iter().filter(|node|node.name=="ptLst").count()!=1||root.children.iter().filter(|node|node.name=="cxnLst").count()!=1||root.children.iter().filter(|node|node.name=="extLst").count()>1||root.children.iter().any(|node|!matches!(node.name.as_str(),"ptLst"|"cxnLst"|"extLst")){return None;}let point_list=root.child("ptLst")?;if point_list.children.iter().any(|point|point.name!="pt"){return None;}let points:Vec<_>=point_list.children.iter().collect();if points.len()>MAX_NODES+1||points.iter().any(|p|!matches!(p.attr("type"),Some("doc"|"node"))){return None;}let docs:HashSet<_>=points.iter().filter(|p|p.attr("type")==Some("doc")).filter_map(|p|p.attr("modelId")).collect();if docs.len()!=1||docs.iter().any(|id|id.is_empty())||points.iter().filter(|p|p.attr("type")==Some("doc")).count()!=1{return None;}let node_points:Vec<_>=points.iter().copied().filter(|p|p.attr("type")==Some("node")).collect();if node_points.is_empty()||node_points.len()>MAX_NODES{return None;}
         let mut by_model=std::collections::HashMap::new();let mut nodes=Vec::with_capacity(node_points.len());
@@ -251,7 +311,7 @@ impl SmartArt {
             if docs.contains(src){continue;}let from=*by_model.get(src)?;if from>=to{return None;}nodes[to].parent=Some(from);
         }}
         if incoming.iter().any(|has_parent|!*has_parent){return None;}
-        let art=Self{layout,nodes,colors:vec![],style:Style::Flat,next_node_id:(node_points.len()+1) as u32,connections:None};art.validate().ok()?;Some(art)
+        let art=Self{layout,nodes,colors:vec![],style:Style::Flat,next_node_id:(node_points.len()+1) as u32,connections:None,routes:vec![]};art.validate().ok()?;Some(art)
     }
 }
 
@@ -312,4 +372,47 @@ fn smartart_validation_rejects_bad_ids_frames_text_colors_and_connections(){let 
     fn smartart_reader_rejects_duplicate_or_inconsistent_standard_references(){let data=r#"<dgm:dataModel><dgm:ptLst><dgm:pt modelId="0" type="doc"/><dgm:pt modelId="1" type="node"><dgm:t><a:t>A</a:t></dgm:t></dgm:pt><dgm:pt modelId="2" type="node"><dgm:t><a:t>B</a:t></dgm:t></dgm:pt></dgm:ptLst><dgm:cxnLst><dgm:cxn modelId="3" type="parOf" srcId="0" destId="1"/><dgm:cxn modelId="4" type="parOf" srcId="1" destId="2"/></dgm:cxnLst></dgm:dataModel>"#;let duplicate_node=data.replace("modelId=\"2\" type=\"node\"","modelId=\"1\" type=\"node\"");assert!(SmartArt::read(&duplicate_node,Layout::Process).is_none());let duplicate_connection=data.replace("modelId=\"4\" type=\"parOf\"","modelId=\"3\" type=\"parOf\"");assert!(SmartArt::read(&duplicate_connection,Layout::Process).is_none());let invalid_endpoint=data.replace("destId=\"2\"","destId=\"99\"");assert!(SmartArt::read(&invalid_endpoint,Layout::Process).is_none());}
     #[test]
     fn smartart_reader_bounds_namespace_free_xml_before_tree_construction(){let valid=r#"<dataModel><ptLst><pt modelId="0" type="doc"/><pt modelId="1" type="node"><t><a>A</a></t></pt></ptLst><cxnLst><cxn modelId="2" type="parOf" srcId="0" destId="1"/></cxnLst></dataModel>"#;assert!(SmartArt::read(valid,Layout::Process).is_some());assert!(SmartArt::read(&format!("{valid}{valid}"),Layout::Process).is_none());assert!(SmartArt::read(&valid.replace("<dataModel>","<!DOCTYPE dataModel><dataModel>"),Layout::Process).is_none());assert!(SmartArt::read(&format!("<dataModel>{}{valid}</dataModel>","<n>".repeat(MAX_NATIVE_XML_DEPTH)),Layout::Process).is_none());assert!(SmartArt::read(&format!("<dataModel>{}{valid}</dataModel>","<n/>".repeat(MAX_NATIVE_XML_NODES)),Layout::Process).is_none());assert!(SmartArt::read(&format!("<dataModel>{}</dataModel>"," ".repeat(MAX_NATIVE_XML_BYTES)),Layout::Process).is_none());assert!(SmartArt::read("<dataModel><ptLst>",Layout::Process).is_none());}
+
+    #[test]
+    fn smartart_routes_are_sorted_explicit_and_transactional(){
+        let mut automatic=SmartArt::from_text(Layout::Process,"A\nB\nC").unwrap();let first=Connection{source:1,target:2};
+        assert!(!automatic.set_connection_route(first,None).unwrap());assert!(automatic.connections.is_none());
+        let before=automatic.clone();assert!(automatic.set_connection_route(Connection{source:1,target:99},None).is_err());assert_eq!(automatic,before);
+        assert!(automatic.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap());assert_eq!(automatic.connections,Some(vec![first,Connection{source:2,target:3}]));
+        assert!(!automatic.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap());assert!(automatic.set_connection_route(first,None).unwrap());assert!(automatic.routes.is_empty());assert_eq!(automatic.connections,Some(vec![first,Connection{source:2,target:3}]));
+        let mut art=SmartArt::from_text(Layout::Grid,"A\nB\nC").unwrap();let edges=[Connection{source:3,target:1},Connection{source:1,target:2},Connection{source:2,target:3}];art.set_connections(Some(edges.to_vec())).unwrap();
+        for edge in [edges[0],edges[2],edges[1]]{assert!(art.set_connection_route(edge,Some(ElbowAxis::Vertical)).unwrap());}
+        assert_eq!(art.routes.iter().map(|route|(route.edge.source,route.edge.target)).collect::<Vec<_>>(),vec![(1,2),(2,3),(3,1)]);
+        let mut invalid=art.clone();invalid.routes.push(invalid.routes[0]);assert!(invalid.validate().is_err());
+        let mut invalid=art.clone();invalid.routes[0].edge=Connection{source:1,target:3};assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn smartart_route_paths_follow_hv_ports_ties_and_degenerate_geometry(){
+        let mut horizontal=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();horizontal.set_connections(Some(vec![Connection{source:1,target:2}])).unwrap();horizontal.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();horizontal.set_node_frame(2,Frame::new(0.6,0.6,0.2,0.2)).unwrap();horizontal.set_connection_route(Connection{source:1,target:2},Some(ElbowAxis::Horizontal)).unwrap();
+        let expected=vec![(0.3,0.2),(0.45,0.2),(0.45,0.7),(0.6,0.7)];let actual=horizontal.connector_paths();assert_eq!(actual[0].len(),4);for (a,b) in actual[0].iter().zip(expected){assert!((a.0-b.0).abs()<1e-6&&(a.1-b.1).abs()<1e-6);}
+        let mut vertical=horizontal.clone();vertical.set_connection_route(Connection{source:1,target:2},Some(ElbowAxis::Vertical)).unwrap();let expected=vec![(0.2,0.3),(0.2,0.45),(0.7,0.45),(0.7,0.6)];let actual=vertical.connector_paths();assert_eq!(actual[0].len(),4);for (a,b) in actual[0].iter().zip(expected){assert!((a.0-b.0).abs()<1e-6&&(a.1-b.1).abs()<1e-6);}
+        let mut tie=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();tie.set_connections(Some(vec![Connection{source:1,target:2}])).unwrap();tie.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();tie.set_node_frame(2,Frame::new(0.1,0.7,0.2,0.2)).unwrap();tie.set_connection_route(Connection{source:1,target:2},Some(ElbowAxis::Horizontal)).unwrap();let path=&tie.connector_paths()[0];assert!((path[0].0-0.3).abs()<1e-6&&(path[0].1-0.2).abs()<1e-6);assert!((path[3].0-0.1).abs()<1e-6&&(path[3].1-0.8).abs()<1e-6);
+        let mut vertical_tie=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();vertical_tie.set_connections(Some(vec![Connection{source:1,target:2}])).unwrap();vertical_tie.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();vertical_tie.set_node_frame(2,Frame::new(0.6,0.1,0.2,0.2)).unwrap();vertical_tie.set_connection_route(Connection{source:1,target:2},Some(ElbowAxis::Vertical)).unwrap();let path=&vertical_tie.connector_paths()[0];assert!((path[0].0-0.2).abs()<1e-6&&(path[0].1-0.3).abs()<1e-6);assert!((path[3].0-0.7).abs()<1e-6&&(path[3].1-0.1).abs()<1e-6);
+        let mut touching=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();touching.set_connections(Some(vec![Connection{source:1,target:2}])).unwrap();touching.set_node_frame(1,Frame::new(0.1,0.2,0.2,0.2)).unwrap();touching.set_node_frame(2,Frame::new(0.3,0.2,0.2,0.2)).unwrap();touching.set_connection_route(Connection{source:1,target:2},Some(ElbowAxis::Horizontal)).unwrap();assert_eq!(touching.connector_paths(),vec![vec![(0.3,0.3)]]);
+        let straight=horizontal.clone();let expected=straight.connectors().into_iter().map(|(a,b)|vec![a,b]).collect::<Vec<_>>();let mut unroute=straight;unroute.set_connection_route(Connection{source:1,target:2},None).unwrap();assert_eq!(unroute.connector_paths(),expected);
+    }
+
+    #[test]
+    fn smartart_edge_mutations_clear_routes_but_layout_changes_keep_them(){
+        let first=Connection{source:1,target:2};let second=Connection{source:2,target:1};let mut art=SmartArt::from_text(Layout::Process,"A\nB").unwrap();art.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap();art.set_layout(Layout::Grid).unwrap();assert_eq!(art.routes.len(),1);
+        art.set_connections(Some(vec![second])).unwrap();assert!(art.routes.is_empty());assert!(!art.set_connection_route(second,None).unwrap());art.set_connection_route(second,Some(ElbowAxis::Vertical)).unwrap();art.remove_node(1).unwrap();assert!(art.routes.is_empty());
+        let mut reset=SmartArt::from_text(Layout::Process,"A\nB").unwrap();reset.set_connection_route(first,Some(ElbowAxis::Vertical)).unwrap();reset.reset_connections().unwrap();assert!(reset.routes.is_empty());assert!(reset.connections.is_none());
+        let mut invalid=SmartArt::from_text(Layout::Process,"A\nB").unwrap();invalid.colors.push(0x1000000);let before=invalid.clone();assert!(invalid.set_connection_route(first,Some(ElbowAxis::Horizontal)).is_err());assert_eq!(invalid,before);
+    }
+
+    #[test]
+    fn smartart_routes_validate_for_every_layout_and_node_count(){
+        for layout in [Layout::Process,Layout::Hierarchy,Layout::Cycle,Layout::List,Layout::Grid,Layout::Radial,Layout::Pyramid]{for n in 1..=MAX_NODES{let text=(0..n).map(|i|format!("N{i}")).collect::<Vec<_>>().join("\n");let mut art=SmartArt::from_text(layout,&text).unwrap();let edges=(1..n as u32).map(|id|Connection{source:id,target:id+1}).collect::<Vec<_>>();art.set_connections(Some(edges.clone())).unwrap();for (index,edge) in edges.iter().copied().enumerate(){art.set_connection_route(edge,Some(if index%2==0{ElbowAxis::Horizontal}else{ElbowAxis::Vertical})).unwrap();}art.validate().unwrap();let paths=art.connector_paths();assert_eq!(paths.len(),edges.len(),"{layout:?} {n}");assert!(paths.iter().all(|path|!path.is_empty()&&path.len()<=4),"{layout:?} {n}");}}
+    }
+
+    #[test]
+    fn reconnecting_an_edge_removes_its_old_route(){
+        let old=Connection{source:1,target:2};let other=Connection{source:2,target:3};let replacement=Connection{source:1,target:3};let mut art=SmartArt::from_text(Layout::Grid,"A\nB\nC").unwrap();art.set_connections(Some(vec![old,other])).unwrap();art.set_connection_route(old,Some(ElbowAxis::Vertical)).unwrap();art.set_connections(Some(vec![replacement,other])).unwrap();assert!(art.routes.is_empty());assert_eq!(art.connections,Some(vec![replacement,other]));let(from,to)=art.connectors()[0];assert_eq!(art.connector_paths()[0],vec![from,to]);
+    }
 }

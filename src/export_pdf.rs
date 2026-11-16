@@ -43,8 +43,8 @@ fn diagram_items(d: &pureoffice_slides::smartart::SmartArt, x: f32, y: f32, w: f
     use crate::theme::craft;
     use pureoffice_slides::smartart::Style;
     let mut out=vec![]; let frames=d.boxes();
-    for (a,b) in d.connectors() {
-        out.push(Item::Line { x0:x+a.0*w,y0:y+a.1*h,x1:x+b.0*w,y1:y+b.1*h,color:rgba(d.color(0).unwrap_or(craft::B500)),width:2. });
+    for path in d.connector_paths() {
+        for segment in path.windows(2){let (a,b)=(segment[0],segment[1]);if a==b{continue;}out.push(Item::Line { x0:x+a.0*w,y0:y+a.1*h,x1:x+b.0*w,y1:y+b.1*h,color:rgba(d.color(0).unwrap_or(craft::B500)),width:2. });}
     }
     for (i,(node,(nx,ny,nw,nh))) in d.nodes.iter().zip(frames).enumerate() {
         let (nx,ny,nw,nh)=(x+nx*w,y+ny*h,nw*w,nh*h);
@@ -911,6 +911,15 @@ mod tests {
         let shapes=items.iter().filter_map(|i|if let Item::Poly {fill,stroke,..}=i {Some((fill,stroke))} else {None}).collect::<Vec<_>>(); assert_eq!(shapes.len(),2); assert!(shapes.iter().all(|(fill,stroke)|fill.is_none() && stroke.is_some()));
         let text=items.iter().filter_map(|i|if let Item::Text {spans,..}=i {Some(spans[0].color)} else {None}).collect::<Vec<_>>(); assert_eq!(text[0].r,rgba(art.colors[0]).r); assert_eq!(text[1].b,rgba(art.colors[1]).b);
         art.style=Style::Shadow; let items=diagram_items(&art,0.,0.,400.,200.); assert_eq!(items.iter().filter(|i|matches!(i,Item::Poly {fill:Some(c),..} if c.a==0.18)).count(),2);
+    }
+
+    #[test]
+    fn smartart_pdf_emits_route_segments_and_skips_degenerate_paths(){
+        use pureoffice_slides::smartart::{Connection,ElbowAxis,Frame,Layout,SmartArt};
+        let edge=Connection{source:1,target:2};let mut art=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();art.set_connections(Some(vec![edge])).unwrap();art.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();art.set_node_frame(2,Frame::new(0.6,0.6,0.2,0.2)).unwrap();art.set_connection_route(edge,Some(ElbowAxis::Horizontal)).unwrap();
+        let path=art.connector_paths()[0].clone();let items=diagram_items(&art,0.,0.,100.,50.);let lines=items.iter().filter_map(|item|if let Item::Line{x0,y0,x1,y1,..}=item{Some((*x0,*y0,*x1,*y1))}else{None}).collect::<Vec<_>>();assert_eq!(lines.len(),path.len()-1);
+        for (line,segment) in lines.iter().zip(path.windows(2)){assert!((line.0-segment[0].0*100.).abs()<1e-4&&(line.1-segment[0].1*50.).abs()<1e-4&&(line.2-segment[1].0*100.).abs()<1e-4&&(line.3-segment[1].1*50.).abs()<1e-4);}
+        let mut touching=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();touching.set_connections(Some(vec![edge])).unwrap();touching.set_node_frame(1,Frame::new(0.1,0.2,0.2,0.2)).unwrap();touching.set_node_frame(2,Frame::new(0.3,0.2,0.2,0.2)).unwrap();touching.set_connection_route(edge,Some(ElbowAxis::Horizontal)).unwrap();assert_eq!(touching.connector_paths()[0].len(),1);assert!(diagram_items(&touching,0.,0.,100.,50.).iter().all(|item|!matches!(item,Item::Line{..})));
     }
 
     #[test]
