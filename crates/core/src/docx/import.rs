@@ -12,6 +12,7 @@ use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
 use rustc_hash::FxHashMap;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 /// 导入 Word 设置.
 #[derive(Default)]
@@ -460,25 +461,41 @@ fn revision_paragraph_text(el: &El) -> String {
     text
 }
 
+#[derive(Default)]
+struct FieldNamespaceFrame {
+    parent: Option<Rc<FieldNamespaceFrame>>,
+    bindings: FxHashMap<String, String>,
+}
+
 #[derive(Clone, Default)]
-struct FieldNamespaceScope(FxHashMap<String, String>);
+struct FieldNamespaceScope(Rc<FieldNamespaceFrame>);
 
 impl FieldNamespaceScope {
     fn nested(&self, el: &El) -> Self {
-        let mut scope = self.clone();
+        let mut bindings = FxHashMap::default();
         for (name, value) in &el.attrs {
             if name == "xmlns" {
-                scope.0.insert(String::new(), value.clone());
+                bindings.insert(String::new(), value.clone());
             } else if let Some(prefix) = name.strip_prefix("xmlns:") {
-                scope.0.insert(prefix.to_string(), value.clone());
+                bindings.insert(prefix.to_string(), value.clone());
             }
         }
-        scope
+        if bindings.is_empty() { return self.clone(); }
+        Self(Rc::new(FieldNamespaceFrame { parent: Some(Rc::clone(&self.0)), bindings }))
+    }
+
+    fn namespace_for_prefix(&self, prefix: &str) -> Option<&str> {
+        let mut frame = Some(self.0.as_ref());
+        while let Some(current) = frame {
+            if let Some(namespace) = current.bindings.get(prefix) { return Some(namespace.as_str()); }
+            frame = current.parent.as_deref();
+        }
+        None
     }
 
     fn expanded_attribute<'a>(&'a self, raw: &'a str) -> Option<(&'a str, &'a str)> {
         match raw.split_once(':') {
-            Some((prefix, local)) => self.0.get(prefix).map(|namespace| (namespace.as_str(), local)),
+            Some((prefix, local)) => self.namespace_for_prefix(prefix).map(|namespace| (namespace, local)),
             None => Some(("", raw)),
         }
     }
@@ -3572,6 +3589,59 @@ mod revision_import_preflight_tests {
                 <w:tr><w:tc><w:tcPr/><w:p>{tracked}</w:p></w:tc><w:tc><w:tcPr/><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:tc></w:tr></w:tbl>"#);
             assert_field_rejected_before_media(&wml(&body), "cross-cell-row");
         }
+    }
+
+    #[test]
+    fn field_namespace_scopes_share_frames_and_preserve_binding_resolution() {
+        fn el(attrs: &[(&str, &str)]) -> El {
+            El { attrs: attrs.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect(), ..El::default() }
+        }
+
+        let root = FieldNamespaceScope::default().nested(&el(&[
+            ("xmlns", "urn:root-default"),
+            ("xmlns:p", WORD_NS),
+            ("xmlns:q", "urn:root-q"),
+        ]));
+        assert_eq!(root.0.bindings.len(), 3);
+        assert_eq!(root.namespace_for_prefix(""), Some("urn:root-default"));
+        assert_eq!(root.namespace_for_prefix("p"), Some(WORD_NS));
+        assert_eq!(root.expanded_attribute("plain"), Some(("", "plain")));
+        assert_eq!(root.expanded_attribute("missing:value"), None);
+
+        let unchanged = root.nested(&el(&[]));
+        assert!(Rc::ptr_eq(&root.0, &unchanged.0));
+
+        let child = root.nested(&el(&[("xmlns:p", STRICT_WORD_NS)]));
+        assert_eq!(child.0.bindings.len(), 1);
+        assert!(Rc::ptr_eq(child.0.parent.as_ref().unwrap(), &root.0));
+        assert_eq!(child.namespace_for_prefix("p"), Some(STRICT_WORD_NS));
+        assert_eq!(child.namespace_for_prefix("q"), Some("urn:root-q"));
+        assert_eq!(root.namespace_for_prefix("p"), Some(WORD_NS));
+
+        let grandchild = child.nested(&el(&[("xmlns:p", "urn:foreign")]));
+        assert_eq!(grandchild.0.bindings.len(), 1);
+        assert!(Rc::ptr_eq(grandchild.0.parent.as_ref().unwrap(), &child.0));
+        assert_eq!(grandchild.expanded_attribute("p:fldCharType"), Some(("urn:foreign", "fldCharType")));
+        assert_eq!(child.expanded_attribute("p:fldCharType"), Some((STRICT_WORD_NS, "fldCharType")));
+        assert_eq!(root.expanded_attribute("p:fldCharType"), Some((WORD_NS, "fldCharType")));
+
+        let left = root.nested(&el(&[("xmlns:p", "urn:left")]));
+        let right = root.nested(&el(&[("xmlns:p", "urn:right")]));
+        assert!(Rc::ptr_eq(left.0.parent.as_ref().unwrap(), &root.0));
+        assert!(Rc::ptr_eq(right.0.parent.as_ref().unwrap(), &root.0));
+        assert_eq!(left.namespace_for_prefix("p"), Some("urn:left"));
+        assert_eq!(right.namespace_for_prefix("p"), Some("urn:right"));
+        assert_eq!(root.namespace_for_prefix("p"), Some(WORD_NS));
+
+        let empty_prefix = child.nested(&el(&[("xmlns:p", "")]));
+        assert_eq!(empty_prefix.0.bindings.len(), 1);
+        assert_eq!(empty_prefix.namespace_for_prefix("p"), Some(""));
+        assert_eq!(empty_prefix.expanded_attribute("p:fldCharType"), Some(("", "fldCharType")));
+
+        let empty_default = child.nested(&el(&[("xmlns", "")]));
+        assert_eq!(empty_default.0.bindings.len(), 1);
+        assert_eq!(empty_default.namespace_for_prefix(""), Some(""));
+        assert_eq!(empty_default.expanded_attribute("plain"), Some(("", "plain")));
     }
 
     #[test]
