@@ -468,6 +468,8 @@ fn retained_after_property_change(original:&ChartObject,chart:&Chart)->Result<Op
         if chart!=&original.chart {
             let canonical=chart.to_xml();
             let xml=preserve_source_references(&retained.xml,&canonical).ok_or_else(||fail("Could not preserve imported chart references while changing properties"))?;
+            let parsed=supported_chart(&xml).ok_or_else(||fail("Preserved chart XML is not supported by the editable chart parser"))?;
+            if parsed.kind!=chart.kind {return Err(fail("Preserved chart XML does not match the requested chart type"));}
             return Ok(Some(RetainedChartXml{xml,model:chart.clone()}));
         }
     }
@@ -1138,6 +1140,16 @@ mod tests {
         (pkg.write(),part)
     }
 
+    fn without_series_name_cache(xml:&str)->String {
+        let mut xml=xml.to_string();
+        for name in ["Sales","Profit"] {
+            let cache=format!("<c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>{name}</c:v></c:pt></c:strCache>");
+            assert_eq!(xml.matches(&cache).count(),1);
+            xml=xml.replace(&cache,"");
+        }
+        xml
+    }
+
     fn numeric_category_fixture(format:&str,source_format:&str,values:[&str;2])->(Vec<u8>,String) {
         let (bytes,part)=foreign_fixture(false,false);let mut wb=Workbook::open(&bytes,FileKind::Xlsx,"numeric").unwrap();
         wb.model.set_user_input(0,2,1,values[0]).unwrap();wb.model.set_user_input(0,3,1,values[1]).unwrap();wb.model.set_user_input(0,4,1,"").unwrap();
@@ -1369,6 +1381,18 @@ mod tests {
         assert!(wb.refresh_chart(&part).is_err());assert_eq!(wb.chart_source_snapshot(&part).unwrap(),stored);
         wb.configure_chart(&part,"Property edit succeeds".into(),ChartKind::Column,None).unwrap();assert_eq!(wb.charts[0].chart.title,"Property edit succeeds");
         let saved=wb.save(FileKind::Xlsx).unwrap();let reopened=Workbook::open(&saved,FileKind::Xlsx,"unrefreshable properties reopened").unwrap();assert_eq!(reopened.charts[0].chart.title,"Property edit succeeds");let formulas=chart_reference_formulas(&Package::read(&saved).unwrap().text(&part).unwrap());assert!(formulas.iter().all(|series|series[1]=="UnresolvedCategoryName"));assert!(formulas.iter().all(|series|series[2].contains("O''Brien Data")));
+    }
+
+    #[test]
+    fn combo_conversion_with_uncached_series_name_reference_is_rejected_atomically() {
+        let (bytes,part)=foreign_fixture(false,false);let mut package=Package::read(&bytes).unwrap();let xml=without_series_name_cache(&package.text(&part).unwrap());
+        let series=xml.split("<c:ser>").nth(1).unwrap().split("</c:ser>").next().unwrap();let tx=series.split("<c:tx>").nth(1).unwrap().split("</c:tx>").next().unwrap();assert!(tx.contains("<c:strRef>"));assert!(!tx.contains("<c:strCache>"));assert!(series.contains("<c:cat><c:strRef>"));assert!(series.contains("<c:strCache>"));assert!(series.contains("<c:numCache>"));
+        package.put(&part,xml.clone(),Some(CHART_CT));let source=package.write();let source_package=Package::read(&source).unwrap();let source_chart=source_package.get(&part).unwrap().to_vec();let drawing=source_package.parts.iter().find(|(name,_)|name.starts_with("xl/drawings/drawing")&&name.ends_with(".xml")&&source_package.rels(name).iter().any(|rel|rel.target==part)).map(|(name,_)|name.clone()).unwrap();let source_anchor=source_package.get(&drawing).unwrap().to_vec();let source_rels=source_package.rels(&drawing);
+        assert_eq!(supported_chart(&xml).unwrap().kind,ChartKind::Column);let mut wb=Workbook::open(&source,FileKind::Xlsx,"missing name cache source").unwrap();assert_eq!(wb.charts.len(),1);assert_eq!(wb.charts[0].chart.kind,ChartKind::Column);let before=wb.charts[0].clone();
+        assert!(wb.configure_chart(&part,"Converted to Combo".into(),ChartKind::Combo,None).is_err());assert_eq!(wb.charts[0],before);
+        assert!(wb.configure_chart_with_plots(&part,"Converted with plots".into(),ChartKind::Combo,None,Some(vec![SeriesPlot::Column,SeriesPlot::Line])).is_err());assert_eq!(wb.charts[0],before);
+        let first=wb.save(FileKind::Xlsx).unwrap();let first_package=Package::read(&first).unwrap();assert_eq!(first_package.get(&part),Some(source_chart.as_slice()));assert_eq!(first_package.get(&drawing),Some(source_anchor.as_slice()));assert_eq!(first_package.rels(&drawing),source_rels);
+        let reopened=Workbook::open(&first,FileKind::Xlsx,"uncached name reference after rejected Combo edit").unwrap();assert_eq!(reopened.charts.len(),1);assert_eq!(reopened.charts[0].chart,before.chart);let second=reopened.save(FileKind::Xlsx).unwrap();let second_package=Package::read(&second).unwrap();assert_eq!(second_package.get(&part),Some(source_chart.as_slice()));assert_eq!(second_package.get(&drawing),Some(source_anchor.as_slice()));assert_eq!(second_package.rels(&drawing),source_rels);assert!(supported_chart(&second_package.text(&part).unwrap()).is_some_and(|chart|chart.kind==ChartKind::Column));
     }
 
     #[test]
