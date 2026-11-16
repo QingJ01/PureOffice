@@ -871,6 +871,7 @@ impl Core {
                     Pos::new(p.block, o)
                 }
                 None if us.iter().any(|u| u.id == p.block) => Pos::new(p.block, 0),
+                None if core.block(p.block).is_some_and(|b| !b.kind.has_text() && !b.kind.is_container() && !matches!(&b.kind, BlockKind::Table(_))) => Pos::new(p.block, 0),
                 None => Pos::new(us.get(1).map(|u| u.id).unwrap_or(TITLE), 0),
             }
         };
@@ -4175,6 +4176,89 @@ mod tests {
 
     fn id(c: &Core, n: usize) -> BlockId {
         c.units()[n].id
+    }
+
+    fn folded_raw_selection(reverse: bool) -> (Core, Selection, BlockId) {
+        let mut c = doc(r#"<title>t</title><p>root before</p><h1>Folded region</h1><table><colgroup><col width="100"/><col width="100"/></colgroup><thead><tr><th><p>cell text</p></th><th><markdown-source>&lt;div&gt;raw&lt;/div&gt;</markdown-source></th></tr></thead><tbody><tr><td><p>body one</p></td><td><p>body two</p></td></tr></tbody></table><h1>Visible</h1><p>outside</p>"#);
+        let root = c.doc.blocks[0].id;
+        let heading = c.doc.blocks[1].id;
+        let table = match &c.doc.blocks[2].kind {
+            BlockKind::Table(table) => table,
+            _ => unreachable!(),
+        };
+        let text = table.rows[0][0].blocks[0].id;
+        let raw = table.rows[0][1].blocks[0].id;
+        let cell = |id| c.path(id).unwrap().into_iter().find_map(|seg| match seg {
+            Seg::Cell(row, column, _) => Some((row, column)),
+            _ => None,
+        }).unwrap();
+        assert_ne!(cell(text), cell(raw));
+        assert!(matches!(&c.block(raw).unwrap().kind, BlockKind::Raw { tag, .. } if tag == "markdown-source"));
+        let initial = if reverse {
+            Selection { anchor: Pos::new(raw, 0), head: Pos::new(text, 4) }
+        } else {
+            Selection { anchor: Pos::new(text, 4), head: Pos::new(raw, 0) }
+        };
+        let units = c.units();
+        let text_scope = units.iter().find(|u| u.id == text).unwrap().scope;
+        let raw_scope = units.iter().find(|u| u.id == raw).unwrap().scope;
+        assert_eq!(text_scope, raw_scope);
+        assert!(text_scope.is_some());
+        c.sel = initial;
+        c.fix_selection();
+        assert_eq!(c.sel, initial);
+
+        assert!(c.set_tracking(true, "Selection regression"));
+        c.sel = Selection::caret(Pos::new(root, 0));
+        c.toggle_fold(heading);
+        assert!(c.is_hidden(text));
+        assert!(c.is_hidden(raw));
+        assert!(c.undo());
+        assert!(c.block(raw).is_some());
+        assert!(c.text_of(raw).is_none());
+        c.reveal_caret();
+        (c, initial, raw)
+    }
+
+    #[test]
+    fn undo_reveal_preserves_hidden_atomic_head() {
+        let (c, initial, raw) = folded_raw_selection(false);
+        assert!(c.block(raw).is_some());
+        assert_eq!(c.sel, initial);
+    }
+
+    #[test]
+    fn undo_reveal_preserves_hidden_atomic_anchor() {
+        let (c, initial, raw) = folded_raw_selection(true);
+        assert!(c.block(raw).is_some());
+        assert_eq!(c.sel, initial);
+    }
+
+    #[test]
+    fn fix_selection_falls_back_when_atomic_endpoint_was_deleted() {
+        let mut c = doc(r#"<title>t</title><p>root</p><markdown-source>&lt;div&gt;raw&lt;/div&gt;</markdown-source>"#);
+        let root = c.units()[1].id;
+        let raw = c.doc.blocks[1].id;
+        c.sel = Selection::caret(Pos::new(raw, 0));
+        c.delete_forward();
+        assert!(c.block(raw).is_none());
+        c.sel = Selection::caret(Pos::new(raw, 0));
+        c.fix_selection();
+        assert_eq!(c.sel, Selection::caret(Pos::new(root, 0)));
+    }
+
+    #[test]
+    fn fix_selection_falls_back_for_existing_container_endpoints() {
+        let mut c = doc("<title>t</title><p>root</p><blockquote><p>quote</p></blockquote><table><tr><td><p>cell</p></td></tr></table>");
+        let root = c.units()[1].id;
+        let containers = [c.doc.blocks[1].id, c.doc.blocks[2].id];
+        for container in containers {
+            assert!(c.path(container).is_some());
+            assert!(!c.units().iter().any(|u| u.id == container));
+            c.sel = Selection::caret(Pos::new(container, 0));
+            c.fix_selection();
+            assert_eq!(c.sel, Selection::caret(Pos::new(root, 0)));
+        }
     }
 
     #[test]
