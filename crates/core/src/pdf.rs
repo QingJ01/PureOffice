@@ -13,6 +13,44 @@
 use crate::palette::Rgba;
 use std::path::Path;
 
+pub(crate) fn quantized_alpha(alpha:f32)->f32 {if alpha.is_finite() {(alpha.clamp(0.,1.)*255.).round() as u8 as f32/255.} else {0.}}
+
+pub(crate) fn validate(doc:&PdfDoc)->std::io::Result<()> {
+    fn invalid(message:&'static str)->std::io::Error {std::io::Error::new(std::io::ErrorKind::InvalidInput,message)}
+    fn scaled(v:f32,s:f32)->bool {(v*s).is_finite()}
+    fn compose(outer:[f32;6],inner:[f32;6])->Option<[f32;6]> {
+        let [a,b,c,d,x,y]=outer;let [e,f,g,h,u,v]=inner;
+        let matrix=[a*e+c*f,b*e+d*f,a*g+c*h,b*g+d*h,a*u+c*v+x,b*u+d*v+y];
+        matrix.iter().all(|v|v.is_finite()).then_some(matrix)
+    }
+    fn layer_valid(layer:&crate::wordart::ArtLayer,s:f32,outer:[f32;6])->bool {
+        if !crate::wordart::valid_layer(layer) {return false;}
+        let Some([a,b,c,d,x,y])=compose(outer,layer.transform) else {return false;};let (tx,ty)=(x*s,y*s);
+        let point=|p:tiny_skia::Point| {let (px,py)=(p.x*s,p.y*s);let (xx,yy)=(a*px+c*py+tx,b*px+d*py+ty);[px,py,tx,ty,xx,yy].iter().all(|v|v.is_finite())};
+        for segment in layer.path.segments() {let valid=match segment {tiny_skia::PathSegment::MoveTo(p)|tiny_skia::PathSegment::LineTo(p)=>point(p),tiny_skia::PathSegment::QuadTo(p,q)=>point(p)&&point(q),tiny_skia::PathSegment::CubicTo(p,q,r)=>point(p)&&point(q)&&point(r),tiny_skia::PathSegment::Close=>true};if !valid {return false;}}
+        match &layer.paint {
+            crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {top,bottom,..})=>scaled(*top,s)&&scaled(*bottom,s)&&point(tiny_skia::Point::from_xy(0.,*top))&&point(tiny_skia::Point::from_xy(0.,*bottom)),
+            crate::wordart::ArtPaint::Stroke {width,..}=>*width==0.||(*width*s*a.hypot(b).hypot(c).hypot(d)).is_finite(),
+            _=>true,
+        }
+    }
+    fn items_valid(items:&[Item],s:f32,outer:Option<[f32;6]>)->std::io::Result<()> {
+        for item in items {match item {
+            Item::Transform {matrix,items}=>{if !matrix.iter().all(|v|v.is_finite())||!scaled(matrix[4],s)||!scaled(matrix[5],s) {return Err(invalid("Invalid PDF transform / PDF 变换无效"));}items_valid(items,s,outer.and_then(|outer|compose(outer,*matrix)))?;}
+            Item::Clip {x,y,w,h,items}=>{if ![x,y,w,h].iter().all(|v|v.is_finite())||*w<0.||*h<0.||![scaled(*x,s),scaled(*y,s),scaled(*w,s),scaled(*h,s)].iter().all(|v|*v) {return Err(invalid("Invalid PDF clip / PDF 裁剪范围无效"));}items_valid(items,s,outer)?;}
+            Item::ArtPath {layer}=>{
+                if !outer.is_some_and(|outer|layer_valid(layer,s,outer)) {return Err(invalid("Invalid WordArt PDF path / 艺术字 PDF 路径无效"));}
+                if let crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {start,end,..})=&layer.paint&&quantized_alpha(start.a)!=quantized_alpha(end.a) {return Err(invalid("PDF gradients require equal endpoint alpha after 8-bit quantization / PDF 渐变端点透明度量化为 8 位后必须相同"));}
+            }
+            _=>{}
+        }}
+        Ok(())
+    }
+    if !doc.w.is_finite()||!doc.h.is_finite()||doc.w<=0.||doc.h<=0.||!doc.scale.is_finite()||doc.scale<=0. {return Err(invalid("Invalid PDF page size or scale / PDF 页面尺寸或比例无效"));}
+    for page in &doc.pages {if let Some((w,h))=page.size&&(!w.is_finite()||!h.is_finite()||w<=0.||h<=0.) {return Err(invalid("Invalid PDF media box / PDF 页面媒体框无效"));}items_valid(&page.items,doc.scale,Some([1.,0.,0.,1.,0.,0.]))?;}
+    Ok(())
+}
+
 /// Quartz on macOS, krilla (`pdf_portable`) everywhere else.
 pub const SUPPORTED: bool = true;
 
@@ -60,6 +98,8 @@ pub enum Item {
     /// A polygon (`closed`) or polyline through `pts`, filled and/or
     /// stroked at `width`.
     Poly { pts: Vec<(f32, f32)>, closed: bool, fill: Option<Rgba>, stroke: Option<Rgba>, width: f32 },
+    /// Render-only WordArt path in local pixels. Both backends validate paths recursively before output; gradient endpoint alpha must match after 8-bit quantization.
+    ArtPath { layer: crate::wordart::ArtLayer },
     /// An image fitted into (x, y, w, h); `crop` removes edge fractions like
     /// OOXML's a:srcRect (l, t, r, b in 0..=1).
     Image { bytes: Vec<u8>, x: f32, y: f32, w: f32, h: f32, crop: Option<[f32; 4]> },
@@ -102,6 +142,7 @@ pub struct PdfDoc {
 /// The bytes of `doc` as a PDF file.
 #[cfg(target_os = "macos")]
 pub fn render(doc: &PdfDoc) -> std::io::Result<Vec<u8>> {
+    validate(doc)?;
     use macos::*;
     let pool = autorelease_pool_push();
     let out = render_inner(doc);
@@ -133,8 +174,10 @@ pub(crate) mod macos {
     use super::{Item, PdfAlign, PdfDoc, Span};
     use core_foundation::base::TCFType;
     use core_foundation::data::CFData;
-    use core_graphics::context::CGContext;
+    use core_graphics::context::{CGContext,CGLineCap,CGLineJoin};
     use core_graphics::geometry::{CGAffineTransform, CGPoint, CGRect, CGSize};
+    use core_graphics::color_space::CGColorSpace;
+    use core_graphics::gradient::{CGGradient,CGGradientDrawingOptions};
     use core_graphics::image::CGImage;
     use foreign_types::ForeignType;
     use objc::runtime::Object;
@@ -214,7 +257,7 @@ pub(crate) mod macos {
 
     fn ns_color(c: &super::Rgba) -> *mut Object {
         unsafe {
-            msg_send![class!(NSColor), colorWithSRGBRed: (c.r as f64) / 255.0 green: (c.g as f64) / 255.0 blue: (c.b as f64) / 255.0 alpha: c.a as f64]
+            msg_send![class!(NSColor), colorWithSRGBRed: (c.r as f64) / 255.0 green: (c.g as f64) / 255.0 blue: (c.b as f64) / 255.0 alpha: super::quantized_alpha(c.a) as f64]
         }
     }
 
@@ -337,7 +380,36 @@ pub(crate) mod macos {
     }
 
     fn rgba(c: &super::Rgba) -> (f64, f64, f64, f64) {
-        (c.r as f64 / 255., c.g as f64 / 255., c.b as f64 / 255., c.a as f64)
+        (c.r as f64 / 255., c.g as f64 / 255., c.b as f64 / 255., super::quantized_alpha(c.a) as f64)
+    }
+
+    fn art_point(cx:&CGContext,doc:&PdfDoc,x:f32,y:f32) {cx.move_to_point(pt(x,doc),doc.h as f64-pt(y,doc));}
+
+    fn art_segment(cx:&CGContext,doc:&PdfDoc,segment:tiny_skia::PathSegment) {
+        match segment {
+            tiny_skia::PathSegment::MoveTo(p)=>art_point(cx,doc,p.x,p.y),
+            tiny_skia::PathSegment::LineTo(p)=>cx.add_line_to_point(pt(p.x,doc),doc.h as f64-pt(p.y,doc)),
+            tiny_skia::PathSegment::QuadTo(p,q)=>cx.add_quad_curve_to_point(pt(p.x,doc),doc.h as f64-pt(p.y,doc),pt(q.x,doc),doc.h as f64-pt(q.y,doc)),
+            tiny_skia::PathSegment::CubicTo(p,q,r)=>cx.add_curve_to_point(pt(p.x,doc),doc.h as f64-pt(p.y,doc),pt(q.x,doc),doc.h as f64-pt(q.y,doc),pt(r.x,doc),doc.h as f64-pt(r.y,doc)),
+            tiny_skia::PathSegment::Close=>cx.close_path(),
+        }
+    }
+
+    fn draw_art_path(cx:&CGContext,doc:&PdfDoc,layer:&crate::wordart::ArtLayer) {
+        if !crate::wordart::valid_layer(layer)||!doc.scale.is_finite()||doc.scale<=0.||!doc.h.is_finite() {return;}
+        let [a,b,c,d,x,y]=layer.transform;let (h,s)=(doc.h as f64,doc.scale as f64);
+        cx.save();cx.concat_ctm(CGAffineTransform::new(a as f64,-(b as f64),-(c as f64),d as f64,s*x as f64+c as f64*h,h*(1.-d as f64)-s*y as f64));
+        let trace=||{cx.begin_path();for segment in layer.path.segments(){art_segment(cx,doc,segment);}};
+        match &layer.paint {
+            crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Solid(c))=>{let (r,g,b,a)=rgba(c);cx.set_rgb_fill_color(r,g,b,a);trace();cx.fill_path();}
+            crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {top,bottom,start,end})=>{
+                let space=CGColorSpace::create_device_rgb();let (r1,g1,b1,_)=rgba(start);let (r2,g2,b2,_)=rgba(end);let components=[r1,g1,b1,1.,r2,g2,b2,1.];let gradient=CGGradient::create_with_color_components(&space,&components,&[0.,1.],2);
+                trace();cx.clip();cx.set_alpha(super::quantized_alpha(start.a) as f64);cx.draw_linear_gradient(&gradient,CGPoint::new(0.,h-pt(*top,doc)),CGPoint::new(0.,h-pt(*bottom,doc)),CGGradientDrawingOptions::CGGradientDrawsBeforeStartLocation|CGGradientDrawingOptions::CGGradientDrawsAfterEndLocation);
+            }
+            crate::wordart::ArtPaint::Stroke {color,width} if *width>0.=>{let (r,g,b,a)=rgba(color);cx.set_rgb_stroke_color(r,g,b,a);cx.set_line_width(pt(*width,doc));cx.set_line_cap(CGLineCap::CGLineCapButt);cx.set_line_join(CGLineJoin::CGLineJoinMiter);cx.set_miter_limit(4.);trace();cx.stroke_path();}
+            crate::wordart::ArtPaint::Stroke {..}=>{}
+        }
+        cx.restore();
     }
 
     fn draw_item(cx: &CGContext, doc: &PdfDoc, item: &Item) {
@@ -360,6 +432,7 @@ pub(crate) mod macos {
             }
             Item::Text { x, y, w, align, line, spans } => draw_text(cx, doc, *x, *y, *w, *align, *line, spans),
             Item::TextRow {..} => for item in super::text_row_items(item,text_width) {draw_item(cx,doc,&item);},
+            Item::ArtPath {layer} => draw_art_path(cx,doc,layer),
             Item::Rect { x, y, w, h, fill, stroke } => {
                 let r = CGRect::new(&CGPoint::new(pt(*x, doc), doc.h as f64 - pt(*y, doc) - pt(*h, doc)), &CGSize::new(pt(*w, doc), pt(*h, doc)));
                 if let Some(c) = fill {
@@ -506,12 +579,62 @@ pub(crate) mod macos {
             Ok(bytes)
         }
     }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::palette;
+    use std::io::Read;
+
+    fn test_rect_path(x:f32,y:f32,w:f32,h:f32)->std::sync::Arc<tiny_skia::Path> {
+        let mut path=tiny_skia::PathBuilder::new();path.move_to(x,y);path.line_to(x+w,y);path.line_to(x+w,y+h);path.line_to(x,y+h);path.close();std::sync::Arc::new(path.finish().unwrap())
+    }
+
+    fn test_art(path:std::sync::Arc<tiny_skia::Path>,paint:crate::wordart::ArtPaint)->Item {
+        Item::ArtPath {layer:crate::wordart::ArtLayer {path,transform:[1.,0.,0.,1.,0.,0.],paint}}
+    }
+
+    fn wordart_scene(art:&crate::model::WordArt,text:&str,colors:&crate::wordart::Colors)->(std::sync::Arc<Vec<u8>>,PdfDoc) {
+        let (w,h)=(160.,80.);let png=crate::wordart::render(art,text,w,h,colors).unwrap();let prepared=crate::wordart::prepare(art,text,w,h,colors).unwrap();
+        let layers=prepared.layers.into_iter().map(|layer|Item::ArtPath {layer}).collect();
+        let items=vec![Item::Rect {x:0.,y:0.,w,h,fill:Some(palette::hex(0xFFFFFF)),stroke:None},Item::Clip {x:0.,y:0.,w,h,items:layers}];
+        (png,PdfDoc {w:w*0.75,h:h*0.75,scale:0.75,pages:vec![PagePaint {size:None,items}]})
+    }
+
+    fn composite_rgba(rgba:&[u8])->Vec<[u8;3]> {
+        rgba.as_chunks::<4>().0.iter().map(|p|{let a=p[3] as u16;[0,1,2].map(|i|((p[i] as u16*a+255*(255-a)+127)/255) as u8)}).collect()
+    }
+
+    fn ink_bounds(pixels:&[[u8;3]],w:u32,h:u32)->Option<[u32;4]> {
+        let mut bounds=[w,h,0,0];let mut any=false;
+        for (i,p) in pixels.iter().enumerate() {if p.iter().any(|v|*v<245) {let (x,y)=(i as u32%w,i as u32/w);bounds=[bounds[0].min(x),bounds[1].min(y),bounds[2].max(x),bounds[3].max(y)];any=true;}}
+        any.then_some(bounds)
+    }
+
+    fn raster_error(expected:&[[u8;3]],actual:&[[u8;3]],w:u32,h:u32)->(f64,f64,f64,u32) {
+        let(mut total,mut ink_total,mut channels)=(0u64,0u64,0u64);let(mut intersection,mut union)=(0u64,0u64);
+        for (e,a) in expected.iter().zip(actual) {let e_ink=e.iter().any(|v|*v<245);let a_ink=a.iter().any(|v|*v<245);intersection+=u64::from(e_ink&&a_ink);union+=u64::from(e_ink||a_ink);for i in 0..3 {let d=e[i].abs_diff(a[i]) as u64;total+=d;if e_ink {ink_total+=d;}channels+=1;}}
+        let a=ink_bounds(expected,w,h).unwrap();let b=ink_bounds(actual,w,h).unwrap();let delta=[a[0].abs_diff(b[0]),a[1].abs_diff(b[1]),a[2].abs_diff(b[2]),a[3].abs_diff(b[3])].into_iter().max().unwrap();
+        (total as f64/(channels as f64).max(1.),ink_total as f64/(expected.iter().filter(|p|p.iter().any(|v|*v<245)).count() as f64*3.).max(1.),intersection as f64/union.max(1) as f64,delta)
+    }
+
+    fn decoded_pdf_streams(data:&[u8])->Vec<Vec<u8>> {
+        let mut streams=Vec::new();let mut cursor=0;
+        while let Some(offset)=data.get(cursor..).and_then(|tail|tail.windows(6).position(|w|w==b"stream")) {
+            let marker=cursor+offset;let object_start=data[..marker].windows(3).rposition(|w|w==b"obj").map(|i|i+3).unwrap_or(0);let header=&data[object_start..marker];let mut start=marker+6;
+            if data.get(start)==Some(&b'\r') {start+=1;}
+            if data.get(start)==Some(&b'\n') {start+=1;}
+            let Some(length)=data.get(start..).and_then(|tail|tail.windows(9).position(|w|w==b"endstream")) else {break;};let end=start+length;let mut bytes=data[start..end].to_vec();
+            while bytes.last().is_some_and(|b|b.is_ascii_whitespace()) {bytes.pop();}
+            if header.windows(11).any(|w|w==b"FlateDecode") {let mut decoded=Vec::new();if flate2::read::ZlibDecoder::new(bytes.as_slice()).read_to_end(&mut decoded).is_ok(){bytes=decoded;}}
+            streams.push(bytes);cursor=end+9;
+        }
+        streams
+    }
+
+    fn has_pdf_operator(streams:&[Vec<u8>],operator:&[u8])->bool {streams.iter().any(|s|s.split(|b|b.is_ascii_whitespace()).any(|token|token==operator))}
 
     #[test]
     fn srgb_text_and_fill_colors_match_exactly_in_both_pdf_renderers() {
@@ -569,6 +692,103 @@ mod tests {
             let pixel=|x:usize,y:usize| { let at=(y*bm.width as usize+x)*4; &bm.rgba[at..at+3] };
             assert_eq!(pixel(30,30),[255,0,0]); assert_eq!(pixel(10,10),[255,255,255]); assert_eq!(pixel(45,30),[255,255,255]); assert_eq!(pixel(65,65),[0,0,255]);
         }
+    }
+
+    #[test]
+    fn quantized_alpha_is_consistent_and_zero_alpha_paints_nothing() {
+        assert_eq!(quantized_alpha(0.5),128./255.);
+        assert_eq!(quantized_alpha(-1.),0.);assert_eq!(quantized_alpha(2.),1.);assert_eq!(quantized_alpha(f32::NAN),0.);
+        let transparent=||palette::Rgba {r:240,g:20,b:30,a:0.};
+        let mut baseline=PagePaint::default();baseline.items.push(Item::Rect {x:0.,y:0.,w:120.,h:100.,fill:Some(palette::hex(0xFFFFFF)),stroke:None});
+        let mut painted=baseline.clone();painted.items.extend([
+            Item::Rect {x:5.,y:5.,w:20.,h:20.,fill:Some(transparent()),stroke:Some(transparent())},
+            Item::Line {x0:30.,y0:5.,x1:50.,y1:25.,color:transparent(),width:3.},
+            Item::Poly {pts:vec![(55.,5.),(75.,5.),(75.,25.)],closed:true,fill:Some(transparent()),stroke:Some(transparent()),width:2.},
+            Item::Text {x:5.,y:35.,w:80.,align:PdfAlign::Left,line:0.,spans:vec![Span {text:"Invisible".into(),font:"Arial".into(),size:18.,bold:false,italic:false,color:transparent(),bg:Some(transparent()),underline:true,strike:true}]},
+        ]);
+        let mut path=tiny_skia::PathBuilder::new();path.move_to(85.,5.);path.line_to(110.,5.);path.line_to(110.,30.);path.close();let path=std::sync::Arc::new(path.finish().unwrap());
+        painted.items.push(Item::ArtPath {layer:crate::wordart::ArtLayer {path:path.clone(),transform:[1.,0.,0.,1.,0.,0.],paint:crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {top:5.,bottom:30.,start:transparent(),end:transparent()})}});
+        painted.items.push(Item::ArtPath {layer:crate::wordart::ArtLayer {path,transform:[1.,0.,0.,1.,0.,0.],paint:crate::wordart::ArtPaint::Stroke {color:transparent(),width:2.}}});
+        painted.items.push(Item::ArtPath {layer:crate::wordart::ArtLayer {path:test_rect_path(85.,5.,25.,25.),transform:[1.,0.,0.,1.,0.,0.],paint:crate::wordart::ArtPaint::Stroke {color:palette::hex(0xFF0000),width:0.}}});
+        let base=PdfDoc {w:120.,h:100.,scale:1.,pages:vec![baseline]};let doc=PdfDoc {w:120.,h:100.,scale:1.,pages:vec![painted]};
+        for renderer in [render,crate::pdf_portable::render] {let baseline=pureoffice_pdf::Pdf::open(renderer(&base).unwrap()).unwrap();let parsed=pureoffice_pdf::Pdf::open(renderer(&doc).unwrap()).unwrap();assert!(parsed.text(0).contains("Invisible"));assert_eq!(baseline.render(0,1.).unwrap().rgba,parsed.render(0,1.).unwrap().rgba);}
+    }
+
+    #[test]
+    fn half_alpha_fill_uses_the_same_eight_bit_opacity_in_both_renderers() {
+        let doc=PdfDoc {w:80.,h:60.,scale:1.,pages:vec![PagePaint {size:None,items:vec![Item::Rect {x:0.,y:0.,w:80.,h:60.,fill:Some(palette::hex(0xFFFFFF)),stroke:None},Item::Rect {x:10.,y:10.,w:50.,h:40.,fill:Some(palette::Rgba {r:255,g:0,b:0,a:0.5}),stroke:None}]}]};
+        for renderer in [render,crate::pdf_portable::render] {let pdf=pureoffice_pdf::Pdf::open(renderer(&doc).unwrap()).unwrap();let bm=pdf.render(0,1.).unwrap();let at=(20*bm.width as usize+20)*4;let pixel=&bm.rgba[at..at+3];assert_eq!(pixel[0],255);assert!((120..=135).contains(&pixel[1]),"{:?}",pixel);assert!((120..=135).contains(&pixel[2]),"{:?}",pixel);}
+    }
+
+    #[test]
+    fn constant_alpha_gradients_render_consistently_in_both_backends() {
+        let mut path=tiny_skia::PathBuilder::new();path.move_to(0.,0.);path.line_to(20.,0.);path.line_to(20.,20.);path.line_to(0.,20.);path.close();let path=std::sync::Arc::new(path.finish().unwrap());
+        let mut page=PagePaint::default();page.items.push(Item::Rect {x:0.,y:0.,w:100.,h:40.,fill:Some(palette::hex(0xFFFFFF)),stroke:None});
+        for (x,a) in [(5.,0.),(40.,0.5),(75.,1.)] {let c=palette::Rgba {r:255,g:0,b:0,a};page.items.push(Item::ArtPath {layer:crate::wordart::ArtLayer {path:path.clone(),transform:[1.,0.,0.,1.,x,10.],paint:crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {top:0.,bottom:20.,start:c,end:c})}});}
+        let doc=PdfDoc {w:100.,h:40.,scale:1.,pages:vec![page]};
+        for renderer in [render,crate::pdf_portable::render] {let pdf=pureoffice_pdf::Pdf::open(renderer(&doc).unwrap()).unwrap();let bm=pdf.render(0,1.).unwrap();let pixel=|x:usize| {let i=(20*bm.width as usize+x)*4;&bm.rgba[i..i+3]};assert_eq!(pixel(15),[255,255,255]);assert_eq!(pixel(50)[0],255);assert!((125..=130).contains(&pixel(50)[1]));assert!((125..=130).contains(&pixel(50)[2]));assert_eq!(pixel(85),[255,0,0]);}
+    }
+
+    #[cfg(target_os="macos")]
+    #[test]
+    fn native_pdf_rejects_varying_gradient_endpoint_alpha() {
+        let mut path=tiny_skia::PathBuilder::new();path.move_to(0.,0.);path.line_to(20.,0.);path.line_to(20.,20.);path.line_to(0.,20.);path.close();let path=std::sync::Arc::new(path.finish().unwrap());let a=palette::Rgba {r:255,g:0,b:0,a:0.};let b=palette::Rgba {r:0,g:0,b:255,a:1.};
+        let doc=PdfDoc {w:40.,h:40.,scale:1.,pages:vec![PagePaint {size:None,items:vec![Item::ArtPath {layer:crate::wordart::ArtLayer {path,transform:[1.,0.,0.,1.,10.,10.],paint:crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {top:0.,bottom:20.,start:a,end:b})}}]}]};
+        assert_eq!(render(&doc).unwrap_err().kind(),std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn both_pdf_renderers_validate_nested_art_paths_and_transforms_before_output() {
+        let path=test_rect_path(0.,0.,20.,20.);let start=palette::Rgba {r:255,g:0,b:0,a:0.5};let same=palette::Rgba {r:0,g:0,b:255,a:0.5001};
+        let doc=PdfDoc {w:40.,h:40.,scale:1.,pages:vec![PagePaint {size:None,items:vec![Item::Transform {matrix:[1.,0.,0.,1.,2.,2.],items:vec![Item::Clip {x:0.,y:0.,w:30.,h:30.,items:vec![test_art(path.clone(),crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {top:0.,bottom:20.,start,end:same}))]}]}]}]};
+        let mut mismatch=doc.clone();let Item::Transform {items,..}=&mut mismatch.pages[0].items[0] else {panic!("transform expected")};let Item::Clip {items,..}=&mut items[0] else {panic!("clip expected")};let Item::ArtPath {layer}=&mut items[0] else {panic!("path expected")};if let crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {end,..})=&mut layer.paint {end.a=0.6;}
+        let mut invalid_layer=doc.clone();let Item::Transform {items,..}=&mut invalid_layer.pages[0].items[0] else {panic!("transform expected")};let Item::Clip {items,..}=&mut items[0] else {panic!("clip expected")};let Item::ArtPath {layer}=&mut items[0] else {panic!("path expected")};layer.transform[0]=f32::NAN;
+        let mut invalid_gradient=doc.clone();let Item::Transform {items,..}=&mut invalid_gradient.pages[0].items[0] else {panic!("transform expected")};let Item::Clip {items,..}=&mut items[0] else {panic!("clip expected")};let Item::ArtPath {layer}=&mut items[0] else {panic!("path expected")};if let crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {bottom,..})=&mut layer.paint {*bottom=0.;}
+        let nested_overflow=PdfDoc {w:40.,h:40.,scale:1.,pages:vec![PagePaint {size:None,items:vec![Item::Transform {matrix:[1e30,0.,0.,1.,0.,0.],items:vec![Item::Transform {matrix:[1e30,0.,0.,1.,0.,0.],items:vec![test_art(test_rect_path(1.,1.,20.,20.),crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Solid(palette::hex(0xFF0000))))]}]}]}]};
+        let mut invalid_scale=doc.clone();invalid_scale.scale=0.;let mut nonfinite_scale=doc.clone();nonfinite_scale.scale=f32::NAN;
+        for renderer in [render,crate::pdf_portable::render] {
+            assert!(renderer(&doc).is_ok());
+            for invalid in [&mismatch,&invalid_layer,&invalid_gradient,&nested_overflow,&invalid_scale,&nonfinite_scale] {assert_eq!(renderer(invalid).unwrap_err().kind(),std::io::ErrorKind::InvalidInput);}
+        }
+    }
+
+    #[test]
+    fn invalid_pdf_render_does_not_replace_an_existing_target() {
+        let path=std::env::temp_dir().join(format!("pureoffice-pdf-preserve-{}.pdf",uuid::Uuid::new_v4()));std::fs::write(&path,b"existing target").unwrap();let start=palette::Rgba {r:255,g:0,b:0,a:0.};let end=palette::Rgba {r:0,g:0,b:255,a:1.};let doc=PdfDoc {w:40.,h:40.,scale:1.,pages:vec![PagePaint {size:None,items:vec![test_art(test_rect_path(0.,0.,20.,20.),crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {top:0.,bottom:20.,start,end}))]}]};
+        assert_eq!(write(&doc,&path).unwrap_err().kind(),std::io::ErrorKind::InvalidInput);assert_eq!(std::fs::read(&path).unwrap(),b"existing target");std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn nested_page_transform_clip_scale_and_gradient_direction_are_preserved() {
+        let path=test_rect_path(-5.,-5.,30.,30.);let start=palette::Rgba {r:255,g:0,b:0,a:1.};let end=palette::Rgba {r:0,g:0,b:255,a:1.};
+        let mut layer=match test_art(path,crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {top:-5.,bottom:25.,start,end})) {Item::ArtPath {layer}=>layer,_=>unreachable!()};layer.transform=[1.,0.,0.,1.,0.,0.];
+        let doc=PdfDoc {w:36.,h:30.,scale:72./96.,pages:vec![PagePaint {size:None,items:vec![Item::Rect {x:0.,y:0.,w:48.,h:40.,fill:Some(palette::hex(0xFFFFFF)),stroke:None},Item::Transform {matrix:[1.,0.,0.,1.,8.,6.],items:vec![Item::Clip {x:0.,y:0.,w:20.,h:20.,items:vec![Item::ArtPath {layer}]}]}]}]};
+        for (name,renderer) in [("native",render as fn(&PdfDoc)->std::io::Result<Vec<u8>>),("portable",crate::pdf_portable::render)] {let bytes=renderer(&doc).unwrap();assert!(!bytes.windows(b"/Subtype /Image".len()).any(|w|w==b"/Subtype /Image"));let pdf=pureoffice_pdf::Pdf::open(bytes).unwrap();for density in [1u32,4] {let bm=pdf.render(0,density as f32*96./72.).unwrap();assert_eq!((bm.width,bm.height),(48*density,40*density),"{name} {density}x");let pixels=composite_rgba(&bm.rgba);let b=ink_bounds(&pixels,bm.width,bm.height).unwrap();for (got,want) in [(b[0],8*density),(b[1],6*density),(b[2],28*density),(b[3],26*density)] {assert!(got.abs_diff(want)<=1,"{name} {density}x clipped bounds {b:?}");}let pixel=|x:u32,y:u32|pixels[(y*bm.width+x) as usize];let top=pixel(18*density,7*density);let bottom=pixel(18*density,25*density);assert!(top[0]>top[2],"{name} {density}x top gradient {top:?}");assert!(bottom[2]>bottom[0],"{name} {density}x bottom gradient {bottom:?}");}}
+    }
+
+    #[test]
+    fn artpath_pdfs_contain_curve_and_shading_paints_without_image_xobjects() {
+        let mut path=tiny_skia::PathBuilder::new();path.move_to(3.,20.);path.cubic_to(3.,2.,30.,2.,30.,20.);path.line_to(30.,30.);path.line_to(3.,30.);path.close();let path=std::sync::Arc::new(path.finish().unwrap());let start=palette::Rgba {r:255,g:0,b:0,a:1.};let end=palette::Rgba {r:0,g:0,b:255,a:1.};
+        let doc=PdfDoc {w:36.,h:30.,scale:0.75,pages:vec![PagePaint {size:None,items:vec![test_art(path,crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {top:0.,bottom:30.,start,end}))]}]};
+        #[cfg(target_os="macos")]
+        let renderers=[("native",render as fn(&PdfDoc)->std::io::Result<Vec<u8>>,false),("portable",crate::pdf_portable::render,true)];
+        #[cfg(not(target_os="macos"))]
+        let renderers=[("portable-dispatch",render as fn(&PdfDoc)->std::io::Result<Vec<u8>>,true),("portable-direct",crate::pdf_portable::render,true)];
+        for (name,renderer,pattern) in renderers {let bytes=renderer(&doc).unwrap();assert!(!bytes.windows(b"/Subtype /Image".len()).any(|w|w==b"/Subtype /Image"),"{name}");assert!(bytes.windows(b"/ShadingType 2".len()).any(|w|w==b"/ShadingType 2"),"{name} has no axial shading object");let streams=decoded_pdf_streams(&bytes);assert!(has_pdf_operator(&streams,b"c"),"{name} has no PDF cubic curve operator");let applied=if pattern {bytes.windows(b"/PatternType 2".len()).any(|w|w==b"/PatternType 2")&&has_pdf_operator(&streams,b"scn")} else {has_pdf_operator(&streams,b"sh")};assert!(applied,"{name} has no applied PDF shading paint: {:?}",streams.iter().map(|s|String::from_utf8_lossy(s)).collect::<Vec<_>>());println!("PDF_VECTOR_EVIDENCE {name}: cubic=c shading={} image_xobjects=0",if pattern {"PatternType2/ShadingType2+scn"} else {"ShadingType2+sh"});}
+    }
+
+    #[test]
+    fn vector_wordart_matches_shared_raster_for_warps_and_effects() {
+        use crate::model::{WordArt,WordArtWarp};
+        let colors=crate::wordart::Colors {fill:palette::Rgba {r:25,g:80,b:170,a:0.85},gradient:Some(palette::Rgba {r:220,g:55,b:40,a:0.85}),outline:Some(palette::Rgba {r:25,g:25,b:35,a:0.9}),glow:Some(palette::Rgba {r:40,g:120,b:235,a:0.75}),shadow:palette::Rgba {r:0,g:0,b:0,a:0.4}};
+        let base=WordArt {font_size:32.,outline_width:2.,shadow:true,glow:Some(crate::model::ColorName("blue".into())),..Default::default()};let mut cases=Vec::new();
+        for warp in [WordArtWarp::CurveUp,WordArtWarp::CurveDown,WordArtWarp::Wave,WordArtWarp::Inflate,WordArtWarp::Deflate] {let(_,max)=warp.adjustment();cases.push((format!("{warp:?}-default"),WordArt {warp,..base.clone()},colors.clone()));cases.push((format!("{warp:?}-min"),WordArt {warp,warp_amount:Some(0.),..base.clone()},colors.clone()));cases.push((format!("{warp:?}-max"),WordArt {warp,warp_amount:Some(max),..base.clone()},colors.clone()));}
+        for shift in [-0.1,0.1] {cases.push((format!("Wave-shift-{shift}"),WordArt {warp:WordArtWarp::Wave,warp_shift:shift,..base.clone()},colors.clone()));}
+        let plain=WordArt {warp:WordArtWarp::None,shadow:false,outline:None,glow:None,..base.clone()};let plain_colors=crate::wordart::Colors {gradient:None,outline:None,glow:None,..colors.clone()};cases.push(("None-solid".into(),plain,plain_colors));
+        let none_effects=WordArt {warp:WordArtWarp::None,gradient:Some(crate::model::ColorName("red".into())),outline:Some(crate::model::ColorName("black".into())),glow:Some(crate::model::ColorName("blue".into())),shadow:true,..base.clone()};cases.push(("None-gradient-glow-outline-shadow".into(),none_effects,colors.clone()));
+        let mut worst=[(0f64,0f64,1f64,0u32);4];
+        for (label,art,colors) in cases {let(png,doc)=wordart_scene(&art,"Vector Office\n中文 42",&colors);let source=image::load_from_memory(&png).unwrap().into_rgba8();for (name,renderer) in [("native",render as fn(&PdfDoc)->std::io::Result<Vec<u8>>),("portable",crate::pdf_portable::render)] {let bytes=renderer(&doc).unwrap();assert!(!bytes.windows(b"/Subtype /Image".len()).any(|w|w==b"/Subtype /Image"),"{name} {label}");let pdf=pureoffice_pdf::Pdf::open(bytes).unwrap();for density in [1u32,4] {let w=160*density;let h=80*density;let expected=image::imageops::resize(&source,w,h,image::imageops::FilterType::Lanczos3);let expected=composite_rgba(expected.as_raw());let bm=pdf.render(0,density as f32*96./72.).unwrap();assert_eq!((bm.width,bm.height),(w,h),"{name} {label} {density}x");let actual=composite_rgba(&bm.rgba);let(mean,ink_mean,iou,bbox)=raster_error(&expected,&actual,w,h);let slot=if density==1 {0}else {1};worst[slot].0=worst[slot].0.max(mean);worst[slot].1=worst[slot].1.max(ink_mean);worst[slot].2=worst[slot].2.min(iou);worst[slot].3=worst[slot].3.max(bbox);assert!(mean<12.,"{name} {label} {density}x mean RGB error {mean:.3}");assert!(ink_mean<20.,"{name} {label} {density}x ink RGB error {ink_mean:.3}");assert!(iou>0.78,"{name} {label} {density}x ink IoU {iou:.4}");assert!(bbox<=density+1,"{name} {label} {density}x bbox delta {bbox}");}}}
+        println!("VECTOR_RASTER 1x max_mean={:.3} max_ink_mean={:.3} min_iou={:.4} max_bbox_delta={}; 4x max_mean={:.3} max_ink_mean={:.3} min_iou={:.4} max_bbox_delta={}",worst[0].0,worst[0].1,worst[0].2,worst[0].3,worst[1].0,worst[1].1,worst[1].2,worst[1].3);
     }
 
     fn fixture() -> PdfDoc {
