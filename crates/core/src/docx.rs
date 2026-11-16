@@ -11,7 +11,7 @@ pub(crate) mod import;
 mod omml;
 mod preserve;
 
-pub use import::{ImportDocx, ImportError, ImportOptions, import};
+pub use import::{ImportDocx, ImportError, ImportOptions, import, source_has_toc};
 pub use omml::{latex_to_omml, omml_to_latex};
 pub use preserve::{export_preserving, has_macros};
 
@@ -1930,7 +1930,7 @@ mod tests {
         let bytes = z.finish().unwrap().into_inner();
         let out = import(&bytes, &ImportOptions::default()).unwrap();
         assert_eq!(out.doc.title.text, "Foreign");
-        assert_eq!(out.doc.blocks[0].kind, BlockKind::Heading { level: 1, seq_auto: true });
+        assert_eq!(out.doc.blocks[0].kind, BlockKind::Heading { level: 1, seq_auto: false });
         assert_eq!(out.doc.blocks[1].kind, BlockKind::Bullet);
         assert_eq!(out.doc.blocks[2].kind, BlockKind::Ordered { seq: Some(1) });
         assert_eq!(out.doc.blocks[3].kind, BlockKind::Ordered { seq: None });

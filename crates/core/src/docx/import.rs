@@ -737,7 +737,7 @@ fn validate_revision_paragraph(p: &El, projected: &Para, imp: &Imp, part: &str) 
     let name = imp.styles.get(style).map(|style| style.name.as_str()).unwrap_or_default();
     let id = style.to_lowercase();
     if id == "title" || name == "title" { return Err(unsupported("title paragraphs do not retain ordinary editable block semantics")); }
-    if id.starts_with("toc") || name.starts_with("toc ") || name.contains("table of contents") || name == "目录标题" {
+    if is_toc_style(&id, name) {
         return Err(unsupported("TOC paragraphs are skipped by the importer"));
     }
     if id == "code" || name == "code" { return Err(unsupported("code paragraphs merge runs into a block without tracked-text semantics")); }
@@ -968,6 +968,199 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         doc.blocks.push(Block::text(""));
     }
     Ok(ImportDocx { doc, page, missing: imp.missing, warnings: imp.warnings, extra_sections })
+}
+
+#[derive(Default)]
+struct TocComplexField {
+    instruction: String,
+    in_result: bool,
+    valid: bool,
+}
+
+fn word_element(el: &El, local: &str) -> bool {
+    is_wordprocessing_namespace(&el.namespace_uri) && el.name.rsplit(':').next() == Some(local)
+}
+
+fn word_attribute<'a>(el: &'a El, scope: &FieldNamespaceScope, local: &str) -> Result<Option<&'a str>, ImportError> {
+    let mut value = None;
+    for (raw, candidate) in &el.attrs {
+        if scope.expanded_attribute(raw).is_some_and(|(namespace, name)| is_wordprocessing_namespace(namespace) && name == local) {
+            if value.is_some() {
+                return Err(ImportError::Malformed(format!("duplicate WordprocessingML attribute {local}")));
+            }
+            value = Some(candidate.as_str());
+        }
+    }
+    Ok(value)
+}
+
+fn toc_instruction(instruction: &str) -> bool {
+    instruction.split_ascii_whitespace().next().is_some_and(|token| token.eq_ignore_ascii_case("TOC"))
+}
+
+fn source_style_names(package: &pureoffice_opc::Package, main: &str) -> Result<FxHashMap<String, String>, ImportError> {
+    let styles_part = package.rels(main).into_iter().find(|r| r.short_kind() == "styles").map(|r| r.target).unwrap_or_else(|| "word/styles.xml".into());
+    let Some(xml) = package.text(&styles_part) else { return Ok(FxHashMap::default()) };
+    let dom = parse_dom(&xml).map_err(|e| ImportError::Malformed(format!("{styles_part}: {e}")))?;
+    let root = dom.iter().find_map(Node::el).filter(|root| word_element(root, "styles"))
+        .ok_or_else(|| ImportError::Malformed(format!("{styles_part}: missing WordprocessingML styles root")))?;
+    let root_scope = FieldNamespaceScope::default().nested(root);
+    let mut names = FxHashMap::default();
+    for style in root.children.iter().filter_map(Node::el).filter(|style| word_element(style, "style")) {
+        let style_scope = root_scope.nested(style);
+        let Some(id) = word_attribute(style, &style_scope, "styleId")? else { continue };
+        let name = style.children.iter().filter_map(Node::el).find(|child| word_element(child, "name")).map(|name| {
+            let name_scope = style_scope.nested(name);
+            word_attribute(name, &name_scope, "val").map(|value| value.unwrap_or_default().to_lowercase())
+        }).transpose()?.unwrap_or_default();
+        names.insert(id.to_string(), name);
+    }
+    Ok(names)
+}
+
+fn sdt_has_toc_gallery(sdt: &El, parent_scope: &FieldNamespaceScope) -> Result<bool, ImportError> {
+    let sdt_scope = parent_scope.nested(sdt);
+    for properties in sdt.children.iter().filter_map(Node::el).filter(|el| word_element(el, "sdtPr")) {
+        let properties_scope = sdt_scope.nested(properties);
+        for object in properties.children.iter().filter_map(Node::el).filter(|el| word_element(el, "docPartObj")) {
+            let object_scope = properties_scope.nested(object);
+            for gallery in object.children.iter().filter_map(Node::el).filter(|el| word_element(el, "docPartGallery")) {
+                let gallery_scope = object_scope.nested(gallery);
+                if word_attribute(gallery, &gallery_scope, "val")?.is_some_and(|value| value.trim().eq_ignore_ascii_case("Table of Contents")) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn paragraph_uses_toc_style(p: &El, parent_scope: &FieldNamespaceScope, names: &FxHashMap<String, String>) -> Result<bool, ImportError> {
+    let p_scope = parent_scope.nested(p);
+    let Some(properties) = p.children.iter().filter_map(Node::el).find(|el| word_element(el, "pPr")) else { return Ok(false) };
+    let properties_scope = p_scope.nested(properties);
+    let Some(style) = properties.children.iter().filter_map(Node::el).find(|el| word_element(el, "pStyle")) else { return Ok(false) };
+    let style_scope = properties_scope.nested(style);
+    let id = word_attribute(style, &style_scope, "val")?.unwrap_or_default();
+    let name = names.get(id).map(String::as_str).unwrap_or_default();
+    Ok(is_toc_style(id, name))
+}
+
+struct SourceTocDetector<'a> {
+    part: &'a str,
+    style_names: &'a FxHashMap<String, String>,
+    found: bool,
+}
+
+impl SourceTocDetector<'_> {
+    fn opaque_boundary(fields: &mut [TocComplexField]) {
+        if let Some(field) = fields.last_mut().filter(|field| !field.in_result && !toc_instruction(&field.instruction)) {
+            field.valid = false;
+        }
+    }
+
+    fn complex_field_char(&mut self, el: &El, scope: &FieldNamespaceScope, fields: &mut Vec<TocComplexField>, strict: bool) -> Result<(), ImportError> {
+        match complex_field_char(el, scope) {
+            ComplexFieldChar::Begin => {
+                if let Some(parent) = fields.last_mut().filter(|field| !field.in_result) { parent.valid = false; }
+                fields.push(TocComplexField { valid: true, ..Default::default() });
+            }
+            ComplexFieldChar::Separate => {
+                let Some(field) = fields.last_mut() else {
+                    if strict { return Err(ImportError::Unsupported(format!("{}: unmatched complex-field separator", self.part))); }
+                    return Ok(());
+                };
+                if !field.in_result && field.valid && toc_instruction(&field.instruction) { self.found = true; }
+                field.in_result = true;
+            }
+            ComplexFieldChar::End => {
+                let Some(field) = fields.pop() else {
+                    if strict { return Err(ImportError::Unsupported(format!("{}: unmatched complex-field end", self.part))); }
+                    return Ok(());
+                };
+                if !field.in_result && field.valid && toc_instruction(&field.instruction) { self.found = true; }
+            }
+            ComplexFieldChar::Unknown => {}
+        }
+        Ok(())
+    }
+
+    fn element(&mut self, el: &El, parent_scope: &FieldNamespaceScope, fields: &mut Vec<TocComplexField>, strict: bool) -> Result<(), ImportError> {
+        if self.found { return Ok(()); }
+        if !is_wordprocessing_namespace(&el.namespace_uri) {
+            Self::opaque_boundary(fields);
+            return Ok(());
+        }
+        if word_element(el, "txbxContent") {
+            Self::opaque_boundary(fields);
+            return Ok(());
+        }
+        let scope = parent_scope.nested(el);
+        if word_element(el, "sdt") && sdt_has_toc_gallery(el, parent_scope)? {
+            self.found = true;
+            return Ok(());
+        }
+        if word_element(el, "fldSimple") && word_attribute(el, &scope, "instr")?.is_some_and(toc_instruction) {
+            self.found = true;
+            return Ok(());
+        }
+        if word_element(el, "p") && paragraph_uses_toc_style(el, parent_scope, self.style_names)? {
+            self.found = true;
+            return Ok(());
+        }
+        if word_element(el, "tc") {
+            if let Some(field) = fields.last_mut().filter(|field| !field.in_result) { field.valid = false; }
+            let mut cell_fields = Vec::new();
+            self.children(el, &scope, &mut cell_fields, false)?;
+            return Ok(());
+        }
+        if word_element(el, "fldChar") {
+            self.complex_field_char(el, &scope, fields, strict)?;
+            return Ok(());
+        }
+        if el.name.rsplit(':').next() == Some("instrText") {
+            if word_element(el, "instrText") {
+                if let Some(field) = fields.last_mut().filter(|field| !field.in_result && field.valid) {
+                    for child in &el.children {
+                        if let Node::Text(text) = child { field.instruction.push_str(text); }
+                    }
+                }
+            } else if let Some(field) = fields.last_mut().filter(|field| !field.in_result) {
+                field.valid = false;
+            }
+            return Ok(());
+        }
+        self.children(el, &scope, fields, strict)
+    }
+
+    fn children(&mut self, el: &El, scope: &FieldNamespaceScope, fields: &mut Vec<TocComplexField>, strict: bool) -> Result<(), ImportError> {
+        for child in el.children.iter().filter_map(Node::el) {
+            self.element(child, scope, fields, strict)?;
+            if self.found { break; }
+        }
+        Ok(())
+    }
+}
+
+pub fn source_has_toc(package: &pureoffice_opc::Package) -> Result<bool, ImportError> {
+    let main = package.main_part().unwrap_or_else(|| "word/document.xml".into());
+    let xml = package.text(&main).ok_or_else(|| ImportError::Malformed(format!("{main}: missing main document part")))?;
+    let dom = parse_dom(&xml).map_err(|e| ImportError::Malformed(format!("{main}: {e}")))?;
+    let root = dom.iter().find_map(Node::el).filter(|root| word_element(root, "document"))
+        .ok_or_else(|| ImportError::Malformed(format!("{main}: missing WordprocessingML document root")))?;
+    let root_scope = FieldNamespaceScope::default().nested(root);
+    let mut bodies = root.children.iter().filter_map(Node::el).filter(|el| word_element(el, "body"));
+    let body = bodies.next()
+        .ok_or_else(|| ImportError::Malformed(format!("{main}: missing WordprocessingML body")))?;
+    if bodies.next().is_some() { return Err(ImportError::Malformed(format!("{main}: multiple WordprocessingML body elements"))); }
+    let body_scope = root_scope.nested(body);
+    let style_names = source_style_names(package, &main)?;
+    let mut detector = SourceTocDetector { part: &main, style_names: &style_names, found: false };
+    let mut fields = Vec::new();
+    detector.children(body, &body_scope, &mut fields, true)?;
+    if detector.found { return Ok(true); }
+    if !fields.is_empty() { return Err(ImportError::Unsupported(format!("{main}: unclosed complex field prevents TOC detection"))); }
+    Ok(false)
 }
 
 // ---------- tiny DOM (same shape as docxml's) ----------
@@ -2762,16 +2955,15 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         if doc.title.text.trim().is_empty() {
                             doc.title = p.text;
                         } else {
-                            doc.blocks.push(Block::new(BlockKind::Heading { level: 1, seq_auto: true }, p.text));
+                            doc.blocks.push(Block::new(BlockKind::Heading { level: 1, seq_auto: false }, p.text));
                         }
                     }
                     K::Caption => caption = Some(p.text.plain_text()),
                     K::Heading(level) => {
                         flush_quote(&mut doc, &mut quote);
-                        // Baked numbering stays literal (seq_auto on would
-                        // double it); unbaked headings auto-number as before
-                        // and keep stripping our own exported prefix.
-                        let mut b = Block::new(BlockKind::Heading { level, seq_auto: !p.baked }, if p.baked { p.text } else { strip_number(p.text) });
+                        let seq_auto = !p.baked && number_prefix_end(&p.text.text) > 0;
+                        let text = if seq_auto { strip_number(p.text) } else { p.text };
+                        let mut b = Block::new(BlockKind::Heading { level, seq_auto }, text);
                         b.align = p.align;
                         b.bg = p.bg;
                         doc.blocks.push(b);
@@ -2885,7 +3077,7 @@ fn classify(imp: &Imp, p: &Para) -> K {
     if id == "title" || name == "title" {
         return K::Title;
     }
-    if id.starts_with("toc") || name.starts_with("toc ") || name.contains("table of contents") || name == "目录标题" {
+    if is_toc_style(&id, &name) {
         return K::Skip;
     }
     if p.num.is_some() {
@@ -2918,6 +3110,12 @@ fn classify(imp: &Imp, p: &Para) -> K {
         return K::Todo(false);
     }
     K::Text
+}
+
+fn is_toc_style(id: &str, name: &str) -> bool {
+    let id = id.to_lowercase();
+    let name = name.to_lowercase();
+    id.starts_with("toc") || name.starts_with("toc ") || name.contains("table of contents") || name == "目录标题"
 }
 
 fn list_block(imp: &mut Imp, p: &Para) -> Block {
@@ -3207,6 +3405,110 @@ mod revision_import_preflight_tests {
         }
         package.set_rels(main_path, &relationships);
         package.write()
+    }
+
+    #[test]
+    fn source_toc_detector_recognizes_sdt_simple_and_split_complex_fields() {
+        let sdt = wml(r#"<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt>"#);
+        let simple = wml(r#"<w:p><w:fldSimple w:instr=" TOC \o &quot;1-3&quot; "><w:r><w:t>Contents</w:t></w:r></w:fldSimple></w:p>"#);
+        let complex = wml(r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TO</w:instrText></w:r></w:p><w:p><w:r><w:instrText>C \o &quot;1-3&quot; </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Contents</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#);
+        for xml in [sdt, simple, complex] {
+            let package = Package::read(&raw_docx(&xml)).unwrap();
+            assert!(source_has_toc(&package).unwrap());
+        }
+        let default_namespace = format!(r#"<document xmlns="{WORD_NS}" xmlns:w="{WORD_NS}"><body><sdt><sdtPr><docPartObj><docPartGallery w:val="Table of Contents"/></docPartObj></sdtPr></sdt></body></document>"#);
+        assert!(source_has_toc(&Package::read(&raw_docx(&default_namespace)).unwrap()).unwrap());
+        let strict = format!(r#"<s:document xmlns:s="{STRICT_WORD_NS}"><s:body><s:fldSimple s:instr="toc \h"/></s:body></s:document>"#);
+        assert!(source_has_toc(&Package::read(&raw_docx(&strict)).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn source_toc_detector_uses_main_and_related_styles_and_only_used_styles() {
+        let main = format!(r#"<d:document xmlns:d="{WORD_NS}"><d:body><d:p><d:pPr><d:pStyle d:val="CustomContents"/></d:pPr><d:r><d:t>Contents</d:t></d:r></d:p></d:body></d:document>"#);
+        let styles = format!(r#"<q:styles xmlns:q="{WORD_NS}"><q:style q:styleId="CustomContents"><q:name q:val="Table of Contents"/></q:style></q:styles>"#);
+        let bytes = related_docx("custom/document.xml", &main, &[("styles", "custom/styles.xml", &styles)]);
+        assert!(source_has_toc(&Package::read(&bytes).unwrap()).unwrap());
+
+        let main = wml("<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Heading</w:t></w:r></w:p>");
+        let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:styleId="TOC1"><w:name w:val="TOC 1"/></w:style></w:styles>"#);
+        let mut package = Package::read(&raw_docx(&main)).unwrap();
+        package.put("word/styles.xml", styles.into_bytes(), None);
+        assert!(!source_has_toc(&Package::read(&package.write()).unwrap()).unwrap());
+
+        let main = format!(r#"<q:document xmlns:q="{WORD_NS}"><q:body><q:p><q:pPr><q:pStyle q:val="NamedStyle"/></q:pPr></q:p></q:body></q:document>"#);
+        let styles = format!(r#"<q:styles xmlns:q="{WORD_NS}"><q:style q:styleId="NamedStyle"><q:name q:val="TOC Index"/></q:style></q:styles>"#);
+        let mut package = Package::new();
+        package.put("word/document.xml", main.into_bytes(), None);
+        package.put("word/styles.xml", styles.into_bytes(), None);
+        assert!(source_has_toc(&package).unwrap());
+
+        let legacy = wml(r#"<w:p><w:pPr><w:pStyle w:val="TOCWhatever"/></w:pPr><w:r><w:t>legacy skip</w:t></w:r></w:p>"#);
+        let package = Package::read(&raw_docx(&legacy)).unwrap();
+        assert!(source_has_toc(&package).unwrap());
+        let imported = super::import(&package.write(), &ImportOptions::default()).unwrap();
+        assert_eq!(imported.doc.blocks.len(), 1);
+        assert!(matches!(&imported.doc.blocks[0].kind, BlockKind::Text));
+        assert!(imported.doc.blocks[0].text.is_empty());
+    }
+
+    #[test]
+    fn source_toc_detector_ignores_non_toc_and_foreign_signals() {
+        let bodies = [
+            r#"<w:p><w:r><w:t>Table of Contents</w:t></w:r></w:p>"#,
+            r#"<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Bibliography"/></w:docPartObj></w:sdtPr></w:sdt>"#,
+            r#"<w:p><w:fldSimple w:instr="PAGE"/></w:p>"#,
+            r#"<w:p><w:fldSimple w:instr="PAGEREF _Toc1"/></w:p>"#,
+            r#"<w:p><w:fldSimple w:instr="TOCFOO \o"/></w:p>"#,
+            r#"<w:p><w:fldSimple w:instr="HYPERLINK \l &quot;TOC&quot;"/></w:p>"#,
+            r#"<w:p><w:r><w:instrText>TOC</w:instrText></w:r></w:p>"#,
+            r#"<w:sdt><w:sdtPr><w:docPartObj><f:docPartGallery xmlns:f="urn:foreign" f:val="Table of Contents"/></w:docPartObj></w:sdtPr></w:sdt>"#,
+            r#"<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery xmlns:f="urn:foreign" f:val="Table of Contents"/></w:docPartObj></w:sdtPr></w:sdt>"#,
+            r#"<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery val="Table of Contents"/></w:docPartObj></w:sdtPr></w:sdt>"#,
+            r#"<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery xmlns:w="urn:foreign" w:val="Table of Contents"/></w:docPartObj></w:sdtPr></w:sdt>"#,
+            r#"<w:sdt><w:sdtPr><w:docPartObj><u:docPartGallery u:val="Table of Contents"/></w:docPartObj></w:sdtPr></w:sdt>"#,
+            r#"<w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:instrText>TO</w:instrText><w:fldChar w:fldCharType="begin"/><w:instrText>C</w:instrText><w:fldChar w:fldCharType="separate"/><w:t>nested result</w:t><w:fldChar w:fldCharType="end"/><w:instrText> \\o</w:instrText><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/></w:p>"#,
+            r#"<w:p><w:fldChar w:fldCharType="begin"/><w:instrText>TO</w:instrText><f:instrText xmlns:f="urn:foreign">C</f:instrText><w:instrText> \\o</w:instrText><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:fldChar w:fldCharType="begin"/><w:instrText>TO</w:instrText></w:p></w:tc><w:tc><w:p><w:instrText>C \\o</w:instrText><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:fldChar w:fldCharType="begin"/><w:instrText>TO</w:instrText></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>unrelated cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:instrText>C \\o</w:instrText><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/></w:p>"#,
+        ];
+        for (index, body) in bodies.into_iter().enumerate() {
+            let package = Package::read(&raw_docx(&wml(body))).unwrap();
+            assert!(!source_has_toc(&package).unwrap(), "case {index}");
+        }
+    }
+
+    #[test]
+    fn source_toc_detector_isolates_textbox_story_fields() {
+        let split_body_field = wml(r#"<w:p><w:fldChar w:fldCharType="begin"/><w:instrText>TO</w:instrText><w:drawing><w:txbxContent><w:p><w:instrText>C</w:instrText></w:p></w:txbxContent></w:drawing><w:fldChar w:fldCharType="separate"/><w:t>cached</w:t><w:fldChar w:fldCharType="end"/></w:p>"#);
+        let package = Package::read(&raw_docx(&split_body_field)).unwrap();
+        assert!(!source_has_toc(&package).unwrap(), "textbox instruction must not complete a body field");
+
+        let body_field_with_textbox_field = wml(r#"<w:p><w:fldChar w:fldCharType="begin"/><w:instrText>TOC</w:instrText><w:drawing><w:txbxContent><w:p><w:fldChar w:fldCharType="begin"/><w:instrText>PAGE</w:instrText><w:fldChar w:fldCharType="separate"/><w:t>1</w:t><w:fldChar w:fldCharType="end"/></w:p></w:txbxContent></w:drawing><w:fldChar w:fldCharType="separate"/><w:t>Contents</w:t><w:fldChar w:fldCharType="end"/></w:p>"#);
+        let package = Package::read(&raw_docx(&body_field_with_textbox_field)).unwrap();
+        assert!(source_has_toc(&package).unwrap(), "textbox field must not invalidate a body TOC field");
+
+        let textbox_toc = wml(r#"<w:p><w:drawing><w:txbxContent><w:p><w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr></w:sdt></w:p></w:txbxContent></w:drawing></w:p>"#);
+        let package = Package::read(&raw_docx(&textbox_toc)).unwrap();
+        assert!(!source_has_toc(&package).unwrap(), "textbox TOC is not a body regeneration intent");
+
+        let foreign_instruction = wml(r#"<w:p><w:fldChar w:fldCharType="begin"/><w:instrText>TO</w:instrText><f:opaque xmlns:f="urn:foreign"><w:instrText>C</w:instrText></f:opaque><w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/></w:p>"#);
+        let package = Package::read(&raw_docx(&foreign_instruction)).unwrap();
+        assert!(!source_has_toc(&package).unwrap(), "foreign instruction must not complete a body field");
+    }
+
+    #[test]
+    fn source_toc_detector_fails_closed_for_malformed_main_xml_and_unclosed_body_field() {
+        for xml in [
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>",
+            r#"<f:document xmlns:f="urn:foreign"><f:body/></f:document>"#,
+        ] {
+            assert!(matches!(source_has_toc(&Package::read(&raw_docx(xml)).unwrap()), Err(ImportError::Malformed(_))));
+        }
+        let multiple_bodies = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body/><w:body><w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr></w:sdt></w:body></w:document>"#);
+        assert!(matches!(source_has_toc(&Package::read(&raw_docx(&multiple_bodies)).unwrap()), Err(ImportError::Malformed(_))));
+        let unclosed = wml(r#"<w:p><w:fldChar w:fldCharType="begin"/><w:instrText>TOC</w:instrText></w:p>"#);
+        assert!(matches!(source_has_toc(&Package::read(&raw_docx(&unclosed)).unwrap()), Err(ImportError::Unsupported(_))));
     }
 
     fn revision_test_package_with_image(bytes: &[u8]) -> Vec<u8> {
@@ -4114,13 +4416,43 @@ mod revision_import_preflight_tests {
             let bytes = export(&doc, &Options::default()).bytes;
             let imported = super::import(&bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("{label}: {error}"));
             let block = &imported.doc.blocks[0];
-            let expected_kind = if label == "heading-manual" { BlockKind::Heading { level: 2, seq_auto: true } } else { kind.clone() };
+            let expected_kind = kind.clone();
             assert_eq!(block.kind, expected_kind, "{label}");
             assert_eq!(block.text.text, text.text, "{label}");
             let expected = expected_revision_import_text(&text, &kind);
             assert_eq!(charwise_marks(&block.text), charwise_marks(&expected), "{label}");
             assert!(block.text.runs.iter().all(|run| run.marks.tracked.is_none()), "{label}");
         }
+    }
+
+    #[test]
+    fn heading_plain_preserve() {
+        for level in 1..=3 {
+            let mut text = RichText::default();
+            text.push("Plain ", Marks { bold: true, ..Default::default() });
+            text.push("heading", Marks { italic: true, underline: true, ..Default::default() });
+            let kind = BlockKind::Heading { level, seq_auto: false };
+            let bytes = export(&Document { blocks: vec![Block::new(kind.clone(), text.clone())], ..Default::default() }, &Options::default()).bytes;
+            let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+            assert_eq!(imported.doc.blocks[0].kind, kind, "level {level}");
+            assert_eq!(imported.doc.blocks[0].text, text, "level {level}");
+        }
+    }
+
+    #[test]
+    fn repeated_title_heading_stays_literal_and_nonautomatic() {
+        let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Document title</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>2. Repeated literal</w:t></w:r></w:p></w:body></w:document>"#);
+        let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:styleId="Title"><w:name w:val="Title"/></w:style></w:styles>"#);
+        let bytes = related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]);
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(imported.doc.title.text, "Document title");
+        assert_eq!(imported.doc.blocks[0].kind, BlockKind::Heading { level: 1, seq_auto: false });
+        assert_eq!(imported.doc.blocks[0].text.text, "2. Repeated literal");
+        let exported = export(&imported.doc, &Options::default()).bytes;
+        let package = Package::read(&exported).unwrap();
+        let xml = package.text(&package.main_part().unwrap()).unwrap();
+        assert!(xml.contains("2. Repeated literal"));
+        assert!(!xml.contains("1. 2. Repeated literal"));
     }
 
     #[test]
@@ -4155,7 +4487,7 @@ mod revision_import_preflight_tests {
                 assert_eq!(tracked[0].author, "R0 revision test", "{label} {edit:?}");
                 assert!(!tracked[0].id.is_empty() && !tracked[0].date.is_empty(), "{label} {edit:?}");
 
-                let expected_kind = if label == "heading-manual" { BlockKind::Heading { level: 2, seq_auto: true } } else { kind.clone() };
+                let expected_kind = kind.clone();
                 let mut current = core.doc.clone();
                 for pass in 0..2 {
                     let saved = export_preserving(&current, &Options::default(), Some(&source), FileKind::Docx).unwrap();
