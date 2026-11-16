@@ -36,6 +36,21 @@ pub enum ElbowAxis { Horizontal,Vertical }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ConnectionRoute { pub edge:Connection,pub axis:ElbowAxis }
 
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub(crate) struct RoutedGeometry { pub axis:ElbowAxis,pub source_site:usize,pub target_site:usize,points:[(f64,f64);4] }
+impl RoutedGeometry {
+    pub(crate) fn points_f64(self)->Vec<(f64,f64)>{self.points.to_vec()}
+    pub(crate) fn points_f32(self)->Vec<(f32,f32)>{let mut points=Vec::with_capacity(4);for (x,y) in self.points{push_path_point(&mut points,(x as f32,y as f32));}points}
+    pub(crate) fn integer_points(self,start:(i64,i64),end:(i64,i64))->Option<Vec<(i64,i64)>>{
+        let midpoint=|a:i64,b:i64|a.checked_add(b)?.checked_div(2);
+        let full=match self.axis{
+            ElbowAxis::Horizontal=>{let x=midpoint(start.0,end.0)?;[start,(x,start.1),(x,end.1),end]},
+            ElbowAxis::Vertical=>{let y=midpoint(start.1,end.1)?;[start,(start.0,y),(end.0,y),end]},
+        };
+        let mut points=full.to_vec();points.dedup();Some(points)
+    }
+}
+
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum Style { #[default] Flat,Outline,Shadow }
 impl Style {
@@ -273,29 +288,40 @@ impl SmartArt {
         }).collect()
     }
 
+    fn precise_frame_edges(frame:Frame)->Option<(f64,f64,f64,f64)>{
+        if !frame.valid(){return None;}
+        let (left,top,width,height)=(frame.x as f64,frame.y as f64,frame.w as f64,frame.h as f64);
+        let right=if frame.x+frame.w==1.0{1.0}else{left+width};let bottom=if frame.y+frame.h==1.0{1.0}else{top+height};
+        (right.is_finite()&&bottom.is_finite()&&right>=left&&bottom>=top&&right<=1.0&&bottom<=1.0).then_some((left,top,right,bottom))
+    }
+
+    pub(crate) fn routed_geometry(&self,edge:Connection,axis:ElbowAxis)->Option<RoutedGeometry>{
+        let source=self.nodes.iter().find(|node|node.id==edge.source)?.frame.or_else(||self.nodes.iter().position(|node|node.id==edge.source).and_then(|index|self.boxes().get(index).copied().map(|(x,y,w,h)|Frame::new(x,y,w,h))))?;
+        let target=self.nodes.iter().find(|node|node.id==edge.target)?.frame.or_else(||self.nodes.iter().position(|node|node.id==edge.target).and_then(|index|self.boxes().get(index).copied().map(|(x,y,w,h)|Frame::new(x,y,w,h))))?;
+        let (sx,sy,sr,sb)=Self::precise_frame_edges(source)?;let(tx,ty,tr,tb)=Self::precise_frame_edges(target)?;
+        let (scx,scy)=((sx+sr)/2.,(sy+sb)/2.);let(tcx,tcy)=((tx+tr)/2.,(ty+tb)/2.);
+        let (source_site,target_site,points)=match axis{
+            ElbowAxis::Horizontal=>{
+                let right=tcx>scx||(tcx==scx&&edge.source<edge.target);
+                let (start,end,sites)=if right{((sr,scy),(tx,tcy),(3,1))}else{((sx,scy),(tr,tcy),(1,3))};
+                let mid=(start.0+end.0)/2.;(sites.0,sites.1,[start,(mid,start.1),(mid,end.1),end])
+            }
+            ElbowAxis::Vertical=>{
+                let bottom=tcy>scy||(tcy==scy&&edge.source<edge.target);
+                let (start,end,sites)=if bottom{((scx,sb),(tcx,ty),(2,0))}else{((scx,sy),(tcx,tb),(0,2))};
+                let mid=(start.1+end.1)/2.;(sites.0,sites.1,[start,(start.0,mid),(end.0,mid),end])
+            }
+        };
+        Some(RoutedGeometry{axis,source_site,target_site,points})
+    }
+
     pub fn connector_paths(&self)->Vec<Vec<(f32,f32)>>{
-        let edges=self.edge_ids();let straight=self.connectors();let boxes=self.boxes();let mut paths=Vec::with_capacity(edges.len());
+        let edges=self.edge_ids();let straight=self.connectors();let mut paths=Vec::with_capacity(edges.len());
         for (edge,(from,to)) in edges.into_iter().zip(straight){
             let route=self.routes.binary_search_by_key(&(edge.source,edge.target),|route|(route.edge.source,route.edge.target)).ok().map(|index|self.routes[index].axis);
             let mut path=Vec::with_capacity(4);
             if let Some(axis)=route {
-                let Some(source)=self.nodes.iter().position(|node|node.id==edge.source).and_then(|index|boxes.get(index).copied()) else { continue };
-                let Some(target)=self.nodes.iter().position(|node|node.id==edge.target).and_then(|index|boxes.get(index).copied()) else { continue };
-                let (sx,sy,sw,sh)=source;let (tx,ty,tw,th)=target;
-                match axis {
-                    ElbowAxis::Horizontal=>{
-                        let source_center=sx+sw/2.;let target_center=tx+tw/2.;
-                        let right=target_center>source_center||(target_center==source_center&&edge.source<edge.target);
-                        let (a,b)=if right{((sx+sw,sy+sh/2.),(tx,ty+th/2.))}else{((sx,sy+sh/2.),(tx+tw,ty+th/2.))};
-                        let mid=(a.0+b.0)/2.;push_path_point(&mut path,a);push_path_point(&mut path,(mid,a.1));push_path_point(&mut path,(mid,b.1));push_path_point(&mut path,b);
-                    }
-                    ElbowAxis::Vertical=>{
-                        let source_center=sy+sh/2.;let target_center=ty+th/2.;
-                        let bottom=target_center>source_center||(target_center==source_center&&edge.source<edge.target);
-                        let (a,b)=if bottom{((sx+sw/2.,sy+sh),(tx+tw/2.,ty))}else{((sx+sw/2.,sy),(tx+tw/2.,ty+th))};
-                        let mid=(a.1+b.1)/2.;push_path_point(&mut path,a);push_path_point(&mut path,(a.0,mid));push_path_point(&mut path,(b.0,mid));push_path_point(&mut path,b);
-                    }
-                }
+                let Some(geometry)=self.routed_geometry(edge,axis) else {continue};path=geometry.points_f32();
             }else{push_path_point(&mut path,from);push_path_point(&mut path,to);}
             paths.push(path);
         }
