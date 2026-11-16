@@ -3840,6 +3840,64 @@ mod ime_tests {
     }
 
     #[gpui::test]
+    fn writer_formal_xml_default_page_setup_enter_preserves_state_and_redo(cx: &mut TestAppContext) {
+        cx.update(dialogs::bind_keys);
+        let fixture_bytes = include_bytes!("../../crates/core/tests/fixtures/writer-formal-page-setup.xml");
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let fixture_path = std::env::temp_dir().join(format!("pureoffice-writer-formal-page-setup-{}-{nonce}.xml", std::process::id()));
+        std::fs::write(&fixture_path, fixture_bytes).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::from_open(
+            &crate::office::DocOpen::File(fixture_path.clone()), window, cx,
+        ));
+        std::fs::remove_file(&fixture_path).unwrap();
+        let (initial_doc, initial_page, redo_doc) = view.update(cx, |view, _| {
+            let body_id = view.core.doc.blocks.iter().find_map(|block| {
+                view.core.text_of(block.id)
+                    .filter(|text| text.text.contains("BACKGROUND PR8 FORMAL DOC"))
+                    .map(|_| block.id)
+            }).expect("original FormalFixture.xml body must be loaded");
+            let initial_doc = view.core.doc.clone();
+            let initial_page = view.core.page_state().clone();
+            assert_eq!(view.page_setup().paper, crate::page::Paper::A4);
+            assert!(view.page_setup().portrait);
+            assert_eq!(view.page_setup().margins.left, 120.);
+            assert_eq!(view.page_setup().margins.right, 120.);
+            assert_eq!(initial_page.custom_paper_mm(), None);
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+
+            let offset = view.core.text_of(body_id).unwrap().text.len();
+            view.core.sel = Selection::caret(Pos::new(body_id, offset));
+            view.core.insert_text("redo marker");
+            let redo_doc = view.core.doc.clone();
+            assert!(view.core.undo());
+            assert_eq!(view.core.doc, initial_doc);
+            view.core.dirty = false;
+            view.dirty_flag.set(false);
+            (initial_doc, initial_page, redo_doc)
+        });
+        cx.simulate_resize(size(px(2200.), px(1000.)));
+        cx.update(|window, app| window.draw(app).clear());
+
+        cx.update(|window, app| view.update(app, |view, cx| view.open_page_setup(window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, app| window.draw(app).clear());
+        view.update(cx, |view, cx| {
+            assert!(view.dialogs.read(cx).active.is_none());
+            assert_eq!(view.core.doc, initial_doc);
+            assert_eq!(view.core.page_state(), &initial_page);
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+            assert!(view.core.redo(), "unmodified PageSetup confirmation must preserve the redo entry");
+            assert_eq!(view.core.doc, redo_doc);
+            assert!(view.core.undo());
+            assert_eq!(view.core.doc, initial_doc);
+        });
+    }
+
+    #[gpui::test]
     fn writer_zero_margin_page_setup_enter_is_rejected_without_history(cx: &mut TestAppContext) {
         cx.update(dialogs::bind_keys);
         let mut setup = PageSetup::default();
