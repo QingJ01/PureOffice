@@ -77,6 +77,9 @@ pub struct TextField {
     marked: Option<Range<usize>>,
     placeholder: SharedString,
     cache: LayoutCache,
+    scroll: ScrollHandle,
+    scroll_caret_pending: bool,
+    scroll_caret_generation: u64,
     id: BlockId,
     pub size: f32,
     pub line_height: f32,
@@ -85,6 +88,7 @@ pub struct TextField {
     pub align: Align,
     /// Wrap long text onto more lines instead of scrolling it.
     pub wrap: bool,
+    pub scroll_y: bool,
     /// Enter and pasted newlines insert line breaks; Up/Down move by line.
     pub multiline: bool,
     pub mono: bool,
@@ -123,6 +127,9 @@ impl TextField {
             marked: None,
             placeholder: placeholder.into(),
             cache: Default::default(),
+            scroll: ScrollHandle::new(),
+            scroll_caret_pending: false,
+            scroll_caret_generation: 0,
             id: BlockId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
             // macOS's control text: 13pt.
             size: 13.,
@@ -131,6 +138,7 @@ impl TextField {
             color: Theme::text(),
             align: Align::Left,
             wrap: false,
+            scroll_y: false,
             multiline: false,
             mono: false,
             max_len: None,
@@ -149,16 +157,37 @@ impl TextField {
         cx.notify();
     }
 
+    pub fn set_scroll_y(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.scroll_y = enabled;
+        self.reset_scroll(cx);
+    }
+
+    pub fn reset_scroll(&mut self, cx: &mut Context<Self>) {
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.scroll_caret_pending = false;
+        self.scroll_caret_generation = self.scroll_caret_generation.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn keep_caret_visible(&mut self) {
+        if self.scroll_y {
+            self.scroll_caret_pending = true;
+            self.scroll_caret_generation = self.scroll_caret_generation.wrapping_add(1);
+        }
+    }
+
     pub fn set_text(&mut self, s: &str, cx: &mut Context<Self>) {
         self.text = s.to_string();
         self.sel = self.text.len()..self.text.len();
         self.marked = None;
+        self.keep_caret_visible();
         cx.notify();
     }
 
     pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
         self.sel = 0..self.text.len();
         self.reversed = false;
+        self.keep_caret_visible();
         cx.notify();
     }
 
@@ -184,6 +213,7 @@ impl TextField {
     fn move_to(&mut self, o: usize, cx: &mut Context<Self>) {
         self.sel = o..o;
         self.reversed = false;
+        self.keep_caret_visible();
         cx.notify();
     }
 
@@ -197,6 +227,7 @@ impl TextField {
             self.reversed = !self.reversed;
             self.sel = self.sel.end..self.sel.start;
         }
+        self.keep_caret_visible();
         cx.notify();
     }
 
@@ -223,6 +254,7 @@ impl TextField {
         let o = range.start + s.len();
         self.sel = o..o;
         self.reversed = false;
+        self.keep_caret_visible();
         cx.emit(TextFieldEvent::Changed);
         cx.notify();
     }
@@ -484,6 +516,7 @@ impl EntityInputHandler for TextField {
             .unwrap_or(r.start + s.len()..r.start + s.len());
         self.sel = sel;
         self.reversed = false;
+        self.keep_caret_visible();
         cx.emit(TextFieldEvent::Changed);
         cx.notify();
     }
@@ -516,6 +549,38 @@ fn masked(text: &str) -> String {
 
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.scroll_y && self.scroll_caret_pending {
+            self.scroll_caret_pending = false;
+            let scroll = self.scroll.clone();
+            let cache = self.cache.clone();
+            let id = self.id;
+            let cursor = self.cursor();
+            let generation = self.scroll_caret_generation;
+            let entity = cx.entity();
+            window.on_next_frame(move |_, cx| {
+                let current = entity.update(cx, |field, _| field.scroll_y && field.scroll_caret_generation == generation);
+                if !current {
+                    return;
+                }
+                let caret = cache.borrow().get(&id).and_then(|layout| {
+                    let row = layout.rows.get(layout.row_index_for(cursor))?;
+                    let top = layout.bounds.top() + row.y;
+                    Some((top, top + row.h))
+                });
+                let Some((caret_top, caret_bottom)) = caret else { return };
+                let viewport = scroll.bounds();
+                let mut offset = scroll.offset();
+                if caret_top < viewport.top() {
+                    offset.y += viewport.top() - caret_top;
+                } else if caret_bottom > viewport.bottom() {
+                    offset.y -= caret_bottom - viewport.bottom();
+                }
+                if offset != scroll.offset() {
+                    scroll.set_offset(offset);
+                    entity.update(cx, |_, cx| cx.notify());
+                }
+            });
+        }
         let focused = self.focus.is_focused(window);
         let mut spec = TextSpec::body();
         spec.doc_font = false;
@@ -545,15 +610,25 @@ impl Render for TextField {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let pointer_hidden = self.pointer_hidden;
-        div()
+        let content = if self.scroll_y {
+            div().id(("text-field-content", self.id.0)).debug_selector(|| "text-field-scroll-content".into()).child(el).into_any_element()
+        } else {
+            el.into_any_element()
+        };
+        let field = div()
             .id(("text-field", self.id.0))
             .track_focus(&self.focus)
             .key_context("TextField")
             .cursor(CursorStyle::IBeam)
             .relative()
             .flex_1()
-            .min_w_0()
-            .overflow_hidden()
+            .min_w_0();
+        let field = if self.scroll_y {
+            field.h_full().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        } else {
+            field.overflow_hidden()
+        };
+        field
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
@@ -580,7 +655,7 @@ impl Render for TextField {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_up))
             .text_color(self.color)
-            .child(el)
+            .child(content)
             .child(
                 canvas(
                     |_, _, _| (),
@@ -601,6 +676,8 @@ impl Render for TextField {
                     },
                 )
                 .absolute()
+                .top_0()
+                .left_0()
                 .size_full(),
             )
     }

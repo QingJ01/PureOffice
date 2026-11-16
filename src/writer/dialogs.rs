@@ -318,13 +318,22 @@ impl Dialogs {
             *e = None;
         }
         dialog.seed(self, cx);
-        if let Dialog::Comment(c) | Dialog::EditComment(c)=&dialog { self.field(FieldSlot::Comment).update(cx,|f,cx|f.set_placeholder(if c.text_box { "文字内容" } else { "批注内容" },cx)); }
+        if let Dialog::Comment(c) | Dialog::EditComment(c)=&dialog {
+            self.field(FieldSlot::Comment).update(cx,|f,cx| {
+                f.set_placeholder(if c.text_box { "文字内容" } else { "批注内容" },cx);
+                f.wrap = c.text_box;
+                f.set_scroll_y(c.text_box,cx);
+            });
+        }
         let first = dialog.kind().fields().first().copied();
         self.active = Some(dialog);
         if let Some(slot) = first {
             let f = self.field(slot).clone();
             window.focus(&f.focus_handle(cx));
-            f.update(cx, |f, cx| f.select_all_text(cx));
+            f.update(cx, |f, cx| {
+                f.select_all_text(cx);
+                if f.scroll_y { f.reset_scroll(cx); }
+            });
         } else {
             window.focus(&self.focus);
         }

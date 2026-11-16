@@ -2775,8 +2775,9 @@ fn open_initial(cx: &mut Context<WriterView>) -> (Document, Option<PathBuf>, Pag
 mod ime_tests {
     use super::{apply_ime_update, cancel_ime, commit_ime, end_ime, input_text_for_range, marked_range16, select_ime_range, WriterView};
     use crate::editor::core::{Core, Pos, Selection};
-    use crate::model::{Block, BlockId, BlockKind, Document, RichText, TrackKind, TrackSettings};
-    use gpui::{Bounds, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent, TestAppContext, point, px, size};
+    use crate::model::{Block, BlockId, BlockKind, Document, RichText, TextBox, TrackKind, TrackSettings};
+    use gpui::{Bounds, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent, Pixels, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point, px, size};
+    use std::ops::Range;
 
     fn tracked_core(value: &str) -> (Core, BlockId) {
         let block = Block::text(value);
@@ -2787,6 +2788,28 @@ mod ime_tests {
             ..Default::default()
         });
         (core, id)
+    }
+
+    fn textbox_selection_and_caret(view: &gpui::Entity<WriterView>, cx: &mut VisualTestContext) -> (Range<usize>, Bounds<Pixels>) {
+        cx.update(|window, app| view.update(app, |view, cx| {
+            let field = view.dialogs.read(cx).field(super::dialogs::FieldSlot::Comment).clone();
+            field.update(cx, |field, cx| {
+                let range = field.selected_text_range(false, window, cx).unwrap().range;
+                let caret = field.bounds_for_range(range.end..range.end, Bounds::default(), window, cx).unwrap();
+                (range, caret)
+            })
+        }))
+    }
+
+    fn textbox_range_bounds(view: &gpui::Entity<WriterView>, cx: &mut VisualTestContext, range: Range<usize>) -> Bounds<Pixels> {
+        cx.update(|window, app| view.update(app, |view, cx| {
+            let field = view.dialogs.read(cx).field(super::dialogs::FieldSlot::Comment).clone();
+            field.update(cx, |field, cx| field.bounds_for_range(range, Bounds::default(), window, cx).unwrap())
+        }))
+    }
+
+    fn draw_scroll_field(cx: &mut VisualTestContext) {
+        for _ in 0..2 { cx.update(|window, app| { let _ = window.render_offscreen(app); }); }
     }
 
     #[::core::prelude::v1::test]
@@ -3474,5 +3497,342 @@ mod ime_tests {
         assert_eq!(cx.update(|_, app| bar.read(app).matches), Some((0, 0)));
         view.update(cx, |view, cx| view.review_all(false, cx));
         assert_eq!(cx.update(|_, app| bar.read(app).matches), Some((1, 2)));
+    }
+
+    #[gpui::test]
+    fn writer_textbox_edit_modal_controls_fit_480_square_window(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        cx.update(crate::app::bind_keys);
+        let long_body = "A long textbox body line that should wrap inside the editor.\n".repeat(40);
+        let background_text = "Background content line.\n".repeat(100);
+        let background = Block::text(&background_text);
+        let block = Block::new(BlockKind::TextBox(TextBox::default()), RichText::plain(&long_body));
+        let id = block.id;
+        let doc = Document { blocks: vec![background, block], ..Default::default() };
+        let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, Default::default(), window, cx));
+        cx.simulate_resize(size(px(480.), px(480.)));
+        cx.update(|window, app| window.draw(app).clear());
+        view.update(cx, |view, _| view.scroll.set_offset(point(px(0.), px(-120.))));
+        cx.update(|window, app| window.draw(app).clear());
+        let background_offset = view.update(cx, |view, _| view.scroll.offset());
+        assert!(background_offset.y < px(0.), "background must be scrolled before opening the modal");
+        cx.update(|window, app| view.update(app, |view, cx| view.open_textbox_edit(id, window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+
+        for selector in ["dlg-card-wrap", "dlg-modal", "dlg-title", "dlg-textbox-body", "dlg-footer", "dlg-cancel", "dlg-ok"] {
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector} bounds"));
+            assert!(bounds.left() >= px(0.) && bounds.top() >= px(0.) && bounds.right() <= px(480.) && bounds.bottom() <= px(480.), "{selector} is clipped at 480×480: {bounds:?}");
+        }
+        let body = cx.debug_bounds("dlg-textbox-body").unwrap();
+        let content = cx.debug_bounds("text-field-scroll-content").unwrap();
+        let modal_before_scroll = cx.debug_bounds("dlg-modal").unwrap();
+        let title_before_scroll = cx.debug_bounds("dlg-title").unwrap();
+        let footer_before_scroll = cx.debug_bounds("dlg-footer").unwrap();
+        assert!(content.size.height > body.size.height, "long wrapped body must exceed its scroll viewport: content={content:?}, viewport={body:?}");
+        cx.simulate_event(ScrollWheelEvent { position: body.center(), delta: ScrollDelta::Pixels(point(px(0.), px(-120.))), ..Default::default() });
+        cx.update(|window, app| window.draw(app).clear());
+        let content_after_scroll = cx.debug_bounds("text-field-scroll-content").unwrap();
+        assert!(content_after_scroll.top() < content.top(), "body text must scroll within its field");
+        assert_eq!(cx.debug_bounds("dlg-modal").unwrap(), modal_before_scroll, "scrolling the field must not move the modal");
+        assert_eq!(cx.debug_bounds("dlg-title").unwrap(), title_before_scroll, "the title must stay fixed while body text scrolls");
+        assert_eq!(cx.debug_bounds("dlg-footer").unwrap(), footer_before_scroll, "the footer must stay fixed while body text scrolls");
+        assert_eq!(view.update(cx, |view, _| view.scroll.offset()), background_offset, "scrolling the textbox must not move the document behind it");
+        let (multiline, wrap, scroll_y) = view.update(cx, |view, cx| {
+            let field = view.dialogs.read(cx).field(super::dialogs::FieldSlot::Comment).read(cx);
+            (field.multiline, field.wrap, field.scroll_y)
+        });
+        assert_eq!((multiline, wrap, scroll_y), (true, true, true));
+
+        let original = view.update(cx, |view, _| (view.core.block(id).unwrap().text.plain_text(), view.core.generation, view.dirty_flag.get()));
+        cx.simulate_input("Discarded draft");
+        let cancel = cx.debug_bounds("dlg-cancel").unwrap();
+        cx.simulate_click(cancel.center(), Modifiers::default());
+        cx.update(|window, app| window.draw(app).clear());
+        assert_eq!(view.update(cx, |view, _| (view.core.block(id).unwrap().text.plain_text(), view.core.generation, view.dirty_flag.get())), original, "Cancel must not commit a textbox draft");
+
+        cx.update(|window, app| view.update(app, |view, cx| view.open_textbox_edit(id, window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_input("Enter remains a line break");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(view.update(cx, |view, cx| view.dialogs.read(cx).field(super::dialogs::FieldSlot::Comment).read(cx).text.clone()), "Enter remains a line break\n");
+        assert!(cx.debug_bounds("dlg-modal").is_some(), "Enter must not submit the multiline textbox editor");
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, app| window.draw(app).clear());
+        assert_eq!(view.update(cx, |view, _| (view.core.block(id).unwrap().text.plain_text(), view.core.generation, view.dirty_flag.get())), original, "Escape must discard the textbox draft");
+
+        cx.update(|window, app| view.update(app, |view, cx| view.open_textbox_edit(id, window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_input("Saved body");
+        let ok = cx.debug_bounds("dlg-ok").unwrap();
+        cx.simulate_click(ok.center(), Modifiers::default());
+        cx.update(|window, app| window.draw(app).clear());
+        assert_eq!(view.update(cx, |view, _| view.core.block(id).unwrap().text.plain_text()), "Saved body");
+        assert!(view.update(cx, |view, _| view.dirty_flag.get()), "Save must mark the document dirty");
+        view.update(cx, |view, cx| view.undo(cx));
+        cx.update(|window, app| window.draw(app).clear());
+        assert_eq!(view.update(cx, |view, _| view.core.block(id).unwrap().text.plain_text()), long_body, "Undo after Save must restore the original textbox body");
+        view.update(cx, |view, cx| view.redo(cx));
+        cx.update(|window, app| window.draw(app).clear());
+        assert_eq!(view.update(cx, |view, _| view.core.block(id).unwrap().text.plain_text()), "Saved body", "Redo must reapply the textbox edit");
+
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|window, app| view.update(app, |view, cx| view.open_textbox_edit(id, window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        let wide = cx.debug_bounds("dlg-modal").unwrap();
+        assert_eq!(wide.size.width, px(560.), "wide Edit Text layout must retain its existing card width");
+        cx.simulate_keystrokes("escape");
+    }
+
+    #[gpui::test]
+    fn writer_textbox_scroll_keeps_keyboard_caret_clicks_and_reopen_visible(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        cx.update(crate::app::bind_keys);
+        let body_text = (0..40).map(|_| "abcdefghij").collect::<Vec<_>>().join("\n");
+        let block = Block::new(BlockKind::TextBox(TextBox::default()), RichText::plain(&body_text));
+        let id = block.id;
+        let background = Block::text(&"Background content line.\n".repeat(100));
+        let doc = Document { blocks: vec![background, block], ..Default::default() };
+        let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, Default::default(), window, cx));
+        cx.simulate_resize(size(px(480.), px(480.)));
+        draw_scroll_field(cx);
+        view.update(cx, |view, _| view.scroll.set_offset(point(px(0.), px(-120.))));
+        draw_scroll_field(cx);
+        cx.update(|window, app| view.update(app, |view, cx| view.open_textbox_edit(id, window, cx)));
+        draw_scroll_field(cx);
+
+        let body = cx.debug_bounds("dlg-textbox-body").unwrap();
+        let initial_content = cx.debug_bounds("text-field-scroll-content").unwrap();
+        let initial_selection = textbox_selection_and_caret(&view, cx).0;
+        assert_eq!(initial_selection, 0..body_text.encode_utf16().count(), "opening Edit Text keeps its initial select-all behavior");
+        let first_char = textbox_range_bounds(&view, cx, 0..1);
+        assert!(first_char.top() >= body.top() && first_char.bottom() <= body.bottom(), "the initial selection must be visible after opening");
+
+        cx.simulate_keystrokes("end");
+        draw_scroll_field(cx);
+        let (selection, caret) = textbox_selection_and_caret(&view, cx);
+        let body = cx.debug_bounds("dlg-textbox-body").unwrap();
+        assert_eq!(selection, body_text.len()..body_text.len());
+        assert!(caret.top() >= body.top() && caret.bottom() <= body.bottom(), "End must scroll the caret into view: {caret:?} in {body:?}");
+        assert!(cx.debug_bounds("text-field-scroll-content").unwrap().top() < initial_content.top(), "End must scroll to the final lines");
+
+        cx.simulate_input("Z");
+        draw_scroll_field(cx);
+        let (selection, caret) = textbox_selection_and_caret(&view, cx);
+        let body = cx.debug_bounds("dlg-textbox-body").unwrap();
+        assert_eq!(selection, body_text.len() + 1..body_text.len() + 1);
+        assert!(caret.top() >= body.top() && caret.bottom() <= body.bottom(), "typing at the end must keep the caret visible");
+
+        cx.simulate_keystrokes("home");
+        draw_scroll_field(cx);
+        for _ in 0..25 {
+            cx.simulate_keystrokes("down");
+            draw_scroll_field(cx);
+        }
+        let content = cx.debug_bounds("text-field-scroll-content").unwrap();
+        let body = cx.debug_bounds("dlg-textbox-body").unwrap();
+        let (_, caret) = textbox_selection_and_caret(&view, cx);
+        assert!(content.top() < initial_content.top(), "Down must scroll through later lines");
+        assert!(caret.top() >= body.top() && caret.bottom() <= body.bottom(), "Down must keep the caret visible: {caret:?} in {body:?}");
+
+        let click = point(content.left() + px(2.), body.top() + body.size.height / 2.);
+        cx.simulate_click(click, Modifiers::default());
+        draw_scroll_field(cx);
+        let (selection, caret) = textbox_selection_and_caret(&view, cx);
+        let content = cx.debug_bounds("text-field-scroll-content").unwrap();
+        assert_eq!(selection.start, selection.end, "clicking text places a caret");
+        assert!(caret.top() <= click.y + px(10.) && caret.bottom() >= click.y - px(10.), "the clicked caret must match the scrolled text position: click={click:?}, caret={caret:?}");
+        let expected_line = (f32::from(click.y - content.top()) / 20.).floor().max(0.) as usize;
+        assert!(selection.start / 11 <= expected_line + 1 && selection.start / 11 + 1 >= expected_line, "click should hit the visible line: selection={selection:?}, expected line={expected_line}");
+
+        cx.simulate_keystrokes("home");
+        draw_scroll_field(cx);
+        let background_offset = view.update(cx, |view, _| view.scroll.offset());
+        assert!(background_offset.y < px(0.), "the document background should be scrolled before the boundary check");
+        let modal_before_wheel = cx.debug_bounds("dlg-modal").unwrap();
+        let title_before_wheel = cx.debug_bounds("dlg-title").unwrap();
+        let footer_before_wheel = cx.debug_bounds("dlg-footer").unwrap();
+        cx.simulate_event(ScrollWheelEvent { position: body.center(), delta: ScrollDelta::Pixels(point(px(0.), px(-4000.))), ..Default::default() });
+        draw_scroll_field(cx);
+        let body = cx.debug_bounds("dlg-textbox-body").unwrap();
+        let content = cx.debug_bounds("text-field-scroll-content").unwrap();
+        let last_line = textbox_range_bounds(&view, cx, body_text.len() - 10..body_text.len());
+        assert!(last_line.top() >= body.top() && last_line.bottom() <= body.bottom(), "a large wheel delta must clamp at the final line: last={last_line:?}, body={body:?}, content={content:?}");
+        assert!(content.top() < body.bottom() && content.bottom() > body.top(), "the textbox viewport must not be blank at the bottom: content={content:?}, body={body:?}");
+
+        for delta_y in [-200., -20.] {
+            cx.simulate_event(ScrollWheelEvent { position: body.center(), delta: ScrollDelta::Pixels(point(px(0.), px(delta_y))), ..Default::default() });
+            draw_scroll_field(cx);
+            let body = cx.debug_bounds("dlg-textbox-body").unwrap();
+            let content = cx.debug_bounds("text-field-scroll-content").unwrap();
+            let last_line = textbox_range_bounds(&view, cx, body_text.len() - 10..body_text.len());
+            assert!(last_line.top() >= body.top() && last_line.bottom() <= body.bottom(), "wheel delta {delta_y} must remain clamped at the final line: last={last_line:?}, body={body:?}, content={content:?}");
+            assert!(content.top() < body.bottom() && content.bottom() > body.top(), "wheel delta {delta_y} must not leave a blank textbox viewport: content={content:?}, body={body:?}");
+            assert_eq!(cx.debug_bounds("dlg-modal").unwrap(), modal_before_wheel, "wheel scrolling must not move the modal");
+            assert_eq!(cx.debug_bounds("dlg-title").unwrap(), title_before_wheel, "wheel scrolling must not move the title");
+            assert_eq!(cx.debug_bounds("dlg-footer").unwrap(), footer_before_wheel, "wheel scrolling must not move the footer");
+            assert_eq!(view.update(cx, |view, _| view.scroll.offset()), background_offset, "wheel scrolling must not move the document behind the modal");
+        }
+
+        for _ in 0..50 {
+            cx.simulate_keystrokes("down");
+            draw_scroll_field(cx);
+        }
+        let (selection, caret) = textbox_selection_and_caret(&view, cx);
+        let body = cx.debug_bounds("dlg-textbox-body").unwrap();
+        let last_line = textbox_range_bounds(&view, cx, body_text.len() - 10..body_text.len());
+        let content = cx.debug_bounds("text-field-scroll-content").unwrap();
+        let last_line_start = body_text.rfind('\n').map_or(0, |ix| ix + 1);
+        assert!(selection.start >= last_line_start && selection.start <= body_text.len() + 1, "repeated Down must reach line 40: {selection:?}");
+        assert!(caret.top() >= body.top() && caret.bottom() <= body.bottom(), "Down to the end must keep the caret visible: {caret:?} in {body:?}");
+        assert!(last_line.top() >= body.top() && last_line.bottom() <= body.bottom(), "Down to the end must keep the final line in the viewport: {last_line:?} in {body:?}");
+        assert!(content.top() < body.bottom() && content.bottom() > body.top(), "the textbox viewport must remain nonempty at the bottom");
+
+        for _ in 0..50 {
+            cx.simulate_keystrokes("up");
+            draw_scroll_field(cx);
+        }
+        let (selection, caret) = textbox_selection_and_caret(&view, cx);
+        let body = cx.debug_bounds("dlg-textbox-body").unwrap();
+        let first_line = textbox_range_bounds(&view, cx, 0..1);
+        let content = cx.debug_bounds("text-field-scroll-content").unwrap();
+        assert_eq!(selection.start, 0, "repeated Up must reach line 1");
+        assert!(caret.top() >= body.top() && caret.bottom() <= body.bottom(), "Up to the start must keep the caret visible: {caret:?} in {body:?}");
+        assert!(first_line.top() >= body.top() && first_line.bottom() <= body.bottom(), "Up to the start must keep the first line in the viewport: {first_line:?} in {body:?}");
+        assert!(content.top() < body.bottom() && content.bottom() > body.top(), "the textbox viewport must remain nonempty at the top");
+        assert_eq!(content.top(), initial_content.top(), "Up to the start restores the initial scroll position");
+
+        cx.simulate_keystrokes("end");
+        draw_scroll_field(cx);
+        cx.simulate_keystrokes("escape");
+        draw_scroll_field(cx);
+        cx.update(|window, app| view.update(app, |view, cx| view.open_textbox_edit(id, window, cx)));
+        draw_scroll_field(cx);
+        let reopened_body = cx.debug_bounds("dlg-textbox-body").unwrap();
+        assert_eq!(cx.debug_bounds("text-field-scroll-content").unwrap().top(), initial_content.top(), "reopening after Cancel resets the field to its initial scroll position");
+        let (selection, _) = textbox_selection_and_caret(&view, cx);
+        assert_eq!(selection, 0..body_text.encode_utf16().count());
+        let first_char = textbox_range_bounds(&view, cx, 0..1);
+        assert!(first_char.top() >= reopened_body.top() && first_char.bottom() <= reopened_body.bottom(), "the initial selection must be visible after reopening");
+
+        cx.simulate_keystrokes("escape");
+        draw_scroll_field(cx);
+        cx.update(|window, app| view.update(app, |view, cx| view.dialogs.update(cx, |dialogs, cx| dialogs.open_comment_dialog(window, cx))));
+        draw_scroll_field(cx);
+        let (wrap, scroll_y) = view.update(cx, |view, cx| {
+            let field = view.dialogs.read(cx).field(super::dialogs::FieldSlot::Comment).read(cx);
+            (field.wrap, field.scroll_y)
+        });
+        assert_eq!((wrap, scroll_y), (false, false), "ordinary comments must reset textbox wrapping and scrolling");
+    }
+
+    #[gpui::test]
+    fn writer_page_setup_modal_scrolls_to_footer_after_resize(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        cx.update(crate::app::bind_keys);
+        let background = Block::text(&"Background content line.\n".repeat(100));
+        let doc = Document { blocks: vec![background], ..Default::default() };
+        let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, Default::default(), window, cx));
+        let original_portrait = view.update(cx, |view, _| view.setup.portrait);
+        let open_page_setup = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| view.update(app, |view, cx| crate::writer::ribbon::ribbon().run("rb-page-setup", view, window, cx)));
+            draw_scroll_field(cx);
+        };
+        let wheel = |cx: &mut VisualTestContext, position, delta_y: f32| {
+            cx.simulate_mouse_move(position, None, Modifiers::default());
+            cx.simulate_event(ScrollWheelEvent { position, delta: ScrollDelta::Pixels(point(px(0.), px(delta_y))), ..Default::default() });
+            draw_scroll_field(cx);
+        };
+        let click = |cx: &mut VisualTestContext, selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector} bounds"));
+            cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            draw_scroll_field(cx);
+        };
+
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        draw_scroll_field(cx);
+        view.update(cx, |view, _| view.scroll.set_offset(point(px(0.), px(-120.))));
+        draw_scroll_field(cx);
+        let background_offset = view.update(cx, |view, _| view.scroll.offset());
+        assert!(background_offset.y < px(0.), "background must be scrolled before opening Page Setup");
+        open_page_setup(cx);
+
+        let wide_card = cx.debug_bounds("dlg-modal").unwrap();
+        assert_eq!(wide_card.size.width, px(560.), "wide Page Setup must retain its existing card width");
+        for selector in ["dlg-title", "dlg-footer", "dlg-cancel", "dlg-ok"] {
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector} bounds"));
+            assert!(bounds.left() >= px(0.) && bounds.top() >= px(0.) && bounds.right() <= px(1200.) && bounds.bottom() <= px(800.), "wide {selector} is clipped: {bounds:?}");
+        }
+
+        cx.simulate_resize(size(px(480.), px(480.)));
+        draw_scroll_field(cx);
+        let viewport = cx.debug_bounds("dlg-card-wrap").unwrap();
+        let card_before_body_wheel = cx.debug_bounds("dlg-modal").unwrap();
+        assert!(viewport.size.height < card_before_body_wheel.size.height, "the shared modal wrapper must constrain Page Setup content to a scroll viewport: wrapper={viewport:?}, card={card_before_body_wheel:?}");
+        let body_point = point(card_before_body_wheel.center().x, viewport.center().y);
+        for _ in 0..8 {
+            wheel(cx, body_point, -200.);
+        }
+        let card_after_body_wheel = cx.debug_bounds("dlg-modal").unwrap();
+        assert!(card_after_body_wheel.top() < card_before_body_wheel.top(), "wheel over Page Setup body must scroll the card: wrapper={viewport:?}, before={card_before_body_wheel:?}, after={card_after_body_wheel:?}");
+        for selector in ["dlg-footer", "dlg-cancel", "dlg-ok"] {
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector} bounds"));
+            assert!(bounds.left() >= px(0.) && bounds.top() >= viewport.top() && bounds.right() <= px(480.) && bounds.bottom() <= viewport.bottom(), "body wheel must reveal {selector} inside the modal viewport: {bounds:?}, viewport={viewport:?}");
+        }
+        assert_eq!(view.update(cx, |view, _| view.scroll.offset()), background_offset, "scrolling Page Setup must not move the document behind it");
+
+        let right_padding = point(card_after_body_wheel.right() - px(6.), viewport.center().y);
+        for _ in 0..8 {
+            wheel(cx, right_padding, 200.);
+        }
+        let card_after_padding_up = cx.debug_bounds("dlg-modal").unwrap();
+        assert!(card_after_padding_up.top() > card_after_body_wheel.top(), "wheel over the card's right padding must scroll back toward the title");
+        for selector in ["dlg-title", "dlg-ps-content"] {
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector} bounds"));
+            assert!(bounds.left() >= px(0.) && bounds.top() >= viewport.top() && bounds.right() <= px(480.) && bounds.bottom() <= viewport.bottom(), "right-padding wheel must reveal {selector}: {bounds:?}, viewport={viewport:?}");
+        }
+
+        let right_padding = point(card_after_padding_up.right() - px(6.), viewport.center().y);
+        for _ in 0..8 {
+            wheel(cx, right_padding, -200.);
+        }
+        for selector in ["dlg-footer", "dlg-cancel", "dlg-ok"] {
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector} bounds"));
+            assert!(bounds.left() >= px(0.) && bounds.top() >= viewport.top() && bounds.right() <= px(480.) && bounds.bottom() <= viewport.bottom(), "right-padding wheel must reveal {selector}: {bounds:?}, viewport={viewport:?}");
+        }
+        assert_eq!(view.update(cx, |view, _| view.scroll.offset()), background_offset, "neither scroll source may move the document behind Page Setup");
+        let cancel = cx.debug_bounds("dlg-cancel").unwrap();
+        cx.simulate_mouse_move(cancel.center(), None, Modifiers::default());
+        cx.simulate_click(cancel.center(), Modifiers::default());
+        draw_scroll_field(cx);
+        let dialog_active = view.update(cx, |view, cx| view.dialogs.read(cx).active.is_some());
+        assert!(!dialog_active, "clicking scrolled Cancel at {:?} must close Page Setup", cancel.center());
+        assert_eq!(view.update(cx, |view, _| view.setup.portrait), original_portrait, "Cancel must discard Page Setup changes");
+
+        open_page_setup(cx);
+        let orientation = if original_portrait { "dlg-ps-landscape" } else { "dlg-ps-portrait" };
+        click(cx, orientation);
+        assert!(view.update(cx, |view, cx| match view.dialogs.read(cx).active.as_ref() {
+            Some(super::dialogs::Dialog::PageSetup(p)) => p.setup.portrait != original_portrait,
+            _ => false,
+        }), "clicking the orientation control must change the Page Setup draft");
+        let body_point = point(cx.debug_bounds("dlg-modal").unwrap().center().x, cx.debug_bounds("dlg-card-wrap").unwrap().center().y);
+        for _ in 0..8 { wheel(cx, body_point, -200.); }
+        let viewport = cx.debug_bounds("dlg-card-wrap").unwrap();
+        for selector in ["dlg-footer", "dlg-ok"] {
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector} bounds"));
+            assert!(bounds.left() >= px(0.) && bounds.top() >= viewport.top() && bounds.right() <= px(480.) && bounds.bottom() <= viewport.bottom(), "body wheel must reveal {selector} inside the modal viewport: {bounds:?}, viewport={viewport:?}");
+        }
+        click(cx, "dlg-ok");
+        assert!(!view.update(cx, |view, cx| view.dialogs.read(cx).active.is_some()), "clicking scrolled OK must close Page Setup");
+        assert_eq!(view.update(cx, |view, _| view.setup.portrait), !original_portrait, "clicking scrolled OK must apply the orientation change");
+
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        draw_scroll_field(cx);
+        open_page_setup(cx);
+        cx.simulate_keystrokes("escape");
+        draw_scroll_field(cx);
+        assert!(!view.update(cx, |view, cx| view.dialogs.read(cx).active.is_some()), "Escape must cancel Page Setup after it was opened through the Ribbon");
     }
 }
