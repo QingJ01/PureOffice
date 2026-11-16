@@ -146,8 +146,8 @@ pub(super) fn render_page_setup(d: &Dialogs, p: &PageSetupDialog, cx: &mut Conte
         .child(dlg_pair(d, (tr("页眉", "Header"), FieldSlot::HeaderEdge), (tr("页脚", "Footer"), FieldSlot::FooterEdge), cm))
         .child(section(tr("版式", "Layout")))
         .child(div().flex().gap(px(16.))
-            .child(div().flex_1().min_w_0().child(crate::fd::field(tr("页眉位置（点击切换）", "Header (click to change)"), chip("dlg-ps-hplace", p.header_place.label(), p.header_place != HeaderPlace::None).on_click(cycle_place("h")))))
-            .child(div().flex_1().min_w_0().child(crate::fd::field(tr("页脚位置（点击切换）", "Footer (click to change)"), chip("dlg-ps-fplace", p.footer_place.label(), p.footer_place != HeaderPlace::None).on_click(cycle_place("f"))))))
+            .child(div().flex_1().min_w_0().child(crate::fd::field(tr("页眉位置（点击切换）", "Header (click to change)"), chip("dlg-ps-hplace", p.header_place.label(), p.header_place != HeaderPlace::None).debug_selector(|| "dlg-ps-hplace".into()).on_click(cycle_place("h")))))
+            .child(div().flex_1().min_w_0().child(crate::fd::field(tr("页脚位置（点击切换）", "Footer (click to change)"), chip("dlg-ps-fplace", p.footer_place.label(), p.footer_place != HeaderPlace::None).debug_selector(|| "dlg-ps-fplace".into()).on_click(cycle_place("f"))))))
         .child(div().child(
             checkbox("dlg-ps-titlepg", p.setup.title_page, tr("首页不同：第 1 页不显示页眉、页脚和页码", "Different first page: no header, footer or page number on page 1"), listen(&weak, |d, _, _, cx| {
                 if let Some(Dialog::PageSetup(p)) = d.active.as_mut() {
