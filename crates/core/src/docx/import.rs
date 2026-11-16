@@ -413,6 +413,7 @@ fn has_tracked_revision(el: &El) -> bool {
         || el.children.iter().filter_map(Node::el).any(has_tracked_revision)
 }
 
+#[cfg(test)]
 fn revision_paragraph_text(el: &El) -> String {
     fn collect(el: &El, out: &mut String) {
         if matches!(el.name.as_str(), "w:t" | "w:delText") {
@@ -435,7 +436,11 @@ fn has_field_markup(el: &El) -> bool {
         || el.children.iter().filter_map(Node::el).any(has_field_markup)
 }
 
-fn validate_revision_paragraph(p: &El, styles: &FxHashMap<String, StyleInfo>, style_nums: &FxHashMap<String, (u32, u32)>, part: &str) -> Result<(), ImportError> {
+fn tracked_overlaps_prefix(text: &RichText, cut: usize) -> bool {
+    cut > 0 && text.spans().any(|(range, marks)| range.start < cut && marks.tracked.is_some())
+}
+
+fn validate_revision_paragraph(p: &El, projected: &Para, imp: &Imp, part: &str) -> Result<(), ImportError> {
     if !has_tracked_revision(p) { return Ok(()); }
     let unsupported = |reason| revision_unsupported(part, reason);
     if p.name != "w:p" || p.namespace_uri != WORD_NS { return Err(unsupported("paragraph namespace is not consumed by the body importer")); }
@@ -461,28 +466,34 @@ fn validate_revision_paragraph(p: &El, styles: &FxHashMap<String, StyleInfo>, st
             }
         }
     }
-    let style = ppr.and_then(|ppr| ppr.el("w:pStyle")).map(|style| style.val().to_string()).unwrap_or_default();
-    let name = styles.get(&style).map(|style| style.name.as_str()).unwrap_or_default();
+    let style = projected.style.as_deref().unwrap_or_default();
+    let name = imp.styles.get(style).map(|style| style.name.as_str()).unwrap_or_default();
     let id = style.to_lowercase();
-    let level_of = |value: &str| value.strip_prefix("heading").or_else(|| value.strip_prefix("标题")).and_then(|value| value.trim().parse::<u8>().ok());
     if id == "title" || name == "title" { return Err(unsupported("title paragraphs do not retain ordinary editable block semantics")); }
     if id.starts_with("toc") || name.starts_with("toc ") || name.contains("table of contents") || name == "目录标题" {
         return Err(unsupported("TOC paragraphs are skipped by the importer"));
     }
-    let direct_num = ppr.and_then(|ppr| ppr.el("w:numPr")).and_then(|num| num.el("w:numId")).and_then(|id| id.val().parse::<u32>().ok()).is_some_and(|id| id != 0);
-    let style_num = styles.get(&style).is_some_and(|style| style.num.is_some()) || style_nums.contains_key(&style);
-    if direct_num || style_num { return Err(unsupported("numbered/list paragraphs are outside the R0 tracked-text path")); }
-    if level_of(&id).or_else(|| level_of(name)).is_some() { return Err(unsupported("heading paragraphs may have their tracked text transformed")); }
     if id == "code" || name == "code" { return Err(unsupported("code paragraphs merge runs into a block without tracked-text semantics")); }
     if name.contains("quote") || id.contains("quote") { return Err(unsupported("quote paragraph classification is outside the ordinary-text path")); }
     if id == "caption" || name == "caption" || name == "题注" { return Err(unsupported("caption text is flattened by the importer")); }
-    if ppr.and_then(|ppr| ppr.el("w:outlineLvl")).and_then(|level| level.val().parse::<u8>().ok()).is_some() {
-        return Err(unsupported("outline paragraphs are classified as headings"));
+    let class = classify(imp, projected);
+    match class {
+        K::Heading(_) if !projected.baked => {
+            let cut = number_prefix_end(&projected.text.text);
+            if tracked_overlaps_prefix(&projected.text, cut) {
+                return Err(unsupported("tracked text overlaps the heading number prefix removed by the importer"));
+            }
+        }
+        K::Todo(_) => {
+            let cut = marker_end(&projected.text.text);
+            if tracked_overlaps_prefix(&projected.text, cut) {
+                return Err(unsupported("tracked text overlaps the todo marker removed by the importer"));
+            }
+        }
+        _ => {}
     }
-    let text = revision_paragraph_text(p);
     let divider = ppr.and_then(|ppr| ppr.el("w:pBdr")).is_some_and(|borders| borders.el("w:bottom").is_some_and(|border| !matches!(border.attr("w:val"), Some("none" | "nil"))));
-    if divider && text.trim().is_empty() { return Err(unsupported("divider paragraphs discard their text")); }
-    if matches!(text.trim_start().chars().next(), Some('☑' | '☐')) { return Err(unsupported("todo marker processing may remove tracked text")); }
+    if divider && projected.text.text.trim().is_empty() { return Err(unsupported("divider paragraphs discard their text")); }
     if ppr.and_then(|ppr| ppr.el("w:sectPr")).is_some() { return Err(unsupported("paragraph section breaks are not an ordinary text target")); }
     Ok(())
 }
@@ -506,27 +517,33 @@ fn table_is_callout(table: &El) -> bool {
     bg_name(fill).is_some() || fill != "auto" && !fill.eq_ignore_ascii_case("FFFFFF")
 }
 
-fn validate_revision_semantics(document: &[Node], styles: &FxHashMap<String, StyleInfo>, style_nums: &FxHashMap<String, (u32, u32)>, part: &str) -> Result<(), ImportError> {
-    fn walk(el: &El, styles: &FxHashMap<String, StyleInfo>, style_nums: &FxHashMap<String, (u32, u32)>, part: &str) -> Result<(), ImportError> {
-        if el.name == "w:p" && has_tracked_revision(el) { validate_revision_paragraph(el, styles, style_nums, part)?; }
+fn validate_revision_semantics(document: &[Node], imp: &mut Imp, part: &str) -> Result<(), ImportError> {
+    fn walk(el: &El, imp: &mut Imp, projected_texts: &mut FxHashMap<usize, String>, part: &str) -> Result<(), ImportError> {
+        if el.name == "w:p" {
+            let projected = imp.para(el);
+            projected_texts.insert(el as *const El as usize, projected.text.text.clone());
+            if has_tracked_revision(el) { validate_revision_paragraph(el, &projected, imp, part)?; }
+            return Ok(());
+        }
         if el.name == "w:tbl" && has_tracked_revision(el) && (table_is_callout(el) || table_is_borderless_grid(el)) {
             return Err(revision_unsupported(part, "tracked text is inside a table converted to a callout or column grid"));
         }
+        for child in el.children.iter().filter_map(Node::el) { walk(child, imp, projected_texts, part)?; }
         if el.name == "w:tc" && has_tracked_revision(el) {
             if el.el("w:tcPr").and_then(|props| props.el("w:vMerge")).is_some_and(|merge| merge.attr("w:val") != Some("restart")) {
                 return Err(revision_unsupported(part, "tracked text in a covered vertical-merge cell is discarded"));
             }
             let items: Vec<_> = el.children.iter().filter_map(Node::el).filter(|child| matches!(child.name.as_str(), "w:p" | "w:tbl")).collect();
             for item in items.iter().rev() {
-                if item.name != "w:p" || !revision_paragraph_text(item).trim().is_empty() { break; }
+                if item.name != "w:p" || !projected_texts.get(&(*item as *const El as usize)).is_some_and(|text| text.trim().is_empty()) { break; }
                 if has_tracked_revision(item) { return Err(revision_unsupported(part, "tracked text in a trailing empty cell paragraph is discarded")); }
             }
         }
-        for child in el.children.iter().filter_map(Node::el) { walk(child, styles, style_nums, part)?; }
         Ok(())
     }
+    let mut projected_texts = FxHashMap::default();
     if let Some(body) = document.iter().find_map(Node::el).and_then(|root| root.el("w:body")) {
-        for child in body.children.iter().filter_map(Node::el) { walk(child, styles, style_nums, part)?; }
+        for child in body.children.iter().filter_map(Node::el) { walk(child, imp, &mut projected_texts, part)?; }
     }
     Ok(())
 }
@@ -564,7 +581,32 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     }
     let styles_info = styles(&styles_xml);
     let (numbering_info, style_nums) = numbering(&numbering_xml);
-    validate_revision_semantics(&document, &styles_info, &style_nums, &main)?;
+    let (projection_numbering, projection_style_nums) = numbering(&numbering_xml);
+    let semantic_opts = ImportOptions::default();
+    let mut semantic_imp = Imp {
+        rels: rels(&rels_xml),
+        styles: styles(&styles_xml),
+        numbering: projection_numbering,
+        style_nums: projection_style_nums,
+        media: FxHashMap::default(),
+        wordart_warps: validated_wordart_warps.clone(),
+        comments: comments(&comments_xml),
+        footnotes: notes(&footnotes_xml),
+        endnotes: notes(&endnotes_xml),
+        even_odd: even_odd(&settings_xml),
+        last_even_header: None,
+        last_even_footer: None,
+        extra_sections: vec![],
+        open_comments: vec![],
+        cur_track: None,
+        seen_nums: FxHashMap::default(),
+        counters: FxHashMap::default(),
+        counters_seen: FxHashMap::default(),
+        warnings: vec![],
+        missing: 0,
+        opts: &semantic_opts,
+    };
+    validate_revision_semantics(&document, &mut semantic_imp, &main)?;
     // Embedded media by their rel target relative to the main part's folder
     // (`media/image1.png`).
     let dir = main.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
@@ -2634,9 +2676,8 @@ fn sink(blocks: &mut Vec<Block>, depth: usize) -> &mut Vec<Block> {
     sink(&mut blocks.last_mut().unwrap().children, depth - 1)
 }
 
-/// "1.2 标题" → "标题" (our export bakes the order into the text).
-fn strip_number(t: RichText) -> RichText {
-    let s = t.text.as_str();
+/// Byte boundary shared by the heading importer and revision preflight.
+fn number_prefix_end(s: &str) -> usize {
     let bytes = s.as_bytes();
     let mut i = 0;
     let mut digits = false;
@@ -2646,9 +2687,15 @@ fn strip_number(t: RichText) -> RichText {
     }
     let ws = if digits { bytes[i..].iter().take_while(|b| b.is_ascii_whitespace()).count() } else { 0 };
     if ws == 0 || i + ws >= bytes.len() {
-        return t;
+        return 0;
     }
-    strip_prefix(t, i + ws)
+    i + ws
+}
+
+/// "1.2 标题" → "标题" (our export bakes the order into the text).
+fn strip_number(t: RichText) -> RichText {
+    let cut = number_prefix_end(&t.text);
+    strip_prefix(t, cut)
 }
 
 /// Byte offset just past a leading ☑/☐ todo marker (and its space).
@@ -2861,7 +2908,7 @@ fn is_emoji_line(s: &str) -> bool {
 #[cfg(test)]
 mod revision_import_preflight_tests {
     use super::*;
-    use crate::docx::{Options, export_preserving};
+    use crate::docx::{Options, export, export_preserving};
     use pureoffice_opc::{FileKind, Package, Rel};
 
     fn raw_docx(main: &str) -> Vec<u8> {
@@ -2890,6 +2937,28 @@ mod revision_import_preflight_tests {
             });
         }
         package.set_rels(main_path, &relationships);
+        package.write()
+    }
+
+    fn revision_test_package_with_image(bytes: &[u8]) -> Vec<u8> {
+        let mut package = Package::read(bytes).unwrap();
+        let main = package.main_part().unwrap();
+        let mut xml = package.text(&main).unwrap();
+        xml = xml.replace("</w:body>", r#"<w:p><w:r><w:drawing><a:blip r:embed="rIdRevisionTestImage"/></w:drawing></w:r></w:p></w:body>"#);
+        package.put(&main, xml.into_bytes(), None);
+        package.put("word/media/revision-test.png", vec![0x89, 0x50, 0x4e, 0x47], Some("image/png"));
+        let mut rels = package.rels(&main);
+        rels.push(Rel { id: "rIdRevisionTestImage".into(), kind: format!("{OFFICE_REL_NS}/image"), target: "word/media/revision-test.png".into(), external: false });
+        package.set_rels(&main, &rels);
+        package.write()
+    }
+
+    fn revision_test_rewrite_main(bytes: &[u8], edit: impl FnOnce(&mut String)) -> Vec<u8> {
+        let mut package = Package::read(bytes).unwrap();
+        let main = package.main_part().unwrap();
+        let mut xml = package.text(&main).unwrap();
+        edit(&mut xml);
+        package.put(&main, xml.into_bytes(), None);
         package.write()
     }
 
@@ -2922,6 +2991,61 @@ mod revision_import_preflight_tests {
                 }
             }
         }
+        out
+    }
+
+    fn revision_test_kinds() -> Vec<(&'static str, BlockKind)> {
+        vec![
+            ("heading-auto", BlockKind::Heading { level: 2, seq_auto: true }),
+            ("heading-manual", BlockKind::Heading { level: 2, seq_auto: false }),
+            ("bullet", BlockKind::Bullet),
+            ("ordered", BlockKind::Ordered { seq: Some(4) }),
+            ("todo-open", BlockKind::Todo { done: false }),
+            ("todo-done", BlockKind::Todo { done: true }),
+        ]
+    }
+
+    fn revision_test_text(kind: &BlockKind) -> RichText {
+        let done = matches!(kind, BlockKind::Todo { done: true });
+        let mut text = RichText::default();
+        text.push("左", Marks {
+            bold: true, underline: true, strike: done, size: Some(14.), font: Some("Noto Sans".into()),
+            color_hex: Some(0x336699), ..Default::default()
+        });
+        text.push("右", Marks {
+            italic: true, strike: done, size: Some(12.), font: Some("Noto Serif".into()),
+            color_hex: Some(0x993366), ..Default::default()
+        });
+        text
+    }
+
+    fn charwise_marks(text: &RichText) -> Vec<(char, Marks)> {
+        let spans: Vec<_> = text.spans().map(|(range, marks)| (range, marks.clone())).collect();
+        text.text.char_indices().map(|(offset, ch)| {
+            let marks = spans.iter().find(|(range, _)| range.start <= offset && offset < range.end).map(|(_, marks)| marks.clone()).unwrap_or_default();
+            (ch, marks)
+        }).collect()
+    }
+
+    fn expected_revision_import_text(text: &RichText, kind: &BlockKind) -> RichText {
+        let mut expected = text.clone();
+        if matches!(kind, BlockKind::Todo { done: true }) {
+            for run in &mut expected.runs { run.marks.strike = false; }
+        }
+        expected
+    }
+
+    fn revision_wrapper_texts(xml: &str) -> Vec<String> {
+        fn walk(el: &El, out: &mut Vec<String>) {
+            if matches!(el.name.as_str(), "w:ins" | "w:del") {
+                out.push(revision_paragraph_text(el));
+            } else {
+                for child in el.children.iter().filter_map(Node::el) { walk(child, out); }
+            }
+        }
+        let dom = parse_dom(xml).unwrap();
+        let mut out = vec![];
+        for el in dom.iter().filter_map(Node::el) { walk(el, &mut out); }
         out
     }
 
@@ -3113,6 +3237,148 @@ mod revision_import_preflight_tests {
     }
 
     #[test]
+    fn heading_list_and_todo_without_revisions_import_unchanged() {
+        for (label, kind) in revision_test_kinds() {
+            let text = revision_test_text(&kind);
+            let doc = Document { blocks: vec![Block::new(kind.clone(), text.clone())], ..Default::default() };
+            let bytes = export(&doc, &Options::default()).bytes;
+            let imported = super::import(&bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("{label}: {error}"));
+            let block = &imported.doc.blocks[0];
+            let expected_kind = if label == "heading-manual" { BlockKind::Heading { level: 2, seq_auto: true } } else { kind.clone() };
+            assert_eq!(block.kind, expected_kind, "{label}");
+            assert_eq!(block.text.text, text.text, "{label}");
+            let expected = expected_revision_import_text(&text, &kind);
+            assert_eq!(charwise_marks(&block.text), charwise_marks(&expected), "{label}");
+            assert!(block.text.runs.iter().all(|run| run.marks.tracked.is_none()), "{label}");
+        }
+    }
+
+    #[test]
+    fn core_heading_list_and_todo_revisions_round_trip_and_remain_reviewable() {
+        for (label, kind) in revision_test_kinds() {
+            for edit in [crate::model::TrackKind::Ins, crate::model::TrackKind::Del] {
+                let text = revision_test_text(&kind);
+                let base = Document { blocks: vec![Block::new(kind.clone(), text)], ..Default::default() };
+                let source_bytes = export(&base, &Options::default()).bytes;
+                let mut source = Package::read(&source_bytes).unwrap();
+                let mut core = crate::editor::core::Core::new(base);
+                let id = core.doc.blocks[0].id;
+                assert!(core.set_tracking(true, "R0 revision test"));
+                match edit {
+                    crate::model::TrackKind::Ins => {
+                        core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(id, "左".len()));
+                        core.insert_text("新");
+                    }
+                    crate::model::TrackKind::Del => {
+                        core.sel = crate::editor::core::Selection {
+                            anchor: crate::editor::core::Pos::new(id, 0),
+                            head: crate::editor::core::Pos::new(id, "左".len()),
+                        };
+                        core.delete_selection();
+                    }
+                }
+                assert!(core.take_track_error().is_none(), "{label} {edit:?}");
+                let expected = expected_revision_import_text(&core.doc.blocks[0].text, &kind);
+                let tracked: Vec<_> = expected.runs.iter().filter_map(|run| run.marks.tracked.as_ref()).collect();
+                assert_eq!(tracked.len(), 1, "{label} {edit:?}");
+                assert_eq!(tracked[0].kind, edit, "{label} {edit:?}");
+                assert_eq!(tracked[0].author, "R0 revision test", "{label} {edit:?}");
+                assert!(!tracked[0].id.is_empty() && !tracked[0].date.is_empty(), "{label} {edit:?}");
+
+                let expected_kind = if label == "heading-manual" { BlockKind::Heading { level: 2, seq_auto: true } } else { kind.clone() };
+                let mut current = core.doc.clone();
+                for pass in 0..2 {
+                    let saved = export_preserving(&current, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+                    let saved_package = Package::read(&saved.bytes).unwrap();
+                    let main = saved_package.main_part().unwrap();
+                    let xml = saved_package.text(&main).unwrap();
+                    let wrapper_texts = revision_wrapper_texts(&xml);
+                    assert_eq!(wrapper_texts.len(), 1, "{label} {edit:?} pass {pass}: {xml}");
+                    assert_eq!(wrapper_texts[0], if edit == crate::model::TrackKind::Ins { "新" } else { "左" }, "{label} {edit:?} pass {pass}");
+                    if pass == 0 && label == "heading-auto" {
+                        assert!(xml.contains("1. "), "automatic heading prefix missing: {xml}");
+                        assert!(!wrapper_texts[0].contains("1. "), "automatic heading prefix was tracked: {xml}");
+                    }
+                    if pass == 0 && let BlockKind::Todo { done } = &kind {
+                        let marker = if *done { "☑ " } else { "☐ " };
+                        assert!(xml.contains(marker), "todo marker missing: {xml}");
+                        assert!(!wrapper_texts[0].contains(marker), "todo marker was tracked: {xml}");
+                    }
+                    let imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| {
+                        panic!("{label} {edit:?} preserving pass {pass}: {error}\n{xml}")
+                    });
+                    let block = &imported.doc.blocks[0];
+                    assert_eq!(block.kind, expected_kind, "{label} {edit:?} pass {pass}");
+                    assert_eq!(block.text.text, expected.text, "{label} {edit:?} pass {pass}");
+                    assert_eq!(charwise_marks(&block.text), charwise_marks(&expected), "{label} {edit:?} pass {pass}");
+                    current = imported.doc;
+                    source = saved_package;
+                }
+
+                let mut accepted = crate::editor::core::Core::new(current.clone());
+                assert!(accepted.review_all(true) > 0, "{label} {edit:?} accept");
+                let accepted_text = match edit {
+                    crate::model::TrackKind::Ins => "左新右",
+                    crate::model::TrackKind::Del => "右",
+                };
+                assert_eq!(accepted.doc.blocks[0].text.text, accepted_text, "{label} {edit:?} accept");
+                assert!(accepted.doc.blocks[0].text.runs.iter().all(|run| run.marks.tracked.is_none()), "{label} {edit:?} accept");
+                assert_eq!(accepted.doc.blocks[0].kind, expected_kind, "{label} {edit:?} accept");
+
+                let mut rejected = crate::editor::core::Core::new(current);
+                assert!(rejected.review_all(false) > 0, "{label} {edit:?} reject");
+                let rejected_text = match edit {
+                    crate::model::TrackKind::Ins | crate::model::TrackKind::Del => "左右",
+                };
+                assert_eq!(rejected.doc.blocks[0].text.text, rejected_text, "{label} {edit:?} reject");
+                assert!(rejected.doc.blocks[0].text.runs.iter().all(|run| run.marks.tracked.is_none()), "{label} {edit:?} reject");
+                assert_eq!(rejected.doc.blocks[0].kind, expected_kind, "{label} {edit:?} reject");
+            }
+        }
+    }
+
+    #[test]
+    fn revisions_over_heading_and_todo_removed_prefixes_are_rejected_before_media() {
+        for edit in [crate::model::TrackKind::Ins, crate::model::TrackKind::Del] {
+            let (wrapper, text_tag) = match edit {
+                crate::model::TrackKind::Ins => ("ins", "t"),
+                crate::model::TrackKind::Del => ("del", "delText"),
+            };
+            for crosses_into_user_text in [false, true] {
+                let mut heading_runs = format!("<w:r><w:{text_tag}>1.</w:{text_tag}></w:r><w:r><w:{text_tag}> </w:{text_tag}></w:r>");
+                let heading_suffix = if crosses_into_user_text {
+                    heading_runs.push_str(&format!("<w:r><w:{text_tag}>Title</w:{text_tag}></w:r>"));
+                    " rest"
+                } else { "Title" };
+                let heading = format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:{wrapper} w:id="81" w:author="A" w:date="2024-01-02">{heading_runs}</w:{wrapper}><w:r><w:t>{heading_suffix}</w:t></w:r></w:p>"#);
+                assert_unsupported(&wml(&heading));
+
+                for done in [false, true] {
+                    let marker = if done { "☑" } else { "☐" };
+                    let mut todo_runs = format!("<w:r><w:{text_tag}>  </w:{text_tag}></w:r><w:r><w:{text_tag}>{marker} </w:{text_tag}></w:r>");
+                    let todo_suffix = if crosses_into_user_text {
+                        todo_runs.push_str(&format!("<w:r><w:{text_tag}>task</w:{text_tag}></w:r>"));
+                        " rest"
+                    } else { "task" };
+                    let todo = format!(r#"<w:p><w:{wrapper} w:id="82" w:author="A" w:date="2024-01-02">{todo_runs}</w:{wrapper}><w:r><w:t>{todo_suffix}</w:t></w:r></w:p>"#);
+                    assert_unsupported(&wml(&todo));
+                }
+            }
+        }
+
+        let base = revision_test_package_with_image(&export(&Document::default(), &Options::default()).bytes);
+        let invalid = revision_test_rewrite_main(&base, |xml| {
+            let heading = r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:ins w:id="91"><w:r><w:t>1. </w:t></w:r></w:ins><w:r><w:t>image-adjacent</w:t></w:r></w:p>"#;
+            *xml = xml.replace("</w:body>", &format!("{heading}</w:body>"));
+        });
+        let library_root = std::env::temp_dir().join(format!("pureoffice-heading-revision-rejected-{}", uuid::Uuid::new_v4()));
+        assert!(!library_root.exists());
+        let result = super::import(&invalid, &ImportOptions { library_root: Some(&library_root) });
+        assert!(matches!(result, Err(ImportError::Unsupported(_))));
+        assert!(!library_root.exists(), "prefix rejection wrote extracted media");
+    }
+
+    #[test]
     fn body_comment_anchors_do_not_block_text_revisions() {
         let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:commentRangeStart w:id="4"/><w:ins w:id="5" w:author="A"><w:r><w:t>text</w:t></w:r></w:ins><w:commentRangeEnd w:id="4"/></w:p></w:body></w:document>"#);
         assert!(super::import(&raw_docx(&main), &ImportOptions::default()).is_ok());
@@ -3233,14 +3499,17 @@ mod revision_import_preflight_tests {
 
     #[test]
     fn importer_transformations_cannot_silently_drop_tracked_targets() {
-        for (style_id, name) in [("Title", "Title"), ("TOC1", "TOC 1"), ("Code", "Code"), ("Heading1", "Heading 1"), ("Caption", "Caption"), ("Quote", "Quote")] {
+        for (style_id, name) in [("Title", "Title"), ("TOC1", "TOC 1"), ("Code", "Code"), ("Caption", "Caption"), ("Quote", "Quote")] {
             let main = wml(&format!(r#"<w:p><w:pPr><w:pStyle w:val="{style_id}"/></w:pPr><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p>"#));
             let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:type="paragraph" w:styleId="{style_id}"><w:name w:val="{name}"/></w:style></w:styles>"#);
             let bytes = related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]);
             assert_bytes_unsupported(&bytes);
         }
         let list = wml(r#"<w:p><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p>"#);
-        assert_unsupported(&list);
+        let imported_list = super::import(&raw_docx(&list), &ImportOptions::default()).unwrap();
+        assert_eq!(imported_list.doc.blocks[0].kind, BlockKind::Bullet);
+        assert_eq!(imported_list.doc.blocks[0].text.text, "x");
+        assert_eq!(tracked_runs(&imported_list.doc.blocks[0].text).len(), 1);
         let todo = wml(r#"<w:p><w:ins w:id="1"><w:r><w:t>☑ done</w:t></w:r></w:ins></w:p>"#);
         assert_unsupported(&todo);
         let section_break = wml(r#"<w:p><w:pPr><w:sectPr/></w:pPr><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p>"#);
