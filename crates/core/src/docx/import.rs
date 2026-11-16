@@ -56,11 +56,487 @@ impl std::fmt::Display for ImportError {
 
 impl std::error::Error for ImportError {}
 
+const REVISION_PART_MAX_BYTES: usize = 32 * 1024 * 1024;
+const REVISION_TOTAL_MAX_BYTES: usize = 64 * 1024 * 1024;
+const REVISION_MAX_DEPTH: usize = 128;
+const REVISION_MAX_ELEMENTS: usize = 250_000;
+const OFFICE_REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const STRICT_OFFICE_REL_NS: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+const STRICT_WORD_NS: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
+
+#[derive(Clone, Copy)]
+struct RevisionLimits {
+    part_bytes: usize,
+    total_bytes: usize,
+    depth: usize,
+    elements: usize,
+}
+
+const REVISION_LIMITS: RevisionLimits = RevisionLimits {
+    part_bytes: REVISION_PART_MAX_BYTES,
+    total_bytes: REVISION_TOTAL_MAX_BYTES,
+    depth: REVISION_MAX_DEPTH,
+    elements: REVISION_MAX_ELEMENTS,
+};
+
+#[derive(Default)]
+struct RevisionStoryRefs {
+    default_even: Vec<String>,
+    first: Vec<String>,
+}
+
+struct RevisionAttribute {
+    raw: String,
+    local: String,
+    namespace: String,
+    value: String,
+}
+
+struct RevisionFrame {
+    raw: String,
+    local: String,
+    namespace: String,
+    is_section: bool,
+    preserved_intermediate_section: bool,
+    rpr_seen: bool,
+    rpr_properties: HashSet<String>,
+}
+
+struct RevisionWrapper {
+    depth: usize,
+    insert: bool,
+    text_nodes: usize,
+}
+
+fn revision_unsupported(part: &str, reason: &str) -> ImportError {
+    ImportError::Unsupported(format!("{part}: R0 tracked-change preflight: {reason}"))
+}
+
+fn revision_namespace(result: ResolveResult<'_>, part: &str) -> Result<String, ImportError> {
+    match result {
+        ResolveResult::Bound(namespace) => Ok(String::from_utf8_lossy(namespace.as_ref()).into_owned()),
+        ResolveResult::Unbound => Ok(String::new()),
+        ResolveResult::Unknown(prefix) => Err(ImportError::Malformed(format!("{part}: undeclared XML prefix {}", String::from_utf8_lossy(&prefix)))),
+    }
+}
+
+fn revision_attributes(reader: &NsReader<&[u8]>, event: &quick_xml::events::BytesStart, part: &str) -> Result<Vec<RevisionAttribute>, ImportError> {
+    let mut out = Vec::new();
+    for attr in event.attributes() {
+        let attr = attr.map_err(|e| ImportError::Malformed(format!("{part}: XML attribute: {e}")))?;
+        let raw = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+        if raw == "xmlns" || raw.starts_with("xmlns:") { continue; }
+        let (resolved, local) = reader.resolve_attribute(attr.key);
+        let namespace = revision_namespace(resolved, part)?;
+        let value = attr.unescape_value().map_err(|e| ImportError::Malformed(format!("{part}: XML attribute value: {e}")))?.into_owned();
+        out.push(RevisionAttribute { raw, local: String::from_utf8_lossy(local.as_ref()).into_owned(), namespace, value });
+    }
+    Ok(out)
+}
+
+fn revision_name(reader: &NsReader<&[u8]>, raw: &[u8], part: &str) -> Result<(String, String, String), ImportError> {
+    let (resolved, local) = reader.resolve_element(quick_xml::name::QName(raw));
+    let raw = String::from_utf8_lossy(raw).into_owned();
+    Ok((raw, String::from_utf8_lossy(local.as_ref()).into_owned(), revision_namespace(resolved, part)?))
+}
+
+fn is_unmodeled_revision(namespace: &str, local: &str) -> bool {
+    if namespace == WORD_NS || namespace == STRICT_WORD_NS {
+        matches!(local,
+            "rPrChange" | "pPrChange" | "sectPrChange" | "tblPrChange" | "tblPrExChange" | "tblGridChange" |
+            "trPrChange" | "tcPrChange" | "numberingChange" | "cellIns" | "cellDel" | "cellMerge" |
+            "moveFrom" | "moveTo" | "moveFromRangeStart" | "moveFromRangeEnd" | "moveToRangeStart" | "moveToRangeEnd" |
+            "delInstrText" |
+            "customXmlInsRangeStart" | "customXmlInsRangeEnd" | "customXmlDelRangeStart" | "customXmlDelRangeEnd" |
+            "customXmlMoveFromRangeStart" | "customXmlMoveFromRangeEnd" | "customXmlMoveToRangeStart" | "customXmlMoveToRangeEnd")
+            || local.starts_with("customXml") && (local.ends_with("RangeStart") || local.ends_with("RangeEnd"))
+    } else if namespace == W14_NS {
+        local.to_ascii_lowercase().contains("conflict")
+    } else {
+        false
+    }
+}
+
+fn is_revision_element(namespace: &str, local: &str) -> bool {
+    (namespace == WORD_NS || namespace == STRICT_WORD_NS) && matches!(local, "ins" | "del") || is_unmodeled_revision(namespace, local)
+}
+
+fn is_wordprocessing_namespace(namespace: &str) -> bool {
+    namespace == WORD_NS || namespace == STRICT_WORD_NS
+}
+
+fn supported_revision_path(stack: &[RevisionFrame]) -> bool {
+    let path: Vec<&str> = stack.iter().map(|frame| frame.raw.as_str()).collect();
+    let body = ["w:document", "w:body", "w:p"];
+    let cell = ["w:document", "w:body", "w:tbl", "w:tr", "w:tc", "w:p"];
+    (path.as_slice() == body || path.as_slice() == cell) && stack.iter().all(|frame| frame.namespace == WORD_NS)
+}
+
+fn check_revision_wrapper_attributes(attrs: &[RevisionAttribute], part: &str) -> Result<(), ImportError> {
+    let mut seen = HashSet::new();
+    for attr in attrs {
+        if attr.raw == "xmlns" || attr.raw.starts_with("xmlns:") { continue; }
+        let valid = matches!(attr.raw.as_str(), "w:id" | "w:author" | "w:date")
+            && attr.namespace == WORD_NS
+            && matches!(attr.local.as_str(), "id" | "author" | "date");
+        if !valid || !seen.insert(attr.raw.as_str()) {
+            return Err(revision_unsupported(part, "tracked wrapper attributes are not consumed losslessly"));
+        }
+    }
+    Ok(())
+}
+
+fn check_run_property_attributes(attrs: &[RevisionAttribute], local: &str, part: &str) -> Result<(), ImportError> {
+    let consumed: &[&str] = match local {
+        "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "dstrike" | "color" | "sz" | "szCs" | "vertAlign" | "highlight" => &["val"],
+        "rFonts" => &["ascii", "eastAsia"],
+        "shd" => &["fill"],
+        _ => &[],
+    };
+    for attr in attrs {
+        if attr.raw == "xmlns" || attr.raw.starts_with("xmlns:") { continue; }
+        let canonical = format!("w:{}", attr.local);
+        if consumed.contains(&attr.local.as_str())
+            && (is_wordprocessing_namespace(&attr.namespace) || attr.raw == canonical)
+            && (attr.namespace != WORD_NS || attr.raw != canonical)
+        {
+            return Err(revision_unsupported(part, "run-property attribute uses a name the importer does not consume"));
+        }
+    }
+    Ok(())
+}
+
+fn unsupported_revision_context(part: &str, stack: &[RevisionFrame], fallback: &str) -> ImportError {
+    if stack.iter().any(|frame| (frame.namespace == WORD_NS && frame.local == "txbxContent") || (frame.namespace == WPS_NS && frame.local == "txbx")) {
+        revision_unsupported(part, "text-box revisions, including WordArt (艺术字), are unsupported")
+    } else {
+        revision_unsupported(part, fallback)
+    }
+}
+
+fn check_tracked_descendant(stack: &mut [RevisionFrame], frame: &RevisionFrame, attrs: &[RevisionAttribute], wrapper: &mut RevisionWrapper, part: &str) -> Result<(), ImportError> {
+    if frame.namespace != WORD_NS || frame.raw != format!("w:{}", frame.local) {
+        return Err(revision_unsupported(part, "tracked content uses a namespace alias or rebound name"));
+    }
+    let relative = stack.len().saturating_sub(wrapper.depth);
+    match relative {
+        0 if frame.local == "r" => {}
+        1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "rPr" => {
+            let run = stack.last_mut().unwrap();
+            if run.rpr_seen { return Err(revision_unsupported(part, "duplicate w:rPr in tracked run")); }
+            run.rpr_seen = true;
+        }
+        1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "t" && wrapper.insert => {}
+        1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "delText" && !wrapper.insert => {}
+        2 if stack.last().is_some_and(|parent| parent.raw == "w:rPr") && matches!(frame.local.as_str(), "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "dstrike" | "rFonts" | "shd" | "color" | "sz" | "szCs" | "vertAlign" | "highlight") => {
+            let properties = &mut stack.last_mut().unwrap().rpr_properties;
+            if !properties.insert(frame.local.clone()) { return Err(revision_unsupported(part, "duplicate run property in tracked run")); }
+            check_run_property_attributes(attrs, &frame.local, part)?;
+        }
+        _ => return Err(revision_unsupported(part, "tracked wrapper contains non-text or unsupported inline content")),
+    }
+    Ok(())
+}
+
+fn capture_revision_story_ref(frame: &RevisionFrame, attrs: &[RevisionAttribute], stack: &[RevisionFrame], refs: &mut RevisionStoryRefs) {
+    let is_header_footer = matches!(frame.local.as_str(), "headerReference" | "footerReference")
+        && (is_wordprocessing_namespace(&frame.namespace) || frame.raw == format!("w:{}", frame.local));
+    let in_section = stack.last().is_some_and(|parent| parent.is_section);
+    if !is_header_footer || !in_section { return; }
+    let kinds: Vec<_> = attrs.iter().filter(|attr| attr.local == "type" && (is_wordprocessing_namespace(&attr.namespace) || attr.raw == "w:type")).collect();
+    let ids: Vec<_> = attrs.iter().filter(|attr| attr.local == "id" && (matches!(attr.namespace.as_str(), OFFICE_REL_NS | STRICT_OFFICE_REL_NS) || attr.raw == "r:id")).collect();
+    let section = stack.last().unwrap();
+    for kind in kinds {
+        if !matches!(kind.value.as_str(), "default" | "even" | "first") { continue; }
+        for id in &ids {
+            let target = &id.value;
+            if kind.value == "first" {
+                if !section.preserved_intermediate_section && !refs.first.contains(target) { refs.first.push(target.clone()); }
+            } else if !refs.default_even.contains(target) {
+                refs.default_even.push(target.clone());
+            }
+        }
+    }
+}
+
+fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::BytesStart, part: &str, is_main: bool, limits: RevisionLimits, elements: &mut usize, main_bodies: &mut usize, stack: &mut Vec<RevisionFrame>, wrapper: &mut Option<RevisionWrapper>, refs: &mut RevisionStoryRefs, empty: bool) -> Result<(), ImportError> {
+    *elements += 1;
+    let depth = stack.len() + 1;
+    if *elements > limits.elements { return Err(revision_unsupported(part, "XML element-count budget exceeded")); }
+    if depth > limits.depth { return Err(revision_unsupported(part, "XML depth budget exceeded")); }
+    let (raw, local, namespace) = revision_name(reader, event.name().as_ref(), part)?;
+    if is_main && local == "body" && (is_wordprocessing_namespace(&namespace) || raw == "w:body")
+        && stack.len() == 1
+        && stack.last().is_some_and(|parent| parent.local == "document" && (is_wordprocessing_namespace(&parent.namespace) || parent.raw == "w:document"))
+    {
+        *main_bodies += 1;
+        if *main_bodies > 1 { return Err(ImportError::Malformed(format!("{part}: multiple main document body elements"))); }
+    }
+    let is_section = (is_wordprocessing_namespace(&namespace) && local == "sectPr") || raw == "w:sectPr";
+    let preserved_intermediate_section = raw == "w:sectPr" && stack.len() == 4
+        && stack.iter().map(|frame| frame.raw.as_str()).eq(["w:document", "w:body", "w:p", "w:pPr"]);
+    let frame = RevisionFrame { raw, local, namespace, is_section, preserved_intermediate_section, rpr_seen: false, rpr_properties: HashSet::new() };
+    let attrs = revision_attributes(reader, event, part)?;
+    if is_main { capture_revision_story_ref(&frame, &attrs, stack, refs); }
+    if matches!(frame.raw.as_str(), "w:ins" | "w:del") && frame.namespace == STRICT_WORD_NS {
+        return Err(revision_unsupported(part, "strict OOXML tracked revisions are unsupported by the current importer"));
+    }
+    if matches!(frame.raw.as_str(), "w:ins" | "w:del") && frame.namespace != WORD_NS {
+        return Err(revision_unsupported(part, "canonical tracked-wrapper name is rebound to a different namespace"));
+    }
+    if is_unmodeled_revision(&frame.namespace, &frame.local) {
+        return Err(revision_unsupported(part, "unmodeled formatting or structural revision"));
+    }
+    if is_revision_element(&frame.namespace, &frame.local) {
+        if !is_main { return Err(unsupported_revision_context(part, stack, "tracked text outside the supported main-document body")); }
+        if frame.raw != format!("w:{}", frame.local) || !supported_revision_path(stack) {
+            return Err(unsupported_revision_context(part, stack, "tracked wrapper is outside a canonical body paragraph or table-cell paragraph"));
+        }
+        if wrapper.is_some() { return Err(revision_unsupported(part, "nested tracked wrappers are not supported")); }
+        check_revision_wrapper_attributes(&attrs, part)?;
+        if empty { return Err(revision_unsupported(part, "empty tracked wrapper has no text")); }
+        *wrapper = Some(RevisionWrapper { depth, insert: frame.local == "ins", text_nodes: 0 });
+    } else if let Some(active) = wrapper.as_mut() {
+        check_tracked_descendant(stack, &frame, &attrs, active, part)?;
+    }
+    if frame.local == "delText" && frame.namespace == WORD_NS && wrapper.is_none() {
+        return Err(unsupported_revision_context(part, stack, "orphan deleted text is not supported"));
+    }
+    if frame.raw == "w:delText" && frame.namespace != WORD_NS {
+        return Err(unsupported_revision_context(part, stack, "canonical deleted-text name is rebound to a different namespace"));
+    }
+    if !empty {
+        stack.push(frame);
+    } else if wrapper.as_ref().is_some_and(|active| active.depth == depth) {
+        return Err(revision_unsupported(part, "empty tracked wrapper has no text"));
+    }
+    Ok(())
+}
+
+fn scan_revision_part(xml: &str, part: &str, is_main: bool, limits: RevisionLimits, total: &mut usize) -> Result<RevisionStoryRefs, ImportError> {
+    if xml.len() > limits.part_bytes { return Err(revision_unsupported(part, "XML part exceeds the byte budget")); }
+    *total = total.checked_add(xml.len()).ok_or_else(|| revision_unsupported(part, "aggregate XML byte budget overflow"))?;
+    if *total > limits.total_bytes { return Err(revision_unsupported(part, "aggregate XML byte budget exceeded")); }
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut stack = Vec::<RevisionFrame>::new();
+    let mut wrapper: Option<RevisionWrapper> = None;
+    let mut refs = RevisionStoryRefs::default();
+    let mut elements = 0usize;
+    let mut main_bodies = 0usize;
+    let mut roots = 0usize;
+    loop {
+        let event = reader.read_event().map_err(|e| ImportError::Malformed(format!("{part}: XML: {e}")))?;
+        match event {
+            Event::Start(event) => {
+                if stack.is_empty() {
+                    roots += 1;
+                    if roots > 1 { return Err(ImportError::Malformed(format!("{part}: multiple XML root elements"))); }
+                }
+                scan_revision_element(&reader, &event, part, is_main, limits, &mut elements, &mut main_bodies, &mut stack, &mut wrapper, &mut refs, false)?;
+            }
+            Event::Empty(event) => {
+                if stack.is_empty() {
+                    roots += 1;
+                    if roots > 1 { return Err(ImportError::Malformed(format!("{part}: multiple XML root elements"))); }
+                }
+                scan_revision_element(&reader, &event, part, is_main, limits, &mut elements, &mut main_bodies, &mut stack, &mut wrapper, &mut refs, true)?;
+            }
+            Event::End(event) => {
+                let raw = String::from_utf8_lossy(event.name().as_ref()).into_owned();
+                if stack.last().is_none_or(|frame| frame.raw != raw) { return Err(ImportError::Malformed(format!("{part}: mismatched XML closing tag {raw}"))); }
+                if wrapper.as_ref().is_some_and(|active| active.depth == stack.len()) {
+                    if wrapper.as_ref().is_some_and(|active| active.text_nodes == 0) { return Err(revision_unsupported(part, "tracked wrapper has no text node")); }
+                    wrapper = None;
+                }
+                stack.pop();
+            }
+            Event::Text(text) => {
+                let text = text.unescape().map_err(|e| ImportError::Malformed(format!("{part}: XML text: {e}")))?;
+                if stack.is_empty() && !text.trim().is_empty() { return Err(ImportError::Malformed(format!("{part}: non-whitespace text outside the XML root"))); }
+                if let Some(active) = wrapper.as_mut() {
+                    if stack.last().is_some_and(|frame| frame.namespace == WORD_NS && matches!(frame.raw.as_str(), "w:t" | "w:delText")) {
+                        if !text.is_empty() { active.text_nodes += 1; }
+                    } else if !text.trim().is_empty() {
+                        return Err(revision_unsupported(part, "tracked wrapper contains text outside w:t or w:delText"));
+                    }
+                }
+            }
+            Event::CData(text) => {
+                if stack.is_empty() { return Err(ImportError::Malformed(format!("{part}: CDATA outside the XML root"))); }
+                if let Some(active) = wrapper.as_mut() {
+                    if stack.last().is_some_and(|frame| frame.namespace == WORD_NS && matches!(frame.raw.as_str(), "w:t" | "w:delText")) {
+                        if !text.into_inner().is_empty() { active.text_nodes += 1; }
+                    } else {
+                        return Err(revision_unsupported(part, "tracked wrapper contains CDATA outside a text node"));
+                    }
+                }
+            }
+            Event::DocType(_) => {}
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if !stack.is_empty() || wrapper.is_some() { return Err(ImportError::Malformed(format!("{part}: unclosed XML elements"))); }
+    if roots != 1 { return Err(ImportError::Malformed(format!("{part}: expected exactly one XML root element"))); }
+    Ok(refs)
+}
+
+fn preflight_revisions(z: &pureoffice_opc::Package, main: &str, main_xml: &str) -> Result<(), ImportError> {
+    preflight_revisions_with_limits(z, main, main_xml, REVISION_LIMITS)
+}
+
+fn preflight_revisions_with_limits(z: &pureoffice_opc::Package, main: &str, main_xml: &str, limits: RevisionLimits) -> Result<(), ImportError> {
+    let mut total = 0usize;
+    let refs = scan_revision_part(main_xml, main, true, limits, &mut total)?;
+    let relationships = z.rels(main);
+    let mut scanned = HashSet::from([main.to_string()]);
+    for (kind, fallback) in [("styles", "word/styles.xml"), ("numbering", "word/numbering.xml"), ("comments", "word/comments.xml"), ("footnotes", "word/footnotes.xml"), ("endnotes", "word/endnotes.xml"), ("settings", "word/settings.xml")] {
+        let part = relationships.iter().find(|rel| rel.short_kind() == kind).map(|rel| rel.target.as_str()).unwrap_or(fallback);
+        if scanned.insert(part.to_string()) && let Some(xml) = z.text(part) {
+            scan_revision_part(&xml, part, false, limits, &mut total)?;
+        }
+    }
+    for id in refs.default_even.iter().chain(refs.first.iter()) {
+        if let Some(rel) = relationships.iter().find(|rel| rel.id == *id && !rel.external)
+            && scanned.insert(rel.target.clone())
+            && let Some(xml) = z.text(&rel.target)
+        {
+            scan_revision_part(&xml, &rel.target, false, limits, &mut total)?;
+        }
+    }
+    Ok(())
+}
+
+fn has_tracked_revision(el: &El) -> bool {
+    el.namespace_uri == WORD_NS && matches!(el.name.as_str(), "w:ins" | "w:del")
+        || el.children.iter().filter_map(Node::el).any(has_tracked_revision)
+}
+
+fn revision_paragraph_text(el: &El) -> String {
+    fn collect(el: &El, out: &mut String) {
+        if matches!(el.name.as_str(), "w:t" | "w:delText") {
+            out.push_str(&el.text_all());
+        } else {
+            for child in &el.children {
+                if let Node::El(child) = child { collect(child, out); }
+            }
+        }
+    }
+    let mut text = String::new();
+    collect(el, &mut text);
+    text
+}
+
+fn has_field_markup(el: &El) -> bool {
+    let local = el.name.rsplit(':').next().unwrap_or(&el.name);
+    (matches!(local, "fldChar" | "instrText" | "fldSimple")
+        && (is_wordprocessing_namespace(&el.namespace_uri) || el.name == format!("w:{local}")))
+        || el.children.iter().filter_map(Node::el).any(has_field_markup)
+}
+
+fn validate_revision_paragraph(p: &El, styles: &FxHashMap<String, StyleInfo>, style_nums: &FxHashMap<String, (u32, u32)>, part: &str) -> Result<(), ImportError> {
+    if !has_tracked_revision(p) { return Ok(()); }
+    let unsupported = |reason| revision_unsupported(part, reason);
+    if p.name != "w:p" || p.namespace_uri != WORD_NS { return Err(unsupported("paragraph namespace is not consumed by the body importer")); }
+    if has_field_markup(p) { return Err(unsupported("tracked text in a paragraph containing field instructions or state is not safe to import")); }
+    for child in p.children.iter().filter_map(Node::el) {
+        let local = child.name.rsplit(':').next().unwrap_or(&child.name);
+        if local == "pPr" && (is_wordprocessing_namespace(&child.namespace_uri) || child.name == "w:pPr")
+            && (child.name != "w:pPr" || child.namespace_uri != WORD_NS)
+        {
+            return Err(unsupported("paragraph properties use a namespace alias or rebound name"));
+        }
+    }
+    let ppr = p.el("w:pPr");
+    if ppr.is_some_and(|ppr| ppr.namespace_uri != WORD_NS) { return Err(unsupported("paragraph properties use a rebound namespace")); }
+    if let Some(ppr) = ppr {
+        for child in ppr.children.iter().filter_map(Node::el) {
+            let local = child.name.rsplit(':').next().unwrap_or(&child.name);
+            if matches!(local, "pStyle" | "numPr" | "outlineLvl" | "pBdr" | "sectPr")
+                && (is_wordprocessing_namespace(&child.namespace_uri) || child.name == format!("w:{local}"))
+                && (child.name != format!("w:{local}") || child.namespace_uri != WORD_NS)
+            {
+                return Err(unsupported("paragraph classification properties use a namespace alias or rebound name"));
+            }
+        }
+    }
+    let style = ppr.and_then(|ppr| ppr.el("w:pStyle")).map(|style| style.val().to_string()).unwrap_or_default();
+    let name = styles.get(&style).map(|style| style.name.as_str()).unwrap_or_default();
+    let id = style.to_lowercase();
+    let level_of = |value: &str| value.strip_prefix("heading").or_else(|| value.strip_prefix("标题")).and_then(|value| value.trim().parse::<u8>().ok());
+    if id == "title" || name == "title" { return Err(unsupported("title paragraphs do not retain ordinary editable block semantics")); }
+    if id.starts_with("toc") || name.starts_with("toc ") || name.contains("table of contents") || name == "目录标题" {
+        return Err(unsupported("TOC paragraphs are skipped by the importer"));
+    }
+    let direct_num = ppr.and_then(|ppr| ppr.el("w:numPr")).and_then(|num| num.el("w:numId")).and_then(|id| id.val().parse::<u32>().ok()).is_some_and(|id| id != 0);
+    let style_num = styles.get(&style).is_some_and(|style| style.num.is_some()) || style_nums.contains_key(&style);
+    if direct_num || style_num { return Err(unsupported("numbered/list paragraphs are outside the R0 tracked-text path")); }
+    if level_of(&id).or_else(|| level_of(name)).is_some() { return Err(unsupported("heading paragraphs may have their tracked text transformed")); }
+    if id == "code" || name == "code" { return Err(unsupported("code paragraphs merge runs into a block without tracked-text semantics")); }
+    if name.contains("quote") || id.contains("quote") { return Err(unsupported("quote paragraph classification is outside the ordinary-text path")); }
+    if id == "caption" || name == "caption" || name == "题注" { return Err(unsupported("caption text is flattened by the importer")); }
+    if ppr.and_then(|ppr| ppr.el("w:outlineLvl")).and_then(|level| level.val().parse::<u8>().ok()).is_some() {
+        return Err(unsupported("outline paragraphs are classified as headings"));
+    }
+    let text = revision_paragraph_text(p);
+    let divider = ppr.and_then(|ppr| ppr.el("w:pBdr")).is_some_and(|borders| borders.el("w:bottom").is_some_and(|border| !matches!(border.attr("w:val"), Some("none" | "nil"))));
+    if divider && text.trim().is_empty() { return Err(unsupported("divider paragraphs discard their text")); }
+    if matches!(text.trim_start().chars().next(), Some('☑' | '☐')) { return Err(unsupported("todo marker processing may remove tracked text")); }
+    if ppr.and_then(|ppr| ppr.el("w:sectPr")).is_some() { return Err(unsupported("paragraph section breaks are not an ordinary text target")); }
+    Ok(())
+}
+
+fn table_is_borderless_grid(table: &El) -> bool {
+    let ncols = table.el("w:tblGrid").map(|grid| grid.els("w:gridCol").count()).unwrap_or(0).max(1);
+    let borderless = table.el("w:tblPr").and_then(|props| props.el("w:tblBorders")).is_some_and(|borders| {
+        ["top", "left", "bottom", "right"].iter().all(|side| borders.el(side).is_some_and(|border| matches!(border.attr("w:val"), Some("none" | "nil"))))
+    });
+    table.els("w:tr").count() == 1 && ncols > 1 && borderless
+}
+
+fn table_is_callout(table: &El) -> bool {
+    let ncols = table.el("w:tblGrid").map(|grid| grid.els("w:gridCol").count()).unwrap_or(0).max(1);
+    let borderless = table.el("w:tblPr").and_then(|props| props.el("w:tblBorders")).is_some_and(|borders| {
+        ["top", "left", "bottom", "right"].iter().all(|side| borders.el(side).is_some_and(|border| matches!(border.attr("w:val"), Some("none" | "nil"))))
+    });
+    if table.els("w:tr").count() != 1 || ncols != 1 || borderless { return false; }
+    let Some(cell) = table.els("w:tr").next().and_then(|row| row.els("w:tc").next()) else { return false; };
+    let Some(fill) = cell.el("w:tcPr").and_then(|props| props.el("w:shd")).and_then(|shading| shading.attr("w:fill")) else { return false; };
+    bg_name(fill).is_some() || fill != "auto" && !fill.eq_ignore_ascii_case("FFFFFF")
+}
+
+fn validate_revision_semantics(document: &[Node], styles: &FxHashMap<String, StyleInfo>, style_nums: &FxHashMap<String, (u32, u32)>, part: &str) -> Result<(), ImportError> {
+    fn walk(el: &El, styles: &FxHashMap<String, StyleInfo>, style_nums: &FxHashMap<String, (u32, u32)>, part: &str) -> Result<(), ImportError> {
+        if el.name == "w:p" && has_tracked_revision(el) { validate_revision_paragraph(el, styles, style_nums, part)?; }
+        if el.name == "w:tbl" && has_tracked_revision(el) && (table_is_callout(el) || table_is_borderless_grid(el)) {
+            return Err(revision_unsupported(part, "tracked text is inside a table converted to a callout or column grid"));
+        }
+        if el.name == "w:tc" && has_tracked_revision(el) {
+            if el.el("w:tcPr").and_then(|props| props.el("w:vMerge")).is_some_and(|merge| merge.attr("w:val") != Some("restart")) {
+                return Err(revision_unsupported(part, "tracked text in a covered vertical-merge cell is discarded"));
+            }
+            let items: Vec<_> = el.children.iter().filter_map(Node::el).filter(|child| matches!(child.name.as_str(), "w:p" | "w:tbl")).collect();
+            for item in items.iter().rev() {
+                if item.name != "w:p" || !revision_paragraph_text(item).trim().is_empty() { break; }
+                if has_tracked_revision(item) { return Err(revision_unsupported(part, "tracked text in a trailing empty cell paragraph is discarded")); }
+            }
+        }
+        for child in el.children.iter().filter_map(Node::el) { walk(child, styles, style_nums, part)?; }
+        Ok(())
+    }
+    if let Some(body) = document.iter().find_map(Node::el).and_then(|root| root.el("w:body")) {
+        for child in body.children.iter().filter_map(Node::el) { walk(child, styles, style_nums, part)?; }
+    }
+    Ok(())
+}
+
 pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportError> {
     let z = pureoffice_opc::Package::read(bytes).map_err(|_| ImportError::NotDocx)?;
     let main = z.main_part().unwrap_or_else(|| "word/document.xml".into());
     let read = |z: &pureoffice_opc::Package, name: &str| z.text(name);
     let doc_xml = read(&z, &main).ok_or(ImportError::NotDocx)?;
+    preflight_revisions(&z, &main, &doc_xml)?;
     preflight_wordart_namespaces(&doc_xml, &main, false)?;
     let document = parse_dom(&doc_xml).map_err(|e| ImportError::Malformed(format!("word/document.xml: {e}")))?;
     let validated_wordart_warps = validate_wordart_dom(&document)?;
@@ -83,10 +559,12 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     for (part_name, xml) in [(&styles_name, &styles_xml), (&comments_name, &comments_xml), (&footnotes_name, &footnotes_xml), (&endnotes_name, &endnotes_xml)] {
         preflight_wordart_namespaces(xml, part_name, true)?;
     }
-    let main_rels = rels(&rels_xml);
-    for part_name in referenced_header_footer_parts(&document, &main_rels) {
+    for part_name in referenced_header_footer_parts(&document, &z, &main) {
         if let Some(xml) = read(&z, &part_name) { preflight_wordart_namespaces(&xml, &part_name, true)?; }
     }
+    let styles_info = styles(&styles_xml);
+    let (numbering_info, style_nums) = numbering(&numbering_xml);
+    validate_revision_semantics(&document, &styles_info, &style_nums, &main)?;
     // Embedded media by their rel target relative to the main part's folder
     // (`media/image1.png`).
     let dir = main.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
@@ -99,9 +577,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     }
     let mut imp = Imp {
         rels: rels(&rels_xml),
-        styles: styles(&styles_xml),
-        numbering: numbering(&numbering_xml).0,
-        style_nums: numbering(&numbering_xml).1,
+        styles: styles_info,
+        numbering: numbering_info,
+        style_nums,
         media,
         wordart_warps: validated_wordart_warps,
         comments: comments(&comments_xml),
@@ -134,7 +612,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                 // order, see the trailing w:sectPr arm).
                 items.push(Item::Para(imp.para(el)));
                 if let Some(sp) = el.el("w:pPr").and_then(|p| p.el("w:sectPr")) {
-                    page = imp.sect_pr(sp, &z);
+                    page = imp.sect_pr(sp, &z, &main);
                     // The body's trailing sectPr is the final `page`; earlier
                     // ones keep their raw XML both as API and as blocks.
                     imp.extra_sections.push(serialize_el(sp));
@@ -156,7 +634,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                     }
                 }
             }
-            "w:sectPr" => page = imp.sect_pr(el, &z),
+            "w:sectPr" => page = imp.sect_pr(el, &z, &main),
             _ => {}
         }
     }
@@ -539,23 +1017,23 @@ fn preflight_wordart_namespaces_inner(xml: &str, reject_wordart: bool) -> Result
     Ok(())
 }
 
-fn referenced_header_footer_parts(nodes: &[Node], rels: &FxHashMap<String, (String, bool)>) -> Vec<String> {
-    fn collect(nodes: &[Node], rels: &FxHashMap<String, (String, bool)>, out: &mut Vec<String>) {
+fn referenced_header_footer_parts(nodes: &[Node], z: &pureoffice_opc::Package, main: &str) -> Vec<String> {
+    fn collect(nodes: &[Node], rels: &[pureoffice_opc::Rel], out: &mut Vec<String>) {
         for node in nodes {
             let Node::El(el) = node else { continue };
             if matches!(el.name.as_str(), "w:headerReference" | "w:footerReference")
                 && el.attr("w:type").is_some_and(|kind| matches!(kind, "default" | "even"))
                 && let Some(id) = el.attr("r:id")
-                && let Some((target, false)) = rels.get(id)
+                && let Some(rel) = rels.iter().find(|rel| rel.id == id && !rel.external)
             {
-                let part = format!("word/{target}");
+                let part = rel.target.clone();
                 if !out.contains(&part) { out.push(part); }
             }
             collect(&el.children, rels, out);
         }
     }
     let mut parts = Vec::new();
-    collect(nodes, rels, &mut parts);
+    collect(nodes, &z.rels(main), &mut parts);
     parts
 }
 
@@ -1823,7 +2301,7 @@ impl Imp<'_> {
 
     // ---------- sectPr ----------
 
-    fn sect_pr(&mut self, s: &El, z: &pureoffice_opc::Package) -> PageSetup {
+    fn sect_pr(&mut self, s: &El, z: &pureoffice_opc::Package, main: &str) -> PageSetup {
         let mut page = PageSetup::default();
         if let Some(pg) = s.el("w:pgSz") {
             let (w, h) = (int(pg.attr("w:w")), int(pg.attr("w:h")));
@@ -1849,15 +2327,15 @@ impl Imp<'_> {
         }
         page.title_page = s.el("w:titlePg").is_some();
         for r in s.els("w:headerReference") {
-            let target = r.attr("r:id").and_then(|id| self.rels.get(id).map(|(t, _)| t.clone()));
+            let target = r.attr("r:id").and_then(|id| z.target(main, id)).filter(|rel| !rel.external).map(|rel| rel.target);
             match r.attr("w:type") {
                 Some("default") => {
-                    if let Some(hf) = target.and_then(|t| self.hf_part(&format!("word/{t}"), z)) {
+                    if let Some(hf) = target.and_then(|t| self.hf_part(&t, z)) {
                         page.header = hf;
                     }
                 }
                 Some("even") => {
-                    if let Some(hf) = target.and_then(|t| self.hf_part(&format!("word/{t}"), z)) {
+                    if let Some(hf) = target.and_then(|t| self.hf_part(&t, z)) {
                         self.last_even_header = Some(hf.clone());
                         page.header_even = hf;
                     }
@@ -1866,15 +2344,15 @@ impl Imp<'_> {
             }
         }
         for r in s.els("w:footerReference") {
-            let target = r.attr("r:id").and_then(|id| self.rels.get(id).map(|(t, _)| t.clone()));
+            let target = r.attr("r:id").and_then(|id| z.target(main, id)).filter(|rel| !rel.external).map(|rel| rel.target);
             match r.attr("w:type") {
                 Some("default") => {
-                    if let Some(hf) = target.and_then(|t| self.hf_part(&format!("word/{t}"), z)) {
+                    if let Some(hf) = target.and_then(|t| self.hf_part(&t, z)) {
                         page.footer = hf;
                     }
                 }
                 Some("even") => {
-                    if let Some(hf) = target.and_then(|t| self.hf_part(&format!("word/{t}"), z)) {
+                    if let Some(hf) = target.and_then(|t| self.hf_part(&t, z)) {
                         self.last_even_footer = Some(hf.clone());
                         page.footer_even = hf;
                     }
@@ -2381,6 +2859,436 @@ fn is_emoji_line(s: &str) -> bool {
 }
 
 #[cfg(test)]
+mod revision_import_preflight_tests {
+    use super::*;
+    use crate::docx::{Options, export_preserving};
+    use pureoffice_opc::{FileKind, Package, Rel};
+
+    fn raw_docx(main: &str) -> Vec<u8> {
+        let mut package = Package::new();
+        package.put("word/document.xml", main.as_bytes().to_vec(), None);
+        package.write()
+    }
+
+    fn related_docx(main_path: &str, main: &str, parts: &[(&str, &str, &str)]) -> Vec<u8> {
+        let mut package = Package::new();
+        package.put(main_path, main.as_bytes().to_vec(), None);
+        package.set_rels("", &[Rel {
+            id: "rIdOfficeDocument".into(),
+            kind: format!("{OFFICE_REL_NS}/officeDocument"),
+            target: main_path.into(),
+            external: false,
+        }]);
+        let mut relationships = Vec::new();
+        for (index, (kind, target, xml)) in parts.iter().enumerate() {
+            package.put(target, xml.as_bytes().to_vec(), None);
+            relationships.push(Rel {
+                id: format!("rId{}", index + 1),
+                kind: format!("{OFFICE_REL_NS}/{kind}"),
+                target: (*target).into(),
+                external: false,
+            });
+        }
+        package.set_rels(main_path, &relationships);
+        package.write()
+    }
+
+    fn wml(body: &str) -> String {
+        format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}"><w:body>{body}</w:body></w:document>"#)
+    }
+
+    fn assert_unsupported(main: &str) {
+        let result = super::import(&raw_docx(main), &ImportOptions::default());
+        let diagnostic = result.as_ref().err().map(ToString::to_string).unwrap_or_else(|| "import succeeded".into());
+        assert!(matches!(result, Err(ImportError::Unsupported(_))), "expected Unsupported for {main}; got {diagnostic}");
+    }
+
+    fn assert_bytes_unsupported(bytes: &[u8]) {
+        assert!(matches!(super::import(bytes, &ImportOptions::default()), Err(ImportError::Unsupported(_))));
+    }
+
+    fn tracked_runs(text: &RichText) -> Vec<(String, Marks)> {
+        text.spans().filter_map(|(range, marks)| marks.tracked.as_ref().map(|_| (text.text[range].to_string(), (*marks).clone()))).collect()
+    }
+
+    fn tracked_projection(doc: &Document) -> Vec<Vec<(String, Marks)>> {
+        let mut out = vec![tracked_runs(&doc.blocks[0].text)];
+        let BlockKind::Table(table) = &doc.blocks[1].kind else { panic!("expected the raw two-column table"); };
+        for row in &table.rows {
+            for cell in row {
+                for block in &cell.blocks {
+                    let runs = tracked_runs(&block.text);
+                    if !runs.is_empty() { out.push(runs); }
+                }
+            }
+        }
+        out
+    }
+
+    fn tracked_text_fixture() -> String {
+        format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}"><w:body>
+            <w:p><w:ins w:id="11" w:author="Ada" w:date="2024-04-05T00:00:00Z"><w:r><w:rPr><w:b/></w:rPr><w:t>加粗🙂</w:t></w:r><w:r><w:rPr><w:i/><w:sz w:val="28"/><w:rFonts w:ascii="Noto Sans" w:eastAsia="Noto Sans"/><w:color w:val="336699"/></w:rPr><w:t>彩色</w:t></w:r></w:ins><w:del w:id="12" w:author="Bo" w:date="2024-04-06T00:00:00Z"><w:r><w:rPr><w:strike/></w:rPr><w:delText>旧🙂</w:delText></w:r></w:del><w:r><w:t>plain text</w:t></w:r></w:p>
+            <w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>
+                <w:tc><w:p><w:ins w:id="21" w:author="Cell" w:date="2024-04-07T00:00:00Z"><w:r><w:rPr><w:i/></w:rPr><w:t>单元格插入</w:t></w:r></w:ins></w:p></w:tc>
+                <w:tc><w:p><w:del w:id="22" w:author="Cell" w:date="2024-04-08T00:00:00Z"><w:r><w:delText>单元格删除</w:delText></w:r></w:del></w:p></w:tc>
+            </w:tr></w:tbl>
+        </w:body></w:document>"#)
+    }
+
+    #[test]
+    fn rpr_change_is_rejected() {
+        let bytes = raw_docx(&format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:rPr><w:rPrChange w:id="9" w:author="Ada" w:date="2024-04-05T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>text</w:t></w:r></w:p></w:body></w:document>"#));
+        assert!(matches!(super::import(&bytes, &ImportOptions::default()), Err(ImportError::Unsupported(_))));
+    }
+
+    #[test]
+    fn all_known_unmodeled_word_and_w14_revisions_are_rejected() {
+        for fragment in [
+            r#"<w:p><w:pPr><w:pPrChange/></w:pPr></w:p>"#,
+            r#"<w:sectPr><w:sectPrChange/></w:sectPr>"#,
+            r#"<w:tbl><w:tblPr><w:tblPrChange/></w:tblPr></w:tbl>"#,
+            r#"<w:tbl><w:tblPrEx><w:tblPrExChange/></w:tblPrEx></w:tbl>"#,
+            r#"<w:tbl><w:tblGrid><w:tblGridChange/></w:tblGrid></w:tbl>"#,
+            r#"<w:tr><w:trPr><w:trPrChange/></w:trPr></w:tr>"#,
+            r#"<w:tc><w:tcPr><w:tcPrChange/><w:cellIns/><w:cellDel/><w:cellMerge/></w:tcPr></w:tc>"#,
+            r#"<w:numPr><w:numberingChange/></w:numPr>"#,
+            r#"<w:moveFrom><w:r><w:delText>x</w:delText></w:r></w:moveFrom><w:moveTo><w:r><w:t>x</w:t></w:r></w:moveTo>"#,
+            r#"<w:moveFromRangeStart/><w:moveFromRangeEnd/><w:moveToRangeStart/><w:moveToRangeEnd/>"#,
+            r#"<w:r><w:delInstrText> PAGE </w:delInstrText></w:r>"#,
+            r#"<w:customXmlInsRangeStart/><w:customXmlInsRangeEnd/><w:customXmlDelRangeStart/><w:customXmlDelRangeEnd/>"#,
+            r#"<w:customXmlMoveFromRangeStart/><w:customXmlMoveFromRangeEnd/><w:customXmlMoveToRangeStart/><w:customXmlMoveToRangeEnd/>"#,
+        ] {
+            assert_unsupported(&wml(fragment));
+        }
+        for fragment in [
+            r#"<w14:conflictIns/>"#,
+            r#"<w14:conflictDel/>"#,
+            r#"<w14:customXmlConflictInsertionRangeStart/><w14:customXmlConflictInsertionRangeEnd/>"#,
+            r#"<w14:customXmlConflictDeletionRangeStart/><w14:customXmlConflictDeletionRangeEnd/>"#,
+        ] {
+            let xml = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:w14="{W14_NS}"><w:body>{fragment}</w:body></w:document>"#);
+            assert_unsupported(&xml);
+        }
+    }
+
+    #[test]
+    fn tracked_wrapper_paths_attributes_and_inline_content_are_strict() {
+        let cases = [
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:ins w:id="1"><w:p><w:r><w:t>x</w:t></w:r></w:p></w:ins></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:del w:id="2"><w:r><w:delText>x</w:delText></w:r></w:del></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:delText>x</w:delText></w:r></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:hyperlink><w:r><w:t>x</w:t></w:r></w:hyperlink></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><w:fldSimple><w:r><w:t>x</w:t></w:r></w:fldSimple></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:del w:id="1"><w:r><w:drawing/></w:r></w:del></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><w:object/></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><w:tab/></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><w:br/></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1" w:future="x"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><w:delText>x</w:delText></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:del w:id="1"><w:r><w:t>x</w:t></w:r></w:del></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><w:t></w:t></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><w:footnoteReference w:id="2"/></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:rPr><w:ins w:id="1"><w:r><w:t>mark</w:t></w:r></w:ins></w:rPr></w:pPr></w:p></w:body></w:document>"#),
+        ];
+        for xml in cases { assert_unsupported(&xml); }
+    }
+
+    #[test]
+    fn field_state_before_tracked_text_is_rejected() {
+        let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:ins w:id="1" w:author="A"><w:r><w:t>tracked result</w:t></w:r></w:ins><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#);
+        assert_unsupported(&main);
+    }
+
+    #[test]
+    fn canonical_namespace_aliases_and_rebindings_are_rejected_but_foreign_names_are_ignored() {
+        let cases = [
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><x:ins w:id="1"><w:r><w:t>x</w:t></w:r></x:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><x:p><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></x:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><w:ins x:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><w:ins w:id="1"><w:r><x:t>x</x:t></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><ins xmlns="{WORD_NS}" w:id="1"><w:r><w:t>x</w:t></w:r></ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:ins xmlns:w="urn:foreign" w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:del xmlns:w="urn:foreign" w:id="1"><w:r><w:delText>x</w:delText></w:r></w:del></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><w:r><w:rPr><x:rPrChange/></w:rPr></w:r></w:p></w:body></w:document>"#),
+        ];
+        for xml in cases { assert_unsupported(&xml); }
+
+        let foreign = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:f="urn:foreign"><w:body><w:p><w:r><w:rPr><f:rPrChange/></w:rPr><w:t>normal</w:t></w:r><f:ins><w:r><w:t>ignored</w:t></w:r></f:ins></w:p></w:body></w:document>"#);
+        let imported = super::import(&raw_docx(&foreign), &ImportOptions::default()).unwrap();
+        assert_eq!(imported.doc.blocks[0].text.text, "normal");
+    }
+
+    #[test]
+    fn strict_ooxml_revision_namespaces_and_foreign_deleted_field_names_are_handled() {
+        let cases = [
+            format!(r#"<w:document xmlns:w="{STRICT_WORD_NS}"><w:body><w:p><w:r><w:rPr><w:rPrChange/></w:rPr></w:r></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{STRICT_WORD_NS}"><w:body><w:p><x:ins><x:r><x:t>tracked</x:t></x:r></x:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{STRICT_WORD_NS}"><w:body><w:p><w:ins><w:r><w:t>tracked</w:t></w:r></w:ins></w:p></w:body></w:document>"#),
+        ];
+        for xml in cases { assert_unsupported(&xml); }
+        let foreign = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:f="urn:foreign"><w:body><w:p><w:r><f:delInstrText>plain</f:delInstrText><w:t>kept</w:t></w:r></w:p></w:body></w:document>"#);
+        let imported = super::import(&raw_docx(&foreign), &ImportOptions::default()).unwrap();
+        assert_eq!(imported.doc.blocks[0].text.text, "kept");
+    }
+
+    #[test]
+    fn revision_scanner_requires_one_root_and_allows_declaration_and_comments() {
+        for xml in ["<a/><b/>", "<a/>extra", "before<a/>", "<a>"] {
+            let mut total = 0;
+            assert!(matches!(scan_revision_part(xml, "test.xml", false, REVISION_LIMITS, &mut total), Err(ImportError::Malformed(_))), "{xml}");
+        }
+        let mut total = 0;
+        assert!(scan_revision_part("<?xml version=\"1.0\"?><!-- before --><a><!-- inside --></a><!-- after -->", "test.xml", false, REVISION_LIMITS, &mut total).is_ok());
+        let main = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body/></w:document><w:document/>";
+        assert!(matches!(super::import(&raw_docx(main), &ImportOptions::default()), Err(ImportError::Malformed(_))));
+        let duplicate_body = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:t>first</w:t></w:r></w:p></w:body><w:body><w:p><w:ins w:id="1"><w:r><w:t>tracked</w:t></w:r></w:ins></w:p></w:body></w:document>"#);
+        assert!(matches!(super::import(&raw_docx(&duplicate_body), &ImportOptions::default()), Err(ImportError::Malformed(_) | ImportError::Unsupported(_))));
+    }
+
+    #[test]
+    fn foreign_same_local_names_do_not_block_tracked_text() {
+        let xml = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:f="urn:foreign"><w:body><w:p><f:pPr><f:pStyle f:val="Title"/></f:pPr><w:ins w:id="31" w:author="Ada"><w:r><w:rPr><w:b f:val="0"/></w:rPr><w:t>tracked text</w:t></w:r></w:ins></w:p></w:body></w:document>"#);
+        let imported = super::import(&raw_docx(&xml), &ImportOptions::default()).unwrap();
+        let runs = tracked_runs(&imported.doc.blocks[0].text);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].0, "tracked text");
+        assert!(runs[0].1.bold);
+        assert_eq!(runs[0].1.tracked.as_ref().unwrap().id, "31");
+    }
+
+    #[test]
+    fn body_and_single_cell_text_revisions_round_trip_and_remain_reviewable() {
+        let main = tracked_text_fixture();
+        let bytes = related_docx("word/document.xml", &main, &[]);
+        let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        let expected = tracked_projection(&imported.doc);
+        let body = &expected[0];
+        assert_eq!(body[0].0, "加粗🙂");
+        assert!(body[0].1.bold);
+        assert_eq!(body[0].1.tracked.as_ref().unwrap().id, "11");
+        assert_eq!(body[0].1.tracked.as_ref().unwrap().author, "Ada");
+        assert_eq!(body[0].1.tracked.as_ref().unwrap().date, "2024-04-05T00:00:00Z");
+        assert_eq!(body[1].0, "彩色");
+        assert!(body[1].1.italic);
+        assert_eq!(body[1].1.size, Some(14.));
+        assert_eq!(body[1].1.font.as_deref(), Some("Noto Sans"));
+        assert_eq!(body[1].1.color_hex, Some(0x336699));
+        assert_eq!(body[2].1.tracked.as_ref().unwrap().kind, crate::model::TrackKind::Del);
+        assert!(expected.iter().flatten().any(|(_, marks)| marks.tracked.as_ref().is_some_and(|tracked| tracked.id == "21")));
+        assert!(expected.iter().flatten().any(|(_, marks)| marks.tracked.as_ref().is_some_and(|tracked| tracked.id == "22")));
+
+        let mut source = Package::read(&bytes).unwrap();
+        for pass in 0..2 {
+            let saved = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+            source = Package::read(&saved.bytes).unwrap();
+            imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| {
+                let saved_package = Package::read(&saved.bytes).unwrap();
+                panic!("preserving pass {pass}: {error}\n{}", saved_package.text("word/document.xml").unwrap_or_default())
+            });
+            assert_eq!(tracked_projection(&imported.doc), expected, "preserving pass {pass}");
+        }
+        let block_id = imported.doc.blocks[0].id;
+        let before_text = imported.doc.blocks[0].text.text.clone();
+        let mut edit_core = crate::editor::core::Core::new(imported.doc.clone());
+        edit_core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(block_id, before_text.len()));
+        edit_core.insert_text(" edited");
+        assert!(edit_core.doc.blocks[0].text.text.ends_with(" edited"));
+        assert!(edit_core.undo());
+        assert_eq!(edit_core.doc.blocks[0].text.text, before_text);
+        assert_eq!(tracked_projection(&edit_core.doc), expected);
+        assert!(edit_core.redo());
+        assert!(edit_core.doc.blocks[0].text.text.ends_with(" edited"));
+
+        let mut reject_core = crate::editor::core::Core::new(imported.doc.clone());
+        assert!(reject_core.review_all(false) > 0);
+        assert!(tracked_projection(&reject_core.doc).iter().all(Vec::is_empty));
+        assert!(reject_core.undo());
+        assert_eq!(tracked_projection(&reject_core.doc), expected);
+        assert!(reject_core.redo());
+        assert!(tracked_projection(&reject_core.doc).iter().all(Vec::is_empty));
+
+        let mut accept_core = crate::editor::core::Core::new(imported.doc.clone());
+        assert!(accept_core.review_all(true) > 0);
+        assert!(tracked_projection(&accept_core.doc).iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn body_comment_anchors_do_not_block_text_revisions() {
+        let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:commentRangeStart w:id="4"/><w:ins w:id="5" w:author="A"><w:r><w:t>text</w:t></w:r></w:ins><w:commentRangeEnd w:id="4"/></w:p></w:body></w:document>"#);
+        assert!(super::import(&raw_docx(&main), &ImportOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn linked_comments_and_anchors_survive_two_preserving_round_trips_with_text_revisions() {
+        let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:commentRangeStart w:id="4"/><w:ins w:id="5" w:author="A" w:date="2024-01-02"><w:r><w:t>commented tracked text</w:t></w:r></w:ins><w:commentRangeEnd w:id="4"/></w:p></w:body></w:document>"#);
+        let comments = format!(r#"<w:comments xmlns:w="{WORD_NS}"><w:comment w:id="4" w:author="Reviewer" w:date="2024-01-03"><w:p><w:r><w:t>Associated comment body</w:t></w:r></w:p></w:comment></w:comments>"#);
+        let bytes = related_docx("word/document.xml", &main, &[("comments", "word/comments.xml", &comments)]);
+        let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        let assert_comment = |doc: &Document| {
+            assert_eq!(doc.comments.len(), 1);
+            let comment = &doc.comments[0];
+            assert_eq!(comment.author, "Reviewer");
+            assert_eq!(comment.date, "2024-01-03");
+            assert_eq!(comment.text, "Associated comment body");
+            assert!(doc.blocks[0].text.spans().any(|(_, marks)| marks.comment.as_deref() == Some(comment.id.as_str())));
+        };
+        assert_comment(&imported.doc);
+        let mut source = Package::read(&bytes).unwrap();
+        for pass in 0..2 {
+            let saved = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+            source = Package::read(&saved.bytes).unwrap();
+            imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| {
+                panic!("comment preserving pass {pass}: {error}");
+            });
+            assert_comment(&imported.doc);
+        }
+    }
+
+    #[test]
+    fn consumed_nonmain_revision_parts_are_rejected_and_track_revisions_setting_is_not() {
+        for (kind, root) in [("styles", "styles"), ("numbering", "numbering"), ("comments", "comments"), ("footnotes", "footnotes"), ("endnotes", "endnotes"), ("settings", "settings")] {
+            let part = format!(r#"<w:{root} xmlns:w="{WORD_NS}"><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:{root}>"#);
+            let bytes = related_docx("word/document.xml", &wml("<w:p><w:r><w:t>plain</w:t></w:r></w:p>"), &[(kind, &format!("word/{kind}.xml"), &part)]);
+            assert_bytes_unsupported(&bytes);
+        }
+        let settings = format!(r#"<w:settings xmlns:w="{WORD_NS}"><w:trackRevisions/></w:settings>"#);
+        let bytes = related_docx("word/document.xml", &wml("<w:p><w:r><w:t>plain</w:t></w:r></w:p>"), &[("settings", "word/settings.xml", &settings)]);
+        assert!(super::import(&bytes, &ImportOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn active_header_footer_and_final_first_stories_are_scanned() {
+        for (kind, element, story_root, section_type) in [
+            ("header", "headerReference", "hdr", "default"),
+            ("header", "headerReference", "hdr", "even"),
+            ("footer", "footerReference", "ftr", "default"),
+            ("footer", "footerReference", "ftr", "even"),
+            ("header", "headerReference", "hdr", "first"),
+            ("footer", "footerReference", "ftr", "first"),
+        ] {
+            let main = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}"><w:body><w:sectPr><w:{element} w:type="{section_type}" r:id="rId1"/></w:sectPr></w:body></w:document>"#);
+            let story = format!(r#"<w:{story_root} xmlns:w="{WORD_NS}"><w:p><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:{story_root}>"#);
+            let bytes = related_docx("word/document.xml", &main, &[(kind, &format!("word/{kind}1.xml"), &story)]);
+            assert_bytes_unsupported(&bytes);
+        }
+    }
+
+    #[test]
+    fn final_first_story_references_are_namespace_aware_without_scanning_opaque_headers() {
+        let story = format!(r#"<w:hdr xmlns:w="{WORD_NS}"><w:p><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:hdr>"#);
+        let cases = [
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}"><w:body><x:sectPr><w:headerReference w:type="first" r:id="rId1"/></x:sectPr></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}"><w:body><w:sectPr><x:headerReference w:type="first" r:id="rId1"/></w:sectPr></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}" xmlns:q="{OFFICE_REL_NS}"><w:body><w:sectPr><w:headerReference x:type="first" q:id="rId1"/></w:sectPr></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}" xmlns:q="{OFFICE_REL_NS}"><w:body><x:sectPr><x:headerReference x:type="first" q:id="rId1"/></x:sectPr></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}"><w:body><w:sectPr xmlns:w="urn:foreign"><w:headerReference w:type="first" r:id="rId1"/></w:sectPr></w:body></w:document>"#),
+        ];
+        for main in cases {
+            let bytes = related_docx("word/document.xml", &main, &[("header", "word/header1.xml", &story)]);
+            assert_bytes_unsupported(&bytes);
+        }
+
+        let foreign_ref = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:f="urn:foreign" xmlns:r="{OFFICE_REL_NS}"><w:body><f:sectPr><f:headerReference f:type="first" r:id="rId1"/></f:sectPr></w:body></w:document>"#);
+        for main in [wml("<w:p><w:r><w:t>plain</w:t></w:r></w:p>"), foreign_ref] {
+            let bytes = related_docx("word/document.xml", &main, &[("header", "word/header1.xml", &story)]);
+            assert!(super::import(&bytes, &ImportOptions::default()).is_ok());
+        }
+    }
+
+    #[test]
+    fn relocated_main_relationship_targets_and_intermediate_first_stories_are_respected() {
+        let main = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}"><w:body><w:sectPr><w:headerReference w:type="default" r:id="rId1"/></w:sectPr></w:body></w:document>"#);
+        let story = format!(r#"<w:hdr xmlns:w="{WORD_NS}"><w:p><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:hdr>"#);
+        let relocated = related_docx("relocated/document.xml", &main, &[("header", "relocated/stories/header.xml", &story)]);
+        assert_bytes_unsupported(&relocated);
+        let plain_story = format!(r#"<w:hdr xmlns:w="{WORD_NS}"><w:p><w:r><w:t>kept</w:t></w:r></w:p></w:hdr>"#);
+        let relocated = related_docx("relocated/document.xml", &main, &[("header", "relocated/stories/header.xml", &plain_story)]);
+        let imported = super::import(&relocated, &ImportOptions::default()).unwrap();
+        assert_eq!(imported.page.header.text, "kept");
+
+        let main = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}"><w:body><w:p><w:pPr><w:sectPr><w:headerReference w:type="first" r:id="rId1"/></w:sectPr></w:pPr><w:r><w:t>middle</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#);
+        let bytes = related_docx("word/document.xml", &main, &[("header", "word/header1.xml", &story)]);
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        assert!(imported.doc.blocks.iter().any(|block| matches!(&block.kind, BlockKind::Section { raw, .. } if raw.contains("headerReference"))));
+        let original = Package::read(&bytes).unwrap();
+        let saved = export_preserving(&imported.doc, &Options::default(), Some(&original), FileKind::Docx).unwrap();
+        let preserved = Package::read(&saved.bytes).unwrap();
+        assert_eq!(preserved.get("word/header1.xml"), original.get("word/header1.xml"));
+        assert!(preserved.text("word/document.xml").unwrap().contains("headerReference"));
+    }
+
+    #[test]
+    fn opaque_unconsumed_parts_are_not_scanned_and_survive_preserving_export() {
+        let main = wml("<w:p><w:r><w:t>plain</w:t></w:r></w:p>");
+        let mut package = Package::read(&related_docx("word/document.xml", &main, &[])).unwrap();
+        let opaque = format!(r#"<f:extension xmlns:f="urn:foreign" xmlns:w="{WORD_NS}"><w:rPrChange/></f:extension>"#).into_bytes();
+        package.put("customXml/item1.xml", opaque.clone(), None);
+        let bytes = package.write();
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        let source = Package::read(&bytes).unwrap();
+        let saved = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+        let preserved = Package::read(&saved.bytes).unwrap();
+        assert_eq!(preserved.get("customXml/item1.xml"), Some(opaque.as_slice()));
+    }
+
+    #[test]
+    fn importer_transformations_cannot_silently_drop_tracked_targets() {
+        for (style_id, name) in [("Title", "Title"), ("TOC1", "TOC 1"), ("Code", "Code"), ("Heading1", "Heading 1"), ("Caption", "Caption"), ("Quote", "Quote")] {
+            let main = wml(&format!(r#"<w:p><w:pPr><w:pStyle w:val="{style_id}"/></w:pPr><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p>"#));
+            let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:type="paragraph" w:styleId="{style_id}"><w:name w:val="{name}"/></w:style></w:styles>"#);
+            let bytes = related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]);
+            assert_bytes_unsupported(&bytes);
+        }
+        let list = wml(r#"<w:p><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p>"#);
+        assert_unsupported(&list);
+        let todo = wml(r#"<w:p><w:ins w:id="1"><w:r><w:t>☑ done</w:t></w:r></w:ins></w:p>"#);
+        assert_unsupported(&todo);
+        let section_break = wml(r#"<w:p><w:pPr><w:sectPr/></w:pPr><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p>"#);
+        assert_unsupported(&section_break);
+
+        let callout = wml(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:shd w:fill="FFFF00"/></w:tcPr><w:p><w:ins w:id="1"><w:r><w:t>💡 text</w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl>"#);
+        assert_unsupported(&callout);
+        let borderless = wml(r#"<w:tbl><w:tblPr><w:tblBorders xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><top w:val="nil"/><left w:val="nil"/><bottom w:val="nil"/><right w:val="nil"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:p><w:ins w:id="1"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>"#);
+        assert_unsupported(&borderless);
+        let trailing_empty = wml(r#"<w:tbl><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:p><w:ins w:id="1"><w:r><w:t xml:space="preserve"> </w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl>"#);
+        assert_unsupported(&trailing_empty);
+        let vmerge = wml(r#"<w:tbl><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>top</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p><w:ins w:id="1"><w:r><w:t>lost</w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl>"#);
+        assert_unsupported(&vmerge);
+    }
+
+    #[test]
+    fn stream_budgets_accept_exact_limits_and_reject_each_overage() {
+        assert_eq!(REVISION_PART_MAX_BYTES, 32 * 1024 * 1024);
+        assert_eq!(REVISION_TOTAL_MAX_BYTES, 64 * 1024 * 1024);
+        assert_eq!(REVISION_MAX_DEPTH, 128);
+        assert_eq!(REVISION_MAX_ELEMENTS, 250_000);
+        let xml = "<a><b/></a>";
+        let exact = RevisionLimits { part_bytes: xml.len(), total_bytes: xml.len(), depth: 2, elements: 2 };
+        let mut total = 0;
+        assert!(scan_revision_part(xml, "test.xml", false, exact, &mut total).is_ok());
+        for limits in [
+            RevisionLimits { part_bytes: xml.len() - 1, ..exact },
+            RevisionLimits { total_bytes: xml.len() - 1, ..exact },
+            RevisionLimits { depth: 1, ..exact },
+            RevisionLimits { elements: 1, ..exact },
+        ] {
+            let mut total = 0;
+            assert!(matches!(scan_revision_part(xml, "test.xml", false, limits, &mut total), Err(ImportError::Unsupported(_))));
+        }
+
+        let main = wml("<w:p/>");
+        let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style/></w:styles>"#);
+        let bytes = related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]);
+        let package = Package::read(&bytes).unwrap();
+        let total_bytes = main.len() + styles.len();
+        let exact = RevisionLimits { part_bytes: total_bytes, total_bytes, depth: 128, elements: 250_000 };
+        assert!(preflight_revisions_with_limits(&package, "word/document.xml", &main, exact).is_ok());
+        let over = RevisionLimits { total_bytes: total_bytes - 1, ..exact };
+        assert!(matches!(preflight_revisions_with_limits(&package, "word/document.xml", &main, over), Err(ImportError::Unsupported(_))));
+    }
+}
+
+#[cfg(test)]
 mod word_art_preflight_tests {
     use super::*;
     use crate::docx::{Options, export};
@@ -2796,6 +3704,31 @@ mod word_art_preflight_tests {
         assert!(!rejected_root.exists());
         assert!(matches!(super::import(&invalid, &ImportOptions { library_root: Some(&rejected_root) }), Err(ImportError::Unsupported(_))));
         assert!(!rejected_root.exists(), "rejected document wrote extracted media");
+    }
+
+    #[test]
+    fn revisions_inside_wordart_textboxes_are_rejected() {
+        let base = authored_docx(crate::model::WordArtWarp::Wave, false);
+        let revised = rewrite_main(&base, |xml| {
+            edit_wps_textbox(xml, "<w:t xml:space=\"preserve\">first</w:t>", "<w:ins w:id=\"1\"><w:r><w:t>first</w:t></w:r></w:ins>");
+        });
+        assert_unsupported(&revised);
+    }
+
+    #[test]
+    fn revision_preflight_rejects_late_story_before_writing_media_or_mutating_source() {
+        let base = package_with_image(&authored_docx(crate::model::WordArtWarp::Wave, false));
+        let story = format!(r#"<w:hdr xmlns:w="{WORD_NS}"><w:p><w:r><w:rPr><w:rPrChange w:id="9"><w:rPr/></w:rPrChange></w:rPr><w:t>old</w:t></w:r></w:p></w:hdr>"#);
+        let bytes = package_with_story_part(&base, "header", "word/header1.xml", &story);
+        let original = bytes.clone();
+        let library_root = std::env::temp_dir().join(format!("pureoffice-revision-rejected-{}", uuid::Uuid::new_v4()));
+        assert!(!library_root.exists());
+        let result = super::import(&bytes, &ImportOptions { library_root: Some(&library_root) });
+        assert!(matches!(result, Err(ImportError::Unsupported(_))));
+        let wrote = library_root.exists();
+        if wrote { let _ = std::fs::remove_dir_all(&library_root); }
+        assert!(!wrote, "revision rejection wrote extracted media");
+        assert_eq!(bytes, original);
     }
 
     #[test]
