@@ -460,11 +460,231 @@ fn revision_paragraph_text(el: &El) -> String {
     text
 }
 
-fn has_field_markup(el: &El) -> bool {
-    let local = el.name.rsplit(':').next().unwrap_or(&el.name);
-    (matches!(local, "fldChar" | "instrText" | "fldSimple")
-        && (is_wordprocessing_namespace(&el.namespace_uri) || el.name == format!("w:{local}")))
-        || el.children.iter().filter_map(Node::el).any(has_field_markup)
+#[derive(Clone, Default)]
+struct FieldNamespaceScope(FxHashMap<String, String>);
+
+impl FieldNamespaceScope {
+    fn nested(&self, el: &El) -> Self {
+        let mut scope = self.clone();
+        for (name, value) in &el.attrs {
+            if name == "xmlns" {
+                scope.0.insert(String::new(), value.clone());
+            } else if let Some(prefix) = name.strip_prefix("xmlns:") {
+                scope.0.insert(prefix.to_string(), value.clone());
+            }
+        }
+        scope
+    }
+
+    fn expanded_attribute<'a>(&'a self, raw: &'a str) -> Option<(&'a str, &'a str)> {
+        match raw.split_once(':') {
+            Some((prefix, local)) => self.0.get(prefix).map(|namespace| (namespace.as_str(), local)),
+            None => Some(("", raw)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ComplexFieldPhase { Instruction, Result, Unknown }
+
+#[derive(Clone, Copy)]
+enum ComplexFieldChar { Begin, Separate, End, Unknown }
+
+fn complex_field_char(el: &El, scope: &FieldNamespaceScope) -> ComplexFieldChar {
+    let mut value = None;
+    for (raw, candidate) in &el.attrs {
+        if scope.expanded_attribute(raw).is_some_and(|(namespace, local)| local == "fldCharType" && is_wordprocessing_namespace(namespace)) {
+            if value.is_some() { return ComplexFieldChar::Unknown; }
+            value = Some(candidate.as_str());
+        }
+    }
+    match value {
+        Some("begin") => ComplexFieldChar::Begin,
+        Some("separate") => ComplexFieldChar::Separate,
+        Some("end") => ComplexFieldChar::End,
+        _ => ComplexFieldChar::Unknown,
+    }
+}
+
+fn is_complex_field_element(el: &El) -> bool {
+    is_wordprocessing_namespace(&el.namespace_uri) && el.name.rsplit(':').next() == Some("fldChar")
+}
+
+fn is_tracked_revision_wrapper(el: &El) -> bool {
+    is_wordprocessing_namespace(&el.namespace_uri)
+        && matches!(el.name.rsplit(':').next(), Some("ins" | "del"))
+}
+
+fn find_descendant_with_scope<'a>(el: &'a El, name: &str, parent: &FieldNamespaceScope) -> Option<(&'a El, FieldNamespaceScope)> {
+    let scope = parent.nested(el);
+    for child in el.children.iter().filter_map(Node::el) {
+        if child.name == name {
+            return Some((child, scope.nested(child)));
+        }
+        if let Some(found) = find_descendant_with_scope(child, name, &scope) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+struct FieldRevisionPreflight<'a> {
+    part: &'a str,
+    fields: Vec<ComplexFieldPhase>,
+}
+
+impl FieldRevisionPreflight<'_> {
+    fn field_char(&mut self, el: &El, scope: &FieldNamespaceScope, fields: &mut Vec<ComplexFieldPhase>, consumer_active: &mut bool, consumer_path: bool) {
+        if consumer_path && el.name == "w:fldChar" {
+            match el.attr("w:fldCharType") {
+                Some("begin") if !*consumer_active => *consumer_active = true,
+                Some("end") if *consumer_active => *consumer_active = false,
+                _ => {}
+            }
+        }
+        if !is_complex_field_element(el) { return; }
+        match complex_field_char(el, scope) {
+            ComplexFieldChar::Begin => fields.push(ComplexFieldPhase::Instruction),
+            ComplexFieldChar::Unknown => fields.push(ComplexFieldPhase::Unknown),
+            ComplexFieldChar::Separate => {
+                if let Some(phase) = fields.last_mut() { *phase = ComplexFieldPhase::Result; }
+            }
+            ComplexFieldChar::End => { fields.pop(); }
+        }
+    }
+
+    fn paragraph(&mut self, p: &El, parent: &FieldNamespaceScope) -> Result<(), ImportError> {
+        let scope = parent.nested(p);
+        let mut consumer_active = false;
+        let mut fields = std::mem::take(&mut self.fields);
+        let result = self.inline_nodes(&p.children, &scope, &mut fields, false, &mut consumer_active, true);
+        self.fields = fields;
+        result
+    }
+
+    fn inline_nodes(
+        &mut self,
+        nodes: &[Node],
+        parent: &FieldNamespaceScope,
+        fields: &mut Vec<ComplexFieldPhase>,
+        inherited_field: bool,
+        consumer_active: &mut bool,
+        consumer_path: bool,
+    ) -> Result<(), ImportError> {
+        for el in nodes.iter().filter_map(Node::el) {
+            let scope = parent.nested(el);
+            if is_tracked_revision_wrapper(el) && (inherited_field || !fields.is_empty() || *consumer_active) {
+                return Err(revision_unsupported(self.part, "tracked text occurs inside a complex field whose association is not preserved"));
+            }
+            let word_local = is_wordprocessing_namespace(&el.namespace_uri).then(|| el.name.rsplit(':').next().unwrap_or(&el.name));
+            let consumer_local = el.name.strip_prefix("w:");
+            let local = word_local.or(consumer_local);
+            let consumer_path = consumer_path && consumer_local == local;
+            match local {
+                Some("r") => {
+                    for child in el.children.iter().filter_map(Node::el) {
+                        let child_scope = scope.nested(child);
+                        if child.name == "w:fldChar" || is_complex_field_element(child) {
+                            self.field_char(child, &child_scope, fields, consumer_active, consumer_path);
+                        }
+                    }
+                }
+                Some("hyperlink" | "smartTag" | "proofErr" | "customXml" | "bookmarkStart" | "ins" | "del") => {
+                    self.inline_nodes(&el.children, &scope, fields, inherited_field, consumer_active, consumer_path)?;
+                }
+                Some("sdt") => {
+                    if let Some(content) = el.children.iter().filter_map(Node::el).find(|child| {
+                        child.name == "w:sdtContent"
+                            || is_wordprocessing_namespace(&child.namespace_uri) && child.name.rsplit(':').next() == Some("sdtContent")
+                    }) {
+                        let content_scope = scope.nested(content);
+                        let content_consumer_path = consumer_path && content.name == "w:sdtContent";
+                        self.inline_nodes(&content.children, &content_scope, fields, inherited_field, consumer_active, content_consumer_path)?;
+                    }
+                }
+                Some("fldSimple") if matches!(field_op(el.attr("w:instr").unwrap_or_default()), FieldOp::Keep) => {
+                    let mut nested_fields = Vec::new();
+                    self.inline_nodes(&el.children, &scope, &mut nested_fields, true, consumer_active, consumer_path)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn cell(&mut self, tc: &El, parent: &FieldNamespaceScope) -> Result<(), ImportError> {
+        let scope = parent.nested(tc);
+        for child in tc.children.iter().filter_map(Node::el) {
+            match child.name.as_str() {
+                "w:p" => self.paragraph(child, &scope)?,
+                "w:tbl" => self.table(child, &scope)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn table(&mut self, table: &El, parent: &FieldNamespaceScope) -> Result<(), ImportError> {
+        let scope = parent.nested(table);
+        let rows: Vec<_> = table.els("w:tr").collect();
+        if table_is_callout(table) {
+            if let Some(row) = rows.first() {
+                let row_scope = scope.nested(row);
+                if let Some(tc) = row.els("w:tc").next() { self.cell(tc, &row_scope)?; }
+            }
+            return Ok(());
+        }
+        if table_is_borderless_grid(table) {
+            if let Some(row) = rows.first() {
+                let row_scope = scope.nested(row);
+                for tc in row.els("w:tc") { self.cell(tc, &row_scope)?; }
+            }
+            return Ok(());
+        }
+        for row in rows {
+            let row_scope = scope.nested(row);
+            for tc in row.els("w:tc") {
+                if tc.el("w:tcPr").and_then(|props| props.el("w:vMerge")).is_some_and(|merge| merge.attr("w:val") != Some("restart")) {
+                    continue;
+                }
+                self.cell(tc, &row_scope)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn body_item(&mut self, el: &El, parent: &FieldNamespaceScope) -> Result<(), ImportError> {
+        match el.name.as_str() {
+            "w:p" => self.paragraph(el, parent),
+            "w:tbl" => self.table(el, parent),
+            "w:sdt" => {
+                if el.find("w:docPartGallery").is_some_and(|gallery| gallery.val() == "Table of Contents") { return Ok(()); }
+                if let Some((content, content_scope)) = find_descendant_with_scope(el, "w:sdtContent", parent) {
+                    for child in content.children.iter().filter_map(Node::el) {
+                        match child.name.as_str() {
+                            "w:p" => self.paragraph(child, &content_scope)?,
+                            "w:tbl" => self.table(child, &content_scope)?,
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn validate_field_revision_associations(document: &[Node], part: &str) -> Result<(), ImportError> {
+    let Some(root) = document.iter().find_map(Node::el) else { return Ok(()); };
+    let root_scope = FieldNamespaceScope::default().nested(root);
+    let Some(body) = root.el("w:body") else { return Ok(()); };
+    let body_scope = root_scope.nested(body);
+    let mut preflight = FieldRevisionPreflight { part, fields: Vec::new() };
+    for child in body.children.iter().filter_map(Node::el) {
+        preflight.body_item(child, &body_scope)?;
+    }
+    Ok(())
 }
 
 fn tracked_overlaps_prefix(text: &RichText, cut: usize) -> bool {
@@ -475,7 +695,6 @@ fn validate_revision_paragraph(p: &El, projected: &Para, imp: &Imp, part: &str) 
     if !has_tracked_revision(p) { return Ok(()); }
     let unsupported = |reason| revision_unsupported(part, reason);
     if p.name != "w:p" || p.namespace_uri != WORD_NS { return Err(unsupported("paragraph namespace is not consumed by the body importer")); }
-    if has_field_markup(p) { return Err(unsupported("tracked text in a paragraph containing field instructions or state is not safe to import")); }
     for child in p.children.iter().filter_map(Node::el) {
         let local = child.name.rsplit(':').next().unwrap_or(&child.name);
         if local == "pPr" && (is_wordprocessing_namespace(&child.namespace_uri) || child.name == "w:pPr")
@@ -638,6 +857,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         missing: 0,
         opts: &semantic_opts,
     };
+    validate_field_revision_associations(&document, &main)?;
     validate_revision_semantics(&document, &mut semantic_imp, &main)?;
     // Embedded media by their rel target relative to the main part's folder
     // (`media/image1.png`).
@@ -2976,13 +3196,28 @@ mod revision_import_preflight_tests {
         let mut package = Package::read(bytes).unwrap();
         let main = package.main_part().unwrap();
         let mut xml = package.text(&main).unwrap();
+        if !xml.contains("xmlns:a=") { xml = xml.replacen("<w:document ", &format!("<w:document xmlns:a=\"{DRAWING_NS}\" "), 1); }
+        if !xml.contains("xmlns:r=") { xml = xml.replacen("<w:document ", &format!("<w:document xmlns:r=\"{OFFICE_REL_NS}\" "), 1); }
         xml = xml.replace("</w:body>", r#"<w:p><w:r><w:drawing><a:blip r:embed="rIdRevisionTestImage"/></w:drawing></w:r></w:p></w:body>"#);
         package.put(&main, xml.into_bytes(), None);
-        package.put("word/media/revision-test.png", vec![0x89, 0x50, 0x4e, 0x47], Some("image/png"));
+        let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==").unwrap();
+        package.put("word/media/revision-test.png", png, Some("image/png"));
         let mut rels = package.rels(&main);
         rels.push(Rel { id: "rIdRevisionTestImage".into(), kind: format!("{OFFICE_REL_NS}/image"), target: "word/media/revision-test.png".into(), external: false });
         package.set_rels(&main, &rels);
         package.write()
+    }
+
+    fn assert_field_rejected_before_media(main: &str, case: &str) {
+        let bytes = revision_test_package_with_image(&related_docx("word/document.xml", main, &[]));
+        let library_root = std::env::temp_dir().join(format!("pureoffice-field-revision-rejected-{case}-{}", uuid::Uuid::new_v4()));
+        assert!(!library_root.exists());
+        let result = super::import(&bytes, &ImportOptions { library_root: Some(&library_root) });
+        let diagnostic = result.as_ref().err().map(ToString::to_string).unwrap_or_else(|| "import succeeded".into());
+        let created_library = library_root.exists();
+        if created_library { std::fs::remove_dir_all(&library_root).unwrap(); }
+        assert!(matches!(result, Err(ImportError::Unsupported(_))), "{case}: {diagnostic}");
+        assert!(!created_library, "{case}: field preflight ran after media extraction");
     }
 
     fn revision_test_rewrite_main(bytes: &[u8], edit: impl FnOnce(&mut String)) -> Vec<u8> {
@@ -2995,7 +3230,7 @@ mod revision_import_preflight_tests {
     }
 
     fn wml(body: &str) -> String {
-        format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}"><w:body>{body}</w:body></w:document>"#)
+        format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}" xmlns:a="{DRAWING_NS}"><w:body>{body}</w:body></w:document>"#)
     }
 
     fn assert_unsupported(main: &str) {
@@ -3290,12 +3525,215 @@ mod revision_import_preflight_tests {
 
     #[test]
     fn field_state_before_tracked_text_is_rejected() {
-        let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:ins w:id="1" w:author="A"><w:r><w:t>tracked result</w:t></w:r></w:ins><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#);
-        assert_unsupported(&main);
+        let body = r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:ins w:id="1" w:author="A"><w:r><w:t>tracked result</w:t></w:r></w:ins><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;
+        assert_field_rejected_before_media(&wml(body), "same-paragraph-field-text");
         for token in ["<w:tab/>", "<w:br/>"] {
-            let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:ins w:id="2" w:author="A"><w:r>{token}</w:r></w:ins><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#);
-            assert_unsupported(&main);
+            let body = format!(r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:ins w:id="2" w:author="A"><w:r>{token}</w:r></w:ins><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#);
+            assert_field_rejected_before_media(&wml(&body), "same-paragraph-field-token");
         }
+    }
+
+    #[test]
+    fn tracked_revisions_inside_open_complex_fields_are_rejected_across_paragraphs() {
+        for (wrapper, text_tag) in [("ins", "t"), ("del", "delText")] {
+            let tracked = format!(r#"<w:{wrapper} w:id="8" w:author="Field probe" w:date="2024-05-06T07:08:09Z"><w:r><w:{text_tag}>result</w:{text_tag}></w:r></w:{wrapper}>"#);
+            let field_start = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+            let field_end = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+            let body = format!(r#"<w:p>{field_start}</w:p><w:p>{tracked}</w:p><w:p>{field_end}</w:p>"#);
+            assert_field_rejected_before_media(&wml(&body), "cross-paragraph");
+
+            let cell = format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p>{field_start}</w:p><w:p>{tracked}</w:p><w:p>{field_end}</w:p></w:tc></w:tr></w:tbl>"#);
+            assert_field_rejected_before_media(&wml(&cell), "same-cell-cross-paragraph");
+
+            for token in ["<w:tab/>", "<w:br/>"] {
+                let tracked_token = format!(r#"<w:{wrapper} w:id="10" w:author="Field probe"><w:r>{token}</w:r></w:{wrapper}>"#);
+                let body = format!(r#"<w:p>{field_start}</w:p><w:p>{tracked_token}</w:p><w:p>{field_end}</w:p>"#);
+                assert_field_rejected_before_media(&wml(&body), "cross-paragraph-token");
+                let cell = format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p>{field_start}</w:p><w:p>{tracked_token}</w:p><w:p>{field_end}</w:p></w:tc></w:tr></w:tbl>"#);
+                assert_field_rejected_before_media(&wml(&cell), "same-cell-cross-paragraph-token");
+            }
+        }
+    }
+
+    #[test]
+    fn tracked_revision_after_nested_field_end_is_rejected_while_outer_field_remains_open() {
+        let body = r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> OUTER </w:instrText></w:r></w:p>
+            <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> INNER </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>inner result</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:ins w:id="9" w:author="Field probe"><w:r><w:t>outer result</w:t></w:r></w:ins></w:p>
+            <w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;
+        assert_field_rejected_before_media(&wml(body), "nested-field");
+    }
+
+    #[test]
+    fn tracked_revision_inside_field_across_table_cells_and_rows_is_rejected() {
+        for (wrapper, text_tag) in [("ins", "t"), ("del", "delText")] {
+            let tracked = format!(r#"<w:{wrapper} w:id="18" w:author="Field probe"><w:r><w:{text_tag}>result</w:{text_tag}></w:r></w:{wrapper}>"#);
+            let body = format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>
+                <w:tr><w:tc><w:tcPr/><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p></w:tc><w:tc><w:tcPr/><w:p><w:r><w:t>other cell</w:t></w:r></w:p></w:tc></w:tr>
+                <w:tr><w:tc><w:tcPr/><w:p>{tracked}</w:p></w:tc><w:tc><w:tcPr/><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:tc></w:tr></w:tbl>"#);
+            assert_field_rejected_before_media(&wml(&body), "cross-cell-row");
+        }
+    }
+
+    #[test]
+    fn field_namespace_aliases_and_consumer_state_are_checked_independently() {
+        let cases = [
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><x:r><w:fldChar w:fldCharType="begin"/></x:r><w:ins w:id="30"><w:r><w:t>same paragraph alias run</w:t></w:r></w:ins><x:r><w:fldChar w:fldCharType="end"/></x:r></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><x:r><w:fldChar w:fldCharType="begin"/></x:r></w:p><w:p><w:ins w:id="30"><w:r><w:t>cross paragraph alias run</w:t></w:r></w:ins></w:p><w:p><x:r><w:fldChar w:fldCharType="end"/></x:r></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><x:hyperlink><x:r><x:fldChar x:fldCharType="begin"/></x:r></x:hyperlink><w:ins w:id="30"><w:r><w:t>alias inline container</w:t></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><x:r><x:fldChar x:fldCharType="end"/></x:r><w:ins w:id="30"><w:r><w:t>consumer remains active</w:t></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><w:r><x:fldChar x:fldCharType="begin"/></w:r></w:p><w:p><w:ins w:id="31"><w:r><w:t>alias result</w:t></w:r></w:ins></w:p><w:p><w:r><x:fldChar x:fldCharType="end"/></w:r></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><w:r><w:fldChar x:fldCharType="begin"/></w:r><w:ins w:id="32"><w:r><w:t>alias attribute</w:t></w:r></w:ins><w:r><w:fldChar x:fldCharType="end"/></w:r></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><x:fldChar x:fldCharType="end"/></w:r><w:ins w:id="33"><w:r><w:t>consumer remains active</w:t></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:fldChar xmlns:w="urn:foreign" w:fldCharType="begin"/></w:r><w:ins w:id="34"><w:r><w:t>rebound consumer</w:t></w:r></w:ins></w:p></w:body></w:document>"#),
+            format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:fldChar/></w:r><w:ins w:id="35"><w:r><w:t>unknown field type</w:t></w:r></w:ins></w:p></w:body></w:document>"#),
+        ];
+        for (index, main) in cases.iter().enumerate() { assert_field_rejected_before_media(main, &format!("field-namespace-{index}")); }
+
+        let foreign = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:f="urn:foreign"><w:body><w:p><w:r><f:fldChar f:fldCharType="begin"/></w:r><f:r><w:fldChar w:fldCharType="begin"/></f:r><w:ins w:id="36"><w:r><w:t>kept</w:t></w:r></w:ins></w:p></w:body></w:document>"#);
+        let imported = super::import(&raw_docx(&foreign), &ImportOptions::default()).unwrap();
+        assert_eq!(tracked_runs(&imported.doc.blocks[0].text).len(), 1);
+        assert_eq!(imported.doc.blocks[0].text.text, "kept");
+
+        let completed_alias = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><x:r><x:fldChar x:fldCharType="begin"/></x:r><x:r><x:instrText> PAGE </x:instrText></x:r><x:r><x:fldChar x:fldCharType="separate"/></x:r><w:r><w:t>1</w:t></w:r><x:r><x:fldChar x:fldCharType="end"/></x:r></w:p><w:p><w:ins w:id="37"><w:r><w:t>after alias field</w:t></w:r></w:ins></w:p></w:body></w:document>"#);
+        let imported = super::import(&raw_docx(&completed_alias), &ImportOptions::default()).unwrap();
+        assert_eq!(imported.doc.blocks[1].text.text, "after alias field");
+        assert_eq!(tracked_runs(&imported.doc.blocks[1].text)[0].1.tracked.as_ref().unwrap().id, "37");
+
+        let canonical_begin_alias_end = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:x="{WORD_NS}"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><x:r><x:fldChar x:fldCharType="end"/></x:r></w:p><w:p><w:ins w:id="38"><w:r><w:t>after alias end</w:t></w:r></w:ins></w:p></w:body></w:document>"#);
+        let imported = super::import(&raw_docx(&canonical_begin_alias_end), &ImportOptions::default()).unwrap();
+        assert_eq!(tracked_runs(&imported.doc.blocks[2].text)[0].1.tracked.as_ref().unwrap().id, "38");
+    }
+
+    #[test]
+    fn fields_in_unconsumed_story_subtrees_do_not_contaminate_body_revisions() {
+        let tracked = r#"<w:ins w:id="41" w:author="Field scope"><w:r><w:t>kept</w:t></w:r></w:ins>"#;
+        let textbox = format!(r#"<w:p><w:r><w:drawing><w:txbxContent><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:txbxContent></w:drawing></w:r></w:p><w:p>{tracked}</w:p>"#);
+        let opaque = format!(r#"<w:p xmlns:f="urn:foreign"><f:opaque><w:r><w:fldChar w:fldCharType="begin"/></w:r></f:opaque>{tracked}</w:p>"#);
+        let toc_sdt = format!(r#"<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr><w:sdtContent><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:sdtContent></w:sdt><w:p>{tracked}</w:p>"#);
+        let ignored_callout_cell = format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:shd w:fill="FFF2CC"/></w:tcPr><w:p><w:r><w:t>callout</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:tc></w:tr></w:tbl><w:p>{tracked}</w:p>"#);
+        for body in [textbox, opaque, toc_sdt, ignored_callout_cell] {
+            let imported = super::import(&raw_docx(&wml(&body)), &ImportOptions::default()).unwrap();
+            assert!(imported.doc.blocks.iter().any(|block| tracked_runs(&block.text).iter().any(|(text, tracked)| text == "kept" && tracked.tracked.as_ref().is_some_and(|change| change.id == "41"))));
+        }
+
+        let consumed_grid_cell = r#"<w:tbl><w:tblPr><w:tblBorders><w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>grid content</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:ins w:id="42"><w:r><w:t>after grid</w:t></w:r></w:ins></w:p>"#;
+        assert_field_rejected_before_media(&wml(consumed_grid_cell), "consumed-grid-cell");
+
+        let simple_scope = r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p><w:p><w:fldSimple w:instr="PAGEREF target"><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:fldSimple><w:ins w:id="44"><w:r><w:t>outer result</w:t></w:r></w:ins></w:p><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;
+        assert_field_rejected_before_media(&wml(simple_scope), "fld-simple-independent-scope");
+
+        let simple_unclosed = wml(r#"<w:p><w:fldSimple w:instr="PAGEREF target"><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:fldSimple></w:p><w:p><w:ins w:id="45"><w:r><w:t>after simple field</w:t></w:r></w:ins></w:p>"#);
+        let imported = super::import(&raw_docx(&simple_unclosed), &ImportOptions::default()).unwrap();
+        assert!(imported.doc.blocks.iter().any(|block| block.text.text == "after simple field" && tracked_runs(&block.text).iter().any(|(_, marks)| marks.tracked.as_ref().is_some_and(|change| change.id == "45"))));
+
+        let simple_consumer_active = wml(r#"<w:p><w:fldSimple w:instr="PAGEREF target"><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:fldSimple><w:ins w:id="46"><w:r><w:t>same paragraph</w:t></w:r></w:ins></w:p>"#);
+        assert_field_rejected_before_media(&simple_consumer_active, "fld-simple-consumer-active");
+
+        let skipped_merge_end = r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:ins w:id="43"><w:r><w:t>after merge</w:t></w:r></w:ins></w:p>"#;
+        assert_field_rejected_before_media(&wml(skipped_merge_end), "skipped-vmerge-end");
+    }
+
+    #[test]
+    fn complete_fields_allow_tracked_text_before_and_after_and_preserve_review_marks() {
+        for (wrapper, text_tag, kind) in [("ins", "t", crate::model::TrackKind::Ins), ("del", "delText", crate::model::TrackKind::Del)] {
+            let first = format!(r#"<w:{wrapper} w:id="51" w:author="Field review" w:date="2024-05-06T07:08:09Z"><w:r><w:{text_tag}>before</w:{text_tag}></w:r></w:{wrapper}><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:{wrapper} w:id="52" w:author="Field review" w:date="2024-05-06T07:08:09Z"><w:r><w:{text_tag}>after</w:{text_tag}></w:r></w:{wrapper}>"#);
+            let next = format!(r#"<w:{wrapper} w:id="53" w:author="Field review" w:date="2024-05-06T07:08:09Z"><w:r><w:{text_tag}>next paragraph</w:{text_tag}></w:r></w:{wrapper}>"#);
+            let main = wml(&format!("<w:p>{first}</w:p><w:p>{next}</w:p>"));
+            let bytes = related_docx("word/document.xml", &main, &[]);
+            let mut source = Package::read(&bytes).unwrap();
+            let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+            let expected_texts = vec!["before{page}after".to_string(), "next paragraph".to_string()];
+            assert_eq!(imported.doc.blocks.iter().map(|block| block.text.text.clone()).collect::<Vec<_>>(), expected_texts);
+            let expected_marks = imported.doc.blocks.iter().map(|block| charwise_marks(&block.text)).collect::<Vec<_>>();
+            for pass in 0..2 {
+                let saved = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+                source = Package::read(&saved.bytes).unwrap();
+                imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("{kind:?} preserving pass {pass}: {error}"));
+                assert_eq!(imported.doc.blocks.iter().map(|block| block.text.text.clone()).collect::<Vec<_>>(), expected_texts);
+                assert_eq!(imported.doc.blocks.iter().map(|block| charwise_marks(&block.text)).collect::<Vec<_>>(), expected_marks);
+            }
+
+            for (accept, expected) in [(true, if kind == crate::model::TrackKind::Ins { expected_texts.clone() } else { vec!["{page}".into(), "".into()] }),
+                (false, if kind == crate::model::TrackKind::Ins { vec!["{page}".into(), "".into()] } else { expected_texts.clone() })] {
+                let mut core = crate::editor::core::Core::new(imported.doc.clone());
+                assert!(core.review_all(accept) > 0);
+                assert_eq!(core.doc.blocks.iter().map(|block| block.text.text.clone()).collect::<Vec<_>>(), expected);
+                assert!(core.doc.blocks.iter().all(|block| block.text.spans().all(|(_, marks)| marks.tracked.is_none())));
+                assert!(core.undo());
+                assert_eq!(core.doc.blocks.iter().map(|block| block.text.text.clone()).collect::<Vec<_>>(), expected_texts);
+                assert_eq!(core.doc.blocks.iter().map(|block| charwise_marks(&block.text)).collect::<Vec<_>>(), expected_marks);
+                assert!(core.redo());
+                assert_eq!(core.doc.blocks.iter().map(|block| block.text.text.clone()).collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn completed_cross_paragraph_and_cross_cell_fields_allow_later_revisions() {
+        let verify = |doc: &Document, expected_text: &str, expected_id: &str, expected_kind: crate::model::TrackKind| {
+            let mut runs = Vec::new();
+            for block in &doc.blocks {
+                runs.extend(tracked_runs(&block.text));
+                if let BlockKind::Table(table) = &block.kind {
+                    for row in &table.rows {
+                        for cell in row {
+                            for block in &cell.blocks { runs.extend(tracked_runs(&block.text)); }
+                        }
+                    }
+                }
+            }
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].0, expected_text);
+            let tracked = runs[0].1.tracked.as_ref().unwrap();
+            assert_eq!(tracked.kind, expected_kind);
+            assert_eq!(tracked.id, expected_id);
+            assert_eq!(tracked.author, "Completed field");
+            assert_eq!(tracked.date, "2024-05-06T07:08:09Z");
+        };
+
+        for (wrapper, text_tag, kind) in [("ins", "t", crate::model::TrackKind::Ins), ("del", "delText", crate::model::TrackKind::Del)] {
+            let tracked = format!(r#"<w:{wrapper} w:id="61" w:author="Completed field" w:date="2024-05-06T07:08:09Z"><w:r><w:{text_tag}>after complete field</w:{text_tag}></w:r></w:{wrapper}>"#);
+            let field = r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p><w:p><w:r><w:t>unrevised result</w:t></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;
+            let main = wml(&format!("{field}<w:p>{tracked}</w:p>"));
+            let bytes = related_docx("word/document.xml", &main, &[]);
+            let mut source = Package::read(&bytes).unwrap();
+            let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+            verify(&imported.doc, "after complete field", "61", kind);
+            for pass in 0..2 {
+                let saved = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+                source = Package::read(&saved.bytes).unwrap();
+                imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("cross-paragraph {kind:?} preserving pass {pass}: {error}"));
+                verify(&imported.doc, "after complete field", "61", kind);
+            }
+
+            let cell_tracked = format!(r#"<w:p><w:{wrapper} w:id="62" w:author="Completed field" w:date="2024-05-06T07:08:09Z"><w:r><w:{text_tag}>after cross-cell field</w:{text_tag}></w:r></w:{wrapper}></w:p>"#);
+            let table = format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p></w:tc><w:tc><w:tcPr/><w:p><w:r><w:t>other cell</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr/><w:p><w:r><w:t>unrevised result</w:t></w:r></w:p></w:tc><w:tc><w:tcPr/><w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>{cell_tracked}</w:tc></w:tr></w:tbl>"#);
+            let bytes = related_docx("word/document.xml", &wml(&table), &[]);
+            let mut source = Package::read(&bytes).unwrap();
+            let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+            verify(&imported.doc, "after cross-cell field", "62", kind);
+            for pass in 0..2 {
+                let saved = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+                source = Package::read(&saved.bytes).unwrap();
+                imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("cross-cell {kind:?} preserving pass {pass}: {error}"));
+                verify(&imported.doc, "after cross-cell field", "62", kind);
+            }
+        }
+    }
+
+    #[test]
+    fn image_import_still_writes_assets_after_field_preflight() {
+        let bytes = revision_test_package_with_image(&related_docx("word/document.xml", &wml("<w:p><w:r><w:t>image control</w:t></w:r></w:p>"), &[]));
+        let library_root = std::env::temp_dir().join(format!("pureoffice-field-revision-image-control-{}", uuid::Uuid::new_v4()));
+        assert!(!library_root.exists());
+        let imported = super::import(&bytes, &ImportOptions { library_root: Some(&library_root) }).unwrap();
+        let expected = Package::read(&bytes).unwrap().parts.iter().find(|(name, _)| name == "word/media/revision-test.png").unwrap().1.clone();
+        assert!(image::load_from_memory(&expected).is_ok());
+        let assets: Vec<_> = std::fs::read_dir(library_root.join("assets")).unwrap().map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(assets.len(), 1);
+        assert_eq!(std::fs::read(&assets[0]).unwrap(), expected);
+        assert!(imported.doc.blocks.iter().any(|block| matches!(&block.kind, BlockKind::Image { .. })));
+        std::fs::remove_dir_all(&library_root).unwrap();
     }
 
     #[test]
