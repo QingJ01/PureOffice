@@ -9,11 +9,20 @@ pub(super) struct Dialog {
     target:(usize,Vec<usize>,u32),
     base:Chart,
     draft:Chart,
+    protected_names:bool,
     pub(super) error:Option<String>,
 }
 
 fn shape_at_path_mut<'a>(shapes:&'a mut [Shape],path:&[usize])->Option<&'a mut Shape>{
     let (&last,parents)=path.split_last()?;let mut list=shapes;for index in parents{list=&mut list.get_mut(*index)?.children;}list.get_mut(last)
+}
+
+pub(super) fn has_referenced_series_names(presentation:&pureoffice_slides::Presentation,part:&str)->bool{
+    let Some(source)=presentation.pkg.text(part)else{return false};
+    if pureoffice_opc::chart::supported_chart(&source).is_none_or(|chart|chart.kind!=ChartKind::Combo){return false;}
+    let Some(root)=pureoffice_opc::xml::parse(&source)else{return false};let Some(plot)=root.find("plotArea")else{return false};
+    plot.children.iter().filter(|node|node.name.ends_with("Chart")).flat_map(|group|group.children.iter().filter(|node|node.name=="ser"))
+        .any(|series|series.child("tx").is_some_and(|tx|tx.find("strRef").is_some()))
 }
 
 fn kind_label(kind:ChartKind)->(&'static str,&'static str){match kind{ChartKind::Column=>("柱形","Column"),ChartKind::Bar=>("条形","Bar"),ChartKind::Line=>("折线","Line"),ChartKind::Pie=>("饼图","Pie"),ChartKind::Combo=>("组合图","Combo")}}
@@ -25,7 +34,8 @@ impl SlidesView {
         let Some(index)=self.selected else{return};
         let Some(shape)=self.active_shape(index).filter(|shape|shape.kind==Kind::Chart) else{return};
         let Some(base)=shape.chart.clone() else{return};
-        self.chart_editor=Some(Dialog{target:(self.current,self.group_stack.clone(),shape.id),draft:base.clone(),base,error:None});
+        let protected_names=shape.chart_part.as_deref().is_some_and(|part|has_referenced_series_names(&self.pres,part));
+        self.chart_editor=Some(Dialog{target:(self.current,self.group_stack.clone(),shape.id),draft:base.clone(),base,protected_names,error:None});
         window.focus(&self.focus);cx.notify();
     }
 
@@ -72,7 +82,7 @@ impl SlidesView {
             let (zh,en)=kind_label(kind);let selector=format!("slides-chart-kind-{id}");let mut button=fd::segment(SharedString::from(selector.clone()),tr(zh,en),dialog.draft.kind==kind,F).debug_selector(move||selector.clone());
             button=button.on_click(cx.listener(move|view,_,_,cx|view.chart_editor_change_kind(kind,cx)));kinds=kinds.child(button);
         }
-        let warning=tr("未建模的图表格式可能会在应用时规范化。","Unmodeled chart formatting may be normalized when applied.");
+        let warning=if dialog.protected_names{tr("此组合图含引用的系列名称；可以编辑类别和数值，但不能更改系列名称、数量或图表类型。","This Combo chart has referenced series names. You may edit categories and values, but cannot change series names, series count, or chart type.")}else{tr("未建模的图表格式可能会在应用时规范化。","Unmodeled chart formatting may be normalized when applied.")};
         let mut body=div().flex().flex_col().gap(px(12.)).child(div().text_size(px(12.)).text_color(fluent::text_secondary()).child(warning)).child(div().flex().flex_wrap().gap(px(6.)).child(kinds));
         for (index,series) in dialog.draft.series.iter().enumerate(){
             let mut plots=fd::segments();
@@ -104,6 +114,19 @@ mod tests {
     fn combo_chart(count:usize)->Chart{
         let series=(0..count).map(|index|Series{name:format!("Series {index}"),values:vec![Some(index as f64+1.),None,Some(index as f64+3.)],category_formula:None,value_formula:None,plot:Some(if index+1==count{SeriesPlot::Line}else{SeriesPlot::Column})}).collect();
         Chart{title:"Series editor".into(),kind:ChartKind::Combo,categories:vec!["A".into(),"B".into(),"C".into()],series,colors:vec![]}
+    }
+    fn referenced_name_presentation()->(pureoffice_slides::Presentation,u32,String){
+        let mut chart=combo_chart(3);chart.series[0].name="Sales".into();chart.series[1].name="Margin".into();chart.series[1].plot=Some(SeriesPlot::Line);chart.series[2].name="Cost".into();chart.series[2].plot=Some(SeriesPlot::Column);
+        for (index,series) in chart.series.iter_mut().enumerate(){let column=['B','C','D'][index];series.category_formula=Some("Data!$A$2:$A$4".into());series.value_formula=Some(format!("Data!${column}$2:${column}$4"));}
+        let mut presentation=pureoffice_slides::Presentation::new();let id=presentation.add_chart(0,chart).unwrap();
+        let mut package=pureoffice_opc::Package::read(&presentation.save().unwrap()).unwrap();let part=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.clone().unwrap();
+        let mut xml=package.text(&part).unwrap();let root=pureoffice_opc::xml::parse(&xml).unwrap();let series=root.find("barChart").unwrap().children.iter().find(|node|node.name=="ser").unwrap();let tx=series.child("tx").unwrap();
+        xml.replace_range(tx.span.0..tx.span.1,"<c:tx><c:strRef><c:f>Data!$B$1</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>Sales</c:v></c:pt></c:strCache></c:strRef></c:tx>");
+        xml=xml.replace("<c:idx val=\"0\"/><c:order val=\"0\"/>","<c:idx val=\"17\"/><c:order val=\"2\"/>")
+            .replace("<c:idx val=\"2\"/><c:order val=\"2\"/>","<c:idx val=\"88\"/><c:order val=\"6\"/>")
+            .replace("<c:idx val=\"1\"/><c:order val=\"1\"/>","<c:idx val=\"5\"/><c:order val=\"4\"/>");
+        package.put(&part,xml,Some("application/vnd.openxmlformats-officedocument.drawingml.chart+xml"));
+        (pureoffice_slides::Presentation::open(&package.write()).unwrap(),id,part)
     }
     fn draw(cx:&mut VisualTestContext){cx.update(|window,app|window.draw(app).clear());}
     fn scroll_at(cx:&mut VisualTestContext,position:Point<Pixels>,delta:f32){cx.simulate_event(gpui::ScrollWheelEvent{position,delta:gpui::ScrollDelta::Pixels(point(px(0.),px(delta))),..Default::default()});draw(cx);}
@@ -147,6 +170,20 @@ mod tests {
         open_editor(&view,cx,id);click_control(cx,"slides-chart-series-2-column");let apply=cx.debug_bounds("slides-chart-editor-apply").unwrap();cx.simulate_click(apply.center(),Modifiers::default());draw(cx);view.update(cx,|view,_|{let dialog=view.chart_editor.as_ref().expect("invalid Apply leaves the draft open");assert!(dialog.error.is_some());assert!(dialog.draft.series.iter().all(|series|series.plot==Some(SeriesPlot::Column)));assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&base));assert!(view.undo.is_empty());});
         click_control(cx,"slides-chart-series-2-line");click_control(cx,"slides-chart-series-0-line");let apply=cx.debug_bounds("slides-chart-editor-apply").unwrap();cx.simulate_click(apply.center(),Modifiers::default());draw(cx);let updated=view.update(cx,|view,_|{assert!(view.chart_editor.is_none());assert_eq!(view.undo.len(),1);assert!(view.dirty);view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.clone().unwrap()});assert_ne!(updated,base);
         cx.simulate_keystrokes("cmd-z");draw(cx);view.update(cx,|view,_|{assert_eq!(view.redo.len(),1);assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&base));});cx.simulate_keystrokes("cmd-shift-z");draw(cx);view.update(cx,|view,_|assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&updated)));
+    }
+
+    #[gpui::test]
+    fn chart_series_editor_preserves_referenced_names_and_rejects_kind_change(cx:&mut TestAppContext){
+        cx.update(crate::input::bind_keys);let(presentation,id,part)=referenced_name_presentation();let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Referenced series names".into(),window,cx));cx.simulate_resize(size(px(900.),px(700.)));
+        open_editor(&view,cx,id);view.update(cx,|view,_|{assert!(view.chart_editor.as_ref().unwrap().protected_names);let hint=view.diagram_hint();assert!(hint.contains("series names"));});
+        click_control(cx,"slides-chart-series-2-line");let apply=cx.debug_bounds("slides-chart-editor-apply").unwrap();cx.simulate_click(apply.center(),Modifiers::default());draw(cx);
+        let changed=view.update(cx,|view,_|{let chart=view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(chart.series[2].plot,Some(SeriesPlot::Line));assert_eq!(view.undo.len(),1);assert!(view.dirty);chart.clone()});
+        let mut saved=view.update(cx,|view,_|view.pres.clone());let bytes=saved.save().unwrap();let reopened=pureoffice_slides::Presentation::open(&bytes).unwrap();let xml=reopened.pkg.text(&part).unwrap();assert!(xml.contains("Data!$B$1"));assert!(xml.contains("<c:v>Sales</c:v>"));assert_eq!(pureoffice_opc::chart::supported_chart(&xml).unwrap().series[2].plot,Some(SeriesPlot::Line));
+
+        let package_before=view.update(cx,|view,_|view.pres.pkg.write());let flags_before=view.update(cx,|view,_|(view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty,view.undo.len()));
+        open_editor(&view,cx,id);click_control(cx,"slides-chart-kind-column");let apply=cx.debug_bounds("slides-chart-editor-apply").unwrap();cx.simulate_click(apply.center(),Modifiers::default());draw(cx);
+        view.update(cx,|view,_|{let dialog=view.chart_editor.as_ref().expect("rejected kind change leaves the editor open");assert!(dialog.protected_names);assert!(dialog.error.as_ref().is_some_and(|error|error.contains("Referenced series names")));assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&changed));assert_eq!(view.pres.pkg.write(),package_before);assert_eq!((view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty,view.undo.len()),flags_before);});
+        let cancel=cx.debug_bounds("slides-chart-editor-cancel").unwrap();cx.simulate_click(cancel.center(),Modifiers::default());draw(cx);
     }
 
     #[gpui::test]

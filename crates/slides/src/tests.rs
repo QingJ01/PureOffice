@@ -23,6 +23,27 @@ fn combo_chart() -> Chart {
     ],colors:vec![] }
 }
 
+fn replace_first_combo_series_tx(source:&str,replacement:&str)->String {
+    let root=pureoffice_opc::xml::parse(source).unwrap();let bar=root.find("barChart").unwrap();
+    let series=bar.children.iter().find(|node|node.name=="ser").unwrap();let tx=series.child("tx").unwrap();
+    let mut output=source.to_string();output.replace_range(tx.span.0..tx.span.1,replacement);output
+}
+
+fn imported_combo_with_sales_name_reference() -> (Presentation,u32,String,String) {
+    let mut chart=combo_chart();
+    chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)});
+    for (index,series) in chart.series.iter_mut().enumerate(){let column=['B','C','D'][index];series.category_formula=Some("Data!$A$2:$A$4".into());series.value_formula=Some(format!("Data!${column}$2:${column}$4"));}
+    let mut p=Presentation::new();let id=p.add_chart(0,chart).unwrap();
+    let mut pkg=Package::read(&p.save().unwrap()).unwrap();
+    let part=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.clone().unwrap();
+    let mut xml=replace_first_combo_series_tx(&pkg.text(&part).unwrap(),"<c:tx><c:strRef><c:f>Data!$B$1</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>Sales</c:v></c:pt></c:strCache></c:strRef></c:tx>");
+    xml=xml.replace("<c:idx val=\"0\"/><c:order val=\"0\"/>","<c:idx val=\"20\"/><c:order val=\"2\"/>")
+        .replace("<c:idx val=\"2\"/><c:order val=\"2\"/>","<c:idx val=\"80\"/><c:order val=\"6\"/>")
+        .replace("<c:idx val=\"1\"/><c:order val=\"1\"/>","<c:idx val=\"50\"/><c:order val=\"4\"/>");
+    pkg.put(&part,xml.clone(),Some(CHART_CT));
+    (Presentation::open(&pkg.write()).unwrap(),id,part,xml)
+}
+
 fn multi_paragraph_combo_xml(source:&str,title:bool,paragraphs:&[&str])->String {
     let paragraphs=paragraphs.iter().map(|text|if text.is_empty(){"<a:p/>".to_string()}else{format!("<a:p><a:r><a:t>{}</a:t></a:r></a:p>",pureoffice_opc::xml::esc(text))}).collect::<String>();
     let mut xml=source.to_string();
@@ -1011,6 +1032,103 @@ fn combo_chart_property_edits_keep_global_series_identity() {
     let mut chart=combo_chart();chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)});chart.colors=vec![Some(0x112233),Some(0x445566),Some(0x778899)];chart.title="Edited title".into();
     let mut p=Presentation::new();let id=p.add_chart(0,chart.clone()).unwrap();let mut p=Presentation::open(&p.save().unwrap()).unwrap();let saved=p.save().unwrap();p=Presentation::open(&saved).unwrap();
     let actual=p.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(actual.title,"Edited title");assert_eq!(actual.series.iter().map(|s|s.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Margin","Cost"]);assert_eq!(actual.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Column)]);assert_eq!(actual.colors,chart.colors);
+}
+
+#[test]
+fn combo_chart_referenced_series_name_survives_changed_plot_and_two_roundtrips() {
+    let (mut p,id,part,source_xml)=imported_combo_with_sales_name_reference();
+    let source_chart=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();
+    assert_eq!(source_chart.kind,ChartKind::Combo);
+    assert_eq!(source_chart.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Margin","Cost"]);
+    assert_eq!(pureoffice_opc::chart::global_series_order(&source_xml),Some(vec![0,2,1]));
+    assert!(source_xml.contains("<c:f>Data!$B$1</c:f>"));
+
+    let shape=p.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap();
+    shape.chart.as_mut().unwrap().series[2].plot=Some(SeriesPlot::Line);shape.dirty=true;p.slides[0].dirty=true;
+    let bytes=p.save().unwrap();
+    let mut reopened=Presentation::open(&bytes).unwrap();
+    let saved_xml=reopened.pkg.text(&part).unwrap();
+    let saved_root=pureoffice_opc::xml::parse(&saved_xml).unwrap();
+    let saved_series=saved_root.find("barChart").unwrap().children.iter().find(|node|node.name=="ser").unwrap();
+    let saved_tx=saved_series.child("tx").unwrap();
+    let saved_tx_xml=&saved_xml[saved_tx.span.0..saved_tx.span.1];
+    assert!(saved_tx_xml.contains("strRef"),"changed Combo save must retain the imported series-name reference");
+    assert!(saved_xml.contains("<c:f>Data!$B$1</c:f>"));
+    assert!(saved_xml.contains("<c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>Sales</c:v></c:pt>"));
+    assert_eq!(pureoffice_opc::chart::supported_chart(&saved_xml).unwrap().series[0].name,"Sales");
+    assert_eq!(pureoffice_opc::chart::supported_chart(&saved_xml).unwrap().series[2].plot,Some(SeriesPlot::Line));
+    for _ in 0..2 {let bytes=reopened.save().unwrap();reopened=Presentation::open(&bytes).unwrap();let xml=reopened.pkg.text(&part).unwrap();assert!(xml.contains("<c:f>Data!$B$1</c:f>"));assert_eq!(pureoffice_opc::chart::supported_chart(&xml).unwrap().series[2].plot,Some(SeriesPlot::Line));}
+}
+
+#[test]
+fn combo_chart_name_reference_noop_preserves_original_parts_and_frame() {
+    let (mut p,_id,part,_)=imported_combo_with_sales_name_reference();let slide=p.slides[0].part.clone();let rel_part=pureoffice_opc::rels_name(&slide);
+    let chart_bytes=p.pkg.get(&part).unwrap().to_vec();let rel_bytes=p.pkg.get(&rel_part).unwrap().to_vec();let slide_bytes=p.pkg.get(&slide).unwrap().to_vec();
+    for _ in 0..2 {p=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(p.pkg.get(&part),Some(chart_bytes.as_slice()));assert_eq!(p.pkg.get(&rel_part),Some(rel_bytes.as_slice()));assert_eq!(p.pkg.get(&slide),Some(slide_bytes.as_slice()));}
+}
+
+#[test]
+fn combo_chart_name_reference_preservation_handles_namespace_forms_and_global_identity() {
+    for namespace in ["alias","default","local"] {
+        let (mut p,id,part,source)=imported_combo_with_sales_name_reference();
+        let source=match namespace {
+            "alias"=>source.replace("xmlns:c=","xmlns:q=").replace("c:","q:"),
+            "default"=>source.replace("xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"","xmlns=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"").replace("<c:","<").replace("</c:","</"),
+            _=>{
+                let tx_start=source.find("<c:tx><c:strRef>").unwrap();let tx_end=tx_start+source[tx_start..].find("</c:tx>").unwrap()+"</c:tx>".len();
+                let tx=source[tx_start..tx_end].replace("<c:tx>","<c:tx xmlns:q=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">")
+                    .replace("c:strRef","q:strRef").replace("c:f","q:f").replace("c:strCache","q:strCache").replace("c:ptCount","q:ptCount").replace("c:pt ","q:pt ").replace("c:pt>","q:pt>").replace("c:v","q:v");
+                replace_first_combo_series_tx(&source,&tx)
+            }
+        };
+        p.pkg.put(&part,source.clone(),Some(CHART_CT));p=Presentation::open(&p.pkg.write()).unwrap();
+        let imported_shape=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();
+        assert!(imported_shape.chart.is_some(),"{namespace} namespace form was not imported; strict_supported={}",pureoffice_opc::chart::supported_chart(&source).is_some());
+        let imported=imported_shape.chart.as_ref().unwrap();
+        assert_eq!(imported.kind,ChartKind::Combo);assert_eq!(imported.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Margin","Cost"]);
+        assert_eq!(pureoffice_opc::chart::global_series_order(&source),Some(vec![0,2,1]));
+        let shape=p.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap();shape.chart.as_mut().unwrap().series[2].plot=Some(SeriesPlot::Line);shape.dirty=true;p.slides[0].dirty=true;
+        p=Presentation::open(&p.save().unwrap()).unwrap();let output=p.pkg.text(&part).unwrap();let model=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();
+        assert_eq!(model.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Margin","Cost"]);assert_eq!(model.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Line)]);
+        assert!(output.contains("Data!$B$1"));assert!(output.contains("Sales"));assert_eq!(pureoffice_opc::chart::supported_chart(&output).unwrap(),*model);
+        for _ in 0..2 {p=Presentation::open(&p.save().unwrap()).unwrap();let xml=p.pkg.text(&part).unwrap();assert!(xml.contains("Data!$B$1"));assert_eq!(pureoffice_opc::chart::supported_chart(&xml).unwrap().series[2].plot,Some(SeriesPlot::Line));}
+    }
+}
+
+#[test]
+fn combo_chart_name_reference_changed_in_nested_group_survives_save() {
+    let (mut p,id,part,_)=imported_combo_with_sales_name_reference();let at=p.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap();let chart=p.slides[0].shapes.remove(at);
+    let mut group=Shape::new(id+100,"Nested chart group","rect",(0,0,1,1));group.kind=Kind::Group;group.children.push(chart);p.slides[0].shapes.push(group);
+    let group=p.slides[0].shapes.iter_mut().find(|shape|shape.id==id+100).unwrap();group.children[0].chart.as_mut().unwrap().series[2].plot=Some(SeriesPlot::Line);group.children[0].dirty=true;group.dirty=true;p.slides[0].dirty=true;
+    p=Presentation::open(&p.save().unwrap()).unwrap();let group=p.slides[0].shapes.iter().find(|shape|shape.id==id+100).unwrap();let chart=group.children[0].chart.as_ref().unwrap();let xml=p.pkg.text(&part).unwrap();
+    assert_eq!(chart.series[2].plot,Some(SeriesPlot::Line));assert_eq!(chart.series[0].name,"Sales");assert!(xml.contains("Data!$B$1"));assert_eq!(pureoffice_opc::chart::supported_chart(&xml).unwrap().series[0].name,"Sales");
+}
+
+#[test]
+fn combo_chart_name_reference_edits_reject_without_package_or_flag_changes() {
+    for change in ["rename","count","kind"] {
+        let (mut p,id,part,_)=imported_combo_with_sales_name_reference();
+        let shape=p.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap();let chart=shape.chart.as_mut().unwrap();
+        match change {
+            "rename"=>chart.series[0].name="Renamed Sales".into(),
+            "count"=>{chart.series.pop();},
+            _=>chart.set_kind(ChartKind::Column).unwrap(),
+        }
+        shape.dirty=true;p.slides[0].dirty=true;
+        let changed_model=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.clone();let part_bytes=p.pkg.get(&part).unwrap().to_vec();let package=p.pkg.write();let slide_dirty=p.slides[0].dirty;let shape_dirty=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty;
+        let error=p.save().unwrap_err();assert!(error.contains("Referenced series names"),"{change}: {error}");
+        assert_eq!(p.pkg.write(),package);assert_eq!(p.pkg.get(&part),Some(part_bytes.as_slice()));assert_eq!(p.slides[0].dirty,slide_dirty);assert_eq!(p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty,shape_dirty);assert_eq!(p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart,changed_model);
+        let error=p.save_as(FileKind::Pptx).unwrap_err();assert!(error.contains("Referenced series names"),"{change}: {error}");assert_eq!(p.pkg.write(),package);assert_eq!(p.slides[0].dirty,slide_dirty);assert_eq!(p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty,shape_dirty);
+    }
+}
+
+#[test]
+fn literal_combo_chart_plot_edit_still_saves_without_name_references() {
+    let mut chart=combo_chart();chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)});
+    let mut presentation=Presentation::new();let id=presentation.add_chart(0,chart).unwrap();presentation=Presentation::open(&presentation.save().unwrap()).unwrap();
+    let part=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.clone().unwrap();let shape=presentation.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap();shape.chart.as_mut().unwrap().series[2].plot=Some(SeriesPlot::Line);shape.dirty=true;presentation.slides[0].dirty=true;
+    let reopened=Presentation::open(&presentation.save().unwrap()).unwrap();let xml=reopened.pkg.text(&part).unwrap();let chart=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();
+    assert_eq!(chart.kind,ChartKind::Combo);assert_eq!(chart.series[2].plot,Some(SeriesPlot::Line));assert!(!xml.contains("strRef"));
 }
 
 #[test]
