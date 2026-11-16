@@ -2880,6 +2880,19 @@ mod ime_tests {
     }
 
     #[gpui::test]
+    fn writer_table_cell_gap_matches_gpui_shaped_lines(cx:&mut TestAppContext) {
+        let tracked=|kind:Option<crate::model::TrackKind>|{let mut text=RichText::default();let marks=kind.map(|kind|crate::model::Tracked {kind,id:"cell-gap".into(),author:"Writer test".into(),date:"2026-03-04T05:06:07Z".into()});text.push("A\nZ",crate::model::Marks {tracked:marks,..Default::default()});text.push(" END",Default::default());Block::new(BlockKind::Text,text)};
+        let blocks=vec![tracked(None),tracked(Some(crate::model::TrackKind::Ins)),tracked(Some(crate::model::TrackKind::Del)),Block::text(&"wrap ".repeat(120)),Block::text("")];let ids=blocks.iter().map(|block|block.id).collect::<Vec<_>>();
+        let rows=blocks.into_iter().map(|block|vec![crate::model::TableCell {blocks:vec![block],bg:None,border:None,valign:None,colspan:1,rowspan:1}]).collect();
+        let table=Block::new(BlockKind::Table(crate::model::Table {col_widths:vec![100.],col_aligns:vec![None],header_rows:0,header_col:false,rows}),RichText::default());let table_id=table.id;let doc=Document {blocks:vec![table],..Default::default()};
+        let view=cx.add_window(|window,cx|WriterView::build(doc,None,Default::default(),window,cx));
+        view.update(cx,|view,window,_|{view.repaginate(window);let table=view.core.doc.blocks.iter().find(|block|block.id==table_id).unwrap();let BlockKind::Table(table)=&table.kind else {unreachable!()};let mut tracked_heights=vec![];
+            for (row,id) in ids.iter().enumerate() {let block=&table.rows[row][0].blocks[0];let lines=&view.pages.inlines[id];match row {0..=2=>assert_eq!(lines.len(),2),3=>assert!(lines.len()>1),_=>assert_eq!(lines.len(),1)};let children=super::layout::cell_rich_child_count(block,Some(lines));assert_eq!(children,lines.len());let style=super::layout::run_style(&block.kind,0);let expected=4.+lines.iter().map(|line|line.h_or(style.line)).sum::<f32>()+super::layout::CELL_RICH_GAP*children.saturating_sub(1) as f32;let height=view.pages.table_rows[&table_id][row];assert!((height-expected).abs()<0.01,"row {row} has {height}px, expected {expected}px");assert!(height+0.01>=expected);if row<3 {tracked_heights.push(height);} }
+            assert!((tracked_heights[0]-tracked_heights[1]).abs()<0.01);assert!((tracked_heights[1]-tracked_heights[2]).abs()<0.01);
+        }).unwrap();
+    }
+
+    #[gpui::test]
     fn writer_entity_input_handler_preserves_plain_replace_and_ime_semantics(cx: &mut TestAppContext) {
         let first = Block::text("ab");
         let second = Block::text("cd");
