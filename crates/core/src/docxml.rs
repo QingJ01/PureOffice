@@ -132,7 +132,7 @@ pub fn parse(xml: &str) -> Result<Document> {
             }
             continue;
         }
-        parse_block_node(n, &mut doc.blocks);
+        parse_block_node(n, &mut doc.blocks)?;
     }
     if doc.blocks.is_empty() {
         doc.blocks.push(Block::text(""));
@@ -167,7 +167,7 @@ fn parse_align(e: &Element) -> Align {
     }
 }
 
-fn parse_block_node(n: &Node, out: &mut Vec<Block>) {
+fn parse_block_node(n: &Node, out: &mut Vec<Block>) -> Result<()> {
     match n {
         Node::Text(t) => {
             // Stray top-level text: keep it as a paragraph unless whitespace.
@@ -175,11 +175,12 @@ fn parse_block_node(n: &Node, out: &mut Vec<Block>) {
                 out.push(Block::text(t.trim()));
             }
         }
-        Node::El(e) => parse_block(e, out),
+        Node::El(e) => parse_block(e, out)?,
     }
+    Ok(())
 }
 
-fn parse_blocks(children: &[Node]) -> Vec<Block> {
+fn parse_blocks(children: &[Node]) -> Result<Vec<Block>> {
     let mut out = vec![];
     // Runs of inline content directly inside a container become a paragraph.
     let mut pending: Vec<Node> = vec![];
@@ -198,26 +199,26 @@ fn parse_blocks(children: &[Node]) -> Vec<Block> {
         match n {
             Node::El(e) if is_block_tag(&e.name) || e.name == "title" => {
                 flush(&mut pending, &mut out);
-                parse_block(e, &mut out);
+                parse_block(e, &mut out)?;
             }
             other => pending.push(other.clone()),
         }
     }
     flush(&mut pending, &mut out);
-    out
+    Ok(out)
 }
 
-fn parse_block(e: &Element, out: &mut Vec<Block>) {
+fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
     let name = e.name.as_str();
     let mut block = match name {
         // Blocks nested in a paragraph or heading are its (indented) children.
         "p" => {
-            let (inline, nested) = split_inline_and_blocks(&e.children);
+            let (inline, nested) = split_inline_and_blocks(&e.children)?;
             Block::new(BlockKind::Text, inline_text(&inline)).with_children(nested)
         }
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "h7" | "h8" | "h9" => {
             let level = name[1..].parse().unwrap_or(1);
-            let (inline, nested) = split_inline_and_blocks(&e.children);
+            let (inline, nested) = split_inline_and_blocks(&e.children)?;
             Block::new(BlockKind::Heading { level, seq_auto: e.attr("seq") == Some("auto") }, inline_text(&inline))
                 .with_children(nested)
         }
@@ -225,24 +226,24 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
             for c in &e.children {
                 if let Node::El(li) = c {
                     if li.name == "li" {
-                        out.push(parse_li(li, name == "ol"));
+                        out.push(parse_li(li, name == "ol")?);
                     } else {
-                        parse_block(li, out);
+                        parse_block(li, out)?;
                     }
                 }
             }
-            return;
+            return Ok(());
         }
         "li" => {
-            out.push(parse_li(e, false));
-            return;
+            out.push(parse_li(e, false)?);
+            return Ok(());
         }
         "checkbox" => {
-            let (inline, nested) = split_inline_and_blocks(&e.children);
+            let (inline, nested) = split_inline_and_blocks(&e.children)?;
             Block::new(BlockKind::Todo { done: e.attr("done") == Some("true") }, inline_text(&inline))
                 .with_children(nested)
         }
-        "blockquote" => Block::new(BlockKind::Quote, RichText::default()).with_children(non_empty(parse_blocks(&e.children))),
+        "blockquote" => Block::new(BlockKind::Quote, RichText::default()).with_children(non_empty(parse_blocks(&e.children)?)),
         "hr" => Block::new(BlockKind::Divider, RichText::default()),
         // 分节符: ours (task-30). Attrs carry the section's PageSetup; a
         // `sect` attr keeps the imported w:sectPr verbatim for docx export.
@@ -351,27 +352,21 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
             },
             RichText::default(),
         )
-        .with_children(non_empty(parse_blocks(&e.children))),
+        .with_children(non_empty(parse_blocks(&e.children)?)),
         "grid" => {
-            let cols: Vec<Block> = e
-                .children
-                .iter()
-                .filter_map(|n| match n {
-                    Node::El(c) if c.name == "column" => Some(c),
-                    _ => None,
-                })
-                .map(|c| {
-                    let ratio = c.attr("width-ratio").and_then(|v| v.parse().ok()).unwrap_or(0.5);
-                    Block::new(BlockKind::Column { ratio }, RichText::default())
-                        .with_children(non_empty(parse_blocks(&c.children)))
-                })
-                .collect();
+            let mut cols = vec![];
+            for c in e.children.iter().filter_map(|n| match n { Node::El(c) if c.name == "column" => Some(c), _ => None }) {
+                let ratio = c.attr("width-ratio").and_then(|v| v.parse().ok()).unwrap_or(0.5);
+                cols.push(Block::new(BlockKind::Column { ratio }, RichText::default())
+                    .with_children(non_empty(parse_blocks(&c.children)?)));
+            }
             Block::new(BlockKind::Grid, RichText::default()).with_children(cols)
         }
-        "table" => Block::new(BlockKind::Table(parse_table(e)), RichText::default()),
+        "table" => Block::new(BlockKind::Table(parse_table(e)?), RichText::default()),
         // <text-box shape w h fill stroke wrap><inline/></text-box> (task-35):
         // the block's own `text` is the box body.
         "text-box" => {
+            validate_wordart_attributes(e)?;
             let t = crate::model::TextBox {
                 shape: crate::model::BoxShape::of(e.attr("shape").unwrap_or("rect")),
                 w: e.attr("width").and_then(parse_px),
@@ -420,6 +415,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) {
     block.folded = e.attr("folded") == Some("true");
     block.bg = parse_bg(e, &block.kind);
     out.push(block);
+    Ok(())
 }
 
 fn non_empty(mut v: Vec<Block>) -> Vec<Block> {
@@ -429,8 +425,8 @@ fn non_empty(mut v: Vec<Block>) -> Vec<Block> {
     v
 }
 
-fn parse_li(li: &Element, ordered: bool) -> Block {
-    let (inline, mut nested) = split_inline_and_blocks(&li.children);
+fn parse_li(li: &Element, ordered: bool) -> Result<Block> {
+    let (inline, mut nested) = split_inline_and_blocks(&li.children)?;
     // A <li> whose only content is a <p> uses the paragraph's text.
     let mut text = inline_text(&inline);
     if text.is_empty()
@@ -450,7 +446,7 @@ fn parse_li(li: &Element, ordered: bool) -> Block {
     b.folded = li.attr("folded") == Some("true");
     b.bg = parse_bg(li, &b.kind);
     b.children = nested;
-    b
+    Ok(b)
 }
 
 /// A block background; a callout's own `background-color` is its fill.
@@ -465,14 +461,14 @@ fn bg_attr(b: &Block) -> String {
     }
 }
 
-fn split_inline_and_blocks(children: &[Node]) -> (Vec<Node>, Vec<Block>) {
+fn split_inline_and_blocks(children: &[Node]) -> Result<(Vec<Node>, Vec<Block>)> {
     // A `<source>` inside a paragraph is an inline attachment (文本视图).
     let is_block = |n: Option<&Node>| matches!(n, Some(Node::El(e)) if is_block_tag(&e.name) && e.name != "source");
     let mut inline = vec![];
     let mut blocks = vec![];
     for (i, n) in children.iter().enumerate() {
         match n {
-            Node::El(e) if is_block(Some(n)) => parse_block(e, &mut blocks),
+            Node::El(e) if is_block(Some(n)) => parse_block(e, &mut blocks)?,
             // Spaces before or between nested blocks are layout: table cells
             // keep the indentation but not the newlines.
             Node::Text(t) if is_block(children.get(i + 1)) => {
@@ -482,10 +478,10 @@ fn split_inline_and_blocks(children: &[Node]) -> (Vec<Node>, Vec<Block>) {
             other => inline.push(other.clone()),
         }
     }
-    (inline, blocks)
+    Ok((inline, blocks))
 }
 
-fn parse_table(e: &Element) -> Table {
+fn parse_table(e: &Element) -> Result<Table> {
     let mut col_widths = vec![];
     let mut col_aligns = vec![];
     let mut rows: Vec<Vec<TableCell>> = vec![];
@@ -566,7 +562,7 @@ fn parse_table(e: &Element) -> Table {
                     }
                 }
                 rows[r][c] = TableCell {
-                    blocks: non_empty(parse_blocks(&td.children)),
+                    blocks: non_empty(parse_blocks(&td.children)?),
                     bg: td.attr("background-color").map(|s| ColorName(s.into())),
                     border: td.attr("border-color").map(|s| ColorName(s.into())),
                     valign: td.attr("vertical-align").map(str::to_string),
@@ -599,7 +595,7 @@ fn parse_table(e: &Element) -> Table {
     }
     let mut t = Table { col_widths, col_aligns, header_rows, header_col, rows };
     t.repair();
-    t
+    Ok(t)
 }
 
 /// The `<source>` of a `<figure>`.
@@ -940,6 +936,61 @@ fn parse_px(v: &str) -> Option<f32> {
     v.trim().trim_end_matches("px").parse().ok()
 }
 
+fn validate_wordart_attributes(e: &Element) -> Result<()> {
+    const ATTRS: [&str; 11] = ["art-fill", "art-outline", "art-outline-width", "art-shadow", "art-size", "art-gradient", "art-warp", "art-warp-amount", "art-warp-shift", "art-glow", "art-reflection"];
+    fn number(e: &Element, name: &str, min: f32, max: f32) -> Result<Option<f32>> {
+        let Some(raw) = e.attr(name) else { return Ok(None); };
+        let value = parse_px(raw).filter(|value| value.is_finite() && *value >= min && *value <= max)
+            .ok_or_else(|| anyhow!("艺术字数值无效或超出支持范围 / Invalid or out-of-range WordArt number: {name}={raw}"))?;
+        Ok(Some(value))
+    }
+    fn art_size(e: &Element) -> Result<Option<f32>> {
+        let Some(raw) = e.attr("art-size") else { return Ok(None); };
+        let value = parse_px(raw).filter(|value| value.is_finite() && (*value >= 2. / 1.5 || *value == 1.333_f32) && *value <= 3276. / 1.5)
+            .ok_or_else(|| anyhow!("艺术字数值无效或超出支持范围 / Invalid or out-of-range WordArt number: art-size={raw}"))?;
+        Ok(Some(value))
+    }
+    let art_attrs: Vec<_> = e.attrs.iter().filter(|(name, _)| name.starts_with("art-")).collect();
+    for (name, _) in &art_attrs {
+        if !ATTRS.contains(&name.as_str()) {
+            return Err(anyhow!("不支持的艺术字属性 / Unsupported WordArt attribute: {name}"));
+        }
+    }
+    if !art_attrs.is_empty() && e.attr("art-fill").is_none() {
+        return Err(anyhow!("艺术字属性缺少 art-fill / WordArt attributes require art-fill"));
+    }
+    for name in ["art-fill", "art-outline", "art-gradient", "art-glow"] {
+        if e.attr(name).is_some_and(str::is_empty) {
+            return Err(anyhow!("艺术字颜色属性不能为空 / WordArt color attributes must not be empty: {name}"));
+        }
+    }
+    if let Some(warp) = e.attr("art-warp") {
+        if warp == "textPlain" {
+            return Err(anyhow!("无法证明 textPlain 与 textNoShape 等价 / textPlain is not proven equivalent to textNoShape"));
+        }
+        if !matches!(warp, "textNoShape" | "textCurveUp" | "textCurveDown" | "textWave1" | "textInflate" | "textDeflate") {
+            return Err(anyhow!("未知艺术字变形 / Unknown WordArt warp: {warp}"));
+        }
+    }
+    for name in ["art-shadow", "art-reflection"] {
+        if e.attr(name).is_some_and(|value| !matches!(value, "true" | "false")) {
+            return Err(anyhow!("艺术字布尔属性无效 / Invalid WordArt boolean attribute: {name}"));
+        }
+    }
+    number(e, "art-outline-width", 0., u32::MAX as f32 / 9525.)?;
+    art_size(e)?;
+    let amount = number(e, "art-warp-amount", 0., i32::MAX as f32 / 100000.)?;
+    let shift = number(e, "art-warp-shift", i32::MIN as f32 / 100000., i32::MAX as f32 / 100000.)?;
+    let warp = e.attr("art-warp").and_then(WordArtWarp::of).unwrap_or_default();
+    if let Some(amount) = amount && amount > warp.adjustment().1 {
+        return Err(anyhow!("艺术字变形调整值超出支持范围 / WordArt warp adjustment exceeds the supported range"));
+    }
+    if let Some(shift) = shift && ((warp == WordArtWarp::Wave && !(-0.1..=0.1).contains(&shift)) || (warp != WordArtWarp::Wave && shift != 0.)) {
+        return Err(anyhow!("艺术字变形位移超出支持范围 / WordArt warp shift exceeds the supported range"));
+    }
+    Ok(())
+}
+
 fn align_attr(a: Align) -> &'static str {
     match a {
         Align::Left => "",
@@ -1226,7 +1277,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 if let Some(c) = &art.outline {
                     s.push_str(&format!(" art-outline=\"{}\"", esc_attr(&c.0)));
                 }
-                s.push_str(&format!(" art-outline-width=\"{}\" art-shadow=\"{}\" art-size=\"{}\"", fmt_num(art.outline_width), art.shadow, fmt_num(art.font_size)));
+                s.push_str(&format!(" art-outline-width=\"{}\" art-shadow=\"{}\" art-size=\"{}\"", fmt_num(art.outline_width), art.shadow, fmt_art_size(art.font_size)));
                 if let Some(c)=&art.gradient {s.push_str(&format!(" art-gradient=\"{}\"",esc_attr(&c.0)));}
                 if art.warp!=WordArtWarp::None {s.push_str(&format!(" art-warp=\"{}\"",art.warp.name()));}
                 if let Some(a)=art.warp_amount {s.push_str(&format!(" art-warp-amount=\"{a}\""));}
@@ -1275,6 +1326,8 @@ fn parse_crop(v: &str) -> Option<[f32; 4]> {
 fn fmt_num(v: f32) -> String {
     if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{}", (v * 1000.0).round() / 1000.0) }
 }
+
+fn fmt_art_size(v: f32) -> String { v.to_string() }
 
 fn write_table(t: &Table, s: &mut String, depth: usize) {
     s.push_str("<table>\n");
@@ -1793,6 +1846,59 @@ mod tests {
         assert_eq!(serialize(&plain), "<title></title>\n<text-box shape=\"rect\" width=\"200\" height=\"80\" art-fill=\"green\" art-outline-width=\"1\" art-shadow=\"false\" art-size=\"36\">A</text-box>\n");
         let BlockKind::TextBox(t) = &plain.blocks[0].kind else { panic!("text box expected") };
         assert_eq!(t.word_art.as_ref().unwrap().outline, None);
+    }
+
+    #[test]
+    fn word_art_attributes_reject_unrepresented_and_invalid_values() {
+        for xml in [
+            "<text-box art-fill=\"red\" art-future-effect=\"blur\"/>",
+            "<text-box art-outline=\"blue\"/>",
+            "<text-box art-fill=\"red\" art-warp=\"textUnknown\"/>",
+            "<text-box art-fill=\"red\" art-outline-width=\"NaN\"/>",
+            "<text-box art-fill=\"red\" art-size=\"NaN\"/>",
+            "<text-box art-fill=\"red\" art-size=\"Inf\"/>",
+            "<text-box art-fill=\"red\" art-warp=\"textWave1\" art-warp-amount=\"NaN\"/>",
+            "<text-box art-fill=\"red\" art-warp=\"textWave1\" art-warp-shift=\"-Inf\"/>",
+            "<text-box art-fill=\"red\" art-shadow=\"maybe\"/>",
+        ] {
+            assert!(parse(xml).is_err(), "accepted {xml}");
+        }
+        for size in ["1.3333332", "1.3331", "2184.1"] {
+            let xml = format!("<text-box art-fill=\"red\" art-size=\"{size}\"/>");
+            assert!(parse(&xml).is_err(), "accepted {xml}");
+        }
+        for size in [2. / 1.5, 3276. / 1.5] {
+            let xml = format!("<text-box art-fill=\"red\" art-size=\"{size}\"/>");
+            assert!(parse(&xml).is_ok(), "rejected {xml}");
+        }
+        let legacy = parse("<text-box art-fill=\"red\" art-size=\"1.333\"/>").unwrap();
+        let legacy_xml = serialize(&legacy);
+        assert!(legacy_xml.contains("art-size=\"1.333\""), "{legacy_xml}");
+        assert_eq!(serialize(&parse(&legacy_xml).unwrap()), legacy_xml);
+        let canonical = "<title></title>\n<text-box art-fill=\"red\" art-warp=\"textWave1\" art-warp-amount=\"0.15\" art-warp-shift=\"0.05\">A</text-box>\n";
+        let doc = parse(canonical).unwrap();
+        assert_eq!(serialize(&parse(&serialize(&doc)).unwrap()), serialize(&doc));
+    }
+
+    #[test]
+    fn wordart_attributes_are_checked_only_on_modeled_text_boxes() {
+        let raw = parse("<future><text-box art-new=\"keep\"/></future>").unwrap();
+        assert!(matches!(&raw.blocks[0].kind, BlockKind::Raw { xml, .. } if xml.contains("<text-box art-new=\"keep\"/>")));
+        let raw_xml = serialize(&raw);
+        assert_eq!(serialize(&parse(&raw_xml).unwrap()), raw_xml);
+        assert!(raw_xml.contains("<future><text-box art-new=\"keep\"/></future>"));
+
+        let inline = parse("<p>before<future><text-box art-new=\"keep\"/></future>end</p>").unwrap();
+        let inline_xml = serialize(&inline);
+        assert_eq!(serialize(&parse(&inline_xml).unwrap()), inline_xml);
+        assert!(inline_xml.contains("<text-box art-new=\"keep\"/>"));
+
+        for xml in [
+            "<blockquote><text-box art-fill=\"red\" art-new=\"reject\"/></blockquote>",
+            "<table><tbody><tr><td><text-box art-fill=\"red\" art-new=\"reject\"/></td></tr></tbody></table>",
+        ] {
+            assert!(parse(xml).is_err(), "accepted modeled nested WordArt: {xml}");
+        }
     }
 
     /// Older versions indented the blocks inside a cell; that layout is not content.

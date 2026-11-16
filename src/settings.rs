@@ -58,7 +58,7 @@ impl Preferences {
     }
 }
 
-fn path() -> std::path::PathBuf { crate::store::Store::root_dir().join("preferences.json") }
+fn path() -> std::path::PathBuf { crate::shared_store::library_dir().join("preferences.json") }
 
 pub fn load() {
     let p = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice::<Preferences>(&b).ok()).unwrap_or_default();
@@ -111,9 +111,32 @@ pub fn prefs() -> Preferences {
     PREFS.read().unwrap().clone().unwrap_or_default()
 }
 
+#[cfg(test)]
+pub(crate) struct TestPreferencesGuard(Option<Preferences>);
+
+#[cfg(test)]
+pub(crate) fn test_preferences_guard() -> TestPreferencesGuard {
+    let mut prefs=PREFS.write().unwrap();
+    let previous=prefs.clone();
+    if prefs.is_none() {
+        let mut current=Preferences::default();
+        current.feishu=FEISHU.load(Ordering::Relaxed);
+        current.english=ENGLISH.load(Ordering::Relaxed);
+        current.motion=if MOTION_HIGH.load(Ordering::Relaxed) {"high"} else {""}.into();
+        current.appearance=if theme::dark() {"dark"} else {"light"}.into();
+        *prefs=Some(current);
+    }
+    TestPreferencesGuard(previous)
+}
+
+#[cfg(test)]
+impl Drop for TestPreferencesGuard {
+    fn drop(&mut self) { *PREFS.write().unwrap()=self.0.take(); }
+}
+
 pub(crate) fn save(p: &Preferences) -> anyhow::Result<()> {
     use std::io::Write;
-    let root = crate::store::Store::root_dir();
+    let root = crate::shared_store::library_dir();
     std::fs::create_dir_all(&root)?;
     let tmp = root.join("preferences.json.tmp");
     let mut f = std::fs::File::create(&tmp)?;
@@ -628,7 +651,7 @@ impl Workspace {
         let errors = themes::errors();
         let where_: SharedString = match &sel_path {
             // Inside the library: the short path (the full one wraps on narrow windows).
-            Some(p) => p.strip_prefix(crate::store::Store::root_dir()).unwrap_or(p).display().to_string().into(),
+            Some(p) => p.strip_prefix(crate::shared_store::library_dir()).unwrap_or(p).display().to_string().into(),
             None => tr("内置主题", "Built in").into(),
         };
         let (edit_id, dup_id, rm_id, open_id) = (sel_id.clone(), sel_id.clone(), sel_id.clone(), sel_id);
@@ -674,7 +697,7 @@ impl Workspace {
     }
 
     fn library_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let root = crate::store::Store::root_dir();
+        let root = crate::shared_store::library_dir();
         let location = if cfg!(target_os = "windows") { root.display().to_string() } else {
             dirs::home_dir().and_then(|h| root.strip_prefix(h).ok().map(|r| format!("~/{}", r.display()))).unwrap_or_else(|| root.display().to_string())
         };
@@ -684,7 +707,7 @@ impl Workspace {
         div().w_full().flex().flex_col().gap(px(8.))
             .child(group(None, vec![
                 row(tr("文档库文件夹", "Documents folder"), Some(location.into()),
-                    button("reveal-library", reveal).on_click(|_, _, cx| cx.reveal_path(&crate::store::Store::root_dir()))).into_any_element(),
+                    button("reveal-library", reveal).on_click(|_, _, cx| cx.reveal_path(&crate::shared_store::library_dir()))).into_any_element(),
                 row(tr("回收站", "Trash"), Some(if english() { format!("Deleted documents are kept for {} days.", crate::store::TRASH_DAYS) } else { format!("删除的文档保留 {} 天后自动清除。", crate::store::TRASH_DAYS) }.into()),
                     button("open-trash", tr("打开", "Open")).on_click(cx.listener(|w, _, _, cx| w.show_view(View::Trash, cx)))).into_any_element(),
             ]))

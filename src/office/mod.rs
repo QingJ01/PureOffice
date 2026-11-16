@@ -16,7 +16,9 @@ mod chrome;
 mod focus;
 pub(crate) use focus::{restore_editor_focus,restore_editor_focus_if_orphaned};
 mod handle;
-pub use handle::{Doc, DocHandle, open_doc};
+pub use handle::{Doc, DocHandle};
+#[allow(unused_imports)]
+pub use handle::open_doc;
 #[allow(dead_code)]
 mod stub;
 #[allow(unused_imports)]
@@ -24,7 +26,7 @@ pub use stub::StubDoc;
 
 use crate::theme::{self, Theme, craft, c};
 use crate::fluent;
-use crate::ui::{TipExt, TitleBarExt, ui_text};
+use crate::ui::{TipExt, TitleBarExt, ui_para, ui_text};
 use gpui::{prelude::FluentBuilder, *};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -37,6 +39,7 @@ use std::time::{Duration, Instant};
 pub const APP_NAME: &str = "PureOffice";
 /// 自动备份间隔 (文档恢复). Overridable for tests: `PURE_OFFICE_AUTOSAVE_SECS`.
 const BACKUP_SECS: u64 = 30;
+const TOAST_DURATION: Duration = Duration::from_secs(4);
 const NAV_W: f32 = 208.;
 /// The strip reserves space for the macOS traffic lights.
 const TRAFFIC_GAP: f32 = if cfg!(target_os = "macos") { 76. } else { 8. };
@@ -488,12 +491,24 @@ pub struct RecentDoc {
 pub use pureoffice_core::recovery::BackupMeta;
 
 /// The app-private data directory (`~/Library/Application Support/PureOffice`).
+#[cfg(test)]
+fn default_app_dir() -> PathBuf {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        std::env::temp_dir().join(format!("pureoffice-app-test-{}-{stamp}",std::process::id()))
+    }).clone()
+}
+
+#[cfg(not(test))]
+fn default_app_dir() -> PathBuf {
+    dirs::data_dir().map(|d| d.join(APP_NAME)).unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub fn app_dir() -> PathBuf {
-    // `PURE_OFFICE_HOME` keeps tests (and portable installs) out of the real
-    // Application Support directory; the reference build has the same switch.
     let dir = match std::env::var_os("PURE_OFFICE_HOME") {
         Some(home) => PathBuf::from(home),
-        None => dirs::data_dir().map(|d| d.join(APP_NAME)).unwrap_or_else(|| PathBuf::from(".")),
+        None => default_app_dir(),
     };
     std::fs::create_dir_all(&dir).ok();
     dir
@@ -696,6 +711,10 @@ pub struct OfficeWindow {
     /// Bounded interval: continuous typing must not postpone recovery.
     backup_task: Option<Task<()>>,
     toast: RefCell<Option<(SharedString, Instant)>>,
+    toast_hovered: bool,
+    toast_generation: u64,
+    toast_scroll: ScrollHandle,
+    toast_bounds: ScrollHandle,
     /// 退出确认 (§5: 关闭时如存在未保存的更改，弹出保存提示).
     confirm_quit: bool,
     quit_dirty_titles: Vec<String>,
@@ -745,6 +764,10 @@ impl OfficeWindow {
             scroll: ScrollHandle::new(),
             backup_task: None,
             toast: RefCell::new(None),
+            toast_hovered: false,
+            toast_generation: 0,
+            toast_scroll: ScrollHandle::new(),
+            toast_bounds: ScrollHandle::new(),
             confirm_quit: false,
             quit_dirty_titles: Vec::new(),
             quit_has_sensitive_changes: false,
@@ -834,9 +857,11 @@ impl OfficeWindow {
     }
 
     fn open_plain_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        push_recent(&path);
-        self.recent = recent_docs();
-        self.add_tab(DocOpen::File(path), window, cx);
+        if self.add_tab(DocOpen::File(path.clone()), window, cx) {
+            push_recent(&path);
+            self.recent = recent_docs();
+            cx.notify();
+        }
     }
 
     fn password_field(window: &mut Window, cx: &mut Context<Self>, placeholder: &'static str) -> Entity<crate::input::TextField> {
@@ -862,6 +887,10 @@ impl OfficeWindow {
         if let Some(u)=self.unlock.take() { u.cancelled.store(true,Ordering::Relaxed); }
         self.unlock_generation=self.unlock_generation.wrapping_add(1);
         self.open_next(window,cx);
+        if self.unlock.is_none() {
+            if self.active.is_some() { self.restore_document_focus(None,true,window,cx); }
+            else { window.focus(&self.focus); }
+        }
         cx.notify();
     }
 
@@ -917,11 +946,15 @@ impl OfficeWindow {
                 if w.unlock.as_ref().is_none_or(|u| u.request_id != request_id) { return; }
                 match result {
                     Ok((plain, kind, family, origin)) => {
-                        w.unlock = None;
-                        push_recent(&path);
-                        w.recent = recent_docs();
-                        w.add_tab(DocOpen::DecryptedFile { path, bytes: Arc::new(plain), kind, family, origin }, window, cx);
-                        w.open_next(window,cx);
+                        if w.add_tab(DocOpen::DecryptedFile { path: path.clone(), bytes: Arc::new(plain), kind, family, origin }, window, cx) {
+                            w.unlock = None;
+                            push_recent(&path);
+                            w.recent = recent_docs();
+                            cx.notify();
+                            w.open_next(window,cx);
+                        } else {
+                            w.cancel_unlock_and_continue(window,cx);
+                        }
                     }
                     Err(pureoffice_opc::crypto::CryptoError::Cancelled) => {}
                     Err(e) => {
@@ -1212,18 +1245,53 @@ impl OfficeWindow {
 
     /// The window-level toast (import errors, restore failures, …).
     pub fn show_toast(&mut self, text: SharedString, cx: &mut Context<Self>) {
+        self.toast_scroll.set_offset(point(px(0.),px(0.)));
+        self.toast_generation=self.toast_generation.wrapping_add(1);
         *self.toast.borrow_mut() = Some((text, Instant::now()));
         cx.notify();
+        if !self.toast_hovered { self.schedule_toast_expiration(cx); }
+    }
+
+    fn schedule_toast_expiration(&mut self, cx: &mut Context<Self>) {
+        let generation=self.toast_generation;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(4)).await;
-            let _ = this.update(cx, |w, cx| {
-                if w.toast.borrow().as_ref().is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(4)) {
-                    *w.toast.borrow_mut() = None;
-                    cx.notify();
-                }
-            });
+            cx.background_executor().timer(TOAST_DURATION).await;
+            let _ = this.update(cx, |w, cx| w.expire_toast(generation,cx));
         })
         .detach();
+    }
+
+    fn expire_toast(&mut self, generation:u64, cx:&mut Context<Self>) {
+        if generation!=self.toast_generation || self.toast_hovered { return; }
+        if self.toast.borrow().as_ref().is_some_and(|(_,started)|started.elapsed()>=TOAST_DURATION) { self.clear_toast(cx); }
+    }
+
+    fn set_toast_hovered(&mut self, hovered:bool, cx:&mut Context<Self>) {
+        if self.toast.borrow().is_none() || self.toast_hovered==hovered { return; }
+        self.toast_hovered=hovered;
+        self.toast_generation=self.toast_generation.wrapping_add(1);
+        if hovered { return; }
+        if let Some((_,started))=self.toast.borrow_mut().as_mut() { *started=Instant::now(); }
+        self.schedule_toast_expiration(cx);
+    }
+
+    fn dismiss_toast(&mut self, cx:&mut Context<Self>) {
+        self.clear_toast(cx);
+    }
+
+    fn clear_toast(&mut self, cx:&mut Context<Self>) {
+        if self.reset_toast() { cx.notify(); }
+    }
+
+    fn reset_toast(&mut self)->bool {
+        if self.toast.borrow_mut().take().is_some() {
+            self.toast_hovered=false;
+            self.toast_generation=self.toast_generation.wrapping_add(1);
+            self.toast_scroll.set_offset(point(px(0.),px(0.)));
+            true
+        } else {
+            false
+        }
     }
 
     // ---------- internals ----------
@@ -1260,8 +1328,11 @@ impl OfficeWindow {
         cx.notify();
     }
 
-    fn add_tab(&mut self, open: DocOpen, window: &mut Window, cx: &mut Context<Self>) {
-        let view = open_doc(open.family(), &open, window, cx);
+    fn add_tab(&mut self, open: DocOpen, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let view = match handle::open_doc_checked(open.family(), &open, window, cx) {
+            Ok(view)=>view,
+            Err(error)=>{ self.show_toast(error.into(),cx);return false; }
+        };
         let sub = view.subscribe(window, cx);
         let backup_id = match &open {
             DocOpen::Backup(m, _) => m.id.clone(),
@@ -1272,6 +1343,7 @@ impl OfficeWindow {
         let handle = self.tabs[self.tabs.len() - 1].view.focus_handle(cx);
         window.focus(&handle);
         cx.notify();
+        true
     }
 
     /// (Re)arm the 30s auto-backup for the focused tab (feature-map §5:
@@ -1934,9 +2006,7 @@ impl Render for OfficeWindow {
 impl OfficeWindow {
     fn render_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // Expire the toast mid-frame cheaply (the timer task also clears it).
-        if self.toast.borrow().as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4)) {
-            *self.toast.borrow_mut() = None;
-        }
+        if !self.toast_hovered && self.toast.borrow().as_ref().is_some_and(|(_, t)| t.elapsed() >= TOAST_DURATION) { self.reset_toast(); }
         let body: AnyElement = match self.active {
             Some(ix) => self.tabs.get(ix).map(|t| t.view.view().into_any_element()).unwrap_or_else(|| div().into_any_element()),
             None => self.start_page(window, cx).into_any_element(),
@@ -1951,24 +2021,65 @@ impl OfficeWindow {
                 .and_then(|view| view.ribbon(window, cx)),
             None => None,
         };
+        let toast_scroll=self.toast_scroll.clone();
+        let toast_bounds=self.toast_bounds.clone();
         let toast = self.toast.borrow().as_ref().map(|(text, _)| {
             deferred(
                 div()
+                    .id("office-toast-layer")
+                    .debug_selector(||"office-toast-layer".to_string())
                     .absolute()
                     .bottom(px(48.))
-                    .w_full()
+                    .left(px(16.))
+                    .right(px(16.))
                     .flex()
                     .justify_center()
                     .child(
                         div()
+                            .id("office-toast-card")
+                            .debug_selector(||"office-toast-card".to_string())
+                            .w_full()
+                            .max_w(px(720.))
+                            .max_h(px(160.))
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .track_scroll(&toast_bounds)
+                            .block_mouse_except_scroll()
+                            .on_mouse_move(cx.listener(|w,_,_,cx|w.set_toast_hovered(true,cx)))
+                            .on_scroll_wheel(cx.listener(|w,_,_,cx|{w.set_toast_hovered(true,cx);cx.stop_propagation();}))
                             .px(px(14.))
                             .py(px(8.))
                             .rounded(px(8.))
                             .bg(if theme::dark() { theme::rgbaf(0x3b, 0x3b, 0x3b, 1.) } else { theme::rgbaf(0x33, 0x33, 0x33, 1.) })
                             .text_color(theme::rgbaf(0xff, 0xff, 0xff, 1.))
                             .text_size(px(12.))
+                            .line_height(px(18.))
                             .shadow_lg()
-                            .child(ui_text(text.clone())),
+                            .child(div().h(px(24.)).flex_none().flex().justify_end().child(
+                                div()
+                                    .id("office-toast-close")
+                                    .debug_selector(||"office-toast-close".to_string())
+                                    .size(px(24.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(18.))
+                                    .hover(|s|s.bg(theme::ca(if theme::dark() { craft::N1000 } else { craft::N00 },0.18)))
+                                    .on_click(cx.listener(|w,_,_,cx|{w.dismiss_toast(cx);cx.stop_propagation();}))
+                                    .child(ui_text("×")),
+                            ))
+                            .child(
+                                div()
+                                    .id("office-toast-scroll")
+                                    .debug_selector(||"office-toast-scroll".to_string())
+                                    .max_h(px(112.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&toast_scroll)
+                                    .child(div().id("office-toast-message").debug_selector(||"office-toast-message".to_string()).w_full().min_w_0().child(ui_para(text.clone()))),
+                            ),
                     ),
             )
             .into_any_element()
@@ -1979,6 +2090,11 @@ impl OfficeWindow {
             .flex_col()
             .track_focus(&self.focus)
             .key_context(office_key_context(self.active_tab().map(|tab|tab.view.family())))
+            .on_mouse_move(cx.listener(|w,event:&gpui::MouseMoveEvent,_,cx|{
+                let bounds=w.toast_bounds.bounds();
+                let hovered=w.toast.borrow().is_some()&&event.position.x>=bounds.left()&&event.position.x<=bounds.right()&&event.position.y>=bounds.top()&&event.position.y<=bounds.bottom();
+                w.set_toast_hovered(hovered,cx);
+            }))
             .on_action(cx.listener(|w, _: &NewDoc, window, cx| w.new_doc(window, cx)))
             .on_action(cx.listener(|w, _: &OpenDoc, window, cx| w.open_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &OpenFile, window, cx| w.open_dialog(window, cx)))
@@ -2176,6 +2292,455 @@ mod open_request_tests {
         assert!(requests.is_current(current));
         assert_eq!(requests.paths.pop_front(),Some(PathBuf::from("replacement.xlsx")));
         assert!(requests.paths.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod open_failure_atomicity_tests {
+    use super::{OfficeWindow,TOAST_DURATION};
+    use crate::model::{Block,Document};
+    use crate::writer::WriterView;
+    use gpui::{Focusable,Modifiers,ScrollDelta,ScrollWheelEvent,TestAppContext,point,px,size};
+    use std::path::PathBuf;
+    use std::time::{Duration,Instant};
+
+    static TEST_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+
+    struct Fixtures(PathBuf);
+
+    impl Fixtures {
+        fn new()->Self {
+            let path=std::env::temp_dir().join(format!("pureoffice-open-{}",uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn write(&self,name:&str,bytes:&[u8])->PathBuf {
+            let path=self.0.join(name);
+            std::fs::write(&path,bytes).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Fixtures {
+        fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn docx(text:&str)->Vec<u8> {
+        let doc=Document {blocks:vec![Block::text(text)],..Default::default()};
+        crate::docx::export(&doc,&crate::docx::Options::default()).bytes
+    }
+
+    fn unsupported_docx()->Vec<u8> {
+        let mut package=pureoffice_opc::Package::read(&docx("unsupported import")).unwrap();
+        let mut xml=package.text("word/document.xml").unwrap();
+        if !xml.contains("xmlns:w14=") {
+            xml=xml.replacen("<w:document","<w:document xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\"",1);
+        }
+        let marker="<w:p><w:r><w:rPr><w14:futureEffect/></w:rPr><w:t>unsupported</w:t></w:r></w:p>";
+        assert!(xml.contains("</w:body>"));
+        xml=xml.replace("</w:body>",&format!("{marker}</w:body>"));
+        package.put("word/document.xml",xml.into_bytes(),Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"));
+        package.write()
+    }
+
+    fn malformed_docx()->Vec<u8> {
+        let mut package=pureoffice_opc::Package::read(&docx("malformed import")).unwrap();
+        package.put("word/document.xml",b"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>".to_vec(),Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"));
+        let bytes=package.write();
+        assert_eq!(pureoffice_opc::sniff(&bytes,""),pureoffice_opc::FileKind::Docx);
+        bytes
+    }
+
+    fn active_id(office:&OfficeWindow)->Option<gpui::EntityId> {
+        office.active.map(|ix|office.tabs[ix].view.view().entity_id())
+    }
+
+    const PASSWORD:&str="test-password";
+
+    fn encrypted(fixtures:&Fixtures,name:&str,bytes:Vec<u8>)->PathBuf {
+        fixtures.write(name,&crate::crypt::seal(bytes,Some(PASSWORD)))
+    }
+
+    fn submit_password(cx:&mut gpui::VisualTestContext,office:&gpui::Entity<OfficeWindow>) {
+        cx.update(|_,app|office.update(app,|w,cx|{
+            let field=w.unlock.as_ref().expect("password prompt").field.clone();
+            field.update(cx,|field,cx|{field.set_text(PASSWORD,cx);cx.emit(crate::input::TextFieldEvent::Submit);});
+        }));
+        cx.run_until_parked();
+    }
+
+    fn assert_password_focus(cx:&mut gpui::VisualTestContext,office:&gpui::Entity<OfficeWindow>) {
+        cx.update(|window,app|{
+            window.draw(app).clear();
+            let field=office.read(app).unlock.as_ref().expect("password prompt").field.clone();
+            assert!(field.read(app).focus_handle(app).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn failed_writer_open_preserves_dirty_tab_and_success_still_opens(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let unsupported_bytes=unsupported_docx();
+        let unsupported_error=match crate::docx::import(&unsupported_bytes,&crate::docx::ImportOptions::default()) {Ok(_)=>panic!("fixture must be unsupported"),Err(error)=>error.to_string()};
+        let unsupported=fixtures.write("unsupported.docx",&unsupported_bytes);
+        let malformed=fixtures.write("malformed.docxxml",b"<document><broken>");
+        let malformed_error=match crate::docxml::parse("<document><broken>") {Ok(_)=>panic!("fixture must be malformed"),Err(error)=>error.to_string()};
+        let successful=fixtures.write("success.docx",&docx("successful import"));
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app| {
+            office.update(app,|w,cx|w.new_doc(window,cx));
+            window.draw(app).clear();
+        });
+        let original=cx.update(|_,app|office.read(app).tabs[0].view.view().downcast::<WriterView>().unwrap());
+        cx.update(|_,app|original.update(app,|view,_|{
+            view.core.doc=Document {blocks:vec![Block::text("dirty original")],..Default::default()};
+            view.dirty_flag.set(true);
+        }));
+        let original_id=cx.update(|_,app|active_id(office.read(app)).unwrap());
+        let original_focus=cx.update(|_,app|original.read(app).focus.clone());
+
+        for (path,expected_error) in [(unsupported,unsupported_error),(malformed,malformed_error)] {
+            cx.update(|window,app| {
+                office.update(app,|w,cx|w.open_path(path,window,cx));
+                window.draw(app).clear();
+                let state=office.read(app);
+                assert_eq!(state.tabs.len(),1);
+                assert_eq!(state.active,Some(0));
+                assert_eq!(active_id(state),Some(original_id));
+                assert!(state.tabs[0].view.dirty(app));
+                assert_eq!(state.toast.borrow().as_ref().map(|(message,_)|message.to_string()),Some(expected_error.clone()));
+                assert!(original_focus.is_focused(window));
+                assert_eq!(original.read(app).core.doc.blocks[0].text.text,"dirty original");
+            });
+        }
+
+        cx.update(|window,app| {
+            office.update(app,|w,cx|w.open_path(successful,window,cx));
+            window.draw(app).clear();
+            let state=office.read(app);
+            assert_eq!(state.tabs.len(),2);
+            assert_eq!(state.active,Some(1));
+            assert_ne!(active_id(state),Some(original_id));
+            assert!(state.tabs[0].view.dirty(app));
+            assert_eq!(original.read(app).core.doc.blocks[0].text.text,"dirty original");
+            let opened=state.tabs[1].view.view().downcast::<WriterView>().unwrap();
+            assert!(opened.read(app).core.doc.blocks[0].text.text.contains("successful import"));
+            assert!(opened.read(app).focus.is_focused(window));
+            let recent=super::app_dir().join("recent.json");
+            assert!(recent.is_file());
+            if std::env::var_os("PURE_OFFICE_HOME").is_none() { assert!(recent.starts_with(std::env::temp_dir())); }
+        });
+    }
+
+    #[gpui::test]
+    fn failed_initial_writer_open_leaves_home_without_a_tab(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let unsupported_bytes=unsupported_docx();
+        let expected_error=match crate::docx::import(&unsupported_bytes,&crate::docx::ImportOptions::default()) {Ok(_)=>panic!("fixture must be unsupported"),Err(error)=>error.to_string()};
+        let unsupported=fixtures.write("unsupported.docx",&unsupported_bytes);
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        let home_focus=cx.update(|_,app|office.read(app).focus.clone());
+        cx.update(|window,app| {
+            office.update(app,|w,cx|w.open_path(unsupported,window,cx));
+            window.draw(app).clear();
+            let state=office.read(app);
+            assert!(state.tabs.is_empty());
+            assert_eq!(state.active,None);
+            assert_eq!(state.toast.borrow().as_ref().map(|(message,_)|message.to_string()),Some(expected_error.clone()));
+            assert!(home_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn decrypted_import_failures_restore_dirty_tab_focus_and_keep_queued_prompt_focused(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let first=encrypted(&fixtures,"unsupported.docx",unsupported_docx());
+        let second=encrypted(&fixtures,"malformed.docx",malformed_docx());
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app|{office.update(app,|w,cx|w.new_doc(window,cx));window.draw(app).clear();});
+        let original=cx.update(|_,app|office.read(app).tabs[0].view.view().downcast::<WriterView>().unwrap());
+        let (id,focus,dirty,undo_doc)=cx.update(|_,app|{
+            let id=active_id(office.read(app)).unwrap();
+            let focus=original.read(app).focus.clone();
+            original.update(app,|view,_|{
+                view.core=crate::editor::core::Core::new(Document {blocks:vec![Block::text("seed")],..Default::default()});
+                let block=view.core.doc.blocks[0].id;
+                view.core.sel=crate::editor::core::Selection::caret(crate::editor::core::Pos::new(block,0));
+                view.core.insert_text("dirty original");
+                view.dirty_flag.set(true);
+            });
+            let dirty=original.read(app).core.doc.clone();
+            let mut undone=original.read(app).core.clone();
+            assert!(undone.undo());
+            (id,focus,dirty,undone.doc)
+        });
+        cx.update(|window,app|{office.update(app,|w,cx|w.open_paths(vec![first.clone(),second.clone()],window,cx));window.draw(app).clear();});
+        cx.run_until_parked();
+        assert_password_focus(cx,&office);
+        submit_password(cx,&office);
+        assert_password_focus(cx,&office);
+        cx.update(|_,app|{
+            let state=office.read(app);
+            assert_eq!(state.unlock.as_ref().unwrap().path,second);
+            assert_eq!(state.tabs.len(),1);
+            assert_eq!(state.active,Some(0));
+            assert_eq!(active_id(state),Some(id));
+            assert!(state.tabs[0].view.dirty(app));
+            assert_eq!(original.read(app).core.doc,dirty);
+        });
+        submit_password(cx,&office);
+        cx.update(|window,app|{
+            window.draw(app).clear();
+            let state=office.read(app);
+            assert!(state.unlock.is_none());
+            assert_eq!(state.tabs.len(),1);
+            assert_eq!(state.active,Some(0));
+            assert_eq!(active_id(state),Some(id));
+            assert!(state.tabs[0].view.dirty(app));
+            assert_eq!(original.read(app).core.doc,dirty);
+            assert!(focus.is_focused(window));
+            let mut undone=original.read(app).core.clone();
+            assert!(undone.undo());
+            assert_eq!(undone.doc,undo_doc);
+            assert!(state.toast.borrow().is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn decrypted_import_failure_without_tabs_returns_focus_to_home(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let bad=encrypted(&fixtures,"unsupported.docx",unsupported_docx());
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        let home=cx.update(|_,app|office.read(app).focus.clone());
+        cx.update(|window,app|{office.update(app,|w,cx|w.open_paths(vec![bad],window,cx));window.draw(app).clear();});
+        cx.run_until_parked();
+        assert_password_focus(cx,&office);
+        submit_password(cx,&office);
+        cx.update(|window,app|{
+            window.draw(app).clear();
+            let state=office.read(app);
+            assert!(state.unlock.is_none());
+            assert!(state.tabs.is_empty());
+            assert_eq!(state.active,None);
+            assert!(state.toast.borrow().is_some());
+            assert!(home.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn long_import_toast_wraps_scrolls_and_isolates_dirty_document(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.simulate_resize(size(px(1600.),px(1088.)));
+        cx.update(|window,app|{office.update(app,|w,cx|w.new_doc(window,cx));window.draw(app).clear();});
+        let original=cx.update(|_,app|office.read(app).tabs[0].view.view().downcast::<WriterView>().unwrap());
+        let (id,focus,document,undo_doc)=cx.update(|_,app|{
+            let id=active_id(office.read(app)).unwrap();
+            let focus=original.read(app).focus.clone();
+            let mut core=crate::editor::core::Core::new(Document {blocks:(0..96).map(|_|Block::text("Long scrollable document content for toast interaction testing." )).collect(),..Default::default()});
+            let block=core.doc.blocks[0].id;
+            core.sel=crate::editor::core::Selection::caret(crate::editor::core::Pos::new(block,0));
+            core.insert_text("dirty original");
+            let document=core.doc.clone();
+            let mut undone=core.clone();
+            assert!(undone.undo());
+            let undo_doc=undone.doc;
+            original.update(app,|view,_|{
+                view.core=core;
+                view.dirty_flag.set(true);
+            });
+            (id,focus,document,undo_doc)
+        });
+        cx.update(|window,app|window.draw(app).clear());
+        let message="无法无损保留三段渐变艺术字 / Three-stop gradient WordArt cannot be represented without loss: unsupported preset, custom guide, or effect details must be refused. ".repeat(24);
+
+        let page=cx.update(|_,app|original.read(app).scroll.bounds());
+        cx.simulate_event(ScrollWheelEvent {position:point(page.left()+px(20.),page.top()+px(20.)),delta:ScrollDelta::Pixels(point(px(0.),px(-240.))),..Default::default()});
+        cx.update(|window,app|window.draw(app).clear());
+        assert!(cx.update(|_,app|original.read(app).scroll.offset().y)<px(0.),"document should scroll outside the toast");
+
+        for (width,height,wide) in [(1600.,1088.,true),(480.,480.,false)] {
+            cx.simulate_resize(size(px(width),px(height)));
+            cx.update(|_,app|office.update(app,|w,cx|w.show_toast(message.clone().into(),cx)));
+            cx.update(|window,app|window.draw(app).clear());
+            let layer=cx.debug_bounds("office-toast-layer").expect("toast layer should render");
+            let card=cx.debug_bounds("office-toast-card").expect("toast card should render");
+            let scroll_view=cx.debug_bounds("office-toast-scroll").expect("toast scroll viewport should render");
+            let body=cx.debug_bounds("office-toast-message").expect("toast message should render");
+            assert!(layer.left()>=px(0.)&&layer.right()<=px(width),"toast layer escaped the window: {layer:?}");
+            assert!(card.left()>=layer.left()&&card.right()<=layer.right()&&card.size.width<=px(720.),"toast card escaped its viewport: {card:?}");
+            assert!(card.size.height<=px(160.),"toast should keep a bounded viewport: {card:?}");
+            assert!(scroll_view.left()>=card.left()&&scroll_view.right()<=card.right()&&scroll_view.bottom()<=card.bottom(),"toast scroll viewport escaped its card");
+            assert!(body.left()>=scroll_view.left()&&body.right()<=scroll_view.right(),"wrapped message escaped the toast scroll viewport: {body:?} / {scroll_view:?}");
+            assert!(body.size.height>scroll_view.size.height,"long diagnostic should require scrolling: {body:?} / {scroll_view:?}");
+            let (offset,max)=cx.update(|_,app|{
+                let scroll=&office.read(app).toast_scroll;
+                (scroll.offset(),scroll.max_offset())
+            });
+            assert_eq!(offset.y,px(0.),"new toast should start at its first line");
+            assert!(max.height>px(0.),"long diagnostic should have vertical scroll range");
+
+            if wide {
+                let baseline=cx.update(|_,app|original.read(app).scroll.offset());
+                cx.simulate_event(ScrollWheelEvent {position:scroll_view.center(),delta:ScrollDelta::Pixels(point(px(0.),px(500.))),..Default::default()});
+                cx.update(|window,app|window.draw(app).clear());
+                assert_eq!(cx.update(|_,app|office.read(app).toast_scroll.offset().y),px(0.),"wheel at toast top should remain clamped");
+                assert_eq!(cx.update(|_,app|original.read(app).scroll.offset()),baseline,"toast top wheel reached the document");
+            }
+            cx.simulate_event(ScrollWheelEvent {position:scroll_view.center(),delta:ScrollDelta::Pixels(point(px(0.),px(-10000.))),..Default::default()});
+            cx.update(|window,app|window.draw(app).clear());
+            let bottom=cx.debug_bounds("office-toast-message").unwrap();
+            assert!(bottom.bottom()<=scroll_view.bottom(),"last lines should be reachable inside the viewport: {bottom:?} / {scroll_view:?}");
+            let bottom_offset=cx.update(|_,app|office.read(app).toast_scroll.offset().y);
+            assert!(bottom_offset<px(0.),"long diagnostic should scroll to its last lines");
+            if wide {
+                let background=cx.update(|_,app|original.read(app).scroll.offset());
+                cx.simulate_event(ScrollWheelEvent {position:scroll_view.center(),delta:ScrollDelta::Pixels(point(px(0.),px(-500.))),..Default::default()});
+                cx.update(|window,app|window.draw(app).clear());
+                assert_eq!(cx.update(|_,app|office.read(app).toast_scroll.offset().y),bottom_offset,"toast should clamp at its bottom");
+                assert_eq!(cx.update(|_,app|original.read(app).scroll.offset()),background,"toast bottom wheel reached the document");
+                cx.simulate_event(ScrollWheelEvent {position:scroll_view.center(),delta:ScrollDelta::Pixels(point(px(0.),px(10000.))),..Default::default()});
+                cx.update(|window,app|window.draw(app).clear());
+                assert_eq!(cx.update(|_,app|office.read(app).toast_scroll.offset().y),px(0.));
+                assert_eq!(cx.update(|_,app|original.read(app).scroll.offset()),background,"toast scroll leaked to the document");
+
+                let selection=cx.update(|_,app|original.read(app).core.sel);
+                cx.simulate_click(scroll_view.center(),Modifiers::default());
+                cx.update(|window,app|window.draw(app).clear());
+                assert_eq!(cx.update(|_,app|original.read(app).core.sel),selection,"toast click reached the document");
+                let outside=cx.update(|_,app|original.read(app).scroll.bounds().center());
+                let shell_focus=cx.update(|_,app|office.read(app).focus.clone());
+                cx.update(|window,_|window.focus(&shell_focus));
+                cx.update(|window,_|assert!(!focus.is_focused(window),"test setup should move focus away from the document"));
+                cx.simulate_click(outside,Modifiers::default());
+                cx.update(|window,app|{window.draw(app).clear();assert!(focus.is_focused(window),"document click outside the toast should remain active");});
+            }
+            cx.update(|window,app|{
+                let state=office.read(app);
+                assert_eq!(state.tabs.len(),1);
+                assert_eq!(state.active,Some(0));
+                assert_eq!(active_id(state),Some(id));
+                assert!(state.tabs[0].view.dirty(app));
+                assert_eq!(original.read(app).core.doc,document);
+                let mut history=original.read(app).core.clone();
+                assert!(history.undo());
+                assert_eq!(history.doc,undo_doc);
+                assert!(focus.is_focused(window),"toast must not steal editor focus");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn toast_timeout_hover_replacement_and_close_preserve_editor_focus(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.simulate_resize(size(px(1600.),px(1088.)));
+        cx.update(|window,app|{office.update(app,|w,cx|w.new_doc(window,cx));window.draw(app).clear();});
+        let original=cx.update(|_,app|office.read(app).tabs[0].view.view().downcast::<WriterView>().unwrap());
+        let (id,focus,document,undo_doc)=cx.update(|_,app|{
+            let id=active_id(office.read(app)).unwrap();
+            let focus=original.read(app).focus.clone();
+            original.update(app,|view,_|{
+                view.core=crate::editor::core::Core::new(Document {blocks:vec![Block::text("seed")],..Default::default()});
+                let block=view.core.doc.blocks[0].id;
+                view.core.sel=crate::editor::core::Selection::caret(crate::editor::core::Pos::new(block,0));
+                view.core.insert_text("dirty toast owner");
+                view.dirty_flag.set(true);
+            });
+            let document=original.read(app).core.doc.clone();
+            let mut history=original.read(app).core.clone();
+            assert!(history.undo());
+            (id,focus,document,history.doc)
+        });
+
+        cx.update(|_,app|office.update(app,|w,cx|w.show_toast("ordinary message".into(),cx)));
+        let ordinary=cx.update(|_,app|office.read(app).toast_generation);
+        cx.update(|_,app|office.update(app,|w,cx|{
+            w.toast.borrow_mut().as_mut().unwrap().1=Instant::now()-TOAST_DURATION-Duration::from_secs(1);
+            w.expire_toast(ordinary,cx);
+        }));
+        assert!(cx.update(|_,app|office.read(app).toast.borrow().is_none()),"ordinary toast should auto-expire");
+        cx.update(|_,app|office.update(app,|w,cx|w.show_toast("".into(),cx)));
+        let empty=cx.update(|_,app|office.read(app).toast_generation);
+        cx.update(|_,app|office.update(app,|w,cx|{
+            w.toast.borrow_mut().as_mut().unwrap().1=Instant::now()-TOAST_DURATION-Duration::from_secs(1);
+            w.expire_toast(empty,cx);
+        }));
+        assert!(cx.update(|_,app|office.read(app).toast.borrow().is_none()),"empty toast should also be bounded");
+
+        let long="请阅读完整拒绝原因 / Read the complete refusal reason: unsupported WordArt semantics cannot be represented losslessly. ".repeat(16);
+        cx.update(|_,app|office.update(app,|w,cx|w.show_toast(long.into(),cx)));
+        cx.update(|window,app|window.draw(app).clear());
+        let card=cx.debug_bounds("office-toast-card").unwrap();
+        cx.simulate_mouse_move(card.center(),None::<gpui::MouseButton>,Modifiers::default());
+        cx.update(|window,app|window.draw(app).clear());
+        let hovered_generation=cx.update(|_,app|{let w=office.read(app);assert!(w.toast_hovered);w.toast_generation});
+        cx.update(|_,app|office.update(app,|w,cx|{
+            w.toast.borrow_mut().as_mut().unwrap().1=Instant::now()-TOAST_DURATION-Duration::from_secs(1);
+            w.expire_toast(hovered_generation,cx);
+        }));
+        assert!(cx.update(|_,app|office.read(app).toast.borrow().is_some()),"hovering must pause toast expiration");
+        let scroll=cx.debug_bounds("office-toast-scroll").unwrap();
+        cx.simulate_event(ScrollWheelEvent {position:scroll.center(),delta:ScrollDelta::Pixels(point(px(0.),px(-300.))),..Default::default()});
+        cx.update(|window,app|window.draw(app).clear());
+        assert!(cx.update(|_,app|{let w=office.read(app);w.toast_hovered&&w.toast.borrow().is_some()}),"reading/scrolling should keep the toast visible");
+        cx.simulate_mouse_move(point(px(8.),px(8.)),None::<gpui::MouseButton>,Modifiers::default());
+        cx.update(|window,app|window.draw(app).clear());
+        let resumed_generation=cx.update(|_,app|{
+            let w=office.read(app);
+            assert!(!w.toast_hovered);
+            assert!(w.toast.borrow().as_ref().unwrap().1.elapsed()<TOAST_DURATION);
+            w.toast_generation
+        });
+        cx.update(|_,app|office.update(app,|w,cx|{
+            w.toast.borrow_mut().as_mut().unwrap().1=Instant::now()-TOAST_DURATION-Duration::from_secs(1);
+            w.expire_toast(resumed_generation,cx);
+        }));
+        assert!(cx.update(|_,app|office.read(app).toast.borrow().is_none()),"timeout should resume after leaving the card");
+
+        cx.update(|_,app|office.update(app,|w,cx|w.show_toast("replaced message".into(),cx)));
+        let stale_generation=cx.update(|_,app|office.read(app).toast_generation);
+        cx.update(|_,app|office.update(app,|w,cx|w.show_toast("replacement message".into(),cx)));
+        let replacement_generation=cx.update(|_,app|office.read(app).toast_generation);
+        cx.update(|_,app|office.update(app,|w,cx|{
+            w.toast.borrow_mut().as_mut().unwrap().1=Instant::now()-TOAST_DURATION-Duration::from_secs(1);
+            w.expire_toast(stale_generation,cx);
+        }));
+        assert_eq!(cx.update(|_,app|office.read(app).toast.borrow().as_ref().unwrap().0.to_string()),"replacement message","stale timeout must not clear a replacement toast");
+        cx.update(|_,app|office.update(app,|w,cx|w.expire_toast(replacement_generation,cx)));
+        assert!(cx.update(|_,app|office.read(app).toast.borrow().is_none()));
+
+        cx.update(|_,app|office.update(app,|w,cx|w.show_toast("close me".into(),cx)));
+        cx.update(|window,app|window.draw(app).clear());
+        let close=cx.debug_bounds("office-toast-close").expect("close control should be visible");
+        let closing_generation=cx.update(|_,app|office.read(app).toast_generation);
+        cx.simulate_click(close.center(),Modifiers::default());
+        cx.update(|window,app|window.draw(app).clear());
+        cx.update(|_,app|office.update(app,|w,cx|w.expire_toast(closing_generation,cx)));
+        cx.update(|window,app|{
+            let state=office.read(app);
+            assert!(state.toast.borrow().is_none(),"close should remove the toast");
+            assert_eq!(state.tabs.len(),1);
+            assert_eq!(state.active,Some(0));
+            assert_eq!(active_id(state),Some(id));
+            assert!(state.tabs[0].view.dirty(app));
+            assert_eq!(original.read(app).core.doc,document);
+            let mut history=original.read(app).core.clone();
+            assert!(history.undo());
+            assert_eq!(history.doc,undo_doc);
+            assert!(focus.is_focused(window),"closing the toast must preserve editor focus");
+        });
     }
 }
 

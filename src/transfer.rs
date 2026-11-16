@@ -221,7 +221,7 @@ impl Workspace {
         let path = save_path(&format!("{name}.docx"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let Some(path) = path.await else { return };
-            let root = crate::store::Store::root_dir();
+            let root = crate::shared_store::library_dir();
             let out = crate::docx::export(&doc, &crate::docx::Options {
                 library_root: Some(&root),
                 sub_pages: &subs,
@@ -324,7 +324,7 @@ impl Workspace {
                 "xml" => self.store.import(p),
                 // Word (.docx): blocks become a document; sectPr page setup lands in Meta.page.
                 "docx" => crate::store::read_bounded(p, crate::store::EXPORT_FILE_LIMIT).and_then(|bytes| {
-                    let root = crate::store::Store::root_dir();
+                    let root = crate::shared_store::library_dir();
                     crate::docx::import(&bytes, &crate::docx::ImportOptions { library_root: Some(&root) })
                         .map_err(anyhow::Error::from)
                         .and_then(|out| {
@@ -439,7 +439,7 @@ impl Workspace {
 impl Workspace {
     pub(crate) fn check_export_safety(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::model::*;
-        let root = crate::store::Store::root_dir();
+        let root = crate::shared_store::library_dir();
         assert!(std::env::var_os("FDL_SCRIPT").is_some() && std::env::var_os("PURE_OFFICE_HOME").is_some());
         std::fs::create_dir_all(root.join("assets")).unwrap();
         std::fs::write(root.join("assets/report.pdf"), b"attachment-content").unwrap();

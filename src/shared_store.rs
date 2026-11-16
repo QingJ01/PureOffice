@@ -1,13 +1,20 @@
 use crate::store::*;
 use crate::model::Document;
 use anyhow::Result;
-use std::{rc::Rc, cell::RefCell};
+use std::{rc::Rc, cell::RefCell, path::PathBuf};
 
 #[derive(Clone)]
 pub struct SharedStore(Rc<RefCell<Store>>);
 impl gpui::Global for SharedStore {}
+pub(crate) fn library_dir() -> PathBuf {
+    #[cfg(test)]
+    { crate::office::app_dir() }
+    #[cfg(not(test))]
+    { Store::root_dir() }
+}
+
 impl SharedStore {
-    pub fn open() -> Result<Self> { Ok(Self(Rc::new(RefCell::new(Store::open()?)))) }
+    pub fn open() -> Result<Self> { Ok(Self(Rc::new(RefCell::new(Store::open_at(library_dir())?)))) }
     pub fn take_warnings(&self) -> Vec<String> { std::mem::take(&mut self.0.borrow_mut().warnings) }
     pub fn list(&mut self) -> Vec<Entry> { self.0.borrow_mut().list() }
     pub fn load(&self, id: &str) -> Result<Document> { self.0.borrow_mut().load(id) }
@@ -39,4 +46,22 @@ impl SharedStore {
     pub fn set_parent(&mut self, id: &str, parent: Option<&str>) -> Result<Meta> { self.0.borrow_mut().set_parent(id, parent) }
     pub fn set_starred(&mut self, id: &str, on: bool) -> Result<u64> { self.0.borrow_mut().set_starred(id, on) }
     pub fn set_pinned(&mut self, id: &str, pinned: bool) -> Result<()> { self.0.borrow_mut().set_pinned(id, pinned) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{library_dir, SharedStore};
+
+    #[test]
+    fn store_open_uses_an_isolated_test_root() {
+        let root=library_dir();
+        if let Some(home)=std::env::var_os("PURE_OFFICE_HOME") {
+            assert_eq!(root,std::path::PathBuf::from(home));
+        } else {
+            assert!(root.starts_with(std::env::temp_dir()),"test store root must be temporary: {}",root.display());
+        }
+        let _store=SharedStore::open().unwrap();
+        assert!(root.join("docs").is_dir());
+        assert!(root.join("format.json").is_file());
+    }
 }

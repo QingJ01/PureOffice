@@ -348,9 +348,17 @@ impl Store {
     /// `PURE_OFFICE_HOME`, else a folder of
     /// its own in the user's Documents, where they can see and back it up.
     pub fn root_dir() -> PathBuf {
-        std::env::var_os("PURE_OFFICE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| dirs::document_dir().or_else(|| dirs::home_dir().map(|h| h.join("Documents"))).unwrap_or_else(|| PathBuf::from(".")).join("PureOffice"))
+        if let Some(home)=std::env::var_os("PURE_OFFICE_HOME") { return PathBuf::from(home); }
+        #[cfg(test)]
+        {
+            static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+            ROOT.get_or_init(|| {
+                let stamp=std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+                std::env::temp_dir().join(format!("pureoffice-core-test-{}-{stamp}",std::process::id()))
+            }).clone()
+        }
+        #[cfg(not(test))]
+        { dirs::document_dir().or_else(|| dirs::home_dir().map(|h| h.join("Documents"))).unwrap_or_else(|| PathBuf::from(".")).join("PureOffice") }
     }
 
     /// Where pasted / inserted images are copied to.
