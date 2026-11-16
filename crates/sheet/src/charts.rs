@@ -1225,6 +1225,19 @@ mod tests {
         let root=parse(xml).unwrap_or_else(||panic!("invalid chart XML: {xml}"));let mut spans=vec![];walk(&root,&mut spans);spans.sort_by_key(|(start,_)|std::cmp::Reverse(*start));let mut masked=xml.to_string();for (start,end) in spans {masked.replace_range(start..end,"<CACHE/>");}masked
     }
 
+    fn multi_paragraph_combo_xml(source:&str,title:bool,paragraphs:&[&str])->String {
+        let paragraphs=paragraphs.iter().map(|text|if text.is_empty(){"<a:p/>".to_string()}else{format!("<a:p><a:r><a:t>{}</a:t></a:r></a:p>",esc(text))}).collect::<String>();
+        let mut xml=source.to_string();
+        if title {
+            let scope=xml.find("<c:title>").unwrap();let start=scope+xml[scope..].find("<a:p>").unwrap();let end=start+xml[start..].find("</a:p>").unwrap()+"</a:p>".len();
+            xml.replace_range(start..end,&paragraphs);
+        } else {
+            let scope=xml.find("<c:barChart>").unwrap();let start=scope+xml[scope..].find("<c:tx>").unwrap();let end=start+xml[start..].find("</c:tx>").unwrap()+"</c:tx>".len();
+            xml.replace_range(start..end,&format!("<c:tx><c:rich><a:bodyPr/><a:lstStyle/>{paragraphs}</c:rich></c:tx>"));
+        }
+        xml
+    }
+
     fn set_source(wb:&mut Workbook,horizontal:bool) {
         if horizontal { wb.model.set_user_input(0,1,2,"Q1 updated").unwrap();wb.model.set_user_input(0,2,3,"22").unwrap();wb.model.set_user_input(0,3,3,"8").unwrap(); }
         else { wb.model.set_user_input(0,3,1,"Feb updated").unwrap();wb.model.set_user_input(0,1,2,"Updated sales").unwrap();wb.model.set_user_input(0,3,2,"27").unwrap();wb.model.set_user_input(0,3,3,"8").unwrap(); }
@@ -1655,6 +1668,28 @@ mod tests {
         assert_eq!(saved_again.text(&draw).as_deref(),Some(first_drawing.as_str()));
         assert_eq!(saved_again.rels(&draw).iter().find(|rel|rel.id==unknown_id).map(|rel|rel.target.as_str()),Some(unknown));
         assert!(saved_again.text(&draw).unwrap().contains(&unknown_anchor));
+    }
+
+    #[test]
+    fn multi_paragraph_combo_text_stays_uneditable_and_package_parts_roundtrip_raw() {
+        let mut workbook=Workbook::new("multi paragraph Combo");
+        workbook.fill(0,&[vec!["Month".into(),"Sales".into(),"Profit".into()],vec!["Jan".into(),"10".into(),"2".into()],vec!["Feb".into(),"20".into(),"4".into()]]).unwrap();
+        let chart=workbook.chart_from_range(0,(1,1,3,3),ChartKind::Combo).unwrap();let part=workbook.add_chart(0,chart,None).unwrap();
+        let original=Package::read(&workbook.save(FileKind::Xlsx).unwrap()).unwrap();let source_xml=original.text(&part).unwrap();
+        let main=original.main_part().unwrap();let sheet=crate::preserve::sheet_parts(&original,&main)[0].1.clone();let draw=drawing(&original,&sheet).unwrap();let rel_part=pureoffice_opc::rels_name(&draw);
+        for title in [true,false] {
+            for paragraphs in [&["first","second"][..],&["first",""][..],&["first","","second"][..]] {
+                let xml=multi_paragraph_combo_xml(&source_xml,title,paragraphs);assert!(supported_chart(&xml).is_none());
+                let mut package=original.clone();package.put(&part,xml.as_bytes().to_vec(),Some(CHART_CT));
+                let chart_bytes=package.get(&part).unwrap().to_vec();let draw_bytes=package.get(&draw).unwrap().to_vec();let rel_bytes=package.get(&rel_part).unwrap().to_vec();
+                let opened=Workbook::open(&package.write(),FileKind::Xlsx,"unsupported rich Combo").unwrap();assert!(opened.charts.iter().all(|chart|chart.part!=part));
+                let first=Package::read(&opened.save(FileKind::Xlsx).unwrap()).unwrap();
+                assert_eq!(first.get(&part),Some(chart_bytes.as_slice()));assert_eq!(first.get(&draw),Some(draw_bytes.as_slice()));assert_eq!(first.get(&rel_part),Some(rel_bytes.as_slice()));
+                let reopened=Workbook::open(&first.write(),FileKind::Xlsx,"unsupported rich Combo first save").unwrap();assert!(reopened.charts.iter().all(|chart|chart.part!=part));
+                let second=Package::read(&reopened.save(FileKind::Xlsx).unwrap()).unwrap();
+                assert_eq!(second.get(&part),Some(chart_bytes.as_slice()));assert_eq!(second.get(&draw),Some(draw_bytes.as_slice()));assert_eq!(second.get(&rel_part),Some(rel_bytes.as_slice()));
+            }
+        }
     }
 
     #[test]

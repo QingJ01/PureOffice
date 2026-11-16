@@ -23,6 +23,19 @@ fn combo_chart() -> Chart {
     ],colors:vec![] }
 }
 
+fn multi_paragraph_combo_xml(source:&str,title:bool,paragraphs:&[&str])->String {
+    let paragraphs=paragraphs.iter().map(|text|if text.is_empty(){"<a:p/>".to_string()}else{format!("<a:p><a:r><a:t>{}</a:t></a:r></a:p>",pureoffice_opc::xml::esc(text))}).collect::<String>();
+    let mut xml=source.to_string();
+    if title {
+        let scope=xml.find("<c:title>").unwrap();let start=scope+xml[scope..].find("<a:p>").unwrap();let end=start+xml[start..].find("</a:p>").unwrap()+"</a:p>".len();
+        xml.replace_range(start..end,&paragraphs);
+    } else {
+        let scope=xml.find("<c:barChart>").unwrap();let start=scope+xml[scope..].find("<c:tx>").unwrap();let end=start+xml[start..].find("</c:tx>").unwrap()+"</c:tx>".len();
+        xml.replace_range(start..end,&format!("<c:tx><c:rich><a:bodyPr/><a:lstStyle/>{paragraphs}</c:rich></c:tx>"));
+    }
+    xml
+}
+
 #[test]
 fn chart_new_reopen_update_delete_keeps_unrelated_shapes() {
     let mut p = Presentation::new();
@@ -384,6 +397,29 @@ fn unsupported_and_mixed_chart_frames_remain_other_and_verbatim() {
     mixed_deck.slides[0].dirty = true;
     let roundtrip = Presentation::open(&mixed_deck.save().unwrap()).unwrap();
     assert_eq!(roundtrip.pkg.text(part).as_deref(), Some(mixed.as_str()));
+}
+
+#[test]
+fn combo_chart_with_multiple_rich_paragraphs_stays_other_and_preserves_frame_parts() {
+    let mut source=Presentation::new();let id=source.add_chart(0,combo_chart()).unwrap();let bytes=source.save().unwrap();
+    let part=source.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.clone().unwrap();let slide=source.slides[0].part.clone();let rel_part=pureoffice_opc::rels_name(&slide);
+    let original=Package::read(&bytes).unwrap();let source_xml=original.text(&part).unwrap();
+    for title in [true,false] {
+        for paragraphs in [&["first","second"][..],&["first",""][..],&["first","","second"][..]] {
+            let xml=multi_paragraph_combo_xml(&source_xml,title,paragraphs);assert!(pureoffice_opc::chart::supported_chart(&xml).is_none());
+            let mut package=original.clone();package.put(&part,xml.as_bytes().to_vec(),None);
+            let chart_bytes=package.get(&part).unwrap().to_vec();let slide_bytes=package.get(&slide).unwrap().to_vec();let rel_bytes=package.get(&rel_part).unwrap().to_vec();
+            let mut opened=Presentation::open(&package.write()).unwrap();
+            let shape=opened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.kind,Kind::Other);assert!(shape.chart.is_none());
+            opened.slides[0].dirty=true;
+            let first=Package::read(&opened.save().unwrap()).unwrap();
+            assert_eq!(first.get(&part),Some(chart_bytes.as_slice()));assert_eq!(first.get(&slide),Some(slide_bytes.as_slice()));assert_eq!(first.get(&rel_part),Some(rel_bytes.as_slice()));
+            let mut reopened=Presentation::open(&first.write()).unwrap();let shape=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.kind,Kind::Other);assert!(shape.chart.is_none());
+            reopened.slides[0].dirty=true;
+            let second=Package::read(&reopened.save().unwrap()).unwrap();
+            assert_eq!(second.get(&part),Some(chart_bytes.as_slice()));assert_eq!(second.get(&slide),Some(slide_bytes.as_slice()));assert_eq!(second.get(&rel_part),Some(rel_bytes.as_slice()));
+        }
+    }
 }
 
 #[test]

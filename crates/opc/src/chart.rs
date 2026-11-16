@@ -385,7 +385,7 @@ fn strict_text(source: &StrictNode, allow_string_reference: bool) -> Option<Stri
     if text.children.iter().filter(|child| child.namespace == DRAWING_NS && matches!(child.name.as_str(), "bodyPr" | "lstStyle"))
         .any(|child| !child.attributes.is_empty() || !child.children.is_empty()) { return None; }
     let paragraphs = text.children(DRAWING_NS, "p");
-    if paragraphs.is_empty() { return None; }
+    if paragraphs.len() != 1 { return None; }
     let mut result = String::new();
     for paragraph in paragraphs {
         if !paragraph.attributes.is_empty() || paragraph.children.iter().any(|child| child.namespace != DRAWING_NS || child.name != "r") { return None; }
@@ -566,6 +566,26 @@ mod tests {
         }
     }
 
+    fn rich_paragraphs(paragraphs: &[&str]) -> String {
+        paragraphs.iter().map(|text| {
+            if text.is_empty() { "<a:p/>".to_string() }
+            else { format!("<a:p><a:r><a:t>{}</a:t></a:r></a:p>", esc(text)) }
+        }).collect()
+    }
+
+    fn rich_series_name(xml: &str, paragraphs: &[&str]) -> String {
+        let original = "<c:tx><c:v>Column one</c:v></c:tx>";
+        let replacement = format!("<c:tx><c:rich><a:bodyPr/><a:lstStyle/>{}</c:rich></c:tx>", rich_paragraphs(paragraphs));
+        assert!(xml.contains(original));
+        xml.replacen(original, &replacement, 1)
+    }
+
+    fn rich_title(xml: &str, paragraphs: &[&str]) -> String {
+        let original = "<a:p><a:r><a:t>Income &amp; costs</a:t></a:r></a:p>";
+        assert!(xml.contains(original));
+        xml.replacen(original, &rich_paragraphs(paragraphs), 1)
+    }
+
     fn replace_after(text: &str, anchor: &str, from: &str, to: &str) -> String {
         let anchor = text.find(anchor).unwrap();
         let start = anchor + text[anchor..].find(from).unwrap();
@@ -672,6 +692,28 @@ mod tests {
         assert_eq!(supported_chart(&xml).unwrap(), chart);
         assert_eq!(Chart::parse(&xml).unwrap(), chart);
         assert_eq!(chart.to_xml_validated().unwrap(), xml);
+    }
+
+    #[test]
+    fn combo_parser_rejects_rich_text_with_multiple_paragraphs() {
+        let layouts: [&[&str]; 3] = [&["first", "second"], &["first", ""], &["first", "", "second"]];
+        for paragraphs in layouts {
+            let xml = rich_title(&combo_chart().to_xml(), paragraphs);
+            assert!(Chart::parse(&xml).is_none(), "multi-paragraph title {paragraphs:?} is not representable");
+
+            let xml = rich_series_name(&combo_chart().to_xml(), paragraphs);
+            assert!(Chart::parse(&xml).is_none(), "multi-paragraph series name {paragraphs:?} is not representable");
+        }
+
+        let mut xml = rich_title(&combo_chart().to_xml(), &["Income"]);
+        xml = xml.replace("</a:r></a:p>", "</a:r><a:r><a:t> &amp; costs</a:t></a:r></a:p>");
+        let parsed = Chart::parse(&xml).expect("one rich title paragraph with multiple runs is supported");
+        assert_eq!(parsed.title, "Income & costs");
+
+        let mut xml = rich_series_name(&combo_chart().to_xml(), &["Column"]);
+        xml = xml.replace("</a:r></a:p>", "</a:r><a:r><a:t> one</a:t></a:r></a:p>");
+        let parsed = Chart::parse(&xml).expect("one rich series-name paragraph with multiple runs is supported");
+        assert_eq!(parsed.series[0].name, "Column one");
     }
 
     #[test]
