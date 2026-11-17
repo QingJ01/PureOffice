@@ -84,7 +84,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         preflight_wordart_namespaces(xml, part_name, true)?;
     }
     let main_rels = rels(&rels_xml);
-    for part_name in referenced_header_footer_parts(&document, &main_rels) {
+    for part_name in referenced_header_footer_parts(&document, &main, &main_rels) {
         if let Some(xml) = read(&z, &part_name) { preflight_wordart_namespaces(&xml, &part_name, true)?; }
     }
     // Embedded media by their rel target relative to the main part's folder
@@ -98,6 +98,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         }
     }
     let mut imp = Imp {
+        main_part: main.clone(),
         rels: rels(&rels_xml),
         styles: styles(&styles_xml),
         numbering: numbering(&numbering_xml).0,
@@ -539,23 +540,28 @@ fn preflight_wordart_namespaces_inner(xml: &str, reject_wordart: bool) -> Result
     Ok(())
 }
 
-fn referenced_header_footer_parts(nodes: &[Node], rels: &FxHashMap<String, (String, bool)>) -> Vec<String> {
-    fn collect(nodes: &[Node], rels: &FxHashMap<String, (String, bool)>, out: &mut Vec<String>) {
+fn header_footer_target(main: &str, rels: &FxHashMap<String, (String, bool)>, id: &str) -> Option<String> {
+    let (target, external) = rels.get(id)?;
+    (!*external).then(|| pureoffice_opc::resolve(main, target))
+}
+
+fn referenced_header_footer_parts(nodes: &[Node], main: &str, rels: &FxHashMap<String, (String, bool)>) -> Vec<String> {
+    fn collect(nodes: &[Node], main: &str, rels: &FxHashMap<String, (String, bool)>, out: &mut Vec<String>) {
         for node in nodes {
             let Node::El(el) = node else { continue };
             if matches!(el.name.as_str(), "w:headerReference" | "w:footerReference")
                 && el.attr("w:type").is_some_and(|kind| matches!(kind, "default" | "even"))
                 && let Some(id) = el.attr("r:id")
-                && let Some((target, false)) = rels.get(id)
+                && let Some(part) = header_footer_target(main, rels, id)
+                && !out.contains(&part)
             {
-                let part = format!("word/{target}");
-                if !out.contains(&part) { out.push(part); }
+                out.push(part);
             }
-            collect(&el.children, rels, out);
+            collect(&el.children, main, rels, out);
         }
     }
     let mut parts = Vec::new();
-    collect(nodes, rels, &mut parts);
+    collect(nodes, main, rels, &mut parts);
     parts
 }
 
@@ -1174,6 +1180,7 @@ enum Seg {
 }
 
 struct Imp<'a> {
+    main_part: String,
     rels: FxHashMap<String, (String, bool)>,
     /// styleId → name + style-level numbering.
     styles: FxHashMap<String, StyleInfo>,
@@ -1849,15 +1856,15 @@ impl Imp<'_> {
         }
         page.title_page = s.el("w:titlePg").is_some();
         for r in s.els("w:headerReference") {
-            let target = r.attr("r:id").and_then(|id| self.rels.get(id).map(|(t, _)| t.clone()));
+            let target = r.attr("r:id").and_then(|id| header_footer_target(&self.main_part, &self.rels, id));
             match r.attr("w:type") {
                 Some("default") => {
-                    if let Some(hf) = target.and_then(|t| self.hf_part(&format!("word/{t}"), z)) {
+                    if let Some(hf) = target.and_then(|t| self.hf_part(&t, z)) {
                         page.header = hf;
                     }
                 }
                 Some("even") => {
-                    if let Some(hf) = target.and_then(|t| self.hf_part(&format!("word/{t}"), z)) {
+                    if let Some(hf) = target.and_then(|t| self.hf_part(&t, z)) {
                         self.last_even_header = Some(hf.clone());
                         page.header_even = hf;
                     }
@@ -1866,15 +1873,15 @@ impl Imp<'_> {
             }
         }
         for r in s.els("w:footerReference") {
-            let target = r.attr("r:id").and_then(|id| self.rels.get(id).map(|(t, _)| t.clone()));
+            let target = r.attr("r:id").and_then(|id| header_footer_target(&self.main_part, &self.rels, id));
             match r.attr("w:type") {
                 Some("default") => {
-                    if let Some(hf) = target.and_then(|t| self.hf_part(&format!("word/{t}"), z)) {
+                    if let Some(hf) = target.and_then(|t| self.hf_part(&t, z)) {
                         page.footer = hf;
                     }
                 }
                 Some("even") => {
-                    if let Some(hf) = target.and_then(|t| self.hf_part(&format!("word/{t}"), z)) {
+                    if let Some(hf) = target.and_then(|t| self.hf_part(&t, z)) {
                         self.last_even_footer = Some(hf.clone());
                         page.footer_even = hf;
                     }
@@ -2383,8 +2390,8 @@ fn is_emoji_line(s: &str) -> bool {
 #[cfg(test)]
 mod word_art_preflight_tests {
     use super::*;
-    use crate::docx::{Options, export};
-    use pureoffice_opc::{Package, Rel};
+    use crate::docx::{Options, export, export_preserving};
+    use pureoffice_opc::{FileKind, Package, Rel};
 
     fn authored_docx(warp: crate::model::WordArtWarp, two_runs: bool) -> Vec<u8> {
         let mut text = RichText::plain("first");
@@ -2584,6 +2591,76 @@ mod word_art_preflight_tests {
         package.set_rels(&main, &rels);
         package.put(target, xml.as_bytes().to_vec(), None);
         package.write()
+    }
+
+    fn synthetic_header_footer_docx(main: &str, header_target: &str, footer_target: &str, header_external: bool, footer_external: bool) -> Vec<u8> {
+        const REL_NS_TEST: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let mut package = Package::new();
+        let document = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{REL_NS_TEST}"><w:body><w:p><w:r><w:t>body</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdHeader"/><w:footerReference w:type="default" r:id="rIdFooter"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0" w:header="720" w:footer="1080" w:gutter="0"/></w:sectPr></w:body></w:document>"#);
+        package.put(main, document.into_bytes(), Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"));
+        package.set_rels("", &[Rel { id: "rIdMain".into(), kind: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument".into(), target: main.into(), external: false }]);
+        let mode = |external| if external { r#" TargetMode="External""# } else { "" };
+        let rels = format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdHeader" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="{header_target}"{}/><Relationship Id="rIdFooter" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="{footer_target}"{}/></Relationships>"#, mode(header_external), mode(footer_external));
+        package.put(&pureoffice_opc::rels_name(main), rels.into_bytes(), None);
+        let header_part = (!header_external).then(|| pureoffice_opc::resolve(main, header_target));
+        let footer_part = (!footer_external).then(|| pureoffice_opc::resolve(main, footer_target));
+        let header_xml = |text: &str| format!(r#"<w:hdr xmlns:w="{WORD_NS}"><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:hdr>"#);
+        let footer_xml = |text: &str| format!(r#"<w:ftr xmlns:w="{WORD_NS}"><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:ftr>"#);
+        for (part, text) in [("word/header1.xml", "WORD HEADER DECOY"), ("pureoffice2/word/header1.xml", "SECOND HEADER DECOY"), ("unreferenced/header.xml", "UNREFERENCED HEADER DECOY")] {
+            if Some(part) != header_part.as_deref() { package.put(part, header_xml(text).into_bytes(), Some("application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml")); }
+        }
+        for (part, text) in [("word/footer1.xml", "WORD FOOTER DECOY"), ("pureoffice2/word/footer1.xml", "SECOND FOOTER DECOY"), ("unreferenced/footer.xml", "UNREFERENCED FOOTER DECOY")] {
+            if Some(part) != footer_part.as_deref() { package.put(part, footer_xml(text).into_bytes(), Some("application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml")); }
+        }
+        if let Some(part) = header_part { package.put(&part, header_xml("ACTIVE HEADER").into_bytes(), Some("application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml")); }
+        if let Some(part) = footer_part { package.put(&part, footer_xml("ACTIVE FOOTER").into_bytes(), Some("application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml")); }
+        package.write()
+    }
+
+    fn assert_imported_header_footer(page: &crate::page::PageSetup) {
+        assert_eq!((page.header.text.as_str(), page.header.page_number), ("ACTIVE HEADER", false));
+        assert_eq!((page.footer.text.as_str(), page.footer.page_number), ("ACTIVE FOOTER", false));
+        assert_eq!((page.margins.top, page.margins.right, page.margins.bottom, page.margins.left, page.margins.header, page.margins.footer), (0., 0., 0., 0., 48., 72.));
+    }
+
+    #[test]
+    fn header_footer_relationship_targets_resolve_against_the_actual_main_part() {
+        let cases = [
+            ("word/document.xml", "../pureoffice1/word/header1.xml", "../pureoffice1/word/footer1.xml"),
+            ("word/document.xml", "/pureoffice1/word/header1.xml", "/pureoffice1/word/footer1.xml"),
+            ("word/document.xml", "header1.xml", "footer1.xml"),
+            ("custom/document.xml", "../parts/header1.xml", "../parts/footer1.xml"),
+        ];
+        for (main, header, footer) in cases {
+            let bytes = synthetic_header_footer_docx(main, header, footer, false, false);
+            let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+            assert_imported_header_footer(&imported.page);
+            assert_eq!(Package::read(&bytes).unwrap().main_part().as_deref(), Some(main));
+        }
+    }
+
+    #[test]
+    fn header_footer_targets_survive_two_export_preserving_round_trips() {
+        let mut bytes = synthetic_header_footer_docx("word/document.xml", "../pureoffice1/word/header1.xml", "../pureoffice1/word/footer1.xml", false, false);
+        for pass in 0..2 {
+            let imported = super::import(&bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("import pass {pass}: {error}"));
+            assert_imported_header_footer(&imported.page);
+            let source = Package::read(&bytes).unwrap();
+            let options = Options { page: Some(&imported.page), ..Default::default() };
+            bytes = export_preserving(&imported.doc, &options, Some(&source), FileKind::Docx).unwrap_or_else(|error| panic!("save pass {pass}: {error}")).bytes;
+        }
+        let reopened = super::import(&bytes, &ImportOptions::default()).unwrap();
+        assert_imported_header_footer(&reopened.page);
+    }
+
+    #[test]
+    fn external_header_footer_relationships_never_load_internal_decoys() {
+        let bytes = synthetic_header_footer_docx("word/document.xml", "header1.xml", "footer1.xml", true, true);
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        assert!(imported.page.header.text.is_empty());
+        assert!(!imported.page.header.page_number);
+        assert!(imported.page.footer.text.is_empty());
+        assert!(imported.page.footer.page_number);
     }
 
     #[test]
@@ -2811,6 +2888,8 @@ mod word_art_preflight_tests {
             ("endnotes", "word/endnotes.xml", "endnotes", format!(r#"<w:endnotes xmlns:w="{WORD_NS}" xmlns:w14="{W14_NS}"><w:endnote w:id="1">{paragraph}</w:endnote></w:endnotes>"#)),
             ("header", "word/header1.xml", "header1", format!(r#"<w:hdr xmlns:w="{WORD_NS}" xmlns:w14="{W14_NS}">{paragraph}</w:hdr>"#)),
             ("footer", "word/footer1.xml", "footer1", format!(r#"<w:ftr xmlns:w="{WORD_NS}" xmlns:w14="{W14_NS}">{paragraph}</w:ftr>"#)),
+            ("header", "pureoffice1/word/header1.xml", "header-relocated", format!(r#"<w:hdr xmlns:w="{WORD_NS}" xmlns:w14="{W14_NS}">{paragraph}</w:hdr>"#)),
+            ("footer", "pureoffice1/word/footer1.xml", "footer-relocated", format!(r#"<w:ftr xmlns:w="{WORD_NS}" xmlns:w14="{W14_NS}">{paragraph}</w:ftr>"#)),
         ];
         for (kind, target, root_name, xml) in stories {
             let bytes = package_with_story_part(&base, kind, target, &xml);
