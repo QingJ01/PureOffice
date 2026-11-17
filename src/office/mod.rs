@@ -263,6 +263,8 @@ pub enum DocOpen {
     /// A file on disk (.docx, .md, .txt, .xml — the view decides what it can
     /// actually import).
     File(PathBuf),
+    /// ZIP bytes bounded and classified during shell preparation; consumers reuse the prepared bytes.
+    PreparedZip { path: PathBuf, bytes: Arc<Vec<u8>>, kind: pureoffice_opc::FileKind },
     /// A decrypted OOXML file. Its component and source identity were
     /// determined from the bytes read from the encrypted source handle.
     DecryptedFile { path: PathBuf, bytes: Arc<Vec<u8>>, kind: pureoffice_opc::FileKind, family: pureoffice_opc::Family, origin: crate::crypt::FileIdentity },
@@ -286,20 +288,37 @@ fn decrypted_family(kind:pureoffice_opc::FileKind)->Result<pureoffice_opc::Famil
 impl DocOpen {
     /// Which component opens this: by content for files (the extension only
     /// breaks ties), the writer for everything else.
-    pub fn family(&self) -> pureoffice_opc::Family {
+    pub fn family(&self) -> std::io::Result<pureoffice_opc::Family> {
         use pureoffice_opc::{Family, FileKind};
-        match self {
+        Ok(match self {
             DocOpen::File(p) => {
-                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-                let head = std::fs::File::open(p).ok().map(|f| { let mut b = vec![]; let _ = std::io::Read::read_to_end(&mut std::io::Read::take(f, 1 << 20), &mut b); b }).unwrap_or_default();
-                let kind = if head.starts_with(b"PK") { let all=std::fs::read(p).unwrap_or_default(); pureoffice_opc::sniff(&all,ext) } else { pureoffice_opc::sniff(&head,ext) };
+                let (kind,_)=crate::crypt::probe(p)?;
                 kind.family().unwrap_or(Family::Writer)
             }
+            DocOpen::PreparedZip { kind, .. } => kind.family().unwrap_or(Family::Writer),
             DocOpen::DecryptedFile { family, .. } => *family,
             DocOpen::New(f) => *f,
             DocOpen::Preview { .. } => Family::Pdf,
             DocOpen::Backup(m, _) => if m.kind=="md-recovery" { Family::Markdown } else { FileKind::from_ext(&m.kind).family().unwrap_or(Family::Writer) },
             _ => Family::Writer,
+        })
+    }
+
+    pub fn prepare(self) -> std::io::Result<(Self,pureoffice_opc::Family)> {
+        use pureoffice_opc::Family;
+        match self {
+            DocOpen::File(path) => {
+                let (kind,opened)=crate::crypt::probe(&path)?;
+                let family=kind.family().unwrap_or(Family::Writer);
+                match opened {
+                    Some(opened)=>Ok((DocOpen::PreparedZip {path,bytes:opened.bytes,kind},family)),
+                    None=>Ok((DocOpen::File(path),family)),
+                }
+            }
+            open=>{
+                let family=open.family()?;
+                Ok((open,family))
+            }
         }
     }
 }
@@ -307,6 +326,7 @@ impl DocOpen {
 pub(crate) fn read_docopen_file(open: &DocOpen) -> std::io::Result<(PathBuf, crate::crypt::OpenedBytes)> {
     match open {
         DocOpen::File(path) => Ok((path.clone(), crate::crypt::read(path)?)),
+        DocOpen::PreparedZip { path, bytes, kind } => Ok((path.clone(),crate::crypt::OpenedBytes {bytes:bytes.clone(),protected_origin:None,kind:Some(*kind)})),
         DocOpen::DecryptedFile { path, bytes, kind, origin, .. } => Ok((path.clone(), crate::crypt::OpenedBytes { bytes: bytes.clone(), protected_origin: Some(origin.clone()), kind: Some(*kind) })),
         _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "document source is not a file")),
     }
@@ -1329,7 +1349,11 @@ impl OfficeWindow {
     }
 
     fn add_tab(&mut self, open: DocOpen, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let view = match handle::open_doc_checked(open.family(), &open, window, cx) {
+        let (open,family)=match open.prepare() {
+            Ok(prepared)=>prepared,
+            Err(error)=>{ self.show_toast(error.to_string().into(),cx);return false; }
+        };
+        let view = match handle::open_doc_checked(family, &open, window, cx) {
             Ok(view)=>view,
             Err(error)=>{ self.show_toast(error.into(),cx);return false; }
         };
@@ -2201,7 +2225,7 @@ mod backup_tests {
         for (kind,bytes,family) in [("xlsm",&sb,Family::Sheet),("xlsx",&sb,Family::Sheet),("pptm",&pb,Family::Slides),("pptx",&pb,Family::Slides)] {
             let before=bytes.clone();assert!(valid_backup(kind,"macro",bytes));
             let meta=BackupMeta {id:"macro-test".into(),title:"macro".into(),path:None,saved_at:0,kind:kind.into()};
-            assert_eq!(DocOpen::Backup(meta,bytes.clone()).family(),family);
+            assert_eq!(DocOpen::Backup(meta,bytes.clone()).family().unwrap(),family);
             assert_eq!(*bytes,before);
         }
         assert!(!valid_backup("xlsm","wrong family",&pb));
@@ -2297,11 +2321,12 @@ mod open_request_tests {
 
 #[cfg(test)]
 mod open_failure_atomicity_tests {
-    use super::{OfficeWindow,TOAST_DURATION};
+    use super::{DocOpen,OfficeWindow,TOAST_DURATION,read_docopen_file};
     use crate::model::{Block,Document};
     use crate::writer::WriterView;
     use gpui::{Focusable,Modifiers,ScrollDelta,ScrollWheelEvent,TestAppContext,point,px,size};
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::{Duration,Instant};
 
     static TEST_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
@@ -2320,15 +2345,95 @@ mod open_failure_atomicity_tests {
             std::fs::write(&path,bytes).unwrap();
             path
         }
+
+        fn sparse_zip_over_limit(&self,name:&str)->PathBuf {
+            let path=self.0.join(name);
+            let mut file=std::fs::File::create(&path).unwrap();
+            std::io::Write::write_all(&mut file,b"PK\x03\x04").unwrap();
+            file.set_len(pureoffice_opc::ZipLimits::default().max_input_bytes+1).unwrap();
+            path
+        }
     }
 
     impl Drop for Fixtures {
         fn drop(&mut self) { let _=std::fs::remove_dir_all(&self.0); }
     }
 
+    fn sparse_marker(path:&std::path::Path)->(u64,[u8;4],[u8;4]) {
+        let len=std::fs::metadata(path).unwrap().len();
+        let mut file=std::fs::File::open(path).unwrap();
+        let mut head=[0;4];
+        std::io::Read::read_exact(&mut file,&mut head).unwrap();
+        std::io::Seek::seek(&mut file,std::io::SeekFrom::End(-4)).unwrap();
+        let mut tail=[0;4];
+        std::io::Read::read_exact(&mut file,&mut tail).unwrap();
+        (len,head,tail)
+    }
+
     fn docx(text:&str)->Vec<u8> {
         let doc=Document {blocks:vec![Block::text(text)],..Default::default()};
         crate::docx::export(&doc,&crate::docx::Options::default()).bytes
+    }
+
+    #[test]
+    fn prepared_zip_routes_writer_sheet_and_slides_without_reopening() {
+        let fixtures=Fixtures::new();
+        let writer=docx("prepared writer");
+        let sheet=pureoffice_sheet::Workbook::new("prepared sheet").save(pureoffice_opc::FileKind::Xlsx).unwrap();
+        let mut presentation=pureoffice_slides::Presentation::new();
+        let slides=presentation.save_as(pureoffice_opc::FileKind::Pptx).unwrap();
+        let cases=[
+            ("writer.bin",writer,pureoffice_opc::FileKind::Docx,pureoffice_opc::Family::Writer),
+            ("sheet.bin",sheet,pureoffice_opc::FileKind::Xlsx,pureoffice_opc::Family::Sheet),
+            ("slides.bin",slides,pureoffice_opc::FileKind::Pptx,pureoffice_opc::Family::Slides),
+        ];
+        for (name,source,expected_kind,expected_family) in cases {
+            let path=fixtures.write(name,&source);
+            let (open,family)=DocOpen::File(path.clone()).prepare().unwrap();
+            assert_eq!(family,expected_family);
+            let DocOpen::PreparedZip {path:prepared_path,bytes,kind}=&open else { panic!("ZIP file was not prepared"); };
+            assert_eq!(prepared_path,&path);
+            assert_eq!(*kind,expected_kind);
+            let (read_path,opened)=read_docopen_file(&open).unwrap();
+            assert_eq!(read_path,path);
+            assert!(Arc::ptr_eq(bytes,&opened.bytes));
+            assert_eq!(opened.kind,Some(expected_kind));
+            assert!(opened.protected_origin.is_none());
+            assert_eq!(opened.bytes.as_slice(),source.as_slice());
+            match family {
+                pureoffice_opc::Family::Writer=>assert!(WriterView::prepare_file_open(&open).is_ok()),
+                pureoffice_opc::Family::Sheet=>assert!(pureoffice_sheet::Workbook::open(opened.bytes.as_slice(),expected_kind,name).is_ok()),
+                pureoffice_opc::Family::Slides=>assert!(pureoffice_slides::Presentation::open(opened.bytes.as_slice()).is_ok()),
+                _=>panic!("ZIP fixture routed to a non-Office family"),
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_zip_reader_keeps_original_arc_after_path_replacement() {
+        let fixtures=Fixtures::new();
+        let original=docx("prepared original");
+        let replacement=docx("replacement at the same path");
+        let path=fixtures.write("replaced.bin",&original);
+        let (open,family)=DocOpen::File(path.clone()).prepare().unwrap();
+        assert_eq!(family,pureoffice_opc::Family::Writer);
+        let DocOpen::PreparedZip {bytes,kind,..}=&open else { panic!("ZIP file was not prepared"); };
+        assert_eq!(*kind,pureoffice_opc::FileKind::Docx);
+        std::fs::write(&path,&replacement).unwrap();
+        let (read_path,opened)=read_docopen_file(&open).unwrap();
+        assert_eq!(read_path,path);
+        assert!(Arc::ptr_eq(bytes,&opened.bytes));
+        assert_eq!(opened.bytes.as_slice(),original.as_slice());
+        assert_eq!(opened.kind,Some(pureoffice_opc::FileKind::Docx));
+        assert!(opened.protected_origin.is_none());
+    }
+
+    #[test]
+    fn file_family_and_prepare_propagate_open_errors() {
+        let fixtures=Fixtures::new();
+        let missing=fixtures.0.join("missing.docx");
+        assert!(DocOpen::File(missing.clone()).family().is_err());
+        assert!(DocOpen::File(missing).prepare().is_err());
     }
 
     fn unsupported_docx()->Vec<u8> {
@@ -2453,6 +2558,188 @@ mod open_failure_atomicity_tests {
             assert_eq!(state.active,None);
             assert_eq!(state.toast.borrow().as_ref().map(|(message,_)|message.to_string()),Some(expected_error.clone()));
             assert!(home_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn oversized_zip_open_preserves_dirty_tab_and_reports_input_limit(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let oversized=fixtures.sparse_zip_over_limit("oversized.docx");
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app|{office.update(app,|w,cx|w.new_doc(window,cx));window.draw(app).clear();});
+        let original=cx.update(|_,app|office.read(app).tabs[0].view.view().downcast::<WriterView>().unwrap());
+        cx.update(|_,app|original.update(app,|view,_|{
+            view.core.doc=Document {blocks:vec![Block::text("sentinel dirty document")],..Default::default()};
+            view.dirty_flag.set(true);
+        }));
+        let (id,focus,recent_before)=cx.update(|_,app|(
+            active_id(office.read(app)).unwrap(),
+            original.read(app).focus.clone(),
+            super::recent_docs(),
+        ));
+        let source_head={
+            let mut file=std::fs::File::open(&oversized).unwrap();
+            let mut head=[0;4];
+            std::io::Read::read_exact(&mut file,&mut head).unwrap();
+            head
+        };
+        let source_len=std::fs::metadata(&oversized).unwrap().len();
+        cx.update(|window,app|{
+            office.update(app,|w,cx|w.open_path(oversized.clone(),window,cx));
+            window.draw(app).clear();
+            let state=office.read(app);
+            assert_eq!(state.tabs.len(),1);
+            assert_eq!(state.active,Some(0));
+            assert_eq!(active_id(state),Some(id));
+            assert!(state.tabs[0].view.dirty(app));
+            assert_eq!(original.read(app).core.doc.blocks[0].text.text,"sentinel dirty document");
+            let message=state.toast.borrow().as_ref().map(|(message,_)|message.to_string()).unwrap_or_default();
+            assert!(message.contains("InputBytes limit exceeded"),"unexpected ZIP-open error: {message}");
+            assert!(focus.is_focused(window));
+            let recent_after=super::recent_docs();
+            assert!(recent_after.len()==recent_before.len() && recent_after.iter().zip(&recent_before).all(|(after,before)|after.path==before.path && after.opened==before.opened));
+        });
+        assert_eq!(std::fs::metadata(&oversized).unwrap().len(),source_len);
+        let mut file=std::fs::File::open(&oversized).unwrap();
+        let mut head=[0;4];
+        std::io::Read::read_exact(&mut file,&mut head).unwrap();
+        assert_eq!(head,source_head);
+        std::io::Seek::seek(&mut file,std::io::SeekFrom::End(-4)).unwrap();
+        let mut tail=[1;4];
+        std::io::Read::read_exact(&mut file,&mut tail).unwrap();
+        assert_eq!(tail,[0;4]);
+    }
+
+    #[gpui::test]
+    fn queued_overlimit_zip_leaves_home_without_a_tab(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let oversized=fixtures.sparse_zip_over_limit("queued.docx");
+        let recent_before=super::recent_docs();
+        super::push_open(oversized.clone());
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        let home_focus=cx.update(|_,app|office.read(app).focus.clone());
+        cx.update(|window,app|{
+            window.draw(app).clear();
+            let state=office.read(app);
+            assert!(state.tabs.is_empty());
+            assert_eq!(state.active,None);
+            let message=state.toast.borrow().as_ref().map(|(message,_)|message.to_string()).unwrap_or_default();
+            assert!(message.contains("InputBytes limit exceeded"),"unexpected queued ZIP-open error: {message}");
+            let recent_after=super::recent_docs();
+            assert!(recent_after.len()==recent_before.len() && recent_after.iter().zip(&recent_before).all(|(after,before)|after.path==before.path && after.opened==before.opened));
+            assert!(home_focus.is_focused(window));
+        });
+        assert_eq!(std::fs::metadata(&oversized).unwrap().len(),pureoffice_opc::ZipLimits::default().max_input_bytes+1);
+        let mut file=std::fs::File::open(&oversized).unwrap();
+        let mut head=[0;4];
+        std::io::Read::read_exact(&mut file,&mut head).unwrap();
+        assert_eq!(&head,b"PK\x03\x04");
+    }
+
+    #[gpui::test]
+    fn zip_open_paths_and_prepare_io_errors_preserve_dirty_tab_and_output(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let xlsx=fixtures.sparse_zip_over_limit("oversized.xlsx");
+        let pptx=fixtures.sparse_zip_over_limit("oversized.pptx");
+        let missing=fixtures.0.join("missing.txt");
+        let sentinel_bytes=b"preexisting output sentinel";
+        let sentinel=fixtures.write("output-sentinel.bin",sentinel_bytes);
+        let xlsx_before=sparse_marker(&xlsx);
+        let pptx_before=sparse_marker(&pptx);
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app|{office.update(app,|w,cx|w.new_doc(window,cx));window.draw(app).clear();});
+        let original=cx.update(|_,app|office.read(app).tabs[0].view.view().downcast::<WriterView>().unwrap());
+        cx.update(|_,app|original.update(app,|view,_|{
+            view.core.doc=Document {blocks:vec![Block::text("batch failure dirty document")],..Default::default()};
+            view.dirty_flag.set(true);
+        }));
+        let (id,focus,recent_before)=cx.update(|_,app|(
+            active_id(office.read(app)).unwrap(),
+            original.read(app).focus.clone(),
+            super::recent_docs(),
+        ));
+        cx.update(|window,app|{
+            office.update(app,|w,cx|w.open_paths(vec![xlsx.clone(),pptx.clone()],window,cx));
+            window.draw(app).clear();
+            let state=office.read(app);
+            assert_eq!(state.tabs.len(),1);
+            assert_eq!(state.active,Some(0));
+            assert_eq!(active_id(state),Some(id));
+            assert!(state.tabs[0].view.dirty(app));
+            assert_eq!(original.read(app).core.doc.blocks[0].text.text,"batch failure dirty document");
+            let message=state.toast.borrow().as_ref().map(|(message,_)|message.to_string()).unwrap_or_default();
+            assert!(message.contains("InputBytes limit exceeded"),"unexpected batch ZIP-open error: {message}");
+            assert!(focus.is_focused(window));
+            let recent_after=super::recent_docs();
+            assert!(recent_after.len()==recent_before.len() && recent_after.iter().zip(&recent_before).all(|(after,before)|after.path==before.path && after.opened==before.opened));
+        });
+        assert_eq!(sparse_marker(&xlsx),xlsx_before);
+        assert_eq!(sparse_marker(&pptx),pptx_before);
+        assert_eq!(std::fs::read(&sentinel).unwrap(),sentinel_bytes);
+
+        let recent_before_io=super::recent_docs();
+        let added=cx.update(|window,app|office.update(app,|w,cx|w.add_tab(DocOpen::File(missing.clone()),window,cx)));
+        assert!(!added);
+        cx.update(|window,app|{
+            window.draw(app).clear();
+            let state=office.read(app);
+            assert_eq!(state.tabs.len(),1);
+            assert_eq!(state.active,Some(0));
+            assert_eq!(active_id(state),Some(id));
+            assert!(state.tabs[0].view.dirty(app));
+            assert_eq!(original.read(app).core.doc.blocks[0].text.text,"batch failure dirty document");
+            let message=state.toast.borrow().as_ref().map(|(message,_)|message.to_string()).unwrap_or_default();
+            assert!(!message.is_empty());
+            assert!(!message.contains("InputBytes limit exceeded"));
+            assert!(focus.is_focused(window));
+            let recent_after=super::recent_docs();
+            assert!(recent_after.len()==recent_before_io.len() && recent_after.iter().zip(&recent_before_io).all(|(after,before)|after.path==before.path && after.opened==before.opened));
+        });
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read(&sentinel).unwrap(),sentinel_bytes);
+    }
+
+    #[gpui::test]
+    fn zip_open_paths_success_routes_writer_sheet_and_slides(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let writer_path=fixtures.write("routed.docx",&docx("writer route marker"));
+        let mut workbook=pureoffice_sheet::Workbook::new("sheet route");
+        workbook.model.set_user_input(0,1,1,"sheet route marker").unwrap();
+        let sheet_path=fixtures.write("routed.xlsx",&workbook.save(pureoffice_opc::FileKind::Xlsx).unwrap());
+        let mut presentation=pureoffice_slides::Presentation::new();
+        presentation.slides[0].notes="slides route marker".into();
+        presentation.slides[0].notes_dirty=true;
+        let slides_path=fixtures.write("routed.pptx",&presentation.save_as(pureoffice_opc::FileKind::Pptx).unwrap());
+        let recent_before=super::recent_docs();
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app|{
+            office.update(app,|w,cx|w.open_paths(vec![writer_path.clone(),sheet_path.clone(),slides_path.clone()],window,cx));
+            window.draw(app).clear();
+        });
+        cx.update(|_,app|{
+            let state=office.read(app);
+            assert_eq!(state.tabs.len(),3);
+            assert_eq!(state.active,Some(2));
+            assert_eq!(state.tabs[0].view.path(app),Some(writer_path.clone()));
+            assert_eq!(state.tabs[1].view.path(app),Some(sheet_path.clone()));
+            assert_eq!(state.tabs[2].view.path(app),Some(slides_path.clone()));
+            let writer=state.tabs[0].view.view().downcast::<WriterView>().unwrap();
+            assert_eq!(writer.read(app).core.doc.blocks[0].text.text,"writer route marker");
+            let sheet=state.tabs[1].view.view().downcast::<crate::sheet::SheetView>().unwrap();
+            assert_eq!(sheet.read(app).wb.model.get_model().get_cell_value_by_index(0,1,1).unwrap(),pureoffice_sheet::calc::cell::CellValue::String("sheet route marker".into()));
+            let slides=state.tabs[2].view.view().downcast::<crate::slides::SlidesView>().unwrap();
+            assert_eq!(slides.read(app).pres.slides[0].notes,"slides route marker");
+            let recent=super::recent_docs();
+            assert!(recent.len()>=recent_before.len());
+            for path in [&writer_path,&sheet_path,&slides_path] { assert!(recent.iter().any(|item|&item.path==path)); }
         });
     }
 

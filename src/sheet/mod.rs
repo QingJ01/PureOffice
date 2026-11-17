@@ -1550,7 +1550,7 @@ impl DocView for SheetView {
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let blank = || crate::settings::tr("工作簿1", "Book 1").to_string();
         match open {
-            DocOpen::File(_) | DocOpen::DecryptedFile { .. } => {
+            DocOpen::File(_) | DocOpen::PreparedZip { .. } | DocOpen::DecryptedFile { .. } => {
                 let (p, opened) = match crate::office::read_docopen_file(open) {
                     Ok(file) => file,
                     Err(e) => { let mut v = Self::build(Workbook::new(&blank()), None, blank(), window, cx); v.note = Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into()); return v; }

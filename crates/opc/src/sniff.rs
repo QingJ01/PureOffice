@@ -103,10 +103,14 @@ impl FileKind {
 
 const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
+pub fn is_zip_prefix(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") || bytes.starts_with(b"PK\x06\x06")
+}
+
 /// Identify `bytes`; `ext` (without the dot) breaks ties the bytes cannot.
 pub fn sniff(bytes: &[u8], ext: &str) -> FileKind {
     let by_ext = FileKind::from_ext(ext);
-    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") || bytes.starts_with(b"PK\x06\x06") {
+    if is_zip_prefix(bytes) {
         return zip_kind(bytes, by_ext);
     }
     if bytes.starts_with(&CFB_MAGIC) {
@@ -291,6 +295,16 @@ mod tests {
         assert_eq!(sniff(&pkg(&format!("{w}presentationml.slideshow.main+xml")), ""), FileKind::Ppsx);
         assert_eq!(sniff(&pkg("application/vnd.ms-excel.sheet.macroEnabled.main+xml"), "xlsx"), FileKind::Xlsm);
         assert_eq!(FileKind::Xlsm.family(), Some(Family::Sheet));
+    }
+
+    #[test]
+    fn zip_prefix_matches_only_supported_four_byte_signatures() {
+        assert!(is_zip_prefix(b"PK\x03\x04rest"));
+        assert!(is_zip_prefix(b"PK\x05\x06rest"));
+        assert!(is_zip_prefix(b"PK\x06\x06rest"));
+        assert!(!is_zip_prefix(b"PK"));
+        assert!(!is_zip_prefix(b"PK\x01\x02rest"));
+        assert!(!is_zip_prefix(b"PK\x06\x07rest"));
     }
 
     #[test]

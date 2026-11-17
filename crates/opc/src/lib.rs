@@ -12,7 +12,7 @@ pub mod chart;
 pub mod compatibility;
 pub mod xml;
 mod sniff;
-pub use sniff::{FileKind, Family, sniff};
+pub use sniff::{FileKind, Family, is_zip_prefix, sniff};
 mod validated_zip;
 pub use validated_zip::{LimitKind, ValidatedZip, ZipLimits};
 

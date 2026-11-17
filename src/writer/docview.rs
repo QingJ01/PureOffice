@@ -52,7 +52,7 @@ impl WriterView {
                 // into a live TOC block (see docs/m2a.md).
                 (doc, None, template_meta(id).page_setup)
             }
-            DocOpen::File(_) | DocOpen::DecryptedFile { .. } => {
+            DocOpen::File(_) | DocOpen::PreparedZip { .. } | DocOpen::DecryptedFile { .. } => {
                 match Self::prepare_file_open(open) {
                     Ok(prepared)=>return Self::from_prepared_file(prepared,window,cx),
                     Err(e)=>{
