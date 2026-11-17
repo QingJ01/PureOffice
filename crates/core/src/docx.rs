@@ -1213,7 +1213,7 @@ fn run_props(m: &Marks) -> String {
     if r == "<w:rPr></w:rPr>" { String::new() } else { r }
 }
 
-/// `<w:r>` text with `\n` → `<w:br/>`.
+/// `<w:r>` text with `\t` → `<w:tab/>` and `\n` → `<w:br/>`.
 fn run_text(rpr: &str, s: &str) -> String {
     run_text_el(rpr, s, "w:t")
 }
@@ -1225,7 +1225,21 @@ fn run_text_el(rpr: &str, s: &str, el: &str) -> String {
         if i > 0 {
             write!(out, "<w:r>{rpr}<w:br/></w:r>").unwrap();
         }
-        write!(out, "<w:r>{rpr}<{el} xml:space=\"preserve\">{}</{el}></w:r>", xml(line)).unwrap();
+        write!(out, "<w:r>{rpr}").unwrap();
+        if line.contains('\t') {
+            let mut parts = line.split('\t').peekable();
+            while let Some(part) = parts.next() {
+                if !part.is_empty() {
+                    write!(out, "<{el} xml:space=\"preserve\">{}</{el}>", xml(part)).unwrap();
+                }
+                if parts.peek().is_some() {
+                    out.push_str("<w:tab/>");
+                }
+            }
+        } else {
+            write!(out, "<{el} xml:space=\"preserve\">{}</{el}>", xml(line)).unwrap();
+        }
+        out.push_str("</w:r>");
     }
     out
 }

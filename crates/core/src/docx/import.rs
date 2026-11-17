@@ -3641,6 +3641,194 @@ mod revision_import_preflight_tests {
         related_docx("word/document.xml", &main, &[("comments", "word/comments.xml", &comments)])
     }
 
+    fn legacy_literal_tab_package(location: TokenLocation, kind: crate::model::TrackKind) -> Vec<u8> {
+        let mut package = Package::read(&tracked_token_package(location, kind, TrackedToken::Tab, false)).unwrap();
+        let tag = if kind == crate::model::TrackKind::Ins { "t" } else { "delText" };
+        let xml = package.text("word/document.xml").unwrap();
+        assert_eq!(xml.matches("<w:tab/>").count(), 1);
+        let literal_tab = format!("<w:{tag} xml:space=\"preserve\">\t</w:{tag}>");
+        package.put("word/document.xml", xml.replace("<w:tab/>", &literal_tab).into_bytes(), None);
+        package.write()
+    }
+
+    fn text_element_has_literal_tab(xml: &str, tag: &str) -> bool {
+        let open = format!("<{tag}");
+        let close = format!("</{tag}>");
+        let mut rest = xml;
+        while let Some(start) = rest.find(&open) {
+            let content = start + open.len();
+            if rest.as_bytes().get(content).is_some_and(|c| c.is_ascii_whitespace() || *c == b'>') {
+                let content_start = content + rest[content..].find('>').unwrap() + 1;
+                let content_end = content_start + rest[content_start..].find(&close).unwrap();
+                if rest[content_start..content_end].contains('\t') {
+                    return true;
+                }
+                rest = &rest[content_end + close.len()..];
+            } else {
+                rest = &rest[content..];
+            }
+        }
+        false
+    }
+
+    fn assert_no_literal_tab_in_text_nodes(xml: &str) {
+        assert!(!text_element_has_literal_tab(xml, "w:t"), "literal TAB in w:t: {xml}");
+        assert!(!text_element_has_literal_tab(xml, "w:delText"), "literal TAB in w:delText: {xml}");
+    }
+
+    fn assert_standard_tab_xml(bytes: &[u8], count: usize) -> String {
+        let package = Package::read(bytes).unwrap();
+        let xml = package.text("word/document.xml").unwrap();
+        assert_eq!(xml.matches("<w:tab/>").count(), count);
+        assert_no_literal_tab_in_text_nodes(&xml);
+        xml
+    }
+
+    fn assert_tracked_tab_xml(bytes: &[u8], kind: crate::model::TrackKind, pure: bool) {
+        let xml = assert_standard_tab_xml(bytes, 1);
+        let rpr = "<w:rPr><w:i/><w:iCs/><w:u w:val=\"single\"/><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/><w:color w:val=\"336699\"/></w:rPr>";
+        assert!(xml.contains(&format!("<w:r>{rpr}<w:tab/></w:r>")), "{xml}");
+        let wrapper = if kind == crate::model::TrackKind::Ins { "ins" } else { "del" };
+        assert!(xml.contains(&format!("<w:{wrapper} w:id=\"77\" w:author=\"Token probe\" w:date=\"2024-05-06T07:08:09Z\">")), "{xml}");
+        if kind == crate::model::TrackKind::Del && !pure {
+            assert!(xml.contains("<w:delText xml:space=\"preserve\">甲</w:delText>"), "{xml}");
+            assert!(xml.contains("<w:delText xml:space=\"preserve\">乙</w:delText>"), "{xml}");
+        }
+    }
+
+    fn assert_hyperlink_tab_xml(bytes: &[u8]) {
+        let package = Package::read(bytes).unwrap();
+        let xml = package.text("word/document.xml").unwrap();
+        assert_standard_tab_xml(bytes, 1);
+        let start = xml.find("<w:hyperlink ").unwrap();
+        let end = start + xml[start..].find("</w:hyperlink>").unwrap() + "</w:hyperlink>".len();
+        let link = &xml[start..end];
+        let run_start = link.find("<w:r>").unwrap();
+        let run_end = run_start + link[run_start..].find("</w:r>").unwrap() + "</w:r>".len();
+        let run = &link[run_start..run_end];
+        assert!(run.contains("<w:rPr>") && run.contains("<w:tab/>"), "{run}");
+        let open_end = link.find('>').unwrap();
+        let open = &link[..open_end];
+        let rel_start = open.find("r:id=\"").unwrap() + "r:id=\"".len();
+        let rel_id = &open[rel_start..rel_start + open[rel_start..].find('"').unwrap()];
+        let rel = package.target("word/document.xml", rel_id).unwrap();
+        assert!(rel.external);
+        assert_eq!(rel.target, "https://example.com/token");
+    }
+
+    fn tracked_mixed_tab_package(location: TokenLocation, kind: crate::model::TrackKind, text: &str) -> Vec<u8> {
+        let tag = if kind == crate::model::TrackKind::Ins { "t" } else { "delText" };
+        let wrapper = if kind == crate::model::TrackKind::Ins { "ins" } else { "del" };
+        let paragraph = format!(r#"<w:p><w:{wrapper} w:id="77" w:author="Token probe" w:date="2024-05-06T07:08:09Z"><w:r><w:rPr><w:i/><w:u w:val="single"/></w:rPr><w:{tag} xml:space="preserve">{text}</w:{tag}></w:r></w:{wrapper}></w:p>"#);
+        let body = match location {
+            TokenLocation::Body => paragraph,
+            TokenLocation::Cell => format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p>{}</w:p></w:tc></w:tr></w:tbl>"#, paragraph.trim_start_matches("<w:p>").trim_end_matches("</w:p>")),
+        };
+        related_docx("word/document.xml", &wml(&body), &[])
+    }
+
+    fn mixed_tab_cell_hyperlink_package() -> Vec<u8> {
+        let text = "A\tB\nC";
+        let body = format!(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p></w:tc><w:tc><w:tcPr/><w:p><w:hyperlink r:id="rIdLink"><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r></w:hyperlink></w:p></w:tc></w:tr></w:tbl>"#);
+        let mut package = Package::read(&related_docx("word/document.xml", &wml(&body), &[])).unwrap();
+        package.set_rels("word/document.xml", &[Rel {
+            id: "rIdLink".into(), kind: format!("{OFFICE_REL_NS}/hyperlink"), target: "https://example.com/token".into(), external: true,
+        }]);
+        package.write()
+    }
+
+    fn is_word_element(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
+        node.tag_name().namespace() == Some(WORD_NS) && node.tag_name().name() == name
+    }
+
+    fn expected_mixed_run_tokens(text: &str, text_tag: &str) -> Vec<Vec<String>> {
+        let mut runs = Vec::new();
+        for (line_index, line) in text.split('\n').enumerate() {
+            if line_index > 0 { runs.push(vec!["br".into()]); }
+            let parts: Vec<_> = line.split('\t').collect();
+            let mut tokens = Vec::new();
+            for (index, part) in parts.iter().enumerate() {
+                if !part.is_empty() { tokens.push(format!("{text_tag}:{part}")); }
+                if index + 1 < parts.len() { tokens.push("tab".into()); }
+            }
+            runs.push(tokens);
+        }
+        runs
+    }
+
+    fn assert_mixed_runs(parent: roxmltree::Node<'_, '_>, text: &str, text_tag: &str, expected_props: &[&str]) {
+        let runs: Vec<_> = parent.children().filter(|node| is_word_element(*node, "r")).collect();
+        let expected = expected_mixed_run_tokens(text, text_tag);
+        assert_eq!(runs.len(), expected.len(), "{parent:?}");
+        let mut shared_rpr = None;
+        for (run, expected_tokens) in runs.iter().zip(expected) {
+            let rpr: Vec<_> = run.children().filter(|node| is_word_element(*node, "rPr")).collect();
+            assert!(rpr.len() <= 1, "{run:?}");
+            if !expected_props.is_empty() { assert_eq!(rpr.len(), 1, "{run:?}"); }
+            let properties: Vec<String> = rpr.first().into_iter().flat_map(|rpr| rpr.children().filter(|node| node.is_element())).map(|node| node.tag_name().name().to_owned()).collect();
+            assert_eq!(properties, expected_props, "{run:?}");
+            let mut signature: Vec<String> = rpr.first().into_iter().flat_map(|rpr| rpr.children().filter(|node| node.is_element())).map(|node| {
+                let mut attrs: Vec<_> = node.attributes().map(|attr| format!("{}:{}={}", attr.namespace().unwrap_or(""), attr.name(), attr.value())).collect();
+                attrs.sort();
+                format!("{}:{attrs:?}", node.tag_name().name())
+            }).collect();
+            signature.sort();
+            if let Some(previous) = &shared_rpr { assert_eq!(&signature, previous, "{run:?}"); }
+            else { shared_rpr = Some(signature); }
+            let tokens: Vec<String> = run.children().filter(|node| node.is_element() && !is_word_element(*node, "rPr")).map(|node| {
+                let name = node.tag_name().name();
+                match name {
+                    "t" | "delText" => format!("{name}:{}", node.text().unwrap_or_default()),
+                    "tab" | "br" => name.to_owned(),
+                    _ => panic!("unexpected run child {node:?}"),
+                }
+            }).collect();
+            assert_eq!(tokens, expected_tokens, "{run:?}");
+        }
+    }
+
+    fn assert_tracked_mixed_tab_xml(bytes: &[u8], location: TokenLocation, kind: crate::model::TrackKind, text: &str) {
+        let xml = assert_standard_tab_xml(bytes, text.matches('\t').count());
+        let wrapper_name = if kind == crate::model::TrackKind::Ins { "ins" } else { "del" };
+        let text_tag = if kind == crate::model::TrackKind::Ins { "t" } else { "delText" };
+        assert!(xml.contains(&format!("<w:{wrapper_name} w:id=\"77\" w:author=\"Token probe\" w:date=\"2024-05-06T07:08:09Z\">")), "{xml}");
+        let tree = roxmltree::Document::parse(&xml).unwrap();
+        let wrappers: Vec<_> = tree.root_element().descendants().filter(|node| is_word_element(*node, wrapper_name)).collect();
+        assert_eq!(wrappers.len(), 1, "{xml}");
+        assert_eq!(wrappers[0].ancestors().any(|node| is_word_element(node, "tc")), location == TokenLocation::Cell);
+        let other_text_tag = if text_tag == "t" { "delText" } else { "t" };
+        assert_eq!(wrappers[0].descendants().filter(|node| is_word_element(*node, other_text_tag)).count(), 0, "{xml}");
+        assert_mixed_runs(wrappers[0], text, text_tag, &["i", "iCs", "u"]);
+    }
+
+    fn table_cell_text(doc: &Document, index: usize) -> &RichText {
+        let BlockKind::Table(table) = &doc.blocks[0].kind else { panic!("expected one-row table"); };
+        &table.rows[0][index].blocks[0].text
+    }
+
+    fn assert_mixed_table_cell_xml(bytes: &[u8]) {
+        let package = Package::read(bytes).unwrap();
+        let xml = assert_standard_tab_xml(bytes, 2);
+        let tree = roxmltree::Document::parse(&xml).unwrap();
+        let cells: Vec<_> = tree.root_element().descendants().filter(|node| is_word_element(*node, "tc")).collect();
+        assert_eq!(cells.len(), 2, "{xml}");
+        assert!(!cells[0].descendants().any(|node| is_word_element(node, "hyperlink")), "{xml}");
+        let plain_paragraph = cells[0].descendants().find(|node| is_word_element(*node, "p")).unwrap();
+        assert_mixed_runs(plain_paragraph, "A\tB\nC", "t", &[]);
+        let links: Vec<_> = cells[1].descendants().filter(|node| is_word_element(*node, "hyperlink")).collect();
+        assert_eq!(links.len(), 1, "{xml}");
+        assert_mixed_runs(links[0], "A\tB\nC", "t", &["rStyle", "b", "bCs"]);
+        let start = xml.find("<w:hyperlink ").unwrap();
+        let end = start + xml[start..].find("</w:hyperlink>").unwrap() + "</w:hyperlink>".len();
+        let open = &xml[start..start + xml[start..].find('>').unwrap()];
+        let rel_start = open.find("r:id=\"").unwrap() + "r:id=\"".len();
+        let rel_id = &open[rel_start..rel_start + open[rel_start..].find('"').unwrap()];
+        let rel = package.target("word/document.xml", rel_id).unwrap();
+        assert!(rel.external);
+        assert_eq!(rel.target, "https://example.com/token");
+        assert_eq!(xml[start..end].matches("<w:tab/>").count(), 1);
+    }
+
     fn ordinary_link_token_package() -> Vec<u8> {
         let main = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}"><w:body><w:p><w:hyperlink r:id="rIdLink"><w:r><w:rPr><w:b/><w:sz w:val="28"/></w:rPr><w:tab/><w:br/><w:br w:type="textWrapping"/><w:t>尾</w:t></w:r></w:hyperlink></w:p></w:body></w:document>"#);
         let mut package = Package::new();
@@ -4229,25 +4417,66 @@ mod revision_import_preflight_tests {
                     for pure in [true, false] {
                         let bytes = tracked_token_package(location, kind, token, pure);
                         let expected = expected_token_text(kind, token, pure);
-                        let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap_or_else(|error| {
-                            panic!("{location:?} {kind:?} {token:?} pure={pure}: {error}")
-                        });
-                        assert_tracked_token_doc(&imported.doc, location, &expected, kind);
-                        assert_tracked_token_review(&imported.doc, location, &expected, kind);
-                        let mut source = Package::read(&bytes).unwrap();
-                        for pass in 0..2 {
-                            let saved = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap();
-                            source = Package::read(&saved.bytes).unwrap();
-                            imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| {
-                                panic!("{location:?} {kind:?} {token:?} pure={pure} preserving pass {pass}: {error}")
+                        for preserving in [false, true] {
+                            let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap_or_else(|error| {
+                                panic!("{location:?} {kind:?} {token:?} pure={pure}: {error}")
                             });
+                            let mut source = Package::read(&bytes).unwrap();
                             assert_tracked_token_doc(&imported.doc, location, &expected, kind);
                             assert_tracked_token_review(&imported.doc, location, &expected, kind);
+                            for pass in 0..2 {
+                                let saved = if preserving {
+                                    export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap()
+                                } else {
+                                    export(&imported.doc, &Options::default())
+                                };
+                                if token == TrackedToken::Tab {
+                                    assert_tracked_tab_xml(&saved.bytes, kind, pure);
+                                }
+                                source = Package::read(&saved.bytes).unwrap();
+                                imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| {
+                                    panic!("{location:?} {kind:?} {token:?} pure={pure} preserving={preserving} pass {pass}: {error}")
+                                });
+                                assert_tracked_token_doc(&imported.doc, location, &expected, kind);
+                                assert_tracked_token_review(&imported.doc, location, &expected, kind);
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn writer_serializes_tab_characters_inside_the_original_run() {
+        let rpr = "<w:rPr><w:i/><w:iCs/></w:rPr>";
+        for (input, tab_count, expected_runs) in [
+            (
+                "A\tB\nC",
+                1,
+                format!("<w:r>{rpr}<w:t xml:space=\"preserve\">A</w:t><w:tab/><w:t xml:space=\"preserve\">B</w:t></w:r><w:r>{rpr}<w:br/></w:r><w:r>{rpr}<w:t xml:space=\"preserve\">C</w:t></w:r>"),
+            ),
+            (
+                "\t\t\n\t",
+                3,
+                format!("<w:r>{rpr}<w:tab/><w:tab/></w:r><w:r>{rpr}<w:br/></w:r><w:r>{rpr}<w:tab/></w:r>"),
+            ),
+        ] {
+            let mut text = RichText::default();
+            text.push(input, Marks { italic: true, ..Default::default() });
+            let doc = Document { blocks: vec![Block::new(BlockKind::Text, text)], ..Default::default() };
+            let bytes = export(&doc, &Options::default()).bytes;
+            let xml = assert_standard_tab_xml(&bytes, tab_count);
+            assert!(xml.contains(&expected_runs), "input {input:?}: {xml}");
+        }
+    }
+
+    #[test]
+    fn writer_keeps_no_tab_and_empty_line_run_xml_unchanged() {
+        let rpr = "<w:rPr><w:i/><w:iCs/></w:rPr>";
+        let expected = format!("<w:r>{rpr}<w:t xml:space=\"preserve\">A</w:t></w:r><w:r>{rpr}<w:br/></w:r><w:r>{rpr}<w:t xml:space=\"preserve\"></w:t></w:r><w:r>{rpr}<w:br/></w:r><w:r>{rpr}<w:t xml:space=\"preserve\">B</w:t></w:r>");
+        assert_eq!(super::super::run_text_el(rpr, "A\n\nB", "w:t"), expected);
+        assert_eq!(super::super::run_text_el(rpr, "", "w:delText"), format!("<w:r>{rpr}<w:delText xml:space=\"preserve\"></w:delText></w:r>"));
     }
 
     #[test]
@@ -4275,7 +4504,7 @@ mod revision_import_preflight_tests {
     }
 
     #[test]
-    fn model_tab_character_in_tracked_wt_remains_lossless() {
+    fn model_tab_character_exports_as_explicit_w_tab_and_round_trips_revision_marks() {
         let marks = Marks { bold: true, tracked: Some(crate::model::Tracked {
             kind: crate::model::TrackKind::Ins, id: "model-tab".into(), author: "Model tab".into(), date: "2024-05-06T07:08:09Z".into(),
         }), ..Default::default() };
@@ -4284,16 +4513,50 @@ mod revision_import_preflight_tests {
         let doc = Document { blocks: vec![Block::new(BlockKind::Text, text.clone())], ..Default::default() };
         let bytes = export(&doc, &Options::default()).bytes;
         let package = Package::read(&bytes).unwrap();
-        let xml = package.text("word/document.xml").unwrap();
-        assert!(xml.contains("<w:t xml:space=\"preserve\">\t</w:t>"));
+        let xml = assert_standard_tab_xml(&bytes, 1);
+        assert!(xml.contains("<w:ins w:id=\"model-tab\" w:author=\"Model tab\" w:date=\"2024-05-06T07:08:09Z\">"));
         let mut source = package;
         let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap();
         assert_eq!(charwise_marks(&imported.doc.blocks[0].text), charwise_marks(&text));
         for pass in 0..2 {
             let saved = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+            assert_standard_tab_xml(&saved.bytes, 1);
             source = Package::read(&saved.bytes).unwrap();
             imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("model tab preserving pass {pass}: {error}"));
             assert_eq!(charwise_marks(&imported.doc.blocks[0].text), charwise_marks(&text), "pass {pass}");
+        }
+    }
+
+    #[test]
+    fn legacy_literal_tabs_in_text_and_deleted_text_round_trip_with_marks_and_revisions() {
+        for location in [TokenLocation::Body, TokenLocation::Cell] {
+            for kind in [crate::model::TrackKind::Ins, crate::model::TrackKind::Del] {
+                let bytes = legacy_literal_tab_package(location, kind);
+                let tag = if kind == crate::model::TrackKind::Ins { "t" } else { "delText" };
+                let input = Package::read(&bytes).unwrap();
+                let input_xml = input.text("word/document.xml").unwrap();
+                assert!(input_xml.contains(&format!("<w:{tag} xml:space=\"preserve\">\t</w:{tag}>")));
+                assert!(!input_xml.contains("<w:tab/>"));
+                let expected = expected_token_text(kind, TrackedToken::Tab, false);
+                for preserving in [false, true] {
+                    let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+                    let mut source = Package::read(&bytes).unwrap();
+                    assert_tracked_token_doc(&imported.doc, location, &expected, kind);
+                    for pass in 0..2 {
+                        let saved = if preserving {
+                            export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap()
+                        } else {
+                            export(&imported.doc, &Options::default())
+                        };
+                        assert_tracked_tab_xml(&saved.bytes, kind, false);
+                        source = Package::read(&saved.bytes).unwrap();
+                        imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| {
+                            panic!("legacy literal {tag} {location:?} {kind:?} preserving={preserving} pass {pass}: {error}")
+                        });
+                        assert_tracked_token_doc(&imported.doc, location, &expected, kind);
+                    }
+                }
+            }
         }
     }
 
@@ -4305,6 +4568,93 @@ mod revision_import_preflight_tests {
         let marks = Marks { bold: true, size: Some(14.), link: Some("https://example.com/token".into()), ..Default::default() };
         let expected = vec![('\t', marks.clone()), ('\n', marks.clone()), ('\n', marks.clone()), ('尾', marks)];
         assert_eq!(charwise_marks(text), expected);
+    }
+
+    #[test]
+    fn valid_hyperlink_tabs_export_with_the_original_relationship_and_marks() {
+        let bytes = ordinary_link_token_package();
+        let marks = Marks { bold: true, size: Some(14.), link: Some("https://example.com/token".into()), ..Default::default() };
+        let expected = vec![('\t', marks.clone()), ('\n', marks.clone()), ('\n', marks.clone()), ('尾', marks.clone())];
+        for preserving in [false, true] {
+            let mut source = Package::read(&bytes).unwrap();
+            let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+            for pass in 0..2 {
+                let saved = if preserving {
+                    export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap()
+                } else {
+                    export(&imported.doc, &Options::default())
+                };
+                assert_hyperlink_tab_xml(&saved.bytes);
+                source = Package::read(&saved.bytes).unwrap();
+                imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| {
+                    panic!("hyperlink preserving={preserving} pass {pass}: {error}")
+                });
+                let text = &imported.doc.blocks[0].text;
+                assert_eq!(text.text, "\t\n\n尾");
+                assert_eq!(charwise_marks(text), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn tracked_mixed_tab_text_keeps_one_run_marks_across_body_and_cells() {
+        for location in [TokenLocation::Body, TokenLocation::Cell] {
+            for kind in [crate::model::TrackKind::Ins, crate::model::TrackKind::Del] {
+                for text in ["A\tB\nC", "\tA\t\tB\t"] {
+                    let bytes = tracked_mixed_tab_package(location, kind, text);
+                    let original = super::import(&bytes, &ImportOptions::default()).unwrap();
+                    assert_eq!(token_text(&original.doc, location).text, text, "{location:?} {kind:?} {text:?}");
+                    let expected_marks = charwise_marks(token_text(&original.doc, location));
+                    for preserving in [false, true] {
+                        let mut source = Package::read(&bytes).unwrap();
+                        let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+                        for pass in 0..2 {
+                            let saved = if preserving {
+                                export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap()
+                            } else {
+                                export(&imported.doc, &Options::default())
+                            };
+                            assert_tracked_mixed_tab_xml(&saved.bytes, location, kind, text);
+                            source = Package::read(&saved.bytes).unwrap();
+                            imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| {
+                                panic!("{location:?} {kind:?} {text:?} preserving={preserving} pass {pass}: {error}")
+                            });
+                            assert_eq!(token_text(&imported.doc, location).text, text, "{location:?} {kind:?} {text:?} pass {pass}");
+                            assert_eq!(charwise_marks(token_text(&imported.doc, location)), expected_marks, "{location:?} {kind:?} {text:?} preserving={preserving} pass {pass}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_tabs_in_table_cells_preserve_plain_and_hyperlink_runs_across_roundtrips() {
+        let bytes = mixed_tab_cell_hyperlink_package();
+        let original = super::import(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(table_cell_text(&original.doc, 0).text, "A\tB\nC");
+        assert_eq!(table_cell_text(&original.doc, 1).text, "A\tB\nC");
+        let expected_marks = [charwise_marks(table_cell_text(&original.doc, 0)), charwise_marks(table_cell_text(&original.doc, 1))];
+        for preserving in [false, true] {
+            let mut source = Package::read(&bytes).unwrap();
+            let mut imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+            for pass in 0..2 {
+                let saved = if preserving {
+                    export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap()
+                } else {
+                    export(&imported.doc, &Options::default())
+                };
+                assert_mixed_table_cell_xml(&saved.bytes);
+                source = Package::read(&saved.bytes).unwrap();
+                imported = super::import(&saved.bytes, &ImportOptions::default()).unwrap_or_else(|error| {
+                    panic!("mixed cell preserving={preserving} pass {pass}: {error}")
+                });
+                for index in 0..2 {
+                    assert_eq!(table_cell_text(&imported.doc, index).text, "A\tB\nC", "cell {index} preserving={preserving} pass {pass}");
+                    assert_eq!(charwise_marks(table_cell_text(&imported.doc, index)), expected_marks[index], "cell {index} preserving={preserving} pass {pass}");
+                }
+            }
+        }
     }
 
     #[test]
