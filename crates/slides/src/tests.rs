@@ -1,6 +1,6 @@
 use super::*;
 use pureoffice_opc::chart::{ChartKind, Series};
-use crate::smartart::{Connection, Frame, Layout, SmartArt};
+use crate::smartart::{Connection, ElbowAxis, Frame, Layout, SmartArt};
 
 fn set_central_uncompressed_size(bytes: &mut [u8], name: &[u8], size: u32) {
     let eocd = bytes.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
@@ -247,6 +247,80 @@ fn smartart_new_layouts_round_trip_with_exact_v2_urns(){
 }
 
 #[test]
+fn smartart_v2_five_part_bytes_match_dc6cc1cf_golden(){
+    fn fingerprint(bytes:&[u8])->u64{bytes.iter().fold(14_695_981_039_346_656_037u64,|hash,byte|(hash^u64::from(*byte)).wrapping_mul(1_099_511_628_211))}
+    let golden:[ [&str;5];14 ]=[
+        ["2661:fbf392abf32139f0","685:76570f94db64a869","604:ee84e1fec69df859","569:8901d9ebd0589381","3660:4ca0e63c369f0fda"],
+        ["2835:458f126558fe077c","685:76570f94db64a869","604:ee84e1fec69df859","569:8901d9ebd0589381","4608:e89d30aeae23f1a6"],
+        ["2661:fbf392abf32139f0","1082:d06b32d5c27434cd","604:ee84e1fec69df859","569:8901d9ebd0589381","3659:32d82e5aca1e14d1"],
+        ["2835:458f126558fe077c","1082:d06b32d5c27434cd","604:ee84e1fec69df859","569:8901d9ebd0589381","4607:05d90f6bdf684725"],
+        ["2661:fbf392abf32139f0","683:b83ec469160e65e4","604:ee84e1fec69df859","569:8901d9ebd0589381","3658:1e5119a7795e906d"],
+        ["2835:458f126558fe077c","683:b83ec469160e65e4","604:ee84e1fec69df859","569:8901d9ebd0589381","4606:c0f75651d50faed1"],
+        ["2661:fbf392abf32139f0","855:9457c5a5a6acabce","604:ee84e1fec69df859","569:8901d9ebd0589381","3659:6670e408e38d522c"],
+        ["2835:458f126558fe077c","855:9457c5a5a6acabce","604:ee84e1fec69df859","569:8901d9ebd0589381","4607:2cb02a32841d2a88"],
+        ["2661:fbf392abf32139f0","855:93ed8dbfebcf14fe","604:ee84e1fec69df859","569:8901d9ebd0589381","3659:e36c3ffa6ad6c96e"],
+        ["2835:458f126558fe077c","855:93ed8dbfebcf14fe","604:ee84e1fec69df859","569:8901d9ebd0589381","4607:74adbf40cda32a22"],
+        ["2661:fbf392abf32139f0","859:59a5b69bff23586a","604:ee84e1fec69df859","569:8901d9ebd0589381","3657:309d4bba46811026"],
+        ["2835:458f126558fe077c","859:59a5b69bff23586a","604:ee84e1fec69df859","569:8901d9ebd0589381","4605:cfefdc99b7f9c76a"],
+        ["2661:fbf392abf32139f0","861:d26ac30bda795b96","604:ee84e1fec69df859","569:8901d9ebd0589381","3660:ef008cfe886c0542"],
+        ["2835:458f126558fe077c","861:d26ac30bda795b96","604:ee84e1fec69df859","569:8901d9ebd0589381","4608:3648fa6e9c9828de"],
+    ];
+    let mut row=0;for layout in [Layout::Process,Layout::Hierarchy,Layout::Cycle,Layout::List,Layout::Grid,Layout::Radial,Layout::Pyramid]{for (name,edges) in [("empty",vec![]),("bidirectional",vec![Connection{source:1,target:2},Connection{source:2,target:1}])]{let mut art=SmartArt::from_text(layout,"A\nB\nC").unwrap();art.set_node_text(1,"urn:pureoffice:smartart:v2 urn:pureoffice:smartart:v3 version=\"3\" <tag> & 中文").unwrap();art.set_node_frame(1,Frame::new(0.1,0.2,0.25,0.2)).unwrap();art.set_node_frame(2,Frame::new(0.6,0.6,0.2,0.2)).unwrap();art.set_connections(Some(edges)).unwrap();assert!(art.routes.is_empty());let mut p=Presentation::new();let id=p.add_smart_art(0,art).unwrap();p.save().unwrap();let shape=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let parts=shape.diagram_parts.as_ref().unwrap();let actual=[&parts.data,&parts.layout,&parts.quick_style,&parts.colors,&parts.drawing].iter().map(|part|{let bytes=p.pkg.get(&part.part).unwrap();format!("{}:{:016x}",bytes.len(),fingerprint(bytes))}).collect::<Vec<_>>();assert_eq!(actual,golden[row].iter().map(|value|value.to_string()).collect::<Vec<_>>(),"{layout:?}/{name} v2 parts differ from dc6cc1cf");row+=1;}}
+}
+
+#[test]
+fn smartart_v3_routes_roundtrip_and_empty_routes_return_to_v2(){
+    fn snapshot(p:&Presentation,id:u32)->Vec<Vec<u8>>{let shape=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let parts=shape.diagram_parts.as_ref().unwrap();[&parts.data,&parts.layout,&parts.quick_style,&parts.colors,&parts.drawing].iter().map(|part|p.pkg.get(&part.part).unwrap().to_vec()).collect()}
+    for layout in [Layout::Process,Layout::Hierarchy,Layout::Cycle,Layout::List,Layout::Grid,Layout::Radial,Layout::Pyramid]{
+        let first=Connection{source:1,target:2};let second=Connection{source:2,target:1};let mut art=SmartArt::from_text(layout,"A\nB\nC").unwrap();art.set_connections(Some(vec![first,second])).unwrap();art.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();art.set_node_frame(2,Frame::new(0.6,0.6,0.2,0.2)).unwrap();art.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap();art.set_connection_route(second,Some(ElbowAxis::Vertical)).unwrap();
+        let mut p=Presentation::new();let id=p.add_smart_art(0,art.clone()).unwrap();let raw=p.save().unwrap();let mut first_save=Presentation::open(&raw).unwrap();let shape=first_save.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.smart_art.as_ref(),Some(&art));let parts=shape.diagram_parts.as_ref().unwrap();let data=first_save.pkg.text(&parts.data.part).unwrap();let layout_xml=first_save.pkg.text(&parts.layout.part).unwrap();let cache=first_save.pkg.text(&parts.drawing.part).unwrap();assert!(data.contains("urn:pureoffice:smartart:v3")&&data.contains("version=\"3\"")&&data.contains("<po:routes><po:route source=\"1\" target=\"2\" axis=\"horizontal\"/><po:route source=\"2\" target=\"1\" axis=\"vertical\"/></po:routes>"));assert!(layout_xml.contains(&format!("urn:pureoffice:smartart:v3:{}",layout.name()))&&layout_xml.contains("cacheLayoutOnly version=\"3\""));assert!(cache.contains("<a:custGeom>"));assert!(cache.contains("<a:stCxn id=\"4\" idx=\"3\"/><a:endCxn id=\"5\" idx=\"1\"/>"));assert!(cache.contains("<a:stCxn id=\"5\" idx=\"0\"/><a:endCxn id=\"4\" idx=\"2\"/>"));let bytes=snapshot(&first_save,id);let second_raw=first_save.save().unwrap();let mut second_save=Presentation::open(&second_raw).unwrap();assert_eq!(snapshot(&second_save,id),bytes);let third_raw=second_save.save().unwrap();let third_save=Presentation::open(&third_raw).unwrap();assert_eq!(snapshot(&third_save,id),bytes);
+    }
+    let first=Connection{source:1,target:2};let second=Connection{source:2,target:1};let mut art=SmartArt::from_text(Layout::Process,"A\nB").unwrap();art.set_connections(Some(vec![first,second])).unwrap();art.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap();let mut p=Presentation::new();let id=p.add_smart_art(0,art).unwrap();let mut saved=Presentation::open(&p.save().unwrap()).unwrap();saved.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap().smart_art.as_mut().unwrap().set_connection_route(first,None).unwrap();let raw=saved.save().unwrap();let mut v2=Presentation::open(&raw).unwrap();let shape=v2.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let parts=shape.diagram_parts.as_ref().unwrap();assert!(v2.pkg.text(&parts.data.part).unwrap().contains("urn:pureoffice:smartart:v2"));assert!(!v2.pkg.text(&parts.data.part).unwrap().contains("po:routes"));assert!(v2.pkg.text(&parts.layout.part).unwrap().contains("urn:pureoffice:smartart:v2:process"));let bytes=snapshot(&v2,id);let next=Presentation::open(&v2.save().unwrap()).unwrap();assert_eq!(snapshot(&next,id),bytes);
+}
+
+#[test]
+fn malformed_v3_smartart_stays_opaque_and_preserves_all_parts(){
+    fn change_number_from(raw:&str,after:&str,marker:&str,value:&str)->String{let base=raw.find(after).unwrap();let start=base+raw[base..].find(marker).unwrap()+marker.len();let end=start+raw[start..].find('"').unwrap();let mut changed=raw.to_string();changed.replace_range(start..end,value);changed}
+    fn change_first_number(raw:&str,marker:&str,value:&str)->String{change_number_from(raw,"",marker,value)}
+    fn without_element(raw:&str,open:&str,close:&str)->String{let start=raw.find(open).unwrap();let end=start+raw[start..].find(close).unwrap()+close.len();format!("{}{}",&raw[..start],&raw[end..])}
+    let first=Connection{source:1,target:2};let second=Connection{source:2,target:1};let mut art=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();art.set_connections(Some(vec![first,second])).unwrap();art.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap();art.set_connection_route(second,Some(ElbowAxis::Vertical)).unwrap();let mut source=Presentation::new();let id=source.add_smart_art(0,art).unwrap();let valid=source.save().unwrap();
+    let route_a=r#"<po:route source="1" target="2" axis="horizontal"/>"#;let route_b=r#"<po:route source="2" target="1" axis="vertical"/>"#;
+    for kind in ["namespace","unknown-version","extra-route-attr","duplicate-routes","unsorted-routes","missing-connections","unknown-edge","route-namespace","wrong-port","cache-point","extreme-extent","offset-overflow"]{
+        let mut damaged=Presentation::open(&valid).unwrap();let shape=damaged.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let parts=shape.diagram_parts.as_ref().unwrap().clone();let data=damaged.pkg.text(&parts.data.part).unwrap();let cache=damaged.pkg.text(&parts.drawing.part).unwrap();
+        match kind{
+            "namespace"=>damaged.pkg.put(&parts.data.part,data.replace(r#"xmlns:po="urn:pureoffice:smartart:v3""#,r#"xmlns:po="urn:wrong:smartart""#),None),
+            "unknown-version"=>damaged.pkg.put(&parts.data.part,data.replace(r#"version="3""#,r#"version="4""#),None),
+            "extra-route-attr"=>damaged.pkg.put(&parts.data.part,data.replace(r#"axis="horizontal""#,r#"axis="horizontal" extra="x""#),None),
+            "duplicate-routes"=>damaged.pkg.put(&parts.data.part,data.replace("</po:smartArt>",&format!("<po:routes>{route_a}</po:routes></po:smartArt>")),None),
+            "unsorted-routes"=>damaged.pkg.put(&parts.data.part,data.replace(&format!("{route_a}{route_b}"),&format!("{route_b}{route_a}")),None),
+            "missing-connections"=>damaged.pkg.put(&parts.data.part,without_element(&data,"<po:connections>","</po:connections>"),None),
+            "unknown-edge"=>damaged.pkg.put(&parts.data.part,data.replace(r#"<po:route source="1" target="2""#,r#"<po:route source="99" target="2""#),None),
+            "route-namespace"=>damaged.pkg.put(&parts.data.part,data.replace("<po:routes>","<po:routes xmlns:po=\"urn:wrong\">"),None),
+            "wrong-port"=>damaged.pkg.put(&parts.drawing.part,cache.replace(r#"<a:stCxn id="4" idx="3"/>"#,r#"<a:stCxn id="4" idx="0"/>"#),None),
+            "cache-point"=>damaged.pkg.put(&parts.drawing.part,change_first_number(&cache,r#"<a:moveTo><a:pt x=""#,"1"),None),
+            "extreme-extent"=>damaged.pkg.put(&parts.drawing.part,change_first_number(&cache,r#"<a:chExt cx=""#,"9223372036854775807"),None),
+            _=>damaged.pkg.put(&parts.drawing.part,change_number_from(&cache,"<dsp:sp ",r#"<a:off x=""#,"9223372036854775807"),None),
+        }
+        let names=[&parts.data.part,&parts.layout.part,&parts.quick_style.part,&parts.colors.part,&parts.drawing.part];let before=names.iter().map(|name|damaged.pkg.get(name.as_str()).unwrap().to_vec()).collect::<Vec<_>>();let mut reopened=Presentation::open(&damaged.pkg.write()).unwrap();let shape=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert!(shape.smart_art.is_none(),"{kind} must fail closed");assert!(shape.diagram_parts.as_ref().unwrap().foreign_text.as_ref().unwrap().read_only_reason().is_some());assert_eq!(shape.kind,crate::Kind::Group);
+        for _ in 0..2{reopened=Presentation::open(&reopened.save().unwrap()).unwrap();for (name,bytes) in names.iter().zip(&before){assert_eq!(reopened.pkg.get(name.as_str()),Some(bytes.as_slice()),"{kind} v3 parts must remain byte-identical");}}
+    }
+}
+
+#[test]
+fn smartart_v3_roundtrips_protocol_like_text_without_rewriting_it(){
+    for layout in [Layout::Process,Layout::Hierarchy,Layout::Cycle,Layout::List,Layout::Grid,Layout::Radial,Layout::Pyramid]{
+        let first=Connection{source:1,target:2};let second=Connection{source:2,target:1};let mut art=SmartArt::from_text(layout,"A\nB\nC").unwrap();art.set_node_text(1,"urn:pureoffice:smartart:v2 urn:pureoffice:smartart:v3 version=\"3\" <node> & 中文").unwrap();art.set_node_text(2,"").unwrap();art.set_node_text(3,"引号 \" & <标签> 中文").unwrap();art.set_connections(Some(vec![first,second])).unwrap();art.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap();art.set_connection_route(second,Some(ElbowAxis::Vertical)).unwrap();
+        let mut p=Presentation::new();let id=p.add_smart_art(0,art.clone()).unwrap();for _ in 0..2{p=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().smart_art.as_ref(),Some(&art));}
+    }
+}
+
+#[test]
+fn routed_smartart_rejects_unsafe_emu_extents_atomically(){
+    let edge=Connection{source:1,target:2};let mut art=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();art.set_connections(Some(vec![edge])).unwrap();art.set_connection_route(edge,Some(ElbowAxis::Horizontal)).unwrap();
+    for width in [1,1_000_000_001,i64::MAX]{let mut p=Presentation::new();let id=p.add_smart_art(0,art.clone()).unwrap();let package=p.pkg.write();let shape=p.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap();shape.w=width;shape.dirty=true;shape.smart_art.as_mut().unwrap().set_node_text(1,"extent test").unwrap();let before=shape.smart_art.clone();assert!(p.save().is_err(),"extent {width} must be rejected");assert_eq!(p.pkg.write(),package,"extent {width} must not modify package parts");assert_eq!(p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().smart_art,before);}
+}
+
+#[test]
 fn smartart_legacy_v1_package_reads_without_upgrade_then_upgrades_on_edit(){
     for layout in [Layout::Process,Layout::Hierarchy,Layout::Cycle] {
         let mut source=Presentation::new();
@@ -388,6 +462,12 @@ fn duplicate_slide_isolates_editable_chart_and_smartart_parts() {
     let parts:Vec<_>=back.slides.iter().map(|slide|slide.shapes.iter().find(|shape|shape.id==art_id).unwrap().diagram_parts.clone().unwrap()).collect(); assert_ne!(parts[0].data.part,parts[1].data.part); assert_ne!(parts[1].data.part,parts[2].data.part);
     for (slide,parts) in back.slides.iter().zip(&parts) { for part in [&parts.data,&parts.layout,&parts.quick_style,&parts.colors,&parts.drawing] {assert_eq!(back.pkg.target(&slide.part,&part.rel_id).unwrap().target,part.part);} }
     let again=Presentation::open(&back.save().unwrap()).unwrap(); for (a,b) in back.slides.iter().zip(&again.slides) {assert_eq!(a.shapes.iter().find(|shape|shape.id==art_id).unwrap().smart_art,b.shapes.iter().find(|shape|shape.id==art_id).unwrap().smart_art);}
+}
+
+#[test]
+fn duplicate_slide_isolates_v3_smartart_route_parts(){
+    let edge=Connection{source:1,target:2};let mut art=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();art.set_connections(Some(vec![edge])).unwrap();art.set_connection_route(edge,Some(ElbowAxis::Horizontal)).unwrap();let mut p=Presentation::new();let id=p.add_smart_art(0,art).unwrap();p=Presentation::open(&p.save().unwrap()).unwrap();let source=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().diagram_parts.as_ref().unwrap().clone();let source_bytes=[&source.data,&source.layout,&source.quick_style,&source.colors,&source.drawing].map(|part|p.pkg.get(&part.part).unwrap().to_vec());let copy=p.duplicate_slide(0);p.slides[copy].shapes.iter_mut().find(|shape|shape.id==id).unwrap().smart_art.as_mut().unwrap().set_connection_route(edge,Some(ElbowAxis::Vertical)).unwrap();
+    for _ in 0..2{p=Presentation::open(&p.save().unwrap()).unwrap();let original=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let duplicated=p.slides[1].shapes.iter().find(|shape|shape.id==id).unwrap();let original_parts=original.diagram_parts.as_ref().unwrap();let copied_parts=duplicated.diagram_parts.as_ref().unwrap();let original_parts=[&original_parts.data,&original_parts.layout,&original_parts.quick_style,&original_parts.colors,&original_parts.drawing];let copied_parts=[&copied_parts.data,&copied_parts.layout,&copied_parts.quick_style,&copied_parts.colors,&copied_parts.drawing];for (index,(a,b)) in original_parts.iter().zip(copied_parts).enumerate(){assert_ne!(a.part,b.part);assert_eq!(p.pkg.get(&a.part).unwrap(),source_bytes[index]);if index==0||index==4{assert_ne!(p.pkg.get(&a.part),p.pkg.get(&b.part));}}assert_eq!(duplicated.smart_art.as_ref().unwrap().routes[0].axis,ElbowAxis::Vertical);}
 }
 
 #[test]
