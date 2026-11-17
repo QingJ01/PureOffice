@@ -188,13 +188,13 @@ impl SlidesView {
 }
 
 pub fn smartart_view(d: &SmartArt, width: f32, height: f32) -> AnyElement {
-    let boxes=d.boxes(); let nodes=d.nodes.clone(); let edges=d.connectors();
+    let boxes=d.boxes(); let nodes=d.nodes.clone(); let paths=d.connector_paths();
     let line=d.color(0).unwrap_or(craft::B500);
     let mut root=div().relative().size_full().overflow_hidden();
     root=root.child(canvas(|_,_,_|{},move |b,_,window,_| {
         let at=|(x,y):(f32,f32)|point(b.left()+px(x*width),b.top()+px(y*height));
-        for &(a,z) in &edges {
-            let mut p=PathBuilder::stroke(px(2.)); p.move_to(at(a)); p.line_to(at(z)); if let Ok(p)=p.build() { window.paint_path(p,c(line)); }
+        for path in &paths {
+            if path.len()<2{continue;}let mut p=PathBuilder::stroke(px(2.));p.move_to(at(path[0]));for &point in path.iter().skip(1){p.line_to(at(point));}if let Ok(p)=p.build(){window.paint_path(p,c(line));}
         }
     }).absolute().size_full());
     for (i,(n,(x,y,w,h))) in nodes.iter().zip(boxes).enumerate() {
