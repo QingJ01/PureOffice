@@ -521,6 +521,17 @@ impl OfficeWindow {
             return None;
         }
         let st = self.status(cx)?;
+        #[cfg(test)]
+        {
+            let mut samples=self.shell_zoom_samples.borrow_mut();
+            if let Some(budget)=self.shell_zoom_budget.get() {
+                assert!(samples.len()<budget,"shell status exceeded synthetic sample budget per transition");
+            }
+            let (viewport,needs_draw)=self.shell_frame_context.get();
+            let effective=self.status(cx).unwrap().zoom;
+            eprintln!("GPUI_TEST_SYNTHETIC_FRAME sample={} previous_label={:?} label={} effective_at_label={} viewport={:?} needs_draw_at_render={}",samples.len()+1,samples.last().map(|s|s.0),st.zoom,effective,viewport,needs_draw);
+            samples.push((st.zoom,effective,viewport,needs_draw));
+        }
         let btn = |id: &'static str, icon: &'static str, tip: &'static str| {
             div().id(id).size(px(22.)).flex().items_center().justify_center().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(fluent::hover())).tip(tip, None).child(fluent::icon(icon, 14., fluent::text_secondary()))
         };

@@ -2384,7 +2384,9 @@ impl Render for WriterView {
         // `zoom` is the displayed percentage; the page is laid out at 72 dpi.
         let zoom = if self.zoom > 0. { self.zoom } else { render::fit_page(pane, page) };
         let scale = zoom * render::BASE_SCALE;
-        self.zoom_used.set(scale);
+        if self.zoom_used.replace(scale)!=scale {
+            cx.emit(crate::office::DocViewEvent::ZoomChanged);
+        }
         if std::mem::take(&mut self.autoscroll_pending) {
             self.ensure_caret_visible(scale);
         }
