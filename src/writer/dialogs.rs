@@ -735,7 +735,7 @@ impl Dialog {
                 let (right, right_px) = margin(FieldSlot::RightCm, p.setup.margins.right, right);
                 let (_, header_px) = margin(FieldSlot::HeaderEdge, p.setup.margins.header, header);
                 let (_, footer_px) = margin(FieldSlot::FooterEdge, p.setup.margins.footer, footer);
-                if top <= 0. || bottom <= 0. || paper_w_mm <= 0. || paper_h_mm <= 0. {
+                if top < 0. || bottom < 0. || paper_w_mm <= 0. || paper_h_mm <= 0. {
                     return Err(crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"));
                 }
                 // 页边距过大或纸张过小
