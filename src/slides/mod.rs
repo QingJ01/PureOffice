@@ -1853,7 +1853,7 @@ impl Render for SlidesView {
             .when(self.animation.pane,|d|d.child(self.animation_pane(cx)))
             .when(self.gradient_dialog.is_some(),|d|d.child(self.gradient_dialog_el(cx)))
             .when(self.shadow_dialog.is_some(),|d|d.child(self.shadow_dialog_el(cx)))
-            .when(self.smartart_editor.is_some(),|d|d.child(self.smartart_editor_el(cx)))
+            .when(self.smartart_editor.is_some(),|d|d.child(self.smartart_editor_el(window,cx)))
             .into_any_element()
     }
 }
