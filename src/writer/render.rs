@@ -496,16 +496,13 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
 /// just one formula renders it at the cell's size; a formula in mixed text gets
 /// its own row (flex-wrap), so it is never clipped mid-glyph.
 fn cell_rich(view:&WriterView,placed:&Placed,cell: &crate::model::TableCell, width: f32, height: f32, zoom: f32,header:bool) -> AnyElement {
-    let mut col = div().flex().flex_col().gap(px(1. * zoom)).w_full();
+    let mut col = div().flex().flex_col().gap(px(layout::CELL_RICH_GAP * zoom)).w_full();
     for b in &cell.blocks {
         let spans: Vec<(std::ops::Range<usize>, Option<String>)> = b
             .text
             .spans()
             .map(|(r, m)| {
-                let src = match m.inline.as_ref().map(|i| &i.kind) {
-                    Some(crate::model::InlineKind::Equation(src)) => Some(src.clone()),
-                    _ => None,
-                };
+                let src = layout::cell_equation_source(m).map(str::to_owned);
                 (r, src)
             })
             .collect();

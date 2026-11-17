@@ -652,6 +652,53 @@ pub struct StatusLine {
     pub zoom: u32,
 }
 
+#[cfg(test)]
+pub(crate) mod status_test_capture {
+    use std::cell::RefCell;
+
+    #[derive(Clone,Debug)]
+    pub(crate) struct Sample {
+        pub seq:u64,
+        pub office_id:String,
+        pub document_id:String,
+        pub items:Vec<String>,
+    }
+
+    struct Capture {
+        office_id:String,
+        document_id:String,
+        seq:u64,
+        last:Option<Sample>,
+    }
+
+    thread_local! { static CAPTURE:RefCell<Option<Capture>>=const { RefCell::new(None) }; }
+
+    pub(crate) struct Guard;
+
+    pub(crate) fn start(office_id:String,document_id:String)->Guard {
+        CAPTURE.with(|capture| *capture.borrow_mut()=Some(Capture {office_id,document_id,seq:0,last:None}));
+        Guard
+    }
+
+    pub(crate) fn record(office_id:String,document_id:String,items:Vec<String>) {
+        CAPTURE.with(|capture| {
+            let mut capture=capture.borrow_mut();
+            let Some(capture)=capture.as_mut() else {return;};
+            if capture.office_id!=office_id||capture.document_id!=document_id {return;}
+            capture.seq=capture.seq.wrapping_add(1);
+            capture.last=Some(Sample {seq:capture.seq,office_id,document_id,items});
+        });
+    }
+
+    pub(crate) fn last()->Option<Sample> {
+        CAPTURE.with(|capture| capture.borrow().as_ref().and_then(|capture| capture.last.clone()))
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) { CAPTURE.with(|capture| *capture.borrow_mut()=None); }
+    }
+}
+
 /// The office shell window: tab strip + (start page | document) + status bar.
 /// `D` is the document view implementing [`DocView`].
 /// The password prompt for an encrypted file being opened.
@@ -824,6 +871,12 @@ impl OfficeWindow {
         let pending = std::mem::take(&mut *PENDING_OPEN.lock().unwrap_or_else(|e| e.into_inner()));
         this.open_paths(pending, window, cx);
         this
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_writer_for_test(&self)->Entity<crate::writer::WriterView> {
+        let ix=self.active.expect("active Writer tab");
+        self.tabs[ix].view.view().downcast::<crate::writer::WriterView>().expect("active tab is Writer")
     }
 
     // ---------- public API (office-plan wires these into main.rs) ----------

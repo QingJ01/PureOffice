@@ -2360,6 +2360,8 @@ fn tool_chip(id: &'static str, label: &'static str) -> AnyElement {
         .into_any_element()
 }
 
+fn page_info_changed(before:(usize,usize),after:(usize,usize))->bool {before!=after}
+
 impl Render for WriterView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.unit_ix.borrow_mut().clear();
@@ -2369,7 +2371,9 @@ impl Render for WriterView {
                 order.insert(u.id, i);
             }
         }
-        if self.pages_stale || self.pages.pages.is_empty() {
+        let repaginate=self.pages_stale||self.pages.pages.is_empty();
+        let page_info_before_repaginate=repaginate.then(||(self.current_page().max(1),self.pages.len().max(1)));
+        if repaginate {
             self.repaginate(window);
         }
         // Filled again while painting; clicks read last frame's positions.
@@ -2389,6 +2393,10 @@ impl Render for WriterView {
         }
         if std::mem::take(&mut self.autoscroll_pending) {
             self.ensure_caret_visible(scale);
+        }
+        if page_info_before_repaginate.is_some_and(|before|page_info_changed(before,(self.current_page().max(1),self.pages.len().max(1)))) {
+            let writer_id=cx.entity_id();
+            cx.defer(move|cx|cx.notify(writer_id));
         }
         // A Word page is paper: it stays light even when the app is dark.
         crate::theme::light(|| {
@@ -2780,6 +2788,223 @@ mod ime_tests {
     use crate::model::{Block, BlockId, BlockKind, Document, RichText, TrackKind, TrackSettings};
     use gpui::{Bounds, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent, TestAppContext, point, px, size};
 
+    struct FixtureFile(std::path::PathBuf);
+
+    impl FixtureFile {
+        fn new(bytes:&[u8])->Self {
+            let root=std::env::temp_dir().join(format!("pureoffice-r0-status-{}",uuid::Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            let path=root.join("r0-tokens.docx");
+            std::fs::write(&path,bytes).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for FixtureFile {
+        fn drop(&mut self) { if let Some(root)=self.0.parent() {let _=std::fs::remove_dir_all(root);} }
+    }
+
+    #[derive(Debug,PartialEq)]
+    struct PlacementSnapshot {
+        block_id:u64,
+        kind:String,
+        band:usize,
+        slot:usize,
+        y:f32,
+        bottom:f32,
+        details:String,
+    }
+
+    #[derive(Debug,PartialEq)]
+    struct PageSnapshot {
+        used:f32,
+        note_title:Option<String>,
+        notes:Vec<String>,
+        bands:Vec<Vec<PlacementSnapshot>>,
+    }
+
+    #[derive(Debug,PartialEq)]
+    struct LayoutSnapshot {
+        content_w:f32,
+        content_h:f32,
+        fingerprint:u64,
+        pages:Vec<PageSnapshot>,
+        table_rows:Vec<(u64,Vec<f32>)>,
+        inlines:Vec<(u64,Vec<(usize,usize,f32)>)>,
+    }
+
+    struct WriterStage {
+        document:Document,
+        setup:crate::page::PageSetup,
+        layout:LayoutSnapshot,
+        pages_stale:bool,
+        page_info:(usize,usize),
+    }
+
+    fn collect_layout_kinds(blocks:&[Block],kinds:&mut std::collections::HashMap<u64,String>) {
+        for block in blocks {
+            let kind=if matches!(&block.kind,BlockKind::Table(_)) {"Table".into()} else {format!("{:?}",block.kind)};
+            kinds.insert(block.id.0,kind);
+            collect_layout_kinds(&block.children,kinds);
+            if let BlockKind::Table(table)=&block.kind {
+                for cell in table.rows.iter().flatten() {collect_layout_kinds(&cell.blocks,kinds);}
+            }
+        }
+    }
+
+    fn layout_snapshot(view:&WriterView)->LayoutSnapshot {
+        let mut kinds=std::collections::HashMap::new();
+        collect_layout_kinds(&view.core.doc.blocks,&mut kinds);
+        let pages=view.pages.pages.iter().map(|page| PageSnapshot {
+            used:page.used,
+            note_title:page.note_title.map(str::to_owned),
+            notes:page.notes.iter().map(|note|format!("{note:#?}")).collect(),
+            bands:page.bands.iter().enumerate().map(|(band,items)| items.placements.iter().enumerate().map(|(slot,placed)| PlacementSnapshot {
+                block_id:placed.id.0,
+                kind:kinds.get(&placed.id.0).cloned().unwrap_or_else(||"<missing>".into()),
+                band,
+                slot,
+                y:placed.y,
+                bottom:placed.y+placed.height(),
+                details:format!("{placed:#?}"),
+            }).collect()).collect(),
+        }).collect();
+        let mut table_rows=view.pages.table_rows.iter().map(|(id,rows)|(id.0,rows.clone())).collect::<Vec<_>>();
+        table_rows.sort_by_key(|(id,_)|*id);
+        let mut inlines=view.pages.inlines.iter().map(|(id,lines)|(id.0,lines.iter().map(|line|(line.start,line.end,line.h)).collect())).collect::<Vec<_>>();
+        inlines.sort_by_key(|(id,_)|*id);
+        LayoutSnapshot {content_w:view.pages.content_w,content_h:view.pages.content_h,fingerprint:view.pages.fingerprint,pages,table_rows,inlines}
+    }
+
+    fn writer_stage(view:&WriterView)->WriterStage {
+        WriterStage {
+            document:view.core.doc.clone(),
+            setup:view.setup.clone(),
+            layout:layout_snapshot(view),
+            pages_stale:view.pages_stale,
+            page_info:(view.current_page().max(1),view.pages.len().max(1)),
+        }
+    }
+
+    fn tracked_span_count(blocks:&[Block])->usize {
+        blocks.iter().map(|block| {
+            let own=block.text.spans().filter(|(_,marks)|marks.tracked.is_some()).count();
+            let children=tracked_span_count(&block.children);
+            let cells=if let BlockKind::Table(table)=&block.kind {table.rows.iter().flatten().map(|cell|tracked_span_count(&cell.blocks)).sum()} else {0};
+            own+children+cells
+        }).sum()
+    }
+
+    fn layout_distribution(layout:&LayoutSnapshot)->String {
+        let pages=layout.pages.iter().enumerate().map(|(page_ix,page)| {
+            let bands=page.bands.iter().enumerate().map(|(band_ix,items)| {
+                let blocks=items.iter().map(|item|format!("{}:{}@{:.2}..{:.2}",item.block_id,item.kind,item.y,item.bottom)).collect::<Vec<_>>().join(",");
+                format!("b{band_ix}=[{blocks}]")
+            }).collect::<Vec<_>>().join(" ");
+            let tables=page.bands.iter().flatten().filter(|item|item.kind=="Table").map(|item|format!("{}@{:.2}..{:.2}",item.block_id,item.y,item.bottom)).collect::<Vec<_>>().join(",");
+            format!("p{} {bands} tables=[{tables}]",page_ix+1)
+        }).collect::<Vec<_>>().join("; ");
+        format!("page_count={} [{pages}] table_rows={:?}",layout.pages.len(),layout.table_rows)
+    }
+
+    fn stable_page_info(cx:&mut gpui::VisualTestContext,view:&gpui::Entity<WriterView>)->(usize,usize) {
+        cx.update(|_,app| <WriterView as crate::office::DocView>::page_info(view.read(app),app))
+    }
+
+    fn status_matches(sample:Option<&crate::office::status_test_capture::Sample>,page_info:(usize,usize))->bool {
+        let suffix=format!("{}/{}",page_info.0,page_info.1);
+        sample.is_some_and(|sample|sample.items.iter().any(|item|item.ends_with(&suffix)))
+    }
+
+    fn status_targets(sample:Option<&crate::office::status_test_capture::Sample>,office_id:&str,document_id:&str)->bool {
+        sample.is_some_and(|sample|sample.office_id==office_id&&sample.document_id==document_id)
+    }
+
+    fn report_stage(label:&str,stage:&WriterStage,stable:Option<(usize,usize)>,status:Option<&crate::office::status_test_capture::Sample>,settled:Option<bool>) {
+        let matches=status.zip(stable).is_some_and(|(sample,page_info)|status_matches(Some(sample),page_info));
+        println!("OFFICE_STAGE={label} pages_stale={} cached_page_info={:?} stable_page_info={stable:?} tracked_spans={} settled={settled:?} fluent_status_seq={:?} fluent_target={:?}/{:?} fluent_items={:?} status_matches_stable={matches} {}",
+            stage.pages_stale,stage.page_info,tracked_span_count(&stage.document.blocks),status.map(|sample|sample.seq),status.map(|sample|&sample.office_id),status.map(|sample|&sample.document_id),status.map(|sample|&sample.items),layout_distribution(&stage.layout));
+    }
+
+    fn settle_pending_frames(cx:&mut gpui::VisualTestContext,phase:&str)->(usize,bool) {
+        let mut draws=0;
+        for _ in 0..8 {
+            cx.run_until_parked();
+            let pending=cx.update(|window,_|window.needs_draw());
+            if !pending {break;}
+            cx.update(|window,app|window.draw(app).clear());
+            draws+=1;
+        }
+        cx.run_until_parked();
+        let pending=cx.update(|window,_|window.needs_draw());
+        println!("OFFICE_SETTLE phase={phase} test_draws_for_pending_frames={draws} pending={pending}");
+        (draws,!pending)
+    }
+
+    fn value_diff<T:std::fmt::Debug+PartialEq>(diffs:&mut Vec<String>,path:&str,before:&T,after:&T) {
+        if before!=after {diffs.push(format!("{path}: initial={before:#?} final={after:#?}"));}
+    }
+
+    fn layout_differences(before:&LayoutSnapshot,after:&LayoutSnapshot)->Vec<String> {
+        let mut diffs=Vec::new();
+        value_diff(&mut diffs,"layout.content_w",&before.content_w,&after.content_w);
+        value_diff(&mut diffs,"layout.content_h",&before.content_h,&after.content_h);
+        value_diff(&mut diffs,"layout.fingerprint",&before.fingerprint,&after.fingerprint);
+        value_diff(&mut diffs,"layout.page_count",&before.pages.len(),&after.pages.len());
+        for page_ix in 0..before.pages.len().max(after.pages.len()) {
+            let path=format!("layout.pages[{page_ix}]");
+            match (before.pages.get(page_ix),after.pages.get(page_ix)) {
+                (Some(a),Some(b))=>{
+                    value_diff(&mut diffs,&format!("{path}.used"),&a.used,&b.used);
+                    value_diff(&mut diffs,&format!("{path}.note_title"),&a.note_title,&b.note_title);
+                    value_diff(&mut diffs,&format!("{path}.notes"),&a.notes,&b.notes);
+                    value_diff(&mut diffs,&format!("{path}.band_count"),&a.bands.len(),&b.bands.len());
+                    for band_ix in 0..a.bands.len().max(b.bands.len()) {
+                        match (a.bands.get(band_ix),b.bands.get(band_ix)) {
+                            (Some(a),Some(b))=>{
+                                value_diff(&mut diffs,&format!("{path}.bands[{band_ix}].placement_count"),&a.len(),&b.len());
+                                for placement_ix in 0..a.len().max(b.len()) {
+                                    value_diff(&mut diffs,&format!("{path}.bands[{band_ix}].placements[{placement_ix}]"),&a.get(placement_ix),&b.get(placement_ix));
+                                }
+                            }
+                            (a,b)=>value_diff(&mut diffs,&format!("{path}.bands[{band_ix}]"),&a,&b),
+                        }
+                    }
+                }
+                (a,b)=>value_diff(&mut diffs,&path,&a,&b),
+            }
+        }
+        value_diff(&mut diffs,"layout.table_rows",&before.table_rows,&after.table_rows);
+        value_diff(&mut diffs,"layout.inlines",&before.inlines,&after.inlines);
+        diffs
+    }
+
+    fn debug_diff<T:std::fmt::Debug>(label:&str,before:&T,after:&T)->String {
+        let before=format!("{before:#?}");
+        let after=format!("{after:#?}");
+        let before_lines=before.lines().collect::<Vec<_>>();
+        let after_lines=after.lines().collect::<Vec<_>>();
+        let first=before_lines.iter().zip(&after_lines).position(|(a,b)|a!=b).unwrap_or(before_lines.len().min(after_lines.len()));
+        let start=first.saturating_sub(1);
+        let end=(first+2).min(before_lines.len().max(after_lines.len()));
+        let before_excerpt=before_lines.get(start..end.min(before_lines.len())).unwrap_or_default().join(" | ");
+        let after_excerpt=after_lines.get(start..end.min(after_lines.len())).unwrap_or_default().join(" | ");
+        format!("{label} debug_lines={} initial=[{before_excerpt}] final=[{after_excerpt}]",first+1)
+    }
+
+    fn top_level_table_cell_paragraphs(document:&Document)->(usize,Vec<usize>) {
+        let tables=document.blocks.iter().filter_map(|block|if let BlockKind::Table(table)=&block.kind {Some(table)} else {None}).collect::<Vec<_>>();
+        let paragraphs=tables.iter().flat_map(|table|table.rows.iter().flatten()).map(|cell|cell.blocks.len()).collect();
+        (tables.len(),paragraphs)
+    }
+
+    #[test]
+    fn page_info_change_detection_includes_current_and_total() {
+        assert!(super::page_info_changed((1,2),(2,2)));
+        assert!(super::page_info_changed((1,2),(1,3)));
+        assert!(!super::page_info_changed((1,2),(1,2)));
+    }
+
     fn tracked_core(value: &str) -> (Core, BlockId) {
         let block = Block::text(value);
         let id = block.id;
@@ -2879,6 +3104,19 @@ mod ime_tests {
         assert!(core.undo());
         assert!(apply_ime_update(&mut core, &mut marked, Some(1..1), "y"));
         assert_eq!(core.text_of(id).unwrap().text, "Ay");
+    }
+
+    #[gpui::test]
+    fn writer_table_cell_gap_matches_gpui_shaped_lines(cx:&mut TestAppContext) {
+        let tracked=|kind:Option<crate::model::TrackKind>|{let mut text=RichText::default();let marks=kind.map(|kind|crate::model::Tracked {kind,id:"cell-gap".into(),author:"Writer test".into(),date:"2026-03-04T05:06:07Z".into()});text.push("A\nZ",crate::model::Marks {tracked:marks,..Default::default()});text.push(" END",Default::default());Block::new(BlockKind::Text,text)};
+        let blocks=vec![tracked(None),tracked(Some(crate::model::TrackKind::Ins)),tracked(Some(crate::model::TrackKind::Del)),Block::text(&"wrap ".repeat(120)),Block::text("")];let ids=blocks.iter().map(|block|block.id).collect::<Vec<_>>();
+        let rows=blocks.into_iter().map(|block|vec![crate::model::TableCell {blocks:vec![block],bg:None,border:None,valign:None,colspan:1,rowspan:1}]).collect();
+        let table=Block::new(BlockKind::Table(crate::model::Table {col_widths:vec![100.],col_aligns:vec![None],header_rows:0,header_col:false,rows}),RichText::default());let table_id=table.id;let doc=Document {blocks:vec![table],..Default::default()};
+        let view=cx.add_window(|window,cx|WriterView::build(doc,None,Default::default(),window,cx));
+        view.update(cx,|view,window,_|{view.repaginate(window);let table=view.core.doc.blocks.iter().find(|block|block.id==table_id).unwrap();let BlockKind::Table(table)=&table.kind else {unreachable!()};let mut tracked_heights=vec![];
+            for (row,id) in ids.iter().enumerate() {let block=&table.rows[row][0].blocks[0];let lines=&view.pages.inlines[id];match row {0..=2=>assert_eq!(lines.len(),2),3=>assert!(lines.len()>1),_=>assert_eq!(lines.len(),1)};let children=super::layout::cell_rich_child_count(block,Some(lines));assert_eq!(children,lines.len());let style=super::layout::run_style(&block.kind,0);let expected=4.+lines.iter().map(|line|line.h_or(style.line)).sum::<f32>()+super::layout::CELL_RICH_GAP*children.saturating_sub(1) as f32;let height=view.pages.table_rows[&table_id][row];assert!((height-expected).abs()<0.01,"row {row} has {height}px, expected {expected}px");assert!(height+0.01>=expected);if row<3 {tracked_heights.push(height);} }
+            assert!((tracked_heights[0]-tracked_heights[1]).abs()<0.01);assert!((tracked_heights[1]-tracked_heights[2]).abs()<0.01);
+        }).unwrap();
     }
 
     #[gpui::test]
@@ -3476,5 +3714,120 @@ mod ime_tests {
         assert_eq!(cx.update(|_, app| bar.read(app).matches), Some((0, 0)));
         view.update(cx, |view, cx| view.review_all(false, cx));
         assert_eq!(cx.update(|_, app| bar.read(app).matches), Some((1, 2)));
+    }
+
+    #[gpui::test]
+    fn office_window_r0_fixture_review_undo_refreshes_fluent_page_info(cx:&mut TestAppContext) {
+        let _preferences=crate::settings::test_preferences_guard();
+        let test_home=std::path::PathBuf::from(std::env::var_os("PURE_OFFICE_HOME").expect("PURE_OFFICE_HOME must isolate Writer test data"));
+        assert_eq!(crate::office::app_dir(),test_home,"Writer test data must use its isolated home");
+        let fixture=FixtureFile::new(include_bytes!("fixtures/r0-tokens.docx"));
+        let (office,cx)=cx.add_window_view(crate::office::OfficeWindow::new);
+        cx.simulate_resize(size(px(1000.),px(800.)));
+        let (window_id,viewport,scale)=cx.update(|window,_|(
+            window.window_handle().window_id().as_u64(),
+            window.viewport_size(),
+            window.scale_factor(),
+        ));
+        println!("OFFICE_WINDOW id={window_id} requested_bounds=1000x800_GPUI_logical_pixels viewport={:.1}x{:.1}_logical_pixels scale_factor={scale:.3} native_geometry_or_CoreText_equivalence=false",f32::from(viewport.width),f32::from(viewport.height));
+
+        cx.update(|window,app|office.update(app,|office,cx|office.open_path(fixture.0.clone(),window,cx)));
+        let writer=cx.update(|_,app|office.read(app).active_writer_for_test());
+        let office_id=format!("{:?}",office.entity_id());
+        let document_id=format!("{:?}",writer.entity_id());
+        let _status_capture=crate::office::status_test_capture::start(office_id.clone(),document_id.clone());
+        writer.update(cx,|view,cx|{
+            view.review_visible=true;
+            view.set_zoom(0.78,cx);
+        });
+        let (source_path,has_source_package)=writer.update(cx,|view,_|(view.path.clone(),view.source_package.is_some()));
+        println!("OFFICE_SOURCE=open_path->DocOpen::File path={} office={} writer={} embedded_fixture_bytes={} source_path_matches={} source_package_retained={} review_visible=true zoom=0.78 text_system=TestPlatform_NoOpTextSystem",fixture.0.display(),office_id,document_id,include_bytes!("fixtures/r0-tokens.docx").len(),source_path.as_deref()==Some(fixture.0.as_path()),has_source_package);
+
+        let (initial_draws,initial_settled)=settle_pending_frames(cx,"initial-layout");
+        let pre_navigation=writer.update(cx,|view,_|writer_stage(view));
+        let measured_page_info=stable_page_info(cx,&writer);
+        let pre_navigation_status=crate::office::status_test_capture::last();
+        report_stage("initial-layout",&pre_navigation,Some(measured_page_info),pre_navigation_status.as_ref(),Some(initial_settled));
+        let (top_level_tables,cell_paragraphs)=top_level_table_cell_paragraphs(&pre_navigation.document);
+        let initial_spans=tracked_span_count(&pre_navigation.document.blocks);
+        assert_eq!(top_level_tables,1,"fixture must import one top-level table");
+        assert_eq!(cell_paragraphs,vec![12],"fixture must import the original table's twelve cell paragraphs");
+        assert_eq!(initial_spans,48,"fixture must import the original 48 tracked spans");
+        assert!(source_path.as_deref()==Some(fixture.0.as_path())&&has_source_package,"OfficeWindow must retain the actual DocOpen::File source package");
+
+        let mut navigation_settled=true;
+        if measured_page_info.1>1 {
+            writer.update(cx,|view,cx|view.goto_page(measured_page_info.1-1,cx));
+            let (_,settled)=settle_pending_frames(cx,"navigate-to-measured-last-page");
+            navigation_settled=settled;
+        }
+        let initial=writer.update(cx,|view,_|writer_stage(view));
+        let initial_page_info=stable_page_info(cx,&writer);
+        let initial_status=crate::office::status_test_capture::last();
+        report_stage("initial",&initial,Some(initial_page_info),initial_status.as_ref(),Some(initial_settled&&navigation_settled));
+        println!("OFFICE_INITIAL measured_pages={} moved_to_last_page={} resulting_page_info={:?} status_seq={:?}",measured_page_info.1,measured_page_info.1>1,initial_page_info,initial_status.as_ref().map(|sample|sample.seq));
+
+        println!("OFFICE_WRITER_ENTRY=WriterView::review_all(true)");
+        let (before_review,before_review_status,review_entry,review_entry_status)=writer.update(cx,|view,cx|{
+            let before=writer_stage(view);
+            let before_status=crate::office::status_test_capture::last();
+            view.review_all(true,cx);
+            let entry=writer_stage(view);
+            let entry_status=crate::office::status_test_capture::last();
+            (before,before_status,entry,entry_status)
+        });
+        report_stage("before-review",&before_review,None,before_review_status.as_ref(),None);
+        report_stage("review-entry",&review_entry,None,review_entry_status.as_ref(),None);
+        let (accepted_draws,accepted_settled)=settle_pending_frames(cx,"review");
+        let accepted=writer.update(cx,|view,_|writer_stage(view));
+        let accepted_page_info=stable_page_info(cx,&writer);
+        let accepted_status=crate::office::status_test_capture::last();
+        report_stage("accepted-stable",&accepted,Some(accepted_page_info),accepted_status.as_ref(),Some(accepted_settled));
+
+        println!("OFFICE_WRITER_ENTRY=WriterView::undo");
+        let (before_undo,before_undo_status,undo_entry,undo_entry_status)=writer.update(cx,|view,cx|{
+            let before=writer_stage(view);
+            let before_status=crate::office::status_test_capture::last();
+            WriterView::undo(view,cx);
+            let entry=writer_stage(view);
+            let entry_status=crate::office::status_test_capture::last();
+            (before,before_status,entry,entry_status)
+        });
+        report_stage("before-undo",&before_undo,None,before_undo_status.as_ref(),None);
+        report_stage("undo-entry",&undo_entry,None,undo_entry_status.as_ref(),None);
+        let (undo_draws,undo_settled)=settle_pending_frames(cx,"undo");
+        let undone=writer.update(cx,|view,_|writer_stage(view));
+        let undone_page_info=stable_page_info(cx,&writer);
+        let undo_status=crate::office::status_test_capture::last();
+        report_stage("undone-stable",&undone,Some(undone_page_info),undo_status.as_ref(),Some(undo_settled));
+
+        let initial_status_matches=status_matches(initial_status.as_ref(),initial_page_info);
+        let accepted_status_matches=status_matches(accepted_status.as_ref(),accepted_page_info);
+        let undo_status_matches=status_matches(undo_status.as_ref(),undone_page_info);
+        let status_identities_match=status_targets(initial_status.as_ref(),&office_id,&document_id)&&status_targets(accepted_status.as_ref(),&office_id,&document_id)&&status_targets(undo_status.as_ref(),&office_id,&document_id);
+        let accepted_status_advanced=accepted_status.as_ref().zip(before_review_status.as_ref()).is_some_and(|(after,before)|after.seq>before.seq);
+        let undo_status_advanced=undo_status.as_ref().zip(before_undo_status.as_ref()).is_some_and(|(after,before)|after.seq>before.seq);
+        let accepted_changed=initial.document!=accepted.document;
+        let accepted_has_no_tracked_spans=tracked_span_count(&accepted.document.blocks)==0;
+        let total_page_changed=initial_page_info.1!=accepted_page_info.1;
+        let current_page_changed=initial_page_info.0!=accepted_page_info.0;
+        let current_page_scenario=initial_page_info.1>1;
+        let current_page_covered=!current_page_scenario||current_page_changed;
+        let document_eq=initial.document==undone.document;
+        let setup_eq=initial.setup==undone.setup;
+        let page_info_initial_restored=initial_page_info==undone_page_info;
+        let layout_eq=initial.layout==undone.layout;
+        let document_diffs=if document_eq {Vec::new()} else {vec![debug_diff("document",&initial.document,&undone.document)]};
+        let setup_diffs=if setup_eq {Vec::new()} else {vec![debug_diff("page_setup",&initial.setup,&undone.setup)]};
+        let layout_diffs=layout_differences(&initial.layout,&undone.layout);
+        let frame_stability=initial_settled&&navigation_settled&&accepted_settled&&undo_settled;
+        println!("OFFICE_FINAL initial_status_matches={} accepted_status_matches={} undo_status_matches={} status_identities_match={} accepted_status_advanced={} undo_status_advanced={} accepted_changed={} accepted_no_tracked_spans={} total_page_changed={} current_page_scenario={} current_page_changed={} current_page_covered={} document_eq={} page_setup_eq={} page_info_initial_restored={} layout_eq={} frames_stable={} initial_page_info={:?} accepted_page_info={:?} undone_page_info={:?} initial_pages={} accepted_pages={} undone_pages={} additional_draws={{initial:{initial_draws},accepted:{accepted_draws},undo:{undo_draws}}} document_diff_count={} setup_diff_count={} layout_diff_count={}",
+            initial_status_matches,accepted_status_matches,undo_status_matches,status_identities_match,accepted_status_advanced,undo_status_advanced,accepted_changed,accepted_has_no_tracked_spans,total_page_changed,current_page_scenario,current_page_changed,current_page_covered,document_eq,setup_eq,page_info_initial_restored,layout_eq,frame_stability,initial_page_info,accepted_page_info,undone_page_info,initial.layout.pages.len(),accepted.layout.pages.len(),undone.layout.pages.len(),document_diffs.len(),setup_diffs.len(),layout_diffs.len());
+        for diff in &document_diffs {println!("WRITER_DOCUMENT_DIFF {diff}");}
+        for diff in &setup_diffs {println!("WRITER_SETUP_DIFF {diff}");}
+        for diff in &layout_diffs {println!("WRITER_LAYOUT_DIFF {diff}");}
+        assert!(initial_status_matches&&accepted_status_matches&&undo_status_matches&&status_identities_match&&accepted_status_advanced&&undo_status_advanced
+            &&accepted_changed&&accepted_has_no_tracked_spans&&total_page_changed&&current_page_covered&&document_eq&&setup_eq&&layout_eq&&frame_stability,
+            "natural Fluent page status must match the stable Writer page_info after review/undo; see OFFICE_STAGE, OFFICE_FINAL, and *_DIFF output");
     }
 }

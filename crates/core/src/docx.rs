@@ -11,7 +11,7 @@ pub(crate) mod import;
 mod omml;
 mod preserve;
 
-pub use import::{ImportDocx, ImportError, ImportOptions, import};
+pub use import::{ImportDocx, ImportError, ImportOptions, import, source_has_toc};
 pub use omml::{latex_to_omml, omml_to_latex};
 pub use preserve::{export_preserving, has_macros};
 
@@ -1217,7 +1217,7 @@ fn run_props(m: &Marks) -> String {
     if r == "<w:rPr></w:rPr>" { String::new() } else { r }
 }
 
-/// `<w:r>` text with `\n` → `<w:br/>`.
+/// `<w:r>` text with `\t` → `<w:tab/>` and `\n` → `<w:br/>`.
 fn run_text(rpr: &str, s: &str) -> String {
     run_text_el(rpr, s, "w:t")
 }
@@ -1227,9 +1227,23 @@ fn run_text_el(rpr: &str, s: &str, el: &str) -> String {
     let mut out = String::new();
     for (i, line) in s.split('\n').enumerate() {
         if i > 0 {
-            out.push_str("<w:r><w:br/></w:r>");
+            write!(out, "<w:r>{rpr}<w:br/></w:r>").unwrap();
         }
-        write!(out, "<w:r>{rpr}<{el} xml:space=\"preserve\">{}</{el}></w:r>", xml(line)).unwrap();
+        write!(out, "<w:r>{rpr}").unwrap();
+        if line.contains('\t') {
+            let mut parts = line.split('\t').peekable();
+            while let Some(part) = parts.next() {
+                if !part.is_empty() {
+                    write!(out, "<{el} xml:space=\"preserve\">{}</{el}>", xml(part)).unwrap();
+                }
+                if parts.peek().is_some() {
+                    out.push_str("<w:tab/>");
+                }
+            }
+        } else {
+            write!(out, "<{el} xml:space=\"preserve\">{}</{el}>", xml(line)).unwrap();
+        }
+        out.push_str("</w:r>");
     }
     out
 }
@@ -1954,7 +1968,7 @@ mod tests {
         let bytes = z.finish().unwrap().into_inner();
         let out = import(&bytes, &ImportOptions::default()).unwrap();
         assert_eq!(out.doc.title.text, "Foreign");
-        assert_eq!(out.doc.blocks[0].kind, BlockKind::Heading { level: 1, seq_auto: true });
+        assert_eq!(out.doc.blocks[0].kind, BlockKind::Heading { level: 1, seq_auto: false });
         assert_eq!(out.doc.blocks[1].kind, BlockKind::Bullet);
         assert_eq!(out.doc.blocks[2].kind, BlockKind::Ordered { seq: Some(1) });
         assert_eq!(out.doc.blocks[3].kind, BlockKind::Ordered { seq: None });
@@ -2047,10 +2061,10 @@ mod tests {
     #[test]
     fn import_tracked_changes_preserved() {
         let bytes = mk_docx(&[
-            ("word/document.xml", r#"<?xml version="1.0"?><w:document xmlns:w="x"><w:body>
+            ("word/document.xml", r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
                 <w:p><w:r><w:t>旧</w:t></w:r>
-                  <w:del><w:r><w:delText>删除词</w:delText></w:r></w:del>
-                  <w:ins><w:r><w:t>插入词</w:t></w:r></w:ins>
+                  <w:del w:id="9" w:author="Ada" w:date="2024-04-05T00:00:00Z"><w:r><w:delText>删除词</w:delText></w:r></w:del>
+                  <w:ins w:id="10" w:author="Bo" w:date="2024-04-06T00:00:00Z"><w:r><w:t>插入词</w:t></w:r></w:ins>
                   <w:r><w:t>文</w:t></w:r></w:p>
             </w:body></w:document>"#),
         ]);
@@ -2060,6 +2074,10 @@ mod tests {
         // Task-30: w:ins/w:del → Marks.tracked (renders like underline/strike).
         assert!(t.spans().any(|(r, m)| &t.text[r] == "删除词" && m.tracked.as_ref().is_some_and(|t| t.kind == crate::model::TrackKind::Del)));
         assert!(t.spans().any(|(r, m)| &t.text[r] == "插入词" && m.tracked.as_ref().is_some_and(|t| t.kind == crate::model::TrackKind::Ins)));
+        let deleted = t.spans().find(|(r, _)| &t.text[r.clone()] == "删除词").unwrap().1.tracked.as_ref().unwrap();
+        assert_eq!((deleted.id.as_str(), deleted.author.as_str(), deleted.date.as_str()), ("9", "Ada", "2024-04-05T00:00:00Z"));
+        let inserted = t.spans().find(|(r, _)| &t.text[r.clone()] == "插入词").unwrap().1.tracked.as_ref().unwrap();
+        assert_eq!((inserted.id.as_str(), inserted.author.as_str(), inserted.date.as_str()), ("10", "Bo", "2024-04-06T00:00:00Z"));
         // The plain runs before/after stay untracked.
         assert!(t.spans().filter(|(r, _)| { let s = &t.text[r.clone()]; s == "旧" || s == "文" }).all(|(_, m)| m.tracked.is_none()));
         // Re-export: w:ins/w:del round-trip (delText element for deletions).
