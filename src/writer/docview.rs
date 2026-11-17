@@ -37,6 +37,17 @@ fn file_stem(path: &std::path::Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("文档").to_string()
 }
 
+fn docx_save_toc(doc: &Document, source: Option<&pureoffice_opc::Package>) -> Result<bool, String> {
+    let source_toc = match source {
+        Some(package) => crate::docx::source_has_toc(package).map_err(|error| error.to_string())?,
+        None => true,
+    };
+    let mut raw_toc = false;
+    doc.for_each_block(|block| {
+        if matches!(&block.kind, BlockKind::Raw { tag, .. } if tag == "toc") { raw_toc = true; }
+    });
+    Ok(source_toc || raw_toc)
+}
 
 impl WriterView {
     /// The constructor for every `DocOpen` the shell can send.
@@ -488,13 +499,15 @@ impl WriterView {
                 Ok(text.join("\n").into_bytes())
             }
             _ => {
-                crate::docx::export_preserving(
-                    &self.core.doc,
-                    &crate::docx::Options { library_root: Some(&root), sub_pages: &[], page: Some(self.page_setup()), toc: true },
-                    self.source_package.as_ref(),pureoffice_opc::FileKind::from_ext(&ext),
-                ).and_then(|out| {
-                    if out.missing>0 { return Err(format!("{} media items could not be embedded; original retained",out.missing)); }
-                    warnings=out.warnings; Ok(out.bytes)
+                docx_save_toc(&self.core.doc, self.source_package.as_ref()).and_then(|toc| {
+                    crate::docx::export_preserving(
+                        &self.core.doc,
+                        &crate::docx::Options { library_root: Some(&root), sub_pages: &[], page: Some(self.page_setup()), toc },
+                        self.source_package.as_ref(),pureoffice_opc::FileKind::from_ext(&ext),
+                    ).and_then(|out| {
+                        if out.missing>0 { return Err(format!("{} media items could not be embedded; original retained",out.missing)); }
+                        warnings=out.warnings; Ok(out.bytes)
+                    })
                 })
             }
         };
@@ -871,5 +884,229 @@ impl DocView for WriterView {
 impl WriterView {
     pub fn send_command(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {
         self.command(command, window, cx)
+    }
+}
+
+#[cfg(test)]
+mod docx_save_toc_regression_tests {
+    use super::docx_save_toc;
+    use crate::docx::{ImportOptions, Options, export, export_preserving, import};
+    use crate::editor::core::Core;
+    use crate::model::{Block, BlockKind, Document, Marks, RichText, Table, TableCell, TrackKind, Tracked};
+    use pureoffice_opc::{FileKind, Package};
+
+    fn heading_doc() -> Document {
+        let mut blocks = Vec::new();
+        for level in 1..=3 {
+            let mut plain = RichText::default();
+            plain.push(&format!("Plain H{level} "), Marks { bold: true, ..Default::default() });
+            plain.push("split heading", Marks { italic: true, underline: true, ..Default::default() });
+            blocks.push(Block::new(BlockKind::Heading { level, seq_auto: false }, plain));
+            for (kind, label) in [(TrackKind::Ins, "inserted"), (TrackKind::Del, "deleted")] {
+                let mut text = RichText::default();
+                text.push(&format!("Tracked H{level} "), Marks { bold: true, ..Default::default() });
+                text.push(label, Marks {
+                    italic: true,
+                    underline: true,
+                    tracked: Some(Tracked {
+                        kind,
+                        id: format!("heading-{level}-{kind:?}"),
+                        author: "Review Author".into(),
+                        date: "2025-03-04T05:06:07Z".into(),
+                    }),
+                    ..Default::default()
+                });
+                text.push(" tail", Marks { strike: true, ..Default::default() });
+                blocks.push(Block::new(BlockKind::Heading { level, seq_auto: false }, text));
+            }
+        }
+        Document { blocks, ..Default::default() }
+    }
+
+    fn charwise_marks(text: &RichText) -> Vec<(char, Marks)> {
+        text.spans().flat_map(|(range, marks)| text.text[range].chars().map(move |ch| (ch, marks.clone()))).collect()
+    }
+
+    fn reviewed_text(text: &RichText, accept: bool) -> String {
+        let mut output = String::new();
+        for (range, marks) in text.spans() {
+            let keep = match marks.tracked.as_ref().map(|tracked| tracked.kind) {
+                Some(TrackKind::Del) => !accept,
+                Some(TrackKind::Ins) => accept,
+                None => true,
+            };
+            if keep { output.push_str(&text.text[range]); }
+        }
+        output
+    }
+
+    fn assert_heading_projection(expected: &Document, actual: &Document, label: &str) {
+        assert_eq!(actual.blocks.len(), expected.blocks.len(), "{label}");
+        for (index, (expected, actual)) in expected.blocks.iter().zip(&actual.blocks).enumerate() {
+            let BlockKind::Heading { level, seq_auto: false } = &expected.kind else { panic!("{label}: expected manual heading {index}") };
+            assert_eq!(actual.kind, BlockKind::Heading { level: *level, seq_auto: false }, "{label} block {index}");
+            assert_eq!(actual.text.text, expected.text.text, "{label} block {index}");
+            assert_eq!(charwise_marks(&actual.text), charwise_marks(&expected.text), "{label} marks {index}");
+        }
+    }
+
+    fn assert_toc_saved(bytes: &[u8], label: &str) {
+        let package = Package::read(bytes).unwrap();
+        let main = package.main_part().unwrap();
+        let xml = package.text(&main).unwrap();
+        assert!(xml.contains("docPartGallery"), "{label}: {xml}");
+        assert!(xml.contains(" TOC "), "{label}: {xml}");
+    }
+
+    fn assert_preserving_toc_roundtrips(mut source: Package, label: &str) {
+        assert!(crate::docx::source_has_toc(&source).unwrap(), "{label}: source TOC");
+        let mut current = import(&source.write(), &ImportOptions::default()).unwrap().doc;
+        assert!(!current.blocks.is_empty(), "{label}: imported headings");
+        for pass in 0..2 {
+            let toc = docx_save_toc(&current, Some(&source)).unwrap();
+            assert!(toc, "{label} pass {pass}: helper decision");
+            let saved = export_preserving(&current, &Options { toc, ..Default::default() }, Some(&source), FileKind::Docx).unwrap();
+            assert_toc_saved(&saved.bytes, &format!("{label} pass {pass}"));
+            source = Package::read(&saved.bytes).unwrap();
+            current = import(&saved.bytes, &ImportOptions::default()).unwrap().doc;
+        }
+    }
+
+    fn source_with_used_toc_style(doc: &Document) -> Package {
+        let bytes = export(doc, &Options { toc: false, ..Default::default() }).bytes;
+        let mut source = Package::read(&bytes).unwrap();
+        let main = source.main_part().unwrap();
+        let mut document = source.text(&main).unwrap();
+        let toc_paragraph = r#"<w:p><w:pPr><w:pStyle w:val="CustomContents"/></w:pPr><w:r><w:t>Old TOC entry</w:t></w:r></w:p>"#;
+        assert_eq!(document.matches("</w:body>").count(), 1);
+        document = document.replace("</w:body>", &format!("{toc_paragraph}</w:body>"));
+        source.put(&main, document.into_bytes(), None);
+
+        let styles_part = source.rels(&main).into_iter().find(|rel| rel.short_kind() == "styles").map(|rel| rel.target).unwrap_or_else(|| "word/styles.xml".into());
+        let mut styles = source.text(&styles_part).unwrap_or_else(|| format!(r#"<w:styles xmlns:w="{}"></w:styles>"#, "http://schemas.openxmlformats.org/wordprocessingml/2006/main"));
+        let closing = styles.rfind("</w:styles>").unwrap();
+        styles.insert_str(closing, r#"<w:style w:type="paragraph" w:styleId="CustomContents"><w:name w:val="Table of Contents 1"/></w:style>"#);
+        source.put(&styles_part, styles.into_bytes(), None);
+        Package::read(&source.write()).unwrap()
+    }
+
+    #[test]
+    fn writer_no_toc_preserve() {
+        let expected = heading_doc();
+        let bytes = export(&expected, &Options { toc: false, ..Default::default() }).bytes;
+        let mut source = Package::read(&bytes).unwrap();
+        let mut current = import(&bytes, &ImportOptions::default()).unwrap().doc;
+        assert_heading_projection(&expected, &current, "initial import");
+        for pass in 0..2 {
+            let toc = docx_save_toc(&current, Some(&source)).unwrap();
+            assert!(!toc, "pass {pass}");
+            let saved = export_preserving(&current, &Options { toc, ..Default::default() }, Some(&source), FileKind::Docx).unwrap();
+            let saved_package = Package::read(&saved.bytes).unwrap();
+            let main = saved_package.main_part().unwrap();
+            let xml = saved_package.text(&main).unwrap();
+            assert!(!xml.contains("docPartGallery"), "pass {pass}: {xml}");
+            assert!(!xml.contains(" TOC "), "pass {pass}: {xml}");
+            let next = import(&saved.bytes, &ImportOptions::default()).unwrap().doc;
+            assert_heading_projection(&expected, &next, &format!("pass {pass}"));
+            current = next;
+            source = saved_package;
+        }
+
+        for accept in [true, false] {
+            let mut core = Core::new(current.clone());
+            assert!(core.review_all(accept) > 0, "accept={accept}");
+            for (index, block) in core.doc.blocks.iter().enumerate() {
+                assert_eq!(block.text.text, reviewed_text(&current.blocks[index].text, accept), "accept={accept} block {index}");
+                assert!(block.text.runs.iter().all(|run| run.marks.tracked.is_none()), "accept={accept} block {index}");
+            }
+            assert_ne!(core.doc, current, "accept={accept}");
+            assert!(core.undo(), "accept={accept}");
+            assert_eq!(core.doc, current, "accept={accept}");
+        }
+    }
+
+    #[test]
+    fn writer_toc_decision_preserves_defaults_source_and_raw_intent() {
+        let doc = heading_doc();
+        assert!(docx_save_toc(&doc, None).unwrap());
+
+        let empty_source = Package::read(&export(&Document::default(), &Options::default()).bytes).unwrap();
+        assert!(!docx_save_toc(&doc, Some(&empty_source)).unwrap());
+
+        let mut nested = Block::new(BlockKind::Quote, RichText::default());
+        nested.children.push(Block::new(BlockKind::Raw { tag: "toc".into(), xml: String::new() }, RichText::default()));
+        assert!(docx_save_toc(&Document { blocks: vec![nested], ..Default::default() }, Some(&empty_source)).unwrap());
+
+        let cell = TableCell {
+            blocks: vec![Block::new(BlockKind::Raw { tag: "toc".into(), xml: String::new() }, RichText::default())],
+            bg: None,
+            border: None,
+            valign: None,
+            colspan: 1,
+            rowspan: 1,
+        };
+        let table = Block::new(BlockKind::Table(Table {
+            col_widths: vec![100.],
+            col_aligns: vec![None],
+            header_rows: 0,
+            header_col: false,
+            rows: vec![vec![cell]],
+        }), RichText::default());
+        assert!(docx_save_toc(&Document { blocks: vec![table], ..Default::default() }, Some(&empty_source)).unwrap());
+
+        let toc_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr></w:sdt></w:body></w:document>"#;
+        let mut source = Package::new();
+        source.put("word/document.xml", toc_xml.as_bytes().to_vec(), None);
+        let source = Package::read(&source.write()).unwrap();
+        assert!(docx_save_toc(&Document::default(), Some(&source)).unwrap());
+
+        let headings = Document { blocks: vec![Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("Heading"))], ..Default::default() };
+        let toc_off = Package::read(&export(&headings, &Options { toc: false, ..Default::default() }).bytes).unwrap();
+        let toc_on = Package::read(&export(&headings, &Options { toc: true, ..Default::default() }).bytes).unwrap();
+        assert!(!toc_off.text(&toc_off.main_part().unwrap()).unwrap().contains("docPartGallery"));
+        assert!(toc_on.text(&toc_on.main_part().unwrap()).unwrap().contains("docPartGallery"));
+        let no_headings = Package::read(&export(&Document::default(), &Options { toc: true, ..Default::default() }).bytes).unwrap();
+        assert!(!no_headings.text(&no_headings.main_part().unwrap()).unwrap().contains("docPartGallery"));
+
+        let mut malformed = Package::new();
+        malformed.put("word/document.xml", b"<w:document".to_vec(), None);
+        assert!(docx_save_toc(&Document::default(), Some(&malformed)).is_err());
+    }
+
+    #[test]
+    fn writer_toc_preserving_saves_roundtrip_source_and_explicit_intents() {
+        let headings = heading_doc();
+        let sdt_source = Package::read(&export(&headings, &Options { toc: true, ..Default::default() }).bytes).unwrap();
+        let sdt_main = sdt_source.text(&sdt_source.main_part().unwrap()).unwrap();
+        assert!(sdt_main.contains("docPartGallery"));
+        assert_preserving_toc_roundtrips(sdt_source, "source SDT TOC");
+
+        let style_source = source_with_used_toc_style(&headings);
+        let style_main = style_source.text(&style_source.main_part().unwrap()).unwrap();
+        assert!(!style_main.contains("docPartGallery"), "style source should not already contain an SDT TOC");
+        assert!(crate::docx::source_has_toc(&style_source).unwrap(), "used TOC style should trigger regeneration");
+        assert_preserving_toc_roundtrips(style_source, "source TOC style");
+
+        let empty_source = Package::read(&export(&Document::default(), &Options::default()).bytes).unwrap();
+        let raw_doc = Document {
+            blocks: vec![
+                headings.blocks[0].clone(),
+                Block::new(BlockKind::Raw { tag: "toc".into(), xml: String::new() }, RichText::default()),
+            ],
+            ..Default::default()
+        };
+        let raw_toc = docx_save_toc(&raw_doc, Some(&empty_source)).unwrap();
+        assert!(raw_toc, "Raw TOC intent");
+        let raw_saved = export_preserving(&raw_doc, &Options { toc: raw_toc, ..Default::default() }, Some(&empty_source), FileKind::Docx).unwrap();
+        assert_toc_saved(&raw_saved.bytes, "Raw TOC intent save");
+
+        let default_toc = docx_save_toc(&headings, None).unwrap();
+        assert!(default_toc, "source=None default");
+        let default_saved = export_preserving(&headings, &Options { toc: default_toc, ..Default::default() }, None, FileKind::Docx).unwrap();
+        assert_toc_saved(&default_saved.bytes, "source=None default save");
+
+        let mut malformed = Package::new();
+        malformed.put("word/document.xml", b"<w:document".to_vec(), None);
+        assert!(docx_save_toc(&raw_doc, Some(&malformed)).is_err(), "source errors take precedence over Raw intent");
     }
 }

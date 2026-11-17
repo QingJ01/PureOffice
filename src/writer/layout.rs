@@ -432,6 +432,16 @@ fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure) -> V
 /// block (already minus indent and marker).
 pub type Measure<'a> = &'a mut dyn FnMut(&Block, &RunStyle, f32) -> Vec<Line>;
 
+pub(super) const CELL_RICH_GAP:f32=1.;
+
+pub(super) fn cell_equation_source(marks:&crate::model::Marks)->Option<&str> {
+    match marks.inline.as_ref().map(|inline|&inline.kind) {Some(crate::model::InlineKind::Equation(src))=>Some(src),_=>None}
+}
+
+pub(super) fn cell_rich_child_count(block:&Block,lines:Option<&[Line]>)->usize {
+    if block.text.spans().any(|(_,marks)|cell_equation_source(marks).is_some()) {1} else {lines.map_or(1,|lines|lines.len())}
+}
+
 /// Flow `doc` into pages for `setup`.
 pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     let content_w = setup.content_w();
@@ -439,7 +449,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     let mut inlines=std::collections::HashMap::new();let mut table_rows=std::collections::HashMap::new();
     doc.for_each_block(|b|match &b.kind {
         BlockKind::TextBox(t) if t.word_art.is_none()=>{let s=RunStyle::new(11.,14.,0.,0.);inlines.insert(b.id,measure(b,&s,(t.w.unwrap_or(200.).min(content_w)-16.).max(1.)));},
-        BlockKind::Table(t)=>{let total=t.col_widths.iter().sum::<f32>().max(1.);let mut heights=vec![26f32;t.rows.len()];let mut spans=vec![];for (r,row) in t.rows.iter().enumerate() {for (c,cell) in row.iter().enumerate().filter(|(_,c)|!c.is_covered()) {let w=(content_w*t.col_widths.iter().skip(c).take(cell.colspan.max(1) as usize).sum::<f32>()/total-12.).max(1.);let mut h=4.;for block in &cell.blocks {let s=run_style(&block.kind,0);let lines=measure(block,&s,w);h+=lines.iter().map(|l|l.h_or(s.line)).sum::<f32>();inlines.insert(block.id,lines);}let span=cell.rowspan.max(1) as usize;spans.push((r,span,h));}}for (r,span,h) in spans {let end=(r+span).min(heights.len());if end>r {let have=heights[r..end].iter().sum::<f32>();let extra=(h-have).max(0.)/(end-r) as f32;for row in &mut heights[r..end] {*row+=extra;}}}table_rows.insert(b.id,heights);},_=>{}
+        BlockKind::Table(t)=>{let total=t.col_widths.iter().sum::<f32>().max(1.);let mut heights=vec![26f32;t.rows.len()];let mut spans=vec![];for (r,row) in t.rows.iter().enumerate() {for (c,cell) in row.iter().enumerate().filter(|(_,c)|!c.is_covered()) {let w=(content_w*t.col_widths.iter().skip(c).take(cell.colspan.max(1) as usize).sum::<f32>()/total-12.).max(1.);let mut h=4.;for block in &cell.blocks {let s=run_style(&block.kind,0);let lines=measure(block,&s,w);h+=lines.iter().map(|l|l.h_or(s.line)).sum::<f32>();inlines.insert(block.id,lines);}let children=cell.blocks.iter().map(|block|cell_rich_child_count(block,inlines.get(&block.id).map(|lines|lines.as_slice()))).sum::<usize>();h+=CELL_RICH_GAP*children.saturating_sub(1) as f32;let span=cell.rowspan.max(1) as usize;spans.push((r,span,h));}}for (r,span,h) in spans {let end=(r+span).min(heights.len());if end>r {let have=heights[r..end].iter().sum::<f32>();let extra=(h-have).max(0.)/(end-r) as f32;for row in &mut heights[r..end] {*row+=extra;}}}table_rows.insert(b.id,heights);},_=>{}
     });
     let mut list = chunks(doc, content_w, content_h, measure);for c in &mut list {if let Some(rows)=table_rows.get(&c.id) {c.h=rows.iter().sum::<f32>()+4.;}
         if let Some(lines)=inlines.get(&c.id) {c.h=c.h.max(lines.iter().map(|l|l.h_or(14.)).sum::<f32>()+8.);}}
@@ -721,6 +731,34 @@ mod tests {
         Document { blocks, ..Default::default() }
     }
 
+    fn cell_doc(blocks:Vec<Block>)->(Document,BlockId) {
+        let mut table=pureoffice_core::legacy::table_block(vec![vec!["CELL".into()]]);let id=table.id;
+        if let BlockKind::Table(t)=&mut table.kind {t.rows[0][0].blocks=blocks;}
+        (doc(vec![table]),id)
+    }
+
+    fn cell_pages(blocks:Vec<Block>,measure:&mut dyn FnMut(&Block,&RunStyle,f32)->Vec<Line>)->(Document,Pages,BlockId) {
+        let (doc,id)=cell_doc(blocks);let pages=paginate(&doc,&PageSetup::default(),measure);(doc,pages,id)
+    }
+
+    fn cell_expected_height(blocks:&[Block],pages:&Pages)->(f32,usize) {
+        let mut lines_height=0.;let children=blocks.iter().map(|block|{let lines=pages.inlines.get(&block.id).map(|lines|lines.as_slice());if let Some(lines)=lines {let style=run_style(&block.kind,0);lines_height+=lines.iter().map(|line|line.h_or(style.line)).sum::<f32>();}cell_rich_child_count(block,lines)}).sum::<usize>();
+        (4.+lines_height+CELL_RICH_GAP*children.saturating_sub(1) as f32,children)
+    }
+
+    fn narrow_measure(block:&Block,style:&RunStyle,_:f32)->Vec<Line> {
+        rich_lines(&block.text,style,30.,&mut |text,_,size|(text.graphemes(true).count() as f32*size*0.55,size*0.8,size*0.2))
+    }
+
+    fn tracked_soft_break(kind:Option<crate::model::TrackKind>)->Block {
+        let tracked=kind.map(|kind|crate::model::Tracked {kind,id:"gap".into(),author:"Writer test".into(),date:"2026-03-04T05:06:07Z".into()});let mut text=RichText::default();
+        text.push("A\nZ",crate::model::Marks {tracked,..Default::default()});text.push(" END",Default::default());Block::new(BlockKind::Text,text)
+    }
+
+    fn equation_block(before:&str,after:&str)->Block {
+        let mut text=RichText::default();text.push(before,Default::default());text.push("\u{fffc}",crate::model::Marks {inline:Some(crate::docxml::to_inline(crate::model::InlineKind::Equation("x".into()))),..Default::default()});text.push(after,Default::default());Block::new(BlockKind::Text,text)
+    }
+
     /// The estimate shaper: what the tests use (the writer passes real shaping).
     fn paginate_est(d: &Document, setup: &PageSetup) -> Pages {
         paginate(d, setup, &mut |b, s, w| para_lines(&b.text.text, s, w))
@@ -846,5 +884,32 @@ mod tests {
     fn empty_document_is_one_page() {
         let pages = paginate_est(&Document::default(), &PageSetup::default());
         assert_eq!(pages.len(), 1);
+    }
+
+    #[test]
+    fn table_cell_height_includes_gap_for_painted_line_children() {
+        let single=Block::text("single");let mut measure=rich_measure;let (_,pages,table_id)=cell_pages(vec![single.clone()],&mut measure);assert_eq!(pages.table_rows[&table_id][0],26.);assert_eq!(cell_rich_child_count(&single,pages.inlines.get(&single.id).map(|lines|lines.as_slice())),1);
+        let line=Block::text("A\nZ");let line_id=line.id;let (doc,pages,table_id)=cell_pages(vec![line.clone()],&mut rich_measure);let lines=&pages.inlines[&line_id];assert_eq!(lines.len(),2);
+        let expected=4.+lines.iter().map(|l|l.h_or(BODY_LINE)).sum::<f32>()+CELL_RICH_GAP;
+        let row_height=pages.table_rows[&table_id][0];assert!(row_height>=expected,"cell row height {row_height} must include painted line gaps (requires {expected})");
+        assert_eq!(&line.text.text[lines[1].start..lines[1].end],"Z");
+        let placed=pages.pages.iter().flat_map(|p|p.bands.iter()).flat_map(|b|b.placements.iter()).find(|p|p.id==table_id).unwrap();assert_eq!(placed.h,pages.table_rows[&table_id].iter().sum::<f32>()+4.);assert_eq!(doc.blocks[0].id,table_id);
+    }
+
+    #[test]
+    fn table_cell_gap_counts_paragraphs_empty_and_soft_wrap_children() {
+        let blocks=vec![Block::text("first"),Block::text(""),Block::text("last")];let mut measure=rich_measure;let (_,pages,table_id)=cell_pages(blocks.clone(),&mut measure);let (expected,children)=cell_expected_height(&blocks,&pages);assert_eq!(children,3);assert_eq!(pages.inlines[&blocks[1].id].len(),1);assert!((pages.table_rows[&table_id][0]-expected).abs()<0.001);assert!(pages.table_rows[&table_id][0]>=expected);
+        let wrapped=Block::text("abcdefghij");let (_,pages,table_id)=cell_pages(vec![wrapped.clone()],&mut narrow_measure);let lines=&pages.inlines[&wrapped.id];assert!(lines.len()>1);let (expected,children)=cell_expected_height(std::slice::from_ref(&wrapped),&pages);assert_eq!(children,lines.len());assert!((pages.table_rows[&table_id][0]-expected).abs()<0.001);let last=lines.last().unwrap();assert_eq!(last.end,wrapped.text.len());assert!(wrapped.text.text.is_char_boundary(last.end));
+    }
+
+    #[test]
+    fn tracked_soft_breaks_have_the_same_shaped_cell_geometry() {
+        let mut heights=vec![];for kind in [None,Some(crate::model::TrackKind::Ins),Some(crate::model::TrackKind::Del)] {let block=tracked_soft_break(kind);let (doc,pages,table_id)=cell_pages(vec![block.clone()],&mut rich_measure);let lines=&pages.inlines[&block.id];assert_eq!(lines.len(),2);assert_eq!(&block.text.text[lines[1].start..lines[1].end],"Z END");let (expected,children)=cell_expected_height(std::slice::from_ref(&block),&pages);assert_eq!(children,2);let row_height=pages.table_rows[&table_id][0];assert!((row_height-expected).abs()<0.001);assert!(row_height>=expected);assert_eq!(doc.blocks[0].id,table_id);heights.push(row_height);}assert_eq!(heights[0],heights[1]);assert_eq!(heights[1],heights[2]);
+    }
+
+    #[test]
+    fn table_formula_blocks_count_outer_column_children() {
+        let formula=equation_block("","");let (_,pages,table_id)=cell_pages(vec![formula.clone()],&mut rich_measure);let lines=&pages.inlines[&formula.id];assert_eq!(lines.len(),1);assert_eq!(cell_rich_child_count(&formula,Some(lines)),1);let (expected,children)=cell_expected_height(std::slice::from_ref(&formula),&pages);assert_eq!(children,1);assert!((pages.table_rows[&table_id][0]-expected).abs()<0.001);
+        let plain=Block::text("plain\nwrap");let mixed=equation_block("before\n","after");let blocks=vec![plain.clone(),mixed.clone()];let (_,pages,table_id)=cell_pages(blocks.clone(),&mut rich_measure);assert_eq!(pages.inlines[&plain.id].len(),2);assert_eq!(pages.inlines[&mixed.id].len(),2);let (expected,children)=cell_expected_height(&blocks,&pages);assert_eq!(children,3);assert_eq!(pages.inlines[&plain.id].len()+pages.inlines[&mixed.id].len(),4);assert!((pages.table_rows[&table_id][0]-expected).abs()<0.001);assert!(pages.table_rows[&table_id][0]<expected+CELL_RICH_GAP);
     }
 }

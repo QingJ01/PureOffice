@@ -1,4 +1,4 @@
-use crate::smartart::{Connection, Frame, Layout, SmartArt,Style};
+use crate::smartart::{Connection, ConnectionRoute, ElbowAxis, Frame, Layout, RoutedGeometry, SmartArt,Style};
 use crate::{DiagramPart, DiagramParts, ForeignSmartArtLabel, ForeignSmartArtText, ForeignTextSpan, Shape};
 use pureoffice_opc::xml;
 use quick_xml::{Reader,events::Event};
@@ -18,6 +18,9 @@ const STYLE_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.
 const COLORS_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.diagramColors+xml";
 const DRAWING_CT: &str = "application/vnd.ms-office.drawingml.diagramDrawing+xml";
 const V2_EXT_URI: &str = "urn:pureoffice:smartart:v2";
+const V3_EXT_URI: &str = "urn:pureoffice:smartart:v3";
+const MAX_V3_CACHE_EXTENT:i64=1_000_000_000;
+const MAX_ROUTE_SITE_SNAP_EMU:i64=2;
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const MAX_NATIVE_XML_BYTES:usize=1_048_576;
 
@@ -67,8 +70,8 @@ pub(super) fn resolve_parts(pkg: &Package, rels: &[Rel], frame: &crate::xml::El)
     let quick_style = target("qs", "diagramQuickStyle")?;
     let colors = target("cs", "diagramColors")?;
     let data_xml = pkg.text(&data.part)?;
-    let v2_marked=data_xml.contains(V2_EXT_URI)||pkg.text(&layout.part).is_some_and(|text|text.contains(V2_EXT_URI));
-    if v2_marked&&!bounded_xml_loose(&data_xml,"dgm:dataModel"){return None;}
+    let native_marked=[V2_EXT_URI,V3_EXT_URI].iter().any(|uri|data_xml.contains(uri)||pkg.text(&layout.part).is_some_and(|text|text.contains(uri)));
+    if native_marked&&!bounded_xml_loose(&data_xml,"dgm:dataModel"){return None;}
     let root = xml::parse(&data_xml)?;
     let drawing_id = root.find("dataModelExt")?.attr("relId")?;
     let drawing = relationship(rels, drawing_id, "diagramDrawing")?;
@@ -127,12 +130,12 @@ fn scan_element(e:&quick_xml::events::BytesStart<'_>,empty:bool,root_name:&str,r
     }
     if *depth==0{
         if let Some(required_ns)=required_ns&&required_ns.iter().any(|(prefix,uri)|namespaces.get(*prefix).map(String::as_str)!=Some(*uri)){return false;}
-        if validate_ns&&required_ns.is_some_and(|required_ns|namespaces.iter().any(|(prefix,uri)|!required_ns.iter().any(|(p,u)|prefix==p&&uri==u)&&!(allow_optional_po&&prefix=="po"&&uri==V2_EXT_URI))){return false;}
+        if validate_ns&&required_ns.is_some_and(|required_ns|namespaces.iter().any(|(prefix,uri)|!required_ns.iter().any(|(p,u)|prefix==p&&uri==u)&&!(allow_optional_po&&prefix=="po"&&(uri==V2_EXT_URI||uri==V3_EXT_URI)))){return false;}
     }else if e.attributes().any(|attr|attr.ok().is_some_and(|attr|attr.key.as_ref().starts_with(b"xmlns"))){return false;}
     let Some((prefix,_))=name.split_once(':')else{return false;};if !namespaces.contains_key(prefix){return false;}
     *nodes+=1;if *nodes>MAX_WALK_NODES{return false;}
-    if name=="dgm:ext"&&attributes.get("uri").is_some_and(|uri|uri==V2_EXT_URI){*v2_extensions+=1;}
-    if name=="po:smartArt"{if validate_ns&&attributes.get("version").map(String::as_str)!=Some("2"){return false;}*v2_models+=1;}
+    if name=="dgm:ext"&&attributes.get("uri").is_some_and(|uri|uri==V2_EXT_URI||uri==V3_EXT_URI){*v2_extensions+=1;}
+    if name=="po:smartArt"{let version=if namespaces.get("po").is_some_and(|uri|uri==V3_EXT_URI){"3"}else{"2"};if validate_ns&&attributes.get("version").map(String::as_str)!=Some(version){return false;}*v2_models+=1;}
     if !empty{*depth+=1;if *depth>MAX_WALK_DEPTH{return false;}}else if *depth==0{*root_closed=true;}
     true
 }
@@ -391,9 +394,17 @@ fn layout_version(pkg:&Package,parts:&DiagramParts)->Option<(Layout,u8)> {
         "urn:pureoffice:smartart:v2:grid" => Some((Layout::Grid,2)),
         "urn:pureoffice:smartart:v2:radial" => Some((Layout::Radial,2)),
         "urn:pureoffice:smartart:v2:pyramid" => Some((Layout::Pyramid,2)),
+        "urn:pureoffice:smartart:v3:process" => Some((Layout::Process,3)),
+        "urn:pureoffice:smartart:v3:hierarchy" => Some((Layout::Hierarchy,3)),
+        "urn:pureoffice:smartart:v3:cycle" => Some((Layout::Cycle,3)),
+        "urn:pureoffice:smartart:v3:list" => Some((Layout::List,3)),
+        "urn:pureoffice:smartart:v3:grid" => Some((Layout::Grid,3)),
+        "urn:pureoffice:smartart:v3:radial" => Some((Layout::Radial,3)),
+        "urn:pureoffice:smartart:v3:pyramid" => Some((Layout::Pyramid,3)),
         _ => None,
     }?;
     if found.1==2&&layout_text!=layout_xml(found.0){return None;}
+    if found.1==3&&layout_text!=layout_xml_v3(found.0){return None;}
     if found.1==2&&matches!(found.0,Layout::List|Layout::Grid|Layout::Radial|Layout::Pyramid){let ext=layout.child("extLst")?;if ext.children.len()!=1{return None;}let item=&ext.children[0];let marker=item.child("cacheLayoutOnly")?;if item.name!="ext"||item.attr("uri")!=Some(V2_EXT_URI)||item.children.len()!=1||marker.attr("version")? != "2"||marker.attr("geometry")? != "normalized-cache"||!marker.children.is_empty()||marker.attrs.len()!=2||!attrs_allowed(marker,&["version","geometry"]){return None;}}
     Some(found)
 }
@@ -436,9 +447,22 @@ fn validate_v2_cache(raw:&str,art:&SmartArt)->Option<()>{
     if drawing_xml(art,total_x,total_y)!=raw{return None;}Some(())
 }
 
-fn read_v2_extension(data:&str,art:&mut SmartArt,drawing_rel:&str)->Option<()> {
-    let root=parse_bounded(data,"dgm:dataModel",&[("dgm",DGM),("a",A),("dsp",DSP),("po",V2_EXT_URI)],false,true)?;let ext_list=root.child("extLst")?;if ext_list.children.len()!=2||ext_list.children.iter().any(|node|node.name!="ext"||node.attr("uri").is_none_or(|uri|uri!=V2_EXT_URI&&uri!=DSP)){return None;}let mut dsp_iter=ext_list.children.iter().filter(|node|node.name=="ext"&&node.attr("uri")==Some(DSP));let dsp=dsp_iter.next()?;if dsp_iter.next().is_some()||dsp.children.len()!=1||!attrs_allowed(dsp,&["uri"]){return None;}let data_ext=dsp.child("dataModelExt")?;if !data_ext.children.is_empty()||!attrs_allowed(data_ext,&["relId","minVer"])||data_ext.attr("relId")?!=drawing_rel||data_ext.attr("minVer")?!=DGM{return None;}let mut ext_iter=ext_list.children.iter().filter(|node|node.name=="ext"&&node.attr("uri")==Some(V2_EXT_URI));let ext=ext_iter.next()?;if ext_iter.next().is_some()||ext.children.len()!=1||!attrs_allowed(ext,&["uri"]){return None;}
-    let model=ext.child("smartArt")?;if model.attr("version")? != "2"||!attrs_allowed(model,&["version","nextNodeId"]){return None;}let next=model.attr("nextNodeId")?.parse::<u32>().ok()?;
+fn validate_v3_cache(raw:&str,art:&SmartArt)->Option<()>{
+    let root=parse_bounded(raw,"dsp:drawing",&[("dsp",DSP),("a",A)],false,false)?;let tree=root.child("spTree")?;let children=&tree.children;if children.len()!=art.nodes.len()+art.edge_ids().len()+2||children.first()?.name!="nvGrpSpPr"||children.get(1)?.name!="grpSpPr"{return None;}
+    let group=children[1].child("xfrm")?;let off=group.child("off")?;let ext=group.child("ext")?;let ch_off=group.child("chOff")?;let ch_ext=group.child("chExt")?;let width=integer(ch_ext,"cx")?;let height=integer(ch_ext,"cy")?;
+    if width<=0||height<=0||width>MAX_V3_CACHE_EXTENT||height>MAX_V3_CACHE_EXTENT||integer(off,"x")?!=0||integer(off,"y")?!=0||integer(ch_off,"x")?!=0||integer(ch_off,"y")?!=0||integer(ext,"cx")?!=width||integer(ext,"cy")?!=height{return None;}
+    for shape in &children[2..]{if !matches!(shape.name.as_str(),"sp"|"cxnSp"){return None;}let xfrm=shape.child("spPr")?.child("xfrm")?;let off=xfrm.child("off")?;let ext=xfrm.child("ext")?;contained_extent(integer(off,"x")?,integer(ext,"cx")?,width)?;contained_extent(integer(off,"y")?,integer(ext,"cy")?,height)?;}
+    (drawing_xml_v3(art,width,height).ok()?.as_str()==raw).then_some(())
+}
+
+fn read_native_extension(data:&str,art:&mut SmartArt,drawing_rel:&str,version:u8,namespace:&str)->Option<()> {
+    let root=parse_bounded(data,"dgm:dataModel",&[("dgm",DGM),("a",A),("dsp",DSP),("po",namespace)],false,version==2)?;let ext_list=root.child("extLst")?;
+    let expected_version=match version{2=>"2",3=>"3",_=>return None};
+    if ext_list.children.len()!=2||ext_list.children.iter().any(|node|node.name!="ext"||node.attr("uri").is_none_or(|uri|uri!=namespace&&uri!=DSP)){return None;}
+    let dsp=ext_list.children.iter().find(|node|node.name=="ext"&&node.attr("uri")==Some(DSP))?;if ext_list.children.iter().filter(|node|node.name=="ext"&&node.attr("uri")==Some(DSP)).count()!=1||dsp.children.len()!=1||!attrs_allowed(dsp,&["uri"]){return None;}
+    let data_ext=dsp.child("dataModelExt")?;if !data_ext.children.is_empty()||!attrs_allowed(data_ext,&["relId","minVer"])||data_ext.attr("relId")?!=drawing_rel||data_ext.attr("minVer")?!=DGM{return None;}
+    let ext=ext_list.children.iter().find(|node|node.name=="ext"&&node.attr("uri")==Some(namespace))?;if !attrs_allowed(ext,&["uri"])||ext.children.len()!=1{return None;}
+    let model=ext.child("smartArt")?;if model.attr("version")?!=expected_version||!attrs_allowed(model,&["version","nextNodeId"]){return None;}let next=model.attr("nextNodeId")?.parse::<u32>().ok()?;
     let entries:Vec<_>=model.children.iter().filter(|node|node.name=="node").collect();if entries.len()!=art.nodes.len(){return None;}
     let points=root.find("ptLst")?;let standard:Vec<_>=points.children.iter().filter(|node|node.name=="pt"&&node.attr("type")==Some("node")).collect();if standard.len()!=art.nodes.len(){return None;}
     let mut ids=HashSet::new();
@@ -446,15 +470,21 @@ fn read_v2_extension(data:&str,art:&mut SmartArt,drawing_rel:&str)->Option<()> {
         let vals=[entry.attr("x"),entry.attr("y"),entry.attr("w"),entry.attr("h")];let count=vals.iter().filter(|v|v.is_some()).count();if count!=0&&count!=4{return None;}let frame=if count==4{Some(Frame::new(vals[0]?.parse().ok()?,vals[1]?.parse().ok()?,vals[2]?.parse().ok()?,vals[3]?.parse().ok()?))}else{None};art.nodes[ix].id=id;art.nodes[ix].frame=frame;}
     art.next_node_id=next;
     let mut lists=model.children.iter().filter(|node|node.name=="connections");art.connections=if let Some(list)=lists.next(){if lists.next().is_some()||list.children.len()>MAX_CONNECTIONS||list.children.iter().any(|node|node.name!="connection"||!node.children.is_empty()||!attrs_allowed(node,&["modelId","source","target"]))||!attrs_allowed(list,&[]){return None;}Some(list.children.iter().map(|node|{let edge=Connection{source:node.attr("source")?.parse().ok()?,target:node.attr("target")?.parse().ok()?};if node.attr("modelId")?!=connection_model_id(edge){return None;}Some(edge)}).collect::<Option<Vec<_>>>()?)}else{None};
-    if model.children.len()>MAX_DATA_POINTS||model.children.iter().any(|node|node.name!="node"&&node.name!="connections"){return None;}art.validate().ok()?;Some(())
+    let route_lists=model.children.iter().filter(|node|node.name=="routes").collect::<Vec<_>>();let mut routes=Vec::new();
+    if version==3{if route_lists.len()!=1{return None;}let list=route_lists[0];if !attrs_allowed(list,&[])||list.children.is_empty()||list.children.len()>MAX_CONNECTIONS||list.children.iter().any(|node|node.name!="route"){return None;}let mut previous=None;for node in &list.children{if !node.children.is_empty()||!attrs_allowed(node,&["source","target","axis"]){return None;}let edge=Connection{source:node.attr("source")?.parse().ok()?,target:node.attr("target")?.parse().ok()?};let axis=match node.attr("axis")?{"horizontal"=>ElbowAxis::Horizontal,"vertical"=>ElbowAxis::Vertical,_=>return None};let key=(edge.source,edge.target);if previous.is_some_and(|previous|previous>=key){return None;}previous=Some(key);routes.push(ConnectionRoute{edge,axis});}}
+    else if !route_lists.is_empty(){return None;}
+    if model.children.len()>MAX_DATA_POINTS||model.children.iter().any(|node|node.name!="node"&&node.name!="connections"&&node.name!="routes"){return None;}art.routes=routes;art.validate().ok()?;Some(())
 }
 
+fn read_v2_extension(data:&str,art:&mut SmartArt,drawing_rel:&str)->Option<()>{read_native_extension(data,art,drawing_rel,2,V2_EXT_URI)}
+fn read_v3_extension(data:&str,art:&mut SmartArt,drawing_rel:&str)->Option<()>{read_native_extension(data,art,drawing_rel,3,V3_EXT_URI)}
+
 pub(super) fn model(pkg: &Package, parts: &DiagramParts) -> Option<SmartArt> {
-    let (layout,version)=layout_version(pkg, parts)?;let data=pkg.text(&parts.data.part)?;let data_ns=if version==2{&[("dgm",DGM),("a",A),("dsp",DSP),("po",V2_EXT_URI)][..]}else{&[("dgm",DGM),("a",A),("dsp",DSP)][..]};if !bounded_xml(&data,"dgm:dataModel",data_ns,version==1,version==2){return None;}let mut art=SmartArt::read(&data,layout)?;
-    match version{1=>{let root=parse_bounded(&data,"dgm:dataModel",data_ns,true,false)?;if root.child("extLst").is_some_and(|e|e.children.iter().any(|n|n.name!="ext"||n.attr("uri")!=Some(DSP))){return None;}},2=>read_v2_extension(&data,&mut art,&parts.drawing.rel_id)?,_=>return None}
+    let (layout,version)=layout_version(pkg, parts)?;let data=pkg.text(&parts.data.part)?;let data_ns=match version{2=>&[("dgm",DGM),("a",A),("dsp",DSP),("po",V2_EXT_URI)][..],3=>&[("dgm",DGM),("a",A),("dsp",DSP),("po",V3_EXT_URI)][..],_=>&[("dgm",DGM),("a",A),("dsp",DSP)][..]};if !bounded_xml(&data,"dgm:dataModel",data_ns,version==1,version==2){return None;}let mut art=SmartArt::read(&data,layout)?;
+    match version{1=>{let root=parse_bounded(&data,"dgm:dataModel",data_ns,true,false)?;if root.child("extLst").is_some_and(|e|e.children.iter().any(|n|n.name!="ext"||n.attr("uri")!=Some(DSP))){return None;}},2=>read_v2_extension(&data,&mut art,&parts.drawing.rel_id)?,3=>read_v3_extension(&data,&mut art,&parts.drawing.rel_id)?,_=>return None}
     let color_text=pkg.text(&parts.colors.part)?;let colors=parse_bounded(&color_text,"dgm:colorsDef",&[("dgm",DGM),("a",A)],false,false)?;let list=colors.find("fillClrLst")?;art.colors=list.children.iter().filter(|n|n.name=="srgbClr").filter_map(|n|n.attr("val").filter(|s|s.len()==6).and_then(|s|u32::from_str_radix(s,16).ok())).collect();
     let style_text=pkg.text(&parts.quick_style.part)?;let style=parse_bounded(&style_text,"dgm:styleDef",&[("dgm",DGM),("a",A)],false,false)?;art.style=style.attr("uniqueId")?.strip_prefix("urn:pureoffice:style:").and_then(Style::of)?;
-    art.validate().ok()?;if version==2{if data_xml(&art,&parts.drawing.rel_id)!=data||style_xml(&art)!=style_text||colors_xml(&art)!=color_text{return None;}let cache=pkg.text(&parts.drawing.part)?;validate_v2_cache(&cache,&art)?;}Some(art)
+    art.validate().ok()?;if version==2{if data_xml(&art,&parts.drawing.rel_id)!=data||style_xml(&art)!=style_text||colors_xml(&art)!=color_text{return None;}let cache=pkg.text(&parts.drawing.part)?;validate_v2_cache(&cache,&art)?;}else if version==3{if data_xml_v3(&art,&parts.drawing.rel_id)!=data||style_xml(&art)!=style_text||colors_xml(&art)!=color_text{return None;}let cache=pkg.text(&parts.drawing.part)?;validate_v3_cache(&cache,&art)?;}Some(art)
 }
 
 fn layout_xml(layout: Layout) -> String {
@@ -489,7 +519,16 @@ fn appearance(art:&SmartArt,i:usize) -> String {
     format!(r#"{fill}<a:ln w="12700"><a:solidFill>{color}</a:solidFill></a:ln>{shadow}"#)
 }
 
-fn data_xml(art: &SmartArt, drawing_rel: &str) -> String {
+fn layout_xml_v3(layout:Layout)->String{
+    let mut raw=layout_xml(layout).replace(V2_EXT_URI,V3_EXT_URI).replace("version=\"2\"","version=\"3\"");
+    if !raw.contains("cacheLayoutOnly"){
+        raw=raw.replace(&format!(r#"xmlns:dgm="{DGM}""#),&format!(r#"xmlns:dgm="{DGM}" xmlns:po="{V3_EXT_URI}""#));
+        raw=raw.replace("</dgm:layoutDef>",&format!(r#"<dgm:extLst><dgm:ext uri="{V3_EXT_URI}"><po:cacheLayoutOnly version="3" geometry="normalized-cache"/></dgm:ext></dgm:extLst></dgm:layoutDef>"#));
+    }
+    raw
+}
+
+fn data_xml_with_version(art:&SmartArt,drawing_rel:&str,version:&str,namespace:&str,include_routes:bool)->String{
     let mut points = String::from(r#"<dgm:pt modelId="0" type="doc"/>"#);
     for (i, node) in art.nodes.iter().enumerate() {
         points.push_str(&format!(
@@ -508,11 +547,21 @@ fn data_xml(art: &SmartArt, drawing_rel: &str) -> String {
     }
     let mut ext_nodes=String::new();for node in &art.nodes {let frame=node.frame.map(|f|format!(" x=\"{}\" y=\"{}\" w=\"{}\" h=\"{}\"",f.x,f.y,f.w,f.h)).unwrap_or_default();ext_nodes.push_str(&format!(r#"<po:node id="{}" modelId="{}"{}/>"#,node.id,stable_model_id(node.id),frame));}
     let explicit=art.connections.as_ref().map(|edges|format!(r#"<po:connections>{}</po:connections>"#,edges.iter().map(|e|format!(r#"<po:connection modelId="{}" source="{}" target="{}"/>"#,connection_model_id(*e),e.source,e.target)).collect::<String>())).unwrap_or_default();
+    let routes=if include_routes{routes_xml(&art.routes)}else{String::new()};
     format!(
-        r#"<dgm:dataModel xmlns:dgm="{DGM}" xmlns:a="{A}" xmlns:dsp="{DSP}" xmlns:po="{V2_EXT_URI}"><dgm:ptLst>{points}</dgm:ptLst><dgm:cxnLst>{connections}</dgm:cxnLst><dgm:extLst><a:ext uri="{DSP}"><dsp:dataModelExt relId="{drawing_rel}" minVer="{DGM}"/></a:ext><dgm:ext uri="{V2_EXT_URI}"><po:smartArt version="2" nextNodeId="{}">{ext_nodes}{explicit}</po:smartArt></dgm:ext></dgm:extLst></dgm:dataModel>"#,
+        r#"<dgm:dataModel xmlns:dgm="{DGM}" xmlns:a="{A}" xmlns:dsp="{DSP}" xmlns:po="{namespace}"><dgm:ptLst>{points}</dgm:ptLst><dgm:cxnLst>{connections}</dgm:cxnLst><dgm:extLst><a:ext uri="{DSP}"><dsp:dataModelExt relId="{drawing_rel}" minVer="{DGM}"/></a:ext><dgm:ext uri="{namespace}"><po:smartArt version="{version}" nextNodeId="{}">{ext_nodes}{explicit}{routes}</po:smartArt></dgm:ext></dgm:extLst></dgm:dataModel>"#,
         art.next_node_id
     )
 }
+
+fn data_xml(art:&SmartArt,drawing_rel:&str)->String{data_xml_with_version(art,drawing_rel,"2",V2_EXT_URI,false)}
+
+fn routes_xml(routes:&[ConnectionRoute])->String{
+    let entries=routes.iter().map(|route|format!(r#"<po:route source="{}" target="{}" axis="{}"/>"#,route.edge.source,route.edge.target,match route.axis{ElbowAxis::Horizontal=>"horizontal",ElbowAxis::Vertical=>"vertical"})).collect::<String>();
+    format!("<po:routes>{entries}</po:routes>")
+}
+
+fn data_xml_v3(art:&SmartArt,drawing_rel:&str)->String{data_xml_with_version(art,drawing_rel,"3",V3_EXT_URI,true)}
 
 fn style_xml(art:&SmartArt) -> String {
     format!(
@@ -531,6 +580,9 @@ fn emu(v: f32, extent: i64) -> i64 {
     (v.clamp(0., 1.) as f64 * extent.max(1) as f64).round() as i64
 }
 
+fn emu_v3(v:f32,extent:i64)->Option<i64>{if extent<=0||extent>MAX_V3_CACHE_EXTENT||!v.is_finite()||!(0.0..=1.0).contains(&v){return None;}let scaled=(v as f64)*(extent as f64);if !scaled.is_finite()||scaled<0.||scaled>extent as f64{return None;}let rounded=scaled.round();(rounded>=0.&&rounded<=extent as f64).then_some(rounded as i64)}
+fn emu_v3_f64(v:f64,extent:i64)->Option<i64>{if extent<=0||extent>MAX_V3_CACHE_EXTENT||!v.is_finite()||!(0.0..=1.0).contains(&v){return None;}let scaled=v*(extent as f64);if !scaled.is_finite()||scaled<0.||scaled>extent as f64{return None;}let rounded=scaled.round();(rounded>=0.&&rounded<=extent as f64).then_some(rounded as i64)}
+
 fn connection_model_id(edge:Connection)->String{let value=(u64::from(edge.source)<<32)|u64::from(edge.target);format!("{{00000000-0000-0000-{:04X}-{:012X}}}",(value>>48)as u16,value&0x0000_FFFF_FFFF_FFFF)}
 
 fn connector(id: usize,model_id:&str,from_id:usize,to_id:usize, from: (f32, f32), to: (f32, f32), width: i64, height: i64,color:&str) -> String {
@@ -545,24 +597,79 @@ fn connector(id: usize,model_id:&str,from_id:usize,to_id:usize, from: (f32, f32)
     )
 }
 
-fn node_shape(id: usize,model_id:&str, text: &str, (x, y, w, h): (f32, f32, f32, f32), width: i64, height: i64,art:&SmartArt,i:usize) -> String {
-    let (x, y, w, h) = (emu(x, width), emu(y, height), emu(w, width), emu(h, height));
+fn round_rect_site(frame:(f32,f32,f32,f32),idx:usize,width:i64,height:i64)->Option<(i64,i64)>{
+    let (x,right)=v3_frame_axis(frame.0,frame.2,width)?;let (y,bottom)=v3_frame_axis(frame.1,frame.3,height)?;let w=right.checked_sub(x)?;let h=bottom.checked_sub(y)?;
+    match idx{0=>Some((x.checked_add(w/2)?,y)),1=>Some((x,y.checked_add(h/2)?)),2=>Some((x.checked_add(w/2)?,bottom)),3=>Some((right,y.checked_add(h/2)?)),_=>None}
+}
+
+fn v3_frame_axis(start:f32,size:f32,total:i64)->Option<(i64,i64)>{
+    if !start.is_finite()||!size.is_finite()||start<0.||size<=0.||start+size>1.0{return None;}
+    let offset=emu_v3(start,total)?;let end=if start+size==1.0{total}else{offset.checked_add(emu_v3(size,total)?)?};
+    let extent=end.checked_sub(offset)?;contained_extent(offset,extent,total)?;Some((offset,end))
+}
+
+fn v3_frame_bounds(frame:(f32,f32,f32,f32),width:i64,height:i64)->Option<(i64,i64,i64,i64)>{
+    let (x,right)=v3_frame_axis(frame.0,frame.2,width)?;let (y,bottom)=v3_frame_axis(frame.1,frame.3,height)?;
+    Some((x,y,right.checked_sub(x)?,bottom.checked_sub(y)?))
+}
+
+fn route_point_near(a:(i64,i64),b:(i64,i64))->bool{a.0.abs_diff(b.0)<=MAX_ROUTE_SITE_SNAP_EMU as u64&&a.1.abs_diff(b.1)<=MAX_ROUTE_SITE_SNAP_EMU as u64}
+
+fn route_points_within_snap(model:&[(i64,i64)],cached:&[(i64,i64)])->bool{!model.is_empty()&&!cached.is_empty()&&model.iter().all(|point|cached.iter().any(|candidate|route_point_near(*point,*candidate)))&&cached.iter().all(|point|model.iter().any(|candidate|route_point_near(*point,*candidate)))}
+
+fn snapped_route_points(geometry:RoutedGeometry,start:(i64,i64),end:(i64,i64),width:i64,height:i64)->Result<Vec<(i64,i64)>,String>{
+    let model=geometry.points_f64().into_iter().map(|(x,y)|Some((emu_v3_f64(x,width)?,emu_v3_f64(y,height)?))).collect::<Option<Vec<_>>>().ok_or_else(||"SmartArt 路由几何超出 EMU 安全范围 / SmartArt route geometry exceeds the safe EMU range".to_string())?;
+    if model.is_empty(){return Err("SmartArt 连接路径不能为空 / SmartArt connector path cannot be empty".into());}
+    let points=geometry.integer_points(start,end).ok_or_else(||"SmartArt 路由中点溢出 / SmartArt route midpoint overflow".to_string())?;
+    if points.is_empty(){return Err("SmartArt 连接路径不能为空 / SmartArt connector path cannot be empty".into());}
+    if !route_points_within_snap(&model,&points){return Err("SmartArt 路由端口与共享路径相差超过 2 EMU / SmartArt route ports differ from the shared path by more than 2 EMU".into());}Ok(points)
+}
+
+fn cache_axis_bounds(min:i64,max:i64,total:i64)->Option<(i64,i64)>{if total<=0||min<0||max<min||max>total{return None;}let (offset,extent)=if min==max{if min<total{(min,1)}else{(min.checked_sub(1)?,1)}}else{(min,max.checked_sub(min)?)};contained_extent(offset,extent,total).map(|_|(offset,extent))}
+
+fn routed_connector(id:usize,model_id:&str,from_id:usize,to_id:usize,path:&[(f32,f32)],geometry:Option<RoutedGeometry>,sites:Option<((i64,i64),(i64,i64))>,width:i64,height:i64,color:&str)->Result<String,String>{
+    let (start_idx,end_idx)=geometry.map(|geometry|(geometry.source_site,geometry.target_site)).unwrap_or((0,0));
+    let mut points=match (geometry,sites){
+        (Some(geometry),Some((start,end)))=>snapped_route_points(geometry,start,end,width,height)?,
+        (Some(_),None)=>return Err("SmartArt 路由端口缺失 / SmartArt route ports are missing".into()),
+        (None,Some(_))=>return Err("SmartArt 直线连接不能有路由端口 / Straight SmartArt connectors cannot have route ports".into()),
+        (None,None)=>path.iter().map(|&(x,y)|Some((emu_v3(x,width)?,emu_v3(y,height)?))).collect::<Option<Vec<_>>>().ok_or_else(||"SmartArt 路由几何超出 EMU 安全范围 / SmartArt route geometry exceeds the safe EMU range".to_string())?,
+    };
+    if points.is_empty(){return Err("SmartArt 连接路径不能为空 / SmartArt connector path cannot be empty".into());}
+    points.dedup();let min_x=points.iter().map(|p|p.0).min().ok_or_else(||"SmartArt 连接路径不能为空 / SmartArt connector path cannot be empty".to_string())?;let max_x=points.iter().map(|p|p.0).max().unwrap();let min_y=points.iter().map(|p|p.1).min().unwrap();let max_y=points.iter().map(|p|p.1).max().unwrap();let (left,cx)=cache_axis_bounds(min_x,max_x,width).ok_or_else(||"SmartArt 连接缓存超出页面范围 / SmartArt connector cache exceeds the drawing bounds".to_string())?;let (top,cy)=cache_axis_bounds(min_y,max_y,height).ok_or_else(||"SmartArt 连接缓存超出页面范围 / SmartArt connector cache exceeds the drawing bounds".to_string())?;
+    let mut commands=String::new();for (index,(x,y)) in points.iter().enumerate(){let x=x.checked_sub(left).ok_or_else(||"SmartArt 连接缓存坐标溢出 / SmartArt connector cache coordinate overflow".to_string())?;let y=y.checked_sub(top).ok_or_else(||"SmartArt 连接缓存坐标溢出 / SmartArt connector cache coordinate overflow".to_string())?;if index==0{commands.push_str(&format!(r#"<a:moveTo><a:pt x="{x}" y="{y}"/></a:moveTo>"#));}else{commands.push_str(&format!(r#"<a:lnTo><a:pt x="{x}" y="{y}"/></a:lnTo>"#));}}
+    let visible=geometry.map(|geometry|geometry.points_f32().len()>1&&points.len()>1).unwrap_or(points.len()>1);
+    let line=if visible{format!(r#"<a:ln w="19050"><a:solidFill>{color}</a:solidFill></a:ln>"#)}else{r#"<a:ln><a:noFill/></a:ln>"#.into()};
+    Ok(format!(r#"<dsp:cxnSp modelId="{model_id}"><dsp:nvCxnSpPr><dsp:cNvPr id="{id}" name="Connector {id}"/><dsp:cNvCxnSpPr><a:stCxn id="{from_id}" idx="{start_idx}"/><a:endCxn id="{to_id}" idx="{end_idx}"/></dsp:cNvCxnSpPr><dsp:nvPr/></dsp:nvCxnSpPr><dsp:spPr><a:xfrm><a:off x="{left}" y="{top}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/><a:pathLst><a:path w="{cx}" h="{cy}" fill="none" stroke="1">{commands}</a:path></a:pathLst></a:custGeom>{line}</dsp:spPr></dsp:cxnSp>"#))
+}
+
+fn node_shape_emu(id:usize,model_id:&str,text:&str,(x,y,w,h):(i64,i64,i64,i64),art:&SmartArt,i:usize)->String{
     format!(
         r#"<dsp:sp modelId="{model_id}"><dsp:nvSpPr><dsp:cNvPr id="{id}" name="SmartArt Node {id}"/><dsp:cNvSpPr/><dsp:nvPr/></dsp:nvSpPr><dsp:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>{}</dsp:spPr><dsp:style><a:lnRef idx="2"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></dsp:style><dsp:txBody><a:bodyPr wrap="square" anchor="ctr" lIns="63500" tIns="25400" rIns="63500" bIns="25400"><a:spAutoFit/></a:bodyPr><a:lstStyle/><a:p><a:pPr algn="ctr"><a:buNone/></a:pPr><a:r><a:rPr lang="en-US" sz="1800"><a:solidFill>{}</a:solidFill></a:rPr><a:t>{}</a:t></a:r><a:endParaRPr lang="en-US"/></a:p></dsp:txBody></dsp:sp>"#,
         appearance(art,i),text_color(art,i),escape_text(text)
     )
 }
 
+fn node_shape(id:usize,model_id:&str,text:&str,frame:(f32,f32,f32,f32),width:i64,height:i64,art:&SmartArt,i:usize)->String{
+    let(x,y,w,h)=frame;node_shape_emu(id,model_id,text,(emu(x,width),emu(y,height),emu(w,width),emu(h,height)),art,i)
+}
+
+fn node_shape_v3(id:usize,model_id:&str,text:&str,frame:(f32,f32,f32,f32),width:i64,height:i64,art:&SmartArt,i:usize)->Result<String,String>{
+    let bounds=v3_frame_bounds(frame,width,height).ok_or_else(||"SmartArt 节点尺寸无效或小于一个 EMU / SmartArt node bounds are invalid or below one EMU".to_string())?;
+    Ok(node_shape_emu(id,model_id,text,bounds,art,i))
+}
+
 fn drawing_xml(art: &SmartArt, width: i64, height: i64) -> String {
     let boxes = art.boxes();
-    let edges=art.connectors();
+    let paths=art.connector_paths();
     let mut children = String::new();
     let edge_ids=art.edge_ids();let index_edges=art.edges();
     let node_shape_id=|index:usize|edge_ids.len()+2+index;
-    for (i,(((from,to),(source,target)),edge)) in edges.iter().zip(&index_edges).zip(&edge_ids).enumerate() {
-        children.push_str(&connector(i+2,&connection_model_id(*edge),node_shape_id(*source),node_shape_id(*target),*from,*to,width,height,&node_color(art,0)));
+    for (i,((edge,(source,target)),path)) in edge_ids.iter().zip(&index_edges).zip(&paths).enumerate() {
+        let (Some(from),Some(to))=(path.first().copied(),path.last().copied()) else{continue;};
+        children.push_str(&connector(i+2,&connection_model_id(*edge),node_shape_id(*source),node_shape_id(*target),from,to,width,height,&node_color(art,0)));
     }
-    let id = edges.len() + 2;
+    let id = edge_ids.len() + 2;
     for (i, node) in art.nodes.iter().enumerate() {
         if let Some(frame) = boxes.get(i) {
             children.push_str(&node_shape(id + i, &stable_model_id(node.id), &node.text, *frame, width, height,art,i));
@@ -573,6 +680,19 @@ fn drawing_xml(art: &SmartArt, width: i64, height: i64) -> String {
     )
 }
 
+fn drawing_xml_v3(art:&SmartArt,width:i64,height:i64)->Result<String,String>{
+    if width<=0||height<=0||width>MAX_V3_CACHE_EXTENT||height>MAX_V3_CACHE_EXTENT{return Err("SmartArt 缓存尺寸超出安全 EMU 范围 / SmartArt cache extent exceeds the safe EMU range".into());}
+    let boxes=art.boxes();let edges=art.edge_ids();let index_edges=art.edges();let paths=art.connector_paths();let node_shape_id=|index:usize|edges.len()+2+index;let mut children=String::new();
+    for (i,((edge,(source,target)),path)) in edges.iter().zip(&index_edges).zip(&paths).enumerate(){
+        let model_id=connection_model_id(*edge);let from_id=node_shape_id(*source);let to_id=node_shape_id(*target);
+        let (geometry,sites)=if let Some(route)=art.routes.iter().find(|route|route.edge==*edge){let geometry=art.routed_geometry(*edge,route.axis).ok_or_else(||"SmartArt 路由端点无效 / SmartArt route endpoints are invalid".to_string())?;let from=*boxes.get(*source).ok_or_else(||"SmartArt 源节点不存在 / SmartArt source node is missing".to_string())?;let to=*boxes.get(*target).ok_or_else(||"SmartArt 目标节点不存在 / SmartArt target node is missing".to_string())?;(Some(geometry),Some((round_rect_site(from,geometry.source_site,width,height).ok_or_else(||"SmartArt 源端口溢出 / SmartArt source port overflow".to_string())?,round_rect_site(to,geometry.target_site,width,height).ok_or_else(||"SmartArt 目标端口溢出 / SmartArt target port overflow".to_string())?)))}else{(None,None)};
+        children.push_str(&routed_connector(i+2,&model_id,from_id,to_id,path,geometry,sites,width,height,&node_color(art,0))?);
+    }
+    let id=edges.len()+2;
+    for (i,node) in art.nodes.iter().enumerate(){if let Some(frame)=boxes.get(i){children.push_str(&node_shape_v3(id+i,&stable_model_id(node.id),&node.text,*frame,width,height,art,i)?);}}
+    Ok(format!(r#"<dsp:drawing xmlns:dsp="{DSP}" xmlns:a="{A}"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="1" name=""/><dsp:cNvGrpSpPr/><dsp:nvPr/></dsp:nvGrpSpPr><dsp:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{width}" cy="{height}"/><a:chOff x="0" y="0"/><a:chExt cx="{width}" cy="{height}"/></a:xfrm></dsp:grpSpPr>{children}</dsp:spTree></dsp:drawing>"#))
+}
+
 struct GeneratedParts { data:String,layout:String,style:String,colors:String,drawing:String }
 
 fn generated_parts(art:&SmartArt,drawing_rel:&str,width:i64,height:i64)->Result<GeneratedParts,String>{
@@ -580,10 +700,12 @@ fn generated_parts(art:&SmartArt,drawing_rel:&str,width:i64,height:i64)->Result<
     if width<=0||height<=0{return Err("SmartArt drawing extent must be positive".into());}
     let text_bytes=art.nodes.iter().try_fold(0usize,|total,node|total.checked_add(node.text.len()).ok_or_else(||"SmartArt text size overflow".to_string()))?;
     if text_bytes>MAX_NATIVE_XML_BYTES{return Err("SmartArt node text exceeds the native XML size budget".into());}
-    for (x,y,w,h) in art.boxes(){let(x,y,w,h)=(emu(x,width),emu(y,height),emu(w,width),emu(h,height));if contained_extent(x,w,width).is_none()||contained_extent(y,h,height).is_none(){return Err("SmartArt node frame is outside the drawing extent or rounds below one EMU".into());}}
-    let generated=GeneratedParts{data:data_xml(art,drawing_rel),layout:layout_xml(art.layout),style:style_xml(art),colors:colors_xml(art),drawing:drawing_xml(art,width,height)};
+    if art.routes.is_empty(){for (x,y,w,h) in art.boxes(){let(x,y,w,h)=(emu(x,width),emu(y,height),emu(w,width),emu(h,height));if contained_extent(x,w,width).is_none()||contained_extent(y,h,height).is_none(){return Err("SmartArt node frame is outside the drawing extent or rounds below one EMU".into());}}}
+    else{if width>MAX_V3_CACHE_EXTENT||height>MAX_V3_CACHE_EXTENT{return Err("SmartArt 缓存尺寸超过安全 EMU 上限 / SmartArt cache extent exceeds the safe EMU limit".into());}for frame in art.boxes(){if v3_frame_bounds(frame,width,height).is_none(){return Err("SmartArt 节点尺寸无效或小于一个 EMU / SmartArt node bounds are invalid or below one EMU".into());}}}
+    let generated=if art.routes.is_empty(){GeneratedParts{data:data_xml(art,drawing_rel),layout:layout_xml(art.layout),style:style_xml(art),colors:colors_xml(art),drawing:drawing_xml(art,width,height)}}else{GeneratedParts{data:data_xml_v3(art,drawing_rel),layout:layout_xml_v3(art.layout),style:style_xml(art),colors:colors_xml(art),drawing:drawing_xml_v3(art,width,height)?}};
     for (name,raw) in [("data",generated.data.as_str()),("layout",generated.layout.as_str()),("style",generated.style.as_str()),("colors",generated.colors.as_str()),("drawing",generated.drawing.as_str())]{if raw.len()>MAX_NATIVE_XML_BYTES{return Err(format!("Generated SmartArt {name} XML exceeds the 1 MiB native limit"));}}
-    if !bounded_xml(&generated.data,"dgm:dataModel",&[("dgm",DGM),("a",A),("dsp",DSP),("po",V2_EXT_URI)],false,true){return Err("Generated SmartArt data XML exceeds native depth/node limits or is structurally invalid".into());}
+    let data_ns=if art.routes.is_empty(){&[("dgm",DGM),("a",A),("dsp",DSP),("po",V2_EXT_URI)][..]}else{&[("dgm",DGM),("a",A),("dsp",DSP),("po",V3_EXT_URI)][..]};
+    if !bounded_xml(&generated.data,"dgm:dataModel",data_ns,false,art.routes.is_empty()){return Err("Generated SmartArt data XML exceeds native depth/node limits or is structurally invalid".into());}
     if !bounded_xml(&generated.layout,"dgm:layoutDef",&[("dgm",DGM)],true,false){return Err("Generated SmartArt layout XML exceeds native depth/node limits or is structurally invalid".into());}
     if !bounded_xml(&generated.style,"dgm:styleDef",&[("dgm",DGM),("a",A)],false,false){return Err("Generated SmartArt style XML exceeds native depth/node limits or is structurally invalid".into());}
     if !bounded_xml(&generated.colors,"dgm:colorsDef",&[("dgm",DGM),("a",A)],false,false){return Err("Generated SmartArt color XML exceeds native depth/node limits or is structurally invalid".into());}
@@ -703,6 +825,73 @@ mod foreign_xml_scan_tests {
 #[cfg(test)]
 mod v2_model_tests {
     use super::*;
+
+    #[test]
+    fn v3_routes_serialize_the_shared_model_points_and_safe_degenerate_bounds(){
+        fn cached_path(raw:&str,edge:Connection)->Vec<(i64,i64)>{let root=xml::parse(raw).unwrap();let shape=root.child("spTree").unwrap().children.iter().find(|node|node.name=="cxnSp"&&node.attr("modelId")==Some(connection_model_id(edge).as_str())).unwrap();let xfrm=shape.child("spPr").unwrap().child("xfrm").unwrap();let off=xfrm.child("off").unwrap();let left=integer(off,"x").unwrap();let top=integer(off,"y").unwrap();shape.child("spPr").unwrap().child("custGeom").unwrap().child("pathLst").unwrap().child("path").unwrap().children.iter().map(|segment|{let point=segment.child("pt").unwrap();(left+integer(point,"x").unwrap(),top+integer(point,"y").unwrap())}).collect()}
+        fn verify(art:&SmartArt,width:i64,height:i64)->String{
+            let raw=drawing_xml_v3(art,width,height).unwrap();assert!(validate_v3_cache(&raw,art).is_some());let root=xml::parse(&raw).unwrap();
+            for edge in art.edge_ids(){let cached=cached_path(&raw,edge);if let Some(route)=art.routes.iter().find(|route|route.edge==edge){let geometry=art.routed_geometry(edge,route.axis).unwrap();let model=geometry.points_f64().into_iter().map(|(x,y)|(emu_v3_f64(x,width).unwrap(),emu_v3_f64(y,height).unwrap())).collect::<Vec<_>>();assert!(route_points_within_snap(&model,&cached),"route cache differs from shared f64 geometry: {model:?} vs {cached:?}");let boxes=art.boxes();let source=art.nodes.iter().position(|node|node.id==edge.source).unwrap();let target=art.nodes.iter().position(|node|node.id==edge.target).unwrap();let start=round_rect_site(boxes[source],geometry.source_site,width,height).unwrap();let end=round_rect_site(boxes[target],geometry.target_site,width,height).unwrap();assert_eq!(cached,geometry.integer_points(start,end).unwrap());assert_eq!(cached.first().copied(),Some(start));assert_eq!(cached.last().copied(),Some(end));let connector=root.child("spTree").unwrap().children.iter().find(|node|node.name=="cxnSp"&&node.attr("modelId")==Some(connection_model_id(edge).as_str())).unwrap();let cxn=connector.child("nvCxnSpPr").unwrap().child("cNvCxnSpPr").unwrap();assert_eq!(cxn.child("stCxn").unwrap().attr("idx").unwrap().parse::<usize>().unwrap(),geometry.source_site);assert_eq!(cxn.child("endCxn").unwrap().attr("idx").unwrap().parse::<usize>().unwrap(),geometry.target_site);}else{let paths=art.connector_paths();let path=&paths[art.edge_ids().iter().position(|candidate|*candidate==edge).unwrap()];let model=path.iter().map(|&(x,y)|(emu_v3(x,width).unwrap(),emu_v3(y,height).unwrap())).collect::<Vec<_>>();assert_eq!(cached,model);}for segment in cached.windows(2){assert!(segment[0].0==segment[1].0||segment[0].1==segment[1].1,"non-orthogonal segment {segment:?}");}}
+            raw
+        }
+        let (width,height)=(1001,1003);
+        let first=Connection{source:1,target:2};let second=Connection{source:2,target:1};
+        for layout in [Layout::Process,Layout::Hierarchy,Layout::Cycle,Layout::List,Layout::Grid,Layout::Radial,Layout::Pyramid]{let mut scaled=SmartArt::from_text(layout,"A\nB").unwrap();scaled.set_connections(Some(vec![first,second])).unwrap();scaled.set_node_frame(1,Frame::new(0.,0.,0.4,0.4)).unwrap();scaled.set_node_frame(2,Frame::new(0.6,0.6,0.4,0.4)).unwrap();scaled.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap();scaled.set_connection_route(second,Some(ElbowAxis::Vertical)).unwrap();for (width,height) in [(1001,1003),(1003,1001),(50_000_000,50_000_000),(MAX_V3_CACHE_EXTENT,MAX_V3_CACHE_EXTENT)]{verify(&scaled,width,height);}}
+        let mut art=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();art.set_connections(Some(vec![first,second])).unwrap();art.set_node_frame(1,Frame::new(0.,0.,0.4,0.4)).unwrap();art.set_node_frame(2,Frame::new(0.6,0.6,0.4,0.4)).unwrap();art.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap();art.set_connection_route(second,Some(ElbowAxis::Vertical)).unwrap();
+        for (width,height) in [(1001,1003),(1003,1001),(50_000_000,50_000_000),(MAX_V3_CACHE_EXTENT,MAX_V3_CACHE_EXTENT)]{verify(&art,width,height);}
+        for axis in [ElbowAxis::Horizontal,ElbowAxis::Vertical]{let mut bidirectional=art.clone();bidirectional.set_connection_route(first,Some(axis)).unwrap();bidirectional.set_connection_route(second,Some(axis)).unwrap();verify(&bidirectional,width,height);}
+        let mut same_horizontal=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();same_horizontal.set_connections(Some(vec![first,second])).unwrap();same_horizontal.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();same_horizontal.set_node_frame(2,Frame::new(0.6,0.1,0.2,0.2)).unwrap();same_horizontal.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap();same_horizontal.set_connection_route(second,Some(ElbowAxis::Horizontal)).unwrap();let raw=verify(&same_horizontal,width,height);assert_eq!(cached_path(&raw,first).len(),3,"same-axis middle bend should merge");
+        let mut same_vertical=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();same_vertical.set_connections(Some(vec![first,second])).unwrap();same_vertical.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();same_vertical.set_node_frame(2,Frame::new(0.1,0.6,0.2,0.2)).unwrap();same_vertical.set_connection_route(first,Some(ElbowAxis::Vertical)).unwrap();same_vertical.set_connection_route(second,Some(ElbowAxis::Vertical)).unwrap();let raw=verify(&same_vertical,width,height);assert_eq!(cached_path(&raw,first).len(),3,"same-axis middle bend should merge");
+        let mut merged=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();merged.set_connections(Some(vec![first])).unwrap();merged.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();merged.set_node_frame(2,Frame::new(0.3,0.5,0.2,0.2)).unwrap();merged.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap();let raw=verify(&merged,width,height);let merged_path=cached_path(&raw,first);assert_eq!(merged_path.len(),2,"touching horizontal ports should merge the horizontal bends");assert!(merged_path.iter().all(|point|point.0==merged_path[0].0));
+        let mut touching=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();touching.set_connections(Some(vec![first])).unwrap();touching.set_node_frame(1,Frame::new(0.1,0.2,0.2,0.2)).unwrap();touching.set_node_frame(2,Frame::new(0.3,0.2,0.2,0.2)).unwrap();touching.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap();let cache=verify(&touching,width,height);let geometry=touching.routed_geometry(first,ElbowAxis::Horizontal).unwrap();let boxes=touching.boxes();let start=round_rect_site(boxes[0],geometry.source_site,width,height).unwrap();let end=round_rect_site(boxes[1],geometry.target_site,width,height).unwrap();let points=cached_path(&cache,first);let model=geometry.points_f64().into_iter().map(|(x,y)|(emu_v3_f64(x,width).unwrap(),emu_v3_f64(y,height).unwrap())).collect::<Vec<_>>();assert_eq!(points,geometry.integer_points(start,end).unwrap());assert!(route_points_within_snap(&model,&points));assert_eq!(points.first().copied(),Some(start));assert_eq!(points.last().copied(),Some(end));let root=xml::parse(&cache).unwrap();let cxn=root.child("spTree").unwrap().children.iter().find(|node|node.name=="cxnSp").unwrap();assert!(cxn.child("spPr").unwrap().child("ln").unwrap().child("noFill").is_some());
+        let tiny=Connection{source:1,target:2};let mut collapsed=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();collapsed.set_connections(Some(vec![tiny])).unwrap();collapsed.set_node_frame(1,Frame::new(0.5,0.5,0.000000001,0.000000001)).unwrap();collapsed.set_node_frame(2,Frame::new(0.5,0.5,0.000000001,0.000000001)).unwrap();collapsed.set_connection_route(tiny,Some(ElbowAxis::Horizontal)).unwrap();let geometry=collapsed.routed_geometry(tiny,ElbowAxis::Horizontal).unwrap();assert_eq!(geometry.points_f32().len(),1);assert!(geometry.points_f64().iter().any(|point|*point!=geometry.points_f64()[0]));assert_eq!(collapsed.connector_paths()[0].len(),1);let cache=verify(&collapsed,MAX_V3_CACHE_EXTENT,MAX_V3_CACHE_EXTENT);let points=cached_path(&cache,tiny);let boxes=collapsed.boxes();let start=round_rect_site(boxes[0],geometry.source_site,MAX_V3_CACHE_EXTENT,MAX_V3_CACHE_EXTENT).unwrap();let end=round_rect_site(boxes[1],geometry.target_site,MAX_V3_CACHE_EXTENT,MAX_V3_CACHE_EXTENT).unwrap();assert_eq!(points,geometry.integer_points(start,end).unwrap());assert!(points.len()>1);let root=xml::parse(&cache).unwrap();let cxn=root.child("spTree").unwrap().children.iter().find(|node|node.name=="cxnSp").unwrap();assert!(cxn.child("spPr").unwrap().child("ln").unwrap().child("noFill").is_some());
+        let mut exact=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();exact.set_connections(Some(vec![first])).unwrap();exact.set_node_frame(1,Frame::new(0.125,0.2,0.25,0.2)).unwrap();exact.set_node_frame(2,Frame::new(0.375,0.2,0.25,0.2)).unwrap();exact.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap();let geometry=exact.routed_geometry(first,ElbowAxis::Horizontal).unwrap();assert!(geometry.points_f64().windows(2).all(|pair|pair[0]==pair[1]));let cache=verify(&exact,MAX_V3_CACHE_EXTENT,MAX_V3_CACHE_EXTENT);assert_eq!(cached_path(&cache,first).len(),1);let root=xml::parse(&cache).unwrap();let cxn=root.child("spTree").unwrap().children.iter().find(|node|node.name=="cxnSp").unwrap();assert!(cxn.child("spPr").unwrap().child("ln").unwrap().child("noFill").is_some());
+    }
+
+    #[test]
+    fn v3_round_rect_sites_cover_all_directions_and_id_ties(){
+        fn sites(art:&SmartArt,edge:Connection,axis:ElbowAxis)->(usize,usize){let geometry=art.routed_geometry(edge,axis).unwrap();(geometry.source_site,geometry.target_site)}
+        let mut art=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();let edge=Connection{source:1,target:2};
+        art.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();art.set_node_frame(2,Frame::new(0.6,0.6,0.2,0.2)).unwrap();assert_eq!(sites(&art,edge,ElbowAxis::Horizontal),(3,1));assert_eq!(sites(&art,edge,ElbowAxis::Vertical),(2,0));
+        art.set_node_frame(1,Frame::new(0.6,0.6,0.2,0.2)).unwrap();art.set_node_frame(2,Frame::new(0.1,0.1,0.2,0.2)).unwrap();assert_eq!(sites(&art,edge,ElbowAxis::Horizontal),(1,3));assert_eq!(sites(&art,edge,ElbowAxis::Vertical),(0,2));
+        art.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();art.set_node_frame(2,Frame::new(0.1,0.7,0.2,0.2)).unwrap();assert_eq!(sites(&art,edge,ElbowAxis::Horizontal),(3,1));assert_eq!(sites(&art,Connection{source:2,target:1},ElbowAxis::Horizontal),(1,3));
+        art.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();art.set_node_frame(2,Frame::new(0.7,0.1,0.2,0.2)).unwrap();assert_eq!(sites(&art,edge,ElbowAxis::Vertical),(2,0));assert_eq!(sites(&art,Connection{source:2,target:1},ElbowAxis::Vertical),(0,2));
+        let reverse=Connection{source:2,target:1};let mut near=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();near.set_connections(Some(vec![edge,reverse])).unwrap();near.set_node_frame(1,Frame::new(0.2,0.2,0.2,0.2)).unwrap();near.set_node_frame(2,Frame::new(0.20000003,0.20000003,0.2,0.2)).unwrap();near.set_connection_route(edge,Some(ElbowAxis::Horizontal)).unwrap();near.set_connection_route(reverse,Some(ElbowAxis::Horizontal)).unwrap();assert_eq!(sites(&near,edge,ElbowAxis::Horizontal),(3,1));assert_eq!(sites(&near,reverse,ElbowAxis::Horizontal),(1,3));near.set_connection_route(edge,Some(ElbowAxis::Vertical)).unwrap();near.set_connection_route(reverse,Some(ElbowAxis::Vertical)).unwrap();assert_eq!(sites(&near,edge,ElbowAxis::Vertical),(2,0));assert_eq!(sites(&near,reverse,ElbowAxis::Vertical),(0,2));
+    }
+
+    #[test]
+    fn v3_f32_collapsed_routes_keep_exact_ports_and_cache(){
+        fn cached_path(raw:&str,edge:Connection)->Vec<(i64,i64)>{let root=xml::parse(raw).unwrap();let shape=root.child("spTree").unwrap().children.iter().find(|node|node.name=="cxnSp"&&node.attr("modelId")==Some(connection_model_id(edge).as_str())).unwrap();let xfrm=shape.child("spPr").unwrap().child("xfrm").unwrap();let off=xfrm.child("off").unwrap();let left=integer(off,"x").unwrap();let top=integer(off,"y").unwrap();shape.child("spPr").unwrap().child("custGeom").unwrap().child("pathLst").unwrap().child("path").unwrap().children.iter().map(|segment|{let point=segment.child("pt").unwrap();(left+integer(point,"x").unwrap(),top+integer(point,"y").unwrap())}).collect()}
+        fn check(art:&SmartArt,edge:Connection,axis:ElbowAxis,width:i64,height:i64)->(String,Vec<(i64,i64)>){
+            let geometry=art.routed_geometry(edge,axis).unwrap();let boxes=art.boxes();let source=art.nodes.iter().position(|node|node.id==edge.source).unwrap();assert!(round_rect_site(boxes[source],geometry.source_site,width,height).is_some(),"source={:?} site={} size={width}x{height}",boxes[source],geometry.source_site);
+            let raw=drawing_xml_v3(art,width,height).unwrap_or_else(|error|panic!("{width}x{height} {axis:?} {edge:?}: {error}"));let geometry=art.routed_geometry(edge,axis).unwrap();let cached=cached_path(&raw,edge);let shared=geometry.points_f64().into_iter().map(|(x,y)|(emu_v3_f64(x,width).unwrap(),emu_v3_f64(y,height).unwrap())).collect::<Vec<_>>();assert!(route_points_within_snap(&shared,&cached));let boxes=art.boxes();let source=art.nodes.iter().position(|node|node.id==edge.source).unwrap();let target=art.nodes.iter().position(|node|node.id==edge.target).unwrap();let start=round_rect_site(boxes[source],geometry.source_site,width,height).unwrap();let end=round_rect_site(boxes[target],geometry.target_site,width,height).unwrap();assert_eq!(cached,geometry.integer_points(start,end).unwrap());assert_eq!(cached.first().copied(),Some(start));if cached.len()>1{assert_eq!(cached.last().copied(),Some(end));}for segment in cached.windows(2){assert!(segment[0].0==segment[1].0||segment[0].1==segment[1].1);}
+            let root=xml::parse(&raw).unwrap();let connector=root.child("spTree").unwrap().children.iter().find(|node|node.name=="cxnSp"&&node.attr("modelId")==Some(connection_model_id(edge).as_str())).unwrap();let cxn=connector.child("nvCxnSpPr").unwrap().child("cNvCxnSpPr").unwrap();assert_eq!(cxn.child("stCxn").unwrap().attr("idx").unwrap().parse::<usize>().unwrap(),geometry.source_site);assert_eq!(cxn.child("endCxn").unwrap().attr("idx").unwrap().parse::<usize>().unwrap(),geometry.target_site);let no_fill=connector.child("spPr").unwrap().child("ln").unwrap().child("noFill").is_some();assert_eq!(no_fill,geometry.points_f32().len()==1);(raw,cached)
+        }
+        fn save_twice(art:SmartArt,routes:&[(Connection,ElbowAxis)]){
+            fn snapshot(p:&crate::Presentation,id:u32)->Vec<Vec<u8>>{let shape=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let parts=shape.diagram_parts.as_ref().unwrap();[&parts.data,&parts.layout,&parts.quick_style,&parts.colors,&parts.drawing].iter().map(|part|p.pkg.get(&part.part).unwrap().to_vec()).collect()}
+            let frames=art.nodes.iter().filter_map(|node|node.frame.map(|frame|(node.id,frame))).collect::<Vec<_>>();let mut seed=art;seed.routes.clear();for node in &mut seed.nodes{node.frame=None;}let mut p=crate::Presentation::new();let id=p.add_smart_art(0,seed).unwrap();let shape=p.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap();shape.w=MAX_V3_CACHE_EXTENT;shape.h=MAX_V3_CACHE_EXTENT;for (node,frame) in frames{shape.smart_art.as_mut().unwrap().set_node_frame(node,frame).unwrap();}for &(edge,axis) in routes{shape.smart_art.as_mut().unwrap().set_connection_route(edge,Some(axis)).unwrap();}
+            let first_raw=p.save().unwrap();let mut first=crate::Presentation::open(&first_raw).unwrap();let shape=first.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let model=shape.smart_art.as_ref().unwrap();let parts=shape.diagram_parts.as_ref().unwrap();let cache=first.pkg.text(&parts.drawing.part).unwrap();assert!(validate_v3_cache(&cache,model).is_some());let root=xml::parse(&cache).unwrap();
+            for &(edge,axis) in routes{
+                let geometry=model.routed_geometry(edge,axis).unwrap();let boxes=model.boxes();let source=model.nodes.iter().position(|node|node.id==edge.source).unwrap();let target=model.nodes.iter().position(|node|node.id==edge.target).unwrap();let start=round_rect_site(boxes[source],geometry.source_site,MAX_V3_CACHE_EXTENT,MAX_V3_CACHE_EXTENT).unwrap();let end=round_rect_site(boxes[target],geometry.target_site,MAX_V3_CACHE_EXTENT,MAX_V3_CACHE_EXTENT).unwrap();let cached=cached_path(&cache,edge);let shared=geometry.points_f64().into_iter().map(|(x,y)|(emu_v3_f64(x,MAX_V3_CACHE_EXTENT).unwrap(),emu_v3_f64(y,MAX_V3_CACHE_EXTENT).unwrap())).collect::<Vec<_>>();
+                assert!(route_points_within_snap(&shared,&cached),"{edge:?} {axis:?} shared={shared:?} cached={cached:?} boxes={boxes:?}");assert_eq!(cached,geometry.integer_points(start,end).unwrap());assert_eq!(cached.first().copied(),Some(start));assert_eq!(cached.last().copied(),Some(end));for segment in cached.windows(2){assert!(segment[0].0==segment[1].0||segment[0].1==segment[1].1);}
+                let connector=root.child("spTree").unwrap().children.iter().find(|node|node.name=="cxnSp"&&node.attr("modelId")==Some(connection_model_id(edge).as_str())).unwrap();let cxn=connector.child("nvCxnSpPr").unwrap().child("cNvCxnSpPr").unwrap();assert_eq!(cxn.child("stCxn").unwrap().attr("idx").unwrap().parse::<usize>().unwrap(),geometry.source_site);assert_eq!(cxn.child("endCxn").unwrap().attr("idx").unwrap().parse::<usize>().unwrap(),geometry.target_site);assert!(connector.child("spPr").unwrap().child("ln").unwrap().child("noFill").is_some());
+            }
+            let first_parts=snapshot(&first,id);let second_raw=first.save().unwrap();let second=crate::Presentation::open(&second_raw).unwrap();assert_eq!(snapshot(&second,id),first_parts);
+        }
+        let edge=Connection{source:1,target:2};let mut touching=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();touching.set_connections(Some(vec![edge])).unwrap();touching.set_node_frame(1,Frame::new(0.1,0.2,0.2,0.2)).unwrap();touching.set_node_frame(2,Frame::new(0.3,0.2,0.2,0.2)).unwrap();touching.set_connection_route(edge,Some(ElbowAxis::Horizontal)).unwrap();
+        for (width,height) in [(1001,1003),(1003,1001),(50_000_000,50_000_000),(MAX_V3_CACHE_EXTENT,MAX_V3_CACHE_EXTENT)]{let(_,cached)=check(&touching,edge,ElbowAxis::Horizontal,width,height);if width==MAX_V3_CACHE_EXTENT{assert!(cached.len()>1);}}save_twice(touching.clone(),&[(edge,ElbowAxis::Horizontal)]);
+        let forward=edge;let reverse=Connection{source:2,target:1};let mut tiny=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();tiny.set_connections(Some(vec![forward,reverse])).unwrap();tiny.set_node_frame(1,Frame::new(0.5,0.5,0.00000001,0.00000001)).unwrap();tiny.set_node_frame(2,Frame::new(0.5,0.5,0.00000001,0.00000001)).unwrap();
+        for axis in [ElbowAxis::Horizontal,ElbowAxis::Vertical]{tiny.set_connection_route(forward,Some(axis)).unwrap();tiny.set_connection_route(reverse,Some(axis)).unwrap();for (width,height) in [(100_000_000,100_000_000),(200_000_000,200_000_000),(MAX_V3_CACHE_EXTENT,MAX_V3_CACHE_EXTENT)]{let(_,forward_cache)=check(&tiny,forward,axis,width,height);let(_,reverse_cache)=check(&tiny,reverse,axis,width,height);if width==MAX_V3_CACHE_EXTENT{assert!(forward_cache.len()>1);assert!(reverse_cache.len()>1);}}save_twice(tiny.clone(),&[(forward,axis),(reverse,axis)]);}
+    }
+
+    #[test]
+    fn process_18_node_horizontal_50m_route_saves_twice(){
+        fn cached_path(raw:&str,edge:Connection)->Vec<(i64,i64)>{let root=xml::parse(raw).unwrap();let shape=root.child("spTree").unwrap().children.iter().find(|node|node.name=="cxnSp"&&node.attr("modelId")==Some(connection_model_id(edge).as_str())).unwrap();let xfrm=shape.child("spPr").unwrap().child("xfrm").unwrap();let off=xfrm.child("off").unwrap();let left=integer(off,"x").unwrap();let top=integer(off,"y").unwrap();shape.child("spPr").unwrap().child("custGeom").unwrap().child("pathLst").unwrap().child("path").unwrap().children.iter().map(|segment|{let point=segment.child("pt").unwrap();(left+integer(point,"x").unwrap(),top+integer(point,"y").unwrap())}).collect()}
+        fn snapshot(p:&crate::Presentation,id:u32)->Vec<Vec<u8>>{let shape=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let parts=shape.diagram_parts.as_ref().unwrap();[&parts.data,&parts.layout,&parts.quick_style,&parts.colors,&parts.drawing].iter().map(|part|p.pkg.get(&part.part).unwrap().to_vec()).collect()}
+        let text=(1..=18).map(|id|format!("N{id}")).collect::<Vec<_>>().join("\n");let art=SmartArt::from_text(Layout::Process,&text).unwrap();let edge=Connection{source:12,target:13};let (width,height)=(50_000_000,50_000_000);let mut p=crate::Presentation::new();let id=p.add_smart_art(0,art).unwrap();let shape=p.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap();shape.w=width;shape.h=height;shape.smart_art.as_mut().unwrap().set_connection_route(edge,Some(ElbowAxis::Horizontal)).unwrap();
+        let first_raw=p.save().unwrap();let mut first=crate::Presentation::open(&first_raw).unwrap();let shape=first.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let geometry=shape.smart_art.as_ref().unwrap().routed_geometry(edge,ElbowAxis::Horizontal).unwrap();let parts=shape.diagram_parts.as_ref().unwrap();let cache=first.pkg.text(&parts.drawing.part).unwrap();let cached=cached_path(&cache,edge);let (source,target)=(shape.smart_art.as_ref().unwrap().nodes.iter().position(|node|node.id==edge.source).unwrap(),shape.smart_art.as_ref().unwrap().nodes.iter().position(|node|node.id==edge.target).unwrap());let boxes=shape.smart_art.as_ref().unwrap().boxes();let start=round_rect_site(boxes[source],geometry.source_site,width,height).unwrap();let end=round_rect_site(boxes[target],geometry.target_site,width,height).unwrap();let midpoint=start.0.checked_add(end.0).unwrap().checked_div(2).unwrap();assert_eq!((geometry.source_site,geometry.target_site),(3,1));assert_eq!(cached.first().copied(),Some(start));assert_eq!(cached.last().copied(),Some(end));assert!(cached.iter().all(|point|point.0==midpoint||*point==start||*point==end));for segment in cached.windows(2){assert!(segment[0].0==segment[1].0||segment[0].1==segment[1].1,"non-orthogonal segment {segment:?}");}
+        let shared=geometry.points_f64().into_iter().map(|(x,y)|(emu_v3_f64(x,width).unwrap(),emu_v3_f64(y,height).unwrap())).collect::<Vec<_>>();assert!(route_points_within_snap(&shared,&cached),"cache must remain within 2 EMU of shared f64 geometry");let first_parts=snapshot(&first,id);let second_raw=first.save().unwrap();let second=crate::Presentation::open(&second_raw).unwrap();assert_eq!(snapshot(&second,id),first_parts);assert_eq!(second.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().smart_art.as_ref().unwrap().routes,vec![ConnectionRoute{edge,axis:ElbowAxis::Horizontal}]);
+    }
 
     #[test]
     fn smartart_v2_generated_model_and_cache_stay_consistent(){
