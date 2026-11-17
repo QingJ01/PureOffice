@@ -40,6 +40,28 @@ fn presentation_open_round_trips_and_rejects_oversized_parts() {
     assert_eq!(oversized, before);
 }
 
+#[test]
+fn save_as_checks_content_types_after_applying_target_override() {
+    let mut presentation=Presentation::new();
+    let main=presentation.pkg.main_part().unwrap();
+    presentation.pkg.content_types.overrides.remove(&main);
+    let padding="pureoffice/test-padding".to_string();
+    presentation.pkg.content_types.overrides.insert(padding.clone(),String::new());
+    let limit=pureoffice_opc::ZipLimits::default().max_part_bytes as usize;
+    let target_len=limit-1;
+    let current_len=presentation.pkg.content_types.to_xml().len();
+    assert!(current_len<target_len);
+    presentation.pkg.content_types.overrides.insert(padding,"x".repeat(target_len-current_len));
+    assert_eq!(presentation.pkg.content_types.to_xml().len(),target_len);
+
+    let saved=presentation.save_as(pureoffice_opc::FileKind::Pptx);
+    if let Ok(bytes)=&saved {
+        assert!(matches!(pureoffice_opc::ValidatedZip::new(bytes),Err(pureoffice_opc::Error::Limit {kind:pureoffice_opc::LimitKind::PartBytes,..})));
+    }
+    assert!(saved.is_err(),"target content type must be included in checked serialization");
+    assert!(!presentation.pkg.content_types.overrides.contains_key(&main));
+}
+
 fn sample_chart() -> Chart {
     Chart {
         title: "Quarterly".into(),

@@ -267,6 +267,35 @@ impl Package {
         z.finish().map(|c| c.into_inner()).unwrap_or_default()
     }
 
+    /// Serialize and validate the ZIP structure and default declared-byte budgets.
+    ///
+    /// This does not decompress parts, verify their stored CRCs by reading, or validate XML or
+    /// document semantics. Use [`Package::read`] or [`Package::read_validated`] for bounded part
+    /// reads and actual size/CRC verification.
+    pub fn write_checked(&self) -> Result<Vec<u8>, Error> {
+        self.write_checked_with_limits(ZipLimits::default())
+    }
+
+    fn write_checked_with_limits(&self, limits: ZipLimits) -> Result<Vec<u8>, Error> {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+        let put = |z: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, name: &str, data: &[u8]| -> Result<(), Error> {
+            let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).unix_permissions(0o644);
+            z.start_file(name, options).map_err(|_| Error::Part(name.into()))?;
+            z.write_all(data).map_err(|_| Error::Part(name.into()))
+        };
+        put(&mut z, "[Content_Types].xml", self.content_types.to_xml().as_bytes())?;
+        for (name, data) in &self.parts {
+            put(&mut z, name, data)?;
+        }
+        let bytes = z.finish().map_err(|_| Error::NotZip)?.into_inner();
+        if limits == ZipLimits::default() {
+            let _ = ValidatedZip::new(&bytes)?;
+        } else {
+            let _ = ValidatedZip::with_limits(&bytes, limits)?;
+        }
+        Ok(bytes)
+    }
+
     pub fn get(&self, part: &str) -> Option<&[u8]> {
         let p = part.trim_start_matches('/');
         self.parts.iter().find(|(n, _)| n == p).map(|(_, b)| b.as_slice())
@@ -488,6 +517,47 @@ mod tests {
         assert_eq!(next_rel_id(&r), "rId2");
         assert_eq!(q.parts.iter().map(|p| &p.0).collect::<Vec<_>>(), p.parts.iter().map(|p| &p.0).collect::<Vec<_>>());
         assert_eq!(q.write(), bytes);
+    }
+
+    #[test]
+    fn checked_write_enforces_exact_and_plus_one_limits() {
+        fn expect_limit(result: Result<Vec<u8>, Error>, kind: LimitKind) {
+            assert!(matches!(result,Err(Error::Limit {kind:actual,..}) if actual==kind));
+        }
+
+        let empty=Package::new();
+        assert!(Package::read(&empty.write_checked().unwrap()).unwrap().parts.is_empty());
+
+        let mut p=Package::new();
+        p.put("tiny.bin",vec![1,2,3,4,5,6,7,8],Some("application/octet-stream"));
+        let unchecked=p.write();
+        let eocd=unchecked.windows(4).rposition(|w|w==b"PK\x05\x06").unwrap();
+        let central=u32::from_le_bytes(unchecked[eocd+12..eocd+16].try_into().unwrap()) as u64;
+        let entries=u16::from_le_bytes(unchecked[eocd+10..eocd+12].try_into().unwrap()) as u64;
+        let content_types=p.content_types.to_xml().len() as u64;
+        let part=8u64;
+        let exact=ZipLimits {
+            max_input_bytes:unchecked.len() as u64,
+            max_entries:entries,
+            max_central_directory_bytes:central,
+            max_part_bytes:content_types.max(part),
+            max_total_expanded_bytes:content_types+part,
+        };
+        assert!(p.write_checked_with_limits(exact).is_ok());
+
+        let mut limits=exact;limits.max_input_bytes-=1;
+        expect_limit(p.write_checked_with_limits(limits),LimitKind::InputBytes);
+        let mut limits=exact;limits.max_entries-=1;
+        expect_limit(p.write_checked_with_limits(limits),LimitKind::Entries);
+        let mut limits=exact;limits.max_central_directory_bytes-=1;
+        expect_limit(p.write_checked_with_limits(limits),LimitKind::CentralDirectoryBytes);
+        let mut limits=exact;limits.max_part_bytes-=1;
+        expect_limit(p.write_checked_with_limits(limits),LimitKind::PartBytes);
+        let mut limits=exact;limits.max_total_expanded_bytes-=1;
+        expect_limit(p.write_checked_with_limits(limits),LimitKind::TotalExpandedBytes);
+
+        let checked=p.write_checked().unwrap();
+        assert_eq!(Package::read(&checked).unwrap().get("tiny.bin"),Some(&[1,2,3,4,5,6,7,8][..]));
     }
 
     #[test]

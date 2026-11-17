@@ -899,23 +899,29 @@ impl Presentation {
             self.write_order();
             self.order_dirty = false;
         }
-        Ok(self.pkg.write())
+        self.pkg.write_checked().map_err(|error|error.to_string())
     }
 
     /// Save to a supported presentation format, normalizing the main content type.
     pub fn save_as(&mut self, kind: FileKind) -> Result<Vec<u8>, String> {
         if let Some(e)=self.compatibility_report(kind).error() {return Err(e);}
         let content_type = match kind {
-            FileKind::Pptx => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"),
-            FileKind::Pptm => Some("application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"),
-            FileKind::Potx => Some("application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"),
-            FileKind::Ppsx => Some("application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml"),
+            FileKind::Pptx => "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+            FileKind::Pptm => "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
+            FileKind::Potx => "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
+            FileKind::Ppsx => "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
             FileKind::Ppt => {let bytes=ppt::export(self);ppt::validate_export(&bytes)?;return Ok(bytes);}
             _ => return Err(format!("Unsupported presentation output format: .{}", kind.ext())),
         };
-        self.save()?;
-        if let Some(content_type) = content_type { self.pkg.content_types.overrides.insert(self.main.clone(), content_type.into()); }
-        Ok(self.pkg.write())
+        let previous=self.pkg.content_types.overrides.insert(self.main.clone(),content_type.into());
+        match self.save() {
+            Ok(bytes)=>Ok(bytes),
+            Err(error)=>{
+                if let Some(previous)=previous { self.pkg.content_types.overrides.insert(self.main.clone(),previous); }
+                else { self.pkg.content_types.overrides.remove(&self.main); }
+                Err(error)
+            }
+        }
     }
 
     /// Write slide `ix`'s notes: replace the body text of its notes page,
