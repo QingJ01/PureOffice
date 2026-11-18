@@ -135,8 +135,139 @@ pub fn has_cfb_signature(path: &Path) -> io::Result<bool> {
     Ok(file.read(&mut signature)? == signature.len() && &signature == CFB_SIGNATURE)
 }
 
+fn read_prefix(reader:&mut impl Read,prefix:&mut [u8])->io::Result<usize> {
+    let mut filled=0;
+    while filled<prefix.len() {
+        match reader.read(&mut prefix[filled..]) {
+            Ok(0)=>break,
+            Ok(read)=>filled+=read,
+            Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
+            Err(error)=>return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+fn zip_input_limit_error(limit:u64,actual:u64)->io::Error {
+    io::Error::new(io::ErrorKind::InvalidData,pureoffice_opc::Error::Limit {
+        kind:pureoffice_opc::LimitKind::InputBytes,limit,actual,
+    })
+}
+
+fn bounded_growth_target(current:usize,required:usize,limit:usize)->Option<usize> {
+    if required>limit { return None; }
+    let doubled=current.checked_mul(2).unwrap_or(limit).min(limit);
+    Some(required.max(doubled).min(limit))
+}
+
+fn reserve_bounded(bytes:&mut Vec<u8>,required:usize,limit:usize)->io::Result<()> {
+    if bytes.capacity()>=required { return Ok(()); }
+    let target=bounded_growth_target(bytes.capacity(),required,limit).ok_or_else(||io::Error::new(io::ErrorKind::InvalidData,"buffer capacity limit exceeded"))?;
+    let additional=target.checked_sub(bytes.len()).ok_or_else(||io::Error::other("invalid buffer capacity target"))?;
+    bytes.try_reserve_exact(additional).map_err(io::Error::other)
+}
+
+fn append_zip_bytes(bytes:&mut Vec<u8>,input:&[u8],limit:u64)->io::Result<()> {
+    let required=bytes.len().checked_add(input.len()).ok_or_else(||io::Error::other("ZIP input length overflow"))?;
+    let required_u64=u64::try_from(required).map_err(io::Error::other)?;
+    if required_u64>limit { return Err(zip_input_limit_error(limit,required_u64)); }
+    let capacity_limit=usize::try_from(limit).unwrap_or(usize::MAX);
+    reserve_bounded(bytes,required,capacity_limit)?;
+    bytes.extend_from_slice(input);
+    Ok(())
+}
+
+fn read_zip_remainder(reader:&mut impl Read,bytes:&mut Vec<u8>,limit:u64)->io::Result<()> {
+    let mut buffer=[0u8;8192];
+    loop {
+        let length=u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        let remaining=limit.checked_sub(length).ok_or_else(||zip_input_limit_error(limit,length))?;
+        let read_limit=remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+        let read=match reader.read(&mut buffer[..read_limit]) {
+            Ok(read)=>read,
+            Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
+            Err(error)=>return Err(error),
+        };
+        if read==0 { break; }
+        if read as u64>remaining {
+            let allowed=usize::try_from(remaining).map_err(io::Error::other)?;
+            append_zip_bytes(bytes,&buffer[..allowed],limit)?;
+            return Err(zip_input_limit_error(limit,limit.saturating_add(1)));
+        }
+        append_zip_bytes(bytes,&buffer[..read],limit)?;
+    }
+    Ok(())
+}
+
+fn read_zip_bounded(reader:&mut impl Read,prefix:&[u8],limit:u64,metadata_len:io::Result<u64>)->io::Result<Vec<u8>> {
+    let metadata_len=metadata_len?;
+    if metadata_len>limit { return Err(zip_input_limit_error(limit,metadata_len)); }
+    let prefix_len=u64::try_from(prefix.len()).map_err(io::Error::other)?;
+    if prefix_len>limit { return Err(zip_input_limit_error(limit,prefix_len)); }
+    let mut bytes=Vec::new();
+    append_zip_bytes(&mut bytes,prefix,limit)?;
+    read_zip_remainder(reader,&mut bytes,limit)?;
+    Ok(bytes)
+}
+
+fn read_header(reader:&mut impl Read,prefix:&[u8],limit:usize)->io::Result<Vec<u8>> {
+    let mut bytes=Vec::new();
+    let prefix=&prefix[..prefix.len().min(limit)];
+    reserve_bounded(&mut bytes,prefix.len(),limit)?;
+    bytes.extend_from_slice(prefix);
+    let mut buffer=[0u8;8192];
+    while bytes.len()<limit {
+        let read_limit=(limit-bytes.len()).min(buffer.len());
+        let read=match reader.read(&mut buffer[..read_limit]) {
+            Ok(read)=>read,
+            Err(error) if error.kind()==io::ErrorKind::Interrupted=>continue,
+            Err(error)=>return Err(error),
+        };
+        if read==0 { break; }
+        let required=bytes.len().checked_add(read).ok_or_else(||io::Error::other("header length overflow"))?;
+        reserve_bounded(&mut bytes,required,limit)?;
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    Ok(bytes)
+}
+
+fn read_all_from_prefix(reader:&mut impl Read,prefix:&[u8])->io::Result<Vec<u8>> {
+    let mut bytes=Vec::new();
+    bytes.extend_from_slice(prefix);
+    reader.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn probe(path:&Path)->io::Result<(pureoffice_opc::FileKind,Option<OpenedBytes>)> {
+    let mut file=File::open(path)?;
+    let mut prefix=[0u8;4];
+    let prefix_len=read_prefix(&mut file,&mut prefix)?;
+    let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("");
+    if pureoffice_opc::is_zip_prefix(&prefix[..prefix_len]) {
+        let limit=pureoffice_opc::ZipLimits::default().max_input_bytes;
+        let metadata_len=file.metadata().map(|metadata|metadata.len());
+        let bytes=read_zip_bounded(&mut file,&prefix[..prefix_len],limit,metadata_len)?;
+        let kind=pureoffice_opc::sniff(&bytes,ext);
+        return Ok((kind,Some(OpenedBytes {bytes:Arc::new(bytes),protected_origin:None,kind:Some(kind)})));
+    }
+    let header=read_header(&mut file,&prefix[..prefix_len],1<<20)?;
+    Ok((pureoffice_opc::sniff(&header,ext),None))
+}
+
 pub fn read(path: &Path) -> io::Result<OpenedBytes> {
-    std::fs::read(path).map(|bytes| OpenedBytes { bytes: Arc::new(bytes), protected_origin: None, kind: None })
+    let mut file=File::open(path)?;
+    let mut prefix=[0u8;4];
+    let prefix_len=read_prefix(&mut file,&mut prefix)?;
+    let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("");
+    if pureoffice_opc::is_zip_prefix(&prefix[..prefix_len]) {
+        let limit=pureoffice_opc::ZipLimits::default().max_input_bytes;
+        let metadata_len=file.metadata().map(|metadata|metadata.len());
+        let bytes=read_zip_bounded(&mut file,&prefix[..prefix_len],limit,metadata_len)?;
+        let kind=pureoffice_opc::sniff(&bytes,ext);
+        return Ok(OpenedBytes {bytes:Arc::new(bytes),protected_origin:None,kind:Some(kind)});
+    }
+    let bytes=read_all_from_prefix(&mut file,&prefix[..prefix_len])?;
+    Ok(OpenedBytes {bytes:Arc::new(bytes),protected_origin:None,kind:None})
 }
 
 /// Read only CFB containers on the worker that probes an open path. The
@@ -186,10 +317,208 @@ pub fn opened_note() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+    use std::io::Read;
+    use std::io::Write;
 
     struct Temp(PathBuf);
     impl Temp { fn new() -> Self { Self(std::env::temp_dir().join(format!("pureoffice-crypt-{}", uuid::Uuid::new_v4()))) } }
     impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    struct ScriptedReader {
+        bytes:Vec<u8>,
+        offset:usize,
+        max_chunk:usize,
+        interrupt_once:bool,
+        interruptions:usize,
+        fail_at:Option<usize>,
+        requests:Vec<(usize,usize)>,
+    }
+
+    impl ScriptedReader {
+        fn new(bytes:Vec<u8>,max_chunk:usize,interrupt_once:bool,fail_at:Option<usize>)->Self {
+            Self {bytes,offset:0,max_chunk,interrupt_once,interruptions:0,fail_at,requests:Vec::new()}
+        }
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self,buffer:&mut [u8])->io::Result<usize> {
+            self.requests.push((buffer.len(),self.offset));
+            if self.interrupt_once {
+                self.interrupt_once=false;
+                self.interruptions+=1;
+                return Err(io::Error::new(io::ErrorKind::Interrupted,"injected interruption"));
+            }
+            if self.fail_at.is_some_and(|offset|self.offset>=offset) {
+                return Err(io::Error::other("injected read failure"));
+            }
+            if self.offset==self.bytes.len() { return Ok(0); }
+            let available=self.bytes.len()-self.offset;
+            let before_error=self.fail_at.map_or(usize::MAX,|offset|offset.saturating_sub(self.offset));
+            let read=buffer.len().min(self.max_chunk).min(available).min(before_error);
+            if read==0 { return Err(io::Error::other("injected read failure")); }
+            buffer[..read].copy_from_slice(&self.bytes[self.offset..self.offset+read]);
+            self.offset+=read;
+            Ok(read)
+        }
+    }
+
+    fn input_limit(error:&io::Error)->Option<(u64,u64)> {
+        match error.get_ref().and_then(|source|source.downcast_ref::<pureoffice_opc::Error>()) {
+            Some(pureoffice_opc::Error::Limit {kind:pureoffice_opc::LimitKind::InputBytes,limit,actual})=>Some((*limit,*actual)),
+            _=>None,
+        }
+    }
+
+    #[test]
+    fn zip_reader_accepts_exact_limit_and_rejects_one_extra_byte() {
+        let exact=b"PK\x03\x04body";
+        let limit=exact.len() as u64;
+        let mut reader=Cursor::new(&exact[4..]);
+        let bytes=read_zip_bounded(&mut reader,&exact[..4],limit,Ok(limit)).unwrap();
+        assert_eq!(bytes.as_slice(),exact);
+
+        let over=b"PK\x03\x04body!";
+        let mut reader=Cursor::new(&over[4..]);
+        let Err(error)=read_zip_bounded(&mut reader,&over[..4],limit,Ok(limit)) else { panic!("ZIP one byte over the limit was accepted"); };
+        assert_eq!(input_limit(&error),Some((limit,limit+1)));
+        assert_eq!(reader.position(),limit-4+1);
+    }
+
+    #[test]
+    fn zip_reader_retries_interrupted_short_reads_and_bounds_each_read() {
+        let source=b"PK\x03\x04short reads are ordinary";
+        let limit=source.len() as u64;
+        let mut reader=ScriptedReader::new(source.to_vec(),2,true,None);
+        let mut prefix=[0;4];
+        let prefix_len=read_prefix(&mut reader,&mut prefix).unwrap();
+        assert_eq!(prefix_len,4);
+        let bytes=read_zip_bounded(&mut reader,&prefix[..prefix_len],limit,Ok(limit)).unwrap();
+        assert_eq!(bytes.as_slice(),source);
+        assert_eq!(reader.interruptions,1);
+        assert!(reader.requests.iter().filter(|(_,offset)|*offset>=4).all(|(requested,offset)|*requested<=((limit-*offset as u64+1).min(8192)) as usize));
+        assert!(reader.offset as u64<=limit);
+
+        let mut body_reader=ScriptedReader::new(source[4..].to_vec(),2,true,None);
+        let mut bytes=source[..4].to_vec();
+        read_zip_remainder(&mut body_reader,&mut bytes,limit).unwrap();
+        assert_eq!(bytes.as_slice(),source);
+        assert_eq!(body_reader.interruptions,1);
+        assert_eq!(body_reader.requests[0].1,0);
+        assert!(body_reader.offset as u64<=limit-4);
+    }
+
+    #[test]
+    fn zip_reader_propagates_prefix_metadata_and_body_errors() {
+        let mut prefix_reader=ScriptedReader::new(Vec::new(),1,false,Some(0));
+        let mut prefix=[0;4];
+        let Err(prefix_error)=read_prefix(&mut prefix_reader,&mut prefix) else { panic!("prefix read error was swallowed"); };
+        assert_eq!(prefix_error.kind(),io::ErrorKind::Other);
+
+        let mut metadata_reader=Cursor::new(b"body");
+        let metadata_error=io::Error::new(io::ErrorKind::PermissionDenied,"injected metadata error");
+        let Err(error)=read_zip_bounded(&mut metadata_reader,b"PK\x03\x04",32,Err(metadata_error)) else { panic!("metadata error was swallowed"); };
+        assert_eq!(error.kind(),io::ErrorKind::PermissionDenied);
+        assert_eq!(metadata_reader.position(),0);
+
+        let mut body_reader=ScriptedReader::new(b"body".to_vec(),2,false,Some(2));
+        let mut bytes=b"PK\x03\x04".to_vec();
+        let Err(body_error)=read_zip_remainder(&mut body_reader,&mut bytes,32) else { panic!("body read error was swallowed"); };
+        assert_eq!(body_error.kind(),io::ErrorKind::Other);
+        assert_eq!(bytes.as_slice(),b"PK\x03\x04bo");
+    }
+
+    #[test]
+    fn zip_reader_allows_metadata_length_mismatches_within_actual_budget() {
+        let source=b"PK\x03\x04body";
+        for metadata_len in [Ok(1),Ok(16)] {
+            let mut reader=Cursor::new(&source[4..]);
+            let bytes=read_zip_bounded(&mut reader,&source[..4],16,metadata_len).unwrap();
+            assert_eq!(bytes.as_slice(),source);
+        }
+        let mut reader=Cursor::new(b"body");
+        let Err(error)=read_zip_bounded(&mut reader,b"PK\x03\x04",8,Ok(9)) else { panic!("oversized metadata was not rejected"); };
+        assert_eq!(input_limit(&error),Some((8,9)));
+        assert_eq!(reader.position(),0);
+    }
+
+    #[test]
+    fn zip_reader_bounds_growth_and_does_not_append_the_probe_byte() {
+        assert_eq!(bounded_growth_target(0,4,16),Some(4));
+        assert_eq!(bounded_growth_target(4,5,16),Some(8));
+        assert_eq!(bounded_growth_target(8,15,16),Some(16));
+        assert_eq!(bounded_growth_target(8,17,16),None);
+        let mut already_reserved=Vec::with_capacity(16);
+        let capacity=already_reserved.capacity();
+        reserve_bounded(&mut already_reserved,8,16).unwrap();
+        assert_eq!(already_reserved.capacity(),capacity);
+
+        let limit=8;
+        let mut bytes=b"PK\x03\x04".to_vec();
+        let mut reader=ScriptedReader::new(b"body!".to_vec(),8192,false,None);
+        let Err(error)=read_zip_remainder(&mut reader,&mut bytes,limit) else { panic!("over-limit probe was accepted"); };
+        assert_eq!(input_limit(&error),Some((limit,limit+1)));
+        assert_eq!(bytes.as_slice(),b"PK\x03\x04body");
+        assert_eq!(reader.offset,5);
+        assert!(reader.requests.iter().all(|(requested,_)|*requested<=5));
+    }
+
+    #[test]
+    fn probe_uses_only_three_zip_signatures_and_ignores_extensions() {
+        let dir=Temp::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        for (index,magic) in [b"PK\x03\x04".as_slice(),b"PK\x05\x06".as_slice(),b"PK\x06\x06".as_slice()].into_iter().enumerate() {
+            let path=dir.0.join(format!("renamed-{index}.txt"));
+            let mut source=magic.to_vec();
+            source.extend_from_slice(b"not a complete archive");
+            std::fs::write(&path,&source).unwrap();
+            let (kind,opened)=probe(&path).unwrap();
+            let Some(opened)=opened else { panic!("ZIP signature was treated as plain input"); };
+            assert_eq!(opened.kind,Some(kind));
+            assert_eq!(opened.bytes.as_slice(),source.as_slice());
+            assert_eq!(kind,pureoffice_opc::sniff(&source,"txt"));
+        }
+
+        let path=dir.0.join("not-a-zip.txt");
+        let source=b"PK\x01\x02ordinary bytes beyond the ZIP test limit";
+        std::fs::write(&path,source).unwrap();
+        let (kind,opened)=probe(&path).unwrap();
+        assert_eq!(kind,pureoffice_opc::FileKind::Txt);
+        assert!(opened.is_none());
+        let opened=read(&path).unwrap();
+        assert_eq!(opened.bytes.as_slice(),source);
+        assert!(opened.bytes.len()>8);
+
+        for (index,prefix) in [&b"P"[..],&b"PK"[..],&b"PK\x03"[..]].into_iter().enumerate() {
+            let path=dir.0.join(format!("short-prefix-{index}.txt"));
+            std::fs::write(&path,prefix).unwrap();
+            let (kind,opened)=probe(&path).unwrap();
+            assert_eq!(kind,pureoffice_opc::sniff(prefix,"txt"));
+            assert!(opened.is_none());
+            assert_eq!(read(&path).unwrap().bytes.as_slice(),prefix);
+        }
+
+        let empty=dir.0.join("empty.txt");
+        std::fs::write(&empty,b"").unwrap();
+        let (kind,opened)=probe(&empty).unwrap();
+        assert_eq!(kind,pureoffice_opc::FileKind::Txt);
+        assert!(opened.is_none());
+        assert!(read(&empty).unwrap().bytes.is_empty());
+    }
+
+    #[test]
+    fn nonzip_header_is_bounded_but_full_read_keeps_the_prefix_and_has_no_zip_limit() {
+        let source=b"PK\x01\x02bytes beyond the header bound";
+        let mut header_reader=Cursor::new(&source[4..]);
+        let header=read_header(&mut header_reader,&source[..4],8).unwrap();
+        assert_eq!(header.as_slice(),&source[..8]);
+        assert_eq!(header_reader.position(),4);
+
+        let mut full_reader=Cursor::new(&source[4..]);
+        let full=read_all_from_prefix(&mut full_reader,&source[..4]).unwrap();
+        assert_eq!(full.as_slice(),source);
+        assert!(full.len()>8);
+    }
 
     #[test]
     fn file_identity_matches_the_open_file_and_rejects_a_distinct_file() {
@@ -284,5 +613,18 @@ mod tests {
         std::fs::write(&path,CFB_SIGNATURE).unwrap();
         let cancelled=AtomicBool::new(true);
         assert_eq!(encrypted_candidate_cancellable(&path,&cancelled).unwrap_err().kind(),io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn read_rejects_zip_over_default_input_limit() {
+        let dir=Temp::new(); std::fs::create_dir_all(&dir.0).unwrap();
+        let path=dir.0.join("oversized.docx");
+        let mut file=File::create(&path).unwrap();
+        file.write_all(b"PK\x03\x04").unwrap();
+        file.set_len(pureoffice_opc::ZipLimits::default().max_input_bytes+1).unwrap();
+        drop(file);
+        let Err(error)=read(&path) else { panic!("ZIP input over the default budget was accepted"); };
+        let limit=pureoffice_opc::ZipLimits::default().max_input_bytes;
+        assert_eq!(input_limit(&error),Some((limit,limit+1)));
     }
 }

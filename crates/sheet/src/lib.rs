@@ -40,7 +40,7 @@ pub struct CfEdit {
     pub format: calc::types::Dxf,
     pub stop_if_true: bool,
 }
-use pureoffice_opc::{FileKind, Package};
+use pureoffice_opc::{FileKind, Package, ValidatedZip};
 use std::collections::{HashMap, HashSet};
 
 /// IronCalc keeps `&'a str` ids for its language tables; ours live forever.
@@ -110,12 +110,13 @@ impl Workbook {
         use FileKind::*;
         match kind {
             Xlsx | Xlsm | Xltx => {
-                let mut pkg = Package::read(bytes).map_err(|e| Error::Corrupt(e.to_string()))?;
+                let input = ValidatedZip::new(bytes).map_err(|e| Error::Corrupt(e.to_string()))?;
+                let mut pkg = Package::read_validated(&input).map_err(|e| Error::Corrupt(e.to_string()))?;
                 let date1904 = date_system::validate(&pkg)?;
                 if date1904 {
                     date_system::clear_flag(&mut pkg)?;
                 }
-                let mut wb = ironcalc::import::load_from_xlsx_bytes(bytes, name, LOCALE, TZ).map_err(|e| Error::Corrupt(e.to_string()))?;
+                let mut wb = ironcalc::import::load_from_xlsx_bytes(input.as_bytes(), name, LOCALE, TZ).map_err(|e| Error::Corrupt(e.to_string()))?;
                 preserve::restore_border_styles(&pkg, &mut wb)?;
                 preserve::restore_cf_styles(&pkg, &mut wb)?;
                 preserve::restore_print_name_unions(&pkg, &mut wb)?;
@@ -795,6 +796,43 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
 mod tests {
     use super::*;
 
+    fn end_of_central_directory(bytes: &[u8]) -> usize {
+        bytes.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap()
+    }
+
+    fn entry_data_offset(bytes: &[u8], name: &[u8]) -> usize {
+        let eocd = end_of_central_directory(bytes);
+        let mut pos = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(bytes[eocd + 10..eocd + 12].try_into().unwrap());
+        for _ in 0..count {
+            assert_eq!(&bytes[pos..pos + 4], b"PK\x01\x02");
+            let name_len = u16::from_le_bytes(bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
+            let extra_len = u16::from_le_bytes(bytes[pos + 30..pos + 32].try_into().unwrap()) as usize;
+            let comment_len = u16::from_le_bytes(bytes[pos + 32..pos + 34].try_into().unwrap()) as usize;
+            if &bytes[pos + 46..pos + 46 + name_len] == name {
+                let local = u32::from_le_bytes(bytes[pos + 42..pos + 46].try_into().unwrap()) as usize;
+                let local_name_len = u16::from_le_bytes(bytes[local + 26..local + 28].try_into().unwrap()) as usize;
+                let local_extra_len = u16::from_le_bytes(bytes[local + 28..local + 30].try_into().unwrap()) as usize;
+                return local + 30 + local_name_len + local_extra_len;
+            }
+            pos += 46 + name_len + extra_len + comment_len;
+        }
+        panic!("missing ZIP entry {}", String::from_utf8_lossy(name));
+    }
+
+    fn with_comment(mut bytes: Vec<u8>, comment: &[u8]) -> Vec<u8> {
+        let eocd = end_of_central_directory(&bytes);
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(comment);
+        bytes
+    }
+
+    fn with_ambiguous_eocd(bytes: Vec<u8>) -> Vec<u8> {
+        let mut fake = [0u8; 22];
+        fake[..4].copy_from_slice(b"PK\x05\x06");
+        with_comment(bytes, &fake)
+    }
+
     #[test]
     fn columns() {
         assert_eq!(column_name(1), "A");
@@ -816,6 +854,44 @@ mod tests {
         let r = Workbook::open(&bytes, FileKind::Xlsx, "t").unwrap();
         assert_eq!(r.model.get_cell_content(0, 3, 1).unwrap(), "=SUM(A1:A2)");
         assert_eq!(r.model.get_formatted_cell_value(0, 3, 1).unwrap(), "5");
+    }
+
+    #[test]
+    fn xlsx_comment_is_canonicalized_for_both_readers_without_mutating_source() {
+        let mut source = Workbook::new("zip-preflight");
+        source.model.set_user_input(0, 1, 1, "42").unwrap();
+        let original = source.save(FileKind::Xlsx).unwrap();
+        let bytes = with_comment(original, b"comment PK\x05\x06 incomplete signature");
+        let before = bytes.clone();
+
+        let opened = Workbook::open(&bytes, FileKind::Xlsx, "zip-preflight").unwrap();
+        assert_eq!(opened.model.get_cell_content(0, 1, 1).unwrap(), "42");
+        assert_eq!(bytes, before);
+    }
+
+    #[test]
+    fn xlsx_open_rejects_ambiguous_trailing_and_corrupt_archives() {
+        let mut source = Workbook::new("zip-reject");
+        source.model.set_user_input(0, 1, 1, "42").unwrap();
+        let valid = source.save(FileKind::Xlsx).unwrap();
+
+        let ambiguous = with_ambiguous_eocd(valid.clone());
+        let before = ambiguous.clone();
+        assert!(Workbook::open(&ambiguous, FileKind::Xlsx, "zip-reject").is_err());
+        assert_eq!(ambiguous, before);
+
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(b"trailing");
+        let before = trailing.clone();
+        assert!(Workbook::open(&trailing, FileKind::Xlsx, "zip-reject").is_err());
+        assert_eq!(trailing, before);
+
+        let mut corrupt = valid;
+        let offset = entry_data_offset(&corrupt, b"xl/worksheets/sheet1.xml");
+        corrupt[offset] ^= 0xff;
+        let before = corrupt.clone();
+        assert!(Workbook::open(&corrupt, FileKind::Xlsx, "zip-reject").is_err());
+        assert_eq!(corrupt, before);
     }
 
     #[test]

@@ -12,7 +12,9 @@ pub mod chart;
 pub mod compatibility;
 pub mod xml;
 mod sniff;
-pub use sniff::{FileKind, Family, sniff};
+pub use sniff::{FileKind, Family, is_zip_prefix, sniff};
+mod validated_zip;
+pub use validated_zip::{LimitKind, ValidatedZip, ZipLimits};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -29,6 +31,8 @@ pub const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/rel
 pub enum Error {
     /// Not a zip archive at all.
     NotZip,
+    /// A ZIP input or expansion budget was exceeded.
+    Limit { kind: LimitKind, limit: u64, actual: u64 },
     /// A part could not be read (name).
     Part(String),
     Xml(String),
@@ -38,6 +42,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::NotZip => write!(f, "not a zip archive"),
+            Error::Limit { kind, limit, actual } => write!(f, "{kind:?} limit exceeded: {actual} > {limit}"),
             Error::Part(p) => write!(f, "unreadable part {p}"),
             Error::Xml(e) => write!(f, "malformed XML: {e}"),
         }
@@ -45,6 +50,67 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+fn read_part_bounded(
+    file: &mut impl Read,
+    name: &str,
+    declared: u64,
+    limits: ZipLimits,
+    total: &mut u64,
+    collect: bool,
+) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    let mut actual = 0u64;
+    let mut buffer = [0u8; 8192];
+    loop {
+        let remaining = limits
+            .max_part_bytes
+            .saturating_sub(actual)
+            .min(limits.max_total_expanded_bytes.saturating_sub(*total))
+            .min(declared.saturating_sub(actual));
+        let read_len = remaining.saturating_add(1).min(buffer.len() as u64).max(1) as usize;
+        let read = file.read(&mut buffer[..read_len]).map_err(|_| Error::Part(name.into()))?;
+        if read == 0 {
+            break;
+        }
+        let next_actual = actual.saturating_add(read as u64);
+        check_read_limit(LimitKind::PartBytes, limits.max_part_bytes, next_actual)?;
+        let next_total = total.saturating_add(read as u64);
+        check_read_limit(LimitKind::TotalExpandedBytes, limits.max_total_expanded_bytes, next_total)?;
+        if next_actual > declared {
+            return Err(Error::Part(name.into()));
+        }
+        if collect {
+            if bytes.capacity().saturating_sub(bytes.len()) < read {
+                let allowed = limits
+                    .max_part_bytes
+                    .saturating_sub(actual)
+                    .min(limits.max_total_expanded_bytes.saturating_sub(*total))
+                    .min(declared.saturating_sub(actual));
+                let growth = bytes.len().max(64 * 1024) as u64;
+                let reserve = usize::try_from(allowed.min(growth))
+                    .map_err(|_| Error::Part(name.into()))?
+                    .max(read);
+                bytes.try_reserve_exact(reserve).map_err(|_| Error::Part(name.into()))?;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        actual = next_actual;
+        *total = next_total;
+    }
+    if actual != declared {
+        return Err(Error::Part(name.into()));
+    }
+    Ok(bytes)
+}
+
+fn check_read_limit(kind: LimitKind, limit: u64, actual: u64) -> Result<(), Error> {
+    if actual > limit {
+        Err(Error::Limit { kind, limit, actual })
+    } else {
+        Ok(())
+    }
+}
 
 /// One `<Relationship>`. `target` is resolved to a part name (no leading
 /// `/`) unless `external`.
@@ -128,17 +194,51 @@ impl Package {
     }
 
     pub fn read(bytes: &[u8]) -> Result<Package, Error> {
-        let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| Error::NotZip)?;
-        let mut parts = Vec::with_capacity(z.len());
+        let validated = ValidatedZip::new(bytes)?;
+        Self::read_validated(&validated)
+    }
+
+    /// Read every part of a structurally validated ZIP, enforcing actual byte budgets and CRCs.
+    pub fn read_validated(validated: &ValidatedZip<'_>) -> Result<Package, Error> {
+        let mut z = validated.archive()?;
+        if z.len() != validated.entries.len() {
+            return Err(Error::NotZip);
+        }
+        let mut parts = Vec::new();
+        parts.try_reserve_exact(z.len()).map_err(|_| Error::NotZip)?;
         let mut ct = None;
+        let limits = validated.limits();
+        let mut total = 0u64;
         for i in 0..z.len() {
             let mut f = z.by_index(i).map_err(|_| Error::Part(format!("#{i}")))?;
-            if f.is_dir() {
+            let expected = &validated.entries[i];
+            let method = match expected.method {
+                0 => zip::CompressionMethod::Stored,
+                8 => zip::CompressionMethod::Deflated,
+                _ => return Err(Error::NotZip),
+            };
+            if f.name_raw() != expected.name.as_bytes()
+                || f.size() != expected.uncompressed_size
+                || f.compressed_size() != expected.compressed_size
+                || f.crc32() != expected.crc32
+                || f.compression() != method
+                || f.is_dir() != expected.is_dir
+            {
+                return Err(Error::NotZip);
+            }
+            let name = expected.name.clone();
+            let collect = !expected.is_dir;
+            let b = read_part_bounded(
+                &mut f,
+                &name,
+                expected.uncompressed_size,
+                limits,
+                &mut total,
+                collect,
+            )?;
+            if !collect {
                 continue;
             }
-            let name = f.name().map_err(|_| Error::Part(format!("#{i}")))?.trim_start_matches('/').to_string();
-            let mut b = Vec::with_capacity(f.size() as usize);
-            f.read_to_end(&mut b).map_err(|_| Error::Part(name.clone()))?;
             if name == "[Content_Types].xml" {
                 ct = Some(ContentTypes::parse(&String::from_utf8_lossy(&b))?);
             } else {
@@ -165,6 +265,35 @@ impl Package {
             put(&mut z, n, b);
         }
         z.finish().map(|c| c.into_inner()).unwrap_or_default()
+    }
+
+    /// Serialize and validate the ZIP structure and default declared-byte budgets.
+    ///
+    /// This does not decompress parts, verify their stored CRCs by reading, or validate XML or
+    /// document semantics. Use [`Package::read`] or [`Package::read_validated`] for bounded part
+    /// reads and actual size/CRC verification.
+    pub fn write_checked(&self) -> Result<Vec<u8>, Error> {
+        self.write_checked_with_limits(ZipLimits::default())
+    }
+
+    fn write_checked_with_limits(&self, limits: ZipLimits) -> Result<Vec<u8>, Error> {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+        let put = |z: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, name: &str, data: &[u8]| -> Result<(), Error> {
+            let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).unix_permissions(0o644);
+            z.start_file(name, options).map_err(|_| Error::Part(name.into()))?;
+            z.write_all(data).map_err(|_| Error::Part(name.into()))
+        };
+        put(&mut z, "[Content_Types].xml", self.content_types.to_xml().as_bytes())?;
+        for (name, data) in &self.parts {
+            put(&mut z, name, data)?;
+        }
+        let bytes = z.finish().map_err(|_| Error::NotZip)?.into_inner();
+        if limits == ZipLimits::default() {
+            let _ = ValidatedZip::new(&bytes)?;
+        } else {
+            let _ = ValidatedZip::with_limits(&bytes, limits)?;
+        }
+        Ok(bytes)
     }
 
     pub fn get(&self, part: &str) -> Option<&[u8]> {
@@ -388,6 +517,47 @@ mod tests {
         assert_eq!(next_rel_id(&r), "rId2");
         assert_eq!(q.parts.iter().map(|p| &p.0).collect::<Vec<_>>(), p.parts.iter().map(|p| &p.0).collect::<Vec<_>>());
         assert_eq!(q.write(), bytes);
+    }
+
+    #[test]
+    fn checked_write_enforces_exact_and_plus_one_limits() {
+        fn expect_limit(result: Result<Vec<u8>, Error>, kind: LimitKind) {
+            assert!(matches!(result,Err(Error::Limit {kind:actual,..}) if actual==kind));
+        }
+
+        let empty=Package::new();
+        assert!(Package::read(&empty.write_checked().unwrap()).unwrap().parts.is_empty());
+
+        let mut p=Package::new();
+        p.put("tiny.bin",vec![1,2,3,4,5,6,7,8],Some("application/octet-stream"));
+        let unchecked=p.write();
+        let eocd=unchecked.windows(4).rposition(|w|w==b"PK\x05\x06").unwrap();
+        let central=u32::from_le_bytes(unchecked[eocd+12..eocd+16].try_into().unwrap()) as u64;
+        let entries=u16::from_le_bytes(unchecked[eocd+10..eocd+12].try_into().unwrap()) as u64;
+        let content_types=p.content_types.to_xml().len() as u64;
+        let part=8u64;
+        let exact=ZipLimits {
+            max_input_bytes:unchecked.len() as u64,
+            max_entries:entries,
+            max_central_directory_bytes:central,
+            max_part_bytes:content_types.max(part),
+            max_total_expanded_bytes:content_types+part,
+        };
+        assert!(p.write_checked_with_limits(exact).is_ok());
+
+        let mut limits=exact;limits.max_input_bytes-=1;
+        expect_limit(p.write_checked_with_limits(limits),LimitKind::InputBytes);
+        let mut limits=exact;limits.max_entries-=1;
+        expect_limit(p.write_checked_with_limits(limits),LimitKind::Entries);
+        let mut limits=exact;limits.max_central_directory_bytes-=1;
+        expect_limit(p.write_checked_with_limits(limits),LimitKind::CentralDirectoryBytes);
+        let mut limits=exact;limits.max_part_bytes-=1;
+        expect_limit(p.write_checked_with_limits(limits),LimitKind::PartBytes);
+        let mut limits=exact;limits.max_total_expanded_bytes-=1;
+        expect_limit(p.write_checked_with_limits(limits),LimitKind::TotalExpandedBytes);
+
+        let checked=p.write_checked().unwrap();
+        assert_eq!(Package::read(&checked).unwrap().get("tiny.bin"),Some(&[1,2,3,4,5,6,7,8][..]));
     }
 
     #[test]

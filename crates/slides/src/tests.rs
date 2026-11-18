@@ -2,8 +2,64 @@ use super::*;
 use pureoffice_opc::chart::{ChartKind, Series, SeriesPlot};
 use crate::smartart::{Connection, ElbowAxis, Frame, Layout, SmartArt};
 
+fn set_central_uncompressed_size(bytes: &mut [u8], name: &[u8], size: u32) {
+    let eocd = bytes.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+    let mut pos = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(bytes[eocd + 10..eocd + 12].try_into().unwrap());
+    for _ in 0..count {
+        assert_eq!(&bytes[pos..pos + 4], b"PK\x01\x02");
+        let name_len = u16::from_le_bytes(bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(bytes[pos + 30..pos + 32].try_into().unwrap()) as usize;
+        let comment_len = u16::from_le_bytes(bytes[pos + 32..pos + 34].try_into().unwrap()) as usize;
+        if &bytes[pos + 46..pos + 46 + name_len] == name {
+            bytes[pos + 24..pos + 28].copy_from_slice(&size.to_le_bytes());
+            return;
+        }
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    panic!("missing ZIP entry {}", String::from_utf8_lossy(name));
+}
+
 fn text(t: &str, size: f32) -> TextBody {
     TextBody { paras: vec![Para { runs: vec![Run { text: t.into(), size: Some(size), bold: true, ..Default::default() }], ..Default::default() }], scale: 1., ..Default::default() }
+}
+
+#[test]
+fn presentation_open_round_trips_and_rejects_oversized_parts() {
+    let mut source = Presentation::new();
+    let valid = source.save().unwrap();
+    let opened = Presentation::open(&valid).unwrap();
+    assert_eq!(opened.slides.len(), source.slides.len());
+
+    let mut package = pureoffice_opc::Package::read(&valid).unwrap();
+    package.put("ppt/oversized.xml", "<x/>", Some("application/xml"));
+    let mut oversized = package.write();
+    set_central_uncompressed_size(&mut oversized, b"ppt/oversized.xml", 64 * 1024 * 1024 + 1);
+    let before = oversized.clone();
+    assert!(Presentation::open(&oversized).is_err());
+    assert_eq!(oversized, before);
+}
+
+#[test]
+fn save_as_checks_content_types_after_applying_target_override() {
+    let mut presentation=Presentation::new();
+    let main=presentation.pkg.main_part().unwrap();
+    presentation.pkg.content_types.overrides.remove(&main);
+    let padding="pureoffice/test-padding".to_string();
+    presentation.pkg.content_types.overrides.insert(padding.clone(),String::new());
+    let limit=pureoffice_opc::ZipLimits::default().max_part_bytes as usize;
+    let target_len=limit-1;
+    let current_len=presentation.pkg.content_types.to_xml().len();
+    assert!(current_len<target_len);
+    presentation.pkg.content_types.overrides.insert(padding,"x".repeat(target_len-current_len));
+    assert_eq!(presentation.pkg.content_types.to_xml().len(),target_len);
+
+    let saved=presentation.save_as(pureoffice_opc::FileKind::Pptx);
+    if let Ok(bytes)=&saved {
+        assert!(matches!(pureoffice_opc::ValidatedZip::new(bytes),Err(pureoffice_opc::Error::Limit {kind:pureoffice_opc::LimitKind::PartBytes,..})));
+    }
+    assert!(saved.is_err(),"target content type must be included in checked serialization");
+    assert!(!presentation.pkg.content_types.overrides.contains_key(&main));
 }
 
 fn sample_chart() -> Chart {

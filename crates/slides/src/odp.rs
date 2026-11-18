@@ -1087,6 +1087,30 @@ fn apply_style_warnings(style: &Props, warnings: &mut Vec<String>, page: usize) 
 mod tests {
     use super::*;
 
+    fn deterministic_part(len:usize,mut state:u64)->Vec<u8>{
+        let mut bytes=Vec::with_capacity(len);
+        for _ in 0..len {
+            state^=state<<13;state^=state>>7;state^=state<<17;
+            bytes.push(state as u8);
+        }
+        bytes
+    }
+
+    fn oversized_source() -> Vec<u8> {
+        let mut pkg=pureoffice_opc::Package::read(&package(MANIFEST)).unwrap();
+        let part_bytes=33*1024*1024;
+        pkg.put("Pictures/budget-a.bin",deterministic_part(part_bytes,0x1234_5678_9abc_def1),Some("application/octet-stream"));
+        pkg.put("Pictures/budget-b.bin",deterministic_part(part_bytes,0xfedc_ba98_7654_3211),Some("application/octet-stream"));
+        assert!(pkg.parts.iter().all(|(_,bytes)|bytes.len()<64*1024*1024));
+        let bytes=pkg.write();
+        assert!(bytes.len()>64*1024*1024&&bytes.len()<256*1024*1024);
+        bytes
+    }
+
+    fn first_slide_text(presentation:&Presentation)->String {
+        presentation.slides[0].shapes.iter().find_map(|shape|shape.text.as_ref().map(|text|text.plain())).unwrap()
+    }
+
     const CONTENT: &str = r##"<?xml version="1.0" encoding="UTF-8"?>
 <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0">
  <office:automatic-styles>
@@ -1208,6 +1232,53 @@ mod tests {
         assert_eq!(reopened.media(image.image.as_deref().unwrap()), Some(PIXEL));
         assert_eq!(reopened.pkg.get(SOURCE_PART), Some(source.as_slice()));
         assert_eq!(reopened.pkg.content_type(SOURCE_PART), Some(SOURCE_CT));
+    }
+
+    #[test]
+    fn oversized_source_odp_save_fails_closed_without_losing_document_or_source() {
+        let source=oversized_source();
+        let (mut presentation,_)=import(&source).unwrap();
+        assert_eq!(presentation.pkg.get(SOURCE_PART),Some(source.as_slice()));
+        let slide_count=presentation.slides.len();
+        let slide_text=first_slide_text(&presentation);
+
+        let saved=presentation.save();
+        if let Ok(bytes)=&saved {
+            assert!(matches!(pureoffice_opc::ValidatedZip::new(bytes),Err(pureoffice_opc::Error::Limit {kind:pureoffice_opc::LimitKind::PartBytes,..})));
+        }
+        assert!(saved.is_err(),"PPTX save must reject an output the default reader cannot read");
+        assert_eq!(presentation.pkg.get(SOURCE_PART),Some(source.as_slice()));
+        assert_eq!(presentation.slides.len(),slide_count);
+        assert_eq!(first_slide_text(&presentation),slide_text);
+
+        let main=presentation.pkg.main_part().unwrap();
+        let old_type="application/x-original-main+xml".to_string();
+        presentation.pkg.content_types.overrides.insert(main.clone(),old_type.clone());
+        let saved_as=presentation.save_as(pureoffice_opc::FileKind::Pptx);
+        if let Ok(bytes)=&saved_as {
+            assert!(matches!(pureoffice_opc::ValidatedZip::new(bytes),Err(pureoffice_opc::Error::Limit {kind:pureoffice_opc::LimitKind::PartBytes,..})));
+        }
+        assert!(saved_as.is_err(),"save_as must reject an output the default reader cannot read");
+        assert_eq!(presentation.pkg.content_types.overrides.get(&main),Some(&old_type));
+        assert_eq!(presentation.pkg.get(SOURCE_PART),Some(source.as_slice()));
+        assert_eq!(presentation.slides.len(),slide_count);
+        assert_eq!(first_slide_text(&presentation),slide_text);
+    }
+
+    #[test]
+    fn oversized_source_odp_save_as_restores_missing_main_override() {
+        let source=oversized_source();
+        let (mut presentation,_)=import(&source).unwrap();
+        let main=presentation.pkg.main_part().unwrap();
+        presentation.pkg.content_types.overrides.remove(&main);
+        assert!(!presentation.pkg.content_types.overrides.contains_key(&main));
+        let saved=presentation.save_as(pureoffice_opc::FileKind::Pptx);
+        if let Ok(bytes)=&saved {
+            assert!(matches!(pureoffice_opc::ValidatedZip::new(bytes),Err(pureoffice_opc::Error::Limit {kind:pureoffice_opc::LimitKind::PartBytes,..})));
+        }
+        assert!(saved.is_err(),"save_as must reject an output the default reader cannot read");
+        assert!(!presentation.pkg.content_types.overrides.contains_key(&main));
+        assert_eq!(presentation.pkg.get(SOURCE_PART),Some(source.as_slice()));
     }
 
     #[test]

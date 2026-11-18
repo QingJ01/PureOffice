@@ -5134,7 +5134,23 @@ mod revision_import_preflight_tests {
 mod word_art_preflight_tests {
     use super::*;
     use crate::docx::{Options, export, export_preserving};
-    use pureoffice_opc::{FileKind, Package, Rel};
+    use pureoffice_opc::{FileKind, LimitKind, Package, Rel};
+
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("pureoffice-opc-docx-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn authored_docx(warp: crate::model::WordArtWarp, two_runs: bool) -> Vec<u8> {
         let mut text = RichText::plain("first");
@@ -5332,6 +5348,24 @@ mod word_art_preflight_tests {
         rels.push(Rel { id: "rIdWordArtImage".into(), kind: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image".into(), target: "word/media/image1.png".into(), external: false });
         package.set_rels(&main, &rels);
         package.write()
+    }
+
+    fn set_central_uncompressed_size(bytes: &mut [u8], name: &[u8], size: u32) {
+        let eocd = bytes.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+        let mut pos = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(bytes[eocd + 10..eocd + 12].try_into().unwrap());
+        for _ in 0..count {
+            assert_eq!(&bytes[pos..pos + 4], b"PK\x01\x02");
+            let name_len = u16::from_le_bytes(bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
+            let extra_len = u16::from_le_bytes(bytes[pos + 30..pos + 32].try_into().unwrap()) as usize;
+            let comment_len = u16::from_le_bytes(bytes[pos + 32..pos + 34].try_into().unwrap()) as usize;
+            if &bytes[pos + 46..pos + 46 + name_len] == name {
+                bytes[pos + 24..pos + 28].copy_from_slice(&size.to_le_bytes());
+                return;
+            }
+            pos += 46 + name_len + extra_len + comment_len;
+        }
+        panic!("missing ZIP entry {}", String::from_utf8_lossy(name));
     }
 
     fn package_with_story_part(bytes: &[u8], kind: &str, target: &str, xml: &str) -> Vec<u8> {
@@ -5815,6 +5849,38 @@ mod word_art_preflight_tests {
         assert!(!rejected_root.exists());
         assert!(matches!(super::import(&invalid, &ImportOptions { library_root: Some(&rejected_root) }), Err(ImportError::Unsupported(_))));
         assert!(!rejected_root.exists(), "rejected document wrote extracted media");
+    }
+
+    #[test]
+    fn oversized_docx_media_is_rejected_before_asset_extraction_without_source_mutation() {
+        let temp = TestDir::new();
+        let source_path = temp.0.join("source.docx");
+        let valid = package_with_image(&authored_docx(crate::model::WordArtWarp::Wave, false));
+        std::fs::write(&source_path, &valid).unwrap();
+        let source = std::fs::read(&source_path).unwrap();
+        assert_eq!(source, valid);
+
+        let valid_root = temp.0.join("valid-library");
+        assert!(super::import(&source, &ImportOptions { library_root: Some(&valid_root) }).is_ok());
+        assert!(valid_root.join("assets").is_dir(), "valid control did not extract media");
+        assert_eq!(std::fs::read(&source_path).unwrap(), source);
+
+        let mut oversized = source.clone();
+        set_central_uncompressed_size(&mut oversized, b"word/media/image1.png", 64 * 1024 * 1024 + 1);
+        std::fs::write(&source_path, &oversized).unwrap();
+        let source = std::fs::read(&source_path).unwrap();
+        assert_eq!(source, oversized);
+        assert!(matches!(
+            Package::read(&source),
+            Err(pureoffice_opc::Error::Limit { kind, limit, actual })
+                if kind == LimitKind::PartBytes && limit == 64 * 1024 * 1024 && actual == 64 * 1024 * 1024 + 1
+        ));
+
+        let rejected_root = temp.0.join("rejected-library");
+        assert!(!rejected_root.exists());
+        assert!(super::import(&source, &ImportOptions { library_root: Some(&rejected_root) }).is_err());
+        assert!(!rejected_root.join("assets").exists(), "rejected document wrote extracted media");
+        assert_eq!(std::fs::read(&source_path).unwrap(), source);
     }
 
     #[test]

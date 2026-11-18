@@ -16,8 +16,8 @@ pub fn writer_snapshot(doc: &crate::model::Document, page: &crate::page::PageSet
     let mut pkg=pureoffice_opc::Package::new();
     pkg.put("document.xml",crate::docxml::serialize(doc),None);
     pkg.put("writer-recovery.json",serde_json::to_vec(&WriterMeta { version:1,page:page.clone() }).ok()?,Some("application/json"));
-    if let Some(source)=source { pkg.put("source.zip",source.write(),Some("application/zip")); }
-    Some(pkg.write())
+    if let Some(source)=source { pkg.put("source.zip",source.write_checked().ok()?,Some("application/zip")); }
+    pkg.write_checked().ok()
 }
 
 pub fn read_writer(bytes: &[u8]) -> Result<WriterRecovery> {
@@ -111,6 +111,15 @@ pub fn discard(dir: &Path, id: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn deterministic_part(len:usize,mut state:u64)->Vec<u8>{
+        let mut bytes=Vec::with_capacity(len);
+        for _ in 0..len {
+            state^=state<<13;state^=state>>7;state^=state<<17;
+            bytes.push(state as u8);
+        }
+        bytes
+    }
+
     #[test]
     fn writer_recovery_keeps_page_setup_and_macro_source() {
         let doc=crate::model::Document { blocks:vec![crate::model::Block::text("Recovered text")],..Default::default() };
@@ -123,6 +132,55 @@ mod tests {
         assert!(read_writer(b"invalid").is_err());
         let mut pkg=pureoffice_opc::Package::read(&bytes).unwrap(); pkg.put("writer-recovery.json",br#"{"version":2}"#.to_vec(),None); assert!(read_writer(&pkg.write()).is_err());
     }
+
+    #[test]
+    fn writer_snapshot_rejects_oversized_valid_multipart_source() {
+        let doc=crate::model::Document { blocks:vec![crate::model::Block::text("Recovered text")],..Default::default() };
+        let page=crate::page::PageSetup::default();
+        let original=crate::docx::export(&doc,&Default::default()).bytes;
+        let mut source=pureoffice_opc::Package::read(&original).unwrap();
+        let part_bytes=33*1024*1024;
+        source.put("word/media/budget-a.bin",deterministic_part(part_bytes,0x1234_5678_9abc_def1),Some("application/octet-stream"));
+        source.put("word/media/budget-b.bin",deterministic_part(part_bytes,0xfedc_ba98_7654_3211),Some("application/octet-stream"));
+        assert!(source.parts.iter().all(|(_,bytes)|bytes.len()<64*1024*1024));
+        {
+            let archive=source.write();
+            assert!(archive.len()>64*1024*1024&&archive.len()<256*1024*1024);
+            let reopened=pureoffice_opc::Package::read(&archive).unwrap();
+            assert!(reopened.main_part().is_some());
+        }
+
+        let snapshot=writer_snapshot(&doc,&page,Some(&source));
+        if let Some(bytes)=snapshot.as_ref() {
+            assert!(matches!(pureoffice_opc::ValidatedZip::new(bytes),Err(pureoffice_opc::Error::Limit {kind:pureoffice_opc::LimitKind::PartBytes,..})));
+            assert!(read_writer(bytes).is_err());
+        }
+        assert!(snapshot.is_none(),"oversized source archive must not produce a recovery snapshot");
+    }
+
+    #[test]
+    fn writer_snapshot_rejects_single_oversized_source_part() {
+        let doc=crate::model::Document { blocks:vec![crate::model::Block::text("Recovered text")],..Default::default() };
+        let page=crate::page::PageSetup::default();
+        let original=crate::docx::export(&doc,&Default::default()).bytes;
+        let mut source=pureoffice_opc::Package::read(&original).unwrap();
+        let part_size=pureoffice_opc::ZipLimits::default().max_part_bytes as usize+1;
+        source.put("word/media/repetitive.bin",vec![0x5a;part_size],Some("application/octet-stream"));
+
+        let source_zip=source.write();
+        assert!(source_zip.len()<pureoffice_opc::ZipLimits::default().max_part_bytes as usize);
+        assert!(matches!(pureoffice_opc::ValidatedZip::new(&source_zip),Err(pureoffice_opc::Error::Limit {kind:pureoffice_opc::LimitKind::PartBytes,..})));
+
+        let mut unchecked_outer=pureoffice_opc::Package::new();
+        unchecked_outer.put("document.xml",crate::docxml::serialize(&doc),None);
+        unchecked_outer.put("writer-recovery.json",serde_json::to_vec(&WriterMeta { version:1,page:page.clone() }).unwrap(),Some("application/json"));
+        unchecked_outer.put("source.zip",source_zip,Some("application/zip"));
+        let unchecked_outer=unchecked_outer.write();
+        assert!(pureoffice_opc::Package::read(&unchecked_outer).is_ok());
+        assert!(read_writer(&unchecked_outer).is_err());
+        assert!(writer_snapshot(&doc,&page,Some(&source)).is_none());
+    }
+
     struct Temp(PathBuf);
     impl Temp { fn new() -> Self { Self(std::env::temp_dir().join(format!("pureoffice-recovery-{}", uuid::Uuid::new_v4()))) } }
     impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
