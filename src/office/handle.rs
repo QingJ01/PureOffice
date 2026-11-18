@@ -157,7 +157,7 @@ pub fn open_doc(family: Family, open: &DocOpen, window: &mut Window, cx: &mut Ap
 }
 
 pub(crate) fn open_doc_checked(family: Family, open: &DocOpen, window: &mut Window, cx: &mut App) -> Result<Doc,String> {
-    if family==Family::Writer && matches!(open,DocOpen::File(_) | DocOpen::DecryptedFile { .. }) {
+    if family==Family::Writer && matches!(open,DocOpen::File(_) | DocOpen::PreparedZip { .. } | DocOpen::DecryptedFile { .. }) {
         let prepared=crate::writer::WriterView::prepare_file_open(open).map_err(|e|e.message)?;
         return Ok(Rc::new(cx.new(|cx|crate::writer::WriterView::from_prepared_file(prepared,window,cx))));
     }

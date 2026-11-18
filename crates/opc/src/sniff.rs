@@ -2,7 +2,7 @@
 //! plain text (.md vs .csv vs .txt) and for WPS's own names of the binary
 //! formats (.wps / .et / .dps share their structure with .doc / .xls / .ppt).
 
-use std::io::Read;
+use crate::{Error, ValidatedZip};
 
 /// Which component opens a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,10 +103,14 @@ impl FileKind {
 
 const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
+pub fn is_zip_prefix(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") || bytes.starts_with(b"PK\x06\x06")
+}
+
 /// Identify `bytes`; `ext` (without the dot) breaks ties the bytes cannot.
 pub fn sniff(bytes: &[u8], ext: &str) -> FileKind {
     let by_ext = FileKind::from_ext(ext);
-    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+    if is_zip_prefix(bytes) {
         return zip_kind(bytes, by_ext);
     }
     if bytes.starts_with(&CFB_MAGIC) {
@@ -144,22 +148,44 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
 }
 
 fn zip_kind(bytes: &[u8], by_ext: FileKind) -> FileKind {
-    let Ok(mut z) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else { return FileKind::Unknown };
-    let mut read = |name: &str| -> Option<String> {
-        let mut f = z.by_name(name).ok()?;
-        let mut s = String::new();
-        f.read_to_string(&mut s).ok()?;
-        Some(s)
+    let Ok(input) = ValidatedZip::new(bytes) else { return FileKind::Unknown };
+    zip_kind_validated(&input, by_ext)
+}
+
+fn zip_kind_validated(input: &ValidatedZip<'_>, by_ext: FileKind) -> FileKind {
+    let Ok(mut z) = input.archive() else { return FileKind::Unknown };
+    let mut total = 0;
+    let mut read = |name: &str| -> Option<Result<String, Error>> {
+        let index = input.entries.iter().position(|entry| entry.name == name)?;
+        let entry = &input.entries[index];
+        let mut f = match z.by_index(index) {
+            Ok(file) => file,
+            Err(_) => return Some(Err(Error::Part(name.into()))),
+        };
+        Some(
+            super::read_part_bounded(
+                &mut f,
+                name,
+                entry.uncompressed_size,
+                input.limits(),
+                &mut total,
+                true,
+            )
+            .and_then(|bytes| String::from_utf8(bytes).map_err(|_| Error::Part(name.into()))),
+        )
     };
     if let Some(m) = read("mimetype") {
-        return match m.trim() {
-            "application/vnd.oasis.opendocument.text" => FileKind::Odt,
-            "application/vnd.oasis.opendocument.spreadsheet" => FileKind::Ods,
-            "application/vnd.oasis.opendocument.presentation" => FileKind::Odp,
-            _ => FileKind::Unknown,
+        return match m {
+            Ok(m) => match m.trim() {
+                "application/vnd.oasis.opendocument.text" => FileKind::Odt,
+                "application/vnd.oasis.opendocument.spreadsheet" => FileKind::Ods,
+                "application/vnd.oasis.opendocument.presentation" => FileKind::Odp,
+                _ => FileKind::Unknown,
+            },
+            Err(_) => FileKind::Unknown,
         };
     }
-    let Some(ct) = read("[Content_Types].xml") else { return FileKind::Unknown };
+    let Some(Ok(ct)) = read("[Content_Types].xml") else { return FileKind::Unknown };
     use FileKind::*;
     // Main-part content types (ECMA-376 + the macro / binary variants).
     const MAIN: &[(&str, FileKind)] = &[
@@ -214,6 +240,53 @@ mod tests {
         p.write()
     }
 
+    fn local_data_offset(bytes: &[u8], name: &[u8]) -> usize {
+        let eocd = bytes.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+        let mut pos = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(bytes[eocd + 10..eocd + 12].try_into().unwrap());
+        for _ in 0..count {
+            assert_eq!(&bytes[pos..pos + 4], b"PK\x01\x02");
+            let name_len = u16::from_le_bytes(bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
+            let extra_len = u16::from_le_bytes(bytes[pos + 30..pos + 32].try_into().unwrap()) as usize;
+            let comment_len = u16::from_le_bytes(bytes[pos + 32..pos + 34].try_into().unwrap()) as usize;
+            if &bytes[pos + 46..pos + 46 + name_len] == name {
+                let local = u32::from_le_bytes(bytes[pos + 42..pos + 46].try_into().unwrap()) as usize;
+                let local_name_len = u16::from_le_bytes(bytes[local + 26..local + 28].try_into().unwrap()) as usize;
+                let local_extra_len = u16::from_le_bytes(bytes[local + 28..local + 30].try_into().unwrap()) as usize;
+                return local + 30 + local_name_len + local_extra_len;
+            }
+            pos += 46 + name_len + extra_len + comment_len;
+        }
+        panic!("missing ZIP entry {}", String::from_utf8_lossy(name));
+    }
+
+    fn empty_zip64() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"PK\x06\x06");
+        bytes.extend_from_slice(&44u64.to_le_bytes());
+        bytes.extend_from_slice(&45u16.to_le_bytes());
+        bytes.extend_from_slice(&45u16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(b"PK\x06\x07");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(b"PK\x05\x06");
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&u16::MAX.to_le_bytes());
+        bytes.extend_from_slice(&u16::MAX.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes
+    }
+
     #[test]
     fn packages_by_main_part() {
         let w = "application/vnd.openxmlformats-officedocument.";
@@ -222,6 +295,40 @@ mod tests {
         assert_eq!(sniff(&pkg(&format!("{w}presentationml.slideshow.main+xml")), ""), FileKind::Ppsx);
         assert_eq!(sniff(&pkg("application/vnd.ms-excel.sheet.macroEnabled.main+xml"), "xlsx"), FileKind::Xlsm);
         assert_eq!(FileKind::Xlsm.family(), Some(Family::Sheet));
+    }
+
+    #[test]
+    fn zip_prefix_matches_only_supported_four_byte_signatures() {
+        assert!(is_zip_prefix(b"PK\x03\x04rest"));
+        assert!(is_zip_prefix(b"PK\x05\x06rest"));
+        assert!(is_zip_prefix(b"PK\x06\x06rest"));
+        assert!(!is_zip_prefix(b"PK"));
+        assert!(!is_zip_prefix(b"PK\x01\x02rest"));
+        assert!(!is_zip_prefix(b"PK\x06\x07rest"));
+    }
+
+    #[test]
+    fn empty_zip64_prefix_is_sniffed_as_unknown() {
+        let bytes = empty_zip64();
+        assert!(ValidatedZip::new(&bytes).is_ok());
+        assert_eq!(sniff(&bytes, "xlsx"), FileKind::Unknown);
+    }
+
+    #[test]
+    fn unreadable_mimetype_does_not_fall_through_to_content_types() {
+        let mut p = Package::new();
+        p.put("mimetype", "application/vnd.oasis.opendocument.text", None);
+        p.put(
+            "word/main.xml",
+            "<a/>",
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"),
+        );
+        let mut bytes = p.write();
+        let offset = local_data_offset(&bytes, b"mimetype");
+        bytes[offset] ^= 0xff;
+        let damaged = bytes.clone();
+        assert_eq!(sniff(&bytes, "docx"), FileKind::Unknown);
+        assert_eq!(bytes, damaged);
     }
 
     #[test]
