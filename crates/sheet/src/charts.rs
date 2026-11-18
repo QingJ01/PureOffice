@@ -1,7 +1,7 @@
 //! Native chart parts and drawing anchors; unsupported chart types stay in the source package.
 
 use crate::{Error, Source, Workbook, calc};
-use pureoffice_opc::chart::Chart;
+use pureoffice_opc::chart::{Chart, ChartKind, SeriesPlot, global_series_order, supported_chart};
 use pureoffice_opc::xml::{Node, esc, parse};
 use pureoffice_opc::{Package, REL, Rel, next_rel_id};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -55,6 +55,10 @@ pub struct ChartObject {
     pub(crate) retained: Option<RetainedChartXml>,
 }
 
+impl ChartObject {
+    pub fn has_retained_source_xml(&self) -> bool { self.retained.is_some() }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RetainedChartXml {
     xml: String,
@@ -99,12 +103,7 @@ fn positive_emu(pixels: f64) -> Option<i64> {
 }
 
 fn validate_chart_kind(chart: &Chart) -> Result<(), Error> {
-    if chart.kind == pureoffice_opc::chart::ChartKind::Pie
-        && (chart.series.len() != 1 || chart.series.iter().flat_map(|series| &series.values).flatten().any(|value| *value < 0.))
-    {
-        return Err(Error::Corrupt("A pie chart needs one series and nonnegative values".into()));
-    }
-    Ok(())
+    chart.validate().map_err(|error|Error::Corrupt(error.into()))
 }
 
 fn parse_anchor(node: &Node) -> Option<ChartAnchor> {
@@ -138,13 +137,17 @@ fn chart_ref<'a>(anchor: &'a Node, rels: &'a [Rel]) -> Option<&'a Rel> {
     rels.iter().find(|r| r.id == id && !r.external && r.short_kind() == "chart")
 }
 
-fn supported_chart(xml: &str) -> Option<Chart> {
-    let root = parse(xml)?;
-    let types: Vec<&str> = root.find("plotArea")?.children.iter().filter(|n| n.name.ends_with("Chart")).map(|n| n.name.as_str()).collect();
-    if types.len() != 1 || !matches!(types[0], "barChart" | "lineChart" | "pieChart") {
-        return None;
+fn series_by_global_order<'a>(xml:&str,root:&'a Node)->Option<Vec<&'a Node>> {
+    let plot=root.find("plotArea")?;
+    let physical=plot.children.iter().filter(|node|node.name.ends_with("Chart")).flat_map(|group|group.children.iter().filter(|node|node.name=="ser")).collect::<Vec<_>>();
+    let order=global_series_order(xml)?;
+    if physical.len()!=order.len(){return None;}
+    let mut logical=vec![None;physical.len()];
+    for (index,physical_index) in order.into_iter().enumerate() {
+        if physical_index>=physical.len()||logical[index].is_some(){return None;}
+        logical[index]=Some(physical[physical_index]);
     }
-    Chart::parse(xml)
+    logical.into_iter().collect()
 }
 
 pub fn read(pkg: &Package) -> Vec<ChartObject> {
@@ -341,10 +344,7 @@ fn refresh_foreign_chart(wb: &Workbook, original: &ChartObject) -> Result<(Chart
     if retained.model != original.chart { return Err(fail("Chart properties changed; rebind the source before refreshing")); }
     let xml = &retained.xml;
     let root = parse(xml).ok_or_else(|| fail("Malformed retained chart XML"))?;
-    let plot = root.find("plotArea").ok_or_else(|| fail("Chart has no plot area"))?;
-    let kinds = plot.children.iter().filter(|n| n.name.ends_with("Chart")).collect::<Vec<_>>();
-    if kinds.len() != 1 || !matches!(kinds[0].name.as_str(), "barChart" | "lineChart" | "pieChart") { return Err(fail("Unsupported chart type for source refresh")); }
-    let series_nodes = kinds[0].children.iter().filter(|n| n.name == "ser").collect::<Vec<_>>();
+    let series_nodes=series_by_global_order(xml,&root).ok_or_else(||fail("Unsupported chart type or series order for source refresh"))?;
     if series_nodes.is_empty() || series_nodes.len() != original.chart.series.len() { return Err(fail("Chart series structure changed or contains unsupported series")); }
     let context = wb.sheet_names().iter().position(|name| name.eq_ignore_ascii_case(&original.sheet)).ok_or_else(|| fail("Chart worksheet was deleted"))? as u32;
     let mut total = 0usize;
@@ -410,9 +410,7 @@ pub(crate) fn format_loaded_categories(wb:&mut Workbook) {
         if original.range.is_some() {continue;}
         let Some(retained)=&original.retained else {continue};
         let Ok(root)=parse(&retained.xml).ok_or(()) else {continue};
-        let Some(plot)=root.find("plotArea") else {continue};
-        let Some(kind)=plot.children.iter().find(|n|n.name.ends_with("Chart")) else {continue};
-        let series=kind.children.iter().filter(|n|n.name=="ser").collect::<Vec<_>>();
+        let Some(series)=series_by_global_order(&retained.xml,&root) else {continue};
         let Some(first)=series.first().and_then(|s|s.child("cat")) else {continue};
         let Ok((reference,CacheKind::Number))=direct_reference(first,&["numRef"],"") else {continue};
         let Some(categories)=format_cached_numeric_categories(wb,&original.chart.categories,reference) else {continue};
@@ -448,11 +446,8 @@ fn reference_fragment(source:&str,root:&Node,node:&Node)->Option<String> {
 
 fn preserve_source_references(source:&str,canonical:&str)->Option<String> {
     let source_root=parse(source)?;let canonical_root=parse(canonical)?;
-    let source_plot=source_root.find("plotArea")?;let target_plot=canonical_root.find("plotArea")?;
-    let source_kind=source_plot.children.iter().find(|n|n.name.ends_with("Chart"))?;
-    let target_kind=target_plot.children.iter().find(|n|n.name.ends_with("Chart"))?;
-    let source_series=source_kind.children.iter().filter(|n|n.name=="ser").collect::<Vec<_>>();
-    let target_series=target_kind.children.iter().filter(|n|n.name=="ser").collect::<Vec<_>>();
+    let source_series=series_by_global_order(source,&source_root)?;
+    let target_series=series_by_global_order(canonical,&canonical_root)?;
     if source_series.len()!=target_series.len(){return None;}
     let mut edits=vec![];
     for (src,dst) in source_series.iter().zip(target_series) {
@@ -473,6 +468,8 @@ fn retained_after_property_change(original:&ChartObject,chart:&Chart)->Result<Op
         if chart!=&original.chart {
             let canonical=chart.to_xml();
             let xml=preserve_source_references(&retained.xml,&canonical).ok_or_else(||fail("Could not preserve imported chart references while changing properties"))?;
+            let parsed=supported_chart(&xml).ok_or_else(||fail("Preserved chart XML is not supported by the editable chart parser"))?;
+            if parsed.kind!=chart.kind {return Err(fail("Preserved chart XML does not match the requested chart type"));}
             return Ok(Some(RetainedChartXml{xml,model:chart.clone()}));
         }
     }
@@ -546,6 +543,7 @@ pub(crate) fn renamed_charts(charts:&[ChartObject],old_name:&str,new_name:&str)-
             if let Some(formula)=&mut series.category_formula && let Some(next)=renamed_sheet_formula(formula,old_name,new_name) {*formula=next;}
             if let Some(formula)=&mut series.value_formula && let Some(next)=renamed_sheet_formula(formula,old_name,new_name) {*formula=next;}
         }
+        validate_chart_kind(&chart.chart)?;
         if let Some(retained)=&mut chart.retained {
             let xml_changed=renamed_xml.as_ref().is_some_and(|xml|original_xml.as_deref()!=Some(xml.as_str()));
             if chart.chart!=original_model&&!xml_changed{return Err(fail("Could not reconcile imported chart references during worksheet rename"));}
@@ -700,8 +698,9 @@ fn ensure_drawing(pkg: &mut Package, sheet: &str) -> String {
     part
 }
 
-pub fn apply(pkg: &mut Package, wb: &Workbook) {
-    let Some(main) = pkg.main_part() else { return };
+pub fn apply(pkg: &mut Package, wb: &Workbook) -> Result<(), Error> {
+    for chart in &wb.charts { validate_chart_kind(&chart.chart)?; }
+    let Some(main) = pkg.main_part() else { return Ok(()) };
     let sheets = crate::preserve::sheet_parts(pkg, &main);
     let mut removed = HashSet::new();
     for (name, sheet) in &sheets {
@@ -793,6 +792,7 @@ pub fn apply(pkg: &mut Package, wb: &Workbook) {
     } else if let Ok(json) = serde_json::to_vec(&ranges) {
         pkg.put(MANIFEST, json, Some("application/json"));
     }
+    Ok(())
 }
 
 impl Workbook {
@@ -926,6 +926,7 @@ impl Workbook {
         let index = self.charts.iter().position(|chart| chart.part == part)
             .ok_or_else(|| Error::Corrupt("Chart was not found".into()))?;
         let chart = &self.charts[index];
+        validate_chart_kind(&chart.chart)?;
         let sheet = self.sheet_names().iter().position(|name| name == &chart.sheet)
             .ok_or_else(|| Error::Corrupt("Chart worksheet was not found".into()))? as u32;
         let right = rect.x + rect.width;
@@ -957,8 +958,23 @@ impl Workbook {
         Ok(())
     }
 
+    pub fn chart_source_snapshot(&self, part:&str) -> Result<Chart,Error> {
+        let original=self.charts.iter().find(|chart|chart.part==part).ok_or_else(||Error::Corrupt("Chart was not found".into()))?;
+        validate_chart_kind(&original.chart)?;
+        if let Some(range)=original.range {
+            let sheet=self.sheet_names().iter().position(|name|name==&original.sheet).ok_or_else(||Error::Corrupt("Chart worksheet was not found".into()))? as u32;
+            return self.chart_from_range(sheet,range,original.chart.kind);
+        }
+        Ok(original.chart.clone())
+    }
+
     /// Reconfigure chart properties and optionally replace its source data.
     pub fn configure_chart(&mut self, part: &str, title: String, kind: pureoffice_opc::chart::ChartKind, range: Option<(i32, i32, i32, i32)>) -> Result<(), Error> {
+        self.configure_chart_with_plots(part,title,kind,range,None)
+    }
+
+    /// Reconfigure chart properties and optionally assign one plot to each Combo series.
+    pub fn configure_chart_with_plots(&mut self, part: &str, title: String, kind: ChartKind, range: Option<(i32, i32, i32, i32)>, plots: Option<Vec<SeriesPlot>>) -> Result<(), Error> {
         let index = self.charts.iter().position(|chart| chart.part == part)
             .ok_or_else(|| Error::Corrupt("Chart was not found".into()))?;
         let original = self.charts[index].clone();
@@ -968,14 +984,26 @@ impl Workbook {
             Some(range) => self.chart_from_range(sheet, range, kind)?,
             None => {
                 let mut chart = original.chart.clone();
-                chart.kind = kind;
-                validate_chart_kind(&chart)?;
+                chart.set_kind(kind).map_err(|error|Error::Corrupt(error.into()))?;
                 chart
             }
         };
+        if range.is_some() && plots.is_none() && kind==ChartKind::Combo && original.chart.kind==ChartKind::Combo && next_chart.series.len()==original.chart.series.len() {
+            for (next,previous) in next_chart.series.iter_mut().zip(&original.chart.series) { next.plot=previous.plot; }
+        }
+        if let Some(plots)=plots {
+            if kind!=ChartKind::Combo {return Err(fail("Explicit series plots are only available for Combo charts"));}
+            if plots.len()!=next_chart.series.len() {return Err(fail("Combo plot assignments must match the series count"));}
+            for (series,plot) in next_chart.series.iter_mut().zip(plots) {series.plot=Some(plot);}
+        }
         validate_chart_kind(&next_chart)?;
         next_chart.title = title;
         next_chart.colors = original.chart.colors.clone();
+        if kind==ChartKind::Combo && next_chart.series.len()!=original.chart.series.len() {
+            next_chart.colors.truncate(next_chart.series.len());
+            if !next_chart.colors.iter().any(Option::is_some) {next_chart.colors.clear();}
+        }
+        validate_chart_kind(&next_chart)?;
         let mut updated = original;
         updated.chart = next_chart;
         if let Some(range) = range { updated.range = Some(range);updated.retained=None; }
@@ -992,6 +1020,8 @@ impl Workbook {
         let limit=if original.chart.kind==pureoffice_opc::chart::ChartKind::Pie {10000}else{original.chart.series.len()};
         if colors.len()>limit{return Err(fail("Chart palette has more entries than the chart supports"));}
         let mut updated=original.clone();updated.chart.colors=colors;
+        if !updated.chart.colors.iter().any(Option::is_some) {updated.chart.colors.clear();}
+        validate_chart_kind(&updated.chart)?;
         updated.retained=retained_after_property_change(&original,&updated.chart)?;
         if updated.chart.colors==original.chart.colors{return Ok(());}
         self.charts[index]=updated;Ok(())
@@ -1002,13 +1032,22 @@ impl Workbook {
         let index = self.charts.iter().position(|chart| chart.part == part)
             .ok_or_else(|| Error::Corrupt("Chart was not found".into()))?;
         let original = self.charts[index].clone();
+        validate_chart_kind(&original.chart)?;
         let mut updated = original;
         if let Some(range) = updated.range {
             let sheet = self.sheet_names().iter().position(|name| name == &updated.sheet)
                 .ok_or_else(|| Error::Corrupt("Chart worksheet was deleted".into()))? as u32;
             let mut chart = self.chart_from_range(sheet, range, updated.chart.kind)?;
+            if chart.kind==ChartKind::Combo && chart.series.len()==updated.chart.series.len() {
+                for (next,previous) in chart.series.iter_mut().zip(&updated.chart.series) {next.plot=previous.plot;}
+            }
             chart.title = updated.chart.title.clone();
             chart.colors = updated.chart.colors.clone();
+            if chart.kind==ChartKind::Combo && chart.series.len()!=updated.chart.series.len() {
+                chart.colors.truncate(chart.series.len());
+                if !chart.colors.iter().any(Option::is_some) {chart.colors.clear();}
+            }
+            validate_chart_kind(&chart)?;
             updated.chart = chart;
             updated.retained = None;
         } else {
@@ -1025,6 +1064,7 @@ impl Workbook {
 
     /// Add a chart already populated with numeric series; returns its stable part path.
     pub fn add_chart(&mut self, sheet: u32, chart: Chart, range: Option<(i32, i32, i32, i32)>) -> Option<String> {
+        validate_chart_kind(&chart).ok()?;
         let name = self.sheet_name(sheet)?;
         let source = match &self.source { Source::Ooxml(pkg) => Some(pkg), _ => None };
         let part = (1..).map(|i| format!("xl/charts/chart{i}.xml"))
@@ -1059,7 +1099,7 @@ mod tests {
             title: "Quarterly".into(),
             kind: ChartKind::Column,
             categories: vec!["Q1".into(), "Q2".into()],
-            series: vec![Series { name: "Sales".into(), values: vec![Some(2.), Some(3.)], category_formula: None, value_formula: None }],
+            series: vec![Series { name: "Sales".into(), values: vec![Some(2.), Some(3.)], category_formula: None, value_formula: None, plot: None }],
             colors: vec![],
         }
     }
@@ -1091,13 +1131,23 @@ mod tests {
         let cat=if horizontal {"'O''Brien Data'!$B$1:$D$1"} else {"'O''Brien Data'!$A$2:$A$4"};
         let defs=if horizontal {[("Sales","'O''Brien Data'!$A$2","'O''Brien Data'!$B$2:$D$2"),("Profit","'O''Brien Data'!$A$3","'O''Brien Data'!$B$3:$D$3")]} else {[("Sales","'O''Brien Data'!$B$1","'O''Brien Data'!$B$2:$B$4"),("Profit","'O''Brien Data'!$C$1","'O''Brien Data'!$C$2:$C$4")]};
         let count=if pie {1} else {2};
-        let series=defs.iter().take(count).map(|(name,_,value)|Series{name:(*name).into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some(cat.into()),value_formula:Some((*value).into())}).collect();
+        let series=defs.iter().take(count).map(|(name,_,value)|Series{name:(*name).into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some(cat.into()),value_formula:Some((*value).into()),plot:None}).collect();
         let chart=Chart{title:"Imported title".into(),kind:if pie {ChartKind::Pie}else{ChartKind::Column},categories:vec!["old-0".into(),"old-1".into(),"old-2".into()],series,colors:vec![Some(0x112233)]};
         let part=wb.add_chart(1,chart,None).unwrap();
         let bytes=wb.save(FileKind::Xlsx).unwrap();
         let mut pkg=Package::read(&bytes).unwrap();
         pkg.put(&part,hand_authored_chart(horizontal,pie),Some(CHART_CT));
         (pkg.write(),part)
+    }
+
+    fn without_series_name_cache(xml:&str)->String {
+        let mut xml=xml.to_string();
+        for name in ["Sales","Profit"] {
+            let cache=format!("<c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>{name}</c:v></c:pt></c:strCache>");
+            assert_eq!(xml.matches(&cache).count(),1);
+            xml=xml.replace(&cache,"");
+        }
+        xml
     }
 
     fn numeric_category_fixture(format:&str,source_format:&str,values:[&str;2])->(Vec<u8>,String) {
@@ -1109,9 +1159,83 @@ mod tests {
         out.push_str(rest);pkg.put(&part,out,Some(CHART_CT));(pkg.write(),part)
     }
 
+    fn foreign_combo_fixture()->(Vec<u8>,String) {
+        let mut wb=Workbook::new("foreign combo");
+        wb.fill(0,&[
+            vec!["Month".into(),"Sales".into(),"Profit".into(),"Cost".into(),"Margin".into()],
+            vec!["1.25".into(),"10".into(),"2".into(),"3".into(),"5".into()],
+            vec!["2.50".into(),"20".into(),"4".into(),"6".into(),"8".into()],
+        ]).unwrap();
+        wb.model.update_range_style(&calc::expressions::types::Area{sheet:0,row:2,column:1,width:1,height:2},"num_fmt","0.00").unwrap();
+        wb.model.evaluate();
+        let mut chart=wb.chart_from_range(0,(1,1,3,5),ChartKind::Combo).unwrap();
+        for (series,plot) in chart.series.iter_mut().zip([SeriesPlot::Column,SeriesPlot::Line,SeriesPlot::Column,SeriesPlot::Line]) {series.plot=Some(plot);}
+        chart.colors=vec![Some(0x112233),Some(0x223344),Some(0x334455),Some(0x445566)];
+        let part=wb.add_chart(0,chart.clone(),None).unwrap();
+        let mut pkg=Package::read(&wb.save(FileKind::Xlsx).unwrap()).unwrap();
+        let mut xml=pkg.text(&part).unwrap();
+        let root=parse(&xml).unwrap();
+        let series=series_by_global_order(&xml,&root).unwrap();
+        let mut edits=vec![];
+        for (index,node) in series.into_iter().enumerate() {
+            let column=["B","C","D","E"][index];
+            let name=chart.series[index].name.as_str();
+            let tx=format!("<c:tx><c:strRef><c:f>'Sheet1'!${column}$1</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>{}</c:v></c:pt></c:strCache></c:strRef></c:tx>",esc(name));
+            let cat=format!("<c:cat><c:numRef><c:f>{}</c:f><c:numCache><c:formatCode>0.00</c:formatCode><c:ptCount val=\"2\"/><c:pt idx=\"0\"><c:v>1.25</c:v></c:pt><c:pt idx=\"1\"><c:v>2.5</c:v></c:pt></c:numCache></c:numRef></c:cat>",esc(chart.series[index].category_formula.as_deref().unwrap()));
+            edits.push((node.child("tx").unwrap().span,tx));
+            edits.push((node.child("cat").unwrap().span,cat));
+        }
+        edits.sort_by_key(|(span,_)|std::cmp::Reverse(span.0));
+        for ((start,end),replacement) in edits {xml.replace_range(start..end,&replacement);}
+        xml=xml.replace("<c:formatCode>General</c:formatCode>","<c:formatCode>$#,##0.00</c:formatCode>");
+        for (index,(id,order)) in [(11,100),(23,300),(37,500),(49,700)].into_iter().enumerate() {
+            let original=format!("<c:idx val=\"{index}\"/><c:order val=\"{index}\"/>");
+            let replacement=format!("<c:idx val=\"{id}\"/><c:order val=\"{order}\"/>");
+            assert!(xml.contains(&original));
+            xml=xml.replacen(&original,&replacement,1);
+        }
+        let root=parse(&xml).unwrap();let plot=root.find("plotArea").unwrap();
+        let bar=plot.child("barChart").unwrap();let line=plot.child("lineChart").unwrap();
+        let gap=&xml[bar.span.1..line.span.0];
+        xml=format!("{}{}{}{}{}",&xml[..bar.span.0],&xml[line.span.0..line.span.1],gap,&xml[bar.span.0..bar.span.1],&xml[line.span.1..]);
+        xml=xml.replace(&format!("xmlns:c=\"{C}\""),&format!("xmlns:z=\"{C}\"")).replace("<c:","<z:").replace("</c:","</z:");
+        xml=xml.replacen("<z:ser>",&format!("<q:ser xmlns:q=\"{C}\">"),1).replacen("</z:ser>","</q:ser>",1);
+        pkg.put(&part,xml,Some(CHART_CT));
+        (pkg.write(),part)
+    }
+
+    fn combo_reference_details(xml:&str)->Vec<[String;5]> {
+        let root=parse(xml).unwrap();
+        series_by_global_order(xml,&root).unwrap().into_iter().map(|series| {
+            let tx=series.child("tx").unwrap().find("strRef").unwrap();
+            let cat=series.child("cat").unwrap().find("numRef").unwrap();
+            let val=series.child("val").unwrap().find("numRef").unwrap();
+            [
+                tx.find("f").map(Node::texts).unwrap_or_default(),
+                cat.find("f").map(Node::texts).unwrap_or_default(),
+                val.find("f").map(Node::texts).unwrap_or_default(),
+                cat.find("numCache").and_then(|cache|cache.child("formatCode")).map(Node::texts).unwrap_or_default(),
+                val.find("numCache").and_then(|cache|cache.child("formatCode")).map(Node::texts).unwrap_or_default(),
+            ]
+        }).collect()
+    }
+
     fn cache_mask(xml:&str)->String {
         fn walk(node:&Node,out:&mut Vec<(usize,usize)>) { if matches!(node.name.as_str(),"strCache"|"numCache") {out.push(node.span);} else {for child in &node.children {walk(child,out);}} }
         let root=parse(xml).unwrap_or_else(||panic!("invalid chart XML: {xml}"));let mut spans=vec![];walk(&root,&mut spans);spans.sort_by_key(|(start,_)|std::cmp::Reverse(*start));let mut masked=xml.to_string();for (start,end) in spans {masked.replace_range(start..end,"<CACHE/>");}masked
+    }
+
+    fn multi_paragraph_combo_xml(source:&str,title:bool,paragraphs:&[&str])->String {
+        let paragraphs=paragraphs.iter().map(|text|if text.is_empty(){"<a:p/>".to_string()}else{format!("<a:p><a:r><a:t>{}</a:t></a:r></a:p>",esc(text))}).collect::<String>();
+        let mut xml=source.to_string();
+        if title {
+            let scope=xml.find("<c:title>").unwrap();let start=scope+xml[scope..].find("<a:p>").unwrap();let end=start+xml[start..].find("</a:p>").unwrap()+"</a:p>".len();
+            xml.replace_range(start..end,&paragraphs);
+        } else {
+            let scope=xml.find("<c:barChart>").unwrap();let start=scope+xml[scope..].find("<c:tx>").unwrap();let end=start+xml[start..].find("</c:tx>").unwrap()+"</c:tx>".len();
+            xml.replace_range(start..end,&format!("<c:tx><c:rich><a:bodyPr/><a:lstStyle/>{paragraphs}</c:rich></c:tx>"));
+        }
+        xml
     }
 
     fn set_source(wb:&mut Workbook,horizontal:bool) {
@@ -1135,6 +1259,83 @@ mod tests {
             assert!(history.redo(&mut wb).unwrap());assert_eq!(Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"redo").unwrap().charts[0].chart.categories,reopened.charts[0].chart.categories);
         }
         if let Ok(dir)=std::env::var("PUREOFFICE_FOREIGN_CHART_FIXTURE_DIR") { let dir=std::path::Path::new(&dir);std::fs::create_dir_all(dir).unwrap();for (h,n) in [(false,"vertical"),(true,"horizontal")] {let (bytes,_)=foreign_fixture(h,false);std::fs::write(dir.join(format!("foreign-chart-v2-{n}.xlsx")),bytes).unwrap();} }
+    }
+
+    #[test]
+    fn combo_foreign_refresh_maps_reversed_sparse_groups_by_global_order() {
+        let (bytes,part)=foreign_combo_fixture();
+        let source_xml=Package::read(&bytes).unwrap().text(&part).unwrap();
+        assert_eq!(global_series_order(&source_xml),Some(vec![2,0,3,1]));
+        let original_references=combo_reference_details(&source_xml);
+        assert_eq!(original_references.iter().map(|references|references[0].as_str()).collect::<Vec<_>>(),vec!["'Sheet1'!$B$1","'Sheet1'!$C$1","'Sheet1'!$D$1","'Sheet1'!$E$1"]);
+        let mut wb=Workbook::open(&bytes,FileKind::Xlsx,"foreign Combo").unwrap();
+        assert_eq!(wb.charts.len(),1);
+        assert_eq!(wb.charts[0].chart.kind,ChartKind::Combo);
+        assert_eq!(wb.charts[0].chart.categories,vec!["1.25","2.50"]);
+        assert_eq!(wb.charts[0].chart.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Profit","Cost","Margin"]);
+        assert_eq!(wb.charts[0].chart.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);
+        let colors=wb.charts[0].chart.colors.clone();
+        let mut history=WorkbookHistory::new(&wb);
+        for (row,col,value) in [(1,2,"Sales updated"),(1,3,"Profit updated"),(1,4,"Cost updated"),(1,5,"Margin updated"),(2,1,"1.5"),(2,2,"11"),(2,3,"3"),(2,4,"4"),(2,5,"6")] {wb.model.set_user_input(0,row,col,value).unwrap();}
+        wb.model.evaluate();
+        wb.refresh_chart(&part).unwrap();
+        assert!(history.record(&wb));
+        assert_eq!(wb.charts[0].chart.categories,vec!["1.50","2.50"]);
+        assert_eq!(wb.charts[0].chart.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales updated","Profit updated","Cost updated","Margin updated"]);
+        assert_eq!(wb.charts[0].chart.series.iter().map(|series|series.values[0]).collect::<Vec<_>>(),vec![Some(11.),Some(3.),Some(4.),Some(6.)]);
+        assert_eq!(wb.charts[0].chart.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);
+        assert_eq!(wb.charts[0].chart.colors,colors);
+        let refreshed_xml=wb.charts[0].retained.as_ref().unwrap().xml.clone();
+        assert_eq!(cache_mask(&source_xml),cache_mask(&refreshed_xml));
+        assert_eq!(combo_reference_details(&refreshed_xml),original_references);
+        let parsed=supported_chart(&refreshed_xml).unwrap();
+        assert_eq!(parsed.categories,vec!["1.5","2.5"]);
+        assert_eq!(parsed.series.iter().map(|series|series.values[0]).collect::<Vec<_>>(),vec![Some(11.),Some(3.),Some(4.),Some(6.)]);
+        let saved=wb.save(FileKind::Xlsx).unwrap();
+        let reopened=Workbook::open(&saved,FileKind::Xlsx,"Combo refreshed").unwrap();
+        assert_eq!(reopened.charts[0].chart.categories,wb.charts[0].chart.categories);
+        assert_eq!(reopened.charts[0].chart.series,wb.charts[0].chart.series);
+        assert_eq!(reopened.charts[0].chart.colors,colors);
+        assert!(history.undo(&mut wb).unwrap());
+        assert_eq!(wb.charts[0].chart.series[0].name,"Sales");
+        assert!(history.redo(&mut wb).unwrap());
+        assert_eq!(wb.charts[0].chart.series[0].name,"Sales updated");
+    }
+
+    #[test]
+    fn combo_property_edits_keep_references_and_colors_on_logical_series() {
+        let (bytes,part)=foreign_combo_fixture();
+        let original_xml=Package::read(&bytes).unwrap().text(&part).unwrap();
+        let original_references=combo_reference_details(&original_xml);
+        let mut wb=Workbook::open(&bytes,FileKind::Xlsx,"Combo properties").unwrap();
+        wb.configure_chart(&part,"Edited Combo title".into(),ChartKind::Combo,None).unwrap();
+        let colors=vec![Some(0xA10203),Some(0xB20405),Some(0xC30607),Some(0xD40809)];
+        wb.set_chart_colors(&part,colors.clone()).unwrap();
+        let saved=wb.save(FileKind::Xlsx).unwrap();
+        let xml=Package::read(&saved).unwrap().text(&part).unwrap();
+        assert_eq!(combo_reference_details(&xml),original_references);
+        let parsed=supported_chart(&xml).unwrap();
+        assert_eq!(parsed.title,"Edited Combo title");
+        assert_eq!(parsed.kind,ChartKind::Combo);
+        assert_eq!(parsed.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Profit","Cost","Margin"]);
+        assert_eq!(parsed.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);
+        assert_eq!(parsed.colors,colors);
+        let reopened=Workbook::open(&saved,FileKind::Xlsx,"Combo property reopen").unwrap();
+        assert_eq!(reopened.charts[0].chart.title,"Edited Combo title");
+        assert_eq!(reopened.charts[0].chart.series.iter().map(|series|series.value_formula.as_deref()).collect::<Vec<_>>(),vec![Some("'Sheet1'!$B$2:$B$3"),Some("'Sheet1'!$C$2:$C$3"),Some("'Sheet1'!$D$2:$D$3"),Some("'Sheet1'!$E$2:$E$3")]);
+        assert_eq!(reopened.charts[0].chart.colors,colors);
+        wb.configure_chart_with_plots(&part,"Edited plot types".into(),ChartKind::Combo,None,Some(vec![SeriesPlot::Column,SeriesPlot::Column,SeriesPlot::Line,SeriesPlot::Line])).unwrap();
+        let changed=wb.save(FileKind::Xlsx).unwrap();
+        let changed_xml=Package::read(&changed).unwrap().text(&part).unwrap();
+        assert_eq!(combo_reference_details(&changed_xml),original_references);
+        let changed_chart=supported_chart(&changed_xml).unwrap();
+        assert_eq!(changed_chart.title,"Edited plot types");
+        assert_eq!(changed_chart.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Profit","Cost","Margin"]);
+        assert_eq!(changed_chart.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Line)]);
+        assert_eq!(changed_chart.colors,colors);
+        let changed_reopened=Workbook::open(&changed,FileKind::Xlsx,"Changed plot types").unwrap();
+        assert_eq!(changed_reopened.charts[0].chart.series.iter().map(|series|series.value_formula.as_deref()).collect::<Vec<_>>(),vec![Some("'Sheet1'!$B$2:$B$3"),Some("'Sheet1'!$C$2:$C$3"),Some("'Sheet1'!$D$2:$D$3"),Some("'Sheet1'!$E$2:$E$3")]);
+        assert_eq!(changed_reopened.charts[0].chart.colors,colors);
     }
 
     #[test]
@@ -1185,6 +1386,26 @@ mod tests {
         reopened.model.set_user_input(0,2,1,"Jan updated").unwrap();reopened.refresh_chart(&part).unwrap();assert_eq!(reopened.charts[0].chart.categories[0],"Jan updated");
         for (row,col,value) in [(1,1,"Category"),(2,1,"A"),(3,1,"B"),(4,1,"C"),(1,2,"Sales"),(2,2,"1"),(3,2,"2"),(4,2,"3"),(1,3,"Profit"),(2,3,"4"),(3,3,"5"),(4,3,"6")] {reopened.model.set_user_input(1,row,col,value).unwrap();}
         reopened.configure_chart(&part,"Rebound".into(),ChartKind::Column,Some((1,1,4,3))).unwrap();assert!(reopened.charts[0].range.is_some());assert!(!reopened.charts[0].chart.series[0].value_formula.as_deref().unwrap_or("").contains("O''Brien Data"));
+    }
+
+    #[test]
+    fn unrefreshable_foreign_references_still_allow_property_apply() {
+        let (bytes,part)=foreign_fixture(false,false);let mut package=Package::read(&bytes).unwrap();let xml=package.text(&part).unwrap().replace("'O''Brien Data'!$A$2:$A$4","UnresolvedCategoryName");package.put(&part,xml,Some(CHART_CT));let bytes=package.write();let mut wb=Workbook::open(&bytes,FileKind::Xlsx,"unrefreshable foreign properties").unwrap();let stored=wb.charts[0].chart.clone();
+        assert!(wb.refresh_chart(&part).is_err());assert_eq!(wb.chart_source_snapshot(&part).unwrap(),stored);
+        wb.configure_chart(&part,"Property edit succeeds".into(),ChartKind::Column,None).unwrap();assert_eq!(wb.charts[0].chart.title,"Property edit succeeds");
+        let saved=wb.save(FileKind::Xlsx).unwrap();let reopened=Workbook::open(&saved,FileKind::Xlsx,"unrefreshable properties reopened").unwrap();assert_eq!(reopened.charts[0].chart.title,"Property edit succeeds");let formulas=chart_reference_formulas(&Package::read(&saved).unwrap().text(&part).unwrap());assert!(formulas.iter().all(|series|series[1]=="UnresolvedCategoryName"));assert!(formulas.iter().all(|series|series[2].contains("O''Brien Data")));
+    }
+
+    #[test]
+    fn combo_conversion_with_uncached_series_name_reference_is_rejected_atomically() {
+        let (bytes,part)=foreign_fixture(false,false);let mut package=Package::read(&bytes).unwrap();let xml=without_series_name_cache(&package.text(&part).unwrap());
+        let series=xml.split("<c:ser>").nth(1).unwrap().split("</c:ser>").next().unwrap();let tx=series.split("<c:tx>").nth(1).unwrap().split("</c:tx>").next().unwrap();assert!(tx.contains("<c:strRef>"));assert!(!tx.contains("<c:strCache>"));assert!(series.contains("<c:cat><c:strRef>"));assert!(series.contains("<c:strCache>"));assert!(series.contains("<c:numCache>"));
+        package.put(&part,xml.clone(),Some(CHART_CT));let source=package.write();let source_package=Package::read(&source).unwrap();let source_chart=source_package.get(&part).unwrap().to_vec();let drawing=source_package.parts.iter().find(|(name,_)|name.starts_with("xl/drawings/drawing")&&name.ends_with(".xml")&&source_package.rels(name).iter().any(|rel|rel.target==part)).map(|(name,_)|name.clone()).unwrap();let source_anchor=source_package.get(&drawing).unwrap().to_vec();let source_rels=source_package.rels(&drawing);
+        assert_eq!(supported_chart(&xml).unwrap().kind,ChartKind::Column);let mut wb=Workbook::open(&source,FileKind::Xlsx,"missing name cache source").unwrap();assert_eq!(wb.charts.len(),1);assert_eq!(wb.charts[0].chart.kind,ChartKind::Column);let before=wb.charts[0].clone();
+        assert!(wb.configure_chart(&part,"Converted to Combo".into(),ChartKind::Combo,None).is_err());assert_eq!(wb.charts[0],before);
+        assert!(wb.configure_chart_with_plots(&part,"Converted with plots".into(),ChartKind::Combo,None,Some(vec![SeriesPlot::Column,SeriesPlot::Line])).is_err());assert_eq!(wb.charts[0],before);
+        let first=wb.save(FileKind::Xlsx).unwrap();let first_package=Package::read(&first).unwrap();assert_eq!(first_package.get(&part),Some(source_chart.as_slice()));assert_eq!(first_package.get(&drawing),Some(source_anchor.as_slice()));assert_eq!(first_package.rels(&drawing),source_rels);
+        let reopened=Workbook::open(&first,FileKind::Xlsx,"uncached name reference after rejected Combo edit").unwrap();assert_eq!(reopened.charts.len(),1);assert_eq!(reopened.charts[0].chart,before.chart);let second=reopened.save(FileKind::Xlsx).unwrap();let second_package=Package::read(&second).unwrap();assert_eq!(second_package.get(&part),Some(source_chart.as_slice()));assert_eq!(second_package.get(&drawing),Some(source_anchor.as_slice()));assert_eq!(second_package.rels(&drawing),source_rels);assert!(supported_chart(&second_package.text(&part).unwrap()).is_some_and(|chart|chart.kind==ChartKind::Column));
     }
 
     #[test]
@@ -1374,6 +1595,104 @@ mod tests {
     }
 
     #[test]
+    fn chart_apply_rejects_invalid_combo_without_mutating_package() {
+        let mut wb=Workbook::new("invalid apply");
+        wb.fill(0,&[
+            vec!["Month".into(),"Sales".into(),"Profit".into()],
+            vec!["Jan".into(),"10".into(),"2".into()],
+            vec!["Feb".into(),"20".into(),"4".into()],
+        ]).unwrap();
+        let chart=wb.chart_from_range(0,(1,1,3,3),ChartKind::Combo).unwrap();
+        let part=wb.add_chart(0,chart,Some((1,1,3,3))).unwrap();
+        let mut pkg=Package::read(&wb.save(FileKind::Xlsx).unwrap()).unwrap();
+        let main=pkg.main_part().unwrap();
+        let sheet=crate::preserve::sheet_parts(&pkg,&main)[0].1.clone();
+        let draw=drawing(&pkg,&sheet).unwrap();
+        let chart_before=pkg.text(&part).unwrap();
+        let drawing_before=pkg.text(&draw).unwrap();
+        let rels_before=pkg.rels(&draw).iter().map(|rel|(rel.id.clone(),rel.kind.clone(),rel.target.clone(),rel.external)).collect::<Vec<_>>();
+        wb.charts[0].chart.series[0].plot=None;
+        assert!(apply(&mut pkg,&wb).is_err());
+        assert_eq!(pkg.text(&part).as_deref(),Some(chart_before.as_str()));
+        assert_eq!(pkg.text(&draw).as_deref(),Some(drawing_before.as_str()));
+        assert_eq!(pkg.rels(&draw).iter().map(|rel|(rel.id.clone(),rel.kind.clone(),rel.target.clone(),rel.external)).collect::<Vec<_>>(),rels_before);
+    }
+
+    #[test]
+    fn combo_two_roundtrips_stay_stable_and_unknown_chart_parts_stay_byte_exact() {
+        let mut wb=Workbook::new("combo roundtrip");
+        wb.fill(0,&[
+            vec!["Month".into(),"Sales".into(),"Profit".into(),"Cost".into()],
+            vec!["Jan".into(),"10".into(),"2".into(),"3".into()],
+            vec!["Feb".into(),"20".into(),"4".into(),"6".into()],
+        ]).unwrap();
+        let mut chart=wb.chart_from_range(0,(1,1,3,4),ChartKind::Combo).unwrap();
+        for (series,plot) in chart.series.iter_mut().zip([SeriesPlot::Column,SeriesPlot::Line,SeriesPlot::Column]) {series.plot=Some(plot);}
+        chart.colors=vec![Some(0x123456),Some(0x654321),Some(0xABCDEF)];
+        let part=wb.add_chart(0,chart,None).unwrap();
+        let first=wb.save(FileKind::Xlsx).unwrap();
+        let first_pkg=Package::read(&first).unwrap();
+        let first_chart=first_pkg.text(&part).unwrap();
+        let opened=Workbook::open(&first,FileKind::Xlsx,"Combo first roundtrip").unwrap();
+        let second=opened.save(FileKind::Xlsx).unwrap();
+        let second_pkg=Package::read(&second).unwrap();
+        assert_eq!(second_pkg.text(&part).as_deref(),Some(first_chart.as_str()));
+        let reopened=Workbook::open(&second,FileKind::Xlsx,"Combo second roundtrip").unwrap();
+        let third=reopened.save(FileKind::Xlsx).unwrap();
+        let third_pkg=Package::read(&third).unwrap();
+        assert_eq!(third_pkg.text(&part).as_deref(),Some(first_chart.as_str()));
+
+        let unknown="xl/charts/chart99.xml";
+        let raw=first_chart.replace("barChart","doughnutChart");
+        let mut pkg=Package::read(&first).unwrap();
+        pkg.put(unknown,raw.as_bytes().to_vec(),Some(CHART_CT));
+        let main=pkg.main_part().unwrap();
+        let sheet=crate::preserve::sheet_parts(&pkg,&main)[0].1.clone();
+        let draw=drawing(&pkg,&sheet).unwrap();
+        let mut rels=pkg.rels(&draw);let unknown_id=next_rel_id(&rels);
+        rels.push(Rel{id:unknown_id.clone(),kind:format!("{REL}/chart"),target:unknown.into(),external:false});pkg.set_rels(&draw,&rels);
+        let unknown_anchor=anchor(999,&unknown_id,ChartAnchor::OneCell{from:ChartMarker{row:0,col:0,row_off:0,col_off:0},width:480*9525,height:280*9525});
+        pkg.put(&draw,append(&pkg.text(&draw).unwrap(),&unknown_anchor),None);
+        let unknown_bytes=pkg.get(unknown).unwrap().to_vec();
+        let first_drawing=pkg.text(&draw).unwrap();
+        let opened=Workbook::open(&pkg.write(),FileKind::Xlsx,"unknown Combo group").unwrap();
+        assert_eq!(opened.charts.len(),1);
+        let saved=opened.save(FileKind::Xlsx).unwrap();
+        let saved_pkg=Package::read(&saved).unwrap();
+        assert_eq!(saved_pkg.get(unknown).unwrap(),unknown_bytes);
+        assert_eq!(saved_pkg.text(&draw).as_deref(),Some(first_drawing.as_str()));
+        assert_eq!(saved_pkg.rels(&draw).iter().find(|rel|rel.id==unknown_id).map(|rel|rel.target.as_str()),Some(unknown));
+        let reopened=Workbook::open(&saved,FileKind::Xlsx,"unknown Combo second roundtrip").unwrap();
+        let saved_again=Package::read(&reopened.save(FileKind::Xlsx).unwrap()).unwrap();
+        assert_eq!(saved_again.get(unknown).unwrap(),unknown_bytes.as_slice());
+        assert_eq!(saved_again.text(&draw).as_deref(),Some(first_drawing.as_str()));
+        assert_eq!(saved_again.rels(&draw).iter().find(|rel|rel.id==unknown_id).map(|rel|rel.target.as_str()),Some(unknown));
+        assert!(saved_again.text(&draw).unwrap().contains(&unknown_anchor));
+    }
+
+    #[test]
+    fn multi_paragraph_combo_text_stays_uneditable_and_package_parts_roundtrip_raw() {
+        let mut workbook=Workbook::new("multi paragraph Combo");
+        workbook.fill(0,&[vec!["Month".into(),"Sales".into(),"Profit".into()],vec!["Jan".into(),"10".into(),"2".into()],vec!["Feb".into(),"20".into(),"4".into()]]).unwrap();
+        let chart=workbook.chart_from_range(0,(1,1,3,3),ChartKind::Combo).unwrap();let part=workbook.add_chart(0,chart,None).unwrap();
+        let original=Package::read(&workbook.save(FileKind::Xlsx).unwrap()).unwrap();let source_xml=original.text(&part).unwrap();
+        let main=original.main_part().unwrap();let sheet=crate::preserve::sheet_parts(&original,&main)[0].1.clone();let draw=drawing(&original,&sheet).unwrap();let rel_part=pureoffice_opc::rels_name(&draw);
+        for title in [true,false] {
+            for paragraphs in [&["first","second"][..],&["first",""][..],&["first","","second"][..]] {
+                let xml=multi_paragraph_combo_xml(&source_xml,title,paragraphs);assert!(supported_chart(&xml).is_none());
+                let mut package=original.clone();package.put(&part,xml.as_bytes().to_vec(),Some(CHART_CT));
+                let chart_bytes=package.get(&part).unwrap().to_vec();let draw_bytes=package.get(&draw).unwrap().to_vec();let rel_bytes=package.get(&rel_part).unwrap().to_vec();
+                let opened=Workbook::open(&package.write(),FileKind::Xlsx,"unsupported rich Combo").unwrap();assert!(opened.charts.iter().all(|chart|chart.part!=part));
+                let first=Package::read(&opened.save(FileKind::Xlsx).unwrap()).unwrap();
+                assert_eq!(first.get(&part),Some(chart_bytes.as_slice()));assert_eq!(first.get(&draw),Some(draw_bytes.as_slice()));assert_eq!(first.get(&rel_part),Some(rel_bytes.as_slice()));
+                let reopened=Workbook::open(&first.write(),FileKind::Xlsx,"unsupported rich Combo first save").unwrap();assert!(reopened.charts.iter().all(|chart|chart.part!=part));
+                let second=Package::read(&reopened.save(FileKind::Xlsx).unwrap()).unwrap();
+                assert_eq!(second.get(&part),Some(chart_bytes.as_slice()));assert_eq!(second.get(&draw),Some(draw_bytes.as_slice()));assert_eq!(second.get(&rel_part),Some(rel_bytes.as_slice()));
+            }
+        }
+    }
+
+    #[test]
     fn new_charts_have_bounded_native_one_cell_anchors() {
         let mut workbook = Workbook::new("anchors");
         let ranged = workbook.add_chart(0, sample(), Some((1, 2, 5, 3))).unwrap();
@@ -1402,11 +1721,11 @@ mod tests {
         for kind in [ChartKind::Column, ChartKind::Bar, ChartKind::Line, ChartKind::Pie] {
             let pie = kind == ChartKind::Pie;
             let series = if pie {
-                vec![Series { name: "Slices".into(), values: vec![Some(1.), Some(2.), Some(3.), Some(4.)], category_formula: None, value_formula: None }]
+                vec![Series { name: "Slices".into(), values: vec![Some(1.), Some(2.), Some(3.), Some(4.)], category_formula: None, value_formula: None, plot: None }]
             } else {
                 vec![
-                    Series { name: "Default".into(), values: vec![Some(1.), Some(2.), Some(3.), Some(4.)], category_formula: None, value_formula: None },
-                    Series { name: "Colored".into(), values: vec![Some(4.), Some(3.), Some(2.), Some(1.)], category_formula: None, value_formula: None },
+                    Series { name: "Default".into(), values: vec![Some(1.), Some(2.), Some(3.), Some(4.)], category_formula: None, value_formula: None, plot: None },
+                    Series { name: "Colored".into(), values: vec![Some(4.), Some(3.), Some(2.), Some(1.)], category_formula: None, value_formula: None, plot: None },
                 ]
             };
             let colors = if pie { vec![None, Some(0x123456), None, Some(0xABCDEF)] } else { vec![None, Some(0x123456)] };
@@ -1638,5 +1957,86 @@ mod tests {
         let configured_no_range = workbook.charts[1].clone();
         assert!(workbook.refresh_chart(&no_range).is_err());
         assert_eq!(workbook.charts[1], configured_no_range);
+    }
+
+    #[test]
+    fn combo_configuration_refresh_and_invalid_candidates_are_transactional() {
+        let mut workbook=Workbook::new("Combo transactions");
+        workbook.fill(0,&[
+            vec!["Month".into(),"Sales".into(),"Profit".into(),"Cost".into()],
+            vec!["Jan".into(),"10".into(),"2".into(),"3".into()],
+            vec!["Feb".into(),"20".into(),"4".into(),"6".into()],
+            vec!["Mar".into(),"30".into(),"6".into(),"9".into()],
+        ]).unwrap();
+        let mut invalid=workbook.chart_from_range(0,(1,1,3,3),ChartKind::Combo).unwrap();
+        invalid.series[1].plot=Some(SeriesPlot::Column);
+        let mut add_history=WorkbookHistory::new(&workbook);
+        assert_eq!(workbook.add_chart(0,invalid,None),None);
+        assert!(workbook.charts.is_empty());
+        assert!(!add_history.record(&workbook));
+
+        let chart=workbook.chart_from_range(0,(1,1,3,3),ChartKind::Combo).unwrap();
+        let part=workbook.add_chart(0,chart,Some((1,1,3,3))).unwrap();
+        let initial=workbook.charts[0].clone();
+        let mut history=WorkbookHistory::new(&workbook);
+        assert!(workbook.configure_chart_with_plots(&part,"Invalid plots".into(),ChartKind::Combo,None,Some(vec![SeriesPlot::Column,SeriesPlot::Column])).is_err());
+        assert_eq!(workbook.charts[0],initial);
+        assert!(!history.record(&workbook));
+        assert!(workbook.configure_chart(&part,"Invalid range".into(),ChartKind::Combo,Some((1,1,4,2))).is_err());
+        assert_eq!(workbook.charts[0],initial);
+        assert!(workbook.set_chart_colors(&part,vec![Some(0x1_000000)]).is_err());
+        assert_eq!(workbook.charts[0],initial);
+        assert!(workbook.set_chart_rect(&part,ChartRect{x:f64::NAN,y:0.,width:10.,height:10.}).is_err());
+        assert_eq!(workbook.charts[0],initial);
+
+        let custom_plots=vec![SeriesPlot::Line,SeriesPlot::Column];
+        workbook.configure_chart_with_plots(&part,"Custom plots".into(),ChartKind::Combo,None,Some(custom_plots.clone())).unwrap();
+        assert!(history.record(&workbook));
+        assert!(history.undo(&mut workbook).unwrap());
+        assert_eq!(workbook.charts[0],initial);
+        assert!(history.redo(&mut workbook).unwrap());
+        assert_eq!(workbook.charts[0].chart.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Line),Some(SeriesPlot::Column)]);
+
+        let colors=vec![Some(0x123456),Some(0x654321)];
+        workbook.set_chart_colors(&part,colors.clone()).unwrap();
+        let anchor_before=workbook.charts[0].anchor;
+        workbook.configure_chart(&part,"Same count".into(),ChartKind::Combo,Some((1,1,4,3))).unwrap();
+        assert_eq!(workbook.charts[0].chart.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Line),Some(SeriesPlot::Column)]);
+        assert_eq!(workbook.charts[0].chart.colors,colors);
+        assert_eq!(workbook.charts[0].anchor,anchor_before);
+        let formulas=workbook.charts[0].chart.series.iter().map(|series|(series.category_formula.clone(),series.value_formula.clone())).collect::<Vec<_>>();
+        workbook.refresh_chart(&part).unwrap();
+        assert_eq!(workbook.charts[0].chart.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Line),Some(SeriesPlot::Column)]);
+        assert_eq!(workbook.charts[0].chart.colors,colors);
+        assert_eq!(workbook.charts[0].anchor,anchor_before);
+        assert_eq!(workbook.charts[0].chart.series.iter().map(|series|(series.category_formula.clone(),series.value_formula.clone())).collect::<Vec<_>>(),formulas);
+
+        workbook.configure_chart(&part,"Count changed".into(),ChartKind::Combo,Some((1,1,4,4))).unwrap();
+        assert_eq!(workbook.charts[0].chart.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);
+        let custom_three=vec![SeriesPlot::Line,SeriesPlot::Column,SeriesPlot::Line];
+        workbook.configure_chart_with_plots(&part,"Three explicit plots".into(),ChartKind::Combo,None,Some(custom_three.clone())).unwrap();
+        let colors_three=vec![Some(0x111111),Some(0x222222),Some(0x333333)];
+        workbook.set_chart_colors(&part,colors_three.clone()).unwrap();
+        workbook.refresh_chart(&part).unwrap();
+        assert_eq!(workbook.charts[0].chart.series.iter().map(|series|series.plot).collect::<Vec<_>>(),custom_three.iter().copied().map(Some).collect::<Vec<_>>());
+        assert_eq!(workbook.charts[0].chart.colors,colors_three);
+        workbook.charts[0].range=Some((0,1,4,3));
+        let before_invalid_refresh=workbook.charts.clone();
+        assert!(workbook.refresh_chart(&part).is_err());
+        assert_eq!(workbook.charts,before_invalid_refresh);
+        workbook.charts[0].range=Some((1,1,4,3));
+        workbook.refresh_chart(&part).unwrap();
+        assert_eq!(workbook.charts[0].chart.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);
+        assert_eq!(workbook.charts[0].chart.colors,colors_three[..2].to_vec());
+        assert!(workbook.charts[0].chart.validate().is_ok());
+
+        workbook.charts[0].chart.series[0].plot=None;
+        let invalid_save_chart=workbook.charts.clone();
+        let invalid_save_model=workbook.model.to_bytes();
+        let mut save_history=WorkbookHistory::new(&workbook);
+        assert!(workbook.save(FileKind::Xlsx).is_err());
+        assert_eq!(workbook.charts,invalid_save_chart);
+        assert_eq!(workbook.model.to_bytes(),invalid_save_model);
+        assert!(!save_history.record(&workbook));
     }
 }

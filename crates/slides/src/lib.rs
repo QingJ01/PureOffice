@@ -18,9 +18,10 @@ mod inheritance;
 pub mod smartart;
 mod template;
 mod smartart_ooxml;
+mod chart_xml;
 pub mod xml;
 
-use pureoffice_opc::chart::Chart;
+use pureoffice_opc::chart::{Chart, supported_chart};
 use pureoffice_opc::{FileKind, Package, REL, Rel, next_rel_id};
 use std::collections::{HashMap,HashSet};
 use xml::{El, esc, parse};
@@ -31,15 +32,6 @@ const SLIDE_CT: &str = "application/vnd.openxmlformats-officedocument.presentati
 const CHART_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 const CHART_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const DIAGRAM_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
-
-fn supported_chart(xml: &str) -> Option<Chart> {
-    let root = pureoffice_opc::xml::parse(xml)?;
-    let types: Vec<&str> = root.find("plotArea")?.children.iter().filter(|n| n.name.ends_with("Chart")).map(|n| n.name.as_str()).collect();
-    if types.len() != 1 || !matches!(types[0], "barChart" | "lineChart" | "pieChart") {
-        return None;
-    }
-    Chart::parse(xml)
-}
 
 pub type Rgb = u32;
 
@@ -764,15 +756,18 @@ impl Presentation {
     }
 
     /// Insert an editable native chart on slide `ix`; returns its shape id.
-    pub fn add_chart(&mut self, ix: usize, chart: Chart) -> u32 {
+    pub fn add_chart(&mut self, ix: usize, chart: Chart) -> Result<u32,String> {
+        chart.validate().map_err(str::to_string)?;
+        let slide=self.slides.get(ix).ok_or_else(||"Chart target slide does not exist".to_string())?.part.clone();
+        fn max_id(shapes:&[Shape])->u32{let mut max=1;let mut pending:Vec<_>=shapes.iter().collect();while let Some(shape)=pending.pop(){max=max.max(shape.id);pending.extend(shape.children.iter());}max}
+        let id=max_id(&self.slides[ix].shapes).checked_add(1).ok_or_else(||"Slide shape ID space is exhausted".to_string())?;
         let part = self.pkg.free_name("ppt/charts", "chart", "xml");
-        self.pkg.put(&part, chart.to_xml(), Some(CHART_CT));
-        let slide = self.slides[ix].part.clone();
+        let xml=chart.to_xml();
+        self.pkg.put(&part, xml, Some(CHART_CT));
         let mut rels = self.pkg.rels(&slide);
         let rid = next_rel_id(&rels);
         rels.push(Rel { id: rid.clone(), kind: format!("{REL}/chart"), target: part.clone(), external: false });
         self.pkg.set_rels(&slide, &rels);
-        let id = self.next_shape_id(ix);
         let mut shape = Shape::new(id, &format!("Chart {id}"), "rect", (1524000, 1524000, 6096000, 3657600));
         shape.kind = Kind::Chart;
         shape.chart = Some(chart);
@@ -780,7 +775,7 @@ impl Presentation {
         shape.embed = Some(rid);
         self.slides[ix].shapes.push(shape);
         self.slides[ix].dirty = true;
-        id
+        Ok(id)
     }
 
     /// Insert editable native SmartArt on slide `ix`; returns its shape id.
@@ -827,7 +822,32 @@ impl Presentation {
         max(&self.slides[ix].shapes) + 1
     }
 
+    fn validate_chart_models(&self)->Result<HashMap<String,String>,String>{
+        let mut chart_writes=HashMap::new();
+        for slide in &self.slides {
+            let mut pending:Vec<_>=slide.shapes.iter().collect();
+            while let Some(shape)=pending.pop(){
+                if shape.kind==Kind::Chart||shape.chart.is_some()||shape.chart_part.is_some(){
+                    if shape.kind!=Kind::Chart{return Err("Chart model or part is attached to a non-chart shape".into());}
+                    let chart=shape.chart.as_ref().ok_or_else(||"Editable chart shape is missing its model".to_string())?;
+                    chart.validate().map_err(str::to_string)?;
+                    let part=shape.chart_part.as_deref().ok_or_else(||"Editable chart shape is missing its part".to_string())?;
+                    if !self.pkg.has(part){return Err("Editable chart part is missing from the package".into());}
+                    if self.pkg.content_type(part)!=Some(CHART_CT){return Err("Editable chart part has an invalid content type".into());}
+                    let rid=shape.embed.as_deref().ok_or_else(||"Editable chart shape is missing its relationship".to_string())?;
+                    let rel=self.pkg.target(&slide.part,rid).ok_or_else(||"Editable chart relationship is missing".to_string())?;
+                    if rel.external||rel.short_kind()!="chart"||rel.target!=part{return Err("Editable chart relationship does not match its chart part".into());}
+                    let source=self.pkg.text(part).ok_or_else(||"Editable chart part is not valid XML text".to_string())?;
+                    if supported_chart(&source).as_ref()!=Some(chart){chart_writes.insert(part.to_string(),chart_xml::prepare_changed_chart(&source,chart)?);}
+                }
+                pending.extend(shape.children.iter());
+            }
+        }
+        Ok(chart_writes)
+    }
+
     pub fn save(&mut self) -> Result<Vec<u8>, String> {
+        let chart_writes=self.validate_chart_models()?;
         fn validate_native(pkg:&Package,candidate:&mut Package,shapes:&[Shape])->Result<(),String>{
             let mut pending:Vec<_>=shapes.iter().collect();
             while let Some(shape)=pending.pop(){
@@ -870,19 +890,19 @@ impl Presentation {
                 self.slides[i].notes_dirty = false;
             }
         }
-        fn write_charts(pkg: &mut Package, shapes: &[Shape]) {
+        fn write_charts(pkg: &mut Package, shapes: &[Shape],writes:&HashMap<String,String>) {
             for sh in shapes {
-                if let (Some(part), Some(chart)) = (&sh.chart_part, &sh.chart)
-                    && pkg.text(part).and_then(|xml| supported_chart(&xml)).as_ref() != Some(chart)
+                if let Some(part)=&sh.chart_part
+                    && let Some(xml)=writes.get(part)
                 {
-                    pkg.put(part, chart.to_xml(), Some(CHART_CT));
+                    pkg.put(part,xml.clone(),Some(CHART_CT));
                 }
-                write_charts(pkg, &sh.children);
+                write_charts(pkg, &sh.children,writes);
             }
         }
         for s in &mut self.slides {
             s.animations.reconcile(&s.shapes);
-            write_charts(&mut self.pkg, &s.shapes);
+            write_charts(&mut self.pkg, &s.shapes,&chart_writes);
             if !s.dirty&&!s.animations.dirty {
                 continue;
             }
@@ -904,6 +924,7 @@ impl Presentation {
 
     /// Save to a supported presentation format, normalizing the main content type.
     pub fn save_as(&mut self, kind: FileKind) -> Result<Vec<u8>, String> {
+        let _chart_writes=self.validate_chart_models()?;
         if let Some(e)=self.compatibility_report(kind).error() {return Err(e);}
         let content_type = match kind {
             FileKind::Pptx => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"),
