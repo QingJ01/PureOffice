@@ -877,19 +877,20 @@ pub(super) fn box_color(s: &str) -> Option<Hsla> {
 
 /// One sheet, its header/footer and everything placed on it.
 pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: usize, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
-    let (page_w, page_h) = view.setup.size_px();
-    let m = view.setup.margins;
+    let setup = view.page_setup();
+    let (page_w, page_h) = setup.size_px();
+    let m = setup.margins;
     let mut sheet = div().relative().flex_none().w(px(page_w * zoom)).h(px(page_h * zoom)).bg(white()).shadow(theme::shadow_panel());
 
-    let title_page_blank = view.setup.title_page && number == 1;
+    let title_page_blank = setup.title_page && number == 1;
     let editing = |footer: bool| view.hf_edit == Some(crate::writer::HfEdit { page: number - 1, footer });
     if !title_page_blank {
         // M9: `text` may carry \n — paint one element per line and let the
         // band grow by line count (the footer grows upward).
-        let header_lines = view.setup.header.render_lines(number, total);
+        let header_lines = setup.header.render_lines(number, total);
         if editing(false) {
-            let lines = view.setup.header.text.split('\n').count().max(1) as f32;
-            let raw = if view.setup.header.text.is_empty() { "页眉…".to_string() } else { view.setup.header.text.clone() };
+            let lines = setup.header.text.split('\n').count().max(1) as f32;
+            let raw = if setup.header.text.is_empty() { "页眉…".to_string() } else { setup.header.text.clone() };
             sheet = sheet.child(
                 div()
                     .absolute()
@@ -920,11 +921,11 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
                     .children(header_lines),
             );
         }
-        let footer_lines = view.setup.footer.render_lines(number, total);
+        let footer_lines = setup.footer.render_lines(number, total);
         let footer_n = footer_lines.len() as f32;
         if editing(true) {
-            let lines = view.setup.footer.text.split('\n').count().max(1) as f32;
-            let raw = if view.setup.footer.text.is_empty() { "页脚…".to_string() } else { view.setup.footer.text.clone() };
+            let lines = setup.footer.text.split('\n').count().max(1) as f32;
+            let raw = if setup.footer.text.is_empty() { "页脚…".to_string() } else { setup.footer.text.clone() };
             sheet = sheet.child(
                 div()
                     .absolute()
@@ -1034,7 +1035,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
 /// The scrollable stack of sheets.
 pub fn render_pages(view: &WriterView, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
     let total = view.pages.len().max(1);
-    let mut stack = div().flex().flex_col().items_center().gap(px(PAGE_GAP)).py(px(22.)).w_full().min_w(px(view.setup.size_px().0*zoom+2.*SHEET_PAD));
+    let mut stack = div().flex().flex_col().items_center().gap(px(PAGE_GAP)).py(px(22.)).w_full().min_w(px(view.page_setup().size_px().0*zoom+2.*SHEET_PAD));
     for (i, page) in view.pages.pages.iter().enumerate() {
         stack = stack.child(paint_page(view, page, i + 1, total, zoom, cx));
     }

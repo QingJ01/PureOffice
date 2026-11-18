@@ -192,7 +192,6 @@ pub enum ImageOp {
 
 pub struct WriterView {
     pub core: Core,
-    pub setup: PageSetup,
     pub pages: layout::Pages,
     pub scroll: ScrollHandle,
     pub focus: FocusHandle,
@@ -223,8 +222,6 @@ pub struct WriterView {
     /// Unsaved edits (the shell's tab dot and quit prompt read this).
     pub(crate) dirty_flag: Cell<bool>,
     save_pending: bool,
-    /// A 纸张宽度/高度 the page-setup dialog got from a typed custom size.
-    pub(crate) custom_paper_mm: Option<(f32, f32)>,
     /// Keeps the `DialogEvent` subscription alive.
     dialog_sub: Option<Subscription>,
     /// True inside `office::OfficeWindow`: the shell owns the tab strip, so the
@@ -316,6 +313,8 @@ pub struct TocEntry {
 }
 
 impl WriterView {
+    pub fn page_setup(&self) -> &PageSetup { self.core.page_state().setup() }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (doc, path, setup) = open_initial(cx);
         let mut view = Self::build(doc, path, setup, window, cx);
@@ -327,9 +326,10 @@ impl WriterView {
     /// must agree, so both go through `shape_lines`).
     pub(super) fn repaginate(&mut self, window: &mut Window) {
         let pending=self.core.pending_marks.clone();let caret=self.core.sel.head.block;
+        let setup = self.page_setup();
         let pages = {
             let eq_nos=equations::eq_numbers(&self.core.doc);
-            layout::paginate(&self.core.doc, &self.setup, &mut |b, style, width| {
+            layout::paginate(&self.core.doc, setup, &mut |b, style, width| {
                 let mut eqno=eq_nos.get(&b.id).copied().unwrap_or(0);
                 let spec = render::spec_for(style, 1.);
                 if b.text.text.is_empty() {
@@ -596,8 +596,9 @@ impl WriterView {
     /// Which sheet's header/footer band a window point falls in.
     fn hf_band_at(&self, point: Point<Pixels>) -> Option<(usize, bool)> {
         let zoom = self.zoom_used.get();
-        let (_, page_h) = self.setup.size_px();
-        let m = self.setup.margins;
+        let setup = self.page_setup();
+        let (_, page_h) = setup.size_px();
+        let m = setup.margins;
         // Window point → stack coordinates: the scroll container's top, its
         // scroll offset, and the 22px pad above the first sheet.
         const TOP_PAD: f32 = 22.;
@@ -609,8 +610,8 @@ impl WriterView {
         }
         let page = (y / pitch) as usize;
         let in_page = y - page as f32 * pitch;
-        let header_end = (m.top.max(m.header + (self.setup.header.line_count() as f32 - 1.) * 14.) + 14.) * zoom;
-        let footer_start = (page_h - m.footer - 6. - (self.setup.footer.line_count() as f32 - 1.) * 14.) * zoom;
+        let header_end = (m.top.max(m.header + (setup.header.line_count() as f32 - 1.) * 14.) + 14.) * zoom;
+        let footer_start = (page_h - m.footer - 6. - (setup.footer.line_count() as f32 - 1.) * 14.) * zoom;
         let x = f32::from(point.x);
         if in_page <= header_end && x > (m.left * zoom) * 0.4 {
             return Some((page, false));
@@ -624,15 +625,10 @@ impl WriterView {
     /// 页眉/页脚: double-click inside the band starts editing it in place.
     pub(crate) fn start_hf_edit(&mut self, page: usize, footer: bool, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::HeaderFooter, cx) { return; }
+        self.core.break_coalescing();
         self.hf_edit = Some(HfEdit { page, footer });
         self.dragging = false;
         cx.notify();
-    }
-
-    fn hf_text_mut(&mut self) -> Option<&mut String> {
-        let hf = self.hf_edit?;
-        let hf_ref = if hf.footer { &mut self.setup.footer.text } else { &mut self.setup.header.text };
-        Some(hf_ref)
     }
 
     /// Scripted typing for the in-place 页眉/页脚 editor (devtools).
@@ -642,33 +638,30 @@ impl WriterView {
     }
 
     fn hf_insert(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::HeaderFooter, cx) { return; }
-        if let Some(t) = self.hf_text_mut() {
-            t.push_str(text);
-        }
-        self.commit_hf(cx);
+        let Some(hf) = self.hf_edit else { return };
+        let slot = if hf.footer { crate::editor::core::HeaderFooterSlot::Footer } else { crate::editor::core::HeaderFooterSlot::Header };
+        if self.core.insert_header_footer_text(slot, text) { self.commit_hf(cx); }
+        else { self.show_track_error(cx); }
     }
 
     fn hf_backspace(&mut self, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::HeaderFooter, cx) { return; }
-        if let Some(t) = self.hf_text_mut() {
-            t.pop();
-        }
-        self.commit_hf(cx);
+        let Some(hf) = self.hf_edit else { return };
+        let slot = if hf.footer { crate::editor::core::HeaderFooterSlot::Footer } else { crate::editor::core::HeaderFooterSlot::Header };
+        if self.core.delete_header_footer_text(slot) { self.commit_hf(cx); }
+        else { self.show_track_error(cx); }
     }
 
-    /// Re-lay out (the band is read from `self.setup`, persisted with the doc).
+    /// Re-lay out from the Core-owned runtime page state.
     fn commit_hf(&mut self, cx: &mut Context<Self>) {
         if self.hf_edit.is_none() {
             return;
         }
-        self.core.dirty = false;
         self.changed(cx);
     }
 
     pub fn end_hf_edit(&mut self, cx: &mut Context<Self>) {
         if self.hf_edit.take().is_some() {
-            self.commit_hf(cx);
+            self.core.break_coalescing();
             cx.notify();
         }
     }
@@ -888,7 +881,7 @@ impl WriterView {
     /// Scroll so `page` (0-based) starts at the top of the page area.
     pub fn goto_page(&mut self, page: usize, cx: &mut Context<Self>) {
         let zoom = self.zoom_used.get().max(0.01);
-        let (_w, h) = self.setup.size_px();
+        let (_w, h) = self.page_setup().size_px();
         let y = (22. + page as f32 * (h * zoom + render::PAGE_GAP)).max(0.);
         self.scroll.set_offset(point(px(0.), px(-y)));
         cx.notify();
@@ -955,7 +948,7 @@ impl WriterView {
     /// 1-based page under the top of the scroll viewport.
     pub fn current_page(&self) -> usize {
         let zoom = self.zoom_used.get().max(0.01);
-        let (_w, h) = self.setup.size_px();
+        let (_w, h) = self.page_setup().size_px();
         let sheet = h * zoom + render::PAGE_GAP;
         // Scroll offsets are negative past the top (see `home_scrollbar`).
         let top = (-f32::from(self.scroll.offset().y)).max(0.);
@@ -1085,7 +1078,7 @@ impl WriterView {
     /// Absolute y of the caret's line inside the scrolled stack.
     fn caret_abs_y(&self, zoom: f32) -> Option<f32> {
         let (page,y)=comment::anchor_location(&self.core,&self.pages,self.core.sel.head)?;
-        Some(22.+page as f32*(self.setup.size_px().1*zoom+render::PAGE_GAP)+(self.setup.margins.top+y)*zoom)
+        Some(22.+page as f32*(self.page_setup().size_px().1*zoom+render::PAGE_GAP)+(self.page_setup().margins.top+y)*zoom)
     }
 
     /// Home / End of the caret's line.
@@ -1480,7 +1473,7 @@ impl WriterView {
     pub fn insert_section_break(&mut self, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         self.core.checkpoint(EditKind::Other);
-        if self.core.insert_section_break(self.setup.clone()).is_some() {
+        if self.core.insert_section_break(self.page_setup().clone()).is_some() {
             self.core.dirty = false;
             self.changed(cx);
         } else if !self.show_track_error(cx) {
@@ -1627,15 +1620,21 @@ impl WriterView {
     /// 页码 (Ribbon 插入 › 页码): the footer shows PAGE numbers.
     pub fn toggle_page_number(&mut self, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
-        self.setup.footer.page_number = !self.setup.footer.page_number;
-        self.changed(cx);
+        let mut setup = self.page_setup().clone();
+        setup.footer.page_number = !setup.footer.page_number;
+        let custom = self.core.page_state().custom_paper_mm();
+        if self.core.set_page_state(setup, custom) { self.changed(cx); }
+        else { self.show_track_error(cx); }
     }
 
     /// 纸张方向 (Ribbon 页面布局).
     pub fn toggle_orientation(&mut self, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
-        self.setup.portrait = !self.setup.portrait;
-        self.changed(cx);
+        let mut setup = self.page_setup().clone();
+        setup.portrait = !setup.portrait;
+        let custom = self.core.page_state().custom_paper_mm();
+        if self.core.set_page_state(setup, custom) { self.changed(cx); }
+        else { self.show_track_error(cx); }
     }
 
     /// 更新目录 (引用 › 更新目录): re-run the heading walk and repaginate.
@@ -2384,7 +2383,7 @@ impl Render for WriterView {
         self.img_hits.borrow_mut().clear();
         let viewport = window.viewport_size();
         let pane = (f32::from(viewport.width), f32::from(viewport.height) - crate::ribbon::TOTAL_H - 36. - 26.);
-        let page = self.setup.size_px();
+        let page = self.page_setup().size_px();
         // `zoom` is the displayed percentage; the page is laid out at 72 dpi.
         let zoom = if self.zoom > 0. { self.zoom } else { render::fit_page(pane, page) };
         let scale = zoom * render::BASE_SCALE;
@@ -2784,6 +2783,7 @@ fn open_initial(cx: &mut Context<WriterView>) -> (Document, Option<PathBuf>, Pag
 #[cfg(test)]
 mod ime_tests {
     use super::{apply_ime_update, cancel_ime, commit_ime, end_ime, input_text_for_range, marked_range16, select_ime_range, WriterView};
+    use super::dialogs;
     use crate::editor::core::{Core, Pos, Selection};
     use crate::model::{Block, BlockId, BlockKind, Document, RichText, TextBox, TrackKind, TrackSettings};
     use crate::page::{HeaderFooter, Margins, PageSetup, mm_to_px};
@@ -2881,7 +2881,7 @@ mod ime_tests {
     fn writer_stage(view:&WriterView)->WriterStage {
         WriterStage {
             document:view.core.doc.clone(),
-            setup:view.setup.clone(),
+            setup:view.page_setup().clone(),
             layout:layout_snapshot(view),
             pages_stale:view.pages_stale,
             page_info:(view.current_page().max(1),view.pages.len().max(1)),
@@ -3018,6 +3018,38 @@ mod ime_tests {
         (core, id)
     }
 
+    fn assert_page_outputs(view: &WriterView, expected: &PageSetup) {
+        assert_eq!(view.page_setup(), expected);
+        assert!((view.pages.content_w - expected.content_w()).abs() < 0.01);
+        let (w, h) = expected.size_px();
+        let pdf = super::pdf::to_pdf_doc(view).expect("PDF export");
+        assert!((pdf.w - w * 0.75).abs() < 0.01);
+        assert!((pdf.h - h * 0.75).abs() < 0.01);
+        let pdf_has_text = |needle: &str| pdf.pages.iter().flat_map(|page| page.items.iter()).any(|item| match item {
+            pureoffice_core::pdf::Item::Text { spans, .. } => spans.iter().any(|span| span.text.contains(needle)),
+            pureoffice_core::pdf::Item::TextRow { groups, .. } => groups.iter().any(|(spans, _)| spans.iter().any(|span| span.text.contains(needle))),
+            _ => false,
+        });
+        let total = pdf.pages.len();
+        let header = expected.header.render(1, total);
+        if !header.is_empty() { assert!(pdf_has_text(&header)); }
+        let footer = expected.footer.render(1, total);
+        if !footer.is_empty() { assert!(pdf_has_text(&footer)); }
+
+        let docx = crate::docx::export(&view.core.doc, &crate::docx::Options { page: Some(view.page_setup()), ..Default::default() });
+        let package = pureoffice_opc::Package::read(&docx.bytes).unwrap();
+        let body = package.text("word/document.xml").unwrap();
+        assert_eq!(body.contains("w:orient=\"landscape\""), !expected.portrait);
+        if !expected.header.text.is_empty() {
+            assert!(package.text("word/header1.xml").unwrap().contains(&expected.header.text));
+        }
+        if !expected.footer.text.is_empty() {
+            assert!(package.text("word/footer1.xml").unwrap().contains(&expected.footer.text));
+        }
+        let recovery = pureoffice_core::recovery::writer_snapshot(&view.core.doc, view.page_setup(), None).unwrap();
+        assert_eq!(pureoffice_core::recovery::read_writer(&recovery).unwrap().page, *expected);
+    }
+
     fn textbox_selection_and_caret(view: &gpui::Entity<WriterView>, cx: &mut VisualTestContext) -> (Range<usize>, Bounds<Pixels>) {
         cx.update(|window, app| view.update(app, |view, cx| {
             let field = view.dialogs.read(cx).field(super::dialogs::FieldSlot::Comment).clone();
@@ -3051,6 +3083,12 @@ mod ime_tests {
     fn prepare_page_setup_test(cx: &mut TestAppContext) {
         cx.update(crate::input::bind_keys);
         cx.update(crate::app::bind_keys);
+    }
+
+    fn set_page_setup_test_state(view: &mut WriterView, custom: Option<(f32, f32)>) {
+        let doc = view.core.doc.clone();
+        let setup = view.page_setup().clone();
+        view.core = Core::with_page_state(doc, setup, custom);
     }
 
     fn open_page_setup_dialog(view: &gpui::Entity<WriterView>, cx: &mut VisualTestContext) {
@@ -3088,8 +3126,8 @@ mod ime_tests {
     ) {
         view.update(cx, |view, _| {
             assert_eq!(&view.core.doc, expected_doc);
-            assert_eq!(&view.setup, expected_setup);
-            assert_eq!(view.custom_paper_mm, expected_custom);
+            assert_eq!(view.page_setup(), expected_setup);
+            assert_eq!(view.core.page_state().custom_paper_mm(), expected_custom);
             assert_eq!(view.core.generation, expected_generation);
             assert!(!view.core.dirty);
             assert!(!view.dirty_flag.get());
@@ -3797,6 +3835,674 @@ mod ime_tests {
     }
 
     #[gpui::test]
+    fn writer_page_dialog_ribbon_live_header_and_body_share_history(cx: &mut TestAppContext) {
+        let body = Block::text("");
+        let id = body.id;
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = WriterView::build(Document { blocks: vec![body], ..Default::default() }, None, PageSetup::default(), window, cx);
+            view.core.sel = Selection::caret(Pos::new(id, 0));
+            view
+        });
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                let initial = view.core.page_state().clone();
+                view.insert_text("A", cx);
+                let mut setup = view.page_setup().clone();
+                setup.margins.left += 5.;
+                setup.header.text = "Dialog".into();
+                view.apply_dialog_result(&dialogs::DialogResult::PageSetup { setup, custom_paper_mm: None }, window, cx);
+                let after_page_setup = view.core.page_state().clone();
+
+                let mut hf = view.page_setup().clone();
+                hf.footer.text = "Footer".into();
+                view.apply_dialog_result(&dialogs::DialogResult::HeaderFooter(dialogs::HeaderFooterResult { setup: hf }), window, cx);
+                let after_header_footer = view.core.page_state().clone();
+                view.toggle_orientation(cx);
+                let after_orientation = view.core.page_state().clone();
+                view.toggle_page_number(cx);
+                let after_page_number = view.core.page_state().clone();
+
+                view.core.dirty = false;
+                view.start_hf_edit(0, false, cx);
+                view.insert_text(" Live", cx);
+                assert!(view.core.dirty);
+                view.end_hf_edit(cx);
+                let after_live_header = view.core.page_state().clone();
+                view.core.dirty = false;
+                view.start_hf_edit(0, true, cx);
+                view.insert_text("X", cx);
+                assert!(view.core.dirty);
+                view.end_hf_edit(cx);
+                let after_live_footer_insert = view.core.page_state().clone();
+                view.core.dirty = false;
+                view.start_hf_edit(0, true, cx);
+                view.backspace(cx);
+                assert!(view.core.dirty);
+                view.end_hf_edit(cx);
+                let after_live_footer_delete = view.core.page_state().clone();
+                view.insert_text("C", cx);
+                assert_eq!(view.core.text_of(id).unwrap().text, "AC");
+                assert_eq!(view.page_setup().header.text, "Dialog Live");
+                assert_eq!(view.page_setup().footer.text, "Footer");
+                assert!(!view.page_setup().portrait);
+                assert!(!view.page_setup().footer.page_number);
+                let final_setup = view.page_setup().clone();
+                view.repaginate(window);
+                assert!((view.pages.content_w - final_setup.content_w()).abs() < 0.01);
+                assert_page_outputs(view, &final_setup);
+
+                view.undo(cx);
+                assert_eq!(view.core.text_of(id).unwrap().text, "A");
+                view.undo(cx);
+                assert_eq!(view.core.page_state(), &after_live_footer_insert);
+                assert_eq!(view.page_setup().footer.text, "FooterX");
+                view.undo(cx);
+                assert_eq!(view.core.page_state(), &after_live_header);
+                assert_eq!(view.page_setup().footer.text, "Footer");
+                view.undo(cx);
+                assert_eq!(view.core.page_state(), &after_page_number);
+                assert_eq!(view.page_setup().header.text, "Dialog");
+                view.undo(cx);
+                assert_eq!(view.core.page_state(), &after_orientation);
+                assert!(view.page_setup().footer.page_number);
+                view.repaginate(window);
+                assert_page_outputs(view, after_orientation.setup());
+                view.undo(cx);
+                assert_eq!(view.core.page_state(), &after_header_footer);
+                view.undo(cx);
+                assert_eq!(view.core.page_state(), &after_page_setup);
+                view.undo(cx);
+                assert_eq!(view.core.page_state(), &initial);
+                assert_eq!(view.core.text_of(id).unwrap().text, "A");
+                view.undo(cx);
+                assert_eq!(view.core.text_of(id).unwrap().text, "");
+                view.repaginate(window);
+                assert_page_outputs(view, initial.setup());
+
+                view.redo(cx);
+                assert_eq!(view.core.text_of(id).unwrap().text, "A");
+                view.redo(cx);
+                assert_eq!(view.core.page_state(), &after_page_setup);
+                view.redo(cx);
+                assert_eq!(view.core.page_state(), &after_header_footer);
+                view.redo(cx);
+                assert_eq!(view.core.page_state(), &after_orientation);
+                view.redo(cx);
+                assert_eq!(view.core.page_state(), &after_page_number);
+                view.redo(cx);
+                assert_eq!(view.core.page_state(), &after_live_header);
+                view.redo(cx);
+                assert_eq!(view.core.page_state(), &after_live_footer_insert);
+                view.redo(cx);
+                assert_eq!(view.core.page_state(), &after_live_footer_delete);
+                view.redo(cx);
+                assert_eq!(view.page_setup().header.text, "Dialog Live");
+                assert_eq!(view.page_setup().footer.text, "Footer");
+                view.redo(cx);
+                assert_eq!(view.core.text_of(id).unwrap().text, "AC");
+                view.repaginate(window);
+                assert!((view.pages.content_w - final_setup.content_w()).abs() < 0.01);
+                assert_page_outputs(view, &final_setup);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn writer_page_setup_noops_escape_and_invalid_section_do_not_edit(cx: &mut TestAppContext) {
+        cx.update(dialogs::bind_keys);
+        let section = Block::new(BlockKind::Section {
+            setup: Box::new(PageSetup::default()),
+            raw: "raw section properties".into(),
+        }, RichText::default());
+        let section_id = section.id;
+        let body = Block::text("");
+        let body_id = body.id;
+        let mut global_setup = PageSetup::default();
+        global_setup.margins.top = 0.;
+        global_setup.margins.bottom = 0.;
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(
+            Document { blocks: vec![section, body], ..Default::default() }, None, global_setup.clone(), window, cx,
+        ));
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.open_page_setup(window, cx);
+            assert!(view.dialogs.read(cx).active.is_some());
+        }));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, app| window.draw(app).clear());
+        view.update(cx, |view, cx| {
+            assert!(view.dialogs.read(cx).active.is_none());
+            assert!(!view.core.undo());
+            assert!(!view.dirty_flag.get());
+            assert_eq!(view.core.page_state().setup(), &global_setup);
+            assert_eq!(view.core.section_setup(section_id), Some(PageSetup::default()));
+            assert!(matches!(&view.core.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw == "raw section properties"));
+            assert!(view.sect_edit.is_none());
+        });
+
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.open_section_setup(body_id, window, cx);
+            assert!(view.sect_edit.is_none());
+            assert!(view.dialogs.read(cx).active.is_none());
+            view.open_section_setup(section_id, window, cx);
+            assert_eq!(view.sect_edit, Some(section_id));
+            assert!(view.dialogs.read(cx).active.is_some());
+            assert!(matches!(view.dialogs.read(cx).active.as_ref(), Some(dialogs::Dialog::PageSetup(p)) if p.custom_mm.is_none()));
+        }));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, app| window.draw(app).clear());
+        view.update(cx, |view, cx| {
+            assert!(view.sect_edit.is_none());
+            assert!(view.dialogs.read(cx).active.is_none());
+            assert!(!view.core.undo());
+            assert!(!view.dirty_flag.get());
+            assert_eq!(view.core.section_setup(section_id), Some(PageSetup::default()));
+        });
+
+        cx.update(|window, app| view.update(app, |view, cx| {
+            let setup = view.page_setup().clone();
+            view.apply_dialog_result(&dialogs::DialogResult::PageSetup { setup, custom_paper_mm: None }, window, cx);
+            view.start_hf_edit(0, false, cx);
+            view.backspace(cx);
+            view.end_hf_edit(cx);
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+            assert!(!view.core.undo());
+
+            let global = view.core.page_state().clone();
+            let mut section_setup = PageSetup::default();
+            section_setup.portrait = false;
+            section_setup.margins.left += 4.;
+            view.sect_edit = Some(section_id);
+            view.apply_dialog_result(&dialogs::DialogResult::PageSetup {
+                setup: section_setup.clone(), custom_paper_mm: Some((221., 301.)),
+            }, window, cx);
+            assert_eq!(view.core.page_state(), &global);
+            assert_eq!(view.core.section_setup(section_id), Some(section_setup));
+            assert!(matches!(&view.core.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw.is_empty()));
+            assert!(view.core.undo());
+            assert_eq!(view.core.page_state(), &global);
+            assert_eq!(view.core.section_setup(section_id), Some(PageSetup::default()));
+            assert!(matches!(&view.core.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw == "raw section properties"));
+            assert!(!view.core.undo());
+
+            view.toggle_orientation(cx);
+            assert!(!view.page_setup().portrait);
+            assert_eq!(view.page_setup().margins.top, 0.);
+            assert_eq!(view.page_setup().margins.bottom, 0.);
+            view.core.undo();
+            assert_eq!(view.page_setup(), &global_setup);
+            assert!(!view.core.undo());
+        }));
+    }
+
+    #[gpui::test]
+    fn writer_page_dialog_roundtrips_and_preserves_redo(cx: &mut TestAppContext) {
+        cx.update(dialogs::bind_keys);
+        let body = Block::text("");
+        let body_id = body.id;
+        let mut imported_setup = PageSetup::default();
+        imported_setup.margins.top = 95.12345;
+        imported_setup.margins.bottom = 96.7777;
+        imported_setup.margins.left = 90.1234;
+        imported_setup.margins.right = 91.9876;
+        imported_setup.margins.header = 30.5432;
+        imported_setup.margins.footer = 45.6789;
+        imported_setup.header.text = "Imported header".into();
+        imported_setup.header.align.clear();
+        let initial = imported_setup.clone();
+        let custom = (211.234, 298.765);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = WriterView::build(Document { blocks: vec![body], ..Default::default() }, None, imported_setup, window, cx);
+            view.core = Core::with_page_state(view.core.doc.clone(), initial.clone(), Some(custom));
+            view.core.sel = Selection::caret(Pos::new(body_id, 0));
+            view.core.insert_text("A");
+            assert!(view.core.undo());
+            view.core.dirty = false;
+            view.dirty_flag.set(false);
+            view
+        });
+        cx.simulate_resize(size(px(2200.), px(1000.)));
+        cx.update(|window, app| window.draw(app).clear());
+        let verify_redo = |view: &mut WriterView| {
+            assert_eq!(view.core.page_state().setup(), &initial);
+            assert_eq!(view.core.page_state().custom_paper_mm(), Some(custom));
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+            assert!(view.core.redo(), "no-op dialog must preserve the existing redo");
+            assert_eq!(view.core.text_of(body_id).unwrap().text, "A");
+            assert!(view.core.undo());
+            assert_eq!(view.core.text_of(body_id).unwrap().text, "");
+            view.core.dirty = false;
+            view.dirty_flag.set(false);
+        };
+
+        cx.update(|window, app| view.update(app, |view, cx| view.open_page_setup(window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, app| window.draw(app).clear());
+        view.update(cx, |view, _| verify_redo(view));
+
+        cx.update(|window, app| view.update(app, |view, cx| view.open_page_setup(window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, app| window.draw(app).clear());
+        view.update(cx, |view, cx| {
+            assert!(view.dialogs.read(cx).active.is_none());
+            verify_redo(view);
+        });
+
+        cx.update(|window, app| view.update(app, |view, cx| view.open_header_footer(window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|window, app| view.update(app, |view, cx| view.dialogs.update(cx, |d, cx| d.cancel(window, cx))));
+        view.update(cx, |view, cx| {
+            assert!(view.dialogs.read(cx).active.is_none());
+            verify_redo(view);
+        });
+
+        cx.update(|window, app| view.update(app, |view, cx| view.open_header_footer(window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, app| window.draw(app).clear());
+        view.update(cx, |view, cx| {
+            assert!(view.dialogs.read(cx).active.is_none());
+            verify_redo(view);
+        });
+    }
+
+    #[gpui::test]
+    fn writer_imported_non_integral_page_setup_confirm_is_noop(cx: &mut TestAppContext) {
+        cx.update(dialogs::bind_keys);
+        let mut setup = PageSetup::default();
+        setup.margins.top = 95.12345;
+        setup.margins.bottom = 96.7777;
+        setup.margins.left = 90.1234;
+        setup.margins.right = 91.9876;
+        let imported_doc = Document { blocks: vec![Block::text("")], ..Default::default() };
+        let imported_bytes = crate::docx::export(&imported_doc, &crate::docx::Options { page: Some(&setup), ..Default::default() }).bytes;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let imported_path = std::env::temp_dir().join(format!("pureoffice-writer-nonintegral-margin-{}-{nonce}.docx", std::process::id()));
+        std::fs::write(&imported_path, imported_bytes).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::from_open(
+            &crate::office::DocOpen::File(imported_path.clone()), window, cx,
+        ));
+        std::fs::remove_file(&imported_path).unwrap();
+        let (body_id, initial) = view.update(cx, |view, _| {
+            let initial = view.page_setup().clone();
+            assert_ne!(initial.margins.top.fract(), 0.);
+            assert_ne!(initial.margins.bottom.fract(), 0.);
+            assert_ne!(initial.margins.left.fract(), 0.);
+            (view.core.doc.blocks[0].id, initial)
+        });
+        view.update(cx, |view, _| {
+            view.core.sel = Selection::caret(Pos::new(body_id, 0));
+            view.core.insert_text("A");
+            assert!(view.core.undo());
+            view.core.dirty = false;
+            view.dirty_flag.set(false);
+        });
+        cx.simulate_resize(size(px(2200.), px(1000.)));
+        cx.update(|window, app| window.draw(app).clear());
+
+        cx.update(|window, app| view.update(app, |view, cx| view.open_page_setup(window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, app| window.draw(app).clear());
+        view.update(cx, |view, cx| {
+            assert!(view.dialogs.read(cx).active.is_none());
+            assert_eq!(view.page_setup(), &initial);
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+            assert!(view.core.redo());
+            assert_eq!(view.core.text_of(body_id).unwrap().text, "A");
+            assert!(view.core.undo());
+            assert_eq!(view.core.text_of(body_id).unwrap().text, "");
+            view.core.dirty = false;
+            view.dirty_flag.set(false);
+        });
+    }
+
+    #[gpui::test]
+    fn writer_formal_xml_default_page_setup_enter_preserves_state_and_redo(cx: &mut TestAppContext) {
+        cx.update(dialogs::bind_keys);
+        let fixture_bytes = include_bytes!("../../crates/core/tests/fixtures/writer-formal-page-setup.xml");
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let fixture_path = std::env::temp_dir().join(format!("pureoffice-writer-formal-page-setup-{}-{nonce}.xml", std::process::id()));
+        std::fs::write(&fixture_path, fixture_bytes).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::from_open(
+            &crate::office::DocOpen::File(fixture_path.clone()), window, cx,
+        ));
+        std::fs::remove_file(&fixture_path).unwrap();
+        let (initial_doc, initial_page, redo_doc) = view.update(cx, |view, _| {
+            let body_id = view.core.doc.blocks.iter().find_map(|block| {
+                view.core.text_of(block.id)
+                    .filter(|text| text.text.contains("BACKGROUND PR8 FORMAL DOC"))
+                    .map(|_| block.id)
+            }).expect("original FormalFixture.xml body must be loaded");
+            let initial_doc = view.core.doc.clone();
+            let initial_page = view.core.page_state().clone();
+            assert_eq!(view.page_setup().paper, crate::page::Paper::A4);
+            assert!(view.page_setup().portrait);
+            assert_eq!(view.page_setup().margins.left, 120.);
+            assert_eq!(view.page_setup().margins.right, 120.);
+            assert_eq!(initial_page.custom_paper_mm(), None);
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+
+            let offset = view.core.text_of(body_id).unwrap().text.len();
+            view.core.sel = Selection::caret(Pos::new(body_id, offset));
+            view.core.insert_text("redo marker");
+            let redo_doc = view.core.doc.clone();
+            assert!(view.core.undo());
+            assert_eq!(view.core.doc, initial_doc);
+            view.core.dirty = false;
+            view.dirty_flag.set(false);
+            (initial_doc, initial_page, redo_doc)
+        });
+        cx.simulate_resize(size(px(2200.), px(1000.)));
+        cx.update(|window, app| window.draw(app).clear());
+
+        cx.update(|window, app| view.update(app, |view, cx| view.open_page_setup(window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, app| window.draw(app).clear());
+        view.update(cx, |view, cx| {
+            assert!(view.dialogs.read(cx).active.is_none());
+            assert_eq!(view.core.doc, initial_doc);
+            assert_eq!(view.core.page_state(), &initial_page);
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+            assert!(view.core.redo(), "unmodified PageSetup confirmation must preserve the redo entry");
+            assert_eq!(view.core.doc, redo_doc);
+            assert!(view.core.undo());
+            assert_eq!(view.core.doc, initial_doc);
+        });
+    }
+
+    fn assert_imported_zero_margin_page_setup_noop(cx: &mut TestAppContext, setup: PageSetup, name: &str) {
+        let imported_doc = Document { blocks: vec![Block::text("zero margin body")], ..Default::default() };
+        let imported_bytes = crate::docx::export(&imported_doc, &crate::docx::Options { page: Some(&setup), ..Default::default() }).bytes;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let imported_path = std::env::temp_dir().join(format!("pureoffice-writer-zero-margin-{}-{name}-{nonce}.docx", std::process::id()));
+        std::fs::write(&imported_path, imported_bytes).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::from_open(
+            &crate::office::DocOpen::File(imported_path.clone()), window, cx,
+        ));
+        std::fs::remove_file(&imported_path).unwrap();
+        let (body_id, initial_doc, initial_page, redo_doc) = view.update(cx, |view, _| {
+            let body_id = view.core.doc.blocks[0].id;
+            let initial_doc = view.core.doc.clone();
+            let initial_page = view.core.page_state().clone();
+            assert_eq!(view.page_setup().margins.top, setup.margins.top);
+            assert_eq!(view.page_setup().margins.bottom, setup.margins.bottom);
+            assert_eq!(view.page_setup().margins.left, setup.margins.left);
+            assert_eq!(view.page_setup().margins.right, setup.margins.right);
+            assert_eq!(view.page_setup().margins.header, setup.margins.header);
+            assert_eq!(view.page_setup().margins.footer, setup.margins.footer);
+            assert_eq!(view.page_setup().margins.top, 0.);
+            assert_eq!(view.page_setup().margins.bottom, 0.);
+            assert!(view.page_setup().content_w() > 0.);
+            assert!(view.page_setup().content_h() > 0.);
+            assert!(view.page_setup().margins.header > 0.);
+            assert!(view.page_setup().margins.footer > 0.);
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+
+            let offset = view.core.text_of(body_id).unwrap().text.len();
+            view.core.sel = Selection::caret(Pos::new(body_id, offset));
+            view.core.insert_text("redo marker");
+            let redo_doc = view.core.doc.clone();
+            assert!(view.core.undo());
+            assert_eq!(view.core.doc, initial_doc);
+            view.core.dirty = false;
+            view.dirty_flag.set(false);
+            (body_id, initial_doc, initial_page, redo_doc)
+        });
+        cx.simulate_resize(size(px(2200.), px(1000.)));
+        cx.update(|window, app| window.draw(app).clear());
+
+        cx.update(|window, app| view.update(app, |view, cx| view.open_page_setup(window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, app| window.draw(app).clear());
+        view.update(cx, |view, cx| {
+            assert!(view.dialogs.read(cx).active.is_none());
+            assert_eq!(view.core.doc, initial_doc);
+            assert_eq!(view.core.page_state(), &initial_page);
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+            assert!(view.core.redo(), "unmodified zero-margin confirmation must preserve redo");
+            assert_eq!(view.core.doc, redo_doc);
+            assert!(view.core.undo());
+            assert_eq!(view.core.doc, initial_doc);
+            assert_eq!(view.core.text_of(body_id).unwrap().text, "zero margin body");
+        });
+    }
+
+    #[gpui::test]
+    fn writer_zero_margin_page_setup_enter_preserves_imported_state_and_redo(cx: &mut TestAppContext) {
+        cx.update(dialogs::bind_keys);
+        let mut setup = PageSetup::default();
+        setup.margins.top = 0.;
+        setup.margins.bottom = 0.;
+        setup.margins.header = 48.;
+        setup.margins.footer = 72.;
+        assert_imported_zero_margin_page_setup_noop(cx, setup, "vertical");
+    }
+
+    #[gpui::test]
+    fn writer_all_zero_body_margins_page_setup_enter_preserves_imported_state_and_redo(cx: &mut TestAppContext) {
+        cx.update(dialogs::bind_keys);
+        let mut setup = PageSetup::default();
+        setup.margins.top = 0.;
+        setup.margins.bottom = 0.;
+        setup.margins.left = 0.;
+        setup.margins.right = 0.;
+        setup.margins.header = 48.;
+        setup.margins.footer = 72.;
+        assert_imported_zero_margin_page_setup_noop(cx, setup, "all-body");
+    }
+
+    #[gpui::test]
+    fn writer_zero_margin_section_page_setup_enter_preserves_raw_and_global_state(cx: &mut TestAppContext) {
+        cx.update(dialogs::bind_keys);
+        let mut section_setup = PageSetup::default();
+        section_setup.margins.top = 0.;
+        section_setup.margins.bottom = 0.;
+        section_setup.margins.left = 0.;
+        section_setup.margins.right = 0.;
+        section_setup.margins.header = 48.;
+        section_setup.margins.footer = 72.;
+        let section = Block::new(BlockKind::Section {
+            setup: Box::new(section_setup.clone()),
+            raw: "raw section properties".into(),
+        }, RichText::default());
+        let section_id = section.id;
+        let body = Block::text("section body");
+        let body_id = body.id;
+        let global_setup = PageSetup::default();
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(
+            Document { blocks: vec![section, body], ..Default::default() }, None, global_setup.clone(), window, cx,
+        ));
+        let (initial_doc, initial_page, redo_doc) = view.update(cx, |view, _| {
+            let initial_doc = view.core.doc.clone();
+            let initial_page = view.core.page_state().clone();
+            view.core.sel = Selection::caret(Pos::new(body_id, view.core.text_of(body_id).unwrap().text.len()));
+            view.core.insert_text("redo marker");
+            let redo_doc = view.core.doc.clone();
+            assert!(view.core.undo());
+            assert_eq!(view.core.doc, initial_doc);
+            view.core.dirty = false;
+            view.dirty_flag.set(false);
+            (initial_doc, initial_page, redo_doc)
+        });
+        cx.simulate_resize(size(px(2200.), px(1000.)));
+        cx.update(|window, app| window.draw(app).clear());
+
+        cx.update(|window, app| view.update(app, |view, cx| view.open_section_setup(section_id, window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, app| window.draw(app).clear());
+        view.update(cx, |view, cx| {
+            assert!(view.dialogs.read(cx).active.is_none());
+            assert!(view.sect_edit.is_none());
+            assert_eq!(view.core.doc, initial_doc);
+            assert_eq!(view.core.page_state(), &initial_page);
+            assert_eq!(view.core.section_setup(section_id), Some(section_setup.clone()));
+            assert!(matches!(&view.core.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw == "raw section properties"));
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+            assert!(view.core.redo(), "unmodified section confirmation must preserve redo");
+            assert_eq!(view.core.doc, redo_doc);
+            assert!(view.core.undo());
+            assert_eq!(view.core.doc, initial_doc);
+            assert_eq!(view.core.page_state().setup(), &global_setup);
+            assert!(matches!(&view.core.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw == "raw section properties"));
+        });
+    }
+
+    #[gpui::test]
+    fn writer_page_setup_rejects_invalid_dimensions_and_margins(cx: &mut TestAppContext) {
+        cx.update(dialogs::bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(
+            Document::default(), None, PageSetup::default(), window, cx,
+        ));
+        let cases: [(&str, bool, &[(dialogs::FieldSlot, &str)]); 15] = [
+            ("negative margin", true, &[(dialogs::FieldSlot::TopCm, "-0.01")]),
+            ("NaN margin", true, &[(dialogs::FieldSlot::TopCm, "NaN")]),
+            ("infinite margin", true, &[(dialogs::FieldSlot::BottomCm, "inf")]),
+            ("negative paper width", true, &[(dialogs::FieldSlot::PaperW, "-0.01")]),
+            ("NaN paper height", true, &[(dialogs::FieldSlot::PaperH, "NaN")]),
+            ("zero paper width", true, &[(dialogs::FieldSlot::PaperW, "0")]),
+            ("zero paper height", true, &[(dialogs::FieldSlot::PaperH, "0")]),
+            ("portrait zero content width", true, &[(dialogs::FieldSlot::LeftCm, "10.5"), (dialogs::FieldSlot::RightCm, "10.5")]),
+            ("portrait zero content height", true, &[(dialogs::FieldSlot::TopCm, "14.85"), (dialogs::FieldSlot::BottomCm, "14.85")]),
+            ("landscape zero content width", false, &[(dialogs::FieldSlot::LeftCm, "14.85"), (dialogs::FieldSlot::RightCm, "14.85")]),
+            ("landscape zero content height", false, &[(dialogs::FieldSlot::TopCm, "10.5"), (dialogs::FieldSlot::BottomCm, "10.5")]),
+            ("portrait negative content width", true, &[(dialogs::FieldSlot::LeftCm, "10.6"), (dialogs::FieldSlot::RightCm, "10.6")]),
+            ("portrait negative content height", true, &[(dialogs::FieldSlot::TopCm, "14.9"), (dialogs::FieldSlot::BottomCm, "14.9")]),
+            ("landscape negative content width", false, &[(dialogs::FieldSlot::LeftCm, "14.9"), (dialogs::FieldSlot::RightCm, "14.9")]),
+            ("landscape negative content height", false, &[(dialogs::FieldSlot::TopCm, "10.6"), (dialogs::FieldSlot::BottomCm, "10.6")]),
+        ];
+        cx.simulate_resize(size(px(2200.), px(1000.)));
+        for (name, portrait, fields) in cases {
+            let mut setup = PageSetup::default();
+            setup.portrait = portrait;
+            view.update(cx, |view, _| {
+                view.core.set_page_state(setup.clone(), None);
+                view.core.dirty = false;
+                view.dirty_flag.set(false);
+            });
+            let (initial_doc, initial_page) = view.update(cx, |view, _| (view.core.doc.clone(), view.core.page_state().clone()));
+            cx.update(|window, app| view.update(app, |view, cx| view.open_page_setup(window, cx)));
+            cx.update(|window, app| window.draw(app).clear());
+            view.update(cx, |view, cx| view.dialogs.update(cx, |d, cx| {
+                for (slot, value) in fields {
+                    d.field(*slot).update(cx, |field, cx| field.set_text(value, cx));
+                }
+            }));
+            cx.simulate_keystrokes("enter");
+            cx.update(|window, app| window.draw(app).clear());
+            view.update(cx, |view, cx| {
+                assert!(view.dialogs.read(cx).active.is_some(), "{name} must keep Page Setup open");
+                assert!(view.dialogs.read(cx).error().is_some(), "{name} must show validation error");
+                assert_eq!(view.core.doc, initial_doc, "{name} must not mutate the document");
+                assert_eq!(view.core.page_state(), &initial_page, "{name} must not apply page state");
+                assert!(!view.core.dirty, "{name} must remain clean");
+                assert!(!view.dirty_flag.get(), "{name} must not mark the view dirty");
+            });
+            cx.simulate_keystrokes("escape");
+            cx.update(|window, app| window.draw(app).clear());
+            view.update(cx, |view, cx| assert!(view.dialogs.read(cx).active.is_none(), "{name} must cancel cleanly"));
+        }
+    }
+
+    #[gpui::test]
+    fn writer_page_template_import_and_recovery_start_without_history(cx: &mut TestAppContext) {
+        let template_xml: &'static [u8] = b"<title>Template</title><p>template body</p>";
+        let (template, cx) = cx.add_window_view(|window, cx| WriterView::from_open(
+            &crate::office::DocOpen::Template { id: "page-history-test", name: "Page history test", xml: Some(template_xml) },
+            window, cx,
+        ));
+        template.update(cx, |view, _| {
+            assert!(!view.core.undo());
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+        });
+
+        let imported_doc = Document { blocks: vec![Block::text("Imported")], ..Default::default() };
+        let imported_setup = PageSetup::default();
+        let imported_bytes = crate::docx::export(&imported_doc, &crate::docx::Options { page: Some(&imported_setup), ..Default::default() }).bytes;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let imported_path = std::env::temp_dir().join(format!("pureoffice-writer-page-history-{}-{nonce}.docx", std::process::id()));
+        std::fs::write(&imported_path, imported_bytes).unwrap();
+        let (imported, cx) = cx.add_window_view(|window, cx| WriterView::from_open(
+            &crate::office::DocOpen::File(imported_path.clone()), window, cx,
+        ));
+        std::fs::remove_file(&imported_path).unwrap();
+        imported.update(cx, |view, _| {
+            assert!(!view.core.undo());
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+        });
+
+        let recovery_doc = Document { blocks: vec![Block::text("Recovered")], ..Default::default() };
+        let mut recovery_setup = PageSetup::default();
+        recovery_setup.margins.left += 7.;
+        recovery_setup.footer.text = "Recovered footer".into();
+        let recovery_bytes = pureoffice_core::recovery::writer_snapshot(&recovery_doc, &recovery_setup, None).unwrap();
+        let meta = pureoffice_core::recovery::BackupMeta {
+            id: "writer-page-history-test".into(), title: "Recovered".into(), path: None, saved_at: 0,
+            kind: "writer-recovery".into(),
+        };
+        let (recovery, cx) = cx.add_window_view(|window, cx| WriterView::from_open(
+            &crate::office::DocOpen::Backup(meta, recovery_bytes), window, cx,
+        ));
+        recovery.update(cx, |view, _| {
+            assert!(!view.core.undo());
+            assert!(!view.core.dirty);
+            assert!(view.dirty_flag.get());
+            assert_eq!(view.page_setup(), &recovery_setup);
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+        });
+    }
+
+    #[gpui::test]
+    fn writer_page_ribbon_tracking_keeps_structure_rejection(cx: &mut TestAppContext) {
+        let body = Block::text("");
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(Document {
+            blocks: vec![body],
+            tracking: TrackSettings { enabled: true, author: "Local Author".into() },
+            ..Default::default()
+        }, None, PageSetup::default(), window, cx));
+        view.update(cx, |view, cx| {
+            let initial = view.core.page_state().clone();
+            let (zh, en) = crate::editor::core::TrackEditError::Structure.message();
+            let expected = crate::settings::tr(zh, en).to_string();
+            view.toggle_orientation(cx);
+            assert_eq!(view.notice.as_ref().map(|notice| notice.to_string()), Some(expected.clone()));
+            assert_eq!(view.core.page_state(), &initial);
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+            assert!(!view.core.undo());
+
+            view.notice = None;
+            view.toggle_page_number(cx);
+            assert_eq!(view.notice.as_ref().map(|notice| notice.to_string()), Some(expected));
+            assert_eq!(view.core.page_state(), &initial);
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
+            assert!(!view.core.undo());
+        });
+    }
+
+    #[gpui::test]
     fn writer_textbox_edit_modal_controls_fit_480_square_window(cx: &mut TestAppContext) {
         cx.update(crate::input::bind_keys);
         cx.update(crate::app::bind_keys);
@@ -4030,7 +4736,7 @@ mod ime_tests {
         let background = Block::text(&"Background content line.\n".repeat(100));
         let doc = Document { blocks: vec![background], ..Default::default() };
         let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, Default::default(), window, cx));
-        let original_portrait = view.update(cx, |view, _| view.setup.portrait);
+        let original_portrait = view.update(cx, |view, _| view.page_setup().portrait);
         let open_page_setup = |cx: &mut VisualTestContext| {
             cx.update(|window, app| view.update(app, |view, cx| crate::writer::ribbon::ribbon().run("rb-page-setup", view, window, cx)));
             draw_scroll_field(cx);
@@ -4105,7 +4811,7 @@ mod ime_tests {
         draw_scroll_field(cx);
         let dialog_active = view.update(cx, |view, cx| view.dialogs.read(cx).active.is_some());
         assert!(!dialog_active, "clicking scrolled Cancel at {:?} must close Page Setup", cancel.center());
-        assert_eq!(view.update(cx, |view, _| view.setup.portrait), original_portrait, "Cancel must discard Page Setup changes");
+        assert_eq!(view.update(cx, |view, _| view.page_setup().portrait), original_portrait, "Cancel must discard Page Setup changes");
 
         open_page_setup(cx);
         let orientation = if original_portrait { "dlg-ps-landscape" } else { "dlg-ps-portrait" };
@@ -4123,7 +4829,7 @@ mod ime_tests {
         }
         click(cx, "dlg-ok");
         assert!(!view.update(cx, |view, cx| view.dialogs.read(cx).active.is_some()), "clicking scrolled OK must close Page Setup");
-        assert_eq!(view.update(cx, |view, _| view.setup.portrait), !original_portrait, "clicking scrolled OK must apply the orientation change");
+        assert_eq!(view.update(cx, |view, _| view.page_setup().portrait), !original_portrait, "clicking scrolled OK must apply the orientation change");
 
         cx.simulate_resize(size(px(1200.), px(800.)));
         draw_scroll_field(cx);
@@ -4154,7 +4860,7 @@ mod ime_tests {
         cx.simulate_resize(size(px(1600.), px(1200.)));
         draw_scroll_field(cx);
         let (doc_before, setup_before, generation_before) = view.update(cx, |view, _| {
-            (view.core.doc.clone(), view.setup.clone(), view.core.generation)
+            (view.core.doc.clone(), view.page_setup().clone(), view.core.generation)
         });
         let history_before = view.update(cx, |view, _| view.core.clone());
         let mut expected_undo = history_before.clone();
@@ -4199,8 +4905,9 @@ mod ime_tests {
         let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, setup, window, cx));
         cx.simulate_resize(size(px(1600.), px(1200.)));
         draw_scroll_field(cx);
-        let doc_before = view.update(cx, |view, _| view.core.doc.clone());
-        let setup_before = view.update(cx, |view, _| view.setup.clone());
+        let (doc_before, setup_before, generation_before) = view.update(cx, |view, _| {
+            (view.core.doc.clone(), view.page_setup().clone(), view.core.generation)
+        });
 
         open_page_setup_dialog(&view, cx);
         let displayed_top = view.update(cx, |view, cx| {
@@ -4220,9 +4927,10 @@ mod ime_tests {
         expected_setup.margins.top = mm_to_px(40.);
         view.update(cx, |view, _| {
             assert_eq!(view.core.doc, doc_before);
-            assert_eq!(view.setup, expected_setup);
-            assert_eq!(view.custom_paper_mm, None);
-            assert!(!view.core.dirty);
+            assert_eq!(view.page_setup(), &expected_setup);
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+            assert_eq!(view.core.generation, generation_before + 1);
+            assert!(view.core.dirty, "a real Page Setup edit must participate in Core history");
             assert!(view.dirty_flag.get(), "a real Page Setup edit must mark the view dirty");
         });
     }
@@ -4252,7 +4960,7 @@ mod ime_tests {
         cx.simulate_resize(size(px(1600.), px(1200.)));
         draw_scroll_field(cx);
         let (doc_before, setup_before, generation_before) = view.update(cx, |view, _| {
-            (view.core.doc.clone(), view.setup.clone(), view.core.generation)
+            (view.core.doc.clone(), view.page_setup().clone(), view.core.generation)
         });
         let history_before = view.update(cx, |view, _| view.core.clone());
         let mut expected_undo = history_before.clone();
@@ -4312,7 +5020,7 @@ mod ime_tests {
         cx.simulate_resize(size(px(1600.), px(1200.)));
         draw_scroll_field(cx);
         let (doc_before, setup_before, generation_before) = view.update(cx, |view, _| {
-            (view.core.doc.clone(), view.setup.clone(), view.core.generation)
+            (view.core.doc.clone(), view.page_setup().clone(), view.core.generation)
         });
 
         open_page_setup_dialog(&view, cx);
@@ -4334,10 +5042,10 @@ mod ime_tests {
         assert!(!view.update(cx, |view, cx| view.dialogs.read(cx).active.is_some()));
         view.update(cx, |view, _| {
             assert_eq!(view.core.doc, doc_before);
-            assert_eq!(view.setup, expected_setup);
-            assert_eq!(view.custom_paper_mm, None);
-            assert_eq!(view.core.generation, generation_before);
-            assert!(!view.core.dirty);
+            assert_eq!(view.page_setup(), &expected_setup);
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+            assert_eq!(view.core.generation, generation_before + 1);
+            assert!(view.core.dirty, "a valid Page Setup edit must participate in Core history");
             assert!(view.dirty_flag.get(), "a valid near-boundary margin edit must apply");
         });
     }
@@ -4352,13 +5060,13 @@ mod ime_tests {
         let custom = Some((210.123, 297.321));
         let (view, cx) = cx.add_window_view(move |window, cx| {
             let mut view = WriterView::build(doc, None, setup, window, cx);
-            view.custom_paper_mm = custom;
+            set_page_setup_test_state(&mut view, custom);
             view
         });
         cx.simulate_resize(size(px(1600.), px(1200.)));
         draw_scroll_field(cx);
         let (doc_before, setup_before, generation_before) = view.update(cx, |view, _| {
-            (view.core.doc.clone(), view.setup.clone(), view.core.generation)
+            (view.core.doc.clone(), view.page_setup().clone(), view.core.generation)
         });
 
         open_page_setup_dialog(&view, cx);
@@ -4388,7 +5096,9 @@ mod ime_tests {
         let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, setup, window, cx));
         cx.simulate_resize(size(px(1600.), px(1200.)));
         draw_scroll_field(cx);
-        let (doc_before, setup_before) = view.update(cx, |view, _| (view.core.doc.clone(), view.setup.clone()));
+        let (doc_before, setup_before, generation_before) = view.update(cx, |view, _| {
+            (view.core.doc.clone(), view.page_setup().clone(), view.core.generation)
+        });
 
         open_page_setup_dialog(&view, cx);
         for _ in 0..4 { cx.simulate_keystrokes("tab"); }
@@ -4411,9 +5121,10 @@ mod ime_tests {
         assert!(!view.update(cx, |view, cx| view.dialogs.read(cx).active.is_some()));
         view.update(cx, |view, _| {
             assert_eq!(view.core.doc, doc_before);
-            assert_eq!(view.setup, expected_setup);
-            assert_eq!(view.custom_paper_mm, None);
-            assert!(!view.core.dirty);
+            assert_eq!(view.page_setup(), &expected_setup);
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+            assert_eq!(view.core.generation, generation_before + 1);
+            assert!(view.core.dirty, "the nearest-preset Page Setup edit must participate in Core history");
             assert!(view.dirty_flag.get(), "the nearest-preset result must be applied");
         });
     }
@@ -4429,7 +5140,7 @@ mod ime_tests {
         cx.simulate_resize(size(px(1600.), px(1200.)));
         draw_scroll_field(cx);
         let (doc_before, setup_before, generation_before) = view.update(cx, |view, _| {
-            (view.core.doc.clone(), view.setup.clone(), view.core.generation)
+            (view.core.doc.clone(), view.page_setup().clone(), view.core.generation)
         });
 
         open_page_setup_dialog(&view, cx);
@@ -4465,8 +5176,8 @@ mod ime_tests {
         let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, setup, window, cx));
         cx.simulate_resize(size(px(1600.), px(1200.)));
         draw_scroll_field(cx);
-        let doc_before = view.update(cx, |view, _| view.core.doc.clone());
-        let mut expected_setup = view.update(cx, |view, _| view.setup.clone());
+        let (doc_before, generation_before) = view.update(cx, |view, _| (view.core.doc.clone(), view.core.generation));
+        let mut expected_setup = view.update(cx, |view, _| view.page_setup().clone());
         expected_setup.portrait = false;
 
         open_page_setup_dialog(&view, cx);
@@ -4474,8 +5185,10 @@ mod ime_tests {
         click_dialog_control(cx, "dlg-ok");
         view.update(cx, |view, _| {
             assert_eq!(view.core.doc, doc_before);
-            assert_eq!(view.setup, expected_setup, "orientation-only changes must not be swallowed by the no-op guard");
-            assert_eq!(view.custom_paper_mm, None);
+            assert_eq!(view.page_setup(), &expected_setup, "orientation-only changes must not be swallowed by the no-op guard");
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+            assert_eq!(view.core.generation, generation_before + 1);
+            assert!(view.core.dirty, "an orientation edit must participate in Core history");
             assert!(view.dirty_flag.get());
         });
     }
@@ -4492,7 +5205,7 @@ mod ime_tests {
         let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, setup, window, cx));
         cx.simulate_resize(size(px(1600.), px(1200.)));
         draw_scroll_field(cx);
-        let doc_before = view.update(cx, |view, _| view.core.doc.clone());
+        let (doc_before, generation_before) = view.update(cx, |view, _| (view.core.doc.clone(), view.core.generation));
 
         open_page_setup_dialog(&view, cx);
         scroll_page_setup_to_control(cx, "dlg-ps-hplace");
@@ -4500,10 +5213,11 @@ mod ime_tests {
         click_dialog_control(cx, "dlg-ok");
         view.update(cx, |view, _| {
             assert_eq!(view.core.doc, doc_before);
-            assert_eq!(view.setup, expected_setup);
-            assert_eq!(view.setup.footer, original_footer, "changing header placement must preserve the full footer metadata");
-            assert_eq!(view.custom_paper_mm, None);
-            assert!(!view.core.dirty);
+            assert_eq!(view.page_setup(), &expected_setup);
+            assert_eq!(view.page_setup().footer, original_footer, "changing header placement must preserve the full footer metadata");
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+            assert_eq!(view.core.generation, generation_before + 1);
+            assert!(view.core.dirty, "a header placement edit must participate in Core history");
             assert!(view.dirty_flag.get());
         });
     }
@@ -4519,7 +5233,7 @@ mod ime_tests {
         let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, setup, window, cx));
         cx.simulate_resize(size(px(1600.), px(1200.)));
         draw_scroll_field(cx);
-        let doc_before = view.update(cx, |view, _| view.core.doc.clone());
+        let (doc_before, generation_before) = view.update(cx, |view, _| (view.core.doc.clone(), view.core.generation));
 
         open_page_setup_dialog(&view, cx);
         scroll_page_setup_to_control(cx, "dlg-ps-fplace");
@@ -4527,10 +5241,11 @@ mod ime_tests {
         click_dialog_control(cx, "dlg-ok");
         view.update(cx, |view, _| {
             assert_eq!(view.core.doc, doc_before);
-            assert_eq!(view.setup, expected_setup);
-            assert_eq!(view.setup.header, original_header, "changing footer placement must preserve the full header metadata");
-            assert_eq!(view.custom_paper_mm, None);
-            assert!(!view.core.dirty);
+            assert_eq!(view.page_setup(), &expected_setup);
+            assert_eq!(view.page_setup().header, original_header, "changing footer placement must preserve the full header metadata");
+            assert_eq!(view.core.page_state().custom_paper_mm(), None);
+            assert_eq!(view.core.generation, generation_before + 1);
+            assert!(view.core.dirty, "a footer placement edit must participate in Core history");
             assert!(view.dirty_flag.get());
         });
     }
@@ -4543,13 +5258,13 @@ mod ime_tests {
         let custom = Some((210.123, 297.321));
         let (view, cx) = cx.add_window_view(move |window, cx| {
             let mut view = WriterView::build(doc, None, setup, window, cx);
-            view.custom_paper_mm = custom;
+            set_page_setup_test_state(&mut view, custom);
             view
         });
         cx.simulate_resize(size(px(1600.), px(1200.)));
         draw_scroll_field(cx);
         let (doc_before, setup_before, generation_before) = view.update(cx, |view, _| {
-            (view.core.doc.clone(), view.setup.clone(), view.core.generation)
+            (view.core.doc.clone(), view.page_setup().clone(), view.core.generation)
         });
 
         open_page_setup_dialog(&view, cx);
@@ -4574,7 +5289,7 @@ mod ime_tests {
         cx.simulate_resize(size(px(1600.), px(1200.)));
         draw_scroll_field(cx);
         let (doc_before, setup_before, generation_before) = view.update(cx, |view, _| {
-            (view.core.doc.clone(), view.setup.clone(), view.core.generation)
+            (view.core.doc.clone(), view.page_setup().clone(), view.core.generation)
         });
 
         open_page_setup_dialog(&view, cx);

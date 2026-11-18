@@ -5,6 +5,7 @@
 //! the selection valid and records undo snapshots.
 
 use crate::model::*;
+use crate::page::PageSetup;
 use std::cell::{Cell, RefCell};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::Range;
@@ -410,12 +411,41 @@ pub fn word_at(s: &str, offset: usize) -> Range<usize> {
 
 // ------------------------------------------------------------------ core
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageState {
+    setup: PageSetup,
+    custom_paper_mm: Option<(f32, f32)>,
+}
+
+impl PageState {
+    fn new(setup: PageSetup, custom_paper_mm: Option<(f32, f32)>) -> Self {
+        Self { setup, custom_paper_mm }
+    }
+
+    pub fn setup(&self) -> &PageSetup { &self.setup }
+
+    pub fn custom_paper_mm(&self) -> Option<(f32, f32)> { self.custom_paper_mm }
+}
+
+impl Default for PageState {
+    fn default() -> Self { Self::new(PageSetup::default(), None) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderFooterSlot {
+    Header,
+    HeaderEven,
+    Footer,
+    FooterEven,
+}
+
 #[derive(Clone)]
 struct Snapshot {
     doc: Document,
     sel: Selection,
     pending_marks: Option<Marks>,
-    /// Rough heap size of `doc`, for the undo budget.
+    page_state: PageState,
+    /// Rough heap size of the document and page state, for the undo budget.
     bytes: usize,
 }
 
@@ -426,7 +456,7 @@ const UNDO_STEPS: usize = 500;
 const UNDO_BYTES: usize = 256 << 20;
 const UNDO_MIN_STEPS: usize = 20;
 
-fn doc_bytes(doc: &Document) -> usize {
+fn snapshot_bytes(doc: &Document, page_state: &PageState) -> usize {
     let mut n = doc.title.text.len();
     doc.for_each_block(|b| {
         n += std::mem::size_of::<Block>() + b.text.text.len() + b.text.runs.len() * std::mem::size_of::<crate::model::Run>();
@@ -434,13 +464,18 @@ fn doc_bytes(doc: &Document) -> usize {
             n += xml.len();
         }
     });
+    n += std::mem::size_of::<PageSetup>() + std::mem::size_of::<Option<(f32, f32)>>()
+        + page_state.setup.header.text.len() + page_state.setup.header_even.text.len()
+        + page_state.setup.footer.text.len() + page_state.setup.footer_even.text.len()
+        + page_state.setup.header.align.len() + page_state.setup.header_even.align.len()
+        + page_state.setup.footer.align.len() + page_state.setup.footer_even.align.len();
     n
 }
 
 impl Snapshot {
-    fn new(doc: Document, sel: Selection,pending_marks:Option<Marks>) -> Self {
-        let bytes = doc_bytes(&doc);
-        Snapshot { doc, sel, bytes,pending_marks }
+    fn new(doc: Document, sel: Selection, pending_marks: Option<Marks>, page_state: PageState) -> Self {
+        let bytes = snapshot_bytes(&doc, &page_state);
+        Snapshot { doc, sel, pending_marks, page_state, bytes }
     }
 }
 
@@ -453,6 +488,8 @@ pub enum EditKind {
     Delete,
     /// Typing in an equation's editor.
     Equation,
+    HeaderFooterInsert(HeaderFooterSlot),
+    HeaderFooterDelete(HeaderFooterSlot),
     Other,
 }
 
@@ -506,6 +543,7 @@ pub struct Core {
     pub cell_sel: Option<super::table_ops::CellSel>,
     /// Marks to apply to the next typed text (set by ⌘B etc. on a caret).
     pub pending_marks: Option<Marks>,
+    page_state: PageState,
     undo: std::collections::VecDeque<std::sync::Arc<Snapshot>>,
     redo: Vec<std::sync::Arc<Snapshot>>,
     last_edit: Option<(EditKind, Instant, BlockId)>,
@@ -530,6 +568,10 @@ pub struct Core {
 
 impl Core {
     pub fn new(doc: Document) -> Self {
+        Self::with_page_state(doc, PageSetup::default(), None)
+    }
+
+    pub fn with_page_state(doc: Document, setup: PageSetup, custom_paper_mm: Option<(f32, f32)>) -> Self {
         let used_track_ids = tracked_ids(&doc);
         let first = units(&doc).get(1).map(|u| u.id).unwrap_or(TITLE);
         let start = if doc.title.is_empty() { TITLE } else { first };
@@ -539,6 +581,7 @@ impl Core {
             block_sel: None,
             cell_sel: None,
             pending_marks: None,
+            page_state: PageState::new(setup, custom_paper_mm),
             undo: Default::default(),
             redo: vec![],
             last_edit: None,
@@ -553,6 +596,50 @@ impl Core {
             next_track_id: 1,
             batch_active: false,
             composition_active: false,
+        }
+    }
+
+    pub fn page_state(&self) -> &PageState { &self.page_state }
+
+    pub fn set_page_state(&mut self, setup: PageSetup, custom_paper_mm: Option<(f32, f32)>) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
+        let next = PageState::new(setup, custom_paper_mm);
+        if self.page_state == next { return false; }
+        self.checkpoint(EditKind::Other);
+        self.page_state = next;
+        true
+    }
+
+    pub fn insert_header_footer_text(&mut self, slot: HeaderFooterSlot, text: &str) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::HeaderFooter); return false; }
+        if text.is_empty() { return false; }
+        self.checkpoint(EditKind::HeaderFooterInsert(slot));
+        self.header_footer_text_mut(slot).push_str(text);
+        true
+    }
+
+    pub fn delete_header_footer_text(&mut self, slot: HeaderFooterSlot) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::HeaderFooter); return false; }
+        if self.header_footer_text(slot).is_empty() { return false; }
+        self.checkpoint(EditKind::HeaderFooterDelete(slot));
+        self.header_footer_text_mut(slot).pop().is_some()
+    }
+
+    fn header_footer_text(&self, slot: HeaderFooterSlot) -> &str {
+        match slot {
+            HeaderFooterSlot::Header => &self.page_state.setup.header.text,
+            HeaderFooterSlot::HeaderEven => &self.page_state.setup.header_even.text,
+            HeaderFooterSlot::Footer => &self.page_state.setup.footer.text,
+            HeaderFooterSlot::FooterEven => &self.page_state.setup.footer_even.text,
+        }
+    }
+
+    fn header_footer_text_mut(&mut self, slot: HeaderFooterSlot) -> &mut String {
+        match slot {
+            HeaderFooterSlot::Header => &mut self.page_state.setup.header.text,
+            HeaderFooterSlot::HeaderEven => &mut self.page_state.setup.header_even.text,
+            HeaderFooterSlot::Footer => &mut self.page_state.setup.footer.text,
+            HeaderFooterSlot::FooterEven => &mut self.page_state.setup.footer_even.text,
         }
     }
 
@@ -746,7 +833,7 @@ impl Core {
                 && (kind == EditKind::Equation || self.composition_active || now.duration_since(t) < Duration::from_millis(700))
         );
         if !coalesce {
-            self.push_undo(Snapshot::new(self.doc.clone(), self.sel,self.pending_marks.clone()));
+            self.push_undo(Snapshot::new(self.doc.clone(), self.sel, self.pending_marks.clone(), self.page_state.clone()));
         }
         self.last_edit = Some((kind, now, block));
         self.redo.clear();
@@ -818,7 +905,7 @@ impl Core {
         for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             let snapshot = std::sync::Arc::make_mut(snapshot);
             rename(&mut snapshot.doc, &mut snapshot.sel);
-            snapshot.bytes = doc_bytes(&snapshot.doc);
+            snapshot.bytes = snapshot_bytes(&snapshot.doc, &snapshot.page_state);
         }
         self.last_edit = None; self.generation += 1;
     }
@@ -829,9 +916,12 @@ impl Core {
         self.generation += 1;
         let mut doc = s.doc.clone();
         keep_outside_history(&self.doc, &mut doc);
-        self.redo.push(std::sync::Arc::new(Snapshot::new(std::mem::replace(&mut self.doc, doc), self.sel,self.pending_marks.clone())));
+        self.redo.push(std::sync::Arc::new(Snapshot::new(
+            std::mem::replace(&mut self.doc, doc), self.sel, self.pending_marks.clone(), self.page_state.clone(),
+        )));
         self.sel = s.sel;
         self.pending_marks=s.pending_marks.clone();
+        self.page_state = s.page_state.clone();
         self.block_sel = None;
         self.cell_sel = None;
         self.last_edit = None;
@@ -846,10 +936,13 @@ impl Core {
         self.generation += 1;
         let mut doc = s.doc.clone();
         keep_outside_history(&self.doc, &mut doc);
-        let back = Snapshot::new(std::mem::replace(&mut self.doc, doc), self.sel,self.pending_marks.clone());
+        let back = Snapshot::new(
+            std::mem::replace(&mut self.doc, doc), self.sel, self.pending_marks.clone(), self.page_state.clone(),
+        );
         self.push_undo(back);
         self.sel = s.sel;
         self.pending_marks=s.pending_marks.clone();
+        self.page_state = s.page_state.clone();
         self.block_sel = None;
         self.cell_sel = None;
         self.last_edit = None;
@@ -861,6 +954,7 @@ impl Core {
     /// Clamp the selection to existing blocks / valid char boundaries.
     pub fn fix_selection(&mut self) {
         let us = self.units();
+        let old = self.sel;
         let fix = |core: &Core, p: Pos| -> Pos {
             match core.text_of(p.block) {
                 Some(t) => {
@@ -871,10 +965,11 @@ impl Core {
                     Pos::new(p.block, o)
                 }
                 None if us.iter().any(|u| u.id == p.block) => Pos::new(p.block, 0),
+                None if core.block(p.block).is_some_and(|b| !b.kind.has_text() && !b.kind.is_container() && !matches!(&b.kind, BlockKind::Table(_))) => Pos::new(p.block, 0),
                 None => Pos::new(us.get(1).map(|u| u.id).unwrap_or(TITLE), 0),
             }
         };
-        self.sel = Selection { anchor: fix(self, self.sel.anchor), head: fix(self, self.sel.head) };
+        self.sel = Selection { anchor: fix(self, old.anchor), head: fix(self, old.head) };
     }
 
     // ---- primitive mutations (no checkpoint)
@@ -1674,8 +1769,10 @@ impl Core {
 
     /// Edit a Section block's page setup; clears the preserved raw sectPr
     /// so the export regenerates it from `setup`.
-    pub fn set_section_page(&mut self, id: BlockId, setup: crate::page::PageSetup) {
-        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
+    pub fn set_section_page(&mut self, id: BlockId, setup: PageSetup) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
+        let Some(current) = self.section_setup(id) else { return false };
+        if current == setup { return false; }
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         if let Some(b) = self.block_mut(id)
@@ -1683,7 +1780,9 @@ impl Core {
         {
             **s = setup;
             raw.clear();
+            return true;
         }
+        false
     }
 
     /// Set an Image block's text wrap (None = 嵌入型 inline).
@@ -4177,6 +4276,394 @@ mod tests {
         c.units()[n].id
     }
 
+    fn folded_raw_selection(reverse: bool) -> (Core, Selection, BlockId) {
+        let mut c = doc(r#"<title>t</title><p>root before</p><h1>Folded region</h1><table><colgroup><col width="100"/><col width="100"/></colgroup><thead><tr><th><p>cell text</p></th><th><markdown-source>&lt;div&gt;raw&lt;/div&gt;</markdown-source></th></tr></thead><tbody><tr><td><p>body one</p></td><td><p>body two</p></td></tr></tbody></table><h1>Visible</h1><p>outside</p>"#);
+        let root = c.doc.blocks[0].id;
+        let heading = c.doc.blocks[1].id;
+        let table = match &c.doc.blocks[2].kind {
+            BlockKind::Table(table) => table,
+            _ => unreachable!(),
+        };
+        let text = table.rows[0][0].blocks[0].id;
+        let raw = table.rows[0][1].blocks[0].id;
+        let cell = |id| c.path(id).unwrap().into_iter().find_map(|seg| match seg {
+            Seg::Cell(row, column, _) => Some((row, column)),
+            _ => None,
+        }).unwrap();
+        assert_ne!(cell(text), cell(raw));
+        assert!(matches!(&c.block(raw).unwrap().kind, BlockKind::Raw { tag, .. } if tag == "markdown-source"));
+        let initial = if reverse {
+            Selection { anchor: Pos::new(raw, 0), head: Pos::new(text, 4) }
+        } else {
+            Selection { anchor: Pos::new(text, 4), head: Pos::new(raw, 0) }
+        };
+        let units = c.units();
+        let text_scope = units.iter().find(|u| u.id == text).unwrap().scope;
+        let raw_scope = units.iter().find(|u| u.id == raw).unwrap().scope;
+        assert_eq!(text_scope, raw_scope);
+        assert!(text_scope.is_some());
+        c.sel = initial;
+        c.fix_selection();
+        assert_eq!(c.sel, initial);
+
+        assert!(c.set_tracking(true, "Selection regression"));
+        c.sel = Selection::caret(Pos::new(root, 0));
+        c.toggle_fold(heading);
+        assert!(c.is_hidden(text));
+        assert!(c.is_hidden(raw));
+        assert!(c.undo());
+        assert!(c.block(raw).is_some());
+        assert!(c.text_of(raw).is_none());
+        c.reveal_caret();
+        (c, initial, raw)
+    }
+
+    #[test]
+    fn undo_reveal_preserves_hidden_atomic_head() {
+        let (c, initial, raw) = folded_raw_selection(false);
+        assert!(c.block(raw).is_some());
+        assert_eq!(c.sel, initial);
+    }
+
+    #[test]
+    fn undo_reveal_preserves_hidden_atomic_anchor() {
+        let (c, initial, raw) = folded_raw_selection(true);
+        assert!(c.block(raw).is_some());
+        assert_eq!(c.sel, initial);
+    }
+
+    #[test]
+    fn fix_selection_falls_back_when_atomic_endpoint_was_deleted() {
+        let mut c = doc(r#"<title>t</title><p>root</p><markdown-source>&lt;div&gt;raw&lt;/div&gt;</markdown-source>"#);
+        let root = c.units()[1].id;
+        let raw = c.doc.blocks[1].id;
+        c.sel = Selection::caret(Pos::new(raw, 0));
+        c.delete_forward();
+        assert!(c.block(raw).is_none());
+        c.sel = Selection::caret(Pos::new(raw, 0));
+        c.fix_selection();
+        assert_eq!(c.sel, Selection::caret(Pos::new(root, 0)));
+    }
+
+    #[test]
+    fn fix_selection_falls_back_for_existing_container_endpoints() {
+        let mut c = doc("<title>t</title><p>root</p><blockquote><p>quote</p></blockquote><table><tr><td><p>cell</p></td></tr></table>");
+        let root = c.units()[1].id;
+        let containers = [c.doc.blocks[1].id, c.doc.blocks[2].id];
+        for container in containers {
+            assert!(c.path(container).is_some());
+            assert!(!c.units().iter().any(|u| u.id == container));
+            c.sel = Selection::caret(Pos::new(container, 0));
+            c.fix_selection();
+            assert_eq!(c.sel, Selection::caret(Pos::new(root, 0)));
+        }
+    }
+
+    #[test]
+    fn page_state_initialization_restore_and_interleaved_history() {
+        let default = Core::new(Document::default());
+        assert_eq!(default.page_state(), &PageState::default());
+        assert!(default.undo.is_empty());
+        assert!(!default.dirty);
+
+        let mut setup = PageSetup::default();
+        setup.portrait = false;
+        setup.header.text = "runtime header".into();
+        let initial = PageState::new(setup.clone(), Some((210., 297.)));
+        let mut c = Core::with_page_state(crate::docxml::parse("<title>t</title><p></p>").unwrap(), setup.clone(), Some((210., 297.)));
+        assert_eq!(c.page_state(), &initial);
+        assert!(c.undo.is_empty());
+        assert!(c.redo.is_empty());
+        assert!(!c.dirty);
+
+        let p = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(p, 0));
+        c.insert_text("A");
+        let mut next = setup.clone();
+        next.margins.left += 5.;
+        assert!(c.set_page_state(next.clone(), Some((210., 297.))));
+        c.insert_text("C");
+        assert_eq!(c.text_of(p).unwrap().text, "AC");
+        assert_eq!(c.page_state().setup(), &next);
+
+        assert!(c.undo());
+        assert_eq!(c.text_of(p).unwrap().text, "A");
+        assert_eq!(c.page_state().setup(), &next);
+        assert!(c.undo());
+        assert_eq!(c.text_of(p).unwrap().text, "A");
+        assert_eq!(c.page_state(), &initial);
+        assert!(c.undo());
+        assert_eq!(c.text_of(p).unwrap().text, "");
+        assert_eq!(c.page_state(), &initial);
+
+        assert!(c.redo());
+        assert_eq!(c.text_of(p).unwrap().text, "A");
+        assert!(c.redo());
+        assert_eq!(c.page_state().setup(), &next);
+        assert!(c.redo());
+        assert_eq!(c.text_of(p).unwrap().text, "AC");
+        assert_eq!(c.page_state().setup(), &next);
+
+        let page_state = c.page_state().clone();
+        c.restore(crate::docxml::parse("<title>restored</title><p>new</p>").unwrap());
+        assert_eq!(c.page_state(), &page_state);
+        assert!(!c.dirty);
+    }
+
+    #[test]
+    fn page_state_transactions_reject_tracking_and_preserve_noop_redo() {
+        let mut c = doc("<title>t</title><p>body</p>");
+        let mut landscape = c.page_state().setup().clone();
+        landscape.portrait = false;
+        assert!(c.set_page_state(landscape, None));
+        assert!(c.undo());
+        assert_eq!(c.redo.len(), 1);
+        c.dirty = false;
+        let state = c.page_state().clone();
+        assert!(!c.set_page_state(state.setup().clone(), state.custom_paper_mm()));
+        assert!(!c.dirty);
+        assert_eq!(c.redo.len(), 1);
+        assert_eq!(c.page_state(), &state);
+
+        let tracked = Document {
+            tracking: TrackSettings { enabled: true, author: "Local Author".into() },
+            ..Default::default()
+        };
+        let mut c = Core::new(tracked);
+        let mut changed = c.page_state().setup().clone();
+        changed.portrait = false;
+        assert!(!c.set_page_state(changed, None));
+        assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+        assert!(c.undo.is_empty());
+        assert!(!c.dirty);
+    }
+
+    #[test]
+    fn custom_paper_cache_only_changes_are_undoable_and_noop_preserves_redo() {
+        let setup = PageSetup::default();
+        let custom = Some((211.234, 298.765));
+        let mut c = Core::with_page_state(doc("<title>t</title><p>body</p>").doc, setup.clone(), None);
+        assert!(!c.dirty);
+        assert!(c.set_page_state(setup.clone(), custom));
+        assert_eq!(c.page_state().setup(), &setup);
+        assert_eq!(c.page_state().custom_paper_mm(), custom);
+        assert!(c.set_page_state(setup.clone(), None));
+        assert_eq!(c.page_state().setup(), &setup);
+        assert_eq!(c.page_state().custom_paper_mm(), None);
+
+        assert!(c.undo());
+        assert_eq!(c.page_state().setup(), &setup);
+        assert_eq!(c.page_state().custom_paper_mm(), custom);
+        assert!(c.undo());
+        assert_eq!(c.page_state().setup(), &setup);
+        assert_eq!(c.page_state().custom_paper_mm(), None);
+        assert!(c.redo());
+        assert_eq!(c.page_state().custom_paper_mm(), custom);
+        assert_eq!(c.page_state().setup(), &setup);
+        assert!(c.redo());
+        assert_eq!(c.page_state().custom_paper_mm(), None);
+        assert_eq!(c.page_state().setup(), &setup);
+
+        assert!(c.undo());
+        c.dirty = false;
+        let redo_len = c.redo.len();
+        assert!(!c.set_page_state(setup.clone(), custom));
+        assert!(!c.dirty);
+        assert_eq!(c.redo.len(), redo_len);
+        assert_eq!(c.page_state().setup(), &setup);
+        assert_eq!(c.page_state().custom_paper_mm(), custom);
+        assert!(c.redo());
+        assert_eq!(c.page_state().custom_paper_mm(), None);
+        assert_eq!(c.page_state().setup(), &setup);
+    }
+
+    #[test]
+    fn initialized_zero_margins_allow_orientation_history() {
+        let mut setup = PageSetup::default();
+        setup.margins.top = 0.;
+        setup.margins.bottom = 0.;
+        let mut c = Core::with_page_state(Document::default(), setup.clone(), None);
+        assert!(c.undo.is_empty());
+        assert!(!c.dirty);
+
+        let mut landscape = setup.clone();
+        landscape.portrait = false;
+        assert!(c.set_page_state(landscape, None));
+        assert!(c.undo());
+        assert_eq!(c.page_state().setup(), &setup);
+        assert!(c.redo());
+        assert!(!c.page_state().setup().portrait);
+    }
+
+    #[test]
+    fn page_state_snapshot_bytes_and_title_updates_cover_history() {
+        let doc = Document::default();
+        let mut empty_setup = PageSetup::default();
+        empty_setup.header.align.clear();
+        empty_setup.header_even.align.clear();
+        empty_setup.footer.align.clear();
+        empty_setup.footer_even.align.clear();
+        let empty = PageState::new(empty_setup, None);
+        let mut setup = PageSetup::default();
+        setup.header.text = "header".into();
+        setup.header_even.text = "even header".into();
+        setup.footer.text = "footer".into();
+        setup.footer_even.text = "even footer".into();
+        setup.header.align = "header-align".into();
+        setup.header_even.align = "header-even-align".into();
+        setup.footer.align = "footer-align".into();
+        setup.footer_even.align = "footer-even-align".into();
+        let state = PageState::new(setup.clone(), None);
+        let extra = setup.header.text.len() + setup.header_even.text.len() + setup.footer.text.len() + setup.footer_even.text.len()
+            + setup.header.align.len() + setup.header_even.align.len() + setup.footer.align.len() + setup.footer_even.align.len();
+        assert_eq!(snapshot_bytes(&doc, &state) - snapshot_bytes(&doc, &empty), extra);
+
+        let block = Block::text("");
+        let id = block.id;
+        let mut c = Core::with_page_state(Document { blocks: vec![block], ..Default::default() }, setup, None);
+        c.sel = Selection::caret(Pos::new(id, 0));
+        c.insert_text("A");
+        let mut changed = c.page_state().setup().clone();
+        changed.header.text.push('!');
+        assert!(c.set_page_state(changed, None));
+        assert!(c.undo());
+        c.receive_file_title("Renamed");
+        assert!(c.undo.iter().chain(c.redo.iter()).all(|s| s.bytes == snapshot_bytes(&s.doc, &s.page_state)));
+        assert!(c.undo.iter().chain(c.redo.iter()).all(|s| s.doc.title.text == "Renamed"));
+        assert_eq!(c.page_state().setup().header.text, "header");
+    }
+
+    #[test]
+    fn header_footer_history_is_coalesced_and_separate_from_body_typing() {
+        let mut c = doc("<title>t</title><p></p>");
+        let p = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(p, 0));
+        c.insert_text("A");
+        c.break_coalescing();
+        assert!(c.insert_header_footer_text(HeaderFooterSlot::Header, "1"));
+        assert!(c.insert_header_footer_text(HeaderFooterSlot::Header, "2"));
+        c.break_coalescing();
+        assert!(c.insert_header_footer_text(HeaderFooterSlot::Footer, "F"));
+        assert!(c.delete_header_footer_text(HeaderFooterSlot::Header));
+        assert!(c.delete_header_footer_text(HeaderFooterSlot::Header));
+        assert_eq!(c.page_state().setup().header.text, "");
+        assert_eq!(c.page_state().setup().footer.text, "F");
+
+        assert!(c.undo());
+        assert_eq!(c.page_state().setup().header.text, "12");
+        assert!(c.undo());
+        assert_eq!(c.page_state().setup().footer.text, "");
+        assert!(c.undo());
+        assert_eq!(c.page_state().setup().header.text, "");
+        assert_eq!(c.text_of(p).unwrap().text, "A");
+        assert!(c.undo());
+        assert_eq!(c.text_of(p).unwrap().text, "");
+        assert!(c.redo());
+        assert_eq!(c.text_of(p).unwrap().text, "A");
+        assert!(c.redo());
+        assert_eq!(c.page_state().setup().header.text, "12");
+        assert!(c.redo());
+        assert_eq!(c.page_state().setup().footer.text, "F");
+        assert!(c.redo());
+        assert_eq!(c.page_state().setup().header.text, "");
+    }
+
+    #[test]
+    fn header_footer_history_does_not_coalesce_across_slots() {
+        let mut c = Core::new(Document::default());
+        assert!(c.insert_header_footer_text(HeaderFooterSlot::Header, "H"));
+        assert!(c.insert_header_footer_text(HeaderFooterSlot::HeaderEven, "E"));
+        assert_eq!(c.page_state().setup().header.text, "H");
+        assert_eq!(c.page_state().setup().header_even.text, "E");
+        assert!(c.undo());
+        assert_eq!(c.page_state().setup().header.text, "H");
+        assert_eq!(c.page_state().setup().header_even.text, "");
+        assert!(c.undo());
+        assert_eq!(c.page_state().setup().header.text, "");
+
+        let mut setup = PageSetup::default();
+        setup.header.text = "H".into();
+        setup.header_even.text = "E".into();
+        let mut c = Core::with_page_state(Document::default(), setup.clone(), None);
+        assert!(c.delete_header_footer_text(HeaderFooterSlot::Header));
+        assert!(c.delete_header_footer_text(HeaderFooterSlot::HeaderEven));
+        assert!(c.undo());
+        assert_eq!(c.page_state().setup().header.text, "");
+        assert_eq!(c.page_state().setup().header_even.text, "E");
+        assert!(c.undo());
+        assert_eq!(c.page_state().setup(), &setup);
+    }
+
+    #[test]
+    fn header_footer_empty_and_tracked_edits_do_not_create_history() {
+        let mut c = Core::new(Document::default());
+        let mut setup = c.page_state().setup().clone();
+        setup.portrait = false;
+        assert!(c.set_page_state(setup, None));
+        assert!(c.undo());
+        let redo = c.redo.len();
+        c.dirty = false;
+        assert!(!c.insert_header_footer_text(HeaderFooterSlot::Header, ""));
+        assert!(!c.delete_header_footer_text(HeaderFooterSlot::Header));
+        assert!(!c.dirty);
+        assert_eq!(c.redo.len(), redo);
+
+        let mut c = Core::new(Document {
+            tracking: TrackSettings { enabled: true, author: "Local Author".into() },
+            ..Default::default()
+        });
+        assert!(!c.insert_header_footer_text(HeaderFooterSlot::Footer, "x"));
+        assert_eq!(c.take_track_error(), Some(TrackEditError::HeaderFooter));
+        assert!(!c.delete_header_footer_text(HeaderFooterSlot::Footer));
+        assert_eq!(c.take_track_error(), Some(TrackEditError::HeaderFooter));
+        assert!(c.undo.is_empty());
+        assert!(!c.dirty);
+    }
+
+    #[test]
+    fn section_page_setup_is_noop_safe_and_preserves_global_page_state() {
+        let setup = PageSetup::default();
+        let section = Block::new(BlockKind::Section { setup: Box::new(setup.clone()), raw: "raw section properties".into() }, RichText::default());
+        let section_id = section.id;
+        let text = Block::text("body");
+        let text_id = text.id;
+        let mut c = Core::with_page_state(Document { blocks: vec![section, text], ..Default::default() }, PageSetup::default(), Some((210., 297.)));
+        let global = c.page_state().clone();
+
+        assert!(!c.set_section_page(section_id, setup.clone()));
+        assert!(!c.set_section_page(text_id, PageSetup { portrait: false, ..setup.clone() }));
+        assert!(c.undo.is_empty());
+        assert_eq!(c.page_state(), &global);
+        assert!(matches!(&c.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw == "raw section properties"));
+
+        let mut changed = setup;
+        changed.portrait = false;
+        assert!(c.set_section_page(section_id, changed.clone()));
+        assert_eq!(c.section_setup(section_id), Some(changed));
+        assert!(matches!(&c.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw.is_empty()));
+        assert_eq!(c.page_state(), &global);
+        assert!(c.undo());
+        assert_eq!(c.section_setup(section_id), Some(PageSetup::default()));
+        assert!(matches!(&c.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw == "raw section properties"));
+        assert_eq!(c.page_state(), &global);
+        assert!(c.redo());
+        assert!(!c.section_setup(section_id).unwrap().portrait);
+        assert_eq!(c.page_state(), &global);
+
+        let mut tracked = Core::new(Document {
+            blocks: vec![Block::new(BlockKind::Section { setup: Box::new(PageSetup::default()), raw: "raw".into() }, RichText::default())],
+            tracking: TrackSettings { enabled: true, author: "Local Author".into() },
+            ..Default::default()
+        });
+        let tracked_id = tracked.doc.blocks[0].id;
+        let mut changed = PageSetup::default();
+        changed.portrait = false;
+        assert!(!tracked.set_section_page(tracked_id, changed));
+        assert_eq!(tracked.take_track_error(), Some(TrackEditError::Formatting));
+        assert!(tracked.undo.is_empty());
+        assert!(!tracked.dirty);
+    }
+
     #[test]
     fn review_range_accepts_only_in_range() {
         // Two tracked spans, accept range covering only the first → the
@@ -4371,7 +4858,7 @@ mod tests {
         assert_eq!(c.undo.len(), UNDO_STEPS);
         // Huge steps: memory wins, down to the minimum.
         for _ in 0..UNDO_MIN_STEPS + 5 {
-            c.push_undo(Snapshot { doc: Document::default(), sel: c.sel, bytes: UNDO_BYTES / 4,pending_marks:None });
+            c.push_undo(Snapshot { doc: Document::default(), sel: c.sel, bytes: UNDO_BYTES / 4, pending_marks: None, page_state: c.page_state().clone() });
         }
         assert_eq!(c.undo.len(), UNDO_MIN_STEPS);
         assert!(c.undo());

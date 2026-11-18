@@ -60,9 +60,9 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone, Debug)]
 pub enum DialogResult {
     /// 页面设置: full page geometry; `custom_paper_mm` is `Some` when the
-    /// user typed a 纸张宽度/高度 that matches no preset — the writer keeps
-    /// it as its own custom size (DOCX export writes it, `PageSetup.paper`
-    /// keeps the nearest preset for labelling).
+    /// user typed a 纸张宽度/高度 that matches no preset. The writer keeps
+    /// it in runtime page state for reopening the dialog; it is not serialized
+    /// to DOCX or recovery, while `PageSetup.paper` keeps the current preset.
     PageSetup { setup: PageSetup, custom_paper_mm: Option<(f32, f32)> },
     /// 字体与字形效果: only non-`None` fields change.
     FontStyle(FontStyleResult),
@@ -686,7 +686,6 @@ fn cm_field_px(d: &Dialogs, slot: FieldSlot, original_px: f32, cx: &App) -> Resu
 fn cm_field_mm(d: &Dialogs, slot: FieldSlot, original_mm: f32, cx: &App) -> Result<f32, &'static str> {
     cm_field_mm_value(&d.text(slot, cx), original_mm)
 }
-
 impl Dialog {
     /// Pre-fill fields for this dialog (called by `Dialogs::open`).
     fn seed(&self, d: &Dialogs, cx: &mut Context<Dialogs>) {
@@ -745,12 +744,12 @@ impl Dialog {
         use Dialog::*;
         Ok(match self {
             PageSetup(p) => {
-                let top = cm_field(d, FieldSlot::TopCm, cx)?;
-                let bottom = cm_field(d, FieldSlot::BottomCm, cx)?;
+                let _top = cm_field(d, FieldSlot::TopCm, cx)?;
+                let _bottom = cm_field(d, FieldSlot::BottomCm, cx)?;
                 let _left = cm_field(d, FieldSlot::LeftCm, cx)?;
                 let _right = cm_field(d, FieldSlot::RightCm, cx)?;
-                let w = cm_field(d, FieldSlot::PaperW, cx)?;
-                let h = cm_field(d, FieldSlot::PaperH, cx)?;
+                let _w = cm_field(d, FieldSlot::PaperW, cx)?;
+                let _h = cm_field(d, FieldSlot::PaperH, cx)?;
                 let _header = cm_field(d, FieldSlot::HeaderEdge, cx)?;
                 let _footer = cm_field(d, FieldSlot::FooterEdge, cx)?;
                 let (original_w_mm, original_h_mm) = p.custom_mm.unwrap_or_else(|| p.setup.paper.mm());
@@ -767,7 +766,7 @@ impl Dialog {
                     header: cm_field_px(d, FieldSlot::HeaderEdge, p.setup.margins.header, cx)?,
                     footer: cm_field_px(d, FieldSlot::FooterEdge, p.setup.margins.footer, cx)?,
                 };
-                if top <= 0. || bottom <= 0. || w <= 0. || h <= 0. {
+                if margins.top < 0. || margins.bottom < 0. || paper_w_mm <= 0. || paper_h_mm <= 0. {
                     return Err(crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"));
                 }
                 // Nearest preset keeps the Ribbon label honest; a custom
@@ -779,7 +778,7 @@ impl Dialog {
                         .iter()
                         .find(|p| {
                             let (mw, mh) = p.mm();
-                            (mw / 10. - w).abs() < 0.05 && (mh / 10. - h).abs() < 0.05
+                            (mw / 10. - paper_w_mm / 10.).abs() < 0.05 && (mh / 10. - paper_h_mm / 10.).abs() < 0.05
                         })
                         .copied()
                 };

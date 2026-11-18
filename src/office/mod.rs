@@ -3123,7 +3123,7 @@ mod open_failure_atomicity_tests {
         while history.redo() { redo_history.push(history.doc.clone()); }
         ReadOnlyState {
             document:view.core.doc.clone(),
-            page:view.setup.clone(),
+            page:view.page_setup().clone(),
             undo_history,
             redo_history,
             source:view.source_package.as_ref().map(|p|p.write()),
@@ -3140,7 +3140,7 @@ mod open_failure_atomicity_tests {
     fn fit_zoom_pct(writer:&Entity<WriterView>,viewport:gpui::Size<gpui::Pixels>,app:&App)->u32 {
         let view=writer.read(app);
         let pane=(f32::from(viewport.width),f32::from(viewport.height)-crate::ribbon::TOTAL_H-36.-26.);
-        (crate::writer::render::fit_page(pane,view.setup.size_px())*100.).round() as u32
+        (crate::writer::render::fit_page(pane,view.page_setup().size_px())*100.).round() as u32
     }
 
     fn writer_backup(document:&Document,page:&crate::page::PageSetup)->BackupMeta {
