@@ -819,7 +819,8 @@ impl DocView for WriterView {
         if self.pages_stale || self.pages.pages.is_empty() {
             self.repaginate(window);
         }
-        pureoffice_core::pdf::render(&super::pdf::to_pdf_doc(self)).ok()
+        let doc=match super::pdf::to_pdf_doc(self) {Ok(doc)=>doc,Err(e)=>{self.toast(&format!("PDF 预览失败 / Preview failed: {e}"));cx.notify();return None;}};
+        pureoffice_core::pdf::render(&doc).ok()
     }
 
     fn ribbon(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {

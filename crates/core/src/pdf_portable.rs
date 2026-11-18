@@ -8,7 +8,8 @@ use krilla::Document;
 use krilla::color::rgb;
 use krilla::geom::{PathBuilder, Point, Rect, Size};
 use krilla::page::PageSettings;
-use krilla::paint::{Fill, Stroke,FillRule};
+use krilla::paint::{Fill, Stroke,FillRule,LinearGradient,LineCap,LineJoin,SpreadMethod,Stop};
+use krilla::num::NormalizedF32;
 use krilla::text::{Font, TextDirection};
 use std::{collections::HashMap,sync::{Arc, Mutex, OnceLock}};
 
@@ -106,6 +107,22 @@ fn color(c: crate::palette::Rgba) -> rgb::Color {
     rgb::Color::new(c.r, c.g, c.b)
 }
 
+fn opacity(c:crate::palette::Rgba)->NormalizedF32 {NormalizedF32::new(crate::pdf::quantized_alpha(c.a)).unwrap_or(NormalizedF32::ZERO)}
+
+fn art_path(layer:&crate::wordart::ArtLayer,s:f32)->Option<krilla::geom::Path> {
+    if !crate::wordart::valid_layer(layer)||!s.is_finite()||s<=0. {return None;}
+    let mut pb=PathBuilder::new();
+    let point=|p:tiny_skia::Point| {let (x,y)=(p.x*s,p.y*s);if x.is_finite()&&y.is_finite(){Some((x,y))}else{None}};
+    for segment in layer.path.segments() {match segment {
+        tiny_skia::PathSegment::MoveTo(p)=>{let (x,y)=point(p)?;pb.move_to(x,y);},
+        tiny_skia::PathSegment::LineTo(p)=>{let (x,y)=point(p)?;pb.line_to(x,y);},
+        tiny_skia::PathSegment::QuadTo(p,q)=>{let (x1,y1)=point(p)?;let (x,y)=point(q)?;pb.quad_to(x1,y1,x,y);},
+        tiny_skia::PathSegment::CubicTo(p,q,r)=>{let (x1,y1)=point(p)?;let (x2,y2)=point(q)?;let (x,y)=point(r)?;pb.cubic_to(x1,y1,x2,y2,x,y);},
+        tiny_skia::PathSegment::Close=>pb.close(),
+    }}
+    pb.finish()
+}
+
 fn rect_path(x: f32, y: f32, w: f32, h: f32) -> Option<krilla::geom::Path> {
     let mut pb = PathBuilder::new();
     pb.push_rect(Rect::from_xywh(x, y, w.max(0.01), h.max(0.01))?);
@@ -124,10 +141,33 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                         sf.push_clip_path(&path,&FillRule::NonZero); draw_items(sf,items,s); sf.pop();
                     }
                 }
+                Item::ArtPath {layer} => {
+                    if let Some(path)=art_path(layer,s) {
+                        let [a,b,c,d,x,y]=layer.transform;let (tx,ty)=(x*s,y*s);
+                        if !tx.is_finite()||!ty.is_finite(){continue;}
+                        sf.push_transform(&krilla::geom::Transform::from_row(a,b,c,d,tx,ty));
+                        match &layer.paint {
+                            crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Solid(c))=>{
+                                sf.set_stroke(None);sf.set_fill(Some(Fill {paint:color(*c).into(),opacity:opacity(*c),rule:FillRule::NonZero}));sf.draw_path(&path);
+                            }
+                            crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {top,bottom,start,end})=>{
+                                let (top,bottom)=(top*s,bottom*s);
+                                if !top.is_finite()||!bottom.is_finite()||bottom<=top {sf.pop();continue;}
+                                let gradient=LinearGradient {x1:0.,y1:top,x2:0.,y2:bottom,transform:krilla::geom::Transform::identity(),spread_method:SpreadMethod::Pad,stops:vec![Stop {offset:NormalizedF32::ZERO,color:color(*start).into(),opacity:opacity(*start)},Stop {offset:NormalizedF32::ONE,color:color(*end).into(),opacity:opacity(*end)}],anti_alias:true};
+                                sf.set_stroke(None);sf.set_fill(Some(Fill {paint:gradient.into(),opacity:NormalizedF32::ONE,rule:FillRule::NonZero}));sf.draw_path(&path);
+                            }
+                            crate::wordart::ArtPaint::Stroke {color:c,width}=>{
+                                let width=width*s;if !width.is_finite()||width<=0. {sf.pop();continue;}
+                                sf.set_fill(None);sf.set_stroke(Some(Stroke {paint:color(*c).into(),width,miter_limit:4.,line_cap:LineCap::Butt,line_join:LineJoin::Miter,opacity:opacity(*c),dash:None}));sf.draw_path(&path);
+                            }
+                        }
+                        sf.pop();
+                    }
+                }
                 Item::Rect { x, y, w, h, fill, stroke } => {
                     if let Some(path) = rect_path(x * s, y * s, w * s, h * s) {
-                        sf.set_fill(fill.map(|c| Fill { paint: color(c).into(), ..Default::default() }));
-                        sf.set_stroke(stroke.map(|c| Stroke { paint: color(c).into(), width: 0.5, ..Default::default() }));
+                        sf.set_fill(fill.map(|c| Fill { paint: color(c).into(),opacity:opacity(c), ..Default::default() }));
+                        sf.set_stroke(stroke.map(|c| Stroke { paint: color(c).into(), width: 0.5,opacity:opacity(c), ..Default::default() }));
                         if fill.is_some() || stroke.is_some() {
                             sf.draw_path(&path);
                         }
@@ -139,7 +179,7 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                     pb.line_to(x1 * s, y1 * s);
                     if let Some(path) = pb.finish() {
                         sf.set_fill(None);
-                        sf.set_stroke(Some(Stroke { paint: color(*c).into(), width: (w * s).max(0.25), ..Default::default() }));
+                        sf.set_stroke(Some(Stroke { paint: color(*c).into(), width: (w * s).max(0.25),opacity:opacity(*c), ..Default::default() }));
                         sf.draw_path(&path);
                     }
                 }
@@ -152,8 +192,8 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                         pb.close();
                     }
                     if let Some(path) = pb.finish() {
-                        sf.set_fill(fill.filter(|_| *closed).map(|c| Fill { paint: color(c).into(), ..Default::default() }));
-                        sf.set_stroke(stroke.map(|c| Stroke { paint: color(c).into(), width: (width * s).max(0.25), ..Default::default() }));
+                        sf.set_fill(fill.filter(|_| *closed).map(|c| Fill { paint: color(c).into(),opacity:opacity(c), ..Default::default() }));
+                        sf.set_stroke(stroke.map(|c| Stroke { paint: color(c).into(), width: (width * s).max(0.25),opacity:opacity(c), ..Default::default() }));
                         sf.draw_path(&path);
                     }
                 }
@@ -193,7 +233,7 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                             && let Some(path) = rect_path(cx, base-size*0.95, wsp, size * 1.2)
                         {
                             sf.set_stroke(None);
-                            sf.set_fill(Some(Fill { paint: color(bg).into(), ..Default::default() }));
+                            sf.set_fill(Some(Fill { paint: color(bg).into(),opacity:opacity(bg), ..Default::default() }));
                             sf.draw_path(&path);
                         }
                         let mut run_x=cx;
@@ -201,7 +241,7 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                             let coords=variations(&f,sp.size).into_iter().map(|(tag,value)|(krilla::text::Tag::new(&tag.to_bytes()),value)).collect::<Vec<_>>();
                             if let Some(font) = Font::new_variable(krilla::Data::from(f.data.clone()), f.index,&coords) {
                                 sf.set_stroke(None);
-                                sf.set_fill(Some(Fill { paint: color(sp.color).into(), ..Default::default() }));
+                                sf.set_fill(Some(Fill { paint: color(sp.color).into(),opacity:opacity(sp.color), ..Default::default() }));
                                 sf.draw_text(Point::from_xy(run_x, base), font, size, text, false, TextDirection::Auto);
                             }
                             run_x+=width(&f,text,sp.size)*s;
@@ -213,7 +253,7 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                                 pb.line_to(cx + wsp, base + dy);
                                 if let Some(path) = pb.finish() {
                                     sf.set_fill(None);
-                                    sf.set_stroke(Some(Stroke { paint: color(sp.color).into(), width: (size / 16.).max(0.4), ..Default::default() }));
+                                    sf.set_stroke(Some(Stroke { paint: color(sp.color).into(), width: (size / 16.).max(0.4),opacity:opacity(sp.color), ..Default::default() }));
                                     sf.draw_path(&path);
                                 }
                             }
@@ -226,6 +266,7 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
 }
 
 pub fn render(doc: &PdfDoc) -> std::io::Result<Vec<u8>> {
+    crate::pdf::validate(doc)?;
     let mut out = Document::new();
     for page in &doc.pages {
         let (w,h)=page.size.unwrap_or((doc.w,doc.h));
