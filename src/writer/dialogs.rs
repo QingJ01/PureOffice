@@ -318,13 +318,22 @@ impl Dialogs {
             *e = None;
         }
         dialog.seed(self, cx);
-        if let Dialog::Comment(c) | Dialog::EditComment(c)=&dialog { self.field(FieldSlot::Comment).update(cx,|f,cx|f.set_placeholder(if c.text_box { "文字内容" } else { "批注内容" },cx)); }
+        if let Dialog::Comment(c) | Dialog::EditComment(c)=&dialog {
+            self.field(FieldSlot::Comment).update(cx,|f,cx| {
+                f.set_placeholder(if c.text_box { "文字内容" } else { "批注内容" },cx);
+                f.wrap = c.text_box;
+                f.set_scroll_y(c.text_box,cx);
+            });
+        }
         let first = dialog.kind().fields().first().copied();
         self.active = Some(dialog);
         if let Some(slot) = first {
             let f = self.field(slot).clone();
             window.focus(&f.focus_handle(cx));
-            f.update(cx, |f, cx| f.select_all_text(cx));
+            f.update(cx, |f, cx| {
+                f.select_all_text(cx);
+                if f.scroll_y { f.reset_scroll(cx); }
+            });
         } else {
             window.focus(&self.focus);
         }
@@ -640,7 +649,15 @@ impl FieldSlot {
 
 /// One number field parsed as centimetres: `Err` shows 请输入有效的厘米数.
 fn cm_field(d: &Dialogs, slot: FieldSlot, cx: &App) -> Result<f32, &'static str> {
-    let s = d.text(slot, cx);
+    cm_value(&d.text(slot, cx))
+}
+
+fn format_cm(v: f32) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn cm_value(s: &str) -> Result<f32, &'static str> {
     let v: f32 = s.parse().map_err(|_| crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"))?;
     if !(0.0..=50.).contains(&v) {
         return Err(crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"));
@@ -648,15 +665,34 @@ fn cm_field(d: &Dialogs, slot: FieldSlot, cx: &App) -> Result<f32, &'static str>
     Ok(v)
 }
 
+fn cm_field_px_value(s: &str, original_px: f32) -> Result<f32, &'static str> {
+    if s == format_cm(crate::page::px_to_mm(original_px) / 10.) {
+        return Ok(original_px);
+    }
+    cm_value(s).map(|v| crate::page::mm_to_px(v * 10.))
+}
+
+fn cm_field_mm_value(s: &str, original_mm: f32) -> Result<f32, &'static str> {
+    if s == format_cm(original_mm / 10.) {
+        return Ok(original_mm);
+    }
+    cm_value(s).map(|v| v * 10.)
+}
+
+fn cm_field_px(d: &Dialogs, slot: FieldSlot, original_px: f32, cx: &App) -> Result<f32, &'static str> {
+    cm_field_px_value(&d.text(slot, cx), original_px)
+}
+
+fn cm_field_mm(d: &Dialogs, slot: FieldSlot, original_mm: f32, cx: &App) -> Result<f32, &'static str> {
+    cm_field_mm_value(&d.text(slot, cx), original_mm)
+}
+
 impl Dialog {
     /// Pre-fill fields for this dialog (called by `Dialogs::open`).
     fn seed(&self, d: &Dialogs, cx: &mut Context<Dialogs>) {
         use Dialog::*;
         // cm formatting: 2.54 / 3.18 / 21 / 29.7 — no trailing zeros.
-        let cm = |v: f32| {
-            let s = format!("{v:.2}");
-            s.trim_end_matches('0').trim_end_matches('.').to_string()
-        };
+        let cm = format_cm;
         match self {
             PageSetup(p) => {
                 d.set_text(FieldSlot::TopCm, cm(crate::page::px_to_mm(p.setup.margins.top) / 10.), cx);
@@ -711,50 +747,73 @@ impl Dialog {
             PageSetup(p) => {
                 let top = cm_field(d, FieldSlot::TopCm, cx)?;
                 let bottom = cm_field(d, FieldSlot::BottomCm, cx)?;
-                let left = cm_field(d, FieldSlot::LeftCm, cx)?;
-                let right = cm_field(d, FieldSlot::RightCm, cx)?;
+                let _left = cm_field(d, FieldSlot::LeftCm, cx)?;
+                let _right = cm_field(d, FieldSlot::RightCm, cx)?;
                 let w = cm_field(d, FieldSlot::PaperW, cx)?;
                 let h = cm_field(d, FieldSlot::PaperH, cx)?;
-                let header = cm_field(d, FieldSlot::HeaderEdge, cx)?;
-                let footer = cm_field(d, FieldSlot::FooterEdge, cx)?;
+                let _header = cm_field(d, FieldSlot::HeaderEdge, cx)?;
+                let _footer = cm_field(d, FieldSlot::FooterEdge, cx)?;
+                let (original_w_mm, original_h_mm) = p.custom_mm.unwrap_or_else(|| p.setup.paper.mm());
+                let paper_dimensions_unchanged =
+                    d.text(FieldSlot::PaperW, cx) == format_cm(original_w_mm / 10.)
+                    && d.text(FieldSlot::PaperH, cx) == format_cm(original_h_mm / 10.);
+                let paper_w_mm = cm_field_mm(d, FieldSlot::PaperW, original_w_mm, cx)?;
+                let paper_h_mm = cm_field_mm(d, FieldSlot::PaperH, original_h_mm, cx)?;
+                let margins = Margins {
+                    top: cm_field_px(d, FieldSlot::TopCm, p.setup.margins.top, cx)?,
+                    bottom: cm_field_px(d, FieldSlot::BottomCm, p.setup.margins.bottom, cx)?,
+                    left: cm_field_px(d, FieldSlot::LeftCm, p.setup.margins.left, cx)?,
+                    right: cm_field_px(d, FieldSlot::RightCm, p.setup.margins.right, cx)?,
+                    header: cm_field_px(d, FieldSlot::HeaderEdge, p.setup.margins.header, cx)?,
+                    footer: cm_field_px(d, FieldSlot::FooterEdge, p.setup.margins.footer, cx)?,
+                };
                 if top <= 0. || bottom <= 0. || w <= 0. || h <= 0. {
                     return Err(crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"));
                 }
-                // 页边距过大或纸张过小
-                let (pw, ph) = if p.setup.portrait { (w, h) } else { (h, w) };
-                if left + right >= pw || top + bottom >= ph {
-                    return Err(crate::settings::tr("页边距过大或纸张过小", "Margins too large for this paper"));
-                }
                 // Nearest preset keeps the Ribbon label honest; a custom
                 // size rides along in `custom_paper_mm`.
-                let preset = [Paper::A4, Paper::A3, Paper::A5, Paper::B5, Paper::K16, Paper::Letter, Paper::Legal]
-                    .iter()
-                    .find(|p| {
-                        let (mw, mh) = p.mm();
-                        (mw / 10. - w).abs() < 0.05 && (mh / 10. - h).abs() < 0.05
-                    })
-                    .copied();
-                let custom = match preset {
-                    Some(_) => None,
-                    None => Some((w * 10., h * 10.)),
+                let preset = if paper_dimensions_unchanged {
+                    None
+                } else {
+                    [Paper::A4, Paper::A3, Paper::A5, Paper::B5, Paper::K16, Paper::Letter, Paper::Legal]
+                        .iter()
+                        .find(|p| {
+                            let (mw, mh) = p.mm();
+                            (mw / 10. - w).abs() < 0.05 && (mh / 10. - h).abs() < 0.05
+                        })
+                        .copied()
+                };
+                let custom = if paper_dimensions_unchanged {
+                    p.custom_mm
+                } else {
+                    match preset {
+                        Some(_) => None,
+                        None => Some((paper_w_mm, paper_h_mm)),
+                    }
                 };
                 let mut setup = p.setup.clone();
                 if let Some(paper) = preset {
                     setup.paper = paper;
                 }
-                setup.margins = Margins {
-                    top: crate::page::mm_to_px(top * 10.),
-                    bottom: crate::page::mm_to_px(bottom * 10.),
-                    left: crate::page::mm_to_px(left * 10.),
-                    right: crate::page::mm_to_px(right * 10.),
-                    header: crate::page::mm_to_px(header * 10.),
-                    footer: crate::page::mm_to_px(footer * 10.),
+                setup.margins = margins;
+                let (resolved_paper_w_mm, resolved_paper_h_mm) = custom.unwrap_or_else(|| setup.paper.mm());
+                let (resolved_paper_w_mm, resolved_paper_h_mm) = if setup.portrait {
+                    (resolved_paper_w_mm, resolved_paper_h_mm)
+                } else {
+                    (resolved_paper_h_mm, resolved_paper_w_mm)
                 };
-                let mut place = PageSetupDialog::from_setup(&setup, custom);
-                place.header_place = p.header_place;
-                place.footer_place = p.footer_place;
-                place.header_place.apply(&mut setup.header);
-                place.footer_place.apply(&mut setup.footer);
+                if margins.left + margins.right >= crate::page::mm_to_px(resolved_paper_w_mm)
+                    || margins.top + margins.bottom >= crate::page::mm_to_px(resolved_paper_h_mm)
+                {
+                    return Err(crate::settings::tr("页边距过大或纸张过小", "Margins too large for this paper"));
+                }
+                let place = PageSetupDialog::from_setup(&setup, custom);
+                if p.header_place != place.header_place {
+                    p.header_place.apply(&mut setup.header);
+                }
+                if p.footer_place != place.footer_place {
+                    p.footer_place.apply(&mut setup.footer);
+                }
                 DialogResult::PageSetup { setup, custom_paper_mm: custom }
             }
             FontStyle(s) => {
@@ -883,4 +942,41 @@ fn valid_url(s: &str) -> bool {
         return false;
     }
     s.starts_with("http://") || s.starts_with("https://") || s.starts_with("mailto:") || s.starts_with('#') || s.contains('.')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cm_field_mm_value, cm_field_px_value, format_cm};
+    use crate::page::{Margins, mm_to_px, px_to_mm};
+
+    #[test]
+    fn page_setup_one_cm_field_preserves_unedited_margin_pixels() {
+        let original = Margins { top: 120., bottom: 96., left: 130., right: 92., header: 56.25, footer: 63.5 };
+        let edited = Margins {
+            top: cm_field_px_value("4", original.top).unwrap(),
+            bottom: cm_field_px_value(&format_cm(px_to_mm(original.bottom) / 10.), original.bottom).unwrap(),
+            left: cm_field_px_value(&format_cm(px_to_mm(original.left) / 10.), original.left).unwrap(),
+            right: cm_field_px_value(&format_cm(px_to_mm(original.right) / 10.), original.right).unwrap(),
+            header: cm_field_px_value(&format_cm(px_to_mm(original.header) / 10.), original.header).unwrap(),
+            footer: cm_field_px_value(&format_cm(px_to_mm(original.footer) / 10.), original.footer).unwrap(),
+        };
+
+        assert_eq!(format_cm(px_to_mm(120.) / 10.), "3.17");
+        assert_eq!(edited, Margins { top: mm_to_px(40.), ..original });
+    }
+
+    #[test]
+    fn page_setup_unchanged_paper_dimensions_keep_precision_and_changed_dimensions_apply() {
+        let original_mm = 210.123;
+        let shown = format_cm(original_mm / 10.);
+
+        assert_eq!(cm_field_mm_value(&shown, original_mm).unwrap(), original_mm);
+        assert_eq!(cm_field_mm_value("22", original_mm).unwrap(), 220.);
+    }
+
+    #[test]
+    fn page_setup_invalid_cm_fields_still_fail_validation() {
+        assert!(cm_field_px_value("", 120.).is_err());
+        assert!(cm_field_mm_value("50.01", 210.).is_err());
+    }
 }

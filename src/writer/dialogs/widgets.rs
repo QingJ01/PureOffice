@@ -56,6 +56,7 @@ pub(super) fn render_host(d: &mut Dialogs, window: &mut Window, cx: &mut Context
         .id("dlg-veil")
         .absolute()
         .inset_0()
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
@@ -68,7 +69,7 @@ pub(super) fn render_host(d: &mut Dialogs, window: &mut Window, cx: &mut Context
         .on_action(cx.listener(|d, _: &super::DialogTab, window, cx| d.focus_step(true, window, cx)))
         .on_action(cx.listener(|d, _: &super::DialogShiftTab, window, cx| d.focus_step(false, window, cx)))
         .on_mouse_down(MouseButton::Left, cx.listener(|d, _, window, cx| d.cancel(window, cx)))
-        .child(div().id("dlg-card-wrap").max_h_full().overflow_y_scroll().rounded(px(8.)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(card))
+        .child(div().id("dlg-card-wrap").debug_selector(|| "dlg-card-wrap".into()).max_w_full().min_w_0().max_h_full().overflow_y_scroll().rounded(px(8.)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(card))
         .into_any_element()
 }
 
@@ -78,11 +79,13 @@ pub(super) fn modal(title: impl Into<SharedString>, width: Pixels, cx: &mut Cont
     // The forms append their rows to the card itself, so the card carries
     // the side padding; header and footer bleed back out to the edges.
     fd::card("dlg-modal")
+        .debug_selector(|| "dlg-modal".into())
+        .block_mouse_except_scroll()
         .w(width)
         .max_w_full()
         .px(px(24.))
         .gap(px(8.))
-        .child(fd::header(title, cx.listener(|d, _, window, cx| d.cancel(window, cx))).mx(px(-24.)))
+        .child(fd::header(title, cx.listener(|d, _, window, cx| d.cancel(window, cx))).debug_selector(|| "dlg-title".into()).mx(px(-24.)))
 }
 
 /// One `label [control]` row: a fixed label column and the control.
@@ -133,7 +136,9 @@ pub(super) fn chip_pair(
     let (b_id, b) = options[1];
     div()
         .flex()
-        .child(fd::segments().child(fd::segment(a_id, a, first_on, family()).on_click(first)).child(fd::segment(b_id, b, !first_on, family()).on_click(second)))
+        .child(fd::segments()
+            .child(fd::segment(a_id, a, first_on, family()).debug_selector(move || a_id.into()).on_click(first))
+            .child(fd::segment(b_id, b, !first_on, family()).debug_selector(move || b_id.into()).on_click(second)))
 }
 
 /// A labelled checkbox row (首页不同, 区分大小写, 独立成行).
@@ -159,8 +164,9 @@ pub(super) fn ok_cancel(cx: &mut Context<Dialogs>) -> Div {
     let fam = family();
     fd::footer()
         .mx(px(-24.))
-        .child(fd::secondary("dlg-cancel", tr("取消", "Cancel")).on_click(cx.listener(|d, _, window, cx| d.cancel(window, cx))))
-        .child(fd::primary("dlg-ok", tr("确定", "OK"), fam).on_click(cx.listener(|d, _, window, cx| d.confirm(window, cx))))
+        .debug_selector(|| "dlg-footer".into())
+        .child(fd::secondary("dlg-cancel", tr("取消", "Cancel")).debug_selector(|| "dlg-cancel".into()).on_click(cx.listener(|d, _, window, cx| d.cancel(window, cx))))
+        .child(fd::primary("dlg-ok", tr("确定", "OK"), fam).debug_selector(|| "dlg-ok".into()).on_click(cx.listener(|d, _, window, cx| d.confirm(window, cx))))
 }
 
 /// A single 关闭 button (字数统计, 关于).
