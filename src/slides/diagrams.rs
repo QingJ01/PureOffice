@@ -1,21 +1,87 @@
 use super::SlidesView;
 use gpui::*;
 use pureoffice_opc::chart::{Chart,ChartKind,Series};
-use pureoffice_slides::{Kind,smartart::{SmartArt,Layout,Style}};
+use pureoffice_slides::{Kind,Shape,smartart::{SmartArt,Layout,Style}};
 use gpui::prelude::FluentBuilder;
 use crate::theme::{Theme,craft,c};
+
+fn shape_at_path_mut<'a>(shapes:&'a mut [Shape],path:&[usize])->Option<&'a mut Shape>{
+    let (&last,parents)=path.split_last()?;let mut list=shapes;for index in parents{list=&mut list.get_mut(*index)?.children;}list.get_mut(last)
+}
+
+fn validate_chart_csv(text:&str)->Result<(),String>{
+    let text=text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut chars=text.chars().peekable();let mut quoted=false;let mut closed=false;let mut field_start=true;
+    while let Some(ch)=chars.next(){
+        if quoted {if ch=='"'{if chars.peek()==Some(&'"'){chars.next();}else{quoted=false;closed=true;}}continue;}
+        if closed {match ch{','=>{field_start=true;closed=false},'\r'|'\n'=>{field_start=true;closed=false},_=>return Err("CSV 引号后有无效内容 / Invalid content after a quoted CSV field".into())}continue;}
+        if field_start&&ch=='"'{quoted=true;field_start=false;continue;}
+        if ch=='"'{return Err("CSV 引号位置无效 / CSV quote is misplaced".into());}
+        field_start=matches!(ch,','|'\r'|'\n');
+    }
+    if quoted {Err("CSV 引号未闭合 / CSV quoted field is not closed".into())}else{Ok(())}
+}
+
+fn combo_csv_labels_unchanged(old:&Chart,rows:&[Vec<String>])->bool{
+    let Some(header)=rows.first()else{return false;};let columns=old.series.len()+1;
+    rows.len()==old.categories.len()+1&&header.len()==columns&&rows.iter().all(|row|row.len()==columns)
+        &&old.series.iter().enumerate().all(|(index,series)|header.get(index+1)==Some(&series.name))
+        &&old.categories.iter().enumerate().all(|(index,category)|rows.get(index+1).and_then(|row|row.first())==Some(category))
+}
+
+fn combo_csv_value(value:&str)->Option<Option<f64>>{
+    if value.is_empty(){return Some(None);}
+    if pureoffice_sheet::csv::cell_input(value)!=value{return None;}
+    value.trim().parse::<f64>().ok().filter(|number|number.is_finite()).map(Some)
+}
+
+fn combo_csv_data_unchanged(old:&Chart,rows:&[Vec<String>])->Option<bool>{
+    if !combo_csv_labels_unchanged(old,rows){return Some(false);}
+    for (series_index,series) in old.series.iter().enumerate(){for (row_index,row) in rows.iter().skip(1).enumerate(){
+        let value=combo_csv_value(&row[series_index+1])?;
+        if value!=series.values.get(row_index).copied().flatten(){return Some(false);}
+    }}
+    Some(true)
+}
+
+fn combo_csv_values_from_workbook(wb:&pureoffice_sheet::Workbook,rows:&[Vec<String>])->Result<Vec<Vec<Option<f64>>>,String>{
+    rows.iter().enumerate().skip(1).map(|(row_index,row)|row.iter().enumerate().skip(1).map(|(column_index,text)|{
+        if text.is_empty(){return Ok(None);}
+        match wb.model.get_model().get_cell_value_by_index(0,row_index as i32+1,column_index as i32+1).map_err(|error|error.to_string())? {
+            pureoffice_sheet::calc::cell::CellValue::Number(number) if number.is_finite()=>Ok(Some(number)),
+            _=>Err("图表数值必须是有限数字或空白 / Chart values must be finite numbers or blank".into()),
+        }
+    }).collect()).collect()
+}
+
+fn combo_csv_data_unchanged_from_values(old:&Chart,rows:&[Vec<String>],values:&[Vec<Option<f64>>])->bool{
+    combo_csv_labels_unchanged(old,rows)&&values.len()==old.categories.len()&&values.iter().all(|row|row.len()==old.series.len())
+        &&old.series.iter().enumerate().all(|(series_index,series)|values.iter().enumerate().all(|(row_index,row)|row.get(series_index).copied().flatten()==series.values.get(row_index).copied().flatten()))
+}
 
 impl SlidesView {
     pub fn insert_chart(&mut self, kind: ChartKind, window: &mut Window, cx: &mut Context<Self>) {
         self.end_edit(window,cx); if self.editing { return; }
-        if let Some(chart)=self.shape_mut().and_then(|s|s.chart.as_ref()).cloned() {
-            if kind==ChartKind::Pie && (chart.series.len()!=1 || chart.series.iter().flat_map(|s|&s.values).flatten().any(|n|*n<0.)) { self.note=Some("饼图需要一个非负数值系列 / Pie needs one nonnegative series".into()); cx.notify(); return; }
-            if chart.kind!=kind { self.checkpoint(); if let Some(s)=self.shape_mut() { if let Some(c)=&mut s.chart { c.kind=kind; } s.dirty=true; } self.changed(cx); }
+        if let Some((chart,target_id))=self.shape_mut().and_then(|shape|shape.chart.as_ref().map(|chart|(chart.clone(),shape.id))) {
+            let mut candidate=chart.clone();if let Err(error)=candidate.set_kind(kind){self.note=Some(error.to_string().into());cx.notify();return;}
+            if candidate==chart{return;}
+            let Some(index)=self.selected else {self.note=Some("所选图表已改变 / The selected chart changed".into());cx.notify();return;};let mut path=self.group_stack.clone();path.push(index);let mut preflight=self.pres.clone();
+            let Some(slide)=preflight.slides.get_mut(self.current) else {self.note=Some("幻灯片不存在 / The slide no longer exists".into());cx.notify();return;};
+            let Some(shape)=shape_at_path_mut(&mut slide.shapes,&path) else {self.note=Some("图表目标不存在 / The chart target no longer exists".into());cx.notify();return;};
+            if shape.id!=target_id||shape.chart.as_ref()!=Some(&chart){self.note=Some("图表模型已改变 / The chart model changed".into());cx.notify();return;}
+            shape.chart=Some(candidate.clone());shape.dirty=true;slide.dirty=true;
+            if let Err(error)=preflight.save(){self.note=Some(error.into());cx.notify();return;}
+            self.checkpoint();if let Some(s)=self.shape_mut(){s.chart=Some(candidate);s.dirty=true;}self.changed(cx);
             return;
         }
-        self.checkpoint(); self.group_stack.clear();
-        let chart=Chart { title:"季度销售".into(),kind,categories:vec!["第一季度".into(),"第二季度".into(),"第三季度".into()],series:vec![Series { name:"销售额".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None }],colors:vec![] };
-        let id=self.pres.add_chart(self.current,chart); self.selected=self.pres.slides[self.current].shapes.iter().position(|s|s.id==id); self.changed(cx);
+        let series=if kind==ChartKind::Combo {vec![
+            Series{name:"销售额".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None,plot:None},
+            Series{name:"利润".into(),values:vec![Some(3.),Some(7.),Some(5.)],category_formula:None,value_formula:None,plot:None},
+        ]}else{vec![Series { name:"销售额".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None,plot:None }]};
+        let mut chart=Chart { title:"季度销售".into(),kind:if kind==ChartKind::Combo{ChartKind::Column}else{kind},categories:vec!["第一季度".into(),"第二季度".into(),"第三季度".into()],series,colors:vec![] };
+        if kind==ChartKind::Combo&& let Err(error)=chart.set_kind(kind){self.note=Some(error.to_string().into());cx.notify();return;}
+        let mut candidate=self.pres.clone();let id=match candidate.add_chart(self.current,chart){Ok(id)=>id,Err(error)=>{self.note=Some(error.into());cx.notify();return;}};
+        self.checkpoint();self.pres=candidate;self.group_stack.clear();self.selected=self.pres.slides[self.current].shapes.iter().position(|s|s.id==id);self.changed(cx);
     }
     pub fn cycle_chart_colors(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         self.end_edit(window,cx); if self.editing { return; }
@@ -66,23 +132,54 @@ impl SlidesView {
             if old!=&next { self.checkpoint(); if let Some(s)=self.shape_mut() { s.smart_art=Some(next); s.dirty=true; } self.changed(cx); }
             return Some(Ok(()));
         }
-        let old=s.chart.as_ref()?.clone();
+        let target_id=s.id;let old=s.chart.as_ref()?.clone();
+        if let Err(error)=validate_chart_csv(text){return Some(Err(error));}
         let (rows,_)=pureoffice_sheet::csv::read(text.as_bytes(),false);
-        let mut wb=pureoffice_sheet::Workbook::new("Chart");
-        if let Err(e)=wb.fill(0,&rows) { return Some(Err(e.to_string())); }
         let cols=rows.first().map(Vec::len).unwrap_or(0);
         if rows.iter().any(|r|r.len()!=cols) { return Some(Err("每行列数必须一致 / Every row needs the same column count".into())); }
-        let next=match wb.chart_from_range(0,(1,1,rows.len() as i32,cols as i32),old.kind) { Ok(mut c)=> { for s in &mut c.series { s.category_formula=None; s.value_formula=None; } c.colors=old.colors.clone(); c },Err(e)=>return Some(Err(e.to_string())) };
-        if old!=next { self.checkpoint(); if let Some(s)=self.shape_mut() { s.chart=Some(next); s.dirty=true; } self.changed(cx); }
+        let (Ok(row_count),Ok(col_count))=(i32::try_from(rows.len()),i32::try_from(cols))else{return Some(Err("图表数据范围过大 / Chart data range is too large".into()));};
+        if old.kind==ChartKind::Combo&&(row_count<=1||col_count<=1||row_count>1_048_576||col_count>16_384||i64::from(row_count)*i64::from(col_count)>10_000){return Some(Err("Select headers, categories and numeric series (maximum 10000 cells)".into()));}
+        let direct_unchanged=old.kind==ChartKind::Combo&&combo_csv_data_unchanged(&old,&rows)==Some(true);
+        let next=if direct_unchanged {
+            let mut preserved=old.clone();preserved.title=rows[0][0].clone();preserved
+        } else {
+            let mut wb=pureoffice_sheet::Workbook::new("Chart");if let Err(e)=wb.fill(0,&rows){return Some(Err(e.to_string()));}
+            if old.kind==ChartKind::Combo {
+                let values=match combo_csv_values_from_workbook(&wb,&rows){Ok(values)=>values,Err(error)=>return Some(Err(error))};
+                if combo_csv_data_unchanged_from_values(&old,&rows,&values){let mut preserved=old.clone();preserved.title=rows[0][0].clone();preserved}
+                else {let mut candidate=match wb.chart_from_range(0,(1,1,row_count,col_count),old.kind){Ok(c)=>c,Err(e)=>return Some(Err(e.to_string()))};
+                    if old.series.len()==candidate.series.len(){for (next,previous) in candidate.series.iter_mut().zip(&old.series){next.plot=previous.plot;next.category_formula=None;next.value_formula=None;}}
+                    else {for series in &mut candidate.series{series.category_formula=None;series.value_formula=None;}}
+                    candidate.colors=old.colors.clone();if old.series.len()!=candidate.series.len(){candidate.colors.truncate(candidate.series.len());}candidate
+                }
+            } else {
+                let mut candidate=match wb.chart_from_range(0,(1,1,row_count,col_count),old.kind){Ok(c)=>c,Err(e)=>return Some(Err(e.to_string()))};
+                for series in &mut candidate.series{series.category_formula=None;series.value_formula=None;}
+                candidate.colors=old.colors.clone();candidate
+            }
+        };
+        if let Err(error)=next.validate(){return Some(Err(error.into()));}
+        if old!=next {
+            let Some(index)=self.selected else{return Some(Err("所选图表已改变 / The selected chart changed".into()));};let mut path=self.group_stack.clone();path.push(index);
+            let mut candidate=self.pres.clone();let Some(slide)=candidate.slides.get_mut(self.current)else{return Some(Err("幻灯片不存在 / The slide no longer exists".into()));};
+            let Some(shape)=shape_at_path_mut(&mut slide.shapes,&path)else{return Some(Err("图表目标不存在 / The chart target no longer exists".into()));};
+            if shape.id!=target_id||shape.chart.as_ref()!=Some(&old){return Some(Err("图表模型已改变 / The chart model changed".into()));}
+            shape.chart=Some(next.clone());shape.dirty=true;slide.dirty=true;
+            if let Err(error)=candidate.save(){return Some(Err(error));}
+            self.checkpoint();if let Some(s)=self.shape_mut(){s.chart=Some(next);s.dirty=true;}self.changed(cx);
+        }
         Some(Ok(()))
     }
     pub fn edit_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.begin_edit(window,cx); }
-    pub fn diagram_hint(&self) -> &'static str {
-        if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.diagram_parts.as_ref()).and_then(|p|p.foreign_text.as_ref()).is_some_and(|text|text.editable()) { return "外来图示仅安全编辑文字；结构和布局不可转换 / Foreign diagrams support safe text editing only; structure and layout cannot be converted"; }
+    pub fn diagram_hint(&self) -> SharedString {
+        if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.diagram_parts.as_ref()).and_then(|p|p.foreign_text.as_ref()).is_some_and(|text|text.editable()) { return crate::settings::tr("外来图示仅安全编辑文字；结构和布局不可转换","Foreign diagrams support safe text editing only; structure and layout cannot be converted").into(); }
         match self.selected.and_then(|i|self.active_shape(i)).map(|s|&s.kind) {
-            Some(Kind::Chart)=>"图表数据：首行 标题,系列名；其余行 类别,数值。点击画布保存。",
-            Some(Kind::SmartArt)=>"每行一个节点；层级图每层缩进两个空格。特殊标签用双引号，换行/回车写作 \\n / \\r；文字编辑仅改现有节点；请用「节点」和「连接」入口编辑结构。",
-            _=>"",
+            Some(Kind::Chart) if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.chart.as_ref()).is_some_and(|chart|chart.kind==ChartKind::Combo)
+                && self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.chart_part.as_deref()).is_some_and(|part|super::chart_editor::has_referenced_series_names(&self.pres,part))=>crate::settings::tr("此组合图含引用的系列名称：可以编辑类别或数值，但不能更改系列名称、数量或图表类型。手动修改类别或数值会脱离相应来源引用。","This Combo chart has referenced series names: you may edit categories or values, but cannot change series names, series count, or chart type. Manual category or value edits detach their corresponding source references.").into(),
+            Some(Kind::Chart) if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.chart.as_ref()).is_some_and(|chart|chart.kind==ChartKind::Combo)=>crate::settings::tr("组合图数据：首行 标题,系列名；其余行 类别,数值。手动修改系列名、类别或数值会脱离类别/数值来源引用；仅改标题保留现有引用。改变系列列数会将前 N−1 个系列重置为柱形，末系列重置为折线。点击画布保存。","Combo chart data: the first row is title and series names; remaining rows are categories and values. Manual edits to series names, categories, or values detach category/value source references; title-only edits preserve them. Changing the number of series resets the first N−1 to columns and the last to a line. Click the canvas to apply.").into(),
+            Some(Kind::Chart)=>crate::settings::tr("图表数据：首行 标题,系列名；其余行 类别,数值。点击画布保存。","Chart data: the first row is title and series names; remaining rows are categories and values. Click the canvas to apply.").into(),
+            Some(Kind::SmartArt)=>crate::settings::tr("每行一个节点；层级图每层缩进两个空格。特殊标签用双引号，换行/回车写作 \\n / \\r；文字编辑仅改现有节点；请用「节点」和「连接」入口编辑结构。","One node per row; indent each hierarchy level by two spaces. Quote special labels; write line breaks as \\n / \\r. Text editing changes existing nodes only; use Nodes and Connections to edit structure.").into(),
+            _=>SharedString::default(),
         }
     }
     pub fn diagram_read_only_reason(&self) -> Option<String> {
@@ -105,4 +202,226 @@ pub fn smartart_view(d: &SmartArt, width: f32, height: f32) -> AnyElement {
         root=root.child(div().absolute().left(px(x*width)).top(px(y*height)).w(px(w*width)).h(px(h*height)).rounded(px((w*width).min(h*height)*0.1667)).p(px(4.)).flex().items_center().justify_center().overflow_hidden().when(d.style!=Style::Outline,|e|e.bg(c(color.unwrap_or(craft::B100)))).when(d.style==Style::Shadow,|e|e.shadow(crate::theme::shadow_document())).border_1().border_color(c(color.unwrap_or(craft::B500))).text_color(ink).text_size(px(SmartArt::font_size(width,w*width,h*height))).child(n.text.clone()));
     }
     root.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SlidesView;
+    use gpui::TestAppContext;
+    use pureoffice_opc::chart::{Chart,ChartKind,Series,SeriesPlot};
+    use pureoffice_slides::Presentation;
+
+    fn combo_chart()->Chart {
+        Chart{title:"Combo".into(),kind:ChartKind::Combo,categories:vec!["A".into(),"B".into(),"C".into()],series:vec![
+            Series{name:"Sales".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)},
+            Series{name:"Margin".into(),values:vec![Some(3.),Some(7.),Some(5.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line)},
+            Series{name:"Cost".into(),values:vec![Some(4.),Some(8.),Some(6.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)},
+        ],colors:vec![Some(0x123456),Some(0x234567),Some(0x345678)]}
+    }
+
+    fn imported_referenced_combo()->(Presentation,u32,String){
+        let mut chart=combo_chart();for (index,series) in chart.series.iter_mut().enumerate(){let column=['B','C','D'][index];series.category_formula=Some("Data!$A$2:$A$4".into());series.value_formula=Some(format!("Data!${column}$2:${column}$4"));}
+        let mut presentation=Presentation::new();let id=presentation.add_chart(0,chart).unwrap();let mut package=pureoffice_opc::Package::read(&presentation.save().unwrap()).unwrap();
+        let part=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.clone().unwrap();let mut xml=package.text(&part).unwrap();let root=pureoffice_opc::xml::parse(&xml).unwrap();let series=root.find("barChart").unwrap().children.iter().find(|node|node.name=="ser").unwrap();let tx=series.child("tx").unwrap();
+        xml.replace_range(tx.span.0..tx.span.1,"<c:tx><c:strRef><c:f>Data!$B$1</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>Sales</c:v></c:pt></c:strCache></c:strRef></c:tx>");
+        xml=xml.replace("<c:idx val=\"0\"/><c:order val=\"0\"/>","<c:idx val=\"17\"/><c:order val=\"2\"/>")
+            .replace("<c:idx val=\"2\"/><c:order val=\"2\"/>","<c:idx val=\"88\"/><c:order val=\"6\"/>")
+            .replace("<c:idx val=\"1\"/><c:order val=\"1\"/>","<c:idx val=\"5\"/><c:order val=\"4\"/>");
+        package.put(&part,xml.clone(),Some("application/vnd.openxmlformats-officedocument.drawingml.chart+xml"));let presentation=Presentation::open(&package.write()).unwrap();assert!(presentation.slides[0].shapes.iter().find(|shape|shape.id==id).and_then(|shape|shape.chart.as_ref()).is_some(),"referenced Combo fixture must import as editable; strict_supported={}",pureoffice_opc::chart::supported_chart(&xml).is_some());(presentation,id,part)
+    }
+
+    fn quoted_csv_chart()->Chart {
+        Chart{title:"Revenue, \"net\"\nactual".into(),kind:ChartKind::Combo,categories:vec!["Q1, \"early\"\nJan".into(),"Q2".into()],series:vec![
+            Series{name:"Sales, \"gross\"".into(),values:vec![Some(1.5),Some(2.5)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)},
+            Series{name:"Margin\npercent".into(),values:vec![Some(0.25),Some(0.5)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line)},
+        ],colors:vec![]}
+    }
+
+    fn source_bound_short_combo_chart()->Chart {
+        Chart{title:"Source, \"bound\"\nchart".into(),kind:ChartKind::Combo,categories:vec!["001".into(),"002".into(),"003".into()],series:vec![
+            Series{name:"Sales".into(),values:vec![Some(1.5),Some(2.5)],category_formula:Some("Data!$A$2:$A$4".into()),value_formula:Some("Data!$B$2:$B$4".into()),plot:Some(SeriesPlot::Column)},
+            Series{name:"Margin".into(),values:vec![Some(0.25),Some(0.5),Some(0.75)],category_formula:Some("Data!$A$2:$A$4".into()),value_formula:Some("Data!$C$2:$C$4".into()),plot:Some(SeriesPlot::Line)},
+        ],colors:vec![Some(0x123456),Some(0x234567)]}
+    }
+
+    fn all_none_combo_fixture(referenced_name:bool)->(Presentation,u32,String,Chart,String){
+        let chart=Chart{title:"All-none source".into(),kind:ChartKind::Combo,categories:vec!["001".into(),"002".into(),"003".into()],series:vec![
+            Series{name:"Sales".into(),values:vec![None,None,None],category_formula:Some("Data!$A$2:$A$4".into()),value_formula:Some("Data!$B$2:$B$4".into()),plot:Some(SeriesPlot::Column)},
+            Series{name:"Margin".into(),values:vec![None,None,None],category_formula:Some("Data!$A$2:$A$4".into()),value_formula:Some("Data!$C$2:$C$4".into()),plot:Some(SeriesPlot::Line)},
+        ],colors:vec![Some(0x123456),Some(0x234567)]};
+        assert_eq!(chart.validate(),Ok(()));
+        let mut presentation=Presentation::new();let id=presentation.add_chart(0,chart.clone()).unwrap();let bytes=presentation.save().unwrap();
+        let part=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.clone().unwrap();let mut package=pureoffice_opc::Package::read(&bytes).unwrap();
+        if referenced_name {
+            let mut xml=package.text(&part).unwrap().to_string();let root=pureoffice_opc::xml::parse(&xml).unwrap();let series=root.find("barChart").unwrap().children.iter().find(|node|node.name=="ser").unwrap();let tx=series.child("tx").unwrap();
+            xml.replace_range(tx.span.0..tx.span.1,"<c:tx><c:strRef><c:f>Data!$B$1</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>Sales</c:v></c:pt></c:strCache></c:strRef></c:tx>");
+            package.put(&part,xml,Some("application/vnd.openxmlformats-officedocument.drawingml.chart+xml"));
+        }
+        let source=Presentation::open(&package.write()).unwrap();let source_xml=source.pkg.text(&part).unwrap().to_string();let supported=pureoffice_opc::chart::supported_chart(&source_xml).expect("saved all-none Combo must remain supported");
+        let opened_chart=source.slides[0].shapes.iter().find(|shape|shape.id==id).and_then(|shape|shape.chart.as_ref()).expect("saved all-none Combo must reopen as editable");
+        assert_eq!(supported,chart);assert_eq!(opened_chart,&chart);assert!(opened_chart.series.iter().all(|series|series.values.iter().all(Option::is_none)));
+        (source,id,part,chart,source_xml)
+    }
+
+    fn assert_all_none_combo_csv_noop_and_title(cx:&mut TestAppContext,referenced_name:bool){
+        let (presentation,id,part,chart,source_xml)=all_none_combo_fixture(referenced_name);assert_eq!(source_xml.contains("Data!$B$1"),referenced_name);
+        let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"All-none CSV regression".into(),window,cx));
+        view.update(cx,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());let history=v.undo.len();let flags=(v.dirty,v.pres.slides[0].dirty,v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty);let package_before=v.pres.pkg.write();let generated=v.diagram_text().unwrap();let(noop_rows,_)=pureoffice_sheet::csv::read(generated.as_bytes(),false);
+            assert!(v.finish_diagram(&generated,cx).unwrap().is_ok());let noop_shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(noop_shape.chart.as_ref(),Some(&chart));assert_eq!((v.dirty,v.pres.slides[0].dirty,noop_shape.dirty),flags);assert_eq!(v.undo.len(),history);assert_eq!(v.pres.pkg.text(&part).unwrap(),source_xml);assert_eq!(v.pres.pkg.write(),package_before);
+            let title="All-none title-only edit";let mut title_rows=noop_rows;title_rows[0][0]=title.into();let title_csv=String::from_utf8(pureoffice_sheet::csv::write(&title_rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&title_csv,cx).unwrap().is_ok());let mut expected=chart.clone();expected.title=title.into();let title_shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(title_shape.chart.as_ref(),Some(&expected));assert_eq!(v.undo.len(),history+1);assert_eq!((v.dirty,v.pres.slides[0].dirty,title_shape.dirty),(true,true,true));assert_eq!(v.pres.pkg.text(&part).unwrap(),source_xml);assert_eq!(v.pres.pkg.write(),package_before);
+            let mut saved=v.pres.clone();let reopened=Presentation::open(&saved.save().unwrap()).unwrap();let reopened_xml=reopened.pkg.text(&part).unwrap();let reopened_chart=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(pureoffice_opc::chart::supported_chart(&reopened_xml),Some(expected.clone()));assert_eq!(reopened_chart,&expected);assert_eq!(reopened_chart.categories,chart.categories);assert_eq!(reopened_chart.series,chart.series);
+            if referenced_name{assert!(reopened_xml.contains("Data!$B$1"));assert!(reopened_xml.contains("<c:v>Sales</c:v>"));}else{assert!(!reopened_xml.contains("Data!$B$1"));}
+            v.undo(cx);let undone=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(undone,&chart);assert_eq!(v.undo.len(),history);assert_eq!(v.redo.len(),1);
+            v.redo(cx);let redone=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(redone,&expected);assert_eq!(v.undo.len(),history+1);assert!(v.redo.is_empty());
+        });
+    }
+
+    fn assert_value_only_label_csv_preserved(cx:&mut TestAppContext,chart:Chart){
+        assert_eq!(chart.validate(),Ok(()));let mut presentation=Presentation::new();let id=presentation.add_chart(0,chart.clone()).unwrap();let bytes=presentation.save().unwrap();let presentation=Presentation::open(&bytes).unwrap();let original=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().clone();assert_eq!(original,chart);
+        let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"CSV label regression".into(),window,cx));
+        view.update(cx,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());let history=v.undo.len();let generated=v.diagram_text().unwrap();let(mut rows,_)=pureoffice_sheet::csv::read(generated.as_bytes(),false);
+            assert_eq!(rows[0][1],original.series[0].name);assert_eq!(rows[0][2],original.series[1].name);assert_eq!(rows[1][0],original.categories[0]);rows[1][1]="9.5".into();let edited=String::from_utf8(pureoffice_sheet::csv::write(&rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&edited,cx).unwrap().is_ok());
+            let updated=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().clone();let mut expected_values=original.series[0].values.clone();expected_values[0]=Some(9.5);while expected_values.len()<original.categories.len(){expected_values.push(None);}
+            assert_eq!(updated.categories,original.categories);assert_eq!(updated.series.iter().map(|series|series.name.clone()).collect::<Vec<_>>(),original.series.iter().map(|series|series.name.clone()).collect::<Vec<_>>());assert_eq!(updated.series[0].values,expected_values);assert_eq!(updated.series[1].values,original.series[1].values);assert!(updated.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));assert_eq!(v.undo.len(),history+1);assert_eq!((v.dirty,v.pres.slides[0].dirty,v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty),(true,true,true));
+            let mut saved=v.pres.clone();let reopened=Presentation::open(&saved.save().unwrap()).unwrap();let reopened_chart=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(reopened_chart.categories,original.categories);assert_eq!(reopened_chart.series.iter().map(|series|series.name.clone()).collect::<Vec<_>>(),original.series.iter().map(|series|series.name.clone()).collect::<Vec<_>>());assert_eq!(reopened_chart.series[0].values,expected_values);assert_eq!(reopened_chart.series[1].values,original.series[1].values);assert!(reopened_chart.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));
+        });
+    }
+
+    #[gpui::test]
+    fn new_combo_chart_uses_default_series_plots(cx:&mut TestAppContext){
+        let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(Presentation::new(),None,"Combo chart insertion".into(),window,cx));
+        cx.update(|window,app|view.update(app,|v,cx|{v.insert_chart(ChartKind::Combo,window,cx);let chart=v.pres.slides[0].shapes.iter().find_map(|s|s.chart.as_ref()).unwrap();assert_eq!(chart.series.len(),2);assert_eq!(chart.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);assert_eq!(chart.series[0].name,"销售额");assert_eq!(chart.series[1].name,"利润");}));
+    }
+
+    #[gpui::test]
+    fn legacy_chart_example_is_unchanged(cx:&mut TestAppContext){
+        let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(Presentation::new(),None,"Legacy chart insertion".into(),window,cx));
+        cx.update(|window,app|view.update(app,|v,cx|{v.insert_chart(ChartKind::Line,window,cx);let chart=v.pres.slides[0].shapes.iter().find_map(|s|s.chart.as_ref()).unwrap();assert_eq!(chart.series.len(),1);assert_eq!(chart.series[0].name,"销售额");assert_eq!(chart.series[0].values,vec![Some(10.),Some(20.),Some(15.)]);assert_eq!(chart.series[0].plot,None);}));
+    }
+
+    #[gpui::test]
+    fn selected_combo_chart_type_changes_validate_before_history(cx:&mut TestAppContext){
+        let mut pres=Presentation::new();let id=pres.add_chart(0,combo_chart()).unwrap();let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(pres,None,"Combo chart type test".into(),window,cx));
+        cx.update(|window,app|view.update(app,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|s|s.id==id).unwrap());let original=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.clone().unwrap();let history=v.undo.len();
+            v.insert_chart(ChartKind::Combo,window,cx);assert_eq!(v.undo.len(),history);assert_eq!(v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref(),Some(&original));
+            v.insert_chart(ChartKind::Pie,window,cx);assert_eq!(v.undo.len(),history);assert_eq!(v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref(),Some(&original));
+            v.insert_chart(ChartKind::Line,window,cx);assert_eq!(v.undo.len(),history+1);assert!(v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap().series.iter().all(|s|s.plot.is_none()));
+            v.insert_chart(ChartKind::Combo,window,cx);let chart=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(chart.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);assert_eq!(v.undo.len(),history+2);assert!(v.diagram_hint().contains("N−1"));
+        }));
+    }
+
+    #[gpui::test]
+    fn combo_chart_csv_edits_preserve_or_reset_plots_transactionally_with_undo_redo(cx:&mut TestAppContext){
+        let mut pres=Presentation::new();let id=pres.add_chart(0,combo_chart()).unwrap();let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(pres,None,"Combo chart CSV test".into(),window,cx));
+        view.update(cx,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|s|s.id==id).unwrap());let chart=v.pres.slides[0].shapes[v.selected.unwrap()].chart.as_mut().unwrap();chart.series[0].category_formula=Some("Data!$A$2:$A$4".into());chart.series[0].value_formula=Some("Data!$B$2:$B$4".into());chart.series[2].category_formula=Some("Data!$A$2:$A$4".into());let original=chart.clone();let same_count="Updated,Sales,Margin,Cost\nA,11,2,5\nB,21,4,8\nC,16,3,6";assert!(v.finish_diagram(same_count,cx).unwrap().is_ok());let updated=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap().clone();assert_eq!(updated.series.iter().map(|s|s.plot).collect::<Vec<_>>(),original.series.iter().map(|s|s.plot).collect::<Vec<_>>());assert_eq!(updated.colors,original.colors);assert!(updated.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));assert_eq!(v.undo.len(),1);
+            let no_op=v.diagram_text().unwrap();assert!(v.finish_diagram(&no_op,cx).unwrap().is_ok());assert_eq!(v.undo.len(),1);
+            for invalid in ["Broken,\"Open\nA,1,2\nB,3,4","Too few,Only\nA,1\nB,2"] {let before=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.clone();assert!(v.finish_diagram(invalid,cx).unwrap().is_err());assert_eq!(v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart,before);assert_eq!(v.undo.len(),1);}
+            let fewer="Reduced,Sales,Margin\nA,11,2\nB,21,4\nC,16,3";assert!(v.finish_diagram(fewer,cx).unwrap().is_ok());let reduced=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap().clone();assert_eq!(reduced.series.len(),2);assert_eq!(reduced.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);assert_eq!(reduced.colors.as_slice(),&original.colors[..2]);assert!(reduced.series.iter().all(|s|s.category_formula.is_none()&&s.value_formula.is_none()));assert_eq!(v.undo.len(),2);
+            v.undo(cx);let undone=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(undone.series.len(),3);assert_eq!(undone.series.iter().map(|s|s.plot).collect::<Vec<_>>(),original.series.iter().map(|s|s.plot).collect::<Vec<_>>());assert!(undone.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));
+            v.redo(cx);let redone=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(redone.series.len(),2);assert_eq!(redone.colors.as_slice(),&original.colors[..2]);assert!(redone.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));
+        });
+    }
+
+    #[gpui::test]
+    fn combo_chart_csv_protects_referenced_name_and_detaches_data_on_apply(cx:&mut TestAppContext){
+        let(presentation,id,part)=imported_referenced_combo();let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Referenced Combo CSV".into(),window,cx));
+        view.update(cx,|view,cx|{view.selected=Some(view.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());let original=view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().clone();let package=view.pres.pkg.write();let flags=(view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty);let hint=view.diagram_hint();assert!(hint.contains("series names"));
+            let no_op=view.diagram_text().unwrap();assert!(view.finish_diagram(&no_op,cx).unwrap().is_ok());assert_eq!(view.undo.len(),0);assert_eq!((view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty),flags);
+            let(generated,_)=pureoffice_sheet::csv::read(no_op.as_bytes(),false);let mut renamed=generated.clone();renamed[0][1]="Sales renamed".into();let renamed=String::from_utf8(pureoffice_sheet::csv::write(&renamed,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(view.finish_diagram(&renamed,cx).unwrap().is_err());assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&original));assert_eq!(view.pres.pkg.write(),package);assert_eq!(view.undo.len(),0);assert_eq!((view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty),flags);
+            let mut fewer=generated.clone();for row in &mut fewer{row.pop();}let fewer=String::from_utf8(pureoffice_sheet::csv::write(&fewer,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(view.finish_diagram(&fewer,cx).unwrap().is_err());assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&original));assert_eq!(view.pres.pkg.write(),package);assert_eq!(view.undo.len(),0);assert_eq!((view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty),flags);
+
+            let mut changed=generated;changed[1][1]="99".into();let changed=String::from_utf8(pureoffice_sheet::csv::write(&changed,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(view.finish_diagram(&changed,cx).unwrap().is_ok());let updated=view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().clone();assert_eq!(updated.series[0].name,"Sales");assert_eq!(updated.series[0].values[0],Some(99.));assert_eq!(updated.series.iter().map(|series|series.plot).collect::<Vec<_>>(),original.series.iter().map(|series|series.plot).collect::<Vec<_>>());assert_eq!(updated.colors,original.colors);assert!(updated.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));assert_eq!(view.undo.len(),1);
+            let mut saved=view.pres.clone();let bytes=saved.save().unwrap();let reopened=Presentation::open(&bytes).unwrap();let xml=reopened.pkg.text(&part).unwrap();assert!(xml.contains("Data!$B$1"));assert!(xml.contains("<c:v>Sales</c:v>"));assert!(!xml.contains("Data!$A$2:$A$4"));assert!(!xml.contains("Data!$B$2:$B$4"));assert_eq!(pureoffice_opc::chart::supported_chart(&xml).unwrap().series[0].name,"Sales");
+            view.undo(cx);let undone=view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(undone,&original);view.redo(cx);let redone=view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(redone,&updated);assert!(redone.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));
+        });
+    }
+
+    #[gpui::test]
+    fn chart_csv_leading_bom_roundtrips_quoted_cells_and_keeps_true_noop_clean(cx:&mut TestAppContext){
+        let mut pres=Presentation::new();let chart=quoted_csv_chart();let id=pres.add_chart(0,chart.clone()).unwrap();let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(pres,None,"CSV BOM regression".into(),window,cx));
+        view.update(cx,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|s|s.id==id).unwrap());let undo_before=v.undo.len();let dirty_before=v.dirty;let slide_dirty_before=v.pres.slides[0].dirty;let generated=v.diagram_text().unwrap();
+            let csv=generated.strip_prefix('\u{FEFF}').expect("diagram_text emits a leading UTF-8 BOM");assert!(csv.starts_with('"'));let (rows,_)=pureoffice_sheet::csv::read(generated.as_bytes(),false);assert_eq!(rows[0][0],chart.title);assert_eq!(rows[0][1],chart.series[0].name);assert_eq!(rows[0][2],chart.series[1].name);assert_eq!(rows[1][0],chart.categories[0]);
+            let result=v.finish_diagram(&generated,cx).unwrap();assert!(result.is_ok(),"leading BOM must allow the generated quoted CSV to finish: {result:?}");
+            let unchanged=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(unchanged,&chart);assert_eq!(v.undo.len(),undo_before);assert_eq!(v.dirty,dirty_before);assert_eq!(v.pres.slides[0].dirty,slide_dirty_before);
+            let mut edited_rows=rows;edited_rows[1][1]="9.5".into();let edited=String::from_utf8(pureoffice_sheet::csv::write(&edited_rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&edited,cx).unwrap().is_ok());
+            let updated=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(updated.title,chart.title);assert_eq!(updated.categories,chart.categories);assert_eq!(updated.series[0].name,chart.series[0].name);assert_eq!(updated.series[1].name,chart.series[1].name);assert_eq!(updated.series[0].values[0],Some(9.5));assert!(updated.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));assert_eq!(v.undo.len(),undo_before+1);assert!(v.dirty);
+        });
+    }
+
+    #[gpui::test]
+    fn source_bound_combo_chart_csv_data_edit_requires_detaching_references(cx:&mut TestAppContext){
+        let mut pres=Presentation::new();let chart=source_bound_short_combo_chart();let id=pres.add_chart(0,chart.clone()).unwrap();let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(pres,None,"Source-bound CSV regression".into(),window,cx));
+        view.update(cx,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|s|s.id==id).unwrap());let generated=v.diagram_text().unwrap();let (mut rows,_)=pureoffice_sheet::csv::read(generated.as_bytes(),false);assert_eq!(rows[1][0],"001");
+            rows[0][1]="Sales renamed".into();rows[1][0]="Q1 updated".into();rows[1][1]="9.5".into();let edited=String::from_utf8(pureoffice_sheet::csv::write(&rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&edited,cx).unwrap().is_ok());assert_eq!(v.undo.len(),1);
+            let live=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap().clone();assert_eq!(live.categories[0],"Q1 updated");assert_eq!(live.series[0].name,"Sales renamed");assert_eq!(live.series[0].values[0],Some(9.5));assert_eq!(live.colors,chart.colors);assert_eq!(live.series.iter().map(|series|series.plot).collect::<Vec<_>>(),chart.series.iter().map(|series|series.plot).collect::<Vec<_>>());assert!(live.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));
+            let mut saved=v.pres.clone();let bytes=saved.save().unwrap();let reopened=Presentation::open(&bytes).unwrap();let updated=reopened.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(updated.categories[0],"Q1 updated");assert_eq!(updated.series[0].name,"Sales renamed");assert_eq!(updated.series[0].values,vec![Some(9.5),Some(2.5),None]);assert!(updated.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));
+            v.undo(cx);let undone=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(undone,&chart);
+            v.redo(cx);let redone=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(redone.categories[0],"Q1 updated");assert!(redone.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));
+        });
+    }
+
+    #[gpui::test]
+    fn source_bound_combo_chart_csv_noop_and_title_only_preserve_short_cached_data(cx:&mut TestAppContext){
+        let mut pres=Presentation::new();let mut chart=source_bound_short_combo_chart();chart.series[1].values.push(Some(0.9));let id=pres.add_chart(0,chart.clone()).unwrap();let bytes=pres.save().unwrap();let pres=Presentation::open(&bytes).unwrap();let chart=pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().clone();assert_eq!(chart.series[0].values.len(),2);assert_eq!(chart.series[1].values.len(),4);let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(pres,None,"Source-bound no-op and title edit".into(),window,cx));
+        view.update(cx,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|s|s.id==id).unwrap());let history=v.undo.len();let flags=(v.dirty,v.pres.slides[0].dirty,v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().dirty);let package_before=v.pres.pkg.write();let text=v.diagram_text().unwrap();let(mut rows,_)=pureoffice_sheet::csv::read(text.as_bytes(),false);assert_eq!(rows[1][0],"001");rows[1][1]="1.50".into();let equivalent=String::from_utf8(pureoffice_sheet::csv::write(&rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();
+            assert!(v.finish_diagram(&equivalent,cx).unwrap().is_ok());let unchanged=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap();assert_eq!(unchanged.chart.as_ref(),Some(&chart));assert_eq!(v.undo.len(),history);assert_eq!((v.dirty,v.pres.slides[0].dirty,unchanged.dirty),flags);assert_eq!(v.pres.pkg.write(),package_before);
+            let title="Revised, \"title\"\nline";rows[0][0]=title.into();let title_csv=String::from_utf8(pureoffice_sheet::csv::write(&rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&title_csv,cx).unwrap().is_ok());let mut expected=chart.clone();expected.title=title.into();let updated=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap().clone();assert_eq!(updated,expected);assert_eq!(v.undo.len(),history+1);assert_eq!((v.dirty,v.pres.slides[0].dirty,v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().dirty),(true,true,true));
+            let mut saved=v.pres.clone();let reopened=Presentation::open(&saved.save().unwrap()).unwrap();let chart_part=reopened.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart_part.as_deref().unwrap();let xml=reopened.pkg.text(chart_part).unwrap();let roundtrip=reopened.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(pureoffice_opc::chart::supported_chart(&xml),Some(expected.clone()));assert_eq!(roundtrip,&expected);assert_eq!(roundtrip.series[0].values.len(),2);assert_eq!(roundtrip.series[1].values.len(),4);
+            v.undo(cx);assert_eq!(v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap(),&chart);assert_eq!(v.redo.len(),1);v.redo(cx);assert_eq!(v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap(),&expected);
+        });
+    }
+
+    #[gpui::test]
+    fn chart_csv_all_none_literal_name_noop_and_title_only(cx:&mut TestAppContext){assert_all_none_combo_csv_noop_and_title(cx,false);}
+
+    #[gpui::test]
+    fn chart_csv_all_none_referenced_name_noop_and_title_only(cx:&mut TestAppContext){assert_all_none_combo_csv_noop_and_title(cx,true);}
+
+    #[gpui::test]
+    fn chart_csv_value_only_preserves_numeric_categories_001_002_003(cx:&mut TestAppContext){assert_value_only_label_csv_preserved(cx,source_bound_short_combo_chart());}
+
+    #[gpui::test]
+    fn chart_csv_value_only_preserves_numeric_and_formula_like_labels(cx:&mut TestAppContext){let mut chart=source_bound_short_combo_chart();chart.series[0].name="001".into();chart.series[1].name="=1+1".into();chart.categories[1]="=1+1".into();assert_value_only_label_csv_preserved(cx,chart);}
+
+    #[gpui::test]
+    fn chart_csv_invalid_values_and_shapes_reject_atomically(cx:&mut TestAppContext){
+        let mut presentation=Presentation::new();let chart=source_bound_short_combo_chart();let id=presentation.add_chart(0,chart).unwrap();let bytes=presentation.save().unwrap();let presentation=Presentation::open(&bytes).unwrap();let part=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.clone().unwrap();let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"CSV invalid input".into(),window,cx));
+        view.update(cx,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());let original=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().clone();let history=(v.undo.len(),v.redo.len());let flags=(v.dirty,v.pres.slides[0].dirty,v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty);let package=v.pres.pkg.write();let xml=v.pres.pkg.text(&part).unwrap().to_string();let note=v.note.clone();let generated=v.diagram_text().unwrap();let(rows,_)=pureoffice_sheet::csv::read(generated.as_bytes(),false);
+            for invalid in ["bad","NaN","inf","=1+1","1e9999"]{let mut invalid_rows=rows.clone();invalid_rows[3][1]=invalid.into();let csv=String::from_utf8(pureoffice_sheet::csv::write(&invalid_rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&csv,cx).unwrap().is_err(),"invalid cached-None value {invalid:?} must be rejected");let shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.chart.as_ref(),Some(&original));assert_eq!((v.undo.len(),v.redo.len()),history);assert_eq!((v.dirty,v.pres.slides[0].dirty,shape.dirty),flags);assert_eq!(v.pres.pkg.write(),package);assert_eq!(v.pres.pkg.text(&part).unwrap(),xml);assert_eq!(v.note,note);}
+            let mut extra_row=rows.clone();extra_row.push(vec!["004".into()]);let malformed=String::from_utf8(pureoffice_sheet::csv::write(&extra_row,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&malformed,cx).unwrap().is_err());
+            let mut extra_column=rows.clone();extra_column[1].push("4".into());let malformed=String::from_utf8(pureoffice_sheet::csv::write(&extra_column,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&malformed,cx).unwrap().is_err());
+            let bad_quote=generated.replacen(",Sales,",",Sales\",",1);assert_ne!(bad_quote,generated);assert!(v.finish_diagram(&bad_quote,cx).unwrap().is_err());
+            let shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.chart.as_ref(),Some(&original));assert_eq!((v.undo.len(),v.redo.len()),history);assert_eq!((v.dirty,v.pres.slides[0].dirty,shape.dirty),flags);assert_eq!(v.pres.pkg.write(),package);assert_eq!(v.pres.pkg.text(&part).unwrap(),xml);assert_eq!(v.note,note);
+        });
+    }
+
+    #[gpui::test]
+    fn chart_csv_complete_added_row_and_column_rebuilds_data(cx:&mut TestAppContext){
+        let mut presentation=Presentation::new();let chart=source_bound_short_combo_chart();let id=presentation.add_chart(0,chart).unwrap();let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"CSV expanded range".into(),window,cx));
+        view.update(cx,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());let mut rows=pureoffice_sheet::csv::read(v.diagram_text().unwrap().as_bytes(),false).0;rows[0].push("Extra".into());for(row,value)in rows.iter_mut().skip(1).zip(["10","20","30"]){row.push(value.into());}rows.push(vec!["004".into(),"4.5".into(),"1.25".into(),"40".into()]);let csv=String::from_utf8(pureoffice_sheet::csv::write(&rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&csv,cx).unwrap().is_ok());let updated=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(updated.categories,vec!["001","002","003","004"]);assert_eq!(updated.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Margin","Extra"]);assert_eq!(updated.series[0].values,vec![Some(1.5),Some(2.5),None,Some(4.5)]);assert_eq!(updated.series[1].values,vec![Some(0.25),Some(0.5),Some(0.75),Some(1.25)]);assert_eq!(updated.series[2].values,vec![Some(10.0),Some(20.0),Some(30.0),Some(40.0)]);assert_eq!(updated.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);assert!(updated.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));assert_eq!(v.undo.len(),1);assert!(v.dirty);});
+    }
+
+    #[gpui::test]
+    fn insert_chart_kind_change_rejects_referenced_combo_with_redo_atomically(cx:&mut TestAppContext){
+        let(presentation,id,part)=imported_referenced_combo();let original=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().clone();let source_xml=presentation.pkg.text(&part).unwrap().to_string();let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Referenced chart kind preflight".into(),window,cx));
+        cx.update(|window,app|view.update(app,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());v.cycle_chart_colors(window,cx);v.undo(cx);assert_eq!(v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&original));assert_eq!(v.redo.len(),1);v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());let history=(v.undo.len(),v.redo.len());let flags=(v.dirty,v.pres.slides[0].dirty,v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty);let package_before=v.pres.pkg.write();let note_before=v.note.clone();
+            v.insert_chart(ChartKind::Line,window,cx);let shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.chart.as_ref(),Some(&original));assert_eq!((v.undo.len(),v.redo.len()),history);assert_eq!((v.dirty,v.pres.slides[0].dirty,shape.dirty),flags);assert_eq!(v.pres.pkg.write(),package_before);assert_eq!(v.pres.pkg.text(&part).unwrap(),source_xml);assert_ne!(v.note,note_before);
+            let mut saved=v.pres.clone();let bytes=saved.save().unwrap();let reopened=Presentation::open(&bytes).unwrap();let xml=reopened.pkg.text(&part).unwrap();assert!(xml.contains("Data!$B$1"));assert!(xml.contains("<c:v>Sales</c:v>"));assert_eq!(pureoffice_opc::chart::supported_chart(&xml),Some(original.clone()));assert_eq!(reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&original));
+        }));
+    }
+
+    #[gpui::test]
+    fn insert_chart_kind_change_allows_literal_combo_conversion_and_roundtrips(cx:&mut TestAppContext){
+        let mut presentation=Presentation::new();let chart=combo_chart();let id=presentation.add_chart(0,chart).unwrap();let bytes=presentation.save().unwrap();let presentation=Presentation::open(&bytes).unwrap();let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Literal chart kind conversion".into(),window,cx));
+        cx.update(|window,app|view.update(app,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());let history=v.undo.len();let redo=v.redo.len();v.insert_chart(ChartKind::Line,window,cx);let chart=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).and_then(|shape|shape.chart.as_ref()).unwrap();assert_eq!(chart.kind,ChartKind::Line);assert_eq!(v.undo.len(),history+1);assert_eq!(redo,0);assert_eq!(v.redo.len(),redo);assert!(v.dirty);let mut saved=v.pres.clone();let reopened=Presentation::open(&saved.save().unwrap()).unwrap();let saved_chart=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).and_then(|shape|shape.chart.as_ref()).unwrap();assert_eq!(saved_chart.kind,ChartKind::Line);assert!(pureoffice_opc::chart::supported_chart(&reopened.pkg.text(reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.as_deref().unwrap()).unwrap()).is_some());}));
+    }
+
+    #[test]
+    fn chart_csv_rejects_unclosed_quotes_without_touching_the_generic_parser(){
+        assert!(super::validate_chart_csv("\u{FEFF}\"Title, \"\"quoted\"\"\nvalue\",Series\nA,1").is_ok());
+        assert!(super::validate_chart_csv("\u{FEFF}Title,\u{FEFF}\"misplaced\"\nA,1").is_err());
+        assert!(super::validate_chart_csv("\u{FEFF}Title,\"unclosed\nA,1").is_err());
+        assert!(super::validate_chart_csv("\u{FEFF}Title,\"closed\"x\nA,1").is_err());
+        assert!(super::validate_chart_csv("Title,\"escaped \"\" quote\"\nA,1").is_ok());
+    }
 }

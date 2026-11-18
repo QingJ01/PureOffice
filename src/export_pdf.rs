@@ -412,7 +412,7 @@ mod tests {
             let ui=pdf::Span {font:crate::theme::UI_FONT.into(),..span(text.into(),40.,bold,false,false,0)};let width=p.size.0 as f32/EMU_PER_PT as f32;let expected=pdf::text_width(&[ui])/width;cases.push((format!("slides-bold-{bold}"),slides_doc(&p),expected,width));
         }
         let mut core=crate::editor::core::Core::new(Document::default());core.sel=crate::editor::core::Selection::caret(crate::editor::core::Pos::new(core.doc.blocks[0].id,0));core.insert_text(token);core.select_all();core.apply_marks(|m|*m=Marks {font:Some("Arial".into()),size:Some(40.),..Default::default()});let mut setup=crate::page::PageSetup::default();setup.footer.page_number=false;
-        let pages=crate::writer::layout::paginate(&core.doc,&setup,&mut |b,s,w|crate::writer::layout::para_lines(&b.text.text,s,w));let doc=crate::writer::pdf::build(&core.doc,&setup,&pages,&[]);let ui=pdf::Span {font:"Arial".into(),..span(text.into(),40.*crate::page::PX_PER_PT,false,false,false,0)};let expected=pdf::text_width(&[ui])/(doc.w/doc.scale);let width=doc.w;cases.push(("writer".into(),doc,expected,width));
+        let pages=crate::writer::layout::paginate(&core.doc,&setup,&mut |b,s,w|crate::writer::layout::para_lines(&b.text.text,s,w));let doc=crate::writer::pdf::build(&core.doc,&setup,&pages,&[]).unwrap();let ui=pdf::Span {font:"Arial".into(),..span(text.into(),40.*crate::page::PX_PER_PT,false,false,false,0)};let expected=pdf::text_width(&[ui])/(doc.w/doc.scale);let width=doc.w;cases.push(("writer".into(),doc,expected,width));
         for (name,doc,expected,width) in cases {for (backend,render) in [pdf::render,pureoffice_core::pdf_portable::render].into_iter().enumerate() {let q=pureoffice_pdf::Pdf::open(render(&doc).unwrap()).unwrap();let chars=q.chars(0);let start=chars.iter().position(|c|c.text=="S").unwrap();let glyphs=&chars[start..start+token.len()];assert_eq!(glyphs.iter().map(|c|c.text.as_str()).collect::<String>(),token);let advance=glyphs.last().unwrap().x-glyphs[0].x;let ratio=advance/width;let error=(ratio/expected-1.).abs();println!("PROPORTION {name} backend={backend} advance={advance:.5} geometry={width:.5} pdf={ratio:.6} ui={expected:.6} error={error:.6}");assert!(error<0.02,"{name} backend {backend}: {ratio} versus UI {expected}");let bitmap=q.render(0,2.).unwrap();assert!(bitmap.rgba.as_chunks::<4>().0.iter().any(|p|p[..3].iter().all(|c|*c<80)));}}
         assert_eq!(crate::sheet::text::font_px(-1),13.);assert_eq!(crate::sheet::text::font_family("missing"),crate::theme::UI_FONT);
     }
@@ -888,8 +888,8 @@ mod tests {
     fn exports_chart_and_smartart_inside_nested_groups() {
         use pureoffice_opc::chart::{Chart,ChartKind,Series};
         use pureoffice_slides::smartart::{SmartArt,Layout};
-        let chart=Chart { title:"Revenue chart".into(),kind:ChartKind::Column,categories:vec!["North".into(),"South".into()],series:vec![Series { name:"Sales".into(),values:vec![Some(-5.),Some(12.)],category_formula:None,value_formula:None }],colors:vec![] };
-        let mut p=Presentation::new(); p.slides[0].shapes.clear(); p.add_chart(0,chart.clone());
+        let chart=Chart { title:"Revenue chart".into(),kind:ChartKind::Column,categories:vec!["North".into(),"South".into()],series:vec![Series { name:"Sales".into(),values:vec![Some(-5.),Some(12.)],category_formula:None,value_formula:None,plot:None }],colors:vec![] };
+        let mut p=Presentation::new(); p.slides[0].shapes.clear(); p.add_chart(0,chart.clone()).unwrap();
         let diagram=SmartArt::from_text(Layout::Process,"Start\nFinish").unwrap(); p.add_smart_art(0,diagram).unwrap();
         let mut inner=pureoffice_slides::Shape::new(100,"inner","rect",(0,0,1,1)); inner.kind=Kind::Group; inner.children=std::mem::take(&mut p.slides[0].shapes);
         let mut outer=pureoffice_slides::Shape::new(101,"outer","rect",(0,0,1,1)); outer.kind=Kind::Group; outer.children.push(inner); p.slides[0].shapes.push(outer);

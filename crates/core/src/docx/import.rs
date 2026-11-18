@@ -430,11 +430,11 @@ fn preflight_revisions_with_limits(z: &pureoffice_opc::Package, main: &str, main
         }
     }
     for id in refs.default_even.iter().chain(refs.first.iter()) {
-        if let Some(rel) = relationships.iter().find(|rel| rel.id == *id && !rel.external)
-            && scanned.insert(rel.target.clone())
-            && let Some(xml) = z.text(&rel.target)
+        if let Some(part) = header_footer_target(&relationships, id)
+            && scanned.insert(part.to_string())
+            && let Some(xml) = z.text(part)
         {
-            scan_revision_part(&xml, &rel.target, false, limits, &mut total)?;
+            scan_revision_part(&xml, part, false, limits, &mut total)?;
         }
     }
     Ok(())
@@ -5308,6 +5308,17 @@ mod word_art_preflight_tests {
         }
     }
 
+    fn assert_revision_unsupported_with_part(bytes: &[u8], expected_part: &str) {
+        match super::import(bytes, &ImportOptions::default()) {
+            Err(ImportError::Unsupported(reason)) => {
+                assert!(reason.contains("R0 tracked-change preflight"), "{reason}");
+                assert!(reason.contains(expected_part), "{reason}");
+            }
+            Err(error) => panic!("expected tracked-revision Unsupported, got {error}"),
+            Ok(_) => panic!("tracked revision outside the supported main body was silently imported"),
+        }
+    }
+
     fn package_with_image(bytes: &[u8]) -> Vec<u8> {
         let mut package = Package::read(bytes).unwrap();
         let main = package.main_part().unwrap();
@@ -5370,10 +5381,14 @@ mod word_art_preflight_tests {
     }
 
     fn synthetic_duplicate_header_footer_docx(rels: &[Rel], parts: &[(&str, &str, &str, bool)]) -> Vec<u8> {
+        synthetic_duplicate_header_footer_docx_for_types(rels, parts, "default", "default")
+    }
+
+    fn synthetic_duplicate_header_footer_docx_for_types(rels: &[Rel], parts: &[(&str, &str, &str, bool)], header_type: &str, footer_type: &str) -> Vec<u8> {
         const REL_NS_TEST: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         let main = "word/document.xml";
         let mut package = Package::new();
-        let document = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{REL_NS_TEST}"><w:body><w:p><w:r><w:t>body</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdHeader"/><w:footerReference w:type="default" r:id="rIdFooter"/></w:sectPr></w:body></w:document>"#);
+        let document = format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{REL_NS_TEST}"><w:body><w:p><w:r><w:t>body</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="{header_type}" r:id="rIdHeader"/><w:footerReference w:type="{footer_type}" r:id="rIdFooter"/></w:sectPr></w:body></w:document>"#);
         package.put(main, document.into_bytes(), Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"));
         let root_rels = format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdMain" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="{main}"/></Relationships>"#);
         package.put(&pureoffice_opc::rels_name(""), root_rels.into_bytes(), None);
@@ -5388,6 +5403,23 @@ mod word_art_preflight_tests {
             let xml = format!(r#"<w:{root} xmlns:w="{WORD_NS}" xmlns:a="{DRAWING_NS}"><w:p><w:r><w:t>{text}</w:t></w:r>{wordart}</w:p></w:{root}>"#);
             package.put(target, xml.into_bytes(), Some(content_type));
         }
+        package.write()
+    }
+
+    fn revision_story_xml(kind: &str, text: &str, with_wordart: bool) -> String {
+        let root = if kind == "header" { "hdr" } else { "ftr" };
+        let drawing = if with_wordart { r#"<w:r><w:drawing><a:custTxWarp/></w:drawing></w:r>"# } else { "" };
+        format!(r#"<w:{root} xmlns:w="{WORD_NS}" xmlns:a="{DRAWING_NS}"><w:p><w:r><w:t>{text}</w:t></w:r><w:ins w:id="1"><w:r><w:t>tracked</w:t></w:r></w:ins>{drawing}</w:p></w:{root}>"#)
+    }
+
+    fn replace_story_xml(bytes: &[u8], target: &str, kind: &str, xml: String) -> Vec<u8> {
+        let content_type = if kind == "header" {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"
+        } else {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"
+        };
+        let mut package = Package::read(bytes).unwrap();
+        package.put(target, xml.into_bytes(), Some(content_type));
         package.write()
     }
 
@@ -5503,6 +5535,74 @@ mod word_art_preflight_tests {
             ],
         );
         assert_unsupported_with_part(&selected_wordart, Some("word/footer-selected.xml"));
+    }
+
+    #[test]
+    fn duplicate_header_footer_revision_preflight_matches_first_relationship_for_default_and_even() {
+        for section_type in ["default", "even"] {
+            let external_first = synthetic_duplicate_header_footer_docx_for_types(
+                &[
+                    duplicate_story_rel("rIdHeader", "https://example.invalid/header.xml", "header", true),
+                    duplicate_story_rel("rIdHeader", "word/header-decoy.xml", "header", false),
+                    duplicate_story_rel("rIdFooter", "https://example.invalid/footer.xml", "footer", true),
+                    duplicate_story_rel("rIdFooter", "word/footer-decoy.xml", "footer", false),
+                ],
+                &[
+                    ("word/header-decoy.xml", "SECOND HEADER DECOY", "header", true),
+                    ("word/footer-decoy.xml", "SECOND FOOTER DECOY", "footer", true),
+                ],
+                section_type,
+                section_type,
+            );
+            let external_first = replace_story_xml(&external_first, "word/header-decoy.xml", "header", revision_story_xml("header", "SECOND HEADER DECOY", true));
+            let external_first = replace_story_xml(&external_first, "word/footer-decoy.xml", "footer", revision_story_xml("footer", "SECOND FOOTER DECOY", true));
+            let imported = super::import(&external_first, &ImportOptions::default())
+                .unwrap_or_else(|error| panic!("external-first {section_type} references must ignore later internal decoys: {error}"));
+            assert!(imported.page.header.text.is_empty());
+            assert!(imported.page.footer.text.is_empty());
+            assert!(imported.page.header_even.text.is_empty());
+            assert!(imported.page.footer_even.text.is_empty());
+
+            for kind in ["header", "footer"] {
+                let (id, other_id, target, later, header_type, footer_type) = if kind == "header" {
+                    ("rIdHeader", "rIdFooter", "word/header-revision.xml", "word/header-later.xml", section_type, "default")
+                } else {
+                    ("rIdFooter", "rIdHeader", "word/footer-revision.xml", "word/footer-later.xml", "default", section_type)
+                };
+                let first_internal = synthetic_duplicate_header_footer_docx_for_types(
+                    &[
+                        duplicate_story_rel(other_id, "https://example.invalid/other.xml", if kind == "header" { "footer" } else { "header" }, true),
+                        duplicate_story_rel(id, target, kind, false),
+                        duplicate_story_rel(id, later, kind, false),
+                    ],
+                    &[(target, "FIRST REVISION", kind, false), (later, "LATER DECOY", kind, false)],
+                    header_type,
+                    footer_type,
+                );
+                let first_internal = replace_story_xml(&first_internal, target, kind, revision_story_xml(kind, "FIRST REVISION", false));
+                assert_revision_unsupported_with_part(&first_internal, target);
+
+                let first_internal_plain = synthetic_duplicate_header_footer_docx_for_types(
+                    &[
+                        duplicate_story_rel(other_id, "https://example.invalid/other.xml", if kind == "header" { "footer" } else { "header" }, true),
+                        duplicate_story_rel(id, target, kind, false),
+                        duplicate_story_rel(id, later, kind, false),
+                    ],
+                    &[(target, "FIRST STORY", kind, false), (later, "LATER DECOY", kind, true)],
+                    header_type,
+                    footer_type,
+                );
+                let first_internal_plain = replace_story_xml(&first_internal_plain, later, kind, revision_story_xml(kind, "LATER DECOY", true));
+                let imported = super::import(&first_internal_plain, &ImportOptions::default()).unwrap();
+                let selected = match (kind, section_type) {
+                    ("header", "default") => &imported.page.header,
+                    ("header", "even") => &imported.page.header_even,
+                    ("footer", "default") => &imported.page.footer,
+                    _ => &imported.page.footer_even,
+                };
+                assert_eq!(selected.text, "FIRST STORY", "first internal {kind} {section_type} relationship must win");
+            }
+        }
     }
 
     #[test]

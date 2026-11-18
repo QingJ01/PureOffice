@@ -104,6 +104,11 @@ impl<D: DocView> DocHandle for Entity<D> {
     }
     fn subscribe(&self, window: &mut Window, cx: &mut Context<OfficeWindow>) -> Subscription {
         cx.subscribe_in(self, window, |this, view, ev: &DocViewEvent, _window, cx| match ev {
+            DocViewEvent::ZoomChanged => {
+                #[cfg(test)]
+                this.shell_zoom_events.set(this.shell_zoom_events.get()+1);
+                cx.notify();
+            }
             DocViewEvent::Changed => {
                 this.arm_backup(cx);
                 if let Some(t)=this.tabs.iter().find(|t|t.view.view().entity_id()==view.entity_id())

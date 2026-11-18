@@ -115,6 +115,7 @@ pub fn ribbon() -> Ribbon<SheetView> {
                 Item::new("条形图", "Bar", None, |v:&mut SheetView,_,cx| v.insert_chart(ChartKind::Bar,cx)),
                 Item::new("折线图", "Line", None, |v:&mut SheetView,_,cx| v.insert_chart(ChartKind::Line,cx)),
                 Item::new("饼图", "Pie", None, |v:&mut SheetView,_,cx| v.insert_chart(ChartKind::Pie,cx)),
+                Item::new("组合图", "Combo", None, |v:&mut SheetView,_,cx| v.insert_chart(ChartKind::Combo,cx)),
                 Item::new("查看图表", "Show charts", None, |v:&mut SheetView,_,cx| v.show_chart(cx)),
             ]),big:true },
             Ctl::Big(C::new("sh-pivot", "数据透视表", "Pivot table", "table", |v,w,cx|v.open_pivot(w,cx))),

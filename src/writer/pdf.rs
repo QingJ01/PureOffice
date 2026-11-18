@@ -40,7 +40,7 @@ pub fn export_pdf(view: &mut WriterView, window: &mut Window, cx: &mut Context<W
         let Some(path) = picked.await else { return };
         this.update(cx, |view, cx| {
             if let Err(e)=validate_word_art(&view.core.doc) {view.toast(&e); cx.notify(); return;}
-            let doc = to_pdf_doc(view);
+            let doc = match to_pdf_doc(view) {Ok(doc)=>doc,Err(e)=>{view.toast(&format!("PDF 导出失败 / Export failed: {e}"));cx.notify();return;}};
             if let Err(e) = pdf::write(&doc, &path) {
                 eprintln!("export pdf: {e}");
                 view.toast(&format!("PDF 导出失败 / Export failed: {e}")); cx.notify();
@@ -66,7 +66,7 @@ pub fn print_doc(view: &mut WriterView, window: &mut Window, cx: &mut Context<Wr
     if view.pages_stale || view.pages.pages.is_empty() {
         view.repaginate(window);
     }
-    let doc = to_pdf_doc(view);
+    let doc = match to_pdf_doc(view) {Ok(doc)=>doc,Err(e)=>{view.toast(&format!("PDF 打印失败 / Print failed: {e}"));cx.notify();return;}};
     let title = view.document_title();
     if let Err(e) = pureoffice_core::print::print(&doc, &title) {
         eprintln!("print: {e}");
@@ -76,7 +76,7 @@ pub fn print_doc(view: &mut WriterView, window: &mut Window, cx: &mut Context<Wr
 
 /// The view's document as paint ops (how `docs/artifacts/m2-sample.pdf` is
 /// produced: the test below builds `Pages` with `para_lines` and renders).
-pub fn to_pdf_doc(view: &WriterView) -> PdfDoc {
+pub fn to_pdf_doc(view: &WriterView) -> Result<PdfDoc, String> {
     build(&view.core.doc, view.page_setup(), &view.pages, &view.toc)
 }
 
@@ -93,7 +93,7 @@ pub fn validate_word_art(doc:&Document) -> Result<(),String> {
 }
 
 /// `Pages` → paint ops; pure, so tests can drive it without a `WriterView`.
-pub fn build(doc: &Document, setup: &crate::page::PageSetup, pages: &layout::Pages, toc: &[TocEntry]) -> PdfDoc {
+pub fn build(doc: &Document, setup: &crate::page::PageSetup, pages: &layout::Pages, toc: &[TocEntry]) -> Result<PdfDoc,String> {
     let (page_w, page_h) = setup.size_px();
     let m = setup.margins;
     let total = pages.pages.len();
@@ -120,7 +120,7 @@ pub fn build(doc: &Document, setup: &crate::page::PageSetup, pages: &layout::Pag
                 let y = m.top + placed.y;
                 let w = (pages.content_w - placed.x).max(8.);
                 if placed.atomic {
-                    paint_atomic(&mut out,toc,block,placed,(x,y,w),&note_nos,pages);
+                    paint_atomic(&mut out,toc,block,placed,(x,y,w),&note_nos,pages)?;
                     continue;
                 }
                 let text_x = if placed.marker.is_some() { x + layout::MARKER_W } else { x };
@@ -162,7 +162,7 @@ pub fn build(doc: &Document, setup: &crate::page::PageSetup, pages: &layout::Pag
         }
         out_pages.push(out);
     }
-    PdfDoc { w: page_w * SCALE, h: page_h * SCALE, scale: SCALE, pages: out_pages }
+    Ok(PdfDoc { w: page_w * SCALE, h: page_h * SCALE, scale: SCALE, pages: out_pages })
 }
 
 /// Header/footer: 10px caption text, the on-screen style.
@@ -271,7 +271,12 @@ fn paint_rich(out:&mut PagePaint,rt:&RichText,spec:&TextSpec,(x,y,w):(f32,f32,f3
 /// Atomic blocks, mirroring `render::paint_atomic`: divider rules, bordered
 /// table grids with joined cell text, images (real bitmaps — unlike the
 /// on-screen placeholder box), the 目录, and a grey box for the rest.
-fn paint_atomic(out: &mut PagePaint,toc: &[TocEntry],block: &Block,placed: &Placed,(x,y,w):(f32,f32,f32),note_nos:&rustc_hash::FxHashMap<crate::model::BlockId,u32>,pages:&layout::Pages) {
+fn word_art_colors(art:&crate::model::WordArt)->pureoffice_core::wordart::Colors {
+    let color=|c:&crate::model::ColorName|pureoffice_core::wordart::ink(&c.0);
+    pureoffice_core::wordart::Colors {fill:color(&art.fill),gradient:art.gradient.as_ref().map(color),outline:art.outline.as_ref().map(color),glow:art.glow.as_ref().map(color),shadow:palette::Rgba {r:0,g:0,b:0,a:0.4}}
+}
+
+fn paint_atomic(out: &mut PagePaint,toc: &[TocEntry],block: &Block,placed: &Placed,(x,y,w):(f32,f32,f32),note_nos:&rustc_hash::FxHashMap<crate::model::BlockId,u32>,pages:&layout::Pages) -> Result<(),String> {
     let border = rgba(Theme::line_border());
     let display=super::notes::display_text(&block.text,note_nos.get(&block.id).copied().unwrap_or(1));
     match &block.kind {
@@ -281,11 +286,19 @@ fn paint_atomic(out: &mut PagePaint,toc: &[TocEntry],block: &Block,placed: &Plac
             let fill=t.fill.as_ref().and_then(col); let edge=t.stroke.as_ref().and_then(col).unwrap_or(border);
             if let Some(art)=&t.word_art {
                 if art.advanced() {
-                    if let Ok(bytes)=super::render::word_art_png(art,&display.plain_text(),bw,h) {
+                    let text=display.plain_text();let colors=word_art_colors(art);
+                    if art.reflection {
+                        let bytes=pureoffice_core::wordart::render(art,&text,bw,h,&colors).map_err(|e|format!("WordArt PDF assembly failed / 艺术字 PDF 组装失败: {e}"))?;
                         out.items.push(Item::Image {bytes:(*bytes).clone(),x,y,w:bw,h,crop:None});
-                        out.items.push(Item::Text {x,y,w:bw,align:PdfAlign::Center,line:0.,spans:vec![Span {text:display.plain_text(),font:doc_font(),size:art.font_size.clamp(8.,144.),bold:true,italic:false,color:Rgba {r:0,g:0,b:0,a:0.},bg:None,underline:false,strike:false}]});
+                        if !text.trim().is_empty() {out.items.push(Item::Text {x,y,w:bw,align:PdfAlign::Center,line:0.,spans:vec![Span {text,font:doc_font(),size:art.font_size.clamp(8.,144.),bold:true,italic:false,color:Rgba {r:0,g:0,b:0,a:0.},bg:None,underline:false,strike:false}]});}
+                    } else {
+                        let prepared=pureoffice_core::wordart::prepare(art,&text,bw,h,&colors).map_err(|e|format!("WordArt PDF assembly failed / 艺术字 PDF 组装失败: {e}"))?;
+                        let frame=prepared.frame;
+                        let mut items=prepared.layers.into_iter().map(|layer|Item::ArtPath {layer}).collect::<Vec<_>>();
+                        if !text.trim().is_empty() {items.push(Item::Text {x:0.,y:0.,w:frame[0],align:PdfAlign::Center,line:0.,spans:vec![Span {text,font:doc_font(),size:art.font_size.clamp(8.,144.),bold:true,italic:false,color:Rgba {r:0,g:0,b:0,a:0.},bg:None,underline:false,strike:false}]});}
+                        out.items.push(Item::Transform {matrix:[1.,0.,0.,1.,x,y],items:vec![Item::Clip {x:0.,y:0.,w:frame[0],h:frame[1],items}]});
                     }
-                    return;
+                    return Ok(());
                 }
                 let size=art.font_size.clamp(8.,144.); let lines:Vec<_>=display.text.lines().collect();
                 let top=y+((h-lines.len() as f32*size*1.2)/2.).max(0.);
@@ -306,7 +319,7 @@ fn paint_atomic(out: &mut PagePaint,toc: &[TocEntry],block: &Block,placed: &Plac
                     _=>out.items.push(Item::Rect { x,y,w:bw,h,fill,stroke:(t.stroke_w>0.).then_some(edge) }),
                 }
                 if t.shape!=BoxShape::Line {
-                    if let Some(lines)=pages.inlines.get(&block.id) {let spec=super::render::spec_for(&layout::RunStyle {size:11.,line:14.,..placed.style},1.);let mut cy=y+4.;for l in lines {let rich=super::render::slice_rich(&block.text,l.start..l.end);let rich=super::notes::display_text(&rich,note_nos.get(&block.id).copied().unwrap_or(1));paint_rich(out,&rich,&spec,(x+8.,cy,(bw-16.).max(1.)),PdfAlign::Left,l.h_or(14.));cy+=l.h_or(14.);}return;}
+                    if let Some(lines)=pages.inlines.get(&block.id) {let spec=super::render::spec_for(&layout::RunStyle {size:11.,line:14.,..placed.style},1.);let mut cy=y+4.;for l in lines {let rich=super::render::slice_rich(&block.text,l.start..l.end);let rich=super::notes::display_text(&rich,note_nos.get(&block.id).copied().unwrap_or(1));paint_rich(out,&rich,&spec,(x+8.,cy,(bw-16.).max(1.)),PdfAlign::Left,l.h_or(14.));cy+=l.h_or(14.);}return Ok(());}
                     let spec=super::render::spec_for(&layout::RunStyle {size:11.,line:14.,..placed.style},1.);let mut start=0;
                     for (i,line) in display.text.split('\n').enumerate() {
                         let mut rich=RichText::default();if t.shape==BoxShape::Arrow&&i==0 {rich.push("➜ ",Marks::default());}let part=super::render::slice_rich(&display,start..start+line.len());rich.text.push_str(&part.text);rich.runs.extend(part.runs);start+=line.len()+1;
@@ -374,6 +387,7 @@ fn paint_atomic(out: &mut PagePaint,toc: &[TocEntry],block: &Block,placed: &Plac
             out.items.push(Item::Text { x, y: y + (placed.h - 11.) / 2., w, align: PdfAlign::Center, line: 0., spans: vec![Span { text, font: doc_font(), size: 11., bold: false, italic: false, color: rgba(Theme::text_caption()), bg: None, underline: false, strike: false }] });
         }
     }
+    Ok(())
 }
 
 /// Image bytes for a source: `data:` payloads decode inline, remote URLs are
@@ -425,6 +439,9 @@ mod tests {
     fn item_spans(item:&super::Item)->Vec<&super::Span> {match item {super::Item::Text {spans,..}=>spans.iter().collect(),super::Item::TextRow {groups,..}=>groups.iter().flat_map(|(s,_)|s).collect(),_=>vec![]}}
     fn suppress_decoration(spans:&mut [super::Span], suffix:&str, underline:bool, strike:bool) {for span in spans {if span.text.ends_with(suffix) {span.underline &= !underline;span.strike &= !strike;}}}
     fn suppress_decoration_in(items:&mut [super::Item], suffix:&str, underline:bool, strike:bool) {for item in items {match item {super::Item::Text {spans,..}=>suppress_decoration(spans,suffix,underline,strike),super::Item::TextRow {groups,..}=>for (spans,_) in groups {suppress_decoration(spans,suffix,underline,strike)},super::Item::Clip {items,..}|super::Item::Transform {items,..}=>suppress_decoration_in(items,suffix,underline,strike),_=>{}}}}
+    fn count_item(items:&[super::Item], predicate:&impl Fn(&super::Item)->bool)->usize {items.iter().map(|item|(if predicate(item){1}else{0})+match item {super::Item::Clip {items,..}|super::Item::Transform {items,..}=>count_item(items,predicate),_=>0}).sum()}
+    fn text_count(items:&[super::Item], needle:&str)->usize {items.iter().map(|item|match item {super::Item::Text {spans,..}=>spans.iter().map(|s|s.text.matches(needle).count()).sum(),super::Item::TextRow {groups,..}=>groups.iter().flat_map(|(spans,_)|spans).map(|s|s.text.matches(needle).count()).sum(),super::Item::Clip {items,..}|super::Item::Transform {items,..}=>text_count(items,needle),_=>0}).sum()}
+    fn strip_transparent_text(items:&mut Vec<super::Item>) {items.retain(|item|!matches!(item,super::Item::Text {spans,..} if !spans.is_empty()&&spans.iter().all(|s|s.color.a==0.)));for item in items {match item {super::Item::Clip {items,..}|super::Item::Transform {items,..}=>strip_transparent_text(items),_=>{}}}}
     fn differing_pixels(a:&[u8],b:&[u8])->usize {a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).filter(|(x,y)|x[..3]!=y[..3]).count()}
 
     #[test]
@@ -435,7 +452,7 @@ mod tests {
 
     #[test]
     fn light_yellow_highlight_in_body_table_and_textbox_reaches_both_rasters() {
-        use super::*;let mut source=RichText::default();source.push("LARGE ",Marks {size:Some(40.),..Default::default()});source.push("SMALL",Marks {size:Some(14.),font:Some("Times New Roman".into()),bg_color:Some(crate::model::ColorName("light-yellow".into())),bold:true,italic:true,underline:true,..Default::default()});let mut script=RichText::default();script.push("UP",Marks {size:Some(14.),bg_color:Some(crate::model::ColorName("light-yellow".into())),vert:Some(crate::model::Vert::Superscript),..Default::default()});let body=Block::new(BlockKind::Text,source);let mut table=pureoffice_core::legacy::table_block(vec![vec!["CELL".into()]]);if let BlockKind::Table(t)=&mut table.kind {t.rows[0][0].blocks[0].text=script.clone();}let textbox=Block::new(BlockKind::TextBox(Default::default()),script);let doc=Document {blocks:vec![body,table,textbox],..Default::default()};let mut setup=crate::page::PageSetup::default();setup.footer.page_number=false;let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::rich_lines(&b.text,s,w,&mut |text,_,size|(text.len() as f32*size*0.55,size*0.9,size*0.3)));let output=build(&doc,&setup,&pages,&[]);let expected=rgba(theme::bg_color("light-yellow").unwrap());let marked:Vec<_>=output.pages.iter().flat_map(|p|&p.items).flat_map(item_spans).filter(|s|s.bg.is_some()).collect();assert_eq!(marked.len(),3);assert!(marked.iter().all(|s|s.bg==Some(expected)));
+        use super::*;let mut source=RichText::default();source.push("LARGE ",Marks {size:Some(40.),..Default::default()});source.push("SMALL",Marks {size:Some(14.),font:Some("Times New Roman".into()),bg_color:Some(crate::model::ColorName("light-yellow".into())),bold:true,italic:true,underline:true,..Default::default()});let mut script=RichText::default();script.push("UP",Marks {size:Some(14.),bg_color:Some(crate::model::ColorName("light-yellow".into())),vert:Some(crate::model::Vert::Superscript),..Default::default()});let body=Block::new(BlockKind::Text,source);let mut table=pureoffice_core::legacy::table_block(vec![vec!["CELL".into()]]);if let BlockKind::Table(t)=&mut table.kind {t.rows[0][0].blocks[0].text=script.clone();}let textbox=Block::new(BlockKind::TextBox(Default::default()),script);let doc=Document {blocks:vec![body,table,textbox],..Default::default()};let mut setup=crate::page::PageSetup::default();setup.footer.page_number=false;let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::rich_lines(&b.text,s,w,&mut |text,_,size|(text.len() as f32*size*0.55,size*0.9,size*0.3)));let output=build(&doc,&setup,&pages,&[]).unwrap();let expected=rgba(theme::bg_color("light-yellow").unwrap());let marked:Vec<_>=output.pages.iter().flat_map(|p|&p.items).flat_map(item_spans).filter(|s|s.bg.is_some()).collect();assert_eq!(marked.len(),3);assert!(marked.iter().all(|s|s.bg==Some(expected)));
         for (backend,renderer) in [pdf::render,pureoffice_core::pdf_portable::render].into_iter().enumerate() {let q=pureoffice_pdf::Pdf::open(renderer(&output).unwrap()).unwrap();let bm=q.render(0,2.).unwrap();let chars=q.chars(0);let start=chars.iter().position(|c|c.text=="S").unwrap();let left=(chars[start].x*2.).floor() as usize;let right=((chars[start+4].x+chars[start+4].w)*2.).ceil() as usize;let yellow=|p:&[u8]|p[0]>200&&p[1]>180&&p[2]<p[1].saturating_sub(15);let rows:Vec<_>=(0..bm.height as usize).filter(|y|bm.rgba[(y*bm.width as usize+left)*4..(y*bm.width as usize+right)*4].as_chunks::<4>().0.iter().any(|p|yellow(p))).collect();assert!(!rows.is_empty(),"backend {backend}");assert!(rows.len()<60,"backend {backend} small highlight height {}",rows.len());assert!(bm.rgba.as_chunks::<4>().0.iter().filter(|p|yellow(*p)).count()>100);}
     }
 
@@ -444,7 +461,7 @@ mod tests {
         use super::*;use crate::editor::core::{Core,Selection,Pos};use crate::writer::dialogs::FontStyleResult;
         let mut c=Core::new(Document::default());c.sel=Selection::caret(Pos::new(c.doc.blocks[0].id,0));c.insert_text("WRITER-RED-544");c.select_all();super::super::docview::apply_font_style_to_core(&mut c,&FontStyleResult {size_pt:Some(40.),color:Some("#FF0000".into()),..Default::default()});let id=c.sel.head.block;c.sel=Selection::caret(Pos::new(id,c.len_of(id)));c.enter();c.insert_text("Serif Style X2");assert_eq!(c.doc.blocks[1].text.marks_at(1).size,Some(40.));
         let mut setup=crate::page::PageSetup::default();setup.footer.page_number=false;let pages=layout::paginate(&c.doc,&setup,&mut |b,s,w|layout::rich_lines(&b.text,s,w,&mut |text,m,size| {let mut t=RichText::default();t.push(text,m.clone());let spec=super::super::render::spec_for(&layout::RunStyle {size,..*s},1.);(pdf::text_width(&spans_for(&t,&spec)),size*0.95,size*0.3)}));let p:Vec<_>=pages.pages[0].bands.iter().flat_map(|b|&b.placements).collect();assert!(p[1].y>=p[0].y+p[0].height());
-        for renderer in [pdf::render,pureoffice_core::pdf_portable::render] {let q=pureoffice_pdf::Pdf::open(renderer(&build(&c.doc,&setup,&pages,&[])).unwrap()).unwrap();assert!(q.text(0).contains("WRITER-RED-544")&&q.text(0).contains("Serif Style X2"));let chars=q.chars(0);let first_bottom=chars.iter().take(14).map(|c|c.y+c.h).fold(0.,f32::max);let next=chars.iter().skip(14).find(|c|c.text=="S").unwrap();assert!(next.y>first_bottom,"{} <= {first_bottom}",next.y);assert!(!q.render(0,1.).unwrap().rgba.is_empty());}
+        for renderer in [pdf::render,pureoffice_core::pdf_portable::render] {let q=pureoffice_pdf::Pdf::open(renderer(&build(&c.doc,&setup,&pages,&[]).unwrap()).unwrap()).unwrap();assert!(q.text(0).contains("WRITER-RED-544")&&q.text(0).contains("Serif Style X2"));let chars=q.chars(0);let first_bottom=chars.iter().take(14).map(|c|c.y+c.h).fold(0.,f32::max);let next=chars.iter().skip(14).find(|c|c.text=="S").unwrap();assert!(next.y>first_bottom,"{} <= {first_bottom}",next.y);assert!(!q.render(0,1.).unwrap().rgba.is_empty());}
     }
 
     #[test]
@@ -455,7 +472,7 @@ mod tests {
         let mut core=Core::new(Document::default());core.sel=crate::editor::core::Selection::caret(crate::editor::core::Pos::new(core.doc.blocks[0].id,0));core.insert_text("WRITER-RED-544");core.select_all();
         super::super::docview::apply_font_style_to_core(&mut core,&FontStyleResult {size_pt:Some(40.),font:Some("Arial".into()),color:Some("#FF0000".into()),..Default::default()});
         let before=core.doc.clone();let mut setup=crate::page::PageSetup::default();setup.footer.page_number=false;
-        let pages=layout::paginate(&core.doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w));let painted=build(&core.doc,&setup,&pages,&[]);
+        let pages=layout::paginate(&core.doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w));let painted=build(&core.doc,&setup,&pages,&[]).unwrap();
         let span=painted.pages[0].items.iter().find_map(|i|if let Item::Text {spans,..}=i {spans.iter().find(|s|s.text=="WRITER-RED-544")} else {None}).unwrap();assert_eq!(span.color,palette::hex(0xFF0000));assert_eq!(span.size,40.*crate::page::PX_PER_PT);assert_eq!(span.font,"Arial");assert_eq!(core.doc,before);
         for renderer in [pdf::render,pureoffice_core::pdf_portable::render] {let p=pureoffice_pdf::Pdf::open(renderer(&painted).unwrap()).unwrap();assert_eq!(p.text(0).trim(),"WRITER-RED-544");let bm=p.render(0,2.).unwrap();let red=bm.rgba.as_chunks::<4>().0.iter().filter(|p|p[..3]==[255,0,0]).count();assert!(red>1000,"red pixels {red}");let red_rows=(0..bm.height as usize).filter(|y|bm.rgba[y*bm.width as usize*4..(y+1)*bm.width as usize*4].as_chunks::<4>().0.iter().any(|p|p[..3]==[255,0,0])).count();assert!(red_rows>45,"40pt glyph height {red_rows}");}
     }
@@ -475,7 +492,7 @@ mod tests {
         use super::*;
         let marks=Marks {size:Some(20.),font:Some("Arial".into()),color_hex:Some(0xFF0000),bold:true,italic:true,underline:true,strike:true,..Default::default()};
         let rich=|text:&str| {let mut r=RichText::default();r.push(text,marks.clone());r};let mut table=pureoffice_core::legacy::table_block(vec![vec!["CELL".into()]]);if let BlockKind::Table(t)=&mut table.kind {t.rows[0][0].blocks[0].text=rich("CELL");}let textbox=Block::new(BlockKind::TextBox(Default::default()),rich("BOX"));
-        let doc=Document {blocks:vec![table,textbox],..Default::default()};let setup=crate::page::PageSetup::default();let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w));let painted=build(&doc,&setup,&pages,&[]);
+        let doc=Document {blocks:vec![table,textbox],..Default::default()};let setup=crate::page::PageSetup::default();let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w));let painted=build(&doc,&setup,&pages,&[]).unwrap();
         for token in ["CELL","BOX"] {let s=painted.pages.iter().flat_map(|p|p.items.iter()).find_map(|i|if let Item::Text {spans,..}=i {spans.iter().find(|s|s.text==token)} else {None}).unwrap();assert_eq!(s.size,20.*crate::page::PX_PER_PT);assert_eq!(s.font,"Arial");assert_eq!(s.color,palette::hex(0xFF0000));assert!(s.bold&&s.italic&&s.underline&&s.strike);}
         for renderer in [pdf::render,pureoffice_core::pdf_portable::render] {let p=pureoffice_pdf::Pdf::open(renderer(&painted).unwrap()).unwrap();assert!(p.text(0).contains("CELL")&&p.text(0).contains("BOX"));let bm=p.render(0,1.).unwrap();assert!(bm.rgba.as_chunks::<4>().0.iter().filter(|p|p[..3]==[255,0,0]).count()>100);}
     }
@@ -502,7 +519,7 @@ mod tests {
         let source = doc.clone();
         let mut setup = crate::page::PageSetup::default(); setup.footer.page_number = false;
         let pages = layout::paginate(&doc, &setup, &mut |b, s, w| layout::para_lines(&b.text.text, s, w));
-        let output = build(&doc, &setup, &pages, &[]);
+        let output = build(&doc, &setup, &pages, &[]).unwrap();
         let mut without_insert_lines = output.clone(); let mut without_delete_lines = output.clone();
         for page in &mut without_insert_lines.pages { for suffix in ["-I1", "-I2"] { suppress_decoration_in(&mut page.items, suffix, true, false); } }
         for page in &mut without_delete_lines.pages { for suffix in ["-D1", "-D2"] { suppress_decoration_in(&mut page.items, suffix, false, true); } }
@@ -562,7 +579,7 @@ mod tests {
         let doc=Document {blocks:vec![b,extra,table],..Default::default()};
         let setup=crate::page::PageSetup::default();
         let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w));
-        let painted=build(&doc,&setup,&pages,&[]);
+        let painted=build(&doc,&setup,&pages,&[]).unwrap();
         assert_eq!(painted.pages.len(),2);
         assert_eq!(pages.pages[0].notes.len(),10);
         for bytes in [pdf::render(&painted).unwrap(),pureoffice_core::pdf_portable::render(&painted).unwrap()] {
@@ -581,7 +598,7 @@ mod tests {
         let doc=Document {blocks:vec![Block::new(BlockKind::Text,RichText::plain(source))],..Default::default()};
         let mut setup=crate::page::PageSetup::default();setup.footer.page_number=false;
         let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w));
-        let painted=build(&doc,&setup,&pages,&[]);
+        let painted=build(&doc,&setup,&pages,&[]).unwrap();
         for render in [pdf::render,pureoffice_core::pdf_portable::render] {
             let pdf=pureoffice_pdf::Pdf::open(render(&painted).unwrap()).unwrap();
             assert_eq!(pdf.text(0).trim(),source);assert_eq!(pdf.search("中文").len(),1);assert_eq!(pdf.search("⽂").len(),1);
@@ -593,10 +610,31 @@ mod tests {
         use super::*; use crate::model::{TextBox,WordArt,WordArtWarp,ColorName};
         let art=WordArt {warp:WordArtWarp::Wave,gradient:Some(ColorName("purple".into())),glow:Some(ColorName("blue".into())),reflection:true,..Default::default()};
         let doc=Document {blocks:vec![Block::new(BlockKind::TextBox(TextBox {word_art:Some(art),w:Some(320.),h:Some(90.),..Default::default()}),RichText::plain("Advanced Wave"))],..Default::default()};
-        validate_word_art(&doc).unwrap(); let setup=crate::page::PageSetup::default(); let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w)); let painted=build(&doc,&setup,&pages,&[]);
-        assert!(painted.pages.iter().flat_map(|p|&p.items).any(|i|matches!(i,Item::Image {bytes,..} if bytes.starts_with(b"\x89PNG"))));
-        let bytes=pdf::render(&painted).unwrap(); let pdf=pureoffice_pdf::Pdf::open(bytes).unwrap(); assert!(pdf.text(0).contains("Advanced Wave"),"{}",pdf.text(0));
+        validate_word_art(&doc).unwrap(); let setup=crate::page::PageSetup::default(); let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w)); let painted=build(&doc,&setup,&pages,&[]).unwrap();
+        assert_eq!(count_item(&painted.pages[0].items,&|i|matches!(i,Item::Image {..})),1);assert_eq!(count_item(&painted.pages[0].items,&|i|matches!(i,Item::ArtPath {..})),0);assert_eq!(text_count(&painted.pages[0].items,"Advanced Wave"),1);
+        for renderer in [pdf::render,pureoffice_core::pdf_portable::render] {let parsed=pureoffice_pdf::Pdf::open(renderer(&painted).unwrap()).unwrap();let text=parsed.text(0);assert_eq!(text.matches("Advanced Wave").count(),1,"{text}");let mut without_text=painted.clone();strip_transparent_text(&mut without_text.pages[0].items);let expected=pureoffice_pdf::Pdf::open(renderer(&without_text).unwrap()).unwrap().render(0,1.).unwrap();assert_eq!(parsed.render(0,1.).unwrap().rgba,expected.rgba);}
     }
+
+    #[test]
+    fn advanced_nonreflection_wordart_uses_clipped_vector_paths_and_transparent_search_text() {
+        use super::*;use crate::model::{ColorName,TextBox,WordArt,WordArtWarp};
+        let art=WordArt {warp:WordArtWarp::Wave,gradient:Some(ColorName("purple".into())),glow:Some(ColorName("blue".into())),outline:Some(ColorName("#202020".into())),outline_width:2.,shadow:true,..Default::default()};
+        let doc=Document {blocks:vec![Block::new(BlockKind::TextBox(TextBox {word_art:Some(art),w:Some(320.),h:Some(90.),..Default::default()}),RichText::plain("Vector Wave\n中文"))],..Default::default()};
+        let setup=crate::page::PageSetup::default();let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w));let painted=build(&doc,&setup,&pages,&[]).unwrap();let items=&painted.pages[0].items;
+        assert!(count_item(items,&|i|matches!(i,Item::ArtPath {..}))>0);assert_eq!(count_item(items,&|i|matches!(i,Item::Image {..})),0);assert_eq!(text_count(items,"Vector"),1);assert_eq!(text_count(items,"中文"),1);
+        assert!(count_item(items,&|i|matches!(i,Item::Transform {items,..} if matches!(items.as_slice(),[Item::Clip {..}])))>0);
+        for renderer in [pdf::render,pureoffice_core::pdf_portable::render] {let bytes=renderer(&painted).unwrap();assert!(!bytes.windows(b"/Subtype /Image".len()).any(|w|w==b"/Subtype /Image"));let parsed=pureoffice_pdf::Pdf::open(bytes).unwrap();let text=parsed.text(0);assert_eq!(text.matches("Vector").count(),1,"{text}");assert_eq!(text.matches("中文").count(),1,"{text}");let mut without_text=painted.clone();strip_transparent_text(&mut without_text.pages[0].items);let expected=pureoffice_pdf::Pdf::open(renderer(&without_text).unwrap()).unwrap().render(0,1.).unwrap();let rendered=parsed.render(0,1.).unwrap();assert_eq!(rendered.rgba,expected.rgba);assert!(rendered.rgba.as_chunks::<4>().0.iter().any(|p|p[0]<240||p[1]<240||p[2]<240));assert!(!parsed.render(0,4.).unwrap().rgba.is_empty());}
+    }
+
+    #[test]
+    fn preflight_passes_but_expanded_footnote_wordart_fails_pdf_assembly() {
+        use super::*;use crate::model::{InlineKind,NoteBody,TextBox,WordArt,WordArtWarp};
+        let mut text=RichText::default();let markers="\u{fffc}".repeat(10_922);text.push(&markers,Marks {inline:Some(crate::docxml::to_inline(InlineKind::Note(NoteBody {end:false,body:RichText::plain("note")}))),..Default::default()});
+        let block=Block::new(BlockKind::TextBox(TextBox {word_art:Some(WordArt {warp:WordArtWarp::Wave,..Default::default()}),w:Some(320.),h:Some(90.),..Default::default()}),text);let doc=Document {blocks:vec![block],..Default::default()};
+        validate_word_art(&doc).unwrap();assert!(doc.blocks[0].text.plain_text().is_empty());assert_eq!(super::super::notes::display_text(&doc.blocks[0].text,1).plain_text().len(),43_504);
+        let setup=crate::page::PageSetup::default();let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w));assert!(build(&doc,&setup,&pages,&[]).is_err());
+    }
+
     #[test]
     fn textbox_and_wordart_pdf_keep_text_and_effect_layers() {
         use super::*;
@@ -605,7 +643,7 @@ mod tests {
         let doc=Document { blocks:vec![Block::new(BlockKind::TextBox(TextBox::default()),RichText::plain("Normal textbox")),Block::new(BlockKind::TextBox(art),RichText::plain("WordArt title"))],..Default::default() };
         let setup=crate::page::PageSetup::default();
         let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w));
-        let painted=build(&doc,&setup,&pages,&[]);
+        let painted=build(&doc,&setup,&pages,&[]).unwrap();
         let labels:Vec<_>=painted.pages.iter().flat_map(|p|&p.items).filter_map(|i|if let Item::Text { spans,.. }=i { Some(spans.iter().map(|s|s.text.as_str()).collect::<String>()) } else { None }).collect();
         assert!(labels.iter().any(|s|s=="Normal textbox")); assert_eq!(labels.iter().filter(|s|s.as_str()=="WordArt title").count(),10); assert!(!labels.iter().any(|s|s=="—"));
         let pdf=pureoffice_pdf::Pdf::open(pdf::render(&painted).unwrap()).unwrap(); assert!(pdf.text(0).contains("Normal textbox")); assert!(pdf.text(0).contains("WordArt"));
@@ -647,7 +685,7 @@ mod tests {
         ];
         let pages = layout::paginate(&doc, &crate::page::PageSetup::default(), &mut |b, s, w| layout::para_lines(&b.text.text, s, w));
         assert!(pages.pages.len() >= 2);
-        let pdf_doc = build(&doc, &crate::page::PageSetup::default(), &pages, &[]);
+        let pdf_doc = build(&doc, &crate::page::PageSetup::default(), &pages, &[]).unwrap();
         let bytes = pdf::render(&pdf_doc).unwrap();
         assert!(bytes.windows(17).any(|w| w == b"Quartz PDFContext"));
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/artifacts/m2-sample.pdf");

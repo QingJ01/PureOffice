@@ -173,6 +173,7 @@ impl Workbook {
     /// source encoding.
     pub fn save(&self, kind: FileKind) -> Result<Vec<u8>, Error> {
         use FileKind::*;
+        for chart in &self.charts { chart.chart.validate().map_err(|error|Error::Corrupt(error.into()))?; }
         if let Some(e)=self.compatibility_report(kind).error() {return Err(Error::Corrupt(e));}
         match kind {
             Xlsx | Xlsm | Xltx => {
@@ -183,7 +184,7 @@ impl Workbook {
                 };
                 autofilter::apply(&mut pkg, self);
                 pagesetup::apply(&mut pkg, self);
-                charts::apply(&mut pkg, self);
+                charts::apply(&mut pkg, self)?;
                 pivot::apply(&mut pkg, self);
                 preserve::write_border_styles(&mut pkg, &self.model.get_model().workbook)?;
                 preserve::write_cf_styles(&mut pkg, &self.model.get_model().workbook)?;
