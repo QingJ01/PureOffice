@@ -191,6 +191,7 @@ pub fn ribbon() -> Ribbon<SlidesView> {
                 Item::new("条形图","Bar",None,|v:&mut SlidesView,w,cx|v.insert_chart(ChartKind::Bar,w,cx)),
                 Item::new("折线图","Line",None,|v:&mut SlidesView,w,cx|v.insert_chart(ChartKind::Line,w,cx)),
                 Item::new("饼图","Pie",None,|v:&mut SlidesView,w,cx|v.insert_chart(ChartKind::Pie,w,cx)),
+                Item::new("组合图","Combo",None,|v:&mut SlidesView,w,cx|v.insert_chart(ChartKind::Combo,w,cx)),
             ]),big:true },
             Ctl::Menu { cmd:C::new("sl-smartart","SmartArt","SmartArt","shapes",|v,w,cx|v.insert_smartart(Layout::Process,w,cx)),items:fixed(vec![
                 Item::new("流程图","Process",None,|v:&mut SlidesView,w,cx|v.insert_smartart(Layout::Process,w,cx)),
@@ -204,6 +205,7 @@ pub fn ribbon() -> Ribbon<SlidesView> {
             Ctl::Small(C::new("sl-smartart-nodes","节点","Nodes","edit",|v,w,cx|v.edit_smartart(false,w,cx)).enabled(has_smartart)),
             Ctl::Small(C::new("sl-smartart-connections","连接","Connections","link",|v,w,cx|v.edit_smartart(true,w,cx)).enabled(has_smartart)),
             Ctl::Big(C::new("sl-diagram-edit","编辑数据","Edit data","text_edit_style",|v,w,cx|v.edit_diagram(w,cx)).enabled(has_sel)),
+            Ctl::Small(C::new("sl-chart-series-settings","系列设置","Series settings","table",|v,w,cx|v.edit_chart_series(w,cx)).enabled(|v|v.selected.and_then(|i|v.active_shape(i)).is_some_and(|s|s.chart.is_some()))),
             Ctl::Small(C::new("sl-chart-palette","图表配色","Chart colors","paint_brush",|v,w,cx|v.cycle_chart_colors(w,cx)).enabled(has_sel)),
             Ctl::Small(C::new("sl-smartart-palette","图示配色","Diagram colors","paint_brush",|v,w,cx|v.cycle_smartart_colors(w,cx)).enabled(has_smartart)),
             Ctl::Menu { cmd:C::new("sl-smartart-style","图示样式","Diagram style","shapes",|v,w,cx|v.smartart_style(Style::Flat,w,cx)).enabled(has_smartart),items:fixed(vec![

@@ -888,14 +888,14 @@ impl DocxWriter<'_> {
         let h_px = t.h.unwrap_or(80.);
         let (cx, cy) = ((w_px * 9525.) as u32, (h_px * 9525.) as u32);
         let body = self.runs_with_art(&b.text, t.word_art.as_ref());
-        let sppr_fill = t.fill.as_ref().map(|c| format!("<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>", color_hex(&c.0))).unwrap_or_else(|| "<a:noFill/>".into());
+        let sppr_fill = t.fill.as_ref().map(|c| format!("<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>", textbox_fill_hex(&c.0))).unwrap_or_else(|| "<a:noFill/>".into());
         let ln = match &t.stroke {
             Some(c) => format!("<a:ln w=\"{}\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill></a:ln>", (t.stroke_w.max(0.5) * 12700.) as u32, color_hex(&c.0)),
             None if t.stroke_w > 0. => format!("<a:ln w=\"{}\"><a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill></a:ln>", (t.stroke_w * 12700.) as u32),
             None => "<a:ln><a:noFill/></a:ln>".into(),
         };
         // VML fallback: plain v:shape (rect-ish) with style attrs.
-        let fill_attr = t.fill.as_ref().map(|c| format!(" fillcolor=\"#{}\"", color_hex(&c.0))).unwrap_or_default();
+        let fill_attr = t.fill.as_ref().map(|c| format!(" fillcolor=\"#{}\"", textbox_fill_hex(&c.0))).unwrap_or_default();
         let stroke_attr = t.stroke.as_ref().map(|c| format!(" strokecolor=\"#{}\"", color_hex(&c.0))).unwrap_or_default();
         let stroked = if t.stroke.is_some() || t.stroke_w > 0. { "t" } else { "f" };
         let vml = format!(
@@ -1144,6 +1144,10 @@ fn color_hex(s: &str) -> String {
         return h.to_uppercase();
     }
     crate::palette::bg_color(s).or_else(|| crate::palette::text_color(s)).map(hex6).unwrap_or_else(|| "000000".into())
+}
+
+fn textbox_fill_hex(s: &str) -> String {
+    crate::palette::callout_bg(s).map(hex6).unwrap_or_else(|| color_hex(s))
 }
 
 fn word_art_props(art: &WordArt) -> String {
@@ -1537,6 +1541,26 @@ mod tests {
             }
         }
         out
+    }
+
+    fn assert_textbox_fill_xml(bytes: &[u8], expected: &str) {
+        let parts = unzip(bytes);
+        let xml = &parts["word/document.xml"];
+        assert!(xml.contains(&format!("<a:solidFill><a:srgbClr val=\"{expected}\"/></a:solidFill>")), "{xml}");
+        assert!(xml.contains(&format!("fillcolor=\"#{expected}\"")), "{xml}");
+    }
+
+    fn assert_textbox_fill_round_trips(doc: &Document, expected: &str) {
+        let bytes = export(doc, &Options::default()).bytes;
+        assert_textbox_fill_xml(&bytes, expected);
+        let imported = import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(tb) = &imported.doc.blocks[0].kind else { panic!("textbox missing") };
+        assert_eq!(tb.fill.as_ref().map(|c| c.0.as_str()), Some(expected));
+        let bytes = export(&imported.doc, &Options::default()).bytes;
+        assert_textbox_fill_xml(&bytes, expected);
+        let reopened = import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(tb) = &reopened.doc.blocks[0].kind else { panic!("textbox missing") };
+        assert_eq!(tb.fill.as_ref().map(|c| c.0.as_str()), Some(expected));
     }
 
     /// task-44: every part parses under a **strict** XML parser (roxmltree —
@@ -2193,6 +2217,60 @@ mod tests {
         assert_eq!(back.doc.blocks[0].text.text, "框内 加粗");
         assert!(back.doc.blocks[0].text.spans().any(|(r, m)| &back.doc.blocks[0].text.text[r] == "加粗" && m.bold));
         assert_eq!(t.word_art, None);
+    }
+
+    #[test]
+    fn textbox_named_fill_matches_callout_rgb_on_repeated_docx_round_trip() {
+        let source = crate::docxml::parse("<title></title>\n<text-box width=\"500\" height=\"45\" fill=\"light-blue\" stroke=\"blue\">Textbox709</text-box>\n").unwrap();
+        let BlockKind::TextBox(tb) = &source.blocks[0].kind else { panic!("textbox missing") };
+        assert_eq!(tb.fill, Some(ColorName("light-blue".into())));
+        assert_textbox_fill_round_trips(&source, "F0F4FF");
+
+        for name in crate::palette::CALLOUT_BG_COLORS.into_iter().flatten() {
+            let c = crate::palette::callout_bg(name).unwrap();
+            let expected = format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b);
+            if name == "light-blue" { assert_eq!(expected, "F0F4FF"); }
+            let tb = TextBox { fill: Some(ColorName(name.into())), ..Default::default() };
+            let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(tb), RichText::plain("box"))], ..Default::default() };
+            assert_textbox_fill_round_trips(&doc, &expected);
+        }
+    }
+
+    #[test]
+    fn textbox_explicit_and_bare_hex_fills_round_trip_exactly() {
+        for raw in ["#F0F4FF", "#AABBCC", "F0F4FF", "AABBCC"] {
+            let expected = raw.trim_start_matches('#').to_ascii_uppercase();
+            let tb = TextBox { fill: Some(ColorName(raw.into())), ..Default::default() };
+            let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(tb), RichText::plain("box"))], ..Default::default() };
+            assert_textbox_fill_round_trips(&doc, &expected);
+        }
+    }
+
+    #[test]
+    fn textbox_no_fill_stays_no_fill() {
+        let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(TextBox::default()), RichText::plain("box"))], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let parts = unzip(&bytes);
+        let xml = &parts["word/document.xml"];
+        assert!(xml.contains("<a:noFill/>"), "{xml}");
+        assert!(!xml.contains("fillcolor="), "{xml}");
+        let imported = import(&bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(tb) = &imported.doc.blocks[0].kind else { panic!("textbox missing") };
+        assert!(tb.fill.is_none());
+    }
+
+    #[test]
+    fn textbox_fill_fix_leaves_stroke_and_word_art_colors_unchanged() {
+        let art = WordArt { fill: ColorName("light-blue".into()), ..Default::default() };
+        let tb = TextBox { fill: Some(ColorName("light-blue".into())), stroke: Some(ColorName("blue".into())), word_art: Some(art), ..Default::default() };
+        let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(tb), RichText::plain("box"))], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let parts = unzip(&bytes);
+        let xml = &parts["word/document.xml"];
+        assert!(xml.contains("<a:solidFill><a:srgbClr val=\"F0F4FF\"/></a:solidFill>"), "{xml}");
+        assert!(xml.contains("fillcolor=\"#F0F4FF\""), "{xml}");
+        assert!(xml.contains("<a:ln w=\"12700\"><a:solidFill><a:srgbClr val=\"4E83FD\"/></a:solidFill></a:ln>"), "{xml}");
+        assert!(xml.contains("<w14:srgbClr w14:val=\"BACEFD\""), "{xml}");
     }
 
     #[test]

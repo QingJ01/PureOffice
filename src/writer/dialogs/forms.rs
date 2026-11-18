@@ -135,7 +135,7 @@ pub(super) fn render_page_setup(d: &Dialogs, p: &PageSetupDialog, cx: &mut Conte
                 p.setup.portrait,
                 set_portrait(true),
                 set_portrait(false),
-            )),
+            )).debug_selector(|| "dlg-ps-content".into()),
         )
         .child(section(tr("页边距", "Margins")))
         .child(dlg_pair(d, (tr("上", "Top"), FieldSlot::TopCm), (tr("下", "Bottom"), FieldSlot::BottomCm), cm))
@@ -146,8 +146,8 @@ pub(super) fn render_page_setup(d: &Dialogs, p: &PageSetupDialog, cx: &mut Conte
         .child(dlg_pair(d, (tr("页眉", "Header"), FieldSlot::HeaderEdge), (tr("页脚", "Footer"), FieldSlot::FooterEdge), cm))
         .child(section(tr("版式", "Layout")))
         .child(div().flex().gap(px(16.))
-            .child(div().flex_1().min_w_0().child(crate::fd::field(tr("页眉位置（点击切换）", "Header (click to change)"), chip("dlg-ps-hplace", p.header_place.label(), p.header_place != HeaderPlace::None).on_click(cycle_place("h")))))
-            .child(div().flex_1().min_w_0().child(crate::fd::field(tr("页脚位置（点击切换）", "Footer (click to change)"), chip("dlg-ps-fplace", p.footer_place.label(), p.footer_place != HeaderPlace::None).on_click(cycle_place("f"))))))
+            .child(div().flex_1().min_w_0().child(crate::fd::field(tr("页眉位置（点击切换）", "Header (click to change)"), chip("dlg-ps-hplace", p.header_place.label(), p.header_place != HeaderPlace::None).debug_selector(|| "dlg-ps-hplace".into()).on_click(cycle_place("h")))))
+            .child(div().flex_1().min_w_0().child(crate::fd::field(tr("页脚位置（点击切换）", "Footer (click to change)"), chip("dlg-ps-fplace", p.footer_place.label(), p.footer_place != HeaderPlace::None).debug_selector(|| "dlg-ps-fplace".into()).on_click(cycle_place("f"))))))
         .child(div().child(
             checkbox("dlg-ps-titlepg", p.setup.title_page, tr("首页不同：第 1 页不显示页眉、页脚和页码", "Different first page: no header, footer or page number on page 1"), listen(&weak, |d, _, _, cx| {
                 if let Some(Dialog::PageSetup(p)) = d.active.as_mut() {
@@ -562,8 +562,10 @@ impl Default for CommentDialog {
 }
 
 pub(super) fn render_comment(d: &Dialogs, c: &CommentDialog, edit: bool, cx: &mut Context<Dialogs>) -> AnyElement {
+    let selector = if c.text_box { "dlg-textbox-body" } else { "dlg-comment-body" };
+    let control = field_box(d.field(FieldSlot::Comment)).flex_1().id(selector).debug_selector(move || selector.to_string());
     modal(if c.text_box { tr("编辑文字", "Edit Text") } else if edit { tr("编辑批注", "Edit Comment") } else { tr("插入批注", "New Comment") }, px(560.), cx)
-        .child(dlg_row(if c.text_box { tr("文字内容", "Text") } else { tr("批注内容", "Comment") }, field_box(d.field(FieldSlot::Comment)).flex_1().into_any_element()))
+        .child(dlg_row(if c.text_box { tr("文字内容", "Text") } else { tr("批注内容", "Comment") }, control.into_any_element()))
         .children((!c.text_box&&(!edit||!c.date.is_empty())).then(||dlg_row(
             tr("批注日期", "Date"),
             div().text_size(px(13.)).line_height(px(20.)).text_color(crate::fluent::text_secondary()).child(c.date.clone()),

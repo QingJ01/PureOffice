@@ -23,6 +23,10 @@ struct TemplateMeta {
     page_setup: PageSetup,
 }
 
+fn page_setup_result_differs(current: &PageSetup, current_custom: Option<(f32, f32)>, next: &PageSetup, next_custom: Option<(f32, f32)>) -> bool {
+    current != next || current_custom != next_custom
+}
+
 fn template_meta(id: &str) -> TemplateMeta {
     let want = format!("templates/{id}.json");
     crate::assets::FILES
@@ -385,11 +389,13 @@ impl WriterView {
                 if let Some(id) = self.sect_edit.take() {
                     // Section-properties dialog: write to the section only.
                     self.core.set_section_page(id, setup.clone());
-                } else {
+                    self.custom_paper_mm = *custom_paper_mm;
+                    self.changed(cx);
+                } else if page_setup_result_differs(&self.setup, self.custom_paper_mm, setup, *custom_paper_mm) {
                     self.setup = setup.clone();
+                    self.custom_paper_mm = *custom_paper_mm;
+                    self.changed(cx);
                 }
-                self.custom_paper_mm = *custom_paper_mm;
-                self.changed(cx);
             }
             DialogResult::HeaderFooter(hf) => {
                 self.setup = hf.setup.clone();
@@ -819,7 +825,8 @@ impl DocView for WriterView {
         if self.pages_stale || self.pages.pages.is_empty() {
             self.repaginate(window);
         }
-        pureoffice_core::pdf::render(&super::pdf::to_pdf_doc(self)).ok()
+        let doc=match super::pdf::to_pdf_doc(self) {Ok(doc)=>doc,Err(e)=>{self.toast(&format!("PDF 预览失败 / Preview failed: {e}"));cx.notify();return None;}};
+        pureoffice_core::pdf::render(&doc).ok()
     }
 
     fn ribbon(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {

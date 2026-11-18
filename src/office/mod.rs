@@ -449,6 +449,8 @@ pub trait DocView: Render + Focusable + EventEmitter<DocViewEvent> + 'static {
 pub enum DocViewEvent {
     /// Content changed: refresh the tab label/dot and arm the backup timer.
     Changed,
+    /// Effective view zoom changed without editing the document.
+    ZoomChanged,
     /// A save completed (clears the dirty dot, drops the pending backup).
     Saved,
     /// The Ribbon's 文件 button: show the Backstage.
@@ -801,6 +803,14 @@ pub struct OfficeWindow {
     search: Entity<crate::input::TextField>,
     search_ix: usize,
     _search_sub: Subscription,
+    #[cfg(test)]
+    shell_zoom_samples: RefCell<Vec<(u32,u32,Size<Pixels>,bool)>>,
+    #[cfg(test)]
+    shell_frame_context: std::cell::Cell<(Size<Pixels>,bool)>,
+    #[cfg(test)]
+    shell_zoom_budget: std::cell::Cell<Option<usize>>,
+    #[cfg(test)]
+    shell_zoom_events: std::cell::Cell<usize>,
 }
 
 
@@ -853,6 +863,14 @@ impl OfficeWindow {
             search,
             search_ix: 0,
             _search_sub: search_sub,
+            #[cfg(test)]
+            shell_zoom_samples: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            shell_frame_context: std::cell::Cell::new((size(px(0.),px(0.)),false)),
+            #[cfg(test)]
+            shell_zoom_budget: std::cell::Cell::new(None),
+            #[cfg(test)]
+            shell_zoom_events: std::cell::Cell::new(0),
         };
         // The shell must hold keyboard focus itself: the start page has no
         // child that takes it (office-plan, M2a).
@@ -2082,6 +2100,8 @@ impl Render for OfficeWindow {
 
 impl OfficeWindow {
     fn render_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(test)]
+        self.shell_frame_context.set((window.viewport_size(),window.needs_draw()));
         // Expire the toast mid-frame cheaply (the timer task also clears it).
         if !self.toast_hovered && self.toast.borrow().as_ref().is_some_and(|(_, t)| t.elapsed() >= TOAST_DURATION) { self.reset_toast(); }
         let body: AnyElement = match self.active {
@@ -2374,10 +2394,10 @@ mod open_request_tests {
 
 #[cfg(test)]
 mod open_failure_atomicity_tests {
-    use super::{DocOpen,OfficeWindow,TOAST_DURATION,read_docopen_file};
+    use super::{BackupMeta,DocCommand,DocOpen,DocView,OfficeWindow,TOAST_DURATION,read_docopen_file};
     use crate::model::{Block,Document};
     use crate::writer::WriterView;
-    use gpui::{Focusable,Modifiers,ScrollDelta,ScrollWheelEvent,TestAppContext,point,px,size};
+    use gpui::{App,Entity,Focusable,Modifiers,ScrollDelta,ScrollWheelEvent,TestAppContext,VisualTestContext,point,px,size};
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration,Instant};
@@ -3081,6 +3101,226 @@ mod open_failure_atomicity_tests {
             assert_eq!(history.doc,undo_doc);
             assert!(focus.is_focused(window),"closing the toast must preserve editor focus");
         });
+    }
+
+    #[derive(Debug,PartialEq)]
+    struct ReadOnlyState {
+        document: Document,
+        page: crate::page::PageSetup,
+        undo_history: Vec<Document>,
+        redo_history: Vec<Document>,
+        source: Option<Vec<u8>>,
+        dirty: bool,
+    }
+
+    fn read_only_state(writer:&Entity<WriterView>,app:&App)->ReadOnlyState {
+        let view=writer.read(app);
+        let mut history=view.core.clone();
+        let mut undo_history=Vec::new();
+        while history.undo() { undo_history.push(history.doc.clone()); }
+        let mut history=view.core.clone();
+        let mut redo_history=Vec::new();
+        while history.redo() { redo_history.push(history.doc.clone()); }
+        ReadOnlyState {
+            document:view.core.doc.clone(),
+            page:view.setup.clone(),
+            undo_history,
+            redo_history,
+            source:view.source_package.as_ref().map(|p|p.write()),
+            dirty:view.dirty(app),
+        }
+    }
+
+    fn active_writer(office:&Entity<OfficeWindow>,app:&App)->Entity<WriterView> {
+        let office=office.read(app);
+        let ix=office.active.expect("Writer tab should be active");
+        office.tabs[ix].view.view().downcast::<WriterView>().expect("active tab should be WriterView")
+    }
+
+    fn fit_zoom_pct(writer:&Entity<WriterView>,viewport:gpui::Size<gpui::Pixels>,app:&App)->u32 {
+        let view=writer.read(app);
+        let pane=(f32::from(viewport.width),f32::from(viewport.height)-crate::ribbon::TOTAL_H-36.-26.);
+        (crate::writer::render::fit_page(pane,view.setup.size_px())*100.).round() as u32
+    }
+
+    fn writer_backup(document:&Document,page:&crate::page::PageSetup)->BackupMeta {
+        let meta=BackupMeta {
+            id:uuid::Uuid::new_v4().to_string(),
+            title:"fit shell sync test".into(),
+            path:None,
+            saved_at:0,
+            kind:"writer-recovery".into(),
+        };
+        let bytes=pureoffice_core::recovery::writer_snapshot(document,page,None).expect("writer recovery snapshot");
+        pureoffice_core::recovery::write(&super::recovery_dir(),&meta,&bytes).unwrap();
+        meta
+    }
+
+    fn shell_zoom_samples(office:&Entity<OfficeWindow>,cx:&mut VisualTestContext)->Vec<u32> {
+        cx.update(|_,app|office.read(app).shell_zoom_samples.borrow().iter().map(|s|s.0).collect())
+    }
+
+    fn begin_zoom_transition(office:&OfficeWindow) {
+        office.shell_zoom_samples.borrow_mut().clear();
+        office.shell_zoom_budget.set(Some(4));
+        office.shell_zoom_events.set(0);
+    }
+
+    fn open_fit_fixture(office:&Entity<OfficeWindow>,cx:&mut VisualTestContext,path:PathBuf)->(Entity<WriterView>,ReadOnlyState) {
+        cx.update(|window,app|{
+            office.update(app,|office,cx|{
+                begin_zoom_transition(office);
+                office.open_path(path,window,cx);
+            });
+            let writer=active_writer(office,app);
+            let baseline=read_only_state(&writer,app);
+            (writer,baseline)
+        })
+    }
+
+    fn pump_invalidated_frames(
+        cx:&mut VisualTestContext,
+        office:&Entity<OfficeWindow>,
+        writer:&Entity<WriterView>,
+        baseline:&ReadOnlyState,
+        expected_events:usize,
+    )->(u32,usize) {
+        let mut frames=0;
+        loop {
+            cx.run_until_parked();
+            let needs_before=cx.update(|window,_|window.needs_draw());
+            if !needs_before { break; }
+            assert!(frames<4,"fit-to-shell status did not converge within four synthetic frames");
+            cx.update(|window,app|{
+                assert!(window.needs_draw());
+                window.draw(app).clear();
+            });
+            cx.run_until_parked();
+            let (shell,effective,viewport,needs_after,samples_after,state)=cx.update(|window,app|{
+                let office=office.read(app);
+                let samples=office.shell_zoom_samples.borrow();
+                let shell=samples.last().expect("fluent status should sample the drawn shell zoom").0;
+                let samples_after=samples.len();
+                let view=writer.read(app);
+                (shell,view.zoom_used(),window.viewport_size(),window.needs_draw(),samples_after,read_only_state(writer,app))
+            });
+            assert!(samples_after<=4,"synthetic sample budget");
+            assert_eq!(&state,baseline,"zoom/status synchronization must not modify document state");
+            eprintln!("GPUI_TEST_SYNTHETIC_OUTER_DRAW frame={} label={} effective_zoom_used={:.6} viewport={:?} needs_after={}",frames+1,shell,effective,viewport,needs_after);
+            frames+=1;
+        }
+        let settled_samples=shell_zoom_samples(office,cx).len();
+        assert!(settled_samples>0,"actual Fluent label must have been sampled");
+        assert!(settled_samples<=4,"automatic and outer draws share the transition budget");
+        cx.update(|window,app|{
+            let samples:Vec<_>=office.read(app).shell_zoom_samples.borrow().iter().map(|s|s.0).collect();
+            let effective=writer.read(app).zoom_pct(app);
+            eprintln!("GPUI_TEST_SYNTHETIC_SETTLED labels={:?} current_effective_zoom_pct={} viewport={:?} needs_draw={}",samples,effective,window.viewport_size(),window.needs_draw());
+            assert!(!window.needs_draw());
+            assert_eq!(&read_only_state(writer,app),baseline,"automatic frames must preserve baseline");
+        });
+        for park in 1..=3 {
+            cx.run_until_parked();
+            let (needs,samples)=cx.update(|window,app|(
+                window.needs_draw(),office.read(app).shell_zoom_samples.borrow().len()
+            ));
+            eprintln!("GPUI_TEST_SYNTHETIC_PARK round={} needs_draw={} shell_samples={}",park,needs,samples);
+            assert!(!needs,"settled status should not leave a redraw pending");
+            assert_eq!(samples,settled_samples,"parked executor must not add shell status samples");
+            assert_eq!(&cx.update(|_,app|read_only_state(writer,app)),baseline);
+        }
+        let shell=shell_zoom_samples(office,cx).last().copied().expect("settled shell status sample");
+        let (effective,events)=cx.update(|_,app|(writer.read(app).zoom_pct(app),office.read(app).shell_zoom_events.get()));
+        eprintln!("GPUI_TEST_SYNTHETIC_SYNC events={} samples={} expected_events={}",events,settled_samples,expected_events);
+        assert_eq!(events,expected_events,"emit only when effective scale changes");
+        assert_eq!(settled_samples,expected_events+1,"one primary draw and at most one shell synchronization draw");
+        assert_eq!(shell,effective,"actual label must match the settled effective getter");
+        (shell,settled_samples)
+    }
+
+    #[gpui::test]
+    fn fit_shell_sync_restore_backup_uses_effective_fit_status(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let _settings=crate::settings::test_preferences_guard();
+        let document=Document {blocks:vec![Block::text("restored fit status")],..Default::default()};
+        let page=crate::page::PageSetup::default();
+        let meta=writer_backup(&document,&page);
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        let (writer,baseline)=cx.update(|window,app|{
+            office.update(app,|office,cx|{
+                begin_zoom_transition(office);
+                office.restore_backup(&meta,window,cx);
+            });
+            let writer=active_writer(&office,app);
+            let baseline=read_only_state(&writer,app);
+            eprintln!("RESTORE_BASELINE before_effect_flush dirty={} source_present={} undo_states={}",baseline.dirty,baseline.source.is_some(),baseline.undo_history.len());
+            (writer,baseline)
+        });
+        assert!(baseline.dirty,"restored Writer contract starts dirty");
+        let expected=cx.update(|window,app|fit_zoom_pct(&writer,window.viewport_size(),app));
+        let (shell,_frames)=pump_invalidated_frames(cx,&office,&writer,&baseline,1);
+        assert_eq!(shell,expected,"first Restore shell status should settle to viewport fit");
+    }
+
+    #[gpui::test]
+    fn fit_shell_sync_first_file_open_in_new_window_uses_effective_fit(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let path=fixtures.write("first-open.docx",&docx("first open fit status"));
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        let (writer,baseline)=open_fit_fixture(&office,cx,path);
+        let expected=cx.update(|window,app|fit_zoom_pct(&writer,window.viewport_size(),app));
+        let (shell,_frames)=pump_invalidated_frames(cx,&office,&writer,&baseline,1);
+        assert_eq!(shell,expected,"first file-open shell status should settle to viewport fit");
+    }
+
+    #[gpui::test]
+    fn fit_shell_sync_updates_after_platform_resize_without_document_changes(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let path=fixtures.write("fit-resize.docx",&docx("fit resize status"));
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        let (writer,baseline)=open_fit_fixture(&office,cx,path);
+        let (_initial,_initial_frames)=pump_invalidated_frames(cx,&office,&writer,&baseline,1);
+        let before=cx.update(|window,app|fit_zoom_pct(&writer,window.viewport_size(),app));
+        cx.update(|_,app|begin_zoom_transition(office.read(app)));
+        cx.simulate_resize(size(px(720.),px(680.)));
+        cx.run_until_parked();
+        let after=cx.update(|window,app|fit_zoom_pct(&writer,window.viewport_size(),app));
+        assert_ne!(before,after,"resize fixture must change the fit percentage");
+        let (shell,_frames)=pump_invalidated_frames(cx,&office,&writer,&baseline,1);
+        assert_eq!(shell,after,"resize shell status should settle to the new viewport fit");
+    }
+
+    #[gpui::test]
+    fn fit_shell_sync_manual_zoom_survives_resize_without_document_changes(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let path=fixtures.write("manual-zoom.docx",&docx("manual zoom status"));
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        let (writer,baseline)=open_fit_fixture(&office,cx,path);
+        let _initial=pump_invalidated_frames(cx,&office,&writer,&baseline,1);
+        cx.update(|window,app|office.update(app,|office,cx|{
+            begin_zoom_transition(office);
+            office.command_active(DocCommand::ZoomIn,window,cx);
+        }));
+        assert_eq!(cx.update(|_,app|read_only_state(&writer,app)),baseline,"manual zoom command must remain view-only");
+        let manual_zoom=cx.update(|_,app|writer.read(app).zoom);
+        assert!(manual_zoom>0.,"ZoomIn should leave fit mode");
+        let expected=(manual_zoom*100.).round() as u32;
+        let (shell,_frames)=pump_invalidated_frames(cx,&office,&writer,&baseline,1);
+        assert_eq!(shell,expected,"manual zoom shell status should settle to the selected logical zoom");
+        cx.update(|_,app|begin_zoom_transition(office.read(app)));
+        cx.simulate_resize(size(px(720.),px(680.)));
+        cx.run_until_parked();
+        let (logical_zoom,actual_state)=cx.update(|_,app|(writer.read(app).zoom,read_only_state(&writer,app)));
+        assert_eq!(logical_zoom,manual_zoom,"resize must preserve manual logical zoom");
+        assert_eq!(actual_state,baseline,"manual zoom resize must not change document state");
+        let (shell,_frames)=pump_invalidated_frames(cx,&office,&writer,&baseline,0);
+        assert_eq!(shell,expected,"manual zoom label should remain stable across viewport resize");
     }
 }
 
