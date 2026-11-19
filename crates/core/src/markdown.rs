@@ -42,7 +42,7 @@ pub fn source_export(doc:&Document)->String {
 pub fn export_html_document(doc:&Document,title:&str,source_path:Option<&Path>)->String {
     let source=source_export(doc);
     let break_markup=loop {
-        let marker=format!("<br data-pureoffice-generated=\"{}\">",uuid::Uuid::new_v4());
+        let marker=format!("PUREOFFICEBREAK{}END",uuid::Uuid::new_v4().simple());
         if !source.contains(&marker) {break marker;}
     };
     let markdown=export_paths_with_break(doc,&Options {assets:Some("assets"),..Default::default()},true,true,&break_markup).text;
@@ -109,7 +109,8 @@ impl Writer<'_> {
 
     fn block(&mut self, b: &Block, seq: u32) -> String {
         let break_markup=self.break_markup.clone();
-        let text = inline(&b.text, &mut |f| self.file_link(f),&break_markup);
+        let html_document=self.html_document_paths;
+        let text = inline(&b.text, &mut |f| self.file_link(f),&break_markup,html_document);
         // List children indent by the marker's width (CommonMark), other
         // nesting by four spaces.
         let pad = match &b.kind {
@@ -152,7 +153,7 @@ impl Writer<'_> {
             },
             // 文本框: Markdown has no box — the body quotes as a note.
             BlockKind::TextBox(_) => indent(&text, "> "),
-            BlockKind::Table(t) => {let break_markup=self.break_markup.clone();table(t, &mut |f| self.file_link(f),&break_markup)},
+            BlockKind::Table(t) => {let break_markup=self.break_markup.clone();let html_document=self.html_document_paths;table(t, &mut |f| self.file_link(f),&break_markup,html_document)},
             BlockKind::Grid | BlockKind::Column { .. } => self.blocks(&b.children),
             // An add-on block: Markdown has nothing for it.
             BlockKind::Countdown(_) => String::new(),
@@ -162,7 +163,12 @@ impl Writer<'_> {
             }
             BlockKind::Raw { tag, .. } if tag=="markdown-source" => raw_source(b).unwrap_or_default(),
             BlockKind::Raw { xml, .. } => match crate::docxml::raw_summary(xml) {
-                (text, Some(link)) if crate::paste::link_ok(&link) => format!("[{}]({})", escape(if text.is_empty() { &link } else { &text }), link.replace(' ', "%20")),
+                (text, Some(link)) if crate::paste::link_ok(&link) => {
+                    let label=if text.is_empty() {&link} else {&text};
+                    let label=if self.html_document_paths {text_with_break_markers(label,&self.break_markup)} else {escape(label)};
+                    format!("[{label}]({})",link.replace(' ', "%20"))
+                }
+                (text, _) if self.html_document_paths => text_with_break_markers(&text,&self.break_markup),
                 (text, _) => escape(&text).replace('\n', &self.break_markup),
             },
         }
@@ -198,10 +204,10 @@ impl Writer<'_> {
     }
 }
 
-fn table(t: &Table, files: &mut impl FnMut(&FileBlock) -> Option<String>,break_markup:&str) -> String {
+fn table(t: &Table, files: &mut impl FnMut(&FileBlock) -> Option<String>,break_markup:&str,html_document:bool) -> String {
     let cols = t.rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
     let mut cell = |c: &TableCell| {
-        let parts: Vec<String> = c.blocks.iter().map(|b| inline(&b.text, files,break_markup)).filter(|s| !s.is_empty()).collect();
+        let parts: Vec<String> = c.blocks.iter().map(|b| inline(&b.text, files,break_markup,html_document)).filter(|s| !s.is_empty()).collect();
         parts.join(break_markup).replace('|', "\\|")
     };
     let mut row = |r: &Vec<TableCell>| {
@@ -239,6 +245,10 @@ fn escape(s: &str) -> String {
     out
 }
 
+fn text_with_break_markers(text:&str,marker:&str)->String {
+    text.split('\n').map(escape).collect::<Vec<_>>().join(marker)
+}
+
 fn source_path_link(src:&str)->String {
     let absolute=Path::new(src).is_absolute();
     if !absolute&&url::Url::parse(src).is_ok() {return src.to_string();}
@@ -267,7 +277,8 @@ struct Md {
     link: Option<String>,
 }
 
-fn inline(t: &RichText, files: &mut impl FnMut(&FileBlock) -> Option<String>,break_markup:&str) -> String {
+fn inline(t: &RichText, files: &mut impl FnMut(&FileBlock) -> Option<String>,break_markup:&str,html_document:bool) -> String {
+    if html_document {return inline_html(t,files,break_markup);}
     // Merge runs that only differ in marks Markdown can't express (colors).
     let mut runs: Vec<(Md, String)> = vec![];
     for (r, m) in t.spans() {
@@ -342,6 +353,61 @@ fn inline(t: &RichText, files: &mut impl FnMut(&FileBlock) -> Option<String>,bre
     out.replace('\n', break_markup)
 }
 
+fn code_span(text:&str)->String {
+    let tick=char::from(96);
+    let fence=tick.to_string().repeat(if text.contains(tick) {2} else {1});
+    format!("{fence}{text}{fence}")
+}
+
+fn inline_html(t:&RichText,files:&mut impl FnMut(&FileBlock)->Option<String>,break_token:&str)->String {
+    let mut runs:Vec<(Md,String)>=vec![];
+    for (r,m) in t.spans() {
+        let text=match m.inline.as_ref().and_then(Inline::equation) {
+            Some(src)=>t.text[r].chars().map(|_|format!("${src}$")).collect(),
+            None=>match &m.inline {
+                Some(Inline {kind:InlineKind::File(f),..})=>t.text[r].chars().map(|_|f.name.clone()).collect(),
+                Some(obj)=>{
+                    let (text,link)=crate::docxml::raw_summary(&obj.xml);
+                    let text=match link.filter(|l|matches!(obj.kind,InlineKind::Button(_))&&crate::paste::link_ok(l)) {
+                        Some(link)=>format!("[{text}]({link})"),
+                        None=>text,
+                    };
+                    t.text[r].chars().map(|_|text.clone()).collect()
+                }
+                None=>t.text[r].to_string(),
+            },
+        };
+        let file_link=m.inline.as_ref().and_then(|obj|match &obj.kind {InlineKind::File(f)=>files(f),_=>None});
+        let md=Md {bold:m.bold,italic:m.italic,strike:m.strike,underline:m.underline,code:m.code,link:file_link.or_else(||m.link.clone().filter(|url|crate::paste::link_ok(url)))};
+        match runs.last_mut() {
+            Some((last,value)) if *last==md=>value.push_str(&text),
+            _=>runs.push((md,text)),
+        }
+    }
+    let mut out=String::new();
+    for (marks,text) in runs {
+        if text.is_empty() {continue;}
+        let body=text.trim();
+        let lead=&text[..text.len()-text.trim_start().len()];
+        let trail=&text[text.trim_end().len()..];
+        if body.is_empty() {out.push_str(&text.replace('\n',break_token));continue;}
+        let mut content=if marks.code {
+            body.split('\n').map(|part|if part.is_empty() {String::new()} else {code_span(part)}).collect::<Vec<_>>().join(break_token)
+        } else {
+            text_with_break_markers(body,break_token)
+        };
+        if marks.underline {content=format!("<u>{content}</u>");}
+        if marks.strike {content=format!("~~{content}~~");}
+        if marks.italic {content=format!("*{content}*");}
+        if marks.bold {content=format!("**{content}**");}
+        if let Some(url)=&marks.link {content=format!("[{content}]({})",url.replace(' ',"%20").replace(')',"%29"));}
+        out.push_str(&lead.replace('\n',break_token));
+        out.push_str(&content);
+        out.push_str(&trail.replace('\n',break_token));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,7 +465,7 @@ mod tests {
     fn exports_tables() {
         let cell = |s: &str| TableCell { blocks: vec![Block::text(s)], ..TableCell::empty() };
         let t = Table { col_widths: vec![], col_aligns: vec![], header_rows: 1, header_col: false, rows: vec![vec![cell("a"), cell("b|c")], vec![cell("1")]] };
-        assert_eq!(table(&t, &mut |_| None,"<br>"), "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
+        assert_eq!(table(&t, &mut |_| None,"<br>",false), "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
     }
 
     #[test]
