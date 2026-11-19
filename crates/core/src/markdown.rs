@@ -42,7 +42,18 @@ pub fn source_export(doc:&Document)->String {
 pub fn file_url_path(value:&str)->Option<PathBuf> {
     let url=url::Url::parse(value).ok()?;
     if url.scheme()!="file" {return None;}
-    url.to_file_path().ok()
+    let path=url.to_file_path().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt,OsStringExt};
+        if !url.path().ends_with('/') {
+            let bytes=path.as_os_str().as_bytes();
+            if bytes.len()>1 && bytes.ends_with(b"/") {
+                return Some(PathBuf::from(std::ffi::OsString::from_vec(bytes[..bytes.len()-1].to_vec())));
+            }
+        }
+    }
+    Some(path)
 }
 
 pub fn export_html_document(doc:&Document,title:&str,source_path:Option<&Path>)->String {
@@ -487,6 +498,32 @@ mod tests {
         assert!(blocks.iter().all(|block|matches!(block.kind,BlockKind::Image {..})),"{blocks:?}");
         let doc=Document {blocks,..Default::default()};
         assert_eq!(source_export(&doc),source);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_url_path_preserves_unix_filenames_and_directory_slashes() {
+        use std::os::unix::ffi::{OsStrExt,OsStringExt};
+        let mut root_name=format!("pureoffice-file-url-{}",uuid::Uuid::new_v4()).into_bytes();
+        root_name.push(0xff);
+        let root=std::env::temp_dir().join(std::ffi::OsString::from_vec(root_name));
+        std::fs::create_dir_all(&root).unwrap();
+        for (name,encoded) in [("a:","a%3A"),("b|","b%7C")] {
+            let native=root.join(name);
+            std::fs::write(&native,b"resource").unwrap();
+            let file_url=url::Url::from_file_path(&native).unwrap().to_string();
+            let encoded_url=file_url.replace(name,encoded);
+            for candidate in [&file_url,&encoded_url] {
+                let resolved=file_url_path(candidate).unwrap();
+                assert_eq!(resolved.as_os_str().as_bytes(),native.as_os_str().as_bytes(),"{candidate}");
+                assert!(resolved.is_file(),"{candidate} -> {resolved:?}");
+            }
+        }
+        let directory_url=url::Url::from_directory_path(&root).unwrap();
+        let directory=file_url_path(directory_url.as_str()).unwrap();
+        assert!(directory.as_os_str().as_bytes().ends_with(b"/"));
+        assert_eq!(file_url_path("file:///").unwrap().as_os_str().as_bytes(),b"/");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
