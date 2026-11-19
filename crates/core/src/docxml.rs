@@ -414,6 +414,8 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
     }
     block.folded = e.attr("folded") == Some("true");
     block.bg = parse_bg(e, &block.kind);
+    block.paragraph_mark = parse_tracked_attrs(e, "pmark");
+    block.paragraph_format_revision = parse_paragraph_format_revision(e);
     out.push(block);
     Ok(())
 }
@@ -446,7 +448,45 @@ fn parse_li(li: &Element, ordered: bool) -> Result<Block> {
     b.folded = li.attr("folded") == Some("true");
     b.bg = parse_bg(li, &b.kind);
     b.children = nested;
+    b.paragraph_mark = parse_tracked_attrs(li, "pmark");
+    b.paragraph_format_revision = parse_paragraph_format_revision(li);
     Ok(b)
+}
+
+fn parse_tracked_attrs(e: &Element, prefix: &str) -> Option<crate::model::Tracked> {
+    let kind = match e.attr(prefix)? { "ins" => crate::model::TrackKind::Ins, "del" => crate::model::TrackKind::Del, _ => return None };
+    Some(crate::model::Tracked {
+        kind,
+        id: e.attr(&format!("{prefix}-id")).unwrap_or_default().into(),
+        author: e.attr(&format!("{prefix}-author")).unwrap_or_default().into(),
+        date: e.attr(&format!("{prefix}-date")).unwrap_or_default().into(),
+    })
+}
+
+fn parse_revision_metadata(e: &Element, prefix: &str) -> crate::model::RevisionMetadata {
+    crate::model::RevisionMetadata {
+        id: e.attr(&format!("{prefix}-id")).unwrap_or_default().into(),
+        author: e.attr(&format!("{prefix}-author")).unwrap_or_default().into(),
+        date: e.attr(&format!("{prefix}-date")).unwrap_or_default().into(),
+    }
+}
+
+fn parse_paragraph_format_revision(e: &Element) -> Option<crate::model::ParagraphFormatRevision> {
+    (e.attr("pformat-track") == Some("true")).then(|| crate::model::ParagraphFormatRevision {
+        metadata: parse_revision_metadata(e, "pformat"),
+        previous: crate::model::ParagraphFormat {
+            align: match e.attr("pformat-old-align") { Some("center") => Align::Center, Some("right") => Align::Right, Some("justify") => Align::Justify, _ => Align::Left },
+            bg: e.attr("pformat-old-bg").map(|v| ColorName(v.into())),
+            para: Paragraph {
+                indent_first: e.attr("pformat-old-indent-first").and_then(parse_px).unwrap_or(0.),
+                indent_left: e.attr("pformat-old-indent-left").and_then(parse_px).unwrap_or(0.),
+                indent_right: e.attr("pformat-old-indent-right").and_then(parse_px).unwrap_or(0.),
+                line_spacing: e.attr("pformat-old-line-spacing").and_then(|v| v.parse().ok()).unwrap_or(0.),
+                space_before: e.attr("pformat-old-space-before").and_then(parse_px).unwrap_or(0.),
+                space_after: e.attr("pformat-old-space-after").and_then(parse_px).unwrap_or(0.),
+            },
+        },
+    })
 }
 
 /// A block background; a callout's own `background-color` is its fill.
@@ -459,6 +499,29 @@ fn bg_attr(b: &Block) -> String {
         Some(c) if b.kind.takes_bg() => format!(" background-color=\"{}\"", esc_attr(&c.0)),
         _ => String::new(),
     }
+}
+
+fn revision_metadata_attrs(prefix: &str, metadata: &crate::model::RevisionMetadata) -> String {
+    format!(" {prefix}-id=\"{}\" {prefix}-author=\"{}\" {prefix}-date=\"{}\"", esc_attr(&metadata.id), esc_attr(&metadata.author), esc_attr(&metadata.date))
+}
+
+fn block_revision_attrs(b: &Block) -> String {
+    let mut out = String::new();
+    if let Some(t) = &b.paragraph_mark {
+        out.push_str(&format!(" pmark=\"{}\"", if t.kind == crate::model::TrackKind::Ins { "ins" } else { "del" }));
+        out.push_str(&format!(" pmark-id=\"{}\" pmark-author=\"{}\" pmark-date=\"{}\"", esc_attr(&t.id), esc_attr(&t.author), esc_attr(&t.date)));
+    }
+    if let Some(r) = &b.paragraph_format_revision {
+        out.push_str(" pformat-track=\"true\"");
+        out.push_str(&revision_metadata_attrs("pformat", &r.metadata));
+        let p = &r.previous;
+        out.push_str(&format!(" pformat-old-align=\"{}\"", match p.align { Align::Left => "left", Align::Center => "center", Align::Right => "right", Align::Justify => "justify" }));
+        if let Some(bg) = &p.bg { out.push_str(&format!(" pformat-old-bg=\"{}\"", esc_attr(&bg.0))); }
+        for (name, value) in [("indent-first", p.para.indent_first), ("indent-left", p.para.indent_left), ("indent-right", p.para.indent_right), ("space-before", p.para.space_before), ("space-after", p.para.space_after), ("line-spacing", p.para.line_spacing)] {
+            if value != 0. { out.push_str(&format!(" pformat-old-{name}=\"{}\"", fmt_num(value))); }
+        }
+    }
+    out
 }
 
 fn split_inline_and_blocks(children: &[Node]) -> Result<(Vec<Node>, Vec<Block>)> {
@@ -798,6 +861,21 @@ fn walk_inline(nodes: &[Node], marks: &Marks, out: &mut RichText) {
                                 });
                             }
                         }
+                        if e.attr("format-track") == Some("true") {
+                            let mut previous = Marks::default();
+                            previous.bold = e.attr("format-old-bold") == Some("true");
+                            previous.italic = e.attr("format-old-italic") == Some("true");
+                            previous.underline = e.attr("format-old-underline") == Some("true");
+                            previous.strike = e.attr("format-old-strike") == Some("true");
+                            previous.code = e.attr("format-old-code") == Some("true");
+                            previous.text_color = e.attr("format-old-text-color").map(|v| ColorName(v.into()));
+                            previous.bg_color = e.attr("format-old-bg-color").map(|v| ColorName(v.into()));
+                            previous.size = e.attr("format-old-size").and_then(|v| v.parse().ok());
+                            previous.font = e.attr("format-old-font").map(str::to_string);
+                            previous.color_hex = e.attr("format-old-color").and_then(parse_hex);
+                            previous.vert = match e.attr("format-old-vert") { Some("sup") => Some(Vert::Superscript), Some("sub") => Some(Vert::Subscript), _ => None };
+                            m.format_revision = Some(crate::model::RunFormatRevision { metadata: parse_revision_metadata(e, "format"), previous: Box::new(previous) });
+                        }
                     }
                     // <comment id="c1">…</comment>: a 批注 anchor around text.
                     // Only `id` marks the run; the note body lives in the
@@ -1027,7 +1105,7 @@ fn write_blocks(blocks: &[Block], s: &mut String, depth: usize) {
                         BlockKind::Ordered { seq: Some(n) } => format!(" seq=\"{n}\""),
                         _ => String::new(),
                     };
-                    s.push_str(&format!("<li{seq}{}{}{}{}>", align_attr(li.align), bg_attr(li), folded_attr(li.folded), para_attr(li)));
+                    s.push_str(&format!("<li{seq}{}{}{}{}{}>", align_attr(li.align), bg_attr(li), folded_attr(li.folded), para_attr(li), block_revision_attrs(li)));
                     write_inline(&li.text, s);
                     // An empty item's first child paragraph would be read
                     // back as the item's own text (parse_li); spell it out.
@@ -1071,7 +1149,7 @@ fn write_text_with_children(b: &Block, close: &str, s: &mut String, depth: usize
 
 fn write_block(b: &Block, s: &mut String, depth: usize) {
     indent(s, depth);
-    let al = format!("{}{}{}", align_attr(b.align), bg_attr(b), para_attr(b));
+    let al = format!("{}{}{}{}", align_attr(b.align), bg_attr(b), para_attr(b), block_revision_attrs(b));
     let fo = folded_attr(b.folded && b.kind.has_text());
     match &b.kind {
         BlockKind::Text => {
@@ -1401,7 +1479,7 @@ fn wrappers(m: &Marks) -> Vec<(String, &'static str)> {
     if let Some(id) = &m.comment {
         w.push((format!("<comment id=\"{}\">", esc_attr(id)), "</comment>"));
     }
-    if m.text_color.is_some() || m.bg_color.is_some() || m.size.is_some() || m.font.is_some() || m.color_hex.is_some() || m.vert.is_some() || m.tracked.is_some() {
+    if m.text_color.is_some() || m.bg_color.is_some() || m.size.is_some() || m.font.is_some() || m.color_hex.is_some() || m.vert.is_some() || m.tracked.is_some() || m.format_revision.is_some() {
         let mut open = "<span".to_string();
         if let Some(c) = &m.text_color {
             open.push_str(&format!(" text-color=\"{}\"", esc_attr(&c.0)));
@@ -1435,6 +1513,20 @@ fn wrappers(m: &Marks) -> Vec<(String, &'static str)> {
             if !t.date.is_empty() {
                 open.push_str(&format!(" track-date=\"{}\"", esc_attr(&t.date)));
             }
+        }
+        if let Some(r) = &m.format_revision {
+            open.push_str(" format-track=\"true\"");
+            open.push_str(&revision_metadata_attrs("format", &r.metadata));
+            let p = &r.previous;
+            for (name, value) in [("bold", p.bold), ("italic", p.italic), ("underline", p.underline), ("strike", p.strike), ("code", p.code)] {
+                if value { open.push_str(&format!(" format-old-{name}=\"true\"")); }
+            }
+            if let Some(c) = &p.text_color { open.push_str(&format!(" format-old-text-color=\"{}\"", esc_attr(&c.0))); }
+            if let Some(c) = &p.bg_color { open.push_str(&format!(" format-old-bg-color=\"{}\"", esc_attr(&c.0))); }
+            if let Some(v) = p.size { open.push_str(&format!(" format-old-size=\"{}\"", fmt_num(v))); }
+            if let Some(v) = &p.font { open.push_str(&format!(" format-old-font=\"{}\"", esc_attr(v))); }
+            if let Some(v) = p.color_hex { open.push_str(&format!(" format-old-color=\"#{v:06X}\"")); }
+            if let Some(v) = p.vert { open.push_str(match v { Vert::Superscript => " format-old-vert=\"sup\"", Vert::Subscript => " format-old-vert=\"sub\"" }); }
         }
         open.push('>');
         w.push((open, "</span>"));
@@ -1622,6 +1714,33 @@ mod tests {
         assert_eq!(reopened.tracking, core.doc.tracking);
         let metadata: Vec<_> = reopened.blocks[0].text.spans().filter_map(|(_, m)| m.tracked.clone()).collect();
         assert_eq!(metadata, expected);
+        assert_eq!(serialize(&reopened), xml);
+    }
+
+    #[test]
+    fn format_and_paragraph_mark_revisions_round_trip_through_docxml() {
+        let mut block = Block::text("");
+        let mut marks = Marks { bold: true, ..Default::default() };
+        marks.format_revision = Some(RunFormatRevision {
+            metadata: RevisionMetadata { id: "run-1".into(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() },
+            previous: Box::new(Marks { italic: true, ..Default::default() }),
+        });
+        block.text.push("🙂", marks);
+        block.align = Align::Center;
+        block.paragraph_format_revision = Some(ParagraphFormatRevision {
+            metadata: RevisionMetadata { id: "paragraph-1".into(), author: "Ada".into(), date: "2026-01-01T00:00:01Z".into() },
+            previous: ParagraphFormat::default(),
+        });
+        block.paragraph_mark = Some(Tracked { kind: TrackKind::Del, id: "mark-1".into(), author: "Ada".into(), date: "2026-01-01T00:00:02Z".into() });
+        let doc = Document { blocks: vec![block], ..Default::default() };
+        let xml = serialize(&doc);
+        let reopened = parse(&xml).unwrap();
+        let paragraph = &reopened.blocks[0];
+        let marks = paragraph.text.spans().next().unwrap().1;
+        assert_eq!(marks.format_revision.as_ref().unwrap().metadata.id, "run-1");
+        assert!(marks.format_revision.as_ref().unwrap().previous.italic);
+        assert_eq!(paragraph.paragraph_format_revision.as_ref().unwrap().metadata.id, "paragraph-1");
+        assert_eq!(paragraph.paragraph_mark.as_ref().unwrap().kind, TrackKind::Del);
         assert_eq!(serialize(&reopened), xml);
     }
 

@@ -20,6 +20,7 @@ pub enum TrackEditError {
     ParagraphBoundary,
     MultilinePaste,
     DifferentAuthorInsertion,
+    DifferentAuthorRevision,
     Object,
     Formatting,
     CodeBlock,
@@ -36,8 +37,9 @@ impl TrackEditError {
             Self::ParagraphBoundary => ("跟踪修订暂不支持硬回车或段落合并", "Tracked changes do not yet support paragraph breaks or merges."),
             Self::MultilinePaste => ("跟踪修订暂不支持多行结构粘贴", "Tracked changes do not yet support multiline structural paste."),
             Self::DifferentAuthorInsertion => ("无法在其他作者的插入修订中编辑；请先接受或拒绝该修订", "Cannot edit inside another author's insertion; accept or reject that change first."),
+            Self::DifferentAuthorRevision => ("无法覆盖其他作者的修订；请先接受或拒绝该修订", "Cannot overwrite another author's revision; accept or reject it first."),
             Self::Object => ("跟踪修订暂不支持行内对象修改", "Tracked changes do not yet support inline-object edits."),
-            Self::Formatting => ("跟踪修订暂不支持格式修改；请关闭跟踪后操作", "Formatting edits are not tracked; turn tracking off to make this change."),
+            Self::Formatting => ("此格式更改无法作为跟踪修订保真保存；请关闭跟踪后操作", "This formatting change cannot be preserved as a tracked revision; turn tracking off to apply it."),
             Self::CodeBlock => ("代码块内的修订跟踪暂不支持", "Tracked editing is unsupported inside code blocks."),
             Self::Structure => ("跟踪修订暂不支持结构或对象修改；请关闭跟踪后操作", "Structural and object edits are not tracked; turn tracking off to make this change."),
             Self::HeaderFooter => ("跟踪修订暂不支持页眉或页脚修改；请关闭跟踪后操作", "Header and footer edits are not tracked; turn tracking off to make this change."),
@@ -61,11 +63,16 @@ fn tracked_ids(doc: &Document) -> HashSet<String> {
             if let Some(id) = run.marks.tracked.as_ref().and_then(|t| track_id_key(&t.id)) {
                 ids.insert(id);
             }
+            if let Some(id) = run.marks.format_revision.as_ref().and_then(|r| track_id_key(&r.metadata.id)) {
+                ids.insert(id);
+            }
         }
     }
     fn scan_blocks(blocks: &[Block], ids: &mut HashSet<String>) {
         for block in blocks {
             scan_text(&block.text, ids);
+            if let Some(id) = block.paragraph_format_revision.as_ref().and_then(|r| track_id_key(&r.metadata.id)) { ids.insert(id); }
+            if let Some(id) = block.paragraph_mark.as_ref().and_then(|r| track_id_key(&r.id)) { ids.insert(id); }
             scan_blocks(&block.children, ids);
             if let BlockKind::Table(table) = &block.kind {
                 for cell in table.rows.iter().flatten() {
@@ -106,11 +113,94 @@ fn marks_at_char(text: &RichText, offset: usize) -> Marks {
         .map(|(_, marks)| marks.clone()).unwrap_or_default()
 }
 
+fn formatting_snapshot(marks: &Marks) -> Marks {
+    let mut snapshot = marks.clone();
+    snapshot.tracked = None;
+    snapshot.format_revision = None;
+    snapshot.comment = None;
+    snapshot.inline = None;
+    snapshot.link = None;
+    snapshot
+}
+
+fn track_format_mutation(marks: &mut Marks, metadata: Option<&crate::model::RevisionMetadata>, mutate: &impl Fn(&mut Marks)) {
+    let old = marks.format_revision.as_ref().map(|r| (*r.previous).clone()).unwrap_or_else(|| formatting_snapshot(marks));
+    let existing = marks.format_revision.as_ref().map(|r| r.metadata.clone());
+    let mut updated = marks.clone();
+    mutate(&mut updated);
+    let current = formatting_snapshot(&updated);
+    if existing.is_none() && current == formatting_snapshot(marks) { return; }
+    if current == old {
+        updated.format_revision = None;
+    } else if let Some(metadata) = existing.or_else(|| metadata.cloned()) {
+        updated.format_revision = Some(crate::model::RunFormatRevision { metadata, previous: Box::new(old) });
+    }
+    *marks = updated;
+}
+
+fn marks_metadata_equal(left: &Marks, right: &Marks) -> bool {
+    let mut left = left.clone();
+    let mut right = right.clone();
+    for marks in [&mut left, &mut right] {
+        marks.bold = false;
+        marks.italic = false;
+        marks.underline = false;
+        marks.strike = false;
+        marks.code = false;
+        marks.text_color = None;
+        marks.bg_color = None;
+        marks.size = None;
+        marks.font = None;
+        marks.color_hex = None;
+        marks.vert = None;
+    }
+    left == right
+}
+
+fn tracked_run_format_reopenable(marks: &Marks) -> bool {
+    let font_supported = marks.font.as_ref().is_none_or(|font| {
+        let font = font.to_lowercase();
+        !font.trim().is_empty() && !font.contains("mono") && !font.contains("consolas") && !font.contains("courier")
+    });
+    let size_supported = marks.size.is_none_or(|size| {
+        let half_points = size * 2.;
+        size.is_finite() && (1. ..=400.).contains(&size) && half_points.is_finite() && (half_points - half_points.round()).abs() < 0.0001
+    });
+    let bg_supported = marks.bg_color.as_ref().is_none_or(|name| {
+        crate::palette::bg_color(&name.0).is_some_and(|color| (color.r, color.g, color.b) != (242, 243, 245))
+    });
+    marks.color_hex.is_none_or(|color| color <= 0x00ff_ffff)
+        && !(marks.color_hex.is_some() && marks.text_color.is_some())
+        && marks.text_color.as_ref().is_none_or(|name| crate::palette::text_color(&name.0).is_some())
+        && font_supported && size_supported && bg_supported
+}
+
+fn tracked_paragraph_format_reopenable(format: &crate::model::ParagraphFormat) -> bool {
+    fn units(value: f32, scale: f32) -> bool {
+        let scaled = value * scale;
+        value.is_finite() && value >= 0. && scaled.is_finite() && scaled <= 31_680. && (scaled - scaled.round()).abs() < 0.001
+    }
+    let p = format.para;
+    [p.indent_first, p.indent_left, p.indent_right, p.space_before, p.space_after].into_iter().all(|value| units(value, 15.))
+        && units(p.line_spacing, 240.)
+        && format.bg.as_ref().is_none_or(|name| crate::palette::bg_swatch(&name.0).is_some())
+}
+
+fn block_has_inline_object(block: &Block) -> bool {
+    block.text.text.contains('\u{FFFC}') || block.text.spans().any(|(_, marks)| marks.inline.is_some())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pos {
     pub block: BlockId,
     pub offset: usize,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReviewKind { Text, RunFormat, ParagraphFormat, ParagraphMark }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewTarget { pub position: Pos, pub kind: ReviewKind, pub id: String }
 
 impl Pos {
     pub fn new(block: BlockId, offset: usize) -> Self {
@@ -1303,6 +1393,7 @@ impl Core {
         }
         let mut inserted_marks = self.pending_marks.clone().unwrap_or(insertion_marks);
         inserted_marks.tracked = None;
+        inserted_marks.format_revision = None;
         inserted_marks.inline = None;
         if self.is_code(id) {
             inserted_marks = Marks::default();
@@ -1367,6 +1458,7 @@ impl Core {
         };
         let mut marks = marks;
         marks.tracked = None;
+        marks.format_revision = None;
         let marks = if self.is_code(p.block) || p.block == TITLE { Marks::default() } else { marks };
         if let Some(t) = self.text_mut(p.block) {
             t.insert_plain(p.offset, s, marks);
@@ -1395,6 +1487,7 @@ impl Core {
         let marks = self.text_of(id).map(|t| t.marks_at(range.start)).unwrap_or_default();
         let mut marks = self.pending_marks.take().unwrap_or(marks);
         marks.tracked = None;
+        marks.format_revision = None;
         let marks = if self.is_code(id) || id == TITLE { Marks::default() } else { marks };
         if let Some(t) = self.text_mut(id) {
             let mut ins = RichText::default();
@@ -1514,6 +1607,8 @@ impl Core {
     pub fn review_all(&mut self, accept: bool) -> usize {
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
+        let saved_batch = self.batch_active;
+        self.batch_active = true;
         let mut n = 0;
         for id in self.text_block_ids() {
             let Some(t) = self.text_of(id).cloned() else { continue };
@@ -1521,16 +1616,26 @@ impl Core {
             let mut changed = false;
             for (r, m) in t.spans() {
                 let seg = &t.text[r];
-                match m.tracked.as_ref().map(|t| t.kind) {
-                    Some(crate::model::TrackKind::Del) if accept => changed = true, // drop the deleted text
-                    Some(crate::model::TrackKind::Ins) if !accept => changed = true, // drop the inserted text
-                    Some(_) => {
-                        let mut m = m.clone();
-                        m.tracked = None;
-                        out.push(seg, m);
+                let mut marks = m.clone();
+                let drop = match marks.tracked.as_ref().map(|t| t.kind) {
+                    Some(TrackKind::Del) if accept => { changed = true; true }
+                    Some(TrackKind::Ins) if !accept => { changed = true; true }
+                    Some(_) => { marks.tracked = None; changed = true; false }
+                    None => false,
+                };
+                if !drop {
+                    if let Some(revision) = marks.format_revision.take() {
+                        if !accept {
+                            let mut previous = *revision.previous;
+                            previous.tracked = marks.tracked.clone();
+                            previous.comment = marks.comment.clone();
+                            previous.inline = marks.inline.clone();
+                            previous.link = marks.link.clone();
+                            marks = previous;
+                        }
                         changed = true;
                     }
-                    None => out.push(seg, m.clone()),
+                    out.push(seg, marks);
                 }
             }
             if changed {
@@ -1540,6 +1645,16 @@ impl Core {
                 }
             }
         }
+        let mut structural = Vec::new();
+        for id in self.text_block_ids() {
+            if let Some(b) = self.block(id) {
+                if let Some(r) = &b.paragraph_format_revision { structural.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphFormat, id: r.metadata.id.clone() }); }
+                if let Some(r) = &b.paragraph_mark { structural.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphMark, id: r.id.clone() }); }
+            }
+        }
+        structural.sort_by_key(|target| match target.kind { ReviewKind::ParagraphFormat => 0, ReviewKind::ParagraphMark => 1, _ => 2 });
+        for target in structural { if self.review_target(&target, accept) { n += 1; } }
+        self.batch_active = saved_batch;
         if n > 0 {
             self.fix_selection();
         }
@@ -1557,42 +1672,197 @@ impl Core {
     /// set, else the contiguous same-kind range). Keeps caret sane via
     /// fix_selection.
     pub fn review_at(&mut self, p: Pos, accept: bool) -> bool {
-        let Some(t) = self.text_of(p.block).cloned() else { return false };
-        let Some((_, m0)) = t.spans().find(|(r, _)| r.start <= p.offset && p.offset < r.end) else { return false };
-        let Some(tr) = m0.tracked.clone() else { return false };
-        self.checkpoint(EditKind::Other);
-        self.break_coalescing();
-        // The same change: matching w:id when present, else every tracked
-        // span of the same kind in this paragraph (no-id import writes only
-        // put contiguous runs under one change anyway).
-        let mut out = RichText::default();
-        for (r, m) in t.spans() {
-            let same = m.tracked.as_ref().is_some_and(|o| {
-                if !tr.id.is_empty() && !o.id.is_empty() { o.id == tr.id && o.kind == tr.kind } else { o.kind == tr.kind }
-            });
-            let seg = &t.text[r.clone()];
-            match (m.tracked.as_ref().map(|t| t.kind), same) {
-                (Some(crate::model::TrackKind::Del), true) if accept => {}
-                (Some(crate::model::TrackKind::Ins), true) if !accept => {}
-                (_, true) => {
-                    let mut m = m.clone();
-                    m.tracked = None;
-                    out.push(seg, m);
-                }
-                _ => out.push(seg, m.clone()),
+        self.review_target_at(p, None).is_some_and(|target| self.review_target(&target, accept))
+    }
+
+    pub fn review_target_at(&self, p: Pos, kind: Option<ReviewKind>) -> Option<ReviewTarget> {
+        if let Some(text) = self.text_of(p.block)
+            && let Some((range, marks)) = text.spans().find(|(r, _)| r.start <= p.offset && p.offset < r.end)
+        {
+            if kind.is_none_or(|kind| kind == ReviewKind::Text)
+                && let Some(revision) = &marks.tracked
+            {
+                return Some(ReviewTarget { position: Pos::new(p.block, range.start), kind: ReviewKind::Text, id: revision.id.clone() });
+            }
+            if kind.is_none_or(|kind| kind == ReviewKind::RunFormat)
+                && let Some(revision) = &marks.format_revision
+            {
+                return Some(ReviewTarget { position: Pos::new(p.block, range.start), kind: ReviewKind::RunFormat, id: revision.metadata.id.clone() });
             }
         }
-        if let Some(t) = self.text_mut(p.block) {
-            *t = out;
+        let block = self.block(p.block)?;
+        if kind.is_none_or(|kind| kind == ReviewKind::ParagraphFormat)
+            && let Some(revision) = &block.paragraph_format_revision
+        {
+            return Some(ReviewTarget { position: Pos::new(p.block, 0), kind: ReviewKind::ParagraphFormat, id: revision.metadata.id.clone() });
         }
-        self.fix_selection();
-        true
+        if kind.is_none_or(|kind| kind == ReviewKind::ParagraphMark)
+            && let Some(revision) = &block.paragraph_mark
+        {
+            return Some(ReviewTarget { position: Pos::new(p.block, 0), kind: ReviewKind::ParagraphMark, id: revision.id.clone() });
+        }
+        None
+    }
+
+    pub fn review_at_kind(&mut self, p: Pos, kind: ReviewKind, accept: bool) -> bool {
+        self.review_target_at(p, Some(kind)).is_some_and(|target| self.review_target(&target, accept))
+    }
+
+    pub fn review_by_id(&mut self, kind: ReviewKind, id: &str, accept: bool) -> bool {
+        if id.is_empty() { return false; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        self.review_by_id_inner(kind, id, accept)
+    }
+
+    pub fn review_target(&mut self, target: &ReviewTarget, accept: bool) -> bool {
+        if !target.id.is_empty() { return self.review_by_id(target.kind, &target.id, accept); }
+        let batch = self.batch_active;
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        self.batch_active = true;
+        let changed = self.review_by_id_checkpointed(target.kind, "", accept, Some(target.position));
+        self.batch_active = batch;
+        changed
+    }
+
+    fn review_by_id_inner(&mut self, kind: ReviewKind, id: &str, accept: bool) -> bool {
+        if id.is_empty() { return false; }
+        let batch = self.batch_active;
+        self.batch_active = true;
+        let changed = self.review_by_id_checkpointed(kind, id, accept, None);
+        self.batch_active = batch;
+        changed
+    }
+
+    fn review_by_id_checkpointed(&mut self, kind: ReviewKind, id: &str, accept: bool, position: Option<Pos>) -> bool {
+        if id.is_empty() && position.is_none() { return false; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let mut changed = false;
+        match kind {
+            ReviewKind::Text => for block in self.text_block_ids() {
+                if position.is_some_and(|position| position.block != block) { continue; }
+                let Some(text) = self.text_of(block).cloned() else { continue };
+                let mut out = RichText::default();
+                let mut local = false;
+                for (range, marks) in text.spans() {
+                    let mut marks = marks.clone();
+                    let target = marks.tracked.as_ref().is_some_and(|revision| revision.id == id)
+                        && position.is_none_or(|position| range.start <= position.offset && position.offset < range.end);
+                    if target {
+                        let drop = matches!(marks.tracked.as_ref().map(|revision| revision.kind), Some(TrackKind::Del) if accept)
+                            || matches!(marks.tracked.as_ref().map(|revision| revision.kind), Some(TrackKind::Ins) if !accept);
+                        if drop { changed = true; local = true; continue; }
+                        marks.tracked = None;
+                        local = true;
+                    }
+                    out.push(&text.text[range], marks);
+                }
+                if local { if let Some(current) = self.text_mut(block) { *current = out; } changed = true; }
+            },
+            ReviewKind::RunFormat => for block in self.text_block_ids() {
+                if position.is_some_and(|position| position.block != block) { continue; }
+                let Some(text) = self.text_of(block).cloned() else { continue };
+                let mut out = RichText::default();
+                let mut local = false;
+                for (range, marks) in text.spans() {
+                    let mut marks = marks.clone();
+                    if marks.format_revision.as_ref().is_some_and(|r| r.metadata.id == id)
+                        && position.is_none_or(|position| range.start <= position.offset && position.offset < range.end)
+                    {
+                        if !accept {
+                            let revision = marks.format_revision.take().unwrap();
+                            let mut previous = *revision.previous;
+                            previous.tracked = marks.tracked.clone();
+                            previous.comment = marks.comment.clone();
+                            previous.inline = marks.inline.clone();
+                            previous.link = marks.link.clone();
+                            marks = previous;
+                        } else { marks.format_revision = None; }
+                        local = true;
+                    }
+                    out.push(&text.text[range], marks);
+                }
+                if local { if let Some(current) = self.text_mut(block) { *current = out; } changed = true; }
+            },
+            ReviewKind::ParagraphFormat => {
+                let blocks = self.text_block_ids();
+                for block in blocks {
+                    if position.is_some_and(|position| position.block != block) { continue; }
+                    if let Some(b) = self.block_mut(block)
+                        && b.paragraph_format_revision.as_ref().is_some_and(|r| r.metadata.id == id)
+                    {
+                        if !accept {
+                            let previous = b.paragraph_format_revision.as_ref().unwrap().previous.clone();
+                            b.align = previous.align;
+                            b.bg = previous.bg;
+                            b.para = previous.para;
+                        }
+                        b.paragraph_format_revision = None;
+                        changed = true;
+                    }
+                }
+            }
+            ReviewKind::ParagraphMark => {
+                let mut owners: Vec<_> = self.text_block_ids().into_iter().filter(|block| {
+                    position.is_none_or(|position| position.block == *block)
+                        && self.block(*block).and_then(|b| b.paragraph_mark.as_ref()).is_some_and(|r| r.id == id)
+                }).collect();
+                let units = self.units();
+                owners.sort_by_key(|block| self.unit_index(&units, *block).unwrap_or(0));
+                let owner_set: HashSet<_> = owners.iter().copied().collect();
+                let safe = owners.iter().filter(|left| {
+                    self.block(**left).and_then(|b| b.paragraph_mark.as_ref()).is_some_and(|mark| {
+                        (mark.kind == TrackKind::Ins && !accept) || (mark.kind == TrackKind::Del && accept)
+                    })
+                }).all(|left| {
+                    let Some(i) = self.unit_index(&units, *left) else { return false };
+                    let Some(right) = units.get(i + 1).copied() else { return false };
+                    units[i].scope == right.scope
+                        && self.block(*left).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.children.is_empty())
+                        && self.block(right.id).is_some_and(|b| {
+                            matches!(b.kind, BlockKind::Text) && b.children.is_empty()
+                                && b.paragraph_format_revision.is_none()
+                                && b.paragraph_mark.as_ref().is_none_or(|mark| mark.id == id && owner_set.contains(&right.id))
+                        })
+                });
+                if safe {
+                    owners.reverse();
+                    for left in owners {
+                        let Some(mark) = self.block(left).and_then(|b| b.paragraph_mark.clone()) else { continue };
+                        let join = (mark.kind == TrackKind::Ins && !accept) || (mark.kind == TrackKind::Del && accept);
+                        if join {
+                            let units = self.units();
+                            if let Some(i) = self.unit_index(&units, left)
+                                && let Some(right) = units.get(i + 1).copied()
+                            {
+                                let text = self.text_of(right.id).cloned().unwrap_or_default();
+                                let at = self.len_of(left);
+                                if let Some(b) = self.block_mut(left) { b.paragraph_mark = None; }
+                                if let Some(t) = self.text_mut(left) { t.append(&text); }
+                                self.remove_subtree(right.id);
+                                self.normalize();
+                                self.sel = Selection::caret(Pos::new(left, at));
+                                changed = true;
+                            }
+                        } else if let Some(b) = self.block_mut(left) {
+                            b.paragraph_mark = None;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed { self.fix_selection(); }
+        changed
     }
 
     /// Any tracked change left in the doc (toolbar badge / accept-all state).
     pub fn has_tracked(&self) -> bool {
         self.text_block_ids().iter().any(|id| {
-            self.text_of(*id).is_some_and(|t| t.spans().any(|(_, m)| m.tracked.is_some()))
+            self.text_of(*id).is_some_and(|t| t.spans().any(|(_, m)| m.tracked.is_some() || m.format_revision.is_some()))
+                || self.block(*id).is_some_and(|b| b.paragraph_mark.is_some() || b.paragraph_format_revision.is_some())
         })
     }
 
@@ -1602,6 +1872,8 @@ impl Core {
     pub fn review_range(&mut self, from: Pos, to: Pos, accept: bool) -> usize {
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
+        let saved_batch = self.batch_active;
+        self.batch_active = true;
         let saved = self.sel;
         self.sel = Selection { anchor: from, head: to };
         let units = self.units();
@@ -1614,17 +1886,25 @@ impl Core {
             for (r, m) in t.spans() {
                 let hits = r.start < sel_r.end && sel_r.start < r.end;
                 let seg = &t.text[r];
-                match (hits, m.tracked.as_ref().map(|t| t.kind)) {
-                    (true, Some(crate::model::TrackKind::Del)) if accept => changed = true,
-                    (true, Some(crate::model::TrackKind::Ins)) if !accept => changed = true,
-                    (true, Some(_)) => {
-                        let mut m = m.clone();
-                        m.tracked = None;
-                        out.push(seg, m);
-                        changed = true;
-                    }
-                    _ => out.push(seg, m.clone()),
+                let tracked = m.tracked.as_ref();
+                if hits && tracked.is_some_and(|r| (r.kind == TrackKind::Del && accept) || (r.kind == TrackKind::Ins && !accept)) {
+                    changed = true;
+                    continue;
                 }
+                let mut marks = m.clone();
+                if hits && tracked.is_some() { marks.tracked = None; changed = true; }
+                if hits && let Some(revision) = marks.format_revision.take() {
+                    if !accept {
+                        let mut previous = *revision.previous;
+                        previous.tracked = marks.tracked.clone();
+                        previous.comment = marks.comment.clone();
+                        previous.inline = marks.inline.clone();
+                        previous.link = marks.link.clone();
+                        marks = previous;
+                    }
+                    changed = true;
+                }
+                out.push(seg, marks);
             }
             if changed {
                 n += 1;
@@ -1633,9 +1913,29 @@ impl Core {
                 }
             }
         }
+        let mut structural: Vec<_> = self.text_block_ids().into_iter().filter_map(|id| {
+            self.range_in(id, &units)?;
+            let block = self.block(id)?;
+            let mut revisions = vec![];
+            if let Some(revision) = &block.paragraph_format_revision { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphFormat, id: revision.metadata.id.clone() }); }
+            if let Some(revision) = &block.paragraph_mark { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphMark, id: revision.id.clone() }); }
+            Some(revisions)
+        }).flatten().collect();
+        structural.sort_by_key(|target| match target.kind { ReviewKind::ParagraphFormat => 0, ReviewKind::ParagraphMark => 1, _ => 2 });
+        for target in structural { if self.review_target(&target, accept) { n += 1; } }
+        let reviewed_selection = self.sel;
+        self.batch_active = saved_batch;
         self.sel = saved;
         if n > 0 {
             self.fix_selection();
+            if self.cell_sel.is_none() {
+                let units = self.units();
+                let scope = |id| units.iter().find(|unit| unit.id == id).map(|unit| unit.scope);
+                if scope(self.sel.anchor.block) != scope(self.sel.head.block) {
+                    self.sel = reviewed_selection;
+                    self.fix_selection();
+                }
+            }
         }
         n
     }
@@ -1644,34 +1944,47 @@ impl Core {
     /// document order, wrapping at both ends. Returns the Pos the caret
     /// should land on (the start of the span).
     pub fn next_tracked(&self, p: Pos, forward: bool) -> Option<Pos> {
+        self.next_review(p, None, forward).map(|target| target.position)
+    }
+
+    pub fn next_review(&self, p: Pos, current: Option<&ReviewTarget>, forward: bool) -> Option<ReviewTarget> {
         let ids = self.text_block_ids();
-        let mut out: Vec<(usize, usize)> = vec![];
-        for (bi, id) in ids.iter().enumerate() {
+        let mut out = vec![];
+        let mut seen = HashSet::default();
+        let mut add = |position: Pos, kind: ReviewKind, id: &str| {
+            let key = if id.is_empty() { (kind, id.to_string(), position.block, position.offset) } else { (kind, id.to_string(), BlockId(0), 0) };
+            if seen.insert(key) { out.push(ReviewTarget { position, kind, id: id.to_string() }); }
+        };
+        for id in &ids {
             if let Some(t) = self.text_of(*id) {
                 for (r, m) in t.spans() {
-                    if m.tracked.is_some() {
-                        out.push((bi, r.start));
-                    }
+                    if let Some(revision) = &m.tracked { add(Pos::new(*id, r.start), ReviewKind::Text, &revision.id); }
+                    if let Some(revision) = &m.format_revision { add(Pos::new(*id, r.start), ReviewKind::RunFormat, &revision.metadata.id); }
+                }
+                if let Some(revision) = self.block(*id).and_then(|b| b.paragraph_format_revision.as_ref()) {
+                    add(Pos::new(*id, 0), ReviewKind::ParagraphFormat, &revision.metadata.id);
+                }
+                if let Some(revision) = self.block(*id).and_then(|b| b.paragraph_mark.as_ref()) {
+                    add(Pos::new(*id, 0), ReviewKind::ParagraphMark, &revision.id);
                 }
             }
         }
         if out.is_empty() {
             return None;
         }
+        if let Some(current_index) = current.and_then(|target| out.iter().position(|candidate| candidate == target)) {
+            let next = if forward { (current_index + 1) % out.len() } else { (current_index + out.len() - 1) % out.len() };
+            return Some(out[next].clone());
+        }
         let pi = ids.iter().position(|id| *id == p.block).unwrap_or(0);
+        let pos_key = |target: &ReviewTarget| (ids.iter().position(|id| *id == target.position.block).unwrap_or(0), target.position.offset);
+        let at = (pi, p.offset);
         let next = if forward {
-            out.iter()
-                .find(|(bi, off)| *bi > pi || (*bi == pi && *off > p.offset))
-                .copied()
-                .unwrap_or(out[0])
+            out.iter().position(|target| pos_key(target) >= at).unwrap_or(0)
         } else {
-            out.iter()
-                .rev()
-                .find(|(bi, off)| *bi < pi || (*bi == pi && *off < p.offset))
-                .copied()
-                .unwrap_or(*out.last().unwrap())
+            out.iter().rposition(|target| pos_key(target) <= at).unwrap_or(out.len() - 1)
         };
-        Some(Pos::new(ids[next.0], next.1))
+        Some(out[next].clone())
     }
 
     // ---------- 分节符 ----------
@@ -1984,7 +2297,7 @@ impl Core {
     /// Enter.
     pub fn enter(&mut self) {
         if self.doc.tracking.enabled {
-            self.reject_track_edit(TrackEditError::ParagraphBoundary);
+            self.tracked_split_paragraph();
             return;
         }
         self.checkpoint(EditKind::Other);
@@ -2104,6 +2417,64 @@ impl Core {
         self.sel = Selection::caret(Pos::new(nid, 0));
     }
 
+    fn tracked_split_paragraph(&mut self) {
+        if !self.sel.is_collapsed() || self.block_sel.is_some() || self.cell_sel.is_some() {
+            self.reject_track_edit(TrackEditError::Structure);
+            return;
+        }
+        let p = self.sel.head;
+        let Some(block) = self.block(p.block).cloned() else { self.reject_track_edit(TrackEditError::Structure); return };
+        if p.block == TITLE || !matches!(block.kind, BlockKind::Text) || !block.children.is_empty() || self.is_code(p.block) {
+            self.reject_track_edit(TrackEditError::Structure);
+            return;
+        }
+        if block.paragraph_mark.is_some() || block.paragraph_format_revision.is_some() || self.previous_sibling_has_paragraph_mark(p.block)
+            || block_has_inline_object(&block)
+            || block.text.spans().any(|(_, marks)| marks.tracked.is_some())
+        { self.reject_track_edit(TrackEditError::ParagraphBoundary); return; }
+        let Some(id) = self.allocate_track_id() else { self.reject_track_edit(TrackEditError::Structure); return };
+        let mark = self.track_metadata(TrackKind::Ins, id);
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let tail = self.text_mut(p.block).unwrap().split_off(p.offset.min(block.text.len()));
+        let mut next = Block::new(BlockKind::Text, tail);
+        next.align = block.align;
+        next.bg = block.bg.clone();
+        next.para = block.para;
+        let path = self.path(p.block).unwrap();
+        let Some((list, index)) = container_mut(&mut self.doc.blocks, &path) else { self.reject_track_edit(TrackEditError::Structure); return };
+        let next_id = next.id;
+        list.insert(index + 1, next);
+        self.block_mut(p.block).unwrap().paragraph_mark = Some(mark);
+        self.sel = Selection::caret(Pos::new(next_id, 0));
+    }
+
+    fn previous_sibling_has_paragraph_mark(&self, id: BlockId) -> bool {
+        self.path(id).and_then(|path| siblings_at(&self.doc.blocks, &path).map(|(siblings, index)| {
+            index > 0 && siblings[index - 1].paragraph_mark.is_some()
+        })).unwrap_or(false)
+    }
+
+    fn tracked_delete_boundary(&mut self, left: BlockId, right: BlockId) -> bool {
+        let us = self.units();
+        let (Some(li), Some(ri)) = (self.unit_index(&us, left), self.unit_index(&us, right)) else { return false };
+        let (Some(l), Some(r)) = (self.block(left).cloned(), self.block(right).cloned()) else { return false };
+        if ri != li + 1 || us[li].scope != us[ri].scope || !matches!(l.kind, BlockKind::Text) || !matches!(r.kind, BlockKind::Text)
+            || !l.children.is_empty() || !r.children.is_empty() || self.is_code(left) || self.is_code(right)
+            || l.align != r.align || l.bg != r.bg || l.para != r.para
+            || l.paragraph_mark.is_some() || r.paragraph_mark.is_some()
+            || self.previous_sibling_has_paragraph_mark(left) || block_has_inline_object(&l) || block_has_inline_object(&r)
+            || l.paragraph_format_revision.is_some() || r.paragraph_format_revision.is_some()
+            || l.text.spans().chain(r.text.spans()).any(|(_, marks)| marks.tracked.is_some())
+        { return false; }
+        let Some(id) = self.allocate_track_id() else { return false };
+        let mark = self.track_metadata(TrackKind::Del, id);
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if let Some(block) = self.block_mut(left) { block.paragraph_mark = Some(mark); }
+        true
+    }
+
     fn parent_is_text_block(&self, id: BlockId) -> bool {
         self.parent_of(id).is_some_and(|p| p.kind.has_text())
     }
@@ -2134,6 +2505,11 @@ impl Core {
                 return;
             }
             if p.offset == 0 {
+                let units = self.units();
+                if let Some(i) = self.unit_index(&units, p.block).filter(|i| *i > 0)
+                    && units[i - 1].scope == units[i].scope
+                    && self.tracked_delete_boundary(units[i - 1].id, p.block)
+                { return; }
                 self.reject_track_edit(TrackEditError::ParagraphBoundary);
             }
             return;
@@ -2309,6 +2685,12 @@ impl Core {
                 self.tracked_replace_range(p.block, start..next, "", EditKind::Delete);
                 return;
             }
+            let units = self.units();
+            if let Some(i) = self.unit_index(&units, p.block)
+                && let Some(next) = units.get(i + 1)
+                && units[i].scope == next.scope
+                && self.tracked_delete_boundary(p.block, next.id)
+            { return; }
             self.reject_track_edit(TrackEditError::ParagraphBoundary);
             return;
         }
@@ -2712,7 +3094,10 @@ impl Core {
     }
 
     pub fn set_align(&mut self, ids: &[BlockId], align: Align) {
-        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
+        if self.doc.tracking.enabled {
+            self.update_paragraph_format(ids, move |format| format.align = align);
+            return;
+        }
         self.checkpoint(EditKind::Other);
         for id in ids {
             if let Some(b) = self.block_mut(*id) {
@@ -2731,13 +3116,95 @@ impl Core {
     }
 
     pub fn set_block_bg(&mut self, ids: &[BlockId], bg: Option<ColorName>) {
-        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
+        if self.doc.tracking.enabled {
+            self.update_paragraph_format(ids, move |format| format.bg = bg.clone());
+            return;
+        }
         self.checkpoint(EditKind::Other);
         for id in ids {
             if let Some(b) = self.block_mut(*id)
                 && b.kind.takes_bg()
             {
                 b.bg = bg.clone();
+            }
+        }
+    }
+
+    pub fn update_paragraph(&mut self, ids: &[BlockId], update: impl Fn(&mut Paragraph) + Copy) {
+        if self.doc.tracking.enabled {
+            self.update_paragraph_format(ids, move |format| update(&mut format.para));
+            return;
+        }
+        self.checkpoint(EditKind::Other);
+        for id in ids {
+            let Some(block) = self.block(*id).cloned() else { continue };
+            let mut para = block.para;
+            update(&mut para);
+            if para == block.para { continue; }
+            if let Some(block) = self.block_mut(*id) {
+                block.para = para;
+            }
+        }
+    }
+
+    pub fn update_paragraph_format(&mut self, ids: &[BlockId], update: impl Fn(&mut crate::model::ParagraphFormat)) {
+        let tracking = self.doc.tracking.enabled;
+        let author = if self.doc.tracking.author.trim().is_empty() { "Local Author".to_string() } else { self.doc.tracking.author.trim().to_string() };
+        let mut plans = Vec::new();
+        let mut seen = HashSet::default();
+        for id in ids.iter().copied().filter(|id| seen.insert(*id)) {
+            let Some(block) = self.block(id).cloned() else { continue };
+            if tracking {
+                if !matches!(block.kind, BlockKind::Text) || !block.children.is_empty() {
+                    self.reject_track_edit(TrackEditError::Formatting);
+                    return;
+                }
+                if block.paragraph_format_revision.as_ref().is_some_and(|revision| !author.is_empty() && revision.metadata.author != author) {
+                    self.reject_track_edit(TrackEditError::DifferentAuthorRevision);
+                    return;
+                }
+            }
+            let before = crate::model::ParagraphFormat { align: block.align, bg: block.bg.clone(), para: block.para };
+            let mut after = before.clone();
+            update(&mut after);
+            if after == before { continue; }
+            if tracking {
+                if block.paragraph_mark.is_some() || self.previous_sibling_has_paragraph_mark(id) {
+                    self.reject_track_edit(TrackEditError::ParagraphBoundary);
+                    return;
+                }
+                let previous = block.paragraph_format_revision.as_ref().map(|revision| &revision.previous).unwrap_or(&before);
+                if !tracked_paragraph_format_reopenable(&before) || !tracked_paragraph_format_reopenable(previous)
+                    || !tracked_paragraph_format_reopenable(&after)
+                {
+                    self.reject_track_edit(TrackEditError::Formatting);
+                    return;
+                }
+            }
+            let metadata = if let Some(revision) = &block.paragraph_format_revision {
+                Some(revision.metadata.clone())
+            } else if tracking {
+                let Some(id) = self.allocate_track_id() else { self.reject_track_edit(TrackEditError::Structure); return };
+                let tracked = self.track_metadata(TrackKind::Ins, id);
+                Some(crate::model::RevisionMetadata { id: tracked.id, author: tracked.author, date: tracked.date })
+            } else { None };
+            plans.push((id, before, after, metadata));
+        }
+        if plans.is_empty() { return; }
+        self.checkpoint(EditKind::Other);
+        for (id, before, after, metadata) in plans {
+            if let Some(block) = self.block_mut(id) {
+                let previous = block.paragraph_format_revision.as_ref().map(|revision| revision.previous.clone()).unwrap_or(before);
+                block.align = after.align;
+                block.bg = after.bg.clone();
+                block.para = after.para;
+                if after == previous {
+                    block.paragraph_format_revision = None;
+                } else if block.paragraph_format_revision.is_none()
+                    && let Some(metadata) = metadata
+                {
+                    block.paragraph_format_revision = Some(crate::model::ParagraphFormatRevision { metadata, previous });
+                }
             }
         }
     }
@@ -3123,7 +3590,6 @@ impl Core {
     // ---- marks
 
     pub fn toggle_mark(&mut self, get: fn(&Marks) -> bool, set: fn(&mut Marks, bool)) {
-        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
         if self.sel.is_collapsed() {
             let p = self.sel.head;
             let mut m = self.pending_marks.clone().unwrap_or_else(|| self.text_of(p.block).map(|t| t.marks_at(p.offset)).unwrap_or_default());
@@ -3135,7 +3601,7 @@ impl Core {
         let us = self.units();
         let targets: Vec<(BlockId, Range<usize>)> = us
             .iter()
-            .filter(|u| u.text && u.id != TITLE && !self.is_code(u.id))
+            .filter(|u| u.text && u.id != TITLE && (self.doc.tracking.enabled || !self.is_code(u.id)))
             .filter_map(|u| self.range_in(u.id, &us).map(|r| (u.id, r)))
             .filter(|(_, r)| !r.is_empty())
             .collect();
@@ -3143,39 +3609,101 @@ impl Core {
             return;
         }
         let all = targets.iter().all(|(id, r)| self.text_of(*id).unwrap().all_marks(r.clone(), get));
-        self.checkpoint(EditKind::Other);
-        for (id, r) in targets {
-            self.text_mut(id).unwrap().update_marks(r, |m| set(m, !all));
-        }
+        self.apply_mark_ranges(targets, |marks| set(marks, !all));
     }
 
     /// Apply a mark mutation to the selection (colors, links).
-    pub fn apply_marks(&mut self, f: impl Fn(&mut Marks) + Copy) {
-        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
+    pub fn apply_marks(&mut self, f: impl Fn(&mut Marks)) {
         let us = self.units();
         let targets: Vec<(BlockId, Range<usize>)> = us
             .iter()
-            .filter(|u| u.text && u.id != TITLE && !self.is_code(u.id))
+            .filter(|u| u.text && u.id != TITLE && (self.doc.tracking.enabled || !self.is_code(u.id)))
             .filter_map(|u| self.range_in(u.id, &us).map(|r| (u.id, r)))
             .filter(|(_, r)| !r.is_empty())
             .collect();
-        if targets.is_empty() {
-            return;
-        }
-        self.checkpoint(EditKind::Other);
-        for (id, r) in targets {
-            self.text_mut(id).unwrap().update_marks(r, f);
-        }
+        self.apply_mark_ranges(targets, f);
     }
 
     /// Apply to whole blocks (block menu → 颜色).
-    pub fn apply_marks_to_blocks(&mut self, ids: &[BlockId], f: impl Fn(&mut Marks) + Copy) {
-        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
+    pub fn apply_marks_to_blocks(&mut self, ids: &[BlockId], f: impl Fn(&mut Marks)) {
+        let mut seen = HashSet::default();
+        let targets = ids.iter().copied().filter(|id| seen.insert(*id)).filter_map(|id| {
+            let len = self.text_of(id)?.len();
+            (len > 0).then_some((id, 0..len))
+        }).collect();
+        self.apply_mark_ranges(targets, f);
+    }
+
+    fn apply_mark_ranges(&mut self, targets: Vec<(BlockId, Range<usize>)>, f: impl Fn(&mut Marks)) {
+        if targets.is_empty() { return; }
+        let tracking = self.doc.tracking.enabled;
+        let author = if self.doc.tracking.author.trim().is_empty() { "Local Author".to_string() } else { self.doc.tracking.author.trim().to_string() };
+        let mut changed = false;
+        let mut needs_revision = false;
+        let mut failure = None;
+        for (id, range) in &targets {
+            let Some(text) = self.text_of(*id) else { continue };
+            for (span, marks) in text.spans() {
+                if span.start >= range.end || range.start >= span.end { continue; }
+                let mut after = marks.clone();
+                f(&mut after);
+                if &after == marks { continue; }
+                changed = true;
+                if !tracking { continue; }
+                if self.is_code(*id) {
+                    failure = Some(TrackEditError::Formatting);
+                    break;
+                }
+                if !tracked_run_format_reopenable(marks) || !tracked_run_format_reopenable(&after)
+                    || marks.format_revision.as_ref().is_some_and(|revision| !tracked_run_format_reopenable(&revision.previous))
+                {
+                    failure = Some(TrackEditError::Formatting);
+                    break;
+                }
+                if !marks_metadata_equal(marks, &after)
+                    || marks.code || after.code
+                    || marks.inline.is_some() || after.inline.is_some()
+                    || marks.format_revision.as_ref().is_some_and(|revision| revision.previous.code || revision.previous.inline.is_some())
+                {
+                    failure = Some(TrackEditError::Formatting);
+                    break;
+                }
+                if formatting_snapshot(marks) == formatting_snapshot(&after) {
+                    failure = Some(TrackEditError::Formatting);
+                    break;
+                }
+                let own_insertion = marks.tracked.as_ref().is_some_and(|revision| revision.kind == TrackKind::Ins && revision.author == author);
+                if marks.tracked.as_ref().is_some_and(|revision| revision.kind == TrackKind::Del || revision.kind == TrackKind::Ins && !own_insertion)
+                    || own_insertion && marks.format_revision.is_some()
+                {
+                    failure = Some(TrackEditError::DifferentAuthorRevision);
+                    break;
+                }
+                if marks.format_revision.as_ref().is_some_and(|revision| revision.metadata.author != author) {
+                    failure = Some(TrackEditError::DifferentAuthorRevision);
+                    break;
+                }
+                if !own_insertion && marks.format_revision.is_none() { needs_revision = true; }
+            }
+            if failure.is_some() { break; }
+        }
+        if let Some(error) = failure { self.reject_track_edit(error); return; }
+        if !changed { return; }
+        let metadata = if tracking && needs_revision {
+            let Some(id) = self.allocate_track_id() else { self.reject_track_edit(TrackEditError::Structure); return };
+            let revision = self.track_metadata(TrackKind::Ins, id);
+            Some(crate::model::RevisionMetadata { id: revision.id, author: revision.author, date: revision.date })
+        } else { None };
         self.checkpoint(EditKind::Other);
-        for id in ids {
-            if let Some(t) = self.text_mut(*id) {
-                let len = t.len();
-                t.update_marks(0..len, f);
+        for (id, range) in targets {
+            if let Some(text) = self.text_mut(id) {
+                text.update_marks(range, |marks| {
+                    if !tracking || marks.tracked.as_ref().is_some_and(|revision| revision.kind == TrackKind::Ins && revision.author == author) {
+                        f(marks);
+                    } else {
+                        track_format_mutation(marks, metadata.as_ref(), &f);
+                    }
+                });
             }
         }
     }
@@ -3881,6 +4409,17 @@ impl Core {
         if blocks.is_empty() {
             return;
         }
+        fn clear_history(block: &mut Block) {
+            block.text.update_marks(0..block.text.len(), |marks| marks.format_revision = None);
+            block.paragraph_format_revision = None;
+            block.paragraph_mark = None;
+            for child in &mut block.children { clear_history(child); }
+            if let BlockKind::Table(table) = &mut block.kind {
+                for cell in table.rows.iter_mut().flatten() { for child in &mut cell.blocks { clear_history(child); } }
+            }
+        }
+        let mut blocks: Vec<Block> = blocks.iter().map(|b| b.fresh_ids()).collect();
+        for block in &mut blocks { clear_history(block); }
         // One table pasted into a table fills its cells.
         if self.paste_table_matrix(&blocks) {
             return;
@@ -3888,7 +4427,6 @@ impl Core {
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         let p = self.delete_selection_inner();
-        let mut blocks: Vec<Block> = blocks.iter().map(|b| b.fresh_ids()).collect();
         let is_plain = |b: &Block| matches!(b.kind, BlockKind::Text) && b.children.is_empty();
         if p.block == TITLE {
             // Only the first block's text goes into the title; the rest
@@ -5594,5 +6132,649 @@ mod tests {
         let id = c.doc.blocks[0].id;
         assert!(c.review_at(Pos::new(id, 1), false));
         assert_eq!(c.text_of(id).unwrap().text, "");
+    }
+
+    #[test]
+    fn tracked_formatting_coalesces_and_reject_restores_original_marks() {
+        let mut c = tracked_doc(RichText::plain("🙂x"), "Local Author");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, "🙂x".len()) };
+        c.apply_marks(|m| m.bold = true);
+        let revision_id = c.text_of(id).unwrap().spans().next().unwrap().1.format_revision.as_ref().unwrap().metadata.id.clone();
+        c.apply_marks(|m| m.italic = true);
+        let marks = c.text_of(id).unwrap().spans().next().unwrap().1;
+        let revision = marks.format_revision.as_ref().unwrap();
+        assert_eq!(revision.metadata.id, revision_id);
+        assert!(!revision.previous.bold && !revision.previous.italic);
+        assert!(marks.bold && marks.italic);
+        assert!(c.review_by_id(ReviewKind::RunFormat, &revision_id, false));
+        assert!(c.text_of(id).unwrap().spans().all(|(_, m)| !m.bold && !m.italic && m.format_revision.is_none()));
+    }
+
+    #[test]
+    fn tracked_paragraph_format_and_boundary_reviews_restore_or_join() {
+        let mut c = tracked_doc(RichText::plain("A🙂B"), "Local Author");
+        let id = c.doc.blocks[0].id;
+        c.set_align(&[id], Align::Center);
+        let format_id = c.block(id).unwrap().paragraph_format_revision.as_ref().unwrap().metadata.id.clone();
+        c.set_align(&[id], Align::Right);
+        assert_eq!(c.block(id).unwrap().paragraph_format_revision.as_ref().unwrap().metadata.id, format_id);
+        assert_eq!(c.block(id).unwrap().paragraph_format_revision.as_ref().unwrap().previous.align, Align::Left);
+        assert!(c.review_by_id(ReviewKind::ParagraphFormat, &format_id, false));
+        assert_eq!(c.block(id).unwrap().align, Align::Left);
+
+        c.sel = Selection::caret(Pos::new(id, 1));
+        c.enter();
+        let mark_id = c.block(id).unwrap().paragraph_mark.as_ref().unwrap().id.clone();
+        assert_eq!(c.doc.blocks.len(), 2);
+        assert_eq!(c.doc.blocks[0].text.text, "A");
+        assert_eq!(c.doc.blocks[1].text.text, "🙂B");
+        assert!(c.review_by_id(ReviewKind::ParagraphMark, &mark_id, false));
+        assert_eq!(c.doc.blocks.len(), 1);
+        assert_eq!(c.doc.blocks[0].text.text, "A🙂B");
+    }
+
+    #[test]
+    fn tracked_paragraph_formatting_rejects_unsupported_blocks_and_allocation_failure_atomically() {
+        let table = Block::new(BlockKind::Table(Table {
+            col_widths: vec![100.],
+            col_aligns: vec![],
+            header_rows: 0,
+            header_col: false,
+            rows: vec![vec![TableCell::empty()]],
+        }), RichText::default());
+        let id = table.id;
+        let mut c = Core::new(Document {
+            blocks: vec![table],
+            tracking: TrackSettings { enabled: true, author: "Ada".into() },
+            ..Default::default()
+        });
+        let before = c.doc.clone();
+        c.set_align(&[id], Align::Center);
+        assert_eq!(c.doc, before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+        c.set_block_bg(&[id], None);
+        assert_eq!(c.doc, before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+        c.update_paragraph(&[id], |paragraph| paragraph.indent_left = 4.);
+        assert_eq!(c.doc, before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+
+        let mut c = tracked_doc(RichText::plain("x"), "Ada");
+        let id = c.doc.blocks[0].id;
+        c.next_track_id = u64::MAX as u128 + 1;
+        let before = c.doc.clone();
+        c.set_align(&[id], Align::Center);
+        assert_eq!(c.doc, before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::Structure));
+    }
+
+    #[test]
+    fn tracked_paragraph_formatting_reverts_to_original_without_a_phantom_revision() {
+        let mut c = tracked_doc(RichText::plain("x"), "Ada");
+        let id = c.doc.blocks[0].id;
+        c.set_align(&[id], Align::Center);
+        assert!(c.block(id).unwrap().paragraph_format_revision.is_some());
+        c.set_align(&[id], Align::Left);
+        assert_eq!(c.block(id).unwrap().align, Align::Left);
+        assert!(c.block(id).unwrap().paragraph_format_revision.is_none());
+    }
+
+    #[test]
+    fn tracked_paragraph_formatting_rejects_classified_paragraphs_and_unreopenable_ranges() {
+        for kind in [BlockKind::Heading { level: 1, seq_auto: false }, BlockKind::Bullet, BlockKind::Ordered { seq: None }, BlockKind::Todo { done: false }] {
+            let block = Block::new(kind, RichText::plain("x"));
+            let id = block.id;
+            let mut c = Core::new(Document {
+                blocks: vec![block],
+                tracking: TrackSettings { enabled: true, author: "Ada".into() },
+                ..Default::default()
+            });
+            let before = c.doc.clone();
+            c.set_align(&[id], Align::Center);
+            assert_eq!(c.doc, before);
+            assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+        }
+
+        let mut c = tracked_doc(RichText::plain("x"), "Ada");
+        let id = c.doc.blocks[0].id;
+        let before = c.doc.clone();
+        c.update_paragraph(&[id], |paragraph| paragraph.indent_left = 2113.);
+        assert_eq!(c.doc, before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+    }
+
+    #[test]
+    fn tracked_caret_formatting_does_not_leave_format_history_on_inserted_text() {
+        let mut c = tracked_doc(RichText::plain(""), "Local Author");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(id, 0));
+        c.pending_marks = Some(Marks { bold: true, ..Default::default() });
+        c.insert_text("加🙂");
+        let marks = c.text_of(id).unwrap().spans().next().unwrap().1;
+        assert!(marks.bold);
+        assert_eq!(marks.tracked.as_ref().unwrap().kind, TrackKind::Ins);
+        assert!(marks.format_revision.is_none());
+    }
+
+    #[test]
+    fn tracked_formatting_off_preserves_link_only_changes_and_tracking_rejects_metadata_atomically() {
+        let mut c = Core::new(Document { blocks: vec![Block::text("x")], ..Default::default() });
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) };
+        c.apply_marks(|marks| marks.link = Some("https://example.test".into()));
+        assert_eq!(c.text_of(id).unwrap().spans().next().unwrap().1.link.as_deref(), Some("https://example.test"));
+
+        c.set_tracking(true, "Ada");
+        let before = c.text_of(id).unwrap().spans().next().unwrap().1.clone();
+        c.apply_marks(|marks| {
+            marks.bold = true;
+            marks.link = Some("https://other.example".into());
+        });
+        assert_eq!(c.text_of(id).unwrap().spans().next().unwrap().1, &before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+    }
+
+    #[test]
+    fn tracked_formatting_rejects_overlapping_foreign_insertions_and_deletions_for_apply_and_toggle() {
+        fn is_bold(marks: &Marks) -> bool { marks.bold }
+        fn set_bold(marks: &mut Marks, value: bool) { marks.bold = value; }
+
+        for (kind, author) in [(TrackKind::Ins, "Grace"), (TrackKind::Del, "Ada")] {
+            let mut text = RichText::default();
+            text.push("x", Marks { tracked: Some(Tracked { kind, id: "foreign".into(), author: author.into(), date: "2026-01-01T00:00:00Z".into() }), ..Default::default() });
+            let mut c = tracked_doc(text.clone(), "Ada");
+            let id = c.doc.blocks[0].id;
+            c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) };
+            c.apply_marks(|marks| marks.bold = true);
+            assert_eq!(c.text_of(id).unwrap(), &text);
+            assert_eq!(c.take_track_error(), Some(TrackEditError::DifferentAuthorRevision));
+
+            let mut c = tracked_doc(text.clone(), "Ada");
+            let id = c.doc.blocks[0].id;
+            c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) };
+            c.toggle_mark(is_bold, set_bold);
+            assert_eq!(c.text_of(id).unwrap(), &text);
+            assert_eq!(c.take_track_error(), Some(TrackEditError::DifferentAuthorRevision));
+        }
+    }
+
+    #[test]
+    fn tracked_toggle_formatting_does_not_apply_when_revision_id_allocation_fails() {
+        fn is_bold(marks: &Marks) -> bool { marks.bold }
+        fn set_bold(marks: &mut Marks, value: bool) { marks.bold = value; }
+
+        let mut c = tracked_doc(RichText::plain("x"), "Ada");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) };
+        c.next_track_id = u64::MAX as u128 + 1;
+        c.toggle_mark(is_bold, set_bold);
+        let marks = c.text_of(id).unwrap().spans().next().unwrap().1;
+        assert!(!marks.bold && marks.format_revision.is_none());
+        assert_eq!(c.take_track_error(), Some(TrackEditError::Structure));
+    }
+
+    #[test]
+    fn tracked_formatting_rejects_run_values_the_docx_importer_cannot_reopen() {
+        fn monospace(marks: &mut Marks) { marks.font = Some("Consolas".into()); }
+        fn fractional_size(marks: &mut Marks) { marks.size = Some(12.25); }
+        fn oversized(marks: &mut Marks) { marks.size = Some(401.); }
+        fn oversized_color(marks: &mut Marks) { marks.color_hex = Some(0x0100_0000); }
+        fn code_shading(marks: &mut Marks) { marks.bg_color = Some(ColorName("light-gray".into())); }
+
+        let updates: [fn(&mut Marks); 5] = [monospace, fractional_size, oversized, oversized_color, code_shading];
+        for update in updates {
+            let mut c = tracked_doc(RichText::plain("x"), "Ada");
+            let id = c.doc.blocks[0].id;
+            c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) };
+            let before = c.doc.clone();
+            c.apply_marks(update);
+            assert_eq!(c.doc, before);
+            assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+        }
+    }
+
+    #[test]
+    fn tracked_formatting_rejects_code_and_inline_object_revisions() {
+        let inline = Inline { kind: InlineKind::Other { tag: "object".into() }, xml: "<object/>".into() };
+        for (value, marks) in [("x", Marks { code: true, ..Default::default() }), ("\u{FFFC}", Marks { inline: Some(inline), ..Default::default() })] {
+            let mut text = RichText::default();
+            text.push(value, marks.clone());
+            let mut c = tracked_doc(text.clone(), "Ada");
+            let id = c.doc.blocks[0].id;
+            c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, value.len()) };
+            c.apply_marks(|marks| marks.bold = true);
+            assert_eq!(c.text_of(id).unwrap(), &text);
+            assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+        }
+
+        let normal = Block::text("a");
+        let code = Block::new(BlockKind::Code { lang: "plaintext".into(), caption: None, wrap: false }, RichText::plain("b"));
+        let ids = [normal.id, code.id];
+        let mut c = Core::new(Document {
+            blocks: vec![normal, code],
+            tracking: TrackSettings { enabled: true, author: "Ada".into() },
+            ..Default::default()
+        });
+        c.sel = Selection { anchor: Pos::new(ids[0], 0), head: Pos::new(ids[1], 1) };
+        c.apply_marks(|marks| marks.bold = true);
+        assert!(c.text_of(ids[0]).unwrap().spans().all(|(_, marks)| !marks.bold && marks.format_revision.is_none()));
+        assert!(c.text_of(ids[1]).unwrap().spans().all(|(_, marks)| !marks.bold && marks.format_revision.is_none()));
+        assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+    }
+
+    #[test]
+    fn tracked_revision_targets_same_position_kinds_independently() {
+        let mut text = RichText::default();
+        text.push("x", Marks {
+            bold: true,
+            tracked: Some(Tracked { kind: TrackKind::Ins, id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() }),
+            format_revision: Some(RunFormatRevision {
+                metadata: RevisionMetadata { id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:01Z".into() },
+                previous: Box::new(Marks::default()),
+            }),
+            ..Default::default()
+        });
+        let mut paragraph = Block::new(BlockKind::Text, text);
+        paragraph.align = Align::Center;
+        paragraph.paragraph_format_revision = Some(ParagraphFormatRevision {
+            metadata: RevisionMetadata { id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:02Z".into() },
+            previous: ParagraphFormat::default(),
+        });
+        paragraph.paragraph_mark = Some(Tracked { kind: TrackKind::Ins, id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:03Z".into() });
+        let id = paragraph.id;
+        let mut c = Core::new(Document { blocks: vec![paragraph, Block::text("y")], ..Default::default() });
+        let position = Pos::new(id, 0);
+        let mut targets = vec![c.next_review(position, None, true).unwrap()];
+        for _ in 1..4 {
+            let current = targets.last().cloned();
+            targets.push(c.next_review(position, current.as_ref(), true).unwrap());
+        }
+        let kinds: Vec<_> = targets.iter().map(|target| target.kind).collect();
+        assert_eq!(kinds, vec![ReviewKind::Text, ReviewKind::RunFormat, ReviewKind::ParagraphFormat, ReviewKind::ParagraphMark]);
+
+        assert!(c.review_target(&targets[0], true));
+        let marks = c.text_of(id).unwrap().spans().next().unwrap().1;
+        assert!(marks.tracked.is_none());
+        assert!(marks.format_revision.is_some());
+        assert!(c.review_target(&targets[1], false));
+        assert!(!c.text_of(id).unwrap().spans().next().unwrap().1.bold);
+        assert_eq!(c.block(id).unwrap().align, Align::Center);
+        assert!(c.review_target(&targets[2], false));
+        assert_eq!(c.block(id).unwrap().align, Align::Left);
+        assert!(c.review_target(&targets[3], false));
+        assert_eq!(c.doc.blocks.len(), 1);
+        assert_eq!(c.doc.blocks[0].text.text, "xy");
+        assert!(!c.has_tracked());
+    }
+
+    #[test]
+    fn tracked_revision_empty_ids_are_scoped_to_the_target_position() {
+        let mut blocks = Vec::new();
+        for text in ["a", "b", "c"] {
+            let mut rich = RichText::default();
+            rich.push(text, Marks {
+                bold: true,
+                tracked: Some(Tracked { kind: TrackKind::Ins, id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() }),
+                format_revision: Some(RunFormatRevision {
+                    metadata: RevisionMetadata { id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() },
+                    previous: Box::new(Marks::default()),
+                }),
+                ..Default::default()
+            });
+            let mut block = Block::new(BlockKind::Text, rich);
+            block.align = Align::Center;
+            block.paragraph_format_revision = Some(ParagraphFormatRevision {
+                metadata: RevisionMetadata { id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() },
+                previous: ParagraphFormat::default(),
+            });
+            block.paragraph_mark = Some(Tracked { kind: TrackKind::Ins, id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() });
+            blocks.push(block);
+        }
+        let ids: Vec<_> = blocks.iter().map(|block| block.id).collect();
+        let mut c = Core::new(Document { blocks, ..Default::default() });
+        assert!(!c.review_by_id(ReviewKind::Text, "", true));
+        let targets = [
+            ReviewTarget { position: Pos::new(ids[1], 0), kind: ReviewKind::Text, id: String::new() },
+            ReviewTarget { position: Pos::new(ids[1], 0), kind: ReviewKind::RunFormat, id: String::new() },
+            ReviewTarget { position: Pos::new(ids[1], 0), kind: ReviewKind::ParagraphFormat, id: String::new() },
+            ReviewTarget { position: Pos::new(ids[1], 0), kind: ReviewKind::ParagraphMark, id: String::new() },
+        ];
+        assert!(c.review_target(&targets[0], true));
+        assert!(c.text_of(ids[0]).unwrap().spans().next().unwrap().1.tracked.is_some());
+        assert!(c.text_of(ids[1]).unwrap().spans().next().unwrap().1.tracked.is_none());
+        assert!(c.review_target(&targets[1], false));
+        assert!(c.text_of(ids[0]).unwrap().spans().next().unwrap().1.format_revision.is_some());
+        assert!(!c.text_of(ids[1]).unwrap().spans().next().unwrap().1.bold);
+        assert!(c.review_target(&targets[2], false));
+        assert_eq!(c.block(ids[0]).unwrap().align, Align::Center);
+        assert_eq!(c.block(ids[1]).unwrap().align, Align::Left);
+        assert!(c.review_target(&targets[3], true));
+        assert!(c.block(ids[0]).unwrap().paragraph_mark.is_some());
+        assert!(c.block(ids[1]).unwrap().paragraph_mark.is_none());
+    }
+
+    #[test]
+    fn tracked_revision_review_all_paragraph_changes_are_one_undo_checkpoint() {
+        let mut first = Block::text("a");
+        first.paragraph_mark = Some(Tracked { kind: TrackKind::Ins, id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() });
+        first.paragraph_format_revision = Some(ParagraphFormatRevision {
+            metadata: RevisionMetadata { id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() },
+            previous: ParagraphFormat::default(),
+        });
+        first.align = Align::Center;
+        let mut second = Block::text("b");
+        second.text.update_marks(0..1, |marks| marks.format_revision = Some(RunFormatRevision {
+            metadata: RevisionMetadata { id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() },
+            previous: Box::new(Marks::default()),
+        }));
+        second.align = Align::Center;
+        second.paragraph_format_revision = Some(ParagraphFormatRevision {
+            metadata: RevisionMetadata { id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() },
+            previous: ParagraphFormat::default(),
+        });
+        let mut c = Core::new(Document { blocks: vec![first, second], ..Default::default() });
+        let before = c.doc.clone();
+        assert!(c.review_all(false) > 0);
+        assert_eq!(c.doc.blocks.len(), 1);
+        assert_eq!(c.doc.blocks[0].text.text, "ab");
+        assert!(!c.has_tracked());
+        assert!(c.undo());
+        assert_eq!(c.doc, before);
+        assert!(!c.undo());
+    }
+
+    #[test]
+    fn tracked_revision_review_range_paragraph_changes_are_one_undo_checkpoint() {
+        let mut first = Block::text("a");
+        first.paragraph_mark = Some(Tracked { kind: TrackKind::Ins, id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() });
+        let mut second = Block::text("b");
+        second.align = Align::Center;
+        second.paragraph_format_revision = Some(ParagraphFormatRevision {
+            metadata: RevisionMetadata { id: String::new(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() },
+            previous: ParagraphFormat::default(),
+        });
+        let ids = [first.id, second.id];
+        let mut c = Core::new(Document { blocks: vec![first, second], ..Default::default() });
+        let before = c.doc.clone();
+        assert!(c.review_range(Pos::new(ids[0], 0), Pos::new(ids[1], 1), false) > 0);
+        assert_eq!(c.doc.blocks.len(), 1);
+        assert_eq!(c.doc.blocks[0].text.text, "ab");
+        assert!(!c.has_tracked());
+        assert!(c.undo());
+        assert_eq!(c.doc, before);
+    }
+
+    #[test]
+    fn tracked_review_range_keeps_selection_in_scope_when_join_removes_endpoint() {
+        let cell = TableCell { blocks: vec![Block::text("left"), Block::text("right")], ..TableCell::empty() };
+        let table = Block::new(BlockKind::Table(Table {
+            col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![cell]],
+        }), RichText::default());
+        let outside = Block::text("outside");
+        let ids = match &table.kind {
+            BlockKind::Table(table) => [table.rows[0][0].blocks[0].id, table.rows[0][0].blocks[1].id],
+            _ => unreachable!(),
+        };
+        let mut c = Core::new(Document {
+            blocks: vec![outside, table],
+            tracking: TrackSettings { enabled: true, author: "Ada".into() },
+            ..Default::default()
+        });
+        c.sel = Selection::caret(Pos::new(ids[1], 0));
+        c.backspace();
+        c.sel = Selection { anchor: Pos::new(ids[0], 0), head: Pos::new(ids[1], 0) };
+        assert!(c.review_range(Pos::new(ids[0], 0), Pos::new(ids[1], 0), true) > 0);
+        assert_eq!(c.block(ids[0]).unwrap().text.text, "leftright");
+        assert_eq!(c.sel.anchor.block, ids[0]);
+        assert_eq!(c.sel.head.block, ids[0]);
+        let units = c.units();
+        let anchor_scope = units.iter().find(|unit| unit.id == c.sel.anchor.block).unwrap().scope;
+        let head_scope = units.iter().find(|unit| unit.id == c.sel.head.block).unwrap().scope;
+        assert_eq!(anchor_scope, head_scope);
+    }
+
+    #[test]
+    fn tracked_revision_paragraph_mark_refuses_right_paragraph_metadata() {
+        for paragraph_format in [true, false] {
+            let mut left = Block::text("left");
+            left.paragraph_mark = Some(Tracked { kind: TrackKind::Ins, id: "left-mark".into(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() });
+            let mut right = Block::text("right");
+            if paragraph_format {
+                right.paragraph_format_revision = Some(ParagraphFormatRevision {
+                    metadata: RevisionMetadata { id: "right-format".into(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() },
+                    previous: ParagraphFormat::default(),
+                });
+            } else {
+                right.paragraph_mark = Some(Tracked { kind: TrackKind::Ins, id: "right-mark".into(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() });
+            }
+            let mut c = Core::new(Document { blocks: vec![left, right], ..Default::default() });
+            let before = c.doc.clone();
+            let target = ReviewTarget { position: Pos::new(before.blocks[0].id, 0), kind: ReviewKind::ParagraphMark, id: "left-mark".into() };
+            assert!(!c.review_target(&target, false));
+            assert_eq!(c.doc, before);
+        }
+    }
+
+    #[test]
+    fn tracked_paragraph_boundaries_reject_chains_inline_objects_and_right_endpoint_formatting() {
+        let mut c = tracked_doc(RichText::plain("abcd"), "Ada");
+        let left = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(left, 2));
+        c.enter();
+        let right = c.doc.blocks[1].id;
+        let after_first_split = c.doc.clone();
+        c.sel = Selection::caret(Pos::new(right, 1));
+        c.enter();
+        assert_eq!(c.doc, after_first_split);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::ParagraphBoundary));
+
+        c.set_align(&[right], Align::Center);
+        assert_eq!(c.doc, after_first_split);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::ParagraphBoundary));
+        c.set_align(&[left], Align::Center);
+        assert_eq!(c.doc, after_first_split);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::ParagraphBoundary));
+
+        let tail = Block::text("tail");
+        let tail_id = tail.id;
+        c.doc.blocks.push(tail);
+        let before_delete = c.doc.clone();
+        c.sel = Selection::caret(Pos::new(right, c.block(right).unwrap().text.len()));
+        c.delete_forward();
+        assert_eq!(c.doc, before_delete);
+        c.sel = Selection::caret(Pos::new(tail_id, 0));
+        c.backspace();
+        assert_eq!(c.doc, before_delete);
+
+        let inline = Inline { kind: InlineKind::Other { tag: "object".into() }, xml: "<object/>".into() };
+        let mut object_text = RichText::default();
+        object_text.push("\u{FFFC}", Marks { inline: Some(inline), ..Default::default() });
+        let mut c = tracked_doc(object_text.clone(), "Ada");
+        let object = c.doc.blocks[0].id;
+        let before = c.doc.clone();
+        c.sel = Selection::caret(Pos::new(object, object_text.len()));
+        c.enter();
+        assert_eq!(c.doc, before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::ParagraphBoundary));
+
+        let left = Block::text("left");
+        let right = Block::new(BlockKind::Text, object_text);
+        let right_id = right.id;
+        let mut c = Core::new(Document {
+            blocks: vec![left, right],
+            tracking: TrackSettings { enabled: true, author: "Ada".into() },
+            ..Default::default()
+        });
+        let before = c.doc.clone();
+        c.sel = Selection::caret(Pos::new(right_id, 0));
+        c.backspace();
+        assert_eq!(c.doc, before);
+        c.sel = Selection::caret(Pos::new(c.doc.blocks[0].id, c.doc.blocks[0].text.len()));
+        c.delete_forward();
+        assert_eq!(c.doc, before);
+    }
+
+    #[test]
+    fn review_range_and_undo_cover_format_revisions_once() {
+        let mut c = tracked_doc(RichText::plain("x"), "Ada");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) };
+        c.apply_marks(|marks| marks.bold = true);
+        c.set_align(&[id], Align::Center);
+        let before_review = c.doc.clone();
+        assert!(c.has_tracked());
+        assert!(c.review_range(Pos::new(id, 0), Pos::new(id, 1), false) > 0);
+        assert!(!c.has_tracked());
+        assert!(c.undo());
+        assert_eq!(c.doc, before_review);
+        assert!(c.redo());
+        assert!(!c.has_tracked());
+    }
+
+    #[test]
+    fn tracked_text_review_drops_insertions_and_deletions_for_id_and_position_targets() {
+        for (kind, accept, empty_id) in [
+            (TrackKind::Del, true, false),
+            (TrackKind::Ins, false, false),
+            (TrackKind::Del, true, true),
+            (TrackKind::Ins, false, true),
+        ] {
+            let revision_id = if empty_id { String::new() } else { "text-revision".into() };
+            let mut text = RichText::default();
+            text.push("drop", Marks { tracked: Some(Tracked { kind, id: revision_id.clone(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() }), ..Default::default() });
+            let block = Block::new(BlockKind::Text, text);
+            let block_id = block.id;
+            let mut c = Core::new(Document { blocks: vec![block], ..Default::default() });
+            let before = c.doc.clone();
+            let changed = if empty_id {
+                c.review_target(&ReviewTarget { position: Pos::new(block_id, 0), kind: ReviewKind::Text, id: revision_id }, accept)
+            } else {
+                c.review_by_id(ReviewKind::Text, &revision_id, accept)
+            };
+            assert!(changed);
+            assert!(c.text_of(block_id).unwrap().text.is_empty());
+            assert!(!c.has_tracked());
+            assert!(c.undo());
+            assert_eq!(c.doc, before);
+        }
+    }
+
+    #[test]
+    fn tracked_revision_nonempty_ids_group_only_the_requested_kind() {
+        let mut blocks = Vec::new();
+        for value in ["a", "b"] {
+            let mut text = RichText::default();
+            text.push(value, Marks {
+                bold: true,
+                tracked: Some(Tracked { kind: TrackKind::Ins, id: "shared".into(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() }),
+                format_revision: Some(RunFormatRevision {
+                    metadata: RevisionMetadata { id: "shared".into(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() },
+                    previous: Box::new(Marks::default()),
+                }),
+                ..Default::default()
+            });
+            blocks.push(Block::new(BlockKind::Text, text));
+        }
+        let ids: Vec<_> = blocks.iter().map(|block| block.id).collect();
+        let mut c = Core::new(Document { blocks, ..Default::default() });
+        assert!(c.review_target(&ReviewTarget { position: Pos::new(ids[0], 0), kind: ReviewKind::Text, id: "shared".into() }, true));
+        for id in &ids {
+            let marks = c.text_of(*id).unwrap().spans().next().unwrap().1;
+            assert!(marks.tracked.is_none());
+            assert!(marks.format_revision.is_some());
+        }
+        assert!(c.review_target(&ReviewTarget { position: Pos::new(ids[0], 0), kind: ReviewKind::RunFormat, id: "shared".into() }, false));
+        for id in &ids {
+            let marks = c.text_of(*id).unwrap().spans().next().unwrap().1;
+            assert!(!marks.bold);
+            assert!(marks.format_revision.is_none());
+        }
+    }
+
+    #[test]
+    fn tracked_revision_nonempty_paragraph_mark_ids_group_safely() {
+        let mut first = Block::text("a");
+        first.paragraph_mark = Some(Tracked { kind: TrackKind::Ins, id: "group".into(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() });
+        let mut second = Block::text("b");
+        second.paragraph_mark = Some(Tracked { kind: TrackKind::Ins, id: "group".into(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() });
+        let mut c = Core::new(Document { blocks: vec![first, second, Block::text("c")], ..Default::default() });
+        let target = ReviewTarget { position: Pos::new(c.doc.blocks[0].id, 0), kind: ReviewKind::ParagraphMark, id: "group".into() };
+        assert!(c.review_target(&target, false));
+        assert_eq!(c.doc.blocks.len(), 1);
+        assert_eq!(c.doc.blocks[0].text.text, "abc");
+        assert!(!c.has_tracked());
+    }
+
+    #[test]
+    fn inserted_and_pasted_text_do_not_duplicate_format_history() {
+        let mut c = tracked_doc(RichText::plain("x"), "Ada");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) };
+        c.apply_marks(|marks| marks.bold = true);
+        c.sel = Selection::caret(Pos::new(id, 1));
+        c.insert_text("y");
+        let spans: Vec<_> = c.text_of(id).unwrap().spans().collect();
+        assert!(spans[0].1.format_revision.is_some());
+        assert!(spans[1].1.tracked.is_some());
+        assert!(spans[1].1.format_revision.is_none());
+
+        let mut pasted = Block::text("z");
+        pasted.text.update_marks(0..1, |marks| marks.format_revision = Some(RunFormatRevision {
+            metadata: RevisionMetadata { id: "copied".into(), author: "Ada".into(), date: String::new() },
+            previous: Box::new(Marks::default()),
+        }));
+        pasted.paragraph_format_revision = Some(ParagraphFormatRevision { metadata: RevisionMetadata { id: "copied-paragraph".into(), author: "Ada".into(), date: String::new() }, previous: ParagraphFormat::default() });
+        let mut target = Core::new(Document { blocks: vec![Block::text("target")], ..Default::default() });
+        let target_id = target.doc.blocks[0].id;
+        target.sel = Selection::caret(Pos::new(target_id, 6));
+        target.paste_blocks(vec![pasted]);
+        assert!(target.text_of(target_id).unwrap().spans().all(|(_, marks)| marks.format_revision.is_none()));
+        assert!(target.block(target_id).unwrap().paragraph_format_revision.is_none());
+    }
+
+    #[test]
+    fn tracked_empty_paragraph_boundaries_and_table_cell_deletions_review() {
+        let mut empty = tracked_doc(RichText::plain(""), "Ada");
+        let empty_id = empty.doc.blocks[0].id;
+        empty.sel = Selection::caret(Pos::new(empty_id, 0));
+        empty.enter();
+        let inserted_id = empty.block(empty_id).unwrap().paragraph_mark.as_ref().unwrap().id.clone();
+        assert_eq!(empty.doc.blocks.len(), 2);
+        assert!(empty.doc.blocks.iter().all(|b| b.text.is_empty()));
+        assert!(empty.review_by_id(ReviewKind::ParagraphMark, &inserted_id, true));
+        assert_eq!(empty.doc.blocks.len(), 2);
+        assert!(empty.block(empty_id).unwrap().paragraph_mark.is_none());
+
+        let mut cell = TableCell::empty();
+        cell.blocks = vec![Block::text("A"), Block::text("B")];
+        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![cell]] };
+        let table_block = Block::new(BlockKind::Table(table), RichText::default());
+        let mut doc = Document { blocks: vec![table_block], ..Default::default() };
+        doc.tracking.enabled = true;
+        doc.tracking.author = "Ada".into();
+        let mut c = Core::new(doc);
+        let (left, right) = match &c.doc.blocks[0].kind {
+            BlockKind::Table(table) => (table.rows[0][0].blocks[0].id, table.rows[0][0].blocks[1].id),
+            _ => unreachable!(),
+        };
+        c.sel = Selection::caret(Pos::new(right, 0));
+        c.backspace();
+        let rejected_id = c.block(left).unwrap().paragraph_mark.as_ref().unwrap().id.clone();
+        assert_eq!(c.block(left).unwrap().paragraph_mark.as_ref().unwrap().kind, TrackKind::Del);
+        assert!(c.review_by_id(ReviewKind::ParagraphMark, &rejected_id, false));
+        assert_eq!(match &c.doc.blocks[0].kind { BlockKind::Table(t) => t.rows[0][0].blocks.len(), _ => 0 }, 2);
+
+        c.sel = Selection::caret(Pos::new(right, 0));
+        c.backspace();
+        let accepted_id = c.block(left).unwrap().paragraph_mark.as_ref().unwrap().id.clone();
+        assert!(c.review_by_id(ReviewKind::ParagraphMark, &accepted_id, true));
+        match &c.doc.blocks[0].kind {
+            BlockKind::Table(table) => {
+                assert_eq!(table.rows[0][0].blocks.len(), 1);
+                assert_eq!(table.rows[0][0].blocks[0].text.text, "AB");
+            }
+            _ => unreachable!(),
+        }
     }
 }

@@ -97,6 +97,7 @@ pub struct Marks {
     /// 修订: this run is an insertion/deletion under review (w:ins/w:del).
     /// Metadata like `comment`, not styling.
     pub tracked: Option<Tracked>,
+    pub format_revision: Option<RunFormatRevision>,
 }
 
 /// A tracked change on a run (`w:ins`/`w:del` attrs + kind).
@@ -108,6 +109,19 @@ pub struct Tracked {
     pub id: String,
     pub author: String,
     pub date: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevisionMetadata {
+    pub id: String,
+    pub author: String,
+    pub date: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunFormatRevision {
+    pub metadata: RevisionMetadata,
+    pub previous: Box<Marks>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,6 +499,19 @@ pub struct Paragraph {
     pub line_spacing: f32,
     pub space_before: f32,
     pub space_after: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ParagraphFormat {
+    pub align: Align,
+    pub bg: Option<ColorName>,
+    pub para: Paragraph,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParagraphFormatRevision {
+    pub metadata: RevisionMetadata,
+    pub previous: ParagraphFormat,
 }
 
 impl Paragraph {
@@ -1172,6 +1199,8 @@ pub struct Block {
     pub folded: bool,
     /// 段落属性: indents, line spacing, space before/after.
     pub para: Paragraph,
+    pub paragraph_format_revision: Option<ParagraphFormatRevision>,
+    pub paragraph_mark: Option<Tracked>,
 }
 
 impl Block {
@@ -1185,6 +1214,8 @@ impl Block {
             children: vec![],
             folded: false,
             para: Paragraph::default(),
+            paragraph_format_revision: None,
+            paragraph_mark: None,
         }
     }
 
