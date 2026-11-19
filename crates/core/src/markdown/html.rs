@@ -59,14 +59,15 @@ fn sanitize<'a>(root: &'a AstNode<'a>, base: Option<&Url>, source:&str, break_ma
                 NodeValue::HtmlBlock(block) => Some(NodeValue::Text(block.literal.clone())),
                 NodeValue::HtmlInline(html) if break_marker.is_some_and(|marker|marker==html) => Some(NodeValue::LineBreak),
                 NodeValue::HtmlInline(html) => Some(NodeValue::Text(html.clone())),
+                NodeValue::Image(link) if safe_data_image(&link.url) => None,
                 NodeValue::Image(link) if !safe_image(&link.url) => {
                     let mut link = link.clone();
                     link.url = BLOCKED_IMAGE.into();
                     Some(NodeValue::Image(link))
                 }
-                NodeValue::Image(link) => file_resource_url(&link.url, base).map(|url| {
+                NodeValue::Image(link) => Some({
                     let mut link = link.clone();
-                    link.url = file_marker(&url, source, local_urls);
+                    link.url = file_resource_url(&link.url,base).map(|url|file_marker(&url,source,local_urls)).unwrap_or_else(||BLOCKED_IMAGE.into());
                     NodeValue::Image(link)
                 }),
                 NodeValue::Link(link) if !safe_link(&link.url) => {
@@ -74,11 +75,11 @@ fn sanitize<'a>(root: &'a AstNode<'a>, base: Option<&Url>, source:&str, break_ma
                     link.url = "#".into();
                     Some(NodeValue::Link(link))
                 }
-                NodeValue::Link(link) => file_resource_url(&link.url, base).map(|url| {
-                    let mut link = link.clone();
-                    link.url = file_marker(&url, source, local_urls);
-                    NodeValue::Link(link)
-                }),
+                NodeValue::Link(link) => match file_resource_url(&link.url,base) {
+                    Some(url) => {let mut link=link.clone();link.url=file_marker(&url,source,local_urls);Some(NodeValue::Link(link))}
+                    None if nonlocal_link(&link.url) => None,
+                    None => {let mut link=link.clone();link.url="#".into();Some(NodeValue::Link(link))}
+                },
                 _ => None,
             }
         };
@@ -128,11 +129,19 @@ fn safe_image(value: &str) -> bool {
     match Url::parse(value) {
         Ok(url) => match url.scheme() {
             "file" => local_file_reference(value,&url),
-            "data" => ["data:image/png;", "data:image/jpeg;", "data:image/gif;", "data:image/webp;", "data:image/bmp;", "data:image/avif;"].iter().any(|prefix| value.to_ascii_lowercase().starts_with(prefix)),
+            "data" => safe_data_image(value),
             _ => false,
         },
         Err(_) => !value.chars().any(char::is_control),
     }
+}
+
+fn safe_data_image(value:&str)->bool {
+    ["data:image/png;", "data:image/jpeg;", "data:image/gif;", "data:image/webp;", "data:image/bmp;", "data:image/avif;"].iter().any(|prefix|value.to_ascii_lowercase().starts_with(prefix))
+}
+
+fn nonlocal_link(value:&str)->bool {
+    value.starts_with('#')||value.starts_with('?')||Url::parse(value).ok().is_some_and(|url|matches!(url.scheme(),"http"|"https"|"mailto"))
 }
 
 fn local_file(url: &Url) -> bool {
@@ -266,6 +275,15 @@ mod tests {
         assert!(super::safe_image(&path));
         assert!(super::safe_link(&path));
         assert_eq!(super::file_resource_url(&path,super::file_base(&source).as_ref()),Some(url::Url::from_file_path(resource).unwrap()));
+    }
+
+    #[test]
+    fn unresolved_relative_resources_are_not_left_to_the_export_location() {
+        let html=export_html("[relative](docs/page.md) ![relative](assets/image.png)\n","Relative",None);
+        assert!(html.contains("href=\"#\""),"{html}");
+        assert!(html.contains("src=\"data:image/gif;base64,"),"{html}");
+        assert!(!html.contains("href=\"docs/page.md\""),"{html}");
+        assert!(!html.contains("src=\"assets/image.png\""),"{html}");
     }
 
     #[test]
