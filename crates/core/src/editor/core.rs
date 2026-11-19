@@ -2078,8 +2078,8 @@ impl Core {
         }
         let mut structural: Vec<_> = self.text_block_ids().into_iter().filter_map(|id| {
             self.range_in(id, &units)?;
-            if range_start == range_end || (id == range_end.block && range_end.offset == 0) { return None; }
             let block = self.block(id)?;
+            if block.section_revision.is_none() && (range_start == range_end || (id == range_end.block && range_end.offset == 0)) { return None; }
             let mut revisions = vec![];
             if let Some(revision) = &block.paragraph_format_revision { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphFormat, id: revision.metadata.id.clone() }); }
             if let Some(revision) = &block.paragraph_mark { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphMark, id: revision.id.clone() }); }
