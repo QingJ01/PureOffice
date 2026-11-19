@@ -732,7 +732,7 @@ impl DocView for PdfView {
             DocOpen::File(p) => {
                 let title = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 match crate::save_conflict::read_file(p).map_err(|e| e.to_string()).and_then(|(bytes,fingerprint)| {
-                    save_fingerprint=fingerprint;
+                    save_fingerprint=Some(fingerprint);
                     Pdf::open(bytes).map_err(|e| e.to_string())
                 }) {
                     Ok(pdf) => (Some(pdf), Some(p.clone()), title, None),

@@ -270,7 +270,7 @@ impl DocView for MdView {
             DocOpen::File(p) => match read_markdown(p) {
                 Ok((doc, bytes, fingerprint)) => {
                     let mut v = Self::build(doc, Some(p.clone()), p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank), window, cx);
-                    v.save_fingerprint = fingerprint;
+                    v.save_fingerprint = Some(fingerprint);
                     v.open_source(std::str::from_utf8(&bytes).unwrap_or_default(),window,cx);
                     v.original = Some((bytes, v.fingerprint(cx)));
                     v
@@ -451,7 +451,7 @@ fn write_html_export(path:&std::path::Path,html:&str,source_path:Option<&std::pa
     crate::store::write_atomic(path,html.as_bytes())
 }
 
-fn read_markdown(path: &std::path::Path) -> anyhow::Result<(Document, Vec<u8>, Option<FileFingerprint>)> {
+fn read_markdown(path: &std::path::Path) -> anyhow::Result<(Document, Vec<u8>, FileFingerprint)> {
     let (bytes,fingerprint) = crate::save_conflict::read_file(path)?;
     let text = std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}');
     let mut blocks = crate::markdown::from_markdown(text);

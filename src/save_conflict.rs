@@ -1,29 +1,30 @@
-use std::fs::{self,File,Metadata};
-use std::io::{self,Read};
+use sha2::{Digest,Sha256};
+use std::fs::{self,File};
+use std::io;
 use std::path::Path;
-use std::time::SystemTime;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub(crate) struct FileFingerprint {
-    modified: SystemTime,
+    digest: [u8;32],
     size: u64,
 }
 
 impl FileFingerprint {
-    fn from_metadata(metadata:&Metadata)->Option<Self> {
-        Some(Self {modified:metadata.modified().ok()?,size:metadata.len()})
+    pub(crate) fn from_bytes(bytes:&[u8])->Self {
+        Self {digest:Sha256::digest(bytes).into(),size:bytes.len() as u64}
     }
 
-    pub(crate) fn from_file(file:&File)->Option<Self> {
-        Self::from_metadata(&file.metadata().ok()?)
+    fn read(path:&Path)->io::Result<Self> {
+        let mut file=File::open(path)?;
+        let mut hasher=Sha256::new();
+        let size=io::copy(&mut file,&mut hasher)?;
+        Ok(Self {digest:hasher.finalize().into(),size})
     }
 }
 
-pub(crate) fn read_file(path:&Path)->io::Result<(Vec<u8>,Option<FileFingerprint>)> {
-    let mut file=File::open(path)?;
-    let fingerprint=FileFingerprint::from_file(&file);
-    let mut bytes=Vec::new();
-    file.read_to_end(&mut bytes)?;
+pub(crate) fn read_file(path:&Path)->io::Result<(Vec<u8>,FileFingerprint)> {
+    let bytes=fs::read(path)?;
+    let fingerprint=FileFingerprint::from_bytes(&bytes);
     Ok((bytes,fingerprint))
 }
 
@@ -32,8 +33,8 @@ enum DiskVersion { Present(FileFingerprint), Missing, Unknown }
 
 impl DiskVersion {
     fn read(path:&Path)->Self {
-        match fs::metadata(path) {
-            Ok(metadata)=>FileFingerprint::from_metadata(&metadata).map_or(Self::Unknown,Self::Present),
+        match FileFingerprint::read(path) {
+            Ok(fingerprint)=>Self::Present(fingerprint),
             Err(e) if e.kind()==io::ErrorKind::NotFound=>Self::Missing,
             Err(_)=>Self::Unknown,
         }
@@ -61,6 +62,27 @@ impl SaveTarget {
                 "The file version on disk could not be verified. Nothing was written. Try saving again or use Save As."));
         }
         pureoffice_core::store::write_atomic(path,bytes)?;
-        Ok(fs::metadata(path).ok().and_then(|metadata|FileFingerprint::from_metadata(&metadata)))
+        Ok(FileFingerprint::read(path).ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_rewrite_with_unchanged_size_and_mtime() {
+        let path=std::env::temp_dir().join(format!("pureoffice-save-{}",uuid::Uuid::new_v4()));
+        fs::write(&path,b"opened").unwrap();
+        let (_,baseline)=read_file(&path).unwrap();
+        let before=fs::metadata(&path).unwrap();
+        fs::write(&path,b"edited").unwrap();
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(before.modified().unwrap()).unwrap();
+        let after=fs::metadata(&path).unwrap();
+        let (conflict,_)=SaveTarget::check(Some(&path),Some(baseline),&path);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(before.len(),after.len());
+        assert_eq!(before.modified().unwrap(),after.modified().unwrap());
+        assert!(conflict);
     }
 }

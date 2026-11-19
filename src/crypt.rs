@@ -247,11 +247,11 @@ pub fn probe(path:&Path)->io::Result<(pureoffice_opc::FileKind,Option<OpenedByte
     let prefix_len=read_prefix(&mut file,&mut prefix)?;
     let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("");
     if pureoffice_opc::is_zip_prefix(&prefix[..prefix_len]) {
-        let fingerprint=FileFingerprint::from_file(&file);
         let limit=pureoffice_opc::ZipLimits::default().max_input_bytes;
         let metadata_len=file.metadata().map(|metadata|metadata.len());
         let bytes=read_zip_bounded(&mut file,&prefix[..prefix_len],limit,metadata_len)?;
         let kind=pureoffice_opc::sniff(&bytes,ext);
+        let fingerprint=Some(FileFingerprint::from_bytes(&bytes));
         return Ok((kind,Some(OpenedBytes {bytes:Arc::new(bytes),fingerprint,protected_origin:None,kind:Some(kind)})));
     }
     let header=read_header(&mut file,&prefix[..prefix_len],1<<20)?;
@@ -260,7 +260,6 @@ pub fn probe(path:&Path)->io::Result<(pureoffice_opc::FileKind,Option<OpenedByte
 
 pub fn read(path: &Path) -> io::Result<OpenedBytes> {
     let mut file=File::open(path)?;
-    let fingerprint=FileFingerprint::from_file(&file);
     let mut prefix=[0u8;4];
     let prefix_len=read_prefix(&mut file,&mut prefix)?;
     let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("");
@@ -269,9 +268,11 @@ pub fn read(path: &Path) -> io::Result<OpenedBytes> {
         let metadata_len=file.metadata().map(|metadata|metadata.len());
         let bytes=read_zip_bounded(&mut file,&prefix[..prefix_len],limit,metadata_len)?;
         let kind=pureoffice_opc::sniff(&bytes,ext);
+        let fingerprint=Some(FileFingerprint::from_bytes(&bytes));
         return Ok(OpenedBytes {bytes:Arc::new(bytes),fingerprint,protected_origin:None,kind:Some(kind)});
     }
     let bytes=read_all_from_prefix(&mut file,&prefix[..prefix_len])?;
+    let fingerprint=Some(FileFingerprint::from_bytes(&bytes));
     Ok(OpenedBytes {bytes:Arc::new(bytes),fingerprint,protected_origin:None,kind:None})
 }
 
@@ -279,7 +280,6 @@ pub fn read(path: &Path) -> io::Result<OpenedBytes> {
 /// identity and bytes come from the same open file handle.
 pub fn encrypted_candidate_cancellable(path: &Path,cancelled:&AtomicBool) -> io::Result<Option<EncryptedSource>> {
     let mut file = File::open(path)?;
-    let fingerprint=FileFingerprint::from_file(&file);
     let len = file.metadata()?.len();
     let mut signature = [0; 8];
     let read = file.read(&mut signature)?;
@@ -306,6 +306,7 @@ pub fn encrypted_candidate_cancellable(path: &Path,cancelled:&AtomicBool) -> io:
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if pureoffice_opc::sniff(&bytes, ext) != pureoffice_opc::FileKind::EncryptedOoxml { return Ok(None); }
+    let fingerprint=Some(FileFingerprint::from_bytes(&bytes));
     Ok(Some(EncryptedSource { bytes: Arc::new(bytes), identity, fingerprint }))
 }
 
