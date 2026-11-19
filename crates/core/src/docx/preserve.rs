@@ -278,6 +278,52 @@ mod tests {
     }
 
     #[test]
+    fn legacy_recovery_keeps_shared_first_slots_when_default_slots_differ() {
+        for shared_parts in [true,false] {
+            let mut source=section_source(true);
+            for path in ["word/rich.xml","word/rich-footer.xml"] {
+                let xml=source.text(path).unwrap().replacen("<w:p>","<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr>",1);
+                source.put(path,xml,None);
+            }
+            let mut rels=source.rels("word/document.xml");
+            for (kind,tag) in [("header","hdr"),("footer","ftr")] {
+                let target=format!("word/other-{kind}.xml");
+                source.put(&target,format!(r#"<w:{tag} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>OTHER {kind}</w:t></w:r></w:p></w:{tag}>"#),Some(&format!("application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml")));
+                rels.push(Rel { id:format!("other-{kind}"),kind:format!("{}/{kind}",pureoffice_opc::REL),target,external:false });
+            }
+            source.set_rels("word/document.xml",&rels);
+            let mut xml=String::from(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#);
+            for (index,(header,footer)) in [("rich","footer"),("other-header","other-footer"),("rich","footer")].into_iter().enumerate() {
+                let first=if index==0&&shared_parts { r#"<w:headerReference w:type="first" r:id="rich"/><w:footerReference w:type="first" r:id="footer"/>"# } else { "" };
+                xml.push_str(&format!(r#"<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="{header}"/><w:footerReference w:type="default" r:id="{footer}"/>{first}<w:titlePg/></w:sectPr></w:pPr><w:r><w:t>Anchor</w:t></w:r></w:p><w:p><w:pPr><w:sectPr><w:titlePg/></w:sectPr></w:pPr><w:r><w:t>Inherited</w:t></w:r></w:p>"#));
+            }
+            xml.push_str("<w:sectPr/></w:body></w:document>");
+            source.put("word/document.xml",xml,None);
+            let originals=super::super::import::section_header_footer_refs(&source);
+            assert_eq!(originals[1].0,originals[3].0);
+            assert_eq!(originals[3].0,originals[5].0);
+            let mut imported=super::super::import(&source.write(),&Default::default()).unwrap();
+            for block in &mut imported.doc.blocks {
+                if let crate::model::BlockKind::Section { source_hf_refs,.. }=&mut block.kind { *source_hf_refs=None; }
+            }
+            let snapshot=crate::recovery::writer_snapshot(&imported.doc,&imported.page,Some(&source)).unwrap();
+            let recovered=crate::recovery::read_writer(&snapshot).unwrap();
+            let saved=export_preserving(&recovered.doc,&Options { page:Some(&recovered.page),..Default::default() },recovered.source.as_ref(),FileKind::Docx).unwrap();
+            let package=Package::read(&saved.bytes).unwrap();
+            let refs=super::super::import::section_header_footer_refs(&package);
+            for index in [1,3,5] {
+                assert_eq!(refs[index].1[4].as_deref(),shared_parts.then_some("rich"),"shared first-page header must be retained");
+                assert_eq!(refs[index].1[5].as_deref(),shared_parts.then_some("footer"),"shared first-page footer must be retained");
+            }
+            for path in ["word/rich.xml","word/rich-footer.xml","word/media/header.png","word/_rels/rich.xml.rels"] { assert_eq!(package.get(path),source.get(path),"{path}"); }
+            let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+            let before:Vec<_>=recovered.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some((&setup.header,&setup.footer)),_=>None }).collect();
+            let after:Vec<_>=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some((&setup.header,&setup.footer)),_=>None }).collect();
+            assert_eq!(after,before,"ambiguous defaults must still come from their own modeled content");
+        }
+    }
+
+    #[test]
     fn legacy_unambiguous_inheritance_keeps_rich_source_parts() {
         let source=section_source(true);
         let mut imported=super::super::import(&source.write(),&Default::default()).unwrap();

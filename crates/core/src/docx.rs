@@ -50,9 +50,11 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
     let mut legacy_section_refs = rustc_hash::FxHashMap::default();
     if let Some(source) = source {
         for (raw, refs) in import::section_header_footer_refs(source) {
-            legacy_section_refs.entry(raw).and_modify(|previous: &mut Option<HeaderFooterRefs>| {
-                if previous.as_ref() != Some(&refs) { *previous = None; }
-            }).or_insert(Some(refs));
+            legacy_section_refs.entry(raw).and_modify(|previous: &mut LegacyHeaderFooterRefs| {
+                for (slot, candidate) in previous.iter_mut().zip(&refs) {
+                    if slot.as_ref() != Some(candidate) { *slot = None; }
+                }
+            }).or_insert_with(|| refs.map(Some));
         }
     }
     let mut w = DocxWriter {
@@ -154,12 +156,13 @@ struct DocxWriter<'a> {
     reserved: std::collections::HashSet<String>,
     header_footers: Vec<(&'static str, String, String)>,
     preserve_header_footer_refs: bool,
-    legacy_section_refs: rustc_hash::FxHashMap<String, Option<HeaderFooterRefs>>,
+    legacy_section_refs: rustc_hash::FxHashMap<String, LegacyHeaderFooterRefs>,
     effective_header_footer_refs: HeaderFooterRefs,
     even_odd: bool,
 }
 
 type HeaderFooterRefs = SectionHeaderFooterRefs;
+type LegacyHeaderFooterRefs = [Option<Option<String>>; 6];
 const HEADER_FOOTER_SLOTS: [(&str, &str); 6] = [
     ("header", "default"), ("footer", "default"), ("header", "even"),
     ("footer", "even"), ("header", "first"), ("footer", "first"),
@@ -188,8 +191,7 @@ impl DocxWriter<'_> {
 
     fn header_footer_refs(&mut self, page: &PageSetup, raw: &str, source_hf_refs: Option<&SectionHeaderFooterRefs>) -> String {
         let preserved = self.preserve_header_footer_refs.then(|| pureoffice_opc::xml::parse(raw)).flatten();
-        let legacy_refs = self.legacy_section_refs.get(raw).and_then(Option::as_ref).cloned();
-        let original = source_hf_refs.or(legacy_refs.as_ref()).filter(|_| preserved.is_some());
+        let legacy_refs = self.legacy_section_refs.get(raw).cloned();
         let empty = crate::page::HeaderFooter::default();
         let content = [&page.header, &page.footer,
             if page.even_odd { &page.header_even } else { &page.header },
@@ -197,6 +199,9 @@ impl DocxWriter<'_> {
         let mut refs = String::new();
         for (index, (kind, slot)) in HEADER_FOOTER_SLOTS.into_iter().enumerate() {
             let mirror_default = slot == "even" && self.even_odd && !page.even_odd;
+            let source_index = if mirror_default { index - 2 } else { index };
+            let original = preserved.as_ref().and_then(|_| source_hf_refs.map(|refs| &refs[source_index])
+                .or_else(|| legacy_refs.as_ref().and_then(|refs| refs[source_index].as_ref())));
             let existing = preserved.as_ref().and_then(|root| root.children.iter().find(|child| child.name == format!("{kind}Reference") && child.attr("type") == Some(slot)));
             if let Some(child) = existing.filter(|_| !mirror_default) {
                 refs.push_str(&raw[child.span.0..child.span.1]);
@@ -204,7 +209,7 @@ impl DocxWriter<'_> {
                 continue;
             }
             if let Some(original) = original {
-                let desired = original[if mirror_default { index - 2 } else { index }].clone();
+                let desired = original.clone();
                 if desired == self.effective_header_footer_refs[index] && !mirror_default { continue; }
                 if let Some(id) = desired {
                     write!(refs, "<w:{kind}Reference w:type=\"{slot}\" r:id=\"{}\"/>", xml(&id)).unwrap();
