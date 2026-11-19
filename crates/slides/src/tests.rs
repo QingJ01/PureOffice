@@ -1223,6 +1223,30 @@ fn libreoffice_combo_import_edit_and_round_trip_preserve_foreign_styles() {
 }
 
 #[test]
+fn impress_resaved_combo_import_edit_and_round_trip_preserve_hidden_label_positions() {
+    let bytes=include_bytes!("../tests/fixtures/impress-resaved-four-series-combo.pptx");let mut presentation=Presentation::open(bytes).unwrap();
+    let id=presentation.slides[0].shapes.iter().find(|shape|shape.chart.is_some()).unwrap().id;
+    let part=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.clone().unwrap();
+    let source=presentation.pkg.text(&part).unwrap();
+    assert_eq!(source.matches("<c:dLblPos").count(),4);assert_eq!(source.matches("<c:dLblPos val=\"outEnd\"/>").count(),2);assert_eq!(source.matches("<c:dLblPos val=\"r\"/>").count(),2);
+    let original=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().clone();
+    assert_eq!(original.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Units","Profit","Margin"]);
+    assert_eq!(original.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Line)]);
+    assert_eq!(original.categories,vec!["Jan-QA","Feb","Mar","Apr","May"]);
+    assert_eq!(original.colors,vec![Some(0xD94F70),Some(0x65A765),Some(0x2878B5),Some(0xED8A22)]);
+    let formulas=|chart:&Chart|chart.series.iter().map(|series|(series.name.clone(),series.category_formula.clone(),series.value_formula.clone())).collect::<Vec<_>>();
+    let original_formulas=formulas(&original);
+    let no_op=presentation.save().unwrap();assert_eq!(Package::read(&no_op).unwrap().text(&part).as_deref(),Some(source.as_str()));
+
+    let mut expected=original.clone();expected.title="Impress title edit".into();expected.colors=vec![Some(0x123456),Some(0x234567),Some(0x345678),Some(0x456789)];expected.categories[0]="Jan updated".into();expected.series[0].values[0]=Some(250.);
+    let slide=&mut presentation.slides[0];let shape=slide.shapes.iter_mut().find(|shape|shape.id==id).unwrap();shape.chart=Some(expected.clone());shape.dirty=true;slide.dirty=true;
+    let saved=presentation.save().unwrap();let edited=Package::read(&saved).unwrap().text(&part).unwrap();
+    assert_eq!(edited.matches("<c:dLblPos").count(),4);assert_eq!(edited.matches("<c:smooth val=\"1\"/>").count(),2);assert!(edited.contains("<c:marker val=\"1\"/>"));assert!(edited.contains("w=\"19080\""));
+    let parsed=pureoffice_opc::chart::supported_chart(&edited).unwrap();assert_eq!(parsed,expected);assert_eq!(formulas(&parsed),original_formulas);
+    let reopened=Presentation::open(&saved).unwrap();let chart=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(chart,&expected);
+}
+
+#[test]
 fn combo_chart_referenced_series_name_survives_changed_plot_and_two_roundtrips() {
     let (mut p,id,part,source_xml)=imported_combo_with_sales_name_reference();
     let source_chart=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();

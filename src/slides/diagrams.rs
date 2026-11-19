@@ -96,11 +96,18 @@ impl SlidesView {
     }
     pub fn cycle_chart_colors(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         self.end_edit(window,cx); if self.editing { return; }
-        let Some(chart)=self.shape_mut().and_then(|s|s.chart.as_ref()).cloned() else { return };
+        let Some((chart,target_id))=self.shape_mut().and_then(|shape|shape.chart.as_ref().map(|chart|(chart.clone(),shape.id))) else { return };
         let n=if chart.kind==ChartKind::Pie { chart.categories.len() } else { chart.series.len() };
         let current=crate::charts::PALETTES.iter().position(|p|(0..n).all(|i|chart.colors.get(i).copied().flatten()==Some(p[i%p.len()]))).unwrap_or(0);
         let palette=crate::charts::PALETTES[(current+1)%crate::charts::PALETTES.len()];
-        self.checkpoint(); if let Some(s)=self.shape_mut() { if let Some(chart)=&mut s.chart { chart.colors=(0..n).map(|i|Some(palette[i%palette.len()])).collect(); } s.dirty=true; } self.changed(cx);
+        let mut candidate=chart.clone();candidate.colors=(0..n).map(|i|Some(palette[i%palette.len()])).collect();
+        let Some(index)=self.selected else {return};let mut path=self.group_stack.clone();path.push(index);let mut preflight=self.pres.clone();
+        let Some(slide)=preflight.slides.get_mut(self.current) else {self.note=Some("幻灯片不存在 / The slide no longer exists".into());cx.notify();return};
+        let Some(shape)=shape_at_path_mut(&mut slide.shapes,&path) else {self.note=Some("图表目标不存在 / The chart target no longer exists".into());cx.notify();return};
+        if shape.id!=target_id||shape.chart.as_ref()!=Some(&chart){self.note=Some("图表模型已改变 / The chart model changed".into());cx.notify();return;}
+        shape.chart=Some(candidate.clone());shape.dirty=true;slide.dirty=true;
+        if let Err(error)=preflight.save(){self.note=Some(error.into());cx.notify();return;}
+        self.checkpoint();if let Some(shape)=self.shape_mut(){shape.chart=Some(candidate);shape.dirty=true;}self.changed(cx);
     }
     pub fn insert_smartart(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
         self.end_edit(window,cx); if self.editing { return; }
@@ -436,6 +443,21 @@ mod tests {
     fn insert_chart_kind_change_allows_literal_combo_conversion_and_roundtrips(cx:&mut TestAppContext){
         let mut presentation=Presentation::new();let chart=combo_chart();let id=presentation.add_chart(0,chart).unwrap();let bytes=presentation.save().unwrap();let presentation=Presentation::open(&bytes).unwrap();let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Literal chart kind conversion".into(),window,cx));
         cx.update(|window,app|view.update(app,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());let history=v.undo.len();let redo=v.redo.len();v.insert_chart(ChartKind::Line,window,cx);let chart=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).and_then(|shape|shape.chart.as_ref()).unwrap();assert_eq!(chart.kind,ChartKind::Line);assert_eq!(v.undo.len(),history+1);assert_eq!(redo,0);assert_eq!(v.redo.len(),redo);assert!(v.dirty);let mut saved=v.pres.clone();let reopened=Presentation::open(&saved.save().unwrap()).unwrap();let saved_chart=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).and_then(|shape|shape.chart.as_ref()).unwrap();assert_eq!(saved_chart.kind,ChartKind::Line);assert!(pureoffice_opc::chart::supported_chart(&reopened.pkg.text(reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.as_deref().unwrap()).unwrap()).is_some());}));
+    }
+
+    #[gpui::test]
+    fn cycle_chart_colors_rejects_unserializable_foreign_combo_atomically(cx:&mut TestAppContext){
+        let bytes=include_bytes!("../../crates/slides/tests/fixtures/libreoffice-four-series-combo.pptx");let mut package=pureoffice_opc::Package::read(bytes).unwrap();
+        let part="ppt/charts/chart1.xml";let mut xml=package.text(part).unwrap();let root=pureoffice_opc::xml::parse(&xml).unwrap();let series=root.find("barChart").unwrap().children.iter().find(|node|node.name=="ser").unwrap();let properties=series.child("spPr").unwrap();xml.replace_range(properties.span.0..properties.span.1,"");package.put(part,xml,Some("application/vnd.openxmlformats-officedocument.drawingml.chart+xml"));
+        let presentation=Presentation::open(&package.write()).unwrap();let id=presentation.slides[0].shapes.iter().find(|shape|shape.chart.is_some()).unwrap().id;let part=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.clone().unwrap();
+        let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Foreign combo palette preflight".into(),window,cx));
+        cx.update(|window,app|view.update(app,|v,cx|{
+            v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());
+            let shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let original=shape.chart.clone().unwrap();assert_eq!(original.colors[0],None);
+            let source=v.pres.pkg.text(&part).unwrap().to_string();let package_before=v.pres.pkg.write();let history=(v.undo.len(),v.redo.len());let flags=(v.dirty,v.pres.slides[0].dirty,shape.dirty);let note=v.note.clone();
+            v.cycle_chart_colors(window,cx);
+            let shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.chart.as_ref(),Some(&original));assert_eq!((v.undo.len(),v.redo.len()),history);assert_eq!((v.dirty,v.pres.slides[0].dirty,shape.dirty),flags);assert_eq!(v.pres.pkg.write(),package_before);assert_eq!(v.pres.pkg.text(&part).unwrap(),source);assert_ne!(v.note,note);
+        }));
     }
 
     #[test]

@@ -566,14 +566,15 @@ fn safe_data_label_extension(text:&str,node:&Node,inherited:&NamespaceScope)->bo
 fn hidden_data_labels(text:&str,node:&Node,inherited:&NamespaceScope)->bool {
     let Some((scope,namespace))=resolved_element(text,node,inherited) else {return false;};
     let flags=["showLegendKey","showVal","showCatName","showSerName","showPercent"];
-    if namespace!=CHART_NS||node.name!="dLbls"||!node.attrs.is_empty()||!node_text_is_whitespace(node)||!children_are(node,&["txPr","showLegendKey","showVal","showCatName","showSerName","showPercent","separator","showLeaderLines","extLst"]){return false;}
+    if namespace!=CHART_NS||node.name!="dLbls"||!node.attrs.is_empty()||!node_text_is_whitespace(node)||!children_are(node,&["txPr","dLblPos","showLegendKey","showVal","showCatName","showSerName","showPercent","separator","showLeaderLines","extLst"]){return false;}
     if flags.iter().any(|flag|child_count(node,flag)!=1){return false;}
-    if ["txPr","separator","showLeaderLines","extLst"].iter().any(|name|child_count(node,name)>1){return false;}
+    if ["txPr","dLblPos","separator","showLeaderLines","extLst"].iter().any(|name|child_count(node,name)>1){return false;}
     node.children.iter().all(|child|{
         let Some((_,child_namespace))=resolved_element(text,child,&scope) else {return false;};
         if child_namespace!=CHART_NS||!node_text_is_whitespace(child){return false;}
         match child.name.as_str() {
             "txPr"=>safe_text_style(text,child,&scope),
+            "dLblPos"=>node_attrs_are(child,&["val"])&&matches!(child.attr("val"),Some("bestFit"|"b"|"ctr"|"inBase"|"inEnd"|"l"|"outEnd"|"r"|"t"))&&child.children.is_empty(),
             "separator"=>child.attrs.is_empty()&&child.children.is_empty()&&child.text==" ",
             "showLeaderLines"=>node_attrs_are(child,&["val"])&&child.attr("val")==Some("1")&&child.children.is_empty(),
             name if flags.contains(&name)=>node_attrs_are(child,&["val"])&&child.attr("val")==Some("0")&&child.children.is_empty(),
@@ -861,7 +862,12 @@ pub fn preserve_combo_properties(source:&str,target:&Chart)->Option<String> {
     let mut edits:Vec<((usize,usize),String)>=Vec::new();
     if original.title!=target.title {
         let title=root.find("title")?;let mut text_nodes=Vec::new();find_nodes(title,"t",&mut text_nodes);
-        if text_nodes.len()!=1{return None;}edits.push((text_nodes[0].span,replace_node_text(source,text_nodes[0],&target.title)?));
+        if text_nodes.is_empty(){return None;}
+        let weights=text_nodes.iter().map(|node|node.text.chars().count()).collect::<Vec<_>>();let total=weights.iter().sum::<usize>();let chars=target.title.chars().collect::<Vec<_>>();let mut cumulative=0;let mut start=0;
+        for (index,node) in text_nodes.iter().enumerate(){
+            cumulative+=weights[index];let end=if index+1==text_nodes.len()||total==0{chars.len()}else{(chars.len() as u128*cumulative as u128/total as u128) as usize};
+            let text=chars[start..end].iter().collect::<String>();start=end;edits.push((node.span,replace_node_text(source,node,&text)?));
+        }
     }
     if original.categories!=target.categories {
         for series in &physical {
@@ -1098,6 +1104,10 @@ mod tests {
         xml = xml.replace("</a:r></a:p>", "</a:r><a:r><a:t> &amp; costs</a:t></a:r></a:p>");
         let parsed = Chart::parse(&xml).expect("one rich title paragraph with multiple runs is supported");
         assert_eq!(parsed.title, "Income & costs");
+
+        let mut edited=Chart::parse(&xml).unwrap();edited.title="Longer new chart".into();let preserved=preserve_combo_properties(&xml,&edited).expect("multi-run title edits preserve run styles");
+        let preserved_root=xml::parse(&preserved).unwrap();let title=preserved_root.find("title").unwrap();let mut nodes=Vec::new();find_nodes(title,"t",&mut nodes);
+        assert_eq!(nodes.len(),2);assert_eq!(nodes.iter().map(|node|node.text.as_str()).collect::<String>(),"Longer new chart");assert_eq!(preserved[title.span.0..title.span.1].matches("<a:r>").count(),2);assert_eq!(Chart::parse(&preserved),Some(edited));
 
         let mut xml = rich_series_name(&combo_chart().to_xml(), &["Column"]);
         xml = xml.replace("</a:r></a:p>", "</a:r><a:r><a:t> one</a:t></a:r></a:p>");
