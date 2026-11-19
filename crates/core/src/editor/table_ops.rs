@@ -561,6 +561,23 @@ mod tests {
         assert_eq!((c.doc.clone(), c.sel, c.cell_sel), before);
     }
 
+    #[test]
+    fn row_revision_tables_cannot_be_moved_under_other_blocks() {
+        use super::super::core::DropPlace;
+        let (mut core, table) = core_with(2, 1);
+        core.set_tracking(true, "Ada"); core.table_insert(table, false, 1); core.set_tracking(false, "Ada");
+        let child = Block::text("child"); let child_id = child.id;
+        let list = Block::new(BlockKind::Bullet, RichText::plain("list")).with_children(vec![child]); let list_id = list.id;
+        core.doc.blocks.push(list);
+        let before = core.doc.clone();
+        assert!(!core.move_blocks(&[table], list_id, DropPlace::FirstChild)); assert_eq!(core.doc, before);
+        assert!(!core.move_blocks(&[table], child_id, DropPlace::Before)); assert_eq!(core.doc, before);
+        core.move_block(table, child_id, true); assert_eq!(core.doc, before);
+        core.insert_blocks_at(vec![before.blocks[0].clone()], child_id, DropPlace::After); assert_eq!(core.doc, before);
+        assert!(core.move_blocks(&[table], list_id, DropPlace::After));
+        assert!(crate::docxml::parse(&crate::docxml::serialize(&core.doc)).is_ok());
+    }
+
     fn core_with(nr: usize, nc: usize) -> (Core, BlockId) {
         let t = Table {
             col_widths: vec![Table::DEFAULT_WIDTH; nc],
