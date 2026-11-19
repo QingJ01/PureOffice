@@ -226,7 +226,7 @@ impl Core {
         if t.has_row_revisions() { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let at = at.min(if cols { t.ncols() } else { t.rows.len() });
         if self.doc.tracking.enabled {
-            if cols || !super::core::rectangular_unmerged_table(t) || at < t.header_rows || self.path(table).is_none_or(|path| path.len() != 1) {
+            if cols || t.header_col || !super::core::rectangular_unmerged_table(t) || at < t.header_rows || self.path(table).is_none_or(|path| path.len() != 1) {
                 self.reject_track_edit(super::core::TrackEditError::Structure);
                 return;
             }
@@ -250,7 +250,7 @@ impl Core {
         if t.has_row_revisions() { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let r = s.raw(t);
         if self.doc.tracking.enabled {
-            if s.kind != CellSelKind::Rows || !super::core::rectangular_unmerged_table(t)
+            if s.kind != CellSelKind::Rows || t.header_col || !super::core::rectangular_unmerged_table(t)
                 || r.top < t.header_rows || r.bottom - r.top + 1 >= t.rows.len() || self.path(s.table).is_none_or(|path| path.len() != 1)
             {
                 self.reject_track_edit(super::core::TrackEditError::Structure);
@@ -576,6 +576,19 @@ mod tests {
         core.insert_blocks_at(vec![before.blocks[0].clone()], child_id, DropPlace::After); assert_eq!(core.doc, before);
         assert!(core.move_blocks(&[table], list_id, DropPlace::After));
         assert!(crate::docxml::parse(&crate::docxml::serialize(&core.doc)).is_ok());
+    }
+
+    #[test]
+    fn tracked_row_revisions_refuse_header_columns_without_mutation() {
+        use super::super::core::TrackEditError;
+        let (mut core, table) = core_with(2, 1); core.table_mut(table).unwrap().header_col = true; core.set_tracking(true, "Ada");
+        for row in [0, 1] {
+            core.select_cells(CellSel { table, anchor: (row, 0), head: (row, 0), kind: CellSelKind::Rows });
+            let before = (core.doc.clone(), core.sel, core.cell_sel);
+            core.table_insert(table, false, row); assert_eq!(core.take_track_error(), Some(TrackEditError::Structure));
+            core.table_delete_selected(); assert_eq!(core.take_track_error(), Some(TrackEditError::Structure));
+            assert_eq!((core.doc.clone(), core.sel, core.cell_sel), before);
+        }
     }
 
     fn core_with(nr: usize, nc: usize) -> (Core, BlockId) {
