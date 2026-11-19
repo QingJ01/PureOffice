@@ -4642,6 +4642,31 @@ mod ime_tests {
     }
 
     #[gpui::test]
+    fn qa_first_section_footnote_continuation_edits_visible_even_header(cx: &mut TestAppContext) {
+        let imported = crate::docx::import(include_bytes!("../../crates/core/tests/fixtures/NEW-footnote-first-section.docx"), &Default::default()).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(imported.doc, None, imported.page, window, cx));
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.repaginate(window);
+            let section = view.pages.pages[0].section_id.unwrap();
+            let page = &view.pages.pages[1];
+            assert_eq!(page.section_id, Some(section));
+            assert!(page.bands.iter().all(|band| band.placements.is_empty()));
+            assert!(!page.notes.is_empty());
+            let (header, footer) = super::render::header_footer_lines(&page.setup, 2, view.pages.len()).unwrap();
+            assert_eq!(header, vec!["OPEN EVEN HEADER"]);
+            assert_eq!(footer, vec!["OPEN EVEN FOOTER"]);
+            view.start_hf_edit(1, false, cx);
+            assert_eq!(view.hf_edit.unwrap().slot, crate::editor::core::HeaderFooterSlot::HeaderEven);
+            view.hf_insert("!", cx);
+            view.end_hf_edit(cx);
+            let setup = view.core.section_setup(section).unwrap();
+            assert_eq!(setup.header_even.text, "OPEN EVEN HEADER!");
+            assert_eq!(setup.header.text, "OPEN ODD HEADER");
+            assert_eq!(view.page_setup().header_even.text, "LATER EVEN HEADER");
+        }));
+    }
+
+    #[gpui::test]
     fn writer_custom_setup_dialog_saves_reopens_undoes_redoes_and_recovers(cx: &mut TestAppContext) {
         let mut store = crate::shared_store::SharedStore::open().unwrap();
         let (id, doc) = store.create().unwrap();

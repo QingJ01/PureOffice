@@ -2878,6 +2878,7 @@ impl Imp<'_> {
 
     fn sect_pr(&mut self, s: &El, z: &pureoffice_opc::Package, main: &str) -> Result<PageSetup, ImportError> {
         let mut page = PageSetup::default();
+        page.even_odd = self.even_odd;
         page.section_start = SectionBreak::from_ooxml(s.el("w:type").and_then(|kind| kind.attr("w:val")));
         if let Some(pg) = s.el("w:pgSz") {
             let (w, h) = (

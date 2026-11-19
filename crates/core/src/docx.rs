@@ -2442,12 +2442,15 @@ mod tests {
     fn title_page_and_even_odd_headers_respect_ooxml_on_off_values() {
         for (value, expected) in [(None, true), (Some("true"), true), (Some("1"), true), (Some("on"), true), (Some("false"), false), (Some("0"), false), (Some("off"), false)] {
             let attr = value.map(|value| format!(" w:val=\"{value}\"")).unwrap_or_default();
-            let main = format!(r#"<w:document xmlns:w="x"><w:body><w:sectPr><w:titlePg{attr}/></w:sectPr></w:body></w:document>"#);
+            let main = format!(r#"<w:document xmlns:w="x"><w:body><w:p><w:pPr><w:sectPr><w:titlePg{attr}/></w:sectPr></w:pPr></w:p><w:sectPr><w:titlePg{attr}/></w:sectPr></w:body></w:document>"#);
             let settings = format!(r#"<w:settings xmlns:w="x"><w:evenAndOddHeaders{attr}/></w:settings>"#);
             let bytes = mk_docx(&[("word/document.xml", &main), ("word/settings.xml", &settings)]);
-            let page = import(&bytes, &ImportOptions::default()).unwrap().page;
-            assert_eq!(page.title_page, expected, "titlePg {value:?}");
-            assert_eq!(page.even_odd, expected, "evenAndOddHeaders {value:?}");
+            let imported = import(&bytes, &ImportOptions::default()).unwrap();
+            let section = imported.doc.blocks.iter().find_map(|block| match &block.kind { BlockKind::Section { setup, .. } => Some(setup.as_ref()), _ => None }).unwrap();
+            for page in [&imported.page, section] {
+                assert_eq!(page.title_page, expected, "titlePg {value:?}");
+                assert_eq!(page.even_odd, expected, "evenAndOddHeaders {value:?}");
+            }
         }
         let bytes = mk_docx(&[("word/document.xml", r#"<w:document xmlns:w="x"><w:body><w:sectPr/></w:body></w:document>"#)]);
         let page = import(&bytes, &ImportOptions::default()).unwrap().page;

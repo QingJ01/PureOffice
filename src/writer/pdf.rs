@@ -497,6 +497,41 @@ mod tests {
     }
 
     #[test]
+    fn qa_first_section_footnote_continuation_uses_even_header_in_writer_and_pdf() {
+        let imported = pureoffice_core::docx::import(include_bytes!("../../crates/core/tests/fixtures/NEW-footnote-first-section.docx"), &Default::default()).unwrap();
+        let mut bytes = pureoffice_core::docx::export(&imported.doc, &pureoffice_core::docx::Options { page: Some(&imported.page), ..Default::default() }).bytes;
+        for imported in [imported, pureoffice_core::docx::import(&bytes, &Default::default()).unwrap()] {
+            let pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+            assert!(pages.len() >= 3);
+            for (index, expected) in [(1, "OPEN EVEN"), (2, "OPEN ODD")] {
+                let page = &pages.pages[index];
+                assert_eq!(page.section_id, pages.pages[0].section_id);
+                assert!(page.section_id.is_some());
+                assert!(page.bands.iter().all(|band| band.placements.is_empty()));
+                assert!(!page.notes.is_empty());
+                let (header, footer) = super::super::render::header_footer_lines(&page.setup, index + 1, pages.len()).unwrap();
+                assert_eq!(header, vec![format!("{expected} HEADER")]);
+                assert_eq!(footer, vec![format!("{expected} FOOTER")]);
+            }
+            let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+            for renderer in [pdf::render, pureoffice_core::pdf_portable::render] {
+                let parsed = pureoffice_pdf::Pdf::open(renderer(&output).unwrap()).unwrap();
+                for (index, expected, absent) in [(1, "OPEN EVEN", "OPEN ODD"), (2, "OPEN ODD", "OPEN EVEN")] {
+                    let text = parsed.text(index);
+                    assert!(text.contains(&format!("{expected} HEADER")), "page {}: {text}", index + 1);
+                    assert!(text.contains(&format!("{expected} FOOTER")), "page {}: {text}", index + 1);
+                    assert!(!text.contains(absent));
+                }
+            }
+            bytes = pureoffice_core::docx::export(&imported.doc, &pureoffice_core::docx::Options { page: Some(&imported.page), ..Default::default() }).bytes;
+            let reopened = pureoffice_core::docx::import(&bytes, &Default::default()).unwrap();
+            for block in &reopened.doc.blocks {
+                if let crate::model::BlockKind::Section { setup, .. } = &block.kind { assert!(setup.even_odd); }
+            }
+        }
+    }
+
+    #[test]
     fn mixed_section_page_sizes_reach_pdf_media_boxes() {
         let mut landscape = crate::page::PageSetup::default();
         landscape.custom_paper_mm = Some((210.01, 297.02));
