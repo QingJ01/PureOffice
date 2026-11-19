@@ -2128,8 +2128,8 @@ impl Core {
             let next = if forward { (current_index + 1) % out.len() } else { (current_index + out.len() - 1) % out.len() };
             return Some(out[next].clone());
         }
-        let pi = ids.iter().position(|id| *id == p.block).unwrap_or(0);
-        let pos_key = |target: &ReviewTarget| (ids.iter().position(|id| *id == target.position.block).unwrap_or(0), target.position.offset);
+        let pi = positions.get(&p.block).copied().unwrap_or(0);
+        let pos_key = |target: &ReviewTarget| (positions.get(&target.position.block).copied().unwrap_or(usize::MAX), target.position.offset);
         let at = (pi, p.offset);
         let next = if forward {
             out.iter().position(|target| pos_key(target) >= at).unwrap_or(0)

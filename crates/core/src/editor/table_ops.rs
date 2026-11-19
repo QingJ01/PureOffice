@@ -602,6 +602,22 @@ mod tests {
         core.review_all(true); assert!(!crate::compatibility::report(&core.doc, pureoffice_opc::FileKind::Rtf).has("writer.revisions"));
     }
 
+    #[test]
+    fn row_revision_navigation_uses_atomic_first_cell_positions() {
+        use super::super::core::ReviewKind;
+        let (mut core, table) = core_with(2, 1);
+        core.set_tracking(true, "Ada"); core.table_insert(table, false, 1);
+        let image = crate::docxml::parse("<img src=\"image.png\"/>").unwrap().blocks.remove(0); let image_id = image.id;
+        core.table_mut(table).unwrap().rows[1][0].blocks = vec![image, Block::text("tail")];
+        let start = core.table(table).unwrap().rows[0][0].blocks[0].id;
+        let after = core.doc.blocks.last_mut().unwrap();
+        let text_id = after.id; let mut text = RichText::default(); text.push("after", Marks { tracked: Some(Tracked { kind: TrackKind::Ins, id: "30".into(), author: "Ada".into(), date: String::new() }), ..Default::default() }); after.text = text;
+        let forward = core.next_review(Pos::new(start, 0), None, true).unwrap();
+        assert_eq!((forward.kind, forward.position), (ReviewKind::TableRow, Pos::new(image_id, 0)));
+        assert_eq!(core.next_review(Pos::new(start, 0), None, false).unwrap().position, Pos::new(text_id, 0));
+        assert_eq!(core.next_review(forward.position, Some(&forward), true).unwrap().position, Pos::new(text_id, 0));
+    }
+
     fn core_with(nr: usize, nc: usize) -> (Core, BlockId) {
         let t = Table {
             col_widths: vec![Table::DEFAULT_WIDTH; nc],
