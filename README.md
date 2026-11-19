@@ -14,6 +14,8 @@
 
 ## 特性
 
+- **Markdown HTML 导出**：Markdown 视图的“导出 HTML”命令生成浏览器可打开的 UTF-8 GFM 文档和响应式排版；原始 HTML 按文本转义，CSP 禁止脚本及外部资源加载。图片只允许本地文件和受限栅格 data URI，远程图片会被屏蔽；相对资源以源 Markdown 文件所在目录为基准，即使 HTML 另存到别处。无源文件路径的新建文档无法推断相对资源位置。此功能不是应用内 HTML 预览，导出不会保存或改写 Markdown 文档。可用 `cargo run -p pureoffice_core --example markdown_html -- crates/core/examples/markdown_html.md target/markdown-html.html` 生成示例。
+
 - **透视输出列宽**：自有透视表由根 UI 在新建、重配和刷新时测量输出标签，仅扩展默认宽度列或实际宽度仍匹配自有自动拟合 witness 的列，并与透视操作记入同一撤销历史；XLSX `bestFit` 是该 witness 的持久化来源，保存时仅标记仍匹配的自有列。手动改宽会使 witness 失效；旧文件中没有 `bestFit` 的非默认宽度保持原样，不猜测为自动宽度。普通工作表和外来透视表不会因 `bestFit` 获得拟合权限。UI、图表锚点和内部 PDF 共用模型坐标；纯 sheet engine 不执行字体测量或自动扩宽。参见 [OOXML Column.bestFit](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.spreadsheet.column?view=openxml-3.0.1)；不据此声称外部应用互操作已验证。
 
 - **分页写作**：A4/A3/A5/Letter 纸张，页边距、页眉页脚、页码、首页不同、奇偶页，所见即所得

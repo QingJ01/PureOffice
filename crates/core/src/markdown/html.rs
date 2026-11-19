@@ -1,0 +1,235 @@
+use comrak::{Arena, Options, nodes::{AstNode, NodeValue}};
+use std::path::Path;
+use url::Url;
+use uuid::Uuid;
+
+const CSP: &str = "default-src 'none'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; img-src file: data:; style-src 'unsafe-inline'";
+const BLOCKED_IMAGE: &str = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+
+pub fn export_html(source: &str, title: &str, source_path: Option<&Path>) -> String {
+    let mut options = Options::default();
+    options.extension.table = true;
+    options.extension.strikethrough = true;
+    options.extension.tasklist = true;
+    options.extension.autolink = true;
+    options.extension.footnotes = true;
+    options.extension.header_ids = Some(String::new());
+    options.extension.tagfilter = true;
+    options.render.unsafe_ = false;
+
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let arena = Arena::new();
+    let root = comrak::parse_document(&arena, source, &options);
+    let base_url = source_path.and_then(file_base);
+    let mut local_urls=Vec::new();
+    sanitize(root, base_url.as_ref(), source, &mut local_urls);
+    let mut rendered = Vec::new();
+    let _ = comrak::format_html(root, &options, &mut rendered);
+    let mut body = String::from_utf8_lossy(&rendered).into_owned();
+    for (marker,url) in local_urls {
+        for attribute in ["href", "src"] {
+            body=body.replace(&format!("{attribute}=\"{marker}\""),&format!("{attribute}=\"{}\"",escape_html(&url)));
+        }
+    }
+    format!("<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\n<title>{}</title>\n<style>\n:root{{color-scheme:light dark;color:CanvasText;background:Canvas;font-family:system-ui,-apple-system,\"Segoe UI\",\"Noto Sans CJK SC\",\"Noto Sans CJK JP\",sans-serif;line-height:1.7}}\nbody{{margin:0 auto;padding:clamp(20px,5vw,56px);max-width:900px;overflow-wrap:anywhere}}\nmain{{min-width:0}}\nh1,h2,h3,h4,h5,h6{{line-height:1.25;margin:1.6em 0 .65em}}\nh1{{font-size:2.1em;border-bottom:1px solid color-mix(in srgb,CanvasText 24%,transparent);padding-bottom:.3em}}\np,ul,ol,blockquote,table,pre{{margin:1em 0}}\nblockquote{{border-left:3px solid color-mix(in srgb,CanvasText 38%,transparent);margin-left:0;padding:.1em 1em;color:inherit;opacity:.85}}\ncode,pre{{font-family:ui-monospace,SFMono-Regular,Consolas,\"Liberation Mono\",monospace}}\ncode{{background:color-mix(in srgb,CanvasText 10%,Canvas);border-radius:4px;padding:.12em .35em}}\npre{{overflow:auto;padding:1em;border-radius:8px;background:color-mix(in srgb,CanvasText 10%,Canvas)}}\npre code{{background:none;padding:0}}\ntable{{border-collapse:collapse;display:block;max-width:100%;overflow:auto}}\nth,td{{border:1px solid color-mix(in srgb,CanvasText 28%,transparent);padding:.45em .75em;text-align:left}}\nimg{{max-width:100%;height:auto}}\nhr{{border:0;border-top:1px solid color-mix(in srgb,CanvasText 28%,transparent);margin:2em 0}}\na{{color:inherit;text-underline-offset:.16em}}\n</style>\n</head>\n<body><main>\n{body}\n</main></body>\n</html>\n", escape_html(title), body = body)
+}
+
+fn file_base(path: &Path) -> Option<Url> {
+    let path = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
+    let mut url = Url::from_file_path(path).ok()?;
+    url.path_segments_mut().ok()?.pop().push("");
+    Some(url)
+}
+
+fn sanitize<'a>(root: &'a AstNode<'a>, base: Option<&Url>, source:&str, local_urls:&mut Vec<(String,String)>) {
+    let mut nodes = vec![root];
+    while let Some(node) = nodes.pop() {
+        nodes.extend(node.children());
+        let replacement = {
+            let data = node.data.borrow();
+            match &data.value {
+                NodeValue::HtmlBlock(block) => Some(NodeValue::Text(block.literal.clone())),
+                NodeValue::HtmlInline(html) => Some(NodeValue::Text(html.clone())),
+                NodeValue::Image(link) if !safe_image(&link.url) => {
+                    let mut link = link.clone();
+                    link.url = BLOCKED_IMAGE.into();
+                    Some(NodeValue::Image(link))
+                }
+                NodeValue::Image(link) => file_resource_url(&link.url, base).map(|url| {
+                    let mut link = link.clone();
+                    link.url = file_marker(&url, source, local_urls);
+                    NodeValue::Image(link)
+                }),
+                NodeValue::Link(link) if !safe_link(&link.url) => {
+                    let mut link = link.clone();
+                    link.url = "#".into();
+                    Some(NodeValue::Link(link))
+                }
+                NodeValue::Link(link) => file_resource_url(&link.url, base).map(|url| {
+                    let mut link = link.clone();
+                    link.url = file_marker(&url, source, local_urls);
+                    NodeValue::Link(link)
+                }),
+                _ => None,
+            }
+        };
+        if let Some(value) = replacement { node.data.borrow_mut().value = value; }
+    }
+}
+
+fn file_resource_url(value:&str,base:Option<&Url>)->Option<Url> {
+    if value.starts_with('#') || value.starts_with('?') {return None;}
+    if Path::new(value).is_absolute() {return Url::from_file_path(value).ok();}
+    if let Ok(url)=Url::parse(value) {return (url.scheme()=="file"&&local_file(&url)).then_some(url);}
+    base?.join(value).ok()
+}
+
+fn file_marker(url:&Url,source:&str,local_urls:&mut Vec<(String,String)>)->String {
+    let marker=loop {
+        let marker=format!("https://pureoffice.invalid/pureoffice-local-{}",Uuid::new_v4());
+        if !source.contains(&marker)&&!local_urls.iter().any(|(used,_)|used==&marker) {break marker;}
+    };
+    local_urls.push((marker.clone(),url.to_string()));
+    marker
+}
+
+fn safe_link(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.starts_with("//") || value.starts_with("\\\\") { return false; }
+    if Path::new(value).is_absolute() { return true; }
+    match Url::parse(value) {
+        Ok(url) => matches!(url.scheme(), "http" | "https" | "mailto") || url.scheme() == "file" && local_file(&url),
+        Err(_) => !value.chars().any(char::is_control),
+    }
+}
+
+fn safe_image(value: &str) -> bool {
+    let value = value.trim();
+    if value.starts_with("//") || value.starts_with("\\\\") { return false; }
+    if Path::new(value).is_absolute() { return true; }
+    match Url::parse(value) {
+        Ok(url) => match url.scheme() {
+            "file" => local_file(&url),
+            "data" => ["data:image/png;", "data:image/jpeg;", "data:image/gif;", "data:image/webp;", "data:image/bmp;", "data:image/avif;"].iter().any(|prefix| value.to_ascii_lowercase().starts_with(prefix)),
+            _ => false,
+        },
+        Err(_) => !value.chars().any(char::is_control),
+    }
+}
+
+fn local_file(url: &Url) -> bool {
+    url.host_str().is_none_or(|host| host.eq_ignore_ascii_case("localhost")) && url.username().is_empty() && url.password().is_none()
+}
+
+fn escape_html(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        escaped.push_str(match ch {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#39;",
+            _ => { escaped.push(ch); continue; }
+        });
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{export_html,file_base};
+
+    #[test]
+    fn exports_gfm_and_readable_unicode_html() {
+        let html = export_html("# 标题\n\n~~删除~~ **加粗**\n\n- [x] 已完成\n\n| 列 | 值 |\n| --- | --- |\n| A | 中文 |\n\n```rust\nfn main() {}\n```\n\nhttps://example.com\n\n注脚[^1]\n\n[^1]: 说明\n", "中文文档", None);
+        for expected in ["<h1><a href=\"#标题\" aria-hidden=\"true\" class=\"anchor\" id=\"标题\"></a>标题</h1>", "<del>删除</del>", "<strong>加粗</strong>", "type=\"checkbox\"", "<table>", "中文", "<pre><code class=\"language-rust\">", "href=\"https://example.com\"", "footnote", "Noto Sans CJK", "color-mix(in srgb", "CanvasText"] { assert!(html.contains(expected), "missing {expected}: {html}"); }
+        let stylesheet=html.split("<style>\n").nth(1).unwrap().split("</style>").next().unwrap();
+        assert!(!stylesheet.contains('#'));
+    }
+
+    #[test]
+    fn links_chinese_heading_ids_and_preserves_footnote_ids() {
+        let html=export_html("# 清单\n\n[本页链接](#清单)\n\n注脚[^1]\n\n[^1]: 说明\n", "标题", None);
+        assert!(html.contains("<h1><a href=\"#清单\" aria-hidden=\"true\" class=\"anchor\" id=\"清单\"></a>清单</h1>"),"{html}");
+        assert!(html.contains("<a href=\"#%E6%B8%85%E5%8D%95\">本页链接</a>"),"{html}");
+        assert!(html.contains("id=\"fnref-1\""),"{html}");
+        assert!(html.contains("<li id=\"fn-1\">"),"{html}");
+    }
+
+    #[test]
+    fn exports_empty_markdown_as_a_complete_document() {
+        let html=export_html("", "", None);
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("<meta charset=\"utf-8\">"));
+        assert!(html.contains("<body><main>\n\n</main></body>"));
+        assert!(!html.contains("<h1>"));
+    }
+
+    #[test]
+    fn raw_html_and_dangerous_urls_are_inert() {
+        let html = export_html("<script>alert(1)</script>\n<img src=x onerror=alert(1)>\n<style>body{display:none}</style>\n\n[bad](javascript:alert%281%29) ![remote](https://example.com/p.png) ![svg](data:image/svg+xml,%3Csvg%3E)\n", "Title", None);
+        assert!(!html.contains("<script>"));
+        assert_eq!(html.matches("<style>").count(), 1);
+        assert!(!html.contains("<style>body{display:none}"));
+        assert!(!html.contains("<img src=x onerror="));
+        assert!(html.contains("&lt;img src=x onerror="));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("href=\"javascript:"));
+        assert!(!html.contains("src=\"https://example.com"));
+        assert!(!html.contains("src=\"data:image/svg+xml"));
+        assert!(html.contains("img-src file: data:"));
+        assert!(html.contains("script-src 'none'"));
+    }
+
+    #[test]
+    fn escapes_title_and_resolves_relative_resources_from_source_file() {
+        let path = std::env::temp_dir().join("Pure Office #1").join("文档.md");
+        let base=file_base(&path).unwrap();
+        let html = export_html("[章节](guide%20%23%E4%B8%80.md) [锚点](#section)\n\n![图片](images/%E5%B0%81%E9%9D%A2%20%231.png)\n", "<题目 & \"引号\" '", Some(&path));
+        assert!(html.contains("<title>&lt;题目 &amp; &quot;引号&quot; &#39;</title>"));
+        assert!(!html.contains("<base "));
+        assert!(html.contains(&format!("href=\"{}\"",base.join("guide%20%23%E4%B8%80.md").unwrap())), "{html}");
+        assert!(html.contains("href=\"#section\""), "{html}");
+        assert!(html.contains(&format!("src=\"{}\"",base.join("images/%E5%B0%81%E9%9D%A2%20%231.png").unwrap())), "{html}");
+        assert!(html.contains("base-uri 'none'"));
+    }
+
+    #[test]
+    fn restores_many_distinct_local_resources_without_prefix_collisions() {
+        let mut source=String::from("[literal](https://pureoffice.invalid/pureoffice-local-1)\n\n");
+        for n in 0..12 {source.push_str(&format!("[link{n}](docs/file-{n}.md) ![image{n}](assets/image-{n}.png)\n\n"));}
+        let path=std::env::temp_dir().join("markdown.md");
+        let base=file_base(&path).unwrap();
+        let html=export_html(&source,"Many resources",Some(&path));
+        for n in 0..12 {
+            assert!(html.contains(&format!("href=\"{}\"",base.join(&format!("docs/file-{n}.md")).unwrap())),"missing link{n}: {html}");
+            assert!(html.contains(&format!("src=\"{}\"",base.join(&format!("assets/image-{n}.png")).unwrap())),"missing image{n}: {html}");
+        }
+        assert!(html.contains("href=\"https://pureoffice.invalid/pureoffice-local-1\""));
+        assert_eq!(html.matches("pureoffice-local-").count(),1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_windows_absolute_local_resources() {
+        let source=std::env::temp_dir().join("markdown.md");
+        let resource=std::env::temp_dir().join("Pure Office #1").join("图片.png");
+        let path=resource.to_string_lossy();
+        assert!(super::safe_image(&path));
+        assert!(super::safe_link(&path));
+        assert_eq!(super::file_resource_url(&path,super::file_base(&source).as_ref()),Some(url::Url::from_file_path(resource).unwrap()));
+    }
+
+    #[test]
+    fn allows_local_and_raster_data_images_but_not_network_urls() {
+        let path=std::env::temp_dir().join("doc.md");
+        let expected=file_base(&path).unwrap().join("images/a.png").unwrap();
+        let html = export_html("![relative](images/a.png) ![data](data:image/png;base64,AAAA) ![remote](//example.com/a.png)\n", "Images", Some(&path));
+        assert!(html.contains(&format!("src=\"{expected}\"")));
+        assert!(html.contains("src=\"data:image/png;base64,AAAA\""));
+        assert!(!html.contains("src=\"//example.com"));
+        assert!(!html.contains("https://example.com"));
+        assert!(!html.contains("pureoffice.invalid"));
+    }
+}

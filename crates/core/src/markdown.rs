@@ -4,7 +4,9 @@ use crate::model::*;
 use std::path::PathBuf;
 
 mod import;
+mod html;
 pub use import::{from_markdown, raw_source, raw_preview, source_block};
+pub use html::export_html;
 
 /// 导出 Markdown 设置.
 #[derive(Default)]
@@ -33,7 +35,7 @@ pub fn export(doc: &Document, opts: &Options) -> Export {
     export_paths(doc,opts,false)
 }
 
-fn source_export(doc:&Document)->String {
+pub fn source_export(doc:&Document)->String {
     export_paths(doc,&Options {assets:Some("assets"),..Default::default()},true).text
 }
 
