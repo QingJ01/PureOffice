@@ -2605,7 +2605,8 @@ impl Imp<'_> {
             if let Some(spacing) = ppr.el("w:spacing") {
                 out.para.space_before = spacing.attr("w:before").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
                 out.para.space_after = spacing.attr("w:after").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
-                out.para.line_spacing = spacing.attr("w:line").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 240.;
+                out.para.absolute_line_spacing = crate::model::AbsoluteLineSpacing::parse(spacing.attr("w:lineRule").unwrap_or("auto"), spacing.attr("w:line").unwrap_or("0"));
+                out.para.line_spacing = if out.para.absolute_line_spacing.is_some() { 0. } else { spacing.attr("w:line").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 240. };
             }
             if let Some(change) = ppr.el("w:pPrChange") {
                 let previous = change.el("w:pPr");
@@ -3758,7 +3759,8 @@ fn parse_paragraph_properties(ppr: &El) -> (Align, Option<ColorName>, crate::mod
     if let Some(spacing) = ppr.el("w:spacing") {
         para.space_before = spacing.attr("w:before").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
         para.space_after = spacing.attr("w:after").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
-        para.line_spacing = spacing.attr("w:line").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 240.;
+        para.absolute_line_spacing = crate::model::AbsoluteLineSpacing::parse(spacing.attr("w:lineRule").unwrap_or("auto"), spacing.attr("w:line").unwrap_or("0"));
+        para.line_spacing = if para.absolute_line_spacing.is_some() { 0. } else { spacing.attr("w:line").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 240. };
     }
     (align, bg, para)
 }
@@ -4459,6 +4461,30 @@ mod revision_import_preflight_tests {
         let revision = imported.doc.blocks[0].text.spans().find_map(|(_, marks)| marks.format_revision.as_ref()).unwrap();
         assert_eq!(revision.metadata.id, "9");
         assert!(!revision.previous.bold);
+    }
+
+    #[test]
+    fn pr18_new6_absolute_spacing_is_not_silently_rewritten_as_a_multiplier() {
+        for rule in ["exact", "atLeast"] {
+            for value in [480, 481, 0, -240] {
+                let xml = format!("<w:document xmlns:w=\"{WORD_NS}\"><w:body><w:p><w:pPr><w:spacing w:line=\"{value}\" w:lineRule=\"{rule}\"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>");
+                let mut document = import(&raw_docx(&xml), &ImportOptions::default()).unwrap().doc;
+                for _ in 0..2 {
+                    let mut core = crate::editor::core::Core::new(document);
+                    let id = core.doc.blocks[0].id; core.set_tracking(true, "Ada"); let before = core.doc.clone(); core.set_align(&[id], Align::Center);
+                    assert_eq!(core.take_track_error(), Some(crate::editor::core::TrackEditError::Formatting)); assert_eq!(core.doc, before);
+                    let para = core.doc.blocks[0].para;
+                    assert_eq!(para.line_spacing, 0.); assert_eq!(para.absolute_line_spacing, crate::model::AbsoluteLineSpacing::parse(rule, &value.to_string()));
+                    assert_eq!(serde_json::from_str::<crate::model::Paragraph>(&serde_json::to_string(&para).unwrap()).unwrap(), para);
+                    document = crate::docxml::parse(&crate::docxml::serialize(&core.doc)).unwrap(); assert_eq!(document.blocks[0].para, para);
+                    let bytes = export(&document, &Options::default()).bytes; let saved = Package::read(&bytes).unwrap().text("word/document.xml").unwrap();
+                    assert!(saved.contains(&format!("w:line=\"{value}\" w:lineRule=\"{rule}\"")), "{saved}");
+                    document = import(&bytes, &ImportOptions::default()).unwrap().doc; assert_eq!(document.blocks[0].para, para);
+                }
+            }
+        }
+        assert_eq!(serde_json::from_str::<crate::model::Paragraph>("{}").unwrap(), Default::default());
+        for xml in ["<p line-rule=\"exact\">x</p>", "<p line-rule=\"bogus\" line-twips=\"480\">x</p>"] { assert!(crate::docxml::parse(xml).is_err()); }
     }
 
     #[test]

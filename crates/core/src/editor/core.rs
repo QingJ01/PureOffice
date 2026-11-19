@@ -180,6 +180,7 @@ fn tracked_paragraph_format_reopenable(format: &crate::model::ParagraphFormat) -
     let p = format.para;
     [p.indent_first, p.indent_left, p.indent_right, p.space_before, p.space_after].into_iter().all(|value| units(value, 15.))
         && units(p.line_spacing, 240.)
+        && p.absolute_line_spacing.is_none()
         && format.bg.as_ref().is_none_or(|name| crate::palette::bg_swatch(&name.0).is_some())
 }
 
@@ -3202,6 +3203,7 @@ impl Core {
             let Some(block) = self.block(*id).cloned() else { continue };
             let mut para = block.para;
             update(&mut para);
+            if para.line_spacing != block.para.line_spacing && para.absolute_line_spacing == block.para.absolute_line_spacing { para.absolute_line_spacing = None; }
             if para == block.para { continue; }
             if let Some(block) = self.block_mut(*id) {
                 block.para = para;
@@ -3232,6 +3234,7 @@ impl Core {
             let before = crate::model::ParagraphFormat { align: block.align, bg: block.bg.clone(), para: block.para };
             let mut after = before.clone();
             update(&mut after);
+            if after.para.line_spacing != before.para.line_spacing && after.para.absolute_line_spacing == before.para.absolute_line_spacing { after.para.absolute_line_spacing = None; }
             if after == before { continue; }
             if tracking {
                 if block.paragraph_mark.is_some() || self.previous_sibling_has_paragraph_mark(id) {
