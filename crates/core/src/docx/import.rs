@@ -1057,10 +1057,8 @@ fn table_row_revision(tr: &El) -> Option<Tracked> {
     let trpr = tr.el("w:trPr")?;
     let (kind, marker) = if let Some(marker) = trpr.el("w:ins") {
         (TrackKind::Ins, marker)
-    } else if let Some(marker) = trpr.el("w:del") {
-        (TrackKind::Del, marker)
     } else {
-        return None;
+        (TrackKind::Del, trpr.el("w:del")?)
     };
     Some(Tracked {
         kind,
