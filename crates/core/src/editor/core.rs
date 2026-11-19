@@ -26,6 +26,7 @@ pub enum TrackEditError {
     Formatting,
     CodeBlock,
     Structure,
+    PendingRowRevisions,
     HeaderFooter,
     InvalidRange,
     IdExhausted,
@@ -43,6 +44,7 @@ impl TrackEditError {
             Self::Formatting => ("此格式更改无法作为跟踪修订保真保存；请关闭跟踪后操作", "This formatting change cannot be preserved as a tracked revision; turn tracking off to apply it."),
             Self::CodeBlock => ("代码块内的修订跟踪暂不支持", "Tracked editing is unsupported inside code blocks."),
             Self::Structure => ("跟踪修订暂不支持结构或对象修改；请关闭跟踪后操作", "Structural and object edits are not tracked; turn tracking off to make this change."),
+            Self::PendingRowRevisions => ("表格中有待审的行修订，请先接受或拒绝后再修改表格结构", "This table has pending row revisions. Accept or reject them before changing its structure."),
             Self::HeaderFooter => ("跟踪修订暂不支持页眉或页脚修改；请关闭跟踪后操作", "Header and footer edits are not tracked; turn tracking off to make this change."),
             Self::InvalidRange => ("跟踪修订无法处理此文字范围", "Tracked changes cannot process this text range."),
             Self::IdExhausted => ("无法分配修订编号", "Could not allocate a revision ID."),
@@ -3653,8 +3655,8 @@ impl Core {
 
     /// Move block `id` before/after `target` (drag and drop).
     pub fn move_block(&mut self, id: BlockId, target: BlockId, after: bool) {
+        if self.path(target).is_some_and(|path| path.len() != 1) && self.block(id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block))) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
-        if self.path(target).is_some_and(|path| path.len() != 1) && self.block(id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block))) { self.reject_track_edit(TrackEditError::Structure); return; }
         if id == target {
             return;
         }
@@ -3674,9 +3676,9 @@ impl Core {
     /// Drag and drop: move `ids` (top-most blocks, document order) next to
     /// `target` or in as its first children. False when nothing would change.
     pub fn move_blocks(&mut self, ids: &[BlockId], target: BlockId, place: DropPlace) -> bool {
-        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return false; }
         let Some(tp) = self.path(target) else { return false };
-        if (place == DropPlace::FirstChild || tp.len() != 1) && ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::Structure); return false; }
+        if (place == DropPlace::FirstChild || tp.len() != 1) && ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return false; }
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return false; }
         if ids.iter().any(|id| self.path(*id).is_none_or(|p| tp.starts_with(&p))) {
             return false;
         }
@@ -3718,8 +3720,8 @@ impl Core {
 
     /// New blocks (dropped files) placed relative to `target`, as one edit.
     pub fn insert_blocks_at(&mut self, blocks: Vec<Block>, target: BlockId, place: DropPlace) {
+        if (place == DropPlace::FirstChild || self.path(target).is_some_and(|path| path.len() != 1)) && blocks_have_row_revisions(&blocks) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
-        if (place == DropPlace::FirstChild || self.path(target).is_some_and(|path| path.len() != 1)) && blocks_have_row_revisions(&blocks) { self.reject_track_edit(TrackEditError::Structure); return; }
         if blocks.is_empty() || self.path(target).is_none() {
             return;
         }
@@ -4637,11 +4639,11 @@ impl Core {
     /// Paste blocks at the caret. The first pasted paragraph joins the text
     /// before the caret and the text after the caret joins the last one.
     pub fn paste_blocks(&mut self, blocks: Vec<Block>) {
+        if blocks_have_row_revisions(&blocks) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         if blocks.is_empty() {
             return;
         }
-        if blocks_have_row_revisions(&blocks) { self.reject_track_edit(TrackEditError::Structure); return; }
         fn clear_history(block: &mut Block) {
             block.text.update_marks(0..block.text.len(), |marks| marks.format_revision = None);
             block.paragraph_format_revision = None;

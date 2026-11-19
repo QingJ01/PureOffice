@@ -669,9 +669,13 @@ impl WriterView {
 
     /// 行/列 insertion and deletion at the caret (⌥⌘ shortcuts + context menu).
     pub fn table_op(&mut self, op: TableOp, cx: &mut Context<Self>) {
+        let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block) else { return };
+        if self.core.table(table).is_some_and(|table| table.has_row_revisions()) {
+            self.core.reject_track_edit(crate::editor::core::TrackEditError::PendingRowRevisions);
+            self.show_track_error(cx); return;
+        }
         if !matches!(op, TableOp::InsertRowBelow | TableOp::InsertRowAbove | TableOp::DeleteRow)
             && self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
-        let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block) else { return };
         match op {
             TableOp::InsertRowBelow => self.core.table_insert(table, false, r + 1),
             TableOp::InsertRowAbove => self.core.table_insert(table, false, r),
