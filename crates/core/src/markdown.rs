@@ -46,9 +46,11 @@ pub fn file_url_path(value:&str)->Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::{OsStrExt,OsStringExt};
-        if !url.path().ends_with('/') {
+        let url_path=url.path().as_bytes();
+        let encoded_slash=url_path.ends_with(b"%2F")||url_path.ends_with(b"%2f");
+        if !url_path.ends_with(b"/") && !encoded_slash {
             let bytes=path.as_os_str().as_bytes();
-            if bytes.len()>1 && bytes.ends_with(b"/") {
+            if bytes.len()>=3 && bytes.ends_with(b"/") && bytes[bytes.len()-3].is_ascii_alphabetic() && matches!(bytes[bytes.len()-2],b':'|b'|') {
                 return Some(PathBuf::from(std::ffi::OsString::from_vec(bytes[..bytes.len()-1].to_vec())));
             }
         }
@@ -523,6 +525,18 @@ mod tests {
         let directory=file_url_path(directory_url.as_str()).unwrap();
         assert!(directory.as_os_str().as_bytes().ends_with(b"/"));
         assert_eq!(file_url_path("file:///").unwrap().as_os_str().as_bytes(),b"/");
+        let regular=root.join("regular");
+        std::fs::write(&regular,b"resource").unwrap();
+        let regular_url=url::Url::from_file_path(&regular).unwrap().to_string();
+        assert!(regular.is_file());
+        for slash in ["%2F","%2f"] {
+            let candidate=format!("{regular_url}{slash}");
+            let resolved=file_url_path(&candidate).unwrap();
+            let mut expected=regular.as_os_str().as_bytes().to_vec();
+            expected.push(b'/');
+            assert_eq!(resolved.as_os_str().as_bytes(),expected.as_slice(),"{candidate}");
+            assert!(!resolved.is_file(),"{candidate} -> {resolved:?}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }
