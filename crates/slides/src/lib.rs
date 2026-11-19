@@ -836,11 +836,22 @@ impl Presentation {
     }
     fn checked_next_shape_id(&self,ix:usize)->Result<u32,String>{fn max(v:&[Shape])->u32{v.iter().map(|s|s.id.max(max(&s.children))).max().unwrap_or(1)}self.slides.get(ix).ok_or_else(||"slide index is out of range".to_string())?;max(&self.slides[ix].shapes).checked_add(1).ok_or_else(||"shape ID space is exhausted".into())}
 
+    fn foreign_copy_package(&self,source:&Shape)->Result<Package,String>{
+        let mut pkg=self.pkg.clone();
+        if let Some(parts)=&source.diagram_parts
+            && parts.foreign_text.as_ref().is_some_and(|model|model.labels.iter().any(|label|label.text!=label.original))
+            && let Some((data_part,data,drawing_part,drawing))=smartart_ooxml::prepare_foreign_text(parts)?{
+            pkg.put(&data_part,data,Some("application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"));
+            pkg.put(&drawing_part,drawing,Some("application/vnd.ms-office.drawingml.diagramDrawing+xml"));
+        }
+        Ok(pkg)
+    }
+
     pub fn editable_cache_copy(&self,ix:usize,source:&Shape)->Result<Shape,String>{
         if self.slides.get(ix).is_none(){return Err("slide index is out of range".into());}
         let parts=source.diagram_parts.as_ref().filter(|_|source.smart_art.is_none()).ok_or_else(||"selection has no foreign SmartArt cache".to_string())?;
         if !self.pkg.has(&parts.drawing.part){return Err("foreign cached drawing is missing".into());}
-        let drawing=self.pkg.text(&parts.drawing.part).ok_or_else(||"foreign cached drawing is missing".to_string())?;let ctx=Ctx{theme:&self.theme,layout:None,master:None,styles:None,rels:self.pkg.rels(&parts.drawing.part),pkg:&self.pkg};
+        let pkg=self.foreign_copy_package(source)?;let drawing=pkg.text(&parts.drawing.part).ok_or_else(||"foreign cached drawing is missing".to_string())?;let ctx=Ctx{theme:&self.theme,layout:None,master:None,styles:None,rels:pkg.rels(&parts.drawing.part),pkg:&pkg};
         let mut children=smartart_ooxml::cache_children_strict(&drawing,(source.x,source.y,source.w,source.h),&ctx)?;
         fn supported(shape:&Shape)->Result<(),String>{if !matches!(shape.kind,Kind::Shape|Kind::Group){return Err(format!("unsupported cached shape kind {:?}",shape.kind));}
         if shape.image.is_some()||shape.chart.is_some()||shape.smart_art.is_some()||shape.diagram_parts.is_some()||shape.embed.is_some()||!shape.table.is_empty(){return Err("cached shape contains unsupported linked or embedded content".into());}
@@ -857,7 +868,7 @@ impl Presentation {
     pub fn execute_foreign_layout_copy(&self,ix:usize,source:&Shape)->Result<Shape,String>{
         if self.slides.get(ix).is_none(){return Err("slide index is out of range".into());}
         let parts=source.diagram_parts.as_ref().filter(|_|source.smart_art.is_none()).ok_or_else(||"selection has no foreign SmartArt data/layout".to_string())?;if !self.pkg.has(&parts.data.part)||!self.pkg.has(&parts.layout.part){return Err("foreign SmartArt data or layout is missing".into());}
-        let mut children=foreign_layout::execute(&self.pkg,parts,(source.x,source.y,source.w,source.h))?;let base=self.checked_next_shape_id(ix)?;let mut next=base.checked_add(1).ok_or_else(||"shape ID space is exhausted".to_string())?;fn assign(shape:&mut Shape,next:&mut u32)->Result<(),String>{shape.id= *next;*next=next.checked_add(1).ok_or_else(||"shape ID space is exhausted".to_string())?;shape.dirty=true;shape.raw.clear();for child in &mut shape.children{assign(child,next)?;}Ok(())}for child in &mut children{assign(child,&mut next)?;}
+        let pkg=self.foreign_copy_package(source)?;let mut children=foreign_layout::execute(&pkg,parts,(source.x,source.y,source.w,source.h))?;let base=self.checked_next_shape_id(ix)?;let mut next=base.checked_add(1).ok_or_else(||"shape ID space is exhausted".to_string())?;fn assign(shape:&mut Shape,next:&mut u32)->Result<(),String>{shape.id= *next;*next=next.checked_add(1).ok_or_else(||"shape ID space is exhausted".to_string())?;shape.dirty=true;shape.raw.clear();for child in &mut shape.children{assign(child,next)?;}Ok(())}for child in &mut children{assign(child,&mut next)?;}
         let mut group=Shape::new(base,"Execute layout copy","rect",(source.x,source.y,source.w,source.h));group.kind=Kind::Group;group.rot=source.rot;group.flip_h=source.flip_h;group.flip_v=source.flip_v;group.children=children;Ok(group)
     }
 

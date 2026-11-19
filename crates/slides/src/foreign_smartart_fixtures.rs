@@ -1,6 +1,14 @@
 use super::*;
 use crate::smartart::{Layout,SmartArt};
 
+#[test]
+fn foreign_copies_include_unsaved_text_edits(){
+    let mut p=open_variant("exec-snake");let index=p.slides[0].shapes.iter().position(|shape|shape.diagram_parts.is_some()).unwrap();let before=p.pkg.write();
+    p.slides[0].shapes[index].set_foreign_smartart_text("Changed Alpha\nChanged Beta\nChanged Gamma").unwrap();let source=p.slides[0].shapes[index].clone();
+    for copy in [p.editable_cache_copy(0,&source).unwrap(),p.execute_foreign_layout_copy(0,&source).unwrap()]{assert_eq!(copy.children.iter().map(|shape|shape.text.as_ref().unwrap().plain()).collect::<Vec<_>>(),vec!["Changed Alpha","Changed Beta","Changed Gamma"]);}
+    assert_eq!(p.pkg.write(),before);
+}
+
 const IDS: [&str; 4] = [
     "{00000000-0000-0000-0000-000000000001}",
     "{00000000-0000-0000-0000-000000000002}",
