@@ -1171,6 +1171,58 @@ fn combo_chart_property_edits_keep_global_series_identity() {
 }
 
 #[test]
+fn libreoffice_combo_import_edit_and_round_trip_preserve_foreign_styles() {
+    let bytes=include_bytes!("../tests/fixtures/libreoffice-four-series-combo.pptx");
+    let mut presentation=Presentation::open(bytes).unwrap();
+    let id=presentation.slides[0].shapes.iter().find(|shape|shape.chart.is_some()).unwrap().id;
+    let part=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.clone().unwrap();
+    let source=presentation.pkg.text(&part).unwrap();
+    let original=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().clone();
+    assert_eq!(original.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Units","Profit","Margin"]);
+    assert_eq!(original.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Line)]);
+    assert_eq!(pureoffice_opc::chart::global_series_order(&source),Some(vec![0,1,2,3]));
+    assert_eq!(original.categories,vec!["Jan","Feb","Mar","Apr","May"]);
+    assert_eq!(original.series.iter().map(|series|series.values.clone()).collect::<Vec<_>>(),vec![vec![Some(120.),Some(150.),Some(142.),Some(188.),Some(210.)],vec![Some(85.),Some(92.),Some(88.),Some(108.),Some(119.)],vec![Some(18.),Some(25.),Some(22.),Some(34.),Some(41.)],vec![Some(15.),Some(17.),Some(16.),Some(18.),Some(19.)]]);
+    assert_eq!(original.colors,vec![Some(0xD94F70),Some(0x65A765),Some(0x2878B5),Some(0xED8A22)]);
+    let identities=|xml:&str| {
+        let root=pureoffice_opc::xml::parse(xml).unwrap();let plot=root.find("plotArea").unwrap();
+        let mut values=plot.children.iter().filter(|group|group.name.ends_with("Chart")).flat_map(|group|group.children.iter().filter(|series|series.name=="ser")).map(|series| {
+            (series.child("order").unwrap().attr("val").unwrap().to_string(),series.child("idx").unwrap().attr("val").unwrap().to_string())
+        }).collect::<Vec<_>>();
+        values.sort_by_key(|(order,_)|order.parse::<u32>().unwrap());values
+    };
+    let original_identities=identities(&source);
+    let no_op=presentation.save().unwrap();
+    assert_eq!(Package::read(&no_op).unwrap().text(&part).as_deref(),Some(source.as_str()));
+
+    let colors=vec![Some(0x123456),Some(0x234567),Some(0x345678),Some(0x456789)];
+    let slide=&mut presentation.slides[0];
+    let shape=slide.shapes.iter_mut().find(|shape|shape.id==id).unwrap();
+    let chart=shape.chart.as_mut().unwrap();chart.title="LibreOffice title edit".into();chart.colors=colors.clone();chart.categories[0]="Jan updated".into();chart.series[0].values[0]=Some(999.);shape.dirty=true;slide.dirty=true;
+    let saved=presentation.save().unwrap();
+    let edited=Package::read(&saved).unwrap().text(&part).unwrap();
+    assert_eq!(pureoffice_opc::chart::global_series_order(&edited),Some(vec![0,1,2,3]));
+    assert_eq!(identities(&edited),original_identities);
+    for marker in ["<c:lang","<c:roundedCorners","<c:dLbls","<c:marker val=\"1\"","<c:smooth val=\"1\"","w=\"6480\"","<c:txPr"] {assert!(edited.contains(marker),"missing preserved LibreOffice style {marker}");}
+    let parsed=pureoffice_opc::chart::supported_chart(&edited).unwrap();
+    let mut expected=original.clone();expected.series[0].values[0]=Some(999.);
+    assert_eq!(parsed.title,"LibreOffice title edit");assert_eq!(parsed.series,expected.series);assert_eq!(parsed.categories,vec!["Jan updated","Feb","Mar","Apr","May"]);assert_eq!(parsed.colors,colors);
+    let reopened=Presentation::open(&saved).unwrap();
+    assert_eq!(reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&parsed));
+
+    let mut structural=Presentation::open(bytes).unwrap();
+    let before=structural.pkg.text(&part).unwrap();
+    let slide=&mut structural.slides[0];let shape=slide.shapes.iter_mut().find(|shape|shape.id==id).unwrap();shape.chart.as_mut().unwrap().series[0].plot=Some(SeriesPlot::Line);shape.dirty=true;slide.dirty=true;
+    assert!(structural.save().is_err());
+    assert_eq!(structural.pkg.text(&part).as_deref(),Some(before.as_str()));
+
+    let mut count_change=Presentation::open(bytes).unwrap();
+    let slide=&mut count_change.slides[0];let shape=slide.shapes.iter_mut().find(|shape|shape.id==id).unwrap();let extra=shape.chart.as_ref().unwrap().series[0].clone();shape.chart.as_mut().unwrap().series.push(extra);shape.dirty=true;slide.dirty=true;
+    assert!(count_change.save().is_err());
+    assert_eq!(count_change.pkg.text(&part).as_deref(),Some(before.as_str()));
+}
+
+#[test]
 fn combo_chart_referenced_series_name_survives_changed_plot_and_two_roundtrips() {
     let (mut p,id,part,source_xml)=imported_combo_with_sales_name_reference();
     let source_chart=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();

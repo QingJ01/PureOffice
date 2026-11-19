@@ -229,6 +229,30 @@ mod tests {
     }
 
     #[gpui::test]
+    fn chart_series_editor_rejects_foreign_type_change_before_document_mutation(cx:&mut TestAppContext){
+        cx.update(crate::input::bind_keys);let bytes=include_bytes!("../../crates/slides/tests/fixtures/libreoffice-four-series-combo.pptx");
+        let presentation=pureoffice_slides::Presentation::open(bytes).unwrap();let id=presentation.slides[0].shapes.iter().find(|shape|shape.kind==pureoffice_slides::Kind::Chart).unwrap().id;
+        let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Foreign combo type preflight".into(),window,cx));cx.simulate_resize(size(px(900.),px(700.)));
+        view.update(cx,|view,_|{view.dirty=false;view.undo.clear();view.redo.clear();for slide in &mut view.pres.slides{slide.dirty=false;for shape in &mut slide.shapes{shape.dirty=false;}}});
+        let(base,package_before,state_before)=view.update(cx,|view,_|{
+            let chart=view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.clone().unwrap();
+            let package=view.pres.pkg.write();
+            let state=(view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty,view.undo.len(),view.redo.len());
+            (chart,package,state)
+        });
+        open_editor(&view,cx,id);click_control(cx,"slides-chart-kind-column");let apply=cx.debug_bounds("slides-chart-editor-apply").unwrap();cx.simulate_click(apply.center(),Modifiers::default());draw(cx);
+        view.update(cx,|view,_|{
+            let dialog=view.chart_editor.as_ref().expect("rejected type change leaves the editor open");
+            assert_eq!(dialog.draft.kind,ChartKind::Column);
+            assert!(dialog.error.as_deref().is_some_and(|error|error.contains("外来图表")));
+            assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&base));
+            assert_eq!(view.pres.pkg.write(),package_before);
+            assert_eq!((view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty,view.undo.len(),view.redo.len()),state_before);
+        });
+        let cancel=cx.debug_bounds("slides-chart-editor-cancel").unwrap();cx.simulate_click(cancel.center(),Modifiers::default());draw(cx);
+    }
+
+    #[gpui::test]
     fn chart_series_editor_rejects_stale_target_and_base(cx:&mut TestAppContext){
         cx.update(crate::input::bind_keys);let mut presentation=pureoffice_slides::Presentation::new();let id=presentation.add_chart(0,combo_chart(3)).unwrap();let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Series editor stale test".into(),window,cx));cx.simulate_resize(size(px(900.),px(700.)));
         open_editor(&view,cx,id);view.update(cx,|view,_|{let chart=view.pres.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap().chart.as_mut().unwrap();chart.title="Changed behind draft".into();});let apply=cx.debug_bounds("slides-chart-editor-apply").unwrap();cx.simulate_click(apply.center(),Modifiers::default());draw(cx);view.update(cx,|view,_|{assert!(view.chart_editor.as_ref().unwrap().error.as_deref().is_some_and(|error|error.contains("model changed")));assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().title,"Changed behind draft");assert!(view.undo.is_empty());});
@@ -242,5 +266,37 @@ mod tests {
         view.update(cx,|view,_|{assert!(!view.editing);assert!(view.chart_editor.is_some());assert_eq!(view.undo.len(),1);assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().series[0].values,vec![Some(11.),Some(21.),Some(16.)]);});let cancel=cx.debug_bounds("slides-chart-editor-cancel").unwrap();cx.simulate_click(cancel.center(),Modifiers::default());draw(cx);
         select_chart(&view,cx,id);cx.update(|window,app|view.update(app,|view,cx|view.edit_diagram(window,cx)));view.update(cx,|view,cx|view.field.update(cx,|field,cx|field.set_text("Broken,\"Open\nA,1,2\nB,3,4",cx)));cx.update(|window,app|view.update(app,|view,cx|view.edit_chart_series(window,cx)));draw(cx);
         view.update(cx,|view,_|{assert!(view.editing);assert!(view.chart_editor.is_none());assert!(view.note.is_some());assert_eq!(view.undo.len(),1);});
+    }
+
+    #[gpui::test]
+    fn chart_series_entry_preserves_foreign_combo_sources_through_edit_and_escape(cx:&mut TestAppContext){
+        cx.update(crate::input::bind_keys);let bytes=include_bytes!("../../crates/slides/tests/fixtures/libreoffice-four-series-combo.pptx");
+        let presentation=pureoffice_slides::Presentation::open(bytes).unwrap();let shape=presentation.slides[0].shapes.iter().find(|shape|shape.kind==pureoffice_slides::Kind::Chart).unwrap();let id=shape.id;let part=shape.chart_part.clone().unwrap();let original=shape.chart.clone().unwrap();let source_xml=presentation.pkg.text(&part).unwrap();
+        assert!(pureoffice_opc::chart::has_opaque_combo_styles(&source_xml));
+        let formulas=|xml:&str|xml.split("<c:f>").skip(1).filter_map(|field|field.split_once("</c:f>").map(|(formula,_)|formula.to_string())).collect::<Vec<_>>();
+        let style_tags=|xml:&str|xml.split('<').filter_map(|field|field.split('>').next()).filter(|tag|tag.starts_with("c:marker")||tag.starts_with("c:smooth")||tag.starts_with("a:ln")).map(str::to_string).collect::<Vec<_>>();
+        assert!(!formulas(&source_xml).is_empty());assert!(!style_tags(&source_xml).is_empty());
+        let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Foreign combo CSV edit".into(),window,cx));cx.simulate_resize(size(px(900.),px(700.)));
+        view.update(cx,|view,_|{view.dirty=false;view.undo.clear();view.redo.clear();for slide in &mut view.pres.slides{slide.dirty=false;for shape in &mut slide.shapes{shape.dirty=false;}}});
+        let package_before=view.update(cx,|view,_|view.pres.pkg.write());let state_before=view.update(cx,|view,_|(view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty,view.undo.len(),view.redo.len()));
+        let csv="LO Retest Slides,Sales,Units,Profit,Margin\nJan,250,85,18,15\nFeb,150,92,25,17\nMar,142,88,22,16\nApr,188,108,34,18\nMay,210,119,41,19";
+        let renamed=csv.replace("LO Retest Slides,Sales,Units","LO Retest Slides,Sales renamed,Units");let fewer="LO Retest Slides,Sales,Units,Profit\nJan,250,85,18\nFeb,150,92,25\nMar,142,88,22\nApr,188,108,34\nMay,210,119,41";
+        select_chart(&view,cx,id);view.update(cx,|view,_|assert!(view.diagram_hint().contains("preserves its source formulas and styles")));cx.update(|window,app|view.update(app,|view,cx|view.edit_diagram(window,cx)));
+        for invalid in [renamed.as_str(),fewer,""]{
+            view.update(cx,|view,cx|view.field.update(cx,|field,cx|field.set_text(invalid,cx)));
+            cx.update(|window,app|view.update(app,|view,cx|view.edit_chart_series(window,cx)));draw(cx);
+            view.update(cx,|view,_|{assert!(view.editing);assert!(view.chart_editor.is_none());assert!(view.note.is_some());assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&original));assert_eq!(view.pres.pkg.write(),package_before);assert_eq!((view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty,view.undo.len(),view.redo.len()),state_before);});
+        }
+        view.update(cx,|view,cx|view.field.update(cx,|field,cx|field.set_text(csv,cx)));
+        cx.update(|window,app|view.update(app,|view,cx|view.edit_chart_series(window,cx)));draw(cx);
+        let mut expected=original.clone();expected.title="LO Retest Slides".into();expected.series[0].values[0]=Some(250.);
+        view.update(cx,|view,_|{assert!(!view.editing);assert!(view.chart_editor.is_some());assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&expected));assert_eq!(view.undo.len(),1);assert!(view.dirty);});
+        cx.simulate_keystrokes("escape");draw(cx);view.update(cx,|view,_|{assert!(view.chart_editor.is_none());assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&expected));assert_eq!(view.undo.len(),1);});
+        let mut saved=view.update(cx,|view,_|view.pres.clone());let reopened=pureoffice_slides::Presentation::open(&saved.save().unwrap()).unwrap();let reopened_chart=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();let edited_xml=reopened.pkg.text(&part).unwrap();
+        assert_eq!(reopened_chart,&expected);assert_eq!(formulas(&edited_xml),formulas(&source_xml));assert_eq!(style_tags(&edited_xml),style_tags(&source_xml));
+        let package_before_plot=view.update(cx,|view,_|view.pres.pkg.write());let state_before_plot=view.update(cx,|view,_|(view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty,view.undo.len(),view.redo.len()));
+        open_editor(&view,cx,id);click_control(cx,"slides-chart-series-0-line");let apply=cx.debug_bounds("slides-chart-editor-apply").unwrap();cx.simulate_click(apply.center(),Modifiers::default());draw(cx);
+        view.update(cx,|view,_|{let dialog=view.chart_editor.as_ref().expect("unsafe plot edit is rejected before document mutation");assert!(dialog.error.as_deref().is_some_and(|error|error.contains("plot assignment")));assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&expected));assert_eq!(view.pres.pkg.write(),package_before_plot);assert_eq!((view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty,view.undo.len(),view.redo.len()),state_before_plot);});
+        cx.simulate_keystrokes("escape");draw(cx);
     }
 }

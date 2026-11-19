@@ -29,6 +29,12 @@ fn combo_csv_labels_unchanged(old:&Chart,rows:&[Vec<String>])->bool{
         &&old.categories.iter().enumerate().all(|(index,category)|rows.get(index+1).and_then(|row|row.first())==Some(category))
 }
 
+fn combo_csv_series_identity_unchanged(old:&Chart,rows:&[Vec<String>])->bool{
+    let Some(header)=rows.first()else{return false;};let columns=old.series.len()+1;
+    rows.len()==old.categories.len()+1&&header.len()==columns&&rows.iter().all(|row|row.len()==columns)
+        &&old.series.iter().enumerate().all(|(index,series)|header.get(index+1)==Some(&series.name))
+}
+
 fn combo_csv_value(value:&str)->Option<Option<f64>>{
     if value.is_empty(){return Some(None);}
     if pureoffice_sheet::csv::cell_input(value)!=value{return None;}
@@ -60,6 +66,11 @@ fn combo_csv_data_unchanged_from_values(old:&Chart,rows:&[Vec<String>],values:&[
 }
 
 impl SlidesView {
+    fn selected_chart_has_opaque_combo_styles(&self)->bool{
+        let part=self.selected.and_then(|index|self.active_shape(index)).filter(|shape|shape.chart.as_ref().is_some_and(|chart|chart.kind==ChartKind::Combo)).and_then(|shape|shape.chart_part.clone());
+        part.as_deref().and_then(|part|self.pres.pkg.text(part)).is_some_and(|source|pureoffice_opc::chart::has_opaque_combo_styles(&source))
+    }
+
     pub fn insert_chart(&mut self, kind: ChartKind, window: &mut Window, cx: &mut Context<Self>) {
         self.end_edit(window,cx); if self.editing { return; }
         if let Some((chart,target_id))=self.shape_mut().and_then(|shape|shape.chart.as_ref().map(|chart|(chart.clone(),shape.id))) {
@@ -126,13 +137,13 @@ impl SlidesView {
             if changed { self.checkpoint();if let Some(s)=self.shape_mut(){*s=next;}self.changed(cx); }
             return Some(Ok(()));
         }
-        let s=self.shape_mut()?;
-        if let Some(old)=&s.smart_art {
+        if let Some(old)=self.shape_mut()?.smart_art.clone() {
             let next=match old.with_text(text) { Ok(d)=>d,Err(e)=>return Some(Err(e)) };
-            if old!=&next { self.checkpoint(); if let Some(s)=self.shape_mut() { s.smart_art=Some(next); s.dirty=true; } self.changed(cx); }
+            if old!=next { self.checkpoint(); if let Some(s)=self.shape_mut() { s.smart_art=Some(next); s.dirty=true; } self.changed(cx); }
             return Some(Ok(()));
         }
-        let target_id=s.id;let old=s.chart.as_ref()?.clone();
+        let (target_id,old)={let s=self.shape_mut()?;(s.id,s.chart.as_ref()?.clone())};
+        let foreign_combo=old.kind==ChartKind::Combo&&self.selected_chart_has_opaque_combo_styles();
         if let Err(error)=validate_chart_csv(text){return Some(Err(error));}
         let (rows,_)=pureoffice_sheet::csv::read(text.as_bytes(),false);
         let cols=rows.first().map(Vec::len).unwrap_or(0);
@@ -140,7 +151,17 @@ impl SlidesView {
         let (Ok(row_count),Ok(col_count))=(i32::try_from(rows.len()),i32::try_from(cols))else{return Some(Err("图表数据范围过大 / Chart data range is too large".into()));};
         if old.kind==ChartKind::Combo&&(row_count<=1||col_count<=1||row_count>1_048_576||col_count>16_384||i64::from(row_count)*i64::from(col_count)>10_000){return Some(Err("Select headers, categories and numeric series (maximum 10000 cells)".into()));}
         let direct_unchanged=old.kind==ChartKind::Combo&&combo_csv_data_unchanged(&old,&rows)==Some(true);
-        let next=if direct_unchanged {
+        if foreign_combo&&!combo_csv_series_identity_unchanged(&old,&rows){return Some(Err("外来图表系列名称、数量或类别点数修改无法安全保留原始样式 / This imported chart edit changes its series names, count, or category point count and cannot safely preserve the original styles".into()));}
+        let next=if foreign_combo {
+            if direct_unchanged {let mut preserved=old.clone();preserved.title=rows[0][0].clone();preserved}
+            else {
+                let mut wb=pureoffice_sheet::Workbook::new("Chart");if let Err(error)=wb.fill(0,&rows){return Some(Err(error.to_string()));}
+                let values=match combo_csv_values_from_workbook(&wb,&rows){Ok(values)=>values,Err(error)=>return Some(Err(error))};
+                let mut preserved=old.clone();preserved.title=rows[0][0].clone();preserved.categories=rows.iter().skip(1).map(|row|row[0].clone()).collect();
+                for (series_index,series) in preserved.series.iter_mut().enumerate(){series.values=values.iter().map(|row|row[series_index]).collect();}
+                preserved
+            }
+        } else if direct_unchanged {
             let mut preserved=old.clone();preserved.title=rows[0][0].clone();preserved
         } else {
             let mut wb=pureoffice_sheet::Workbook::new("Chart");if let Err(e)=wb.fill(0,&rows){return Some(Err(e.to_string()));}
@@ -174,6 +195,7 @@ impl SlidesView {
     pub fn diagram_hint(&self) -> SharedString {
         if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.diagram_parts.as_ref()).and_then(|p|p.foreign_text.as_ref()).is_some_and(|text|text.editable()) { return crate::settings::tr("外来图示仅安全编辑文字；结构和布局不可转换","Foreign diagrams support safe text editing only; structure and layout cannot be converted").into(); }
         match self.selected.and_then(|i|self.active_shape(i)).map(|s|&s.kind) {
+            Some(Kind::Chart) if self.selected_chart_has_opaque_combo_styles()=>crate::settings::tr("外来组合图保留原始样式：可修改标题、类别和数值缓存；必须保持系列名称、数量和类别点数不变。系列来源引用会保留。","This imported Combo chart preserves its source formulas and styles when editing title, categories, or values. Keep series names, series count, and category point count unchanged.").into(),
             Some(Kind::Chart) if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.chart.as_ref()).is_some_and(|chart|chart.kind==ChartKind::Combo)
                 && self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.chart_part.as_deref()).is_some_and(|part|super::chart_editor::has_referenced_series_names(&self.pres,part))=>crate::settings::tr("此组合图含引用的系列名称：可以编辑类别或数值，但不能更改系列名称、数量或图表类型。手动修改类别或数值会脱离相应来源引用。","This Combo chart has referenced series names: you may edit categories or values, but cannot change series names, series count, or chart type. Manual category or value edits detach their corresponding source references.").into(),
             Some(Kind::Chart) if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.chart.as_ref()).is_some_and(|chart|chart.kind==ChartKind::Combo)=>crate::settings::tr("组合图数据：首行 标题,系列名；其余行 类别,数值。手动修改系列名、类别或数值会脱离类别/数值来源引用；仅改标题保留现有引用。改变系列列数会将前 N−1 个系列重置为柱形，末系列重置为折线。点击画布保存。","Combo chart data: the first row is title and series names; remaining rows are categories and values. Manual edits to series names, categories, or values detach category/value source references; title-only edits preserve them. Changing the number of series resets the first N−1 to columns and the last to a line. Click the canvas to apply.").into(),
