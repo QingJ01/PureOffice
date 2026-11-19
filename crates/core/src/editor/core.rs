@@ -2676,7 +2676,7 @@ impl Core {
 
     fn guard_pending_paragraph_boundary(&mut self, id: BlockId) -> bool {
         let units = self.units();
-        if self.unit_index(&units, id).is_none_or(|i| i == 0 || !units[i].text || !units[i - 1].text) { return false; }
+        if self.unit_index(&units, id).is_none_or(|i| i == 0 || !units[i].text || (!units[i - 1].text && self.len_of(id) > 0)) { return false; }
         if self.block(id).is_some_and(|block| block.paragraph_mark.is_some()) || self.previous_sibling_has_paragraph_mark(id) {
             self.reject_track_edit(TrackEditError::ParagraphBoundary); true
         } else { false }
@@ -2927,11 +2927,10 @@ impl Core {
         if next.scope != us[i].scope {
             // A table follows: select it, so the next Delete removes it.
             if let Some(t) = self.enclosing_table_in(next.id, us[i].scope) {
+                let empty_paragraph = p.block != TITLE && len == 0 && self.block(p.block).is_some_and(|b| b.children.is_empty() && matches!(b.kind, BlockKind::Text));
+                if empty_paragraph && self.guard_pending_paragraph_boundary(p.block) { return; }
                 self.checkpoint(EditKind::Other);
-                if p.block != TITLE
-                    && len == 0
-                    && self.block(p.block).is_some_and(|b| b.children.is_empty() && matches!(b.kind, BlockKind::Text))
-                {
+                if empty_paragraph {
                     self.remove_subtree(p.block);
                     self.normalize();
                     self.sel = Selection::caret(Pos::new(next.id, 0));
@@ -6474,6 +6473,21 @@ mod tests {
         if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
             let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(reopened.is_ok(), "{:?}", reopened.err());
         }
+    }
+
+    #[test]
+    fn pr18_round4_0002_empty_split_paragraph_is_not_dropped_next_to_atomics() {
+        let image = || Block::new(BlockKind::Image { src_kind: "src".into(), src: "test.png".into(), caption: None, width: None, height: None, wrap: None, crop: None }, RichText::default());
+        let mut failures = Vec::new();
+        for (label, atomic, forward) in [("image before empty left", image(), false), ("table before empty left", crate::legacy::table_block(vec![vec!["cell".into()]]), false), ("table after empty right", crate::legacy::table_block(vec![vec!["cell".into()]]), true)] {
+            let mut c = tracked_doc(RichText::plain("text"), "Ada"); let left = c.doc.blocks[0].id;
+            c.sel = Selection::caret(Pos::new(left, if forward { 4 } else { 0 })); c.enter(); let right = c.doc.blocks[1].id; c.set_tracking(false, "Ada");
+            c.insert_blocks_at(vec![atomic], if forward { right } else { left }, if forward { DropPlace::After } else { DropPlace::Before });
+            c.sel = Selection::caret(Pos::new(if forward { right } else { left }, 0)); let before = c.doc.clone();
+            if forward { c.delete_forward(); } else { c.backspace(); }
+            if c.doc != before || c.take_track_error() != Some(TrackEditError::ParagraphBoundary) { failures.push(label); }
+        }
+        assert!(failures.is_empty(), "dropped split paragraphs: {failures:?}");
     }
 
     #[test]
