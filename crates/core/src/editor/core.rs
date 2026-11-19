@@ -3624,6 +3624,7 @@ impl Core {
     /// Move block `id` before/after `target` (drag and drop).
     pub fn move_block(&mut self, id: BlockId, target: BlockId, after: bool) {
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
+        if self.path(target).is_some_and(|path| path.len() != 1) && self.block(id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block))) { self.reject_track_edit(TrackEditError::Structure); return; }
         if id == target {
             return;
         }
@@ -3645,6 +3646,7 @@ impl Core {
     pub fn move_blocks(&mut self, ids: &[BlockId], target: BlockId, place: DropPlace) -> bool {
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return false; }
         let Some(tp) = self.path(target) else { return false };
+        if (place == DropPlace::FirstChild || tp.len() != 1) && ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::Structure); return false; }
         if ids.iter().any(|id| self.path(*id).is_none_or(|p| tp.starts_with(&p))) {
             return false;
         }
@@ -3687,6 +3689,7 @@ impl Core {
     /// New blocks (dropped files) placed relative to `target`, as one edit.
     pub fn insert_blocks_at(&mut self, blocks: Vec<Block>, target: BlockId, place: DropPlace) {
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
+        if (place == DropPlace::FirstChild || self.path(target).is_some_and(|path| path.len() != 1)) && blocks_have_row_revisions(&blocks) { self.reject_track_edit(TrackEditError::Structure); return; }
         if blocks.is_empty() || self.path(target).is_none() {
             return;
         }
