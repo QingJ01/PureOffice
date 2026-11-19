@@ -591,6 +591,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn row_revisions_warn_before_legacy_export_and_clear_after_review() {
+        let (mut core, table) = core_with(2, 1);
+        for kind in [pureoffice_opc::FileKind::Doc, pureoffice_opc::FileKind::Rtf] { assert!(!crate::compatibility::report(&core.doc, kind).has("writer.revisions")); }
+        core.set_tracking(true, "Ada"); core.table_insert(table, false, 1);
+        let before = core.doc.clone();
+        for kind in [pureoffice_opc::FileKind::Doc, pureoffice_opc::FileKind::Rtf] { assert!(crate::compatibility::report(&core.doc, kind).has("writer.revisions")); }
+        assert!(crate::compatibility::report(&core.doc, pureoffice_opc::FileKind::Docx).is_empty()); assert_eq!(core.doc, before);
+        core.review_all(true); assert!(!crate::compatibility::report(&core.doc, pureoffice_opc::FileKind::Rtf).has("writer.revisions"));
+    }
+
     fn core_with(nr: usize, nc: usize) -> (Core, BlockId) {
         let t = Table {
             col_widths: vec![Table::DEFAULT_WIDTH; nc],
