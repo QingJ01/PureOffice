@@ -215,8 +215,7 @@ impl MdView {
         self.source_find=None;
         if let Some(source)=self.source.take() {
             let text=source.read(cx).text.clone();
-            let mut blocks=crate::markdown::from_markdown(&text);
-            if let Some(dir)=self.path.as_ref().and_then(|p|p.parent()) { crate::transfer::resolve_images(&mut blocks,dir); }
+            let blocks=markdown_visual_blocks(&text,self.source_path.as_deref().or(self.path.as_deref()));
             self.editor.update(cx,|e,cx| { e.core=crate::editor::core::Core::new(Document { blocks,..Default::default() }); if let Some(b)=e.core.doc.blocks.first() { e.core.sel=crate::editor::core::Selection::caret(crate::editor::core::Pos::new(b.id,0)); } cx.notify(); });
             self.original=Some((text.into_bytes(),self.fingerprint(cx)));
             self.note=Some("普通块可直接编辑；复杂语法保留为源码块，双击编辑 / Complex syntax is preserved in editable source blocks".into());
@@ -448,6 +447,12 @@ fn read_markdown(path: &std::path::Path) -> anyhow::Result<(Document, Vec<u8>)> 
     Ok((Document { blocks, ..Default::default() }, bytes))
 }
 
+fn markdown_visual_blocks(source:&str,source_path:Option<&std::path::Path>)->Vec<crate::model::Block> {
+    let mut blocks=crate::markdown::from_markdown(source);
+    if let Some(dir)=source_path.and_then(|path|path.parent()) { crate::transfer::resolve_images(&mut blocks,dir); }
+    blocks
+}
+
 fn ribbon() -> Ribbon<MdView> {
     use crate::editor::keymap as k;
     let home = tab("md-home", "开始", "Home", vec![
@@ -492,7 +497,7 @@ fn ribbon() -> Ribbon<MdView> {
 
 #[cfg(test)]
 mod tests {
-    use super::{html_export_content, html_markdown_source, md_recovery_snapshot, read_markdown, read_recovery, recovery_source_path, ribbon, write_html_export, HtmlExportContent};
+    use super::{html_export_content, html_markdown_source, markdown_visual_blocks, md_recovery_snapshot, read_markdown, read_recovery, recovery_source_path, ribbon, write_html_export, HtmlExportContent};
     use crate::editor::menus::SlashKind;
     #[test]
     fn markdown_file_keeps_matching_heading_and_original_bytes() {
@@ -546,6 +551,33 @@ mod tests {
         assert_eq!(recovered_base.as_deref(),Some(source_path.as_path()));
         assert_eq!(write_html_export(&source_path,"<!doctype html>",recovered_base.as_deref()).unwrap_err().to_string(),"HTML export destination is the source Markdown file");
         assert_eq!(std::fs::read(&source_path).unwrap(),b"# Original source\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovered_markdown_images_resolve_before_visual_edit_and_html_export() {
+        let dir=std::env::temp_dir().join(format!("pureoffice-md-visual-{}",uuid::Uuid::new_v4()));
+        let image_dir=dir.join("images with spaces");
+        std::fs::create_dir_all(&image_dir).unwrap();
+        let source_path=dir.join("source.md");
+        let image_path=image_dir.join("image file.png");
+        std::fs::write(&source_path,b"# Recovery\n").unwrap();
+        std::fs::write(&image_path,b"image").unwrap();
+        let encoded=image_path.to_string_lossy().replace(' ',"%20");
+        let source=format!("# Recovery\n\n![]({encoded})\n");
+        let mut blocks=markdown_visual_blocks(&source,Some(&source_path));
+        let resolved=blocks.iter().find_map(|block|match &block.kind {
+            crate::model::BlockKind::Image {src,..}=>Some(src.as_str()),
+            _=>None,
+        }).unwrap();
+        assert_eq!(resolved,image_path.to_string_lossy().as_ref());
+        blocks.push(crate::model::Block::text("Edited after recovery"));
+        let doc=crate::model::Document {blocks,..Default::default()};
+        let html=crate::markdown::export_html_document(&doc,"Recovery",Some(&source_path));
+        let expected=format!("file://{}",image_path.to_string_lossy().replace(' ',"%20"));
+        assert!(html.contains(&format!("src=\"{expected}\"")),"{html}");
+        assert!(!html.contains("%2520"),"{html}");
+        assert!(html.contains("Edited after recovery"),"{html}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
