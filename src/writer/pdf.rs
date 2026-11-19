@@ -694,7 +694,7 @@ mod tests {
             Block::new(BlockKind::Bullet, rich("列表项一", Marks::default())),
             Block::new(BlockKind::Ordered { seq: None }, rich("列表项二", Marks::default())),
             Block::new(BlockKind::Divider, RichText::default()),
-            Block::new(BlockKind::Table(crate::model::Table {
+            Block::new(BlockKind::Table(crate::model::Table { column_grid: None, column_revisions: vec![None; 2],
                 col_widths: vec![100., 160.],
                 col_aligns: vec![],
                 header_rows: 1,

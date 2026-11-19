@@ -16,6 +16,8 @@ use std::rc::Rc;
 
 #[path = "move_import.rs"]
 mod move_import;
+#[path = "column_import.rs"]
+mod column_import;
 
 /// 导入 Word 设置.
 #[derive(Default)]
@@ -370,6 +372,14 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
     if matches!(frame.raw.as_str(), "w:ins" | "w:del") && frame.namespace != WORD_NS {
         return Err(revision_unsupported(part, "canonical tracked-wrapper name is rebound to a different namespace"));
     }
+    if frame.namespace == WORD_NS && matches!(frame.raw.as_str(), "w:cellIns" | "w:cellDel" | "w:tblGridChange") {
+        let cell = frame.raw != "w:tblGridChange";
+        let expected: &[&str] = if cell { &["w:document", "w:body", "w:tbl", "w:tr", "w:tc", "w:tcPr"] } else { &["w:document", "w:body", "w:tbl", "w:tblGrid"] };
+        if !is_main || empty != cell || !stack.iter().map(|frame| frame.raw.as_str()).eq(expected.iter().copied()) || stack.iter().any(|frame| frame.namespace != WORD_NS) { return Err(revision_unsupported(part, "column revision outside a canonical top-level table")); }
+        if cell { check_revision_wrapper_attributes(&attrs, part)?; }
+        if !empty { stack.push(frame); }
+        return Ok(());
+    }
     if is_unmodeled_revision(&frame.namespace, &frame.local) {
         return Err(revision_unsupported(part, "unmodeled formatting or structural revision"));
     }
@@ -499,6 +509,7 @@ fn scan_revision_part(xml: &str, part: &str, is_main: bool, limits: RevisionLimi
     }
     if !stack.is_empty() || wrapper.is_some() { return Err(ImportError::Malformed(format!("{part}: unclosed XML elements"))); }
     if roots != 1 { return Err(ImportError::Malformed(format!("{part}: expected exactly one XML root element"))); }
+    if is_main { column_import::validate_document(xml)?; }
     Ok(refs)
 }
 
@@ -738,7 +749,7 @@ impl FieldRevisionPreflight<'_> {
     fn table(&mut self, table: &El, parent: &FieldNamespaceScope) -> Result<(), ImportError> {
         let scope = parent.nested(table);
         let rows: Vec<_> = table.els("w:tr").collect();
-        let has_row_revisions = validate_row_revision_table(table)?;
+        let has_row_revisions = validate_row_revision_table(table)? || column_import::read(table)?.is_some();
         if !has_row_revisions && table_is_callout(table) {
             if let Some(row) = rows.first() {
                 let row_scope = scope.nested(row);
@@ -1216,6 +1227,7 @@ fn validate_row_revision_table(table: &El) -> Result<bool, ImportError> {
 }
 
 fn table_is_borderless_grid(table: &El) -> bool {
+    if table.els("w:tblGrid").any(|grid| grid.el("w:tblGridChange").is_some()) { return false; }
     let ncols = table.el("w:tblGrid").map(|grid| grid.els("w:gridCol").count()).unwrap_or(0).max(1);
     let borderless = table.el("w:tblPr").and_then(|props| props.el("w:tblBorders")).is_some_and(|borders| {
         ["top", "left", "bottom", "right"].iter().all(|side| borders.el(side).is_some_and(|border| matches!(border.attr("w:val"), Some("none" | "nil"))))
@@ -1224,6 +1236,7 @@ fn table_is_borderless_grid(table: &El) -> bool {
 }
 
 fn table_is_callout(table: &El) -> bool {
+    if table.els("w:tblGrid").any(|grid| grid.el("w:tblGridChange").is_some()) { return false; }
     let ncols = table.el("w:tblGrid").map(|grid| grid.els("w:gridCol").count()).unwrap_or(0).max(1);
     let borderless = table.el("w:tblPr").and_then(|props| props.el("w:tblBorders")).is_some_and(|borders| {
         ["top", "left", "bottom", "right"].iter().all(|side| borders.el(side).is_some_and(|border| matches!(border.attr("w:val"), Some("none" | "nil"))))
@@ -1472,6 +1485,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     // todo markers, heading numbers, list nesting).
     let mut doc = assemble(&mut imp, items);
     crate::move_revision::validate(&doc).map_err(|reason| revision_unsupported(&main, reason))?;
+    crate::column_revision::validate(&doc).map_err(|reason| revision_unsupported(&main, reason))?;
     if document_has_opaque_wordart(&doc.blocks) {
         imp.warnings.push("Foreign WordArt effects or warps were preserved, but their appearance may differ in rendering / 已保留外部艺术字效果或变形 XML，但渲染外观可能不同".into());
     }
@@ -3352,14 +3366,18 @@ impl Imp<'_> {
     // ---------- table ----------
 
     fn table(&mut self, t: &El) -> Block {
-        let grid: Vec<f32> = t.el("w:tblGrid").map(|g| g.els("w:gridCol").map(|c| int(c.attr("w:w")) as f32 / 15.).collect()).unwrap_or_default();
+        let column = column_import::read(t).expect("column revision preflight");
+        let grid: Vec<f32> = if let Some((grid, columns)) = &column {
+            let widths = if columns.iter().flatten().next().unwrap().deleted { &grid.previous } else { &grid.current };
+            widths.iter().map(|width| *width as f32 / 15.).collect()
+        } else { t.el("w:tblGrid").map(|g| g.els("w:gridCol").map(|c| int(c.attr("w:w")) as f32 / 15.).collect()).unwrap_or_default() };
         let ncols = grid.len().max(1);
         let borderless = t.el("w:tblPr").and_then(|p| p.el("w:tblBorders")).is_some_and(|b| {
             ["top", "left", "bottom", "right"].iter().all(|s| b.el(s).is_some_and(|e| matches!(e.attr("w:val"), Some("none" | "nil"))))
         });
         let trs: Vec<&El> = t.els("w:tr").collect();
         let row_revisions: Vec<Option<Tracked>> = trs.iter().map(|row| table_row_revision(row)).collect();
-        let has_row_revisions = row_revisions.iter().any(Option::is_some);
+        let has_row_revisions = row_revisions.iter().any(Option::is_some) || column.is_some();
         // 1×1 bordered table = our callout export.
         if !has_row_revisions && trs.len() == 1 && ncols == 1 && !borderless
             && let Some(b) = self.callout(trs[0])
@@ -3432,7 +3450,8 @@ impl Imp<'_> {
                 header_rows += 1;
             }
         }
-        let mut table = Table { col_widths: if grid.is_empty() { vec![Table::DEFAULT_WIDTH; ncols] } else { grid }, col_aligns: vec![], header_rows, header_col: false, row_revisions, rows };
+        let mut table = Table { column_grid: None, column_revisions: vec![], col_widths: if grid.is_empty() { vec![Table::DEFAULT_WIDTH; ncols] } else { grid }, col_aligns: vec![], header_rows, header_col: false, row_revisions, rows };
+        if let Some((grid, columns)) = column { table.column_grid = Some(grid); table.column_revisions = columns; }
         table.repair();
         Block::new(BlockKind::Table(table), RichText::default())
     }
@@ -4415,7 +4434,7 @@ mod revision_import_preflight_tests {
         let mut doc = import(&bytes, &ImportOptions::default()).unwrap().doc;
         let boundaries: Vec<_> = doc.blocks.iter().filter_map(|block| block.paragraph_mark.clone()).collect();
         assert_eq!(boundaries.iter().map(|mark| mark.id.as_str()).collect::<Vec<_>>(), ["8101", "8102"]);
-        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None; 2], rows: vec![vec![TableCell::empty()], vec![TableCell::empty()]] };
+        let table = Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None; 2], rows: vec![vec![TableCell::empty()], vec![TableCell::empty()]] };
         let block = Block::new(BlockKind::Table(table), RichText::default());
         let table = block.id;
         doc.blocks.push(block);
@@ -4801,7 +4820,7 @@ mod revision_import_preflight_tests {
             TokenLocation::Body => Document { blocks: vec![Block::text(text)], ..Default::default() },
             TokenLocation::Cell => {
                 let cell = TableCell { blocks: vec![Block::text(text)], ..TableCell::empty() };
-                let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
+                let table = Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
                 Document { blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() }
             }
         }
@@ -7222,7 +7241,7 @@ mod word_art_preflight_tests {
     fn opaque_wordart_in_table_cells_requests_appearance_fallback_warning() {
         let text_box=Block::new(BlockKind::TextBox(TextBox {word_art:Some(WordArt {opaque_warp_xml:Some("<a:prstTxWarp xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" prst=\"textArchUp\"/>".into()),..Default::default()}),..Default::default()}),RichText::default());
         let cell=TableCell {blocks:vec![text_box],..TableCell::empty()};
-        let table=Table {col_widths:vec![],col_aligns:vec![],header_rows:0,header_col:false,row_revisions:vec![None],rows:vec![vec![cell]]};
+        let table=Table { column_grid: None, column_revisions: vec![None; 0],col_widths:vec![],col_aligns:vec![],header_rows:0,header_col:false,row_revisions:vec![None],rows:vec![vec![cell]]};
         let blocks=[Block::new(BlockKind::Table(table),RichText::default())];
         assert!(super::document_has_opaque_wordart(&blocks));
     }

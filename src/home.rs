@@ -75,7 +75,7 @@ fn thumb_blocks(blocks: &[crate::model::Block], budget: &mut usize, depth: usize
                     crate::model::TableCell { blocks: thumb_blocks(&cell.blocks, budget, depth + 1, numbers, eqnos), bg: cell.bg.clone(), border: cell.border.clone(), valign: cell.valign.clone(),
                         colspan: cell.colspan.min((nc - c) as u32), rowspan: cell.rowspan.min((nr - r) as u32) }
                 }).collect()).collect();
-                BlockKind::Table(crate::model::Table { col_widths: t.col_widths.iter().take(nc).copied().collect(), col_aligns: t.col_aligns.iter().take(nc).copied().collect(), header_rows: t.header_rows.min(nr), header_col: t.header_col, row_revisions: t.row_revisions.iter().take(nr).cloned().collect(), rows })
+                BlockKind::Table(crate::model::Table { column_grid: None, column_revisions: vec![None; t.ncols().min(nc)], col_widths: t.col_widths.iter().take(nc).copied().collect(), col_aligns: t.col_aligns.iter().take(nc).copied().collect(), header_rows: t.header_rows.min(nr), header_col: t.header_col, row_revisions: t.row_revisions.iter().take(nr).cloned().collect(), rows })
             }
             BlockKind::Image { src, width, height, .. } => {
                 let mut kind = b.kind.clone();

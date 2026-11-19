@@ -162,7 +162,7 @@ mod tests {
             core.update_paragraph(&[id], |paragraph| paragraph.space_after = 3.); core.apply_marks_to_blocks(&[id], |marks| marks.bold = true);
             assert_eq!(core.doc, before); assert!(core.take_track_error().is_some());
         }
-        let table = Block::new(BlockKind::Table(Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![TableCell::empty()]], row_revisions: vec![None] }), RichText::default()); let table_id = table.id; core.doc.blocks.push(table);
+        let table = Block::new(BlockKind::Table(Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![TableCell::empty()]], row_revisions: vec![None] }), RichText::default()); let table_id = table.id; core.doc.blocks.push(table);
         core.cell_sel = Some(crate::editor::table_ops::CellSel { table: table_id, anchor: (0, 0), head: (0, 0), kind: crate::editor::table_ops::CellSelKind::Range });
         core.sel = Selection::caret(Pos::new(core.doc.blocks[0].id, 0));
         let before = core.doc.clone(); core.insert_text("Serif Style X2"); assert_eq!(core.doc, before);

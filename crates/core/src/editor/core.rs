@@ -44,7 +44,7 @@ impl TrackEditError {
             Self::Formatting => ("此格式更改无法作为跟踪修订保真保存；请关闭跟踪后操作", "This formatting change cannot be preserved as a tracked revision; turn tracking off to apply it."),
             Self::CodeBlock => ("代码块内的修订跟踪暂不支持", "Tracked editing is unsupported inside code blocks."),
             Self::Structure => ("跟踪修订暂不支持结构或对象修改；请关闭跟踪后操作", "Structural and object edits are not tracked; turn tracking off to make this change."),
-            Self::PendingRowRevisions => ("表格中有待审的行修订，请先接受或拒绝后再修改表格结构", "This table has pending row revisions. Accept or reject them before changing its structure."),
+            Self::PendingRowRevisions => ("表格中有待审的行或列修订，请先接受或拒绝后再修改表格结构", "This table has pending row or column revisions. Accept or reject them before changing its structure."),
             Self::HeaderFooter => ("跟踪修订暂不支持页眉或页脚修改；请关闭跟踪后操作", "Header and footer edits are not tracked; turn tracking off to make this change."),
             Self::InvalidRange => ("跟踪修订无法处理此文字范围", "Tracked changes cannot process this text range."),
             Self::IdExhausted => ("无法分配修订编号", "Could not allocate a revision ID."),
@@ -85,6 +85,9 @@ fn tracked_ids(doc: &Document) -> HashSet<String> {
                 for revision in table.row_revisions.iter().flatten() {
                     if let Some(id) = track_id_key(&revision.id) { ids.insert(id); }
                 }
+                for revision in table.column_revisions.iter().flatten() {
+                    for id in std::iter::once(&revision.metadata.id).chain(&revision.cell_ids) { if let Some(id) = crate::column_revision::id_key(id) { ids.insert(id); } }
+                }
                 for cell in table.rows.iter().flatten() {
                     scan_blocks(&cell.blocks, ids);
                 }
@@ -103,7 +106,7 @@ pub(super) fn rectangular_unmerged_table(table: &Table) -> bool {
             && row.iter().all(|cell| !cell.is_covered() && cell.colspan == 1 && cell.rowspan == 1))
 }
 
-fn first_block_id(blocks: &[Block]) -> Option<BlockId> {
+pub(super) fn first_block_id(blocks: &[Block]) -> Option<BlockId> {
     let block = blocks.first()?;
     if block.kind.has_text() { Some(block.id) }
     else if let BlockKind::Table(table) = &block.kind {
@@ -117,6 +120,9 @@ fn row_review_position(table: &Table, row: usize) -> Option<Pos> {
 }
 
 fn collect_row_targets(blocks: &[Block], id: Option<&str>, position: Option<Pos>, out: &mut Vec<ReviewTarget>) {
+    let mut columns = Vec::new();
+    super::column_ops::targets(blocks, &mut columns);
+    out.extend(columns.into_iter().filter(|target| id.is_none_or(|id| id == target.id) && position.is_none_or(|position| position == target.position)));
     for block in blocks {
         if let BlockKind::Table(table) = &block.kind {
             for (row, revision) in table.row_revisions.iter().enumerate() {
@@ -148,7 +154,7 @@ fn collect_row_locations(blocks: &[Block], id: &str, position: Option<Pos>, out:
 
 fn blocks_have_row_revisions(blocks: &[Block]) -> bool {
     blocks.iter().any(|block| {
-        matches!(&block.kind, BlockKind::Table(table) if table.has_row_revisions())
+        matches!(&block.kind, BlockKind::Table(table) if table.has_pending_revisions())
             || matches!(&block.kind, BlockKind::Table(table) if table.rows.iter().flatten().any(|cell| blocks_have_row_revisions(&cell.blocks)))
             || blocks_have_row_revisions(&block.children)
     })
@@ -267,7 +273,7 @@ pub struct Pos {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ReviewKind { Text, RunFormat, ParagraphFormat, ParagraphMark, TableRow, Section, Move }
+pub enum ReviewKind { Text, RunFormat, ParagraphFormat, ParagraphMark, TableRow, TableColumn, Section, Move }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewTarget { pub position: Pos, pub kind: ReviewKind, pub id: String }
@@ -1751,6 +1757,8 @@ impl Core {
             }
         }
         collect_row_targets(&self.doc.blocks, None, None, &mut structural);
+        let mut column_groups = HashSet::default();
+        structural.retain(|target| target.kind != ReviewKind::TableColumn || column_groups.insert(target.id.clone()));
         structural.sort_by_key(|target| match target.kind { ReviewKind::ParagraphFormat => 0, ReviewKind::ParagraphMark => 1, _ => 2 });
         for target in structural { if self.review_target(&target, accept) { n += 1; } }
         self.batch_active = saved_batch;
@@ -1775,6 +1783,15 @@ impl Core {
     }
 
     pub fn review_target_at(&self, p: Pos, kind: Option<ReviewKind>) -> Option<ReviewTarget> {
+        if kind.is_none_or(|kind| kind == ReviewKind::TableColumn)
+            && let Some((table, _, col)) = self.cell_of(p.block)
+            && let Some(revision) = self.table(table).and_then(|table| table.column_revisions.get(col)).and_then(Option::as_ref)
+        {
+            let table = self.table(table)?;
+            let col = table.column_revisions.iter().position(Option::is_some)?;
+            let position = Pos::new(first_block_id(&table.rows.first()?.get(col)?.blocks)?, 0);
+            return Some(ReviewTarget { position, kind: ReviewKind::TableColumn, id: revision.metadata.id.clone() });
+        }
         if let Some(text) = self.text_of(p.block)
             && let Some((range, marks)) = text.spans().find(|(r, _)| r.start <= p.offset && p.offset < r.end)
         {
@@ -1826,6 +1843,7 @@ impl Core {
     }
 
     pub fn review_by_id(&mut self, kind: ReviewKind, id: &str, accept: bool) -> bool {
+        if kind == ReviewKind::TableColumn { return self.review_columns(id, accept); }
         if id.is_empty() { return false; }
         if kind == ReviewKind::TableRow && self.table_row_review_locations(id, accept, None).is_none() { return false; }
         if kind == ReviewKind::TableRow { self.checkpoint_table_rows(); } else { self.checkpoint(EditKind::Other); }
@@ -2000,6 +2018,7 @@ impl Core {
                 }
             }
             ReviewKind::TableRow => changed = self.review_table_rows_by_id(id, accept, position),
+            ReviewKind::TableColumn => changed = self.review_columns(id, accept),
         }
         if changed { self.fix_selection(); }
         changed
@@ -2132,6 +2151,8 @@ impl Core {
         let mut row_targets = Vec::new();
         collect_row_targets(&self.doc.blocks, None, None, &mut row_targets);
         structural.extend(row_targets.into_iter().filter(|target| self.range_in(target.position.block, &units).is_some()));
+        let mut column_groups = HashSet::default();
+        structural.retain(|target| target.kind != ReviewKind::TableColumn || column_groups.insert(target.id.clone()));
         structural.sort_by_key(|target| match target.kind { ReviewKind::ParagraphFormat => 0, ReviewKind::ParagraphMark => 1, _ => 2 });
         for target in structural { if self.review_target(&target, accept) { n += 1; } }
         let reviewed_selection = self.sel;
@@ -4175,6 +4196,7 @@ impl Core {
         let (tr, tc) = match target {
             Some(x) => x,
             None if forward => {
+                if t.has_pending_revisions() { self.reject_track_edit(TrackEditError::PendingRowRevisions); return true; }
                 self.checkpoint(EditKind::Other);
                 let Some(Block { kind: BlockKind::Table(t), .. }) = block_at_mut(&mut self.doc.blocks, &tpath) else { return false };
                 let n = t.rows.len();
@@ -6599,7 +6621,7 @@ mod tests {
         let cell_text = Block::text("中文🙂");
         let cell_id = cell_text.id;
         let cell = TableCell { blocks: vec![cell_text], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 };
-        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
+        let table = Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
         let table_block = Block::new(BlockKind::Table(table), RichText::default());
         let table_id = table_block.id;
         let mut c = Core::new(Document { blocks: vec![table_block], tracking: TrackSettings { enabled: true, author: "Local Author".into() }, ..Default::default() });
@@ -6814,7 +6836,7 @@ mod tests {
 
     #[test]
     fn tracked_paragraph_formatting_rejects_unsupported_blocks_and_allocation_failure_atomically() {
-        let table = Block::new(BlockKind::Table(Table {
+        let table = Block::new(BlockKind::Table(Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![100.],
             col_aligns: vec![],
             header_rows: 0,
@@ -6941,7 +6963,7 @@ mod tests {
     #[test]
     fn tracked_table_row_allocation_is_atomic_and_foreign_ids_stay_reserved() {
         let make = |markers| {
-            let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: markers, rows: vec![vec![TableCell::empty()], vec![TableCell::empty()]] };
+            let table = Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: markers, rows: vec![vec![TableCell::empty()], vec![TableCell::empty()]] };
             let block = Block::new(BlockKind::Table(table), RichText::default());
             let id = block.id;
             (Core::new(Document { blocks: vec![block], tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() }), id)
@@ -7247,7 +7269,7 @@ mod tests {
     #[test]
     fn tracked_review_range_keeps_selection_in_scope_when_join_removes_endpoint() {
         let cell = TableCell { blocks: vec![Block::text("left"), Block::text("right")], ..TableCell::empty() };
-        let table = Block::new(BlockKind::Table(Table {
+        let table = Block::new(BlockKind::Table(Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]],
         }), RichText::default());
         let outside = Block::text("outside");
@@ -7523,7 +7545,7 @@ mod tests {
 
         let mut cell = TableCell::empty();
         cell.blocks = vec![Block::text("A"), Block::text("B")];
-        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
+        let table = Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
         let table_block = Block::new(BlockKind::Table(table), RichText::default());
         let mut doc = Document { blocks: vec![table_block], ..Default::default() };
         doc.tracking.enabled = true;

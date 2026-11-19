@@ -78,7 +78,7 @@ impl Core {
         }
     }
 
-    fn table_mut(&mut self, id: BlockId) -> Option<&mut Table> {
+    pub(super) fn table_mut(&mut self, id: BlockId) -> Option<&mut Table> {
         let p = self.path(id)?;
         match &mut block_at_mut(&mut self.doc.blocks, &p)?.kind {
             BlockKind::Table(t) => Some(t),
@@ -160,7 +160,7 @@ impl Core {
     }
 
     fn guard_pending_table_rows(&mut self, id: BlockId) -> bool {
-        if self.table(id).is_some_and(Table::has_row_revisions) { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); true } else { false }
+        if self.table(id).is_some_and(Table::has_pending_revisions) { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); true } else { false }
     }
 
     fn guard_selected_pending_table_rows(&mut self) -> bool {
@@ -199,7 +199,7 @@ impl Core {
         if h == 0 || w == 0 {
             return false;
         }
-        if src.has_row_revisions() || self.table(table).is_some_and(Table::has_row_revisions) {
+        if src.has_pending_revisions() || self.table(table).is_some_and(Table::has_pending_revisions) {
             self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions);
             return true;
         }
@@ -233,9 +233,10 @@ impl Core {
     pub fn table_insert(&mut self, table: BlockId, cols: bool, at: usize) {
         if self.guard_pending_moves() { return; }
         let Some(t) = self.table(table) else { return };
-        if t.has_row_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }
+        if t.has_pending_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }
         let at = at.min(if cols { t.ncols() } else { t.rows.len() });
         if self.doc.tracking.enabled {
+            if cols { self.track_column_edit(table, at..at + 1, true); return; }
             if cols || t.header_col || !super::core::rectangular_unmerged_table(t) || at < t.header_rows || self.path(table).is_none_or(|path| path.len() != 1) {
                 self.reject_track_edit(super::core::TrackEditError::Structure);
                 return;
@@ -258,9 +259,10 @@ impl Core {
         if self.guard_pending_moves() { return; }
         let Some(s) = self.cell_sel else { return };
         let Some(t) = self.table(s.table) else { return };
-        if t.has_row_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }
+        if t.has_pending_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }
         let r = s.raw(t);
         if self.doc.tracking.enabled {
+            if s.kind == CellSelKind::Cols { self.track_column_edit(s.table, r.left..r.right + 1, false); return; }
             if s.kind != CellSelKind::Rows || t.header_col || !super::core::rectangular_unmerged_table(t)
                 || r.top < t.header_rows || r.bottom - r.top + 1 >= t.rows.len() || self.path(s.table).is_none_or(|path| path.len() != 1)
             {
@@ -406,7 +408,7 @@ impl Core {
     pub fn selected_cells_content(&self) -> Vec<Block> {
         let Some((id, r)) = self.cell_range() else { return vec![] };
         let Some(t) = self.table(id) else { return vec![] };
-        let mut sub = Table {
+        let mut sub = Table { column_grid: t.column_grid.clone(), column_revisions: if t.has_column_revisions() { t.column_revisions[r.left..=r.right].to_vec() } else { vec![None; r.right - r.left + 1] },
             col_widths: t.col_widths[r.left..=r.right].to_vec(),
             col_aligns: if t.col_aligns.is_empty() { vec![] } else { t.col_aligns[r.left..=r.right].to_vec() },
             header_rows: if r.top == 0 { t.header_rows } else { 0 },
@@ -447,7 +449,7 @@ mod tests {
             let target = c.review_target_at(c.sel.head, Some(ReviewKind::TableRow)).unwrap();
             assert!(c.review_target(&target, accept));
             assert_eq!(c.table(table).unwrap().rows.len(), if accept { 4 } else { 3 });
-            assert!(!c.table(table).unwrap().has_row_revisions());
+            assert!(!c.table(table).unwrap().has_pending_revisions());
             let reviewed = c.doc.clone();
             assert!(c.undo()); assert_eq!(c.doc, inserted);
             assert!(c.undo()); assert_eq!(c.doc, before); assert_eq!(c.sel, selection);
@@ -468,7 +470,7 @@ mod tests {
             let id = t.row_revisions[1].as_ref().unwrap().id.clone();
             assert!(c.review_by_id(ReviewKind::TableRow, &id, accept));
             assert_eq!(c.table(table).unwrap().rows.len(), if accept { 1 } else { 3 });
-            assert!(!c.table(table).unwrap().has_row_revisions());
+            assert!(!c.table(table).unwrap().has_pending_revisions());
             assert!(c.cell_of(c.sel.head.block).is_some());
             let reviewed = c.doc.clone();
             assert!(c.undo()); assert_eq!(c.doc, deleted);
@@ -521,7 +523,7 @@ mod tests {
     #[test]
     fn tracked_table_row_review_removes_nested_content_only_with_its_containing_row() {
         let (mut c, table) = core_with(2, 1);
-        let nested = Block::new(BlockKind::Table(Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![TableCell::empty()]] }), RichText::default());
+        let nested = Block::new(BlockKind::Table(Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![TableCell::empty()]] }), RichText::default());
         let nested_id = nested.id;
         let nested_text = match &nested.kind { BlockKind::Table(table) => table.rows[0][0].blocks[0].id, _ => unreachable!() };
         c.table_mut(table).unwrap().rows[1][0].blocks = vec![nested];
@@ -559,7 +561,7 @@ mod tests {
                 assert_eq!((core.doc, core.sel, core.cell_sel), before);
             }
         }
-        assert_eq!(TrackEditError::PendingRowRevisions.message(), ("表格中有待审的行修订，请先接受或拒绝后再修改表格结构", "This table has pending row revisions. Accept or reject them before changing its structure."));
+        assert_eq!(TrackEditError::PendingRowRevisions.message(), ("表格中有待审的行或列修订，请先接受或拒绝后再修改表格结构", "This table has pending row or column revisions. Accept or reject them before changing its structure."));
     }
 
     #[test]
@@ -570,6 +572,8 @@ mod tests {
         c.select_cells(CellSel { table, anchor: (0, 0), head: (0, 0), kind: CellSelKind::Rows });
         let before = (c.doc.clone(), c.sel, c.cell_sel);
         c.table_insert(table, true, 1);
+        assert!(c.table(table).unwrap().has_column_revisions());
+        assert!(c.undo());
         assert_eq!((c.doc.clone(), c.sel, c.cell_sel), before);
         c.table_insert(table, false, 0);
         assert_eq!((c.doc.clone(), c.sel, c.cell_sel), before);
@@ -653,7 +657,7 @@ mod tests {
     }
 
     fn core_with(nr: usize, nc: usize) -> (Core, BlockId) {
-        let t = Table {
+        let t = Table { column_grid: None, column_revisions: vec![None; nc],
             col_widths: vec![Table::DEFAULT_WIDTH; nc],
             col_aligns: vec![],
             header_rows: 0,
@@ -676,7 +680,7 @@ mod tests {
             cell.blocks[0].align = aligns[c];
             cell
         }).collect()).collect();
-        let t = Table { col_widths: vec![100.; 3], col_aligns: vec![Some(Align::Left), Some(Align::Center), Some(Align::Right)], header_rows: 1, header_col: false, row_revisions: vec![None; rows.len()], rows };
+        let t = Table { column_grid: None, column_revisions: vec![None; 3], col_widths: vec![100.; 3], col_aligns: vec![Some(Align::Left), Some(Align::Center), Some(Align::Right)], header_rows: 1, header_col: false, row_revisions: vec![None; rows.len()], rows };
         let b = Block::new(BlockKind::Table(t), RichText::default());
         let id = b.id;
         let core = Core::new(Document { blocks: vec![b, Block::text("after")], ..Default::default() });

@@ -343,7 +343,7 @@ mod tests {
         let mut table_code=crate::model::RichText::default();
         table_code.push("cell one\ncell two",crate::model::Marks {code:true,..Default::default()});
         let cell=crate::model::TableCell {blocks:vec![crate::model::Block::new(crate::model::BlockKind::Text,table_code)],..crate::model::TableCell::empty()};
-        let table=crate::model::Table {col_widths:vec![],col_aligns:vec![],header_rows:0,header_col:false,row_revisions:vec![None],rows:vec![vec![cell]]};
+        let table=crate::model::Table { column_grid: None, column_revisions: vec![None; 0],col_widths:vec![],col_aligns:vec![],header_rows:0,header_col:false,row_revisions:vec![None],rows:vec![vec![cell]]};
         let mut linked=crate::model::RichText::default();
         linked.push("linked\ntext",crate::model::Marks {link:Some("https://example.invalid/resource".into()),..Default::default()});
         let raw=crate::markdown::source_block("<br>\n<script>alert(1)</script>");

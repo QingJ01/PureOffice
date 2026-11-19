@@ -229,7 +229,7 @@ impl Drop for WriteLock {
 
 /// Version of the on-disk layout, kept in `format.json`. Bump it when a
 /// change would make older builds misread the library.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 #[path = "folders.rs"]
 mod folders;
@@ -570,6 +570,7 @@ impl Store {
     /// `save` for callers that already hold the write lock.
     fn save_now(&mut self, id: &str, doc: &Document) -> Result<Meta> {
         crate::move_revision::validate(doc).map_err(anyhow::Error::msg)?;
+        crate::column_revision::validate(doc).map_err(anyhow::Error::msg)?;
         let xml = docxml::serialize(doc);
         if let Some(previous) = self.loaded.borrow().get(id) {
             let disk = std::fs::read_to_string(self.path(id))?;
