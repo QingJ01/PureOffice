@@ -62,7 +62,7 @@ impl SaveTarget {
                 "The file version on disk could not be verified. Nothing was written. Try saving again or use Save As."));
         }
         pureoffice_core::store::write_atomic(path,bytes)?;
-        Ok(FileFingerprint::read(path).ok())
+        Ok(Some(FileFingerprint::from_bytes(bytes)))
     }
 }
 
@@ -83,6 +83,22 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert_eq!(before.len(),after.len());
         assert_eq!(before.modified().unwrap(),after.modified().unwrap());
+        assert!(conflict);
+    }
+
+    #[test]
+    fn successful_write_returns_the_fingerprint_of_the_saved_bytes() {
+        let path=std::env::temp_dir().join(format!("pureoffice-save-{}",uuid::Uuid::new_v4()));
+        let bytes=b"saved document";
+        let (conflict,target)=SaveTarget::check(None,None,&path);
+        assert!(!conflict);
+        let baseline=target.write(&path,bytes).unwrap();
+        assert_eq!(baseline,Some(FileFingerprint::from_bytes(bytes)));
+        let (conflict,_)=SaveTarget::check(Some(&path),baseline,&path);
+        assert!(!conflict);
+        fs::write(&path,b"external edit!").unwrap();
+        let (conflict,_)=SaveTarget::check(Some(&path),baseline,&path);
+        fs::remove_file(&path).unwrap();
         assert!(conflict);
     }
 }
