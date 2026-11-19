@@ -585,6 +585,7 @@ fn parse_li(li: &Element, ordered: bool) -> Result<Block> {
     b.align = parse_align(li);
     b.folded = li.attr("folded") == Some("true");
     b.bg = parse_bg(li, &b.kind);
+    b.para.absolute_line_spacing = parse_absolute_line_spacing(li)?;
     b.children = nested;
     b.paragraph_mark = parse_tracked_attrs(li, "pmark");
     b.paragraph_format_revision = parse_paragraph_format_revision(li);
@@ -2098,6 +2099,15 @@ mod tests {
     }
 
     /// Every block kind, in the canonical saved form: loading and saving it changes nothing.
+    #[test]
+    fn pr18_round3_0004_lists_keep_absolute_spacing() {
+        for kind in [BlockKind::Bullet, BlockKind::Ordered { seq: Some(2) }] {
+            let mut block = Block::new(kind, RichText::plain("item")); block.para.absolute_line_spacing = Some(AbsoluteLineSpacing::Exact(480));
+            let mut doc = Document { blocks: vec![block], ..Default::default() };
+            for _ in 0..2 { doc = parse(&serialize(&doc)).unwrap(); assert_eq!(doc.blocks[0].para.absolute_line_spacing, Some(AbsoluteLineSpacing::Exact(480))); }
+        }
+    }
+
     #[test]
     fn fixture_round_trips() {
         let x = include_str!("../tests/fixtures/all-blocks.xml");
