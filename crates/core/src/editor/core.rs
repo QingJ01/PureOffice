@@ -3146,7 +3146,14 @@ impl Core {
         }
     }
 
+    fn guard_pending_paragraph_format(&mut self, ids: &[BlockId]) -> bool {
+        if !self.doc.tracking.enabled && ids.iter().any(|id| self.block(*id).is_some_and(|block| block.paragraph_format_revision.is_some())) {
+            self.reject_track_edit(TrackEditError::Formatting); true
+        } else { false }
+    }
+
     pub fn set_align(&mut self, ids: &[BlockId], align: Align) {
+        if self.guard_pending_paragraph_format(ids) { return; }
         if self.doc.tracking.enabled {
             self.update_paragraph_format(ids, move |format| format.align = align);
             return;
@@ -3169,6 +3176,7 @@ impl Core {
     }
 
     pub fn set_block_bg(&mut self, ids: &[BlockId], bg: Option<ColorName>) {
+        if self.guard_pending_paragraph_format(ids) { return; }
         if self.doc.tracking.enabled {
             self.update_paragraph_format(ids, move |format| format.bg = bg.clone());
             return;
@@ -3184,6 +3192,7 @@ impl Core {
     }
 
     pub fn update_paragraph(&mut self, ids: &[BlockId], update: impl Fn(&mut Paragraph) + Copy) {
+        if self.guard_pending_paragraph_format(ids) { return; }
         if self.doc.tracking.enabled {
             self.update_paragraph_format(ids, move |format| update(&mut format.para));
             return;
@@ -3201,6 +3210,7 @@ impl Core {
     }
 
     pub fn update_paragraph_format(&mut self, ids: &[BlockId], update: impl Fn(&mut crate::model::ParagraphFormat)) {
+        if self.guard_pending_paragraph_format(ids) { return; }
         let tracking = self.doc.tracking.enabled;
         let author = if self.doc.tracking.author.trim().is_empty() { "Local Author".to_string() } else { self.doc.tracking.author.trim().to_string() };
         let mut plans = Vec::new();
@@ -3750,6 +3760,9 @@ impl Core {
         }
         if let Some(error) = failure { self.reject_track_edit(error); return; }
         if !changed { return; }
+        if !tracking && targets.iter().any(|(id, range)| self.text_of(*id).is_some_and(|text| text.spans().any(|(span, marks)| span.start < range.end && range.start < span.end && marks.format_revision.is_some()))) {
+            self.reject_track_edit(TrackEditError::Formatting); return;
+        }
         let metadata = if tracking && needs_revision {
             let Some(id) = self.allocate_track_id() else { self.reject_track_edit(TrackEditError::Structure); return };
             let revision = self.track_metadata(TrackKind::Ins, id);
@@ -6547,6 +6560,23 @@ mod tests {
         assert!(c.text_of(ids[0]).unwrap().spans().all(|(_, marks)| !marks.bold && marks.format_revision.is_none()));
         assert!(c.text_of(ids[1]).unwrap().spans().all(|(_, marks)| !marks.bold && marks.format_revision.is_none()));
         assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+    }
+
+    #[test]
+    fn pr18_new8_untracked_formatting_does_not_get_erased_by_rejection() {
+        let mut lost = vec![];
+        for paragraph in [false, true] {
+            let mut c = tracked_doc(RichText::plain("x"), "Ada"); let id = c.doc.blocks[0].id; c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) };
+            if paragraph { c.set_align(&[id], Align::Center); } else { c.apply_marks(|marks| marks.bold = true); }
+            c.set_tracking(false, "Ada"); let before = c.doc.clone();
+            if paragraph { c.update_paragraph(&[id], |para| para.space_after = 12.); } else { c.apply_marks(|marks| marks.italic = true); }
+            if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
+                c.review_all(false);
+                let retained = if paragraph { c.doc.blocks[0].para.space_after == 12. } else { c.doc.blocks[0].text.spans().all(|(_, marks)| marks.italic) };
+                if !retained { lost.push(if paragraph { "paragraph" } else { "run" }); }
+            }
+        }
+        assert!(lost.is_empty(), "lost later untracked formatting: {lost:?}");
     }
 
     #[test]
