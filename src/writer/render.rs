@@ -875,6 +875,12 @@ pub(super) fn box_color(s: &str) -> Option<Hsla> {
     crate::editor_theme::callout_bg(s)
 }
 
+pub(super) fn header_footer_lines(setup: &crate::page::PageSetup, number: usize, total: usize) -> Option<(Vec<String>, Vec<String>)> {
+    if setup.title_page && number == 1 { return None; }
+    let effective = setup.effective_header_footer(number);
+    Some((effective.header.render_lines(number, total), effective.footer.render_lines(number, total)))
+}
+
 /// One sheet, its header/footer and everything placed on it.
 pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: usize, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
     let setup = &page.setup;
@@ -910,12 +916,10 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
         );
     }
 
-    let title_page_blank = setup.title_page && number == 1;
     let editing = |footer: bool| view.hf_edit.is_some_and(|edit| edit.page == number - 1 && edit.footer == footer);
-    if !title_page_blank {
+    if let Some((header_lines, footer_lines)) = header_footer_lines(setup, number, total) {
         // M9: `text` may carry \n — paint one element per line and let the
         // band grow by line count (the footer grows upward).
-        let header_lines = header.render_lines(number, total);
         if editing(false) {
             let lines = header.text.split('\n').count().max(1) as f32;
             let raw = if header.text.is_empty() { "页眉…".to_string() } else { header.text.clone() };
@@ -949,7 +953,6 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
                     .children(header_lines),
             );
         }
-        let footer_lines = footer.render_lines(number, total);
         let footer_n = footer_lines.len() as f32;
         if editing(true) {
             let lines = footer.text.split('\n').count().max(1) as f32;

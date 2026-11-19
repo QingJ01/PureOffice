@@ -2917,7 +2917,7 @@ impl Imp<'_> {
                 page.margins.footer = twips_to_px(v);
             }
         }
-        page.title_page = s.el("w:titlePg").is_some();
+        page.title_page = s.el("w:titlePg").is_some_and(El::on);
         if let Some(hf) = &self.last_header { page.header = hf.clone(); }
         if let Some(hf) = &self.last_footer { page.footer = hf.clone(); }
         if let Some(hf) = &self.last_even_header { page.header_even = hf.clone(); }

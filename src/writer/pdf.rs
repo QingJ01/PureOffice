@@ -470,6 +470,33 @@ mod tests {
     }
 
     #[test]
+    fn explicit_title_page_false_keeps_first_page_header_in_writer_and_pdf() {
+        let source = pureoffice_opc::Package::read(include_bytes!("../../crates/core/tests/fixtures/NEW-continuous-odd-even.docx")).unwrap();
+        for value in ["0", "false", "off"] {
+            let mut package = source.clone();
+            let xml = package.text("word/document.xml").unwrap().replace("<w:titlePg w:val=\"0\"/>", &format!("<w:titlePg w:val=\"{value}\"/>"));
+            package.put("word/document.xml", xml, None);
+            let imported = pureoffice_core::docx::import(&package.write(), &Default::default()).unwrap();
+            let mut pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+            let total = pages.len();
+            let (header, footer) = super::super::render::header_footer_lines(&pages.pages[0].setup, 1, total).unwrap();
+            assert_eq!(header, vec!["OPEN ODD HEADER"]);
+            assert_eq!(footer, vec!["OPEN ODD FOOTER"]);
+            let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+            for renderer in [pdf::render, pureoffice_core::pdf_portable::render] {
+                let parsed = pureoffice_pdf::Pdf::open(renderer(&output).unwrap()).unwrap();
+                assert!(parsed.text(0).contains("OPEN ODD HEADER"), "titlePg={value}");
+                assert!(parsed.text(0).contains("OPEN ODD FOOTER"), "titlePg={value}");
+            }
+            pages.pages[0].setup.title_page = true;
+            assert!(super::super::render::header_footer_lines(&pages.pages[0].setup, 1, total).is_none());
+            let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+            assert_eq!(text_count(&output.pages[0].items, "OPEN ODD HEADER"), 0);
+            assert_eq!(text_count(&output.pages[0].items, "OPEN ODD FOOTER"), 0);
+        }
+    }
+
+    #[test]
     fn mixed_section_page_sizes_reach_pdf_media_boxes() {
         let mut landscape = crate::page::PageSetup::default();
         landscape.custom_paper_mm = Some((210.01, 297.02));

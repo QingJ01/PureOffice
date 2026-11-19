@@ -2439,6 +2439,27 @@ mod tests {
     }
 
     #[test]
+    fn title_page_and_even_odd_headers_respect_ooxml_on_off_values() {
+        for (value, expected) in [(None, true), (Some("true"), true), (Some("1"), true), (Some("on"), true), (Some("false"), false), (Some("0"), false), (Some("off"), false)] {
+            let attr = value.map(|value| format!(" w:val=\"{value}\"")).unwrap_or_default();
+            let main = format!(r#"<w:document xmlns:w="x"><w:body><w:sectPr><w:titlePg{attr}/></w:sectPr></w:body></w:document>"#);
+            let settings = format!(r#"<w:settings xmlns:w="x"><w:evenAndOddHeaders{attr}/></w:settings>"#);
+            let bytes = mk_docx(&[("word/document.xml", &main), ("word/settings.xml", &settings)]);
+            let page = import(&bytes, &ImportOptions::default()).unwrap().page;
+            assert_eq!(page.title_page, expected, "titlePg {value:?}");
+            assert_eq!(page.even_odd, expected, "evenAndOddHeaders {value:?}");
+        }
+        let bytes = mk_docx(&[("word/document.xml", r#"<w:document xmlns:w="x"><w:body><w:sectPr/></w:body></w:document>"#)]);
+        let page = import(&bytes, &ImportOptions::default()).unwrap().page;
+        assert!(!page.title_page && !page.even_odd);
+        let imported = import(include_bytes!("../tests/fixtures/NEW-continuous-odd-even.docx"), &ImportOptions::default()).unwrap();
+        assert!(!imported.page.title_page);
+        for block in &imported.doc.blocks {
+            if let BlockKind::Section { setup, .. } = &block.kind { assert!(!setup.title_page); }
+        }
+    }
+
+    #[test]
     fn export_even_odd_headers() {
         let mut page = PageSetup::default();
         page.even_odd = true;
