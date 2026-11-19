@@ -6677,7 +6677,7 @@ mod word_art_preflight_tests {
     fn opaque_wordart_in_table_cells_requests_appearance_fallback_warning() {
         let text_box=Block::new(BlockKind::TextBox(TextBox {word_art:Some(WordArt {opaque_warp_xml:Some("<a:prstTxWarp xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" prst=\"textArchUp\"/>".into()),..Default::default()}),..Default::default()}),RichText::default());
         let cell=TableCell {blocks:vec![text_box],..TableCell::empty()};
-        let table=Table {col_widths:vec![],col_aligns:vec![],header_rows:0,header_col:false,rows:vec![vec![cell]]};
+        let table=Table {col_widths:vec![],col_aligns:vec![],header_rows:0,header_col:false,row_revisions:vec![None],rows:vec![vec![cell]]};
         let blocks=[Block::new(BlockKind::Table(table),RichText::default())];
         assert!(super::document_has_opaque_wordart(&blocks));
     }
