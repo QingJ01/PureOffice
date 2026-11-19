@@ -2804,7 +2804,7 @@ fn open_initial(cx: &mut Context<WriterView>) -> (Document, Option<PathBuf>, Pag
     };
     let entries = store.list();
     for e in entries.iter().filter(|e| e.meta.folder.is_none()) {
-        if let Ok(doc) = store.load(&e.id) {
+        if let Ok(doc) = store.load_for_edit(&e.id, false) {
             return (doc, None, e.meta.page.clone(), Some(e.id.clone()));
         }
     }
@@ -4412,6 +4412,37 @@ mod ime_tests {
             assert_eq!(view.core.page_state().setup(), &global_setup);
             assert!(matches!(&view.core.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw == "raw section properties"));
         });
+    }
+
+    #[gpui::test]
+    fn writer_section_autosave_preserves_external_library_edit(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("pureoffice-writer-conflict-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut creator = crate::store::Store::open_at(root.clone()).unwrap();
+        let section = Block::new(BlockKind::Section { setup: Box::new(PageSetup::default()), raw: String::new() }, RichText::default());
+        let id = creator.create_from(&Document { blocks: vec![Block::text("Original"), section], ..Default::default() }).unwrap();
+        drop(creator);
+
+        let store = crate::shared_store::SharedStore::open_test_at(root.clone()).unwrap();
+        cx.update(|app| app.set_global(store.clone()));
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::new(window, cx));
+        let (opened_id, section_id, mut setup) = view.update(cx, |view, _| {
+            let section = view.core.doc.blocks.iter().find(|block| matches!(&block.kind, BlockKind::Section { .. })).unwrap();
+            (view.library_id.clone().unwrap(), section.id, view.core.section_setup(section.id).unwrap())
+        });
+        assert_eq!(opened_id, id);
+
+        let mut external = store.load(&id).unwrap();
+        external.blocks[0].text = RichText::plain("External edit");
+        let mut external_store = crate::store::Store::open_at(root).unwrap();
+        external_store.save(&id, &external).unwrap();
+
+        setup.margins.left += 8.;
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.sect_edit = Some(section_id);
+            view.apply_dialog_result(&dialogs::DialogResult::PageSetup { setup, custom_paper_mm: None }, window, cx);
+        }));
+        assert_eq!(external_store.load(&id).unwrap().blocks[0].text.text, "External edit");
     }
 
     #[gpui::test]

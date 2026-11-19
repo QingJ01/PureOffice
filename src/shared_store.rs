@@ -21,6 +21,8 @@ pub(crate) fn library_dir() -> PathBuf {
 
 impl SharedStore {
     pub fn open() -> Result<Self> { Ok(Self(Rc::new(RefCell::new(Store::open_at(library_dir())?)))) }
+    #[cfg(test)]
+    pub(crate) fn open_test_at(root: PathBuf) -> Result<Self> { Ok(Self(Rc::new(RefCell::new(Store::open_at(root)?)))) }
     pub fn take_warnings(&self) -> Vec<String> { std::mem::take(&mut self.0.borrow_mut().warnings) }
     pub fn list(&mut self) -> Vec<Entry> { self.0.borrow_mut().list() }
     pub fn load(&self, id: &str) -> Result<Document> { self.0.borrow_mut().load(id) }
