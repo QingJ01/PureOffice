@@ -1447,12 +1447,12 @@ pub(crate) fn section_setup_supported(setup: &crate::page::PageSetup) -> bool {
     let values = [margins.top, margins.bottom, margins.left, margins.right, margins.header, margins.footer];
     let sect = setup.sect_pr();
     *setup == expected && values.iter().all(|v| v.is_finite() && *v >= 0. && *v <= 2112.
-        && crate::page::twips_to_px(crate::page::px_to_twips(*v)) == *v)
+        && (crate::page::twips_to_px(crate::page::px_to_twips(*v)) - *v).abs() < 0.001)
         && sect.left + sect.right < sect.pg_w && sect.top + sect.bottom < sect.pg_h
 }
 
 pub(crate) fn section_prior_supported(setup: &crate::page::PageSetup, raw: &str) -> bool {
-    section_setup_supported(setup) && (raw.is_empty() || import::strict_section_setup(raw).as_ref() == Some(setup))
+    section_setup_supported(setup) && (raw.is_empty() || import::strict_section_setup(raw).is_some_and(|previous| sect_children(&previous) == sect_children(setup)))
 }
 
 fn section_with_history(raw: &str, history: &str) -> String {

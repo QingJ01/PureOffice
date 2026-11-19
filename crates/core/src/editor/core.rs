@@ -5396,6 +5396,22 @@ mod tests {
     }
 
     #[test]
+    fn tracked_section_revision_after_docxml_reload_accepts_rounded_twip_margins() {
+        for raw in [String::new(), format!("<w:sectPr>{}</w:sectPr>", crate::docx::sect_children(&PageSetup::default()))] {
+            let section = Block::new(BlockKind::Section { setup: Box::default(), raw: raw.clone() }, RichText::default());
+            let xml = crate::docxml::serialize(&Document { blocks: vec![section, Block::text("after")], tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+            let mut core = Core::new(crate::docxml::parse(&xml).unwrap()); let section = core.doc.blocks[0].id;
+            let prior = core.doc.clone(); let mut setup = core.section_setup(section).unwrap();
+            assert!((setup.margins.header - 56.667).abs() < 0.001);
+            setup.portrait = false; assert!(core.set_section_page(section, setup), "{:?}", core.take_track_error());
+            assert_eq!(core.block(section).unwrap().section_revision.as_ref().unwrap().raw, raw);
+            assert!(core.review_at(Pos::new(section, 0), false)); assert_eq!(core.doc, prior);
+            let mut unsafe_setup = core.section_setup(section).unwrap(); unsafe_setup.margins.header += 0.005;
+            assert!(!crate::docx::section_setup_supported(&unsafe_setup));
+        }
+    }
+
+    #[test]
     fn tracked_section_revision_coalesces_restores_raw_and_round_trips_docxml() {
         let initial = PageSetup::default();
         let raw = format!("<w:sectPr>\n\t{}\n</w:sectPr>", crate::docx::sect_children(&initial));
