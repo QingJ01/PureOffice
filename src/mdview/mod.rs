@@ -74,14 +74,17 @@ impl MdView {
         if self.raw_edit.is_some() {self.note=Some("请先应用或取消源码块编辑 / Apply or cancel the source block edit first".into());cx.notify();return;}
         let fingerprint=self.fingerprint(cx);
         let doc=self.editor.read(cx).core.doc.clone();
-        let markdown=html_markdown_source(
+        let content=html_export_content(
             self.source.as_ref().map(|source|source.read(cx).text.as_str()),
             self.original.as_ref().map(|(bytes,fingerprint)|(bytes.as_slice(),fingerprint.as_str())),
             &fingerprint,
             &doc,
         );
         let title=self.title.strip_suffix(".md").unwrap_or(&self.title);
-        let html=pureoffice_core::markdown::export_html(&markdown,title,self.source_path.as_deref());
+        let html=match content {
+            HtmlExportContent::Markdown(markdown)=>pureoffice_core::markdown::export_html(&markdown,title,self.source_path.as_deref()),
+            HtmlExportContent::Visual(doc)=>pureoffice_core::markdown::export_html_document(&doc,title,self.source_path.as_deref()),
+        };
         match write_html_export(&path,&html,self.source_path.as_deref()) {
             Ok(())=>self.note=Some("HTML 已导出 / HTML exported".into()),
             Err(e)=>self.note=Some(crate::localized_format!("HTML 导出失败：{}", "HTML export failed: {}", e).into()),
@@ -399,10 +402,19 @@ pub(crate) fn read_recovery(bytes: &[u8]) -> anyhow::Result<(Document,Option<Str
 
 type C = Cmd<MdView>;
 
+enum HtmlExportContent { Markdown(String), Visual(Document) }
+
+fn html_export_content(source:Option<&str>,original:Option<(&[u8],&str)>,fingerprint:&str,doc:&Document)->HtmlExportContent {
+    if let Some(source)=source {return HtmlExportContent::Markdown(source.to_string());}
+    if let Some((bytes,original_fingerprint))=original && original_fingerprint==fingerprint && let Ok(source)=std::str::from_utf8(bytes) {return HtmlExportContent::Markdown(source.to_string());}
+    HtmlExportContent::Visual(Document {title:Default::default(),..doc.clone()})
+}
+
 fn html_markdown_source(source:Option<&str>,original:Option<(&[u8],&str)>,fingerprint:&str,doc:&Document)->String {
-    if let Some(source)=source {return source.to_string();}
-    if let Some((bytes,original_fingerprint))=original && original_fingerprint==fingerprint && let Ok(source)=std::str::from_utf8(bytes) {return source.to_string();}
-    crate::markdown::source_export(&Document {title:Default::default(),..doc.clone()})
+    match html_export_content(source,original,fingerprint,doc) {
+        HtmlExportContent::Markdown(source)=>source,
+        HtmlExportContent::Visual(doc)=>crate::markdown::source_export(&doc),
+    }
 }
 
 fn write_html_export(path:&std::path::Path,html:&str,source_path:Option<&std::path::Path>)->anyhow::Result<()> {
@@ -463,7 +475,7 @@ fn ribbon() -> Ribbon<MdView> {
 
 #[cfg(test)]
 mod tests {
-    use super::{html_markdown_source, read_markdown, read_recovery, ribbon, write_html_export};
+    use super::{html_export_content, html_markdown_source, read_markdown, read_recovery, ribbon, write_html_export, HtmlExportContent};
     use crate::editor::menus::SlashKind;
     #[test]
     fn markdown_file_keeps_matching_heading_and_original_bytes() {
@@ -501,6 +513,9 @@ mod tests {
         assert_eq!(html_markdown_source(Some("# Unsaved source\n"),None,&fingerprint,&doc),"# Unsaved source\n");
         assert_eq!(html_markdown_source(None,Some((b"# Original\r\n",&fingerprint)),&fingerprint,&doc),"# Original\r\n");
         assert_eq!(html_markdown_source(None,Some((b"# Original\n","other")),&fingerprint,&doc),"# Edited\n\nText\n");
+        assert!(matches!(html_export_content(Some("# Unsaved source\n"),None,&fingerprint,&doc),HtmlExportContent::Markdown(_)));
+        assert!(matches!(html_export_content(None,Some((b"# Original\r\n",&fingerprint)),&fingerprint,&doc),HtmlExportContent::Markdown(_)));
+        assert!(matches!(html_export_content(None,Some((b"# Original\n","other")),&fingerprint,&doc),HtmlExportContent::Visual(_)));
     }
 
     #[test]

@@ -7,6 +7,14 @@ const CSP: &str = "default-src 'none'; script-src 'none'; connect-src 'none'; ob
 const BLOCKED_IMAGE: &str = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
 
 pub fn export_html(source: &str, title: &str, source_path: Option<&Path>) -> String {
+    export_html_with_marker(source,title,source_path,None)
+}
+
+pub(super) fn export_html_with_break_marker(source:&str,title:&str,source_path:Option<&Path>,break_marker:&str)->String {
+    export_html_with_marker(source,title,source_path,Some(break_marker))
+}
+
+fn export_html_with_marker(source:&str,title:&str,source_path:Option<&Path>,break_marker:Option<&str>)->String {
     let mut options = Options::default();
     options.extension.table = true;
     options.extension.strikethrough = true;
@@ -22,7 +30,7 @@ pub fn export_html(source: &str, title: &str, source_path: Option<&Path>) -> Str
     let root = comrak::parse_document(&arena, source, &options);
     let base_url = source_path.and_then(file_base);
     let mut local_urls=Vec::new();
-    sanitize(root, base_url.as_ref(), source, &mut local_urls);
+    sanitize(root, base_url.as_ref(), source, break_marker, &mut local_urls);
     let mut rendered = Vec::new();
     let _ = comrak::format_html(root, &options, &mut rendered);
     let mut body = String::from_utf8_lossy(&rendered).into_owned();
@@ -41,7 +49,7 @@ fn file_base(path: &Path) -> Option<Url> {
     Some(url)
 }
 
-fn sanitize<'a>(root: &'a AstNode<'a>, base: Option<&Url>, source:&str, local_urls:&mut Vec<(String,String)>) {
+fn sanitize<'a>(root: &'a AstNode<'a>, base: Option<&Url>, source:&str, break_marker:Option<&str>, local_urls:&mut Vec<(String,String)>) {
     let mut nodes = vec![root];
     while let Some(node) = nodes.pop() {
         nodes.extend(node.children());
@@ -49,6 +57,7 @@ fn sanitize<'a>(root: &'a AstNode<'a>, base: Option<&Url>, source:&str, local_ur
             let data = node.data.borrow();
             match &data.value {
                 NodeValue::HtmlBlock(block) => Some(NodeValue::Text(block.literal.clone())),
+                NodeValue::HtmlInline(html) if break_marker.is_some_and(|marker|marker==html) => Some(NodeValue::LineBreak),
                 NodeValue::HtmlInline(html) => Some(NodeValue::Text(html.clone())),
                 NodeValue::Image(link) if !safe_image(&link.url) => {
                     let mut link = link.clone();
@@ -187,12 +196,13 @@ mod tests {
 
     #[test]
     fn raw_html_and_dangerous_urls_are_inert() {
-        let html = export_html("<script>alert(1)</script>\n<img src=x onerror=alert(1)>\n<style>body{display:none}</style>\n\n[bad](javascript:alert%281%29) ![remote](https://example.com/p.png) ![svg](data:image/svg+xml,%3Csvg%3E)\n", "Title", None);
+        let html = export_html("<br>\n<script>alert(1)</script>\n<img src=x onerror=alert(1)>\n<style>body{display:none}</style>\n\n[bad](javascript:alert%281%29) ![remote](https://example.com/p.png) ![svg](data:image/svg+xml,%3Csvg%3E)\n", "Title", None);
         assert!(!html.contains("<script>"));
         assert_eq!(html.matches("<style>").count(), 1);
         assert!(!html.contains("<style>body{display:none}"));
         assert!(!html.contains("<img src=x onerror="));
         assert!(html.contains("&lt;img src=x onerror="));
+        assert!(html.contains("&lt;br&gt;"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("href=\"javascript:"));
         assert!(!html.contains("src=\"https://example.com"));
@@ -282,5 +292,20 @@ mod tests {
         assert!(html.contains("href=\"#\""),"{html}");
         assert!(html.contains("src=\"data:image/gif;base64,"),"{html}");
         assert!(!html.contains("example.invalid"),"{html}");
+    }
+
+    #[test]
+    fn visual_line_breaks_render_but_raw_html_stays_escaped() {
+        let cell=crate::model::TableCell {blocks:vec![crate::model::Block::text("cell one\ncell two")],..crate::model::TableCell::empty()};
+        let table=crate::model::Table {col_widths:vec![],col_aligns:vec![],header_rows:0,header_col:false,rows:vec![vec![cell]]};
+        let raw=crate::markdown::source_block("<br>\n<script>alert(1)</script>");
+        let doc=crate::model::Document {blocks:vec![crate::model::Block::text("first\nsecond"),crate::model::Block::new(crate::model::BlockKind::Table(table),crate::model::RichText::default()),raw],..Default::default()};
+        let html=crate::markdown::export_html_document(&doc,"Breaks",None);
+        assert_eq!(html.matches("<br").count(),2,"{html}");
+        assert!(html.contains("first<br"),"{html}");
+        assert!(html.contains("cell one<br"),"{html}");
+        assert_eq!(html.matches("&lt;br&gt;").count(),1,"{html}");
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),"{html}");
+        assert!(!html.contains("<script>"),"{html}");
     }
 }

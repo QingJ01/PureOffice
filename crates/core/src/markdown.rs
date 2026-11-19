@@ -39,8 +39,22 @@ pub fn source_export(doc:&Document)->String {
     export_paths(doc,&Options {assets:Some("assets"),..Default::default()},true).text
 }
 
+pub fn export_html_document(doc:&Document,title:&str,source_path:Option<&Path>)->String {
+    let source=source_export(doc);
+    let break_markup=loop {
+        let marker=format!("<br data-pureoffice-generated=\"{}\">",uuid::Uuid::new_v4());
+        if !source.contains(&marker) {break marker;}
+    };
+    let markdown=export_paths_with_break(doc,&Options {assets:Some("assets"),..Default::default()},true,&break_markup).text;
+    html::export_html_with_break_marker(&markdown,title,source_path,&break_markup)
+}
+
 fn export_paths(doc:&Document,opts:&Options,source_paths:bool)->Export {
-    let mut w = Writer { opts, files: vec![], missing: 0, source_paths };
+    export_paths_with_break(doc,opts,source_paths,"<br>")
+}
+
+fn export_paths_with_break(doc:&Document,opts:&Options,source_paths:bool,break_markup:&str)->Export {
+    let mut w = Writer { opts, files: vec![], missing: 0, source_paths, break_markup:break_markup.to_string() };
     let mut out = String::new();
     let title = doc.title.text.trim();
     if !title.is_empty() {
@@ -58,6 +72,7 @@ struct Writer<'a> {
     missing: usize,
     opts: &'a Options<'a>,
     files: Vec<(PathBuf, String)>,
+    break_markup:String,
 }
 
 impl Writer<'_> {
@@ -92,7 +107,8 @@ impl Writer<'_> {
     }
 
     fn block(&mut self, b: &Block, seq: u32) -> String {
-        let text = inline(&b.text, &mut |f| self.file_link(f));
+        let break_markup=self.break_markup.clone();
+        let text = inline(&b.text, &mut |f| self.file_link(f),&break_markup);
         // List children indent by the marker's width (CommonMark), other
         // nesting by four spaces.
         let pad = match &b.kind {
@@ -135,7 +151,7 @@ impl Writer<'_> {
             },
             // 文本框: Markdown has no box — the body quotes as a note.
             BlockKind::TextBox(_) => indent(&text, "> "),
-            BlockKind::Table(t) => table(t, &mut |f| self.file_link(f)),
+            BlockKind::Table(t) => {let break_markup=self.break_markup.clone();table(t, &mut |f| self.file_link(f),&break_markup)},
             BlockKind::Grid | BlockKind::Column { .. } => self.blocks(&b.children),
             // An add-on block: Markdown has nothing for it.
             BlockKind::Countdown(_) => String::new(),
@@ -146,7 +162,7 @@ impl Writer<'_> {
             BlockKind::Raw { tag, .. } if tag=="markdown-source" => raw_source(b).unwrap_or_default(),
             BlockKind::Raw { xml, .. } => match crate::docxml::raw_summary(xml) {
                 (text, Some(link)) if crate::paste::link_ok(&link) => format!("[{}]({})", escape(if text.is_empty() { &link } else { &text }), link.replace(' ', "%20")),
-                (text, _) => escape(&text).replace('\n', "<br>"),
+                (text, _) => escape(&text).replace('\n', &self.break_markup),
             },
         }
     }
@@ -181,11 +197,11 @@ impl Writer<'_> {
     }
 }
 
-fn table(t: &Table, files: &mut impl FnMut(&FileBlock) -> Option<String>) -> String {
+fn table(t: &Table, files: &mut impl FnMut(&FileBlock) -> Option<String>,break_markup:&str) -> String {
     let cols = t.rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
     let mut cell = |c: &TableCell| {
-        let parts: Vec<String> = c.blocks.iter().map(|b| inline(&b.text, files)).filter(|s| !s.is_empty()).collect();
-        parts.join("<br>").replace('|', "\\|")
+        let parts: Vec<String> = c.blocks.iter().map(|b| inline(&b.text, files,break_markup)).filter(|s| !s.is_empty()).collect();
+        parts.join(break_markup).replace('|', "\\|")
     };
     let mut row = |r: &Vec<TableCell>| {
         let mut cells: Vec<String> = r.iter().map(&mut cell).collect();
@@ -246,7 +262,7 @@ struct Md {
     link: Option<String>,
 }
 
-fn inline(t: &RichText, files: &mut impl FnMut(&FileBlock) -> Option<String>) -> String {
+fn inline(t: &RichText, files: &mut impl FnMut(&FileBlock) -> Option<String>,break_markup:&str) -> String {
     // Merge runs that only differ in marks Markdown can't express (colors).
     let mut runs: Vec<(Md, String)> = vec![];
     for (r, m) in t.spans() {
@@ -318,7 +334,7 @@ fn inline(t: &RichText, files: &mut impl FnMut(&FileBlock) -> Option<String>) ->
         out.push_str(&x);
         out.push_str(trail);
     }
-    out.replace('\n', "<br>")
+    out.replace('\n', break_markup)
 }
 
 #[cfg(test)]
@@ -378,7 +394,7 @@ mod tests {
     fn exports_tables() {
         let cell = |s: &str| TableCell { blocks: vec![Block::text(s)], ..TableCell::empty() };
         let t = Table { col_widths: vec![], col_aligns: vec![], header_rows: 1, header_col: false, rows: vec![vec![cell("a"), cell("b|c")], vec![cell("1")]] };
-        assert_eq!(table(&t, &mut |_| None), "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
+        assert_eq!(table(&t, &mut |_| None,"<br>"), "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
     }
 }
 
