@@ -2188,7 +2188,7 @@ fn styles(xml: &str) -> FxHashMap<String, StyleInfo> {
             (id != 0).then_some((id, ilvl))
         });
         let line_spacing = s.el("w:pPr").filter(|p| p.el("w:spacing").and_then(|s| s.attr("w:line")).is_some()).map(|p| parse_paragraph_properties(p).2);
-        out.insert(id.to_string(), StyleInfo { name, num, based_on: s.el("w:basedOn").map(|e| e.val().to_owned()), default: s.attr("w:type") == Some("paragraph") && matches!(s.attr("w:default"), Some("1" | "true")), line_spacing, indent: s.el("w:pPr").and_then(|p| p.el("w:ind")).cloned() });
+        out.insert(id.to_string(), StyleInfo { name, num, based_on: s.el("w:basedOn").map(|e| e.val().to_owned()).filter(|id| root.els("w:style").any(|parent| parent.attr("w:styleId") == Some(id.as_str()) && parent.attr("w:type").unwrap_or("paragraph") == s.attr("w:type").unwrap_or("paragraph"))), default: s.attr("w:type") == Some("paragraph") && matches!(s.attr("w:default"), Some("1" | "true")), line_spacing, indent: s.el("w:pPr").and_then(|p| p.el("w:ind")).cloned() });
     }
     if let Some(ppr) = root.el("w:docDefaults").and_then(|d| d.el("w:pPrDefault")).and_then(|d| d.el("w:pPr")) {
         out.insert(String::new(), StyleInfo { name: String::new(), num: None, based_on: None, default: false, line_spacing: Some(parse_paragraph_properties(ppr).2), indent: ppr.el("w:ind").cloned() });
@@ -4004,6 +4004,19 @@ mod revision_import_preflight_tests {
                         doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pr18_delta_d69755fb_0001_cross_type_base_cannot_mask_default_indent() {
+        for kind in ["character", "table", "paragraph"] {
+            let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:docDefaults><w:pPrDefault><w:pPr><w:ind w:left="360"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:basedOn w:val="Base"/></w:style><w:style w:type="{kind}" w:styleId="Base"><w:pPr><w:ind w:left="0"/></w:pPr></w:style></w:styles>"#);
+            let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:jc w:val="right"/><w:pPrChange w:id="1" w:author="Ada"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+            match super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()) {
+                Err(ImportError::Unsupported(_)) if kind != "paragraph" => {},
+                Ok(imported) => { let mut core = crate::editor::core::Core::new(imported.doc); core.review_all(false); assert_eq!(core.doc.blocks[0].para.indent_left, if kind == "paragraph" { 0. } else { 24. }, "{kind}"); },
+                Err(error) => panic!("same-type zero inheritance rejected: {error}"),
             }
         }
     }
