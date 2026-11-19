@@ -159,10 +159,19 @@ impl Core {
         self.caret_in_cell(s.table, s.anchor.0, s.anchor.1);
     }
 
+    fn guard_pending_table_rows(&mut self, id: BlockId) -> bool {
+        if self.table(id).is_some_and(Table::has_row_revisions) { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); true } else { false }
+    }
+
+    fn guard_selected_pending_table_rows(&mut self) -> bool {
+        let table = self.cell_sel.map(|s| s.table).or_else(|| self.cell_of(self.sel.head.block).map(|(table, _, _)| table));
+        table.is_some_and(|table| self.guard_pending_table_rows(table))
+    }
+
     /// One undo step changing table `id`; false when it isn't a table.
     fn edit_table(&mut self, id: BlockId, f: impl FnOnce(&mut Table)) -> bool {
+        if self.guard_pending_table_rows(id) { return false; }
         if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return false; }
-        if self.table(id).is_some_and(Table::has_row_revisions) { self.reject_track_edit(super::core::TrackEditError::Structure); return false; }
         if self.table(id).is_none() {
             return false;
         }
@@ -191,7 +200,7 @@ impl Core {
             return false;
         }
         if src.has_row_revisions() || self.table(table).is_some_and(Table::has_row_revisions) {
-            self.reject_track_edit(super::core::TrackEditError::Structure);
+            self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions);
             return true;
         }
         let src = src.clone();
@@ -223,7 +232,7 @@ impl Core {
     /// A new row (or column) before boundary `at`; the caret goes into it.
     pub fn table_insert(&mut self, table: BlockId, cols: bool, at: usize) {
         let Some(t) = self.table(table) else { return };
-        if t.has_row_revisions() { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
+        if t.has_row_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }
         let at = at.min(if cols { t.ncols() } else { t.rows.len() });
         if self.doc.tracking.enabled {
             if cols || t.header_col || !super::core::rectangular_unmerged_table(t) || at < t.header_rows || self.path(table).is_none_or(|path| path.len() != 1) {
@@ -247,7 +256,7 @@ impl Core {
     pub fn table_delete_selected(&mut self) {
         let Some(s) = self.cell_sel else { return };
         let Some(t) = self.table(s.table) else { return };
-        if t.has_row_revisions() { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
+        if t.has_row_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }
         let r = s.raw(t);
         if self.doc.tracking.enabled {
             if s.kind != CellSelKind::Rows || t.header_col || !super::core::rectangular_unmerged_table(t)
@@ -292,6 +301,7 @@ impl Core {
     }
 
     pub fn table_merge(&mut self) {
+        if self.guard_selected_pending_table_rows() { return; }
         if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let Some((id, r)) = self.cell_range() else { return };
         if self.selected_cells().len() < 2 {
@@ -303,6 +313,7 @@ impl Core {
 
     /// Splits the selected merged cell; the former span stays selected.
     pub fn table_unmerge(&mut self) {
+        if self.guard_selected_pending_table_rows() { return; }
         if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let Some((id, r, c)) = self.merged_selected() else { return };
         let cell = &self.table(id).unwrap().rows[r][c];
@@ -334,9 +345,9 @@ impl Core {
 
     /// Empties the selected cells (Backspace, ⌘X); the selection stays.
     pub fn table_clear_cells(&mut self) {
+        if self.guard_selected_pending_table_rows() { return; }
         if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let Some(s) = self.cell_sel else { return };
-        if self.table(s.table).is_some_and(Table::has_row_revisions) { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         self.edit_cells(|c| c.blocks = vec![Block::text("")]);
         self.caret_in_cell(s.table, s.anchor.0, s.anchor.1);
     }
@@ -369,6 +380,7 @@ impl Core {
     /// Moves the selected rows / columns before boundary `to`; they stay
     /// selected. False when that leaves them where they are.
     pub fn table_move_selected(&mut self, to: usize) -> bool {
+        if self.guard_selected_pending_table_rows() { return false; }
         if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return false; }
         let Some(s) = self.cell_sel else { return false };
         let Some((id, r)) = self.cell_range() else { return false };
@@ -526,6 +538,26 @@ mod tests {
         assert!(c.undo());
         assert!(c.table(nested_id).is_some());
         assert_eq!(c.cell_sel.unwrap().table, nested_id);
+    }
+
+    #[test]
+    fn pending_row_refusal_reason_is_independent_of_tracking() {
+        for tracking in [false, true] {
+            for operation in 0..11 {
+                let (mut core, table) = core_with(3, 2);
+                core.set_tracking(true, "Ada"); core.table_insert(table, false, 1); core.set_tracking(tracking, "Ada");
+                core.select_cells(CellSel { table, anchor: (0, 0), head: (1, 1), kind: CellSelKind::Rows });
+                let before = (core.doc.clone(), core.sel, core.cell_sel);
+                match operation {
+                    0 => core.table_insert(table, false, 0), 1 => core.table_insert(table, true, 0), 2 => core.table_delete_selected(),
+                    3 => core.table_merge(), 4 => core.table_unmerge(), 5 => core.table_clear_cells(), 6 => { core.table_move_selected(3); },
+                    7 => core.table_toggle_header_row(table), 8 => { core.table_set_width(table, 0, 500.); }, 9 => core.table_distribute(table), _ => core.table_set_bg(None),
+                }
+                assert_eq!(core.take_track_error(), Some(TrackEditError::PendingRowRevisions), "{tracking} {operation}");
+                assert_eq!((core.doc, core.sel, core.cell_sel), before);
+            }
+        }
+        assert_eq!(TrackEditError::PendingRowRevisions.message(), ("表格中有待审的行修订，请先接受或拒绝后再修改表格结构", "This table has pending row revisions. Accept or reject them before changing its structure."));
     }
 
     #[test]

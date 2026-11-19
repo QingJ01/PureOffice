@@ -499,12 +499,27 @@ fn typing_marks(m: &Marks) -> Marks {
 
 /// 段落属性 (M3): px at 96 dpi; `line_spacing` is a multiple (1.0 = single).
 /// DocxXML keeps them as attributes on the block tag; DOCX as `w:pPr`.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AbsoluteLineSpacing { Exact(i32), AtLeast(i32) }
+
+impl AbsoluteLineSpacing {
+    pub fn parse(rule: &str, value: &str) -> Option<Self> {
+        let value = value.parse().ok()?;
+        match rule { "exact" => Some(Self::Exact(value)), "atLeast" => Some(Self::AtLeast(value)), _ => None }
+    }
+    pub fn rule(self) -> &'static str { match self { Self::Exact(_) => "exact", Self::AtLeast(_) => "atLeast" } }
+    pub fn twips(self) -> i32 { match self { Self::Exact(value) | Self::AtLeast(value) => value } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Paragraph {
     pub indent_first: f32,
     pub indent_left: f32,
     pub indent_right: f32,
     pub line_spacing: f32,
+    #[serde(default)]
+    pub absolute_line_spacing: Option<AbsoluteLineSpacing>,
     pub space_before: f32,
     pub space_after: f32,
 }

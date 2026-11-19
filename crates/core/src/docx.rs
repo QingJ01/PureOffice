@@ -291,7 +291,7 @@ impl DocxWriter<'_> {
             }
             p.push_str("/>");
         }
-        if para.line_spacing != 0. || para.space_before != 0. || para.space_after != 0. {
+        if para.absolute_line_spacing.is_some() || para.line_spacing != 0. || para.space_before != 0. || para.space_after != 0. {
             p.push_str("<w:spacing");
             if para.space_before != 0. {
                 write!(p, " w:before=\"{}\"", crate::page::px_to_twips(para.space_before)).unwrap();
@@ -299,7 +299,9 @@ impl DocxWriter<'_> {
             if para.space_after != 0. {
                 write!(p, " w:after=\"{}\"", crate::page::px_to_twips(para.space_after)).unwrap();
             }
-            if para.line_spacing != 0. {
+            if let Some(spacing) = para.absolute_line_spacing {
+                write!(p, " w:line=\"{}\" w:lineRule=\"{}\"", spacing.twips(), spacing.rule()).unwrap();
+            } else if para.line_spacing != 0. {
                 write!(p, " w:line=\"{}\" w:lineRule=\"auto\"", (para.line_spacing * 240.).round() as i32).unwrap();
             }
             p.push_str("/>");
@@ -1289,11 +1291,12 @@ fn paragraph_format_properties(format: &crate::model::ParagraphFormat) -> String
         if para.indent_first != 0. { write!(p, " w:firstLine=\"{}\"", crate::page::px_to_twips(para.indent_first)).unwrap(); }
         p.push_str("/>");
     }
-    if para.line_spacing != 0. || para.space_before != 0. || para.space_after != 0. {
+    if para.absolute_line_spacing.is_some() || para.line_spacing != 0. || para.space_before != 0. || para.space_after != 0. {
         p.push_str("<w:spacing");
         if para.space_before != 0. { write!(p, " w:before=\"{}\"", crate::page::px_to_twips(para.space_before)).unwrap(); }
         if para.space_after != 0. { write!(p, " w:after=\"{}\"", crate::page::px_to_twips(para.space_after)).unwrap(); }
-        if para.line_spacing != 0. { write!(p, " w:line=\"{}\" w:lineRule=\"auto\"", (para.line_spacing * 240.).round() as i32).unwrap(); }
+        if let Some(spacing) = para.absolute_line_spacing { write!(p, " w:line=\"{}\" w:lineRule=\"{}\"", spacing.twips(), spacing.rule()).unwrap(); }
+        else if para.line_spacing != 0. { write!(p, " w:line=\"{}\" w:lineRule=\"auto\"", (para.line_spacing * 240.).round() as i32).unwrap(); }
         p.push_str("/>");
     }
     p

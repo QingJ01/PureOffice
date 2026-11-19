@@ -26,6 +26,7 @@ pub enum TrackEditError {
     Formatting,
     CodeBlock,
     Structure,
+    PendingRowRevisions,
     HeaderFooter,
     InvalidRange,
     IdExhausted,
@@ -43,6 +44,7 @@ impl TrackEditError {
             Self::Formatting => ("此格式更改无法作为跟踪修订保真保存；请关闭跟踪后操作", "This formatting change cannot be preserved as a tracked revision; turn tracking off to apply it."),
             Self::CodeBlock => ("代码块内的修订跟踪暂不支持", "Tracked editing is unsupported inside code blocks."),
             Self::Structure => ("跟踪修订暂不支持结构或对象修改；请关闭跟踪后操作", "Structural and object edits are not tracked; turn tracking off to make this change."),
+            Self::PendingRowRevisions => ("表格中有待审的行修订，请先接受或拒绝后再修改表格结构", "This table has pending row revisions. Accept or reject them before changing its structure."),
             Self::HeaderFooter => ("跟踪修订暂不支持页眉或页脚修改；请关闭跟踪后操作", "Header and footer edits are not tracked; turn tracking off to make this change."),
             Self::InvalidRange => ("跟踪修订无法处理此文字范围", "Tracked changes cannot process this text range."),
             Self::IdExhausted => ("无法分配修订编号", "Could not allocate a revision ID."),
@@ -247,6 +249,7 @@ fn tracked_paragraph_format_reopenable(format: &crate::model::ParagraphFormat) -
     let p = format.para;
     [p.indent_first, p.indent_left, p.indent_right, p.space_before, p.space_after].into_iter().all(|value| units(value, 15.))
         && units(p.line_spacing, 240.)
+        && p.absolute_line_spacing.is_none()
         && format.bg.as_ref().is_none_or(|name| crate::palette::bg_swatch(&name.0).is_some())
 }
 
@@ -1914,6 +1917,7 @@ impl Core {
                     let Some(i) = self.unit_index(&units, *left) else { return false };
                     let Some(right) = units.get(i + 1).copied() else { return false };
                     units[i].scope == right.scope
+                        && self.next_paragraph_sibling(*left) == Some(right.id)
                         && self.block(*left).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.children.is_empty())
                         && self.block(right.id).is_some_and(|b| {
                             matches!(b.kind, BlockKind::Text) && b.children.is_empty()
@@ -2082,7 +2086,7 @@ impl Core {
             if block.section_revision.is_none() && (range_start == range_end || (id == range_end.block && range_end.offset == 0)) { return None; }
             let mut revisions = vec![];
             if let Some(revision) = &block.paragraph_format_revision { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphFormat, id: revision.metadata.id.clone() }); }
-            if let Some(revision) = &block.paragraph_mark { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphMark, id: revision.id.clone() }); }
+            if id != range_end.block && let Some(revision) = &block.paragraph_mark { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphMark, id: revision.id.clone() }); }
             if let Some(revision) = &block.section_revision { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::Section, id: revision.metadata.id.clone() }); }
             Some(revisions)
         }).flatten().collect();
@@ -2676,6 +2680,10 @@ impl Core {
         self.sel = Selection::caret(Pos::new(next_id, 0));
     }
 
+    fn next_paragraph_sibling(&self, id: BlockId) -> Option<BlockId> {
+        self.path(id).and_then(|path| siblings_at(&self.doc.blocks, &path).and_then(|(siblings, index)| siblings.get(index + 1).map(|block| block.id)))
+    }
+
     fn previous_sibling_has_paragraph_mark(&self, id: BlockId) -> bool {
         self.path(id).and_then(|path| siblings_at(&self.doc.blocks, &path).map(|(siblings, index)| {
             index > 0 && siblings[index - 1].paragraph_mark.is_some()
@@ -2687,6 +2695,7 @@ impl Core {
         let (Some(li), Some(ri)) = (self.unit_index(&us, left), self.unit_index(&us, right)) else { return false };
         let (Some(l), Some(r)) = (self.block(left).cloned(), self.block(right).cloned()) else { return false };
         if ri != li + 1 || us[li].scope != us[ri].scope || !matches!(l.kind, BlockKind::Text) || !matches!(r.kind, BlockKind::Text)
+            || self.next_paragraph_sibling(left) != Some(right)
             || !l.children.is_empty() || !r.children.is_empty() || self.is_code(left) || self.is_code(right)
             || l.align != r.align || l.bg != r.bg || l.para != r.para
             || l.paragraph_mark.is_some() || r.paragraph_mark.is_some()
@@ -2702,12 +2711,19 @@ impl Core {
         true
     }
 
+    fn guard_pending_paragraph_boundary(&mut self, id: BlockId) -> bool {
+        if self.block(id).is_some_and(|block| block.paragraph_mark.is_some()) || self.previous_sibling_has_paragraph_mark(id) {
+            self.reject_track_edit(TrackEditError::ParagraphBoundary); true
+        } else { false }
+    }
+
     fn parent_is_text_block(&self, id: BlockId) -> bool {
         self.parent_of(id).is_some_and(|p| p.kind.has_text())
     }
 
     /// Backspace.
     pub fn backspace(&mut self) {
+        if !self.doc.tracking.enabled && self.sel.is_collapsed() && self.sel.head.offset == 0 && self.guard_pending_paragraph_boundary(self.sel.head.block) { return; }
         if self.doc.tracking.enabled {
             if !self.sel.is_collapsed() {
                 self.delete_selection();
@@ -2804,6 +2820,7 @@ impl Core {
     }
 
     fn merge_into_previous(&mut self, id: BlockId) {
+        if self.guard_pending_paragraph_boundary(id) { return; }
         let us = self.units();
         let Some(i) = self.unit_index(&us, id) else { return };
         if i == 0 {
@@ -2887,6 +2904,7 @@ impl Core {
 
     /// Forward delete.
     pub fn delete_forward(&mut self) {
+        if !self.doc.tracking.enabled && self.sel.is_collapsed() && self.sel.head.offset >= self.len_of(self.sel.head.block) && self.guard_pending_paragraph_boundary(self.sel.head.block) { return; }
         if self.doc.tracking.enabled {
             if !self.sel.is_collapsed() {
                 self.delete_selection();
@@ -3322,7 +3340,14 @@ impl Core {
         }
     }
 
+    fn guard_pending_paragraph_format(&mut self, ids: &[BlockId]) -> bool {
+        if !self.doc.tracking.enabled && ids.iter().any(|id| self.block(*id).is_some_and(|block| block.paragraph_format_revision.is_some())) {
+            self.reject_track_edit(TrackEditError::Formatting); true
+        } else { false }
+    }
+
     pub fn set_align(&mut self, ids: &[BlockId], align: Align) {
+        if self.guard_pending_paragraph_format(ids) { return; }
         if self.doc.tracking.enabled {
             self.update_paragraph_format(ids, move |format| format.align = align);
             return;
@@ -3345,6 +3370,7 @@ impl Core {
     }
 
     pub fn set_block_bg(&mut self, ids: &[BlockId], bg: Option<ColorName>) {
+        if self.guard_pending_paragraph_format(ids) { return; }
         if self.doc.tracking.enabled {
             self.update_paragraph_format(ids, move |format| format.bg = bg.clone());
             return;
@@ -3360,6 +3386,7 @@ impl Core {
     }
 
     pub fn update_paragraph(&mut self, ids: &[BlockId], update: impl Fn(&mut Paragraph) + Copy) {
+        if self.guard_pending_paragraph_format(ids) { return; }
         if self.doc.tracking.enabled {
             self.update_paragraph_format(ids, move |format| update(&mut format.para));
             return;
@@ -3369,6 +3396,7 @@ impl Core {
             let Some(block) = self.block(*id).cloned() else { continue };
             let mut para = block.para;
             update(&mut para);
+            if para.line_spacing != block.para.line_spacing && para.absolute_line_spacing == block.para.absolute_line_spacing { para.absolute_line_spacing = None; }
             if para == block.para { continue; }
             if let Some(block) = self.block_mut(*id) {
                 block.para = para;
@@ -3377,6 +3405,7 @@ impl Core {
     }
 
     pub fn update_paragraph_format(&mut self, ids: &[BlockId], update: impl Fn(&mut crate::model::ParagraphFormat)) {
+        if self.guard_pending_paragraph_format(ids) { return; }
         let tracking = self.doc.tracking.enabled;
         let author = if self.doc.tracking.author.trim().is_empty() { "Local Author".to_string() } else { self.doc.tracking.author.trim().to_string() };
         let mut plans = Vec::new();
@@ -3384,7 +3413,9 @@ impl Core {
         for id in ids.iter().copied().filter(|id| seen.insert(*id)) {
             let Some(block) = self.block(id).cloned() else { continue };
             if tracking {
-                if !matches!(block.kind, BlockKind::Text) || !block.children.is_empty() {
+                if !matches!(block.kind, BlockKind::Text) || !block.children.is_empty()
+                    || self.path(id).is_some_and(|path| (1..path.len()).any(|depth| block_at(&self.doc.blocks, &path[..depth]).is_some_and(|block| matches!(block.kind, BlockKind::Quote))))
+                {
                     self.reject_track_edit(TrackEditError::Formatting);
                     return;
                 }
@@ -3396,6 +3427,7 @@ impl Core {
             let before = crate::model::ParagraphFormat { align: block.align, bg: block.bg.clone(), para: block.para };
             let mut after = before.clone();
             update(&mut after);
+            if after.para.line_spacing != before.para.line_spacing && after.para.absolute_line_spacing == before.para.absolute_line_spacing { after.para.absolute_line_spacing = None; }
             if after == before { continue; }
             if tracking {
                 if block.paragraph_mark.is_some() || self.previous_sibling_has_paragraph_mark(id) {
@@ -3663,8 +3695,8 @@ impl Core {
 
     /// Move block `id` before/after `target` (drag and drop).
     pub fn move_block(&mut self, id: BlockId, target: BlockId, after: bool) {
+        if self.path(target).is_some_and(|path| path.len() != 1) && self.block(id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block))) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
-        if self.path(target).is_some_and(|path| path.len() != 1) && self.block(id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block))) { self.reject_track_edit(TrackEditError::Structure); return; }
         if self.block(id).is_some_and(|block| blocks_have_section_revisions(std::slice::from_ref(block))) { self.reject_track_edit(TrackEditError::Structure); return; }
         if id == target {
             return;
@@ -3685,10 +3717,10 @@ impl Core {
     /// Drag and drop: move `ids` (top-most blocks, document order) next to
     /// `target` or in as its first children. False when nothing would change.
     pub fn move_blocks(&mut self, ids: &[BlockId], target: BlockId, place: DropPlace) -> bool {
-        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return false; }
         if ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_section_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::Structure); return false; }
         let Some(tp) = self.path(target) else { return false };
-        if (place == DropPlace::FirstChild || tp.len() != 1) && ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::Structure); return false; }
+        if (place == DropPlace::FirstChild || tp.len() != 1) && ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return false; }
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return false; }
         if ids.iter().any(|id| self.path(*id).is_none_or(|p| tp.starts_with(&p))) {
             return false;
         }
@@ -3731,8 +3763,8 @@ impl Core {
     /// New blocks (dropped files) placed relative to `target`, as one edit.
     pub fn insert_blocks_at(&mut self, blocks: Vec<Block>, target: BlockId, place: DropPlace) {
         if blocks_have_section_revisions(&blocks) { self.reject_track_edit(TrackEditError::Structure); return; }
+        if (place == DropPlace::FirstChild || self.path(target).is_some_and(|path| path.len() != 1)) && blocks_have_row_revisions(&blocks) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
-        if (place == DropPlace::FirstChild || self.path(target).is_some_and(|path| path.len() != 1)) && blocks_have_row_revisions(&blocks) { self.reject_track_edit(TrackEditError::Structure); return; }
         if blocks.is_empty() || self.path(target).is_none() {
             return;
         }
@@ -3872,6 +3904,11 @@ impl Core {
 
     fn apply_mark_ranges(&mut self, targets: Vec<(BlockId, Range<usize>)>, f: impl Fn(&mut Marks)) {
         if targets.is_empty() { return; }
+        let update = |marks: &mut Marks| {
+            let color = marks.color_hex; let name = marks.text_color.clone(); f(marks);
+            if marks.color_hex != color && marks.text_color == name { marks.text_color = None; }
+            else if marks.text_color != name && marks.color_hex == color { marks.color_hex = None; }
+        };
         let tracking = self.doc.tracking.enabled;
         let author = if self.doc.tracking.author.trim().is_empty() { "Local Author".to_string() } else { self.doc.tracking.author.trim().to_string() };
         let mut changed = false;
@@ -3882,7 +3919,7 @@ impl Core {
             for (span, marks) in text.spans() {
                 if span.start >= range.end || range.start >= span.end { continue; }
                 let mut after = marks.clone();
-                f(&mut after);
+                update(&mut after);
                 if &after == marks { continue; }
                 changed = true;
                 if !tracking { continue; }
@@ -3897,6 +3934,7 @@ impl Core {
                     break;
                 }
                 if !marks_metadata_equal(marks, &after)
+                    || marks.link.is_some() || after.link.is_some()
                     || marks.code || after.code
                     || marks.inline.is_some() || after.inline.is_some()
                     || marks.format_revision.as_ref().is_some_and(|revision| revision.previous.code || revision.previous.inline.is_some())
@@ -3925,6 +3963,9 @@ impl Core {
         }
         if let Some(error) = failure { self.reject_track_edit(error); return; }
         if !changed { return; }
+        if !tracking && targets.iter().any(|(id, range)| self.text_of(*id).is_some_and(|text| text.spans().any(|(span, marks)| span.start < range.end && range.start < span.end && marks.format_revision.is_some()))) {
+            self.reject_track_edit(TrackEditError::Formatting); return;
+        }
         let metadata = if tracking && needs_revision {
             let Some(id) = self.allocate_track_id() else { self.reject_track_edit(TrackEditError::Structure); return };
             let revision = self.track_metadata(TrackKind::Ins, id);
@@ -3935,9 +3976,9 @@ impl Core {
             if let Some(text) = self.text_mut(id) {
                 text.update_marks(range, |marks| {
                     if !tracking || marks.tracked.as_ref().is_some_and(|revision| revision.kind == TrackKind::Ins && revision.author == author) {
-                        f(marks);
+                        update(marks);
                     } else {
-                        track_format_mutation(marks, metadata.as_ref(), &f);
+                        track_format_mutation(marks, metadata.as_ref(), &update);
                     }
                 });
             }
@@ -4641,11 +4682,12 @@ impl Core {
     /// Paste blocks at the caret. The first pasted paragraph joins the text
     /// before the caret and the text after the caret joins the last one.
     pub fn paste_blocks(&mut self, blocks: Vec<Block>) {
+        if blocks_have_row_revisions(&blocks) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         if blocks.is_empty() {
             return;
         }
-        if blocks_have_row_revisions(&blocks) || blocks_have_section_revisions(&blocks) { self.reject_track_edit(TrackEditError::Structure); return; }
+        if blocks_have_section_revisions(&blocks) { self.reject_track_edit(TrackEditError::Structure); return; }
         fn clear_history(block: &mut Block) {
             block.text.update_marks(0..block.text.len(), |marks| marks.format_revision = None);
             block.paragraph_format_revision = None;
@@ -6547,6 +6589,16 @@ mod tests {
     }
 
     #[test]
+    fn pr18_new2_hyperlink_formatting_never_saves_unopenable_history() {
+        let mut text = RichText::default(); text.push("link", Marks { link: Some("https://example.org".into()), ..Default::default() });
+        let mut c = tracked_doc(text, "Ada"); let id = c.doc.blocks[0].id; let before = c.doc.clone();
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 4) }; c.apply_marks(|marks| marks.bold = true);
+        if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
+            let result = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(result.is_ok(), "{:?}", result.err());
+        }
+    }
+
+    #[test]
     fn tracked_formatting_coalesces_and_reject_restores_original_marks() {
         let mut c = tracked_doc(RichText::plain("🙂x"), "Local Author");
         let id = c.doc.blocks[0].id;
@@ -6571,6 +6623,13 @@ mod tests {
         if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
             let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(reopened.is_ok(), "{:?}", reopened.err());
         }
+    }
+
+    #[test]
+    fn pr18_new3_untracked_merge_does_not_retarget_pending_break() {
+        let mut c = tracked_doc(RichText::plain("ab"), "Ada"); let left = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(left, 1)); c.enter(); let right = c.doc.blocks[1].id; c.doc.blocks.push(Block::text("tail"));
+        c.set_tracking(false, "Ada"); c.sel = Selection::caret(Pos::new(right, 0)); let before = c.doc.clone(); c.backspace(); assert_eq!(c.doc, before);
     }
 
     #[test]
@@ -6781,6 +6840,17 @@ mod tests {
     }
 
     #[test]
+    fn pr18_new7_recolor_discards_stale_palette_name() {
+        let mut text = RichText::default(); text.push("x", Marks { text_color: Some(ColorName("red".into())), ..Default::default() });
+        let source = tracked_doc(text, "Ada"); let imported = crate::docx::import(&crate::docx::export(&source.doc, &Default::default()).bytes, &Default::default()).unwrap();
+        let mut c = Core::new(imported.doc); let id = c.doc.blocks[0].id; c.set_tracking(false, "Ada");
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.color_hex = Some(0x123456));
+        let marks = c.doc.blocks[0].text.spans().next().unwrap().1; assert_eq!(marks.color_hex, Some(0x123456)); assert!(marks.text_color.is_none());
+        c.set_tracking(true, "Ada"); c.apply_marks(|marks| marks.bold = true); assert!(c.take_track_error().is_none());
+        assert!(crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()).is_ok());
+    }
+
+    #[test]
     fn tracked_formatting_rejects_run_values_the_docx_importer_cannot_reopen() {
         fn monospace(marks: &mut Marks) { marks.font = Some("Consolas".into()); }
         fn fractional_size(marks: &mut Marks) { marks.size = Some(12.25); }
@@ -6835,6 +6905,23 @@ mod tests {
         assert!(c.text_of(ids[0]).unwrap().spans().all(|(_, marks)| !marks.bold && marks.format_revision.is_none()));
         assert!(c.text_of(ids[1]).unwrap().spans().all(|(_, marks)| !marks.bold && marks.format_revision.is_none()));
         assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+    }
+
+    #[test]
+    fn pr18_new8_untracked_formatting_does_not_get_erased_by_rejection() {
+        let mut lost = vec![];
+        for paragraph in [false, true] {
+            let mut c = tracked_doc(RichText::plain("x"), "Ada"); let id = c.doc.blocks[0].id; c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) };
+            if paragraph { c.set_align(&[id], Align::Center); } else { c.apply_marks(|marks| marks.bold = true); }
+            c.set_tracking(false, "Ada"); let before = c.doc.clone();
+            if paragraph { c.update_paragraph(&[id], |para| para.space_after = 12.); } else { c.apply_marks(|marks| marks.italic = true); }
+            if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
+                c.review_all(false);
+                let retained = if paragraph { c.doc.blocks[0].para.space_after == 12. } else { c.doc.blocks[0].text.spans().all(|(_, marks)| marks.italic) };
+                if !retained { lost.push(if paragraph { "paragraph" } else { "run" }); }
+            }
+        }
+        assert!(lost.is_empty(), "lost later untracked formatting: {lost:?}");
     }
 
     #[test]
@@ -7031,6 +7118,16 @@ mod tests {
     }
 
     #[test]
+    fn pr18_new5_quote_alignment_never_saves_unopenable_history() {
+        let child = Block::text("quote"); let id = child.id; let mut quote = Block::new(BlockKind::Quote, RichText::default()); quote.children.push(child);
+        let mut c = Core::new(Document { blocks: vec![quote], tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() }); let before = c.doc.clone();
+        c.set_align(&[id], Align::Center);
+        if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
+            let result = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(result.is_ok(), "{:?}", result.err());
+        }
+    }
+
+    #[test]
     fn tracked_paragraph_boundaries_reject_chains_inline_objects_and_right_endpoint_formatting() {
         let mut c = tracked_doc(RichText::plain("abcd"), "Ada");
         let left = c.doc.blocks[0].id;
@@ -7087,6 +7184,13 @@ mod tests {
         c.sel = Selection::caret(Pos::new(c.doc.blocks[0].id, c.doc.blocks[0].text.len()));
         c.delete_forward();
         assert_eq!(c.doc, before);
+    }
+
+    #[test]
+    fn pr18_new4_partial_paragraph_review_does_not_consume_trailing_break() {
+        let mut c = tracked_doc(RichText::plain("abcd"), "Ada"); let left = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(left, 2)); c.enter(); let before = c.doc.clone();
+        c.review_range(Pos::new(left, 0), Pos::new(left, 1), false); assert_eq!(c.doc, before);
     }
 
     #[test]
@@ -7215,6 +7319,15 @@ mod tests {
         target.paste_blocks(vec![pasted]);
         assert!(target.text_of(target_id).unwrap().spans().all(|(_, marks)| marks.format_revision.is_none()));
         assert!(target.block(target_id).unwrap().paragraph_format_revision.is_none());
+    }
+
+    #[test]
+    fn pr18_new1_tracked_delete_does_not_cross_cell_boundaries() {
+        let blocks = crate::markdown::from_markdown("| left | right |\n| --- | --- |\n");
+        let mut c = Core::new(Document { blocks, tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        let BlockKind::Table(table) = &c.doc.blocks[0].kind else { panic!("table") }; let left = table.rows[0][0].blocks[0].id;
+        c.sel = Selection::caret(Pos::new(left, 4)); let before = c.doc.clone(); c.delete_forward(); c.review_all(true); assert_eq!(c.doc, before);
+        let result = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(result.is_ok(), "{:?}", result.err());
     }
 
     #[test]
