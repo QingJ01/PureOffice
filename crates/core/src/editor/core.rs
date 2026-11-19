@@ -6145,18 +6145,6 @@ mod tests {
     }
 
     #[test]
-    fn tracked_formatting_coalesces_and_reject_restores_original_marks() {
-        let mut c = tracked_doc(RichText::plain("🙂x"), "Local Author");
-        let id = c.doc.blocks[0].id;
-        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, "🙂x".len()) };
-        c.apply_marks(|m| m.bold = true);
-        let revision_id = c.text_of(id).unwrap().spans().next().unwrap().1.format_revision.as_ref().unwrap().metadata.id.clone();
-        c.apply_marks(|m| m.italic = true);
-        let marks = c.text_of(id).unwrap().spans().next().unwrap().1;
-        let revision = marks.format_revision.as_ref().unwrap();
-        assert_eq!(revision.metadata.id, revision_id);
-        assert!(!revision.previous.bold && !revision.previous.italic);
-    #[test]
     fn pr18_finding3_imported_named_color_remains_editable_after_reopen() {
         let mut c = tracked_doc(RichText::plain("x"), "Ada"); let id = c.doc.blocks[0].id;
         c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.text_color = Some(crate::model::ColorName("red".into())));
@@ -6168,9 +6156,31 @@ mod tests {
         assert!(crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()).is_ok());
     }
 
+    #[test]
+    fn tracked_formatting_coalesces_and_reject_restores_original_marks() {
+        let mut c = tracked_doc(RichText::plain("🙂x"), "Local Author");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, "🙂x".len()) };
+        c.apply_marks(|m| m.bold = true);
+        let revision_id = c.text_of(id).unwrap().spans().next().unwrap().1.format_revision.as_ref().unwrap().metadata.id.clone();
+        c.apply_marks(|m| m.italic = true);
+        let marks = c.text_of(id).unwrap().spans().next().unwrap().1;
+        let revision = marks.format_revision.as_ref().unwrap();
+        assert_eq!(revision.metadata.id, revision_id);
+        assert!(!revision.previous.bold && !revision.previous.italic);
         assert!(marks.bold && marks.italic);
         assert!(c.review_by_id(ReviewKind::RunFormat, &revision_id, false));
         assert!(c.text_of(id).unwrap().spans().all(|(_, m)| !m.bold && !m.italic && m.format_revision.is_none()));
+    }
+
+    #[test]
+    fn pr18_finding1_quote_split_never_saves_an_unopenable_revision() {
+        let child = Block::text("ab"); let id = child.id; let mut quote = Block::new(BlockKind::Quote, RichText::default()); quote.children.push(child);
+        let mut c = Core::new(Document { blocks: vec![quote, Block::text("after")], tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        c.sel = Selection::caret(Pos::new(id, 1)); let before = c.doc.clone(); c.enter();
+        if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
+            let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(reopened.is_ok(), "{:?}", reopened.err());
+        }
     }
 
     #[test]
@@ -6194,16 +6204,6 @@ mod tests {
         assert!(c.review_by_id(ReviewKind::ParagraphMark, &mark_id, false));
         assert_eq!(c.doc.blocks.len(), 1);
         assert_eq!(c.doc.blocks[0].text.text, "A🙂B");
-    #[test]
-    fn pr18_finding1_quote_split_never_saves_an_unopenable_revision() {
-        let child = Block::text("ab"); let id = child.id; let mut quote = Block::new(BlockKind::Quote, RichText::default()); quote.children.push(child);
-        let mut c = Core::new(Document { blocks: vec![quote, Block::text("after")], tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
-        c.sel = Selection::caret(Pos::new(id, 1)); let before = c.doc.clone(); c.enter();
-        if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
-            let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(reopened.is_ok(), "{:?}", reopened.err());
-        }
-    }
-
     }
 
     #[test]
@@ -6347,6 +6347,20 @@ mod tests {
     }
 
     #[test]
+    fn pr18_finding2_code_font_guards_agree_with_reopen() {
+        let mut failures = vec![];
+        for font in ["Menlo", "Cascadia Code", "consol"] {
+            let mut c = tracked_doc(RichText::plain("x"), "Ada"); let id = c.doc.blocks[0].id; let before = c.doc.clone();
+            c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.font = Some(font.into()));
+            if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
+                let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default());
+                if let Err(error) = reopened { failures.push(format!("{font}: {error:?}")); }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
     fn tracked_formatting_rejects_run_values_the_docx_importer_cannot_reopen() {
         fn monospace(marks: &mut Marks) { marks.font = Some("Consolas".into()); }
         fn fractional_size(marks: &mut Marks) { marks.size = Some(12.25); }
@@ -6370,20 +6384,6 @@ mod tests {
     fn tracked_formatting_rejects_code_and_inline_object_revisions() {
         let inline = Inline { kind: InlineKind::Other { tag: "object".into() }, xml: "<object/>".into() };
         for (value, marks) in [("x", Marks { code: true, ..Default::default() }), ("\u{FFFC}", Marks { inline: Some(inline), ..Default::default() })] {
-    #[test]
-    fn pr18_finding2_code_font_guards_agree_with_reopen() {
-        let mut failures = vec![];
-        for font in ["Menlo", "Cascadia Code", "consol"] {
-            let mut c = tracked_doc(RichText::plain("x"), "Ada"); let id = c.doc.blocks[0].id; let before = c.doc.clone();
-            c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.font = Some(font.into()));
-            if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
-                let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default());
-                if let Err(error) = reopened { failures.push(format!("{font}: {error:?}")); }
-            }
-        }
-        assert!(failures.is_empty(), "{failures:?}");
-    }
-
             let mut text = RichText::default();
             text.push(value, marks.clone());
             let mut c = tracked_doc(text.clone(), "Ada");
@@ -6679,6 +6679,16 @@ mod tests {
     }
 
     #[test]
+    fn pr18_finding4_formatted_deletion_never_saves_nested_history() {
+        let mut c = tracked_doc(RichText::plain("x"), "Ada"); let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.bold = true);
+        let before = c.doc.clone(); c.delete_selection();
+        if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
+            let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(reopened.is_ok(), "{:?}", reopened.err());
+        }
+    }
+
+    #[test]
     fn tracked_text_review_drops_insertions_and_deletions_for_id_and_position_targets() {
         for (kind, accept, empty_id) in [
             (TrackKind::Del, true, false),
@@ -6689,16 +6699,6 @@ mod tests {
             let revision_id = if empty_id { String::new() } else { "text-revision".into() };
             let mut text = RichText::default();
             text.push("drop", Marks { tracked: Some(Tracked { kind, id: revision_id.clone(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() }), ..Default::default() });
-    #[test]
-    fn pr18_finding4_formatted_deletion_never_saves_nested_history() {
-        let mut c = tracked_doc(RichText::plain("x"), "Ada"); let id = c.doc.blocks[0].id;
-        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.bold = true);
-        let before = c.doc.clone(); c.delete_selection();
-        if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
-            let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(reopened.is_ok(), "{:?}", reopened.err());
-        }
-    }
-
             let block = Block::new(BlockKind::Text, text);
             let block_id = block.id;
             let mut c = Core::new(Document { blocks: vec![block], ..Default::default() });
