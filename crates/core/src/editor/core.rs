@@ -3699,6 +3699,7 @@ impl Core {
                     break;
                 }
                 if !marks_metadata_equal(marks, &after)
+                    || marks.link.is_some() || after.link.is_some()
                     || marks.code || after.code
                     || marks.inline.is_some() || after.inline.is_some()
                     || marks.format_revision.as_ref().is_some_and(|revision| revision.previous.code || revision.previous.inline.is_some())
@@ -6235,6 +6236,16 @@ mod tests {
         c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.italic = true);
         assert!(c.text_of(id).unwrap().marks_at(0).italic, "{:?}", c.take_track_error());
         assert!(crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()).is_ok());
+    }
+
+    #[test]
+    fn pr18_new2_hyperlink_formatting_never_saves_unopenable_history() {
+        let mut text = RichText::default(); text.push("link", Marks { link: Some("https://example.org".into()), ..Default::default() });
+        let mut c = tracked_doc(text, "Ada"); let id = c.doc.blocks[0].id; let before = c.doc.clone();
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 4) }; c.apply_marks(|marks| marks.bold = true);
+        if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
+            let result = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(result.is_ok(), "{:?}", result.err());
+        }
     }
 
     #[test]
