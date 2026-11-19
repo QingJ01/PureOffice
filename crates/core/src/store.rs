@@ -449,8 +449,6 @@ impl Store {
             }
         }
         store.migrate_folders()?;
-        let _lock = store.begin_write()?;
-        write_atomic(&store.root.join("format.json"), &serde_json::to_vec_pretty(&FormatMarker { format: FORMAT })?)?;
         Ok(store)
     }
 
