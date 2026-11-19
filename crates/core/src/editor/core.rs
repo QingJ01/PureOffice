@@ -1720,7 +1720,7 @@ impl Core {
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         let p = self.delete_selection_inner();
-        let sec = Block::new(BlockKind::Section { setup: Box::new(setup), raw: String::new() }, RichText::default());
+        let sec = Block::new(BlockKind::Section { setup: Box::new(setup), raw: String::new(), source_hf_refs: None }, RichText::default());
         let sec_id = sec.id;
         let next = Block::text("");
         let next_id = next.id;
@@ -4586,7 +4586,7 @@ mod tests {
 
     #[test]
     fn invalid_custom_paper_is_rejected_at_edit_boundaries() {
-        let section = Block::new(BlockKind::Section { setup: Box::new(PageSetup::default()), raw: "raw".into() }, RichText::default());
+        let section = Block::new(BlockKind::Section { setup: Box::new(PageSetup::default()), raw: "raw".into(), source_hf_refs: None }, RichText::default());
         let section_id = section.id;
         let mut core = Core::new(Document { blocks: vec![section], ..Default::default() });
         let before = core.page_state().clone();
@@ -4700,11 +4700,11 @@ mod tests {
         global.header.text = "Global".into();
         let mut first_setup = PageSetup::default();
         first_setup.header.text = "First".into();
-        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: "raw".into() }, RichText::default());
+        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: "raw".into(), source_hf_refs: None }, RichText::default());
         let first_id = first.id;
         let mut second_setup = PageSetup::default();
         second_setup.header.text = "Second".into();
-        let second = Block::new(BlockKind::Section { setup: Box::new(second_setup), raw: String::new() }, RichText::default());
+        let second = Block::new(BlockKind::Section { setup: Box::new(second_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
         let second_id = second.id;
         let mut c = Core::with_page_state(Document { blocks: vec![first, second], ..Default::default() }, global);
 
@@ -4781,7 +4781,7 @@ mod tests {
     fn section_page_setup_is_noop_safe_and_preserves_global_page_state() {
         let mut setup = PageSetup::default();
         setup.section_start = SectionBreak::Continuous;
-        let section = Block::new(BlockKind::Section { setup: Box::new(setup.clone()), raw: "raw section properties".into() }, RichText::default());
+        let section = Block::new(BlockKind::Section { setup: Box::new(setup.clone()), raw: "raw section properties".into(), source_hf_refs: None }, RichText::default());
         let section_id = section.id;
         let text = Block::text("body");
         let text_id = text.id;
@@ -4810,7 +4810,7 @@ mod tests {
         assert_eq!(c.page_state(), &global);
 
         let mut tracked = Core::new(Document {
-            blocks: vec![Block::new(BlockKind::Section { setup: Box::new(PageSetup::default()), raw: "raw".into() }, RichText::default())],
+            blocks: vec![Block::new(BlockKind::Section { setup: Box::new(PageSetup::default()), raw: "raw".into(), source_hf_refs: None }, RichText::default())],
             tracking: TrackSettings { enabled: true, author: "Local Author".into() },
             ..Default::default()
         });

@@ -4017,7 +4017,7 @@ mod ime_tests {
         cx.update(dialogs::bind_keys);
         let section = Block::new(BlockKind::Section {
             setup: Box::new(PageSetup::default()),
-            raw: "raw section properties".into(),
+            raw: "raw section properties".into(), source_hf_refs: None,
         }, RichText::default());
         let section_id = section.id;
         let body = Block::text("");
@@ -4391,7 +4391,7 @@ mod ime_tests {
         section_setup.custom_paper_mm = Some((211.234, 298.765));
         let section = Block::new(BlockKind::Section {
             setup: Box::new(section_setup.clone()),
-            raw: "raw section properties".into(),
+            raw: "raw section properties".into(), source_hf_refs: None,
         }, RichText::default());
         let section_id = section.id;
         let body = Block::text("section body");
@@ -4442,7 +4442,7 @@ mod ime_tests {
         let root = std::env::temp_dir().join(format!("pureoffice-writer-conflict-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
         std::fs::create_dir_all(&root).unwrap();
         let mut creator = crate::store::Store::open_at(root.clone()).unwrap();
-        let section = Block::new(BlockKind::Section { setup: Box::new(PageSetup::default()), raw: String::new() }, RichText::default());
+        let section = Block::new(BlockKind::Section { setup: Box::new(PageSetup::default()), raw: String::new(), source_hf_refs: None }, RichText::default());
         let id = creator.create_from(&Document { blocks: vec![Block::text("Original"), section], ..Default::default() }).unwrap();
         drop(creator);
 
@@ -4477,10 +4477,10 @@ mod ime_tests {
         global.footer.page_number = false;
         let mut first_setup = PageSetup::default();
         first_setup.header.text = "First header".into();
-        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: String::new() }, RichText::default());
+        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
         let mut second_setup = PageSetup::default();
         second_setup.header.text = "Second header".into();
-        let second = Block::new(BlockKind::Section { setup: Box::new(second_setup), raw: String::new() }, RichText::default());
+        let second = Block::new(BlockKind::Section { setup: Box::new(second_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
         let doc = Document { blocks: vec![Block::text("First body"), first, Block::text("Second body"), second, Block::text("Final body")], ..Default::default() };
         let mut creator = crate::store::Store::open_at(root.clone()).unwrap();
         let id = creator.create_from(&doc).unwrap();
@@ -4531,13 +4531,13 @@ mod ime_tests {
     fn writer_even_page_section_footer_toggle_uses_even_slot(cx: &mut TestAppContext) {
         let mut first_setup = PageSetup::default();
         first_setup.footer.page_number = true;
-        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: String::new() }, RichText::default());
+        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
         let first_id = first.id;
         let mut even_setup = PageSetup::default();
         even_setup.even_odd = true;
         even_setup.footer.page_number = false;
         even_setup.footer_even.page_number = false;
-        let second = Block::new(BlockKind::Section { setup: Box::new(even_setup), raw: String::new() }, RichText::default());
+        let second = Block::new(BlockKind::Section { setup: Box::new(even_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
         let second_id = second.id;
         let mut blocks = vec![Block::text("First section body"), first];
         blocks.extend((0..80).map(|_| Block::text("Even section body")));
@@ -4572,7 +4572,7 @@ mod ime_tests {
         global.header.text = "Global header".into();
         let mut first_setup = PageSetup::default();
         first_setup.header.text = "First header".into();
-        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: String::new() }, RichText::default());
+        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
         let mut blocks = vec![Block::text("First body"), first];
         blocks.extend((0..100).map(|_| Block::text("Later body")));
         let doc = Document { blocks, ..Default::default() };
@@ -4611,12 +4611,12 @@ mod ime_tests {
     fn writer_footnote_continuation_header_edit_targets_reference_section(cx: &mut TestAppContext) {
         let mut opening_setup = PageSetup::default();
         opening_setup.header.text = "Opening header".into();
-        let opening = Block::new(BlockKind::Section { setup: Box::new(opening_setup), raw: String::new() }, RichText::default());
+        let opening = Block::new(BlockKind::Section { setup: Box::new(opening_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
         let opening_id = opening.id;
         let mut later_setup = PageSetup::default();
         later_setup.section_start = crate::model::SectionBreak::Continuous;
         later_setup.header.text = "Later header".into();
-        let later = Block::new(BlockKind::Section { setup: Box::new(later_setup), raw: String::new() }, RichText::default());
+        let later = Block::new(BlockKind::Section { setup: Box::new(later_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
         let later_id = later.id;
         let mut reference = Block::text("Footnote reference ");
         reference.text.push("\u{fffc}", crate::model::Marks {

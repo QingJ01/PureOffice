@@ -276,6 +276,88 @@ mod tests {
             source=Package::read(&saved.bytes).unwrap();
         }
     }
+
+    #[test]
+    fn legacy_unambiguous_inheritance_keeps_rich_source_parts() {
+        let source=section_source(true);
+        let mut imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        for block in &mut imported.doc.blocks {
+            if let crate::model::BlockKind::Section { source_hf_refs,.. }=&mut block.kind { *source_hf_refs=None; }
+        }
+        let saved=export_preserving(&imported.doc,&Options { page:Some(&imported.page),..Default::default() },Some(&source),FileKind::Docx).unwrap();
+        let package=Package::read(&saved.bytes).unwrap();
+        let xml=package.text("word/document.xml").unwrap();
+        let dom=pureoffice_opc::xml::parse(&xml).unwrap();
+        let sections:Vec<_>=dom.child("body").unwrap().children.iter().filter_map(|n|n.find("sectPr")).collect();
+        assert!(sections[1].children.iter().all(|c|!matches!(c.name.as_str(),"headerReference"|"footerReference")));
+        for path in ["word/rich.xml","word/rich-footer.xml","word/media/header.png","word/_rels/rich.xml.rels"] { assert_eq!(package.get(path),source.get(path),"{path}"); }
+    }
+
+    #[test]
+    fn duplicate_raw_sections_keep_own_parts_after_delete_and_paper_edit() {
+        let mut source=section_source(true);
+        let mut xml=String::from(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#);
+        let mut rels=source.rels("word/document.xml");
+        for group in ["A","B","C"] {
+            for (kind,tag) in [("header","hdr"),("footer","ftr")] {
+                let target=format!("word/{kind}-{group}.xml");
+                source.put(&target,format!(r#"<w:{tag} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>{group} {kind}</w:t></w:r></w:p></w:{tag}>"#),Some(&format!("application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml")));
+                rels.push(Rel { id:format!("{kind}{group}"),kind:format!("{}/{kind}",pureoffice_opc::REL),target,external:false });
+            }
+            xml.push_str(&format!(r#"<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="header{group}"/><w:footerReference w:type="default" r:id="footer{group}"/></w:sectPr></w:pPr><w:r><w:t>{group} anchor</w:t></w:r></w:p><w:p><w:pPr><w:sectPr><w:titlePg/></w:sectPr></w:pPr><w:r><w:t>{group} inheritor</w:t></w:r></w:p>"#));
+        }
+        xml.push_str("<w:sectPr/></w:body></w:document>");
+        source.put("word/document.xml",xml,None);
+        source.set_rels("word/document.xml",&rels);
+        let imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        for structural_edit in 0..3 {
+            let mut core=crate::editor::core::Core::new(imported.doc.clone());
+            let sections:Vec<_>=core.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { raw,.. }=>Some((b.id,raw.clone())),_=>None }).collect();
+            assert_eq!(sections[1].1,sections[3].1);
+            assert_eq!(sections[3].1,sections[5].1);
+            for (index,group) in [(1,"A"),(3,"B"),(5,"C")] {
+                assert_eq!(core.section_setup(sections[index].0).unwrap().header.text,format!("{group} header"));
+            }
+            match structural_edit {
+                0 => core.delete_block(sections[3].0),
+                1 => core.move_block(sections[5].0,sections[0].0,false),
+                _ => {
+                    let duplicate=core.block(sections[3].0).unwrap().fresh_ids();
+                    core.insert_blocks_at(vec![duplicate],sections[1].0,crate::editor::core::DropPlace::Before);
+                    let mut setup=crate::page::PageSetup::default();
+                    setup.header.text="NEW header".into();
+                    setup.footer.text="NEW footer".into();
+                    setup.header.align="center".into();
+                    setup.footer.align="center".into();
+                    let new=Block::new(crate::model::BlockKind::Section { setup:Box::new(setup),raw:String::new(),source_hf_refs:None },Default::default());
+                    core.insert_blocks_at(vec![new],sections[2].0,crate::editor::core::DropPlace::Before);
+                }
+            }
+            let mut edited=core.section_setup(sections[4].0).unwrap();
+            edited.custom_paper_mm=Some((180.,260.));
+            assert!(core.set_section_page(sections[4].0,edited));
+            let expected:Vec<_>=core.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some((**setup).clone()),_=>None }).collect();
+            let xml=crate::docxml::serialize(&core.doc);
+            let persisted=crate::docxml::parse(&xml).unwrap();
+            let snapshot=crate::recovery::writer_snapshot(&core.doc,&imported.page,Some(&source)).unwrap();
+            let recovered=crate::recovery::read_writer(&snapshot).unwrap();
+            let mut legacy=core.doc.clone();
+            for block in &mut legacy.blocks {
+                if let crate::model::BlockKind::Section { source_hf_refs,.. }=&mut block.kind { *source_hf_refs=None; }
+            }
+            for doc in [&core.doc,&persisted,&recovered.doc,&legacy] {
+                let saved=export_preserving(doc,&Options { page:Some(&imported.page),..Default::default() },Some(&source),FileKind::Docx).unwrap();
+                let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+                let actual:Vec<_>=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some(setup.as_ref()),_=>None }).collect();
+                assert_eq!(actual.len(),expected.len());
+                for (actual,expected) in actual.iter().zip(&expected) {
+                    assert_eq!(actual.header,expected.header);
+                    assert_eq!(actual.footer,expected.footer);
+                    assert_eq!(actual.sect_pr(),expected.sect_pr());
+                }
+            }
+        }
+    }
     #[test]
     fn macro_template_and_unknown_parts_survive_edit_save_and_reopen() {
         let doc=Document { blocks:vec![Block::text("Before")],..Default::default() };

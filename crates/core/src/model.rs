@@ -966,6 +966,8 @@ pub enum BlockKind {
     Section {
         setup: Box<PageSetup>,
         raw: String,
+        /// Resolved source-package references, retained when section properties change.
+        source_hf_refs: Option<Box<SectionHeaderFooterRefs>>,
     },
     /// 文本框/形状 (task-35): an atomic box whose `text` is the body
     /// (one RichText; docx `w:txbxContent` / `v:textbox`). Edited through a
@@ -1197,6 +1199,9 @@ impl Countdown {
         (self.duration.round() - elapsed).max(0.) as u64
     }
 }
+
+/// Default, even, first; each pair is header then footer.
+pub type SectionHeaderFooterRefs = [Option<String>; 6];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {

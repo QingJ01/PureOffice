@@ -899,7 +899,7 @@ mod tests {
         custom.custom_paper_mm = Some((120., 180.));
         let mut doc = doc(vec![
             para(&"wide text ".repeat(250)),
-            Block::new(BlockKind::Section { setup: Box::new(custom.clone()), raw: String::new() }, RichText::default()),
+            Block::new(BlockKind::Section { setup: Box::new(custom.clone()), raw: String::new(), source_hf_refs: None }, RichText::default()),
             para("final segment"),
         ]);
         let pages = paginate_est(&doc, &PageSetup::default());
@@ -913,8 +913,8 @@ mod tests {
         let mut next = PageSetup::default();
         next.custom_paper_mm = Some((190., 250.));
         doc.blocks = vec![
-            Block::new(BlockKind::Section { setup: Box::new(custom.clone()), raw: String::new() }, RichText::default()),
-            Block::new(BlockKind::Section { setup: Box::new(next.clone()), raw: String::new() }, RichText::default()),
+            Block::new(BlockKind::Section { setup: Box::new(custom.clone()), raw: String::new(), source_hf_refs: None }, RichText::default()),
+            Block::new(BlockKind::Section { setup: Box::new(next.clone()), raw: String::new(), source_hf_refs: None }, RichText::default()),
             para("after consecutive sections"),
         ];
         let pages = paginate_est(&doc, &PageSetup::default());
@@ -929,7 +929,7 @@ mod tests {
     #[test]
     fn continuous_sections_share_page_only_when_geometry_matches() {
         let section = Block::new(BlockKind::Section {
-            setup: Box::new(PageSetup::default()), raw: String::new(),
+            setup: Box::new(PageSetup::default()), raw: String::new(), source_hf_refs: None,
         }, RichText::default());
         let section_id = section.id;
         let same = doc(vec![para("before"), section, para("after")]);
@@ -943,7 +943,7 @@ mod tests {
         assert!(pages.pages[0].bands.iter().flat_map(|band| &band.placements).all(|placed| placed.id != section_id));
 
         let next_page = Block::new(BlockKind::Section {
-            setup: Box::new(PageSetup::default()), raw: String::new(),
+            setup: Box::new(PageSetup::default()), raw: String::new(), source_hf_refs: None,
         }, RichText::default());
         let pages = paginate_est(&doc(vec![para("before"), next_page, para("after")]), &PageSetup::default());
         assert_eq!(pages.pages.len(), 2);
@@ -952,7 +952,7 @@ mod tests {
         changed.custom_paper_mm = Some((120., 180.));
         changed.section_start = SectionBreak::Continuous;
         let continuous_size_change = Block::new(BlockKind::Section {
-            setup: Box::new(changed), raw: String::new(),
+            setup: Box::new(changed), raw: String::new(), source_hf_refs: None,
         }, RichText::default());
         let pages = paginate_est(&doc(vec![para("before"), continuous_size_change, para("after")]), &PageSetup::default());
         assert_eq!(pages.pages.len(), 2);
@@ -963,7 +963,7 @@ mod tests {
         let mut opening_setup = PageSetup::default();
         opening_setup.header.text = "opening header".into();
         let opening_section = Block::new(BlockKind::Section {
-            setup: Box::new(opening_setup), raw: String::new(),
+            setup: Box::new(opening_setup), raw: String::new(), source_hf_refs: None,
         }, RichText::default());
         let opening_id = opening_section.id;
         let mut blocks = vec![para("opening content"), opening_section];
@@ -989,12 +989,12 @@ mod tests {
     fn footnote_continuation_keeps_its_reference_section_owner() {
         let mut opening_setup = PageSetup::default();
         opening_setup.header.text = "Opening header".into();
-        let opening = Block::new(BlockKind::Section { setup: Box::new(opening_setup), raw: String::new() }, RichText::default());
+        let opening = Block::new(BlockKind::Section { setup: Box::new(opening_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
         let opening_id = opening.id;
         let mut later_setup = PageSetup::default();
         later_setup.section_start = SectionBreak::Continuous;
         later_setup.header.text = "Later header".into();
-        let later = Block::new(BlockKind::Section { setup: Box::new(later_setup.clone()), raw: String::new() }, RichText::default());
+        let later = Block::new(BlockKind::Section { setup: Box::new(later_setup.clone()), raw: String::new(), source_hf_refs: None }, RichText::default());
         let later_id = later.id;
         let mut reference = para("Footnote reference ");
         reference.text.push("\u{fffc}", crate::model::Marks {

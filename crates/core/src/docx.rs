@@ -44,11 +44,17 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
     let default_page = PageSetup::default();
     let page = opts.page.unwrap_or(&default_page);
     let mut settings_page = page.clone();
-    let mut section_count = 1;
     doc.for_each_block(|block| {
-        if let BlockKind::Section { setup, .. } = &block.kind { settings_page.even_odd |= setup.even_odd; section_count += 1; }
+        if let BlockKind::Section { setup, .. } = &block.kind { settings_page.even_odd |= setup.even_odd; }
     });
-    let source_sections = source.map(import::section_header_footer_refs).unwrap_or_default();
+    let mut legacy_section_refs = rustc_hash::FxHashMap::default();
+    if let Some(source) = source {
+        for (raw, refs) in import::section_header_footer_refs(source) {
+            legacy_section_refs.entry(raw).and_modify(|previous: &mut Option<HeaderFooterRefs>| {
+                if previous.as_ref() != Some(&refs) { *previous = None; }
+            }).or_insert(Some(refs));
+        }
+    }
     let mut w = DocxWriter {
         opts,
         page,
@@ -66,9 +72,7 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         reserved: source.and_then(|p|p.main_part().map(|m|p.rels(&m))).unwrap_or_default().into_iter().map(|r|r.id).collect(),
         header_footers: vec![],
         preserve_header_footer_refs: source.is_some(),
-        same_section_count: source_sections.len() == section_count,
-        source_sections,
-        source_section_index: 0,
+        legacy_section_refs,
         effective_header_footer_refs: Default::default(),
         even_odd: settings_page.even_odd,
     };
@@ -150,14 +154,12 @@ struct DocxWriter<'a> {
     reserved: std::collections::HashSet<String>,
     header_footers: Vec<(&'static str, String, String)>,
     preserve_header_footer_refs: bool,
-    same_section_count: bool,
-    source_sections: Vec<(String, HeaderFooterRefs)>,
-    source_section_index: usize,
+    legacy_section_refs: rustc_hash::FxHashMap<String, Option<HeaderFooterRefs>>,
     effective_header_footer_refs: HeaderFooterRefs,
     even_odd: bool,
 }
 
-type HeaderFooterRefs = [Option<String>; 6];
+type HeaderFooterRefs = SectionHeaderFooterRefs;
 const HEADER_FOOTER_SLOTS: [(&str, &str); 6] = [
     ("header", "default"), ("footer", "default"), ("header", "even"),
     ("footer", "even"), ("header", "first"), ("footer", "first"),
@@ -184,18 +186,10 @@ impl DocxWriter<'_> {
         }
     }
 
-    fn header_footer_refs(&mut self, page: &PageSetup, raw: &str) -> String {
+    fn header_footer_refs(&mut self, page: &PageSetup, raw: &str, source_hf_refs: Option<&SectionHeaderFooterRefs>) -> String {
         let preserved = self.preserve_header_footer_refs.then(|| pureoffice_opc::xml::parse(raw)).flatten();
-        let original = if self.same_section_count {
-            let original = self.source_sections.get(self.source_section_index).map(|(_, refs)| refs.clone());
-            self.source_section_index += 1;
-            original.filter(|_| preserved.is_some())
-        } else {
-            preserved.as_ref().and_then(|_| self.source_sections[self.source_section_index..].iter().position(|(section, _)| section == raw)).map(|index| {
-                self.source_section_index += index + 1;
-                self.source_sections[self.source_section_index - 1].1.clone()
-            })
-        };
+        let legacy_refs = self.legacy_section_refs.get(raw).and_then(Option::as_ref).cloned();
+        let original = source_hf_refs.or(legacy_refs.as_ref()).filter(|_| preserved.is_some());
         let empty = crate::page::HeaderFooter::default();
         let content = [&page.header, &page.footer,
             if page.even_odd { &page.header_even } else { &page.header },
@@ -209,15 +203,15 @@ impl DocxWriter<'_> {
                 self.effective_header_footer_refs[index] = child.attr("id").map(str::to_string);
                 continue;
             }
-            if let Some(original) = &original {
+            if let Some(original) = original {
                 let desired = original[if mirror_default { index - 2 } else { index }].clone();
                 if desired == self.effective_header_footer_refs[index] && !mirror_default { continue; }
                 if let Some(id) = desired {
-                    write!(refs, "<w:{kind}Reference w:type=\"{slot}\" r:id=\"{id}\"/>").unwrap();
+                    write!(refs, "<w:{kind}Reference w:type=\"{slot}\" r:id=\"{}\"/>", xml(&id)).unwrap();
                     self.effective_header_footer_refs[index] = Some(id);
                     continue;
                 }
-            } else if preserved.is_some() && !mirror_default || slot == "even" && !self.even_odd || slot == "first" && !page.title_page {
+            } else if slot == "even" && !self.even_odd || slot == "first" && !page.title_page {
                 continue;
             }
             let part_number = self.header_footers.iter().filter(|(k, _, _)| *k == kind).count() + 1;
@@ -268,7 +262,7 @@ impl DocxWriter<'_> {
         // sectPr closes the body (schema order: refs, pgSz, pgMar, cols,
         // titlePg, docGrid).
         out.push_str("<w:sectPr>");
-        out.push_str(&self.header_footer_refs(self.page, ""));
+        out.push_str(&self.header_footer_refs(self.page, "", None));
         out.push_str(&sect_children(self.page));
         out.push_str("</w:sectPr>");
         out.push_str("</w:body></w:document>");
@@ -278,8 +272,8 @@ impl DocxWriter<'_> {
     /// A `Section` block → `w:p` with `w:pPr/w:sectPr`: the section that
     /// ends here. `raw` (the imported sectPr verbatim, until the page
     /// dialog edits it) is retained with its source package.
-    fn section_break(&mut self, raw: &str, setup: &crate::page::PageSetup) -> String {
-        let refs = self.header_footer_refs(setup, raw);
+    fn section_break(&mut self, raw: &str, setup: &crate::page::PageSetup, source_hf_refs: Option<&SectionHeaderFooterRefs>) -> String {
+        let refs = self.header_footer_refs(setup, raw, source_hf_refs);
         let mut section = String::from("<w:sectPr");
         if let Some(root) = pureoffice_opc::xml::parse(raw) {
             for (key, value) in &root.attrs { write!(section, " {key}=\"{}\"", xml(value)).unwrap(); }
@@ -640,9 +634,9 @@ impl DocxWriter<'_> {
                     seq = None;
                     out.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
                 }
-                BlockKind::Section { setup, raw } => {
+                BlockKind::Section { setup, raw, source_hf_refs } => {
                     seq = None;
-                    out.push_str(&self.section_break(raw, setup));
+                    out.push_str(&self.section_break(raw, setup, source_hf_refs.as_deref()));
                 }
                 BlockKind::TextBox(t) => {
                     seq = None;
@@ -2421,7 +2415,7 @@ mod tests {
             Block::text(""),
             Block::new(BlockKind::PageBreak,RichText::default()),
             Block::text(""),
-            Block::new(BlockKind::Section {setup:Box::default(),raw:String::new()},RichText::default()),
+            Block::new(BlockKind::Section {setup:Box::default(),raw:String::new(), source_hf_refs: None},RichText::default()),
             Block::text("末尾"),
             Block::text(""),
         ],..Default::default()};
@@ -2669,7 +2663,7 @@ mod tests {
         let mut setup = PageSetup::default();
         setup.section_start = SectionBreak::Continuous;
         let section = Block::new(BlockKind::Section {
-            setup: Box::new(setup), raw: String::new(),
+            setup: Box::new(setup), raw: String::new(), source_hf_refs: None,
         }, RichText::default());
         let doc = Document { blocks: vec![Block::text("before"), section, Block::text("after")], ..Default::default() };
         let source = export(&doc, &Options::default()).bytes;
@@ -2803,8 +2797,8 @@ mod tests {
         global.header_even.text = "FINAL EVEN".into();
         global.title_page = true;
         let doc = Document { blocks: vec![
-            Block::text("Opening"), Block::new(BlockKind::Section { setup: Box::new(opening.clone()), raw: String::new() }, Default::default()),
-            Block::text("Middle"), Block::new(BlockKind::Section { setup: Box::new(middle.clone()), raw: String::new() }, Default::default()),
+            Block::text("Opening"), Block::new(BlockKind::Section { setup: Box::new(opening.clone()), raw: String::new(), source_hf_refs: None }, Default::default()),
+            Block::text("Middle"), Block::new(BlockKind::Section { setup: Box::new(middle.clone()), raw: String::new(), source_hf_refs: None }, Default::default()),
             Block::text("Final"),
         ], ..Default::default() };
         let bytes = export(&doc, &Options { page: Some(&global), ..Default::default() }).bytes;

@@ -919,6 +919,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     let body_nodes = document.iter().find_map(|n| n.el()).and_then(|d| d.el("w:body")).map(|body| body.children.as_slice()).unwrap_or(&[]);
     // First pass: body → flat items (paragraphs carry their style info).
     let mut items: Vec<Item> = vec![];
+    let source_sections = section_header_footer_refs(&z);
     let mut page = PageSetup { footer: HeaderFooter::default(), ..Default::default() };
     for n in body_nodes {
         let Node::El(el) = n else { continue };
@@ -934,8 +935,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                     // The body's trailing sectPr is the final `page`; earlier
                     // ones keep their raw XML both as API and as blocks.
                     let raw = serialize_el(sp);
+                    let source_hf_refs = source_sections.get(imp.extra_sections.len()).map(|(_, refs)| Box::new(refs.clone()));
                     imp.extra_sections.push(raw.clone());
-                    items.push(Item::Section { raw, setup: page.clone() });
+                    items.push(Item::Section { raw, setup: page.clone(), source_hf_refs });
                 }
             }
             "w:tbl" => items.push(Item::Table(imp.table(el))),
@@ -2028,13 +2030,13 @@ fn revision_author(xml: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) fn section_header_footer_refs(source: &pureoffice_opc::Package) -> Vec<(String, super::HeaderFooterRefs)> {
+pub(super) fn section_header_footer_refs(source: &pureoffice_opc::Package) -> Vec<(String, SectionHeaderFooterRefs)> {
     let Some(main) = source.main_part() else { return vec![]; };
     let Some(xml) = source.text(&main) else { return vec![]; };
     let Ok(dom) = parse_dom(&xml) else { return vec![]; };
     let Some(body) = dom.iter().find_map(Node::el).and_then(|root| root.el("w:body")) else { return vec![]; };
     let rels = source.rels(&main);
-    let mut effective: super::HeaderFooterRefs = Default::default();
+    let mut effective: SectionHeaderFooterRefs = Default::default();
     let mut sections = vec![];
     for node in &body.children {
         let Some(node) = node.el() else { continue; };
@@ -2228,7 +2230,7 @@ enum Item {
     Table(Block),
     /// A `w:pPr/w:sectPr` section break (task-30): this paragraph ends a
     /// section; raw keeps the sectPr verbatim, setup the parsed page.
-    Section { raw: String, setup: PageSetup },
+    Section { raw: String, setup: PageSetup, source_hf_refs: Option<Box<SectionHeaderFooterRefs>> },
 }
 
 enum Seg {
@@ -3047,11 +3049,11 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
     }
     for item in items {
         match item {
-            Item::Section { raw, setup } => {
+            Item::Section { raw, setup, source_hf_refs } => {
                 flush_quote(&mut doc, &mut quote);
                 // Task-30: 分节符 as a block — the break ends the section it
                 // carries; the paragraph itself still follows.
-                doc.blocks.push(Block::new(BlockKind::Section { setup: Box::new(setup), raw }, RichText::default()));
+                doc.blocks.push(Block::new(BlockKind::Section { setup: Box::new(setup), raw, source_hf_refs }, RichText::default()));
             }
             Item::Table(b) => {
                 flush_quote(&mut doc, &mut quote);

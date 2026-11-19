@@ -257,7 +257,7 @@ mod tests {
         let mut narrow = crate::page::PageSetup::default();
         narrow.custom_paper_mm = Some((90., 150.));
         let doc = Document { blocks: vec![anchor,
-            Block::new(crate::model::BlockKind::Section { setup: Box::new(wide), raw: String::new() }, RichText::default()),
+            Block::new(crate::model::BlockKind::Section { setup: Box::new(wide), raw: String::new(), source_hf_refs: None }, RichText::default()),
             Block::text("final section"),
         ], ..Default::default() };
         let pages = super::super::layout::paginate(&doc, &narrow, &mut |b,s,w| super::super::layout::para_lines(&b.text.text,s,w));

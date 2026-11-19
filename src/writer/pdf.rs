@@ -541,7 +541,7 @@ mod tests {
         let doc = crate::model::Document {
             blocks: vec![
                 crate::model::Block::text("Landscape page"),
-                crate::model::Block::new(crate::model::BlockKind::Section { setup: Box::new(landscape), raw: String::new() }, Default::default()),
+                crate::model::Block::new(crate::model::BlockKind::Section { setup: Box::new(landscape), raw: String::new(), source_hf_refs: None }, Default::default()),
                 crate::model::Block::text("Portrait page"),
             ],
             ..Default::default()
@@ -561,7 +561,7 @@ mod tests {
         let mut opening_setup = crate::page::PageSetup::default();
         opening_setup.header.text = "Opening section header".into();
         let opening = crate::model::Block::new(
-            crate::model::BlockKind::Section { setup: Box::new(opening_setup), raw: String::new() },
+            crate::model::BlockKind::Section { setup: Box::new(opening_setup), raw: String::new(), source_hf_refs: None },
             Default::default(),
         );
         let mut later_setup = crate::page::PageSetup::default();
@@ -588,7 +588,7 @@ mod tests {
         opening_setup.header.text = "Opening header".into();
         opening_setup.footer.page_number = false;
         let opening = crate::model::Block::new(
-            crate::model::BlockKind::Section { setup: Box::new(opening_setup), raw: String::new() },
+            crate::model::BlockKind::Section { setup: Box::new(opening_setup), raw: String::new(), source_hf_refs: None },
             Default::default(),
         );
         let mut custom_setup = crate::page::PageSetup::default();
@@ -600,7 +600,7 @@ mod tests {
         custom_setup.footer = crate::page::HeaderFooter { text: "ODD FOOTER".into(), page_number: true, align: "center".into() };
         custom_setup.footer_even = crate::page::HeaderFooter { text: "EVEN FOOTER".into(), page_number: true, align: "center".into() };
         let custom = crate::model::Block::new(
-            crate::model::BlockKind::Section { setup: Box::new(custom_setup), raw: String::new() },
+            crate::model::BlockKind::Section { setup: Box::new(custom_setup), raw: String::new(), source_hf_refs: None },
             Default::default(),
         );
         let mut blocks = vec![crate::model::Block::text("Opening body"), opening];

@@ -229,7 +229,7 @@ impl Drop for WriteLock {
 
 /// Version of the on-disk layout, kept in `format.json`. Bump it when a
 /// change would make older builds misread the library.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 #[path = "folders.rs"]
 mod folders;
@@ -1198,7 +1198,7 @@ mod tests {
         section.custom_paper_mm = Some((190.12, 260.34));
         section.portrait = false;
         let document = Document {
-            blocks: vec![crate::model::Block::new(crate::model::BlockKind::Section { setup: Box::new(section.clone()), raw: String::new() }, crate::model::RichText::default())],
+            blocks: vec![crate::model::Block::new(crate::model::BlockKind::Section { setup: Box::new(section.clone()), raw: String::new(), source_hf_refs: None }, crate::model::RichText::default())],
             ..Default::default()
         };
         store.save(&id, &document).unwrap();
@@ -1307,7 +1307,7 @@ mod tests {
         let mut section_setup = crate::page::PageSetup::default();
         section_setup.custom_paper_mm = Some((420., 594.));
         let section = crate::model::Block::new(crate::model::BlockKind::Section {
-            setup: Box::new(section_setup.clone()), raw: String::new(),
+            setup: Box::new(section_setup.clone()), raw: String::new(), source_hf_refs: None,
         }, crate::model::RichText::default());
         let id = store.create_from(&Document { blocks: vec![section], ..Default::default() }).unwrap();
         store.set_page(&id, global.clone()).unwrap();
@@ -1333,6 +1333,26 @@ mod tests {
         std::fs::write(lib.0.join("format.json"), format!("{{\"format\": {}}}", FORMAT + 1)).unwrap();
         let err = Store::open_at(lib.0.clone()).err().expect("a newer library must not open");
         assert!(err.to_string().contains("更新版本"));
+    }
+
+    #[test]
+    fn section_source_refs_survive_reopen_and_upgrade_format_three() {
+        let lib = Lib::new("section-source-refs");
+        let mut store = lib.open();
+        let refs = [Some("headerA".into()), Some("footerA".into()), None, None, Some("firstA".into()), None];
+        let section = crate::model::Block::new(crate::model::BlockKind::Section {
+            setup: Box::new(crate::page::PageSetup::default()), raw: String::new(), source_hf_refs: Some(Box::new(refs.clone())),
+        }, crate::model::RichText::default());
+        let id = store.create_from(&Document { blocks: vec![section], ..Default::default() }).unwrap();
+        drop(store);
+        std::fs::write(lib.0.join("format.json"), b"{\"format\": 3}").unwrap();
+        let store = Store::open_at(lib.0.clone()).unwrap();
+        let document = store.load(&id).unwrap();
+        let crate::model::BlockKind::Section { source_hf_refs, .. } = &document.blocks[0].kind else { panic!("section missing") };
+        assert_eq!(source_hf_refs.as_deref(), Some(&refs));
+        let marker: FormatMarker = serde_json::from_slice(&std::fs::read(lib.0.join("format.json")).unwrap()).unwrap();
+        assert_eq!(marker.format, FORMAT);
+        const { assert!(FORMAT > 3, "format 3 builds must refuse libraries carrying section source references"); }
     }
 
     #[test]

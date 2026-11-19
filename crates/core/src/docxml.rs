@@ -440,7 +440,8 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
                     _ => {}
                 }
             }
-            Block::new(BlockKind::Section { setup: Box::new(setup), raw }, RichText::default())
+            let source_hf_refs = e.attr("source-hf-refs").map(serde_json::from_str::<SectionHeaderFooterRefs>).transpose()?.map(Box::new);
+            Block::new(BlockKind::Section { setup: Box::new(setup), raw, source_hf_refs }, RichText::default())
         }
         // 分页符: ours, not DocxXML (FORMAT.md 本地扩展).
         "page-break" => Block::new(BlockKind::PageBreak, RichText::default()),
@@ -1373,7 +1374,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             }
             s.push('\n');
         }
-        BlockKind::Section { setup, raw } => {
+        BlockKind::Section { setup, raw, source_hf_refs } => {
             // 分节符: paper/orient/margins/flags + the 4 header/footer
             // children (only when set); `sect` carries the imported
             // w:sectPr verbatim until the page dialog clears it.
@@ -1407,6 +1408,9 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             }
             if !raw.is_empty() {
                 s.push_str(&format!(" sect=\"{}\"", esc_attr(raw)));
+            }
+            if let Some(source_hf_refs) = source_hf_refs {
+                s.push_str(&format!(" source-hf-refs=\"{}\"", esc_attr(&serde_json::to_string(source_hf_refs).unwrap())));
             }
             s.push('>');
             for (tag, hf) in [("header", &setup.header), ("footer", &setup.footer), ("header-even", &setup.header_even), ("footer-even", &setup.footer_even)] {
@@ -2017,7 +2021,7 @@ mod tests {
         setup.portrait = false;
         setup.section_start = SectionBreak::Continuous;
         let doc = Document {
-            blocks: vec![Block::new(BlockKind::Section { setup: Box::new(setup.clone()), raw: String::new() }, RichText::default())],
+            blocks: vec![Block::new(BlockKind::Section { setup: Box::new(setup.clone()), raw: String::new(), source_hf_refs: None }, RichText::default())],
             ..Default::default()
         };
         let xml = serialize(&doc);
@@ -2035,6 +2039,22 @@ mod tests {
             assert!(parse(&xml).is_err(), "{xml}");
         }
         assert!(parse("<title></title>\n<section paper-width-mm=\"200\"></section>\n").is_err());
+    }
+
+    #[test]
+    fn section_source_header_footer_refs_round_trip_and_validate() {
+        let refs = [Some("header\"&".into()), None, Some("even".into()), None, Some("first".into()), None];
+        let document = Document { blocks: vec![Block::new(BlockKind::Section {
+            setup: Box::new(crate::page::PageSetup::default()), raw: String::new(), source_hf_refs: Some(Box::new(refs.clone())),
+        }, RichText::default())], ..Default::default() };
+        let xml = serialize(&document);
+        let parsed = parse(&xml).unwrap();
+        let BlockKind::Section { source_hf_refs, .. } = &parsed.blocks[0].kind else { panic!("section missing") };
+        assert_eq!(source_hf_refs.as_deref(), Some(&refs));
+        assert_eq!(serialize(&parsed), xml);
+        for value in ["[]", "invalid", "[null,null,null,null,null,42]"] {
+            assert!(parse(&format!(r#"<document><section source-hf-refs="{value}"/></document>"#)).is_err());
+        }
     }
 
     #[test]
