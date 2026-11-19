@@ -119,7 +119,7 @@ impl<D: DocView> DocHandle for Entity<D> {
                 cx.notify();
             }
             DocViewEvent::Saved => {
-                if let Some(path)=view.read(cx).path().and_then(|path|std::fs::canonicalize(path).ok()) {
+                if let Some(path)=view.read(cx).path() {
                     super::push_recent(&path);
                     this.recent=super::recent_docs();
                 }

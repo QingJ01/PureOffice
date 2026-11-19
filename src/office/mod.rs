@@ -2538,10 +2538,18 @@ mod open_failure_atomicity_tests {
             cx.update(|_,app| {
                 assert!(path.is_file());
                 assert_eq!(writer.read(app).path.as_ref(),Some(&path));
-                let expected=std::fs::canonicalize(&path).unwrap();
+                let expected=office.read(app).tabs[0].view.path(app).unwrap();
                 let recent=super::recent_docs();
                 assert!(recent.iter().any(|doc|doc.path==expected && doc.path.is_absolute()),"saved path missing from recent.json: {}",path.display());
                 assert!(office.read(app).recent.iter().any(|doc|doc.path==expected),"home recent list was not refreshed");
+            });
+            let recent_path=cx.update(|_,app|office.read(app).recent.iter().find(|doc|doc.path==path).unwrap().path.clone());
+            cx.update(|window,app|office.update(app,|w,cx|w.open_path(recent_path,window,cx)));
+            cx.run_until_parked();
+            cx.update(|_,app| {
+                let state=office.read(app);
+                assert_eq!(state.tabs.len(),1,"reopening a saved recent file must reuse its tab");
+                assert_eq!(state.active_writer_for_test(),writer);
             });
         }
         let missing=fixtures.0.join("missing").join("failed.docx");
