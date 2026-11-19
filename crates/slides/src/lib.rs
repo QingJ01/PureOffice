@@ -739,7 +739,8 @@ impl Presentation {
             let base=ids.iter().copied().max().unwrap_or(1).saturating_add(1);
             let map:HashMap<_,_>=ids.iter().copied().enumerate().filter_map(|(i,id)|base.checked_add(i as u32).map(|new|(id,new))).collect();
             if map.len()==ids.len() {
-                fn change(shapes:&mut [Shape],map:&HashMap<u32,u32>) {for s in shapes {if let Some(id)=map.get(&s.id){s.id = *id;}s.raw=animation::remap_xml(&s.raw,map);if s.diagram_parts.is_none(){change(&mut s.children,map);}}}
+                fn change(shapes:&mut [Shape],map:&HashMap<u32,u32>) {for s in shapes {if let Some(id)=map.get(&s.id){s.id = *id;}
+                    if let Some(refs)=&mut s.connector_refs{refs.start_id=map.get(&refs.start_id).copied().unwrap_or(refs.start_id);refs.end_id=map.get(&refs.end_id).copied().unwrap_or(refs.end_id);}s.raw=animation::remap_xml(&s.raw,map);if s.diagram_parts.is_none(){change(&mut s.children,map);}}}
                 change(&mut copy.shapes,&map);copy.src=animation::remap_xml(&copy.src,&map);
                 for a in &mut copy.animations.effects {a.shape=map[&a.shape];}
                 copy.animations.dirty=true;copy.dirty=true;

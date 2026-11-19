@@ -31,6 +31,17 @@ fn foreign_cache_copy_maps_all_nested_group_frames(){
     for _ in 0..2{p=Presentation::open(&p.save().unwrap()).unwrap();let copy=p.slides[0].shapes.iter().find(|s|s.id==id).unwrap();let leaf=&copy.children[0].children[0].children[0];assert_eq!((leaf.x,leaf.y,leaf.w,leaf.h),(1340,2650,80,150));}
 }
 const DSP: &str = "http://schemas.microsoft.com/office/drawing/2008/diagram";
+
+#[test]
+fn duplicate_foreign_editable_copy_remaps_connector_models(){
+    for imported in [false,true]{for animated in [false,true]{
+        let mut p=open_variant("connector-cache");let source=diagram(&p,0).clone();let copy=p.editable_cache_copy(0,&source).unwrap();let group_id=copy.id;let original_refs=copy.children.iter().find_map(|s|s.connector_refs).unwrap();p.slides[0].shapes.push(copy);p.slides[0].dirty=true;
+        if animated{p.slides[0].animations.effects.push(animation::Animation::new(group_id,animation::Effect::Appear,false));p.slides[0].animations.dirty=true;}
+        if imported{p=Presentation::open(&p.save().unwrap()).unwrap();}
+        let ix=p.duplicate_slide(0);let copy=p.slides[ix].shapes.iter_mut().find(|s|s.name=="Editable cache copy").unwrap();let expected_start=copy.children.iter().find(|s|s.text.as_ref().is_some_and(|t|t.plain()=="Alpha")).unwrap().id;let expected_end=copy.children.iter().find(|s|s.text.as_ref().is_some_and(|t|t.plain()=="Beta")).unwrap().id;let refs=copy.children.iter().find_map(|s|s.connector_refs).unwrap();assert_eq!((refs.start_id,refs.end_id),(expected_start,expected_end),"imported={imported} animated={animated}");if animated{assert_ne!(refs,original_refs);}copy.dirty=true;
+        for _ in 0..2{p=Presentation::open(&p.save().unwrap()).unwrap();let copy=p.slides[ix].shapes.iter().find(|s|s.name=="Editable cache copy").unwrap();assert_eq!(copy.children.iter().find_map(|s|s.connector_refs).unwrap(),refs);let original=p.slides[0].shapes.iter().find(|s|s.name=="Editable cache copy").unwrap();assert_eq!(original.children.iter().find_map(|s|s.connector_refs).unwrap(),original_refs);}
+    }}
+}
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 
 fn cache_shape(model_id: &str, shape_id: u32, text: &str, x: i64) -> String {
