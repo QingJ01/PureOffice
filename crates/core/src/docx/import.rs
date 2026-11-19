@@ -981,6 +981,9 @@ fn validate_revision_paragraph(p: &El, projected: &Para, imp: &Imp, part: &str) 
     if !has_tracked_revision(p) { return Ok(()); }
     let unsupported = |reason| revision_unsupported(part, reason);
     validate_revision_property_states(p, part)?;
+    if projected.paragraph_format_revision.is_some() && imp.inherited_line_spacing(None).is_some_and(|para| para.absolute_line_spacing.is_some()) {
+        return Err(unsupported("paragraph format history inherits absolute line spacing outside the modeled snapshot"));
+    }
     if p.name != "w:p" || p.namespace_uri != WORD_NS { return Err(unsupported("paragraph namespace is not consumed by the body importer")); }
     for child in p.children.iter().filter_map(Node::el) {
         let local = child.name.rsplit(':').next().unwrap_or(&child.name);
@@ -3890,6 +3893,22 @@ mod revision_import_preflight_tests {
     fn pr18_round4_0003_saved_body_does_not_apply_the_default_twice() {
         let mut doc = Document { blocks: vec![Block::text("line\nline")], ..Default::default() };
         for _ in 0..2 { doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc; assert_eq!(doc.blocks[0].para.line_spacing, 0.); }
+    }
+
+    #[test]
+    fn pr18_round4_0001_inherited_absolute_history_never_saves_unopenable_docx() {
+        for rule in ["exact", "atLeast"] {
+            let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:line="480" w:lineRule="{rule}"/></w:pPr></w:pPrDefault></w:docDefaults></w:styles>"#);
+            let history = r#"<w:pPr><w:jc w:val="right"/><w:pPrChange w:id="1" w:author="Ada"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr>"#;
+            for ppr in ["", history] {
+                let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p>{ppr}<w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+                match super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()) {
+                    Err(ImportError::Unsupported(_)) if !ppr.is_empty() => {},
+                    Ok(mut imported) => for _ in 0..2 { imported = super::import(&export(&imported.doc, &Options::default()).bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("inherited {rule} history saves unopenable DOCX: {error}")); },
+                    Err(error) => panic!("ordinary absolute paragraph rejected: {error}"),
+                }
+            }
+        }
     }
 
     fn related_docx(main_path: &str, main: &str, parts: &[(&str, &str, &str)]) -> Vec<u8> {
