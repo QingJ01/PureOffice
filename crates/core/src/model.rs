@@ -531,6 +531,15 @@ pub struct ParagraphFormatRevision {
 }
 
 impl Paragraph {
+    pub fn line_height(&self, inherited: f32) -> f32 {
+        match self.absolute_line_spacing {
+            Some(AbsoluteLineSpacing::Exact(twips)) => (twips as f32 / 15.).max(1.),
+            Some(AbsoluteLineSpacing::AtLeast(twips)) => inherited.max(twips as f32 / 15.),
+            None if self.line_spacing > 0. => inherited * self.line_spacing,
+            None => inherited,
+        }
+    }
+
     pub fn is_default(&self) -> bool {
         *self == Paragraph::default()
     }
