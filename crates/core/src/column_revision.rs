@@ -94,6 +94,25 @@ mod tests {
     }
 
     #[test]
+    fn pr27_a3d8f944_0003_removed_nested_selection_is_repaired() {
+        for accept in [true, false] {
+            let (mut core, table) = seed(); let (mut nested, inner_id) = seed();
+            table_mut(&mut core, table).rows[1][1].blocks.push(nested.doc.blocks.remove(0));
+            edit(&mut core, table, false);
+            let group = core.table(table).unwrap().column_grid.as_ref().unwrap().id.clone();
+            let selection = CellSel { table: inner_id, anchor: (0, 0), head: (0, 0), kind: CellSelKind::Range };
+            core.select_cells(selection); let pending = core.doc.clone();
+            assert!(core.review_by_id(ReviewKind::TableColumn, &group, accept));
+            if accept { assert!(core.cell_sel.is_none(), "column review kept a selection into a removed nested table"); assert!(core.table(inner_id).is_none()); }
+            else { assert_eq!(core.cell_sel, Some(selection)); assert!(core.table(inner_id).is_some()); }
+            assert!(core.undo()); assert_eq!(core.doc, pending); assert_eq!(core.cell_sel, Some(selection));
+            assert!(core.redo());
+            core.set_tracking(false, "Ada"); core.dirty = false; core.insert_text("typed");
+            assert!(core.dirty, "typing after column review was rejected"); assert_eq!(core.take_track_error(), None);
+        }
+    }
+
+    #[test]
     fn column_revision_review_modes_are_atomic_with_single_undo_redo() {
         for insert in [false, true] { for accept in [false, true] { for mode in 0..6 {
             let (mut core, table) = seed(); let before = core.doc.clone(); let original = core.table(table).unwrap().clone();

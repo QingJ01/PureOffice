@@ -78,6 +78,7 @@ impl Core {
         if remove { for &col in cols.iter().rev() { table.delete_cols(col..col + 1); } }
         if !accept { table.col_widths = grid.previous.iter().map(|width| *width as f32 / 15.).collect(); }
         if selected { self.cell_sel = None; self.caret_in_cell(id, 0, cols[0]); }
+        if self.cell_sel.is_some_and(|selection| self.table(selection.table).is_none()) { self.cell_sel = None; }
         self.fix_selection();
         true
     }
