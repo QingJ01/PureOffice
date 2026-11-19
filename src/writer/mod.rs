@@ -875,6 +875,10 @@ impl WriterView {
                 return false;
             }
         } else {
+            if edits.iter().any(|(id, _, _)| self.core.block(*id).is_some_and(|block| block.move_revision.is_some())) {
+                self.core.reject_track_edit(crate::editor::core::TrackEditError::Formatting);
+                return false;
+            }
             self.core.begin_edit_batch();
             for (id, range, replacement) in edits.iter().rev() {
                 self.core.replace_in_block(*id, range.clone(), replacement);
@@ -3028,6 +3032,24 @@ mod ime_tests {
             ..Default::default()
         });
         (core, id)
+    }
+
+    #[gpui::test]
+    fn pr25_055b81c4_0003_replace_all_cannot_leave_partial_edits_clean(cx: &mut TestAppContext) {
+        for pending in [true, false] {
+            let mut core = Core::new(Document { blocks: ["FindToken", "FindToken", "last"].into_iter().map(Block::text).collect(), tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+            if pending { core.move_block(core.doc.blocks[0].id, core.doc.blocks[2].id, true); }
+            core.doc.tracking.enabled = false;
+            let view = cx.add_window(|window, cx| WriterView::build(core.doc, None, Default::default(), window, cx));
+            view.update(cx, |view, _, cx| {
+                view.rescan("FindToken", true, cx);
+                let before = view.core.doc.clone(); view.dirty_flag.set(false);
+                let changed = view.replace_all("Replaced"); view.changed(cx);
+                assert!(view.core.doc == before || view.dirty_flag.get(), "partial replacement left the document clean");
+                if pending { assert!(!changed); assert_eq!(view.core.doc, before); assert!(!view.dirty_flag.get()); assert!(!view.core.undo()); }
+                else { assert!(changed); assert!(view.dirty_flag.get()); assert!(view.core.undo()); assert_eq!(view.core.doc, before); }
+            }).unwrap();
+        }
     }
 
     fn assert_page_outputs(view: &WriterView, expected: &PageSetup) {
