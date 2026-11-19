@@ -2424,6 +2424,7 @@ impl Core {
         }
         let p = self.sel.head;
         let Some(block) = self.block(p.block).cloned() else { self.reject_track_edit(TrackEditError::Structure); return };
+        if self.path(p.block).is_some_and(|path| (1..path.len()).any(|depth| block_at(&self.doc.blocks, &path[..depth]).is_some_and(|block| matches!(block.kind, BlockKind::Quote)))) { self.reject_track_edit(TrackEditError::Structure); return; }
         if p.block == TITLE || !matches!(block.kind, BlockKind::Text) || !block.children.is_empty() || self.is_code(p.block) {
             self.reject_track_edit(TrackEditError::Structure);
             return;
@@ -6172,6 +6173,16 @@ mod tests {
         assert!(c.review_by_id(ReviewKind::ParagraphMark, &mark_id, false));
         assert_eq!(c.doc.blocks.len(), 1);
         assert_eq!(c.doc.blocks[0].text.text, "A🙂B");
+    #[test]
+    fn pr18_finding1_quote_split_never_saves_an_unopenable_revision() {
+        let child = Block::text("ab"); let id = child.id; let mut quote = Block::new(BlockKind::Quote, RichText::default()); quote.children.push(child);
+        let mut c = Core::new(Document { blocks: vec![quote, Block::text("after")], tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        c.sel = Selection::caret(Pos::new(id, 1)); let before = c.doc.clone(); c.enter();
+        if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
+            let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(reopened.is_ok(), "{:?}", reopened.err());
+        }
+    }
+
     }
 
     #[test]
