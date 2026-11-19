@@ -148,6 +148,7 @@ impl Editor {
     }
 
     fn replace_range(&mut self, id: BlockId, r: Range<usize>, with: &str) {
+        if self.core.block(id).is_some_and(|block| block.move_revision.is_some()) { return; }
         let Some(t) = self.core.text_mut(id) else { return };
         let mut marks = t.slice(r.clone()).runs.first().map(|run| run.marks.clone()).unwrap_or_default();
         marks.inline = None;
@@ -403,6 +404,27 @@ impl Editor {
 mod tests {
     use super::find_in;
     use crate::model::*;
+
+    #[gpui::test]
+    fn pr25_055b81c4_0001_library_replace_skips_move_halves(cx: &mut gpui::TestAppContext) {
+        use crate::editor::core::Core;
+        let mut core = Core::new(Document { blocks: ["source", "middle", "last"].into_iter().map(Block::text).collect(), tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        core.move_block(core.doc.blocks[0].id, core.doc.blocks[2].id, true);
+        core.doc.tracking.enabled = false;
+        let view = cx.add_window(|window, cx| super::Editor::new(core.doc, 0, Default::default(), window, cx));
+        view.update(cx, |view, _, _| {
+            let before = view.core.doc.clone();
+            let halves: Vec<_> = view.core.doc.blocks.iter().filter(|block| block.move_revision.is_some()).map(|block| block.id).collect();
+            for id in halves {
+                view.replace_range(id, 0..6, "broken");
+                assert!(crate::docxml::parse(&crate::docxml::serialize(&view.core.doc)).is_ok(), "library replacement orphaned the move pair");
+                assert_eq!(view.core.doc, before);
+            }
+            let id = view.core.doc.blocks[1].id;
+            view.replace_range(id, 0..6, "normal");
+            assert_eq!(view.core.doc.blocks[1].text.text, "normal");
+        }).unwrap();
+    }
 
     #[test]
     fn find_ignores_case_and_inline_objects() {

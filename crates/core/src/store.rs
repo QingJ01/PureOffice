@@ -569,6 +569,7 @@ impl Store {
 
     /// `save` for callers that already hold the write lock.
     fn save_now(&mut self, id: &str, doc: &Document) -> Result<Meta> {
+        crate::move_revision::validate(doc).map_err(anyhow::Error::msg)?;
         let xml = docxml::serialize(doc);
         if let Some(previous) = self.loaded.borrow().get(id) {
             let disk = std::fs::read_to_string(self.path(id))?;
@@ -917,6 +918,22 @@ mod tests {
 
     fn doc(title: &str) -> Document {
         Document { title: crate::model::RichText::plain(title), ..Default::default() }
+    }
+
+    #[test]
+    fn pr25_055b81c4_0001_invalid_move_save_preserves_disk_and_index() {
+        use crate::editor::core::Core;
+        let lib = Lib::new("invalid-move"); let mut store = lib.open();
+        let mut core = Core::new(Document { blocks: ["source", "middle", "last"].into_iter().map(crate::model::Block::text).collect(), tracking: crate::model::TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        core.move_block(core.doc.blocks[0].id, core.doc.blocks[2].id, true);
+        let id = store.create_from(&core.doc).unwrap();
+        let before = std::fs::read(store.path(&id)).unwrap(); let index = std::fs::read(lib.0.join("index.json")).unwrap();
+        core.doc.blocks[0].text = crate::model::RichText::plain("broken");
+        assert!(store.save(&id, &core.doc).is_err(), "mismatched move pair was saved");
+        assert_eq!(std::fs::read(store.path(&id)).unwrap(), before);
+        assert_eq!(std::fs::read(lib.0.join("index.json")).unwrap(), index);
+        assert!(store.load(&id).is_ok());
+        assert!(store.create_from(&core.doc).is_err());
     }
 
     #[test]
