@@ -45,16 +45,16 @@ pub fn export_html_document(doc:&Document,title:&str,source_path:Option<&Path>)-
         let marker=format!("<br data-pureoffice-generated=\"{}\">",uuid::Uuid::new_v4());
         if !source.contains(&marker) {break marker;}
     };
-    let markdown=export_paths_with_break(doc,&Options {assets:Some("assets"),..Default::default()},true,&break_markup).text;
+    let markdown=export_paths_with_break(doc,&Options {assets:Some("assets"),..Default::default()},true,true,&break_markup).text;
     html::export_html_with_break_marker(&markdown,title,source_path,&break_markup)
 }
 
 fn export_paths(doc:&Document,opts:&Options,source_paths:bool)->Export {
-    export_paths_with_break(doc,opts,source_paths,"<br>")
+    export_paths_with_break(doc,opts,source_paths,false,"<br>")
 }
 
-fn export_paths_with_break(doc:&Document,opts:&Options,source_paths:bool,break_markup:&str)->Export {
-    let mut w = Writer { opts, files: vec![], missing: 0, source_paths, break_markup:break_markup.to_string() };
+fn export_paths_with_break(doc:&Document,opts:&Options,source_paths:bool,html_document_paths:bool,break_markup:&str)->Export {
+    let mut w = Writer { opts, files: vec![], missing: 0, source_paths, html_document_paths, break_markup:break_markup.to_string() };
     let mut out = String::new();
     let title = doc.title.text.trim();
     if !title.is_empty() {
@@ -69,6 +69,7 @@ fn export_paths_with_break(doc:&Document,opts:&Options,source_paths:bool,break_m
 
 struct Writer<'a> {
     source_paths: bool,
+    html_document_paths: bool,
     missing: usize,
     opts: &'a Options<'a>,
     files: Vec<(PathBuf, String)>,
@@ -176,7 +177,7 @@ impl Writer<'_> {
     /// The link for an image: remote ones stay remote, local files get a
     /// copy in the assets folder (same name, numbered on clashes).
     fn image(&mut self, src: &str, dir: &str) -> String {
-        if self.source_paths {return source_path_link(src);}
+        if self.source_paths {return if self.html_document_paths {source_path_link(src)} else {src.to_string()};}
         if src.starts_with("http://") || src.starts_with("https://") {
             return src.to_string();
         }
@@ -239,17 +240,21 @@ fn escape(s: &str) -> String {
 }
 
 fn source_path_link(src:&str)->String {
-    if Path::new(src).is_absolute() {
-        return url::Url::from_file_path(src).map(|url|url.to_string()).unwrap_or_else(|_|src.to_string());
-    }
-    if url::Url::parse(src).is_ok() {return src.to_string();}
+    let absolute=Path::new(src).is_absolute();
+    if !absolute&&url::Url::parse(src).is_ok() {return src.to_string();}
     let path=if cfg!(windows) {src.replace('\\',"/")} else {src.to_string()};
     let mut encoded=String::with_capacity(path.len());
-    for byte in path.bytes() {
+    let bytes=path.as_bytes();let mut i=0;
+    while i<bytes.len() {
+        let byte=bytes[i];
+        if byte==b'%'&&i+2<bytes.len()&&bytes[i+1].is_ascii_hexdigit()&&bytes[i+2].is_ascii_hexdigit() {
+            encoded.push_str(&path[i..i+3]);i+=3;continue;
+        }
         if byte.is_ascii_alphanumeric()||matches!(byte,b'-'|b'.'|b'_'|b'~'|b'/'|b':') {encoded.push(char::from(byte));}
         else {encoded.push_str(&format!("%{byte:02X}"));}
+        i+=1;
     }
-    encoded
+    if absolute {if path.as_bytes().get(1)==Some(&b':') {format!("file:///{encoded}")} else {format!("file://{encoded}")}} else {encoded}
 }
 
 #[derive(PartialEq, Clone, Default)]
@@ -395,6 +400,19 @@ mod tests {
         let cell = |s: &str| TableCell { blocks: vec![Block::text(s)], ..TableCell::empty() };
         let t = Table { col_widths: vec![], col_aligns: vec![], header_rows: 1, header_col: false, rows: vec![vec![cell("a"), cell("b|c")], vec![cell("1")]] };
         assert_eq!(table(&t, &mut |_| None,"<br>"), "| a | b\\|c |\n| --- | --- |\n| 1 |  |");
+    }
+
+    #[test]
+    fn source_export_preserves_imported_absolute_and_encoded_image_paths() {
+        let path=std::env::temp_dir().join("pureoffice-image.png");
+        let absolute=if cfg!(windows) {url::Url::from_file_path(&path).unwrap().to_string()} else {path.to_string_lossy().into_owned()};
+        let literal_percent=url::Url::from_file_path(std::env::temp_dir().join("my%20dir/image.png")).unwrap();
+        let source=format!("![]({absolute})\n\n![](assets/my%20dir/image.png)\n\n![]({literal_percent})\n");
+        let blocks=from_markdown(&source);
+        assert_eq!(blocks.len(),3,"{blocks:?}");
+        assert!(blocks.iter().all(|block|matches!(block.kind,BlockKind::Image {..})),"{blocks:?}");
+        let doc=Document {blocks,..Default::default()};
+        assert_eq!(source_export(&doc),source);
     }
 }
 

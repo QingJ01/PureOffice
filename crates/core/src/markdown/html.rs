@@ -240,13 +240,15 @@ mod tests {
         let doc=crate::model::Document {blocks:vec![image],..Default::default()};
         let markdown=crate::markdown::source_export(&doc);
         let expected=url::Url::from_file_path(&path).unwrap();
-        assert!(markdown.contains(expected.as_str()),"{markdown}");
-        let html=export_html(&markdown,"Visual",None);
+        assert_eq!(markdown,format!("![]({})\n",path.to_string_lossy().replace(' ',"%20")));
+        let html=crate::markdown::export_html_document(&doc,"Visual",None);
         assert!(html.contains(&format!("src=\"{expected}\"")),"{html}");
 
         let spaced=std::env::temp_dir().join("my dir").join("image.png");
         let encoded=spaced.to_string_lossy().replace(' ',"%20");
-        let html=export_html(&format!("![image]({encoded})"),"Encoded",None);
+        let encoded_doc=crate::model::Document {blocks:vec![crate::model::Block::new(crate::model::BlockKind::Image {src_kind:"path".into(),src:encoded.to_string(),width:None,height:None,caption:None,crop:None,wrap:None},crate::model::RichText::default())],..Default::default()};
+        assert_eq!(crate::markdown::source_export(&encoded_doc),format!("![]({encoded})\n"));
+        let html=crate::markdown::export_html_document(&encoded_doc,"Encoded",None);
         let expected=url::Url::from_file_path(spaced).unwrap();
         assert!(html.contains(&format!("src=\"{expected}\"")),"{html}");
     }
