@@ -3306,14 +3306,15 @@ fn word_art_of(content: &El) -> Option<WordArt> {
         if e.name == "w:rPr" && e.children.iter().any(|node| node.el().is_some_and(|child| child.name.starts_with("w14:"))) { return Some(e); }
         e.children.iter().find_map(|n| n.el().and_then(effect_run))
     }
-    let r = effect_run(content)?;
+    let mut runs = Vec::new();
+    wordart_runs(content, &mut runs);
+    let r = runs.iter().filter_map(|run|run.el("w:rPr")).find(|rpr|wordart_effects(rpr).iter().any(|effect|effect.name.strip_prefix("w14:").is_some_and(|local|WORDART_EFFECTS.contains(&local))))
+        .or_else(||effect_run(content))?;
     let color = |el: &El| el.find("w14:srgbClr").and_then(|c| c.attr("w14:val")).map(|v| ColorName(format!("#{v}")));
     let fill = r.el("w14:textFill").and_then(color)
         .or_else(|| r.el("w:color").and_then(|c| c.attr("w:val")).map(|v| ColorName(format!("#{v}"))))
         .unwrap_or_else(|| ColorName("#000000".into()));
     let outline = r.el("w14:textOutline");
-    let mut runs = Vec::new();
-    wordart_runs(content, &mut runs);
     let font_size=r.el("w:sz").and_then(|size|size.attr("w:val")).and_then(|value|value.parse::<f32>().ok())
         .or_else(||runs.iter().find_map(|run|run.el("w:rPr").and_then(|rpr|rpr.el("w:sz")).and_then(|size|size.attr("w:val")).and_then(|value|value.parse::<f32>().ok())))
         .unwrap_or(24.)/1.5;
@@ -3327,6 +3328,10 @@ fn word_art_of(content: &El) -> Option<WordArt> {
         glow:r.el("w14:glow").and_then(color),reflection:r.el("w14:reflection").is_some(),..Default::default()
     };
     let expected=expected_wordart_effects(&art);
+    art.emit_native_empty_effects=runs.iter()
+        .filter(|run|!run.find("w:t").is_some_and(|text|!text.text_all().is_empty()))
+        .filter_map(|run|run.el("w:rPr"))
+        .any(|rpr| {let effects=wordart_effects(rpr);!effects.is_empty()&&effects==expected});
     art.opaque_empty_effect_runs=runs.iter()
         .filter(|run|!run.find("w:t").is_some_and(|text|!text.text_all().is_empty()))
         .filter_map(|run|run.el("w:rPr"))
@@ -5905,6 +5910,7 @@ mod word_art_preflight_tests {
         let imported=super::import(&bytes,&ImportOptions::default()).unwrap();
         let BlockKind::TextBox(textbox)=&imported.doc.blocks[0].kind else {panic!("textbox missing")};
         assert!(textbox.word_art.as_ref().unwrap().opaque_empty_effect_runs.is_empty());
+        assert!(textbox.word_art.as_ref().unwrap().emit_native_empty_effects);
         let mut edited=imported.doc.clone();
         let BlockKind::TextBox(textbox)=&mut edited.blocks[0].kind else {panic!("textbox missing")};
         textbox.word_art.as_mut().unwrap().fill=crate::model::ColorName("#112233".into());
@@ -5912,6 +5918,69 @@ mod word_art_preflight_tests {
         let package=Package::read(&output).unwrap();let xml=package.text(&package.main_part().unwrap()).unwrap();
         assert!(xml.contains("w14:val=\"112233\""),"{xml}");
         assert!(!xml.contains("AABBCC"),"{xml}");
+    }
+
+    #[test]
+    fn empty_native_and_foreign_wordart_effects_round_trip_both_orders() {
+        fn with_foreign_run(bytes:&[u8],before_native:bool)->Vec<u8> {
+            let foreign="<w:r><w:rPr><w14:scene3d w14:mode=\"opaque\"><w14:lightRig w14:dir=\"tl\"/></w14:scene3d></w:rPr></w:r>";
+            rewrite_main(bytes,|xml| {
+                if !xml.contains("xmlns:w14=") {replace_once(xml,"<w:document ",&format!("<w:document xmlns:w14=\"{W14_NS}\" "));}
+                let txbox=xml.find("<w:txbxContent").expect("textbox content missing");
+                let content=txbox+xml[txbox..].find('>').unwrap()+1;
+                let end=content+xml[content..].find("</w:txbxContent>").unwrap();
+                let paragraph_end=content+xml[content..end].rfind("</w:p>").unwrap();
+                let native=xml[content..paragraph_end].find("<w:r>").map(|offset|content+offset);
+                let insert=if before_native {native.unwrap_or(paragraph_end)} else {paragraph_end};
+                xml.insert_str(insert,foreign);
+            })
+        }
+        fn assert_mixed(doc:&crate::model::Document) {
+            let BlockKind::TextBox(textbox)=&doc.blocks[0].kind else {panic!("textbox missing")};
+            let art=textbox.word_art.as_ref().unwrap();
+            assert!(art.emit_native_empty_effects);
+            assert!(art.opaque_empty_effect_runs.iter().any(|raw|raw.contains("scene3d")));
+        }
+
+        let native=authored_docx_text(crate::model::WordArtWarp::None,RichText::default());
+        for before_native in [false,true] {
+            let mut bytes=with_foreign_run(&native,before_native);
+            let imported=super::import(&bytes,&ImportOptions::default()).unwrap();
+            let mut doc=imported.doc;
+            assert_mixed(&doc);
+            let BlockKind::TextBox(textbox)=&mut doc.blocks[0].kind else {panic!("textbox missing")};
+            let art=textbox.word_art.as_mut().unwrap();
+            assert_eq!(art.fill.0,"#1848A0");
+            art.fill=ColorName("#112233".into());
+            for _ in 0..2 {
+                let xml=crate::docxml::serialize(&doc);
+                assert!(xml.contains("art-native-empty-effects=\"true\""));
+                doc=crate::docxml::parse(&xml).unwrap();assert_mixed(&doc);
+                bytes=crate::docx::export(&doc,&Options::default()).bytes;
+                let package=Package::read(&bytes).unwrap();let main=package.main_part().unwrap();let xml=package.text(&main).unwrap();
+                assert!(xml.contains("w14:textFill")&&xml.contains("w14:val=\"112233\""),"{xml}");
+                assert_eq!(xml.matches("<w14:scene3d").count(),1,"{xml}");
+                doc=super::import(&bytes,&ImportOptions::default()).unwrap().doc;assert_mixed(&doc);
+                let BlockKind::TextBox(textbox)=&doc.blocks[0].kind else {panic!("round-trip textbox missing")};
+                assert_eq!(textbox.word_art.as_ref().unwrap().fill.0,"#112233");
+            }
+        }
+
+        let plain=crate::model::Document {blocks:vec![Block::new(BlockKind::TextBox(crate::model::TextBox::default()),RichText::default())],..Default::default()};
+        let mut bytes=with_foreign_run(&crate::docx::export(&plain,&Options::default()).bytes,false);
+        let mut doc=super::import(&bytes,&ImportOptions::default()).unwrap().doc;
+        for _ in 0..2 {
+            let xml=crate::docxml::serialize(&doc);assert!(!xml.contains("art-native-empty-effects=\"true\""));
+            doc=crate::docxml::parse(&xml).unwrap();
+            bytes=crate::docx::export(&doc,&Options::default()).bytes;
+            let package=Package::read(&bytes).unwrap();let main=package.main_part().unwrap();let xml=package.text(&main).unwrap();
+            assert!(xml.contains("<w14:scene3d"),"{xml}");
+            assert!(!xml.contains("<w14:textFill")&&!xml.contains("<w14:shadow"),"{xml}");
+            doc=super::import(&bytes,&ImportOptions::default()).unwrap().doc;
+            let BlockKind::TextBox(textbox)=&doc.blocks[0].kind else {panic!("foreign-only textbox missing")};
+            let art=textbox.word_art.as_ref().unwrap();assert!(!art.emit_native_empty_effects);
+            assert!(art.opaque_empty_effect_runs.iter().any(|raw|raw.contains("scene3d")));
+        }
     }
 
     #[test]

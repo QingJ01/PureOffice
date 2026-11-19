@@ -498,6 +498,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
             if warp_xml.len() > 1 { return Err(anyhow!("text-box contains multiple opaque WordArt warps")); }
             let opaque_effect_xml = e.attr("art-effects-xml").map(|value|decode_xml_list(value,OpaqueWordArtKind::Effect)).transpose()?.unwrap_or_default();
             let opaque_empty_effect_runs=e.attr("art-empty-effect-runs").map(|value|decode_xml_list(value,OpaqueWordArtKind::EffectSet)).transpose()?.unwrap_or_default();
+            let emit_native_empty_effects=e.attr("art-native-empty-effects")==Some("true");
             let t = crate::model::TextBox {
                 shape: crate::model::BoxShape::of(e.attr("shape").unwrap_or("rect")),
                 w: e.attr("width").and_then(parse_px),
@@ -506,7 +507,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
                 stroke: e.attr("stroke").map(|s| ColorName(s.into())),
                 stroke_w: e.attr("stroke-width").and_then(parse_px).unwrap_or(1.),
                 wrap: wrap_of(e.attr("wrap")),
-                word_art: (e.attr("art-fill").is_some() || e.attr("art-style-present").is_some() || !warp_xml.is_empty() || !opaque_effect_xml.is_empty() || !opaque_empty_effect_runs.is_empty()).then(|| WordArt {
+                word_art: (e.attr("art-fill").is_some() || e.attr("art-style-present").is_some() || !warp_xml.is_empty() || !opaque_effect_xml.is_empty() || !opaque_empty_effect_runs.is_empty() || emit_native_empty_effects).then(|| WordArt {
                     fill: ColorName(e.attr("art-fill").unwrap_or("blue").into()),
                     outline: e.attr("art-outline").map(|s| ColorName(s.into())),
                     outline_width: e.attr("art-outline-width").and_then(parse_px).unwrap_or(1.),
@@ -522,6 +523,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
                     opaque_warp_xml:warp_xml.first().cloned(),
                     opaque_effect_xml,
                     opaque_empty_effect_runs,
+                    emit_native_empty_effects,
                 }),
             };
             Block::new(BlockKind::TextBox(t), inline_text(&e.children)?)
@@ -1074,7 +1076,7 @@ fn parse_px(v: &str) -> Option<f32> {
 }
 
 fn validate_wordart_attributes(e: &Element) -> Result<()> {
-    const ATTRS: [&str; 15] = ["art-fill", "art-outline", "art-outline-width", "art-shadow", "art-size", "art-gradient", "art-warp", "art-warp-amount", "art-warp-shift", "art-glow", "art-reflection", "art-warp-xml", "art-effects-xml", "art-empty-effect-runs", "art-style-present"];
+    const ATTRS: [&str; 16] = ["art-fill", "art-outline", "art-outline-width", "art-shadow", "art-size", "art-gradient", "art-warp", "art-warp-amount", "art-warp-shift", "art-glow", "art-reflection", "art-warp-xml", "art-effects-xml", "art-empty-effect-runs", "art-style-present", "art-native-empty-effects"];
     fn number(e: &Element, name: &str, min: f32, max: f32) -> Result<Option<f32>> {
         let Some(raw) = e.attr(name) else { return Ok(None); };
         let value = parse_px(raw).filter(|value| value.is_finite() && *value >= min && *value <= max)
@@ -1093,7 +1095,7 @@ fn validate_wordart_attributes(e: &Element) -> Result<()> {
             return Err(anyhow!("不支持的艺术字属性 / Unsupported WordArt attribute: {name}"));
         }
     }
-    if art_attrs.iter().any(|(name, _)| !matches!(name.as_str(), "art-warp-xml" | "art-effects-xml" | "art-empty-effect-runs" | "art-style-present")) && e.attr("art-fill").is_none() {
+    if art_attrs.iter().any(|(name, _)| !matches!(name.as_str(), "art-warp-xml" | "art-effects-xml" | "art-empty-effect-runs" | "art-style-present" | "art-native-empty-effects")) && e.attr("art-fill").is_none() {
         return Err(anyhow!("艺术字属性缺少 art-fill / WordArt attributes require art-fill"));
     }
     for name in ["art-fill", "art-outline", "art-gradient", "art-glow"] {
@@ -1109,7 +1111,7 @@ fn validate_wordart_attributes(e: &Element) -> Result<()> {
             return Err(anyhow!("未知艺术字变形 / Unknown WordArt warp: {warp}"));
         }
     }
-    for name in ["art-shadow", "art-reflection", "art-style-present"] {
+    for name in ["art-shadow", "art-reflection", "art-style-present", "art-native-empty-effects"] {
         if e.attr(name).is_some_and(|value| !matches!(value, "true" | "false")) {
             return Err(anyhow!("艺术字布尔属性无效 / Invalid WordArt boolean attribute: {name}"));
         }
@@ -1425,6 +1427,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 if let Some(xml) = &art.opaque_warp_xml { s.push_str(&format!(" art-warp-xml=\"{}\"", encode_xml_list(std::slice::from_ref(xml)))); }
                 if !art.opaque_effect_xml.is_empty() { s.push_str(&format!(" art-effects-xml=\"{}\"", encode_xml_list(&art.opaque_effect_xml))); }
                 if !art.opaque_empty_effect_runs.is_empty() { s.push_str(&format!(" art-empty-effect-runs=\"{}\"", encode_xml_list(&art.opaque_empty_effect_runs))); }
+                if art.emit_native_empty_effects { s.push_str(" art-native-empty-effects=\"true\""); }
             }
             s.push('>');
             write_inline(&b.text, s);

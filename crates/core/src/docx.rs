@@ -318,7 +318,7 @@ impl DocxWriter<'_> {
             let marks = if art.style_present { Marks { size: Some(art.font_size * 0.75), ..Default::default() } } else { Marks::default() };
             let base = run_props(&marks);
             let base = base.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
-            let mut props=if art.opaque_effect_xml.is_empty()&&art.opaque_empty_effect_runs.is_empty(){art_props.clone().unwrap_or_default()}else{String::new()};props.push_str(&art.opaque_effect_xml.join(""));
+            let mut props=if art.emit_native_empty_effects || (art.opaque_effect_xml.is_empty()&&art.opaque_empty_effect_runs.is_empty()){art_props.clone().unwrap_or_default()}else{String::new()};props.push_str(&art.opaque_effect_xml.join(""));
             let rpr = format!("{base}{props}</w:rPr>");
             let mut empty=run_text(&rpr, "");
             for raw in &art.opaque_empty_effect_runs { write!(empty,"<w:r>{raw}</w:r>").unwrap(); }
