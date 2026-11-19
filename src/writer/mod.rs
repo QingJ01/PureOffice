@@ -1668,7 +1668,11 @@ impl WriterView {
             Some(id) => match self.core.section_setup(id) { Some(setup) => setup, None => return },
             None => self.page_setup().clone(),
         };
-        setup.footer.page_number = !setup.footer.page_number;
+        let even = self.hf_edit.is_some_and(|edit| matches!(edit.slot,
+            crate::editor::core::HeaderFooterSlot::HeaderEven | crate::editor::core::HeaderFooterSlot::FooterEven
+        ));
+        if even { setup.footer_even.page_number = !setup.footer_even.page_number; }
+        else { setup.footer.page_number = !setup.footer.page_number; }
         let changed = if let Some(id) = section_id { self.core.set_section_page(id, setup) } else { self.core.set_page_state(setup) };
         if changed {
             self.changed(cx);
@@ -4521,6 +4525,44 @@ mod ime_tests {
         assert!(!setup.footer.page_number);
         let BlockKind::Section { setup, .. } = &saved.blocks[3].kind else { panic!("second section missing") };
         assert_eq!(setup.header.text, "Second header");
+    }
+
+    #[gpui::test]
+    fn writer_even_page_section_footer_toggle_uses_even_slot(cx: &mut TestAppContext) {
+        let mut first_setup = PageSetup::default();
+        first_setup.footer.page_number = true;
+        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: String::new() }, RichText::default());
+        let first_id = first.id;
+        let mut even_setup = PageSetup::default();
+        even_setup.even_odd = true;
+        even_setup.footer.page_number = false;
+        even_setup.footer_even.page_number = false;
+        let second = Block::new(BlockKind::Section { setup: Box::new(even_setup), raw: String::new() }, RichText::default());
+        let second_id = second.id;
+        let mut blocks = vec![Block::text("First section body"), first];
+        blocks.extend((0..80).map(|_| Block::text("Even section body")));
+        blocks.push(second);
+        let doc = Document { blocks, ..Default::default() };
+        let mut global = PageSetup::default();
+        global.footer.page_number = false;
+        global.footer_even.page_number = false;
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, global, window, cx));
+
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.repaginate(window);
+            assert!(view.pages.pages.len() >= 3);
+            assert_eq!(view.pages.pages[1].section_id, Some(second_id));
+            view.start_hf_edit(1, true, cx);
+            assert_eq!(view.hf_edit.map(|edit| edit.slot), Some(crate::editor::core::HeaderFooterSlot::FooterEven));
+            view.toggle_page_number(cx);
+
+            let even_section = view.core.section_setup(second_id).unwrap();
+            assert!(even_section.footer_even.page_number);
+            assert!(!even_section.footer.page_number);
+            assert!(view.core.section_setup(first_id).unwrap().footer.page_number);
+            assert!(!view.page_setup().footer.page_number);
+            assert!(!view.page_setup().footer_even.page_number);
+        }));
     }
 
     #[gpui::test]
