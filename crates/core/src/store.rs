@@ -229,7 +229,7 @@ impl Drop for WriteLock {
 
 /// Version of the on-disk layout, kept in `format.json`. Bump it when a
 /// change would make older builds misread the library.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 #[path = "folders.rs"]
 mod folders;
@@ -402,6 +402,8 @@ impl Store {
             }
         }
         store.migrate_folders()?;
+        let _lock = store.begin_write()?;
+        write_atomic(&store.root.join("format.json"), &serde_json::to_vec_pretty(&FormatMarker { format: FORMAT })?)?;
         Ok(store)
     }
 
@@ -1116,6 +1118,32 @@ mod tests {
         assert_eq!(titles, ["父", "子一", "子二"], "the page first, then its children oldest first");
         assert!(lib.0.join("index.before-folders.json").exists());
         assert!(String::from_utf8(std::fs::read(lib.0.join("format.json")).unwrap()).unwrap().contains(&FORMAT.to_string()));
+    }
+
+    #[test]
+    fn custom_paper_data_upgrades_format_two_library_before_old_builds_can_resave_it() {
+        let lib = Lib::new("custom-paper-format");
+        let mut store = lib.open();
+        let mut global = crate::page::PageSetup::default();
+        global.custom_paper_mm = Some((600., 900.));
+        let mut section_setup = crate::page::PageSetup::default();
+        section_setup.custom_paper_mm = Some((420., 594.));
+        let section = crate::model::Block::new(crate::model::BlockKind::Section {
+            setup: Box::new(section_setup.clone()), raw: String::new(),
+        }, crate::model::RichText::default());
+        let id = store.create_from(&Document { blocks: vec![section], ..Default::default() }).unwrap();
+        store.set_page(&id, global.clone()).unwrap();
+        drop(store);
+
+        std::fs::write(lib.0.join("format.json"), b"{\"format\": 2}").unwrap();
+        let mut store = Store::open_at(lib.0.clone()).unwrap();
+        assert_eq!(store.list().into_iter().find(|entry| entry.id == id).unwrap().meta.page.custom_paper_mm, global.custom_paper_mm);
+        let document = store.load(&id).unwrap();
+        let crate::model::BlockKind::Section { setup, .. } = &document.blocks[0].kind else { panic!("section missing") };
+        assert_eq!(setup.custom_paper_mm, section_setup.custom_paper_mm);
+        let marker: FormatMarker = serde_json::from_slice(&std::fs::read(lib.0.join("format.json")).unwrap()).unwrap();
+        assert_eq!(marker.format, FORMAT);
+        assert!(FORMAT > 2, "format 2 builds must refuse this marker instead of rewriting custom paper data");
     }
 
     #[test]
