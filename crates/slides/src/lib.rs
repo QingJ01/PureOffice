@@ -1446,18 +1446,21 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
             let (cx0, cy0) = g.and_then(|g| g.el("chOff")).map(|o| (o.int("x").unwrap_or(0), o.int("y").unwrap_or(0))).unwrap_or((x, y));
             let (cw, ch) = g.and_then(|g| g.el("chExt")).map(|o| (o.int("cx").unwrap_or(w), o.int("cy").unwrap_or(h))).unwrap_or((w, h));
             let (sx, sy) = (if cw > 0 { w as f64 / cw as f64 } else { 1. }, if ch > 0 { h as f64 / ch as f64 } else { 1. });
+            fn map_child(c:&mut Shape,origin:(i64,i64),child_origin:(i64,i64),scale:(f64,f64))->Option<()>{
+                fn scaled(value:i128,factor:f64)->Option<i64>{let value=value as f64*factor;(value.is_finite()&&value>=i64::MIN as f64&&value<i64::MAX as f64).then_some(value as i64)}
+                c.x=origin.0.checked_add(scaled(c.x as i128-child_origin.0 as i128,scale.0)?)?;c.y=origin.1.checked_add(scaled(c.y as i128-child_origin.1 as i128,scale.1)?)?;
+                c.w=scaled(c.w as i128,scale.0)?;c.h=scaled(c.h as i128,scale.1)?;
+                for child in &mut c.children{map_child(child,origin,child_origin,scale)?;}Some(())
+            }
             s.children = e
                 .kids
                 .iter()
                 .filter_map(|k| read_shape(k, src, ctx))
                 .map(|mut c| {
-                    c.x = x + ((c.x - cx0) as f64 * sx) as i64;
-                    c.y = y + ((c.y - cy0) as f64 * sy) as i64;
-                    c.w = (c.w as f64 * sx) as i64;
-                    c.h = (c.h as f64 * sy) as i64;
-                    c
+                    map_child(&mut c,(x,y),(cx0,cy0),(sx,sy))?;
+                    Some(c)
                 })
-                .collect();
+                .collect::<Option<Vec<_>>>()?;
         }
         "AlternateContent" => {
             let inner = e.find("Choice").or_else(|| e.find("Fallback"))?.kids.first()?;

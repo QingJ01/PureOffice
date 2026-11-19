@@ -22,6 +22,14 @@ fn foreign_copy_dirty_imported_group_keeps_child_frame(){
     for _ in 0..2{p=Presentation::open(&p.save().unwrap()).unwrap();let child=&p.slides[0].shapes.iter().find(|s|s.id==900).unwrap().children[0];assert_eq!((child.x,child.y,child.w,child.h),(500,1100,200,300));}
 }
 const DGM: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+
+#[test]
+fn foreign_cache_copy_maps_all_nested_group_frames(){
+    fn group(id:u32,frame:(i64,i64,i64,i64),child:(i64,i64,i64,i64),kids:&str)->String{let(x,y,w,h)=frame;let(cx,cy,cw,ch)=child;format!(r#"<dsp:grpSp><dsp:nvGrpSpPr><dsp:cNvPr id="{id}" name="Nested"/><dsp:cNvGrpSpPr/><dsp:nvPr/></dsp:nvGrpSpPr><dsp:grpSpPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/><a:chOff x="{cx}" y="{cy}"/><a:chExt cx="{cw}" cy="{ch}"/></a:xfrm></dsp:grpSpPr>{kids}</dsp:grpSp>"#)}
+    let mut p=open_variant("valid");let mut source=diagram(&p,0).clone();source.x=1000;source.y=2000;source.w=6096000;source.h=3657600;let leaf=cache_shape(IDS[1],2,"Alpha",15).replace(r#"y="0"/><a:ext cx="1500000" cy="700000""#,r#"y="16"/><a:ext cx="20" cy="10""#);let nested=group(10,(100,200,2000,3000),(10,20,1000,1000),&group(11,(110,120,400,500),(5,6,200,100),&leaf));let part=source.diagram_parts.as_ref().unwrap().drawing.part.clone();let drawing=format!(r#"<dsp:drawing xmlns:dsp="{DSP}" xmlns:a="{A}"><dsp:spTree><dsp:grpSpPr><a:xfrm><a:chOff x="0" y="0"/><a:chExt cx="6096000" cy="3657600"/></a:xfrm></dsp:grpSpPr>{nested}</dsp:spTree></dsp:drawing>"#);p.pkg.put(&part,drawing,Some("application/vnd.ms-office.drawingml.diagramDrawing+xml"));let copy=p.editable_cache_copy(0,&source).unwrap();let leaf=&copy.children[0].children[0].children[0];assert_eq!((leaf.x,leaf.y,leaf.w,leaf.h),(1340,2650,80,150));let id=copy.id;p.slides[0].shapes.push(copy);p.slides[0].dirty=true;
+    let mut overflow=p.clone();let drawing=overflow.pkg.text(&part).unwrap().replace(r#"x="110" y="120""#,r#"x="9223372036854775807" y="120""#);overflow.pkg.put(&part,drawing,Some("application/vnd.ms-office.drawingml.diagramDrawing+xml"));assert!(overflow.editable_cache_copy(0,&source).is_err());
+    for _ in 0..2{p=Presentation::open(&p.save().unwrap()).unwrap();let copy=p.slides[0].shapes.iter().find(|s|s.id==id).unwrap();let leaf=&copy.children[0].children[0].children[0];assert_eq!((leaf.x,leaf.y,leaf.w,leaf.h),(1340,2650,80,150));}
+}
 const DSP: &str = "http://schemas.microsoft.com/office/drawing/2008/diagram";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 
