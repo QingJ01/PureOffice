@@ -9,7 +9,7 @@ fn shape_at_path_mut<'a>(shapes:&'a mut [Shape],path:&[usize])->Option<&'a mut S
     let (&last,parents)=path.split_last()?;let mut list=shapes;for index in parents{list=&mut list.get_mut(*index)?.children;}list.get_mut(last)
 }
 
-fn shape_vec_at_path_mut<'a>(shapes:&'a mut Vec<Shape>,path:&[usize])->Option<&'a mut Vec<Shape>>{let mut list=shapes;for index in path{list=&mut list.get_mut(*index)?.children;}Some(list)}
+fn shape_vec_at_path_mut<'a>(shapes:&'a mut Vec<Shape>,path:&[usize])->Option<&'a mut Vec<Shape>>{let mut list=shapes;for index in path{let group=list.get_mut(*index)?;group.invalidate_group_xml();list=&mut group.children;}Some(list)}
 
 fn validate_chart_csv(text:&str)->Result<(),String>{
     let text=text.strip_prefix('\u{FEFF}').unwrap_or(text);
@@ -184,7 +184,7 @@ impl SlidesView {
         fn find(shapes:&[Shape],id:u32)->Option<&Shape>{for shape in shapes{if shape.id==id{return Some(shape);}
             if let Some(found)=find(&shape.children,id){return Some(found);}}None}
         if reopened.slides.get(self.current).and_then(|s|find(&s.shapes,id)).is_none_or(|shape|shape.kind!=Kind::Group||shape.diagram_parts.is_some()||shape.smart_art.is_some()){self.note=Some("Validated copy did not remain an ordinary editable group".into());cx.notify();return;}
-        if self.active_vec_mut().is_none(){self.note=Some("Copy target group no longer exists".into());cx.notify();return;}self.checkpoint();let Some(shapes)=self.active_vec_mut()else{self.note=Some("Copy target group no longer exists".into());cx.notify();return;};shapes.insert(insert,copy);self.set_sel(vec![insert]);self.changed(cx);
+        if self.active_vec_mut().is_none(){self.note=Some("Copy target group no longer exists".into());cx.notify();return;}self.checkpoint();let Some(shapes)=shape_vec_at_path_mut(&mut self.pres.slides[self.current].shapes,&path)else{self.note=Some("Copy target group no longer exists".into());cx.notify();return;};shapes.insert(insert,copy);self.set_sel(vec![insert]);self.changed(cx);
     }
     pub fn diagram_hint(&self) -> SharedString {
         if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.diagram_parts.as_ref()).and_then(|p|p.foreign_text.as_ref()).is_some_and(|text|text.editable()) { return crate::settings::tr("外来图示仅安全编辑文字；结构和布局不可转换","Foreign diagrams support safe text editing only; structure and layout cannot be converted").into(); }
@@ -232,6 +232,15 @@ mod tests {
     }
 
     fn nested_foreign_fixture()->Presentation{let mut p=foreign_fixture();let foreign=p.slides[0].shapes.pop().unwrap();let mut outer=Shape::new(900,"Nested target","rect",(0,0,6096000,3657600));outer.kind=Kind::Group;outer.children.push(foreign);p.slides[0].shapes.push(outer);p}
+
+    #[gpui::test]
+    fn foreign_copy_inside_imported_group_survives_save_and_history(cx:&mut TestAppContext){
+        for execute in [false,true]{
+            let mut p=nested_foreign_fixture();p.slides[0].dirty=true;let bytes=p.save().unwrap();let p=Presentation::open(&bytes).unwrap();let group=p.slides[0].shapes.iter().position(|shape|shape.id==900).unwrap();
+            let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(p,None,"Imported foreign group".into(),window,cx));
+            cx.update(|window,app|view.update(app,|v,cx|{v.group_stack=vec![group];v.selected=Some(0);v.copy_foreign_smartart(execute,window,cx);assert_eq!(v.pres.slides[0].shapes[group].children.len(),2,"copy failed: {:?}",v.note);assert_eq!(v.selected,Some(1));assert_eq!(v.undo.len(),1);let bytes=v.pres.save().unwrap();let reopened=Presentation::open(&bytes).unwrap();assert_eq!(reopened.slides[0].shapes[group].children.len(),2);assert!(reopened.slides[0].shapes[group].children[0].diagram_parts.is_some());v.undo(cx);assert_eq!(v.pres.slides[0].shapes[group].children.len(),1);v.redo(cx);assert_eq!(v.pres.slides[0].shapes[group].children.len(),2);}));
+        }
+    }
 
     #[gpui::test]
     fn foreign_cache_copy_targets_nested_group_and_undo_redo_is_atomic(cx:&mut TestAppContext){

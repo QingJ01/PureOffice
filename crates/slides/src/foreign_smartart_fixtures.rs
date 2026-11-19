@@ -15,6 +15,12 @@ const IDS: [&str; 4] = [
     "{00000000-0000-0000-0000-000000000003}",
     "{00000000-0000-0000-0000-000000000004}",
 ];
+
+#[test]
+fn foreign_copy_dirty_imported_group_keeps_child_frame(){
+    let mut p=Presentation::new();let mut group=Shape::new(900,"Imported parent","rect",(100,200,2000,3000));group.kind=Kind::Group;group.children.push(Shape::new(901,"Child","rect",(200,300,100,100)));p.slides[0].shapes.push(group);p.slides[0].dirty=true;let bytes=p.save().unwrap();let mut pkg=Package::read(&bytes).unwrap();let part=p.slides[0].part.clone();let xml=pkg.text(&part).unwrap();let changed=xml.replace(r#"<a:chOff x="100" y="200"/><a:chExt cx="2000" cy="3000"/>"#,r#"<a:chOff x="0" y="0"/><a:chExt cx="1000" cy="1000"/>"#);assert_ne!(xml,changed);pkg.put(&part,changed,Some("application/vnd.openxmlformats-officedocument.presentationml.slide+xml"));let mut p=Presentation::open(&pkg.write()).unwrap();let group=p.slides[0].shapes.iter_mut().find(|s|s.id==900).unwrap();group.invalidate_group_xml();p.slides[0].dirty=true;
+    for _ in 0..2{p=Presentation::open(&p.save().unwrap()).unwrap();let child=&p.slides[0].shapes.iter().find(|s|s.id==900).unwrap().children[0];assert_eq!((child.x,child.y,child.w,child.h),(500,1100,200,300));}
+}
 const DGM: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
 const DSP: &str = "http://schemas.microsoft.com/office/drawing/2008/diagram";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";

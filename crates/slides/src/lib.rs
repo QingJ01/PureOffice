@@ -340,6 +340,11 @@ impl Shape {
         Ok(true)
     }
 
+    pub fn invalidate_group_xml(&mut self){
+        self.dirty=true;
+        if self.kind==Kind::Group&&self.diagram_parts.is_none(){self.raw.clear();for child in &mut self.children{child.invalidate_group_xml();}}
+    }
+
     pub fn picture_crop(&self)->Option<[f32;4]> {
         let root=parse(&self.raw)?;let rect=root.find("srcRect")?;
         let mut crop=[0.;4];
