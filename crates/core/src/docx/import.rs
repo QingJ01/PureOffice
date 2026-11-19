@@ -2582,7 +2582,8 @@ impl Imp<'_> {
 
     fn inherits_style_indent(&self, ppr: Option<&El>) -> bool {
         let direct = ppr.and_then(|p| p.el("w:ind"));
-        let inherits = |style: &StyleInfo| style.indent.as_ref().is_some_and(|ind| ind.attrs.iter().any(|(name, _)| name != "xmlns" && !name.starts_with("xmlns:") && direct.and_then(|ind| ind.attr(name)).is_none()));
+        let mut seen = HashSet::new();
+        let mut inherits = |style: &StyleInfo| style.indent.as_ref().is_some_and(|ind| ind.attrs.iter().any(|(name, value)| name != "xmlns" && !name.starts_with("xmlns:") && seen.insert(name.clone()) && direct.and_then(|ind| ind.attr(name)).is_none() && !(matches!(name.as_str(), "w:left" | "w:right" | "w:firstLine") && value.parse::<i32>() == Ok(0))));
         let mut id = ppr.and_then(|p| p.el("w:pStyle")).map(|s| s.val().to_owned()).or_else(|| self.styles.iter().find(|(_, s)| s.default).map(|(id, _)| id.clone()));
         for _ in 0..self.styles.len() {
             let Some(current) = id.take().and_then(|id| self.styles.get(&id)) else { break };
@@ -3982,6 +3983,24 @@ mod revision_import_preflight_tests {
                     for _ in 0..2 {
                         let mut core = crate::editor::core::Core::new(doc.clone()); core.review_all(false);
                         assert_eq!(core.doc.blocks[0].para.indent_left, if revision.is_empty() { 48. } else if inherits { 24. } else { 20. });
+                        doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pr18_delta_5ae15f5a_0001_inherited_default_zero_indent_is_preserved() {
+        for attribute in ["left", "right", "firstLine"] {
+            for value in ["0", "-0", "+0", "000"] {
+                let indent = format!(r#"<w:pPr><w:ind w:{attribute}="{value}"/></w:pPr>"#);
+                for defaults in [format!("<w:docDefaults><w:pPrDefault>{indent}</w:pPrDefault></w:docDefaults>"), format!(r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:basedOn w:val="Base"/>{indent}</w:style><w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:ind w:{attribute}="360"/></w:pPr></w:style>"#)] {
+                    let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}">{defaults}</w:styles>"#);
+                    let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:jc w:val="right"/><w:pPrChange w:id="1" w:author="Ada"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+                    let mut doc = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap().doc;
+                    for _ in 0..2 {
+                        for accept in [false, true] { let mut core = crate::editor::core::Core::new(doc.clone()); assert_eq!(core.review_all(accept), 1); assert_eq!(core.doc.blocks[0].para, crate::model::Paragraph::default()); }
                         doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
                     }
                 }
