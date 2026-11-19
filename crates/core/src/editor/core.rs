@@ -167,7 +167,7 @@ fn tracked_run_format_reopenable(marks: &Marks) -> bool {
         crate::palette::bg_color(&name.0).is_some_and(|color| (color.r, color.g, color.b) != (242, 243, 245))
     });
     marks.color_hex.is_none_or(|color| color <= 0x00ff_ffff)
-        && !(marks.color_hex.is_some() && marks.text_color.is_some())
+        && marks.color_hex.zip(marks.text_color.as_ref()).is_none_or(|(hex, name)| crate::palette::text_color(&name.0).is_some_and(|color| hex == ((color.r as u32) << 16 | (color.g as u32) << 8 | color.b as u32)))
         && marks.text_color.as_ref().is_none_or(|name| crate::palette::text_color(&name.0).is_some())
         && font_supported && size_supported && bg_supported
 }
@@ -6144,6 +6144,18 @@ mod tests {
         let revision = marks.format_revision.as_ref().unwrap();
         assert_eq!(revision.metadata.id, revision_id);
         assert!(!revision.previous.bold && !revision.previous.italic);
+    #[test]
+    fn pr18_finding3_imported_named_color_remains_editable_after_reopen() {
+        let mut c = tracked_doc(RichText::plain("x"), "Ada"); let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.text_color = Some(crate::model::ColorName("red".into())));
+        let bytes = crate::docx::export(&c.doc, &Default::default()).bytes;
+        let mut c = Core::new(crate::docx::import(&bytes, &Default::default()).unwrap().doc);
+        let id = c.doc.blocks.iter().find(|block| block.text.text == "x").unwrap().id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.italic = true);
+        assert!(c.text_of(id).unwrap().marks_at(0).italic, "{:?}", c.take_track_error());
+        assert!(crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()).is_ok());
+    }
+
         assert!(marks.bold && marks.italic);
         assert!(c.review_by_id(ReviewKind::RunFormat, &revision_id, false));
         assert!(c.text_of(id).unwrap().spans().all(|(_, m)| !m.bold && !m.italic && m.format_revision.is_none()));
