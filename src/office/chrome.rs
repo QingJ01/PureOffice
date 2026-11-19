@@ -386,9 +386,8 @@ impl OfficeWindow {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
             let dir = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
             let f = path_family(&path);
-            list = list.child(
-                div()
-                    .id(("recent", doc.opened as usize))
+            let row = div()
+                    .id(Arc::<std::path::Path>::from(path.as_path()))
                     .h(px(48.))
                     .px(px(12.))
                     .flex()
@@ -400,8 +399,10 @@ impl OfficeWindow {
                     .on_click(cx.listener(move |w, _, window, cx| w.open_path(path.clone(), window, cx)))
                     .child(family_img(f, 24.))
                     .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(13.)).text_color(fluent::text()).child(ui_text(name))).child(div().text_size(px(11.)).text_color(fluent::text_secondary()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(ui_text(dir))))
-                    .child(div().w(px(140.)).text_size(px(12.)).text_color(fluent::text_secondary()).child(ui_text(fmt_time(doc.opened)))),
-            );
+                    .child(div().w(px(140.)).text_size(px(12.)).text_color(fluent::text_secondary()).child(ui_text(fmt_time(doc.opened))));
+            #[cfg(test)]
+            let row = row.debug_selector({ let name=doc.path.file_name().unwrap_or_default().to_string_lossy().into_owned(); move || format!("recent-row-{name}") });
+            list = list.child(row);
         }
         list.into_any_element()
     }
