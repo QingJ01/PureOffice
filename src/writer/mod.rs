@@ -622,8 +622,9 @@ impl WriterView {
         let setup = &page_geometry.setup;
         let (_, page_h) = setup.size_px();
         let m = setup.margins;
-        let header_end = (m.top.max(m.header + (setup.header.line_count() as f32 - 1.) * 14.) + 14.) * zoom;
-        let footer_start = (page_h - m.footer - 6. - (setup.footer.line_count() as f32 - 1.) * 14.) * zoom;
+        let effective = setup.effective_header_footer(page_ix + 1);
+        let header_end = (m.top.max(m.header + (effective.header.line_count() as f32 - 1.) * 14.) + 14.) * zoom;
+        let footer_start = (page_h - m.footer - 6. - (effective.footer.line_count() as f32 - 1.) * 14.) * zoom;
         let x = f32::from(point.x);
         if in_page <= header_end && x > (m.left * zoom) * 0.4 {
             return Some((page_ix, false));
@@ -640,7 +641,7 @@ impl WriterView {
         self.core.break_coalescing();
         let rendered = self.pages.pages.get(page);
         let section_id = rendered.and_then(|page| page.section_id);
-        let even = rendered.is_some_and(|page_state| page_state.setup.even_odd && page % 2 == 1);
+        let even = rendered.is_some_and(|page_state| page_state.setup.effective_header_footer(page + 1).even);
         let slot = match (footer, even) {
             (false, false) => crate::editor::core::HeaderFooterSlot::Header,
             (false, true) => crate::editor::core::HeaderFooterSlot::HeaderEven,
@@ -1668,9 +1669,8 @@ impl WriterView {
             Some(id) => match self.core.section_setup(id) { Some(setup) => setup, None => return },
             None => self.page_setup().clone(),
         };
-        let even = self.hf_edit.is_some_and(|edit| matches!(edit.slot,
-            crate::editor::core::HeaderFooterSlot::HeaderEven | crate::editor::core::HeaderFooterSlot::FooterEven
-        ));
+        let page_number = self.hf_edit.map(|edit| edit.page + 1).unwrap_or(1);
+        let even = setup.effective_header_footer(page_number).even;
         if even { setup.footer_even.page_number = !setup.footer_even.page_number; }
         else { setup.footer.page_number = !setup.footer.page_number; }
         let changed = if let Some(id) = section_id { self.core.set_section_page(id, setup) } else { self.core.set_page_state(setup) };

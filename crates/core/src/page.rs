@@ -216,6 +216,13 @@ impl HeaderFooter {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct EffectiveHeaderFooter<'a> {
+    pub header: &'a HeaderFooter,
+    pub footer: &'a HeaderFooter,
+    pub even: bool,
+}
+
 /// Everything about a page that is not the document body.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(default)]
@@ -335,6 +342,16 @@ pub struct SectPr {
 }
 
 impl PageSetup {
+    /// Select the visible header and footer for a one-based page number.
+    pub fn effective_header_footer(&self, page_number: usize) -> EffectiveHeaderFooter<'_> {
+        let even = self.even_odd && page_number % 2 == 0;
+        if even {
+            EffectiveHeaderFooter { header: &self.header_even, footer: &self.footer_even, even }
+        } else {
+            EffectiveHeaderFooter { header: &self.header, footer: &self.footer, even }
+        }
+    }
+
     pub fn validate_paper_size(&self) -> Result<(), &'static str> {
         if let Some((w, h)) = self.custom_paper_mm {
             if !valid_custom_mm(w) || !valid_custom_mm(h) {

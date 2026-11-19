@@ -107,11 +107,12 @@ pub fn build(doc: &Document, setup: &crate::page::PageSetup, pages: &layout::Pag
         out.size = Some((page_w * SCALE, page_h * SCALE));
         let title_blank = setup.title_page && number == 1;
         if !title_blank {
-            let header = setup.header.render(number, total);
+            let effective = setup.effective_header_footer(number);
+            let header = effective.header.render(number, total);
             if !header.is_empty() {
                 out.items.push(Item::Text { x: m.left, y: m.header, w: page.content_w, align: PdfAlign::Left, line: 0., spans: vec![hf_span(&header)] });
             }
-            let footer = setup.footer.render(number, total);
+            let footer = effective.footer.render(number, total);
             if !footer.is_empty() {
                 out.items.push(Item::Text { x: m.left, y: page_h - m.footer - 12., w: page.content_w, align: PdfAlign::Center, line: 0., spans: vec![hf_span(&footer)] });
             }
@@ -496,6 +497,78 @@ mod tests {
         assert!(parsed.pages[0].0 > parsed.pages[0].1);
         assert!(parsed.pages.last().unwrap().0 < parsed.pages.last().unwrap().1);
         assert_ne!(parsed.pages[0], *parsed.pages.last().unwrap());
+    }
+
+    #[test]
+    fn continuous_shared_page_pdf_uses_opening_then_later_header() {
+        let mut opening_setup = crate::page::PageSetup::default();
+        opening_setup.header.text = "Opening section header".into();
+        let opening = crate::model::Block::new(
+            crate::model::BlockKind::Section { setup: Box::new(opening_setup), raw: String::new() },
+            Default::default(),
+        );
+        let mut later_setup = crate::page::PageSetup::default();
+        later_setup.section_start = crate::model::SectionBreak::Continuous;
+        later_setup.header.text = "Later section header".into();
+        let mut blocks = vec![crate::model::Block::text("Opening content"), opening];
+        blocks.extend((0..100).map(|_| crate::model::Block::text("Later content")));
+        let doc = crate::model::Document { blocks, ..Default::default() };
+        let pages = layout::paginate(&doc, &later_setup, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+        assert!(pages.len() >= 2);
+        assert_eq!(pages.pages[0].setup.header.text, "Opening section header");
+        assert_eq!(pages.pages[1].setup.header.text, "Later section header");
+
+        let output = build(&doc, &later_setup, &pages, &[]).unwrap();
+        let parsed = pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(&output).unwrap()).unwrap();
+        assert!(parsed.text(0).contains("Opening section header"));
+        assert!(!parsed.text(0).contains("Later section header"));
+        assert!(parsed.text(1).contains("Later section header"));
+    }
+
+    #[test]
+    fn pdf_selects_effective_odd_even_header_footer_for_custom_geometry() {
+        let mut opening_setup = crate::page::PageSetup::default();
+        opening_setup.header.text = "Opening header".into();
+        opening_setup.footer.page_number = false;
+        let opening = crate::model::Block::new(
+            crate::model::BlockKind::Section { setup: Box::new(opening_setup), raw: String::new() },
+            Default::default(),
+        );
+        let mut custom_setup = crate::page::PageSetup::default();
+        custom_setup.custom_paper_mm = Some((160., 200.));
+        custom_setup.portrait = false;
+        custom_setup.even_odd = true;
+        custom_setup.header.text = "ODD HEADER".into();
+        custom_setup.header_even.text = "EVEN HEADER".into();
+        custom_setup.footer = crate::page::HeaderFooter { text: "ODD FOOTER".into(), page_number: true, align: "center".into() };
+        custom_setup.footer_even = crate::page::HeaderFooter { text: "EVEN FOOTER".into(), page_number: true, align: "center".into() };
+        let custom = crate::model::Block::new(
+            crate::model::BlockKind::Section { setup: Box::new(custom_setup), raw: String::new() },
+            Default::default(),
+        );
+        let mut blocks = vec![crate::model::Block::text("Opening body"), opening];
+        blocks.extend((0..50).map(|_| crate::model::Block::text("Custom section body")));
+        blocks.push(custom);
+        blocks.push(crate::model::Block::text("Global body"));
+        let doc = crate::model::Document { blocks, ..Default::default() };
+        let global = crate::page::PageSetup::default();
+        let pages = layout::paginate(&doc, &global, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+        assert!(pages.len() >= 3);
+        assert_eq!(pages.pages[1].setup.custom_paper_mm, Some((160., 200.)));
+        assert!(!pages.pages[1].setup.portrait);
+
+        let output = build(&doc, &global, &pages, &[]).unwrap();
+        let parsed = pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(&output).unwrap()).unwrap();
+        assert_eq!(parsed.pages.len(), pages.len());
+        let even = parsed.text(1);
+        let odd = parsed.text(2);
+        assert!(even.contains("EVEN HEADER") && even.contains("EVEN FOOTER"), "{even}");
+        assert!(!even.contains("ODD HEADER") && !even.contains("ODD FOOTER"), "{even}");
+        assert!(odd.contains("ODD HEADER") && odd.contains("ODD FOOTER"), "{odd}");
+        assert!(!odd.contains("EVEN HEADER") && !odd.contains("EVEN FOOTER"), "{odd}");
+        let (width, height) = pages.pages[1].setup.size_px();
+        assert!((parsed.pages[1].0 - width * 0.75).abs() < 0.1);
+        assert!((parsed.pages[1].1 - height * 0.75).abs() < 0.1);
     }
 
     #[test]

@@ -880,8 +880,9 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
     let setup = &page.setup;
     let (page_w, page_h) = setup.size_px();
     let m = setup.margins;
-    let header = if setup.even_odd && number % 2 == 0 { &setup.header_even } else { &setup.header };
-    let footer = if setup.even_odd && number % 2 == 0 { &setup.footer_even } else { &setup.footer };
+    let effective = setup.effective_header_footer(number);
+    let header = effective.header;
+    let footer = effective.footer;
     let mut sheet = div().relative().flex_none().w(px(page_w * zoom)).h(px(page_h * zoom)).bg(white()).shadow(theme::shadow_panel());
 
     for (section_ix, section_id) in page.section_ends.iter().copied().enumerate() {
