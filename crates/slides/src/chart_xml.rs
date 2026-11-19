@@ -1,5 +1,5 @@
 use pureoffice_opc::{
-    chart::{Chart, ChartKind, global_series_order, supported_chart},
+    chart::{Chart, ChartKind, global_series_order, has_opaque_combo_styles, preserve_combo_properties, supported_chart},
     xml::{self, Node},
 };
 use std::collections::BTreeMap;
@@ -52,6 +52,9 @@ fn validate_output(xml:String)->Result<String,String> {
 }
 
 pub(crate) fn prepare_changed_chart(source:&str,target:&Chart)->Result<String,String> {
+    if has_opaque_combo_styles(source) {
+        return preserve_combo_properties(source,target).ok_or_else(||"外来图表结构或图型修改无法安全保留原始样式 / This imported chart edit would change its series structure or plot assignment and cannot safely preserve the original styles".into());
+    }
     let canonical=target.to_xml();
     let Some(source_chart)=supported_chart(source) else {return validate_output(canonical)};
     if source_chart.kind!=ChartKind::Combo {return validate_output(canonical);}

@@ -169,7 +169,7 @@ fn tracked_run_format_reopenable(marks: &Marks) -> bool {
     marks.color_hex.is_none_or(|color| color <= 0x00ff_ffff)
         && marks.color_hex.zip(marks.text_color.as_ref()).is_none_or(|(hex, name)| crate::palette::text_color(&name.0).is_some_and(|color| hex == ((color.r as u32) << 16 | (color.g as u32) << 8 | color.b as u32)))
         && marks.text_color.as_ref().is_none_or(|name| crate::palette::text_color(&name.0).is_some())
-        && font_supported && size_supported && bg_supported
+        && font_supported && size_supported && bg_supported && marks.word_art_effect_xml.is_none()
 }
 
 fn tracked_paragraph_format_reopenable(format: &crate::model::ParagraphFormat) -> bool {
@@ -2043,9 +2043,12 @@ impl Core {
         }
     }
 
-    pub fn set_word_art(&mut self, id: BlockId, art: WordArt) -> bool {
+    pub fn set_word_art(&mut self, id: BlockId, mut art: WordArt) -> bool {
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
-        if !matches!(self.block(id).map(|b| &b.kind), Some(BlockKind::TextBox(t)) if t.word_art.as_ref() != Some(&art)) { return false; }
+        let Some(textbox)=self.textbox(id) else {return false};
+        let old=textbox.word_art;
+        if old.as_ref().is_some_and(|old|old==&art) {return false;}
+        if old.as_ref().is_none_or(|old|old.fill!=art.fill || old.outline!=art.outline || old.outline_width!=art.outline_width || old.shadow!=art.shadow || old.font_size!=art.font_size || old.gradient!=art.gradient || old.glow!=art.glow || old.reflection!=art.reflection) {art.style_present=true;}
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         if let Some(b) = self.block_mut(id)
@@ -2066,9 +2069,43 @@ impl Core {
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         if let Some(b) = self.block_mut(id)
-            && matches!(b.kind, BlockKind::TextBox(_))
+            && let BlockKind::TextBox(t) = &mut b.kind
         {
-            b.text = RichText::plain(body);
+            let source=b.text.clone();
+            let effect_runs:Vec<_>=source.spans().map(|(range,marks)|(source.text[range].chars().count(),marks.word_art_effect_xml.clone())).collect();
+            let has_effects=effect_runs.iter().any(|(_,effects)|effects.is_some());
+            let mut text=RichText::plain(body);
+            let mut empty_effects=Vec::new();
+            if has_effects {
+                // Proportional boundaries keep effect runs ordered as replacement text changes length.
+                let offsets:Vec<_>=body.char_indices().map(|(index,_)|index).chain(std::iter::once(body.len())).collect();
+                let new_len=offsets.len().saturating_sub(1);
+                let old_len:usize=effect_runs.iter().map(|(len,_)|len).sum();
+                if new_len==0 {
+                    for (_,effects) in &effect_runs {
+                        if let Some(effects)=effects && !effects.is_empty() {empty_effects.push(format!("<w:rPr>{}</w:rPr>",effects.join("")));}
+                    }
+                } else if old_len>0 {
+                    text=RichText::default();
+                    let mut old_end=0usize;let mut new_start=0usize;
+                    for (index,(run_len,effects)) in effect_runs.iter().enumerate() {
+                        old_end+=run_len;
+                        let new_end=if index+1==effect_runs.len(){new_len}else{old_end.saturating_mul(new_len).checked_div(old_len).unwrap_or_default()};
+                        if new_end>new_start {
+                            let start=offsets[new_start];let end=offsets[new_end];
+                            text.push(&body[start..end],crate::model::Marks {word_art_effect_xml:effects.clone(),..Default::default()});
+                        } else if let Some(effects)=effects && !effects.is_empty() {
+                            empty_effects.push(format!("<w:rPr>{}</w:rPr>",effects.join("")));
+                        }
+                        new_start=new_end;
+                    }
+                }
+            }
+            if !empty_effects.is_empty() {
+                let art=t.word_art.get_or_insert_with(||WordArt {style_present:false,..Default::default()});
+                for raw in empty_effects {if !art.opaque_empty_effect_runs.contains(&raw){art.opaque_empty_effect_runs.push(raw);}}
+            }
+            b.text=text;
         }
     }
 
@@ -5251,6 +5288,50 @@ mod tests {
     }
 
     #[test]
+    fn textbox_body_edit_keeps_foreign_wordart_effects() {
+        fn has_effect(block:&Block,needle:&str)->bool {
+            let in_text=block.text.runs.iter().any(|run|run.marks.word_art_effect_xml.as_ref().is_some_and(|xml|xml.iter().any(|raw|raw.contains(needle))));
+            let in_empty=matches!(&block.kind,BlockKind::TextBox(textbox) if textbox.word_art.as_ref().is_some_and(|art|art.opaque_empty_effect_runs.iter().any(|raw|raw.contains(needle))));
+            in_text||in_empty
+        }
+        fn assert_effects(block:&Block,one:&str,two:&str) {assert!(has_effect(block,one));assert!(has_effect(block,two));}
+        let mut c=doc("<title>t</title><text-box art-fill=\"red\">source</text-box>");
+        let box_id=id(&c,1);
+        let one="<w14:scene3d><w14:lightRig/></w14:scene3d>";
+        let two="<w14:glow><w14:srgbClr/></w14:glow>";
+        let mut source=RichText::default();
+        source.push("first",crate::model::Marks {word_art_effect_xml:Some(vec![one.into()]),..Default::default()});
+        source.push("second",crate::model::Marks {word_art_effect_xml:Some(vec![two.into()]),..Default::default()});
+        c.block_mut(box_id).unwrap().text=source;
+        c.set_textbox_body(box_id,"x");
+        assert_eq!(c.block(box_id).unwrap().text.plain_text(),"x");assert_effects(c.block(box_id).unwrap(),"lightRig","glow");
+        assert!(c.undo());assert_eq!(c.block(box_id).unwrap().text.plain_text(),"firstsecond");assert_effects(c.block(box_id).unwrap(),"lightRig","glow");
+        assert!(c.redo());assert_eq!(c.block(box_id).unwrap().text.plain_text(),"x");assert_effects(c.block(box_id).unwrap(),"lightRig","glow");
+        c.set_textbox_body(box_id,"replacement text");
+        assert_eq!(c.block(box_id).unwrap().text.plain_text(),"replacement text");assert_effects(c.block(box_id).unwrap(),"lightRig","glow");
+        assert!(c.undo());assert_eq!(c.block(box_id).unwrap().text.plain_text(),"x");assert_effects(c.block(box_id).unwrap(),"lightRig","glow");
+        assert!(c.redo());assert_eq!(c.block(box_id).unwrap().text.plain_text(),"replacement text");assert_effects(c.block(box_id).unwrap(),"lightRig","glow");
+        let bytes=crate::docx::export(&c.doc,&crate::docx::Options::default()).bytes;
+        let imported=crate::docx::import::import(&bytes,&crate::docx::import::ImportOptions::default()).unwrap();
+        let Some(block)=imported.doc.blocks.iter().find(|block|matches!(&block.kind,BlockKind::TextBox(_))) else {panic!("textbox missing")};
+        assert_eq!(block.text.plain_text(),"replacement text");assert_effects(block,"lightRig","glow");
+        let docxml=crate::docxml::serialize(&imported.doc);let doc=crate::docxml::parse(&docxml).unwrap();
+        let bytes=crate::docx::export(&doc,&crate::docx::Options::default()).bytes;
+        let reopened=crate::docx::import::import(&bytes,&crate::docx::import::ImportOptions::default()).unwrap();
+        let Some(block)=reopened.doc.blocks.iter().find(|block|matches!(&block.kind,BlockKind::TextBox(_))) else {panic!("round-trip textbox missing")};
+        assert_eq!(block.text.plain_text(),"replacement text");assert_effects(block,"lightRig","glow");
+        c.set_textbox_body(box_id,"");
+        assert!(c.block(box_id).unwrap().text.is_empty());assert_effects(c.block(box_id).unwrap(),"lightRig","glow");
+        assert!(c.undo());assert_eq!(c.block(box_id).unwrap().text.plain_text(),"replacement text");assert_effects(c.block(box_id).unwrap(),"lightRig","glow");
+        assert!(c.redo());assert!(c.block(box_id).unwrap().text.is_empty());assert_effects(c.block(box_id).unwrap(),"lightRig","glow");
+        let bytes=crate::docx::export(&c.doc,&crate::docx::Options::default()).bytes;
+        let reopened=crate::docx::import::import(&bytes,&crate::docx::import::ImportOptions::default()).unwrap();
+        let Some(textbox)=reopened.doc.blocks.iter().find_map(|block|if let BlockKind::TextBox(textbox)=&block.kind {Some(textbox)}else{None}) else {panic!("textbox missing")};
+        assert!(textbox.word_art.as_ref().unwrap().opaque_empty_effect_runs.iter().any(|raw|raw.contains("lightRig")));
+        assert!(textbox.word_art.as_ref().unwrap().opaque_empty_effect_runs.iter().any(|raw|raw.contains("glow")));
+    }
+
+    #[test]
     fn word_art_style_is_undoable() {
         let mut c = doc("<title>t</title><text-box shape=\"rect\" width=\"200\" height=\"80\">框内</text-box><p>后文</p>");
         let (box_id, text_id) = (c.doc.blocks[0].id, c.doc.blocks[1].id);
@@ -6378,6 +6459,14 @@ mod tests {
             assert_eq!(c.doc, before);
             assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
         }
+    }
+
+    #[test]
+    fn tracked_formatting_refuses_unmodeled_wordart_run_effects() {
+        let mut text = RichText::default(); text.push("x", Marks { word_art_effect_xml: Some(vec![]), ..Default::default() });
+        let mut c = tracked_doc(text, "Ada"); let id = c.doc.blocks[0].id; let before = c.doc.clone();
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.bold = true);
+        assert_eq!(c.doc, before); assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
     }
 
     #[test]

@@ -21,6 +21,7 @@ pub struct MdView {
     pub dirty: bool,
     pub ribbon: crate::ribbon::RibbonState,
     pub note: Option<SharedString>,
+    source_path: Option<PathBuf>,
     original: Option<(Vec<u8>, String)>,
     source: Option<Entity<TextField>>,
     raw_edit: Option<(crate::model::BlockId,Entity<TextField>,bool)>,
@@ -49,7 +50,8 @@ impl MdView {
             EditorEvent::EditMarkdownSource(id) => this.open_raw(*id,window,cx),
             _ => {}
         })];
-        MdView { editor, path, title, dirty: false, ribbon: Default::default(), note: None, original: None, source: None, raw_edit:None, source_last:String::new(), source_undo:vec![], source_redo:vec![], source_find:None, _subs: subs }
+        let source_path=path.clone();
+        MdView { editor, path, title, dirty: false, ribbon: Default::default(), note: None, source_path, original: None, source: None, raw_edit:None, source_last:String::new(), source_undo:vec![], source_redo:vec![], source_find:None, _subs: subs }
     }
 
     fn fingerprint(&self, cx: &App) -> String {
@@ -66,6 +68,41 @@ impl MdView {
         // The file name is the title; the text holds only the blocks.
         let doc = Document { title: Default::default(), ..self.editor.read(cx).core.doc.clone() };
         crate::markdown::export(&doc, &crate::markdown::Options { assets: Some("assets"), ..Default::default() })
+    }
+
+    fn export_html_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.raw_edit.is_some() {self.note=Some("请先应用或取消源码块编辑 / Apply or cancel the source block edit first".into());cx.notify();return;}
+        let fingerprint=self.fingerprint(cx);
+        let doc=self.editor.read(cx).core.doc.clone();
+        let content=html_export_content(
+            self.source.as_ref().map(|source|source.read(cx).text.as_str()),
+            self.original.as_ref().map(|(bytes,fingerprint)|(bytes.as_slice(),fingerprint.as_str())),
+            &fingerprint,
+            &doc,
+        );
+        let title=self.title.strip_suffix(".md").unwrap_or(&self.title);
+        let html=match content {
+            HtmlExportContent::Markdown(markdown)=>pureoffice_core::markdown::export_html(&markdown,title,self.source_path.as_deref()),
+            HtmlExportContent::Visual(doc)=>pureoffice_core::markdown::export_html_document(&doc,title,self.source_path.as_deref()),
+        };
+        match write_html_export(&path,&html,self.source_path.as_deref()) {
+            Ok(())=>self.note=Some("HTML 已导出 / HTML exported".into()),
+            Err(e)=>self.note=Some(crate::localized_format!("HTML 导出失败：{}", "HTML export failed: {}", e).into()),
+        }
+        cx.notify();
+    }
+
+    fn export_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.raw_edit.is_some() {self.note=Some("请先应用或取消源码块编辑 / Apply or cancel the source block edit first".into());cx.notify();return;}
+        let stem=self.title.trim_end_matches(".md");
+        let rx=crate::transfer::save_path(&format!("{stem}.html"),cx);
+        cx.spawn_in(window,async move |this,cx| {
+            let path=rx.await;
+            this.update_in(cx,|view,window,cx| {
+                if let Some(path)=path {view.export_html_to(path,cx);}
+                crate::office::restore_editor_focus(window,cx.entity_id(),cx);
+            }).ok();
+        }).detach();
     }
 
     fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -94,6 +131,7 @@ impl MdView {
         match res {
             Ok(()) => {
                 self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.source_path = Some(path.clone());
                 self.path = Some(path);
                 self.dirty = false;
                 self.note = None;
@@ -177,8 +215,7 @@ impl MdView {
         self.source_find=None;
         if let Some(source)=self.source.take() {
             let text=source.read(cx).text.clone();
-            let mut blocks=crate::markdown::from_markdown(&text);
-            if let Some(dir)=self.path.as_ref().and_then(|p|p.parent()) { crate::transfer::resolve_images(&mut blocks,dir); }
+            let blocks=markdown_visual_blocks(&text,self.source_path.as_deref().or(self.path.as_deref()));
             self.editor.update(cx,|e,cx| { e.core=crate::editor::core::Core::new(Document { blocks,..Default::default() }); if let Some(b)=e.core.doc.blocks.first() { e.core.sel=crate::editor::core::Selection::caret(crate::editor::core::Pos::new(b.id,0)); } cx.notify(); });
             self.original=Some((text.into_bytes(),self.fingerprint(cx)));
             self.note=Some("普通块可直接编辑；复杂语法保留为源码块，双击编辑 / Complex syntax is preserved in editable source blocks".into());
@@ -233,8 +270,9 @@ impl DocView for MdView {
                 }
             },
             DocOpen::Backup(meta, bytes) => {
-                if meta.kind=="md-recovery" && let Ok((doc,source))=read_recovery(bytes) {
+                if meta.kind=="md-recovery" && let Ok((doc,source,source_path))=read_recovery(bytes) {
                     let mut v=Self::build(doc,None,meta.title.clone(),window,cx);
+                    v.source_path=recovery_source_path(source_path,meta.path.clone());
                     if let Some(text)=source { v.open_source(&text,window,cx); }
                     v.dirty=true; return v;
                 }
@@ -242,6 +280,7 @@ impl DocView for MdView {
                 let mut blocks = crate::markdown::from_markdown(&text);
                 if let Some(dir)=meta.path.as_ref().and_then(|p|p.parent()) { crate::transfer::resolve_images(&mut blocks,dir); }
                 let mut v = Self::build(Document { blocks, ..Default::default() }, None, meta.title.clone(), window, cx);
+                v.source_path=meta.path.clone();
                 v.open_source(&text,window,cx);
                 v.dirty = true;
                 v
@@ -296,7 +335,7 @@ impl DocView for MdView {
             crate::docxml::serialize(&core.doc)
         } else {self.fingerprint(cx)};
         let source=self.source.as_ref().map(|s|s.read(cx).text.clone()).or_else(||self.original.as_ref().filter(|(_,f)|*f==document).and_then(|(b,_)|String::from_utf8(b.clone()).ok()));
-        serde_json::to_vec(&serde_json::json!({"document":document,"source":source})).ok()
+        md_recovery_snapshot(document,source,self.source_path.clone())
     }
 
     fn backup_ext(&self) -> &'static str {
@@ -353,14 +392,51 @@ impl Render for MdView {
     }
 }
 
-pub(crate) fn read_recovery(bytes: &[u8]) -> anyhow::Result<(Document,Option<String>)> {
-    let value:serde_json::Value=serde_json::from_slice(bytes)?;
-    let xml=value["document"].as_str().ok_or_else(||anyhow::anyhow!("Invalid Markdown recovery"))?;
-    let doc=crate::docxml::parse(xml)?;
-    Ok((doc,value["source"].as_str().map(str::to_string)))
+#[derive(serde::Serialize,serde::Deserialize)]
+struct MdRecoverySnapshot {
+    document:String,
+    #[serde(default)]
+    source:Option<String>,
+    #[serde(default)]
+    source_path:Option<PathBuf>,
+}
+
+fn md_recovery_snapshot(document:String,source:Option<String>,source_path:Option<PathBuf>)->Option<Vec<u8>> {
+    serde_json::to_vec(&MdRecoverySnapshot {document,source,source_path}).ok()
+}
+
+fn recovery_source_path(source_path:Option<PathBuf>,meta_path:Option<PathBuf>)->Option<PathBuf> {
+    source_path.or(meta_path)
+}
+
+pub(crate) fn read_recovery(bytes: &[u8]) -> anyhow::Result<(Document,Option<String>,Option<PathBuf>)> {
+    let snapshot:MdRecoverySnapshot=serde_json::from_slice(bytes)?;
+    let doc=crate::docxml::parse(&snapshot.document)?;
+    Ok((doc,snapshot.source,snapshot.source_path))
 }
 
 type C = Cmd<MdView>;
+
+enum HtmlExportContent { Markdown(String), Visual(Document) }
+
+fn html_export_content(source:Option<&str>,original:Option<(&[u8],&str)>,fingerprint:&str,doc:&Document)->HtmlExportContent {
+    if let Some(source)=source {return HtmlExportContent::Markdown(source.to_string());}
+    if let Some((bytes,original_fingerprint))=original && original_fingerprint==fingerprint && let Ok(source)=std::str::from_utf8(bytes) {return HtmlExportContent::Markdown(source.to_string());}
+    HtmlExportContent::Visual(Document {title:Default::default(),..doc.clone()})
+}
+
+#[cfg(test)]
+fn html_markdown_source(source:Option<&str>,original:Option<(&[u8],&str)>,fingerprint:&str,doc:&Document)->String {
+    match html_export_content(source,original,fingerprint,doc) {
+        HtmlExportContent::Markdown(source)=>source,
+        HtmlExportContent::Visual(doc)=>crate::markdown::source_export(&doc),
+    }
+}
+
+fn write_html_export(path:&std::path::Path,html:&str,source_path:Option<&std::path::Path>)->anyhow::Result<()> {
+    if source_path.is_some_and(|source|pureoffice_core::store::same_path(source,path)) {anyhow::bail!("HTML export destination is the source Markdown file");}
+    crate::store::write_atomic(path,html.as_bytes())
+}
 
 fn read_markdown(path: &std::path::Path) -> anyhow::Result<(Document, Vec<u8>)> {
     let bytes = std::fs::read(path)?;
@@ -369,6 +445,12 @@ fn read_markdown(path: &std::path::Path) -> anyhow::Result<(Document, Vec<u8>)> 
     if let Some(dir) = path.parent() { crate::transfer::resolve_images(&mut blocks, dir); }
     if blocks.is_empty() { blocks.push(crate::model::Block::text("")); }
     Ok((Document { blocks, ..Default::default() }, bytes))
+}
+
+fn markdown_visual_blocks(source:&str,source_path:Option<&std::path::Path>)->Vec<crate::model::Block> {
+    let mut blocks=crate::markdown::from_markdown(source);
+    if let Some(dir)=source_path.and_then(|path|path.parent()) { crate::transfer::resolve_images(&mut blocks,dir); }
+    blocks
 }
 
 fn ribbon() -> Ribbon<MdView> {
@@ -400,6 +482,7 @@ fn ribbon() -> Ribbon<MdView> {
             ]),
         ]),
         group("编辑", "Editing", "search", vec![Ctl::Big(C::new("md-find", "查找", "Find", "search", |v, w, cx| v.open_find(false,w,cx)).keys("⌘F"))]),
+        group("导出", "Export", "document", vec![Ctl::Big(C::new("md-export-html", "导出 HTML", "Export HTML", "document", |v, w, cx| v.export_html(w,cx)))]),
     ]);
     let insert = tab("md-insert", "插入", "Insert", vec![group("块", "Blocks", "add", vec![
         Ctl::Big(C::new("md-table", "表格", "Table", "table", |v, w, cx| v.slash(SlashKind::Table, w, cx))),
@@ -414,7 +497,7 @@ fn ribbon() -> Ribbon<MdView> {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_markdown, read_recovery};
+    use super::{html_export_content, html_markdown_source, markdown_visual_blocks, md_recovery_snapshot, read_markdown, read_recovery, recovery_source_path, ribbon, write_html_export, HtmlExportContent};
     use crate::editor::menus::SlashKind;
     #[test]
     fn markdown_file_keeps_matching_heading_and_original_bytes() {
@@ -440,8 +523,143 @@ mod tests {
         let source="\u{feff}# 标题\r\n\r\n[^1]: 原始脚注\r\n";
         let doc=crate::docxml::parse("<title></title>\n<image src=\"/isolated/assets/picture.png\"/>\n").unwrap();
         let bytes=serde_json::to_vec(&serde_json::json!({"document":crate::docxml::serialize(&doc),"source":source})).unwrap();
-        let (back,raw)=read_recovery(&bytes).unwrap();
+        let (back,raw,source_path)=read_recovery(&bytes).unwrap();
         assert_eq!(crate::docxml::serialize(&back),crate::docxml::serialize(&doc)); assert_eq!(raw.as_deref(),Some(source));
+        assert_eq!(source_path,None);
+        let legacy_path=std::path::PathBuf::from("/legacy/source.md");
+        assert_eq!(recovery_source_path(source_path,Some(legacy_path.clone())),Some(legacy_path));
         assert!(read_recovery(b"{\"document\":123}").is_err());
+    }
+
+    #[test]
+    fn markdown_recovery_keeps_source_base_across_repeated_roundtrips() {
+        let dir=std::env::temp_dir().join(format!("pureoffice-md-recovery-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path=dir.join("source.md");
+        std::fs::write(&source_path,b"# Original source\n").unwrap();
+        let doc=crate::model::Document {blocks:vec![crate::model::Block::text("Recovered")],..Default::default()};
+        let first=md_recovery_snapshot(crate::docxml::serialize(&doc),Some("# Original source\n".into()),Some(source_path.clone())).unwrap();
+        let (restored,source,path)=read_recovery(&first).unwrap();
+        let first_base=recovery_source_path(path,Some(source_path.clone()));
+        assert_eq!(first_base.as_deref(),Some(source_path.as_path()));
+
+        let second=md_recovery_snapshot(crate::docxml::serialize(&restored),source,first_base).unwrap();
+        let (restored_again,source_again,path_again)=read_recovery(&second).unwrap();
+        assert_eq!(crate::docxml::serialize(&restored_again),crate::docxml::serialize(&doc));
+        assert_eq!(source_again.as_deref(),Some("# Original source\n"));
+        let recovered_base=recovery_source_path(path_again,None);
+        assert_eq!(recovered_base.as_deref(),Some(source_path.as_path()));
+        assert_eq!(write_html_export(&source_path,"<!doctype html>",recovered_base.as_deref()).unwrap_err().to_string(),"HTML export destination is the source Markdown file");
+        assert_eq!(std::fs::read(&source_path).unwrap(),b"# Original source\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovered_markdown_images_resolve_before_visual_edit_and_html_export() {
+        let dir=std::env::temp_dir().join(format!("pureoffice-md-visual-{}",uuid::Uuid::new_v4()));
+        let image_dir=dir.join("images with spaces");
+        std::fs::create_dir_all(&image_dir).unwrap();
+        let source_path=dir.join("source.md");
+        let image_path=image_dir.join("image file.png");
+        std::fs::write(&source_path,b"# Recovery\n").unwrap();
+        std::fs::write(&image_path,b"image").unwrap();
+        let encoded=image_path.to_string_lossy().replace(' ',"%20");
+        let source=format!("# Recovery\n\n![]({encoded})\n");
+        let mut blocks=markdown_visual_blocks(&source,Some(&source_path));
+        let resolved=blocks.iter().find_map(|block|match &block.kind {
+            crate::model::BlockKind::Image {src,..}=>Some(src.as_str()),
+            _=>None,
+        }).unwrap();
+        assert_eq!(resolved,image_path.to_string_lossy().as_ref());
+        blocks.push(crate::model::Block::text("Edited after recovery"));
+        let doc=crate::model::Document {blocks,..Default::default()};
+        let html=crate::markdown::export_html_document(&doc,"Recovery",Some(&source_path));
+        let expected=format!("file://{}",image_path.to_string_lossy().replace(' ',"%20"));
+        assert!(html.contains(&format!("src=\"{expected}\"")),"{html}");
+        assert!(!html.contains("%2520"),"{html}");
+        assert!(html.contains("Edited after recovery"),"{html}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovered_file_urls_separate_uri_fragments_from_native_filename_chars() {
+        fn file_url(path:&std::path::Path)->String {
+            let path=path.to_string_lossy().replace('\\',"/");
+            let mut encoded=String::new();
+            for byte in path.bytes() {
+                if byte.is_ascii_alphanumeric()||matches!(byte,b'-'|b'.'|b'_'|b'~'|b'/'|b':') {encoded.push(char::from(byte));}
+                else {encoded.push_str(&format!("%{byte:02X}"));}
+            }
+            if encoded.as_bytes().get(1)==Some(&b':') {format!("file:///{encoded}")} else {format!("file://{encoded}")}
+        }
+        let dir=std::env::temp_dir().join(format!("pureoffice-md-file-url-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path=dir.join("source.md");
+        let image=dir.join("image.png");
+        let hash_image=dir.join("image#fragment.png");
+        let percent_image=dir.join("image%23.png");
+        std::fs::write(&source_path,b"").unwrap();
+        for path in [&image,&hash_image,&percent_image] {std::fs::write(path,b"image").unwrap();}
+        let image_url=format!("{}?download=1#view",file_url(&image));
+        let hash_url=file_url(&hash_image);
+        let percent_url=file_url(&percent_image);
+        let source=format!("![]({image_url})\n\n![]({hash_url})\n\n![]({percent_url})\n");
+        let blocks=markdown_visual_blocks(&source,Some(&source_path));
+        let resolved:Vec<_>=blocks.iter().filter_map(|block|match &block.kind {
+            crate::model::BlockKind::Image {src,..}=>Some(src.clone()),
+            _=>None,
+        }).collect();
+        assert_eq!(resolved,vec![
+            image.to_string_lossy().into_owned(),
+            hash_image.to_string_lossy().into_owned(),
+            percent_image.to_string_lossy().into_owned(),
+        ]);
+        let doc=crate::model::Document {blocks,..Default::default()};
+        let html=crate::markdown::export_html_document(&doc,"File URLs",Some(&source_path));
+        for path in [&image,&hash_image,&percent_image] {
+            assert!(html.contains(&format!("src=\"{}\"",file_url(path))),"{html}");
+        }
+        assert!(!html.contains("download=1"),"{html}");
+        assert!(!html.contains("#view"),"{html}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn html_export_uses_active_source_or_preserves_unchanged_markdown() {
+        let doc=crate::model::Document {title:crate::model::RichText::plain("Document title"),blocks:crate::markdown::from_markdown("# Edited\n\nText\n"),..Default::default()};
+        let fingerprint=crate::docxml::serialize(&doc);
+        assert_eq!(html_markdown_source(Some("# Unsaved source\n"),None,&fingerprint,&doc),"# Unsaved source\n");
+        assert_eq!(html_markdown_source(None,Some((b"# Original\r\n",&fingerprint)),&fingerprint,&doc),"# Original\r\n");
+        assert_eq!(html_markdown_source(None,Some((b"# Original\n","other")),&fingerprint,&doc),"# Edited\n\nText\n");
+        assert!(matches!(html_export_content(Some("# Unsaved source\n"),None,&fingerprint,&doc),HtmlExportContent::Markdown(_)));
+        assert!(matches!(html_export_content(None,Some((b"# Original\r\n",&fingerprint)),&fingerprint,&doc),HtmlExportContent::Markdown(_)));
+        assert!(matches!(html_export_content(None,Some((b"# Original\n","other")),&fingerprint,&doc),HtmlExportContent::Visual(_)));
+    }
+
+    #[test]
+    fn html_export_command_is_registered_for_search() {
+        assert!(ribbon().infos().iter().any(|command|command.id=="md-export-html"));
+    }
+
+    #[test]
+    fn html_export_write_failure_is_returned_without_replacing_destination() {
+        let dir=std::env::temp_dir().join(format!("pureoffice-md-html-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(write_html_export(&dir,"<!doctype html>",None).is_err());
+        assert!(dir.is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn html_export_refuses_source_alias_and_preserves_original_bytes() {
+        let dir=std::env::temp_dir().join(format!("pureoffice-md-html-source-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        let source=dir.join("source.md");
+        let alias=dir.join("nested/../source.md");
+        let original=b"# original markdown\r\n";
+        std::fs::write(&source,original).unwrap();
+        assert!(write_html_export(&alias,"<!doctype html>",Some(&source)).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(),original);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

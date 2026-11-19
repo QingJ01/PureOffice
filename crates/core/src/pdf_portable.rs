@@ -56,14 +56,42 @@ fn bold() -> Option<&'static Face> {
     .or_else(regular)
 }
 
+fn database()->&'static fontdb::Database {
+    static DB:OnceLock<fontdb::Database>=OnceLock::new();
+    DB.get_or_init(|| {let mut db=fontdb::Database::new();db.load_system_fonts();db})
+}
+
+fn face_data(id:fontdb::ID)->Option<(Arc<Vec<u8>>,u32)> {
+    static CACHE:OnceLock<Mutex<HashMap<fontdb::ID,(Arc<Vec<u8>>,u32)>>>=OnceLock::new();
+    let cache=CACHE.get_or_init(Default::default);
+    if let Ok(cache)=cache.lock() && let Some(data)=cache.get(&id) {return Some(data.clone());}
+    let loaded=database().with_face_data(id,|data,index|(Arc::new(data.to_vec()),index))?;
+    if let Ok(mut cache)=cache.lock() {cache.insert(id,loaded.clone());}
+    Some(loaded)
+}
+
+fn system_face_for_char(ch:char,span:&Span)->Option<Face> {
+    static CACHE:OnceLock<Mutex<HashMap<(char,bool,bool),Option<Face>>>>=OnceLock::new();
+    let cache=CACHE.get_or_init(Default::default);let key=(ch,span.bold,span.italic);
+    if let Ok(cache)=cache.lock() && let Some(face)=cache.get(&key) {return face.clone();}
+    let db=database();
+    let id=db.faces().find_map(|info|db.with_face_data(info.id,|data,index| {
+        let face=ttf_parser::Face::parse(data,index).ok()?;
+        face.glyph_index(ch).filter(|glyph|glyph.0!=0)?;
+        Some(info.id)
+    }).flatten());
+    let found=id.and_then(face_data).map(|(data,index)|Face {data,index,bold:span.bold,italic:span.italic});
+    if let Ok(mut cache)=cache.lock() {if cache.len()>=512 {cache.clear();}cache.insert(key,found.clone());}
+    found
+}
+
 fn face(span: &Span) -> Option<Face> {
     {
-        static DB:OnceLock<fontdb::Database>=OnceLock::new();
         static CACHE:OnceLock<Mutex<HashMap<(String,bool,bool),Option<Face>>>>=OnceLock::new();
         let key=(span.font.clone(),span.bold,span.italic);
         let cache=CACHE.get_or_init(Default::default);
         if let Ok(c)=cache.lock() && let Some(f)=c.get(&key) {return f.clone().or_else(||if span.bold {bold()} else {regular()}.cloned());}
-        let db=DB.get_or_init(|| {let mut db=fontdb::Database::new();db.load_system_fonts();db});
+        let db=database();
         let family=match span.font.as_str() {""|".SystemUIFont"=>if cfg!(target_os="macos") {fontdb::Family::Name(".SF NS")} else if cfg!(target_os="windows") {fontdb::Family::Name("Segoe UI")} else {fontdb::Family::SansSerif},".AppleSystemUIFontMonospaced"=>fontdb::Family::Monospace,name=>fontdb::Family::Name(name)};
         let found=db.query(&fontdb::Query {families:&[family],weight:if span.bold {fontdb::Weight::BOLD} else {fontdb::Weight::NORMAL},style:if span.italic {fontdb::Style::Italic} else {fontdb::Style::Normal},..Default::default()})
             .and_then(|id|db.with_face_data(id,|data,index|Face {data:Arc::new(data.to_vec()),index,bold:span.bold,italic:span.italic}));
@@ -76,21 +104,50 @@ fn face(span: &Span) -> Option<Face> {
 fn runs(span:&Span) -> Vec<(Face,&str)> {
     let Some(primary)=face(span) else {return vec![]};
     let fallback=if span.bold {bold()} else {regular()};
+    let system=face(&Span {text:String::new(),font:String::new(),size:span.size,bold:span.bold,italic:span.italic,color:span.color,bg:None,underline:false,strike:false});
     let parsed=ttf_parser::Face::parse(&primary.data,primary.index).ok();
-    let mut out:Vec<(Face,&str)>=vec![];let mut start=0;let mut previous=primary.clone();
+    let parsed_system=system.as_ref().and_then(|face|ttf_parser::Face::parse(&face.data,face.index).ok());
+    let parsed_fallback=fallback.and_then(|face|ttf_parser::Face::parse(&face.data,face.index).ok());
+    let mut out:Vec<(Face,&str)>=vec![];let mut dynamic=HashMap::new();let mut start=0;let mut previous=primary.clone();
     for (i,ch) in span.text.char_indices() {
-        let selected=if parsed.as_ref().is_some_and(|f|f.glyph_index(ch).is_some()) {&primary} else {fallback.unwrap_or(&primary)};
-        if i>start&&(!Arc::ptr_eq(&previous.data,&selected.data)||previous.index!=selected.index) {out.push((previous,&span.text[start..i]));start=i;}
+        let selected=if parsed.as_ref().is_some_and(|f|f.glyph_index(ch).is_some()) {&primary}
+            else if parsed_system.as_ref().is_some_and(|f|f.glyph_index(ch).is_some()) {system.as_ref().unwrap()}
+            else if parsed_fallback.as_ref().is_some_and(|f|f.glyph_index(ch).is_some()) {fallback.unwrap()}
+            else if ttf_parser::Face::parse(&previous.data,previous.index).ok().and_then(|f|f.glyph_index(ch)).is_some_and(|glyph|glyph.0!=0) {&previous}
+            else {dynamic.entry(ch).or_insert_with(||system_face_for_char(ch,span).unwrap_or_else(||primary.clone()))};
+        if i>start&&(!Arc::ptr_eq(&previous.data,&selected.data)||previous.index!=selected.index) {out.push((previous.clone(),&span.text[start..i]));start=i;}
         previous=selected.clone();
     }
     if start<span.text.len() {out.push((previous,&span.text[start..]));}out
 }
 
-pub(crate) fn outline_font() -> Option<(&'static [u8],u32)> {let f=bold()?; Some((&f.data,f.index))}
+pub(crate) fn outline_runs(font:&str,text:&str)->Vec<(Arc<Vec<u8>>,u32,String)> {
+    let span=Span {text:text.into(),font:font.into(),size:12.,bold:true,italic:false,color:crate::palette::Rgba {r:0,g:0,b:0,a:1.},bg:None,underline:false,strike:false};
+    runs(&span).into_iter().map(|(face,text)|(face.data,face.index,text.into())).collect()
+}
 
 fn variations(f:&Face,size:f32)->Vec<(ttf_parser::Tag,f32)> {
     let Ok(face)=ttf_parser::Face::parse(&f.data,f.index) else {return vec![]};
     face.variation_axes().into_iter().filter_map(|a| {let value=match &a.tag.to_bytes() {b"opsz"=>size,b"wght" if f.bold=>700.,b"ital" if f.italic=>1.,b"slnt" if f.italic=> -12.,_=>return None};Some((a.tag,value.clamp(a.min_value,a.max_value)))}).collect()
+}
+
+fn semantic_glyphs(face:&Face,text:&str)->Option<Vec<krilla::text::KrillaGlyph>> {
+    let parsed=ttf_parser::Face::parse(&face.data,face.index).ok()?;
+    if text.chars().all(|ch|parsed.glyph_index(ch).is_some_and(|g|g.0!=0)) {return None;}
+    let substitute=parsed.glyph_index('?')?;
+    Some(text.char_indices().map(|(i,ch)| {
+        let glyph=parsed.glyph_index(ch).filter(|g|g.0!=0).unwrap_or(substitute);
+        krilla::text::KrillaGlyph::new(krilla::text::GlyphId::new(glyph.0 as u32),parsed.glyph_hor_advance(glyph).unwrap_or(0) as f32/parsed.units_per_em() as f32,0.,0.,0.,i..i+ch.len_utf8(),None)
+    }).collect())
+}
+
+fn semantic_runs<'a>(span:&'a Span,mut selected:Vec<(Face,&'a str)>)->Vec<(Face,&'a str)> {
+    if selected.is_empty()&&span.color.a==0.&&!span.text.is_empty() {
+        static FONT:OnceLock<Face>=OnceLock::new();
+        let face=FONT.get_or_init(||Face {data:Arc::new(include_bytes!("../../../assets/fonts/katex/KaTeX_Main-Regular.ttf").to_vec()),index:0,bold:false,italic:false});
+        selected.push((face.clone(),&span.text));
+    }
+    selected
 }
 
 /// Advance width of `text` at `size` (pt).
@@ -140,6 +197,9 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                     if *w>0. && *h>0. && let Some(path)=rect_path(x*s,y*s,w*s,h*s) {
                         sf.push_clip_path(&path,&FillRule::NonZero); draw_items(sf,items,s); sf.pop();
                     }
+                }
+                Item::Opacity {alpha,items} => {
+                    if alpha.is_finite() {sf.push_opacity(NormalizedF32::new(alpha.clamp(0.,1.)).unwrap_or(NormalizedF32::ZERO));draw_items(sf,items,s);sf.pop();}
                 }
                 Item::ArtPath {layer} => {
                     if let Some(path)=art_path(layer,s) {
@@ -226,7 +286,7 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                     let top = y * s + if *line > 0. { (line * s - tallest * 1.2).max(0.) / 2. } else { 0. };
                     let base = top + tallest * 0.95;
                     for sp in spans {
-                        let resolved=runs(sp);
+                        let resolved=semantic_runs(sp,runs(sp));
                         let size = sp.size * s;
                         let wsp=resolved.iter().map(|(f,text)|width(f,text,sp.size)*s).sum::<f32>();
                         if let Some(bg) = sp.bg
@@ -242,7 +302,9 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                             if let Some(font) = Font::new_variable(krilla::Data::from(f.data.clone()), f.index,&coords) {
                                 sf.set_stroke(None);
                                 sf.set_fill(Some(Fill { paint: color(sp.color).into(),opacity:opacity(sp.color), ..Default::default() }));
-                                sf.draw_text(Point::from_xy(run_x, base), font, size, text, false, TextDirection::Auto);
+                                if let Some(glyphs)=if sp.color.a==0. {semantic_glyphs(&f,text)} else {None} {
+                                    sf.draw_glyphs(Point::from_xy(run_x,base),&glyphs,font,text,size,false);
+                                } else {sf.draw_text(Point::from_xy(run_x, base), font, size, text, false, TextDirection::Auto);}
                             }
                             run_x+=width(&f,text,sp.size)*s;
                         }
@@ -286,11 +348,38 @@ mod tests {
     use crate::pdf::PagePaint;
 
     #[test]
+    fn wordart_semantics_use_bundled_font_when_no_faces_resolve() {
+        let source="No fonts ? \u{0378}\u{10FFFD}";
+        let mut span=Span {text:source.into(),font:String::new(),size:16.,bold:false,italic:false,color:Rgba {r:0,g:0,b:0,a:0.},bg:None,underline:false,strike:false};
+        let selected=semantic_runs(&span,vec![]);assert_eq!(selected.len(),1);
+        let (face,text)=&selected[0];let glyphs=semantic_glyphs(face,text).unwrap();
+        let font=Font::new_variable(krilla::Data::from(face.data.clone()),face.index,&[]).unwrap();
+        let mut document=Document::new();let mut page=document.start_page_with(PageSettings::new(Size::from_wh(300.,80.).unwrap()));
+        let mut surface=page.surface();surface.set_fill(Some(Fill {paint:color(span.color).into(),opacity:opacity(span.color),..Default::default()}));
+        surface.draw_glyphs(Point::from_xy(5.,20.),&glyphs,font,text,16.,false);surface.finish();page.finish();
+        let parsed=pureoffice_pdf::Pdf::open(document.finish().unwrap()).unwrap();assert_eq!(parsed.text(0).trim(),source);
+        span.color.a=1.;assert!(semantic_runs(&span,vec![]).is_empty());
+    }
+
+    #[test]
     fn system_font_instances_keep_logical_advances_at_document_scales() {
         for name in ["",".SystemUIFont"] {for size in [13.,40.] {for bold in [false,true] {for scale in [0.75,1.,2.] {
             let mut run=Span {text:"Sheet556".into(),font:name.into(),size,bold,italic:false,color:crate::palette::hex(0),bg:None,underline:false,strike:false};let expected=text_width(std::slice::from_ref(&run))*scale;run.text.push('|');
             let doc=PdfDoc {w:800.,h:400.,scale,pages:vec![PagePaint {size:None,items:vec![Item::Text {x:10.,y:10.,w:700.,align:PdfAlign::Left,line:60.,spans:vec![run]}]}]};let pdf=pureoffice_pdf::Pdf::open(render(&doc).unwrap()).unwrap();let chars=pdf.chars(0);assert_eq!(chars.iter().map(|c|c.text.as_str()).collect::<String>(),"Sheet556|");let advance=chars.last().unwrap().x-chars[0].x;assert!((advance-expected).abs()<0.02,"{name} size {size} bold {bold} scale {scale}: {advance} != {expected}");
         }}}}
+    }
+
+    #[test]
+    fn cjk_primary_groups_arabic_system_fallback_as_one_run() {
+        let span=Span {text:"AمرحباZ".into(),font:"Noto Sans CJK SC".into(),size:16.,bold:false,italic:false,color:crate::palette::hex(0),bg:None,underline:false,strike:false};
+        let primary=face(&span).unwrap();let parsed=ttf_parser::Face::parse(&primary.data,primary.index).unwrap();
+        assert!("مرحبا".chars().all(|ch|parsed.glyph_index(ch).is_none_or(|glyph|glyph.0==0)));
+        let first=system_face_for_char('م',&span).unwrap();let second=system_face_for_char('ر',&span).unwrap();
+        assert!(Arc::ptr_eq(&first.data,&second.data));
+        let resolved=runs(&span);
+        assert_eq!(resolved.iter().map(|(_,text)|*text).collect::<String>(),span.text);
+        assert_eq!(resolved.len(),3);
+        assert_eq!(resolved.iter().filter(|(_,text)|*text=="مرحبا").count(),1);
     }
 
     #[test]

@@ -54,6 +54,7 @@ pub enum Error {
     UnsupportedDateSystem,
     InvalidDateSystem,
     Corrupt(String),
+    EditRejected(String),
     Encrypted,
 }
 
@@ -64,6 +65,7 @@ impl std::fmt::Display for Error {
             Error::UnsupportedDateSystem => f.write_str("unsupported workbook date system / 不支持的工作簿日期系统"),
             Error::InvalidDateSystem => f.write_str("invalid workbook date-system metadata / 工作簿日期系统元数据无效"),
             Error::Corrupt(e) => write!(f, "damaged spreadsheet: {e}"),
+            Error::EditRejected(e) => f.write_str(e),
             Error::Encrypted => write!(f, "the workbook is password protected"),
         }
     }
@@ -795,6 +797,13 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_display_distinguishes_rejected_edits_from_corruption() {
+        assert_eq!(Error::EditRejected("Unsafe chart edit".into()).to_string(),"Unsafe chart edit");
+        assert_eq!(Error::EditRejected(String::new()).to_string(),"");
+        assert_eq!(Error::Corrupt("Invalid chart XML".into()).to_string(),"damaged spreadsheet: Invalid chart XML");
+    }
 
     fn end_of_central_directory(bytes: &[u8]) -> usize {
         bytes.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap()

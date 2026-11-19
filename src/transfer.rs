@@ -21,6 +21,12 @@ pub struct ExportMd {
 
 const MARKDOWN_EXTS: [&str; 4] = ["md", "markdown", "mark", "txt"];
 
+pub(crate) fn import_warning_toast(warnings:&[String])->Option<String> {
+    let mut unique=Vec::new();
+    for warning in warnings {if !unique.contains(&warning.as_str()) {unique.push(warning.as_str());}}
+    (!unique.is_empty()).then(||unique.join("; "))
+}
+
 fn downloads() -> PathBuf {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads")).unwrap_or_default()
 }
@@ -122,10 +128,10 @@ pub(crate) fn resolve_images(blocks: &mut [Block], base: &Path) {
         if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
             continue;
         }
-        let path = match src.strip_prefix("file://") {
-            Some(p) => PathBuf::from(percent_decode(p)),
-            None => base.join(percent_decode(src)),
-        };
+        let path = if src.split_once(':').is_some_and(|(scheme,_)|scheme.eq_ignore_ascii_case("file")) {
+            let Some(path)=pureoffice_core::markdown::file_url_path(src) else {continue};
+            path
+        } else {base.join(percent_decode(src))};
         *src = path.to_string_lossy().to_string();
     }
 }
@@ -317,6 +323,7 @@ impl Workspace {
         }
         let mut last = None;
         let mut failed = false;
+        let mut warnings = Vec::new();
         for p in paths {
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
             let made = match ext.as_str() {
@@ -332,6 +339,7 @@ impl Workspace {
                             if !out.page.is_word_default() {
                                 self.store.set_page(&id, out.page)?;
                             }
+                            warnings.extend(out.warnings);
                             Ok(id)
                         })
                 }),
@@ -344,11 +352,12 @@ impl Workspace {
         }
         self.entries = self.store.list();
         self.sort();
-        if let Some(id) = last {
-            self.open(&id, window, cx);
-        }
+        let opened=last.is_some_and(|id|self.try_open(&id, window, cx));
         if failed {
-            self.show_toast_kind(ToastKind::Error, crate::settings::text("导入失败，请检查文件格式"), cx);
+            warnings.push(crate::settings::text("导入失败，请检查文件格式").into());
+        }
+        if (opened||failed)&&let Some(message)=import_warning_toast(&warnings) {
+            self.show_toast_kind(if failed {ToastKind::Error} else {ToastKind::Info}, &message, cx);
         }
         cx.notify();
     }
@@ -469,6 +478,13 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{BlockKind, markdown_document, percent_decode};
+
+    #[test]
+    fn import_warning_toast_deduplicates_and_joins_without_retaining_state() {
+        let warnings=vec!["first".into(),"second".into(),"first".into()];
+        for _ in 0..2 {assert_eq!(super::import_warning_toast(&warnings).as_deref(),Some("first; second"));}
+        assert!(super::import_warning_toast(&[]).is_none());
+    }
 
     #[test]
     fn imports_markdown_file() {
