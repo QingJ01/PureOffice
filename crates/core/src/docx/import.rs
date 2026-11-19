@@ -3747,7 +3747,7 @@ fn bg_name_for_export(hexv: &str, color: fn(&str) -> Option<crate::palette::Rgba
     })
 }
 
-fn is_code_font(font: &str) -> bool {
+pub(crate) fn is_code_font(font: &str) -> bool {
     let font = font.to_ascii_lowercase();
     font.contains("consol") || font.contains("courier") || font.contains("mono") || font.contains("menlo") || font.contains("cascadia")
 }

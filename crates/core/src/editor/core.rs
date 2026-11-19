@@ -158,10 +158,7 @@ fn marks_metadata_equal(left: &Marks, right: &Marks) -> bool {
 }
 
 fn tracked_run_format_reopenable(marks: &Marks) -> bool {
-    let font_supported = marks.font.as_ref().is_none_or(|font| {
-        let font = font.to_lowercase();
-        !font.trim().is_empty() && !font.contains("mono") && !font.contains("consolas") && !font.contains("courier")
-    });
+    let font_supported = marks.font.as_ref().is_none_or(|font| !font.trim().is_empty() && !crate::docx::import::is_code_font(font));
     let size_supported = marks.size.is_none_or(|size| {
         let half_points = size * 2.;
         size.is_finite() && (1. ..=400.).contains(&size) && half_points.is_finite() && (half_points - half_points.round()).abs() < 0.0001
@@ -6349,6 +6346,20 @@ mod tests {
     fn tracked_formatting_rejects_code_and_inline_object_revisions() {
         let inline = Inline { kind: InlineKind::Other { tag: "object".into() }, xml: "<object/>".into() };
         for (value, marks) in [("x", Marks { code: true, ..Default::default() }), ("\u{FFFC}", Marks { inline: Some(inline), ..Default::default() })] {
+    #[test]
+    fn pr18_finding2_code_font_guards_agree_with_reopen() {
+        let mut failures = vec![];
+        for font in ["Menlo", "Cascadia Code", "consol"] {
+            let mut c = tracked_doc(RichText::plain("x"), "Ada"); let id = c.doc.blocks[0].id; let before = c.doc.clone();
+            c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.font = Some(font.into()));
+            if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
+                let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default());
+                if let Err(error) = reopened { failures.push(format!("{font}: {error:?}")); }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
             let mut text = RichText::default();
             text.push(value, marks.clone());
             let mut c = tracked_doc(text.clone(), "Ada");
