@@ -174,6 +174,11 @@ fn supported_revision_path(stack: &[RevisionFrame]) -> bool {
     (path.as_slice() == body || path.as_slice() == cell) && stack.iter().all(|frame| frame.namespace == WORD_NS)
 }
 
+fn supported_row_revision_path(stack: &[RevisionFrame]) -> bool {
+    stack.iter().map(|frame| frame.raw.as_str()).eq(["w:document", "w:body", "w:tbl", "w:tr", "w:trPr"])
+        && stack.iter().all(|frame| frame.namespace == WORD_NS)
+}
+
 fn check_revision_wrapper_attributes(attrs: &[RevisionAttribute], part: &str) -> Result<(), ImportError> {
     let mut seen = HashSet::new();
     for attr in attrs {
@@ -359,6 +364,12 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
         return Err(revision_unsupported(part, "unmodeled formatting or structural revision"));
     }
     if is_revision_element(&frame.namespace, &frame.local) {
+        let row_marker = matches!(frame.raw.as_str(), "w:ins" | "w:del") && supported_row_revision_path(stack);
+        if row_marker {
+            if !is_main || !empty { return Err(revision_unsupported(part, "table row marker is not a canonical empty main-body trPr child")); }
+            check_revision_wrapper_attributes(&attrs, part)?;
+            return Ok(());
+        }
         let paragraph_mark = matches!(frame.local.as_str(), "ins" | "del") && stack.len() >= 5
             && stack[stack.len() - 2].raw == "w:pPr" && stack[stack.len() - 1].raw == "w:rPr"
             && supported_revision_path(&stack[..stack.len() - 2]);
@@ -717,14 +728,15 @@ impl FieldRevisionPreflight<'_> {
     fn table(&mut self, table: &El, parent: &FieldNamespaceScope) -> Result<(), ImportError> {
         let scope = parent.nested(table);
         let rows: Vec<_> = table.els("w:tr").collect();
-        if table_is_callout(table) {
+        let has_row_revisions = validate_row_revision_table(table)?;
+        if !has_row_revisions && table_is_callout(table) {
             if let Some(row) = rows.first() {
                 let row_scope = scope.nested(row);
                 if let Some(tc) = row.els("w:tc").next() { self.cell(tc, &row_scope)?; }
             }
             return Ok(());
         }
-        if table_is_borderless_grid(table) {
+        if !has_row_revisions && table_is_borderless_grid(table) {
             if let Some(row) = rows.first() {
                 let row_scope = scope.nested(row);
                 for tc in row.els("w:tc") { self.cell(tc, &row_scope)?; }
@@ -1039,6 +1051,73 @@ fn validate_revision_paragraph(p: &El, projected: &Para, imp: &Imp, part: &str) 
     if divider && projected.text.text.trim().is_empty() { return Err(unsupported("divider paragraphs discard their text")); }
     if ppr.and_then(|ppr| ppr.el("w:sectPr")).is_some() { return Err(unsupported("paragraph section breaks are not an ordinary text target")); }
     Ok(())
+}
+
+fn table_row_revision(tr: &El) -> Option<Tracked> {
+    let trpr = tr.el("w:trPr")?;
+    let (kind, marker) = if let Some(marker) = trpr.el("w:ins") {
+        (TrackKind::Ins, marker)
+    } else if let Some(marker) = trpr.el("w:del") {
+        (TrackKind::Del, marker)
+    } else {
+        return None;
+    };
+    Some(Tracked {
+        kind,
+        id: marker.attr("w:id").unwrap_or_default().to_string(),
+        author: marker.attr("w:author").unwrap_or_default().to_string(),
+        date: marker.attr("w:date").unwrap_or_default().to_string(),
+    })
+}
+
+fn validate_row_revision_table(table: &El) -> Result<bool, ImportError> {
+    let rows: Vec<_> = table.els("w:tr").collect();
+    let has_markers = rows.iter().any(|row| row.els("w:trPr").any(|props| props.el("w:ins").is_some() || props.el("w:del").is_some()));
+    if !has_markers { return Ok(false); }
+    fn canonical(element: &El) -> bool {
+        (!(is_wordprocessing_namespace(&element.namespace_uri) || element.name.starts_with("w:"))
+            || (element.namespace_uri == WORD_NS && element.name.starts_with("w:")))
+            && element.children.iter().filter_map(Node::el).all(canonical)
+    }
+    let revisions: Vec<_> = rows.iter().map(|row| table_row_revision(row)).collect();
+    let fail = |reason| revision_unsupported("word/document.xml", reason);
+    if !canonical(table) { return Err(fail("table row revisions require canonical Word namespaces throughout the table")); }
+    if rows.is_empty() || table.els("w:tblGrid").count() != 1 || table.els("w:tblPr").count() > 1 {
+        return Err(fail("table row revisions require one nonempty table grid"));
+    }
+    let grid_cols = table.el("w:tblGrid").map(|grid| grid.els("w:gridCol").count()).unwrap_or(0);
+    let ncols = grid_cols;
+    if ncols == 0 || rows.iter().any(|row| row.els("w:tc").count() != ncols) {
+        return Err(fail("table row revisions require a rectangular cell grid"));
+    }
+    let mut kind = None;
+    for (row, revision) in rows.iter().zip(&revisions) {
+        let trprs: Vec<_> = row.els("w:trPr").collect();
+        if trprs.len() > 1 { return Err(fail("table row has duplicate trPr elements")); }
+        if let Some(revision) = revision {
+            if trprs.len() != 1 || trprs[0].els("w:ins").count() + trprs[0].els("w:del").count() != 1
+                || trprs[0].els("w:tblHeader").next().is_some()
+                || trprs[0].children.iter().filter_map(Node::el).any(|child| !matches!(child.name.as_str(), "w:ins" | "w:del" | "w:tblHeader"))
+                || trprs[0].els("w:ins").chain(trprs[0].els("w:del")).any(|marker| !marker.children.is_empty())
+            {
+                return Err(fail("table row revision marker is not canonical or is on a header row"));
+            }
+            if kind.is_some_and(|kind| kind != revision.kind) {
+                return Err(fail("mixed table row insertion and deletion revisions are unsupported"));
+            }
+            kind = Some(revision.kind);
+        }
+        for cell in row.els("w:tc") {
+            if cell.els("w:tcPr").count() > 1 { return Err(fail("table row revisions do not support duplicate cell properties")); }
+            if cell.el("w:tcPr").is_some_and(|props| ["w:gridSpan", "w:vMerge", "w:hMerge"].iter().any(|name| props.el(name).is_some())) {
+                return Err(fail("table row revisions do not support merged cells"));
+            }
+        }
+    }
+    if revisions.iter().all(Option::is_some) {
+        return Err(fail("table row revisions require at least one unaffected baseline row"));
+    }
+    Ok(true)
 }
 
 fn table_is_borderless_grid(table: &El) -> bool {
@@ -3042,14 +3121,16 @@ impl Imp<'_> {
             ["top", "left", "bottom", "right"].iter().all(|s| b.el(s).is_some_and(|e| matches!(e.attr("w:val"), Some("none" | "nil"))))
         });
         let trs: Vec<&El> = t.els("w:tr").collect();
+        let row_revisions: Vec<Option<Tracked>> = trs.iter().map(|row| table_row_revision(row)).collect();
+        let has_row_revisions = row_revisions.iter().any(Option::is_some);
         // 1×1 bordered table = our callout export.
-        if trs.len() == 1 && ncols == 1 && !borderless
+        if !has_row_revisions && trs.len() == 1 && ncols == 1 && !borderless
             && let Some(b) = self.callout(trs[0])
         {
             return b;
         }
         // One borderless row with several columns = our 分栏 export.
-        if trs.len() == 1 && ncols > 1 && borderless {
+        if !has_row_revisions && trs.len() == 1 && ncols > 1 && borderless {
             let mut g = Block::new(BlockKind::Grid, RichText::default());
             let total: f32 = grid.iter().sum();
             for (i, tc) in trs[0].els("w:tc").enumerate() {
@@ -3114,7 +3195,7 @@ impl Imp<'_> {
                 header_rows += 1;
             }
         }
-        let mut table = Table { col_widths: if grid.is_empty() { vec![Table::DEFAULT_WIDTH; ncols] } else { grid }, col_aligns: vec![], header_rows, header_col: false, rows };
+        let mut table = Table { col_widths: if grid.is_empty() { vec![Table::DEFAULT_WIDTH; ncols] } else { grid }, col_aligns: vec![], header_rows, header_col: false, row_revisions, rows };
         table.repair();
         Block::new(BlockKind::Table(table), RichText::default())
     }
@@ -3783,6 +3864,132 @@ mod revision_import_preflight_tests {
         package.write()
     }
 
+    fn revision_row(marker: &str, text: &str) -> String {
+        let props = if marker.is_empty() { String::new() } else { format!("<w:trPr>{marker}</w:trPr>") };
+        format!("<w:tr>{props}<w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc></w:tr>")
+    }
+
+    fn revision_table(rows: &str) -> String {
+        format!("<w:tbl><w:tblGrid><w:gridCol w:w=\"1500\"/></w:tblGrid>{rows}</w:tbl>")
+    }
+
+    #[test]
+    fn table_row_revisions_import_metadata_and_preserving_round_trip_twice() {
+        let baseline = revision_row("", "baseline");
+        let first = revision_row("<w:ins w:author=\"Ada\" w:date=\"2026-02-03T04:06:00Z\"/>", "empty id");
+        let second = revision_row("<w:ins w:id=\"42\" w:author=\"Grace\" w:date=\"2026-02-03T04:06:01Z\"/>", "distinct id");
+        let mut bytes = related_docx("word/document.xml", &wml(&revision_table(&format!("{baseline}{first}{second}"))), &[]);
+        for _ in 0..3 {
+            let imported = import(&bytes, &ImportOptions::default()).unwrap();
+            let BlockKind::Table(table) = &imported.doc.blocks[0].kind else { panic!() };
+            assert_eq!(table.rows.len(), 3);
+            assert!(table.row_revisions[0].is_none());
+            assert_eq!(table.row_revisions[1].as_ref().unwrap(), &Tracked { kind: TrackKind::Ins, id: "".into(), author: "Ada".into(), date: "2026-02-03T04:06:00Z".into() });
+            assert_eq!(table.row_revisions[2].as_ref().unwrap().id, "42");
+            assert_eq!(table.rows[2][0].blocks[0].text.text, "distinct id");
+            let source = Package::read(&bytes).unwrap();
+            bytes = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap().bytes;
+            let package = Package::read(&bytes).unwrap();
+            let xml = std::str::from_utf8(package.get("word/document.xml").unwrap()).unwrap();
+            assert!(xml.contains("<w:trPr><w:ins"), "{xml}");
+        }
+    }
+
+    #[test]
+    fn table_row_revisions_reject_malformed_orphan_alias_and_unsupported_contexts() {
+        let baseline = revision_row("", "baseline");
+        let ins = "<w:ins w:id=\"42\"/>";
+        let marked = revision_row(ins, "inserted");
+        let mut bad = vec![
+            revision_table(&marked),
+            revision_table(&format!("{baseline}{}", revision_row("<w:ins/><w:del/>", "duplicate"))),
+            revision_table(&format!("{baseline}{}", revision_row("<w:ins><w:r/></w:ins>", "nonempty"))),
+            revision_table(&format!("{baseline}{}", revision_row("<w:tblHeader/><w:ins/>", "header"))),
+            revision_table(&format!("{baseline}{marked}{}", revision_row("<w:del/>", "mixed"))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:tc>", "<w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr>"))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:trPr>", "<w:trPr/><w:trPr>"))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:trPr><w:ins w:id=\"42\"/></w:trPr>", ins))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:ins", &format!("<q:ins xmlns:q=\"{WORD_NS}\"")))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:ins", "<w:ins xmlns:w=\"urn:wrong\""))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:tc>", "<w:tc><w:tcPr/><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr>"))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:p>", &format!("<q:p xmlns:q=\"{WORD_NS}\">" )).replace("</w:p>", "</q:p>"))),
+            revision_table(&format!("{baseline}{}", marked.replace("</w:tr>", &format!("<q:tc xmlns:q=\"{WORD_NS}\"><w:p/></q:tc></w:tr>")))),
+        ];
+        bad.push(format!("<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", revision_table(&format!("{baseline}{marked}"))));
+        bad.push(revision_table(&format!("{baseline}{marked}")).replace("<w:gridCol w:w=\"1500\"/>", "<w:gridCol w:w=\"1500\"/><w:gridCol w:w=\"1500\"/>"));
+        bad.push(revision_table(&format!("{baseline}{marked}")).replace("<w:tblGrid><w:gridCol w:w=\"1500\"/></w:tblGrid>", ""));
+        for body in bad {
+            assert!(import(&raw_docx(&wml(&body)), &ImportOptions::default()).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn tracked_table_row_local_operations_review_after_two_docx_saves() {
+        use crate::editor::core::{Core, ReviewKind};
+        use crate::editor::table_ops::{CellSel, CellSelKind};
+        for deleting in [false, true] { for accept in [false, true] {
+            let rows = (0..3).map(|row| revision_row("", &format!("row{row}"))).collect::<String>();
+            let mut bytes = related_docx("word/document.xml", &wml(&revision_table(&rows)), &[]);
+            let imported = import(&bytes, &ImportOptions::default()).unwrap();
+            let mut core = Core::new(imported.doc);
+            let table = core.doc.blocks[0].id;
+            core.set_tracking(true, "Ada");
+            if deleting {
+                core.select_cells(CellSel { table, anchor: (1, 0), head: (1, 0), kind: CellSelKind::Rows });
+                core.table_delete_selected();
+            } else { core.table_insert(table, false, 1); }
+            let marker = core.table(table).unwrap().row_revisions[1].as_ref().unwrap().clone();
+            for _ in 0..2 {
+                let source = Package::read(&bytes).unwrap();
+                bytes = export_preserving(&core.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap().bytes;
+                core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
+                let BlockKind::Table(table) = &core.doc.blocks[0].kind else { panic!() };
+                assert_eq!(table.row_revisions[1], Some(marker.clone()));
+                assert_eq!(table.rows[0][0].blocks[0].text.text, "row0");
+            }
+            assert!(core.review_by_id(ReviewKind::TableRow, &marker.id, accept));
+            let BlockKind::Table(table) = &core.doc.blocks[0].kind else { panic!() };
+            assert_eq!(table.rows.len(), match (deleting, accept) { (true, true) => 2, (false, true) => 4, _ => 3 });
+            assert!(!table.has_row_revisions());
+            let reopened = import(&export(&core.doc, &Options::default()).bytes, &ImportOptions::default()).unwrap();
+            assert!(!Core::new(reopened.doc).has_tracked());
+        } }
+    }
+
+    #[test]
+    fn table_row_revision_expansion_preserves_supplied_boundary_qa_fixture() {
+        use crate::editor::core::{Core, ReviewKind};
+        let original = include_bytes!("../../tests/fixtures/boundary-qa-original.docx");
+        let mut bytes = original.to_vec();
+        let mut doc = import(&bytes, &ImportOptions::default()).unwrap().doc;
+        let boundaries: Vec<_> = doc.blocks.iter().filter_map(|block| block.paragraph_mark.clone()).collect();
+        assert_eq!(boundaries.iter().map(|mark| mark.id.as_str()).collect::<Vec<_>>(), ["8101", "8102"]);
+        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None; 2], rows: vec![vec![TableCell::empty()], vec![TableCell::empty()]] };
+        let block = Block::new(BlockKind::Table(table), RichText::default());
+        let table = block.id;
+        doc.blocks.push(block);
+        let mut core = Core::new(doc);
+        core.set_tracking(true, "Row QA");
+        core.table_insert(table, false, 1);
+        let row_id = core.table(table).unwrap().row_revisions[1].as_ref().unwrap().id.clone();
+        for _ in 0..2 {
+            let source = Package::read(&bytes).unwrap();
+            bytes = export_preserving(&core.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap().bytes;
+            core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
+            assert_eq!(core.doc.blocks.iter().filter_map(|block| block.paragraph_mark.clone()).collect::<Vec<_>>(), boundaries);
+            assert!(core.doc.blocks.iter().any(|block| block.text.text == "BOUNDARY-QA-START"));
+            assert!(core.doc.blocks.iter().any(|block| block.text.text == "BOUNDARY-QA-END"));
+        }
+        assert!(core.review_by_id(ReviewKind::TableRow, &row_id, false));
+        assert_eq!(core.doc.blocks.iter().filter_map(|block| block.paragraph_mark.clone()).collect::<Vec<_>>(), boundaries);
+        assert!(core.review_by_id(ReviewKind::ParagraphMark, "8101", false));
+        assert!(core.doc.blocks.iter().any(|block| block.text.text == "INS-LEFT||INS-RIGHT"));
+        assert!(core.review_by_id(ReviewKind::ParagraphMark, "8102", true));
+        assert!(core.doc.blocks.iter().any(|block| block.text.text == "DEL-LEFT||DEL-RIGHT"));
+        assert!(core.undo());
+        assert!(core.doc.blocks.iter().any(|block| block.paragraph_mark.as_ref().is_some_and(|mark| mark.id == "8102")));
+    }
+
     fn related_docx(main_path: &str, main: &str, parts: &[(&str, &str, &str)]) -> Vec<u8> {
         let mut package = Package::new();
         package.put(main_path, main.as_bytes().to_vec(), None);
@@ -4014,7 +4221,7 @@ mod revision_import_preflight_tests {
             TokenLocation::Body => Document { blocks: vec![Block::text(text)], ..Default::default() },
             TokenLocation::Cell => {
                 let cell = TableCell { blocks: vec![Block::text(text)], ..TableCell::empty() };
-                let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![cell]] };
+                let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
                 Document { blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() }
             }
         }
