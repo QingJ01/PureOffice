@@ -78,10 +78,19 @@ fn sanitize<'a>(root: &'a AstNode<'a>, base: Option<&Url>, source:&str, local_ur
 }
 
 fn file_resource_url(value:&str,base:Option<&Url>)->Option<Url> {
-    if value.starts_with('#') || value.starts_with('?') {return None;}
-    if Path::new(value).is_absolute() {return Url::from_file_path(value).ok();}
-    if let Ok(url)=Url::parse(value) {return (url.scheme()=="file"&&local_file(&url)).then_some(url);}
-    base?.join(value).ok()
+    if value.starts_with('#') || value.starts_with('?') || network_path(value) {return None;}
+    let url=if Path::new(value).is_absolute() {absolute_file_url(value)?}
+    else if let Ok(url)=Url::parse(value) {if url.scheme()!="file" {return None;} url}
+    else {base?.join(value).ok()?};
+    local_file_reference(value,&url).then_some(url)
+}
+
+fn absolute_file_url(value:&str)->Option<Url> {
+    let path=if cfg!(windows) {value.replace('\\',"/")} else {value.to_string()};
+    let path=path.replace('#',"%23").replace('?',"%3F");
+    let uri=if path.as_bytes().get(1)==Some(&b':') {format!("file:///{path}")} else {format!("file://{path}")};
+    let path=Url::parse(&uri).ok()?.to_file_path().ok()?;
+    Url::from_file_path(path).ok()
 }
 
 fn file_marker(url:&Url,source:&str,local_urls:&mut Vec<(String,String)>)->String {
@@ -95,21 +104,21 @@ fn file_marker(url:&Url,source:&str,local_urls:&mut Vec<(String,String)>)->Strin
 
 fn safe_link(value: &str) -> bool {
     let value = value.trim();
-    if value.is_empty() || value.starts_with("//") || value.starts_with("\\\\") { return false; }
-    if Path::new(value).is_absolute() { return true; }
+    if value.is_empty() || network_path(value) { return false; }
+    if Path::new(value).is_absolute() { return absolute_file_url(value).is_some_and(|url|local_file(&url)); }
     match Url::parse(value) {
-        Ok(url) => matches!(url.scheme(), "http" | "https" | "mailto") || url.scheme() == "file" && local_file(&url),
+        Ok(url) => matches!(url.scheme(), "http" | "https" | "mailto") || url.scheme() == "file" && local_file_reference(value,&url),
         Err(_) => !value.chars().any(char::is_control),
     }
 }
 
 fn safe_image(value: &str) -> bool {
     let value = value.trim();
-    if value.starts_with("//") || value.starts_with("\\\\") { return false; }
-    if Path::new(value).is_absolute() { return true; }
+    if network_path(value) { return false; }
+    if Path::new(value).is_absolute() { return absolute_file_url(value).is_some_and(|url|local_file(&url)); }
     match Url::parse(value) {
         Ok(url) => match url.scheme() {
-            "file" => local_file(&url),
+            "file" => local_file_reference(value,&url),
             "data" => ["data:image/png;", "data:image/jpeg;", "data:image/gif;", "data:image/webp;", "data:image/bmp;", "data:image/avif;"].iter().any(|prefix| value.to_ascii_lowercase().starts_with(prefix)),
             _ => false,
         },
@@ -118,7 +127,17 @@ fn safe_image(value: &str) -> bool {
 }
 
 fn local_file(url: &Url) -> bool {
-    url.host_str().is_none_or(|host| host.eq_ignore_ascii_case("localhost")) && url.username().is_empty() && url.password().is_none()
+    if !url.host_str().is_none_or(|host| host.eq_ignore_ascii_case("localhost")) || !url.username().is_empty() || url.password().is_some() {return false;}
+    url.to_file_path().ok().is_some_and(|path|!network_path(&path.to_string_lossy()))
+}
+
+fn local_file_reference(value:&str,url:&Url)->bool {
+    let excess_slashes=value.split_once(':').filter(|(scheme,_)|scheme.eq_ignore_ascii_case("file")).is_some_and(|(_,path)|path.chars().take_while(|ch|matches!(ch,'/'|'\\')).count()>3);
+    !excess_slashes&&local_file(url)
+}
+
+fn network_path(value:&str)->bool {
+    value.chars().take_while(|ch|matches!(ch,'/'|'\\')).count()>1
 }
 
 fn escape_html(value: &str) -> String {
@@ -231,5 +250,19 @@ mod tests {
         assert!(!html.contains("src=\"//example.com"));
         assert!(!html.contains("https://example.com"));
         assert!(!html.contains("pureoffice.invalid"));
+    }
+
+    #[test]
+    fn rejects_hosted_and_network_file_references_inertly() {
+        let base=file_base(&std::env::temp_dir().join("source.md"));
+        for value in ["//example.invalid/share/image.png",r"\\example.invalid\share\image.png",r"\/example.invalid/share/image.png","file://example.invalid/share/image.png","file:////example.invalid/share/image.png","file:%5C%5Cexample.invalid%5Cshare%5Cimage.png"] {
+            assert!(!super::safe_link(value),"{value}");
+            assert!(!super::safe_image(value),"{value}");
+            assert!(super::file_resource_url(value,base.as_ref()).is_none(),"{value}");
+        }
+        let html=export_html("[hosted](file://example.invalid/share/doc) ![hosted](file://example.invalid/share/image.png)\n","Hosted",None);
+        assert!(html.contains("href=\"#\""),"{html}");
+        assert!(html.contains("src=\"data:image/gif;base64,"),"{html}");
+        assert!(!html.contains("example.invalid"),"{html}");
     }
 }
