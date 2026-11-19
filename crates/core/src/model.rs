@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use serde::{Deserialize, Serialize};
 
 use crate::page::PageSetup;
 
@@ -887,6 +888,40 @@ impl CellRange {
 
     pub fn contains(&self, r: usize, c: usize) -> bool {
         (self.top..=self.bottom).contains(&r) && (self.left..=self.right).contains(&c)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SectionBreak {
+    #[default]
+    NextPage,
+    NextColumn,
+    Continuous,
+    EvenPage,
+    OddPage,
+}
+
+impl SectionBreak {
+    pub fn is_next_page(&self) -> bool { *self == Self::NextPage }
+    pub fn from_ooxml(value: Option<&str>) -> Self {
+        match value {
+            Some("nextColumn") => Self::NextColumn,
+            Some("continuous") => Self::Continuous,
+            Some("evenPage") => Self::EvenPage,
+            Some("oddPage") => Self::OddPage,
+            _ => Self::NextPage,
+        }
+    }
+
+    pub fn ooxml(self) -> &'static str {
+        match self {
+            Self::NextPage => "nextPage",
+            Self::NextColumn => "nextColumn",
+            Self::Continuous => "continuous",
+            Self::EvenPage => "evenPage",
+            Self::OddPage => "oddPage",
+        }
     }
 }
 

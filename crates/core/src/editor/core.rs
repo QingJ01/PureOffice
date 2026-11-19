@@ -663,7 +663,7 @@ impl Core {
         let setup = if let Some(id) = section {
             let block = self.block_mut(id)?;
             match &mut block.kind {
-                BlockKind::Section { setup, raw } => { raw.clear(); setup.as_mut() }
+                BlockKind::Section { setup, raw, .. } => { raw.clear(); setup.as_mut() }
                 _ => return None,
             }
         } else { &mut self.page_state.setup };
@@ -1812,7 +1812,7 @@ impl Core {
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         if let Some(b) = self.block_mut(id)
-            && let BlockKind::Section { setup: s, raw } = &mut b.kind
+            && let BlockKind::Section { setup: s, raw, .. } = &mut b.kind
         {
             **s = setup;
             raw.clear();
@@ -4742,7 +4742,8 @@ mod tests {
 
     #[test]
     fn section_page_setup_is_noop_safe_and_preserves_global_page_state() {
-        let setup = PageSetup::default();
+        let mut setup = PageSetup::default();
+        setup.section_start = SectionBreak::Continuous;
         let section = Block::new(BlockKind::Section { setup: Box::new(setup.clone()), raw: "raw section properties".into() }, RichText::default());
         let section_id = section.id;
         let text = Block::text("body");
@@ -4760,10 +4761,11 @@ mod tests {
         changed.portrait = false;
         assert!(c.set_section_page(section_id, changed.clone()));
         assert_eq!(c.section_setup(section_id), Some(changed));
+        assert_eq!(c.section_setup(section_id).unwrap().section_start, SectionBreak::Continuous);
         assert!(matches!(&c.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw.is_empty()));
         assert_eq!(c.page_state(), &global);
         assert!(c.undo());
-        assert_eq!(c.section_setup(section_id), Some(PageSetup::default()));
+        assert_eq!(c.section_setup(section_id).unwrap().section_start, SectionBreak::Continuous);
         assert!(matches!(&c.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw == "raw section properties"));
         assert_eq!(c.page_state(), &global);
         assert!(c.redo());

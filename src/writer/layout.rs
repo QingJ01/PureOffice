@@ -12,7 +12,7 @@
 //! (possibly split) block, a line is a byte range inside that block's text.
 
 use super::images;
-use crate::model::{Align, Block, BlockId, BlockKind, Document};
+use crate::model::{Align, Block, BlockId, BlockKind, Document, SectionBreak};
 use crate::page::PageSetup;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -151,7 +151,9 @@ pub struct Page {
     pub note_title: Option<&'static str>,
     pub setup: PageSetup,
     pub section_end: Option<BlockId>,
+    pub section_ends: Vec<BlockId>,
     pub section_id: Option<BlockId>,
+    pub section_targets: Vec<Option<BlockId>>,
     pub content_w: f32,
     pub content_h: f32,
     /// Height used by the content on this page (for 超高块 overflow checks).
@@ -451,18 +453,92 @@ pub(super) fn cell_rich_child_count(block:&Block,lines:Option<&[Line]>)->usize {
     if block.text.spans().any(|(_,marks)|cell_equation_source(marks).is_some()) {1} else {lines.map_or(1,|lines|lines.len())}
 }
 
+struct SectionSegment {
+    blocks: Vec<Block>,
+    setup: PageSetup,
+    section_id: Option<BlockId>,
+    section_start: SectionBreak,
+}
+
+struct SectionFlow {
+    blocks: Vec<Block>,
+    setup: PageSetup,
+    section_targets: Vec<Option<BlockId>>,
+    section_ends: Vec<(BlockId, Option<BlockId>)>,
+    owners: std::collections::HashMap<BlockId, Option<BlockId>>,
+    setups: std::collections::HashMap<Option<BlockId>, PageSetup>,
+    last_section_id: Option<BlockId>,
+}
+
+fn collect_section_owners(block: &Block, owner: Option<BlockId>, owners: &mut std::collections::HashMap<BlockId, Option<BlockId>>) {
+    owners.insert(block.id, owner);
+    for child in &block.children { collect_section_owners(child, owner, owners); }
+    if let BlockKind::Table(table) = &block.kind {
+        for cell in table.rows.iter().flatten() {
+            for child in &cell.blocks { collect_section_owners(child, owner, owners); }
+        }
+    }
+}
+
+fn same_page_geometry(a: &PageSetup, b: &PageSetup) -> bool {
+    a.size_px() == b.size_px() && a.margins == b.margins
+}
+
+impl SectionFlow {
+    fn new(setup: PageSetup, segment: SectionSegment) -> Self {
+        let mut flow = Self {
+            blocks: vec![], setup, section_targets: vec![], section_ends: vec![],
+            owners: std::collections::HashMap::new(), setups: std::collections::HashMap::new(),
+            last_section_id: None,
+        };
+        flow.push(segment);
+        flow
+    }
+
+    fn push(&mut self, segment: SectionSegment) {
+        let after = segment.blocks.last().map(|block| block.id).or_else(|| self.blocks.last().map(|block| block.id));
+        if let Some(id) = segment.section_id { self.section_ends.push((id, after)); }
+        self.section_targets.push(segment.section_id);
+        self.setups.insert(segment.section_id, segment.setup);
+        for block in &segment.blocks { collect_section_owners(block, segment.section_id, &mut self.owners); }
+        self.blocks.extend(segment.blocks);
+        self.last_section_id = segment.section_id;
+    }
+}
+
+fn page_has_block(page: &Page, id: BlockId) -> bool {
+    page.bands.iter().flat_map(|band| &band.placements).any(|placed| placed.id == id)
+}
+
+fn add_section_end(page: &mut Page, id: BlockId) {
+    if !page.section_ends.contains(&id) { page.section_ends.push(id); }
+    page.section_end = Some(id);
+}
+
 /// Flow `doc` into pages for `setup`.
 pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     let mut segments = vec![];
     let mut blocks = vec![];
     for block in &doc.blocks {
         if let BlockKind::Section { setup, .. } = &block.kind {
-            segments.push((std::mem::take(&mut blocks), (**setup).clone(), Some(block.id)));
+            segments.push(SectionSegment { blocks: std::mem::take(&mut blocks), setup: (**setup).clone(), section_id: Some(block.id), section_start: setup.section_start });
         } else {
             blocks.push(block.clone());
         }
     }
-    segments.push((blocks, setup.clone(), None));
+    segments.push(SectionSegment { blocks, setup: setup.clone(), section_id: None, section_start: setup.section_start });
+
+    let mut flows: Vec<SectionFlow> = vec![];
+    for segment in segments {
+        if let Some(previous) = flows.last_mut()
+            && segment.section_start == SectionBreak::Continuous
+            && same_page_geometry(&previous.setup, &segment.setup)
+        {
+            previous.push(segment);
+        } else {
+            flows.push(SectionFlow::new(segment.setup.clone(), segment));
+        }
+    }
 
     let note_numbers = super::notes::note_numbers(doc);
     let mut counters = vec![0];
@@ -474,21 +550,46 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     let mut inlines = std::collections::HashMap::new();
     let mut table_rows = std::collections::HashMap::new();
     let mut endnotes = vec![];
-    for (blocks, section_setup, section_end) in segments {
-        if blocks.is_empty() {
-            pages.push(Page { setup: section_setup.clone(), section_end, section_id: section_end, content_w: section_setup.content_w(), content_h: section_setup.content_h(), ..Default::default() });
+    for flow in flows {
+        if flow.blocks.is_empty() {
+            let mut page = Page {
+                setup: flow.setups.get(&flow.last_section_id).cloned().unwrap_or_else(|| flow.setup.clone()),
+                section_id: flow.last_section_id, section_targets: flow.section_targets.clone(),
+                content_w: flow.setup.content_w(), content_h: flow.setup.content_h(), ..Default::default()
+            };
+            for (id, _) in &flow.section_ends { add_section_end(&mut page, *id); }
+            pages.push(page);
             continue;
         }
-        let segment_doc = Document { blocks, ..Default::default() };
-        let mut part = paginate_segment(&segment_doc, &section_setup, &mut *measure, &note_numbers, &mut counters, headings, &mut endnotes);
-        for page in &mut part.pages { page.section_id = section_end; }
-        if let (Some(section_end), Some(last)) = (section_end, part.pages.last_mut()) { last.section_end = Some(section_end); }
+        let segment_doc = Document { blocks: flow.blocks, ..Default::default() };
+        let mut part = paginate_segment(&segment_doc, &flow.setup, &mut *measure, &note_numbers, &mut counters, headings, &mut endnotes);
+        for page in &mut part.pages {
+            let mut targets = vec![];
+            for placed in page.bands.iter().flat_map(|band| &band.placements) {
+                if let Some(owner) = flow.owners.get(&placed.id)
+                    && !targets.contains(owner)
+                {
+                    targets.push(*owner);
+                }
+            }
+            if targets.is_empty() { targets = flow.section_targets.clone(); }
+            let owner = targets.last().copied().unwrap_or(flow.last_section_id);
+            page.section_targets = targets;
+            page.section_id = owner;
+            if let Some(section_setup) = flow.setups.get(&owner) {
+                page.setup = section_setup.clone();
+                page.content_w = section_setup.content_w();
+                page.content_h = section_setup.content_h();
+            }
+        }
+        for (id, after) in &flow.section_ends {
+            let page_ix = after.and_then(|block_id| part.pages.iter().rposition(|page| page_has_block(page, block_id)))
+                .unwrap_or_else(|| if after.is_none() { 0 } else { part.pages.len().saturating_sub(1) });
+            if let Some(page) = part.pages.get_mut(page_ix) { add_section_end(page, *id); }
+        }
         pages.extend(part.pages);
         inlines.extend(part.inlines);
         table_rows.extend(part.table_rows);
-    }
-    if pages.is_empty() {
-        pages.push(Page { setup: setup.clone(), content_w: setup.content_w(), content_h: setup.content_h(), ..Default::default() });
     }
     let endnotes = super::notes::remeasure_endnotes(endnotes, setup.content_w(), &mut *measure);
     super::notes::append_endnotes(&mut pages, endnotes, setup);
@@ -810,6 +911,38 @@ mod tests {
         assert_eq!(pages.pages[1].setup, next);
         assert_eq!(pages.pages[1].section_end, Some(doc.blocks[1].id));
         assert_eq!(pages.pages[2].setup, PageSetup::default());
+    }
+
+    #[test]
+    fn continuous_sections_share_page_only_when_geometry_matches() {
+        let section = Block::new(BlockKind::Section {
+            setup: Box::new(PageSetup::default()), raw: String::new(),
+        }, RichText::default());
+        let section_id = section.id;
+        let same = doc(vec![para("before"), section, para("after")]);
+        let mut continuous = PageSetup::default();
+        continuous.section_start = SectionBreak::Continuous;
+        let pages = paginate_est(&same, &continuous);
+        assert_eq!(pages.pages.len(), 1);
+        assert_eq!(pages.pages[0].section_end, Some(section_id));
+        assert!(pages.pages[0].section_targets.contains(&Some(section_id)));
+        assert!(pages.pages[0].section_targets.contains(&None));
+        assert!(pages.pages[0].bands.iter().flat_map(|band| &band.placements).all(|placed| placed.id != section_id));
+
+        let next_page = Block::new(BlockKind::Section {
+            setup: Box::new(PageSetup::default()), raw: String::new(),
+        }, RichText::default());
+        let pages = paginate_est(&doc(vec![para("before"), next_page, para("after")]), &PageSetup::default());
+        assert_eq!(pages.pages.len(), 2);
+
+        let mut changed = PageSetup::default();
+        changed.custom_paper_mm = Some((120., 180.));
+        changed.section_start = SectionBreak::Continuous;
+        let continuous_size_change = Block::new(BlockKind::Section {
+            setup: Box::new(changed), raw: String::new(),
+        }, RichText::default());
+        let pages = paginate_est(&doc(vec![para("before"), continuous_size_change, para("after")]), &PageSetup::default());
+        assert_eq!(pages.pages.len(), 2);
     }
 
     use super::*;

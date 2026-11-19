@@ -1348,7 +1348,7 @@ fn image_wrap(b: &Block) -> Option<crate::model::ImageWrap> {
 /// shared by the trailing section and Section blocks (task-30).
 fn sect_children(page: &crate::page::PageSetup) -> String {
     let s = page.sect_pr();
-    let mut out = String::new();
+    let mut out = format!("<w:type w:val=\"{}\"/>", page.section_start.ooxml());
     write!(out, "<w:pgSz w:w=\"{}\" w:h=\"{}\"{}/>", s.pg_w, s.pg_h, if page.portrait { "" } else { " w:orient=\"landscape\"" }).unwrap();
     write!(out, "<w:pgMar w:top=\"{}\" w:right=\"{}\" w:bottom=\"{}\" w:left=\"{}\" w:header=\"{}\" w:footer=\"{}\" w:gutter=\"0\"/>", s.top, s.right, s.bottom, s.left, s.header, s.footer).unwrap();
     out.push_str("<w:cols w:space=\"425\"/>");
@@ -2537,7 +2537,7 @@ mod tests {
         // Task-30: the earlier section survives as a Section block after
         // its last paragraph, carrying the parsed 12240×15840 setup.
         let sec = out.doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Section { .. })).expect("no Section block");
-        let BlockKind::Section { setup, raw } = &sec.kind else { unreachable!() };
+        let BlockKind::Section { setup, raw, .. } = &sec.kind else { unreachable!() };
         assert!(raw.contains("w:pgSz w:w=\"12240\""));
         assert!((setup.margins.top - crate::page::twips_to_px(100)).abs() < 0.1);
         // Last section wins: A4 defaults margins 1440 twips = 96px.
@@ -2580,6 +2580,42 @@ mod tests {
 
         let invalid = mk_docx(&[("word/document.xml", r#"<w:document xmlns:w="x"><w:body><w:p/><w:sectPr><w:pgSz w:w="0" w:h="10000"/></w:sectPr></w:body></w:document>"#)]);
         assert!(import(&invalid, &ImportOptions::default()).is_err());
+    }
+
+    #[test]
+    fn section_break_kind_survives_setup_edits_and_docx_round_trip() {
+        let mut setup = PageSetup::default();
+        setup.section_start = SectionBreak::Continuous;
+        let section = Block::new(BlockKind::Section {
+            setup: Box::new(setup), raw: String::new(),
+        }, RichText::default());
+        let doc = Document { blocks: vec![Block::text("before"), section, Block::text("after")], ..Default::default() };
+        let source = export(&doc, &Options::default()).bytes;
+        let imported = import(&source, &ImportOptions::default()).unwrap();
+        let id = imported.doc.blocks.iter().find(|block| matches!(block.kind, BlockKind::Section { .. })).unwrap().id;
+        let mut core = crate::editor::core::Core::new(imported.doc);
+        let mut setup = core.section_setup(id).unwrap();
+        setup.portrait = false;
+        assert!(core.set_section_page(id, setup));
+        assert_eq!(core.section_setup(id).unwrap().section_start, SectionBreak::Continuous);
+        let output = export(&core.doc, &Options::default()).bytes;
+        let round_trip = import(&output, &ImportOptions::default()).unwrap();
+        assert!(round_trip.doc.blocks.iter().any(|block| matches!(&block.kind, BlockKind::Section { setup, .. } if setup.section_start == SectionBreak::Continuous)));
+    }
+
+    #[test]
+    fn final_sectpr_type_starts_final_section_not_preceding_section() {
+        let bytes = mk_docx(&[("word/document.xml", r#"<w:document xmlns:w="x"><w:body>
+            <w:p><w:r><w:t>First</w:t></w:r></w:p>
+            <w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr><w:r><w:t>Second</w:t></w:r></w:p>
+            <w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+        </w:body></w:document>"#)]);
+        let imported = import(&bytes, &ImportOptions::default()).unwrap();
+        let section = imported.doc.blocks.iter().find_map(|block| match &block.kind {
+            BlockKind::Section { setup, .. } => Some(setup), _ => None,
+        }).unwrap();
+        assert_eq!(section.section_start, SectionBreak::NextPage);
+        assert_eq!(imported.page.section_start, SectionBreak::Continuous);
     }
 
     #[test]

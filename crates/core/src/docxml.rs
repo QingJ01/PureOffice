@@ -62,6 +62,20 @@ fn parse_dom(xml: &str) -> Result<Vec<Node>> {
     Ok(stack.pop().unwrap().children)
 }
 
+fn section_break_from_raw(raw: &str) -> Option<SectionBreak> {
+    fn find(nodes: &[Node]) -> Option<SectionBreak> {
+        for node in nodes {
+            let Node::El(element) = node else { continue };
+            if matches!(element.name.as_str(), "w:type" | "type") {
+                return Some(SectionBreak::from_ooxml(element.attr("w:val").or_else(|| element.attr("val"))));
+            }
+            if let Some(kind) = find(&element.children) { return Some(kind); }
+        }
+        None
+    }
+    find(&parse_dom(raw).ok()?)
+}
+
 fn name_of(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
@@ -281,6 +295,9 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
             };
             setup.validate_paper_size().map_err(anyhow::Error::msg)?;
             let mut raw = e.attr("sect").unwrap_or_default().to_string();
+            let section_start = e.attr("section-start").map(|value| SectionBreak::from_ooxml(Some(value)))
+                .or_else(|| section_break_from_raw(&raw)).unwrap_or_default();
+            setup.section_start = section_start;
             // The stored page-attr block regenerates `raw`; an imported
             // docx's `sect` attr is kept until set_section_page clears it.
             for c in &e.children {
@@ -1234,6 +1251,9 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             if let Some((w, h)) = setup.custom_paper_mm {
                 s.push_str(&format!(" paper-width-mm=\"{}\" paper-height-mm=\"{}\"", w, h));
             }
+            if !setup.section_start.is_next_page() {
+                s.push_str(&format!(" section-start=\"{}\"", setup.section_start.ooxml()));
+            }
             if !setup.portrait {
                 s.push_str(" portrait=\"false\"");
             }
@@ -1850,6 +1870,7 @@ mod tests {
         let mut setup = crate::page::PageSetup::default();
         setup.custom_paper_mm = Some((210.12345, 297.54321));
         setup.portrait = false;
+        setup.section_start = SectionBreak::Continuous;
         let doc = Document {
             blocks: vec![Block::new(BlockKind::Section { setup: Box::new(setup.clone()), raw: String::new() }, RichText::default())],
             ..Default::default()
@@ -1859,6 +1880,9 @@ mod tests {
         let round_trip = parse(&xml).unwrap();
         let BlockKind::Section { setup: round_trip_setup, .. } = &round_trip.blocks[0].kind else { panic!("section setup missing") };
         assert_eq!(round_trip_setup.custom_paper_mm, setup.custom_paper_mm);
+        assert!(xml.contains("section-start=\"continuous\""));
+        let BlockKind::Section { setup, .. } = &round_trip.blocks[0].kind else { panic!("section missing") };
+        assert_eq!(setup.section_start, SectionBreak::Continuous);
         assert_eq!(round_trip_setup.portrait, setup.portrait);
         assert_eq!((round_trip_setup.sect_pr().pg_w, round_trip_setup.sect_pr().pg_h), (setup.sect_pr().pg_w, setup.sect_pr().pg_h));
         for attr in ["paper-width-mm=\"0\"", "paper-height-mm=\"NaN\"", "paper-width-mm=\"40000000\""] {

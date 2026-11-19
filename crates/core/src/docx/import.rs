@@ -927,8 +927,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                     page = imp.sect_pr(sp, &z, &main)?;
                     // The body's trailing sectPr is the final `page`; earlier
                     // ones keep their raw XML both as API and as blocks.
-                    imp.extra_sections.push(serialize_el(sp));
-                    items.push(Item::Section { raw: serialize_el(sp), setup: page.clone() });
+                    let raw = serialize_el(sp);
+                    imp.extra_sections.push(raw.clone());
+                    items.push(Item::Section { raw, setup: page.clone() });
                 }
             }
             "w:tbl" => items.push(Item::Table(imp.table(el))),
@@ -2813,6 +2814,7 @@ impl Imp<'_> {
 
     fn sect_pr(&mut self, s: &El, z: &pureoffice_opc::Package, main: &str) -> Result<PageSetup, ImportError> {
         let mut page = PageSetup::default();
+        page.section_start = SectionBreak::from_ooxml(s.el("w:type").and_then(|kind| kind.attr("w:val")));
         if let Some(pg) = s.el("w:pgSz") {
             let (w, h) = (
                 pg.attr("w:w").and_then(|v| v.parse::<i32>().ok()).ok_or_else(|| ImportError::Unsupported("invalid page width".into()))?,

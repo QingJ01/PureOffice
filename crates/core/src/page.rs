@@ -7,6 +7,7 @@
 //! 1440 / 1800 twips — the same numbers PureOffice writes into `w:pgMar`.
 
 use serde::{Deserialize, Deserializer, Serialize};
+use crate::model::SectionBreak;
 
 /// 96 dpi: one inch is 1440 twips and 96 px.
 pub const TWIPS_PER_PX: f32 = 15.;
@@ -223,6 +224,8 @@ pub struct PageSetup {
     /// Custom portrait-base width and height in mm. `None` preserves legacy presets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_paper_mm: Option<(f32, f32)>,
+    #[serde(default, skip_serializing_if = "SectionBreak::is_next_page")]
+    pub section_start: SectionBreak,
     /// false: 横向 (width and height swap).
     pub portrait: bool,
     pub margins: Margins,
@@ -245,6 +248,7 @@ pub struct PageSetup {
 struct PageSetupSerde {
     paper: Paper,
     custom_paper_mm: Option<(f32, f32)>,
+    section_start: SectionBreak,
     portrait: bool,
     margins: Margins,
     header: HeaderFooter,
@@ -261,6 +265,7 @@ impl Default for PageSetupSerde {
         Self {
             paper: setup.paper,
             custom_paper_mm: setup.custom_paper_mm,
+            section_start: setup.section_start,
             portrait: setup.portrait,
             margins: setup.margins,
             header: setup.header,
@@ -283,6 +288,7 @@ impl<'de> Deserialize<'de> for PageSetup {
         let setup = Self {
             paper: value.paper,
             custom_paper_mm: value.custom_paper_mm,
+            section_start: value.section_start,
             portrait: value.portrait,
             margins: value.margins,
             header: value.header,
@@ -302,6 +308,7 @@ impl Default for PageSetup {
         PageSetup {
             paper: Paper::A4,
             custom_paper_mm: None,
+            section_start: SectionBreak::NextPage,
             portrait: true,
             margins: Margins::default(),
             header: HeaderFooter::default(),

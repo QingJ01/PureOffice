@@ -880,14 +880,16 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
     let setup = &page.setup;
     let (page_w, page_h) = setup.size_px();
     let m = setup.margins;
+    let header = if setup.even_odd && number % 2 == 0 { &setup.header_even } else { &setup.header };
+    let footer = if setup.even_odd && number % 2 == 0 { &setup.footer_even } else { &setup.footer };
     let mut sheet = div().relative().flex_none().w(px(page_w * zoom)).h(px(page_h * zoom)).bg(white()).shadow(theme::shadow_panel());
 
-    if let Some(section_id) = page.section_end {
+    for (section_ix, section_id) in page.section_ends.iter().copied().enumerate() {
         sheet = sheet.child(
             div()
                 .absolute()
                 .right(px(8. * zoom))
-                .bottom(px(4. * zoom))
+                .bottom(px((4. + section_ix as f32 * 28.) * zoom))
                 .px(px(6. * zoom))
                 .py(px(2. * zoom))
                 .rounded(px(3. * zoom))
@@ -912,10 +914,10 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
     if !title_page_blank {
         // M9: `text` may carry \n — paint one element per line and let the
         // band grow by line count (the footer grows upward).
-        let header_lines = setup.header.render_lines(number, total);
+        let header_lines = header.render_lines(number, total);
         if editing(false) {
-            let lines = setup.header.text.split('\n').count().max(1) as f32;
-            let raw = if setup.header.text.is_empty() { "页眉…".to_string() } else { setup.header.text.clone() };
+            let lines = header.text.split('\n').count().max(1) as f32;
+            let raw = if header.text.is_empty() { "页眉…".to_string() } else { header.text.clone() };
             sheet = sheet.child(
                 div()
                     .absolute()
@@ -946,11 +948,11 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
                     .children(header_lines),
             );
         }
-        let footer_lines = setup.footer.render_lines(number, total);
+        let footer_lines = footer.render_lines(number, total);
         let footer_n = footer_lines.len() as f32;
         if editing(true) {
-            let lines = setup.footer.text.split('\n').count().max(1) as f32;
-            let raw = if setup.footer.text.is_empty() { "页脚…".to_string() } else { setup.footer.text.clone() };
+            let lines = footer.text.split('\n').count().max(1) as f32;
+            let raw = if footer.text.is_empty() { "页脚…".to_string() } else { footer.text.clone() };
             sheet = sheet.child(
                 div()
                     .absolute()

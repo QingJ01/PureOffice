@@ -157,6 +157,7 @@ pub struct HfEdit {
     pub page: usize,
     pub footer: bool,
     pub section_id: Option<BlockId>,
+    pub slot: crate::editor::core::HeaderFooterSlot,
 }
 
 /// Structural table commands (context menu + keyboard).
@@ -637,8 +638,16 @@ impl WriterView {
     pub(crate) fn start_hf_edit(&mut self, page: usize, footer: bool, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::HeaderFooter, cx) { return; }
         self.core.break_coalescing();
-        let section_id = self.pages.pages.get(page).and_then(|page| page.section_id);
-        self.hf_edit = Some(HfEdit { page, footer, section_id });
+        let rendered = self.pages.pages.get(page);
+        let section_id = rendered.and_then(|page| page.section_id);
+        let even = rendered.is_some_and(|page_state| page_state.setup.even_odd && page % 2 == 1);
+        let slot = match (footer, even) {
+            (false, false) => crate::editor::core::HeaderFooterSlot::Header,
+            (false, true) => crate::editor::core::HeaderFooterSlot::HeaderEven,
+            (true, false) => crate::editor::core::HeaderFooterSlot::Footer,
+            (true, true) => crate::editor::core::HeaderFooterSlot::FooterEven,
+        };
+        self.hf_edit = Some(HfEdit { page, footer, section_id, slot });
         self.dragging = false;
         cx.notify();
     }
@@ -651,15 +660,13 @@ impl WriterView {
 
     fn hf_insert(&mut self, text: &str, cx: &mut Context<Self>) {
         let Some(hf) = self.hf_edit else { return };
-        let slot = if hf.footer { crate::editor::core::HeaderFooterSlot::Footer } else { crate::editor::core::HeaderFooterSlot::Header };
-        if self.core.insert_header_footer_text_for(hf.section_id, slot, text) { self.commit_hf(cx); }
+        if self.core.insert_header_footer_text_for(hf.section_id, hf.slot, text) { self.commit_hf(cx); }
         else { self.show_track_error(cx); }
     }
 
     fn hf_backspace(&mut self, cx: &mut Context<Self>) {
         let Some(hf) = self.hf_edit else { return };
-        let slot = if hf.footer { crate::editor::core::HeaderFooterSlot::Footer } else { crate::editor::core::HeaderFooterSlot::Header };
-        if self.core.delete_header_footer_text_for(hf.section_id, slot) { self.commit_hf(cx); }
+        if self.core.delete_header_footer_text_for(hf.section_id, hf.slot) { self.commit_hf(cx); }
         else { self.show_track_error(cx); }
     }
 
@@ -2826,7 +2833,7 @@ fn open_initial(cx: &mut Context<WriterView>) -> (Document, Option<PathBuf>, Pag
 fn section_page_state(doc: &Document) -> Vec<(crate::model::BlockId, PageSetup, String)> {
     let mut sections = vec![];
     doc.for_each_block(|block| {
-        if let BlockKind::Section { setup, raw } = &block.kind {
+        if let BlockKind::Section { setup, raw, .. } = &block.kind {
             sections.push((block.id, (**setup).clone(), raw.clone()));
         }
     });
