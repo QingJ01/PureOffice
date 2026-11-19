@@ -9,7 +9,7 @@ fn shape_at_path_mut<'a>(shapes:&'a mut [Shape],path:&[usize])->Option<&'a mut S
     let (&last,parents)=path.split_last()?;let mut list=shapes;for index in parents{list=&mut list.get_mut(*index)?.children;}list.get_mut(last)
 }
 
-fn shape_vec_at_path_mut<'a>(shapes:&'a mut Vec<Shape>,path:&[usize])->Option<&'a mut Vec<Shape>>{let mut list=shapes;for index in path{let group=list.get_mut(*index)?;group.invalidate_group_xml();list=&mut group.children;}Some(list)}
+fn shape_vec_at_path_mut<'a>(shapes:&'a mut Vec<Shape>,path:&[usize])->Result<&'a mut Vec<Shape>,String>{let mut list=shapes;for index in path{let group=list.get_mut(*index).ok_or_else(||"Copy target group no longer exists".to_string())?;group.invalidate_group_xml()?;list=&mut group.children;}Ok(list)}
 
 fn validate_chart_csv(text:&str)->Result<(),String>{
     let text=text.strip_prefix('\u{FEFF}').unwrap_or(text);
@@ -179,12 +179,12 @@ impl SlidesView {
         if self.editing{return;}let Some(index)=self.selected else{return;};let Some(source)=self.active_shape(index).cloned().filter(|s|s.smart_art.is_none()&&s.diagram_parts.is_some())else{return;};
         let result=if execute{self.pres.execute_foreign_layout_copy(self.current,&source)}else{self.pres.editable_cache_copy(self.current,&source)};
         let copy=match result{Ok(copy)=>copy,Err(error)=>{self.note=Some(if execute{format!("Unsupported foreign layout: {error}").into()}else{format!("Unsupported cached content: {error}").into()});cx.notify();return;}};
-        let id=copy.id;let mut candidate=self.pres.clone();let Some(slide)=candidate.slides.get_mut(self.current)else{self.note=Some("Slide no longer exists".into());cx.notify();return;};let path=self.group_stack.clone();let Some(shapes)=shape_vec_at_path_mut(&mut slide.shapes,&path)else{self.note=Some("Copy target group no longer exists".into());cx.notify();return;};if index>=shapes.len()||shapes[index].id!=source.id{self.note=Some("Copy target changed".into());cx.notify();return;}let insert=(index+1).min(shapes.len());shapes.insert(insert,copy.clone());slide.dirty=true;
+        let id=copy.id;let mut candidate=self.pres.clone();let Some(slide)=candidate.slides.get_mut(self.current)else{self.note=Some("Slide no longer exists".into());cx.notify();return;};let path=self.group_stack.clone();let shapes=match shape_vec_at_path_mut(&mut slide.shapes,&path){Ok(shapes)=>shapes,Err(error)=>{self.note=Some(format!("Copy cannot preserve imported content: {error}").into());cx.notify();return;}};if index>=shapes.len()||shapes[index].id!=source.id{self.note=Some("Copy target changed".into());cx.notify();return;}let insert=(index+1).min(shapes.len());shapes.insert(insert,copy.clone());slide.dirty=true;let prepared_shapes=slide.shapes.clone();
         let bytes=match candidate.save(){Ok(bytes)=>bytes,Err(error)=>{self.note=Some(format!("Copy is not save-valid: {error}").into());cx.notify();return;}};let reopened=match pureoffice_slides::Presentation::open(&bytes){Ok(p)=>p,Err(error)=>{self.note=Some(format!("Copy could not be reopened: {error}").into());cx.notify();return;}};
         fn find(shapes:&[Shape],id:u32)->Option<&Shape>{for shape in shapes{if shape.id==id{return Some(shape);}
             if let Some(found)=find(&shape.children,id){return Some(found);}}None}
         if reopened.slides.get(self.current).and_then(|s|find(&s.shapes,id)).is_none_or(|shape|shape.kind!=Kind::Group||shape.diagram_parts.is_some()||shape.smart_art.is_some()){self.note=Some("Validated copy did not remain an ordinary editable group".into());cx.notify();return;}
-        if self.active_vec_mut().is_none(){self.note=Some("Copy target group no longer exists".into());cx.notify();return;}self.checkpoint();let Some(shapes)=shape_vec_at_path_mut(&mut self.pres.slides[self.current].shapes,&path)else{self.note=Some("Copy target group no longer exists".into());cx.notify();return;};shapes.insert(insert,copy);self.set_sel(vec![insert]);self.changed(cx);
+        self.checkpoint();self.pres.slides[self.current].shapes=prepared_shapes;self.set_sel(vec![insert]);self.changed(cx);
     }
     pub fn diagram_hint(&self) -> SharedString {
         if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.diagram_parts.as_ref()).and_then(|p|p.foreign_text.as_ref()).is_some_and(|text|text.editable()) { return crate::settings::tr("外来图示仅安全编辑文字；结构和布局不可转换","Foreign diagrams support safe text editing only; structure and layout cannot be converted").into(); }
@@ -232,6 +232,17 @@ mod tests {
     }
 
     fn nested_foreign_fixture()->Presentation{let mut p=foreign_fixture();let foreign=p.slides[0].shapes.pop().unwrap();let mut outer=Shape::new(900,"Nested target","rect",(0,0,6096000,3657600));outer.kind=Kind::Group;outer.children.push(foreign);p.slides[0].shapes.push(outer);p}
+
+    #[gpui::test]
+    fn foreign_copy_preserves_imported_group_effects_and_sibling_fields(cx:&mut TestAppContext){
+        const EFFECT:&str=r#"<a:effectLst><a:glow rad="12700"><a:srgbClr val="FF0000"/></a:glow></a:effectLst>"#;
+        const SIBLING:&str=r#"<p:sp><p:nvSpPr><p:cNvPr id="901" name="Unrelated sibling"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="200" y="300"/><a:ext cx="400" cy="500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr><a:hlinkClick r:id="rIdSiblingLink"/></a:rPr><a:t>Linked text</a:t></a:r><a:fld id="{00000000-0000-0000-0000-000000000001}" type="slidenum"><a:rPr lang="en-US"/><a:t>7</a:t></a:fld></a:p></p:txBody></p:sp>"#;
+        for execute in [false,true]{for scaled in [false,true]{
+            let mut p=nested_foreign_fixture();p.slides[0].dirty=true;let mut pkg=pureoffice_opc::Package::read(&p.save().unwrap()).unwrap();let part=p.slides[0].part.clone();let mut xml=pkg.text(&part).unwrap().replace("</p:grpSpPr>",&format!("{EFFECT}</p:grpSpPr>")).replace("</p:grpSp>",&format!("{SIBLING}</p:grpSp>"));if scaled{xml=xml.replace(r#"<a:chOff x="0" y="0"/><a:chExt cx="6096000" cy="3657600"/>"#,r#"<a:chOff x="100" y="200"/><a:chExt cx="3048000" cy="1828800"/>"#);}pkg.put(&part,xml,None);let mut rels=pkg.rels(&part);rels.push(pureoffice_opc::Rel{id:"rIdSiblingLink".into(),kind:"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink".into(),target:"https://example.invalid/preserved".into(),external:true});pkg.set_rels(&part,&rels);let p=Presentation::open(&pkg.write()).unwrap();let group=p.slides[0].shapes.iter().position(|s|s.id==900).unwrap();let source=&p.slides[0].shapes[group].children[0];let frame=(source.x,source.y,source.w,source.h);
+            let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(p,None,"Preserved siblings".into(),window,cx));
+            cx.update(|window,app|view.update(app,|v,cx|{v.group_stack=vec![group];v.selected=Some(0);v.copy_foreign_smartart(execute,window,cx);assert_eq!(v.pres.slides[0].shapes[group].children.len(),3,"copy failed: {:?}",v.note);for _ in 0..2{let bytes=v.pres.save().unwrap();let reopened=Presentation::open(&bytes).unwrap();let xml=reopened.pkg.text(&part).unwrap();let sibling=if scaled{&SIBLING[SIBLING.find("<p:txBody>").unwrap()..SIBLING.find("</p:txBody>").unwrap()+11]}else{SIBLING};assert!(xml.contains(sibling),"unrelated hyperlink/field sibling was rewritten");assert!(xml.contains(EFFECT),"group effects were dropped");assert!(reopened.pkg.rels(&part).iter().any(|rel|rel.id=="rIdSiblingLink"&&rel.target=="https://example.invalid/preserved"&&rel.external));assert_eq!(reopened.slides[0].shapes[group].children.len(),3);let copy=&reopened.slides[0].shapes[group].children[1];assert!(copy.diagram_parts.is_none());assert_eq!((copy.x,copy.y,copy.w,copy.h),frame);v.pres=reopened;}}));
+        }}
+    }
 
     #[gpui::test]
     fn foreign_copy_inside_imported_group_survives_save_and_history(cx:&mut TestAppContext){

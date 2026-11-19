@@ -340,9 +340,24 @@ impl Shape {
         Ok(true)
     }
 
-    pub fn invalidate_group_xml(&mut self){
-        self.dirty=true;
-        if self.kind==Kind::Group&&self.diagram_parts.is_none(){self.raw.clear();for child in &mut self.children{child.invalidate_group_xml();}}
+    pub fn invalidate_group_xml(&mut self)->Result<(),String>{
+        fn normalize(shape:&mut Shape,frame_changed:bool)->Result<(),String>{
+            if shape.raw.is_empty(){shape.dirty=true;return Ok(());}
+            let group=shape.kind==Kind::Group&&shape.diagram_parts.is_none();
+            let root=parse(&shape.raw).ok_or_else(||"Cannot preserve malformed imported group XML".to_string())?;
+            let xfrm=if group{root.path(&["grpSpPr","xfrm"])}else{root.path(&["spPr","xfrm"]).or_else(||root.el("xfrm"))};
+            let identity=|x:&El|x.el("off").is_some_and(|e|e.int("x")==Some(shape.x)&&e.int("y")==Some(shape.y))&&x.el("ext").is_some_and(|e|e.int("cx")==Some(shape.w)&&e.int("cy")==Some(shape.h))&&x.el("chOff").is_some_and(|e|e.int("x")==Some(shape.x)&&e.int("y")==Some(shape.y))&&x.el("chExt").is_some_and(|e|e.int("cx")==Some(shape.w)&&e.int("cy")==Some(shape.h));
+            let changed=if group{!xfrm.is_some_and(identity)}else{frame_changed};
+            if changed{
+                let x=xfrm.ok_or_else(||"Cannot preserve imported child without a transform".to_string())?;
+                if x.attrs.iter().any(|(key,_)|!matches!(key.as_str(),"rot"|"flipH"|"flipV"))||x.kids.iter().any(|e|!matches!(e.local(),"off"|"ext"|"chOff"|"chExt")||e.attrs.iter().any(|(key,_)|!matches!(key.as_str(),"x"|"y"|"cx"|"cy"))){return Err("Cannot preserve unsupported imported group transform".into());}
+                let mut frame=xfrm_xml(shape);if group{frame=frame.replace("</a:xfrm>",&format!(r#"<a:chOff x="{}" y="{}"/><a:chExt cx="{}" cy="{}"/></a:xfrm>"#,shape.x,shape.y,shape.w.max(1),shape.h.max(1)));}else if root.local()=="graphicFrame"{frame=frame.replace("a:xfrm",&x.name);}
+                shape.raw.replace_range(x.span.0..x.span.1,&frame);
+                if group{for child in &mut shape.children{normalize(child,true)?;}}
+            }
+            if group{shape.dirty=true;group_children_xml(shape)?;}Ok(())
+        }
+        let mut next=self.clone();normalize(&mut next,false)?;*self=next;Ok(())
     }
 
     pub fn picture_crop(&self)->Option<[f32;4]> {
@@ -907,6 +922,7 @@ impl Presentation {
         fn validate_native(pkg:&Package,candidate:&mut Package,shapes:&[Shape])->Result<(),String>{
             let mut pending:Vec<_>=shapes.iter().collect();
             while let Some(shape)=pending.pop(){
+                if shape.dirty&&shape.kind==Kind::Group&&shape.diagram_parts.is_none()&&!shape.raw.is_empty(){group_children_xml(shape)?;}
                 if shape.kind==Kind::SmartArt&&shape.smart_art.is_none(){return Err("Native SmartArt is missing its model".into());}
                 if let Some(art)=&shape.smart_art{if shape.kind!=Kind::SmartArt{return Err("SmartArt model is attached to a non-SmartArt shape".into());}art.validate()?;let parts=shape.diagram_parts.as_ref().ok_or_else(||"Native SmartArt is missing its diagram parts".to_string())?;if !smartart_ooxml::valid_parts(pkg,parts){return Err("Native SmartArt diagram parts are invalid or incomplete".into());}let existing=smartart_ooxml::model(pkg,parts).ok_or_else(||"Native SmartArt diagram parts are invalid or incomplete".to_string())?;if existing!=*art{smartart_ooxml::prepare_write(candidate,parts,art,shape.w,shape.h)?;}}
                 pending.extend(shape.children.iter());
@@ -1679,12 +1695,34 @@ fn sppr_xml(s: &Shape) -> String {
     format!("<p:spPr>{}{geom}{fill}{ln}{eff}</p:spPr>", xfrm_xml(s))
 }
 
+fn group_children_xml(s:&Shape)->Result<String,String>{
+    let root=parse(&s.raw).filter(|e|e.local()=="grpSp").ok_or_else(||"Cannot preserve imported group wrapper".to_string())?;
+    let mut slots=Vec::new();let mut ids=HashSet::new();
+    for child in &root.kids{if matches!(child.local(),"sp"|"grpSp"|"graphicFrame"|"pic"|"cxnSp"|"AlternateContent"|"contentPart"){
+        let id=child.find("cNvPr").and_then(|e|e.int("id")).and_then(|id|u32::try_from(id).ok()).ok_or_else(||"Cannot preserve imported group child identity".to_string())?;
+        if !ids.insert(id){return Err("Cannot preserve duplicate imported group child IDs".into());}slots.push((id,child.span));
+    }}
+    let mut edits=Vec::new();let mut pending=String::new();let mut seen=HashSet::new();let mut previous=None;
+    for child in &s.children{
+        if !seen.insert(child.id){return Err("Cannot preserve duplicate group child IDs".into());}
+        if let Some(index)=slots.iter().position(|(id,_)|*id==child.id){
+            if previous.is_some_and(|old|old>=index){return Err("Cannot preserve reordered imported group children".into());}previous=Some(index);let span=slots[index].1;
+            if !pending.is_empty(){edits.push(((span.0,span.0),std::mem::take(&mut pending)));}edits.push((span,shape_xml(child)));
+        }else{if !child.raw.is_empty(){return Err("Cannot preserve unmapped imported group child".into());}pending.push_str(&shape_xml(child));}
+    }
+    if slots.iter().any(|(id,_)|!seen.contains(id)){return Err("Cannot preserve an unrepresented imported group child".into());}
+    if !pending.is_empty(){let end=slots.last().map(|(_,span)|span.1).or_else(||root.el("grpSpPr").map(|e|e.span.1)).ok_or_else(||"Cannot preserve empty imported group properties".to_string())?;edits.push(((end,end),pending));}
+    edits.sort_by_key(|(span,_)|*span);let mut out=String::new();let mut pos=0;for ((a,b),xml) in edits{out.push_str(&s.raw[pos..a]);out.push_str(&xml);pos=b;}out.push_str(&s.raw[pos..]);Ok(out)
+}
+
 /// A shape's XML: the original when untouched; otherwise the original with
 /// its frame and text replaced, or a fresh element for new shapes.
 fn shape_xml(s: &Shape) -> String {
     if !s.dirty && !s.raw.is_empty() {
         return s.raw.clone();
     }
+    if s.kind==Kind::Group&&s.diagram_parts.is_none()&&!s.raw.is_empty()
+        && let Ok(xml)=group_children_xml(s){return xml;}
     if !s.raw.is_empty() && s.kind!=Kind::Table
         && let Some(e) = parse(&s.raw)
     {

@@ -18,10 +18,18 @@ const IDS: [&str; 4] = [
 
 #[test]
 fn foreign_copy_dirty_imported_group_keeps_child_frame(){
-    let mut p=Presentation::new();let mut group=Shape::new(900,"Imported parent","rect",(100,200,2000,3000));group.kind=Kind::Group;group.children.push(Shape::new(901,"Child","rect",(200,300,100,100)));p.slides[0].shapes.push(group);p.slides[0].dirty=true;let bytes=p.save().unwrap();let mut pkg=Package::read(&bytes).unwrap();let part=p.slides[0].part.clone();let xml=pkg.text(&part).unwrap();let changed=xml.replace(r#"<a:chOff x="100" y="200"/><a:chExt cx="2000" cy="3000"/>"#,r#"<a:chOff x="0" y="0"/><a:chExt cx="1000" cy="1000"/>"#);assert_ne!(xml,changed);pkg.put(&part,changed,Some("application/vnd.openxmlformats-officedocument.presentationml.slide+xml"));let mut p=Presentation::open(&pkg.write()).unwrap();let group=p.slides[0].shapes.iter_mut().find(|s|s.id==900).unwrap();group.invalidate_group_xml();p.slides[0].dirty=true;
+    let mut p=Presentation::new();let mut group=Shape::new(900,"Imported parent","rect",(100,200,2000,3000));group.kind=Kind::Group;group.children.push(Shape::new(901,"Child","rect",(200,300,100,100)));p.slides[0].shapes.push(group);p.slides[0].dirty=true;let bytes=p.save().unwrap();let mut pkg=Package::read(&bytes).unwrap();let part=p.slides[0].part.clone();let xml=pkg.text(&part).unwrap();let changed=xml.replace(r#"<a:chOff x="100" y="200"/><a:chExt cx="2000" cy="3000"/>"#,r#"<a:chOff x="0" y="0"/><a:chExt cx="1000" cy="1000"/>"#);assert_ne!(xml,changed);pkg.put(&part,changed,Some("application/vnd.openxmlformats-officedocument.presentationml.slide+xml"));let mut p=Presentation::open(&pkg.write()).unwrap();let group=p.slides[0].shapes.iter_mut().find(|s|s.id==900).unwrap();group.invalidate_group_xml().unwrap();p.slides[0].dirty=true;
     for _ in 0..2{p=Presentation::open(&p.save().unwrap()).unwrap();let child=&p.slides[0].shapes.iter().find(|s|s.id==900).unwrap().children[0];assert_eq!((child.x,child.y,child.w,child.h),(500,1100,200,300));}
 }
 const DGM: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+
+#[test]
+fn foreign_copy_group_preservation_is_empty_safe_and_rejects_loss_atomically(){
+    let mut group=Shape::new(900,"Group","rect",(0,0,1000,1000));group.kind=Kind::Group;group.raw=shape_xml(&group);group.dirty=false;let raw=group.raw.clone();group.invalidate_group_xml().unwrap();assert_eq!(shape_xml(&group),raw);
+    let mut child=Shape::new(901,"Sibling","rect",(10,20,30,40));child.raw=shape_xml(&child);child.dirty=false;group.children.push(child);group.raw.clear();group.raw=shape_xml(&group);group.dirty=false;
+    let mut missing=group.clone();missing.children.clear();let before=format!("{missing:?}");assert!(missing.invalidate_group_xml().unwrap_err().contains("unrepresented"));assert_eq!(format!("{missing:?}"),before);
+    group.raw=group.raw.replacen("<a:xfrm>","<a:xfrm unsupported=\"1\">",1).replacen(r#"<a:chExt cx="1000" cy="1000"/>"#,r#"<a:chExt cx="500" cy="500"/>"#,1);let before=format!("{group:?}");assert!(group.invalidate_group_xml().unwrap_err().contains("unsupported imported group transform"));assert_eq!(format!("{group:?}"),before);
+}
 
 #[test]
 fn foreign_cache_copy_maps_all_nested_group_frames(){
