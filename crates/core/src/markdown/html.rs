@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 const CSP: &str = "default-src 'none'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; img-src file: data:; style-src 'unsafe-inline'";
 const BLOCKED_IMAGE: &str = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+const TABLE_CSS: &str = "table{border-collapse:collapse;display:block;max-width:100%;overflow:auto}\nth,td{border:1px solid color-mix(in srgb,CanvasText 28%,transparent);padding:.45em .75em;text-align:left}\nth[align=\"center\"],td[align=\"center\"]{text-align:center}\nth[align=\"right\"],td[align=\"right\"]{text-align:right}";
 
 pub fn export_html(source: &str, title: &str, source_path: Option<&Path>) -> String {
     export_html_with_marker(source,title,source_path,None)
@@ -30,7 +31,7 @@ fn export_html_with_marker(source:&str,title:&str,source_path:Option<&Path>,brea
     let root = comrak::parse_document(&arena, source, &options);
     let base_url = source_path.and_then(file_base);
     let mut local_urls=Vec::new();
-    sanitize(root, base_url.as_ref(), source, &mut local_urls);
+    sanitize(root, base_url.as_ref(), source, break_marker, &mut local_urls);
     let mut rendered = Vec::new();
     let _ = comrak::format_html(root, &options, &mut rendered);
     let mut body = String::from_utf8_lossy(&rendered).into_owned();
@@ -39,8 +40,7 @@ fn export_html_with_marker(source:&str,title:&str,source_path:Option<&Path>,brea
             body=body.replace(&format!("{attribute}=\"{marker}\""),&format!("{attribute}=\"{}\"",escape_html(&url)));
         }
     }
-    if let Some(marker)=break_marker {body=body.replace(marker,"<br>");}
-    format!("<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\n<title>{}</title>\n<style>\n:root{{color-scheme:light dark;color:CanvasText;background:Canvas;font-family:system-ui,-apple-system,\"Segoe UI\",\"Noto Sans CJK SC\",\"Noto Sans CJK JP\",sans-serif;line-height:1.7}}\nbody{{margin:0 auto;padding:clamp(20px,5vw,56px);max-width:900px;overflow-wrap:anywhere}}\nmain{{min-width:0}}\nh1,h2,h3,h4,h5,h6{{line-height:1.25;margin:1.6em 0 .65em}}\nh1{{font-size:2.1em;border-bottom:1px solid color-mix(in srgb,CanvasText 24%,transparent);padding-bottom:.3em}}\np,ul,ol,blockquote,table,pre{{margin:1em 0}}\nblockquote{{border-left:3px solid color-mix(in srgb,CanvasText 38%,transparent);margin-left:0;padding:.1em 1em;color:inherit;opacity:.85}}\ncode,pre{{font-family:ui-monospace,SFMono-Regular,Consolas,\"Liberation Mono\",monospace}}\ncode{{background:color-mix(in srgb,CanvasText 10%,Canvas);border-radius:4px;padding:.12em .35em}}\npre{{overflow:auto;padding:1em;border-radius:8px;background:color-mix(in srgb,CanvasText 10%,Canvas)}}\npre code{{background:none;padding:0}}\ntable{{border-collapse:collapse;display:block;max-width:100%;overflow:auto}}\nth,td{{border:1px solid color-mix(in srgb,CanvasText 28%,transparent);padding:.45em .75em;text-align:left}}\nth[align=\"center\"],td[align=\"center\"]{{text-align:center}}\nth[align=\"right\"],td[align=\"right\"]{{text-align:right}}\nimg{{max-width:100%;height:auto}}\nhr{{border:0;border-top:1px solid color-mix(in srgb,CanvasText 28%,transparent);margin:2em 0}}\na{{color:inherit;text-underline-offset:.16em}}\n</style>\n</head>\n<body><main>\n{body}\n</main></body>\n</html>\n", escape_html(title), body = body)
+    format!("<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\n<title>{}</title>\n<style>\n:root{{color-scheme:light dark;color:CanvasText;background:Canvas;font-family:system-ui,-apple-system,\"Segoe UI\",\"Noto Sans CJK SC\",\"Noto Sans CJK JP\",sans-serif;line-height:1.7}}\nbody{{margin:0 auto;padding:clamp(20px,5vw,56px);max-width:900px;overflow-wrap:anywhere}}\nmain{{min-width:0}}\nh1,h2,h3,h4,h5,h6{{line-height:1.25;margin:1.6em 0 .65em}}\nh1{{font-size:2.1em;border-bottom:1px solid color-mix(in srgb,CanvasText 24%,transparent);padding-bottom:.3em}}\np,ul,ol,blockquote,table,pre{{margin:1em 0}}\nblockquote{{border-left:3px solid color-mix(in srgb,CanvasText 38%,transparent);margin-left:0;padding:.1em 1em;color:inherit;opacity:.85}}\ncode,pre{{font-family:ui-monospace,SFMono-Regular,Consolas,\"Liberation Mono\",monospace}}\ncode{{background:color-mix(in srgb,CanvasText 10%,Canvas);border-radius:4px;padding:.12em .35em}}\npre{{overflow:auto;padding:1em;border-radius:8px;background:color-mix(in srgb,CanvasText 10%,Canvas)}}\npre code{{background:none;padding:0}}\n{TABLE_CSS}\nimg{{max-width:100%;height:auto}}\nhr{{border:0;border-top:1px solid color-mix(in srgb,CanvasText 28%,transparent);margin:2em 0}}\na{{color:inherit;text-underline-offset:.16em}}\n</style>\n</head>\n<body><main>\n{body}\n</main></body>\n</html>\n", escape_html(title), body = body)
 }
 
 fn file_base(path: &Path) -> Option<Url> {
@@ -50,7 +50,7 @@ fn file_base(path: &Path) -> Option<Url> {
     Some(url)
 }
 
-fn sanitize<'a>(root: &'a AstNode<'a>, base: Option<&Url>, source:&str, local_urls:&mut Vec<(String,String)>) {
+fn sanitize<'a>(root: &'a AstNode<'a>, base: Option<&Url>, source:&str, break_marker:Option<&str>, local_urls:&mut Vec<(String,String)>) {
     let mut nodes = vec![root];
     while let Some(node) = nodes.pop() {
         nodes.extend(node.children());
@@ -58,6 +58,7 @@ fn sanitize<'a>(root: &'a AstNode<'a>, base: Option<&Url>, source:&str, local_ur
             let data = node.data.borrow();
             match &data.value {
                 NodeValue::HtmlBlock(block) => Some(NodeValue::Text(block.literal.clone())),
+                NodeValue::HtmlInline(html) if break_marker==Some(html.as_str()) => Some(NodeValue::LineBreak),
                 NodeValue::HtmlInline(html) => Some(NodeValue::Text(html.clone())),
                 NodeValue::Image(link) if safe_data_image(&link.url) => None,
                 NodeValue::Image(link) if !safe_image(&link.url) => {
@@ -335,17 +336,40 @@ mod tests {
             raw
         ],..Default::default()};
         let html=crate::markdown::export_html_document(&doc,"Breaks",None);
-        assert!(html.contains("<br>first<br><br>second<br>"),"{html}");
-        assert!(html.contains("<code>one</code><br><code>two</code>"),"{html}");
-        assert!(html.contains("<code>cell one</code><br><code>cell two</code>"),"{html}");
+        assert_eq!(html.matches("<br").count(),7,"{html}");
+        let paragraph=html.split("<p>").nth(1).unwrap().split("</p>").next().unwrap();
+        let normalized:String=paragraph.chars().filter(|ch|!ch.is_whitespace()).collect();
+        assert!(normalized.starts_with("<br/>first<br/><br/>second<br/>"),"{html}");
+        assert!(html.contains("<code>one</code><br"),"{html}");
+        assert!(html.contains("<code>two</code>"),"{html}");
+        assert!(html.contains("<code>cell one</code><br"),"{html}");
+        assert!(html.contains("<code>cell two</code>"),"{html}");
         assert!(html.contains("href=\"https://example.invalid/resource\""),"{html}");
         assert!(html.contains("fenced\ncode"),"{html}");
         assert!(!html.contains("fenced<br>code"),"{html}");
-        assert!(!html.contains("PUREOFFICEBREAK"),"{html}");
         assert!(!html.contains("data-pureoffice-generated"),"{html}");
         assert_eq!(html.matches("&lt;br&gt;").count(),1,"{html}");
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),"{html}");
         assert!(!html.contains("<script>"),"{html}");
+    }
+
+    #[test]
+    fn generated_breaks_terminate_autolinks_and_leave_heading_ids_deterministic() {
+        let mut heading=crate::model::RichText::default();
+        heading.push("Two line\nheading",crate::model::Marks::default());
+        let mut autolink=crate::model::RichText::default();
+        autolink.push("https://example.invalid\nnext",crate::model::Marks::default());
+        let doc=crate::model::Document {blocks:vec![
+            crate::model::Block::new(crate::model::BlockKind::Heading {level:1,seq_auto:false},heading),
+            crate::model::Block::new(crate::model::BlockKind::Text,autolink),
+        ],..Default::default()};
+        let first=crate::markdown::export_html_document(&doc,"Breaks",None);
+        let second=crate::markdown::export_html_document(&doc,"Breaks",None);
+        fn heading_id(html:&str)->&str {html.split("id=\"").nth(1).unwrap().split('\"').next().unwrap()}
+        assert_eq!(heading_id(&first),heading_id(&second),"{first}\n{second}");
+        assert!(first.contains("href=\"https://example.invalid\""),"{first}");
+        assert!(first.contains("</a><br"),"{first}");
+        assert!(!first.contains("data-pureoffice-generated"),"{first}");
     }
 
     #[test]
@@ -354,6 +378,6 @@ mod tests {
         text.push("`one``\ntwo`",crate::model::Marks {code:true,..Default::default()});
         let doc=crate::model::Document {blocks:vec![crate::model::Block::new(crate::model::BlockKind::Text,text)],..Default::default()};
         let html=crate::markdown::export_html_document(&doc,"Code",None);
-        assert!(html.contains("<code>`one``</code><br><code>two`</code>"),"{html}");
+        assert!(html.contains("<code>`one``</code><br />\n<code>two`</code>"),"{html}");
     }
 }

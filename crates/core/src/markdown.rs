@@ -42,7 +42,7 @@ pub fn source_export(doc:&Document)->String {
 pub fn export_html_document(doc:&Document,title:&str,source_path:Option<&Path>)->String {
     let source=source_export(doc);
     let break_markup=loop {
-        let marker=format!("PUREOFFICEBREAK{}END",uuid::Uuid::new_v4().simple());
+        let marker=format!("<br data-pureoffice-generated=\"{}\">",uuid::Uuid::new_v4());
         if !source.contains(&marker) {break marker;}
     };
     let markdown=export_paths_with_break(doc,&Options {assets:Some("assets"),..Default::default()},true,true,&break_markup).text;
