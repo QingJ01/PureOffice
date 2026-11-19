@@ -120,6 +120,13 @@ pub struct RevisionMetadata {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct SectionRevision {
+    pub metadata: RevisionMetadata,
+    pub previous: Box<PageSetup>,
+    pub raw: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct RunFormatRevision {
     pub metadata: RevisionMetadata,
     pub previous: Box<Marks>,
@@ -1238,6 +1245,7 @@ pub struct Block {
     pub para: Paragraph,
     pub paragraph_format_revision: Option<ParagraphFormatRevision>,
     pub paragraph_mark: Option<Tracked>,
+    pub section_revision: Option<SectionRevision>,
 }
 
 impl Block {
@@ -1253,6 +1261,7 @@ impl Block {
             para: Paragraph::default(),
             paragraph_format_revision: None,
             paragraph_mark: None,
+            section_revision: None,
         }
     }
 

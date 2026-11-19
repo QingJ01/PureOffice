@@ -36,6 +36,10 @@ fn changes(blocks: &[Block], out: &mut Vec<Change>) {
         if let Some(mark) = &b.paragraph_mark {
             out.push(Change { start: Pos::new(b.id, 0), end: Pos::new(b.id, b.text.len()), kind: ReviewKind::ParagraphMark, id: mark.id.clone(), author: mark.author.clone(), date: mark.date.clone(), label: if mark.kind == crate::model::TrackKind::Ins { crate::settings::tr("插入段落", "Paragraph break insertion").into() } else { crate::settings::tr("删除段落", "Paragraph break deletion").into() }, text: b.text.text.clone() });
         }
+        if let Some(revision) = &b.section_revision {
+            let start = Pos::new(b.id, 0);
+            out.push(Change { start, end: start, kind: ReviewKind::Section, id: revision.metadata.id.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone(), label: crate::settings::tr("分节更改", "Section change").into(), text: crate::settings::tr("分节更改", "Section change").into() });
+        }
         changes(&b.children, out);
         if let BlockKind::Table(t) = &b.kind {
             for (row_index, row) in t.rows.iter().enumerate() {
