@@ -3706,8 +3706,8 @@ impl Core {
         if targets.is_empty() { return; }
         let update = |marks: &mut Marks| {
             let color = marks.color_hex; let name = marks.text_color.clone(); f(marks);
-            if marks.color_hex != color && marks.text_color == name { marks.text_color = None; }
-            else if marks.text_color != name && marks.color_hex == color { marks.color_hex = None; }
+            if marks.color_hex.is_some() && marks.color_hex != color && marks.text_color == name { marks.text_color = None; }
+            else if marks.text_color.is_some() && marks.text_color != name && marks.color_hex == color { marks.color_hex = None; }
         };
         let tracking = self.doc.tracking.enabled;
         let author = if self.doc.tracking.author.trim().is_empty() { "Local Author".to_string() } else { self.doc.tracking.author.trim().to_string() };
@@ -6498,6 +6498,18 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn pr18_round3_0002_brush_keeps_matching_color_representations() {
+        for palette_only in [false, true] {
+            let mut text = RichText::default(); text.push("text", Marks { text_color: Some(ColorName("red".into())), color_hex: Some(0xff0000), ..Default::default() });
+            let mut c = tracked_doc(text, "Ada"); let id = c.doc.blocks[0].id; c.set_tracking(false, "Ada");
+            c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 4) };
+            c.apply_marks(|m| { if palette_only { m.color_hex = None; } else { m.text_color = None; } });
+            let m = c.text_of(id).unwrap().spans().next().unwrap().1;
+            if palette_only { assert_eq!(m.text_color, Some(ColorName("red".into()))); } else { assert_eq!(m.color_hex, Some(0xff0000)); }
+        }
     }
 
     #[test]
