@@ -75,6 +75,25 @@ mod tests {
     }
 
     #[test]
+    fn pr27_a3d8f944_0002_nested_caret_targets_outer_column() {
+        for col in [0, 1] {
+            let (mut core, table) = seed(); let (mut nested, _) = seed();
+            let inner = nested.doc.blocks.remove(0);
+            let BlockKind::Table(inner_table) = &inner.kind else { panic!() };
+            let position = Pos::new(inner_table.rows[1][1].blocks[0].id, 1);
+            table_mut(&mut core, table).rows[1][col].blocks.push(inner);
+            edit(&mut core, table, false);
+            let group = core.table(table).unwrap().column_grid.as_ref().unwrap().id.clone();
+            for kind in [None, Some(ReviewKind::TableColumn)] {
+                let target = core.review_target_at(position, kind);
+                if col == 0 { assert!(target.is_none()); }
+                else { assert_eq!(target.as_ref().map(|target| target.id.as_str()), Some(group.as_str()), "nested caret missed its enclosing column revision"); }
+            }
+            if col == 1 { assert!(core.review_at_kind(position, ReviewKind::TableColumn, false)); assert!(!core.has_tracked()); }
+        }
+    }
+
+    #[test]
     fn column_revision_review_modes_are_atomic_with_single_undo_redo() {
         for insert in [false, true] { for accept in [false, true] { for mode in 0..6 {
             let (mut core, table) = seed(); let before = core.doc.clone(); let original = core.table(table).unwrap().clone();

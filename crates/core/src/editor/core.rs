@@ -1784,13 +1784,18 @@ impl Core {
 
     pub fn review_target_at(&self, p: Pos, kind: Option<ReviewKind>) -> Option<ReviewTarget> {
         if kind.is_none_or(|kind| kind == ReviewKind::TableColumn)
-            && let Some((table, _, col)) = self.cell_of(p.block)
-            && let Some(revision) = self.table(table).and_then(|table| table.column_revisions.get(col)).and_then(Option::as_ref)
+            && let Some(path) = self.path(p.block)
         {
-            let table = self.table(table)?;
-            let col = table.column_revisions.iter().position(Option::is_some)?;
-            let position = Pos::new(first_block_id(&table.rows.first()?.get(col)?.blocks)?, 0);
-            return Some(ReviewTarget { position, kind: ReviewKind::TableColumn, id: revision.metadata.id.clone() });
+            for (index, segment) in path.iter().enumerate().rev() {
+                if let Seg::Cell(_, col, _) = segment
+                    && let Some(Block { kind: BlockKind::Table(table), .. }) = block_at(&self.doc.blocks, &path[..index])
+                    && let Some(revision) = table.column_revisions.get(*col).and_then(Option::as_ref)
+                {
+                    let col = table.column_revisions.iter().position(Option::is_some)?;
+                    let position = Pos::new(first_block_id(&table.rows.first()?.get(col)?.blocks)?, 0);
+                    return Some(ReviewTarget { position, kind: ReviewKind::TableColumn, id: revision.metadata.id.clone() });
+                }
+            }
         }
         if let Some(text) = self.text_of(p.block)
             && let Some((range, marks)) = text.spans().find(|(r, _)| r.start <= p.offset && p.offset < r.end)
