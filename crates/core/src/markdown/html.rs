@@ -31,7 +31,7 @@ fn export_html_with_marker(source:&str,title:&str,source_path:Option<&Path>,brea
     let root = comrak::parse_document(&arena, source, &options);
     let base_url = source_path.and_then(file_base);
     let mut local_urls=Vec::new();
-    sanitize(root, base_url.as_ref(), source, break_marker, &mut local_urls);
+    sanitize(root, &arena, base_url.as_ref(), source, break_marker, &mut local_urls);
     let mut rendered = Vec::new();
     let _ = comrak::format_html(root, &options, &mut rendered);
     let mut body = String::from_utf8_lossy(&rendered).into_owned();
@@ -50,10 +50,19 @@ fn file_base(path: &Path) -> Option<Url> {
     Some(url)
 }
 
-fn sanitize<'a>(root: &'a AstNode<'a>, base: Option<&Url>, source:&str, break_marker:Option<&str>, local_urls:&mut Vec<(String,String)>) {
+fn sanitize<'a>(root: &'a AstNode<'a>, arena:&'a Arena<AstNode<'a>>, base: Option<&Url>, source:&str, break_marker:Option<&str>, local_urls:&mut Vec<(String,String)>) {
     let mut nodes = vec![root];
     while let Some(node) = nodes.pop() {
         nodes.extend(node.children());
+        let generated_block_breaks=if let Some(marker)=break_marker {
+            let data=node.data.borrow();
+            match &data.value {NodeValue::HtmlBlock(block)=>generated_break_count(&block.literal,marker),_=>None}
+        } else {None};
+        if let Some(count)=generated_block_breaks {
+            node.data.borrow_mut().value=NodeValue::Paragraph;
+            for _ in 0..count {node.append(arena.alloc(NodeValue::LineBreak.into()));}
+            continue;
+        }
         let replacement = {
             let data = node.data.borrow();
             match &data.value {
@@ -85,6 +94,17 @@ fn sanitize<'a>(root: &'a AstNode<'a>, base: Option<&Url>, source:&str, break_ma
             }
         };
         if let Some(value) = replacement { node.data.borrow_mut().value = value; }
+    }
+}
+
+fn generated_break_count(block:&str,marker:&str)->Option<usize> {
+    let mut rest=block;
+    let mut count=0;
+    loop {
+        rest=rest.trim();
+        if rest.is_empty() {return (count>0).then_some(count);}
+        rest=rest.strip_prefix(marker)?;
+        count+=1;
     }
 }
 
@@ -370,6 +390,19 @@ mod tests {
         assert!(first.contains("href=\"https://example.invalid\""),"{first}");
         assert!(first.contains("</a><br"),"{first}");
         assert!(!first.contains("data-pureoffice-generated"),"{first}");
+    }
+
+    #[test]
+    fn visual_break_only_blocks_render_generated_breaks() {
+        let doc=crate::model::Document {blocks:vec![
+            crate::model::Block::text("\n"),
+            crate::model::Block::text("\n\n"),
+            crate::model::Block::text("\nleading"),
+            crate::model::Block::text("trailing\n"),
+        ],..Default::default()};
+        let html=crate::markdown::export_html_document(&doc,"Breaks",None);
+        assert_eq!(html.matches("<br").count(),5,"{html}");
+        assert!(!html.contains("data-pureoffice-generated"),"{html}");
     }
 
     #[test]
