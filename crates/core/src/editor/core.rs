@@ -1730,9 +1730,12 @@ impl Core {
         }
     }
 
-    pub fn set_word_art(&mut self, id: BlockId, art: WordArt) -> bool {
+    pub fn set_word_art(&mut self, id: BlockId, mut art: WordArt) -> bool {
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
-        if !matches!(self.block(id).map(|b| &b.kind), Some(BlockKind::TextBox(t)) if t.word_art.as_ref() != Some(&art)) { return false; }
+        let Some(textbox)=self.textbox(id) else {return false};
+        let old=textbox.word_art;
+        if old.as_ref().is_some_and(|old|old==&art) {return false;}
+        if old.as_ref().is_none_or(|old|old.fill!=art.fill || old.outline!=art.outline || old.outline_width!=art.outline_width || old.shadow!=art.shadow || old.font_size!=art.font_size || old.gradient!=art.gradient || old.glow!=art.glow || old.reflection!=art.reflection) {art.style_present=true;}
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         if let Some(b) = self.block_mut(id)

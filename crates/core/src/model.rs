@@ -1032,13 +1032,14 @@ pub struct WordArt {
     pub warp_shift: f32,
     pub glow: Option<ColorName>,
     pub reflection: bool,
+    pub style_present: bool,
     pub opaque_warp_xml: Option<String>,
     pub opaque_effect_xml: Vec<String>,
     pub opaque_empty_effect_runs: Vec<String>,
 }
 
 impl Default for WordArt {
-    fn default() -> Self { Self {fill:ColorName("blue".into()),outline:None,outline_width:1.,shadow:false,font_size:32.,gradient:None,warp:WordArtWarp::None,warp_amount:None,warp_shift:0.,glow:None,reflection:false,opaque_warp_xml:None,opaque_effect_xml:vec![],opaque_empty_effect_runs:vec![]} }
+    fn default() -> Self { Self {fill:ColorName("blue".into()),outline:None,outline_width:1.,shadow:false,font_size:32.,gradient:None,warp:WordArtWarp::None,warp_amount:None,warp_shift:0.,glow:None,reflection:false,style_present:true,opaque_warp_xml:None,opaque_effect_xml:vec![],opaque_empty_effect_runs:vec![]} }
 }
 impl WordArt {
     pub fn advanced(&self) -> bool {self.warp!=WordArtWarp::None || self.gradient.is_some() || self.glow.is_some() || self.reflection || self.opaque_warp_xml.is_some() || !self.opaque_effect_xml.is_empty() || !self.opaque_empty_effect_runs.is_empty()}

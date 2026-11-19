@@ -1425,6 +1425,7 @@ fn inspect_wordart_start(event: &quick_xml::events::BytesStart<'_>, reader: &NsR
     let (resolution, local) = reader.resolve_element(raw);
     let (namespace, local, prefix) = resolved_qname(resolution, raw.as_ref(), local.as_ref())?;
     let in_run_properties = stack.iter().any(|parent| parent.local == "rPr" && (parent.namespace == WORD_NS || parent.prefix == "w"));
+    let in_textbox = stack.iter().any(|parent| parent.local == "txbxContent" && (parent.namespace == WORD_NS || parent.prefix == "w"));
     let is_warp = local == "prstTxWarp" && (namespace == DRAWING_NS || prefix == "a");
     let is_custom_warp = local == "custTxWarp" && (namespace == DRAWING_NS || prefix == "a");
     let is_effect = namespace == W14_NS && in_run_properties && !stack.last().is_some_and(|parent| parent.in_effect);
@@ -1501,7 +1502,7 @@ fn inspect_wordart_start(event: &quick_xml::events::BytesStart<'_>, reader: &NsR
                 if canonical_namespace(&path_frame.prefix).is_some_and(|expected| expected != path_frame.namespace)
                     || canonical_prefix(&path_frame.namespace).is_some_and(|expected| expected != path_frame.prefix)
                     || (!importer_path_element(&path_frame.namespace, &path_frame.local)
-                        && !(path_frame.namespace == W14_NS && path_frame.prefix == "w14" && path_frame.in_effect)
+                        && !(in_textbox && path_frame.namespace == W14_NS && path_frame.prefix == "w14" && path_frame.in_effect)
                         && !(path_frame.namespace == DRAWING_NS && path_frame.prefix == "a" && path_frame.in_warp))
                 {
                     return Err(unsupported_wordart("WordArt is under an importer-incompatible namespace path / 艺术字位于导入器无法识别的命名空间路径下"));
@@ -2664,13 +2665,13 @@ impl Imp<'_> {
             let parsed = self.wordart_warps.get(&(warp as *const El as usize)).copied();
             if let Some(parsed) = parsed {
                 if parsed.opaque {
-                    tb.word_art.get_or_insert_with(WordArt::default).opaque_warp_xml=Some(serialize_wordart_fragment(warp));
+                    tb.word_art.get_or_insert_with(||WordArt {style_present:false,..Default::default()}).opaque_warp_xml=Some(serialize_wordart_fragment(warp));
                 } else if parsed.kind!=WordArtWarp::None || tb.word_art.is_some() {
-                    let art=tb.word_art.get_or_insert_with(WordArt::default);
+                    let art=tb.word_art.get_or_insert_with(||WordArt {style_present:false,..Default::default()});
                     art.warp=parsed.kind;art.warp_amount=parsed.amount;art.warp_shift=parsed.shift;
                 }
             } else {
-                tb.word_art.get_or_insert_with(WordArt::default).opaque_warp_xml=Some(serialize_wordart_fragment(warp));
+                tb.word_art.get_or_insert_with(||WordArt {style_present:false,..Default::default()}).opaque_warp_xml=Some(serialize_wordart_fragment(warp));
             }
         }
         // Body: each w:p's text, '\n' between paragraphs.
@@ -3313,7 +3314,6 @@ fn word_art_of(content: &El) -> Option<WordArt> {
     let outline = r.el("w14:textOutline");
     let mut runs = Vec::new();
     wordart_runs(content, &mut runs);
-    let has_text = runs.iter().any(|run| run.find("w:t").is_some_and(|text| !text.text_all().is_empty()));
     let font_size=r.el("w:sz").and_then(|size|size.attr("w:val")).and_then(|value|value.parse::<f32>().ok())
         .or_else(||runs.iter().find_map(|run|run.el("w:rPr").and_then(|rpr|rpr.el("w:sz")).and_then(|size|size.attr("w:val")).and_then(|value|value.parse::<f32>().ok())))
         .unwrap_or(24.)/1.5;
@@ -3326,15 +3326,12 @@ fn word_art_of(content: &El) -> Option<WordArt> {
         gradient:r.el("w14:textFill").and_then(|f|f.find("w14:gsLst")).and_then(|gs|gs.children.iter().filter_map(|n|n.el()).next_back()).and_then(color),
         glow:r.el("w14:glow").and_then(color),reflection:r.el("w14:reflection").is_some(),..Default::default()
     };
-    if has_text {
-        art.opaque_empty_effect_runs=runs.iter().filter(|run|!run.find("w:t").is_some_and(|text|!text.text_all().is_empty()))
-            .filter_map(|run|run.el("w:rPr")).filter(|rpr|rpr.children.iter().any(|node|node.el().is_some_and(|effect|effect.name.starts_with("w14:"))))
-            .map(serialize_wordart_effect_set).collect();
-    } else {
-        art.opaque_empty_effect_runs=runs.iter().filter_map(|run|run.el("w:rPr"))
-            .filter(|rpr|rpr.children.iter().any(|node|node.el().is_some_and(|effect|effect.name.starts_with("w14:"))))
-            .map(serialize_wordart_effect_set).collect();
-    }
+    let expected=expected_wordart_effects(&art);
+    art.opaque_empty_effect_runs=runs.iter()
+        .filter(|run|!run.find("w:t").is_some_and(|text|!text.text_all().is_empty()))
+        .filter_map(|run|run.el("w:rPr"))
+        .filter(|rpr| {let effects=wordart_effects(rpr);!effects.is_empty()&&effects!=expected})
+        .map(serialize_wordart_effect_set).collect();
     Some(art)
 }
 
@@ -5901,6 +5898,45 @@ mod word_art_preflight_tests {
     }
 
     #[test]
+    fn empty_native_wordart_effects_regenerate_after_style_edit() {
+        let art=crate::model::WordArt {fill:crate::model::ColorName("#AABBCC".into()),shadow:true,font_size:48.,..Default::default()};
+        let doc=crate::model::Document {blocks:vec![crate::model::Block::new(crate::model::BlockKind::TextBox(crate::model::TextBox {word_art:Some(art),..Default::default()}),RichText::default())],..Default::default()};
+        let bytes=crate::docx::export(&doc,&Options::default()).bytes;
+        let imported=super::import(&bytes,&ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox)=&imported.doc.blocks[0].kind else {panic!("textbox missing")};
+        assert!(textbox.word_art.as_ref().unwrap().opaque_empty_effect_runs.is_empty());
+        let mut edited=imported.doc.clone();
+        let BlockKind::TextBox(textbox)=&mut edited.blocks[0].kind else {panic!("textbox missing")};
+        textbox.word_art.as_mut().unwrap().fill=crate::model::ColorName("#112233".into());
+        let output=crate::docx::export(&edited,&Options::default()).bytes;
+        let package=Package::read(&output).unwrap();let xml=package.text(&package.main_part().unwrap()).unwrap();
+        assert!(xml.contains("w14:val=\"112233\""),"{xml}");
+        assert!(!xml.contains("AABBCC"),"{xml}");
+    }
+
+    #[test]
+    fn warp_only_textbox_preserves_run_size_and_color() {
+        let mut text=RichText::default();
+        text.push("styled",Marks {size:Some(23.),color_hex:Some(0x993366),..Default::default()});
+        let art=crate::model::WordArt {warp:crate::model::WordArtWarp::Wave,style_present:false,..Default::default()};
+        let doc=crate::model::Document {blocks:vec![crate::model::Block::new(crate::model::BlockKind::TextBox(crate::model::TextBox {word_art:Some(art),..Default::default()}),text)],..Default::default()};
+        let bytes=crate::docx::export(&doc,&Options::default()).bytes;
+        let imported=super::import(&bytes,&ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox)=&imported.doc.blocks[0].kind else {panic!("textbox missing")};
+        assert!(textbox.word_art.as_ref().is_some_and(|art|!art.style_present));
+        assert!(imported.doc.blocks[0].text.spans().any(|(_,marks)|marks.size==Some(23.)&&marks.color_hex==Some(0x993366)));
+        let docxml=crate::docxml::serialize(&imported.doc);assert!(docxml.contains("art-style-present=\"false\""));
+        let doc=crate::docxml::parse(&docxml).unwrap();
+        let output=crate::docx::export(&doc,&Options::default()).bytes;
+        let package=Package::read(&output).unwrap();let xml=package.text(&package.main_part().unwrap()).unwrap();
+        assert!(xml.contains("<w:sz w:val=\"46\""),"{xml}");
+        assert!(xml.contains("<w:color w:val=\"993366\""),"{xml}");
+        assert!(!xml.contains("<w14:textFill>"),"{xml}");
+        let reopened=super::import(&output,&ImportOptions::default()).unwrap();
+        assert!(reopened.doc.blocks[0].text.spans().any(|(_,marks)|marks.size==Some(23.)&&marks.color_hex==Some(0x993366)));
+    }
+
+    #[test]
     fn wordart_nontext_runs_deletions_and_font_sizes_are_protected() {
         let base = authored_docx(crate::model::WordArtWarp::Wave, false);
         let preserved=|bytes:&[u8]| {
@@ -5936,6 +5972,12 @@ mod word_art_preflight_tests {
             replace_nth(xml, "<w:szCs w:val=\"72\"/>", "<w:szCs w:val=\"74\"/>", 1);
         });
         assert_unsupported(&bad);
+    }
+
+    #[test]
+    fn unknown_w14_effect_outside_textbox_remains_rejected() {
+        let xml=r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body><w:p><w:r><w:rPr><w14:futureEffect/></w:rPr><w:t>x</w:t></w:r></w:p></w:body></w:document>"#;
+        assert!(preflight_wordart_namespaces(xml,"word/document.xml",false).is_err());
     }
 
     #[test]

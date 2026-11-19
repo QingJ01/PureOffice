@@ -506,7 +506,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
                 stroke: e.attr("stroke").map(|s| ColorName(s.into())),
                 stroke_w: e.attr("stroke-width").and_then(parse_px).unwrap_or(1.),
                 wrap: wrap_of(e.attr("wrap")),
-                word_art: (e.attr("art-fill").is_some() || !warp_xml.is_empty() || !opaque_effect_xml.is_empty() || !opaque_empty_effect_runs.is_empty()).then(|| WordArt {
+                word_art: (e.attr("art-fill").is_some() || e.attr("art-style-present").is_some() || !warp_xml.is_empty() || !opaque_effect_xml.is_empty() || !opaque_empty_effect_runs.is_empty()).then(|| WordArt {
                     fill: ColorName(e.attr("art-fill").unwrap_or("blue").into()),
                     outline: e.attr("art-outline").map(|s| ColorName(s.into())),
                     outline_width: e.attr("art-outline-width").and_then(parse_px).unwrap_or(1.),
@@ -518,6 +518,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
                     warp_shift:e.attr("art-warp-shift").and_then(parse_px).unwrap_or(0.),
                     glow:e.attr("art-glow").map(|s|ColorName(s.into())),
                     reflection:e.attr("art-reflection")==Some("true"),
+                    style_present:e.attr("art-style-present")!=Some("false"),
                     opaque_warp_xml:warp_xml.first().cloned(),
                     opaque_effect_xml,
                     opaque_empty_effect_runs,
@@ -1073,7 +1074,7 @@ fn parse_px(v: &str) -> Option<f32> {
 }
 
 fn validate_wordart_attributes(e: &Element) -> Result<()> {
-    const ATTRS: [&str; 14] = ["art-fill", "art-outline", "art-outline-width", "art-shadow", "art-size", "art-gradient", "art-warp", "art-warp-amount", "art-warp-shift", "art-glow", "art-reflection", "art-warp-xml", "art-effects-xml", "art-empty-effect-runs"];
+    const ATTRS: [&str; 15] = ["art-fill", "art-outline", "art-outline-width", "art-shadow", "art-size", "art-gradient", "art-warp", "art-warp-amount", "art-warp-shift", "art-glow", "art-reflection", "art-warp-xml", "art-effects-xml", "art-empty-effect-runs", "art-style-present"];
     fn number(e: &Element, name: &str, min: f32, max: f32) -> Result<Option<f32>> {
         let Some(raw) = e.attr(name) else { return Ok(None); };
         let value = parse_px(raw).filter(|value| value.is_finite() && *value >= min && *value <= max)
@@ -1092,7 +1093,7 @@ fn validate_wordart_attributes(e: &Element) -> Result<()> {
             return Err(anyhow!("不支持的艺术字属性 / Unsupported WordArt attribute: {name}"));
         }
     }
-    if art_attrs.iter().any(|(name, _)| !matches!(name.as_str(), "art-warp-xml" | "art-effects-xml" | "art-empty-effect-runs")) && e.attr("art-fill").is_none() {
+    if art_attrs.iter().any(|(name, _)| !matches!(name.as_str(), "art-warp-xml" | "art-effects-xml" | "art-empty-effect-runs" | "art-style-present")) && e.attr("art-fill").is_none() {
         return Err(anyhow!("艺术字属性缺少 art-fill / WordArt attributes require art-fill"));
     }
     for name in ["art-fill", "art-outline", "art-gradient", "art-glow"] {
@@ -1108,7 +1109,7 @@ fn validate_wordart_attributes(e: &Element) -> Result<()> {
             return Err(anyhow!("未知艺术字变形 / Unknown WordArt warp: {warp}"));
         }
     }
-    for name in ["art-shadow", "art-reflection"] {
+    for name in ["art-shadow", "art-reflection", "art-style-present"] {
         if e.attr(name).is_some_and(|value| !matches!(value, "true" | "false")) {
             return Err(anyhow!("艺术字布尔属性无效 / Invalid WordArt boolean attribute: {name}"));
         }
@@ -1420,6 +1421,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 if art.warp_shift!=0. {s.push_str(&format!(" art-warp-shift=\"{}\"",art.warp_shift));}
                 if let Some(c)=&art.glow {s.push_str(&format!(" art-glow=\"{}\"",esc_attr(&c.0)));}
                 if art.reflection {s.push_str(" art-reflection=\"true\"");}
+                if !art.style_present {s.push_str(" art-style-present=\"false\"");}
                 if let Some(xml) = &art.opaque_warp_xml { s.push_str(&format!(" art-warp-xml=\"{}\"", encode_xml_list(std::slice::from_ref(xml)))); }
                 if !art.opaque_effect_xml.is_empty() { s.push_str(&format!(" art-effects-xml=\"{}\"", encode_xml_list(&art.opaque_effect_xml))); }
                 if !art.opaque_empty_effect_runs.is_empty() { s.push_str(&format!(" art-empty-effect-runs=\"{}\"", encode_xml_list(&art.opaque_empty_effect_runs))); }

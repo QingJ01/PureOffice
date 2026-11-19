@@ -315,7 +315,7 @@ impl DocxWriter<'_> {
         let mut out = String::new();
         let art_props = art.map(word_art_props);
         if t.text.is_empty() && let Some(art) = art {
-            let marks = Marks { size: Some(art.font_size * 0.75), ..Default::default() };
+            let marks = if art.style_present { Marks { size: Some(art.font_size * 0.75), ..Default::default() } } else { Marks::default() };
             let base = run_props(&marks);
             let base = base.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
             let mut props=if art.opaque_effect_xml.is_empty()&&art.opaque_empty_effect_runs.is_empty(){art_props.clone().unwrap_or_default()}else{String::new()};props.push_str(&art.opaque_effect_xml.join(""));
@@ -338,7 +338,7 @@ impl DocxWriter<'_> {
             } else {
                 let rpr = if let Some(art) = art {
                     let mut m = marks.clone();
-                    m.size = Some(art.font_size * 0.75);
+                    if art.style_present { m.size = Some(art.font_size * 0.75); }
                     let opaque=m.word_art_effect_xml.take();
                     let base = run_props(&m);
                     let base = base.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
@@ -1157,6 +1157,7 @@ fn textbox_fill_hex(s: &str) -> String {
 }
 
 pub(crate) fn word_art_props(art: &WordArt) -> String {
+    if !art.style_present { return String::new(); }
     let fill = color_hex(&art.fill.0);
     let mut s=if let Some(end)=&art.gradient {format!(r#"<w14:textFill><w14:gradFill><w14:gsLst><w14:gs w14:pos="0"><w14:srgbClr w14:val="{fill}"/></w14:gs><w14:gs w14:pos="100000"><w14:srgbClr w14:val="{}"/></w14:gs></w14:gsLst><w14:lin w14:ang="5400000" w14:scaled="1"/></w14:gradFill></w14:textFill>"#,color_hex(&end.0))} else {format!("<w14:textFill><w14:solidFill><w14:srgbClr w14:val=\"{fill}\"/></w14:solidFill></w14:textFill>")};
     if let Some(c) = &art.outline {
