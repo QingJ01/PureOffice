@@ -2523,6 +2523,33 @@ mod open_failure_atomicity_tests {
         assert!(DocOpen::File(missing).prepare().is_err());
     }
 
+    #[gpui::test]
+    fn writer_first_save_and_save_as_refresh_recent(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app|office.update(app,|w,cx|w.new_doc(window,cx)));
+        let writer=cx.update(|_,app|office.read(app).active_writer_for_test());
+        for name in ["first-save.docx","save-as.docx"] {
+            let path=fixtures.0.join(name);
+            cx.update(|window,app|writer.update(app,|view,cx|view.save_to(path.clone(),window,cx)));
+            cx.run_until_parked();
+            cx.update(|_,app| {
+                assert!(path.is_file());
+                assert_eq!(writer.read(app).path.as_ref(),Some(&path));
+                let expected=std::fs::canonicalize(&path).unwrap();
+                let recent=super::recent_docs();
+                assert!(recent.iter().any(|doc|doc.path==expected && doc.path.is_absolute()),"saved path missing from recent.json: {}",path.display());
+                assert!(office.read(app).recent.iter().any(|doc|doc.path==expected),"home recent list was not refreshed");
+            });
+        }
+        let missing=fixtures.0.join("missing").join("failed.docx");
+        cx.update(|window,app|writer.update(app,|view,cx|view.save_to(missing.clone(),window,cx)));
+        cx.run_until_parked();
+        assert!(!super::recent_docs().iter().any(|doc|doc.path==missing));
+    }
+
     fn unsupported_docx()->Vec<u8> {
         let mut package=pureoffice_opc::Package::read(&docx("unsupported import")).unwrap();
         let mut xml=package.text("word/document.xml").unwrap();
