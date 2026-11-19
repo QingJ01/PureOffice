@@ -372,6 +372,7 @@ impl WriterView {
     pub fn apply_dialog_result(&mut self, result: &DialogResult, window: &mut Window, cx: &mut Context<Self>) {
         let boundary = match result {
             DialogResult::TrackingAuthor(_) | DialogResult::FromTemplate { .. } => None,
+            DialogResult::PageSetup { .. } if self.sect_edit.is_some() => None,
             DialogResult::PageSetup { .. } | DialogResult::HeaderFooter(_) | DialogResult::InsertTable { .. } | DialogResult::InsertToc { .. } => Some(crate::editor::core::TrackEditError::Structure),
             DialogResult::FontStyle(_) | DialogResult::Paragraph(_) => None,
             DialogResult::InsertLink { .. } => Some(crate::editor::core::TrackEditError::Formatting),
@@ -383,6 +384,7 @@ impl WriterView {
         match result {
             DialogResult::PageSetup { setup, custom_paper_mm } => {
                 if let Some(id) = self.sect_edit.take() {
+                    if custom_paper_mm.is_some() && self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
                     if self.core.set_section_page(id, setup.clone()) { self.changed(cx); }
                     else { self.show_track_error(cx); }
                 } else {

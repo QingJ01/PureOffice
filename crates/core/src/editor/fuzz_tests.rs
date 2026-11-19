@@ -118,7 +118,17 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(35) {
+    match rng.below(36) {
+        35 => {
+            let sections: Vec<_> = c.doc.blocks.iter().filter(|block| matches!(block.kind, BlockKind::Section { .. })).map(|block| block.id).collect();
+            if sections.is_empty() { return "tracked_section_skipped".into(); }
+            let section = *rng.pick(&sections);
+            let mut setup = c.section_setup(section).unwrap();
+            setup.portrait = !setup.portrait;
+            c.set_tracking(true, "Fuzz Author");
+            c.set_section_page(section, setup);
+            "tracked_section_page".into()
+        }
         34 => {
             let mut tables = Vec::new();
             c.doc.for_each_block(|block| if matches!(block.kind, BlockKind::Table(_)) { tables.push(block.id); });

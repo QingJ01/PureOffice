@@ -145,7 +145,7 @@ fn revision_name(reader: &NsReader<&[u8]>, raw: &[u8], part: &str) -> Result<(St
 fn is_unmodeled_revision(namespace: &str, local: &str) -> bool {
     if namespace == WORD_NS || namespace == STRICT_WORD_NS {
         matches!(local,
-            "sectPrChange" | "tblPrChange" | "tblPrExChange" | "tblGridChange" |
+            "tblPrChange" | "tblPrExChange" | "tblGridChange" |
             "trPrChange" | "tcPrChange" | "numberingChange" | "cellIns" | "cellDel" | "cellMerge" |
             "moveFrom" | "moveTo" | "moveFromRangeStart" | "moveFromRangeEnd" | "moveToRangeStart" | "moveToRangeEnd" |
             "delInstrText" |
@@ -353,6 +353,13 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
         return Err(revision_unsupported(part, "property revision has no previous property set"));
     }
     check_property_revision(stack, &frame, &attrs, part)?;
+    if frame.local == "sectPrChange" && (is_wordprocessing_namespace(&frame.namespace) || frame.raw == "w:sectPrChange") {
+        if !is_main || empty || frame.raw != "w:sectPrChange" || frame.namespace != WORD_NS
+            || !stack.iter().map(|frame| frame.raw.as_str()).eq(["w:document", "w:body", "w:p", "w:pPr", "w:sectPr"])
+            || stack.iter().any(|frame| frame.namespace != WORD_NS)
+        { return Err(revision_unsupported(part, "section history requires a canonical main-body paragraph section")); }
+        check_revision_wrapper_attributes(&attrs, part)?;
+    }
     if is_main { capture_revision_story_ref(&frame, &attrs, stack, refs); }
     if matches!(frame.raw.as_str(), "w:ins" | "w:del") && frame.namespace == STRICT_WORD_NS {
         return Err(revision_unsupported(part, "strict OOXML tracked revisions are unsupported by the current importer"));
@@ -778,6 +785,21 @@ impl FieldRevisionPreflight<'_> {
 }
 
 fn validate_field_revision_associations(document: &[Node], part: &str) -> Result<(), ImportError> {
+    fn sections(nodes: &[Node], part: &str) -> Result<(), ImportError> {
+        for element in nodes.iter().filter_map(Node::el) {
+            if element.name == "w:p" {
+                let props: Vec<_> = element.els("w:pPr").collect();
+                let sections: Vec<_> = props.iter().flat_map(|props| props.els("w:sectPr")).collect();
+                if sections.iter().any(|section| section.el("w:sectPrChange").is_some()) {
+                    if props.len() != 1 || sections.len() != 1 { return Err(revision_unsupported(part, "duplicate section history containers")); }
+                    section_revision(sections[0]).map_err(|reason| revision_unsupported(part, reason))?;
+                }
+            }
+            sections(&element.children, part)?;
+        }
+        Ok(())
+    }
+    sections(document, part)?;
     let Some(root) = document.iter().find_map(Node::el) else { return Ok(()); };
     let root_scope = FieldNamespaceScope::default().nested(root);
     let Some(body) = root.el("w:body") else { return Ok(()); };
@@ -1068,6 +1090,71 @@ fn table_row_revision(tr: &El) -> Option<Tracked> {
     })
 }
 
+pub(crate) fn strict_section_setup(raw: &str) -> Option<PageSetup> {
+    let nodes = parse_dom(&format!("<root xmlns:w=\"{WORD_NS}\">{raw}</root>")).ok()?;
+    let root = nodes.first()?.el()?;
+    let elements: Vec<_> = root.children.iter().filter_map(Node::el).collect();
+    if elements.len() != 1 || root.children.iter().any(|node| matches!(node, Node::Text(text) if !text.trim().is_empty())) { return None; }
+    let section = elements[0];
+    if section.name != "w:sectPr" || section.namespace_uri != WORD_NS
+        || section.attrs.iter().any(|(name, _)| name != "xmlns" && !name.starts_with("xmlns:")) { return None; }
+    let pg = section.el("w:pgSz")?;
+    let width = pg.attr("w:w")?.parse::<i32>().ok()?;
+    let height = pg.attr("w:h")?.parse::<i32>().ok()?;
+    let mut setup = PageSetup { portrait: pg.attr("w:orient") != Some("landscape"), ..Default::default() };
+    setup.paper = [Paper::A4, Paper::A3, Paper::A5, Paper::B5, Paper::K16, Paper::Letter, Paper::Legal].into_iter().find(|paper| {
+        let candidate = PageSetup { paper: *paper, portrait: setup.portrait, ..Default::default() }.sect_pr();
+        candidate.pg_w == width && candidate.pg_h == height
+    })?;
+    let margins = section.el("w:pgMar")?;
+    let value = |name| margins.attr(name)?.parse::<i32>().ok().map(twips_to_px);
+    setup.margins = Margins { top: value("w:top")?, bottom: value("w:bottom")?, left: value("w:left")?, right: value("w:right")?, header: value("w:header")?, footer: value("w:footer")? };
+    setup.title_page = section.el("w:titlePg").is_some();
+    if !super::section_setup_supported(&setup) { return None; }
+    let expected = parse_dom(&format!("<w:sectPr xmlns:w=\"{WORD_NS}\">{}</w:sectPr>", super::sect_children(&setup))).ok()?;
+    let expected = expected.first()?.el()?;
+    let mut seen = HashSet::new();
+    for node in &section.children {
+        let Some(property) = node.el() else { if matches!(node, Node::Text(text) if text.trim().is_empty()) { continue; } return None; };
+        if property.namespace_uri != WORD_NS || !seen.insert(&property.name) || !property.children.is_empty() { return None; }
+        let expected = expected.children.iter().filter_map(Node::el).find(|candidate| candidate.name == property.name)?;
+        let mut actual_attrs: Vec<_> = property.attrs.iter().filter(|(name, _)| name != "xmlns" && !name.starts_with("xmlns:")).collect();
+        let mut expected_attrs: Vec<_> = expected.attrs.iter().collect();
+        actual_attrs.sort(); expected_attrs.sort();
+        if actual_attrs != expected_attrs { return None; }
+    }
+    Some(setup)
+}
+
+pub(crate) fn section_current_supported(raw: &str) -> bool {
+    if raw.is_empty() { return true; }
+    let Ok(nodes) = parse_dom(&format!("<root xmlns:w=\"{WORD_NS}\">{raw}</root>")) else { return false };
+    let Some(root) = nodes.first().and_then(Node::el) else { return false };
+    let elements: Vec<_> = root.children.iter().filter_map(Node::el).collect();
+    fn no_history(element: &El) -> bool {
+        let local = element.name.rsplit(':').next().unwrap_or(&element.name);
+        !is_revision_element(WORD_NS, local) && !matches!(local, "rPrChange" | "pPrChange" | "sectPrChange")
+            && element.children.iter().filter_map(Node::el).all(no_history)
+    }
+    elements.len() == 1 && elements[0].name == "w:sectPr" && elements[0].namespace_uri == WORD_NS
+        && no_history(elements[0])
+        && root.children.iter().all(|node| !matches!(node, Node::Text(text) if !text.trim().is_empty()))
+}
+
+fn section_revision(section: &El) -> Result<Option<SectionRevision>, &'static str> {
+    let changes: Vec<_> = section.els("w:sectPrChange").collect();
+    if changes.is_empty() { return Ok(None); }
+    if changes.len() != 1 { return Err("duplicate section histories"); }
+    let change = changes[0];
+    let previous: Vec<_> = change.children.iter().filter_map(Node::el).collect();
+    if previous.len() != 1 || previous[0].name != "w:sectPr" || previous[0].namespace_uri != WORD_NS
+        || change.children.iter().any(|node| matches!(node, Node::Text(text) if !text.trim().is_empty()))
+    { return Err("section history requires one previous section property set"); }
+    let raw = serialize_el(previous[0]);
+    let setup = strict_section_setup(&raw).ok_or("previous section properties are not exactly modeled")?;
+    Ok(Some(SectionRevision { metadata: RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() }, previous: Box::new(setup), raw }))
+}
+
 fn validate_row_revision_table(table: &El) -> Result<bool, ImportError> {
     let rows: Vec<_> = table.els("w:tr").collect();
     let has_markers = rows.iter().any(|row| row.els("w:trPr").any(|props| props.el("w:ins").is_some() || props.el("w:del").is_some()));
@@ -1320,7 +1407,10 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                     // The body's trailing sectPr is the final `page`; earlier
                     // ones keep their raw XML both as API and as blocks.
                     imp.extra_sections.push(serialize_el(sp));
-                    items.push(Item::Section { raw: serialize_el(sp), setup: page.clone() });
+                    let revision = section_revision(sp).map_err(|reason| revision_unsupported(&main, reason))?;
+                    let mut current = sp.clone();
+                    current.children.retain(|node| node.el().is_none_or(|element| element.name != "w:sectPrChange"));
+                    items.push(Item::Section { raw: serialize_el(&current), setup: page.clone(), revision });
                 }
             }
             "w:tbl" => items.push(Item::Table(imp.table(el))),
@@ -2544,7 +2634,7 @@ enum Item {
     Table(Block),
     /// A `w:pPr/w:sectPr` section break (task-30): this paragraph ends a
     /// section; raw keeps the sectPr verbatim, setup the parsed page.
-    Section { raw: String, setup: PageSetup },
+    Section { raw: String, setup: PageSetup, revision: Option<SectionRevision> },
 }
 
 enum Seg {
@@ -3382,11 +3472,13 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
     }
     for item in items {
         match item {
-            Item::Section { raw, setup } => {
+            Item::Section { raw, setup, revision } => {
                 flush_quote(&mut doc, &mut quote);
                 // Task-30: 分节符 as a block — the break ends the section it
                 // carries; the paragraph itself still follows.
-                doc.blocks.push(Block::new(BlockKind::Section { setup: Box::new(setup), raw }, RichText::default()));
+                let mut block = Block::new(BlockKind::Section { setup: Box::new(setup), raw }, RichText::default());
+                block.section_revision = revision;
+                doc.blocks.push(block);
             }
             Item::Table(b) => {
                 flush_quote(&mut doc, &mut quote);
@@ -3865,6 +3957,107 @@ mod revision_import_preflight_tests {
     fn revision_row(marker: &str, text: &str) -> String {
         let props = if marker.is_empty() { String::new() } else { format!("<w:trPr>{marker}</w:trPr>") };
         format!("<w:tr>{props}<w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc></w:tr>")
+    }
+
+    #[test]
+    fn tracked_section_revisions_review_after_two_preserving_docx_saves() {
+        use crate::editor::core::{Core, ReviewKind};
+        for accept in [false, true] { for opaque_current in [false, true] {
+            let setup = PageSetup::default();
+            let previous = format!("<w:sectPr>\n  {}\n</w:sectPr>", crate::docx::sect_children(&setup));
+            let mut bytes = related_docx("word/document.xml", &wml(&format!("<w:p><w:pPr>{previous}</w:pPr></w:p><w:p><w:r><w:t>sentinel</w:t></w:r></w:p>")), &[]);
+            let mut core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
+            let section = core.doc.blocks.iter().find(|block| matches!(block.kind, BlockKind::Section { .. })).unwrap().id;
+            let BlockKind::Section { raw: old_raw, .. } = &core.block(section).unwrap().kind else { panic!() };
+            let old_raw = old_raw.clone();
+            core.set_tracking(true, "Ada");
+            let changed = PageSetup { portrait: false, ..setup.clone() };
+            assert!(core.set_section_page(section, changed.clone()));
+            if opaque_current {
+                let BlockKind::Section { raw, .. } = &mut core.block_mut(section).unwrap().kind else { panic!() };
+                *raw = format!("<w:sectPr><w:type w:val=\"continuous\"/>{}</w:sectPr>", crate::docx::sect_children(&changed));
+            }
+            let marker = core.block(section).unwrap().section_revision.clone().unwrap();
+            for _ in 0..2 {
+                let source = Package::read(&bytes).unwrap();
+                bytes = export_preserving(&core.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap().bytes;
+                core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
+                let block = core.doc.blocks.iter().find(|block| block.section_revision.is_some()).unwrap();
+                assert_eq!(block.section_revision, Some(marker.clone()));
+                let BlockKind::Section { raw, .. } = &block.kind else { panic!() };
+                assert_eq!(raw.contains("continuous"), opaque_current);
+                assert!(!raw.contains("sectPrChange"));
+            }
+            assert!(core.review_by_id(ReviewKind::Section, &marker.metadata.id, accept));
+            let block = core.doc.blocks.iter().find(|block| matches!(block.kind, BlockKind::Section { .. })).unwrap();
+            let BlockKind::Section { setup: actual, raw } = &block.kind else { panic!() };
+            assert_eq!(**actual, if accept { changed } else { setup });
+            if !accept { assert_eq!(*raw, old_raw); }
+            assert!(!core.has_tracked());
+            assert!(core.undo()); assert!(core.has_tracked());
+            assert!(core.redo()); assert!(!core.has_tracked());
+            let reopened = import(&export(&core.doc, &Options::default()).bytes, &ImportOptions::default()).unwrap();
+            assert!(!Core::new(reopened.doc).has_tracked());
+        } }
+    }
+
+    #[test]
+    fn section_revision_self_closing_current_raw_keeps_its_history_on_export() {
+        let previous = PageSetup { portrait: false, ..Default::default() };
+        let mut block = Block::new(BlockKind::Section { setup: Box::default(), raw: "<w:sectPr/>\n".into() }, RichText::default());
+        block.section_revision = Some(SectionRevision { metadata: RevisionMetadata { id: "91".into(), author: "Ada".into(), date: "2026-03-04T05:06:07Z".into() }, previous: Box::new(previous.clone()), raw: String::new() });
+        let doc = Document { blocks: vec![block], ..Default::default() };
+        let doc = crate::docxml::parse(&crate::docxml::serialize(&doc)).unwrap();
+        let mut bytes = export(&doc, &Options::default()).bytes;
+        for _ in 0..2 {
+            let doc = import(&bytes, &ImportOptions::default()).unwrap().doc;
+            let section = doc.blocks.iter().find_map(|block| block.section_revision.as_ref()).unwrap();
+            assert_eq!(*section.previous, previous);
+            bytes = export(&doc, &Options::default()).bytes;
+        }
+    }
+
+    #[test]
+    fn section_revision_import_rejects_unmodeled_malformed_and_wrong_context_histories() {
+        let previous = format!("<w:sectPr>{}</w:sectPr>", crate::docx::sect_children(&PageSetup::default()));
+        let history = format!("<w:sectPrChange w:id=\"91\" w:author=\"Ada\">{previous}</w:sectPrChange>");
+        let wrap = |history: &str| format!("<w:p><w:pPr><w:sectPr>{}{history}</w:sectPr></w:pPr></w:p>", crate::docx::sect_children(&PageSetup::default()));
+        assert!(import(&raw_docx(&wml(&wrap(&history))), &ImportOptions::default()).is_ok());
+        let mut bad = vec![
+            wrap("<w:sectPrChange/>"), wrap("<w:sectPrChange><w:pgSz/></w:sectPrChange>"), wrap(&format!("{history}{history}")),
+            wrap(&history.replace("<w:sectPr>", "<w:sectPr><w:type w:val=\"nextPage\"/>")),
+            wrap(&history.replace("11906", "10205")), wrap(&history.replace("11906", "NaN")),
+            wrap(&history.replace("w:gutter=\"0\"", "w:gutter=\"40\"")),
+            wrap(&history.replace("<w:cols", "<w:cols w:num=\"2\"")),
+            wrap(&history.replace("<w:pgSz", "<w:pgSz/><w:pgSz")),
+            wrap(&history.replace("<w:sectPrChange", &format!("<q:sectPrChange xmlns:q=\"{WORD_NS}\"" )).replace("</w:sectPrChange>", "</q:sectPrChange>")),
+            format!("<w:sectPr>{history}</w:sectPr>"),
+        ];
+        bad.push(format!("<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", wrap(&history)));
+        for body in bad { assert!(import(&raw_docx(&wml(&body)), &ImportOptions::default()).is_err(), "{body}"); }
+    }
+
+    #[test]
+    fn section_revision_future_full_custom_section_is_refused_and_preserved() {
+        use crate::editor::core::{Core, TrackEditError};
+        let mut bytes = include_bytes!("../../tests/fixtures/future-full.docx").to_vec();
+        let mut core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
+        core.doc.tracking.enabled = true;
+        let section = core.doc.blocks.iter().find(|block| matches!(block.kind, BlockKind::Section { .. })).unwrap().id;
+        let original = core.doc.clone();
+        let BlockKind::Section { raw, .. } = &core.block(section).unwrap().kind else { panic!() };
+        let raw = raw.clone(); assert!(raw.contains("10205")); assert!(raw.contains("nextPage"));
+        let mut changed = core.section_setup(section).unwrap(); changed.portrait = !changed.portrait;
+        assert!(!core.set_section_page(section, changed));
+        assert_eq!(core.take_track_error(), Some(TrackEditError::Formatting));
+        assert_eq!(core.doc, original); assert!(!core.undo());
+        for _ in 0..2 {
+            let source = Package::read(&bytes).unwrap();
+            bytes = export_preserving(&core.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap().bytes;
+            core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
+            assert!(core.doc.blocks.iter().any(|block| matches!(&block.kind, BlockKind::Section { raw: current, .. } if current == &raw)));
+            assert!(core.doc.blocks.iter().all(|block| block.section_revision.is_none()));
+        }
     }
 
     fn revision_table(rows: &str) -> String {
