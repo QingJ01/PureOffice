@@ -3193,7 +3193,9 @@ impl Core {
         for id in ids.iter().copied().filter(|id| seen.insert(*id)) {
             let Some(block) = self.block(id).cloned() else { continue };
             if tracking {
-                if !matches!(block.kind, BlockKind::Text) || !block.children.is_empty() {
+                if !matches!(block.kind, BlockKind::Text) || !block.children.is_empty()
+                    || self.path(id).is_some_and(|path| (1..path.len()).any(|depth| block_at(&self.doc.blocks, &path[..depth]).is_some_and(|block| matches!(block.kind, BlockKind::Quote))))
+                {
                     self.reject_track_edit(TrackEditError::Formatting);
                     return;
                 }
@@ -6699,6 +6701,16 @@ mod tests {
             let target = ReviewTarget { position: Pos::new(before.blocks[0].id, 0), kind: ReviewKind::ParagraphMark, id: "left-mark".into() };
             assert!(!c.review_target(&target, false));
             assert_eq!(c.doc, before);
+        }
+    }
+
+    #[test]
+    fn pr18_new5_quote_alignment_never_saves_unopenable_history() {
+        let child = Block::text("quote"); let id = child.id; let mut quote = Block::new(BlockKind::Quote, RichText::default()); quote.children.push(child);
+        let mut c = Core::new(Document { blocks: vec![quote], tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() }); let before = c.doc.clone();
+        c.set_align(&[id], Align::Center);
+        if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
+            let result = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(result.is_ok(), "{:?}", result.err());
         }
     }
 
