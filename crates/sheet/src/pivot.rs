@@ -450,7 +450,10 @@ fn logical_fields_for_definition(data:&[Vec<Value>],group:Option<&DateGrouping>,
 }
 pub fn validate_spec(data:&[Vec<Value>],s:&PivotSpec)->Result<(),Error> { prepare(data,s).map(|_|()) }
 fn prepare(data:&[Vec<Value>],s:&PivotSpec)->Result<Prepared,Error> {
-    let prepared=prepare_fields_with_manual(data,s.date_group.as_ref(),s.numeric_group.as_ref(),&s.manual_groups,&s.filters)?;let raw_width=prepared.raw_width;let logical_width=prepared.logical[0].len();
+    prepare_with_exclusions(data,s,&[])
+}
+fn prepare_with_exclusions(data:&[Vec<Value>],s:&PivotSpec,excluded:&[(usize,Vec<Value>)])->Result<Prepared,Error> {
+    let mut cache_filters=s.filters.clone();cache_filters.extend(excluded.iter().map(|(field,items)|PivotFilter {field:*field,included:Some(items.clone())}));let prepared=prepare_fields_with_manual(data,s.date_group.as_ref(),s.numeric_group.as_ref(),&s.manual_groups,&cache_filters)?;let raw_width=prepared.raw_width;let logical_width=prepared.logical[0].len();
     let rows=s.rows.iter().chain(&s.columns).copied().collect::<Vec<_>>();
     if s.rows.is_empty()||s.values.is_empty()||rows.iter().any(|&i|i>=logical_width)||rows.iter().collect::<BTreeSet<_>>().len()!=rows.len() {return Err(fail("Choose distinct row and column fields within the logical pivot fields"));}
     if s.values.iter().any(|v|v.field>=raw_width)||s.values.iter().map(|v|(v.field,v.aggregate)).collect::<BTreeSet<_>>().len()!=s.values.len() {return Err(fail("Pivot measures must reference distinct raw source fields"));}
@@ -600,7 +603,7 @@ impl Workbook {
     fn refresh_pivot_inner(&mut self, index: usize) -> Result<(), Error> {
         let old=self.pivots.get(index).cloned().ok_or_else(||fail("Pivot not found"))?;
         let (data,prepared,spec)=if !old.spec.manual_groups.is_empty(){let data=source_data(self,&old.spec.source,old.spec.range).map_err(|error|match error {Error::Corrupt(message) if message=="Headers must be nonempty and unique"=>fail("Manual pivot refresh requires unique source headers; duplicate headers are ambiguous"),error=>error})?;let mut spec=old.spec.clone();rebind_manual_spec(&old.snapshot,&data,&mut spec)?;let prepared=prepare(&data,&spec)?;(data,prepared,spec)}else{let (data,prepared)=snapshot_prepared(self,&old.spec)?;(data,prepared,old.spec.clone())};let mut foreign=old.foreign.clone();if let Some(f)=&mut foreign {let old_prepared=prepare(&old.snapshot,&old.spec)?;remap_foreign_fields(f,&old_prepared,&prepared,&old.spec,&spec)?;}
-        let table=summary_prepared(&prepared,&spec,foreign.as_ref())?;
+        let prepared=if let Some(f)=&foreign{prepare_with_exclusions(&data,&spec,&f.excluded)?}else{prepared};let table=summary_prepared(&prepared,&spec,foreign.as_ref())?;
         guard(self,index,&old,&table)?;let origin=old.foreign.as_ref().map_or((1,1),|f|f.origin);let extent=extent(&old)?;
         let target = self.sheet_names().iter().position(|n| n == &spec.target).ok_or_else(|| fail("Pivot sheet is missing"))? as u32;
         write_at(self,target,&table,extent,origin)?;
@@ -624,7 +627,7 @@ impl Workbook {
             spec.target=old.spec.target.clone();
             let (data,prepared)=snapshot_prepared(self,&spec)?;let mut foreign=old.foreign.clone();if let Some(f)=&mut foreign {if spec.values!=old.spec.values {f.captions.clear();f.data_formats.clear();}
                 if spec.source!=old.spec.source||spec.range!=old.spec.range {f.excluded.clear();f.formats.clear();f.field_captions.clear();}else{let old_prepared=prepare(&old.snapshot,&old.spec)?;remap_foreign_fields(f,&old_prepared,&prepared,&old.spec,&spec)?;}}
-            let table=summary_prepared(&prepared,&spec,foreign.as_ref())?;let origin=foreign.as_ref().map_or((1,1),|f|f.origin);let extent=extent(old)?;
+            let prepared=if let Some(f)=&foreign{prepare_with_exclusions(&data,&spec,&f.excluded)?}else{prepared};let table=summary_prepared(&prepared,&spec,foreign.as_ref())?;let origin=foreign.as_ref().map_or((1,1),|f|f.origin);let extent=extent(old)?;
             let candidate=Pivot {part:old.part.clone(),spec:spec.clone(),snapshot:data.clone(),foreign:foreign.clone(),auto_fit_widths:if old.foreign.is_none(){old.auto_fit_widths.clone()}else{PivotAutoFitWidths::default()}};guard(self,index,&candidate,&table)?;let mut pivots=self.pivots.clone();pivots[index]=candidate;let mut remaining=(0..pivots.len()).collect::<BTreeSet<_>>();while !remaining.is_empty() {let i=remaining.iter().find(|&&i|!remaining.iter().any(|&j|depends(&pivots[i],&pivots[j]))).copied().ok_or_else(||fail("A pivot cannot depend on its own output"))?;remaining.remove(&i);}
             let target=self.sheet_names().iter().position(|n|n==&spec.target).ok_or_else(||fail("Pivot sheet is missing"))? as u32;
             write_at(self,target,&table,extent,origin)?;
@@ -818,7 +821,7 @@ pub fn apply(pkg: &mut Package, wb: &Workbook) {
     for p in &wb.pivots {
         if p.foreign.as_ref().is_some_and(|f|!f.dirty) {continue;}
         let Some((_, target)) = sheets.iter().find(|(n,_)| n == &p.spec.target) else { continue };
-        let Ok(prepared)=prepare(&p.snapshot,&p.spec) else {continue};let Ok(table)=summary_prepared(&prepared,&p.spec,p.foreign.as_ref()) else {continue};
+        let Ok(prepared)=prepare_with_exclusions(&p.snapshot,&p.spec,p.foreign.as_ref().map(|f|f.excluded.as_slice()).unwrap_or_default()) else {continue};let Ok(table)=summary_prepared(&prepared,&p.spec,p.foreign.as_ref()) else {continue};
         let id=if p.foreign.is_some() {format!("Imported_{}",p.part.bytes().map(|b|format!("{b:02x}")).collect::<String>())}else{owned_id(&p.part).unwrap_or("1").into()};
         let cache = format!("xl/pivotCache/pureofficeCache{id}.xml"); let records = format!("xl/pivotCache/pureofficeRecords{id}.xml");
         let rid = relate(pkg,&main,&cache,"pivotCacheDefinition");
@@ -965,6 +968,10 @@ mod foreign_fixtures;
 mod tests {
     use super::*;
     fn spec() -> PivotSpec { PivotSpec { source:"Sheet1".into(),range:(1,1,5,3),rows:vec![0],columns:vec![1],values:vec![PivotValue { field:2,aggregate:Aggregate::Sum }],filters:vec![],date_group:None,numeric_group:None,manual_groups:vec![],target:String::new() } }
+    #[test]
+    fn manual_cache_exclusions_share_budget_without_filtering_rows() {
+        let data=vec![vec![json!("Category"),json!("Amount")],vec![json!("East"),json!(10)]];let mut s=spec();s.rows=vec![2];s.columns.clear();s.values=vec![PivotValue {field:1,aggregate:Aggregate::Sum}];s.manual_groups=vec![ManualGrouping {field:0,groups:vec![ManualGroup {name:"Eastern".into(),members:vec![json!("East")]}]}];let empty=prepare_with_exclusions(&data,&s,&[]).unwrap();let prepared=prepare_with_exclusions(&data,&s,&[(0,vec![json!(7)])]).unwrap();assert!(prepared.manual_groups[0].cache_positions.contains_key(&key(&json!(7))));assert_eq!(summary_prepared(&empty,&s,None).unwrap(),summary_prepared(&prepared,&s,None).unwrap());assert!(prepare_with_exclusions(&data,&s,&[(0,vec![json!({"invalid":true})])]).is_err());let values=(0..30_000).map(|value|json!(value)).collect();assert!(prepare_with_exclusions(&data,&s,&[(0,values)]).is_err_and(|error|error.to_string().contains("budget")));
+    }
     #[test]
     fn manual_grouping_keeps_typed_members_unassigned_values_and_filter_cache_mapping() {
         let data=vec![vec![json!("Category"),json!("Sales"),json!("Region")],vec![json!(1),json!(10),json!("E")],vec![json!("1"),json!(20),json!("E")],vec![json!(true),json!(30),json!("W")],vec![Value::Null,json!(40),json!("W")],vec![json!("(空白)"),json!(50),json!("W")]];
