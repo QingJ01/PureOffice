@@ -3001,6 +3001,17 @@ mod ime_tests {
         (tables.len(),paragraphs)
     }
 
+    #[gpui::test]
+    fn pr18_round3_0006_zero_resets_absolute_line_spacing(cx: &mut TestAppContext) {
+        let mut block = Block::text("text"); let id = block.id; block.para.absolute_line_spacing = Some(crate::model::AbsoluteLineSpacing::Exact(480));
+        let view = cx.add_window(|window, cx| WriterView::build(Document { blocks: vec![block], ..Default::default() }, None, Default::default(), window, cx));
+        view.update(cx, |view, window, cx| {
+            view.core.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 4) };
+            view.apply_dialog_result(&crate::writer::dialogs::DialogResult::Paragraph(crate::writer::dialogs::ParaResult { line_spacing: Some(0.), ..Default::default() }), window, cx);
+            assert!(view.core.doc.blocks[0].para.absolute_line_spacing.is_none());
+        }).unwrap();
+    }
+
     #[test]
     fn page_info_change_detection_includes_current_and_total() {
         assert!(super::page_info_changed((1,2),(2,2)));

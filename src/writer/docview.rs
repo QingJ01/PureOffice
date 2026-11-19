@@ -605,6 +605,7 @@ impl WriterView {
             }
             if let Some(v) = line_spacing {
                 p.line_spacing = v.max(0.);
+                p.absolute_line_spacing = None;
             }
         });
         self.core.dirty = false;

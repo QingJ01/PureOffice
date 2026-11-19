@@ -2237,6 +2237,9 @@ struct StyleInfo {
     name: String,
     /// The style's own list: (numId, ilvl).
     num: Option<(u32, u32)>,
+    based_on: Option<String>,
+    default: bool,
+    line_spacing: Option<crate::model::Paragraph>,
 }
 
 /// styleId → name + style-level numbering.
@@ -2253,7 +2256,11 @@ fn styles(xml: &str) -> FxHashMap<String, StyleInfo> {
             let ilvl: u32 = np.el("w:ilvl").and_then(|e| e.val().parse().ok()).unwrap_or(0);
             (id != 0).then_some((id, ilvl))
         });
-        out.insert(id.to_string(), StyleInfo { name, num });
+        let line_spacing = s.el("w:pPr").filter(|p| p.el("w:spacing").and_then(|s| s.attr("w:line")).is_some()).map(|p| parse_paragraph_properties(p).2);
+        out.insert(id.to_string(), StyleInfo { name, num, based_on: s.el("w:basedOn").map(|e| e.val().to_owned()), default: s.attr("w:type") == Some("paragraph") && matches!(s.attr("w:default"), Some("1" | "true")), line_spacing });
+    }
+    if let Some(ppr) = root.el("w:docDefaults").and_then(|d| d.el("w:pPrDefault")).and_then(|d| d.el("w:pPr")) {
+        out.insert(String::new(), StyleInfo { name: String::new(), num: None, based_on: None, default: false, line_spacing: Some(parse_paragraph_properties(ppr).2) });
     }
     out
 }
@@ -2642,8 +2649,21 @@ struct Imp<'a> {
 impl Imp<'_> {
     // ---------- paragraph ----------
 
+    fn inherited_line_spacing(&self, style: Option<&str>) -> Option<crate::model::Paragraph> {
+        let mut id = style.map(str::to_owned).or_else(|| self.styles.iter().find(|(_, s)| s.default).map(|(id, _)| id.clone()));
+        for _ in 0..self.styles.len() {
+            let Some(current) = id.take().and_then(|id| self.styles.get(&id)) else { break };
+            if let Some(spacing) = current.line_spacing { return Some(spacing); }
+            id = current.based_on.clone();
+        }
+        self.styles.get("").and_then(|s| s.line_spacing)
+    }
+
     fn para(&mut self, p: &El) -> Para {
         let mut out = Para::default();
+        if let Some(spacing) = self.inherited_line_spacing(p.el("w:pPr").and_then(|p| p.el("w:pStyle")).map(|s| s.val())) {
+            out.para.line_spacing = spacing.line_spacing; out.para.absolute_line_spacing = spacing.absolute_line_spacing;
+        }
         if let Some(ppr) = p.el("w:pPr") {
             out.section_break = ppr.el("w:sectPr").is_some();
             if let Some(s) = ppr.el("w:pStyle") {
@@ -2682,8 +2702,10 @@ impl Imp<'_> {
             if let Some(spacing) = ppr.el("w:spacing") {
                 out.para.space_before = spacing.attr("w:before").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
                 out.para.space_after = spacing.attr("w:after").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
-                out.para.absolute_line_spacing = crate::model::AbsoluteLineSpacing::parse(spacing.attr("w:lineRule").unwrap_or("auto"), spacing.attr("w:line").unwrap_or("0"));
-                out.para.line_spacing = if out.para.absolute_line_spacing.is_some() { 0. } else { spacing.attr("w:line").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 240. };
+                if let Some(line) = spacing.attr("w:line") {
+                    out.para.absolute_line_spacing = crate::model::AbsoluteLineSpacing::parse(spacing.attr("w:lineRule").unwrap_or("auto"), line);
+                    out.para.line_spacing = if out.para.absolute_line_spacing.is_some() { 0. } else { line.parse::<f32>().unwrap_or(0.) / 240. };
+                }
             }
             if let Some(change) = ppr.el("w:pPrChange") {
                 let previous = change.el("w:pPr");
@@ -4690,6 +4712,24 @@ mod revision_import_preflight_tests {
         }
         assert_eq!(serde_json::from_str::<crate::model::Paragraph>("{}").unwrap(), Default::default());
         for xml in ["<p line-rule=\"exact\">x</p>", "<p line-rule=\"bogus\" line-twips=\"480\">x</p>"] { assert!(crate::docxml::parse(xml).is_err()); }
+    }
+
+    #[test]
+    fn pr18_round3_0005_inherited_line_height_is_not_zeroed() {
+        let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:pStyle w:val="Tall"/><w:spacing w:before="120"/></w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+        let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:type="paragraph" w:styleId="Tall"><w:pPr><w:spacing w:line="480" w:lineRule="auto"/></w:pPr></w:style></w:styles>"#);
+        let imported = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap();
+        assert_eq!(imported.doc.blocks[0].para.line_spacing, 2.);
+    }
+
+    #[test]
+    fn pr18_round3_0005_line_spacing_inheritance_defaults_chains_and_overrides() {
+        let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:line="720"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Base"><w:pPr><w:spacing w:line="480" w:lineRule="exact"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Base"/></w:style><w:style w:type="character" w:default="1" w:styleId="Character"/><w:style w:type="paragraph" w:styleId="Cycle"><w:basedOn w:val="Cycle"/></w:style></w:styles>"#);
+        for (ppr, multiplier, absolute) in [("", 0., Some(AbsoluteLineSpacing::Exact(480))), (r#"<w:pStyle w:val="Child"/><w:spacing w:before="120"/>"#, 0., Some(AbsoluteLineSpacing::Exact(480))), (r#"<w:pStyle w:val="Child"/><w:spacing w:line="240" w:lineRule="auto"/>"#, 1., None), (r#"<w:pStyle w:val="Cycle"/>"#, 3., None)] {
+            let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr>{ppr}</w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+            let mut doc = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap().doc;
+            for _ in 0..2 { assert_eq!(doc.blocks[0].para.line_spacing, multiplier); assert_eq!(doc.blocks[0].para.absolute_line_spacing, absolute); doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc; }
+        }
     }
 
     #[test]
