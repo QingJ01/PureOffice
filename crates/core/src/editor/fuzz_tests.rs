@@ -118,7 +118,24 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(34) {
+    match rng.below(35) {
+        34 => {
+            let mut tables = Vec::new();
+            c.doc.for_each_block(|block| if matches!(block.kind, BlockKind::Table(_)) { tables.push(block.id); });
+            if tables.is_empty() { return "tracked_table_row_skipped".into(); }
+            let table = *rng.pick(&tables);
+            let nr = c.table(table).map_or(0, |table| table.rows.len());
+            c.set_tracking(true, "Fuzz Author");
+            if rng.chance(50) {
+                c.table_insert(table, false, rng.below(nr + 1));
+                "tracked_table_row_insert".into()
+            } else if nr > 0 {
+                let row = rng.below(nr);
+                c.select_cells(CellSel { table, anchor: (row, 0), head: (row, 0), kind: CellSelKind::Rows });
+                c.table_delete_selected();
+                "tracked_table_row_delete".into()
+            } else { "tracked_table_row_skipped".into() }
+        }
         33 => {
             let candidates: Vec<_> = us.windows(2).filter_map(|pair| {
                 let (left, right) = (pair[0], pair[1]);

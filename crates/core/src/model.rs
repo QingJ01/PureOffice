@@ -575,6 +575,7 @@ pub struct Table {
     /// A full rows × columns grid; slots hidden under a merged cell hold
     /// [`TableCell::covered`] (DocxXML simply omits them).
     pub rows: Vec<Vec<TableCell>>,
+    pub row_revisions: Vec<Option<Tracked>>,
 }
 
 impl Table {
@@ -583,6 +584,24 @@ impl Table {
 
     pub fn ncols(&self) -> usize {
         self.col_widths.len()
+    }
+
+    pub fn row_revisions_aligned(&self) -> bool {
+        self.row_revisions.len() == self.rows.len()
+    }
+
+    pub fn has_row_revisions(&self) -> bool {
+        self.row_revisions.iter().any(Option::is_some)
+    }
+
+    pub fn row_revision_shape_valid(&self) -> bool {
+        if !self.row_revisions_aligned() || self.rows.is_empty() || self.ncols() == 0
+            || self.rows.iter().any(|row| row.len() != self.ncols() || row.iter().any(|cell| cell.colspan != 1 || cell.rowspan != 1))
+            || self.row_revisions.iter().enumerate().any(|(row, marker)| row < self.header_rows && marker.is_some())
+            || self.row_revisions.iter().all(Option::is_some)
+        { return false; }
+        let kind = self.row_revisions.iter().flatten().next().map(|marker| marker.kind);
+        self.row_revisions.iter().flatten().all(|marker| Some(marker.kind) == kind)
     }
 
     /// The visible cell whose span covers slot `(r, c)`.
@@ -610,6 +629,12 @@ impl Table {
     /// Make the grid rectangular and every span fit: rows padded to the column
     /// count, spans clipped to the grid, and orphaned covered slots revived.
     pub fn repair(&mut self) {
+        if !self.row_revisions_aligned() {
+            if self.has_row_revisions() { return; }
+            self.row_revisions.resize(self.rows.len(), None);
+            self.row_revisions.truncate(self.rows.len());
+        }
+        if self.has_row_revisions() && !self.row_revision_shape_valid() { return; }
         let n = self.rows.iter().map(|r| r.len()).max().unwrap_or(0).max(self.col_widths.len()).max(1);
         self.col_widths.resize(n, Self::DEFAULT_WIDTH);
         if !self.col_aligns.is_empty() {
@@ -618,6 +643,7 @@ impl Table {
         }
         if self.rows.is_empty() {
             self.rows.push(vec![]);
+            self.row_revisions.push(None);
         }
         for row in &mut self.rows {
             row.resize_with(n, TableCell::empty);
@@ -724,6 +750,7 @@ impl Table {
 
     /// A new empty row before row `at`; cells merged across that boundary grow.
     pub fn insert_row(&mut self, at: usize) {
+        if !self.row_revisions_aligned() { return; }
         let at = at.min(self.rows.len());
         let reference = if at > 0 { self.rows.get(at - 1) } else { self.rows.first() };
         let aligns: Vec<Align> = (0..self.ncols()).map(|col| {
@@ -735,6 +762,7 @@ impl Table {
             (top, c, end - top, cs, cell)
         });
         let cells = cells.collect();
+        self.row_revisions.insert(at, None);
         self.put_cells(nrows, cells);
         if let Some(row) = self.rows.get_mut(at) {
             for (col, cell) in row.iter_mut().enumerate() {
@@ -762,6 +790,7 @@ impl Table {
     /// Removes rows `range`; merged cells shrink, and one that started in
     /// the range moves (with its content) to the first row after it.
     pub fn delete_rows(&mut self, range: std::ops::Range<usize>) {
+        if !self.row_revisions_aligned() { return; }
         let (a, b) = (range.start, range.end.min(self.rows.len()));
         if a >= b {
             return;
@@ -773,6 +802,7 @@ impl Table {
             (top, c, end.saturating_sub(top), cs, cell)
         });
         let cells = cells.collect();
+        self.row_revisions.drain(a..b);
         self.put_cells(nrows, cells);
     }
 
@@ -799,6 +829,7 @@ impl Table {
     pub fn move_rows(&mut self, range: std::ops::Range<usize>, to: usize) {
         let order = reordered(self.rows.len(), range, to);
         self.rows = permute(std::mem::take(&mut self.rows), &order);
+        self.row_revisions = permute(std::mem::take(&mut self.row_revisions), &order);
         self.repair();
     }
 
@@ -1534,11 +1565,29 @@ mod tests {
         let rows = (0..nr)
             .map(|r| (0..nc).map(|c| TableCell { blocks: vec![Block::text(&format!("{r}{c}"))], ..TableCell::empty() }).collect())
             .collect();
-        Table { col_widths: vec![100.; nc], col_aligns: vec![], header_rows: 0, header_col: false, rows }
+        Table { col_widths: vec![100.; nc], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None; nr], rows }
     }
 
     fn text(t: &Table, r: usize, c: usize) -> String {
         t.rows[r][c].blocks.iter().map(|b| b.text.text.clone()).collect::<Vec<_>>().join("+")
+    }
+
+    #[test]
+    fn table_row_revision_indices_follow_model_edits_and_repair_keeps_orphans() {
+        let mut t = grid(3, 2);
+        let marker = Tracked { kind: TrackKind::Ins, id: "42".into(), author: "Ada".into(), date: "date".into() };
+        t.row_revisions[1] = Some(marker.clone());
+        t.insert_row(0);
+        assert_eq!(t.row_revisions[2], Some(marker.clone()));
+        t.delete_rows(0..1);
+        assert_eq!(t.row_revisions[1], Some(marker.clone()));
+        t.move_rows(1..2, 3);
+        assert_eq!(t.row_revisions[2], Some(marker.clone()));
+        assert!(t.row_revisions_aligned());
+        t.row_revisions.push(Some(marker));
+        let invalid = t.clone();
+        t.repair();
+        assert_eq!(t, invalid);
     }
 
     #[test]

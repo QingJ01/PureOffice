@@ -84,6 +84,7 @@ fn export_features_for_audit() {
         ],
         header_rows: 1,
         header_col: false,
+        row_revisions: vec![None; 4],
         col_widths: vec![50., 50.],
         col_aligns: vec![],
     });

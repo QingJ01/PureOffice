@@ -740,8 +740,15 @@ impl DocxWriter<'_> {
         s.push_str("</w:tblGrid>");
         for (r, row) in t.rows.iter().enumerate() {
             s.push_str("<w:tr>");
-            if r < t.header_rows {
-                s.push_str("<w:trPr><w:tblHeader/></w:trPr>");
+            let revision = t.row_revisions.get(r).and_then(Option::as_ref);
+            if r < t.header_rows || revision.is_some() {
+                s.push_str("<w:trPr>");
+                if r < t.header_rows { s.push_str("<w:tblHeader/>"); }
+                if let Some(revision) = revision {
+                    let tag = if revision.kind == crate::model::TrackKind::Ins { "ins" } else { "del" };
+                    write!(s, "<w:{tag}{}/>", revision_attrs(revision)).unwrap();
+                }
+                s.push_str("</w:trPr>");
             }
             for (c, cell) in row.iter().enumerate() {
                 if cell.is_covered() {
@@ -1714,6 +1721,7 @@ mod tests {
                     col_aligns: vec![],
                     header_rows: 1,
                     header_col: false,
+                    row_revisions: vec![None; 4],
                     rows: vec![
                         vec![cell("指标"), cell("数值")],
                         vec![TableCell { blocks: vec![Block::text("合并")], colspan: 2, ..TableCell::empty() }, TableCell::covered()],
@@ -1872,7 +1880,7 @@ mod tests {
     fn format_and_boundary_revisions_round_trip_inside_table_cells() {
         let mut cell = TableCell::empty();
         cell.blocks = vec![Block::text("A🙂B"), Block::text("cell format")];
-        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![cell]] };
+        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
         let mut doc = Document { blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() };
         doc.tracking.enabled = true;
         doc.tracking.author = "Ada".into();

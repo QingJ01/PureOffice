@@ -699,6 +699,7 @@ mod tests {
                 col_aligns: vec![],
                 header_rows: 1,
                 header_col: false,
+                row_revisions: vec![None; 2],
                 rows: vec![
                     vec![crate::model::TableCell { blocks: vec![Block::text("名称")], ..crate::model::TableCell::empty() }, crate::model::TableCell { blocks: vec![Block::text("值")], ..crate::model::TableCell::empty() }],
                     vec![crate::model::TableCell { blocks: vec![Block::text("Producer")], ..crate::model::TableCell::empty() }, crate::model::TableCell { blocks: vec![Block::text("Quartz PDFContext")], ..crate::model::TableCell::empty() }],

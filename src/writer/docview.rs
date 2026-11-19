@@ -1073,6 +1073,7 @@ mod docx_save_toc_regression_tests {
             col_aligns: vec![None],
             header_rows: 0,
             header_col: false,
+            row_revisions: vec![None],
             rows: vec![vec![cell]],
         }), RichText::default());
         assert!(docx_save_toc(&Document { blocks: vec![table], ..Default::default() }, Some(&empty_source)).unwrap());
