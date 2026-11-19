@@ -426,6 +426,7 @@ fn html_export_content(source:Option<&str>,original:Option<(&[u8],&str)>,fingerp
     HtmlExportContent::Visual(Document {title:Default::default(),..doc.clone()})
 }
 
+#[cfg(test)]
 fn html_markdown_source(source:Option<&str>,original:Option<(&[u8],&str)>,fingerprint:&str,doc:&Document)->String {
     match html_export_content(source,original,fingerprint,doc) {
         HtmlExportContent::Markdown(source)=>source,

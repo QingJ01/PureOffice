@@ -319,7 +319,7 @@ mod tests {
         let mut inline_code=crate::model::RichText::default();
         inline_code.push("one\ntwo",crate::model::Marks {code:true,..Default::default()});
         let code_doc=crate::model::Document {blocks:vec![crate::model::Block::new(crate::model::BlockKind::Text,inline_code.clone())],..Default::default()};
-        assert_eq!(crate::markdown::source_export(&code_doc),format!("\x60one<br>two\x60\n"));
+        assert_eq!(crate::markdown::source_export(&code_doc),"\x60one<br>two\x60\n");
 
         let mut table_code=crate::model::RichText::default();
         table_code.push("cell one\ncell two",crate::model::Marks {code:true,..Default::default()});
