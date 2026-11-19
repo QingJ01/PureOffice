@@ -984,6 +984,10 @@ fn validate_revision_paragraph(p: &El, projected: &Para, imp: &Imp, part: &str) 
     if projected.paragraph_format_revision.as_ref().is_some_and(|history| projected.para.absolute_line_spacing.is_some() || history.previous.para.absolute_line_spacing.is_some()) {
         return Err(unsupported("paragraph format history inherits absolute line spacing outside the modeled snapshot"));
     }
+    let props = p.el("w:pPr");
+    if projected.paragraph_format_revision.is_some() && [props, props.and_then(|p| p.el("w:pPrChange")).and_then(|p| p.el("w:pPr"))].into_iter().any(|state| imp.inherits_style_indent(state)) {
+        return Err(unsupported("paragraph format history inherits indentation outside the modeled snapshot"));
+    }
     if p.name != "w:p" || p.namespace_uri != WORD_NS { return Err(unsupported("paragraph namespace is not consumed by the body importer")); }
     for child in p.children.iter().filter_map(Node::el) {
         let local = child.name.rsplit(':').next().unwrap_or(&child.name);
@@ -2166,6 +2170,7 @@ struct StyleInfo {
     based_on: Option<String>,
     default: bool,
     line_spacing: Option<crate::model::Paragraph>,
+    indent: Option<El>,
 }
 
 /// styleId → name + style-level numbering.
@@ -2183,10 +2188,10 @@ fn styles(xml: &str) -> FxHashMap<String, StyleInfo> {
             (id != 0).then_some((id, ilvl))
         });
         let line_spacing = s.el("w:pPr").filter(|p| p.el("w:spacing").and_then(|s| s.attr("w:line")).is_some()).map(|p| parse_paragraph_properties(p).2);
-        out.insert(id.to_string(), StyleInfo { name, num, based_on: s.el("w:basedOn").map(|e| e.val().to_owned()), default: s.attr("w:type") == Some("paragraph") && matches!(s.attr("w:default"), Some("1" | "true")), line_spacing });
+        out.insert(id.to_string(), StyleInfo { name, num, based_on: s.el("w:basedOn").map(|e| e.val().to_owned()), default: s.attr("w:type") == Some("paragraph") && matches!(s.attr("w:default"), Some("1" | "true")), line_spacing, indent: s.el("w:pPr").and_then(|p| p.el("w:ind")).cloned() });
     }
     if let Some(ppr) = root.el("w:docDefaults").and_then(|d| d.el("w:pPrDefault")).and_then(|d| d.el("w:pPr")) {
-        out.insert(String::new(), StyleInfo { name: String::new(), num: None, based_on: None, default: false, line_spacing: Some(parse_paragraph_properties(ppr).2) });
+        out.insert(String::new(), StyleInfo { name: String::new(), num: None, based_on: None, default: false, line_spacing: Some(parse_paragraph_properties(ppr).2), indent: ppr.el("w:ind").cloned() });
     }
     out
 }
@@ -2574,6 +2579,18 @@ struct Imp<'a> {
 
 impl Imp<'_> {
     // ---------- paragraph ----------
+
+    fn inherits_style_indent(&self, ppr: Option<&El>) -> bool {
+        let direct = ppr.and_then(|p| p.el("w:ind"));
+        let inherits = |style: &StyleInfo| style.indent.as_ref().is_some_and(|ind| ind.attrs.iter().any(|(name, _)| name != "xmlns" && !name.starts_with("xmlns:") && direct.and_then(|ind| ind.attr(name)).is_none()));
+        let mut id = ppr.and_then(|p| p.el("w:pStyle")).map(|s| s.val().to_owned()).or_else(|| self.styles.iter().find(|(_, s)| s.default).map(|(id, _)| id.clone()));
+        for _ in 0..self.styles.len() {
+            let Some(current) = id.take().and_then(|id| self.styles.get(&id)) else { break };
+            if inherits(current) { return true; }
+            id = current.based_on.clone();
+        }
+        self.styles.get("").is_some_and(inherits)
+    }
 
     fn inherited_line_spacing(&self, style: Option<&str>) -> Option<crate::model::Paragraph> {
         let mut id = style.map(str::to_owned).or_else(|| self.styles.iter().find(|(_, s)| s.default).map(|(id, _)| id.clone()));
@@ -3948,6 +3965,27 @@ mod revision_import_preflight_tests {
         for _ in 0..2 {
             let mut core = crate::editor::core::Core::new(doc.clone()); core.review_all(false); assert_eq!(core.doc.blocks[0].para.line_spacing, 2.);
             doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+        }
+    }
+
+    #[test]
+    fn pr18_delta_036e1499_0001_inherited_indent_is_not_reset_on_rejection() {
+        for inherited in [r#"<w:docDefaults><w:pPrDefault><w:pPr><w:ind w:left="360"/></w:pPr></w:pPrDefault></w:docDefaults>"#, r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:basedOn w:val="Base"/></w:style><w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:ind w:left="360"/></w:pPr></w:style>"#] {
+            let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}">{inherited}</w:styles>"#);
+            for old in ["", r#"<w:ind w:right="0"/>"#, r#"<w:ind w:left="300"/>"#] {
+                let history = format!(r#"<w:pPrChange w:id="1" w:author="Ada"><w:pPr>{old}<w:jc w:val="left"/></w:pPr></w:pPrChange>"#);
+                for revision in ["", history.as_str()] {
+                    let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:ind w:left="720"/><w:jc w:val="right"/>{revision}</w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+                    let imported = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default());
+                    let inherits = !revision.is_empty() && !old.contains("w:left");
+                    let mut doc = match imported { Err(ImportError::Unsupported(_)) if inherits => continue, other => other.unwrap().doc };
+                    for _ in 0..2 {
+                        let mut core = crate::editor::core::Core::new(doc.clone()); core.review_all(false);
+                        assert_eq!(core.doc.blocks[0].para.indent_left, if revision.is_empty() { 48. } else if inherits { 24. } else { 20. });
+                        doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+                    }
+                }
+            }
         }
     }
 
