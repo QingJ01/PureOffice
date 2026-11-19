@@ -292,6 +292,18 @@ mod tests {
     }
 
     #[gpui::test]
+    fn foreign_copy_inside_app_created_group_survives_edit_save_cycles(cx:&mut TestAppContext){
+        for execute in [false,true]{for inner_edit in [false,true]{
+            let mut p=foreign_fixture();p.slides[0].shapes.push(Shape::new(910,"Sibling","rect",(10,20,100,100)));p.slides[0].shapes.push(Shape::new(920,"Elsewhere","rect",(5000,20,100,100)));p.slides[0].dirty=true;let p=Presentation::open(&p.save().unwrap()).unwrap();let foreign=p.slides[0].shapes.iter().position(|s|s.diagram_parts.is_some()).unwrap();let sibling=p.slides[0].shapes.iter().position(|s|s.id==910).unwrap();
+            let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(p,None,"App group".into(),window,cx));
+            cx.update(|window,app|view.update(app,|v,cx|{v.set_sel(vec![foreign,sibling]);v.group_selected(cx);let group=v.pres.slides[0].shapes.iter().position(|s|s.kind==Kind::Group).unwrap();let gid=v.pres.slides[0].shapes[group].id;let at=v.pres.slides[0].shapes[group].children.iter().position(|s|s.diagram_parts.is_some()).unwrap();v.group_stack=vec![group];v.selected=Some(at);v.copy_foreign_smartart(execute,window,cx);assert_eq!(v.pres.slides[0].shapes[group].children.len(),3,"copy failed: {:?}",v.note);
+                for cycle in 0..3{if cycle>0{if inner_edit{let g=v.pres.slides[0].shapes.iter_mut().find(|s|s.id==gid).unwrap();let s=g.children.iter_mut().find(|s|s.id==910).unwrap();let frame=(s.x+100,s.y,s.w,s.h);s.set_frame(frame);}else{let s=v.pres.slides[0].shapes.iter_mut().find(|s|s.id==920).unwrap();s.x+=100;s.dirty=true;}v.pres.slides[0].dirty=true;}
+                    let bytes=v.pres.save().unwrap();let reopened=Presentation::open(&bytes).unwrap();let g=reopened.slides[0].shapes.iter().find(|s|s.id==gid).unwrap();assert_eq!(g.children.len(),3,"cycle={cycle} execute={execute} inner={inner_edit}");assert!(g.children.iter().any(|c|c.kind==Kind::Group&&c.diagram_parts.is_none()));if inner_edit{assert_eq!(g.children.iter().find(|s|s.id==910).unwrap().x,10+100*cycle as i64);}}
+            }));
+        }}
+    }
+
+    #[gpui::test]
     fn foreign_cache_copy_targets_nested_group_and_undo_redo_is_atomic(cx:&mut TestAppContext){
         let p=nested_foreign_fixture();let group=p.slides[0].shapes.iter().position(|shape|shape.id==900).unwrap();let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(p,None,"Foreign SmartArt nested copy".into(),window,cx));
         cx.update(|window,app|view.update(app,|v,cx|{v.group_stack=vec![group];v.selected=Some(0);let original_id=v.active_shape(0).unwrap().id;let parts=v.active_shape(0).unwrap().diagram_parts.as_ref().unwrap().clone();let original=v.pres.pkg.get(&parts.drawing.part).unwrap().to_vec();let package=v.pres.pkg.write();let history=v.undo.len();v.editable_cache_copy(window,cx);assert_eq!(v.group_stack,vec![group]);assert_eq!(v.selected,Some(1));assert_eq!(v.active_shape(1).unwrap().kind,Kind::Group);assert!(v.active_shape(1).unwrap().diagram_parts.is_none());assert_eq!(v.undo.len(),history+1);assert_eq!(v.pres.pkg.get(&parts.drawing.part).unwrap(),original);assert_eq!(v.pres.pkg.write(),package);assert_eq!(v.active_shape(0).unwrap().id,original_id);v.undo(cx);assert_eq!(v.pres.slides[0].shapes[group].children.len(),1);v.redo(cx);assert_eq!(v.pres.slides[0].shapes[group].children.len(),2);v.group_stack=vec![group];v.selected=Some(0);v.run_command("sl-smartart-layout-copy",window,cx);assert_eq!(v.pres.slides[0].shapes[group].children.len(),3);assert!(v.pres.slides[0].shapes[group].children[1].diagram_parts.is_none());assert!(v.pres.slides[0].shapes[group].children[2].diagram_parts.is_none());}));

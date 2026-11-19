@@ -1380,3 +1380,18 @@ fn chart_add_and_recursive_save_preflight_are_transactional() {
     let mut broken=Presentation::new();let id=broken.add_chart(0,combo_chart()).unwrap();broken.slides[0].shapes.iter_mut().find(|s|s.id==id).unwrap().embed=Some("rIdMissing".into());let package=broken.pkg.write();let dirty=broken.slides[0].dirty;assert!(broken.save().is_err());assert_eq!(broken.pkg.write(),package);assert_eq!(broken.slides[0].dirty,dirty);
     let mut broken=Presentation::new();let id=broken.add_chart(0,combo_chart()).unwrap();broken.slides[0].shapes.iter_mut().find(|s|s.id==id).unwrap().chart_part=Some("ppt/charts/missing.xml".into());let package=broken.pkg.write();assert!(broken.save().is_err());assert_eq!(broken.pkg.write(),package);
 }
+
+#[test]
+fn in_group_child_edits_and_group_moves_persist_across_saves(){
+    fn find(shapes:&[Shape],id:u32)->Option<&Shape>{shapes.iter().find_map(|s|if s.id==id{Some(s)}else{find(&s.children,id)})}
+    fn find_mut(shapes:&mut [Shape],id:u32)->Option<&mut Shape>{for s in shapes{if s.id==id{return Some(s);};if let Some(found)=find_mut(&mut s.children,id){return Some(found);}}None}
+    for imported in [false,true]{
+        let mut p=Presentation::new();let mut g=Shape::new(102,"G","rect",(1000,1000,2500,500));g.kind=Kind::Group;g.children=vec![Shape::new(100,"A","rect",(1000,1000,500,500)),Shape::new(101,"B","rect",(3000,1000,500,500))];p.slides[0].shapes.push(g);p.slides[0].shapes.push(Shape::new(103,"Elsewhere","rect",(9000,9000,100,100)));p.slides[0].dirty=true;
+        let first=p.save().unwrap();if imported{p=Presentation::open(&first).unwrap();}
+        let child=find_mut(&mut p.slides[0].shapes,100).unwrap();child.x+=700;child.dirty=true;p.slides[0].dirty=true;
+        let reopened=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(find(&reopened.slides[0].shapes,100).unwrap().x,1700,"imported={imported}");
+        let group=find_mut(&mut p.slides[0].shapes,102).unwrap();let frame=(group.x+1000,group.y,group.w,group.h);group.set_frame(frame);p.slides[0].dirty=true;
+        let elsewhere=find_mut(&mut p.slides[0].shapes,103).unwrap();elsewhere.x+=10;elsewhere.dirty=true;
+        for _ in 0..2{let reopened=Presentation::open(&p.save().unwrap()).unwrap();let shapes=&reopened.slides[0].shapes;assert_eq!((find(shapes,100).unwrap().x,find(shapes,101).unwrap().x,find(shapes,102).unwrap().x,find(shapes,103).unwrap().x),(2700,4000,2000,9010),"imported={imported}");p.slides[0].dirty=true;}
+    }
+}

@@ -313,6 +313,15 @@ impl Shape {
         Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, connector_refs:None,text: None,text_margins:DEFAULT_TEXT_MARGINS,text_margins_explicit:false, ph: None, image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
     }
 
+    /// Moves or resizes the frame; an ordinary group's children (absolute coordinates) follow it.
+    pub fn set_frame(&mut self,(x,y,w,h):(i64,i64,i64,i64)){
+        if self.kind==Kind::Group&&self.diagram_parts.is_none()&&(x,y,w,h)!=(self.x,self.y,self.w,self.h){
+            let sx=if self.w!=0{w as f64/self.w as f64}else{1.};let sy=if self.h!=0{h as f64/self.h as f64}else{1.};let(ox,oy)=(self.x,self.y);
+            for c in &mut self.children{c.set_frame((x+((c.x-ox) as f64*sx).round() as i64,y+((c.y-oy) as f64*sy).round() as i64,(c.w as f64*sx).round() as i64,(c.h as f64*sy).round() as i64));}
+        }
+        (self.x,self.y,self.w,self.h)=(x,y,w,h);self.dirty=true;
+    }
+
     /// A shape kept verbatim from `xml` (used for tests and for shapes the model
     /// only partly understands, e.g. 自由曲线).
     pub fn from_xml(id: u32, name: &str, xml: &str) -> Shape {
@@ -918,6 +927,9 @@ impl Presentation {
     }
 
     pub fn save(&mut self) -> Result<Vec<u8>, String> {
+        // Edits inside a group only dirty the edited child; its imported ancestors must be rewritten too.
+        fn propagate(shape:&mut Shape)->Result<bool,String>{let mut dirty=shape.dirty;for child in &mut shape.children{dirty|=propagate(child)?;}if dirty&&shape.kind==Kind::Group&&shape.diagram_parts.is_none(){if shape.raw.is_empty(){shape.dirty=true;}else{shape.invalidate_group_xml()?;}}Ok(dirty)}
+        let mut slides=self.slides.clone();for slide in &mut slides{for shape in &mut slide.shapes{propagate(shape)?;}}self.slides=slides;
         let chart_writes=self.validate_chart_models()?;
         fn validate_native(pkg:&Package,candidate:&mut Package,shapes:&[Shape])->Result<(),String>{
             let mut pending:Vec<_>=shapes.iter().collect();
@@ -982,10 +994,8 @@ impl Presentation {
             self.pkg.put(&s.part, xml.clone(), Some(SLIDE_CT));
             s.src = xml;
             s.animations.dirty=false;
-            for sh in &mut s.shapes {
-                if sh.dirty&&sh.kind==Kind::Group&&sh.diagram_parts.is_none()&&!sh.raw.is_empty(){sh.raw=shape_xml(sh);}
-                sh.dirty = false;
-            }
+            fn settle(sh:&mut Shape){for child in &mut sh.children{settle(child);}if sh.dirty&&!sh.raw.is_empty(){sh.raw=shape_xml(sh);}sh.dirty=false;}
+            for sh in &mut s.shapes {settle(sh);}
             s.dirty = false;
         }
         if self.order_dirty {
