@@ -2579,7 +2579,7 @@ impl Imp<'_> {
             if let Some(spacing) = current.line_spacing { return Some(spacing); }
             id = current.based_on.clone();
         }
-        self.styles.get("").and_then(|s| s.line_spacing)
+        self.styles.get("").and_then(|s| s.line_spacing).filter(|p| p.absolute_line_spacing.is_some())
     }
 
     fn para(&mut self, p: &El) -> Para {
@@ -3886,6 +3886,12 @@ mod revision_import_preflight_tests {
         package.write()
     }
 
+    #[test]
+    fn pr18_round4_0003_saved_body_does_not_apply_the_default_twice() {
+        let mut doc = Document { blocks: vec![Block::text("line\nline")], ..Default::default() };
+        for _ in 0..2 { doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc; assert_eq!(doc.blocks[0].para.line_spacing, 0.); }
+    }
+
     fn related_docx(main_path: &str, main: &str, parts: &[(&str, &str, &str)]) -> Vec<u8> {
         let mut package = Package::new();
         package.put(main_path, main.as_bytes().to_vec(), None);
@@ -4520,7 +4526,7 @@ mod revision_import_preflight_tests {
     #[test]
     fn pr18_round3_0005_line_spacing_inheritance_defaults_chains_and_overrides() {
         let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:line="720"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Base"><w:pPr><w:spacing w:line="480" w:lineRule="exact"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Base"/></w:style><w:style w:type="character" w:default="1" w:styleId="Character"/><w:style w:type="paragraph" w:styleId="Cycle"><w:basedOn w:val="Cycle"/></w:style></w:styles>"#);
-        for (ppr, multiplier, absolute) in [("", 0., Some(AbsoluteLineSpacing::Exact(480))), (r#"<w:pStyle w:val="Child"/><w:spacing w:before="120"/>"#, 0., Some(AbsoluteLineSpacing::Exact(480))), (r#"<w:pStyle w:val="Child"/><w:spacing w:line="240" w:lineRule="auto"/>"#, 1., None), (r#"<w:pStyle w:val="Cycle"/>"#, 3., None)] {
+        for (ppr, multiplier, absolute) in [("", 0., Some(AbsoluteLineSpacing::Exact(480))), (r#"<w:pStyle w:val="Child"/><w:spacing w:before="120"/>"#, 0., Some(AbsoluteLineSpacing::Exact(480))), (r#"<w:pStyle w:val="Child"/><w:spacing w:line="240" w:lineRule="auto"/>"#, 1., None), (r#"<w:pStyle w:val="Cycle"/>"#, 0., None)] {
             let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr>{ppr}</w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
             let mut doc = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap().doc;
             for _ in 0..2 { assert_eq!(doc.blocks[0].para.line_spacing, multiplier); assert_eq!(doc.blocks[0].para.absolute_line_spacing, absolute); doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc; }
