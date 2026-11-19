@@ -131,6 +131,25 @@ fn variations(f:&Face,size:f32)->Vec<(ttf_parser::Tag,f32)> {
     face.variation_axes().into_iter().filter_map(|a| {let value=match &a.tag.to_bytes() {b"opsz"=>size,b"wght" if f.bold=>700.,b"ital" if f.italic=>1.,b"slnt" if f.italic=> -12.,_=>return None};Some((a.tag,value.clamp(a.min_value,a.max_value)))}).collect()
 }
 
+fn semantic_glyphs(face:&Face,text:&str)->Option<Vec<krilla::text::KrillaGlyph>> {
+    let parsed=ttf_parser::Face::parse(&face.data,face.index).ok()?;
+    if text.chars().all(|ch|parsed.glyph_index(ch).is_some_and(|g|g.0!=0)) {return None;}
+    let substitute=parsed.glyph_index('?')?;
+    Some(text.char_indices().map(|(i,ch)| {
+        let glyph=parsed.glyph_index(ch).filter(|g|g.0!=0).unwrap_or(substitute);
+        krilla::text::KrillaGlyph::new(krilla::text::GlyphId::new(glyph.0 as u32),parsed.glyph_hor_advance(glyph).unwrap_or(0) as f32/parsed.units_per_em() as f32,0.,0.,0.,i..i+ch.len_utf8(),None)
+    }).collect())
+}
+
+fn semantic_runs<'a>(span:&'a Span,mut selected:Vec<(Face,&'a str)>)->Vec<(Face,&'a str)> {
+    if selected.is_empty()&&span.color.a==0.&&!span.text.is_empty() {
+        static FONT:OnceLock<Face>=OnceLock::new();
+        let face=FONT.get_or_init(||Face {data:Arc::new(include_bytes!("../../../assets/fonts/katex/KaTeX_Main-Regular.ttf").to_vec()),index:0,bold:false,italic:false});
+        selected.push((face.clone(),&span.text));
+    }
+    selected
+}
+
 /// Advance width of `text` at `size` (pt).
 fn width(f: &Face, text: &str, size: f32) -> f32 {
     let Some(mut face)=rustybuzz::Face::from_slice(&f.data,f.index) else {return text.chars().count() as f32*size*0.6};
@@ -267,7 +286,7 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                     let top = y * s + if *line > 0. { (line * s - tallest * 1.2).max(0.) / 2. } else { 0. };
                     let base = top + tallest * 0.95;
                     for sp in spans {
-                        let resolved=runs(sp);
+                        let resolved=semantic_runs(sp,runs(sp));
                         let size = sp.size * s;
                         let wsp=resolved.iter().map(|(f,text)|width(f,text,sp.size)*s).sum::<f32>();
                         if let Some(bg) = sp.bg
@@ -283,7 +302,9 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                             if let Some(font) = Font::new_variable(krilla::Data::from(f.data.clone()), f.index,&coords) {
                                 sf.set_stroke(None);
                                 sf.set_fill(Some(Fill { paint: color(sp.color).into(),opacity:opacity(sp.color), ..Default::default() }));
-                                sf.draw_text(Point::from_xy(run_x, base), font, size, text, false, TextDirection::Auto);
+                                if let Some(glyphs)=if sp.color.a==0. {semantic_glyphs(&f,text)} else {None} {
+                                    sf.draw_glyphs(Point::from_xy(run_x,base),&glyphs,font,text,size,false);
+                                } else {sf.draw_text(Point::from_xy(run_x, base), font, size, text, false, TextDirection::Auto);}
                             }
                             run_x+=width(&f,text,sp.size)*s;
                         }
@@ -325,6 +346,20 @@ mod tests {
     use super::*;
     use crate::palette::Rgba;
     use crate::pdf::PagePaint;
+
+    #[test]
+    fn wordart_semantics_use_bundled_font_when_no_faces_resolve() {
+        let source="No fonts ? \u{0378}\u{10FFFD}";
+        let mut span=Span {text:source.into(),font:String::new(),size:16.,bold:false,italic:false,color:Rgba {r:0,g:0,b:0,a:0.},bg:None,underline:false,strike:false};
+        let selected=semantic_runs(&span,vec![]);assert_eq!(selected.len(),1);
+        let (face,text)=&selected[0];let glyphs=semantic_glyphs(face,text).unwrap();
+        let font=Font::new_variable(krilla::Data::from(face.data.clone()),face.index,&[]).unwrap();
+        let mut document=Document::new();let mut page=document.start_page_with(PageSettings::new(Size::from_wh(300.,80.).unwrap()));
+        let mut surface=page.surface();surface.set_fill(Some(Fill {paint:color(span.color).into(),opacity:opacity(span.color),..Default::default()}));
+        surface.draw_glyphs(Point::from_xy(5.,20.),&glyphs,font,text,16.,false);surface.finish();page.finish();
+        let parsed=pureoffice_pdf::Pdf::open(document.finish().unwrap()).unwrap();assert_eq!(parsed.text(0).trim(),source);
+        span.color.a=1.;assert!(semantic_runs(&span,vec![]).is_empty());
+    }
 
     #[test]
     fn system_font_instances_keep_logical_advances_at_document_scales() {

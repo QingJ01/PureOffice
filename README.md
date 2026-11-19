@@ -27,6 +27,7 @@
 - **XLS 日期格式与 WEEKNUM 子集**：XLS 写出以自定义 `FORMAT`／`XF` 保留 `m/d/yyyy`、`m/d/yy` 和 `yyyy-mm-dd`；WEEKNUM 仅支持一或两个参数的单元格公式 add-in 路径，条件格式和定义名称公式仍不支持。`WEEKNUM(60,21)` 可保留公式但结果为 `#NUM!`；ISO 周函数对 serial<61 明确拒绝，早期 ISO 兼容未验证。有限 macOS 原生测试范围与仍未覆盖的外部软件、跨平台及损坏／断电场景见 [重构进度](docs/RESTRUCTURE.md#10-进度2026-11-09)。
 - **SmartArt（自有图示）**：支持文字、三套配色及填充／轮廓／阴影；限 1–32 个稳定 ID 节点的增删／重排／parent、normalized frame 与显式连接；支持 Process／Hierarchy／Cycle／List／Grid／Radial／Pyramid，草稿 Apply／Cancel 与 Undo／Redo，写入 PPTX v2 部件并导出内部 PDF。复杂外来图示只读保留；List／Grid／Radial／Pyramid 为自有 `cacheLayoutOnly`，不声明任意复杂 Office/WPS 互操作。受限原生验证与未覆盖边界见[重构进度](docs/RESTRUCTURE.md#10-当前支持范围与验证状态)。
 - **艺术字与修订**：自有文字艺术字支持五种变形、效果编辑与 DOCX／DocxXML 往返，空文本仍保留样式。主文档中有效但当前模型不支持的 W14 效果及 preset/custom warp 以命名空间自包含 XML 在 DOCX／DocxXML 往返中保留，并提示其渲染外观可能不同；不承诺对这些外来效果的可视化或编辑保真。PDF 艺术字使用矢量路径并保留单份可搜索文字；倒影以裁剪后的矢量反射组和 128 段透明度近似连续淡出，单段渐变最大误差约 0.00137 opacity。非主文档 story 与 VML 艺术字仍不在此支持范围；外部办公软件互操作未验证。DocxXML 只校验实际建模 TextBox／文字样式中的 WordArt XML，不改变未知 Raw／inline 子树的原样保留路径。修订跟踪限正文段落及单个表格单元格内文字插入／删除；段落结构、格式、对象等不支持的操作在跟踪开启时拒绝并提示。macOS 原生主流程已验收（正文／单元格修订、审阅撤销重做、查找替换同步及 DOCX／PDF／恢复链）；真实 IME composition、单行粘贴和外部办公软件互操作未测。
+- **艺术字 PDF 字体兼容**：优先使用系统字形轮廓回退；仍缺字体／字形时，仅该艺术字外观改为红框内可逆的 `U+XXXX` 标量编码（无字体依赖的矢量笔画），原文仍以单份可搜索文字保留，其余内容继续导出。导出／打印／预览会提示降级，不声明该外观保真；无效几何、路径预算及 XML 错误不会被此回退掩盖。
 - **Markdown 保真**：未编辑保存保留原始字节；源码模式支持复杂语法、查找替换、撤销重做；恢复同时保留源码
 - **导出**：DOCX（默认）、PDF（Quartz 直绘）、DocxXML、Markdown、纯文本；PDF 与文字界面共用脚注预留／续页、尾注末页布局，保留可搜索引用与正文；打印走 NSPrintOperation
 - **本地优先**：文档在你的磁盘上，无账号、无云端、无追踪

@@ -146,7 +146,11 @@ pub struct PdfDoc {
 pub const WORDART_REFLECTION_BANDS: usize = 128;
 
 pub fn wordart_items(art:&crate::model::WordArt,text:&str,w:f32,h:f32,colors:&crate::wordart::Colors,font:&str,size:f32)->Result<Vec<Item>,String> {
-    let prepared=crate::wordart::prepare_with_font(art,text,w,h,colors,font)?;
+    wordart_items_with_warning(art,text,w,h,colors,font,size).map(|(items,_)|items)
+}
+
+pub fn wordart_items_with_warning(art:&crate::model::WordArt,text:&str,w:f32,h:f32,colors:&crate::wordart::Colors,font:&str,size:f32)->Result<(Vec<Item>,Option<&'static str>),String> {
+    let (prepared,warning)=crate::wordart::prepare_pdf(art,text,w,h,colors,font)?;
     let frame=prepared.frame;
     let mut painted:Vec<Item>=prepared.layers.iter().cloned().map(|layer|Item::ArtPath {layer}).collect();
     if prepared.reflection && let Some(bounds)=prepared.bounds {
@@ -165,7 +169,7 @@ pub fn wordart_items(art:&crate::model::WordArt,text:&str,w:f32,h:f32,colors:&cr
         }
     }
     painted.push(Item::Text {x:0.,y:0.,w:frame[0],align:PdfAlign::Center,line:0.,spans:vec![Span {text:text.into(),font:font.into(),size,bold:true,italic:false,color:Rgba {r:0,g:0,b:0,a:0.},bg:None,underline:false,strike:false}]});
-    Ok(vec![Item::Clip {x:0.,y:0.,w:frame[0],h:frame[1],items:painted}])
+    Ok((vec![Item::Clip {x:0.,y:0.,w:frame[0],h:frame[1],items:painted}],warning))
 }
 
 /// The bytes of `doc` as a PDF file.
@@ -241,6 +245,7 @@ pub(crate) mod macos {
         fn CFDataGetBytePtr(data: CFMutableDataRef) -> *const u8;
         fn CFDataGetLength(data: CFMutableDataRef) -> isize;
         fn CFRelease(cf: *const c_void);
+        fn CFAttributedStringSetAttribute(s:*mut c_void,range:core_foundation::base::CFRange,name:*const c_void,value:*const c_void);
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -265,6 +270,9 @@ pub(crate) mod macos {
         fn CTLineCreateWithAttributedString(s:*const c_void)->*const c_void;
         fn CTLineGetTypographicBounds(line:*const c_void,ascent:*mut f64,descent:*mut f64,leading:*mut f64)->f64;
         fn CTLineGetOffsetForStringIndex(line:*const c_void,index:isize,secondary:*mut f64)->f64;
+        fn CTFontGetGlyphsForCharacters(font:*const c_void,characters:*const u16,glyphs:*mut u16,count:isize)->bool;
+        fn CTGlyphInfoCreateWithGlyph(glyph:u16,font:*const c_void,base_string:*const c_void)->*const c_void;
+        static kCTGlyphInfoAttributeName:*const c_void;
     }
 
     // NSString attribute keys live in AppKit.
@@ -330,7 +338,7 @@ pub(crate) mod macos {
     fn append_span(out: *mut Object, s: &Span) {
         unsafe {
             // The equation placeholder has no glyph in text fonts: render as –.
-            let text = s.text.replace('\u{fffc}', "–");
+            let text = if s.color.a==0. {s.text.clone()} else {s.text.replace('\u{fffc}', "–")};
             let font = ns_font(s);
             let attrs: *mut Object = msg_send![class!(NSMutableDictionary), alloc];
             let attrs: *mut Object = msg_send![attrs, init];
@@ -347,9 +355,24 @@ pub(crate) mod macos {
                 }
             }
             let _: *mut Object = msg_send![attrs, autorelease];
-            let piece: *mut Object = msg_send![class!(NSAttributedString), alloc];
+            let piece: *mut Object = msg_send![class!(NSMutableAttributedString), alloc];
             let str = ns_str(&text);
             let piece: *mut Object = msg_send![piece, initWithString: str attributes: attrs];
+            if s.color.a==0. {
+                let mut offset=0;
+                for ch in text.chars() {
+                    let mut units=[0u16;2];let units=ch.encode_utf16(&mut units);let mut glyphs=[0u16;2];
+                    if !CTFontGetGlyphsForCharacters(font.cast(),units.as_ptr(),glyphs.as_mut_ptr(),units.len() as isize)
+                        && !crate::pdf_portable::outline_runs(&s.font,&ch.to_string()).iter().any(|(data,index,_)|ttf_parser::Face::parse(data,*index).ok().and_then(|face|face.glyph_index(ch)).is_some_and(|g|g.0!=0)) {
+                        let mut substitute=0u16;
+                        if CTFontGetGlyphsForCharacters(font.cast(),&('?' as u16),&mut substitute,1) {
+                            let info=CTGlyphInfoCreateWithGlyph(substitute,font.cast(),ns_str(&ch.to_string()).cast());
+                            if !info.is_null() {CFAttributedStringSetAttribute(piece.cast(),core_foundation::base::CFRange {location:offset,length:units.len() as isize},kCTGlyphInfoAttributeName,info);CFRelease(info);}
+                        }
+                    }
+                    offset+=units.len() as isize;
+                }
+            }
             let _: *mut Object = msg_send![piece, autorelease];
             let _: () = msg_send![out, appendAttributedString: piece];
         }
@@ -674,6 +697,33 @@ mod tests {
     }
 
     fn has_pdf_operator(streams:&[Vec<u8>],operator:&[u8])->bool {streams.iter().any(|s|s.split(|b|b.is_ascii_whitespace()).any(|token|token==operator))}
+
+    #[test]
+    fn wordart_missing_glyph_keeps_other_content_and_original_search_text() {
+        let art=crate::model::WordArt::default();let source="Missing ? \u{0378}\u{10FFFD}";
+        let colors=crate::wordart::Colors {fill:palette::hex(0x0078D4),gradient:None,outline:None,glow:None,shadow:palette::hex(0)};
+        assert!(matches!(crate::wordart::prepare_with_font_checked(&art,source,300.,90.,&colors,"Arial"),Err(crate::wordart::PrepareError::MissingGlyph)));
+        let (mut items,warning)=wordart_items_with_warning(&art,source,300.,90.,&colors,"Arial",32.).unwrap();
+        assert_eq!(warning,Some(crate::wordart::PDF_FONT_WARNING));
+        let (valid,warning)=wordart_items_with_warning(&art,"AzureRim",300.,90.,&colors,"Arial",32.).unwrap();assert!(warning.is_none());
+        items.push(Item::Transform {matrix:[1.,0.,0.,1.,0.,100.],items:valid});
+        items.push(Item::Text {x:0.,y:210.,w:320.,align:PdfAlign::Left,line:0.,spans:vec![Span {text:"Ordinary body survives".into(),font:"Arial".into(),size:16.,bold:false,italic:false,color:palette::hex(0),bg:None,underline:false,strike:false}]});
+        let doc=PdfDoc {w:320.,h:260.,scale:1.,pages:vec![PagePaint {size:None,items}]};
+        for renderer in [render,crate::pdf_portable::render] {
+            let bytes=renderer(&doc).unwrap();assert!(!bytes.windows(b"/Subtype /Image".len()).any(|s|s==b"/Subtype /Image"));
+            let parsed=pureoffice_pdf::Pdf::open(bytes).unwrap();let text=parsed.text(0);
+            for source in [source,"AzureRim","Ordinary body survives"] {assert_eq!(text.matches(source).count(),1,"{text:?}");}
+            let bitmap=parsed.render(0,1.).unwrap();assert!(bitmap.rgba.as_chunks::<4>().0.iter().any(|p|p[0]>120&&p[1]<60&&p[2]<60));
+        }
+        let mut invalid=art.clone();invalid.outline_width=f32::NAN;
+        assert!(wordart_items(&invalid,source,300.,90.,&colors,"Arial",32.).is_err());
+        assert!(wordart_items(&art,source,0.,90.,&colors,"Arial",32.).is_err());
+        assert!(wordart_items(&art,&"\u{0378}".repeat(4097),300.,90.,&colors,"Arial",32.).is_err());
+        let over_budget=format!("{}\u{0378}","龘".repeat(4095));
+        assert!(matches!(crate::wordart::prepare_with_font_checked(&art,&over_budget,300.,90.,&colors,"Arial"),Err(crate::wordart::PrepareError::Invalid(_))));
+        assert!(wordart_items(&art,&over_budget,300.,90.,&colors,"Arial",32.).is_err());
+        assert!(wordart_items_with_warning(&art,"",300.,90.,&colors,"Arial",32.).unwrap().1.is_none());
+    }
 
     #[test]
     fn srgb_text_and_fill_colors_match_exactly_in_both_pdf_renderers() {
