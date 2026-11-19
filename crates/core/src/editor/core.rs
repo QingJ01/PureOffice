@@ -1919,7 +1919,7 @@ impl Core {
             let block = self.block(id)?;
             let mut revisions = vec![];
             if let Some(revision) = &block.paragraph_format_revision { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphFormat, id: revision.metadata.id.clone() }); }
-            if let Some(revision) = &block.paragraph_mark { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphMark, id: revision.id.clone() }); }
+            if id != range_end.block && let Some(revision) = &block.paragraph_mark { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphMark, id: revision.id.clone() }); }
             Some(revisions)
         }).flatten().collect();
         structural.sort_by_key(|target| match target.kind { ReviewKind::ParagraphFormat => 0, ReviewKind::ParagraphMark => 1, _ => 2 });
@@ -6793,6 +6793,13 @@ mod tests {
         c.sel = Selection::caret(Pos::new(c.doc.blocks[0].id, c.doc.blocks[0].text.len()));
         c.delete_forward();
         assert_eq!(c.doc, before);
+    }
+
+    #[test]
+    fn pr18_new4_partial_paragraph_review_does_not_consume_trailing_break() {
+        let mut c = tracked_doc(RichText::plain("abcd"), "Ada"); let left = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(left, 2)); c.enter(); let before = c.doc.clone();
+        c.review_range(Pos::new(left, 0), Pos::new(left, 1), false); assert_eq!(c.doc, before);
     }
 
     #[test]
