@@ -2831,6 +2831,47 @@ mod open_failure_atomicity_tests {
     }
 
     #[gpui::test]
+    fn recent_same_second_rows_reopen_closed_workbook_on_single_click(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let fixtures=Fixtures::new();
+        let hidden=fixtures.0.join(".hidden");std::fs::create_dir(&hidden).unwrap();
+        let mut workbook=pureoffice_sheet::Workbook::new("Recent reopen");
+        workbook.model.set_user_input(0,1,1,"Recent reopen marker").unwrap();
+        let bytes=workbook.save(pureoffice_opc::FileKind::Xlsx).unwrap();
+        let paths=["first.xlsx","closed.xlsx","third.xlsx","fourth.xlsx"].map(|name|hidden.join(name));
+        for path in &paths {std::fs::write(path,&bytes).unwrap();}
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.simulate_resize(size(px(1280.),px(900.)));
+        cx.update(|window,app|office.update(app,|w,cx|{w.open_paths(paths.to_vec(),window,cx);w.switch_tab(1,window,cx);}));
+        for order in [[0,1,2,3],[2,0,1,3]] {
+            let closed_id=cx.update(|window,app|{
+                let closed_id=office.update(app,|w,cx|{
+                    let index=w.active.unwrap();assert_eq!(w.tabs[index].view.path(cx),Some(paths[1].clone()));
+                    assert!(!w.tabs[index].view.dirty(cx));let id=w.tabs[index].view.view().entity_id();
+                    w.close_tab(index,window,cx);
+                    assert_eq!(w.tabs.len(),3);assert!(w.tabs.iter().all(|t|t.view.path(cx).as_ref()!=Some(&paths[1])));
+                    w.show_home(cx);w.nav=super::HomeNav::Recent;
+                    w.recent=order.iter().map(|&i|super::RecentDoc{path:paths[i].clone(),opened:1000}).collect();id
+                });
+                window.draw(app).clear();closed_id
+            });
+            let bounds=cx.debug_bounds("recent-row-closed.xlsx").expect("Recent workbook row should render");
+            cx.simulate_mouse_move(bounds.center(),None::<gpui::MouseButton>,Modifiers::default());
+            cx.simulate_click(bounds.center(),Modifiers::default());
+            cx.update(|_,app|{
+                let w=office.read(app);assert_eq!(w.tabs.len(),4,"a single Recent click must reopen the closed tab");
+                let tab=&w.tabs[w.active.expect("Recent should navigate to the reopened workbook")];
+                assert_eq!(tab.view.path(app),Some(paths[1].clone()));assert_ne!(tab.view.view().entity_id(),closed_id);
+                let sheet=tab.view.view().downcast::<crate::sheet::SheetView>().unwrap();
+                assert_eq!(sheet.read(app).wb.model.get_model().get_cell_value_by_index(0,1,1).unwrap(),pureoffice_sheet::calc::cell::CellValue::String("Recent reopen marker".into()));
+                assert!(w.toast.borrow().is_none());
+                for path in &paths {assert!(w.tabs.iter().any(|tab|tab.view.path(app).as_ref()==Some(path)));}
+            });
+        }
+    }
+
+    #[gpui::test]
     fn decrypted_import_failures_restore_dirty_tab_focus_and_keep_queued_prompt_focused(cx:&mut TestAppContext) {
         let _serial=TEST_LOCK.lock().unwrap();
         let _settings=crate::settings::test_preferences_guard();

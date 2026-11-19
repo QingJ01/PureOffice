@@ -641,8 +641,8 @@ pub(crate) fn media_root() -> PathBuf {
 /// DocxXML/Markdown/HTML/text as themselves. The flag is false for formats
 /// saved as .docx instead of themselves (Word 97, WPS, ODT, templates,
 /// macro templates).
-/// (document, page setup, saves as itself, source package, was decrypted).
-type OpenedWriter=(Document,PageSetup,bool,Option<pureoffice_opc::Package>);
+/// (document, page setup, saves as itself, source package, import warnings).
+type OpenedWriter=(Document,PageSetup,bool,Option<pureoffice_opc::Package>,Vec<String>);
 
 pub(crate) struct PreparedWriterFile {
     path: PathBuf,
@@ -663,14 +663,15 @@ impl WriterView {
     }
 
     pub(crate) fn from_prepared_file(prepared:PreparedWriterFile,window:&mut Window,cx:&mut Context<Self>)->Self {
-        let PreparedWriterFile {path,opened,imported:(doc,setup,keep,source)}=prepared;
+        let PreparedWriterFile {path,opened,imported:(doc,setup,keep,source,mut warnings)}=prepared;
         let mut v=Self::build(doc,keep.then(||path.clone()),setup,window,cx);
         v.source_package=source;
         v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
         if !keep { v.origin=Some(path);v.dirty_flag.set(true); }
-        if opened.protected_origin.is_some() { v.toast(crate::crypt::opened_note()); }
-        else if v.macro_document() { v.toast(crate::settings::tr("宏已保留，但不会运行；保存使用 .docm", "VBA is preserved, never executed; save as .docm")); }
-        else if !keep { v.toast(crate::settings::tr("已打开副本；保存不会覆盖源模板或兼容格式", "Opened a copy; saving will not overwrite the source template or compatibility file")); }
+        if opened.protected_origin.is_some() { warnings.push(crate::crypt::opened_note().into()); }
+        else if v.macro_document() { warnings.push(crate::settings::tr("宏已保留，但不会运行；保存使用 .docm", "VBA is preserved, never executed; save as .docm").into()); }
+        else if !keep { warnings.push(crate::settings::tr("已打开副本；保存不会覆盖源模板或兼容格式", "Opened a copy; saving will not overwrite the source template or compatibility file").into()); }
+        if let Some(message)=crate::transfer::import_warning_toast(&warnings) {v.toast(&message);}
         v
     }
 }
@@ -683,12 +684,14 @@ fn open_path(path: &std::path::Path, opened: &crate::crypt::OpenedBytes) -> Resu
     let text = || String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_string();
     let doc = |d: Document| (d, PageSetup::default());
     let mut source=None;
+    let mut warnings=Vec::new();
     let (r, keep) = match kind {
         K::Docx | K::Docm | K::Dotx | K::Dotm => {
             let root = media_root();
             let library_root=opened.protected_origin.is_none().then_some(root.as_path());
             let imported=crate::docx::import(bytes,&crate::docx::ImportOptions { library_root }).map_err(|e|e.to_string())?;
             source=Some(pureoffice_opc::Package::read(bytes).map_err(|e|e.to_string())?);
+            warnings=imported.warnings;
             ((imported.doc,imported.page),matches!(kind,K::Docx|K::Docm))
         }
         K::Doc | K::Wps => {
@@ -711,7 +714,7 @@ fn open_path(path: &std::path::Path, opened: &crate::crypt::OpenedBytes) -> Resu
         _ if matches!(ext.as_str(),"xml"|"docxxml") => (doc(crate::docxml::parse(&text()).map_err(|e|e.to_string())?), true),
         _=>return Err(crate::settings::tr("不支持此文件格式；未修改源文件", "Unsupported file format; source untouched").into()),
     };
-    Ok((r.0,r.1,keep,source))
+    Ok((r.0,r.1,keep,source,warnings))
 }
 
 impl crate::compatibility::CompatibleSave for WriterView {
@@ -818,7 +821,8 @@ impl DocView for WriterView {
         if self.pages_stale || self.pages.pages.is_empty() {
             self.repaginate(window);
         }
-        let doc=match super::pdf::to_pdf_doc(self) {Ok(doc)=>doc,Err(e)=>{self.toast(&format!("PDF 预览失败 / Preview failed: {e}"));cx.notify();return None;}};
+        let (doc,warnings)=match super::pdf::to_pdf_doc_with_warnings(self) {Ok(doc)=>doc,Err(e)=>{self.toast(&format!("PDF 预览失败 / Preview failed: {e}"));cx.notify();return None;}};
+        if let Some(warning)=warnings.first() {self.toast(warning);cx.notify();}
         pureoffice_core::pdf::render(&doc).ok()
     }
 
@@ -895,6 +899,32 @@ mod docx_save_toc_regression_tests {
     use crate::editor::core::Core;
     use crate::model::{Block, BlockKind, Document, Marks, RichText, Table, TableCell, TrackKind, Tracked};
     use pureoffice_opc::{FileKind, Package};
+
+    #[test]
+    fn wordart_import_warnings_reach_writer_and_home_toast_payloads() {
+        let doc=Document {blocks:vec![Block::new(BlockKind::TextBox(crate::model::TextBox {word_art:Some(crate::model::WordArt::default()),..Default::default()}),RichText::plain("WordArt"))],..Default::default()};
+        let native=export(&doc,&Options::default()).bytes;
+        let mut package=Package::read(&native).unwrap();let main=package.main_part().unwrap();
+        let xml=package.text(&main).unwrap();assert!(xml.contains("<w14:textFill>"));
+        package.put(&main,xml.replacen("<w14:textFill>","<w14:scene3d/><w14:textFill>",1).into_bytes(),None);
+        let foreign=package.write();
+        for (bytes,expected) in [(&native,false),(&foreign,true)] {
+            for _ in 0..2 {
+                let home=import(bytes,&ImportOptions::default()).unwrap();
+                let home_toast=crate::transfer::import_warning_toast(&home.warnings);
+                let opened=crate::crypt::OpenedBytes {bytes:std::sync::Arc::new(bytes.clone()),protected_origin:None,kind:Some(FileKind::Docx)};
+                let writer=super::open_path(std::path::Path::new("wordart.docx"),&opened).unwrap();
+                let writer_toast=crate::transfer::import_warning_toast(&writer.4);
+                assert_eq!(writer_toast,home_toast);assert_eq!(writer_toast.is_some(),expected);
+                if let Some(message)=writer_toast {assert_eq!(message.matches("Foreign WordArt effects or warps were preserved").count(),1);}
+                assert!(writer.2);assert_eq!(writer.0.blocks[0].text.text,"WordArt");
+                assert!(!crate::docxml::serialize(&writer.0).contains("Foreign WordArt effects or warps were preserved"));
+            }
+        }
+        let broken=crate::crypt::OpenedBytes {bytes:std::sync::Arc::new(b"not a DOCX".to_vec()),protected_origin:None,kind:Some(FileKind::Docx)};
+        assert!(super::open_path(std::path::Path::new("broken.docx"),&broken).is_err());
+        assert!(import(&broken.bytes,&ImportOptions::default()).is_err());
+    }
 
     fn heading_doc() -> Document {
         let mut blocks = Vec::new();
