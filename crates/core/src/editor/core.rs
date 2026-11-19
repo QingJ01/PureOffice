@@ -2519,12 +2519,19 @@ impl Core {
         true
     }
 
+    fn guard_pending_paragraph_boundary(&mut self, id: BlockId) -> bool {
+        if self.block(id).is_some_and(|block| block.paragraph_mark.is_some()) || self.previous_sibling_has_paragraph_mark(id) {
+            self.reject_track_edit(TrackEditError::ParagraphBoundary); true
+        } else { false }
+    }
+
     fn parent_is_text_block(&self, id: BlockId) -> bool {
         self.parent_of(id).is_some_and(|p| p.kind.has_text())
     }
 
     /// Backspace.
     pub fn backspace(&mut self) {
+        if !self.doc.tracking.enabled && self.sel.is_collapsed() && self.sel.head.offset == 0 && self.guard_pending_paragraph_boundary(self.sel.head.block) { return; }
         if self.doc.tracking.enabled {
             if !self.sel.is_collapsed() {
                 self.delete_selection();
@@ -2621,6 +2628,7 @@ impl Core {
     }
 
     fn merge_into_previous(&mut self, id: BlockId) {
+        if self.guard_pending_paragraph_boundary(id) { return; }
         let us = self.units();
         let Some(i) = self.unit_index(&us, id) else { return };
         if i == 0 {
@@ -2704,6 +2712,7 @@ impl Core {
 
     /// Forward delete.
     pub fn delete_forward(&mut self) {
+        if !self.doc.tracking.enabled && self.sel.is_collapsed() && self.sel.head.offset >= self.len_of(self.sel.head.block) && self.guard_pending_paragraph_boundary(self.sel.head.block) { return; }
         if self.doc.tracking.enabled {
             if !self.sel.is_collapsed() {
                 self.delete_selection();
@@ -6281,6 +6290,13 @@ mod tests {
         if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
             let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(reopened.is_ok(), "{:?}", reopened.err());
         }
+    }
+
+    #[test]
+    fn pr18_new3_untracked_merge_does_not_retarget_pending_break() {
+        let mut c = tracked_doc(RichText::plain("ab"), "Ada"); let left = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(left, 1)); c.enter(); let right = c.doc.blocks[1].id; c.doc.blocks.push(Block::text("tail"));
+        c.set_tracking(false, "Ada"); c.sel = Selection::caret(Pos::new(right, 0)); let before = c.doc.clone(); c.backspace(); assert_eq!(c.doc, before);
     }
 
     #[test]
