@@ -215,6 +215,24 @@ mod tests {
     }
 
     #[test]
+    fn visual_document_export_preserves_absolute_path_url_semantics() {
+        let path=std::env::temp_dir().join("my dir").join("100% #图.png");
+        let image=crate::model::Block::new(crate::model::BlockKind::Image {src_kind:"path".into(),src:path.to_string_lossy().into_owned(),width:None,height:None,caption:None,crop:None,wrap:None},crate::model::RichText::default());
+        let doc=crate::model::Document {blocks:vec![image],..Default::default()};
+        let markdown=crate::markdown::source_export(&doc);
+        let expected=url::Url::from_file_path(&path).unwrap();
+        assert!(markdown.contains(expected.as_str()),"{markdown}");
+        let html=export_html(&markdown,"Visual",None);
+        assert!(html.contains(&format!("src=\"{expected}\"")),"{html}");
+
+        let spaced=std::env::temp_dir().join("my dir").join("image.png");
+        let encoded=spaced.to_string_lossy().replace(' ',"%20");
+        let html=export_html(&format!("![image]({encoded})"),"Encoded",None);
+        let expected=url::Url::from_file_path(spaced).unwrap();
+        assert!(html.contains(&format!("src=\"{expected}\"")),"{html}");
+    }
+
+    #[test]
     fn restores_many_distinct_local_resources_without_prefix_collisions() {
         let mut source=String::from("[literal](https://pureoffice.invalid/pureoffice-local-1)\n\n");
         for n in 0..12 {source.push_str(&format!("[link{n}](docs/file-{n}.md) ![image{n}](assets/image-{n}.png)\n\n"));}

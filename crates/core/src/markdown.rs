@@ -1,7 +1,7 @@
 //! 下载为 → Markdown: DocxXML document model to CommonMark/GFM text.
 
 use crate::model::*;
-use std::path::PathBuf;
+use std::path::{Path,PathBuf};
 
 mod import;
 mod html;
@@ -160,7 +160,7 @@ impl Writer<'_> {
     /// The link for an image: remote ones stay remote, local files get a
     /// copy in the assets folder (same name, numbered on clashes).
     fn image(&mut self, src: &str, dir: &str) -> String {
-        if self.source_paths {return src.to_string();}
+        if self.source_paths {return source_path_link(src);}
         if src.starts_with("http://") || src.starts_with("https://") {
             return src.to_string();
         }
@@ -220,6 +220,20 @@ fn escape(s: &str) -> String {
         out.push(c);
     }
     out
+}
+
+fn source_path_link(src:&str)->String {
+    if Path::new(src).is_absolute() {
+        return url::Url::from_file_path(src).map(|url|url.to_string()).unwrap_or_else(|_|src.to_string());
+    }
+    if url::Url::parse(src).is_ok() {return src.to_string();}
+    let path=if cfg!(windows) {src.replace('\\',"/")} else {src.to_string()};
+    let mut encoded=String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric()||matches!(byte,b'-'|b'.'|b'_'|b'~'|b'/'|b':') {encoded.push(char::from(byte));}
+        else {encoded.push_str(&format!("%{byte:02X}"));}
+    }
+    encoded
 }
 
 #[derive(PartialEq, Clone, Default)]
