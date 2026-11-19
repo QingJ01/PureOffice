@@ -1350,6 +1350,7 @@ impl Core {
             segments.push((start..end, marks));
         }
         let insertion_marks = source.marks_at(range.start);
+        if segments.iter().any(|(_, marks)| marks.tracked.is_none() && marks.format_revision.is_some()) { self.reject_track_edit(TrackEditError::Formatting); return; }
 
         let has_deletion = segments.iter().any(|(_, m)| m.tracked.is_none());
         let removes_own_insert = segments.iter().any(|(_, m)| m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins));
@@ -6677,6 +6678,16 @@ mod tests {
             let revision_id = if empty_id { String::new() } else { "text-revision".into() };
             let mut text = RichText::default();
             text.push("drop", Marks { tracked: Some(Tracked { kind, id: revision_id.clone(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() }), ..Default::default() });
+    #[test]
+    fn pr18_finding4_formatted_deletion_never_saves_nested_history() {
+        let mut c = tracked_doc(RichText::plain("x"), "Ada"); let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.bold = true);
+        let before = c.doc.clone(); c.delete_selection();
+        if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
+            let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(reopened.is_ok(), "{:?}", reopened.err());
+        }
+    }
+
             let block = Block::new(BlockKind::Text, text);
             let block_id = block.id;
             let mut c = Core::new(Document { blocks: vec![block], ..Default::default() });
