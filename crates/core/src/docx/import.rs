@@ -2635,7 +2635,12 @@ impl Imp<'_> {
             }
             if let Some(change) = ppr.el("w:pPrChange") {
                 let previous = change.el("w:pPr");
-                let (align, bg, para) = previous.map(parse_paragraph_properties).unwrap_or_default();
+                let (align, bg, mut para) = previous.map(parse_paragraph_properties).unwrap_or_default();
+                if previous.and_then(|p| p.el("w:spacing")).and_then(|s| s.attr("w:line")).is_none()
+                    && let Some(inherited) = self.inherited_line_spacing(None)
+                {
+                    para.line_spacing = inherited.line_spacing; para.absolute_line_spacing = inherited.absolute_line_spacing;
+                }
                 out.paragraph_format_revision = Some(crate::model::ParagraphFormatRevision {
                     metadata: crate::model::RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() },
                     previous: crate::model::ParagraphFormat { align, bg, para },
@@ -3908,6 +3913,17 @@ mod revision_import_preflight_tests {
                     Err(error) => panic!("ordinary absolute paragraph rejected: {error}"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pr18_round4_0004_alignment_rejection_keeps_inherited_spacing() {
+        let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:pPr><w:spacing w:line="480" w:lineRule="auto"/></w:pPr></w:style></w:styles>"#);
+        let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:jc w:val="right"/><w:pPrChange w:id="1" w:author="Ada"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+        let mut doc = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap().doc;
+        for _ in 0..2 {
+            let mut core = crate::editor::core::Core::new(doc.clone()); core.review_all(false); assert_eq!(core.doc.blocks[0].para.line_spacing, 2.);
+            doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
         }
     }
 
