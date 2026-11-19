@@ -38,6 +38,7 @@ pub(crate) fn validate(doc:&PdfDoc)->std::io::Result<()> {
         for item in items {match item {
             Item::Transform {matrix,items}=>{if !matrix.iter().all(|v|v.is_finite())||!scaled(matrix[4],s)||!scaled(matrix[5],s) {return Err(invalid("Invalid PDF transform / PDF 变换无效"));}items_valid(items,s,outer.and_then(|outer|compose(outer,*matrix)))?;}
             Item::Clip {x,y,w,h,items}=>{if ![x,y,w,h].iter().all(|v|v.is_finite())||*w<0.||*h<0.||![scaled(*x,s),scaled(*y,s),scaled(*w,s),scaled(*h,s)].iter().all(|v|*v) {return Err(invalid("Invalid PDF clip / PDF 裁剪范围无效"));}items_valid(items,s,outer)?;}
+            Item::Opacity {alpha,items}=>{if !alpha.is_finite()||!(0. ..=1.).contains(alpha) {return Err(invalid("Invalid PDF group opacity / PDF 组透明度无效"));}items_valid(items,s,outer)?;}
             Item::ArtPath {layer}=>{
                 if !outer.is_some_and(|outer|layer_valid(layer,s,outer)) {return Err(invalid("Invalid WordArt PDF path / 艺术字 PDF 路径无效"));}
                 if let crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Vertical {start,end,..})=&layer.paint&&quantized_alpha(start.a)!=quantized_alpha(end.a) {return Err(invalid("PDF gradients require equal endpoint alpha after 8-bit quantization / PDF 渐变端点透明度量化为 8 位后必须相同"));}
@@ -86,6 +87,8 @@ pub enum Item {
     Transform { matrix:[f32;6],items:Vec<Item> },
     /// Clip nested paint operations to the rectangle, restoring state afterward.
     Clip { x:f32,y:f32,w:f32,h:f32,items:Vec<Item> },
+    /// Composite nested paint operations as one group at the given opacity.
+    Opacity { alpha:f32,items:Vec<Item> },
     /// Text at (x, y); `w` is the column width Center/Right align against,
     /// `line` the line's px height to vertically centre in (0: draw at top).
     Text { x: f32, y: f32, w: f32, align: PdfAlign, line: f32, spans: Vec<Span> },
@@ -137,6 +140,32 @@ pub struct PdfDoc {
     /// px → pt scale (the writer paginates at 96 dpi: 0.75).
     pub scale: f32,
     pub pages: Vec<PagePaint>,
+}
+
+/// The 128-band reflection fade differs from a continuous ramp by at most 0.35/(2×128).
+pub const WORDART_REFLECTION_BANDS: usize = 128;
+
+pub fn wordart_items(art:&crate::model::WordArt,text:&str,w:f32,h:f32,colors:&crate::wordart::Colors,font:&str,size:f32)->Result<Vec<Item>,String> {
+    let prepared=crate::wordart::prepare(art,text,w,h,colors)?;
+    let frame=prepared.frame;
+    let mut painted:Vec<Item>=prepared.layers.iter().cloned().map(|layer|Item::ArtPath {layer}).collect();
+    if prepared.reflection && let Some(bounds)=prepared.bounds {
+        let scale=crate::wordart::raster_scale(w,h);
+        let [source_bottom,start,end,translate]=crate::wordart::reflection_geometry(bounds,h,scale);
+        if end>start {
+            let step=(end-start)/WORDART_REFLECTION_BANDS as f32;
+            for band in 0..WORDART_REFLECTION_BANDS {
+                let top=start+band as f32*step;
+                let bottom=if band+1==WORDART_REFLECTION_BANDS {end} else {top+step};
+                let center=(top+bottom)*0.5;
+                let alpha=0.35*(1.-(center-start)/(end-start));
+                let reflection=Item::Transform {matrix:[1.,0.,0.,-1.,0.,translate],items:vec![Item::Clip {x:0.,y:0.,w:frame[0],h:source_bottom,items:prepared.layers.iter().cloned().map(|layer|Item::ArtPath {layer}).collect()}]};
+                painted.push(Item::Opacity {alpha,items:vec![Item::Clip {x:0.,y:top,w:frame[0],h:bottom-top,items:vec![reflection]}]});
+            }
+        }
+    }
+    painted.push(Item::Text {x:0.,y:0.,w:frame[0],align:PdfAlign::Center,line:0.,spans:vec![Span {text:text.into(),font:font.into(),size,bold:true,italic:false,color:Rgba {r:0,g:0,b:0,a:0.},bg:None,underline:false,strike:false}]});
+    Ok(vec![Item::Clip {x:0.,y:0.,w:frame[0],h:frame[1],items:painted}])
 }
 
 /// The bytes of `doc` as a PDF file.
@@ -220,6 +249,9 @@ pub(crate) mod macos {
         fn CGPDFContextCreate(consumer: CGDataConsumerRef, media_box: *const CGRect, aux: *const c_void) -> core_graphics::sys::CGContextRef;
         fn CGContextBeginPage(ctx: core_graphics::sys::CGContextRef, page_info: *const c_void);
         fn CGContextEndPage(ctx: core_graphics::sys::CGContextRef);
+        fn CGContextSetAlpha(ctx: core_graphics::sys::CGContextRef, alpha: f64);
+        fn CGContextBeginTransparencyLayer(ctx: core_graphics::sys::CGContextRef, auxiliary_info: *const c_void);
+        fn CGContextEndTransparencyLayer(ctx: core_graphics::sys::CGContextRef);
     }
 
     #[link(name = "ImageIO", kind = "framework")]
@@ -430,6 +462,14 @@ pub(crate) mod macos {
                 for item in items { draw_item(cx,doc,item); }
                 cx.restore();
             }
+            Item::Opacity {alpha,items} => {
+                if !alpha.is_finite() {return;}
+                cx.save();
+                unsafe {let raw=cx.as_ptr() as core_graphics::sys::CGContextRef;CGContextSetAlpha(raw,alpha.clamp(0.,1.) as f64);CGContextBeginTransparencyLayer(raw,std::ptr::null());}
+                for item in items {draw_item(cx,doc,item);}
+                unsafe {CGContextEndTransparencyLayer(cx.as_ptr() as core_graphics::sys::CGContextRef);}
+                cx.restore();
+            }
             Item::Text { x, y, w, align, line, spans } => draw_text(cx, doc, *x, *y, *w, *align, *line, spans),
             Item::TextRow {..} => for item in super::text_row_items(item,text_width) {draw_item(cx,doc,&item);},
             Item::ArtPath {layer} => draw_art_path(cx,doc,layer),
@@ -597,9 +637,8 @@ mod tests {
     }
 
     fn wordart_scene(art:&crate::model::WordArt,text:&str,colors:&crate::wordart::Colors)->(std::sync::Arc<Vec<u8>>,PdfDoc) {
-        let (w,h)=(160.,80.);let png=crate::wordart::render(art,text,w,h,colors).unwrap();let prepared=crate::wordart::prepare(art,text,w,h,colors).unwrap();
-        let layers=prepared.layers.into_iter().map(|layer|Item::ArtPath {layer}).collect();
-        let items=vec![Item::Rect {x:0.,y:0.,w,h,fill:Some(palette::hex(0xFFFFFF)),stroke:None},Item::Clip {x:0.,y:0.,w,h,items:layers}];
+        let (w,h)=(160.,80.);let png=crate::wordart::render(art,text,w,h,colors).unwrap();
+        let mut items=vec![Item::Rect {x:0.,y:0.,w,h,fill:Some(palette::hex(0xFFFFFF)),stroke:None}];items.extend(wordart_items(art,text,w,h,colors,"Arial",32.).unwrap());
         (png,PdfDoc {w:w*0.75,h:h*0.75,scale:0.75,pages:vec![PagePaint {size:None,items}]})
     }
 
@@ -786,9 +825,32 @@ mod tests {
         for shift in [-0.1,0.1] {cases.push((format!("Wave-shift-{shift}"),WordArt {warp:WordArtWarp::Wave,warp_shift:shift,..base.clone()},colors.clone()));}
         let plain=WordArt {warp:WordArtWarp::None,shadow:false,outline:None,glow:None,..base.clone()};let plain_colors=crate::wordart::Colors {gradient:None,outline:None,glow:None,..colors.clone()};cases.push(("None-solid".into(),plain,plain_colors));
         let none_effects=WordArt {warp:WordArtWarp::None,gradient:Some(crate::model::ColorName("red".into())),outline:Some(crate::model::ColorName("black".into())),glow:Some(crate::model::ColorName("blue".into())),shadow:true,..base.clone()};cases.push(("None-gradient-glow-outline-shadow".into(),none_effects,colors.clone()));
+        cases.push(("Simple-outline-shadow".into(),WordArt {outline:Some(crate::model::ColorName("black".into())),outline_width:2.,shadow:true,..Default::default()},colors.clone()));
+        cases.push(("Wave-reflection".into(),WordArt {warp:WordArtWarp::Wave,reflection:true,..base.clone()},colors.clone()));
         let mut worst=[(0f64,0f64,1f64,0u32);4];
-        for (label,art,colors) in cases {let(png,doc)=wordart_scene(&art,"Vector Office\n中文 42",&colors);let source=image::load_from_memory(&png).unwrap().into_rgba8();for (name,renderer) in [("native",render as fn(&PdfDoc)->std::io::Result<Vec<u8>>),("portable",crate::pdf_portable::render)] {let bytes=renderer(&doc).unwrap();assert!(!bytes.windows(b"/Subtype /Image".len()).any(|w|w==b"/Subtype /Image"),"{name} {label}");let pdf=pureoffice_pdf::Pdf::open(bytes).unwrap();for density in [1u32,4] {let w=160*density;let h=80*density;let expected=image::imageops::resize(&source,w,h,image::imageops::FilterType::Lanczos3);let expected=composite_rgba(expected.as_raw());let bm=pdf.render(0,density as f32*96./72.).unwrap();assert_eq!((bm.width,bm.height),(w,h),"{name} {label} {density}x");let actual=composite_rgba(&bm.rgba);let(mean,ink_mean,iou,bbox)=raster_error(&expected,&actual,w,h);let slot=if density==1 {0}else {1};worst[slot].0=worst[slot].0.max(mean);worst[slot].1=worst[slot].1.max(ink_mean);worst[slot].2=worst[slot].2.min(iou);worst[slot].3=worst[slot].3.max(bbox);assert!(mean<12.,"{name} {label} {density}x mean RGB error {mean:.3}");assert!(ink_mean<20.,"{name} {label} {density}x ink RGB error {ink_mean:.3}");assert!(iou>0.78,"{name} {label} {density}x ink IoU {iou:.4}");assert!(bbox<=density+1,"{name} {label} {density}x bbox delta {bbox}");}}}
+        for (label,art,colors) in cases {let(png,doc)=wordart_scene(&art,"Vector Office\n中文 42",&colors);let source=image::load_from_memory(&png).unwrap().into_rgba8();for (name,renderer) in [("native",render as fn(&PdfDoc)->std::io::Result<Vec<u8>>),("portable",crate::pdf_portable::render)] {let bytes=renderer(&doc).unwrap();assert!(!bytes.windows(b"/Subtype /Image".len()).any(|w|w==b"/Subtype /Image"),"{name} {label}");let pdf=pureoffice_pdf::Pdf::open(bytes).unwrap();assert_eq!(pdf.text(0).matches("Vector").count(),1,"{name} {label} semantic text");for density in [1u32,4] {let w=160*density;let h=80*density;let expected=image::imageops::resize(&source,w,h,image::imageops::FilterType::Lanczos3);let expected=composite_rgba(expected.as_raw());let bm=pdf.render(0,density as f32*96./72.).unwrap();assert_eq!((bm.width,bm.height),(w,h),"{name} {label} {density}x");let actual=composite_rgba(&bm.rgba);let(mean,ink_mean,iou,bbox)=raster_error(&expected,&actual,w,h);let slot=if density==1 {0}else {1};worst[slot].0=worst[slot].0.max(mean);worst[slot].1=worst[slot].1.max(ink_mean);worst[slot].2=worst[slot].2.min(iou);worst[slot].3=worst[slot].3.max(bbox);assert!(mean<12.,"{name} {label} {density}x mean RGB error {mean:.3}");assert!(ink_mean<20.,"{name} {label} {density}x ink RGB error {ink_mean:.3}");assert!(iou>0.78,"{name} {label} {density}x ink IoU {iou:.4}");assert!(bbox<=density+1,"{name} {label} {density}x bbox delta {bbox}");}}}
         println!("VECTOR_RASTER 1x max_mean={:.3} max_ink_mean={:.3} min_iou={:.4} max_bbox_delta={}; 4x max_mean={:.3} max_ink_mean={:.3} min_iou={:.4} max_bbox_delta={}",worst[0].0,worst[0].1,worst[0].2,worst[0].3,worst[1].0,worst[1].1,worst[1].2,worst[1].3);
+    }
+
+    #[test]
+    fn portable_pdf_wordart_vectors_match_raster_and_search_once() {
+        use crate::model::{WordArt,WordArtWarp};
+        let simple_colors=crate::wordart::Colors {fill:palette::Rgba {r:25,g:80,b:170,a:1.},gradient:None,outline:Some(palette::Rgba {r:25,g:25,b:35,a:1.}),glow:None,shadow:palette::Rgba {r:0,g:0,b:0,a:0.4}};
+        let reflection_colors=crate::wordart::Colors {fill:palette::Rgba {r:25,g:80,b:170,a:0.85},gradient:Some(palette::Rgba {r:220,g:55,b:40,a:0.85}),outline:Some(palette::Rgba {r:25,g:25,b:35,a:0.9}),glow:Some(palette::Rgba {r:40,g:120,b:235,a:0.75}),shadow:palette::Rgba {r:0,g:0,b:0,a:0.4}};
+        let cases=[
+            ("outline-shadow",WordArt {outline:Some(crate::model::ColorName("black".into())),outline_width:2.,shadow:true,..Default::default()},simple_colors),
+            ("reflection",WordArt {warp:WordArtWarp::Wave,reflection:true,outline:Some(crate::model::ColorName("black".into())),outline_width:2.,shadow:true,gradient:Some(crate::model::ColorName("red".into())),glow:Some(crate::model::ColorName("blue".into())),..Default::default()},reflection_colors),
+        ];
+        for (label,art,colors) in cases {
+            let text="Vector Office\n42";let (png,doc)=wordart_scene(&art,text,&colors);let source=image::load_from_memory(&png).unwrap().into_rgba8();
+            let bytes=crate::pdf_portable::render(&doc).unwrap();assert!(!bytes.windows(b"/Subtype /Image".len()).any(|w|w==b"/Subtype /Image"),"{label} image XObject");
+            let pdf=pureoffice_pdf::Pdf::open(bytes).unwrap();let extracted=pdf.text(0);assert_eq!(extracted.matches("Vector").count(),1,"{label}: {extracted}");assert_eq!(extracted.matches("42").count(),1,"{label}: {extracted}");
+            for density in [1u32,4] {
+                let w=160*density;let h=80*density;let expected=image::imageops::resize(&source,w,h,image::imageops::FilterType::Lanczos3);let expected=composite_rgba(expected.as_raw());
+                let bm=pdf.render(0,density as f32*96./72.).unwrap();let actual=composite_rgba(&bm.rgba);let(mean,ink_mean,iou,bbox)=raster_error(&expected,&actual,w,h);
+                assert!(mean<12.,"{label} {density}x mean RGB error {mean:.3}");assert!(ink_mean<20.,"{label} {density}x ink RGB error {ink_mean:.3}");assert!(iou>0.78,"{label} {density}x ink IoU {iou:.4}");assert!(bbox<=density+1,"{label} {density}x bbox delta {bbox}");
+            }
+        }
     }
 
     fn fixture() -> PdfDoc {

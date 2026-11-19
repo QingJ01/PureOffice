@@ -7,6 +7,12 @@ const MAX_PATH_VERBS:usize=262_144;
 
 #[derive(Clone,Debug,PartialEq)]
 pub struct Colors {pub fill:Rgba,pub gradient:Option<Rgba>,pub outline:Option<Rgba>,pub glow:Option<Rgba>,pub shadow:Rgba}
+pub fn raster_scale(w:f32,h:f32)->f32 {4_f32.min(4096./w).min(4096./h).min((4_000_000./(w*h)).sqrt())}
+pub fn reflection_geometry(bounds:[f32;4],h:f32,scale:f32)->[f32;4] {
+    let source_bottom=(bounds[3]*scale).ceil()/scale;
+    let gap=(2.*scale).ceil()/scale;
+    [source_bottom,source_bottom+gap,(h*scale).ceil()/scale,2.*source_bottom+gap]
+}
 #[derive(Clone,Debug)]
 pub struct PreparedArt {pub layers:Vec<ArtLayer>,pub bounds:Option<[f32;4]>,pub frame:[f32;2],pub reflection:bool}
 #[derive(Clone,Debug)]
@@ -125,7 +131,7 @@ pub fn render(art:&WordArt,text:&str,w:f32,h:f32,colors:&Colors) -> Result<Arc<V
     static CACHE:OnceLock<Mutex<Cache>>=OnceLock::new(); let cache=CACHE.get_or_init(Default::default); let key=Key {art:art.clone(),text:text.into(),w,h,colors:colors.clone()};
     if let Ok(mut cached)=cache.lock() && let Some(i)=cached.iter().position(|(k,_)|k==&key) {let entry=cached.remove(i).unwrap(); let png=entry.1.clone(); cached.push_back(entry); return Ok(png);}
     let prepared=prepare(art,text,w,h,colors)?;
-    let scale=4_f32.min(4096./w).min(4096./h).min((4_000_000./(w*h)).sqrt()); let mut image=Pixmap::new((w*scale).ceil().max(1.) as u32,(h*scale).ceil().max(1.) as u32).ok_or("Cannot allocate WordArt / 无法分配艺术字图像")?;
+    let scale=raster_scale(w,h); let mut image=Pixmap::new((w*scale).ceil().max(1.) as u32,(h*scale).ceil().max(1.) as u32).ok_or("Cannot allocate WordArt / 无法分配艺术字图像")?;
     if let Some(bounds)=prepared.bounds {
         let tr=Transform::from_scale(scale,scale);
         for layer in &prepared.layers {
@@ -137,7 +143,7 @@ pub fn render(art:&WordArt,text:&str,w:f32,h:f32,colors:&Colors) -> Result<Arc<V
                 ArtPaint::Stroke {color:c,width}=>image.stroke_path(&path,&Paint {shader:Shader::SolidColor(color(*c)),..Default::default()},&Stroke {width:*width,..Default::default()},tr,None),
             }
         }
-        if prepared.reflection {let source=image.data().to_vec(); let (iw,ih)=(image.width() as usize,image.height() as usize); let bottom=(bounds[3]*scale).ceil() as usize; let start=(bottom+(2.*scale).ceil() as usize).min(ih); let dest=image.data_mut();
+        if prepared.reflection {let source=image.data().to_vec(); let (iw,ih)=(image.width() as usize,image.height() as usize); let [source_bottom,reflection_start,_,_]=reflection_geometry(bounds,h,scale);let bottom=(source_bottom*scale).round() as usize;let start=(reflection_start*scale).round() as usize;let start=start.min(ih); let dest=image.data_mut();
             for y in start..ih {let Some(sy)=bottom.checked_sub(y-start+1) else {break}; let fade=0.35*(1.-(y-start) as f32/(ih-start).max(1) as f32); for x in 0..iw {let a=(sy*iw+x)*4; let b=(y*iw+x)*4; let alpha=source[a+3] as f32/255.*fade; for c in 0..4 {dest[b+c]=(source[a+c] as f32*fade+dest[b+c] as f32*(1.-alpha)).round().min(255.) as u8;}}}
         }
     }

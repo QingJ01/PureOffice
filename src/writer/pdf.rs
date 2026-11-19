@@ -85,8 +85,8 @@ pub fn validate_word_art(doc:&Document) -> Result<(),String> {
     doc.for_each_block(|b| {
         if error.is_none()
             && let BlockKind::TextBox(t)=&b.kind
-            && let Some(art)=t.word_art.as_ref().filter(|a|a.advanced())
-            && let Err(e)=super::render::word_art_png(art,&b.text.plain_text(),t.w.unwrap_or(200.),t.h.unwrap_or(80.))
+            && let Some(art)=t.word_art.as_ref()
+            && let Err(e)=pureoffice_core::wordart::prepare(art,&b.text.plain_text(),t.w.unwrap_or(200.),t.h.unwrap_or(80.),&word_art_colors(art))
         { error=Some(format!("艺术字无法导出 / WordArt export unavailable: {e}")); }
     });
     error.map_or(Ok(()),Err)
@@ -285,32 +285,10 @@ fn paint_atomic(out: &mut PagePaint,toc: &[TocEntry],block: &Block,placed: &Plac
             let col=|name:&crate::model::ColorName| super::render::box_color(&name.0).map(rgba);
             let fill=t.fill.as_ref().and_then(col); let edge=t.stroke.as_ref().and_then(col).unwrap_or(border);
             if let Some(art)=&t.word_art {
-                if art.advanced() {
-                    let text=display.plain_text();let colors=word_art_colors(art);
-                    if art.reflection {
-                        let bytes=pureoffice_core::wordart::render(art,&text,bw,h,&colors).map_err(|e|format!("WordArt PDF assembly failed / 艺术字 PDF 组装失败: {e}"))?;
-                        out.items.push(Item::Image {bytes:(*bytes).clone(),x,y,w:bw,h,crop:None});
-                        if !text.trim().is_empty() {out.items.push(Item::Text {x,y,w:bw,align:PdfAlign::Center,line:0.,spans:vec![Span {text,font:doc_font(),size:art.font_size.clamp(8.,144.),bold:true,italic:false,color:Rgba {r:0,g:0,b:0,a:0.},bg:None,underline:false,strike:false}]});}
-                    } else {
-                        let prepared=pureoffice_core::wordart::prepare(art,&text,bw,h,&colors).map_err(|e|format!("WordArt PDF assembly failed / 艺术字 PDF 组装失败: {e}"))?;
-                        let frame=prepared.frame;
-                        let mut items=prepared.layers.into_iter().map(|layer|Item::ArtPath {layer}).collect::<Vec<_>>();
-                        if !text.trim().is_empty() {items.push(Item::Text {x:0.,y:0.,w:frame[0],align:PdfAlign::Center,line:0.,spans:vec![Span {text,font:doc_font(),size:art.font_size.clamp(8.,144.),bold:true,italic:false,color:Rgba {r:0,g:0,b:0,a:0.},bg:None,underline:false,strike:false}]});}
-                        out.items.push(Item::Transform {matrix:[1.,0.,0.,1.,x,y],items:vec![Item::Clip {x:0.,y:0.,w:frame[0],h:frame[1],items}]});
-                    }
-                    return Ok(());
-                }
-                let size=art.font_size.clamp(8.,144.); let lines:Vec<_>=display.text.lines().collect();
-                let top=y+((h-lines.len() as f32*size*1.2)/2.).max(0.);
-                let layer=|out:&mut PagePaint,dx,dy,color| { for (i,line) in lines.iter().enumerate() {
-                    out.items.push(Item::Text { x:x+dx,y:top+dy+i as f32*size*1.2,w:bw,align:PdfAlign::Center,line:size*1.2,spans:vec![Span { text:(*line).into(),font:doc_font(),size,bold:true,italic:false,color,bg:None,underline:false,strike:false }] });
-                } };
-                if art.shadow { let mut shadow=rgba(Theme::text_caption()); shadow.a=0.4; layer(out,2.,2.,shadow); }
-                if let Some(color)=art.outline.as_ref().map(|c|pureoffice_core::wordart::ink(&c.0)) {
-                    let r=art.outline_width.clamp(0.,10.);
-                    for (dx,dy) in [(r,0.),(-r,0.),(0.,r),(0.,-r),(r*0.7,r*0.7),(-r*0.7,r*0.7),(r*0.7,-r*0.7),(-r*0.7,-r*0.7)] { layer(out,dx,dy,color); }
-                }
-                layer(out,0.,0.,pureoffice_core::wordart::ink(&art.fill.0));
+                let text=display.plain_text();let colors=word_art_colors(art);
+                let items=pureoffice_core::pdf::wordart_items(art,&text,bw,h,&colors,&doc_font(),art.font_size.clamp(8.,144.)).map_err(|e|format!("WordArt PDF assembly failed / 艺术字 PDF 组装失败: {e}"))?;
+                out.items.push(Item::Transform {matrix:[1.,0.,0.,1.,x,y],items});
+                return Ok(());
             } else {
                 use crate::model::BoxShape;
                 match t.shape {
@@ -438,10 +416,10 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
 mod tests {
     fn item_spans(item:&super::Item)->Vec<&super::Span> {match item {super::Item::Text {spans,..}=>spans.iter().collect(),super::Item::TextRow {groups,..}=>groups.iter().flat_map(|(s,_)|s).collect(),_=>vec![]}}
     fn suppress_decoration(spans:&mut [super::Span], suffix:&str, underline:bool, strike:bool) {for span in spans {if span.text.ends_with(suffix) {span.underline &= !underline;span.strike &= !strike;}}}
-    fn suppress_decoration_in(items:&mut [super::Item], suffix:&str, underline:bool, strike:bool) {for item in items {match item {super::Item::Text {spans,..}=>suppress_decoration(spans,suffix,underline,strike),super::Item::TextRow {groups,..}=>for (spans,_) in groups {suppress_decoration(spans,suffix,underline,strike)},super::Item::Clip {items,..}|super::Item::Transform {items,..}=>suppress_decoration_in(items,suffix,underline,strike),_=>{}}}}
-    fn count_item(items:&[super::Item], predicate:&impl Fn(&super::Item)->bool)->usize {items.iter().map(|item|(if predicate(item){1}else{0})+match item {super::Item::Clip {items,..}|super::Item::Transform {items,..}=>count_item(items,predicate),_=>0}).sum()}
-    fn text_count(items:&[super::Item], needle:&str)->usize {items.iter().map(|item|match item {super::Item::Text {spans,..}=>spans.iter().map(|s|s.text.matches(needle).count()).sum(),super::Item::TextRow {groups,..}=>groups.iter().flat_map(|(spans,_)|spans).map(|s|s.text.matches(needle).count()).sum(),super::Item::Clip {items,..}|super::Item::Transform {items,..}=>text_count(items,needle),_=>0}).sum()}
-    fn strip_transparent_text(items:&mut Vec<super::Item>) {items.retain(|item|!matches!(item,super::Item::Text {spans,..} if !spans.is_empty()&&spans.iter().all(|s|s.color.a==0.)));for item in items {match item {super::Item::Clip {items,..}|super::Item::Transform {items,..}=>strip_transparent_text(items),_=>{}}}}
+    fn suppress_decoration_in(items:&mut [super::Item], suffix:&str, underline:bool, strike:bool) {for item in items {match item {super::Item::Text {spans,..}=>suppress_decoration(spans,suffix,underline,strike),super::Item::TextRow {groups,..}=>for (spans,_) in groups {suppress_decoration(spans,suffix,underline,strike)},super::Item::Clip {items,..}|super::Item::Transform {items,..}|super::Item::Opacity {items,..}=>suppress_decoration_in(items,suffix,underline,strike),_=>{}}}}
+    fn count_item(items:&[super::Item], predicate:&impl Fn(&super::Item)->bool)->usize {items.iter().map(|item|(if predicate(item){1}else{0})+match item {super::Item::Clip {items,..}|super::Item::Transform {items,..}|super::Item::Opacity {items,..}=>count_item(items,predicate),_=>0}).sum()}
+    fn text_count(items:&[super::Item], needle:&str)->usize {items.iter().map(|item|match item {super::Item::Text {spans,..}=>spans.iter().map(|s|s.text.matches(needle).count()).sum(),super::Item::TextRow {groups,..}=>groups.iter().flat_map(|(spans,_)|spans).map(|s|s.text.matches(needle).count()).sum(),super::Item::Clip {items,..}|super::Item::Transform {items,..}|super::Item::Opacity {items,..}=>text_count(items,needle),_=>0}).sum()}
+    fn strip_transparent_text(items:&mut Vec<super::Item>) {items.retain(|item|!matches!(item,super::Item::Text {spans,..} if !spans.is_empty()&&spans.iter().all(|s|s.color.a==0.)));for item in items {match item {super::Item::Clip {items,..}|super::Item::Transform {items,..}|super::Item::Opacity {items,..}=>strip_transparent_text(items),_=>{}}}}
     fn differing_pixels(a:&[u8],b:&[u8])->usize {a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).filter(|(x,y)|x[..3]!=y[..3]).count()}
 
     #[test]
@@ -611,8 +589,8 @@ mod tests {
         let art=WordArt {warp:WordArtWarp::Wave,gradient:Some(ColorName("purple".into())),glow:Some(ColorName("blue".into())),reflection:true,..Default::default()};
         let doc=Document {blocks:vec![Block::new(BlockKind::TextBox(TextBox {word_art:Some(art),w:Some(320.),h:Some(90.),..Default::default()}),RichText::plain("Advanced Wave"))],..Default::default()};
         validate_word_art(&doc).unwrap(); let setup=crate::page::PageSetup::default(); let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w)); let painted=build(&doc,&setup,&pages,&[]).unwrap();
-        assert_eq!(count_item(&painted.pages[0].items,&|i|matches!(i,Item::Image {..})),1);assert_eq!(count_item(&painted.pages[0].items,&|i|matches!(i,Item::ArtPath {..})),0);assert_eq!(text_count(&painted.pages[0].items,"Advanced Wave"),1);
-        for renderer in [pdf::render,pureoffice_core::pdf_portable::render] {let parsed=pureoffice_pdf::Pdf::open(renderer(&painted).unwrap()).unwrap();let text=parsed.text(0);assert_eq!(text.matches("Advanced Wave").count(),1,"{text}");let mut without_text=painted.clone();strip_transparent_text(&mut without_text.pages[0].items);let expected=pureoffice_pdf::Pdf::open(renderer(&without_text).unwrap()).unwrap().render(0,1.).unwrap();assert_eq!(parsed.render(0,1.).unwrap().rgba,expected.rgba);}
+        assert_eq!(count_item(&painted.pages[0].items,&|i|matches!(i,Item::Image {..})),0);assert!(count_item(&painted.pages[0].items,&|i|matches!(i,Item::ArtPath {..}))>0);assert_eq!(text_count(&painted.pages[0].items,"Advanced Wave"),1);
+        for renderer in [pdf::render,pureoffice_core::pdf_portable::render] {let bytes=renderer(&painted).unwrap();assert!(!bytes.windows(b"/Subtype /Image".len()).any(|w|w==b"/Subtype /Image"));let parsed=pureoffice_pdf::Pdf::open(bytes).unwrap();let text=parsed.text(0);assert_eq!(text.matches("Advanced Wave").count(),1,"{text}");let mut without_text=painted.clone();strip_transparent_text(&mut without_text.pages[0].items);let expected=pureoffice_pdf::Pdf::open(renderer(&without_text).unwrap()).unwrap().render(0,1.).unwrap();assert_eq!(parsed.render(0,1.).unwrap().rgba,expected.rgba);}
     }
 
     #[test]
@@ -645,8 +623,8 @@ mod tests {
         let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w));
         let painted=build(&doc,&setup,&pages,&[]).unwrap();
         let labels:Vec<_>=painted.pages.iter().flat_map(|p|&p.items).filter_map(|i|if let Item::Text { spans,.. }=i { Some(spans.iter().map(|s|s.text.as_str()).collect::<String>()) } else { None }).collect();
-        assert!(labels.iter().any(|s|s=="Normal textbox")); assert_eq!(labels.iter().filter(|s|s.as_str()=="WordArt title").count(),10); assert!(!labels.iter().any(|s|s=="—"));
-        let pdf=pureoffice_pdf::Pdf::open(pdf::render(&painted).unwrap()).unwrap(); assert!(pdf.text(0).contains("Normal textbox")); assert!(pdf.text(0).contains("WordArt"));
+        assert!(labels.iter().any(|s|s=="Normal textbox"));assert_eq!(text_count(&painted.pages[0].items,"WordArt title"),1);assert!(count_item(&painted.pages[0].items,&|i|matches!(i,Item::ArtPath {..}))>0);assert_eq!(count_item(&painted.pages[0].items,&|i|matches!(i,Item::Image {..})),0);assert!(!labels.iter().any(|s|s=="—"));
+        let pdf=pureoffice_pdf::Pdf::open(pdf::render(&painted).unwrap()).unwrap(); assert!(pdf.text(0).contains("Normal textbox"));assert_eq!(pdf.text(0).matches("WordArt title").count(),1);
     }
     use super::*;
     use crate::model::Run;

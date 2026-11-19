@@ -141,6 +141,9 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                         sf.push_clip_path(&path,&FillRule::NonZero); draw_items(sf,items,s); sf.pop();
                     }
                 }
+                Item::Opacity {alpha,items} => {
+                    if alpha.is_finite() {sf.push_opacity(NormalizedF32::new(alpha.clamp(0.,1.)).unwrap_or(NormalizedF32::ZERO));draw_items(sf,items,s);sf.pop();}
+                }
                 Item::ArtPath {layer} => {
                     if let Some(path)=art_path(layer,s) {
                         let [a,b,c,d,x,y]=layer.transform;let (tx,ty)=(x*s,y*s);

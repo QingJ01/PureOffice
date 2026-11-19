@@ -97,6 +97,7 @@ pub struct Marks {
     /// 修订: this run is an insertion/deletion under review (w:ins/w:del).
     /// Metadata like `comment`, not styling.
     pub tracked: Option<Tracked>,
+    pub word_art_effect_xml: Option<Vec<String>>,
 }
 
 /// A tracked change on a run (`w:ins`/`w:del` attrs + kind).
@@ -1031,13 +1032,16 @@ pub struct WordArt {
     pub warp_shift: f32,
     pub glow: Option<ColorName>,
     pub reflection: bool,
+    pub opaque_warp_xml: Option<String>,
+    pub opaque_effect_xml: Vec<String>,
+    pub opaque_empty_effect_runs: Vec<String>,
 }
 
 impl Default for WordArt {
-    fn default() -> Self { Self {fill:ColorName("blue".into()),outline:None,outline_width:1.,shadow:false,font_size:32.,gradient:None,warp:WordArtWarp::None,warp_amount:None,warp_shift:0.,glow:None,reflection:false} }
+    fn default() -> Self { Self {fill:ColorName("blue".into()),outline:None,outline_width:1.,shadow:false,font_size:32.,gradient:None,warp:WordArtWarp::None,warp_amount:None,warp_shift:0.,glow:None,reflection:false,opaque_warp_xml:None,opaque_effect_xml:vec![],opaque_empty_effect_runs:vec![]} }
 }
 impl WordArt {
-    pub fn advanced(&self) -> bool {self.warp!=WordArtWarp::None || self.gradient.is_some() || self.glow.is_some() || self.reflection}
+    pub fn advanced(&self) -> bool {self.warp!=WordArtWarp::None || self.gradient.is_some() || self.glow.is_some() || self.reflection || self.opaque_warp_xml.is_some() || !self.opaque_effect_xml.is_empty() || !self.opaque_empty_effect_runs.is_empty()}
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum WordArtWarp { #[default] None, CurveUp, CurveDown, Wave, Inflate, Deflate }

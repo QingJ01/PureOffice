@@ -318,8 +318,11 @@ impl DocxWriter<'_> {
             let marks = Marks { size: Some(art.font_size * 0.75), ..Default::default() };
             let base = run_props(&marks);
             let base = base.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
-            let rpr = format!("{base}{}</w:rPr>", art_props.as_deref().unwrap_or_default());
-            return run_text(&rpr, "");
+            let mut props=if art.opaque_effect_xml.is_empty()&&art.opaque_empty_effect_runs.is_empty(){art_props.clone().unwrap_or_default()}else{String::new()};props.push_str(&art.opaque_effect_xml.join(""));
+            let rpr = format!("{base}{props}</w:rPr>");
+            let mut empty=run_text(&rpr, "");
+            for raw in &art.opaque_empty_effect_runs { write!(empty,"<w:r>{raw}</w:r>").unwrap(); }
+            return empty;
         }
         for (range, marks) in t.spans() {
             let seg = &t.text[range];
@@ -336,9 +339,11 @@ impl DocxWriter<'_> {
                 let rpr = if let Some(art) = art {
                     let mut m = marks.clone();
                     m.size = Some(art.font_size * 0.75);
+                    let opaque=m.word_art_effect_xml.take();
                     let base = run_props(&m);
                     let base = base.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
-                    format!("{base}{}</w:rPr>", art_props.as_deref().unwrap_or_default())
+                    let mut props=if opaque.is_some(){String::new()}else{art_props.clone().unwrap_or_default()};if let Some(opaque)=opaque {props.push_str(&opaque.join(""));}
+                    format!("{base}{props}</w:rPr>")
                 } else { run_props(marks) };
                 // 修订 (task-30): wrap the run set in w:ins/w:del.
                 let tracked = marks.tracked.as_ref().map(|t| {
@@ -378,6 +383,7 @@ impl DocxWriter<'_> {
                 write!(out, "<w:commentRangeEnd w:id=\"{id}\"/><w:r><w:rPr><w:rStyle w:val=\"CommentReference\"/></w:rPr><w:commentReference w:id=\"{id}\"/></w:r>").unwrap();
             }
         }
+        if let Some(art)=art { for raw in &art.opaque_empty_effect_runs { write!(out,"<w:r>{raw}</w:r>").unwrap(); } }
         out
     }
 
@@ -907,11 +913,11 @@ impl DocxWriter<'_> {
             h_px * 0.75,
             xml(&b.text.plain_text())
         );
-        let warp=t.word_art.as_ref().filter(|a|a.warp!=WordArtWarp::None).map(|a| {
+        let warp=t.word_art.as_ref().and_then(|a|a.opaque_warp_xml.clone()).or_else(||t.word_art.as_ref().filter(|a|a.warp!=WordArtWarp::None).map(|a| {
             let mut adjustments=String::new(); if let Some(v)=a.warp_amount {write!(adjustments,r#"<a:gd name="{}" fmla="val {}"/>"#,if a.warp==WordArtWarp::Wave {"adj1"} else {"adj"},(v*100000.).round() as i32).unwrap();}
             if a.warp==WordArtWarp::Wave && a.warp_shift!=0. {write!(adjustments,r#"<a:gd name="adj2" fmla="val {}"/>"#,(a.warp_shift*100000.).round() as i32).unwrap();}
             format!(r#"<a:prstTxWarp prst="{}"><a:avLst>{adjustments}</a:avLst></a:prstTxWarp>"#,a.warp.name())
-        }).unwrap_or_default();
+        })).unwrap_or_default();
         let wps = format!(
             "<wps:wsp><wps:cNvSpPr txBox=\"1\"/><wps:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
              <a:prstGeom prst=\"{}\"><a:avLst/></a:prstGeom>{sppr_fill}{ln}</wps:spPr>\
@@ -1150,7 +1156,7 @@ fn textbox_fill_hex(s: &str) -> String {
     crate::palette::callout_bg(s).map(hex6).unwrap_or_else(|| color_hex(s))
 }
 
-fn word_art_props(art: &WordArt) -> String {
+pub(crate) fn word_art_props(art: &WordArt) -> String {
     let fill = color_hex(&art.fill.0);
     let mut s=if let Some(end)=&art.gradient {format!(r#"<w14:textFill><w14:gradFill><w14:gsLst><w14:gs w14:pos="0"><w14:srgbClr w14:val="{fill}"/></w14:gs><w14:gs w14:pos="100000"><w14:srgbClr w14:val="{}"/></w14:gs></w14:gsLst><w14:lin w14:ang="5400000" w14:scaled="1"/></w14:gradFill></w14:textFill>"#,color_hex(&end.0))} else {format!("<w14:textFill><w14:solidFill><w14:srgbClr w14:val=\"{fill}\"/></w14:solidFill></w14:textFill>")};
     if let Some(c) = &art.outline {
@@ -1213,6 +1219,7 @@ fn run_props(m: &Marks) -> String {
     if let Some(fill) = shd {
         write!(r, "<w:shd w:val=\"clear\" w:fill=\"{fill}\"/>").unwrap();
     }
+    if let Some(effects)=&m.word_art_effect_xml { for effect in effects { r.push_str(effect); } }
     r.push_str("</w:rPr>");
     if r == "<w:rPr></w:rPr>" { String::new() } else { r }
 }
@@ -2333,6 +2340,7 @@ mod tests {
                     warp_shift: if warp == WordArtWarp::Wave { 0.05 } else { 0. },
                     glow: (effects & 8 != 0).then(|| ColorName("#8CAAEE".into())),
                     reflection: effects & 16 != 0,
+                    ..Default::default()
                 };
                 let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(TextBox { word_art: Some(art.clone()), ..Default::default() }), RichText::plain("editable WordArt"))], ..Default::default() };
                 let mut bytes = export(&doc, &Options::default()).bytes;
