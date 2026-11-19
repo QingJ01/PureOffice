@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 const CSP: &str = "default-src 'none'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; img-src file: data:; style-src 'unsafe-inline'";
 const BLOCKED_IMAGE: &str = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
-const TABLE_CSS: &str = "table{border-collapse:collapse;display:block;max-width:100%;overflow:auto}\nth,td{border:1px solid color-mix(in srgb,CanvasText 28%,transparent);padding:.45em .75em;text-align:left}\nth[align=\"center\"],td[align=\"center\"]{text-align:center}\nth[align=\"right\"],td[align=\"right\"]{text-align:right}";
+const TABLE_CSS: &str = "table{border-collapse:collapse;display:block;width:max-content;min-width:100%;max-width:100%;overflow-x:auto}\nth,td{border:1px solid color-mix(in srgb,CanvasText 28%,transparent);padding:.45em .75em;min-width:6em;overflow-wrap:normal;word-break:normal;text-align:left}\nth[align=\"center\"],td[align=\"center\"]{text-align:center}\nth[align=\"right\"],td[align=\"right\"]{text-align:right}";
 
 pub fn export_html(source: &str, title: &str, source_path: Option<&Path>) -> String {
     export_html_with_marker(source,title,source_path,None)
@@ -370,6 +370,15 @@ mod tests {
         assert!(first.contains("href=\"https://example.invalid\""),"{first}");
         assert!(first.contains("</a><br"),"{first}");
         assert!(!first.contains("data-pureoffice-generated"),"{first}");
+    }
+
+    #[test]
+    fn wide_tables_scroll_without_character_wrapping() {
+        let source="| 姓名 | English header | 年龄 | 地址 | 电话 | 邮箱 | 公司 | 备注 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| 张三 | Long English content | 30 | 北京 | 123 | a@example.invalid | Example | 内容 |\n";
+        let html=export_html(source,"Wide table",None);
+        assert_eq!(html.matches("<th>").count(),8,"{html}");
+        assert!(html.contains("width:max-content;min-width:100%;max-width:100%;overflow-x:auto"),"{html}");
+        assert!(html.contains("min-width:6em;overflow-wrap:normal;word-break:normal"),"{html}");
     }
 
     #[test]
