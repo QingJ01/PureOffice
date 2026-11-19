@@ -2521,6 +2521,8 @@ impl Core {
     }
 
     fn guard_pending_paragraph_boundary(&mut self, id: BlockId) -> bool {
+        let units = self.units();
+        if self.unit_index(&units, id).is_none_or(|i| i == 0 || !units[i].text || !units[i - 1].text) { return false; }
         if self.block(id).is_some_and(|block| block.paragraph_mark.is_some()) || self.previous_sibling_has_paragraph_mark(id) {
             self.reject_track_edit(TrackEditError::ParagraphBoundary); true
         } else { false }
@@ -2713,7 +2715,6 @@ impl Core {
 
     /// Forward delete.
     pub fn delete_forward(&mut self) {
-        if !self.doc.tracking.enabled && self.sel.is_collapsed() && self.sel.head.offset >= self.len_of(self.sel.head.block) && self.guard_pending_paragraph_boundary(self.sel.head.block) { return; }
         if self.doc.tracking.enabled {
             if !self.sel.is_collapsed() {
                 self.delete_selection();
@@ -2789,6 +2790,7 @@ impl Core {
         if self.path(next.id).is_some_and(|q| matches!(q.last(), Some(Seg::Cell(_, _, 0)))) {
             return;
         }
+        if next.text && self.guard_pending_paragraph_boundary(next.id) { return; }
         self.checkpoint(EditKind::Other);
         if !next.text {
             self.remove_subtree(next.id);
@@ -6314,6 +6316,15 @@ mod tests {
         if c.take_track_error().is_some() { assert_eq!(c.doc, before); } else {
             let reopened = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(reopened.is_ok(), "{:?}", reopened.err());
         }
+    }
+
+    #[test]
+    fn pr18_round3_0007_pending_break_allows_adjacent_image_deletion() {
+        let mut c = tracked_doc(RichText::plain("ab"), "Ada"); let left = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(left, 1)); c.enter(); let right = c.doc.blocks[1].id; c.set_tracking(false, "Ada");
+        let image = Block::new(BlockKind::Image { src_kind: "src".into(), src: "test.png".into(), caption: None, width: None, height: None, wrap: None, crop: None }, RichText::default()); let image_id = image.id;
+        c.insert_blocks_at(vec![image], right, DropPlace::After); c.sel = Selection::caret(Pos::new(right, 1)); c.delete_forward();
+        assert!(c.block(image_id).is_none()); assert!(c.block(left).unwrap().paragraph_mark.is_some());
     }
 
     #[test]
