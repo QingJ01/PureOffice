@@ -69,6 +69,70 @@ pub fn export_preserving(doc: &Document, opts: &Options, source: Option<&Package
 mod tests {
     use super::*;
     use crate::model::Block;
+
+    fn section_source(with_rich_header: bool) -> Package {
+        let mut source=Package::read(&super::super::export(&Document::default(),&Options::default()).bytes).unwrap();
+        let refs=if with_rich_header { r#"<w:headerReference w:type="default" r:id="rich"/><w:headerReference w:type="first" r:id="rich"/><w:footerReference w:type="default" r:id="footer"/>"# } else { "" };
+        let xml=format!(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:pPr><w:sectPr>{refs}<w:titlePg/></w:sectPr></w:pPr><w:r><w:t>Opening</w:t></w:r></w:p><w:p><w:pPr><w:sectPr><w:titlePg/></w:sectPr></w:pPr><w:r><w:t>Inherited</w:t></w:r></w:p><w:p><w:r><w:t>Final</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#);
+        source.put("word/document.xml",xml,None);
+        source.put("word/rich.xml",r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:v="urn:schemas-microsoft-com:vml"><w:p><w:r><w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr><w:t>RICH HEADER</w:t></w:r><w:r><w:pict><v:shape id="headerPicture" style="width:1pt;height:1pt"><v:imagedata r:id="image"/></v:shape></w:pict></w:r></w:p></w:hdr>"#,Some("application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"));
+        source.put("word/rich-footer.xml",r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:rPr><w:i/></w:rPr><w:t>RICH FOOTER</w:t></w:r></w:p></w:ftr>"#,Some("application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"));
+        let (_,image)=super::super::decode_inline_image("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==").unwrap();
+        source.put("word/media/header.png",image,Some("image/png"));
+        source.set_rels("word/rich.xml",&[Rel { id:"image".into(),kind:format!("{}/image",pureoffice_opc::REL),target:"word/media/header.png".into(),external:false }]);
+        if with_rich_header {
+            let mut rels=source.rels("word/document.xml");
+            for (id,kind,target) in [("rich","header","word/rich.xml"),("footer","footer","word/rich-footer.xml")] {
+                rels.push(Rel { id:id.into(),kind:format!("{}/{kind}",pureoffice_opc::REL),target:target.into(),external:false });
+            }
+            source.set_rels("word/document.xml",&rels);
+        }
+        source
+    }
+
+    #[test]
+    fn untouched_sections_preserve_inherited_rich_and_first_headers() {
+        let source=section_source(true);
+        let mut imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        let inherited=imported.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None }).nth(1).unwrap();
+        assert_eq!(inherited.header.text,"RICH HEADER");
+        assert_eq!(inherited.footer.text,"RICH FOOTER");
+        imported.doc.blocks[0]=Block::text("Edited body");
+        let saved=export_preserving(&imported.doc,&Options { page:Some(&imported.page),..Default::default() },Some(&source),FileKind::Docx).unwrap();
+        let package=Package::read(&saved.bytes).unwrap();
+        let xml=package.text("word/document.xml").unwrap();
+        let dom=pureoffice_opc::xml::parse(&xml).unwrap();
+        let sections:Vec<_>=dom.child("body").unwrap().children.iter().filter_map(|n|n.find("sectPr")).collect();
+        assert_eq!(sections.len(),3);
+        assert!(!sections[1].children.iter().any(|c|matches!(c.name.as_str(),"headerReference"|"footerReference")),"untouched section must inherit: {}",&xml[sections[1].span.0..sections[1].span.1]);
+        for path in ["word/rich.xml","word/rich-footer.xml","word/media/header.png","word/_rels/rich.xml.rels"] { assert_eq!(package.get(path),source.get(path),"{path}"); }
+        for (kind,id) in [("headerReference","rich"),("footerReference","footer")] {
+            assert!(sections[0].children.iter().any(|c|c.name==kind&&c.attr("id")==Some(id)));
+        }
+        assert!(sections[0].children.iter().any(|c|c.attr("type")==Some("first")&&c.attr("id")==Some("rich")));
+        let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+        let inherited=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None }).nth(1).unwrap();
+        assert_eq!(inherited.header.text,"RICH HEADER");
+        assert_eq!(inherited.footer.text,"RICH FOOTER");
+    }
+
+    #[test]
+    fn opening_section_without_footer_references_stays_empty() {
+        let source=section_source(false);
+        let imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        let opening=imported.doc.blocks.iter().find_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None }).unwrap();
+        assert!(!opening.footer.page_number,"an opening section with no footer must not acquire PAGE");
+        assert!(opening.footer.text.is_empty());
+        for source in [None,Some(&source)] {
+            let saved=export_preserving(&imported.doc,&Options { page:Some(&imported.page),..Default::default() },source,FileKind::Docx).unwrap();
+            let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+            for setup in reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some(setup.as_ref()),_=>None }).chain(std::iter::once(&reopened.page)) {
+                assert!(setup.footer.text.is_empty());
+                assert!(!setup.footer.page_number);
+                assert!(!setup.footer_even.page_number);
+            }
+        }
+    }
     #[test]
     fn macro_template_and_unknown_parts_survive_edit_save_and_reopen() {
         let doc=Document { blocks:vec![Block::text("Before")],..Default::default() };

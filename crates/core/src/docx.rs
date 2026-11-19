@@ -186,9 +186,9 @@ impl DocxWriter<'_> {
             for child in &root.children {
                 if matches!(child.name.as_str(), "headerReference" | "footerReference") { refs.push_str(&raw[child.span.0..child.span.1]); }
             }
+            return refs;
         }
         for (kind, slot, hf) in slots {
-            if preserved.as_ref().is_some_and(|root| root.children.iter().any(|child| child.name == format!("{kind}Reference") && child.attr("type") == Some(slot))) { continue; }
             let index = self.header_footers.iter().filter(|(k, _, _)| *k == kind).count() + 1;
             let name = format!("{kind}{index}.xml");
             let id = self.rel(kind, &name, false);
@@ -2670,7 +2670,7 @@ mod tests {
 
     #[test]
     fn custom_middle_fixture_keeps_dimensions_after_orientation_or_page_number_edit() {
-        let imported = import(include_bytes!("../tests/fixtures/custom-middle-input.docx"), &ImportOptions::default()).unwrap();
+        let imported = import(&custom_middle_with_numbered_footers(), &ImportOptions::default()).unwrap();
         let global = imported.page.clone();
         let section_id = |doc: &Document, width, height| doc.blocks.iter().find_map(|block| {
             let BlockKind::Section { setup, .. } = &block.kind else { return None; };
@@ -2707,11 +2707,22 @@ mod tests {
         assert!(!setup.footer.page_number);
     }
 
+    fn custom_middle_with_numbered_footers() -> Vec<u8> {
+        let mut source = pureoffice_opc::Package::read(include_bytes!("../tests/fixtures/custom-middle-input.docx")).unwrap();
+        let xml = source.text("word/document.xml").unwrap().replace("<w:sectPr>", r#"<w:sectPr><w:footerReference xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" w:type="default" r:id="numberedFooter"/>"#);
+        source.put("word/document.xml", xml, None);
+        source.put("word/numbered-footer.xml", r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:fldSimple w:instr="PAGE"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p></w:ftr>"#, Some("application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"));
+        let mut rels = source.rels("word/document.xml");
+        rels.push(pureoffice_opc::Rel { id: "numberedFooter".into(), kind: format!("{}/footer", pureoffice_opc::REL), target: "word/numbered-footer.xml".into(), external: false });
+        source.set_rels("word/document.xml", &rels);
+        source.write()
+    }
+
     #[test]
     fn section_footer_page_number_off_survives_plain_and_preserving_exports() {
-        let input = include_bytes!("../tests/fixtures/custom-middle-input.docx");
-        let imported = import(input, &ImportOptions::default()).unwrap();
-        let source = pureoffice_opc::Package::read(input).unwrap();
+        let input = custom_middle_with_numbered_footers();
+        let imported = import(&input, &ImportOptions::default()).unwrap();
+        let source = pureoffice_opc::Package::read(&input).unwrap();
         let section_setups = |doc: &Document, global: &PageSetup| {
             let mut setups = doc.blocks.iter().filter_map(|block| match &block.kind {
                 BlockKind::Section { setup, .. } => Some((**setup).clone()), _ => None,

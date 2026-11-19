@@ -919,7 +919,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     let body_nodes = document.iter().find_map(|n| n.el()).and_then(|d| d.el("w:body")).map(|body| body.children.as_slice()).unwrap_or(&[]);
     // First pass: body → flat items (paragraphs carry their style info).
     let mut items: Vec<Item> = vec![];
-    let mut page = PageSetup::default();
+    let mut page = PageSetup { footer: HeaderFooter::default(), ..Default::default() };
     for n in body_nodes {
         let Node::El(el) = n else { continue };
         match el.name.as_str() {
@@ -2877,7 +2877,7 @@ impl Imp<'_> {
     // ---------- sectPr ----------
 
     fn sect_pr(&mut self, s: &El, z: &pureoffice_opc::Package, main: &str) -> Result<PageSetup, ImportError> {
-        let mut page = PageSetup::default();
+        let mut page = PageSetup { footer: HeaderFooter::default(), ..Default::default() };
         page.even_odd = self.even_odd;
         page.section_start = SectionBreak::from_ooxml(s.el("w:type").and_then(|kind| kind.attr("w:val")));
         if let Some(pg) = s.el("w:pgSz") {
@@ -5598,7 +5598,7 @@ mod word_art_preflight_tests {
         assert!(imported.page.header.text.is_empty());
         assert!(!imported.page.header.page_number);
         assert!(imported.page.footer.text.is_empty());
-        assert!(imported.page.footer.page_number);
+        assert!(!imported.page.footer.page_number);
     }
 
     #[test]
