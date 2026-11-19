@@ -994,7 +994,7 @@ impl Presentation {
             self.pkg.put(&s.part, xml.clone(), Some(SLIDE_CT));
             s.src = xml;
             s.animations.dirty=false;
-            fn settle(sh:&mut Shape){for child in &mut sh.children{settle(child);}if sh.dirty&&!sh.raw.is_empty(){sh.raw=shape_xml(sh);}sh.dirty=false;}
+            fn settle(sh:&mut Shape){for child in &mut sh.children{settle(child);}if sh.dirty&&!sh.raw.is_empty(){sh.raw=shape_xml(sh);sh.original_gradient=sh.fill_grad.clone();sh.original_shadow=sh.shadow;sh.shadow_changed=false;}sh.dirty=false;}
             for sh in &mut s.shapes {settle(sh);}
             s.dirty = false;
         }

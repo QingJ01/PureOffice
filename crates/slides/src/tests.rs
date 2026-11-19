@@ -1395,3 +1395,13 @@ fn in_group_child_edits_and_group_moves_persist_across_saves(){
         for _ in 0..2{let reopened=Presentation::open(&p.save().unwrap()).unwrap();let shapes=&reopened.slides[0].shapes;assert_eq!((find(shapes,100).unwrap().x,find(shapes,101).unwrap().x,find(shapes,102).unwrap().x,find(shapes,103).unwrap().x),(2700,4000,2000,9010),"imported={imported}");p.slides[0].dirty=true;}
     }
 }
+
+#[test]
+fn restoring_original_gradient_after_an_edited_save_round_trips(){
+    let original=Gradient { stops: vec![(0x2B6CD8, 0.0), (0xF2A900, 1.0)], angle: 30., radial: false, ..Default::default() };
+    let mut p=Presentation::new();let mut shape=Shape::new(100,"Grad","rect",(1000,1000,500,500));shape.fill_grad=Some(original.clone());p.slides[0].shapes.push(shape);p.slides[0].dirty=true;
+    let mut p=Presentation::open(&p.save().unwrap()).unwrap();let imported=p.slides[0].shapes.iter().find(|s|s.id==100).unwrap().fill_grad.clone().unwrap();
+    let mut edited=imported.clone();edited.stops[0].0=0x00FF00;
+    for grad in [edited,imported.clone()]{let shape=p.slides[0].shapes.iter_mut().find(|s|s.id==100).unwrap();shape.fill_grad=Some(grad);shape.dirty=true;shape.restyled=true;p.slides[0].dirty=true;p.save().unwrap();}
+    let reopened=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(reopened.slides[0].shapes.iter().find(|s|s.id==100).unwrap().fill_grad.as_ref(),Some(&imported));
+}
