@@ -231,6 +231,7 @@ impl Core {
 
     /// A new row (or column) before boundary `at`; the caret goes into it.
     pub fn table_insert(&mut self, table: BlockId, cols: bool, at: usize) {
+        if self.guard_pending_moves() { return; }
         let Some(t) = self.table(table) else { return };
         if t.has_row_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }
         let at = at.min(if cols { t.ncols() } else { t.rows.len() });
@@ -254,6 +255,7 @@ impl Core {
 
     /// Deletes the selected rows / columns; all of them delete the table.
     pub fn table_delete_selected(&mut self) {
+        if self.guard_pending_moves() { return; }
         let Some(s) = self.cell_sel else { return };
         let Some(t) = self.table(s.table) else { return };
         if t.has_row_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }

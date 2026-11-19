@@ -14,6 +14,9 @@ use rustc_hash::FxHashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+#[path = "move_import.rs"]
+mod move_import;
+
 /// 导入 Word 设置.
 #[derive(Default)]
 pub struct ImportOptions<'a> {
@@ -1310,6 +1313,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     let main = z.main_part().unwrap_or_else(|| "word/document.xml".into());
     let read = |z: &pureoffice_opc::Package, name: &str| z.text(name);
     let doc_xml = read(&z, &main).ok_or(ImportError::NotDocx)?;
+    let (doc_xml, move_paragraphs) = move_import::normalize(&doc_xml, &main)?;
     preflight_revisions(&z, &main, &doc_xml)?;
     preflight_wordart_namespaces(&doc_xml, &main, false)?;
     let document = parse_dom(&doc_xml).map_err(|e| ImportError::Malformed(format!("word/document.xml: {e}")))?;
@@ -1367,6 +1371,23 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     };
     validate_field_revision_associations(&document, &main)?;
     validate_revision_semantics(&document, &mut semantic_imp, &main)?;
+    if !move_paragraphs.is_empty() {
+        let mut projected = Document { blocks: vec![], ..Default::default() };
+        let mut markers = move_paragraphs.iter();
+        for element in document.iter().find_map(Node::el).and_then(|root| root.el("w:body")).unwrap().children.iter().filter_map(Node::el) {
+            if element.name != "w:p" { projected.blocks.push(Block::new(BlockKind::Divider, RichText::default())); continue; }
+            let marker = markers.next().cloned().flatten();
+            let paragraph = semantic_imp.para(element);
+            let mut block = Block::new(BlockKind::Text, paragraph.text.clone());
+            block.align = paragraph.align; block.bg = paragraph.bg.clone(); block.para = paragraph.para;
+            block.paragraph_format_revision = paragraph.paragraph_format_revision.clone(); block.paragraph_mark = paragraph.paragraph_mark.clone();
+            if marker.is_some() && (!matches!(classify(&semantic_imp, &paragraph), K::Text) || !paragraph.images.is_empty() || !paragraph.textboxes.is_empty() || paragraph.page_break || !crate::move_revision::plain(&block)) {
+                return Err(revision_unsupported(&main, "move paragraph is not represented losslessly as plain text"));
+            }
+            block.move_revision = marker; projected.blocks.push(block);
+        }
+        crate::move_revision::validate(&projected).map_err(|reason| revision_unsupported(&main, reason))?;
+    }
     // Embedded media by their rel target relative to the main part's folder
     // (`media/image1.png`).
     let dir = main.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
@@ -1405,6 +1426,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     // First pass: body → flat items (paragraphs carry their style info).
     let mut items: Vec<Item> = vec![];
     let mut page = PageSetup::default();
+    let mut move_paragraphs = move_paragraphs.into_iter();
     for n in body_nodes {
         let Node::El(el) = n else { continue };
         match el.name.as_str() {
@@ -1413,7 +1435,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                 // it becomes a Section block after the para; the LAST
                 // sectPr also produces `page` (the body-level one wins by
                 // order, see the trailing w:sectPr arm).
-                items.push(Item::Para(imp.para(el)));
+                let mut paragraph = imp.para(el);
+                paragraph.move_revision = move_paragraphs.next().flatten();
+                items.push(Item::Para(paragraph));
                 if let Some(sp) = el.el("w:pPr").and_then(|p| p.el("w:sectPr")) {
                     page = imp.sect_pr(sp, &z, &main);
                     // The body's trailing sectPr is the final `page`; earlier
@@ -1447,6 +1471,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     // Second pass: assemble items into blocks (quote/code runs, captions,
     // todo markers, heading numbers, list nesting).
     let mut doc = assemble(&mut imp, items);
+    crate::move_revision::validate(&doc).map_err(|reason| revision_unsupported(&main, reason))?;
     if document_has_opaque_wordart(&doc.blocks) {
         imp.warnings.push("Foreign WordArt effects or warps were preserved, but their appearance may differ in rendering / 已保留外部艺术字效果或变形 XML，但渲染外观可能不同".into());
     }
@@ -2651,6 +2676,7 @@ fn chinese(mut n: u32) -> String {
 // ---------- items of the body stream ----------
 
 struct Para {
+    move_revision: Option<MoveRevision>,
     text: RichText,
     style: Option<String>,
     /// (numId, ilvl) for list items.
@@ -2678,7 +2704,7 @@ struct Para {
 
 impl Default for Para {
     fn default() -> Self {
-        Para { text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, para: crate::model::Paragraph::default(), paragraph_format_revision: None, paragraph_mark: None, divider: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![] }
+        Para { move_revision: None, text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, para: crate::model::Paragraph::default(), paragraph_format_revision: None, paragraph_mark: None, divider: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![] }
     }
 }
 
@@ -3688,6 +3714,7 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         if !p.text.is_empty() || p.bg.is_some() || p.paragraph_format_revision.is_some() || p.paragraph_mark.is_some() || (p.images.is_empty() && p.textboxes.is_empty() && !p.page_break && !p.section_break) {
                             let mut b = Block::new(BlockKind::Text, p.text);
                             paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
+                            b.move_revision = p.move_revision;
                             doc.blocks.push(b);
                         }
                     }
@@ -4144,6 +4171,75 @@ mod revision_import_preflight_tests {
             let reopened = import(&export(&core.doc, &Options::default()).bytes, &ImportOptions::default()).unwrap();
             assert!(!Core::new(reopened.doc).has_tracked());
         } }
+    }
+
+    #[test]
+    fn tracked_move_revisions_review_after_two_docx_and_docxml_saves() {
+        use crate::editor::core::{Core, DropPlace, ReviewKind};
+        for accept in [false, true] { for before in [false, true] {
+            let mut core = Core::new(Document { blocks: ["first\tline\nsoft", "", "middle", "last"].into_iter().map(Block::text).collect(), tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+            let ids: Vec<_> = core.doc.blocks.iter().map(|block| block.id).collect();
+            let (sources, target, place) = if before { (&ids[2..], ids[0], DropPlace::Before) } else { (&ids[..2], ids[3], DropPlace::After) };
+            assert!(core.move_blocks(sources, target, place));
+            let marker = core.doc.blocks.iter().find_map(|block| block.move_revision.clone()).unwrap();
+            let mut bytes = export(&core.doc, &Options::default()).bytes;
+            let xml = Package::read(&bytes).unwrap().text("word/document.xml").unwrap();
+            assert!(!xml.contains("<w:ins") && !xml.contains("<w:del"));
+            fn annotation_ids(element: &El, ids: &mut HashSet<String>) {
+                if matches!(element.name.as_str(), "w:moveFrom" | "w:moveTo" | "w:moveFromRangeStart" | "w:moveToRangeStart") { assert!(ids.insert(element.attr("w:id").unwrap().into())); }
+                for child in element.children.iter().filter_map(Node::el) { annotation_ids(child, ids); }
+            }
+            let mut ids = HashSet::new(); annotation_ids(parse_dom(&xml).unwrap()[0].el().unwrap(), &mut ids); assert_eq!(ids.len(), 10);
+            for _ in 0..2 {
+                let doc = import(&bytes, &ImportOptions::default()).unwrap().doc;
+                let doc = crate::docxml::parse(&crate::docxml::serialize(&doc)).unwrap();
+                assert_eq!(doc.blocks.iter().filter(|block| block.move_revision.is_some()).count(), 4);
+                assert!(doc.blocks.iter().filter_map(|block| block.move_revision.as_ref()).all(|revision| revision.name == marker.name));
+                let package = Package::read(&bytes).unwrap();
+                bytes = export_preserving(&doc, &Options::default(), Some(&package), FileKind::Docx).unwrap().bytes;
+                core = Core::new(doc);
+            }
+            assert!(core.review_by_id(ReviewKind::Move, &marker.name, accept)); assert!(!core.has_tracked());
+            let values: Vec<_> = core.doc.blocks.iter().map(|block| block.text.text.as_str()).collect();
+            assert_eq!(values, if accept { vec!["middle", "last", "first\tline\nsoft", ""] } else { vec!["first\tline\nsoft", "", "middle", "last"] });
+            assert!(core.undo()); assert!(core.has_tracked()); assert!(core.redo()); assert!(!core.has_tracked());
+            let reopened = import(&export(&core.doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+            assert!(!Core::new(reopened).has_tracked());
+        } }
+    }
+
+    #[test]
+    fn move_revision_import_rejects_incomplete_unpaired_alias_nested_and_mixed_forms() {
+        use crate::editor::core::Core;
+        let mut core = Core::new(Document { blocks: ["source", "middle", "last"].into_iter().map(Block::text).collect(), tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        core.move_block(core.doc.blocks[0].id, core.doc.blocks[2].id, true);
+        let revision = core.doc.blocks.iter().find_map(|block| block.move_revision.clone()).unwrap();
+        let bytes = export(&core.doc, &Options::default()).bytes;
+        let xml = Package::read(&bytes).unwrap().text("word/document.xml").unwrap();
+        assert!(import(&raw_docx(&xml), &ImportOptions::default()).is_ok());
+        assert!(import(&raw_docx(&xml.replace("<w:document", "\n<w:document")), &ImportOptions::default()).is_ok());
+        let start = xml.find("<w:pPr>").unwrap(); let end = start + xml[start..].find("</w:pPr>").unwrap() + "</w:pPr>".len();
+        let mut missing_mark = xml.clone(); missing_mark.replace_range(start..end, "");
+        let bad = vec![
+            missing_mark,
+            xml.replace("w:moveToRangeEnd", "w:moveFromRangeEnd"),
+            xml.replacen(&format!("w:name=\"{}\"", revision.name), "w:name=\"unpaired\"", 1),
+            xml.replacen(&format!("w:id=\"{}\"", revision.paragraph_id), &format!("w:id=\"{}\"", revision.run_id), 1),
+            format!("{xml}<second-root/>"),
+            format!("{xml}outside text"),
+            xml.replace("</w:document>", ""),
+            xml.replace(&revision.metadata.date, "not-date"),
+            xml.replacen("<w:rPr><w:moveFrom", "<w:rPr><w:ins", 1),
+            xml.replacen("source</w:t>", "different</w:t>", 1),
+            xml.replace("w:moveFrom", "q:moveFrom").replacen("<w:document ", &format!("<w:document xmlns:q=\"{WORD_NS}\" "), 1),
+            xml.replace("<w:body>", "<w:body><w:tbl><w:tr><w:tc>").replace("</w:body>", "</w:tc></w:tr></w:tbl></w:body>"),
+            xml.replace("</w:moveFrom>", "<w:ins w:id=\"99\"><w:r><w:t>mixed</w:t></w:r></w:ins></w:moveFrom>"),
+        ];
+        for bad in bad { assert!(import(&raw_docx(&bad), &ImportOptions::default()).is_err(), "{bad}"); }
+        let neighboring = xml.replace("</w:body>", "<w:p><w:ins w:id=\"99\"><w:r><w:t>neighbor</w:t></w:r></w:ins></w:p></w:body>");
+        let mut core = Core::new(import(&raw_docx(&neighboring), &ImportOptions::default()).unwrap().doc);
+        let name = core.doc.blocks.iter().find_map(|block| block.move_revision.as_ref().map(|revision| revision.name.clone())).unwrap();
+        assert!(core.review_by_id(crate::editor::core::ReviewKind::Move, &name, true)); assert!(core.has_tracked());
     }
 
     #[test]

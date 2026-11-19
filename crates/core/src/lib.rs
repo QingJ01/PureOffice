@@ -14,6 +14,7 @@ pub mod lang;
 pub mod legacy;
 pub mod markdown;
 pub mod model;
+pub(crate) mod move_revision;
 pub mod odt;
 pub mod page;
 pub mod palette;
