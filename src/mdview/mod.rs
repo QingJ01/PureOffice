@@ -582,6 +582,49 @@ mod tests {
     }
 
     #[test]
+    fn recovered_file_urls_separate_uri_fragments_from_native_filename_chars() {
+        fn file_url(path:&std::path::Path)->String {
+            let path=path.to_string_lossy().replace('\\',"/");
+            let mut encoded=String::new();
+            for byte in path.bytes() {
+                if byte.is_ascii_alphanumeric()||matches!(byte,b'-'|b'.'|b'_'|b'~'|b'/'|b':') {encoded.push(char::from(byte));}
+                else {encoded.push_str(&format!("%{byte:02X}"));}
+            }
+            if encoded.as_bytes().get(1)==Some(&b':') {format!("file:///{encoded}")} else {format!("file://{encoded}")}
+        }
+        let dir=std::env::temp_dir().join(format!("pureoffice-md-file-url-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path=dir.join("source.md");
+        let image=dir.join("image.png");
+        let hash_image=dir.join("image#fragment.png");
+        let percent_image=dir.join("image%23.png");
+        std::fs::write(&source_path,b"").unwrap();
+        for path in [&image,&hash_image,&percent_image] {std::fs::write(path,b"image").unwrap();}
+        let image_url=format!("{}?download=1#view",file_url(&image));
+        let hash_url=file_url(&hash_image);
+        let percent_url=file_url(&percent_image);
+        let source=format!("![]({image_url})\n\n![]({hash_url})\n\n![]({percent_url})\n");
+        let blocks=markdown_visual_blocks(&source,Some(&source_path));
+        let resolved:Vec<_>=blocks.iter().filter_map(|block|match &block.kind {
+            crate::model::BlockKind::Image {src,..}=>Some(src.clone()),
+            _=>None,
+        }).collect();
+        assert_eq!(resolved,vec![
+            image.to_string_lossy().into_owned(),
+            hash_image.to_string_lossy().into_owned(),
+            percent_image.to_string_lossy().into_owned(),
+        ]);
+        let doc=crate::model::Document {blocks,..Default::default()};
+        let html=crate::markdown::export_html_document(&doc,"File URLs",Some(&source_path));
+        for path in [&image,&hash_image,&percent_image] {
+            assert!(html.contains(&format!("src=\"{}\"",file_url(path))),"{html}");
+        }
+        assert!(!html.contains("download=1"),"{html}");
+        assert!(!html.contains("#view"),"{html}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn html_export_uses_active_source_or_preserves_unchanged_markdown() {
         let doc=crate::model::Document {title:crate::model::RichText::plain("Document title"),blocks:crate::markdown::from_markdown("# Edited\n\nText\n"),..Default::default()};
         let fingerprint=crate::docxml::serialize(&doc);

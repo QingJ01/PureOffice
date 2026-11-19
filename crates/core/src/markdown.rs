@@ -39,6 +39,12 @@ pub fn source_export(doc:&Document)->String {
     export_paths(doc,&Options {assets:Some("assets"),..Default::default()},true).text
 }
 
+pub fn file_url_path(value:&str)->Option<PathBuf> {
+    let url=url::Url::parse(value).ok()?;
+    if url.scheme()!="file" {return None;}
+    url.to_file_path().ok()
+}
+
 pub fn export_html_document(doc:&Document,title:&str,source_path:Option<&Path>)->String {
     let source=source_export(doc);
     let break_markup=loop {
