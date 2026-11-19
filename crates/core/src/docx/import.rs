@@ -2028,6 +2028,36 @@ fn revision_author(xml: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(super) fn section_header_footer_refs(source: &pureoffice_opc::Package) -> Vec<(String, super::HeaderFooterRefs)> {
+    let Some(main) = source.main_part() else { return vec![]; };
+    let Some(xml) = source.text(&main) else { return vec![]; };
+    let Ok(dom) = parse_dom(&xml) else { return vec![]; };
+    let Some(body) = dom.iter().find_map(Node::el).and_then(|root| root.el("w:body")) else { return vec![]; };
+    let rels = source.rels(&main);
+    let mut effective: super::HeaderFooterRefs = Default::default();
+    let mut sections = vec![];
+    for node in &body.children {
+        let Some(node) = node.el() else { continue; };
+        let section = match node.name.as_str() {
+            "w:p" => node.el("w:pPr").and_then(|properties| properties.el("w:sectPr")),
+            "w:sectPr" => Some(node),
+            _ => None,
+        };
+        let Some(section) = section else { continue; };
+        for (index, (kind, slot)) in super::HEADER_FOOTER_SLOTS.iter().enumerate() {
+            for reference in section.els(if *kind == "header" { "w:headerReference" } else { "w:footerReference" }) {
+                if reference.attr("w:type") == Some(*slot)
+                    && let Some(id) = reference.attr("r:id").filter(|id| header_footer_target(&rels, id).is_some())
+                {
+                    effective[index] = Some(id.to_string());
+                }
+            }
+        }
+        sections.push((serialize_el(section), effective.clone()));
+    }
+    sections
+}
+
 /// An `El` back to XML — same escape rules the parser accepts.
 fn serialize_el(e: &El) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");

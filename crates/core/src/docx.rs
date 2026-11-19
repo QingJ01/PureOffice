@@ -44,9 +44,11 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
     let default_page = PageSetup::default();
     let page = opts.page.unwrap_or(&default_page);
     let mut settings_page = page.clone();
+    let mut section_count = 1;
     doc.for_each_block(|block| {
-        if let BlockKind::Section { setup, .. } = &block.kind { settings_page.even_odd |= setup.even_odd; }
+        if let BlockKind::Section { setup, .. } = &block.kind { settings_page.even_odd |= setup.even_odd; section_count += 1; }
     });
+    let source_sections = source.map(import::section_header_footer_refs).unwrap_or_default();
     let mut w = DocxWriter {
         opts,
         page,
@@ -64,6 +66,10 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         reserved: source.and_then(|p|p.main_part().map(|m|p.rels(&m))).unwrap_or_default().into_iter().map(|r|r.id).collect(),
         header_footers: vec![],
         preserve_header_footer_refs: source.is_some(),
+        same_section_count: source_sections.len() == section_count,
+        source_sections,
+        source_section_index: 0,
+        effective_header_footer_refs: Default::default(),
         even_odd: settings_page.even_odd,
     };
     let body = w.document(doc);
@@ -144,8 +150,18 @@ struct DocxWriter<'a> {
     reserved: std::collections::HashSet<String>,
     header_footers: Vec<(&'static str, String, String)>,
     preserve_header_footer_refs: bool,
+    same_section_count: bool,
+    source_sections: Vec<(String, HeaderFooterRefs)>,
+    source_section_index: usize,
+    effective_header_footer_refs: HeaderFooterRefs,
     even_odd: bool,
 }
+
+type HeaderFooterRefs = [Option<String>; 6];
+const HEADER_FOOTER_SLOTS: [(&str, &str); 6] = [
+    ("header", "default"), ("footer", "default"), ("header", "even"),
+    ("footer", "even"), ("header", "first"), ("footer", "first"),
+];
 
 const REL_OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
@@ -157,7 +173,7 @@ impl DocxWriter<'_> {
     }
 
     /// Allocate the fixed document parts first so their rIds are stable.
-    fn seed_rels(&mut self) -> String {
+    fn seed_rels(&mut self) {
         self.rel("styles", "styles.xml", false);
         self.rel("settings", "settings.xml", false);
         self.rel("numbering", "numbering.xml", false);
@@ -166,34 +182,50 @@ impl DocxWriter<'_> {
         if !self.comment_ids.is_empty() {
             self.rel("comments", "comments.xml", false);
         }
-        self.header_footer_refs(self.page, "")
     }
 
     fn header_footer_refs(&mut self, page: &PageSetup, raw: &str) -> String {
         let preserved = self.preserve_header_footer_refs.then(|| pureoffice_opc::xml::parse(raw)).flatten();
+        let original = if self.same_section_count {
+            let original = self.source_sections.get(self.source_section_index).map(|(_, refs)| refs.clone());
+            self.source_section_index += 1;
+            original.filter(|_| preserved.is_some())
+        } else {
+            preserved.as_ref().and_then(|_| self.source_sections[self.source_section_index..].iter().position(|(section, _)| section == raw)).map(|index| {
+                self.source_section_index += index + 1;
+                self.source_sections[self.source_section_index - 1].1.clone()
+            })
+        };
         let empty = crate::page::HeaderFooter::default();
-        let mut slots = vec![("header", "default", &page.header), ("footer", "default", &page.footer)];
-        if self.even_odd {
-            slots.push(("header", "even", if page.even_odd { &page.header_even } else { &page.header }));
-            slots.push(("footer", "even", if page.even_odd { &page.footer_even } else { &page.footer }));
-        }
-        if page.title_page {
-            slots.push(("header", "first", &empty));
-            slots.push(("footer", "first", &empty));
-        }
+        let content = [&page.header, &page.footer,
+            if page.even_odd { &page.header_even } else { &page.header },
+            if page.even_odd { &page.footer_even } else { &page.footer }, &empty, &empty];
         let mut refs = String::new();
-        if let Some(root) = &preserved {
-            for child in &root.children {
-                if matches!(child.name.as_str(), "headerReference" | "footerReference") { refs.push_str(&raw[child.span.0..child.span.1]); }
+        for (index, (kind, slot)) in HEADER_FOOTER_SLOTS.into_iter().enumerate() {
+            let mirror_default = slot == "even" && self.even_odd && !page.even_odd;
+            let existing = preserved.as_ref().and_then(|root| root.children.iter().find(|child| child.name == format!("{kind}Reference") && child.attr("type") == Some(slot)));
+            if let Some(child) = existing.filter(|_| !mirror_default) {
+                refs.push_str(&raw[child.span.0..child.span.1]);
+                self.effective_header_footer_refs[index] = child.attr("id").map(str::to_string);
+                continue;
             }
-            return refs;
-        }
-        for (kind, slot, hf) in slots {
-            let index = self.header_footers.iter().filter(|(k, _, _)| *k == kind).count() + 1;
-            let name = format!("{kind}{index}.xml");
+            if let Some(original) = &original {
+                let desired = original[if mirror_default { index - 2 } else { index }].clone();
+                if desired == self.effective_header_footer_refs[index] && !mirror_default { continue; }
+                if let Some(id) = desired {
+                    write!(refs, "<w:{kind}Reference w:type=\"{slot}\" r:id=\"{id}\"/>").unwrap();
+                    self.effective_header_footer_refs[index] = Some(id);
+                    continue;
+                }
+            } else if preserved.is_some() && !mirror_default || slot == "even" && !self.even_odd || slot == "first" && !page.title_page {
+                continue;
+            }
+            let part_number = self.header_footers.iter().filter(|(k, _, _)| *k == kind).count() + 1;
+            let name = format!("{kind}{part_number}.xml");
             let id = self.rel(kind, &name, false);
             let (tag, style) = if kind == "header" { ("w:hdr", "Header") } else { ("w:ftr", "Footer") };
-            self.header_footers.push((kind, name, hf_part(tag, style, hf)));
+            self.header_footers.push((kind, name, hf_part(tag, style, content[index])));
+            self.effective_header_footer_refs[index] = Some(id.clone());
             write!(refs, "<w:{kind}Reference w:type=\"{slot}\" r:id=\"{id}\"/>").unwrap();
         }
         refs
@@ -202,7 +234,7 @@ impl DocxWriter<'_> {
     // ---------- document.xml ----------
 
     fn document(&mut self, doc: &Document) -> String {
-        let refs = self.seed_rels();
+        self.seed_rels();
         let mut out = String::with_capacity(1 << 16);
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
         out.push_str("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"");
@@ -236,7 +268,7 @@ impl DocxWriter<'_> {
         // sectPr closes the body (schema order: refs, pgSz, pgMar, cols,
         // titlePg, docGrid).
         out.push_str("<w:sectPr>");
-        out.push_str(&refs);
+        out.push_str(&self.header_footer_refs(self.page, ""));
         out.push_str(&sect_children(self.page));
         out.push_str("</w:sectPr>");
         out.push_str("</w:body></w:document>");

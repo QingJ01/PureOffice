@@ -133,6 +133,149 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn inherited_slots_keep_original_parts_after_predecessor_edit() {
+        for footer in [false,true] {
+            let source=section_source(true);
+            let imported=super::super::import(&source.write(),&Default::default()).unwrap();
+            let mut core=crate::editor::core::Core::new(imported.doc);
+            let sections:Vec<_>=core.doc.blocks.iter().filter(|b|matches!(b.kind,crate::model::BlockKind::Section { .. })).map(|b|b.id).collect();
+            let mut setup=core.section_setup(sections[0]).unwrap();
+            if footer { setup.footer.text="EDITED FOOTER".into(); } else { setup.header.text="EDITED HEADER".into(); }
+            assert!(core.set_section_page(sections[0],setup));
+            let expected=core.section_setup(sections[1]).unwrap();
+            let saved=export_preserving(&core.doc,&Options { page:Some(&imported.page),..Default::default() },Some(&source),FileKind::Docx).unwrap();
+            let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+            let actual=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None }).nth(1).unwrap();
+            assert_eq!(actual.header,expected.header,"inherited header changed after upstream edit");
+            assert_eq!(actual.footer,expected.footer,"inherited footer changed after upstream edit");
+            let package=Package::read(&saved.bytes).unwrap();
+            let xml=package.text("word/document.xml").unwrap();
+            let dom=pureoffice_opc::xml::parse(&xml).unwrap();
+            let sections:Vec<_>=dom.child("body").unwrap().children.iter().filter_map(|n|n.find("sectPr")).collect();
+            let kind=if footer { "footerReference" } else { "headerReference" };
+            assert!(sections[1].children.iter().any(|c|c.name==kind&&c.attr("type")==Some("default")&&c.attr("id")==Some(if footer { "footer" } else { "rich" })));
+            assert!(sections[1].children.iter().any(|c|c.name=="headerReference"&&c.attr("type")==Some("first")&&c.attr("id")==Some("rich")));
+            for path in ["word/rich.xml","word/rich-footer.xml","word/media/header.png","word/_rels/rich.xml.rels"] { assert_eq!(package.get(path),source.get(path),"{path}"); }
+        }
+    }
+
+    #[test]
+    fn inherited_default_slots_remain_visible_when_another_section_enables_even_odd() {
+        for enable_first in [true,false] {
+            let source=section_source(true);
+            let mut imported=super::super::import(&source.write(),&Default::default()).unwrap();
+            let mut core=crate::editor::core::Core::new(imported.doc);
+            let first=core.doc.blocks.iter().find(|b|matches!(b.kind,crate::model::BlockKind::Section { .. })).unwrap().id;
+            if enable_first {
+                let mut setup=core.section_setup(first).unwrap();
+                setup.even_odd=true;
+                setup.header_even.text="NEW EVEN HEADER".into();
+                setup.footer_even.text="NEW EVEN FOOTER".into();
+                assert!(core.set_section_page(first,setup));
+            } else {
+                imported.page.even_odd=true;
+            }
+            let saved=export_preserving(&core.doc,&Options { page:Some(&imported.page),..Default::default() },Some(&source),FileKind::Docx).unwrap();
+            let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+            let second=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None }).nth(1).unwrap();
+            assert_eq!(second.effective_header_footer(2).header.text,"RICH HEADER");
+            assert_eq!(second.effective_header_footer(2).footer.text,"RICH FOOTER");
+            let package=Package::read(&saved.bytes).unwrap();
+            let xml=package.text("word/document.xml").unwrap();
+            let dom=pureoffice_opc::xml::parse(&xml).unwrap();
+            let sections:Vec<_>=dom.child("body").unwrap().children.iter().filter_map(|n|n.find("sectPr")).collect();
+            for (kind,id) in [("headerReference","rich"),("footerReference","footer")] {
+                assert!(sections[1].children.iter().any(|c|c.name==kind&&c.attr("type")==Some("even")&&c.attr("id")==Some(id)));
+            }
+            for path in ["word/rich.xml","word/rich-footer.xml","word/media/header.png","word/_rels/rich.xml.rels"] { assert_eq!(package.get(path),source.get(path),"{path}"); }
+        }
+    }
+
+    #[test]
+    fn inherited_even_slots_keep_original_parts_after_predecessor_edit() {
+        let mut source=section_source(true);
+        let xml=source.text("word/document.xml").unwrap().replacen("<w:titlePg/>",r#"<w:headerReference w:type="even" r:id="rich"/><w:footerReference w:type="even" r:id="footer"/><w:titlePg/>"#,1);
+        source.put("word/document.xml",xml,None);
+        source.put("word/settings.xml",r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/></w:settings>"#,None);
+        let imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        let mut core=crate::editor::core::Core::new(imported.doc);
+        let first=core.doc.blocks.iter().find(|b|matches!(b.kind,crate::model::BlockKind::Section { .. })).unwrap().id;
+        let mut setup=core.section_setup(first).unwrap();
+        assert!(setup.even_odd);
+        setup.header_even.text="EDITED EVEN HEADER".into();
+        setup.footer_even.text="EDITED EVEN FOOTER".into();
+        assert!(core.set_section_page(first,setup));
+        let saved=export_preserving(&core.doc,&Options { page:Some(&imported.page),..Default::default() },Some(&source),FileKind::Docx).unwrap();
+        let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+        let second=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None }).nth(1).unwrap();
+        assert_eq!(second.effective_header_footer(2).header.text,"RICH HEADER");
+        assert_eq!(second.effective_header_footer(2).footer.text,"RICH FOOTER");
+        let package=Package::read(&saved.bytes).unwrap();
+        let refs=super::super::import::section_header_footer_refs(&package);
+        assert_eq!(refs[1].1[2].as_deref(),Some("rich"));
+        assert_eq!(refs[1].1[3].as_deref(),Some("footer"));
+    }
+
+    #[test]
+    fn originally_empty_inherited_slots_do_not_acquire_edited_predecessor_content() {
+        let source=section_source(false);
+        let imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        let mut core=crate::editor::core::Core::new(imported.doc);
+        let first=core.doc.blocks.iter().find(|b|matches!(b.kind,crate::model::BlockKind::Section { .. })).unwrap().id;
+        let mut setup=core.section_setup(first).unwrap();
+        setup.header.text="NEW HEADER".into();
+        setup.footer.page_number=true;
+        assert!(core.set_section_page(first,setup));
+        let saved=export_preserving(&core.doc,&Options { page:Some(&imported.page),..Default::default() },Some(&source),FileKind::Docx).unwrap();
+        let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+        let second=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None }).nth(1).unwrap();
+        assert!(second.header.text.is_empty());
+        assert!(second.footer.text.is_empty());
+        assert!(!second.footer.page_number);
+    }
+
+    #[test]
+    fn inherited_slots_resolve_after_multiple_predecessor_edits() {
+        let mut source=section_source(true);
+        let xml=source.text("word/document.xml").unwrap().replace("<w:sectPr/></w:body>",r#"<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="other"/></w:sectPr></w:pPr><w:r><w:t>Other</w:t></w:r></w:p><w:p><w:pPr><w:sectPr><w:titlePg/></w:sectPr></w:pPr><w:r><w:t>Other inheritor</w:t></w:r></w:p><w:sectPr/></w:body>"#);
+        source.put("word/document.xml",xml,None);
+        source.put("word/other.xml",r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>OTHER HEADER</w:t></w:r></w:p></w:hdr>"#,Some("application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"));
+        let mut rels=source.rels("word/document.xml");
+        rels.push(Rel { id:"other".into(),kind:format!("{}/header",pureoffice_opc::REL),target:"word/other.xml".into(),external:false });
+        source.set_rels("word/document.xml",&rels);
+        let imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        let mut core=crate::editor::core::Core::new(imported.doc);
+        let sections:Vec<_>=core.doc.blocks.iter().filter(|b|matches!(b.kind,crate::model::BlockKind::Section { .. })).map(|b|b.id).collect();
+        for id in &sections[1..3] {
+            let mut setup=core.section_setup(*id).unwrap();
+            setup.header.text="EDITED".into();
+            assert!(core.set_section_page(*id,setup));
+        }
+        let saved=export_preserving(&core.doc,&Options { page:Some(&imported.page),..Default::default() },Some(&source),FileKind::Docx).unwrap();
+        let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+        let last=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None }).next_back().unwrap();
+        assert_eq!(last.header.text,"OTHER HEADER");
+    }
+
+    #[test]
+    fn inherited_slots_survive_repeated_saves_without_reimporting_editor_state() {
+        let mut source=section_source(true);
+        let imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        let mut core=crate::editor::core::Core::new(imported.doc);
+        let first=core.doc.blocks.iter().find(|b|matches!(b.kind,crate::model::BlockKind::Section { .. })).unwrap().id;
+        let mut setup=core.section_setup(first).unwrap();
+        setup.header.text="EDITED HEADER".into();
+        assert!(core.set_section_page(first,setup));
+        for _ in 0..2 {
+            let saved=export_preserving(&core.doc,&Options { page:Some(&imported.page),..Default::default() },Some(&source),FileKind::Docx).unwrap();
+            let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+            let second=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None }).nth(1).unwrap();
+            assert_eq!(second.header.text,"RICH HEADER");
+            source=Package::read(&saved.bytes).unwrap();
+        }
+    }
     #[test]
     fn macro_template_and_unknown_parts_survive_edit_save_and_reopen() {
         let doc=Document { blocks:vec![Block::text("Before")],..Default::default() };
