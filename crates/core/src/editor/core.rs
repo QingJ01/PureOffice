@@ -2712,6 +2712,8 @@ impl Core {
     }
 
     fn guard_pending_paragraph_boundary(&mut self, id: BlockId) -> bool {
+        let units = self.units();
+        if self.unit_index(&units, id).is_none_or(|i| i == 0 || !units[i].text || !units[i - 1].text) { return false; }
         if self.block(id).is_some_and(|block| block.paragraph_mark.is_some()) || self.previous_sibling_has_paragraph_mark(id) {
             self.reject_track_edit(TrackEditError::ParagraphBoundary); true
         } else { false }
@@ -2904,7 +2906,6 @@ impl Core {
 
     /// Forward delete.
     pub fn delete_forward(&mut self) {
-        if !self.doc.tracking.enabled && self.sel.is_collapsed() && self.sel.head.offset >= self.len_of(self.sel.head.block) && self.guard_pending_paragraph_boundary(self.sel.head.block) { return; }
         if self.doc.tracking.enabled {
             if !self.sel.is_collapsed() {
                 self.delete_selection();
@@ -2980,6 +2981,7 @@ impl Core {
         if self.path(next.id).is_some_and(|q| matches!(q.last(), Some(Seg::Cell(_, _, 0)))) {
             return;
         }
+        if next.text && self.guard_pending_paragraph_boundary(next.id) { return; }
         self.checkpoint(EditKind::Other);
         if !next.text {
             self.remove_subtree(next.id);
@@ -3906,8 +3908,8 @@ impl Core {
         if targets.is_empty() { return; }
         let update = |marks: &mut Marks| {
             let color = marks.color_hex; let name = marks.text_color.clone(); f(marks);
-            if marks.color_hex != color && marks.text_color == name { marks.text_color = None; }
-            else if marks.text_color != name && marks.color_hex == color { marks.color_hex = None; }
+            if marks.color_hex.is_some() && marks.color_hex != color && marks.text_color == name { marks.text_color = None; }
+            else if marks.text_color.is_some() && marks.text_color != name && marks.color_hex == color { marks.color_hex = None; }
         };
         let tracking = self.doc.tracking.enabled;
         let author = if self.doc.tracking.author.trim().is_empty() { "Local Author".to_string() } else { self.doc.tracking.author.trim().to_string() };
@@ -3963,7 +3965,10 @@ impl Core {
         }
         if let Some(error) = failure { self.reject_track_edit(error); return; }
         if !changed { return; }
-        if !tracking && targets.iter().any(|(id, range)| self.text_of(*id).is_some_and(|text| text.spans().any(|(span, marks)| span.start < range.end && range.start < span.end && marks.format_revision.is_some()))) {
+        if !tracking && targets.iter().any(|(id, range)| self.text_of(*id).is_some_and(|text| text.spans().any(|(span, marks)| {
+            if span.start >= range.end || range.start >= span.end || marks.format_revision.is_none() { return false; }
+            let mut after = marks.clone(); update(&mut after); after.comment = marks.comment.clone(); after != *marks
+        }))) {
             self.reject_track_edit(TrackEditError::Formatting); return;
         }
         let metadata = if tracking && needs_revision {
@@ -6626,6 +6631,15 @@ mod tests {
     }
 
     #[test]
+    fn pr18_round3_0007_pending_break_allows_adjacent_image_deletion() {
+        let mut c = tracked_doc(RichText::plain("ab"), "Ada"); let left = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(left, 1)); c.enter(); let right = c.doc.blocks[1].id; c.set_tracking(false, "Ada");
+        let image = Block::new(BlockKind::Image { src_kind: "src".into(), src: "test.png".into(), caption: None, width: None, height: None, wrap: None, crop: None }, RichText::default()); let image_id = image.id;
+        c.insert_blocks_at(vec![image], right, DropPlace::After); c.sel = Selection::caret(Pos::new(right, 1)); c.delete_forward();
+        assert!(c.block(image_id).is_none()); assert!(c.block(left).unwrap().paragraph_mark.is_some());
+    }
+
+    #[test]
     fn pr18_new3_untracked_merge_does_not_retarget_pending_break() {
         let mut c = tracked_doc(RichText::plain("ab"), "Ada"); let left = c.doc.blocks[0].id;
         c.sel = Selection::caret(Pos::new(left, 1)); c.enter(); let right = c.doc.blocks[1].id; c.doc.blocks.push(Block::text("tail"));
@@ -6840,6 +6854,18 @@ mod tests {
     }
 
     #[test]
+    fn pr18_round3_0002_brush_keeps_matching_color_representations() {
+        for palette_only in [false, true] {
+            let mut text = RichText::default(); text.push("text", Marks { text_color: Some(ColorName("red".into())), color_hex: Some(0xff0000), ..Default::default() });
+            let mut c = tracked_doc(text, "Ada"); let id = c.doc.blocks[0].id; c.set_tracking(false, "Ada");
+            c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 4) };
+            c.apply_marks(|m| { if palette_only { m.color_hex = None; } else { m.text_color = None; } });
+            let m = c.text_of(id).unwrap().spans().next().unwrap().1;
+            if palette_only { assert_eq!(m.text_color, Some(ColorName("red".into()))); } else { assert_eq!(m.color_hex, Some(0xff0000)); }
+        }
+    }
+
+    #[test]
     fn pr18_new7_recolor_discards_stale_palette_name() {
         let mut text = RichText::default(); text.push("x", Marks { text_color: Some(ColorName("red".into())), ..Default::default() });
         let source = tracked_doc(text, "Ada"); let imported = crate::docx::import(&crate::docx::export(&source.doc, &Default::default()).bytes, &Default::default()).unwrap();
@@ -6905,6 +6931,15 @@ mod tests {
         assert!(c.text_of(ids[0]).unwrap().spans().all(|(_, marks)| !marks.bold && marks.format_revision.is_none()));
         assert!(c.text_of(ids[1]).unwrap().spans().all(|(_, marks)| !marks.bold && marks.format_revision.is_none()));
         assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+    }
+
+    #[test]
+    fn pr18_round3_0001_comments_survive_pending_format_history() {
+        let mut c = tracked_doc(RichText::plain("text"), "Ada"); let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 4) }; c.apply_marks(|m| m.bold = true); c.set_tracking(false, "Ada");
+        c.apply_marks(|m| m.comment = Some("note".into()));
+        assert_eq!(c.text_of(id).unwrap().spans().next().unwrap().1.comment.as_deref(), Some("note"));
+        c.review_all(false); assert_eq!(c.text_of(id).unwrap().spans().next().unwrap().1.comment.as_deref(), Some("note"));
     }
 
     #[test]
