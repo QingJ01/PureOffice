@@ -552,9 +552,10 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     let mut endnotes = vec![];
     for flow in flows {
         if flow.blocks.is_empty() {
+            let owner = flow.section_targets.first().copied().unwrap_or(flow.last_section_id);
             let mut page = Page {
-                setup: flow.setups.get(&flow.last_section_id).cloned().unwrap_or_else(|| flow.setup.clone()),
-                section_id: flow.last_section_id, section_targets: flow.section_targets.clone(),
+                setup: flow.setups.get(&owner).cloned().unwrap_or_else(|| flow.setup.clone()),
+                section_id: owner, section_targets: flow.section_targets.clone(),
                 content_w: flow.setup.content_w(), content_h: flow.setup.content_h(), ..Default::default()
             };
             for (id, _) in &flow.section_ends { add_section_end(&mut page, *id); }
@@ -573,7 +574,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
                 }
             }
             if targets.is_empty() { targets = flow.section_targets.clone(); }
-            let owner = targets.last().copied().unwrap_or(flow.last_section_id);
+            let owner = targets.first().copied().unwrap_or(flow.last_section_id);
             page.section_targets = targets;
             page.section_id = owner;
             if let Some(section_setup) = flow.setups.get(&owner) {
@@ -943,6 +944,33 @@ mod tests {
         }, RichText::default());
         let pages = paginate_est(&doc(vec![para("before"), continuous_size_change, para("after")]), &PageSetup::default());
         assert_eq!(pages.pages.len(), 2);
+    }
+
+    #[test]
+    fn continuous_flow_uses_opening_owner_then_later_content_owner() {
+        let mut opening_setup = PageSetup::default();
+        opening_setup.header.text = "opening header".into();
+        let opening_section = Block::new(BlockKind::Section {
+            setup: Box::new(opening_setup), raw: String::new(),
+        }, RichText::default());
+        let opening_id = opening_section.id;
+        let mut blocks = vec![para("opening content"), opening_section];
+        blocks.extend((0..100).map(|_| para("later content")));
+        let document = doc(blocks);
+
+        let mut later_setup = PageSetup::default();
+        later_setup.section_start = SectionBreak::Continuous;
+        later_setup.header.text = "later header".into();
+        let pages = paginate_est(&document, &later_setup);
+
+        assert!(pages.pages.len() >= 2);
+        assert!(pages.pages[0].section_targets.contains(&Some(opening_id)));
+        assert!(pages.pages[0].section_targets.contains(&None));
+        assert_eq!(pages.pages[0].section_id, Some(opening_id));
+        assert_eq!(pages.pages[0].setup.header.text, "opening header");
+        assert_eq!(pages.pages[1].section_targets, vec![None]);
+        assert_eq!(pages.pages[1].section_id, None);
+        assert_eq!(pages.pages[1].setup.header.text, "later header");
     }
 
     use super::*;

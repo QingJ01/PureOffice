@@ -4524,6 +4524,48 @@ mod ime_tests {
     }
 
     #[gpui::test]
+    fn writer_continuous_shared_page_header_edit_uses_visible_owner(cx: &mut TestAppContext) {
+        let mut global = PageSetup::default();
+        global.section_start = crate::model::SectionBreak::Continuous;
+        global.header.text = "Global header".into();
+        let mut first_setup = PageSetup::default();
+        first_setup.header.text = "First header".into();
+        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: String::new() }, RichText::default());
+        let mut blocks = vec![Block::text("First body"), first];
+        blocks.extend((0..100).map(|_| Block::text("Later body")));
+        let doc = Document { blocks, ..Default::default() };
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, global, window, cx));
+
+        cx.update(|window, app| view.update(app, |view, cx| {
+            let first_id = view.core.doc.blocks.iter()
+                .find(|block| matches!(&block.kind, BlockKind::Section { .. }))
+                .expect("first section must be loaded").id;
+            view.repaginate(window);
+            assert!(view.pages.pages.len() >= 2);
+            assert!(view.pages.pages[0].section_targets.contains(&Some(first_id)));
+            assert!(view.pages.pages[0].section_targets.contains(&None));
+            assert_eq!(view.pages.pages[0].section_id, Some(first_id));
+            assert_eq!(view.pages.pages[0].setup.header.text, "First header");
+            assert_eq!(view.pages.pages[1].section_id, None);
+            assert_eq!(view.pages.pages[1].setup.header.text, "Global header");
+
+            view.start_hf_edit(0, false, cx);
+            assert_eq!(view.hf_edit.map(|edit| edit.section_id), Some(Some(first_id)));
+            view.hf_insert("!", cx);
+            view.end_hf_edit(cx);
+            assert_eq!(view.core.section_setup(first_id).unwrap().header.text, "First header!");
+            assert_eq!(view.page_setup().header.text, "Global header");
+
+            view.start_hf_edit(1, false, cx);
+            assert_eq!(view.hf_edit.map(|edit| edit.section_id), Some(None));
+            view.hf_insert("?", cx);
+            view.end_hf_edit(cx);
+            assert_eq!(view.page_setup().header.text, "Global header?");
+            assert_eq!(view.core.section_setup(first_id).unwrap().header.text, "First header!");
+        }));
+    }
+
+    #[gpui::test]
     fn writer_custom_setup_dialog_saves_reopens_undoes_redoes_and_recovers(cx: &mut TestAppContext) {
         let mut store = crate::shared_store::SharedStore::open().unwrap();
         let (id, doc) = store.create().unwrap();
