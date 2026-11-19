@@ -1868,7 +1868,7 @@ mod tests {
     #[test]
     fn section_custom_paper_docxml_round_trips_exact_values() {
         let mut setup = crate::page::PageSetup::default();
-        setup.custom_paper_mm = Some((210.12345, 297.54321));
+        setup.custom_paper_mm = Some((210.12345, 297.543_2));
         setup.portrait = false;
         setup.section_start = SectionBreak::Continuous;
         let doc = Document {

@@ -1014,7 +1014,7 @@ mod tests {
         let mut store = lib.open();
         let id = store.create_from(&doc("Custom paper")).unwrap();
         let mut global = crate::page::PageSetup::default();
-        global.custom_paper_mm = Some((210.12345, 297.54321));
+        global.custom_paper_mm = Some((210.12345, 297.543_2));
         store.set_page(&id, global.clone()).unwrap();
         let mut section = crate::page::PageSetup::default();
         section.custom_paper_mm = Some((190.12, 260.34));
@@ -1143,7 +1143,7 @@ mod tests {
         assert_eq!(setup.custom_paper_mm, section_setup.custom_paper_mm);
         let marker: FormatMarker = serde_json::from_slice(&std::fs::read(lib.0.join("format.json")).unwrap()).unwrap();
         assert_eq!(marker.format, FORMAT);
-        assert!(FORMAT > 2, "format 2 builds must refuse this marker instead of rewriting custom paper data");
+        const { assert!(FORMAT > 2, "format 2 builds must refuse this marker instead of rewriting custom paper data"); }
     }
 
     #[test]

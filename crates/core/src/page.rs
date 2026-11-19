@@ -344,7 +344,7 @@ pub struct SectPr {
 impl PageSetup {
     /// Select the visible header and footer for a one-based page number.
     pub fn effective_header_footer(&self, page_number: usize) -> EffectiveHeaderFooter<'_> {
-        let even = self.even_odd && page_number % 2 == 0;
+        let even = self.even_odd && page_number.is_multiple_of(2);
         if even {
             EffectiveHeaderFooter { header: &self.header_even, footer: &self.footer_even, even }
         } else {
@@ -353,10 +353,10 @@ impl PageSetup {
     }
 
     pub fn validate_paper_size(&self) -> Result<(), &'static str> {
-        if let Some((w, h)) = self.custom_paper_mm {
-            if !valid_custom_mm(w) || !valid_custom_mm(h) {
-                return Err("Custom paper dimensions must be finite, positive, and DOCX-representable");
-            }
+        if let Some((w, h)) = self.custom_paper_mm
+            && (!valid_custom_mm(w) || !valid_custom_mm(h))
+        {
+            return Err("Custom paper dimensions must be finite, positive, and DOCX-representable");
         }
         Ok(())
     }

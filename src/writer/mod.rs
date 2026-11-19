@@ -2939,7 +2939,7 @@ mod ime_tests {
         table_rows.sort_by_key(|(id,_)|*id);
         let mut inlines=view.pages.inlines.iter().map(|(id,lines)|(id.0,lines.iter().map(|line|(line.start,line.end,line.h)).collect())).collect::<Vec<_>>();
         inlines.sort_by_key(|(id,_)|*id);
-        LayoutSnapshot {content_w:view.pages.content_w,content_h:view.pages.content_h,fingerprint:view.pages.fingerprint,pages,table_rows,inlines}
+        LayoutSnapshot {content_w:view.pages.content_w(),content_h:view.pages.content_h,fingerprint:view.pages.fingerprint,pages,table_rows,inlines}
     }
 
     fn writer_stage(view:&WriterView)->WriterStage {
@@ -3084,7 +3084,7 @@ mod ime_tests {
 
     fn assert_page_outputs(view: &WriterView, expected: &PageSetup) {
         assert_eq!(view.page_setup(), expected);
-        assert!((view.pages.content_w - expected.content_w()).abs() < 0.01);
+        assert!((view.pages.content_w() - expected.content_w()).abs() < 0.01);
         let (w, h) = expected.size_px();
         let pdf = super::pdf::to_pdf_doc(view).expect("PDF export");
         assert!((pdf.w - w * 0.75).abs() < 0.01);
@@ -3953,7 +3953,7 @@ mod ime_tests {
                 assert!(!view.page_setup().footer.page_number);
                 let final_setup = view.page_setup().clone();
                 view.repaginate(window);
-                assert!((view.pages.content_w - final_setup.content_w()).abs() < 0.01);
+                assert!((view.pages.content_w() - final_setup.content_w()).abs() < 0.01);
                 assert_page_outputs(view, &final_setup);
 
                 view.undo(cx);
@@ -4006,7 +4006,7 @@ mod ime_tests {
                 view.redo(cx);
                 assert_eq!(view.core.text_of(id).unwrap().text, "AC");
                 view.repaginate(window);
-                assert!((view.pages.content_w - final_setup.content_w()).abs() < 0.01);
+                assert!((view.pages.content_w() - final_setup.content_w()).abs() < 0.01);
                 assert_page_outputs(view, &final_setup);
             });
         });
@@ -4448,7 +4448,7 @@ mod ime_tests {
 
         let store = crate::shared_store::SharedStore::open_test_at(root.clone()).unwrap();
         cx.update(|app| app.set_global(store.clone()));
-        let (view, cx) = cx.add_window_view(|window, cx| WriterView::new(window, cx));
+        let (view, cx) = cx.add_window_view(WriterView::new);
         let (opened_id, section_id, mut setup) = view.update(cx, |view, _| {
             let section = view.core.doc.blocks.iter().find(|block| matches!(&block.kind, BlockKind::Section { .. })).unwrap();
             (view.library_id.clone().unwrap(), section.id, view.core.section_setup(section.id).unwrap())
@@ -4604,6 +4604,40 @@ mod ime_tests {
             view.end_hf_edit(cx);
             assert_eq!(view.page_setup().header.text, "Global header?");
             assert_eq!(view.core.section_setup(first_id).unwrap().header.text, "First header!");
+        }));
+    }
+
+    #[gpui::test]
+    fn writer_footnote_continuation_header_edit_targets_reference_section(cx: &mut TestAppContext) {
+        let mut opening_setup = PageSetup::default();
+        opening_setup.header.text = "Opening header".into();
+        let opening = Block::new(BlockKind::Section { setup: Box::new(opening_setup), raw: String::new() }, RichText::default());
+        let opening_id = opening.id;
+        let mut later_setup = PageSetup::default();
+        later_setup.section_start = crate::model::SectionBreak::Continuous;
+        later_setup.header.text = "Later header".into();
+        let later = Block::new(BlockKind::Section { setup: Box::new(later_setup), raw: String::new() }, RichText::default());
+        let later_id = later.id;
+        let mut reference = Block::text("Footnote reference ");
+        reference.text.push("\u{fffc}", crate::model::Marks {
+            inline: Some(crate::docxml::to_inline(crate::model::InlineKind::Note(crate::model::NoteBody {
+                end: false, body: RichText::plain((0..180).map(|i| format!("NOTE ROW {i}")).collect::<Vec<_>>().join("\n")),
+            }))), ..Default::default()
+        });
+        let doc = Document { blocks: vec![Block::text("Opening content"), opening, reference, later, Block::text("Final content")], ..Default::default() };
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, PageSetup::default(), window, cx));
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.repaginate(window);
+            assert_eq!(view.pages.pages[0].section_id, Some(opening_id));
+            let continuation = view.pages.pages.iter().position(|page| page.note_title == Some("脚注（续） / Footnotes continued")).unwrap();
+            assert_eq!(view.pages.pages[continuation].section_id, Some(later_id));
+            assert_eq!(view.pages.pages[continuation].setup.header.text, "Later header");
+            view.start_hf_edit(continuation, false, cx);
+            assert_eq!(view.hf_edit.map(|edit| edit.section_id), Some(Some(later_id)));
+            view.hf_insert("!", cx);
+            assert_eq!(view.core.section_setup(later_id).unwrap().header.text, "Later header!");
+            assert_eq!(view.core.section_setup(opening_id).unwrap().header.text, "Opening header");
+            assert_eq!(view.page_setup().header.text, "");
         }));
     }
 

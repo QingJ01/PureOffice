@@ -163,7 +163,6 @@ pub struct Page {
 #[derive(Clone, Debug, Default)]
 pub struct Pages {
     pub pages: Vec<Page>,
-    pub content_w: f32,
     /// Kept for table splitting (M2) and the tests.
     #[allow(dead_code)]
     pub content_h: f32,
@@ -176,6 +175,11 @@ pub struct Pages {
 }
 
 impl Pages {
+    #[cfg(test)]
+    pub fn content_w(&self) -> f32 {
+        self.pages.iter().map(|page| page.content_w).fold(0f32, f32::max)
+    }
+
     pub fn len(&self) -> usize {
         self.pages.len()
     }
@@ -375,7 +379,7 @@ struct Chunk {
     indent_right: f32,
 }
 
-fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure, counters: &mut Vec<u32>, headings: usize) -> Vec<Chunk> {
+fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure, counters: &mut [u32], headings: usize) -> Vec<Chunk> {
     let mut rows = vec![];
     flatten(&doc.blocks, 0, &mut rows);
     let mut out = Vec::with_capacity(rows.len());
@@ -573,6 +577,15 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
                     targets.push(*owner);
                 }
             }
+            if targets.is_empty() {
+                for note in &page.notes {
+                    if let Some(owner) = flow.owners.get(&note.pos.block)
+                        && !targets.contains(owner)
+                    {
+                        targets.push(*owner);
+                    }
+                }
+            }
             if targets.is_empty() { targets = flow.section_targets.clone(); }
             let owner = targets.first().copied().unwrap_or(flow.last_section_id);
             page.section_targets = targets;
@@ -594,9 +607,8 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     }
     let endnotes = super::notes::remeasure_endnotes(endnotes, setup.content_w(), &mut *measure);
     super::notes::append_endnotes(&mut pages, endnotes, setup);
-    let content_w = pages.iter().map(|p| p.content_w).fold(0f32, f32::max);
     let content_h = pages.iter().map(|p| p.content_h).fold(0f32, f32::max);
-    Pages { pages, content_w, content_h, fingerprint: fingerprint(doc, setup), inlines, table_rows }
+    Pages { pages, content_h, fingerprint: fingerprint(doc, setup), inlines, table_rows }
 }
 
 fn paginate_segment(
@@ -604,7 +616,7 @@ fn paginate_segment(
     setup: &PageSetup,
     measure: Measure,
     note_numbers: &rustc_hash::FxHashMap<BlockId, u32>,
-    counters: &mut Vec<u32>,
+    counters: &mut [u32],
     headings: usize,
     endnotes: &mut Vec<super::notes::Endnote>,
 ) -> Pages {
@@ -821,7 +833,7 @@ fn paginate_segment(
         super::notes::finish_page(&mut pages,page);
     }
     endnotes.extend(notes.take_endnotes());
-    Pages { pages, content_w, content_h, fingerprint: fingerprint(doc, setup),inlines,table_rows }
+    Pages { pages, content_h, fingerprint: fingerprint(doc, setup),inlines,table_rows }
 }
 
 /// Append a placement, starting a new band at a page break or a big gap.
@@ -973,6 +985,36 @@ mod tests {
         assert_eq!(pages.pages[1].setup.header.text, "later header");
     }
 
+    #[test]
+    fn footnote_continuation_keeps_its_reference_section_owner() {
+        let mut opening_setup = PageSetup::default();
+        opening_setup.header.text = "Opening header".into();
+        let opening = Block::new(BlockKind::Section { setup: Box::new(opening_setup), raw: String::new() }, RichText::default());
+        let opening_id = opening.id;
+        let mut later_setup = PageSetup::default();
+        later_setup.section_start = SectionBreak::Continuous;
+        later_setup.header.text = "Later header".into();
+        let later = Block::new(BlockKind::Section { setup: Box::new(later_setup.clone()), raw: String::new() }, RichText::default());
+        let later_id = later.id;
+        let mut reference = para("Footnote reference ");
+        reference.text.push("\u{fffc}", crate::model::Marks {
+            inline: Some(crate::docxml::to_inline(crate::model::InlineKind::Note(crate::model::NoteBody {
+                end: false, body: RichText::plain((0..180).map(|i| format!("NOTE ROW {i}")).collect::<Vec<_>>().join("\n")),
+            }))), ..Default::default()
+        });
+        let document = doc(vec![para("Opening content"), opening, reference, later, para("Final content")]);
+        let pages = paginate_est(&document, &PageSetup::default());
+        assert_eq!(pages.pages[0].section_id, Some(opening_id));
+        let continued: Vec<_> = pages.pages.iter().filter(|page| page.note_title == Some("脚注（续） / Footnotes continued")).collect();
+        assert!(!continued.is_empty());
+        for page in continued {
+            assert!(page.bands.iter().all(|band| band.placements.is_empty()));
+            assert_eq!(page.section_id, Some(later_id));
+            assert_eq!(page.section_targets, vec![Some(later_id)]);
+            assert_eq!(page.setup, later_setup);
+        }
+    }
+
     use super::*;
     use crate::model::RichText;
 
@@ -1073,7 +1115,7 @@ mod tests {
             assert!(bottom <= pages.content_h + 0.01, "page {n} overflows: {bottom} > {}", pages.content_h);
         }
         let total: usize = all_lines(&pages).len();
-        let expected: usize = d.blocks.iter().map(|b| para_lines(&b.text.text, &run_style(&b.kind, 0), pages.content_w - 0.).len()).sum();
+        let expected: usize = d.blocks.iter().map(|b| para_lines(&b.text.text, &run_style(&b.kind, 0), pages.content_w() - 0.).len()).sum();
         assert_eq!(total, expected, "every line must be placed exactly once");
     }
 

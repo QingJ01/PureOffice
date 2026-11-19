@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn writer_recovery_keeps_page_setup_and_macro_source() {
         let doc=crate::model::Document { blocks:vec![crate::model::Block::text("Recovered text")],..Default::default() };
-        let page=crate::page::PageSetup { portrait:false, custom_paper_mm:Some((210.12345,297.54321)),..Default::default() };
+        let page=crate::page::PageSetup { portrait:false, custom_paper_mm:Some((210.12345,297.543_2)),..Default::default() };
         let mut source=pureoffice_opc::Package::read(&crate::docx::export(&doc,&Default::default()).bytes).unwrap();
         source.put("word/vbaProject.bin",vec![1,2,3],Some("application/vnd.ms-office.vbaProject"));
         let bytes=writer_snapshot(&doc,&page,Some(&source)).unwrap(); let restored=read_writer(&bytes).unwrap();
