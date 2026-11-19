@@ -61,6 +61,20 @@ mod tests {
     }
 
     #[test]
+    fn pr27_a3d8f944_0001_range_reviews_later_cell_blocks() {
+        for accept in [true, false] {
+            let (mut core, table) = seed();
+            let paragraph = Block::text("second paragraph"); let position = Pos::new(paragraph.id, 3);
+            table_mut(&mut core, table).rows[1][1].blocks.push(paragraph);
+            edit(&mut core, table, false);
+            let pending = core.doc.clone();
+            assert!(core.review_range(position, Pos::new(position.block, 8), accept) > 0, "later cell paragraph did not target its column group");
+            assert!(!core.has_tracked()); assert!(core.undo()); assert_eq!(core.doc, pending);
+            assert!(core.redo()); assert!(!core.has_tracked());
+        }
+    }
+
+    #[test]
     fn column_revision_review_modes_are_atomic_with_single_undo_redo() {
         for insert in [false, true] { for accept in [false, true] { for mode in 0..6 {
             let (mut core, table) = seed(); let before = core.doc.clone(); let original = core.table(table).unwrap().clone();

@@ -1,6 +1,14 @@
 use super::core::{Core, Pos, ReviewKind, ReviewTarget, TrackEditError, first_block_id, rectangular_unmerged_table};
 use crate::model::*;
 
+fn block_targets(blocks: &[Block], id: &str, out: &mut Vec<ReviewTarget>) {
+    for block in blocks {
+        out.push(ReviewTarget { position: Pos::new(block.id, 0), kind: ReviewKind::TableColumn, id: id.into() });
+        block_targets(&block.children, id, out);
+        if let BlockKind::Table(table) = &block.kind { for cell in table.rows.iter().flatten() { block_targets(&cell.blocks, id, out); } }
+    }
+}
+
 pub(super) fn targets(blocks: &[Block], out: &mut Vec<ReviewTarget>) {
     for block in blocks {
         if let BlockKind::Table(table) = &block.kind {
@@ -9,6 +17,7 @@ pub(super) fn targets(blocks: &[Block], out: &mut Vec<ReviewTarget>) {
                     for row in &table.rows {
                         if let Some(position) = row.get(col).and_then(|cell| first_block_id(&cell.blocks)) {
                             out.push(ReviewTarget { position: Pos::new(position, 0), kind: ReviewKind::TableColumn, id: revision.metadata.id.clone() });
+                            block_targets(&row[col].blocks, &revision.metadata.id, out);
                         }
                     }
                 }
