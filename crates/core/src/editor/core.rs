@@ -1874,6 +1874,7 @@ impl Core {
         self.batch_active = true;
         let saved = self.sel;
         self.sel = Selection { anchor: from, head: to };
+        let (range_start, range_end) = self.ordered();
         let units = self.units();
         let mut n = 0;
         for id in self.text_block_ids() {
@@ -1913,6 +1914,7 @@ impl Core {
         }
         let mut structural: Vec<_> = self.text_block_ids().into_iter().filter_map(|id| {
             self.range_in(id, &units)?;
+            if range_start == range_end || (id == range_end.block && range_end.offset == 0) { return None; }
             let block = self.block(id)?;
             let mut revisions = vec![];
             if let Some(revision) = &block.paragraph_format_revision { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphFormat, id: revision.metadata.id.clone() }); }
@@ -5224,6 +5226,15 @@ mod tests {
         let t = c.text_of(p).unwrap();
         assert!(t.text.contains('丁'));
         assert!(!t.spans().any(|(_, m)| m.tracked.is_some()));
+    }
+
+    #[test]
+    fn pr18_finding5_range_endpoint_does_not_review_unselected_boundary() {
+        let mut second = Block::text("b"); second.paragraph_mark = Some(Tracked { kind: TrackKind::Ins, id: "1".into(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() });
+        let doc = Document { blocks: vec![Block::text("a"), second, Block::text("c")], ..Default::default() };
+        let mut c = Core::new(crate::docxml::parse(&crate::docxml::serialize(&doc)).unwrap()); let before = c.doc.clone();
+        c.review_range(Pos::new(c.doc.blocks[0].id, 0), Pos::new(c.doc.blocks[1].id, 0), false);
+        assert_eq!(c.doc, before);
     }
 
     #[test]
