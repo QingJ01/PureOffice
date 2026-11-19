@@ -2,6 +2,15 @@
 use std::path::{Path, PathBuf};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const RECORD_MAGIC: &[u8;8] = b"PORECOVR";
+const RECORD_VERSION: u8 = 1;
+const RECORD_DIGEST_LEN: usize = 32;
+const RECORD_HEADER_LEN: usize = RECORD_MAGIC.len() + 1 + 8;
+
+// Version 1 covers its header, metadata and payload with SHA-256. Readers also
+// accept the prior length-prefixed record and legacy .json/.bak pairs.
 
 pub struct WriterRecovery {
     pub doc: crate::model::Document,
@@ -48,16 +57,39 @@ fn valid_id(id: &str) -> bool {
 pub fn write(dir: &Path, meta: &BackupMeta, bytes: &[u8]) -> Result<()> {
     ensure!(valid_id(&meta.id), "Invalid recovery id");
     let json = serde_json::to_vec(meta)?;
-    let mut record = Vec::with_capacity(8 + json.len() + bytes.len());
+    let mut record = Vec::with_capacity(RECORD_HEADER_LEN + json.len() + bytes.len() + RECORD_DIGEST_LEN);
+    record.extend_from_slice(RECORD_MAGIC);
+    record.push(RECORD_VERSION);
     record.extend_from_slice(&(json.len() as u64).to_le_bytes());
     record.extend_from_slice(&json);
     record.extend_from_slice(bytes);
+    let digest=Sha256::digest(&record);
+    record.extend_from_slice(&digest);
     std::fs::create_dir_all(dir)?;
     crate::store::write_atomic(&dir.join(format!("{}.recovery", meta.id)), &record)
 }
 
 fn read_record(path: &Path) -> Result<(BackupMeta, Vec<u8>)> {
     let bytes = std::fs::read(path)?;
+    if bytes.starts_with(RECORD_MAGIC) { return read_versioned_record(path, &bytes); }
+    read_legacy_record(path, &bytes)
+}
+
+fn read_versioned_record(path: &Path, bytes: &[u8]) -> Result<(BackupMeta, Vec<u8>)> {
+    ensure!(bytes.len() >= RECORD_HEADER_LEN + RECORD_DIGEST_LEN, "Truncated recovery record");
+    ensure!(bytes[RECORD_MAGIC.len()] == RECORD_VERSION, "Unsupported recovery record version");
+    let metadata_len = usize::try_from(u64::from_le_bytes(bytes[RECORD_MAGIC.len()+1..RECORD_HEADER_LEN].try_into()?))?;
+    let metadata_end = RECORD_HEADER_LEN.checked_add(metadata_len).ok_or_else(|| anyhow::anyhow!("Recovery metadata length overflow"))?;
+    let digest_at = bytes.len() - RECORD_DIGEST_LEN;
+    ensure!(metadata_end <= digest_at, "Truncated recovery metadata");
+    let digest = Sha256::digest(&bytes[..digest_at]);
+    ensure!(digest[..] == bytes[digest_at..], "Recovery record integrity check failed");
+    let meta: BackupMeta = serde_json::from_slice(&bytes[RECORD_HEADER_LEN..metadata_end])?;
+    ensure!(valid_id(&meta.id) && path.file_stem().and_then(|s| s.to_str()) == Some(&meta.id), "Invalid recovery id");
+    Ok((meta, bytes[metadata_end..digest_at].to_vec()))
+}
+
+fn read_legacy_record(path: &Path, bytes: &[u8]) -> Result<(BackupMeta, Vec<u8>)> {
     ensure!(bytes.len() >= 8, "Truncated recovery record");
     let len = u64::from_le_bytes(bytes[..8].try_into()?);
     ensure!(len <= (bytes.len() - 8) as u64, "Truncated recovery metadata");
@@ -197,6 +229,54 @@ mod tests {
     }
 
     #[test]
+    fn recovery_record_corruption_is_detected_without_changing_files() {
+        let dir=Temp::new();let healthy=meta();let damaged=meta();
+        write(&dir.0,&healthy,b"healthy adjacent backup").unwrap();
+        write(&dir.0,&damaged,"valid UTF-8 payload — recovery snapshot".as_bytes()).unwrap();
+        let path=dir.0.join(format!("{}.recovery",damaged.id));
+        let original=std::fs::read(&path).unwrap();
+        let metadata_end=RECORD_HEADER_LEN+u64::from_le_bytes(original[RECORD_MAGIC.len()+1..RECORD_HEADER_LEN].try_into().unwrap()) as usize;
+        let payload_end=original.len()-RECORD_DIGEST_LEN;
+        let title=original[RECORD_HEADER_LEN..metadata_end].windows(b"\"title\":\"".len()).position(|w|w==b"\"title\":\"").unwrap();
+        let mut metadata_flip=original.clone();metadata_flip[RECORD_HEADER_LEN+title+b"\"title\":\"".len()]^=1;
+        let mut payload_flip=original.clone();payload_flip[metadata_end]^=1;
+        assert!(std::str::from_utf8(&payload_flip[metadata_end..payload_end]).is_ok());
+        let mut header_flip=original.clone();header_flip[0]^=1;
+        let mut digest_flip=original.clone();*digest_flip.last_mut().unwrap()^=1;
+        let truncations=[
+            original[..RECORD_MAGIC.len()-1].to_vec(),
+            original[..RECORD_HEADER_LEN-1].to_vec(),
+            original[..metadata_end-1].to_vec(),
+            original[..metadata_end+2].to_vec(),
+            original[..original.len()-1].to_vec(),
+        ];
+        for corrupt in [vec![metadata_flip,payload_flip,header_flip,digest_flip],truncations.to_vec()].into_iter().flatten() {
+            std::fs::write(&path,&corrupt).unwrap();
+            assert!(read(&dir.0,&damaged.id).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(),corrupt);
+            assert_eq!(read(&dir.0,&healthy.id).unwrap(),b"healthy adjacent backup");
+            assert!(list(&dir.0).iter().any(|entry|entry.id==healthy.id));
+            assert!(!list(&dir.0).iter().any(|entry|entry.id==damaged.id));
+        }
+    }
+
+    #[test]
+    fn recovery_preserves_component_kind_labels() {
+        let dir=Temp::new();
+        let kinds=["writer-recovery","xlsx","xlsm","pptx","pptm","pdf","md-recovery"];
+        for (i,kind) in kinds.into_iter().enumerate() {
+            let mut m=meta();m.kind=kind.into();m.saved_at=i as u64;
+            write(&dir.0,&m,kind.as_bytes()).unwrap();
+        }
+        let entries=list(&dir.0);
+        assert_eq!(entries.len(),kinds.len());
+        for entry in entries {
+            assert!(kinds.contains(&entry.kind.as_str()));
+            assert_eq!(read(&dir.0,&entry.id).unwrap(),entry.kind.as_bytes());
+        }
+    }
+
+    #[test]
     fn writer_recovery_round_trips_tracking_settings() {
         let doc = crate::model::Document { blocks: vec![crate::model::Block::text("前旧后")], ..Default::default() };
         let mut core = crate::editor::core::Core::new(doc);
@@ -219,6 +299,11 @@ mod tests {
         std::fs::write(dir.0.join(format!("{}.bak", m.id)), b"legacy").unwrap();
         assert_eq!(read(&dir.0, &m.id).unwrap(), b"legacy");
         assert_eq!(list(&dir.0).len(), 1);
+        let json=serde_json::to_vec(&m).unwrap();let mut framed=Vec::new();
+        framed.extend_from_slice(&(json.len() as u64).to_le_bytes());framed.extend_from_slice(&json);framed.extend_from_slice(b"legacy framed");
+        std::fs::write(dir.0.join(format!("{}.recovery",m.id)),framed).unwrap();
+        assert_eq!(read(&dir.0,&m.id).unwrap(),b"legacy framed");
+        assert_eq!(list(&dir.0).len(),1);
         write(&dir.0, &m, b"new").unwrap();
         assert_eq!(list(&dir.0).len(), 1);
         assert_eq!(read(&dir.0, &m.id).unwrap(), b"new");

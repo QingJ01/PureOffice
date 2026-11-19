@@ -86,6 +86,12 @@ pub fn table_items(t:&TextBody,x:f32,y:f32,w:f32,h:f32)->Vec<Item> {
     vec![Item::Transform {matrix:[1.,0.,0.,1.,0.,y],items:vec![Item::Clip {x:x+7.2,y:3.6,w:(w-14.4).max(0.),h:(h-7.2).max(0.),items}]}]
 }
 
+fn preview_raster_scale(scale:f32,bw:f32,bh:f32)->Option<f32> {
+    let min=1.01/bw.min(bh);let max=(4096./bw.max(bh)).min((4_000_000./(bw*bh)).sqrt());
+    if min>max {return None;}
+    Some((scale*2.).clamp(min,max))
+}
+
 fn preview_inner(t:&TextBody,w:f32,h:f32,rot:f32,scale:f32,table:bool) -> Option<Layer> {
     if ![w,h,rot,scale].iter().all(|v|v.is_finite())||w<=0.||h<=0.||scale<=0.||w.max(h)>16384.||t.plain().len()>32768 {return None;}
     static CACHE:OnceLock<Mutex<Cache>>=OnceLock::new();static TABLE_CACHE:OnceLock<Mutex<Cache>>=OnceLock::new();let cache=if table {&TABLE_CACHE} else {&CACHE};let cache=cache.get_or_init(Default::default);
@@ -95,10 +101,11 @@ fn preview_inner(t:&TextBody,w:f32,h:f32,rot:f32,scale:f32,table:bool) -> Option
     let corners=[(0.,0.),(w,0.),(0.,h),(w,h)].map(|(x,y)|(matrix[0]*x+matrix[2]*y+matrix[4],matrix[1]*x+matrix[3]*y+matrix[5]));
     let minx=corners.iter().map(|p|p.0).fold(f32::INFINITY,f32::min)-1.;let miny=corners.iter().map(|p|p.1).fold(f32::INFINITY,f32::min)-1.;
     let bw=corners.iter().map(|p|p.0).fold(f32::NEG_INFINITY,f32::max)-minx+1.;let bh=corners.iter().map(|p|p.1).fold(f32::NEG_INFINITY,f32::max)-miny+1.;
+    let raster=preview_raster_scale(scale,bw,bh)?;
     matrix[4]-=minx;matrix[5]-=miny;
     let doc=PdfDoc {w:bw,h:bh,scale:1.,pages:vec![PagePaint {size:None,items:vec![Item::Transform {matrix,items:if table {table_items(t,0.,0.,w,h)} else {items(t,0.,0.,w,h)}}]}]};
     let pdf=pureoffice_pdf::Pdf::open(pdf::render(&doc).ok()?).ok()?;
-    let raster=(scale*2.).min(4096./bw.max(bh)).min((4_000_000./(bw*bh)).sqrt());let bm=pdf.render_transparent(0,raster)?;
+    let bm=pdf.render_transparent(0,raster)?;
     let alpha=pureoffice_slides::shadow::AlphaLayer {alpha:Arc::new(bm.rgba.as_chunks::<4>().0.iter().map(|p|p[3]).collect()),width:bm.width,height:bm.height,x:minx*scale,y:miny*scale,w:bw*scale,h:bh*scale};
     let mut buf=image::RgbaImage::from_raw(bm.width,bm.height,bm.rgba)?;for p in buf.pixels_mut() {p.0.swap(0,2);}
     let layer=Layer {image:Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buf)])),alpha,x:minx*scale,y:miny*scale,w:bw*scale,h:bh*scale,bytes:bm.width as usize*bm.height as usize*5};
@@ -130,6 +137,32 @@ mod tests {
         assert_eq!(labels(&items(&TextBody::default(),0.,0.,0.,0.)),Vec::<String>::new());
         let mut empty=t.clone();empty.paras[0].runs[0].text="\n\n".into();assert_eq!(labels(&items(&empty,0.,0.,150.,60.)),["","",""]);
         let mut split=t;split.paras[0].runs[0].text="FADE THEN W".into();split.paras[0].runs.push(Run {text:"IPE".into(),size:Some(18.),..Default::default()});assert_eq!(labels(&items(&split,0.,0.,150.,60.)),["FADE THEN","WIPE"]);
+    }
+
+    #[test]
+    fn tiny_positive_zoom_preview_has_nonempty_image() {
+        let t=TextBody {paras:vec![pureoffice_slides::Para {def_size:18.,runs:vec![pureoffice_slides::Run {text:"ZOOM IN".into(),size:Some(18.),..Default::default()}],..Default::default()}],scale:1.,..Default::default()};
+        for scale in [0.001,1.] {
+            let size=preview(&t,150.,60.,0.,scale).unwrap().image.size(0);
+            assert!(size.width.0>0&&size.height.0>0,"scale={scale} size={size:?}");
+        }
+        assert!(preview(&t,150.,60.,0.,0.).is_none());
+        assert!(preview(&t,150.,60.,0.,f32::NAN).is_none());
+    }
+
+    #[test]
+    fn preview_raster_scale_preserves_axis_and_area_caps() {
+        let (w,h)=(152.,62.);
+        let tiny=preview_raster_scale(0.001,w,h).unwrap();
+        let normal=preview_raster_scale(1.,w,h).unwrap();
+        assert!(tiny>=1.01/h.min(w));
+        assert!(normal>=1.01/h.min(w));
+        for raster in [tiny,normal] {
+            assert!(raster*w.max(h)<=4096.);
+            assert!(raster*raster*w*h<=4_000_000.);
+        }
+        assert_eq!(normal,2.);
+        assert!(preview_raster_scale(0.001,16386.,2.).is_none());
     }
 
     #[test]
