@@ -63,6 +63,58 @@ fn every_supported_effect_direction_and_trigger_roundtrips() {
     let s=&mut p.slides[0];s.animations.replace(effects.clone(),&s.shapes).unwrap();let mut q=Presentation::open(&p.save().unwrap()).unwrap();assert!(q.slides[0].animations.editable(),"{:?}",q.slides[0].animations.warnings);assert_eq!(q.slides[0].animations.effects,effects);assert_eq!(Presentation::open(&q.save().unwrap()).unwrap().slides[0].animations.effects,effects);
 }
 
+struct RecoveryTemp(std::path::PathBuf);
+impl RecoveryTemp {
+    fn new()->Self {
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path=std::env::temp_dir().join(format!("pureoffice-slides-recovery-{}-{stamp}",std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();Self(path)
+    }
+}
+impl Drop for RecoveryTemp {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+
+#[test]
+fn recovery_record_preserves_modeled_animation_and_opaque_timing() {
+    let mut p=open(&fixture());let unsupported_part=p.slides[1].part.clone();let mut effects=vec![];
+    for exit in [false,true] {for effect in [Effect::Appear,Effect::Fade,Effect::Fly,Effect::Wipe,Effect::Zoom] {for dir in [Direction::Left,Direction::Right,Direction::Up,Direction::Down] {
+        if !matches!(effect,Effect::Fly|Effect::Wipe)&&dir!=Direction::Left {continue;}
+        for trigger in [Trigger::Click,Trigger::WithPrevious,Trigger::AfterPrevious] {
+            let mut a=Animation::new([2,3,4,5][effects.len()%4],effect,exit);a.direction=dir;a.trigger=trigger;a.duration_ms=if effects.len()%2==0 {0}else{125};a.delay_ms=(effects.len()%7) as u32*23;effects.push(a);
+        }
+    }}}
+    let s=&mut p.slides[0];s.animations.replace(effects.clone(),&s.shapes).unwrap();
+    let duplicate=p.duplicate_slide(0);let duplicate_effects=p.slides[duplicate].animations.effects.clone();
+    assert_eq!(duplicate_effects.len(),effects.len());
+    for (old,new) in effects.iter().zip(&duplicate_effects) {
+        assert_ne!(old.shape,new.shape);assert!(p.slides[duplicate].shapes.iter().any(|shape|shape.id==new.shape));
+        assert_eq!((old.effect,old.exit,old.direction,old.trigger,old.duration_ms,old.delay_ms),(new.effect,new.exit,new.direction,new.trigger,new.duration_ms,new.delay_ms));
+    }
+    let deleted_target=duplicate_effects[0].shape;p.slides[duplicate].shapes.retain(|shape|shape.id!=deleted_target);p.slides[duplicate].dirty=true;
+    let expected_duplicate:Vec<_>=duplicate_effects.into_iter().filter(|animation|animation.shape!=deleted_target).collect();
+    let unsupported_index=p.slides.iter().position(|slide|slide.part==unsupported_part).unwrap();
+    let warnings=p.slides[unsupported_index].animations.warnings.clone();assert!(!warnings.is_empty());assert!(!p.slides[unsupported_index].animations.editable());
+    let snapshot=p.save().unwrap();let package=Package::read(&snapshot).unwrap();
+    let opaque_timing=timing_part(&package,&unsupported_part);assert!(!opaque_timing.is_empty());
+
+    let temp=RecoveryTemp::new();let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let meta=pureoffice_core::recovery::BackupMeta {id:format!("slides-{}-{stamp}",std::process::id()),title:"animation recovery".into(),path:None,saved_at:1,kind:"pptx".into()};
+    pureoffice_core::recovery::write(&temp.0,&meta,&snapshot).unwrap();
+    assert_eq!(pureoffice_core::recovery::list(&temp.0).iter().map(|entry|entry.id.as_str()).collect::<Vec<_>>(),vec![meta.id.as_str()]);
+    let recovered=pureoffice_core::recovery::read(&temp.0,&meta.id).unwrap();assert_eq!(recovered,snapshot);
+    let mut restored=Presentation::open(&recovered).unwrap();
+    assert_eq!(restored.slides[0].animations.effects,effects);
+    assert_eq!(restored.slides[duplicate].animations.effects,expected_duplicate);
+    assert!(restored.slides[duplicate].animations.effects.iter().all(|animation|animation.shape!=deleted_target));
+    assert_eq!(restored.slides[unsupported_index].animations.warnings,warnings);assert!(!restored.slides[unsupported_index].animations.editable());
+    for shape in 2..=5 {for build in 0..=p.slides[0].animations.builds() {for time in [0,23,125,500,1500] {
+        let expected=p.slides[0].animations.frame(shape,build,time);let actual=restored.slides[0].animations.frame(shape,build,time);
+        assert_eq!((actual.visible,actual.opacity,actual.dx,actual.dy,actual.scale,actual.clip,actual.direction),(expected.visible,expected.opacity,expected.dx,expected.dy,expected.scale,expected.clip,expected.direction));
+    }}}
+    let saved=restored.save().unwrap();let saved_package=Package::read(&saved).unwrap();
+    assert_eq!(timing_part(&saved_package,&unsupported_part),opaque_timing);
+    let reopened=Presentation::open(&saved).unwrap();assert_eq!(reopened.slides[unsupported_index].animations.warnings,warnings);
+}
+
 #[test]
 fn duplicate_remaps_targets_and_delete_prunes_with_recovery() {
     let mut p=open(&fixture());let old=p.slides[0].animations.effects.clone();let copy=p.duplicate_slide(0);
