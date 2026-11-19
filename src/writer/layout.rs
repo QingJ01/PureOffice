@@ -151,6 +151,7 @@ pub struct Page {
     pub note_title: Option<&'static str>,
     pub setup: PageSetup,
     pub section_end: Option<BlockId>,
+    pub section_id: Option<BlockId>,
     pub content_w: f32,
     pub content_h: f32,
     /// Height used by the content on this page (for 超高块 overflow checks).
@@ -475,11 +476,12 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     let mut endnotes = vec![];
     for (blocks, section_setup, section_end) in segments {
         if blocks.is_empty() {
-            pages.push(Page { setup: section_setup.clone(), section_end, content_w: section_setup.content_w(), content_h: section_setup.content_h(), ..Default::default() });
+            pages.push(Page { setup: section_setup.clone(), section_end, section_id: section_end, content_w: section_setup.content_w(), content_h: section_setup.content_h(), ..Default::default() });
             continue;
         }
         let segment_doc = Document { blocks, ..Default::default() };
         let mut part = paginate_segment(&segment_doc, &section_setup, &mut *measure, &note_numbers, &mut counters, headings, &mut endnotes);
+        for page in &mut part.pages { page.section_id = section_end; }
         if let (Some(section_end), Some(last)) = (section_end, part.pages.last_mut()) { last.section_end = Some(section_end); }
         pages.extend(part.pages);
         inlines.extend(part.inlines);

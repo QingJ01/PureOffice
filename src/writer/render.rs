@@ -908,7 +908,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
     }
 
     let title_page_blank = setup.title_page && number == 1;
-    let editing = |footer: bool| view.hf_edit == Some(crate::writer::HfEdit { page: number - 1, footer });
+    let editing = |footer: bool| view.hf_edit.is_some_and(|edit| edit.page == number - 1 && edit.footer == footer);
     if !title_page_blank {
         // M9: `text` may carry \n — paint one element per line and let the
         // band grow by line count (the footer grows upward).

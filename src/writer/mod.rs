@@ -156,6 +156,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 pub struct HfEdit {
     pub page: usize,
     pub footer: bool,
+    pub section_id: Option<BlockId>,
 }
 
 /// Structural table commands (context menu + keyboard).
@@ -636,7 +637,8 @@ impl WriterView {
     pub(crate) fn start_hf_edit(&mut self, page: usize, footer: bool, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::HeaderFooter, cx) { return; }
         self.core.break_coalescing();
-        self.hf_edit = Some(HfEdit { page, footer });
+        let section_id = self.pages.pages.get(page).and_then(|page| page.section_id);
+        self.hf_edit = Some(HfEdit { page, footer, section_id });
         self.dragging = false;
         cx.notify();
     }
@@ -650,23 +652,23 @@ impl WriterView {
     fn hf_insert(&mut self, text: &str, cx: &mut Context<Self>) {
         let Some(hf) = self.hf_edit else { return };
         let slot = if hf.footer { crate::editor::core::HeaderFooterSlot::Footer } else { crate::editor::core::HeaderFooterSlot::Header };
-        if self.core.insert_header_footer_text(slot, text) { self.commit_hf(cx); }
+        if self.core.insert_header_footer_text_for(hf.section_id, slot, text) { self.commit_hf(cx); }
         else { self.show_track_error(cx); }
     }
 
     fn hf_backspace(&mut self, cx: &mut Context<Self>) {
         let Some(hf) = self.hf_edit else { return };
         let slot = if hf.footer { crate::editor::core::HeaderFooterSlot::Footer } else { crate::editor::core::HeaderFooterSlot::Header };
-        if self.core.delete_header_footer_text(slot) { self.commit_hf(cx); }
+        if self.core.delete_header_footer_text_for(hf.section_id, slot) { self.commit_hf(cx); }
         else { self.show_track_error(cx); }
     }
 
     /// Re-lay out from the Core-owned runtime page state.
     fn commit_hf(&mut self, cx: &mut Context<Self>) {
-        if self.hf_edit.is_none() {
-            return;
-        }
+        let Some(edit) = self.hf_edit else { return };
         self.changed(cx);
+        if edit.section_id.is_some() { self.persist_library_document(cx); }
+        else { self.persist_library_page(cx); }
     }
 
     pub fn end_hf_edit(&mut self, cx: &mut Context<Self>) {
@@ -1275,6 +1277,7 @@ impl WriterView {
             self.changed(cx);
             return;
         }
+        if self.hf_edit.is_some() { return; }
         if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Delete); }
         self.core.delete_forward();
         self.core.dirty = false;
@@ -1653,9 +1656,18 @@ impl WriterView {
     /// 页码 (Ribbon 插入 › 页码): the footer shows PAGE numbers.
     pub fn toggle_page_number(&mut self, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
-        let mut setup = self.page_setup().clone();
+        let section_id = self.hf_edit.and_then(|edit| edit.section_id);
+        let mut setup = match section_id {
+            Some(id) => match self.core.section_setup(id) { Some(setup) => setup, None => return },
+            None => self.page_setup().clone(),
+        };
         setup.footer.page_number = !setup.footer.page_number;
-        if self.core.set_page_state(setup) { self.changed(cx); self.persist_library_page(cx); }
+        let changed = if let Some(id) = section_id { self.core.set_section_page(id, setup) } else { self.core.set_page_state(setup) };
+        if changed {
+            self.changed(cx);
+            if section_id.is_some() { self.persist_library_document(cx); }
+            else { self.persist_library_page(cx); }
+        }
         else { self.show_track_error(cx); }
     }
 
@@ -4443,6 +4455,65 @@ mod ime_tests {
             view.apply_dialog_result(&dialogs::DialogResult::PageSetup { setup, custom_paper_mm: None }, window, cx);
         }));
         assert_eq!(external_store.load(&id).unwrap().blocks[0].text.text, "External edit");
+    }
+
+    #[gpui::test]
+    fn writer_header_footer_edit_targets_active_section(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("pureoffice-writer-hf-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut global = PageSetup::default();
+        global.header.text = "Global header".into();
+        global.footer.page_number = false;
+        let mut first_setup = PageSetup::default();
+        first_setup.header.text = "First header".into();
+        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: String::new() }, RichText::default());
+        let mut second_setup = PageSetup::default();
+        second_setup.header.text = "Second header".into();
+        let second = Block::new(BlockKind::Section { setup: Box::new(second_setup), raw: String::new() }, RichText::default());
+        let doc = Document { blocks: vec![Block::text("First body"), first, Block::text("Second body"), second, Block::text("Final body")], ..Default::default() };
+        let mut creator = crate::store::Store::open_at(root.clone()).unwrap();
+        let id = creator.create_from(&doc).unwrap();
+        drop(creator);
+
+        let store = crate::shared_store::SharedStore::open_test_at(root).unwrap();
+        let loaded = store.load_for_edit(&id, false).unwrap();
+        cx.update(|app| app.set_global(store.clone()));
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(loaded, None, global.clone(), window, cx));
+        let (first_id, second_id) = cx.update(|window, app| view.update(app, |view, cx| {
+            view.library_id = Some(id.clone());
+            view.repaginate(window);
+            let sections: Vec<_> = view.core.doc.blocks.iter().filter(|block| matches!(&block.kind, BlockKind::Section { .. })).map(|block| block.id).collect();
+            let (first_id, second_id) = (sections[0], sections[1]);
+            assert_eq!(view.pages.pages[0].section_id, Some(first_id));
+            view.start_hf_edit(0, false, cx);
+            assert_eq!(view.hf_edit.map(|edit| edit.section_id), Some(Some(first_id)));
+            view.hf_insert("!", cx);
+            view.backspace(cx);
+            view.delete_forward(cx);
+            assert_eq!(view.hf_edit.map(|edit| edit.section_id), Some(Some(first_id)));
+            assert!(view.core.section_setup(first_id).unwrap().footer.page_number);
+            view.toggle_page_number(cx);
+            assert!(!view.core.page_state().setup().footer.page_number);
+            assert!(!view.core.section_setup(first_id).unwrap().footer.page_number);
+            (first_id, second_id)
+        }));
+
+        let (global_header, first_after, second_after, first_body) = view.update(cx, |view, _| {
+            let first = view.core.section_setup(first_id).unwrap();
+            let second = view.core.section_setup(second_id).unwrap();
+            (view.core.page_state().setup().header.text.clone(), first, second, view.core.doc.blocks[0].text.text.clone())
+        });
+        assert_eq!(global_header, "Global header");
+        assert_eq!(first_after.header.text, "First header");
+        assert!(!first_after.footer.page_number);
+        assert_eq!(second_after.header.text, "Second header");
+        assert_eq!(first_body, "First body");
+        let saved = store.load(&id).unwrap();
+        let BlockKind::Section { setup, .. } = &saved.blocks[1].kind else { panic!("first section missing") };
+        assert_eq!(setup.header.text, "First header");
+        assert!(!setup.footer.page_number);
+        let BlockKind::Section { setup, .. } = &saved.blocks[3].kind else { panic!("second section missing") };
+        assert_eq!(setup.header.text, "Second header");
     }
 
     #[gpui::test]

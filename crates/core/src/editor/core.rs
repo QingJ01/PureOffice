@@ -489,8 +489,8 @@ pub enum EditKind {
     Delete,
     /// Typing in an equation's editor.
     Equation,
-    HeaderFooterInsert(HeaderFooterSlot),
-    HeaderFooterDelete(HeaderFooterSlot),
+    HeaderFooterInsert(HeaderFooterSlot, Option<BlockId>),
+    HeaderFooterDelete(HeaderFooterSlot, Option<BlockId>),
     Other,
 }
 
@@ -616,35 +616,62 @@ impl Core {
     }
 
     pub fn insert_header_footer_text(&mut self, slot: HeaderFooterSlot, text: &str) -> bool {
+        self.insert_header_footer_text_for(None, slot, text)
+    }
+
+    pub fn insert_header_footer_text_for(&mut self, section: Option<BlockId>, slot: HeaderFooterSlot, text: &str) -> bool {
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::HeaderFooter); return false; }
-        if text.is_empty() { return false; }
-        self.checkpoint(EditKind::HeaderFooterInsert(slot));
-        self.header_footer_text_mut(slot).push_str(text);
+        if text.is_empty() || self.header_footer_text_for(section, slot).is_none() { return false; }
+        self.checkpoint(EditKind::HeaderFooterInsert(slot, section));
+        self.header_footer_text_for_mut(section, slot).unwrap().push_str(text);
         true
     }
 
     pub fn delete_header_footer_text(&mut self, slot: HeaderFooterSlot) -> bool {
+        self.delete_header_footer_text_for(None, slot)
+    }
+
+    pub fn delete_header_footer_text_for(&mut self, section: Option<BlockId>, slot: HeaderFooterSlot) -> bool {
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::HeaderFooter); return false; }
-        if self.header_footer_text(slot).is_empty() { return false; }
-        self.checkpoint(EditKind::HeaderFooterDelete(slot));
-        self.header_footer_text_mut(slot).pop().is_some()
+        if self.header_footer_text_for(section, slot).is_none_or(str::is_empty) { return false; }
+        self.checkpoint(EditKind::HeaderFooterDelete(slot, section));
+        self.header_footer_text_for_mut(section, slot).unwrap().pop().is_some()
     }
 
-    fn header_footer_text(&self, slot: HeaderFooterSlot) -> &str {
-        match slot {
-            HeaderFooterSlot::Header => &self.page_state.setup.header.text,
-            HeaderFooterSlot::HeaderEven => &self.page_state.setup.header_even.text,
-            HeaderFooterSlot::Footer => &self.page_state.setup.footer.text,
-            HeaderFooterSlot::FooterEven => &self.page_state.setup.footer_even.text,
-        }
+    pub fn header_footer_text_for(&self, section: Option<BlockId>, slot: HeaderFooterSlot) -> Option<&str> {
+        let setup = if let Some(id) = section {
+            match &self.block(id)?.kind { BlockKind::Section { setup, .. } => setup.as_ref(), _ => return None }
+        } else { &self.page_state.setup };
+        Some(match slot {
+            HeaderFooterSlot::Header => &setup.header.text,
+            HeaderFooterSlot::HeaderEven => &setup.header_even.text,
+            HeaderFooterSlot::Footer => &setup.footer.text,
+            HeaderFooterSlot::FooterEven => &setup.footer_even.text,
+        })
     }
 
-    fn header_footer_text_mut(&mut self, slot: HeaderFooterSlot) -> &mut String {
+    pub fn set_header_footer_text_for(&mut self, section: Option<BlockId>, slot: HeaderFooterSlot, text: &str) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::HeaderFooter); return false; }
+        if self.header_footer_text_for(section, slot).is_none_or(|current| current == text) { return false; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        *self.header_footer_text_for_mut(section, slot).unwrap() = text.to_string();
+        true
+    }
+
+    fn header_footer_text_for_mut(&mut self, section: Option<BlockId>, slot: HeaderFooterSlot) -> Option<&mut String> {
+        let setup = if let Some(id) = section {
+            let block = self.block_mut(id)?;
+            match &mut block.kind {
+                BlockKind::Section { setup, raw } => { raw.clear(); setup.as_mut() }
+                _ => return None,
+            }
+        } else { &mut self.page_state.setup };
         match slot {
-            HeaderFooterSlot::Header => &mut self.page_state.setup.header.text,
-            HeaderFooterSlot::HeaderEven => &mut self.page_state.setup.header_even.text,
-            HeaderFooterSlot::Footer => &mut self.page_state.setup.footer.text,
-            HeaderFooterSlot::FooterEven => &mut self.page_state.setup.footer_even.text,
+            HeaderFooterSlot::Header => Some(&mut setup.header.text),
+            HeaderFooterSlot::HeaderEven => Some(&mut setup.header_even.text),
+            HeaderFooterSlot::Footer => Some(&mut setup.footer.text),
+            HeaderFooterSlot::FooterEven => Some(&mut setup.footer_even.text),
         }
     }
 
@@ -4628,6 +4655,37 @@ mod tests {
         assert_eq!(c.page_state().setup().footer.text, "F");
         assert!(c.redo());
         assert_eq!(c.page_state().setup().header.text, "");
+    }
+
+    #[test]
+    fn section_header_footer_set_read_and_edit_are_scoped_and_undoable() {
+        let mut global = PageSetup::default();
+        global.header.text = "Global".into();
+        let mut first_setup = PageSetup::default();
+        first_setup.header.text = "First".into();
+        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: "raw".into() }, RichText::default());
+        let first_id = first.id;
+        let mut second_setup = PageSetup::default();
+        second_setup.header.text = "Second".into();
+        let second = Block::new(BlockKind::Section { setup: Box::new(second_setup), raw: String::new() }, RichText::default());
+        let second_id = second.id;
+        let mut c = Core::with_page_state(Document { blocks: vec![first, second], ..Default::default() }, global);
+
+        assert_eq!(c.header_footer_text_for(Some(first_id), HeaderFooterSlot::Header), Some("First"));
+        assert!(c.set_header_footer_text_for(Some(first_id), HeaderFooterSlot::Header, "Changed"));
+        assert!(c.insert_header_footer_text_for(Some(first_id), HeaderFooterSlot::Header, "!"));
+        assert!(c.delete_header_footer_text_for(Some(first_id), HeaderFooterSlot::Header));
+        assert_eq!(c.header_footer_text_for(Some(first_id), HeaderFooterSlot::Header), Some("Changed"));
+        assert_eq!(c.page_state().setup.header.text, "Global");
+        assert_eq!(c.header_footer_text_for(Some(second_id), HeaderFooterSlot::Header), Some("Second"));
+        assert!(matches!(&c.block(first_id).unwrap().kind, BlockKind::Section { raw, .. } if raw.is_empty()));
+
+        assert!(c.undo());
+        assert_eq!(c.header_footer_text_for(Some(first_id), HeaderFooterSlot::Header), Some("Changed!"));
+        assert!(c.undo());
+        assert_eq!(c.header_footer_text_for(Some(first_id), HeaderFooterSlot::Header), Some("Changed"));
+        assert!(c.undo());
+        assert_eq!(c.header_footer_text_for(Some(first_id), HeaderFooterSlot::Header), Some("First"));
     }
 
     #[test]
