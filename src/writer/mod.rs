@@ -911,8 +911,8 @@ impl WriterView {
         22. + self.pages.pages.iter().take(page).map(|p| p.setup.size_px().1 * zoom + render::PAGE_GAP).sum::<f32>()
     }
 
-    fn page_at_stack_y(&self, y: f32, zoom: f32) -> usize {
-        let mut top = 22.;
+    fn page_at_scroll_offset(&self, y: f32, zoom: f32) -> usize {
+        let mut top = 0.;
         for (ix, page) in self.pages.pages.iter().enumerate() {
             let bottom = top + page.setup.size_px().1 * zoom;
             if y < bottom + render::PAGE_GAP || ix + 1 == self.pages.pages.len() {
@@ -981,12 +981,12 @@ impl WriterView {
         crate::docinfo::word_count(&text)
     }
 
-    /// 1-based page under the top of the scroll viewport.
+    /// 1-based page scroll band, excluding the stack's outer padding.
     pub fn current_page(&self) -> usize {
         let zoom = self.zoom_used.get().max(0.01);
         // Scroll offsets are negative past the top (see `home_scrollbar`).
         let top = (-f32::from(self.scroll.offset().y)).max(0.);
-        self.page_at_stack_y(top, zoom) + 1
+        self.page_at_scroll_offset(top, zoom) + 1
     }
 
     /// Scale of the last frame (fit-width before the first one).
@@ -4710,6 +4710,31 @@ mod ime_tests {
             assert_eq!(view.current_page(), 3);
             view.goto_page(0, cx);
             assert_eq!(view.current_page(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn mixed_page_current_page_excludes_outer_stack_padding(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(Document::default(), None, PageSetup::default(), window, cx));
+        view.update(cx, |view, _| {
+            assert_eq!(view.current_page(), 1);
+            let scale = 0.78 * super::render::BASE_SCALE;
+            view.zoom_used.set(scale);
+            let mut short = PageSetup::default();
+            short.custom_paper_mm = Some((160., 180.));
+            let mut tall = PageSetup::default();
+            tall.custom_paper_mm = Some((180., 320.));
+            let first_band = short.size_px().1 * scale + super::render::PAGE_GAP;
+            let second_band = tall.size_px().1 * scale + super::render::PAGE_GAP;
+            view.pages.pages = vec![
+                super::layout::Page { setup: short, ..Default::default() },
+                super::layout::Page { setup: tall, ..Default::default() },
+                super::layout::Page { setup: PageSetup::default(), ..Default::default() },
+            ];
+            for (offset, expected) in [(0., 1), (first_band - 0.5, 1), (first_band + 0.5, 2), (first_band + second_band + 0.5, 3), (10000., 3)] {
+                view.scroll.set_offset(point(px(0.), px(-offset)));
+                assert_eq!(view.current_page(), expected, "scroll offset {offset}");
+            }
         });
     }
 
