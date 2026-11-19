@@ -271,9 +271,9 @@ impl DocView for MdView {
                 }
             },
             DocOpen::Backup(meta, bytes) => {
-                if meta.kind=="md-recovery" && let Ok((doc,source))=read_recovery(bytes) {
+                if meta.kind=="md-recovery" && let Ok((doc,source,source_path))=read_recovery(bytes) {
                     let mut v=Self::build(doc,None,meta.title.clone(),window,cx);
-                    v.source_path=meta.path.clone();
+                    v.source_path=recovery_source_path(source_path,meta.path.clone());
                     if let Some(text)=source { v.open_source(&text,window,cx); }
                     v.dirty=true; return v;
                 }
@@ -336,7 +336,7 @@ impl DocView for MdView {
             crate::docxml::serialize(&core.doc)
         } else {self.fingerprint(cx)};
         let source=self.source.as_ref().map(|s|s.read(cx).text.clone()).or_else(||self.original.as_ref().filter(|(_,f)|*f==document).and_then(|(b,_)|String::from_utf8(b.clone()).ok()));
-        serde_json::to_vec(&serde_json::json!({"document":document,"source":source})).ok()
+        md_recovery_snapshot(document,source,self.source_path.clone())
     }
 
     fn backup_ext(&self) -> &'static str {
@@ -393,11 +393,27 @@ impl Render for MdView {
     }
 }
 
-pub(crate) fn read_recovery(bytes: &[u8]) -> anyhow::Result<(Document,Option<String>)> {
-    let value:serde_json::Value=serde_json::from_slice(bytes)?;
-    let xml=value["document"].as_str().ok_or_else(||anyhow::anyhow!("Invalid Markdown recovery"))?;
-    let doc=crate::docxml::parse(xml)?;
-    Ok((doc,value["source"].as_str().map(str::to_string)))
+#[derive(serde::Serialize,serde::Deserialize)]
+struct MdRecoverySnapshot {
+    document:String,
+    #[serde(default)]
+    source:Option<String>,
+    #[serde(default)]
+    source_path:Option<PathBuf>,
+}
+
+fn md_recovery_snapshot(document:String,source:Option<String>,source_path:Option<PathBuf>)->Option<Vec<u8>> {
+    serde_json::to_vec(&MdRecoverySnapshot {document,source,source_path}).ok()
+}
+
+fn recovery_source_path(source_path:Option<PathBuf>,meta_path:Option<PathBuf>)->Option<PathBuf> {
+    source_path.or(meta_path)
+}
+
+pub(crate) fn read_recovery(bytes: &[u8]) -> anyhow::Result<(Document,Option<String>,Option<PathBuf>)> {
+    let snapshot:MdRecoverySnapshot=serde_json::from_slice(bytes)?;
+    let doc=crate::docxml::parse(&snapshot.document)?;
+    Ok((doc,snapshot.source,snapshot.source_path))
 }
 
 type C = Cmd<MdView>;
@@ -475,7 +491,7 @@ fn ribbon() -> Ribbon<MdView> {
 
 #[cfg(test)]
 mod tests {
-    use super::{html_export_content, html_markdown_source, read_markdown, read_recovery, ribbon, write_html_export, HtmlExportContent};
+    use super::{html_export_content, html_markdown_source, md_recovery_snapshot, read_markdown, read_recovery, recovery_source_path, ribbon, write_html_export, HtmlExportContent};
     use crate::editor::menus::SlashKind;
     #[test]
     fn markdown_file_keeps_matching_heading_and_original_bytes() {
@@ -501,9 +517,35 @@ mod tests {
         let source="\u{feff}# 标题\r\n\r\n[^1]: 原始脚注\r\n";
         let doc=crate::docxml::parse("<title></title>\n<image src=\"/isolated/assets/picture.png\"/>\n").unwrap();
         let bytes=serde_json::to_vec(&serde_json::json!({"document":crate::docxml::serialize(&doc),"source":source})).unwrap();
-        let (back,raw)=read_recovery(&bytes).unwrap();
+        let (back,raw,source_path)=read_recovery(&bytes).unwrap();
         assert_eq!(crate::docxml::serialize(&back),crate::docxml::serialize(&doc)); assert_eq!(raw.as_deref(),Some(source));
+        assert_eq!(source_path,None);
+        let legacy_path=std::path::PathBuf::from("/legacy/source.md");
+        assert_eq!(recovery_source_path(source_path,Some(legacy_path.clone())),Some(legacy_path));
         assert!(read_recovery(b"{\"document\":123}").is_err());
+    }
+
+    #[test]
+    fn markdown_recovery_keeps_source_base_across_repeated_roundtrips() {
+        let dir=std::env::temp_dir().join(format!("pureoffice-md-recovery-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path=dir.join("source.md");
+        std::fs::write(&source_path,b"# Original source\n").unwrap();
+        let doc=crate::model::Document {blocks:vec![crate::model::Block::text("Recovered")],..Default::default()};
+        let first=md_recovery_snapshot(crate::docxml::serialize(&doc),Some("# Original source\n".into()),Some(source_path.clone())).unwrap();
+        let (restored,source,path)=read_recovery(&first).unwrap();
+        let first_base=recovery_source_path(path,Some(source_path.clone()));
+        assert_eq!(first_base.as_deref(),Some(source_path.as_path()));
+
+        let second=md_recovery_snapshot(crate::docxml::serialize(&restored),source,first_base).unwrap();
+        let (restored_again,source_again,path_again)=read_recovery(&second).unwrap();
+        assert_eq!(crate::docxml::serialize(&restored_again),crate::docxml::serialize(&doc));
+        assert_eq!(source_again.as_deref(),Some("# Original source\n"));
+        let recovered_base=recovery_source_path(path_again,None);
+        assert_eq!(recovered_base.as_deref(),Some(source_path.as_path()));
+        assert_eq!(write_html_export(&source_path,"<!doctype html>",recovered_base.as_deref()).unwrap_err().to_string(),"HTML export destination is the source Markdown file");
+        assert_eq!(std::fs::read(&source_path).unwrap(),b"# Original source\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
