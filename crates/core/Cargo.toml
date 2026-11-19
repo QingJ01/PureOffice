@@ -25,6 +25,7 @@ rustc-hash = "2.1"
 html5ever = "0.27"
 markup5ever_rcdom = "0.3"
 comrak = { version = "=0.29.0", default-features = false }
+url = "2"
 pureoffice_opc = { path = "../opc" }
 encoding_rs = "0.8"
 cfb = "0.16"

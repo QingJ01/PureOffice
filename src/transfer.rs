@@ -122,10 +122,10 @@ pub(crate) fn resolve_images(blocks: &mut [Block], base: &Path) {
         if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
             continue;
         }
-        let path = match src.strip_prefix("file://") {
-            Some(p) => PathBuf::from(percent_decode(p)),
-            None => base.join(percent_decode(src)),
-        };
+        let path = if src.split_once(':').is_some_and(|(scheme,_)|scheme.eq_ignore_ascii_case("file")) {
+            let Some(path)=pureoffice_core::markdown::file_url_path(src) else {continue};
+            path
+        } else {base.join(percent_decode(src))};
         *src = path.to_string_lossy().to_string();
     }
 }

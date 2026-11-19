@@ -5058,6 +5058,7 @@ dependencies = [
  "tiny-skia",
  "ttf-parser 0.25.1",
  "unicode-segmentation",
+ "url",
  "uuid",
  "zip",
 ]

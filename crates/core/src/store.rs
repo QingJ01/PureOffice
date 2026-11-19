@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use std::io::Write;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use crate::time::now;
 use std::time::UNIX_EPOCH;
 #[path = "file_history.rs"] mod file_history;
@@ -237,6 +237,28 @@ mod folders;
 #[derive(Serialize, Deserialize)]
 struct FormatMarker {
     format: u32,
+}
+
+pub fn same_path(left: &Path, right: &Path) -> bool {
+    let left=std::fs::canonicalize(left).unwrap_or_else(|_|normalized_path(left));
+    let right=std::fs::canonicalize(right).unwrap_or_else(|_|normalized_path(right));
+    #[cfg(windows)]
+    {left.to_string_lossy().to_lowercase()==right.to_string_lossy().to_lowercase()}
+    #[cfg(not(windows))]
+    {left==right}
+}
+
+fn normalized_path(path: &Path) -> PathBuf {
+    let path=if path.is_absolute(){path.to_path_buf()}else{std::env::current_dir().unwrap_or_default().join(path)};
+    let mut normalized=PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir=>{},
+            Component::ParentDir=>{normalized.pop();},
+            _=>normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
 }
 
 #[cfg(test)]
@@ -895,6 +917,17 @@ mod tests {
 
     fn doc(title: &str) -> Document {
         Document { title: crate::model::RichText::plain(title), ..Default::default() }
+    }
+
+    #[test]
+    fn same_path_resolves_existing_and_missing_aliases() {
+        let lib=Lib::new("same-path");
+        std::fs::create_dir_all(lib.0.join("nested")).unwrap();
+        let source=lib.0.join("source.md");
+        std::fs::write(&source,b"source").unwrap();
+        assert!(same_path(&source,&lib.0.join("nested/../source.md")));
+        assert!(same_path(&lib.0.join("missing.md"),&lib.0.join("nested/../missing.md")));
+        assert!(!same_path(&source,&lib.0.join("other.md")));
     }
 
     #[test]
