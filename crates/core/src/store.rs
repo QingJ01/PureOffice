@@ -449,6 +449,8 @@ impl Store {
             }
         }
         store.migrate_folders()?;
+        let _lock = store.begin_write()?;
+        write_atomic(&store.root.join("format.json"), &serde_json::to_vec_pretty(&FormatMarker { format: FORMAT })?)?;
         Ok(store)
     }
 
@@ -919,6 +921,33 @@ mod tests {
 
     fn doc(title: &str) -> Document {
         Document { title: crate::model::RichText::plain(title), ..Default::default() }
+    }
+
+    #[test]
+    fn format_two_library_is_upgraded_before_saving_column_history() {
+        use crate::editor::core::Core;
+        use crate::model::{Block, BlockKind, RichText, Table, TableCell, TrackSettings};
+        const { assert!(FORMAT > 2, "format 2 builds must refuse libraries carrying structural revision history"); }
+        let lib = Lib::new("format-two-column-history");
+        std::fs::create_dir_all(&lib.0).unwrap();
+        std::fs::write(lib.0.join("format.json"), b"{\"format\":2}").unwrap();
+        let mut store = lib.open();
+        let opened: FormatMarker = serde_json::from_slice(&std::fs::read(lib.0.join("format.json")).unwrap()).unwrap();
+        assert_eq!(opened.format, FORMAT);
+        let table = Block::new(BlockKind::Table(Table { col_widths: vec![100.; 2], col_aligns: vec![], header_rows: 0, header_col: false,
+            row_revisions: vec![None; 2], column_revisions: vec![None; 2], column_grid: None, rows: (0..2).map(|_| (0..2).map(|_| TableCell::empty()).collect()).collect() }), RichText::default());
+        let table_id = table.id;
+        let mut core = Core::new(Document { blocks: vec![table], tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        let id = store.create_from(&core.doc).unwrap();
+        core.table_insert(table_id, true, 1);
+        assert!(core.table(table_id).unwrap().has_column_revisions());
+        store.save(&id, &core.doc).unwrap();
+        let marker: FormatMarker = serde_json::from_slice(&std::fs::read(lib.0.join("format.json")).unwrap()).unwrap();
+        assert_eq!(marker.format, FORMAT, "format 2 builds must refuse libraries carrying structural revision history");
+        let loaded = store.load(&id).unwrap();
+        let BlockKind::Table(table) = &loaded.blocks[0].kind else { panic!() };
+        assert_eq!(table.column_revisions, core.table(table_id).unwrap().column_revisions);
+        assert_eq!(table.column_grid, core.table(table_id).unwrap().column_grid);
     }
 
     #[test]
