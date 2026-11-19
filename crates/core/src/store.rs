@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use std::io::Write;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use crate::time::now;
 use std::time::UNIX_EPOCH;
 #[path = "file_history.rs"] mod file_history;
@@ -239,6 +239,41 @@ struct FormatMarker {
     format: u32,
 }
 
+pub fn same_path(left: &Path, right: &Path) -> bool {
+    let left=std::fs::canonicalize(left).unwrap_or_else(|_|normalized_path(left));
+    let right=std::fs::canonicalize(right).unwrap_or_else(|_|normalized_path(right));
+    #[cfg(windows)]
+    {left.to_string_lossy().to_lowercase()==right.to_string_lossy().to_lowercase()}
+    #[cfg(not(windows))]
+    {left==right}
+}
+
+fn normalized_path(path: &Path) -> PathBuf {
+    let path=if path.is_absolute(){path.to_path_buf()}else{std::env::current_dir().unwrap_or_default().join(path)};
+    let mut normalized=PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir=>{},
+            Component::ParentDir=>{normalized.pop();},
+            _=>normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
+#[cfg(test)]
+fn atomic_write_test_pause(stage: &str) {
+    if std::env::var("PUREOFFICE_TEST_ATOMIC_STAGE").ok().as_deref()!=Some(stage) { return; }
+    let serial=std::env::var_os("PUREOFFICE_TEST_ATOMIC_SERIAL").is_some();
+    if let Some(ready)=std::env::var_os("PUREOFFICE_TEST_ATOMIC_READY") { std::fs::write(ready,stage).unwrap(); }
+    else if !serial { return; }
+    if serial {
+        println!("PUREOFFICE_QEMU_STAGE:{stage}");
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+    }
+    loop { std::thread::sleep(std::time::Duration::from_secs(1)); }
+}
+
 /// Write `bytes` to `path` through a temporary file, so a crash leaves
 /// either the old or the new contents.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
@@ -247,11 +282,23 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     let tmp = PathBuf::from(tmp);
     let result = (|| -> Result<()> {
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        #[cfg(test)]
+        atomic_write_test_pause("temp-created");
         file.write_all(bytes)?;
+        #[cfg(test)]
+        atomic_write_test_pause("written");
         file.sync_all()?;
+        #[cfg(test)]
+        atomic_write_test_pause("file-synced");
         std::fs::rename(&tmp, path)?;
+        #[cfg(test)]
+        atomic_write_test_pause("renamed");
         #[cfg(unix)]
-        if let Some(parent) = path.parent() { std::fs::File::open(parent)?.sync_all()?; }
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+            #[cfg(test)]
+            atomic_write_test_pause("directory-synced");
+        }
         Ok(())
     })();
     if result.is_err() { let _ = std::fs::remove_file(&tmp); }
@@ -876,6 +923,17 @@ mod tests {
     }
 
     #[test]
+    fn same_path_resolves_existing_and_missing_aliases() {
+        let lib=Lib::new("same-path");
+        std::fs::create_dir_all(lib.0.join("nested")).unwrap();
+        let source=lib.0.join("source.md");
+        std::fs::write(&source,b"source").unwrap();
+        assert!(same_path(&source,&lib.0.join("nested/../source.md")));
+        assert!(same_path(&lib.0.join("missing.md"),&lib.0.join("nested/../missing.md")));
+        assert!(!same_path(&source,&lib.0.join("other.md")));
+    }
+
+    #[test]
     fn file_history_ignores_external_creations() {
         let lib = Lib::new("file-journal");
         let mut local = lib.open();
@@ -939,6 +997,126 @@ mod tests {
         drop(s);
         assert_eq!(lib.open().list().len(), 2);
         std::fs::remove_dir_all(recovery).unwrap();
+    }
+
+    #[test]
+    fn recovery_atomic_write_process_crash_keeps_old_or_new() {
+        const STAGE_ENV:&str="PUREOFFICE_TEST_ATOMIC_STAGE";
+        const READY_ENV:&str="PUREOFFICE_TEST_ATOMIC_READY";
+        if std::env::var_os(STAGE_ENV).is_some() {
+            let dir=PathBuf::from(std::env::var_os("PUREOFFICE_TEST_ATOMIC_DIR").unwrap());
+            let id=std::env::var("PUREOFFICE_TEST_ATOMIC_ID").unwrap();
+            let meta=crate::recovery::BackupMeta {id,title:"new".into(),path:None,saved_at:2,kind:"md".into()};
+            crate::recovery::write(&dir,&meta,b"new complete recovery").unwrap();
+            panic!("atomic write test hook did not pause");
+        }
+
+        let stages=if cfg!(unix) {
+            vec!["temp-created","written","file-synced","renamed","directory-synced"]
+        } else {
+            vec!["temp-created","written","file-synced","renamed"]
+        };
+        for stage in stages {
+            let lib=Lib::new("atomic-process-crash");
+            let id=uuid::Uuid::new_v4().to_string();
+            let old=crate::recovery::BackupMeta {id:id.clone(),title:"old".into(),path:None,saved_at:1,kind:"md".into()};
+            crate::recovery::write(&lib.0,&old,b"old complete recovery").unwrap();
+            let ready=lib.0.join("ready");
+            let mut child=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","store::tests::recovery_atomic_write_process_crash_keeps_old_or_new","--nocapture"])
+                .env(STAGE_ENV,stage)
+                .env(READY_ENV,&ready)
+                .env("PUREOFFICE_TEST_ATOMIC_DIR",&lib.0)
+                .env("PUREOFFICE_TEST_ATOMIC_ID",&id)
+                .spawn().unwrap();
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
+            while !ready.exists() {
+                if let Some(status)=child.try_wait().unwrap() { panic!("process-crash child exited before {stage}: {status}"); }
+                if std::time::Instant::now()>=deadline {
+                    let _=child.kill();let _=child.wait();panic!("process-crash child did not reach {stage}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            child.kill().unwrap();
+            let status=child.wait().unwrap();
+            assert!(!status.success(),"process-crash child unexpectedly exited successfully at {stage}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                assert!(status.signal().is_some(),"child was not interrupted by a signal at {stage}");
+            }
+            let renamed=matches!(stage,"renamed"|"directory-synced");
+            let expected=if renamed {b"new complete recovery".as_slice()} else {b"old complete recovery".as_slice()};
+            assert_eq!(crate::recovery::read(&lib.0,&id).unwrap().as_slice(),expected,"stage {stage}");
+            let entries=crate::recovery::list(&lib.0);
+            assert_eq!(entries.len(),1,"orphan temp listed at {stage}");
+            assert_eq!(entries[0].title,if renamed {"new"} else {"old"});
+            let orphan_temps=std::fs::read_dir(&lib.0).unwrap().flatten().filter(|entry|entry.path().extension().and_then(|ext|ext.to_str())==Some("tmp")).count();
+            assert_eq!(orphan_temps,if renamed {0} else {1},"stage {stage}");
+        }
+    }
+
+    #[test]
+    #[ignore = "guest-side helper for scripts/test_recovery_qemu.py"]
+    fn qemu_recovery_guest_helper() {
+        let action=std::env::var("PUREOFFICE_QEMU_ACTION").expect("QEMU action");
+        let dir=PathBuf::from(std::env::var_os("PUREOFFICE_QEMU_RECOVERY_DIR").expect("QEMU recovery directory"));
+        let target_id="qemu-target";
+        let committed_id="qemu-committed";
+        let meta=|id:&str,title:&str,saved_at|crate::recovery::BackupMeta {id:id.into(),title:title.into(),path:None,saved_at,kind:"md".into()};
+        match action.as_str() {
+            "prepare"=>{
+                std::fs::create_dir_all(&dir).unwrap();
+                crate::recovery::write(&dir,&meta(target_id,"old",1),b"old complete recovery").unwrap();
+                crate::recovery::write(&dir,&meta(committed_id,"committed",2),b"committed baseline").unwrap();
+                println!("PUREOFFICE_QEMU_BASELINE_READY");
+                std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            }
+            "write"=>{
+                let stage=std::env::var("PUREOFFICE_TEST_ATOMIC_STAGE").expect("QEMU crash stage");
+                crate::recovery::write(&dir,&meta(target_id,"new",3),b"new complete recovery").unwrap();
+                panic!("QEMU atomic write passed requested stage {stage}");
+            }
+            "verify"=>{
+                let stage=std::env::var("PUREOFFICE_QEMU_EXPECT_STAGE").expect("QEMU expected stage");
+                let entries=crate::recovery::list(&dir);
+                assert_eq!(entries.len(),2,"orphan temporary file was listed");
+                let target=entries.iter().find(|entry|entry.id==target_id).expect("target recovery record");
+                let committed=entries.iter().find(|entry|entry.id==committed_id).expect("committed recovery record");
+                assert_eq!(committed.title,"committed");
+                assert_eq!(crate::recovery::read(&dir,committed_id).unwrap(),b"committed baseline");
+                let bytes=crate::recovery::read(&dir,target_id).unwrap();
+                let state=if bytes==b"old complete recovery" {assert_eq!(target.title,"old");"old"}
+                    else if bytes==b"new complete recovery" {assert_eq!(target.title,"new");"new"}
+                    else {panic!("unexpected or partial recovery payload")};
+                match stage.as_str() {
+                    "baseline"=>assert_eq!(state,"old", "prepared target must be old"),
+                    "temp-created"|"written"|"file-synced"=>assert_eq!(state,"old", "pre-rename target must remain old"),
+                    "renamed"=>{},
+                    "directory-synced"=>assert_eq!(state,"new", "directory-synced target must be new"),
+                    _=>panic!("unknown QEMU crash stage {stage}"),
+                }
+                println!("PUREOFFICE_QEMU_VERIFY_OK:{stage}:{state}");
+                std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            }
+            "verify-corrupt"=>{
+                let entries=crate::recovery::list(&dir);
+                assert_eq!(entries.len(),1,"damaged recovery record was listed");
+                assert!(!entries.iter().any(|entry|entry.id==target_id));
+                let committed=entries.iter().find(|entry|entry.id==committed_id).expect("committed recovery record");
+                assert_eq!(committed.title,"committed");
+                assert_eq!(crate::recovery::read(&dir,committed_id).unwrap(),b"committed baseline");
+                let target_path=dir.join(format!("{target_id}.recovery"));
+                assert!(target_path.is_file(),"damaged recovery file was deleted");
+                let damaged=std::fs::read(&target_path).unwrap();
+                let error=crate::recovery::read(&dir,target_id).expect_err("damaged recovery record was accepted");
+                assert!(error.to_string().contains("Recovery record integrity check failed"),"{error:#}");
+                assert_eq!(std::fs::read(&target_path).unwrap(),damaged,"failed read changed damaged recovery bytes");
+                println!("PUREOFFICE_QEMU_CORRUPT_VERIFY_OK:list-excluded:read-rejected:file-preserved");
+                std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            }
+            _=>panic!("unknown QEMU action {action}"),
+        }
     }
 
     #[test]

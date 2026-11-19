@@ -14,6 +14,8 @@
 
 ## 特性
 
+- **Markdown HTML 导出**：Markdown 视图的“导出 HTML”命令生成浏览器可打开的 UTF-8 GFM 文档和响应式排版；原始 HTML 按文本转义，CSP 禁止脚本及外部资源加载。图片只允许本地文件和受限栅格 data URI，远程图片会被屏蔽；相对资源以源 Markdown 文件所在目录为基准，即使 HTML 另存到别处。无源文件路径的新建文档无法推断相对资源位置。此功能不是应用内 HTML 预览，导出不会保存或改写 Markdown 文档。可用 `cargo run -p pureoffice_core --example markdown_html -- crates/core/examples/markdown_html.md target/markdown-html.html` 生成示例。
+
 - **透视输出列宽**：自有透视表由根 UI 在新建、重配和刷新时测量输出标签，仅扩展默认宽度列或实际宽度仍匹配自有自动拟合 witness 的列，并与透视操作记入同一撤销历史；XLSX `bestFit` 是该 witness 的持久化来源，保存时仅标记仍匹配的自有列。手动改宽会使 witness 失效；旧文件中没有 `bestFit` 的非默认宽度保持原样，不猜测为自动宽度。普通工作表和外来透视表不会因 `bestFit` 获得拟合权限。UI、图表锚点和内部 PDF 共用模型坐标；纯 sheet engine 不执行字体测量或自动扩宽。参见 [OOXML Column.bestFit](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.spreadsheet.column?view=openxml-3.0.1)；不据此声称外部应用互操作已验证。
 
 - **分页写作**：A4/A3/A5/Letter 纸张，页边距、页眉页脚、页码、首页不同、奇偶页，所见即所得
@@ -26,7 +28,8 @@
 - **表格日期边界**：1904 XLSX/XLSM/XLTX 导入会清除 `workbookPr/@date1904` 标记，并只转换可识别日历格式的数值常量；XLS/ET 在恢复有效 XF 数字格式后执行同类转换，时钟／时长不平移。已有时钟格式单元格接受 24 小时制 `H:M[:S]` 文本并存为数值；越界数字时刻（如 `6:60`）被拒绝，普通文本和显式 apostrophe 文本不转换。固定版 `ironcalc_base 0.9.1` 本地补丁为 1900 serial 0／虚构 serial 60 建立共享序列日期层，并用于日期格式、DATE／DAY／MONTH／YEAR／WEEKDAY／DAYS360、日期文本解析及月／工作日序列路径；依赖 `NaiveDate` 的 ISO 周、DATEDIF／YEARFRAC 与金融算法仍拒绝虚构日期，早期结果未作完整兼容声明。规则依据和边界见 [vendor 补丁记录](vendor/PATCHES.md)。受限 macOS 原生主链已在 [重构进度](docs/RESTRUCTURE.md#10-进度2026-11-09) 记录的构建上通过；未直接测试 Excel/WPS 外部互操作。月份单独格式、图表／透视日期缓存、XLSB/ODS、公式内字面序列号、AM/PM 和 General／elapsed 文本输入等未完成。
 - **XLS 日期格式与 WEEKNUM 子集**：XLS 写出以自定义 `FORMAT`／`XF` 保留 `m/d/yyyy`、`m/d/yy` 和 `yyyy-mm-dd`；WEEKNUM 仅支持一或两个参数的单元格公式 add-in 路径，条件格式和定义名称公式仍不支持。`WEEKNUM(60,21)` 可保留公式但结果为 `#NUM!`；ISO 周函数对 serial<61 明确拒绝，早期 ISO 兼容未验证。有限 macOS 原生测试范围与仍未覆盖的外部软件、跨平台及损坏／断电场景见 [重构进度](docs/RESTRUCTURE.md#10-进度2026-11-09)。
 - **SmartArt（自有图示）**：支持文字、三套配色及填充／轮廓／阴影；限 1–32 个稳定 ID 节点的增删／重排／parent、normalized frame 与显式连接；支持 Process／Hierarchy／Cycle／List／Grid／Radial／Pyramid，草稿 Apply／Cancel 与 Undo／Redo，写入 PPTX v2 部件并导出内部 PDF。复杂外来图示只读保留；List／Grid／Radial／Pyramid 为自有 `cacheLayoutOnly`，不声明任意复杂 Office/WPS 互操作。受限原生验证与未覆盖边界见[重构进度](docs/RESTRUCTURE.md#10-当前支持范围与验证状态)。
-- **艺术字与修订**：自有文字艺术字支持五种变形、效果编辑与 DOCX／DocxXML 往返，空文本仍保留样式，PDF 效果为栅格图层并保留可搜索文字。DOCX 仅导入当前模型可无损表示的主文档艺术字；不支持的 warp/effects 与非主文档 story 中的艺术字明确拒绝。DocxXML 仅严格校验实际建模 TextBox 的 `art-*` 属性；未知通用 Raw／inline 子树仍走原 Raw 路径。外来任意效果的编辑、opaque 保留和完整矢量 PDF 尚未完成；本批未做原生或 CI 验收，也不代表外部办公软件互操作。修订跟踪限正文段落及单个表格单元格内文字插入／删除；段落结构、格式、对象等不支持的操作在跟踪开启时拒绝并提示。macOS 原生主流程已验收（正文／单元格修订、审阅撤销重做、查找替换同步及 DOCX／PDF／恢复链）；真实 IME composition、单行粘贴和外部办公软件互操作未测。
+- **艺术字与修订**：自有文字艺术字支持五种变形、效果编辑与 DOCX／DocxXML 往返，空文本仍保留样式。主文档中有效但当前模型不支持的 W14 效果及 preset/custom warp 以命名空间自包含 XML 在 DOCX／DocxXML 往返中保留，并提示其渲染外观可能不同；不承诺对这些外来效果的可视化或编辑保真。PDF 艺术字使用矢量路径并保留单份可搜索文字；倒影以裁剪后的矢量反射组和 128 段透明度近似连续淡出，单段渐变最大误差约 0.00137 opacity。非主文档 story 与 VML 艺术字仍不在此支持范围；外部办公软件互操作未验证。DocxXML 只校验实际建模 TextBox／文字样式中的 WordArt XML，不改变未知 Raw／inline 子树的原样保留路径。修订跟踪限正文段落及单个表格单元格内文字插入／删除；段落结构、格式、对象等不支持的操作在跟踪开启时拒绝并提示。macOS 原生主流程已验收（正文／单元格修订、审阅撤销重做、查找替换同步及 DOCX／PDF／恢复链）；真实 IME composition、单行粘贴和外部办公软件互操作未测。
+- **艺术字 PDF 字体兼容**：优先使用系统字形轮廓回退；仍缺字体／字形时，仅该艺术字外观改为红框内可逆的 `U+XXXX` 标量编码（无字体依赖的矢量笔画），原文仍以单份可搜索文字保留，其余内容继续导出。导出／打印／预览会提示降级，不声明该外观保真；无效几何、路径预算及 XML 错误不会被此回退掩盖。
 - **Markdown 保真**：未编辑保存保留原始字节；源码模式支持复杂语法、查找替换、撤销重做；恢复同时保留源码
 - **导出**：DOCX（默认）、PDF（Quartz 直绘）、DocxXML、Markdown、纯文本；PDF 与文字界面共用脚注预留／续页、尾注末页布局，保留可搜索引用与正文；打印走 NSPrintOperation
 - **本地优先**：文档在你的磁盘上，无账号、无云端、无追踪

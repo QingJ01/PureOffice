@@ -5,8 +5,12 @@
 
 use crate::model::*;
 use anyhow::{Result, anyhow};
+use base64::Engine as _;
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use quick_xml::name::{QName, ResolveResult};
+use quick_xml::reader::NsReader;
+use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
 enum Node {
@@ -109,7 +113,7 @@ pub fn parse(xml: &str) -> Result<Document> {
         if let Node::El(e) = n
             && e.name == "title"
         {
-            doc.title = inline_text(&e.children);
+            doc.title = inline_text(&e.children)?;
             doc.icon = e.attr("icon").filter(|v| !v.is_empty()).map(str::to_string);
             doc.cover = e.attr("cover").filter(|v| !v.is_empty()).map(|src| Cover {
                 src: src.to_string(),
@@ -139,7 +143,7 @@ pub fn parse(xml: &str) -> Result<Document> {
                         id: ce.attr("id").unwrap_or_default().to_string(),
                         author: ce.attr("author").unwrap_or_default().to_string(),
                         date: ce.attr("date").unwrap_or_default().to_string(),
-                        text: inline_text(&ce.children).text,
+                        text: inline_text(&ce.children)?.text,
                         resolved: ce.attr("resolved") == Some("true"),
                     });
                 }
@@ -152,6 +156,128 @@ pub fn parse(xml: &str) -> Result<Document> {
         doc.blocks.push(Block::text(""));
     }
     Ok(doc)
+}
+
+fn encode_xml_list(values: &[String]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(values.join("\0").as_bytes())
+}
+
+#[derive(Clone, Copy)]
+enum OpaqueWordArtKind { Warp, Effect, EffectSet }
+
+fn decode_xml_list(value: &str,kind:OpaqueWordArtKind) -> Result<Vec<String>> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(value)?;
+    let value = String::from_utf8(bytes)?;
+    if value.is_empty(){return Ok(Vec::new());}
+    let values: Vec<_> = value.split('\0').map(str::to_string).collect();
+    for xml in &values { validate_opaque_wordart_xml(xml,kind)?; }
+    Ok(values)
+}
+
+fn validate_opaque_wordart_xml(xml: &str,kind:OpaqueWordArtKind) -> Result<()> {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    const NAMESPACES: [(&str, &str); 7] = [
+        ("w", "http://schemas.openxmlformats.org/wordprocessingml/2006/main"),
+        ("a", "http://schemas.openxmlformats.org/drawingml/2006/main"),
+        ("w14", "http://schemas.microsoft.com/office/word/2010/wordml"),
+        ("v", "urn:schemas-microsoft-com:vml"),
+        ("wps", "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"),
+        ("wp", "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"),
+        ("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"),
+    ];
+    if xml.is_empty() || xml.len() > LIMIT { return Err(anyhow!("invalid opaque WordArt XML length")); }
+    fn check(reader: &NsReader<&[u8]>, name: QName<'_>, attribute: bool) -> Result<()> {
+        let raw = std::str::from_utf8(name.as_ref())?;
+        let prefix = raw.split_once(':').map_or("", |(prefix, _)| prefix);
+        let (resolved, _) = if attribute { reader.resolve_attribute(name) } else { reader.resolve_element(name) };
+        let namespace = match resolved {
+            ResolveResult::Bound(namespace) => std::str::from_utf8(namespace.as_ref())?.to_owned(),
+            ResolveResult::Unbound if prefix.is_empty() => String::new(),
+            ResolveResult::Unbound | ResolveResult::Unknown(_) => return Err(anyhow!("unbound prefix in opaque WordArt XML")),
+        };
+        if let Some((_, expected)) = NAMESPACES.iter().find(|(canonical, _)| *canonical == prefix)
+            && namespace.as_str() != *expected { return Err(anyhow!("rebound namespace prefix in opaque WordArt XML")); }
+        if let Some((expected, _)) = NAMESPACES.iter().find(|(_, uri)| *uri == namespace)
+            && !namespace.is_empty() && prefix != *expected
+        { return Err(anyhow!("namespace alias in opaque WordArt XML")); }
+        Ok(())
+    }
+    fn element_name(reader:&NsReader<&[u8]>,name:QName<'_>)->Result<(String,String,String)> {
+        let raw=std::str::from_utf8(name.as_ref())?;let prefix=raw.split_once(':').map_or("",|(prefix,_)|prefix).to_string();
+        let local=raw.rsplit(':').next().unwrap_or(raw).to_string();
+        let (resolved,_)=reader.resolve_element(name);
+        let namespace=match resolved {ResolveResult::Bound(namespace)=>std::str::from_utf8(namespace.as_ref())?.to_owned(),ResolveResult::Unbound if prefix.is_empty()=>String::new(),_=>return Err(anyhow!("unbound prefix in opaque WordArt XML"))};
+        Ok((namespace,local,prefix))
+    }
+    fn attribute_name(reader:&NsReader<&[u8]>,name:QName<'_>)->Result<(String,String)> {
+        let raw=std::str::from_utf8(name.as_ref())?;let prefix=raw.split_once(':').map_or("",|(prefix,_)|prefix).to_string();
+        let local=raw.rsplit(':').next().unwrap_or(raw).to_string();
+        let (resolved,_)=reader.resolve_attribute(name);
+        let namespace=match resolved {ResolveResult::Bound(namespace)=>std::str::from_utf8(namespace.as_ref())?.to_owned(),ResolveResult::Unbound if prefix.is_empty()=>String::new(),_=>return Err(anyhow!("unbound prefix in opaque WordArt XML attribute"))};
+        Ok((namespace,local))
+    }
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().check_end_names = true;
+    let mut depth = 0usize;
+    let mut roots = 0usize;
+    let mut elements = 0usize;
+    let mut root:Option<(String,String,String)>=None;
+    let mut effect_set_children_valid=true;
+    loop {
+        match reader.read_event()? {
+            Event::Start(event) => {
+                elements += 1;
+                if depth==0 {roots+=1;root=Some(element_name(&reader,event.name())?);}
+                if depth==1&&matches!(kind,OpaqueWordArtKind::EffectSet) {let (namespace,_,prefix)=element_name(&reader,event.name())?;effect_set_children_valid &= namespace=="http://schemas.microsoft.com/office/word/2010/wordml"&&prefix=="w14";}
+                depth += 1;
+                if elements > 250_000 || depth > 128 { return Err(anyhow!("opaque WordArt XML complexity limit exceeded")); }
+                check(&reader, event.name(), false)?;
+                let mut raw_names=HashSet::new();let mut expanded=HashSet::new();
+                for attr in event.attributes() {
+                    let attr = attr?;
+                    let raw=std::str::from_utf8(attr.key.as_ref())?.to_string();
+                    if !raw_names.insert(raw.clone()){return Err(anyhow!("duplicate opaque WordArt XML attribute"));}
+                    attr.decode_and_unescape_value(reader.decoder())?;
+                    if raw!="xmlns"&&!raw.starts_with("xmlns:") {
+                        check(&reader,attr.key,true)?;
+                        if !expanded.insert(attribute_name(&reader,attr.key)?){return Err(anyhow!("duplicate expanded opaque WordArt XML attribute"));}
+                    }
+                }
+            }
+            Event::Empty(event) => {
+                elements += 1;
+                if elements > 250_000 || depth >= 128 { return Err(anyhow!("opaque WordArt XML complexity limit exceeded")); }
+                if depth==0 {roots+=1;root=Some(element_name(&reader,event.name())?);}
+                if depth==1&&matches!(kind,OpaqueWordArtKind::EffectSet) {let (namespace,_,prefix)=element_name(&reader,event.name())?;effect_set_children_valid &= namespace=="http://schemas.microsoft.com/office/word/2010/wordml"&&prefix=="w14";}
+                check(&reader, event.name(), false)?;
+                let mut raw_names=HashSet::new();let mut expanded=HashSet::new();
+                for attr in event.attributes() {
+                    let attr = attr?;
+                    let raw=std::str::from_utf8(attr.key.as_ref())?.to_string();
+                    if !raw_names.insert(raw.clone()){return Err(anyhow!("duplicate opaque WordArt XML attribute"));}
+                    attr.decode_and_unescape_value(reader.decoder())?;
+                    if raw!="xmlns"&&!raw.starts_with("xmlns:") {
+                        check(&reader,attr.key,true)?;
+                        if !expanded.insert(attribute_name(&reader,attr.key)?){return Err(anyhow!("duplicate expanded opaque WordArt XML attribute"));}
+                    }
+                }
+            }
+            Event::End(_) => depth = depth.checked_sub(1).ok_or_else(|| anyhow!("unbalanced opaque WordArt XML"))?,
+            Event::DocType(_) => return Err(anyhow!("DTD is forbidden in opaque WordArt XML")),
+            Event::Text(text) => {let value=text.unescape()?;if depth==0&&!value.trim().is_empty(){return Err(anyhow!("text outside opaque WordArt XML root"));}},
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if roots != 1 || depth != 0 { return Err(anyhow!("opaque WordArt XML must have exactly one root element")); }
+    let (namespace,local,prefix)=root.ok_or_else(||anyhow!("opaque WordArt XML root is missing"))?;
+    match kind {
+        OpaqueWordArtKind::Warp if namespace=="http://schemas.openxmlformats.org/drawingml/2006/main"&&prefix=="a"&&matches!(local.as_str(),"prstTxWarp"|"custTxWarp")=>{},
+        OpaqueWordArtKind::Effect if namespace=="http://schemas.microsoft.com/office/word/2010/wordml"&&prefix=="w14"=>{},
+        OpaqueWordArtKind::EffectSet if namespace=="http://schemas.openxmlformats.org/wordprocessingml/2006/main"&&prefix=="w"&&local=="rPr"&&effect_set_children_valid=>{},
+        _=>return Err(anyhow!("opaque WordArt XML root does not match its context")),
+    }
+    Ok(())
 }
 
 fn is_block_tag(name: &str) -> bool {
@@ -198,27 +324,28 @@ fn parse_blocks(children: &[Node]) -> Result<Vec<Block>> {
     let mut out = vec![];
     // Runs of inline content directly inside a container become a paragraph.
     let mut pending: Vec<Node> = vec![];
-    let flush = |pending: &mut Vec<Node>, out: &mut Vec<Block>| {
+    let flush = |pending: &mut Vec<Node>, out: &mut Vec<Block>| -> Result<()> {
         if pending.iter().any(|n| match n {
             Node::Text(t) => !t.trim().is_empty(),
             Node::El(_) => true,
         }) {
-            let mut b = Block::new(BlockKind::Text, inline_text(pending));
+            let mut b = Block::new(BlockKind::Text, inline_text(pending)?);
             trim_rich(&mut b.text);
             out.push(b);
         }
         pending.clear();
+        Ok(())
     };
     for n in children {
         match n {
             Node::El(e) if is_block_tag(&e.name) || e.name == "title" => {
-                flush(&mut pending, &mut out);
+                flush(&mut pending, &mut out)?;
                 parse_block(e, &mut out)?;
             }
             other => pending.push(other.clone()),
         }
     }
-    flush(&mut pending, &mut out);
+    flush(&mut pending, &mut out)?;
     Ok(out)
 }
 
@@ -228,12 +355,12 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
         // Blocks nested in a paragraph or heading are its (indented) children.
         "p" => {
             let (inline, nested) = split_inline_and_blocks(&e.children)?;
-            Block::new(BlockKind::Text, inline_text(&inline)).with_children(nested)
+            Block::new(BlockKind::Text, inline_text(&inline)?).with_children(nested)
         }
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "h7" | "h8" | "h9" => {
             let level = name[1..].parse().unwrap_or(1);
             let (inline, nested) = split_inline_and_blocks(&e.children)?;
-            Block::new(BlockKind::Heading { level, seq_auto: e.attr("seq") == Some("auto") }, inline_text(&inline))
+            Block::new(BlockKind::Heading { level, seq_auto: e.attr("seq") == Some("auto") }, inline_text(&inline)?)
                 .with_children(nested)
         }
         "ul" | "ol" => {
@@ -254,7 +381,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
         }
         "checkbox" => {
             let (inline, nested) = split_inline_and_blocks(&e.children)?;
-            Block::new(BlockKind::Todo { done: e.attr("done") == Some("true") }, inline_text(&inline))
+            Block::new(BlockKind::Todo { done: e.attr("done") == Some("true") }, inline_text(&inline)?)
                 .with_children(nested)
         }
         "blockquote" => Block::new(BlockKind::Quote, RichText::default()).with_children(non_empty(parse_blocks(&e.children)?)),
@@ -393,6 +520,11 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
         // the block's own `text` is the box body.
         "text-box" => {
             validate_wordart_attributes(e)?;
+            let warp_xml = e.attr("art-warp-xml").map(|value|decode_xml_list(value,OpaqueWordArtKind::Warp)).transpose()?.unwrap_or_default();
+            if warp_xml.len() > 1 { return Err(anyhow!("text-box contains multiple opaque WordArt warps")); }
+            let opaque_effect_xml = e.attr("art-effects-xml").map(|value|decode_xml_list(value,OpaqueWordArtKind::Effect)).transpose()?.unwrap_or_default();
+            let opaque_empty_effect_runs=e.attr("art-empty-effect-runs").map(|value|decode_xml_list(value,OpaqueWordArtKind::EffectSet)).transpose()?.unwrap_or_default();
+            let emit_native_empty_effects=e.attr("art-native-empty-effects")==Some("true");
             let t = crate::model::TextBox {
                 shape: crate::model::BoxShape::of(e.attr("shape").unwrap_or("rect")),
                 w: e.attr("width").and_then(parse_px),
@@ -401,8 +533,8 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
                 stroke: e.attr("stroke").map(|s| ColorName(s.into())),
                 stroke_w: e.attr("stroke-width").and_then(parse_px).unwrap_or(1.),
                 wrap: wrap_of(e.attr("wrap")),
-                word_art: e.attr("art-fill").map(|fill| WordArt {
-                    fill: ColorName(fill.into()),
+                word_art: (e.attr("art-fill").is_some() || e.attr("art-style-present").is_some() || !warp_xml.is_empty() || !opaque_effect_xml.is_empty() || !opaque_empty_effect_runs.is_empty() || emit_native_empty_effects).then(|| WordArt {
+                    fill: ColorName(e.attr("art-fill").unwrap_or("blue").into()),
                     outline: e.attr("art-outline").map(|s| ColorName(s.into())),
                     outline_width: e.attr("art-outline-width").and_then(parse_px).unwrap_or(1.),
                     shadow: e.attr("art-shadow") == Some("true"),
@@ -413,16 +545,21 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
                     warp_shift:e.attr("art-warp-shift").and_then(parse_px).unwrap_or(0.),
                     glow:e.attr("art-glow").map(|s|ColorName(s.into())),
                     reflection:e.attr("art-reflection")==Some("true"),
+                    style_present:e.attr("art-style-present")!=Some("false"),
+                    opaque_warp_xml:warp_xml.first().cloned(),
+                    opaque_effect_xml,
+                    opaque_empty_effect_runs,
+                    emit_native_empty_effects,
                 }),
             };
-            Block::new(BlockKind::TextBox(t), inline_text(&e.children))
+            Block::new(BlockKind::TextBox(t), inline_text(&e.children)?)
         }
         "source" => Block::new(BlockKind::File(file_of(e, FileView::Card)), RichText::default()),
         "figure" if figure_source(e).is_some() => {
             let view = if e.attr("view-type").is_some_and(|v| v.eq_ignore_ascii_case("preview")) { FileView::Preview } else { FileView::Card };
             Block::new(BlockKind::File(file_of(figure_source(e).unwrap_or(e), view)), RichText::default())
         }
-        _ if is_inline_object(name) => Block::new(BlockKind::Text, inline_text(std::slice::from_ref(&Node::El(e.clone())))),
+        _ if is_inline_object(name) => Block::new(BlockKind::Text, inline_text(std::slice::from_ref(&Node::El(e.clone())))?),
         _ => Block::new(BlockKind::Raw { tag: e.name.clone(), xml: serialize_el(e) }, RichText::default()),
     };
     block.align = parse_align(e);
@@ -454,7 +591,7 @@ fn non_empty(mut v: Vec<Block>) -> Vec<Block> {
 fn parse_li(li: &Element, ordered: bool) -> Result<Block> {
     let (inline, mut nested) = split_inline_and_blocks(&li.children)?;
     // A <li> whose only content is a <p> uses the paragraph's text.
-    let mut text = inline_text(&inline);
+    let mut text = inline_text(&inline)?;
     if text.is_empty()
         && let Some(first) = nested.first()
         && matches!(first.kind, BlockKind::Text)
@@ -684,13 +821,13 @@ pub fn to_inline(kind: InlineKind) -> Inline {
     };
     // Read back, so that both halves are exactly what a reload will give.
     match parse_dom(&xml).ok().and_then(|n| n.into_iter().next()) {
-        Some(Node::El(e)) => inline_of(&e),
+        Some(Node::El(e)) => match inline_of(&e) { Ok(inline) => inline, Err(_) => Inline { kind, xml } },
         _ => Inline { kind, xml },
     }
 }
 
 /// An inline element read from a file: kept verbatim, understood if we can.
-fn inline_of(e: &Element) -> Inline {
+fn inline_of(e: &Element) -> Result<Inline> {
     let kind = match e.name.as_str() {
         "latex" => Some(InlineKind::Equation(code_text(&e.children))),
         // The attachment, as a card (its view once turned back into a block).
@@ -702,7 +839,7 @@ fn inline_of(e: &Element) -> Inline {
                 _ => ButtonAction::OpenLink,
             };
             Some(InlineKind::Button(InlineButton {
-                text: inline_text(&e.children).plain_text(),
+                text: inline_text(&e.children)?.plain_text(),
                 action,
                 src: e.attr("src").unwrap_or_default().to_string(),
                 color: e.attr("background-color").unwrap_or(BUTTON_DEFAULT_COLOR).to_string(),
@@ -715,11 +852,11 @@ fn inline_of(e: &Element) -> Inline {
         // <footnote>…rich…</footnote>: imported docx notes keep their raw
         // w: XML (Other); ours and edited notes are inline text.
         "footnote" | "endnote" if !e.children.iter().any(|n| matches!(n, Node::El(c) if c.name.starts_with("w:"))) => {
-            Some(InlineKind::Note(crate::model::NoteBody { end: e.name == "endnote", body: inline_text(&e.children) }))
+            Some(InlineKind::Note(crate::model::NoteBody { end: e.name == "endnote", body: inline_text(&e.children)? }))
         }
         _ => None,
     };
-    Inline { kind: kind.unwrap_or_else(|| InlineKind::Other { tag: e.name.clone() }), xml: serialize_el(e) }
+    Ok(Inline { kind: kind.unwrap_or_else(|| InlineKind::Other { tag: e.name.clone() }), xml: serialize_el(e) })
 }
 
 fn reminder_of(e: &Element) -> Option<InlineReminder> {
@@ -758,13 +895,13 @@ fn code_text(nodes: &[Node]) -> String {
     s
 }
 
-fn inline_text(nodes: &[Node]) -> RichText {
+fn inline_text(nodes: &[Node]) -> Result<RichText> {
     let mut out = RichText::default();
-    walk_inline(nodes, &Marks::default(), &mut out);
-    out
+    walk_inline(nodes, &Marks::default(), &mut out)?;
+    Ok(out)
 }
 
-fn walk_inline(nodes: &[Node], marks: &Marks, out: &mut RichText) {
+fn walk_inline(nodes: &[Node], marks: &Marks, out: &mut RichText) -> Result<()> {
     for n in nodes {
         match n {
             Node::Text(t) => {
@@ -824,6 +961,7 @@ fn walk_inline(nodes: &[Node], marks: &Marks, out: &mut RichText) {
                                 });
                             }
                         }
+                        if let Some(value)=e.attr("wordart-effects") {m.word_art_effect_xml=Some(decode_xml_list(value,OpaqueWordArtKind::Effect)?);}
                     }
                     // <comment id="c1">…</comment>: a 批注 anchor around text.
                     // Only `id` marks the run; the note body lives in the
@@ -834,15 +972,16 @@ fn walk_inline(nodes: &[Node], marks: &Marks, out: &mut RichText) {
                     _ => {
                         // Inline objects (equations, mentions, ...) are one U+FFFC
                         // each, carrying their element verbatim.
-                        m.inline = Some(inline_of(e));
+                        m.inline = Some(inline_of(e)?);
                         out.push("\u{fffc}", m);
                         continue;
                     }
                 }
-                walk_inline(&e.children, &m, out);
+                walk_inline(&e.children, &m, out)?;
             }
         }
     }
+    Ok(())
 }
 
 fn trim_rich(t: &mut RichText) {
@@ -963,7 +1102,7 @@ fn parse_px(v: &str) -> Option<f32> {
 }
 
 fn validate_wordart_attributes(e: &Element) -> Result<()> {
-    const ATTRS: [&str; 11] = ["art-fill", "art-outline", "art-outline-width", "art-shadow", "art-size", "art-gradient", "art-warp", "art-warp-amount", "art-warp-shift", "art-glow", "art-reflection"];
+    const ATTRS: [&str; 16] = ["art-fill", "art-outline", "art-outline-width", "art-shadow", "art-size", "art-gradient", "art-warp", "art-warp-amount", "art-warp-shift", "art-glow", "art-reflection", "art-warp-xml", "art-effects-xml", "art-empty-effect-runs", "art-style-present", "art-native-empty-effects"];
     fn number(e: &Element, name: &str, min: f32, max: f32) -> Result<Option<f32>> {
         let Some(raw) = e.attr(name) else { return Ok(None); };
         let value = parse_px(raw).filter(|value| value.is_finite() && *value >= min && *value <= max)
@@ -982,7 +1121,7 @@ fn validate_wordart_attributes(e: &Element) -> Result<()> {
             return Err(anyhow!("不支持的艺术字属性 / Unsupported WordArt attribute: {name}"));
         }
     }
-    if !art_attrs.is_empty() && e.attr("art-fill").is_none() {
+    if art_attrs.iter().any(|(name, _)| !matches!(name.as_str(), "art-warp-xml" | "art-effects-xml" | "art-empty-effect-runs" | "art-style-present" | "art-native-empty-effects")) && e.attr("art-fill").is_none() {
         return Err(anyhow!("艺术字属性缺少 art-fill / WordArt attributes require art-fill"));
     }
     for name in ["art-fill", "art-outline", "art-gradient", "art-glow"] {
@@ -998,7 +1137,7 @@ fn validate_wordart_attributes(e: &Element) -> Result<()> {
             return Err(anyhow!("未知艺术字变形 / Unknown WordArt warp: {warp}"));
         }
     }
-    for name in ["art-shadow", "art-reflection"] {
+    for name in ["art-shadow", "art-reflection", "art-style-present", "art-native-empty-effects"] {
         if e.attr(name).is_some_and(|value| !matches!(value, "true" | "false")) {
             return Err(anyhow!("艺术字布尔属性无效 / Invalid WordArt boolean attribute: {name}"));
         }
@@ -1316,6 +1455,11 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 if art.warp_shift!=0. {s.push_str(&format!(" art-warp-shift=\"{}\"",art.warp_shift));}
                 if let Some(c)=&art.glow {s.push_str(&format!(" art-glow=\"{}\"",esc_attr(&c.0)));}
                 if art.reflection {s.push_str(" art-reflection=\"true\"");}
+                if !art.style_present {s.push_str(" art-style-present=\"false\"");}
+                if let Some(xml) = &art.opaque_warp_xml { s.push_str(&format!(" art-warp-xml=\"{}\"", encode_xml_list(std::slice::from_ref(xml)))); }
+                if !art.opaque_effect_xml.is_empty() { s.push_str(&format!(" art-effects-xml=\"{}\"", encode_xml_list(&art.opaque_effect_xml))); }
+                if !art.opaque_empty_effect_runs.is_empty() { s.push_str(&format!(" art-empty-effect-runs=\"{}\"", encode_xml_list(&art.opaque_empty_effect_runs))); }
+                if art.emit_native_empty_effects { s.push_str(" art-native-empty-effects=\"true\""); }
             }
             s.push('>');
             write_inline(&b.text, s);
@@ -1433,7 +1577,7 @@ fn wrappers(m: &Marks) -> Vec<(String, &'static str)> {
     if let Some(id) = &m.comment {
         w.push((format!("<comment id=\"{}\">", esc_attr(id)), "</comment>"));
     }
-    if m.text_color.is_some() || m.bg_color.is_some() || m.size.is_some() || m.font.is_some() || m.color_hex.is_some() || m.vert.is_some() || m.tracked.is_some() {
+    if m.text_color.is_some() || m.bg_color.is_some() || m.size.is_some() || m.font.is_some() || m.color_hex.is_some() || m.vert.is_some() || m.tracked.is_some() || m.word_art_effect_xml.is_some() {
         let mut open = "<span".to_string();
         if let Some(c) = &m.text_color {
             open.push_str(&format!(" text-color=\"{}\"", esc_attr(&c.0)));
@@ -1468,6 +1612,7 @@ fn wrappers(m: &Marks) -> Vec<(String, &'static str)> {
                 open.push_str(&format!(" track-date=\"{}\"", esc_attr(&t.date)));
             }
         }
+        if let Some(effects)=&m.word_art_effect_xml {open.push_str(&format!(" wordart-effects=\"{}\"",encode_xml_list(effects)));}
         open.push('>');
         w.push((open, "</span>"));
     }
@@ -2014,6 +2159,52 @@ mod tests {
         let plain = parse("<title>T</title>\n<p>x</p>\n").unwrap();
         assert!(plain.blocks[0].para.is_default());
         assert_eq!(serialize(&plain), "<title>T</title>\n<p>x</p>\n");
+    }
+
+    #[test]
+    fn opaque_wordart_xml_rejects_malformed_dtd_and_namespace_spoofing() {
+        use base64::Engine as _;
+        let encode=|fragment:&str|base64::engine::general_purpose::STANDARD.encode(fragment.as_bytes());
+        let document=|fragment:&str|format!("<text-box art-fill=\"blue\" art-warp-xml=\"{}\">x</text-box>",encode(fragment));
+        let valid="<a:prstTxWarp xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" prst=\"textNoShape\"/>";
+        parse(&document(valid)).unwrap_or_else(|error|panic!("valid fragment rejected: {error:#}"));
+        for fragment in [
+            "<a:prstTxWarp xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" prst=\"textNoShape\">",
+            "<a:prstTxWarp/>",
+            "<a:prstTxWarp xmlns:a=\"urn:spoof\"/>",
+            "<x:prstTxWarp xmlns:x=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>",
+            "<w14:scene3d xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\"/>",
+            "<!DOCTYPE a:prstTxWarp [<!ENTITY x \"payload\">]><a:prstTxWarp xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>",
+            "<a:prstTxWarp xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" a:val=\"&bogus;\"/>",
+            "<a:prstTxWarp xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:ext uri=\"x\">&bogus;</a:ext></a:prstTxWarp>",
+            "<a:prstTxWarp xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:x=\"urn:x\" xmlns:y=\"urn:x\" x:v=\"1\" y:v=\"2\"/>",
+        ] {assert!(parse(&document(fragment)).is_err(),"accepted {fragment}");}
+        let raw=parse("<unknown art-warp-xml=\"not-base64\"><span wordart-effects=\"also-not-base64\">x</span></unknown>").expect("Raw XML attributes are not modeled WordArt");
+        assert!(matches!(&raw.blocks[0].kind,BlockKind::Raw{xml,..} if xml.contains("not-base64")));
+        assert!(parse("<text-box><span wordart-effects=\"not-base64\">x</span></text-box>").is_err());
+        let effect=base64::engine::general_purpose::STANDARD.encode(b"<a:prstTxWarp xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>");
+        assert!(parse(&format!("<text-box><span wordart-effects=\"{effect}\">x</span></text-box>")).is_err());
+    }
+
+    #[test]
+    fn opaque_wordart_spans_validate_only_in_modeled_inline_contexts() {
+        use base64::Engine as _;
+        let raw="<w14:scene3d xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\"/>";
+        let effect=base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+        let expected=vec![raw.to_string()];
+        let footnote=parse(&format!("<p><footnote><span wordart-effects=\"{effect}\">note</span></footnote></p>")).unwrap();
+        let note=footnote.blocks[0].text.runs.iter().find_map(|run|match run.marks.inline.as_ref().map(|inline|&inline.kind){Some(InlineKind::Note(note))=>Some(note),_=>None}).unwrap();
+        assert_eq!(note.body.text,"note");
+        assert!(note.body.runs.iter().all(|run|run.marks.word_art_effect_xml.as_ref()==Some(&expected)));
+
+        let nested=parse(&format!("<p><span wordart-effects=\"{effect}\">outer<span>inner</span></span></p>")).unwrap();
+        assert!(nested.blocks[0].text.runs.iter().all(|run|run.marks.word_art_effect_xml.as_ref()==Some(&expected)));
+        assert!(parse("<callout><p><span wordart-effects=\"bad\">x</span></p></callout>").is_err());
+
+        let raw_inline=parse("<p><unknown><span wordart-effects=\"bad\">x</span></unknown></p>").expect("unknown inline XML stays raw");
+        let once=serialize(&raw_inline);
+        assert!(once.contains("<unknown><span wordart-effects=\"bad\">x</span></unknown>"));
+        assert_eq!(serialize(&parse(&once).unwrap()),once);
     }
 
 }

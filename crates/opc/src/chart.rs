@@ -455,8 +455,262 @@ fn validate_combo_axis(axis: &StrictNode, name: &str, expected_id: u32, cross_id
     Some(())
 }
 
+type NamespaceScope=BTreeMap<String,String>;
+const OFFICE_CHART_EXT_NS:&str="http://schemas.microsoft.com/office/drawing/2012/chart";
+
+fn resolved_element(text:&str,node:&Node,inherited:&NamespaceScope)->Option<(NamespaceScope,String)> {
+    let mut scope=inherited.clone();let mut declarations=HashSet::new();
+    for (name,value) in &node.attrs {
+        let prefix=if name=="xmlns" {Some("")} else {name.strip_prefix("xmlns:")};
+        let Some(prefix)=prefix else {continue};
+        if !declarations.insert(prefix.to_string()) {return None;}
+        let expected=match prefix {"c"=>Some(CHART_NS),"a"=>Some(DRAWING_NS),"c15"=>Some(OFFICE_CHART_EXT_NS),"xml"=>Some("http://www.w3.org/XML/1998/namespace"),"xmlns"=>return None,_=>None};
+        if expected.is_some_and(|expected|expected!=value){return None;}
+        scope.insert(prefix.to_string(),value.clone());
+    }
+    let raw=text.get(node.span.0..node.span.1)?.strip_prefix('<')?;
+    let qname=raw.split(|ch:char|ch.is_ascii_whitespace()||matches!(ch,'/'|'>')).next()?;
+    let (prefix,local)=qname.split_once(':').unwrap_or(("",qname));
+    if local!=node.name||prefix=="xmlns" {return None;}
+    let namespace=if prefix=="xml" {"http://www.w3.org/XML/1998/namespace".to_string()}else{scope.get(prefix).cloned().unwrap_or_default()};
+    if !prefix.is_empty()&&!scope.contains_key(prefix) {return None;}
+    if (prefix=="c"&&namespace!=CHART_NS)||(prefix=="a"&&namespace!=DRAWING_NS)||(prefix=="c15"&&namespace!=OFFICE_CHART_EXT_NS) {return None;}
+    Some((scope,namespace))
+}
+
+fn validate_namespace_tree(text:&str,node:&Node,inherited:&NamespaceScope)->Option<()> {
+    let (scope,_)=resolved_element(text,node,inherited)?;
+    for child in &node.children {validate_namespace_tree(text,child,&scope)?;}
+    Some(())
+}
+
+fn node_text_is_whitespace(node:&Node)->bool {node.text.trim().is_empty()}
+fn node_attrs_are(node:&Node,allowed:&[&str])->bool {
+    let mut seen=HashSet::new();node.attrs.iter().all(|(name,_)|allowed.contains(&name.as_str())&&seen.insert(name.as_str()))
+}
+fn child_count(node:&Node,name:&str)->usize {node.children.iter().filter(|child|child.name==name).count()}
+fn children_are(node:&Node,allowed:&[&str])->bool {node.children.iter().all(|child|allowed.contains(&child.name.as_str()))}
+
+fn safe_style_node(text:&str,node:&Node,inherited:&NamespaceScope)->bool {
+    let Some((scope,namespace))=resolved_element(text,node,inherited) else {return false;};
+    if !node_text_is_whitespace(node) {return false;}
+    match (namespace.as_str(),node.name.as_str()) {
+        (CHART_NS,"spPr")=>node.attrs.is_empty()&&children_are(node,&["solidFill","noFill","ln"])
+            &&child_count(node,"solidFill")<=1&&child_count(node,"noFill")<=1&&child_count(node,"ln")<=1
+            &&!(child_count(node,"solidFill")>0&&child_count(node,"noFill")>0)
+            &&node.children.iter().all(|child|safe_style_node(text,child,&scope)),
+        (DRAWING_NS,"solidFill")=>node.attrs.is_empty()&&node.children.len()==1&&node.children[0].name=="srgbClr"&&safe_style_node(text,&node.children[0],&scope),
+        (DRAWING_NS,"srgbClr")=>node_attrs_are(node,&["val"])&&node.children.is_empty()&&node.attr("val").is_some_and(|value|value.len()==6&&u32::from_str_radix(value,16).is_ok()),
+        (DRAWING_NS,"noFill"|"round")=>node.attrs.is_empty()&&node.children.is_empty(),
+        (DRAWING_NS,"ln")=>node_attrs_are(node,&["w"])&&node.attr("w").is_none_or(|value|value.parse::<u32>().is_ok())
+            &&children_are(node,&["solidFill","noFill","round"])&&child_count(node,"solidFill")<=1&&child_count(node,"noFill")<=1&&child_count(node,"round")<=1
+            &&!(child_count(node,"solidFill")>0&&child_count(node,"noFill")>0)
+            &&node.children.iter().all(|child|safe_style_node(text,child,&scope)),
+        _=>false,
+    }
+}
+
+fn valid_text_style_attrs(node:&Node)->bool {
+    node.attrs.iter().all(|(name,value)|match name.as_str() {
+        "b"|"i"=>matches!(value.as_str(),"0"|"1"),
+        "sz"=>value.parse::<u32>().ok().is_some_and(|value|(1..=400_000).contains(&value)),
+        "spc"|"baseline"=>value.parse::<i32>().ok().is_some_and(|value|(-400_000..=400_000).contains(&value)),
+        "strike"=>matches!(value.as_str(),"noStrike"|"sngStrike"|"dblStrike"),
+        "lang"=>!value.is_empty(),
+        "u"=>matches!(value.as_str(),"none"|"sng"|"dbl"|"heavy"|"words"|"dotted"|"dash"|"dotDash"|"dotDotDash"|"wavy"),
+        "cap"=>matches!(value.as_str(),"none"|"small"|"all"),
+        _=>false,
+    })
+}
+
+fn safe_text_style(text:&str,node:&Node,inherited:&NamespaceScope)->bool {
+    let Some((scope,namespace))=resolved_element(text,node,inherited) else {return false;};
+    let empty=node_text_is_whitespace(node);
+    match (namespace.as_str(),node.name.as_str()) {
+        (CHART_NS,"rich"|"txPr")=>node.attrs.is_empty()&&empty&&children_are(node,&["bodyPr","lstStyle","p"])
+            &&child_count(node,"bodyPr")==1&&child_count(node,"lstStyle")==1&&child_count(node,"p")==1
+            &&node.children.iter().all(|child|safe_text_style(text,child,&scope)),
+        (DRAWING_NS,"bodyPr")=>node_attrs_are(node,&["rot","wrap"])&&node.children.is_empty()&&empty
+            &&node.attr("rot").is_none_or(|value|value.parse::<i32>().is_ok_and(|value|(-21_600_000..=21_600_000).contains(&value)))
+            &&node.attr("wrap").is_none_or(|value|matches!(value,"square"|"none")),
+        (DRAWING_NS,"lstStyle")=>node.attrs.is_empty()&&node.children.is_empty()&&empty,
+        (DRAWING_NS,"p")=>node.attrs.is_empty()&&empty&&children_are(node,&["pPr","r","endParaRPr"])
+            &&child_count(node,"pPr")<=1&&child_count(node,"endParaRPr")<=1&&!node.children.is_empty()
+            &&node.children.iter().all(|child|safe_text_style(text,child,&scope)),
+        (DRAWING_NS,"pPr")=>node.attrs.is_empty()&&empty&&children_are(node,&["defRPr"])&&child_count(node,"defRPr")<=1
+            &&node.children.iter().all(|child|safe_text_style(text,child,&scope)),
+        (DRAWING_NS,"r")=>node.attrs.is_empty()&&empty&&children_are(node,&["rPr","t"])&&child_count(node,"rPr")<=1&&child_count(node,"t")==1
+            &&node.children.iter().all(|child|safe_text_style(text,child,&scope)),
+        (DRAWING_NS,"rPr"|"defRPr"|"endParaRPr")=>valid_text_style_attrs(node)&&empty&&children_are(node,&["solidFill","latin","ea"])
+            &&child_count(node,"solidFill")<=1&&child_count(node,"latin")<=1&&child_count(node,"ea")<=1
+            &&node.children.iter().all(|child|safe_text_style(text,child,&scope)),
+        (DRAWING_NS,"t")=>node.attrs.is_empty()&&node.children.is_empty(),
+        (DRAWING_NS,"solidFill")=>safe_style_node(text,node,inherited),
+        (DRAWING_NS,"latin"|"ea")=>node_attrs_are(node,&["typeface"])&&node.attr("typeface").is_some_and(|value|!value.is_empty())&&node.children.is_empty()&&empty,
+        _=>false,
+    }
+}
+
+fn safe_data_label_extension(text:&str,node:&Node,inherited:&NamespaceScope)->bool {
+    let Some((scope,namespace))=resolved_element(text,node,inherited) else {return false;};
+    if namespace!=CHART_NS||node.name!="extLst"||!node.attrs.is_empty()||!node_text_is_whitespace(node)||node.children.len()!=1{return false;}
+    let ext=&node.children[0];let Some((ext_scope,ext_namespace))=resolved_element(text,ext,&scope) else {return false;};
+    if ext_namespace!=CHART_NS||ext.name!="ext"||!node_text_is_whitespace(ext)||ext.children.len()!=1
+        ||!node_attrs_are(ext,&["uri","xmlns:c15"])||ext.attr("uri")!=Some("{CE6537A1-D6FC-4f65-9D91-7224C49458BB}")
+        ||ext.attrs.iter().find(|(name,_)|name=="xmlns:c15").is_none_or(|(_,value)|value!=OFFICE_CHART_EXT_NS) {return false;}
+    let entry=&ext.children[0];let Some((_,entry_namespace))=resolved_element(text,entry,&ext_scope) else {return false;};
+    entry_namespace==OFFICE_CHART_EXT_NS&&entry.name=="showLeaderLines"&&node_attrs_are(entry,&["val"])
+        &&entry.attr("val")==Some("1")&&entry.children.is_empty()&&node_text_is_whitespace(entry)
+}
+
+fn hidden_data_labels(text:&str,node:&Node,inherited:&NamespaceScope)->bool {
+    let Some((scope,namespace))=resolved_element(text,node,inherited) else {return false;};
+    let flags=["showLegendKey","showVal","showCatName","showSerName","showPercent"];
+    if namespace!=CHART_NS||node.name!="dLbls"||!node.attrs.is_empty()||!node_text_is_whitespace(node)||!children_are(node,&["txPr","dLblPos","showLegendKey","showVal","showCatName","showSerName","showPercent","separator","showLeaderLines","extLst"]){return false;}
+    if flags.iter().any(|flag|child_count(node,flag)!=1){return false;}
+    if ["txPr","dLblPos","separator","showLeaderLines","extLst"].iter().any(|name|child_count(node,name)>1){return false;}
+    node.children.iter().all(|child|{
+        let Some((_,child_namespace))=resolved_element(text,child,&scope) else {return false;};
+        if child_namespace!=CHART_NS||!node_text_is_whitespace(child){return false;}
+        match child.name.as_str() {
+            "txPr"=>safe_text_style(text,child,&scope),
+            "dLblPos"=>node_attrs_are(child,&["val"])&&matches!(child.attr("val"),Some("bestFit"|"b"|"ctr"|"inBase"|"inEnd"|"l"|"outEnd"|"r"|"t"))&&child.children.is_empty(),
+            "separator"=>child.attrs.is_empty()&&child.children.is_empty()&&child.text==" ",
+            "showLeaderLines"=>node_attrs_are(child,&["val"])&&child.attr("val")==Some("1")&&child.children.is_empty(),
+            name if flags.contains(&name)=>node_attrs_are(child,&["val"])&&child.attr("val")==Some("0")&&child.children.is_empty(),
+            "extLst"=>safe_data_label_extension(text,child,&scope),
+            _=>false,
+        }
+    })
+}
+
+fn parent_is(path:&[(String,String)],namespace:&str,names:&[&str])->bool {
+    path.last().is_some_and(|(parent_namespace,name)|parent_namespace==namespace&&names.contains(&name.as_str()))
+}
+
+fn ancestor_is(path:&[(String,String)],namespace:&str,name:&str)->bool {
+    path.iter().any(|(parent_namespace,parent_name)|parent_namespace==namespace&&parent_name==name)
+}
+
+fn legal_style_location(namespace:&str,name:&str,path:&[(String,String)])->bool {
+    match (namespace,name) {
+        (CHART_NS,"lang"|"roundedCorners")=>parent_is(path,CHART_NS,&["chartSpace"]),
+        (CHART_NS,"autoTitleDeleted")=>parent_is(path,CHART_NS,&["chart"]),
+        (CHART_NS,"rich")=>parent_is(path,CHART_NS,&["tx"]),
+        (CHART_NS,"overlay")=>parent_is(path,CHART_NS,&["title","legend"]),
+        (CHART_NS,"varyColors")=>parent_is(path,CHART_NS,&["barChart","lineChart"]),
+        (CHART_NS,"gapWidth"|"overlap")=>parent_is(path,CHART_NS,&["barChart"]),
+        (CHART_NS,"marker")=>parent_is(path,CHART_NS,&["lineChart"]),
+        (CHART_NS,"smooth")=>parent_is(path,CHART_NS,&["ser"])&&ancestor_is(path,CHART_NS,"lineChart"),
+        (CHART_NS,"invertIfNegative")=>parent_is(path,CHART_NS,&["ser"])&&ancestor_is(path,CHART_NS,"barChart"),
+        (CHART_NS,"dLbls")=>parent_is(path,CHART_NS,&["ser"]),
+        (CHART_NS,"txPr")=>parent_is(path,CHART_NS,&["title","legend","catAx","valAx","dLbls"]),
+        (CHART_NS,"spPr")=>parent_is(path,CHART_NS,&["chartSpace","chart","title","legend","plotArea","barChart","lineChart","ser","catAx","valAx","majorGridlines","hiLowLines"]),
+        (CHART_NS,"hiLowLines")=>parent_is(path,CHART_NS,&["lineChart"]),
+        (CHART_NS,"majorGridlines")=>parent_is(path,CHART_NS,&["valAx"]),
+        (CHART_NS,"delete"|"numFmt"|"majorTickMark"|"minorTickMark"|"tickLblPos")=>parent_is(path,CHART_NS,&["catAx","valAx"]),
+        (CHART_NS,"auto"|"lblAlgn"|"lblOffset"|"noMultiLvlLbl")=>parent_is(path,CHART_NS,&["catAx"]),
+        (CHART_NS,"crossBetween")=>parent_is(path,CHART_NS,&["valAx"]),
+        (DRAWING_NS,"bodyPr"|"lstStyle"|"p")=>parent_is(path,CHART_NS,&["rich","txPr"]),
+        (DRAWING_NS,"pPr"|"r"|"endParaRPr")=>parent_is(path,DRAWING_NS,&["p"]),
+        (DRAWING_NS,"defRPr")=>parent_is(path,DRAWING_NS,&["pPr"]),
+        (DRAWING_NS,"rPr"|"t")=>parent_is(path,DRAWING_NS,&["r"]),
+        (DRAWING_NS,"solidFill")=>parent_is(path,CHART_NS,&["spPr"])||parent_is(path,DRAWING_NS,&["ln","rPr","defRPr","endParaRPr"]),
+        (DRAWING_NS,"srgbClr")=>parent_is(path,DRAWING_NS,&["solidFill"]),
+        (DRAWING_NS,"ln")=>parent_is(path,CHART_NS,&["spPr"]),
+        (DRAWING_NS,"noFill")=>parent_is(path,CHART_NS,&["spPr"])||parent_is(path,DRAWING_NS,&["ln"]),
+        (DRAWING_NS,"round")=>parent_is(path,DRAWING_NS,&["ln"]),
+        (DRAWING_NS,"latin"|"ea")=>parent_is(path,DRAWING_NS,&["rPr","defRPr","endParaRPr"]),
+        _=>false,
+    }
+}
+
+fn style_candidate(namespace:&str,name:&str)->bool {
+    match namespace {
+        CHART_NS=>matches!(name,"lang"|"roundedCorners"|"autoTitleDeleted"|"overlay"|"varyColors"|"gapWidth"|"overlap"|"marker"|"smooth"|"invertIfNegative"|"delete"|"noMultiLvlLbl"|"numFmt"|"majorTickMark"|"minorTickMark"|"tickLblPos"|"auto"|"lblAlgn"|"lblOffset"|"crossBetween"|"dLbls"|"txPr"|"spPr"|"hiLowLines"|"majorGridlines"|"rich"),
+        DRAWING_NS=>matches!(name,"bodyPr"|"lstStyle"|"p"|"pPr"|"defRPr"|"rPr"|"endParaRPr"|"r"|"t"|"solidFill"|"srgbClr"|"noFill"|"ln"|"round"|"latin"|"ea"),
+        _=>false,
+    }
+}
+
+fn singleton_style_node(namespace:&str,name:&str)->bool {
+    style_candidate(namespace,name)&&!matches!((namespace,name),(DRAWING_NS,"p")|(DRAWING_NS,"r"))
+}
+
+fn simple_style_leaf(node:&Node,allowed:&[&str],valid:impl FnOnce(&str)->bool)->bool {
+    node_attrs_are(node,allowed)&&node.children.is_empty()&&node_text_is_whitespace(node)&&node.attr("val").is_some_and(valid)
+}
+
+fn strip_libreoffice_style(text:&str)->Option<String> {
+    let root=xml::parse(text)?;let (scope,namespace)=resolved_element(text,&root,&NamespaceScope::new())?;
+    if root.name!="chartSpace"||namespace!=CHART_NS||scope.get("c").map(String::as_str)!=Some(CHART_NS)||scope.get("a").map(String::as_str)!=Some(DRAWING_NS) {return None;}
+    validate_namespace_tree(text,&root,&NamespaceScope::new())?;
+    if !root.children.iter().any(|node|node.name=="lang"&&resolved_element(text,node,&scope).is_some_and(|(_,namespace)|namespace==CHART_NS)) {return None;}
+    fn collect(text:&str,node:&Node,inherited:&NamespaceScope,path:&mut Vec<(String,String)>,in_series:bool,in_rich:bool,edits:&mut Vec<(usize,usize)>)->Option<()> {
+        let (scope,namespace)=resolved_element(text,node,inherited)?;let name=node.name.as_str();
+        let candidate=style_candidate(&namespace,name);
+        if candidate&&!legal_style_location(&namespace,name,path){return None;}
+        let series=in_series||(namespace==CHART_NS&&name=="ser");
+        let rich=in_rich||(namespace==CHART_NS&&name=="rich");
+        if namespace==CHART_NS&&name=="rich"&&!safe_text_style(text,node,inherited){return None;}
+        if namespace==DRAWING_NS&&matches!(name,"p"|"r"|"t")&&!safe_text_style(text,node,inherited){return None;}
+        let removable=match (namespace.as_str(),name) {
+            (CHART_NS,"lang")=>simple_style_leaf(node,&["val"],|value|!value.is_empty()),
+            (CHART_NS,"roundedCorners"|"autoTitleDeleted"|"overlay"|"varyColors")=>simple_style_leaf(node,&["val"],|value|matches!(value,"0"|"1")),
+            (CHART_NS,"gapWidth")=>simple_style_leaf(node,&["val"],|value|value.parse::<u16>().ok().is_some_and(|value|value<=500)),
+            (CHART_NS,"overlap")=>simple_style_leaf(node,&["val"],|value|value.parse::<i16>().ok().is_some_and(|value|(-100..=100).contains(&value))),
+            (CHART_NS,"marker"|"smooth")=>simple_style_leaf(node,&["val"],|value|matches!(value,"0"|"1")),
+            (CHART_NS,"invertIfNegative"|"delete"|"noMultiLvlLbl")=>simple_style_leaf(node,&["val"],|value|value=="0"),
+            (CHART_NS,"numFmt")=>node_attrs_are(node,&["formatCode","sourceLinked"])&&node.attr("formatCode").is_some_and(|value|!value.is_empty())&&node.attr("sourceLinked").is_some_and(|value|matches!(value,"0"|"1"))&&node.children.is_empty()&&node_text_is_whitespace(node),
+            (CHART_NS,"majorTickMark"|"minorTickMark")=>simple_style_leaf(node,&["val"],|value|matches!(value,"none"|"inside"|"outside"|"cross")),
+            (CHART_NS,"tickLblPos")=>simple_style_leaf(node,&["val"],|value|matches!(value,"nextTo"|"high"|"low"|"none")),
+            (CHART_NS,"auto")=>simple_style_leaf(node,&["val"],|value|value=="1"),
+            (CHART_NS,"lblAlgn")=>simple_style_leaf(node,&["val"],|value|matches!(value,"ctr"|"l"|"r")),
+            (CHART_NS,"lblOffset")=>simple_style_leaf(node,&["val"],|value|value.parse::<u16>().ok().is_some_and(|value|value<=1000)),
+            (CHART_NS,"crossBetween")=>simple_style_leaf(node,&["val"],|value|matches!(value,"between"|"midCat")),
+            (CHART_NS,"dLbls")=>hidden_data_labels(text,node,inherited),
+            (CHART_NS,"txPr")=>safe_text_style(text,node,inherited),
+            (CHART_NS,"spPr")=>safe_style_node(text,node,inherited),
+            (CHART_NS,"hiLowLines"|"majorGridlines")=>node.attrs.is_empty()&&node_text_is_whitespace(node)&&node.children.len()==1&&node.children[0].name=="spPr"&&safe_style_node(text,&node.children[0],&scope),
+            (DRAWING_NS,"bodyPr"|"lstStyle"|"pPr"|"rPr"|"defRPr"|"endParaRPr")=>rich&&safe_text_style(text,node,inherited),
+            _=>false,
+        };
+        if namespace==CHART_NS&&matches!(name,"lang"|"roundedCorners"|"autoTitleDeleted"|"overlay"|"varyColors"|"gapWidth"|"overlap"|"marker"|"smooth"|"invertIfNegative"|"delete"|"noMultiLvlLbl"|"numFmt"|"majorTickMark"|"minorTickMark"|"tickLblPos"|"auto"|"lblAlgn"|"lblOffset"|"crossBetween"|"dLbls"|"txPr"|"hiLowLines"|"majorGridlines") {
+            if !removable{return None;}edits.push(node.span);return Some(());
+        }
+        if namespace==CHART_NS&&name=="spPr" {
+            if !removable{return None;}
+            if series {
+                let fill=node.children.iter().find(|child|child.name=="solidFill").and_then(|fill|fill.children.first()).and_then(|color|color.attr("val"));
+                if let Some(line)=node.children.iter().find(|child|child.name=="ln") {
+                    let stroke=line.children.iter().find(|child|child.name=="solidFill").and_then(|fill|fill.children.first()).and_then(|color|color.attr("val"));
+                    if fill.is_none()||fill!=stroke{return None;}
+                    edits.push(line.span);
+                }
+            } else {edits.push(node.span);return Some(());}
+        }
+        if namespace==DRAWING_NS&&matches!(name,"bodyPr"|"lstStyle"|"pPr"|"rPr"|"defRPr"|"endParaRPr")&&rich {
+            if !removable{return None;}edits.push(node.span);return Some(());
+        }
+        let mut seen=HashSet::new();
+        for child in &node.children {
+            let (_,child_namespace)=resolved_element(text,child,&scope)?;
+            if singleton_style_node(&child_namespace,&child.name)&&!seen.insert((child_namespace,child.name.clone())){return None;}
+        }
+        path.push((namespace.clone(),name.to_string()));
+        for child in &node.children {collect(text,child,&scope,path,series,rich,edits)?;}
+        path.pop();
+        Some(())
+    }
+    let mut edits=Vec::new();collect(text,&root,&NamespaceScope::new(),&mut Vec::new(),false,false,&mut edits)?;
+    edits.sort_by_key(|(start,_)|std::cmp::Reverse(*start));
+    let mut output=text.to_string();for (start,end) in edits {output.replace_range(start..end,"");}Some(output)
+}
+
 fn parse_combo(text: &str) -> Option<(Chart, Vec<usize>)> {
-    let root = parse_strict_xml(text)?;
+    let normalized=strip_libreoffice_style(text);
+    let source=normalized.as_deref().unwrap_or(text);
+    let root = parse_strict_xml(source)?;
     if root.namespace != CHART_NS || root.name != "chartSpace" || !root.attributes.is_empty() || !root.text.trim().is_empty() { return None; }
     if root.children.iter().any(|child| child.namespace != CHART_NS || child.name != "chart") { return None; }
     let chart_node = one_child(&root, CHART_NS, &["chart"])?;
@@ -546,6 +800,118 @@ pub fn global_series_order(text: &str) -> Option<Vec<usize>> {
     if plot.children.iter().filter(|node| node.name.ends_with("Chart")).count() > 1 { return parse_combo(text).map(|(_, order)| order); }
     let node = plot.children.iter().find(|node| matches!(node.name.as_str(), "barChart" | "lineChart" | "pieChart"))?;
     Some(node.children.iter().filter(|series| series.name == "ser").enumerate().map(|(index, _)| index).collect())
+}
+
+pub fn has_opaque_combo_styles(text:&str)->bool {
+    parse_combo(text).is_some()&&strip_libreoffice_style(text).is_some_and(|normalized|normalized!=text)
+}
+
+fn replace_attribute_value(text:&str,node:&Node,name:&str,value:&str)->Option<String> {
+    let raw=text.get(node.span.0..node.span.1)?;
+    let mut quote=None;let mut tag_end=None;
+    for (index,byte) in raw.bytes().enumerate() {
+        if let Some(current)=quote {if byte==current {quote=None;}}
+        else if matches!(byte,b'\''|b'"') {quote=Some(byte);}
+        else if byte==b'>' {tag_end=Some(index);break;}
+    }
+    let tag_end=tag_end?;let tag=&raw[..tag_end];let key=format!("{name}=");let at=tag.find(&key)?;
+    if at>0&&!tag.as_bytes()[at-1].is_ascii_whitespace(){return None;}
+    let quote=tag.as_bytes().get(at+key.len()).copied()?;if !matches!(quote,b'\''|b'"'){return None;}
+    let start=at+key.len()+1;let end=tag[start..].find(quote as char)?+start;
+    let mut changed=raw.to_string();changed.replace_range(start..end,value);Some(changed)
+}
+
+fn replace_node_text(text:&str,node:&Node,value:&str)->Option<String> {
+    let raw=text.get(node.span.0..node.span.1)?;let start=raw.find('>')?+1;let end=raw.rfind("</")?;
+    if end<start{return None;}let mut changed=raw.to_string();changed.replace_range(start..end,&esc(value));Some(changed)
+}
+
+fn find_nodes<'a>(node:&'a Node,name:&str,output:&mut Vec<&'a Node>) {
+    if node.name==name {output.push(node);}
+    for child in &node.children {find_nodes(child,name,output);}
+}
+
+fn cache_values<'a>(series:&'a Node,slot:&str,reference_name:&str,cache_name:&str)->Option<Vec<Option<&'a Node>>> {
+    let slot=series.child(slot)?;if slot.children.len()!=1{return None;}
+    let reference=&slot.children[0];if reference.name!=reference_name{return None;}
+    let caches=reference.children.iter().filter(|node|node.name==cache_name).collect::<Vec<_>>();
+    if caches.len()!=1{return None;}
+    let cache=caches[0];let counts=cache.children.iter().filter(|node|node.name=="ptCount").collect::<Vec<_>>();
+    if counts.len()!=1{return None;}
+    let count=counts[0].attr("val")?.parse::<usize>().ok()?;
+    if count>10_000{return None;}
+    let mut points=vec![None;count];
+    for point in cache.children.iter().filter(|node|node.name=="pt") {
+        let index=point.attr("idx")?.parse::<usize>().ok()?;if index>=count||points[index].is_some()||point.children.len()!=1||point.children[0].name!="v"{return None;}
+        points[index]=Some(&point.children[0]);
+    }
+    Some(points)
+}
+
+pub fn preserve_combo_properties(source:&str,target:&Chart)->Option<String> {
+    let original=supported_chart(source)?;
+    if original.kind!=ChartKind::Combo||target.kind!=ChartKind::Combo||original.series.len()!=target.series.len()||original.categories.len()!=target.categories.len(){return None;}
+    if original.categories.iter().zip(&target.categories).any(|(before,after)|before.is_empty()!=after.is_empty()){return None;}
+    if original.series.iter().zip(&target.series).any(|(before,after)|before.name!=after.name||before.values.len()!=after.values.len()||before.values.iter().zip(&after.values).any(|(before,after)|before.is_some()!=after.is_some())||before.category_formula!=after.category_formula||before.value_formula!=after.value_formula||before.plot!=after.plot){return None;}
+    let original_colors=if original.colors.iter().any(Option::is_some){original.colors.clone()}else{vec![None;original.series.len()]};
+    let target_colors=if target.colors.iter().any(Option::is_some){target.colors.clone()}else{vec![None;target.series.len()]};
+    if target_colors.len()>target.series.len(){return None;}
+    let root=xml::parse(source)?;let order=global_series_order(source)?;let plot=root.find("plotArea")?;
+    let physical:Vec<&Node>=plot.children.iter().filter(|node|node.name.ends_with("Chart")).flat_map(|group|group.children.iter().filter(|node|node.name=="ser")).collect();
+    if order.len()!=target.series.len()||physical.len()!=target.series.len(){return None;}
+    let mut edits:Vec<((usize,usize),String)>=Vec::new();
+    if original.title!=target.title {
+        let title=root.find("title")?;let mut text_nodes=Vec::new();find_nodes(title,"t",&mut text_nodes);
+        if text_nodes.is_empty(){return None;}
+        let weights=text_nodes.iter().map(|node|node.text.chars().count()).collect::<Vec<_>>();let total=weights.iter().sum::<usize>();let chars=target.title.chars().collect::<Vec<_>>();let mut cumulative=0;let mut start=0;
+        for (index,node) in text_nodes.iter().enumerate(){
+            cumulative+=weights[index];let end=if index+1==text_nodes.len()||total==0{chars.len()}else{(chars.len() as u128*cumulative as u128/total as u128) as usize};
+            let text=chars[start..end].iter().collect::<String>();start=end;edits.push((node.span,replace_node_text(source,node,&text)?));
+        }
+    }
+    if original.categories!=target.categories {
+        for series in &physical {
+            let category=series.child("cat")?;let reference=category.children.first()?;
+            let (reference_name,cache_name)=match reference.name.as_str() {"strRef"=>("strRef","strCache"),"numRef"=>("numRef","numCache"),_=>return None};
+            let points=cache_values(series,"cat",reference_name,cache_name)?;
+            if points.len()!=target.categories.len(){return None;}
+            for (node,value) in points.into_iter().zip(&target.categories) {
+                match (node,reference_name,value.is_empty()) {
+                    (Some(node),_,false)=>{
+                        let text=if cache_name=="numCache" {if value.is_empty(){String::new()}else{value.parse::<f64>().ok()?.to_string()}}else{value.clone()};
+                        edits.push((node.span,replace_node_text(source,node,&text)?));
+                    }
+                    (Some(_),_,true)|(None,_,true)=>(),
+                    _=>return None,
+                }
+            }
+        }
+    }
+    for (logical,physical_index) in order.iter().copied().enumerate() {
+        let before_values=&original.series[logical].values;let after_values=&target.series[logical].values;
+        if before_values!=after_values {
+            let points=cache_values(physical.get(physical_index)?,"val","numRef","numCache")?;
+            if points.len()!=after_values.len(){return None;}
+            for (node,value) in points.into_iter().zip(after_values) {
+                match (node,value) {
+                    (Some(node),Some(value)) if value.is_finite()=>edits.push((node.span,replace_node_text(source,node,&value.to_string())?)),
+                    (Some(_),None)=>(),
+                    (None,None)=>(),
+                    (None,Some(_))=>return None,
+                    (Some(_),Some(_))=>return None,
+                }
+            }
+        }
+        let before=original_colors.get(logical).copied().flatten();let after=target_colors.get(logical).copied().flatten();
+        if before==after {continue;}
+        let color=after?;
+        let series=physical.get(physical_index)?;let properties=series.child("spPr")?;let mut colors=Vec::new();find_nodes(properties,"srgbClr",&mut colors);
+        if colors.is_empty(){return None;}
+        for node in colors {edits.push((node.span,replace_attribute_value(source,node,"val",&format!("{color:06x}"))?));}
+    }
+    let mut output=source.to_string();edits.sort_by_key(|((start,_),_)|std::cmp::Reverse(*start));
+    for ((start,end),replacement) in edits {output.replace_range(start..end,&replacement);}
+    (supported_chart(&output).as_ref()==Some(target)).then_some(output)
 }
 
 #[cfg(test)]
@@ -695,6 +1061,35 @@ mod tests {
     }
 
     #[test]
+    fn combo_parser_keeps_rejecting_unmodeled_drawing_effects() {
+        let xml=combo_chart().to_xml();
+        let unsafe_style=xml.replace("</c:chartSpace>","<c:spPr><a:effectLst><a:outerShdw/></a:effectLst></c:spPr></c:chartSpace>");
+        assert!(Chart::parse(&unsafe_style).is_none());
+        let unsupported_plot=xml.replace("<c:lineChart>","<c:areaChart>").replace("</c:lineChart>","</c:areaChart>");
+        assert!(Chart::parse(&unsupported_plot).is_none());
+    }
+
+    #[test]
+    fn opaque_combo_detection_preserves_every_normalized_style_and_rejects_structure_edits() {
+        let chart=combo_chart();let canonical=chart.to_xml();
+        assert!(!has_opaque_combo_styles(&canonical));
+        let base=canonical.replace("<c:majorGridlines/>","");assert_eq!(Chart::parse(&base),Some(chart.clone()));
+        let with_lang=base.replace("<c:chart>","<c:lang val=\"en-US\"/><c:chart>");
+        let width=with_lang.replacen("<a:ln>","<a:ln w=\"25400\">",1);
+        let gap_width=with_lang.replacen("</c:ser><c:axId","</c:ser><c:gapWidth val=\"180\"/><c:axId",1);
+        let mut structural=chart.clone();structural.series[0].plot=Some(SeriesPlot::Line);assert!(structural.validate().is_ok());
+        assert_eq!(Chart::parse(&structural.to_xml()),Some(structural.clone()));
+        for (source,style) in [(width.as_str(),"w=\"25400\""),(gap_width.as_str(),"<c:gapWidth val=\"180\"/>")] {
+            assert_eq!(Chart::parse(source),Some(chart.clone()),"{style}");
+            assert!(has_opaque_combo_styles(source));
+            let mut edited=chart.clone();edited.title="Preserved style".into();
+            let preserved=preserve_combo_properties(source,&edited).expect("supported edits retain normalized styles");
+            assert!(preserved.contains(style));assert_eq!(Chart::parse(&preserved),Some(edited));
+            assert!(preserve_combo_properties(source,&structural).is_none());
+        }
+    }
+
+    #[test]
     fn combo_parser_rejects_rich_text_with_multiple_paragraphs() {
         let layouts: [&[&str]; 3] = [&["first", "second"], &["first", ""], &["first", "", "second"]];
         for paragraphs in layouts {
@@ -709,6 +1104,10 @@ mod tests {
         xml = xml.replace("</a:r></a:p>", "</a:r><a:r><a:t> &amp; costs</a:t></a:r></a:p>");
         let parsed = Chart::parse(&xml).expect("one rich title paragraph with multiple runs is supported");
         assert_eq!(parsed.title, "Income & costs");
+
+        let mut edited=Chart::parse(&xml).unwrap();edited.title="Longer new chart".into();let preserved=preserve_combo_properties(&xml,&edited).expect("multi-run title edits preserve run styles");
+        let preserved_root=xml::parse(&preserved).unwrap();let title=preserved_root.find("title").unwrap();let mut nodes=Vec::new();find_nodes(title,"t",&mut nodes);
+        assert_eq!(nodes.len(),2);assert_eq!(nodes.iter().map(|node|node.text.as_str()).collect::<String>(),"Longer new chart");assert_eq!(preserved[title.span.0..title.span.1].matches("<a:r>").count(),2);assert_eq!(Chart::parse(&preserved),Some(edited));
 
         let mut xml = rich_series_name(&combo_chart().to_xml(), &["Column"]);
         xml = xml.replace("</a:r></a:p>", "</a:r><a:r><a:t> one</a:t></a:r></a:p>");

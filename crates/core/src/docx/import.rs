@@ -824,7 +824,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     preflight_revisions(&z, &main, &doc_xml)?;
     preflight_wordart_namespaces(&doc_xml, &main, false)?;
     let document = parse_dom(&doc_xml).map_err(|e| ImportError::Malformed(format!("word/document.xml: {e}")))?;
-    let validated_wordart_warps = validate_wordart_dom(&document)?;
+    let (validated_wordart_warps,opaque_wordart_effect_runs) = validate_wordart_dom(&document)?;
     let rel_of = |kind: &str| z.rels(&main).into_iter().find(|r| r.short_kind() == kind).map(|r| r.target);
     let part = |kind: &str, fallback: &str| rel_of(kind).unwrap_or_else(|| fallback.into());
     let styles_name = part("styles", "word/styles.xml");
@@ -859,6 +859,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         style_nums: projection_style_nums,
         media: FxHashMap::default(),
         wordart_warps: validated_wordart_warps.clone(),
+        wordart_effect_runs: opaque_wordart_effect_runs.clone(),
         comments: comments(&comments_xml),
         footnotes: notes(&footnotes_xml),
         endnotes: notes(&endnotes_xml),
@@ -894,6 +895,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         style_nums,
         media,
         wordart_warps: validated_wordart_warps,
+        wordart_effect_runs: opaque_wordart_effect_runs,
         comments: comments(&comments_xml),
         footnotes: notes(&footnotes_xml),
         endnotes: notes(&endnotes_xml),
@@ -954,6 +956,9 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     // Second pass: assemble items into blocks (quote/code runs, captions,
     // todo markers, heading numbers, list nesting).
     let mut doc = assemble(&mut imp, items);
+    if document_has_opaque_wordart(&doc.blocks) {
+        imp.warnings.push("Foreign WordArt effects or warps were preserved, but their appearance may differ in rendering / 已保留外部艺术字效果或变形 XML，但渲染外观可能不同".into());
+    }
     doc.tracking.enabled = track_revisions(&settings_xml);
     doc.tracking.author = revision_author(&settings_xml).unwrap_or_else(|| TrackSettings::default().author);
     page.even_odd = imp.even_odd;
@@ -970,6 +975,14 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         doc.blocks.push(Block::text(""));
     }
     Ok(ImportDocx { doc, page, missing: imp.missing, warnings: imp.warnings, extra_sections })
+}
+
+fn document_has_opaque_wordart(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| {
+        let art = matches!(&block.kind, BlockKind::TextBox(textbox) if textbox.word_art.as_ref().is_some_and(|art| art.opaque_warp_xml.is_some() || !art.opaque_effect_xml.is_empty() || !art.opaque_empty_effect_runs.is_empty()));
+        let table_art=if let BlockKind::Table(table)=&block.kind {table.rows.iter().flatten().any(|cell|document_has_opaque_wordart(&cell.blocks))} else {false};
+        art || block.text.runs.iter().any(|run|run.marks.word_art_effect_xml.as_ref().is_some_and(|effects|!effects.is_empty())) || document_has_opaque_wordart(&block.children) || table_art
+    })
 }
 
 #[derive(Default)]
@@ -1177,6 +1190,7 @@ pub(crate) enum Node {
 pub(crate) struct El {
     pub(crate) name: String,
     namespace_uri: String,
+    namespace_scope: Vec<(String, String)>,
     pub(crate) attrs: Vec<(String, String)>,
     pub(crate) children: Vec<Node>,
 }
@@ -1261,13 +1275,24 @@ pub(crate) fn parse_dom(xml: &str) -> Result<Vec<Node>> {
     let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut stack: Vec<El> = vec![El { name: "#root".into(), ..Default::default() }];
+    let mut namespaces = vec![vec![("xml".into(), "http://www.w3.org/XML/1998/namespace".into())]];
     loop {
         match reader.read_event()? {
-            Event::Start(e) => stack.push(El { name: name_of(e.name().as_ref()), namespace_uri: namespace_of(&reader, e.name().as_ref()), attrs: attrs_of(&e)?, children: vec![] }),
-            Event::Empty(e) => stack.last_mut().unwrap().children.push(Node::El(El { name: name_of(e.name().as_ref()), namespace_uri: namespace_of(&reader, e.name().as_ref()), attrs: attrs_of(&e)?, children: vec![] })),
+            Event::Start(e) => {
+                let attrs = attrs_of(&e)?;
+                let scope = nested_namespaces(namespaces.last().unwrap(), &attrs);
+                namespaces.push(scope.clone());
+                stack.push(El { name: name_of(e.name().as_ref()), namespace_uri: namespace_of(&reader, e.name().as_ref()), namespace_scope: scope, attrs, children: vec![] });
+            }
+            Event::Empty(e) => {
+                let attrs = attrs_of(&e)?;
+                let scope = nested_namespaces(namespaces.last().unwrap(), &attrs);
+                stack.last_mut().unwrap().children.push(Node::El(El { name: name_of(e.name().as_ref()), namespace_uri: namespace_of(&reader, e.name().as_ref()), namespace_scope: scope, attrs, children: vec![] }));
+            }
             Event::End(_) => {
                 let el = stack.pop().ok_or_else(|| anyhow::anyhow!("unbalanced xml"))?;
                 stack.last_mut().ok_or_else(|| anyhow::anyhow!("unbalanced xml"))?.children.push(Node::El(el));
+                namespaces.pop();
             }
             Event::Text(t) => stack.last_mut().unwrap().children.push(Node::Text(t.unescape()?.into_owned())),
             Event::CData(t) => stack.last_mut().unwrap().children.push(Node::Text(String::from_utf8_lossy(&t.into_inner()).into_owned())),
@@ -1276,6 +1301,18 @@ pub(crate) fn parse_dom(xml: &str) -> Result<Vec<Node>> {
         }
     }
     Ok(stack.pop().unwrap_or_default().children)
+}
+
+fn nested_namespaces(parent: &[(String, String)], attrs: &[(String, String)]) -> Vec<(String, String)> {
+    let mut scope = parent.to_vec();
+    for (name, value) in attrs {
+        let prefix = if name == "xmlns" { Some("") } else { name.strip_prefix("xmlns:") };
+        if let Some(prefix) = prefix {
+            if let Some(binding) = scope.iter_mut().find(|(p, _)| p == prefix) { binding.1 = value.clone(); }
+            else { scope.push((prefix.to_string(), value.clone())); }
+        }
+    }
+    scope
 }
 
 fn namespace_of(reader: &NsReader<&[u8]>, raw: &[u8]) -> String {
@@ -1322,7 +1359,7 @@ struct WordArtNsFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ParsedWordArtWarp { kind: WordArtWarp, amount: Option<f32>, shift: f32 }
+struct ParsedWordArtWarp { kind: WordArtWarp, amount: Option<f32>, shift: f32, opaque: bool }
 
 fn unsupported_wordart(reason: &str) -> ImportError {
     ImportError::Unsupported(format!("艺术字内容无法由当前模型无损表示 / WordArt semantics are not representable by the current model: {reason}"))
@@ -1388,17 +1425,18 @@ fn inspect_wordart_start(event: &quick_xml::events::BytesStart<'_>, reader: &NsR
     let raw = event.name();
     let (resolution, local) = reader.resolve_element(raw);
     let (namespace, local, prefix) = resolved_qname(resolution, raw.as_ref(), local.as_ref())?;
+    let in_run_properties = stack.iter().any(|parent| parent.local == "rPr" && (parent.namespace == WORD_NS || parent.prefix == "w"));
+    let in_textbox = stack.iter().any(|parent| parent.local == "txbxContent" && (parent.namespace == WORD_NS || parent.prefix == "w"));
     let is_warp = local == "prstTxWarp" && (namespace == DRAWING_NS || prefix == "a");
     let is_custom_warp = local == "custTxWarp" && (namespace == DRAWING_NS || prefix == "a");
-    let is_effect = WORDART_EFFECTS.contains(&local.as_str()) && (namespace == W14_NS || prefix == "w14");
+    let is_effect = namespace == W14_NS && in_run_properties && !stack.last().is_some_and(|parent| parent.in_effect);
     let is_vml_textpath = local == "textpath" && (namespace == VML_NS || prefix == "v");
-    let in_run_properties = stack.iter().any(|parent| parent.local == "rPr" && (parent.namespace == WORD_NS || parent.prefix == "w"));
     let in_effect = stack.last().is_some_and(|parent| parent.in_effect) || is_effect;
     if is_warp && (namespace != DRAWING_NS || prefix != "a") {
         return Err(unsupported_wordart("DrawingML preset warp uses an alternate or rebound namespace prefix / DrawingML 预设变形使用了别名或重绑定的命名空间前缀"));
     }
-    if is_custom_warp {
-        return Err(unsupported_wordart("custom text warp / 不支持自定义文本变形"));
+    if is_custom_warp && (namespace != DRAWING_NS || prefix != "a") {
+        return Err(unsupported_wordart("DrawingML custom warp uses an alternate or rebound namespace prefix / DrawingML 自定义变形使用了别名或重绑定的命名空间前缀"));
     }
     if is_vml_textpath && (namespace != VML_NS || prefix != "v") {
         return Err(unsupported_wordart("VML textpath uses an alternate or rebound namespace prefix / VML textpath 使用了别名或重绑定的命名空间前缀"));
@@ -1409,14 +1447,11 @@ fn inspect_wordart_start(event: &quick_xml::events::BytesStart<'_>, reader: &NsR
         if namespace != W14_NS || prefix != "w14" {
             return Err(unsupported_wordart("W14 element uses an alternate or rebound namespace prefix / W14 元素使用了别名或重绑定的命名空间前缀"));
         }
-        if !W14_ELEMENTS.contains(&local.as_str()) {
-            return Err(unsupported_wordart("unknown W14 element / 未知 W14 元素"));
-        }
         if !is_effect && !stack.last().is_some_and(|parent| parent.in_effect) {
             return Err(unsupported_wordart("W14 effect child is outside a recognized effect tree / W14 效果子项位于已知效果树之外"));
         }
     }
-    let in_warp = stack.last().is_some_and(|parent| parent.in_warp) || is_warp;
+    let in_warp = stack.last().is_some_and(|parent| parent.in_warp) || is_warp || is_custom_warp;
     let element_namespace_mismatch = canonical_namespace(&prefix).is_some_and(|expected| expected != namespace)
         || canonical_prefix(&namespace).is_some_and(|expected| expected != prefix);
     let protected_hit = wordart_w14_element || in_warp || is_vml_textpath;
@@ -1467,7 +1502,9 @@ fn inspect_wordart_start(event: &quick_xml::events::BytesStart<'_>, reader: &NsR
             for path_frame in stack.iter().chain(std::iter::once(&frame)) {
                 if canonical_namespace(&path_frame.prefix).is_some_and(|expected| expected != path_frame.namespace)
                     || canonical_prefix(&path_frame.namespace).is_some_and(|expected| expected != path_frame.prefix)
-                    || !importer_path_element(&path_frame.namespace, &path_frame.local)
+                    || (!importer_path_element(&path_frame.namespace, &path_frame.local)
+                        && !(in_textbox && path_frame.namespace == W14_NS && path_frame.prefix == "w14" && path_frame.in_effect)
+                        && !(path_frame.namespace == DRAWING_NS && path_frame.prefix == "a" && path_frame.in_warp))
                 {
                     return Err(unsupported_wordart("WordArt is under an importer-incompatible namespace path / 艺术字位于导入器无法识别的命名空间路径下"));
                 }
@@ -1636,58 +1673,34 @@ fn parse_wordart_warp(el: &El) -> Result<ParsedWordArtWarp, ImportError> {
             _ => return Err(unsupported_wordart("unsupported warp guide name / 不支持的变形引导值名称")),
         }
     }
-    Ok(ParsedWordArtWarp { kind: warp, amount, shift })
+    Ok(ParsedWordArtWarp { kind: warp, amount, shift, opaque: false })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct EffectNode {
-    name: String,
-    attrs: Vec<(String, String)>,
-    children: Vec<EffectPart>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum EffectPart { Element(EffectNode), Text(String) }
-
-fn normalize_wordart_number(value: &str) -> Result<String, ImportError> {
-    let value = value.trim().parse::<f64>().map_err(|_| unsupported_wordart("invalid numeric WordArt effect value / 艺术字效果数值无效"))?;
-    if !value.is_finite() {
-        return Err(unsupported_wordart("non-finite WordArt effect value / 艺术字效果数值不是有限值"));
-    }
-    Ok(if value == 0. { "0".into() } else { value.to_string() })
-}
-
-fn effect_node(el: &El) -> Result<EffectNode, ImportError> {
-    let mut attrs = Vec::new();
-    for (name, value) in wordart_attrs(el) {
-        let local = name.rsplit(':').next().unwrap_or(name);
-        let value = if local == "val" && el.name == "w14:srgbClr" {
-            value.to_ascii_uppercase()
-        } else if matches!(local, "pos" | "ang" | "scaled" | "w" | "blurRad" | "dist" | "dir" | "sx" | "sy" | "stA" | "stPos" | "endA" | "endPos" | "fadeDir") || (local == "val" && el.name == "w14:alpha") {
-            normalize_wordart_number(value)?
-        } else {
-            value.to_string()
-        };
-        attrs.push((name.to_string(), value));
-    }
-    attrs.sort();
-    let mut children = Vec::new();
-    for child in &el.children {
-        match child {
-            Node::El(child) => children.push(EffectPart::Element(effect_node(child)?)),
-            Node::Text(text) if text.trim().is_empty() => (),
-            Node::Text(text) => children.push(EffectPart::Text(text.clone())),
-        }
-    }
-    Ok(EffectNode { name: el.name.clone(), attrs, children })
-}
-
-fn effect_children(el: &El) -> Result<Vec<EffectNode>, ImportError> {
-    el.children.iter().filter_map(Node::el).filter(|child| is_wordart_effect(&child.name)).map(effect_node).collect()
+fn parsed_or_opaque_wordart_warp(el: &El) -> ParsedWordArtWarp {
+    parse_wordart_warp(el).unwrap_or(ParsedWordArtWarp { kind: WordArtWarp::None, amount: None, shift: 0., opaque: true })
 }
 
 fn is_wordart_effect(name: &str) -> bool {
-    matches!(name, "w14:textFill" | "w14:textOutline" | "w14:shadow" | "w14:glow" | "w14:reflection")
+    name.strip_prefix("w14:").is_some_and(|local| WORDART_EFFECTS.contains(&local))
+}
+
+#[derive(Clone,Debug,PartialEq)]
+struct WordArtEffectNode { name:String, attrs:Vec<(String,String)>, children:Vec<WordArtEffectNode>, text:String }
+
+fn wordart_effect_node(el:&El)->WordArtEffectNode {
+    let mut attrs:Vec<_>=el.attrs.iter().filter(|(name,_)|name!="xmlns"&&!name.starts_with("xmlns:")).cloned().collect();attrs.sort();
+    let mut children=Vec::new();let mut text=String::new();
+    for child in &el.children {match child {Node::El(el)=>children.push(wordart_effect_node(el)),Node::Text(value) if !value.trim().is_empty()=>text.push_str(value),_=>()}}
+    WordArtEffectNode{name:el.name.clone(),attrs,children,text}
+}
+
+fn wordart_effects(rpr:&El)->Vec<WordArtEffectNode> {
+    rpr.children.iter().filter_map(Node::el).filter(|effect|effect.name.starts_with("w14:")).map(wordart_effect_node).collect()
+}
+
+fn expected_wordart_effects(art:&WordArt)->Vec<WordArtEffectNode> {
+    let Ok(nodes)=parse_dom(&super::word_art_props(art)) else {return Vec::new()};
+    nodes.iter().filter_map(Node::el).map(wordart_effect_node).collect()
 }
 
 fn wordart_runs<'a>(el: &'a El, out: &mut Vec<&'a El>) {
@@ -1725,20 +1738,14 @@ fn wordart_run_size(run: &El) -> Result<Option<u32>, ImportError> {
     Ok(Some(half_points))
 }
 
-fn validate_textbox_effects(content: &El, has_warp: bool) -> Result<(), ImportError> {
-    let Some(art) = word_art_of(content) else {
-        return if has_warp { Err(unsupported_wordart("warp without representable text fill/effects / 变形未包含可表示的文字填充或效果")) } else { Ok(()) };
+fn validate_textbox_effects(content: &El, _has_warp: bool, opaque_effect_runs:&mut HashSet<usize>) -> Result<(), ImportError> {
+    let Some(art)=word_art_of(content) else {
+        return Ok(());
     };
-    let expected_xml = format!(r#"<w:rPr xmlns:w14="{W14_NS}">{}</w:rPr>"#, super::word_art_props(&art));
-    let expected_dom = parse_dom(&expected_xml).map_err(|e| ImportError::Malformed(format!("generated WordArt effects: {e}")))?;
-    let expected_rpr = expected_dom.iter().find_map(Node::el).ok_or_else(|| ImportError::Malformed("generated WordArt effects have no root".into()))?;
-    let expected = effect_children(expected_rpr)?;
+    let expected=expected_wordart_effects(&art);
+    let expected_size=(art.font_size*1.5).round() as u32;
     let mut runs = Vec::new();
     wordart_runs(content, &mut runs);
-    if runs.is_empty() {
-        return Err(unsupported_wordart("WordArt effects are not attached to a text run / 艺术字效果没有附着在文字运行上"));
-    }
-    let mut found_text = false;
     let mut common_size = None;
     for run in runs {
         if run.find("w:delText").is_some() {
@@ -1748,23 +1755,25 @@ fn validate_textbox_effects(content: &El, has_warp: bool) -> Result<(), ImportEr
         if rprs.len() > 1 {
             return Err(unsupported_wordart("duplicate w:rPr in a text run / 文字运行含重复 w:rPr"));
         }
-        let actual = rprs.first().copied().map(effect_children).transpose()?.unwrap_or_default();
-        let has_text = run.find("w:t").is_some();
-        let has_effects = !actual.is_empty();
-        if has_text { found_text = true; }
-        if (has_text || has_effects) && actual != expected {
-            return Err(unsupported_wordart("WordArt effect trees differ between runs or from the current writer semantics / 艺术字各文字运行的效果树不一致，或与当前写入器语义不同"));
+        let has_text=run.find("w:t").is_some_and(|text|!text.text_all().is_empty());
+        if let Some(rpr)=rprs.first() {
+            let effects=wordart_effects(rpr);
+            for effect in &effects {
+                if effects.iter().filter(|other|other.name==effect.name).count()>1 {
+                    return Err(unsupported_wordart("duplicate W14 effect in one text run / 同一文字运行中存在重复 W14 效果"));
+                }
+            }
+            if has_text&&effects!=expected {opaque_effect_runs.insert(run as *const El as usize);}
+        } else if has_text&&!expected.is_empty() {
+            opaque_effect_runs.insert(run as *const El as usize);
         }
-        if has_text || has_effects {
-            let size = wordart_run_size(run)?.ok_or_else(|| unsupported_wordart("WordArt text run has no explicit writable w:sz / 艺术字文字运行缺少可写的显式 w:sz"))?;
+        if has_text {
+            let size = wordart_run_size(run)?.unwrap_or(expected_size);
             if common_size.is_some_and(|previous| previous != size) {
                 return Err(unsupported_wordart("WordArt runs have different font sizes / 艺术字各文字运行字号不同"));
             }
             common_size = Some(size);
         }
-    }
-    if !found_text {
-        return Err(unsupported_wordart("WordArt effects have no text node to preserve / 艺术字效果没有可保留的文字节点"));
     }
     Ok(())
 }
@@ -1773,48 +1782,48 @@ fn count_named(el: &El, name: &str) -> usize {
     usize::from(el.name == name) + el.children.iter().filter_map(Node::el).map(|child| count_named(child, name)).sum::<usize>()
 }
 
-fn validate_wordart_dom(nodes: &[Node]) -> Result<FxHashMap<usize, ParsedWordArtWarp>, ImportError> {
-    fn walk<'a>(el: &'a El, parent: Option<&str>, in_textbox: bool, ancestors: &mut Vec<&'a El>, warps: &mut FxHashMap<usize, ParsedWordArtWarp>) -> Result<(), ImportError> {
+fn validate_wordart_dom(nodes: &[Node]) -> Result<(FxHashMap<usize, ParsedWordArtWarp>,HashSet<usize>), ImportError> {
+    fn walk<'a>(el: &'a El, parent: Option<&str>, in_textbox: bool, ancestors: &mut Vec<&'a El>, warps: &mut FxHashMap<usize, ParsedWordArtWarp>, opaque_effect_runs:&mut HashSet<usize>) -> Result<(), ImportError> {
         if el.name == "v:textpath" {
             return Err(unsupported_wordart("VML textpath is not represented by the current model / 当前模型无法表示 VML textpath"));
         }
         if is_wordart_effect(&el.name) && (!in_textbox || parent != Some("w:rPr")) {
             return Err(unsupported_wordart("W14 text effects outside textbox text runs are not preserved / 文本框文字运行之外的 W14 文本效果不会被保留"));
         }
-        if parent == Some("w:rPr") && el.name.starts_with("w14:") && !is_wordart_effect(&el.name) {
-            return Err(unsupported_wordart("unknown W14 run effect / 未知 W14 文字运行效果"));
-        }
-        if el.name == "a:prstTxWarp" {
+        if matches!(el.name.as_str(), "a:prstTxWarp" | "a:custTxWarp") {
             let shape = ancestors.iter().rev().find(|ancestor| ancestor.name == "wps:wsp").copied();
             let Some(shape) = shape.filter(|shape| shape.find("w:txbxContent").is_some()) else {
-                return Err(unsupported_wordart("preset warp is outside a supported textbox shape / 预设变形位于当前支持范围之外的文本框形状"));
+                return Err(unsupported_wordart("DrawingML warp is outside a supported textbox shape / DrawingML 变形位于当前支持范围之外的文本框形状"));
             };
-            if count_named(shape, "a:prstTxWarp") != 1 {
-                return Err(unsupported_wordart("duplicate preset warp in one shape / 同一形状中存在重复的预设变形"));
+            if count_named(shape, "a:prstTxWarp") + count_named(shape, "a:custTxWarp") != 1 {
+                return Err(unsupported_wordart("duplicate DrawingML warp in one shape / 同一形状中存在重复的 DrawingML 变形"));
             }
-            warps.insert(el as *const El as usize, parse_wordart_warp(el)?);
+            if el.name == "a:prstTxWarp" {
+                warps.insert(el as *const El as usize, parsed_or_opaque_wordart_warp(el));
+            }
         }
         if el.name == "w:txbxContent" {
             let shape = ancestors.iter().rev().find(|ancestor| matches!(ancestor.name.as_str(), "wps:wsp" | "v:shape")).copied();
-            let warp_count = shape.map(|shape| count_named(shape, "a:prstTxWarp")).unwrap_or(0);
+            let warp_count = shape.map(|shape| count_named(shape, "a:prstTxWarp") + count_named(shape, "a:custTxWarp")).unwrap_or(0);
             if warp_count > 1 {
-                return Err(unsupported_wordart("duplicate preset warp in one textbox / 同一文本框中存在重复的预设变形"));
+                return Err(unsupported_wordart("duplicate DrawingML warp in one textbox / 同一文本框中存在重复的 DrawingML 变形"));
             }
-            let has_warp = shape.and_then(|shape| shape.find("a:prstTxWarp")).map(parse_wordart_warp).transpose()?.is_some_and(|warp| warp.kind != WordArtWarp::None);
-            validate_textbox_effects(el, has_warp)?;
+            let has_warp = shape.is_some_and(|shape| shape.find("a:prstTxWarp").is_some() || shape.find("a:custTxWarp").is_some());
+            validate_textbox_effects(el, has_warp, opaque_effect_runs)?;
         }
         ancestors.push(el);
         for child in &el.children {
-            if let Node::El(child) = child { walk(child, Some(&el.name), in_textbox || el.name == "w:txbxContent", ancestors, warps)?; }
+            if let Node::El(child) = child { walk(child, Some(&el.name), in_textbox || el.name == "w:txbxContent", ancestors, warps, opaque_effect_runs)?; }
         }
         ancestors.pop();
         Ok(())
     }
     let mut warps = FxHashMap::default();
+    let mut opaque_effect_runs=HashSet::new();
     for node in nodes {
-        if let Node::El(el) = node { walk(el, None, false, &mut Vec::new(), &mut warps)?; }
+        if let Node::El(el) = node { walk(el, None, false, &mut Vec::new(), &mut warps, &mut opaque_effect_runs)?; }
     }
-    Ok(warps)
+    Ok((warps,opaque_effect_runs))
 }
 
 // ---------- package parts ----------
@@ -2035,6 +2044,41 @@ fn serialize_el(e: &El) -> String {
     out
 }
 
+fn serialize_wordart_fragment(e: &El) -> String {
+    fn write(e: &El, out: &mut String, root: bool) {
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+        out.push('<');
+        out.push_str(&e.name);
+        if root {
+            for (prefix, uri) in &e.namespace_scope {
+                let declaration=if prefix.is_empty(){"xmlns".to_string()}else{format!("xmlns:{prefix}")};
+                if prefix == "xml" || e.attrs.iter().any(|(name, _)| name == &declaration) { continue; }
+                if prefix.is_empty() { out.push_str(&format!(" xmlns=\"{}\"", esc(uri))); }
+                else { out.push_str(&format!(" xmlns:{prefix}=\"{}\"", esc(uri))); }
+            }
+        }
+        for (name, value) in &e.attrs { out.push_str(&format!(" {name}=\"{}\"", esc(value))); }
+        if e.children.is_empty() { out.push_str("/>"); return; }
+        out.push('>');
+        for child in &e.children {
+            match child {
+                Node::Text(text) => out.push_str(&esc(text)),
+                Node::El(child) => write(child, out, false),
+            }
+        }
+        out.push_str(&format!("</{}>", e.name));
+    }
+    let mut out = String::new();
+    write(e, &mut out, true);
+    out
+}
+
+fn serialize_wordart_effect_set(rpr:&El)->String {
+    let mut out=String::from("<w:rPr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">");
+    for effect in rpr.children.iter().filter_map(Node::el).filter(|effect|effect.name.starts_with("w14:")) {out.push_str(&serialize_wordart_fragment(effect));}
+    out.push_str("</w:rPr>");out
+}
+
 /// ilvl 0-8 → "1", "一", "a", "i", … (numFmt the export writes and Word uses).
 fn num_format(fmt: &str, n: u32) -> String {
     match fmt {
@@ -2173,6 +2217,7 @@ struct Imp<'a> {
     /// media target → bytes pulled out of the zip.
     media: FxHashMap<String, (Vec<u8>,String)>,
     wordart_warps: FxHashMap<usize, ParsedWordArtWarp>,
+    wordart_effect_runs: HashSet<usize>,
     /// w:id → 批注 (from comments.xml); the anchor marks quote this id.
     comments: FxHashMap<String, Comment>,
     /// w:id → raw `<footnote>` / `<endnote>` inline XML (body `w:p`s verbatim).
@@ -2404,8 +2449,17 @@ impl Imp<'_> {
     /// One warning for any footnote/endnote seen (raw-preserve import).
     /// One warning for any w:ins/w:del seen (raw-preserve import).
     /// One `w:r`: marks from rPr, then its content children.
+    fn wordart_marks(&self,run:&El,link:Option<&str>)->Marks {
+        let rpr=run.el("w:rPr");
+        let mut marks=marks_of(rpr,link);
+        if self.wordart_effect_runs.contains(&(run as *const El as usize)) {
+            marks.word_art_effect_xml=Some(rpr.into_iter().flat_map(|rpr|rpr.children.iter().filter_map(Node::el)).filter(|effect|effect.name.starts_with("w14:")).map(serialize_wordart_fragment).collect());
+        }
+        marks
+    }
+
     fn run(&mut self, r: &El, link: Option<&str>, out: &mut Vec<Seg>, fld: &mut Option<Field>) {
-        let mut m = marks_of(r.el("w:rPr"), link);
+        let mut m = self.wordart_marks(r, link);
         // Comment anchors tag every covered run; w:ins/w:del runs keep the
         // tracked-change marks the walk set.
         m.tracked = self.cur_track.clone();
@@ -2608,14 +2662,18 @@ impl Imp<'_> {
             });
         }
         tb.word_art = word_art_of(content);
-        if let Some(warp) = d.find("a:prstTxWarp")
-            && let Some(parsed) = self.wordart_warps.get(&(warp as *const El as usize)).copied()
-            && (parsed.kind != WordArtWarp::None || tb.word_art.is_some())
-        {
-            let art = tb.word_art.get_or_insert_with(WordArt::default);
-            art.warp = parsed.kind;
-            art.warp_amount = parsed.amount;
-            art.warp_shift = parsed.shift;
+        if let Some(warp) = d.find("a:prstTxWarp").or_else(|| d.find("a:custTxWarp")) {
+            let parsed = self.wordart_warps.get(&(warp as *const El as usize)).copied();
+            if let Some(parsed) = parsed {
+                if parsed.opaque {
+                    tb.word_art.get_or_insert_with(||WordArt {style_present:false,..Default::default()}).opaque_warp_xml=Some(serialize_wordart_fragment(warp));
+                } else if parsed.kind!=WordArtWarp::None || tb.word_art.is_some() {
+                    let art=tb.word_art.get_or_insert_with(||WordArt {style_present:false,..Default::default()});
+                    art.warp=parsed.kind;art.warp_amount=parsed.amount;art.warp_shift=parsed.shift;
+                }
+            } else {
+                tb.word_art.get_or_insert_with(||WordArt {style_present:false,..Default::default()}).opaque_warp_xml=Some(serialize_wordart_fragment(warp));
+            }
         }
         // Body: each w:p's text, '\n' between paragraphs.
         let mut body = RichText::default();
@@ -3263,24 +3321,41 @@ fn seg(s: &str, link: Option<&str>) -> Seg {
 
 fn word_art_of(content: &El) -> Option<WordArt> {
     fn effect_run(e: &El) -> Option<&El> {
-        if e.name == "w:rPr" && ["w14:textFill", "w14:textOutline", "w14:shadow","w14:glow","w14:reflection"].iter().any(|name| e.el(name).is_some()) { return Some(e); }
+        if e.name == "w:rPr" && e.children.iter().any(|node| node.el().is_some_and(|child| child.name.starts_with("w14:"))) { return Some(e); }
         e.children.iter().find_map(|n| n.el().and_then(effect_run))
     }
-    let r = effect_run(content)?;
+    let mut runs = Vec::new();
+    wordart_runs(content, &mut runs);
+    let r = runs.iter().filter_map(|run|run.el("w:rPr")).find(|rpr|wordart_effects(rpr).iter().any(|effect|effect.name.strip_prefix("w14:").is_some_and(|local|WORDART_EFFECTS.contains(&local))))
+        .or_else(||effect_run(content))?;
     let color = |el: &El| el.find("w14:srgbClr").and_then(|c| c.attr("w14:val")).map(|v| ColorName(format!("#{v}")));
     let fill = r.el("w14:textFill").and_then(color)
         .or_else(|| r.el("w:color").and_then(|c| c.attr("w:val")).map(|v| ColorName(format!("#{v}"))))
         .unwrap_or_else(|| ColorName("#000000".into()));
     let outline = r.el("w14:textOutline");
-    Some(WordArt {
+    let font_size=r.el("w:sz").and_then(|size|size.attr("w:val")).and_then(|value|value.parse::<f32>().ok())
+        .or_else(||runs.iter().find_map(|run|run.el("w:rPr").and_then(|rpr|rpr.el("w:sz")).and_then(|size|size.attr("w:val")).and_then(|value|value.parse::<f32>().ok())))
+        .unwrap_or(24.)/1.5;
+    let mut art=WordArt {
         fill,
         outline: outline.and_then(color),
         outline_width: outline.and_then(|e| e.attr("w14:w")).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 9525.).unwrap_or(0.),
         shadow: r.el("w14:shadow").is_some(),
-        font_size: r.el("w:sz").and_then(|e| e.attr("w:val")).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 1.5).unwrap_or(16.),
+        font_size,
         gradient:r.el("w14:textFill").and_then(|f|f.find("w14:gsLst")).and_then(|gs|gs.children.iter().filter_map(|n|n.el()).next_back()).and_then(color),
         glow:r.el("w14:glow").and_then(color),reflection:r.el("w14:reflection").is_some(),..Default::default()
-    })
+    };
+    let expected=expected_wordart_effects(&art);
+    art.emit_native_empty_effects=runs.iter()
+        .filter(|run|!run.find("w:t").is_some_and(|text|!text.text_all().is_empty()))
+        .filter_map(|run|run.el("w:rPr"))
+        .any(|rpr| {let effects=wordart_effects(rpr);!effects.is_empty()&&effects==expected});
+    art.opaque_empty_effect_runs=runs.iter()
+        .filter(|run|!run.find("w:t").is_some_and(|text|!text.text_all().is_empty()))
+        .filter_map(|run|run.el("w:rPr"))
+        .filter(|rpr| {let effects=wordart_effects(rpr);!effects.is_empty()&&effects!=expected})
+        .map(serialize_wordart_effect_set).collect();
+    Some(art)
 }
 
 /// `w:rPr` → Marks; `link` comes from the enclosing w:hyperlink.
@@ -3325,6 +3400,10 @@ fn marks_of(rpr: Option<&El>, link: Option<&str>) -> Marks {
     {
         m.bg_color = Some(f);
     }
+    let effects:Vec<String> = r.children.iter().filter_map(Node::el)
+        .filter(|effect| effect.name.starts_with("w14:") && !is_wordart_effect(&effect.name))
+        .map(serialize_wordart_fragment).collect();
+    if !effects.is_empty(){m.word_art_effect_xml=Some(effects);}
     m
 }
 
@@ -5182,7 +5261,7 @@ mod word_art_preflight_tests {
             shadow: true, font_size: 48., gradient: Some(ColorName("#CA3465".into())), warp,
             warp_amount: (warp != crate::model::WordArtWarp::None).then_some(0.15),
             warp_shift: if warp == crate::model::WordArtWarp::Wave { 0.05 } else { 0. },
-            glow: Some(ColorName("#8CAAEE".into())), reflection: true,
+            glow: Some(ColorName("#8CAAEE".into())), reflection: true, ..Default::default()
         };
         let doc = Document { blocks: vec![Block::new(BlockKind::TextBox(TextBox { word_art: Some(art), ..Default::default() }), text)], ..Default::default() };
         export(&doc, &Options::default()).bytes
@@ -5658,37 +5737,42 @@ mod word_art_preflight_tests {
     }
 
     #[test]
-    fn word_art_import_rejects_unrepresentable_warps_and_effects() {
+    fn opaque_wordart_in_table_cells_requests_appearance_fallback_warning() {
+        let text_box=Block::new(BlockKind::TextBox(TextBox {word_art:Some(WordArt {opaque_warp_xml:Some("<a:prstTxWarp xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" prst=\"textArchUp\"/>".into()),..Default::default()}),..Default::default()}),RichText::default());
+        let cell=TableCell {blocks:vec![text_box],..TableCell::empty()};
+        let table=Table {col_widths:vec![],col_aligns:vec![],header_rows:0,header_col:false,rows:vec![vec![cell]]};
+        let blocks=[Block::new(BlockKind::Table(table),RichText::default())];
+        assert!(super::document_has_opaque_wordart(&blocks));
+    }
+
+    #[test]
+    fn word_art_import_preserves_foreign_known_effect_variants_and_rejects_malformed_structure() {
         let base = authored_docx(crate::model::WordArtWarp::Wave, false);
+        let preserved=|bytes:&[u8]| {
+            let imported=super::import(bytes,&ImportOptions::default()).expect("valid foreign effect should import");
+            assert!(imported.doc.blocks[0].text.runs.iter().any(|run|run.marks.word_art_effect_xml.is_some()));
+            assert!(imported.warnings.iter().any(|warning|warning.contains("appearance may differ")));
+        };
         for (from, to) in [
-            ("<a:prstTxWarp prst=\"textWave1\"", "<a:prstTxWarp prst=\"textArchUp\""),
-            ("<a:prstTxWarp prst=\"textWave1\"", "<a:prstTxWarp prst=\"textPlain\""),
-            ("fmla=\"val 15000\"", "fmla=\"*/ 1 2 3\""),
-            ("fmla=\"val 15000\"", "fmla=\"val 99999\""),
-            ("fmla=\"val 15000\"", "fmla=\"val NaN\""),
             ("w14:ang=\"5400000\"", "w14:ang=\"5400001\""),
             ("w14:dir=\"2700000\"", "w14:dir=\"2700001\""),
             ("w14:rad=\"38100\"", "w14:rad=\"38101\""),
             ("w14:stA=\"35000\"", "w14:stA=\"35001\""),
         ] {
-            let bad = rewrite_main(&base, |xml| replace_once(xml, from, to));
-            assert_unsupported(&bad);
+            let bytes = rewrite_main(&base, |xml| replace_once(xml, from, to));
+            preserved(&bytes);
         }
-        let bad = rewrite_main(&base, |xml| edit_warp(xml, "</a:avLst>", "<a:gd name=\"adj3\" fmla=\"val 1\"/></a:avLst>"));
-        assert_unsupported(&bad);
-        let bad = rewrite_main(&base, |xml| edit_warp(xml, "</a:avLst>", "<a:gd name=\"adj1\" fmla=\"val 1\"/></a:avLst>"));
-        assert_unsupported(&bad);
-        let bad = rewrite_main(&base, |xml| replace_once(xml, "</w14:gsLst>", "<w14:gs w14:pos=\"50000\"><w14:srgbClr w14:val=\"FFFFFF\"/></w14:gs></w14:gsLst>"));
-        assert_unsupported(&bad);
-        let bad = rewrite_main(&base, |xml| replace_once(xml, "<w14:textFill>", "<w14:textFill w14:future=\"1\">"));
-        assert_unsupported(&bad);
-        let bad = rewrite_main(&base, |xml| replace_once(xml, "</w14:solidFill>", "<w14:schemeClr w14:val=\"accent1\"/></w14:solidFill>"));
-        assert_unsupported(&bad);
+        let bytes = rewrite_main(&base, |xml| replace_once(xml, "</w14:gsLst>", "<w14:gs w14:pos=\"50000\"><w14:srgbClr w14:val=\"FFFFFF\"/></w14:gs></w14:gsLst>"));
+        preserved(&bytes);
+        let bytes = rewrite_main(&base, |xml| replace_once(xml, "<w14:textFill>", "<w14:textFill w14:future=\"1\">"));
+        preserved(&bytes);
+        let bytes = rewrite_main(&base, |xml| replace_once(xml, "</w14:solidFill>", "<w14:schemeClr w14:val=\"accent1\"/></w14:solidFill>"));
+        preserved(&bytes);
         let duplicate_shadow = "<w14:shadow w14:blurRad=\"38100\" w14:dist=\"19050\" w14:dir=\"2700000\" w14:sx=\"100000\" w14:sy=\"100000\" w14:algn=\"ctr\"><w14:srgbClr w14:val=\"000000\"><w14:alpha w14:val=\"40000\"/></w14:srgbClr></w14:shadow>";
         let bad = rewrite_main(&base, |xml| replace_once(xml, "</w14:shadow>", &format!("</w14:shadow>{duplicate_shadow}")));
         assert_unsupported(&bad);
-        let bad = rewrite_main(&authored_docx(crate::model::WordArtWarp::None, true), |xml| replace_nth(xml, "w14:val=\"1848A0\"", "w14:val=\"999999\"", 1));
-        assert_unsupported(&bad);
+        let bytes = rewrite_main(&authored_docx(crate::model::WordArtWarp::None, true), |xml| replace_nth(xml, "w14:val=\"1848A0\"", "w14:val=\"999999\"", 1));
+        preserved(&bytes);
         let outside = r#"<w:p><w:r><w:rPr><w14:textFill><w14:solidFill><w14:srgbClr w14:val="1848A0"/></w14:solidFill></w14:textFill></w:rPr><w:t>outside</w:t></w:r></w:p>"#;
         let bad = rewrite_main(&base, |xml| replace_once(xml, "</w:body>", &format!("{outside}</w:body>")));
         assert_unsupported(&bad);
@@ -5697,15 +5781,26 @@ mod word_art_preflight_tests {
     }
 
     #[test]
-    fn wordart_warp_without_effects_is_rejected_independent_of_child_order() {
+    fn wordart_warp_without_effects_imports_independent_of_child_order() {
         let base = authored_docx(crate::model::WordArtWarp::Wave, false);
         for body_pr_first in [false, true] {
-            let bad = rewrite_main(&base, |xml| {
+            let bytes = rewrite_main(&base, |xml| {
                 remove_wordart_effects(xml);
                 if body_pr_first { move_wps_body_pr_before_textbox(xml); }
             });
-            assert_unsupported(&bad);
+            let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+            let BlockKind::TextBox(textbox) = &imported.doc.blocks[0].kind else { panic!("textbox missing") };
+            assert_eq!(textbox.word_art.as_ref().unwrap().warp, crate::model::WordArtWarp::Wave);
         }
+        let plain=rewrite_main(&authored_docx(crate::model::WordArtWarp::Wave,false),|xml|{
+            remove_wordart_effects(xml);
+            let start=xml.find("<a:prstTxWarp").expect("missing preset warp");
+            let end=xml[start..].find("</a:prstTxWarp>").expect("unclosed preset warp")+start+"</a:prstTxWarp>".len();
+            xml.replace_range(start..end,"<a:prstTxWarp prst=\"textNoShape\"><a:avLst/></a:prstTxWarp>");
+        });
+        let imported=super::import(&plain,&ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox)=&imported.doc.blocks[0].kind else {panic!("textbox missing")};
+        assert!(textbox.word_art.is_none(),"textNoShape alone must not create WordArt");
     }
 
     #[test]
@@ -5741,13 +5836,218 @@ mod word_art_preflight_tests {
     }
 
     #[test]
+    fn foreign_wordart_warps_survive_docxml_and_two_docx_round_trips() {
+        let base=authored_docx(crate::model::WordArtWarp::Wave,false);
+        for custom in [false,true] {
+            let mut bytes=rewrite_main(&base,|xml| {
+                if custom {
+                    replace_once(xml,"<a:prstTxWarp prst=\"textWave1\"","<a:custTxWarp");
+                    replace_once(xml,"</a:prstTxWarp>","</a:custTxWarp>");
+                } else {replace_once(xml,"prst=\"textWave1\"","prst=\"textArchUp\"");}
+            });
+            for pass in 0..2 {
+                let imported=super::import(&bytes,&ImportOptions::default()).unwrap_or_else(|e|panic!("pass {pass}: {e}"));
+                let BlockKind::TextBox(textbox)=&imported.doc.blocks[0].kind else {panic!("textbox missing")};
+                let raw=textbox.word_art.as_ref().unwrap().opaque_warp_xml.as_deref().expect("opaque warp missing");
+                assert!(raw.contains(if custom {"custTxWarp"} else {"textArchUp"}));assert!(raw.contains("xmlns:a="));
+                let xml=crate::docxml::serialize(&imported.doc);let reopened=crate::docxml::parse(&xml).unwrap();
+                let BlockKind::TextBox(roundtrip)=&reopened.blocks[0].kind else {panic!("DocxXML textbox missing")};
+                assert_eq!(roundtrip.word_art.as_ref().unwrap().opaque_warp_xml.as_deref(),Some(raw));
+                bytes=crate::docx::export(&reopened,&Options::default()).bytes;
+            }
+            let reopened=super::import(&bytes,&ImportOptions::default()).unwrap();
+            let BlockKind::TextBox(textbox)=&reopened.doc.blocks[0].kind else {panic!("DOCX textbox missing")};
+            assert!(textbox.word_art.as_ref().unwrap().opaque_warp_xml.as_deref().unwrap().contains(if custom {"custTxWarp"} else {"textArchUp"}));
+        }
+    }
+
+    #[test]
+    fn foreign_wordart_effects_survive_mixed_runs_text_edits_empty_text_and_round_trips() {
+        fn unstyled_marks(text:&RichText)->&Marks {
+            let offset=text.text.find("unstyled").expect("unstyled text missing");let mut start=0;
+            for run in &text.runs {let end=start+run.len;if offset<end{return &run.marks;}start=end;}
+            panic!("unstyled run missing")
+        }
+        let effect="<w14:scene3d w14:mode=\"opaque\"><w14:lightRig w14:dir=\"tl\"/></w14:scene3d>";
+        let mixed=rewrite_main(&authored_docx(crate::model::WordArtWarp::Wave,true),|xml|replace_nth(xml,"<w:rPr>",&format!("<w:rPr>{effect}"),1));
+        let mut bytes=mixed;
+        for pass in 0..2 {
+            let mut imported=super::import(&bytes,&ImportOptions::default()).unwrap_or_else(|e|panic!("mixed pass {pass}: {e}"));
+            let marks:Vec<_>=imported.doc.blocks[0].text.runs.iter().flat_map(|run|run.marks.word_art_effect_xml.as_deref().unwrap_or_default().iter()).collect();
+            assert!(marks.iter().any(|raw|raw.contains("xmlns:w14=")&&raw.contains("lightRig")));
+            imported.doc.blocks[0].text.push(" edited",Marks::default());
+            let xml=crate::docxml::serialize(&imported.doc);let doc=crate::docxml::parse(&xml).unwrap();
+            assert!(doc.blocks[0].text.runs.iter().any(|run|run.marks.word_art_effect_xml.as_deref().unwrap_or_default().iter().any(|raw|raw.contains("lightRig"))));
+            bytes=crate::docx::export(&doc,&Options::default()).bytes;
+        }
+        let reopened=super::import(&bytes,&ImportOptions::default()).unwrap();
+        assert!(reopened.doc.blocks[0].text.plain_text().ends_with(" edited"));
+        assert!(reopened.doc.blocks[0].text.runs.iter().any(|run|run.marks.word_art_effect_xml.as_deref().unwrap_or_default().iter().any(|raw|raw.contains("lightRig"))));
+
+        let mut styled_unstyled=rewrite_main(&authored_docx(crate::model::WordArtWarp::Wave,false),|xml|insert_wps_textbox_run(xml,"<w:r><w:t>unstyled</w:t></w:r>"));
+        for pass in 0..2 {
+            let imported=super::import(&styled_unstyled,&ImportOptions::default()).unwrap_or_else(|e|panic!("styled/unstyled pass {pass}: {e}"));
+            let unstyled=unstyled_marks(&imported.doc.blocks[0].text);
+            assert!(unstyled.word_art_effect_xml.as_ref().is_some_and(Vec::is_empty));
+            let xml=crate::docxml::serialize(&imported.doc);let doc=crate::docxml::parse(&xml).unwrap();
+            let unstyled_doc=unstyled_marks(&doc.blocks[0].text);
+            assert!(unstyled_doc.word_art_effect_xml.as_ref().is_some_and(Vec::is_empty));
+            let exported=crate::docx::export(&doc,&Options::default()).bytes;
+            let main=Package::read(&exported).unwrap();let xml=main.text(&main.main_part().unwrap()).unwrap();
+            let text=xml.find("unstyled").expect("unstyled output missing");
+            let run_start=xml[..text].rfind("<w:r>").expect("unstyled run start missing");
+            let run_end=xml[text..].find("</w:r>").expect("unstyled run end missing")+text;
+            assert!(!xml[run_start..run_end].contains("<w14:"),"unstyled run acquired generated WordArt effects");
+            styled_unstyled=exported;
+        }
+        let reopened=super::import(&styled_unstyled,&ImportOptions::default()).unwrap();
+        let unstyled=unstyled_marks(&reopened.doc.blocks[0].text);
+        assert!(unstyled.word_art_effect_xml.as_ref().is_some_and(Vec::is_empty));
+
+        let empty=rewrite_main(&authored_docx_text(crate::model::WordArtWarp::Wave,RichText::default()),|xml|replace_once(xml,"<w14:textFill>",&format!("{effect}<w14:textFill>")));
+        let mut bytes=empty;
+        for pass in 0..2 {
+            let imported=super::import(&bytes,&ImportOptions::default()).unwrap_or_else(|e|panic!("empty pass {pass}: {e}"));
+            let BlockKind::TextBox(textbox)=&imported.doc.blocks[0].kind else {panic!("textbox missing")};
+            assert!(textbox.word_art.as_ref().unwrap().opaque_empty_effect_runs.iter().any(|raw|raw.contains("lightRig")));
+            let xml=crate::docxml::serialize(&imported.doc);let doc=crate::docxml::parse(&xml).unwrap();
+            let BlockKind::TextBox(roundtrip)=&doc.blocks[0].kind else {panic!("DocxXML textbox missing")};
+            assert!(roundtrip.word_art.as_ref().unwrap().opaque_empty_effect_runs.iter().any(|raw|raw.contains("lightRig")));
+            bytes=crate::docx::export(&doc,&Options::default()).bytes;
+        }
+        let reopened=super::import(&bytes,&ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox)=&reopened.doc.blocks[0].kind else {panic!("DOCX textbox missing")};
+        assert!(textbox.word_art.as_ref().unwrap().opaque_empty_effect_runs.iter().any(|raw|raw.contains("lightRig")));
+    }
+
+    #[test]
+    fn empty_native_wordart_effects_regenerate_after_style_edit() {
+        let art=crate::model::WordArt {fill:crate::model::ColorName("#AABBCC".into()),shadow:true,font_size:48.,..Default::default()};
+        let doc=crate::model::Document {blocks:vec![crate::model::Block::new(crate::model::BlockKind::TextBox(crate::model::TextBox {word_art:Some(art),..Default::default()}),RichText::default())],..Default::default()};
+        let bytes=crate::docx::export(&doc,&Options::default()).bytes;
+        let imported=super::import(&bytes,&ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox)=&imported.doc.blocks[0].kind else {panic!("textbox missing")};
+        assert!(textbox.word_art.as_ref().unwrap().opaque_empty_effect_runs.is_empty());
+        assert!(textbox.word_art.as_ref().unwrap().emit_native_empty_effects);
+        let mut edited=imported.doc.clone();
+        let BlockKind::TextBox(textbox)=&mut edited.blocks[0].kind else {panic!("textbox missing")};
+        textbox.word_art.as_mut().unwrap().fill=crate::model::ColorName("#112233".into());
+        let output=crate::docx::export(&edited,&Options::default()).bytes;
+        let package=Package::read(&output).unwrap();let xml=package.text(&package.main_part().unwrap()).unwrap();
+        assert!(xml.contains("w14:val=\"112233\""),"{xml}");
+        assert!(!xml.contains("AABBCC"),"{xml}");
+    }
+
+    #[test]
+    fn empty_native_and_foreign_wordart_effects_round_trip_both_orders() {
+        fn with_foreign_run(bytes:&[u8],before_native:bool)->Vec<u8> {
+            let foreign="<w:r><w:rPr><w14:scene3d w14:mode=\"opaque\"><w14:lightRig w14:dir=\"tl\"/></w14:scene3d></w:rPr></w:r>";
+            rewrite_main(bytes,|xml| {
+                if !xml.contains("xmlns:w14=") {replace_once(xml,"<w:document ",&format!("<w:document xmlns:w14=\"{W14_NS}\" "));}
+                let txbox=xml.find("<w:txbxContent").expect("textbox content missing");
+                let content=txbox+xml[txbox..].find('>').unwrap()+1;
+                let end=content+xml[content..].find("</w:txbxContent>").unwrap();
+                let paragraph_end=content+xml[content..end].rfind("</w:p>").unwrap();
+                let native=xml[content..paragraph_end].find("<w:r>").map(|offset|content+offset);
+                let insert=if before_native {native.unwrap_or(paragraph_end)} else {paragraph_end};
+                xml.insert_str(insert,foreign);
+            })
+        }
+        fn assert_mixed(doc:&crate::model::Document) {
+            let BlockKind::TextBox(textbox)=&doc.blocks[0].kind else {panic!("textbox missing")};
+            let art=textbox.word_art.as_ref().unwrap();
+            assert!(art.emit_native_empty_effects);
+            assert!(art.opaque_empty_effect_runs.iter().any(|raw|raw.contains("scene3d")));
+        }
+
+        let native=authored_docx_text(crate::model::WordArtWarp::None,RichText::default());
+        for before_native in [false,true] {
+            let mut bytes=with_foreign_run(&native,before_native);
+            let imported=super::import(&bytes,&ImportOptions::default()).unwrap();
+            let mut doc=imported.doc;
+            assert_mixed(&doc);
+            let BlockKind::TextBox(textbox)=&mut doc.blocks[0].kind else {panic!("textbox missing")};
+            let art=textbox.word_art.as_mut().unwrap();
+            assert_eq!(art.fill.0,"#1848A0");
+            art.fill=ColorName("#112233".into());
+            for _ in 0..2 {
+                let xml=crate::docxml::serialize(&doc);
+                assert!(xml.contains("art-native-empty-effects=\"true\""));
+                doc=crate::docxml::parse(&xml).unwrap();assert_mixed(&doc);
+                bytes=crate::docx::export(&doc,&Options::default()).bytes;
+                let package=Package::read(&bytes).unwrap();let main=package.main_part().unwrap();let xml=package.text(&main).unwrap();
+                assert!(xml.contains("w14:textFill")&&xml.contains("w14:val=\"112233\""),"{xml}");
+                assert_eq!(xml.matches("<w14:scene3d").count(),1,"{xml}");
+                doc=super::import(&bytes,&ImportOptions::default()).unwrap().doc;assert_mixed(&doc);
+                let BlockKind::TextBox(textbox)=&doc.blocks[0].kind else {panic!("round-trip textbox missing")};
+                assert_eq!(textbox.word_art.as_ref().unwrap().fill.0,"#112233");
+            }
+        }
+
+        let plain=crate::model::Document {blocks:vec![Block::new(BlockKind::TextBox(crate::model::TextBox::default()),RichText::default())],..Default::default()};
+        let mut bytes=with_foreign_run(&crate::docx::export(&plain,&Options::default()).bytes,false);
+        let mut doc=super::import(&bytes,&ImportOptions::default()).unwrap().doc;
+        for _ in 0..2 {
+            let xml=crate::docxml::serialize(&doc);assert!(!xml.contains("art-native-empty-effects=\"true\""));
+            doc=crate::docxml::parse(&xml).unwrap();
+            bytes=crate::docx::export(&doc,&Options::default()).bytes;
+            let package=Package::read(&bytes).unwrap();let main=package.main_part().unwrap();let xml=package.text(&main).unwrap();
+            assert!(xml.contains("<w14:scene3d"),"{xml}");
+            assert!(!xml.contains("<w14:textFill")&&!xml.contains("<w14:shadow"),"{xml}");
+            doc=super::import(&bytes,&ImportOptions::default()).unwrap().doc;
+            let BlockKind::TextBox(textbox)=&doc.blocks[0].kind else {panic!("foreign-only textbox missing")};
+            let art=textbox.word_art.as_ref().unwrap();assert!(!art.emit_native_empty_effects);
+            assert!(art.opaque_empty_effect_runs.iter().any(|raw|raw.contains("scene3d")));
+        }
+    }
+
+    #[test]
+    fn warp_only_textbox_preserves_run_size_and_color() {
+        let mut text=RichText::default();
+        text.push("styled",Marks {size:Some(23.),color_hex:Some(0x993366),..Default::default()});
+        let art=crate::model::WordArt {warp:crate::model::WordArtWarp::Wave,style_present:false,..Default::default()};
+        let doc=crate::model::Document {blocks:vec![crate::model::Block::new(crate::model::BlockKind::TextBox(crate::model::TextBox {word_art:Some(art),..Default::default()}),text)],..Default::default()};
+        let bytes=crate::docx::export(&doc,&Options::default()).bytes;
+        let imported=super::import(&bytes,&ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox)=&imported.doc.blocks[0].kind else {panic!("textbox missing")};
+        assert!(textbox.word_art.as_ref().is_some_and(|art|!art.style_present));
+        assert!(imported.doc.blocks[0].text.spans().any(|(_,marks)|marks.size==Some(23.)&&marks.color_hex==Some(0x993366)));
+        let docxml=crate::docxml::serialize(&imported.doc);assert!(docxml.contains("art-style-present=\"false\""));
+        let doc=crate::docxml::parse(&docxml).unwrap();
+        let output=crate::docx::export(&doc,&Options::default()).bytes;
+        let package=Package::read(&output).unwrap();let xml=package.text(&package.main_part().unwrap()).unwrap();
+        assert!(xml.contains("<w:sz w:val=\"46\""),"{xml}");
+        assert!(xml.contains("<w:color w:val=\"993366\""),"{xml}");
+        assert!(!xml.contains("<w14:textFill>"),"{xml}");
+        let reopened=super::import(&output,&ImportOptions::default()).unwrap();
+        assert!(reopened.doc.blocks[0].text.spans().any(|(_,marks)|marks.size==Some(23.)&&marks.color_hex==Some(0x993366)));
+    }
+
+    #[test]
     fn wordart_nontext_runs_deletions_and_font_sizes_are_protected() {
         let base = authored_docx(crate::model::WordArtWarp::Wave, false);
+        let preserved=|bytes:&[u8]| {
+            let imported=super::import(bytes,&ImportOptions::default()).expect("valid foreign effect should import");
+            let BlockKind::TextBox(textbox)=&imported.doc.blocks[0].kind else {panic!("textbox missing")};
+            assert!(textbox.word_art.as_ref().unwrap().opaque_empty_effect_runs.iter().any(|raw|raw.contains("blurRad=\"999\"")));
+            assert!(imported.warnings.iter().any(|warning|warning.contains("appearance may differ")));
+        };
         let custom_shadow = r#"<w:r><w:rPr><w14:shadow w14:blurRad="999"/></w:rPr></w:r>"#;
-        let bad = rewrite_main(&base, |xml| insert_wps_textbox_run(xml, custom_shadow));
-        assert_unsupported(&bad);
-        let bad = rewrite_main(&base, |xml| edit_wps_textbox(xml, "</w:rPr><w:t", "</w:rPr><w:rPr><w14:shadow w14:blurRad=\"999\"/></w:rPr><w:t"));
-        assert_unsupported(&bad);
+        let bytes = rewrite_main(&base, |xml| insert_wps_textbox_run(xml, custom_shadow));
+        preserved(&bytes);
+        let mut bytes=bytes;
+        for pass in 0..2 {
+            let imported=super::import(&bytes,&ImportOptions::default()).unwrap_or_else(|e|panic!("empty run pass {pass}: {e}"));
+            let xml=crate::docxml::serialize(&imported.doc);let doc=crate::docxml::parse(&xml).unwrap();
+            let BlockKind::TextBox(textbox)=&doc.blocks[0].kind else {panic!("DocxXML textbox missing")};
+            assert!(textbox.word_art.as_ref().unwrap().opaque_empty_effect_runs.iter().any(|raw|raw.contains("blurRad=\"999\"")));
+            bytes=crate::docx::export(&doc,&Options::default()).bytes;
+        }
+        let reopened=super::import(&bytes,&ImportOptions::default()).unwrap();
+        let BlockKind::TextBox(textbox)=&reopened.doc.blocks[0].kind else {panic!("DOCX textbox missing")};
+        assert!(textbox.word_art.as_ref().unwrap().opaque_empty_effect_runs.iter().any(|raw|raw.contains("blurRad=\"999\"")));
+        let malformed = rewrite_main(&base, |xml| edit_wps_textbox(xml, "</w:rPr><w:t", "</w:rPr><w:rPr><w14:shadow w14:blurRad=\"999\"/></w:rPr><w:t"));
+        assert_unsupported(&malformed);
         let bad = rewrite_main(&base, |xml| edit_wps_textbox(xml, "<w:t xml:space=\"preserve\">first</w:t>", "<w:delText>first</w:delText>"));
         assert_unsupported(&bad);
         for value in ["NaN", "Inf", "0", "3277"] {
@@ -5759,6 +6059,12 @@ mod word_art_preflight_tests {
             replace_nth(xml, "<w:szCs w:val=\"72\"/>", "<w:szCs w:val=\"74\"/>", 1);
         });
         assert_unsupported(&bad);
+    }
+
+    #[test]
+    fn unknown_w14_effect_outside_textbox_remains_rejected() {
+        let xml=r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body><w:p><w:r><w:rPr><w14:futureEffect/></w:rPr><w:t>x</w:t></w:r></w:p></w:body></w:document>"#;
+        assert!(preflight_wordart_namespaces(xml,"word/document.xml",false).is_err());
     }
 
     #[test]
@@ -5775,7 +6081,7 @@ mod word_art_preflight_tests {
         let rebound_wps = rewrite_main(&base, |xml| replace_once(xml, "<wps:wsp>", "<wps:wsp xmlns:wps=\"urn:wrong\">"));
         assert_unsupported(&rebound_wps);
         let unknown_effect = rewrite_main(&base, |xml| replace_once(xml, "<w14:textFill>", "<w14:scene3d/><w14:textFill>"));
-        assert_unsupported(&unknown_effect);
+        assert!(super::import(&unknown_effect, &ImportOptions::default()).is_ok());
         let alias_effect = rewrite_main(&base, |xml| replace_once(xml, "<w14:textFill>", &format!("<x:scene3d xmlns:x=\"{W14_NS}\"/><w14:textFill>")));
         assert_unsupported(&alias_effect);
         let custom_warp = rewrite_main(&base, |xml| replace_once(xml, "</wps:bodyPr>", "<a:custTxWarp><a:avLst/></a:custTxWarp></wps:bodyPr>"));
@@ -5862,7 +6168,8 @@ mod word_art_preflight_tests {
         assert!(valid_root.exists(), "image control was not extracted");
         std::fs::remove_dir_all(&valid_root).unwrap();
 
-        let invalid = rewrite_main(&base, |xml| replace_once(xml, "w14:dir=\"2700000\"", "w14:dir=\"2700001\""));
+        let duplicate_shadow = "<w14:shadow w14:blurRad=\"38100\" w14:dist=\"19050\" w14:dir=\"2700000\" w14:sx=\"100000\" w14:sy=\"100000\" w14:algn=\"ctr\"><w14:srgbClr w14:val=\"000000\"><w14:alpha w14:val=\"40000\"/></w14:srgbClr></w14:shadow>";
+        let invalid = rewrite_main(&base, |xml| replace_once(xml, "</w14:shadow>", &format!("</w14:shadow>{duplicate_shadow}")));
         let rejected_root = std::env::temp_dir().join(format!("pureoffice-wordart-rejected-{}", uuid::Uuid::new_v4()));
         assert!(!rejected_root.exists());
         assert!(matches!(super::import(&invalid, &ImportOptions { library_root: Some(&rejected_root) }), Err(ImportError::Unsupported(_))));

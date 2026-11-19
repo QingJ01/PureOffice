@@ -5,8 +5,23 @@ use tiny_skia::{Path,PathBuilder,PathSegment,Point,Transform,Paint,Shader,Color,
 
 const MAX_PATH_VERBS:usize=262_144;
 
+#[derive(Debug,PartialEq)]
+pub enum PrepareError {MissingFont,MissingGlyph,Invalid(String)}
+impl From<String> for PrepareError {fn from(value:String)->Self {Self::Invalid(value)}}
+impl From<&str> for PrepareError {fn from(value:&str)->Self {Self::Invalid(value.into())}}
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {match self {Self::MissingFont=>f.write_str("No outline font installed / 缺少字体"),Self::MissingGlyph=>f.write_str("Font lacks some characters / 字体缺少部分字符"),Self::Invalid(message)=>f.write_str(message)}}
+}
+pub const PDF_FONT_WARNING:&str="艺术字缺少字体或字形：已用红色 U+ 编码诊断替代外观，原文仍可搜索 / WordArt font/glyph unavailable: red U+ diagnostics replace appearance; original text remains searchable";
+
 #[derive(Clone,Debug,PartialEq)]
 pub struct Colors {pub fill:Rgba,pub gradient:Option<Rgba>,pub outline:Option<Rgba>,pub glow:Option<Rgba>,pub shadow:Rgba}
+pub fn raster_scale(w:f32,h:f32)->f32 {4_f32.min(4096./w).min(4096./h).min((4_000_000./(w*h)).sqrt())}
+pub fn reflection_geometry(bounds:[f32;4],h:f32,scale:f32)->[f32;4] {
+    let source_bottom=(bounds[3]*scale).ceil()/scale;
+    let gap=(2.*scale).ceil()/scale;
+    [source_bottom,source_bottom+gap,(h*scale).ceil()/scale,2.*source_bottom+gap]
+}
 #[derive(Clone,Debug)]
 pub struct PreparedArt {pub layers:Vec<ArtLayer>,pub bounds:Option<[f32;4]>,pub frame:[f32;2],pub reflection:bool}
 #[derive(Clone,Debug)]
@@ -78,18 +93,41 @@ impl ttf_parser::OutlineBuilder for Outline<'_> {
     fn close(&mut self) {self.push(|p|p.close());}
 }
 
-fn path(art:&WordArt,text:&str,w:f32,h:f32) -> Result<Option<(Path,[f32;4])>,String> {
+struct OutlineGlyph {id:u16,x_advance:f32,x_offset:f32,y_offset:f32}
+struct OutlineRun {data:Arc<Vec<u8>>,index:u32,scale:f32,advance:f32,glyphs:Vec<OutlineGlyph>}
+
+fn outline_runs(text:&str,font:&str,size:f32)->Result<Vec<OutlineRun>,PrepareError> {
+    let selected=crate::pdf_portable::outline_runs(font,text);
+    if selected.is_empty()&&!text.is_empty(){return Err(PrepareError::MissingFont);}
+    selected.into_iter().map(|(data,index,text)| {
+        let face=rustybuzz::Face::from_slice(&data,index).ok_or("Invalid outline font / 字体不可用")?;
+        let scale=size/face.units_per_em() as f32;
+        let mut buffer=rustybuzz::UnicodeBuffer::new();buffer.push_str(&text);buffer.guess_segment_properties();
+        let shaped=rustybuzz::shape(&face,&[],buffer);
+        let mut advance=0.;let mut glyphs=Vec::new();
+        for (glyph,pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+            advance+=pos.x_advance as f32*scale;
+            glyphs.push(OutlineGlyph {id:glyph.glyph_id as u16,x_advance:pos.x_advance as f32,x_offset:pos.x_offset as f32,y_offset:pos.y_offset as f32});
+        }
+        Ok(OutlineRun {data,index,scale,advance,glyphs})
+    }).collect()
+}
+
+fn path(art:&WordArt,text:&str,w:f32,h:f32,font:&str) -> Result<Option<(Path,[f32;4])>,PrepareError> {
     if text.trim().is_empty() {return Ok(None);}
-    let (data,index)=crate::pdf_portable::outline_font().ok_or("No outline font installed / 缺少字体")?;
-    let face=rustybuzz::Face::from_slice(data,index).ok_or("Invalid outline font / 字体不可用")?;
-    let size=art.font_size.clamp(8.,144.); let scale=size/face.units_per_em() as f32; let mut path=PathBuilder::new(); let mut count=0; let mut verbs=0; let mut overflow=false;
-    let lines=text.lines().map(|line| {let mut b=rustybuzz::UnicodeBuffer::new(); b.push_str(line); b.guess_segment_properties(); rustybuzz::shape(&face,&[],b)}).collect::<Vec<_>>();
-    let widths=lines.iter().map(|line|line.glyph_positions().iter().map(|p|p.x_advance as f32*scale).sum::<f32>()).collect::<Vec<_>>(); let width=widths.iter().copied().fold(0.,f32::max);
+    let size=art.font_size.clamp(8.,144.); let mut path=PathBuilder::new(); let mut count=0; let mut verbs=0; let mut overflow=false;let mut missing=false;
+    let lines=text.lines().map(|line|outline_runs(line,font,size)).collect::<Result<Vec<_>,_>>()?;
+    let widths=lines.iter().map(|line|line.iter().map(|run|run.advance).sum::<f32>()).collect::<Vec<_>>(); let width=widths.iter().copied().fold(0.,f32::max);
     for (i,line) in lines.iter().enumerate() {let mut x=(width-widths[i])/2.; let y=i as f32*size*1.2;
-        for (glyph,pos) in line.glyph_infos().iter().zip(line.glyph_positions()) {count+=1; if count>4096 {return Err("WordArt exceeds 4096 glyphs / 艺术字过长".into());} else if glyph.glyph_id==0 {return Err("Font lacks some characters / 字体缺少部分字符".into());}
-            let budget={let mut outline=Outline {path:&mut path,x:x+pos.x_offset as f32*scale,y:y-pos.y_offset as f32*scale,scale,verbs:&mut verbs,overflow:&mut overflow,limit:MAX_PATH_VERBS};face.outline_glyph(ttf_parser::GlyphId(glyph.glyph_id as u16),&mut outline);outline.check_budget()};budget?;x+=pos.x_advance as f32*scale;
+        for run in line {
+            let face=rustybuzz::Face::from_slice(&run.data,run.index).ok_or("Invalid outline font / 字体不可用")?;
+            for glyph in &run.glyphs {count+=1; if count>4096 {return Err("WordArt exceeds 4096 glyphs / 艺术字过长".into());}
+                if glyph.id==0 {missing=true;x+=glyph.x_advance*run.scale;continue;}
+                let budget={let mut outline=Outline {path:&mut path,x:x+glyph.x_offset*run.scale,y:y-glyph.y_offset*run.scale,scale:run.scale,verbs:&mut verbs,overflow:&mut overflow,limit:MAX_PATH_VERBS};face.outline_glyph(ttf_parser::GlyphId(glyph.id),&mut outline);outline.check_budget()};budget?;x+=glyph.x_advance*run.scale;
+            }
         }
     }
+    if missing {return Err(PrepareError::MissingGlyph);}
     let Some(source)=path.finish() else {return Ok(None)}; let bounds=source.compute_tight_bounds().unwrap_or(source.bounds());
     if ![bounds.left(),bounds.top(),bounds.right(),bounds.bottom()].iter().all(|v|v.is_finite()) {return Err("Invalid WordArt outline bounds / 艺术字轮廓范围无效".into());}
     let margin=2.+(art.outline_width.max(0.)/2.).max(if art.glow.is_some() {4.} else {0.}).max(if art.shadow {2.} else {0.});
@@ -108,8 +146,16 @@ fn path(art:&WordArt,text:&str,w:f32,h:f32) -> Result<Option<(Path,[f32;4])>,Str
 }
 
 pub fn prepare(art:&WordArt,text:&str,w:f32,h:f32,colors:&Colors)->Result<PreparedArt,String> {
+    prepare_with_font(art,text,w,h,colors,"")
+}
+
+pub fn prepare_with_font(art:&WordArt,text:&str,w:f32,h:f32,colors:&Colors,font:&str)->Result<PreparedArt,String> {
+    prepare_with_font_checked(art,text,w,h,colors,font).map_err(|e|e.to_string())
+}
+
+pub fn prepare_with_font_checked(art:&WordArt,text:&str,w:f32,h:f32,colors:&Colors,font:&str)->Result<PreparedArt,PrepareError> {
     validate_request(art,text,w,h,colors)?;
-    let Some((path,bounds))=path(art,text,w,h)? else {return Ok(PreparedArt {layers:vec![],bounds:None,frame:[w,h],reflection:art.reflection})};
+    let Some((path,bounds))=path(art,text,w,h,font)? else {return Ok(PreparedArt {layers:vec![],bounds:None,frame:[w,h],reflection:art.reflection})};
     let path=Arc::new(path);let mut layers=Vec::with_capacity(11);
     let mut add=|transform,paint|layers.push(ArtLayer {path:path.clone(),transform,paint});
     if art.shadow {add([1.,0.,0.,1.,2.,2.],ArtPaint::Fill(ArtFill::Solid(colors.shadow)));}
@@ -120,12 +166,42 @@ pub fn prepare(art:&WordArt,text:&str,w:f32,h:f32,colors:&Colors)->Result<Prepar
     Ok(PreparedArt {layers,bounds:Some(bounds),frame:[w,h],reflection:art.reflection})
 }
 
+pub fn prepare_pdf(art:&WordArt,text:&str,w:f32,h:f32,colors:&Colors,font:&str)->Result<(PreparedArt,Option<&'static str>),String> {
+    match prepare_with_font_checked(art,text,w,h,colors,font) {
+        Ok(prepared)=>Ok((prepared,None)),
+        Err(PrepareError::MissingFont|PrepareError::MissingGlyph)=>Ok((font_diagnostic(text,w,h)?,Some(PDF_FONT_WARNING))),
+        Err(error)=>Err(error.to_string()),
+    }
+}
+
+fn font_diagnostic(text:&str,w:f32,h:f32)->Result<PreparedArt,String> {
+    if text.chars().count()>4096 {return Err("WordArt exceeds 4096 glyphs / 艺术字过长".into());}
+    // Escape every scalar to avoid ambiguity; stroke hex needs no installed font.
+    let tokens:Vec<_>=text.chars().map(|ch|format!("U+{:04X}",ch as u32)).collect();
+    let columns=((w/60.).floor() as usize).max(1).min(tokens.len().max(1));let rows=tokens.len().div_ceil(columns).max(1);
+    let scale=((w-4.).max(0.1)/(columns as f32*50.)).min((h-4.).max(0.1)/(rows as f32*12.));
+    let segments=[(0.,0.,4.,0.),(4.,0.,4.,4.),(4.,4.,4.,8.),(0.,8.,4.,8.),(0.,4.,0.,8.),(0.,0.,0.,4.),(0.,4.,4.,4.)];
+    let masks=[0x3f,0x06,0x5b,0x4f,0x66,0x6d,0x7d,0x07,0x7f,0x6f,0x77,0x7c,0x39,0x5e,0x79,0x71];
+    let mut path=PathBuilder::new();let mut verbs=0;
+    for (i,token) in tokens.iter().enumerate() {
+        for (j,ch) in token.chars().enumerate() {
+            let x=2.+((i%columns) as f32*50.+j as f32*6.)*scale;let y=2.+(i/columns) as f32*12.*scale;
+            let mask=if ch=='U' {0x3e} else {ch.to_digit(16).map(|n|masks[n as usize]).unwrap_or(0)};
+            let strokes:Vec<_>=if ch=='+' {vec![(0.,4.,4.,4.),(2.,2.,2.,6.)]} else {segments.iter().enumerate().filter(|(k,_)|mask&(1<<k)!=0).map(|(_,s)|*s).collect()};
+            for (a,b,c,d) in strokes {verbs+=2;if verbs+5>MAX_PATH_VERBS {return Err("WordArt exceeds 262144 path verbs / 艺术字路径过于复杂".into());}path.move_to(x+a*scale,y+b*scale);path.line_to(x+c*scale,y+d*scale);}
+        }
+    }
+    path.move_to(0.5,0.5);path.line_to(w-0.5,0.5);path.line_to(w-0.5,h-0.5);path.line_to(0.5,h-0.5);path.close();
+    let path=Arc::new(path.finish().ok_or("Invalid WordArt diagnostic geometry")?);
+    Ok(PreparedArt {layers:vec![ArtLayer {path,transform:[1.,0.,0.,1.,0.,0.],paint:ArtPaint::Stroke {color:Rgba {r:190,g:0,b:0,a:1.},width:scale.clamp(0.1,1.)}}],bounds:Some([0.,0.,w,h]),frame:[w,h],reflection:false})
+}
+
 pub fn render(art:&WordArt,text:&str,w:f32,h:f32,colors:&Colors) -> Result<Arc<Vec<u8>>,String> {
     validate_request(art,text,w,h,colors)?;
     static CACHE:OnceLock<Mutex<Cache>>=OnceLock::new(); let cache=CACHE.get_or_init(Default::default); let key=Key {art:art.clone(),text:text.into(),w,h,colors:colors.clone()};
     if let Ok(mut cached)=cache.lock() && let Some(i)=cached.iter().position(|(k,_)|k==&key) {let entry=cached.remove(i).unwrap(); let png=entry.1.clone(); cached.push_back(entry); return Ok(png);}
     let prepared=prepare(art,text,w,h,colors)?;
-    let scale=4_f32.min(4096./w).min(4096./h).min((4_000_000./(w*h)).sqrt()); let mut image=Pixmap::new((w*scale).ceil().max(1.) as u32,(h*scale).ceil().max(1.) as u32).ok_or("Cannot allocate WordArt / 无法分配艺术字图像")?;
+    let scale=raster_scale(w,h); let mut image=Pixmap::new((w*scale).ceil().max(1.) as u32,(h*scale).ceil().max(1.) as u32).ok_or("Cannot allocate WordArt / 无法分配艺术字图像")?;
     if let Some(bounds)=prepared.bounds {
         let tr=Transform::from_scale(scale,scale);
         for layer in &prepared.layers {
@@ -137,7 +213,7 @@ pub fn render(art:&WordArt,text:&str,w:f32,h:f32,colors:&Colors) -> Result<Arc<V
                 ArtPaint::Stroke {color:c,width}=>image.stroke_path(&path,&Paint {shader:Shader::SolidColor(color(*c)),..Default::default()},&Stroke {width:*width,..Default::default()},tr,None),
             }
         }
-        if prepared.reflection {let source=image.data().to_vec(); let (iw,ih)=(image.width() as usize,image.height() as usize); let bottom=(bounds[3]*scale).ceil() as usize; let start=(bottom+(2.*scale).ceil() as usize).min(ih); let dest=image.data_mut();
+        if prepared.reflection {let source=image.data().to_vec(); let (iw,ih)=(image.width() as usize,image.height() as usize); let [source_bottom,reflection_start,_,_]=reflection_geometry(bounds,h,scale);let bottom=(source_bottom*scale).round() as usize;let start=(reflection_start*scale).round() as usize;let start=start.min(ih); let dest=image.data_mut();
             for y in start..ih {let Some(sy)=bottom.checked_sub(y-start+1) else {break}; let fade=0.35*(1.-(y-start) as f32/(ih-start).max(1) as f32); for x in 0..iw {let a=(sy*iw+x)*4; let b=(y*iw+x)*4; let alpha=source[a+3] as f32/255.*fade; for c in 0..4 {dest[b+c]=(source[a+c] as f32*fade+dest[b+c] as f32*(1.-alpha)).round().min(255.) as u8;}}}
         }
     }
@@ -177,6 +253,13 @@ mod tests {
         for warp in [WordArtWarp::None,WordArtWarp::CurveUp,WordArtWarp::CurveDown,WordArtWarp::Wave,WordArtWarp::Inflate,WordArtWarp::Deflate] {
             let art=WordArt {warp,..art.clone()};assert!(prepare(&art,"A\n中",320.,90.,&colors).is_ok());
         }
+    }
+
+    #[test]
+    fn requested_system_font_supplies_missing_outline_glyphs() {
+        let colors=Colors {fill:Rgba {r:20,g:70,b:160,a:1.},gradient:None,outline:None,glow:None,shadow:Rgba {r:0,g:0,b:0,a:0.4}};
+        let art=WordArt::default();
+        assert!(prepare_with_font(&art,"مرحبا",240.,80.,&colors,"Noto Sans CJK SC").is_ok());
     }
 
     #[test]
