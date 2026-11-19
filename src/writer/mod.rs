@@ -5502,6 +5502,59 @@ mod ime_tests {
         assert_page_setup_unchanged(&view, cx, &doc_before, &setup_before, custom, generation_before);
     }
 
+    fn assert_large_custom_paper_survives_page_setup_edits(cx: &mut TestAppContext, custom: (f32, f32)) {
+        prepare_page_setup_test(cx);
+        let doc = Document { blocks: vec![Block::text("Large custom paper baseline")], ..Default::default() };
+        let mut setup = precise_page_setup();
+        setup.custom_paper_mm = Some(custom);
+        let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, setup, window, cx));
+        cx.simulate_resize(size(px(1600.), px(1200.)));
+        draw_scroll_field(cx);
+        let (doc_before, setup_before, generation_before) = view.update(cx, |view, _| {
+            (view.core.doc.clone(), view.page_setup().clone(), view.core.generation)
+        });
+
+        open_page_setup_dialog(&view, cx);
+        click_dialog_control(cx, "dlg-ok");
+        assert_page_setup_unchanged(&view, cx, &doc_before, &setup_before, Some(custom), generation_before);
+
+        let mut landscape = setup_before.clone();
+        landscape.portrait = false;
+        open_page_setup_dialog(&view, cx);
+        click_dialog_control(cx, "dlg-ps-landscape");
+        click_dialog_control(cx, "dlg-ok");
+        view.update(cx, |view, _| {
+            assert_eq!(view.core.doc, doc_before);
+            assert_eq!(view.page_setup(), &landscape);
+            assert_eq!(view.core.page_state().custom_paper_mm(), Some(custom));
+            assert_eq!(view.core.generation, generation_before + 1);
+        });
+
+        open_page_setup_dialog(&view, cx);
+        cx.simulate_input("4");
+        cx.simulate_keystrokes("enter");
+        draw_scroll_field(cx);
+        landscape.margins.top = mm_to_px(40.);
+        view.update(cx, |view, _| {
+            assert_eq!(view.core.doc, doc_before);
+            assert_eq!(view.page_setup(), &landscape);
+            assert_eq!(view.core.page_state().custom_paper_mm(), Some(custom));
+            assert_eq!(view.core.generation, generation_before + 2);
+            assert!(view.core.dirty);
+            assert!(view.dirty_flag.get());
+        });
+    }
+
+    #[gpui::test]
+    fn writer_page_setup_preserves_a2_dimensions_through_noop_orientation_and_margin_edits(cx: &mut TestAppContext) {
+        assert_large_custom_paper_survives_page_setup_edits(cx, (420., 594.));
+    }
+
+    #[gpui::test]
+    fn writer_page_setup_preserves_600x900_dimensions_through_noop_orientation_and_margin_edits(cx: &mut TestAppContext) {
+        assert_large_custom_paper_survives_page_setup_edits(cx, (600., 900.));
+    }
+
     #[gpui::test]
     fn writer_page_setup_cancel_and_escape_discard_edited_drafts(cx: &mut TestAppContext) {
         prepare_page_setup_test(cx);

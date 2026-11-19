@@ -665,6 +665,14 @@ fn cm_value(s: &str) -> Result<f32, &'static str> {
     Ok(v)
 }
 
+fn paper_cm_value(s: &str) -> Result<f32, &'static str> {
+    let v: f32 = s.parse().map_err(|_| crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"))?;
+    let mut setup = crate::page::PageSetup::default();
+    setup.custom_paper_mm = Some((v * 10., v * 10.));
+    setup.validate_paper_size().map_err(|_| crate::settings::tr("纸张尺寸超出支持范围", "Paper dimensions are outside the supported range"))?;
+    Ok(v)
+}
+
 fn cm_field_px_value(s: &str, original_px: f32) -> Result<f32, &'static str> {
     if s == format_cm(crate::page::px_to_mm(original_px) / 10.) {
         return Ok(original_px);
@@ -676,7 +684,7 @@ fn cm_field_mm_value(s: &str, original_mm: f32) -> Result<f32, &'static str> {
     if s == format_cm(original_mm / 10.) {
         return Ok(original_mm);
     }
-    cm_value(s).map(|v| v * 10.)
+    paper_cm_value(s).map(|v| v * 10.)
 }
 
 fn cm_field_px(d: &Dialogs, slot: FieldSlot, original_px: f32, cx: &App) -> Result<f32, &'static str> {
@@ -748,8 +756,6 @@ impl Dialog {
                 let _bottom = cm_field(d, FieldSlot::BottomCm, cx)?;
                 let _left = cm_field(d, FieldSlot::LeftCm, cx)?;
                 let _right = cm_field(d, FieldSlot::RightCm, cx)?;
-                let _w = cm_field(d, FieldSlot::PaperW, cx)?;
-                let _h = cm_field(d, FieldSlot::PaperH, cx)?;
                 let _header = cm_field(d, FieldSlot::HeaderEdge, cx)?;
                 let _footer = cm_field(d, FieldSlot::FooterEdge, cx)?;
                 let (original_w_mm, original_h_mm) = p.custom_mm.unwrap_or_else(|| p.setup.effective_paper_mm());
@@ -980,6 +986,9 @@ mod tests {
     #[test]
     fn page_setup_invalid_cm_fields_still_fail_validation() {
         assert!(cm_field_px_value("", 120.).is_err());
-        assert!(cm_field_mm_value("50.01", 210.).is_err());
+        assert_eq!(cm_field_mm_value("59.4", 210.).unwrap(), 594.);
+        assert_eq!(cm_field_mm_value("90", 210.).unwrap(), 900.);
+        assert!(cm_field_mm_value("0", 210.).is_err());
+        assert!(cm_field_mm_value("50000000", 210.).is_err());
     }
 }
