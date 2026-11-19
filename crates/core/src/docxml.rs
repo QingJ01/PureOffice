@@ -566,6 +566,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
         indent_left: e.attr("indent-left").and_then(parse_px).unwrap_or(0.),
         indent_right: e.attr("indent-right").and_then(parse_px).unwrap_or(0.),
         line_spacing: e.attr("line-spacing").and_then(|v| v.parse().ok()).unwrap_or(0.),
+        absolute_line_spacing: parse_absolute_line_spacing(e)?,
         space_before: e.attr("space-before").and_then(parse_px).unwrap_or(0.),
         space_after: e.attr("space-after").and_then(parse_px).unwrap_or(0.),
     };
@@ -643,6 +644,7 @@ fn parse_paragraph_format_revision(e: &Element) -> Option<crate::model::Paragrap
                 indent_left: e.attr("pformat-old-indent-left").and_then(parse_px).unwrap_or(0.),
                 indent_right: e.attr("pformat-old-indent-right").and_then(parse_px).unwrap_or(0.),
                 line_spacing: e.attr("pformat-old-line-spacing").and_then(|v| v.parse().ok()).unwrap_or(0.),
+                absolute_line_spacing: e.attr("pformat-old-line-rule").zip(e.attr("pformat-old-line-twips")).and_then(|(rule, value)| AbsoluteLineSpacing::parse(rule, value)),
                 space_before: e.attr("pformat-old-space-before").and_then(parse_px).unwrap_or(0.),
                 space_after: e.attr("pformat-old-space-after").and_then(parse_px).unwrap_or(0.),
             },
@@ -681,6 +683,7 @@ fn block_revision_attrs(b: &Block) -> String {
         for (name, value) in [("indent-first", p.para.indent_first), ("indent-left", p.para.indent_left), ("indent-right", p.para.indent_right), ("space-before", p.para.space_before), ("space-after", p.para.space_after), ("line-spacing", p.para.line_spacing)] {
             if value != 0. { out.push_str(&format!(" pformat-old-{name}=\"{}\"", fmt_num(value))); }
         }
+        if let Some(spacing) = p.para.absolute_line_spacing { out.push_str(&format!(" pformat-old-line-rule=\"{}\" pformat-old-line-twips=\"{}\"", spacing.rule(), spacing.twips())); }
     }
     out
 }
@@ -1210,6 +1213,14 @@ fn esc_attr(s: &str) -> String {
 }
 
 /// 段落属性 as attributes on the block tag (only non-default ones).
+fn parse_absolute_line_spacing(e: &Element) -> Result<Option<AbsoluteLineSpacing>> {
+    match (e.attr("line-rule"), e.attr("line-twips")) {
+        (None, None) => Ok(None),
+        (Some(rule), Some(value)) => AbsoluteLineSpacing::parse(rule, value).map(Some).ok_or_else(|| anyhow!("unsupported absolute line spacing")),
+        _ => Err(anyhow!("incomplete absolute line spacing")),
+    }
+}
+
 fn para_attr(b: &Block) -> String {
     let p = b.para;
     let mut out = String::new();
@@ -1227,6 +1238,7 @@ fn para_attr(b: &Block) -> String {
     if p.line_spacing != 0. {
         out.push_str(&format!(" line-spacing=\"{}\"", fmt_num(p.line_spacing)));
     }
+    if let Some(spacing) = p.absolute_line_spacing { out.push_str(&format!(" line-rule=\"{}\" line-twips=\"{}\"", spacing.rule(), spacing.twips())); }
     out
 }
 
