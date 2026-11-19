@@ -3691,6 +3691,11 @@ impl Core {
 
     fn apply_mark_ranges(&mut self, targets: Vec<(BlockId, Range<usize>)>, f: impl Fn(&mut Marks)) {
         if targets.is_empty() { return; }
+        let update = |marks: &mut Marks| {
+            let color = marks.color_hex; let name = marks.text_color.clone(); f(marks);
+            if marks.color_hex != color && marks.text_color == name { marks.text_color = None; }
+            else if marks.text_color != name && marks.color_hex == color { marks.color_hex = None; }
+        };
         let tracking = self.doc.tracking.enabled;
         let author = if self.doc.tracking.author.trim().is_empty() { "Local Author".to_string() } else { self.doc.tracking.author.trim().to_string() };
         let mut changed = false;
@@ -3701,7 +3706,7 @@ impl Core {
             for (span, marks) in text.spans() {
                 if span.start >= range.end || range.start >= span.end { continue; }
                 let mut after = marks.clone();
-                f(&mut after);
+                update(&mut after);
                 if &after == marks { continue; }
                 changed = true;
                 if !tracking { continue; }
@@ -3755,9 +3760,9 @@ impl Core {
             if let Some(text) = self.text_mut(id) {
                 text.update_marks(range, |marks| {
                     if !tracking || marks.tracked.as_ref().is_some_and(|revision| revision.kind == TrackKind::Ins && revision.author == author) {
-                        f(marks);
+                        update(marks);
                     } else {
-                        track_format_mutation(marks, metadata.as_ref(), &f);
+                        track_format_mutation(marks, metadata.as_ref(), &update);
                     }
                 });
             }
@@ -6474,6 +6479,17 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn pr18_new7_recolor_discards_stale_palette_name() {
+        let mut text = RichText::default(); text.push("x", Marks { text_color: Some(ColorName("red".into())), ..Default::default() });
+        let source = tracked_doc(text, "Ada"); let imported = crate::docx::import(&crate::docx::export(&source.doc, &Default::default()).bytes, &Default::default()).unwrap();
+        let mut c = Core::new(imported.doc); let id = c.doc.blocks[0].id; c.set_tracking(false, "Ada");
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 1) }; c.apply_marks(|marks| marks.color_hex = Some(0x123456));
+        let marks = c.doc.blocks[0].text.spans().next().unwrap().1; assert_eq!(marks.color_hex, Some(0x123456)); assert!(marks.text_color.is_none());
+        c.set_tracking(true, "Ada"); c.apply_marks(|marks| marks.bold = true); assert!(c.take_track_error().is_none());
+        assert!(crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()).is_ok());
     }
 
     #[test]
