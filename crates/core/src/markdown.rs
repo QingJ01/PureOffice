@@ -251,6 +251,7 @@ fn text_with_break_markers(text:&str,marker:&str)->String {
 
 fn source_path_link(src:&str)->String {
     let absolute=Path::new(src).is_absolute();
+    if absolute {return url::Url::from_file_path(src).map(|url|url.to_string()).unwrap_or_else(|_|src.to_string());}
     if !absolute&&url::Url::parse(src).is_ok() {return src.to_string();}
     let path=if cfg!(windows) {src.replace('\\',"/")} else {src.to_string()};
     let mut encoded=String::with_capacity(path.len());
@@ -355,8 +356,9 @@ fn inline(t: &RichText, files: &mut impl FnMut(&FileBlock) -> Option<String>,bre
 
 fn code_span(text:&str)->String {
     let tick=char::from(96);
-    let fence=tick.to_string().repeat(if text.contains(tick) {2} else {1});
-    format!("{fence}{text}{fence}")
+    let fence=tick.to_string().repeat(text.split(|ch|ch!=tick).map(str::len).max().unwrap_or(0)+1);
+    let pad=if text.starts_with(tick)||text.ends_with(tick)||(text.starts_with(' ')&&text.ends_with(' ')&&!text.chars().all(|ch|ch==' ')) {" "} else {""};
+    format!("{fence}{pad}{text}{pad}{fence}")
 }
 
 fn inline_html(t:&RichText,files:&mut impl FnMut(&FileBlock)->Option<String>,break_token:&str)->String {

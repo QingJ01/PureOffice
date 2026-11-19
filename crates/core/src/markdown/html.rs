@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn visual_document_export_preserves_absolute_path_url_semantics() {
-        let path=std::env::temp_dir().join("my dir").join("100% #图.png");
+        let path=std::env::temp_dir().join("my dir").join("literal%20 100% #图.png");
         let image=crate::model::Block::new(crate::model::BlockKind::Image {src_kind:"path".into(),src:path.to_string_lossy().into_owned(),width:None,height:None,caption:None,crop:None,wrap:None},crate::model::RichText::default());
         let doc=crate::model::Document {blocks:vec![image],..Default::default()};
         let markdown=crate::markdown::source_export(&doc);
@@ -246,9 +246,7 @@ mod tests {
 
         let spaced=std::env::temp_dir().join("my dir").join("image.png");
         let encoded=spaced.to_string_lossy().replace(' ',"%20");
-        let encoded_doc=crate::model::Document {blocks:vec![crate::model::Block::new(crate::model::BlockKind::Image {src_kind:"path".into(),src:encoded.to_string(),width:None,height:None,caption:None,crop:None,wrap:None},crate::model::RichText::default())],..Default::default()};
-        assert_eq!(crate::markdown::source_export(&encoded_doc),format!("![]({encoded})\n"));
-        let html=crate::markdown::export_html_document(&encoded_doc,"Encoded",None);
+        let html=export_html(&format!("![image]({encoded})"),"Encoded",None);
         let expected=url::Url::from_file_path(spaced).unwrap();
         assert!(html.contains(&format!("src=\"{expected}\"")),"{html}");
     }
@@ -348,5 +346,14 @@ mod tests {
         assert_eq!(html.matches("&lt;br&gt;").count(),1,"{html}");
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),"{html}");
         assert!(!html.contains("<script>"),"{html}");
+    }
+
+    #[test]
+    fn visual_inline_code_keeps_backtick_runs() {
+        let mut text=crate::model::RichText::default();
+        text.push("`one``\ntwo`",crate::model::Marks {code:true,..Default::default()});
+        let doc=crate::model::Document {blocks:vec![crate::model::Block::new(crate::model::BlockKind::Text,text)],..Default::default()};
+        let html=crate::markdown::export_html_document(&doc,"Code",None);
+        assert!(html.contains("<code>`one``</code><br><code>two`</code>"),"{html}");
     }
 }
