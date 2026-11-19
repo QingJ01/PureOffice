@@ -3763,7 +3763,10 @@ impl Core {
         }
         if let Some(error) = failure { self.reject_track_edit(error); return; }
         if !changed { return; }
-        if !tracking && targets.iter().any(|(id, range)| self.text_of(*id).is_some_and(|text| text.spans().any(|(span, marks)| span.start < range.end && range.start < span.end && marks.format_revision.is_some()))) {
+        if !tracking && targets.iter().any(|(id, range)| self.text_of(*id).is_some_and(|text| text.spans().any(|(span, marks)| {
+            if span.start >= range.end || range.start >= span.end || marks.format_revision.is_none() { return false; }
+            let mut after = marks.clone(); update(&mut after); after.comment = marks.comment.clone(); after != *marks
+        }))) {
             self.reject_track_edit(TrackEditError::Formatting); return;
         }
         let metadata = if tracking && needs_revision {
@@ -6563,6 +6566,15 @@ mod tests {
         assert!(c.text_of(ids[0]).unwrap().spans().all(|(_, marks)| !marks.bold && marks.format_revision.is_none()));
         assert!(c.text_of(ids[1]).unwrap().spans().all(|(_, marks)| !marks.bold && marks.format_revision.is_none()));
         assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
+    }
+
+    #[test]
+    fn pr18_round3_0001_comments_survive_pending_format_history() {
+        let mut c = tracked_doc(RichText::plain("text"), "Ada"); let id = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 4) }; c.apply_marks(|m| m.bold = true); c.set_tracking(false, "Ada");
+        c.apply_marks(|m| m.comment = Some("note".into()));
+        assert_eq!(c.text_of(id).unwrap().spans().next().unwrap().1.comment.as_deref(), Some("note"));
+        c.review_all(false); assert_eq!(c.text_of(id).unwrap().spans().next().unwrap().1.comment.as_deref(), Some("note"));
     }
 
     #[test]
