@@ -43,6 +43,10 @@ pub fn export(doc: &Document, opts: &Options) -> ExportDocx {
 fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::Package>) -> ExportDocx {
     let default_page = PageSetup::default();
     let page = opts.page.unwrap_or(&default_page);
+    let mut settings_page = page.clone();
+    doc.for_each_block(|block| {
+        if let BlockKind::Section { setup, .. } = &block.kind { settings_page.even_odd |= setup.even_odd; }
+    });
     let mut w = DocxWriter {
         opts,
         page,
@@ -58,6 +62,9 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         footnotes: vec![],
         endnotes: vec![],
         reserved: source.and_then(|p|p.main_part().map(|m|p.rels(&m))).unwrap_or_default().into_iter().map(|r|r.id).collect(),
+        header_footers: vec![],
+        preserve_header_footer_refs: source.is_some(),
+        even_odd: settings_page.even_odd,
     };
     let body = w.document(doc);
     // Footnote/endnote parts exist iff the body referenced any; their rels
@@ -80,21 +87,12 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
     put(&mut z, "word/document.xml", body.as_bytes());
     put(&mut z, "word/_rels/document.xml.rels", w.document_rels().as_bytes());
     put(&mut z, "word/styles.xml", STYLES.as_bytes());
-    put(&mut z, "word/settings.xml", settings_xml(page, &doc.tracking).as_bytes());
+    put(&mut z, "word/settings.xml", settings_xml(&settings_page, &doc.tracking).as_bytes());
     put(&mut z, "word/fontTable.xml", FONT_TABLE.as_bytes());
     put(&mut z, "word/numbering.xml", numbering.as_bytes());
     put(&mut z, "word/theme/theme1.xml", THEME.as_bytes());
-    if !page.header.is_empty() {
-        put(&mut z, "word/header1.xml", hf_part("w:hdr", "Header", &page.header).as_bytes());
-    }
-    if !page.footer.is_empty() {
-        put(&mut z, "word/footer1.xml", hf_part("w:ftr", "Footer", &page.footer).as_bytes());
-    }
-    if page.even_odd && !page.header_even.is_empty() {
-        put(&mut z, "word/header2.xml", hf_part("w:hdr", "Header", &page.header_even).as_bytes());
-    }
-    if page.even_odd && !page.footer_even.is_empty() {
-        put(&mut z, "word/footer2.xml", hf_part("w:ftr", "Footer", &page.footer_even).as_bytes());
+    for (_, name, xml) in &w.header_footers {
+        put(&mut z, &format!("word/{name}"), xml.as_bytes());
     }
     if !w.footnotes.is_empty() {
         put(&mut z, "word/footnotes.xml", notes_xml("w:footnotes", "w:footnote", &w.footnotes).as_bytes());
@@ -144,6 +142,9 @@ struct DocxWriter<'a> {
     footnotes: Vec<String>,
     endnotes: Vec<String>,
     reserved: std::collections::HashSet<String>,
+    header_footers: Vec<(&'static str, String, String)>,
+    preserve_header_footer_refs: bool,
+    even_odd: bool,
 }
 
 const REL_OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -156,7 +157,7 @@ impl DocxWriter<'_> {
     }
 
     /// Allocate the fixed document parts first so their rIds are stable.
-    fn seed_rels(&mut self) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    fn seed_rels(&mut self) -> String {
         self.rel("styles", "styles.xml", false);
         self.rel("settings", "settings.xml", false);
         self.rel("numbering", "numbering.xml", false);
@@ -165,17 +166,43 @@ impl DocxWriter<'_> {
         if !self.comment_ids.is_empty() {
             self.rel("comments", "comments.xml", false);
         }
-        let header = (!self.page.header.is_empty()).then(|| self.rel("header", "header1.xml", false));
-        let footer = (!self.page.footer.is_empty()).then(|| self.rel("footer", "footer1.xml", false));
-        let header_even = (self.page.even_odd && !self.page.header_even.is_empty()).then(|| self.rel("header", "header2.xml", false));
-        let footer_even = (self.page.even_odd && !self.page.footer_even.is_empty()).then(|| self.rel("footer", "footer2.xml", false));
-        (header, footer, header_even, footer_even)
+        self.header_footer_refs(self.page, "")
+    }
+
+    fn header_footer_refs(&mut self, page: &PageSetup, raw: &str) -> String {
+        let preserved = self.preserve_header_footer_refs.then(|| pureoffice_opc::xml::parse(raw)).flatten();
+        let empty = crate::page::HeaderFooter::default();
+        let mut slots = vec![("header", "default", &page.header), ("footer", "default", &page.footer)];
+        if self.even_odd {
+            slots.push(("header", "even", if page.even_odd { &page.header_even } else { &page.header }));
+            slots.push(("footer", "even", if page.even_odd { &page.footer_even } else { &page.footer }));
+        }
+        if page.title_page {
+            slots.push(("header", "first", &empty));
+            slots.push(("footer", "first", &empty));
+        }
+        let mut refs = String::new();
+        if let Some(root) = &preserved {
+            for child in &root.children {
+                if matches!(child.name.as_str(), "headerReference" | "footerReference") { refs.push_str(&raw[child.span.0..child.span.1]); }
+            }
+        }
+        for (kind, slot, hf) in slots {
+            if preserved.as_ref().is_some_and(|root| root.children.iter().any(|child| child.name == format!("{kind}Reference") && child.attr("type") == Some(slot))) { continue; }
+            let index = self.header_footers.iter().filter(|(k, _, _)| *k == kind).count() + 1;
+            let name = format!("{kind}{index}.xml");
+            let id = self.rel(kind, &name, false);
+            let (tag, style) = if kind == "header" { ("w:hdr", "Header") } else { ("w:ftr", "Footer") };
+            self.header_footers.push((kind, name, hf_part(tag, style, hf)));
+            write!(refs, "<w:{kind}Reference w:type=\"{slot}\" r:id=\"{id}\"/>").unwrap();
+        }
+        refs
     }
 
     // ---------- document.xml ----------
 
     fn document(&mut self, doc: &Document) -> String {
-        let (header, footer, header_even, footer_even) = self.seed_rels();
+        let refs = self.seed_rels();
         let mut out = String::with_capacity(1 << 16);
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
         out.push_str("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"");
@@ -209,18 +236,7 @@ impl DocxWriter<'_> {
         // sectPr closes the body (schema order: refs, pgSz, pgMar, cols,
         // titlePg, docGrid).
         out.push_str("<w:sectPr>");
-        if let Some(id) = &header {
-            write!(out, "<w:headerReference w:type=\"default\" r:id=\"{id}\"/>").unwrap();
-        }
-        if let Some(id) = &footer {
-            write!(out, "<w:footerReference w:type=\"default\" r:id=\"{id}\"/>").unwrap();
-        }
-        if let Some(id) = &header_even {
-            write!(out, "<w:headerReference w:type=\"even\" r:id=\"{id}\"/>").unwrap();
-        }
-        if let Some(id) = &footer_even {
-            write!(out, "<w:footerReference w:type=\"even\" r:id=\"{id}\"/>").unwrap();
-        }
+        out.push_str(&refs);
         out.push_str(&sect_children(self.page));
         out.push_str("</w:sectPr>");
         out.push_str("</w:body></w:document>");
@@ -229,14 +245,24 @@ impl DocxWriter<'_> {
 
     /// A `Section` block → `w:p` with `w:pPr/w:sectPr`: the section that
     /// ends here. `raw` (the imported sectPr verbatim, until the page
-    /// dialog edits it) is written back untouched; else the setup makes one.
+    /// dialog edits it) is retained with its source package.
     fn section_break(&mut self, raw: &str, setup: &crate::page::PageSetup) -> String {
-        if !raw.is_empty() {
-            return format!("<w:p><w:pPr>{raw}</w:pPr></w:p>");
+        let refs = self.header_footer_refs(setup, raw);
+        let mut section = String::from("<w:sectPr");
+        if let Some(root) = pureoffice_opc::xml::parse(raw) {
+            for (key, value) in &root.attrs { write!(section, " {key}=\"{}\"", xml(value)).unwrap(); }
+            section.push('>');
+            section.push_str(&refs);
+            for child in &root.children {
+                if !matches!(child.name.as_str(), "headerReference" | "footerReference") { section.push_str(&raw[child.span.0..child.span.1]); }
+            }
+        } else {
+            section.push('>');
+            section.push_str(&refs);
+            section.push_str(&sect_children(setup));
         }
-        // Header/footer refs: the model doesn't carry per-section ones yet —
-        // Word inherits the previous section's, which is the safe default.
-        format!("<w:p><w:pPr><w:sectPr>{}</w:sectPr></w:pPr></w:p>", sect_children(setup))
+        section.push_str("</w:sectPr>");
+        format!("<w:p><w:pPr>{section}</w:pPr></w:p>")
     }
 
     /// `w:p` with the given pPr fragment ("" for none) over a RichText.
@@ -1028,17 +1054,8 @@ impl DocxWriter<'_> {
         if !self.comment_ids.is_empty() {
             s.push_str("<Override PartName=\"/word/comments.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml\"/>");
         }
-        if !self.page.header.is_empty() {
-            s.push_str("<Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>");
-        }
-        if !self.page.footer.is_empty() {
-            s.push_str("<Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>");
-        }
-        if self.page.even_odd && !self.page.header_even.is_empty() {
-            s.push_str("<Override PartName=\"/word/header2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>");
-        }
-        if self.page.even_odd && !self.page.footer_even.is_empty() {
-            s.push_str("<Override PartName=\"/word/footer2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>");
+        for (kind, name, _) in &self.header_footers {
+            write!(s, "<Override PartName=\"/word/{name}\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml\"/>").unwrap();
         }
         if !self.footnotes.is_empty() {
             s.push_str("<Override PartName=\"/word/footnotes.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml\"/>");
@@ -2663,5 +2680,79 @@ mod tests {
             BlockKind::Section { setup, .. } => Some(setup), _ => None,
         }).unwrap();
         assert_eq!((setup.sect_pr().pg_w, setup.sect_pr().pg_h), (9638, 13606));
+        assert!(!setup.footer.page_number);
+    }
+
+    #[test]
+    fn section_footer_page_number_off_survives_plain_and_preserving_exports() {
+        let input = include_bytes!("../tests/fixtures/custom-middle-input.docx");
+        let imported = import(input, &ImportOptions::default()).unwrap();
+        let source = pureoffice_opc::Package::read(input).unwrap();
+        let section_setups = |doc: &Document, global: &PageSetup| {
+            let mut setups = doc.blocks.iter().filter_map(|block| match &block.kind {
+                BlockKind::Section { setup, .. } => Some((**setup).clone()), _ => None,
+            }).collect::<Vec<_>>();
+            setups.push(global.clone());
+            setups
+        };
+        for changed in 0..2 {
+            let mut core = crate::editor::core::Core::new(imported.doc.clone());
+            let ids = core.doc.blocks.iter().filter_map(|block| matches!(block.kind, BlockKind::Section { .. }).then_some(block.id)).collect::<Vec<_>>();
+            let mut setup = core.section_setup(ids[changed]).unwrap();
+            setup.footer.page_number = false;
+            assert!(core.set_section_page(ids[changed], setup));
+            let expected = section_setups(&core.doc, &imported.page);
+            for source in [None, Some(&source)] {
+                let saved = export_preserving(&core.doc, &Options { page: Some(&imported.page), ..Default::default() }, source, pureoffice_opc::FileKind::Docx).unwrap();
+                let reopened = import(&saved.bytes, &ImportOptions::default()).unwrap();
+                let actual = section_setups(&reopened.doc, &reopened.page);
+                assert_eq!(actual.len(), 3);
+                for (actual, expected) in actual.iter().zip(&expected) {
+                    assert_eq!(actual.sect_pr(), expected.sect_pr());
+                    assert_eq!(actual.header.render(1, 3), expected.header.render(1, 3));
+                    assert_eq!(actual.footer, expected.footer);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn section_header_footer_parts_keep_empty_even_and_first_slots_separate() {
+        let mut opening = PageSetup::default();
+        opening.header.align = "center".into();
+        opening.header_even.align = "center".into();
+        opening.header.text = "OPEN".into();
+        opening.header_even.text = "OPEN EVEN".into();
+        opening.footer_even = crate::page::HeaderFooter::centered(true);
+        opening.even_odd = true;
+        let mut middle = opening.clone();
+        middle.header = crate::page::HeaderFooter::centered(false);
+        middle.footer = crate::page::HeaderFooter::centered(false);
+        middle.header_even = crate::page::HeaderFooter::centered(false);
+        middle.footer_even = crate::page::HeaderFooter::centered(false);
+        middle.title_page = true;
+        let mut global = opening.clone();
+        global.header.text = "FINAL".into();
+        global.header_even.text = "FINAL EVEN".into();
+        global.title_page = true;
+        let doc = Document { blocks: vec![
+            Block::text("Opening"), Block::new(BlockKind::Section { setup: Box::new(opening.clone()), raw: String::new() }, Default::default()),
+            Block::text("Middle"), Block::new(BlockKind::Section { setup: Box::new(middle.clone()), raw: String::new() }, Default::default()),
+            Block::text("Final"),
+        ], ..Default::default() };
+        let bytes = export(&doc, &Options { page: Some(&global), ..Default::default() }).bytes;
+        let package = pureoffice_opc::Package::read(&bytes).unwrap();
+        let main = package.text("word/document.xml").unwrap();
+        assert_eq!(main.matches("w:type=\"first\"").count(), 4);
+        for rel in package.rels("word/document.xml") { if !rel.external { assert!(package.has(&rel.target), "{}", rel.target); } }
+        let reopened = import(&bytes, &ImportOptions::default()).unwrap();
+        let actual = reopened.doc.blocks.iter().filter_map(|block| match &block.kind { BlockKind::Section { setup, .. } => Some(setup.as_ref()), _ => None }).chain(std::iter::once(&reopened.page)).collect::<Vec<_>>();
+        for (actual, expected) in actual.iter().zip([&opening, &middle, &global]) {
+            assert_eq!(actual.header, expected.header);
+            assert_eq!(actual.footer, expected.footer);
+            assert_eq!(actual.header_even, expected.header_even);
+            assert_eq!(actual.footer_even, expected.footer_even);
+            assert_eq!(actual.title_page, expected.title_page);
+        }
     }
 }

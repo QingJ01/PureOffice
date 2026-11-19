@@ -864,6 +864,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         footnotes: notes(&footnotes_xml),
         endnotes: notes(&endnotes_xml),
         even_odd: even_odd(&settings_xml),
+        last_header: None,
+        last_footer: None,
         last_even_header: None,
         last_even_footer: None,
         extra_sections: vec![],
@@ -900,6 +902,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         footnotes: notes(&footnotes_xml),
         endnotes: notes(&endnotes_xml),
         even_odd: even_odd(&settings_xml),
+        last_header: None,
+        last_footer: None,
         last_even_header: None,
         last_even_footer: None,
         extra_sections: vec![],
@@ -2225,8 +2229,10 @@ struct Imp<'a> {
     endnotes: FxHashMap<String, String>,
     /// `w:evenAndOddHeaders` in settings.xml.
     even_odd: bool,
-    /// Last seen even-page parts: Word's sectPr inherits missing
+    /// Last seen parts: Word's sectPr inherits missing
     /// header/footer references from the previous section.
+    last_header: Option<HeaderFooter>,
+    last_footer: Option<HeaderFooter>,
     last_even_header: Option<HeaderFooter>,
     last_even_footer: Option<HeaderFooter>,
     /// Raw sectPr XML of sections before the last (single-PageSetup model).
@@ -2912,6 +2918,10 @@ impl Imp<'_> {
             }
         }
         page.title_page = s.el("w:titlePg").is_some();
+        if let Some(hf) = &self.last_header { page.header = hf.clone(); }
+        if let Some(hf) = &self.last_footer { page.footer = hf.clone(); }
+        if let Some(hf) = &self.last_even_header { page.header_even = hf.clone(); }
+        if let Some(hf) = &self.last_even_footer { page.footer_even = hf.clone(); }
         let header_footer_rels = z.rels(main);
         for r in s.els("w:headerReference") {
             let target = r.attr("r:id").and_then(|id| header_footer_target(&header_footer_rels, id));
@@ -2923,7 +2933,6 @@ impl Imp<'_> {
                 }
                 Some("even") => {
                     if let Some(hf) = target.and_then(|t| self.hf_part(t, z)) {
-                        self.last_even_header = Some(hf.clone());
                         page.header_even = hf;
                     }
                 }
@@ -2940,25 +2949,16 @@ impl Imp<'_> {
                 }
                 Some("even") => {
                     if let Some(hf) = target.and_then(|t| self.hf_part(t, z)) {
-                        self.last_even_footer = Some(hf.clone());
                         page.footer_even = hf;
                     }
                 }
                 _ => {}
             }
         }
-        // Word inheritance: a section without its own even refs keeps the
-        // previous section's even header/footer.
-        if page.header_even.is_empty()
-            && let Some(hf) = self.last_even_header.clone()
-        {
-            page.header_even = hf;
-        }
-        if page.footer_even.is_empty()
-            && let Some(hf) = self.last_even_footer.clone()
-        {
-            page.footer_even = hf;
-        }
+        self.last_header = Some(page.header.clone());
+        self.last_footer = Some(page.footer.clone());
+        self.last_even_header = Some(page.header_even.clone());
+        self.last_even_footer = Some(page.footer_even.clone());
         Ok(page)
     }
 
