@@ -146,7 +146,7 @@ pub struct PdfDoc {
 pub const WORDART_REFLECTION_BANDS: usize = 128;
 
 pub fn wordart_items(art:&crate::model::WordArt,text:&str,w:f32,h:f32,colors:&crate::wordart::Colors,font:&str,size:f32)->Result<Vec<Item>,String> {
-    let prepared=crate::wordart::prepare(art,text,w,h,colors)?;
+    let prepared=crate::wordart::prepare_with_font(art,text,w,h,colors,font)?;
     let frame=prepared.frame;
     let mut painted:Vec<Item>=prepared.layers.iter().cloned().map(|layer|Item::ArtPath {layer}).collect();
     if prepared.reflection && let Some(bounds)=prepared.bounds {

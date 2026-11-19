@@ -84,16 +84,38 @@ impl ttf_parser::OutlineBuilder for Outline<'_> {
     fn close(&mut self) {self.push(|p|p.close());}
 }
 
-fn path(art:&WordArt,text:&str,w:f32,h:f32) -> Result<Option<(Path,[f32;4])>,String> {
+struct OutlineGlyph {id:u16,x_advance:f32,x_offset:f32,y_offset:f32}
+struct OutlineRun {data:Arc<Vec<u8>>,index:u32,scale:f32,advance:f32,glyphs:Vec<OutlineGlyph>}
+
+fn outline_runs(text:&str,font:&str,size:f32)->Result<Vec<OutlineRun>,String> {
+    let selected=crate::pdf_portable::outline_runs(font,text);
+    if selected.is_empty()&&!text.is_empty(){return Err("No outline font installed / 缺少字体".into());}
+    selected.into_iter().map(|(data,index,text)| {
+        let face=rustybuzz::Face::from_slice(&data,index).ok_or("Invalid outline font / 字体不可用")?;
+        let scale=size/face.units_per_em() as f32;
+        let mut buffer=rustybuzz::UnicodeBuffer::new();buffer.push_str(&text);buffer.guess_segment_properties();
+        let shaped=rustybuzz::shape(&face,&[],buffer);
+        let mut advance=0.;let mut glyphs=Vec::new();
+        for (glyph,pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+            if glyph.glyph_id==0{return Err("Font lacks some characters / 字体缺少部分字符".into());}
+            advance+=pos.x_advance as f32*scale;
+            glyphs.push(OutlineGlyph {id:glyph.glyph_id as u16,x_advance:pos.x_advance as f32,x_offset:pos.x_offset as f32,y_offset:pos.y_offset as f32});
+        }
+        Ok(OutlineRun {data,index,scale,advance,glyphs})
+    }).collect()
+}
+
+fn path(art:&WordArt,text:&str,w:f32,h:f32,font:&str) -> Result<Option<(Path,[f32;4])>,String> {
     if text.trim().is_empty() {return Ok(None);}
-    let (data,index)=crate::pdf_portable::outline_font().ok_or("No outline font installed / 缺少字体")?;
-    let face=rustybuzz::Face::from_slice(data,index).ok_or("Invalid outline font / 字体不可用")?;
-    let size=art.font_size.clamp(8.,144.); let scale=size/face.units_per_em() as f32; let mut path=PathBuilder::new(); let mut count=0; let mut verbs=0; let mut overflow=false;
-    let lines=text.lines().map(|line| {let mut b=rustybuzz::UnicodeBuffer::new(); b.push_str(line); b.guess_segment_properties(); rustybuzz::shape(&face,&[],b)}).collect::<Vec<_>>();
-    let widths=lines.iter().map(|line|line.glyph_positions().iter().map(|p|p.x_advance as f32*scale).sum::<f32>()).collect::<Vec<_>>(); let width=widths.iter().copied().fold(0.,f32::max);
+    let size=art.font_size.clamp(8.,144.); let mut path=PathBuilder::new(); let mut count=0; let mut verbs=0; let mut overflow=false;
+    let lines=text.lines().map(|line|outline_runs(line,font,size)).collect::<Result<Vec<_>,_>>()?;
+    let widths=lines.iter().map(|line|line.iter().map(|run|run.advance).sum::<f32>()).collect::<Vec<_>>(); let width=widths.iter().copied().fold(0.,f32::max);
     for (i,line) in lines.iter().enumerate() {let mut x=(width-widths[i])/2.; let y=i as f32*size*1.2;
-        for (glyph,pos) in line.glyph_infos().iter().zip(line.glyph_positions()) {count+=1; if count>4096 {return Err("WordArt exceeds 4096 glyphs / 艺术字过长".into());} else if glyph.glyph_id==0 {return Err("Font lacks some characters / 字体缺少部分字符".into());}
-            let budget={let mut outline=Outline {path:&mut path,x:x+pos.x_offset as f32*scale,y:y-pos.y_offset as f32*scale,scale,verbs:&mut verbs,overflow:&mut overflow,limit:MAX_PATH_VERBS};face.outline_glyph(ttf_parser::GlyphId(glyph.glyph_id as u16),&mut outline);outline.check_budget()};budget?;x+=pos.x_advance as f32*scale;
+        for run in line {
+            let face=rustybuzz::Face::from_slice(&run.data,run.index).ok_or("Invalid outline font / 字体不可用")?;
+            for glyph in &run.glyphs {count+=1; if count>4096 {return Err("WordArt exceeds 4096 glyphs / 艺术字过长".into());}
+                let budget={let mut outline=Outline {path:&mut path,x:x+glyph.x_offset*run.scale,y:y-glyph.y_offset*run.scale,scale:run.scale,verbs:&mut verbs,overflow:&mut overflow,limit:MAX_PATH_VERBS};face.outline_glyph(ttf_parser::GlyphId(glyph.id),&mut outline);outline.check_budget()};budget?;x+=glyph.x_advance*run.scale;
+            }
         }
     }
     let Some(source)=path.finish() else {return Ok(None)}; let bounds=source.compute_tight_bounds().unwrap_or(source.bounds());
@@ -114,8 +136,12 @@ fn path(art:&WordArt,text:&str,w:f32,h:f32) -> Result<Option<(Path,[f32;4])>,Str
 }
 
 pub fn prepare(art:&WordArt,text:&str,w:f32,h:f32,colors:&Colors)->Result<PreparedArt,String> {
+    prepare_with_font(art,text,w,h,colors,"")
+}
+
+pub fn prepare_with_font(art:&WordArt,text:&str,w:f32,h:f32,colors:&Colors,font:&str)->Result<PreparedArt,String> {
     validate_request(art,text,w,h,colors)?;
-    let Some((path,bounds))=path(art,text,w,h)? else {return Ok(PreparedArt {layers:vec![],bounds:None,frame:[w,h],reflection:art.reflection})};
+    let Some((path,bounds))=path(art,text,w,h,font)? else {return Ok(PreparedArt {layers:vec![],bounds:None,frame:[w,h],reflection:art.reflection})};
     let path=Arc::new(path);let mut layers=Vec::with_capacity(11);
     let mut add=|transform,paint|layers.push(ArtLayer {path:path.clone(),transform,paint});
     if art.shadow {add([1.,0.,0.,1.,2.,2.],ArtPaint::Fill(ArtFill::Solid(colors.shadow)));}
@@ -183,6 +209,13 @@ mod tests {
         for warp in [WordArtWarp::None,WordArtWarp::CurveUp,WordArtWarp::CurveDown,WordArtWarp::Wave,WordArtWarp::Inflate,WordArtWarp::Deflate] {
             let art=WordArt {warp,..art.clone()};assert!(prepare(&art,"A\n中",320.,90.,&colors).is_ok());
         }
+    }
+
+    #[test]
+    fn requested_system_font_supplies_missing_outline_glyphs() {
+        let colors=Colors {fill:Rgba {r:20,g:70,b:160,a:1.},gradient:None,outline:None,glow:None,shadow:Rgba {r:0,g:0,b:0,a:0.4}};
+        let art=WordArt::default();
+        assert!(prepare_with_font(&art,"مرحبا",240.,80.,&colors,"Noto Sans CJK SC").is_ok());
     }
 
     #[test]

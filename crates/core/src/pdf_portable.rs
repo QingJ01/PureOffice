@@ -56,14 +56,42 @@ fn bold() -> Option<&'static Face> {
     .or_else(regular)
 }
 
+fn database()->&'static fontdb::Database {
+    static DB:OnceLock<fontdb::Database>=OnceLock::new();
+    DB.get_or_init(|| {let mut db=fontdb::Database::new();db.load_system_fonts();db})
+}
+
+fn face_data(id:fontdb::ID)->Option<(Arc<Vec<u8>>,u32)> {
+    static CACHE:OnceLock<Mutex<HashMap<fontdb::ID,(Arc<Vec<u8>>,u32)>>>=OnceLock::new();
+    let cache=CACHE.get_or_init(Default::default);
+    if let Ok(cache)=cache.lock() && let Some(data)=cache.get(&id) {return Some(data.clone());}
+    let loaded=database().with_face_data(id,|data,index|(Arc::new(data.to_vec()),index))?;
+    if let Ok(mut cache)=cache.lock() {cache.insert(id,loaded.clone());}
+    Some(loaded)
+}
+
+fn system_face_for_char(ch:char,span:&Span)->Option<Face> {
+    static CACHE:OnceLock<Mutex<HashMap<(char,bool,bool),Option<Face>>>>=OnceLock::new();
+    let cache=CACHE.get_or_init(Default::default);let key=(ch,span.bold,span.italic);
+    if let Ok(cache)=cache.lock() && let Some(face)=cache.get(&key) {return face.clone();}
+    let db=database();
+    let id=db.faces().find_map(|info|db.with_face_data(info.id,|data,index| {
+        let face=ttf_parser::Face::parse(data,index).ok()?;
+        face.glyph_index(ch).filter(|glyph|glyph.0!=0)?;
+        Some(info.id)
+    }).flatten());
+    let found=id.and_then(face_data).map(|(data,index)|Face {data,index,bold:span.bold,italic:span.italic});
+    if let Ok(mut cache)=cache.lock() {if cache.len()>=512 {cache.clear();}cache.insert(key,found.clone());}
+    found
+}
+
 fn face(span: &Span) -> Option<Face> {
     {
-        static DB:OnceLock<fontdb::Database>=OnceLock::new();
         static CACHE:OnceLock<Mutex<HashMap<(String,bool,bool),Option<Face>>>>=OnceLock::new();
         let key=(span.font.clone(),span.bold,span.italic);
         let cache=CACHE.get_or_init(Default::default);
         if let Ok(c)=cache.lock() && let Some(f)=c.get(&key) {return f.clone().or_else(||if span.bold {bold()} else {regular()}.cloned());}
-        let db=DB.get_or_init(|| {let mut db=fontdb::Database::new();db.load_system_fonts();db});
+        let db=database();
         let family=match span.font.as_str() {""|".SystemUIFont"=>if cfg!(target_os="macos") {fontdb::Family::Name(".SF NS")} else if cfg!(target_os="windows") {fontdb::Family::Name("Segoe UI")} else {fontdb::Family::SansSerif},".AppleSystemUIFontMonospaced"=>fontdb::Family::Monospace,name=>fontdb::Family::Name(name)};
         let found=db.query(&fontdb::Query {families:&[family],weight:if span.bold {fontdb::Weight::BOLD} else {fontdb::Weight::NORMAL},style:if span.italic {fontdb::Style::Italic} else {fontdb::Style::Normal},..Default::default()})
             .and_then(|id|db.with_face_data(id,|data,index|Face {data:Arc::new(data.to_vec()),index,bold:span.bold,italic:span.italic}));
@@ -76,17 +104,27 @@ fn face(span: &Span) -> Option<Face> {
 fn runs(span:&Span) -> Vec<(Face,&str)> {
     let Some(primary)=face(span) else {return vec![]};
     let fallback=if span.bold {bold()} else {regular()};
+    let system=face(&Span {text:String::new(),font:String::new(),size:span.size,bold:span.bold,italic:span.italic,color:span.color,bg:None,underline:false,strike:false});
     let parsed=ttf_parser::Face::parse(&primary.data,primary.index).ok();
-    let mut out:Vec<(Face,&str)>=vec![];let mut start=0;let mut previous=primary.clone();
+    let parsed_system=system.as_ref().and_then(|face|ttf_parser::Face::parse(&face.data,face.index).ok());
+    let parsed_fallback=fallback.and_then(|face|ttf_parser::Face::parse(&face.data,face.index).ok());
+    let mut out:Vec<(Face,&str)>=vec![];let mut dynamic=HashMap::new();let mut start=0;let mut previous=primary.clone();
     for (i,ch) in span.text.char_indices() {
-        let selected=if parsed.as_ref().is_some_and(|f|f.glyph_index(ch).is_some()) {&primary} else {fallback.unwrap_or(&primary)};
-        if i>start&&(!Arc::ptr_eq(&previous.data,&selected.data)||previous.index!=selected.index) {out.push((previous,&span.text[start..i]));start=i;}
+        let selected=if parsed.as_ref().is_some_and(|f|f.glyph_index(ch).is_some()) {&primary}
+            else if parsed_system.as_ref().is_some_and(|f|f.glyph_index(ch).is_some()) {system.as_ref().unwrap()}
+            else if parsed_fallback.as_ref().is_some_and(|f|f.glyph_index(ch).is_some()) {fallback.unwrap()}
+            else if ttf_parser::Face::parse(&previous.data,previous.index).ok().and_then(|f|f.glyph_index(ch)).is_some_and(|glyph|glyph.0!=0) {&previous}
+            else {dynamic.entry(ch).or_insert_with(||system_face_for_char(ch,span).unwrap_or_else(||primary.clone()))};
+        if i>start&&(!Arc::ptr_eq(&previous.data,&selected.data)||previous.index!=selected.index) {out.push((previous.clone(),&span.text[start..i]));start=i;}
         previous=selected.clone();
     }
     if start<span.text.len() {out.push((previous,&span.text[start..]));}out
 }
 
-pub(crate) fn outline_font() -> Option<(&'static [u8],u32)> {let f=bold()?; Some((&f.data,f.index))}
+pub(crate) fn outline_runs(font:&str,text:&str)->Vec<(Arc<Vec<u8>>,u32,String)> {
+    let span=Span {text:text.into(),font:font.into(),size:12.,bold:true,italic:false,color:crate::palette::Rgba {r:0,g:0,b:0,a:1.},bg:None,underline:false,strike:false};
+    runs(&span).into_iter().map(|(face,text)|(face.data,face.index,text.into())).collect()
+}
 
 fn variations(f:&Face,size:f32)->Vec<(ttf_parser::Tag,f32)> {
     let Ok(face)=ttf_parser::Face::parse(&f.data,f.index) else {return vec![]};
@@ -294,6 +332,19 @@ mod tests {
             let mut run=Span {text:"Sheet556".into(),font:name.into(),size,bold,italic:false,color:crate::palette::hex(0),bg:None,underline:false,strike:false};let expected=text_width(std::slice::from_ref(&run))*scale;run.text.push('|');
             let doc=PdfDoc {w:800.,h:400.,scale,pages:vec![PagePaint {size:None,items:vec![Item::Text {x:10.,y:10.,w:700.,align:PdfAlign::Left,line:60.,spans:vec![run]}]}]};let pdf=pureoffice_pdf::Pdf::open(render(&doc).unwrap()).unwrap();let chars=pdf.chars(0);assert_eq!(chars.iter().map(|c|c.text.as_str()).collect::<String>(),"Sheet556|");let advance=chars.last().unwrap().x-chars[0].x;assert!((advance-expected).abs()<0.02,"{name} size {size} bold {bold} scale {scale}: {advance} != {expected}");
         }}}}
+    }
+
+    #[test]
+    fn cjk_primary_groups_arabic_system_fallback_as_one_run() {
+        let span=Span {text:"AمرحباZ".into(),font:"Noto Sans CJK SC".into(),size:16.,bold:false,italic:false,color:crate::palette::hex(0),bg:None,underline:false,strike:false};
+        let primary=face(&span).unwrap();let parsed=ttf_parser::Face::parse(&primary.data,primary.index).unwrap();
+        assert!("مرحبا".chars().all(|ch|parsed.glyph_index(ch).is_none_or(|glyph|glyph.0==0)));
+        let first=system_face_for_char('م',&span).unwrap();let second=system_face_for_char('ر',&span).unwrap();
+        assert!(Arc::ptr_eq(&first.data,&second.data));
+        let resolved=runs(&span);
+        assert_eq!(resolved.iter().map(|(_,text)|*text).collect::<String>(),span.text);
+        assert_eq!(resolved.len(),3);
+        assert_eq!(resolved.iter().filter(|(_,text)|*text=="مرحبا").count(),1);
     }
 
     #[test]

@@ -86,7 +86,7 @@ pub fn validate_word_art(doc:&Document) -> Result<(),String> {
         if error.is_none()
             && let BlockKind::TextBox(t)=&b.kind
             && let Some(art)=t.word_art.as_ref()
-            && let Err(e)=pureoffice_core::wordart::prepare(art,&b.text.plain_text(),t.w.unwrap_or(200.),t.h.unwrap_or(80.),&word_art_colors(art))
+            && let Err(e)=pureoffice_core::wordart::prepare_with_font(art,&b.text.plain_text(),t.w.unwrap_or(200.),t.h.unwrap_or(80.),&word_art_colors(art),&doc_font())
         { error=Some(format!("艺术字无法导出 / WordArt export unavailable: {e}")); }
     });
     error.map_or(Ok(()),Err)
@@ -581,6 +581,14 @@ mod tests {
             let pdf=pureoffice_pdf::Pdf::open(render(&painted).unwrap()).unwrap();
             assert_eq!(pdf.text(0).trim(),source);assert_eq!(pdf.search("中文").len(),1);assert_eq!(pdf.search("⽂").len(),1);
         }
+    }
+
+    #[test]
+    fn wordart_preflight_accepts_system_font_fallback_scripts() {
+        use super::*;
+        use crate::model::{TextBox,WordArt};
+        let doc=Document {blocks:vec![Block::new(BlockKind::TextBox(TextBox {word_art:Some(WordArt::default()),..Default::default()}),RichText::plain("مرحبا"))],..Default::default()};
+        let result=validate_word_art(&doc);assert!(result.is_ok(),"{result:?}");
     }
 
     #[test]
