@@ -159,6 +159,7 @@ fn prepare_manual_group(data:&[Vec<Value>],manual:&ManualGrouping,filters:&[Pivo
     for row in data.iter().skip(1){add_cache_value(&row[manual.field])?;}
     for filter in filters.iter().filter(|filter|filter.field==manual.field){for value in filter.included.iter().flatten(){add_cache_value(value)?;}}
     if let Some(parent_domain)=parent_domain{for value in parent_domain{add_cache_value(value)?;}}
+    for group in &manual.groups{for value in &group.members{add_cache_value(value)?;}}
     drop(add_cache_value);
     if cache_items.iter().any(|(value_key,value)|!member_groups.contains_key(value_key)&&names.contains(manual_display_label(value).as_str())){return Err(fail("A manual group name matches an ungrouped item label; rename the group to avoid ambiguity"));}
     let ungrouped_count=cache_items.iter().filter(|(value_key,_)|!member_groups.contains_key(*value_key)).count();let domain_count=group_count.checked_add(ungrouped_count).ok_or_else(||fail("Manual grouping exceeds 100000-item budget"))?;
@@ -909,6 +910,7 @@ fn native_grouped(p:&Pivot,cache_id:u32,rec_id:&str,table:&[Vec<Value>],prepared
     for row in data.iter().skip(1) {records.push_str("<r>");for (i,v) in row.iter().enumerate(){let n=*shared[i].entry(key(v)).or_insert_with(||{let n=values[i].len();values[i].push(v.clone());n});records.push_str(&format!("<x v=\"{n}\"/>"));}records.push_str("</r>");}
     for filter in &s.filters {if filter.field<raw_width {for value in filter.included.iter().flatten(){shared[filter.field].entry(key(value)).or_insert_with(||{let n=values[filter.field].len();values[filter.field].push(value.clone());n});}}}
     for (field,items) in meta.foreign().into_iter().flat_map(|f|&f.excluded) {if *field<raw_width&&!g.is_some_and(|g|g.unit_fields.values().any(|i|i==field))&&ng.is_none_or(|g|g.field!=*field){for value in items {shared[*field].entry(key(value)).or_insert_with(||{let n=values[*field].len();values[*field].push(value.clone());n});}}}
+    for grouping in &s.manual_groups {if grouping.field<raw_width{for value in grouping.groups.iter().flat_map(|group|&group.members){shared[grouping.field].entry(key(value)).or_insert_with(||{let n=values[grouping.field].len();values[grouping.field].push(value.clone());n});}}}
     let mut domains=values.clone();domains.resize_with(logical_width,Vec::new);
     if let Some(g)=g {for (unit,index) in &g.unit_fields {domains[*index]=g.items[unit].iter().map(|v|json!(v)).collect();}}
     if let Some(g)=ng {domains[g.field]=g.items.iter().map(|v|json!(v)).collect();}
