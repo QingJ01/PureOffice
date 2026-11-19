@@ -1307,11 +1307,16 @@ impl OfficeWindow {
         };
         let valid=valid_backup(&meta.kind,&meta.title,&bytes);
         if !valid { self.show_toast(crate::settings::tr("备份已损坏，原备份保留", "Backup is damaged; original backup retained").into(), cx); return; }
-        let mut copy = meta.clone();
-        if copy.kind!="md" { copy.path = None; }
+        let copy=Self::backup_meta_for_restore(meta);
         self.add_tab(DocOpen::Backup(copy, bytes), window, cx);
         self.arm_backup(cx);
         self.backup_list = backups();
+    }
+
+    fn backup_meta_for_restore(meta:&BackupMeta)->BackupMeta {
+        let mut copy=meta.clone();
+        if copy.kind!="md"&&copy.kind!="md-recovery" {copy.path=None;}
+        copy
     }
 
     /// 文档恢复 › 删除.
@@ -2283,7 +2288,7 @@ pub fn family_icon(f: pureoffice_opc::Family) -> &'static str {
 
 #[cfg(test)]
 mod backup_tests {
-    use super::{decrypted_family,valid_backup,DocOpen,BackupMeta};
+    use super::{decrypted_family,valid_backup,DocOpen,BackupMeta,OfficeWindow};
     use pureoffice_opc::{FileKind,Family,Package};
 
     #[test]
@@ -2309,6 +2314,15 @@ mod backup_tests {
         assert_eq!(restored.kind,FileKind::Xlsm);
         let saved=Package::read(&restored.save(FileKind::Xlsm).unwrap()).unwrap();
         assert_eq!(saved.get("xl/vbaProject.bin"),Some(&b"opaque sheet VBA"[..]));
+    }
+
+    #[test]
+    fn restoring_markdown_backup_keeps_only_its_source_base() {
+        let path=std::env::temp_dir().join("source.md");
+        let meta=BackupMeta {id:"markdown-recovery".into(),title:"source".into(),path:Some(path.clone()),saved_at:0,kind:"md-recovery".into()};
+        assert_eq!(OfficeWindow::backup_meta_for_restore(&meta).path,Some(path.clone()));
+        let other=BackupMeta {kind:"writer-recovery".into(),..meta};
+        assert_eq!(OfficeWindow::backup_meta_for_restore(&other).path,None);
     }
 
     #[test]

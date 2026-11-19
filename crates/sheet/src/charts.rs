@@ -339,6 +339,16 @@ fn formula(node: &Node) -> Result<&str, Error> {
     Ok(fs[0].text.trim())
 }
 
+fn literal_chart_name(formula:&str)->Option<String> {
+    let mut chars=formula.trim().strip_prefix('"')?.strip_suffix('"')?.chars();
+    let mut name=String::new();
+    while let Some(ch)=chars.next() {
+        if ch=='"' {if chars.next()!=Some('"'){return None;}name.push('"');}
+        else{name.push(ch);}
+    }
+    Some(name)
+}
+
 fn refresh_foreign_chart(wb: &Workbook, original: &ChartObject) -> Result<(Chart, String), Error> {
     let retained = original.retained.as_ref().ok_or_else(|| fail("Imported chart has no retained source XML"))?;
     if retained.model != original.chart { return Err(fail("Chart properties changed; rebind the source before refreshing")); }
@@ -358,12 +368,17 @@ fn refresh_foreign_chart(wb: &Workbook, original: &ChartObject) -> Result<(Chart
             if tx.children.iter().any(|n| n.name == "numRef") { return Err(fail("Chart series name must use a single-cell string reference or remain literal")); }
             if let Some(reference) = tx.children.iter().find(|n| n.name == "strRef") {
                 if tx.children.len() != 1 { return Err(fail("Unsupported chart series name structure")); }
-                let cells = source_cells(wb, formula(reference)?, context, &mut total)?;
-                if cells.len() != 1 { return Err(fail("Chart series name must reference a single cell")); }
-                let name = cached_text(wb, cells[0])?;
-                let values = [Some(esc(&name))];
-                edits.push(cache_edit(xml, reference, CacheKind::String, &values)?);
-                series.name = name;
+                let formula=formula(reference)?;
+                if let Some(name)=literal_chart_name(formula) {
+                    if name!=series.name{return Err(fail("Literal chart series name does not match its cached name"));}
+                } else {
+                    let cells = source_cells(wb, formula, context, &mut total)?;
+                    if cells.len() != 1 { return Err(fail("Chart series name must reference a single cell")); }
+                    let name = cached_text(wb, cells[0])?;
+                    let values = [Some(esc(&name))];
+                    edits.push(cache_edit(xml, reference, CacheKind::String, &values)?);
+                    series.name = name;
+                }
             }
         }
         let cat = series_node.child("cat").ok_or_else(|| fail("Chart series has no category reference"))?;
@@ -466,10 +481,18 @@ fn retained_after_property_change(original:&ChartObject,chart:&Chart)->Result<Op
     if let Some(retained)=&original.retained {
         if retained.model!=original.chart {return Err(fail("Chart properties changed outside chart mutation APIs"));}
         if chart!=&original.chart {
+            if pureoffice_opc::chart::has_opaque_combo_styles(&retained.xml) {
+                let mut source_projection=chart.clone();
+                if chart.categories==original.chart.categories {
+                    source_projection.categories=supported_chart(&retained.xml).ok_or_else(||fail("Imported chart XML is no longer supported"))?.categories;
+                }
+                let xml=pureoffice_opc::chart::preserve_combo_properties(&retained.xml,&source_projection).ok_or_else(||Error::EditRejected("外来图表结构或图型修改无法安全保留原始样式 / This imported chart edit would change its series structure or plot assignment and cannot safely preserve the original styles".into()))?;
+                return Ok(Some(RetainedChartXml{xml,model:chart.clone()}));
+            }
             let canonical=chart.to_xml();
-            let xml=preserve_source_references(&retained.xml,&canonical).ok_or_else(||fail("Could not preserve imported chart references while changing properties"))?;
-            let parsed=supported_chart(&xml).ok_or_else(||fail("Preserved chart XML is not supported by the editable chart parser"))?;
-            if parsed.kind!=chart.kind {return Err(fail("Preserved chart XML does not match the requested chart type"));}
+            let xml=preserve_source_references(&retained.xml,&canonical).ok_or_else(||Error::EditRejected("Could not preserve imported chart references while changing properties".into()))?;
+            let parsed=supported_chart(&xml).ok_or_else(||Error::EditRejected("Preserved chart XML is not supported by the editable chart parser".into()))?;
+            if parsed.kind!=chart.kind {return Err(Error::EditRejected("Preserved chart XML does not match the requested chart type".into()));}
             return Ok(Some(RetainedChartXml{xml,model:chart.clone()}));
         }
     }
@@ -978,6 +1001,10 @@ impl Workbook {
         let index = self.charts.iter().position(|chart| chart.part == part)
             .ok_or_else(|| Error::Corrupt("Chart was not found".into()))?;
         let original = self.charts[index].clone();
+        if original.retained.as_ref().is_some_and(|retained|pureoffice_opc::chart::has_opaque_combo_styles(&retained.xml)) {
+            let plot_change=plots.as_ref().is_some_and(|plots|plots.len()!=original.chart.series.len()||plots.iter().zip(&original.chart.series).any(|(plot,series)|Some(*plot)!=series.plot));
+            if range.is_some()||kind!=original.chart.kind||plot_change{return Err(Error::EditRejected("外来图表结构或图型修改无法安全保留原始样式 / This imported chart edit would change its series structure or plot assignment and cannot safely preserve the original styles".into()));}
+        }
         let sheet = self.sheet_names().iter().position(|name| name == &original.sheet)
             .ok_or_else(|| Error::Corrupt("Chart worksheet was not found".into()))? as u32;
         let mut next_chart = match range {
@@ -1204,11 +1231,24 @@ mod tests {
         (pkg.write(),part)
     }
 
+    fn opaque_numeric_combo_fixture()->(Vec<u8>,String) {
+        let bytes=include_bytes!("../tests/fixtures/libreoffice-four-series-combo.xlsx");let part="xl/charts/chart1.xml".to_string();let mut pkg=Package::read(bytes).unwrap();
+        let mut xml=pkg.text(&part).unwrap();let root=parse(&xml).unwrap();let series=series_by_global_order(&xml,&root).unwrap();let mut edits=vec![];
+        for node in series {
+            let category=node.child("cat").unwrap();let raw=&xml[category.span.0..category.span.1];
+            let formatted=raw.replace("<c:strRef>","<c:numRef>").replace("</c:strRef>","</c:numRef>").replace("<c:strCache>","<c:numCache><c:formatCode>0.00</c:formatCode>").replace("</c:strCache>","</c:numCache>").replace("<c:v>Jan</c:v>","<c:v>1.25</c:v>").replace("<c:v>Feb</c:v>","<c:v>2.5</c:v>").replace("<c:v>Mar</c:v>","<c:v>3.0</c:v>").replace("<c:v>Apr</c:v>","<c:v>4.0</c:v>").replace("<c:v>May</c:v>","<c:v>5.0</c:v>");
+            assert_ne!(formatted,raw);edits.push((category.span,formatted));
+        }
+        edits.sort_by_key(|(span,_)|std::cmp::Reverse(span.0));for ((start,end),replacement) in edits {xml.replace_range(start..end,&replacement);}
+        pkg.put(&part,xml,Some(CHART_CT));(pkg.write(),part)
+    }
+
     fn combo_reference_details(xml:&str)->Vec<[String;5]> {
         let root=parse(xml).unwrap();
         series_by_global_order(xml,&root).unwrap().into_iter().map(|series| {
             let tx=series.child("tx").unwrap().find("strRef").unwrap();
-            let cat=series.child("cat").unwrap().find("numRef").unwrap();
+            let cat=series.child("cat").unwrap();
+            let cat=cat.find("strRef").or_else(||cat.find("numRef")).unwrap();
             let val=series.child("val").unwrap().find("numRef").unwrap();
             [
                 tx.find("f").map(Node::texts).unwrap_or_default(),
@@ -1303,6 +1343,140 @@ mod tests {
     }
 
     #[test]
+    fn libreoffice_combo_import_edit_and_round_trip_preserve_foreign_styles() {
+        let bytes=include_bytes!("../tests/fixtures/libreoffice-four-series-combo.xlsx");
+        let mut wb=Workbook::open(bytes,FileKind::Xlsx,"LibreOffice combo").unwrap();
+        assert_eq!(wb.charts.len(),1);
+        let part=wb.charts[0].part.clone();
+        let source=Package::read(bytes).unwrap().text(&part).unwrap();
+        let original=wb.charts[0].chart.clone();
+        let root=parse(&source).unwrap();
+        let line=root.find("lineChart").unwrap();
+        let axis=line.children.iter().find(|node|node.name=="axId").unwrap();
+        let raw_axis=&source[axis.span.0..axis.span.1];
+        let changed_axis=raw_axis.replace(&format!("val=\"{}\"",axis.attr("val").unwrap()),"val=\"999999999\"");
+        let secondary_axis=source.replacen(raw_axis,&changed_axis,1);
+        assert!(supported_chart(&secondary_axis).is_none());
+        let unsupported_plot=source.replace("<c:lineChart>","<c:areaChart>").replace("</c:lineChart>","</c:areaChart>");
+        assert!(supported_chart(&unsupported_plot).is_none());
+        let unsupported_effect=source.replacen("<c:spPr><a:solidFill>","<c:spPr><a:effectLst><a:outerShdw/></a:effectLst><a:solidFill>",1);
+        assert_ne!(unsupported_effect,source);
+        assert!(supported_chart(&unsupported_effect).is_none());
+        let spoofed_chart_namespace=source.replacen("xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"","xmlns:c=\"urn:spoofed-chart\"",1);
+        assert_ne!(spoofed_chart_namespace,source);
+        assert!(supported_chart(&spoofed_chart_namespace).is_none());
+        let spoofed_drawing_namespace=source.replacen("xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"","xmlns:a=\"urn:spoofed-drawing\"",1);
+        assert_ne!(spoofed_drawing_namespace,source);
+        assert!(supported_chart(&spoofed_drawing_namespace).is_none());
+        let spoofed_extension_namespace=source.replace("xmlns:c15=\"http://schemas.microsoft.com/office/drawing/2012/chart\"","xmlns:c15=\"urn:spoofed-extension\"");
+        assert_ne!(spoofed_extension_namespace,source);
+        assert!(supported_chart(&spoofed_extension_namespace).is_none());
+        let misplaced_marker=source.replacen("<c:roundedCorners val=\"0\"/>","<c:roundedCorners val=\"0\"/><c:marker val=\"1\"/>",1);
+        assert_ne!(misplaced_marker,source);
+        assert!(supported_chart(&misplaced_marker).is_none());
+        let duplicate_language=source.replacen("<c:lang val=\"en-US\"/>","<c:lang val=\"en-US\"/><c:lang val=\"en-US\"/>",1);
+        assert_ne!(duplicate_language,source);
+        assert!(supported_chart(&duplicate_language).is_none());
+        let malformed_marker=source.replacen("<c:marker val=\"1\"/>","<c:marker val=\"1\">unexpected</c:marker>",1);
+        assert_ne!(malformed_marker,source);
+        assert!(supported_chart(&malformed_marker).is_none());
+        let missing_label_flag=source.replacen("<c:showSerName val=\"0\"/>","",1);
+        assert_ne!(missing_label_flag,source);
+        assert!(supported_chart(&missing_label_flag).is_none());
+        let duplicate_label_flag=source.replacen("<c:showVal val=\"0\"/>","<c:showVal val=\"0\"/><c:showVal val=\"0\"/>",1);
+        assert_ne!(duplicate_label_flag,source);
+        assert!(supported_chart(&duplicate_label_flag).is_none());
+        assert_eq!(original.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Units","Profit","Margin"]);
+        assert_eq!(original.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Line)]);
+        assert_eq!(global_series_order(&source),Some(vec![0,1,2,3]));
+        assert_eq!(original.categories,vec!["Jan","Feb","Mar","Apr","May"]);
+        assert_eq!(original.series.iter().map(|series|series.values.clone()).collect::<Vec<_>>(),vec![vec![Some(120.),Some(150.),Some(142.),Some(188.),Some(210.)],vec![Some(85.),Some(92.),Some(88.),Some(108.),Some(119.)],vec![Some(18.),Some(25.),Some(22.),Some(34.),Some(41.)],vec![Some(15.),Some(17.),Some(16.),Some(18.),Some(19.)]]);
+        assert_eq!(original.colors,vec![Some(0xD94F70),Some(0x65A765),Some(0x2878B5),Some(0xED8A22)]);
+        let identities=|xml:&str| {
+            let root=parse(xml).unwrap();let plot=root.find("plotArea").unwrap();
+            let mut values=plot.children.iter().filter(|group|group.name.ends_with("Chart")).flat_map(|group|group.children.iter().filter(|series|series.name=="ser")).map(|series| {
+                (series.child("order").unwrap().attr("val").unwrap().to_string(),series.child("idx").unwrap().attr("val").unwrap().to_string())
+            }).collect::<Vec<_>>();
+            values.sort_by_key(|(order,_)|order.parse::<u32>().unwrap());values
+        };
+        let original_identities=identities(&source);
+        let no_op=wb.save(FileKind::Xlsx).unwrap();
+        assert_eq!(Package::read(&no_op).unwrap().text(&part).as_deref(),Some(source.as_str()));
+
+        wb.model.set_user_input(0,2,2,"999").unwrap();
+        wb.model.evaluate();
+        wb.refresh_chart(&part).unwrap();
+        assert_eq!(wb.charts[0].chart.series[0].values[0],Some(999.));
+        let refreshed=wb.charts[0].retained.as_ref().unwrap().xml.clone();
+        assert_eq!(identities(&refreshed),original_identities);
+        assert_eq!(combo_reference_details(&refreshed),combo_reference_details(&source));
+
+        wb.configure_chart(&part,"LibreOffice title edit".into(),ChartKind::Combo,None).unwrap();
+        let colors=vec![Some(0x123456),Some(0x234567),Some(0x345678),Some(0x456789)];
+        wb.set_chart_colors(&part,colors.clone()).unwrap();
+        let saved=wb.save(FileKind::Xlsx).unwrap();
+        let edited=Package::read(&saved).unwrap().text(&part).unwrap();
+        assert_eq!(global_series_order(&edited),Some(vec![0,1,2,3]));
+        assert_eq!(identities(&edited),original_identities);
+        assert_eq!(combo_reference_details(&edited),combo_reference_details(&source));
+        for marker in ["<c:lang","<c:roundedCorners","<c:dLbls","<c:marker val=\"1\"","<c:smooth val=\"1\"","w=\"38160\"","<c:txPr"] {assert!(edited.contains(marker),"missing preserved LibreOffice style {marker}");}
+        let parsed=supported_chart(&edited).unwrap();
+        assert_eq!(parsed.title,"LibreOffice title edit");
+        let mut expected=original.clone();expected.series[0].values[0]=Some(999.);
+        assert_eq!(parsed.series,expected.series);
+        assert_eq!(parsed.categories,original.categories);
+        assert_eq!(parsed.colors,colors);
+        let reopened=Workbook::open(&saved,FileKind::Xlsx,"LibreOffice combo reopened").unwrap();
+        assert_eq!(reopened.charts[0].chart,parsed);
+
+        let before=wb.charts[0].chart.clone();
+        let mut plots=before.series.iter().map(|series|series.plot.unwrap()).collect::<Vec<_>>();
+        plots[0]=SeriesPlot::Line;
+        assert!(wb.configure_chart_with_plots(&part,"Rejected edit".into(),ChartKind::Combo,None,Some(plots)).is_err());
+        assert_eq!(wb.charts[0].chart,before);
+        assert!(wb.configure_chart(&part,"Rejected kind edit".into(),ChartKind::Line,None).is_err());
+        assert_eq!(wb.charts[0].chart,before);
+        assert!(wb.configure_chart_with_plots(&part,"Rejected range edit".into(),ChartKind::Combo,Some((1,1,6,5)),None).is_err());
+        assert_eq!(wb.charts[0].chart,before);
+    }
+
+    #[test]
+    fn calc_resaved_combo_import_and_safe_edit_preserve_hidden_label_positions() {
+        let bytes=include_bytes!("../tests/fixtures/calc-resaved-four-series-combo.xlsx");
+        let part="xl/charts/chart1.xml";
+        let source=Package::read(bytes).unwrap().text(part).unwrap().to_string();
+        assert_eq!(source.matches("<c:dLblPos").count(),4);
+        let original=supported_chart(&source).expect("Calc's hidden data labels are safe to normalize");
+        assert_eq!(original.title,"calc round trip 3dd8087");
+        assert_eq!(original.categories,vec!["Jan","Feb","Mar","Apr","May"]);
+        assert_eq!(original.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Units","Profit","Margin"]);
+        assert_eq!(original.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Line)]);
+        assert_eq!(original.series[0].values[0],Some(240.));
+        assert_eq!(original.colors,vec![Some(0xD94F70),Some(0x65A765),Some(0x2878B5),Some(0xED8A22)]);
+        let unsupported=source.replacen("<c:dLblPos val=\"outEnd\"/>","<c:dLblPos val=\"unsupported\"/>",1);
+        assert_ne!(unsupported,source);
+        assert!(supported_chart(&unsupported).is_none());
+
+        let mut wb=Workbook::open(bytes,FileKind::Xlsx,"Calc resaved combo").unwrap();
+        assert_eq!(wb.charts.len(),1);
+        assert_eq!(wb.charts[0].chart,original);
+        let original_references=combo_reference_details(&source);
+        let no_op=wb.save(FileKind::Xlsx).unwrap();
+        assert_eq!(Package::read(&no_op).unwrap().text(part).as_deref(),Some(source.as_str()));
+        wb.configure_chart(part,"Calc title edit".into(),ChartKind::Combo,None).unwrap();
+        let saved=wb.save(FileKind::Xlsx).unwrap();
+        let edited=Package::read(&saved).unwrap().text(part).unwrap();
+        assert_eq!(edited.matches("<c:dLblPos").count(),4);
+        assert_eq!(combo_reference_details(&edited),original_references);
+        assert_eq!(supported_chart(&edited).unwrap().title,"Calc title edit");
+        let reopened=Workbook::open(&saved,FileKind::Xlsx,"Calc resaved combo reopened").unwrap();
+        assert_eq!(reopened.charts.len(),1);
+        assert_eq!(reopened.charts[0].chart.title,"Calc title edit");
+        assert_eq!(reopened.charts[0].chart.series,original.series);
+        assert_eq!(reopened.charts[0].chart.colors,original.colors);
+    }
+
+    #[test]
     fn combo_property_edits_keep_references_and_colors_on_logical_series() {
         let (bytes,part)=foreign_combo_fixture();
         let original_xml=Package::read(&bytes).unwrap().text(&part).unwrap();
@@ -1346,6 +1520,23 @@ mod tests {
         }
         let (bytes,part)=foreign_fixture(false,true);let mut wb=Workbook::open(&bytes,FileKind::Xlsx,"pie").unwrap();wb.model.set_user_input(0,2,2,"-1").unwrap();wb.model.evaluate();let before=wb.charts.clone();assert!(wb.refresh_chart(&part).is_err());assert_eq!(wb.charts,before);
         let mut wb=Workbook::open(&base,FileKind::Xlsx,"shared").unwrap();wb.charts.push(wb.charts[0].clone());assert!(wb.refresh_chart(&part).unwrap_err().to_string().contains("shared"));
+    }
+
+    #[test]
+    fn opaque_combo_property_edits_keep_formatted_numeric_category_cache() {
+        let (bytes,part)=opaque_numeric_combo_fixture();let source=Package::read(&bytes).unwrap().text(&part).unwrap();
+        let raw=supported_chart(&source).unwrap();assert!(pureoffice_opc::chart::has_opaque_combo_styles(&source));assert_eq!(raw.categories,vec!["1.25","2.5","3.0","4.0","5.0"]);
+        let mut wb=Workbook::open(&bytes,FileKind::Xlsx,"formatted numeric combo").unwrap();
+        let displayed=wb.charts[0].chart.clone();assert_eq!(displayed.categories,vec!["1.25","2.50","3.00","4.00","5.00"]);
+        let references=combo_reference_details(&source);
+        wb.configure_chart(&part,"Numeric category title".into(),ChartKind::Combo,None).unwrap();
+        let colors=vec![Some(0xABCDEF),Some(0x123456),Some(0x234567),Some(0x345678)];wb.set_chart_colors(&part,colors.clone()).unwrap();
+        let saved=wb.save(FileKind::Xlsx).unwrap();let edited=Package::read(&saved).unwrap().text(&part).unwrap();
+        assert_eq!(supported_chart(&edited).unwrap().categories,raw.categories);
+        assert_eq!(combo_reference_details(&edited),references);
+        let reopened=Workbook::open(&saved,FileKind::Xlsx,"formatted numeric combo reopened").unwrap();
+        assert_eq!(reopened.charts.len(),1);assert_eq!(reopened.charts[0].chart.title,"Numeric category title");
+        assert_eq!(reopened.charts[0].chart.categories,displayed.categories);assert_eq!(reopened.charts[0].chart.colors,colors);
     }
 
     #[test]
@@ -1397,13 +1588,35 @@ mod tests {
     }
 
     #[test]
+    fn foreign_combo_edit_rejections_do_not_report_corruption_or_mutate_document() {
+        let bytes=include_bytes!("../tests/fixtures/calc-resaved-four-series-combo.xlsx");
+        let mut wb=Workbook::open(bytes,FileKind::Xlsx,"Foreign combo rejected edits").unwrap();
+        assert_eq!(wb.charts.len(),1);
+        assert!(wb.charts[0].chart.colors.iter().any(Option::is_some));
+        let part=wb.charts[0].part.clone();let before=wb.charts.clone();let model_before=wb.model.to_bytes();
+        let Source::Ooxml(package)=&wb.source else {panic!("expected XLSX source")};let package_before=package.write();
+        let rejected=|wb:&Workbook,error:Error| {
+            assert!(matches!(&error,Error::EditRejected(_)));
+            assert_eq!(error.to_string(),"外来图表结构或图型修改无法安全保留原始样式 / This imported chart edit would change its series structure or plot assignment and cannot safely preserve the original styles");
+            assert_eq!(wb.charts,before);
+            assert_eq!(wb.model.to_bytes(),model_before);
+            let Source::Ooxml(package)=&wb.source else {panic!("expected XLSX source")};assert_eq!(package.write(),package_before);
+        };
+        let mut plots=before[0].chart.series.iter().map(|series|series.plot.unwrap()).collect::<Vec<_>>();plots[0]=SeriesPlot::Line;
+        let error=wb.configure_chart_with_plots(&part,"Rejected plot".into(),ChartKind::Combo,None,Some(plots)).unwrap_err();rejected(&wb,error);
+        let error=wb.configure_chart(&part,"Rejected kind".into(),ChartKind::Line,None).unwrap_err();rejected(&wb,error);
+        let error=wb.configure_chart_with_plots(&part,"Rejected range".into(),ChartKind::Combo,Some((1,1,6,5)),None).unwrap_err();rejected(&wb,error);
+        let error=wb.set_chart_colors(&part,vec![]).unwrap_err();rejected(&wb,error);
+    }
+
+    #[test]
     fn combo_conversion_with_uncached_series_name_reference_is_rejected_atomically() {
         let (bytes,part)=foreign_fixture(false,false);let mut package=Package::read(&bytes).unwrap();let xml=without_series_name_cache(&package.text(&part).unwrap());
         let series=xml.split("<c:ser>").nth(1).unwrap().split("</c:ser>").next().unwrap();let tx=series.split("<c:tx>").nth(1).unwrap().split("</c:tx>").next().unwrap();assert!(tx.contains("<c:strRef>"));assert!(!tx.contains("<c:strCache>"));assert!(series.contains("<c:cat><c:strRef>"));assert!(series.contains("<c:strCache>"));assert!(series.contains("<c:numCache>"));
         package.put(&part,xml.clone(),Some(CHART_CT));let source=package.write();let source_package=Package::read(&source).unwrap();let source_chart=source_package.get(&part).unwrap().to_vec();let drawing=source_package.parts.iter().find(|(name,_)|name.starts_with("xl/drawings/drawing")&&name.ends_with(".xml")&&source_package.rels(name).iter().any(|rel|rel.target==part)).map(|(name,_)|name.clone()).unwrap();let source_anchor=source_package.get(&drawing).unwrap().to_vec();let source_rels=source_package.rels(&drawing);
         assert_eq!(supported_chart(&xml).unwrap().kind,ChartKind::Column);let mut wb=Workbook::open(&source,FileKind::Xlsx,"missing name cache source").unwrap();assert_eq!(wb.charts.len(),1);assert_eq!(wb.charts[0].chart.kind,ChartKind::Column);let before=wb.charts[0].clone();
-        assert!(wb.configure_chart(&part,"Converted to Combo".into(),ChartKind::Combo,None).is_err());assert_eq!(wb.charts[0],before);
-        assert!(wb.configure_chart_with_plots(&part,"Converted with plots".into(),ChartKind::Combo,None,Some(vec![SeriesPlot::Column,SeriesPlot::Line])).is_err());assert_eq!(wb.charts[0],before);
+        let error=wb.configure_chart(&part,"Converted to Combo".into(),ChartKind::Combo,None).unwrap_err();assert!(matches!(&error,Error::EditRejected(_)));assert!(!error.to_string().contains("damaged"));assert_eq!(wb.charts[0],before);
+        let error=wb.configure_chart_with_plots(&part,"Converted with plots".into(),ChartKind::Combo,None,Some(vec![SeriesPlot::Column,SeriesPlot::Line])).unwrap_err();assert!(matches!(&error,Error::EditRejected(_)));assert!(!error.to_string().contains("damaged"));assert_eq!(wb.charts[0],before);
         let first=wb.save(FileKind::Xlsx).unwrap();let first_package=Package::read(&first).unwrap();assert_eq!(first_package.get(&part),Some(source_chart.as_slice()));assert_eq!(first_package.get(&drawing),Some(source_anchor.as_slice()));assert_eq!(first_package.rels(&drawing),source_rels);
         let reopened=Workbook::open(&first,FileKind::Xlsx,"uncached name reference after rejected Combo edit").unwrap();assert_eq!(reopened.charts.len(),1);assert_eq!(reopened.charts[0].chart,before.chart);let second=reopened.save(FileKind::Xlsx).unwrap();let second_package=Package::read(&second).unwrap();assert_eq!(second_package.get(&part),Some(source_chart.as_slice()));assert_eq!(second_package.get(&drawing),Some(source_anchor.as_slice()));assert_eq!(second_package.rels(&drawing),source_rels);assert!(supported_chart(&second_package.text(&part).unwrap()).is_some_and(|chart|chart.kind==ChartKind::Column));
     }
