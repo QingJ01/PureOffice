@@ -244,7 +244,7 @@ mod tests {
         view.update(cx,|view,_|{
             let dialog=view.chart_editor.as_ref().expect("rejected type change leaves the editor open");
             assert_eq!(dialog.draft.kind,ChartKind::Column);
-            assert!(dialog.error.as_deref().is_some_and(|error|error.contains("外来图表")));
+            assert_eq!(dialog.error.as_deref(),Some("外来图表结构或图型修改无法安全保留原始样式 / This imported chart edit would change its series structure or plot assignment and cannot safely preserve the original styles"));
             assert_eq!(view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref(),Some(&base));
             assert_eq!(view.pres.pkg.write(),package_before);
             assert_eq!((view.dirty,view.pres.slides[0].dirty,view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty,view.undo.len(),view.redo.len()),state_before);
