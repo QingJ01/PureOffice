@@ -1818,6 +1818,7 @@ impl Core {
                     let Some(i) = self.unit_index(&units, *left) else { return false };
                     let Some(right) = units.get(i + 1).copied() else { return false };
                     units[i].scope == right.scope
+                        && self.next_paragraph_sibling(*left) == Some(right.id)
                         && self.block(*left).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.children.is_empty())
                         && self.block(right.id).is_some_and(|b| {
                             matches!(b.kind, BlockKind::Text) && b.children.is_empty()
@@ -2487,6 +2488,10 @@ impl Core {
         self.sel = Selection::caret(Pos::new(next_id, 0));
     }
 
+    fn next_paragraph_sibling(&self, id: BlockId) -> Option<BlockId> {
+        self.path(id).and_then(|path| siblings_at(&self.doc.blocks, &path).and_then(|(siblings, index)| siblings.get(index + 1).map(|block| block.id)))
+    }
+
     fn previous_sibling_has_paragraph_mark(&self, id: BlockId) -> bool {
         self.path(id).and_then(|path| siblings_at(&self.doc.blocks, &path).map(|(siblings, index)| {
             index > 0 && siblings[index - 1].paragraph_mark.is_some()
@@ -2498,6 +2503,7 @@ impl Core {
         let (Some(li), Some(ri)) = (self.unit_index(&us, left), self.unit_index(&us, right)) else { return false };
         let (Some(l), Some(r)) = (self.block(left).cloned(), self.block(right).cloned()) else { return false };
         if ri != li + 1 || us[li].scope != us[ri].scope || !matches!(l.kind, BlockKind::Text) || !matches!(r.kind, BlockKind::Text)
+            || self.next_paragraph_sibling(left) != Some(right)
             || !l.children.is_empty() || !r.children.is_empty() || self.is_code(left) || self.is_code(right)
             || l.align != r.align || l.bg != r.bg || l.para != r.para
             || l.paragraph_mark.is_some() || r.paragraph_mark.is_some()
@@ -6899,6 +6905,15 @@ mod tests {
         target.paste_blocks(vec![pasted]);
         assert!(target.text_of(target_id).unwrap().spans().all(|(_, marks)| marks.format_revision.is_none()));
         assert!(target.block(target_id).unwrap().paragraph_format_revision.is_none());
+    }
+
+    #[test]
+    fn pr18_new1_tracked_delete_does_not_cross_cell_boundaries() {
+        let blocks = crate::markdown::from_markdown("| left | right |\n| --- | --- |\n");
+        let mut c = Core::new(Document { blocks, tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        let BlockKind::Table(table) = &c.doc.blocks[0].kind else { panic!("table") }; let left = table.rows[0][0].blocks[0].id;
+        c.sel = Selection::caret(Pos::new(left, 4)); let before = c.doc.clone(); c.delete_forward(); c.review_all(true); assert_eq!(c.doc, before);
+        let result = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()); assert!(result.is_ok(), "{:?}", result.err());
     }
 
     #[test]
