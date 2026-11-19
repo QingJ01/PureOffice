@@ -698,7 +698,7 @@ impl Dialog {
                 d.set_text(FieldSlot::BottomCm, cm(crate::page::px_to_mm(p.setup.margins.bottom) / 10.), cx);
                 d.set_text(FieldSlot::LeftCm, cm(crate::page::px_to_mm(p.setup.margins.left) / 10.), cx);
                 d.set_text(FieldSlot::RightCm, cm(crate::page::px_to_mm(p.setup.margins.right) / 10.), cx);
-                let (w, h) = p.custom_mm.unwrap_or_else(|| p.setup.paper.mm());
+                let (w, h) = p.custom_mm.unwrap_or_else(|| p.setup.effective_paper_mm());
                 d.set_text(FieldSlot::PaperW, cm(w / 10.), cx);
                 d.set_text(FieldSlot::PaperH, cm(h / 10.), cx);
                 d.set_text(FieldSlot::HeaderEdge, cm(crate::page::px_to_mm(p.setup.margins.header) / 10.), cx);
@@ -752,7 +752,7 @@ impl Dialog {
                 let _h = cm_field(d, FieldSlot::PaperH, cx)?;
                 let _header = cm_field(d, FieldSlot::HeaderEdge, cx)?;
                 let _footer = cm_field(d, FieldSlot::FooterEdge, cx)?;
-                let (original_w_mm, original_h_mm) = p.custom_mm.unwrap_or_else(|| p.setup.paper.mm());
+                let (original_w_mm, original_h_mm) = p.custom_mm.unwrap_or_else(|| p.setup.effective_paper_mm());
                 let paper_dimensions_unchanged =
                     d.text(FieldSlot::PaperW, cx) == format_cm(original_w_mm / 10.)
                     && d.text(FieldSlot::PaperH, cx) == format_cm(original_h_mm / 10.);
@@ -769,8 +769,8 @@ impl Dialog {
                 if margins.top < 0. || margins.bottom < 0. || paper_w_mm <= 0. || paper_h_mm <= 0. {
                     return Err(crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"));
                 }
-                // Nearest preset keeps the Ribbon label honest; a custom
-                // size rides along in `custom_paper_mm`.
+                // Only exact preset dimensions select a preset; nearby sizes
+                // remain custom and retain their entered dimensions.
                 let preset = if paper_dimensions_unchanged {
                     None
                 } else {
@@ -778,12 +778,12 @@ impl Dialog {
                         .iter()
                         .find(|p| {
                             let (mw, mh) = p.mm();
-                            (mw / 10. - paper_w_mm / 10.).abs() < 0.05 && (mh / 10. - paper_h_mm / 10.).abs() < 0.05
+                            mw == paper_w_mm && mh == paper_h_mm
                         })
                         .copied()
                 };
                 let custom = if paper_dimensions_unchanged {
-                    p.custom_mm
+                    p.setup.custom_paper_mm.or(p.custom_mm)
                 } else {
                     match preset {
                         Some(_) => None,
@@ -794,8 +794,12 @@ impl Dialog {
                 if let Some(paper) = preset {
                     setup.paper = paper;
                 }
+                setup.custom_paper_mm = custom;
                 setup.margins = margins;
-                let (resolved_paper_w_mm, resolved_paper_h_mm) = custom.unwrap_or_else(|| setup.paper.mm());
+                if setup.validate_paper_size().is_err() {
+                    return Err(crate::settings::tr("纸张尺寸超出支持范围", "Paper dimensions are outside the supported range"));
+                }
+                let (resolved_paper_w_mm, resolved_paper_h_mm) = custom.unwrap_or_else(|| setup.effective_paper_mm());
                 let (resolved_paper_w_mm, resolved_paper_h_mm) = if setup.portrait {
                     (resolved_paper_w_mm, resolved_paper_h_mm)
                 } else {

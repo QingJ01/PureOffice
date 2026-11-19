@@ -144,7 +144,8 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
                 1 => custom = if custom.is_some() { None } else { Some((211.234, 298.765)) },
                 _ => {}
             }
-            c.set_page_state(setup, custom);
+            setup.custom_paper_mm = custom;
+            c.set_page_state(setup);
             "page_state".into()
         }
         29 => { c.review_all(rng.chance(50)); "review_all".into() }

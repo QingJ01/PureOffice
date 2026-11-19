@@ -616,8 +616,8 @@ fn eq_canvas(src: String, width: f32, h: f32, _display: bool, zoom: f32) -> AnyE
     .into_any_element()
 }
 
-fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
-    let w = view.pages.content_w - placed.x;
+fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f32, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
+    let w = content_w - placed.x;
     match &block.kind {
         BlockKind::Divider => div()
             .w_full()
@@ -627,7 +627,7 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx
             .child(div().w_full().h(px(1.)).bg(Theme::line_border()))
             .into_any_element(),
         BlockKind::Table(t) => {
-            let avail = (view.pages.content_w - placed.x).max(20.) * zoom;
+            let avail = (content_w - placed.x).max(20.) * zoom;
             let total: f32 = t.col_widths.iter().sum::<f32>().max(1.);
             let sel = view.cell_selection(block.id);
             let text_cell=(!view.core.sel.is_collapsed()&&view.core.sel.anchor.block==view.core.sel.head.block).then(||view.core.cell_of(view.core.sel.head.block)).flatten();
@@ -877,10 +877,35 @@ pub(super) fn box_color(s: &str) -> Option<Hsla> {
 
 /// One sheet, its header/footer and everything placed on it.
 pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: usize, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
-    let setup = view.page_setup();
+    let setup = &page.setup;
     let (page_w, page_h) = setup.size_px();
     let m = setup.margins;
     let mut sheet = div().relative().flex_none().w(px(page_w * zoom)).h(px(page_h * zoom)).bg(white()).shadow(theme::shadow_panel());
+
+    if let Some(section_id) = page.section_end {
+        sheet = sheet.child(
+            div()
+                .absolute()
+                .right(px(8. * zoom))
+                .bottom(px(4. * zoom))
+                .px(px(6. * zoom))
+                .py(px(2. * zoom))
+                .rounded(px(3. * zoom))
+                .border_1()
+                .border_color(Theme::line_border())
+                .bg(white())
+                .text_size(px(10. * zoom))
+                .text_color(Theme::text_caption())
+                .cursor_pointer()
+                .child(crate::settings::text("分节设置"))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    if event.click_count == 1 {
+                        cx.stop_propagation();
+                        view.open_section_setup(section_id, window, cx);
+                    }
+                })),
+        );
+    }
 
     let title_page_blank = setup.title_page && number == 1;
     let editing = |footer: bool| view.hf_edit == Some(crate::writer::HfEdit { page: number - 1, footer });
@@ -966,9 +991,9 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
             .absolute()
             .left(px((m.left + placed.x) * zoom))
             .top(px((m.top + placed.y) * zoom))
-            .w(px((view.pages.content_w - placed.x - placed.indent_right.max(0.)).max(8.) * zoom));
+            .w(px((page.content_w - placed.x - placed.indent_right.max(0.)).max(8.) * zoom));
         if placed.atomic {
-            col = col.child(paint_atomic(view, block, placed, zoom, cx));
+            col = col.child(paint_atomic(view, block, placed, page.content_w, zoom, cx));
         } else {
             let mut row = div().flex().items_start().w_full();
             if let Some(marker) = &placed.marker {
@@ -1021,7 +1046,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
         let pos=note.pos;
         let text=StyledText::new(note.text.text.clone()).with_runs(build_runs(&note.text,&note_spec,None,None));
         sheet=sheet.child(div().absolute().left(px(m.left*zoom)).top(px((m.top+note.y)*zoom))
-            .w(px(view.pages.content_w*zoom)).h(px(note.h*zoom)).whitespace_nowrap()
+            .w(px(page.content_w*zoom)).h(px(note.h*zoom)).whitespace_nowrap()
             .text_size(px(note_spec.size)).line_height(px(note.h*zoom)).text_color(Theme::text()).cursor_pointer().child(text)
             .on_mouse_down(MouseButton::Left,cx.listener(move|v,ev:&MouseDownEvent,window,cx| {
                 cx.stop_propagation();
@@ -1035,7 +1060,8 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
 /// The scrollable stack of sheets.
 pub fn render_pages(view: &WriterView, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
     let total = view.pages.len().max(1);
-    let mut stack = div().flex().flex_col().items_center().gap(px(PAGE_GAP)).py(px(22.)).w_full().min_w(px(view.page_setup().size_px().0*zoom+2.*SHEET_PAD));
+    let max_page_w = view.pages.pages.iter().map(|page| page.setup.size_px().0).fold(view.page_setup().size_px().0, f32::max);
+    let mut stack = div().flex().flex_col().items_center().gap(px(PAGE_GAP)).py(px(22.)).w_full().min_w(px(max_page_w*zoom+2.*SHEET_PAD));
     for (i, page) in view.pages.pages.iter().enumerate() {
         stack = stack.child(paint_page(view, page, i + 1, total, zoom, cx));
     }

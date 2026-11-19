@@ -94,23 +94,26 @@ pub fn validate_word_art(doc:&Document) -> Result<(),String> {
 
 /// `Pages` → paint ops; pure, so tests can drive it without a `WriterView`.
 pub fn build(doc: &Document, setup: &crate::page::PageSetup, pages: &layout::Pages, toc: &[TocEntry]) -> Result<PdfDoc,String> {
-    let (page_w, page_h) = setup.size_px();
-    let m = setup.margins;
     let total = pages.pages.len();
     let note_nos=super::notes::note_numbers(doc);
+    let (doc_w, doc_h) = setup.size_px();
     let mut out_pages = vec![];
     for (i, page) in pages.pages.iter().enumerate() {
+        let setup = &page.setup;
+        let (page_w, page_h) = setup.size_px();
+        let m = setup.margins;
         let number = i + 1;
         let mut out = PagePaint::default();
+        out.size = Some((page_w * SCALE, page_h * SCALE));
         let title_blank = setup.title_page && number == 1;
         if !title_blank {
             let header = setup.header.render(number, total);
             if !header.is_empty() {
-                out.items.push(Item::Text { x: m.left, y: m.header, w: pages.content_w, align: PdfAlign::Left, line: 0., spans: vec![hf_span(&header)] });
+                out.items.push(Item::Text { x: m.left, y: m.header, w: page.content_w, align: PdfAlign::Left, line: 0., spans: vec![hf_span(&header)] });
             }
             let footer = setup.footer.render(number, total);
             if !footer.is_empty() {
-                out.items.push(Item::Text { x: m.left, y: page_h - m.footer - 12., w: pages.content_w, align: PdfAlign::Center, line: 0., spans: vec![hf_span(&footer)] });
+                out.items.push(Item::Text { x: m.left, y: page_h - m.footer - 12., w: page.content_w, align: PdfAlign::Center, line: 0., spans: vec![hf_span(&footer)] });
             }
         }
         for band in &page.bands {
@@ -118,7 +121,7 @@ pub fn build(doc: &Document, setup: &crate::page::PageSetup, pages: &layout::Pag
                 let Some(block) = super::render::find_block(doc, placed.id) else { continue };
                 let x = m.left + placed.x;
                 let y = m.top + placed.y;
-                let w = (pages.content_w - placed.x).max(8.);
+                let w = (page.content_w - placed.x).max(8.);
                 if placed.atomic {
                     paint_atomic(&mut out,toc,block,placed,(x,y,w),&note_nos,pages)?;
                     continue;
@@ -153,16 +156,16 @@ pub fn build(doc: &Document, setup: &crate::page::PageSetup, pages: &layout::Pag
         }
         let spec=super::render::spec_for(&super::notes::style(),1.);
         if let Some(title)=page.note_title {
-            paint_rich(&mut out,&RichText::plain(crate::fd::bi(title)),&spec,(m.left,m.top,pages.content_w),PdfAlign::Left,20.);
+            paint_rich(&mut out,&RichText::plain(crate::fd::bi(title)),&spec,(m.left,m.top,page.content_w),PdfAlign::Left,20.);
         } else if let Some(first)=page.notes.first() {
             out.items.push(Item::Line {x0:m.left,y0:m.top+first.y-6.,x1:m.left+120.,y1:m.top+first.y-6.,color:rgba(Theme::line_border()),width:1.});
         }
         for note in &page.notes {
-            paint_rich(&mut out,&note.text,&spec,(m.left,m.top+note.y,pages.content_w),PdfAlign::Left,note.h);
+            paint_rich(&mut out,&note.text,&spec,(m.left,m.top+note.y,page.content_w),PdfAlign::Left,note.h);
         }
         out_pages.push(out);
     }
-    Ok(PdfDoc { w: page_w * SCALE, h: page_h * SCALE, scale: SCALE, pages: out_pages })
+    Ok(PdfDoc { w: doc_w * SCALE, h: doc_h * SCALE, scale: SCALE, pages: out_pages })
 }
 
 /// Header/footer: 10px caption text, the on-screen style.
@@ -443,6 +446,57 @@ mod tests {
     fn text_count(items:&[super::Item], needle:&str)->usize {items.iter().map(|item|match item {super::Item::Text {spans,..}=>spans.iter().map(|s|s.text.matches(needle).count()).sum(),super::Item::TextRow {groups,..}=>groups.iter().flat_map(|(spans,_)|spans).map(|s|s.text.matches(needle).count()).sum(),super::Item::Clip {items,..}|super::Item::Transform {items,..}=>text_count(items,needle),_=>0}).sum()}
     fn strip_transparent_text(items:&mut Vec<super::Item>) {items.retain(|item|!matches!(item,super::Item::Text {spans,..} if !spans.is_empty()&&spans.iter().all(|s|s.color.a==0.)));for item in items {match item {super::Item::Clip {items,..}|super::Item::Transform {items,..}=>strip_transparent_text(items),_=>{}}}}
     fn differing_pixels(a:&[u8],b:&[u8])->usize {a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).filter(|(x,y)|x[..3]!=y[..3]).count()}
+
+    #[test]
+    fn mixed_paper_docx_fixture_uses_three_page_sizes_in_layout_and_pdf() {
+        let imported = pureoffice_core::docx::import(
+            include_bytes!("../../crates/core/tests/fixtures/mixed-paper-input.docx"),
+            &Default::default(),
+        ).unwrap();
+        let pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| {
+            layout::para_lines(&block.text.text, style, width)
+        });
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages.pages.iter().map(|page| (page.setup.paper, page.setup.portrait)).collect::<Vec<_>>(), vec![
+            (crate::page::Paper::A4, true),
+            (crate::page::Paper::Letter, false),
+            (crate::page::Paper::A5, true),
+        ]);
+
+        let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+        let parsed = pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(&output).unwrap()).unwrap();
+        assert_eq!(parsed.pages.len(), 3);
+        for (actual, page) in parsed.pages.iter().zip(&pages.pages) {
+            let (width, height) = page.setup.size_px();
+            assert!((actual.0 - width * 0.75).abs() < 0.1);
+            assert!((actual.1 - height * 0.75).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn mixed_section_page_sizes_reach_pdf_media_boxes() {
+        let mut landscape = crate::page::PageSetup::default();
+        landscape.custom_paper_mm = Some((210.01, 297.02));
+        landscape.portrait = false;
+        let mut global = crate::page::PageSetup::default();
+        global.custom_paper_mm = Some((150.12, 220.34));
+        let doc = crate::model::Document {
+            blocks: vec![
+                crate::model::Block::text("Landscape page"),
+                crate::model::Block::new(crate::model::BlockKind::Section { setup: Box::new(landscape), raw: String::new() }, Default::default()),
+                crate::model::Block::text("Portrait page"),
+            ],
+            ..Default::default()
+        };
+        let pages = layout::paginate(&doc, &global, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+        let output = build(&doc, &global, &pages, &[]).unwrap();
+        assert!(output.pages[0].size.unwrap().0 > output.pages[0].size.unwrap().1);
+        assert!(output.pages.last().unwrap().size.unwrap().0 < output.pages.last().unwrap().size.unwrap().1);
+        let parsed = pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(&output).unwrap()).unwrap();
+        assert!(parsed.pages[0].0 > parsed.pages[0].1);
+        assert!(parsed.pages.last().unwrap().0 < parsed.pages.last().unwrap().1);
+        assert_ne!(parsed.pages[0], *parsed.pages.last().unwrap());
+    }
 
     #[test]
     fn times_bold_italic_highlight_superscript_advances_after_x_in_both_exporters() {

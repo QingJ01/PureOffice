@@ -271,6 +271,15 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
                 even_odd: e.attr("even-odd") == Some("true"),
                 ..Default::default()
             };
+            setup.custom_paper_mm = match (e.attr("paper-width-mm"), e.attr("paper-height-mm")) {
+                (None, None) => None,
+                (Some(w), Some(h)) => Some((
+                    w.parse::<f32>().map_err(|_| anyhow!("invalid custom paper width"))?,
+                    h.parse::<f32>().map_err(|_| anyhow!("invalid custom paper height"))?,
+                )),
+                _ => return Err(anyhow!("custom paper dimensions require both width and height")),
+            };
+            setup.validate_paper_size().map_err(anyhow::Error::msg)?;
             let mut raw = e.attr("sect").unwrap_or_default().to_string();
             // The stored page-attr block regenerates `raw`; an imported
             // docx's `sect` attr is kept until set_section_page clears it.
@@ -1222,6 +1231,9 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 crate::page::Paper::Legal => "Legal",
             };
             s.push_str(&format!("<section paper=\"{paper}\"", ));
+            if let Some((w, h)) = setup.custom_paper_mm {
+                s.push_str(&format!(" paper-width-mm=\"{}\" paper-height-mm=\"{}\"", w, h));
+            }
             if !setup.portrait {
                 s.push_str(" portrait=\"false\"");
             }
@@ -1831,6 +1843,29 @@ mod tests {
         for s in ["被折叠的段落", "尾随空格 \n", "\n \n", "fn main() {\n    println!(\"<hi> & 'q'\");\n\n}", "a = 1\nb = 2", "\\frac{1}{2}", "空项下的段落"] {
             assert!(text.contains(s), "{s:?} missing from {text:?}");
         }
+    }
+
+    #[test]
+    fn section_custom_paper_docxml_round_trips_exact_values() {
+        let mut setup = crate::page::PageSetup::default();
+        setup.custom_paper_mm = Some((210.12345, 297.54321));
+        setup.portrait = false;
+        let doc = Document {
+            blocks: vec![Block::new(BlockKind::Section { setup: Box::new(setup.clone()), raw: String::new() }, RichText::default())],
+            ..Default::default()
+        };
+        let xml = serialize(&doc);
+        assert!(xml.contains("paper-width-mm=\"") && xml.contains("paper-height-mm=\""), "{xml}");
+        let round_trip = parse(&xml).unwrap();
+        let BlockKind::Section { setup: round_trip_setup, .. } = &round_trip.blocks[0].kind else { panic!("section setup missing") };
+        assert_eq!(round_trip_setup.custom_paper_mm, setup.custom_paper_mm);
+        assert_eq!(round_trip_setup.portrait, setup.portrait);
+        assert_eq!((round_trip_setup.sect_pr().pg_w, round_trip_setup.sect_pr().pg_h), (setup.sect_pr().pg_w, setup.sect_pr().pg_h));
+        for attr in ["paper-width-mm=\"0\"", "paper-height-mm=\"NaN\"", "paper-width-mm=\"40000000\""] {
+            let xml = format!("<title></title>\n<section {attr} paper-height-mm=\"200\"></section>\n");
+            assert!(parse(&xml).is_err(), "{xml}");
+        }
+        assert!(parse("<title></title>\n<section paper-width-mm=\"200\"></section>\n").is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! onto the block model.
 
 use crate::model::*;
-use crate::page::{HeaderFooter, Margins, PageSetup, Paper, px_to_mm, twips_to_px};
+use crate::page::{HeaderFooter, Margins, MAX_PAGE_TWIPS, PageSetup, Paper, mm_to_px, px_to_mm, twips_to_px};
 use anyhow::Result;
 use base64::Engine as _;
 use quick_xml::events::Event;
@@ -924,7 +924,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                 // order, see the trailing w:sectPr arm).
                 items.push(Item::Para(imp.para(el)));
                 if let Some(sp) = el.el("w:pPr").and_then(|p| p.el("w:sectPr")) {
-                    page = imp.sect_pr(sp, &z, &main);
+                    page = imp.sect_pr(sp, &z, &main)?;
                     // The body's trailing sectPr is the final `page`; earlier
                     // ones keep their raw XML both as API and as blocks.
                     imp.extra_sections.push(serialize_el(sp));
@@ -946,7 +946,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                     }
                 }
             }
-            "w:sectPr" => page = imp.sect_pr(el, &z, &main),
+            "w:sectPr" => page = imp.sect_pr(el, &z, &main)?,
             _ => {}
         }
     }
@@ -2811,20 +2811,36 @@ impl Imp<'_> {
 
     // ---------- sectPr ----------
 
-    fn sect_pr(&mut self, s: &El, z: &pureoffice_opc::Package, main: &str) -> PageSetup {
+    fn sect_pr(&mut self, s: &El, z: &pureoffice_opc::Package, main: &str) -> Result<PageSetup, ImportError> {
         let mut page = PageSetup::default();
         if let Some(pg) = s.el("w:pgSz") {
-            let (w, h) = (int(pg.attr("w:w")), int(pg.attr("w:h")));
-            page.portrait = pg.attr("w:orient") != Some("landscape") || w <= h;
-            let (wpx, hpx) = (twips_to_px(if page.portrait { w } else { h }), twips_to_px(if page.portrait { h } else { w }));
-            let (wmm, hmm) = (px_to_mm(wpx), px_to_mm(hpx));
+            let (w, h) = (
+                pg.attr("w:w").and_then(|v| v.parse::<i32>().ok()).ok_or_else(|| ImportError::Unsupported("invalid page width".into()))?,
+                pg.attr("w:h").and_then(|v| v.parse::<i32>().ok()).ok_or_else(|| ImportError::Unsupported("invalid page height".into()))?,
+            );
+            if !(1..=MAX_PAGE_TWIPS).contains(&w) || !(1..=MAX_PAGE_TWIPS).contains(&h) {
+                return Err(ImportError::Unsupported("page dimensions are outside DOCX limits".into()));
+            }
+            page.portrait = match pg.attr("w:orient") {
+                Some("portrait") => true,
+                Some("landscape") => false,
+                _ => w <= h,
+            };
+            let (portrait_w, portrait_h) = if page.portrait { (w, h) } else { (h, w) };
             page.paper = [Paper::A4, Paper::A3, Paper::A5, Paper::B5, Paper::K16, Paper::Letter, Paper::Legal]
                 .into_iter()
-                .find(|p| { let (a, b) = p.mm(); (a - wmm).abs() < 3. && (b - hmm).abs() < 3. })
-                .unwrap_or_else(|| {
-                    self.warnings.push(format!("未识别的纸张 {wmm:.0}×{hmm:.0}mm，按 A4"));
-                    Paper::A4
-                });
+                .find(|p| {
+                    let (pw, ph) = p.mm();
+                    (crate::page::px_to_twips(mm_to_px(pw)), crate::page::px_to_twips(mm_to_px(ph))) == (portrait_w, portrait_h)
+                })
+                .unwrap_or(Paper::A4);
+            if ![Paper::A4, Paper::A3, Paper::A5, Paper::B5, Paper::K16, Paper::Letter, Paper::Legal].into_iter().any(|p| {
+                let (pw, ph) = p.mm();
+                (crate::page::px_to_twips(mm_to_px(pw)), crate::page::px_to_twips(mm_to_px(ph))) == (portrait_w, portrait_h)
+            }) {
+                page.custom_paper_mm = Some((px_to_mm(twips_to_px(portrait_w)), px_to_mm(twips_to_px(portrait_h))));
+                page.validate_paper_size().map_err(|e| ImportError::Unsupported(e.into()))?;
+            }
         }
         if let Some(m) = s.el("w:pgMar") {
             page.margins = Margins::from_twips(int(m.attr("w:top")), int(m.attr("w:bottom")), int(m.attr("w:left")), int(m.attr("w:right")));
@@ -2883,7 +2899,7 @@ impl Imp<'_> {
         {
             page.footer_even = hf;
         }
-        page
+        Ok(page)
     }
 
     /// header*.xml / footer*.xml → HeaderFooter (PAGE → {page}, NUMPAGES →

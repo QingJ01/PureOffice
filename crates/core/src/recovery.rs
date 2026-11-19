@@ -13,6 +13,7 @@ pub struct WriterRecovery {
 struct WriterMeta { version: u32, page: crate::page::PageSetup }
 
 pub fn writer_snapshot(doc: &crate::model::Document, page: &crate::page::PageSetup, source: Option<&pureoffice_opc::Package>) -> Option<Vec<u8>> {
+    page.validate_paper_size().ok()?;
     let mut pkg=pureoffice_opc::Package::new();
     pkg.put("document.xml",crate::docxml::serialize(doc),None);
     pkg.put("writer-recovery.json",serde_json::to_vec(&WriterMeta { version:1,page:page.clone() }).ok()?,Some("application/json"));
@@ -123,7 +124,7 @@ mod tests {
     #[test]
     fn writer_recovery_keeps_page_setup_and_macro_source() {
         let doc=crate::model::Document { blocks:vec![crate::model::Block::text("Recovered text")],..Default::default() };
-        let page=crate::page::PageSetup { portrait:false,..Default::default() };
+        let page=crate::page::PageSetup { portrait:false, custom_paper_mm:Some((210.12345,297.54321)),..Default::default() };
         let mut source=pureoffice_opc::Package::read(&crate::docx::export(&doc,&Default::default()).bytes).unwrap();
         source.put("word/vbaProject.bin",vec![1,2,3],Some("application/vnd.ms-office.vbaProject"));
         let bytes=writer_snapshot(&doc,&page,Some(&source)).unwrap(); let restored=read_writer(&bytes).unwrap();
@@ -131,6 +132,13 @@ mod tests {
         assert_eq!(restored.source.unwrap().get("word/vbaProject.bin"),Some(&[1,2,3][..]));
         assert!(read_writer(b"invalid").is_err());
         let mut pkg=pureoffice_opc::Package::read(&bytes).unwrap(); pkg.put("writer-recovery.json",br#"{"version":2}"#.to_vec(),None); assert!(read_writer(&pkg.write()).is_err());
+    }
+
+    #[test]
+    fn writer_recovery_rejects_invalid_custom_page_setup() {
+        let doc = crate::model::Document::default();
+        let page = crate::page::PageSetup { custom_paper_mm: Some((0., 200.)), ..Default::default() };
+        assert!(writer_snapshot(&doc, &page, None).is_none());
     }
 
     #[test]

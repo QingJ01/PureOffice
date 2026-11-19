@@ -2543,4 +2543,80 @@ mod tests {
         // Last section wins: A4 defaults margins 1440 twips = 96px.
         assert!((out.page.margins.top - 96.).abs() < 0.1);
     }
+
+    #[test]
+    fn edited_arbitrary_sections_and_global_page_round_trip_at_twip_precision() {
+        let source = mk_docx(&[("word/document.xml", r#"<?xml version="1.0"?><w:document xmlns:w="x"><w:body>
+            <w:p><w:pPr><w:sectPr><w:pgSz w:w="11907" w:h="16839"/></w:sectPr></w:pPr><w:r><w:t>First section</w:t></w:r></w:p>
+            <w:p><w:r><w:t>Second section</w:t></w:r></w:p>
+            <w:sectPr><w:pgSz w:w="10001" w:h="15002"/></w:sectPr>
+        </w:body></w:document>"#)]);
+        let imported = import(&source, &ImportOptions::default()).unwrap();
+        assert_eq!((imported.page.sect_pr().pg_w, imported.page.sect_pr().pg_h), (10001, 15002));
+        let section_id = imported.doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Section { .. })).unwrap().id;
+        let mut core = crate::editor::core::Core::new(imported.doc);
+        let mut section = core.section_setup(section_id).unwrap();
+        assert_eq!((section.sect_pr().pg_w, section.sect_pr().pg_h), (11907, 16839));
+        section.portrait = false;
+        section.margins.left += 1.;
+        assert!(core.set_section_page(section_id, section));
+        assert!(matches!(&core.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw.is_empty()));
+
+        let mut global = imported.page;
+        let first = export(&core.doc, &Options { page: Some(&global), ..Default::default() });
+        let round_trip = import(&first.bytes, &ImportOptions::default()).unwrap();
+        assert_eq!((round_trip.page.sect_pr().pg_w, round_trip.page.sect_pr().pg_h), (10001, 15002));
+        let edited = round_trip.doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Section { .. })).unwrap();
+        let BlockKind::Section { setup, .. } = &edited.kind else { unreachable!() };
+        assert!(!setup.portrait);
+        assert_eq!((setup.sect_pr().pg_w, setup.sect_pr().pg_h), (16839, 11907));
+
+        global = round_trip.page;
+        let second = export(&round_trip.doc, &Options { page: Some(&global), ..Default::default() });
+        let final_round_trip = import(&second.bytes, &ImportOptions::default()).unwrap();
+        let edited = final_round_trip.doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Section { .. })).unwrap();
+        let BlockKind::Section { setup, .. } = &edited.kind else { unreachable!() };
+        assert_eq!((setup.sect_pr().pg_w, setup.sect_pr().pg_h), (16839, 11907));
+
+        let invalid = mk_docx(&[("word/document.xml", r#"<w:document xmlns:w="x"><w:body><w:p/><w:sectPr><w:pgSz w:w="0" w:h="10000"/></w:sectPr></w:body></w:document>"#)]);
+        assert!(import(&invalid, &ImportOptions::default()).is_err());
+    }
+
+    #[test]
+    fn custom_middle_fixture_keeps_dimensions_after_orientation_or_page_number_edit() {
+        let imported = import(include_bytes!("../tests/fixtures/custom-middle-input.docx"), &ImportOptions::default()).unwrap();
+        let global = imported.page.clone();
+        let section_id = |doc: &Document, width, height| doc.blocks.iter().find_map(|block| {
+            let BlockKind::Section { setup, .. } = &block.kind else { return None; };
+            let sect = setup.sect_pr();
+            (sect.pg_w == width && sect.pg_h == height).then_some(block.id)
+        }).unwrap();
+
+        let mut orientation = crate::editor::core::Core::new(imported.doc.clone());
+        let id = section_id(&orientation.doc, 9638, 13606);
+        let mut setup = orientation.section_setup(id).unwrap();
+        setup.portrait = false;
+        assert!(orientation.set_section_page(id, setup));
+        assert!(matches!(&orientation.block(id).unwrap().kind, BlockKind::Section { raw, .. } if raw.is_empty()));
+        let saved = export(&orientation.doc, &Options { page: Some(&global), ..Default::default() });
+        let reopened = import(&saved.bytes, &ImportOptions::default()).unwrap();
+        let section = reopened.doc.blocks.iter().find_map(|block| match &block.kind {
+            BlockKind::Section { setup, .. } if !setup.portrait => Some(setup), _ => None,
+        }).unwrap();
+        assert_eq!((section.sect_pr().pg_w, section.sect_pr().pg_h), (13606, 9638));
+
+        let mut page_number = crate::editor::core::Core::new(imported.doc);
+        let id = section_id(&page_number.doc, 9638, 13606);
+        let mut setup = page_number.section_setup(id).unwrap();
+        setup.footer.page_number = false;
+        assert!(page_number.set_section_page(id, setup));
+        assert!(matches!(&page_number.block(id).unwrap().kind, BlockKind::Section { raw, .. } if raw.is_empty()));
+        let saved = export(&page_number.doc, &Options { page: Some(&global), ..Default::default() });
+        let reopened = import(&saved.bytes, &ImportOptions::default()).unwrap();
+        let id = section_id(&reopened.doc, 9638, 13606);
+        let setup = reopened.doc.blocks.iter().find(|block| block.id == id).and_then(|block| match &block.kind {
+            BlockKind::Section { setup, .. } => Some(setup), _ => None,
+        }).unwrap();
+        assert_eq!((setup.sect_pr().pg_w, setup.sect_pr().pg_h), (9638, 13606));
+    }
 }

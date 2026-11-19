@@ -3,7 +3,7 @@
 //! below the content, and the caret probes double-click edit uses.
 
 use crate::editor::core::Pos;
-use crate::model::{Block, BlockId, Document, InlineKind, RichText};
+use crate::model::{Block, BlockId, BlockKind, Document, InlineKind, RichText};
 
 /// Notes inside `rt`: (byte offset of the U+FFFC, end?, body text).
 pub fn note_spans(rt: &RichText) -> Vec<(usize, bool, String)> {
@@ -78,9 +78,16 @@ pub struct NoteLine {
     pub h: f32,
 }
 
+#[derive(Clone, Debug)]
+pub struct Endnote {
+    pub pos: Pos,
+    pub text: RichText,
+}
+
 struct Note {
     pos: Pos,
     end: bool,
+    body: RichText,
     lines: Vec<NoteLine>,
     height: f32,
 }
@@ -91,13 +98,13 @@ pub struct Flow {
     notes: Vec<Note>,
     by_block: rustc_hash::FxHashMap<BlockId,Vec<usize>>,
     seen: rustc_hash::FxHashSet<usize>,
-    ends: Vec<usize>,
+    ends: Vec<Endnote>,
 }
 
 impl Flow {
-    pub fn new(doc: &Document,width: f32,measure: super::layout::Measure) -> Self {
+    pub fn new_with_numbers(doc: &Document,width: f32,measure: super::layout::Measure,numbers: &rustc_hash::FxHashMap<BlockId,u32>) -> Self {
         let mut flow=Self {notes:vec![],by_block:Default::default(),seen:Default::default(),ends:vec![]};
-        let numbers=note_numbers(doc);let style=style();
+        let style=style();
         doc.for_each_block(|b| {
             let mut number=numbers.get(&b.id).copied().unwrap_or(1);
             for (r,m) in b.text.spans() {
@@ -107,10 +114,10 @@ impl Flow {
                     let mut body=RichText::plain(format!("{} ",label(n.end,number)));if !n.end {number+=1;}
                     if n.body.is_empty() {body.push("…",Default::default());} else {body.append(&n.body);}
                     let block=Block::new(crate::model::BlockKind::Text,body);
-                    let lines:Vec<_>=measure(&block,&style,width).into_iter().map(|line|NoteLine {pos,text:block.text.slice(line.start..line.end),y:0.,h:line.h_or(style.line)}).collect();
+                    let lines:Vec<_>=if n.end {vec![]} else {measure(&block,&style,width).into_iter().map(|line|NoteLine {pos,text:block.text.slice(line.start..line.end),y:0.,h:line.h_or(style.line)}).collect()};
                     let height=lines.iter().map(|l|l.h).sum();
                     flow.by_block.entry(b.id).or_default().push(flow.notes.len());
-                    flow.notes.push(Note {pos,end:n.end,lines,height});
+                    flow.notes.push(Note {pos,end:n.end,body:block.text,lines,height});
                 }
             }
         });
@@ -140,13 +147,12 @@ impl Flow {
 
     pub fn accept(&mut self,refs: &[usize],page: &mut super::layout::Page) {
         for &i in refs {if self.seen.insert(i) {
-            if self.notes[i].end {self.ends.push(i);} else {page.notes.extend(self.notes[i].lines.clone());}
+            if self.notes[i].end {self.ends.push(Endnote {pos:self.notes[i].pos,text:self.notes[i].body.clone()});} else {page.notes.extend(self.notes[i].lines.clone());}
         }}
     }
 
-    pub fn append_ends(self,pages: &mut Vec<super::layout::Page>,height: f32) {
-        let lines=self.ends.into_iter().flat_map(|i|self.notes[i].lines.clone()).collect();
-        continuation_pages(pages,lines,height,"尾注 / Endnotes");
+    pub fn take_endnotes(self) -> Vec<Endnote> {
+        self.ends
     }
 }
 
@@ -154,7 +160,10 @@ pub fn height(page: &super::layout::Page) -> f32 {
     if page.notes.is_empty() {0.} else {GAP+page.notes.iter().map(|l|l.h).sum::<f32>()}
 }
 
-pub fn finish_page(pages: &mut Vec<super::layout::Page>,mut page: super::layout::Page,height: f32) {
+pub fn finish_page(pages: &mut Vec<super::layout::Page>,mut page: super::layout::Page) {
+    let height=page.content_h;
+    let setup=page.setup.clone();
+    let content_w=page.content_w;
     let mut remaining:std::collections::VecDeque<_>=std::mem::take(&mut page.notes).into();
     let mut used=0.;let available=(height-page.used-GAP).max(0.);
     while remaining.front().is_some_and(|l|used+l.h<=available+0.01) {
@@ -163,18 +172,33 @@ pub fn finish_page(pages: &mut Vec<super::layout::Page>,mut page: super::layout:
     let mut y=height-used;
     for line in &mut page.notes {line.y=y;y+=line.h;}
     pages.push(page);
-    continuation_pages(pages,remaining,height,"脚注（续） / Footnotes continued");
+    continuation_pages(pages,remaining,height,"脚注（续） / Footnotes continued",setup,content_w);
 }
 
-fn continuation_pages(pages: &mut Vec<super::layout::Page>,mut lines: std::collections::VecDeque<NoteLine>,height: f32,title: &'static str) {
+fn continuation_pages(pages: &mut Vec<super::layout::Page>,mut lines: std::collections::VecDeque<NoteLine>,height: f32,title: &'static str,setup: crate::page::PageSetup,content_w: f32) {
     while !lines.is_empty() {
-        let mut page=super::layout::Page {note_title:Some(title),..Default::default()};let mut y=24.;
+        let mut page=super::layout::Page {note_title:Some(title),setup:setup.clone(),content_w,content_h:height,..Default::default()};let mut y=24.;
         while lines.front().is_some_and(|l|y+l.h<=height+0.01)||page.notes.is_empty() {
             let Some(mut line)=lines.pop_front() else {break;};
             line.y=y;y+=line.h;page.notes.push(line);
         }
         pages.push(page);
     }
+}
+
+pub fn remeasure_endnotes(notes: Vec<Endnote>, width: f32, measure: super::layout::Measure) -> Vec<NoteLine> {
+    let style = style();
+    notes.into_iter().flat_map(|note| {
+        let block = Block::new(BlockKind::Text, note.text);
+        let pos = note.pos;
+        measure(&block, &style, width).into_iter().map(move |line| NoteLine {
+            pos, text: block.text.slice(line.start..line.end), y: 0., h: line.h_or(style.line),
+        })
+    }).collect()
+}
+
+pub fn append_endnotes(pages: &mut Vec<super::layout::Page>,lines: Vec<NoteLine>,setup: &crate::page::PageSetup) {
+    continuation_pages(pages,lines.into(),setup.content_h(),"尾注 / Endnotes",setup.clone(),setup.content_w());
 }
 
 /// The note at/around `pos` for double-click editing — same lenient range as
@@ -219,5 +243,27 @@ mod tests {
             assert!(page.notes.iter().all(|l|l.y+l.h<=pages.content_h+0.01));
             assert!(page.notes.windows(2).all(|w|w[0].y+w[0].h<=w[1].y+0.01));
         }
+    }
+
+    #[test]
+    fn endnotes_are_remeasured_at_the_final_section_width() {
+        let body_text = format!("{}\nSECOND-PARAGRAPH", "narrow-final-section ".repeat(90));
+        let mut anchor = Block::text("anchor ");
+        anchor.text.push("\u{fffc}", Marks { inline: Some(crate::docxml::to_inline(InlineKind::Note(NoteBody {
+            end: true, body: RichText::plain(body_text),
+        }))), ..Default::default() });
+        let mut wide = crate::page::PageSetup::default();
+        wide.custom_paper_mm = Some((300., 297.));
+        let mut narrow = crate::page::PageSetup::default();
+        narrow.custom_paper_mm = Some((90., 150.));
+        let doc = Document { blocks: vec![anchor,
+            Block::new(crate::model::BlockKind::Section { setup: Box::new(wide), raw: String::new() }, RichText::default()),
+            Block::text("final section"),
+        ], ..Default::default() };
+        let pages = super::super::layout::paginate(&doc, &narrow, &mut |b,s,w| super::super::layout::para_lines(&b.text.text,s,w));
+        let lines: Vec<_> = pages.pages.iter().filter(|p| p.note_title == Some("尾注 / Endnotes")).flat_map(|p| &p.notes).collect();
+        assert!(lines.len() > 10, "endnote lines should wrap at the narrow final width");
+        assert!(lines.iter().all(|line| line.h > 0.));
+        assert!(lines.iter().any(|line| line.text.text == "SECOND-PARAGRAPH"), "explicit paragraph breaks must survive remeasurement");
     }
 }

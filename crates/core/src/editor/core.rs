@@ -27,6 +27,7 @@ pub enum TrackEditError {
     HeaderFooter,
     InvalidRange,
     IdExhausted,
+    InvalidPageSetup,
 }
 
 impl TrackEditError {
@@ -43,6 +44,7 @@ impl TrackEditError {
             Self::HeaderFooter => ("跟踪修订暂不支持页眉或页脚修改；请关闭跟踪后操作", "Header and footer edits are not tracked; turn tracking off to make this change."),
             Self::InvalidRange => ("跟踪修订无法处理此文字范围", "Tracked changes cannot process this text range."),
             Self::IdExhausted => ("无法分配修订编号", "Could not allocate a revision ID."),
+            Self::InvalidPageSetup => ("纸张尺寸超出支持范围", "Paper dimensions are outside the supported range."),
         }
     }
 }
@@ -414,21 +416,20 @@ pub fn word_at(s: &str, offset: usize) -> Range<usize> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageState {
     setup: PageSetup,
-    custom_paper_mm: Option<(f32, f32)>,
 }
 
 impl PageState {
-    fn new(setup: PageSetup, custom_paper_mm: Option<(f32, f32)>) -> Self {
-        Self { setup, custom_paper_mm }
+    fn new(setup: PageSetup) -> Self {
+        Self { setup }
     }
 
     pub fn setup(&self) -> &PageSetup { &self.setup }
 
-    pub fn custom_paper_mm(&self) -> Option<(f32, f32)> { self.custom_paper_mm }
+    pub fn custom_paper_mm(&self) -> Option<(f32, f32)> { self.setup.custom_paper_mm }
 }
 
 impl Default for PageState {
-    fn default() -> Self { Self::new(PageSetup::default(), None) }
+    fn default() -> Self { Self::new(PageSetup::default()) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -568,10 +569,10 @@ pub struct Core {
 
 impl Core {
     pub fn new(doc: Document) -> Self {
-        Self::with_page_state(doc, PageSetup::default(), None)
+        Self::with_page_state(doc, PageSetup::default())
     }
 
-    pub fn with_page_state(doc: Document, setup: PageSetup, custom_paper_mm: Option<(f32, f32)>) -> Self {
+    pub fn with_page_state(doc: Document, setup: PageSetup) -> Self {
         let used_track_ids = tracked_ids(&doc);
         let first = units(&doc).get(1).map(|u| u.id).unwrap_or(TITLE);
         let start = if doc.title.is_empty() { TITLE } else { first };
@@ -581,7 +582,7 @@ impl Core {
             block_sel: None,
             cell_sel: None,
             pending_marks: None,
-            page_state: PageState::new(setup, custom_paper_mm),
+            page_state: PageState::new(setup),
             undo: Default::default(),
             redo: vec![],
             last_edit: None,
@@ -601,9 +602,13 @@ impl Core {
 
     pub fn page_state(&self) -> &PageState { &self.page_state }
 
-    pub fn set_page_state(&mut self, setup: PageSetup, custom_paper_mm: Option<(f32, f32)>) -> bool {
+    pub fn set_page_state(&mut self, setup: PageSetup) -> bool {
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
-        let next = PageState::new(setup, custom_paper_mm);
+        if setup.validate_paper_size().is_err() {
+            self.track_error = Some(TrackEditError::InvalidPageSetup);
+            return false;
+        }
+        let next = PageState::new(setup);
         if self.page_state == next { return false; }
         self.checkpoint(EditKind::Other);
         self.page_state = next;
@@ -1771,6 +1776,10 @@ impl Core {
     /// so the export regenerates it from `setup`.
     pub fn set_section_page(&mut self, id: BlockId, setup: PageSetup) -> bool {
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
+        if setup.validate_paper_size().is_err() {
+            self.track_error = Some(TrackEditError::InvalidPageSetup);
+            return false;
+        }
         let Some(current) = self.section_setup(id) else { return false };
         if current == setup { return false; }
         self.checkpoint(EditKind::Other);
@@ -4369,8 +4378,9 @@ mod tests {
         let mut setup = PageSetup::default();
         setup.portrait = false;
         setup.header.text = "runtime header".into();
-        let initial = PageState::new(setup.clone(), Some((210., 297.)));
-        let mut c = Core::with_page_state(crate::docxml::parse("<title>t</title><p></p>").unwrap(), setup.clone(), Some((210., 297.)));
+        setup.custom_paper_mm = Some((210., 297.));
+        let initial = PageState::new(setup.clone());
+        let mut c = Core::with_page_state(crate::docxml::parse("<title>t</title><p></p>").unwrap(), setup.clone());
         assert_eq!(c.page_state(), &initial);
         assert!(c.undo.is_empty());
         assert!(c.redo.is_empty());
@@ -4381,7 +4391,7 @@ mod tests {
         c.insert_text("A");
         let mut next = setup.clone();
         next.margins.left += 5.;
-        assert!(c.set_page_state(next.clone(), Some((210., 297.))));
+        assert!(c.set_page_state(next.clone()));
         c.insert_text("C");
         assert_eq!(c.text_of(p).unwrap().text, "AC");
         assert_eq!(c.page_state().setup(), &next);
@@ -4415,12 +4425,12 @@ mod tests {
         let mut c = doc("<title>t</title><p>body</p>");
         let mut landscape = c.page_state().setup().clone();
         landscape.portrait = false;
-        assert!(c.set_page_state(landscape, None));
+        assert!(c.set_page_state(landscape));
         assert!(c.undo());
         assert_eq!(c.redo.len(), 1);
         c.dirty = false;
         let state = c.page_state().clone();
-        assert!(!c.set_page_state(state.setup().clone(), state.custom_paper_mm()));
+        assert!(!c.set_page_state(state.setup().clone()));
         assert!(!c.dirty);
         assert_eq!(c.redo.len(), 1);
         assert_eq!(c.page_state(), &state);
@@ -4432,34 +4442,36 @@ mod tests {
         let mut c = Core::new(tracked);
         let mut changed = c.page_state().setup().clone();
         changed.portrait = false;
-        assert!(!c.set_page_state(changed, None));
+        assert!(!c.set_page_state(changed));
         assert_eq!(c.take_track_error(), Some(TrackEditError::Formatting));
         assert!(c.undo.is_empty());
         assert!(!c.dirty);
     }
 
     #[test]
-    fn custom_paper_cache_only_changes_are_undoable_and_noop_preserves_redo() {
+    fn custom_paper_setup_changes_are_undoable_and_noop_preserves_redo() {
         let setup = PageSetup::default();
         let custom = Some((211.234, 298.765));
-        let mut c = Core::with_page_state(doc("<title>t</title><p>body</p>").doc, setup.clone(), None);
+        let mut custom_setup = setup.clone();
+        custom_setup.custom_paper_mm = custom;
+        let mut c = Core::with_page_state(doc("<title>t</title><p>body</p>").doc, setup.clone());
         assert!(!c.dirty);
-        assert!(c.set_page_state(setup.clone(), custom));
-        assert_eq!(c.page_state().setup(), &setup);
+        assert!(c.set_page_state(custom_setup.clone()));
+        assert_eq!(c.page_state().setup(), &custom_setup);
         assert_eq!(c.page_state().custom_paper_mm(), custom);
-        assert!(c.set_page_state(setup.clone(), None));
+        assert!(c.set_page_state(setup.clone()));
         assert_eq!(c.page_state().setup(), &setup);
         assert_eq!(c.page_state().custom_paper_mm(), None);
 
         assert!(c.undo());
-        assert_eq!(c.page_state().setup(), &setup);
+        assert_eq!(c.page_state().setup(), &custom_setup);
         assert_eq!(c.page_state().custom_paper_mm(), custom);
         assert!(c.undo());
         assert_eq!(c.page_state().setup(), &setup);
         assert_eq!(c.page_state().custom_paper_mm(), None);
         assert!(c.redo());
         assert_eq!(c.page_state().custom_paper_mm(), custom);
-        assert_eq!(c.page_state().setup(), &setup);
+        assert_eq!(c.page_state().setup(), &custom_setup);
         assert!(c.redo());
         assert_eq!(c.page_state().custom_paper_mm(), None);
         assert_eq!(c.page_state().setup(), &setup);
@@ -4467,10 +4479,10 @@ mod tests {
         assert!(c.undo());
         c.dirty = false;
         let redo_len = c.redo.len();
-        assert!(!c.set_page_state(setup.clone(), custom));
+        assert!(!c.set_page_state(custom_setup.clone()));
         assert!(!c.dirty);
         assert_eq!(c.redo.len(), redo_len);
-        assert_eq!(c.page_state().setup(), &setup);
+        assert_eq!(c.page_state().setup(), &custom_setup);
         assert_eq!(c.page_state().custom_paper_mm(), custom);
         assert!(c.redo());
         assert_eq!(c.page_state().custom_paper_mm(), None);
@@ -4478,17 +4490,67 @@ mod tests {
     }
 
     #[test]
+    fn orientation_and_page_number_edits_keep_custom_paper_setup() {
+        let mut setup = PageSetup::default();
+        setup.custom_paper_mm = Some((211.234, 298.765));
+        let portrait = setup.size_mm();
+        let mut core = Core::with_page_state(doc("<title>t</title><p>body</p>").doc, setup.clone());
+
+        setup.portrait = false;
+        assert!(core.set_page_state(setup.clone()));
+        assert_eq!(core.page_state().setup().custom_paper_mm, Some((211.234, 298.765)));
+        assert_eq!(core.page_state().setup().size_mm(), (portrait.1, portrait.0));
+
+        setup.footer.page_number = false;
+        assert!(core.set_page_state(setup.clone()));
+        assert_eq!(core.page_state().setup().custom_paper_mm, Some((211.234, 298.765)));
+        assert_eq!(core.page_state().setup().size_mm(), (portrait.1, portrait.0));
+    }
+
+    #[test]
+    fn setup_custom_dimensions_are_the_only_page_state_source() {
+        let mut old = PageSetup::default();
+        old.custom_paper_mm = Some((205.12, 290.23));
+        let mut core = Core::with_page_state(Document::default(), old.clone());
+        let mut updated = old.clone();
+        updated.custom_paper_mm = Some((223.45, 311.67));
+        assert!(core.set_page_state(updated.clone()));
+        assert_eq!(core.page_state().setup(), &updated);
+        assert!(core.set_page_state(PageSetup::default()));
+        assert_eq!(core.page_state().custom_paper_mm(), None);
+    }
+
+    #[test]
+    fn invalid_custom_paper_is_rejected_at_edit_boundaries() {
+        let section = Block::new(BlockKind::Section { setup: Box::new(PageSetup::default()), raw: "raw".into() }, RichText::default());
+        let section_id = section.id;
+        let mut core = Core::new(Document { blocks: vec![section], ..Default::default() });
+        let before = core.page_state().clone();
+        let mut invalid = before.setup().clone();
+        invalid.custom_paper_mm = Some((f32::INFINITY, 200.));
+        assert!(!core.set_page_state(invalid.clone()));
+        assert_eq!(core.take_track_error(), Some(TrackEditError::InvalidPageSetup));
+        assert_eq!(core.page_state(), &before);
+        assert!(core.undo.is_empty());
+        assert!(!core.dirty);
+        assert!(!core.set_section_page(section_id, invalid));
+        assert_eq!(core.take_track_error(), Some(TrackEditError::InvalidPageSetup));
+        assert_eq!(core.section_setup(section_id), Some(PageSetup::default()));
+        assert!(matches!(&core.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw == "raw"));
+    }
+
+    #[test]
     fn initialized_zero_margins_allow_orientation_history() {
         let mut setup = PageSetup::default();
         setup.margins.top = 0.;
         setup.margins.bottom = 0.;
-        let mut c = Core::with_page_state(Document::default(), setup.clone(), None);
+        let mut c = Core::with_page_state(Document::default(), setup.clone());
         assert!(c.undo.is_empty());
         assert!(!c.dirty);
 
         let mut landscape = setup.clone();
         landscape.portrait = false;
-        assert!(c.set_page_state(landscape, None));
+        assert!(c.set_page_state(landscape));
         assert!(c.undo());
         assert_eq!(c.page_state().setup(), &setup);
         assert!(c.redo());
@@ -4503,7 +4565,7 @@ mod tests {
         empty_setup.header_even.align.clear();
         empty_setup.footer.align.clear();
         empty_setup.footer_even.align.clear();
-        let empty = PageState::new(empty_setup, None);
+        let empty = PageState::new(empty_setup);
         let mut setup = PageSetup::default();
         setup.header.text = "header".into();
         setup.header_even.text = "even header".into();
@@ -4513,19 +4575,19 @@ mod tests {
         setup.header_even.align = "header-even-align".into();
         setup.footer.align = "footer-align".into();
         setup.footer_even.align = "footer-even-align".into();
-        let state = PageState::new(setup.clone(), None);
+        let state = PageState::new(setup.clone());
         let extra = setup.header.text.len() + setup.header_even.text.len() + setup.footer.text.len() + setup.footer_even.text.len()
             + setup.header.align.len() + setup.header_even.align.len() + setup.footer.align.len() + setup.footer_even.align.len();
         assert_eq!(snapshot_bytes(&doc, &state) - snapshot_bytes(&doc, &empty), extra);
 
         let block = Block::text("");
         let id = block.id;
-        let mut c = Core::with_page_state(Document { blocks: vec![block], ..Default::default() }, setup, None);
+        let mut c = Core::with_page_state(Document { blocks: vec![block], ..Default::default() }, setup);
         c.sel = Selection::caret(Pos::new(id, 0));
         c.insert_text("A");
         let mut changed = c.page_state().setup().clone();
         changed.header.text.push('!');
-        assert!(c.set_page_state(changed, None));
+        assert!(c.set_page_state(changed));
         assert!(c.undo());
         c.receive_file_title("Renamed");
         assert!(c.undo.iter().chain(c.redo.iter()).all(|s| s.bytes == snapshot_bytes(&s.doc, &s.page_state)));
@@ -4584,7 +4646,7 @@ mod tests {
         let mut setup = PageSetup::default();
         setup.header.text = "H".into();
         setup.header_even.text = "E".into();
-        let mut c = Core::with_page_state(Document::default(), setup.clone(), None);
+        let mut c = Core::with_page_state(Document::default(), setup.clone());
         assert!(c.delete_header_footer_text(HeaderFooterSlot::Header));
         assert!(c.delete_header_footer_text(HeaderFooterSlot::HeaderEven));
         assert!(c.undo());
@@ -4599,7 +4661,7 @@ mod tests {
         let mut c = Core::new(Document::default());
         let mut setup = c.page_state().setup().clone();
         setup.portrait = false;
-        assert!(c.set_page_state(setup, None));
+        assert!(c.set_page_state(setup));
         assert!(c.undo());
         let redo = c.redo.len();
         c.dirty = false;
@@ -4627,7 +4689,7 @@ mod tests {
         let section_id = section.id;
         let text = Block::text("body");
         let text_id = text.id;
-        let mut c = Core::with_page_state(Document { blocks: vec![section, text], ..Default::default() }, PageSetup::default(), Some((210., 297.)));
+        let mut c = Core::with_page_state(Document { blocks: vec![section, text], ..Default::default() }, PageSetup::default());
         let global = c.page_state().clone();
 
         assert!(!c.set_section_page(section_id, setup.clone()));

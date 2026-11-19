@@ -101,7 +101,7 @@ impl PageSetupDialog {
     pub fn from_setup(setup: &PageSetup, custom_mm: Option<(f32, f32)>) -> Self {
         PageSetupDialog {
             setup: setup.clone(),
-            custom_mm,
+            custom_mm: custom_mm.or(setup.custom_paper_mm),
             header_place: HeaderPlace::of(&setup.header),
             footer_place: HeaderPlace::of(&setup.footer),
             error: None,

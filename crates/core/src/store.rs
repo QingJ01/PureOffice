@@ -758,6 +758,7 @@ impl Store {
 
     /// 页面设置: paper, margins, header/footer for one document.
     pub fn set_page(&mut self, id: &str, page: crate::page::PageSetup) -> Result<()> {
+        page.validate_paper_size().map_err(anyhow::Error::msg)?;
         self.update_meta(id, |m| m.page = page)
     }
 
@@ -1003,6 +1004,38 @@ mod tests {
         std::fs::remove_file(s.path(&b)).unwrap();
         assert_eq!(titles(&mut s), ["一改"]);
         assert_eq!(s.parsed.len(), 1);
+    }
+
+    #[test]
+    fn custom_global_and_section_setups_survive_library_reopen() {
+        let lib = Lib::new("custom-paper");
+        let mut store = lib.open();
+        let id = store.create_from(&doc("Custom paper")).unwrap();
+        let mut global = crate::page::PageSetup::default();
+        global.custom_paper_mm = Some((210.12345, 297.54321));
+        store.set_page(&id, global.clone()).unwrap();
+        let mut section = crate::page::PageSetup::default();
+        section.custom_paper_mm = Some((190.12, 260.34));
+        section.portrait = false;
+        let document = Document {
+            blocks: vec![crate::model::Block::new(crate::model::BlockKind::Section { setup: Box::new(section.clone()), raw: String::new() }, crate::model::RichText::default())],
+            ..Default::default()
+        };
+        store.save(&id, &document).unwrap();
+        drop(store);
+
+        let mut reopened = lib.open();
+        let entry = reopened.list().into_iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(entry.meta.page, global);
+        let loaded = reopened.load(&id).unwrap();
+        let crate::model::BlockKind::Section { setup, .. } = &loaded.blocks[0].kind else { panic!("section setup missing") };
+        assert_eq!(setup.custom_paper_mm, section.custom_paper_mm);
+        assert_eq!(setup.portrait, section.portrait);
+        assert_eq!((setup.sect_pr().pg_w, setup.sect_pr().pg_h), (section.sect_pr().pg_w, section.sect_pr().pg_h));
+
+        let mut invalid = global;
+        invalid.custom_paper_mm = Some((f32::NAN, 200.));
+        assert!(reopened.set_page(&id, invalid).is_err());
     }
 
     #[test]

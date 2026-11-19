@@ -6,13 +6,15 @@
 //! 96/72 px). A4 in twips is 11906 × 16838 and Word's default margins are
 //! 1440 / 1800 twips — the same numbers PureOffice writes into `w:pgMar`.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// 96 dpi: one inch is 1440 twips and 96 px.
 pub const TWIPS_PER_PX: f32 = 15.;
 pub const PX_PER_PT: f32 = 96. / 72.;
 /// mm → px at 96 dpi.
 pub const PX_PER_MM: f32 = 96. / 25.4;
+/// `ST_TwipsMeasure` is unsigned 32-bit; page geometry uses signed `i32` twips.
+pub const MAX_PAGE_TWIPS: i32 = i32::MAX;
 
 pub fn px_to_twips(px: f32) -> i32 {
     (px * TWIPS_PER_PX).round() as i32
@@ -214,10 +216,13 @@ impl HeaderFooter {
 }
 
 /// Everything about a page that is not the document body.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(default)]
 pub struct PageSetup {
     pub paper: Paper,
+    /// Custom portrait-base width and height in mm. `None` preserves legacy presets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_paper_mm: Option<(f32, f32)>,
     /// false: 横向 (width and height swap).
     pub portrait: bool,
     pub margins: Margins,
@@ -235,10 +240,68 @@ pub struct PageSetup {
     pub footer_even: HeaderFooter,
 }
 
+#[derive(Deserialize)]
+#[serde(default)]
+struct PageSetupSerde {
+    paper: Paper,
+    custom_paper_mm: Option<(f32, f32)>,
+    portrait: bool,
+    margins: Margins,
+    header: HeaderFooter,
+    footer: HeaderFooter,
+    title_page: bool,
+    even_odd: bool,
+    header_even: HeaderFooter,
+    footer_even: HeaderFooter,
+}
+
+impl Default for PageSetupSerde {
+    fn default() -> Self {
+        let setup = PageSetup::default();
+        Self {
+            paper: setup.paper,
+            custom_paper_mm: setup.custom_paper_mm,
+            portrait: setup.portrait,
+            margins: setup.margins,
+            header: setup.header,
+            footer: setup.footer,
+            title_page: setup.title_page,
+            even_odd: setup.even_odd,
+            header_even: setup.header_even,
+            footer_even: setup.footer_even,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PageSetup {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::Error;
+        let value = PageSetupSerde::deserialize(deserializer)?;
+        let setup = Self {
+            paper: value.paper,
+            custom_paper_mm: value.custom_paper_mm,
+            portrait: value.portrait,
+            margins: value.margins,
+            header: value.header,
+            footer: value.footer,
+            title_page: value.title_page,
+            even_odd: value.even_odd,
+            header_even: value.header_even,
+            footer_even: value.footer_even,
+        };
+        setup.validate_paper_size().map_err(D::Error::custom)?;
+        Ok(setup)
+    }
+}
+
 impl Default for PageSetup {
     fn default() -> Self {
         PageSetup {
             paper: Paper::A4,
+            custom_paper_mm: None,
             portrait: true,
             margins: Margins::default(),
             header: HeaderFooter::default(),
@@ -265,10 +328,28 @@ pub struct SectPr {
 }
 
 impl PageSetup {
+    pub fn validate_paper_size(&self) -> Result<(), &'static str> {
+        if let Some((w, h)) = self.custom_paper_mm {
+            if !valid_custom_mm(w) || !valid_custom_mm(h) {
+                return Err("Custom paper dimensions must be finite, positive, and DOCX-representable");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn effective_paper_mm(&self) -> (f32, f32) {
+        self.custom_paper_mm.unwrap_or_else(|| self.paper.mm())
+    }
+
+    pub fn size_mm(&self) -> (f32, f32) {
+        let (w, h) = self.effective_paper_mm();
+        if self.portrait { (w, h) } else { (h, w) }
+    }
+
     /// Paper size in px, honouring the orientation.
     pub fn size_px(&self) -> (f32, f32) {
-        let (w, h) = self.paper.px();
-        if self.portrait { (w, h) } else { (h, w) }
+        let (w, h) = self.size_mm();
+        (mm_to_px(w), mm_to_px(h))
     }
 
     /// Text column width in px (paper minus left/right margins).
@@ -284,11 +365,11 @@ impl PageSetup {
 
     /// "A4 (21.0 × 29.7 厘米)" for the Ribbon's 当前 summary.
     pub fn summary(&self) -> String {
-        let (w, h) = self.paper.mm();
+        let (w, h) = self.size_mm();
         let (l, r, t, b) = (px_to_mm(self.margins.left), px_to_mm(self.margins.right), px_to_mm(self.margins.top), px_to_mm(self.margins.bottom));
         format!(
             "纸张: {} ({:.1} × {:.1} 厘米)\n上下边距: {:.2} / {:.2} 厘米\n左右边距: {:.2} / {:.2} 厘米",
-            self.paper.label(),
+            if self.custom_paper_mm.is_some() { "自定义" } else { self.paper.label() },
             w / 10.,
             h / 10.,
             t / 10.,
@@ -318,6 +399,15 @@ impl PageSetup {
     pub fn is_word_default(&self) -> bool {
         *self == PageSetup::default()
     }
+}
+
+fn valid_custom_mm(mm: f32) -> bool {
+    if !mm.is_finite() || mm <= 0. {
+        return false;
+    }
+    let twips = mm as f64 * 1440. / 25.4;
+    let rounded = twips.round();
+    rounded >= 1. && rounded <= MAX_PAGE_TWIPS as f64
 }
 
 #[cfg(test)]
@@ -416,6 +506,42 @@ mod tests {
         assert_eq!(partial.paper, Paper::A3);
         assert!(!partial.portrait);
         assert_eq!(partial.margins, Margins::default());
+    }
+
+    #[test]
+    fn custom_paper_is_optional_validated_and_twip_based() {
+        let mut custom = PageSetup::default();
+        custom.custom_paper_mm = Some((210.02, 297.02));
+        let json = serde_json::to_string(&custom).unwrap();
+        assert!(json.contains("custom_paper_mm"));
+        assert_eq!(serde_json::from_str::<PageSetup>(&json).unwrap(), custom);
+        assert!(!serde_json::to_string(&PageSetup::default()).unwrap().contains("custom_paper_mm"));
+        assert_eq!(serde_json::from_str::<PageSetup>("{}").unwrap().custom_paper_mm, None);
+        assert!(serde_json::from_str::<PageSetup>(r#"{"custom_paper_mm":[0,200]}"#).is_err());
+        assert!(custom.summary().contains("自定义"));
+        assert_eq!(custom.sect_pr().pg_w, 11907);
+        assert_eq!(custom.sect_pr().pg_h, 16839);
+
+        custom.portrait = false;
+        assert_eq!(custom.sect_pr().pg_w, 16839);
+        assert_eq!(custom.sect_pr().pg_h, 11907);
+        assert_eq!(custom.size_mm(), (297.02, 210.02));
+
+        for dimensions in [Some((0., 200.)), Some((f32::NAN, 200.)), Some((200., f32::INFINITY)), Some((f32::MAX, 200.))] {
+            let mut invalid = PageSetup::default();
+            invalid.custom_paper_mm = dimensions;
+            assert!(invalid.validate_paper_size().is_err());
+        }
+    }
+
+    #[test]
+    fn custom_paper_larger_than_word_ui_limit_fits_twips_representation() {
+        let mut setup = PageSetup::default();
+        setup.custom_paper_mm = Some((600., 900.));
+        assert!(setup.validate_paper_size().is_ok());
+        assert_eq!(setup.sect_pr().pg_w, px_to_twips(mm_to_px(600.)));
+        assert_eq!(setup.sect_pr().pg_h, px_to_twips(mm_to_px(900.)));
+        assert!(setup.sect_pr().pg_w > 31_680);
     }
 
     #[test]
