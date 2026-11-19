@@ -4209,6 +4209,25 @@ mod revision_import_preflight_tests {
     }
 
     #[test]
+    fn pr25_055b81c4_0002_move_normalization_preserves_neighbor_revision_leaves() {
+        use crate::editor::core::Core;
+        let mut core = Core::new(Document { blocks: ["source", "middle", "last"].into_iter().map(Block::text).collect(), tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        let ordinary = Package::read(&export(&core.doc, &Options::default()).bytes).unwrap().text("word/document.xml").unwrap();
+        core.move_block(core.doc.blocks[0].id, core.doc.blocks[2].id, true);
+        let moved = Package::read(&export(&core.doc, &Options::default()).bytes).unwrap().text("word/document.xml").unwrap();
+        let mut failures = vec![];
+        for neighbor in [
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="1500"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>old</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:trPr><w:ins w:id="200" w:author="Ada"/></w:trPr><w:tc><w:p><w:r><w:t>new</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:pPr><w:rPr><w:ins w:id="201" w:author="Ada"/></w:rPr></w:pPr><w:r><w:t>split</w:t></w:r></w:p><w:p><w:r><w:t>end</w:t></w:r></w:p>"#,
+        ] {
+            let add = |xml: &str| raw_docx(&xml.replace("</w:body>", &format!("{neighbor}</w:body>")));
+            assert!(import(&add(&ordinary), &ImportOptions::default()).is_ok(), "control is not supported");
+            if let Err(error) = import(&add(&moved), &ImportOptions::default()) { failures.push(error.to_string()); }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
     fn move_revision_import_rejects_incomplete_unpaired_alias_nested_and_mixed_forms() {
         use crate::editor::core::Core;
         let mut core = Core::new(Document { blocks: ["source", "middle", "last"].into_iter().map(Block::text).collect(), tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });

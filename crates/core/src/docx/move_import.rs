@@ -123,5 +123,38 @@ pub(super) fn normalize(xml: &str, part: &str) -> Result<(String, Vec<Option<Mov
         !(matches!(local, "moveFrom" | "moveTo" | "moveFromRangeStart" | "moveFromRangeEnd" | "moveToRangeStart" | "moveToRangeEnd") && (is_wordprocessing_namespace(&element.namespace_uri) || element.name.starts_with("w:"))) && element.children.iter().filter_map(Node::el).all(no_revisions)
     }
     if !no_revisions(root) { return Err(fail()); }
-    Ok((serialize_el(root), markers))
+    let mut reader = NsReader::from_str(xml);
+    let mut depth = 0usize;
+    let mut start = None;
+    let mut spans = vec![];
+    loop {
+        let position = reader.buffer_position() as usize;
+        match reader.read_event().map_err(|_| fail())? {
+            Event::Start(element) => {
+                if depth == 2 && matches!(element.name().as_ref(), b"w:moveFromRangeStart" | b"w:moveToRangeStart") { start = Some(position); }
+                depth += 1;
+            }
+            Event::Empty(element) if depth == 2 => match element.name().as_ref() {
+                b"w:moveFromRangeStart" | b"w:moveToRangeStart" => start = Some(position),
+                b"w:moveFromRangeEnd" | b"w:moveToRangeEnd" => spans.push((start.take().ok_or_else(fail)?, reader.buffer_position() as usize)),
+                _ => {}
+            },
+            Event::End(element) => {
+                depth = depth.checked_sub(1).ok_or_else(fail)?;
+                if depth == 2 && matches!(element.name().as_ref(), b"w:moveFromRangeEnd" | b"w:moveToRangeEnd") { spans.push((start.take().ok_or_else(fail)?, reader.buffer_position() as usize)); }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if spans.len() != halves.len() || start.is_some() { return Err(fail()); }
+    let mut normalized = String::with_capacity(xml.len());
+    let mut previous = 0;
+    for ((start, end), half) in spans.into_iter().zip(&halves) {
+        normalized.push_str(&xml[previous..start]);
+        for (_, paragraph, _, _) in &half.paragraphs { normalized.push_str(paragraph); }
+        previous = end;
+    }
+    normalized.push_str(&xml[previous..]);
+    Ok((normalized, markers))
 }
