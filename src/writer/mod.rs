@@ -222,6 +222,7 @@ pub struct WriterView {
     /// Unsaved edits (the shell's tab dot and quit prompt read this).
     pub(crate) dirty_flag: Cell<bool>,
     save_pending: bool,
+    save_fingerprint: Option<crate::save_conflict::FileFingerprint>,
     /// Keeps the `DialogEvent` subscription alive.
     dialog_sub: Option<Subscription>,
     /// True inside `office::OfficeWindow`: the shell owns the tab strip, so the

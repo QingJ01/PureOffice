@@ -264,10 +264,10 @@ pub enum DocOpen {
     /// actually import).
     File(PathBuf),
     /// ZIP bytes bounded and classified during shell preparation; consumers reuse the prepared bytes.
-    PreparedZip { path: PathBuf, bytes: Arc<Vec<u8>>, kind: pureoffice_opc::FileKind },
+    PreparedZip { path: PathBuf, bytes: Arc<Vec<u8>>, kind: pureoffice_opc::FileKind, fingerprint: Option<crate::save_conflict::FileFingerprint> },
     /// A decrypted OOXML file. Its component and source identity were
     /// determined from the bytes read from the encrypted source handle.
-    DecryptedFile { path: PathBuf, bytes: Arc<Vec<u8>>, kind: pureoffice_opc::FileKind, family: pureoffice_opc::Family, origin: crate::crypt::FileIdentity },
+    DecryptedFile { path: PathBuf, bytes: Arc<Vec<u8>>, kind: pureoffice_opc::FileKind, family: pureoffice_opc::Family, origin: crate::crypt::FileIdentity, fingerprint: Option<crate::save_conflict::FileFingerprint> },
     /// A crash/auto backup from [`recovery_dir`].
     Backup(BackupMeta, Vec<u8>),
     /// 打印预览: raw PDF bytes rendered by `PdfView` inside the preview
@@ -311,7 +311,7 @@ impl DocOpen {
                 let (kind,opened)=crate::crypt::probe(&path)?;
                 let family=kind.family().unwrap_or(Family::Writer);
                 match opened {
-                    Some(opened)=>Ok((DocOpen::PreparedZip {path,bytes:opened.bytes,kind},family)),
+                    Some(opened)=>Ok((DocOpen::PreparedZip {path,bytes:opened.bytes,kind,fingerprint:opened.fingerprint},family)),
                     None=>Ok((DocOpen::File(path),family)),
                 }
             }
@@ -326,8 +326,8 @@ impl DocOpen {
 pub(crate) fn read_docopen_file(open: &DocOpen) -> std::io::Result<(PathBuf, crate::crypt::OpenedBytes)> {
     match open {
         DocOpen::File(path) => Ok((path.clone(), crate::crypt::read(path)?)),
-        DocOpen::PreparedZip { path, bytes, kind } => Ok((path.clone(),crate::crypt::OpenedBytes {bytes:bytes.clone(),protected_origin:None,kind:Some(*kind)})),
-        DocOpen::DecryptedFile { path, bytes, kind, origin, .. } => Ok((path.clone(), crate::crypt::OpenedBytes { bytes: bytes.clone(), protected_origin: Some(origin.clone()), kind: Some(*kind) })),
+        DocOpen::PreparedZip { path, bytes, kind, fingerprint } => Ok((path.clone(),crate::crypt::OpenedBytes {bytes:bytes.clone(),fingerprint:*fingerprint,protected_origin:None,kind:Some(*kind)})),
+        DocOpen::DecryptedFile { path, bytes, kind, origin, fingerprint, .. } => Ok((path.clone(), crate::crypt::OpenedBytes { bytes: bytes.clone(), fingerprint:*fingerprint, protected_origin: Some(origin.clone()), kind: Some(*kind) })),
         _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "document source is not a file")),
     }
 }
@@ -1021,6 +1021,7 @@ impl OfficeWindow {
         let password = u.field.read(cx).text.clone();
         let bytes = u.source.bytes.clone();
         let origin = u.source.identity.clone();
+        let fingerprint = u.source.fingerprint;
         let cancelled = u.cancelled.clone();
         let request_id = u.request_id;
         u.busy = true;
@@ -1037,7 +1038,7 @@ impl OfficeWindow {
                 if w.unlock.as_ref().is_none_or(|u| u.request_id != request_id) { return; }
                 match result {
                     Ok((plain, kind, family, origin)) => {
-                        if w.add_tab(DocOpen::DecryptedFile { path: path.clone(), bytes: Arc::new(plain), kind, family, origin }, window, cx) {
+                        if w.add_tab(DocOpen::DecryptedFile { path: path.clone(), bytes: Arc::new(plain), kind, family, origin, fingerprint }, window, cx) {
                             w.unlock = None;
                             push_recent(&path);
                             w.recent = recent_docs();
@@ -2462,6 +2463,43 @@ mod open_failure_atomicity_tests {
         crate::docx::export(&doc,&crate::docx::Options::default()).bytes
     }
 
+    #[gpui::test]
+    fn docx_save_conflict_keeps_external_version_until_confirmed(cx:&mut TestAppContext) {
+        let fixtures=Fixtures::new();
+        let path=fixtures.write("conflict.docx",&docx("opened version"));
+        let (open,_)=DocOpen::File(path.clone()).prepare().unwrap();
+        let (writer,cx)=cx.add_window_view(|window,cx|WriterView::from_open(&open,window,cx));
+        let save=|as_copy,cx:&mut VisualTestContext|cx.update(|window,cx|writer.update(cx,|v,cx|v.save(as_copy,window,cx)));
+        let text=|path:&std::path::Path|crate::docx::import(&std::fs::read(path).unwrap(),&crate::docx::ImportOptions::default()).unwrap().doc.blocks[0].text.plain_text();
+
+        save(false,cx);
+        assert!(!cx.has_pending_prompt());
+        let external=docx("external version with additional text");
+        std::fs::write(&path,&external).unwrap();
+        save(false,cx);
+        assert_eq!(cx.pending_prompt().unwrap().0,crate::settings::tr("保存冲突","Save conflict"));
+        assert_eq!(std::fs::read(&path).unwrap(),external);
+        cx.simulate_prompt_answer(crate::settings::tr("取消","Cancel"));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(&path).unwrap(),external);
+
+        save(false,cx);
+        cx.simulate_prompt_answer(crate::settings::tr("覆盖","Overwrite"));
+        cx.run_until_parked();
+        assert_eq!(text(&path),"opened version");
+        save(false,cx);
+        assert!(!cx.has_pending_prompt());
+
+        std::fs::write(&path,&external).unwrap();
+        let copy=fixtures.0.join("copy.docx");
+        save(true,cx);
+        cx.simulate_new_path_selection(|_|Some(copy.clone()));
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(text(&copy),"opened version");
+        assert_eq!(std::fs::read(&path).unwrap(),external);
+    }
+
     #[test]
     fn prepared_zip_routes_writer_sheet_and_slides_without_reopening() {
         let fixtures=Fixtures::new();
@@ -2478,7 +2516,7 @@ mod open_failure_atomicity_tests {
             let path=fixtures.write(name,&source);
             let (open,family)=DocOpen::File(path.clone()).prepare().unwrap();
             assert_eq!(family,expected_family);
-            let DocOpen::PreparedZip {path:prepared_path,bytes,kind}=&open else { panic!("ZIP file was not prepared"); };
+            let DocOpen::PreparedZip {path:prepared_path,bytes,kind,..}=&open else { panic!("ZIP file was not prepared"); };
             assert_eq!(prepared_path,&path);
             assert_eq!(*kind,expected_kind);
             let (read_path,opened)=read_docopen_file(&open).unwrap();

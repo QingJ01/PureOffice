@@ -9,6 +9,7 @@ use crate::input::{TextField, TextFieldEvent};
 use crate::model::Document;
 use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use crate::ribbon::{Cmd, Ctl, Ribbon, group, tab};
+use crate::save_conflict::{FileFingerprint,SaveTarget};
 use gpui::*;
 use pureoffice_opc::Family;
 use std::path::PathBuf;
@@ -19,6 +20,8 @@ pub struct MdView {
     pub path: Option<PathBuf>,
     pub title: String,
     pub dirty: bool,
+    save_pending: bool,
+    save_fingerprint: Option<FileFingerprint>,
     pub ribbon: crate::ribbon::RibbonState,
     pub note: Option<SharedString>,
     source_path: Option<PathBuf>,
@@ -51,7 +54,7 @@ impl MdView {
             _ => {}
         })];
         let source_path=path.clone();
-        MdView { editor, path, title, dirty: false, ribbon: Default::default(), note: None, source_path, original: None, source: None, raw_edit:None, source_last:String::new(), source_undo:vec![], source_redo:vec![], source_find:None, _subs: subs }
+        MdView { editor, path, title, dirty: false, save_pending:false, save_fingerprint:None, ribbon: Default::default(), note: None, source_path, original: None, source: None, raw_edit:None, source_last:String::new(), source_undo:vec![], source_redo:vec![], source_find:None, _subs: subs }
     }
 
     fn fingerprint(&self, cx: &App) -> String {
@@ -105,7 +108,7 @@ impl MdView {
         }).detach();
     }
 
-    fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn save_approved(&mut self, path: PathBuf, target: SaveTarget, cx: &mut Context<Self>) {
         if self.raw_edit.is_some() {self.note=Some("请先应用或取消源码块编辑 / Apply or cancel the source block edit first".into());cx.notify();return;}
         let ex = self.markdown(cx);
         let raw = self.source.is_some();
@@ -113,7 +116,7 @@ impl MdView {
         let same_path = self.path.as_ref() == Some(&path);
         let bytes = if raw || unchanged && same_path { self.bytes(cx) } else { ex.text.as_bytes().to_vec() };
         let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let res = (|| -> anyhow::Result<()> {
+        let res = (|| -> anyhow::Result<Option<FileFingerprint>> {
             if ex.missing > 0 && !(raw || unchanged && same_path) { anyhow::bail!("Missing {} image(s)", ex.missing); }
             if !(raw || unchanged && same_path) {
             for (src, rel) in &ex.files {
@@ -126,10 +129,11 @@ impl MdView {
                 if !to.exists() { crate::store::write_atomic(&to,&data)?; }
             }
             }
-            crate::store::write_atomic(&path, &bytes)
+            target.write(&path, &bytes)
         })();
         match res {
-            Ok(()) => {
+            Ok(fingerprint) => {
+                self.save_fingerprint = fingerprint;
                 self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.source_path = Some(path.clone());
                 self.path = Some(path);
@@ -249,16 +253,24 @@ impl Focusable for MdView {
 
 impl EventEmitter<DocViewEvent> for MdView {}
 
+impl crate::compatibility::CompatibleSave for MdView {
+    fn save_pending(&self) -> bool {self.save_pending}
+    fn set_save_pending(&mut self,pending:bool) {self.save_pending=pending;}
+    fn save_fingerprint(&self) -> Option<FileFingerprint> {self.save_fingerprint}
+    fn write_approved(&mut self,path:PathBuf,target:SaveTarget,cx:&mut Context<Self>) {self.save_approved(path,target,cx);}
+}
+
 impl DocView for MdView {
     const FAMILY: Family = Family::Markdown;
-    fn modal_open(&self, _cx: &App) -> bool { self.raw_edit.is_some() }
+    fn modal_open(&self, _cx: &App) -> bool { self.save_pending||self.raw_edit.is_some() }
 
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let blank = || crate::settings::tr("未命名.md", "Untitled.md").to_string();
         match open {
             DocOpen::File(p) => match read_markdown(p) {
-                Ok((doc, bytes)) => {
+                Ok((doc, bytes, fingerprint)) => {
                     let mut v = Self::build(doc, Some(p.clone()), p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(blank), window, cx);
+                    v.save_fingerprint = fingerprint;
                     v.open_source(std::str::from_utf8(&bytes).unwrap_or_default(),window,cx);
                     v.original = Some((bytes, v.fingerprint(cx)));
                     v
@@ -302,15 +314,16 @@ impl DocView for MdView {
     }
 
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.save_pending {return;}
         if !as_copy && let Some(p) = self.path.clone() {
-            return self.save_to(p, cx);
+            return crate::compatibility::request(self,p,window,cx);
         }
         let stem = self.title.trim_end_matches(".md").to_string();
         let rx = crate::transfer::save_path(&format!("{stem}.md"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let path = rx.await;
             this.update_in(cx, |v, window, cx| {
-                if let Some(path)=path {v.save_to(path,cx);}
+                if let Some(path)=path {crate::compatibility::request(v,path,window,cx);}
                 crate::office::restore_editor_focus(window,cx.entity_id(),cx);
             }).ok();
         })
@@ -438,13 +451,13 @@ fn write_html_export(path:&std::path::Path,html:&str,source_path:Option<&std::pa
     crate::store::write_atomic(path,html.as_bytes())
 }
 
-fn read_markdown(path: &std::path::Path) -> anyhow::Result<(Document, Vec<u8>)> {
-    let bytes = std::fs::read(path)?;
+fn read_markdown(path: &std::path::Path) -> anyhow::Result<(Document, Vec<u8>, Option<FileFingerprint>)> {
+    let (bytes,fingerprint) = crate::save_conflict::read_file(path)?;
     let text = std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}');
     let mut blocks = crate::markdown::from_markdown(text);
     if let Some(dir) = path.parent() { crate::transfer::resolve_images(&mut blocks, dir); }
     if blocks.is_empty() { blocks.push(crate::model::Block::text("")); }
-    Ok((Document { blocks, ..Default::default() }, bytes))
+    Ok((Document { blocks, ..Default::default() }, bytes, fingerprint))
 }
 
 fn markdown_visual_blocks(source:&str,source_path:Option<&std::path::Path>)->Vec<crate::model::Block> {
@@ -506,7 +519,7 @@ mod tests {
         let path = dir.join("Title.md");
         let source = b"\xef\xbb\xbf# Title\r\n\r\n- [x] done\r\n\r\n[^1]: footnote\r\n";
         std::fs::write(&path, source).unwrap();
-        let (doc, bytes) = read_markdown(&path).unwrap();
+        let (doc, bytes, _) = read_markdown(&path).unwrap();
         assert_eq!(bytes, source);
         assert_eq!(doc.blocks[0].text.text, "Title");
         assert!(matches!(doc.blocks[0].kind, crate::model::BlockKind::Heading { level: 1, .. }));

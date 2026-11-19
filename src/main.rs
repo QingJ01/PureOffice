@@ -12,6 +12,7 @@ mod charts;
 mod guides;
 mod clipboard;
 mod compatibility;
+mod save_conflict;
 mod fonts;
 #[cfg(feature = "devtools")]
 mod devtools;

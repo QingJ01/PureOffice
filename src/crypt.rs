@@ -1,5 +1,6 @@
 //! Password-protected OOXML opens and saves.
 
+use crate::save_conflict::FileFingerprint;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,7 @@ impl FileIdentity {
 #[derive(Clone, Debug)]
 pub struct OpenedBytes {
     pub bytes: Arc<Vec<u8>>,
+    pub fingerprint: Option<FileFingerprint>,
     pub protected_origin: Option<FileIdentity>,
     pub kind: Option<pureoffice_opc::FileKind>,
 }
@@ -49,6 +51,7 @@ pub struct OpenedBytes {
 pub struct EncryptedSource {
     pub bytes: Arc<Vec<u8>>,
     pub identity: FileIdentity,
+    pub fingerprint: Option<FileFingerprint>,
 }
 
 #[derive(Clone, Default)]
@@ -244,11 +247,12 @@ pub fn probe(path:&Path)->io::Result<(pureoffice_opc::FileKind,Option<OpenedByte
     let prefix_len=read_prefix(&mut file,&mut prefix)?;
     let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("");
     if pureoffice_opc::is_zip_prefix(&prefix[..prefix_len]) {
+        let fingerprint=FileFingerprint::from_file(&file);
         let limit=pureoffice_opc::ZipLimits::default().max_input_bytes;
         let metadata_len=file.metadata().map(|metadata|metadata.len());
         let bytes=read_zip_bounded(&mut file,&prefix[..prefix_len],limit,metadata_len)?;
         let kind=pureoffice_opc::sniff(&bytes,ext);
-        return Ok((kind,Some(OpenedBytes {bytes:Arc::new(bytes),protected_origin:None,kind:Some(kind)})));
+        return Ok((kind,Some(OpenedBytes {bytes:Arc::new(bytes),fingerprint,protected_origin:None,kind:Some(kind)})));
     }
     let header=read_header(&mut file,&prefix[..prefix_len],1<<20)?;
     Ok((pureoffice_opc::sniff(&header,ext),None))
@@ -256,6 +260,7 @@ pub fn probe(path:&Path)->io::Result<(pureoffice_opc::FileKind,Option<OpenedByte
 
 pub fn read(path: &Path) -> io::Result<OpenedBytes> {
     let mut file=File::open(path)?;
+    let fingerprint=FileFingerprint::from_file(&file);
     let mut prefix=[0u8;4];
     let prefix_len=read_prefix(&mut file,&mut prefix)?;
     let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("");
@@ -264,16 +269,17 @@ pub fn read(path: &Path) -> io::Result<OpenedBytes> {
         let metadata_len=file.metadata().map(|metadata|metadata.len());
         let bytes=read_zip_bounded(&mut file,&prefix[..prefix_len],limit,metadata_len)?;
         let kind=pureoffice_opc::sniff(&bytes,ext);
-        return Ok(OpenedBytes {bytes:Arc::new(bytes),protected_origin:None,kind:Some(kind)});
+        return Ok(OpenedBytes {bytes:Arc::new(bytes),fingerprint,protected_origin:None,kind:Some(kind)});
     }
     let bytes=read_all_from_prefix(&mut file,&prefix[..prefix_len])?;
-    Ok(OpenedBytes {bytes:Arc::new(bytes),protected_origin:None,kind:None})
+    Ok(OpenedBytes {bytes:Arc::new(bytes),fingerprint,protected_origin:None,kind:None})
 }
 
 /// Read only CFB containers on the worker that probes an open path. The
 /// identity and bytes come from the same open file handle.
 pub fn encrypted_candidate_cancellable(path: &Path,cancelled:&AtomicBool) -> io::Result<Option<EncryptedSource>> {
     let mut file = File::open(path)?;
+    let fingerprint=FileFingerprint::from_file(&file);
     let len = file.metadata()?.len();
     let mut signature = [0; 8];
     let read = file.read(&mut signature)?;
@@ -300,7 +306,7 @@ pub fn encrypted_candidate_cancellable(path: &Path,cancelled:&AtomicBool) -> io:
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if pureoffice_opc::sniff(&bytes, ext) != pureoffice_opc::FileKind::EncryptedOoxml { return Ok(None); }
-    Ok(Some(EncryptedSource { bytes: Arc::new(bytes), identity }))
+    Ok(Some(EncryptedSource { bytes: Arc::new(bytes), identity, fingerprint }))
 }
 
 pub fn seal(bytes: Vec<u8>, password: Option<&str>) -> Vec<u8> {
