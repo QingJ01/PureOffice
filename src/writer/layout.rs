@@ -709,6 +709,14 @@ mod tests {
     fn rich_measure(b:&Block,s:&RunStyle,w:f32)->Vec<Line> {rich_lines(&b.text,s,w,&mut |text,_,size| (text.graphemes(true).count() as f32*size*0.55,size*0.8,size*0.2))}
 
     #[test]
+    fn pr18_round4_0003_saved_body_keeps_its_22px_line_box() {
+        let doc = Document { blocks: vec![Block::text("line\nline")], ..Default::default() };
+        let reopened = crate::docx::import(&crate::docx::export(&doc, &Default::default()).bytes, &Default::default()).unwrap().doc;
+        let parts = chunks(&reopened, 400., 600., &mut rich_measure);
+        assert_eq!(parts[0].style.line, 22.); assert_eq!(parts[0].lines[0].h, 22.);
+    }
+
+    #[test]
     fn pr18_round3_0003_absolute_spacing_participates_in_pagination() {
         for spacing in [crate::model::AbsoluteLineSpacing::Exact(480), crate::model::AbsoluteLineSpacing::AtLeast(480)] {
             let mut block = Block::text("line"); block.para.absolute_line_spacing = Some(spacing);

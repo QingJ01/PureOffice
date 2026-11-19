@@ -1015,6 +1015,9 @@ fn validate_revision_paragraph(p: &El, projected: &Para, imp: &Imp, part: &str) 
     if !has_tracked_revision(p) { return Ok(()); }
     let unsupported = |reason| revision_unsupported(part, reason);
     validate_revision_property_states(p, part)?;
+    if projected.paragraph_format_revision.as_ref().is_some_and(|history| projected.para.absolute_line_spacing.is_some() || history.previous.para.absolute_line_spacing.is_some()) {
+        return Err(unsupported("paragraph format history inherits absolute line spacing outside the modeled snapshot"));
+    }
     if p.name != "w:p" || p.namespace_uri != WORD_NS { return Err(unsupported("paragraph namespace is not consumed by the body importer")); }
     for child in p.children.iter().filter_map(Node::el) {
         let local = child.name.rsplit(':').next().unwrap_or(&child.name);
@@ -2746,7 +2749,7 @@ impl Imp<'_> {
             if let Some(spacing) = current.line_spacing { return Some(spacing); }
             id = current.based_on.clone();
         }
-        self.styles.get("").and_then(|s| s.line_spacing)
+        self.styles.get("").and_then(|s| s.line_spacing).filter(|p| p.absolute_line_spacing.is_some())
     }
 
     fn para(&mut self, p: &El) -> Para {
@@ -2799,7 +2802,12 @@ impl Imp<'_> {
             }
             if let Some(change) = ppr.el("w:pPrChange") {
                 let previous = change.el("w:pPr");
-                let (align, bg, para) = previous.map(parse_paragraph_properties).unwrap_or_default();
+                let (align, bg, mut para) = previous.map(parse_paragraph_properties).unwrap_or_default();
+                if previous.and_then(|p| p.el("w:spacing")).and_then(|s| s.attr("w:line")).is_none()
+                    && let Some(inherited) = self.inherited_line_spacing(None)
+                {
+                    para.line_spacing = inherited.line_spacing; para.absolute_line_spacing = inherited.absolute_line_spacing;
+                }
                 out.paragraph_format_revision = Some(crate::model::ParagraphFormatRevision {
                     metadata: crate::model::RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() },
                     previous: crate::model::ParagraphFormat { align, bg, para },
@@ -4284,6 +4292,63 @@ mod revision_import_preflight_tests {
         assert!(core.doc.blocks.iter().any(|block| block.paragraph_mark.as_ref().is_some_and(|mark| mark.id == "8102")));
     }
 
+    #[test]
+    fn pr18_round4_0003_saved_body_does_not_apply_the_default_twice() {
+        let mut doc = Document { blocks: vec![Block::text("line\nline")], ..Default::default() };
+        for _ in 0..2 { doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc; assert_eq!(doc.blocks[0].para.line_spacing, 0.); }
+    }
+
+    #[test]
+    fn pr18_round4_0001_inherited_absolute_history_never_saves_unopenable_docx() {
+        for rule in ["exact", "atLeast"] {
+            let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:line="480" w:lineRule="{rule}"/></w:pPr></w:pPrDefault></w:docDefaults></w:styles>"#);
+            let history = r#"<w:pPr><w:jc w:val="right"/><w:pPrChange w:id="1" w:author="Ada"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr>"#;
+            for ppr in ["", history] {
+                let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p>{ppr}<w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+                match super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()) {
+                    Err(ImportError::Unsupported(_)) if !ppr.is_empty() => {},
+                    Ok(mut imported) => for _ in 0..2 { imported = super::import(&export(&imported.doc, &Options::default()).bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("inherited {rule} history saves unopenable DOCX: {error}")); },
+                    Err(error) => panic!("ordinary absolute paragraph rejected: {error}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pr18_delta_60c4d0fb_0001_only_actual_absolute_inheritance_is_refused() {
+        for rule in ["exact", "atLeast"] {
+            let spacing = format!(r#"<w:pPr><w:spacing w:line="480" w:lineRule="{rule}"/></w:pPr>"#);
+            for defaults in [format!("<w:docDefaults><w:pPrDefault>{spacing}</w:pPrDefault></w:docDefaults>"), format!(r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal">{spacing}</w:style>"#)] {
+                let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}">{defaults}</w:styles>"#);
+                for relative_rule in ["", r#" w:lineRule="auto""#] {
+                    let current = format!(r#"<w:spacing w:line="360"{relative_rule}/>"#); let previous = format!(r#"<w:spacing w:line="240"{relative_rule}/>"#);
+                    for (now, old, supported) in [(current.as_str(), previous.as_str(), true), ("", previous.as_str(), false), (current.as_str(), "", false), ("", "", false), (r#"<w:spacing w:before="120"/>"#, previous.as_str(), false), (current.as_str(), r#"<w:spacing w:before="120"/>"#, false)] {
+                        let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr>{now}<w:jc w:val="right"/><w:pPrChange w:id="1" w:author="Ada"><w:pPr>{old}<w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+                        let imported = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default());
+                        if !supported { assert!(matches!(imported, Err(ImportError::Unsupported(_)))); continue; }
+                        let mut doc = imported.unwrap_or_else(|error| panic!("explicit relative states under {rule} default were rejected: {error}")).doc;
+                        for _ in 0..2 {
+                            assert_eq!(doc.blocks[0].para.line_spacing, 1.5); assert!(doc.blocks[0].para.absolute_line_spacing.is_none());
+                            let mut core = crate::editor::core::Core::new(doc.clone()); assert_eq!(core.review_all(false), 1); assert_eq!(core.doc.blocks[0].para.line_spacing, 1.);
+                            doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pr18_round4_0004_alignment_rejection_keeps_inherited_spacing() {
+        let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:pPr><w:spacing w:line="480" w:lineRule="auto"/></w:pPr></w:style></w:styles>"#);
+        let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:jc w:val="right"/><w:pPrChange w:id="1" w:author="Ada"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+        let mut doc = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap().doc;
+        for _ in 0..2 {
+            let mut core = crate::editor::core::Core::new(doc.clone()); core.review_all(false); assert_eq!(core.doc.blocks[0].para.line_spacing, 2.);
+            doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+        }
+    }
+
     fn related_docx(main_path: &str, main: &str, parts: &[(&str, &str, &str)]) -> Vec<u8> {
         let mut package = Package::new();
         package.put(main_path, main.as_bytes().to_vec(), None);
@@ -4918,7 +4983,7 @@ mod revision_import_preflight_tests {
     #[test]
     fn pr18_round3_0005_line_spacing_inheritance_defaults_chains_and_overrides() {
         let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:line="720"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Base"><w:pPr><w:spacing w:line="480" w:lineRule="exact"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Base"/></w:style><w:style w:type="character" w:default="1" w:styleId="Character"/><w:style w:type="paragraph" w:styleId="Cycle"><w:basedOn w:val="Cycle"/></w:style></w:styles>"#);
-        for (ppr, multiplier, absolute) in [("", 0., Some(AbsoluteLineSpacing::Exact(480))), (r#"<w:pStyle w:val="Child"/><w:spacing w:before="120"/>"#, 0., Some(AbsoluteLineSpacing::Exact(480))), (r#"<w:pStyle w:val="Child"/><w:spacing w:line="240" w:lineRule="auto"/>"#, 1., None), (r#"<w:pStyle w:val="Cycle"/>"#, 3., None)] {
+        for (ppr, multiplier, absolute) in [("", 0., Some(AbsoluteLineSpacing::Exact(480))), (r#"<w:pStyle w:val="Child"/><w:spacing w:before="120"/>"#, 0., Some(AbsoluteLineSpacing::Exact(480))), (r#"<w:pStyle w:val="Child"/><w:spacing w:line="240" w:lineRule="auto"/>"#, 1., None), (r#"<w:pStyle w:val="Cycle"/>"#, 0., None)] {
             let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr>{ppr}</w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
             let mut doc = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap().doc;
             for _ in 0..2 { assert_eq!(doc.blocks[0].para.line_spacing, multiplier); assert_eq!(doc.blocks[0].para.absolute_line_spacing, absolute); doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc; }
