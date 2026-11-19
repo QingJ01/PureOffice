@@ -983,6 +983,7 @@ impl Presentation {
             s.src = xml;
             s.animations.dirty=false;
             for sh in &mut s.shapes {
+                if sh.dirty&&sh.kind==Kind::Group&&sh.diagram_parts.is_none()&&!sh.raw.is_empty(){sh.raw=shape_xml(sh);}
                 sh.dirty = false;
             }
             s.dirty = false;

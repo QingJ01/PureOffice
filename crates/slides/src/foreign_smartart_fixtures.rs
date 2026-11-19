@@ -24,6 +24,19 @@ fn foreign_copy_dirty_imported_group_keeps_child_frame(){
 const DGM: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
 
 #[test]
+fn foreign_copy_saved_group_snapshots_match_written_xml(){
+    for imported in [false,true]{
+        let mut p=Presentation::new();let mut group=Shape::new(900,"Group","rect",(0,0,1000,1000));group.kind=Kind::Group;group.children.push(Shape::new(901,"Original","rect",(10,20,30,40)));p.slides[0].shapes.push(group);p.slides[0].shapes.push(Shape::new(910,"Elsewhere","rect",(100,200,300,400)));p.slides[0].dirty=true;let bytes=p.save().unwrap();if imported{p=Presentation::open(&bytes).unwrap();}
+        let group=p.slides[0].shapes.iter_mut().find(|s|s.id==900).unwrap();group.children.push(Shape::new(902,"Copy","rect",(50,60,70,80)));group.invalidate_group_xml().unwrap();p.slides[0].dirty=true;
+        for _ in 0..3{
+            let reopened=Presentation::open(&p.save().unwrap()).unwrap();let group=p.slides[0].shapes.iter().find(|s|s.id==900).unwrap();let written=reopened.slides[0].shapes.iter().find(|s|s.id==900).unwrap();assert_eq!(written.children.len(),2);assert_eq!(written.children[1].x,group.children[1].x);if imported{assert_eq!(group.raw,written.raw);}else{assert!(group.raw.is_empty());}
+            let elsewhere=p.slides[0].shapes.iter_mut().find(|s|s.id==910).unwrap();elsewhere.x+=100;elsewhere.dirty=true;p.slides[0].dirty=true;
+            if !imported{let group=p.slides[0].shapes.iter_mut().find(|s|s.id==900).unwrap();group.children[1].x+=10;group.children[1].dirty=true;}
+        }
+    }
+}
+
+#[test]
 fn foreign_copy_group_preservation_is_empty_safe_and_rejects_loss_atomically(){
     let mut group=Shape::new(900,"Group","rect",(0,0,1000,1000));group.kind=Kind::Group;group.raw=shape_xml(&group);group.dirty=false;let raw=group.raw.clone();group.invalidate_group_xml().unwrap();assert_eq!(shape_xml(&group),raw);
     let mut child=Shape::new(901,"Sibling","rect",(10,20,30,40));child.raw=shape_xml(&child);child.dirty=false;group.children.push(child);group.raw.clear();group.raw=shape_xml(&group);group.dirty=false;
