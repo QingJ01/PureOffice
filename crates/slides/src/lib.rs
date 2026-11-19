@@ -18,6 +18,7 @@ mod inheritance;
 pub mod smartart;
 mod template;
 mod smartart_ooxml;
+mod foreign_layout;
 mod chart_xml;
 pub mod xml;
 
@@ -27,6 +28,7 @@ use std::collections::{HashMap,HashSet};
 use xml::{El, esc, parse};
 
 pub const EMU_PER_PT: f64 = 12700.;
+pub const DEFAULT_TEXT_MARGINS:[i64;4]=[91_440,45_720,91_440,45_720];
 const NS: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main""#;
 const SLIDE_CT: &str = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
 const CHART_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
@@ -167,6 +169,14 @@ pub enum Kind {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectorRefs {
+    pub start_id:u32,
+    pub start_site:u32,
+    pub end_id:u32,
+    pub end_site:u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiagramPart {
     pub part: String,
@@ -270,7 +280,10 @@ pub struct Shape {
     pub line: Option<(Rgb, f32)>,
     /// An arrowhead at the line's end (a:tailEnd).
     pub arrow: bool,
+    pub connector_refs: Option<ConnectorRefs>,
     pub text: Option<TextBody>,
+    pub text_margins: [i64;4],
+    pub text_margins_explicit: bool,
     /// Placeholder (type, idx).
     pub ph: Option<(String, Option<u32>)>,
     /// Picture: the media part.
@@ -297,7 +310,7 @@ pub struct Shape {
 
 impl Shape {
     pub fn new(id: u32, name: &str, geom: &str, (x, y, w, h): (i64, i64, i64, i64)) -> Shape {
-        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, text: None, ph: None, image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
+        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, connector_refs:None,text: None,text_margins:DEFAULT_TEXT_MARGINS,text_margins_explicit:false, ph: None, image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
     }
 
     /// A shape kept verbatim from `xml` (used for tests and for shapes the model
@@ -821,6 +834,32 @@ impl Presentation {
         }
         max(&self.slides[ix].shapes) + 1
     }
+    fn checked_next_shape_id(&self,ix:usize)->Result<u32,String>{fn max(v:&[Shape])->u32{v.iter().map(|s|s.id.max(max(&s.children))).max().unwrap_or(1)}self.slides.get(ix).ok_or_else(||"slide index is out of range".to_string())?;max(&self.slides[ix].shapes).checked_add(1).ok_or_else(||"shape ID space is exhausted".into())}
+
+    pub fn editable_cache_copy(&self,ix:usize,source:&Shape)->Result<Shape,String>{
+        if self.slides.get(ix).is_none(){return Err("slide index is out of range".into());}
+        let parts=source.diagram_parts.as_ref().filter(|_|source.smart_art.is_none()).ok_or_else(||"selection has no foreign SmartArt cache".to_string())?;
+        if !self.pkg.has(&parts.drawing.part){return Err("foreign cached drawing is missing".into());}
+        let drawing=self.pkg.text(&parts.drawing.part).ok_or_else(||"foreign cached drawing is missing".to_string())?;let ctx=Ctx{theme:&self.theme,layout:None,master:None,styles:None,rels:self.pkg.rels(&parts.drawing.part),pkg:&self.pkg};
+        let mut children=smartart_ooxml::cache_children_strict(&drawing,(source.x,source.y,source.w,source.h),&ctx)?;
+        fn supported(shape:&Shape)->Result<(),String>{if !matches!(shape.kind,Kind::Shape|Kind::Group){return Err(format!("unsupported cached shape kind {:?}",shape.kind));}
+        if shape.image.is_some()||shape.chart.is_some()||shape.smart_art.is_some()||shape.diagram_parts.is_some()||shape.embed.is_some()||!shape.table.is_empty(){return Err("cached shape contains unsupported linked or embedded content".into());}
+        if shape.geom=="custom"&&shape.freeform.is_none(){return Err("cached custom geometry cannot be represented as an editable shape".into());}
+        if shape.path.is_some()&&shape.freeform.is_none(){return Err("cached freeform path cannot be represented without loss".into());}
+        if shape.connector_refs.is_some()&&shape.kind!=Kind::Shape{return Err("cached connector reference is attached to a non-shape".into());}for child in &shape.children{supported(child)?;}Ok(())}
+        for child in &children{supported(child)?;}
+        let mut ids=HashSet::new();fn gather(shape:&Shape,ids:&mut HashSet<u32>)->Result<(),String>{if shape.id==0||!ids.insert(shape.id){return Err("cached drawing has missing or duplicate shape IDs".into());}for c in &shape.children{gather(c,ids)?;}Ok(())}for child in &children{gather(child,&mut ids)?;}
+        let base=self.checked_next_shape_id(ix)?;let mut next=base.checked_add(1).ok_or_else(||"shape ID space is exhausted".to_string())?;let mut remap=HashMap::new();fn allocate(shape:&mut Shape,next:&mut u32,remap:&mut HashMap<u32,u32>)->Result<(),String>{let old=shape.id;let id= *next;*next=next.checked_add(1).ok_or_else(||"shape ID space is exhausted".to_string())?;remap.insert(old,id);shape.id=id;shape.raw.clear();shape.dirty=true;shape.restyled=true;for child in &mut shape.children{allocate(child,next,remap)?;}Ok(())}for child in &mut children{allocate(child,&mut next,&mut remap)?;}
+        fn reconnect(shape:&mut Shape,remap:&HashMap<u32,u32>)->Result<(),String>{if let Some(refs)=&mut shape.connector_refs{refs.start_id= *remap.get(&refs.start_id).ok_or_else(||format!("cached connector references missing shape {}",refs.start_id))?;refs.end_id= *remap.get(&refs.end_id).ok_or_else(||format!("cached connector references missing shape {}",refs.end_id))?;}for child in &mut shape.children{reconnect(child,remap)?;}Ok(())}for child in &mut children{reconnect(child,&remap)?;}
+        let mut group=Shape::new(base,"Editable cache copy","rect",(source.x,source.y,source.w,source.h));group.kind=Kind::Group;group.rot=source.rot;group.flip_h=source.flip_h;group.flip_v=source.flip_v;group.children=children;group.dirty=true;group.raw.clear();Ok(group)
+    }
+
+    pub fn execute_foreign_layout_copy(&self,ix:usize,source:&Shape)->Result<Shape,String>{
+        if self.slides.get(ix).is_none(){return Err("slide index is out of range".into());}
+        let parts=source.diagram_parts.as_ref().filter(|_|source.smart_art.is_none()).ok_or_else(||"selection has no foreign SmartArt data/layout".to_string())?;if !self.pkg.has(&parts.data.part)||!self.pkg.has(&parts.layout.part){return Err("foreign SmartArt data or layout is missing".into());}
+        let mut children=foreign_layout::execute(&self.pkg,parts,(source.x,source.y,source.w,source.h))?;let base=self.checked_next_shape_id(ix)?;let mut next=base.checked_add(1).ok_or_else(||"shape ID space is exhausted".to_string())?;fn assign(shape:&mut Shape,next:&mut u32)->Result<(),String>{shape.id= *next;*next=next.checked_add(1).ok_or_else(||"shape ID space is exhausted".to_string())?;shape.dirty=true;shape.raw.clear();for child in &mut shape.children{assign(child,next)?;}Ok(())}for child in &mut children{assign(child,&mut next)?;}
+        let mut group=Shape::new(base,"Execute layout copy","rect",(source.x,source.y,source.w,source.h));group.kind=Kind::Group;group.rot=source.rot;group.flip_h=source.flip_h;group.flip_v=source.flip_v;group.children=children;Ok(group)
+    }
 
     fn validate_chart_models(&self)->Result<HashMap<String,String>,String>{
         let mut chart_writes=HashMap::new();
@@ -1333,7 +1372,9 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
     let (flip_h, flip_v) = (flag("flipH"), flag("flipV"));
     let arrow = ln.and_then(|l| l.el("tailEnd")).and_then(|t| t.attr("type")).is_some_and(|t| t != "none");
     let fill_grad=read_grad(sppr,ctx.theme);let shadow=read_shadow(sppr,ctx.theme);
-    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, original_gradient:fill_grad.clone(),original_shadow:shadow,shadow_changed:false,fill_grad,shadow,path: None, freeform: None, line, arrow, text: None, ph: ph.clone(), image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![],table_rows:vec![],table_cells:vec![],table_losses:vec![], children: vec![], raw, dirty: false, restyled: false };
+    let connector_refs=e.path(&["nvCxnSpPr","cNvCxnSpPr"]).and_then(|cxn|Some(ConnectorRefs {start_id:cxn.el("stCxn")?.int("id")?.try_into().ok()?,start_site:cxn.el("stCxn")?.int("idx").unwrap_or(0).try_into().ok()?,end_id:cxn.el("endCxn")?.int("id")?.try_into().ok()?,end_site:cxn.el("endCxn")?.int("idx").unwrap_or(0).try_into().ok()?}));
+    let margins_body=e.el("txBody").and_then(|body|body.el("bodyPr"));let text_margins=margins_body.map(|body|[body.int("lIns").unwrap_or(DEFAULT_TEXT_MARGINS[0]),body.int("tIns").unwrap_or(DEFAULT_TEXT_MARGINS[1]),body.int("rIns").unwrap_or(DEFAULT_TEXT_MARGINS[2]),body.int("bIns").unwrap_or(DEFAULT_TEXT_MARGINS[3])]).unwrap_or(DEFAULT_TEXT_MARGINS);let text_margins_explicit=margins_body.is_some_and(|body|["lIns","tIns","rIns","bIns"].iter().any(|name|body.attr(name).is_some()));
+    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, original_gradient:fill_grad.clone(),original_shadow:shadow,shadow_changed:false,fill_grad,shadow,path: None, freeform: None, line, arrow,connector_refs,text: None,text_margins,text_margins_explicit, ph: ph.clone(), image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![],table_rows:vec![],table_cells:vec![],table_losses:vec![], children: vec![], raw, dirty: false, restyled: false };
     match e.local() {
         "sp" | "cxnSp" => {
             s.text = e.el("txBody").map(|t| read_text(t, ctx, ph.as_ref().map(|(a, b)| (a.as_str(), *b)), style_text));
@@ -1357,20 +1398,18 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
                 s.kind = Kind::Other;
                 if e.find("graphicData").is_some_and(|g| g.attr("uri") == Some(DIAGRAM_NS))
                     && let Some(mut parts) = smartart_ooxml::resolve_parts(ctx.pkg, &ctx.rels, e)
-                    && smartart_ooxml::valid_parts(ctx.pkg, &parts)
                 {
                     if let Some(model) = smartart_ooxml::model(ctx.pkg, &parts)
                     {
                         s.kind = Kind::SmartArt;
                         s.smart_art = Some(model);
                         s.diagram_parts = Some(parts);
-                    } else if let Some(drawing) = ctx.pkg.text(&parts.drawing.part)
-                        && let Some(children) = smartart_ooxml::cache_children(&drawing, (s.x, s.y, s.w, s.h), ctx)
-                    {
-                        s.kind = Kind::Group;
-                        parts.foreign_text = Some(if let Some(reason)=smartart_ooxml::opaque_v2_reason(ctx.pkg,&parts) { ForeignSmartArtText::readonly(reason) } else if smartart_ooxml::layout(ctx.pkg,&parts).is_none() { smartart_ooxml::foreign_text_model(ctx.pkg, &parts, &children) } else { ForeignSmartArtText::readonly("已知布局的数据模型无效，保留为只读 / supported layout data model is invalid; preserved read-only") });
-                        s.children = children;
-                        s.diagram_parts = Some(parts);
+                    } else {
+                        let drawing=ctx.pkg.text(&parts.drawing.part).unwrap_or_default();
+                        let children=smartart_ooxml::cache_children(&drawing,(s.x,s.y,s.w,s.h),ctx).unwrap_or_default();
+                        s.kind=Kind::Group;
+                        parts.foreign_text=Some(if let Some(reason)=smartart_ooxml::opaque_v2_reason(ctx.pkg,&parts){ForeignSmartArtText::readonly(reason)}else if smartart_ooxml::layout(ctx.pkg,&parts).is_none(){smartart_ooxml::foreign_text_model(ctx.pkg,&parts,&children)}else{ForeignSmartArtText::readonly("已知布局的数据模型无效，保留为只读 / supported layout data model is invalid; preserved read-only")});
+                        s.children=children;s.diagram_parts=Some(parts);
                     }
                 }
                 if let Some(rid) = e.find("chart").and_then(|c| c.attr("r:id"))
@@ -1517,8 +1556,12 @@ fn hex(c: Rgb) -> String {
 }
 
 fn txbody_xml(t: &TextBody, tag: &str) -> String {
+    txbody_xml_margins(t,tag,DEFAULT_TEXT_MARGINS,false)
+}
+
+fn txbody_xml_margins(t:&TextBody,tag:&str,margins:[i64;4],explicit:bool)->String {
     let anchor = match t.anchor { Anchor::Top => "t", Anchor::Middle => "ctr", Anchor::Bottom => "b" };
-    let mut s = format!(r#"<{tag}><a:bodyPr anchor="{anchor}"><a:normAutofit/></a:bodyPr><a:lstStyle/>"#);
+    let insets=if !explicit&&margins==DEFAULT_TEXT_MARGINS{String::new()}else{format!(r#" lIns="{}" tIns="{}" rIns="{}" bIns="{}""#,margins[0],margins[1],margins[2],margins[3])};let mut s = format!(r#"<{tag}><a:bodyPr anchor="{anchor}"{insets}><a:normAutofit/></a:bodyPr><a:lstStyle/>"#);
     for p in &t.paras {
         let algn = match p.align { Align::Left => "l", Align::Center => "ctr", Align::Right => "r", Align::Justify => "just" };
         s.push_str(&format!(r#"<a:p><a:pPr algn="{algn}"{}>{}<a:defRPr sz="{}"/></a:pPr>"#, if p.level > 0 { format!(r#" lvl="{}""#, p.level) } else { String::new() }, if p.bullet { "<a:buChar char=\"•\"/>" } else { "<a:buNone/>" }, (p.def_size*100.) as i64));
@@ -1648,7 +1691,7 @@ fn shape_xml(s: &Shape) -> String {
             }
         }
         if let (Some(t), Some(tb)) = (&s.text, e.el("txBody")) {
-            edits.push((at(tb), txbody_xml(t, "p:txBody")));
+            edits.push((at(tb), txbody_xml_margins(t, "p:txBody",s.text_margins,s.text_margins_explicit||s.text_margins!=DEFAULT_TEXT_MARGINS)));
         }
         edits.sort_by_key(|e| e.0.0);
         let mut out = String::new();
@@ -1667,8 +1710,9 @@ fn shape_xml(s: &Shape) -> String {
             // origin and chExt = its size the mapping is the identity.
             let kids: String = s.children.iter().map(shape_xml).collect();
             let losses=tables::losses_xml(s);
+            let rot=if s.rot.abs()>0.0001{format!(r#" rot="{}""#,(s.rot*60000.) as i64)}else{String::new()};let flips=format!("{}{}",if s.flip_h{r#" flipH="1""#}else{""},if s.flip_v{r#" flipV="1""#}else{""});
             format!(
-                r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{}" name="{}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/><a:chOff x="{}" y="{}"/><a:chExt cx="{}" cy="{}"/></a:xfrm></p:grpSpPr>{kids}{losses}</p:grpSp>"#,
+                r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{}" name="{}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm{rot}{flips}><a:off x="{}" y="{}"/><a:ext cx="{}" cy="{}"/><a:chOff x="{}" y="{}"/><a:chExt cx="{}" cy="{}"/></a:xfrm></p:grpSpPr>{kids}{losses}</p:grpSp>"#,
                 s.id,
                 esc(&s.name),
                 s.x,
@@ -1704,9 +1748,9 @@ fn shape_xml(s: &Shape) -> String {
         ),
         _ => {
             let tx = if s.name.starts_with("TextBox") { r#" txBox="1""# } else { "" };
-            let text = s.text.as_ref().map(|t| txbody_xml(t, "p:txBody")).unwrap_or_default();
+            let text = s.text.as_ref().map(|t| txbody_xml_margins(t, "p:txBody",s.text_margins,s.text_margins_explicit||s.text_margins!=DEFAULT_TEXT_MARGINS)).unwrap_or_default();
             let ph=s.ph.as_ref().map(|(t,i)|format!("<p:ph type=\"{}\"{}/>",esc(t),i.map(|i|format!(" idx=\"{i}\"")).unwrap_or_default())).unwrap_or_default();
-            format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{}" name="{}"/><p:cNvSpPr{tx}/><p:nvPr>{ph}</p:nvPr></p:nvSpPr>{}{text}</p:sp>"#, s.id, esc(&s.name), sppr_xml(s))
+            if let Some(refs)=s.connector_refs{format!(r#"<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="{}" name="{}"/><p:cNvCxnSpPr><a:stCxn id="{}" idx="{}"/><a:endCxn id="{}" idx="{}"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr>{}{text}</p:cxnSp>"#,s.id,esc(&s.name),refs.start_id,refs.start_site,refs.end_id,refs.end_site,sppr_xml(s))}else{format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{}" name="{}"/><p:cNvSpPr{tx}/><p:nvPr>{ph}</p:nvPr></p:nvSpPr>{}{text}</p:sp>"#, s.id, esc(&s.name), sppr_xml(s))}
         }
     }
 }
