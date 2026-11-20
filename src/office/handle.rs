@@ -119,6 +119,10 @@ impl<D: DocView> DocHandle for Entity<D> {
                 cx.notify();
             }
             DocViewEvent::Saved => {
+                if let Some(path)=view.read(cx).path() {
+                    super::push_recent(&path);
+                    this.recent=super::recent_docs();
+                }
                 if let Some(t) = this.tabs.iter().find(|t| t.view.view().entity_id() == view.entity_id())
                     && !t.view.dirty(cx) && let Err(e)=super::discard_backup(&t.backup_id) {
                         this.show_toast(crate::localized_format!("无法清理恢复副本：{}", "Could not remove recovery copy: {}", e).into(),cx);
