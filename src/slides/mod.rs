@@ -72,6 +72,7 @@ pub struct SlidesView {
     title: String,
     pub dirty: bool,
     save_pending: bool,
+    save_fingerprint: Option<crate::save_conflict::FileFingerprint>,
     focus: FocusHandle,
     field: Entity<TextField>,
     editing: bool,
@@ -155,7 +156,7 @@ impl SlidesView {
                 cx.emit(DocViewEvent::Changed);
             }
         }));
-        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim:None,presenter:false,show_started:None,audience:None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None,smartart_editor:None,chart_editor:None }
+        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, save_fingerprint:None, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim:None,presenter:false,show_started:None,audience:None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None,smartart_editor:None,chart_editor:None }
     }
 
     /// Record the slides before a change (撤销).
@@ -1070,7 +1071,7 @@ impl SlidesView {
         crate::compatibility::request(self,path,window,cx);
     }
 
-    fn save_approved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn save_approved(&mut self, path: PathBuf, target: crate::save_conflict::SaveTarget, cx: &mut Context<Self>) {
         if self.gradient_pending(cx)||self.smartart_pending(cx)||self.chart_editor_pending(cx) {return;}
         if self.finish_col_drag() {self.changed(cx);}
         self.finish_curve_drag();
@@ -1093,9 +1094,10 @@ impl SlidesView {
             cx.notify();
             return;
         }
-        match pureoffice_core::store::write_atomic(&path, &bytes) {
-            Ok(()) => {
+        match target.write(&path, &bytes) {
+            Ok(fingerprint) => {
                 if let Err(e) = self.protection.saved(&path, kind) { self.note = Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()); cx.notify(); return; }
+                self.save_fingerprint = fingerprint;
                 self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.path = Some(path);
                 self.dirty = false;
@@ -1194,7 +1196,8 @@ impl crate::compatibility::CompatibleSave for SlidesView {
 
     fn save_pending(&self) -> bool {self.save_pending}
     fn set_save_pending(&mut self,pending:bool) {self.save_pending=pending;}
-    fn write_approved(&mut self,path:PathBuf,cx:&mut Context<Self>) {self.save_approved(path,cx);}
+    fn save_fingerprint(&self) -> Option<crate::save_conflict::FileFingerprint> {self.save_fingerprint}
+    fn write_approved(&mut self,path:PathBuf,target:crate::save_conflict::SaveTarget,cx:&mut Context<Self>) {self.save_approved(path,target,cx);}
 }
 
 impl Focusable for SlidesView {
@@ -1257,6 +1260,7 @@ impl DocView for SlidesView {
                                 let keep = !converted && !ext.eq_ignore_ascii_case("dps");
                                 let title = if converted { converted_title() } else { name };
                                 let mut v = Self::build(pres, keep.then(|| p.clone()), title, window, cx);
+                                v.save_fingerprint = opened.fingerprint;
                                 v.protection = crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
                                 if show {
                                     v.show = Some(0);

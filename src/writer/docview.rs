@@ -145,6 +145,7 @@ impl WriterView {
             dialogs,
             dirty_flag: Cell::new(false),
             save_pending: false,
+            save_fingerprint: None,
             dialog_sub: None,
             comments_visible,
             review_visible: false,
@@ -479,7 +480,7 @@ impl WriterView {
         crate::compatibility::request(self,path,window,cx);
     }
 
-    fn save_approved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn save_approved(&mut self, path: PathBuf, target: crate::save_conflict::SaveTarget, cx: &mut Context<Self>) {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("docx").to_ascii_lowercase();
         let root = media_root();
         if self.macro_document() && !matches!(ext.as_str(),"docm"|"dotm") {
@@ -516,16 +517,19 @@ impl WriterView {
         let password=self.protection.output_password(kind);
         let written=bytes.map(|b|crate::crypt::seal(b,password)).and_then(|bytes| {
             self.protection.authorize_save(&path,kind)?;
-            pureoffice_core::store::write_atomic(&path,&bytes).map_err(|e|e.to_string())
+            target.write(&path,&bytes).map_err(|e|e.to_string())
         });
-        if let Err(e)=written { self.toast(&e); }
-        else {
-            if let Err(e)=self.protection.saved(&path,kind) { self.toast(&e); cx.notify(); return; }
-            self.path = Some(path);
-            self.origin = None;
-            self.dirty_flag.set(false);
-            if !warnings.is_empty() { self.toast(&warnings.join("; ")); }
-            cx.emit(DocViewEvent::Saved);
+        match written {
+            Ok(fingerprint) => {
+                if let Err(e)=self.protection.saved(&path,kind) { self.toast(&e); cx.notify(); return; }
+                self.save_fingerprint = fingerprint;
+                self.path = Some(path);
+                self.origin = None;
+                self.dirty_flag.set(false);
+                if !warnings.is_empty() { self.toast(&warnings.join("; ")); }
+                cx.emit(DocViewEvent::Saved);
+            }
+            Err(e) => self.toast(&e),
         }
         cx.notify();
     }
@@ -665,6 +669,7 @@ impl WriterView {
     pub(crate) fn from_prepared_file(prepared:PreparedWriterFile,window:&mut Window,cx:&mut Context<Self>)->Self {
         let PreparedWriterFile {path,opened,imported:(doc,setup,keep,source,mut warnings)}=prepared;
         let mut v=Self::build(doc,keep.then(||path.clone()),setup,window,cx);
+        v.save_fingerprint=opened.fingerprint;
         v.source_package=source;
         v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
         if !keep { v.origin=Some(path);v.dirty_flag.set(true); }
@@ -729,7 +734,8 @@ impl crate::compatibility::CompatibleSave for WriterView {
 
     fn save_pending(&self) -> bool {self.save_pending}
     fn set_save_pending(&mut self,pending:bool) {self.save_pending=pending;}
-    fn write_approved(&mut self,path:PathBuf,cx:&mut Context<Self>) {self.save_approved(path,cx);}
+    fn save_fingerprint(&self) -> Option<crate::save_conflict::FileFingerprint> {self.save_fingerprint}
+    fn write_approved(&mut self,path:PathBuf,target:crate::save_conflict::SaveTarget,cx:&mut Context<Self>) {self.save_approved(path,target,cx);}
 }
 
 impl Focusable for WriterView {
@@ -912,7 +918,7 @@ mod docx_save_toc_regression_tests {
             for _ in 0..2 {
                 let home=import(bytes,&ImportOptions::default()).unwrap();
                 let home_toast=crate::transfer::import_warning_toast(&home.warnings);
-                let opened=crate::crypt::OpenedBytes {bytes:std::sync::Arc::new(bytes.clone()),protected_origin:None,kind:Some(FileKind::Docx)};
+                let opened=crate::crypt::OpenedBytes {bytes:std::sync::Arc::new(bytes.clone()),fingerprint:None,protected_origin:None,kind:Some(FileKind::Docx)};
                 let writer=super::open_path(std::path::Path::new("wordart.docx"),&opened).unwrap();
                 let writer_toast=crate::transfer::import_warning_toast(&writer.4);
                 assert_eq!(writer_toast,home_toast);assert_eq!(writer_toast.is_some(),expected);
@@ -921,7 +927,7 @@ mod docx_save_toc_regression_tests {
                 assert!(!crate::docxml::serialize(&writer.0).contains("Foreign WordArt effects or warps were preserved"));
             }
         }
-        let broken=crate::crypt::OpenedBytes {bytes:std::sync::Arc::new(b"not a DOCX".to_vec()),protected_origin:None,kind:Some(FileKind::Docx)};
+        let broken=crate::crypt::OpenedBytes {bytes:std::sync::Arc::new(b"not a DOCX".to_vec()),fingerprint:None,protected_origin:None,kind:Some(FileKind::Docx)};
         assert!(super::open_path(std::path::Path::new("broken.docx"),&broken).is_err());
         assert!(import(&broken.bytes,&ImportOptions::default()).is_err());
     }

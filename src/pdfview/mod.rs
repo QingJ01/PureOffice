@@ -6,6 +6,7 @@ use crate::fluent;
 use crate::input::{TextField, TextFieldEvent};
 use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use crate::ribbon::{Cmd, Ctl, Ribbon, group, tab};
+use crate::save_conflict::{FileFingerprint,SaveTarget};
 use gpui::{prelude::FluentBuilder, *};
 use pureoffice_opc::Family;
 use pureoffice_pdf::{Anno, Char, Hit, PageEdit, Pdf};
@@ -54,6 +55,8 @@ fn page_at(pages:impl IntoIterator<Item=(usize,f32,f32)>,at:(f32,f32),scroll:f32
 pub struct PdfView {
     pdf: Option<Pdf>,
     path: Option<PathBuf>,
+    save_pending: bool,
+    save_fingerprint: Option<FileFingerprint>,
     title: String,
     focus: FocusHandle,
     /// Points → logical px.
@@ -524,16 +527,17 @@ impl PdfView {
         self.pdf.as_ref()?.edited_bytes(&edits, &gone, &self.order)
     }
 
-    fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn save_approved(&mut self, path: PathBuf, target: SaveTarget, cx: &mut Context<Self>) {
         self.finish_stroke(cx);
-        let result = (|| -> Result<Pdf, String> {
+        let result = (|| -> Result<_, String> {
             let bytes = self.snapshot().ok_or_else(|| crate::settings::tr("无法完整保存 PDF 修改；原文件和修改均保留", "Cannot serialize all PDF edits; original and pending edits retained").to_string())?;
             let fresh = Pdf::open(bytes.clone()).map_err(|e| e.to_string())?;
-            pureoffice_core::store::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
-            Ok(fresh)
+            let fingerprint=target.write(&path, &bytes).map_err(|e| e.to_string())?;
+            Ok((fresh,fingerprint))
         })();
         match result {
-            Ok(fresh) => {
+            Ok((fresh,fingerprint)) => {
+                self.save_fingerprint = fingerprint;
                 self.bookmarks=fresh.bookmarks();
                 self.order = (0..fresh.len()).collect();
                 self.annots = (0..fresh.len()).filter_map(|i| { let a = fresh.annots(i); (!a.is_empty()).then_some((i, a)) }).collect();
@@ -711,15 +715,26 @@ impl Focusable for PdfView {
 
 impl EventEmitter<DocViewEvent> for PdfView {}
 
+impl crate::compatibility::CompatibleSave for PdfView {
+    fn save_pending(&self) -> bool {self.save_pending}
+    fn set_save_pending(&mut self,pending:bool) {self.save_pending=pending;}
+    fn save_fingerprint(&self) -> Option<FileFingerprint> {self.save_fingerprint}
+    fn write_approved(&mut self,path:PathBuf,target:SaveTarget,cx:&mut Context<Self>) {self.save_approved(path,target,cx);}
+}
+
 impl DocView for PdfView {
     const FAMILY: Family = Family::Pdf;
-    fn modal_open(&self, cx: &App) -> bool { self.dialogs.read(cx).active.is_some() }
+    fn modal_open(&self, cx: &App) -> bool { self.save_pending||self.dialogs.read(cx).active.is_some() }
 
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut save_fingerprint=None;
         let (pdf, path, title, note) = match open {
             DocOpen::File(p) => {
                 let title = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                match std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| Pdf::open(b).map_err(|e| e.to_string())) {
+                match crate::save_conflict::read_file(p).map_err(|e| e.to_string()).and_then(|(bytes,fingerprint)| {
+                    save_fingerprint=Some(fingerprint);
+                    Pdf::open(bytes).map_err(|e| e.to_string())
+                }) {
                     Ok(pdf) => (Some(pdf), Some(p.clone()), title, None),
                     Err(e) => (None, Some(p.clone()), title, Some(crate::localized_format!("无法打开：{}", "Cannot open: {}", e).into())),
                 }
@@ -762,7 +777,7 @@ impl DocView for PdfView {
             }
             window.focus(&v.focus);cx.notify();
         });
-        PdfView { pdf, path, title, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), generation:0, pane_h:Rc::new(std::cell::Cell::new(600.)), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, chars: HashMap::new(), sel: None, dragging: false, drag_at: None, autoscrolled: None, menu: None, annots, new_annots: HashMap::new(), removed_annots:HashMap::new(),undo:vec![],redo:vec![],saved_pdf,tool:Tool::Select,stroke:None,annotations_open:false,outline_open:false,bookmarks,dialogs,note_target:None, rot: HashMap::new(), gone: HashSet::new(), order, rail_scroll: ScrollHandle::new(), rail_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), thumb_drag: None, thumb_target: None, changed, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![sub] }
+        PdfView { pdf, path, title, save_pending:false, save_fingerprint, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), generation:0, pane_h:Rc::new(std::cell::Cell::new(600.)), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, chars: HashMap::new(), sel: None, dragging: false, drag_at: None, autoscrolled: None, menu: None, annots, new_annots: HashMap::new(), removed_annots:HashMap::new(),undo:vec![],redo:vec![],saved_pdf,tool:Tool::Select,stroke:None,annotations_open:false,outline_open:false,bookmarks,dialogs,note_target:None, rot: HashMap::new(), gone: HashSet::new(), order, rail_scroll: ScrollHandle::new(), rail_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), thumb_drag: None, thumb_target: None, changed, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![sub] }
     }
 
     fn title(&self, _cx: &App) -> SharedString {
@@ -780,12 +795,13 @@ impl DocView for PdfView {
     /// Annotations, rotations and deletions append one incremental update to
     /// the file (or to the 另存为 target). Read-only files keep the copy.
     fn save(&mut self, as_copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.save_pending {return;}
         if as_copy || self.path.is_none() {
             let rx = crate::transfer::save_path(&self.title, cx);
             cx.spawn_in(window, async move |this, cx| {
                 let path=rx.await;
                 let _ = this.update_in(cx, |v,window,cx| {
-                    if let Some(to)=path {v.save_to(to,cx);}
+                    if let Some(to)=path {crate::compatibility::request(v,to,window,cx);}
                     crate::office::restore_editor_focus(window,cx.entity_id(),cx);
                 });
             })
@@ -796,7 +812,7 @@ impl DocView for PdfView {
         if !self.changed {
             return;
         }
-        self.save_to(path, cx);
+        crate::compatibility::request(self,path,window,cx);
     }
 
     fn command(&mut self, command: DocCommand, window: &mut Window, cx: &mut Context<Self>) {

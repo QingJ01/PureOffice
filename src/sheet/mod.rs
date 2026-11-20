@@ -78,6 +78,7 @@ pub struct SheetView {
     pub title: String,
     pub dirty: bool,
     save_pending: bool,
+    save_fingerprint: Option<crate::save_conflict::FileFingerprint>,
     pub ribbon: crate::ribbon::RibbonState,
     pub zoom: f32,
     dragging: bool,
@@ -354,7 +355,7 @@ impl SheetView {
             f
         });
         let subs = vec![cx.subscribe_in(&field, window, |this, _f, ev: &TextFieldEvent, window, cx| this.on_field(*ev, window, cx))];
-        let mut v = SheetView { protection: crate::crypt::ProtectionState::default(), wb, history, field, name_field, name_error:false, mode: Mode::Ready, path, title, dirty: false, save_pending: false, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, filling: None, dlg: None, chart_index: None, chart_drag:None,grid_origin:Rc2::default(), _subs: subs };
+        let mut v = SheetView { protection: crate::crypt::ProtectionState::default(), wb, history, field, name_field, name_error:false, mode: Mode::Ready, path, title, dirty: false, save_pending: false, save_fingerprint:None, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, filling: None, dlg: None, chart_index: None, chart_drag:None,grid_origin:Rc2::default(), _subs: subs };
         v._subs.push(name_sub);
         v._subs.push(name_focus);
         let (_, r, c) = v.wb.model.get_selected_cell();
@@ -1469,16 +1470,17 @@ impl SheetView {
         crate::compatibility::request(self,path,window,cx);
     }
 
-    fn save_approved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn save_approved(&mut self, path: PathBuf, target: crate::save_conflict::SaveTarget, cx: &mut Context<Self>) {
         let kind=Self::save_kind(&path);
         let password=self.protection.output_password(kind);
         let result=self.wb.save(kind).map_err(|e| e.to_string()).map(|b|crate::crypt::seal(b,password)).and_then(|b| {
             self.protection.authorize_save(&path,kind)?;
-            pureoffice_core::store::write_atomic(&path,&b).map_err(|e|e.to_string())
+            target.write(&path,&b).map_err(|e|e.to_string())
         });
         match result {
-            Ok(()) => {
+            Ok(fingerprint) => {
                 if let Err(e)=self.protection.saved(&path,kind) { self.note=Some(crate::localized_format!("保存失败：{}", "Save failed: {}", e).into()); cx.notify(); return; }
+                self.save_fingerprint = fingerprint;
                 self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.path = Some(path);
                 self.wb.kind = kind;
@@ -1500,7 +1502,8 @@ impl crate::compatibility::CompatibleSave for SheetView {
 
     fn save_pending(&self) -> bool {self.save_pending}
     fn set_save_pending(&mut self,pending:bool) {self.save_pending=pending;}
-    fn write_approved(&mut self,path:PathBuf,cx:&mut Context<Self>) {self.save_approved(path,cx);}
+    fn save_fingerprint(&self) -> Option<crate::save_conflict::FileFingerprint> {self.save_fingerprint}
+    fn write_approved(&mut self,path:PathBuf,target:crate::save_conflict::SaveTarget,cx:&mut Context<Self>) {self.save_approved(path,target,cx);}
 }
 
 impl Focusable for SheetView {
@@ -1572,6 +1575,7 @@ impl DocView for SheetView {
                             wb.kind = FileKind::Xlsx;
                         }
                 let mut v = Self::build(wb, (!legacy && !template_copy).then(|| p.clone()), title, window, cx);
+                        v.save_fingerprint = opened.fingerprint;
                         v.protection=crate::crypt::ProtectionState::opened(opened.protected_origin.clone());
                         if template_copy {
                             v.note = Some(crate::settings::tr("模板已作为新工作簿打开；保存将创建 .xlsx 副本，原 XLTX 不会被修改。", "Template opened as a new workbook; saving creates an .xlsx copy and leaves the original XLTX unchanged.").into());
