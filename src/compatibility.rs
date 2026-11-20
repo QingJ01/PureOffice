@@ -63,6 +63,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn short_fallback_prompt_blocks_background_mouse_down_before_cancel(cx:&mut TestAppContext) {
+        let mouse_downs=Rc::new(Cell::new(0));
+        let (root,cx)=cx.add_window_view({
+            let mouse_downs=mouse_downs.clone();
+            move |_,cx|Background{focus:cx.focus_handle(),clicks:Default::default(),keys:Default::default(),mouse_downs,mouse_ups:Default::default(),wheels:Default::default(),scroll:ScrollHandle::new()}
+        });
+        cx.simulate_resize(size(px(640.),px(480.)));
+        let mut response=cx.update(|window,app|{
+            window.focus(&root.focus_handle(app));
+            app.set_prompt_builder(gpui::fallback_prompt_renderer);
+            window.prompt(PromptLevel::Warning,"Compatibility check",Some("Short compatibility warning."),&[PromptButton::cancel("Cancel"),PromptButton::new("Save anyway")],app)
+        });
+        cx.run_until_parked();
+        cx.update(|window,app|window.draw(app).clear());
+        assert!(cx.debug_bounds("gpui-prompt-card").is_none(),"expected the short fallback layout");
+        let cancel=center(cx.debug_bounds("gpui-prompt-action-0").expect("missing Cancel"));
+
+        cx.simulate_mouse_down(cancel,MouseButton::Left,Modifiers::default());
+        assert_eq!(mouse_downs.get(),0,"pressing Cancel must not reach the background");
+        assert_eq!(response.try_recv().unwrap(),None);
+        cx.simulate_mouse_up(cancel,MouseButton::Left,Modifiers::default());
+        assert_eq!(response.try_recv().unwrap(),Some(0));
+
+        cx.update(|window,app|window.draw(app).clear());
+        cx.simulate_click(cancel,Modifiers::default());
+        assert_eq!(mouse_downs.get(),1,"the background should receive input after dismissal");
+    }
+
+    #[gpui::test]
     fn long_compatibility_prompt_scrolls_at_wide_and_small_viewports(cx:&mut TestAppContext) {
         let cx=cx.add_empty_window();cx.simulate_resize(size(px(1600.),px(1200.)));cx.update(|window,app|window.draw(app).clear());
         let short=cx.update(|window,app|window.prompt(PromptLevel::Warning,"Compatibility check",Some("Short compatibility warning."),&[PromptButton::cancel("Cancel"),PromptButton::new("Save anyway")],app));cx.update(|window,app|window.draw(app).clear());assert!(cx.debug_bounds("gpui-prompt-card").is_none(),"short warning should keep the platform prompt");drop(short);

@@ -114,6 +114,8 @@ pub(crate) fn prompt_detail_requires_scroll(detail:&str,window:&Window)->bool {
 
 impl Render for FallbackPromptRenderer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // pureoffice: Neither the scrim nor the prompt controls may hit-test content behind the modal.
+        let overlay = div().size_full().occlude();
         if self.long_detail {
             let viewport=window.bounds().size;let max_height=(viewport.height-px(32.)).max(px(1.));let max_width=(viewport.width-px(32.)).max(px(1.));
             let mut prompt=div().id("gpui-prompt-card").debug_selector(||"gpui-prompt-card".into()).cursor_default().track_focus(&self.focus).w(px(448.)).max_w(max_width).h(max_height).max_h(max_height).bg(white()).rounded_lg().overflow_hidden().flex().flex_col();
@@ -125,7 +127,7 @@ impl Render for FallbackPromptRenderer {
             prompt=prompt.child(div().id("gpui-prompt-footer").debug_selector(||"gpui-prompt-footer".into()).flex_none().flex().flex_wrap().justify_end().gap(px(8.)).p(px(12.)).children(actions));
             let cancel_ix=self.actions.iter().position(PromptButton::is_cancel);
             prompt=prompt.on_key_down(cx.listener(move |_,event:&KeyDownEvent,window,cx|{if event.keystroke.key=="escape" {if let Some(cancel_ix)=cancel_ix{window.prevent_default();cx.emit(PromptResponse(cancel_ix));}}cx.stop_propagation();}));
-            return div().id("gpui-prompt-overlay").size_full().on_scroll_wheel(|_,_,cx|cx.stop_propagation()).on_any_mouse_down(|_,_,cx|cx.stop_propagation()).on_mouse_up(MouseButton::Left,|_,_,cx|cx.stop_propagation()).on_mouse_up(MouseButton::Right,|_,_,cx|cx.stop_propagation()).child(div().size_full().bg(opaque_grey(0.5,0.6)).absolute().top_0().left_0()).child(div().size_full().absolute().top_0().left_0().flex().items_center().justify_center().p(px(16.)).child(prompt)).into_any_element();
+            return overlay.id("gpui-prompt-overlay").on_scroll_wheel(|_,_,cx|cx.stop_propagation()).on_any_mouse_down(|_,_,cx|cx.stop_propagation()).on_mouse_up(MouseButton::Left,|_,_,cx|cx.stop_propagation()).on_mouse_up(MouseButton::Right,|_,_,cx|cx.stop_propagation()).child(div().size_full().bg(opaque_grey(0.5,0.6)).absolute().top_0().left_0()).child(div().size_full().absolute().top_0().left_0().flex().items_center().justify_center().p(px(16.)).child(prompt)).into_any_element();
         }
         let prompt = div()
             .cursor_default()
@@ -166,13 +168,13 @@ impl Render for FallbackPromptRenderer {
                     .text_sm()
                     .child(action.label().clone())
                     .id(ix)
+                    .debug_selector(|| format!("gpui-prompt-action-{ix}"))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(PromptResponse(ix));
                     }))
             }));
 
-        div()
-            .size_full()
+        overlay
             .child(
                 div()
                     .size_full()
