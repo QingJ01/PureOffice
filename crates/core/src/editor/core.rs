@@ -466,13 +466,29 @@ fn snapshot_bytes(doc: &Document, page_state: &PageState) -> usize {
         if let BlockKind::Raw { xml, .. } = &b.kind {
             n += xml.len();
         }
+        if let BlockKind::Section { setup, .. } = &b.kind {
+            n += page_setup_bytes(setup);
+        }
     });
-    n += std::mem::size_of::<PageSetup>() + std::mem::size_of::<Option<(f32, f32)>>()
-        + page_state.setup.header.text.len() + page_state.setup.header_even.text.len()
-        + page_state.setup.footer.text.len() + page_state.setup.footer_even.text.len()
-        + page_state.setup.header.align.len() + page_state.setup.header_even.align.len()
-        + page_state.setup.footer.align.len() + page_state.setup.footer_even.align.len();
+    n += page_setup_bytes(&page_state.setup) + std::mem::size_of::<Option<(f32, f32)>>();
     n
+}
+
+fn page_setup_bytes(setup:&PageSetup)->usize {
+    let stories=[&setup.header,&setup.header_even,&setup.footer,&setup.footer_even]
+        .into_iter().chain(setup.header_first.iter()).chain(setup.footer_first.iter());
+    std::mem::size_of::<PageSetup>()+stories.map(|hf|
+        hf.text.capacity()+hf.align.capacity()+hf.images.capacity()*std::mem::size_of::<crate::page::HeaderFooterImage>()
+            +hf.images.iter().map(|image|image.src.capacity()).sum::<usize>()
+    ).sum::<usize>()
+}
+
+fn trim_undo_history(undo:&mut std::collections::VecDeque<std::sync::Arc<Snapshot>>,max_steps:usize,byte_limit:usize,min_steps:usize) {
+    let mut total:usize=undo.iter().map(|snapshot|snapshot.bytes).sum();
+    while undo.len()>max_steps||(total>byte_limit&&undo.len()>min_steps) {
+        let Some(old)=undo.pop_front() else {break};
+        total-=old.bytes;
+    }
 }
 
 impl Snapshot {
@@ -929,11 +945,7 @@ impl Core {
 
     fn push_undo(&mut self, s: Snapshot) {
         self.undo.push_back(std::sync::Arc::new(s));
-        let mut total: usize = self.undo.iter().map(|s| s.bytes).sum();
-        while self.undo.len() > UNDO_STEPS || (total > UNDO_BYTES && self.undo.len() > UNDO_MIN_STEPS) {
-            let Some(old) = self.undo.pop_front() else { break };
-            total -= old.bytes;
-        }
+        trim_undo_history(&mut self.undo,UNDO_STEPS,UNDO_BYTES,UNDO_MIN_STEPS);
     }
 
     pub fn receive_file_title(&mut self, title: &str) {
@@ -4671,6 +4683,61 @@ mod tests {
         assert!(c.undo.iter().chain(c.redo.iter()).all(|s| s.bytes == snapshot_bytes(&s.doc, &s.page_state)));
         assert!(c.undo.iter().chain(c.redo.iter()).all(|s| s.doc.title.text == "Renamed"));
         assert_eq!(c.page_state().setup().header.text, "header");
+    }
+
+    #[test]
+    fn snapshot_bytes_count_global_and_section_header_footer_images_and_first_stories() {
+        fn populated_setup(prefix:&str)->PageSetup {
+            let story=|name:&str| {
+                let mut src=String::with_capacity(1024);
+                src.push_str("data:image/png;base64,");src.push_str(name);src.extend(std::iter::repeat_n('x',900));
+                crate::page::HeaderFooter {text:format!("{prefix} {name}"),align:format!("{prefix}-{name}"),images:vec![crate::page::HeaderFooterImage {offset:0,src,width:None,height:None,crop:None}],..Default::default()}
+            };
+            let mut setup=PageSetup::default();
+            setup.header=story("header");setup.header_even=story("header-even");setup.footer=story("footer");setup.footer_even=story("footer-even");
+            setup.header_first=Some(story("header-first"));setup.footer_first=Some(story("footer-first"));
+            setup
+        }
+        fn allocation(setup:&PageSetup)->usize {
+            let mut stories=vec![&setup.header,&setup.header_even,&setup.footer,&setup.footer_even];
+            stories.extend(setup.header_first.iter());stories.extend(setup.footer_first.iter());
+            stories.into_iter().map(|hf|hf.text.capacity()+hf.align.capacity()+hf.images.capacity()*std::mem::size_of::<crate::page::HeaderFooterImage>()+hf.images.iter().map(|image|image.src.capacity()).sum::<usize>()).sum()
+        }
+        let mut empty_setup=PageSetup::default();
+        for hf in [&mut empty_setup.header,&mut empty_setup.header_even,&mut empty_setup.footer,&mut empty_setup.footer_even] {hf.text.clear();hf.align.clear();}
+        empty_setup.header_first=None;empty_setup.footer_first=None;
+        let global=populated_setup("global");
+        let empty_state=PageState::new(empty_setup.clone());let filled_state=PageState::new(global.clone());
+        let empty_doc=Document::default();
+        let global_delta=snapshot_bytes(&empty_doc,&filled_state)-snapshot_bytes(&empty_doc,&empty_state);
+        let global_expected=allocation(filled_state.setup())-allocation(empty_state.setup());
+        assert!(global_delta>=global_expected,"global stories: estimated {global_delta}, expected at least {global_expected}");
+
+        let section_doc=|setup:PageSetup| {
+            let section=Block::new(BlockKind::Section {setup:Box::new(setup),raw:String::new(),source_hf_refs:None},RichText::default());
+            Document {blocks:vec![section],..Default::default()}
+        };
+        let empty_section=section_doc(empty_setup.clone());let filled_section=section_doc(populated_setup("section"));
+        let section_delta=snapshot_bytes(&filled_section,&empty_state)-snapshot_bytes(&empty_section,&empty_state);
+        let section_expected=allocation(&populated_setup("section"))-allocation(&empty_setup);
+        assert!(section_delta>=section_expected,"section stories: estimated {section_delta}, expected at least {section_expected}");
+    }
+
+    #[test]
+    fn undo_budget_evicts_with_bounded_header_footer_image_snapshots() {
+        let mut setup=PageSetup::default();
+        let mut source=String::with_capacity(2048);source.push_str("data:image/png;base64,");source.extend(std::iter::repeat_n('a',1900));
+        setup.header_first=Some(crate::page::HeaderFooter {images:vec![crate::page::HeaderFooterImage {offset:0,src:source,width:None,height:None,crop:None}],..Default::default()});
+        let doc=Document::default();let core=Core::with_page_state(doc.clone(),setup);
+        let bytes=Snapshot::new(doc.clone(),core.sel,None,core.page_state.clone()).bytes;
+        let mut history=std::collections::VecDeque::new();
+        for _ in 0..=UNDO_MIN_STEPS {
+            history.push_back(std::sync::Arc::new(Snapshot::new(doc.clone(),core.sel,None,core.page_state.clone())));
+        }
+        assert!(history.iter().all(|snapshot|snapshot.bytes==bytes));
+        trim_undo_history(&mut history,UNDO_STEPS,bytes*UNDO_MIN_STEPS,UNDO_MIN_STEPS);
+        assert_eq!(history.len(),UNDO_MIN_STEPS);
+        assert!(history.iter().map(|snapshot|snapshot.bytes).sum::<usize>()<=bytes*UNDO_MIN_STEPS);
     }
 
     #[test]
