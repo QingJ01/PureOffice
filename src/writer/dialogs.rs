@@ -1002,7 +1002,7 @@ mod tests {
             HeaderFooterImage {offset:old_text.len(),src:"data:image/png;base64,AQ==".into(),width:None,height:None,crop:None},
         ];
         let old_images=setup.header.images.clone();
-        let (dialogs,test_ctx)=cx.add_window_view(|window,cx|super::Dialogs::new(window,cx));
+        let (dialogs,test_ctx)=cx.add_window_view(super::Dialogs::new);
         test_ctx.update(|window,app|dialogs.update(app,|d,cx| {
             d.open(super::Dialog::HeaderFooter(super::forms::HeaderFooterDialog::from_setup(&setup)),window,cx);
             let edited="短🙂\n末尾文字".to_string();
@@ -1010,7 +1010,7 @@ mod tests {
         }));
         let updated=test_ctx.update(|window,app| {
             let d=dialogs.read(app);
-            match d.active.as_ref().unwrap().validate(&d,window,app).unwrap() {
+            match d.active.as_ref().unwrap().validate(d,window,app).unwrap() {
                 super::DialogResult::HeaderFooter(result)=>result.setup,
                 _=>unreachable!(),
             }
