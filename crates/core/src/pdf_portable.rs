@@ -265,13 +265,25 @@ fn draw_items(sf:&mut krilla::surface::Surface<'_>,items:&[Item],s:f32) {
                         }
                     }
                 }
-                Item::Image { bytes, x, y, w, h, crop: _ } => {
+                Item::Image { bytes, x, y, w, h, crop } => {
                     let data: krilla::Data = bytes.clone().into();
                     let img = krilla::image::Image::from_png(data.clone(), true).or_else(|_| krilla::image::Image::from_jpeg(data, true));
-                    if let (Ok(img), Some(size)) = (img, Size::from_wh((w * s).max(0.1), (h * s).max(0.1))) {
-                        sf.push_transform(&krilla::geom::Transform::from_translate(x * s, y * s));
-                        sf.draw_image(img, size);
-                        sf.pop();
+                    if let Ok(img)=img {
+                        if crop.is_none() {
+                            if let Some(size)=Size::from_wh((w*s).max(0.1),(h*s).max(0.1)) {
+                                sf.push_transform(&krilla::geom::Transform::from_translate(x*s,y*s));sf.draw_image(img,size);sf.pop();
+                            }
+                        } else if let Some([dx,dy,iw,ih])=crate::pdf::picture_bounds(*w,*h,*crop) {
+                            let size=Size::from_wh((iw*s).max(0.1),(ih*s).max(0.1));
+                            let clip=rect_path(x*s,y*s,w*s,h*s);
+                            if let (Some(size),Some(clip))=(size,clip) {
+                                sf.push_clip_path(&clip,&FillRule::NonZero);
+                                sf.push_transform(&krilla::geom::Transform::from_translate((x+dx)*s,(y+dy)*s));
+                                sf.draw_image(img,size);sf.pop();sf.pop();
+                            }
+                        } else if let Some(size)=Size::from_wh((w*s).max(0.1),(h*s).max(0.1)) {
+                            sf.push_transform(&krilla::geom::Transform::from_translate(x*s,y*s));sf.draw_image(img,size);sf.pop();
+                        }
                     }
                 }
                 Item::Text { x, y, w, align, line, spans } => {
@@ -430,5 +442,22 @@ mod tests {
         let dark = |y0: usize, y1: usize| (y0..y1).flat_map(|y| (0..w).map(move |x| (y * w + x) * 4)).filter(|&i| bm.rgba[i] < 100).count();
         assert!(dark(50, 80) > 50, "the text line is inked");
         assert!(dark(230, 280) > 500, "the triangle is filled (scaled by 0.75)");
+    }
+
+    #[test]
+    fn image_crop_renders_all_four_edges_and_invalid_crops_fall_back_to_full_image() {
+        use std::io::Cursor;
+        let image=image::RgbaImage::from_fn(8,8,|x,y|if x==0||x==7||y==0||y==7 {image::Rgba([0,0,255,255])} else {image::Rgba([255,0,0,255])});
+        let mut bytes=Cursor::new(Vec::new());image::DynamicImage::ImageRgba8(image).write_to(&mut bytes,image::ImageFormat::Png).unwrap();
+        let bytes=bytes.into_inner();
+        let pixel=|crop:Option<[f32;4]>| {
+            let doc=PdfDoc {w:64.,h:64.,scale:1.,pages:vec![PagePaint {size:None,items:vec![Item::Image {bytes:bytes.clone(),x:0.,y:0.,w:64.,h:64.,crop}]}]};
+            let pdf=pureoffice_pdf::Pdf::open(render(&doc).unwrap()).unwrap();let bitmap=pdf.render(0,1.).unwrap();
+            let at=(2*bitmap.width as usize+2)*4;bitmap.rgba[at..at+4].to_vec()
+        };
+        assert_eq!(pixel(Some([0.25,0.25,0.25,0.25])),[255,0,0,255]);
+        assert_eq!(pixel(None),[0,0,255,255]);
+        assert_eq!(pixel(Some([0.8,0.,0.3,0.])),[0,0,255,255]);
+        assert_eq!(pixel(Some([1.,0.25,0.,0.25])),[0,0,255,255]);
     }
 }
