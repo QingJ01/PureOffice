@@ -122,18 +122,9 @@ pub fn build_with_warnings(doc:&Document,setup:&crate::page::PageSetup,pages:&la
         let number = i + 1;
         let mut out = PagePaint::default();
         out.size = Some((page_w * SCALE, page_h * SCALE));
-        let title_blank = setup.title_page && number == 1;
-        if !title_blank {
-            let effective = setup.effective_header_footer(number);
-            let header = effective.header.render(number, total);
-            if !header.is_empty() {
-                out.items.push(Item::Text { x: m.left, y: m.header, w: page.content_w, align: PdfAlign::Left, line: 0., spans: vec![hf_span(&header)] });
-            }
-            let footer = effective.footer.render(number, total);
-            if !footer.is_empty() {
-                out.items.push(Item::Text { x: m.left, y: page_h - m.footer - 12., w: page.content_w, align: PdfAlign::Center, line: 0., spans: vec![hf_span(&footer)] });
-            }
-        }
+        let hf = super::hf::page_layout(setup, number, total, page.section_first, false, false);
+        paint_header_footer(&mut out, &hf.header);
+        paint_header_footer(&mut out, &hf.footer);
         for band in &page.bands {
             for placed in &band.placements {
                 let Some(block) = super::render::find_block(doc, placed.id) else { continue };
@@ -189,6 +180,23 @@ pub fn build_with_warnings(doc:&Document,setup:&crate::page::PageSetup,pages:&la
 /// Header/footer: 10px caption text, the on-screen style.
 fn hf_span(text: &str) -> Span {
     Span { text: text.to_string(), font: doc_font(), size: 10., bold: false, italic: false, color: rgba(Theme::text_caption()), bg: None, underline: false, strike: false }
+}
+
+fn paint_header_footer(out: &mut PagePaint, story: &super::hf::Story) {
+    if !story.visible { return; }
+    for row in &story.rows {
+        for placement in &row.parts {
+            let (x, y) = (story.x + placement.x, story.y + row.y + placement.y);
+            match &placement.content {
+                super::hf::Content::Text { text, .. } => out.items.push(Item::Text {
+                    x, y, w: placement.width, align: PdfAlign::Left, line: placement.height, spans: vec![hf_span(text)],
+                }),
+                super::hf::Content::Image(image) => if let Some(bytes) = image_bytes(&image.src) {
+                    out.items.push(Item::Image { bytes, x, y, w: placement.width, h: placement.height, crop: image.crop });
+                },
+            }
+        }
+    }
 }
 
 /// The document font (`page.font` style token), as a family name.
@@ -479,7 +487,7 @@ mod tests {
             let imported = pureoffice_core::docx::import(&package.write(), &Default::default()).unwrap();
             let mut pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
             let total = pages.len();
-            let (header, footer) = super::super::render::header_footer_lines(&pages.pages[0].setup, 1, total).unwrap();
+            let (header, footer) = super::super::render::header_footer_lines_for_page(&pages.pages[0].setup, 1, total, pages.pages[0].section_first).unwrap();
             assert_eq!(header, vec!["OPEN ODD HEADER"]);
             assert_eq!(footer, vec!["OPEN ODD FOOTER"]);
             let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
@@ -489,10 +497,131 @@ mod tests {
                 assert!(parsed.text(0).contains("OPEN ODD FOOTER"), "titlePg={value}");
             }
             pages.pages[0].setup.title_page = true;
-            assert!(super::super::render::header_footer_lines(&pages.pages[0].setup, 1, total).is_none());
+            let (first_header, first_footer) = super::super::render::header_footer_lines_for_page(&pages.pages[0].setup, 1, total, pages.pages[0].section_first).unwrap();
+            assert_eq!(first_header, vec!["OPEN FIRST HEADER NOT EXPECTED"]);
+            assert!(first_footer.iter().all(String::is_empty));
             let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+            assert_eq!(text_count(&output.pages[0].items, "OPEN FIRST HEADER NOT EXPECTED"), 1);
             assert_eq!(text_count(&output.pages[0].items, "OPEN ODD HEADER"), 0);
             assert_eq!(text_count(&output.pages[0].items, "OPEN ODD FOOTER"), 0);
+            for renderer in [pdf::render, pureoffice_core::pdf_portable::render] {
+                let parsed = pureoffice_pdf::Pdf::open(renderer(&output).unwrap()).unwrap();
+                assert!(parsed.text(0).contains("OPEN FIRST HEADER NOT EXPECTED"), "titlePg={value}");
+                assert!(!parsed.text(0).contains("OPEN ODD FOOTER"), "titlePg={value}");
+            }
+        }
+    }
+
+    #[test]
+    fn qa_title_page_true_renders_explicit_first_header_and_footer_in_writer_and_pdf() {
+        let mut imported = pureoffice_core::docx::import(
+            include_bytes!("../../crates/core/tests/fixtures/qa3354134-inherited-image-titlepg.docx"),
+            &Default::default(),
+        ).unwrap();
+        let pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| {
+            layout::para_lines(&block.text.text, style, width)
+        });
+        let page = &pages.pages[0];
+        assert!(page.setup.title_page);
+        assert!(page.section_first);
+        let (header, footer) = super::super::render::header_footer_lines_for_page(&page.setup, 1, pages.len(), page.section_first).unwrap();
+        assert_eq!(header, vec!["INHERITED FIRST HEADER "]);
+        assert_eq!(footer, vec!["INHERITED FIRST FOOTER "]);
+        let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+        for renderer in [pdf::render, pureoffice_core::pdf_portable::render] {
+            let parsed = pureoffice_pdf::Pdf::open(renderer(&output).unwrap()).unwrap();
+            assert!(parsed.text(0).contains("INHERITED FIRST HEADER"));
+            assert!(parsed.text(0).contains("INHERITED FIRST FOOTER"));
+        }
+        for block in &mut imported.doc.blocks {
+            if let pureoffice_core::model::BlockKind::Section { setup, raw, .. } = &mut block.kind { setup.title_page = false; raw.clear(); }
+        }
+        imported.page.title_page = false;
+        let saved = pureoffice_core::docx::export(&imported.doc, &pureoffice_core::docx::Options { page: Some(&imported.page), ..Default::default() });
+        imported = pureoffice_core::docx::import(&saved.bytes, &Default::default()).unwrap();
+        let first = imported.doc.blocks.iter().find_map(|block| match &block.kind {
+            pureoffice_core::model::BlockKind::Section { setup, .. } => Some(setup), _ => None,
+        }).unwrap();
+        assert!(!first.title_page);
+        assert!(first.header_first.as_ref().is_some_and(|story| story.text.contains("INHERITED FIRST HEADER")));
+        assert!(first.footer_first.as_ref().is_some_and(|story| story.text.contains("INHERITED FIRST FOOTER")));
+        for pass in 0..2 {
+            for block in &mut imported.doc.blocks {
+                if let pureoffice_core::model::BlockKind::Section { setup, raw, .. } = &mut block.kind { setup.title_page = true; raw.clear(); }
+            }
+            imported.page.title_page = true;
+            let saved = pureoffice_core::docx::export(&imported.doc, &pureoffice_core::docx::Options { page: Some(&imported.page), ..Default::default() });
+            imported = pureoffice_core::docx::import(&saved.bytes, &Default::default()).unwrap_or_else(|error| panic!("first story save/reimport pass {pass}: {error}"));
+            let pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+            let page = &pages.pages[0];
+            assert!(page.setup.title_page && page.section_first);
+            let (header, footer) = super::super::render::header_footer_lines_for_page(&page.setup, 1, pages.len(), page.section_first).unwrap();
+            assert!(header.join("\n").contains("INHERITED FIRST HEADER"));
+            assert!(footer.join("\n").contains("INHERITED FIRST FOOTER"));
+        }
+    }
+
+    #[test]
+    fn qa_inherited_header_footer_images_are_painted_in_writer_and_pdf() {
+        let imported = pureoffice_core::docx::import(
+            include_bytes!("../../crates/core/tests/fixtures/qa3354134-inherited-image-titlepg.docx"),
+            &Default::default(),
+        ).unwrap();
+        let pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| {
+            layout::para_lines(&block.text.text, style, width)
+        });
+        let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+        let first = &pages.pages[0];
+        let hf = super::super::hf::page_layout(&first.setup, 1, pages.len(), first.section_first, false, false);
+        let placed_hf_images = hf.header.rows.iter().chain(&hf.footer.rows).flat_map(|row| &row.parts)
+            .filter(|part| matches!(&part.content, super::super::hf::Content::Image(_))).count();
+        assert!(placed_hf_images >= 2, "Writer shared layout omitted inherited H/F image placements: {hf:?}");
+        let pdf_items = count_item(&output.pages[0].items, &|item| matches!(item, super::Item::Image { .. }));
+        assert!(pdf_items >= placed_hf_images, "PDF page items omitted H/F image placements: {pdf_items} < {placed_hf_images}");
+        let bytes = pureoffice_core::pdf_portable::render(&output).unwrap();
+        let rendered = pureoffice_pdf::Pdf::open(bytes).unwrap().render(0, 1.).unwrap();
+        let mut without_hf_images = output.clone();
+        let mut remaining = placed_hf_images;
+        without_hf_images.pages[0].items.retain(|item| {
+            if remaining > 0 && matches!(item, super::Item::Image { .. }) { remaining -= 1; false } else { true }
+        });
+        assert_eq!(remaining, 0, "expected H/F placements are top-level PDF image items");
+        let without = pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(&without_hf_images).unwrap()).unwrap().render(0, 1.).unwrap();
+        assert!(differing_pixels(&rendered.rgba, &without.rgba) > 100, "PDF raster is unchanged after removing H/F image items");
+    }
+
+    #[test]
+    fn qa_hf_pdf_evidence_files_from_docx_recovery_and_pdf_inputs() {
+        let Some(directory) = std::env::var_os("PURE_OFFICE_HF_EVIDENCE_DIR").map(std::path::PathBuf::from) else { return; };
+        std::fs::create_dir_all(&directory).unwrap();
+        let save_pdf = |name: &str, bytes: Vec<u8>| {
+            std::fs::write(directory.join(format!("{name}.pdf")), &bytes).unwrap();
+            let parsed = pureoffice_pdf::Pdf::open(bytes).unwrap();
+            let bitmap = parsed.render(0, 1.).unwrap();
+            image::save_buffer(directory.join(format!("{name}-page-1.png")), &bitmap.rgba, bitmap.width, bitmap.height, image::ColorType::Rgba8).unwrap();
+        };
+        let imported = pureoffice_core::docx::import(
+            include_bytes!("../../crates/core/tests/fixtures/qa3354134-inherited-image-titlepg.docx"), &Default::default(),
+        ).unwrap();
+        let pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+        save_pdf("qa-b1-inherited-image-titlepg-output", pureoffice_core::pdf_portable::render(&build(&imported.doc, &imported.page, &pages, &[]).unwrap()).unwrap());
+
+        let recovery_id = "bf1762a4-041b-484d-ad01-c93a4980496a";
+        let recovery_dir = std::env::temp_dir().join(format!("pureoffice-hf-evidence-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&recovery_dir).unwrap();
+        std::fs::write(recovery_dir.join(format!("{recovery_id}.recovery")), include_bytes!("../../crates/core/tests/fixtures/qa3354134-format3-empty-raw.recovery")).unwrap();
+        let snapshot = pureoffice_core::recovery::read(&recovery_dir, recovery_id).unwrap();
+        let recovered = pureoffice_core::recovery::read_writer(&snapshot).unwrap();
+        let _ = std::fs::remove_dir_all(recovery_dir);
+        let pages = layout::paginate(&recovered.doc, &recovered.page, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+        save_pdf("qa-d-format3-empty-raw-recovery-output", pureoffice_core::pdf_portable::render(&build(&recovered.doc, &recovered.page, &pages, &[]).unwrap()).unwrap());
+
+        if let Some(path) = std::env::var_os("PURE_OFFICE_HF_SOURCE_PDF") {
+            let bytes = std::fs::read(path).unwrap();
+            std::fs::write(directory.join("qa-inherited-saved-input.pdf"), &bytes).unwrap();
+            let parsed = pureoffice_pdf::Pdf::open(bytes).unwrap();
+            let bitmap = parsed.render(0, 1.).unwrap();
+            image::save_buffer(directory.join("qa-inherited-saved-input-page-1.png"), &bitmap.rgba, bitmap.width, bitmap.height, image::ColorType::Rgba8).unwrap();
         }
     }
 
@@ -508,8 +637,9 @@ mod tests {
                 assert_eq!(page.section_id, pages.pages[0].section_id);
                 assert!(page.section_id.is_some());
                 assert!(page.bands.iter().all(|band| band.placements.is_empty()));
+                assert!(!page.section_first, "footnote-only continuation is not a new section first page");
                 assert!(!page.notes.is_empty());
-                let (header, footer) = super::super::render::header_footer_lines(&page.setup, index + 1, pages.len()).unwrap();
+                let (header, footer) = super::super::render::header_footer_lines_for_page(&page.setup, index + 1, pages.len(), page.section_first).unwrap();
                 assert_eq!(header, vec![format!("{expected} HEADER")]);
                 assert_eq!(footer, vec![format!("{expected} FOOTER")]);
             }
@@ -597,8 +727,8 @@ mod tests {
         custom_setup.even_odd = true;
         custom_setup.header.text = "ODD HEADER".into();
         custom_setup.header_even.text = "EVEN HEADER".into();
-        custom_setup.footer = crate::page::HeaderFooter { text: "ODD FOOTER".into(), page_number: true, align: "center".into() };
-        custom_setup.footer_even = crate::page::HeaderFooter { text: "EVEN FOOTER".into(), page_number: true, align: "center".into() };
+        custom_setup.footer = crate::page::HeaderFooter { text: "ODD FOOTER".into(), page_number: true, align: "center".into(), ..Default::default() };
+        custom_setup.footer_even = crate::page::HeaderFooter { text: "EVEN FOOTER".into(), page_number: true, align: "center".into(), ..Default::default() };
         let custom = crate::model::Block::new(
             crate::model::BlockKind::Section { setup: Box::new(custom_setup), raw: String::new(), source_hf_refs: None },
             Default::default(),

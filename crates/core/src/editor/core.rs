@@ -438,6 +438,8 @@ pub enum HeaderFooterSlot {
     HeaderEven,
     Footer,
     FooterEven,
+    HeaderFirst,
+    FooterFirst,
 }
 
 #[derive(Clone)]
@@ -623,7 +625,7 @@ impl Core {
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::HeaderFooter); return false; }
         if text.is_empty() || self.header_footer_text_for(section, slot).is_none() { return false; }
         self.checkpoint(EditKind::HeaderFooterInsert(slot, section));
-        self.header_footer_text_for_mut(section, slot).unwrap().push_str(text);
+        self.header_footer_for_mut(section, slot).unwrap().text.push_str(text);
         true
     }
 
@@ -635,7 +637,13 @@ impl Core {
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::HeaderFooter); return false; }
         if self.header_footer_text_for(section, slot).is_none_or(str::is_empty) { return false; }
         self.checkpoint(EditKind::HeaderFooterDelete(slot, section));
-        self.header_footer_text_for_mut(section, slot).unwrap().pop().is_some()
+        let hf = self.header_footer_for_mut(section, slot).unwrap();
+        let deleted = hf.text.pop().is_some();
+        if deleted {
+            let len = hf.text.len();
+            for image in &mut hf.images { image.offset = image.offset.min(len); }
+        }
+        deleted
     }
 
     pub fn header_footer_text_for(&self, section: Option<BlockId>, slot: HeaderFooterSlot) -> Option<&str> {
@@ -647,6 +655,8 @@ impl Core {
             HeaderFooterSlot::HeaderEven => &setup.header_even.text,
             HeaderFooterSlot::Footer => &setup.footer.text,
             HeaderFooterSlot::FooterEven => &setup.footer_even.text,
+            HeaderFooterSlot::HeaderFirst => setup.header_first.as_ref().map_or("", |hf| hf.text.as_str()),
+            HeaderFooterSlot::FooterFirst => setup.footer_first.as_ref().map_or("", |hf| hf.text.as_str()),
         })
     }
 
@@ -655,11 +665,13 @@ impl Core {
         if self.header_footer_text_for(section, slot).is_none_or(|current| current == text) { return false; }
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
-        *self.header_footer_text_for_mut(section, slot).unwrap() = text.to_string();
+        let hf = self.header_footer_for_mut(section, slot).unwrap();
+        hf.text = text.to_string();
+        for image in &mut hf.images { image.offset = image.offset.min(hf.text.len()); }
         true
     }
 
-    fn header_footer_text_for_mut(&mut self, section: Option<BlockId>, slot: HeaderFooterSlot) -> Option<&mut String> {
+    fn header_footer_for_mut(&mut self, section: Option<BlockId>, slot: HeaderFooterSlot) -> Option<&mut crate::page::HeaderFooter> {
         let setup = if let Some(id) = section {
             let block = self.block_mut(id)?;
             match &mut block.kind {
@@ -668,10 +680,12 @@ impl Core {
             }
         } else { &mut self.page_state.setup };
         match slot {
-            HeaderFooterSlot::Header => Some(&mut setup.header.text),
-            HeaderFooterSlot::HeaderEven => Some(&mut setup.header_even.text),
-            HeaderFooterSlot::Footer => Some(&mut setup.footer.text),
-            HeaderFooterSlot::FooterEven => Some(&mut setup.footer_even.text),
+            HeaderFooterSlot::Header => Some(&mut setup.header),
+            HeaderFooterSlot::HeaderEven => Some(&mut setup.header_even),
+            HeaderFooterSlot::Footer => Some(&mut setup.footer),
+            HeaderFooterSlot::FooterEven => Some(&mut setup.footer_even),
+            HeaderFooterSlot::HeaderFirst => Some(setup.header_first.get_or_insert_with(Default::default)),
+            HeaderFooterSlot::FooterFirst => Some(setup.footer_first.get_or_insert_with(Default::default)),
         }
     }
 

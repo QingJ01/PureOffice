@@ -120,11 +120,13 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     let any = |rng: &mut Rng| rng.pick(&us).id;
     match rng.below(32) {
         31 => {
-            let slot = match rng.below(4) {
+            let slot = match rng.below(6) {
                 0 => HeaderFooterSlot::Header,
                 1 => HeaderFooterSlot::HeaderEven,
                 2 => HeaderFooterSlot::Footer,
-                _ => HeaderFooterSlot::FooterEven,
+                3 => HeaderFooterSlot::FooterEven,
+                4 => HeaderFooterSlot::HeaderFirst,
+                _ => HeaderFooterSlot::FooterFirst,
             };
             if rng.chance(50) {
                 let text = if rng.chance(10) { "" } else { *rng.pick(TEXTS) };

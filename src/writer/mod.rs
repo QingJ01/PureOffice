@@ -12,6 +12,7 @@ pub mod dialogs;
 mod docview;
 pub(crate) mod equations;
 pub(crate) mod images; // M4-equation (task-19): KaTeX geometry + paint
+mod hf;
 pub mod notes; // task-30: 脚注/尾注 markers + page rail
 pub mod layout;
 pub mod pdf;
@@ -620,12 +621,11 @@ impl WriterView {
         }
         let (page_ix, in_page, page_geometry) = hit?;
         let setup = &page_geometry.setup;
-        let (_, page_h) = setup.size_px();
         let m = setup.margins;
-        let effective = setup.effective_header_footer(page_ix + 1);
-        let header_end = (m.top.max(m.header + (effective.header.line_count() as f32 - 1.) * 14.) + 14.) * zoom;
-        let footer_start = (page_h - m.footer - 6. - (effective.footer.line_count() as f32 - 1.) * 14.) * zoom;
+        let bands = hf::page_layout(setup, page_ix + 1, self.pages.len(), page_geometry.section_first, false, false);
         let x = f32::from(point.x);
+        let header_end = (m.top.max(bands.header.y + bands.header.height)) * zoom;
+        let footer_start = (bands.footer.y - 6.) * zoom;
         if in_page <= header_end && x > (m.left * zoom) * 0.4 {
             return Some((page_ix, false));
         }
@@ -641,12 +641,14 @@ impl WriterView {
         self.core.break_coalescing();
         let rendered = self.pages.pages.get(page);
         let section_id = rendered.and_then(|page| page.section_id);
-        let even = rendered.is_some_and(|page_state| page_state.setup.effective_header_footer(page + 1).even);
-        let slot = match (footer, even) {
-            (false, false) => crate::editor::core::HeaderFooterSlot::Header,
-            (false, true) => crate::editor::core::HeaderFooterSlot::HeaderEven,
-            (true, false) => crate::editor::core::HeaderFooterSlot::Footer,
-            (true, true) => crate::editor::core::HeaderFooterSlot::FooterEven,
+        let effective = rendered.map(|page_state| page_state.setup.effective_header_footer_for_page(page + 1, page_state.section_first));
+        let slot = match (footer, effective.map(|state| state.first), effective.map(|state| state.even)) {
+            (false, Some(true), _) => crate::editor::core::HeaderFooterSlot::HeaderFirst,
+            (true, Some(true), _) => crate::editor::core::HeaderFooterSlot::FooterFirst,
+            (false, _, Some(true)) => crate::editor::core::HeaderFooterSlot::HeaderEven,
+            (true, _, Some(true)) => crate::editor::core::HeaderFooterSlot::FooterEven,
+            (false, _, _) => crate::editor::core::HeaderFooterSlot::Header,
+            (true, _, _) => crate::editor::core::HeaderFooterSlot::Footer,
         };
         self.hf_edit = Some(HfEdit { page, footer, section_id, slot });
         self.dragging = false;
@@ -1670,8 +1672,10 @@ impl WriterView {
             None => self.page_setup().clone(),
         };
         let page_number = self.hf_edit.map(|edit| edit.page + 1).unwrap_or(1);
-        let even = setup.effective_header_footer(page_number).even;
-        if even { setup.footer_even.page_number = !setup.footer_even.page_number; }
+        let first_page = self.hf_edit.and_then(|edit| self.pages.pages.get(edit.page)).map_or(page_number == 1, |page| page.section_first);
+        let effective = setup.effective_header_footer_for_page(page_number, first_page);
+        if effective.first { let footer = setup.footer_first.get_or_insert_with(Default::default); footer.page_number = !footer.page_number; }
+        else if effective.even { setup.footer_even.page_number = !setup.footer_even.page_number; }
         else { setup.footer.page_number = !setup.footer.page_number; }
         let changed = if let Some(id) = section_id { self.core.set_section_page(id, setup) } else { self.core.set_page_state(setup) };
         if changed {
@@ -3139,8 +3143,8 @@ mod ime_tests {
     fn precise_page_setup() -> PageSetup {
         let mut setup = PageSetup::default();
         setup.margins = Margins { top: 120., bottom: 83.75, left: 91.25, right: 107.5, header: 52.125, footer: 61.375 };
-        setup.header = HeaderFooter { text: "Header with page number".into(), page_number: true, align: "legacy-header-align".into() };
-        setup.footer = HeaderFooter { text: " \t ".into(), page_number: false, align: "legacy-footer-align".into() };
+        setup.header = HeaderFooter { text: "Header with page number".into(), page_number: true, align: "legacy-header-align".into(), ..Default::default() };
+        setup.footer = HeaderFooter { text: " \t ".into(), page_number: false, align: "legacy-footer-align".into(), ..Default::default() };
         setup
     }
 
@@ -4608,6 +4612,25 @@ mod ime_tests {
     }
 
     #[gpui::test]
+    fn writer_blank_first_header_edit_keeps_placeholder_and_slot(cx: &mut TestAppContext) {
+        let mut setup = PageSetup::default();
+        setup.title_page = true;
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(Document { blocks: vec![Block::text("Body")], ..Default::default() }, None, setup, window, cx));
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.repaginate(window);
+            let page = &view.pages.pages[0];
+            assert!(page.section_first);
+            assert!(page.setup.effective_header_footer_for_page(1, page.section_first).first);
+            let geometry = super::hf::page_layout(&page.setup, 1, view.pages.len(), page.section_first, true, false);
+            assert!(geometry.header.visible);
+            assert!(geometry.header.rows[0].parts.iter().any(|part| matches!(&part.content, super::hf::Content::Text { text, placeholder: true } if text == "页眉…")));
+            view.start_hf_edit(0, false, cx);
+            assert_eq!(view.hf_edit.unwrap().slot, crate::editor::core::HeaderFooterSlot::HeaderFirst);
+            assert!(view.hf_edit.is_some(), "starting a blank first-story edit must retain Writer focus state");
+        }));
+    }
+
+    #[gpui::test]
     fn writer_footnote_continuation_header_edit_targets_reference_section(cx: &mut TestAppContext) {
         let mut opening_setup = PageSetup::default();
         opening_setup.header.text = "Opening header".into();
@@ -4652,7 +4675,7 @@ mod ime_tests {
             assert_eq!(page.section_id, Some(section));
             assert!(page.bands.iter().all(|band| band.placements.is_empty()));
             assert!(!page.notes.is_empty());
-            let (header, footer) = super::render::header_footer_lines(&page.setup, 2, view.pages.len()).unwrap();
+            let (header, footer) = super::render::header_footer_lines_for_page(&page.setup, 2, view.pages.len(), page.section_first).unwrap();
             assert_eq!(header, vec!["OPEN EVEN HEADER"]);
             assert_eq!(footer, vec!["OPEN EVEN FOOTER"]);
             view.start_hf_edit(1, false, cx);

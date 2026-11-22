@@ -90,6 +90,43 @@ mod tests {
         source
     }
 
+    fn first_slots_source(slots: &[Option<char>]) -> Package {
+        let mut source=Package::read(&super::super::export(&Document::default(),&Options::default()).bytes).unwrap();
+        let mut rels=source.rels("word/document.xml");
+        let mut xml=String::from(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#);
+        let mut created=std::collections::HashSet::new();
+        for (index,slot) in slots.iter().enumerate() {
+            let refs=if let Some(name)=slot {
+                let header_id=format!("firstHeader{name}");
+                let footer_id=format!("firstFooter{name}");
+                if created.insert(*name) {
+                    for (kind,id,part,tag,text) in [
+                        ("header",header_id.as_str(),format!("word/first-header-{name}.xml"),"hdr",format!("{name} FIRST HEADER")),
+                        ("footer",footer_id.as_str(),format!("word/first-footer-{name}.xml"),"ftr",format!("{name} FIRST FOOTER")),
+                    ] {
+                        source.put(&part,format!(r#"<w:{tag} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:{tag}>"#),Some(if kind=="header" { "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml" } else { "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml" }));
+                        rels.push(Rel { id:id.into(),kind:format!("{}/{kind}",pureoffice_opc::REL),target:part,external:false });
+                    }
+                }
+                format!(r#"<w:headerReference w:type="first" r:id="{header_id}"/><w:footerReference w:type="first" r:id="{footer_id}"/>"#)
+            } else { String::new() };
+            xml.push_str(&format!(r#"<w:p><w:pPr><w:sectPr>{refs}<w:titlePg/></w:sectPr></w:pPr><w:r><w:t>Section {index}</w:t></w:r></w:p>"#));
+        }
+        xml.push_str("<w:sectPr/></w:body></w:document>");
+        source.put("word/document.xml",xml,None);
+        source.set_rels("word/document.xml",&rels);
+        source
+    }
+
+    fn legacy_writer_snapshot(doc:&Document,page:&crate::page::PageSetup,source:&Package)->Vec<u8> {
+        let bytes=crate::recovery::writer_snapshot(doc,page,Some(source)).unwrap();
+        let mut pkg=Package::read(&bytes).unwrap();
+        let mut meta:serde_json::Value=serde_json::from_slice(pkg.get("writer-recovery.json").unwrap()).unwrap();
+        meta["version"]=serde_json::json!(1);
+        pkg.put("writer-recovery.json",serde_json::to_vec(&meta).unwrap(),Some("application/json"));
+        pkg.write()
+    }
+
     #[test]
     fn untouched_sections_preserve_inherited_rich_and_first_headers() {
         let source=section_source(true);
@@ -114,6 +151,48 @@ mod tests {
         let inherited=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None }).nth(1).unwrap();
         assert_eq!(inherited.header.text,"RICH HEADER");
         assert_eq!(inherited.footer.text,"RICH FOOTER");
+    }
+
+    #[test]
+    fn absent_first_stories_break_predecessor_inheritance_in_both_export_modes() {
+        let mut source=section_source(true);
+        let xml=source.text("word/document.xml").unwrap().replace(
+            "<w:headerReference w:type=\"first\" r:id=\"rich\"/>",
+            "<w:headerReference w:type=\"first\" r:id=\"rich\"/><w:footerReference w:type=\"first\" r:id=\"footer\"/>",
+        );
+        source.put("word/document.xml",xml,None);
+        let mut imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        if let Some(setup)=imported.doc.blocks.iter_mut().filter_map(|block| match &mut block.kind {
+            crate::model::BlockKind::Section { setup,.. } => Some(setup), _ => None,
+        }).nth(1) { setup.header_first=None; setup.footer_first=None; }
+        let sections:Vec<_>=imported.doc.blocks.iter().filter_map(|block| match &block.kind {
+            crate::model::BlockKind::Section { setup,.. } => Some(setup), _ => None,
+        }).collect();
+        assert!(sections[0].header_first.as_ref().is_some_and(|story| story.text=="RICH HEADER"));
+        assert!(sections[0].footer_first.as_ref().is_some_and(|story| story.text=="RICH FOOTER"));
+        assert!(sections[1].title_page);
+        assert!(sections[1].header_first.is_none());
+        assert!(sections[1].footer_first.is_none());
+
+        for preserving in [false,true] {
+            let opts=Options { page:Some(&imported.page),..Default::default() };
+            let saved=if preserving { export_preserving(&imported.doc,&opts,Some(&source),FileKind::Docx).unwrap() }
+                else { super::super::export(&imported.doc,&opts) };
+            let package=Package::read(&saved.bytes).unwrap();
+            let refs=super::super::import::section_header_footer_refs(&package);
+            for slot in [4,5] {
+                let id=refs[1].1[slot].as_ref().expect("blank ref must break first-story inheritance");
+                let part=&package.target("word/document.xml",id).unwrap().target;
+                let xml=package.text(part).unwrap();
+                assert!(!xml.contains("RICH"),"downstream first slot must be empty, not inherited: {xml}");
+            }
+            let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+            let downstream=reopened.doc.blocks.iter().filter_map(|block| match &block.kind {
+                crate::model::BlockKind::Section { setup,.. } => Some(setup), _ => None,
+            }).nth(1).unwrap();
+            assert!(downstream.header_first.as_ref().is_some_and(crate::page::HeaderFooter::is_empty));
+            assert!(downstream.footer_first.as_ref().is_some_and(crate::page::HeaderFooter::is_empty));
+        }
     }
 
     #[test]
@@ -278,6 +357,90 @@ mod tests {
     }
 
     #[test]
+    fn legacy_nonempty_raw_snapshots_hydrate_first_stories_by_refs_or_raw_consensus() {
+        let mut source=section_source(true);
+        let xml=source.text("word/document.xml").unwrap().replace(
+            "<w:headerReference w:type=\"first\" r:id=\"rich\"/>",
+            "<w:headerReference w:type=\"first\" r:id=\"rich\"/><w:footerReference w:type=\"first\" r:id=\"footer\"/>",
+        );
+        source.put("word/document.xml",xml,None);
+        let source_refs=super::super::import::section_header_footer_refs(&source);
+        for keep_refs in [true,false] {
+            let imported=super::super::import(&source.write(),&Default::default()).unwrap();
+            let mut doc=imported.doc.clone();
+            for block in &mut doc.blocks {
+                if let crate::model::BlockKind::Section { setup,source_hf_refs,.. }=&mut block.kind {
+                    setup.header_first=None;
+                    setup.footer_first=None;
+                    if !keep_refs { *source_hf_refs=None; }
+                }
+            }
+            let mut page=imported.page.clone();
+            page.header_first=None;
+            page.footer_first=None;
+            let bytes=legacy_writer_snapshot(&doc,&page,&source);
+            let snapshot=Package::read(&bytes).unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(snapshot.get("writer-recovery.json").unwrap()).unwrap()["version"],1);
+            assert!(!snapshot.text("document.xml").unwrap().contains("header-first="));
+            assert!(!snapshot.text("document.xml").unwrap().contains("footer-first="));
+            let recovered=crate::recovery::read_writer(&bytes).unwrap();
+            let first=recovered.doc.blocks.iter().find_map(|block|match &block.kind {
+                crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None,
+            }).unwrap();
+            assert_eq!(first.header_first.as_ref().unwrap().text,"RICH HEADER");
+            assert_eq!(first.footer_first.as_ref().unwrap().text,"RICH FOOTER");
+            let saved=export_preserving(&recovered.doc,&Options { page:Some(&recovered.page),..Default::default() },recovered.source.as_ref(),FileKind::Docx).unwrap();
+            let output=Package::read(&saved.bytes).unwrap();
+            let refs=super::super::import::section_header_footer_refs(&output);
+            assert_eq!(refs[0].1[4],source_refs[0].1[4]);
+            assert_eq!(refs[0].1[5],source_refs[0].1[5]);
+            for slot in [4,5] {
+                let part=output.target("word/document.xml",refs[0].1[slot].as_ref().unwrap()).unwrap().target;
+                let source_part=source.target("word/document.xml",source_refs[0].1[slot].as_ref().unwrap()).unwrap().target;
+                assert_eq!(output.get(&part),source.get(&source_part),"source first story must remain byte-identical");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_empty_raw_a_b_a_first_slots_remain_unresolved_and_modern_none_stays_blank() {
+        let source=first_slots_source(&[Some('A'),Some('B'),Some('A')]);
+        let imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        let mut legacy=imported.doc.clone();
+        for block in &mut legacy.blocks {
+            if let crate::model::BlockKind::Section { setup,raw,source_hf_refs }=&mut block.kind {
+                setup.header_first=None;
+                setup.footer_first=None;
+                raw.clear();
+                *source_hf_refs=None;
+            }
+        }
+        let mut old_page=imported.page.clone();
+        old_page.header_first=None;
+        old_page.footer_first=None;
+        let old=legacy_writer_snapshot(&legacy,&old_page,&source);
+        let recovered=crate::recovery::read_writer(&old).unwrap();
+        assert!(recovered.doc.blocks.iter().filter_map(|block|match &block.kind {
+            crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None,
+        }).all(|setup|setup.header_first.is_none()&&setup.footer_first.is_none()),"ambiguous A/B/A source refs must not be selected positionally");
+        assert!(recovered.page.header_first.is_none()&&recovered.page.footer_first.is_none());
+
+        let mut modern=imported.doc.clone();
+        for block in &mut modern.blocks {
+            if let crate::model::BlockKind::Section { setup,.. }=&mut block.kind { setup.header_first=None; setup.footer_first=None; }
+        }
+        let mut modern_page=imported.page.clone();
+        modern_page.header_first=None;
+        modern_page.footer_first=None;
+        let bytes=crate::recovery::writer_snapshot(&modern,&modern_page,Some(&source)).unwrap();
+        let restored=crate::recovery::read_writer(&bytes).unwrap();
+        assert!(restored.doc.blocks.iter().filter_map(|block|match &block.kind {
+            crate::model::BlockKind::Section { setup,.. }=>Some(setup),_=>None,
+        }).all(|setup|setup.header_first.is_none()&&setup.footer_first.is_none()),"versioned modern None must not be rehydrated");
+        assert!(restored.page.header_first.is_none()&&restored.page.footer_first.is_none());
+    }
+
+    #[test]
     fn legacy_recovery_keeps_shared_first_slots_when_default_slots_differ() {
         for shared_parts in [true,false] {
             let mut source=section_source(true);
@@ -317,10 +480,187 @@ mod tests {
             }
             for path in ["word/rich.xml","word/rich-footer.xml","word/media/header.png","word/_rels/rich.xml.rels"] { assert_eq!(package.get(path),source.get(path),"{path}"); }
             let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
-            let before:Vec<_>=recovered.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some((&setup.header,&setup.footer)),_=>None }).collect();
-            let after:Vec<_>=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some((&setup.header,&setup.footer)),_=>None }).collect();
+            let story = |hf: &crate::page::HeaderFooter| (hf.text.clone(), hf.page_number, hf.align.clone(), hf.images.iter().map(|image| {
+                // The legacy VML source has no modeled extent; export/reimport uses its 24×24 fallback.
+                (image.offset, image.src.clone(), image.width.unwrap_or(24.), image.height.unwrap_or(24.), image.crop)
+            }).collect::<Vec<_>>());
+            let before:Vec<_>=recovered.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some((story(&setup.header),story(&setup.footer))),_=>None }).collect();
+            let after:Vec<_>=reopened.doc.blocks.iter().filter_map(|b|match &b.kind { crate::model::BlockKind::Section { setup,.. }=>Some((story(&setup.header),story(&setup.footer))),_=>None }).collect();
             assert_eq!(after,before,"ambiguous defaults must still come from their own modeled content");
         }
+    }
+
+    #[test]
+    fn authentic_format3_empty_raw_recovery_reuses_only_agreed_first_references() {
+        let id = "bf1762a4-041b-484d-ad01-c93a4980496a";
+        let dir = std::env::temp_dir().join(format!("pureoffice-format3-first-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{id}.recovery")), include_bytes!("../../tests/fixtures/qa3354134-format3-empty-raw.recovery")).unwrap();
+        let snapshot = crate::recovery::read(&dir, id).unwrap();
+        let mut recovered = crate::recovery::read_writer(&snapshot).unwrap();
+        let source = recovered.source.as_ref().unwrap();
+        for block in &mut recovered.doc.blocks {
+            if let crate::model::BlockKind::Section { setup,.. }=&mut block.kind { setup.header.text="EDITED DEFAULT".into(); }
+        }
+        let recovered_first = recovered.doc.blocks.iter().find_map(|block| match &block.kind {
+            crate::model::BlockKind::Section { setup, .. } => setup.header_first.as_ref(), _ => None,
+        }).unwrap();
+        assert!(recovered_first.text.contains("FIRST"), "recovery display must restore agreed first story content");
+        assert!(recovered.page.header_first.as_ref().is_some_and(|story| story.text.contains("FIRST")));
+        let source_refs = super::super::import::section_header_footer_refs(source);
+        let agreed = [source_refs[0].1[4].clone(), source_refs[0].1[5].clone()];
+        assert!(agreed.iter().all(Option::is_some));
+        assert!(source_refs.iter().all(|(_, refs)| refs[4] == agreed[0] && refs[5] == agreed[1]));
+
+        let saved = export_preserving(&recovered.doc, &Options { page: Some(&recovered.page), ..Default::default() }, Some(source), FileKind::Docx).unwrap();
+        let output = Package::read(&saved.bytes).unwrap();
+        let output_refs = super::super::import::section_header_footer_refs(&output);
+        for (_, refs) in &output_refs {
+            assert_eq!(refs[4], agreed[0], "unchanged recovered first header must retain its exact source reference");
+            assert_eq!(refs[5], agreed[1], "unchanged recovered first footer must retain its exact source reference");
+        }
+        for (slot, id) in [(4, output_refs[0].1[4].as_ref().unwrap()), (5, output_refs[0].1[5].as_ref().unwrap())] {
+            let source_part = &source.target("word/document.xml", id).unwrap().target;
+            let part = &output.target("word/document.xml", id).unwrap().target;
+            assert!(output.text(part).unwrap().contains("FIRST"), "referenced first story {slot} must remain nonempty: {part}");
+            assert_eq!(output.get(part), source.get(source_part), "recovered unchanged story must preserve its source part bytes");
+            let rels = pureoffice_opc::rels_name(source_part);
+            assert_eq!(output.get(&rels), source.get(&rels), "first-story image relationships must be byte-preserved");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        let original_header = agreed[0].as_ref().unwrap();
+        let mut edited = recovered.doc.clone();
+        let section = edited.blocks.iter_mut().find_map(|block| match &mut block.kind {
+            crate::model::BlockKind::Section { setup,.. } => Some(setup), _ => None,
+        }).unwrap();
+        section.header_first.as_mut().unwrap().text.push_str(" EDITED FIRST");
+        let edited_saved = export_preserving(&edited, &Options { page: Some(&recovered.page), ..Default::default() }, Some(source), FileKind::Docx).unwrap();
+        let edited_pkg = Package::read(&edited_saved.bytes).unwrap();
+        let edited_refs = super::super::import::section_header_footer_refs(&edited_pkg);
+        assert_ne!(edited_refs[0].1[4].as_ref(), Some(original_header), "edited first story must not reuse its original reference");
+        let edited_part = &edited_pkg.target("word/document.xml", edited_refs[0].1[4].as_ref().unwrap()).unwrap().target;
+        assert!(edited_pkg.text(edited_part).unwrap().contains("EDITED FIRST"));
+        let original_part = source.target("word/document.xml", original_header).unwrap().target;
+        assert_eq!(source.get(&original_part), output.get(&original_part));
+
+        let mut cleared = recovered.doc.clone();
+        let section = cleared.blocks.iter_mut().find_map(|block| match &mut block.kind {
+            crate::model::BlockKind::Section { setup,.. } => Some(setup), _ => None,
+        }).unwrap();
+        section.header_first = Some(crate::page::HeaderFooter::default());
+        let cleared_saved = export_preserving(&cleared, &Options { page: Some(&recovered.page), ..Default::default() }, Some(source), FileKind::Docx).unwrap();
+        let cleared_pkg = Package::read(&cleared_saved.bytes).unwrap();
+        let cleared_refs = super::super::import::section_header_footer_refs(&cleared_pkg);
+        assert_ne!(cleared_refs[0].1[4].as_ref(), Some(original_header), "explicitly cleared first story must not reuse its original reference");
+        let cleared_part = &cleared_pkg.target("word/document.xml", cleared_refs[0].1[4].as_ref().unwrap()).unwrap().target;
+        assert!(!cleared_pkg.text(cleared_part).unwrap().contains("FIRST"));
+    }
+
+    #[test]
+    fn empty_raw_ambiguous_first_slots_follow_reordered_and_deleted_model_sections() {
+        let source=first_slots_source(&[Some('A'),Some('B'),Some('A')]);
+        let imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        let source_refs=super::super::import::section_header_footer_refs(&source);
+        let source_a=source_refs[0].1[4].clone().unwrap();
+        let source_b=source_refs[1].1[4].clone().unwrap();
+        let mut legacy=imported.doc.clone();
+        legacy.blocks.retain(|block| matches!(&block.kind,crate::model::BlockKind::Section { .. }));
+        for block in &mut legacy.blocks {
+            if let crate::model::BlockKind::Section { raw,source_hf_refs,.. }=&mut block.kind { raw.clear(); *source_hf_refs=None; }
+        }
+        let snapshot=crate::recovery::writer_snapshot(&legacy,&imported.page,Some(&source)).unwrap();
+        let recovered=crate::recovery::read_writer(&snapshot).unwrap();
+        let names:Vec<_>=recovered.doc.blocks.iter().filter_map(|block| match &block.kind {
+            crate::model::BlockKind::Section { setup,.. } => Some(setup.header_first.as_ref().unwrap().text.clone()), _ => None,
+        }).collect();
+        assert_eq!(names,["A FIRST HEADER","B FIRST HEADER","A FIRST HEADER"]);
+        let mut blocks=recovered.doc.blocks.clone();
+        blocks.swap(0,1);
+        blocks.pop();
+        let mut reordered=recovered.doc.clone();
+        reordered.blocks=blocks;
+        let saved=export_preserving(&reordered,&Options { page:Some(&recovered.page),..Default::default() },recovered.source.as_ref(),FileKind::Docx).unwrap();
+        let output=Package::read(&saved.bytes).unwrap();
+        let output_refs=super::super::import::section_header_footer_refs(&output);
+        assert_ne!(output_refs[0].1[4].as_ref(),Some(&source_b),"ambiguous recovery must not select source parts positionally");
+        assert_ne!(output_refs[1].1[4].as_ref(),Some(&source_a),"ambiguous recovery must not reuse a deleted section's source part");
+        let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+        let names:Vec<_>=reopened.doc.blocks.iter().filter_map(|block| match &block.kind {
+            crate::model::BlockKind::Section { setup,.. } => Some(setup.header_first.as_ref().unwrap().text.clone()), _ => None,
+        }).collect();
+        assert_eq!(names,["B FIRST HEADER","A FIRST HEADER"]);
+    }
+
+    #[test]
+    fn empty_raw_agreed_empty_first_slots_stay_unreferenced() {
+        let source=first_slots_source(&[None,None]);
+        let imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        let mut legacy=imported.doc.clone();
+        legacy.blocks.retain(|block| matches!(&block.kind,crate::model::BlockKind::Section { .. }));
+        for block in &mut legacy.blocks {
+            if let crate::model::BlockKind::Section { raw,source_hf_refs,.. }=&mut block.kind { raw.clear(); *source_hf_refs=None; }
+        }
+        let snapshot=crate::recovery::writer_snapshot(&legacy,&imported.page,Some(&source)).unwrap();
+        let recovered=crate::recovery::read_writer(&snapshot).unwrap();
+        assert!(recovered.doc.blocks.iter().all(|block| matches!(&block.kind,crate::model::BlockKind::Section { setup,.. } if setup.header_first.is_none() && setup.footer_first.is_none())));
+        let saved=export_preserving(&recovered.doc,&Options { page:Some(&recovered.page),..Default::default() },recovered.source.as_ref(),FileKind::Docx).unwrap();
+        let output=Package::read(&saved.bytes).unwrap();
+        assert!(super::super::import::section_header_footer_refs(&output).iter().all(|(_,refs)| refs[4].is_none() && refs[5].is_none()));
+    }
+
+    #[test]
+    fn edited_header_footer_page_numbers_keep_part_local_images_and_single_text_copy() {
+        let mut source = Package::read(include_bytes!("../../tests/fixtures/qa3354134-inherited-image-titlepg.docx")).unwrap();
+        let source_refs = super::super::import::section_header_footer_refs(&source);
+        let header_part = source.target("word/document.xml", source_refs[0].1[0].as_ref().unwrap()).unwrap().target;
+        let header_xml = source.text(&header_part).unwrap().replace("<a:stretch>", "<a:srcRect l=\"12345\" t=\"25000\" r=\"5000\" b=\"1000\"/><a:stretch>");
+        source.put(&header_part, header_xml, None);
+        let source_header_image = source.get("word/media/qa-logo.png").unwrap().to_vec();
+        let (_, source_footer_image) = super::super::decode_inline_image("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==").unwrap();
+        assert_ne!(source_header_image, source_footer_image);
+        source.put("word/media/footer-qa.png", source_footer_image.clone(), Some("image/png"));
+        source.set_rels("word/footer1.xml", &[Rel { id: "rIdImage".into(), kind: format!("{}/image", pureoffice_opc::REL), target: "word/media/footer-qa.png".into(), external: false }]);
+
+        let imported = super::super::import(&source.write(), &Default::default()).unwrap();
+        let initial_setup = imported.doc.blocks.iter().find_map(|block| match &block.kind { crate::model::BlockKind::Section { setup, .. } => Some(setup), _ => None }).unwrap();
+        assert_eq!(initial_setup.header.images.len(), 1);
+        assert_eq!(initial_setup.footer.images.len(), 1);
+        assert!(initial_setup.header.images[0].width.is_some() && initial_setup.header.images[0].height.is_some(), "source header provides explicit extents");
+        assert_eq!(initial_setup.header.images[0].crop, Some([0.12345, 0.25, 0.05, 0.01]));
+        assert_eq!(super::super::decode_inline_image(&initial_setup.header.images[0].src).unwrap().1, source_header_image);
+        assert_eq!(super::super::decode_inline_image(&initial_setup.footer.images[0].src).unwrap().1, source_footer_image);
+        let page = imported.page.clone();
+        let mut core = crate::editor::core::Core::with_page_state(imported.doc, page.clone());
+        let section_id = core.doc.blocks.iter().find_map(|block| matches!(&block.kind, crate::model::BlockKind::Section { .. }).then_some(block.id)).unwrap();
+        use crate::editor::core::HeaderFooterSlot;
+        assert!(core.set_header_footer_text_for(Some(section_id), HeaderFooterSlot::Header, "INHERITED DEFAULT HEADER EDITED HEADER"));
+        assert!(core.set_header_footer_text_for(Some(section_id), HeaderFooterSlot::Footer, "INHERITED DEFAULT FOOTER EDITED FOOTER"));
+        let mut setup = core.section_setup(section_id).unwrap();
+        setup.header.page_number = true;
+        setup.footer.page_number = true;
+        assert!(core.set_section_page(section_id, setup));
+        let saved = export_preserving(&core.doc, &Options { page: Some(&page), ..Default::default() }, Some(&source), FileKind::Docx).unwrap();
+        assert_eq!(saved.missing, 0, "{:?}", saved.warnings);
+        let output = Package::read(&saved.bytes).unwrap();
+        let refs = super::super::import::section_header_footer_refs(&output);
+        for (kind, slot, marker, original_text, image) in [
+            ("header", 0, "EDITED HEADER", "INHERITED DEFAULT HEADER", source_header_image),
+            ("footer", 1, "EDITED FOOTER", "INHERITED DEFAULT FOOTER", source_footer_image),
+        ] {
+            let id = refs[0].1[slot].as_ref().unwrap();
+            let relation = output.target("word/document.xml", id).unwrap();
+            let part = &relation.target;
+            let xml = output.text(part).unwrap();
+            assert_eq!(xml.matches(marker).count(), 1, "edited text must occur once in {part}");
+            assert_eq!(xml.matches(original_text).count(), 1, "source text must not be duplicated in {part}");
+            assert!(xml.contains("a:blip"), "the edited {kind} must retain its inline image: {xml}");
+            let image_rel = output.rels(part).into_iter().find(|rel| rel.short_kind() == "image").expect("header/footer-local image relationship");
+            assert_eq!(output.get(&image_rel.target).unwrap(), &image, "the {kind} must resolve its own image despite reused relationship IDs");
+        }
+        let reopened = super::super::import(&saved.bytes, &Default::default()).unwrap();
+        let setup = reopened.doc.blocks.iter().find_map(|block| match &block.kind { crate::model::BlockKind::Section { setup, .. } => Some(setup), _ => None }).unwrap();
+        assert!(setup.header.page_number && setup.footer.page_number);
     }
 
     #[test]

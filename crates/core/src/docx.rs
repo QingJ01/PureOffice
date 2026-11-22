@@ -36,6 +36,59 @@ pub struct ExportDocx {
     pub warnings: Vec<String>,
 }
 
+pub(crate) fn agreed_legacy_first_stories(source: &pureoffice_opc::Package) -> (Option<crate::page::HeaderFooter>, Option<crate::page::HeaderFooter>) {
+    let (source_refs, stories) = legacy_first_story_map(source);
+    let candidates: Vec<_> = source_refs.iter().map(|(_, refs)| refs).collect();
+    (agreed_first_story(&candidates, 4, &stories), agreed_first_story(&candidates, 5, &stories))
+}
+
+fn legacy_first_story_map(source: &pureoffice_opc::Package) -> (Vec<(String, SectionHeaderFooterRefs)>, rustc_hash::FxHashMap<String, crate::page::HeaderFooter>) {
+    let source_refs = import::section_header_footer_refs(source);
+    let mut stories = rustc_hash::FxHashMap::default();
+    let Ok(imported) = import::import(&source.write(), &import::ImportOptions::default()) else { return (source_refs, stories) };
+    let mut record = |refs: &SectionHeaderFooterRefs, setup: &PageSetup| {
+        for (slot, story) in [(4, setup.header_first.as_ref()), (5, setup.footer_first.as_ref())] {
+            if let (Some(id), Some(story)) = (refs[slot].as_ref(), story) { stories.entry(id.clone()).or_insert_with(|| story.clone()); }
+        }
+    };
+    for block in &imported.doc.blocks {
+        if let BlockKind::Section { setup, source_hf_refs: Some(refs), .. } = &block.kind { record(refs, setup); }
+    }
+    if let Some((_, refs)) = source_refs.last() { record(refs, &imported.page); }
+    (source_refs, stories)
+}
+
+fn agreed_first_story(candidates: &[&SectionHeaderFooterRefs], slot: usize, stories: &rustc_hash::FxHashMap<String, crate::page::HeaderFooter>) -> Option<crate::page::HeaderFooter> {
+    let first = candidates.first()?.get(slot)?.as_ref()?;
+    if candidates.iter().any(|refs| refs[slot].as_ref() != Some(first)) { return None; }
+    Some(stories.get(first).cloned().unwrap_or_default())
+}
+
+pub(crate) fn hydrate_legacy_first_stories(doc: &mut Document, page: &mut PageSetup, source: &pureoffice_opc::Package) {
+    let (source_refs, stories) = legacy_first_story_map(source);
+    let all: Vec<_> = source_refs.iter().map(|(_, refs)| refs).collect();
+    for block in &mut doc.blocks {
+        let BlockKind::Section { setup, raw, source_hf_refs } = &mut block.kind else { continue; };
+        let raw_candidates: Vec<_> = source_refs.iter().filter(|(source_raw, _)| raw.is_empty() || source_raw == raw)
+            .map(|(_, refs)| refs).collect();
+        for (slot, modeled) in [(4, &mut setup.header_first), (5, &mut setup.footer_first)] {
+            if modeled.is_some() { continue; }
+            let reference = if let Some(refs) = source_hf_refs.as_deref() { Some(refs[slot].clone()) }
+                else { agreed_reference(&raw_candidates, slot) };
+            if let Some(Some(id)) = reference { *modeled = Some(stories.get(&id).cloned().unwrap_or_default()); }
+        }
+    }
+    for (slot, modeled) in [(4, &mut page.header_first), (5, &mut page.footer_first)] {
+        if modeled.is_some() { continue; }
+        if let Some(Some(id)) = agreed_reference(&all, slot) { *modeled = Some(stories.get(&id).cloned().unwrap_or_default()); }
+    }
+}
+
+fn agreed_reference(candidates: &[&SectionHeaderFooterRefs], slot: usize) -> Option<Option<String>> {
+    let first = candidates.first()?.get(slot)?.clone();
+    candidates.iter().all(|refs| refs[slot] == first).then_some(first)
+}
+
 pub fn export(doc: &Document, opts: &Options) -> ExportDocx {
     export_inner(doc,opts,None)
 }
@@ -48,13 +101,23 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         if let BlockKind::Section { setup, .. } = &block.kind { settings_page.even_odd |= setup.even_odd; }
     });
     let mut legacy_section_refs = rustc_hash::FxHashMap::default();
+    let mut legacy_empty_raw_refs = std::array::from_fn(|_| None);
+    let legacy_empty_first_stories = source.map(agreed_legacy_first_stories).unwrap_or((None, None));
     if let Some(source) = source {
-        for (raw, refs) in import::section_header_footer_refs(source) {
-            legacy_section_refs.entry(raw).and_modify(|previous: &mut LegacyHeaderFooterRefs| {
-                for (slot, candidate) in previous.iter_mut().zip(&refs) {
+        let source_refs = import::section_header_footer_refs(source);
+        for (raw, refs) in &source_refs {
+            legacy_section_refs.entry(raw.clone()).and_modify(|previous: &mut LegacyHeaderFooterRefs| {
+                for (slot, candidate) in previous.iter_mut().zip(refs) {
                     if slot.as_ref() != Some(candidate) { *slot = None; }
                 }
-            }).or_insert_with(|| refs.map(Some));
+            }).or_insert_with(|| (*refs).clone().map(Some));
+        }
+        if let Some((_, first)) = source_refs.first() {
+            for slot in 0..6 {
+                if source_refs.iter().all(|(_, refs)| refs[slot] == first[slot]) {
+                    legacy_empty_raw_refs[slot] = Some(first[slot].clone());
+                }
+            }
         }
     }
     let mut w = DocxWriter {
@@ -73,8 +136,12 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         endnotes: vec![],
         reserved: source.and_then(|p|p.main_part().map(|m|p.rels(&m))).unwrap_or_default().into_iter().map(|r|r.id).collect(),
         header_footers: vec![],
+        header_footer_rels: vec![],
         preserve_header_footer_refs: source.is_some(),
         legacy_section_refs,
+        legacy_empty_raw_refs,
+        legacy_empty_first_stories: [legacy_empty_first_stories.0, legacy_empty_first_stories.1],
+        empty_first_refs: [None, None],
         effective_header_footer_refs: Default::default(),
         even_odd: settings_page.even_odd,
     };
@@ -105,6 +172,9 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
     put(&mut z, "word/theme/theme1.xml", THEME.as_bytes());
     for (_, name, xml) in &w.header_footers {
         put(&mut z, &format!("word/{name}"), xml.as_bytes());
+    }
+    for (part, rels) in &w.header_footer_rels {
+        z.set_rels(&format!("word/{part}"), rels);
     }
     if !w.footnotes.is_empty() {
         put(&mut z, "word/footnotes.xml", notes_xml("w:footnotes", "w:footnote", &w.footnotes).as_bytes());
@@ -155,8 +225,12 @@ struct DocxWriter<'a> {
     endnotes: Vec<String>,
     reserved: std::collections::HashSet<String>,
     header_footers: Vec<(&'static str, String, String)>,
+    header_footer_rels: Vec<(String, Vec<pureoffice_opc::Rel>)>,
     preserve_header_footer_refs: bool,
     legacy_section_refs: rustc_hash::FxHashMap<String, LegacyHeaderFooterRefs>,
+    legacy_empty_raw_refs: LegacyHeaderFooterRefs,
+    legacy_empty_first_stories: [Option<crate::page::HeaderFooter>; 2],
+    empty_first_refs: [Option<String>; 2],
     effective_header_footer_refs: HeaderFooterRefs,
     even_odd: bool,
 }
@@ -193,20 +267,44 @@ impl DocxWriter<'_> {
         let preserved = self.preserve_header_footer_refs.then(|| pureoffice_opc::xml::parse(raw)).flatten();
         let legacy_refs = self.legacy_section_refs.get(raw).cloned();
         let empty = crate::page::HeaderFooter::default();
+        let first_header = page.header_first.as_ref().unwrap_or(&empty);
+        let first_footer = page.footer_first.as_ref().unwrap_or(&empty);
         let content = [&page.header, &page.footer,
             if page.even_odd { &page.header_even } else { &page.header },
-            if page.even_odd { &page.footer_even } else { &page.footer }, &empty, &empty];
+            if page.even_odd { &page.footer_even } else { &page.footer }, first_header, first_footer];
+        let slot_present = [true, true, true, true, page.header_first.is_some(), page.footer_first.is_some()];
+        let legacy_empty_first = raw.is_empty() && source_hf_refs.is_none();
         let mut refs = String::new();
         for (index, (kind, slot)) in HEADER_FOOTER_SLOTS.into_iter().enumerate() {
             let mirror_default = slot == "even" && self.even_odd && !page.even_odd;
             let source_index = if mirror_default { index - 2 } else { index };
-            let original = preserved.as_ref().and_then(|_| source_hf_refs.map(|refs| &refs[source_index])
-                .or_else(|| legacy_refs.as_ref().and_then(|refs| refs[source_index].as_ref())));
+            let absent_first = slot == "first" && !slot_present[index];
+            let unchanged_legacy_first = legacy_empty_first && slot == "first" && slot_present[index]
+                && self.legacy_empty_first_stories[index - 4].as_ref().is_some_and(|story| story == content[index]);
+            let original = if unchanged_legacy_first { self.legacy_empty_raw_refs[index].as_ref() }
+                else { (!absent_first).then(|| preserved.as_ref().and_then(|_| source_hf_refs.map(|refs| &refs[source_index])
+                .or_else(|| legacy_refs.as_ref().and_then(|refs| refs[source_index].as_ref())))
+                .or_else(|| (legacy_empty_first && slot == "first" && !slot_present[index]).then(|| self.legacy_empty_raw_refs[index].as_ref()).flatten())).flatten() };
             let existing = preserved.as_ref().and_then(|root| root.children.iter().find(|child| child.name == format!("{kind}Reference") && child.attr("type") == Some(slot)));
-            if let Some(child) = existing.filter(|_| !mirror_default) {
+            if let Some(child) = existing.filter(|_| !mirror_default && !absent_first) {
                 refs.push_str(&raw[child.span.0..child.span.1]);
                 self.effective_header_footer_refs[index] = child.attr("id").map(str::to_string);
                 continue;
+            }
+            if absent_first {
+                let had_reference = self.effective_header_footer_refs[index].is_some() || existing.is_some()
+                    || source_hf_refs.is_some_and(|refs| refs[index].is_some())
+                    || legacy_refs.as_ref().and_then(|refs| refs[index].as_ref()).is_some_and(Option::is_some)
+                    || self.legacy_empty_raw_refs[index].as_ref().is_some_and(Option::is_some);
+                if !had_reference { continue; }
+                let first_slot = index - 4;
+                if let Some(id) = self.empty_first_refs[first_slot].clone() {
+                    if self.effective_header_footer_refs[index].as_ref() != Some(&id) {
+                        write!(refs, "<w:{kind}Reference w:type=\"{slot}\" r:id=\"{}\"/>", xml(&id)).unwrap();
+                    }
+                    self.effective_header_footer_refs[index] = Some(id);
+                    continue;
+                }
             }
             if let Some(original) = original {
                 let desired = original.clone();
@@ -216,18 +314,100 @@ impl DocxWriter<'_> {
                     self.effective_header_footer_refs[index] = Some(id);
                     continue;
                 }
-            } else if slot == "even" && !self.even_odd || slot == "first" && !page.title_page {
+            } else if slot == "even" && !self.even_odd {
                 continue;
             }
             let part_number = self.header_footers.iter().filter(|(k, _, _)| *k == kind).count() + 1;
             let name = format!("{kind}{part_number}.xml");
             let id = self.rel(kind, &name, false);
             let (tag, style) = if kind == "header" { ("w:hdr", "Header") } else { ("w:ftr", "Footer") };
-            self.header_footers.push((kind, name, hf_part(tag, style, content[index])));
+            let part = name.clone();
+            let xml = self.hf_part(tag, style, &part, content[index]);
+            self.header_footers.push((kind, name, xml));
             self.effective_header_footer_refs[index] = Some(id.clone());
+            if absent_first { self.empty_first_refs[index - 4] = Some(id.clone()); }
             write!(refs, "<w:{kind}Reference w:type=\"{slot}\" r:id=\"{id}\"/>").unwrap();
         }
         refs
+    }
+
+    fn hf_part(&mut self, root: &str, style: &str, part: &str, hf: &crate::page::HeaderFooter) -> String {
+        let jc = match hf.align.as_str() { "right" => "right", "left" => "left", _ => "center" };
+        let mut xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><{root} xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">");
+        let field = |instr: &str| -> String {
+            format!("<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> {instr} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>")
+        };
+        let mut images: Vec<_> = hf.images.iter().enumerate().collect();
+        images.sort_by_key(|(_, image)| image.offset);
+        let mut relationships = Vec::new();
+        let mut image_index = 0;
+        let lines: Vec<_> = hf.text.split('\n').collect();
+        let mut line_start = 0;
+        for (line_index, line) in lines.iter().enumerate() {
+            let line_end = line_start + line.len();
+            write!(xml, "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/><w:jc w:val=\"{jc}\"/></w:pPr>").unwrap();
+            let mut cursor = line_start;
+            while image_index < images.len() && images[image_index].1.offset <= line_end {
+                let image = images[image_index].1;
+                let requested = image.offset.clamp(line_start, line_end);
+                let offset = (line_start..=requested).rev().find(|offset| hf.text.is_char_boundary(*offset)).unwrap_or(line_start);
+                push_hf_text(&mut xml, &hf.text[cursor..offset], &field);
+                xml.push_str(&self.hf_image(image, &mut relationships, image_index));
+                cursor = offset;
+                image_index += 1;
+            }
+            push_hf_text(&mut xml, &hf.text[cursor..line_end], &field);
+            if hf.page_number && line_index + 1 == lines.len() {
+                if !line.is_empty() && !line.ends_with(' ') { xml.push_str(&run_text("", " ")); }
+                xml.push_str(&field("PAGE"));
+            }
+            xml.push_str("</w:p>");
+            line_start = line_end + 1;
+        }
+        xml.push_str(&format!("</{root}>"));
+        if !relationships.is_empty() { self.header_footer_rels.push((part.into(), relationships)); }
+        xml
+    }
+
+    fn hf_image(&mut self, image: &crate::page::HeaderFooterImage, relationships: &mut Vec<pureoffice_opc::Rel>, index: usize) -> String {
+        let library = crate::store::Store::root_dir();
+        let root = self.opts.library_root.unwrap_or(&library);
+        let media = if image.src.starts_with("http://") || image.src.starts_with("https://") {
+            None
+        } else if image.src.starts_with("data:") {
+            decode_inline_image(&image.src).and_then(|(extension, bytes)| {
+                let path = std::path::PathBuf::from(format!("inline{extension}"));
+                sniff(&path, &bytes).map(|(ext, mime, px)| (ext, mime, px, bytes))
+            })
+        } else {
+            crate::store::export_path_in(root, &image.src)
+                .and_then(|path| crate::store::read_bounded(&path, crate::store::EXPORT_FILE_LIMIT).ok().map(|bytes| (path, bytes)))
+                .and_then(|(path, bytes)| sniff(&path, &bytes).map(|(ext, mime, px)| (ext, mime, px, bytes)))
+        };
+        let Some((ext, _mime, natural, bytes)) = media else {
+            self.missing += 1;
+            self.warnings.push(format!("页眉页脚图片未嵌入: {}", image.src));
+            return String::new();
+        };
+        let natural = natural.unwrap_or((24, 24));
+        let name = format!("hf-image{}{}", self.images.len() + 1, ext);
+        self.images.push(Media { name: name.clone(), bytes });
+        let rid = format!("rId{}", relationships.len() + 1);
+        relationships.push(pureoffice_opc::Rel { id: rid.clone(), kind: format!("{REL_OFFICE}/image"), target: format!("word/media/{name}"), external: false });
+        let width = image.width.filter(|value| value.is_finite() && *value > 0.);
+        let height = image.height.filter(|value| value.is_finite() && *value > 0.);
+        let (width, height) = match (width, height) {
+            (Some(width), Some(height)) => (width, height),
+            (Some(width), None) => (width, width * natural.1 as f32 / natural.0.max(1) as f32),
+            (None, Some(height)) => (height * natural.0.max(1) as f32 / natural.1.max(1) as f32, height),
+            (None, None) => (natural.0 as f32, natural.1 as f32),
+        };
+        let extent = |value: f32| -> u32 { (value * 9525.).round().clamp(1., u32::MAX as f32) as u32 };
+        let (cx, cy) = (extent(width), extent(height));
+        let crop = image.crop.map(|crop| format!("<a:srcRect l=\"{}\" t=\"{}\" r=\"{}\" b=\"{}\"/>",
+            (crop[0].clamp(0., 1.) * 100000.).round() as u32, (crop[1].clamp(0., 1.) * 100000.).round() as u32,
+            (crop[2].clamp(0., 1.) * 100000.).round() as u32, (crop[3].clamp(0., 1.) * 100000.).round() as u32)).unwrap_or_default();
+        format!("<w:r><w:drawing><wp:inline><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{}\" name=\"HeaderFooterImage{}\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"0\" name=\"HeaderFooterImage{}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"{rid}\"/>{crop}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>", index + 1, index + 1, index + 1)
     }
 
     // ---------- document.xml ----------
@@ -1436,51 +1616,23 @@ fn settings_xml(page: &crate::page::PageSetup, tracking: &TrackSettings) -> Stri
     if nondefault_tracking { settings } else { settings.replace("</w:settings>", &format!("{update}</w:settings>")) }
 }
 
-/// header1.xml / footer1.xml: a HeaderFooter as one paragraph, `{page}` /
-/// `{total}` in its text becoming PAGE / NUMPAGES fields.
-fn hf_part(root: &str, style: &str, hf: &crate::page::HeaderFooter) -> String {
-    let jc = match hf.align.as_str() {
-        "right" => "right",
-        "left" => "left",
-        _ => "center",
-    };
-    let mut p = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-        <{root} xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">");
-    let field = |instr: &str| -> String {
-        format!("<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> {instr} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>")
-    };
-    // One w:p per '\n' line (task-26: writer 页眉页脚已多行); {page}/{total}
-    // placeholders inside each line still expand to PAGE/NUMPAGES fields.
-    let n_lines = hf.text.split('\n').count().max(1);
-    for (i, line) in hf.text.split('\n').enumerate() {
-        write!(p, "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/><w:jc w:val=\"{jc}\"/></w:pPr>").unwrap();
-        let mut rest = line;
-        while let Some(i) = rest.find('{') {
-            let (head, tail) = rest.split_at(i);
-            p.push_str(&run_text("", head));
-            if let Some(t) = tail.strip_prefix("{page}") {
-                p.push_str(&field("PAGE"));
-                rest = t;
-            } else if let Some(t) = tail.strip_prefix("{total}") {
-                p.push_str(&field("NUMPAGES"));
-                rest = t;
-            } else {
-                p.push_str(&run_text("", "{"));
-                rest = &tail[1..];
-            }
+fn push_hf_text(out: &mut String, text: &str, field: &impl Fn(&str) -> String) {
+    let mut rest = text;
+    while let Some(index) = rest.find('{') {
+        let (head, tail) = rest.split_at(index);
+        out.push_str(&run_text("", head));
+        if let Some(tail) = tail.strip_prefix("{page}") {
+            out.push_str(&field("PAGE"));
+            rest = tail;
+        } else if let Some(tail) = tail.strip_prefix("{total}") {
+            out.push_str(&field("NUMPAGES"));
+            rest = tail;
+        } else {
+            out.push_str(&run_text("", "{"));
+            rest = &tail[1..];
         }
-        p.push_str(&run_text("", rest));
-        // page_number flag appends a bare PAGE field to the final line.
-        if hf.page_number && i == n_lines - 1 {
-            if !line.is_empty() && !line.ends_with(' ') {
-                p.push_str(&run_text("", " "));
-            }
-            p.push_str(&field("PAGE"));
-        }
-        p.push_str("</w:p>");
     }
-    write!(p, "</{root}>").unwrap();
-    p
+    out.push_str(&run_text("", rest));
 }
 
 const ROOT_RELS: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
@@ -2797,10 +2949,14 @@ mod tests {
         middle.header_even = crate::page::HeaderFooter::centered(false);
         middle.footer_even = crate::page::HeaderFooter::centered(false);
         middle.title_page = true;
+        middle.header_first = Some(crate::page::HeaderFooter::centered(false));
+        middle.footer_first = Some(crate::page::HeaderFooter::centered(false));
         let mut global = opening.clone();
         global.header.text = "FINAL".into();
         global.header_even.text = "FINAL EVEN".into();
         global.title_page = true;
+        global.header_first = Some(crate::page::HeaderFooter::centered(false));
+        global.footer_first = Some(crate::page::HeaderFooter::centered(false));
         let doc = Document { blocks: vec![
             Block::text("Opening"), Block::new(BlockKind::Section { setup: Box::new(opening.clone()), raw: String::new(), source_hf_refs: None }, Default::default()),
             Block::text("Middle"), Block::new(BlockKind::Section { setup: Box::new(middle.clone()), raw: String::new(), source_hf_refs: None }, Default::default()),
@@ -2818,6 +2974,8 @@ mod tests {
             assert_eq!(actual.footer, expected.footer);
             assert_eq!(actual.header_even, expected.header_even);
             assert_eq!(actual.footer_even, expected.footer_even);
+            assert_eq!(actual.header_first, expected.header_first);
+            assert_eq!(actual.footer_first, expected.footer_first);
             assert_eq!(actual.title_page, expected.title_page);
         }
     }

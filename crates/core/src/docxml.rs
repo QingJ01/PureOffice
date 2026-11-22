@@ -5,6 +5,7 @@
 
 use crate::model::*;
 use anyhow::{Result, anyhow};
+use std::fmt::Write as _;
 use base64::Engine as _;
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -430,12 +431,33 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
             for c in &e.children {
                 let Node::El(hf) = c else { continue };
                 let hdr = |name: &str| -> &str { hf.attr(name).unwrap_or_default() };
-                let part = crate::page::HeaderFooter { text: hf.children.first().and_then(|n| match n { Node::Text(t) => Some(t.clone()), _ => None }).unwrap_or_default(), page_number: hdr("page-number") == "true", align: hdr("align").to_string() };
+                let mut part = crate::page::HeaderFooter { page_number: hdr("page-number") == "true", align: hdr("align").to_string(), ..Default::default() };
+                for child in &hf.children {
+                    match child {
+                        Node::Text(text) => part.text.push_str(text),
+                        Node::El(image) if image.name == "image" => {
+                            let crop = image.attr("crop").and_then(|value| {
+                                let values: Vec<_> = value.split(',').filter_map(|v| v.parse::<f32>().ok()).collect();
+                                (values.len() == 4).then(|| [values[0], values[1], values[2], values[3]])
+                            });
+                            part.images.push(crate::page::HeaderFooterImage {
+                                offset: part.text.len(),
+                                src: image.attr("src").unwrap_or_default().to_string(),
+                                width: image.attr("width").and_then(parse_px),
+                                height: image.attr("height").and_then(parse_px),
+                                crop,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
                 match hf.name.as_str() {
                     "header" => setup.header = part,
                     "footer" => setup.footer = part,
                     "header-even" => setup.header_even = part,
                     "footer-even" => setup.footer_even = part,
+                    "header-first" => setup.header_first = Some(part),
+                    "footer-first" => setup.footer_first = Some(part),
                     "w:sectPr" | "sectPr" if raw.is_empty() => raw = serialize_el(hf),
                     _ => {}
                 }
@@ -1413,15 +1435,33 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 s.push_str(&format!(" source-hf-refs=\"{}\"", esc_attr(&serde_json::to_string(source_hf_refs).unwrap())));
             }
             s.push('>');
-            for (tag, hf) in [("header", &setup.header), ("footer", &setup.footer), ("header-even", &setup.header_even), ("footer-even", &setup.footer_even)] {
-                if hf.is_empty() && hf.align.is_empty() {
-                    continue;
-                }
+            let stories = [
+                ("header", Some(&setup.header)), ("footer", Some(&setup.footer)),
+                ("header-even", Some(&setup.header_even)), ("footer-even", Some(&setup.footer_even)),
+                ("header-first", setup.header_first.as_ref()), ("footer-first", setup.footer_first.as_ref()),
+            ];
+            for (tag, hf) in stories.into_iter().filter_map(|(tag, hf)| hf.map(|hf| (tag, hf))) {
+                if hf.is_empty() && hf.align.is_empty() && !tag.ends_with("-first") { continue; }
                 s.push_str(&format!("<{tag} align=\"{}\"", hf.align));
                 if hf.page_number {
                     s.push_str(" page-number=\"true\"");
                 }
-                s.push_str(&format!(">{}</{tag}>", esc(&hf.text)));
+                s.push('>');
+                let mut cursor = 0;
+                for image in &hf.images {
+                    let offset = image.offset.min(hf.text.len());
+                    let offset = (cursor..=offset).rev().find(|index| hf.text.is_char_boundary(*index)).unwrap_or(cursor);
+                    s.push_str(&esc(&hf.text[cursor..offset]));
+                    s.push_str("<image");
+                    s.push_str(&format!(" src=\"{}\"", esc_attr(&image.src)));
+                    if let Some(width) = image.width { s.push_str(&format!(" width=\"{}\"", fmt_num(width))); }
+                    if let Some(height) = image.height { s.push_str(&format!(" height=\"{}\"", fmt_num(height))); }
+                    if let Some(crop) = image.crop { s.push_str(&format!(" crop=\"{},{},{},{}\"", fmt_num(crop[0]), fmt_num(crop[1]), fmt_num(crop[2]), fmt_num(crop[3]))); }
+                    s.push_str("/>");
+                    cursor = offset;
+                }
+                s.push_str(&esc(&hf.text[cursor..]));
+                write!(s, "</{tag}>").unwrap();
             }
             s.push_str("</section>\n");
         }

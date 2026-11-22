@@ -25,7 +25,7 @@ pub fn writer_snapshot(doc: &crate::model::Document, page: &crate::page::PageSet
     page.validate_paper_size().ok()?;
     let mut pkg=pureoffice_opc::Package::new();
     pkg.put("document.xml",crate::docxml::serialize(doc),None);
-    pkg.put("writer-recovery.json",serde_json::to_vec(&WriterMeta { version:1,page:page.clone() }).ok()?,Some("application/json"));
+    pkg.put("writer-recovery.json",serde_json::to_vec(&WriterMeta { version:2,page:page.clone() }).ok()?,Some("application/json"));
     if let Some(source)=source { pkg.put("source.zip",source.write_checked().ok()?,Some("application/zip")); }
     pkg.write_checked().ok()
 }
@@ -33,12 +33,14 @@ pub fn writer_snapshot(doc: &crate::model::Document, page: &crate::page::PageSet
 pub fn read_writer(bytes: &[u8]) -> Result<WriterRecovery> {
     let pkg=pureoffice_opc::Package::read(bytes)?;
     let meta:WriterMeta=serde_json::from_slice(pkg.get("writer-recovery.json").ok_or_else(||anyhow::anyhow!("Missing writer recovery metadata"))?)?;
-    ensure!(meta.version==1,"Unsupported writer recovery version");
+    ensure!(matches!(meta.version,1|2),"Unsupported writer recovery version");
     let xml=pkg.text("document.xml").ok_or_else(||anyhow::anyhow!("Missing writer document"))?;
-    let doc=crate::docxml::parse(&xml)?;
+    let mut doc=crate::docxml::parse(&xml)?;
     let source=pkg.get("source.zip").map(pureoffice_opc::Package::read).transpose()?;
     if let Some(source)=&source { ensure!(source.main_part().is_some(),"Invalid original Word package"); }
-    Ok(WriterRecovery { doc,page:meta.page,source })
+    let mut page=meta.page;
+    if meta.version==1 && let Some(source)=&source { crate::docx::hydrate_legacy_first_stories(&mut doc,&mut page,source); }
+    Ok(WriterRecovery { doc,page,source })
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -163,7 +165,7 @@ mod tests {
         assert_eq!(crate::docxml::serialize(&restored.doc),crate::docxml::serialize(&doc)); assert_eq!(restored.page,page);
         assert_eq!(restored.source.unwrap().get("word/vbaProject.bin"),Some(&[1,2,3][..]));
         assert!(read_writer(b"invalid").is_err());
-        let mut pkg=pureoffice_opc::Package::read(&bytes).unwrap(); pkg.put("writer-recovery.json",br#"{"version":2}"#.to_vec(),None); assert!(read_writer(&pkg.write()).is_err());
+        let mut pkg=pureoffice_opc::Package::read(&bytes).unwrap(); pkg.put("writer-recovery.json",br#"{"version":3}"#.to_vec(),None); assert!(read_writer(&pkg.write()).is_err());
     }
 
     #[test]

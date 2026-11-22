@@ -154,6 +154,7 @@ pub struct Page {
     pub section_ends: Vec<BlockId>,
     pub section_id: Option<BlockId>,
     pub section_targets: Vec<Option<BlockId>>,
+    pub section_first: bool,
     pub content_w: f32,
     pub content_h: f32,
     /// Height used by the content on this page (for 超高块 overflow checks).
@@ -607,6 +608,12 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     }
     let endnotes = super::notes::remeasure_endnotes(endnotes, setup.content_w(), &mut *measure);
     super::notes::append_endnotes(&mut pages, endnotes, setup);
+    let mut seen_sections = std::collections::HashSet::new();
+    for page in &mut pages {
+        page.section_first = !seen_sections.contains(&page.section_id);
+        seen_sections.insert(page.section_id);
+        seen_sections.extend(page.section_targets.iter().copied());
+    }
     let content_h = pages.iter().map(|p| p.content_h).fold(0f32, f32::max);
     Pages { pages, content_h, fingerprint: fingerprint(doc, setup), inlines, table_rows }
 }
@@ -940,6 +947,7 @@ mod tests {
         assert_eq!(pages.pages[0].section_end, Some(section_id));
         assert!(pages.pages[0].section_targets.contains(&Some(section_id)));
         assert!(pages.pages[0].section_targets.contains(&None));
+        assert!(pages.pages[0].section_first);
         assert!(pages.pages[0].bands.iter().flat_map(|band| &band.placements).all(|placed| placed.id != section_id));
 
         let next_page = Block::new(BlockKind::Section {
@@ -979,9 +987,11 @@ mod tests {
         assert!(pages.pages[0].section_targets.contains(&Some(opening_id)));
         assert!(pages.pages[0].section_targets.contains(&None));
         assert_eq!(pages.pages[0].section_id, Some(opening_id));
+        assert!(pages.pages[0].section_first);
         assert_eq!(pages.pages[0].setup.header.text, "opening header");
         assert_eq!(pages.pages[1].section_targets, vec![None]);
         assert_eq!(pages.pages[1].section_id, None);
+        assert!(!pages.pages[1].section_first);
         assert_eq!(pages.pages[1].setup.header.text, "later header");
     }
 

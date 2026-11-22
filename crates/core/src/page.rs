@@ -173,6 +173,20 @@ impl Margins {
 /// 页眉 / 页脚: one line of text, optionally with the page number.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
+pub struct HeaderFooterImage {
+    /// UTF-8 byte offset in `HeaderFooter::text` where this image occurs.
+    pub offset: usize,
+    pub src: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<[f32; 4]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct HeaderFooter {
     /// `{page}` / `{total}` are substituted when drawn and exported.
     pub text: String,
@@ -180,15 +194,17 @@ pub struct HeaderFooter {
     pub page_number: bool,
     /// "left" | "center" | "right".
     pub align: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<HeaderFooterImage>,
 }
 
 impl HeaderFooter {
     pub fn centered(number: bool) -> Self {
-        HeaderFooter { text: String::new(), page_number: number, align: "center".into() }
+        HeaderFooter { text: String::new(), page_number: number, align: "center".into(), ..Default::default() }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && !self.page_number
+        self.text.trim().is_empty() && !self.page_number && self.images.is_empty()
     }
 
     /// The line as displayed for page `page` of `total`.
@@ -221,7 +237,10 @@ pub struct EffectiveHeaderFooter<'a> {
     pub header: &'a HeaderFooter,
     pub footer: &'a HeaderFooter,
     pub even: bool,
+    pub first: bool,
 }
+
+static EMPTY_HEADER_FOOTER: HeaderFooter = HeaderFooter { text: String::new(), page_number: false, align: String::new(), images: Vec::new() };
 
 /// Everything about a page that is not the document body.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -248,6 +267,10 @@ pub struct PageSetup {
     /// `even_odd`; `header` keeps covering every page when off.
     pub header_even: HeaderFooter,
     pub footer_even: HeaderFooter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_first: Option<HeaderFooter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer_first: Option<HeaderFooter>,
 }
 
 #[derive(Deserialize)]
@@ -264,6 +287,8 @@ struct PageSetupSerde {
     even_odd: bool,
     header_even: HeaderFooter,
     footer_even: HeaderFooter,
+    header_first: Option<HeaderFooter>,
+    footer_first: Option<HeaderFooter>,
 }
 
 impl Default for PageSetupSerde {
@@ -281,6 +306,8 @@ impl Default for PageSetupSerde {
             even_odd: setup.even_odd,
             header_even: setup.header_even,
             footer_even: setup.footer_even,
+            header_first: setup.header_first,
+            footer_first: setup.footer_first,
         }
     }
 }
@@ -304,6 +331,8 @@ impl<'de> Deserialize<'de> for PageSetup {
             even_odd: value.even_odd,
             header_even: value.header_even,
             footer_even: value.footer_even,
+            header_first: value.header_first,
+            footer_first: value.footer_first,
         };
         setup.validate_paper_size().map_err(D::Error::custom)?;
         Ok(setup)
@@ -324,6 +353,8 @@ impl Default for PageSetup {
             even_odd: false,
             header_even: HeaderFooter::default(),
             footer_even: HeaderFooter::default(),
+            header_first: None,
+            footer_first: None,
         }
     }
 }
@@ -344,11 +375,23 @@ pub struct SectPr {
 impl PageSetup {
     /// Select the visible header and footer for a one-based page number.
     pub fn effective_header_footer(&self, page_number: usize) -> EffectiveHeaderFooter<'_> {
+        self.effective_header_footer_for_page(page_number, page_number == 1)
+    }
+
+    pub fn effective_header_footer_for_page(&self, page_number: usize, section_first: bool) -> EffectiveHeaderFooter<'_> {
+        if self.title_page && section_first {
+            return EffectiveHeaderFooter {
+                header: self.header_first.as_ref().unwrap_or(&EMPTY_HEADER_FOOTER),
+                footer: self.footer_first.as_ref().unwrap_or(&EMPTY_HEADER_FOOTER),
+                even: false,
+                first: true,
+            };
+        }
         let even = self.even_odd && page_number.is_multiple_of(2);
         if even {
-            EffectiveHeaderFooter { header: &self.header_even, footer: &self.footer_even, even }
+            EffectiveHeaderFooter { header: &self.header_even, footer: &self.footer_even, even, first: false }
         } else {
-            EffectiveHeaderFooter { header: &self.header, footer: &self.footer, even }
+            EffectiveHeaderFooter { header: &self.header, footer: &self.footer, even, first: false }
         }
     }
 
@@ -530,6 +573,25 @@ mod tests {
         assert_eq!(partial.paper, Paper::A3);
         assert!(!partial.portrait);
         assert_eq!(partial.margins, Margins::default());
+    }
+
+    #[test]
+    fn first_header_footer_selection_is_section_aware_and_does_not_fall_back() {
+        let mut setup = PageSetup::default();
+        setup.title_page = true;
+        setup.even_odd = true;
+        setup.header.text = "default".into();
+        setup.header_even.text = "even".into();
+        assert!(setup.effective_header_footer_for_page(1, true).header.is_empty());
+        setup.header_first = Some(HeaderFooter { text: "first".into(), ..Default::default() });
+        assert_eq!(setup.effective_header_footer_for_page(1, true).header.text, "first");
+        assert_eq!(setup.effective_header_footer_for_page(2, false).header.text, "even");
+        setup.title_page = false;
+        assert_eq!(setup.effective_header_footer_for_page(1, true).header.text, "default");
+        let encoded = serde_json::to_string(&setup).unwrap();
+        assert!(encoded.contains("header_first"));
+        assert!(serde_json::from_str::<PageSetup>(&encoded).unwrap().header_first.is_some());
+        assert!(!serde_json::to_string(&PageSetup::default()).unwrap().contains("header_first"));
     }
 
     #[test]

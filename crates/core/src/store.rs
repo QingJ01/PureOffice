@@ -229,7 +229,7 @@ impl Drop for WriteLock {
 
 /// Version of the on-disk layout, kept in `format.json`. Bump it when a
 /// change would make older builds misread the library.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 
 #[path = "folders.rs"]
 mod folders;
@@ -1353,6 +1353,35 @@ mod tests {
         let marker: FormatMarker = serde_json::from_slice(&std::fs::read(lib.0.join("format.json")).unwrap()).unwrap();
         assert_eq!(marker.format, FORMAT);
         const { assert!(FORMAT > 3, "format 3 builds must refuse libraries carrying section source references"); }
+    }
+
+    #[test]
+    fn header_footer_first_stories_survive_reopen_and_upgrade_format_four() {
+        let lib = Lib::new("header-footer-first-format");
+        let mut store = lib.open();
+        let image = crate::page::HeaderFooterImage { offset: 4, src: "data:image/png;base64,AAAA".into(), width: Some(12.), height: Some(8.), crop: Some([0., 0., 0.5, 1.]) };
+        let first = crate::page::HeaderFooter { text: "Page".into(), images: vec![image], ..Default::default() };
+        let mut global = crate::page::PageSetup::default();
+        global.header_first = Some(first.clone());
+        let mut section_setup = crate::page::PageSetup::default();
+        section_setup.footer_first = Some(crate::page::HeaderFooter::default());
+        let section = crate::model::Block::new(crate::model::BlockKind::Section {
+            setup: Box::new(section_setup), raw: String::new(), source_hf_refs: None,
+        }, crate::model::RichText::default());
+        let id = store.create_from(&Document { blocks: vec![section], ..Default::default() }).unwrap();
+        store.set_page(&id, global).unwrap();
+        drop(store);
+
+        std::fs::write(lib.0.join("format.json"), b"{\"format\": 4}").unwrap();
+        let mut store = Store::open_at(lib.0.clone()).unwrap();
+        let page = &store.list().into_iter().find(|entry| entry.id == id).unwrap().meta.page;
+        assert_eq!(page.header_first, Some(first.clone()));
+        let document = store.load(&id).unwrap();
+        let crate::model::BlockKind::Section { setup, .. } = &document.blocks[0].kind else { panic!("section missing") };
+        assert_eq!(setup.footer_first, Some(crate::page::HeaderFooter::default()));
+        let marker: FormatMarker = serde_json::from_slice(&std::fs::read(lib.0.join("format.json")).unwrap()).unwrap();
+        assert_eq!(marker.format, FORMAT);
+        const { assert!(FORMAT > 4, "format 4 builds must refuse libraries carrying first-story data"); }
     }
 
     #[test]
