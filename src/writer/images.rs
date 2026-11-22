@@ -108,6 +108,11 @@ fn valid_crop(c: Option<[f32; 4]>) -> Option<[f32; 4]> {
     c.filter(|c| c.iter().all(|v| (0. ..=1.).contains(v)) && c[0] < c[2] && c[1] < c[3] && *c != FULL)
 }
 
+pub(crate) fn pdf_crop_insets(c:Option<[f32;4]>)->Option<[f32;4]> {
+    let [left,top,right,bottom]=valid_crop(c)?;
+    Some([left,top,1.-right,1.-bottom])
+}
+
 /// Screen bounds of the visible (cropped) image box, recorded each frame so
 /// the floating toolbar can anchor to the picture.
 #[derive(Clone)]

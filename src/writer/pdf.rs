@@ -363,7 +363,7 @@ fn paint_atomic(out: &mut PagePaint,toc: &[TocEntry],block: &Block,placed: &Plac
         BlockKind::Image { src, caption, crop, .. } => {
             if let Some(bytes) = image_bytes(src) {
                 let h = caption.as_ref().map_or(placed.h, |_| placed.h - 14.);
-                out.items.push(Item::Image { bytes, x, y, w, h, crop: *crop });
+                out.items.push(Item::Image { bytes, x, y, w, h, crop: super::images::pdf_crop_insets(*crop) });
                 if let Some(cap) = caption {
                     out.items.push(Item::Text { x, y: y + placed.h - 14., w, align: PdfAlign::Center, line: 0., spans: vec![Span { text: cap.clone(), font: doc_font(), size: 11., bold: false, italic: false, color: rgba(Theme::text_caption()), bg: None, underline: false, strike: false }] });
                 }
@@ -588,6 +588,79 @@ mod tests {
         assert_eq!(remaining, 0, "expected H/F placements are top-level PDF image items");
         let without = pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(&without_hf_images).unwrap()).unwrap().render(0, 1.).unwrap();
         assert!(differing_pixels(&rendered.rgba, &without.rgba) > 100, "PDF raster is unchanged after removing H/F image items");
+    }
+
+    #[test]
+    fn body_writer_pdf_crop_uses_screen_endpoints_and_keeps_header_insets() {
+        use base64::Engine as _;
+        let grid=[
+            [[0,0,255],[255,0,0],[0,255,0],[255,255,0],[255,0,255]],
+            [[0,255,255],[255,128,0],[255,255,255],[0,0,0],[0,128,128]],
+            [[128,0,128],[128,128,0],[0,128,255],[255,0,128],[128,128,128]],
+            [[64,0,128],[128,255,0],[128,64,0],[90,90,90],[0,0,128]],
+            [[192,192,192],[64,64,64],[0,255,128],[255,128,128],[255,255,255]],
+        ];
+        let data_image=|invert:bool| {
+            let image=image::RgbaImage::from_fn(100,100,|x,y| {
+                let mut color=grid[(y/20) as usize][(x/20) as usize];
+                if invert { color=color.map(|channel|255-channel); }
+                image::Rgba([color[0],color[1],color[2],255])
+            });
+            let mut png=std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image).write_to(&mut png,image::ImageFormat::Png).unwrap();
+            let bytes=png.into_inner();
+            (format!("data:image/png;base64,{}",base64::engine::general_purpose::STANDARD.encode(&bytes)),bytes)
+        };
+        let (body_src,body_bytes)=data_image(false);
+        let (header_src,header_bytes)=data_image(true);
+        let build_for_crop=|crop:Option<[f32;4]>,include_header:bool| {
+            let mut doc=super::Document::default();
+            doc.blocks=vec![super::Block::new(super::BlockKind::Image {
+                src_kind:"src".into(),src:body_src.clone(),width:Some(180.),height:Some(180.),caption:None,crop,wrap:None,
+            },super::RichText::default())];
+            let mut setup=crate::page::PageSetup::default();
+            if include_header {
+                setup.header.images.push(crate::page::HeaderFooterImage {
+                    offset:0,src:header_src.clone(),width:Some(100.),height:Some(100.),crop:Some([0.2,0.1,0.2,0.3]),
+                });
+            }
+            let pages=super::layout::paginate(&doc,&setup,&mut |block,style,width|super::layout::para_lines(&block.text.text,style,width));
+            super::build(&doc,&setup,&pages,&[]).unwrap()
+        };
+        fn raster(doc:&super::PdfDoc)->pureoffice_pdf::Bitmap {
+            pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(doc).unwrap()).unwrap().render(0,1.).unwrap()
+        }
+        fn item_for<'a>(items:&'a [super::Item],source:&[u8])->&'a super::Item {
+            items.iter().find(|item|matches!(item,super::Item::Image {bytes,..} if bytes.as_slice()==source)).unwrap()
+        }
+        fn pixel(bitmap:&pureoffice_pdf::Bitmap,item:&super::Item,u:f32,v:f32)->[u8;3] {
+            let super::Item::Image {x,y,w,h,..}=item else {unreachable!()};
+            let px=((*x+*w*u)*0.75).floor().max(0.) as usize;
+            let py=((*y+*h*v)*0.75).floor().max(0.) as usize;
+            let at=(py*bitmap.width as usize+px)*4;
+            [bitmap.rgba[at],bitmap.rgba[at+1],bitmap.rgba[at+2]]
+        }
+
+        let endpoint_crop=Some([0.2,0.1,0.8,0.7]);
+        let inset_crop=[0.2,0.1,1.-0.8,1.-0.7];
+        let header_crop=[0.2,0.1,0.2,0.3];
+        let output=build_for_crop(endpoint_crop,true);
+        let bitmap=raster(&output);
+        let body=item_for(&output.pages[0].items,&body_bytes);
+        assert_eq!(pixel(&bitmap,body,0.1,0.1),grid[0][1]);
+        assert_eq!(pixel(&bitmap,body,0.9,0.9),grid[3][3]);
+        assert!(matches!(body,super::Item::Image {crop:Some(crop),..} if *crop==inset_crop));
+        let header=item_for(&output.pages[0].items,&header_bytes);
+        assert!(matches!(header,super::Item::Image {crop:Some(crop),..} if *crop==header_crop));
+        assert_eq!(pixel(&bitmap,header,0.1,0.1),grid[0][1].map(|channel|255-channel));
+
+        let full=raster(&build_for_crop(Some([0.,0.,1.,1.]),false));
+        let uncropped=raster(&build_for_crop(None,false));
+        let invalid=raster(&build_for_crop(Some([0.8,0.1,0.2,0.7]),false));
+        let degenerate=raster(&build_for_crop(Some([0.2,0.1,0.2,0.7]),false));
+        assert_eq!(full.rgba,uncropped.rgba);
+        assert_eq!(invalid.rgba,uncropped.rgba);
+        assert_eq!(degenerate.rgba,uncropped.rgba);
     }
 
     #[test]
