@@ -4666,8 +4666,7 @@ mod tests {
         setup.footer.align = "footer-align".into();
         setup.footer_even.align = "footer-even-align".into();
         let state = PageState::new(setup.clone());
-        let extra = setup.header.text.len() + setup.header_even.text.len() + setup.footer.text.len() + setup.footer_even.text.len()
-            + setup.header.align.len() + setup.header_even.align.len() + setup.footer.align.len() + setup.footer_even.align.len();
+        let extra=page_setup_bytes(state.setup())-page_setup_bytes(empty.setup());
         assert_eq!(snapshot_bytes(&doc, &state) - snapshot_bytes(&doc, &empty), extra);
 
         let block = Block::text("");
