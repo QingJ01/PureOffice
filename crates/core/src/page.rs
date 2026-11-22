@@ -225,11 +225,41 @@ impl HeaderFooter {
         self.render(page, total).split('\n').map(|s| s.to_string()).collect()
     }
 
+    pub fn set_text_preserving_images(&mut self, text: String) {
+        let old=&self.text;
+        let mut prefix=0;
+        for (before,after) in old.chars().zip(text.chars()) {
+            if before!=after { break; }
+            prefix+=before.len_utf8();
+        }
+        let mut suffix=0;
+        for (before,after) in old[prefix..].chars().rev().zip(text[prefix..].chars().rev()) {
+            if before!=after { break; }
+            suffix+=before.len_utf8();
+        }
+        let old_changed_end=old.len()-suffix;
+        let new_changed_end=text.len()-suffix;
+        for image in &mut self.images {
+            let offset=previous_char_boundary(old,image.offset);
+            let mapped=if offset<=prefix { offset }
+                else if offset>=old_changed_end { new_changed_end+(offset-old_changed_end) }
+                else { prefix };
+            image.offset=previous_char_boundary(&text,mapped);
+        }
+        self.text=text;
+    }
+
     /// M9: line count the band needs (for its on-screen height). Same
     /// `split('\n')` as `render_lines` so a trailing newline counts too.
     pub fn line_count(&self) -> usize {
         self.text.split('\n').count().max(1)
     }
+}
+
+fn previous_char_boundary(text:&str,offset:usize)->usize {
+    let mut offset=offset.min(text.len());
+    while !text.is_char_boundary(offset) { offset-=1; }
+    offset
 }
 
 #[derive(Clone, Copy)]

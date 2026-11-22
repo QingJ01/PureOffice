@@ -337,8 +337,12 @@ impl DocxWriter<'_> {
         let field = |instr: &str| -> String {
             format!("<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> {instr} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>")
         };
-        let mut images: Vec<_> = hf.images.iter().enumerate().collect();
-        images.sort_by_key(|(_, image)| image.offset);
+        let mut images: Vec<_> = hf.images.iter().map(|image| {
+            let mut offset=image.offset.min(hf.text.len());
+            while !hf.text.is_char_boundary(offset) { offset-=1; }
+            (offset,image)
+        }).collect();
+        images.sort_by_key(|(offset, _)| *offset);
         let mut relationships = Vec::new();
         let mut image_index = 0;
         let lines: Vec<_> = hf.text.split('\n').collect();
@@ -347,9 +351,9 @@ impl DocxWriter<'_> {
             let line_end = line_start + line.len();
             write!(xml, "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/><w:jc w:val=\"{jc}\"/></w:pPr>").unwrap();
             let mut cursor = line_start;
-            while image_index < images.len() && images[image_index].1.offset <= line_end {
-                let image = images[image_index].1;
-                let requested = image.offset.clamp(line_start, line_end);
+            while image_index < images.len() && images[image_index].0 <= line_end {
+                let (image_offset,image) = images[image_index];
+                let requested = image_offset.clamp(line_start, line_end);
                 let offset = (line_start..=requested).rev().find(|offset| hf.text.is_char_boundary(*offset)).unwrap_or(line_start);
                 push_hf_text(&mut xml, &hf.text[cursor..offset], &field);
                 xml.push_str(&self.hf_image(image, &mut relationships, image_index));
@@ -2978,5 +2982,21 @@ mod tests {
             assert_eq!(actual.footer_first, expected.footer_first);
             assert_eq!(actual.title_page, expected.title_page);
         }
+    }
+
+    #[test]
+    fn header_footer_export_retains_images_with_unicode_and_out_of_range_offsets() {
+        let src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        let mut setup=PageSetup::default();
+        setup.header.text="表🙂\n次行".into();
+        setup.header.images=vec![
+            crate::page::HeaderFooterImage {offset:1,src:src.into(),width:None,height:None,crop:None},
+            crate::page::HeaderFooterImage {offset:usize::MAX,src:src.into(),width:None,height:None,crop:None},
+        ];
+        let bytes=export(&Document::default(),&Options {page:Some(&setup),..Default::default()}).bytes;
+        let package=pureoffice_opc::Package::read(&bytes).unwrap();
+        let header=package.parts.iter().find(|(name,_)|name.starts_with("word/header")&&!name.ends_with(".rels")).map(|(_,bytes)|String::from_utf8_lossy(bytes)).unwrap();
+        assert_eq!(header.matches("<a:blip").count(),2,"{header}");
+        assert_eq!(package.parts.iter().filter(|(name,_)|name.starts_with("word/media/")).count(),2);
     }
 }

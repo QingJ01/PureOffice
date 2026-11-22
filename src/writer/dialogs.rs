@@ -915,8 +915,8 @@ impl Dialog {
             }
             HeaderFooter(h) => {
                 let mut out = h.result.clone();
-                out.setup.header.text = d.text(FieldSlot::HeaderText, cx);
-                out.setup.footer.text = d.text(FieldSlot::FooterText, cx);
+                out.setup.header.set_text_preserving_images(d.text(FieldSlot::HeaderText, cx));
+                out.setup.footer.set_text_preserving_images(d.text(FieldSlot::FooterText, cx));
                 DialogResult::HeaderFooter(out)
             }
             TocLevel(t) => DialogResult::InsertToc { levels: t.levels },
@@ -956,7 +956,7 @@ fn valid_url(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{cm_field_mm_value, cm_field_px_value, format_cm};
-    use crate::page::{Margins, mm_to_px, px_to_mm};
+    use crate::page::{HeaderFooterImage, Margins, PageSetup, mm_to_px, px_to_mm};
 
     #[test]
     fn page_setup_one_cm_field_preserves_unedited_margin_pixels() {
@@ -990,5 +990,38 @@ mod tests {
         assert_eq!(cm_field_mm_value("90", 210.).unwrap(), 900.);
         assert!(cm_field_mm_value("0", 210.).is_err());
         assert!(cm_field_mm_value("50000000", 210.).is_err());
+    }
+
+    #[gpui::test]
+    fn shortened_header_footer_dialog_text_keeps_unicode_multiline_images_in_undoable_model(cx: &mut gpui::TestAppContext) {
+        let old_text="这是一个很长的页眉🙂\n末尾文字".to_string();
+        let mut setup=PageSetup::default();
+        setup.header.text=old_text.clone();
+        setup.header.images=vec![
+            HeaderFooterImage {offset:old_text.find('\n').unwrap(),src:"data:image/png;base64,AA==".into(),width:None,height:None,crop:None},
+            HeaderFooterImage {offset:old_text.len(),src:"data:image/png;base64,AQ==".into(),width:None,height:None,crop:None},
+        ];
+        let old_images=setup.header.images.clone();
+        let (dialogs,test_ctx)=cx.add_window_view(|window,cx|super::Dialogs::new(window,cx));
+        test_ctx.update(|window,app|dialogs.update(app,|d,cx| {
+            d.open(super::Dialog::HeaderFooter(super::forms::HeaderFooterDialog::from_setup(&setup)),window,cx);
+            let edited="短🙂\n末尾文字".to_string();
+            d.field(super::FieldSlot::HeaderText).update(cx,|field,cx|field.set_text(&edited,cx));
+        }));
+        let updated=test_ctx.update(|window,app| {
+            let d=dialogs.read(app);
+            match d.active.as_ref().unwrap().validate(&d,window,app).unwrap() {
+                super::DialogResult::HeaderFooter(result)=>result.setup,
+                _=>unreachable!(),
+            }
+        });
+        let mut core=crate::editor::core::Core::with_page_state(crate::model::Document::default(),setup);
+        assert!(core.set_page_state(updated));
+        let saved=core.page_state().setup().header.images.clone();
+        assert_eq!(saved.len(),2);
+        assert_eq!(saved[1].offset,core.page_state().setup().header.text.len());
+        assert!(saved.iter().all(|image|image.offset<=core.page_state().setup().header.text.len()&&core.page_state().setup().header.text.is_char_boundary(image.offset)));
+        assert!(core.undo());
+        assert_eq!(core.page_state().setup().header.images,old_images);
     }
 }
