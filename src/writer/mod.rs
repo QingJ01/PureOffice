@@ -681,10 +681,7 @@ impl WriterView {
             TableOp::InsertRowAbove => self.core.table_insert(table, false, r),
             TableOp::InsertColRight => self.core.table_insert(table, true, c + 1),
             TableOp::InsertColLeft => self.core.table_insert(table, true, c),
-            TableOp::DeleteRow => {
-                self.core.cell_sel = Some(CellSel { table, anchor: (r, 0), head: (r, 0), kind: CellSelKind::Rows });
-                self.core.table_delete_selected();
-            }
+            TableOp::DeleteRow => self.core.table_delete_row(table, r),
             TableOp::DeleteCol => {
                 self.core.cell_sel = Some(CellSel { table, anchor: (0, c), head: (0, c), kind: CellSelKind::Cols });
                 self.core.table_delete_selected();
@@ -3356,6 +3353,36 @@ mod ime_tests {
             assert!(view.core.text_of(id).unwrap().text.contains('N'));
             assert_eq!(EntityInputHandler::marked_text_range(view, window, cx), None);
         }).unwrap();
+    }
+
+    #[gpui::test]
+    fn writer_refused_tracked_row_delete_preserves_typing(cx: &mut TestAppContext) {
+        for (rows, header_rows) in [(1, 0), (2, 1)] {
+            let rows: Vec<_> = (0..rows).map(|_| vec![crate::model::TableCell {
+                blocks: vec![Block::text("cell")], ..crate::model::TableCell::empty()
+            }]).collect();
+            let cell_id = rows[0][0].blocks[0].id;
+            let table = Block::new(BlockKind::Table(crate::model::Table {
+                col_widths: vec![100.], col_aligns: vec![], header_rows, header_col: false,
+                row_revisions: vec![None; rows.len()], rows,
+            }), RichText::default());
+            let doc = Document {
+                blocks: vec![table], tracking: TrackSettings { enabled: true, author: "Ada".into() },
+                ..Default::default()
+            };
+            let view = cx.add_window(|window, cx| WriterView::build(doc, None, Default::default(), window, cx));
+            view.update(cx, |view, window, cx| {
+                let caret = Selection::caret(Pos::new(cell_id, 4));
+                view.core.sel = caret;
+                let before = view.core.doc.clone();
+                view.table_op(super::TableOp::DeleteRow, cx);
+                assert_eq!(view.core.doc, before);
+                assert!(view.notice.is_some());
+                EntityInputHandler::replace_text_in_range(view, None, "!", window, cx);
+                assert_eq!(view.core.text_of(cell_id).unwrap().text, "cell!", "row deletion refusal blocked typing");
+                assert!(view.core.cell_sel.is_none());
+            }).unwrap();
+        }
     }
 
     #[gpui::test]

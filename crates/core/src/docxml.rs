@@ -83,23 +83,40 @@ fn attrs_of(e: &quick_xml::events::BytesStart) -> Result<Vec<(String, String)>> 
 
 pub fn parse(xml: &str) -> Result<Document> {
     let nodes = parse_dom(xml)?;
-    fn validate_row_attributes(nodes: &[Node], parent: &str, in_table: bool) -> Result<()> {
+    fn validate_section_and_move_attributes(nodes: &[Node], parent: &str) -> Result<()> {
         for node in nodes {
             if let Node::El(element) = node {
                 parse_section_revision(element)?;
                 parse_move_revision(element)?;
                 if element.attr("move-revision").is_some() && !matches!(parent, "" | "document" | "doc" | "fragment") { anyhow::bail!("nested move revisions are unsupported"); }
                 if element.attr("section-previous").is_some() && !matches!(parent, "" | "document" | "doc" | "fragment") { anyhow::bail!("nested section revisions are unsupported"); }
-                let marked = ["row-change", "row-id", "row-author", "row-date"].iter().any(|name| element.attr(name).is_some());
-                if marked && (element.name != "tr" || !in_table || !matches!(parent, "table" | "thead" | "tbody" | "tfoot")) {
-                    anyhow::bail!("orphan table row revision metadata");
-                }
-                validate_row_attributes(&element.children, &element.name, in_table || element.name == "table")?;
+                validate_section_and_move_attributes(&element.children, &element.name)?;
             }
         }
         Ok(())
     }
-    validate_row_attributes(&nodes, "", false)?;
+    validate_section_and_move_attributes(&nodes, "")?;
+    fn validate_row_attributes(nodes: &[Node], accepts_rows: bool) -> Result<()> {
+        for element in nodes.iter().filter_map(|node| if let Node::El(e) = node { Some(e) } else { None }) {
+            let name = element.name.as_str();
+            let known = is_block_tag(name)
+                && !matches!(name, "markdown-source" | "whiteboard" | "sheet" | "task" | "chat_card" | "bookmark" | "html5-block" | "okr")
+                && (name != "figure" || figure_source(element).is_some());
+            if !known && !matches!(name,
+                "document" | "doc" | "fragment" | "title" | "comments" | "comment" | "tracking" | "page-break"
+                | "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" | "colgroup" | "col"
+                | "br" | "b" | "strong" | "em" | "i" | "u" | "del" | "s" | "code" | "a" | "span" | "button"
+            ) { continue; }
+            let marked = ["row-change", "row-id", "row-author", "row-date"].iter().any(|name| element.attr(name).is_some());
+            if marked && (name != "tr" || !accepts_rows) {
+                anyhow::bail!("orphan table row revision metadata");
+            }
+            let rows = name == "table" || accepts_rows && matches!(name, "thead" | "tbody" | "tfoot");
+            validate_row_attributes(&element.children, rows)?;
+        }
+        Ok(())
+    }
+    validate_row_attributes(&nodes, false)?;
     let mut doc = Document { blocks: vec![], ..Default::default() };
     let mut top = nodes;
     // Only known document wrappers may be unwrapped; unknown blocks keep their attributes.
@@ -894,6 +911,17 @@ fn parse_row_revision(e: &Element) -> Result<Option<Tracked>> {
 #[cfg(test)]
 mod row_revision_tests {
     use super::*;
+
+    #[test]
+    fn table_row_revision_attributes_preserve_opaque_markup() {
+        let raw = r#"<plugin-widget row-id="record-8"><p row-change="plugin-value">opaque</p></plugin-widget>"#;
+        let inline = r#"<plugin-field row-id="record-9"/>"#;
+        let xml = format!("<document>{raw}<p>A{inline}B</p></document>");
+        let saved = serialize(&parse(&xml).expect("opaque metadata must not be parsed as a table row revision"));
+        assert!(saved.contains(raw), "{saved}");
+        assert!(saved.contains(inline), "{saved}");
+        assert!(parse(&saved).is_ok());
+    }
 
     #[test]
     fn table_row_revisions_docxml_round_trip_twice_and_reject_unsafe_shapes() {
