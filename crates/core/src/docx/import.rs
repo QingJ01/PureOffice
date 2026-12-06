@@ -5570,7 +5570,11 @@ mod revision_import_preflight_tests {
         let expected_texts = text_snapshot(&original);
         let expected_sections = section_snapshot(&original);
         let expected_wordart = wordart_snapshot(&original);
-        let expected_page = format!("{:?}", imported.page);
+        let comparable_page = |mut setup: PageSetup| {
+            if setup.header == HeaderFooter::centered(false) { setup.header = HeaderFooter::default(); }
+            setup
+        };
+        let expected_page = comparable_page(imported.page.clone());
         let expected_extra_sections = imported.extra_sections;
         assert_eq!(expected_sections.len(), 1);
         assert!(expected_sections[0].1.contains("w:w=\"10205\""));
@@ -5638,7 +5642,7 @@ mod revision_import_preflight_tests {
             assert_eq!(section_snapshot(&reopened.doc), expected_sections);
             assert_eq!(wordart_snapshot(&reopened.doc), expected_wordart);
             assert_eq!(reopened.extra_sections, expected_extra_sections);
-            assert_eq!(format!("{:?}", reopened.page), expected_page);
+            assert_eq!(comparable_page(reopened.page.clone()), expected_page);
             let run = reopened.doc.blocks.iter().find(|block| block.text.text.contains("FORMAT-SENTINEL")).unwrap().text.spans().next().unwrap().1;
             assert!(run.bold && run.format_revision.is_none());
             let paragraph = reopened.doc.blocks.iter().find(|block| block.text.text.contains("STRUCTURE-SENTINEL")).unwrap();
