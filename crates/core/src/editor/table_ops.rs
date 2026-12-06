@@ -747,6 +747,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn table_row_revision_range_includes_blank_row_when_selection_crosses_its_end() {
+        for accept in [false, true] {
+            let (mut core, table) = core_with(3, 1);
+            let data = core.table_mut(table).unwrap();
+            data.row_revisions[1] = Some(row_marker(TrackKind::Del, "1"));
+            data.rows[1][0].blocks = vec![Block::text("")];
+            let start = Pos::new(data.rows[1][0].blocks[0].id, 0);
+            let end = Pos::new(data.rows[2][0].blocks[0].id, 0);
+            let before = core.doc.clone();
+            assert_eq!(core.review_range(start, end, accept), 1);
+            assert_eq!(core.table(table).unwrap().rows.len(), if accept { 2 } else { 3 });
+            assert!(core.undo());
+            assert_eq!(core.doc, before);
+        }
+    }
+
     fn core_with(nr: usize, nc: usize) -> (Core, BlockId) {
         let t = Table { column_grid: None, column_revisions: vec![None; nc],
             col_widths: vec![Table::DEFAULT_WIDTH; nc],
