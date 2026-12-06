@@ -1829,15 +1829,20 @@ impl Core {
             return Some(ReviewTarget { position: Pos::new(p.block, 0), kind: ReviewKind::ParagraphMark, id: revision.id.clone() });
         }
         if kind.is_none_or(|kind| kind == ReviewKind::TableRow) {
-            let path = self.path(p.block)?;
-            for (index, segment) in path.iter().enumerate() {
-                if let Seg::Cell(row, _, _) = segment
-                    && let Some(Block { kind: BlockKind::Table(table), .. }) = block_at(&self.doc.blocks, &path[..index])
-                    && let Some(revision) = table.row_revisions.get(*row).and_then(Option::as_ref)
-                    && let Some(position) = row_review_position(table, *row)
-                {
-                    return Some(ReviewTarget { position, kind: ReviewKind::TableRow, id: revision.id.clone() });
-                }
+            return self.row_review_target_at(p.block);
+        }
+        None
+    }
+
+    fn row_review_target_at(&self, block: BlockId) -> Option<ReviewTarget> {
+        let path = self.path(block)?;
+        for (index, segment) in path.iter().enumerate() {
+            if let Seg::Cell(row, _, _) = segment
+                && let Some(Block { kind: BlockKind::Table(table), .. }) = block_at(&self.doc.blocks, &path[..index])
+                && let Some(revision) = table.row_revisions.get(*row).and_then(Option::as_ref)
+                && let Some(position) = row_review_position(table, *row)
+            {
+                return Some(ReviewTarget { position, kind: ReviewKind::TableRow, id: revision.id.clone() });
             }
         }
         None
@@ -2153,9 +2158,16 @@ impl Core {
             if let Some(revision) = &block.move_revision { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::Move, id: revision.name.clone() }); }
             Some(revisions)
         }).flatten().collect();
-        let mut row_targets = Vec::new();
-        collect_row_targets(&self.doc.blocks, None, None, &mut row_targets);
-        structural.extend(row_targets.into_iter().filter(|target| self.range_in(target.position.block, &units).is_some()));
+        if let Some(start) = self.unit_index(&units, range_start.block)
+            && let Some(end) = self.unit_index(&units, range_end.block)
+            && let Some(selected) = units.get(start..=end)
+        {
+            let mut seen = HashSet::default();
+            structural.extend(selected.iter()
+                .filter(|unit| unit.scope.is_some() && (start == end || !unit.text || unit.id != range_end.block || range_end.offset > 0))
+                .filter_map(|unit| self.row_review_target_at(unit.id))
+                .filter(|target| seen.insert(target.position.block)));
+        }
         let mut column_groups = HashSet::default();
         structural.retain(|target| target.kind != ReviewKind::TableColumn || column_groups.insert(target.id.clone()));
         structural.sort_by_key(|target| match target.kind { ReviewKind::ParagraphFormat => 0, ReviewKind::ParagraphMark => 1, _ => 2 });
