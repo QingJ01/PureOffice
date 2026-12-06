@@ -688,6 +688,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn table_row_revision_range_excludes_unselected_start() {
+        for reverse in [false, true] {
+            let (mut core, table) = core_with(3, 2);
+            let data = core.table_mut(table).unwrap();
+            data.row_revisions[1] = Some(row_marker(TrackKind::Del, "1"));
+            let last = &data.rows[1][1].blocks[0];
+            let start = Pos::new(last.id, last.text.text.len());
+            let end = Pos::new(data.rows[2][0].blocks[0].id, 1);
+            let (from, to) = if reverse { (end, start) } else { (start, end) };
+            let before = core.doc.clone();
+            assert_eq!(core.review_range(from, to, true), 0);
+            assert_eq!(core.doc, before);
+        }
+    }
+
+    #[test]
+    fn table_row_revision_range_includes_blank_final_row() {
+        for accept in [false, true] {
+            let (mut core, table) = core_with(2, 1);
+            core.doc.blocks.pop();
+            let data = core.table_mut(table).unwrap();
+            data.row_revisions[1] = Some(row_marker(TrackKind::Del, "1"));
+            data.rows[1][0].blocks = vec![Block::text("")];
+            let start = data.rows[0][0].blocks[0].id;
+            let end = data.rows[1][0].blocks[0].id;
+            let before = core.doc.clone();
+            assert_eq!(core.review_range(Pos::new(start, 0), Pos::new(end, 0), accept), 1);
+            assert_eq!(core.table(table).unwrap().rows.len(), if accept { 1 } else { 2 });
+            assert!(!core.has_tracked());
+            assert!(core.undo());
+            assert_eq!(core.doc, before);
+        }
+    }
+
     fn core_with(nr: usize, nc: usize) -> (Core, BlockId) {
         let t = Table {
             col_widths: vec![Table::DEFAULT_WIDTH; nc],
