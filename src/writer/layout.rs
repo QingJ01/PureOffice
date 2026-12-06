@@ -380,9 +380,7 @@ fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure) -> V
         let mut style = run_style(&b.kind, row.depth);
         // 段落属性 (M3): spaced before/after, line spacing and indents.
         let para = b.para;
-        if para.line_spacing > 0. {
-            style.line *= para.line_spacing;
-        }
+        style.line = para.line_height(style.line);
         style.before += para.space_before;
         style.after += para.space_after;
         style.indent += para.indent_left.max(0.);
@@ -420,7 +418,7 @@ fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure) -> V
             });
             continue;
         }
-        let lines = measure(b, &style, (content_w - style.indent - marker_w - right - para.indent_first.max(0.)).max(8.));
+        let lines = measure_paragraph(b, &style, (content_w - style.indent - marker_w - right - para.indent_first.max(0.)).max(8.), measure);
         let h: f32 = lines.iter().map(|l| l.h_or(style.line)).sum();
         out.push(Chunk { id: b.id, style, lines, marker, atomic: false, h, before: style.before, after: style.after, page_break: false, wrap: None, x: style.indent, align: b.align, indent_first: para.indent_first.max(0.), indent_right: right });
     }
@@ -431,6 +429,14 @@ fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure) -> V
 /// the tests pass `para_lines`. The width is the text column left for that
 /// block (already minus indent and marker).
 pub type Measure<'a> = &'a mut dyn FnMut(&Block, &RunStyle, f32) -> Vec<Line>;
+
+fn measure_paragraph(block: &Block, style: &RunStyle, width: f32, measure: Measure) -> Vec<Line> {
+    let mut lines = measure(block, style, width);
+    if matches!(block.para.absolute_line_spacing, Some(crate::model::AbsoluteLineSpacing::Exact(_))) {
+        for line in &mut lines { line.h = style.line; }
+    }
+    lines
+}
 
 pub(super) const CELL_RICH_GAP:f32=1.;
 
@@ -448,8 +454,8 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     let content_h = setup.content_h();
     let mut inlines=std::collections::HashMap::new();let mut table_rows=std::collections::HashMap::new();
     doc.for_each_block(|b|match &b.kind {
-        BlockKind::TextBox(t) if t.word_art.is_none()=>{let s=RunStyle::new(11.,14.,0.,0.);inlines.insert(b.id,measure(b,&s,(t.w.unwrap_or(200.).min(content_w)-16.).max(1.)));},
-        BlockKind::Table(t)=>{let total=t.col_widths.iter().sum::<f32>().max(1.);let mut heights=vec![26f32;t.rows.len()];let mut spans=vec![];for (r,row) in t.rows.iter().enumerate() {for (c,cell) in row.iter().enumerate().filter(|(_,c)|!c.is_covered()) {let w=(content_w*t.col_widths.iter().skip(c).take(cell.colspan.max(1) as usize).sum::<f32>()/total-12.).max(1.);let mut h=4.;for block in &cell.blocks {let s=run_style(&block.kind,0);let lines=measure(block,&s,w);h+=lines.iter().map(|l|l.h_or(s.line)).sum::<f32>();inlines.insert(block.id,lines);}let children=cell.blocks.iter().map(|block|cell_rich_child_count(block,inlines.get(&block.id).map(|lines|lines.as_slice()))).sum::<usize>();h+=CELL_RICH_GAP*children.saturating_sub(1) as f32;let span=cell.rowspan.max(1) as usize;spans.push((r,span,h));}}for (r,span,h) in spans {let end=(r+span).min(heights.len());if end>r {let have=heights[r..end].iter().sum::<f32>();let extra=(h-have).max(0.)/(end-r) as f32;for row in &mut heights[r..end] {*row+=extra;}}}table_rows.insert(b.id,heights);},_=>{}
+        BlockKind::TextBox(t) if t.word_art.is_none()=>{let mut s=RunStyle::new(11.,14.,0.,0.);s.line=b.para.line_height(s.line);inlines.insert(b.id,measure_paragraph(b,&s,(t.w.unwrap_or(200.).min(content_w)-16.).max(1.),measure));},
+        BlockKind::Table(t)=>{let total=t.col_widths.iter().sum::<f32>().max(1.);let mut heights=vec![26f32;t.rows.len()];let mut spans=vec![];for (r,row) in t.rows.iter().enumerate() {for (c,cell) in row.iter().enumerate().filter(|(_,c)|!c.is_covered()) {let w=(content_w*t.col_widths.iter().skip(c).take(cell.colspan.max(1) as usize).sum::<f32>()/total-12.).max(1.);let mut h=4.;for block in &cell.blocks {let mut s=run_style(&block.kind,0);s.line=block.para.line_height(s.line);let lines=measure_paragraph(block,&s,w,measure);h+=lines.iter().map(|l|l.h_or(s.line)).sum::<f32>();inlines.insert(block.id,lines);}let children=cell.blocks.iter().map(|block|cell_rich_child_count(block,inlines.get(&block.id).map(|lines|lines.as_slice()))).sum::<usize>();h+=CELL_RICH_GAP*children.saturating_sub(1) as f32;let span=cell.rowspan.max(1) as usize;spans.push((r,span,h));}}for (r,span,h) in spans {let end=(r+span).min(heights.len());if end>r {let have=heights[r..end].iter().sum::<f32>();let extra=(h-have).max(0.)/(end-r) as f32;for row in &mut heights[r..end] {*row+=extra;}}}table_rows.insert(b.id,heights);},_=>{}
     });
     let mut list = chunks(doc, content_w, content_h, measure);for c in &mut list {if let Some(rows)=table_rows.get(&c.id) {c.h=rows.iter().sum::<f32>()+4.;}
         if let Some(lines)=inlines.get(&c.id) {c.h=c.h.max(lines.iter().map(|l|l.h_or(14.)).sum::<f32>()+8.);}}
@@ -583,7 +589,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
         {
             indent_right += float_w;
             let marker_w = if c.marker.is_some() { MARKER_W } else { 0. };
-            remeasured = measure(b, &c.style, (content_w - c.x - marker_w - c.indent_right - c.indent_first - float_w).max(8.));
+            remeasured = measure_paragraph(b, &c.style, (content_w - c.x - marker_w - c.indent_right - c.indent_first - float_w).max(8.), measure);
             lines = &remeasured;
         }
         let mut line_ix = 0usize;
@@ -701,6 +707,24 @@ pub fn all_lines(pages: &Pages) -> Vec<(BlockId, std::ops::Range<usize>)> {
 #[cfg(test)]
 mod tests {
     fn rich_measure(b:&Block,s:&RunStyle,w:f32)->Vec<Line> {rich_lines(&b.text,s,w,&mut |text,_,size| (text.graphemes(true).count() as f32*size*0.55,size*0.8,size*0.2))}
+
+    #[test]
+    fn pr18_round4_0003_saved_body_keeps_its_22px_line_box() {
+        let doc = Document { blocks: vec![Block::text("line\nline")], ..Default::default() };
+        let reopened = crate::docx::import(&crate::docx::export(&doc, &Default::default()).bytes, &Default::default()).unwrap().doc;
+        let parts = chunks(&reopened, 400., 600., &mut rich_measure);
+        assert_eq!(parts[0].style.line, 22.); assert_eq!(parts[0].lines[0].h, 22.);
+    }
+
+    #[test]
+    fn pr18_round3_0003_absolute_spacing_participates_in_pagination() {
+        for spacing in [crate::model::AbsoluteLineSpacing::Exact(480), crate::model::AbsoluteLineSpacing::AtLeast(480)] {
+            let mut block = Block::text("line"); block.para.absolute_line_spacing = Some(spacing);
+            let document = Document { blocks: vec![block], ..Default::default() };
+            let parts = chunks(&document, 400., 600., &mut rich_measure);
+            assert_eq!(parts[0].style.line, 32.); assert_eq!(parts[0].lines[0].h, 32.);
+        }
+    }
 
     #[test]
     fn inline_sizes_wrap_grow_lines_and_paginate_without_overlap() {

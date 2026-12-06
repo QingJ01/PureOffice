@@ -97,6 +97,7 @@ pub struct Marks {
     /// 修订: this run is an insertion/deletion under review (w:ins/w:del).
     /// Metadata like `comment`, not styling.
     pub tracked: Option<Tracked>,
+    pub format_revision: Option<RunFormatRevision>,
     pub word_art_effect_xml: Option<Vec<String>>,
 }
 
@@ -109,6 +110,19 @@ pub struct Tracked {
     pub id: String,
     pub author: String,
     pub date: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevisionMetadata {
+    pub id: String,
+    pub author: String,
+    pub date: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunFormatRevision {
+    pub metadata: RevisionMetadata,
+    pub previous: Box<Marks>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,17 +492,54 @@ fn typing_marks(m: &Marks) -> Marks {
 
 /// 段落属性 (M3): px at 96 dpi; `line_spacing` is a multiple (1.0 = single).
 /// DocxXML keeps them as attributes on the block tag; DOCX as `w:pPr`.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AbsoluteLineSpacing { Exact(i32), AtLeast(i32) }
+
+impl AbsoluteLineSpacing {
+    pub fn parse(rule: &str, value: &str) -> Option<Self> {
+        let value = value.parse().ok()?;
+        match rule { "exact" => Some(Self::Exact(value)), "atLeast" => Some(Self::AtLeast(value)), _ => None }
+    }
+    pub fn rule(self) -> &'static str { match self { Self::Exact(_) => "exact", Self::AtLeast(_) => "atLeast" } }
+    pub fn twips(self) -> i32 { match self { Self::Exact(value) | Self::AtLeast(value) => value } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Paragraph {
     pub indent_first: f32,
     pub indent_left: f32,
     pub indent_right: f32,
     pub line_spacing: f32,
+    #[serde(default)]
+    pub absolute_line_spacing: Option<AbsoluteLineSpacing>,
     pub space_before: f32,
     pub space_after: f32,
 }
 
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ParagraphFormat {
+    pub align: Align,
+    pub bg: Option<ColorName>,
+    pub para: Paragraph,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParagraphFormatRevision {
+    pub metadata: RevisionMetadata,
+    pub previous: ParagraphFormat,
+}
+
 impl Paragraph {
+    pub fn line_height(&self, inherited: f32) -> f32 {
+        match self.absolute_line_spacing {
+            Some(AbsoluteLineSpacing::Exact(twips)) => (twips as f32 / 15.).max(1.),
+            Some(AbsoluteLineSpacing::AtLeast(twips)) => inherited.max(twips as f32 / 15.),
+            None if self.line_spacing > 0. => inherited * self.line_spacing,
+            None => inherited,
+        }
+    }
+
     pub fn is_default(&self) -> bool {
         *self == Paragraph::default()
     }
@@ -1178,6 +1229,8 @@ pub struct Block {
     pub folded: bool,
     /// 段落属性: indents, line spacing, space before/after.
     pub para: Paragraph,
+    pub paragraph_format_revision: Option<ParagraphFormatRevision>,
+    pub paragraph_mark: Option<Tracked>,
 }
 
 impl Block {
@@ -1191,6 +1244,8 @@ impl Block {
             children: vec![],
             folded: false,
             para: Paragraph::default(),
+            paragraph_format_revision: None,
+            paragraph_mark: None,
         }
     }
 

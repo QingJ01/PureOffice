@@ -264,6 +264,9 @@ impl DocxWriter<'_> {
         if let Some(num_id) = num {
             write!(p, "<w:numPr><w:ilvl w:val=\"{ilvl}\"/><w:numId w:val=\"{num_id}\"/></w:numPr>").unwrap();
         }
+        if let Some(mark) = &b.paragraph_mark {
+            write!(p, "<w:rPr><w:{}{}/></w:rPr>", if mark.kind == crate::model::TrackKind::Ins { "ins" } else { "del" }, revision_attrs(mark)).unwrap();
+        }
         if let Some(bg) = b.bg.as_ref().and_then(|c| crate::palette::bg_swatch(&c.0)) {
             write!(p, "<w:shd w:val=\"clear\" w:fill=\"{}\"/>", hex6(bg)).unwrap();
         }
@@ -288,7 +291,7 @@ impl DocxWriter<'_> {
             }
             p.push_str("/>");
         }
-        if para.line_spacing != 0. || para.space_before != 0. || para.space_after != 0. {
+        if para.absolute_line_spacing.is_some() || para.line_spacing != 0. || para.space_before != 0. || para.space_after != 0. {
             p.push_str("<w:spacing");
             if para.space_before != 0. {
                 write!(p, " w:before=\"{}\"", crate::page::px_to_twips(para.space_before)).unwrap();
@@ -296,10 +299,19 @@ impl DocxWriter<'_> {
             if para.space_after != 0. {
                 write!(p, " w:after=\"{}\"", crate::page::px_to_twips(para.space_after)).unwrap();
             }
-            if para.line_spacing != 0. {
+            if let Some(spacing) = para.absolute_line_spacing {
+                write!(p, " w:line=\"{}\" w:lineRule=\"{}\"", spacing.twips(), spacing.rule()).unwrap();
+            } else if para.line_spacing != 0. {
                 write!(p, " w:line=\"{}\" w:lineRule=\"auto\"", (para.line_spacing * 240.).round() as i32).unwrap();
             }
             p.push_str("/>");
+        }
+        if let Some(change) = &b.paragraph_format_revision {
+            let m = &change.metadata;
+            write!(p, "<w:pPrChange w:id=\"{}\" w:author=\"{}\" w:date=\"{}\">", xml_attr(&m.id), xml_attr(&m.author), xml_attr(&iso_date(&m.date).unwrap_or_else(|| m.date.clone()))).unwrap();
+            p.push_str("<w:pPr>");
+            p.push_str(&paragraph_format_properties(&change.previous));
+            p.push_str("</w:pPr></w:pPrChange>");
         }
         p.push_str("</w:pPr>");
         if p == "<w:pPr></w:pPr>" { String::new() } else { p }
@@ -1221,8 +1233,59 @@ fn run_props(m: &Marks) -> String {
         write!(r, "<w:shd w:val=\"clear\" w:fill=\"{fill}\"/>").unwrap();
     }
     if let Some(effects)=&m.word_art_effect_xml { for effect in effects { r.push_str(effect); } }
+    if let Some(change) = &m.format_revision {
+        let metadata = &change.metadata;
+        write!(r, "<w:rPrChange w:id=\"{}\" w:author=\"{}\" w:date=\"{}\">", xml_attr(&metadata.id), xml_attr(&metadata.author), xml_attr(&iso_date(&metadata.date).unwrap_or_else(|| metadata.date.clone()))).unwrap();
+        let mut previous = (*change.previous).clone();
+        previous.tracked = None;
+        previous.format_revision = None;
+        previous.comment = None;
+        previous.inline = None;
+        previous.link = None;
+        let old = run_props(&previous);
+        r.push_str(if old.is_empty() { "<w:rPr/>" } else { &old });
+        r.push_str("</w:rPrChange>");
+    }
     r.push_str("</w:rPr>");
     if r == "<w:rPr></w:rPr>" { String::new() } else { r }
+}
+
+fn revision_attrs(t: &crate::model::Tracked) -> String {
+    let mut attrs = String::new();
+    if !t.id.is_empty() { write!(attrs, " w:id=\"{}\"", xml_attr(&t.id)).unwrap(); }
+    if !t.author.is_empty() { write!(attrs, " w:author=\"{}\"", xml_attr(&t.author)).unwrap(); }
+    if !t.date.is_empty() { write!(attrs, " w:date=\"{}\"", xml_attr(&iso_date(&t.date).unwrap_or_else(|| t.date.clone()))).unwrap(); }
+    attrs
+}
+
+fn paragraph_format_properties(format: &crate::model::ParagraphFormat) -> String {
+    let mut p = String::new();
+    if let Some(bg) = format.bg.as_ref().and_then(|c| crate::palette::bg_swatch(&c.0)) {
+        write!(p, "<w:shd w:val=\"clear\" w:fill=\"{}\"/>", hex6(bg)).unwrap();
+    }
+    match format.align {
+        Align::Left => {}
+        Align::Center => p.push_str("<w:jc w:val=\"center\"/>"),
+        Align::Right => p.push_str("<w:jc w:val=\"right\"/>"),
+        Align::Justify => p.push_str("<w:jc w:val=\"both\"/>"),
+    }
+    let para = format.para;
+    if para.indent_first != 0. || para.indent_left != 0. || para.indent_right != 0. {
+        p.push_str("<w:ind");
+        if para.indent_left != 0. { write!(p, " w:left=\"{}\"", crate::page::px_to_twips(para.indent_left)).unwrap(); }
+        if para.indent_right != 0. { write!(p, " w:right=\"{}\"", crate::page::px_to_twips(para.indent_right)).unwrap(); }
+        if para.indent_first != 0. { write!(p, " w:firstLine=\"{}\"", crate::page::px_to_twips(para.indent_first)).unwrap(); }
+        p.push_str("/>");
+    }
+    if para.absolute_line_spacing.is_some() || para.line_spacing != 0. || para.space_before != 0. || para.space_after != 0. {
+        p.push_str("<w:spacing");
+        if para.space_before != 0. { write!(p, " w:before=\"{}\"", crate::page::px_to_twips(para.space_before)).unwrap(); }
+        if para.space_after != 0. { write!(p, " w:after=\"{}\"", crate::page::px_to_twips(para.space_after)).unwrap(); }
+        if let Some(spacing) = para.absolute_line_spacing { write!(p, " w:line=\"{}\" w:lineRule=\"{}\"", spacing.twips(), spacing.rule()).unwrap(); }
+        else if para.line_spacing != 0. { write!(p, " w:line=\"{}\" w:lineRule=\"auto\"", (para.line_spacing * 240.).round() as i32).unwrap(); }
+        p.push_str("/>");
+    }
+    p
 }
 
 /// `<w:r>` text with `\t` → `<w:tab/>` and `\n` → `<w:br/>`.
@@ -1741,6 +1804,10 @@ mod tests {
         let mut text = RichText::default();
         text.push("删除", Marks { bold: true, tracked: Some(Tracked { kind: TrackKind::Del, id: "73".into(), author: "Local Author".into(), date: "2026-02-03T04:05:06Z".into() }), ..Default::default() });
         text.push("插入🙂", Marks { italic: true, tracked: Some(Tracked { kind: TrackKind::Ins, id: "74".into(), author: "Local Author".into(), date: "2026-02-03T04:05:07Z".into() }), ..Default::default() });
+        text.push(" plain text", Marks { format_revision: Some(RunFormatRevision {
+            metadata: RevisionMetadata { id: "75".into(), author: "Another Author".into(), date: "2026-02-03T04:05:08Z".into() },
+            previous: Box::new(Marks { italic: true, ..Default::default() }),
+        }), ..Default::default() });
         doc.blocks.push(Block::new(BlockKind::Text, text));
         let bytes = export(&doc, &Options::default()).bytes;
         let parts = unzip(&bytes);
@@ -1750,12 +1817,89 @@ mod tests {
         let imported = import(&bytes, &ImportOptions::default()).unwrap();
         assert!(imported.doc.tracking.enabled);
         assert_eq!(imported.doc.tracking.author, TrackSettings::default().author);
-        let paragraph = imported.doc.blocks.iter().find(|b| b.text.text == "删除插入🙂").unwrap();
+        let paragraph = imported.doc.blocks.iter().find(|b| b.text.text == "删除插入🙂 plain text").unwrap();
         let revisions: Vec<_> = paragraph.text.spans().filter_map(|(_, m)| m.tracked.clone()).collect();
         assert_eq!(revisions, vec![
             Tracked { kind: TrackKind::Del, id: "73".into(), author: "Local Author".into(), date: "2026-02-03T04:05:06Z".into() },
             Tracked { kind: TrackKind::Ins, id: "74".into(), author: "Local Author".into(), date: "2026-02-03T04:05:07Z".into() },
         ]);
+        let format = paragraph.text.spans().find_map(|(_, marks)| marks.format_revision.as_ref()).unwrap();
+        assert_eq!(format.metadata.id, "75");
+        assert_eq!(format.metadata.author, "Another Author");
+        assert!(format.previous.italic);
+    }
+
+    #[test]
+    fn format_and_paragraph_mark_revisions_round_trip_through_docx() {
+        let mut doc = Document { blocks: vec![Block::text("A🙂B"), Block::text("paragraph")], ..Default::default() };
+        doc.tracking.enabled = true;
+        doc.tracking.author = "Ada".into();
+        let mut core = crate::editor::core::Core::new(doc);
+        let first = core.doc.blocks[0].id;
+        let paragraph = core.doc.blocks[1].id;
+        core.sel = crate::editor::core::Selection { anchor: crate::editor::core::Pos::new(first, 0), head: crate::editor::core::Pos::new(first, 1) };
+        core.apply_marks(|marks| marks.bold = true);
+        let run_format_id = core.text_of(first).unwrap().spans().next().unwrap().1.format_revision.as_ref().unwrap().metadata.id.clone();
+        core.set_align(&[paragraph], Align::Center);
+        let paragraph_format_id = core.block(paragraph).unwrap().paragraph_format_revision.as_ref().unwrap().metadata.id.clone();
+        core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(first, 1));
+        core.enter();
+        let paragraph_mark_id = core.block(first).unwrap().paragraph_mark.as_ref().unwrap().id.clone();
+
+        let bytes = export(&core.doc, &Options::default()).bytes;
+        let body = unzip(&bytes)["word/document.xml"].clone();
+        assert!(body.contains("<w:rPrChange"), "{body}");
+        assert!(body.contains("<w:pPrChange"), "{body}");
+        assert!(body.contains("<w:ins w:id="), "{body}");
+        let imported = import(&bytes, &ImportOptions::default()).unwrap();
+        let first_imported = imported.doc.blocks.iter().find(|b| b.text.text == "A").unwrap();
+        let run = first_imported.text.spans().next().unwrap().1;
+        assert!(run.bold);
+        assert!(!run.format_revision.as_ref().unwrap().previous.bold);
+        assert_eq!(run.format_revision.as_ref().unwrap().metadata.author, "Ada");
+        assert_eq!(run.format_revision.as_ref().unwrap().metadata.id, run_format_id);
+        assert_eq!(first_imported.paragraph_mark.as_ref().unwrap().id, paragraph_mark_id);
+        let formatted = imported.doc.blocks.iter().find(|b| b.paragraph_format_revision.is_some()).unwrap();
+        assert_eq!(formatted.align, Align::Center);
+        assert_eq!(formatted.paragraph_format_revision.as_ref().unwrap().previous.align, Align::Left);
+        assert_eq!(formatted.paragraph_format_revision.as_ref().unwrap().metadata.id, paragraph_format_id);
+
+        let mut review = crate::editor::core::Core::new(imported.doc);
+        assert!(review.review_by_id(crate::editor::core::ReviewKind::RunFormat, &run_format_id, false));
+        assert!(review.review_by_id(crate::editor::core::ReviewKind::ParagraphFormat, &paragraph_format_id, false));
+        assert!(review.review_by_id(crate::editor::core::ReviewKind::ParagraphMark, &paragraph_mark_id, false));
+        assert!(review.doc.blocks.iter().any(|b| b.text.text == "A🙂B"));
+    }
+
+    #[test]
+    fn format_and_boundary_revisions_round_trip_inside_table_cells() {
+        let mut cell = TableCell::empty();
+        cell.blocks = vec![Block::text("A🙂B"), Block::text("cell format")];
+        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![cell]] };
+        let mut doc = Document { blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() };
+        doc.tracking.enabled = true;
+        doc.tracking.author = "Ada".into();
+        let mut core = crate::editor::core::Core::new(doc);
+        let (first, formatted) = match &core.doc.blocks[0].kind {
+            BlockKind::Table(table) => (table.rows[0][0].blocks[0].id, table.rows[0][0].blocks[1].id),
+            _ => unreachable!(),
+        };
+        core.set_align(&[formatted], Align::Center);
+        core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(first, 1));
+        core.enter();
+        let mark_id = core.block(first).unwrap().paragraph_mark.as_ref().unwrap().id.clone();
+        let format_id = core.block(formatted).unwrap().paragraph_format_revision.as_ref().unwrap().metadata.id.clone();
+        let bytes = export(&core.doc, &Options::default()).bytes;
+        let imported = import(&bytes, &ImportOptions::default()).unwrap();
+        let table = imported.doc.blocks.iter().find_map(|b| if let BlockKind::Table(t) = &b.kind { Some(t) } else { None }).unwrap();
+        assert!(table.rows[0][0].blocks.iter().any(|b| b.paragraph_mark.as_ref().is_some_and(|m| m.id == mark_id)));
+        assert!(table.rows[0][0].blocks.iter().any(|b| b.paragraph_format_revision.as_ref().is_some_and(|r| r.metadata.id == format_id)));
+        let mut review = crate::editor::core::Core::new(imported.doc);
+        assert!(review.review_by_id(crate::editor::core::ReviewKind::ParagraphMark, &mark_id, false));
+        assert!(review.review_by_id(crate::editor::core::ReviewKind::ParagraphFormat, &format_id, false));
+        let table = match &review.doc.blocks[0].kind { BlockKind::Table(t) => t, _ => unreachable!() };
+        assert_eq!(table.rows[0][0].blocks[0].text.text, "A🙂B");
+        assert_eq!(table.rows[0][0].blocks[1].align, Align::Left);
     }
 
     #[test]

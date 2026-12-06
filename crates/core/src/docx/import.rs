@@ -145,7 +145,7 @@ fn revision_name(reader: &NsReader<&[u8]>, raw: &[u8], part: &str) -> Result<(St
 fn is_unmodeled_revision(namespace: &str, local: &str) -> bool {
     if namespace == WORD_NS || namespace == STRICT_WORD_NS {
         matches!(local,
-            "rPrChange" | "pPrChange" | "sectPrChange" | "tblPrChange" | "tblPrExChange" | "tblGridChange" |
+            "sectPrChange" | "tblPrChange" | "tblPrExChange" | "tblGridChange" |
             "trPrChange" | "tcPrChange" | "numberingChange" | "cellIns" | "cellDel" | "cellMerge" |
             "moveFrom" | "moveTo" | "moveFromRangeStart" | "moveFromRangeEnd" | "moveToRangeStart" | "moveToRangeEnd" |
             "delInstrText" |
@@ -185,6 +185,51 @@ fn check_revision_wrapper_attributes(attrs: &[RevisionAttribute], part: &str) ->
             return Err(revision_unsupported(part, "tracked wrapper attributes are not consumed losslessly"));
         }
     }
+    Ok(())
+}
+
+fn check_property_revision(stack: &[RevisionFrame], frame: &RevisionFrame, attrs: &[RevisionAttribute], part: &str) -> Result<(), ImportError> {
+    let fail = || revision_unsupported(part, "property revision is outside a canonical paragraph/run or contains unsupported history");
+    let is_change = matches!(frame.local.as_str(), "rPrChange" | "pPrChange")
+        && (is_wordprocessing_namespace(&frame.namespace) || frame.raw == format!("w:{}", frame.local));
+    let Some(index) = stack.iter().rposition(|ancestor| matches!(ancestor.local.as_str(), "rPrChange" | "pPrChange")) else {
+        if !is_change { return Ok(()); }
+        let expected_parent = if frame.local == "rPrChange" { "rPr" } else { "pPr" };
+        let parent_ok = stack.last().is_some_and(|p| p.local == expected_parent && p.namespace == WORD_NS);
+        let path: Vec<&str> = stack.iter().map(|p| p.raw.as_str()).collect();
+        let run_body: &[&str] = &["w:document", "w:body", "w:p", "w:r", "w:rPr"];
+        let run_cell: &[&str] = &["w:document", "w:body", "w:tbl", "w:tr", "w:tc", "w:p", "w:r", "w:rPr"];
+        let para_body: &[&str] = &["w:document", "w:body", "w:p", "w:pPr"];
+        let para_cell: &[&str] = &["w:document", "w:body", "w:tbl", "w:tr", "w:tc", "w:p", "w:pPr"];
+        let path_ok = if frame.local == "rPrChange" { path.as_slice() == run_body || path.as_slice() == run_cell }
+            else { path.as_slice() == para_body || path.as_slice() == para_cell };
+        if frame.raw != format!("w:{}", frame.local) || frame.namespace != WORD_NS || !parent_ok || !path_ok { return Err(fail()); }
+        let mut seen_attrs = HashSet::new();
+        for a in attrs {
+            if a.raw == "xmlns" || a.raw.starts_with("xmlns:") { continue; }
+            if a.raw != format!("w:{}", a.local) || a.namespace != WORD_NS || !matches!(a.local.as_str(), "id" | "author" | "date") || !seen_attrs.insert(a.raw.as_str()) { return Err(fail()); }
+        }
+        return Ok(());
+    };
+    let relative = stack.len() - index;
+    let expected = if stack[index].local == "rPrChange" { "rPr" } else { "pPr" };
+    if frame.raw != format!("w:{}", frame.local) || frame.namespace != WORD_NS { return Err(fail()); }
+    if relative == 1 {
+        if frame.local != expected || attrs.iter().any(|a| a.raw != "xmlns" && !a.raw.starts_with("xmlns:")) { return Err(fail()); }
+    } else if relative == 2 {
+        let allowed = if expected == "rPr" { matches!(frame.local.as_str(), "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "rFonts" | "shd" | "color" | "sz" | "szCs" | "vertAlign") }
+            else { matches!(frame.local.as_str(), "shd" | "jc" | "ind" | "spacing") };
+        if stack.last().is_none_or(|p| p.local != expected) || !allowed { return Err(fail()); }
+        let allowed_attrs: &[&str] = match frame.local.as_str() {
+            "rFonts" => &["ascii", "hAnsi", "eastAsia"], "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "color" | "sz" | "szCs" | "vertAlign" | "jc" => &["val"],
+            "shd" => &["val", "fill"], "ind" => &["left", "right", "firstLine"], "spacing" => &["before", "after", "line", "lineRule"], _ => &[],
+        };
+        let mut seen_attrs = HashSet::new();
+        for a in attrs {
+            if a.raw == "xmlns" || a.raw.starts_with("xmlns:") { continue; }
+            if a.raw != format!("w:{}", a.local) || a.namespace != WORD_NS || !allowed_attrs.contains(&a.local.as_str()) || !seen_attrs.insert(a.raw.as_str()) { return Err(fail()); }
+        }
+    } else { return Err(fail()); }
     Ok(())
 }
 
@@ -297,6 +342,12 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
         && stack.iter().map(|frame| frame.raw.as_str()).eq(["w:document", "w:body", "w:p", "w:pPr"]);
     let mut frame = RevisionFrame { raw, local, namespace, is_section, preserved_intermediate_section, tracked_token: false, rpr_seen: false, rpr_properties: HashSet::new() };
     let attrs = revision_attributes(reader, event, part)?;
+    if matches!(frame.local.as_str(), "rPrChange" | "pPrChange")
+        && (is_wordprocessing_namespace(&frame.namespace) || frame.raw == format!("w:{}", frame.local)) && empty
+    {
+        return Err(revision_unsupported(part, "property revision has no previous property set"));
+    }
+    check_property_revision(stack, &frame, &attrs, part)?;
     if is_main { capture_revision_story_ref(&frame, &attrs, stack, refs); }
     if matches!(frame.raw.as_str(), "w:ins" | "w:del") && frame.namespace == STRICT_WORD_NS {
         return Err(revision_unsupported(part, "strict OOXML tracked revisions are unsupported by the current importer"));
@@ -308,6 +359,14 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
         return Err(revision_unsupported(part, "unmodeled formatting or structural revision"));
     }
     if is_revision_element(&frame.namespace, &frame.local) {
+        let paragraph_mark = matches!(frame.local.as_str(), "ins" | "del") && stack.len() >= 5
+            && stack[stack.len() - 2].raw == "w:pPr" && stack[stack.len() - 1].raw == "w:rPr"
+            && supported_revision_path(&stack[..stack.len() - 2]);
+        if paragraph_mark {
+            if frame.raw != format!("w:{}", frame.local) || frame.namespace != WORD_NS || !empty { return Err(revision_unsupported(part, "paragraph-mark revision marker is not canonical and empty")); }
+            check_revision_wrapper_attributes(&attrs, part)?;
+            return Ok(());
+        }
         if !is_main { return Err(unsupported_revision_context(part, stack, "tracked text outside the supported main-document body")); }
         if frame.raw != format!("w:{}", frame.local) || !supported_revision_path(stack) {
             return Err(unsupported_revision_context(part, stack, "tracked wrapper is outside a canonical body paragraph or table-cell paragraph"));
@@ -318,6 +377,11 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
         *wrapper = Some(RevisionWrapper { depth, insert: frame.local == "ins", text_nodes: 0 });
     } else if let Some(active) = wrapper.as_mut() {
         frame.tracked_token = check_tracked_descendant(stack, &frame, &attrs, active, part, empty)?;
+    }
+    if stack.last().is_some_and(|parent| (parent.local == "rPrChange" && frame.local == "rPr") || (parent.local == "pPrChange" && frame.local == "pPr")) {
+        let parent = stack.last_mut().unwrap();
+        if parent.rpr_seen { return Err(revision_unsupported(part, "property revision has duplicate previous property sets")); }
+        parent.rpr_seen = true;
     }
     if frame.local == "delText" && frame.namespace == WORD_NS && wrapper.is_none() {
         return Err(unsupported_revision_context(part, stack, "orphan deleted text is not supported"));
@@ -365,6 +429,9 @@ fn scan_revision_part(xml: &str, part: &str, is_main: bool, limits: RevisionLimi
             Event::End(event) => {
                 let raw = String::from_utf8_lossy(event.name().as_ref()).into_owned();
                 if stack.last().is_none_or(|frame| frame.raw != raw) { return Err(ImportError::Malformed(format!("{part}: mismatched XML closing tag {raw}"))); }
+                if stack.last().is_some_and(|frame| matches!(frame.local.as_str(), "rPrChange" | "pPrChange") && !frame.rpr_seen) {
+                    return Err(revision_unsupported(part, "property revision has no previous property set"));
+                }
                 if stack.last().is_some_and(|frame| frame.tracked_token) && let Some(active) = wrapper.as_mut() { active.text_nodes += 1; }
                 if wrapper.as_ref().is_some_and(|active| active.depth == stack.len()) {
                     if wrapper.as_ref().is_some_and(|active| active.text_nodes == 0) { return Err(revision_unsupported(part, "tracked wrapper has no text node")); }
@@ -441,8 +508,14 @@ fn preflight_revisions_with_limits(z: &pureoffice_opc::Package, main: &str, main
 }
 
 fn has_tracked_revision(el: &El) -> bool {
-    el.namespace_uri == WORD_NS && matches!(el.name.as_str(), "w:ins" | "w:del")
+    el.namespace_uri == WORD_NS && matches!(el.name.as_str(), "w:ins" | "w:del" | "w:rPrChange" | "w:pPrChange")
         || el.children.iter().filter_map(Node::el).any(has_tracked_revision)
+}
+
+fn has_tracked_text_revision(el: &El, in_properties: bool) -> bool {
+    let in_properties = in_properties || matches!(el.name.as_str(), "w:pPr" | "w:rPr");
+    (el.namespace_uri == WORD_NS && matches!(el.name.as_str(), "w:ins" | "w:del") && !in_properties)
+        || el.children.iter().filter_map(Node::el).any(|child| has_tracked_text_revision(child, in_properties))
 }
 
 #[cfg(test)]
@@ -704,13 +777,217 @@ fn validate_field_revision_associations(document: &[Node], part: &str) -> Result
     Ok(())
 }
 
-fn tracked_overlaps_prefix(text: &RichText, cut: usize) -> bool {
-    cut > 0 && text.spans().any(|(range, marks)| range.start < cut && marks.tracked.is_some())
+fn revision_overlaps_prefix(text: &RichText, cut: usize) -> bool {
+    cut > 0 && text.spans().any(|(range, marks)| range.start < cut && (marks.tracked.is_some() || marks.format_revision.is_some()))
+}
+
+fn revision_property_error(part: &str, reason: &str) -> ImportError {
+    revision_unsupported(part, reason)
+}
+
+fn validate_property_attributes(el: &El, allowed: &[&str], part: &str) -> Result<(), ImportError> {
+    let mut seen = HashSet::new();
+    for (name, _) in &el.attrs {
+        if name == "xmlns" || name.starts_with("xmlns:") { continue; }
+        let local = name.strip_prefix("w:").ok_or_else(|| revision_property_error(part, "revision property attribute is not canonical"))?;
+        if !allowed.contains(&local) || !seen.insert(name.as_str()) {
+            return Err(revision_property_error(part, "revision property attributes are duplicated or unsupported"));
+        }
+    }
+    Ok(())
+}
+
+fn property_number(el: &El, name: &str, min: i64, max: i64, part: &str) -> Result<Option<i64>, ImportError> {
+    let Some(value) = el.attr(name) else { return Ok(None) };
+    let parsed = value.parse::<i64>().ok().filter(|value| (min..=max).contains(value));
+    parsed.map(Some).ok_or_else(|| revision_property_error(part, "revision property numeric value is invalid or outside the modeled range"))
+}
+
+fn property_on_off(el: &El, part: &str) -> Result<bool, ImportError> {
+    match el.attr("w:val").unwrap_or_default() {
+        "" | "1" | "true" | "on" => Ok(true),
+        "0" | "false" | "off" | "none" => Ok(false),
+        _ => Err(revision_property_error(part, "revision on/off property has an unsupported value")),
+    }
+}
+
+fn validate_run_property_state(rpr: &El, skip_change: bool, part: &str) -> Result<(), ImportError> {
+    let mut seen = HashSet::new();
+    let mut properties = Vec::new();
+    for child in rpr.children.iter().filter_map(Node::el) {
+        if skip_change && child.name == "w:rPrChange" { continue; }
+        if child.name != format!("w:{}", child.name.rsplit(':').next().unwrap_or(&child.name)) || child.namespace_uri != WORD_NS {
+            return Err(revision_property_error(part, "run revision properties use a namespace alias or rebound name"));
+        }
+        if !seen.insert(child.name.as_str()) {
+            return Err(revision_property_error(part, "run revision properties contain duplicate property nodes"));
+        }
+        let local = child.name.strip_prefix("w:").unwrap_or_default();
+        let attrs: &[&str] = match local {
+            "b" | "bCs" | "i" | "iCs" | "u" | "strike" => &["val"],
+            "rFonts" => &["ascii", "eastAsia", "hAnsi"],
+            "shd" => &["val", "fill"],
+            "color" => &["val"],
+            "sz" | "szCs" | "vertAlign" => &["val"],
+            _ => return Err(revision_property_error(part, "run revision contains a property the marks model cannot preserve")),
+        };
+        validate_property_attributes(child, attrs, part)?;
+        match local {
+            "b" | "bCs" | "i" | "iCs" | "strike" => { property_on_off(child, part)?; }
+            "u" => if !matches!(child.val(), "" | "single" | "none" | "0" | "false" | "off") {
+                return Err(revision_property_error(part, "underline style is not modeled losslessly"));
+            },
+            "rFonts" => {
+                let Some(ascii) = child.attr("w:ascii") else { return Err(revision_property_error(part, "run font does not provide all modeled scripts")); };
+                if child.attr("w:eastAsia") != Some(ascii) || child.attr("w:hAnsi") != Some(ascii) {
+                    return Err(revision_property_error(part, "run font scripts have different or incomplete values"));
+                }
+                if is_code_font(ascii) {
+                    return Err(revision_property_error(part, "monospace run font is represented as code and cannot preserve its font history"));
+                }
+            }
+            "shd" => {
+                let pattern = child.attr("w:val").unwrap_or("clear");
+                let fill = child.attr("w:fill").unwrap_or("auto");
+                if pattern != "clear" || fill == "auto" || fill.eq_ignore_ascii_case("F2F3F5")
+                    || !bg_name_matches_export(fill, crate::palette::bg_color)
+                {
+                    return Err(revision_property_error(part, "run shading pattern or color is not modeled"));
+                }
+            }
+            "color" => {
+                let value = child.val();
+                if value == "auto" || parse_hex(value).is_none() {
+                    return Err(revision_property_error(part, "run color is not a supported direct color"));
+                }
+            }
+            "sz" | "szCs" => {
+                if property_number(child, "w:val", 2, 800, part)?.is_none() {
+                    return Err(revision_property_error(part, "revision font size has no numeric value"));
+                }
+            }
+            "vertAlign" => if !matches!(child.val(), "superscript" | "subscript") {
+                return Err(revision_property_error(part, "vertical alignment value is not modeled"));
+            },
+            _ => unreachable!(),
+        }
+        properties.push(child);
+    }
+    let property = |name: &str| properties.iter().find(|p| p.name == name).copied();
+    for (base, complex) in [("w:b", "w:bCs"), ("w:i", "w:iCs")] {
+        if let Some(cs) = property(complex) {
+            let Some(base) = property(base) else { return Err(revision_property_error(part, "complex-script property has no matching modeled property")); };
+            if property_on_off(base, part)? != property_on_off(cs, part)? {
+                return Err(revision_property_error(part, "complex-script and ordinary run properties disagree"));
+            }
+        }
+    }
+    if let Some(cs) = property("w:szCs") {
+        let Some(size) = property("w:sz") else { return Err(revision_property_error(part, "complex-script size has no modeled size")); };
+        if cs.val() != size.val() { return Err(revision_property_error(part, "complex-script and ordinary font sizes disagree")); }
+    }
+    Ok(())
+}
+
+fn validate_paragraph_property_state(ppr: &El, skip_change: bool, part: &str) -> Result<(), ImportError> {
+    let mut seen = HashSet::new();
+    for child in ppr.children.iter().filter_map(Node::el) {
+        if skip_change && child.name == "w:pPrChange" { continue; }
+        if child.name != format!("w:{}", child.name.rsplit(':').next().unwrap_or(&child.name)) || child.namespace_uri != WORD_NS {
+            return Err(revision_property_error(part, "paragraph revision properties use a namespace alias or rebound name"));
+        }
+        if !seen.insert(child.name.as_str()) { return Err(revision_property_error(part, "paragraph revision properties contain duplicate property nodes")); }
+        let local = child.name.strip_prefix("w:").unwrap_or_default();
+        let attrs: &[&str] = match local {
+            "jc" => &["val"],
+            "shd" => &["val", "fill"],
+            "ind" => &["left", "right", "firstLine"],
+            "spacing" => &["before", "after", "line", "lineRule"],
+            _ => return Err(revision_property_error(part, "paragraph revision contains a property outside the modeled paragraph snapshot")),
+        };
+        validate_property_attributes(child, attrs, part)?;
+        match local {
+            "jc" => if !matches!(child.val(), "left" | "center" | "right" | "both") {
+                return Err(revision_property_error(part, "paragraph alignment value is not modeled"));
+            },
+            "shd" => {
+                let pattern = child.attr("w:val").unwrap_or("clear");
+                let fill = child.attr("w:fill").unwrap_or("auto");
+                let no_shading = pattern == "nil" && fill == "auto";
+                if !no_shading && (pattern != "clear" || fill == "auto" || !bg_name_matches_export(fill, crate::palette::bg_swatch)) {
+                    return Err(revision_property_error(part, "paragraph shading pattern or color is not modeled"));
+                }
+            }
+            "ind" => {
+                property_number(child, "w:left", 0, 31680, part)?;
+                property_number(child, "w:right", 0, 31680, part)?;
+                property_number(child, "w:firstLine", 0, 31680, part)?;
+            }
+            "spacing" => {
+                property_number(child, "w:before", 0, 31680, part)?;
+                property_number(child, "w:after", 0, 31680, part)?;
+                property_number(child, "w:line", 0, 31680, part)?;
+                if child.attr("w:lineRule").is_some_and(|rule| rule != "auto") {
+                    return Err(revision_property_error(part, "paragraph line spacing rule is not modeled"));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+fn has_revision_object(el: &El) -> bool {
+    matches!(el.name.as_str(), "w:drawing" | "w:object" | "w:pict" | "w:footnoteReference" | "w:endnoteReference" | "w:sym")
+        || el.children.iter().filter_map(Node::el).any(has_revision_object)
+}
+
+fn validate_revision_property_states(p: &El, part: &str) -> Result<(), ImportError> {
+    let pprs: Vec<_> = p.els("w:pPr").collect();
+    if pprs.iter().any(|ppr| ppr.el("w:pPrChange").is_some()) {
+        if pprs.len() != 1 { return Err(revision_property_error(part, "paragraph revision has duplicate current property sets")); }
+        let current = pprs[0];
+        let changes: Vec<_> = current.els("w:pPrChange").collect();
+        if changes.len() != 1 { return Err(revision_property_error(part, "paragraph has duplicate property histories")); }
+        validate_paragraph_property_state(current, true, part)?;
+        let old: Vec<_> = changes[0].els("w:pPr").collect();
+        if old.len() != 1 { return Err(revision_property_error(part, "paragraph history has duplicate or missing previous property sets")); }
+        validate_paragraph_property_state(old[0], false, part)?;
+        if current.el("w:rPr").is_some_and(|rpr| rpr.els("w:ins").next().is_some() || rpr.els("w:del").next().is_some()) {
+            return Err(revision_property_error(part, "paragraph-mark and paragraph-format histories overlap"));
+        }
+    }
+    fn walk(el: &El, part: &str) -> Result<(), ImportError> {
+        if el.name == "w:r" {
+            let rprs: Vec<_> = el.els("w:rPr").collect();
+            if rprs.iter().any(|rpr| rpr.el("w:rPrChange").is_some()) {
+                if has_revision_object(el) { return Err(revision_property_error(part, "run-format history on an inline-object run is not modeled")); }
+                if rprs.len() != 1 { return Err(revision_property_error(part, "run revision has duplicate current property sets")); }
+                let changes: Vec<_> = rprs[0].els("w:rPrChange").collect();
+                if changes.len() != 1 { return Err(revision_property_error(part, "run has duplicate property histories")); }
+                validate_run_property_state(rprs[0], true, part)?;
+                let old: Vec<_> = changes[0].els("w:rPr").collect();
+                if old.len() != 1 { return Err(revision_property_error(part, "run history has duplicate or missing previous property sets")); }
+                validate_run_property_state(old[0], false, part)?;
+            }
+        }
+        for child in el.children.iter().filter_map(Node::el) { walk(child, part)?; }
+        Ok(())
+    }
+    walk(p, part)
 }
 
 fn validate_revision_paragraph(p: &El, projected: &Para, imp: &Imp, part: &str) -> Result<(), ImportError> {
     if !has_tracked_revision(p) { return Ok(()); }
     let unsupported = |reason| revision_unsupported(part, reason);
+    validate_revision_property_states(p, part)?;
+    if projected.paragraph_format_revision.as_ref().is_some_and(|history| projected.para.absolute_line_spacing.is_some() || history.previous.para.absolute_line_spacing.is_some()) {
+        return Err(unsupported("paragraph format history inherits absolute line spacing outside the modeled snapshot"));
+    }
+    let props = p.el("w:pPr");
+    if projected.paragraph_format_revision.is_some() && [props, props.and_then(|p| p.el("w:pPrChange")).and_then(|p| p.el("w:pPr"))].into_iter().any(|state| imp.inherits_style_indent(state)) {
+        return Err(unsupported("paragraph format history inherits indentation outside the modeled snapshot"));
+    }
     if p.name != "w:p" || p.namespace_uri != WORD_NS { return Err(unsupported("paragraph namespace is not consumed by the body importer")); }
     for child in p.children.iter().filter_map(Node::el) {
         let local = child.name.rsplit(':').next().unwrap_or(&child.name);
@@ -741,20 +1018,26 @@ fn validate_revision_paragraph(p: &El, projected: &Para, imp: &Imp, part: &str) 
         return Err(unsupported("TOC paragraphs are skipped by the importer"));
     }
     if id == "code" || name == "code" { return Err(unsupported("code paragraphs merge runs into a block without tracked-text semantics")); }
-    if name.contains("quote") || id.contains("quote") { return Err(unsupported("quote paragraph classification is outside the ordinary-text path")); }
+    if (name.contains("quote") || id.contains("quote")) && has_tracked_text_revision(p, false) { return Err(unsupported("tracked text in quote paragraphs is outside the ordinary-text path")); }
     if id == "caption" || name == "caption" || name == "题注" { return Err(unsupported("caption text is flattened by the importer")); }
     let class = classify(imp, projected);
+    let ppr = p.el("w:pPr");
+    let has_paragraph_mark = ppr.and_then(|props| props.el("w:rPr")).is_some_and(|rpr| rpr.el("w:ins").is_some() || rpr.el("w:del").is_some());
+    if has_paragraph_mark && !matches!(class, K::Text) { return Err(unsupported("paragraph-boundary revisions require a plain text paragraph")); }
+    if ppr.and_then(|props| props.el("w:pPrChange")).is_some()
+        && matches!(class, K::Title | K::Code | K::Caption | K::Divider | K::Skip)
+    { return Err(unsupported("paragraph-format revisions are not retained for this paragraph kind")); }
     match class {
         K::Heading(_) if !projected.baked => {
             let cut = number_prefix_end(&projected.text.text);
-            if tracked_overlaps_prefix(&projected.text, cut) {
-                return Err(unsupported("tracked text overlaps the heading number prefix removed by the importer"));
+            if revision_overlaps_prefix(&projected.text, cut) {
+                return Err(unsupported("revision overlaps the heading number prefix removed by the importer"));
             }
         }
         K::Todo(_) => {
             let cut = marker_end(&projected.text.text);
-            if tracked_overlaps_prefix(&projected.text, cut) {
-                return Err(unsupported("tracked text overlaps the todo marker removed by the importer"));
+            if revision_overlaps_prefix(&projected.text, cut) {
+                return Err(unsupported("revision overlaps the todo marker removed by the importer"));
             }
         }
         _ => {}
@@ -784,6 +1067,43 @@ fn table_is_callout(table: &El) -> bool {
     bg_name(fill).is_some() || fill != "auto" && !fill.eq_ignore_ascii_case("FFFFFF")
 }
 
+fn paragraph_has_mark(p: &El) -> bool {
+    p.el("w:pPr").and_then(|ppr| ppr.el("w:rPr")).is_some_and(|rpr| rpr.el("w:ins").is_some() || rpr.el("w:del").is_some())
+}
+
+fn boundary_endpoint_format(p: &El, allow_mark: bool) -> Option<(Align, Option<ColorName>, crate::model::Paragraph)> {
+    if p.name != "w:p" || p.namespace_uri != WORD_NS || paragraph_has_mark(p) != allow_mark { return None; }
+    let ppr = p.el("w:pPr");
+    if ppr.is_some_and(|ppr| ["pStyle", "numPr", "outlineLvl", "pBdr", "sectPr", "pPrChange"].iter().any(|name| ppr.el(&format!("w:{name}")).is_some())) {
+        return None;
+    }
+    if let Some(rpr) = ppr.and_then(|ppr| ppr.el("w:rPr")) {
+        let markers: Vec<_> = rpr.children.iter().filter_map(Node::el).collect();
+        if !allow_mark || markers.len() != 1 || !matches!(markers[0].name.as_str(), "w:ins" | "w:del") { return None; }
+    } else if allow_mark {
+        return None;
+    }
+    if has_revision_object(p) { return None; }
+    let empty = El::default();
+    Some(parse_paragraph_properties(ppr.unwrap_or(&empty)))
+}
+
+fn validate_paragraph_mark_endpoints(parent: &El, part: &str) -> Result<(), ImportError> {
+    if !matches!(parent.name.as_str(), "w:body" | "w:tc") { return Ok(()); }
+    let children: Vec<_> = parent.children.iter().filter_map(Node::el).collect();
+    for (index, p) in children.iter().enumerate() {
+        if !paragraph_has_mark(p) { continue; }
+        let next = children.get(index + 1).and_then(|next| boundary_endpoint_format(next, false));
+        let left = boundary_endpoint_format(p, true);
+        if left.is_none() || next.is_none() || left != next {
+            return Err(revision_unsupported(part, "paragraph-mark revision has no compatible next paragraph in the same body or cell"));
+        }
+        let marks = p.el("w:pPr").and_then(|ppr| ppr.el("w:rPr")).map(|rpr| rpr.els("w:ins").count() + rpr.els("w:del").count()).unwrap_or(0);
+        if marks != 1 { return Err(revision_unsupported(part, "paragraph has duplicate or conflicting paragraph-mark revisions")); }
+    }
+    Ok(())
+}
+
 fn validate_revision_semantics(document: &[Node], imp: &mut Imp, part: &str) -> Result<(), ImportError> {
     fn walk(el: &El, imp: &mut Imp, projected_texts: &mut FxHashMap<usize, (String, bool)>, part: &str) -> Result<(), ImportError> {
         if el.name == "w:p" {
@@ -796,6 +1116,10 @@ fn validate_revision_semantics(document: &[Node], imp: &mut Imp, part: &str) -> 
         if el.name == "w:tbl" && has_tracked_revision(el) && (table_is_callout(el) || table_is_borderless_grid(el)) {
             return Err(revision_unsupported(part, "tracked text is inside a table converted to a callout or column grid"));
         }
+        if el.name == "w:tbl" && has_tracked_revision(el) && imp.table_style_has_paragraph_properties(el) {
+            return Err(revision_unsupported(part, "tracked table history inherits table-style paragraph properties outside the modeled snapshot"));
+        }
+        validate_paragraph_mark_endpoints(el, part)?;
         for child in el.children.iter().filter_map(Node::el) { walk(child, imp, projected_texts, part)?; }
         if el.name == "w:tc" && has_tracked_revision(el) {
             if el.el("w:tcPr").and_then(|props| props.el("w:vMerge")).is_some_and(|merge| merge.attr("w:val") != Some("restart")) {
@@ -804,13 +1128,14 @@ fn validate_revision_semantics(document: &[Node], imp: &mut Imp, part: &str) -> 
             let items: Vec<_> = el.children.iter().filter_map(Node::el).filter(|child| matches!(child.name.as_str(), "w:p" | "w:tbl")).collect();
             for item in items.iter().rev() {
                 if item.name != "w:p" || !projected_texts.get(&(*item as *const El as usize)).is_some_and(|(text, has_tracked_marks)| text.trim().is_empty() && !has_tracked_marks) { break; }
-                if has_tracked_revision(item) { return Err(revision_unsupported(part, "tracked text in a trailing empty cell paragraph is discarded")); }
+            if has_tracked_text_revision(item, false) { return Err(revision_unsupported(part, "tracked text in a trailing empty cell paragraph is discarded")); }
             }
         }
         Ok(())
     }
     let mut projected_texts = FxHashMap::default();
     if let Some(body) = document.iter().find_map(Node::el).and_then(|root| root.el("w:body")) {
+        validate_paragraph_mark_endpoints(body, part)?;
         for child in body.children.iter().filter_map(Node::el) { walk(child, imp, &mut projected_texts, part)?; }
     }
     Ok(())
@@ -1845,6 +2170,12 @@ struct StyleInfo {
     name: String,
     /// The style's own list: (numId, ilvl).
     num: Option<(u32, u32)>,
+    based_on: Option<String>,
+    default: bool,
+    line_spacing: Option<crate::model::Paragraph>,
+    indent: Option<El>,
+    table_paragraph_properties: Option<bool>,
+    table_default: bool,
 }
 
 /// styleId → name + style-level numbering.
@@ -1861,7 +2192,12 @@ fn styles(xml: &str) -> FxHashMap<String, StyleInfo> {
             let ilvl: u32 = np.el("w:ilvl").and_then(|e| e.val().parse().ok()).unwrap_or(0);
             (id != 0).then_some((id, ilvl))
         });
-        out.insert(id.to_string(), StyleInfo { name, num });
+        let line_spacing = s.el("w:pPr").filter(|p| p.el("w:spacing").and_then(|s| s.attr("w:line")).is_some()).map(|p| parse_paragraph_properties(p).2);
+        let table_paragraph_properties = (s.attr("w:type") == Some("table")).then(|| s.el("w:pPr").into_iter().chain(s.els("w:tblStylePr").filter_map(|p| p.el("w:pPr"))).any(|p| p.children.iter().any(|node| node.el().is_some())));
+        out.insert(id.to_string(), StyleInfo { name, num, based_on: s.el("w:basedOn").map(|e| e.val().to_owned()).filter(|id| root.els("w:style").any(|parent| parent.attr("w:styleId") == Some(id.as_str()) && parent.attr("w:type").unwrap_or("paragraph") == s.attr("w:type").unwrap_or("paragraph"))), default: s.attr("w:type") == Some("paragraph") && matches!(s.attr("w:default"), Some("1" | "true")), line_spacing, indent: s.el("w:pPr").and_then(|p| p.el("w:ind")).cloned(), table_paragraph_properties, table_default: s.attr("w:type") == Some("table") && matches!(s.attr("w:default"), Some("1" | "true")) });
+    }
+    if let Some(ppr) = root.el("w:docDefaults").and_then(|d| d.el("w:pPrDefault")).and_then(|d| d.el("w:pPr")) {
+        out.insert(String::new(), StyleInfo { name: String::new(), num: None, based_on: None, default: false, line_spacing: Some(parse_paragraph_properties(ppr).2), indent: ppr.el("w:ind").cloned(), table_paragraph_properties: None, table_default: false });
     }
     out
 }
@@ -2156,6 +2492,9 @@ struct Para {
     outline: Option<u8>,
     align: Align,
     bg: Option<ColorName>,
+    para: crate::model::Paragraph,
+    paragraph_format_revision: Option<crate::model::ParagraphFormatRevision>,
+    paragraph_mark: Option<crate::model::Tracked>,
     /// A paragraph border-bottom (our Divider export).
     divider: bool,
     /// Multilevel label was baked into `text`: heading numbers are fixed,
@@ -2172,7 +2511,7 @@ struct Para {
 
 impl Default for Para {
     fn default() -> Self {
-        Para { text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, divider: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![] }
+        Para { text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, para: crate::model::Paragraph::default(), paragraph_format_revision: None, paragraph_mark: None, divider: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![] }
     }
 }
 
@@ -2247,8 +2586,44 @@ struct Imp<'a> {
 impl Imp<'_> {
     // ---------- paragraph ----------
 
+    fn table_style_has_paragraph_properties(&self, table: &El) -> bool {
+        let mut id = table.el("w:tblPr").and_then(|p| p.el("w:tblStyle")).map(|s| s.val().to_owned()).filter(|id| self.styles.get(id).is_some_and(|s| s.table_paragraph_properties.is_some())).or_else(|| self.styles.iter().find(|(_, s)| s.table_default).map(|(id, _)| id.clone()));
+        for _ in 0..self.styles.len() {
+            let Some(current) = id.take().and_then(|id| self.styles.get(&id)) else { break };
+            if current.table_paragraph_properties == Some(true) { return true; }
+            id = current.based_on.clone();
+        }
+        false
+    }
+
+    fn inherits_style_indent(&self, ppr: Option<&El>) -> bool {
+        let direct = ppr.and_then(|p| p.el("w:ind"));
+        let mut seen = HashSet::new();
+        let mut inherits = |style: &StyleInfo| style.indent.as_ref().is_some_and(|ind| ind.attrs.iter().any(|(name, value)| name != "xmlns" && !name.starts_with("xmlns:") && seen.insert(name.clone()) && direct.and_then(|ind| ind.attr(name)).is_none() && !(matches!(name.as_str(), "w:left" | "w:right" | "w:firstLine") && value.parse::<i32>() == Ok(0))));
+        let mut id = ppr.and_then(|p| p.el("w:pStyle")).map(|s| s.val().to_owned()).or_else(|| self.styles.iter().find(|(_, s)| s.default).map(|(id, _)| id.clone()));
+        for _ in 0..self.styles.len() {
+            let Some(current) = id.take().and_then(|id| self.styles.get(&id)) else { break };
+            if inherits(current) { return true; }
+            id = current.based_on.clone();
+        }
+        self.styles.get("").is_some_and(inherits)
+    }
+
+    fn inherited_line_spacing(&self, style: Option<&str>) -> Option<crate::model::Paragraph> {
+        let mut id = style.map(str::to_owned).or_else(|| self.styles.iter().find(|(_, s)| s.default).map(|(id, _)| id.clone()));
+        for _ in 0..self.styles.len() {
+            let Some(current) = id.take().and_then(|id| self.styles.get(&id)) else { break };
+            if let Some(spacing) = current.line_spacing { return Some(spacing); }
+            id = current.based_on.clone();
+        }
+        self.styles.get("").and_then(|s| s.line_spacing).filter(|p| p.absolute_line_spacing.is_some())
+    }
+
     fn para(&mut self, p: &El) -> Para {
         let mut out = Para::default();
+        if let Some(spacing) = self.inherited_line_spacing(p.el("w:pPr").and_then(|p| p.el("w:pStyle")).map(|s| s.val())) {
+            out.para.line_spacing = spacing.line_spacing; out.para.absolute_line_spacing = spacing.absolute_line_spacing;
+        }
         if let Some(ppr) = p.el("w:pPr") {
             out.section_break = ppr.el("w:sectPr").is_some();
             if let Some(s) = ppr.el("w:pStyle") {
@@ -2275,8 +2650,43 @@ impl Imp<'_> {
             out.align = match ppr.el("w:jc").map(|e| e.val()) {
                 Some("center") => Align::Center,
                 Some("right") => Align::Right,
+                Some("both") => Align::Justify,
                 _ => Align::Left,
             };
+            if let Some(shd) = ppr.el("w:shd") { out.bg = shd.attr("w:fill").and_then(bg_name); }
+            if let Some(ind) = ppr.el("w:ind") {
+                out.para.indent_left = ind.attr("w:left").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
+                out.para.indent_right = ind.attr("w:right").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
+                out.para.indent_first = ind.attr("w:firstLine").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
+            }
+            if let Some(spacing) = ppr.el("w:spacing") {
+                out.para.space_before = spacing.attr("w:before").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
+                out.para.space_after = spacing.attr("w:after").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
+                if let Some(line) = spacing.attr("w:line") {
+                    out.para.absolute_line_spacing = crate::model::AbsoluteLineSpacing::parse(spacing.attr("w:lineRule").unwrap_or("auto"), line);
+                    out.para.line_spacing = if out.para.absolute_line_spacing.is_some() { 0. } else { line.parse::<f32>().unwrap_or(0.) / 240. };
+                }
+            }
+            if let Some(change) = ppr.el("w:pPrChange") {
+                let previous = change.el("w:pPr");
+                let (align, bg, mut para) = previous.map(parse_paragraph_properties).unwrap_or_default();
+                if previous.and_then(|p| p.el("w:spacing")).and_then(|s| s.attr("w:line")).is_none()
+                    && let Some(inherited) = self.inherited_line_spacing(None)
+                {
+                    para.line_spacing = inherited.line_spacing; para.absolute_line_spacing = inherited.absolute_line_spacing;
+                }
+                out.paragraph_format_revision = Some(crate::model::ParagraphFormatRevision {
+                    metadata: crate::model::RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() },
+                    previous: crate::model::ParagraphFormat { align, bg, para },
+                });
+            }
+            if let Some(rpr) = ppr.el("w:rPr") {
+                for (name, kind) in [("w:ins", crate::model::TrackKind::Ins), ("w:del", crate::model::TrackKind::Del)] {
+                    if let Some(mark) = rpr.el(name) {
+                        out.paragraph_mark = Some(crate::model::Tracked { kind, id: mark.attr("w:id").unwrap_or_default().into(), author: mark.attr("w:author").unwrap_or_default().into(), date: mark.attr("w:date").unwrap_or_default().into() });
+                    }
+                }
+            }
             out.divider = ppr.el("w:pBdr").is_some_and(|b| b.el("w:bottom").is_some_and(|b| !matches!(b.attr("w:val"), Some("none" | "nil"))));
         }
         let mut segs: Vec<Seg> = vec![];
@@ -2459,6 +2869,13 @@ impl Imp<'_> {
 
     fn run(&mut self, r: &El, link: Option<&str>, out: &mut Vec<Seg>, fld: &mut Option<Field>) {
         let mut m = self.wordart_marks(r, link);
+        if let Some(change) = r.el("w:rPr").and_then(|rpr| rpr.el("w:rPrChange")) {
+            let previous = marks_of(change.el("w:rPr"), None);
+            m.format_revision = Some(crate::model::RunFormatRevision {
+                metadata: crate::model::RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() },
+                previous: Box::new(previous),
+            });
+        }
         // Comment anchors tag every covered run; w:ins/w:del runs keep the
         // tracked-change marks the walk set.
         m.tracked = self.cur_track.clone();
@@ -2858,7 +3275,10 @@ impl Imp<'_> {
             }
         }
         let mut blocks = assemble(self, items).blocks;
-        while blocks.last().is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.text.trim().is_empty() && b.children.is_empty() && !b.text.spans().any(|(_, marks)| marks.tracked.is_some())) {
+        while blocks.last().is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.text.trim().is_empty() && b.children.is_empty()
+            && !b.text.spans().any(|(_, marks)| marks.tracked.is_some() || marks.format_revision.is_some())
+            && b.paragraph_format_revision.is_none() && b.paragraph_mark.is_none()) {
+            if blocks.len() > 1 && blocks[blocks.len() - 2].paragraph_mark.is_some() { break; }
             blocks.pop();
         }
         if blocks.is_empty() {
@@ -2996,6 +3416,14 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
             doc.blocks.push(q);
         }
     }
+    fn paragraph_properties(block: &mut Block, align: Align, bg: &Option<ColorName>, para: &crate::model::Paragraph,
+        revision: &Option<crate::model::ParagraphFormatRevision>, mark: &Option<crate::model::Tracked>) {
+        block.align = align;
+        block.bg = bg.clone();
+        block.para = *para;
+        block.paragraph_format_revision = revision.clone();
+        block.paragraph_mark = mark.clone();
+    }
     for item in items {
         match item {
             Item::Section { raw, setup } => {
@@ -3029,8 +3457,7 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         let seq_auto = !p.baked && number_prefix_end(&p.text.text) > 0;
                         let text = if seq_auto { strip_number(p.text) } else { p.text };
                         let mut b = Block::new(BlockKind::Heading { level, seq_auto }, text);
-                        b.align = p.align;
-                        b.bg = p.bg;
+                        paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
                         doc.blocks.push(b);
                     }
                     K::Code => {
@@ -3048,15 +3475,13 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                     K::Quote => {
                         let q = quote.get_or_insert_with(|| Block::new(BlockKind::Quote, RichText::default()));
                         let mut b = Block::new(BlockKind::Text, p.text);
-                        b.align = p.align;
-                        b.bg = p.bg;
+                        paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
                         q.children.push(b);
                     }
                     K::List => {
                         flush_quote(&mut doc, &mut quote);
                         let mut b = list_block(imp, &p);
-                        b.align = p.align;
-                        b.bg = p.bg;
+                        paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
                         let depth = p.num.map(|(_, ilvl)| ilvl as usize).unwrap_or(0);
                         sink(&mut doc.blocks, depth).push(b);
                     }
@@ -3077,7 +3502,7 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                             text = out;
                         }
                         let mut b = Block::new(BlockKind::Todo { done }, text);
-                        b.align = p.align;
+                        paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
                         doc.blocks.push(b);
                     }
                     K::Divider => {
@@ -3089,10 +3514,9 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         if let Some(c) = caption.take() {
                             doc.blocks.push(Block::new(BlockKind::Text, RichText::plain(c)));
                         }
-                        if !p.text.is_empty() || p.bg.is_some() || (p.images.is_empty() && p.textboxes.is_empty() && !p.page_break && !p.section_break) {
+                        if !p.text.is_empty() || p.bg.is_some() || p.paragraph_format_revision.is_some() || p.paragraph_mark.is_some() || (p.images.is_empty() && p.textboxes.is_empty() && !p.page_break && !p.section_break) {
                             let mut b = Block::new(BlockKind::Text, p.text);
-                            b.align = p.align;
-                            b.bg = p.bg;
+                            paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
                             doc.blocks.push(b);
                         }
                     }
@@ -3116,6 +3540,7 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
     doc
 }
 
+#[derive(Clone, Copy)]
 enum K {
     Title,
     Heading(u8),
@@ -3349,10 +3774,7 @@ fn marks_of(rpr: Option<&El>, link: Option<&str>) -> Marks {
     m.italic = has("w:i") || has("w:iCs");
     m.underline = r.el("w:u").is_some_and(|u| u.on());
     m.strike = has("w:strike") || has("w:dstrike");
-    let mono = r.el("w:rFonts").and_then(|f| f.attr("w:ascii")).is_some_and(|f| {
-        let f = f.to_ascii_lowercase();
-        f.contains("consol") || f.contains("courier") || f.contains("mono") || f.contains("menlo") || f.contains("cascadia")
-    });
+    let mono = r.el("w:rFonts").and_then(|f| f.attr("w:ascii")).is_some_and(is_code_font);
     let code_shd = r.el("w:shd").and_then(|s| s.attr("w:fill")).is_some_and(|f| f.eq_ignore_ascii_case("F2F3F5"));
     m.code = mono || code_shd;
     if let Some(c) = r.el("w:color").and_then(|c| c.attr("w:val")).and_then(font_name) {
@@ -3378,7 +3800,7 @@ fn marks_of(rpr: Option<&El>, link: Option<&str>) -> Marks {
     if let Some(h) = r.el("w:highlight").map(|e| e.val()).and_then(highlight_name) {
         m.bg_color = Some(h);
     } else if !m.code
-        && let Some(f) = r.el("w:shd").and_then(|s| s.attr("w:fill")).and_then(bg_name)
+        && let Some(f) = r.el("w:shd").and_then(|s| s.attr("w:fill")).and_then(|fill| bg_name_for_export(fill, crate::palette::bg_color).or_else(|| bg_name(fill)))
     {
         m.bg_color = Some(f);
     }
@@ -3387,6 +3809,24 @@ fn marks_of(rpr: Option<&El>, link: Option<&str>) -> Marks {
         .map(serialize_wordart_fragment).collect();
     if !effects.is_empty(){m.word_art_effect_xml=Some(effects);}
     m
+}
+
+fn parse_paragraph_properties(ppr: &El) -> (Align, Option<ColorName>, crate::model::Paragraph) {
+    let align = match ppr.el("w:jc").map(|e| e.val()) { Some("center") => Align::Center, Some("right") => Align::Right, Some("both") => Align::Justify, _ => Align::Left };
+    let bg = ppr.el("w:shd").and_then(|e| e.attr("w:fill")).and_then(|fill| bg_name_for_export(fill, crate::palette::bg_swatch).or_else(|| bg_name(fill)));
+    let mut para = crate::model::Paragraph::default();
+    if let Some(ind) = ppr.el("w:ind") {
+        para.indent_left = ind.attr("w:left").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
+        para.indent_right = ind.attr("w:right").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
+        para.indent_first = ind.attr("w:firstLine").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
+    }
+    if let Some(spacing) = ppr.el("w:spacing") {
+        para.space_before = spacing.attr("w:before").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
+        para.space_after = spacing.attr("w:after").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 15.;
+        para.absolute_line_spacing = crate::model::AbsoluteLineSpacing::parse(spacing.attr("w:lineRule").unwrap_or("auto"), spacing.attr("w:line").unwrap_or("0"));
+        para.line_spacing = if para.absolute_line_spacing.is_some() { 0. } else { spacing.attr("w:line").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) / 240. };
+    }
+    (align, bg, para)
 }
 
 /// `RRGGBB` → u32.
@@ -3439,6 +3879,24 @@ fn bg_name(hexv: &str) -> Option<ColorName> {
     best.filter(|(d, _)| *d <= 36).map(|(_, n)| ColorName(n.to_string()))
 }
 
+fn bg_name_matches_export(hexv: &str, color: fn(&str) -> Option<crate::palette::Rgba>) -> bool {
+    bg_name_for_export(hexv, color).is_some()
+}
+
+fn bg_name_for_export(hexv: &str, color: fn(&str) -> Option<crate::palette::Rgba>) -> Option<ColorName> {
+    if hexv.len() != 6 || !hexv.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
+    let actual = rgb(hexv)?;
+    crate::palette::BG_COLORS.into_iter().flatten().chain(crate::palette::CALLOUT_BG_COLORS.into_iter().flatten()).find_map(|name| {
+        let expected = color(name)?;
+        (actual == (expected.r, expected.g, expected.b)).then(|| ColorName(name.to_string()))
+    })
+}
+
+pub(crate) fn is_code_font(font: &str) -> bool {
+    let font = font.to_ascii_lowercase();
+    font.contains("consol") || font.contains("courier") || font.contains("mono") || font.contains("menlo") || font.contains("cascadia")
+}
+
 fn rgb(s: &str) -> Option<(u8, u8, u8)> {
     let v = u32::from_str_radix(s.trim_start_matches('#'), 16).ok()?;
     (s.len() >= 6).then_some((((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8))
@@ -3468,6 +3926,135 @@ mod revision_import_preflight_tests {
         let mut package = Package::new();
         package.put("word/document.xml", main.as_bytes().to_vec(), None);
         package.write()
+    }
+
+    #[test]
+    fn pr18_round4_0003_saved_body_does_not_apply_the_default_twice() {
+        let mut doc = Document { blocks: vec![Block::text("line\nline")], ..Default::default() };
+        for _ in 0..2 { doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc; assert_eq!(doc.blocks[0].para.line_spacing, 0.); }
+    }
+
+    #[test]
+    fn pr18_round4_0001_inherited_absolute_history_never_saves_unopenable_docx() {
+        for rule in ["exact", "atLeast"] {
+            let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:line="480" w:lineRule="{rule}"/></w:pPr></w:pPrDefault></w:docDefaults></w:styles>"#);
+            let history = r#"<w:pPr><w:jc w:val="right"/><w:pPrChange w:id="1" w:author="Ada"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr>"#;
+            for ppr in ["", history] {
+                let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p>{ppr}<w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+                match super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()) {
+                    Err(ImportError::Unsupported(_)) if !ppr.is_empty() => {},
+                    Ok(mut imported) => for _ in 0..2 { imported = super::import(&export(&imported.doc, &Options::default()).bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("inherited {rule} history saves unopenable DOCX: {error}")); },
+                    Err(error) => panic!("ordinary absolute paragraph rejected: {error}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pr18_delta_60c4d0fb_0001_only_actual_absolute_inheritance_is_refused() {
+        for rule in ["exact", "atLeast"] {
+            let spacing = format!(r#"<w:pPr><w:spacing w:line="480" w:lineRule="{rule}"/></w:pPr>"#);
+            for defaults in [format!("<w:docDefaults><w:pPrDefault>{spacing}</w:pPrDefault></w:docDefaults>"), format!(r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal">{spacing}</w:style>"#)] {
+                let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}">{defaults}</w:styles>"#);
+                for relative_rule in ["", r#" w:lineRule="auto""#] {
+                    let current = format!(r#"<w:spacing w:line="360"{relative_rule}/>"#); let previous = format!(r#"<w:spacing w:line="240"{relative_rule}/>"#);
+                    for (now, old, supported) in [(current.as_str(), previous.as_str(), true), ("", previous.as_str(), false), (current.as_str(), "", false), ("", "", false), (r#"<w:spacing w:before="120"/>"#, previous.as_str(), false), (current.as_str(), r#"<w:spacing w:before="120"/>"#, false)] {
+                        let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr>{now}<w:jc w:val="right"/><w:pPrChange w:id="1" w:author="Ada"><w:pPr>{old}<w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+                        let imported = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default());
+                        if !supported { assert!(matches!(imported, Err(ImportError::Unsupported(_)))); continue; }
+                        let mut doc = imported.unwrap_or_else(|error| panic!("explicit relative states under {rule} default were rejected: {error}")).doc;
+                        for _ in 0..2 {
+                            assert_eq!(doc.blocks[0].para.line_spacing, 1.5); assert!(doc.blocks[0].para.absolute_line_spacing.is_none());
+                            let mut core = crate::editor::core::Core::new(doc.clone()); assert_eq!(core.review_all(false), 1); assert_eq!(core.doc.blocks[0].para.line_spacing, 1.);
+                            doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pr18_round4_0004_alignment_rejection_keeps_inherited_spacing() {
+        let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:pPr><w:spacing w:line="480" w:lineRule="auto"/></w:pPr></w:style></w:styles>"#);
+        let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:jc w:val="right"/><w:pPrChange w:id="1" w:author="Ada"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+        let mut doc = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap().doc;
+        for _ in 0..2 {
+            let mut core = crate::editor::core::Core::new(doc.clone()); core.review_all(false); assert_eq!(core.doc.blocks[0].para.line_spacing, 2.);
+            doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+        }
+    }
+
+    #[test]
+    fn pr18_delta_036e1499_0001_inherited_indent_is_not_reset_on_rejection() {
+        for inherited in [r#"<w:docDefaults><w:pPrDefault><w:pPr><w:ind w:left="360"/></w:pPr></w:pPrDefault></w:docDefaults>"#, r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:basedOn w:val="Base"/></w:style><w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:ind w:left="360"/></w:pPr></w:style>"#] {
+            let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}">{inherited}</w:styles>"#);
+            for old in ["", r#"<w:ind w:right="0"/>"#, r#"<w:ind w:left="300"/>"#] {
+                let history = format!(r#"<w:pPrChange w:id="1" w:author="Ada"><w:pPr>{old}<w:jc w:val="left"/></w:pPr></w:pPrChange>"#);
+                for revision in ["", history.as_str()] {
+                    let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:ind w:left="720"/><w:jc w:val="right"/>{revision}</w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+                    let imported = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default());
+                    let inherits = !revision.is_empty() && !old.contains("w:left");
+                    let mut doc = match imported { Err(ImportError::Unsupported(_)) if inherits => continue, other => other.unwrap().doc };
+                    for _ in 0..2 {
+                        let mut core = crate::editor::core::Core::new(doc.clone()); core.review_all(false);
+                        assert_eq!(core.doc.blocks[0].para.indent_left, if revision.is_empty() { 48. } else if inherits { 24. } else { 20. });
+                        doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pr18_delta_5ae15f5a_0001_inherited_default_zero_indent_is_preserved() {
+        for attribute in ["left", "right", "firstLine"] {
+            for value in ["0", "-0", "+0", "000"] {
+                let indent = format!(r#"<w:pPr><w:ind w:{attribute}="{value}"/></w:pPr>"#);
+                for defaults in [format!("<w:docDefaults><w:pPrDefault>{indent}</w:pPrDefault></w:docDefaults>"), format!(r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:basedOn w:val="Base"/>{indent}</w:style><w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:ind w:{attribute}="360"/></w:pPr></w:style>"#)] {
+                    let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}">{defaults}</w:styles>"#);
+                    let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:jc w:val="right"/><w:pPrChange w:id="1" w:author="Ada"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+                    let mut doc = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap().doc;
+                    for _ in 0..2 {
+                        for accept in [false, true] { let mut core = crate::editor::core::Core::new(doc.clone()); assert_eq!(core.review_all(accept), 1); assert_eq!(core.doc.blocks[0].para, crate::model::Paragraph::default()); }
+                        doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pr18_delta_d69755fb_0001_cross_type_base_cannot_mask_default_indent() {
+        for kind in ["character", "table", "paragraph"] {
+            let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:docDefaults><w:pPrDefault><w:pPr><w:ind w:left="360"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:basedOn w:val="Base"/></w:style><w:style w:type="{kind}" w:styleId="Base"><w:pPr><w:ind w:left="0"/></w:pPr></w:style></w:styles>"#);
+            let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:jc w:val="right"/><w:pPrChange w:id="1" w:author="Ada"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+            match super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()) {
+                Err(ImportError::Unsupported(_)) if kind != "paragraph" => {},
+                Ok(imported) => { let mut core = crate::editor::core::Core::new(imported.doc); core.review_all(false); assert_eq!(core.doc.blocks[0].para.indent_left, if kind == "paragraph" { 0. } else { 24. }, "{kind}"); },
+                Err(error) => panic!("same-type zero inheritance rejected: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pr18_delta_d69755fb_0002_table_style_history_cannot_lose_indent() {
+        for props in ["", r#"<w:pPr><w:ind w:left="720"/></w:pPr>"#, r#"<w:tblStylePr w:type="firstRow"><w:pPr><w:ind w:left="720"/></w:pPr></w:tblStylePr>"#] {
+            for inherited in [false, true] {
+                let style = if inherited { format!(r#"<w:style w:type="table" w:default="1" w:styleId="T"><w:basedOn w:val="Base"/></w:style><w:style w:type="table" w:styleId="Base">{props}</w:style>"#) } else { format!(r#"<w:style w:type="table" w:default="1" w:styleId="T">{props}</w:style>"#) };
+                let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:docDefaults><w:pPrDefault><w:pPr><w:ind w:left="0"/></w:pPr></w:pPrDefault></w:docDefaults>{style}</w:styles>"#);
+                for history in ["", r#"<w:pPrChange w:id="1" w:author="Ada"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange>"#] {
+                  for selector in ["", r#"<w:tblStyle w:val="T"/>"#] {
+                    let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:tbl><w:tblPr>{selector}<w:tblLook w:firstRow="1"/></w:tblPr><w:tblGrid><w:gridCol w:w="1500"/></w:tblGrid><w:tr><w:tc><w:p><w:pPr><w:jc w:val="right"/>{history}</w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#);
+                    match super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()) {
+                        Err(ImportError::Unsupported(_)) if !history.is_empty() && !props.is_empty() => {},
+                        Ok(imported) if !history.is_empty() => { let mut core = crate::editor::core::Core::new(imported.doc); core.review_all(false); let BlockKind::Table(table) = &core.doc.blocks[0].kind else { panic!("table was flattened") }; assert_eq!(table.rows[0][0].blocks[0].para.indent_left, if props.is_empty() { 0. } else { 48. }); },
+                        Ok(_) => {}, Err(error) => panic!("ordinary styled table rejected: {error}"),
+                    }
+                  }
+                }
+            }
+        }
     }
 
     fn related_docx(main_path: &str, main: &str, parts: &[(&str, &str, &str)]) -> Vec<u8> {
@@ -4061,15 +4648,332 @@ mod revision_import_preflight_tests {
     }
 
     #[test]
-    fn rpr_change_is_rejected() {
+    fn rpr_change_imports_previous_format() {
         let bytes = raw_docx(&format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:rPr><w:rPrChange w:id="9" w:author="Ada" w:date="2024-04-05T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>text</w:t></w:r></w:p></w:body></w:document>"#));
-        assert!(matches!(super::import(&bytes, &ImportOptions::default()), Err(ImportError::Unsupported(_))));
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        let revision = imported.doc.blocks[0].text.spans().find_map(|(_, marks)| marks.format_revision.as_ref()).unwrap();
+        assert_eq!(revision.metadata.id, "9");
+        assert!(!revision.previous.bold);
+    }
+
+    #[test]
+    fn pr18_new6_absolute_spacing_is_not_silently_rewritten_as_a_multiplier() {
+        for rule in ["exact", "atLeast"] {
+            for value in [480, 481, 0, -240] {
+                let xml = format!("<w:document xmlns:w=\"{WORD_NS}\"><w:body><w:p><w:pPr><w:spacing w:line=\"{value}\" w:lineRule=\"{rule}\"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>");
+                let mut document = import(&raw_docx(&xml), &ImportOptions::default()).unwrap().doc;
+                for _ in 0..2 {
+                    let mut core = crate::editor::core::Core::new(document);
+                    let id = core.doc.blocks[0].id; core.set_tracking(true, "Ada"); let before = core.doc.clone(); core.set_align(&[id], Align::Center);
+                    assert_eq!(core.take_track_error(), Some(crate::editor::core::TrackEditError::Formatting)); assert_eq!(core.doc, before);
+                    let para = core.doc.blocks[0].para;
+                    assert_eq!(para.line_spacing, 0.); assert_eq!(para.absolute_line_spacing, crate::model::AbsoluteLineSpacing::parse(rule, &value.to_string()));
+                    assert_eq!(serde_json::from_str::<crate::model::Paragraph>(&serde_json::to_string(&para).unwrap()).unwrap(), para);
+                    document = crate::docxml::parse(&crate::docxml::serialize(&core.doc)).unwrap(); assert_eq!(document.blocks[0].para, para);
+                    let bytes = export(&document, &Options::default()).bytes; let saved = Package::read(&bytes).unwrap().text("word/document.xml").unwrap();
+                    assert!(saved.contains(&format!("w:line=\"{value}\" w:lineRule=\"{rule}\"")), "{saved}");
+                    document = import(&bytes, &ImportOptions::default()).unwrap().doc; assert_eq!(document.blocks[0].para, para);
+                }
+            }
+        }
+        assert_eq!(serde_json::from_str::<crate::model::Paragraph>("{}").unwrap(), Default::default());
+        for xml in ["<p line-rule=\"exact\">x</p>", "<p line-rule=\"bogus\" line-twips=\"480\">x</p>"] { assert!(crate::docxml::parse(xml).is_err()); }
+    }
+
+    #[test]
+    fn pr18_round3_0005_inherited_line_height_is_not_zeroed() {
+        let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr><w:pStyle w:val="Tall"/><w:spacing w:before="120"/></w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+        let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:type="paragraph" w:styleId="Tall"><w:pPr><w:spacing w:line="480" w:lineRule="auto"/></w:pPr></w:style></w:styles>"#);
+        let imported = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap();
+        assert_eq!(imported.doc.blocks[0].para.line_spacing, 2.);
+    }
+
+    #[test]
+    fn pr18_round3_0005_line_spacing_inheritance_defaults_chains_and_overrides() {
+        let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:line="720"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Base"><w:pPr><w:spacing w:line="480" w:lineRule="exact"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Base"/></w:style><w:style w:type="character" w:default="1" w:styleId="Character"/><w:style w:type="paragraph" w:styleId="Cycle"><w:basedOn w:val="Cycle"/></w:style></w:styles>"#);
+        for (ppr, multiplier, absolute) in [("", 0., Some(AbsoluteLineSpacing::Exact(480))), (r#"<w:pStyle w:val="Child"/><w:spacing w:before="120"/>"#, 0., Some(AbsoluteLineSpacing::Exact(480))), (r#"<w:pStyle w:val="Child"/><w:spacing w:line="240" w:lineRule="auto"/>"#, 1., None), (r#"<w:pStyle w:val="Cycle"/>"#, 0., None)] {
+            let main = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:pPr>{ppr}</w:pPr><w:r><w:t>text</w:t></w:r></w:p></w:body></w:document>"#);
+            let mut doc = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap().doc;
+            for _ in 0..2 { assert_eq!(doc.blocks[0].para.line_spacing, multiplier); assert_eq!(doc.blocks[0].para.absolute_line_spacing, absolute); doc = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc; }
+        }
+    }
+
+    #[test]
+    fn modeled_current_and_previous_property_values_import_losslessly() {
+        let xml = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body>
+            <w:p><w:pPr><w:jc w:val="center"/><w:ind w:left="120" w:firstLine="60"/><w:spacing w:before="120" w:after="240" w:line="360" w:lineRule="auto"/><w:pPrChange w:id="20"><w:pPr><w:jc w:val="left"/><w:ind w:left="60"/><w:spacing w:line="240" w:lineRule="auto"/></w:pPr></w:pPrChange></w:pPr>
+              <w:r><w:rPr><w:b/><w:bCs/><w:i/><w:iCs/><w:u w:val="single"/><w:rFonts w:ascii="Arial" w:eastAsia="Arial" w:hAnsi="Arial"/><w:sz w:val="24"/><w:szCs w:val="24"/><w:color w:val="336699"/><w:vertAlign w:val="superscript"/><w:rPrChange w:id="21"><w:rPr><w:b w:val="0"/><w:bCs w:val="0"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:rPrChange></w:rPr><w:t>x</w:t></w:r>
+            </w:p>
+        </w:body></w:document>"#);
+        let imported = super::import(&raw_docx(&xml), &ImportOptions::default()).unwrap();
+        let block = &imported.doc.blocks[0];
+        assert_eq!(block.align, Align::Center);
+        assert_eq!(block.paragraph_format_revision.as_ref().unwrap().previous.align, Align::Left);
+        let marks = block.text.spans().next().unwrap().1;
+        assert!(marks.bold && marks.italic && marks.underline);
+        assert_eq!(marks.size, Some(12.));
+        assert_eq!(marks.format_revision.as_ref().unwrap().previous.size, Some(10.));
+    }
+
+    #[test]
+    fn property_histories_reject_unmodeled_values_duplicates_and_object_runs() {
+        let run = |current: &str, previous: &str| format!(r#"<w:p><w:r><w:rPr>{current}<w:rPrChange w:id="1"><w:rPr>{previous}</w:rPr></w:rPrChange></w:rPr><w:t>x</w:t></w:r></w:p>"#);
+        let paragraph = |current: &str, previous: &str| format!(r#"<w:p><w:pPr>{current}<w:pPrChange w:id="2"><w:pPr>{previous}</w:pPr></w:pPrChange></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#);
+        let cases = [
+            run(r#"<w:u w:val="double"/>"#, ""),
+            run("", r#"<w:u w:val="wave"/>"#),
+            run(r#"<w:rFonts w:ascii="A" w:eastAsia="B"/>"#, ""),
+            run("", r#"<w:rFonts w:ascii="A" w:hAnsi="B"/>"#),
+            run(r#"<w:rFonts w:hAnsi="Arial"/>"#, ""),
+            run("", r#"<w:rFonts w:hAnsi="Arial"/>"#),
+            run(r#"<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>"#, ""),
+            run("", r#"<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>"#),
+            run(r#"<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:eastAsia="Consolas"/>"#, ""),
+            run("", r#"<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:eastAsia="Consolas"/>"#),
+            run(r#"<w:b/><w:bCs w:val="0"/>"#, ""),
+            run("", r#"<w:i/><w:iCs w:val="0"/>"#),
+            run(r#"<w:bCs/>"#, ""),
+            run(r#"<w:sz w:val="24"/><w:szCs w:val="26"/>"#, ""),
+            run("", r#"<w:szCs w:val="20"/>"#),
+            run(r#"<w:sz w:val="NaN"/>"#, ""),
+            run("", r#"<w:sz w:val="801"/>"#),
+            run(r#"<w:sz/>"#, ""),
+            run(r#"<w:shd w:val="pct50" w:fill="FFFF00"/>"#, ""),
+            run(r#"<w:shd w:val="solid" w:fill="FBBFBC"/>"#, ""),
+            run("", r#"<w:shd w:val="solid" w:fill="FBBFBC"/>"#),
+            run(r#"<w:shd w:val="clear" w:fill="F2F3F4"/>"#, ""),
+            run("", r#"<w:shd w:val="clear" w:fill="F2F3F4"/>"#),
+            run(r#"<w:shd w:val="clear" w:fill="F2F3F5"/>"#, ""),
+            run("", r#"<w:shd w:val="clear" w:fill="F2F3F5"/>"#),
+            run(r#"<w:shd w:val="clear" w:fill="00FBBFBC"/>"#, ""),
+            run("", r##"<w:shd w:val="clear" w:fill="#FBBFBC"/>"##),
+            run(r#"<w:color w:val="auto"/>"#, ""),
+            run("", r#"<w:color w:val="auto"/>"#),
+            run("", r#"<w:shd w:val="clear" w:fill="010203"/>"#),
+            run(r#"<w:b/><w:b/>"#, ""),
+            run(r#"<w:b/><w:rPrChange w:id="3"><w:rPr/></w:rPrChange>"#, ""),
+            paragraph(r#"<w:spacing w:line="240" w:lineRule="exact"/>"#, ""),
+            paragraph("", r#"<w:spacing w:line="240" w:lineRule="atLeast"/>"#),
+            paragraph(r#"<w:ind w:left="NaN"/>"#, ""),
+            paragraph("", r#"<w:ind w:left="31681"/>"#),
+            paragraph(r#"<w:spacing w:before="inf"/>"#, ""),
+            paragraph("", r#"<w:spacing w:after="31681"/>"#),
+            paragraph(r#"<w:ind w:hanging="120"/>"#, ""),
+            paragraph(r#"<w:shd w:val="pct50" w:fill="FFFF00"/>"#, ""),
+            paragraph(r#"<w:shd w:val="solid" w:fill="FFFFCC"/>"#, ""),
+            paragraph("", r#"<w:shd w:val="solid" w:fill="FFFFCC"/>"#),
+            paragraph(r#"<w:shd w:val="clear" w:fill="F2F3F4"/>"#, ""),
+            paragraph("", r#"<w:shd w:val="clear" w:fill="F2F3F4"/>"#),
+            paragraph(r#"<w:shd w:val="clear" w:fill="00FFFFCC"/>"#, ""),
+            paragraph("", r##"<w:shd w:val="clear" w:fill="#FFFFCC"/>"##),
+            paragraph(r#"<w:shd w:val="nil" w:fill="FFFFCC"/>"#, ""),
+            paragraph("", r#"<w:shd w:val="nil" w:fill="FFFFCC"/>"#),
+            paragraph("", r#"<w:shd w:val="clear" w:fill="010203"/>"#),
+            paragraph(r#"<w:jc w:val="start"/>"#, ""),
+            paragraph(r#"<w:jc w:val="left"/><w:jc w:val="right"/>"#, ""),
+            paragraph(r#"<w:jc w:val="center"/><w:pPrChange w:id="3"><w:pPr/></w:pPrChange>"#, ""),
+        ];
+        for fragment in cases { assert_unsupported(&wml(&fragment)); }
+        let duplicate_run_sets = wml(r#"<w:p><w:r><w:rPr><w:rPrChange w:id="1"><w:rPr/></w:rPrChange></w:rPr><w:rPr/><w:t>x</w:t></w:r></w:p>"#);
+        let duplicate_paragraph_sets = wml(r#"<w:p><w:pPr><w:jc w:val="center"/><w:pPrChange w:id="1"><w:pPr/></w:pPrChange></w:pPr><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#);
+        assert_unsupported(&duplicate_run_sets);
+        assert_unsupported(&duplicate_paragraph_sets);
+        let object_run = wml(r#"<w:p><w:r><w:rPr><w:rPrChange w:id="4"><w:rPr/></w:rPrChange></w:rPr><w:drawing/><w:t>x</w:t></w:r></w:p>"#);
+        assert_unsupported(&object_run);
+    }
+
+    #[test]
+    fn exact_revised_run_and_paragraph_shading_round_trips() {
+        let xml = wml(r#"<w:p>
+            <w:pPr><w:shd w:val="clear" w:fill="FFFFCC"/><w:pPrChange w:id="2"><w:pPr><w:shd w:val="clear" w:fill="FFFFCC"/></w:pPr></w:pPrChange></w:pPr>
+            <w:r><w:rPr><w:shd w:val="clear" w:fill="FBBFBC"/><w:rPrChange w:id="1"><w:rPr><w:shd w:val="clear" w:fill="FBBFBC"/></w:rPr></w:rPrChange></w:rPr><w:t>x</w:t></w:r>
+        </w:p>"#);
+        let imported = super::import(&raw_docx(&xml), &ImportOptions::default()).unwrap();
+        let saved = export(&imported.doc, &Options::default());
+        let reopened = super::import(&saved.bytes, &ImportOptions::default()).unwrap();
+        let block = &reopened.doc.blocks[0];
+        assert_eq!(block.bg, Some(ColorName("light-yellow".into())));
+        assert_eq!(block.paragraph_format_revision.as_ref().unwrap().previous.bg, Some(ColorName("light-yellow".into())));
+        let marks = block.text.spans().next().unwrap().1;
+        assert_eq!(marks.bg_color, Some(ColorName("light-red".into())));
+        assert_eq!(marks.format_revision.as_ref().unwrap().previous.bg_color, Some(ColorName("light-red".into())));
+    }
+
+    #[test]
+    fn supplied_future_full_fixture_reviews_formats_independently_and_preserves_round_trips() {
+        use crate::editor::core::{Core, Pos, ReviewKind, ReviewTarget};
+        const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/future-full.docx");
+
+        fn text_revisions(doc: &Document) -> Vec<(String, TrackKind, String, String, String)> {
+            let mut revisions = Vec::new();
+            for block in &doc.blocks {
+                for (range, marks) in block.text.spans() {
+                    if let Some(revision) = &marks.tracked {
+                        revisions.push((revision.id.clone(), revision.kind, revision.author.clone(), revision.date.clone(), block.text.text[range].to_string()));
+                    }
+                }
+            }
+            revisions.sort_by(|left, right| left.0.cmp(&right.0));
+            revisions
+        }
+
+        fn text_snapshot(doc: &Document) -> Vec<String> {
+            let mut texts = vec![doc.title.text.clone()];
+            for block in &doc.blocks { texts.push(block.text.text.clone()); }
+            texts
+        }
+
+        fn section_snapshot(doc: &Document) -> Vec<(String, String)> {
+            doc.blocks.iter().filter_map(|block| match &block.kind {
+                BlockKind::Section { setup, raw } => Some((format!("{setup:?}"), raw.clone())),
+                _ => None,
+            }).collect()
+        }
+
+        fn wordart_snapshot(doc: &Document) -> Vec<(String, TextBox)> {
+            doc.blocks.iter().filter_map(|block| match &block.kind {
+                BlockKind::TextBox(textbox) if textbox.word_art.is_some() => Some((block.text.text.clone(), textbox.clone())),
+                _ => None,
+            }).collect()
+        }
+
+        fn revision_count(doc: &Document) -> usize {
+            let mut count = 0;
+            for block in &doc.blocks {
+                for (_, marks) in block.text.spans() {
+                    count += usize::from(marks.tracked.is_some()) + usize::from(marks.format_revision.is_some());
+                }
+                count += usize::from(block.paragraph_format_revision.is_some()) + usize::from(block.paragraph_mark.is_some());
+            }
+            count
+        }
+
+        fn target(doc: &Document, kind: ReviewKind, id: &str) -> ReviewTarget {
+            match kind {
+                ReviewKind::RunFormat => doc.blocks.iter().find_map(|block| {
+                    block.text.spans().find_map(|(range, marks)| marks.format_revision.as_ref()
+                        .filter(|revision| revision.metadata.id == id)
+                        .map(|_| ReviewTarget { position: Pos::new(block.id, range.start), kind, id: id.into() }))
+                }).unwrap(),
+                ReviewKind::ParagraphFormat => doc.blocks.iter().find_map(|block| block.paragraph_format_revision.as_ref()
+                    .filter(|revision| revision.metadata.id == id)
+                    .map(|_| ReviewTarget { position: Pos::new(block.id, 0), kind, id: id.into() })).unwrap(),
+                _ => unreachable!(),
+            }
+        }
+
+        let imported = super::import(FIXTURE, &ImportOptions::default()).unwrap();
+        let original = imported.doc;
+        let expected_text_revisions = text_revisions(&original);
+        assert_eq!(revision_count(&original), 4);
+        assert_eq!(expected_text_revisions, vec![
+            ("7101".into(), TrackKind::Ins, "Cross Regression QA".into(), "2026-02-03T04:05:06Z".into(), "INSERTED-TEXT".into()),
+            ("7102".into(), TrackKind::Del, "Cross Regression QA".into(), "2026-02-03T04:05:07Z".into(), "DELETED-TEXT".into()),
+        ]);
+        let run_block = target(&original, ReviewKind::RunFormat, "7201").position.block;
+        let paragraph_block = target(&original, ReviewKind::ParagraphFormat, "7202").position.block;
+        let run_revision = original.blocks.iter().find(|block| block.id == run_block).unwrap().text.spans().next().unwrap().1.format_revision.as_ref().unwrap();
+        assert_eq!((run_revision.metadata.id.as_str(), run_revision.metadata.author.as_str(), run_revision.metadata.date.as_str()), ("7201", "Cross Regression QA", "2026-02-03T04:05:08Z"));
+        let paragraph_revision = original.blocks.iter().find(|block| block.id == paragraph_block).unwrap().paragraph_format_revision.as_ref().unwrap();
+        assert_eq!((paragraph_revision.metadata.id.as_str(), paragraph_revision.metadata.author.as_str(), paragraph_revision.metadata.date.as_str()), ("7202", "Cross Regression QA", "2026-02-03T04:05:09Z"));
+
+        let expected_texts = text_snapshot(&original);
+        let expected_sections = section_snapshot(&original);
+        let expected_wordart = wordart_snapshot(&original);
+        let expected_page = format!("{:?}", imported.page);
+        let expected_extra_sections = imported.extra_sections;
+        assert_eq!(expected_sections.len(), 1);
+        assert!(expected_sections[0].1.contains("w:w=\"10205\""));
+        assert_eq!(expected_wordart.len(), 1);
+        assert_eq!(expected_wordart[0].0, "WORDART-SENTINEL");
+        let all_text = expected_texts.join("\n");
+        for sentinel in ["S1-START", "REVISION-PARAGRAPH-START", "REVISION-PARAGRAPH-END", "FORMAT-SENTINEL", "STRUCTURE-SENTINEL", "S1-SECTION-END", "S2-START", "WORDART-SENTINEL", "S2-END"] {
+            assert!(all_text.contains(sentinel), "missing sentinel {sentinel}");
+        }
+        assert!(imported.warnings.iter().any(|warning| warning.contains("未识别的纸张")));
+
+        for (kind, id, accept) in [
+            (ReviewKind::RunFormat, "7201", true),
+            (ReviewKind::RunFormat, "7201", false),
+            (ReviewKind::ParagraphFormat, "7202", true),
+            (ReviewKind::ParagraphFormat, "7202", false),
+        ] {
+            let mut core = Core::new(original.clone());
+            let target = target(&core.doc, kind, id);
+            assert!(core.review_target(&target, accept), "failed to review {kind:?} {id} accept={accept}");
+            assert_eq!(text_revisions(&core.doc), expected_text_revisions);
+            assert_eq!(revision_count(&core.doc), 3);
+            assert_eq!(text_snapshot(&core.doc), expected_texts);
+            assert_eq!(section_snapshot(&core.doc), expected_sections);
+            assert_eq!(wordart_snapshot(&core.doc), expected_wordart);
+            match kind {
+                ReviewKind::RunFormat => {
+                    let block = core.doc.blocks.iter().find(|block| block.id == run_block).unwrap();
+                    let marks = block.text.spans().next().unwrap().1;
+                    assert_eq!(marks.bold, !accept);
+                    assert!(marks.format_revision.is_none());
+                    assert!(core.doc.blocks.iter().find(|block| block.id == paragraph_block).unwrap().paragraph_format_revision.is_some());
+                }
+                ReviewKind::ParagraphFormat => {
+                    let block = core.doc.blocks.iter().find(|block| block.id == paragraph_block).unwrap();
+                    assert_eq!(block.align, if accept { Align::Center } else { Align::Left });
+                    assert!(block.paragraph_format_revision.is_none());
+                    assert!(core.doc.blocks.iter().find(|block| block.id == run_block).unwrap().text.spans().next().unwrap().1.format_revision.is_some());
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        let mut core = Core::new(original.clone());
+        assert!(core.review_target(&target(&core.doc, ReviewKind::RunFormat, "7201"), false));
+        assert!(core.review_target(&target(&core.doc, ReviewKind::ParagraphFormat, "7202"), true));
+        let mut doc = core.doc;
+        let mut page = imported.page;
+        let mut bytes = FIXTURE.to_vec();
+        let mut source = Package::read(&bytes).unwrap();
+        for pass in 0..2 {
+            let options = Options { page: Some(&page), ..Default::default() };
+            let saved = export_preserving(&doc, &options, Some(&source), FileKind::Docx).unwrap_or_else(|error| panic!("preserving save {}: {error}", pass + 1));
+            bytes = saved.bytes;
+            source = Package::read(&bytes).unwrap();
+            let reopened = super::import(&bytes, &ImportOptions::default()).unwrap_or_else(|error| panic!("reopen {}: {error:?}", pass + 1));
+            assert_eq!(text_revisions(&reopened.doc), expected_text_revisions);
+            assert_eq!(revision_count(&reopened.doc), 2);
+            assert_eq!(text_snapshot(&reopened.doc), expected_texts);
+            assert_eq!(section_snapshot(&reopened.doc), expected_sections);
+            assert_eq!(wordart_snapshot(&reopened.doc), expected_wordart);
+            assert_eq!(reopened.extra_sections, expected_extra_sections);
+            assert_eq!(format!("{:?}", reopened.page), expected_page);
+            let run = reopened.doc.blocks.iter().find(|block| block.text.text.contains("FORMAT-SENTINEL")).unwrap().text.spans().next().unwrap().1;
+            assert!(run.bold && run.format_revision.is_none());
+            let paragraph = reopened.doc.blocks.iter().find(|block| block.text.text.contains("STRUCTURE-SENTINEL")).unwrap();
+            assert_eq!(paragraph.align, Align::Center);
+            assert!(paragraph.paragraph_format_revision.is_none());
+            doc = reopened.doc;
+            page = reopened.page;
+        }
+    }
+
+    #[test]
+    fn paragraph_mark_requires_a_compatible_following_paragraph() {
+        let marker = r#"<w:pPr><w:rPr><w:ins w:id="1"/></w:rPr></w:pPr>"#;
+        let terminal = format!(r#"<w:p>{marker}<w:r><w:t>left</w:t></w:r></w:p>"#);
+        assert_unsupported(&wml(&terminal));
+        let incompatible = format!(r#"<w:p>{marker}<w:r><w:t>left</w:t></w:r></w:p><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>right</w:t></w:r></w:p>"#);
+        assert_unsupported(&wml(&incompatible));
+        let styled = format!(r#"<w:p>{marker}<w:r><w:t>left</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>right</w:t></w:r></w:p>"#);
+        assert_unsupported(&wml(&styled));
+        let cell = format!(r#"<w:tbl><w:tr><w:tc><w:p>{marker}<w:r><w:t>terminal</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#);
+        assert_unsupported(&wml(&cell));
+        let compatible = format!(r#"<w:p>{marker}<w:r><w:t>left</w:t></w:r></w:p><w:p><w:r><w:t>right</w:t></w:r></w:p>"#);
+        assert!(super::import(&raw_docx(&wml(&compatible)), &ImportOptions::default()).is_ok());
     }
 
     #[test]
     fn all_known_unmodeled_word_and_w14_revisions_are_rejected() {
         for fragment in [
             r#"<w:p><w:pPr><w:pPrChange/></w:pPr></w:p>"#,
+            r#"<w:p><w:pPr><w:pPrChange w:id="9"><w:pPr><w:tabs/></w:pPr></w:pPrChange></w:pPr></w:p>"#,
             r#"<w:sectPr><w:sectPrChange/></w:sectPr>"#,
             r#"<w:tbl><w:tblPr><w:tblPrChange/></w:tblPr></w:tbl>"#,
             r#"<w:tbl><w:tblPrEx><w:tblPrExChange/></w:tblPrEx></w:tbl>"#,
@@ -4889,6 +5793,89 @@ mod revision_import_preflight_tests {
         let xml = package.text(&package.main_part().unwrap()).unwrap();
         assert!(xml.contains("2. Repeated literal"));
         assert!(!xml.contains("1. 2. Repeated literal"));
+    }
+
+    #[test]
+    fn tracked_core_run_and_paragraph_format_revisions_round_trip() {
+        use crate::editor::core::{Core, Pos, Selection};
+
+        let mut core = Core::new(Document { blocks: vec![Block::text("text")], ..Default::default() });
+        assert!(core.set_tracking(true, "Ada"));
+        let id = core.doc.blocks[0].id;
+        core.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 4) };
+        core.apply_marks(|marks| {
+            marks.font = Some("Arial".into());
+            marks.size = Some(12.5);
+            marks.color_hex = Some(0x123456);
+        });
+        core.update_paragraph_format(&[id], |format| {
+            format.align = Align::Center;
+            format.bg = Some(ColorName("light-yellow".into()));
+            format.para.indent_left = 24.;
+            format.para.space_before = 8.;
+            format.para.space_after = 16.;
+            format.para.line_spacing = 1.5;
+        });
+        assert!(core.take_track_error().is_none());
+
+        let bytes = export(&core.doc, &Options::default()).bytes;
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        let block = &imported.doc.blocks[0];
+        let marks = block.text.spans().next().unwrap().1;
+        let run_revision = marks.format_revision.as_ref().unwrap();
+        assert_eq!(run_revision.metadata.author, "Ada");
+        assert_eq!(run_revision.previous.as_ref(), &Marks::default());
+        assert_eq!(marks.font.as_deref(), Some("Arial"));
+        assert_eq!(marks.size, Some(12.5));
+        assert_eq!(marks.color_hex, Some(0x123456));
+
+        let paragraph_revision = block.paragraph_format_revision.as_ref().unwrap();
+        assert_eq!(paragraph_revision.metadata.author, "Ada");
+        assert_eq!(paragraph_revision.previous, crate::model::ParagraphFormat::default());
+        assert_eq!(block.align, Align::Center);
+        assert_eq!(block.bg, Some(ColorName("light-yellow".into())));
+        assert_eq!(block.para.indent_left, 24.);
+        assert_eq!(block.para.space_before, 8.);
+        assert_eq!(block.para.space_after, 16.);
+        assert_eq!(block.para.line_spacing, 1.5);
+    }
+
+    #[test]
+    fn tracked_end_of_cell_split_preserves_its_endpoint_for_accept_and_reject() {
+        use crate::editor::core::{Core, Pos, ReviewKind, ReviewTarget, Selection};
+
+        fn cell_paragraphs(doc: &Document) -> &[Block] {
+            let BlockKind::Table(table) = &doc.blocks[0].kind else { panic!("expected a table"); };
+            &table.rows[0][0].blocks
+        }
+
+        let main = wml(r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p><w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#);
+        let original = super::import(&raw_docx(&main), &ImportOptions::default()).unwrap();
+        let mut editor = Core::new(original.doc);
+        assert!(editor.set_tracking(true, "Ada"));
+        let first = cell_paragraphs(&editor.doc)[0].clone();
+        editor.sel = Selection::caret(Pos::new(first.id, first.text.len()));
+        editor.enter();
+        let exported = export(&editor.doc, &Options::default()).bytes;
+
+        for accept in [true, false] {
+            let reopened = super::import(&exported, &ImportOptions::default()).unwrap();
+            let mut reviewer = Core::new(reopened.doc);
+            let blocks = cell_paragraphs(&reviewer.doc);
+            assert_eq!(blocks.len(), 2);
+            let left = &blocks[0];
+            let mark = left.paragraph_mark.as_ref().unwrap();
+            let target = ReviewTarget { position: Pos::new(left.id, 0), kind: ReviewKind::ParagraphMark, id: mark.id.clone() };
+            assert!(reviewer.review_target(&target, accept));
+            let blocks = cell_paragraphs(&reviewer.doc);
+            if accept {
+                assert_eq!(blocks.len(), 2);
+                assert!(blocks[0].paragraph_mark.is_none());
+            } else {
+                assert_eq!(blocks.len(), 1);
+                assert_eq!(blocks[0].text.text, "cell");
+            }
+        }
     }
 
     #[test]

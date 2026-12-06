@@ -149,6 +149,7 @@ impl WriterView {
             dialog_sub: None,
             comments_visible,
             review_visible: false,
+            review_cursor: None,
             eq_edit_pos: None,
             note_edit_pos: None,
             sect_edit: None,
@@ -373,7 +374,8 @@ impl WriterView {
         let boundary = match result {
             DialogResult::TrackingAuthor(_) | DialogResult::FromTemplate { .. } => None,
             DialogResult::PageSetup { .. } | DialogResult::HeaderFooter(_) | DialogResult::InsertTable { .. } | DialogResult::InsertToc { .. } => Some(crate::editor::core::TrackEditError::Structure),
-            DialogResult::FontStyle(_) | DialogResult::Paragraph(_) | DialogResult::InsertLink { .. } => Some(crate::editor::core::TrackEditError::Formatting),
+            DialogResult::FontStyle(_) | DialogResult::Paragraph(_) => None,
+            DialogResult::InsertLink { .. } => Some(crate::editor::core::TrackEditError::Formatting),
             _ => Some(crate::editor::core::TrackEditError::Object),
         };
         if let Some(error) = boundary && self.reject_tracked_operation(error, cx) {
@@ -542,83 +544,74 @@ impl WriterView {
 }
 
 pub(super) fn apply_font_style_to_core(core:&mut Core,fs:&crate::writer::dialogs::FontStyleResult) {
-        if core.doc.tracking.enabled {
-            core.reject_track_edit(crate::editor::core::TrackEditError::Formatting);
-            return;
-        }
-        core.checkpoint(EditKind::Typing);
-        for (on, set) in [(fs.bold, 0usize), (fs.italic, 1), (fs.underline, 2), (fs.strike, 3)] {
-            if let Some(on) = on {
-                core.apply_marks(move |m| match set {
-                    0 => m.bold = on,
-                    1 => m.italic = on,
-                    2 => m.underline = on,
-                    _ => m.strike = on,
-                });
+        let (bold, italic, underline, strike) = (fs.bold, fs.italic, fs.underline, fs.strike);
+        let size = fs.size_pt.map(|size| size.clamp(1., 400.));
+        let font = fs.font.clone();
+        let color = fs.color.as_ref().and_then(|c| crate::docxml::parse_hex_public(c));
+        let (superscript, subscript) = (fs.superscript, fs.subscript);
+        core.apply_marks(move |m| {
+            if let Some(on) = bold { m.bold = on; }
+            if let Some(on) = italic { m.italic = on; }
+            if let Some(on) = underline { m.underline = on; }
+            if let Some(on) = strike { m.strike = on; }
+            if let Some(size) = size { m.size = Some(size); }
+            if let Some(name) = &font { m.font = Some(name.clone()); }
+            if let Some(hex) = color { m.color_hex = Some(hex); }
+            match (superscript, subscript) {
+                (Some(true), _) => m.vert = Some(crate::model::Vert::Superscript),
+                (_, Some(true)) => m.vert = Some(crate::model::Vert::Subscript),
+                (Some(false), Some(false)) => m.vert = None,
+                _ => {}
             }
-        }
-        if let Some(size) = fs.size_pt {
-            let size = size.clamp(1., 400.);
-            core.apply_marks(move |m| m.size = Some(size));
-        }
-        if let Some(name) = &fs.font {
-            core.apply_marks(move |m| m.font = Some(name.to_string()));
-        }
-        if let Some(hex) = fs.color.as_ref().and_then(|c| crate::docxml::parse_hex_public(c)) {
-            core.apply_marks(move |m| m.color_hex = Some(hex));
-        }
-        match (fs.superscript, fs.subscript) {
-            (Some(true), _) => core.apply_marks(|m| m.vert = Some(crate::model::Vert::Superscript)),
-            (_, Some(true)) => core.apply_marks(|m| m.vert = Some(crate::model::Vert::Subscript)),
-            (Some(false), Some(false)) => core.apply_marks(|m| m.vert = None),
-            _ => {}
-        }
+        });
         core.dirty = false;
 }
 
 impl WriterView {
 
     /// 段落 → alignment + 段落属性 (M3).
-    fn apply_paragraph(&mut self, para: &crate::writer::dialogs::ParaResult, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
+    fn apply_paragraph(&mut self, para: &crate::writer::dialogs::ParaResult, _cx: &mut Context<Self>) {
         if self.core.sel.is_collapsed() {
             return;
         }
         let ids = self.core.selected_blocks();
-        self.core.checkpoint(EditKind::Other);
-        if let Some(kind) = para.align {
-            let align = match kind {
-                "center" => crate::model::Align::Center,
-                "right" => crate::model::Align::Right,
-                "justify" => crate::model::Align::Justify,
-                _ => crate::model::Align::Left,
-            };
-            self.core.set_align(&ids, align);
-        }
-        for id in ids {
-            let Some(block) = self.core.block_mut(id) else { continue };
-            let p = &mut block.para;
+        let align = para.align.map(|kind| match kind {
+            "center" => crate::model::Align::Center,
+            "right" => crate::model::Align::Right,
+            "justify" => crate::model::Align::Justify,
+            _ => crate::model::Align::Left,
+        });
+        let indent_left = para.indent_left_chars;
+        let indent_right = para.indent_right_chars;
+        let first_line = para.first_line_chars;
+        let space_before = para.space_before_pt;
+        let space_after = para.space_after_pt;
+        let line_spacing = para.line_spacing;
+        self.core.update_paragraph_format(&ids, move |format| {
+            if let Some(align) = align { format.align = align; }
+            let p = &mut format.para;
             // The dialog speaks 字符 for indents and 磅 for spacing.
             let ch = 14.;
-            if let Some(v) = para.indent_left_chars {
+            if let Some(v) = indent_left {
                 p.indent_left = v * ch;
             }
-            if let Some(v) = para.indent_right_chars {
+            if let Some(v) = indent_right {
                 p.indent_right = v * ch;
             }
-            if let Some(v) = para.first_line_chars {
+            if let Some(v) = first_line {
                 p.indent_first = v * ch;
             }
-            if let Some(v) = para.space_before_pt {
+            if let Some(v) = space_before {
                 p.space_before = crate::page::pt_to_px(v);
             }
-            if let Some(v) = para.space_after_pt {
+            if let Some(v) = space_after {
                 p.space_after = crate::page::pt_to_px(v);
             }
-            if let Some(v) = para.line_spacing {
+            if let Some(v) = line_spacing {
                 p.line_spacing = v.max(0.);
+                p.absolute_line_spacing = None;
             }
-        }
+        });
         self.core.dirty = false;
     }
 

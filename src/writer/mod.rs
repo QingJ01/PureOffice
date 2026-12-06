@@ -18,7 +18,7 @@ pub mod pdf;
 pub mod render;
 pub mod ribbon;
 
-use crate::editor::core::{Core, EditKind, Pos, Selection};
+use crate::editor::core::{Core, EditKind, Pos, ReviewTarget, Selection};
 use crate::editor::table_ops::{CellSel, CellSelKind};
 use crate::model::{BlockId, BlockKind, ColorName, Document};
 use crate::page::PageSetup;
@@ -278,6 +278,7 @@ pub struct WriterView {
     /// M2-comment (writer-dialogs): the 批注 rail toggle (`vw-comments`).
     comments_visible: bool,
     review_visible: bool,
+    review_cursor: Option<ReviewTarget>,
     /// M4-equation (task-19): the equation a double-click opened the dialog
     /// for — `InsertEquation` then edits in place instead of inserting.
     pub(crate) eq_edit_pos: Option<Pos>,
@@ -1291,9 +1292,8 @@ impl WriterView {
 
     /// ← / → inside the caret's block (block boundaries: M2).
     fn toggle_marks(&mut self, f: impl Fn(&mut crate::model::Marks) + std::marker::Copy, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
-        self.core.checkpoint(EditKind::Typing);
         if self.core.sel.is_collapsed() {
+            self.core.checkpoint(EditKind::Typing);
             let mut marks = self.core.pending_marks.take().unwrap_or_default();
             f(&mut marks);
             self.core.pending_marks = Some(marks);
@@ -1393,13 +1393,11 @@ impl WriterView {
 
     /// Apply the 格式刷 (a non-empty text selection consumes it unless sticky).
     pub fn apply_brush(&mut self, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         let Some(brush) = self.brush.as_ref() else { return };
         if self.core.sel.is_collapsed() {
             return;
         }
         let brush: &'static crate::model::Marks = Box::leak(Box::new(brush.clone()));
-        self.core.checkpoint(EditKind::Other);
         self.core.apply_marks(move |m| {
             m.bold = brush.bold;
             m.italic = brush.italic;
@@ -1421,8 +1419,6 @@ impl WriterView {
 
     /// 上标/下标. `Some(true)` superscript, `Some(false)` subscript, None clears.
     pub fn set_vert(&mut self, vert: Option<crate::model::Vert>, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
-        self.core.checkpoint(EditKind::Other);
         self.core.apply_marks(move |m| {
             m.vert = if m.vert == vert { None } else { vert };
         });
@@ -1432,8 +1428,6 @@ impl WriterView {
 
     /// 高亮: cycles 无 → 黄 → 无 (Ribbon A 高亮笔).
     pub fn toggle_highlight(&mut self, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
-        self.core.checkpoint(EditKind::Other);
         self.core.apply_marks(|m| {
             if m.bg_color.is_some() {
                 m.bg_color = None;
@@ -1484,7 +1478,11 @@ impl WriterView {
 
     /// 审阅 › 接受/拒绝此处修订 at the caret (falls back to a toast).
     pub fn review_at_caret(&mut self, accept: bool, cx: &mut Context<Self>) {
-        if self.core.review_at(self.core.sel.head, accept) {
+        let target = self.review_cursor.as_ref().filter(|target| review::selection_contains_target(&self.core.sel, target)).cloned()
+            .or_else(|| self.core.review_target_at(self.core.sel.head, None));
+        let reviewed = target.is_some_and(|target| self.core.review_target(&target, accept));
+        if reviewed {
+            self.review_cursor = None;
             self.changed(cx);
         } else {
             self.toast("光标处没有修订");
@@ -1494,6 +1492,7 @@ impl WriterView {
     /// 审阅 › 接受/拒绝所有修订.
     pub fn review_all(&mut self, accept: bool, cx: &mut Context<Self>) {
         if self.core.review_all(accept) > 0 {
+            self.review_cursor = None;
             self.changed(cx);
         } else {
             self.toast("文档中没有修订");
@@ -1597,8 +1596,10 @@ impl WriterView {
     /// task-34 审阅 › 上一条/下一条修订: caret jumps to the tracked span in
     /// document order (wrapping) and selects it.
     pub fn step_tracked(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if let Some(p) = self.core.next_tracked(self.core.sel.head, forward) {
-            self.core.sel = Selection::caret(p);
+        let current = self.review_cursor.as_ref().filter(|target| review::selection_contains_target(&self.core.sel, target));
+        if let Some(target) = self.core.next_review(self.core.sel.head, current, forward) {
+            self.review_cursor = Some(target.clone());
+            self.core.sel = Selection::caret(target.position);
             self.core.reveal_caret();
             self.autoscroll_pending = true;
             cx.notify();
@@ -1647,8 +1648,6 @@ impl WriterView {
 
     /// 字号增大/减小: adjusts the selection's runs (or the next typed text).
     pub fn grow_font(&mut self, delta: f32, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
-        self.core.checkpoint(EditKind::Typing);
         self.core.apply_marks(move |m| {
             let cur = m.size.unwrap_or(10.5);
             m.size = Some((cur + delta).clamp(5., 72.));
@@ -1659,13 +1658,11 @@ impl WriterView {
 
     /// Align the selected paragraphs (Ribbon 左/中/右).
     pub fn align_selection(&mut self, align: crate::model::Align, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
         // Word applies paragraph alignment to the caret's paragraph too.
         let mut ids = self.core.selected_blocks();
         if ids.is_empty() {
             ids = vec![self.core.sel.head.block];
         }
-        self.core.checkpoint(EditKind::Other);
         self.core.set_align(&ids, align);
         self.core.dirty = false;
         self.changed(cx);
@@ -1741,8 +1738,6 @@ impl WriterView {
 
     /// 清除格式: drop run formatting (keeps 批注 anchors and inline objects).
     pub fn clear_format(&mut self, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Formatting, cx) { return; }
-        self.core.checkpoint(EditKind::Other);
         self.core.apply_marks(|m| {
             m.bold = false;
             m.italic = false;
@@ -2999,6 +2994,17 @@ mod ime_tests {
         let tables=document.blocks.iter().filter_map(|block|if let BlockKind::Table(table)=&block.kind {Some(table)} else {None}).collect::<Vec<_>>();
         let paragraphs=tables.iter().flat_map(|table|table.rows.iter().flatten()).map(|cell|cell.blocks.len()).collect();
         (tables.len(),paragraphs)
+    }
+
+    #[gpui::test]
+    fn pr18_round3_0006_zero_resets_absolute_line_spacing(cx: &mut TestAppContext) {
+        let mut block = Block::text("text"); let id = block.id; block.para.absolute_line_spacing = Some(crate::model::AbsoluteLineSpacing::Exact(480));
+        let view = cx.add_window(|window, cx| WriterView::build(Document { blocks: vec![block], ..Default::default() }, None, Default::default(), window, cx));
+        view.update(cx, |view, window, cx| {
+            view.core.sel = Selection { anchor: Pos::new(id, 0), head: Pos::new(id, 4) };
+            view.apply_dialog_result(&crate::writer::dialogs::DialogResult::Paragraph(crate::writer::dialogs::ParaResult { line_spacing: Some(0.), ..Default::default() }), window, cx);
+            assert!(view.core.doc.blocks[0].para.absolute_line_spacing.is_none());
+        }).unwrap();
     }
 
     #[test]

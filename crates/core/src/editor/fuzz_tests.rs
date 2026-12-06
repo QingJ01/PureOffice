@@ -118,7 +118,36 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(32) {
+    match rng.below(34) {
+        33 => {
+            let candidates: Vec<_> = us.windows(2).filter_map(|pair| {
+                let (left, right) = (pair[0], pair[1]);
+                (left.scope == right.scope
+                    && left.text && right.text
+                    && c.block(left.id).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.children.is_empty())
+                    && c.block(right.id).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.children.is_empty()))
+                    .then_some((left.id, right.id))
+            }).collect();
+            if !candidates.is_empty() {
+                let (left, right) = *rng.pick(&candidates);
+                c.set_tracking(true, "Fuzz Author");
+                c.sel = Selection::caret(Pos::new(right, 0));
+                c.backspace();
+                format!("tracked_boundary_delete({left:?}, {right:?})")
+            } else { "tracked_boundary_delete_skipped".into() }
+        }
+        32 => {
+            let candidates: Vec<_> = us.iter().filter(|unit| unit.text
+                && c.block(unit.id).is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.children.is_empty())).map(|unit| unit.id).collect();
+            if !candidates.is_empty() {
+                let id = *rng.pick(&candidates);
+                let offset = offset_in(c, id, rng);
+                c.set_tracking(true, "Fuzz Author");
+                c.sel = Selection::caret(Pos::new(id, offset));
+                c.enter();
+                format!("tracked_paragraph_split({id:?}, {offset})")
+            } else { "tracked_paragraph_split_skipped".into() }
+        }
         31 => {
             let slot = match rng.below(4) {
                 0 => HeaderFooterSlot::Header,
