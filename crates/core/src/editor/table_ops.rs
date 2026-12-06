@@ -703,6 +703,25 @@ mod tests {
     }
 
     #[test]
+    fn table_row_revision_range_does_not_select_blank_cell_boundary() {
+        for at_start in [false, true] {
+            let (mut core, table) = core_with(3, 2);
+            let data = core.table_mut(table).unwrap();
+            data.row_revisions[1] = Some(row_marker(TrackKind::Del, "1"));
+            let (row, col) = if at_start { (2, 0) } else { (0, 1) };
+            let selected = &data.rows[row][col].blocks[0];
+            let outside = Pos::new(selected.id, if at_start { 1 } else { 0 });
+            let inside = &mut data.rows[1][usize::from(at_start)].blocks[0];
+            *inside = Block::text("");
+            let boundary = Pos::new(inside.id, 0);
+            let (start, end) = if at_start { (boundary, outside) } else { (outside, boundary) };
+            let before = core.doc.clone();
+            assert_eq!(core.review_range(start, end, true), 0, "blank boundary at start: {at_start}");
+            assert_eq!(core.doc, before);
+        }
+    }
+
+    #[test]
     fn table_row_revision_range_includes_blank_final_row() {
         for accept in [false, true] {
             let (mut core, table) = core_with(2, 1);

@@ -2051,6 +2051,11 @@ impl Core {
         let units = self.units();
         let start_len = self.len_of(range_start.block);
         let end_len = self.len_of(range_end.block);
+        // Select All uses the first and last body text positions, including blank endpoints.
+        let mut body = units.iter().filter(|unit| unit.text && unit.id != TITLE);
+        let whole_body = range_start.offset == 0 && range_end.offset == end_len
+            && body.next().is_some_and(|unit| unit.id == range_start.block)
+            && body.next_back().is_some_and(|unit| unit.id == range_end.block);
         let mut n = 0;
         for id in self.text_block_ids() {
             let Some(sel_r) = self.range_in(id, &units) else { continue };
@@ -2104,8 +2109,8 @@ impl Core {
             let mut seen = HashSet::default();
             structural.extend(selected.iter()
                 .filter(|unit| unit.scope.is_some() && (start == end || !unit.text
-                    || (unit.id != range_start.block || start_len == 0 || range_start.offset < start_len)
-                        && (unit.id != range_end.block || end_len == 0 || range_end.offset > 0)))
+                    || (unit.id != range_start.block || whole_body || range_start.offset < start_len)
+                        && (unit.id != range_end.block || whole_body || range_end.offset > 0)))
                 .filter_map(|unit| self.row_review_target_at(unit.id))
                 .filter(|target| seen.insert(target.position.block)));
         }
