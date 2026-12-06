@@ -28,7 +28,7 @@ pub(crate) fn rich_table_block(rows: Vec<Vec<RichText>>) -> Block {
             cells
         })
         .collect();
-    let mut t = Table { col_widths: vec![Table::DEFAULT_WIDTH; ncols], col_aligns: vec![], header_rows: 0, header_col: false, rows };
+    let mut t = Table { col_widths: vec![Table::DEFAULT_WIDTH; ncols], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None; rows.len()], rows };
     t.repair();
     Block::new(BlockKind::Table(t), RichText::default())
 }

@@ -98,6 +98,26 @@ fn attrs_of(e: &quick_xml::events::BytesStart) -> Result<Vec<(String, String)>> 
 
 pub fn parse(xml: &str) -> Result<Document> {
     let nodes = parse_dom(xml)?;
+    fn validate_row_attributes(nodes: &[Node], accepts_rows: bool) -> Result<()> {
+        for element in nodes.iter().filter_map(|node| if let Node::El(e) = node { Some(e) } else { None }) {
+            let name = element.name.as_str();
+            let known = is_block_tag(name)
+                && !matches!(name, "markdown-source" | "whiteboard" | "sheet" | "task" | "chat_card" | "bookmark" | "html5-block" | "okr")
+                && (name != "figure" || figure_source(element).is_some());
+            if !known && !matches!(name,
+                "document" | "doc" | "fragment" | "title" | "comments" | "comment" | "tracking" | "page-break"
+                | "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" | "colgroup" | "col"
+                | "br" | "b" | "strong" | "em" | "i" | "u" | "del" | "s" | "code" | "a" | "span" | "button"
+            ) { continue; }
+            if has_row_revision_attributes(element) && (name != "tr" || !accepts_rows) {
+                anyhow::bail!("orphan table row revision metadata");
+            }
+            let rows = name == "table" || accepts_rows && matches!(name, "thead" | "tbody" | "tfoot");
+            validate_row_attributes(&element.children, rows)?;
+        }
+        Ok(())
+    }
+    validate_row_attributes(&nodes, false)?;
     let mut doc = Document { blocks: vec![], ..Default::default() };
     let mut top = nodes;
     // Only known document wrappers may be unwrapped; unknown blocks keep their attributes.
@@ -156,6 +176,17 @@ pub fn parse(xml: &str) -> Result<Document> {
     if doc.blocks.is_empty() {
         doc.blocks.push(Block::text(""));
     }
+    fn validate_row_context(blocks: &[Block], top: bool) -> Result<()> {
+        for block in blocks {
+            if let BlockKind::Table(table) = &block.kind {
+                if table.has_row_revisions() && !top { anyhow::bail!("table row revisions require a top-level table"); }
+                for cell in table.rows.iter().flatten() { validate_row_context(&cell.blocks, false)?; }
+            }
+            validate_row_context(&block.children, false)?;
+        }
+        Ok(())
+    }
+    validate_row_context(&doc.blocks, true)?;
     Ok(doc)
 }
 
@@ -738,18 +769,25 @@ fn parse_table(e: &Element) -> Result<Table> {
     let mut col_widths = vec![];
     let mut col_aligns = vec![];
     let mut rows: Vec<Vec<TableCell>> = vec![];
+    let mut row_revisions = vec![];
     let mut header_rows;
-    fn rows_of<'a>(e: &'a Element, out: &mut Vec<(&'a Element, bool)>, head: bool) {
+    fn contains_revised_row(e: &Element) -> bool {
+        (e.name == "tr" && has_row_revision_attributes(e))
+            || e.children.iter().any(|n| matches!(n, Node::El(child) if contains_revised_row(child)))
+    }
+    fn rows_of<'a>(e: &'a Element, out: &mut Vec<(&'a Element, bool)>, head: bool) -> Result<()> {
         for n in &e.children {
             if let Node::El(c) = n {
                 match c.name.as_str() {
-                    "thead" => rows_of(c, out, true),
-                    "tbody" | "tfoot" => rows_of(c, out, false),
+                    "thead" => rows_of(c, out, true)?,
+                    "tbody" | "tfoot" => rows_of(c, out, false)?,
                     "tr" => out.push((c, head)),
+                    _ if contains_revised_row(c) => anyhow::bail!("table row revision is wrapped in unsupported markup"),
                     _ => {}
                 }
             }
         }
+        Ok(())
     }
     for n in &e.children {
         if let Node::El(c) = n
@@ -769,13 +807,14 @@ fn parse_table(e: &Element) -> Result<Table> {
         }
     }
     let mut trs = vec![];
-    rows_of(e, &mut trs, false);
+    rows_of(e, &mut trs, false)?;
     // Place cells by HTML occupancy: each cell takes the next free slot of
     // its row; the slots its spans cover become `TableCell::covered`.
     let mut taken: Vec<Vec<bool>> = vec![];
     // Per row: whether it sits in <thead>, is all <th>, starts with <th>.
     let mut kinds: Vec<(bool, bool, bool)> = vec![];
     for (r, (tr, head)) in trs.iter().enumerate() {
+        row_revisions.push(parse_row_revision(tr)?);
         if rows.len() <= r {
             rows.resize_with(r + 1, Vec::new);
             taken.resize_with(r + 1, Vec::new);
@@ -846,9 +885,107 @@ fn parse_table(e: &Element) -> Result<Table> {
             }
         }
     }
-    let mut t = Table { col_widths, col_aligns, header_rows, header_col, rows };
+    if rows.len() != row_revisions.len() {
+        if row_revisions.iter().any(Option::is_some) { anyhow::bail!("table row revision metadata is not aligned with rows"); }
+        row_revisions.resize(rows.len(), None);
+    }
+    let mut t = Table { col_widths, col_aligns, header_rows, header_col, row_revisions, rows };
+    if t.has_row_revisions() && !t.row_revision_shape_valid() {
+        anyhow::bail!("table row revisions require a nonmerged rectangular table, unmarked headers and an unaffected baseline row");
+    }
     t.repair();
     Ok(t)
+}
+
+fn has_row_revision_attributes(e: &Element) -> bool {
+    ["row-change", "row-id", "row-author", "row-date"].iter().any(|name| e.attr(name).is_some())
+}
+
+fn parse_row_revision(e: &Element) -> Result<Option<Tracked>> {
+    let Some(kind) = e.attr("row-change") else {
+        if has_row_revision_attributes(e) { anyhow::bail!("table row revision metadata lacks a change kind"); }
+        return Ok(None);
+    };
+    let kind = match kind {
+        "ins" => TrackKind::Ins,
+        "del" => TrackKind::Del,
+        _ => anyhow::bail!("unsupported table row revision kind"),
+    };
+    Ok(Some(Tracked {
+        kind,
+        id: e.attr("row-id").unwrap_or_default().to_string(),
+        author: e.attr("row-author").unwrap_or_default().to_string(),
+        date: e.attr("row-date").unwrap_or_default().to_string(),
+    }))
+}
+
+#[cfg(test)]
+mod row_revision_tests {
+    use super::*;
+
+    #[test]
+    fn table_row_revision_attributes_preserve_opaque_markup() {
+        let raw = r#"<plugin-widget row-id="record-8"><p row-change="plugin-value">opaque</p></plugin-widget>"#;
+        let inline = r#"<plugin-field row-id="record-9"/>"#;
+        let xml = format!("<document>{raw}<p>A{inline}B</p></document>");
+        let saved = serialize(&parse(&xml).expect("opaque metadata must not be parsed as a table row revision"));
+        assert!(saved.contains(raw), "{saved}");
+        assert!(saved.contains(inline), "{saved}");
+        assert!(parse(&saved).is_ok());
+    }
+
+    #[test]
+    fn table_row_revision_attributes_refuse_rows_hidden_by_wrappers() {
+        let baseline = "<tr><td><p>baseline</p></td></tr>";
+        let tracked = r#"<tr row-change="del" row-id="42"><td><p>retained</p></td></tr>"#;
+        for xml in [
+            format!("<table>{baseline}<plugin-rows>{tracked}</plugin-rows></table>"),
+            format!("<table><tbody>{baseline}<plugin-rows>{tracked}</plugin-rows></tbody></table>"),
+        ] {
+            assert!(parse(&xml).is_err(), "wrapped tracked row would be lost: {xml}");
+        }
+        let opaque = format!("<plugin-preview>{tracked}</plugin-preview>");
+        let cell = format!("<table><tr><td>{opaque}</td></tr></table>");
+        for xml in [opaque.clone(), cell] {
+            assert!(serialize(&parse(&xml).unwrap()).contains(&opaque));
+        }
+    }
+
+    #[test]
+    fn table_row_revisions_docxml_round_trip_twice_and_reject_unsafe_shapes() {
+        let row = |attrs: &str, text: &str| format!("<tr{attrs}><td><p>{text}</p></td></tr>");
+        let wrap = |rows: &str| format!("<table><colgroup><col width=\"100\"/></colgroup><tbody>{rows}</tbody></table>");
+        let baseline = row("", "baseline");
+        let inserted = row(" row-change=\"ins\" row-id=\"\" row-author=\"Ada\" row-date=\"2026-02-03T04:06:00Z\"", "inserted");
+        let distinct = row(" row-change=\"ins\" row-id=\"42\" row-author=\"Grace\" row-date=\"2026-02-03T04:06:01Z\"", "distinct");
+        for kind in ["ins", "del"] {
+        let mut doc = parse(&wrap(&format!("{baseline}{inserted}{distinct}")).replace("row-change=\"ins\"", &format!("row-change=\"{kind}\""))).unwrap();
+        for _ in 0..2 {
+            let xml = serialize(&doc);
+            assert!(xml.contains(&format!("<tr row-change=\"{kind}\" row-id=\"\"")), "{xml}");
+            doc = parse(&xml).unwrap();
+            let BlockKind::Table(table) = &doc.blocks[0].kind else { panic!() };
+            assert_eq!(table.row_revisions.len(), 3);
+            assert_eq!(table.row_revisions[1].as_ref().unwrap().id, "");
+            assert_eq!(table.row_revisions[2].as_ref().unwrap().id, "42");
+            assert_eq!(table.rows[1][0].blocks[0].text.text, "inserted");
+        }
+        }
+        for bad in [
+            "<p row-change=\"ins\">orphan</p>".into(),
+            wrap(&inserted),
+            wrap(&format!("{baseline}{inserted}{}", row(" row-change=\"del\"", "mixed"))),
+            wrap(&format!("{baseline}{}", row(" row-change=\"move\"", "bad"))),
+            wrap(&format!("{baseline}{}", row(" row-id=\"42\"", "orphan"))),
+            format!("<blockquote>{}</blockquote>", wrap(&format!("{baseline}{inserted}"))),
+            format!("<table><thead>{inserted}</thead><tbody>{baseline}</tbody></table>"),
+            wrap(&format!("{baseline}<tr row-change=\"ins\"><td colspan=\"2\"><p>merged</p></td></tr>")),
+        ] { assert!(parse(&bad).is_err(), "{bad}"); }
+        let ordinary = parse("<table><tr><td rowspan=\"2\"><p>implicit row</p></td></tr></table>").unwrap();
+        let BlockKind::Table(table) = &ordinary.blocks[0].kind else { panic!() };
+        assert_eq!(table.rows[0][0].blocks[0].text.text, "implicit row");
+        assert!(table.row_revisions_aligned());
+    }
 }
 
 /// The `<source>` of a `<figure>`.
@@ -1650,10 +1787,15 @@ fn write_table(t: &Table, s: &mut String, depth: usize) {
         s.push_str("/>");
     }
     s.push_str("</colgroup>\n");
-    let write_rows = |rows: &[Vec<TableCell>], head: bool, s: &mut String| {
-        for row in rows {
+    let write_rows = |rows: &[Vec<TableCell>], head: bool, offset: usize, s: &mut String| {
+        for (row_index, row) in rows.iter().enumerate() {
             indent(s, depth + 2);
-            s.push_str("<tr>");
+            s.push_str("<tr");
+            if let Some(revision) = t.row_revisions.get(offset + row_index).and_then(Option::as_ref) {
+                let kind = match revision.kind { TrackKind::Ins => "ins", TrackKind::Del => "del" };
+                s.push_str(&format!(" row-change=\"{kind}\" row-id=\"{}\" row-author=\"{}\" row-date=\"{}\"", esc_attr(&revision.id), esc_attr(&revision.author), esc_attr(&revision.date)));
+            }
+            s.push('>');
             for (c, cell) in row.iter().enumerate() {
                 if cell.is_covered() {
                     continue;
@@ -1690,13 +1832,13 @@ fn write_table(t: &Table, s: &mut String, depth: usize) {
     if h > 0 {
         indent(s, depth + 1);
         s.push_str("<thead>\n");
-        write_rows(&t.rows[..h], true, s);
+        write_rows(&t.rows[..h], true, 0, s);
         indent(s, depth + 1);
         s.push_str("</thead>\n");
     }
     indent(s, depth + 1);
     s.push_str("<tbody>\n");
-    write_rows(&t.rows[h..], false, s);
+    write_rows(&t.rows[h..], false, h, s);
     indent(s, depth + 1);
     s.push_str("</tbody>\n");
     indent(s, depth);

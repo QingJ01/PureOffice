@@ -12,6 +12,14 @@ pub(super) fn selection_contains_target(selection: &Selection, target: &ReviewTa
         && (selection.anchor.offset.min(selection.head.offset)..=selection.anchor.offset.max(selection.head.offset)).contains(&target.position.offset)
 }
 
+fn first_position(blocks: &[Block]) -> Option<Pos> {
+    let block = blocks.first()?;
+    if block.kind.has_text() { Some(Pos::new(block.id, 0)) }
+    else if let BlockKind::Table(table) = &block.kind { first_position(&table.rows.first()?.first()?.blocks) }
+    else if block.kind.is_container() { first_position(&block.children).or(Some(Pos::new(block.id, 0))) }
+    else { Some(Pos::new(block.id, 0)) }
+}
+
 fn changes(blocks: &[Block], out: &mut Vec<Change>) {
     for b in blocks {
         for (r, m) in b.text.spans() {
@@ -29,7 +37,17 @@ fn changes(blocks: &[Block], out: &mut Vec<Change>) {
             out.push(Change { start: Pos::new(b.id, 0), end: Pos::new(b.id, b.text.len()), kind: ReviewKind::ParagraphMark, id: mark.id.clone(), author: mark.author.clone(), date: mark.date.clone(), label: if mark.kind == crate::model::TrackKind::Ins { crate::settings::tr("插入段落", "Paragraph break insertion").into() } else { crate::settings::tr("删除段落", "Paragraph break deletion").into() }, text: b.text.text.clone() });
         }
         changes(&b.children, out);
-        if let BlockKind::Table(t) = &b.kind { for cell in t.rows.iter().flatten() { changes(&cell.blocks, out); } }
+        if let BlockKind::Table(t) = &b.kind {
+            for (row_index, row) in t.rows.iter().enumerate() {
+                if let Some(revision) = t.row_revisions.get(row_index).and_then(Option::as_ref)
+                    && let Some(start) = row.first().and_then(|cell| first_position(&cell.blocks))
+                {
+                    let text = crate::localized_format!("第 {} 行", "Row {}", row_index + 1);
+                    out.push(Change { start, end: start, kind: ReviewKind::TableRow, id: revision.id.clone(), author: revision.author.clone(), date: revision.date.clone(), label: if revision.kind == crate::model::TrackKind::Ins { crate::settings::tr("插入表格行", "Table row insertion").into() } else { crate::settings::tr("删除表格行", "Table row deletion").into() }, text });
+                }
+                for cell in row { changes(&cell.blocks, out); }
+            }
+        }
     }
 }
 

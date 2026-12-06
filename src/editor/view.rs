@@ -921,6 +921,7 @@ impl Editor {
             col_aligns: vec![],
             header_rows: 0,
             header_col: false,
+            row_revisions: vec![None; rows],
             rows: (0..rows).map(|_| (0..cols).map(|_| TableCell::empty()).collect()).collect(),
         };
         let first = t.rows[0][0].blocks[0].id;

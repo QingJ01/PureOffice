@@ -4,6 +4,7 @@
 //! the reserved id [`TITLE`]. Every mutation goes through [`Core`], which keeps
 //! the selection valid and records undo snapshots.
 
+use super::table_ops::CellSel;
 use crate::model::*;
 use crate::page::PageSetup;
 use std::cell::{Cell, RefCell};
@@ -25,6 +26,7 @@ pub enum TrackEditError {
     Formatting,
     CodeBlock,
     Structure,
+    PendingRowRevisions,
     HeaderFooter,
     InvalidRange,
     IdExhausted,
@@ -43,6 +45,7 @@ impl TrackEditError {
             Self::Formatting => ("此格式更改无法作为跟踪修订保真保存；请关闭跟踪后操作", "This formatting change cannot be preserved as a tracked revision; turn tracking off to apply it."),
             Self::CodeBlock => ("代码块内的修订跟踪暂不支持", "Tracked editing is unsupported inside code blocks."),
             Self::Structure => ("跟踪修订暂不支持结构或对象修改；请关闭跟踪后操作", "Structural and object edits are not tracked; turn tracking off to make this change."),
+            Self::PendingRowRevisions => ("表格中有待审的行修订，请先接受或拒绝后再修改表格结构", "This table has pending row revisions. Accept or reject them before changing its structure."),
             Self::HeaderFooter => ("跟踪修订暂不支持页眉或页脚修改；请关闭跟踪后操作", "Header and footer edits are not tracked; turn tracking off to make this change."),
             Self::InvalidRange => ("跟踪修订无法处理此文字范围", "Tracked changes cannot process this text range."),
             Self::IdExhausted => ("无法分配修订编号", "Could not allocate a revision ID."),
@@ -77,6 +80,9 @@ fn tracked_ids(doc: &Document) -> HashSet<String> {
             if let Some(id) = block.paragraph_mark.as_ref().and_then(|r| track_id_key(&r.id)) { ids.insert(id); }
             scan_blocks(&block.children, ids);
             if let BlockKind::Table(table) = &block.kind {
+                for revision in table.row_revisions.iter().flatten() {
+                    if let Some(id) = track_id_key(&revision.id) { ids.insert(id); }
+                }
                 for cell in table.rows.iter().flatten() {
                     scan_blocks(&cell.blocks, ids);
                 }
@@ -87,6 +93,63 @@ fn tracked_ids(doc: &Document) -> HashSet<String> {
     scan_text(&doc.title, &mut ids);
     scan_blocks(&doc.blocks, &mut ids);
     ids
+}
+
+pub(super) fn rectangular_unmerged_table(table: &Table) -> bool {
+    table.row_revisions_aligned() && table.ncols() > 0 && !table.rows.is_empty()
+        && table.rows.iter().all(|row| row.len() == table.ncols()
+            && row.iter().all(|cell| !cell.is_covered() && cell.colspan == 1 && cell.rowspan == 1))
+}
+
+fn first_block_id(blocks: &[Block]) -> Option<BlockId> {
+    let block = blocks.first()?;
+    if block.kind.has_text() { Some(block.id) }
+    else if let BlockKind::Table(table) = &block.kind {
+        table.rows.first()?.first().and_then(|cell| first_block_id(&cell.blocks))
+    } else if block.kind.is_container() { first_block_id(&block.children).or(Some(block.id)) }
+    else { Some(block.id) }
+}
+
+fn row_review_position(table: &Table, row: usize) -> Option<Pos> {
+    first_block_id(&table.rows.get(row)?.first()?.blocks).map(|id| Pos::new(id, 0))
+}
+
+fn collect_row_targets(blocks: &[Block], id: Option<&str>, position: Option<Pos>, out: &mut Vec<ReviewTarget>) {
+    for block in blocks {
+        if let BlockKind::Table(table) = &block.kind {
+            for (row, revision) in table.row_revisions.iter().enumerate() {
+                let Some(revision) = revision else { continue };
+                if id.is_some_and(|id| revision.id != id) { continue; }
+                let Some(pos) = row_review_position(table, row) else { continue };
+                if position.is_some_and(|position| position != pos) { continue; }
+                out.push(ReviewTarget { position: pos, kind: ReviewKind::TableRow, id: revision.id.clone() });
+            }
+            for cell in table.rows.iter().flatten() { collect_row_targets(&cell.blocks, id, position, out); }
+        }
+        collect_row_targets(&block.children, id, position, out);
+    }
+}
+
+fn collect_row_locations(blocks: &[Block], id: &str, position: Option<Pos>, out: &mut Vec<(BlockId, usize, Tracked)>) {
+    for block in blocks {
+        if let BlockKind::Table(table) = &block.kind {
+            for (row, revision) in table.row_revisions.iter().enumerate() {
+                let Some(revision) = revision else { continue };
+                if revision.id != id || position.is_some_and(|position| row_review_position(table, row) != Some(position)) { continue; }
+                out.push((block.id, row, revision.clone()));
+            }
+            for cell in table.rows.iter().flatten() { collect_row_locations(&cell.blocks, id, position, out); }
+        }
+        collect_row_locations(&block.children, id, position, out);
+    }
+}
+
+fn blocks_have_row_revisions(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| {
+        matches!(&block.kind, BlockKind::Table(table) if table.has_row_revisions())
+            || matches!(&block.kind, BlockKind::Table(table) if table.rows.iter().flatten().any(|cell| blocks_have_row_revisions(&cell.blocks)))
+            || blocks_have_row_revisions(&block.children)
+    })
 }
 
 fn foreign_insertion_intersects(text: &RichText, range: &Range<usize>, author: &str) -> bool {
@@ -197,7 +260,7 @@ pub struct Pos {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ReviewKind { Text, RunFormat, ParagraphFormat, ParagraphMark }
+pub enum ReviewKind { Text, RunFormat, ParagraphFormat, ParagraphMark, TableRow }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewTarget { pub position: Pos, pub kind: ReviewKind, pub id: String }
@@ -534,6 +597,8 @@ pub enum HeaderFooterSlot {
 struct Snapshot {
     doc: Document,
     sel: Selection,
+    cell_sel: Option<CellSel>,
+    restore_cells: bool,
     pending_marks: Option<Marks>,
     page_state: PageState,
     /// Rough heap size of the document and page state, for the undo budget.
@@ -580,9 +645,9 @@ fn trim_undo_history(undo:&mut std::collections::VecDeque<std::sync::Arc<Snapsho
 }
 
 impl Snapshot {
-    fn new(doc: Document, sel: Selection, pending_marks: Option<Marks>, page_state: PageState) -> Self {
+    fn new(doc: Document, sel: Selection, pending_marks: Option<Marks>, page_state: PageState, cell_sel: Option<CellSel>) -> Self {
         let bytes = snapshot_bytes(&doc, &page_state);
-        Snapshot { doc, sel, pending_marks, page_state, bytes }
+        Snapshot { doc, sel, cell_sel, restore_cells: false, pending_marks, page_state, bytes }
     }
 }
 
@@ -983,11 +1048,16 @@ impl Core {
                 && (kind == EditKind::Equation || self.composition_active || now.duration_since(t) < Duration::from_millis(700))
         );
         if !coalesce {
-            self.push_undo(Snapshot::new(self.doc.clone(), self.sel, self.pending_marks.clone(), self.page_state.clone()));
+            self.push_undo(Snapshot::new(self.doc.clone(), self.sel, self.pending_marks.clone(), self.page_state.clone(), self.cell_sel));
         }
         self.last_edit = Some((kind, now, block));
         self.redo.clear();
         self.dirty = true;
+    }
+
+    pub(super) fn checkpoint_table_rows(&mut self) {
+        self.checkpoint(EditKind::Other);
+        if let Some(snapshot) = self.undo.back_mut() { std::sync::Arc::make_mut(snapshot).restore_cells = true; }
     }
 
     /// Put `doc` back outside the edit history (阅读模式 refusing an edit).
@@ -1062,14 +1132,16 @@ impl Core {
         self.generation += 1;
         let mut doc = s.doc.clone();
         keep_outside_history(&self.doc, &mut doc);
-        self.redo.push(std::sync::Arc::new(Snapshot::new(
-            std::mem::replace(&mut self.doc, doc), self.sel, self.pending_marks.clone(), self.page_state.clone(),
-        )));
+        let mut back = Snapshot::new(
+            std::mem::replace(&mut self.doc, doc), self.sel, self.pending_marks.clone(), self.page_state.clone(), self.cell_sel,
+        );
+        back.restore_cells = s.restore_cells;
+        self.redo.push(std::sync::Arc::new(back));
         self.sel = s.sel;
         self.pending_marks=s.pending_marks.clone();
         self.page_state = s.page_state.clone();
         self.block_sel = None;
-        self.cell_sel = None;
+        self.cell_sel = if s.restore_cells { s.cell_sel } else { None };
         self.last_edit = None;
         self.dirty = true;
         self.fix_selection();
@@ -1082,15 +1154,16 @@ impl Core {
         self.generation += 1;
         let mut doc = s.doc.clone();
         keep_outside_history(&self.doc, &mut doc);
-        let back = Snapshot::new(
-            std::mem::replace(&mut self.doc, doc), self.sel, self.pending_marks.clone(), self.page_state.clone(),
+        let mut back = Snapshot::new(
+            std::mem::replace(&mut self.doc, doc), self.sel, self.pending_marks.clone(), self.page_state.clone(), self.cell_sel,
         );
+        back.restore_cells = s.restore_cells;
         self.push_undo(back);
         self.sel = s.sel;
         self.pending_marks=s.pending_marks.clone();
         self.page_state = s.page_state.clone();
         self.block_sel = None;
-        self.cell_sel = None;
+        self.cell_sel = if s.restore_cells { s.cell_sel } else { None };
         self.last_edit = None;
         self.dirty = true;
         self.fix_selection();
@@ -1314,7 +1387,7 @@ impl Core {
         pos
     }
 
-    fn allocate_track_id(&mut self) -> Option<String> {
+    pub(super) fn allocate_track_id(&mut self) -> Option<String> {
         loop {
             let id = u64::try_from(self.next_track_id).ok()?;
             self.next_track_id += 1;
@@ -1325,7 +1398,7 @@ impl Core {
         }
     }
 
-    fn track_metadata(&self, kind: TrackKind, id: String) -> Tracked {
+    pub(super) fn track_metadata(&self, kind: TrackKind, id: String) -> Tracked {
         let secs = crate::time::now();
         let utc_secs = (secs as i64 - crate::time::local_offset()).max(0) as u64;
         let (year, month, day, hour, minute) = crate::time::civil(utc_secs);
@@ -1662,7 +1735,7 @@ impl Core {
     /// kept) every tracked change; `accept = false` is 拒绝. Marks that kept
     /// their text lose `tracked`. Returns how many run spans changed.
     pub fn review_all(&mut self, accept: bool) -> usize {
-        self.checkpoint(EditKind::Other);
+        if blocks_have_row_revisions(&self.doc.blocks) { self.checkpoint_table_rows(); } else { self.checkpoint(EditKind::Other); }
         self.break_coalescing();
         let saved_batch = self.batch_active;
         self.batch_active = true;
@@ -1709,6 +1782,7 @@ impl Core {
                 if let Some(r) = &b.paragraph_mark { structural.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphMark, id: r.id.clone() }); }
             }
         }
+        collect_row_targets(&self.doc.blocks, None, None, &mut structural);
         structural.sort_by_key(|target| match target.kind { ReviewKind::ParagraphFormat => 0, ReviewKind::ParagraphMark => 1, _ => 2 });
         for target in structural { if self.review_target(&target, accept) { n += 1; } }
         self.batch_active = saved_batch;
@@ -1758,6 +1832,23 @@ impl Core {
         {
             return Some(ReviewTarget { position: Pos::new(p.block, 0), kind: ReviewKind::ParagraphMark, id: revision.id.clone() });
         }
+        if kind.is_none_or(|kind| kind == ReviewKind::TableRow) {
+            return self.row_review_target_at(p.block);
+        }
+        None
+    }
+
+    fn row_review_target_at(&self, block: BlockId) -> Option<ReviewTarget> {
+        let path = self.path(block)?;
+        for (index, segment) in path.iter().enumerate() {
+            if let Seg::Cell(row, _, _) = segment
+                && let Some(Block { kind: BlockKind::Table(table), .. }) = block_at(&self.doc.blocks, &path[..index])
+                && let Some(revision) = table.row_revisions.get(*row).and_then(Option::as_ref)
+                && let Some(position) = row_review_position(table, *row)
+            {
+                return Some(ReviewTarget { position, kind: ReviewKind::TableRow, id: revision.id.clone() });
+            }
+        }
         None
     }
 
@@ -1767,15 +1858,17 @@ impl Core {
 
     pub fn review_by_id(&mut self, kind: ReviewKind, id: &str, accept: bool) -> bool {
         if id.is_empty() { return false; }
-        self.checkpoint(EditKind::Other);
+        if kind == ReviewKind::TableRow && self.table_row_review_locations(id, accept, None).is_none() { return false; }
+        if kind == ReviewKind::TableRow { self.checkpoint_table_rows(); } else { self.checkpoint(EditKind::Other); }
         self.break_coalescing();
         self.review_by_id_inner(kind, id, accept)
     }
 
     pub fn review_target(&mut self, target: &ReviewTarget, accept: bool) -> bool {
         if !target.id.is_empty() { return self.review_by_id(target.kind, &target.id, accept); }
+        if target.kind == ReviewKind::TableRow && self.table_row_review_locations("", accept, Some(target.position)).is_none() { return false; }
         let batch = self.batch_active;
-        self.checkpoint(EditKind::Other);
+        if target.kind == ReviewKind::TableRow { self.checkpoint_table_rows(); } else { self.checkpoint(EditKind::Other); }
         self.break_coalescing();
         self.batch_active = true;
         let changed = self.review_by_id_checkpointed(target.kind, "", accept, Some(target.position));
@@ -1911,9 +2004,67 @@ impl Core {
                     }
                 }
             }
+            ReviewKind::TableRow => changed = self.review_table_rows_by_id(id, accept, position),
         }
         if changed { self.fix_selection(); }
         changed
+    }
+
+    fn table_row_review_locations(&self, id: &str, accept: bool, position: Option<Pos>) -> Option<Vec<(BlockId, usize, Tracked)>> {
+        let mut locations = Vec::new();
+        collect_row_locations(&self.doc.blocks, id, position, &mut locations);
+        if locations.is_empty() { return None; }
+        let mut removals: HashMap<BlockId, usize> = HashMap::default();
+        for (table_id, row, revision) in &locations {
+            let table = self.table(*table_id)?;
+            if !rectangular_unmerged_table(table) || !table.row_revision_shape_valid() || *row < table.header_rows || self.path(*table_id).is_none_or(|path| path.len() != 1) { return None; }
+            if (revision.kind == TrackKind::Del && accept) || (revision.kind == TrackKind::Ins && !accept) {
+                *removals.entry(*table_id).or_default() += 1;
+            }
+        }
+        for (table_id, count) in &removals {
+            if self.table(*table_id).is_none_or(|table| table.rows.len() <= *count) { return None; }
+        }
+        Some(locations)
+    }
+
+    fn review_table_rows_by_id(&mut self, id: &str, accept: bool, position: Option<Pos>) -> bool {
+        let Some(locations) = self.table_row_review_locations(id, accept, position) else { return false };
+        let selection_table = self.cell_sel.map(|selection| selection.table)
+            .or_else(|| self.cell_of(self.sel.head.block).map(|(table, _, _)| table));
+        let mut grouped: HashMap<BlockId, Vec<(usize, Tracked)>> = HashMap::default();
+        for (table, row, revision) in locations { grouped.entry(table).or_default().push((row, revision)); }
+        let mut grouped: Vec<_> = grouped.into_iter().collect();
+        grouped.sort_by_key(|(table, _)| std::cmp::Reverse(self.path(*table).map_or(0, |path| path.len())));
+        let mut removed_tables = HashSet::default();
+        let mut first_removed = HashMap::default();
+        for (table_id, mut rows) in grouped {
+            rows.sort_by_key(|(row, _)| std::cmp::Reverse(*row));
+            let Some(block) = self.block_mut(table_id) else { return false };
+            let BlockKind::Table(table) = &mut block.kind else { return false };
+            for (row, revision) in rows {
+                let remove = (revision.kind == TrackKind::Del && accept) || (revision.kind == TrackKind::Ins && !accept);
+                if remove {
+                    table.rows.remove(row);
+                    table.row_revisions.remove(row);
+                    removed_tables.insert(table_id);
+                    first_removed.entry(table_id).and_modify(|first: &mut usize| *first = (*first).min(row)).or_insert(row);
+                } else {
+                    table.row_revisions[row] = None;
+                }
+            }
+        }
+        if let Some(table_id) = selection_table.filter(|table| removed_tables.contains(table)) {
+            self.cell_sel = None;
+            if let Some(table) = self.table(table_id) {
+                let row = first_removed.get(&table_id).copied().unwrap_or(0).min(table.rows.len().saturating_sub(1));
+                if let Some(position) = row_review_position(table, row) { self.sel = Selection::caret(position); }
+            }
+        } else if !removed_tables.is_empty() && self.cell_sel.is_some_and(|selection| removed_tables.contains(&selection.table)) {
+            self.cell_sel = None;
+        }
+        if self.cell_sel.is_some_and(|selection| self.table(selection.table).is_none()) { self.cell_sel = None; }
+        true
     }
 
     /// Any tracked change left in the doc (toolbar badge / accept-all state).
@@ -1921,14 +2072,14 @@ impl Core {
         self.text_block_ids().iter().any(|id| {
             self.text_of(*id).is_some_and(|t| t.spans().any(|(_, m)| m.tracked.is_some() || m.format_revision.is_some()))
                 || self.block(*id).is_some_and(|b| b.paragraph_mark.is_some() || b.paragraph_format_revision.is_some())
-        })
+        }) || blocks_have_row_revisions(&self.doc.blocks)
     }
 
     /// task-34: accept/reject the tracked spans inside `from..=to` (selection
     /// range). `from` and `to` are unordered — document order is decided from
     /// the unit list. Returns how many blocks had spans rewritten.
     pub fn review_range(&mut self, from: Pos, to: Pos, accept: bool) -> usize {
-        self.checkpoint(EditKind::Other);
+        if blocks_have_row_revisions(&self.doc.blocks) { self.checkpoint_table_rows(); } else { self.checkpoint(EditKind::Other); }
         self.break_coalescing();
         let saved_batch = self.batch_active;
         self.batch_active = true;
@@ -1936,6 +2087,13 @@ impl Core {
         self.sel = Selection { anchor: from, head: to };
         let (range_start, range_end) = self.ordered();
         let units = self.units();
+        let start_len = self.len_of(range_start.block);
+        let end_len = self.len_of(range_end.block);
+        // Select All uses the first and last body text positions, including blank endpoints.
+        let mut body = units.iter().filter(|unit| unit.text && unit.id != TITLE);
+        let whole_body = range_start.offset == 0 && range_end.offset == end_len
+            && body.next().is_some_and(|unit| unit.id == range_start.block)
+            && body.next_back().is_some_and(|unit| unit.id == range_end.block);
         let mut n = 0;
         for id in self.text_block_ids() {
             let Some(sel_r) = self.range_in(id, &units) else { continue };
@@ -1981,6 +2139,24 @@ impl Core {
             if id != range_end.block && let Some(revision) = &block.paragraph_mark { revisions.push(ReviewTarget { position: Pos::new(id, 0), kind: ReviewKind::ParagraphMark, id: revision.id.clone() }); }
             Some(revisions)
         }).flatten().collect();
+        if let Some(start) = self.unit_index(&units, range_start.block)
+            && let Some(end) = self.unit_index(&units, range_end.block)
+            && let Some(selected) = units.get(start..=end)
+        {
+            let crosses_blank_row = start_len == 0 && range_start.offset == 0
+                && self.row_review_target_at(range_start.block).is_some_and(|row| {
+                    row.position == range_start && selected.get(1).is_some_and(|next| {
+                        self.row_review_target_at(next.id).is_none_or(|other| other.position != row.position)
+                    })
+                });
+            let mut seen = HashSet::default();
+            structural.extend(selected.iter()
+                .filter(|unit| unit.scope.is_some() && (start == end || !unit.text
+                    || (unit.id != range_start.block || whole_body || crosses_blank_row || range_start.offset < start_len)
+                        && (unit.id != range_end.block || whole_body || range_end.offset > 0)))
+                .filter_map(|unit| self.row_review_target_at(unit.id))
+                .filter(|target| seen.insert(target.position.block)));
+        }
         structural.sort_by_key(|target| match target.kind { ReviewKind::ParagraphFormat => 0, ReviewKind::ParagraphMark => 1, _ => 2 });
         for target in structural { if self.review_target(&target, accept) { n += 1; } }
         let reviewed_selection = self.sel;
@@ -2029,6 +2205,11 @@ impl Core {
                 }
             }
         }
+        let mut row_targets = Vec::new();
+        collect_row_targets(&self.doc.blocks, None, None, &mut row_targets);
+        for target in row_targets { add(target.position, target.kind, &target.id); }
+        let positions: HashMap<_, _> = self.units().into_iter().enumerate().map(|(index, unit)| (unit.id, index)).collect();
+        out.sort_by_key(|target| (positions.get(&target.position.block).copied().unwrap_or(usize::MAX), target.position.offset));
         if out.is_empty() {
             return None;
         }
@@ -2036,8 +2217,8 @@ impl Core {
             let next = if forward { (current_index + 1) % out.len() } else { (current_index + out.len() - 1) % out.len() };
             return Some(out[next].clone());
         }
-        let pi = ids.iter().position(|id| *id == p.block).unwrap_or(0);
-        let pos_key = |target: &ReviewTarget| (ids.iter().position(|id| *id == target.position.block).unwrap_or(0), target.position.offset);
+        let pi = positions.get(&p.block).copied().unwrap_or(0);
+        let pos_key = |target: &ReviewTarget| (positions.get(&target.position.block).copied().unwrap_or(usize::MAX), target.position.offset);
         let at = (pi, p.offset);
         let next = if forward {
             out.iter().position(|target| pos_key(target) >= at).unwrap_or(0)
@@ -3564,6 +3745,7 @@ impl Core {
 
     /// Move block `id` before/after `target` (drag and drop).
     pub fn move_block(&mut self, id: BlockId, target: BlockId, after: bool) {
+        if self.path(target).is_some_and(|path| path.len() != 1) && self.block(id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block))) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         if id == target {
             return;
@@ -3584,8 +3766,9 @@ impl Core {
     /// Drag and drop: move `ids` (top-most blocks, document order) next to
     /// `target` or in as its first children. False when nothing would change.
     pub fn move_blocks(&mut self, ids: &[BlockId], target: BlockId, place: DropPlace) -> bool {
-        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return false; }
         let Some(tp) = self.path(target) else { return false };
+        if (place == DropPlace::FirstChild || tp.len() != 1) && ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return false; }
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return false; }
         if ids.iter().any(|id| self.path(*id).is_none_or(|p| tp.starts_with(&p))) {
             return false;
         }
@@ -3627,6 +3810,7 @@ impl Core {
 
     /// New blocks (dropped files) placed relative to `target`, as one edit.
     pub fn insert_blocks_at(&mut self, blocks: Vec<Block>, target: BlockId, place: DropPlace) {
+        if (place == DropPlace::FirstChild || self.path(target).is_some_and(|path| path.len() != 1)) && blocks_have_row_revisions(&blocks) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         if blocks.is_empty() || self.path(target).is_none() {
             return;
@@ -4548,6 +4732,7 @@ impl Core {
     /// Paste blocks at the caret. The first pasted paragraph joins the text
     /// before the caret and the text after the caret joins the last one.
     pub fn paste_blocks(&mut self, blocks: Vec<Block>) {
+        if blocks_have_row_revisions(&blocks) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         if blocks.is_empty() {
             return;
@@ -5732,7 +5917,7 @@ mod tests {
         assert_eq!(c.undo.len(), UNDO_STEPS);
         // Huge steps: memory wins, down to the minimum.
         for _ in 0..UNDO_MIN_STEPS + 5 {
-            c.push_undo(Snapshot { doc: Document::default(), sel: c.sel, bytes: UNDO_BYTES / 4, pending_marks: None, page_state: c.page_state().clone() });
+            c.push_undo(Snapshot { doc: Document::default(), sel: c.sel, cell_sel: None, restore_cells: false, bytes: UNDO_BYTES / 4, pending_marks: None, page_state: c.page_state().clone() });
         }
         assert_eq!(c.undo.len(), UNDO_MIN_STEPS);
         assert!(c.undo());
@@ -6360,7 +6545,7 @@ mod tests {
         let cell_text = Block::text("中文🙂");
         let cell_id = cell_text.id;
         let cell = TableCell { blocks: vec![cell_text], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 };
-        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![cell]] };
+        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
         let table_block = Block::new(BlockKind::Table(table), RichText::default());
         let table_id = table_block.id;
         let mut c = Core::new(Document { blocks: vec![table_block], tracking: TrackSettings { enabled: true, author: "Local Author".into() }, ..Default::default() });
@@ -6580,6 +6765,7 @@ mod tests {
             col_aligns: vec![],
             header_rows: 0,
             header_col: false,
+            row_revisions: vec![None],
             rows: vec![vec![TableCell::empty()]],
         }), RichText::default());
         let id = table.id;
@@ -6696,6 +6882,35 @@ mod tests {
             assert_eq!(c.text_of(id).unwrap(), &text);
             assert_eq!(c.take_track_error(), Some(TrackEditError::DifferentAuthorRevision));
         }
+    }
+
+    #[test]
+    fn tracked_table_row_allocation_is_atomic_and_foreign_ids_stay_reserved() {
+        let make = |markers| {
+            let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: markers, rows: vec![vec![TableCell::empty()], vec![TableCell::empty()]] };
+            let block = Block::new(BlockKind::Table(table), RichText::default());
+            let id = block.id;
+            (Core::new(Document { blocks: vec![block], tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() }), id)
+        };
+        let (mut c, table) = make(vec![None, None]);
+        c.next_track_id = u64::MAX as u128 + 1;
+        let before = c.doc.clone();
+        c.table_insert(table, false, 1);
+        assert_eq!(c.doc, before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::IdExhausted));
+        assert!(!c.undo());
+        c.select_cells(crate::editor::table_ops::CellSel { table, anchor: (1, 0), head: (1, 0), kind: crate::editor::table_ops::CellSelKind::Rows });
+        let selection = c.sel;
+        c.table_delete_selected();
+        assert_eq!(c.doc, before); assert_eq!(c.sel, selection);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::IdExhausted));
+        assert!(!c.undo());
+
+        let marker = Tracked { kind: TrackKind::Ins, id: "1".into(), author: "Foreign".into(), date: "date".into() };
+        let (mut c, table) = make(vec![None, Some(marker)]);
+        assert!(c.review_by_id(ReviewKind::TableRow, "1", true));
+        c.table_insert(table, false, 2);
+        assert_ne!(c.table(table).unwrap().row_revisions[2].as_ref().unwrap().id, "1");
     }
 
     #[test]
@@ -6979,7 +7194,7 @@ mod tests {
     fn tracked_review_range_keeps_selection_in_scope_when_join_removes_endpoint() {
         let cell = TableCell { blocks: vec![Block::text("left"), Block::text("right")], ..TableCell::empty() };
         let table = Block::new(BlockKind::Table(Table {
-            col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![cell]],
+            col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]],
         }), RichText::default());
         let outside = Block::text("outside");
         let ids = match &table.kind {
@@ -7254,7 +7469,7 @@ mod tests {
 
         let mut cell = TableCell::empty();
         cell.blocks = vec![Block::text("A"), Block::text("B")];
-        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![cell]] };
+        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
         let table_block = Block::new(BlockKind::Table(table), RichText::default());
         let mut doc = Document { blocks: vec![table_block], ..Default::default() };
         doc.tracking.enabled = true;

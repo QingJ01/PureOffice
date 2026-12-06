@@ -744,7 +744,7 @@ fn table(n: &Handle, ctx: &Ctx) -> Option<Block> {
     let header_rows = if head > 0 { head } else { usize::from(all_th.first().copied().unwrap_or(false)) };
     col_aligns.resize(ncols, None);
     if col_aligns.iter().all(Option::is_none) { col_aligns.clear(); }
-    let mut t = Table { col_widths: col_widths(n, &trs, ncols), col_aligns, header_rows, header_col: false, rows };
+    let mut t = Table { col_widths: col_widths(n, &trs, ncols), col_aligns, header_rows, header_col: false, row_revisions: vec![None; rows.len()], rows };
     t.repair();
     Some(Block::new(BlockKind::Table(t), RichText::default()))
 }
@@ -1081,7 +1081,7 @@ fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
         rows.push(table_cells(l));
         n += 1;
     }
-    let rows = rows
+    let rows: Vec<_> = rows
         .into_iter()
         .map(|r| {
             (0..ncols)
@@ -1094,7 +1094,7 @@ fn pipe_table(lines: &[&str]) -> Option<(Block, usize)> {
         })
         .collect();
     let col_aligns = if aligns.iter().all(Option::is_none) { vec![] } else { aligns.clone() };
-    let mut t = Table { col_widths: vec![200.; ncols], col_aligns, header_rows: 1, header_col: false, rows };
+    let mut t = Table { col_widths: vec![200.; ncols], col_aligns, header_rows: 1, header_col: false, row_revisions: vec![None; rows.len()], rows };
     t.repair();
     Some((Block::new(BlockKind::Table(t), RichText::default()), n))
 }
