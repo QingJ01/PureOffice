@@ -1746,7 +1746,8 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 ("header-first", setup.header_first.as_ref()), ("footer-first", setup.footer_first.as_ref()),
             ];
             for (tag, hf) in stories.into_iter().filter_map(|(tag, hf)| hf.map(|hf| (tag, hf))) {
-                if hf.is_empty() && hf.align.is_empty() && !tag.ends_with("-first") { continue; }
+                // An omitted default footer is read back as a page-number footer.
+                if hf.is_empty() && hf.align.is_empty() && tag != "footer" && !tag.ends_with("-first") { continue; }
                 s.push_str(&format!("<{tag} align=\"{}\"", hf.align));
                 if hf.page_number {
                     s.push_str(" page-number=\"true\"");
@@ -2470,6 +2471,26 @@ mod tests {
         assert_eq!(serialize(&parsed), xml);
         for value in ["[]", "invalid", "[null,null,null,null,null,42]"] {
             assert!(parse(&format!(r#"<document><section source-hf-refs="{value}"/></document>"#)).is_err());
+        }
+    }
+
+    #[test]
+    fn section_footerless_docxml_round_trip_with_and_without_revision() {
+        use crate::page::{HeaderFooter, PageSetup};
+        let current = PageSetup { footer: HeaderFooter::default(), ..Default::default() };
+        let mut section = Block::new(BlockKind::Section { setup: Box::new(current.clone()), raw: String::new(), source_hf_refs: None }, RichText::default());
+        for pending in [false, true] {
+            if pending {
+                section.section_revision = Some(SectionRevision {
+                    metadata: RevisionMetadata { id: "91".into(), author: "Ada".into(), date: String::new() },
+                    previous: Box::new(PageSetup { portrait: false, ..current.clone() }), raw: String::new(),
+                });
+            }
+            let doc = Document { blocks: vec![section.clone()], ..Default::default() };
+            let reopened = parse(&serialize(&doc)).unwrap();
+            let BlockKind::Section { setup, .. } = &reopened.blocks[0].kind else { panic!() };
+            assert_eq!(setup.footer, current.footer);
+            assert_eq!(reopened.blocks[0].section_revision, section.section_revision);
         }
     }
 
