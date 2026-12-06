@@ -837,7 +837,14 @@ impl DocxWriter<'_> {
                 }
                 BlockKind::Section { setup, raw, source_hf_refs } => {
                     seq = None;
-                    out.push_str(&self.section_break(raw, setup, source_hf_refs.as_deref()));
+                    if let Some(revision) = &b.section_revision {
+                        let current = if raw.is_empty() { format!("<w:sectPr>{}</w:sectPr>", sect_children(setup)) } else { raw.clone() };
+                        let previous = if revision.raw.is_empty() { format!("<w:sectPr>{}</w:sectPr>", sect_children(&revision.previous)) } else { revision.raw.clone() };
+                        let metadata = Tracked { kind: TrackKind::Ins, id: revision.metadata.id.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone() };
+                        let history = format!("<w:sectPrChange{}>{previous}</w:sectPrChange>", revision_attrs(&metadata));
+                        let raw = section_with_history(&current, &history);
+                        out.push_str(&self.section_break(&raw, setup, source_hf_refs.as_deref()));
+                    } else { out.push_str(&self.section_break(raw, setup, source_hf_refs.as_deref())); }
                 }
                 BlockKind::TextBox(t) => {
                     seq = None;
@@ -1656,7 +1663,7 @@ fn image_wrap(b: &Block) -> Option<crate::model::ImageWrap> {
 
 /// `w:pgSz`/`w:pgMar`/`w:cols`/`w:titlePg`/`w:docGrid` — a sectPr's body,
 /// shared by the trailing section and Section blocks (task-30).
-fn sect_children(page: &crate::page::PageSetup) -> String {
+pub(crate) fn sect_children(page: &crate::page::PageSetup) -> String {
     let s = page.sect_pr();
     let mut out = format!("<w:type w:val=\"{}\"/>", page.section_start.ooxml());
     write!(out, "<w:pgSz w:w=\"{}\" w:h=\"{}\"{}/>", s.pg_w, s.pg_h, if page.portrait { "" } else { " w:orient=\"landscape\"" }).unwrap();
@@ -1667,6 +1674,41 @@ fn sect_children(page: &crate::page::PageSetup) -> String {
     }
     out.push_str("<w:docGrid w:type=\"lines\" w:linePitch=\"312\"/>");
     out
+}
+
+pub(crate) fn section_setup_supported(setup: &crate::page::PageSetup) -> bool {
+    let expected = crate::page::PageSetup { paper: setup.paper, portrait: setup.portrait, margins: setup.margins, title_page: setup.title_page, ..Default::default() };
+    let margins = setup.margins;
+    let values = [margins.top, margins.bottom, margins.left, margins.right, margins.header, margins.footer];
+    let sect = setup.sect_pr();
+    *setup == expected && values.iter().all(|v| v.is_finite() && *v >= 0. && *v <= 2112.
+        && (crate::page::twips_to_px(crate::page::px_to_twips(*v)) - *v).abs() < 0.001)
+        && sect.left + sect.right < sect.pg_w && sect.top + sect.bottom < sect.pg_h
+}
+
+pub(crate) fn section_prior_supported(setup: &crate::page::PageSetup, raw: &str) -> bool {
+    section_setup_supported(setup) && (raw.is_empty() || import::strict_section_setup(raw).is_some_and(|previous| sect_children(&previous) == sect_children(setup)))
+}
+
+fn section_with_history(raw: &str, history: &str) -> String {
+    let mut reader = quick_xml::Reader::from_str(raw);
+    let mut depth = 0;
+    loop {
+        let start = reader.buffer_position() as usize;
+        match reader.read_event().expect("validated section XML") {
+            quick_xml::events::Event::Start(_) => depth += 1,
+            quick_xml::events::Event::End(_) => {
+                depth -= 1;
+                if depth == 0 { return format!("{}{history}{}", &raw[..start], &raw[start..]); }
+            }
+            quick_xml::events::Event::Empty(_) if depth == 0 => {
+                let end = reader.buffer_position() as usize;
+                return format!("{}>{history}</w:sectPr>{}", &raw[..end - 2], &raw[end..]);
+            }
+            quick_xml::events::Event::Eof => panic!("missing validated section root"),
+            _ => {}
+        }
+    }
 }
 
 /// settings.xml; `w:evenAndOddHeaders` when the doc has odd/even headers.

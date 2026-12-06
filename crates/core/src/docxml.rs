@@ -98,6 +98,17 @@ fn attrs_of(e: &quick_xml::events::BytesStart) -> Result<Vec<(String, String)>> 
 
 pub fn parse(xml: &str) -> Result<Document> {
     let nodes = parse_dom(xml)?;
+    fn validate_section_attributes(nodes: &[Node], parent: &str) -> Result<()> {
+        for node in nodes {
+            if let Node::El(element) = node {
+                parse_section_revision(element)?;
+                if element.attr("section-previous").is_some() && !matches!(parent, "" | "document" | "doc" | "fragment") { anyhow::bail!("nested section revisions are unsupported"); }
+                validate_section_attributes(&element.children, &element.name)?;
+            }
+        }
+        Ok(())
+    }
+    validate_section_attributes(&nodes, "")?;
     fn validate_row_attributes(nodes: &[Node], accepts_rows: bool) -> Result<()> {
         for element in nodes.iter().filter_map(|node| if let Node::El(e) = node { Some(e) } else { None }) {
             let name = element.name.as_str();
@@ -634,6 +645,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
     block.bg = parse_bg(e, &block.kind);
     block.paragraph_mark = parse_tracked_attrs(e, "pmark");
     block.paragraph_format_revision = parse_paragraph_format_revision(e);
+    block.section_revision = parse_section_revision(e)?;
     out.push(block);
     Ok(())
 }
@@ -643,6 +655,27 @@ fn non_empty(mut v: Vec<Block>) -> Vec<Block> {
         v.push(Block::text(""));
     }
     v
+}
+
+fn parse_section_revision(element: &Element) -> Result<Option<SectionRevision>> {
+    let names = ["section-id", "section-author", "section-date", "section-previous", "section-raw"];
+    if element.attrs.iter().any(|(name, _)| name.starts_with("section-") && name != "section-start" && !names.contains(&name.as_str())) { anyhow::bail!("unknown section revision metadata"); }
+    if !names.iter().any(|name| element.attr(name).is_some()) { return Ok(None); }
+    if element.name != "section" || names.iter().any(|name| element.attrs.iter().filter(|(key, _)| key == name).count() != 1) {
+        anyhow::bail!("orphan or incomplete section revision metadata");
+    }
+    let setup: crate::page::PageSetup = serde_json::from_str(element.attr("section-previous").unwrap())?;
+    if serde_json::to_string(&setup)? != element.attr("section-previous").unwrap() { anyhow::bail!("noncanonical previous section setup"); }
+    let raw = element.attr("section-raw").unwrap();
+    if !crate::docx::section_prior_supported(&setup, raw)
+        || !crate::docx::import::section_current_supported(element.attr("sect").unwrap_or_default())
+    { anyhow::bail!("unsupported section revision state"); }
+    for name in ["margin-top", "margin-bottom", "margin-left", "margin-right", "margin-header", "margin-footer"] {
+        if element.attr(name).is_some_and(|value| value.parse::<f32>().ok().is_none_or(|value| !value.is_finite() || value < 0.)) {
+            anyhow::bail!("invalid revised section margin");
+        }
+    }
+    Ok(Some(SectionRevision { metadata: RevisionMetadata { id: element.attr("section-id").unwrap().into(), author: element.attr("section-author").unwrap().into(), date: element.attr("section-date").unwrap().into() }, previous: Box::new(setup), raw: raw.into() }))
 }
 
 fn parse_li(li: &Element, ordered: bool) -> Result<Block> {
@@ -1644,6 +1677,11 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             if !setup.section_start.is_next_page() {
                 s.push_str(&format!(" section-start=\"{}\"", setup.section_start.ooxml()));
             }
+            if let Some(revision) = &b.section_revision {
+                for (name, value) in [("section-id", revision.metadata.id.clone()), ("section-author", revision.metadata.author.clone()), ("section-date", revision.metadata.date.clone()), ("section-previous", serde_json::to_string(&revision.previous).unwrap()), ("section-raw", revision.raw.clone())] {
+                    s.push_str(&format!(" {name}=\"{}\"", esc_attr(&value).replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")));
+                }
+            }
             if !setup.portrait {
                 s.push_str(" portrait=\"false\"");
             }
@@ -2314,6 +2352,18 @@ mod tests {
         let doc = parse("<title>T</title><source path=\"/x/y.mp4\"/>").unwrap();
         let BlockKind::File(f) = &doc.blocks[0].kind else { panic!("file expected") };
         assert_eq!((f.name.as_str(), f.view), ("y.mp4", FileView::Card));
+    }
+
+    #[test]
+    fn tracked_section_revision_docxml_rejects_orphan_incomplete_and_unmodeled_history() {
+        let setup = crate::page::PageSetup::default();
+        let mut section = Block::new(BlockKind::Section { setup: Box::new(setup.clone()), raw: String::new(), source_hf_refs: None }, RichText::default());
+        section.section_revision = Some(SectionRevision { metadata: RevisionMetadata { id: "".into(), author: "Ada".into(), date: "2026-03-04T05:06:07Z".into() }, previous: Box::new(setup), raw: String::new() });
+        let xml = serialize(&Document { blocks: vec![section], ..Default::default() });
+        assert!(parse(&xml).is_ok());
+        for bad in [xml.replace("section-author=", "unknown-author="), xml.replace("<section ", "<p ").replace("</section>", "</p>"), xml.replace("section-raw=\"\"", "section-raw=\"bad raw\""), xml.replace("section-raw=\"\"", "section-raw=\"\" section-raw=\"\""), format!("<blockquote>{xml}</blockquote>")] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
     }
 
     /// Every block kind, in the canonical saved form: loading and saving it changes nothing.
