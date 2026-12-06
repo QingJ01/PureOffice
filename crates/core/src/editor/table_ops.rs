@@ -650,6 +650,34 @@ mod tests {
         assert_eq!(core.next_review(forward.position, Some(&forward), true).unwrap().position, Pos::new(text_id, 0));
     }
 
+    #[test]
+    fn table_row_revision_range_covers_later_cells_and_blocks() {
+        for accept in [false, true] {
+            let (mut core, table) = core_with(3, 2);
+            let later = Block::text("later paragraph");
+            let later_id = later.id;
+            let nested_text = Block::text("nested paragraph");
+            let nested_id = nested_text.id;
+            let nested = Block::new(BlockKind::Table(Table {
+                col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None],
+                rows: vec![vec![TableCell { blocks: vec![nested_text], ..TableCell::empty() }]],
+            }), RichText::default());
+            let t = core.table_mut(table).unwrap();
+            t.rows[1][1].blocks.extend([later, nested]);
+            let second_cell = t.rows[1][1].blocks[0].id;
+            let next_row = t.rows[2][0].blocks[0].id;
+            t.row_revisions[1] = Some(row_marker(TrackKind::Del, "one"));
+            t.row_revisions[2] = Some(row_marker(TrackKind::Del, "two"));
+            for (start, end) in [(second_cell, Pos::new(second_cell, 1)), (later_id, Pos::new(later_id, 1)),
+                (nested_id, Pos::new(nested_id, 1)), (later_id, Pos::new(next_row, 0))]
+            {
+                assert_eq!(core.review_range(Pos::new(start, 0), end, accept), 1, "range missed revised row outside first cell");
+                assert!(core.table(table).unwrap().row_revisions.iter().flatten().all(|marker| marker.id == "two"));
+                assert!(core.undo());
+            }
+        }
+    }
+
     fn core_with(nr: usize, nc: usize) -> (Core, BlockId) {
         let t = Table {
             col_widths: vec![Table::DEFAULT_WIDTH; nc],
