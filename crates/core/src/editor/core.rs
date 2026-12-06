@@ -2111,6 +2111,8 @@ impl Core {
         self.sel = Selection { anchor: from, head: to };
         let (range_start, range_end) = self.ordered();
         let units = self.units();
+        let start_len = self.len_of(range_start.block);
+        let end_len = self.len_of(range_end.block);
         let mut n = 0;
         for id in self.text_block_ids() {
             let Some(sel_r) = self.range_in(id, &units) else { continue };
@@ -2164,7 +2166,9 @@ impl Core {
         {
             let mut seen = HashSet::default();
             structural.extend(selected.iter()
-                .filter(|unit| unit.scope.is_some() && (start == end || !unit.text || unit.id != range_end.block || range_end.offset > 0))
+                .filter(|unit| unit.scope.is_some() && (start == end || !unit.text
+                    || (unit.id != range_start.block || start_len == 0 || range_start.offset < start_len)
+                        && (unit.id != range_end.block || end_len == 0 || range_end.offset > 0)))
                 .filter_map(|unit| self.row_review_target_at(unit.id))
                 .filter(|target| seen.insert(target.position.block)));
         }
