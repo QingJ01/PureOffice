@@ -3363,6 +3363,7 @@ mod ime_tests {
             }]).collect();
             let cell_id = rows[0][0].blocks[0].id;
             let table = Block::new(BlockKind::Table(crate::model::Table {
+                column_grid: None, column_revisions: vec![None],
                 col_widths: vec![100.], col_aligns: vec![], header_rows, header_col: false,
                 row_revisions: vec![None; rows.len()], rows,
             }), RichText::default());

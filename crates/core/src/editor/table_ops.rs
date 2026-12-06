@@ -673,6 +673,7 @@ mod tests {
             let nested_text = Block::text("nested paragraph");
             let nested_id = nested_text.id;
             let nested = Block::new(BlockKind::Table(Table {
+                column_grid: None, column_revisions: vec![None],
                 col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None],
                 rows: vec![vec![TableCell { blocks: vec![nested_text], ..TableCell::empty() }]],
             }), RichText::default());
