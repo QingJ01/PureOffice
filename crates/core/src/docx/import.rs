@@ -4,7 +4,7 @@
 //! onto the block model.
 
 use crate::model::*;
-use crate::page::{HeaderFooter, Margins, PageSetup, Paper, px_to_mm, twips_to_px};
+use crate::page::{HeaderFooter, Margins, MAX_PAGE_TWIPS, PageSetup, Paper, mm_to_px, px_to_mm, twips_to_px};
 use anyhow::Result;
 use base64::Engine as _;
 use quick_xml::events::Event;
@@ -1189,8 +1189,12 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         footnotes: notes(&footnotes_xml),
         endnotes: notes(&endnotes_xml),
         even_odd: even_odd(&settings_xml),
+        last_header: None,
+        last_footer: None,
         last_even_header: None,
         last_even_footer: None,
+        last_header_first: None,
+        last_footer_first: None,
         extra_sections: vec![],
         open_comments: vec![],
         cur_track: None,
@@ -1225,8 +1229,12 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         footnotes: notes(&footnotes_xml),
         endnotes: notes(&endnotes_xml),
         even_odd: even_odd(&settings_xml),
+        last_header: None,
+        last_footer: None,
         last_even_header: None,
         last_even_footer: None,
+        last_header_first: None,
+        last_footer_first: None,
         extra_sections: vec![],
         open_comments: vec![],
         cur_track: None,
@@ -1240,7 +1248,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     let body_nodes = document.iter().find_map(|n| n.el()).and_then(|d| d.el("w:body")).map(|body| body.children.as_slice()).unwrap_or(&[]);
     // First pass: body → flat items (paragraphs carry their style info).
     let mut items: Vec<Item> = vec![];
-    let mut page = PageSetup::default();
+    let source_sections = section_header_footer_refs(&z);
+    let mut page = PageSetup { footer: HeaderFooter::default(), ..Default::default() };
     for n in body_nodes {
         let Node::El(el) = n else { continue };
         match el.name.as_str() {
@@ -1251,11 +1260,13 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                 // order, see the trailing w:sectPr arm).
                 items.push(Item::Para(imp.para(el)));
                 if let Some(sp) = el.el("w:pPr").and_then(|p| p.el("w:sectPr")) {
-                    page = imp.sect_pr(sp, &z, &main);
+                    page = imp.sect_pr(sp, &z, &main)?;
                     // The body's trailing sectPr is the final `page`; earlier
                     // ones keep their raw XML both as API and as blocks.
-                    imp.extra_sections.push(serialize_el(sp));
-                    items.push(Item::Section { raw: serialize_el(sp), setup: page.clone() });
+                    let raw = serialize_el(sp);
+                    let source_hf_refs = source_sections.get(imp.extra_sections.len()).map(|(_, refs)| Box::new(refs.clone()));
+                    imp.extra_sections.push(raw.clone());
+                    items.push(Item::Section { raw, setup: page.clone(), source_hf_refs });
                 }
             }
             "w:tbl" => items.push(Item::Table(imp.table(el))),
@@ -1273,7 +1284,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                     }
                 }
             }
-            "w:sectPr" => page = imp.sect_pr(el, &z, &main),
+            "w:sectPr" => page = imp.sect_pr(el, &z, &main)?,
             _ => {}
         }
     }
@@ -2359,6 +2370,36 @@ fn revision_author(xml: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(super) fn section_header_footer_refs(source: &pureoffice_opc::Package) -> Vec<(String, SectionHeaderFooterRefs)> {
+    let Some(main) = source.main_part() else { return vec![]; };
+    let Some(xml) = source.text(&main) else { return vec![]; };
+    let Ok(dom) = parse_dom(&xml) else { return vec![]; };
+    let Some(body) = dom.iter().find_map(Node::el).and_then(|root| root.el("w:body")) else { return vec![]; };
+    let rels = source.rels(&main);
+    let mut effective: SectionHeaderFooterRefs = Default::default();
+    let mut sections = vec![];
+    for node in &body.children {
+        let Some(node) = node.el() else { continue; };
+        let section = match node.name.as_str() {
+            "w:p" => node.el("w:pPr").and_then(|properties| properties.el("w:sectPr")),
+            "w:sectPr" => Some(node),
+            _ => None,
+        };
+        let Some(section) = section else { continue; };
+        for (index, (kind, slot)) in super::HEADER_FOOTER_SLOTS.iter().enumerate() {
+            for reference in section.els(if *kind == "header" { "w:headerReference" } else { "w:footerReference" }) {
+                if reference.attr("w:type") == Some(*slot)
+                    && let Some(id) = reference.attr("r:id").filter(|id| header_footer_target(&rels, id).is_some())
+                {
+                    effective[index] = Some(id.to_string());
+                }
+            }
+        }
+        sections.push((serialize_el(section), effective.clone()));
+    }
+    sections
+}
+
 /// An `El` back to XML — same escape rules the parser accepts.
 fn serialize_el(e: &El) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
@@ -2532,7 +2573,7 @@ enum Item {
     Table(Block),
     /// A `w:pPr/w:sectPr` section break (task-30): this paragraph ends a
     /// section; raw keeps the sectPr verbatim, setup the parsed page.
-    Section { raw: String, setup: PageSetup },
+    Section { raw: String, setup: PageSetup, source_hf_refs: Option<Box<SectionHeaderFooterRefs>> },
 }
 
 enum Seg {
@@ -2563,10 +2604,14 @@ struct Imp<'a> {
     endnotes: FxHashMap<String, String>,
     /// `w:evenAndOddHeaders` in settings.xml.
     even_odd: bool,
-    /// Last seen even-page parts: Word's sectPr inherits missing
+    /// Last seen parts: Word's sectPr inherits missing
     /// header/footer references from the previous section.
+    last_header: Option<HeaderFooter>,
+    last_footer: Option<HeaderFooter>,
     last_even_header: Option<HeaderFooter>,
     last_even_footer: Option<HeaderFooter>,
+    last_header_first: Option<HeaderFooter>,
+    last_footer_first: Option<HeaderFooter>,
     /// Raw sectPr XML of sections before the last (single-PageSetup model).
     extra_sections: Vec<String>,
     /// comment ids whose range is currently open (inside the walk).
@@ -3289,20 +3334,38 @@ impl Imp<'_> {
 
     // ---------- sectPr ----------
 
-    fn sect_pr(&mut self, s: &El, z: &pureoffice_opc::Package, main: &str) -> PageSetup {
-        let mut page = PageSetup::default();
+    fn sect_pr(&mut self, s: &El, z: &pureoffice_opc::Package, main: &str) -> Result<PageSetup, ImportError> {
+        let mut page = PageSetup { footer: HeaderFooter::default(), ..Default::default() };
+        page.even_odd = self.even_odd;
+        page.section_start = SectionBreak::from_ooxml(s.el("w:type").and_then(|kind| kind.attr("w:val")));
         if let Some(pg) = s.el("w:pgSz") {
-            let (w, h) = (int(pg.attr("w:w")), int(pg.attr("w:h")));
-            page.portrait = pg.attr("w:orient") != Some("landscape") || w <= h;
-            let (wpx, hpx) = (twips_to_px(if page.portrait { w } else { h }), twips_to_px(if page.portrait { h } else { w }));
-            let (wmm, hmm) = (px_to_mm(wpx), px_to_mm(hpx));
+            let (w, h) = (
+                pg.attr("w:w").and_then(|v| v.parse::<i32>().ok()).ok_or_else(|| ImportError::Unsupported("invalid page width".into()))?,
+                pg.attr("w:h").and_then(|v| v.parse::<i32>().ok()).ok_or_else(|| ImportError::Unsupported("invalid page height".into()))?,
+            );
+            if !(1..=MAX_PAGE_TWIPS).contains(&w) || !(1..=MAX_PAGE_TWIPS).contains(&h) {
+                return Err(ImportError::Unsupported("page dimensions are outside DOCX limits".into()));
+            }
+            page.portrait = match pg.attr("w:orient") {
+                Some("portrait") => true,
+                Some("landscape") => false,
+                _ => w <= h,
+            };
+            let (portrait_w, portrait_h) = if page.portrait { (w, h) } else { (h, w) };
             page.paper = [Paper::A4, Paper::A3, Paper::A5, Paper::B5, Paper::K16, Paper::Letter, Paper::Legal]
                 .into_iter()
-                .find(|p| { let (a, b) = p.mm(); (a - wmm).abs() < 3. && (b - hmm).abs() < 3. })
-                .unwrap_or_else(|| {
-                    self.warnings.push(format!("未识别的纸张 {wmm:.0}×{hmm:.0}mm，按 A4"));
-                    Paper::A4
-                });
+                .find(|p| {
+                    let (pw, ph) = p.mm();
+                    (crate::page::px_to_twips(mm_to_px(pw)), crate::page::px_to_twips(mm_to_px(ph))) == (portrait_w, portrait_h)
+                })
+                .unwrap_or(Paper::A4);
+            if ![Paper::A4, Paper::A3, Paper::A5, Paper::B5, Paper::K16, Paper::Letter, Paper::Legal].into_iter().any(|p| {
+                let (pw, ph) = p.mm();
+                (crate::page::px_to_twips(mm_to_px(pw)), crate::page::px_to_twips(mm_to_px(ph))) == (portrait_w, portrait_h)
+            }) {
+                page.custom_paper_mm = Some((px_to_mm(twips_to_px(portrait_w)), px_to_mm(twips_to_px(portrait_h))));
+                page.validate_paper_size().map_err(|e| ImportError::Unsupported(e.into()))?;
+            }
         }
         if let Some(m) = s.el("w:pgMar") {
             page.margins = Margins::from_twips(int(m.attr("w:top")), int(m.attr("w:bottom")), int(m.attr("w:left")), int(m.attr("w:right")));
@@ -3313,7 +3376,13 @@ impl Imp<'_> {
                 page.margins.footer = twips_to_px(v);
             }
         }
-        page.title_page = s.el("w:titlePg").is_some();
+        page.title_page = s.el("w:titlePg").is_some_and(El::on);
+        if let Some(hf) = &self.last_header { page.header = hf.clone(); }
+        if let Some(hf) = &self.last_footer { page.footer = hf.clone(); }
+        if let Some(hf) = &self.last_even_header { page.header_even = hf.clone(); }
+        if let Some(hf) = &self.last_even_footer { page.footer_even = hf.clone(); }
+        page.header_first = self.last_header_first.clone();
+        page.footer_first = self.last_footer_first.clone();
         let header_footer_rels = z.rels(main);
         for r in s.els("w:headerReference") {
             let target = r.attr("r:id").and_then(|id| header_footer_target(&header_footer_rels, id));
@@ -3325,10 +3394,10 @@ impl Imp<'_> {
                 }
                 Some("even") => {
                     if let Some(hf) = target.and_then(|t| self.hf_part(t, z)) {
-                        self.last_even_header = Some(hf.clone());
                         page.header_even = hf;
                     }
                 }
+                Some("first") => page.header_first = target.and_then(|t| self.hf_part(t, z)),
                 _ => {}
             }
         }
@@ -3342,66 +3411,81 @@ impl Imp<'_> {
                 }
                 Some("even") => {
                     if let Some(hf) = target.and_then(|t| self.hf_part(t, z)) {
-                        self.last_even_footer = Some(hf.clone());
                         page.footer_even = hf;
                     }
                 }
+                Some("first") => page.footer_first = target.and_then(|t| self.hf_part(t, z)),
                 _ => {}
             }
         }
-        // Word inheritance: a section without its own even refs keeps the
-        // previous section's even header/footer.
-        if page.header_even.is_empty()
-            && let Some(hf) = self.last_even_header.clone()
-        {
-            page.header_even = hf;
-        }
-        if page.footer_even.is_empty()
-            && let Some(hf) = self.last_even_footer.clone()
-        {
-            page.footer_even = hf;
-        }
-        page
+        self.last_header = Some(page.header.clone());
+        self.last_footer = Some(page.footer.clone());
+        self.last_even_header = Some(page.header_even.clone());
+        self.last_even_footer = Some(page.footer_even.clone());
+        self.last_header_first = page.header_first.clone();
+        self.last_footer_first = page.footer_first.clone();
+        Ok(page)
     }
 
     /// header*.xml / footer*.xml → HeaderFooter (PAGE → {page}, NUMPAGES →
     /// {total}; a trailing page field beyond the text → page_number).
     fn hf_part(&mut self, name: &str, z: &pureoffice_opc::Package) -> Option<HeaderFooter> {
-        let xml = z.text(name)?;
-        let dom = parse_dom(&xml).ok()?;
-        let root = dom.iter().find_map(Node::el)?;
-        let mut hf = HeaderFooter::default();
-        let mut text = String::new();
-        // One part may carry several w:p — task-26 joins them with '\n'.
-        let mut first = true;
-        for p in root.els("w:p") {
-            if first {
-                if let Some(jc) = p.el("w:pPr").and_then(|p| p.el("w:jc")) {
-                    hf.align = match jc.val() { "left" => "left".into(), "right" => "right".into(), _ => "center".into() };
+        let rels = z.rels(name).into_iter().map(|rel| (rel.id, (rel.target, rel.external))).collect();
+        let previous = std::mem::replace(&mut self.rels, rels);
+        let result = (|| {
+            let xml = z.text(name)?;
+            let dom = parse_dom(&xml).ok()?;
+            let root = dom.iter().find_map(Node::el)?;
+            let mut hf = HeaderFooter::default();
+            // One part may carry several w:p — task-26 joins them with '\n'.
+            let mut first = true;
+            for p in root.els("w:p") {
+                if first {
+                    if let Some(jc) = p.el("w:pPr").and_then(|p| p.el("w:jc")) {
+                        hf.align = match jc.val() { "left" => "left".into(), "right" => "right".into(), _ => "center".into() };
+                    }
+                    first = false;
+                } else {
+                    hf.text.push('\n');
                 }
-                first = false;
-            } else {
-                text.push('\n');
-            }
-            let mut segs: Vec<Seg> = vec![];
-            let mut fld = None;
-            self.walk(&p.children, None, &mut segs, &mut fld);
-            for s in segs {
-                if let Seg::T(t, _) = s {
-                    text.push_str(&t);
+                let mut segs: Vec<Seg> = vec![];
+                let mut fld = None;
+                self.walk(&p.children, None, &mut segs, &mut fld);
+                for seg in segs {
+                    match seg {
+                        Seg::T(text, _) => hf.text.push_str(&text),
+                        Seg::Img(image) => {
+                            let src = if image.external || image.src.starts_with("http://") || image.src.starts_with("https://") {
+                                image.src.clone()
+                            } else if let Some(bytes) = z.get(&image.src) {
+                                let mime = z.content_type(&image.src).unwrap_or("application/octet-stream");
+                                if mime.starts_with("image/") {
+                                    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+                                } else { image.src.clone() }
+                            } else { image.src.clone() };
+                            let (width, height) = (image.cx as f32 / 9525., image.cy as f32 / 9525.);
+                            hf.images.push(crate::page::HeaderFooterImage {
+                                offset: hf.text.len(),
+                                src,
+                                width: (width > 0.).then_some(width),
+                                height: (height > 0.).then_some(height),
+                                crop: image.crop,
+                            });
+                        }
+                        Seg::TBox(..) | Seg::PageBreak => {}
+                    }
                 }
             }
-        }
-        if text.is_empty() && root.find("w:p").is_none() {
-            return None;
-        }
-        // The `text {page}` our export writes → text + page_number.
-        if let Some(t) = text.strip_suffix("{page}") {
-            hf.page_number = true;
-            text = t.trim_end().to_string();
-        }
-        hf.text = text;
-        Some(hf)
+            if hf.text.is_empty() && hf.images.is_empty() && root.find("w:p").is_none() { return None; }
+            if let Some(text) = hf.text.strip_suffix("{page}") {
+                hf.page_number = true;
+                hf.text = text.trim_end().to_string();
+                for image in &mut hf.images { image.offset = image.offset.min(hf.text.len()); }
+            }
+            Some(hf)
+        })();
+        self.rels = previous;
+        result
     }
 }
 
@@ -3426,11 +3510,11 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
     }
     for item in items {
         match item {
-            Item::Section { raw, setup } => {
+            Item::Section { raw, setup, source_hf_refs } => {
                 flush_quote(&mut doc, &mut quote);
                 // Task-30: 分节符 as a block — the break ends the section it
                 // carries; the paragraph itself still follows.
-                doc.blocks.push(Block::new(BlockKind::Section { setup: Box::new(setup), raw }, RichText::default()));
+                doc.blocks.push(Block::new(BlockKind::Section { setup: Box::new(setup), raw, source_hf_refs }, RichText::default()));
             }
             Item::Table(b) => {
                 flush_quote(&mut doc, &mut quote);
@@ -6566,7 +6650,7 @@ mod word_art_preflight_tests {
         assert!(imported.page.header.text.is_empty());
         assert!(!imported.page.header.page_number);
         assert!(imported.page.footer.text.is_empty());
-        assert!(imported.page.footer.page_number);
+        assert!(!imported.page.footer.page_number);
     }
 
     #[test]

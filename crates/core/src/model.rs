@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use serde::{Deserialize, Serialize};
 
 use crate::page::PageSetup;
 
@@ -942,6 +943,40 @@ impl CellRange {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SectionBreak {
+    #[default]
+    NextPage,
+    NextColumn,
+    Continuous,
+    EvenPage,
+    OddPage,
+}
+
+impl SectionBreak {
+    pub fn is_next_page(&self) -> bool { *self == Self::NextPage }
+    pub fn from_ooxml(value: Option<&str>) -> Self {
+        match value {
+            Some("nextColumn") => Self::NextColumn,
+            Some("continuous") => Self::Continuous,
+            Some("evenPage") => Self::EvenPage,
+            Some("oddPage") => Self::OddPage,
+            _ => Self::NextPage,
+        }
+    }
+
+    pub fn ooxml(self) -> &'static str {
+        match self {
+            Self::NextPage => "nextPage",
+            Self::NextColumn => "nextColumn",
+            Self::Continuous => "continuous",
+            Self::EvenPage => "evenPage",
+            Self::OddPage => "oddPage",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum BlockKind {
     Text,
@@ -982,6 +1017,8 @@ pub enum BlockKind {
     Section {
         setup: Box<PageSetup>,
         raw: String,
+        /// Resolved source-package references, retained when section properties change.
+        source_hf_refs: Option<Box<SectionHeaderFooterRefs>>,
     },
     /// 文本框/形状 (task-35): an atomic box whose `text` is the body
     /// (one RichText; docx `w:txbxContent` / `v:textbox`). Edited through a
@@ -1213,6 +1250,9 @@ impl Countdown {
         (self.duration.round() - elapsed).max(0.) as u64
     }
 }
+
+/// Default, even, first; each pair is header then footer.
+pub type SectionHeaderFooterRefs = [Option<String>; 6];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {

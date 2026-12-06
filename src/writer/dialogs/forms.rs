@@ -65,6 +65,7 @@ impl HeaderPlace {
             Self::None => {
                 hf.text.clear();
                 hf.page_number = false;
+                hf.images.clear();
             }
             Self::PageNumber => hf.page_number = true,
             _ => {
@@ -97,11 +98,35 @@ impl HeaderPlace {
     }
 }
 
+#[cfg(test)]
+mod header_place_tests {
+    use super::HeaderPlace;
+    use crate::{editor::core::Core,model::Document,page::{HeaderFooter,HeaderFooterImage,PageSetup}};
+
+    #[test]
+    fn none_clears_image_only_and_text_image_stories_without_changing_alignment_and_is_undoable() {
+        let image=HeaderFooterImage {offset:0,src:"data:image/png;base64,AA==".into(),width:None,height:None,crop:None};
+        for (text,page_number) in [("",false),("Visible header",true)] {
+            let mut story=HeaderFooter {text:text.into(),page_number,align:"right".into(),images:vec![image.clone()]};
+            HeaderPlace::None.apply(&mut story);
+            assert!(story.text.is_empty());assert!(!story.page_number);assert!(story.images.is_empty());assert_eq!(story.align,"right");
+        }
+        let mut setup=PageSetup::default();
+        setup.header=HeaderFooter {text:"Visible header".into(),page_number:true,align:"right".into(),images:vec![image]};
+        let original=setup.clone();
+        let mut core=Core::with_page_state(Document::default(),setup.clone());
+        HeaderPlace::None.apply(&mut setup.header);
+        assert!(core.set_page_state(setup.clone()));
+        assert!(core.page_state().setup().header.images.is_empty());
+        assert!(core.undo());assert_eq!(core.page_state().setup(),&original);
+    }
+}
+
 impl PageSetupDialog {
     pub fn from_setup(setup: &PageSetup, custom_mm: Option<(f32, f32)>) -> Self {
         PageSetupDialog {
             setup: setup.clone(),
-            custom_mm,
+            custom_mm: custom_mm.or(setup.custom_paper_mm),
             header_place: HeaderPlace::of(&setup.header),
             footer_place: HeaderPlace::of(&setup.footer),
             error: None,

@@ -1244,6 +1244,7 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "首页" => "Home",
         "分页符" => "Page break",
         "分节符（下一页）" => "Section break (next page)",
+        "分节设置" => "Section setup",
         "光标处不能插入注释" => "Can't insert a note here",
         "分节符只能放在正文顶层" => "Section breaks belong at the top level",
         "光标处没有修订" => "No revision at the caret",

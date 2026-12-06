@@ -101,12 +101,13 @@ impl WriterView {
         let comments_visible = !doc.comments.is_empty();
         let mut view = WriterView {
             protection: crate::crypt::ProtectionState::default(),
-            core: Core::with_page_state(doc, setup, None),
+            core: Core::with_page_state(doc, setup),
             pages: layout::Pages::default(),
             scroll: ScrollHandle::new(),
             focus,
             ribbon: crate::ribbon::RibbonState::default(),
             zoom: 0.,
+            library_id: None,
             path,
             origin: None,
             source_package: None,
@@ -182,6 +183,32 @@ impl WriterView {
 
     pub(crate) fn toast(&mut self, message: &str) {
         self.notice=Some(message.to_string().into());
+    }
+
+    pub(super) fn persist_library_page(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.library_id.clone() else { return };
+        let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+            self.toast("Could not save page setup: document library is unavailable");
+            cx.notify();
+            return;
+        };
+        if let Err(error) = store.set_page(&id, self.page_setup().clone()) {
+            self.toast(&format!("Could not save page setup: {error}"));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn persist_library_document(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.library_id.clone() else { return };
+        let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
+            self.toast("Could not save document: document library is unavailable");
+            cx.notify();
+            return;
+        };
+        if let Err(error) = store.save(&id, &self.core.doc) {
+            self.toast(&format!("Could not save document: {error}"));
+            cx.notify();
+        }
     }
 
     pub fn open_page_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -382,19 +409,18 @@ impl WriterView {
             return;
         }
         match result {
-            DialogResult::PageSetup { setup, custom_paper_mm } => {
+            DialogResult::PageSetup { setup, .. } => {
                 if let Some(id) = self.sect_edit.take() {
-                    if self.core.set_section_page(id, setup.clone()) { self.changed(cx); }
+                    if self.core.set_section_page(id, setup.clone()) { self.changed(cx); self.persist_library_document(cx); }
                     else { self.show_track_error(cx); }
                 } else {
-                    let changed = self.core.set_page_state(setup.clone(), *custom_paper_mm);
-                    if changed { self.changed(cx); }
+                    let changed = self.core.set_page_state(setup.clone());
+                    if changed { self.changed(cx); self.persist_library_page(cx); }
                     else { self.show_track_error(cx); }
                 }
             }
             DialogResult::HeaderFooter(hf) => {
-                let custom = self.core.page_state().custom_paper_mm();
-                if self.core.set_page_state(hf.setup.clone(), custom) { self.changed(cx); }
+                if self.core.set_page_state(hf.setup.clone()) { self.changed(cx); self.persist_library_page(cx); }
                 else { self.show_track_error(cx); }
             }
             DialogResult::InsertTable { rows, cols } => self.insert_table(*rows, *cols, cx),

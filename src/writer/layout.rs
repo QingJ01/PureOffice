@@ -12,7 +12,7 @@
 //! (possibly split) block, a line is a byte range inside that block's text.
 
 use super::images;
-use crate::model::{Align, Block, BlockId, BlockKind, Document};
+use crate::model::{Align, Block, BlockId, BlockKind, Document, SectionBreak};
 use crate::page::PageSetup;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -149,6 +149,14 @@ pub struct Page {
     pub bands: Vec<Band>,
     pub notes: Vec<super::notes::NoteLine>,
     pub note_title: Option<&'static str>,
+    pub setup: PageSetup,
+    pub section_end: Option<BlockId>,
+    pub section_ends: Vec<BlockId>,
+    pub section_id: Option<BlockId>,
+    pub section_targets: Vec<Option<BlockId>>,
+    pub section_first: bool,
+    pub content_w: f32,
+    pub content_h: f32,
     /// Height used by the content on this page (for 超高块 overflow checks).
     pub used: f32,
 }
@@ -156,7 +164,6 @@ pub struct Page {
 #[derive(Clone, Debug, Default)]
 pub struct Pages {
     pub pages: Vec<Page>,
-    pub content_w: f32,
     /// Kept for table splitting (M2) and the tests.
     #[allow(dead_code)]
     pub content_h: f32,
@@ -169,6 +176,11 @@ pub struct Pages {
 }
 
 impl Pages {
+    #[cfg(test)]
+    pub fn content_w(&self) -> f32 {
+        self.pages.iter().map(|page| page.content_w).fold(0f32, f32::max)
+    }
+
     pub fn len(&self) -> usize {
         self.pages.len()
     }
@@ -289,6 +301,15 @@ fn fingerprint(doc: &Document, setup: &PageSetup) -> u64 {
         mix(b.text.text.len() as u64);
         mix(b.children.len() as u64);
         mix(b.folded as u64);
+        if let BlockKind::Section { setup, .. } = &b.kind {
+            let (w, h) = setup.size_px();
+            mix(w.to_bits() as u64);
+            mix(h.to_bits() as u64);
+            mix(setup.margins.left.to_bits() as u64);
+            mix(setup.margins.right.to_bits() as u64);
+            mix(setup.margins.top.to_bits() as u64);
+            mix(setup.margins.bottom.to_bits() as u64);
+        }
         mix(match &b.kind {
             BlockKind::Heading { level, .. } => *level as u64 + 1,
             BlockKind::Bullet => 2,
@@ -359,20 +380,15 @@ struct Chunk {
     indent_right: f32,
 }
 
-fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure) -> Vec<Chunk> {
+fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure, counters: &mut [u32], headings: usize) -> Vec<Chunk> {
     let mut rows = vec![];
     flatten(&doc.blocks, 0, &mut rows);
     let mut out = Vec::with_capacity(rows.len());
-    let mut counters: Vec<u32> = vec![0];
-    // `<toc/>` reserves one line per heading (levels 1-3); render fills them.
-    let mut headings = 0usize;
-    doc.for_each_block(|b| {
-        if matches!(b.kind, BlockKind::Heading { level, .. } if level <= 3) {
-            headings += 1;
-        }
-    });
     for row in rows {
         let b = row.block;
+        if matches!(b.kind, BlockKind::Section { .. }) {
+            continue;
+        }
         if matches!(b.kind, BlockKind::PageBreak) {
             out.push(Chunk { id: b.id, style: RunStyle::new(BODY_SIZE, BODY_LINE, 0., 0.), lines: vec![], marker: None, atomic: true, h: 0., before: 0., after: 0., page_break: true, wrap: None, x: 0., align: Align::Left, indent_first: 0., indent_right: 0. });
             continue;
@@ -384,7 +400,7 @@ fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure) -> V
         style.before += para.space_before;
         style.after += para.space_after;
         style.indent += para.indent_left.max(0.);
-        let marker = marker_for(&b.kind, &mut counters);
+        let marker = marker_for(&b.kind, counters);
         let marker_w = if marker.is_some() { MARKER_W } else { 0. };
         // 首行缩进 narrows every measured line (paint shifts only the first);
         // 右缩进 narrows the column as a whole.
@@ -448,8 +464,175 @@ pub(super) fn cell_rich_child_count(block:&Block,lines:Option<&[Line]>)->usize {
     if block.text.spans().any(|(_,marks)|cell_equation_source(marks).is_some()) {1} else {lines.map_or(1,|lines|lines.len())}
 }
 
+struct SectionSegment {
+    blocks: Vec<Block>,
+    setup: PageSetup,
+    section_id: Option<BlockId>,
+    section_start: SectionBreak,
+}
+
+struct SectionFlow {
+    blocks: Vec<Block>,
+    setup: PageSetup,
+    section_targets: Vec<Option<BlockId>>,
+    section_ends: Vec<(BlockId, Option<BlockId>)>,
+    owners: std::collections::HashMap<BlockId, Option<BlockId>>,
+    setups: std::collections::HashMap<Option<BlockId>, PageSetup>,
+    last_section_id: Option<BlockId>,
+}
+
+fn collect_section_owners(block: &Block, owner: Option<BlockId>, owners: &mut std::collections::HashMap<BlockId, Option<BlockId>>) {
+    owners.insert(block.id, owner);
+    for child in &block.children { collect_section_owners(child, owner, owners); }
+    if let BlockKind::Table(table) = &block.kind {
+        for cell in table.rows.iter().flatten() {
+            for child in &cell.blocks { collect_section_owners(child, owner, owners); }
+        }
+    }
+}
+
+fn same_page_geometry(a: &PageSetup, b: &PageSetup) -> bool {
+    a.size_px() == b.size_px() && a.margins == b.margins
+}
+
+impl SectionFlow {
+    fn new(setup: PageSetup, segment: SectionSegment) -> Self {
+        let mut flow = Self {
+            blocks: vec![], setup, section_targets: vec![], section_ends: vec![],
+            owners: std::collections::HashMap::new(), setups: std::collections::HashMap::new(),
+            last_section_id: None,
+        };
+        flow.push(segment);
+        flow
+    }
+
+    fn push(&mut self, segment: SectionSegment) {
+        let after = segment.blocks.last().map(|block| block.id).or_else(|| self.blocks.last().map(|block| block.id));
+        if let Some(id) = segment.section_id { self.section_ends.push((id, after)); }
+        self.section_targets.push(segment.section_id);
+        self.setups.insert(segment.section_id, segment.setup);
+        for block in &segment.blocks { collect_section_owners(block, segment.section_id, &mut self.owners); }
+        self.blocks.extend(segment.blocks);
+        self.last_section_id = segment.section_id;
+    }
+}
+
+fn page_has_block(page: &Page, id: BlockId) -> bool {
+    page.bands.iter().flat_map(|band| &band.placements).any(|placed| placed.id == id)
+}
+
+fn add_section_end(page: &mut Page, id: BlockId) {
+    if !page.section_ends.contains(&id) { page.section_ends.push(id); }
+    page.section_end = Some(id);
+}
+
 /// Flow `doc` into pages for `setup`.
 pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
+    let mut segments = vec![];
+    let mut blocks = vec![];
+    for block in &doc.blocks {
+        if let BlockKind::Section { setup, .. } = &block.kind {
+            segments.push(SectionSegment { blocks: std::mem::take(&mut blocks), setup: (**setup).clone(), section_id: Some(block.id), section_start: setup.section_start });
+        } else {
+            blocks.push(block.clone());
+        }
+    }
+    segments.push(SectionSegment { blocks, setup: setup.clone(), section_id: None, section_start: setup.section_start });
+
+    let mut flows: Vec<SectionFlow> = vec![];
+    for segment in segments {
+        if let Some(previous) = flows.last_mut()
+            && segment.section_start == SectionBreak::Continuous
+            && same_page_geometry(&previous.setup, &segment.setup)
+        {
+            previous.push(segment);
+        } else {
+            flows.push(SectionFlow::new(segment.setup.clone(), segment));
+        }
+    }
+
+    let note_numbers = super::notes::note_numbers(doc);
+    let mut counters = vec![0];
+    let mut headings = 0usize;
+    doc.for_each_block(|b| {
+        if matches!(b.kind, BlockKind::Heading { level, .. } if level <= 3) { headings += 1; }
+    });
+    let mut pages = vec![];
+    let mut inlines = std::collections::HashMap::new();
+    let mut table_rows = std::collections::HashMap::new();
+    let mut endnotes = vec![];
+    for flow in flows {
+        if flow.blocks.is_empty() {
+            let owner = flow.section_targets.first().copied().unwrap_or(flow.last_section_id);
+            let mut page = Page {
+                setup: flow.setups.get(&owner).cloned().unwrap_or_else(|| flow.setup.clone()),
+                section_id: owner, section_targets: flow.section_targets.clone(),
+                content_w: flow.setup.content_w(), content_h: flow.setup.content_h(), ..Default::default()
+            };
+            for (id, _) in &flow.section_ends { add_section_end(&mut page, *id); }
+            pages.push(page);
+            continue;
+        }
+        let segment_doc = Document { blocks: flow.blocks, ..Default::default() };
+        let mut part = paginate_segment(&segment_doc, &flow.setup, &mut *measure, &note_numbers, &mut counters, headings, &mut endnotes);
+        for page in &mut part.pages {
+            let mut targets = vec![];
+            for placed in page.bands.iter().flat_map(|band| &band.placements) {
+                if let Some(owner) = flow.owners.get(&placed.id)
+                    && !targets.contains(owner)
+                {
+                    targets.push(*owner);
+                }
+            }
+            if targets.is_empty() {
+                for note in &page.notes {
+                    if let Some(owner) = flow.owners.get(&note.pos.block)
+                        && !targets.contains(owner)
+                    {
+                        targets.push(*owner);
+                    }
+                }
+            }
+            if targets.is_empty() { targets = flow.section_targets.clone(); }
+            let owner = targets.first().copied().unwrap_or(flow.last_section_id);
+            page.section_targets = targets;
+            page.section_id = owner;
+            if let Some(section_setup) = flow.setups.get(&owner) {
+                page.setup = section_setup.clone();
+                page.content_w = section_setup.content_w();
+                page.content_h = section_setup.content_h();
+            }
+        }
+        for (id, after) in &flow.section_ends {
+            let page_ix = after.and_then(|block_id| part.pages.iter().rposition(|page| page_has_block(page, block_id)))
+                .unwrap_or_else(|| if after.is_none() { 0 } else { part.pages.len().saturating_sub(1) });
+            if let Some(page) = part.pages.get_mut(page_ix) { add_section_end(page, *id); }
+        }
+        pages.extend(part.pages);
+        inlines.extend(part.inlines);
+        table_rows.extend(part.table_rows);
+    }
+    let endnotes = super::notes::remeasure_endnotes(endnotes, setup.content_w(), &mut *measure);
+    super::notes::append_endnotes(&mut pages, endnotes, setup);
+    let mut seen_sections = std::collections::HashSet::new();
+    for page in &mut pages {
+        page.section_first = !seen_sections.contains(&page.section_id);
+        seen_sections.insert(page.section_id);
+        seen_sections.extend(page.section_targets.iter().copied());
+    }
+    let content_h = pages.iter().map(|p| p.content_h).fold(0f32, f32::max);
+    Pages { pages, content_h, fingerprint: fingerprint(doc, setup), inlines, table_rows }
+}
+
+fn paginate_segment(
+    doc: &Document,
+    setup: &PageSetup,
+    measure: Measure,
+    note_numbers: &rustc_hash::FxHashMap<BlockId, u32>,
+    counters: &mut [u32],
+    headings: usize,
+    endnotes: &mut Vec<super::notes::Endnote>,
+) -> Pages {
     let content_w = setup.content_w();
     let content_h = setup.content_h();
     let mut inlines=std::collections::HashMap::new();let mut table_rows=std::collections::HashMap::new();
@@ -457,11 +640,11 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
         BlockKind::TextBox(t) if t.word_art.is_none()=>{let mut s=RunStyle::new(11.,14.,0.,0.);s.line=b.para.line_height(s.line);inlines.insert(b.id,measure_paragraph(b,&s,(t.w.unwrap_or(200.).min(content_w)-16.).max(1.),measure));},
         BlockKind::Table(t)=>{let total=t.col_widths.iter().sum::<f32>().max(1.);let mut heights=vec![26f32;t.rows.len()];let mut spans=vec![];for (r,row) in t.rows.iter().enumerate() {for (c,cell) in row.iter().enumerate().filter(|(_,c)|!c.is_covered()) {let w=(content_w*t.col_widths.iter().skip(c).take(cell.colspan.max(1) as usize).sum::<f32>()/total-12.).max(1.);let mut h=4.;for block in &cell.blocks {let mut s=run_style(&block.kind,0);s.line=block.para.line_height(s.line);let lines=measure_paragraph(block,&s,w,measure);h+=lines.iter().map(|l|l.h_or(s.line)).sum::<f32>();inlines.insert(block.id,lines);}let children=cell.blocks.iter().map(|block|cell_rich_child_count(block,inlines.get(&block.id).map(|lines|lines.as_slice()))).sum::<usize>();h+=CELL_RICH_GAP*children.saturating_sub(1) as f32;let span=cell.rowspan.max(1) as usize;spans.push((r,span,h));}}for (r,span,h) in spans {let end=(r+span).min(heights.len());if end>r {let have=heights[r..end].iter().sum::<f32>();let extra=(h-have).max(0.)/(end-r) as f32;for row in &mut heights[r..end] {*row+=extra;}}}table_rows.insert(b.id,heights);},_=>{}
     });
-    let mut list = chunks(doc, content_w, content_h, measure);for c in &mut list {if let Some(rows)=table_rows.get(&c.id) {c.h=rows.iter().sum::<f32>()+4.;}
+    let mut list = chunks(doc, content_w, content_h, measure, counters, headings);for c in &mut list {if let Some(rows)=table_rows.get(&c.id) {c.h=rows.iter().sum::<f32>()+4.;}
         if let Some(lines)=inlines.get(&c.id) {c.h=c.h.max(lines.iter().map(|l|l.h_or(14.)).sum::<f32>()+8.);}}
-    let mut notes=super::notes::Flow::new(doc,content_w,measure);
+    let mut notes=super::notes::Flow::new_with_numbers(doc,content_w,measure,note_numbers);
     let mut pages: Vec<Page> = vec![];
-    let mut page = Page::default();
+    let mut page = Page { setup: setup.clone(), content_w, content_h, ..Default::default() };
     let mut y = 0f32;
     let mut i = 0usize;
     // task-30 环绕: the bottom y and reserved lane of 四周型/紧密型 floats on
@@ -493,7 +676,8 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     }
 
     let flush = |pages: &mut Vec<Page>, page: &mut Page, y: &mut f32, float_y: &mut f32, float_w: &mut f32| {
-        super::notes::finish_page(pages,std::mem::take(page),content_h);
+        super::notes::finish_page(pages,std::mem::take(page));
+        *page = Page { setup: setup.clone(), content_w, content_h, ..Default::default() };
         *y = 0.;
         *float_y = 0.;
         *float_w = 0.;
@@ -659,10 +843,10 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
         i += 1;
     }
     if y > 0. || !page.bands.is_empty() || pages.is_empty() {
-        super::notes::finish_page(&mut pages,page,content_h);
+        super::notes::finish_page(&mut pages,page);
     }
-    notes.append_ends(&mut pages,content_h);
-    Pages { pages, content_w, content_h, fingerprint: fingerprint(doc, setup),inlines,table_rows }
+    endnotes.extend(notes.take_endnotes());
+    Pages { pages, content_h, fingerprint: fingerprint(doc, setup),inlines,table_rows }
 }
 
 /// Append a placement, starting a new band at a page break or a big gap.
@@ -738,6 +922,131 @@ mod tests {
         let (h,baseline)=line_box(22.,[(42.,12.,-17.),(10.,4.,0.)].into_iter());assert_eq!(h,63.);assert_eq!(baseline,59.);assert!(baseline-42.-17.>=0.);assert!(baseline+4.<=h);
         let s=run_style(&BlockKind::Text,0);let empty=rich_lines(&crate::model::RichText::default(),&s,0.,&mut |_,_,_|(0.,10.,3.));assert_eq!(empty.len(),1);assert_eq!(empty[0].h,22.);let mut text=crate::model::RichText::default();text.push("中e\u{301}文\n尾",crate::model::Marks {size:Some(40.),..Default::default()});let b=Block::new(BlockKind::Text,text);for l in rich_measure(&b,&s,1.) {assert!(b.text.text.is_char_boundary(l.start)&&b.text.text.is_char_boundary(l.end));assert_ne!(&b.text.text[l.start..l.end],"\u{301}");}
         let mut table=pureoffice_core::legacy::table_block(vec![vec!["CELL".into()],vec!["small".into()]]);if let BlockKind::Table(t)=&mut table.kind {t.rows[0][0].blocks[0].text.update_marks(0..4,|m|m.size=Some(40.));}let mut boxtext=crate::model::RichText::default();boxtext.push("BOX\nSECOND",crate::model::Marks {size:Some(40.),..Default::default()});let textbox=Block::new(BlockKind::TextBox(Default::default()),boxtext);let d=Document {blocks:vec![table,textbox],..Default::default()};let p=paginate(&d,&PageSetup::default(),&mut rich_measure);let rows=&p.table_rows[&d.blocks[0].id];assert!(rows[0]>rows[1]);let table=p.pages[0].bands.iter().flat_map(|b|&b.placements).find(|b|b.id==d.blocks[0].id).unwrap();assert_eq!(table.h,rows.iter().sum::<f32>()+4.);let bx=p.pages[0].bands.iter().flat_map(|b|&b.placements).find(|b|b.id==d.blocks[1].id).unwrap();assert!(bx.h>106.);
+    }
+
+    #[test]
+    fn section_segments_measure_at_their_own_geometry_without_markers() {
+        let mut custom = PageSetup::default();
+        custom.custom_paper_mm = Some((120., 180.));
+        let mut doc = doc(vec![
+            para(&"wide text ".repeat(250)),
+            Block::new(BlockKind::Section { setup: Box::new(custom.clone()), raw: String::new(), source_hf_refs: None }, RichText::default()),
+            para("final segment"),
+        ]);
+        let pages = paginate_est(&doc, &PageSetup::default());
+        assert!(pages.pages.len() > 2);
+        assert_eq!(pages.pages[0].setup, custom);
+        assert!(pages.pages[0].content_w < pages.pages.last().unwrap().content_w);
+        assert!(pages.pages.iter().flat_map(|p| &p.bands).flat_map(|b| &b.placements).all(|p| p.id != doc.blocks[1].id));
+        assert!(pages.pages.iter().any(|page| page.section_end == Some(doc.blocks[1].id)));
+        assert_eq!(pages.pages.last().unwrap().setup, PageSetup::default());
+
+        let mut next = PageSetup::default();
+        next.custom_paper_mm = Some((190., 250.));
+        doc.blocks = vec![
+            Block::new(BlockKind::Section { setup: Box::new(custom.clone()), raw: String::new(), source_hf_refs: None }, RichText::default()),
+            Block::new(BlockKind::Section { setup: Box::new(next.clone()), raw: String::new(), source_hf_refs: None }, RichText::default()),
+            para("after consecutive sections"),
+        ];
+        let pages = paginate_est(&doc, &PageSetup::default());
+        assert_eq!(pages.pages.len(), 3);
+        assert_eq!(pages.pages[0].setup, custom);
+        assert_eq!(pages.pages[0].section_end, Some(doc.blocks[0].id));
+        assert_eq!(pages.pages[1].setup, next);
+        assert_eq!(pages.pages[1].section_end, Some(doc.blocks[1].id));
+        assert_eq!(pages.pages[2].setup, PageSetup::default());
+    }
+
+    #[test]
+    fn continuous_sections_share_page_only_when_geometry_matches() {
+        let section = Block::new(BlockKind::Section {
+            setup: Box::new(PageSetup::default()), raw: String::new(), source_hf_refs: None,
+        }, RichText::default());
+        let section_id = section.id;
+        let same = doc(vec![para("before"), section, para("after")]);
+        let mut continuous = PageSetup::default();
+        continuous.section_start = SectionBreak::Continuous;
+        let pages = paginate_est(&same, &continuous);
+        assert_eq!(pages.pages.len(), 1);
+        assert_eq!(pages.pages[0].section_end, Some(section_id));
+        assert!(pages.pages[0].section_targets.contains(&Some(section_id)));
+        assert!(pages.pages[0].section_targets.contains(&None));
+        assert!(pages.pages[0].section_first);
+        assert!(pages.pages[0].bands.iter().flat_map(|band| &band.placements).all(|placed| placed.id != section_id));
+
+        let next_page = Block::new(BlockKind::Section {
+            setup: Box::new(PageSetup::default()), raw: String::new(), source_hf_refs: None,
+        }, RichText::default());
+        let pages = paginate_est(&doc(vec![para("before"), next_page, para("after")]), &PageSetup::default());
+        assert_eq!(pages.pages.len(), 2);
+
+        let mut changed = PageSetup::default();
+        changed.custom_paper_mm = Some((120., 180.));
+        changed.section_start = SectionBreak::Continuous;
+        let continuous_size_change = Block::new(BlockKind::Section {
+            setup: Box::new(changed), raw: String::new(), source_hf_refs: None,
+        }, RichText::default());
+        let pages = paginate_est(&doc(vec![para("before"), continuous_size_change, para("after")]), &PageSetup::default());
+        assert_eq!(pages.pages.len(), 2);
+    }
+
+    #[test]
+    fn continuous_flow_uses_opening_owner_then_later_content_owner() {
+        let mut opening_setup = PageSetup::default();
+        opening_setup.header.text = "opening header".into();
+        let opening_section = Block::new(BlockKind::Section {
+            setup: Box::new(opening_setup), raw: String::new(), source_hf_refs: None,
+        }, RichText::default());
+        let opening_id = opening_section.id;
+        let mut blocks = vec![para("opening content"), opening_section];
+        blocks.extend((0..100).map(|_| para("later content")));
+        let document = doc(blocks);
+
+        let mut later_setup = PageSetup::default();
+        later_setup.section_start = SectionBreak::Continuous;
+        later_setup.header.text = "later header".into();
+        let pages = paginate_est(&document, &later_setup);
+
+        assert!(pages.pages.len() >= 2);
+        assert!(pages.pages[0].section_targets.contains(&Some(opening_id)));
+        assert!(pages.pages[0].section_targets.contains(&None));
+        assert_eq!(pages.pages[0].section_id, Some(opening_id));
+        assert!(pages.pages[0].section_first);
+        assert_eq!(pages.pages[0].setup.header.text, "opening header");
+        assert_eq!(pages.pages[1].section_targets, vec![None]);
+        assert_eq!(pages.pages[1].section_id, None);
+        assert!(!pages.pages[1].section_first);
+        assert_eq!(pages.pages[1].setup.header.text, "later header");
+    }
+
+    #[test]
+    fn footnote_continuation_keeps_its_reference_section_owner() {
+        let mut opening_setup = PageSetup::default();
+        opening_setup.header.text = "Opening header".into();
+        let opening = Block::new(BlockKind::Section { setup: Box::new(opening_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let opening_id = opening.id;
+        let mut later_setup = PageSetup::default();
+        later_setup.section_start = SectionBreak::Continuous;
+        later_setup.header.text = "Later header".into();
+        let later = Block::new(BlockKind::Section { setup: Box::new(later_setup.clone()), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let later_id = later.id;
+        let mut reference = para("Footnote reference ");
+        reference.text.push("\u{fffc}", crate::model::Marks {
+            inline: Some(crate::docxml::to_inline(crate::model::InlineKind::Note(crate::model::NoteBody {
+                end: false, body: RichText::plain((0..180).map(|i| format!("NOTE ROW {i}")).collect::<Vec<_>>().join("\n")),
+            }))), ..Default::default()
+        });
+        let document = doc(vec![para("Opening content"), opening, reference, later, para("Final content")]);
+        let pages = paginate_est(&document, &PageSetup::default());
+        assert_eq!(pages.pages[0].section_id, Some(opening_id));
+        let continued: Vec<_> = pages.pages.iter().filter(|page| page.note_title == Some("脚注（续） / Footnotes continued")).collect();
+        assert!(!continued.is_empty());
+        for page in continued {
+            assert!(page.bands.iter().all(|band| band.placements.is_empty()));
+            assert_eq!(page.section_id, Some(later_id));
+            assert_eq!(page.section_targets, vec![Some(later_id)]);
+            assert_eq!(page.setup, later_setup);
+        }
     }
 
     use super::*;
@@ -840,7 +1149,7 @@ mod tests {
             assert!(bottom <= pages.content_h + 0.01, "page {n} overflows: {bottom} > {}", pages.content_h);
         }
         let total: usize = all_lines(&pages).len();
-        let expected: usize = d.blocks.iter().map(|b| para_lines(&b.text.text, &run_style(&b.kind, 0), pages.content_w - 0.).len()).sum();
+        let expected: usize = d.blocks.iter().map(|b| para_lines(&b.text.text, &run_style(&b.kind, 0), pages.content_w() - 0.).len()).sum();
         assert_eq!(total, expected, "every line must be placed exactly once");
     }
 

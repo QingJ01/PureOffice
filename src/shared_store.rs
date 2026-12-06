@@ -8,13 +8,21 @@ pub struct SharedStore(Rc<RefCell<Store>>);
 impl gpui::Global for SharedStore {}
 pub(crate) fn library_dir() -> PathBuf {
     #[cfg(test)]
-    { crate::office::app_dir() }
+    {
+        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        ROOT.get_or_init(|| {
+            let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            std::env::temp_dir().join(format!("pureoffice-shared-store-test-{}-{stamp}",std::process::id()))
+        }).clone()
+    }
     #[cfg(not(test))]
     { Store::root_dir() }
 }
 
 impl SharedStore {
     pub fn open() -> Result<Self> { Ok(Self(Rc::new(RefCell::new(Store::open_at(library_dir())?)))) }
+    #[cfg(test)]
+    pub(crate) fn open_test_at(root: PathBuf) -> Result<Self> { Ok(Self(Rc::new(RefCell::new(Store::open_at(root)?)))) }
     pub fn take_warnings(&self) -> Vec<String> { std::mem::take(&mut self.0.borrow_mut().warnings) }
     pub fn list(&mut self) -> Vec<Entry> { self.0.borrow_mut().list() }
     pub fn load(&self, id: &str) -> Result<Document> { self.0.borrow_mut().load(id) }
@@ -55,11 +63,7 @@ mod tests {
     #[test]
     fn store_open_uses_an_isolated_test_root() {
         let root=library_dir();
-        if let Some(home)=std::env::var_os("PURE_OFFICE_HOME") {
-            assert_eq!(root,std::path::PathBuf::from(home));
-        } else {
-            assert!(root.starts_with(std::env::temp_dir()),"test store root must be temporary: {}",root.display());
-        }
+        assert!(root.starts_with(std::env::temp_dir()),"test store root must be temporary: {}",root.display());
         let _store=SharedStore::open().unwrap();
         assert!(root.join("docs").is_dir());
         assert!(root.join("format.json").is_file());

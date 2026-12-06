@@ -665,6 +665,14 @@ fn cm_value(s: &str) -> Result<f32, &'static str> {
     Ok(v)
 }
 
+fn paper_cm_value(s: &str) -> Result<f32, &'static str> {
+    let v: f32 = s.parse().map_err(|_| crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"))?;
+    let mut setup = crate::page::PageSetup::default();
+    setup.custom_paper_mm = Some((v * 10., v * 10.));
+    setup.validate_paper_size().map_err(|_| crate::settings::tr("纸张尺寸超出支持范围", "Paper dimensions are outside the supported range"))?;
+    Ok(v)
+}
+
 fn cm_field_px_value(s: &str, original_px: f32) -> Result<f32, &'static str> {
     if s == format_cm(crate::page::px_to_mm(original_px) / 10.) {
         return Ok(original_px);
@@ -676,7 +684,7 @@ fn cm_field_mm_value(s: &str, original_mm: f32) -> Result<f32, &'static str> {
     if s == format_cm(original_mm / 10.) {
         return Ok(original_mm);
     }
-    cm_value(s).map(|v| v * 10.)
+    paper_cm_value(s).map(|v| v * 10.)
 }
 
 fn cm_field_px(d: &Dialogs, slot: FieldSlot, original_px: f32, cx: &App) -> Result<f32, &'static str> {
@@ -698,7 +706,7 @@ impl Dialog {
                 d.set_text(FieldSlot::BottomCm, cm(crate::page::px_to_mm(p.setup.margins.bottom) / 10.), cx);
                 d.set_text(FieldSlot::LeftCm, cm(crate::page::px_to_mm(p.setup.margins.left) / 10.), cx);
                 d.set_text(FieldSlot::RightCm, cm(crate::page::px_to_mm(p.setup.margins.right) / 10.), cx);
-                let (w, h) = p.custom_mm.unwrap_or_else(|| p.setup.paper.mm());
+                let (w, h) = p.custom_mm.unwrap_or_else(|| p.setup.effective_paper_mm());
                 d.set_text(FieldSlot::PaperW, cm(w / 10.), cx);
                 d.set_text(FieldSlot::PaperH, cm(h / 10.), cx);
                 d.set_text(FieldSlot::HeaderEdge, cm(crate::page::px_to_mm(p.setup.margins.header) / 10.), cx);
@@ -748,11 +756,9 @@ impl Dialog {
                 let _bottom = cm_field(d, FieldSlot::BottomCm, cx)?;
                 let _left = cm_field(d, FieldSlot::LeftCm, cx)?;
                 let _right = cm_field(d, FieldSlot::RightCm, cx)?;
-                let _w = cm_field(d, FieldSlot::PaperW, cx)?;
-                let _h = cm_field(d, FieldSlot::PaperH, cx)?;
                 let _header = cm_field(d, FieldSlot::HeaderEdge, cx)?;
                 let _footer = cm_field(d, FieldSlot::FooterEdge, cx)?;
-                let (original_w_mm, original_h_mm) = p.custom_mm.unwrap_or_else(|| p.setup.paper.mm());
+                let (original_w_mm, original_h_mm) = p.custom_mm.unwrap_or_else(|| p.setup.effective_paper_mm());
                 let paper_dimensions_unchanged =
                     d.text(FieldSlot::PaperW, cx) == format_cm(original_w_mm / 10.)
                     && d.text(FieldSlot::PaperH, cx) == format_cm(original_h_mm / 10.);
@@ -769,8 +775,8 @@ impl Dialog {
                 if margins.top < 0. || margins.bottom < 0. || paper_w_mm <= 0. || paper_h_mm <= 0. {
                     return Err(crate::settings::tr("请输入有效的厘米数", "Enter a number of centimetres"));
                 }
-                // Nearest preset keeps the Ribbon label honest; a custom
-                // size rides along in `custom_paper_mm`.
+                // Only exact preset dimensions select a preset; nearby sizes
+                // remain custom and retain their entered dimensions.
                 let preset = if paper_dimensions_unchanged {
                     None
                 } else {
@@ -778,12 +784,12 @@ impl Dialog {
                         .iter()
                         .find(|p| {
                             let (mw, mh) = p.mm();
-                            (mw / 10. - paper_w_mm / 10.).abs() < 0.05 && (mh / 10. - paper_h_mm / 10.).abs() < 0.05
+                            mw == paper_w_mm && mh == paper_h_mm
                         })
                         .copied()
                 };
                 let custom = if paper_dimensions_unchanged {
-                    p.custom_mm
+                    p.setup.custom_paper_mm.or(p.custom_mm)
                 } else {
                     match preset {
                         Some(_) => None,
@@ -794,8 +800,12 @@ impl Dialog {
                 if let Some(paper) = preset {
                     setup.paper = paper;
                 }
+                setup.custom_paper_mm = custom;
                 setup.margins = margins;
-                let (resolved_paper_w_mm, resolved_paper_h_mm) = custom.unwrap_or_else(|| setup.paper.mm());
+                if setup.validate_paper_size().is_err() {
+                    return Err(crate::settings::tr("纸张尺寸超出支持范围", "Paper dimensions are outside the supported range"));
+                }
+                let (resolved_paper_w_mm, resolved_paper_h_mm) = custom.unwrap_or_else(|| setup.effective_paper_mm());
                 let (resolved_paper_w_mm, resolved_paper_h_mm) = if setup.portrait {
                     (resolved_paper_w_mm, resolved_paper_h_mm)
                 } else {
@@ -905,8 +915,8 @@ impl Dialog {
             }
             HeaderFooter(h) => {
                 let mut out = h.result.clone();
-                out.setup.header.text = d.text(FieldSlot::HeaderText, cx);
-                out.setup.footer.text = d.text(FieldSlot::FooterText, cx);
+                out.setup.header.set_text_preserving_images(d.text(FieldSlot::HeaderText, cx));
+                out.setup.footer.set_text_preserving_images(d.text(FieldSlot::FooterText, cx));
                 DialogResult::HeaderFooter(out)
             }
             TocLevel(t) => DialogResult::InsertToc { levels: t.levels },
@@ -946,7 +956,7 @@ fn valid_url(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{cm_field_mm_value, cm_field_px_value, format_cm};
-    use crate::page::{Margins, mm_to_px, px_to_mm};
+    use crate::page::{HeaderFooterImage, Margins, PageSetup, mm_to_px, px_to_mm};
 
     #[test]
     fn page_setup_one_cm_field_preserves_unedited_margin_pixels() {
@@ -976,6 +986,42 @@ mod tests {
     #[test]
     fn page_setup_invalid_cm_fields_still_fail_validation() {
         assert!(cm_field_px_value("", 120.).is_err());
-        assert!(cm_field_mm_value("50.01", 210.).is_err());
+        assert_eq!(cm_field_mm_value("59.4", 210.).unwrap(), 594.);
+        assert_eq!(cm_field_mm_value("90", 210.).unwrap(), 900.);
+        assert!(cm_field_mm_value("0", 210.).is_err());
+        assert!(cm_field_mm_value("50000000", 210.).is_err());
+    }
+
+    #[gpui::test]
+    fn shortened_header_footer_dialog_text_keeps_unicode_multiline_images_in_undoable_model(cx: &mut gpui::TestAppContext) {
+        let old_text="这是一个很长的页眉🙂\n末尾文字".to_string();
+        let mut setup=PageSetup::default();
+        setup.header.text=old_text.clone();
+        setup.header.images=vec![
+            HeaderFooterImage {offset:old_text.find('\n').unwrap(),src:"data:image/png;base64,AA==".into(),width:None,height:None,crop:None},
+            HeaderFooterImage {offset:old_text.len(),src:"data:image/png;base64,AQ==".into(),width:None,height:None,crop:None},
+        ];
+        let old_images=setup.header.images.clone();
+        let (dialogs,test_ctx)=cx.add_window_view(super::Dialogs::new);
+        test_ctx.update(|window,app|dialogs.update(app,|d,cx| {
+            d.open(super::Dialog::HeaderFooter(super::forms::HeaderFooterDialog::from_setup(&setup)),window,cx);
+            let edited="短🙂\n末尾文字".to_string();
+            d.field(super::FieldSlot::HeaderText).update(cx,|field,cx|field.set_text(&edited,cx));
+        }));
+        let updated=test_ctx.update(|window,app| {
+            let d=dialogs.read(app);
+            match d.active.as_ref().unwrap().validate(d,window,app).unwrap() {
+                super::DialogResult::HeaderFooter(result)=>result.setup,
+                _=>unreachable!(),
+            }
+        });
+        let mut core=crate::editor::core::Core::with_page_state(crate::model::Document::default(),setup);
+        assert!(core.set_page_state(updated));
+        let saved=core.page_state().setup().header.images.clone();
+        assert_eq!(saved.len(),2);
+        assert_eq!(saved[1].offset,core.page_state().setup().header.text.len());
+        assert!(saved.iter().all(|image|image.offset<=core.page_state().setup().header.text.len()&&core.page_state().setup().header.text.is_char_boundary(image.offset)));
+        assert!(core.undo());
+        assert_eq!(core.page_state().setup().header.images,old_images);
     }
 }

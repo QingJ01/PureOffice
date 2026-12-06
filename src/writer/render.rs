@@ -616,8 +616,8 @@ fn eq_canvas(src: String, width: f32, h: f32, _display: bool, zoom: f32) -> AnyE
     .into_any_element()
 }
 
-fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
-    let w = view.pages.content_w - placed.x;
+fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f32, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
+    let w = content_w - placed.x;
     match &block.kind {
         BlockKind::Divider => div()
             .w_full()
@@ -627,7 +627,7 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, zoom: f32, cx
             .child(div().w_full().h(px(1.)).bg(Theme::line_border()))
             .into_any_element(),
         BlockKind::Table(t) => {
-            let avail = (view.pages.content_w - placed.x).max(20.) * zoom;
+            let avail = (content_w - placed.x).max(20.) * zoom;
             let total: f32 = t.col_widths.iter().sum::<f32>().max(1.);
             let sel = view.cell_selection(block.id);
             let text_cell=(!view.core.sel.is_collapsed()&&view.core.sel.anchor.block==view.core.sel.head.block).then(||view.core.cell_of(view.core.sel.head.block)).flatten();
@@ -875,90 +875,80 @@ pub(super) fn box_color(s: &str) -> Option<Hsla> {
     crate::editor_theme::callout_bg(s)
 }
 
+#[cfg(test)]
+pub(super) fn header_footer_lines_for_page(setup: &crate::page::PageSetup, number: usize, total: usize, section_first: bool) -> Option<(Vec<String>, Vec<String>)> {
+    let effective = setup.effective_header_footer_for_page(number, section_first);
+    if effective.first && effective.header.is_empty() && effective.footer.is_empty() { return None; }
+    Some((effective.header.render_lines(number, total), effective.footer.render_lines(number, total)))
+}
+
+fn header_footer_story(story: &super::hf::Story, editing: bool, zoom: f32) -> AnyElement {
+    const EDIT_PAD: f32 = 4.;
+    let mut layer = div().absolute().top(px((story.y - if editing { EDIT_PAD } else { 0. }) * zoom))
+        .left(px(story.x * zoom)).w(px(story.width * zoom))
+        .h(px((story.height + if editing { EDIT_PAD * 2. } else { 0. }) * zoom));
+    if editing {
+        layer = layer.rounded(px(2.)).bg(theme::light(Theme::selection)).border_1().border_color(Theme::caret());
+    }
+    for row in &story.rows {
+        for placement in &row.parts {
+            let (left, top) = ((placement.x + if editing { EDIT_PAD } else { 0. }) * zoom,
+                (row.y + placement.y + if editing { EDIT_PAD } else { 0. }) * zoom);
+            let item = match &placement.content {
+                super::hf::Content::Text { text, placeholder } => div().absolute().left(px(left)).top(px(top))
+                    .w(px(placement.width * zoom)).h(px(placement.height * zoom))
+                    .text_size(px(10. * zoom)).line_height(px(14. * zoom))
+                    .text_color(if *placeholder { Theme::text_caption() } else if editing { Theme::text() } else { Theme::text_caption() })
+                    .child(text.clone()).into_any_element(),
+                super::hf::Content::Image(image) => div().absolute().left(px(left)).top(px(top))
+                    .w(px(placement.width * zoom)).h(px(placement.height * zoom))
+                    .child(images::header_footer_image_el(&image.src, Some(placement.width), Some(placement.height), image.crop, zoom))
+                    .into_any_element(),
+            };
+            layer = layer.child(item);
+        }
+    }
+    layer.into_any_element()
+}
+
 /// One sheet, its header/footer and everything placed on it.
 pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: usize, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
-    let setup = view.page_setup();
+    let setup = &page.setup;
     let (page_w, page_h) = setup.size_px();
     let m = setup.margins;
     let mut sheet = div().relative().flex_none().w(px(page_w * zoom)).h(px(page_h * zoom)).bg(white()).shadow(theme::shadow_panel());
 
-    let title_page_blank = setup.title_page && number == 1;
-    let editing = |footer: bool| view.hf_edit == Some(crate::writer::HfEdit { page: number - 1, footer });
-    if !title_page_blank {
-        // M9: `text` may carry \n — paint one element per line and let the
-        // band grow by line count (the footer grows upward).
-        let header_lines = setup.header.render_lines(number, total);
-        if editing(false) {
-            let lines = setup.header.text.split('\n').count().max(1) as f32;
-            let raw = if setup.header.text.is_empty() { "页眉…".to_string() } else { setup.header.text.clone() };
-            sheet = sheet.child(
-                div()
-                    .absolute()
-                    .top(px((m.header - 4.) * zoom))
-                    .left(px(m.left * zoom))
-                    .right(px(m.right * zoom))
-                    .h(px(lines * 16. * zoom + 4. * zoom))
-                    .px(px(4. * zoom))
-                    .rounded(px(2.))
-                    .bg(theme::light(Theme::selection))
-                    .border_1()
-                    .border_color(Theme::caret())
-                    .text_size(px(10. * zoom))
-                    .line_height(px(16. * zoom))
-                    .text_color(Theme::text())
-                    .children(raw.split('\n').map(|s| s.to_string())),
-            );
-        } else if !header_lines.iter().all(|l| l.is_empty()) {
-            sheet = sheet.child(
-                div()
-                    .absolute()
-                    .top(px(m.header * zoom))
-                    .left(px(m.left * zoom))
-                    .right(px(m.right * zoom))
-                    .text_size(px(10. * zoom))
-                    .line_height(px(14. * zoom))
-                    .text_color(Theme::text_caption())
-                    .children(header_lines),
-            );
-        }
-        let footer_lines = setup.footer.render_lines(number, total);
-        let footer_n = footer_lines.len() as f32;
-        if editing(true) {
-            let lines = setup.footer.text.split('\n').count().max(1) as f32;
-            let raw = if setup.footer.text.is_empty() { "页脚…".to_string() } else { setup.footer.text.clone() };
-            sheet = sheet.child(
-                div()
-                    .absolute()
-                    .top(px((page_h - m.footer - 4. - (lines - 1.) * 16.) * zoom))
-                    .left(px(m.left * zoom))
-                    .right(px(m.right * zoom))
-                    .h(px(lines * 16. * zoom + 4. * zoom))
-                    .px(px(4. * zoom))
-                    .rounded(px(2.))
-                    .bg(theme::light(Theme::selection))
-                    .border_1()
-                    .border_color(Theme::caret())
-                    .text_size(px(10. * zoom))
-                    .line_height(px(16. * zoom))
-                    .text_color(Theme::text())
-                    .text_center()
-                    .children(raw.split('\n').map(|s| s.to_string())),
-            );
-        } else if !footer_lines.iter().all(|l| l.is_empty()) {
-            sheet = sheet.child(
-                div()
-                    .absolute()
-                    .top(px((page_h - m.footer - 12. - (footer_n - 1.) * 14.) * zoom))
-                    .left(px(m.left * zoom))
-                    .right(px(m.right * zoom))
-                    .text_size(px(10. * zoom))
-                    .line_height(px(14. * zoom))
-                    .text_color(Theme::text_caption())
-                    .text_center()
-                    .children(footer_lines),
-            );
-        }
+    for (section_ix, section_id) in page.section_ends.iter().copied().enumerate() {
+        sheet = sheet.child(
+            div()
+                .absolute()
+                .right(px(8. * zoom))
+                .bottom(px((4. + section_ix as f32 * 28.) * zoom))
+                .px(px(6. * zoom))
+                .py(px(2. * zoom))
+                .rounded(px(3. * zoom))
+                .border_1()
+                .border_color(Theme::line_border())
+                .bg(white())
+                .text_size(px(10. * zoom))
+                .text_color(Theme::text_caption())
+                .cursor_pointer()
+                .child(crate::settings::text("分节设置"))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    if event.click_count == 1 {
+                        cx.stop_propagation();
+                        view.open_section_setup(section_id, window, cx);
+                    }
+                })),
+        );
     }
+
+    let editing = |footer: bool| view.hf_edit.is_some_and(|edit| edit.page == number - 1 && edit.footer == footer);
+    let edit_header = editing(false);
+    let edit_footer = editing(true);
+    let hf = super::hf::page_layout(setup, number, total, page.section_first, edit_header, edit_footer);
+    if hf.header.visible { sheet = sheet.child(header_footer_story(&hf.header, edit_header, zoom)); }
+    if hf.footer.visible { sheet = sheet.child(header_footer_story(&hf.footer, edit_footer, zoom)); }
 
     let paint_placed = |view: &WriterView, placed: &layout::Placed, sheet: Div, zoom: f32, cx: &mut Context<WriterView>| {
         let Some(block) = find_block(&view.core.doc, placed.id) else { return sheet };
@@ -966,9 +956,9 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
             .absolute()
             .left(px((m.left + placed.x) * zoom))
             .top(px((m.top + placed.y) * zoom))
-            .w(px((view.pages.content_w - placed.x - placed.indent_right.max(0.)).max(8.) * zoom));
+            .w(px((page.content_w - placed.x - placed.indent_right.max(0.)).max(8.) * zoom));
         if placed.atomic {
-            col = col.child(paint_atomic(view, block, placed, zoom, cx));
+            col = col.child(paint_atomic(view, block, placed, page.content_w, zoom, cx));
         } else {
             let mut row = div().flex().items_start().w_full();
             if let Some(marker) = &placed.marker {
@@ -1021,7 +1011,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
         let pos=note.pos;
         let text=StyledText::new(note.text.text.clone()).with_runs(build_runs(&note.text,&note_spec,None,None));
         sheet=sheet.child(div().absolute().left(px(m.left*zoom)).top(px((m.top+note.y)*zoom))
-            .w(px(view.pages.content_w*zoom)).h(px(note.h*zoom)).whitespace_nowrap()
+            .w(px(page.content_w*zoom)).h(px(note.h*zoom)).whitespace_nowrap()
             .text_size(px(note_spec.size)).line_height(px(note.h*zoom)).text_color(Theme::text()).cursor_pointer().child(text)
             .on_mouse_down(MouseButton::Left,cx.listener(move|v,ev:&MouseDownEvent,window,cx| {
                 cx.stop_propagation();
@@ -1035,7 +1025,8 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
 /// The scrollable stack of sheets.
 pub fn render_pages(view: &WriterView, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
     let total = view.pages.len().max(1);
-    let mut stack = div().flex().flex_col().items_center().gap(px(PAGE_GAP)).py(px(22.)).w_full().min_w(px(view.page_setup().size_px().0*zoom+2.*SHEET_PAD));
+    let max_page_w = view.pages.pages.iter().map(|page| page.setup.size_px().0).fold(view.page_setup().size_px().0, f32::max);
+    let mut stack = div().flex().flex_col().items_center().gap(px(PAGE_GAP)).py(px(22.)).w_full().min_w(px(max_page_w*zoom+2.*SHEET_PAD));
     for (i, page) in view.pages.pages.iter().enumerate() {
         stack = stack.child(paint_page(view, page, i + 1, total, zoom, cx));
     }

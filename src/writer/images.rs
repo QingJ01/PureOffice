@@ -108,6 +108,11 @@ fn valid_crop(c: Option<[f32; 4]>) -> Option<[f32; 4]> {
     c.filter(|c| c.iter().all(|v| (0. ..=1.).contains(v)) && c[0] < c[2] && c[1] < c[3] && *c != FULL)
 }
 
+pub(crate) fn pdf_crop_insets(c:Option<[f32;4]>)->Option<[f32;4]> {
+    let [left,top,right,bottom]=valid_crop(c)?;
+    Some([left,top,1.-right,1.-bottom])
+}
+
 /// Screen bounds of the visible (cropped) image box, recorded each frame so
 /// the floating toolbar can anchor to the picture.
 #[derive(Clone)]
@@ -157,6 +162,11 @@ pub fn block_w(b: &Block, container: f32) -> f32 {
     display(*width, *height, *crop, natural, container, f32::MAX).0
 }
 
+pub(crate) fn header_footer_natural_size(src: &str) -> Option<(f32, f32)> {
+    let path = path_of(src);
+    path.as_deref().and_then(dims).or_else(|| inline_image(src).map(|(_, size)| size))
+}
+
 /// The block's layout height: image box (and the caption band). `max_h` is
 /// the page's content height — the atomic rule already gives an oversized
 /// image its own page; capping here keeps the paint inside the sheet.
@@ -171,6 +181,31 @@ pub fn block_h(b: &Block, container: f32, max_h: f32) -> f32 {
 /// The painted image: centred box (or the block's own alignment), rounded
 /// corners on whole images, caption under it, bordered placeholder for a
 /// missing file.
+pub fn header_footer_image_el(src: &str, width: Option<f32>, height: Option<f32>, crop: Option<[f32; 4]>, zoom: f32) -> AnyElement {
+    let path = path_of(src);
+    let inline = path.is_none().then(|| inline_image(src)).flatten();
+    let natural = path.as_deref().and_then(dims).or_else(|| inline.as_ref().map(|(_, dims)| *dims));
+    let (mut w, mut h) = match (width, height, natural) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some((nw, nh))) => (w, w * nh / nw.max(1.)),
+        (None, Some(h), Some((nw, nh))) => (h * nw.max(1.) / nh.max(1.), h),
+        (Some(w), None, None) => (w, w),
+        (None, Some(h), None) => (h, h),
+        (None, None, Some((nw, nh))) => (nw, nh),
+        (None, None, None) => (24., 24.),
+    };
+    w = (w * zoom).max(1.); h = (h * zoom).max(1.);
+    let c = crop.unwrap_or([0., 0., 0., 0.]);
+    let fw = w / (1. - c[0] - c[2]).clamp(0.01, 1.);
+    let fh = h / (1. - c[1] - c[3]).clamp(0.01, 1.);
+    let source: Option<ImageSource> = path.map(Into::into).or_else(|| inline.as_ref().map(|(image, _)| image.clone().into()));
+    if let Some(source) = source {
+        div().relative().w(px(w)).h(px(h)).overflow_hidden().child(
+            img(source).doc_picture().absolute().left(px(-c[0] * fw)).top(px(-c[1] * fh)).w(px(fw)).h(px(fh)).object_fit(ObjectFit::Fill).into_any_element()
+        ).into_any_element()
+    } else { div().w(px(w)).h(px(h)).border_1().border_color(Theme::line_border()).into_any_element() }
+}
+
 pub fn image_el(view: &super::WriterView, block: &Block, placed: &layout::Placed, container: f32, zoom: f32, cx: &mut Context<super::WriterView>) -> AnyElement {
     let BlockKind::Image { src, width, height, caption, crop, .. } = &block.kind else { return div().into_any_element() };
     let path = path_of(src);

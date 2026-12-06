@@ -65,8 +65,8 @@ fn main() {
     };
     let subs = vec!["子页面甲".to_string(), "子页面乙".to_string()];
     let mut page = PageSetup::default();
-    page.header = HeaderFooter { text: "页眉文字".into(), page_number: false, align: "center".into() };
-    page.footer = HeaderFooter { text: "第 {page} 页".into(), page_number: true, align: "center".into() };
+    page.header = HeaderFooter { text: "页眉文字".into(), page_number: false, align: "center".into(), ..Default::default() };
+    page.footer = HeaderFooter { text: "第 {page} 页".into(), page_number: true, align: "center".into(), ..Default::default() };
     page.title_page = true;
     let out_bytes = export(&doc, &Options { library_root: Some(&root), sub_pages: &subs, page: Some(&page), toc: true });
     assert_eq!(out_bytes.missing, 0, "{:?}", out_bytes.warnings);

@@ -12,6 +12,7 @@ pub mod dialogs;
 mod docview;
 pub(crate) mod equations;
 pub(crate) mod images; // M4-equation (task-19): KaTeX geometry + paint
+mod hf;
 pub mod notes; // task-30: 脚注/尾注 markers + page rail
 pub mod layout;
 pub mod pdf;
@@ -156,6 +157,8 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 pub struct HfEdit {
     pub page: usize,
     pub footer: bool,
+    pub section_id: Option<BlockId>,
+    pub slot: crate::editor::core::HeaderFooterSlot,
 }
 
 /// Structural table commands (context menu + keyboard).
@@ -198,6 +201,7 @@ pub struct WriterView {
     pub ribbon: crate::ribbon::RibbonState,
     /// 0 = 页宽 (fit the pane), otherwise a fixed scale.
     pub zoom: f32,
+    library_id: Option<String>,
     /// The file this document came from, once io.rs exists (M2).
     pub path: Option<PathBuf>,
     /// The file a 兼容模式 document came from (.doc, .odt …): its name and
@@ -318,8 +322,9 @@ impl WriterView {
     pub fn page_setup(&self) -> &PageSetup { self.core.page_state().setup() }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (doc, path, setup) = open_initial(cx);
+        let (doc, path, setup, library_id) = open_initial(cx);
         let mut view = Self::build(doc, path, setup, window, cx);
+        view.library_id = library_id;
         view.embedded = false;
         view
     }
@@ -598,28 +603,36 @@ impl WriterView {
     /// Which sheet's header/footer band a window point falls in.
     fn hf_band_at(&self, point: Point<Pixels>) -> Option<(usize, bool)> {
         let zoom = self.zoom_used.get();
-        let setup = self.page_setup();
-        let (_, page_h) = setup.size_px();
-        let m = setup.margins;
         // Window point → stack coordinates: the scroll container's top, its
         // scroll offset, and the 22px pad above the first sheet.
         const TOP_PAD: f32 = 22.;
         let container_top = f32::from(self.scroll.bounds().top());
         let y = f32::from(point.y) - container_top - f32::from(self.scroll.offset().y) - TOP_PAD;
-        let pitch = page_h * zoom + render::PAGE_GAP;
         if y < 0. {
             return None;
         }
-        let page = (y / pitch) as usize;
-        let in_page = y - page as f32 * pitch;
-        let header_end = (m.top.max(m.header + (setup.header.line_count() as f32 - 1.) * 14.) + 14.) * zoom;
-        let footer_start = (page_h - m.footer - 6. - (setup.footer.line_count() as f32 - 1.) * 14.) * zoom;
+        let mut page_top = 0.;
+        let mut hit = None;
+        for (ix, page) in self.pages.pages.iter().enumerate() {
+            let (_, page_h) = page.setup.size_px();
+            if y >= page_top && y <= page_top + page_h * zoom {
+                hit = Some((ix, y - page_top, page));
+                break;
+            }
+            page_top += page_h * zoom + render::PAGE_GAP;
+        }
+        let (page_ix, in_page, page_geometry) = hit?;
+        let setup = &page_geometry.setup;
+        let m = setup.margins;
+        let bands = hf::page_layout(setup, page_ix + 1, self.pages.len(), page_geometry.section_first, false, false);
         let x = f32::from(point.x);
+        let header_end = (m.top.max(bands.header.y + bands.header.height)) * zoom;
+        let footer_start = (bands.footer.y - 6.) * zoom;
         if in_page <= header_end && x > (m.left * zoom) * 0.4 {
-            return Some((page, false));
+            return Some((page_ix, false));
         }
         if in_page >= footer_start {
-            return Some((page, true));
+            return Some((page_ix, true));
         }
         None
     }
@@ -628,7 +641,18 @@ impl WriterView {
     pub(crate) fn start_hf_edit(&mut self, page: usize, footer: bool, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::HeaderFooter, cx) { return; }
         self.core.break_coalescing();
-        self.hf_edit = Some(HfEdit { page, footer });
+        let rendered = self.pages.pages.get(page);
+        let section_id = rendered.and_then(|page| page.section_id);
+        let effective = rendered.map(|page_state| page_state.setup.effective_header_footer_for_page(page + 1, page_state.section_first));
+        let slot = match (footer, effective.map(|state| state.first), effective.map(|state| state.even)) {
+            (false, Some(true), _) => crate::editor::core::HeaderFooterSlot::HeaderFirst,
+            (true, Some(true), _) => crate::editor::core::HeaderFooterSlot::FooterFirst,
+            (false, _, Some(true)) => crate::editor::core::HeaderFooterSlot::HeaderEven,
+            (true, _, Some(true)) => crate::editor::core::HeaderFooterSlot::FooterEven,
+            (false, _, _) => crate::editor::core::HeaderFooterSlot::Header,
+            (true, _, _) => crate::editor::core::HeaderFooterSlot::Footer,
+        };
+        self.hf_edit = Some(HfEdit { page, footer, section_id, slot });
         self.dragging = false;
         cx.notify();
     }
@@ -641,24 +665,22 @@ impl WriterView {
 
     fn hf_insert(&mut self, text: &str, cx: &mut Context<Self>) {
         let Some(hf) = self.hf_edit else { return };
-        let slot = if hf.footer { crate::editor::core::HeaderFooterSlot::Footer } else { crate::editor::core::HeaderFooterSlot::Header };
-        if self.core.insert_header_footer_text(slot, text) { self.commit_hf(cx); }
+        if self.core.insert_header_footer_text_for(hf.section_id, hf.slot, text) { self.commit_hf(cx); }
         else { self.show_track_error(cx); }
     }
 
     fn hf_backspace(&mut self, cx: &mut Context<Self>) {
         let Some(hf) = self.hf_edit else { return };
-        let slot = if hf.footer { crate::editor::core::HeaderFooterSlot::Footer } else { crate::editor::core::HeaderFooterSlot::Header };
-        if self.core.delete_header_footer_text(slot) { self.commit_hf(cx); }
+        if self.core.delete_header_footer_text_for(hf.section_id, hf.slot) { self.commit_hf(cx); }
         else { self.show_track_error(cx); }
     }
 
     /// Re-lay out from the Core-owned runtime page state.
     fn commit_hf(&mut self, cx: &mut Context<Self>) {
-        if self.hf_edit.is_none() {
-            return;
-        }
+        let Some(edit) = self.hf_edit else { return };
         self.changed(cx);
+        if edit.section_id.is_some() { self.persist_library_document(cx); }
+        else { self.persist_library_page(cx); }
     }
 
     pub fn end_hf_edit(&mut self, cx: &mut Context<Self>) {
@@ -883,10 +905,26 @@ impl WriterView {
     /// Scroll so `page` (0-based) starts at the top of the page area.
     pub fn goto_page(&mut self, page: usize, cx: &mut Context<Self>) {
         let zoom = self.zoom_used.get().max(0.01);
-        let (_w, h) = self.page_setup().size_px();
-        let y = (22. + page as f32 * (h * zoom + render::PAGE_GAP)).max(0.);
+        let page = page.min(self.pages.len().saturating_sub(1));
+        let y = self.page_stack_top(page, zoom);
         self.scroll.set_offset(point(px(0.), px(-y)));
         cx.notify();
+    }
+
+    fn page_stack_top(&self, page: usize, zoom: f32) -> f32 {
+        22. + self.pages.pages.iter().take(page).map(|p| p.setup.size_px().1 * zoom + render::PAGE_GAP).sum::<f32>()
+    }
+
+    fn page_at_scroll_offset(&self, y: f32, zoom: f32) -> usize {
+        let mut top = 0.;
+        for (ix, page) in self.pages.pages.iter().enumerate() {
+            let bottom = top + page.setup.size_px().1 * zoom;
+            if y < bottom + render::PAGE_GAP || ix + 1 == self.pages.pages.len() {
+                return ix;
+            }
+            top = bottom + render::PAGE_GAP;
+        }
+        self.pages.len().saturating_sub(1)
     }
 
     fn flat_lines(&self) -> Vec<(BlockId, usize, usize)> {
@@ -947,14 +985,12 @@ impl WriterView {
         crate::docinfo::word_count(&text)
     }
 
-    /// 1-based page under the top of the scroll viewport.
+    /// 1-based page scroll band, excluding the stack's outer padding.
     pub fn current_page(&self) -> usize {
         let zoom = self.zoom_used.get().max(0.01);
-        let (_w, h) = self.page_setup().size_px();
-        let sheet = h * zoom + render::PAGE_GAP;
         // Scroll offsets are negative past the top (see `home_scrollbar`).
         let top = (-f32::from(self.scroll.offset().y)).max(0.);
-        ((top / sheet).floor() as usize + 1).min(self.pages.len().max(1))
+        self.page_at_scroll_offset(top, zoom) + 1
     }
 
     /// Scale of the last frame (fit-width before the first one).
@@ -1080,7 +1116,8 @@ impl WriterView {
     /// Absolute y of the caret's line inside the scrolled stack.
     fn caret_abs_y(&self, zoom: f32) -> Option<f32> {
         let (page,y)=comment::anchor_location(&self.core,&self.pages,self.core.sel.head)?;
-        Some(22.+page as f32*(self.page_setup().size_px().1*zoom+render::PAGE_GAP)+(self.page_setup().margins.top+y)*zoom)
+        let geometry = self.pages.pages.get(page)?;
+        Some(self.page_stack_top(page, zoom)+(geometry.setup.margins.top+y)*zoom)
     }
 
     /// Home / End of the caret's line.
@@ -1252,6 +1289,7 @@ impl WriterView {
             self.changed(cx);
             return;
         }
+        if self.hf_edit.is_some() { return; }
         if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Delete); }
         self.core.delete_forward();
         self.core.dirty = false;
@@ -1278,15 +1316,23 @@ impl WriterView {
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         end_ime(&mut self.core, &mut self.ime);
+        let page_before = self.page_setup().clone();
+        let sections_before = section_page_state(&self.core.doc);
         if self.core.undo() {
             self.changed(cx);
+            if self.page_setup() != &page_before { self.persist_library_page(cx); }
+            if section_page_state(&self.core.doc) != sections_before { self.persist_library_document(cx); }
         }
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
         end_ime(&mut self.core, &mut self.ime);
+        let page_before = self.page_setup().clone();
+        let sections_before = section_page_state(&self.core.doc);
         if self.core.redo() {
             self.changed(cx);
+            if self.page_setup() != &page_before { self.persist_library_page(cx); }
+            if section_page_state(&self.core.doc) != sections_before { self.persist_library_document(cx); }
         }
     }
 
@@ -1622,10 +1668,23 @@ impl WriterView {
     /// 页码 (Ribbon 插入 › 页码): the footer shows PAGE numbers.
     pub fn toggle_page_number(&mut self, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
-        let mut setup = self.page_setup().clone();
-        setup.footer.page_number = !setup.footer.page_number;
-        let custom = self.core.page_state().custom_paper_mm();
-        if self.core.set_page_state(setup, custom) { self.changed(cx); }
+        let section_id = self.hf_edit.and_then(|edit| edit.section_id);
+        let mut setup = match section_id {
+            Some(id) => match self.core.section_setup(id) { Some(setup) => setup, None => return },
+            None => self.page_setup().clone(),
+        };
+        let page_number = self.hf_edit.map(|edit| edit.page + 1).unwrap_or(1);
+        let first_page = self.hf_edit.and_then(|edit| self.pages.pages.get(edit.page)).map_or(page_number == 1, |page| page.section_first);
+        let effective = setup.effective_header_footer_for_page(page_number, first_page);
+        if effective.first { let footer = setup.footer_first.get_or_insert_with(Default::default); footer.page_number = !footer.page_number; }
+        else if effective.even { setup.footer_even.page_number = !setup.footer_even.page_number; }
+        else { setup.footer.page_number = !setup.footer.page_number; }
+        let changed = if let Some(id) = section_id { self.core.set_section_page(id, setup) } else { self.core.set_page_state(setup) };
+        if changed {
+            self.changed(cx);
+            if section_id.is_some() { self.persist_library_document(cx); }
+            else { self.persist_library_page(cx); }
+        }
         else { self.show_track_error(cx); }
     }
 
@@ -1634,8 +1693,7 @@ impl WriterView {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         let mut setup = self.page_setup().clone();
         setup.portrait = !setup.portrait;
-        let custom = self.core.page_state().custom_paper_mm();
-        if self.core.set_page_state(setup, custom) { self.changed(cx); }
+        if self.core.set_page_state(setup) { self.changed(cx); self.persist_library_page(cx); }
         else { self.show_track_error(cx); }
     }
 
@@ -2379,7 +2437,7 @@ impl Render for WriterView {
         self.img_hits.borrow_mut().clear();
         let viewport = window.viewport_size();
         let pane = (f32::from(viewport.width), f32::from(viewport.height) - crate::ribbon::TOTAL_H - 36. - 26.);
-        let page = self.page_setup().size_px();
+        let page = self.pages.pages.iter().map(|p| p.setup.size_px()).fold(self.page_setup().size_px(), |a, b| (a.0.max(b.0), a.1.max(b.1)));
         // `zoom` is the displayed percentage; the page is laid out at 72 dpi.
         let zoom = if self.zoom > 0. { self.zoom } else { render::fit_page(pane, page) };
         let scale = zoom * render::BASE_SCALE;
@@ -2763,17 +2821,27 @@ fn next_grapheme(text: &str, offset: usize) -> usize {
 
 /// The document PureOffice would open on launch: the most recently modified
 /// library entry, with its 页面设置; a blank page when the library is empty.
-fn open_initial(cx: &mut Context<WriterView>) -> (Document, Option<PathBuf>, PageSetup) {
+fn open_initial(cx: &mut Context<WriterView>) -> (Document, Option<PathBuf>, PageSetup, Option<String>) {
     let Some(mut store) = cx.try_global::<crate::shared_store::SharedStore>().cloned() else {
-        return (Document::default(), None, PageSetup::default());
+        return (Document::default(), None, PageSetup::default(), None);
     };
     let entries = store.list();
     for e in entries.iter().filter(|e| e.meta.folder.is_none()) {
-        if let Ok(doc) = store.load(&e.id) {
-            return (doc, None, e.meta.page.clone());
+        if let Ok(doc) = store.load_for_edit(&e.id, false) {
+            return (doc, None, e.meta.page.clone(), Some(e.id.clone()));
         }
     }
-    (Document::default(), None, PageSetup::default())
+    (Document::default(), None, PageSetup::default(), None)
+}
+
+fn section_page_state(doc: &Document) -> Vec<(crate::model::BlockId, PageSetup, String)> {
+    let mut sections = vec![];
+    doc.for_each_block(|block| {
+        if let BlockKind::Section { setup, raw, .. } = &block.kind {
+            sections.push((block.id, (**setup).clone(), raw.clone()));
+        }
+    });
+    sections
 }
 
 #[cfg(test)]
@@ -2871,7 +2939,7 @@ mod ime_tests {
         table_rows.sort_by_key(|(id,_)|*id);
         let mut inlines=view.pages.inlines.iter().map(|(id,lines)|(id.0,lines.iter().map(|line|(line.start,line.end,line.h)).collect())).collect::<Vec<_>>();
         inlines.sort_by_key(|(id,_)|*id);
-        LayoutSnapshot {content_w:view.pages.content_w,content_h:view.pages.content_h,fingerprint:view.pages.fingerprint,pages,table_rows,inlines}
+        LayoutSnapshot {content_w:view.pages.content_w(),content_h:view.pages.content_h,fingerprint:view.pages.fingerprint,pages,table_rows,inlines}
     }
 
     fn writer_stage(view:&WriterView)->WriterStage {
@@ -3027,7 +3095,7 @@ mod ime_tests {
 
     fn assert_page_outputs(view: &WriterView, expected: &PageSetup) {
         assert_eq!(view.page_setup(), expected);
-        assert!((view.pages.content_w - expected.content_w()).abs() < 0.01);
+        assert!((view.pages.content_w() - expected.content_w()).abs() < 0.01);
         let (w, h) = expected.size_px();
         let pdf = super::pdf::to_pdf_doc(view).expect("PDF export");
         assert!((pdf.w - w * 0.75).abs() < 0.01);
@@ -3082,8 +3150,8 @@ mod ime_tests {
     fn precise_page_setup() -> PageSetup {
         let mut setup = PageSetup::default();
         setup.margins = Margins { top: 120., bottom: 83.75, left: 91.25, right: 107.5, header: 52.125, footer: 61.375 };
-        setup.header = HeaderFooter { text: "Header with page number".into(), page_number: true, align: "legacy-header-align".into() };
-        setup.footer = HeaderFooter { text: " \t ".into(), page_number: false, align: "legacy-footer-align".into() };
+        setup.header = HeaderFooter { text: "Header with page number".into(), page_number: true, align: "legacy-header-align".into(), ..Default::default() };
+        setup.footer = HeaderFooter { text: " \t ".into(), page_number: false, align: "legacy-footer-align".into(), ..Default::default() };
         setup
     }
 
@@ -3094,8 +3162,9 @@ mod ime_tests {
 
     fn set_page_setup_test_state(view: &mut WriterView, custom: Option<(f32, f32)>) {
         let doc = view.core.doc.clone();
-        let setup = view.page_setup().clone();
-        view.core = Core::with_page_state(doc, setup, custom);
+        let mut setup = view.page_setup().clone();
+        setup.custom_paper_mm = custom;
+        view.core = Core::with_page_state(doc, setup);
     }
 
     fn open_page_setup_dialog(view: &gpui::Entity<WriterView>, cx: &mut VisualTestContext) {
@@ -3895,7 +3964,7 @@ mod ime_tests {
                 assert!(!view.page_setup().footer.page_number);
                 let final_setup = view.page_setup().clone();
                 view.repaginate(window);
-                assert!((view.pages.content_w - final_setup.content_w()).abs() < 0.01);
+                assert!((view.pages.content_w() - final_setup.content_w()).abs() < 0.01);
                 assert_page_outputs(view, &final_setup);
 
                 view.undo(cx);
@@ -3948,7 +4017,7 @@ mod ime_tests {
                 view.redo(cx);
                 assert_eq!(view.core.text_of(id).unwrap().text, "AC");
                 view.repaginate(window);
-                assert!((view.pages.content_w - final_setup.content_w()).abs() < 0.01);
+                assert!((view.pages.content_w() - final_setup.content_w()).abs() < 0.01);
                 assert_page_outputs(view, &final_setup);
             });
         });
@@ -3959,7 +4028,7 @@ mod ime_tests {
         cx.update(dialogs::bind_keys);
         let section = Block::new(BlockKind::Section {
             setup: Box::new(PageSetup::default()),
-            raw: "raw section properties".into(),
+            raw: "raw section properties".into(), source_hf_refs: None,
         }, RichText::default());
         let section_id = section.id;
         let body = Block::text("");
@@ -4021,17 +4090,22 @@ mod ime_tests {
             let mut section_setup = PageSetup::default();
             section_setup.portrait = false;
             section_setup.margins.left += 4.;
+            section_setup.custom_paper_mm = Some((221., 301.));
             view.sect_edit = Some(section_id);
             view.apply_dialog_result(&dialogs::DialogResult::PageSetup {
                 setup: section_setup.clone(), custom_paper_mm: Some((221., 301.)),
             }, window, cx);
             assert_eq!(view.core.page_state(), &global);
-            assert_eq!(view.core.section_setup(section_id), Some(section_setup));
+            assert_eq!(view.core.section_setup(section_id), Some(section_setup.clone()));
             assert!(matches!(&view.core.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw.is_empty()));
             assert!(view.core.undo());
             assert_eq!(view.core.page_state(), &global);
             assert_eq!(view.core.section_setup(section_id), Some(PageSetup::default()));
             assert!(matches!(&view.core.block(section_id).unwrap().kind, BlockKind::Section { raw, .. } if raw == "raw section properties"));
+            assert!(view.core.redo());
+            assert_eq!(view.core.section_setup(section_id), Some(section_setup.clone()));
+            assert!(view.core.undo());
+            assert_eq!(view.core.section_setup(section_id), Some(PageSetup::default()));
             assert!(!view.core.undo());
 
             view.toggle_orientation(cx);
@@ -4058,11 +4132,12 @@ mod ime_tests {
         imported_setup.margins.footer = 45.6789;
         imported_setup.header.text = "Imported header".into();
         imported_setup.header.align.clear();
-        let initial = imported_setup.clone();
         let custom = (211.234, 298.765);
+        imported_setup.custom_paper_mm = Some(custom);
+        let initial = imported_setup.clone();
         let (view, cx) = cx.add_window_view(|window, cx| {
             let mut view = WriterView::build(Document { blocks: vec![body], ..Default::default() }, None, imported_setup, window, cx);
-            view.core = Core::with_page_state(view.core.doc.clone(), initial.clone(), Some(custom));
+            view.core = Core::with_page_state(view.core.doc.clone(), initial.clone());
             view.core.sel = Selection::caret(Pos::new(body_id, 0));
             view.core.insert_text("A");
             assert!(view.core.undo());
@@ -4324,9 +4399,10 @@ mod ime_tests {
         section_setup.margins.right = 0.;
         section_setup.margins.header = 48.;
         section_setup.margins.footer = 72.;
+        section_setup.custom_paper_mm = Some((211.234, 298.765));
         let section = Block::new(BlockKind::Section {
             setup: Box::new(section_setup.clone()),
-            raw: "raw section properties".into(),
+            raw: "raw section properties".into(), source_hf_refs: None,
         }, RichText::default());
         let section_id = section.id;
         let body = Block::text("section body");
@@ -4373,6 +4449,351 @@ mod ime_tests {
     }
 
     #[gpui::test]
+    fn writer_section_autosave_preserves_external_library_edit(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("pureoffice-writer-conflict-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut creator = crate::store::Store::open_at(root.clone()).unwrap();
+        let section = Block::new(BlockKind::Section { setup: Box::new(PageSetup::default()), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let id = creator.create_from(&Document { blocks: vec![Block::text("Original"), section], ..Default::default() }).unwrap();
+        drop(creator);
+
+        let store = crate::shared_store::SharedStore::open_test_at(root.clone()).unwrap();
+        cx.update(|app| app.set_global(store.clone()));
+        let (view, cx) = cx.add_window_view(WriterView::new);
+        let (opened_id, section_id, mut setup) = view.update(cx, |view, _| {
+            let section = view.core.doc.blocks.iter().find(|block| matches!(&block.kind, BlockKind::Section { .. })).unwrap();
+            (view.library_id.clone().unwrap(), section.id, view.core.section_setup(section.id).unwrap())
+        });
+        assert_eq!(opened_id, id);
+
+        let mut external = store.load(&id).unwrap();
+        external.blocks[0].text = RichText::plain("External edit");
+        let mut external_store = crate::store::Store::open_at(root).unwrap();
+        external_store.save(&id, &external).unwrap();
+
+        setup.margins.left += 8.;
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.sect_edit = Some(section_id);
+            view.apply_dialog_result(&dialogs::DialogResult::PageSetup { setup, custom_paper_mm: None }, window, cx);
+        }));
+        assert_eq!(external_store.load(&id).unwrap().blocks[0].text.text, "External edit");
+    }
+
+    #[gpui::test]
+    fn writer_header_footer_edit_targets_active_section(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("pureoffice-writer-hf-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut global = PageSetup::default();
+        global.header.text = "Global header".into();
+        global.footer.page_number = false;
+        let mut first_setup = PageSetup::default();
+        first_setup.header.text = "First header".into();
+        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let mut second_setup = PageSetup::default();
+        second_setup.header.text = "Second header".into();
+        let second = Block::new(BlockKind::Section { setup: Box::new(second_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let doc = Document { blocks: vec![Block::text("First body"), first, Block::text("Second body"), second, Block::text("Final body")], ..Default::default() };
+        let mut creator = crate::store::Store::open_at(root.clone()).unwrap();
+        let id = creator.create_from(&doc).unwrap();
+        drop(creator);
+
+        let store = crate::shared_store::SharedStore::open_test_at(root).unwrap();
+        let loaded = store.load_for_edit(&id, false).unwrap();
+        cx.update(|app| app.set_global(store.clone()));
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(loaded, None, global.clone(), window, cx));
+        let (first_id, second_id) = cx.update(|window, app| view.update(app, |view, cx| {
+            view.library_id = Some(id.clone());
+            view.repaginate(window);
+            let sections: Vec<_> = view.core.doc.blocks.iter().filter(|block| matches!(&block.kind, BlockKind::Section { .. })).map(|block| block.id).collect();
+            let (first_id, second_id) = (sections[0], sections[1]);
+            assert_eq!(view.pages.pages[0].section_id, Some(first_id));
+            view.start_hf_edit(0, false, cx);
+            assert_eq!(view.hf_edit.map(|edit| edit.section_id), Some(Some(first_id)));
+            view.hf_insert("!", cx);
+            view.backspace(cx);
+            view.delete_forward(cx);
+            assert_eq!(view.hf_edit.map(|edit| edit.section_id), Some(Some(first_id)));
+            assert!(view.core.section_setup(first_id).unwrap().footer.page_number);
+            view.toggle_page_number(cx);
+            assert!(!view.core.page_state().setup().footer.page_number);
+            assert!(!view.core.section_setup(first_id).unwrap().footer.page_number);
+            (first_id, second_id)
+        }));
+
+        let (global_header, first_after, second_after, first_body) = view.update(cx, |view, _| {
+            let first = view.core.section_setup(first_id).unwrap();
+            let second = view.core.section_setup(second_id).unwrap();
+            (view.core.page_state().setup().header.text.clone(), first, second, view.core.doc.blocks[0].text.text.clone())
+        });
+        assert_eq!(global_header, "Global header");
+        assert_eq!(first_after.header.text, "First header");
+        assert!(!first_after.footer.page_number);
+        assert_eq!(second_after.header.text, "Second header");
+        assert_eq!(first_body, "First body");
+        let saved = store.load(&id).unwrap();
+        let BlockKind::Section { setup, .. } = &saved.blocks[1].kind else { panic!("first section missing") };
+        assert_eq!(setup.header.text, "First header");
+        assert!(!setup.footer.page_number);
+        let BlockKind::Section { setup, .. } = &saved.blocks[3].kind else { panic!("second section missing") };
+        assert_eq!(setup.header.text, "Second header");
+    }
+
+    #[gpui::test]
+    fn writer_even_page_section_footer_toggle_uses_even_slot(cx: &mut TestAppContext) {
+        let mut first_setup = PageSetup::default();
+        first_setup.footer.page_number = true;
+        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let first_id = first.id;
+        let mut even_setup = PageSetup::default();
+        even_setup.even_odd = true;
+        even_setup.footer.page_number = false;
+        even_setup.footer_even.page_number = false;
+        let second = Block::new(BlockKind::Section { setup: Box::new(even_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let second_id = second.id;
+        let mut blocks = vec![Block::text("First section body"), first];
+        blocks.extend((0..80).map(|_| Block::text("Even section body")));
+        blocks.push(second);
+        let doc = Document { blocks, ..Default::default() };
+        let mut global = PageSetup::default();
+        global.footer.page_number = false;
+        global.footer_even.page_number = false;
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, global, window, cx));
+
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.repaginate(window);
+            assert!(view.pages.pages.len() >= 3);
+            assert_eq!(view.pages.pages[1].section_id, Some(second_id));
+            view.start_hf_edit(1, true, cx);
+            assert_eq!(view.hf_edit.map(|edit| edit.slot), Some(crate::editor::core::HeaderFooterSlot::FooterEven));
+            view.toggle_page_number(cx);
+
+            let even_section = view.core.section_setup(second_id).unwrap();
+            assert!(even_section.footer_even.page_number);
+            assert!(!even_section.footer.page_number);
+            assert!(view.core.section_setup(first_id).unwrap().footer.page_number);
+            assert!(!view.page_setup().footer.page_number);
+            assert!(!view.page_setup().footer_even.page_number);
+        }));
+    }
+
+    #[gpui::test]
+    fn writer_continuous_shared_page_header_edit_uses_visible_owner(cx: &mut TestAppContext) {
+        let mut global = PageSetup::default();
+        global.section_start = crate::model::SectionBreak::Continuous;
+        global.header.text = "Global header".into();
+        let mut first_setup = PageSetup::default();
+        first_setup.header.text = "First header".into();
+        let first = Block::new(BlockKind::Section { setup: Box::new(first_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let mut blocks = vec![Block::text("First body"), first];
+        blocks.extend((0..100).map(|_| Block::text("Later body")));
+        let doc = Document { blocks, ..Default::default() };
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, global, window, cx));
+
+        cx.update(|window, app| view.update(app, |view, cx| {
+            let first_id = view.core.doc.blocks.iter()
+                .find(|block| matches!(&block.kind, BlockKind::Section { .. }))
+                .expect("first section must be loaded").id;
+            view.repaginate(window);
+            assert!(view.pages.pages.len() >= 2);
+            assert!(view.pages.pages[0].section_targets.contains(&Some(first_id)));
+            assert!(view.pages.pages[0].section_targets.contains(&None));
+            assert_eq!(view.pages.pages[0].section_id, Some(first_id));
+            assert_eq!(view.pages.pages[0].setup.header.text, "First header");
+            assert_eq!(view.pages.pages[1].section_id, None);
+            assert_eq!(view.pages.pages[1].setup.header.text, "Global header");
+
+            view.start_hf_edit(0, false, cx);
+            assert_eq!(view.hf_edit.map(|edit| edit.section_id), Some(Some(first_id)));
+            view.hf_insert("!", cx);
+            view.end_hf_edit(cx);
+            assert_eq!(view.core.section_setup(first_id).unwrap().header.text, "First header!");
+            assert_eq!(view.page_setup().header.text, "Global header");
+
+            view.start_hf_edit(1, false, cx);
+            assert_eq!(view.hf_edit.map(|edit| edit.section_id), Some(None));
+            view.hf_insert("?", cx);
+            view.end_hf_edit(cx);
+            assert_eq!(view.page_setup().header.text, "Global header?");
+            assert_eq!(view.core.section_setup(first_id).unwrap().header.text, "First header!");
+        }));
+    }
+
+    #[gpui::test]
+    fn writer_blank_first_header_edit_keeps_placeholder_and_slot(cx: &mut TestAppContext) {
+        let mut setup = PageSetup::default();
+        setup.title_page = true;
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(Document { blocks: vec![Block::text("Body")], ..Default::default() }, None, setup, window, cx));
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.repaginate(window);
+            let page = &view.pages.pages[0];
+            assert!(page.section_first);
+            assert!(page.setup.effective_header_footer_for_page(1, page.section_first).first);
+            let geometry = super::hf::page_layout(&page.setup, 1, view.pages.len(), page.section_first, true, false);
+            assert!(geometry.header.visible);
+            assert!(geometry.header.rows[0].parts.iter().any(|part| matches!(&part.content, super::hf::Content::Text { text, placeholder: true } if text == "页眉…")));
+            view.start_hf_edit(0, false, cx);
+            assert_eq!(view.hf_edit.unwrap().slot, crate::editor::core::HeaderFooterSlot::HeaderFirst);
+            assert!(view.hf_edit.is_some(), "starting a blank first-story edit must retain Writer focus state");
+        }));
+    }
+
+    #[gpui::test]
+    fn writer_footnote_continuation_header_edit_targets_reference_section(cx: &mut TestAppContext) {
+        let mut opening_setup = PageSetup::default();
+        opening_setup.header.text = "Opening header".into();
+        let opening = Block::new(BlockKind::Section { setup: Box::new(opening_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let opening_id = opening.id;
+        let mut later_setup = PageSetup::default();
+        later_setup.section_start = crate::model::SectionBreak::Continuous;
+        later_setup.header.text = "Later header".into();
+        let later = Block::new(BlockKind::Section { setup: Box::new(later_setup), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let later_id = later.id;
+        let mut reference = Block::text("Footnote reference ");
+        reference.text.push("\u{fffc}", crate::model::Marks {
+            inline: Some(crate::docxml::to_inline(crate::model::InlineKind::Note(crate::model::NoteBody {
+                end: false, body: RichText::plain((0..180).map(|i| format!("NOTE ROW {i}")).collect::<Vec<_>>().join("\n")),
+            }))), ..Default::default()
+        });
+        let doc = Document { blocks: vec![Block::text("Opening content"), opening, reference, later, Block::text("Final content")], ..Default::default() };
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, PageSetup::default(), window, cx));
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.repaginate(window);
+            assert_eq!(view.pages.pages[0].section_id, Some(opening_id));
+            let continuation = view.pages.pages.iter().position(|page| page.note_title == Some("脚注（续） / Footnotes continued")).unwrap();
+            assert_eq!(view.pages.pages[continuation].section_id, Some(later_id));
+            assert_eq!(view.pages.pages[continuation].setup.header.text, "Later header");
+            view.start_hf_edit(continuation, false, cx);
+            assert_eq!(view.hf_edit.map(|edit| edit.section_id), Some(Some(later_id)));
+            view.hf_insert("!", cx);
+            assert_eq!(view.core.section_setup(later_id).unwrap().header.text, "Later header!");
+            assert_eq!(view.core.section_setup(opening_id).unwrap().header.text, "Opening header");
+            assert_eq!(view.page_setup().header.text, "");
+        }));
+    }
+
+    #[gpui::test]
+    fn qa_first_section_footnote_continuation_edits_visible_even_header(cx: &mut TestAppContext) {
+        let imported = crate::docx::import(include_bytes!("../../crates/core/tests/fixtures/NEW-footnote-first-section.docx"), &Default::default()).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(imported.doc, None, imported.page, window, cx));
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.repaginate(window);
+            let section = view.pages.pages[0].section_id.unwrap();
+            let page = &view.pages.pages[1];
+            assert_eq!(page.section_id, Some(section));
+            assert!(page.bands.iter().all(|band| band.placements.is_empty()));
+            assert!(!page.notes.is_empty());
+            let (header, footer) = super::render::header_footer_lines_for_page(&page.setup, 2, view.pages.len(), page.section_first).unwrap();
+            assert_eq!(header, vec!["OPEN EVEN HEADER"]);
+            assert_eq!(footer, vec!["OPEN EVEN FOOTER"]);
+            view.start_hf_edit(1, false, cx);
+            assert_eq!(view.hf_edit.unwrap().slot, crate::editor::core::HeaderFooterSlot::HeaderEven);
+            view.hf_insert("!", cx);
+            view.end_hf_edit(cx);
+            let setup = view.core.section_setup(section).unwrap();
+            assert_eq!(setup.header_even.text, "OPEN EVEN HEADER!");
+            assert_eq!(setup.header.text, "OPEN ODD HEADER");
+            assert_eq!(view.page_setup().header_even.text, "LATER EVEN HEADER");
+        }));
+    }
+
+    #[gpui::test]
+    fn writer_custom_setup_dialog_saves_reopens_undoes_redoes_and_recovers(cx: &mut TestAppContext) {
+        let mut store = crate::shared_store::SharedStore::open().unwrap();
+        let (id, doc) = store.create().unwrap();
+        let mut initial = PageSetup::default();
+        initial.custom_paper_mm = Some((205.12, 290.23));
+        store.set_page(&id, initial.clone()).unwrap();
+        cx.update(|app| app.set_global(store.clone()));
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = WriterView::build(doc, None, initial.clone(), window, cx);
+            view.library_id = Some(id.clone());
+            view
+        });
+        let mut changed = initial.clone();
+        changed.custom_paper_mm = Some((223.45, 311.67));
+        changed.portrait = false;
+        cx.update(|window, app| view.update(app, |view, cx| {
+            view.apply_dialog_result(&dialogs::DialogResult::PageSetup { setup: changed.clone(), custom_paper_mm: changed.custom_paper_mm }, window, cx);
+        }));
+        assert_eq!(store.list().into_iter().find(|entry| entry.id == id).unwrap().meta.page, changed);
+
+        cx.update(|_window, app| view.update(app, |view, cx| {
+            view.toggle_orientation(cx);
+            view.toggle_page_number(cx);
+        }));
+        let mut toggled = changed.clone();
+        toggled.portrait = true;
+        toggled.footer.page_number = !changed.footer.page_number;
+        assert_eq!(store.list().into_iter().find(|entry| entry.id == id).unwrap().meta.page, toggled);
+        let mut orientation_only = changed.clone();
+        orientation_only.portrait = true;
+
+        cx.update(|_window, app| view.update(app, |view, cx| view.undo(cx)));
+        assert_eq!(store.list().into_iter().find(|entry| entry.id == id).unwrap().meta.page, orientation_only);
+        cx.update(|_window, app| view.update(app, |view, cx| view.undo(cx)));
+        assert_eq!(store.list().into_iter().find(|entry| entry.id == id).unwrap().meta.page, changed);
+        cx.update(|_window, app| view.update(app, |view, cx| view.redo(cx)));
+        assert_eq!(store.list().into_iter().find(|entry| entry.id == id).unwrap().meta.page, orientation_only);
+        cx.update(|_window, app| view.update(app, |view, cx| view.redo(cx)));
+        assert_eq!(store.list().into_iter().find(|entry| entry.id == id).unwrap().meta.page, toggled);
+
+        let recovery = view.update(cx, |view, _| pureoffice_core::recovery::writer_snapshot(&view.core.doc, view.page_setup(), None).unwrap());
+        assert_eq!(pureoffice_core::recovery::read_writer(&recovery).unwrap().page, toggled);
+        drop(store);
+        let mut reopened = crate::shared_store::SharedStore::open().unwrap();
+        assert_eq!(reopened.list().into_iter().find(|entry| entry.id == id).unwrap().meta.page, toggled);
+        assert!(reopened.load(&id).is_ok());
+    }
+
+    #[gpui::test]
+    fn mixed_page_navigation_uses_cumulative_page_heights(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(Document::default(), None, PageSetup::default(), window, cx));
+        let mut short = PageSetup::default();
+        short.custom_paper_mm = Some((160., 180.));
+        let mut tall = PageSetup::default();
+        tall.custom_paper_mm = Some((180., 320.));
+        view.update(cx, |view, cx| {
+            view.pages.pages = vec![
+                super::layout::Page { setup: short, ..Default::default() },
+                super::layout::Page { setup: tall, ..Default::default() },
+                super::layout::Page { setup: PageSetup::default(), ..Default::default() },
+            ];
+            view.goto_page(1, cx);
+            assert_eq!(view.current_page(), 2);
+            view.goto_page(2, cx);
+            assert_eq!(view.current_page(), 3);
+            view.goto_page(0, cx);
+            assert_eq!(view.current_page(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn mixed_page_current_page_excludes_outer_stack_padding(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(Document::default(), None, PageSetup::default(), window, cx));
+        view.update(cx, |view, _| {
+            assert_eq!(view.current_page(), 1);
+            let scale = 0.78 * super::render::BASE_SCALE;
+            view.zoom_used.set(scale);
+            let mut short = PageSetup::default();
+            short.custom_paper_mm = Some((160., 180.));
+            let mut tall = PageSetup::default();
+            tall.custom_paper_mm = Some((180., 320.));
+            let first_band = short.size_px().1 * scale + super::render::PAGE_GAP;
+            let second_band = tall.size_px().1 * scale + super::render::PAGE_GAP;
+            view.pages.pages = vec![
+                super::layout::Page { setup: short, ..Default::default() },
+                super::layout::Page { setup: tall, ..Default::default() },
+                super::layout::Page { setup: PageSetup::default(), ..Default::default() },
+            ];
+            for (offset, expected) in [(0., 1), (first_band - 0.5, 1), (first_band + 0.5, 2), (first_band + second_band + 0.5, 3), (10000., 3)] {
+                view.scroll.set_offset(point(px(0.), px(-offset)));
+                assert_eq!(view.current_page(), expected, "scroll offset {offset}");
+            }
+        });
+    }
+
+    #[gpui::test]
     fn writer_page_setup_rejects_invalid_dimensions_and_margins(cx: &mut TestAppContext) {
         cx.update(dialogs::bind_keys);
         let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(
@@ -4400,7 +4821,7 @@ mod ime_tests {
             let mut setup = PageSetup::default();
             setup.portrait = portrait;
             view.update(cx, |view, _| {
-                view.core.set_page_state(setup.clone(), None);
+                view.core.set_page_state(setup.clone());
                 view.core.dirty = false;
                 view.dirty_flag.set(false);
             });
@@ -5093,7 +5514,7 @@ mod ime_tests {
     }
 
     #[gpui::test]
-    fn writer_page_setup_checks_dimensions_after_nearest_preset_mapping(cx: &mut TestAppContext) {
+    fn writer_page_setup_checks_dimensions_without_near_preset_snapping(cx: &mut TestAppContext) {
         prepare_page_setup_test(cx);
         let doc = Document { blocks: vec![Block::text("Nearest preset fit")], ..Default::default() };
         let mut setup = precise_page_setup();
@@ -5123,17 +5544,16 @@ mod ime_tests {
         assert_eq!((drafted_width.as_str(), drafted_height.as_str()), ("20.96", "29.7"));
         click_dialog_control(cx, "dlg-ok");
 
-        let mut expected_setup = setup_before;
-        expected_setup.paper = crate::page::Paper::A4;
-        assert!(!view.update(cx, |view, cx| view.dialogs.read(cx).active.is_some()));
+        assert!(view.update(cx, |view, cx| view.dialogs.read(cx).active.is_some()));
         view.update(cx, |view, _| {
             assert_eq!(view.core.doc, doc_before);
-            assert_eq!(view.page_setup(), &expected_setup);
+            assert_eq!(view.page_setup(), &setup_before);
             assert_eq!(view.core.page_state().custom_paper_mm(), None);
-            assert_eq!(view.core.generation, generation_before + 1);
-            assert!(view.core.dirty, "the nearest-preset Page Setup edit must participate in Core history");
-            assert!(view.dirty_flag.get(), "the nearest-preset result must be applied");
+            assert_eq!(view.core.generation, generation_before);
+            assert!(!view.core.dirty);
+            assert!(!view.dirty_flag.get());
         });
+        click_dialog_control(cx, "dlg-cancel");
     }
 
     #[gpui::test]
@@ -5285,6 +5705,59 @@ mod ime_tests {
         assert_eq!((displayed_width.as_str(), displayed_height.as_str()), ("21.01", "29.73"));
         click_dialog_control(cx, "dlg-ok");
         assert_page_setup_unchanged(&view, cx, &doc_before, &setup_before, custom, generation_before);
+    }
+
+    fn assert_large_custom_paper_survives_page_setup_edits(cx: &mut TestAppContext, custom: (f32, f32)) {
+        prepare_page_setup_test(cx);
+        let doc = Document { blocks: vec![Block::text("Large custom paper baseline")], ..Default::default() };
+        let mut setup = precise_page_setup();
+        setup.custom_paper_mm = Some(custom);
+        let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, setup, window, cx));
+        cx.simulate_resize(size(px(1600.), px(1200.)));
+        draw_scroll_field(cx);
+        let (doc_before, setup_before, generation_before) = view.update(cx, |view, _| {
+            (view.core.doc.clone(), view.page_setup().clone(), view.core.generation)
+        });
+
+        open_page_setup_dialog(&view, cx);
+        click_dialog_control(cx, "dlg-ok");
+        assert_page_setup_unchanged(&view, cx, &doc_before, &setup_before, Some(custom), generation_before);
+
+        let mut landscape = setup_before.clone();
+        landscape.portrait = false;
+        open_page_setup_dialog(&view, cx);
+        click_dialog_control(cx, "dlg-ps-landscape");
+        click_dialog_control(cx, "dlg-ok");
+        view.update(cx, |view, _| {
+            assert_eq!(view.core.doc, doc_before);
+            assert_eq!(view.page_setup(), &landscape);
+            assert_eq!(view.core.page_state().custom_paper_mm(), Some(custom));
+            assert_eq!(view.core.generation, generation_before + 1);
+        });
+
+        open_page_setup_dialog(&view, cx);
+        cx.simulate_input("4");
+        cx.simulate_keystrokes("enter");
+        draw_scroll_field(cx);
+        landscape.margins.top = mm_to_px(40.);
+        view.update(cx, |view, _| {
+            assert_eq!(view.core.doc, doc_before);
+            assert_eq!(view.page_setup(), &landscape);
+            assert_eq!(view.core.page_state().custom_paper_mm(), Some(custom));
+            assert_eq!(view.core.generation, generation_before + 2);
+            assert!(view.core.dirty);
+            assert!(view.dirty_flag.get());
+        });
+    }
+
+    #[gpui::test]
+    fn writer_page_setup_preserves_a2_dimensions_through_noop_orientation_and_margin_edits(cx: &mut TestAppContext) {
+        assert_large_custom_paper_survives_page_setup_edits(cx, (420., 594.));
+    }
+
+    #[gpui::test]
+    fn writer_page_setup_preserves_600x900_dimensions_through_noop_orientation_and_margin_edits(cx: &mut TestAppContext) {
+        assert_large_custom_paper_survives_page_setup_edits(cx, (600., 900.));
     }
 
     #[gpui::test]

@@ -5,6 +5,7 @@
 
 use crate::model::*;
 use anyhow::{Result, anyhow};
+use std::fmt::Write as _;
 use base64::Engine as _;
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -64,6 +65,20 @@ fn parse_dom(xml: &str) -> Result<Vec<Node>> {
         return Err(anyhow!("unclosed element <{}>", stack.last().unwrap().name));
     }
     Ok(stack.pop().unwrap().children)
+}
+
+fn section_break_from_raw(raw: &str) -> Option<SectionBreak> {
+    fn find(nodes: &[Node]) -> Option<SectionBreak> {
+        for node in nodes {
+            let Node::El(element) = node else { continue };
+            if matches!(element.name.as_str(), "w:type" | "type") {
+                return Some(SectionBreak::from_ooxml(element.attr("w:val").or_else(|| element.attr("val"))));
+            }
+            if let Some(kind) = find(&element.children) { return Some(kind); }
+        }
+        None
+    }
+    find(&parse_dom(raw).ok()?)
 }
 
 fn name_of(b: &[u8]) -> String {
@@ -398,23 +413,57 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
                 even_odd: e.attr("even-odd") == Some("true"),
                 ..Default::default()
             };
+            setup.custom_paper_mm = match (e.attr("paper-width-mm"), e.attr("paper-height-mm")) {
+                (None, None) => None,
+                (Some(w), Some(h)) => Some((
+                    w.parse::<f32>().map_err(|_| anyhow!("invalid custom paper width"))?,
+                    h.parse::<f32>().map_err(|_| anyhow!("invalid custom paper height"))?,
+                )),
+                _ => return Err(anyhow!("custom paper dimensions require both width and height")),
+            };
+            setup.validate_paper_size().map_err(anyhow::Error::msg)?;
             let mut raw = e.attr("sect").unwrap_or_default().to_string();
+            let section_start = e.attr("section-start").map(|value| SectionBreak::from_ooxml(Some(value)))
+                .or_else(|| section_break_from_raw(&raw)).unwrap_or_default();
+            setup.section_start = section_start;
             // The stored page-attr block regenerates `raw`; an imported
             // docx's `sect` attr is kept until set_section_page clears it.
             for c in &e.children {
                 let Node::El(hf) = c else { continue };
                 let hdr = |name: &str| -> &str { hf.attr(name).unwrap_or_default() };
-                let part = crate::page::HeaderFooter { text: hf.children.first().and_then(|n| match n { Node::Text(t) => Some(t.clone()), _ => None }).unwrap_or_default(), page_number: hdr("page-number") == "true", align: hdr("align").to_string() };
+                let mut part = crate::page::HeaderFooter { page_number: hdr("page-number") == "true", align: hdr("align").to_string(), ..Default::default() };
+                for child in &hf.children {
+                    match child {
+                        Node::Text(text) => part.text.push_str(text),
+                        Node::El(image) if image.name == "image" => {
+                            let crop = image.attr("crop").and_then(|value| {
+                                let values: Vec<_> = value.split(',').filter_map(|v| v.parse::<f32>().ok()).collect();
+                                (values.len() == 4).then(|| [values[0], values[1], values[2], values[3]])
+                            });
+                            part.images.push(crate::page::HeaderFooterImage {
+                                offset: part.text.len(),
+                                src: image.attr("src").unwrap_or_default().to_string(),
+                                width: image.attr("width").and_then(parse_px),
+                                height: image.attr("height").and_then(parse_px),
+                                crop,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
                 match hf.name.as_str() {
                     "header" => setup.header = part,
                     "footer" => setup.footer = part,
                     "header-even" => setup.header_even = part,
                     "footer-even" => setup.footer_even = part,
+                    "header-first" => setup.header_first = Some(part),
+                    "footer-first" => setup.footer_first = Some(part),
                     "w:sectPr" | "sectPr" if raw.is_empty() => raw = serialize_el(hf),
                     _ => {}
                 }
             }
-            Block::new(BlockKind::Section { setup: Box::new(setup), raw }, RichText::default())
+            let source_hf_refs = e.attr("source-hf-refs").map(serde_json::from_str::<SectionHeaderFooterRefs>).transpose()?.map(Box::new);
+            Block::new(BlockKind::Section { setup: Box::new(setup), raw, source_hf_refs }, RichText::default())
         }
         // 分页符: ours, not DocxXML (FORMAT.md 本地扩展).
         "page-break" => Block::new(BlockKind::PageBreak, RichText::default()),
@@ -1438,7 +1487,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             }
             s.push('\n');
         }
-        BlockKind::Section { setup, raw } => {
+        BlockKind::Section { setup, raw, source_hf_refs } => {
             // 分节符: paper/orient/margins/flags + the 4 header/footer
             // children (only when set); `sect` carries the imported
             // w:sectPr verbatim until the page dialog clears it.
@@ -1452,6 +1501,12 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 crate::page::Paper::Legal => "Legal",
             };
             s.push_str(&format!("<section paper=\"{paper}\"", ));
+            if let Some((w, h)) = setup.custom_paper_mm {
+                s.push_str(&format!(" paper-width-mm=\"{}\" paper-height-mm=\"{}\"", w, h));
+            }
+            if !setup.section_start.is_next_page() {
+                s.push_str(&format!(" section-start=\"{}\"", setup.section_start.ooxml()));
+            }
             if !setup.portrait {
                 s.push_str(" portrait=\"false\"");
             }
@@ -1467,16 +1522,37 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             if !raw.is_empty() {
                 s.push_str(&format!(" sect=\"{}\"", esc_attr(raw)));
             }
+            if let Some(source_hf_refs) = source_hf_refs {
+                s.push_str(&format!(" source-hf-refs=\"{}\"", esc_attr(&serde_json::to_string(source_hf_refs).unwrap())));
+            }
             s.push('>');
-            for (tag, hf) in [("header", &setup.header), ("footer", &setup.footer), ("header-even", &setup.header_even), ("footer-even", &setup.footer_even)] {
-                if hf.is_empty() && hf.align.is_empty() {
-                    continue;
-                }
+            let stories = [
+                ("header", Some(&setup.header)), ("footer", Some(&setup.footer)),
+                ("header-even", Some(&setup.header_even)), ("footer-even", Some(&setup.footer_even)),
+                ("header-first", setup.header_first.as_ref()), ("footer-first", setup.footer_first.as_ref()),
+            ];
+            for (tag, hf) in stories.into_iter().filter_map(|(tag, hf)| hf.map(|hf| (tag, hf))) {
+                if hf.is_empty() && hf.align.is_empty() && !tag.ends_with("-first") { continue; }
                 s.push_str(&format!("<{tag} align=\"{}\"", hf.align));
                 if hf.page_number {
                     s.push_str(" page-number=\"true\"");
                 }
-                s.push_str(&format!(">{}</{tag}>", esc(&hf.text)));
+                s.push('>');
+                let mut cursor = 0;
+                for image in &hf.images {
+                    let offset = image.offset.min(hf.text.len());
+                    let offset = (cursor..=offset).rev().find(|index| hf.text.is_char_boundary(*index)).unwrap_or(cursor);
+                    s.push_str(&esc(&hf.text[cursor..offset]));
+                    s.push_str("<image");
+                    s.push_str(&format!(" src=\"{}\"", esc_attr(&image.src)));
+                    if let Some(width) = image.width { s.push_str(&format!(" width=\"{}\"", fmt_num(width))); }
+                    if let Some(height) = image.height { s.push_str(&format!(" height=\"{}\"", fmt_num(height))); }
+                    if let Some(crop) = image.crop { s.push_str(&format!(" crop=\"{},{},{},{}\"", fmt_num(crop[0]), fmt_num(crop[1]), fmt_num(crop[2]), fmt_num(crop[3]))); }
+                    s.push_str("/>");
+                    cursor = offset;
+                }
+                s.push_str(&esc(&hf.text[cursor..]));
+                write!(s, "</{tag}>").unwrap();
             }
             s.push_str("</section>\n");
         }
@@ -2116,6 +2192,49 @@ mod tests {
         let text = doc.plain_text();
         for s in ["被折叠的段落", "尾随空格 \n", "\n \n", "fn main() {\n    println!(\"<hi> & 'q'\");\n\n}", "a = 1\nb = 2", "\\frac{1}{2}", "空项下的段落"] {
             assert!(text.contains(s), "{s:?} missing from {text:?}");
+        }
+    }
+
+    #[test]
+    fn section_custom_paper_docxml_round_trips_exact_values() {
+        let mut setup = crate::page::PageSetup::default();
+        setup.custom_paper_mm = Some((210.12345, 297.543_2));
+        setup.portrait = false;
+        setup.section_start = SectionBreak::Continuous;
+        let doc = Document {
+            blocks: vec![Block::new(BlockKind::Section { setup: Box::new(setup.clone()), raw: String::new(), source_hf_refs: None }, RichText::default())],
+            ..Default::default()
+        };
+        let xml = serialize(&doc);
+        assert!(xml.contains("paper-width-mm=\"") && xml.contains("paper-height-mm=\""), "{xml}");
+        let round_trip = parse(&xml).unwrap();
+        let BlockKind::Section { setup: round_trip_setup, .. } = &round_trip.blocks[0].kind else { panic!("section setup missing") };
+        assert_eq!(round_trip_setup.custom_paper_mm, setup.custom_paper_mm);
+        assert!(xml.contains("section-start=\"continuous\""));
+        let BlockKind::Section { setup, .. } = &round_trip.blocks[0].kind else { panic!("section missing") };
+        assert_eq!(setup.section_start, SectionBreak::Continuous);
+        assert_eq!(round_trip_setup.portrait, setup.portrait);
+        assert_eq!((round_trip_setup.sect_pr().pg_w, round_trip_setup.sect_pr().pg_h), (setup.sect_pr().pg_w, setup.sect_pr().pg_h));
+        for attr in ["paper-width-mm=\"0\"", "paper-height-mm=\"NaN\"", "paper-width-mm=\"40000000\""] {
+            let xml = format!("<title></title>\n<section {attr} paper-height-mm=\"200\"></section>\n");
+            assert!(parse(&xml).is_err(), "{xml}");
+        }
+        assert!(parse("<title></title>\n<section paper-width-mm=\"200\"></section>\n").is_err());
+    }
+
+    #[test]
+    fn section_source_header_footer_refs_round_trip_and_validate() {
+        let refs = [Some("header\"&".into()), None, Some("even".into()), None, Some("first".into()), None];
+        let document = Document { blocks: vec![Block::new(BlockKind::Section {
+            setup: Box::new(crate::page::PageSetup::default()), raw: String::new(), source_hf_refs: Some(Box::new(refs.clone())),
+        }, RichText::default())], ..Default::default() };
+        let xml = serialize(&document);
+        let parsed = parse(&xml).unwrap();
+        let BlockKind::Section { source_hf_refs, .. } = &parsed.blocks[0].kind else { panic!("section missing") };
+        assert_eq!(source_hf_refs.as_deref(), Some(&refs));
+        assert_eq!(serialize(&parsed), xml);
+        for value in ["[]", "invalid", "[null,null,null,null,null,42]"] {
+            assert!(parse(&format!(r#"<document><section source-hf-refs="{value}"/></document>"#)).is_err());
         }
     }
 

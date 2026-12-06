@@ -229,7 +229,7 @@ impl Drop for WriteLock {
 
 /// Version of the on-disk layout, kept in `format.json`. Bump it when a
 /// change would make older builds misread the library.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 5;
 
 #[path = "folders.rs"]
 mod folders;
@@ -449,6 +449,8 @@ impl Store {
             }
         }
         store.migrate_folders()?;
+        let _lock = store.begin_write()?;
+        write_atomic(&store.root.join("format.json"), &serde_json::to_vec_pretty(&FormatMarker { format: FORMAT })?)?;
         Ok(store)
     }
 
@@ -805,6 +807,7 @@ impl Store {
 
     /// 页面设置: paper, margins, header/footer for one document.
     pub fn set_page(&mut self, id: &str, page: crate::page::PageSetup) -> Result<()> {
+        page.validate_paper_size().map_err(anyhow::Error::msg)?;
         self.update_meta(id, |m| m.page = page)
     }
 
@@ -1184,6 +1187,38 @@ mod tests {
     }
 
     #[test]
+    fn custom_global_and_section_setups_survive_library_reopen() {
+        let lib = Lib::new("custom-paper");
+        let mut store = lib.open();
+        let id = store.create_from(&doc("Custom paper")).unwrap();
+        let mut global = crate::page::PageSetup::default();
+        global.custom_paper_mm = Some((210.12345, 297.543_2));
+        store.set_page(&id, global.clone()).unwrap();
+        let mut section = crate::page::PageSetup::default();
+        section.custom_paper_mm = Some((190.12, 260.34));
+        section.portrait = false;
+        let document = Document {
+            blocks: vec![crate::model::Block::new(crate::model::BlockKind::Section { setup: Box::new(section.clone()), raw: String::new(), source_hf_refs: None }, crate::model::RichText::default())],
+            ..Default::default()
+        };
+        store.save(&id, &document).unwrap();
+        drop(store);
+
+        let mut reopened = lib.open();
+        let entry = reopened.list().into_iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(entry.meta.page, global);
+        let loaded = reopened.load(&id).unwrap();
+        let crate::model::BlockKind::Section { setup, .. } = &loaded.blocks[0].kind else { panic!("section setup missing") };
+        assert_eq!(setup.custom_paper_mm, section.custom_paper_mm);
+        assert_eq!(setup.portrait, section.portrait);
+        assert_eq!((setup.sect_pr().pg_w, setup.sect_pr().pg_h), (section.sect_pr().pg_w, section.sect_pr().pg_h));
+
+        let mut invalid = global;
+        invalid.custom_paper_mm = Some((f32::NAN, 200.));
+        assert!(reopened.set_page(&id, invalid).is_err());
+    }
+
+    #[test]
     fn reopening_after_releasing_baseline_still_detects_conflicts() {
         let lib = Lib::new("released-baseline");
         let mut s = lib.open();
@@ -1264,6 +1299,32 @@ mod tests {
     }
 
     #[test]
+    fn custom_paper_data_upgrades_format_two_library_before_old_builds_can_resave_it() {
+        let lib = Lib::new("custom-paper-format");
+        let mut store = lib.open();
+        let mut global = crate::page::PageSetup::default();
+        global.custom_paper_mm = Some((600., 900.));
+        let mut section_setup = crate::page::PageSetup::default();
+        section_setup.custom_paper_mm = Some((420., 594.));
+        let section = crate::model::Block::new(crate::model::BlockKind::Section {
+            setup: Box::new(section_setup.clone()), raw: String::new(), source_hf_refs: None,
+        }, crate::model::RichText::default());
+        let id = store.create_from(&Document { blocks: vec![section], ..Default::default() }).unwrap();
+        store.set_page(&id, global.clone()).unwrap();
+        drop(store);
+
+        std::fs::write(lib.0.join("format.json"), b"{\"format\": 2}").unwrap();
+        let mut store = Store::open_at(lib.0.clone()).unwrap();
+        assert_eq!(store.list().into_iter().find(|entry| entry.id == id).unwrap().meta.page.custom_paper_mm, global.custom_paper_mm);
+        let document = store.load(&id).unwrap();
+        let crate::model::BlockKind::Section { setup, .. } = &document.blocks[0].kind else { panic!("section missing") };
+        assert_eq!(setup.custom_paper_mm, section_setup.custom_paper_mm);
+        let marker: FormatMarker = serde_json::from_slice(&std::fs::read(lib.0.join("format.json")).unwrap()).unwrap();
+        assert_eq!(marker.format, FORMAT);
+        const { assert!(FORMAT > 2, "format 2 builds must refuse this marker instead of rewriting custom paper data"); }
+    }
+
+    #[test]
     fn newer_format_is_refused() {
         // A newer build may have changed what the index means (folders, FORMAT 2):
         // opening it here could misread and then rewrite it, so it is refused.
@@ -1272,6 +1333,55 @@ mod tests {
         std::fs::write(lib.0.join("format.json"), format!("{{\"format\": {}}}", FORMAT + 1)).unwrap();
         let err = Store::open_at(lib.0.clone()).err().expect("a newer library must not open");
         assert!(err.to_string().contains("更新版本"));
+    }
+
+    #[test]
+    fn section_source_refs_survive_reopen_and_upgrade_format_three() {
+        let lib = Lib::new("section-source-refs");
+        let mut store = lib.open();
+        let refs = [Some("headerA".into()), Some("footerA".into()), None, None, Some("firstA".into()), None];
+        let section = crate::model::Block::new(crate::model::BlockKind::Section {
+            setup: Box::new(crate::page::PageSetup::default()), raw: String::new(), source_hf_refs: Some(Box::new(refs.clone())),
+        }, crate::model::RichText::default());
+        let id = store.create_from(&Document { blocks: vec![section], ..Default::default() }).unwrap();
+        drop(store);
+        std::fs::write(lib.0.join("format.json"), b"{\"format\": 3}").unwrap();
+        let store = Store::open_at(lib.0.clone()).unwrap();
+        let document = store.load(&id).unwrap();
+        let crate::model::BlockKind::Section { source_hf_refs, .. } = &document.blocks[0].kind else { panic!("section missing") };
+        assert_eq!(source_hf_refs.as_deref(), Some(&refs));
+        let marker: FormatMarker = serde_json::from_slice(&std::fs::read(lib.0.join("format.json")).unwrap()).unwrap();
+        assert_eq!(marker.format, FORMAT);
+        const { assert!(FORMAT > 3, "format 3 builds must refuse libraries carrying section source references"); }
+    }
+
+    #[test]
+    fn header_footer_first_stories_survive_reopen_and_upgrade_format_four() {
+        let lib = Lib::new("header-footer-first-format");
+        let mut store = lib.open();
+        let image = crate::page::HeaderFooterImage { offset: 4, src: "data:image/png;base64,AAAA".into(), width: Some(12.), height: Some(8.), crop: Some([0., 0., 0.5, 1.]) };
+        let first = crate::page::HeaderFooter { text: "Page".into(), images: vec![image], ..Default::default() };
+        let mut global = crate::page::PageSetup::default();
+        global.header_first = Some(first.clone());
+        let mut section_setup = crate::page::PageSetup::default();
+        section_setup.footer_first = Some(crate::page::HeaderFooter::default());
+        let section = crate::model::Block::new(crate::model::BlockKind::Section {
+            setup: Box::new(section_setup), raw: String::new(), source_hf_refs: None,
+        }, crate::model::RichText::default());
+        let id = store.create_from(&Document { blocks: vec![section], ..Default::default() }).unwrap();
+        store.set_page(&id, global).unwrap();
+        drop(store);
+
+        std::fs::write(lib.0.join("format.json"), b"{\"format\": 4}").unwrap();
+        let mut store = Store::open_at(lib.0.clone()).unwrap();
+        let page = &store.list().into_iter().find(|entry| entry.id == id).unwrap().meta.page;
+        assert_eq!(page.header_first, Some(first.clone()));
+        let document = store.load(&id).unwrap();
+        let crate::model::BlockKind::Section { setup, .. } = &document.blocks[0].kind else { panic!("section missing") };
+        assert_eq!(setup.footer_first, Some(crate::page::HeaderFooter::default()));
+        let marker: FormatMarker = serde_json::from_slice(&std::fs::read(lib.0.join("format.json")).unwrap()).unwrap();
+        assert_eq!(marker.format, FORMAT);
+        const { assert!(FORMAT > 4, "format 4 builds must refuse libraries carrying first-story data"); }
     }
 
     #[test]

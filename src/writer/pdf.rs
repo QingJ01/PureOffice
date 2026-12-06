@@ -111,31 +111,26 @@ pub fn build(doc: &Document, setup: &crate::page::PageSetup, pages: &layout::Pag
 
 pub fn build_with_warnings(doc:&Document,setup:&crate::page::PageSetup,pages:&layout::Pages,toc:&[TocEntry])->Result<(PdfDoc,Vec<&'static str>),String> {
     let mut warnings=Vec::new();
-    let (page_w, page_h) = setup.size_px();
-    let m = setup.margins;
     let total = pages.pages.len();
     let note_nos=super::notes::note_numbers(doc);
+    let (doc_w, doc_h) = setup.size_px();
     let mut out_pages = vec![];
     for (i, page) in pages.pages.iter().enumerate() {
+        let setup = &page.setup;
+        let (page_w, page_h) = setup.size_px();
+        let m = setup.margins;
         let number = i + 1;
         let mut out = PagePaint::default();
-        let title_blank = setup.title_page && number == 1;
-        if !title_blank {
-            let header = setup.header.render(number, total);
-            if !header.is_empty() {
-                out.items.push(Item::Text { x: m.left, y: m.header, w: pages.content_w, align: PdfAlign::Left, line: 0., spans: vec![hf_span(&header)] });
-            }
-            let footer = setup.footer.render(number, total);
-            if !footer.is_empty() {
-                out.items.push(Item::Text { x: m.left, y: page_h - m.footer - 12., w: pages.content_w, align: PdfAlign::Center, line: 0., spans: vec![hf_span(&footer)] });
-            }
-        }
+        out.size = Some((page_w * SCALE, page_h * SCALE));
+        let hf = super::hf::page_layout(setup, number, total, page.section_first, false, false);
+        paint_header_footer(&mut out, &hf.header);
+        paint_header_footer(&mut out, &hf.footer);
         for band in &page.bands {
             for placed in &band.placements {
                 let Some(block) = super::render::find_block(doc, placed.id) else { continue };
                 let x = m.left + placed.x;
                 let y = m.top + placed.y;
-                let w = (pages.content_w - placed.x).max(8.);
+                let w = (page.content_w - placed.x).max(8.);
                 if placed.atomic {
                     if let Some(warning)=paint_atomic(&mut out,toc,block,placed,(x,y,w),&note_nos,pages)? && !warnings.contains(&warning) {warnings.push(warning);}
                     continue;
@@ -170,21 +165,38 @@ pub fn build_with_warnings(doc:&Document,setup:&crate::page::PageSetup,pages:&la
         }
         let spec=super::render::spec_for(&super::notes::style(),1.);
         if let Some(title)=page.note_title {
-            paint_rich(&mut out,&RichText::plain(crate::fd::bi(title)),&spec,(m.left,m.top,pages.content_w),PdfAlign::Left,20.);
+            paint_rich(&mut out,&RichText::plain(crate::fd::bi(title)),&spec,(m.left,m.top,page.content_w),PdfAlign::Left,20.);
         } else if let Some(first)=page.notes.first() {
             out.items.push(Item::Line {x0:m.left,y0:m.top+first.y-6.,x1:m.left+120.,y1:m.top+first.y-6.,color:rgba(Theme::line_border()),width:1.});
         }
         for note in &page.notes {
-            paint_rich(&mut out,&note.text,&spec,(m.left,m.top+note.y,pages.content_w),PdfAlign::Left,note.h);
+            paint_rich(&mut out,&note.text,&spec,(m.left,m.top+note.y,page.content_w),PdfAlign::Left,note.h);
         }
         out_pages.push(out);
     }
-    Ok((PdfDoc { w: page_w * SCALE, h: page_h * SCALE, scale: SCALE, pages: out_pages },warnings))
+    Ok((PdfDoc { w: doc_w * SCALE, h: doc_h * SCALE, scale: SCALE, pages: out_pages },warnings))
 }
 
 /// Header/footer: 10px caption text, the on-screen style.
 fn hf_span(text: &str) -> Span {
     Span { text: text.to_string(), font: doc_font(), size: 10., bold: false, italic: false, color: rgba(Theme::text_caption()), bg: None, underline: false, strike: false }
+}
+
+fn paint_header_footer(out: &mut PagePaint, story: &super::hf::Story) {
+    if !story.visible { return; }
+    for row in &story.rows {
+        for placement in &row.parts {
+            let (x, y) = (story.x + placement.x, story.y + row.y + placement.y);
+            match &placement.content {
+                super::hf::Content::Text { text, .. } => out.items.push(Item::Text {
+                    x, y, w: placement.width, align: PdfAlign::Left, line: placement.height, spans: vec![hf_span(text)],
+                }),
+                super::hf::Content::Image(image) => if let Some(bytes) = image_bytes(&image.src) {
+                    out.items.push(Item::Image { bytes, x, y, w: placement.width, h: placement.height, crop: image.crop });
+                },
+            }
+        }
+    }
 }
 
 /// The document font (`page.font` style token), as a family name.
@@ -351,7 +363,7 @@ fn paint_atomic(out: &mut PagePaint,toc: &[TocEntry],block: &Block,placed: &Plac
         BlockKind::Image { src, caption, crop, .. } => {
             if let Some(bytes) = image_bytes(src) {
                 let h = caption.as_ref().map_or(placed.h, |_| placed.h - 14.);
-                out.items.push(Item::Image { bytes, x, y, w, h, crop: *crop });
+                out.items.push(Item::Image { bytes, x, y, w, h, crop: super::images::pdf_crop_insets(*crop) });
                 if let Some(cap) = caption {
                     out.items.push(Item::Text { x, y: y + placed.h - 14., w, align: PdfAlign::Center, line: 0., spans: vec![Span { text: cap.clone(), font: doc_font(), size: 11., bold: false, italic: false, color: rgba(Theme::text_caption()), bg: None, underline: false, strike: false }] });
                 }
@@ -438,6 +450,386 @@ mod tests {
     fn text_count(items:&[super::Item], needle:&str)->usize {items.iter().map(|item|match item {super::Item::Text {spans,..}=>spans.iter().map(|s|s.text.matches(needle).count()).sum(),super::Item::TextRow {groups,..}=>groups.iter().flat_map(|(spans,_)|spans).map(|s|s.text.matches(needle).count()).sum(),super::Item::Clip {items,..}|super::Item::Transform {items,..}|super::Item::Opacity {items,..}=>text_count(items,needle),_=>0}).sum()}
     fn strip_transparent_text(items:&mut Vec<super::Item>) {items.retain(|item|!matches!(item,super::Item::Text {spans,..} if !spans.is_empty()&&spans.iter().all(|s|s.color.a==0.)));for item in items {match item {super::Item::Clip {items,..}|super::Item::Transform {items,..}|super::Item::Opacity {items,..}=>strip_transparent_text(items),_=>{}}}}
     fn differing_pixels(a:&[u8],b:&[u8])->usize {a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).filter(|(x,y)|x[..3]!=y[..3]).count()}
+
+    #[test]
+    fn mixed_paper_docx_fixture_uses_three_page_sizes_in_layout_and_pdf() {
+        let imported = pureoffice_core::docx::import(
+            include_bytes!("../../crates/core/tests/fixtures/mixed-paper-input.docx"),
+            &Default::default(),
+        ).unwrap();
+        let pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| {
+            layout::para_lines(&block.text.text, style, width)
+        });
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages.pages.iter().map(|page| (page.setup.paper, page.setup.portrait)).collect::<Vec<_>>(), vec![
+            (crate::page::Paper::A4, true),
+            (crate::page::Paper::Letter, false),
+            (crate::page::Paper::A5, true),
+        ]);
+
+        let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+        let parsed = pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(&output).unwrap()).unwrap();
+        assert_eq!(parsed.pages.len(), 3);
+        for (actual, page) in parsed.pages.iter().zip(&pages.pages) {
+            let (width, height) = page.setup.size_px();
+            assert!((actual.0 - width * 0.75).abs() < 0.1);
+            assert!((actual.1 - height * 0.75).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn explicit_title_page_false_keeps_first_page_header_in_writer_and_pdf() {
+        let source = pureoffice_opc::Package::read(include_bytes!("../../crates/core/tests/fixtures/NEW-continuous-odd-even.docx")).unwrap();
+        for value in ["0", "false", "off"] {
+            let mut package = source.clone();
+            let xml = package.text("word/document.xml").unwrap().replace("<w:titlePg w:val=\"0\"/>", &format!("<w:titlePg w:val=\"{value}\"/>"));
+            package.put("word/document.xml", xml, None);
+            let imported = pureoffice_core::docx::import(&package.write(), &Default::default()).unwrap();
+            let mut pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+            let total = pages.len();
+            let (header, footer) = super::super::render::header_footer_lines_for_page(&pages.pages[0].setup, 1, total, pages.pages[0].section_first).unwrap();
+            assert_eq!(header, vec!["OPEN ODD HEADER"]);
+            assert_eq!(footer, vec!["OPEN ODD FOOTER"]);
+            let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+            for renderer in [pdf::render, pureoffice_core::pdf_portable::render] {
+                let parsed = pureoffice_pdf::Pdf::open(renderer(&output).unwrap()).unwrap();
+                assert!(parsed.text(0).contains("OPEN ODD HEADER"), "titlePg={value}");
+                assert!(parsed.text(0).contains("OPEN ODD FOOTER"), "titlePg={value}");
+            }
+            pages.pages[0].setup.title_page = true;
+            let (first_header, first_footer) = super::super::render::header_footer_lines_for_page(&pages.pages[0].setup, 1, total, pages.pages[0].section_first).unwrap();
+            assert_eq!(first_header, vec!["OPEN FIRST HEADER NOT EXPECTED"]);
+            assert!(first_footer.iter().all(String::is_empty));
+            let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+            assert_eq!(text_count(&output.pages[0].items, "OPEN FIRST HEADER NOT EXPECTED"), 1);
+            assert_eq!(text_count(&output.pages[0].items, "OPEN ODD HEADER"), 0);
+            assert_eq!(text_count(&output.pages[0].items, "OPEN ODD FOOTER"), 0);
+            for renderer in [pdf::render, pureoffice_core::pdf_portable::render] {
+                let parsed = pureoffice_pdf::Pdf::open(renderer(&output).unwrap()).unwrap();
+                assert!(parsed.text(0).contains("OPEN FIRST HEADER NOT EXPECTED"), "titlePg={value}");
+                assert!(!parsed.text(0).contains("OPEN ODD FOOTER"), "titlePg={value}");
+            }
+        }
+    }
+
+    #[test]
+    fn qa_title_page_true_renders_explicit_first_header_and_footer_in_writer_and_pdf() {
+        let mut imported = pureoffice_core::docx::import(
+            include_bytes!("../../crates/core/tests/fixtures/qa3354134-inherited-image-titlepg.docx"),
+            &Default::default(),
+        ).unwrap();
+        let pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| {
+            layout::para_lines(&block.text.text, style, width)
+        });
+        let page = &pages.pages[0];
+        assert!(page.setup.title_page);
+        assert!(page.section_first);
+        let (header, footer) = super::super::render::header_footer_lines_for_page(&page.setup, 1, pages.len(), page.section_first).unwrap();
+        assert_eq!(header, vec!["INHERITED FIRST HEADER "]);
+        assert_eq!(footer, vec!["INHERITED FIRST FOOTER "]);
+        let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+        for renderer in [pdf::render, pureoffice_core::pdf_portable::render] {
+            let parsed = pureoffice_pdf::Pdf::open(renderer(&output).unwrap()).unwrap();
+            assert!(parsed.text(0).contains("INHERITED FIRST HEADER"));
+            assert!(parsed.text(0).contains("INHERITED FIRST FOOTER"));
+        }
+        for block in &mut imported.doc.blocks {
+            if let pureoffice_core::model::BlockKind::Section { setup, raw, .. } = &mut block.kind { setup.title_page = false; raw.clear(); }
+        }
+        imported.page.title_page = false;
+        let saved = pureoffice_core::docx::export(&imported.doc, &pureoffice_core::docx::Options { page: Some(&imported.page), ..Default::default() });
+        imported = pureoffice_core::docx::import(&saved.bytes, &Default::default()).unwrap();
+        let first = imported.doc.blocks.iter().find_map(|block| match &block.kind {
+            pureoffice_core::model::BlockKind::Section { setup, .. } => Some(setup), _ => None,
+        }).unwrap();
+        assert!(!first.title_page);
+        assert!(first.header_first.as_ref().is_some_and(|story| story.text.contains("INHERITED FIRST HEADER")));
+        assert!(first.footer_first.as_ref().is_some_and(|story| story.text.contains("INHERITED FIRST FOOTER")));
+        for pass in 0..2 {
+            for block in &mut imported.doc.blocks {
+                if let pureoffice_core::model::BlockKind::Section { setup, raw, .. } = &mut block.kind { setup.title_page = true; raw.clear(); }
+            }
+            imported.page.title_page = true;
+            let saved = pureoffice_core::docx::export(&imported.doc, &pureoffice_core::docx::Options { page: Some(&imported.page), ..Default::default() });
+            imported = pureoffice_core::docx::import(&saved.bytes, &Default::default()).unwrap_or_else(|error| panic!("first story save/reimport pass {pass}: {error}"));
+            let pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+            let page = &pages.pages[0];
+            assert!(page.setup.title_page && page.section_first);
+            let (header, footer) = super::super::render::header_footer_lines_for_page(&page.setup, 1, pages.len(), page.section_first).unwrap();
+            assert!(header.join("\n").contains("INHERITED FIRST HEADER"));
+            assert!(footer.join("\n").contains("INHERITED FIRST FOOTER"));
+        }
+    }
+
+    #[test]
+    fn qa_inherited_header_footer_images_are_painted_in_writer_and_pdf() {
+        let imported = pureoffice_core::docx::import(
+            include_bytes!("../../crates/core/tests/fixtures/qa3354134-inherited-image-titlepg.docx"),
+            &Default::default(),
+        ).unwrap();
+        let pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| {
+            layout::para_lines(&block.text.text, style, width)
+        });
+        let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+        let first = &pages.pages[0];
+        let hf = super::super::hf::page_layout(&first.setup, 1, pages.len(), first.section_first, false, false);
+        let placed_hf_images = hf.header.rows.iter().chain(&hf.footer.rows).flat_map(|row| &row.parts)
+            .filter(|part| matches!(&part.content, super::super::hf::Content::Image(_))).count();
+        assert!(placed_hf_images >= 2, "Writer shared layout omitted inherited H/F image placements: {hf:?}");
+        let pdf_items = count_item(&output.pages[0].items, &|item| matches!(item, super::Item::Image { .. }));
+        assert!(pdf_items >= placed_hf_images, "PDF page items omitted H/F image placements: {pdf_items} < {placed_hf_images}");
+        let bytes = pureoffice_core::pdf_portable::render(&output).unwrap();
+        let rendered = pureoffice_pdf::Pdf::open(bytes).unwrap().render(0, 1.).unwrap();
+        let mut without_hf_images = output.clone();
+        let mut remaining = placed_hf_images;
+        without_hf_images.pages[0].items.retain(|item| {
+            if remaining > 0 && matches!(item, super::Item::Image { .. }) { remaining -= 1; false } else { true }
+        });
+        assert_eq!(remaining, 0, "expected H/F placements are top-level PDF image items");
+        let without = pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(&without_hf_images).unwrap()).unwrap().render(0, 1.).unwrap();
+        assert!(differing_pixels(&rendered.rgba, &without.rgba) > 100, "PDF raster is unchanged after removing H/F image items");
+    }
+
+    #[test]
+    fn body_writer_pdf_crop_uses_screen_endpoints_and_keeps_header_insets() {
+        use base64::Engine as _;
+        let grid=[
+            [[0,0,255],[255,0,0],[0,255,0],[255,255,0],[255,0,255]],
+            [[0,255,255],[255,128,0],[255,255,255],[0,0,0],[0,128,128]],
+            [[128,0,128],[128,128,0],[0,128,255],[255,0,128],[128,128,128]],
+            [[64,0,128],[128,255,0],[128,64,0],[90,90,90],[0,0,128]],
+            [[192,192,192],[64,64,64],[0,255,128],[255,128,128],[255,255,255]],
+        ];
+        let data_image=|invert:bool| {
+            let image=image::RgbaImage::from_fn(100,100,|x,y| {
+                let mut color=grid[(y/20) as usize][(x/20) as usize];
+                if invert { color=color.map(|channel|255-channel); }
+                image::Rgba([color[0],color[1],color[2],255])
+            });
+            let mut png=std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image).write_to(&mut png,image::ImageFormat::Png).unwrap();
+            let bytes=png.into_inner();
+            (format!("data:image/png;base64,{}",base64::engine::general_purpose::STANDARD.encode(&bytes)),bytes)
+        };
+        let (body_src,body_bytes)=data_image(false);
+        let (header_src,header_bytes)=data_image(true);
+        let build_for_crop=|crop:Option<[f32;4]>,include_header:bool| {
+            let mut doc=super::Document::default();
+            doc.blocks=vec![super::Block::new(super::BlockKind::Image {
+                src_kind:"src".into(),src:body_src.clone(),width:Some(180.),height:Some(180.),caption:None,crop,wrap:None,
+            },super::RichText::default())];
+            let mut setup=crate::page::PageSetup::default();
+            if include_header {
+                setup.header.images.push(crate::page::HeaderFooterImage {
+                    offset:0,src:header_src.clone(),width:Some(100.),height:Some(100.),crop:Some([0.2,0.1,0.2,0.3]),
+                });
+            }
+            let pages=super::layout::paginate(&doc,&setup,&mut |block,style,width|super::layout::para_lines(&block.text.text,style,width));
+            super::build(&doc,&setup,&pages,&[]).unwrap()
+        };
+        fn raster(doc:&super::PdfDoc)->pureoffice_pdf::Bitmap {
+            pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(doc).unwrap()).unwrap().render(0,1.).unwrap()
+        }
+        fn item_for<'a>(items:&'a [super::Item],source:&[u8])->&'a super::Item {
+            items.iter().find(|item|matches!(item,super::Item::Image {bytes,..} if bytes.as_slice()==source)).unwrap()
+        }
+        fn pixel(bitmap:&pureoffice_pdf::Bitmap,item:&super::Item,u:f32,v:f32)->[u8;3] {
+            let super::Item::Image {x,y,w,h,..}=item else {unreachable!()};
+            let px=((*x+*w*u)*0.75).floor().max(0.) as usize;
+            let py=((*y+*h*v)*0.75).floor().max(0.) as usize;
+            let at=(py*bitmap.width as usize+px)*4;
+            [bitmap.rgba[at],bitmap.rgba[at+1],bitmap.rgba[at+2]]
+        }
+
+        let endpoint_crop=Some([0.2,0.1,0.8,0.7]);
+        let inset_crop=[0.2,0.1,1.-0.8,1.-0.7];
+        let header_crop=[0.2,0.1,0.2,0.3];
+        let output=build_for_crop(endpoint_crop,true);
+        let bitmap=raster(&output);
+        let body=item_for(&output.pages[0].items,&body_bytes);
+        assert_eq!(pixel(&bitmap,body,0.1,0.1),grid[0][1]);
+        assert_eq!(pixel(&bitmap,body,0.9,0.9),grid[3][3]);
+        assert!(matches!(body,super::Item::Image {crop:Some(crop),..} if *crop==inset_crop));
+        let header=item_for(&output.pages[0].items,&header_bytes);
+        assert!(matches!(header,super::Item::Image {crop:Some(crop),..} if *crop==header_crop));
+        assert_eq!(pixel(&bitmap,header,0.1,0.1),grid[0][1].map(|channel|255-channel));
+
+        let full=raster(&build_for_crop(Some([0.,0.,1.,1.]),false));
+        let uncropped=raster(&build_for_crop(None,false));
+        let invalid=raster(&build_for_crop(Some([0.8,0.1,0.2,0.7]),false));
+        let degenerate=raster(&build_for_crop(Some([0.2,0.1,0.2,0.7]),false));
+        assert_eq!(full.rgba,uncropped.rgba);
+        assert_eq!(invalid.rgba,uncropped.rgba);
+        assert_eq!(degenerate.rgba,uncropped.rgba);
+    }
+
+    #[test]
+    fn qa_hf_pdf_evidence_files_from_docx_recovery_and_pdf_inputs() {
+        let Some(directory) = std::env::var_os("PURE_OFFICE_HF_EVIDENCE_DIR").map(std::path::PathBuf::from) else { return; };
+        std::fs::create_dir_all(&directory).unwrap();
+        let save_pdf = |name: &str, bytes: Vec<u8>| {
+            std::fs::write(directory.join(format!("{name}.pdf")), &bytes).unwrap();
+            let parsed = pureoffice_pdf::Pdf::open(bytes).unwrap();
+            let bitmap = parsed.render(0, 1.).unwrap();
+            image::save_buffer(directory.join(format!("{name}-page-1.png")), &bitmap.rgba, bitmap.width, bitmap.height, image::ColorType::Rgba8).unwrap();
+        };
+        let imported = pureoffice_core::docx::import(
+            include_bytes!("../../crates/core/tests/fixtures/qa3354134-inherited-image-titlepg.docx"), &Default::default(),
+        ).unwrap();
+        let pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+        save_pdf("qa-b1-inherited-image-titlepg-output", pureoffice_core::pdf_portable::render(&build(&imported.doc, &imported.page, &pages, &[]).unwrap()).unwrap());
+
+        let recovery_id = "bf1762a4-041b-484d-ad01-c93a4980496a";
+        let recovery_dir = std::env::temp_dir().join(format!("pureoffice-hf-evidence-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&recovery_dir).unwrap();
+        std::fs::write(recovery_dir.join(format!("{recovery_id}.recovery")), include_bytes!("../../crates/core/tests/fixtures/qa3354134-format3-empty-raw.recovery")).unwrap();
+        let snapshot = pureoffice_core::recovery::read(&recovery_dir, recovery_id).unwrap();
+        let recovered = pureoffice_core::recovery::read_writer(&snapshot).unwrap();
+        let _ = std::fs::remove_dir_all(recovery_dir);
+        let pages = layout::paginate(&recovered.doc, &recovered.page, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+        save_pdf("qa-d-format3-empty-raw-recovery-output", pureoffice_core::pdf_portable::render(&build(&recovered.doc, &recovered.page, &pages, &[]).unwrap()).unwrap());
+
+        if let Some(path) = std::env::var_os("PURE_OFFICE_HF_SOURCE_PDF") {
+            let bytes = std::fs::read(path).unwrap();
+            std::fs::write(directory.join("qa-inherited-saved-input.pdf"), &bytes).unwrap();
+            let parsed = pureoffice_pdf::Pdf::open(bytes).unwrap();
+            let bitmap = parsed.render(0, 1.).unwrap();
+            image::save_buffer(directory.join("qa-inherited-saved-input-page-1.png"), &bitmap.rgba, bitmap.width, bitmap.height, image::ColorType::Rgba8).unwrap();
+        }
+    }
+
+    #[test]
+    fn qa_first_section_footnote_continuation_uses_even_header_in_writer_and_pdf() {
+        let imported = pureoffice_core::docx::import(include_bytes!("../../crates/core/tests/fixtures/NEW-footnote-first-section.docx"), &Default::default()).unwrap();
+        let mut bytes = pureoffice_core::docx::export(&imported.doc, &pureoffice_core::docx::Options { page: Some(&imported.page), ..Default::default() }).bytes;
+        for imported in [imported, pureoffice_core::docx::import(&bytes, &Default::default()).unwrap()] {
+            let pages = layout::paginate(&imported.doc, &imported.page, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+            assert!(pages.len() >= 3);
+            for (index, expected) in [(1, "OPEN EVEN"), (2, "OPEN ODD")] {
+                let page = &pages.pages[index];
+                assert_eq!(page.section_id, pages.pages[0].section_id);
+                assert!(page.section_id.is_some());
+                assert!(page.bands.iter().all(|band| band.placements.is_empty()));
+                assert!(!page.section_first, "footnote-only continuation is not a new section first page");
+                assert!(!page.notes.is_empty());
+                let (header, footer) = super::super::render::header_footer_lines_for_page(&page.setup, index + 1, pages.len(), page.section_first).unwrap();
+                assert_eq!(header, vec![format!("{expected} HEADER")]);
+                assert_eq!(footer, vec![format!("{expected} FOOTER")]);
+            }
+            let output = build(&imported.doc, &imported.page, &pages, &[]).unwrap();
+            for renderer in [pdf::render, pureoffice_core::pdf_portable::render] {
+                let parsed = pureoffice_pdf::Pdf::open(renderer(&output).unwrap()).unwrap();
+                for (index, expected, absent) in [(1, "OPEN EVEN", "OPEN ODD"), (2, "OPEN ODD", "OPEN EVEN")] {
+                    let text = parsed.text(index);
+                    assert!(text.contains(&format!("{expected} HEADER")), "page {}: {text}", index + 1);
+                    assert!(text.contains(&format!("{expected} FOOTER")), "page {}: {text}", index + 1);
+                    assert!(!text.contains(absent));
+                }
+            }
+            bytes = pureoffice_core::docx::export(&imported.doc, &pureoffice_core::docx::Options { page: Some(&imported.page), ..Default::default() }).bytes;
+            let reopened = pureoffice_core::docx::import(&bytes, &Default::default()).unwrap();
+            for block in &reopened.doc.blocks {
+                if let crate::model::BlockKind::Section { setup, .. } = &block.kind { assert!(setup.even_odd); }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_section_page_sizes_reach_pdf_media_boxes() {
+        let mut landscape = crate::page::PageSetup::default();
+        landscape.custom_paper_mm = Some((210.01, 297.02));
+        landscape.portrait = false;
+        let mut global = crate::page::PageSetup::default();
+        global.custom_paper_mm = Some((150.12, 220.34));
+        let doc = crate::model::Document {
+            blocks: vec![
+                crate::model::Block::text("Landscape page"),
+                crate::model::Block::new(crate::model::BlockKind::Section { setup: Box::new(landscape), raw: String::new(), source_hf_refs: None }, Default::default()),
+                crate::model::Block::text("Portrait page"),
+            ],
+            ..Default::default()
+        };
+        let pages = layout::paginate(&doc, &global, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+        let output = build(&doc, &global, &pages, &[]).unwrap();
+        assert!(output.pages[0].size.unwrap().0 > output.pages[0].size.unwrap().1);
+        assert!(output.pages.last().unwrap().size.unwrap().0 < output.pages.last().unwrap().size.unwrap().1);
+        let parsed = pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(&output).unwrap()).unwrap();
+        assert!(parsed.pages[0].0 > parsed.pages[0].1);
+        assert!(parsed.pages.last().unwrap().0 < parsed.pages.last().unwrap().1);
+        assert_ne!(parsed.pages[0], *parsed.pages.last().unwrap());
+    }
+
+    #[test]
+    fn continuous_shared_page_pdf_uses_opening_then_later_header() {
+        let mut opening_setup = crate::page::PageSetup::default();
+        opening_setup.header.text = "Opening section header".into();
+        let opening = crate::model::Block::new(
+            crate::model::BlockKind::Section { setup: Box::new(opening_setup), raw: String::new(), source_hf_refs: None },
+            Default::default(),
+        );
+        let mut later_setup = crate::page::PageSetup::default();
+        later_setup.section_start = crate::model::SectionBreak::Continuous;
+        later_setup.header.text = "Later section header".into();
+        let mut blocks = vec![crate::model::Block::text("Opening content"), opening];
+        blocks.extend((0..100).map(|_| crate::model::Block::text("Later content")));
+        let doc = crate::model::Document { blocks, ..Default::default() };
+        let pages = layout::paginate(&doc, &later_setup, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+        assert!(pages.len() >= 2);
+        assert_eq!(pages.pages[0].setup.header.text, "Opening section header");
+        assert_eq!(pages.pages[1].setup.header.text, "Later section header");
+
+        let output = build(&doc, &later_setup, &pages, &[]).unwrap();
+        let parsed = pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(&output).unwrap()).unwrap();
+        assert!(parsed.text(0).contains("Opening section header"));
+        assert!(!parsed.text(0).contains("Later section header"));
+        assert!(parsed.text(1).contains("Later section header"));
+    }
+
+    #[test]
+    fn pdf_selects_effective_odd_even_header_footer_for_custom_geometry() {
+        let mut opening_setup = crate::page::PageSetup::default();
+        opening_setup.header.text = "Opening header".into();
+        opening_setup.footer.page_number = false;
+        let opening = crate::model::Block::new(
+            crate::model::BlockKind::Section { setup: Box::new(opening_setup), raw: String::new(), source_hf_refs: None },
+            Default::default(),
+        );
+        let mut custom_setup = crate::page::PageSetup::default();
+        custom_setup.custom_paper_mm = Some((160., 200.));
+        custom_setup.portrait = false;
+        custom_setup.even_odd = true;
+        custom_setup.header.text = "ODD HEADER".into();
+        custom_setup.header_even.text = "EVEN HEADER".into();
+        custom_setup.footer = crate::page::HeaderFooter { text: "ODD FOOTER".into(), page_number: true, align: "center".into(), ..Default::default() };
+        custom_setup.footer_even = crate::page::HeaderFooter { text: "EVEN FOOTER".into(), page_number: true, align: "center".into(), ..Default::default() };
+        let custom = crate::model::Block::new(
+            crate::model::BlockKind::Section { setup: Box::new(custom_setup), raw: String::new(), source_hf_refs: None },
+            Default::default(),
+        );
+        let mut blocks = vec![crate::model::Block::text("Opening body"), opening];
+        blocks.extend((0..50).map(|_| crate::model::Block::text("Custom section body")));
+        blocks.push(custom);
+        blocks.push(crate::model::Block::text("Global body"));
+        let doc = crate::model::Document { blocks, ..Default::default() };
+        let global = crate::page::PageSetup::default();
+        let pages = layout::paginate(&doc, &global, &mut |block, style, width| layout::para_lines(&block.text.text, style, width));
+        assert!(pages.len() >= 3);
+        assert_eq!(pages.pages[1].setup.custom_paper_mm, Some((160., 200.)));
+        assert!(!pages.pages[1].setup.portrait);
+
+        let output = build(&doc, &global, &pages, &[]).unwrap();
+        let parsed = pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(&output).unwrap()).unwrap();
+        assert_eq!(parsed.pages.len(), pages.len());
+        let even = parsed.text(1);
+        let odd = parsed.text(2);
+        assert!(even.contains("EVEN HEADER") && even.contains("EVEN FOOTER"), "{even}");
+        assert!(!even.contains("ODD HEADER") && !even.contains("ODD FOOTER"), "{even}");
+        assert!(odd.contains("ODD HEADER") && odd.contains("ODD FOOTER"), "{odd}");
+        assert!(!odd.contains("EVEN HEADER") && !odd.contains("EVEN FOOTER"), "{odd}");
+        let (width, height) = pages.pages[1].setup.size_px();
+        assert!((parsed.pages[1].0 - width * 0.75).abs() < 0.1);
+        assert!((parsed.pages[1].1 - height * 0.75).abs() < 0.1);
+    }
 
     #[test]
     fn times_bold_italic_highlight_superscript_advances_after_x_in_both_exporters() {
