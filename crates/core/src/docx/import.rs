@@ -1183,25 +1183,36 @@ fn section_story_refs(section: &El) -> Result<SectionHeaderFooterRefs, &'static 
     Ok(refs)
 }
 
-fn empty_first_section_story(package: &pureoffice_opc::Package, target: &str, kind: &str) -> bool {
+fn section_story_part_supported(package: &pureoffice_opc::Package, target: &str, kind: &str, numbered: bool) -> bool {
     let Some(nodes) = package.text(target).and_then(|xml| parse_dom(&xml).ok()) else { return false };
     let Some(root) = nodes.iter().find_map(Node::el) else { return false };
     let expected = if kind == "header" { "w:hdr" } else { "w:ftr" };
-    root.name == expected && root.namespace_uri == WORD_NS
-        && root.children.iter().filter_map(Node::el).count() == 1
-        && root.children.iter().all(|node| match node {
-            Node::El(paragraph) => paragraph.name == "w:p" && paragraph.namespace_uri == WORD_NS
-                && paragraph.children.iter().all(|node| match node {
-                    Node::El(el) if el.namespace_uri == WORD_NS && el.name == "w:pPr" => true,
-                    Node::El(run) if run.namespace_uri == WORD_NS && run.name == "w:r" => run.children.iter().all(|node| match node {
-                        Node::El(text) => text.name == "w:t" && text.namespace_uri == WORD_NS && text.children.is_empty(),
-                        Node::Text(text) => text.trim().is_empty(),
-                    }),
-                    Node::Text(text) => text.trim().is_empty(),
+    fn valid(parent: &El, numbered: bool) -> bool {
+        let page = |instruction: &str| instruction.trim().eq_ignore_ascii_case("PAGE");
+        parent.children.iter().all(|node| match node {
+            Node::Text(text) => match parent.name.as_str() {
+                "w:instrText" => true,
+                "w:t" if numbered => text.trim().bytes().all(|byte| byte.is_ascii_digit()),
+                "w:t" => text.is_empty(),
+                _ => text.trim().is_empty(),
+            },
+            Node::El(el) if el.namespace_uri == WORD_NS => {
+                (match (parent.name.as_str(), el.name.as_str()) {
+                    ("w:hdr" | "w:ftr", "w:p") | ("w:p", "w:pPr" | "w:r") | ("w:r", "w:t") => true,
+                    ("w:pPr", "w:pStyle" | "w:jc") => el.children.is_empty(),
+                    ("w:r", "w:fldChar") if numbered => el.children.is_empty()
+                        && matches!(el.attr("w:fldCharType"), Some("begin" | "separate" | "end")),
+                    ("w:r", "w:instrText") if numbered => page(&el.text_all()),
+                    ("w:p", "w:fldSimple") if numbered => el.attr("w:instr").is_some_and(page),
+                    ("w:fldSimple", "w:r") if numbered => el.children.iter().all(|node| node.el().is_none_or(|el| el.name == "w:t")),
                     _ => false,
-                }),
-            Node::Text(text) => text.trim().is_empty(),
+                }) && valid(el, numbered)
+            }
+            Node::El(_) => false,
         })
+    }
+    root.name == expected && root.namespace_uri == WORD_NS && root.children.iter().filter_map(Node::el).count() == 1
+        && valid(root, numbered)
 }
 
 fn section_revision(section: &El) -> Result<Option<SectionRevision>, &'static str> {
@@ -1520,8 +1531,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                                 if matches!(index, 2 | 3) { return current.is_none(); }
                                 explicit[index].as_ref().is_none_or(|id| Some(id) == current)
                                     && current.is_none_or(|id| main_rels.iter().any(|rel| &rel.id == id
-                                        && rel.short_kind() == *kind && !rel.external && z.get(&rel.target).is_some()
-                                        && (index < 4 || empty_first_section_story(&z, &rel.target, kind))))
+                                        && rel.short_kind() == *kind && !rel.external
+                                        && section_story_part_supported(&z, &rel.target, kind, index == 1 && new_page.footer.page_number)))
                             });
                             let first_refs_modeled = [(4, &new_page.header_first), (5, &new_page.footer_first)]
                                 .into_iter().all(|(index, story)| story.is_some() == source_hf_refs.as_ref().is_some_and(|refs| refs[index].is_some()));
@@ -4511,6 +4522,22 @@ mod revision_import_preflight_tests {
             let reviewed = sections.next().unwrap();
             assert_eq!(reviewed.portrait, accept);
             assert!(reviewed.footer_first.as_ref().is_some_and(HeaderFooter::is_empty));
+        }
+    }
+
+    #[test]
+    fn section_revision_refuses_default_stories_with_unmodeled_content() {
+        let previous = crate::docx::sect_children(&PageSetup::default());
+        let current = crate::docx::sect_children(&PageSetup { portrait: false, ..Default::default() });
+        let table = r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2500"/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p><w:r><w:t>Keep this table</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let story = format!(r#"<w:ftr xmlns:w="{WORD_NS}"><w:p/>{table}</w:ftr>"#);
+        let footer = r#"<w:footerReference w:type="default" r:id="rId1"/>"#;
+        for inherited in [false, true] {
+            let preceding = if inherited { format!("<w:p><w:pPr><w:sectPr>{footer}{previous}</w:sectPr></w:pPr></w:p>") } else { String::new() };
+            let explicit = if inherited { "" } else { footer };
+            let body = format!(r#"{preceding}<w:p><w:pPr><w:sectPr>{explicit}{current}<w:sectPrChange w:id="91"><w:sectPr>{previous}</w:sectPr></w:sectPrChange></w:sectPr></w:pPr></w:p>"#);
+            let file = related_docx("word/document.xml", &wml(&body), &[("footer", "word/footer1.xml", &story)]);
+            assert!(matches!(import(&file, &ImportOptions::default()), Err(ImportError::Unsupported(_))));
         }
     }
 
