@@ -1113,6 +1113,9 @@ fn validate_row_revision_table(table: &El) -> Result<bool, ImportError> {
             kind = Some(revision.kind);
         }
         for cell in row.els("w:tc") {
+            if cell.children.iter().filter_map(Node::el).any(|child| !matches!(child.name.as_str(), "w:tcPr" | "w:p" | "w:tbl")) {
+                return Err(fail("table row revisions do not support cell content outside direct paragraphs and nested tables"));
+            }
             if cell.els("w:tcPr").count() > 1 { return Err(fail("table row revisions do not support duplicate cell properties")); }
             if cell.el("w:tcPr").is_some_and(|props| ["w:gridSpan", "w:vMerge", "w:hMerge"].iter().any(|name| props.el(name).is_some())) {
                 return Err(fail("table row revisions do not support merged cells"));
@@ -4014,6 +4017,19 @@ mod revision_import_preflight_tests {
 
     fn revision_table(rows: &str) -> String {
         format!("<w:tbl><w:tblGrid><w:gridCol w:w=\"1500\"/></w:tblGrid>{rows}</w:tbl>")
+    }
+
+    #[test]
+    fn table_row_revision_refuses_unread_cell_content() {
+        let wrapped = |row: String| row.replace("<w:p>", "<w:sdt><w:sdtContent><w:p>")
+            .replace("</w:p>", "</w:p></w:sdtContent></w:sdt>");
+        for wrap_marked in [false, true] {
+            let baseline = revision_row("", "baseline");
+            let marked = revision_row("<w:ins w:id=\"42\"/>", "inserted");
+            let rows = if wrap_marked { baseline + &wrapped(marked) } else { wrapped(baseline) + &marked };
+            let result = import(&raw_docx(&wml(&revision_table(&rows))), &ImportOptions::default());
+            assert!(result.is_err(), "revised table imported despite silently dropping wrapped cell text");
+        }
     }
 
     #[test]
