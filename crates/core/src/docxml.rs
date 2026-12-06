@@ -105,8 +105,7 @@ pub fn parse(xml: &str) -> Result<Document> {
                 | "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" | "colgroup" | "col"
                 | "br" | "b" | "strong" | "em" | "i" | "u" | "del" | "s" | "code" | "a" | "span" | "button"
             ) { continue; }
-            let marked = ["row-change", "row-id", "row-author", "row-date"].iter().any(|name| element.attr(name).is_some());
-            if marked && (name != "tr" || !accepts_rows) {
+            if has_row_revision_attributes(element) && (name != "tr" || !accepts_rows) {
                 anyhow::bail!("orphan table row revision metadata");
             }
             let rows = name == "table" || accepts_rows && matches!(name, "thead" | "tbody" | "tfoot");
@@ -756,17 +755,23 @@ fn parse_table(e: &Element) -> Result<Table> {
     let mut rows: Vec<Vec<TableCell>> = vec![];
     let mut row_revisions = vec![];
     let mut header_rows;
-    fn rows_of<'a>(e: &'a Element, out: &mut Vec<(&'a Element, bool)>, head: bool) {
+    fn contains_revised_row(e: &Element) -> bool {
+        (e.name == "tr" && has_row_revision_attributes(e))
+            || e.children.iter().any(|n| matches!(n, Node::El(child) if contains_revised_row(child)))
+    }
+    fn rows_of<'a>(e: &'a Element, out: &mut Vec<(&'a Element, bool)>, head: bool) -> Result<()> {
         for n in &e.children {
             if let Node::El(c) = n {
                 match c.name.as_str() {
-                    "thead" => rows_of(c, out, true),
-                    "tbody" | "tfoot" => rows_of(c, out, false),
+                    "thead" => rows_of(c, out, true)?,
+                    "tbody" | "tfoot" => rows_of(c, out, false)?,
                     "tr" => out.push((c, head)),
+                    _ if contains_revised_row(c) => anyhow::bail!("table row revision is wrapped in unsupported markup"),
                     _ => {}
                 }
             }
         }
+        Ok(())
     }
     for n in &e.children {
         if let Node::El(c) = n
@@ -786,7 +791,7 @@ fn parse_table(e: &Element) -> Result<Table> {
         }
     }
     let mut trs = vec![];
-    rows_of(e, &mut trs, false);
+    rows_of(e, &mut trs, false)?;
     // Place cells by HTML occupancy: each cell takes the next free slot of
     // its row; the slots its spans cover become `TableCell::covered`.
     let mut taken: Vec<Vec<bool>> = vec![];
@@ -876,10 +881,13 @@ fn parse_table(e: &Element) -> Result<Table> {
     Ok(t)
 }
 
+fn has_row_revision_attributes(e: &Element) -> bool {
+    ["row-change", "row-id", "row-author", "row-date"].iter().any(|name| e.attr(name).is_some())
+}
+
 fn parse_row_revision(e: &Element) -> Result<Option<Tracked>> {
-    let has_metadata = ["row-id", "row-author", "row-date"].iter().any(|name| e.attr(name).is_some());
     let Some(kind) = e.attr("row-change") else {
-        if has_metadata { anyhow::bail!("table row revision metadata lacks a change kind"); }
+        if has_row_revision_attributes(e) { anyhow::bail!("table row revision metadata lacks a change kind"); }
         return Ok(None);
     };
     let kind = match kind {
@@ -908,6 +916,23 @@ mod row_revision_tests {
         assert!(saved.contains(raw), "{saved}");
         assert!(saved.contains(inline), "{saved}");
         assert!(parse(&saved).is_ok());
+    }
+
+    #[test]
+    fn table_row_revision_attributes_refuse_rows_hidden_by_wrappers() {
+        let baseline = "<tr><td><p>baseline</p></td></tr>";
+        let tracked = r#"<tr row-change="del" row-id="42"><td><p>retained</p></td></tr>"#;
+        for xml in [
+            format!("<table>{baseline}<plugin-rows>{tracked}</plugin-rows></table>"),
+            format!("<table><tbody>{baseline}<plugin-rows>{tracked}</plugin-rows></tbody></table>"),
+        ] {
+            assert!(parse(&xml).is_err(), "wrapped tracked row would be lost: {xml}");
+        }
+        let opaque = format!("<plugin-preview>{tracked}</plugin-preview>");
+        let cell = format!("<table><tr><td>{opaque}</td></tr></table>");
+        for xml in [opaque.clone(), cell] {
+            assert!(serialize(&parse(&xml).unwrap()).contains(&opaque));
+        }
     }
 
     #[test]
