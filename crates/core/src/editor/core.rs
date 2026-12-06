@@ -806,7 +806,7 @@ impl Core {
     }
 
     pub fn insert_header_footer_text_for(&mut self, section: Option<BlockId>, slot: HeaderFooterSlot, text: &str) -> bool {
-        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::HeaderFooter); return false; }
+        if self.guard_header_footer_edit(section) { return false; }
         if text.is_empty() || self.header_footer_text_for(section, slot).is_none() { return false; }
         self.checkpoint(EditKind::HeaderFooterInsert(slot, section));
         self.header_footer_for_mut(section, slot).unwrap().text.push_str(text);
@@ -818,7 +818,7 @@ impl Core {
     }
 
     pub fn delete_header_footer_text_for(&mut self, section: Option<BlockId>, slot: HeaderFooterSlot) -> bool {
-        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::HeaderFooter); return false; }
+        if self.guard_header_footer_edit(section) { return false; }
         if self.header_footer_text_for(section, slot).is_none_or(str::is_empty) { return false; }
         self.checkpoint(EditKind::HeaderFooterDelete(slot, section));
         let hf = self.header_footer_for_mut(section, slot).unwrap();
@@ -845,7 +845,7 @@ impl Core {
     }
 
     pub fn set_header_footer_text_for(&mut self, section: Option<BlockId>, slot: HeaderFooterSlot, text: &str) -> bool {
-        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::HeaderFooter); return false; }
+        if self.guard_header_footer_edit(section) { return false; }
         if self.header_footer_text_for(section, slot).is_none_or(|current| current == text) { return false; }
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
@@ -853,6 +853,14 @@ impl Core {
         hf.text = text.to_string();
         for image in &mut hf.images { image.offset = image.offset.min(hf.text.len()); }
         true
+    }
+
+    fn guard_header_footer_edit(&mut self, section: Option<BlockId>) -> bool {
+        if self.doc.tracking.enabled || section.and_then(|id| self.block(id)).is_some_and(|block| block.section_revision.is_some()) {
+            self.reject_track_edit(TrackEditError::HeaderFooter);
+            return true;
+        }
+        false
     }
 
     fn header_footer_for_mut(&mut self, section: Option<BlockId>, slot: HeaderFooterSlot) -> Option<&mut crate::page::HeaderFooter> {
@@ -2080,10 +2088,9 @@ impl Core {
                     revision.metadata.id == id && position.is_none_or(|position| position == Pos::new(block.id, 0)))).map(|block| block.id).collect();
                 for owner in owners {
                     if let Some(block) = self.block_mut(owner) && let Some(revision) = block.section_revision.take() {
-                        if !accept && let BlockKind::Section { setup, raw, source_hf_refs } = &mut block.kind {
+                        if !accept && let BlockKind::Section { setup, raw, .. } = &mut block.kind {
                             *setup = revision.previous;
                             *raw = revision.raw;
-                            if let Some(refs) = source_hf_refs { refs.fill(None); }
                         }
                         changed = true;
                     }
@@ -2469,11 +2476,13 @@ impl Core {
         let Some(current) = self.section_setup(id) else { return false };
         if current == setup { return false; }
         let block = self.block(id).unwrap();
-        let BlockKind::Section { raw, .. } = &block.kind else { return false };
+        let BlockKind::Section { raw, source_hf_refs, .. } = &block.kind else { return false };
         let mut revision = block.section_revision.clone();
         if self.doc.tracking.enabled {
             if self.path(id).is_none_or(|path| path.len() != 1) || !crate::docx::section_prior_supported(&current, raw)
                 || !crate::docx::section_setup_supported(&setup)
+                || current.header != setup.header || current.footer != setup.footer
+                || source_hf_refs.as_ref().is_some_and(|refs| refs.iter().any(Option::is_some))
                 || revision.as_ref().is_some_and(|revision| revision.metadata.author != self.doc.tracking.author)
             { self.reject_track_edit(TrackEditError::Formatting); return false; }
             if revision.is_none() {
@@ -2486,10 +2495,9 @@ impl Core {
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         let block = self.block_mut(id).unwrap();
-        let BlockKind::Section { setup: current, raw, source_hf_refs } = &mut block.kind else { unreachable!() };
+        let BlockKind::Section { setup: current, raw, .. } = &mut block.kind else { unreachable!() };
         if revision.as_ref().is_some_and(|revision| *revision.previous == setup) {
             *raw = revision.take().unwrap().raw;
-            if let Some(refs) = source_hf_refs { refs.fill(None); }
         } else { raw.clear(); }
         **current = setup;
         block.section_revision = revision;
@@ -5695,10 +5703,10 @@ mod tests {
         let mut source=String::with_capacity(2048);source.push_str("data:image/png;base64,");source.extend(std::iter::repeat_n('a',1900));
         setup.header_first=Some(crate::page::HeaderFooter {images:vec![crate::page::HeaderFooterImage {offset:0,src:source,width:None,height:None,crop:None}],..Default::default()});
         let doc=Document::default();let core=Core::with_page_state(doc.clone(),setup);
-        let bytes=Snapshot::new(doc.clone(),core.sel,None,core.page_state.clone()).bytes;
+        let bytes=Snapshot::new(doc.clone(),core.sel,None,core.page_state.clone(),None).bytes;
         let mut history=std::collections::VecDeque::new();
         for _ in 0..=UNDO_MIN_STEPS {
-            history.push_back(std::sync::Arc::new(Snapshot::new(doc.clone(),core.sel,None,core.page_state.clone())));
+            history.push_back(std::sync::Arc::new(Snapshot::new(doc.clone(),core.sel,None,core.page_state.clone(),None)));
         }
         assert!(history.iter().all(|snapshot|snapshot.bytes==bytes));
         trim_undo_history(&mut history,UNDO_STEPS,bytes*UNDO_MIN_STEPS,UNDO_MIN_STEPS);
@@ -5825,6 +5833,21 @@ mod tests {
     }
 
     #[test]
+    fn pending_section_revision_blocks_story_edits_when_tracking_is_off() {
+        let section = Block::new(BlockKind::Section { setup: Box::default(), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let id = section.id;
+        let mut core = Core::new(Document { blocks: vec![section], tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        assert!(core.set_section_page(id, PageSetup { portrait: false, ..Default::default() }));
+        core.set_tracking(false, "Ada");
+        let before = core.doc.clone();
+        assert!(!core.insert_header_footer_text_for(Some(id), HeaderFooterSlot::Footer, "footer"));
+        assert_eq!(core.take_track_error(), Some(TrackEditError::HeaderFooter));
+        assert_eq!(core.doc, before);
+        assert!(core.review_at(Pos::new(id, 0), false));
+        assert!(core.insert_header_footer_text_for(Some(id), HeaderFooterSlot::Footer, "footer"));
+    }
+
+    #[test]
     fn tracked_section_revision_after_docxml_reload_accepts_rounded_twip_margins() {
         for raw in [String::new(), format!("<w:sectPr>{}</w:sectPr>", crate::docx::sect_children(&PageSetup::default()))] {
             let section = Block::new(BlockKind::Section { setup: Box::default(), raw: raw.clone(), source_hf_refs: None }, RichText::default());
@@ -5913,7 +5936,7 @@ mod tests {
         }
         assert!(core.insert_section_break(PageSetup::default()).is_none());
         core.delete_block(id); assert_eq!(core.doc, initial);
-        assert!(!core.set_page_state(PageSetup { portrait: false, ..Default::default() }, None));
+        assert!(!core.set_page_state(PageSetup { portrait: false, ..Default::default() }));
         core.next_track_id = u64::MAX as u128 + 1;
         assert!(!core.set_section_page(id, PageSetup { portrait: false, ..Default::default() }));
         assert_eq!(core.take_track_error(), Some(TrackEditError::IdExhausted));
@@ -6835,14 +6858,14 @@ mod tests {
         let id = c.doc.blocks[0].id;
         c.sel = Selection::caret(Pos::new(id, 1));
         c.insert_text("B");
-        c.enter();
-        assert_eq!(c.take_track_error(), Some(TrackEditError::ParagraphBoundary));
+        assert!(c.insert_section_break(PageSetup::default()).is_none());
+        assert_eq!(c.track_error, Some(TrackEditError::Structure));
         assert!(c.undo());
         assert_eq!(c.take_track_error(), None);
         assert!(c.dirty);
         assert_eq!(c.text_of(id).unwrap().text, "A");
-        c.enter();
-        assert_eq!(c.take_track_error(), Some(TrackEditError::ParagraphBoundary));
+        assert!(c.insert_section_break(PageSetup::default()).is_none());
+        assert_eq!(c.track_error, Some(TrackEditError::Structure));
         assert!(c.redo());
         assert_eq!(c.take_track_error(), None);
         assert!(c.dirty);

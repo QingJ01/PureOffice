@@ -653,6 +653,10 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
     block.paragraph_mark = parse_tracked_attrs(e, "pmark");
     block.paragraph_format_revision = parse_paragraph_format_revision(e);
     block.section_revision = parse_section_revision(e)?;
+    if let Some(revision) = &block.section_revision
+        && let BlockKind::Section { setup, .. } = &block.kind
+        && (!crate::docx::section_revision_stories_supported(setup) || setup.header != revision.previous.header || setup.footer != revision.previous.footer)
+    { anyhow::bail!("section history changes header or footer stories"); }
     block.move_revision = parse_move_revision(e)?;
     out.push(block);
     Ok(())

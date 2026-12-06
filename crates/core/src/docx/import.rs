@@ -1162,7 +1162,23 @@ pub(crate) fn section_current_supported(raw: &str) -> bool {
         && root.children.iter().all(|node| !matches!(node, Node::Text(text) if !text.trim().is_empty()))
 }
 
-fn section_revision(section: &El) -> Result<Option<SectionRevision>, &'static str> {
+fn section_story_refs(section: &El) -> Result<[Option<String>; 2], &'static str> {
+    let mut refs = [None, None];
+    for reference in section.children.iter().filter_map(Node::el) {
+        let (index, expected) = match reference.name.rsplit(':').next() {
+            Some("headerReference") => (0, "w:headerReference"),
+            Some("footerReference") => (1, "w:footerReference"),
+            _ => continue,
+        };
+        if refs[index].is_some() || reference.name != expected || reference.namespace_uri != WORD_NS
+            || reference.attr("w:type") != Some("default") || reference.attrs.len() != 2 || !reference.children.is_empty()
+        { return Err("unsupported section story references"); }
+        refs[index] = Some(reference.attr("r:id").ok_or("invalid section story reference")?.to_owned());
+    }
+    Ok(refs)
+}
+
+fn section_revision(section: &El) -> Result<Option<(SectionRevision, [Option<String>; 2])>, &'static str> {
     let changes: Vec<_> = section.els("w:sectPrChange").collect();
     if changes.is_empty() { return Ok(None); }
     if changes.len() != 1 { return Err("duplicate section histories"); }
@@ -1171,9 +1187,12 @@ fn section_revision(section: &El) -> Result<Option<SectionRevision>, &'static st
     if previous.len() != 1 || previous[0].name != "w:sectPr" || previous[0].namespace_uri != WORD_NS
         || change.children.iter().any(|node| matches!(node, Node::Text(text) if !text.trim().is_empty()))
     { return Err("section history requires one previous section property set"); }
-    let raw = serialize_el(previous[0]);
+    let mut prior = previous[0].clone();
+    let refs = section_story_refs(&prior)?;
+    prior.children.retain(|node| node.el().is_none_or(|element| !matches!(element.name.as_str(), "w:headerReference" | "w:footerReference")));
+    let raw = serialize_el(&prior);
     let setup = strict_section_setup(&raw).ok_or("previous section properties are not exactly modeled")?;
-    Ok(Some(SectionRevision { metadata: RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() }, previous: Box::new(setup), raw }))
+    Ok(Some((SectionRevision { metadata: RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() }, previous: Box::new(setup), raw }, refs)))
 }
 
 fn validate_row_revision_table(table: &El) -> Result<bool, ImportError> {
@@ -1464,12 +1483,30 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                 paragraph.move_revision = move_paragraphs.next().flatten();
                 items.push(Item::Para(paragraph));
                 if let Some(sp) = el.el("w:pPr").and_then(|p| p.el("w:sectPr")) {
-                    page = imp.sect_pr(sp, &z, &main)?;
+                    let new_page = imp.sect_pr(sp, &z, &main)?;
                     // The body's trailing sectPr is the final `page`; earlier
                     // ones keep their raw XML both as API and as blocks.
-                    let source_hf_refs = source_sections.get(imp.extra_sections.len()).map(|(_, refs)| Box::new(refs.clone()));
+                    let section_index = imp.extra_sections.len();
+                    let source_hf_refs = source_sections.get(section_index).map(|(_, refs)| Box::new(refs.clone()));
                     imp.extra_sections.push(serialize_el(sp));
-                    let revision = section_revision(sp).map_err(|reason| revision_unsupported(&main, reason))?;
+                    let revision = section_revision(sp).map_err(|reason| revision_unsupported(&main, reason))?
+                        .map(|(mut revision, previous_refs)| {
+                            let inherited = section_index.checked_sub(1).and_then(|index| source_sections.get(index));
+                            let explicit = section_story_refs(sp).map_err(|reason| revision_unsupported(&main, reason))?;
+                            let same_stories = (0..6).all(|index| {
+                                let current = source_hf_refs.as_ref().and_then(|refs| refs[index].as_ref());
+                                if index >= 2 { return current.is_none(); }
+                                let previous = previous_refs[index].as_ref().or_else(|| inherited.and_then(|(_, refs)| refs[index].as_ref()));
+                                previous == current && explicit[index].as_ref().is_none_or(|id| Some(id) == current)
+                            });
+                            if !same_stories || !super::section_revision_stories_supported(&new_page) {
+                                return Err(revision_unsupported(&main, "section history changes header or footer stories"));
+                            }
+                            revision.previous.header = new_page.header.clone();
+                            revision.previous.footer = new_page.footer.clone();
+                            Ok(revision)
+                        }).transpose()?;
+                    page = new_page;
                     let mut current = sp.clone();
                     current.children.retain(|node| node.el().is_none_or(|element| element.name != "w:sectPrChange"));
                     items.push(Item::Section { raw: serialize_el(&current), setup: page.clone(), source_hf_refs, revision });
@@ -4248,6 +4285,7 @@ mod revision_import_preflight_tests {
             let BlockKind::Section { raw: old_raw, .. } = &core.block(section).unwrap().kind else { panic!() };
             let old_raw = old_raw.clone();
             core.set_tracking(true, "Ada");
+            let setup = core.section_setup(section).unwrap();
             let changed = PageSetup { portrait: false, ..setup.clone() };
             assert!(core.set_section_page(section, changed.clone()));
             if opaque_current {
@@ -4260,7 +4298,10 @@ mod revision_import_preflight_tests {
                 bytes = export_preserving(&core.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap().bytes;
                 core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
                 let block = core.doc.blocks.iter().find(|block| block.section_revision.is_some()).unwrap();
-                assert_eq!(block.section_revision, Some(marker.clone()));
+                let observed = block.section_revision.as_ref().unwrap();
+                assert_eq!(observed.metadata, marker.metadata);
+                assert_eq!(observed.previous.sect_pr(), marker.previous.sect_pr());
+                assert_eq!(observed.previous.footer.page_number, marker.previous.footer.page_number);
                 let BlockKind::Section { raw, .. } = &block.kind else { panic!() };
                 assert_eq!(raw.contains("continuous"), opaque_current);
                 assert!(!raw.contains("sectPrChange"));
@@ -4269,7 +4310,9 @@ mod revision_import_preflight_tests {
             let block = core.doc.blocks.iter().find(|block| matches!(block.kind, BlockKind::Section { .. })).unwrap();
             let BlockKind::Section { setup: actual, raw, .. } = &block.kind else { panic!() };
             let accepted = PageSetup { section_start: if opaque_current { SectionBreak::Continuous } else { changed.section_start }, ..changed };
-            assert_eq!(**actual, if accept { accepted } else { setup });
+            assert_eq!(actual.sect_pr(), if accept { accepted.sect_pr() } else { setup.sect_pr() });
+            assert_eq!(actual.section_start, if accept { accepted.section_start } else { setup.section_start });
+            assert_eq!(actual.footer.page_number, setup.footer.page_number);
             if !accept { assert_eq!(*raw, old_raw); }
             assert!(!core.has_tracked());
             assert!(core.undo()); assert!(core.has_tracked());
@@ -4377,10 +4420,25 @@ mod revision_import_preflight_tests {
         let mut bytes = export(&doc, &Options::default()).bytes;
         for _ in 0..2 {
             let doc = import(&bytes, &ImportOptions::default()).unwrap().doc;
+            let doc = crate::docxml::parse(&crate::docxml::serialize(&doc)).unwrap();
             let section = doc.blocks.iter().find_map(|block| block.section_revision.as_ref()).unwrap();
-            assert_eq!(*section.previous, previous);
+            assert_eq!(section.previous.sect_pr(), previous.sect_pr());
+            assert!(section.previous.footer.page_number);
             bytes = export(&doc, &Options::default()).bytes;
         }
+    }
+
+    #[test]
+    fn section_revision_refuses_to_change_footer_relationships() {
+        let footer = format!("<w:ftr xmlns:w=\"{WORD_NS}\"><w:p/></w:ftr>");
+        let previous = crate::docx::sect_children(&PageSetup::default());
+        let current = crate::docx::sect_children(&PageSetup { portrait: false, ..Default::default() });
+        let make = |previous_id| {
+            let body = format!(r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId1"/>{current}<w:sectPrChange w:id="91"><w:sectPr><w:footerReference w:type="default" r:id="{previous_id}"/>{previous}</w:sectPr></w:sectPrChange></w:sectPr></w:pPr></w:p>"#);
+            related_docx("word/document.xml", &wml(&body), &[("footer", "word/footer1.xml", &footer), ("footer", "word/footer2.xml", &footer)])
+        };
+        assert!(import(&make("rId1"), &ImportOptions::default()).is_ok());
+        assert!(matches!(import(&make("rId2"), &ImportOptions::default()), Err(ImportError::Unsupported(_))));
     }
 
     #[test]
@@ -5522,7 +5580,12 @@ mod revision_import_preflight_tests {
         for sentinel in ["S1-START", "REVISION-PARAGRAPH-START", "REVISION-PARAGRAPH-END", "FORMAT-SENTINEL", "STRUCTURE-SENTINEL", "S1-SECTION-END", "S2-START", "WORDART-SENTINEL", "S2-END"] {
             assert!(all_text.contains(sentinel), "missing sentinel {sentinel}");
         }
-        assert!(imported.warnings.iter().any(|warning| warning.contains("未识别的纸张")));
+        let section = original.blocks.iter().find_map(|block| match &block.kind {
+            BlockKind::Section { setup, .. } => Some(setup),
+            _ => None,
+        }).unwrap();
+        assert!(section.custom_paper_mm.is_some());
+        assert_eq!((section.sect_pr().pg_w, section.sect_pr().pg_h), (10205, 13606));
 
         for (kind, id, accept) in [
             (ReviewKind::RunFormat, "7201", true),

@@ -461,7 +461,7 @@ impl DocxWriter<'_> {
     /// A `Section` block → `w:p` with `w:pPr/w:sectPr`: the section that
     /// ends here. `raw` (the imported sectPr verbatim, until the page
     /// dialog edits it) is retained with its source package.
-    fn section_break(&mut self, raw: &str, setup: &crate::page::PageSetup, source_hf_refs: Option<&SectionHeaderFooterRefs>) -> String {
+    fn section_break(&mut self, raw: &str, setup: &PageSetup, source_hf_refs: Option<&SectionHeaderFooterRefs>, revision: Option<&SectionRevision>) -> String {
         let refs = self.header_footer_refs(setup, raw, source_hf_refs);
         let mut section = String::from("<w:sectPr");
         if let Some(root) = pureoffice_opc::xml::parse(raw) {
@@ -475,6 +475,17 @@ impl DocxWriter<'_> {
             section.push('>');
             section.push_str(&refs);
             section.push_str(&sect_children(setup));
+        }
+        if let Some(revision) = revision {
+            let mut previous = if revision.raw.is_empty() { format!("<w:sectPr>{}</w:sectPr>", sect_children(&revision.previous)) } else { revision.raw.clone() };
+            for (index, (kind, slot)) in HEADER_FOOTER_SLOTS.into_iter().take(2).enumerate().rev() {
+                if let Some(id) = &self.effective_header_footer_refs[index] {
+                    let reference = format!("<w:{kind}Reference w:type=\"{slot}\" r:id=\"{}\"/>", xml(id));
+                    previous = section_with_first_child(&previous, &reference);
+                }
+            }
+            let metadata = Tracked { kind: TrackKind::Ins, id: revision.metadata.id.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone() };
+            write!(section, "<w:sectPrChange{}>{previous}</w:sectPrChange>", revision_attrs(&metadata)).unwrap();
         }
         section.push_str("</w:sectPr>");
         format!("<w:p><w:pPr>{section}</w:pPr></w:p>")
@@ -849,14 +860,7 @@ impl DocxWriter<'_> {
                 }
                 BlockKind::Section { setup, raw, source_hf_refs } => {
                     seq = None;
-                    if let Some(revision) = &b.section_revision {
-                        let current = if raw.is_empty() { format!("<w:sectPr>{}</w:sectPr>", sect_children(setup)) } else { raw.clone() };
-                        let previous = if revision.raw.is_empty() { format!("<w:sectPr>{}</w:sectPr>", sect_children(&revision.previous)) } else { revision.raw.clone() };
-                        let metadata = Tracked { kind: TrackKind::Ins, id: revision.metadata.id.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone() };
-                        let history = format!("<w:sectPrChange{}>{previous}</w:sectPrChange>", revision_attrs(&metadata));
-                        let raw = section_with_history(&current, &history);
-                        out.push_str(&self.section_break(&raw, setup, source_hf_refs.as_deref()));
-                    } else { out.push_str(&self.section_break(raw, setup, source_hf_refs.as_deref())); }
+                    out.push_str(&self.section_break(raw, setup, source_hf_refs.as_deref(), b.section_revision.as_ref()));
                 }
                 BlockKind::TextBox(t) => {
                     seq = None;
@@ -1700,33 +1704,34 @@ pub(crate) fn sect_children(page: &crate::page::PageSetup) -> String {
 }
 
 pub(crate) fn section_setup_supported(setup: &crate::page::PageSetup) -> bool {
-    let expected = crate::page::PageSetup { paper: setup.paper, portrait: setup.portrait, margins: setup.margins, title_page: setup.title_page, ..Default::default() };
     let margins = setup.margins;
     let values = [margins.top, margins.bottom, margins.left, margins.right, margins.header, margins.footer];
     let sect = setup.sect_pr();
-    *setup == expected && values.iter().all(|v| v.is_finite() && *v >= 0. && *v <= 2112.
+    setup.custom_paper_mm.is_none() && setup.section_start.is_next_page() && section_revision_stories_supported(setup)
+        && values.iter().all(|v| v.is_finite() && *v >= 0. && *v <= 2112.
         && (crate::page::twips_to_px(crate::page::px_to_twips(*v)) - *v).abs() < 0.001)
         && sect.left + sect.right < sect.pg_w && sect.top + sect.bottom < sect.pg_h
+}
+
+pub(crate) fn section_revision_stories_supported(setup: &PageSetup) -> bool {
+    use crate::page::HeaderFooter;
+    let empty = |story: &HeaderFooter| *story == HeaderFooter::default() || *story == HeaderFooter::centered(false);
+    !setup.even_odd && empty(&setup.header) && setup.header_even == HeaderFooter::default()
+        && setup.footer_even == HeaderFooter::default() && setup.header_first.is_none() && setup.footer_first.is_none()
+        && (empty(&setup.footer) || setup.footer == HeaderFooter::centered(true))
 }
 
 pub(crate) fn section_prior_supported(setup: &crate::page::PageSetup, raw: &str) -> bool {
     section_setup_supported(setup) && (raw.is_empty() || import::strict_section_setup(raw).is_some_and(|previous| sect_children(&previous) == sect_children(setup)))
 }
 
-fn section_with_history(raw: &str, history: &str) -> String {
+fn section_with_first_child(raw: &str, child: &str) -> String {
     let mut reader = quick_xml::Reader::from_str(raw);
-    let mut depth = 0;
     loop {
-        let start = reader.buffer_position() as usize;
         match reader.read_event().expect("validated section XML") {
-            quick_xml::events::Event::Start(_) => depth += 1,
-            quick_xml::events::Event::End(_) => {
-                depth -= 1;
-                if depth == 0 { return format!("{}{history}{}", &raw[..start], &raw[start..]); }
-            }
-            quick_xml::events::Event::Empty(_) if depth == 0 => {
+            quick_xml::events::Event::Start(_) => {
                 let end = reader.buffer_position() as usize;
-                return format!("{}>{history}</w:sectPr>{}", &raw[..end - 2], &raw[end..]);
+                return format!("{}{child}{}", &raw[..end], &raw[end..]);
             }
             quick_xml::events::Event::Eof => panic!("missing validated section root"),
             _ => {}

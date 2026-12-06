@@ -431,6 +431,7 @@ impl Store {
         let index = load_json(&root.join("index.json"), "文档索引", &mut warnings);
         let trash = load_json(&root.join("trash").join("index.json"), "回收站索引", &mut warnings);
         let mut store = Store { file_changes: vec![], root, index, trash, warnings, loaded: Default::default(), parsed: HashMap::new() };
+        store.migrate_folders()?;
         if let Ok(entries) = std::fs::read_dir(store.recovery_dir()) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -448,9 +449,6 @@ impl Store {
                 });
             }
         }
-        store.migrate_folders()?;
-        let _lock = store.begin_write()?;
-        write_atomic(&store.root.join("format.json"), &serde_json::to_vec_pretty(&FormatMarker { format: FORMAT })?)?;
         Ok(store)
     }
 
