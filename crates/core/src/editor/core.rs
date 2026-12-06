@@ -2145,10 +2145,16 @@ impl Core {
             && let Some(end) = self.unit_index(&units, range_end.block)
             && let Some(selected) = units.get(start..=end)
         {
+            let crosses_blank_row = start_len == 0 && range_start.offset == 0
+                && self.row_review_target_at(range_start.block).is_some_and(|row| {
+                    row.position == range_start && selected.get(1).is_some_and(|next| {
+                        self.row_review_target_at(next.id).is_none_or(|other| other.position != row.position)
+                    })
+                });
             let mut seen = HashSet::default();
             structural.extend(selected.iter()
                 .filter(|unit| unit.scope.is_some() && (start == end || !unit.text
-                    || (unit.id != range_start.block || whole_body || range_start.offset < start_len)
+                    || (unit.id != range_start.block || whole_body || crosses_blank_row || range_start.offset < start_len)
                         && (unit.id != range_end.block || whole_body || range_end.offset > 0)))
                 .filter_map(|unit| self.row_review_target_at(unit.id))
                 .filter(|target| seen.insert(target.position.block)));
