@@ -2168,8 +2168,12 @@ impl Core {
                 .filter_map(|unit| self.row_review_target_at(unit.id))
                 .filter(|target| seen.insert(target.position.block)));
         }
+        let mut column_targets = Vec::new();
+        super::column_ops::targets(&self.doc.blocks, &mut column_targets);
         let mut column_groups = HashSet::default();
-        structural.retain(|target| target.kind != ReviewKind::TableColumn || column_groups.insert(target.id.clone()));
+        structural.extend(column_targets.into_iter().filter(|target| {
+            self.range_in(target.position.block, &units).is_some() && column_groups.insert(target.id.clone())
+        }));
         structural.sort_by_key(|target| match target.kind { ReviewKind::ParagraphFormat => 0, ReviewKind::ParagraphMark => 1, _ => 2 });
         for target in structural { if self.review_target(&target, accept) { n += 1; } }
         let reviewed_selection = self.sel;
