@@ -1188,7 +1188,6 @@ fn section_story_part_supported(package: &pureoffice_opc::Package, target: &str,
     let Some(root) = nodes.iter().find_map(Node::el) else { return false };
     let expected = if kind == "header" { "w:hdr" } else { "w:ftr" };
     fn valid(parent: &El, numbered: bool) -> bool {
-        let page = |instruction: &str| instruction.trim().eq_ignore_ascii_case("PAGE");
         parent.children.iter().all(|node| match node {
             Node::Text(text) => match parent.name.as_str() {
                 "w:instrText" => true,
@@ -1200,10 +1199,8 @@ fn section_story_part_supported(package: &pureoffice_opc::Package, target: &str,
                 (match (parent.name.as_str(), el.name.as_str()) {
                     ("w:hdr" | "w:ftr", "w:p") | ("w:p", "w:pPr" | "w:r") | ("w:r", "w:t") => true,
                     ("w:pPr", "w:pStyle" | "w:jc") => el.children.is_empty(),
-                    ("w:r", "w:fldChar") if numbered => el.children.is_empty()
-                        && matches!(el.attr("w:fldCharType"), Some("begin" | "separate" | "end")),
-                    ("w:r", "w:instrText") if numbered => page(&el.text_all()),
-                    ("w:p", "w:fldSimple") if numbered => el.attr("w:instr").is_some_and(page),
+                    ("w:r", "w:fldChar") if numbered => el.children.is_empty(),
+                    ("w:r", "w:instrText") | ("w:p", "w:fldSimple") if numbered => true,
                     ("w:fldSimple", "w:r") if numbered => el.children.iter().all(|node| node.el().is_none_or(|el| el.name == "w:t")),
                     _ => false,
                 }) && valid(el, numbered)
@@ -1211,8 +1208,40 @@ fn section_story_part_supported(package: &pureoffice_opc::Package, target: &str,
             Node::El(_) => false,
         })
     }
-    root.name == expected && root.namespace_uri == WORD_NS && root.children.iter().filter_map(Node::el).count() == 1
-        && valid(root, numbered)
+    if root.name != expected || root.namespace_uri != WORD_NS || root.children.iter().filter_map(Node::el).count() != 1
+        || !valid(root, numbered)
+    { return false; }
+    if !numbered { return true; }
+
+    fn page(instruction: &str) -> bool {
+        let mut tokens = instruction.split_whitespace();
+        tokens.next().is_some_and(|op| op.eq_ignore_ascii_case("PAGE"))
+            && (tokens.next().is_none_or(|switch| switch == r"\*"
+                && tokens.next().is_some_and(|format| format.eq_ignore_ascii_case("MERGEFORMAT"))))
+            && tokens.next().is_none()
+    }
+    let Some(paragraph) = root.el("w:p") else { return false };
+    let mut field = Vec::new();
+    for el in paragraph.children.iter().filter_map(Node::el) {
+        match el.name.as_str() {
+            "w:r" => field.extend(el.children.iter().filter_map(Node::el)
+                .filter(|part| part.name != "w:t" || !part.text_all().trim().is_empty())),
+            "w:fldSimple" => field.push(el),
+            _ => {}
+        }
+    }
+    if let [el] = field.as_slice() {
+        return el.name == "w:fldSimple" && el.attr("w:instr").is_some_and(page);
+    }
+    let control = |el: &El, tag| el.name == "w:fldChar" && el.attr("w:fldCharType") == Some(tag);
+    let [begin, body @ .., end] = field.as_slice() else { return false };
+    if !control(begin, "begin") || !control(end, "end") { return false; }
+    let code_len = body.iter().take_while(|el| el.name == "w:instrText").count();
+    let (code, cached) = body.split_at(code_len);
+    page(&code.iter().map(|el| el.text_all()).collect::<String>())
+        && cached.split_first().is_none_or(|(separator, result)| {
+            control(separator, "separate") && result.iter().all(|el| el.name == "w:t")
+        })
 }
 
 fn section_revision(section: &El) -> Result<Option<SectionRevision>, &'static str> {
@@ -4538,6 +4567,36 @@ mod revision_import_preflight_tests {
             let body = format!(r#"{preceding}<w:p><w:pPr><w:sectPr>{explicit}{current}<w:sectPrChange w:id="91"><w:sectPr>{previous}</w:sectPr></w:sectPrChange></w:sectPr></w:pPr></w:p>"#);
             let file = related_docx("word/document.xml", &wml(&body), &[("footer", "word/footer1.xml", &story)]);
             assert!(matches!(import(&file, &ImportOptions::default()), Err(ImportError::Unsupported(_))));
+        }
+    }
+
+    #[test]
+    fn section_revision_page_footer_round_trips_word_field_codes() {
+        let previous = crate::docx::sect_children(&PageSetup::default());
+        let current = crate::docx::sect_children(&PageSetup { portrait: false, ..Default::default() });
+        let body = wml(&format!(r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId1"/>{current}<w:sectPrChange w:id="91"><w:sectPr>{previous}</w:sectPr></w:sectPrChange></w:sectPr></w:pPr></w:p>"#));
+        let simple = r#"<w:fldSimple w:instr=" PAGE \* MERGEFORMAT "><w:r><w:t>1</w:t></w:r></w:fldSimple>"#;
+        let complex = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PA</w:instrText></w:r><w:r><w:instrText xml:space="preserve">GE \* MERGEFORMAT </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+        let make = |field: &str| {
+            let story = format!(r#"<w:ftr xmlns:w="{WORD_NS}"><w:p><w:pPr><w:jc w:val="center"/></w:pPr>{field}</w:p></w:ftr>"#);
+            related_docx("word/document.xml", &body, &[("footer", "word/footer1.xml", &story)])
+        };
+        for field in [simple, complex] {
+            let bytes = make(field);
+            let source = Package::read(&bytes).unwrap();
+            let imported = import(&bytes, &ImportOptions::default()).unwrap();
+            let doc = crate::docxml::parse(&crate::docxml::serialize(&imported.doc)).unwrap();
+            let saved = export_preserving(&doc, &Options { page: Some(&imported.page), ..Default::default() }, Some(&source), FileKind::Docx).unwrap();
+            let package = Package::read(&saved.bytes).unwrap();
+            assert_eq!(package.text("word/footer1.xml"), source.text("word/footer1.xml"));
+            let reopened = import(&saved.bytes, &ImportOptions::default()).unwrap();
+            let section = reopened.doc.blocks.iter().find(|b| b.section_revision.is_some()).unwrap();
+            let BlockKind::Section { setup, .. } = &section.kind else { panic!() };
+            assert_eq!(setup.footer, HeaderFooter::centered(true));
+            assert_eq!(section.section_revision.as_ref().unwrap().previous.footer, setup.footer);
+        }
+        for field in [simple.replace("MERGEFORMAT", "ROMAN"), complex.replace("MERGEFORMAT", "ROMAN")] {
+            assert!(matches!(import(&make(&field), &ImportOptions::default()), Err(ImportError::Unsupported(_))));
         }
     }
 
