@@ -29,6 +29,7 @@ pub fn report(doc: &Document, kind: FileKind) -> Report {
             match &b.kind {
                 BlockKind::Table(t)=> {
                     if t.has_row_revisions() {r.add("writer.revisions","表格行修订及其元数据会丢失；请用 DOCX 保留修订","Table row revisions and their metadata are lost; use DOCX to retain revisions",false);}
+                    if t.has_column_revisions() {r.add("writer.revisions","表格列修订及其元数据会丢失；请用 DOCX 保留修订","Table column revisions and their metadata are lost; use DOCX to retain revisions",false);}
                     r.add("writer.tables","表格的嵌套内容、单元格格式、合并及列宽会降级或丢失","Nested table content, cell formatting, merges and column widths are degraded or lost",false);
                     for row in &t.rows {for cell in row {blocks(&cell.blocks,kind,r);}}
                 }

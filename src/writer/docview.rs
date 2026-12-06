@@ -1102,7 +1102,7 @@ mod docx_save_toc_regression_tests {
             colspan: 1,
             rowspan: 1,
         };
-        let table = Block::new(BlockKind::Table(Table {
+        let table = Block::new(BlockKind::Table(Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![100.],
             col_aligns: vec![None],
             header_rows: 0,

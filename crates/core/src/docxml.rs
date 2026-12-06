@@ -98,19 +98,22 @@ fn attrs_of(e: &quick_xml::events::BytesStart) -> Result<Vec<(String, String)>> 
 
 pub fn parse(xml: &str) -> Result<Document> {
     let nodes = parse_dom(xml)?;
-    fn validate_section_and_move_attributes(nodes: &[Node], parent: &str) -> Result<()> {
+    fn validate_non_row_revision_attributes(nodes: &[Node], parent: &str) -> Result<()> {
         for node in nodes {
             if let Node::El(element) = node {
                 parse_section_revision(element)?;
                 parse_move_revision(element)?;
                 if element.attr("move-revision").is_some() && !matches!(parent, "" | "document" | "doc" | "fragment") { anyhow::bail!("nested move revisions are unsupported"); }
                 if element.attr("section-previous").is_some() && !matches!(parent, "" | "document" | "doc" | "fragment") { anyhow::bail!("nested section revisions are unsupported"); }
-                validate_section_and_move_attributes(&element.children, &element.name)?;
+                for (name, _) in &element.attrs {
+                    if matches!(name.rsplit(':').next(), Some("column-grid" | "column-revisions")) && (name.contains(':') || element.name != "table" || !matches!(parent, "" | "document" | "doc" | "fragment")) { anyhow::bail!("nested or orphan column revision metadata"); }
+                }
+                validate_non_row_revision_attributes(&element.children, &element.name)?;
             }
         }
         Ok(())
     }
-    validate_section_and_move_attributes(&nodes, "")?;
+    validate_non_row_revision_attributes(&nodes, "")?;
     fn validate_row_attributes(nodes: &[Node], accepts_rows: bool) -> Result<()> {
         for element in nodes.iter().filter_map(|node| if let Node::El(e) = node { Some(e) } else { None }) {
             let name = element.name.as_str();
@@ -200,6 +203,7 @@ pub fn parse(xml: &str) -> Result<Document> {
         Ok(())
     }
     validate_row_context(&doc.blocks, true)?;
+    crate::column_revision::validate(&doc).map_err(anyhow::Error::msg)?;
     crate::move_revision::validate(&doc).map_err(anyhow::Error::msg)?;
     Ok(doc)
 }
@@ -811,6 +815,12 @@ fn split_inline_and_blocks(children: &[Node]) -> Result<(Vec<Node>, Vec<Block>)>
     Ok((inline, blocks))
 }
 
+fn column_json<T: serde::de::DeserializeOwned + serde::Serialize>(source: &str) -> Result<T> {
+    let decoded = serde_json::from_str(source)?;
+    if serde_json::to_value(&decoded)? != serde_json::from_str::<serde_json::Value>(source)? { anyhow::bail!("unsupported column revision metadata"); }
+    Ok(decoded)
+}
+
 fn parse_table(e: &Element) -> Result<Table> {
     let mut col_widths = vec![];
     let mut col_aligns = vec![];
@@ -854,6 +864,16 @@ fn parse_table(e: &Element) -> Result<Table> {
     }
     let mut trs = vec![];
     rows_of(e, &mut trs, false)?;
+    let column_grid: Option<ColumnGrid> = e.attr("column-grid").map(column_json).transpose()?;
+    let column_revisions: Vec<Option<ColumnRevision>> = e.attr("column-revisions").map(column_json).transpose()?.unwrap_or_else(|| vec![None; col_widths.len()]);
+    if column_grid.is_some() || column_revisions.iter().any(Option::is_some) {
+        if column_grid.is_none() || e.attr("column-revisions").is_none() || column_revisions.len() != col_widths.len() || trs.is_empty()
+            || trs.iter().any(|(row, _)| {
+                let cells: Vec<_> = row.children.iter().filter_map(|node| match node { Node::El(element) if matches!(element.name.as_str(), "td" | "th") => Some(element), _ => None }).collect();
+                cells.len() != col_widths.len() || cells.iter().any(|cell| ["colspan", "rowspan"].iter().any(|name| cell.attr(name).is_some()))
+            })
+        { anyhow::bail!("column history requires an exact rectangular grid"); }
+    } else if e.attr("column-grid").is_some() || e.attr("column-revisions").is_some() { anyhow::bail!("empty column revision metadata"); }
     // Place cells by HTML occupancy: each cell takes the next free slot of
     // its row; the slots its spans cover become `TableCell::covered`.
     let mut taken: Vec<Vec<bool>> = vec![];
@@ -935,7 +955,8 @@ fn parse_table(e: &Element) -> Result<Table> {
         if row_revisions.iter().any(Option::is_some) { anyhow::bail!("table row revision metadata is not aligned with rows"); }
         row_revisions.resize(rows.len(), None);
     }
-    let mut t = Table { col_widths, col_aligns, header_rows, header_col, row_revisions, rows };
+    let mut t = Table { column_grid, column_revisions, col_widths, col_aligns, header_rows, header_col, row_revisions, rows };
+    if (t.has_column_revisions() || t.column_grid.is_some()) && !t.column_revision_shape_valid() { anyhow::bail!("invalid table column revision"); }
     if t.has_row_revisions() && !t.row_revision_shape_valid() {
         anyhow::bail!("table row revisions require a nonmerged rectangular table, unmarked headers and an unaffected baseline row");
     }
@@ -1830,11 +1851,15 @@ fn fmt_num(v: f32) -> String {
 fn fmt_art_size(v: f32) -> String { v.to_string() }
 
 fn write_table(t: &Table, s: &mut String, depth: usize) {
-    s.push_str("<table>\n");
+    s.push_str("<table");
+    if let Some(grid) = &t.column_grid {
+        s.push_str(&format!(" column-grid=\"{}\" column-revisions=\"{}\"", esc_attr(&serde_json::to_string(grid).unwrap()), esc_attr(&serde_json::to_string(&t.column_revisions).unwrap())));
+    }
+    s.push_str(">\n");
     indent(s, depth + 1);
     s.push_str("<colgroup>");
     for (i,w) in t.col_widths.iter().enumerate() {
-        s.push_str(&format!("<col width=\"{}\"", fmt_num(*w)));
+        s.push_str(&format!("<col width=\"{}\"", if t.has_column_revisions() { w.to_string() } else { fmt_num(*w) }));
         if let Some(align)=t.col_aligns.get(i).copied().flatten() {s.push_str(match align {Align::Left=>" align=\"left\"",Align::Center=>" align=\"center\"",Align::Right=>" align=\"right\"",Align::Justify=>" align=\"justify\""});}
         s.push_str("/>");
     }

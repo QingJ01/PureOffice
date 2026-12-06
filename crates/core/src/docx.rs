@@ -990,14 +990,20 @@ impl DocxWriter<'_> {
     fn table(&mut self, t: &Table) -> String {
         let content = self.page.content_w().max(50.);
         let widths_total: f32 = t.col_widths.iter().sum::<f32>().max(1.);
-        let col_w: Vec<i32> = t.col_widths.iter().map(|w| crate::page::px_to_twips(content * w / widths_total)).collect();
+        let col_w: Vec<i32> = t.col_widths.iter().map(|w| crate::page::px_to_twips(if t.has_column_revisions() { *w } else { content * w / widths_total })).collect();
         let mut s = String::from("<w:tbl><w:tblPr><w:tblStyle w:val=\"TableGrid\"/><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders>");
         for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
             write!(s, "<w:{side} w:val=\"single\" w:sz=\"4\" w:color=\"D9D9D9\"/>").unwrap();
         }
         s.push_str("</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblLook w:val=\"04A0\"/></w:tblPr><w:tblGrid>");
-        for w in &col_w {
+        let grid_widths = t.column_grid.as_ref().map_or(col_w.as_slice(), |grid| grid.current.as_slice());
+        for w in grid_widths {
             write!(s, "<w:gridCol w:w=\"{w}\"/>").unwrap();
+        }
+        if let Some(grid) = &t.column_grid {
+            write!(s, "<w:tblGridChange w:id=\"{}\"><w:tblGrid>", xml_attr(&grid.id)).unwrap();
+            for width in &grid.previous { write!(s, "<w:gridCol w:w=\"{width}\"/>").unwrap(); }
+            s.push_str("</w:tblGrid></w:tblGridChange>");
         }
         s.push_str("</w:tblGrid>");
         for (r, row) in t.rows.iter().enumerate() {
@@ -1045,6 +1051,11 @@ impl DocxWriter<'_> {
                 }
                 if let Some(border) = cell.border.as_ref().and_then(|n| crate::palette::bg_swatch(&n.0)) {
                     write!(s, "<w:tcBorders><w:top w:val=\"single\" w:sz=\"4\" w:color=\"{0}\"/><w:left w:val=\"single\" w:sz=\"4\" w:color=\"{0}\"/><w:bottom w:val=\"single\" w:sz=\"4\" w:color=\"{0}\"/><w:right w:val=\"single\" w:sz=\"4\" w:color=\"{0}\"/></w:tcBorders>", hex6(border)).unwrap();
+                }
+                if let Some(revision) = t.column_revisions.get(c).and_then(Option::as_ref) {
+                    let tag = if revision.deleted { "cellDel" } else { "cellIns" };
+                    let tracked = crate::model::Tracked { kind: if revision.deleted { crate::model::TrackKind::Del } else { crate::model::TrackKind::Ins }, id: revision.cell_ids[r].clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone() };
+                    write!(s, "<w:{tag}{}/>", revision_attrs(&tracked)).unwrap();
                 }
                 s.push_str("</w:tcPr>");
                 let bold = r < t.header_rows || (t.header_col && c == 0);
@@ -1977,7 +1988,7 @@ mod tests {
                 Block::new(BlockKind::Todo { done: true }, RichText::plain("已完成")),
                 Block::new(BlockKind::Code { lang: "rust".into(), caption: Some("示例".into()), wrap: false }, RichText::plain("fn a() {}\nfn b() {}")),
                 Block::new(BlockKind::Divider, RichText::default()),
-                Block::new(BlockKind::Table(Table {
+                Block::new(BlockKind::Table(Table { column_grid: None, column_revisions: vec![None; 2],
                     col_widths: vec![100., 100.],
                     col_aligns: vec![],
                     header_rows: 1,
@@ -2141,7 +2152,7 @@ mod tests {
     fn format_and_boundary_revisions_round_trip_inside_table_cells() {
         let mut cell = TableCell::empty();
         cell.blocks = vec![Block::text("A🙂B"), Block::text("cell format")];
-        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
+        let table = Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
         let mut doc = Document { blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() };
         doc.tracking.enabled = true;
         doc.tracking.author = "Ada".into();

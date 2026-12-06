@@ -46,6 +46,13 @@ fn changes(blocks: &[Block], out: &mut Vec<Change>) {
         }
         changes(&b.children, out);
         if let BlockKind::Table(t) = &b.kind {
+            if let Some((col, revision)) = t.column_revisions.iter().enumerate().find_map(|(col, revision)| revision.as_ref().map(|revision| (col, revision)))
+                && let Some(start) = t.rows.first().and_then(|row| row.get(col)).and_then(|cell| first_position(&cell.blocks))
+            {
+                let columns: Vec<_> = t.column_revisions.iter().enumerate().filter_map(|(col, revision)| revision.as_ref().map(|_| (col + 1).to_string())).collect();
+                let text = if columns.len() == 1 { crate::localized_format!("第 {} 列", "Column {}", col + 1) } else { crate::localized_format!("第 {} 列", "Columns {}", columns.join(", ")) };
+                out.push(Change { start, end: start, kind: ReviewKind::TableColumn, id: revision.metadata.id.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone(), label: if revision.deleted { crate::settings::tr("删除表格列", "Table column deletion").into() } else { crate::settings::tr("插入表格列", "Table column insertion").into() }, text });
+            }
             for (row_index, row) in t.rows.iter().enumerate() {
                 if let Some(revision) = t.row_revisions.get(row_index).and_then(Option::as_ref)
                     && let Some(start) = row.first().and_then(|cell| first_position(&cell.blocks))
@@ -96,5 +103,34 @@ impl WriterView {
             .border_l_1().border_color(fluent::stroke())
             .child(div().p(px(12.)).font_weight(FontWeight::SEMIBOLD).child(crate::localized_format!("修订（{}）", "Changes ({})", count)))
             .child(list).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{changes, WriterView};
+    use crate::editor::core::ReviewKind;
+    use crate::model::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn tracked_column_commands_and_review_entries(cx: &mut TestAppContext) {
+        let table = Table { col_widths: vec![100.; 2], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None; 2], column_revisions: vec![None; 2], column_grid: None, rows: vec![vec![TableCell::empty(), TableCell::empty()], vec![TableCell::empty(), TableCell::empty()]] };
+        let block = Block::new(BlockKind::Table(table), RichText::default()); let table = block.id;
+        let doc = Document { blocks: vec![block], tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() };
+        let view = cx.add_window(|window, cx| WriterView::build(doc, None, Default::default(), window, cx));
+        view.update(cx, |view, _, cx| {
+            view.core.caret_in_cell(table, 0, 0); view.table_op(super::super::TableOp::InsertColRight, cx);
+            let mut rows = vec![]; changes(&view.core.doc.blocks, &mut rows);
+            assert_eq!(rows.len(), 1); assert_eq!(rows[0].kind, ReviewKind::TableColumn);
+            assert_eq!(rows[0].label, crate::settings::tr("插入表格列", "Table column insertion")); assert!(view.dirty_flag.get());
+            assert!(view.core.review_by_id(ReviewKind::TableColumn, &rows[0].id, false));
+            view.core.caret_in_cell(table, 0, 1); view.table_op(super::super::TableOp::DeleteCol, cx);
+            let mut rows = vec![]; changes(&view.core.doc.blocks, &mut rows);
+            assert_eq!(rows.len(), 1); assert_eq!(rows[0].label, crate::settings::tr("删除表格列", "Table column deletion"));
+            assert_eq!(view.core.table(table).unwrap().ncols(), 2);
+            view.core.set_tracking(false, "Ada"); let before = view.core.doc.clone(); view.dirty_flag.set(false);
+            view.table_op(super::super::TableOp::InsertRowBelow, cx); assert_eq!(view.core.doc, before); assert!(!view.dirty_flag.get());
+        }).unwrap();
     }
 }

@@ -118,7 +118,24 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(37) {
+    match rng.below(38) {
+        37 => {
+            let tables: Vec<_> = c.doc.blocks.iter().filter_map(|block| matches!(block.kind, BlockKind::Table(_)).then_some(block.id)).collect();
+            if tables.is_empty() { return "tracked_table_column_skipped".into(); }
+            let table = *rng.pick(&tables);
+            let count = c.table(table).unwrap().ncols();
+            c.set_tracking(true, "Fuzz Author");
+            if rng.chance(50) { c.table_insert(table, true, rng.below(count + 1)); }
+            else if count > 0 {
+                let col = rng.below(count);
+                c.select_cells(CellSel { table, anchor: (0, col), head: (0, col), kind: CellSelKind::Cols });
+                c.table_delete_selected();
+            }
+            if rng.chance(30) && let Some(group) = c.table(table).and_then(|table| table.column_grid.as_ref()).map(|grid| grid.id.clone()) {
+                c.review_by_id(ReviewKind::TableColumn, &group, rng.chance(50));
+            }
+            "tracked_table_column".into()
+        }
         36 => {
             let ids: Vec<_> = c.doc.blocks.iter().filter(|block| crate::move_revision::plain(block) && block.move_revision.is_none()).map(|block| block.id).collect();
             if ids.len() < 2 { return "move_skipped".into(); }
@@ -545,6 +562,7 @@ fn check_text(t: &RichText, at: &str) -> Result<(), String> {
 
 fn check_table(t: &Table, at: &str) -> Result<(), String> {
     let (nr, nc) = (t.rows.len(), t.ncols());
+    if !t.column_revisions_aligned() { return Err(format!("{at}: column revision metadata is not aligned")); }
     if nr == 0 || nc == 0 {
         return Err(format!("{at}: empty table {nr}×{nc}"));
     }
@@ -623,6 +641,7 @@ fn check(c: &Core) -> Result<(), String> {
         return Err("document has no blocks".into());
     }
     check_text(&c.doc.title, "title")?;
+    crate::column_revision::validate(&c.doc).map_err(str::to_string)?;
     check_blocks(&c.doc.blocks, None, &mut HashSet::new())?;
     let us = c.units();
     if let Some(bs) = c.block_sel {

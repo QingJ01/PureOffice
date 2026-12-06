@@ -229,7 +229,7 @@ impl Drop for WriteLock {
 
 /// Version of the on-disk layout, kept in `format.json`. Bump it when a
 /// change would make older builds misread the library.
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;
 
 #[path = "folders.rs"]
 mod folders;
@@ -572,6 +572,7 @@ impl Store {
     /// `save` for callers that already hold the write lock.
     fn save_now(&mut self, id: &str, doc: &Document) -> Result<Meta> {
         crate::move_revision::validate(doc).map_err(anyhow::Error::msg)?;
+        crate::column_revision::validate(doc).map_err(anyhow::Error::msg)?;
         let xml = docxml::serialize(doc);
         if let Some(previous) = self.loaded.borrow().get(id) {
             let disk = std::fs::read_to_string(self.path(id))?;
@@ -921,6 +922,33 @@ mod tests {
 
     fn doc(title: &str) -> Document {
         Document { title: crate::model::RichText::plain(title), ..Default::default() }
+    }
+
+    #[test]
+    fn format_five_library_is_upgraded_before_saving_column_history() {
+        use crate::editor::core::Core;
+        use crate::model::{Block, BlockKind, RichText, Table, TableCell, TrackSettings};
+        const { assert!(FORMAT > 5, "format 5 builds must refuse libraries carrying structural revision history"); }
+        let lib = Lib::new("format-five-column-history");
+        std::fs::create_dir_all(&lib.0).unwrap();
+        std::fs::write(lib.0.join("format.json"), b"{\"format\":5}").unwrap();
+        let mut store = lib.open();
+        let opened: FormatMarker = serde_json::from_slice(&std::fs::read(lib.0.join("format.json")).unwrap()).unwrap();
+        assert_eq!(opened.format, FORMAT);
+        let table = Block::new(BlockKind::Table(Table { col_widths: vec![100.; 2], col_aligns: vec![], header_rows: 0, header_col: false,
+            row_revisions: vec![None; 2], column_revisions: vec![None; 2], column_grid: None, rows: (0..2).map(|_| (0..2).map(|_| TableCell::empty()).collect()).collect() }), RichText::default());
+        let table_id = table.id;
+        let mut core = Core::new(Document { blocks: vec![table], tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        let id = store.create_from(&core.doc).unwrap();
+        core.table_insert(table_id, true, 1);
+        assert!(core.table(table_id).unwrap().has_column_revisions());
+        store.save(&id, &core.doc).unwrap();
+        let marker: FormatMarker = serde_json::from_slice(&std::fs::read(lib.0.join("format.json")).unwrap()).unwrap();
+        assert_eq!(marker.format, FORMAT, "format 5 builds must refuse libraries carrying structural revision history");
+        let loaded = store.load(&id).unwrap();
+        let BlockKind::Table(table) = &loaded.blocks[0].kind else { panic!() };
+        assert_eq!(table.column_revisions, core.table(table_id).unwrap().column_revisions);
+        assert_eq!(table.column_grid, core.table(table_id).unwrap().column_grid);
     }
 
     #[test]

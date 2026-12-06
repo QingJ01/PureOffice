@@ -693,11 +693,11 @@ impl WriterView {
     /// 行/列 insertion and deletion at the caret (⌥⌘ shortcuts + context menu).
     pub fn table_op(&mut self, op: TableOp, cx: &mut Context<Self>) {
         let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block) else { return };
-        if self.core.table(table).is_some_and(|table| table.has_row_revisions()) {
+        if self.core.table(table).is_some_and(|table| table.has_pending_revisions()) {
             self.core.reject_track_edit(crate::editor::core::TrackEditError::PendingRowRevisions);
             self.show_track_error(cx); return;
         }
-        if !matches!(op, TableOp::InsertRowBelow | TableOp::InsertRowAbove | TableOp::DeleteRow)
+        if !matches!(op, TableOp::InsertRowBelow | TableOp::InsertRowAbove | TableOp::DeleteRow | TableOp::InsertColRight | TableOp::InsertColLeft | TableOp::DeleteCol)
             && self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         match op {
             TableOp::InsertRowBelow => self.core.table_insert(table, false, r + 1),
@@ -726,7 +726,7 @@ impl WriterView {
     pub fn insert_table(&mut self, rows: usize, cols: usize, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         self.core.checkpoint(EditKind::Other);
-        let table = crate::model::Table {
+        let table = crate::model::Table { column_grid: None, column_revisions: vec![None; cols.max(1)],
             col_widths: vec![100.; cols.max(1)],
             col_aligns: vec![],
             header_rows: 0,
@@ -3330,7 +3330,7 @@ mod ime_tests {
         let tracked=|kind:Option<crate::model::TrackKind>|{let mut text=RichText::default();let marks=kind.map(|kind|crate::model::Tracked {kind,id:"cell-gap".into(),author:"Writer test".into(),date:"2026-03-04T05:06:07Z".into()});text.push("A\nZ",crate::model::Marks {tracked:marks,..Default::default()});text.push(" END",Default::default());Block::new(BlockKind::Text,text)};
         let blocks=vec![tracked(None),tracked(Some(crate::model::TrackKind::Ins)),tracked(Some(crate::model::TrackKind::Del)),Block::text(&"wrap ".repeat(120)),Block::text("")];let ids=blocks.iter().map(|block|block.id).collect::<Vec<_>>();
         let rows:Vec<_>=blocks.into_iter().map(|block|vec![crate::model::TableCell {blocks:vec![block],bg:None,border:None,valign:None,colspan:1,rowspan:1}]).collect();
-        let table=Block::new(BlockKind::Table(crate::model::Table {col_widths:vec![100.],col_aligns:vec![None],header_rows:0,header_col:false,row_revisions:vec![None;rows.len()],rows}),RichText::default());let table_id=table.id;let doc=Document {blocks:vec![table],..Default::default()};
+        let table=Block::new(BlockKind::Table(crate::model::Table { column_grid: None, column_revisions: vec![None; 1],col_widths:vec![100.],col_aligns:vec![None],header_rows:0,header_col:false,row_revisions:vec![None;rows.len()],rows}),RichText::default());let table_id=table.id;let doc=Document {blocks:vec![table],..Default::default()};
         let view=cx.add_window(|window,cx|WriterView::build(doc,None,Default::default(),window,cx));
         view.update(cx,|view,window,_|{view.repaginate(window);let table=view.core.doc.blocks.iter().find(|block|block.id==table_id).unwrap();let BlockKind::Table(table)=&table.kind else {unreachable!()};let mut tracked_heights=vec![];
             for (row,id) in ids.iter().enumerate() {let block=&table.rows[row][0].blocks[0];let lines=&view.pages.inlines[id];match row {0..=2=>assert_eq!(lines.len(),2),3=>assert!(lines.len()>1),_=>assert_eq!(lines.len(),1)};let children=super::layout::cell_rich_child_count(block,Some(lines));assert_eq!(children,lines.len());let style=super::layout::run_style(&block.kind,0);let expected=4.+lines.iter().map(|line|line.h_or(style.line)).sum::<f32>()+super::layout::CELL_RICH_GAP*children.saturating_sub(1) as f32;let height=view.pages.table_rows[&table_id][row];assert!((height-expected).abs()<0.01,"row {row} has {height}px, expected {expected}px");assert!(height+0.01>=expected);if row<3 {tracked_heights.push(height);} }
@@ -3433,6 +3433,7 @@ mod ime_tests {
             }]).collect();
             let cell_id = rows[0][0].blocks[0].id;
             let table = Block::new(BlockKind::Table(crate::model::Table {
+                column_grid: None, column_revisions: vec![None],
                 col_widths: vec![100.], col_aligns: vec![], header_rows, header_col: false,
                 row_revisions: vec![None; rows.len()], rows,
             }), RichText::default());
@@ -3462,7 +3463,7 @@ mod ime_tests {
         let body = Block::text("TRACKING BASELINE");
         let body_id = body.id;
         let second_cell = Block::text("other");
-        let table = crate::model::Table {
+        let table = crate::model::Table { column_grid: None, column_revisions: vec![None; 2],
             col_widths: vec![50., 50.],
             col_aligns: vec![None, None],
             header_rows: 0,
@@ -3533,7 +3534,7 @@ mod ime_tests {
         let body = Block::text("TRACKING BASELINE");
         let body_id = body.id;
         let second_cell = Block::text("other");
-        let table = crate::model::Table {
+        let table = crate::model::Table { column_grid: None, column_revisions: vec![None; 2],
             col_widths: vec![50., 50.],
             col_aligns: vec![None, None],
             header_rows: 0,
@@ -3637,7 +3638,7 @@ mod ime_tests {
     fn writer_review_reject_undo_redo_dispatches_after_navigation(cx: &mut TestAppContext) {
         let cell = Block::text("中文 baseline");
         let id = cell.id;
-        let table = crate::model::Table {
+        let table = crate::model::Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
             row_revisions: vec![None],
             rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
@@ -3745,7 +3746,7 @@ mod ime_tests {
     fn writer_review_undo_redo_dispatches_through_office_window(cx: &mut TestAppContext) {
         let cell = Block::text("中文 baseline");
         let id = cell.id;
-        let table = crate::model::Table {
+        let table = crate::model::Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
             row_revisions: vec![None],
             rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],

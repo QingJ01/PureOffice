@@ -916,7 +916,7 @@ impl Editor {
     }
 
     fn insert_table(&mut self, rows: usize, cols: usize) {
-        let t = Table {
+        let t = Table { column_grid: None, column_revisions: vec![None; cols],
             col_widths: vec![100.; cols],
             col_aligns: vec![],
             header_rows: 0,
