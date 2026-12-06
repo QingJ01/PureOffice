@@ -255,6 +255,14 @@ impl Core {
     /// Deletes the selected rows / columns; all of them delete the table.
     pub fn table_delete_selected(&mut self) {
         let Some(s) = self.cell_sel else { return };
+        self.table_delete_cells(s);
+    }
+
+    pub fn table_delete_row(&mut self, table: BlockId, row: usize) {
+        self.table_delete_cells(CellSel { table, anchor: (row, 0), head: (row, 0), kind: CellSelKind::Rows });
+    }
+
+    fn table_delete_cells(&mut self, s: CellSel) {
         let Some(t) = self.table(s.table) else { return };
         if t.has_row_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }
         let r = s.raw(t);
