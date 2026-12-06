@@ -655,7 +655,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
     block.section_revision = parse_section_revision(e)?;
     if let Some(revision) = &block.section_revision
         && let BlockKind::Section { setup, .. } = &block.kind
-        && (!crate::docx::section_revision_stories_supported(setup) || setup.header != revision.previous.header || setup.footer != revision.previous.footer)
+        && (!crate::docx::section_revision_stories_supported(setup) || !crate::docx::section_revision_same_stories(setup, &revision.previous))
     { anyhow::bail!("section history changes header or footer stories"); }
     block.move_revision = parse_move_revision(e)?;
     out.push(block);

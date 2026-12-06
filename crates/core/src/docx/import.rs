@@ -1162,20 +1162,46 @@ pub(crate) fn section_current_supported(raw: &str) -> bool {
         && root.children.iter().all(|node| !matches!(node, Node::Text(text) if !text.trim().is_empty()))
 }
 
-fn section_story_refs(section: &El) -> Result<[Option<String>; 2], &'static str> {
-    let mut refs = [None, None];
+fn section_story_refs(section: &El) -> Result<SectionHeaderFooterRefs, &'static str> {
+    let mut refs = SectionHeaderFooterRefs::default();
     for reference in section.children.iter().filter_map(Node::el) {
-        let (index, expected) = match reference.name.rsplit(':').next() {
+        let (default_index, expected) = match reference.name.rsplit(':').next() {
             Some("headerReference") => (0, "w:headerReference"),
             Some("footerReference") => (1, "w:footerReference"),
             _ => continue,
         };
+        let index = match reference.attr("w:type") {
+            Some("default") => default_index,
+            Some("first") => default_index + 4,
+            _ => return Err("unsupported section story references"),
+        };
         if refs[index].is_some() || reference.name != expected || reference.namespace_uri != WORD_NS
-            || reference.attr("w:type") != Some("default") || reference.attrs.len() != 2 || !reference.children.is_empty()
+            || reference.attrs.len() != 2 || !reference.children.is_empty()
         { return Err("unsupported section story references"); }
         refs[index] = Some(reference.attr("r:id").ok_or("invalid section story reference")?.to_owned());
     }
     Ok(refs)
+}
+
+fn empty_first_section_story(package: &pureoffice_opc::Package, target: &str, kind: &str) -> bool {
+    let Some(nodes) = package.text(target).and_then(|xml| parse_dom(&xml).ok()) else { return false };
+    let Some(root) = nodes.iter().find_map(Node::el) else { return false };
+    let expected = if kind == "header" { "w:hdr" } else { "w:ftr" };
+    root.name == expected && root.namespace_uri == WORD_NS
+        && root.children.iter().filter_map(Node::el).count() == 1
+        && root.children.iter().all(|node| match node {
+            Node::El(paragraph) => paragraph.name == "w:p" && paragraph.namespace_uri == WORD_NS
+                && paragraph.children.iter().all(|node| match node {
+                    Node::El(el) if el.namespace_uri == WORD_NS && el.name == "w:pPr" => true,
+                    Node::El(run) if run.namespace_uri == WORD_NS && run.name == "w:r" => run.children.iter().all(|node| match node {
+                        Node::El(text) => text.name == "w:t" && text.namespace_uri == WORD_NS && text.children.is_empty(),
+                        Node::Text(text) => text.trim().is_empty(),
+                    }),
+                    Node::Text(text) => text.trim().is_empty(),
+                    _ => false,
+                }),
+            Node::Text(text) => text.trim().is_empty(),
+        })
 }
 
 fn section_revision(section: &El) -> Result<Option<SectionRevision>, &'static str> {
@@ -1491,16 +1517,21 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                             let explicit = section_story_refs(sp).map_err(|reason| revision_unsupported(&main, reason))?;
                             let valid_refs = super::HEADER_FOOTER_SLOTS.iter().enumerate().all(|(index, (kind, _))| {
                                 let current = source_hf_refs.as_ref().and_then(|refs| refs[index].as_ref());
-                                if index >= 2 { return current.is_none(); }
+                                if matches!(index, 2 | 3) { return current.is_none(); }
                                 explicit[index].as_ref().is_none_or(|id| Some(id) == current)
                                     && current.is_none_or(|id| main_rels.iter().any(|rel| &rel.id == id
-                                        && rel.short_kind() == *kind && !rel.external && z.get(&rel.target).is_some()))
+                                        && rel.short_kind() == *kind && !rel.external && z.get(&rel.target).is_some()
+                                        && (index < 4 || empty_first_section_story(&z, &rel.target, kind))))
                             });
-                            if !valid_refs || !super::section_revision_stories_supported(&new_page) {
+                            let first_refs_modeled = [(4, &new_page.header_first), (5, &new_page.footer_first)]
+                                .into_iter().all(|(index, story)| story.is_some() == source_hf_refs.as_ref().is_some_and(|refs| refs[index].is_some()));
+                            if !valid_refs || !first_refs_modeled || !super::section_revision_stories_supported(&new_page) {
                                 return Err(revision_unsupported(&main, "unsupported section header or footer stories"));
                             }
                             revision.previous.header = new_page.header.clone();
                             revision.previous.footer = new_page.footer.clone();
+                            revision.previous.header_first = new_page.header_first.clone();
+                            revision.previous.footer_first = new_page.footer_first.clone();
                             Ok(revision)
                         }).transpose()?;
                     page = new_page;
@@ -4446,6 +4477,41 @@ mod revision_import_preflight_tests {
         assert!(!history.contains("Reference"));
         assert!(import(&saved.bytes, &ImportOptions::default()).is_ok());
         assert!(matches!(import(&make(r#"<w:footerReference w:type="default" r:id="rId1"/>"#), &ImportOptions::default()), Err(ImportError::Unsupported(_))));
+    }
+
+    #[test]
+    fn section_revision_reopens_after_resetting_inherited_first_footer() {
+        use crate::editor::core::{Core, ReviewKind};
+        let first = PageSetup { title_page: true, footer_first: Some(HeaderFooter { text: "First only".into(), ..Default::default() }), ..Default::default() };
+        let section = |setup| Block::new(BlockKind::Section { setup: Box::new(setup), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let mut pending = section(PageSetup::default());
+        pending.section_revision = Some(SectionRevision { metadata: RevisionMetadata { id: "91".into(), author: "Ada".into(), date: String::new() },
+            previous: Box::new(PageSetup { portrait: false, ..Default::default() }), raw: String::new() });
+        let doc = Document { blocks: vec![Block::text("First"), section(first), Block::text("Second"), pending], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let mut unsupported = Package::read(&bytes).unwrap();
+        let main = unsupported.main_part().unwrap();
+        let reset = section_header_footer_refs(&unsupported)[1].1[5].clone().unwrap();
+        let target = unsupported.rels(&main).into_iter().find(|rel| rel.id == reset).unwrap().target;
+        unsupported.put(&target, format!("<w:ftr xmlns:w=\"{WORD_NS}\"><w:p/><w:tbl/></w:ftr>"), None);
+        assert!(matches!(import(&unsupported.write(), &ImportOptions::default()), Err(ImportError::Unsupported(_))));
+        for accept in [false, true] {
+            let source = Package::read(&bytes).unwrap();
+            let imported = import(&bytes, &ImportOptions::default()).unwrap();
+            let local = crate::docxml::parse(&crate::docxml::serialize(&imported.doc)).unwrap();
+            let mut core = Core::new(local);
+            let pending = core.doc.blocks.iter().find(|block| block.section_revision.is_some()).unwrap();
+            let BlockKind::Section { setup, .. } = &pending.kind else { panic!() };
+            assert!(setup.footer_first.as_ref().is_some_and(HeaderFooter::is_empty));
+            assert!(core.review_by_id(ReviewKind::Section, "91", accept));
+            let saved = export_preserving(&core.doc, &Options { page: Some(&imported.page), ..Default::default() }, Some(&source), FileKind::Docx).unwrap();
+            let reopened = import(&saved.bytes, &ImportOptions::default()).unwrap();
+            let mut sections = reopened.doc.blocks.iter().filter_map(|block| match &block.kind { BlockKind::Section { setup, .. } => Some(setup), _ => None });
+            assert_eq!(sections.next().unwrap().footer_first.as_ref().unwrap().text, "First only");
+            let reviewed = sections.next().unwrap();
+            assert_eq!(reviewed.portrait, accept);
+            assert!(reviewed.footer_first.as_ref().is_some_and(HeaderFooter::is_empty));
+        }
     }
 
     #[test]

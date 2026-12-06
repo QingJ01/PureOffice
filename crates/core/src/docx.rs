@@ -1712,12 +1712,18 @@ pub(crate) fn section_revision_stories_supported(setup: &PageSetup) -> bool {
     use crate::page::HeaderFooter;
     let empty = |story: &HeaderFooter| *story == HeaderFooter::default() || *story == HeaderFooter::centered(false);
     !setup.even_odd && empty(&setup.header) && setup.header_even == HeaderFooter::default()
-        && setup.footer_even == HeaderFooter::default() && setup.header_first.is_none() && setup.footer_first.is_none()
+        && setup.footer_even == HeaderFooter::default() && setup.header_first.as_ref().is_none_or(empty)
+        && setup.footer_first.as_ref().is_none_or(empty)
         && (empty(&setup.footer) || setup.footer == HeaderFooter::centered(true))
 }
 
 pub(crate) fn section_prior_supported(setup: &crate::page::PageSetup, raw: &str) -> bool {
     section_setup_supported(setup) && (raw.is_empty() || import::strict_section_setup(raw).is_some_and(|previous| sect_children(&previous) == sect_children(setup)))
+}
+
+pub(crate) fn section_revision_same_stories(current: &PageSetup, previous: &PageSetup) -> bool {
+    current.header == previous.header && current.footer == previous.footer
+        && current.header_first == previous.header_first && current.footer_first == previous.footer_first
 }
 
 /// settings.xml; `w:evenAndOddHeaders` when the doc has odd/even headers.

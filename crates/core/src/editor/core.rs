@@ -2481,7 +2481,7 @@ impl Core {
         if self.doc.tracking.enabled {
             if self.path(id).is_none_or(|path| path.len() != 1) || !crate::docx::section_prior_supported(&current, raw)
                 || !crate::docx::section_setup_supported(&setup)
-                || current.header != setup.header || current.footer != setup.footer
+                || !crate::docx::section_revision_same_stories(&current, &setup)
                 || source_hf_refs.as_ref().is_some_and(|refs| refs.iter().any(Option::is_some))
                 || revision.as_ref().is_some_and(|revision| revision.metadata.author != self.doc.tracking.author)
             { self.reject_track_edit(TrackEditError::Formatting); return false; }
