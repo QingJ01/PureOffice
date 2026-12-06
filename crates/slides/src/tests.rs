@@ -25,6 +25,12 @@ fn text(t: &str, size: f32) -> TextBody {
 }
 
 #[test]
+fn explicit_zero_and_partial_text_margins_roundtrip_with_ooxml_defaults(){
+    let mut p=Presentation::new();p.slides[0].shapes.clear();let mut shape=Shape::new(12,"Zero margins","rect",(0,0,3_000_000,1_000_000));shape.text=Some(text("Zero",18.));shape.text_margins=[0;4];shape.text_margins_explicit=true;p.slides[0].shapes.push(shape);p.slides[0].dirty=true;let mut bytes=p.save().unwrap();let mut p=Presentation::open(&bytes).unwrap();let part=p.slides[0].part.clone();for _ in 0..2{let xml=p.pkg.text(&part).unwrap();assert!(xml.contains("lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\""),"{xml}");let shape=p.slides[0].shapes.iter().find(|shape|shape.id==12).unwrap();assert_eq!(shape.text_margins,[0;4]);assert!(shape.text_margins_explicit);p.slides[0].shapes.iter_mut().find(|shape|shape.id==12).unwrap().dirty=true;p.slides[0].dirty=true;bytes=p.save().unwrap();p=Presentation::open(&bytes).unwrap();}
+    let mut p=Presentation::new();p.slides[0].shapes.clear();let mut shape=Shape::new(13,"Partial margins","rect",(0,0,3_000_000,1_000_000));shape.text=Some(text("Partial",18.));p.slides[0].shapes.push(shape);p.slides[0].dirty=true;let bytes=p.save().unwrap();let mut p=Presentation::open(&bytes).unwrap();let part=p.slides[0].part.clone();let xml=p.pkg.text(&part).unwrap();let changed=xml.replacen("<a:bodyPr anchor=\"t\"","<a:bodyPr anchor=\"t\" lIns=\"123\"",1);assert_ne!(changed,xml);p.pkg.put(&part,changed,None);let mut bytes=p.pkg.write();for _ in 0..2{let mut p=Presentation::open(&bytes).unwrap();let shape=p.slides[0].shapes.iter().find(|shape|shape.id==13).unwrap();assert_eq!(shape.text_margins,[123,45_720,91_440,45_720]);assert!(shape.text_margins_explicit);p.slides[0].shapes.iter_mut().find(|shape|shape.id==13).unwrap().dirty=true;p.slides[0].dirty=true;bytes=p.save().unwrap();let saved=Presentation::open(&bytes).unwrap();let xml=saved.pkg.text(&saved.slides[0].part).unwrap();assert!(xml.contains("lIns=\"123\""));assert!(!xml.contains("tIns=\"0\""));}
+}
+
+#[test]
 fn presentation_open_round_trips_and_rejects_oversized_parts() {
     let mut source = Presentation::new();
     let valid = source.save().unwrap();
@@ -320,6 +326,12 @@ fn smartart_v3_routes_roundtrip_and_empty_routes_return_to_v2(){
 }
 
 #[test]
+fn smartart_v4_polylines_roundtrip_save_reopen_twice(){
+    fn snapshot(p:&Presentation,id:u32)->Vec<Vec<u8>>{let shape=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let parts=shape.diagram_parts.as_ref().unwrap();[&parts.data,&parts.layout,&parts.quick_style,&parts.colors,&parts.drawing].iter().map(|part|p.pkg.get(&part.part).unwrap().to_vec()).collect()}
+    for layout in [Layout::Process,Layout::Grid]{let edge=Connection{source:1,target:2};let reverse=Connection{source:2,target:1};let mut art=SmartArt::from_text(layout,"A\nB").unwrap();art.set_connections(Some(vec![edge,reverse])).unwrap();art.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();art.set_node_frame(2,Frame::new(0.7,0.6,0.2,0.2)).unwrap();let points=vec![(0.41234567,0.32),(0.6,0.66)];art.set_connection_waypoints(edge,points).unwrap();art.set_connection_route(reverse,Some(ElbowAxis::Vertical)).unwrap();let mut p=Presentation::new();let id=p.add_smart_art(0,art.clone()).unwrap();let raw=p.save().unwrap();let mut first=Presentation::open(&raw).unwrap();let shape=first.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.smart_art.as_ref(),Some(&art));let parts=shape.diagram_parts.as_ref().unwrap();let data=first.pkg.text(&parts.data.part).unwrap();let layout_xml=first.pkg.text(&parts.layout.part).unwrap();let cache=first.pkg.text(&parts.drawing.part).unwrap();assert!(data.contains("urn:pureoffice:smartart:v4")&&data.contains("version=\"4\"")&&data.contains("<po:polyline source=\"1\" target=\"2\">"));assert!(layout_xml.contains(&format!("urn:pureoffice:smartart:v4:{}",layout.name())));assert!(cache.contains("<a:custGeom>"));let bytes=snapshot(&first,id);let second_raw=first.save().unwrap();let mut second=Presentation::open(&second_raw).unwrap();assert_eq!(snapshot(&second,id),bytes);let third_raw=second.save().unwrap();let third=Presentation::open(&third_raw).unwrap();assert_eq!(snapshot(&third,id),bytes);assert_eq!(third.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().smart_art.as_ref(),Some(&art));}
+}
+
+#[test]
 fn malformed_v3_smartart_stays_opaque_and_preserves_all_parts(){
     fn change_number_from(raw:&str,after:&str,marker:&str,value:&str)->String{let base=raw.find(after).unwrap();let start=base+raw[base..].find(marker).unwrap()+marker.len();let end=start+raw[start..].find('"').unwrap();let mut changed=raw.to_string();changed.replace_range(start..end,value);changed}
     fn change_first_number(raw:&str,marker:&str,value:&str)->String{change_number_from(raw,"",marker,value)}
@@ -345,6 +357,13 @@ fn malformed_v3_smartart_stays_opaque_and_preserves_all_parts(){
         let names=[&parts.data.part,&parts.layout.part,&parts.quick_style.part,&parts.colors.part,&parts.drawing.part];let before=names.iter().map(|name|damaged.pkg.get(name.as_str()).unwrap().to_vec()).collect::<Vec<_>>();let mut reopened=Presentation::open(&damaged.pkg.write()).unwrap();let shape=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert!(shape.smart_art.is_none(),"{kind} must fail closed");assert!(shape.diagram_parts.as_ref().unwrap().foreign_text.as_ref().unwrap().read_only_reason().is_some());assert_eq!(shape.kind,crate::Kind::Group);
         for _ in 0..2{reopened=Presentation::open(&reopened.save().unwrap()).unwrap();for (name,bytes) in names.iter().zip(&before){assert_eq!(reopened.pkg.get(name.as_str()),Some(bytes.as_slice()),"{kind} v3 parts must remain byte-identical");}}
     }
+}
+
+#[test]
+fn malformed_v4_smartart_polylines_and_cache_stay_opaque(){
+    fn change_first_number(raw:&str,marker:&str,value:&str)->String{let start=raw.find(marker).unwrap()+marker.len();let end=start+raw[start..].find('"').unwrap();let mut changed=raw.to_string();changed.replace_range(start..end,value);changed}
+    let edge=Connection{source:1,target:2};let reverse=Connection{source:2,target:1};let mut art=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();art.set_connections(Some(vec![edge,reverse])).unwrap();art.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();art.set_node_frame(2,Frame::new(0.7,0.6,0.2,0.2)).unwrap();art.set_connection_waypoints(edge,vec![(0.4,0.32),(0.6,0.66)]).unwrap();art.set_connection_route(reverse,Some(ElbowAxis::Vertical)).unwrap();let mut source=Presentation::new();let id=source.add_smart_art(0,art).unwrap();let valid=source.save().unwrap();let polyline=r#"<po:polyline source="1" target="2"><po:point x="0.4" y="0.32"/><po:point x="0.6" y="0.66"/></po:polyline>"#;let reverse_route=r#"<po:route source="2" target="1" axis="vertical"/>"#;
+    for kind in ["unknown-version","extra-point-attr","out-of-canvas","zero-points","too-many-points","duplicate-route","unsorted-routes","unknown-edge","route-namespace","wrong-port","cache-point"]{let mut damaged=Presentation::open(&valid).unwrap();let shape=damaged.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let parts=shape.diagram_parts.as_ref().unwrap().clone();let data=damaged.pkg.text(&parts.data.part).unwrap();let cache=damaged.pkg.text(&parts.drawing.part).unwrap();match kind{"unknown-version"=>damaged.pkg.put(&parts.data.part,data.replace(r#"version="4""#,r#"version="5""#),None),"extra-point-attr"=>damaged.pkg.put(&parts.data.part,data.replace(r#"x="0.4""#,r#"x="0.4" extra="x""#),None),"out-of-canvas"=>damaged.pkg.put(&parts.data.part,data.replace(r#"x="0.4""#,r#"x="1.1""#),None),"zero-points"=>damaged.pkg.put(&parts.data.part,data.replace(r#"<po:point x="0.4" y="0.32"/><po:point x="0.6" y="0.66"/>"#,""),None),"too-many-points"=>{let points=r#"<po:point x="0.4" y="0.32"/>"#.repeat(smartart::MAX_ROUTE_WAYPOINTS+1);damaged.pkg.put(&parts.data.part,data.replace(polyline,&format!("<po:polyline source=\"1\" target=\"2\">{points}</po:polyline>")),None)},"duplicate-route"=>damaged.pkg.put(&parts.data.part,data.replace("</po:routes>",&format!("{polyline}</po:routes>")),None),"unsorted-routes"=>damaged.pkg.put(&parts.data.part,data.replace(&format!("{polyline}{reverse_route}"),&format!("{reverse_route}{polyline}")),None),"unknown-edge"=>damaged.pkg.put(&parts.data.part,data.replace(r#"<po:polyline source="1" target="2""#,r#"<po:polyline source="99" target="2""#),None),"route-namespace"=>damaged.pkg.put(&parts.data.part,data.replace("<po:routes>","<po:routes xmlns:po=\"urn:wrong\">"),None),"wrong-port"=>{let changed=cache.replace(r#"<a:stCxn id="4" idx="3"/>"#,r#"<a:stCxn id="4" idx="0"/>"#);assert_ne!(changed,cache);damaged.pkg.put(&parts.drawing.part,changed,None)},_=>damaged.pkg.put(&parts.drawing.part,change_first_number(&cache,r#"<a:moveTo><a:pt x=""#,"1"),None)}let names=[&parts.data.part,&parts.layout.part,&parts.quick_style.part,&parts.colors.part,&parts.drawing.part];let before=names.iter().map(|name|damaged.pkg.get(name.as_str()).unwrap().to_vec()).collect::<Vec<_>>();let mut reopened=Presentation::open(&damaged.pkg.write()).unwrap();let shape=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert!(shape.smart_art.is_none(),"{kind} must fail closed");assert!(shape.diagram_parts.as_ref().unwrap().foreign_text.as_ref().unwrap().read_only_reason().is_some());assert_eq!(shape.kind,crate::Kind::Group);for _ in 0..2{reopened=Presentation::open(&reopened.save().unwrap()).unwrap();for (name,bytes) in names.iter().zip(&before){assert_eq!(reopened.pkg.get(name.as_str()),Some(bytes.as_slice()),"{kind} v4 parts must remain byte-identical");}}}
 }
 
 #[test]
@@ -1360,4 +1379,29 @@ fn chart_add_and_recursive_save_preflight_are_transactional() {
     let mut broken=Presentation::new();let id=broken.add_chart(0,combo_chart()).unwrap();let shape=broken.slides[0].shapes.iter_mut().find(|s|s.id==id).unwrap();shape.kind=Kind::Other;let package=broken.pkg.write();assert!(broken.save().is_err());assert_eq!(broken.pkg.write(),package);
     let mut broken=Presentation::new();let id=broken.add_chart(0,combo_chart()).unwrap();broken.slides[0].shapes.iter_mut().find(|s|s.id==id).unwrap().embed=Some("rIdMissing".into());let package=broken.pkg.write();let dirty=broken.slides[0].dirty;assert!(broken.save().is_err());assert_eq!(broken.pkg.write(),package);assert_eq!(broken.slides[0].dirty,dirty);
     let mut broken=Presentation::new();let id=broken.add_chart(0,combo_chart()).unwrap();broken.slides[0].shapes.iter_mut().find(|s|s.id==id).unwrap().chart_part=Some("ppt/charts/missing.xml".into());let package=broken.pkg.write();assert!(broken.save().is_err());assert_eq!(broken.pkg.write(),package);
+}
+
+#[test]
+fn in_group_child_edits_and_group_moves_persist_across_saves(){
+    fn find(shapes:&[Shape],id:u32)->Option<&Shape>{shapes.iter().find_map(|s|if s.id==id{Some(s)}else{find(&s.children,id)})}
+    fn find_mut(shapes:&mut [Shape],id:u32)->Option<&mut Shape>{for s in shapes{if s.id==id{return Some(s);};if let Some(found)=find_mut(&mut s.children,id){return Some(found);}}None}
+    for imported in [false,true]{
+        let mut p=Presentation::new();let mut g=Shape::new(102,"G","rect",(1000,1000,2500,500));g.kind=Kind::Group;g.children=vec![Shape::new(100,"A","rect",(1000,1000,500,500)),Shape::new(101,"B","rect",(3000,1000,500,500))];p.slides[0].shapes.push(g);p.slides[0].shapes.push(Shape::new(103,"Elsewhere","rect",(9000,9000,100,100)));p.slides[0].dirty=true;
+        let first=p.save().unwrap();if imported{p=Presentation::open(&first).unwrap();}
+        let child=find_mut(&mut p.slides[0].shapes,100).unwrap();child.x+=700;child.dirty=true;p.slides[0].dirty=true;
+        let reopened=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(find(&reopened.slides[0].shapes,100).unwrap().x,1700,"imported={imported}");
+        let group=find_mut(&mut p.slides[0].shapes,102).unwrap();let frame=(group.x+1000,group.y,group.w,group.h);group.set_frame(frame);p.slides[0].dirty=true;
+        let elsewhere=find_mut(&mut p.slides[0].shapes,103).unwrap();elsewhere.x+=10;elsewhere.dirty=true;
+        for _ in 0..2{let reopened=Presentation::open(&p.save().unwrap()).unwrap();let shapes=&reopened.slides[0].shapes;assert_eq!((find(shapes,100).unwrap().x,find(shapes,101).unwrap().x,find(shapes,102).unwrap().x,find(shapes,103).unwrap().x),(2700,4000,2000,9010),"imported={imported}");p.slides[0].dirty=true;}
+    }
+}
+
+#[test]
+fn restoring_original_gradient_after_an_edited_save_round_trips(){
+    let original=Gradient { stops: vec![(0x2B6CD8, 0.0), (0xF2A900, 1.0)], angle: 30., radial: false, ..Default::default() };
+    let mut p=Presentation::new();let mut shape=Shape::new(100,"Grad","rect",(1000,1000,500,500));shape.fill_grad=Some(original.clone());p.slides[0].shapes.push(shape);p.slides[0].dirty=true;
+    let mut p=Presentation::open(&p.save().unwrap()).unwrap();let imported=p.slides[0].shapes.iter().find(|s|s.id==100).unwrap().fill_grad.clone().unwrap();
+    let mut edited=imported.clone();edited.stops[0].0=0x00FF00;
+    for grad in [edited,imported.clone()]{let shape=p.slides[0].shapes.iter_mut().find(|s|s.id==100).unwrap();shape.fill_grad=Some(grad);shape.dirty=true;shape.restyled=true;p.slides[0].dirty=true;p.save().unwrap();}
+    let reopened=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(reopened.slides[0].shapes.iter().find(|s|s.id==100).unwrap().fill_grad.as_ref(),Some(&imported));
 }

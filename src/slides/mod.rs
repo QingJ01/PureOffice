@@ -832,14 +832,14 @@ impl SlidesView {
     /// 对齐 against the slide (one object, as PowerPoint does).
     pub fn align_shape(&mut self, how: &str, cx: &mut Context<Self>) {
         let (w, h) = self.pres.size;
-        self.restyle_frame(move |s| match how {
-            "left" => s.x = 0,
-            "center" => s.x = (w - s.w) / 2,
-            "right" => s.x = w - s.w,
-            "top" => s.y = 0,
-            "middle" => s.y = (h - s.h) / 2,
-            _ => s.y = h - s.h,
-        }, cx);
+        self.restyle_frame(move |s| {let (x,y)=match how {
+            "left" => (0,s.y),
+            "center" => ((w - s.w) / 2,s.y),
+            "right" => (w - s.w,s.y),
+            "top" => (s.x,0),
+            "middle" => (s.x,(h - s.h) / 2),
+            _ => (s.x,h - s.h),
+        };s.set_frame((x,y,s.w,s.h));}, cx);
     }
 
     fn restyle_frame(&mut self, f: impl FnOnce(&mut Shape), cx: &mut Context<Self>) {
@@ -1170,8 +1170,8 @@ impl SlidesView {
                 if self.selected.is_some() {
                     self.checkpoint();
                     if let Some(s) = self.shape_mut() {
-                        match dir { "up" => s.y -= nudge, "down" => s.y += nudge, "left" => s.x -= nudge, _ => s.x += nudge }
-                        s.dirty = true;
+                        let (dx,dy)=match dir { "up" => (0,-nudge), "down" => (0,nudge), "left" => (-nudge,0), _ => (nudge,0) };
+                        s.set_frame((s.x+dx,s.y+dy,s.w,s.h));
                     }
                     self.changed(cx);
                 } else {
@@ -1773,12 +1773,10 @@ impl Render for SlidesView {
                 let Some(sh) = v.shape_mut() else { return };
                 match d {
                     Drag::Move { start, orig } => {
-                        sh.x = orig.0 + (f32::from(ev.position.x - start.x) / s) as i64;
-                        sh.y = orig.1 + (f32::from(ev.position.y - start.y) / s) as i64;
+                        let frame=(orig.0 + (f32::from(ev.position.x - start.x) / s) as i64,orig.1 + (f32::from(ev.position.y - start.y) / s) as i64,sh.w,sh.h);sh.set_frame(frame);
                     }
                     Drag::Resize { start, orig } => {
-                        sh.w = (orig.0 + (f32::from(ev.position.x - start.x) / s) as i64).max(12700 * 4);
-                        sh.h = (orig.1 + (f32::from(ev.position.y - start.y) / s) as i64).max(12700 * 4);
+                        let frame=(sh.x,sh.y,(orig.0 + (f32::from(ev.position.x - start.x) / s) as i64).max(12700 * 4),(orig.1 + (f32::from(ev.position.y - start.y) / s) as i64).max(12700 * 4));sh.set_frame(frame);
                     }
                     Drag::Rotate {..} => sh.rot=d.degrees(ev.position,ev.modifiers.shift).unwrap_or(sh.rot),
                 }

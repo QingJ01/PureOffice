@@ -31,6 +31,7 @@ fn animation_triggers()->Items<SlidesView> {
     fixed([(Trigger::Click,"单击时 / On click"),(Trigger::WithPrevious,"与上一动画同时 / With previous"),(Trigger::AfterPrevious,"上一动画之后 / After previous")].into_iter().map(|(trigger,label)|Item::text(crate::fd::bi(label),Some("play"),move |v:&mut SlidesView,_,cx|v.change_animation(|a|a.trigger=trigger,cx))).collect())
 }
 fn has_smartart(v:&SlidesView) -> bool { v.selected.and_then(|i|v.active_shape(i)).is_some_and(|s|s.smart_art.is_some()) }
+fn has_foreign_smartart(v:&SlidesView)->bool{v.selected.and_then(|i|v.active_shape(i)).is_some_and(|s|s.smart_art.is_none()&&s.diagram_parts.is_some())}
 
 /// 新建幻灯片's list: this deck's own layouts.
 fn layouts() -> Items<SlidesView> {
@@ -234,6 +235,10 @@ pub fn ribbon() -> Ribbon<SlidesView> {
                 Ctl::Small(C::new("sl-group", "组合", "Group", "group", |v, _, cx| v.group_selected(cx)).enabled(has_sel).keys("⌘G")),
                 Ctl::Small(C::new("sl-ungroup", "取消组合", "Ungroup", "ungroup", |v, _, cx| v.ungroup_selected(cx)).enabled(|v|has_sel(v)&&v.sel_ixs().iter().any(|&i|v.active_shape(i).is_some_and(|s|s.kind==Kind::Group&&s.diagram_parts.is_none())))),
             ]),
+        ]),
+        group("外来图示", "Foreign diagrams", "shapes", vec![
+            Ctl::Small(C::new("sl-smartart-cache-copy","可编辑缓存副本","Editable cache copy","copy",|v,w,cx|v.editable_cache_copy(w,cx)).enabled(has_foreign_smartart)),
+            Ctl::Small(C::new("sl-smartart-layout-copy","执行布局副本","Execute layout copy","shapes",|v,w,cx|v.execute_layout_copy(w,cx)).enabled(has_foreign_smartart)),
         ]),
     ]);
     let show = tab("sl-show", "放映", "Slide Show", vec![

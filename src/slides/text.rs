@@ -4,6 +4,8 @@ use pureoffice_slides::{Align,Anchor,TextBody};
 use std::{collections::VecDeque,sync::{Arc,Mutex,OnceLock}};
 use unicode_segmentation::UnicodeSegmentation;
 
+const DEFAULT_INSETS:[f32;4]=[7.2,3.6,7.2,3.6];
+
 pub fn rotation(degrees:f32,cx:f32,cy:f32) -> [f32;6] {
     let (s,c)=degrees.to_radians().sin_cos();[c,s,-s,c,cx-c*cx+s*cy,cy-s*cx-c*cy]
 }
@@ -31,38 +33,47 @@ fn wrap(spans:&[Span],w:f32)->Vec<Vec<Span>> {
     out
 }
 
+#[allow(dead_code)]
 pub fn items(t:&TextBody,x:f32,y:f32,w:f32,h:f32) -> Vec<Item> {
-    vec![Item::Clip {x:x+7.2,y:y+3.6,w:(w-14.4).max(0.),h:(h-7.2).max(0.),items:lines(t,x,y,w,h)}]
+    items_with_insets(t,x,y,w,h,DEFAULT_INSETS)
 }
+pub fn items_with_insets(t:&TextBody,x:f32,y:f32,w:f32,h:f32,insets:[f32;4])->Vec<Item>{let [l,t0,r,b]=insets;vec![Item::Clip {x:x+l,y:y+t0,w:(w-l-r).max(0.),h:(h-t0-b).max(0.),items:lines_with_insets(t,x,y,w,h,insets)}]}
 
+#[allow(dead_code)]
 pub fn lines(t:&TextBody,x:f32,y:f32,w:f32,h:f32) -> Vec<Item> {
+    lines_with_insets(t,x,y,w,h,DEFAULT_INSETS)
+}
+pub fn lines_with_insets(t:&TextBody,x:f32,y:f32,w:f32,h:f32,insets:[f32;4])->Vec<Item>{
+    let [left,top,right,bottom]=insets;
     let mut lines=Vec::new();let mut cy=0.;
     for p in &t.paras {
         let size=(p.def_size*t.scale.max(0.3)).clamp(1.,512.);
         let mut spans=p.runs.iter().map(|r| {let color=r.color.unwrap_or(t.color);Span {text:r.text.replace('\u{b}',"\n"),font:r.font.clone().unwrap_or_default(),size:(r.size.unwrap_or(p.def_size)*t.scale.max(0.3)).clamp(1.,512.),bold:r.bold,italic:r.italic,underline:r.underline,strike:false,color:Rgba {r:(color>>16) as u8,g:(color>>8) as u8,b:color as u8,a:1.},bg:None}}).collect::<Vec<_>>();
         if p.bullet&&let Some(first)=spans.first_mut() {first.text=format!("•  {}",first.text);}
-        let indent=p.level as f32*27.;let room=(w-14.4-indent).max(1.);
+        let indent=p.level as f32*27.;let room=(w-left-right-indent).max(1.);
         let align=match p.align {Align::Center=>PdfAlign::Center,Align::Right=>PdfAlign::Right,_=>PdfAlign::Left};
         for spans in wrap(&spans,room) {
             let height=spans.iter().map(|s|s.size).fold(if spans.is_empty() {size}else{0.},f32::max)*1.2;
-            lines.push((cy,Item::Text {x:x+7.2+indent,y:0.,w:room,align,line:height,spans}));cy+=height;
+            lines.push((cy,Item::Text {x:x+left+indent,y:0.,w:room,align,line:height,spans}));cy+=height;
         }
     }
-    let off=3.6+match t.anchor {Anchor::Top=>0.,Anchor::Middle=>((h-7.2-cy)/2.).max(0.),Anchor::Bottom=>(h-7.2-cy).max(0.)};
+    let off=top+match t.anchor {Anchor::Top=>0.,Anchor::Middle=>((h-top-bottom-cy)/2.).max(0.),Anchor::Bottom=>(h-top-bottom-cy).max(0.)};
     lines.into_iter().map(|(dy,mut item)| {if let Item::Text {y:ty,..}=&mut item {*ty=y+off+dy;}item}).collect()
 }
 
 #[derive(Clone,PartialEq)]
-struct Key {body:TextBody,w:f32,h:f32,rot:f32,scale:f32,table:bool}
+struct Key {body:TextBody,w:f32,h:f32,rot:f32,scale:f32,table:bool,insets:[f32;4]}
 #[derive(Clone)]
 pub struct Layer {pub image:Arc<gpui::RenderImage>,pub alpha:pureoffice_slides::shadow::AlphaLayer,pub x:f32,pub y:f32,pub w:f32,pub h:f32,bytes:usize}
 type Cache=VecDeque<(Key,Layer)>;
 
+#[allow(dead_code)]
 pub fn preview(t:&TextBody,w:f32,h:f32,rot:f32,scale:f32) -> Option<Layer> {
-    preview_inner(t,w,h,rot,scale,false)
+    preview_with_insets(t,w,h,rot,scale,DEFAULT_INSETS)
 }
+pub fn preview_with_insets(t:&TextBody,w:f32,h:f32,rot:f32,scale:f32,insets:[f32;4])->Option<Layer>{preview_inner(t,w,h,rot,scale,false,insets)}
 
-pub fn table_preview(t:&TextBody,w:f32,h:f32,scale:f32)->Option<Layer> {preview_inner(t,w,h,0.,scale,true)}
+pub fn table_preview(t:&TextBody,w:f32,h:f32,scale:f32)->Option<Layer> {preview_inner(t,w,h,0.,scale,true,DEFAULT_INSETS)}
 
 pub fn table_items(t:&TextBody,x:f32,y:f32,w:f32,h:f32)->Vec<Item> {
     let mut lines=vec![];let mut cy=0.;
@@ -92,10 +103,10 @@ fn preview_raster_scale(scale:f32,bw:f32,bh:f32)->Option<f32> {
     Some((scale*2.).clamp(min,max))
 }
 
-fn preview_inner(t:&TextBody,w:f32,h:f32,rot:f32,scale:f32,table:bool) -> Option<Layer> {
-    if ![w,h,rot,scale].iter().all(|v|v.is_finite())||w<=0.||h<=0.||scale<=0.||w.max(h)>16384.||t.plain().len()>32768 {return None;}
+fn preview_inner(t:&TextBody,w:f32,h:f32,rot:f32,scale:f32,table:bool,insets:[f32;4]) -> Option<Layer> {
+    if ![w,h,rot,scale].into_iter().chain(insets).all(f32::is_finite)||insets.iter().any(|v|*v<0.)||w<=0.||h<=0.||scale<=0.||w.max(h)>16384.||t.plain().len()>32768 {return None;}
     static CACHE:OnceLock<Mutex<Cache>>=OnceLock::new();static TABLE_CACHE:OnceLock<Mutex<Cache>>=OnceLock::new();let cache=if table {&TABLE_CACHE} else {&CACHE};let cache=cache.get_or_init(Default::default);
-    let key=Key {body:t.clone(),w,h,rot,scale,table};
+    let key=Key {body:t.clone(),w,h,rot,scale,table,insets};
     if let Ok(mut c)=cache.lock()&&let Some(i)=c.iter().position(|(k,_)|k==&key) {let entry=c.remove(i)?;let layer=entry.1.clone();c.push_back(entry);return Some(layer);}
     let mut matrix=rotation(rot,w/2.,h/2.);
     let corners=[(0.,0.),(w,0.),(0.,h),(w,h)].map(|(x,y)|(matrix[0]*x+matrix[2]*y+matrix[4],matrix[1]*x+matrix[3]*y+matrix[5]));
@@ -103,7 +114,7 @@ fn preview_inner(t:&TextBody,w:f32,h:f32,rot:f32,scale:f32,table:bool) -> Option
     let bw=corners.iter().map(|p|p.0).fold(f32::NEG_INFINITY,f32::max)-minx+1.;let bh=corners.iter().map(|p|p.1).fold(f32::NEG_INFINITY,f32::max)-miny+1.;
     let raster=preview_raster_scale(scale,bw,bh)?;
     matrix[4]-=minx;matrix[5]-=miny;
-    let doc=PdfDoc {w:bw,h:bh,scale:1.,pages:vec![PagePaint {size:None,items:vec![Item::Transform {matrix,items:if table {table_items(t,0.,0.,w,h)} else {items(t,0.,0.,w,h)}}]}]};
+    let doc=PdfDoc {w:bw,h:bh,scale:1.,pages:vec![PagePaint {size:None,items:vec![Item::Transform {matrix,items:if table {table_items(t,0.,0.,w,h)} else {items_with_insets(t,0.,0.,w,h,insets)}}]}]};
     let pdf=pureoffice_pdf::Pdf::open(pdf::render(&doc).ok()?).ok()?;
     let bm=pdf.render_transparent(0,raster)?;
     let alpha=pureoffice_slides::shadow::AlphaLayer {alpha:Arc::new(bm.rgba.as_chunks::<4>().0.iter().map(|p|p[3]).collect()),width:bm.width,height:bm.height,x:minx*scale,y:miny*scale,w:bw*scale,h:bh*scale};
@@ -120,6 +131,12 @@ mod tests {
         let mut out=vec![];for item in items {match item {Item::Text {spans,..}=>out.push(spans.clone()),Item::Clip {items,..}|Item::Transform {items,..}=>out.extend(rows(items)),_=>{}}}out
     }
     fn labels(items:&[Item])->Vec<String> {rows(items).iter().map(|r|r.iter().map(|s|s.text.as_str()).collect()).collect()}
+    #[test]
+    fn explicit_insets_keep_mixed_runs_rotation_and_text_shadow() {
+        use pureoffice_slides::{Para,Run,Shape,ShadowSpec};
+        let text=TextBody {scale:1.,paras:vec![Para {def_size:18.,runs:vec![Run {text:"serif ".into(),font:Some("Times New Roman".into()),size:Some(18.),..Default::default()},Run {text:"bold".into(),font:Some("Arial".into()),size:Some(22.),bold:true,color:Some(0x145AB4),..Default::default()}],..Default::default()}],..Default::default()};let insets=[13.,8.,19.,6.];let lines=lines_with_insets(&text,0.,0.,120.,80.,insets);let spans=rows(&lines).into_iter().flatten().collect::<Vec<_>>();assert!(spans.iter().any(|s|s.font=="Times New Roman"&&!s.bold));assert!(spans.iter().any(|s|s.font=="Arial"&&s.bold&&s.color.b==0xB4));let clip=items_with_insets(&text,3.,4.,120.,80.,insets);assert!(matches!(&clip[0],Item::Clip {x,y,w,h,..} if (*x,*y,*w,*h)==(16.,12.,88.,66.)));
+        let plain=preview_with_insets(&text,120.,80.,0.,1.,insets).unwrap();let margin=preview_with_insets(&text,120.,80.,0.,1.,[0.,0.,0.,0.]).unwrap();assert_ne!(plain.alpha.alpha.as_ref(),margin.alpha.alpha.as_ref());let rotated=preview_with_insets(&text,120.,80.,31.,1.,insets).unwrap();assert!(rotated.w>plain.w&&rotated.h>plain.h);let mut shape=Shape::new(1,"Shadow","rect",(0,0,1_524_000,1_016_000));shape.fill=Some(0xFFFFFF);shape.shadow=Some(ShadowSpec {blur:25_400,dist:12_700,dir:45.,..Default::default()});assert!(pureoffice_slides::shadow::layer(&shape,120.,80.,Some(&rotated.alpha)).is_some());
+    }
     #[test]
     fn textbox_breaks_are_shared_by_preview_and_both_pdf_exporters() {
         use pureoffice_slides::{Presentation,Shape,Para,Run,EMU_PER_PT};

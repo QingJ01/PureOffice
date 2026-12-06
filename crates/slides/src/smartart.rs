@@ -4,6 +4,8 @@ use quick_xml::{Reader,events::Event};
 use std::collections::HashSet;
 
 pub const MAX_NODES: usize = 32;
+pub const MAX_ROUTE_WAYPOINTS:usize=64;
+const MAX_TOTAL_ROUTE_WAYPOINTS:usize=2048;
 const MAX_COLORS:usize=256;
 const MAX_NATIVE_XML_BYTES:usize=1_048_576;
 const MAX_NATIVE_XML_DEPTH:usize=64;
@@ -36,6 +38,9 @@ pub enum ElbowAxis { Horizontal,Vertical }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ConnectionRoute { pub edge:Connection,pub axis:ElbowAxis }
 
+#[derive(Clone,Debug,PartialEq)]
+pub struct ConnectionPolyline { pub edge:Connection,pub points:Vec<(f32,f32)> }
+
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub(crate) struct RoutedGeometry { pub axis:ElbowAxis,pub source_site:usize,pub target_site:usize,points:[(f64,f64);4] }
 impl RoutedGeometry {
@@ -51,6 +56,12 @@ impl RoutedGeometry {
     }
 }
 
+#[derive(Clone,Debug,PartialEq)]
+pub(crate) struct PolylineGeometry { pub source_site:usize,pub target_site:usize,pub points:Vec<(f64,f64)> }
+impl PolylineGeometry {
+    pub(crate) fn points_f32(&self)->Vec<(f32,f32)>{let mut points=Vec::with_capacity(self.points.len());for &(x,y) in &self.points{push_path_point(&mut points,(x as f32,y as f32));}points}
+}
+
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum Style { #[default] Flat,Outline,Shadow }
 impl Style {
@@ -59,10 +70,18 @@ impl Style {
 }
 
 #[derive(Clone,Debug,PartialEq)]
-pub struct SmartArt { pub layout:Layout,pub nodes:Vec<Node>,pub colors:Vec<u32>,pub style:Style,pub next_node_id:u32,pub connections:Option<Vec<Connection>>,pub routes:Vec<ConnectionRoute> }
+pub struct SmartArt { pub layout:Layout,pub nodes:Vec<Node>,pub colors:Vec<u32>,pub style:Style,pub next_node_id:u32,pub connections:Option<Vec<Connection>>,pub routes:Vec<ConnectionRoute>,pub polylines:Vec<ConnectionPolyline> }
 
 fn valid_xml_text(text:&str)->bool { text.chars().all(|c|matches!(c as u32,0x9|0xA|0xD|0x20..=0xD7FF|0xE000..=0xFFFD|0x10000..=0x10FFFF)) }
 fn push_path_point(path:&mut Vec<(f32,f32)>,point:(f32,f32)){if path.last().copied()!=Some(point){path.push(point);}}
+fn border_toward(frame:(f64,f64,f64,f64),target:(f64,f64),fallback:(f64,f64),tie:(f64,f64))->Option<(usize,(f64,f64))>{
+    let (left,top,right,bottom)=frame;let center=((left+right)/2.0,(top+bottom)/2.0);let mut dx=target.0-center.0;let mut dy=target.1-center.1;
+    if dx==0.0&&dy==0.0{(dx,dy)=fallback;}
+    if dx==0.0&&dy==0.0{(dx,dy)=tie;}
+    if dx==0.0&&dy==0.0{return None;}
+    if dx.abs()>=dy.abs(){if dx>=0.0{Some((3,(right,center.1)))}else{Some((1,(left,center.1)))}}
+    else if dy>=0.0{Some((2,(center.0,bottom)))}else{Some((0,(center.0,top)))}
+}
 fn decode_label(text:&str)->Result<String,String> { if text.starts_with('"') { serde_json::from_str::<String>(text).map_err(|_|"Quoted SmartArt node text must be a JSON string".to_string()) } else { Ok(text.to_string()) } }
 
 fn scan_data_element(name_bytes:&[u8],empty:bool,depth:&mut usize,root_seen:&mut bool,root_closed:&mut bool,nodes:&mut usize)->bool{
@@ -111,7 +130,7 @@ impl SmartArt {
         }
         if nodes.is_empty() || nodes.len()>MAX_NODES { return Err("请输入 1–32 个节点 / Enter 1–32 nodes".into()); }
         let next_node_id=(nodes.len()+1) as u32;
-        let art=Self {layout,nodes,colors:vec![],style:Style::Flat,next_node_id,connections:None,routes:vec![]};
+        let art=Self {layout,nodes,colors:vec![],style:Style::Flat,next_node_id,connections:None,routes:vec![],polylines:vec![]};
         art.validate()?;Ok(art)
     }
 
@@ -134,13 +153,26 @@ impl SmartArt {
                 if !unique.insert(*edge) { return Err("SmartArt connections must not contain duplicate directed edges".into()); }
             }
         }
-        let Some(connections)=self.connections.as_ref() else { if self.routes.is_empty(){return Ok(());}return Err("SmartArt 折线路由需要显式连接 / SmartArt routes require explicit connections".into()); };
+        let Some(connections)=self.connections.as_ref() else { if self.routes.is_empty()&&self.polylines.is_empty(){return Ok(());}return Err("SmartArt 折线路由需要显式连接 / SmartArt routes require explicit connections".into()); };
         if self.routes.len()>connections.len() { return Err("SmartArt 折线路由数不能超过显式连接数 / SmartArt routes cannot exceed explicit connections".into()); }
         let mut previous=None;
         for route in &self.routes {
             let key=(route.edge.source,route.edge.target);
             if previous.is_some_and(|previous|previous>=key) { return Err("SmartArt 折线路由必须按有向边唯一排序 / SmartArt routes must be uniquely sorted by directed edge".into()); }
             if !connections.contains(&route.edge) { return Err("SmartArt 折线路由必须引用现存显式连接 / SmartArt routes must reference existing explicit connections".into()); }
+            previous=Some(key);
+        }
+        if self.polylines.len()>connections.len() { return Err("SmartArt 自由折线路由数不能超过显式连接数 / SmartArt polylines cannot exceed the explicit connection count".into()); }
+        if self.routes.len().checked_add(self.polylines.len()).is_none_or(|count|count>connections.len()) { return Err("SmartArt route count cannot exceed the explicit connection count".into()); }
+        let total_waypoints=self.polylines.iter().try_fold(0usize,|total,route|total.checked_add(route.points.len())).ok_or_else(||"SmartArt waypoint count overflow".to_string())?;
+        if total_waypoints>MAX_TOTAL_ROUTE_WAYPOINTS { return Err("SmartArt 总路径点数超过安全上限 / SmartArt total waypoint count exceeds the safe limit".into()); }
+        let mut previous=None;
+        for route in &self.polylines {
+            let key=(route.edge.source,route.edge.target);
+            if previous.is_some_and(|previous|previous>=key) { return Err("SmartArt 自由折线路由必须按有向边唯一排序 / SmartArt polylines must be uniquely sorted by directed edge".into()); }
+            if !connections.contains(&route.edge)||self.routes.iter().any(|existing|existing.edge==route.edge) { return Err("SmartArt 自由折线路由必须引用无重复的现存连接 / SmartArt polylines must reference existing unrouted edges".into()); }
+            if route.points.is_empty()||route.points.len()>MAX_ROUTE_WAYPOINTS { return Err("SmartArt waypoint count must be between 1 and 64".into()); }
+            if route.points.iter().any(|(x,y)|!x.is_finite()||!y.is_finite()||!(0.0..=1.0).contains(x)||!(0.0..=1.0).contains(y)) { return Err("SmartArt waypoints must be finite points inside the normalized canvas".into()); }
             previous=Some(key);
         }
         Ok(())
@@ -174,6 +206,7 @@ impl SmartArt {
             }
             if let Some(edges)=&mut candidate.connections { edges.retain(|edge|edge.source!=id&&edge.target!=id); }
             candidate.routes.retain(|route|route.edge.source!=id&&route.edge.target!=id);
+            candidate.polylines.retain(|route|route.edge.source!=id&&route.edge.target!=id);
             Ok(())
         })
     }
@@ -211,19 +244,30 @@ impl SmartArt {
 
     pub fn set_layout(&mut self,layout:Layout)->Result<(),String> { self.transact(|candidate|{candidate.layout=layout;Ok(())}) }
     pub fn reset_auto_layout(&mut self)->Result<(),String> { self.transact(|candidate|{for node in &mut candidate.nodes {node.frame=None;}Ok(())}) }
-    pub fn set_connections(&mut self,connections:Option<Vec<Connection>>)->Result<(),String> { self.transact(|candidate|{if let Some(edges)=&connections{candidate.routes.retain(|route|edges.contains(&route.edge));}else{candidate.routes.clear();}candidate.connections=connections;Ok(())}) }
+    pub fn set_connections(&mut self,connections:Option<Vec<Connection>>)->Result<(),String> { self.transact(|candidate|{if let Some(edges)=&connections{candidate.routes.retain(|route|edges.contains(&route.edge));candidate.polylines.retain(|route|edges.contains(&route.edge));}else{candidate.routes.clear();candidate.polylines.clear();}candidate.connections=connections;Ok(())}) }
     pub fn reset_connections(&mut self)->Result<(),String> { self.set_connections(None) }
 
     pub fn set_connection_route(&mut self,edge:Connection,axis:Option<ElbowAxis>)->Result<bool,String>{
         self.validate()?;
         if !self.edge_ids().contains(&edge){return Err("未知 SmartArt 连接边 / Unknown SmartArt connection edge".into());}
         let Some(axis)=axis else {
-            if self.connections.is_none()||!self.routes.iter().any(|route|route.edge==edge){return Ok(false);}
-            let mut candidate=self.clone();candidate.routes.retain(|route|route.edge!=edge);candidate.validate()?;*self=candidate;return Ok(true);
+            if !self.routes.iter().any(|route|route.edge==edge)&&!self.polylines.iter().any(|route|route.edge==edge){return Ok(false);}
+            let mut candidate=self.clone();candidate.routes.retain(|route|route.edge!=edge);candidate.polylines.retain(|route|route.edge!=edge);candidate.validate()?;*self=candidate;return Ok(true);
         };
         let mut candidate=self.clone();
         if candidate.connections.is_none(){candidate.connections=Some(candidate.edge_ids());}
-        candidate.routes.retain(|route|route.edge!=edge);candidate.routes.push(ConnectionRoute{edge,axis});candidate.routes.sort_by_key(|route|(route.edge.source,route.edge.target));
+        candidate.routes.retain(|route|route.edge!=edge);candidate.polylines.retain(|route|route.edge!=edge);candidate.routes.push(ConnectionRoute{edge,axis});candidate.routes.sort_by_key(|route|(route.edge.source,route.edge.target));
+        candidate.validate()?;if candidate==*self{return Ok(false);}*self=candidate;Ok(true)
+    }
+
+    pub fn set_connection_waypoints(&mut self,edge:Connection,points:Vec<(f32,f32)>)->Result<bool,String>{
+        self.validate()?;
+        if !self.edge_ids().contains(&edge){return Err("未知 SmartArt 连接边 / Unknown SmartArt connection edge".into());}
+        if points.is_empty()||points.len()>MAX_ROUTE_WAYPOINTS{return Err("SmartArt waypoint count must be between 1 and 64".into());}
+        if points.iter().any(|(x,y)|!x.is_finite()||!y.is_finite()||!(0.0..=1.0).contains(x)||!(0.0..=1.0).contains(y)){return Err("SmartArt waypoints must be finite points inside the normalized canvas".into());}
+        let mut candidate=self.clone();
+        if candidate.connections.is_none(){candidate.connections=Some(candidate.edge_ids());}
+        candidate.routes.retain(|route|route.edge!=edge);candidate.polylines.retain(|route|route.edge!=edge);candidate.polylines.push(ConnectionPolyline{edge,points});candidate.polylines.sort_by_key(|route|(route.edge.source,route.edge.target));
         candidate.validate()?;if candidate==*self{return Ok(false);}*self=candidate;Ok(true)
     }
 
@@ -315,9 +359,24 @@ impl SmartArt {
         Some(RoutedGeometry{axis,source_site,target_site,points})
     }
 
+    pub(crate) fn polyline_geometry(&self,edge:Connection,waypoints:&[(f32,f32)])->Option<PolylineGeometry>{
+        if waypoints.is_empty(){return None;}
+        let frames=self.boxes();let source_ix=self.nodes.iter().position(|node|node.id==edge.source)?;let target_ix=self.nodes.iter().position(|node|node.id==edge.target)?;
+        let source=Self::precise_frame_edges(Frame::new(frames.get(source_ix)?.0,frames[source_ix].1,frames[source_ix].2,frames[source_ix].3))?;
+        let target=Self::precise_frame_edges(Frame::new(frames.get(target_ix)?.0,frames[target_ix].1,frames[target_ix].2,frames[target_ix].3))?;
+        let center=|(left,top,right,bottom):(f64,f64,f64,f64)|((left+right)/2.0,(top+bottom)/2.0);
+        let source_center=center(source);let target_center=center(target);let first=waypoints.first().map(|(x,y)|(*x as f64,*y as f64))?;let last=waypoints.last().map(|(x,y)|(*x as f64,*y as f64))?;
+        let fallback=if edge.source<edge.target{(1.0,0.0)}else{(-1.0,0.0)};
+        let (source_site,start)=border_toward(source,first,((target_center.0-source_center.0),(target_center.1-source_center.1)),fallback)?;
+        let (target_site,end)=border_toward(target,last,((source_center.0-target_center.0),(source_center.1-target_center.1)),(-fallback.0,-fallback.1))?;
+        let mut points=Vec::with_capacity(waypoints.len()+2);points.push(start);for &(x,y) in waypoints{let point=(x as f64,y as f64);if points.last().copied()!=Some(point){points.push(point);}}if points.last().copied()!=Some(end){points.push(end);}
+        Some(PolylineGeometry{source_site,target_site,points})
+    }
+
     pub fn connector_paths(&self)->Vec<Vec<(f32,f32)>>{
         let edges=self.edge_ids();let straight=self.connectors();let mut paths=Vec::with_capacity(edges.len());
         for (edge,(from,to)) in edges.into_iter().zip(straight){
+            if let Some(route)=self.polylines.iter().find(|route|route.edge==edge){let Some(geometry)=self.polyline_geometry(edge,&route.points)else{continue;};paths.push(geometry.points_f32());continue;}
             let route=self.routes.binary_search_by_key(&(edge.source,edge.target),|route|(route.edge.source,route.edge.target)).ok().map(|index|self.routes[index].axis);
             let mut path=Vec::with_capacity(4);
             if let Some(axis)=route {
@@ -337,7 +396,7 @@ impl SmartArt {
             if docs.contains(src){continue;}let from=*by_model.get(src)?;if from>=to{return None;}nodes[to].parent=Some(from);
         }}
         if incoming.iter().any(|has_parent|!*has_parent){return None;}
-        let art=Self{layout,nodes,colors:vec![],style:Style::Flat,next_node_id:(node_points.len()+1) as u32,connections:None,routes:vec![]};art.validate().ok()?;Some(art)
+        let art=Self{layout,nodes,colors:vec![],style:Style::Flat,next_node_id:(node_points.len()+1) as u32,connections:None,routes:vec![],polylines:vec![]};art.validate().ok()?;Some(art)
     }
 }
 
@@ -425,6 +484,17 @@ fn smartart_validation_rejects_bad_ids_frames_text_colors_and_connections(){let 
     }
 
     #[test]
+    fn smartart_polyline_routes_are_transactional_bounded_and_node_anchored(){
+        let edge=Connection{source:1,target:2};let mut art=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();art.set_connections(Some(vec![edge])).unwrap();art.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();art.set_node_frame(2,Frame::new(0.7,0.6,0.2,0.2)).unwrap();
+        let points=vec![(0.4,0.32),(0.6,0.66)];assert!(art.set_connection_waypoints(edge,points.clone()).unwrap());assert!(art.routes.is_empty());assert_eq!(art.polylines[0].points,points);let path=art.connector_paths();assert_eq!(&path[0][..3],&[(0.3,0.2),points[0],points[1]]);assert!((path[0][3].0-0.7).abs()<1e-6&&(path[0][3].1-0.7).abs()<1e-6);
+        let mut moved=art.clone();moved.set_node_frame(1,Frame::new(0.1,0.3,0.2,0.2)).unwrap();let path=moved.connector_paths();assert!((path[0][0].0-0.3).abs()<1e-6&&(path[0][0].1-0.4).abs()<1e-6);assert_eq!(&path[0][1..3],points.as_slice());assert!((path[0][3].0-0.7).abs()<1e-6&&(path[0][3].1-0.7).abs()<1e-6);
+        let before=art.clone();for invalid in [vec![],vec![(f32::NAN,0.5)],vec![(f32::INFINITY,0.5)],vec![(-0.01,0.5)],vec![(0.5,1.01)],vec![(0.5,0.5);MAX_ROUTE_WAYPOINTS+1]]{assert!(art.set_connection_waypoints(edge,invalid).is_err());assert_eq!(art,before);}
+        assert!(art.set_connection_route(edge,Some(ElbowAxis::Horizontal)).unwrap());assert!(art.polylines.is_empty());assert!(art.set_connection_waypoints(edge,points).unwrap());assert!(art.routes.is_empty());assert!(art.set_connection_route(edge,None).unwrap());assert!(art.polylines.is_empty());
+        let mut malformed=before.clone();malformed.polylines[0].points[0].0=f32::NAN;assert!(malformed.validate().is_err());let mut malformed=before.clone();malformed.polylines[0].points.push((0.2,0.2));assert!(malformed.validate().is_ok());while malformed.polylines[0].points.len()<=MAX_ROUTE_WAYPOINTS{malformed.polylines[0].points.push((0.2,0.2));}assert!(malformed.validate().is_err());let mut invalid=art.clone();invalid.colors.push(0x1000000);let snapshot=invalid.clone();assert!(invalid.set_connection_waypoints(edge,vec![(0.5,0.5)]).is_err());assert_eq!(invalid,snapshot);
+        let mut deleted=before;deleted.remove_node(1).unwrap();assert!(deleted.polylines.is_empty());assert!(deleted.connections.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
     fn smartart_edge_mutations_clear_routes_but_layout_changes_keep_them(){
         let first=Connection{source:1,target:2};let second=Connection{source:2,target:1};let mut art=SmartArt::from_text(Layout::Process,"A\nB").unwrap();art.set_connection_route(first,Some(ElbowAxis::Horizontal)).unwrap();art.set_layout(Layout::Grid).unwrap();assert_eq!(art.routes.len(),1);
         art.set_connections(Some(vec![second])).unwrap();assert!(art.routes.is_empty());assert!(!art.set_connection_route(second,None).unwrap());art.set_connection_route(second,Some(ElbowAxis::Vertical)).unwrap();art.remove_node(1).unwrap();assert!(art.routes.is_empty());
@@ -439,6 +509,11 @@ fn smartart_validation_rejects_bad_ids_frames_text_colors_and_connections(){let 
 
     #[test]
     fn reconnecting_an_edge_removes_its_old_route(){
-        let old=Connection{source:1,target:2};let other=Connection{source:2,target:3};let replacement=Connection{source:1,target:3};let mut art=SmartArt::from_text(Layout::Grid,"A\nB\nC").unwrap();art.set_connections(Some(vec![old,other])).unwrap();art.set_connection_route(old,Some(ElbowAxis::Vertical)).unwrap();art.set_connections(Some(vec![replacement,other])).unwrap();assert!(art.routes.is_empty());assert_eq!(art.connections,Some(vec![replacement,other]));let(from,to)=art.connectors()[0];assert_eq!(art.connector_paths()[0],vec![from,to]);
+        let old=Connection{source:1,target:2};let other=Connection{source:2,target:3};let replacement=Connection{source:1,target:3};let mut art=SmartArt::from_text(Layout::Grid,"A\nB\nC").unwrap();art.set_connections(Some(vec![old,other])).unwrap();art.set_connection_route(old,Some(ElbowAxis::Horizontal)).unwrap();art.set_connections(Some(vec![replacement,other])).unwrap();assert!(art.routes.is_empty());assert_eq!(art.connections,Some(vec![replacement,other]));let(from,to)=art.connectors()[0];assert_eq!(art.connector_paths()[0],vec![from,to]);
+    }
+
+    #[test]
+    fn reconnecting_an_edge_removes_its_old_polyline(){
+        let old=Connection{source:1,target:2};let other=Connection{source:2,target:3};let replacement=Connection{source:1,target:3};let mut art=SmartArt::from_text(Layout::Grid,"A\nB\nC").unwrap();art.set_connections(Some(vec![old,other])).unwrap();art.set_connection_waypoints(old,vec![(0.4,0.4)]).unwrap();art.set_connections(Some(vec![replacement,other])).unwrap();assert!(art.polylines.is_empty());assert_eq!(art.connections,Some(vec![replacement,other]));let(from,to)=art.connectors()[0];assert_eq!(art.connector_paths()[0],vec![from,to]);
     }
 }

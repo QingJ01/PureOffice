@@ -75,7 +75,7 @@ fn shape_body(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool,animate:bo
         Kind::Shape => {}
     }
     let hidden=chrome&&v.editing&&v.selected.and_then(|i|v.active_shape(i)).is_some_and(|selected|selected.id==s.id);
-    let text_layer=if !hidden {s.text.as_ref().and_then(|t|super::text::preview(t,s.w as f32/EMU_PER_PT as f32,s.h as f32/EMU_PER_PT as f32,s.rot,scale*EMU_PER_PT as f32))} else {None};
+    let insets=s.text_margins.map(|v|v as f32/EMU_PER_PT as f32);let text_layer=if !hidden {s.text.as_ref().and_then(|t|super::text::preview_with_insets(t,s.w as f32/EMU_PER_PT as f32,s.h as f32/EMU_PER_PT as f32,s.rot,scale*EMU_PER_PT as f32,insets))} else {None};
     let shadow_layer=pureoffice_slides::shadow::layer(s,w,h,text_layer.as_ref().map(|t|&t.alpha));
     let inner=s.shadow.is_some_and(|s|s.inner);
     if !inner&&let Some(layer)=&shadow_layer {el=el.child(super::appearance::layer_image(layer));}
@@ -163,7 +163,7 @@ fn shape_body(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool,animate:bo
     if let Some(t) = &s.text {
         if let Some(layer)=text_layer {
             el=el.child(gpui::img(ImageSource::Render(layer.image)).absolute().left(px(layer.x)).top(px(layer.y)).w(px(layer.w)).h(px(layer.h)));
-        } else if !hidden {el=el.child(text(t,scale,0.1));}
+        } else if !hidden {el=el.child(text_with_insets(t,scale,s.text_margins.map(|v|v as f32)));}
     }
     if inner&&let Some(layer)=&shadow_layer {el=el.child(super::appearance::layer_image(layer));}
     el.into_any_element()
@@ -212,8 +212,10 @@ fn paint_outline(ol: &geom::Outline, o: Point<Pixels>, fill: Option<u32>, line: 
 /// A text body in its frame: insets (0.1in / 0.05in by default), vertical
 /// anchor, per-paragraph alignment, size and bullets.
 fn text(t: &TextBody, scale: f32, inset_in: f32) -> AnyElement {
-    let pt = EMU_PER_PT as f32 * scale;
-    let (ix, iy) = (inset_in * 72. * pt, inset_in * 36. * pt);
+    let emu=EMU_PER_PT as f32;text_with_insets(t,scale,[inset_in*72.*emu,inset_in*36.*emu,inset_in*72.*emu,inset_in*36.*emu])
+}
+fn text_with_insets(t:&TextBody,scale:f32,insets:[f32;4])->AnyElement {
+    let pt=EMU_PER_PT as f32*scale;let [ix,iy,rx,by]=insets.map(|v|v*scale);
     let paras = t.paras.iter().map(|p| {
         let first = p.runs.iter().find(|r| !r.text.is_empty());
         let size = first.and_then(|r| r.size).unwrap_or(p.def_size) * t.scale.max(0.3) * pt;
@@ -243,7 +245,7 @@ fn text(t: &TextBody, scale: f32, inset_in: f32) -> AnyElement {
         // An empty paragraph keeps its line.
         d.child(if s.is_empty() { " ".to_string() } else { s })
     });
-    let col = div().size_full().px(px(ix)).py(px(iy)).flex().flex_col().overflow_hidden().children(paras.collect::<Vec<_>>());
+    let col = div().size_full().pl(px(ix)).pt(px(iy)).pr(px(rx)).pb(px(by)).flex().flex_col().overflow_hidden().children(paras.collect::<Vec<_>>());
     match t.anchor {
         Anchor::Middle => col.justify_center(),
         Anchor::Bottom => col.justify_end(),

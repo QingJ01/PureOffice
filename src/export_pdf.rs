@@ -103,7 +103,8 @@ pub fn slides_doc(p: &Presentation) -> PdfDoc {
                     }
                     _ => {}
                 }
-                let shadow_text=s.shadow.and(s.text.as_ref()).and_then(|t|crate::slides::text::preview(t,sw,sh,s.rot,1.));
+                let margins=s.text_margins.map(pt);
+                let shadow_text=s.shadow.and(s.text.as_ref()).and_then(|t|crate::slides::text::preview_with_insets(t,sw,sh,s.rot,1.,margins));
                 let shadow=pureoffice_slides::shadow::layer(s,sw,sh,shadow_text.as_ref().map(|t|&t.alpha));
                 let shadow_item=|layer:&pureoffice_slides::paint::Layer|Item::Image {bytes:layer.png.as_ref().clone(),x:x+layer.x,y:y+layer.y,w:layer.w,h:layer.h,crop:None};
                 let inner=s.shadow.is_some_and(|s|s.inner);
@@ -156,8 +157,8 @@ pub fn slides_doc(p: &Presentation) -> PdfDoc {
                 }
                 let Some(t) = &s.text else {if inner&&let Some(layer)=&shadow {items.push(shadow_item(layer));}continue};
                 if s.rot.rem_euclid(360.).abs()>0.01||s.shadow.is_some() {
-                    items.push(Item::Transform {matrix:crate::slides::text::rotation(s.rot,x+sw/2.,y+sh/2.),items:crate::slides::text::items(t,x,y,sw,sh)});
-                } else {items.extend(crate::slides::text::lines(t,x,y,sw,sh));}
+                    items.push(Item::Transform {matrix:crate::slides::text::rotation(s.rot,x+sw/2.,y+sh/2.),items:crate::slides::text::items_with_insets(t,x,y,sw,sh,margins)});
+                } else {items.extend(crate::slides::text::lines_with_insets(t,x,y,sw,sh,margins));}
                 if inner&&let Some(layer)=&shadow {items.push(shadow_item(layer));}
             }
             PagePaint { items,size:None }
@@ -363,6 +364,13 @@ pub fn save<V: 'static>(name: String, doc: PdfDoc, window: &mut Window, cx: &mut
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_margin_pdf_uses_rich_rotated_text_and_shadow_preview() {
+        use pureoffice_slides::{Presentation,Shape,TextBody,Para,Run,ShadowSpec};
+        use pureoffice_core::pdf::Item;
+        let mut p=Presentation::new();p.slides[0].shapes.clear();let mut shape=Shape::new(88,"Margin text","rect",(1_270_000,1_270_000,2_286_000,1_524_000));shape.rot=27.;shape.text=Some(TextBody {scale:1.,paras:vec![Para {def_size:18.,runs:vec![Run {text:"serif ".into(),font:Some("Times New Roman".into()),size:Some(18.),..Default::default()},Run {text:"bold".into(),font:Some("Arial".into()),size:Some(22.),bold:true,..Default::default()}],..Default::default()}],..Default::default()});shape.text_margins=[254_000,127_000,76_200,50_800];shape.text_margins_explicit=true;shape.shadow=Some(ShadowSpec {blur:25_400,dist:12_700,dir:45.,..Default::default()});p.slides[0].shapes.push(shape);let doc=super::slides_doc(&p);let mut spans=Vec::new();let(mut rotated,mut images)=(false,0);fn walk(items:&[Item],spans:&mut Vec<pureoffice_core::pdf::Span>,rotated:&mut bool,images:&mut usize){for item in items{match item{Item::Text {spans:items,..}=>spans.extend(items.clone()),Item::Transform {items,..}=>{*rotated=true;walk(items,spans,rotated,images)},Item::Clip {items,..}=>walk(items,spans,rotated,images),Item::Image {..}=>*images+=1,_=>{}}}}walk(&doc.pages[0].items,&mut spans,&mut rotated,&mut images);assert!(rotated);assert!(images>=1);assert!(spans.iter().any(|s|s.font=="Times New Roman"&&!s.bold));assert!(spans.iter().any(|s|s.font=="Arial"&&s.bold));for render in [pureoffice_core::pdf::render,pureoffice_core::pdf_portable::render]{let pdf=pureoffice_pdf::Pdf::open(render(&doc).unwrap()).unwrap();assert!(pdf.text(0).contains("serif"));assert!(pdf.text(0).contains("bold"));}
+    }
+
     #[test]
     fn slide_animation_pdf_uses_final_visibility_in_both_exporters() {
         use pureoffice_slides::{Shape,TextBody,Para,Run,animation::{Animation,Effect}};
@@ -919,6 +927,7 @@ mod tests {
         let edge=Connection{source:1,target:2};let mut art=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();art.set_connections(Some(vec![edge])).unwrap();art.set_node_frame(1,Frame::new(0.1,0.1,0.2,0.2)).unwrap();art.set_node_frame(2,Frame::new(0.6,0.6,0.2,0.2)).unwrap();art.set_connection_route(edge,Some(ElbowAxis::Horizontal)).unwrap();
         let path=art.connector_paths()[0].clone();let items=diagram_items(&art,0.,0.,100.,50.);let lines=items.iter().filter_map(|item|if let Item::Line{x0,y0,x1,y1,..}=item{Some((*x0,*y0,*x1,*y1))}else{None}).collect::<Vec<_>>();assert_eq!(lines.len(),path.len()-1);
         for (line,segment) in lines.iter().zip(path.windows(2)){assert!((line.0-segment[0].0*100.).abs()<1e-4&&(line.1-segment[0].1*50.).abs()<1e-4&&(line.2-segment[1].0*100.).abs()<1e-4&&(line.3-segment[1].1*50.).abs()<1e-4);}
+        art.set_connection_waypoints(edge,vec![(0.4,0.32),(0.6,0.66)]).unwrap();let path=art.connector_paths()[0].clone();let items=diagram_items(&art,0.,0.,100.,50.);let lines=items.iter().filter_map(|item|if let Item::Line{x0,y0,x1,y1,..}=item{Some((*x0,*y0,*x1,*y1))}else{None}).collect::<Vec<_>>();assert_eq!(lines.len(),path.len()-1);for (line,segment) in lines.iter().zip(path.windows(2)){assert!((line.0-segment[0].0*100.).abs()<1e-4&&(line.1-segment[0].1*50.).abs()<1e-4&&(line.2-segment[1].0*100.).abs()<1e-4&&(line.3-segment[1].1*50.).abs()<1e-4);}
         let mut touching=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();touching.set_connections(Some(vec![edge])).unwrap();touching.set_node_frame(1,Frame::new(0.1,0.2,0.2,0.2)).unwrap();touching.set_node_frame(2,Frame::new(0.3,0.2,0.2,0.2)).unwrap();touching.set_connection_route(edge,Some(ElbowAxis::Horizontal)).unwrap();assert_eq!(touching.connector_paths()[0].len(),1);assert!(diagram_items(&touching,0.,0.,100.,50.).iter().all(|item|!matches!(item,Item::Line{..})));
     }
 
