@@ -1178,7 +1178,7 @@ fn section_story_refs(section: &El) -> Result<[Option<String>; 2], &'static str>
     Ok(refs)
 }
 
-fn section_revision(section: &El) -> Result<Option<(SectionRevision, [Option<String>; 2])>, &'static str> {
+fn section_revision(section: &El) -> Result<Option<SectionRevision>, &'static str> {
     let changes: Vec<_> = section.els("w:sectPrChange").collect();
     if changes.is_empty() { return Ok(None); }
     if changes.len() != 1 { return Err("duplicate section histories"); }
@@ -1187,12 +1187,9 @@ fn section_revision(section: &El) -> Result<Option<(SectionRevision, [Option<Str
     if previous.len() != 1 || previous[0].name != "w:sectPr" || previous[0].namespace_uri != WORD_NS
         || change.children.iter().any(|node| matches!(node, Node::Text(text) if !text.trim().is_empty()))
     { return Err("section history requires one previous section property set"); }
-    let mut prior = previous[0].clone();
-    let refs = section_story_refs(&prior)?;
-    prior.children.retain(|node| node.el().is_none_or(|element| !matches!(element.name.as_str(), "w:headerReference" | "w:footerReference")));
-    let raw = serialize_el(&prior);
+    let raw = serialize_el(previous[0]);
     let setup = strict_section_setup(&raw).ok_or("previous section properties are not exactly modeled")?;
-    Ok(Some((SectionRevision { metadata: RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() }, previous: Box::new(setup), raw }, refs)))
+    Ok(Some(SectionRevision { metadata: RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() }, previous: Box::new(setup), raw }))
 }
 
 fn validate_row_revision_table(table: &El) -> Result<bool, ImportError> {
@@ -1490,17 +1487,17 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                     let source_hf_refs = source_sections.get(section_index).map(|(_, refs)| Box::new(refs.clone()));
                     imp.extra_sections.push(serialize_el(sp));
                     let revision = section_revision(sp).map_err(|reason| revision_unsupported(&main, reason))?
-                        .map(|(mut revision, previous_refs)| {
-                            let inherited = section_index.checked_sub(1).and_then(|index| source_sections.get(index));
+                        .map(|mut revision| {
                             let explicit = section_story_refs(sp).map_err(|reason| revision_unsupported(&main, reason))?;
-                            let same_stories = (0..6).all(|index| {
+                            let valid_refs = super::HEADER_FOOTER_SLOTS.iter().enumerate().all(|(index, (kind, _))| {
                                 let current = source_hf_refs.as_ref().and_then(|refs| refs[index].as_ref());
                                 if index >= 2 { return current.is_none(); }
-                                let previous = previous_refs[index].as_ref().or_else(|| inherited.and_then(|(_, refs)| refs[index].as_ref()));
-                                previous == current && explicit[index].as_ref().is_none_or(|id| Some(id) == current)
+                                explicit[index].as_ref().is_none_or(|id| Some(id) == current)
+                                    && current.is_none_or(|id| main_rels.iter().any(|rel| &rel.id == id
+                                        && rel.short_kind() == *kind && !rel.external && z.get(&rel.target).is_some()))
                             });
-                            if !same_stories || !super::section_revision_stories_supported(&new_page) {
-                                return Err(revision_unsupported(&main, "section history changes header or footer stories"));
+                            if !valid_refs || !super::section_revision_stories_supported(&new_page) {
+                                return Err(revision_unsupported(&main, "unsupported section header or footer stories"));
                             }
                             revision.previous.header = new_page.header.clone();
                             revision.previous.footer = new_page.footer.clone();
@@ -4429,16 +4426,26 @@ mod revision_import_preflight_tests {
     }
 
     #[test]
-    fn section_revision_refuses_to_change_footer_relationships() {
+    fn section_revision_keeps_current_footer_relationship_out_of_history() {
         let footer = format!("<w:ftr xmlns:w=\"{WORD_NS}\"><w:p/></w:ftr>");
         let previous = crate::docx::sect_children(&PageSetup::default());
         let current = crate::docx::sect_children(&PageSetup { portrait: false, ..Default::default() });
-        let make = |previous_id| {
-            let body = format!(r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId1"/>{current}<w:sectPrChange w:id="91"><w:sectPr><w:footerReference w:type="default" r:id="{previous_id}"/>{previous}</w:sectPr></w:sectPrChange></w:sectPr></w:pPr></w:p>"#);
-            related_docx("word/document.xml", &wml(&body), &[("footer", "word/footer1.xml", &footer), ("footer", "word/footer2.xml", &footer)])
+        let make = |previous_ref: &str| {
+            let body = format!(r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId1"/>{current}<w:sectPrChange w:id="91"><w:sectPr>{previous_ref}{previous}</w:sectPr></w:sectPrChange></w:sectPr></w:pPr></w:p>"#);
+            related_docx("word/document.xml", &wml(&body), &[("footer", "word/footer1.xml", &footer)])
         };
-        assert!(import(&make("rId1"), &ImportOptions::default()).is_ok());
-        assert!(matches!(import(&make("rId2"), &ImportOptions::default()), Err(ImportError::Unsupported(_))));
+        let file = make("");
+        let source = Package::read(&file).unwrap();
+        let reopened = import(&file, &ImportOptions::default()).unwrap();
+        let saved = export_preserving(&reopened.doc, &Options { page: Some(&reopened.page), ..Default::default() }, Some(&source), FileKind::Docx).unwrap();
+        let package = Package::read(&saved.bytes).unwrap();
+        let xml = package.text("word/document.xml").unwrap();
+        let (outer, change) = xml.split_once("<w:sectPrChange").unwrap();
+        let (history, _) = change.split_once("</w:sectPrChange>").unwrap();
+        assert!(outer.contains(r#"<w:footerReference w:type="default" r:id="rId1""#));
+        assert!(!history.contains("Reference"));
+        assert!(import(&saved.bytes, &ImportOptions::default()).is_ok());
+        assert!(matches!(import(&make(r#"<w:footerReference w:type="default" r:id="rId1"/>"#), &ImportOptions::default()), Err(ImportError::Unsupported(_))));
     }
 
     #[test]

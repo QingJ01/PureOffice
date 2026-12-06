@@ -477,13 +477,8 @@ impl DocxWriter<'_> {
             section.push_str(&sect_children(setup));
         }
         if let Some(revision) = revision {
-            let mut previous = if revision.raw.is_empty() { format!("<w:sectPr>{}</w:sectPr>", sect_children(&revision.previous)) } else { revision.raw.clone() };
-            for (index, (kind, slot)) in HEADER_FOOTER_SLOTS.into_iter().take(2).enumerate().rev() {
-                if let Some(id) = &self.effective_header_footer_refs[index] {
-                    let reference = format!("<w:{kind}Reference w:type=\"{slot}\" r:id=\"{}\"/>", xml(id));
-                    previous = section_with_first_child(&previous, &reference);
-                }
-            }
+            // OOXML CT_SectPrBase history excludes header/footer references.
+            let previous = if revision.raw.is_empty() { format!("<w:sectPr>{}</w:sectPr>", sect_children(&revision.previous)) } else { revision.raw.clone() };
             let metadata = Tracked { kind: TrackKind::Ins, id: revision.metadata.id.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone() };
             write!(section, "<w:sectPrChange{}>{previous}</w:sectPrChange>", revision_attrs(&metadata)).unwrap();
         }
@@ -1723,20 +1718,6 @@ pub(crate) fn section_revision_stories_supported(setup: &PageSetup) -> bool {
 
 pub(crate) fn section_prior_supported(setup: &crate::page::PageSetup, raw: &str) -> bool {
     section_setup_supported(setup) && (raw.is_empty() || import::strict_section_setup(raw).is_some_and(|previous| sect_children(&previous) == sect_children(setup)))
-}
-
-fn section_with_first_child(raw: &str, child: &str) -> String {
-    let mut reader = quick_xml::Reader::from_str(raw);
-    loop {
-        match reader.read_event().expect("validated section XML") {
-            quick_xml::events::Event::Start(_) => {
-                let end = reader.buffer_position() as usize;
-                return format!("{}{child}{}", &raw[..end], &raw[end..]);
-            }
-            quick_xml::events::Event::Eof => panic!("missing validated section root"),
-            _ => {}
-        }
-    }
 }
 
 /// settings.xml; `w:evenAndOddHeaders` when the doc has odd/even headers.
