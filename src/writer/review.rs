@@ -22,6 +22,10 @@ fn first_position(blocks: &[Block]) -> Option<Pos> {
 
 fn changes(blocks: &[Block], out: &mut Vec<Change>) {
     for b in blocks {
+        if let Some(revision) = &b.move_revision && revision.source && revision.index == 0 {
+            let start = Pos::new(b.id, 0);
+            out.push(Change { start, end: Pos::new(b.id, b.text.len()), kind: ReviewKind::Move, id: revision.name.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone(), label: crate::settings::tr("移动", "Move").into(), text: b.text.text.clone() });
+        }
         for (r, m) in b.text.spans() {
             if let Some(tracked) = &m.tracked {
                 out.push(Change { start: Pos::new(b.id, r.start), end: Pos::new(b.id, r.end), kind: ReviewKind::Text, id: tracked.id.clone(), author: tracked.author.clone(), date: tracked.date.clone(), label: if tracked.kind == crate::model::TrackKind::Ins { crate::settings::tr("插入", "Insertion").into() } else { crate::settings::tr("删除", "Deletion").into() }, text: b.text.text[r.clone()].to_string() });

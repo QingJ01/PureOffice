@@ -118,7 +118,14 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(36) {
+    match rng.below(37) {
+        36 => {
+            let ids: Vec<_> = c.doc.blocks.iter().filter(|block| crate::move_revision::plain(block) && block.move_revision.is_none()).map(|block| block.id).collect();
+            if ids.len() < 2 { return "move_skipped".into(); }
+            c.set_tracking(true, "Fuzz Author");
+            c.move_block(*rng.pick(&ids), *rng.pick(&ids), rng.below(2) == 0);
+            "tracked_move".into()
+        }
         35 => {
             let sections: Vec<_> = c.doc.blocks.iter().filter(|block| matches!(block.kind, BlockKind::Section { .. })).map(|block| block.id).collect();
             if sections.is_empty() { return "tracked_section_skipped".into(); }

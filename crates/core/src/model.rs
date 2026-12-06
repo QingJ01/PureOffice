@@ -113,11 +113,25 @@ pub struct Tracked {
     pub date: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RevisionMetadata {
     pub id: String,
     pub author: String,
     pub date: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveRevision {
+    pub metadata: RevisionMetadata,
+    pub name: String,
+    pub from_range: String,
+    pub to_range: String,
+    pub run_id: String,
+    pub paragraph_id: String,
+    pub source: bool,
+    pub index: usize,
+    pub count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1310,6 +1324,7 @@ pub struct Block {
     pub paragraph_format_revision: Option<ParagraphFormatRevision>,
     pub paragraph_mark: Option<Tracked>,
     pub section_revision: Option<SectionRevision>,
+    pub move_revision: Option<MoveRevision>,
 }
 
 impl Block {
@@ -1326,6 +1341,7 @@ impl Block {
             paragraph_format_revision: None,
             paragraph_mark: None,
             section_revision: None,
+            move_revision: None,
         }
     }
 

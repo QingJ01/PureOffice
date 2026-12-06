@@ -4,6 +4,7 @@ use pureoffice_opc::{FileKind, compatibility::Report};
 pub fn report(doc: &Document, kind: FileKind) -> Report {
     let mut r=Report::default();
     if !matches!(kind,FileKind::Doc|FileKind::Rtf|FileKind::Txt|FileKind::Markdown) {return r;}
+    if crate::move_revision::present(doc) {r.add("writer.move-revisions","此导出会展开移动修订并丢失配对关系；请用 DOCX 保留修订","This export flattens move revisions and loses their pairing; use DOCX to retain revisions",false);}
     r.add("writer.layout","此导出仅支持有限模型；页面设置、页眉页脚及未知格式信息不能完整保留","This export uses a limited model; page settings, headers/footers and unknown formatting are not fully preserved",false);
     if kind==FileKind::Txt {
         r.add("writer.text","纯文本仅导出顶层段落文字；嵌套内容、表格、对象和格式会丢失","Plain text exports only top-level paragraph text; nested content, tables, objects and formatting are lost",false);

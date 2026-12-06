@@ -98,17 +98,19 @@ fn attrs_of(e: &quick_xml::events::BytesStart) -> Result<Vec<(String, String)>> 
 
 pub fn parse(xml: &str) -> Result<Document> {
     let nodes = parse_dom(xml)?;
-    fn validate_section_attributes(nodes: &[Node], parent: &str) -> Result<()> {
+    fn validate_section_and_move_attributes(nodes: &[Node], parent: &str) -> Result<()> {
         for node in nodes {
             if let Node::El(element) = node {
                 parse_section_revision(element)?;
+                parse_move_revision(element)?;
+                if element.attr("move-revision").is_some() && !matches!(parent, "" | "document" | "doc" | "fragment") { anyhow::bail!("nested move revisions are unsupported"); }
                 if element.attr("section-previous").is_some() && !matches!(parent, "" | "document" | "doc" | "fragment") { anyhow::bail!("nested section revisions are unsupported"); }
-                validate_section_attributes(&element.children, &element.name)?;
+                validate_section_and_move_attributes(&element.children, &element.name)?;
             }
         }
         Ok(())
     }
-    validate_section_attributes(&nodes, "")?;
+    validate_section_and_move_attributes(&nodes, "")?;
     fn validate_row_attributes(nodes: &[Node], accepts_rows: bool) -> Result<()> {
         for element in nodes.iter().filter_map(|node| if let Node::El(e) = node { Some(e) } else { None }) {
             let name = element.name.as_str();
@@ -198,6 +200,7 @@ pub fn parse(xml: &str) -> Result<Document> {
         Ok(())
     }
     validate_row_context(&doc.blocks, true)?;
+    crate::move_revision::validate(&doc).map_err(anyhow::Error::msg)?;
     Ok(doc)
 }
 
@@ -646,6 +649,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
     block.paragraph_mark = parse_tracked_attrs(e, "pmark");
     block.paragraph_format_revision = parse_paragraph_format_revision(e);
     block.section_revision = parse_section_revision(e)?;
+    block.move_revision = parse_move_revision(e)?;
     out.push(block);
     Ok(())
 }
@@ -676,6 +680,15 @@ fn parse_section_revision(element: &Element) -> Result<Option<SectionRevision>> 
         }
     }
     Ok(Some(SectionRevision { metadata: RevisionMetadata { id: element.attr("section-id").unwrap().into(), author: element.attr("section-author").unwrap().into(), date: element.attr("section-date").unwrap().into() }, previous: Box::new(setup), raw: raw.into() }))
+}
+
+fn parse_move_revision(element: &Element) -> Result<Option<MoveRevision>> {
+    if element.attrs.iter().any(|(name, _)| name.rsplit(':').next().unwrap_or(name).starts_with("move-") && name != "move-revision") { anyhow::bail!("unknown move revision attribute"); }
+    let Some(raw) = element.attr("move-revision") else { return Ok(None) };
+    if element.name != "p" || element.attrs.iter().filter(|(name, _)| name == "move-revision").count() != 1 { anyhow::bail!("orphan move revision metadata"); }
+    let revision: MoveRevision = serde_json::from_str(raw)?;
+    if serde_json::to_string(&revision)? != raw { anyhow::bail!("noncanonical move revision metadata"); }
+    Ok(Some(revision))
 }
 
 fn parse_li(li: &Element, ordered: bool) -> Result<Block> {
@@ -1520,7 +1533,8 @@ fn write_text_with_children(b: &Block, close: &str, s: &mut String, depth: usize
 
 fn write_block(b: &Block, s: &mut String, depth: usize) {
     indent(s, depth);
-    let al = format!("{}{}{}{}", align_attr(b.align), bg_attr(b), para_attr(b), block_revision_attrs(b));
+    let mut al = format!("{}{}{}{}", align_attr(b.align), bg_attr(b), para_attr(b), block_revision_attrs(b));
+    if let Some(revision) = &b.move_revision { al.push_str(&format!(" move-revision=\"{}\"", esc_attr(&serde_json::to_string(revision).unwrap()))); }
     let fo = folded_attr(b.folded && b.kind.has_text());
     match &b.kind {
         BlockKind::Text => {

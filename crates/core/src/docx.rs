@@ -779,6 +779,18 @@ impl DocxWriter<'_> {
                 }
                 BlockKind::Text => {
                     seq = None;
+                    if let Some(revision) = &b.move_revision {
+                        let kind = if revision.source { "moveFrom" } else { "moveTo" };
+                        let range = if revision.source { &revision.from_range } else { &revision.to_range };
+                        let metadata = Tracked { kind: TrackKind::Ins, id: revision.run_id.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone() };
+                        let paragraph_mark = Tracked { id: revision.paragraph_id.clone(), ..metadata.clone() };
+                        if revision.index == 0 { write!(out, "<w:{kind}RangeStart w:id=\"{}\" w:name=\"{}\" w:author=\"{}\" w:date=\"{}\"/>", xml_attr(range), xml_attr(&revision.name), xml_attr(&metadata.author), xml_attr(&metadata.date)).unwrap(); }
+                        write!(out, "<w:p><w:pPr><w:rPr><w:{kind}{}/></w:rPr></w:pPr><w:{kind}{}>", revision_attrs(&paragraph_mark), revision_attrs(&metadata)).unwrap();
+                        out.push_str(&self.runs(&b.text));
+                        write!(out, "</w:{kind}></w:p>").unwrap();
+                        if revision.index + 1 == revision.count { write!(out, "<w:{kind}RangeEnd w:id=\"{}\"/>", xml_attr(range)).unwrap(); }
+                        continue;
+                    }
                     let ppr = self.ppr(b, None, depth, None);
                     out.push_str(&self.para(&b.text, &ppr, None));
                     out.push_str(&self.blocks(&b.children, depth));
