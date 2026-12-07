@@ -3246,6 +3246,7 @@ impl Core {
         let ids = self.selected_blocks();
         if ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return; }
         if ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_section_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::Structure); return; }
+        let ids: Vec<_> = ids.into_iter().filter(|id| self.can_indent(*id)).collect();
         if ids.is_empty() {
             return;
         }
@@ -3310,6 +3311,7 @@ impl Core {
         if self.guard_pending_moves() { return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         let ids = self.selected_blocks();
+        let ids: Vec<_> = ids.into_iter().filter(|id| self.can_outdent(*id)).collect();
         if ids.is_empty() {
             return;
         }
@@ -6508,6 +6510,19 @@ mod tests {
         assert_eq!(c.doc.blocks[0].children.len(), 1);
         c.outdent();
         assert_eq!(c.doc.blocks.len(), 3);
+    }
+
+    #[test]
+    fn ineffective_indentation_does_not_checkpoint() {
+        let mut c = doc("<title>T</title><p>a</p>");
+        let block = c.doc.blocks[0].id;
+        let before = c.doc.clone();
+        c.select_block(block);
+        c.indent();
+        assert_eq!(c.doc, before);
+        c.outdent();
+        assert_eq!(c.doc, before);
+        assert!(!c.undo());
     }
 
     #[test]
