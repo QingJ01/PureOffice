@@ -400,6 +400,7 @@ impl WriterView {
     pub fn apply_dialog_result(&mut self, result: &DialogResult, window: &mut Window, cx: &mut Context<Self>) {
         let boundary = match result {
             DialogResult::TrackingAuthor(_) | DialogResult::FromTemplate { .. } => None,
+            DialogResult::PageSetup { .. } if self.sect_edit.is_some() => None,
             DialogResult::PageSetup { .. } | DialogResult::HeaderFooter(_) | DialogResult::InsertTable { .. } | DialogResult::InsertToc { .. } => Some(crate::editor::core::TrackEditError::Structure),
             DialogResult::FontStyle(_) | DialogResult::Paragraph(_) => None,
             DialogResult::InsertLink { .. } => Some(crate::editor::core::TrackEditError::Formatting),
@@ -1101,11 +1102,12 @@ mod docx_save_toc_regression_tests {
             colspan: 1,
             rowspan: 1,
         };
-        let table = Block::new(BlockKind::Table(Table {
+        let table = Block::new(BlockKind::Table(Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![100.],
             col_aligns: vec![None],
             header_rows: 0,
             header_col: false,
+            row_revisions: vec![None],
             rows: vec![vec![cell]],
         }), RichText::default());
         assert!(docx_save_toc(&Document { blocks: vec![table], ..Default::default() }, Some(&empty_source)).unwrap());

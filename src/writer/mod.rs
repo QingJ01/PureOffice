@@ -692,17 +692,19 @@ impl WriterView {
 
     /// 行/列 insertion and deletion at the caret (⌥⌘ shortcuts + context menu).
     pub fn table_op(&mut self, op: TableOp, cx: &mut Context<Self>) {
-        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         let Some((table, r, c)) = self.core.cell_of(self.core.sel.head.block) else { return };
+        if self.core.table(table).is_some_and(|table| table.has_pending_revisions()) {
+            self.core.reject_track_edit(crate::editor::core::TrackEditError::PendingRowRevisions);
+            self.show_track_error(cx); return;
+        }
+        if !matches!(op, TableOp::InsertRowBelow | TableOp::InsertRowAbove | TableOp::DeleteRow | TableOp::InsertColRight | TableOp::InsertColLeft | TableOp::DeleteCol)
+            && self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         match op {
             TableOp::InsertRowBelow => self.core.table_insert(table, false, r + 1),
             TableOp::InsertRowAbove => self.core.table_insert(table, false, r),
             TableOp::InsertColRight => self.core.table_insert(table, true, c + 1),
             TableOp::InsertColLeft => self.core.table_insert(table, true, c),
-            TableOp::DeleteRow => {
-                self.core.cell_sel = Some(CellSel { table, anchor: (r, 0), head: (r, 0), kind: CellSelKind::Rows });
-                self.core.table_delete_selected();
-            }
+            TableOp::DeleteRow => self.core.table_delete_row(table, r),
             TableOp::DeleteCol => {
                 self.core.cell_sel = Some(CellSel { table, anchor: (0, c), head: (0, c), kind: CellSelKind::Cols });
                 self.core.table_delete_selected();
@@ -724,12 +726,13 @@ impl WriterView {
     pub fn insert_table(&mut self, rows: usize, cols: usize, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         self.core.checkpoint(EditKind::Other);
-        let table = crate::model::Table {
+        let table = crate::model::Table { column_grid: None, column_revisions: vec![None; cols.max(1)],
             col_widths: vec![100.; cols.max(1)],
             col_aligns: vec![],
             header_rows: 0,
             header_col: false,
             rows: (0..rows.max(1)).map(|_| (0..cols.max(1)).map(|_| crate::model::TableCell::empty()).collect()).collect(),
+            row_revisions: vec![None; rows.max(1)],
         };
         self.core.insert_blocks(vec![crate::model::Block::new(crate::model::BlockKind::Table(table), crate::model::RichText::default())]);
         self.core.dirty = false;
@@ -892,6 +895,10 @@ impl WriterView {
                 return false;
             }
         } else {
+            if edits.iter().any(|(id, _, _)| self.core.block(*id).is_some_and(|block| block.move_revision.is_some())) {
+                self.core.reject_track_edit(crate::editor::core::TrackEditError::Formatting);
+                return false;
+            }
             self.core.begin_edit_batch();
             for (id, range, replacement) in edits.iter().rev() {
                 self.core.replace_in_block(*id, range.clone(), replacement);
@@ -1405,7 +1412,6 @@ impl WriterView {
     /// 缩进 增/减 (Ribbon ⇤ ⇥).
     pub fn indent(&mut self, out: bool, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
-        self.core.checkpoint(EditKind::Other);
         if out { self.core.outdent() } else { self.core.indent() }
         self.core.dirty = false;
         self.changed(cx);
@@ -3093,6 +3099,66 @@ mod ime_tests {
         (core, id)
     }
 
+    #[gpui::test]
+    fn pr25_055b81c4_0003_replace_all_cannot_leave_partial_edits_clean(cx: &mut TestAppContext) {
+        for pending in [true, false] {
+            let mut core = Core::new(Document { blocks: ["FindToken", "FindToken", "last"].into_iter().map(Block::text).collect(), tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+            if pending { core.move_block(core.doc.blocks[0].id, core.doc.blocks[2].id, true); }
+            core.doc.tracking.enabled = false;
+            let view = cx.add_window(|window, cx| WriterView::build(core.doc, None, Default::default(), window, cx));
+            view.update(cx, |view, _, cx| {
+                view.rescan("FindToken", true, cx);
+                let before = view.core.doc.clone(); view.dirty_flag.set(false);
+                let changed = view.replace_all("Replaced"); view.changed(cx);
+                assert!(view.core.doc == before || view.dirty_flag.get(), "partial replacement left the document clean");
+                if pending { assert!(!changed); assert_eq!(view.core.doc, before); assert!(!view.dirty_flag.get()); assert!(!view.core.undo()); }
+                else { assert!(changed); assert!(view.dirty_flag.get()); assert!(view.core.undo()); assert_eq!(view.core.doc, before); }
+            }).unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn writer_indent_adds_undo_only_for_effective_edits(cx: &mut TestAppContext) {
+        let parent = Block::text("parent");
+        let child = Block::text("child");
+        let child_id = child.id;
+        let view = cx.add_window(|window, cx| WriterView::build(Document { blocks: vec![parent, child], ..Default::default() }, None, Default::default(), window, cx));
+        view.update(cx, |view, _, cx| {
+            view.core.select_block(child_id);
+            let before = view.core.doc.clone();
+            view.indent(false, cx);
+            assert_ne!(view.core.doc, before);
+            assert!(view.core.undo());
+            assert_eq!(view.core.doc, before);
+            assert!(!view.core.undo());
+        }).unwrap();
+
+        let cell = Block::text("cell");
+        let table = crate::model::Table { column_grid: None, column_revisions: vec![None],
+            col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
+            row_revisions: vec![None],
+            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
+        };
+        let table = Block::new(BlockKind::Table(table), RichText::default());
+        let table_id = table.id;
+        let mut seed = Core::new(Document {
+            blocks: vec![Block::text("parent"), table],
+            tracking: TrackSettings { enabled: true, author: "Ada".into() },
+            ..Default::default()
+        });
+        seed.table_insert(table_id, true, 1);
+        seed.set_tracking(false, "Ada");
+        assert!(seed.table(table_id).unwrap().has_column_revisions());
+        let view = cx.add_window(|window, cx| WriterView::build(seed.doc, None, Default::default(), window, cx));
+        view.update(cx, |view, _, cx| {
+            view.core.select_block(table_id);
+            let before = view.core.doc.clone();
+            view.indent(false, cx);
+            assert_eq!(view.core.doc, before);
+            assert!(!view.core.undo());
+        }).unwrap();
+    }
+
     fn assert_page_outputs(view: &WriterView, expected: &PageSetup) {
         assert_eq!(view.page_setup(), expected);
         assert!((view.pages.content_w() - expected.content_w()).abs() < 0.01);
@@ -3304,8 +3370,8 @@ mod ime_tests {
     fn writer_table_cell_gap_matches_gpui_shaped_lines(cx:&mut TestAppContext) {
         let tracked=|kind:Option<crate::model::TrackKind>|{let mut text=RichText::default();let marks=kind.map(|kind|crate::model::Tracked {kind,id:"cell-gap".into(),author:"Writer test".into(),date:"2026-03-04T05:06:07Z".into()});text.push("A\nZ",crate::model::Marks {tracked:marks,..Default::default()});text.push(" END",Default::default());Block::new(BlockKind::Text,text)};
         let blocks=vec![tracked(None),tracked(Some(crate::model::TrackKind::Ins)),tracked(Some(crate::model::TrackKind::Del)),Block::text(&"wrap ".repeat(120)),Block::text("")];let ids=blocks.iter().map(|block|block.id).collect::<Vec<_>>();
-        let rows=blocks.into_iter().map(|block|vec![crate::model::TableCell {blocks:vec![block],bg:None,border:None,valign:None,colspan:1,rowspan:1}]).collect();
-        let table=Block::new(BlockKind::Table(crate::model::Table {col_widths:vec![100.],col_aligns:vec![None],header_rows:0,header_col:false,rows}),RichText::default());let table_id=table.id;let doc=Document {blocks:vec![table],..Default::default()};
+        let rows:Vec<_>=blocks.into_iter().map(|block|vec![crate::model::TableCell {blocks:vec![block],bg:None,border:None,valign:None,colspan:1,rowspan:1}]).collect();
+        let table=Block::new(BlockKind::Table(crate::model::Table { column_grid: None, column_revisions: vec![None; 1],col_widths:vec![100.],col_aligns:vec![None],header_rows:0,header_col:false,row_revisions:vec![None;rows.len()],rows}),RichText::default());let table_id=table.id;let doc=Document {blocks:vec![table],..Default::default()};
         let view=cx.add_window(|window,cx|WriterView::build(doc,None,Default::default(),window,cx));
         view.update(cx,|view,window,_|{view.repaginate(window);let table=view.core.doc.blocks.iter().find(|block|block.id==table_id).unwrap();let BlockKind::Table(table)=&table.kind else {unreachable!()};let mut tracked_heights=vec![];
             for (row,id) in ids.iter().enumerate() {let block=&table.rows[row][0].blocks[0];let lines=&view.pages.inlines[id];match row {0..=2=>assert_eq!(lines.len(),2),3=>assert!(lines.len()>1),_=>assert_eq!(lines.len(),1)};let children=super::layout::cell_rich_child_count(block,Some(lines));assert_eq!(children,lines.len());let style=super::layout::run_style(&block.kind,0);let expected=4.+lines.iter().map(|line|line.h_or(style.line)).sum::<f32>()+super::layout::CELL_RICH_GAP*children.saturating_sub(1) as f32;let height=view.pages.table_rows[&table_id][row];assert!((height-expected).abs()<0.01,"row {row} has {height}px, expected {expected}px");assert!(height+0.01>=expected);if row<3 {tracked_heights.push(height);} }
@@ -3401,17 +3467,49 @@ mod ime_tests {
     }
 
     #[gpui::test]
+    fn writer_refused_tracked_row_delete_preserves_typing(cx: &mut TestAppContext) {
+        for (rows, header_rows) in [(1, 0), (2, 1)] {
+            let rows: Vec<_> = (0..rows).map(|_| vec![crate::model::TableCell {
+                blocks: vec![Block::text("cell")], ..crate::model::TableCell::empty()
+            }]).collect();
+            let cell_id = rows[0][0].blocks[0].id;
+            let table = Block::new(BlockKind::Table(crate::model::Table {
+                column_grid: None, column_revisions: vec![None],
+                col_widths: vec![100.], col_aligns: vec![], header_rows, header_col: false,
+                row_revisions: vec![None; rows.len()], rows,
+            }), RichText::default());
+            let doc = Document {
+                blocks: vec![table], tracking: TrackSettings { enabled: true, author: "Ada".into() },
+                ..Default::default()
+            };
+            let view = cx.add_window(|window, cx| WriterView::build(doc, None, Default::default(), window, cx));
+            view.update(cx, |view, window, cx| {
+                let caret = Selection::caret(Pos::new(cell_id, 4));
+                view.core.sel = caret;
+                let before = view.core.doc.clone();
+                view.table_op(super::TableOp::DeleteRow, cx);
+                assert_eq!(view.core.doc, before);
+                assert!(view.notice.is_some());
+                EntityInputHandler::replace_text_in_range(view, None, "!", window, cx);
+                assert_eq!(view.core.text_of(cell_id).unwrap().text, "cell!", "row deletion refusal blocked typing");
+                assert!(view.core.cell_sel.is_none());
+            }).unwrap();
+        }
+    }
+
+    #[gpui::test]
     fn writer_entity_input_handler_tracks_text_after_table_click_and_end(cx: &mut TestAppContext) {
         let cell = Block::text("CELL baseline");
         let cell_id = cell.id;
         let body = Block::text("TRACKING BASELINE");
         let body_id = body.id;
         let second_cell = Block::text("other");
-        let table = crate::model::Table {
+        let table = crate::model::Table { column_grid: None, column_revisions: vec![None; 2],
             col_widths: vec![50., 50.],
             col_aligns: vec![None, None],
             header_rows: 0,
             header_col: false,
+            row_revisions: vec![None],
             rows: vec![vec![
                 crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
                 crate::model::TableCell { blocks: vec![second_cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
@@ -3477,11 +3575,12 @@ mod ime_tests {
         let body = Block::text("TRACKING BASELINE");
         let body_id = body.id;
         let second_cell = Block::text("other");
-        let table = crate::model::Table {
+        let table = crate::model::Table { column_grid: None, column_revisions: vec![None; 2],
             col_widths: vec![50., 50.],
             col_aligns: vec![None, None],
             header_rows: 0,
             header_col: false,
+            row_revisions: vec![None],
             rows: vec![vec![
                 crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
                 crate::model::TableCell { blocks: vec![second_cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
@@ -3580,8 +3679,9 @@ mod ime_tests {
     fn writer_review_reject_undo_redo_dispatches_after_navigation(cx: &mut TestAppContext) {
         let cell = Block::text("中文 baseline");
         let id = cell.id;
-        let table = crate::model::Table {
+        let table = crate::model::Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
+            row_revisions: vec![None],
             rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
         };
         let table = Block::new(BlockKind::Table(table), RichText::default());
@@ -3687,8 +3787,9 @@ mod ime_tests {
     fn writer_review_undo_redo_dispatches_through_office_window(cx: &mut TestAppContext) {
         let cell = Block::text("中文 baseline");
         let id = cell.id;
-        let table = crate::model::Table {
+        let table = crate::model::Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
+            row_revisions: vec![None],
             rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
         };
         let table = Block::new(BlockKind::Table(table), RichText::default());

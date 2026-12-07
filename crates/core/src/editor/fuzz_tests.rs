@@ -118,7 +118,58 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(34) {
+    match rng.below(38) {
+        37 => {
+            let tables: Vec<_> = c.doc.blocks.iter().filter_map(|block| matches!(block.kind, BlockKind::Table(_)).then_some(block.id)).collect();
+            if tables.is_empty() { return "tracked_table_column_skipped".into(); }
+            let table = *rng.pick(&tables);
+            let count = c.table(table).unwrap().ncols();
+            c.set_tracking(true, "Fuzz Author");
+            if rng.chance(50) { c.table_insert(table, true, rng.below(count + 1)); }
+            else if count > 0 {
+                let col = rng.below(count);
+                c.select_cells(CellSel { table, anchor: (0, col), head: (0, col), kind: CellSelKind::Cols });
+                c.table_delete_selected();
+            }
+            if rng.chance(30) && let Some(group) = c.table(table).and_then(|table| table.column_grid.as_ref()).map(|grid| grid.id.clone()) {
+                c.review_by_id(ReviewKind::TableColumn, &group, rng.chance(50));
+            }
+            "tracked_table_column".into()
+        }
+        36 => {
+            let ids: Vec<_> = c.doc.blocks.iter().filter(|block| crate::move_revision::plain(block) && block.move_revision.is_none()).map(|block| block.id).collect();
+            if ids.len() < 2 { return "move_skipped".into(); }
+            c.set_tracking(true, "Fuzz Author");
+            c.move_block(*rng.pick(&ids), *rng.pick(&ids), rng.below(2) == 0);
+            "tracked_move".into()
+        }
+        35 => {
+            let sections: Vec<_> = c.doc.blocks.iter().filter(|block| matches!(block.kind, BlockKind::Section { .. })).map(|block| block.id).collect();
+            if sections.is_empty() { return "tracked_section_skipped".into(); }
+            let section = *rng.pick(&sections);
+            let mut setup = c.section_setup(section).unwrap();
+            setup.portrait = !setup.portrait;
+            c.set_tracking(true, "Fuzz Author");
+            c.set_section_page(section, setup);
+            "tracked_section_page".into()
+        }
+        34 => {
+            let mut tables = Vec::new();
+            c.doc.for_each_block(|block| if matches!(block.kind, BlockKind::Table(_)) { tables.push(block.id); });
+            if tables.is_empty() { return "tracked_table_row_skipped".into(); }
+            let table = *rng.pick(&tables);
+            let nr = c.table(table).map_or(0, |table| table.rows.len());
+            c.set_tracking(true, "Fuzz Author");
+            if rng.chance(50) {
+                c.table_insert(table, false, rng.below(nr + 1));
+                "tracked_table_row_insert".into()
+            } else if nr > 0 {
+                let row = rng.below(nr);
+                c.select_cells(CellSel { table, anchor: (row, 0), head: (row, 0), kind: CellSelKind::Rows });
+                c.table_delete_selected();
+                "tracked_table_row_delete".into()
+            } else { "tracked_table_row_skipped".into() }
+        }
         33 => {
             let candidates: Vec<_> = us.windows(2).filter_map(|pair| {
                 let (left, right) = (pair[0], pair[1]);
@@ -511,6 +562,7 @@ fn check_text(t: &RichText, at: &str) -> Result<(), String> {
 
 fn check_table(t: &Table, at: &str) -> Result<(), String> {
     let (nr, nc) = (t.rows.len(), t.ncols());
+    if !t.column_revisions_aligned() { return Err(format!("{at}: column revision metadata is not aligned")); }
     if nr == 0 || nc == 0 {
         return Err(format!("{at}: empty table {nr}×{nc}"));
     }
@@ -589,6 +641,7 @@ fn check(c: &Core) -> Result<(), String> {
         return Err("document has no blocks".into());
     }
     check_text(&c.doc.title, "title")?;
+    crate::column_revision::validate(&c.doc).map_err(str::to_string)?;
     check_blocks(&c.doc.blocks, None, &mut HashSet::new())?;
     let us = c.units();
     if let Some(bs) = c.block_sel {

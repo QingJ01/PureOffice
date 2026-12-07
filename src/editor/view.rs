@@ -916,11 +916,12 @@ impl Editor {
     }
 
     fn insert_table(&mut self, rows: usize, cols: usize) {
-        let t = Table {
+        let t = Table { column_grid: None, column_revisions: vec![None; cols],
             col_widths: vec![100.; cols],
             col_aligns: vec![],
             header_rows: 0,
             header_col: false,
+            row_revisions: vec![None; rows],
             rows: (0..rows).map(|_| (0..cols).map(|_| TableCell::empty()).collect()).collect(),
         };
         let first = t.rows[0][0].blocks[0].id;

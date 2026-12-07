@@ -9,6 +9,7 @@ pub fn has_macros(source: &Package) -> bool {
 
 /// Regenerate editable content without discarding the original package or VBA.
 pub fn export_preserving(doc: &Document, opts: &Options, source: Option<&Package>, kind: FileKind) -> Result<ExportDocx,String> {
+    crate::column_revision::validate(doc).map_err(str::to_string)?;
     let ct=match kind {
         FileKind::Docx=>"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
         FileKind::Docm=>"application/vnd.ms-word.document.macroEnabled.main+xml",

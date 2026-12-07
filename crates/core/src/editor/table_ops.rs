@@ -78,7 +78,7 @@ impl Core {
         }
     }
 
-    fn table_mut(&mut self, id: BlockId) -> Option<&mut Table> {
+    pub(super) fn table_mut(&mut self, id: BlockId) -> Option<&mut Table> {
         let p = self.path(id)?;
         match &mut block_at_mut(&mut self.doc.blocks, &p)?.kind {
             BlockKind::Table(t) => Some(t),
@@ -159,8 +159,18 @@ impl Core {
         self.caret_in_cell(s.table, s.anchor.0, s.anchor.1);
     }
 
+    fn guard_pending_table_rows(&mut self, id: BlockId) -> bool {
+        if self.table(id).is_some_and(Table::has_pending_revisions) { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); true } else { false }
+    }
+
+    fn guard_selected_pending_table_rows(&mut self) -> bool {
+        let table = self.cell_sel.map(|s| s.table).or_else(|| self.cell_of(self.sel.head.block).map(|(table, _, _)| table));
+        table.is_some_and(|table| self.guard_pending_table_rows(table))
+    }
+
     /// One undo step changing table `id`; false when it isn't a table.
     fn edit_table(&mut self, id: BlockId, f: impl FnOnce(&mut Table)) -> bool {
+        if self.guard_pending_table_rows(id) { return false; }
         if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return false; }
         if self.table(id).is_none() {
             return false;
@@ -189,8 +199,12 @@ impl Core {
         if h == 0 || w == 0 {
             return false;
         }
+        if src.has_pending_revisions() || self.table(table).is_some_and(Table::has_pending_revisions) {
+            self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions);
+            return true;
+        }
         let src = src.clone();
-        self.edit_table(table, |t| {
+        if !self.edit_table(table, |t| {
             while t.rows.len() < r0 + h {
                 t.insert_row(t.rows.len());
             }
@@ -210,14 +224,30 @@ impl Core {
                     slot.bg = cell.bg.clone();
                 }
             }
-        });
+        }) { return true; }
         self.select_cells(CellSel { table, anchor: (r0, c0), head: (r0 + h - 1, c0 + w - 1), kind: CellSelKind::Range });
         true
     }
 
     /// A new row (or column) before boundary `at`; the caret goes into it.
     pub fn table_insert(&mut self, table: BlockId, cols: bool, at: usize) {
-        if !self.edit_table(table, |t| if cols { t.insert_col(at) } else { t.insert_row(at) }) {
+        if self.guard_pending_moves() { return; }
+        let Some(t) = self.table(table) else { return };
+        if t.has_pending_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }
+        let at = at.min(if cols { t.ncols() } else { t.rows.len() });
+        if self.doc.tracking.enabled {
+            if cols { self.track_column_edit(table, at..at + 1, true); return; }
+            if cols || t.header_col || !super::core::rectangular_unmerged_table(t) || at < t.header_rows || self.path(table).is_none_or(|path| path.len() != 1) {
+                self.reject_track_edit(super::core::TrackEditError::Structure);
+                return;
+            }
+            let Some(id) = self.allocate_track_id() else { self.reject_track_edit(super::core::TrackEditError::IdExhausted); return };
+            let revision = self.track_metadata(TrackKind::Ins, id);
+            self.checkpoint_table_rows();
+            let t = self.table_mut(table).unwrap();
+            t.insert_row(at);
+            t.row_revisions[at] = Some(revision);
+        } else if !self.edit_table(table, |t| if cols { t.insert_col(at) } else { t.insert_row(at) }) {
             return;
         }
         self.cell_sel = None;
@@ -226,10 +256,35 @@ impl Core {
 
     /// Deletes the selected rows / columns; all of them delete the table.
     pub fn table_delete_selected(&mut self) {
-        if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
+        if self.guard_pending_moves() { return; }
         let Some(s) = self.cell_sel else { return };
+        self.table_delete_cells(s);
+    }
+
+    pub fn table_delete_row(&mut self, table: BlockId, row: usize) {
+        self.table_delete_cells(CellSel { table, anchor: (row, 0), head: (row, 0), kind: CellSelKind::Rows });
+    }
+
+    fn table_delete_cells(&mut self, s: CellSel) {
         let Some(t) = self.table(s.table) else { return };
+        if t.has_pending_revisions() { self.reject_track_edit(super::core::TrackEditError::PendingRowRevisions); return; }
         let r = s.raw(t);
+        if self.doc.tracking.enabled {
+            if s.kind == CellSelKind::Cols { self.track_column_edit(s.table, r.left..r.right + 1, false); return; }
+            if s.kind != CellSelKind::Rows || t.header_col || !super::core::rectangular_unmerged_table(t)
+                || r.top < t.header_rows || r.bottom - r.top + 1 >= t.rows.len() || self.path(s.table).is_none_or(|path| path.len() != 1)
+            {
+                self.reject_track_edit(super::core::TrackEditError::Structure);
+                return;
+            }
+            let Some(id) = self.allocate_track_id() else { self.reject_track_edit(super::core::TrackEditError::IdExhausted); return };
+            let revision = self.track_metadata(TrackKind::Del, id);
+            self.checkpoint_table_rows();
+            let t = self.table_mut(s.table).unwrap();
+            for marker in &mut t.row_revisions[r.top..=r.bottom] { *marker = Some(revision.clone()); }
+            self.select_cells(CellSel { table: s.table, anchor: (r.top, 0), head: (r.bottom, 0), kind: CellSelKind::Rows });
+            return;
+        }
         let all = match s.kind {
             CellSelKind::Rows => r.top == 0 && r.bottom + 1 >= t.rows.len(),
             CellSelKind::Cols => r.left == 0 && r.right + 1 >= t.ncols(),
@@ -258,22 +313,24 @@ impl Core {
     }
 
     pub fn table_merge(&mut self) {
+        if self.guard_selected_pending_table_rows() { return; }
         if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let Some((id, r)) = self.cell_range() else { return };
         if self.selected_cells().len() < 2 {
             return;
         }
-        self.edit_table(id, |t| t.merge(r));
+        if !self.edit_table(id, |t| t.merge(r)) { return; }
         self.select_cells(CellSel { table: id, anchor: (r.top, r.left), head: (r.top, r.left), kind: CellSelKind::Range });
     }
 
     /// Splits the selected merged cell; the former span stays selected.
     pub fn table_unmerge(&mut self) {
+        if self.guard_selected_pending_table_rows() { return; }
         if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let Some((id, r, c)) = self.merged_selected() else { return };
         let cell = &self.table(id).unwrap().rows[r][c];
         let head = (r + cell.rowspan as usize - 1, c + cell.colspan as usize - 1);
-        self.edit_table(id, |t| t.unmerge(r, c));
+        if !self.edit_table(id, |t| t.unmerge(r, c)) { return; }
         self.select_cells(CellSel { table: id, anchor: (r, c), head, kind: CellSelKind::Range });
     }
 
@@ -300,6 +357,7 @@ impl Core {
 
     /// Empties the selected cells (Backspace, ⌘X); the selection stays.
     pub fn table_clear_cells(&mut self) {
+        if self.guard_selected_pending_table_rows() { return; }
         if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return; }
         let Some(s) = self.cell_sel else { return };
         self.edit_cells(|c| c.blocks = vec![Block::text("")]);
@@ -334,6 +392,7 @@ impl Core {
     /// Moves the selected rows / columns before boundary `to`; they stay
     /// selected. False when that leaves them where they are.
     pub fn table_move_selected(&mut self, to: usize) -> bool {
+        if self.guard_selected_pending_table_rows() { return false; }
         if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Structure); return false; }
         let Some(s) = self.cell_sel else { return false };
         let Some((id, r)) = self.cell_range() else { return false };
@@ -346,7 +405,7 @@ impl Core {
         if (a..=b + 1).contains(&to) {
             return false;
         }
-        self.edit_table(id, |t| if cols { t.move_cols(a..b + 1, to) } else { t.move_rows(a..b + 1, to) });
+        if !self.edit_table(id, |t| if cols { t.move_cols(a..b + 1, to) } else { t.move_rows(a..b + 1, to) }) { return false; }
         let (a, b) = if to < a { (to, to + b - a) } else { (to - (b + 1 - a), to - 1) };
         let (anchor, head) = if cols { ((0, a), (0, b)) } else { ((a, 0), (b, 0)) };
         self.select_cells(CellSel { table: id, anchor, head, kind: s.kind });
@@ -357,11 +416,12 @@ impl Core {
     pub fn selected_cells_content(&self) -> Vec<Block> {
         let Some((id, r)) = self.cell_range() else { return vec![] };
         let Some(t) = self.table(id) else { return vec![] };
-        let mut sub = Table {
+        let mut sub = Table { column_grid: t.column_grid.clone(), column_revisions: if t.has_column_revisions() { t.column_revisions[r.left..=r.right].to_vec() } else { vec![None; r.right - r.left + 1] },
             col_widths: t.col_widths[r.left..=r.right].to_vec(),
             col_aligns: if t.col_aligns.is_empty() { vec![] } else { t.col_aligns[r.left..=r.right].to_vec() },
             header_rows: if r.top == 0 { t.header_rows } else { 0 },
             header_col: t.header_col && r.left == 0,
+            row_revisions: t.row_revisions[r.top..=r.bottom].to_vec(),
             rows: t.rows[r.top..=r.bottom].iter().map(|row| row[r.left..=r.right].to_vec()).collect(),
         };
         sub.repair();
@@ -372,15 +432,345 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::{CellSel, CellSelKind};
-    use crate::editor::core::Core;
+    use crate::editor::core::{Core, Pos, ReviewKind, ReviewTarget, TrackEditError};
     use crate::model::*;
 
+    fn row_marker(kind: TrackKind, id: &str) -> Tracked {
+        Tracked { kind, id: id.into(), author: "Foreign".into(), date: "2026-02-03T04:06:00Z".into() }
+    }
+
+    #[test]
+    fn tracked_table_row_insert_and_delete_review_undo_redo_preserve_content_and_selection() {
+        for accept in [false, true] {
+            let (mut c, table) = core_with(3, 2);
+            c.set_tracking(true, "Ada");
+            let before = c.doc.clone();
+            let selection = c.sel;
+            c.table_insert(table, false, 1);
+            let inserted = c.doc.clone();
+            let marker = c.table(table).unwrap().row_revisions[1].as_ref().unwrap().clone();
+            assert_eq!(marker.kind, TrackKind::Ins);
+            assert_eq!(marker.author, "Ada");
+            assert!(!marker.id.is_empty() && !marker.date.is_empty());
+            assert_eq!(c.cell_of(c.sel.head.block), Some((table, 1, 0)));
+            assert_eq!(c.table(table).unwrap().rows[2][0].blocks[0].text.text, "10");
+            let target = c.review_target_at(c.sel.head, Some(ReviewKind::TableRow)).unwrap();
+            assert!(c.review_target(&target, accept));
+            assert_eq!(c.table(table).unwrap().rows.len(), if accept { 4 } else { 3 });
+            assert!(!c.table(table).unwrap().has_pending_revisions());
+            let reviewed = c.doc.clone();
+            assert!(c.undo()); assert_eq!(c.doc, inserted);
+            assert!(c.undo()); assert_eq!(c.doc, before); assert_eq!(c.sel, selection);
+            assert!(c.redo()); assert_eq!(c.doc, inserted);
+            assert!(c.redo()); assert_eq!(c.doc, reviewed);
+
+            let (mut c, table) = core_with(3, 2);
+            c.set_tracking(true, "Ada");
+            c.select_cells(CellSel { table, anchor: (1, 0), head: (2, 0), kind: CellSelKind::Rows });
+            let before = c.doc.clone();
+            let selected = c.cell_sel;
+            c.table_delete_selected();
+            let deleted = c.doc.clone();
+            let t = c.table(table).unwrap();
+            assert_eq!(t.rows.len(), 3);
+            assert_eq!(t.rows[1][0].blocks[0].text.text, "10");
+            assert_eq!(t.row_revisions[1], t.row_revisions[2]);
+            let id = t.row_revisions[1].as_ref().unwrap().id.clone();
+            assert!(c.review_by_id(ReviewKind::TableRow, &id, accept));
+            assert_eq!(c.table(table).unwrap().rows.len(), if accept { 1 } else { 3 });
+            assert!(!c.table(table).unwrap().has_pending_revisions());
+            assert!(c.cell_of(c.sel.head.block).is_some());
+            let reviewed = c.doc.clone();
+            assert!(c.undo()); assert_eq!(c.doc, deleted);
+            assert!(c.undo()); assert_eq!(c.doc, before); assert_eq!(c.cell_sel, selected);
+            assert!(c.redo()); assert_eq!(c.doc, deleted);
+            assert!(c.redo()); assert_eq!(c.doc, reviewed);
+        }
+    }
+
+    #[test]
+    fn tracked_table_row_empty_ids_are_position_scoped_and_other_kinds_are_untouched() {
+        let (mut c, table) = core_with(4, 1);
+        let baseline = c.table(table).unwrap().rows[0][0].blocks[0].id;
+        let first = c.table(table).unwrap().rows[1][0].blocks[0].id;
+        c.table_mut(table).unwrap().row_revisions = vec![None, Some(row_marker(TrackKind::Ins, "")), Some(row_marker(TrackKind::Ins, "")), Some(row_marker(TrackKind::Ins, "shared"))];
+        let text = &mut c.table_mut(table).unwrap().rows[0][0].blocks[0].text;
+        text.update_marks(0..text.len(), |marks| {
+            marks.tracked = Some(row_marker(TrackKind::Ins, "shared"));
+            marks.bold = true;
+            marks.format_revision = Some(RunFormatRevision { metadata: RevisionMetadata { id: "shared".into(), author: "Ada".into(), date: "date".into() }, previous: Box::new(Marks::default()) });
+        });
+        assert!(!c.review_by_id(ReviewKind::TableRow, "", false));
+        assert!(c.review_target(&ReviewTarget { position: Pos::new(first, 0), kind: ReviewKind::TableRow, id: "".into() }, false));
+        assert_eq!(c.table(table).unwrap().rows.len(), 3);
+        assert_eq!(c.table(table).unwrap().row_revisions[1].as_ref().unwrap().id, "");
+        assert!(c.review_by_id(ReviewKind::TableRow, "shared", true));
+        assert!(c.text_of(baseline).unwrap().spans().all(|(_, marks)| marks.tracked.is_some() && marks.format_revision.is_some()));
+        assert!(c.has_tracked());
+        let mut target = c.next_review(Pos::new(baseline, 0), None, true).unwrap();
+        for _ in 0..4 { if target.kind == ReviewKind::TableRow { break; } target = c.next_review(target.position, Some(&target), true).unwrap(); }
+        assert_eq!(target.kind, ReviewKind::TableRow);
+        assert!(target.id.is_empty());
+    }
+
+    #[test]
+    fn tracked_table_row_review_all_and_range_are_one_undo_step() {
+        for range in [false, true] {
+            let (mut c, table) = core_with(4, 1);
+            c.table_mut(table).unwrap().row_revisions = vec![None, Some(row_marker(TrackKind::Del, "a")), Some(row_marker(TrackKind::Del, "b")), None];
+            let from = Pos::new(c.table(table).unwrap().rows[1][0].blocks[0].id, 0);
+            let to = Pos::new(c.table(table).unwrap().rows[2][0].blocks[0].id, 2);
+            let before = c.doc.clone();
+            if range { assert!(c.review_range(from, to, true) > 0); } else { assert!(c.review_all(true) > 0); }
+            assert_eq!(c.table(table).unwrap().rows.len(), 2);
+            assert_eq!(c.table(table).unwrap().rows[1][0].blocks[0].text.text, "30");
+            assert!(c.undo()); assert_eq!(c.doc, before);
+        }
+    }
+
+    #[test]
+    fn tracked_table_row_review_removes_nested_content_only_with_its_containing_row() {
+        let (mut c, table) = core_with(2, 1);
+        let nested = Block::new(BlockKind::Table(Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![TableCell::empty()]] }), RichText::default());
+        let nested_id = nested.id;
+        let nested_text = match &nested.kind { BlockKind::Table(table) => table.rows[0][0].blocks[0].id, _ => unreachable!() };
+        c.table_mut(table).unwrap().rows[1][0].blocks = vec![nested];
+        c.table_mut(table).unwrap().row_revisions[1] = Some(row_marker(TrackKind::Ins, "row"));
+        let text = &mut c.table_mut(table).unwrap().rows[0][0].blocks[0].text;
+        text.update_marks(0..text.len(), |marks| marks.tracked = Some(row_marker(TrackKind::Ins, "neighbor")));
+        c.select_cells(CellSel { table: nested_id, anchor: (0, 0), head: (0, 0), kind: CellSelKind::Range });
+        let target = c.review_target_at(Pos::new(nested_text, 0), Some(ReviewKind::TableRow)).unwrap();
+        assert_eq!(target.id, "row");
+        assert_eq!(target.position, Pos::new(nested_text, 0));
+        assert!(c.review_target(&target, false));
+        assert!(c.table(nested_id).is_none());
+        assert!(c.cell_sel.is_none());
+        assert!(c.block(c.sel.head.block).is_some());
+        assert!(c.table(table).unwrap().rows[0][0].blocks[0].text.spans().all(|(_, marks)| marks.tracked.as_ref().is_some_and(|revision| revision.id == "neighbor")));
+        assert!(c.undo());
+        assert!(c.table(nested_id).is_some());
+        assert_eq!(c.cell_sel.unwrap().table, nested_id);
+    }
+
+    #[test]
+    fn pending_row_refusal_reason_is_independent_of_tracking() {
+        for tracking in [false, true] {
+            for operation in 0..11 {
+                let (mut core, table) = core_with(3, 2);
+                core.set_tracking(true, "Ada"); core.table_insert(table, false, 1); core.set_tracking(tracking, "Ada");
+                core.select_cells(CellSel { table, anchor: (0, 0), head: (1, 1), kind: CellSelKind::Rows });
+                let before = (core.doc.clone(), core.sel, core.cell_sel);
+                match operation {
+                    0 => core.table_insert(table, false, 0), 1 => core.table_insert(table, true, 0), 2 => core.table_delete_selected(),
+                    3 => core.table_merge(), 4 => core.table_unmerge(), 5 => core.table_clear_cells(), 6 => { core.table_move_selected(3); },
+                    7 => core.table_toggle_header_row(table), 8 => { core.table_set_width(table, 0, 500.); }, 9 => core.table_distribute(table), _ => core.table_set_bg(None),
+                }
+                assert_eq!(core.take_track_error(), Some(TrackEditError::PendingRowRevisions), "{tracking} {operation}");
+                assert_eq!((core.doc, core.sel, core.cell_sel), before);
+            }
+        }
+        assert_eq!(TrackEditError::PendingRowRevisions.message(), ("表格中有待审的行或列修订，请先接受或拒绝后再修改表格结构", "This table has pending row or column revisions. Accept or reject them before changing its structure."));
+    }
+
+    #[test]
+    fn tracked_table_row_unsafe_and_pending_structural_operations_are_atomic() {
+        let (mut c, table) = core_with(3, 2);
+        c.set_tracking(true, "Ada");
+        c.table_mut(table).unwrap().header_rows = 1;
+        c.select_cells(CellSel { table, anchor: (0, 0), head: (0, 0), kind: CellSelKind::Rows });
+        let before = (c.doc.clone(), c.sel, c.cell_sel);
+        c.table_insert(table, true, 1);
+        assert!(c.table(table).unwrap().has_column_revisions());
+        assert!(c.undo());
+        assert_eq!((c.doc.clone(), c.sel, c.cell_sel), before);
+        c.table_insert(table, false, 0);
+        assert_eq!((c.doc.clone(), c.sel, c.cell_sel), before);
+        assert_eq!(c.take_track_error(), Some(TrackEditError::Structure));
+        c.table_delete_selected();
+        assert_eq!((c.doc.clone(), c.sel, c.cell_sel), before);
+        c.table_mut(table).unwrap().header_rows = 0;
+        c.select_cells(CellSel { table, anchor: (0, 0), head: (2, 0), kind: CellSelKind::Rows });
+        let before = (c.doc.clone(), c.sel, c.cell_sel);
+        c.table_delete_selected();
+        assert_eq!((c.doc.clone(), c.sel, c.cell_sel), before);
+        c.table_mut(table).unwrap().merge(CellRange::span((1, 0), (1, 1)));
+        let before = c.doc.clone();
+        c.table_insert(table, false, 2); assert_eq!(c.doc, before);
+        c.select_cells(CellSel { table, anchor: (1, 0), head: (1, 0), kind: CellSelKind::Rows });
+        c.table_delete_selected(); assert_eq!(c.doc, before);
+
+        let (mut c, table) = core_with(2, 2);
+        c.set_tracking(true, "Ada"); c.table_insert(table, false, 1); c.set_tracking(false, "Ada");
+        c.select_cells(CellSel { table, anchor: (0, 0), head: (1, 1), kind: CellSelKind::Range });
+        let before = (c.doc.clone(), c.sel, c.cell_sel);
+        c.table_insert(table, false, 0); c.table_insert(table, true, 0); c.table_merge(); c.table_unmerge();
+        assert_eq!((c.doc.clone(), c.sel, c.cell_sel), before);
+    }
+
+    #[test]
+    fn row_revision_tables_cannot_be_moved_under_other_blocks() {
+        use super::super::core::DropPlace;
+        let (mut core, table) = core_with(2, 1);
+        core.set_tracking(true, "Ada"); core.table_insert(table, false, 1); core.set_tracking(false, "Ada");
+        let child = Block::text("child"); let child_id = child.id;
+        let list = Block::new(BlockKind::Bullet, RichText::plain("list")).with_children(vec![child]); let list_id = list.id;
+        core.doc.blocks.push(list);
+        let before = core.doc.clone();
+        assert!(!core.move_blocks(&[table], list_id, DropPlace::FirstChild)); assert_eq!(core.doc, before);
+        assert!(!core.move_blocks(&[table], child_id, DropPlace::Before)); assert_eq!(core.doc, before);
+        core.move_block(table, child_id, true); assert_eq!(core.doc, before);
+        core.insert_blocks_at(vec![before.blocks[0].clone()], child_id, DropPlace::After); assert_eq!(core.doc, before);
+        assert!(core.move_blocks(&[table], list_id, DropPlace::After));
+        assert!(crate::docxml::parse(&crate::docxml::serialize(&core.doc)).is_ok());
+    }
+
+    #[test]
+    fn tracked_row_revisions_refuse_header_columns_without_mutation() {
+        use super::super::core::TrackEditError;
+        let (mut core, table) = core_with(2, 1); core.table_mut(table).unwrap().header_col = true; core.set_tracking(true, "Ada");
+        for row in [0, 1] {
+            core.select_cells(CellSel { table, anchor: (row, 0), head: (row, 0), kind: CellSelKind::Rows });
+            let before = (core.doc.clone(), core.sel, core.cell_sel);
+            core.table_insert(table, false, row); assert_eq!(core.take_track_error(), Some(TrackEditError::Structure));
+            core.table_delete_selected(); assert_eq!(core.take_track_error(), Some(TrackEditError::Structure));
+            assert_eq!((core.doc.clone(), core.sel, core.cell_sel), before);
+        }
+    }
+
+    #[test]
+    fn row_revisions_warn_before_legacy_export_and_clear_after_review() {
+        let (mut core, table) = core_with(2, 1);
+        for kind in [pureoffice_opc::FileKind::Doc, pureoffice_opc::FileKind::Rtf] { assert!(!crate::compatibility::report(&core.doc, kind).has("writer.revisions")); }
+        core.set_tracking(true, "Ada"); core.table_insert(table, false, 1);
+        let before = core.doc.clone();
+        for kind in [pureoffice_opc::FileKind::Doc, pureoffice_opc::FileKind::Rtf] { assert!(crate::compatibility::report(&core.doc, kind).has("writer.revisions")); }
+        assert!(crate::compatibility::report(&core.doc, pureoffice_opc::FileKind::Docx).is_empty()); assert_eq!(core.doc, before);
+        core.review_all(true); assert!(!crate::compatibility::report(&core.doc, pureoffice_opc::FileKind::Rtf).has("writer.revisions"));
+    }
+
+    #[test]
+    fn row_revision_navigation_uses_atomic_first_cell_positions() {
+        use super::super::core::ReviewKind;
+        let (mut core, table) = core_with(2, 1);
+        core.set_tracking(true, "Ada"); core.table_insert(table, false, 1);
+        let image = crate::docxml::parse("<img src=\"image.png\"/>").unwrap().blocks.remove(0); let image_id = image.id;
+        core.table_mut(table).unwrap().rows[1][0].blocks = vec![image, Block::text("tail")];
+        let start = core.table(table).unwrap().rows[0][0].blocks[0].id;
+        let after = core.doc.blocks.last_mut().unwrap();
+        let text_id = after.id; let mut text = RichText::default(); text.push("after", Marks { tracked: Some(Tracked { kind: TrackKind::Ins, id: "30".into(), author: "Ada".into(), date: String::new() }), ..Default::default() }); after.text = text;
+        let forward = core.next_review(Pos::new(start, 0), None, true).unwrap();
+        assert_eq!((forward.kind, forward.position), (ReviewKind::TableRow, Pos::new(image_id, 0)));
+        assert_eq!(core.next_review(Pos::new(start, 0), None, false).unwrap().position, Pos::new(text_id, 0));
+        assert_eq!(core.next_review(forward.position, Some(&forward), true).unwrap().position, Pos::new(text_id, 0));
+    }
+
+    #[test]
+    fn table_row_revision_range_covers_later_cells_and_blocks() {
+        for accept in [false, true] {
+            let (mut core, table) = core_with(3, 2);
+            let later = Block::text("later paragraph");
+            let later_id = later.id;
+            let nested_text = Block::text("nested paragraph");
+            let nested_id = nested_text.id;
+            let nested = Block::new(BlockKind::Table(Table {
+                column_grid: None, column_revisions: vec![None],
+                col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None],
+                rows: vec![vec![TableCell { blocks: vec![nested_text], ..TableCell::empty() }]],
+            }), RichText::default());
+            let t = core.table_mut(table).unwrap();
+            t.rows[1][1].blocks.extend([later, nested]);
+            let second_cell = t.rows[1][1].blocks[0].id;
+            let next_row = t.rows[2][0].blocks[0].id;
+            t.row_revisions[1] = Some(row_marker(TrackKind::Del, "one"));
+            t.row_revisions[2] = Some(row_marker(TrackKind::Del, "two"));
+            for (start, end) in [(second_cell, Pos::new(second_cell, 1)), (later_id, Pos::new(later_id, 1)),
+                (nested_id, Pos::new(nested_id, 1)), (later_id, Pos::new(next_row, 0))]
+            {
+                assert_eq!(core.review_range(Pos::new(start, 0), end, accept), 1, "range missed revised row outside first cell");
+                assert!(core.table(table).unwrap().row_revisions.iter().flatten().all(|marker| marker.id == "two"));
+                assert!(core.undo());
+            }
+        }
+    }
+
+    #[test]
+    fn table_row_revision_range_excludes_unselected_start() {
+        for reverse in [false, true] {
+            let (mut core, table) = core_with(3, 2);
+            let data = core.table_mut(table).unwrap();
+            data.row_revisions[1] = Some(row_marker(TrackKind::Del, "1"));
+            let last = &data.rows[1][1].blocks[0];
+            let start = Pos::new(last.id, last.text.text.len());
+            let end = Pos::new(data.rows[2][0].blocks[0].id, 1);
+            let (from, to) = if reverse { (end, start) } else { (start, end) };
+            let before = core.doc.clone();
+            assert_eq!(core.review_range(from, to, true), 0);
+            assert_eq!(core.doc, before);
+        }
+    }
+
+    #[test]
+    fn table_row_revision_range_does_not_select_blank_cell_boundary() {
+        for at_start in [false, true] {
+            let (mut core, table) = core_with(3, 2);
+            let data = core.table_mut(table).unwrap();
+            data.row_revisions[1] = Some(row_marker(TrackKind::Del, "1"));
+            let (row, col) = if at_start { (2, 0) } else { (0, 1) };
+            let selected = &data.rows[row][col].blocks[0];
+            let outside = Pos::new(selected.id, if at_start { 1 } else { 0 });
+            let inside = &mut data.rows[1][usize::from(at_start)].blocks[0];
+            *inside = Block::text("");
+            let boundary = Pos::new(inside.id, 0);
+            let (start, end) = if at_start { (boundary, outside) } else { (outside, boundary) };
+            let before = core.doc.clone();
+            assert_eq!(core.review_range(start, end, true), 0, "blank boundary at start: {at_start}");
+            assert_eq!(core.doc, before);
+        }
+    }
+
+    #[test]
+    fn table_row_revision_range_includes_blank_final_row() {
+        for accept in [false, true] {
+            let (mut core, table) = core_with(2, 1);
+            core.doc.blocks.pop();
+            let data = core.table_mut(table).unwrap();
+            data.row_revisions[1] = Some(row_marker(TrackKind::Del, "1"));
+            data.rows[1][0].blocks = vec![Block::text("")];
+            let start = data.rows[0][0].blocks[0].id;
+            let end = data.rows[1][0].blocks[0].id;
+            let before = core.doc.clone();
+            assert_eq!(core.review_range(Pos::new(start, 0), Pos::new(end, 0), accept), 1);
+            assert_eq!(core.table(table).unwrap().rows.len(), if accept { 1 } else { 2 });
+            assert!(!core.has_tracked());
+            assert!(core.undo());
+            assert_eq!(core.doc, before);
+        }
+    }
+
+    #[test]
+    fn table_row_revision_range_includes_blank_row_when_selection_crosses_its_end() {
+        for accept in [false, true] {
+            let (mut core, table) = core_with(3, 1);
+            let data = core.table_mut(table).unwrap();
+            data.row_revisions[1] = Some(row_marker(TrackKind::Del, "1"));
+            data.rows[1][0].blocks = vec![Block::text("")];
+            let start = Pos::new(data.rows[1][0].blocks[0].id, 0);
+            let end = Pos::new(data.rows[2][0].blocks[0].id, 0);
+            let before = core.doc.clone();
+            assert_eq!(core.review_range(start, end, accept), 1);
+            assert_eq!(core.table(table).unwrap().rows.len(), if accept { 2 } else { 3 });
+            assert!(core.undo());
+            assert_eq!(core.doc, before);
+        }
+    }
+
     fn core_with(nr: usize, nc: usize) -> (Core, BlockId) {
-        let t = Table {
+        let t = Table { column_grid: None, column_revisions: vec![None; nc],
             col_widths: vec![Table::DEFAULT_WIDTH; nc],
             col_aligns: vec![],
             header_rows: 0,
             header_col: false,
+            row_revisions: vec![None; nr],
             rows: (0..nr)
                 .map(|r| (0..nc).map(|c| TableCell { blocks: vec![Block::text(&format!("{r}{c}"))], ..TableCell::empty() }).collect())
                 .collect(),
@@ -393,12 +783,12 @@ mod tests {
 
     fn aligned_core() -> (Core, BlockId) {
         let aligns = [Align::Left, Align::Center, Align::Right];
-        let rows = (0..3).map(|r| (0..3).map(|c| {
+        let rows: Vec<_> = (0..3).map(|r| (0..3).map(|c| {
             let mut cell = TableCell { blocks: vec![Block::text(&format!("{r}{c}"))], ..TableCell::empty() };
             cell.blocks[0].align = aligns[c];
             cell
         }).collect()).collect();
-        let t = Table { col_widths: vec![100.; 3], col_aligns: vec![Some(Align::Left), Some(Align::Center), Some(Align::Right)], header_rows: 1, header_col: false, rows };
+        let t = Table { column_grid: None, column_revisions: vec![None; 3], col_widths: vec![100.; 3], col_aligns: vec![Some(Align::Left), Some(Align::Center), Some(Align::Right)], header_rows: 1, header_col: false, row_revisions: vec![None; rows.len()], rows };
         let b = Block::new(BlockKind::Table(t), RichText::default());
         let id = b.id;
         let core = Core::new(Document { blocks: vec![b, Block::text("after")], ..Default::default() });

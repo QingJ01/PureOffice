@@ -14,6 +14,11 @@ use rustc_hash::FxHashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+#[path = "move_import.rs"]
+mod move_import;
+#[path = "column_import.rs"]
+mod column_import;
+
 /// 导入 Word 设置.
 #[derive(Default)]
 pub struct ImportOptions<'a> {
@@ -145,7 +150,7 @@ fn revision_name(reader: &NsReader<&[u8]>, raw: &[u8], part: &str) -> Result<(St
 fn is_unmodeled_revision(namespace: &str, local: &str) -> bool {
     if namespace == WORD_NS || namespace == STRICT_WORD_NS {
         matches!(local,
-            "sectPrChange" | "tblPrChange" | "tblPrExChange" | "tblGridChange" |
+            "tblPrChange" | "tblPrExChange" | "tblGridChange" |
             "trPrChange" | "tcPrChange" | "numberingChange" | "cellIns" | "cellDel" | "cellMerge" |
             "moveFrom" | "moveTo" | "moveFromRangeStart" | "moveFromRangeEnd" | "moveToRangeStart" | "moveToRangeEnd" |
             "delInstrText" |
@@ -172,6 +177,11 @@ fn supported_revision_path(stack: &[RevisionFrame]) -> bool {
     let body = ["w:document", "w:body", "w:p"];
     let cell = ["w:document", "w:body", "w:tbl", "w:tr", "w:tc", "w:p"];
     (path.as_slice() == body || path.as_slice() == cell) && stack.iter().all(|frame| frame.namespace == WORD_NS)
+}
+
+fn supported_row_revision_path(stack: &[RevisionFrame]) -> bool {
+    stack.iter().map(|frame| frame.raw.as_str()).eq(["w:document", "w:body", "w:tbl", "w:tr", "w:trPr"])
+        && stack.iter().all(|frame| frame.namespace == WORD_NS)
 }
 
 fn check_revision_wrapper_attributes(attrs: &[RevisionAttribute], part: &str) -> Result<(), ImportError> {
@@ -348,6 +358,13 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
         return Err(revision_unsupported(part, "property revision has no previous property set"));
     }
     check_property_revision(stack, &frame, &attrs, part)?;
+    if frame.local == "sectPrChange" && (is_wordprocessing_namespace(&frame.namespace) || frame.raw == "w:sectPrChange") {
+        if !is_main || empty || frame.raw != "w:sectPrChange" || frame.namespace != WORD_NS
+            || !stack.iter().map(|frame| frame.raw.as_str()).eq(["w:document", "w:body", "w:p", "w:pPr", "w:sectPr"])
+            || stack.iter().any(|frame| frame.namespace != WORD_NS)
+        { return Err(revision_unsupported(part, "section history requires a canonical main-body paragraph section")); }
+        check_revision_wrapper_attributes(&attrs, part)?;
+    }
     if is_main { capture_revision_story_ref(&frame, &attrs, stack, refs); }
     if matches!(frame.raw.as_str(), "w:ins" | "w:del") && frame.namespace == STRICT_WORD_NS {
         return Err(revision_unsupported(part, "strict OOXML tracked revisions are unsupported by the current importer"));
@@ -355,10 +372,24 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
     if matches!(frame.raw.as_str(), "w:ins" | "w:del") && frame.namespace != WORD_NS {
         return Err(revision_unsupported(part, "canonical tracked-wrapper name is rebound to a different namespace"));
     }
+    if frame.namespace == WORD_NS && matches!(frame.raw.as_str(), "w:cellIns" | "w:cellDel" | "w:tblGridChange") {
+        let cell = frame.raw != "w:tblGridChange";
+        let expected: &[&str] = if cell { &["w:document", "w:body", "w:tbl", "w:tr", "w:tc", "w:tcPr"] } else { &["w:document", "w:body", "w:tbl", "w:tblGrid"] };
+        if !is_main || empty != cell || !stack.iter().map(|frame| frame.raw.as_str()).eq(expected.iter().copied()) || stack.iter().any(|frame| frame.namespace != WORD_NS) { return Err(revision_unsupported(part, "column revision outside a canonical top-level table")); }
+        if cell { check_revision_wrapper_attributes(&attrs, part)?; }
+        if !empty { stack.push(frame); }
+        return Ok(());
+    }
     if is_unmodeled_revision(&frame.namespace, &frame.local) {
         return Err(revision_unsupported(part, "unmodeled formatting or structural revision"));
     }
     if is_revision_element(&frame.namespace, &frame.local) {
+        let row_marker = matches!(frame.raw.as_str(), "w:ins" | "w:del") && supported_row_revision_path(stack);
+        if row_marker {
+            if !is_main || !empty { return Err(revision_unsupported(part, "table row marker is not a canonical empty main-body trPr child")); }
+            check_revision_wrapper_attributes(&attrs, part)?;
+            return Ok(());
+        }
         let paragraph_mark = matches!(frame.local.as_str(), "ins" | "del") && stack.len() >= 5
             && stack[stack.len() - 2].raw == "w:pPr" && stack[stack.len() - 1].raw == "w:rPr"
             && supported_revision_path(&stack[..stack.len() - 2]);
@@ -478,6 +509,7 @@ fn scan_revision_part(xml: &str, part: &str, is_main: bool, limits: RevisionLimi
     }
     if !stack.is_empty() || wrapper.is_some() { return Err(ImportError::Malformed(format!("{part}: unclosed XML elements"))); }
     if roots != 1 { return Err(ImportError::Malformed(format!("{part}: expected exactly one XML root element"))); }
+    if is_main { column_import::validate_document(xml)?; }
     Ok(refs)
 }
 
@@ -717,14 +749,15 @@ impl FieldRevisionPreflight<'_> {
     fn table(&mut self, table: &El, parent: &FieldNamespaceScope) -> Result<(), ImportError> {
         let scope = parent.nested(table);
         let rows: Vec<_> = table.els("w:tr").collect();
-        if table_is_callout(table) {
+        let has_row_revisions = validate_row_revision_table(table)? || column_import::read(table)?.is_some();
+        if !has_row_revisions && table_is_callout(table) {
             if let Some(row) = rows.first() {
                 let row_scope = scope.nested(row);
                 if let Some(tc) = row.els("w:tc").next() { self.cell(tc, &row_scope)?; }
             }
             return Ok(());
         }
-        if table_is_borderless_grid(table) {
+        if !has_row_revisions && table_is_borderless_grid(table) {
             if let Some(row) = rows.first() {
                 let row_scope = scope.nested(row);
                 for tc in row.els("w:tc") { self.cell(tc, &row_scope)?; }
@@ -766,6 +799,21 @@ impl FieldRevisionPreflight<'_> {
 }
 
 fn validate_field_revision_associations(document: &[Node], part: &str) -> Result<(), ImportError> {
+    fn sections(nodes: &[Node], part: &str) -> Result<(), ImportError> {
+        for element in nodes.iter().filter_map(Node::el) {
+            if element.name == "w:p" {
+                let props: Vec<_> = element.els("w:pPr").collect();
+                let sections: Vec<_> = props.iter().flat_map(|props| props.els("w:sectPr")).collect();
+                if sections.iter().any(|section| section.el("w:sectPrChange").is_some()) {
+                    if props.len() != 1 || sections.len() != 1 { return Err(revision_unsupported(part, "duplicate section history containers")); }
+                    section_revision(sections[0]).map_err(|reason| revision_unsupported(part, reason))?;
+                }
+            }
+            sections(&element.children, part)?;
+        }
+        Ok(())
+    }
+    sections(document, part)?;
     let Some(root) = document.iter().find_map(Node::el) else { return Ok(()); };
     let root_scope = FieldNamespaceScope::default().nested(root);
     let Some(body) = root.el("w:body") else { return Ok(()); };
@@ -1048,7 +1096,223 @@ fn validate_revision_paragraph(p: &El, projected: &Para, imp: &Imp, part: &str) 
     Ok(())
 }
 
+fn table_row_revision(tr: &El) -> Option<Tracked> {
+    let trpr = tr.el("w:trPr")?;
+    let (kind, marker) = if let Some(marker) = trpr.el("w:ins") {
+        (TrackKind::Ins, marker)
+    } else {
+        (TrackKind::Del, trpr.el("w:del")?)
+    };
+    Some(Tracked {
+        kind,
+        id: marker.attr("w:id").unwrap_or_default().to_string(),
+        author: marker.attr("w:author").unwrap_or_default().to_string(),
+        date: marker.attr("w:date").unwrap_or_default().to_string(),
+    })
+}
+
+pub(crate) fn strict_section_setup(raw: &str) -> Option<PageSetup> {
+    let nodes = parse_dom(&format!("<root xmlns:w=\"{WORD_NS}\">{raw}</root>")).ok()?;
+    let root = nodes.first()?.el()?;
+    let elements: Vec<_> = root.children.iter().filter_map(Node::el).collect();
+    if elements.len() != 1 || root.children.iter().any(|node| matches!(node, Node::Text(text) if !text.trim().is_empty())) { return None; }
+    let section = elements[0];
+    if section.name != "w:sectPr" || section.namespace_uri != WORD_NS
+        || section.attrs.iter().any(|(name, _)| name != "xmlns" && !name.starts_with("xmlns:")) { return None; }
+    let pg = section.el("w:pgSz")?;
+    let width = pg.attr("w:w")?.parse::<i32>().ok()?;
+    let height = pg.attr("w:h")?.parse::<i32>().ok()?;
+    let mut setup = PageSetup { portrait: pg.attr("w:orient") != Some("landscape"), ..Default::default() };
+    setup.paper = [Paper::A4, Paper::A3, Paper::A5, Paper::B5, Paper::K16, Paper::Letter, Paper::Legal].into_iter().find(|paper| {
+        let candidate = PageSetup { paper: *paper, portrait: setup.portrait, ..Default::default() }.sect_pr();
+        candidate.pg_w == width && candidate.pg_h == height
+    })?;
+    let margins = section.el("w:pgMar")?;
+    let value = |name| margins.attr(name)?.parse::<i32>().ok().map(twips_to_px);
+    setup.margins = Margins { top: value("w:top")?, bottom: value("w:bottom")?, left: value("w:left")?, right: value("w:right")?, header: value("w:header")?, footer: value("w:footer")? };
+    setup.title_page = section.el("w:titlePg").is_some();
+    if !super::section_setup_supported(&setup) { return None; }
+    let expected = parse_dom(&format!("<w:sectPr xmlns:w=\"{WORD_NS}\">{}</w:sectPr>", super::sect_children(&setup))).ok()?;
+    let expected = expected.first()?.el()?;
+    let mut seen = HashSet::new();
+    for node in &section.children {
+        let Some(property) = node.el() else { if matches!(node, Node::Text(text) if text.trim().is_empty()) { continue; } return None; };
+        if property.namespace_uri != WORD_NS || !seen.insert(&property.name) || !property.children.is_empty() { return None; }
+        let expected = expected.children.iter().filter_map(Node::el).find(|candidate| candidate.name == property.name)?;
+        let mut actual_attrs: Vec<_> = property.attrs.iter().filter(|(name, _)| name != "xmlns" && !name.starts_with("xmlns:")).collect();
+        let mut expected_attrs: Vec<_> = expected.attrs.iter().collect();
+        actual_attrs.sort(); expected_attrs.sort();
+        if actual_attrs != expected_attrs { return None; }
+    }
+    Some(setup)
+}
+
+pub(crate) fn section_current_supported(raw: &str) -> bool {
+    if raw.is_empty() { return true; }
+    let Ok(nodes) = parse_dom(&format!("<root xmlns:w=\"{WORD_NS}\">{raw}</root>")) else { return false };
+    let Some(root) = nodes.first().and_then(Node::el) else { return false };
+    let elements: Vec<_> = root.children.iter().filter_map(Node::el).collect();
+    fn no_history(element: &El) -> bool {
+        let local = element.name.rsplit(':').next().unwrap_or(&element.name);
+        !is_revision_element(WORD_NS, local) && !matches!(local, "rPrChange" | "pPrChange" | "sectPrChange")
+            && element.children.iter().filter_map(Node::el).all(no_history)
+    }
+    elements.len() == 1 && elements[0].name == "w:sectPr" && elements[0].namespace_uri == WORD_NS
+        && no_history(elements[0])
+        && root.children.iter().all(|node| !matches!(node, Node::Text(text) if !text.trim().is_empty()))
+}
+
+fn section_story_refs(section: &El) -> Result<SectionHeaderFooterRefs, &'static str> {
+    let mut refs = SectionHeaderFooterRefs::default();
+    for reference in section.children.iter().filter_map(Node::el) {
+        let (default_index, expected) = match reference.name.rsplit(':').next() {
+            Some("headerReference") => (0, "w:headerReference"),
+            Some("footerReference") => (1, "w:footerReference"),
+            _ => continue,
+        };
+        let index = match reference.attr("w:type") {
+            Some("default") => default_index,
+            Some("first") => default_index + 4,
+            _ => return Err("unsupported section story references"),
+        };
+        if refs[index].is_some() || reference.name != expected || reference.namespace_uri != WORD_NS
+            || reference.attrs.len() != 2 || !reference.children.is_empty()
+        { return Err("unsupported section story references"); }
+        refs[index] = Some(reference.attr("r:id").ok_or("invalid section story reference")?.to_owned());
+    }
+    Ok(refs)
+}
+
+fn section_story_part_supported(package: &pureoffice_opc::Package, target: &str, kind: &str, numbered: bool) -> bool {
+    let Some(nodes) = package.text(target).and_then(|xml| parse_dom(&xml).ok()) else { return false };
+    let Some(root) = nodes.iter().find_map(Node::el) else { return false };
+    let expected = if kind == "header" { "w:hdr" } else { "w:ftr" };
+    fn valid(parent: &El, numbered: bool) -> bool {
+        parent.children.iter().all(|node| match node {
+            Node::Text(text) => match parent.name.as_str() {
+                "w:instrText" => true,
+                "w:t" if numbered => text.trim().bytes().all(|byte| byte.is_ascii_digit()),
+                "w:t" => text.is_empty(),
+                _ => text.trim().is_empty(),
+            },
+            Node::El(el) if el.namespace_uri == WORD_NS => {
+                (match (parent.name.as_str(), el.name.as_str()) {
+                    ("w:hdr" | "w:ftr", "w:p") | ("w:p", "w:pPr" | "w:r") | ("w:r", "w:t") => true,
+                    ("w:pPr", "w:pStyle" | "w:jc") => el.children.is_empty(),
+                    ("w:r", "w:fldChar") if numbered => el.children.is_empty(),
+                    ("w:r", "w:instrText") | ("w:p", "w:fldSimple") if numbered => true,
+                    ("w:fldSimple", "w:r") if numbered => el.children.iter().all(|node| node.el().is_none_or(|el| el.name == "w:t")),
+                    _ => false,
+                }) && valid(el, numbered)
+            }
+            Node::El(_) => false,
+        })
+    }
+    if root.name != expected || root.namespace_uri != WORD_NS || root.children.iter().filter_map(Node::el).count() != 1
+        || !valid(root, numbered)
+    { return false; }
+    if !numbered { return true; }
+
+    fn page(instruction: &str) -> bool {
+        let mut tokens = instruction.split_whitespace();
+        tokens.next().is_some_and(|op| op.eq_ignore_ascii_case("PAGE"))
+            && (tokens.next().is_none_or(|switch| switch == r"\*"
+                && tokens.next().is_some_and(|format| format.eq_ignore_ascii_case("MERGEFORMAT"))))
+            && tokens.next().is_none()
+    }
+    let Some(paragraph) = root.el("w:p") else { return false };
+    let mut field = Vec::new();
+    for el in paragraph.children.iter().filter_map(Node::el) {
+        match el.name.as_str() {
+            "w:r" => field.extend(el.children.iter().filter_map(Node::el)
+                .filter(|part| part.name != "w:t" || !part.text_all().trim().is_empty())),
+            "w:fldSimple" => field.push(el),
+            _ => {}
+        }
+    }
+    if let [el] = field.as_slice() {
+        return el.name == "w:fldSimple" && el.attr("w:instr").is_some_and(page);
+    }
+    let control = |el: &El, tag| el.name == "w:fldChar" && el.attr("w:fldCharType") == Some(tag);
+    let [begin, body @ .., end] = field.as_slice() else { return false };
+    if !control(begin, "begin") || !control(end, "end") { return false; }
+    let code_len = body.iter().take_while(|el| el.name == "w:instrText").count();
+    let (code, cached) = body.split_at(code_len);
+    page(&code.iter().map(|el| el.text_all()).collect::<String>())
+        && cached.split_first().is_none_or(|(separator, result)| {
+            control(separator, "separate") && result.iter().all(|el| el.name == "w:t")
+        })
+}
+
+fn section_revision(section: &El) -> Result<Option<SectionRevision>, &'static str> {
+    let changes: Vec<_> = section.els("w:sectPrChange").collect();
+    if changes.is_empty() { return Ok(None); }
+    if changes.len() != 1 { return Err("duplicate section histories"); }
+    let change = changes[0];
+    let previous: Vec<_> = change.children.iter().filter_map(Node::el).collect();
+    if previous.len() != 1 || previous[0].name != "w:sectPr" || previous[0].namespace_uri != WORD_NS
+        || change.children.iter().any(|node| matches!(node, Node::Text(text) if !text.trim().is_empty()))
+    { return Err("section history requires one previous section property set"); }
+    let raw = serialize_el(previous[0]);
+    let setup = strict_section_setup(&raw).ok_or("previous section properties are not exactly modeled")?;
+    Ok(Some(SectionRevision { metadata: RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() }, previous: Box::new(setup), raw }))
+}
+
+fn validate_row_revision_table(table: &El) -> Result<bool, ImportError> {
+    let rows: Vec<_> = table.els("w:tr").collect();
+    let has_markers = rows.iter().any(|row| row.els("w:trPr").any(|props| props.el("w:ins").is_some() || props.el("w:del").is_some()));
+    if !has_markers { return Ok(false); }
+    fn canonical(element: &El) -> bool {
+        (!(is_wordprocessing_namespace(&element.namespace_uri) || element.name.starts_with("w:"))
+            || (element.namespace_uri == WORD_NS && element.name.starts_with("w:")))
+            && element.children.iter().filter_map(Node::el).all(canonical)
+    }
+    let revisions: Vec<_> = rows.iter().map(|row| table_row_revision(row)).collect();
+    let fail = |reason| revision_unsupported("word/document.xml", reason);
+    if !canonical(table) { return Err(fail("table row revisions require canonical Word namespaces throughout the table")); }
+    if rows.is_empty() || table.els("w:tblGrid").count() != 1 || table.els("w:tblPr").count() > 1 {
+        return Err(fail("table row revisions require one nonempty table grid"));
+    }
+    let grid_cols = table.el("w:tblGrid").map(|grid| grid.els("w:gridCol").count()).unwrap_or(0);
+    let ncols = grid_cols;
+    if ncols == 0 || rows.iter().any(|row| row.els("w:tc").count() != ncols) {
+        return Err(fail("table row revisions require a rectangular cell grid"));
+    }
+    let mut kind = None;
+    for (row, revision) in rows.iter().zip(&revisions) {
+        let trprs: Vec<_> = row.els("w:trPr").collect();
+        if trprs.len() > 1 { return Err(fail("table row has duplicate trPr elements")); }
+        if let Some(revision) = revision {
+            if trprs.len() != 1 || trprs[0].els("w:ins").count() + trprs[0].els("w:del").count() != 1
+                || trprs[0].els("w:tblHeader").next().is_some()
+                || trprs[0].children.iter().filter_map(Node::el).any(|child| !matches!(child.name.as_str(), "w:ins" | "w:del" | "w:tblHeader"))
+                || trprs[0].els("w:ins").chain(trprs[0].els("w:del")).any(|marker| !marker.children.is_empty())
+            {
+                return Err(fail("table row revision marker is not canonical or is on a header row"));
+            }
+            if kind.is_some_and(|kind| kind != revision.kind) {
+                return Err(fail("mixed table row insertion and deletion revisions are unsupported"));
+            }
+            kind = Some(revision.kind);
+        }
+        for cell in row.els("w:tc") {
+            if cell.children.iter().filter_map(Node::el).any(|child| !matches!(child.name.as_str(), "w:tcPr" | "w:p" | "w:tbl")) {
+                return Err(fail("table row revisions do not support cell content outside direct paragraphs and nested tables"));
+            }
+            if cell.els("w:tcPr").count() > 1 { return Err(fail("table row revisions do not support duplicate cell properties")); }
+            if cell.el("w:tcPr").is_some_and(|props| ["w:gridSpan", "w:vMerge", "w:hMerge"].iter().any(|name| props.el(name).is_some())) {
+                return Err(fail("table row revisions do not support merged cells"));
+            }
+        }
+    }
+    if revisions.iter().all(Option::is_some) {
+        return Err(fail("table row revisions require at least one unaffected baseline row"));
+    }
+    Ok(true)
+}
+
 fn table_is_borderless_grid(table: &El) -> bool {
+    if table.els("w:tblGrid").any(|grid| grid.el("w:tblGridChange").is_some()) { return false; }
     let ncols = table.el("w:tblGrid").map(|grid| grid.els("w:gridCol").count()).unwrap_or(0).max(1);
     let borderless = table.el("w:tblPr").and_then(|props| props.el("w:tblBorders")).is_some_and(|borders| {
         ["top", "left", "bottom", "right"].iter().all(|side| borders.el(side).is_some_and(|border| matches!(border.attr("w:val"), Some("none" | "nil"))))
@@ -1057,6 +1321,7 @@ fn table_is_borderless_grid(table: &El) -> bool {
 }
 
 fn table_is_callout(table: &El) -> bool {
+    if table.els("w:tblGrid").any(|grid| grid.el("w:tblGridChange").is_some()) { return false; }
     let ncols = table.el("w:tblGrid").map(|grid| grid.els("w:gridCol").count()).unwrap_or(0).max(1);
     let borderless = table.el("w:tblPr").and_then(|props| props.el("w:tblBorders")).is_some_and(|borders| {
         ["top", "left", "bottom", "right"].iter().all(|side| borders.el(side).is_some_and(|border| matches!(border.attr("w:val"), Some("none" | "nil"))))
@@ -1146,6 +1411,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     let main = z.main_part().unwrap_or_else(|| "word/document.xml".into());
     let read = |z: &pureoffice_opc::Package, name: &str| z.text(name);
     let doc_xml = read(&z, &main).ok_or(ImportError::NotDocx)?;
+    let (doc_xml, move_paragraphs) = move_import::normalize(&doc_xml, &main)?;
     preflight_revisions(&z, &main, &doc_xml)?;
     preflight_wordart_namespaces(&doc_xml, &main, false)?;
     let document = parse_dom(&doc_xml).map_err(|e| ImportError::Malformed(format!("word/document.xml: {e}")))?;
@@ -1207,6 +1473,23 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     };
     validate_field_revision_associations(&document, &main)?;
     validate_revision_semantics(&document, &mut semantic_imp, &main)?;
+    if !move_paragraphs.is_empty() {
+        let mut projected = Document { blocks: vec![], ..Default::default() };
+        let mut markers = move_paragraphs.iter();
+        for element in document.iter().find_map(Node::el).and_then(|root| root.el("w:body")).unwrap().children.iter().filter_map(Node::el) {
+            if element.name != "w:p" { projected.blocks.push(Block::new(BlockKind::Divider, RichText::default())); continue; }
+            let marker = markers.next().cloned().flatten();
+            let paragraph = semantic_imp.para(element);
+            let mut block = Block::new(BlockKind::Text, paragraph.text.clone());
+            block.align = paragraph.align; block.bg = paragraph.bg.clone(); block.para = paragraph.para;
+            block.paragraph_format_revision = paragraph.paragraph_format_revision.clone(); block.paragraph_mark = paragraph.paragraph_mark.clone();
+            if marker.is_some() && (!matches!(classify(&semantic_imp, &paragraph), K::Text) || !paragraph.images.is_empty() || !paragraph.textboxes.is_empty() || paragraph.page_break || !crate::move_revision::plain(&block)) {
+                return Err(revision_unsupported(&main, "move paragraph is not represented losslessly as plain text"));
+            }
+            block.move_revision = marker; projected.blocks.push(block);
+        }
+        crate::move_revision::validate(&projected).map_err(|reason| revision_unsupported(&main, reason))?;
+    }
     // Embedded media by their rel target relative to the main part's folder
     // (`media/image1.png`).
     let dir = main.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
@@ -1250,6 +1533,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     let mut items: Vec<Item> = vec![];
     let source_sections = section_header_footer_refs(&z);
     let mut page = PageSetup { footer: HeaderFooter::default(), ..Default::default() };
+    let mut move_paragraphs = move_paragraphs.into_iter();
     for n in body_nodes {
         let Node::El(el) = n else { continue };
         match el.name.as_str() {
@@ -1258,15 +1542,42 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                 // it becomes a Section block after the para; the LAST
                 // sectPr also produces `page` (the body-level one wins by
                 // order, see the trailing w:sectPr arm).
-                items.push(Item::Para(imp.para(el)));
+                let mut paragraph = imp.para(el);
+                paragraph.move_revision = move_paragraphs.next().flatten();
+                items.push(Item::Para(paragraph));
                 if let Some(sp) = el.el("w:pPr").and_then(|p| p.el("w:sectPr")) {
-                    page = imp.sect_pr(sp, &z, &main)?;
+                    let new_page = imp.sect_pr(sp, &z, &main)?;
                     // The body's trailing sectPr is the final `page`; earlier
                     // ones keep their raw XML both as API and as blocks.
-                    let raw = serialize_el(sp);
-                    let source_hf_refs = source_sections.get(imp.extra_sections.len()).map(|(_, refs)| Box::new(refs.clone()));
-                    imp.extra_sections.push(raw.clone());
-                    items.push(Item::Section { raw, setup: page.clone(), source_hf_refs });
+                    let section_index = imp.extra_sections.len();
+                    let source_hf_refs = source_sections.get(section_index).map(|(_, refs)| Box::new(refs.clone()));
+                    imp.extra_sections.push(serialize_el(sp));
+                    let revision = section_revision(sp).map_err(|reason| revision_unsupported(&main, reason))?
+                        .map(|mut revision| {
+                            let explicit = section_story_refs(sp).map_err(|reason| revision_unsupported(&main, reason))?;
+                            let valid_refs = super::HEADER_FOOTER_SLOTS.iter().enumerate().all(|(index, (kind, _))| {
+                                let current = source_hf_refs.as_ref().and_then(|refs| refs[index].as_ref());
+                                if matches!(index, 2 | 3) { return current.is_none(); }
+                                explicit[index].as_ref().is_none_or(|id| Some(id) == current)
+                                    && current.is_none_or(|id| main_rels.iter().any(|rel| &rel.id == id
+                                        && rel.short_kind() == *kind && !rel.external
+                                        && section_story_part_supported(&z, &rel.target, kind, index == 1 && new_page.footer.page_number)))
+                            });
+                            let first_refs_modeled = [(4, &new_page.header_first), (5, &new_page.footer_first)]
+                                .into_iter().all(|(index, story)| story.is_some() == source_hf_refs.as_ref().is_some_and(|refs| refs[index].is_some()));
+                            if !valid_refs || !first_refs_modeled || !super::section_revision_stories_supported(&new_page) {
+                                return Err(revision_unsupported(&main, "unsupported section header or footer stories"));
+                            }
+                            revision.previous.header = new_page.header.clone();
+                            revision.previous.footer = new_page.footer.clone();
+                            revision.previous.header_first = new_page.header_first.clone();
+                            revision.previous.footer_first = new_page.footer_first.clone();
+                            Ok(revision)
+                        }).transpose()?;
+                    page = new_page;
+                    let mut current = sp.clone();
+                    current.children.retain(|node| node.el().is_none_or(|element| element.name != "w:sectPrChange"));
+                    items.push(Item::Section { raw: serialize_el(&current), setup: page.clone(), source_hf_refs, revision });
                 }
             }
             "w:tbl" => items.push(Item::Table(imp.table(el))),
@@ -1291,6 +1602,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     // Second pass: assemble items into blocks (quote/code runs, captions,
     // todo markers, heading numbers, list nesting).
     let mut doc = assemble(&mut imp, items);
+    crate::move_revision::validate(&doc).map_err(|reason| revision_unsupported(&main, reason))?;
+    crate::column_revision::validate(&doc).map_err(|reason| revision_unsupported(&main, reason))?;
     if document_has_opaque_wordart(&doc.blocks) {
         imp.warnings.push("Foreign WordArt effects or warps were preserved, but their appearance may differ in rendering / 已保留外部艺术字效果或变形 XML，但渲染外观可能不同".into());
     }
@@ -2525,6 +2838,7 @@ fn chinese(mut n: u32) -> String {
 // ---------- items of the body stream ----------
 
 struct Para {
+    move_revision: Option<MoveRevision>,
     text: RichText,
     style: Option<String>,
     /// (numId, ilvl) for list items.
@@ -2552,7 +2866,7 @@ struct Para {
 
 impl Default for Para {
     fn default() -> Self {
-        Para { text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, para: crate::model::Paragraph::default(), paragraph_format_revision: None, paragraph_mark: None, divider: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![] }
+        Para { move_revision: None, text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, para: crate::model::Paragraph::default(), paragraph_format_revision: None, paragraph_mark: None, divider: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![] }
     }
 }
 
@@ -2573,7 +2887,7 @@ enum Item {
     Table(Block),
     /// A `w:pPr/w:sectPr` section break (task-30): this paragraph ends a
     /// section; raw keeps the sectPr verbatim, setup the parsed page.
-    Section { raw: String, setup: PageSetup, source_hf_refs: Option<Box<SectionHeaderFooterRefs>> },
+    Section { raw: String, setup: PageSetup, source_hf_refs: Option<Box<SectionHeaderFooterRefs>>, revision: Option<SectionRevision> },
 }
 
 enum Seg {
@@ -3204,20 +3518,26 @@ impl Imp<'_> {
     // ---------- table ----------
 
     fn table(&mut self, t: &El) -> Block {
-        let grid: Vec<f32> = t.el("w:tblGrid").map(|g| g.els("w:gridCol").map(|c| int(c.attr("w:w")) as f32 / 15.).collect()).unwrap_or_default();
+        let column = column_import::read(t).expect("column revision preflight");
+        let grid: Vec<f32> = if let Some((grid, columns)) = &column {
+            let widths = if columns.iter().flatten().next().unwrap().deleted { &grid.previous } else { &grid.current };
+            widths.iter().map(|width| *width as f32 / 15.).collect()
+        } else { t.el("w:tblGrid").map(|g| g.els("w:gridCol").map(|c| int(c.attr("w:w")) as f32 / 15.).collect()).unwrap_or_default() };
         let ncols = grid.len().max(1);
         let borderless = t.el("w:tblPr").and_then(|p| p.el("w:tblBorders")).is_some_and(|b| {
             ["top", "left", "bottom", "right"].iter().all(|s| b.el(s).is_some_and(|e| matches!(e.attr("w:val"), Some("none" | "nil"))))
         });
         let trs: Vec<&El> = t.els("w:tr").collect();
+        let row_revisions: Vec<Option<Tracked>> = trs.iter().map(|row| table_row_revision(row)).collect();
+        let has_row_revisions = row_revisions.iter().any(Option::is_some) || column.is_some();
         // 1×1 bordered table = our callout export.
-        if trs.len() == 1 && ncols == 1 && !borderless
+        if !has_row_revisions && trs.len() == 1 && ncols == 1 && !borderless
             && let Some(b) = self.callout(trs[0])
         {
             return b;
         }
         // One borderless row with several columns = our 分栏 export.
-        if trs.len() == 1 && ncols > 1 && borderless {
+        if !has_row_revisions && trs.len() == 1 && ncols > 1 && borderless {
             let mut g = Block::new(BlockKind::Grid, RichText::default());
             let total: f32 = grid.iter().sum();
             for (i, tc) in trs[0].els("w:tc").enumerate() {
@@ -3282,7 +3602,8 @@ impl Imp<'_> {
                 header_rows += 1;
             }
         }
-        let mut table = Table { col_widths: if grid.is_empty() { vec![Table::DEFAULT_WIDTH; ncols] } else { grid }, col_aligns: vec![], header_rows, header_col: false, rows };
+        let mut table = Table { column_grid: None, column_revisions: vec![], col_widths: if grid.is_empty() { vec![Table::DEFAULT_WIDTH; ncols] } else { grid }, col_aligns: vec![], header_rows, header_col: false, row_revisions, rows };
+        if let Some((grid, columns)) = column { table.column_grid = Some(grid); table.column_revisions = columns; }
         table.repair();
         Block::new(BlockKind::Table(table), RichText::default())
     }
@@ -3510,11 +3831,13 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
     }
     for item in items {
         match item {
-            Item::Section { raw, setup, source_hf_refs } => {
+            Item::Section { raw, setup, source_hf_refs, revision } => {
                 flush_quote(&mut doc, &mut quote);
                 // Task-30: 分节符 as a block — the break ends the section it
                 // carries; the paragraph itself still follows.
-                doc.blocks.push(Block::new(BlockKind::Section { setup: Box::new(setup), raw, source_hf_refs }, RichText::default()));
+                let mut block = Block::new(BlockKind::Section { setup: Box::new(setup), raw, source_hf_refs }, RichText::default());
+                block.section_revision = revision;
+                doc.blocks.push(block);
             }
             Item::Table(b) => {
                 flush_quote(&mut doc, &mut quote);
@@ -3601,6 +3924,7 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         if !p.text.is_empty() || p.bg.is_some() || p.paragraph_format_revision.is_some() || p.paragraph_mark.is_some() || (p.images.is_empty() && p.textboxes.is_empty() && !p.page_break && !p.section_break) {
                             let mut b = Block::new(BlockKind::Text, p.text);
                             paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
+                            b.move_revision = p.move_revision;
                             doc.blocks.push(b);
                         }
                     }
@@ -4012,6 +4336,447 @@ mod revision_import_preflight_tests {
         package.write()
     }
 
+    fn revision_row(marker: &str, text: &str) -> String {
+        let props = if marker.is_empty() { String::new() } else { format!("<w:trPr>{marker}</w:trPr>") };
+        format!("<w:tr>{props}<w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc></w:tr>")
+    }
+
+    #[test]
+    fn tracked_section_revisions_review_after_two_preserving_docx_saves() {
+        use crate::editor::core::{Core, ReviewKind};
+        for accept in [false, true] { for opaque_current in [false, true] {
+            let setup = PageSetup::default();
+            let previous = format!("<w:sectPr>\n  {}\n</w:sectPr>", crate::docx::sect_children(&setup));
+            let mut bytes = related_docx("word/document.xml", &wml(&format!("<w:p><w:pPr>{previous}</w:pPr></w:p><w:p><w:r><w:t>sentinel</w:t></w:r></w:p>")), &[]);
+            let mut core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
+            let section = core.doc.blocks.iter().find(|block| matches!(block.kind, BlockKind::Section { .. })).unwrap().id;
+            let BlockKind::Section { raw: old_raw, .. } = &core.block(section).unwrap().kind else { panic!() };
+            let old_raw = old_raw.clone();
+            core.set_tracking(true, "Ada");
+            let setup = core.section_setup(section).unwrap();
+            let changed = PageSetup { portrait: false, ..setup.clone() };
+            assert!(core.set_section_page(section, changed.clone()));
+            if opaque_current {
+                let BlockKind::Section { raw, .. } = &mut core.block_mut(section).unwrap().kind else { panic!() };
+                *raw = format!("<w:sectPr>{}</w:sectPr>", crate::docx::sect_children(&PageSetup { section_start: SectionBreak::Continuous, ..changed.clone() }));
+            }
+            let marker = core.block(section).unwrap().section_revision.clone().unwrap();
+            for _ in 0..2 {
+                let source = Package::read(&bytes).unwrap();
+                bytes = export_preserving(&core.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap().bytes;
+                core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
+                let block = core.doc.blocks.iter().find(|block| block.section_revision.is_some()).unwrap();
+                let observed = block.section_revision.as_ref().unwrap();
+                assert_eq!(observed.metadata, marker.metadata);
+                assert_eq!(observed.previous.sect_pr(), marker.previous.sect_pr());
+                assert_eq!(observed.previous.footer.page_number, marker.previous.footer.page_number);
+                let BlockKind::Section { raw, .. } = &block.kind else { panic!() };
+                assert_eq!(raw.contains("continuous"), opaque_current);
+                assert!(!raw.contains("sectPrChange"));
+            }
+            assert!(core.review_by_id(ReviewKind::Section, &marker.metadata.id, accept));
+            let block = core.doc.blocks.iter().find(|block| matches!(block.kind, BlockKind::Section { .. })).unwrap();
+            let BlockKind::Section { setup: actual, raw, .. } = &block.kind else { panic!() };
+            let accepted = PageSetup { section_start: if opaque_current { SectionBreak::Continuous } else { changed.section_start }, ..changed };
+            assert_eq!(actual.sect_pr(), if accept { accepted.sect_pr() } else { setup.sect_pr() });
+            assert_eq!(actual.section_start, if accept { accepted.section_start } else { setup.section_start });
+            assert_eq!(actual.footer.page_number, setup.footer.page_number);
+            if !accept { assert_eq!(*raw, old_raw); }
+            assert!(!core.has_tracked());
+            assert!(core.undo()); assert!(core.has_tracked());
+            assert!(core.redo()); assert!(!core.has_tracked());
+            let reopened = import(&export(&core.doc, &Options::default()).bytes, &ImportOptions::default()).unwrap();
+            assert!(!Core::new(reopened.doc).has_tracked());
+        } }
+    }
+
+    #[test]
+    fn tracked_move_revisions_review_after_two_docx_and_docxml_saves() {
+        use crate::editor::core::{Core, DropPlace, ReviewKind};
+        for accept in [false, true] { for before in [false, true] {
+            let mut core = Core::new(Document { blocks: ["first\tline\nsoft", "", "middle", "last"].into_iter().map(Block::text).collect(), tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+            let ids: Vec<_> = core.doc.blocks.iter().map(|block| block.id).collect();
+            let (sources, target, place) = if before { (&ids[2..], ids[0], DropPlace::Before) } else { (&ids[..2], ids[3], DropPlace::After) };
+            assert!(core.move_blocks(sources, target, place));
+            let marker = core.doc.blocks.iter().find_map(|block| block.move_revision.clone()).unwrap();
+            let mut bytes = export(&core.doc, &Options::default()).bytes;
+            let xml = Package::read(&bytes).unwrap().text("word/document.xml").unwrap();
+            assert!(!xml.contains("<w:ins") && !xml.contains("<w:del"));
+            fn annotation_ids(element: &El, ids: &mut HashSet<String>) {
+                if matches!(element.name.as_str(), "w:moveFrom" | "w:moveTo" | "w:moveFromRangeStart" | "w:moveToRangeStart") { assert!(ids.insert(element.attr("w:id").unwrap().into())); }
+                for child in element.children.iter().filter_map(Node::el) { annotation_ids(child, ids); }
+            }
+            let mut ids = HashSet::new(); annotation_ids(parse_dom(&xml).unwrap()[0].el().unwrap(), &mut ids); assert_eq!(ids.len(), 10);
+            for _ in 0..2 {
+                let doc = import(&bytes, &ImportOptions::default()).unwrap().doc;
+                let doc = crate::docxml::parse(&crate::docxml::serialize(&doc)).unwrap();
+                assert_eq!(doc.blocks.iter().filter(|block| block.move_revision.is_some()).count(), 4);
+                assert!(doc.blocks.iter().filter_map(|block| block.move_revision.as_ref()).all(|revision| revision.name == marker.name));
+                let package = Package::read(&bytes).unwrap();
+                bytes = export_preserving(&doc, &Options::default(), Some(&package), FileKind::Docx).unwrap().bytes;
+                core = Core::new(doc);
+            }
+            assert!(core.review_by_id(ReviewKind::Move, &marker.name, accept)); assert!(!core.has_tracked());
+            let values: Vec<_> = core.doc.blocks.iter().map(|block| block.text.text.as_str()).collect();
+            assert_eq!(values, if accept { vec!["middle", "last", "first\tline\nsoft", ""] } else { vec!["first\tline\nsoft", "", "middle", "last"] });
+            assert!(core.undo()); assert!(core.has_tracked()); assert!(core.redo()); assert!(!core.has_tracked());
+            let reopened = import(&export(&core.doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+            assert!(!Core::new(reopened).has_tracked());
+        } }
+    }
+
+    #[test]
+    fn pr25_055b81c4_0002_move_normalization_preserves_neighbor_revision_leaves() {
+        use crate::editor::core::Core;
+        let mut core = Core::new(Document { blocks: ["source", "middle", "last"].into_iter().map(Block::text).collect(), tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        let ordinary = Package::read(&export(&core.doc, &Options::default()).bytes).unwrap().text("word/document.xml").unwrap();
+        core.move_block(core.doc.blocks[0].id, core.doc.blocks[2].id, true);
+        let moved = Package::read(&export(&core.doc, &Options::default()).bytes).unwrap().text("word/document.xml").unwrap();
+        let mut failures = vec![];
+        for neighbor in [
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="1500"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>old</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:trPr><w:ins w:id="200" w:author="Ada"/></w:trPr><w:tc><w:p><w:r><w:t>new</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:pPr><w:rPr><w:ins w:id="201" w:author="Ada"/></w:rPr></w:pPr><w:r><w:t>split</w:t></w:r></w:p><w:p><w:r><w:t>end</w:t></w:r></w:p>"#,
+        ] {
+            let add = |xml: &str| raw_docx(&xml.replace("</w:body>", &format!("{neighbor}</w:body>")));
+            assert!(import(&add(&ordinary), &ImportOptions::default()).is_ok(), "control is not supported");
+            if let Err(error) = import(&add(&moved), &ImportOptions::default()) { failures.push(error.to_string()); }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn move_revision_import_rejects_incomplete_unpaired_alias_nested_and_mixed_forms() {
+        use crate::editor::core::Core;
+        let mut core = Core::new(Document { blocks: ["source", "middle", "last"].into_iter().map(Block::text).collect(), tracking: TrackSettings { enabled: true, author: "Ada".into() }, ..Default::default() });
+        core.move_block(core.doc.blocks[0].id, core.doc.blocks[2].id, true);
+        let revision = core.doc.blocks.iter().find_map(|block| block.move_revision.clone()).unwrap();
+        let bytes = export(&core.doc, &Options::default()).bytes;
+        let xml = Package::read(&bytes).unwrap().text("word/document.xml").unwrap();
+        assert!(import(&raw_docx(&xml), &ImportOptions::default()).is_ok());
+        assert!(import(&raw_docx(&xml.replace("<w:document", "\n<w:document")), &ImportOptions::default()).is_ok());
+        let start = xml.find("<w:pPr>").unwrap(); let end = start + xml[start..].find("</w:pPr>").unwrap() + "</w:pPr>".len();
+        let mut missing_mark = xml.clone(); missing_mark.replace_range(start..end, "");
+        let bad = vec![
+            missing_mark,
+            xml.replace("w:moveToRangeEnd", "w:moveFromRangeEnd"),
+            xml.replacen(&format!("w:name=\"{}\"", revision.name), "w:name=\"unpaired\"", 1),
+            xml.replacen(&format!("w:id=\"{}\"", revision.paragraph_id), &format!("w:id=\"{}\"", revision.run_id), 1),
+            format!("{xml}<second-root/>"),
+            format!("{xml}outside text"),
+            xml.replace("</w:document>", ""),
+            xml.replace(&revision.metadata.date, "not-date"),
+            xml.replacen("<w:rPr><w:moveFrom", "<w:rPr><w:ins", 1),
+            xml.replacen("source</w:t>", "different</w:t>", 1),
+            xml.replace("w:moveFrom", "q:moveFrom").replacen("<w:document ", &format!("<w:document xmlns:q=\"{WORD_NS}\" "), 1),
+            xml.replace("<w:body>", "<w:body><w:tbl><w:tr><w:tc>").replace("</w:body>", "</w:tc></w:tr></w:tbl></w:body>"),
+            xml.replace("</w:moveFrom>", "<w:ins w:id=\"99\"><w:r><w:t>mixed</w:t></w:r></w:ins></w:moveFrom>"),
+        ];
+        for bad in bad { assert!(import(&raw_docx(&bad), &ImportOptions::default()).is_err(), "{bad}"); }
+        let neighboring = xml.replace("</w:body>", "<w:p><w:ins w:id=\"99\"><w:r><w:t>neighbor</w:t></w:r></w:ins></w:p></w:body>");
+        let mut core = Core::new(import(&raw_docx(&neighboring), &ImportOptions::default()).unwrap().doc);
+        let name = core.doc.blocks.iter().find_map(|block| block.move_revision.as_ref().map(|revision| revision.name.clone())).unwrap();
+        assert!(core.review_by_id(crate::editor::core::ReviewKind::Move, &name, true)); assert!(core.has_tracked());
+    }
+
+    #[test]
+    fn section_revision_self_closing_current_raw_keeps_its_history_on_export() {
+        let previous = PageSetup { portrait: false, ..Default::default() };
+        let mut block = Block::new(BlockKind::Section { setup: Box::default(), raw: "<w:sectPr/>\n".into(), source_hf_refs: None }, RichText::default());
+        block.section_revision = Some(SectionRevision { metadata: RevisionMetadata { id: "91".into(), author: "Ada".into(), date: "2026-03-04T05:06:07Z".into() }, previous: Box::new(previous.clone()), raw: String::new() });
+        let doc = Document { blocks: vec![block], ..Default::default() };
+        let doc = crate::docxml::parse(&crate::docxml::serialize(&doc)).unwrap();
+        let mut bytes = export(&doc, &Options::default()).bytes;
+        for _ in 0..2 {
+            let doc = import(&bytes, &ImportOptions::default()).unwrap().doc;
+            let doc = crate::docxml::parse(&crate::docxml::serialize(&doc)).unwrap();
+            let section = doc.blocks.iter().find_map(|block| block.section_revision.as_ref()).unwrap();
+            assert_eq!(section.previous.sect_pr(), previous.sect_pr());
+            assert!(section.previous.footer.page_number);
+            bytes = export(&doc, &Options::default()).bytes;
+        }
+    }
+
+    #[test]
+    fn section_revision_keeps_current_footer_relationship_out_of_history() {
+        let footer = format!("<w:ftr xmlns:w=\"{WORD_NS}\"><w:p/></w:ftr>");
+        let previous = crate::docx::sect_children(&PageSetup::default());
+        let current = crate::docx::sect_children(&PageSetup { portrait: false, ..Default::default() });
+        let make = |previous_ref: &str| {
+            let body = format!(r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId1"/>{current}<w:sectPrChange w:id="91"><w:sectPr>{previous_ref}{previous}</w:sectPr></w:sectPrChange></w:sectPr></w:pPr></w:p>"#);
+            related_docx("word/document.xml", &wml(&body), &[("footer", "word/footer1.xml", &footer)])
+        };
+        let file = make("");
+        let source = Package::read(&file).unwrap();
+        let reopened = import(&file, &ImportOptions::default()).unwrap();
+        let saved = export_preserving(&reopened.doc, &Options { page: Some(&reopened.page), ..Default::default() }, Some(&source), FileKind::Docx).unwrap();
+        let package = Package::read(&saved.bytes).unwrap();
+        let xml = package.text("word/document.xml").unwrap();
+        let (outer, change) = xml.split_once("<w:sectPrChange").unwrap();
+        let (history, _) = change.split_once("</w:sectPrChange>").unwrap();
+        assert!(outer.contains(r#"<w:footerReference w:type="default" r:id="rId1""#));
+        assert!(!history.contains("Reference"));
+        assert!(import(&saved.bytes, &ImportOptions::default()).is_ok());
+        assert!(matches!(import(&make(r#"<w:footerReference w:type="default" r:id="rId1"/>"#), &ImportOptions::default()), Err(ImportError::Unsupported(_))));
+    }
+
+    #[test]
+    fn section_revision_reopens_after_resetting_inherited_first_footer() {
+        use crate::editor::core::{Core, ReviewKind};
+        let first = PageSetup { title_page: true, footer_first: Some(HeaderFooter { text: "First only".into(), ..Default::default() }), ..Default::default() };
+        let section = |setup| Block::new(BlockKind::Section { setup: Box::new(setup), raw: String::new(), source_hf_refs: None }, RichText::default());
+        let mut pending = section(PageSetup::default());
+        pending.section_revision = Some(SectionRevision { metadata: RevisionMetadata { id: "91".into(), author: "Ada".into(), date: String::new() },
+            previous: Box::new(PageSetup { portrait: false, ..Default::default() }), raw: String::new() });
+        let doc = Document { blocks: vec![Block::text("First"), section(first), Block::text("Second"), pending], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let mut unsupported = Package::read(&bytes).unwrap();
+        let main = unsupported.main_part().unwrap();
+        let reset = section_header_footer_refs(&unsupported)[1].1[5].clone().unwrap();
+        let target = unsupported.rels(&main).into_iter().find(|rel| rel.id == reset).unwrap().target;
+        unsupported.put(&target, format!("<w:ftr xmlns:w=\"{WORD_NS}\"><w:p/><w:tbl/></w:ftr>"), None);
+        assert!(matches!(import(&unsupported.write(), &ImportOptions::default()), Err(ImportError::Unsupported(_))));
+        for accept in [false, true] {
+            let source = Package::read(&bytes).unwrap();
+            let imported = import(&bytes, &ImportOptions::default()).unwrap();
+            let local = crate::docxml::parse(&crate::docxml::serialize(&imported.doc)).unwrap();
+            let mut core = Core::new(local);
+            let pending = core.doc.blocks.iter().find(|block| block.section_revision.is_some()).unwrap();
+            let BlockKind::Section { setup, .. } = &pending.kind else { panic!() };
+            assert!(setup.footer_first.as_ref().is_some_and(HeaderFooter::is_empty));
+            assert!(core.review_by_id(ReviewKind::Section, "91", accept));
+            let saved = export_preserving(&core.doc, &Options { page: Some(&imported.page), ..Default::default() }, Some(&source), FileKind::Docx).unwrap();
+            let reopened = import(&saved.bytes, &ImportOptions::default()).unwrap();
+            let mut sections = reopened.doc.blocks.iter().filter_map(|block| match &block.kind { BlockKind::Section { setup, .. } => Some(setup), _ => None });
+            assert_eq!(sections.next().unwrap().footer_first.as_ref().unwrap().text, "First only");
+            let reviewed = sections.next().unwrap();
+            assert_eq!(reviewed.portrait, accept);
+            assert!(reviewed.footer_first.as_ref().is_some_and(HeaderFooter::is_empty));
+        }
+    }
+
+    #[test]
+    fn section_revision_refuses_default_stories_with_unmodeled_content() {
+        let previous = crate::docx::sect_children(&PageSetup::default());
+        let current = crate::docx::sect_children(&PageSetup { portrait: false, ..Default::default() });
+        let table = r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2500"/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p><w:r><w:t>Keep this table</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let story = format!(r#"<w:ftr xmlns:w="{WORD_NS}"><w:p/>{table}</w:ftr>"#);
+        let footer = r#"<w:footerReference w:type="default" r:id="rId1"/>"#;
+        for inherited in [false, true] {
+            let preceding = if inherited { format!("<w:p><w:pPr><w:sectPr>{footer}{previous}</w:sectPr></w:pPr></w:p>") } else { String::new() };
+            let explicit = if inherited { "" } else { footer };
+            let body = format!(r#"{preceding}<w:p><w:pPr><w:sectPr>{explicit}{current}<w:sectPrChange w:id="91"><w:sectPr>{previous}</w:sectPr></w:sectPrChange></w:sectPr></w:pPr></w:p>"#);
+            let file = related_docx("word/document.xml", &wml(&body), &[("footer", "word/footer1.xml", &story)]);
+            assert!(matches!(import(&file, &ImportOptions::default()), Err(ImportError::Unsupported(_))));
+        }
+    }
+
+    #[test]
+    fn section_revision_page_footer_round_trips_word_field_codes() {
+        let previous = crate::docx::sect_children(&PageSetup::default());
+        let current = crate::docx::sect_children(&PageSetup { portrait: false, ..Default::default() });
+        let body = wml(&format!(r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId1"/>{current}<w:sectPrChange w:id="91"><w:sectPr>{previous}</w:sectPr></w:sectPrChange></w:sectPr></w:pPr></w:p>"#));
+        let simple = r#"<w:fldSimple w:instr=" PAGE \* MERGEFORMAT "><w:r><w:t>1</w:t></w:r></w:fldSimple>"#;
+        let complex = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PA</w:instrText></w:r><w:r><w:instrText xml:space="preserve">GE \* MERGEFORMAT </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+        let make = |field: &str| {
+            let story = format!(r#"<w:ftr xmlns:w="{WORD_NS}"><w:p><w:pPr><w:jc w:val="center"/></w:pPr>{field}</w:p></w:ftr>"#);
+            related_docx("word/document.xml", &body, &[("footer", "word/footer1.xml", &story)])
+        };
+        for field in [simple, complex] {
+            let bytes = make(field);
+            let source = Package::read(&bytes).unwrap();
+            let imported = import(&bytes, &ImportOptions::default()).unwrap();
+            let doc = crate::docxml::parse(&crate::docxml::serialize(&imported.doc)).unwrap();
+            let saved = export_preserving(&doc, &Options { page: Some(&imported.page), ..Default::default() }, Some(&source), FileKind::Docx).unwrap();
+            let package = Package::read(&saved.bytes).unwrap();
+            assert_eq!(package.text("word/footer1.xml"), source.text("word/footer1.xml"));
+            let reopened = import(&saved.bytes, &ImportOptions::default()).unwrap();
+            let section = reopened.doc.blocks.iter().find(|b| b.section_revision.is_some()).unwrap();
+            let BlockKind::Section { setup, .. } = &section.kind else { panic!() };
+            assert_eq!(setup.footer, HeaderFooter::centered(true));
+            assert_eq!(section.section_revision.as_ref().unwrap().previous.footer, setup.footer);
+        }
+        for field in [simple.replace("MERGEFORMAT", "ROMAN"), complex.replace("MERGEFORMAT", "ROMAN")] {
+            assert!(matches!(import(&make(&field), &ImportOptions::default()), Err(ImportError::Unsupported(_))));
+        }
+    }
+
+    #[test]
+    fn section_revision_import_rejects_unmodeled_malformed_and_wrong_context_histories() {
+        let previous = format!("<w:sectPr>{}</w:sectPr>", crate::docx::sect_children(&PageSetup::default()));
+        let history = format!("<w:sectPrChange w:id=\"91\" w:author=\"Ada\">{previous}</w:sectPrChange>");
+        let wrap = |history: &str| format!("<w:p><w:pPr><w:sectPr>{}{history}</w:sectPr></w:pPr></w:p>", crate::docx::sect_children(&PageSetup::default()));
+        assert!(import(&raw_docx(&wml(&wrap(&history))), &ImportOptions::default()).is_ok());
+        let mut bad = vec![
+            wrap("<w:sectPrChange/>"), wrap("<w:sectPrChange><w:pgSz/></w:sectPrChange>"), wrap(&format!("{history}{history}")),
+            wrap(&history.replace("<w:sectPr>", "<w:sectPr><w:type w:val=\"nextPage\"/>")),
+            wrap(&history.replace("11906", "10205")), wrap(&history.replace("11906", "NaN")),
+            wrap(&history.replace("w:gutter=\"0\"", "w:gutter=\"40\"")),
+            wrap(&history.replace("<w:cols", "<w:cols w:num=\"2\"")),
+            wrap(&history.replace("<w:pgSz", "<w:pgSz/><w:pgSz")),
+            wrap(&history.replace("<w:sectPrChange", &format!("<q:sectPrChange xmlns:q=\"{WORD_NS}\"" )).replace("</w:sectPrChange>", "</q:sectPrChange>")),
+            format!("<w:sectPr>{history}</w:sectPr>"),
+        ];
+        bad.push(format!("<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", wrap(&history)));
+        for body in bad { assert!(import(&raw_docx(&wml(&body)), &ImportOptions::default()).is_err(), "{body}"); }
+    }
+
+    #[test]
+    fn section_revision_future_full_custom_section_is_refused_and_preserved() {
+        use crate::editor::core::{Core, TrackEditError};
+        let mut bytes = include_bytes!("../../tests/fixtures/future-full.docx").to_vec();
+        let mut core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
+        core.doc.tracking.enabled = true;
+        let section = core.doc.blocks.iter().find(|block| matches!(block.kind, BlockKind::Section { .. })).unwrap().id;
+        let original = core.doc.clone();
+        let BlockKind::Section { raw, .. } = &core.block(section).unwrap().kind else { panic!() };
+        let raw = raw.clone(); assert!(raw.contains("10205")); assert!(raw.contains("nextPage"));
+        let mut changed = core.section_setup(section).unwrap(); changed.portrait = !changed.portrait;
+        assert!(!core.set_section_page(section, changed));
+        assert_eq!(core.take_track_error(), Some(TrackEditError::Formatting));
+        assert_eq!(core.doc, original); assert!(!core.undo());
+        for _ in 0..2 {
+            let source = Package::read(&bytes).unwrap();
+            bytes = export_preserving(&core.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap().bytes;
+            core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
+            assert!(core.doc.blocks.iter().any(|block| matches!(&block.kind, BlockKind::Section { raw: current, .. } if current == &raw)));
+            assert!(core.doc.blocks.iter().all(|block| block.section_revision.is_none()));
+        }
+    }
+
+    fn revision_table(rows: &str) -> String {
+        format!("<w:tbl><w:tblGrid><w:gridCol w:w=\"1500\"/></w:tblGrid>{rows}</w:tbl>")
+    }
+
+    #[test]
+    fn table_row_revision_refuses_unread_cell_content() {
+        let wrapped = |row: String| row.replace("<w:p>", "<w:sdt><w:sdtContent><w:p>")
+            .replace("</w:p>", "</w:p></w:sdtContent></w:sdt>");
+        for wrap_marked in [false, true] {
+            let baseline = revision_row("", "baseline");
+            let marked = revision_row("<w:ins w:id=\"42\"/>", "inserted");
+            let rows = if wrap_marked { baseline + &wrapped(marked) } else { wrapped(baseline) + &marked };
+            let result = import(&raw_docx(&wml(&revision_table(&rows))), &ImportOptions::default());
+            assert!(result.is_err(), "revised table imported despite silently dropping wrapped cell text");
+        }
+    }
+
+    #[test]
+    fn table_row_revisions_import_metadata_and_preserving_round_trip_twice() {
+        let baseline = revision_row("", "baseline");
+        let first = revision_row("<w:ins w:author=\"Ada\" w:date=\"2026-02-03T04:06:00Z\"/>", "empty id");
+        let second = revision_row("<w:ins w:id=\"42\" w:author=\"Grace\" w:date=\"2026-02-03T04:06:01Z\"/>", "distinct id");
+        let mut bytes = related_docx("word/document.xml", &wml(&revision_table(&format!("{baseline}{first}{second}"))), &[]);
+        for _ in 0..3 {
+            let imported = import(&bytes, &ImportOptions::default()).unwrap();
+            let BlockKind::Table(table) = &imported.doc.blocks[0].kind else { panic!() };
+            assert_eq!(table.rows.len(), 3);
+            assert!(table.row_revisions[0].is_none());
+            assert_eq!(table.row_revisions[1].as_ref().unwrap(), &Tracked { kind: TrackKind::Ins, id: "".into(), author: "Ada".into(), date: "2026-02-03T04:06:00Z".into() });
+            assert_eq!(table.row_revisions[2].as_ref().unwrap().id, "42");
+            assert_eq!(table.rows[2][0].blocks[0].text.text, "distinct id");
+            let source = Package::read(&bytes).unwrap();
+            bytes = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap().bytes;
+            let package = Package::read(&bytes).unwrap();
+            let xml = std::str::from_utf8(package.get("word/document.xml").unwrap()).unwrap();
+            assert!(xml.contains("<w:trPr><w:ins"), "{xml}");
+        }
+    }
+
+    #[test]
+    fn table_row_revisions_reject_malformed_orphan_alias_and_unsupported_contexts() {
+        let baseline = revision_row("", "baseline");
+        let ins = "<w:ins w:id=\"42\"/>";
+        let marked = revision_row(ins, "inserted");
+        let mut bad = vec![
+            revision_table(&marked),
+            revision_table(&format!("{baseline}{}", revision_row("<w:ins/><w:del/>", "duplicate"))),
+            revision_table(&format!("{baseline}{}", revision_row("<w:ins><w:r/></w:ins>", "nonempty"))),
+            revision_table(&format!("{baseline}{}", revision_row("<w:tblHeader/><w:ins/>", "header"))),
+            revision_table(&format!("{baseline}{marked}{}", revision_row("<w:del/>", "mixed"))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:tc>", "<w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr>"))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:trPr>", "<w:trPr/><w:trPr>"))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:trPr><w:ins w:id=\"42\"/></w:trPr>", ins))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:ins", &format!("<q:ins xmlns:q=\"{WORD_NS}\"")))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:ins", "<w:ins xmlns:w=\"urn:wrong\""))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:tc>", "<w:tc><w:tcPr/><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr>"))),
+            revision_table(&format!("{baseline}{}", marked.replace("<w:p>", &format!("<q:p xmlns:q=\"{WORD_NS}\">" )).replace("</w:p>", "</q:p>"))),
+            revision_table(&format!("{baseline}{}", marked.replace("</w:tr>", &format!("<q:tc xmlns:q=\"{WORD_NS}\"><w:p/></q:tc></w:tr>")))),
+        ];
+        bad.push(format!("<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", revision_table(&format!("{baseline}{marked}"))));
+        bad.push(revision_table(&format!("{baseline}{marked}")).replace("<w:gridCol w:w=\"1500\"/>", "<w:gridCol w:w=\"1500\"/><w:gridCol w:w=\"1500\"/>"));
+        bad.push(revision_table(&format!("{baseline}{marked}")).replace("<w:tblGrid><w:gridCol w:w=\"1500\"/></w:tblGrid>", ""));
+        for body in bad {
+            assert!(import(&raw_docx(&wml(&body)), &ImportOptions::default()).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn tracked_table_row_local_operations_review_after_two_docx_saves() {
+        use crate::editor::core::{Core, ReviewKind};
+        use crate::editor::table_ops::{CellSel, CellSelKind};
+        for deleting in [false, true] { for accept in [false, true] {
+            let rows = (0..3).map(|row| revision_row("", &format!("row{row}"))).collect::<String>();
+            let mut bytes = related_docx("word/document.xml", &wml(&revision_table(&rows)), &[]);
+            let imported = import(&bytes, &ImportOptions::default()).unwrap();
+            let mut core = Core::new(imported.doc);
+            let table = core.doc.blocks[0].id;
+            core.set_tracking(true, "Ada");
+            if deleting {
+                core.select_cells(CellSel { table, anchor: (1, 0), head: (1, 0), kind: CellSelKind::Rows });
+                core.table_delete_selected();
+            } else { core.table_insert(table, false, 1); }
+            let marker = core.table(table).unwrap().row_revisions[1].as_ref().unwrap().clone();
+            for _ in 0..2 {
+                let source = Package::read(&bytes).unwrap();
+                bytes = export_preserving(&core.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap().bytes;
+                core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
+                let BlockKind::Table(table) = &core.doc.blocks[0].kind else { panic!() };
+                assert_eq!(table.row_revisions[1], Some(marker.clone()));
+                assert_eq!(table.rows[0][0].blocks[0].text.text, "row0");
+            }
+            assert!(core.review_by_id(ReviewKind::TableRow, &marker.id, accept));
+            let BlockKind::Table(table) = &core.doc.blocks[0].kind else { panic!() };
+            assert_eq!(table.rows.len(), match (deleting, accept) { (true, true) => 2, (false, true) => 4, _ => 3 });
+            assert!(!table.has_row_revisions());
+            let reopened = import(&export(&core.doc, &Options::default()).bytes, &ImportOptions::default()).unwrap();
+            assert!(!Core::new(reopened.doc).has_tracked());
+        } }
+    }
+
+    #[test]
+    fn table_row_revision_expansion_preserves_supplied_boundary_qa_fixture() {
+        use crate::editor::core::{Core, ReviewKind};
+        let original = include_bytes!("../../tests/fixtures/boundary-qa-original.docx");
+        let mut bytes = original.to_vec();
+        let mut doc = import(&bytes, &ImportOptions::default()).unwrap().doc;
+        let boundaries: Vec<_> = doc.blocks.iter().filter_map(|block| block.paragraph_mark.clone()).collect();
+        assert_eq!(boundaries.iter().map(|mark| mark.id.as_str()).collect::<Vec<_>>(), ["8101", "8102"]);
+        let table = Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None; 2], rows: vec![vec![TableCell::empty()], vec![TableCell::empty()]] };
+        let block = Block::new(BlockKind::Table(table), RichText::default());
+        let table = block.id;
+        doc.blocks.push(block);
+        let mut core = Core::new(doc);
+        core.set_tracking(true, "Row QA");
+        core.table_insert(table, false, 1);
+        let row_id = core.table(table).unwrap().row_revisions[1].as_ref().unwrap().id.clone();
+        for _ in 0..2 {
+            let source = Package::read(&bytes).unwrap();
+            bytes = export_preserving(&core.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap().bytes;
+            core = Core::new(import(&bytes, &ImportOptions::default()).unwrap().doc);
+            assert_eq!(core.doc.blocks.iter().filter_map(|block| block.paragraph_mark.clone()).collect::<Vec<_>>(), boundaries);
+            assert!(core.doc.blocks.iter().any(|block| block.text.text == "BOUNDARY-QA-START"));
+            assert!(core.doc.blocks.iter().any(|block| block.text.text == "BOUNDARY-QA-END"));
+        }
+        assert!(core.review_by_id(ReviewKind::TableRow, &row_id, false));
+        assert_eq!(core.doc.blocks.iter().filter_map(|block| block.paragraph_mark.clone()).collect::<Vec<_>>(), boundaries);
+        assert!(core.review_by_id(ReviewKind::ParagraphMark, "8101", false));
+        assert!(core.doc.blocks.iter().any(|block| block.text.text == "INS-LEFT||INS-RIGHT"));
+        assert!(core.review_by_id(ReviewKind::ParagraphMark, "8102", true));
+        assert!(core.doc.blocks.iter().any(|block| block.text.text == "DEL-LEFT||DEL-RIGHT"));
+        assert!(core.undo());
+        assert!(core.doc.blocks.iter().any(|block| block.paragraph_mark.as_ref().is_some_and(|mark| mark.id == "8102")));
+    }
+
     #[test]
     fn pr18_round4_0003_saved_body_does_not_apply_the_default_twice() {
         let mut doc = Document { blocks: vec![Block::text("line\nline")], ..Default::default() };
@@ -4372,7 +5137,7 @@ mod revision_import_preflight_tests {
             TokenLocation::Body => Document { blocks: vec![Block::text(text)], ..Default::default() },
             TokenLocation::Cell => {
                 let cell = TableCell { blocks: vec![Block::text(text)], ..TableCell::empty() };
-                let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![cell]] };
+                let table = Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
                 Document { blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() }
             }
         }
@@ -4909,7 +5674,7 @@ mod revision_import_preflight_tests {
 
         fn section_snapshot(doc: &Document) -> Vec<(String, String)> {
             doc.blocks.iter().filter_map(|block| match &block.kind {
-                BlockKind::Section { setup, raw } => Some((format!("{setup:?}"), raw.clone())),
+                BlockKind::Section { setup, raw, .. } => Some((format!("{setup:?}"), raw.clone())),
                 _ => None,
             }).collect()
         }
@@ -4964,7 +5729,11 @@ mod revision_import_preflight_tests {
         let expected_texts = text_snapshot(&original);
         let expected_sections = section_snapshot(&original);
         let expected_wordart = wordart_snapshot(&original);
-        let expected_page = format!("{:?}", imported.page);
+        let comparable_page = |mut setup: PageSetup| {
+            if setup.header == HeaderFooter::centered(false) { setup.header = HeaderFooter::default(); }
+            setup
+        };
+        let expected_page = comparable_page(imported.page.clone());
         let expected_extra_sections = imported.extra_sections;
         assert_eq!(expected_sections.len(), 1);
         assert!(expected_sections[0].1.contains("w:w=\"10205\""));
@@ -4974,7 +5743,12 @@ mod revision_import_preflight_tests {
         for sentinel in ["S1-START", "REVISION-PARAGRAPH-START", "REVISION-PARAGRAPH-END", "FORMAT-SENTINEL", "STRUCTURE-SENTINEL", "S1-SECTION-END", "S2-START", "WORDART-SENTINEL", "S2-END"] {
             assert!(all_text.contains(sentinel), "missing sentinel {sentinel}");
         }
-        assert!(imported.warnings.iter().any(|warning| warning.contains("未识别的纸张")));
+        let section = original.blocks.iter().find_map(|block| match &block.kind {
+            BlockKind::Section { setup, .. } => Some(setup),
+            _ => None,
+        }).unwrap();
+        assert!(section.custom_paper_mm.is_some());
+        assert_eq!((section.sect_pr().pg_w, section.sect_pr().pg_h), (10205, 13606));
 
         for (kind, id, accept) in [
             (ReviewKind::RunFormat, "7201", true),
@@ -5027,7 +5801,7 @@ mod revision_import_preflight_tests {
             assert_eq!(section_snapshot(&reopened.doc), expected_sections);
             assert_eq!(wordart_snapshot(&reopened.doc), expected_wordart);
             assert_eq!(reopened.extra_sections, expected_extra_sections);
-            assert_eq!(format!("{:?}", reopened.page), expected_page);
+            assert_eq!(comparable_page(reopened.page.clone()), expected_page);
             let run = reopened.doc.blocks.iter().find(|block| block.text.text.contains("FORMAT-SENTINEL")).unwrap().text.spans().next().unwrap().1;
             assert!(run.bold && run.format_revision.is_none());
             let paragraph = reopened.doc.blocks.iter().find(|block| block.text.text.contains("STRUCTURE-SENTINEL")).unwrap();
@@ -6793,7 +7567,7 @@ mod word_art_preflight_tests {
     fn opaque_wordart_in_table_cells_requests_appearance_fallback_warning() {
         let text_box=Block::new(BlockKind::TextBox(TextBox {word_art:Some(WordArt {opaque_warp_xml:Some("<a:prstTxWarp xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" prst=\"textArchUp\"/>".into()),..Default::default()}),..Default::default()}),RichText::default());
         let cell=TableCell {blocks:vec![text_box],..TableCell::empty()};
-        let table=Table {col_widths:vec![],col_aligns:vec![],header_rows:0,header_col:false,rows:vec![vec![cell]]};
+        let table=Table { column_grid: None, column_revisions: vec![None; 0],col_widths:vec![],col_aligns:vec![],header_rows:0,header_col:false,row_revisions:vec![None],rows:vec![vec![cell]]};
         let blocks=[Block::new(BlockKind::Table(table),RichText::default())];
         assert!(super::document_has_opaque_wordart(&blocks));
     }

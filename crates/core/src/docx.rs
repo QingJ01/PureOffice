@@ -461,7 +461,7 @@ impl DocxWriter<'_> {
     /// A `Section` block → `w:p` with `w:pPr/w:sectPr`: the section that
     /// ends here. `raw` (the imported sectPr verbatim, until the page
     /// dialog edits it) is retained with its source package.
-    fn section_break(&mut self, raw: &str, setup: &crate::page::PageSetup, source_hf_refs: Option<&SectionHeaderFooterRefs>) -> String {
+    fn section_break(&mut self, raw: &str, setup: &PageSetup, source_hf_refs: Option<&SectionHeaderFooterRefs>, revision: Option<&SectionRevision>) -> String {
         let refs = self.header_footer_refs(setup, raw, source_hf_refs);
         let mut section = String::from("<w:sectPr");
         if let Some(root) = pureoffice_opc::xml::parse(raw) {
@@ -475,6 +475,12 @@ impl DocxWriter<'_> {
             section.push('>');
             section.push_str(&refs);
             section.push_str(&sect_children(setup));
+        }
+        if let Some(revision) = revision {
+            // OOXML CT_SectPrBase history excludes header/footer references.
+            let previous = if revision.raw.is_empty() { format!("<w:sectPr>{}</w:sectPr>", sect_children(&revision.previous)) } else { revision.raw.clone() };
+            let metadata = Tracked { kind: TrackKind::Ins, id: revision.metadata.id.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone() };
+            write!(section, "<w:sectPrChange{}>{previous}</w:sectPrChange>", revision_attrs(&metadata)).unwrap();
         }
         section.push_str("</w:sectPr>");
         format!("<w:p><w:pPr>{section}</w:pPr></w:p>")
@@ -779,6 +785,18 @@ impl DocxWriter<'_> {
                 }
                 BlockKind::Text => {
                     seq = None;
+                    if let Some(revision) = &b.move_revision {
+                        let kind = if revision.source { "moveFrom" } else { "moveTo" };
+                        let range = if revision.source { &revision.from_range } else { &revision.to_range };
+                        let metadata = Tracked { kind: TrackKind::Ins, id: revision.run_id.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone() };
+                        let paragraph_mark = Tracked { id: revision.paragraph_id.clone(), ..metadata.clone() };
+                        if revision.index == 0 { write!(out, "<w:{kind}RangeStart w:id=\"{}\" w:name=\"{}\" w:author=\"{}\" w:date=\"{}\"/>", xml_attr(range), xml_attr(&revision.name), xml_attr(&metadata.author), xml_attr(&metadata.date)).unwrap(); }
+                        write!(out, "<w:p><w:pPr><w:rPr><w:{kind}{}/></w:rPr></w:pPr><w:{kind}{}>", revision_attrs(&paragraph_mark), revision_attrs(&metadata)).unwrap();
+                        out.push_str(&self.runs(&b.text));
+                        write!(out, "</w:{kind}></w:p>").unwrap();
+                        if revision.index + 1 == revision.count { write!(out, "<w:{kind}RangeEnd w:id=\"{}\"/>", xml_attr(range)).unwrap(); }
+                        continue;
+                    }
                     let ppr = self.ppr(b, None, depth, None);
                     out.push_str(&self.para(&b.text, &ppr, None));
                     out.push_str(&self.blocks(&b.children, depth));
@@ -837,7 +855,7 @@ impl DocxWriter<'_> {
                 }
                 BlockKind::Section { setup, raw, source_hf_refs } => {
                     seq = None;
-                    out.push_str(&self.section_break(raw, setup, source_hf_refs.as_deref()));
+                    out.push_str(&self.section_break(raw, setup, source_hf_refs.as_deref(), b.section_revision.as_ref()));
                 }
                 BlockKind::TextBox(t) => {
                     seq = None;
@@ -971,20 +989,33 @@ impl DocxWriter<'_> {
     fn table(&mut self, t: &Table) -> String {
         let content = self.page.content_w().max(50.);
         let widths_total: f32 = t.col_widths.iter().sum::<f32>().max(1.);
-        let col_w: Vec<i32> = t.col_widths.iter().map(|w| crate::page::px_to_twips(content * w / widths_total)).collect();
+        let col_w: Vec<i32> = t.col_widths.iter().map(|w| crate::page::px_to_twips(if t.has_column_revisions() { *w } else { content * w / widths_total })).collect();
         let mut s = String::from("<w:tbl><w:tblPr><w:tblStyle w:val=\"TableGrid\"/><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders>");
         for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
             write!(s, "<w:{side} w:val=\"single\" w:sz=\"4\" w:color=\"D9D9D9\"/>").unwrap();
         }
         s.push_str("</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblLook w:val=\"04A0\"/></w:tblPr><w:tblGrid>");
-        for w in &col_w {
+        let grid_widths = t.column_grid.as_ref().map_or(col_w.as_slice(), |grid| grid.current.as_slice());
+        for w in grid_widths {
             write!(s, "<w:gridCol w:w=\"{w}\"/>").unwrap();
+        }
+        if let Some(grid) = &t.column_grid {
+            write!(s, "<w:tblGridChange w:id=\"{}\"><w:tblGrid>", xml_attr(&grid.id)).unwrap();
+            for width in &grid.previous { write!(s, "<w:gridCol w:w=\"{width}\"/>").unwrap(); }
+            s.push_str("</w:tblGrid></w:tblGridChange>");
         }
         s.push_str("</w:tblGrid>");
         for (r, row) in t.rows.iter().enumerate() {
             s.push_str("<w:tr>");
-            if r < t.header_rows {
-                s.push_str("<w:trPr><w:tblHeader/></w:trPr>");
+            let revision = t.row_revisions.get(r).and_then(Option::as_ref);
+            if r < t.header_rows || revision.is_some() {
+                s.push_str("<w:trPr>");
+                if r < t.header_rows { s.push_str("<w:tblHeader/>"); }
+                if let Some(revision) = revision {
+                    let tag = if revision.kind == crate::model::TrackKind::Ins { "ins" } else { "del" };
+                    write!(s, "<w:{tag}{}/>", revision_attrs(revision)).unwrap();
+                }
+                s.push_str("</w:trPr>");
             }
             for (c, cell) in row.iter().enumerate() {
                 if cell.is_covered() {
@@ -1019,6 +1050,11 @@ impl DocxWriter<'_> {
                 }
                 if let Some(border) = cell.border.as_ref().and_then(|n| crate::palette::bg_swatch(&n.0)) {
                     write!(s, "<w:tcBorders><w:top w:val=\"single\" w:sz=\"4\" w:color=\"{0}\"/><w:left w:val=\"single\" w:sz=\"4\" w:color=\"{0}\"/><w:bottom w:val=\"single\" w:sz=\"4\" w:color=\"{0}\"/><w:right w:val=\"single\" w:sz=\"4\" w:color=\"{0}\"/></w:tcBorders>", hex6(border)).unwrap();
+                }
+                if let Some(revision) = t.column_revisions.get(c).and_then(Option::as_ref) {
+                    let tag = if revision.deleted { "cellDel" } else { "cellIns" };
+                    let tracked = crate::model::Tracked { kind: if revision.deleted { crate::model::TrackKind::Del } else { crate::model::TrackKind::Ins }, id: revision.cell_ids[r].clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone() };
+                    write!(s, "<w:{tag}{}/>", revision_attrs(&tracked)).unwrap();
                 }
                 s.push_str("</w:tcPr>");
                 let bold = r < t.header_rows || (t.header_col && c == 0);
@@ -1649,7 +1685,7 @@ fn image_wrap(b: &Block) -> Option<crate::model::ImageWrap> {
 
 /// `w:pgSz`/`w:pgMar`/`w:cols`/`w:titlePg`/`w:docGrid` — a sectPr's body,
 /// shared by the trailing section and Section blocks (task-30).
-fn sect_children(page: &crate::page::PageSetup) -> String {
+pub(crate) fn sect_children(page: &crate::page::PageSetup) -> String {
     let s = page.sect_pr();
     let mut out = format!("<w:type w:val=\"{}\"/>", page.section_start.ooxml());
     write!(out, "<w:pgSz w:w=\"{}\" w:h=\"{}\"{}/>", s.pg_w, s.pg_h, if page.portrait { "" } else { " w:orient=\"landscape\"" }).unwrap();
@@ -1660,6 +1696,34 @@ fn sect_children(page: &crate::page::PageSetup) -> String {
     }
     out.push_str("<w:docGrid w:type=\"lines\" w:linePitch=\"312\"/>");
     out
+}
+
+pub(crate) fn section_setup_supported(setup: &crate::page::PageSetup) -> bool {
+    let margins = setup.margins;
+    let values = [margins.top, margins.bottom, margins.left, margins.right, margins.header, margins.footer];
+    let sect = setup.sect_pr();
+    setup.custom_paper_mm.is_none() && setup.section_start.is_next_page() && section_revision_stories_supported(setup)
+        && values.iter().all(|v| v.is_finite() && *v >= 0. && *v <= 2112.
+        && (crate::page::twips_to_px(crate::page::px_to_twips(*v)) - *v).abs() < 0.001)
+        && sect.left + sect.right < sect.pg_w && sect.top + sect.bottom < sect.pg_h
+}
+
+pub(crate) fn section_revision_stories_supported(setup: &PageSetup) -> bool {
+    use crate::page::HeaderFooter;
+    let empty = |story: &HeaderFooter| *story == HeaderFooter::default() || *story == HeaderFooter::centered(false);
+    !setup.even_odd && empty(&setup.header) && setup.header_even == HeaderFooter::default()
+        && setup.footer_even == HeaderFooter::default() && setup.header_first.as_ref().is_none_or(empty)
+        && setup.footer_first.as_ref().is_none_or(empty)
+        && (empty(&setup.footer) || setup.footer == HeaderFooter::centered(true))
+}
+
+pub(crate) fn section_prior_supported(setup: &crate::page::PageSetup, raw: &str) -> bool {
+    section_setup_supported(setup) && (raw.is_empty() || import::strict_section_setup(raw).is_some_and(|previous| sect_children(&previous) == sect_children(setup)))
+}
+
+pub(crate) fn section_revision_same_stories(current: &PageSetup, previous: &PageSetup) -> bool {
+    current.header == previous.header && current.footer == previous.footer
+        && current.header_first == previous.header_first && current.footer_first == previous.footer_first
 }
 
 /// settings.xml; `w:evenAndOddHeaders` when the doc has odd/even headers.
@@ -1916,11 +1980,12 @@ mod tests {
                 Block::new(BlockKind::Todo { done: true }, RichText::plain("已完成")),
                 Block::new(BlockKind::Code { lang: "rust".into(), caption: Some("示例".into()), wrap: false }, RichText::plain("fn a() {}\nfn b() {}")),
                 Block::new(BlockKind::Divider, RichText::default()),
-                Block::new(BlockKind::Table(Table {
+                Block::new(BlockKind::Table(Table { column_grid: None, column_revisions: vec![None; 2],
                     col_widths: vec![100., 100.],
                     col_aligns: vec![],
                     header_rows: 1,
                     header_col: false,
+                    row_revisions: vec![None; 4],
                     rows: vec![
                         vec![cell("指标"), cell("数值")],
                         vec![TableCell { blocks: vec![Block::text("合并")], colspan: 2, ..TableCell::empty() }, TableCell::covered()],
@@ -2079,7 +2144,7 @@ mod tests {
     fn format_and_boundary_revisions_round_trip_inside_table_cells() {
         let mut cell = TableCell::empty();
         cell.blocks = vec![Block::text("A🙂B"), Block::text("cell format")];
-        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, rows: vec![vec![cell]] };
+        let table = Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
         let mut doc = Document { blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() };
         doc.tracking.enabled = true;
         doc.tracking.author = "Ada".into();

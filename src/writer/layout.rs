@@ -896,7 +896,7 @@ mod tests {
     fn pr18_round4_0003_saved_body_keeps_its_22px_line_box() {
         let doc = Document { blocks: vec![Block::text("line\nline")], ..Default::default() };
         let reopened = crate::docx::import(&crate::docx::export(&doc, &Default::default()).bytes, &Default::default()).unwrap().doc;
-        let parts = chunks(&reopened, 400., 600., &mut rich_measure);
+        let parts = chunks(&reopened, 400., 600., &mut rich_measure, &mut [0; 32], 0);
         assert_eq!(parts[0].style.line, 22.); assert_eq!(parts[0].lines[0].h, 22.);
     }
 
@@ -905,7 +905,7 @@ mod tests {
         for spacing in [crate::model::AbsoluteLineSpacing::Exact(480), crate::model::AbsoluteLineSpacing::AtLeast(480)] {
             let mut block = Block::text("line"); block.para.absolute_line_spacing = Some(spacing);
             let document = Document { blocks: vec![block], ..Default::default() };
-            let parts = chunks(&document, 400., 600., &mut rich_measure);
+            let parts = chunks(&document, 400., 600., &mut rich_measure, &mut [0; 32], 0);
             assert_eq!(parts[0].style.line, 32.); assert_eq!(parts[0].lines[0].h, 32.);
         }
     }

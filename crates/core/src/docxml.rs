@@ -98,6 +98,42 @@ fn attrs_of(e: &quick_xml::events::BytesStart) -> Result<Vec<(String, String)>> 
 
 pub fn parse(xml: &str) -> Result<Document> {
     let nodes = parse_dom(xml)?;
+    fn validate_non_row_revision_attributes(nodes: &[Node], parent: &str) -> Result<()> {
+        for node in nodes {
+            if let Node::El(element) = node {
+                parse_section_revision(element)?;
+                parse_move_revision(element)?;
+                if element.attr("move-revision").is_some() && !matches!(parent, "" | "document" | "doc" | "fragment") { anyhow::bail!("nested move revisions are unsupported"); }
+                if element.attr("section-previous").is_some() && !matches!(parent, "" | "document" | "doc" | "fragment") { anyhow::bail!("nested section revisions are unsupported"); }
+                for (name, _) in &element.attrs {
+                    if matches!(name.rsplit(':').next(), Some("column-grid" | "column-revisions")) && (name.contains(':') || element.name != "table" || !matches!(parent, "" | "document" | "doc" | "fragment")) { anyhow::bail!("nested or orphan column revision metadata"); }
+                }
+                validate_non_row_revision_attributes(&element.children, &element.name)?;
+            }
+        }
+        Ok(())
+    }
+    validate_non_row_revision_attributes(&nodes, "")?;
+    fn validate_row_attributes(nodes: &[Node], accepts_rows: bool) -> Result<()> {
+        for element in nodes.iter().filter_map(|node| if let Node::El(e) = node { Some(e) } else { None }) {
+            let name = element.name.as_str();
+            let known = is_block_tag(name)
+                && !matches!(name, "markdown-source" | "whiteboard" | "sheet" | "task" | "chat_card" | "bookmark" | "html5-block" | "okr")
+                && (name != "figure" || figure_source(element).is_some());
+            if !known && !matches!(name,
+                "document" | "doc" | "fragment" | "title" | "comments" | "comment" | "tracking" | "page-break"
+                | "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" | "colgroup" | "col"
+                | "br" | "b" | "strong" | "em" | "i" | "u" | "del" | "s" | "code" | "a" | "span" | "button"
+            ) { continue; }
+            if has_row_revision_attributes(element) && (name != "tr" || !accepts_rows) {
+                anyhow::bail!("orphan table row revision metadata");
+            }
+            let rows = name == "table" || accepts_rows && matches!(name, "thead" | "tbody" | "tfoot");
+            validate_row_attributes(&element.children, rows)?;
+        }
+        Ok(())
+    }
+    validate_row_attributes(&nodes, false)?;
     let mut doc = Document { blocks: vec![], ..Default::default() };
     let mut top = nodes;
     // Only known document wrappers may be unwrapped; unknown blocks keep their attributes.
@@ -156,6 +192,19 @@ pub fn parse(xml: &str) -> Result<Document> {
     if doc.blocks.is_empty() {
         doc.blocks.push(Block::text(""));
     }
+    fn validate_row_context(blocks: &[Block], top: bool) -> Result<()> {
+        for block in blocks {
+            if let BlockKind::Table(table) = &block.kind {
+                if table.has_row_revisions() && !top { anyhow::bail!("table row revisions require a top-level table"); }
+                for cell in table.rows.iter().flatten() { validate_row_context(&cell.blocks, false)?; }
+            }
+            validate_row_context(&block.children, false)?;
+        }
+        Ok(())
+    }
+    validate_row_context(&doc.blocks, true)?;
+    crate::column_revision::validate(&doc).map_err(anyhow::Error::msg)?;
+    crate::move_revision::validate(&doc).map_err(anyhow::Error::msg)?;
     Ok(doc)
 }
 
@@ -603,6 +652,12 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
     block.bg = parse_bg(e, &block.kind);
     block.paragraph_mark = parse_tracked_attrs(e, "pmark");
     block.paragraph_format_revision = parse_paragraph_format_revision(e);
+    block.section_revision = parse_section_revision(e)?;
+    if let Some(revision) = &block.section_revision
+        && let BlockKind::Section { setup, .. } = &block.kind
+        && (!crate::docx::section_revision_stories_supported(setup) || !crate::docx::section_revision_same_stories(setup, &revision.previous))
+    { anyhow::bail!("section history changes header or footer stories"); }
+    block.move_revision = parse_move_revision(e)?;
     out.push(block);
     Ok(())
 }
@@ -612,6 +667,36 @@ fn non_empty(mut v: Vec<Block>) -> Vec<Block> {
         v.push(Block::text(""));
     }
     v
+}
+
+fn parse_section_revision(element: &Element) -> Result<Option<SectionRevision>> {
+    let names = ["section-id", "section-author", "section-date", "section-previous", "section-raw"];
+    if element.attrs.iter().any(|(name, _)| name.starts_with("section-") && name != "section-start" && !names.contains(&name.as_str())) { anyhow::bail!("unknown section revision metadata"); }
+    if !names.iter().any(|name| element.attr(name).is_some()) { return Ok(None); }
+    if element.name != "section" || names.iter().any(|name| element.attrs.iter().filter(|(key, _)| key == name).count() != 1) {
+        anyhow::bail!("orphan or incomplete section revision metadata");
+    }
+    let setup: crate::page::PageSetup = serde_json::from_str(element.attr("section-previous").unwrap())?;
+    if serde_json::to_string(&setup)? != element.attr("section-previous").unwrap() { anyhow::bail!("noncanonical previous section setup"); }
+    let raw = element.attr("section-raw").unwrap();
+    if !crate::docx::section_prior_supported(&setup, raw)
+        || !crate::docx::import::section_current_supported(element.attr("sect").unwrap_or_default())
+    { anyhow::bail!("unsupported section revision state"); }
+    for name in ["margin-top", "margin-bottom", "margin-left", "margin-right", "margin-header", "margin-footer"] {
+        if element.attr(name).is_some_and(|value| value.parse::<f32>().ok().is_none_or(|value| !value.is_finite() || value < 0.)) {
+            anyhow::bail!("invalid revised section margin");
+        }
+    }
+    Ok(Some(SectionRevision { metadata: RevisionMetadata { id: element.attr("section-id").unwrap().into(), author: element.attr("section-author").unwrap().into(), date: element.attr("section-date").unwrap().into() }, previous: Box::new(setup), raw: raw.into() }))
+}
+
+fn parse_move_revision(element: &Element) -> Result<Option<MoveRevision>> {
+    if element.attrs.iter().any(|(name, _)| name.rsplit(':').next().unwrap_or(name).starts_with("move-") && name != "move-revision") { anyhow::bail!("unknown move revision attribute"); }
+    let Some(raw) = element.attr("move-revision") else { return Ok(None) };
+    if element.name != "p" || element.attrs.iter().filter(|(name, _)| name == "move-revision").count() != 1 { anyhow::bail!("orphan move revision metadata"); }
+    let revision: MoveRevision = serde_json::from_str(raw)?;
+    if serde_json::to_string(&revision)? != raw { anyhow::bail!("noncanonical move revision metadata"); }
+    Ok(Some(revision))
 }
 
 fn parse_li(li: &Element, ordered: bool) -> Result<Block> {
@@ -734,22 +819,35 @@ fn split_inline_and_blocks(children: &[Node]) -> Result<(Vec<Node>, Vec<Block>)>
     Ok((inline, blocks))
 }
 
+fn column_json<T: serde::de::DeserializeOwned + serde::Serialize>(source: &str) -> Result<T> {
+    let decoded = serde_json::from_str(source)?;
+    if serde_json::to_value(&decoded)? != serde_json::from_str::<serde_json::Value>(source)? { anyhow::bail!("unsupported column revision metadata"); }
+    Ok(decoded)
+}
+
 fn parse_table(e: &Element) -> Result<Table> {
     let mut col_widths = vec![];
     let mut col_aligns = vec![];
     let mut rows: Vec<Vec<TableCell>> = vec![];
+    let mut row_revisions = vec![];
     let mut header_rows;
-    fn rows_of<'a>(e: &'a Element, out: &mut Vec<(&'a Element, bool)>, head: bool) {
+    fn contains_revised_row(e: &Element) -> bool {
+        (e.name == "tr" && has_row_revision_attributes(e))
+            || e.children.iter().any(|n| matches!(n, Node::El(child) if contains_revised_row(child)))
+    }
+    fn rows_of<'a>(e: &'a Element, out: &mut Vec<(&'a Element, bool)>, head: bool) -> Result<()> {
         for n in &e.children {
             if let Node::El(c) = n {
                 match c.name.as_str() {
-                    "thead" => rows_of(c, out, true),
-                    "tbody" | "tfoot" => rows_of(c, out, false),
+                    "thead" => rows_of(c, out, true)?,
+                    "tbody" | "tfoot" => rows_of(c, out, false)?,
                     "tr" => out.push((c, head)),
+                    _ if contains_revised_row(c) => anyhow::bail!("table row revision is wrapped in unsupported markup"),
                     _ => {}
                 }
             }
         }
+        Ok(())
     }
     for n in &e.children {
         if let Node::El(c) = n
@@ -769,13 +867,24 @@ fn parse_table(e: &Element) -> Result<Table> {
         }
     }
     let mut trs = vec![];
-    rows_of(e, &mut trs, false);
+    rows_of(e, &mut trs, false)?;
+    let column_grid: Option<ColumnGrid> = e.attr("column-grid").map(column_json).transpose()?;
+    let column_revisions: Vec<Option<ColumnRevision>> = e.attr("column-revisions").map(column_json).transpose()?.unwrap_or_else(|| vec![None; col_widths.len()]);
+    if column_grid.is_some() || column_revisions.iter().any(Option::is_some) {
+        if column_grid.is_none() || e.attr("column-revisions").is_none() || column_revisions.len() != col_widths.len() || trs.is_empty()
+            || trs.iter().any(|(row, _)| {
+                let cells: Vec<_> = row.children.iter().filter_map(|node| match node { Node::El(element) if matches!(element.name.as_str(), "td" | "th") => Some(element), _ => None }).collect();
+                cells.len() != col_widths.len() || cells.iter().any(|cell| ["colspan", "rowspan"].iter().any(|name| cell.attr(name).is_some()))
+            })
+        { anyhow::bail!("column history requires an exact rectangular grid"); }
+    } else if e.attr("column-grid").is_some() || e.attr("column-revisions").is_some() { anyhow::bail!("empty column revision metadata"); }
     // Place cells by HTML occupancy: each cell takes the next free slot of
     // its row; the slots its spans cover become `TableCell::covered`.
     let mut taken: Vec<Vec<bool>> = vec![];
     // Per row: whether it sits in <thead>, is all <th>, starts with <th>.
     let mut kinds: Vec<(bool, bool, bool)> = vec![];
     for (r, (tr, head)) in trs.iter().enumerate() {
+        row_revisions.push(parse_row_revision(tr)?);
         if rows.len() <= r {
             rows.resize_with(r + 1, Vec::new);
             taken.resize_with(r + 1, Vec::new);
@@ -846,9 +955,108 @@ fn parse_table(e: &Element) -> Result<Table> {
             }
         }
     }
-    let mut t = Table { col_widths, col_aligns, header_rows, header_col, rows };
+    if rows.len() != row_revisions.len() {
+        if row_revisions.iter().any(Option::is_some) { anyhow::bail!("table row revision metadata is not aligned with rows"); }
+        row_revisions.resize(rows.len(), None);
+    }
+    let mut t = Table { column_grid, column_revisions, col_widths, col_aligns, header_rows, header_col, row_revisions, rows };
+    if (t.has_column_revisions() || t.column_grid.is_some()) && !t.column_revision_shape_valid() { anyhow::bail!("invalid table column revision"); }
+    if t.has_row_revisions() && !t.row_revision_shape_valid() {
+        anyhow::bail!("table row revisions require a nonmerged rectangular table, unmarked headers and an unaffected baseline row");
+    }
     t.repair();
     Ok(t)
+}
+
+fn has_row_revision_attributes(e: &Element) -> bool {
+    ["row-change", "row-id", "row-author", "row-date"].iter().any(|name| e.attr(name).is_some())
+}
+
+fn parse_row_revision(e: &Element) -> Result<Option<Tracked>> {
+    let Some(kind) = e.attr("row-change") else {
+        if has_row_revision_attributes(e) { anyhow::bail!("table row revision metadata lacks a change kind"); }
+        return Ok(None);
+    };
+    let kind = match kind {
+        "ins" => TrackKind::Ins,
+        "del" => TrackKind::Del,
+        _ => anyhow::bail!("unsupported table row revision kind"),
+    };
+    Ok(Some(Tracked {
+        kind,
+        id: e.attr("row-id").unwrap_or_default().to_string(),
+        author: e.attr("row-author").unwrap_or_default().to_string(),
+        date: e.attr("row-date").unwrap_or_default().to_string(),
+    }))
+}
+
+#[cfg(test)]
+mod row_revision_tests {
+    use super::*;
+
+    #[test]
+    fn table_row_revision_attributes_preserve_opaque_markup() {
+        let raw = r#"<plugin-widget row-id="record-8"><p row-change="plugin-value">opaque</p></plugin-widget>"#;
+        let inline = r#"<plugin-field row-id="record-9"/>"#;
+        let xml = format!("<document>{raw}<p>A{inline}B</p></document>");
+        let saved = serialize(&parse(&xml).expect("opaque metadata must not be parsed as a table row revision"));
+        assert!(saved.contains(raw), "{saved}");
+        assert!(saved.contains(inline), "{saved}");
+        assert!(parse(&saved).is_ok());
+    }
+
+    #[test]
+    fn table_row_revision_attributes_refuse_rows_hidden_by_wrappers() {
+        let baseline = "<tr><td><p>baseline</p></td></tr>";
+        let tracked = r#"<tr row-change="del" row-id="42"><td><p>retained</p></td></tr>"#;
+        for xml in [
+            format!("<table>{baseline}<plugin-rows>{tracked}</plugin-rows></table>"),
+            format!("<table><tbody>{baseline}<plugin-rows>{tracked}</plugin-rows></tbody></table>"),
+        ] {
+            assert!(parse(&xml).is_err(), "wrapped tracked row would be lost: {xml}");
+        }
+        let opaque = format!("<plugin-preview>{tracked}</plugin-preview>");
+        let cell = format!("<table><tr><td>{opaque}</td></tr></table>");
+        for xml in [opaque.clone(), cell] {
+            assert!(serialize(&parse(&xml).unwrap()).contains(&opaque));
+        }
+    }
+
+    #[test]
+    fn table_row_revisions_docxml_round_trip_twice_and_reject_unsafe_shapes() {
+        let row = |attrs: &str, text: &str| format!("<tr{attrs}><td><p>{text}</p></td></tr>");
+        let wrap = |rows: &str| format!("<table><colgroup><col width=\"100\"/></colgroup><tbody>{rows}</tbody></table>");
+        let baseline = row("", "baseline");
+        let inserted = row(" row-change=\"ins\" row-id=\"\" row-author=\"Ada\" row-date=\"2026-02-03T04:06:00Z\"", "inserted");
+        let distinct = row(" row-change=\"ins\" row-id=\"42\" row-author=\"Grace\" row-date=\"2026-02-03T04:06:01Z\"", "distinct");
+        for kind in ["ins", "del"] {
+        let mut doc = parse(&wrap(&format!("{baseline}{inserted}{distinct}")).replace("row-change=\"ins\"", &format!("row-change=\"{kind}\""))).unwrap();
+        for _ in 0..2 {
+            let xml = serialize(&doc);
+            assert!(xml.contains(&format!("<tr row-change=\"{kind}\" row-id=\"\"")), "{xml}");
+            doc = parse(&xml).unwrap();
+            let BlockKind::Table(table) = &doc.blocks[0].kind else { panic!() };
+            assert_eq!(table.row_revisions.len(), 3);
+            assert_eq!(table.row_revisions[1].as_ref().unwrap().id, "");
+            assert_eq!(table.row_revisions[2].as_ref().unwrap().id, "42");
+            assert_eq!(table.rows[1][0].blocks[0].text.text, "inserted");
+        }
+        }
+        for bad in [
+            "<p row-change=\"ins\">orphan</p>".into(),
+            wrap(&inserted),
+            wrap(&format!("{baseline}{inserted}{}", row(" row-change=\"del\"", "mixed"))),
+            wrap(&format!("{baseline}{}", row(" row-change=\"move\"", "bad"))),
+            wrap(&format!("{baseline}{}", row(" row-id=\"42\"", "orphan"))),
+            format!("<blockquote>{}</blockquote>", wrap(&format!("{baseline}{inserted}"))),
+            format!("<table><thead>{inserted}</thead><tbody>{baseline}</tbody></table>"),
+            wrap(&format!("{baseline}<tr row-change=\"ins\"><td colspan=\"2\"><p>merged</p></td></tr>")),
+        ] { assert!(parse(&bad).is_err(), "{bad}"); }
+        let ordinary = parse("<table><tr><td rowspan=\"2\"><p>implicit row</p></td></tr></table>").unwrap();
+        let BlockKind::Table(table) = &ordinary.blocks[0].kind else { panic!() };
+        assert_eq!(table.rows[0][0].blocks[0].text.text, "implicit row");
+        assert!(table.row_revisions_aligned());
+    }
 }
 
 /// The `<source>` of a `<figure>`.
@@ -1350,7 +1558,8 @@ fn write_text_with_children(b: &Block, close: &str, s: &mut String, depth: usize
 
 fn write_block(b: &Block, s: &mut String, depth: usize) {
     indent(s, depth);
-    let al = format!("{}{}{}{}", align_attr(b.align), bg_attr(b), para_attr(b), block_revision_attrs(b));
+    let mut al = format!("{}{}{}{}", align_attr(b.align), bg_attr(b), para_attr(b), block_revision_attrs(b));
+    if let Some(revision) = &b.move_revision { al.push_str(&format!(" move-revision=\"{}\"", esc_attr(&serde_json::to_string(revision).unwrap()))); }
     let fo = folded_attr(b.folded && b.kind.has_text());
     match &b.kind {
         BlockKind::Text => {
@@ -1507,6 +1716,11 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             if !setup.section_start.is_next_page() {
                 s.push_str(&format!(" section-start=\"{}\"", setup.section_start.ooxml()));
             }
+            if let Some(revision) = &b.section_revision {
+                for (name, value) in [("section-id", revision.metadata.id.clone()), ("section-author", revision.metadata.author.clone()), ("section-date", revision.metadata.date.clone()), ("section-previous", serde_json::to_string(&revision.previous).unwrap()), ("section-raw", revision.raw.clone())] {
+                    s.push_str(&format!(" {name}=\"{}\"", esc_attr(&value).replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")));
+                }
+            }
             if !setup.portrait {
                 s.push_str(" portrait=\"false\"");
             }
@@ -1532,7 +1746,8 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
                 ("header-first", setup.header_first.as_ref()), ("footer-first", setup.footer_first.as_ref()),
             ];
             for (tag, hf) in stories.into_iter().filter_map(|(tag, hf)| hf.map(|hf| (tag, hf))) {
-                if hf.is_empty() && hf.align.is_empty() && !tag.ends_with("-first") { continue; }
+                // An omitted default footer is read back as a page-number footer.
+                if hf.is_empty() && hf.align.is_empty() && tag != "footer" && !tag.ends_with("-first") { continue; }
                 s.push_str(&format!("<{tag} align=\"{}\"", hf.align));
                 if hf.page_number {
                     s.push_str(" page-number=\"true\"");
@@ -1641,19 +1856,28 @@ fn fmt_num(v: f32) -> String {
 fn fmt_art_size(v: f32) -> String { v.to_string() }
 
 fn write_table(t: &Table, s: &mut String, depth: usize) {
-    s.push_str("<table>\n");
+    s.push_str("<table");
+    if let Some(grid) = &t.column_grid {
+        s.push_str(&format!(" column-grid=\"{}\" column-revisions=\"{}\"", esc_attr(&serde_json::to_string(grid).unwrap()), esc_attr(&serde_json::to_string(&t.column_revisions).unwrap())));
+    }
+    s.push_str(">\n");
     indent(s, depth + 1);
     s.push_str("<colgroup>");
     for (i,w) in t.col_widths.iter().enumerate() {
-        s.push_str(&format!("<col width=\"{}\"", fmt_num(*w)));
+        s.push_str(&format!("<col width=\"{}\"", if t.has_column_revisions() { w.to_string() } else { fmt_num(*w) }));
         if let Some(align)=t.col_aligns.get(i).copied().flatten() {s.push_str(match align {Align::Left=>" align=\"left\"",Align::Center=>" align=\"center\"",Align::Right=>" align=\"right\"",Align::Justify=>" align=\"justify\""});}
         s.push_str("/>");
     }
     s.push_str("</colgroup>\n");
-    let write_rows = |rows: &[Vec<TableCell>], head: bool, s: &mut String| {
-        for row in rows {
+    let write_rows = |rows: &[Vec<TableCell>], head: bool, offset: usize, s: &mut String| {
+        for (row_index, row) in rows.iter().enumerate() {
             indent(s, depth + 2);
-            s.push_str("<tr>");
+            s.push_str("<tr");
+            if let Some(revision) = t.row_revisions.get(offset + row_index).and_then(Option::as_ref) {
+                let kind = match revision.kind { TrackKind::Ins => "ins", TrackKind::Del => "del" };
+                s.push_str(&format!(" row-change=\"{kind}\" row-id=\"{}\" row-author=\"{}\" row-date=\"{}\"", esc_attr(&revision.id), esc_attr(&revision.author), esc_attr(&revision.date)));
+            }
+            s.push('>');
             for (c, cell) in row.iter().enumerate() {
                 if cell.is_covered() {
                     continue;
@@ -1690,13 +1914,13 @@ fn write_table(t: &Table, s: &mut String, depth: usize) {
     if h > 0 {
         indent(s, depth + 1);
         s.push_str("<thead>\n");
-        write_rows(&t.rows[..h], true, s);
+        write_rows(&t.rows[..h], true, 0, s);
         indent(s, depth + 1);
         s.push_str("</thead>\n");
     }
     indent(s, depth + 1);
     s.push_str("<tbody>\n");
-    write_rows(&t.rows[h..], false, s);
+    write_rows(&t.rows[h..], false, h, s);
     indent(s, depth + 1);
     s.push_str("</tbody>\n");
     indent(s, depth);
@@ -2174,6 +2398,18 @@ mod tests {
         assert_eq!((f.name.as_str(), f.view), ("y.mp4", FileView::Card));
     }
 
+    #[test]
+    fn tracked_section_revision_docxml_rejects_orphan_incomplete_and_unmodeled_history() {
+        let setup = crate::page::PageSetup::default();
+        let mut section = Block::new(BlockKind::Section { setup: Box::new(setup.clone()), raw: String::new(), source_hf_refs: None }, RichText::default());
+        section.section_revision = Some(SectionRevision { metadata: RevisionMetadata { id: "".into(), author: "Ada".into(), date: "2026-03-04T05:06:07Z".into() }, previous: Box::new(setup), raw: String::new() });
+        let xml = serialize(&Document { blocks: vec![section], ..Default::default() });
+        assert!(parse(&xml).is_ok());
+        for bad in [xml.replace("section-author=", "unknown-author="), xml.replace("<section ", "<p ").replace("</section>", "</p>"), xml.replace("section-raw=\"\"", "section-raw=\"bad raw\""), xml.replace("section-raw=\"\"", "section-raw=\"\" section-raw=\"\""), format!("<blockquote>{xml}</blockquote>")] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+    }
+
     /// Every block kind, in the canonical saved form: loading and saving it changes nothing.
     #[test]
     fn pr18_round3_0004_lists_keep_absolute_spacing() {
@@ -2235,6 +2471,26 @@ mod tests {
         assert_eq!(serialize(&parsed), xml);
         for value in ["[]", "invalid", "[null,null,null,null,null,42]"] {
             assert!(parse(&format!(r#"<document><section source-hf-refs="{value}"/></document>"#)).is_err());
+        }
+    }
+
+    #[test]
+    fn section_footerless_docxml_round_trip_with_and_without_revision() {
+        use crate::page::{HeaderFooter, PageSetup};
+        let current = PageSetup { footer: HeaderFooter::default(), ..Default::default() };
+        let mut section = Block::new(BlockKind::Section { setup: Box::new(current.clone()), raw: String::new(), source_hf_refs: None }, RichText::default());
+        for pending in [false, true] {
+            if pending {
+                section.section_revision = Some(SectionRevision {
+                    metadata: RevisionMetadata { id: "91".into(), author: "Ada".into(), date: String::new() },
+                    previous: Box::new(PageSetup { portrait: false, ..current.clone() }), raw: String::new(),
+                });
+            }
+            let doc = Document { blocks: vec![section.clone()], ..Default::default() };
+            let reopened = parse(&serialize(&doc)).unwrap();
+            let BlockKind::Section { setup, .. } = &reopened.blocks[0].kind else { panic!() };
+            assert_eq!(setup.footer, current.footer);
+            assert_eq!(reopened.blocks[0].section_revision, section.section_revision);
         }
     }
 

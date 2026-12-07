@@ -3,6 +3,7 @@
 //! and Markdown / HTML import plus Markdown export.
 
 pub mod doc;
+pub(crate) mod column_revision;
 mod doc_comments;
 pub mod compatibility;
 pub mod doc_write;
@@ -14,6 +15,7 @@ pub mod lang;
 pub mod legacy;
 pub mod markdown;
 pub mod model;
+pub(crate) mod move_revision;
 pub mod odt;
 pub mod page;
 pub mod palette;

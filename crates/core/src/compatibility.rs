@@ -4,6 +4,7 @@ use pureoffice_opc::{FileKind, compatibility::Report};
 pub fn report(doc: &Document, kind: FileKind) -> Report {
     let mut r=Report::default();
     if !matches!(kind,FileKind::Doc|FileKind::Rtf|FileKind::Txt|FileKind::Markdown) {return r;}
+    if crate::move_revision::present(doc) {r.add("writer.move-revisions","此导出会展开移动修订并丢失配对关系；请用 DOCX 保留修订","This export flattens move revisions and loses their pairing; use DOCX to retain revisions",false);}
     r.add("writer.layout","此导出仅支持有限模型；页面设置、页眉页脚及未知格式信息不能完整保留","This export uses a limited model; page settings, headers/footers and unknown formatting are not fully preserved",false);
     if kind==FileKind::Txt {
         r.add("writer.text","纯文本仅导出顶层段落文字；嵌套内容、表格、对象和格式会丢失","Plain text exports only top-level paragraph text; nested content, tables, objects and formatting are lost",false);
@@ -24,8 +25,11 @@ pub fn report(doc: &Document, kind: FileKind) -> Report {
     }
     fn blocks(bs: &[Block], kind: FileKind, r: &mut Report) {
         for b in bs {
+            if b.section_revision.is_some() {r.add("writer.revisions","分节修订及其元数据会丢失；请用 DOCX 保留修订","Section revisions and their metadata are lost; use DOCX to retain revisions",false);}
             match &b.kind {
                 BlockKind::Table(t)=> {
+                    if t.has_row_revisions() {r.add("writer.revisions","表格行修订及其元数据会丢失；请用 DOCX 保留修订","Table row revisions and their metadata are lost; use DOCX to retain revisions",false);}
+                    if t.has_column_revisions() {r.add("writer.revisions","表格列修订及其元数据会丢失；请用 DOCX 保留修订","Table column revisions and their metadata are lost; use DOCX to retain revisions",false);}
                     r.add("writer.tables","表格的嵌套内容、单元格格式、合并及列宽会降级或丢失","Nested table content, cell formatting, merges and column widths are degraded or lost",false);
                     for row in &t.rows {for cell in row {blocks(&cell.blocks,kind,r);}}
                 }
@@ -59,6 +63,16 @@ pub fn report(doc: &Document, kind: FileKind) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn section_revision_loss_is_explicit_in_legacy_exports() {
+        let setup = crate::page::PageSetup::default();
+        let mut block = Block::new(BlockKind::Section { setup: Box::new(setup.clone()), raw: String::new(), source_hf_refs: None }, RichText::default());
+        block.section_revision = Some(SectionRevision { metadata: RevisionMetadata { id: "1".into(), author: "Ada".into(), date: String::new() }, previous: Box::new(setup), raw: String::new() });
+        let mut doc = Document { blocks: vec![block], ..Default::default() }; let before = doc.clone();
+        for kind in [FileKind::Doc, FileKind::Rtf] { assert!(report(&doc, kind).has("writer.revisions")); }
+        assert_eq!(doc, before); assert!(report(&doc, FileKind::Docx).is_empty());
+        doc.blocks[0].section_revision = None; assert!(!report(&doc, FileKind::Rtf).has("writer.revisions"));
+    }
     #[test]
     fn doc_comment_metadata_limits_are_explicit() {
         let mut d=Document {comments:vec![Comment::new("a",format!("{}😀","x".repeat(53)),"2024-02-29","")],..Default::default()};

@@ -75,7 +75,7 @@ fn export_features_for_audit() {
         colspan,
         rowspan,
     };
-    let table = BlockKind::Table(Table {
+    let table = BlockKind::Table(Table { column_grid: None, column_revisions: vec![],
         rows: vec![
             vec![cell("指标", 1, 1), cell("说明", 1, 1)],
             vec![cell("宽", 2, 1), TableCell::covered()],
@@ -84,6 +84,7 @@ fn export_features_for_audit() {
         ],
         header_rows: 1,
         header_col: false,
+        row_revisions: vec![None; 4],
         col_widths: vec![50., 50.],
         col_aligns: vec![],
     });
