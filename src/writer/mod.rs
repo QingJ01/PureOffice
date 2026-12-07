@@ -1412,7 +1412,6 @@ impl WriterView {
     /// 缩进 增/减 (Ribbon ⇤ ⇥).
     pub fn indent(&mut self, out: bool, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
-        self.core.checkpoint(EditKind::Other);
         if out { self.core.outdent() } else { self.core.indent() }
         self.core.dirty = false;
         self.changed(cx);
@@ -3116,6 +3115,48 @@ mod ime_tests {
                 else { assert!(changed); assert!(view.dirty_flag.get()); assert!(view.core.undo()); assert_eq!(view.core.doc, before); }
             }).unwrap();
         }
+    }
+
+    #[gpui::test]
+    fn writer_indent_adds_undo_only_for_effective_edits(cx: &mut TestAppContext) {
+        let parent = Block::text("parent");
+        let child = Block::text("child");
+        let child_id = child.id;
+        let view = cx.add_window(|window, cx| WriterView::build(Document { blocks: vec![parent, child], ..Default::default() }, None, Default::default(), window, cx));
+        view.update(cx, |view, _, cx| {
+            view.core.select_block(child_id);
+            let before = view.core.doc.clone();
+            view.indent(false, cx);
+            assert_ne!(view.core.doc, before);
+            assert!(view.core.undo());
+            assert_eq!(view.core.doc, before);
+            assert!(!view.core.undo());
+        }).unwrap();
+
+        let cell = Block::text("cell");
+        let table = crate::model::Table { column_grid: None, column_revisions: vec![None],
+            col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
+            row_revisions: vec![None],
+            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
+        };
+        let table = Block::new(BlockKind::Table(table), RichText::default());
+        let table_id = table.id;
+        let mut seed = Core::new(Document {
+            blocks: vec![Block::text("parent"), table],
+            tracking: TrackSettings { enabled: true, author: "Ada".into() },
+            ..Default::default()
+        });
+        seed.table_insert(table_id, true, 1);
+        seed.set_tracking(false, "Ada");
+        assert!(seed.table(table_id).unwrap().has_column_revisions());
+        let view = cx.add_window(|window, cx| WriterView::build(seed.doc, None, Default::default(), window, cx));
+        view.update(cx, |view, _, cx| {
+            view.core.select_block(table_id);
+            let before = view.core.doc.clone();
+            view.indent(false, cx);
+            assert_eq!(view.core.doc, before);
+            assert!(!view.core.undo());
+        }).unwrap();
     }
 
     fn assert_page_outputs(view: &WriterView, expected: &PageSetup) {
