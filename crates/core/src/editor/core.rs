@@ -3244,6 +3244,7 @@ impl Core {
         if self.guard_pending_moves() { return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return; }
         let ids = self.selected_blocks();
+        if ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return; }
         if ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_section_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::Structure); return; }
         if ids.is_empty() {
             return;

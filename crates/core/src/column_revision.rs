@@ -353,6 +353,41 @@ mod tests {
     }
 
     #[test]
+    fn column_revision_table_indent_is_refused_and_review_survives_store_reopen() {
+        let directory = std::env::temp_dir().join(format!("pureoffice-column-indent-{}", uuid::Uuid::new_v4()));
+        let mut store = crate::store::Store::open_at(directory.clone()).unwrap();
+        for insert in [true, false] { for accept in [true, false] {
+            let (mut core, table) = seed();
+            core.doc.blocks.insert(0, Block::text("parent"));
+            edit(&mut core, table, insert);
+            core.set_tracking(false, "Ada");
+            core.select_block(table);
+            let pending = core.doc.clone();
+            core.indent();
+            assert_eq!(core.doc, pending);
+            assert_eq!(core.take_track_error(), Some(TrackEditError::PendingRowRevisions));
+            validate(&core.doc).unwrap();
+            let expected = core.table(table).unwrap().clone();
+            let id = store.create_from(&core.doc).unwrap();
+            let reopened = store.load(&id).unwrap();
+            let reopened_table = reopened.blocks[1].id;
+            let BlockKind::Table(actual) = &reopened.blocks[1].kind else { panic!() };
+            same(actual, &expected);
+            let group = actual.column_grid.as_ref().unwrap().id.clone();
+            let mut core = Core::new(reopened);
+            assert!(core.review_by_id(ReviewKind::TableColumn, &group, accept));
+            assert!(!core.table(reopened_table).unwrap().has_column_revisions());
+            assert!(!core.has_tracked());
+            let expected = core.table(reopened_table).unwrap().clone();
+            store.save(&id, &core.doc).unwrap();
+            let reopened = store.load(&id).unwrap();
+            let BlockKind::Table(actual) = &reopened.blocks[1].kind else { panic!() };
+            same(actual, &expected);
+        } }
+        drop(store); std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn column_revision_tab_navigation_refuses_appending_rows_without_a_checkpoint() {
         for insert in [false, true] { for tracking in [false, true] {
             let (mut core, table) = seed(); edit(&mut core, table, insert); core.set_tracking(tracking, "Ada");
