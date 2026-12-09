@@ -27,6 +27,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-right", End, c),
         KeyBinding::new("home", Home, c),
         KeyBinding::new("end", End, c),
+        KeyBinding::new("ctrl-home", Home, c),
+        KeyBinding::new("ctrl-end", End, c),
         KeyBinding::new("cmd-a", SelectAll, c),
         KeyBinding::new("cmd-c", Copy, c),
         KeyBinding::new("cmd-x", Cut, c),
@@ -680,5 +682,29 @@ impl Render for TextField {
                 .left_0()
                 .size_full(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextField;
+    use gpui::Focusable;
+
+    #[gpui::test]
+    fn ctrl_home_and_ctrl_end_move_multiline_caret(cx: &mut gpui::TestAppContext) {
+        cx.update(super::bind_keys);
+        let (field, cx) = cx.add_window_view(|window, cx| {
+            let mut field = TextField::new("", cx);
+            field.multiline = true;
+            field.set_text("Alpha\nBeta", cx);
+            field.select_all_text(cx);
+            window.focus(&field.focus_handle(cx));
+            field
+        });
+        cx.simulate_keystrokes("ctrl-home");
+        cx.simulate_keystrokes("x");
+        cx.simulate_keystrokes("ctrl-end");
+        cx.simulate_keystrokes("y");
+        field.update(cx, |field, _| assert_eq!(field.text, "xAlpha\nBetay"));
     }
 }
