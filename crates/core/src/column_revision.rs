@@ -353,6 +353,21 @@ mod tests {
     }
 
     #[test]
+    fn column_revision_table_turn_into_container_is_refused() {
+        for kind in [BlockKind::Callout { emoji: "💡".into(), bg: None, border: None, text_color: None }, BlockKind::Quote] {
+            let (mut core, table) = seed();
+            edit(&mut core, table, false);
+            core.set_tracking(false, "Ada");
+            core.select_block(table);
+            let pending = core.doc.clone();
+            core.turn_into(&[table], kind);
+            assert_eq!(core.doc, pending);
+            assert_eq!(core.take_track_error(), Some(TrackEditError::PendingRowRevisions));
+            validate(&core.doc).unwrap();
+        }
+    }
+
+    #[test]
     fn column_revision_table_indent_is_refused_and_review_survives_store_reopen() {
         let directory = std::env::temp_dir().join(format!("pureoffice-column-indent-{}", uuid::Uuid::new_v4()));
         let mut store = crate::store::Store::open_at(directory.clone()).unwrap();
