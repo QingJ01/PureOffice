@@ -212,7 +212,7 @@ impl SlidesView {
         fn find(shapes:&[Shape],id:u32)->Option<&Shape>{for shape in shapes{if shape.id==id{return Some(shape);}
             if let Some(found)=find(&shape.children,id){return Some(found);}}None}
         if reopened.slides.get(self.current).and_then(|s|find(&s.shapes,id)).is_none_or(|shape|shape.kind!=Kind::Group||shape.diagram_parts.is_some()||shape.smart_art.is_some()){self.note=Some("Validated copy did not remain an ordinary editable group".into());cx.notify();return;}
-        self.checkpoint();self.pres.slides[self.current].shapes=prepared_shapes;self.set_sel(vec![insert]);self.changed(cx);
+        self.note=None;self.checkpoint();self.pres.slides[self.current].shapes=prepared_shapes;self.set_sel(vec![insert]);self.changed(cx);
     }
     pub fn diagram_hint(&self) -> SharedString {
         if self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.diagram_parts.as_ref()).and_then(|p|p.foreign_text.as_ref()).is_some_and(|text|text.editable()) { return crate::settings::tr("外来图示仅安全编辑文字；结构和布局不可转换","Foreign diagrams support safe text editing only; structure and layout cannot be converted").into(); }
@@ -313,6 +313,12 @@ mod tests {
     fn foreign_copy_errors_leave_document_and_history_unchanged(cx:&mut TestAppContext){
         let mut p=foreign_fixture();let index=p.slides[0].shapes.iter().position(|shape|shape.diagram_parts.is_some()).unwrap();let id=p.slides[0].shapes[index].id;let parts=p.slides[0].shapes[index].diagram_parts.as_ref().unwrap().clone();let bad=p.pkg.text(&parts.layout.part).unwrap().replace("type=\"snake\"","type=\"unsupportedAlg\"");p.pkg.put(&parts.layout.part,bad,Some("application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml"));let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(p,None,"Foreign SmartArt error copy".into(),window,cx));
         cx.update(|window,app|view.update(app,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());let package=v.pres.pkg.write();let undo=v.undo.len();let redo=v.redo.len();let shapes=v.pres.slides[0].shapes.len();v.run_command("sl-smartart-layout-copy",window,cx);assert_eq!(v.undo.len(),undo);assert_eq!(v.redo.len(),redo);assert_eq!(v.pres.slides[0].shapes.len(),shapes);assert_eq!(v.pres.pkg.write(),package);assert!(v.note.as_deref().unwrap().contains("Unsupported foreign layout"));}));
+    }
+
+    #[gpui::test]
+    fn foreign_layout_success_clears_rejected_status(cx:&mut TestAppContext){
+        let mut p=foreign_fixture();let index=p.slides[0].shapes.iter().position(|shape|shape.diagram_parts.is_some()).unwrap();let id=p.slides[0].shapes[index].id;let parts=p.slides[0].shapes[index].diagram_parts.as_ref().unwrap().clone();let valid=p.pkg.text(&parts.layout.part).unwrap().replacen("<dgm:presOf/>",r#"<dgm:presOf/><dgm:constrLst><dgm:constr type="w" for="ch" forName="node" refType="w" fact="1"/></dgm:constrLst>"#,1);let unsupported=valid.replacen("fact=\"1\"","fact=\"0.25\"",1);assert_ne!(unsupported,valid);p.pkg.put(&parts.layout.part,unsupported,Some("application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml"));let shapes=p.slides[0].shapes.len();let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(p,None,"Foreign SmartArt status".into(),window,cx));
+        cx.update(|window,app|view.update(app,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());v.run_command("sl-smartart-layout-copy",window,cx);assert!(v.note.as_deref().unwrap().contains("unsupported foreign snake node width fact '0.25'"));v.pres.pkg.put(&parts.layout.part,valid,Some("application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml"));v.run_command("sl-smartart-layout-copy",window,cx);assert_eq!(v.pres.slides[0].shapes.len(),shapes+1,"copy failed: {:?}",v.note);assert!(v.note.is_none(),"stale status after successful layout copy: {:?}",v.note);}));
     }
 
     fn combo_chart()->Chart {
