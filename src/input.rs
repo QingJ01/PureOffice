@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     field,
-    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, Home, End, SelectAll, Copy, Cut, Paste, Submit, ShiftSubmit, Cancel, Up, Down, Undo, Redo, Tab, ShiftTab]
+    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, Home, End, DocumentHome, DocumentEnd, SelectAll, Copy, Cut, Paste, Submit, ShiftSubmit, Cancel, Up, Down, Undo, Redo, Tab, ShiftTab]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -27,8 +27,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-right", End, c),
         KeyBinding::new("home", Home, c),
         KeyBinding::new("end", End, c),
-        KeyBinding::new("ctrl-home", Home, c),
-        KeyBinding::new("ctrl-end", End, c),
+        KeyBinding::new("ctrl-home", DocumentHome, c),
+        KeyBinding::new("ctrl-end", DocumentEnd, c),
         KeyBinding::new("cmd-a", SelectAll, c),
         KeyBinding::new("cmd-c", Copy, c),
         KeyBinding::new("cmd-x", Cut, c),
@@ -312,6 +312,14 @@ impl TextField {
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.text.len(), cx);
+    }
+
+    fn document_home(&mut self, _: &DocumentHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, cx);
+    }
+
+    fn document_end(&mut self, _: &DocumentEnd, _: &mut Window, cx: &mut Context<Self>) {
         self.move_to(self.text.len(), cx);
     }
 
@@ -639,6 +647,8 @@ impl Render for TextField {
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::document_home))
+            .on_action(cx.listener(Self::document_end))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
