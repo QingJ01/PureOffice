@@ -3373,6 +3373,7 @@ impl Core {
     pub fn turn_into(&mut self, ids: &[BlockId], kind: BlockKind) {
         if self.guard_pending_moves() { return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return; }
+        if matches!(kind, BlockKind::Quote | BlockKind::Callout { .. }) && ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_row_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::PendingRowRevisions); return; }
         if ids.iter().any(|id| self.block(*id).is_some_and(|block| blocks_have_section_revisions(std::slice::from_ref(block)))) { self.reject_track_edit(TrackEditError::Structure); return; }
         let ids: Vec<BlockId> = ids.iter().copied().filter(|id| *id != TITLE).collect();
         if ids.is_empty() {
