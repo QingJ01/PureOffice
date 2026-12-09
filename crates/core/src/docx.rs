@@ -15,6 +15,19 @@ pub use import::{ImportDocx, ImportError, ImportOptions, import, source_has_toc}
 pub use omml::{latex_to_omml, omml_to_latex};
 pub use preserve::{export_preserving, has_macros};
 
+/// Body-image crops are visible-rectangle endpoints internally; OOXML
+/// `a:srcRect` stores the fractions removed from each edge.
+pub(crate) fn body_crop_from_src_rect(crop: [f32; 4]) -> Option<[f32; 4]> {
+    let [l, t, r, b] = crop.map(|v| v.clamp(0., 1.));
+    let endpoints = [l, t, 1. - r, 1. - b];
+    (endpoints[0] < endpoints[2] && endpoints[1] < endpoints[3] && endpoints != [0., 0., 1., 1.]).then_some(endpoints)
+}
+
+pub(crate) fn src_rect_from_body_crop(crop: [f32; 4]) -> Option<[f32; 4]> {
+    let [l, t, r, b] = crop;
+    (crop.iter().all(|v| (0. ..=1.).contains(v)) && l < r && t < b && crop != [0., 0., 1., 1.]).then_some([l, t, 1. - r, 1. - b])
+}
+
 /// 导出 Word 设置.
 #[derive(Default)]
 pub struct Options<'a> {
@@ -1130,10 +1143,10 @@ impl DocxWriter<'_> {
             w_px = max_px;
         }
         let (cx, cy) = ((w_px * 9525.) as u32, (h_px * 9525.) as u32);
-        let src_rect = crop.map(|c| {
+        let src_rect = crop.and_then(src_rect_from_body_crop).map(|c| {
             format!("<a:srcRect l=\"{}\" t=\"{}\" r=\"{}\" b=\"{}\"/>",
-                (c[0].clamp(0., 1.) * 100000.) as u32, (c[1].clamp(0., 1.) * 100000.) as u32,
-                (c[2].clamp(0., 1.) * 100000.) as u32, (c[3].clamp(0., 1.) * 100000.) as u32)
+                (c[0] * 100000.).round() as u32, (c[1] * 100000.).round() as u32,
+                (c[2] * 100000.).round() as u32, (c[3] * 100000.).round() as u32)
         }).unwrap_or_default();
         let doc_pr = self.images.len();
         let ppr = self.ppr(b, None, 0, None);
@@ -2259,6 +2272,23 @@ mod tests {
         assert!(parts["word/document.xml"].contains("<w:drawing>") && parts["word/document.xml"].contains("wp:extent"));
         assert!(parts["[Content_Types].xml"].contains("Extension=\"png\""));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn asymmetric_body_image_crop_uses_ooxml_insets_and_round_trips() {
+        let src = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGIAAQAABQABDQottAAAAABJRU5ErkJggg==";
+        let endpoints = [0.2, 0.1, 0.8, 0.7];
+        let doc = Document { blocks: vec![Block::new(BlockKind::Image { src_kind: "src".into(), src: src.into(), width: Some(120.), height: Some(120.), caption: None, crop: Some(endpoints), wrap: None }, RichText::default())], ..Default::default() };
+        let out = export(&doc, &Options::default());
+        assert_eq!(out.missing, 0, "{:?}", out.warnings);
+        let correct = "<a:srcRect l=\"20000\" t=\"10000\" r=\"20000\" b=\"30000\"/>";
+        assert!(unzip(&out.bytes)["word/document.xml"].contains(correct), "{}", unzip(&out.bytes)["word/document.xml"]);
+
+        let imported = import(&out.bytes, &ImportOptions::default()).unwrap();
+        let crop = imported.doc.blocks.iter().find_map(|b| match &b.kind { BlockKind::Image { crop, .. } => Some(*crop), _ => None }).flatten();
+        assert_eq!(crop, Some(endpoints));
+        let reexported = export(&imported.doc, &Options::default());
+        assert!(unzip(&reexported.bytes)["word/document.xml"].contains(correct));
     }
 
     #[test]

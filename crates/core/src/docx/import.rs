@@ -3507,8 +3507,9 @@ impl Imp<'_> {
         };
         let (w, h) = (i.cx as f32 / 9525., i.cy as f32 / 9525.);
         let (w, h) = if w > 0. && h > 0. { (Some(w), Some(h)) } else { (None, None) };
+        let crop = i.crop.and_then(super::body_crop_from_src_rect);
         let mut b = Block::new(
-            BlockKind::Image { src_kind: "path".into(), src, width: w, height: h, caption, crop: i.crop, wrap: i.wrap },
+            BlockKind::Image { src_kind: "path".into(), src, width: w, height: h, caption, crop, wrap: i.wrap },
             RichText::default(),
         );
         b.align = align;
