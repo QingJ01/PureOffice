@@ -20,7 +20,15 @@ pub use preserve::{export_preserving, has_macros};
 pub(crate) fn body_crop_from_src_rect(crop: [f32; 4]) -> Option<[f32; 4]> {
     let [l, t, r, b] = crop.map(|v| v.clamp(0., 1.));
     let endpoints = [l, t, 1. - r, 1. - b];
-    (endpoints[0] < endpoints[2] && endpoints[1] < endpoints[3] && endpoints != [0., 0., 1., 1.]).then_some(endpoints)
+    // srcRect is quantized to 1/100000; below half a unit a positive width
+    // is float rounding on an exactly empty inset, not a real sliver.
+    let min_visible = 0.000005;
+    if endpoints[2] - endpoints[0] > min_visible && endpoints[3] - endpoints[1] > min_visible && endpoints != [0., 0., 1., 1.] { return Some(endpoints) }
+    // Older PureOffice exports wrote the internal endpoints directly into
+    // a:srcRect. Those values are impossible as OOXML insets whenever they
+    // add up to a full edge, so recover them as endpoints.
+    let legacy = [l, t, r, b];
+    ((l + r >= 1. || t + b >= 1.) && l < r && t < b && legacy != [0., 0., 1., 1.]).then_some(legacy)
 }
 
 pub(crate) fn src_rect_from_body_crop(crop: [f32; 4]) -> Option<[f32; 4]> {
@@ -2289,6 +2297,17 @@ mod tests {
         assert_eq!(crop, Some(endpoints));
         let reexported = export(&imported.doc, &Options::default());
         assert!(unzip(&reexported.bytes)["word/document.xml"].contains(correct));
+    }
+
+    #[test]
+    fn legacy_body_image_crop_endpoints_are_recovered() {
+        let legacy = [0.2, 0.1, 0.8, 0.7];
+        assert_eq!(body_crop_from_src_rect(legacy), Some(legacy));
+        // Exact 100% totals can look like a sub-float sliver before recovery.
+        let wide_legacy = [0.1, 0.1, 0.9, 0.9];
+        assert_eq!(body_crop_from_src_rect(wide_legacy), Some(wide_legacy));
+        // Valid OOXML insets still win when they can also be read as endpoints.
+        assert_eq!(body_crop_from_src_rect([0.1, 0.1, 0.2, 0.2]), Some([0.1, 0.1, 0.8, 0.8]));
     }
 
     #[test]
