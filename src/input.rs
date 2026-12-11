@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     field,
-    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, Home, End, SelectAll, Copy, Cut, Paste, Submit, ShiftSubmit, Cancel, Up, Down, Undo, Redo, Tab, ShiftTab]
+    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, Home, End, DocumentHome, DocumentEnd, SelectAll, Copy, Cut, Paste, Submit, ShiftSubmit, Cancel, Up, Down, Undo, Redo, Tab, ShiftTab]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -27,6 +27,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-right", End, c),
         KeyBinding::new("home", Home, c),
         KeyBinding::new("end", End, c),
+        KeyBinding::new("ctrl-home", DocumentHome, c),
+        KeyBinding::new("ctrl-end", DocumentEnd, c),
         KeyBinding::new("cmd-a", SelectAll, c),
         KeyBinding::new("cmd-c", Copy, c),
         KeyBinding::new("cmd-x", Cut, c),
@@ -310,6 +312,14 @@ impl TextField {
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.text.len(), cx);
+    }
+
+    fn document_home(&mut self, _: &DocumentHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, cx);
+    }
+
+    fn document_end(&mut self, _: &DocumentEnd, _: &mut Window, cx: &mut Context<Self>) {
         self.move_to(self.text.len(), cx);
     }
 
@@ -637,6 +647,8 @@ impl Render for TextField {
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::document_home))
+            .on_action(cx.listener(Self::document_end))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
@@ -680,5 +692,29 @@ impl Render for TextField {
                 .left_0()
                 .size_full(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextField;
+    use gpui::Focusable;
+
+    #[gpui::test]
+    fn ctrl_home_and_ctrl_end_move_multiline_caret(cx: &mut gpui::TestAppContext) {
+        cx.update(super::bind_keys);
+        let (field, cx) = cx.add_window_view(|window, cx| {
+            let mut field = TextField::new("", cx);
+            field.multiline = true;
+            field.set_text("Alpha\nBeta", cx);
+            field.select_all_text(cx);
+            window.focus(&field.focus_handle(cx));
+            field
+        });
+        cx.simulate_keystrokes("ctrl-home");
+        cx.simulate_keystrokes("x");
+        cx.simulate_keystrokes("ctrl-end");
+        cx.simulate_keystrokes("y");
+        field.update(cx, |field, _| assert_eq!(field.text, "xAlpha\nBetay"));
     }
 }

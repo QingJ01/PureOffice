@@ -2311,6 +2311,8 @@ impl Render for SheetView {
             .capture_action(cx.listener(|v, _: &field::Backspace, w, cx| v.ready(w, cx, |v, cx| v.clear_contents(cx))))
             .capture_action(cx.listener(|v, _: &field::SelectAll, w, cx| v.ready(w, cx, |v, cx| { let (r, c) = v.wb.used(v.sheet()); v.select((1, 1), (r.max(1), c.max(1)), cx) })))
             .capture_action(cx.listener(|v, _: &field::Home, w, cx| v.ready(w, cx, |v, cx| { let r = v.cursor().0; v.select((r, 1), (r, 1), cx) })))
+            .capture_action(cx.listener(|v, _: &field::DocumentHome, w, cx| v.ready(w, cx, |v, cx| v.select((1, 1), (1, 1), cx))))
+            .capture_action(cx.listener(|v, _: &field::DocumentEnd, w, cx| v.ready(w, cx, |v, cx| { let (r, c) = v.wb.used(v.sheet()); v.select((r.max(1), c.max(1)), (r.max(1), c.max(1)), cx) })))
             .capture_action(cx.listener(|v, _: &field::Undo, w, cx| v.ready(w, cx, |v, cx| v.undo(cx))))
             .capture_action(cx.listener(|v, _: &field::Redo, w, cx| v.ready(w, cx, |v, cx| v.redo(cx))))
             .child(formula)
@@ -2496,6 +2498,30 @@ mod border_geometry_tests {
 fn scroll_start(current:i32,frozen:i32,delta:i32,limit:i32) -> i32 {
     let first=frozen.saturating_add(1).clamp(1,limit);
     current.max(first).saturating_add(delta).clamp(first,limit)
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::SheetView;
+    use gpui::{px,size,Focusable};
+    use pureoffice_sheet::Workbook;
+
+    #[gpui::test]
+    fn ctrl_home_and_ctrl_end_use_sheet_bounds(cx:&mut gpui::TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        cx.update(super::bind_keys);
+        let mut wb=Workbook::new("navigation");
+        let rows=(0..4).map(|r|(0..3).map(|c|format!("{r},{c}")).collect::<Vec<_>>()).collect::<Vec<_>>();
+        wb.fill(0,&rows).unwrap();
+        let (view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"navigation".into(),window,cx));
+        cx.simulate_resize(size(px(900.),px(700.)));
+        cx.update(|window,app|view.update(app,|v,cx|{v.wb.select((3,2),(3,2));window.focus(&v.field.focus_handle(cx));}));
+        cx.update(|window,app|window.draw(app).clear());
+        cx.simulate_keystrokes("ctrl-home");
+        view.update(cx,|v,_|assert_eq!(v.cursor(),(1,1)));
+        cx.simulate_keystrokes("ctrl-end");
+        view.update(cx,|v,_|assert_eq!(v.cursor(),(4,3)));
+    }
 }
 
 #[cfg(test)]
