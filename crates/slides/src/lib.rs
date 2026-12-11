@@ -313,9 +313,11 @@ impl Shape {
         Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, connector_refs:None,text: None,text_margins:DEFAULT_TEXT_MARGINS,text_margins_explicit:false, ph: None, image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
     }
 
-    /// Moves or resizes the frame; an ordinary group's children (absolute coordinates) follow it.
+    /// Moves or resizes the frame; a group's children (absolute coordinates) follow it.
+    /// Foreign SmartArt children are only its cached preview: transforming them keeps
+    /// that preview attached to the frame without rewriting the preserved diagram parts.
     pub fn set_frame(&mut self,(x,y,w,h):(i64,i64,i64,i64)){
-        if self.kind==Kind::Group&&self.diagram_parts.is_none()&&(x,y,w,h)!=(self.x,self.y,self.w,self.h){
+        if self.kind==Kind::Group&&(x,y,w,h)!=(self.x,self.y,self.w,self.h){
             let sx=if self.w!=0{w as f64/self.w as f64}else{1.};let sy=if self.h!=0{h as f64/self.h as f64}else{1.};let(ox,oy)=(self.x,self.y);
             for c in &mut self.children{c.set_frame((x+((c.x-ox) as f64*sx).round() as i64,y+((c.y-oy) as f64*sy).round() as i64,(c.w as f64*sx).round() as i64,(c.h as f64*sy).round() as i64));}
         }
