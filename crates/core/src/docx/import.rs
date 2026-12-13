@@ -3859,7 +3859,17 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                             doc.blocks.push(Block::new(BlockKind::Heading { level: 1, seq_auto: false }, p.text));
                         }
                     }
-                    K::Caption => caption = Some(p.text.plain_text()),
+                    K::Caption => {
+                        let text = p.text.plain_text();
+                        if let Some(b) = doc.blocks.last_mut()
+                            && let BlockKind::Image { caption: slot, .. } = &mut b.kind
+                            && slot.is_none()
+                        {
+                            *slot = Some(text);
+                        } else {
+                            caption = Some(text);
+                        }
+                    }
                     K::Heading(level) => {
                         flush_quote(&mut doc, &mut quote);
                         let seq_auto = !p.baked && number_prefix_end(&p.text.text) > 0;
