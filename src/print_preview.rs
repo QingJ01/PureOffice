@@ -86,7 +86,8 @@ struct PrintSnapshot(std::path::PathBuf);
 impl PrintSnapshot {
     fn new(bytes:&[u8]) -> std::io::Result<Self> {
         let dir=std::env::temp_dir().join(format!("pureoffice-print-{}",uuid::Uuid::new_v4()));
-        let mut builder=std::fs::DirBuilder::new();
+        #[cfg(unix)] let mut builder=std::fs::DirBuilder::new();
+        #[cfg(not(unix))] let builder=std::fs::DirBuilder::new();
         #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
         builder.create(&dir)?; let snapshot=Self(dir);
         std::fs::write(snapshot.path(),bytes)?;
