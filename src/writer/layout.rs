@@ -274,6 +274,13 @@ fn flatten<'a>(blocks: &'a [Block], depth: usize, out: &mut Vec<Row<'a>>) {
 /// Height of a list marker (`•` / `1.` / `☐`) in px.
 pub const MARKER_W: f32 = 18.;
 
+/// Width reserved for a list or auto-heading marker. Multilevel numbers are
+/// wider than a bullet; measuring them once here keeps layout, paint and PDF
+/// pagination on the same column width.
+pub fn marker_width(marker: Option<&str>, style: &RunStyle) -> f32 {
+    marker.map_or(0., |m| MARKER_W.max(8. + m.graphemes(true).count() as f32 * style.size * 0.58))
+}
+
 fn marker_for(kind: &BlockKind, counters: &mut [u32]) -> Option<String> {
     match kind {
         BlockKind::Bullet => Some("•".into()),
@@ -311,7 +318,7 @@ fn fingerprint(doc: &Document, setup: &PageSetup) -> u64 {
             mix(setup.margins.bottom.to_bits() as u64);
         }
         mix(match &b.kind {
-            BlockKind::Heading { level, .. } => *level as u64 + 1,
+            BlockKind::Heading { level, seq_auto } => *level as u64 + 1 + (*seq_auto as u64) * 32,
             BlockKind::Bullet => 2,
             BlockKind::Ordered { seq } => 3 + seq.unwrap_or(0) as u64,
             BlockKind::Todo { done } => 4 + *done as u64,
@@ -383,6 +390,7 @@ struct Chunk {
 fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure, counters: &mut [u32], headings: usize) -> Vec<Chunk> {
     let mut rows = vec![];
     flatten(&doc.blocks, 0, &mut rows);
+    let heading_orders = crate::editor::core::heading_orders(&doc.blocks);
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let b = row.block;
@@ -400,8 +408,8 @@ fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure, coun
         style.before += para.space_before;
         style.after += para.space_after;
         style.indent += para.indent_left.max(0.);
-        let marker = marker_for(&b.kind, counters);
-        let marker_w = if marker.is_some() { MARKER_W } else { 0. };
+        let marker = marker_for(&b.kind, counters).or_else(|| heading_orders.get(&b.id).cloned());
+        let marker_w = marker_width(marker.as_deref(), &style);
         // 首行缩进 narrows every measured line (paint shifts only the first);
         // 右缩进 narrows the column as a whole.
         let right = para.indent_right.max(0.);
@@ -772,7 +780,7 @@ fn paginate_segment(
             && let Some(b) = find(&doc.blocks, c.id)
         {
             indent_right += float_w;
-            let marker_w = if c.marker.is_some() { MARKER_W } else { 0. };
+            let marker_w = marker_width(c.marker.as_deref(), &c.style);
             remeasured = measure_paragraph(b, &c.style, (content_w - c.x - marker_w - c.indent_right - c.indent_first - float_w).max(8.), measure);
             lines = &remeasured;
         }
@@ -891,6 +899,17 @@ pub fn all_lines(pages: &Pages) -> Vec<(BlockId, std::ops::Range<usize>)> {
 #[cfg(test)]
 mod tests {
     fn rich_measure(b:&Block,s:&RunStyle,w:f32)->Vec<Line> {rich_lines(&b.text,s,w,&mut |text,_,size| (text.graphemes(true).count() as f32*size*0.55,size*0.8,size*0.2))}
+
+    #[test]
+    fn auto_headings_get_multilevel_markers() {
+        let h1 = Block::new(BlockKind::Heading { level: 1, seq_auto: true }, RichText::plain("General"));
+        let h2 = Block::new(BlockKind::Heading { level: 2, seq_auto: true }, RichText::plain("Details"));
+        let ids = [h1.id, h2.id];
+        let document = doc(vec![h1, h2]);
+        let parts = chunks(&document, 400., 600., &mut rich_measure, &mut [0; 32], 0);
+        assert_eq!(parts.iter().find(|c| c.id == ids[0]).and_then(|c| c.marker.as_deref()), Some("1."));
+        assert_eq!(parts.iter().find(|c| c.id == ids[1]).and_then(|c| c.marker.as_deref()), Some("1.1"));
+    }
 
     #[test]
     fn pr18_round4_0003_saved_body_keeps_its_22px_line_box() {

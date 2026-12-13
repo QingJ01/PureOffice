@@ -965,7 +965,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
                 row = row.child(
                     div()
                         .flex_none()
-                        .w(px(layout::MARKER_W * zoom))
+                        .w(px(layout::marker_width(Some(marker), &placed.style) * zoom))
                         .text_size(px(placed.style.size * zoom))
                         .line_height(px(placed.style.line * zoom))
                         .text_color(Theme::text())

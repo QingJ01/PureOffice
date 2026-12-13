@@ -392,6 +392,7 @@ impl WriterView {
     /// Headings (levels 1-3) in document order with the page they land on.
     fn collect_toc(&self) -> Vec<TocEntry> {
         let mut out = vec![];
+        let orders = crate::editor::core::heading_orders(&self.core.doc.blocks);
         for (page_ix, page) in self.pages.pages.iter().enumerate() {
             for band in &page.bands {
                 for placed in &band.placements {
@@ -402,7 +403,8 @@ impl WriterView {
                     if let crate::model::BlockKind::Heading { level, .. } = block.kind
                         && level <= 3
                     {
-                        out.push(TocEntry { level, text: block.text.plain_text(), page: page_ix + 1 });
+                        let text = orders.get(&block.id).map_or_else(|| block.text.plain_text(), |order| format!("{order} {}", block.text.plain_text()));
+                        out.push(TocEntry { level, text, page: page_ix + 1 });
                     }
                 }
             }

@@ -1424,6 +1424,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     let numbering_xml = read(&z, &numbering_name).unwrap_or_default();
     let rels_xml = read(&z, &pureoffice_opc::rels_name(&main)).unwrap_or_default();
     let core_xml = read(&z, "docProps/core.xml").unwrap_or_default();
+    let own_export = core_xml.contains("<dc:creator>PureOffice</dc:creator>");
     let comments_name = part("comments", "word/comments.xml");
     let comments_xml = read(&z, &comments_name).unwrap_or_default();
     let footnotes_name = part("footnotes", "word/footnotes.xml");
@@ -1469,6 +1470,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         counters_seen: FxHashMap::default(),
         warnings: vec![],
         missing: 0,
+        own_export,
         opts: &semantic_opts,
     };
     validate_field_revision_associations(&document, &main)?;
@@ -1526,6 +1528,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         counters_seen: FxHashMap::default(),
         warnings: vec![],
         missing: 0,
+        own_export,
         opts,
     };
     let body_nodes = document.iter().find_map(|n| n.el()).and_then(|d| d.el("w:body")).map(|body| body.children.as_slice()).unwrap_or(&[]);
@@ -2939,6 +2942,9 @@ struct Imp<'a> {
     counters_seen: FxHashMap<u32, [bool; 9]>,
     warnings: Vec<String>,
     missing: usize,
+    /// Whether this package came from PureOffice's exporter. Its built-in
+    /// heading styles are layout chrome, not direct paragraph overrides.
+    own_export: bool,
     opts: &'a ImportOptions<'a>,
 }
 
@@ -2969,6 +2975,7 @@ impl Imp<'_> {
     }
 
     fn inherited_line_spacing(&self, style: Option<&str>) -> Option<crate::model::Paragraph> {
+        if self.own_export && style.is_some_and(|s| s.starts_with("Heading")) { return None; }
         let mut id = style.map(str::to_owned).or_else(|| self.styles.iter().find(|(_, s)| s.default).map(|(id, _)| id.clone()));
         for _ in 0..self.styles.len() {
             let Some(current) = id.take().and_then(|id| self.styles.get(&id)) else { break };
@@ -4776,6 +4783,19 @@ mod revision_import_preflight_tests {
         assert!(core.doc.blocks.iter().any(|block| block.text.text == "DEL-LEFT||DEL-RIGHT"));
         assert!(core.undo());
         assert!(core.doc.blocks.iter().any(|block| block.paragraph_mark.as_ref().is_some_and(|mark| mark.id == "8102")));
+    }
+
+
+    #[test]
+    fn pureoffice_heading_style_spacing_is_not_a_paragraph_override() {
+        let doc = Document { blocks: vec![Block::new(BlockKind::Heading { level: 1, seq_auto: true }, RichText::plain("Heading"))], ..Default::default() };
+        let back = super::import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+        assert_eq!(back.blocks[0].para, crate::model::Paragraph::default());
+
+        let main = wml("<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Heading</w:t></w:r></w:p>");
+        let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:type="paragraph" w:styleId="Heading1"><w:pPr><w:spacing w:line="576" w:lineRule="auto"/></w:pPr></w:style></w:styles>"#);
+        let foreign = super::import(&related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]), &ImportOptions::default()).unwrap().doc;
+        assert_eq!(foreign.blocks[0].para.line_spacing, 2.4);
     }
 
     #[test]

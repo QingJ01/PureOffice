@@ -135,11 +135,12 @@ pub fn build_with_warnings(doc:&Document,setup:&crate::page::PageSetup,pages:&la
                     if let Some(warning)=paint_atomic(&mut out,toc,block,placed,(x,y,w),&note_nos,pages)? && !warnings.contains(&warning) {warnings.push(warning);}
                     continue;
                 }
-                let text_x = if placed.marker.is_some() { x + layout::MARKER_W } else { x };
-                let text_w = w - if placed.marker.is_some() { layout::MARKER_W } else { 0. };
+                let marker_w = layout::marker_width(placed.marker.as_deref(), &placed.style);
+                let text_x = x + marker_w;
+                let text_w = w - marker_w;
                 if let Some(marker) = &placed.marker {
                     out.items.push(Item::Text {
-                        x, y, w: layout::MARKER_W, align: PdfAlign::Left, line: placed.style.line,
+                        x, y, w: marker_w, align: PdfAlign::Left, line: placed.style.line,
                         spans: vec![Span { text: marker.clone(), font: doc_font(), size: placed.style.size, bold: false, italic: false, color: rgba(Theme::text()), bg: None, underline: false, strike: false }],
                     });
                 }
