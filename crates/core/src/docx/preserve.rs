@@ -7,6 +7,34 @@ pub fn has_macros(source: &Package) -> bool {
         || source.main_part().is_some_and(|main|source.rels(&main).iter().any(|r|r.short_kind()=="vbaProject"))
 }
 
+/// Keep the document's own style definitions and append only generated
+/// styles it does not have. Replacing them with the stock sheet changes
+/// inherited spacing on reopen (notably built-in headings).
+fn merge_styles(original: &[u8], fresh: &[u8]) -> Option<Vec<u8>> {
+    let original = String::from_utf8(original.to_vec()).ok()?;
+    let fresh = String::from_utf8(fresh.to_vec()).ok()?;
+    if !original.contains("xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"") { return None; }
+    let original_root = pureoffice_opc::xml::parse(&original)?;
+    let fresh_root = pureoffice_opc::xml::parse(&fresh)?;
+    if original_root.name != "styles" || fresh_root.name != "styles" { return None; }
+    let existing: Vec<(String, String)> = original_root.children.iter().filter(|n| n.name == "style")
+        .filter_map(|s| Some((s.attr("type").unwrap_or("paragraph").to_string(), s.attr("styleId")?.to_string()))).collect();
+    let mut insert = String::new();
+    for style in fresh_root.children.iter().filter(|n| n.name == "style") {
+        let Some(id) = style.attr("styleId") else { continue };
+        let key = (style.attr("type").unwrap_or("paragraph").to_string(), id.to_string());
+        if !existing.contains(&key) {
+            insert.push('\n');
+            insert.push_str(&fresh[style.span.0..style.span.1]);
+        }
+    }
+    if insert.is_empty() { return Some(original.into_bytes()); }
+    let close = original[..original_root.span.1].rfind("</")?;
+    let mut merged = original;
+    merged.insert_str(close, &insert);
+    Some(merged.into_bytes())
+}
+
 /// Regenerate editable content without discarding the original package or VBA.
 pub fn export_preserving(doc: &Document, opts: &Options, source: Option<&Package>, kind: FileKind) -> Result<ExportDocx,String> {
     crate::column_revision::validate(doc).map_err(str::to_string)?;
@@ -30,10 +58,12 @@ pub fn export_preserving(doc: &Document, opts: &Options, source: Option<&Package
     let mut out=original.clone(); let mut names=HashMap::new();
     for (part,bytes) in &fresh.parts {
         if part.ends_with(".rels") { continue; }
+        let merged_styles = (part == "word/styles.xml").then(|| original.get(part).and_then(|old| merge_styles(old, bytes))).flatten();
+        let bytes = merged_styles.clone().unwrap_or_else(|| bytes.clone());
         let target=if part==&main { old_main.clone() }
-        else if original.get(part).is_none_or(|old|old==bytes) { part.clone() }
-        else { (1..).map(|n|format!("pureoffice{n}/{part}")).find(|p|out.get(p).is_none_or(|old|old==bytes)).ok_or("No free package part")? };
-        out.put(&target,bytes.clone(),fresh.content_types.of(part)); names.insert(part.clone(),target);
+        else if merged_styles.is_some() || original.get(part).is_none_or(|old|old==bytes.as_slice()) { part.clone() }
+        else { (1..).map(|n|format!("pureoffice{n}/{part}")).find(|p|out.get(p).is_none_or(|old|old==bytes.as_slice())).ok_or("No free package part")? };
+        out.put(&target,bytes,fresh.content_types.of(part)); names.insert(part.clone(),target);
     }
     // Original raw fragments still use their original relationship IDs. The
     // writer allocated new IDs, so both sets remain unambiguous.
@@ -745,6 +775,24 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn preserving_save_keeps_source_heading_style_spacing() {
+        let mut source=Package::read(&super::super::export(&Document::default(),&Options::default()).bytes).unwrap();
+        source.put("word/styles.xml",r#"<?xml version="1.0"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="28"/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="24"/></w:rPr></w:style></w:styles>"#,None);
+        source.put("word/document.xml",r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Imported heading</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,None);
+        let imported=super::super::import(&source.write(),&Default::default()).unwrap();
+        assert_eq!(imported.doc.blocks[0].kind,crate::model::BlockKind::Heading { level:1,seq_auto:false });
+        assert_eq!(imported.doc.blocks[0].para.line_spacing,0.);
+        let saved=export_preserving(&imported.doc,&Options { page:Some(&imported.page),..Default::default() },Some(&source),FileKind::Docx).unwrap();
+        let package=Package::read(&saved.bytes).unwrap();
+        let styles=package.text("word/styles.xml").unwrap();
+        assert!(styles.contains("<w:ind w:left=\"28\"/>"),"source Heading1 definition was replaced: {styles}");
+        assert!(styles.contains("w:styleId=\"Heading2\""),"generated styles missing from source are not appended: {styles}");
+        let reopened=super::super::import(&saved.bytes,&Default::default()).unwrap();
+        assert_eq!(reopened.doc.blocks[0].kind,crate::model::BlockKind::Heading { level:1,seq_auto:false });
+        assert_eq!(reopened.doc.blocks[0].para.line_spacing,0.);
+    }
+
     #[test]
     fn macro_template_and_unknown_parts_survive_edit_save_and_reopen() {
         let doc=Document { blocks:vec![Block::text("Before")],..Default::default() };

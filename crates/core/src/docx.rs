@@ -1086,7 +1086,8 @@ impl DocxWriter<'_> {
                         if bold {
                             text.runs.iter_mut().for_each(|r| r.marks.bold = true);
                         }
-                        let ppr = self.ppr(cb, None, 0, None);
+                        let style = if let BlockKind::Heading { level, .. } = &cb.kind { Some(HEADING[(*level).clamp(1, 9) as usize - 1]) } else { None };
+                        let ppr = self.ppr(cb, style, 0, None);
                         s.push_str(&self.para(&text, &ppr, None));
                     } else {
                         s.push_str(&self.blocks(std::slice::from_ref(cb), 0));
@@ -2394,6 +2395,24 @@ mod tests {
         // 子页面列表导成 bullet，TOC 字段被跳过.
         let last = doc.blocks.last().unwrap();
         assert!(matches!(last.kind, BlockKind::Bullet) && last.text.text.contains("子页A"), "{last:?}");
+    }
+
+    #[test]
+    fn table_cell_heading_style_round_trips() {
+        let heading = Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain("检查项"));
+        let table = Table { column_grid: None, column_revisions: vec![None],
+            col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None],
+            rows: vec![vec![TableCell { blocks: vec![heading], ..TableCell::empty() }]],
+        };
+        let doc = Document { blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() };
+        let first = export(&doc, &Options::default()).bytes;
+        let reopened = import(&first, &ImportOptions::default()).unwrap();
+        let BlockKind::Table(table) = &reopened.doc.blocks[0].kind else { panic!("table missing") };
+        assert_eq!(table.rows[0][0].blocks[0].kind, BlockKind::Heading { level: 2, seq_auto: false });
+        let second = export(&reopened.doc, &Options::default()).bytes;
+        let reopened = import(&second, &ImportOptions::default()).unwrap();
+        let BlockKind::Table(table) = &reopened.doc.blocks[0].kind else { panic!("table missing") };
+        assert_eq!(table.rows[0][0].blocks[0].kind, BlockKind::Heading { level: 2, seq_auto: false });
     }
 
     #[test]
