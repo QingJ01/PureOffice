@@ -2866,6 +2866,30 @@ mod open_failure_atomicity_tests {
     }
 
     #[gpui::test]
+    fn cmd_w_closes_writer_tab_when_writer_body_is_focused(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        cx.update(crate::office::bind_keys);
+        cx.update(crate::writer::bind_keys);
+        cx.update(crate::app::bind_keys);
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app|{
+            office.update(app,|w,cx|w.new_doc(window,cx));
+            window.draw(app).clear();
+        });
+        let writer=cx.update(|_,app|office.read(app).active_writer_for_test());
+        cx.update(|window,app|{
+            let focus=writer.read(app).focus.clone();
+            window.focus(&focus);
+            window.draw(app).clear();
+            assert!(writer.read(app).focus.is_focused(window));
+            assert_eq!(office.read(app).tabs.len(),1);
+        });
+        cx.simulate_keystrokes("cmd-w");
+        cx.update(|_,app|assert!(office.read(app).tabs.is_empty(),"⌘W must close the focused Writer tab"));
+    }
+
+    #[gpui::test]
     fn zip_open_paths_success_routes_writer_sheet_and_slides(cx:&mut TestAppContext) {
         let _serial=TEST_LOCK.lock().unwrap();
         let _settings=crate::settings::test_preferences_guard();
