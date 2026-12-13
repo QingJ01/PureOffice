@@ -282,6 +282,20 @@ impl Workbook {
         if self.print_dirty.remove(&old_name) { self.print_dirty.insert(new_name.to_string()); }
         if let Some(validations) = self.validations.remove(&old_name) { self.validations.insert(new_name.to_string(), validations); }
         if self.validation_dirty.remove(&old_name) { self.validation_dirty.insert(new_name.to_string()); }
+        let mut validation_renames = vec![];
+        for (sheet_name, rules) in &mut self.validations {
+            let mut changed = false;
+            for rule in rules {
+                for slot in [&mut rule.formula1, &mut rule.formula2] {
+                    if let Some(formula) = slot.as_deref() && let Some(next) = data_validation::renamed_sheet_references(formula, &old_name, new_name) {
+                        *slot = Some(next);
+                        changed = true;
+                    }
+                }
+            }
+            if changed { validation_renames.push(sheet_name.clone()); }
+        }
+        self.validation_dirty.extend(validation_renames);
         self.charts=renamed_charts;
         for pivot in &mut self.pivots {
             if pivot.spec.source == old_name { pivot.spec.source = new_name.to_string();if let Some(f)=&mut pivot.foreign {f.dirty=true;} }

@@ -191,6 +191,7 @@ pub fn parse(xml: &str) -> Vec<DataValidation> {
     let mut rules = vec![];
     let mut current: Option<DataValidation> = None;
     let mut formula = 0usize;
+    let mut in_sqref = false;
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) if e.local_name().as_ref() == b"dataValidation" => {
@@ -203,8 +204,15 @@ pub fn parse(xml: &str) -> Vec<DataValidation> {
                 parse_validation_attrs(&e, &mut dv);
                 if !dv.sqref.is_empty() { rules.push(dv); }
             }
+            Ok(Event::Start(e)) if current.is_some() && e.local_name().as_ref() == b"sqref" => in_sqref = true,
             Ok(Event::Start(e)) if current.is_some() && e.local_name().as_ref() == b"formula1" => formula = 1,
             Ok(Event::Start(e)) if current.is_some() && e.local_name().as_ref() == b"formula2" => formula = 2,
+            Ok(Event::Text(t)) if in_sqref => {
+                if let Ok(text) = t.unescape() && let Some(dv)=current.as_mut() {
+                    if !dv.sqref.is_empty() && !text.trim().is_empty() { dv.sqref.push(' '); }
+                    dv.sqref.push_str(text.trim());
+                }
+            }
             Ok(Event::Text(t)) if formula != 0 => {
                 if let Ok(text) = t.unescape() {
                     let dv = current.as_mut().expect("formula outside validation");
@@ -212,11 +220,13 @@ pub fn parse(xml: &str) -> Vec<DataValidation> {
                     slot.get_or_insert_with(String::new).push_str(&text);
                 }
             }
+            Ok(Event::End(e)) if e.local_name().as_ref() == b"sqref" => in_sqref = false,
             Ok(Event::End(e)) if e.local_name().as_ref() == b"formula1" && formula == 1 => formula = 0,
             Ok(Event::End(e)) if e.local_name().as_ref() == b"formula2" && formula == 2 => formula = 0,
             Ok(Event::End(e)) if e.local_name().as_ref() == b"dataValidation" => {
                 if let Some(dv) = current.take() && !dv.sqref.is_empty() { rules.push(dv); }
                 formula = 0;
+                in_sqref = false;
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -400,6 +410,79 @@ fn compare(op: DvOperator, value: f64, first: f64, second: Option<f64>) -> bool 
         DvOperator::GreaterThanOrEqual => value >= first,
         DvOperator::LessThanOrEqual => value <= first,
     }
+}
+
+/// Rename sheet references in a validation formula, whether the formula is
+/// only a list source (`Sheet!A1:A4`) or a larger custom expression. String
+/// literals are untouched; replacements are always quoted, which is valid for
+/// every sheet name and handles spaces/apostrophes uniformly.
+pub(crate) fn renamed_sheet_references(formula: &str, old_name: &str, new_name: &str) -> Option<String> {
+    let b = formula.as_bytes();
+    let escaped = new_name.replace('\'', "''");
+    let replacement = format!("'{escaped}'");
+    let mut out = Vec::with_capacity(formula.len() + replacement.len());
+    let (mut i, mut in_str) = (0, false);
+    let delimiter = |c: u8| matches!(c, b'=' | b'+' | b'-' | b'*' | b'/' | b'^' | b'&' | b'(' | b')' | b'<' | b'>' | b',' | b';' | b':' | b'%' | b'{' | b'}' | b'[' | b']' | b' ' | b'\t' | b'\r' | b'\n');
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            out.push(c);
+            if c == b'"' {
+                in_str = b.get(i + 1) == Some(&b'"');
+                if in_str { out.push(b'"'); i += 1; }
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_str = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == b'\'' {
+            let mut decoded = Vec::new();
+            let mut j = i + 1;
+            let mut close = None;
+            while j < b.len() {
+                if b[j] == b'\'' {
+                    if b.get(j + 1) == Some(&b'\'') {
+                        decoded.push(b'\'');
+                        j += 2;
+                    } else {
+                        close = Some(j);
+                        break;
+                    }
+                } else {
+                    decoded.push(b[j]);
+                    j += 1;
+                }
+            }
+            if let Some(close) = close && b.get(close + 1) == Some(&b'!') && std::str::from_utf8(&decoded).is_ok_and(|sheet| sheet.eq_ignore_ascii_case(old_name)) {
+                out.extend_from_slice(replacement.as_bytes());
+                i = close + 1;
+                continue;
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == b'!' {
+            let mut start = out.len();
+            while start > 0 && !delimiter(out[start - 1]) { start -= 1; }
+            if start < out.len() && out.get(start.wrapping_sub(1)).is_none_or(|c| *c != b']') && std::str::from_utf8(&out[start..]).is_ok_and(|sheet| sheet.eq_ignore_ascii_case(old_name)) {
+                out.truncate(start);
+                out.extend_from_slice(replacement.as_bytes());
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    let renamed = String::from_utf8(out).unwrap_or_else(|_| formula.to_string());
+    (renamed != formula).then_some(renamed)
 }
 
 fn split_sheet_reference(text: &str) -> (Option<String>, &str) {
@@ -1110,6 +1193,22 @@ mod tests {
     }
 
     #[test]
+    fn sheet_rename_updates_direct_cross_sheet_validation_sources() {
+        assert_eq!(renamed_sheet_references("'数据 表'!$A$1:$A$2","数据 表","New Data").as_deref(),Some("'New Data'!$A$1:$A$2"));
+        assert_eq!(renamed_sheet_references("=Data!A1","Data","O'Brien").as_deref(),Some("='O''Brien'!A1"));
+        assert_eq!(renamed_sheet_references("=SUM(Data!A1,\"Data!A1\")+Data!B2","Data","New").as_deref(),Some("=SUM('New'!A1,\"Data!A1\")+'New'!B2"));
+
+        let mut w=Workbook::new("dv rename source");
+        w.model.new_sheet().unwrap();
+        w.rename_sheet(1,"Entry").unwrap();
+        let mut list=rule(DvKind::List,"Sheet1!$A$1:$A$2");list.sqref="A1".into();
+        w.dv_add(1,list).unwrap();
+        w.rename_sheet(0,"Data Source").unwrap();
+        assert_eq!(w.dv_list(1)[0].formula1.as_deref(),Some("'Data Source'!$A$1:$A$2"));
+        assert!(w.validation_dirty.contains("Entry"));
+    }
+
+    #[test]
     fn validation_ranges_follow_inserted_and_deleted_rows_columns() {
         let mut w=Workbook::new("dv ranges");
         let mut dv=rule(DvKind::Whole,"B3");dv.sqref="A2:A5 C1:D2".into();dv.formula2=Some("$C$4".into());
@@ -1137,7 +1236,7 @@ mod tests {
         let mut pkg=Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap();
         let main=pkg.main_part().unwrap();
         let part=crate::preserve::sheet_parts(&pkg,&main)[0].1.clone();
-        let x14=r#"<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:dataValidations count="1"><x14:dataValidation type="list" allowBlank="1" showErrorMessage="1" sqref="C1"><x14:formula1><xm:f>"yes,no"</xm:f></x14:formula1></x14:dataValidation></x14:dataValidations></ext></extLst>"#;
+        let x14=r#"<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:dataValidations count="1"><x14:dataValidation type="list" allowBlank="1" showErrorMessage="1"><x14:formula1><xm:f>"yes,no"</xm:f></x14:formula1><xm:sqref>C1</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>"#;
         let xml=pkg.text(&part).unwrap().replace("</worksheet>",&format!("{x14}</worksheet>"));
         pkg.put(&part,xml,None);
         let mut w=Workbook::open(&pkg.write(),FileKind::Xlsx,"x14 dv").unwrap();
