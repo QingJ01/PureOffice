@@ -209,6 +209,9 @@ pub struct WriterView {
     pub origin: Option<PathBuf>,
     pub source_package: Option<pureoffice_opc::Package>,
     pub notice: Option<SharedString>,
+    /// Whether `notice` came from the last save attempt, so a later successful
+    /// save may clear it without erasing unrelated warnings.
+    save_notice: bool,
     /// Open password for the next save (标题栏 › 加密); docx family only.
     pub protection: crate::crypt::ProtectionState,
     /// Scale used by the last frame, for `current_page` and the status bar.
@@ -4948,6 +4951,36 @@ mod ime_tests {
             cx.update(|window, app| window.draw(app).clear());
             view.update(cx, |view, cx| assert!(view.dialogs.read(cx).active.is_none(), "{name} must cancel cleanly"));
         }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn writer_retry_save_after_permission_error_clears_notice(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("pureoffice-writer-save-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("retry.docx");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let view = cx.add_window(|window, cx| WriterView::build(Document {
+            blocks: vec![Block::text("Recovered")],
+            ..Default::default()
+        }, None, Default::default(), window, cx));
+
+        view.update(cx, |view, window, cx| view.save_to(target.clone(), window, cx)).unwrap();
+        let first_error = view.update(cx, |view, _, _| view.notice.as_ref().map(|notice| notice.to_string())).unwrap();
+        assert!(first_error.as_deref().is_some_and(|notice| notice.contains("Permission denied")), "the first save must reproduce the permission failure, got {first_error:?}");
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        view.update(cx, |view, window, cx| view.save_to(target.clone(), window, cx)).unwrap();
+        view.update(cx, |view, _, _| {
+            let notice = view.notice.as_ref().map(|notice| notice.to_string());
+            assert!(view.path.as_deref() == Some(target.as_path()));
+            assert!(!view.dirty_flag.get());
+            assert_ne!(notice, first_error, "a successful retry must replace the stale save error");
+            assert!(!notice.as_deref().is_some_and(|notice| notice.contains("Permission denied")), "successful retry still shows the permission failure: {notice:?}");
+        }).unwrap();
+        assert!(target.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[gpui::test]
