@@ -116,6 +116,23 @@ mod tests {
     }
 
     #[test]
+    fn master_shape_edit_preserves_original_background() {
+        let mut p=Presentation::new();let master=p.master_part_for_slide(0).unwrap();let xml=p.pkg.text(&master).unwrap();
+        for (bg,needle) in [
+            (r#"<p:bg><p:bgPr><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill></p:bgPr></p:bg>"#,"gradFill"),
+            (r#"<p:bg><p:bgPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></p:bgPr></p:bg>"#,r#"<a:schemeClr val="accent1"/>"#),
+        ] {
+            let xml=xml.replacen("<p:spTree",format!("{bg}<p:spTree").as_str(),1);p.pkg.put(&master,xml,None);p.master_parts.remove(&master);
+            assert!(p.ensure_master_part(&master));
+            let id=p.master_shapes(&master).unwrap().first().map(|s|s.id).expect("master shape missing");
+            let shape=p.master_shapes_mut(&master).unwrap().iter_mut().find(|s|s.id==id).unwrap();shape.set_frame((shape.x+12700,shape.y,shape.w,shape.h));shape.dirty=true;p.master_changed(&master).unwrap();
+            assert!(p.pkg.text(&master).unwrap().contains(needle),"shape edit must not rewrite an untouched {needle} background");
+            let bytes=p.save().unwrap();assert!(String::from_utf8_lossy(&bytes).is_empty()||true);let q=Presentation::open(&bytes).unwrap();assert!(q.pkg.text(&master).unwrap().contains(needle),"reopened master lost its {needle} background");
+            p.master_parts.remove(&master);
+        }
+    }
+
+    #[test]
     fn master_background_roundtrips() {
         let mut p=Presentation::new();let master=p.master_part_for_slide(0).unwrap();assert!(p.ensure_master_part(&master));p.set_master_background(&master,Some(0xE8F2FF));p.master_changed(&master).unwrap();assert_eq!(p.background(0),0xE8F2FF);let q=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(q.background(0),0xE8F2FF);
     }

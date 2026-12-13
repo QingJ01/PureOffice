@@ -504,6 +504,7 @@ struct PartEdit {
     src: String,
     shapes: Vec<Shape>,
     bg: Option<Rgb>,
+    bg_dirty: bool,
     dirty: bool,
     editable: bool,
 }
@@ -942,7 +943,7 @@ impl Presentation {
             }
             let Some(shape) = read_shape(child, &src, &ctx) else { editable = false; continue };
             fn unsupported(shape: &Shape) -> bool {
-                matches!(shape.kind, Kind::Chart | Kind::SmartArt | Kind::Other) || shape.children.iter().any(unsupported)
+                matches!(shape.kind, Kind::Chart | Kind::SmartArt | Kind::Other) || shape.diagram_parts.is_some() || shape.children.iter().any(unsupported)
             }
             if unsupported(&shape) {
                 editable = false;
@@ -950,7 +951,7 @@ impl Presentation {
             shapes.push(shape);
         }
         let bg = root.path(&["cSld", "bg", "bgPr"]).and_then(|b| fill(b, &self.theme));
-        self.master_parts.insert(part.to_string(), PartEdit { src, shapes, bg, dirty: false, editable });
+        self.master_parts.insert(part.to_string(), PartEdit { src, shapes, bg, bg_dirty: false, dirty: false, editable });
         editable
     }
 
@@ -998,6 +999,7 @@ impl Presentation {
     pub fn set_master_background(&mut self, part: &str, bg: Option<Rgb>) {
         if let Some(model) = self.master_parts.get_mut(part).filter(|p| p.editable) {
             model.bg = bg;
+            model.bg_dirty = true;
             model.dirty = true;
         }
     }
@@ -1077,6 +1079,7 @@ impl Presentation {
                 for shape in &mut model.shapes {
                     settle_shape(shape);
                 }
+                model.bg_dirty = false;
                 model.dirty = false;
             }
             self.phs.remove(&part);
@@ -1979,7 +1982,9 @@ fn write_master_part(_part: &str, model: &PartEdit) -> String {
     }
     let close = src[..tree.span.1].rfind("</").unwrap_or(tree.span.1);
     out.push_str(&src[close..]);
-    apply_part_background(&mut out, model.bg);
+    if model.bg_dirty {
+        apply_part_background(&mut out, model.bg);
+    }
     out
 }
 
