@@ -1,0 +1,194 @@
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct ActiveForm {
+    pub page:usize,
+    pub field:FormId,
+    pub widget:FormId,
+    pub original:String,
+    pub checkpointed:bool,
+}
+
+pub(super) fn collect(pdf:&Pdf)->HashMap<usize,Vec<FormField>> {
+    (0..pdf.len()).filter_map(|i|{let f=pdf.forms(i);(!f.is_empty()).then_some((i,f))}).collect()
+}
+
+impl PdfView {
+    pub(super) fn form_at(&self,page:usize,id:FormId)->Option<FormField> {
+        self.forms.get(&page)?.iter().find(|f|f.widget==id||f.field==id).cloned()
+    }
+
+    fn set_form_value(&mut self,field:FormId,widget:FormId,value:FormValue,cx:&mut Context<Self>) {
+        for fields in self.forms.values_mut() {
+            for f in fields.iter_mut().filter(|f|f.field==field) {f.value=value.clone();}
+        }
+        self.form_edits.insert(field,FormEdit {field,widget,value});
+        self.changed=true;self.note=None;
+        cx.emit(DocViewEvent::Changed);cx.notify();
+    }
+
+    pub(super) fn open_form_text(&mut self,page:usize,id:FormId,window:&mut Window,cx:&mut Context<Self>) {
+        if self.active_form.as_ref().is_some_and(|a|a.page==page&&a.widget==id) {return;}
+        self.close_form_editor(window,cx);
+        let Some(form)=self.form_at(page,id) else {return};
+        if !form.editable||form.readonly {self.note=Some(crate::settings::tr("这个表单域是只读的","This form field is read-only").into());cx.notify();return;}
+        let (value,multiline,password,max_len)=match (&form.kind,&form.value) {
+            (FormKind::Text {multiline,password,max_len},FormValue::Text(value))=>(value.clone(),*multiline,*password,*max_len),
+            (FormKind::Choice {editable:true,..},FormValue::Choice(value))=>(value.clone(),false,false,None),
+            _=>return,
+        };
+        self.active_form=Some(ActiveForm {page,field:form.field,widget:form.widget,original:value.clone(),checkpointed:false});
+        let z=self.zoom;
+        self.form_input.update(cx,|input,cx|{
+            input.multiline=multiline;input.wrap=multiline;input.scroll_y=multiline;
+            input.mask=password;input.max_len=max_len;input.tab_events=true;input.history_events=true;
+            input.size=(form.rect.3*z*0.62).clamp(9.,15.);
+            input.line_height=input.size*1.25;
+            input.set_text(&value,cx);input.select_all_text(cx);
+            let focus=input.focus_handle(cx);window.focus(&focus);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_form_editor(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        if self.active_form.take().is_some() {window.focus(&self.focus);}
+        self.form_menu=None;
+        cx.notify();
+    }
+
+    pub(super) fn cancel_form_editor(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        if self.active_form.as_ref().is_some_and(|a|a.checkpointed) {self.history(false,cx);}
+        self.close_form_editor(window,cx);
+    }
+
+    pub(super) fn form_text_changed(&mut self,cx:&mut Context<Self>) {
+        let Some(mut active)=self.active_form.clone() else {return};
+        let text=self.form_input.read(cx).text.clone();
+        if !active.checkpointed&&text!=active.original {
+            self.checkpoint();active.checkpointed=true;self.active_form=Some(active.clone());
+        }
+        if text!=active.original||active.checkpointed {
+            let value=if self.form_at(active.page,active.widget).is_some_and(|f|matches!(f.kind,FormKind::Choice {..})) {FormValue::Choice(text)} else {FormValue::Text(text)};
+            self.set_form_value(active.field,active.widget,value,cx);
+        }
+    }
+
+    pub(super) fn toggle_form(&mut self,page:usize,id:FormId,window:&mut Window,cx:&mut Context<Self>) {
+        self.close_form_editor(window,cx);
+        let Some(form)=self.form_at(page,id) else {return};
+        if !form.editable||form.readonly {self.note=Some(crate::settings::tr("这个表单域是只读的","This form field is read-only").into());cx.notify();return;}
+        let value=match (&form.kind,&form.value) {
+            (FormKind::Checkbox {..},FormValue::Checked(on))=>FormValue::Checked(!on),
+            (FormKind::Radio {export},_)=>FormValue::Selected(export.clone()),
+            _=>return,
+        };
+        self.checkpoint();
+        self.set_form_value(form.field,form.widget,value,cx);
+    }
+
+    pub(super) fn choose_form(&mut self,page:usize,id:FormId,value:String,cx:&mut Context<Self>) {
+        let Some(form)=self.form_at(page,id) else {return};
+        if !form.editable||form.readonly {return;}
+        self.form_menu=None;
+        self.checkpoint();
+        self.set_form_value(form.field,form.widget,FormValue::Choice(value),cx);
+    }
+
+    pub(super) fn step_form(&mut self,back:bool,window:&mut Window,cx:&mut Context<Self>) {
+        let mut all:Vec<(usize,usize,FormField)>=vec![];
+        for (vix,(page,_,_)) in self.vis().iter().enumerate() {
+            for f in self.forms.get(page).into_iter().flatten() {
+                if f.editable&&!f.readonly&&matches!(f.kind,FormKind::Text {..}) {all.push((vix,*page,f.clone()));}
+            }
+        }
+        all.sort_by_key(|a|(a.0,a.2.rect.1 as i32,a.2.rect.0 as i32));
+        if all.is_empty() {return;}
+        let at=self.active_form.as_ref().and_then(|a|all.iter().position(|(_,page,f)|*page==a.page&&f.widget==a.widget));
+        let next=match (at,back) {
+            (Some(i),false)=>(i+1)%all.len(),
+            (Some(i),true)=>(i+all.len()-1)%all.len(),
+            (None,false)=>0,
+            (None,true)=>all.len()-1,
+        };
+        let (_,page,form)=all[next].clone();
+        self.open_form_text(page,form.widget,window,cx);
+    }
+
+    pub(super) fn rotate_forms(&mut self,page:usize,w:f32,h:f32) {
+        if let Some(fields)=self.forms.get_mut(&page) {
+            for f in fields {f.rect=Self::rot_rect(f.rect,90,w,h);}
+        }
+        self.active_form=None;self.form_menu=None;
+    }
+
+    pub(super) fn form_marks(&self,page:usize,z:f32,cx:&mut Context<Self>)->Vec<AnyElement> {
+        let mut out=vec![];
+        for f in self.forms.get(&page).into_iter().flatten() {
+            let (x,y,w,h)=f.rect;
+            let id=f.widget;let accent=fluent::accent(Family::Pdf);
+            let active=self.active_form.as_ref().is_some_and(|a|a.widget==id);
+            let base=div().id(SharedString::from(format!("pdf-form-{page}-{}-{}",id.obj,id.generation)))
+                .absolute().left(px(x*z)).top(px(y*z)).w(px(w*z)).h(px(h*z))
+                .overflow_hidden().bg(gpui::white()).border_1().border_color(if active {accent} else {fluent::stroke()})
+                .rounded(px(2.)).text_size(px((h*z*0.55).clamp(9.,14.))).text_color(fluent::text());
+            let el=match &f.kind {
+                FormKind::Text {..}|FormKind::Choice {..} if active=>base.child(div().size_full().child(self.form_input.clone())).into_any_element(),
+                FormKind::Text {password,..}=>{
+                    let text=match &f.value {FormValue::Text(v) if *password=>"•".repeat(v.chars().count()),FormValue::Text(v)=>v.clone(),_=>String::new()};
+                    base.px(px(3.)).flex().items_center().cursor_text().child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(text))
+                        .on_mouse_down(MouseButton::Left,cx.listener(move |v,_,window,cx|{cx.stop_propagation();v.open_form_text(page,id,window,cx);})).into_any_element()
+                }
+                FormKind::Checkbox {..}|FormKind::Radio {..}=>{
+                    let radio=matches!(f.kind,FormKind::Radio {..});
+                    let on=match (&f.kind,&f.value) {
+                        (FormKind::Checkbox {..},FormValue::Checked(on))=>*on,
+                        (FormKind::Radio {export},FormValue::Selected(v))=>v==export,
+                        _=>false,
+                    };
+                    let box_side=(w.min(h)*z).clamp(10.,18.);
+                    let mark=if radio {
+                        div().size(px(box_side)).rounded(px(box_side/2.)).border_1().border_color(if on {accent} else {fluent::stroke()}).flex().items_center().justify_center()
+                            .when(on,|d|d.child(div().size(px(box_side*0.48)).rounded(px(box_side*0.24)).bg(accent))).into_any_element()
+                    } else {
+                        div().size(px(box_side)).rounded(px(2.)).border_1().border_color(if on {accent} else {fluent::stroke()}).when(on,|d|d.bg(accent)).flex().items_center().justify_center()
+                            .when(on,|d|d.child(fluent::icon("checkmark",(box_side*0.72).max(8.),gpui::white()))).into_any_element()
+                    };
+                    base.flex().items_center().justify_center().cursor_pointer().child(mark)
+                        .on_mouse_down(MouseButton::Left,cx.listener(move |v,_,window,cx|{cx.stop_propagation();v.toggle_form(page,id,window,cx);})).into_any_element()
+                }
+                FormKind::Choice {options,combo,..}=>{
+                    let value=match &f.value {FormValue::Choice(v)=>v.clone(),_=>String::new()};
+                    let label=options.iter().find(|o|o.export==value).map(|o|o.label.clone()).unwrap_or(value);
+                    base.px(px(3.)).flex().items_center().cursor_pointer()
+                        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(label))
+                        .when(*combo,|d|d.child(fluent::icon("chevron_down",10.,fluent::text_secondary())))
+                        .on_mouse_down(MouseButton::Left,cx.listener(move |v,ev:&MouseDownEvent,window,cx|{cx.stop_propagation();v.close_form_editor(window,cx);v.form_menu=Some((page,id,ev.position));cx.notify();})).into_any_element()
+                }
+            };
+            out.push(el);
+        }
+        out
+    }
+
+    pub(super) fn choice_menu(&self,cx:&mut Context<Self>)->Option<AnyElement> {
+        let (page,id,pos)=self.form_menu?;
+        let form=self.form_at(page,id)?;
+        let FormKind::Choice {options,editable,..}=&form.kind else {return None};
+        let current=match &form.value {FormValue::Choice(v)=>v.clone(),_=>String::new()};
+        let mut menu=crate::ui::popover().id("pdf-choice-menu").occlude().w(px(190.)).max_h(px(260.)).overflow_y_scroll().p(px(5.))
+            .on_mouse_down_out(cx.listener(|v,_,_,cx|{v.form_menu=None;cx.notify();}));
+        for (i,o) in options.iter().enumerate() {
+            let value=o.export.clone();let selected=value==current;
+            menu=menu.child(div().id(("pdf-form-choice",i)).h(px(28.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(4.)).cursor_pointer().text_size(px(13.)).text_color(fluent::text()).when(selected,|d|d.bg(fluent::accent_soft(Family::Pdf))).hover(|d|d.bg(fluent::hover()))
+                .child(div().w(px(14.)).when(selected,|d|d.child(fluent::icon("checkmark",12.,fluent::accent(Family::Pdf)))))
+                .child(o.label.clone())
+                .on_click(cx.listener(move |v,_,_,cx|v.choose_form(page,id,value.clone(),cx))));
+        }
+        if *editable {
+            menu=menu.child(div().id("pdf-form-choice-custom").h(px(28.)).px(px(8.)).flex().items_center().rounded(px(4.)).cursor_pointer().text_size(px(12.)).text_color(fluent::text_secondary()).hover(|d|d.bg(fluent::hover()))
+                .child(crate::settings::tr("输入自定义值…","Enter a custom value…"))
+                .on_click(cx.listener(move |v,_,window,cx|{v.form_menu=None;v.open_form_text(page,id,window,cx);cx.notify();})));
+        }
+        Some(deferred(anchored().position(pos).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(3).into_any_element())
+    }
+}

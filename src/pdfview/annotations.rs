@@ -11,6 +11,8 @@ pub(super) struct EditState {
     annots:HashMap<usize,Vec<Anno>>,
     new_annots:HashMap<usize,Vec<Anno>>,
     removed_annots:HashMap<usize,Vec<usize>>,
+    forms:HashMap<usize,Vec<FormField>>,
+    form_edits:HashMap<FormId,FormEdit>,
     rot:HashMap<usize,i32>,
     gone:HashSet<usize>,
     pub(super) order:Vec<usize>,
@@ -18,7 +20,7 @@ pub(super) struct EditState {
 
 impl EditState {
     pub(super) fn capture(v:&PdfView)->Self {
-        Self {pdf:v.pdf.clone(),annots:v.annots.clone(),new_annots:v.new_annots.clone(),removed_annots:v.removed_annots.clone(),rot:v.rot.clone(),gone:v.gone.clone(),order:v.order.clone()}
+        Self {pdf:v.pdf.clone(),annots:v.annots.clone(),new_annots:v.new_annots.clone(),removed_annots:v.removed_annots.clone(),forms:v.forms.clone(),form_edits:v.form_edits.clone(),rot:v.rot.clone(),gone:v.gone.clone(),order:v.order.clone()}
     }
 }
 
@@ -56,9 +58,18 @@ impl PdfView {
         let Some(s)=state else {return};
         let current=EditState::capture(self);
         if redo {self.undo.push(current);} else {self.redo.push(current);}
-        self.pdf=s.pdf;self.annots=s.annots;self.new_annots=s.new_annots;self.removed_annots=s.removed_annots;self.rot=s.rot;self.gone=s.gone;self.order=s.order;
+        let same_pdf=match (&self.pdf,&s.pdf) {
+            (Some(a),Some(b))=>std::ptr::eq(a.bytes(),b.bytes()),
+            (None,None)=>true,
+            _=>false,
+        };
+        let structural=!same_pdf||self.annots!=s.annots||self.new_annots!=s.new_annots||self.removed_annots!=s.removed_annots||self.rot!=s.rot||self.gone!=s.gone||self.order!=s.order;
+        self.pdf=s.pdf;self.annots=s.annots;self.new_annots=s.new_annots;self.removed_annots=s.removed_annots;self.forms=s.forms;self.form_edits=s.form_edits;self.rot=s.rot;self.gone=s.gone;self.order=s.order;
         self.bookmarks=self.pdf.as_ref().map(Pdf::bookmarks).unwrap_or_default();
-        self.generation=self.generation.wrapping_add(1);self.pending.clear();self.cache.clear();self.chars.clear();self.hits.clear();self.query.clear();self.hit=0;self.sel=None;self.menu=None;self.dragging=false;self.drag_at=None;self.thumb_drag=None;self.thumb_target=None;
+        if structural {
+            self.generation=self.generation.wrapping_add(1);self.pending.clear();self.cache.clear();self.chars.clear();self.hits.clear();self.query.clear();self.hit=0;
+        }
+        self.sel=None;self.menu=None;self.active_form=None;self.form_menu=None;self.dragging=false;self.drag_at=None;self.thumb_drag=None;self.thumb_target=None;
         self.changed=self.snapshot().as_deref()!=self.saved_pdf.as_ref().map(Pdf::bytes);
         self.note=None;
         cx.emit(DocViewEvent::Changed);cx.notify();

@@ -70,11 +70,16 @@ impl Pdf {
 
     /// Serialize edits and page order together; never fall back to stale bytes.
     pub fn edited_bytes(&self, edits: &[(usize, PageEdit)], deleted: &std::collections::HashSet<usize>, order: &[usize]) -> Option<Vec<u8>> {
+        self.edited_bytes_with_forms(edits,deleted,order,&[])
+    }
+
+    /// `edited_bytes` plus pending form values.
+    pub fn edited_bytes_with_forms(&self, edits: &[(usize, PageEdit)], deleted: &std::collections::HashSet<usize>, order: &[usize], form_edits:&[FormEdit]) -> Option<Vec<u8>> {
         let n = self.len();
         if order.len() != n || deleted.iter().any(|&i| i >= n) || edits.iter().any(|(i, _)| *i >= n) { return None; }
         let mut seen = vec![false; n];
         for &i in order { if i >= n || std::mem::replace(&mut seen[i], true) { return None; } }
-        let bytes = if edits.is_empty() && deleted.is_empty() { self.bytes().to_vec() } else { self.update(edits, deleted)? };
+        let bytes = if edits.is_empty() && deleted.is_empty() && form_edits.is_empty() { self.bytes().to_vec() } else { self.update_with_forms(edits, deleted, form_edits)? };
         let fresh = Self::open(bytes).ok()?;
         if fresh.len() != n - deleted.len() { return None; }
         let rank = |i: usize| (0..i).filter(|p| !deleted.contains(p)).count();
@@ -110,7 +115,12 @@ impl Pdf {
 
     /// The editor paints managed annotations itself; retain other native appearances.
     pub fn render_editor(&self, ix:usize, scale:f32) -> Option<Bitmap> {
-        let removed:Vec<_>=self.annots(ix).iter().filter_map(|a|a.source).collect();
+        let mut removed:Vec<_>=self.annots(ix).iter().filter_map(|a|a.source).collect();
+        // Fillable widgets are interactive controls in the editor, so their
+        // static native appearances are hidden there too; saved bytes still
+        // carry generated appearances for other viewers.
+        removed.extend(self.forms(ix).iter().map(|f|f.annot));
+        removed.sort_unstable();removed.dedup();
         if removed.is_empty() {return self.render(ix,scale);}
         let doc=Doc::new(self.bytes.clone()).ok()?;
         let page=doc.pages().get(ix)?;let id=page.raw().obj_id()?;
@@ -388,6 +398,75 @@ impl Default for Anno {
     fn default() -> Self { Self { rects: vec![], quads: vec![], kind: AnnoKind::Highlight, color: [1., 0.9, 0.2], source: None } }
 }
 
+/// An indirect form field / widget object id. `(0, 0)` marks a direct object,
+/// which cannot be rewritten incrementally and is therefore read-only here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FormId {
+    pub obj: u32,
+    pub generation: i32,
+}
+
+impl FormId {
+    fn new(id: ObjectIdentifier) -> Self { Self { obj: id.obj_number, generation: id.gen_number } }
+    fn valid(self) -> bool { self.obj != 0 }
+}
+
+/// Interactive form field kinds PureOffice can fill. Push buttons, signatures,
+/// multi-select list boxes and direct (non-indirect) objects stay read-only or
+/// unsupported rather than being partially written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FormKind {
+    Text { multiline: bool, password: bool, max_len: Option<usize> },
+    Checkbox { export: String },
+    Radio { export: String },
+    Choice { options: Vec<FormOption>, combo: bool, editable: bool },
+}
+
+/// One choice option: the value written to /V and the label shown to the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormOption {
+    pub export: String,
+    pub label: String,
+}
+
+/// The current value of a form field. `Selected` is the radio/checkbox export
+/// name; `Choice` is the selected option's export or display string.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FormValue {
+    Text(String),
+    Checked(bool),
+    Selected(String),
+    Choice(String),
+}
+
+/// One widget of a form field on a page. `rect` uses the same rendered page
+/// points as annotations (top-left origin, after the page's own /Rotate).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormField {
+    pub field: FormId,
+    pub widget: FormId,
+    /// Raw index in the page's /Annots array.
+    pub annot: usize,
+    pub page: usize,
+    pub rect: (f32, f32, f32, f32),
+    pub name: String,
+    pub kind: FormKind,
+    pub value: FormValue,
+    pub readonly: bool,
+    /// False when the field or widget is a direct object or uses a name/value
+    /// shape this implementation cannot safely rewrite.
+    pub editable: bool,
+}
+
+/// One pending form edit, keyed by the field object and the widget the user
+/// acted on. Radio edits update every widget of the group on save.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormEdit {
+    pub field: FormId,
+    pub widget: FormId,
+    pub value: FormValue,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bookmark { pub title: String, pub page: Option<usize>, pub children: Vec<Bookmark> }
 
@@ -428,6 +507,306 @@ fn decode_pdf_string(bytes: &[u8]) -> String {
     }).collect()
 }
 
+fn object_text(o: Object<'_>) -> Option<String> {
+    match o {
+        Object::String(s) => Some(decode_pdf_string(s.as_bytes())),
+        Object::Name(n) => std::str::from_utf8(n.as_ref()).ok().map(str::to_string),
+        _ => None,
+    }
+}
+
+fn object_name(o: Object<'_>) -> Option<String> {
+    match o {
+        Object::Name(n) => std::str::from_utf8(n.as_ref()).ok().map(str::to_string),
+        Object::String(s) => Some(decode_pdf_string(s.as_bytes())),
+        _ => None,
+    }
+}
+
+fn choice_options<'a>(doc: &'a Doc, arr: &Array<'a>) -> Vec<FormOption> {
+    let mut out = vec![];
+    for item in arr.raw_iter().take(4096) {
+        let Some(o)=resolve_pdf_object(doc,item) else {continue};
+        match o {
+            Object::String(s) => {
+                let v=decode_pdf_string(s.as_bytes());
+                out.push(FormOption {export:v.clone(),label:v});
+            }
+            Object::Array(pair) => {
+                let mut values=vec![];
+                for part in pair.raw_iter().take(2) {
+                    if let Some(o)=resolve_pdf_object(doc,part) && let Some(text)=object_text(o) {values.push(text);}
+                }
+                if values.len()==2 {
+                    out.push(FormOption {export:values[0].clone(),label:values[1].clone()});
+                }
+            }
+            _=>{}
+        }
+    }
+    out
+}
+
+fn ap_export_states(d:&Dict<'_>) -> Vec<String> {
+    let mut out=vec![];
+    if let Some(ap)=d.get::<Dict>(keys::AP) && let Some(n)=ap.get::<Dict>(keys::N) {
+        for key in n.keys() {
+            if key.as_ref()!=b"Off" && let Ok(v)=std::str::from_utf8(key.as_ref()) && !out.iter().any(|x|x==v) {out.push(v.to_string());}
+        }
+    }
+    out
+}
+
+struct ParsedForm<'a> {
+    public: FormField,
+    widget_dict: Dict<'a>,
+    raw_rect: (f32,f32,f32,f32),
+}
+
+fn parse_form_page<'a>(doc: &'a Doc,page_index:usize) -> Vec<ParsedForm<'a>> {
+    let mut out=vec![];
+    let Some(page)=doc.pages().get(page_index) else {return out};
+    let t=page.initial_transform(true).to_kurbo();
+    let Some(arr)=page.raw().get::<Array>(keys::ANNOTS) else {return out};
+    if arr.raw_iter().take(MAX_ANNOTS+1).count()>MAX_ANNOTS {return out;}
+    for (annot,item) in arr.raw_iter().enumerate() {
+        let (widget_id,widget)=match item {
+            MaybeRef::Ref(r)=>{let id=ObjectIdentifier::from(r);let Some(d)=doc.xref().get::<Dict>(id) else {continue};(Some(id),d)},
+            MaybeRef::NotRef(Object::Dict(d))=>(d.obj_id(),d),
+            _=>continue,
+        };
+        if widget.get::<Name>(keys::SUBTYPE).is_none_or(|s|s.as_ref()!=keys::WIDGET) {continue;}
+        let Some(rect)=widget.get::<PdfRect>(keys::RECT) else {continue};
+        if ![rect.x0,rect.y0,rect.x1,rect.y1].iter().all(|v|v.is_finite()) {continue;}
+        let Some(mapped)=mapped_rect(t,&[(rect.x0 as f32,rect.y0 as f32),(rect.x1 as f32,rect.y0 as f32),(rect.x0 as f32,rect.y1 as f32),(rect.x1 as f32,rect.y1 as f32)]) else {continue};
+        let mut chain=vec![(widget.clone(),widget_id)];
+        let mut seen=std::collections::HashSet::new();
+        if let Some(id)=widget_id {seen.insert(id);}
+        for _ in 0..64 {
+            let Some(parent)=chain.last().and_then(|(d,_)|d.get_ref(b"Parent")).map(ObjectIdentifier::from) else {break};
+            if !seen.insert(parent) {break;}
+            let Some(d)=doc.xref().get::<Dict>(parent) else {break};
+            chain.push((d,Some(parent)));
+        }
+        // The terminal field node normally carries the name, value or kids;
+        // finding it by /FT alone mistakes generated radio widgets (which copy
+        // their parent's /FT) for separate fields.
+        let Some(field_pos)=chain.iter().position(|(d,_)|d.contains_key(b"T")||d.contains_key(b"V")||d.contains_key(b"Kids")).or_else(||chain.iter().position(|(d,_)|d.contains_key(b"FT"))) else {continue};
+        let (_,field_id)=chain[field_pos].clone();
+        let ft=chain.iter().find_map(|(d,_)|d.get::<Name>(b"FT"));
+        let flags=chain.iter().find_map(|(d,_)|d.get::<f32>(b"Ff")).unwrap_or(0.) as u32;
+        let readonly=flags&1!=0;
+        let mut names=vec![];
+        for (d,_) in chain.iter().rev() {
+            if let Some(s)=d.get::<hayro::hayro_syntax::object::String>(b"T") {
+                let part=decode_pdf_string(s.as_bytes());
+                if !part.is_empty() {names.push(part);}
+            }
+        }
+        let name=names.join(".");
+        let value_object=chain.iter().find_map(|(d,_)|d.get::<Object>(b"V"));
+        let object=|id:Option<ObjectIdentifier>|id.map(FormId::new).unwrap_or_default();
+        let (kind,value)=match ft.as_ref().map(|n|n.as_ref()) {
+            Some(b"Tx")=>{
+                let max_len=chain.iter().find_map(|(d,_)|d.get::<f32>(b"MaxLen")).filter(|v|v.is_finite()&&*v>=0.).map(|v|v as usize);
+                let text=value_object.and_then(object_text).unwrap_or_default();
+                (FormKind::Text {multiline:flags&4096!=0,password:flags&8192!=0,max_len},FormValue::Text(text))
+            }
+            Some(b"Btn")=>{
+                if flags&(1<<16)!=0 {continue;}
+                let mut states=ap_export_states(&widget);
+                if states.is_empty() {states.push("Yes".into());}
+                let export=states[0].clone();
+                let selected=value_object.and_then(object_name);
+                if flags&(1<<15)!=0 {
+                    (FormKind::Radio {export:export.clone()},FormValue::Selected(selected.unwrap_or_else(||"Off".into())))
+                } else {
+                    let checked=selected.as_deref().is_some_and(|v|v!="Off");
+                    (FormKind::Checkbox {export},FormValue::Checked(checked))
+                }
+            }
+            Some(b"Ch")=>{
+                if flags&(1<<21)!=0 {continue;} // multi-select list boxes are not rewritten.
+                let options=chain.iter().find_map(|(d,_)|d.get::<Array>(b"Opt")).map(|a|choice_options(doc,&a)).unwrap_or_default();
+                if options.is_empty() {continue;}
+                let value=value_object.and_then(|o|match o {
+                    Object::Array(a)=>a.raw_iter().next().and_then(|v|resolve_pdf_object(doc,v)).and_then(object_text),
+                    o=>object_text(o),
+                }).unwrap_or_default();
+                (FormKind::Choice {options,combo:flags&(1<<17)!=0,editable:flags&(1<<18)!=0},FormValue::Choice(value))
+            }
+            _=>continue,
+        };
+        let editable=field_id.is_some()&&widget_id.is_some();
+        out.push(ParsedForm {
+            public:FormField {field:object(field_id),widget:object(widget_id),annot,page:page_index,rect:mapped,name,kind,value,readonly,editable},
+            widget_dict:widget,raw_rect:(rect.x0 as f32,rect.y0 as f32,rect.x1 as f32,rect.y1 as f32),
+        });
+    }
+    out
+}
+
+fn pdf_name(s:&str)->Vec<u8> {
+    let mut out=vec![b'/'];
+    for &b in s.as_bytes() {
+        let regular=b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b'*');
+        if regular {out.push(b);} else {out.extend_from_slice(format!("#{b:02X}").as_bytes());}
+    }
+    out
+}
+
+fn latin1_char(c:char)->Option<u8> {
+    Some(match c {
+        '\u{20AC}'=>0x80,'\u{201A}'=>0x82,'\u{0192}'=>0x83,'\u{201E}'=>0x84,'\u{2026}'=>0x85,
+        '\u{2020}'=>0x86,'\u{2021}'=>0x87,'\u{02C6}'=>0x88,'\u{2030}'=>0x89,'\u{0160}'=>0x8A,
+        '\u{2039}'=>0x8B,'\u{0152}'=>0x8C,'\u{017D}'=>0x8E,'\u{2018}'=>0x91,'\u{2019}'=>0x92,
+        '\u{201C}'=>0x93,'\u{201D}'=>0x94,'\u{2022}'=>0x95,'\u{2013}'=>0x96,'\u{2014}'=>0x97,
+        '\u{02DC}'=>0x98,'\u{2122}'=>0x99,'\u{0161}'=>0x9A,'\u{203A}'=>0x9B,'\u{0153}'=>0x9C,
+        '\u{017E}'=>0x9E,'\u{0178}'=>0x9F,
+        c if (c as u32)>=0x20&&(c as u32)<=0x7e||(c as u32)>=0xa0&&(c as u32)<=0xff=>c as u8,
+        _=>return None,
+    })
+}
+
+fn latin1_text(s:&str)->Vec<u8> {
+    s.chars().map(|c|latin1_char(c).unwrap_or(b'?')).collect()
+}
+
+fn utf16_hex(s:&str)->Vec<u8> {
+    let mut out=vec![b'<'];
+    for u in s.encode_utf16() {out.extend_from_slice(format!("{u:04X}").as_bytes());}
+    out.push(b'>');out
+}
+
+fn latin1_runs(s:&str)->Vec<(bool,String)> {
+    let mut out:Vec<(bool,String)>=vec![];
+    for c in s.chars() {
+        let unicode=latin1_char(c).is_none();
+        if out.last_mut().is_some_and(|(u,_)|*u==unicode) {out.last_mut().unwrap().1.push(c);}
+        else {out.push((unicode,c.to_string()));}
+    }
+    out
+}
+
+fn pdf_literal(bytes:&[u8])->Vec<u8> {
+    let mut out=vec![b'('];
+    for &b in bytes {
+        match b {
+            b'\\'|b'('|b')'=>{out.push(b'\\');out.push(b);}
+            b'\r'=>out.extend_from_slice(b"\\r"),
+            b'\n'=>out.extend_from_slice(b"\\n"),
+            0..=7|8|11|12|14..=31|127..=255=>out.extend_from_slice(format!("\\{b:03o}").as_bytes()),
+            _=>out.push(b),
+        }
+    }
+    out.push(b')');out
+}
+
+fn form_stream(width:f32,height:f32,content:String)->Option<Vec<u8>> {
+    let body=format!("<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {} {}] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /F2 << /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 5 >> /DW 1000 >>] >> >> >> /Length {} >>\nstream\n{}\nendstream",
+        Pdf::pdf_num(width as f64)?,Pdf::pdf_num(height as f64)?,content.len(),content);
+    Some(body.into_bytes())
+}
+
+fn wrap_form_text(text:&str,password:bool,multiline:bool,width:f32,size:f32)->Vec<String> {
+    let shown=if password {text.chars().map(|_|'*').collect::<String>()} else {text.replace('\r',"\n")};
+    if !multiline {return vec![shown.lines().next().unwrap_or(&shown).to_string()];}
+    let chars_per_line=((width-5.)/(size*0.5)).floor().max(1.) as usize;
+    let mut out=vec![];
+    for line in shown.lines().chain(std::iter::once("")) {
+        if line.is_empty() {out.push(String::new());continue;}
+        let mut rest=line;
+        while rest.chars().count()>chars_per_line {
+            let at=rest.char_indices().nth(chars_per_line).map(|(i,_)|i).unwrap_or(rest.len());
+            out.push(rest[..at].to_string());rest=&rest[at..];
+        }
+        out.push(rest.to_string());
+    }
+    out
+}
+
+fn text_form_appearance(width:f32,height:f32,text:&str,multiline:bool,password:bool,choice:bool)->Option<Vec<u8>> {
+    if !width.is_finite()||!height.is_finite()||width<4.||height<4. {return None;}
+    let size=(height-5.).clamp(6.,12.);
+    let leading=size*1.2;
+    let mut content=format!("q 1 1 1 rg 0 0 {} {} re f 0.55 0.55 0.55 RG 0.8 w 0.4 0.4 {} {} re S 0 0 {} {} re W n ",
+        Pdf::pdf_num(width as f64)?,Pdf::pdf_num(height as f64)?,Pdf::pdf_num(width as f64-0.8)?,Pdf::pdf_num(height as f64-0.8)?,Pdf::pdf_num(width as f64)?,Pdf::pdf_num(height as f64)?);
+    content.push_str(&format!("BT /F1 {} Tf 0 0 0 rg {} TL ",Pdf::pdf_num(size as f64)?,Pdf::pdf_num(leading as f64)?));
+    let lines=wrap_form_text(text,password,multiline,width,size);
+    let max_lines=((height-4.)/leading).floor().max(1.) as usize;
+    let lines:Vec<_>=lines.into_iter().take(if multiline {max_lines} else {1}).collect();
+    let start=if multiline {height-size-2.} else {(height-size)/2.+size*0.25};
+    for (i,line) in lines.iter().enumerate() {
+        if i==0 {content.push_str(&format!("2 {} Td ",Pdf::pdf_num(start as f64)?));} else {content.push_str("T* ");}
+        for (unicode,run) in latin1_runs(line) {
+            content.push_str(&format!("/{} {} Tf ",if unicode {"F2"} else {"F1"},Pdf::pdf_num(size as f64)?));
+            let encoded=if unicode {utf16_hex(&run)} else {pdf_literal(&latin1_text(&run))};
+            content.push_str(std::str::from_utf8(&encoded).ok()?);
+            content.push_str(" Tj ");
+        }
+    }
+    content.push_str("ET ");
+    if choice {
+        let x=width-11.;
+        content.push_str(&format!("0.25 0.25 0.25 rg {} {} m {} {} l {} {} l h f ",Pdf::pdf_num(x as f64)?,Pdf::pdf_num((height/2.+3.) as f64)?,Pdf::pdf_num((x+6.) as f64)?,Pdf::pdf_num((height/2.+3.) as f64)?,Pdf::pdf_num((x+3.) as f64)?,Pdf::pdf_num((height/2.-3.) as f64)?));
+    }
+    content.push('Q');
+    form_stream(width,height,content)
+}
+
+fn button_form_appearance(width:f32,height:f32,radio:bool,on:bool)->Option<Vec<u8>> {
+    if !width.is_finite()||!height.is_finite()||width<4.||height<4. {return None;}
+    let mut content=String::from("q 1 1 1 rg 0.35 0.35 0.35 RG 0.8 w ");
+    if radio {
+        let r=(width.min(height)/2.-1.).max(1.);
+        let cx=width/2.;let cy=height/2.;
+        content.push_str(&format!("{} {} m {} {} {} {} {} {} c {} {} {} {} {} {} c h S ",Pdf::pdf_num((cx+r) as f64)?,Pdf::pdf_num(cy as f64)?,Pdf::pdf_num((cx+r) as f64)?,Pdf::pdf_num((cy+r*0.552) as f64)?,Pdf::pdf_num((cx+r*0.552) as f64)?,Pdf::pdf_num((cy+r) as f64)?,Pdf::pdf_num(cx as f64)?,Pdf::pdf_num((cy+r) as f64)?,Pdf::pdf_num((cx-r*0.552) as f64)?,Pdf::pdf_num((cy+r) as f64)?,Pdf::pdf_num((cx-r) as f64)?,Pdf::pdf_num((cy+r*0.552) as f64)?,Pdf::pdf_num((cx-r) as f64)?,Pdf::pdf_num(cy as f64)?));
+        // The Bezier above is a semicircle approximation; close the circle with a second curve.
+        content.push_str(&format!("{} {} m {} {} {} {} {} {} c {} {} {} {} {} {} c h S ",Pdf::pdf_num((cx-r) as f64)?,Pdf::pdf_num(cy as f64)?,Pdf::pdf_num((cx-r) as f64)?,Pdf::pdf_num((cy-r*0.552) as f64)?,Pdf::pdf_num((cx-r*0.552) as f64)?,Pdf::pdf_num((cy-r) as f64)?,Pdf::pdf_num(cx as f64)?,Pdf::pdf_num((cy-r) as f64)?,Pdf::pdf_num((cx+r*0.552) as f64)?,Pdf::pdf_num((cy-r) as f64)?,Pdf::pdf_num((cx+r) as f64)?,Pdf::pdf_num((cy-r*0.552) as f64)?,Pdf::pdf_num((cx+r) as f64)?,Pdf::pdf_num(cy as f64)?));
+        if on {
+            let ir=(r*0.55).max(1.);
+            content.push_str(&format!("0 0 0 rg {} {} m {} {} {} {} {} {} c {} {} {} {} {} {} c {} {} {} {} {} {} c {} {} {} {} {} {} c h f ",Pdf::pdf_num((cx+ir) as f64)?,Pdf::pdf_num(cy as f64)?,Pdf::pdf_num((cx+ir) as f64)?,Pdf::pdf_num((cy+ir*0.552) as f64)?,Pdf::pdf_num((cx+ir*0.552) as f64)?,Pdf::pdf_num((cy+ir) as f64)?,Pdf::pdf_num(cx as f64)?,Pdf::pdf_num((cy+ir) as f64)?,Pdf::pdf_num((cx-ir*0.552) as f64)?,Pdf::pdf_num((cy+ir) as f64)?,Pdf::pdf_num((cx-ir) as f64)?,Pdf::pdf_num((cy+ir*0.552) as f64)?,Pdf::pdf_num((cx-ir) as f64)?,Pdf::pdf_num(cy as f64)?,Pdf::pdf_num((cx-ir) as f64)?,Pdf::pdf_num((cy-ir*0.552) as f64)?,Pdf::pdf_num((cx-ir*0.552) as f64)?,Pdf::pdf_num((cy-ir) as f64)?,Pdf::pdf_num(cx as f64)?,Pdf::pdf_num((cy-ir) as f64)?,Pdf::pdf_num((cx+ir*0.552) as f64)?,Pdf::pdf_num((cy-ir) as f64)?,Pdf::pdf_num((cx+ir) as f64)?,Pdf::pdf_num((cy-ir*0.552) as f64)?,Pdf::pdf_num((cx+ir) as f64)?,Pdf::pdf_num(cy as f64)?));
+        }
+    } else {
+        content.push_str(&format!("1 1 {} {} re S ",Pdf::pdf_num((width-2.) as f64)?,Pdf::pdf_num((height-2.) as f64)?));
+        if on {content.push_str(&format!("0 0 0 RG 1.4 w {} {} m {} {} l {} {} m {} {} l S ",Pdf::pdf_num((width*0.22) as f64)?,Pdf::pdf_num((height*0.52) as f64)?,Pdf::pdf_num((width*0.43) as f64)?,Pdf::pdf_num((height*0.28) as f64)?,Pdf::pdf_num((width*0.43) as f64)?,Pdf::pdf_num((height*0.28) as f64)?,Pdf::pdf_num((width*0.80) as f64)?,Pdf::pdf_num((height*0.74) as f64)?));}
+    }
+    content.push('Q');
+    form_stream(width,height,content)
+}
+
+fn ap_has_states(d:&Dict<'_>,export:&str)->bool {
+    d.get::<Dict>(keys::AP)
+        .and_then(|ap|ap.get::<Dict>(keys::N))
+        .is_some_and(|n|n.contains_key(export.as_bytes())&&n.contains_key(b"Off"))
+}
+
+fn rewrite_dict(d:&Dict<'_>,changes:&std::collections::BTreeMap<Vec<u8>,Option<Vec<u8>>>)->Option<Vec<u8>> {
+    let mut out:Vec<u8>=b"<< ".to_vec();
+    let mut written=std::collections::HashSet::new();
+    for (key,value) in d.entries() {
+        let kb=key.as_ref().to_vec();
+        if let Some(change)=changes.get(&kb) {
+            written.insert(kb.clone());
+            if let Some(new)=change {
+                out.push(b'/');out.extend_from_slice(key.as_ref());out.push(b' ');
+                out.extend_from_slice(new);out.push(b' ');
+            }
+        } else {
+            out.push(b'/');out.extend_from_slice(key.as_ref());out.push(b' ');
+            Pdf::maybe_ref(&mut out,&value)?;out.push(b' ');
+        }
+    }
+    for (key,value) in changes {
+        if written.contains(key) {continue;}
+        if let Some(new)=value {
+            out.push(b'/');out.extend_from_slice(key);out.push(b' ');
+            out.extend_from_slice(new);out.push(b' ');
+        }
+    }
+    out.extend_from_slice(b">>");Some(out)
+}
+
 /// The edits [`Pdf::update`] appends to a file, one entry per touched page.
 /// `quads` are rendered-space rects (see [`Anno`]), `rotate` is the new
 /// absolute /Rotate in degrees.
@@ -455,6 +834,13 @@ impl Pdf {
             Rotation::Flipped => 180,
             Rotation::FlippedHorizontal => 270,
         }
+    }
+
+    /// Supported fillable form widgets of page `ix`, in rendered page points.
+    /// Unsupported field types are omitted and keep their static native appearance.
+    pub fn forms(&self, ix: usize) -> Vec<FormField> {
+        let Ok(doc)=Doc::new(self.bytes.clone()) else {return vec![]};
+        parse_form_page(&doc,ix).into_iter().map(|f|f.public).collect()
     }
 
     /// Supported editable annotations of page `ix`, in rendered page points.
@@ -674,6 +1060,13 @@ impl Pdf {
     /// indirect object) or a value cannot be re-serialized — the caller
     /// keeps the file unchanged then.
     pub fn update(&self, edits: &[(usize, PageEdit)], deleted: &std::collections::HashSet<usize>) -> Option<Vec<u8>> {
+        self.update_with_forms(edits,deleted,&[])
+    }
+
+    /// `update` plus pending interactive-form values. Form objects are
+    /// rewritten as incremental overrides; unsupported direct objects or a
+    /// value outside the field's shape reject the whole write.
+    pub fn update_with_forms(&self, edits: &[(usize, PageEdit)], deleted: &std::collections::HashSet<usize>, form_edits:&[FormEdit]) -> Option<Vec<u8>> {
         let doc = Doc::new(self.bytes.clone()).ok()?;
         let mut edit_pages=std::collections::HashSet::new();
         if deleted.iter().any(|&i|i>=doc.pages().len()) || edits.iter().any(|(i,_)|*i>=doc.pages().len() || !edit_pages.insert(*i)) {return None;}
@@ -749,6 +1142,95 @@ impl Pdf {
                 bodies.push((id.obj_number, id.gen_number, body));
             }
         }
+        if !form_edits.is_empty() {
+            let mut all=vec![];
+            for ix in 0..doc.pages().iter().count() {all.extend(parse_form_page(&doc,ix));}
+            let mut once=std::collections::HashSet::new();
+            let mut rewrites:std::collections::BTreeMap<(u32,i32),std::collections::BTreeMap<Vec<u8>,Option<Vec<u8>>>>=Default::default();
+            for edit in form_edits {
+                if !once.insert(edit.field) {return None;}
+                let target=all.iter().find(|f|f.public.field==edit.field&&f.public.widget==edit.widget)?;
+                if target.public.readonly||!target.public.editable||!edit.field.valid()||!edit.widget.valid() {return None;}
+                let group:Vec<_>=all.iter().filter(|f|f.public.field==edit.field).collect();
+                let mut queue=|id:FormId,key:&[u8],value:Vec<u8>| {
+                    rewrites.entry((id.obj,id.generation)).or_default().insert(key.to_vec(),Some(value));
+                };
+                match (&target.public.kind,&edit.value) {
+                    (FormKind::Text {multiline,password,max_len},FormValue::Text(value))=>{
+                        if max_len.is_some_and(|n|value.chars().count()>n)||value.encode_utf16().count()*2>MAX_PDF_STRING {return None;}
+                        queue(edit.field,b"V",Self::pdf_text(value));
+                        for f in group {
+                            if !f.public.widget.valid() {return None;}
+                            let w=(f.raw_rect.2-f.raw_rect.0).abs();let h=(f.raw_rect.3-f.raw_rect.1).abs();
+                            let ap=alloc();
+                            bodies.push((ap,0,text_form_appearance(w,h,value,*multiline,*password,false)?));
+                            queue(f.public.widget,b"AP",format!("<< /N {ap} 0 R >>").into_bytes());
+                        }
+                    }
+                    (FormKind::Choice {options,combo,editable},FormValue::Choice(value))=>{
+                        if !editable&&!options.iter().any(|o|o.export==*value)&&!value.is_empty() {return None;}
+                        if value.encode_utf16().count()*2>MAX_PDF_STRING {return None;}
+                        queue(edit.field,b"V",Self::pdf_text(value));
+                        let label=options.iter().find(|o|o.export==*value).map(|o|o.label.as_str()).unwrap_or(value);
+                        for f in group {
+                            if !f.public.widget.valid() {return None;}
+                            let w=(f.raw_rect.2-f.raw_rect.0).abs();let h=(f.raw_rect.3-f.raw_rect.1).abs();
+                            let ap=alloc();
+                            bodies.push((ap,0,text_form_appearance(w,h,label,false,false,*combo)?));
+                            queue(f.public.widget,b"AP",format!("<< /N {ap} 0 R >>").into_bytes());
+                        }
+                    }
+                    (FormKind::Checkbox {export},FormValue::Checked(checked))=>{
+                        let state=if *checked {export.as_str()} else {"Off"};
+                        queue(edit.field,b"V",pdf_name(state));
+                        for f in group {
+                            if !f.public.widget.valid() {return None;}
+                            queue(f.public.widget,b"AS",pdf_name(state));
+                            if !ap_has_states(&f.widget_dict,export) {
+                                let w=(f.raw_rect.2-f.raw_rect.0).abs();let h=(f.raw_rect.3-f.raw_rect.1).abs();
+                                let on=alloc();let off=alloc();
+                                bodies.push((on,0,button_form_appearance(w,h,false,true)?));
+                                bodies.push((off,0,button_form_appearance(w,h,false,false)?));
+                                let name=String::from_utf8(pdf_name(export)).ok()?;
+                                queue(f.public.widget,b"AP",format!("<< /N << {name} {on} 0 R /Off {off} 0 R >> >>").into_bytes());
+                            }
+                        }
+                    }
+                    (FormKind::Radio {export},FormValue::Selected(selected))=>{
+                        if selected!=export||!group.iter().any(|f|matches!(&f.public.kind,FormKind::Radio {export} if export==selected)) {return None;}
+                        queue(edit.field,b"V",pdf_name(selected));
+                        for f in group {
+                            let FormKind::Radio {export:widget_export}=&f.public.kind else {return None};
+                            if !f.public.widget.valid() {return None;}
+                            let on=widget_export==selected;
+                            queue(f.public.widget,b"AS",pdf_name(if on {widget_export} else {"Off"}));
+                            if !ap_has_states(&f.widget_dict,widget_export) {
+                                let w=(f.raw_rect.2-f.raw_rect.0).abs();let h=(f.raw_rect.3-f.raw_rect.1).abs();
+                                let yes=alloc();let off=alloc();
+                                bodies.push((yes,0,button_form_appearance(w,h,true,true)?));
+                                bodies.push((off,0,button_form_appearance(w,h,true,false)?));
+                                let name=String::from_utf8(pdf_name(widget_export)).ok()?;
+                                queue(f.public.widget,b"AP",format!("<< /N << {name} {yes} 0 R /Off {off} 0 R >> >>").into_bytes());
+                            }
+                        }
+                    }
+                    _=>return None,
+                }
+            }
+            // conforming viewers may regenerate richer Unicode appearances;
+            // the generated streams above keep the file visually usable even
+            // when they do not.
+            let root=doc.xref().root_id();
+            if let Some(catalog)=doc.xref().get::<Dict>(root) && let Some(r)=catalog.get_ref(keys::ACRO_FORM) {
+                let id=ObjectIdentifier::from(r);
+                rewrites.entry((id.obj_number,id.gen_number)).or_default().insert(b"NeedAppearances".to_vec(),Some(b"true".to_vec()));
+            }
+            for ((obj,generation),changes) in rewrites {
+                let id=ObjectIdentifier::new(obj,generation);
+                let d=doc.xref().get::<Dict>(id)?;
+                bodies.push((obj,generation,rewrite_dict(&d,&changes)?));
+            }
+        }
         Some(Self::extend(&self.bytes, &doc, size, &bodies))
     }
 
@@ -768,6 +1250,10 @@ impl Pdf {
         entries.dedup_by_key(|e| (e.0, e.1));
         let xref = out.len() as u64;
         out.extend_from_slice(b"xref\n");
+        // Object zero is always free; starting the incremental table there
+        // keeps zero-indexed readers from warning while the following
+        // subsections carry only the objects this update touches.
+        out.extend_from_slice(b"0 1\n0000000000 65535 f \n");
         let mut i = 0;
         while i < entries.len() {
             let start = entries[i].0;
@@ -1464,6 +1950,78 @@ mod tests {
         assert_eq!(bm.rgba.len(), (bm.width * bm.height * 4) as usize);
         // Something besides the white background got drawn.
         assert!(bm.rgba.chunks(4).any(|p| p[0] < 200));
+    }
+
+    fn form_fixture()->Vec<u8> {
+        let stream="<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 10 10] /Length 2 >>\nstream\nq\n\nendstream";
+        pdf_objects(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Annots [7 0 R 8 0 R 9 0 R 10 0 R 11 0 R] >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Length 0 >>\nstream\n\nendstream",
+            "<< /Fields [12 0 R 13 0 R 14 0 R 15 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [20 150 150 170] /Parent 12 0 R >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [20 120 34 134] /Parent 13 0 R >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [20 90 34 104] /Parent 14 0 R /AP << /N << /A 16 0 R /Off 17 0 R >> >> >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [50 90 64 104] /Parent 14 0 R /AP << /N << /B 18 0 R /Off 17 0 R >> >> >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [20 40 150 62] /Parent 15 0 R >>",
+            "<< /FT /Tx /T (name) /V (Alice) /MaxLen 20 >>",
+            "<< /FT /Btn /T (agree) /V /Off >>",
+            "<< /FT /Btn /Ff 49152 /T (choose) /V /A >>",
+            "<< /FT /Ch /Ff 131072 /T (city) /V (bj) /Opt [[(bj) (Beijing)] [(sh) (Shanghai)]] >>",
+            stream,stream,stream,
+        ])
+    }
+
+    #[test]
+    fn form_fields_parse_and_round_trip_values() {
+        let pdf=Pdf::open(form_fixture()).unwrap();
+        let forms=pdf.forms(0);
+        assert_eq!(forms.len(),5);
+        let text=forms.iter().find(|f|f.name=="name").unwrap();
+        assert!(matches!(&text.kind,FormKind::Text {multiline:false,password:false,max_len:Some(20)}));
+        assert_eq!(text.value,FormValue::Text("Alice".into()));
+        assert!(text.editable&&!text.readonly);
+        let check=forms.iter().find(|f|f.name=="agree").unwrap();
+        assert_eq!(check.value,FormValue::Checked(false));
+        let radios:Vec<_>=forms.iter().filter(|f|f.name=="choose").collect();
+        assert_eq!(radios.len(),2);
+        assert!(radios.iter().any(|f|matches!(&f.kind,FormKind::Radio {export} if export=="A")));
+        assert!(radios.iter().any(|f|matches!(&f.kind,FormKind::Radio {export} if export=="B")));
+        let choice=forms.iter().find(|f|f.name=="city").unwrap();
+        assert_eq!(choice.value,FormValue::Choice("bj".into()));
+        let empty=Default::default();
+        let edits=[
+            FormEdit {field:text.field,widget:text.widget,value:FormValue::Text("Bob é张三".into())},
+            FormEdit {field:check.field,widget:check.widget,value:FormValue::Checked(true)},
+            FormEdit {field:radios[1].field,widget:radios[1].widget,value:FormValue::Selected("B".into())},
+            FormEdit {field:choice.field,widget:choice.widget,value:FormValue::Choice("sh".into())},
+        ];
+        let out=pdf.update_with_forms(&[],&empty,&edits).unwrap();
+        let again=Pdf::open(out).unwrap();
+        let forms=again.forms(0);
+        assert_eq!(forms.iter().find(|f|f.name=="name").unwrap().value,FormValue::Text("Bob é张三".into()));
+        assert_eq!(forms.iter().find(|f|f.name=="agree").unwrap().value,FormValue::Checked(true));
+        assert!(forms.iter().filter(|f|f.name=="choose").all(|f|f.value==FormValue::Selected("B".into())));
+        assert_eq!(forms.iter().find(|f|f.name=="city").unwrap().value,FormValue::Choice("sh".into()));
+        assert!(again.render(0,1.).is_some());
+        let raw=again.bytes();
+        assert!(raw.windows(b"/NeedAppearances true".len()).any(|w|w==b"/NeedAppearances true"));
+        assert!(raw.windows(b"/AS /B".len()).any(|w|w==b"/AS /B"));
+        assert!(raw.windows(b"<5F204E09>".len()).any(|w|w==b"<5F204E09>"));
+        assert!(!raw.windows(b"(??".len()).any(|w|w==b"(??"));
+    }
+
+    #[test]
+    fn form_edits_reject_invalid_values_and_direct_objects() {
+        let pdf=Pdf::open(form_fixture()).unwrap();
+        let forms=pdf.forms(0);
+        let text=forms.iter().find(|f|f.name=="name").unwrap();
+        assert!(pdf.update_with_forms(&[],&Default::default(),&[FormEdit {field:text.field,widget:text.widget,value:FormValue::Checked(true)}]).is_none());
+        assert!(pdf.update_with_forms(&[],&Default::default(),&[FormEdit {field:text.field,widget:text.widget,value:FormValue::Text("this is definitely far too long".into())}]).is_none());
+        let choice=forms.iter().find(|f|f.name=="city").unwrap();
+        assert!(pdf.update_with_forms(&[],&Default::default(),&[FormEdit {field:choice.field,widget:choice.widget,value:FormValue::Choice("missing".into())}]).is_none());
     }
 
     #[test]
