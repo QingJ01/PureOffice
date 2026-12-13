@@ -2826,8 +2826,14 @@ impl EntityInputHandler for WriterView {
         if start > end { return None; }
         let hits = self.line_hits.borrow();
         let lines: Vec<_> = hits.iter().filter(|h| h.block == id).collect();
-        let hit = lines.iter().copied().rfind(|h| start >= h.start && start <= h.end)
-            .or_else(|| lines.last().copied())?;
+        // Visual lines share the wrap boundary byte: an empty insertion point is the
+        // end of the preceding line, while a non-empty marked range starts where its glyph is painted.
+        let contains = |h: &&render::LineHit| start >= h.start && start <= h.end;
+        let hit = if start == end {
+            lines.iter().copied().find(contains)
+        } else {
+            lines.iter().copied().rfind(contains)
+        }.or_else(|| lines.last().copied())?;
         let line_end = end.min(hit.end);
         let x0 = hit.bounds.left() + hit.x_at(start.clamp(hit.start, hit.end));
         let x1 = hit.bounds.left() + hit.x_at(line_end.clamp(hit.start, hit.end));
@@ -3401,15 +3407,17 @@ mod ime_tests {
         cx.simulate_resize(size(px(600.),px(600.)));
         cx.update(|window,app|window.draw(app).clear());
         cx.update(|window,app|view.update(app,|view,cx|{
-            let (start,second_top,active_point,foreign_point)={
+            let (start,first_top,second_top,active_point,foreign_point)={
                 let hits=view.line_hits.borrow();
                 let lines:Vec<_>=hits.iter().filter(|h|h.block==wrapped_id).cloned().collect();
                 let ix=(0..lines.len().saturating_sub(1)).find(|&i|lines[i].end==lines[i+1].start).expect("wrapped text must share a byte offset at a visual line break");
                 let second=lines[ix+1].clone();
                 let other=hits.iter().find(|h|h.block==other_id).cloned().expect("other paragraph must be painted");
-                (second.start,second.bounds.top(),point(second.bounds.left()+px(2.),second.bounds.top()+px(2.)),point(other.bounds.left()+px(2.),other.bounds.top()+px(2.)))
+                (second.start,lines[ix].bounds.top(),second.bounds.top(),point(second.bounds.left()+px(2.),second.bounds.top()+px(2.)),point(other.bounds.left()+px(2.),other.bounds.top()+px(2.)))
             };
             view.core.sel=Selection::caret(Pos::new(wrapped_id,start));
+            let empty=EntityInputHandler::bounds_for_range(view,start..start,Bounds::default(),window,cx).unwrap();
+            assert_eq!(empty.top(),first_top,"an empty insertion point at a wrap boundary keeps the preceding line");
             let bounds=EntityInputHandler::bounds_for_range(view,start..(start+1),Bounds::default(),window,cx).unwrap();
             assert_eq!(bounds.top(),second_top,"a marked range starting at a wrap boundary must anchor to the next visual line");
             assert!(EntityInputHandler::character_index_for_point(view,active_point,window,cx).is_some(),"a point in the active paragraph must still resolve");
