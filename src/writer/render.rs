@@ -9,7 +9,7 @@ use super::{WriterView, equations, images};
 use crate::editor::text::{build_runs, TextSpec};
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
-use crate::model::{Block, BlockId, BlockKind, RichText, Run};
+use crate::model::{Block, BlockId, BlockKind, InlineImage, RichText, Run};
 use crate::theme::{self, Theme, craft};
 use gpui::{prelude::FluentBuilder, *};
 
@@ -201,12 +201,20 @@ fn line_segments(block: &Block, line: &Line, style: &RunStyle, zoom: f32) -> Vec
 enum PaintedSeg {
     Text(ShapedLine),
     Eq(usize),
+    Img(usize),
+}
+
+enum PieceObj {
+    Eq(String, u32),
+    Img(InlineImage),
 }
 
 struct Painted {
     segs: Vec<(Pixels, PaintedSeg, usize)>,
     /// The line's equations in x order (`geom.ix` is the line-rel offset).
     eqs: Vec<Rc<equations::EqGeom>>,
+    /// The line's inline images in x order (`ix` is the line-rel offset).
+    imgs: Vec<images::InlineImgGeom>,
     total_w: Pixels,
     selection: Option<(usize, usize)>,
     caret: Option<usize>,
@@ -276,17 +284,23 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
     if justify {
         raw = justify_pieces(raw);
     }
-    // Split each segment at inline objects: equations become their own
-    // piece, note markers (task-30) become a superscript label piece.
-    let mut pieces: Vec<(Seg, Option<(String, u32)>)> = vec![];
+    // Split each segment at inline objects: equations/images become their own
+    // pieces, note markers (task-30) become a superscript label piece.
+    let mut pieces: Vec<(Seg, Option<PieceObj>)> = vec![];
     {
+        enum SplitObj {
+            Eq(String),
+            Img(InlineImage),
+            Note(String),
+        }
         let mut no = view.eq_nos.get(&block.id).copied().unwrap_or(0);
         let mut foot_no = view.note_nos.get(&block.id).copied().unwrap_or(1);
         for seg in raw {
-            // (rel ix in seg.rich, eq src | note label) — byte order.
-            let mut objs: Vec<(usize, Result<String, String>)> = equations::eq_spans(&seg.rich).into_iter().map(|(ix, src)| (ix, Ok(src))).collect();
+            // (rel ix in seg.rich, object) — byte order.
+            let mut objs: Vec<(usize, SplitObj)> = equations::eq_spans(&seg.rich).into_iter().map(|(ix, src)| (ix, SplitObj::Eq(src))).collect();
+            objs.extend(images::inline_spans(&seg.rich).into_iter().map(|(ix, image)| (ix, SplitObj::Img(image))));
             for (ix, end, _) in crate::writer::notes::note_spans(&seg.rich) {
-                objs.push((ix, Err(crate::writer::notes::label(end, foot_no))));
+                objs.push((ix, SplitObj::Note(crate::writer::notes::label(end, foot_no))));
                 if !end {
                     foot_no += 1;
                 }
@@ -304,13 +318,17 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                     pieces.push((Seg { rel_start: cur, rel_end: seg.rel_start + ix, size: seg.size, vert: seg.vert, rich }, None));
                 }
                 match obj {
-                    Ok(src) => {
+                    SplitObj::Eq(src) => {
                         let rich = slice_rich(&seg.rich, ix..ix + cl);
                         let count = crate::editor::math::numbers_in(&src);
-                        pieces.push((Seg { rel_start: seg.rel_start + ix, rel_end: seg.rel_start + ix + cl, size: seg.size, vert: seg.vert, rich }, Some((src, no))));
+                        pieces.push((Seg { rel_start: seg.rel_start + ix, rel_end: seg.rel_start + ix + cl, size: seg.size, vert: seg.vert, rich }, Some(PieceObj::Eq(src, no))));
                         no += count;
                     }
-                    Err(label) => {
+                    SplitObj::Img(image) => {
+                        let rich = slice_rich(&seg.rich, ix..ix + cl);
+                        pieces.push((Seg { rel_start: seg.rel_start + ix, rel_end: seg.rel_start + ix + cl, size: seg.size, vert: seg.vert, rich }, Some(PieceObj::Img(image))));
+                    }
+                    SplitObj::Note(label) => {
                         // Superscript marker shaped as text in place of the
                         // U+FFFC (same paint path as the cell notes).
                         let mut m = seg.rich.marks_at(ix);
@@ -329,7 +347,7 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
             }
         }
     }
-    let segments: Vec<(Seg, Option<(String, u32)>, TextSpec, SharedString, Vec<TextRun>)> = pieces
+    let segments: Vec<(Seg, Option<PieceObj>, TextSpec, SharedString, Vec<TextRun>)> = pieces
         .into_iter()
         .map(|(seg, eq)| {
             let spec = spec_for(&RunStyle { size: seg.size / zoom.max(0.01), ..style }, zoom);
@@ -365,16 +383,27 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
             let row_w = (f32::from(bounds.size.width) - f32::from(extra)).max(8.);
             let mut shaped_segs = vec![];
             let mut eqs: Vec<Rc<equations::EqGeom>> = vec![];
+            let mut imgs: Vec<images::InlineImgGeom> = vec![];
             let mut x = px(0.);
-            for (seg, eq, spec, text, runs) in &segments {
-                if let Some((src, no)) = eq {
-                    // The formula's advance: hit-testing sees a 3-byte run so
-                    // a click lands at its start or end.
-                    let geom = Rc::new(equations::eq_geom(seg.rel_start, src, crate::editor::math::FONT_PX * zoom, row_w, spec.color, *no, window));
-                    let adv = px(geom.adv);
-                    shaped_segs.push((x, PaintedSeg::Eq(eqs.len()), seg.rel_start));
-                    x += adv;
-                    eqs.push(geom);
+            for (seg, obj, spec, text, runs) in &segments {
+                if let Some(obj) = obj {
+                    match obj {
+                        PieceObj::Eq(src, no) => {
+                            // The formula's advance: hit-testing sees a 3-byte run so
+                            // a click lands at its start or end.
+                            let geom = Rc::new(equations::eq_geom(seg.rel_start, src, crate::editor::math::FONT_PX * zoom, row_w, spec.color, *no, window));
+                            let adv = px(geom.adv);
+                            shaped_segs.push((x, PaintedSeg::Eq(eqs.len()), seg.rel_start));
+                            x += adv;
+                            eqs.push(geom);
+                        }
+                        PieceObj::Img(image) => {
+                            let geom = images::inline_geom(seg.rel_start, image, row_w / zoom.max(0.01), zoom);
+                            shaped_segs.push((x, PaintedSeg::Img(imgs.len()), seg.rel_start));
+                            x += px(geom.adv);
+                            imgs.push(geom);
+                        }
+                    }
                     continue;
                 }
                 let shaped = window.text_system().shape_line(text.clone(), px(spec.size), runs, None);
@@ -389,26 +418,29 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                 let n = shaped_segs.len();
                 for i in 0..n {
                     shaped_segs[i].0 = cx0;
-                    let w=match &shaped_segs[i].1 {PaintedSeg::Text(s)=>s.width,PaintedSeg::Eq(j)=>px(eqs[*j].adv)};
+                    let w=match &shaped_segs[i].1 {PaintedSeg::Text(s)=>s.width,PaintedSeg::Eq(j)=>px(eqs[*j].adv),PaintedSeg::Img(j)=>px(imgs[*j].adv)};
                     cx0 += w + if i + 1 < n { gap } else { px(0.) };
                 }
                 total_w = px(row_w);
             }
             let pilcrow = pilcrow_runs.as_ref().map(|runs| window.text_system().shape_line("\u{b6}".into(), px(11. * zoom), runs, None));
-            let mut stops=vec![];for ((seg,..),(x,shaped,_)) in segments.iter().zip(&shaped_segs) {let local=match shaped {PaintedSeg::Text(s)=>caret_stops(&source_text[seg.rel_start..seg.rel_end],&s.text,s.width,|i|s.x_for_index(i)),PaintedSeg::Eq(j)=>vec![(0,px(0.)),(seg.rel_end-seg.rel_start,px(eqs[*j].adv))]};for (off,pos) in local {stops.push((seg.rel_start+off,*x+pos));}}stops.dedup_by_key(|(i,_)|*i);
+            let mut stops=vec![];for ((seg,..),(x,shaped,_)) in segments.iter().zip(&shaped_segs) {let local=match shaped {PaintedSeg::Text(s)=>caret_stops(&source_text[seg.rel_start..seg.rel_end],&s.text,s.width,|i|s.x_for_index(i)),PaintedSeg::Eq(j)=>vec![(0,px(0.)),(seg.rel_end-seg.rel_start,px(eqs[*j].adv))],PaintedSeg::Img(j)=>vec![(0,px(0.)),(seg.rel_end-seg.rel_start,px(imgs[*j].adv))]};for (off,pos) in local {stops.push((seg.rel_start+off,*x+pos));}}stops.dedup_by_key(|(i,_)|*i);
             let geometry=LineHit {block:block_id,start,end:line_end,bounds,dx:line_dx(align,bounds.size.width,total_w,extra),stops};hit.borrow_mut().push(geometry.clone());
-            Painted { segs: shaped_segs, eqs, total_w, selection, caret, pilcrow,hit:geometry }
+            Painted { segs: shaped_segs, eqs, imgs, total_w, selection, caret, pilcrow,hit:geometry }
         },
         move |bounds, painted, window, cx| {
             let dx=painted.hit.dx;
-            let (_,baseline)=layout::line_box(f32::from(lh),painted.segs.iter().enumerate().filter_map(|(i,(_,seg,_))|if let PaintedSeg::Text(s)=seg {Some((f32::from(s.ascent),f32::from(s.descent),layout::vert_offset(verts.get(i).copied().flatten(),sizes.get(i).copied().unwrap_or(style.size*zoom))))} else {None}));
+            let (_,mut baseline)=layout::line_box(f32::from(lh),painted.segs.iter().enumerate().filter_map(|(i,(_,seg,_))|if let PaintedSeg::Text(s)=seg {Some((f32::from(s.ascent),f32::from(s.descent),layout::vert_offset(verts.get(i).copied().flatten(),sizes.get(i).copied().unwrap_or(style.size*zoom))))} else {None}));
+            for (_,seg,_) in &painted.segs {
+                if let PaintedSeg::Img(j)=seg && let Some(geom)=painted.imgs.get(*j) { baseline=baseline.max(geom.h); }
+            }
             for (i,(x,seg,_)) in painted.segs.iter().enumerate() {let PaintedSeg::Text(s)=seg else {continue};let dy=layout::vert_offset(verts.get(i).copied().flatten(),sizes.get(i).copied().unwrap_or(style.size*zoom));let origin=point(bounds.left()+dx+*x,bounds.top()+px(baseline+dy)-s.ascent);for (rect,color) in highlight_rects(&backgrounds[i],origin,s.ascent+s.descent,|offset|s.x_for_index(offset)) {window.paint_quad(fill(rect,color));}}
             // Equations show their own selected background instead
             // (`.equation-leaf ::selection` is transparent).
             if let Some((a, b)) = painted.selection {
                 let mut parts = vec![];
                 let mut cur = a;
-                let mut ixs: Vec<usize> = painted.eqs.iter().map(|g| g.ix).collect();
+                let mut ixs: Vec<usize> = painted.eqs.iter().map(|g| g.ix).chain(painted.imgs.iter().map(|g| g.ix)).collect();
                 ixs.sort_unstable();
                 for ix in ixs.iter().filter(|ix| a <= **ix && **ix < b) {
                     if cur < *ix {
@@ -453,6 +485,20 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                 let mid = point(bounds.left() + dx + *x, base - px(0.375 * fs));
                 let selected = painted.selection.is_some_and(|(a, b)| a <= *start && *start + 3 <= b);
                 equations::paint_eq(geom, mid, selected, window, cx);
+            }
+            for (x, seg, _start) in &painted.segs {
+                let PaintedSeg::Img(j) = seg else { continue };
+                let Some(geom) = painted.imgs.get(*j) else { continue };
+                let base = bounds.top() + px(baseline);
+                let outer = Bounds::new(point(bounds.left() + dx + *x, base - px(geom.h)), size(px(geom.w.max(1.)), px(geom.h.max(1.))));
+                if let Some(image) = &geom.image {
+                    window.paint_layer(outer, |window| {
+                        let full = Bounds::new(point(outer.left() - px(geom.crop[0] * geom.full_w), outer.top() - px(geom.crop[1] * geom.full_h)), size(px(geom.full_w.max(1.)), px(geom.full_h.max(1.))));
+                        let _ = window.paint_image(full, Corners::all(px(0.)), image.clone(), 0, false);
+                    });
+                } else {
+                    window.paint_quad(fill(outer, theme::c(craft::N100)));
+                }
             }
             if marks {
                 let mark = Theme::text_caption();
@@ -1061,7 +1107,7 @@ mod tests {
     #[test]
     fn inline_hit_end_and_midpoints_share_painted_caret_selection_positions() {
         use super::*;use crate::model::{Marks,Vert};let mut rt=RichText::default();rt.push("WRITER-RED-544",Marks {size:Some(40.),..Default::default()});let block=Block::new(BlockKind::Text,rt);let line=Line {start:0,end:block.text.len(),h:70.};
-        for zoom in [1.,2.] {for align in [crate::model::Align::Left,crate::model::Align::Center,crate::model::Align::Right] {let hit=measured_hit(&block,&line,zoom,align);let origin=hit.bounds.left();let end=hit.x_at(line.end);let before=hit.x_at(line.end-1);assert_eq!(hit.offset_at(origin+end+px(8.*zoom)),line.end);let anchor=hit.offset_at(origin+before+(end-before)*0.95);assert_eq!(anchor,line.end);assert_eq!(hit.offset_at(origin+before+(end-before)*0.1),line.end-1);assert_eq!(hit.offset_at(origin+hit.x_at(0)-px(8.)),0);for pair in hit.stops.windows(2) {let mid=origin+hit.dx+(pair[0].1+pair[1].1)/2.;assert_eq!(hit.offset_at(mid-px(0.1)),pair[0].0);assert_eq!(hit.offset_at(mid+px(0.1)),pair[1].0);}let mut head=anchor;for _ in 0..3 {head=crate::editor::core::prev_grapheme(&block.text.text,head);}assert_eq!(&block.text.text[head..anchor],"544");let p=Painted {segs:vec![],eqs:vec![],total_w:end,selection:Some((line.end-3,line.end)),caret:Some(line.end),pilcrow:None,hit:hit.clone()};assert_eq!(x_for_rel(&p,line.end)+hit.dx,end);assert_eq!(x_for_rel(&p,line.end)-x_for_rel(&p,line.end-3),hit.x_at(line.end)-hit.x_at(line.end-3));}}
+        for zoom in [1.,2.] {for align in [crate::model::Align::Left,crate::model::Align::Center,crate::model::Align::Right] {let hit=measured_hit(&block,&line,zoom,align);let origin=hit.bounds.left();let end=hit.x_at(line.end);let before=hit.x_at(line.end-1);assert_eq!(hit.offset_at(origin+end+px(8.*zoom)),line.end);let anchor=hit.offset_at(origin+before+(end-before)*0.95);assert_eq!(anchor,line.end);assert_eq!(hit.offset_at(origin+before+(end-before)*0.1),line.end-1);assert_eq!(hit.offset_at(origin+hit.x_at(0)-px(8.)),0);for pair in hit.stops.windows(2) {let mid=origin+hit.dx+(pair[0].1+pair[1].1)/2.;assert_eq!(hit.offset_at(mid-px(0.1)),pair[0].0);assert_eq!(hit.offset_at(mid+px(0.1)),pair[1].0);}let mut head=anchor;for _ in 0..3 {head=crate::editor::core::prev_grapheme(&block.text.text,head);}assert_eq!(&block.text.text[head..anchor],"544");let p=Painted {segs:vec![],eqs:vec![],imgs:vec![],total_w:end,selection:Some((line.end-3,line.end)),caret:Some(line.end),pilcrow:None,hit:hit.clone()};assert_eq!(x_for_rel(&p,line.end)+hit.dx,end);assert_eq!(x_for_rel(&p,line.end)-x_for_rel(&p,line.end-3),hit.x_at(line.end)-hit.x_at(line.end-3));}}
         let mut rt=RichText::default();rt.push("prefix ",Marks::default());rt.push("中e\u{301}",Marks {size:Some(40.),..Default::default()});rt.push("2",Marks {size:Some(14.),vert:Some(Vert::Superscript),..Default::default()});let b=Block::new(BlockKind::Text,rt);let line=Line {start:7,end:b.text.len(),h:80.};for zoom in [1.,2.] {let h=measured_hit(&b,&line,zoom,crate::model::Align::Left);for &(i,_) in &h.stops {let off=line.start+i;assert!(b.text.text.is_char_boundary(off));assert_ne!(off,11);assert_eq!(h.offset_at(h.bounds.left()+h.x_at(off)),off);}assert_eq!(h.offset_at(h.bounds.right()+px(100.)),line.end);}
     }
 

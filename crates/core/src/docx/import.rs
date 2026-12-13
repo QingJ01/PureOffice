@@ -2857,7 +2857,8 @@ struct Para {
     baked: bool,
     /// Contains a page break run.
     page_break: bool,
-    /// Runs carried an image (drawing); emitted as its own block.
+    /// Image runs that become blocks; mixed-content `wp:inline` images stay
+    /// as U+FFFC inline objects in `text` instead.
     images: Vec<ImageSpec>,
     section_break: bool,
     /// 文本框 runs (task-35): each becomes its own TextBox block.
@@ -2879,6 +2880,9 @@ struct ImageSpec {
     crop: Option<[f32; 4]>,
     /// `wp:anchor`'s wrap mode; None = `wp:inline` (嵌入型).
     wrap: Option<crate::model::ImageWrap>,
+    /// The drawing really used `wp:inline` (not merely a test fixture's bare
+    /// `w:drawing`, which legacy import treated as a block image).
+    inline: bool,
 }
 
 enum Item {
@@ -3051,9 +3055,19 @@ impl Imp<'_> {
         let mut segs: Vec<Seg> = vec![];
         let mut fld: Option<Field> = None;
         self.walk(&p.children, None, &mut segs, &mut fld);
+        let image_count = segs.iter().filter(|s| matches!(s, Seg::Img(_))).count();
+        let mixed_images = image_count > 1 || segs.iter().any(|s| match s {
+            Seg::T(t, _) => !t.is_empty(),
+            Seg::TBox(_, _) | Seg::PageBreak => true,
+            Seg::Img(_) => false,
+        });
         for s in segs {
             match s {
                 Seg::T(t, m) => out.text.push(&t, m),
+                Seg::Img(i) if i.inline && mixed_images => {
+                    let image = self.inline_image(i);
+                    out.text.push("\u{fffc}", Marks { inline: Some(image), ..Default::default() });
+                }
                 Seg::Img(i) => out.images.push(i),
                 Seg::TBox(tb, body) => out.textboxes.push((tb, body)),
                 Seg::PageBreak => out.page_break = true,
@@ -3362,7 +3376,7 @@ impl Imp<'_> {
                 Square // wrapSquare + Word's "square" default.
             }
         });
-        Some(ImageSpec { src: target, external, cx: (cx as u32), cy: (cy as u32), crop, wrap })
+        Some(ImageSpec { src: target, external, cx: (cx as u32), cy: (cy as u32), crop, wrap, inline: d.find("wp:inline").is_some() })
     }
 
     /// 文本框/形状 (task-35): a w:drawing/w:pict containing w:txbxContent.
@@ -3473,41 +3487,54 @@ impl Imp<'_> {
         let data = p.find("v:imagedata")?;
         let rid = data.attr("r:id")?;
         let (target, external) = self.rels.get(rid).cloned().unwrap_or_else(|| (rid.to_string(), false));
-        Some(ImageSpec { src: target, external, cx: 0, cy: 0, crop: None, wrap: None })
+        Some(ImageSpec { src: target, external, cx: 0, cy: 0, crop: None, wrap: None, inline: false })
+    }
+
+    fn resolve_image_src(&mut self, i: &ImageSpec) -> String {
+        if i.external || i.src.starts_with("http://") || i.src.starts_with("https://") {
+            return i.src.clone();
+        }
+        let name = i.src.rsplit('/').next().unwrap_or("image").replace(['\\', ':'], "_");
+        match self.media.get(&i.src) {
+            Some((bytes,mime)) if self.opts.library_root.is_none() && mime.starts_with("image/") => {
+                format!("data:{mime};base64,{}",base64::engine::general_purpose::STANDARD.encode(bytes))
+            }
+            Some((bytes,_)) if self.opts.library_root.is_some() => {
+                let root=self.opts.library_root.unwrap();
+                let unique = format!("{}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8], name);
+                let path = root.join("assets").join(&unique);
+                if std::fs::create_dir_all(path.parent().unwrap_or(root)).is_ok() && std::fs::write(&path, bytes).is_ok() {
+                    format!("assets/{unique}")
+                } else {
+                    self.missing += 1;
+                    self.warnings.push(format!("图片未能写入文档库: {name}"));
+                    i.src.clone()
+                }
+            }
+            _ => {
+                self.missing += 1;
+                self.warnings.push(format!("图片未导入: {}", i.src));
+                i.src.clone()
+            }
+        }
+    }
+
+    fn image_size_crop(i: &ImageSpec) -> (Option<f32>, Option<f32>, Option<[f32; 4]>) {
+        let (w, h) = (i.cx as f32 / 9525., i.cy as f32 / 9525.);
+        let (w, h) = if w > 0. && h > 0. { (Some(w), Some(h)) } else { (None, None) };
+        (w, h, i.crop.and_then(super::body_crop_from_src_rect))
+    }
+
+    fn inline_image(&mut self, i: ImageSpec) -> Inline {
+        let src = self.resolve_image_src(&i);
+        let (width, height, crop) = Self::image_size_crop(&i);
+        crate::docxml::to_inline(InlineKind::Image(crate::model::InlineImage { src_kind: "path".into(), src, width, height, crop }))
     }
 
     /// An image run → its block; library-local media is written to assets.
     fn image_block(&mut self, i: ImageSpec, caption: Option<String>, align: Align) -> Block {
-        let src = if i.external || i.src.starts_with("http://") || i.src.starts_with("https://") {
-            i.src.clone()
-        } else {
-            let name = i.src.rsplit('/').next().unwrap_or("image").replace(['\\', ':'], "_");
-            match self.media.get(&i.src) {
-                Some((bytes,mime)) if self.opts.library_root.is_none() && mime.starts_with("image/") => {
-                    format!("data:{mime};base64,{}",base64::engine::general_purpose::STANDARD.encode(bytes))
-                }
-                Some((bytes,_)) if self.opts.library_root.is_some() => {
-                    let root=self.opts.library_root.unwrap();
-                    let unique = format!("{}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8], name);
-                    let path = root.join("assets").join(&unique);
-                    if std::fs::create_dir_all(path.parent().unwrap_or(root)).is_ok() && std::fs::write(&path, bytes).is_ok() {
-                        format!("assets/{unique}")
-                    } else {
-                        self.missing += 1;
-                        self.warnings.push(format!("图片未能写入文档库: {name}"));
-                        i.src.clone()
-                    }
-                }
-                _ => {
-                    self.missing += 1;
-                    self.warnings.push(format!("图片未导入: {}", i.src));
-                    i.src.clone()
-                }
-            }
-        };
-        let (w, h) = (i.cx as f32 / 9525., i.cy as f32 / 9525.);
-        let (w, h) = if w > 0. && h > 0. { (Some(w), Some(h)) } else { (None, None) };
-        let crop = i.crop.and_then(super::body_crop_from_src_rect);
+        let src = self.resolve_image_src(&i);
+        let (w, h, crop) = Self::image_size_crop(&i);
         let mut b = Block::new(
             BlockKind::Image { src_kind: "path".into(), src, width: w, height: h, caption, crop, wrap: i.wrap },
             RichText::default(),
@@ -5073,6 +5100,59 @@ mod revision_import_preflight_tests {
 
     fn wml(body: &str) -> String {
         format!(r#"<w:document xmlns:w="{WORD_NS}" xmlns:r="{OFFICE_REL_NS}" xmlns:a="{DRAWING_NS}"><w:body>{body}</w:body></w:document>"#)
+    }
+
+    #[test]
+    fn inline_drawing_keeps_paragraph_position_through_preserving_roundtrip() {
+        let drawing = r#"<w:r><w:drawing><wp:inline><wp:extent cx="95250" cy="47625"/><a:blip r:embed="rIdInlineImage"/></wp:inline></w:drawing></w:r>"#;
+        let main = wml(&format!("<w:p>{drawing}<w:ins w:id=\"7\" w:author=\"Ada\" w:date=\"2026-01-02T03:04:05Z\"><w:r><w:t>after</w:t></w:r></w:ins></w:p>"))
+            .replacen("<w:document ", "<w:document xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" ", 1);
+        let mut package = Package::read(&related_docx("word/document.xml", &main, &[])).unwrap();
+        let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==").unwrap();
+        package.put("word/media/inline.png", png, Some("image/png"));
+        package.set_rels("word/document.xml", &[Rel { id: "rIdInlineImage".into(), kind: format!("{OFFICE_REL_NS}/image"), target: "word/media/inline.png".into(), external: false }]);
+        let bytes = package.write();
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(imported.doc.blocks.len(), 1);
+        let text = &imported.doc.blocks[0].text;
+        assert!(text.text.starts_with('\u{fffc}'), "{}", text.text.escape_debug());
+        assert!(text.text.find("after").is_some_and(|ix| ix > 0));
+        assert!(text.spans().any(|(_, marks)| marks.inline.as_ref().and_then(Inline::image).is_some()));
+        assert!(!matches!(imported.doc.blocks[0].kind, BlockKind::Image { .. }));
+
+        let source = Package::read(&bytes).unwrap();
+        let saved = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+        let package = Package::read(&saved.bytes).unwrap();
+        let xml = package.text("word/document.xml").unwrap();
+        let drawing_at = xml.find("<w:drawing>").expect("inline drawing missing");
+        let after_at = xml.find("after").expect("text missing");
+        assert!(drawing_at < after_at, "{xml}");
+        assert_eq!(xml.matches("<w:drawing>").count(), 1, "{xml}");
+        let reopened = super::import(&saved.bytes, &ImportOptions::default()).unwrap();
+        let text = &reopened.doc.blocks[0].text;
+        assert!(text.text.starts_with('\u{fffc}'), "{}", text.text.escape_debug());
+        assert!(text.spans().any(|(_, marks)| marks.inline.as_ref().and_then(Inline::image).is_some()));
+    }
+
+    #[test]
+    fn preserving_save_merges_generated_styles_into_source_styles_part() {
+        let main = wml(r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Heading</w:t></w:r></w:p>"#);
+        let styles = format!(r#"<w:styles xmlns:w="{WORD_NS}"><w:style w:type="paragraph" w:styleId="Heading1"><w:pPr><w:spacing w:before="240" w:after="120" w:line="276" w:lineRule="auto"/></w:pPr><w:rPr><w:sz w:val="36"/></w:rPr></w:style></w:styles>"#);
+        let bytes = related_docx("word/document.xml", &main, &[("styles", "word/styles.xml", &styles)]);
+        let imported = super::import(&bytes, &ImportOptions::default()).unwrap();
+        let source = Package::read(&bytes).unwrap();
+        let saved = export_preserving(&imported.doc, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+        let package = Package::read(&saved.bytes).unwrap();
+        let main_part = package.main_part().unwrap();
+        let rel = package.rels(&main_part).into_iter().find(|rel| rel.short_kind() == "styles").unwrap();
+        assert_eq!(rel.target, "word/styles.xml");
+        let active = package.text(&rel.target).unwrap();
+        assert!(active.contains("<w:sz w:val=\"36\"/>"), "{active}");
+        assert!(active.contains("w:after=\"120\""), "{active}");
+        assert!(!active.contains("w:after=\"330\""), "{active}");
+        assert!(active.contains("w:styleId=\"TableGrid\""), "{active}");
+        assert!(package.get("pureoffice1/word/styles.xml").is_none());
+        assert!(!rel.target.contains(".."));
     }
 
     fn assert_unsupported(main: &str) {

@@ -1084,10 +1084,24 @@ fn source_xml(f: &FileBlock) -> String {
     format!("<source {kind}=\"{}\" name=\"{}\"/>", esc_attr(&f.src), esc_attr(&f.name))
 }
 
+fn inline_image_xml(i: &InlineImage) -> String {
+    let kind = if i.src_kind.is_empty() { "src" } else { i.src_kind.as_str() };
+    let mut xml = format!("<img {}=\"{}\"", kind, esc_attr(&i.src));
+    if let Some(w) = i.width { xml.push_str(&format!(" width=\"{}\"", fmt_num(w))); }
+    if let Some(h) = i.height { xml.push_str(&format!(" height=\"{}\"", fmt_num(h))); }
+    if let Some(c) = i.crop {
+        let v: Vec<String> = c.iter().map(|x| format!("{}", (x * 10000.).round() / 10000.)).collect();
+        xml.push_str(&format!(" crop=\"{}\"", v.join(",")));
+    }
+    xml.push_str("/>");
+    xml
+}
+
 /// An inline object of `kind`, with its canonical element.
 pub fn to_inline(kind: InlineKind) -> Inline {
     let xml = match &kind {
         InlineKind::Equation(src) => format!("<latex>{}</latex>", esc(src)),
+        InlineKind::Image(i) => inline_image_xml(i),
         InlineKind::File(f) => source_xml(f),
         InlineKind::Button(b) => {
             let mut xml = format!("<button action=\"{}\"", b.action.name());
@@ -1128,6 +1142,19 @@ pub fn to_inline(kind: InlineKind) -> Inline {
 fn inline_of(e: &Element) -> Result<Inline> {
     let kind = match e.name.as_str() {
         "latex" => Some(InlineKind::Equation(code_text(&e.children))),
+        "img" => {
+            let (src_kind, src) = ["path", "href", "src"]
+                .iter()
+                .find_map(|k| e.attr(k).map(|v| (k.to_string(), v.to_string())))
+                .unwrap_or(("src".into(), String::new()));
+            Some(InlineKind::Image(InlineImage {
+                src_kind,
+                src,
+                width: e.attr("width").and_then(|v| v.parse().ok()),
+                height: e.attr("height").and_then(|v| v.parse().ok()),
+                crop: e.attr("crop").and_then(parse_crop),
+            }))
+        }
         // The attachment, as a card (its view once turned back into a block).
         "source" => Some(InlineKind::File(file_of(e, FileView::Card))),
         "button" => {

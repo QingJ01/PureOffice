@@ -4,11 +4,11 @@
 //! pieces. The geometry below is a port of `editor/text.rs`'s `eq_geom` /
 //! `adjust_line` / row-height logic, minus the object kinds the writer does
 //! not draw inline (button/file/reminder/doc-link still shape as their U+FFFC
-//! placeholder, as before).
+//! placeholder); DOCX inline images share the same measured-object path.
 
-use super::layout;
+use super::{images, layout};
 use crate::editor::{math, text::{build_runs, TextSpec, wrap_spaced}};
-use crate::model::{Block, BlockId, Document, RichText};
+use crate::model::{Block, BlockId, Document, InlineImage, RichText};
 use crate::theme::{self, Theme, craft};
 use gpui::*;
 use std::rc::Rc;
@@ -226,14 +226,21 @@ pub fn paint_eq(geom: &EqGeom, origin: Point<Pixels>, selected: bool, window: &m
 
 // -------------------------------------------------------------- measure
 
-/// Break a block containing equations into `layout::Line`s with real row
+enum MeasureObj {
+    Eq(String),
+    Img(InlineImage),
+}
+
+/// Break a block containing inline objects into `layout::Line`s with real row
 /// heights: each U+FFFC is shaped as an invisible stand-in, its glyph is
-/// widened to the equation's advance, `wrap_spaced` re-wraps (display
-/// equations always sit on their own row), and every row's box grows to the
-/// equations it holds. `None` = no equations, the caller uses plain shaping.
-/// `eqno` carries the document's `katexEqnNo` counter across blocks.
+/// widened to the object's advance, `wrap_spaced` re-wraps (display equations
+/// always sit on their own row), and every row's box grows to the objects it
+/// holds. `None` = no objects, the caller uses plain shaping. `eqno` carries
+/// the document's `katexEqnNo` counter across blocks.
 pub fn measure(rt: &RichText, spec: &TextSpec, width: f32, eqno: &mut u32, window: &mut Window) -> Option<Vec<layout::Line>> {
-    let spans = eq_spans(rt);
+    let mut spans: Vec<(usize, MeasureObj)> = eq_spans(rt).into_iter().map(|(ix, src)| (ix, MeasureObj::Eq(src))).collect();
+    spans.extend(images::inline_spans(rt).into_iter().map(|(ix, image)| (ix, MeasureObj::Img(image))));
+    spans.sort_by_key(|(ix, _)| *ix);
     if spans.is_empty() {
         return None;
     }
@@ -258,17 +265,34 @@ pub fn measure(rt: &RichText, spec: &TextSpec, width: f32, eqno: &mut u32, windo
     let mut start = 0usize;
     for l in &lines {
         let len = l.len();
-        // Equations inside this shaped line, ix relative to the line's text.
-        let geoms: Vec<EqGeom> = spans
+        // Objects inside this shaped line, ix relative to the line's text.
+        let objects: Vec<(usize, &MeasureObj)> = spans
             .iter()
             .filter(|(ix, _)| *ix >= start && *ix < start + len)
-            .map(|(ix, src)| {
-                let g = eq_geom(*ix - start, src, math::FONT_PX, width, spec.color, *eqno, window);
-                *eqno += math::numbers_in(src);
-                g
-            })
+            .map(|(ix, obj)| (*ix - start, obj))
             .collect();
-        let (layout, marks) = widen_eq(l, &geoms.iter().collect::<Vec<_>>());
+        let mut eqs = vec![];
+        let mut imgs = vec![];
+        let mut dims = vec![];
+        let mut marks = vec![];
+        for (ix, obj) in objects {
+            match obj {
+                MeasureObj::Eq(src) => {
+                    let g = eq_geom(ix, src, math::FONT_PX, width, spec.color, *eqno, window);
+                    *eqno += math::numbers_in(src);
+                    dims.push((ix, g.adv));
+                    marks.push((ix, g.display));
+                    eqs.push(g);
+                }
+                MeasureObj::Img(image) => {
+                    let g = images::inline_geom(ix, image, width, 1.);
+                    dims.push((ix, g.adv));
+                    marks.push((ix, false));
+                    imgs.push(g);
+                }
+            }
+        }
+        let layout = widen_objects(l, &dims);
         let wraps = wrap_spaced(&l.text, &layout, px(width.max(8.)), &marks);
         // Row boundaries as byte offsets inside this shaped line.
         let mut cuts = vec![0usize];
@@ -276,14 +300,18 @@ pub fn measure(rt: &RichText, spec: &TextSpec, width: f32, eqno: &mut u32, windo
             cuts.push(layout.runs[b.run_ix].glyphs[b.glyph_ix].index);
         }
         cuts.push(len);
-        // Row heights: the line box grows to contain the equation boxes.
+        // Row heights: the line box grows to contain the object boxes.
         let base = (spec.line_height - f32::from(l.unwrapped_layout.ascent) - f32::from(l.unwrapped_layout.descent)) / 2. + f32::from(l.unwrapped_layout.ascent);
         for c in cuts.windows(2) {
             let (mut top, mut bottom) = (0f32, spec.line_height);
-            for e in geoms.iter().filter(|e| e.ix >= c[0] && e.ix < c[1]) {
+            for e in eqs.iter().filter(|e| e.ix >= c[0] && e.ix < c[1]) {
                 let mid = base - EQ_MIDDLE * spec.size;
                 top = top.min(mid - e.box_h / 2.);
                 bottom = bottom.max(mid + e.box_h / 2.);
+            }
+            for image in imgs.iter().filter(|image| image.ix >= c[0] && image.ix < c[1]) {
+                top = top.min(base - image.h);
+                bottom = bottom.max(base);
             }
             out.push(layout::Line { start: start + c[0], end: start + c[1].min(len), h: bottom - top });
         }
@@ -295,10 +323,9 @@ pub fn measure(rt: &RichText, spec: &TextSpec, width: f32, eqno: &mut u32, windo
     Some(out)
 }
 
-/// Widen each equation's stand-in glyph to its `adv` (upstream `adjust_line`
-/// minus letter-spacing) and return the rewritten layout plus the eq marks
-/// `wrap_spaced` needs.
-fn widen_eq(line: &WrappedLine, eqs: &[&EqGeom]) -> (LineLayout, Vec<(usize, bool)>) {
+/// Widen each inline object's stand-in glyph to its advance (upstream
+/// `adjust_line` minus letter-spacing) and return the rewritten layout.
+fn widen_objects(line: &WrappedLine, objects: &[(usize, f32)]) -> LineLayout {
     let text = line.text.clone();
     let src = line.unwrapped_layout.clone();
     let x_at = |ix: usize| src.runs.iter().flat_map(|r| r.glyphs.iter()).find(|g| g.index >= ix).map_or(src.width, |g| g.position.x);
@@ -306,8 +333,8 @@ fn widen_eq(line: &WrappedLine, eqs: &[&EqGeom]) -> (LineLayout, Vec<(usize, boo
     let mut acc = px(0.);
     for (i, ch) in text.char_indices() {
         shift[i] = acc;
-        if let Some(e) = eqs.iter().find(|e| e.ix == i) {
-            acc += px(e.adv) - (x_at(i + ch.len_utf8()) - x_at(i));
+        if let Some((_, adv)) = objects.iter().find(|(ix, _)| *ix == i) {
+            acc += px(*adv) - (x_at(i + ch.len_utf8()) - x_at(i));
         }
     }
     shift[text.len()] = acc;
@@ -316,6 +343,5 @@ fn widen_eq(line: &WrappedLine, eqs: &[&EqGeom]) -> (LineLayout, Vec<(usize, boo
         .iter()
         .map(|r| ShapedRun { font_id: r.font_id, glyphs: r.glyphs.iter().map(|g| { let mut g = g.clone(); g.position.x += shift[g.index.min(text.len())]; g }).collect() })
         .collect();
-    let layout = LineLayout { font_size: src.font_size, width: src.width + acc, ascent: src.ascent, descent: src.descent, runs, len: src.len };
-    (layout, eqs.iter().map(|e| (e.ix, e.display)).collect())
+    LineLayout { font_size: src.font_size, width: src.width + acc, ascent: src.ascent, descent: src.descent, runs, len: src.len }
 }

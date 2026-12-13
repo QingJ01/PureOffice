@@ -174,10 +174,24 @@ pub struct Inline {
     pub xml: String,
 }
 
+/// An inline image's DocxXML fields (the same source and pixel dimensions
+/// as an image block, without caption or floating wrap).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineImage {
+    pub src_kind: String,
+    pub src: String,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub crop: Option<[f32; 4]>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum InlineKind {
     /// `<latex>`: its LaTeX source.
     Equation(String),
+    /// `<img>` inside a paragraph (DOCX 嵌入型图片); block images stay
+    /// `BlockKind::Image`.
+    Image(InlineImage),
     /// `<source>` in a paragraph (文本视图); the card it becomes as a block.
     File(FileBlock),
     Button(InlineButton),
@@ -217,6 +231,13 @@ impl Inline {
     pub fn equation(&self) -> Option<&str> {
         match &self.kind {
             InlineKind::Equation(src) => Some(src),
+            _ => None,
+        }
+    }
+
+    pub fn image(&self) -> Option<&InlineImage> {
+        match &self.kind {
+            InlineKind::Image(i) => Some(i),
             _ => None,
         }
     }

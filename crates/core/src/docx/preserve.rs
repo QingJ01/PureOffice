@@ -7,6 +7,40 @@ pub fn has_macros(source: &Package) -> bool {
         || source.main_part().is_some_and(|main|source.rels(&main).iter().any(|r|r.short_kind()=="vbaProject"))
 }
 
+fn styles_root(xml: &str) -> Option<pureoffice_opc::xml::Node> {
+    let root = pureoffice_opc::xml::parse(xml)?;
+    (root.name == "styles").then_some(root)
+}
+
+fn style_fragments(xml: &str) -> Vec<(String, &str)> {
+    let Some(root) = styles_root(xml) else { return vec![] };
+    root.children.iter().filter(|style| style.name == "style").filter_map(|style| {
+        style.attr("styleId").map(|id| (id.to_string(), &xml[style.span.0..style.span.1]))
+    }).collect()
+}
+
+/// Source styles win over regenerated definitions with the same styleId;
+/// generated styles the source lacks are appended so new content still has
+/// the style references the exporter writes.
+fn merge_styles(original: &str, fresh: &str) -> Option<String> {
+    let root = styles_root(original)?;
+    let close = original[..root.span.1].rfind("</")?;
+    let existing: std::collections::HashSet<String> = style_fragments(original).into_iter().map(|(id, _)| id).collect();
+    let additions: Vec<&str> = style_fragments(fresh).into_iter().filter_map(|(id, fragment)| (!existing.contains(&id)).then_some(fragment)).collect();
+    let mut merged = original[..close].to_string();
+    if !additions.is_empty() {
+        let open_end = original[root.span.0..close].find('>').map(|i| root.span.0 + i);
+        if let Some(open_end) = open_end
+            && !original[root.span.0..=open_end].contains("xmlns:w=")
+        {
+            merged.insert_str(open_end, " xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"");
+        }
+    }
+    for fragment in additions { merged.push_str(fragment); }
+    merged.push_str(&original[close..]);
+    Some(merged)
+}
+
 /// Regenerate editable content without discarding the original package or VBA.
 pub fn export_preserving(doc: &Document, opts: &Options, source: Option<&Package>, kind: FileKind) -> Result<ExportDocx,String> {
     crate::column_revision::validate(doc).map_err(str::to_string)?;
@@ -27,19 +61,28 @@ pub fn export_preserving(doc: &Document, opts: &Options, source: Option<&Package
         let mut out=fresh; out.content_types.overrides.insert(main,ct.into()); exported.bytes=out.write(); return Ok(exported);
     };
     let old_main=original.main_part().ok_or("Source Word package has no main part")?;
+    let merged_styles=(|| {
+        let old_rel=original.rels(&old_main).into_iter().find(|r|r.short_kind()=="styles")?;
+        let new_rel=fresh.rels(&main).into_iter().find(|r|r.short_kind()=="styles")?;
+        let xml=merge_styles(&original.text(&old_rel.target)?,&fresh.text(&new_rel.target)?)?;
+        Some((old_rel.target,new_rel.target,xml))
+    })();
+    let use_original_styles=merged_styles.is_some();
+    let fresh_styles_part=merged_styles.as_ref().map(|(_,part,_)|part.clone());
     let mut out=original.clone(); let mut names=HashMap::new();
     for (part,bytes) in &fresh.parts {
-        if part.ends_with(".rels") { continue; }
+        if part.ends_with(".rels") || fresh_styles_part.as_ref().is_some_and(|styles| styles == part) { continue; }
         let target=if part==&main { old_main.clone() }
         else if original.get(part).is_none_or(|old|old==bytes) { part.clone() }
         else { (1..).map(|n|format!("pureoffice{n}/{part}")).find(|p|out.get(p).is_none_or(|old|old==bytes)).ok_or("No free package part")? };
         out.put(&target,bytes.clone(),fresh.content_types.of(part)); names.insert(part.clone(),target);
     }
+    if let Some((part,_,xml))=merged_styles { out.put(&part,xml,None); }
     // Original raw fragments still use their original relationship IDs. The
     // writer allocated new IDs, so both sets remain unambiguous.
     let owned=["styles","settings","numbering","fontTable","theme","comments","footnotes","endnotes"];
-    let mut rels:Vec<Rel>=original.rels(&old_main).into_iter().filter(|r|!owned.contains(&r.short_kind())).collect();
-    rels.extend(fresh.rels(&main).into_iter().map(|mut r| { if !r.external { r.target=names.get(&r.target).cloned().unwrap_or(r.target); } r }));
+    let mut rels:Vec<Rel>=original.rels(&old_main).into_iter().filter(|r|!owned.contains(&r.short_kind())||(use_original_styles&&r.short_kind()=="styles")).collect();
+    rels.extend(fresh.rels(&main).into_iter().filter(|r|!(use_original_styles&&r.short_kind()=="styles")).map(|mut r| { if !r.external { r.target=names.get(&r.target).cloned().unwrap_or(r.target); } r }));
     out.set_rels(&old_main,&rels);
     let mut roots:Vec<Rel>=original.rels("").into_iter().filter(|r|!matches!(r.short_kind(),"officeDocument"|"core-properties"|"extended-properties")).collect();
     for mut r in fresh.rels("") {
@@ -70,6 +113,20 @@ pub fn export_preserving(doc: &Document, opts: &Options, source: Option<&Package
 mod tests {
     use super::*;
     use crate::model::Block;
+
+    #[test]
+    fn style_merge_uses_style_ids_across_namespace_prefixes() {
+        let original = r#"<x:styles xmlns:x="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><x:style x:type="paragraph" x:styleId="Heading1"><x:pPr><x:spacing x:after="120"/></x:pPr></x:style><x:style x:type="paragraph" x:styleId="SourceOnly"/></x:styles>"#;
+        let fresh = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Heading1"><w:pPr><w:spacing w:after="330"/></w:pPr></w:style><w:style w:type="table" w:styleId="TableGrid"/></w:styles>"#;
+        let merged = merge_styles(original, fresh).unwrap();
+        assert_eq!(merged.matches("styleId=\"Heading1\"").count(), 1, "{merged}");
+        assert!(merged.contains("x:after=\"120\""), "{merged}");
+        assert!(!merged.contains("w:after=\"330\""), "{merged}");
+        assert!(merged.contains("w:styleId=\"TableGrid\""), "{merged}");
+        assert!(merged.ends_with("</x:styles>"), "{merged}");
+        assert!(merged.contains("xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\""), "{merged}");
+        assert!(styles_root(&merged).is_some(), "{merged}");
+    }
 
     fn section_source(with_rich_header: bool) -> Package {
         let mut source=Package::read(&super::super::export(&Document::default(),&Options::default()).bytes).unwrap();

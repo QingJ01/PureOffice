@@ -699,6 +699,7 @@ impl DocxWriter<'_> {
                 // katex can't parse degrade to a plain-text shell.
                 omml::latex_to_omml(src).unwrap_or_else(|| format!("<m:oMath><m:r><m:rPr><m:nor/></m:rPr><m:t xml:space=\"preserve\">{}</m:t></m:r></m:oMath>", xml(src)))
             }
+            InlineKind::Image(image) => self.inline_image_run(image, &rpr),
             InlineKind::File(f) => self.file_run(f, &rpr),
             InlineKind::Button(b) if b.action == ButtonAction::OpenLink && crate::paste::link_ok(&b.src) => {
                 let rid = self.rel("hyperlink", b.src.clone(), true);
@@ -1105,15 +1106,9 @@ impl DocxWriter<'_> {
         s
     }
 
-    /// w:drawing + media registration. Remote images stay links; data URIs
-    /// and library paths are embedded.
-    fn image(&mut self, b: &Block, src: &str, width: Option<f32>, height: Option<f32>, crop: Option<[f32; 4]>) -> String {
-        if src.starts_with("http://") || src.starts_with("https://") {
-            // Remote images are not embedded: keep a clickable link.
-            let rid = self.rel("hyperlink", src.to_string(), true);
-            let ppr = self.ppr(b, None, 0, None);
-            return format!("<w:p>{ppr}<w:hyperlink r:id=\"{rid}\" w:history=\"1\">{}</w:hyperlink></w:p>", run_text("", src));
-        }
+    /// Embed image bytes and calculate their DrawingML frame. `label` is the
+    /// warning's object name (block image or inline image).
+    fn embed_image(&mut self, src: &str, width: Option<f32>, height: Option<f32>, crop: Option<[f32; 4]>, label: &str) -> Option<(String, u32, u32, String, usize)> {
         let library = crate::store::Store::root_dir();
         let root = self.opts.library_root.unwrap_or(&library);
         let media = if src.starts_with("data:") {
@@ -1131,8 +1126,8 @@ impl DocxWriter<'_> {
         };
         let Some((ext, _mime, natural, bytes)) = media else {
             self.missing += 1;
-            self.warnings.push(format!("图片未嵌入: {src}"));
-            return String::new();
+            self.warnings.push(format!("{label}未嵌入: {src}"));
+            return None;
         };
         let name = format!("image{}{}", self.images.len() + 1, ext);
         let rid = self.rel("image", format!("media/{name}"), false);
@@ -1157,15 +1152,46 @@ impl DocxWriter<'_> {
                 (c[2] * 100000.).round() as u32, (c[3] * 100000.).round() as u32)
         }).unwrap_or_default();
         let doc_pr = self.images.len();
-        let ppr = self.ppr(b, None, 0, None);
-        let pic = format!(
+        Some((rid, cx, cy, src_rect, doc_pr))
+    }
+
+    fn pic_xml(rid: &str, cx: u32, cy: u32, src_rect: &str) -> String {
+        format!(
             "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\
              <pic:pic><pic:nvPicPr><pic:cNvPr id=\"0\" name=\"media\"/><pic:cNvPicPr/></pic:nvPicPr>\
              <pic:blipFill><a:blip r:embed=\"{rid}\"/>{src_rect}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>\
              <pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
              <a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>\
              </a:graphicData></a:graphic>"
-        );
+        )
+    }
+
+    fn inline_image_run(&mut self, image: &InlineImage, rpr: &str) -> String {
+        if image.src.starts_with("http://") || image.src.starts_with("https://") {
+            let rid = self.rel("hyperlink", image.src.clone(), true);
+            return format!("<w:hyperlink r:id=\"{rid}\" w:history=\"1\">{}</w:hyperlink>", run_text(rpr, &image.src));
+        }
+        let Some((rid,cx,cy,src_rect,doc_pr))=self.embed_image(&image.src,image.width,image.height,image.crop,"行内图片") else { return String::new() };
+        let pic=Self::pic_xml(&rid,cx,cy,&src_rect);
+        format!(
+            "<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">\
+             <wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{doc_pr}\" name=\"行内图片 {doc_pr}\"/>\
+             {pic}</wp:inline></w:drawing></w:r>"
+        )
+    }
+
+    /// w:drawing + media registration. Remote images stay links; data URIs
+    /// and library paths are embedded.
+    fn image(&mut self, b: &Block, src: &str, width: Option<f32>, height: Option<f32>, crop: Option<[f32; 4]>) -> String {
+        if src.starts_with("http://") || src.starts_with("https://") {
+            // Remote images are not embedded: keep a clickable link.
+            let rid = self.rel("hyperlink", src.to_string(), true);
+            let ppr = self.ppr(b, None, 0, None);
+            return format!("<w:p>{ppr}<w:hyperlink r:id=\"{rid}\" w:history=\"1\">{}</w:hyperlink></w:p>", run_text("", src));
+        }
+        let Some((rid,cx,cy,src_rect,doc_pr))=self.embed_image(src,width,height,crop,"图片") else { return String::new() };
+        let ppr = self.ppr(b, None, 0, None);
+        let pic = Self::pic_xml(&rid,cx,cy,&src_rect);
         if let Some(wrap) = image_wrap(b) {
             // wp:anchor for 环绕图 (task-30): positioned relative to the
             // paragraph's column / vertical — Word floats it and routes text.

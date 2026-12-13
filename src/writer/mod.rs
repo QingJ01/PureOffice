@@ -4848,6 +4848,25 @@ mod ime_tests {
     }
 
     #[gpui::test]
+    fn docx_inline_image_participates_in_text_measurement(cx: &mut TestAppContext) {
+        let src = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        let image = crate::docxml::to_inline(crate::model::InlineKind::Image(crate::model::InlineImage { src_kind: "src".into(), src: src.into(), width: Some(96.), height: Some(48.), crop: None }));
+        let mut text = RichText::plain("before ");
+        text.push("\u{fffc}", crate::model::Marks { inline: Some(image), ..Default::default() });
+        text.push(" after", crate::model::Marks::default());
+        let block = Block::new(BlockKind::Text, text);
+        let id = block.id;
+        let doc = Document { blocks: vec![block], ..Default::default() };
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, PageSetup::default(), window, cx));
+        view.update(cx, |view, _| {
+            let placed = view.pages.pages.iter().flat_map(|page| page.bands.iter()).flat_map(|band| band.placements.iter()).find(|placed| placed.id == id).expect("text placement");
+            assert!(!placed.atomic);
+            let line = placed.lines.iter().find(|line| line.start <= 7 && line.end > 7).expect("image line");
+            assert!(line.h >= 48., "{line:?}");
+        });
+    }
+
+    #[gpui::test]
     fn mixed_page_navigation_uses_cumulative_page_heights(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(Document::default(), None, PageSetup::default(), window, cx));
         let mut short = PageSetup::default();

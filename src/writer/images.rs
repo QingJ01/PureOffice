@@ -47,26 +47,39 @@ fn path_of(src: &str) -> Option<PathBuf> {
     image_path(src).filter(|p| p.is_file())
 }
 
-fn inline_image(src:&str)->Option<(Arc<RenderImage>,(f32,f32))> {
-    if let Some(image)=INLINE.with(|m|m.borrow().images.get(src).cloned()) { return Some(image); }
-    let (header,payload)=src.strip_prefix("data:")?.split_once(',')?;
-    if !header.starts_with("image/")||!header.ends_with(";base64") { return None; }
-    let bytes=base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
-    let mut rgba=image::load_from_memory(&bytes).ok()?.to_rgba8();
+fn decode_inline(key:&str,bytes:&[u8])->Option<(Arc<RenderImage>,(f32,f32))> {
+    if let Some(image)=INLINE.with(|m|m.borrow().images.get(key).cloned()) { return Some(image); }
+    let mut rgba=image::load_from_memory(bytes).ok()?.to_rgba8();
     rgba_to_bgra(&mut rgba);
     let natural=(rgba.width() as f32,rgba.height() as f32);
-    let cost=rgba.as_raw().len().saturating_add(src.len());
+    let cost=rgba.as_raw().len().saturating_add(key.len());
     let render=Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
     let decoded=(render,natural);
     if cost<=INLINE_CACHE_LIMIT {
         INLINE.with(|m| {
             let mut cache=m.borrow_mut();
             if cache.bytes.saturating_add(cost)>INLINE_CACHE_LIMIT { cache.images.clear(); cache.bytes=0; }
-            cache.images.insert(src.to_string(),decoded.clone());
+            cache.images.insert(key.to_string(),decoded.clone());
             cache.bytes+=cost;
         });
     }
     Some(decoded)
+}
+
+fn inline_image(src:&str)->Option<(Arc<RenderImage>,(f32,f32))> {
+    let (header,payload)=src.strip_prefix("data:")?.split_once(',')?;
+    if !header.starts_with("image/")||!header.ends_with(";base64") { return None; }
+    let bytes=base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
+    decode_inline(src,&bytes)
+}
+
+/// Decoded pixels for either a data URI or a local library asset.
+pub fn render_image(src:&str)->Option<(Arc<RenderImage>,(f32,f32))> {
+    if src.starts_with("data:") { return inline_image(src); }
+    let path=path_of(src)?;
+    let key=path.to_string_lossy().into_owned();
+    if let Some(image)=INLINE.with(|m|m.borrow().images.get(&key).cloned()) { return Some(image); }
+    decode_inline(&key,&std::fs::read(path).ok()?)
 }
 
 fn rgba_to_bgra(image:&mut image::RgbaImage) {
@@ -106,6 +119,60 @@ mod tests {
 /// A crop that is in range, ordered and not the whole image.
 fn valid_crop(c: Option<[f32; 4]>) -> Option<[f32; 4]> {
     c.filter(|c| c.iter().all(|v| (0. ..=1.).contains(v)) && c[0] < c[2] && c[1] < c[3] && *c != FULL)
+}
+
+/// Inline images inside `rt`: (byte offset of each U+FFFC, image fields).
+pub fn inline_spans(rt: &RichText) -> Vec<(usize, InlineImage)> {
+    let mut out = vec![];
+    for (r, m) in rt.spans() {
+        let Some(obj) = m.inline.as_ref() else { continue };
+        if let Some(image) = obj.image() {
+            for (i, _) in rt.text[r.clone()].char_indices() {
+                out.push((r.start + i, image.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// An inline image laid out for one line. `w`/`h` are the visible cropped
+/// box; `full_w`/`full_h` are the uncropped image at the same scale.
+pub struct InlineImgGeom {
+    pub ix: usize,
+    pub adv: f32,
+    pub w: f32,
+    pub h: f32,
+    pub full_w: f32,
+    pub full_h: f32,
+    pub crop: [f32; 4],
+    pub image: Option<Arc<RenderImage>>,
+}
+
+fn inline_natural(src: &str) -> Option<(f32, f32)> {
+    path_of(src).and_then(|p| dims(&p)).or_else(|| render_image(src).map(|(_, d)| d))
+}
+
+/// Inline display size: explicit width/height first, natural pixels next,
+/// capped only by the text column. Unlike block images there is no 32px floor.
+pub fn inline_display(width: Option<f32>, height: Option<f32>, crop: Option<[f32; 4]>, natural: Option<(f32, f32)>, container: f32) -> (f32, f32, f32, f32, [f32; 4]) {
+    let c = valid_crop(crop).unwrap_or(FULL);
+    let (frw, frh) = ((c[2] - c[0]).max(0.01), (c[3] - c[1]).max(0.01));
+    let (w, h) = match (width, height, natural) {
+        (Some(w), Some(h), _) if w > 0. && h > 0. => (w, h),
+        (Some(w), _, Some((nw, nh))) if w > 0. && nw > 0. => (w, w * (nh * frh) / (nw * frw)),
+        (_, Some(h), Some((nw, nh))) if h > 0. && nh > 0. => (h * (nw * frw) / (nh * frh), h),
+        (_, _, Some((nw, nh))) if nw > 0. && nh > 0. => (nw * frw, nh * frh),
+        _ => (24., 24.),
+    };
+    let scale = (container.max(1.) / w).min(1.);
+    let (w, h) = ((w * scale).max(1.), (h * scale).max(1.));
+    (w, h, w / frw, h / frh, c)
+}
+
+pub fn inline_geom(ix: usize, image: &InlineImage, container: f32, zoom: f32) -> InlineImgGeom {
+    let natural = inline_natural(&image.src);
+    let (w, h, fw, fh, crop) = inline_display(image.width, image.height, image.crop, natural, container);
+    InlineImgGeom { ix, adv: w * zoom, w: w * zoom, h: h * zoom, full_w: fw * zoom, full_h: fh * zoom, crop, image: render_image(&image.src).map(|(image, _)| image) }
 }
 
 pub(crate) fn pdf_crop_insets(c:Option<[f32;4]>)->Option<[f32;4]> {
