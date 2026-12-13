@@ -7,6 +7,7 @@ use crate::ribbon::{Cmd, Ctl, Item, Ribbon, fixed, group, tab};
 use crate::model::{Align, Marks, Vert};
 use gpui::*;
 use pureoffice_opc::Family;
+use pureoffice_core::spellcheck::SpellLanguage;
 use std::rc::Rc;
 
 type C = Cmd<WriterView>;
@@ -24,6 +25,32 @@ impl WriterView {
 
 fn heading(id: &'static str, zh: &'static str, en: &'static str, level: Option<u8>) -> C {
     C::new(id, zh, en, if level.is_some() { "text_header_1" } else { "text_paragraph" }, move |v, _, cx| v.set_heading(level, cx))
+}
+
+fn spell_language_label(language: SpellLanguage) -> String {
+    match language {
+        SpellLanguage::Auto => crate::settings::tr("自动（仅英/法/德/西）", "Auto (en/fr/de/es only)").into(),
+        SpellLanguage::English => crate::settings::tr("英语 (English)", "English").into(),
+        SpellLanguage::French => crate::settings::tr("法语 (Français)", "Français").into(),
+        SpellLanguage::German => crate::settings::tr("德语 (Deutsch)", "Deutsch").into(),
+        SpellLanguage::Spanish => crate::settings::tr("西班牙语 (Español)", "Español").into(),
+    }
+}
+
+fn spell_language_items() -> Vec<Item<WriterView>> {
+    SpellLanguage::ALL
+        .into_iter()
+        .map(|language| {
+            let (zh, en) = match language {
+                SpellLanguage::Auto => ("自动（仅英/法/德/西）", "Auto (en/fr/de/es only)"),
+                SpellLanguage::English => ("英语 (English)", "English"),
+                SpellLanguage::French => ("法语 (Français)", "Français"),
+                SpellLanguage::German => ("德语 (Deutsch)", "Deutsch"),
+                SpellLanguage::Spanish => ("西班牙语 (Español)", "Español"),
+            };
+            Item::new(zh, en, None, move |v: &mut WriterView, _, cx| v.set_spell_language(language, cx))
+        })
+        .collect()
 }
 
 pub fn ribbon() -> Ribbon<WriterView> {
@@ -194,6 +221,7 @@ pub fn ribbon() -> Ribbon<WriterView> {
         ]),
         group("校对", "Proofing", "text_t", vec![
             Ctl::Big(C::new("rb-spellcheck", "拼写检查", "Spelling", "text_case_title", |v, _, cx| v.toggle_spellcheck(cx)).on(|v| v.spellcheck_on)),
+            Ctl::Combo { id: "rb-spell-language", width: 165., value: Rc::new(|v: &WriterView| spell_language_label(v.spell_language)), items: fixed(spell_language_items()) },
             Ctl::Big(C::new("rb-word-count", "字数统计", "Word count", "text_t", |v, w, cx| v.open_word_count(w, cx))),
         ]),
     ]);

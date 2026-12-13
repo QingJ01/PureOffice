@@ -120,6 +120,7 @@ impl WriterView {
             nav_open: true,
             format_marks: false,
             spellcheck_on: !prefs.spellcheck_disabled,
+            spell_language: prefs.spellcheck_language,
             spell_user: prefs.spellcheck_words.iter().map(|w| pureoffice_core::spellcheck::normalize(w)).collect(),
             spell_ignored: Default::default(),
             spell_cache: Default::default(),

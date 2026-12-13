@@ -251,6 +251,8 @@ pub struct WriterView {
     pub format_marks: bool,
     /// Writer proofreading (审阅 › 拼写检查): red marks and correction menu.
     pub spellcheck_on: bool,
+    /// User-selected proofreading language; Auto is the supported union.
+    pub spell_language: pureoffice_core::spellcheck::SpellLanguage,
     /// Personal dictionary, normalized lowercase. Persisted in preferences.
     spell_user: std::collections::HashSet<String>,
     /// Words ignored once in this view (not written to preferences).
@@ -2061,7 +2063,7 @@ impl WriterView {
         if let Some(hit) = self.spell_cache.borrow().get(&block.id) {
             return hit.clone();
         }
-        let hits: Vec<_> = pureoffice_core::spellcheck::scan(&block.text, &self.spell_user)
+        let hits: Vec<_> = pureoffice_core::spellcheck::scan_language(&block.text, &self.spell_user, self.spell_language)
             .into_iter()
             .filter(|m| !self.spell_ignored.contains(&pureoffice_core::spellcheck::normalize(&m.word)))
             .collect();
@@ -2091,6 +2093,18 @@ impl WriterView {
         self.spellcheck_on = !self.spellcheck_on;
         let mut prefs = crate::settings::prefs();
         prefs.spellcheck_disabled = !self.spellcheck_on;
+        if let Err(e) = crate::settings::save(&prefs) {
+            self.toast(&format!("{}: {e}", crate::settings::tr("拼写检查设置保存失败", "Could not save spelling settings")));
+        }
+        self.clear_spell_cache();
+        cx.notify();
+    }
+
+    /// 审阅 › 校对语言: persist the dictionary choice and rescan the document.
+    pub fn set_spell_language(&mut self, language: pureoffice_core::spellcheck::SpellLanguage, cx: &mut Context<Self>) {
+        self.spell_language = language;
+        let mut prefs = crate::settings::prefs();
+        prefs.spellcheck_language = language;
         if let Err(e) = crate::settings::save(&prefs) {
             self.toast(&format!("{}: {e}", crate::settings::tr("拼写检查设置保存失败", "Could not save spelling settings")));
         }
@@ -2161,7 +2175,7 @@ impl WriterView {
         let sep = |rows: &mut Vec<AnyElement>| rows.push(div().h(px(1.)).mx(px(8.)).my(px(3.)).bg(Theme::line_border()).into_any_element());
         if let Some(miss) = self.spelling_at(self.core.sel.head) {
             let miss_block = self.core.sel.head.block;
-            let suggestions = pureoffice_core::spellcheck::suggestions(&miss.word, &self.spell_user, 5);
+            let suggestions = pureoffice_core::spellcheck::suggestions_language(&miss.word, &self.spell_user, 5, self.spell_language);
             if suggestions.is_empty() {
                 rows.push(
                     div()
@@ -6165,6 +6179,21 @@ mod ime_tests {
             assert_eq!(view.spelling_at(Pos::new(prose_id, miss.range.start + 1)).unwrap().word, "teh");
             view.replace_spelling(prose_id, miss.range.clone(), "teh".into(), "the".into(), cx);
             assert_eq!(view.core.text_of(prose_id).unwrap().text, "Hello the world");
+            assert!(view.spelling_for_block(&view.core.doc.blocks[0]).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn writer_spellcheck_language_selection_rescans(cx: &mut TestAppContext) {
+        let doc = Document { blocks: vec![Block::text("bonjour")], ..Default::default() };
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, PageSetup::default(), window, cx));
+        view.update(cx, |view, _cx| {
+            assert!(view.spelling_for_block(&view.core.doc.blocks[0]).is_empty());
+            view.spell_language = pureoffice_core::spellcheck::SpellLanguage::English;
+            view.clear_spell_cache();
+            assert_eq!(view.spelling_for_block(&view.core.doc.blocks[0])[0].word, "bonjour");
+            view.spell_language = pureoffice_core::spellcheck::SpellLanguage::French;
+            view.clear_spell_cache();
             assert!(view.spelling_for_block(&view.core.doc.blocks[0]).is_empty());
         });
     }

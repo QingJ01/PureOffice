@@ -11,9 +11,54 @@ use std::sync::LazyLock;
 use unicode_normalization::char::is_combining_mark;
 use unicode_script::{Script, UnicodeScript};
 
-static DICTIONARY: LazyLock<spellbook::Dictionary> = LazyLock::new(|| {
+static ENGLISH: LazyLock<spellbook::Dictionary> = LazyLock::new(|| {
     spellbook::Dictionary::new(include_str!("../dict/en_US.aff"), include_str!("../dict/en_US.dic")).expect("bundled en_US dictionary must parse")
 });
+static FRENCH: LazyLock<spellbook::Dictionary> = LazyLock::new(|| {
+    spellbook::Dictionary::new(include_str!("../dict/fr.aff"), include_str!("../dict/fr.dic")).expect("bundled French dictionary must parse")
+});
+static GERMAN: LazyLock<spellbook::Dictionary> = LazyLock::new(|| {
+    spellbook::Dictionary::new(include_str!("../dict/de.aff"), include_str!("../dict/de.dic")).expect("bundled German dictionary must parse")
+});
+static SPANISH: LazyLock<spellbook::Dictionary> = LazyLock::new(|| {
+    spellbook::Dictionary::new(include_str!("../dict/es.aff"), include_str!("../dict/es.dic")).expect("bundled Spanish dictionary must parse")
+});
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum SpellLanguage {
+    /// No document language metadata exists yet, so auto means the supported union.
+    #[default]
+    Auto,
+    English,
+    French,
+    German,
+    Spanish,
+}
+
+impl SpellLanguage {
+    pub const ALL: [SpellLanguage; 5] = [SpellLanguage::Auto, SpellLanguage::English, SpellLanguage::French, SpellLanguage::German, SpellLanguage::Spanish];
+}
+
+fn dictionary_check(language: SpellLanguage, word: &str) -> bool {
+    match language {
+        SpellLanguage::Auto => ENGLISH.check(word) || FRENCH.check(word) || GERMAN.check(word) || SPANISH.check(word),
+        SpellLanguage::English => ENGLISH.check(word),
+        SpellLanguage::French => FRENCH.check(word),
+        SpellLanguage::German => GERMAN.check(word),
+        SpellLanguage::Spanish => SPANISH.check(word),
+    }
+}
+
+fn dictionaries(language: SpellLanguage) -> Vec<&'static spellbook::Dictionary> {
+    match language {
+        SpellLanguage::Auto => vec![&ENGLISH, &FRENCH, &GERMAN, &SPANISH],
+        SpellLanguage::English => vec![&ENGLISH],
+        SpellLanguage::French => vec![&FRENCH],
+        SpellLanguage::German => vec![&GERMAN],
+        SpellLanguage::Spanish => vec![&SPANISH],
+    }
+}
 
 /// One misspelled word: byte range in the block's text and the word itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,7 +103,7 @@ fn latin_letter(c: char) -> bool {
     c.is_alphabetic() && c.script() == Script::Latin
 }
 
-fn check_token(text: &str, start: usize, end: usize, user_words: &HashSet<String>) -> Option<Misspelling> {
+fn check_token(text: &str, start: usize, end: usize, user_words: &HashSet<String>, language: SpellLanguage) -> Option<Misspelling> {
     if start >= end || digit_or_identifier_edge(text, start, end) || urlish(text, start, end) {
         return None;
     }
@@ -68,7 +113,7 @@ fn check_token(text: &str, start: usize, end: usize, user_words: &HashSet<String
     if letters == 0 || letters == 1 && !matches!(lookup.as_str(), "a" | "A" | "I") {
         return None;
     }
-    if user_contains(user_words, &lookup) || DICTIONARY.check(&lookup) {
+    if user_contains(user_words, &lookup) || dictionary_check(language, &lookup) {
         return None;
     }
     Some(Misspelling { range: start..end, word: original.to_string() })
@@ -86,6 +131,11 @@ fn excluded(rt: &RichText, range: &Range<usize>) -> bool {
 /// `'`/`’` and `-`; CJK text therefore never becomes one long false positive.
 /// Inline code, inline objects and tracked deletions are not proofread.
 pub fn scan(rt: &RichText, user_words: &HashSet<String>) -> Vec<Misspelling> {
+    scan_language(rt, user_words, SpellLanguage::Auto)
+}
+
+/// Scan with one explicit proofreading language, or the supported union in Auto.
+pub fn scan_language(rt: &RichText, user_words: &HashSet<String>, language: SpellLanguage) -> Vec<Misspelling> {
     let text = rt.text.as_str();
     let mut out = vec![];
     let mut start: Option<usize> = None;
@@ -108,14 +158,14 @@ pub fn scan(rt: &RichText, user_words: &HashSet<String>) -> Vec<Misspelling> {
             continue;
         }
         if let Some(s) = start.take()
-            && let Some(miss) = check_token(text, s, end, user_words)
+            && let Some(miss) = check_token(text, s, end, user_words, language)
             && !excluded(rt, &miss.range)
         {
             out.push(miss);
         }
     }
     if let Some(s) = start
-        && let Some(miss) = check_token(text, s, end, user_words)
+        && let Some(miss) = check_token(text, s, end, user_words, language)
         && !excluded(rt, &miss.range)
     {
         out.push(miss);
@@ -125,8 +175,31 @@ pub fn scan(rt: &RichText, user_words: &HashSet<String>) -> Vec<Misspelling> {
 
 /// Whether one word is acceptable (used by the tests and the context menu).
 pub fn check(word: &str, user_words: &HashSet<String>) -> bool {
+    check_language(word, user_words, SpellLanguage::Auto)
+}
+
+/// Whether one word is acceptable in the selected proofreading language.
+pub fn check_language(word: &str, user_words: &HashSet<String>, language: SpellLanguage) -> bool {
     let word = lookup_word(word);
-    user_contains(user_words, &word) || DICTIONARY.check(&word)
+    user_contains(user_words, &word) || dictionary_check(language, &word)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() { row[0] = i; }
+    for j in 0..=b.len() { d[0][j] = j; }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let substitution = d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(substitution);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
 }
 
 fn transfer_case(input: &str, suggestion: &str) -> String {
@@ -150,19 +223,41 @@ fn transfer_case(input: &str, suggestion: &str) -> String {
 
 /// Up to `limit` correction candidates, best first.
 pub fn suggestions(word: &str, user_words: &HashSet<String>, limit: usize) -> Vec<String> {
+    suggestions_language(word, user_words, limit, SpellLanguage::Auto)
+}
+
+/// Correction candidates in the selected language. Auto ranks candidates
+/// across the supported dictionaries so a close foreign correction is not
+/// hidden behind a worse English guess.
+pub fn suggestions_language(word: &str, user_words: &HashSet<String>, limit: usize, language: SpellLanguage) -> Vec<String> {
     let original = word;
     let word = lookup_word(word);
-    let mut base = vec![];
-    DICTIONARY.suggest(&word.to_lowercase(), &mut base);
-    let mut out: Vec<_> = base
-        .into_iter()
-        .map(|s| {
-            let s = transfer_case(&word, &s);
-            if original.contains('’') { s.replace('\'', "’") } else { s }
-        })
-        .collect();
-    out.retain(|s| !user_contains(user_words, s));
-    out.truncate(limit);
+    let input = word.to_lowercase();
+    let mut candidates = vec![];
+    for (dict_ix, dict) in dictionaries(language).iter().enumerate() {
+        let mut base = vec![];
+        dict.suggest(&input, &mut base);
+        for (rank, raw) in base.into_iter().take(limit.max(8)).enumerate() {
+            let s = transfer_case(&word, &raw);
+            let s = if original.contains('’') { s.replace('\'', "’") } else { s };
+            let distance = edit_distance(&input, &normalize(&s));
+            candidates.push((distance, dict_ix, rank, s));
+        }
+    }
+    if language == SpellLanguage::Auto {
+        candidates.sort_by_key(|(distance, dict_ix, rank, _)| (*distance, *dict_ix, *rank));
+    }
+    let mut out = vec![];
+    let mut seen = HashSet::new();
+    for (_, _, _, s) in candidates {
+        if user_contains(user_words, &s) || !seen.insert(normalize(&s)) {
+            continue;
+        }
+        out.push(s);
+        if out.len() == limit {
+            break;
+        }
+    }
     out
 }
 
@@ -209,9 +304,35 @@ mod tests {
 
     #[test]
     fn latin_accents_stay_inside_the_word_but_han_and_greek_do_not_scan() {
-        let rt = RichText::plain("café 中文 Ελληνικά");
+        let rt = RichText::plain("caféx 中文 Ελληνικά");
         let hits = scan(&rt, &no_user());
-        assert_eq!(hits.iter().map(|m| m.word.as_str()).collect::<Vec<_>>(), vec!["café"]);
+        assert_eq!(hits.iter().map(|m| m.word.as_str()).collect::<Vec<_>>(), vec!["caféx"]);
+    }
+
+    #[test]
+    fn auto_accepts_supported_french_german_and_spanish_words() {
+        let rt = RichText::plain("bonjour école français Guten Morgen Straße Deutsch hola gracias español");
+        assert!(scan(&rt, &no_user()).is_empty(), "{:?}", scan(&rt, &no_user()));
+    }
+
+    #[test]
+    fn auto_marks_foreign_misspellings_and_suggests_close_corrections() {
+        let rt = RichText::plain("bonjor Deutch grasias");
+        let hits = scan(&rt, &no_user());
+        assert_eq!(hits.iter().map(|m| m.word.as_str()).collect::<Vec<_>>(), vec!["bonjor", "Deutch", "grasias"]);
+        assert_eq!(suggestions("bonjor", &no_user(), 5)[0], "bonjour");
+        assert!(suggestions("Deutch", &no_user(), 5).iter().any(|s| s == "Deutsch"));
+        assert_eq!(suggestions("grasias", &no_user(), 5)[0], "gracias");
+    }
+
+    #[test]
+    fn explicit_language_limits_the_active_dictionary() {
+        assert!(check_language("bonjour", &no_user(), SpellLanguage::French));
+        assert!(!check_language("bonjour", &no_user(), SpellLanguage::English));
+        assert!(check_language("Guten", &no_user(), SpellLanguage::German));
+        assert!(!check_language("Guten", &no_user(), SpellLanguage::English));
+        assert!(check_language("gracias", &no_user(), SpellLanguage::Spanish));
+        assert!(!check_language("gracias", &no_user(), SpellLanguage::English));
     }
 
     #[test]

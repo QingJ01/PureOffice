@@ -1,0 +1,19 @@
+Bundled spelling dictionaries
+
+en_US.aff / en_US.dic: Hunspell en_US dictionary with SCOWL attribution in
+README_en_US.txt (already bundled before multilingual proofreading).
+
+fr.aff / fr.dic: dictionary-fr v3.0.0 from wooorm/dictionaries, commit
+8cfea406b505e4d7df52d5a19bce525df98c54ab; license/attribution in
+LICENSE_fr.txt. PureOffice uses the MPL 2.0 option (MPL-2.0.txt).
+
+es.aff / es.dic: dictionary-es v3.0.0 from wooorm/dictionaries, commit
+8cfea406b505e4d7df52d5a19bce525df98c54ab; license/attribution in
+LICENSE_es.txt. PureOffice uses the MPL 1.1 option (MPL-1.1.txt).
+
+de.aff / de.dic: local Hunspell-format wrapper around the lowercase 50k word
+list WordFrequency/wordfrequency_50k.txt from lleic/de-book-frequency, commit
+b29fab58b36aeffe33c528a234536c441702ed66 (Apache License 2.0, LICENSE_de.txt).
+Entries containing characters outside a-z/ä/ö/ü/ß or malformed hyphenation are
+omitted; duplicate entries are removed. The upstream word list is lowercase, so
+this German dictionary is intentionally capitalization-lenient.

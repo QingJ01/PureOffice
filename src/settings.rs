@@ -48,12 +48,14 @@ pub struct Preferences {
     pub motion: String,
     /// Writer proofreading is on unless the user turns it off in 审阅.
     pub spellcheck_disabled: bool,
+    /// Writer proofreading language; Auto is the union of the supported dictionaries.
+    pub spellcheck_language: pureoffice_core::spellcheck::SpellLanguage,
     /// Personal dictionary entries added from a misspelled word's menu.
     pub spellcheck_words: Vec<String>,
 }
 
 impl Default for Preferences {
-    fn default() -> Self { Preferences { theme: String::new(), feishu: true, english: false, remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), spellcheck_disabled: false, spellcheck_words: vec![] } }
+    fn default() -> Self { Preferences { theme: String::new(), feishu: true, english: false, remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), spellcheck_disabled: false, spellcheck_language: pureoffice_core::spellcheck::SpellLanguage::Auto, spellcheck_words: vec![] } }
 }
 
 impl Preferences {
