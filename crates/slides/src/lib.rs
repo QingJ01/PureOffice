@@ -22,7 +22,7 @@ mod foreign_layout;
 mod chart_xml;
 pub mod xml;
 
-use pureoffice_opc::chart::{Chart, supported_chart};
+use pureoffice_opc::chart::{Chart, has_explicit_axes, supported_chart};
 use pureoffice_opc::{FileKind, Package, REL, Rel, next_rel_id};
 use std::collections::{HashMap,HashSet};
 use xml::{El, esc, parse};
@@ -289,6 +289,8 @@ pub struct Shape {
     /// Picture: the media part.
     pub image: Option<String>,
     pub chart: Option<Chart>,
+    /// Whether the source chart part declares axes; empty charts without them draw no synthetic axes.
+    pub chart_has_explicit_axes: bool,
     pub chart_part: Option<String>,
     pub smart_art: Option<smartart::SmartArt>,
     pub diagram_parts: Option<DiagramParts>,
@@ -310,7 +312,7 @@ pub struct Shape {
 
 impl Shape {
     pub fn new(id: u32, name: &str, geom: &str, (x, y, w, h): (i64, i64, i64, i64)) -> Shape {
-        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, connector_refs:None,text: None,text_margins:DEFAULT_TEXT_MARGINS,text_margins_explicit:false, ph: None, image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
+        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, connector_refs:None,text: None,text_margins:DEFAULT_TEXT_MARGINS,text_margins_explicit:false, ph: None, image: None, chart: None, chart_has_explicit_axes: true, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
     }
 
     /// Moves or resizes the frame; a group's children (absolute coordinates) follow it.
@@ -1420,7 +1422,7 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
     let fill_grad=read_grad(sppr,ctx.theme);let shadow=read_shadow(sppr,ctx.theme);
     let connector_refs=e.path(&["nvCxnSpPr","cNvCxnSpPr"]).and_then(|cxn|Some(ConnectorRefs {start_id:cxn.el("stCxn")?.int("id")?.try_into().ok()?,start_site:cxn.el("stCxn")?.int("idx").unwrap_or(0).try_into().ok()?,end_id:cxn.el("endCxn")?.int("id")?.try_into().ok()?,end_site:cxn.el("endCxn")?.int("idx").unwrap_or(0).try_into().ok()?}));
     let margins_body=e.el("txBody").and_then(|body|body.el("bodyPr"));let text_margins=margins_body.map(|body|[body.int("lIns").unwrap_or(DEFAULT_TEXT_MARGINS[0]),body.int("tIns").unwrap_or(DEFAULT_TEXT_MARGINS[1]),body.int("rIns").unwrap_or(DEFAULT_TEXT_MARGINS[2]),body.int("bIns").unwrap_or(DEFAULT_TEXT_MARGINS[3])]).unwrap_or(DEFAULT_TEXT_MARGINS);let text_margins_explicit=margins_body.is_some_and(|body|["lIns","tIns","rIns","bIns"].iter().any(|name|body.attr(name).is_some()));
-    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, original_gradient:fill_grad.clone(),original_shadow:shadow,shadow_changed:false,fill_grad,shadow,path: None, freeform: None, line, arrow,connector_refs,text: None,text_margins,text_margins_explicit, ph: ph.clone(), image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![],table_rows:vec![],table_cells:vec![],table_losses:vec![], children: vec![], raw, dirty: false, restyled: false };
+    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, original_gradient:fill_grad.clone(),original_shadow:shadow,shadow_changed:false,fill_grad,shadow,path: None, freeform: None, line, arrow,connector_refs,text: None,text_margins,text_margins_explicit, ph: ph.clone(), image: None, chart: None, chart_has_explicit_axes: true, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![],table_rows:vec![],table_cells:vec![],table_losses:vec![], children: vec![], raw, dirty: false, restyled: false };
     match e.local() {
         "sp" | "cxnSp" => {
             s.text = e.el("txBody").map(|t| read_text(t, ctx, ph.as_ref().map(|(a, b)| (a.as_str(), *b)), style_text));
@@ -1460,9 +1462,11 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
                 }
                 if let Some(rid) = e.find("chart").and_then(|c| c.attr("r:id"))
                     && let Some(rel) = ctx.rels.iter().find(|r| r.id == rid && !r.external && r.short_kind() == "chart")
-                    && let Some(chart) = ctx.pkg.text(&rel.target).and_then(|x| supported_chart(&x))
+                    && let Some(xml) = ctx.pkg.text(&rel.target)
+                    && let Some(chart) = supported_chart(&xml)
                 {
                     s.kind = Kind::Chart;
+                    s.chart_has_explicit_axes = has_explicit_axes(&xml);
                     s.chart = Some(chart);
                     s.chart_part = Some(rel.target.clone());
                     s.embed = Some(rid.to_string());

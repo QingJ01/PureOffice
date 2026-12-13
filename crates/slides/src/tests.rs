@@ -1171,10 +1171,11 @@ fn write_demo_ppt() {
 fn libreoffice_title_only_chart_imports_title_and_preserves_part() {
     let original=include_bytes!("../tests/fixtures/libreoffice-title-only-chart.pptx");
     let resaved=include_bytes!("../tests/fixtures/libreoffice-title-only-chart-resaved.pptx");
-    for bytes in [original.as_slice(),resaved.as_slice()] {
+    for (bytes,explicit_axes) in [(original.as_slice(),false),(resaved.as_slice(),true)] {
         let presentation=Presentation::open(bytes).unwrap();
         let shape=presentation.slides[0].shapes.iter().find(|shape|shape.chart_part.is_some()).unwrap();
         assert_eq!(shape.kind,Kind::Chart);
+        assert_eq!(shape.chart_has_explicit_axes,explicit_axes);
         let chart=shape.chart.as_ref().unwrap();
         assert_eq!(chart.title,"Impress sales chart");
         assert!(chart.series.is_empty());

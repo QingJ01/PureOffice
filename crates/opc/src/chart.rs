@@ -806,6 +806,11 @@ fn parse_combo(text: &str) -> Option<(Chart, Vec<usize>)> {
 
 pub fn supported_chart(text: &str) -> Option<Chart> { Chart::parse(text) }
 
+pub fn has_explicit_axes(text: &str) -> bool {
+    let Some(root)=xml::parse(text) else { return false; };
+    root.find("plotArea").is_some_and(|plot|plot.children.iter().any(|node|matches!(node.name.as_str(),"catAx"|"valAx"|"dateAx"|"serAx")))
+}
+
 pub fn global_series_order(text: &str) -> Option<Vec<usize>> {
     supported_chart(text)?;
     let root = xml::parse(text)?;

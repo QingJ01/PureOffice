@@ -197,8 +197,10 @@ impl SlidesView {
             let Some(shape)=shape_at_path_mut(&mut slide.shapes,&path)else{return Some(Err("图表目标不存在 / The chart target no longer exists".into()));};
             if shape.id!=target_id||shape.chart.as_ref()!=Some(&old){return Some(Err("图表模型已改变 / The chart model changed".into()));}
             shape.chart=Some(next.clone());shape.dirty=true;slide.dirty=true;
+            if old.kind!=ChartKind::Combo { shape.chart_has_explicit_axes=true; }
+            let explicit_axes=shape.chart_has_explicit_axes;
             if let Err(error)=candidate.save(){return Some(Err(error));}
-            self.checkpoint();if let Some(s)=self.shape_mut(){s.chart=Some(next);s.dirty=true;}self.changed(cx);
+            self.checkpoint();if let Some(s)=self.shape_mut(){s.chart=Some(next);s.chart_has_explicit_axes=explicit_axes;s.dirty=true;}self.changed(cx);
         }
         Some(Ok(()))
     }
@@ -381,9 +383,10 @@ mod tests {
         let shape=presentation.slides[0].shapes.iter().find(|shape|shape.chart.is_some()).unwrap();let id=shape.id;let chart=shape.chart.clone().unwrap();assert!(chart.series.is_empty());
         let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Title-only chart CSV".into(),window,cx));
         view.update(cx,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());let history=v.undo.len();let flags=(v.dirty,v.pres.slides[0].dirty,v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty);let package_before=v.pres.pkg.write();let generated=v.diagram_text().unwrap();
-            assert!(v.finish_diagram(&generated,cx).unwrap().is_ok());let shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.chart.as_ref(),Some(&chart));assert_eq!((v.dirty,v.pres.slides[0].dirty,shape.dirty),flags);assert_eq!(v.undo.len(),history);assert_eq!(v.pres.pkg.write(),package_before);
+            assert!(v.finish_diagram(&generated,cx).unwrap().is_ok());let shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.chart.as_ref(),Some(&chart));assert!(!shape.chart_has_explicit_axes);assert_eq!((v.dirty,v.pres.slides[0].dirty,shape.dirty),flags);assert_eq!(v.undo.len(),history);assert_eq!(v.pres.pkg.write(),package_before);
             let (mut rows,_)=pureoffice_sheet::csv::read(generated.as_bytes(),false);rows[0][0]="Edited title-only chart".into();let edited=String::from_utf8(pureoffice_sheet::csv::write(&rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&edited,cx).unwrap().is_ok());
-            let updated=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(updated.title,"Edited title-only chart");assert!(updated.series.is_empty());assert_eq!(v.undo.len(),history+1);
+            let shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let updated=shape.chart.as_ref().unwrap();assert_eq!(updated.title,"Edited title-only chart");assert!(updated.series.is_empty());assert!(shape.chart_has_explicit_axes);assert_eq!(v.undo.len(),history+1);
+            let mut saved=v.pres.clone();let reopened=Presentation::open(&saved.save().unwrap()).unwrap();let shape=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();let roundtrip=shape.chart.as_ref().unwrap();assert_eq!(roundtrip.title,"Edited title-only chart");assert!(roundtrip.series.is_empty());assert!(shape.chart_has_explicit_axes);
         });
     }
 
