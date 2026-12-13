@@ -25,6 +25,7 @@ pub mod paste;
 pub mod print;
 pub mod recovery;
 pub mod rtf;
+pub mod spellcheck;
 pub mod store;
 pub mod time;
 pub mod wordart;

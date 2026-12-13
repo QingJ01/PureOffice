@@ -99,6 +99,7 @@ impl WriterView {
         let dialogs = cx.new(|cx| super::dialogs::Dialogs::new(window, cx));
         // M2-comment: docs that already carry 批注 open with the rail on.
         let comments_visible = !doc.comments.is_empty();
+        let prefs = crate::settings::loaded_prefs();
         let mut view = WriterView {
             protection: crate::crypt::ProtectionState::default(),
             core: Core::with_page_state(doc, setup),
@@ -118,6 +119,10 @@ impl WriterView {
             cell_snapshot: vec![],
             nav_open: true,
             format_marks: false,
+            spellcheck_on: !prefs.spellcheck_disabled,
+            spell_user: prefs.spellcheck_words.iter().map(|w| pureoffice_core::spellcheck::normalize(w)).collect(),
+            spell_ignored: Default::default(),
+            spell_cache: Default::default(),
             brush: None,
             brush_sticky: false,
             text_menu: None,

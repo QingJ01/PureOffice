@@ -354,6 +354,15 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
     let extra = if first { px(placed.indent_first * zoom) } else { px(0.) };
     let selection = view.selection_in(block.id, line);
     let caret = view.caret_in(block.id, line);
+    let spell_ranges: Vec<(usize, usize)> = view
+        .spelling_for_block(block)
+        .iter()
+        .filter_map(|m| {
+            let a = m.range.start.max(line.start);
+            let b = m.range.end.min(line.end);
+            (a < b).then(|| (a - line.start, b - line.start))
+        })
+        .collect();
     let align = placed.align;
     let hit = view.line_hits.clone();
     let block_id = block.id;
@@ -431,6 +440,27 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                 let vert_dy=layout::vert_offset(verts.get(i).copied().flatten(),sizes.get(i).copied().unwrap_or(style.size*zoom));
                 let top = bounds.top()+px(baseline+vert_dy)-shaped.ascent;
                 let _ = shaped.paint(point(bounds.left() + dx + *x, top), shaped.ascent + shaped.descent, window, cx);
+            }
+            // Proofreading marks: a continuous zigzag reads as Word's red squiggle.
+            for (a, b) in &spell_ranges {
+                let x0=x_for_rel(&painted,*a);
+                let x1=x_for_rel(&painted,*b);
+                if x1<=x0 {continue;}
+                let x0=f32::from(bounds.left()+dx+x0);
+                let x1=f32::from(bounds.left()+dx+x1);
+                let middle=f32::from(bounds.top()+lh)-2.2*zoom;
+                let amp=(1.2*zoom).max(1.);
+                let step=(3.*zoom).max(2.);
+                let mut path=PathBuilder::stroke(px((1.*zoom).max(1.)));
+                path.move_to(point(px(x0),px(middle)));
+                let mut x=x0;
+                let mut down=true;
+                while x<x1 {
+                    x=(x+step).min(x1);
+                    path.line_to(point(px(x),px(middle+if down {amp} else {-amp})));
+                    down = !down;
+                }
+                if let Ok(path)=path.build() {window.paint_path(path,Theme::danger());}
             }
             // The line's baseline approximated from its text runs: the box's
             // vertical centre sits EQ_MIDDLE·fs above it (the same

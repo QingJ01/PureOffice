@@ -192,7 +192,10 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Big(C::new("rb-rv-track", "跟踪修订", "Track changes", "document_edit", |v, w, cx| v.toggle_tracking(w, cx)).on(|v| v.core.doc.tracking.enabled)),
             Ctl::Small(C::new("rb-rv-author", "修订作者…", "Review author…", "text_font", |v, w, cx| v.open_tracking_author(w, cx))),
         ]),
-        group("校对", "Proofing", "text_t", vec![Ctl::Big(C::new("rb-word-count", "字数统计", "Word count", "text_t", |v, w, cx| v.open_word_count(w, cx)))]),
+        group("校对", "Proofing", "text_t", vec![
+            Ctl::Big(C::new("rb-spellcheck", "拼写检查", "Spelling", "text_case_title", |v, _, cx| v.toggle_spellcheck(cx)).on(|v| v.spellcheck_on)),
+            Ctl::Big(C::new("rb-word-count", "字数统计", "Word count", "text_t", |v, w, cx| v.open_word_count(w, cx))),
+        ]),
     ]);
     let view = tab("tab-view", "视图", "View", vec![
         group("显示", "Show", "eye", vec![

@@ -18,6 +18,10 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10"
 unicode-segmentation = "1.13.3"
+# Writer proofreading tokenizes Latin-script Unicode without treating Han text
+# as one long English candidate.
+unicode-script = "0.5.8"
+unicode-normalization = "0.1.26"
 uuid = { version = "1.28.0", features = ["v4"] }
 # task-40: .doc 图片解码/重编码（PNG/JPEG 原样嵌入，其余转 PNG）。
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
@@ -41,6 +45,8 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # OMML export (src/docx/omml.rs): the same KaTeX crate the app previews with;
 # only its parse tree is used (LaTeX → OMML). Same version as the app.
 katex-rs = { version = "0.3", default-features = false }
+# Writer proofreading: pure-Rust Hunspell reader (no system spellchecker).
+spellbook = "=0.4.2"
 
 # PDF export (src/pdf.rs): Quartz PDFContext + NSAttributedString text, macOS only.
 [target.'cfg(target_os = "macos")'.dependencies]

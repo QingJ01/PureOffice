@@ -46,10 +46,14 @@ pub struct Preferences {
     pub seen_version: String,
     /// 动画: "high" animates folding, the selection and hover; empty keeps them instant.
     pub motion: String,
+    /// Writer proofreading is on unless the user turns it off in 审阅.
+    pub spellcheck_disabled: bool,
+    /// Personal dictionary entries added from a misspelled word's menu.
+    pub spellcheck_words: Vec<String>,
 }
 
 impl Default for Preferences {
-    fn default() -> Self { Preferences { theme: String::new(), feishu: true, english: false, remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new() } }
+    fn default() -> Self { Preferences { theme: String::new(), feishu: true, english: false, remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), spellcheck_disabled: false, spellcheck_words: vec![] } }
 }
 
 impl Preferences {
@@ -108,6 +112,12 @@ pub fn sync_dark(cx: &App) -> bool {
 /// The current preferences (loaded on first use).
 pub fn prefs() -> Preferences {
     if PREFS.read().unwrap().is_none() { load(); }
+    PREFS.read().unwrap().clone().unwrap_or_default()
+}
+
+/// Preferences already loaded by app startup, without touching the library
+/// from view construction (tests build views without the app shell).
+pub(crate) fn loaded_prefs() -> Preferences {
     PREFS.read().unwrap().clone().unwrap_or_default()
 }
 

@@ -249,6 +249,14 @@ pub struct WriterView {
     pub nav_open: bool,
     /// 编辑标记 (M6): ¶ / · / tab arrows painted behind the text.
     pub format_marks: bool,
+    /// Writer proofreading (审阅 › 拼写检查): red marks and correction menu.
+    pub spellcheck_on: bool,
+    /// Personal dictionary, normalized lowercase. Persisted in preferences.
+    spell_user: std::collections::HashSet<String>,
+    /// Words ignored once in this view (not written to preferences).
+    spell_ignored: std::collections::HashSet<String>,
+    /// Per-block scan results until the next edit/dictionary change.
+    spell_cache: RefCell<std::collections::HashMap<BlockId, Rc<Vec<pureoffice_core::spellcheck::Misspelling>>>>,
     /// 格式刷: formatting picked up from the caret, applied to the next selection.
     brush: Option<crate::model::Marks>,
     /// 双击格式刷 (M9): locked — keeps applying to selections until Esc.
@@ -978,6 +986,7 @@ impl WriterView {
         let rejected = self.show_track_error(cx);
         self.pages_stale = true;
         self.autoscroll_pending = true;
+        self.clear_spell_cache();
         self.refresh_find_matches(cx);
         if !rejected {
             self.dirty_flag.set(true);
@@ -1232,12 +1241,17 @@ impl WriterView {
 
     fn on_right_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
-        if let Some(cell) = self.cell_at(ev.position) {
+        let pos = self.pos_at(ev.position, window);
+        // A misspelled word keeps its correction menu even inside a table cell;
+        // other cell clicks still open the structure menu.
+        if let Some(cell) = self.cell_at(ev.position)
+            && pos.and_then(|pos| self.spelling_at(pos)).is_none()
+        {
             self.open_table_menu(ev.position, &cell, cx);
             return;
         }
         // 正文: place the caret at the click, then open the text menu.
-        if let Some(pos) = self.pos_at(ev.position, window) {
+        if let Some(pos) = pos {
             self.core.break_coalescing();
             self.core.sel = Selection::caret(pos);
             self.core.cell_sel = None;
@@ -2036,11 +2050,95 @@ impl WriterView {
         cx.notify();
     }
 
-    /// 写作区 right-click (M6): cut/copy/paste/plain paste/font/paragraph/
-    /// comment/link/clear formatting.
+    // ------------------------------------------------------------- 拼写检查
+
+    /// Misspellings in one prose block. Results are cached until an edit or a
+    /// dictionary change; code blocks and inline-code spans are not proofread.
+    pub(crate) fn spelling_for_block(&self, block: &crate::model::Block) -> Rc<Vec<pureoffice_core::spellcheck::Misspelling>> {
+        if !self.spellcheck_on || matches!(block.kind, BlockKind::Code { .. }) {
+            return Rc::new(vec![]);
+        }
+        if let Some(hit) = self.spell_cache.borrow().get(&block.id) {
+            return hit.clone();
+        }
+        let hits: Vec<_> = pureoffice_core::spellcheck::scan(&block.text, &self.spell_user)
+            .into_iter()
+            .filter(|m| !self.spell_ignored.contains(&pureoffice_core::spellcheck::normalize(&m.word)))
+            .collect();
+        let hits = Rc::new(hits);
+        self.spell_cache.borrow_mut().insert(block.id, hits.clone());
+        hits
+    }
+
+    /// The misspelling at a caret/click position; the word's end counts as inside.
+    pub(crate) fn spelling_at(&self, pos: Pos) -> Option<pureoffice_core::spellcheck::Misspelling> {
+        if !self.spellcheck_on {
+            return None;
+        }
+        let block = render::find_block(&self.core.doc, pos.block)?;
+        self.spelling_for_block(block)
+            .iter()
+            .find(|m| pos.offset >= m.range.start && pos.offset <= m.range.end)
+            .cloned()
+    }
+
+    fn clear_spell_cache(&mut self) {
+        self.spell_cache.borrow_mut().clear();
+    }
+
+    /// 审阅 › 拼写检查: persist the user-facing on/off switch.
+    pub fn toggle_spellcheck(&mut self, cx: &mut Context<Self>) {
+        self.spellcheck_on = !self.spellcheck_on;
+        let mut prefs = crate::settings::prefs();
+        prefs.spellcheck_disabled = !self.spellcheck_on;
+        if let Err(e) = crate::settings::save(&prefs) {
+            self.toast(&format!("{}: {e}", crate::settings::tr("拼写检查设置保存失败", "Could not save spelling settings")));
+        }
+        self.clear_spell_cache();
+        cx.notify();
+    }
+
+    /// Apply one correction from the misspelled word's menu.
+    fn replace_spelling(&mut self, id: BlockId, range: std::ops::Range<usize>, expected: String, replacement: String, cx: &mut Context<Self>) {
+        self.text_menu = None;
+        let valid = self.core.text_of(id).is_some_and(|t| t.text.get(range.clone()) == Some(expected.as_str()));
+        if valid {
+            self.core.replace_in_block(id, range, &replacement);
+            self.changed(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Ignore this spelling until the view is reopened.
+    fn ignore_spelling_once(&mut self, word: String, cx: &mut Context<Self>) {
+        self.spell_ignored.insert(pureoffice_core::spellcheck::normalize(&word));
+        self.text_menu = None;
+        self.clear_spell_cache();
+        cx.notify();
+    }
+
+    /// Add this spelling to the personal dictionary in preferences.
+    fn add_spelling_word(&mut self, word: String, cx: &mut Context<Self>) {
+        let key = pureoffice_core::spellcheck::normalize(&word);
+        self.spell_user.insert(key.clone());
+        self.spell_ignored.remove(&key);
+        let mut prefs = crate::settings::prefs();
+        if !prefs.spellcheck_words.iter().any(|w| pureoffice_core::spellcheck::normalize(w) == key) {
+            prefs.spellcheck_words.push(word);
+        }
+        if let Err(e) = crate::settings::save(&prefs) {
+            self.toast(&format!("{}: {e}", crate::settings::tr("个人词典保存失败", "Could not save the personal dictionary")));
+        }
+        self.text_menu = None;
+        self.clear_spell_cache();
+        cx.notify();
+    }
+
+    /// 写作区 right-click (M6): spelling corrections, then cut/copy/paste/
+    /// plain paste/font/paragraph/comment/link/clear formatting.
     fn text_menu_el(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let pos = self.text_menu?;
-        let item = |id: &'static str, label: &'static str, hint: &'static str| {
+        fn item(id: impl Into<ElementId>, label: SharedString, hint: SharedString) -> Stateful<Div> {
             div()
                 .id(id)
                 .h(px(27.))
@@ -2057,7 +2155,66 @@ impl WriterView {
                 .hover(|s| s.bg(Theme::fill_hover()))
                 .child(label)
                 .child(div().text_size(px(10.5)).text_color(Theme::text_caption()).child(hint))
-        };
+        }
+        let pos = self.text_menu?;
+        let mut rows: Vec<AnyElement> = vec![];
+        let sep = |rows: &mut Vec<AnyElement>| rows.push(div().h(px(1.)).mx(px(8.)).my(px(3.)).bg(Theme::line_border()).into_any_element());
+        if let Some(miss) = self.spelling_at(self.core.sel.head) {
+            let miss_block = self.core.sel.head.block;
+            let suggestions = pureoffice_core::spellcheck::suggestions(&miss.word, &self.spell_user, 5);
+            if suggestions.is_empty() {
+                rows.push(
+                    div()
+                        .h(px(27.))
+                        .mx(px(4.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(Theme::text_caption())
+                        .child(crate::settings::tr("无拼写建议", "No spelling suggestions"))
+                        .into_any_element(),
+                );
+            }
+            for (ix, suggestion) in suggestions.into_iter().enumerate() {
+                let range = miss.range.clone();
+                let expected = miss.word.clone();
+                let replacement = suggestion.clone();
+                rows.push(
+                    item(("tm-spell-fix", ix), suggestion.into(), "".into())
+                        .on_click(cx.listener(move |this, _, _, cx| this.replace_spelling(miss_block, range.clone(), expected.clone(), replacement.clone(), cx)))
+                        .into_any_element(),
+                );
+            }
+            sep(&mut rows);
+            let ignore_word = miss.word.clone();
+            let ignore_label = if crate::settings::english() { format!("Ignore “{ignore_word}”") } else { format!("忽略“{ignore_word}”") };
+            rows.push(
+                item("tm-spell-ignore", ignore_label.into(), "".into())
+                    .on_click(cx.listener(move |this, _, _, cx| this.ignore_spelling_once(ignore_word.clone(), cx)))
+                    .into_any_element(),
+            );
+            let add_word = miss.word.clone();
+            let add_label = if crate::settings::english() { format!("Add “{add_word}” to dictionary") } else { format!("把“{add_word}”加入词典") };
+            rows.push(
+                item("tm-spell-add", add_label.into(), "".into())
+                    .on_click(cx.listener(move |this, _, _, cx| this.add_spelling_word(add_word.clone(), cx)))
+                    .into_any_element(),
+            );
+            sep(&mut rows);
+        }
+        rows.extend([
+            item("tm-cut", "剪切".into(), "⌘X".into()).on_click(cx.listener(|this, _, _, cx| this.cut(cx))).into_any_element(),
+            item("tm-copy", "复制".into(), "⌘C".into()).on_click(cx.listener(|this, _, _, cx| this.copy(cx))).into_any_element(),
+            item("tm-paste", "粘贴".into(), "⌘V".into()).on_click(cx.listener(|this, _, _, cx| this.paste(cx))).into_any_element(),
+            item("tm-paste-plain", "只粘贴文本".into(), "⇧⌘V".into()).on_click(cx.listener(|this, _, _, cx| this.paste_plain(cx))).into_any_element(),
+            div().h(px(1.)).mx(px(8.)).my(px(3.)).bg(Theme::line_border()).into_any_element(),
+            item("tm-font", "字体…".into(), "⌘T".into()).on_click(cx.listener(|this, _, window, cx| this.open_font_dialog(window, cx))).into_any_element(),
+            item("tm-para", "段落…".into(), "".into()).on_click(cx.listener(|this, _, window, cx| this.open_para_dialog(window, cx))).into_any_element(),
+            item("tm-comment", "插入批注".into(), "⌥⌘M".into()).on_click(cx.listener(|this, _, window, cx| this.open_comment_dialog(window, cx))).into_any_element(),
+            item("tm-link", "超链接…".into(), "⌘K".into()).on_click(cx.listener(|this, _, window, cx| this.open_link_dialog(window, cx))).into_any_element(),
+            item("tm-clear", "清除格式".into(), "".into()).on_click(cx.listener(|this, _, _, cx| this.clear_format(cx))).into_any_element(),
+        ]);
         Some(
             deferred(
                 anchored()
@@ -2067,20 +2224,9 @@ impl WriterView {
                         crate::ui::popover()
                             .id("text-menu")
                             .occlude()
-                            .w(px(220.))
+                            .w(px(240.))
                             .py(px(4.))
-                            .children([
-                                item("tm-cut", "剪切", "⌘X").on_click(cx.listener(|this, _, _, cx| this.cut(cx))).into_any_element(),
-                                item("tm-copy", "复制", "⌘C").on_click(cx.listener(|this, _, _, cx| this.copy(cx))).into_any_element(),
-                                item("tm-paste", "粘贴", "⌘V").on_click(cx.listener(|this, _, _, cx| this.paste(cx))).into_any_element(),
-                                item("tm-paste-plain", "只粘贴文本", "⇧⌘V").on_click(cx.listener(|this, _, _, cx| this.paste_plain(cx))).into_any_element(),
-                                div().h(px(1.)).mx(px(8.)).my(px(3.)).bg(Theme::line_border()).into_any_element(),
-                                item("tm-font", "字体…", "⌘T").on_click(cx.listener(|this, _, window, cx| this.open_font_dialog(window, cx))).into_any_element(),
-                                item("tm-para", "段落…", "").on_click(cx.listener(|this, _, window, cx| this.open_para_dialog(window, cx))).into_any_element(),
-                                item("tm-comment", "插入批注", "⌥⌘M").on_click(cx.listener(|this, _, window, cx| this.open_comment_dialog(window, cx))).into_any_element(),
-                                item("tm-link", "超链接…", "⌘K").on_click(cx.listener(|this, _, window, cx| this.open_link_dialog(window, cx))).into_any_element(),
-                                item("tm-clear", "清除格式", "").on_click(cx.listener(|this, _, _, cx| this.clear_format(cx))).into_any_element(),
-                            ]),
+                            .children(rows),
                     ),
             )
             .with_priority(3)
@@ -6000,5 +6146,38 @@ mod ime_tests {
         assert!(initial_status_matches&&accepted_status_matches&&undo_status_matches&&status_identities_match&&accepted_status_advanced&&undo_status_advanced
             &&accepted_changed&&accepted_has_no_tracked_spans&&total_page_changed&&current_page_covered&&document_eq&&setup_eq&&layout_eq&&frame_stability,
             "natural Fluent page status must match the stable Writer page_info after review/undo; see OFFICE_STAGE, OFFICE_FINAL, and *_DIFF output");
+    }
+
+    #[gpui::test]
+    fn writer_spellcheck_scans_prose_skips_code_and_replaces(cx: &mut TestAppContext) {
+        let prose = Block::text("Hello teh world");
+        let prose_id = prose.id;
+        let code = Block::new(BlockKind::Code { lang: String::new(), caption: None, wrap: false }, RichText::plain("teh"));
+        let doc = Document { blocks: vec![prose, code], ..Default::default() };
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, PageSetup::default(), window, cx));
+        view.update(cx, |view, cx| {
+            let hits = view.spelling_for_block(&view.core.doc.blocks[0]);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].word, "teh");
+            assert!(view.spelling_for_block(&view.core.doc.blocks[1]).is_empty());
+            let miss = hits[0].clone();
+            drop(hits);
+            assert_eq!(view.spelling_at(Pos::new(prose_id, miss.range.start + 1)).unwrap().word, "teh");
+            view.replace_spelling(prose_id, miss.range.clone(), "teh".into(), "the".into(), cx);
+            assert_eq!(view.core.text_of(prose_id).unwrap().text, "Hello the world");
+            assert!(view.spelling_for_block(&view.core.doc.blocks[0]).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn writer_spellcheck_ignore_once_hides_word_without_rewriting_it(cx: &mut TestAppContext) {
+        let doc = Document { blocks: vec![Block::text("teh stays teh")], ..Default::default() };
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, PageSetup::default(), window, cx));
+        view.update(cx, |view, cx| {
+            assert_eq!(view.spelling_for_block(&view.core.doc.blocks[0]).len(), 2);
+            view.ignore_spelling_once("teh".into(), cx);
+            assert!(view.spelling_for_block(&view.core.doc.blocks[0]).is_empty());
+            assert_eq!(view.core.doc.blocks[0].text.text, "teh stays teh");
+        });
     }
 }
