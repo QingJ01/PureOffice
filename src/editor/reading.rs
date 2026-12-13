@@ -24,7 +24,7 @@ impl Editor {
         self.core.break_coalescing();
         self.menu = None;
         self.slash = None;
-        self.marked = None;
+        self.end_marked_composition();
         self.hover = None;
         self.img.hover = None;
         self.gap_hover = None;

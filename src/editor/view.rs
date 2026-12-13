@@ -489,7 +489,7 @@ impl Editor {
         self.core.generation = generation.wrapping_add(1);
         self.core.fix_selection();
         self.core.break_coalescing();
-        self.marked = None;
+        self.end_marked_composition();
         self.menu = None;
         self.slash = None;
         self.cat_generation = None;
@@ -573,7 +573,7 @@ impl Editor {
         }
         self.core.pending_marks = None;
         self.core.break_coalescing();
-        self.marked = None;
+        self.end_marked_composition();
         if extend {
             self.toolbar_hidden = false;
         }
@@ -1889,7 +1889,7 @@ impl Editor {
         }
         self.cancel_crop(cx);
         self.slash = None;
-        self.marked = None;
+        self.end_marked_composition();
         self.core.undo();
         self.changed(window, cx);
     }
@@ -1900,7 +1900,7 @@ impl Editor {
         }
         self.cancel_crop(cx);
         self.slash = None;
-        self.marked = None;
+        self.end_marked_composition();
         self.core.redo();
         self.changed(window, cx);
     }
@@ -2203,7 +2203,7 @@ impl Editor {
         self.menu_hovered = false;
         self.slash = None;
         self.toolbar_hidden = false;
-        self.marked = None;
+        self.end_marked_composition();
         self.tables.danger = false;
         self.hide_link_card(cx);
         self.link_ui.target = None;
@@ -2488,6 +2488,12 @@ impl Editor {
         self.changed(window, cx);
     }
 
+    pub(super) fn end_marked_composition(&mut self) {
+        if self.marked.take().is_some() {
+            self.core.end_text_composition();
+        }
+    }
+
     fn head_text(&self) -> Option<String> {
         if self.core.in_block_mode() {
             return None;
@@ -2574,7 +2580,7 @@ impl EntityInputHandler for Editor {
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.marked = None;
+        self.end_marked_composition();
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2583,6 +2589,7 @@ impl EntityInputHandler for Editor {
             return;
         }
         let head = self.core.sel.head.block;
+        let composing = self.marked.is_some();
         if let Some((b, r)) = self.marked.take() {
             self.core.sel = Selection { anchor: Pos::new(b, r.start), head: Pos::new(b, r.end) };
         } else if let Some(r16) = range
@@ -2594,7 +2601,21 @@ impl EntityInputHandler for Editor {
                 self.core.sel = Selection { anchor: Pos::new(head, r.start), head: Pos::new(head, r.end) };
             }
         }
+        if composing && text.is_empty() {
+            self.core.end_text_composition();
+            if !self.core.undo() {
+                self.type_text("", window, cx);
+                return;
+            }
+            self.toolbar_hidden = true;
+            self.goal_x = None;
+            self.changed(window, cx);
+            return;
+        }
         self.type_text(text, window, cx);
+        if composing {
+            self.core.end_text_composition();
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -2608,6 +2629,22 @@ impl EntityInputHandler for Editor {
         self.pointer_hidden = true;
         if self.core.in_block_mode() {
             return;
+        }
+        if text.is_empty() && let Some((b, r)) = self.marked.take() {
+            self.core.end_text_composition();
+            if !self.core.undo() {
+                self.core.replace_in_block(b, r, "");
+            }
+            self.slash = None;
+            self.toolbar_hidden = true;
+            self.changed(window, cx);
+            return;
+        }
+        if matches!(&self.marked, Some((b, _)) if *b != self.core.sel.head.block) {
+            self.end_marked_composition();
+        }
+        if !text.is_empty() && self.marked.is_none() {
+            self.core.begin_text_composition();
         }
         if self.core.text_of(self.core.sel.head.block).is_none() || self.core.sel.head.block != self.core.sel.anchor.block {
             // Atomic caret or a cross-block selection: clear it first.
@@ -2675,3 +2712,53 @@ fn guard<A: Action, F: Fn(&mut Editor, &A, &mut Window, &mut Context<Editor>) + 
 }
 
 impl Editor { pub(crate) fn refresh_theme(&mut self) { self.items_key = None; self.menu = None; } }
+
+#[cfg(test)]
+mod tests {
+    use super::Editor;
+    use crate::editor::core::{Pos, Selection};
+    use crate::model::{Block, Document};
+    use crate::store::PageWidth;
+    use gpui::EntityInputHandler;
+
+    fn blank_editor(cx: &mut gpui::TestAppContext) -> gpui::WindowHandle<Editor> {
+        cx.add_window(|window, cx| {
+            let block = Block::text("");
+            let id = block.id;
+            let mut editor = Editor::new(Document { blocks: vec![block], ..Default::default() }, 0, PageWidth::Standard, window, cx);
+            editor.core.sel = Selection::caret(Pos::new(id, 0));
+            editor
+        })
+    }
+
+    #[gpui::test]
+    fn committed_markdown_pinyin_composition_is_one_undo_step(cx: &mut gpui::TestAppContext) {
+        let window = blank_editor(cx);
+        window.update(cx, |editor, window, cx| {
+            EntityInputHandler::replace_and_mark_text_in_range(editor, None, "n", None, window, cx);
+            std::thread::sleep(std::time::Duration::from_millis(850));
+            EntityInputHandler::replace_and_mark_text_in_range(editor, None, "nihao", None, window, cx);
+            EntityInputHandler::replace_text_in_range(editor, None, "你好", window, cx);
+            assert_eq!(editor.core.doc.blocks[0].text.text, "你好");
+            assert!(editor.core.undo());
+            assert_eq!(editor.core.doc.blocks[0].text.text, "");
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn canceled_markdown_composition_does_not_merge_into_next_undo(cx: &mut gpui::TestAppContext) {
+        let window = blank_editor(cx);
+        window.update(cx, |editor, window, cx| {
+            EntityInputHandler::replace_and_mark_text_in_range(editor, None, "niha", None, window, cx);
+            std::thread::sleep(std::time::Duration::from_millis(850));
+            EntityInputHandler::replace_and_mark_text_in_range(editor, None, "", None, window, cx);
+            assert_eq!(editor.core.doc.blocks[0].text.text, "");
+            EntityInputHandler::replace_and_mark_text_in_range(editor, None, "n", None, window, cx);
+            EntityInputHandler::replace_and_mark_text_in_range(editor, None, "nihao", None, window, cx);
+            EntityInputHandler::replace_text_in_range(editor, None, "你好", window, cx);
+            assert_eq!(editor.core.doc.blocks[0].text.text, "你好");
+            assert!(editor.core.undo());
+            assert_eq!(editor.core.doc.blocks[0].text.text, "");
+        }).unwrap();
+    }
+}
