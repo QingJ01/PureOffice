@@ -541,9 +541,10 @@ fn safe_text_style(text:&str,node:&Node,inherited:&NamespaceScope)->bool {
             &&node.children.iter().all(|child|safe_text_style(text,child,&scope)),
         (DRAWING_NS,"r")=>node.attrs.is_empty()&&empty&&children_are(node,&["rPr","t"])&&child_count(node,"rPr")<=1&&child_count(node,"t")==1
             &&node.children.iter().all(|child|safe_text_style(text,child,&scope)),
-        (DRAWING_NS,"rPr"|"defRPr"|"endParaRPr")=>valid_text_style_attrs(node)&&empty&&children_are(node,&["solidFill","latin","ea"])
-            &&child_count(node,"solidFill")<=1&&child_count(node,"latin")<=1&&child_count(node,"ea")<=1
+        (DRAWING_NS,"rPr"|"defRPr"|"endParaRPr")=>valid_text_style_attrs(node)&&empty&&children_are(node,&["solidFill","latin","ea","uFillTx"])
+            &&child_count(node,"solidFill")<=1&&child_count(node,"latin")<=1&&child_count(node,"ea")<=1&&child_count(node,"uFillTx")<=1
             &&node.children.iter().all(|child|safe_text_style(text,child,&scope)),
+        (DRAWING_NS,"uFillTx")=>node.attrs.is_empty()&&node.children.is_empty()&&empty,
         (DRAWING_NS,"t")=>node.attrs.is_empty()&&node.children.is_empty(),
         (DRAWING_NS,"solidFill")=>safe_style_node(text,node,inherited),
         (DRAWING_NS,"latin"|"ea")=>node_attrs_are(node,&["typeface"])&&node.attr("typeface").is_some_and(|value|!value.is_empty())&&node.children.is_empty()&&empty,
@@ -594,7 +595,7 @@ fn ancestor_is(path:&[(String,String)],namespace:&str,name:&str)->bool {
 
 fn legal_style_location(namespace:&str,name:&str,path:&[(String,String)])->bool {
     match (namespace,name) {
-        (CHART_NS,"lang"|"roundedCorners")=>parent_is(path,CHART_NS,&["chartSpace"]),
+        (CHART_NS,"lang"|"roundedCorners"|"date1904")=>parent_is(path,CHART_NS,&["chartSpace"]),
         (CHART_NS,"autoTitleDeleted")=>parent_is(path,CHART_NS,&["chart"]),
         (CHART_NS,"rich")=>parent_is(path,CHART_NS,&["tx"]),
         (CHART_NS,"overlay")=>parent_is(path,CHART_NS,&["title","legend"]),
@@ -620,15 +621,15 @@ fn legal_style_location(namespace:&str,name:&str,path:&[(String,String)])->bool 
         (DRAWING_NS,"ln")=>parent_is(path,CHART_NS,&["spPr"]),
         (DRAWING_NS,"noFill")=>parent_is(path,CHART_NS,&["spPr"])||parent_is(path,DRAWING_NS,&["ln"]),
         (DRAWING_NS,"round")=>parent_is(path,DRAWING_NS,&["ln"]),
-        (DRAWING_NS,"latin"|"ea")=>parent_is(path,DRAWING_NS,&["rPr","defRPr","endParaRPr"]),
+        (DRAWING_NS,"latin"|"ea"|"uFillTx")=>parent_is(path,DRAWING_NS,&["rPr","defRPr","endParaRPr"]),
         _=>false,
     }
 }
 
 fn style_candidate(namespace:&str,name:&str)->bool {
     match namespace {
-        CHART_NS=>matches!(name,"lang"|"roundedCorners"|"autoTitleDeleted"|"overlay"|"varyColors"|"gapWidth"|"overlap"|"marker"|"smooth"|"invertIfNegative"|"delete"|"noMultiLvlLbl"|"numFmt"|"majorTickMark"|"minorTickMark"|"tickLblPos"|"auto"|"lblAlgn"|"lblOffset"|"crossBetween"|"dLbls"|"txPr"|"spPr"|"hiLowLines"|"majorGridlines"|"rich"),
-        DRAWING_NS=>matches!(name,"bodyPr"|"lstStyle"|"p"|"pPr"|"defRPr"|"rPr"|"endParaRPr"|"r"|"t"|"solidFill"|"srgbClr"|"noFill"|"ln"|"round"|"latin"|"ea"),
+        CHART_NS=>matches!(name,"lang"|"roundedCorners"|"date1904"|"autoTitleDeleted"|"overlay"|"varyColors"|"gapWidth"|"overlap"|"marker"|"smooth"|"invertIfNegative"|"delete"|"noMultiLvlLbl"|"numFmt"|"majorTickMark"|"minorTickMark"|"tickLblPos"|"auto"|"lblAlgn"|"lblOffset"|"crossBetween"|"dLbls"|"txPr"|"spPr"|"hiLowLines"|"majorGridlines"|"rich"),
+        DRAWING_NS=>matches!(name,"bodyPr"|"lstStyle"|"p"|"pPr"|"defRPr"|"rPr"|"endParaRPr"|"r"|"t"|"solidFill"|"srgbClr"|"noFill"|"ln"|"round"|"latin"|"ea"|"uFillTx"),
         _=>false,
     }
 }
@@ -656,6 +657,7 @@ fn strip_libreoffice_style(text:&str)->Option<String> {
         if namespace==DRAWING_NS&&matches!(name,"p"|"r"|"t")&&!safe_text_style(text,node,inherited){return None;}
         let removable=match (namespace.as_str(),name) {
             (CHART_NS,"lang")=>simple_style_leaf(node,&["val"],|value|!value.is_empty()),
+            (CHART_NS,"date1904")=>simple_style_leaf(node,&["val"],|value|value=="0"),
             (CHART_NS,"roundedCorners"|"autoTitleDeleted"|"overlay"|"varyColors")=>simple_style_leaf(node,&["val"],|value|matches!(value,"0"|"1")),
             (CHART_NS,"gapWidth")=>simple_style_leaf(node,&["val"],|value|value.parse::<u16>().ok().is_some_and(|value|value<=500)),
             (CHART_NS,"overlap")=>simple_style_leaf(node,&["val"],|value|value.parse::<i16>().ok().is_some_and(|value|(-100..=100).contains(&value))),
@@ -675,7 +677,7 @@ fn strip_libreoffice_style(text:&str)->Option<String> {
             (DRAWING_NS,"bodyPr"|"lstStyle"|"pPr"|"rPr"|"defRPr"|"endParaRPr")=>rich&&safe_text_style(text,node,inherited),
             _=>false,
         };
-        if namespace==CHART_NS&&matches!(name,"lang"|"roundedCorners"|"autoTitleDeleted"|"overlay"|"varyColors"|"gapWidth"|"overlap"|"marker"|"smooth"|"invertIfNegative"|"delete"|"noMultiLvlLbl"|"numFmt"|"majorTickMark"|"minorTickMark"|"tickLblPos"|"auto"|"lblAlgn"|"lblOffset"|"crossBetween"|"dLbls"|"txPr"|"hiLowLines"|"majorGridlines") {
+        if namespace==CHART_NS&&matches!(name,"lang"|"roundedCorners"|"date1904"|"autoTitleDeleted"|"overlay"|"varyColors"|"gapWidth"|"overlap"|"marker"|"smooth"|"invertIfNegative"|"delete"|"noMultiLvlLbl"|"numFmt"|"majorTickMark"|"minorTickMark"|"tickLblPos"|"auto"|"lblAlgn"|"lblOffset"|"crossBetween"|"dLbls"|"txPr"|"hiLowLines"|"majorGridlines") {
             if !removable{return None;}edits.push(node.span);return Some(());
         }
         if namespace==CHART_NS&&name=="spPr" {
