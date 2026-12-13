@@ -406,7 +406,11 @@ fn standard_decrypt(info: &[u8], package: &[u8], password: &str, cancelled: Opti
     let size = usize::try_from(u64::from_le_bytes(package[..8].try_into().unwrap_or_default())).map_err(|_|CryptoError::Corrupt("package size does not fit this platform".into()))?;
     if size as u64>MAX_PACKAGE_BYTES{return Err(CryptoError::Corrupt("Standard package exceeds 512 MiB".into()));}
     let expected=size.checked_add(15).ok_or_else(||CryptoError::Corrupt("Standard package size overflow".into()))?/16*16;
-    if package.len().checked_sub(8)!=Some(expected){return Err(CryptoError::Corrupt("Standard ciphertext length does not match declared size".into()));}
+    // Some producers use whole-block padding and append one more AES block when
+    // the plaintext is already aligned; others stop at the partially padded block.
+    let expected_full_block=(size/16+1)*16;
+    let actual=package.len().checked_sub(8).ok_or_else(||CryptoError::Corrupt("Standard ciphertext length does not match declared size".into()))?;
+    if actual!=expected&&actual!=expected_full_block{return Err(CryptoError::Corrupt("Standard ciphertext length does not match declared size".into()));}
     let mut out = ecb_decrypt(&key, &package[8..])?;
     if out.len() < size {
         return Err(CryptoError::Corrupt("package shorter than its size".into()));
@@ -623,12 +627,12 @@ mod tests {
 
     /// A small Standard-encryption fixture using the published msoffcrypto
     /// verifier vector for `Password1234_`; no team or user data.
-    fn standard_test_container(plain:&[u8])->Vec<u8> {
+    fn standard_test_container(plain:&[u8],full_block_padding:bool)->Vec<u8> {
         let key:[u8;16]=[0x40,0xb1,0x3a,0x71,0xf9,0x0b,0x96,0x6e,0x37,0x54,0x08,0xf2,0xd1,0x81,0xa1,0xaa];
         let salt=[0xe8,0x82,0x66,0x49,0x0c,0x5b,0xd1,0xee,0xbd,0x2b,0x43,0x94,0xe3,0xf8,0x30,0xef];
         let verifier=[0x51,0x6f,0x73,0x2e,0x96,0x6f,0xac,0x17,0xb1,0xc5,0xd7,0xd8,0xcc,0x36,0xc9,0x28];
         let verifier_hash=[0x2b,0x61,0x68,0xda,0xbe,0x29,0x11,0xad,0x2b,0xd3,0x7c,0x17,0x46,0x74,0x5c,0x14,0xd3,0xcf,0x1b,0xb1,0x40,0xa4,0x8f,0x4e,0x6f,0x3d,0x23,0x88,0x08,0x72,0xb1,0x6a];
-        let mut padded=plain.to_vec(); padded.resize(plain.len().div_ceil(16)*16,0);
+        let mut padded=plain.to_vec(); padded.resize((plain.len()/16+usize::from(full_block_padding||!plain.len().is_multiple_of(16)))*16,0);
         let mut package=(plain.len() as u64).to_le_bytes().to_vec();
         package.extend(ecb_encrypt_aes128(&key,&padded));
         let mut header=Vec::new();
@@ -663,7 +667,7 @@ mod tests {
     #[test]
     fn standard_decrypts_ecma376_aes_layout_and_rejects_wrong_password() {
         let plain=zip();
-        let sealed=standard_test_container(&plain);
+        let sealed=standard_test_container(&plain,false);
         assert!(cfb::CompoundFile::open_strict(std::io::Cursor::new(&sealed)).is_ok());
         assert_eq!(decrypt(&sealed,"Password1234_").unwrap(),plain.clone());
         assert_eq!(decrypt(&sealed,"Test123"),Err(CryptoError::WrongPassword));
@@ -671,6 +675,13 @@ mod tests {
         for name in ["EncryptionInfo","EncryptedPackage"] { patch_dir_entry(&mut adjacent_red,name,DIR_ENTRY_COLOR,&[0]); }
         assert!(cfb::CompoundFile::open_strict(std::io::Cursor::new(&adjacent_red)).is_err());
         assert_eq!(decrypt(&adjacent_red,"Password1234_").unwrap(),plain);
+    }
+
+    #[test]
+    fn standard_decrypts_aligned_plaintext_with_full_padding_block() {
+        let plain=[7u8;32];
+        let sealed=standard_test_container(&plain,true);
+        assert_eq!(decrypt(&sealed,"Password1234_").unwrap(),plain.to_vec());
     }
 
     #[test]
