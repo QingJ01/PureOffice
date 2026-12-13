@@ -39,6 +39,24 @@ fn name_labels(error:&str)->(&'static str,&'static str) {
     }
 }
 
+
+fn data_validation_labels(error:&str)->(&'static str,&'static str) {
+    let error=error.to_ascii_lowercase();
+    if error.contains("range") {
+        ("应用区域无效：请输入单元格或矩形区域，如 A1:B10。","Invalid range: enter a cell or rectangular range, such as A1:B10.")
+    } else if error.contains("first") {
+        ("验证条件无效：请填写第一个值或公式。","Invalid validation rule: enter the first value or formula.")
+    } else if error.contains("second") {
+        ("验证条件无效：介于／不介于需要填写第二个值。","Invalid validation rule: enter the second value for between/not between.")
+    } else if error.contains("formula")||error.contains("delimiter") {
+        ("验证公式无效：请检查括号、引号及末尾多余字符。","Invalid validation formula: check brackets, quotes, and trailing characters.")
+    } else if error.contains("not found")||error.contains("index") {
+        ("验证规则已变更：请重新选择后重试。","The validation rule has changed. Select it again and retry.")
+    } else {
+        ("数据验证操作失败：请检查条件、公式与应用区域后重试。","Could not update data validation. Check the rule, formulas, and range, then try again.")
+    }
+}
+
 fn sheet_rename_labels(error:&str)->(&'static str,&'static str) {
     let error=error.to_ascii_lowercase();
     if error.contains("already exists") {
@@ -53,6 +71,7 @@ fn sheet_rename_labels(error:&str)->(&'static str,&'static str) {
 pub(super) fn conditional(error:&str)->SharedString {let (zh,en)=conditional_labels(error);crate::settings::tr(zh,en).into()}
 pub(super) fn defined_name(error:&str)->SharedString {let (zh,en)=name_labels(error);crate::settings::tr(zh,en).into()}
 pub(super) fn sheet_rename(error:&str)->SharedString {let (zh,en)=sheet_rename_labels(error);crate::settings::tr(zh,en).into()}
+pub(super) fn data_validation(error:&str)->SharedString {let (zh,en)=data_validation_labels(error);crate::settings::tr(zh,en).into()}
 
 #[cfg(test)]
 mod tests {

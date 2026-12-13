@@ -19,6 +19,9 @@ impl Workbook {
         if (!self.charts.is_empty()||!self.pivots.is_empty()||crate::pivot::has_foreign_parts(self))&&!matches!(kind,Xlsx|Xlsm|Xltx) {
             r.add("sheet.objects","图表和数据透视表必须使用 XLSX 系列格式","Charts and pivot tables require XLSX; save a copy as .xlsx",true);
         }
+        if self.validations.values().any(|rules|!rules.is_empty())&&!matches!(kind,Xlsx|Xlsm|Xltx) {
+            r.add("sheet.data-validation","单元格数据验证规则不能写入目标格式；保存后将丢失","Cell data validation rules cannot be written to the destination format and will be lost",false);
+        }
         if !matches!(kind,Xls|Csv|Tsv) {return r;}
         let names=self.sheet_names();
         let defined=if kind==Xls {crate::xls_names::plan(self)} else {Default::default()};let name_indexes=defined.indexes();
@@ -188,6 +191,15 @@ mod tests {
         }).unwrap();
         assert!(w.compatibility_report(FileKind::Xls).has("sheet.conditional"));
     }
+    #[test]
+    fn validation_loss_is_reported_for_limited_formats_only() {
+        use crate::{DataValidation,DvKind};
+        let mut w=Workbook::new("validation compatibility");
+        w.dv_add(0,DataValidation{sqref:"A1".into(),kind:DvKind::List,formula1:Some("\"a,b\"".into()),..Default::default()}).unwrap();
+        for kind in [FileKind::Xls,FileKind::Csv,FileKind::Tsv] {assert!(w.compatibility_report(kind).has("sheet.data-validation"),"{kind:?}");}
+        for kind in [FileKind::Xlsx,FileKind::Xlsm,FileKind::Xltx] {assert!(!w.compatibility_report(kind).has("sheet.data-validation"),"{kind:?}");}
+    }
+
     #[test]
     fn compatibility_macro_protection_and_safe_roundtrip() {
         let bytes=Workbook::new("macro").save(FileKind::Xlsm).unwrap();

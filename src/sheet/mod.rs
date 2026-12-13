@@ -9,6 +9,7 @@ mod ribbon;
 mod analysis;
 mod names;
 mod errors;
+mod validation_ui;
 pub(crate) mod borders;
 pub(crate) mod text;
 use borders::{BorderRect, BorderSide};
@@ -20,7 +21,7 @@ use crate::input::{self as field, TextField, TextFieldEvent};
 use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use gpui::{prelude::FluentBuilder, *};
 use pureoffice_opc::{Family, FileKind};
-use pureoffice_sheet::{Clip, Edges, Workbook, calc, column_name, history::WorkbookHistory};
+use pureoffice_sheet::{Clip, DataValidation, DvErrorStyle, Edges, Workbook, calc, column_name, history::WorkbookHistory, time_serial_input};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -98,6 +99,8 @@ pub struct SheetView {
     pub fill_color: u32,
     /// The open 自动筛选 dropdown: the column it belongs to.
     filter_menu: Option<i32>,
+    /// The open validation list dropdown: its cell.
+    dv_menu: Option<(i32, i32)>,
     /// Fill-handle drag in progress: the cell under the pointer.
     filling: Option<(i32, i32)>,
     /// The open 条件格式 / 自定义筛选 dialog (fields created on open).
@@ -119,6 +122,10 @@ pub enum Dlg {
     Filter(i32, usize, Entity<TextField>),
     /// 页面设置 for the active sheet.
     PageSetup(PageSetupDlg),
+    /// 数据验证 manager/editor.
+    DataValidation(validation_ui::DataValidationDialog),
+    /// Warning/information confirmation for invalid typed input.
+    ValidationAlert(validation_ui::ValidationAlert),
     Pivot(analysis::PivotDialog),
     PivotDelete(String),
     Chart(analysis::ChartDialog),
@@ -209,16 +216,39 @@ pub(super) fn swatch_row(id: &'static str, field: &Entity<TextField>, cx: &mut C
     row
 }
 
-fn submit_cell_input(wb:&mut Workbook,sheet:u32,row:i32,column:i32,text:&str)->Result<(),String> {
+fn normalized_cell_input(wb:&Workbook,sheet:u32,row:i32,column:i32,text:&str)->Result<String,String> {
     let style=wb.model.get_cell_style(sheet,row,column)?;
-    let value=if text.trim_start().starts_with('\'')||!time_only_format(&style.num_fmt) {text.to_owned()} else {
-        match parse_clock_input(text) {
-            Ok(Some(value))=>value.to_string(),
-            Ok(None)=>text.to_owned(),
-            Err(())=>return Err(crate::settings::tr("时间格式无效","Invalid time").into()),
+    if text.trim_start().starts_with('\'') {return Ok(text.to_owned());}
+    if wb.dv_at(sheet,row,column).is_some_and(|rule|matches!(rule.kind,pureoffice_sheet::DvKind::Time)) && let Some(serial)=time_serial_input(text) {return Ok(serial.to_string());}
+    if !time_only_format(&style.num_fmt) {return Ok(text.to_owned());}
+    match parse_clock_input(text) {
+        Ok(Some(value))=>Ok(value.to_string()),
+        Ok(None)=>Ok(text.to_owned()),
+        Err(())=>Err(crate::settings::tr("时间格式无效","Invalid time").into()),
+    }
+}
+
+fn validation_issue(wb:&Workbook,sheet:u32,row:i32,column:i32,value:&str)->Option<(DataValidation,String)> {
+    let rule=wb.dv_at(sheet,row,column)?;
+    if !rule.show_error {return None;}
+    wb.validate_input(sheet,row,column,value).err().map(|message|{
+        let message=if message=="The value does not match the data validation rule" {crate::settings::tr("输入值不符合此单元格的数据验证规则","The value does not match the data validation rule").into()} else {message};
+        (rule,message)
+    })
+}
+
+fn submit_cell_input(wb:&mut Workbook,sheet:u32,row:i32,column:i32,text:&str)->Result<Option<String>,String> {
+    let value=normalized_cell_input(wb,sheet,row,column,text)?;
+    let mut warning=None;
+    if let Some((rule,message))=validation_issue(wb,sheet,row,column,&value) {
+        match rule.error_style {
+            DvErrorStyle::Stop=>return Err(message),
+            DvErrorStyle::Warning=>warning=Some(format!("{}{}",crate::settings::tr("警告：","Warning: "),message)),
+            DvErrorStyle::Information=>warning=Some(format!("{}{}",crate::settings::tr("提示：","Note: "),message)),
         }
-    };
-    wb.model.set_user_input(sheet,row,column,&value)
+    }
+    wb.model.set_user_input(sheet,row,column,&value)?;
+    Ok(warning)
 }
 
 fn time_only_format(format:&str)->bool {
@@ -355,7 +385,7 @@ impl SheetView {
             f
         });
         let subs = vec![cx.subscribe_in(&field, window, |this, _f, ev: &TextFieldEvent, window, cx| this.on_field(*ev, window, cx))];
-        let mut v = SheetView { protection: crate::crypt::ProtectionState::default(), wb, history, field, name_field, name_error:false, mode: Mode::Ready, path, title, dirty: false, save_pending: false, save_fingerprint:None, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, filling: None, dlg: None, chart_index: None, chart_drag:None,grid_origin:Rc2::default(), _subs: subs };
+        let mut v = SheetView { protection: crate::crypt::ProtectionState::default(), wb, history, field, name_field, name_error:false, mode: Mode::Ready, path, title, dirty: false, save_pending: false, save_fingerprint:None, ribbon: Default::default(), zoom: 1., dragging: false, anchor: (1, 1), clip: None, wheel: (0., 0.), grid_size: (800., 600.), note: None, find: None, font_color: 0xC00000, fill_color: 0xFFFF00, filter_menu: None, dv_menu: None, filling: None, dlg: None, chart_index: None, chart_drag:None,grid_origin:Rc2::default(), _subs: subs };
         v._subs.push(name_sub);
         v._subs.push(name_focus);
         let (_, r, c) = v.wb.model.get_selected_cell();
@@ -448,9 +478,18 @@ impl SheetView {
         let sheet = self.sheet();
         let before = self.wb.model.get_cell_content(sheet, r, c).unwrap_or_default();
         if text != before {
-            match submit_cell_input(&mut self.wb, sheet, r, c, &text) {
-                Ok(()) => { self.wb.model.evaluate(); self.changed(cx); }
-                Err(e) => { self.note = Some(e.into()); cx.notify(); }
+            match normalized_cell_input(&self.wb,sheet,r,c,&text) {
+                Ok(value)=>{
+                    if let Some((rule,message))=validation_issue(&self.wb,sheet,r,c,&value) && !matches!(rule.error_style,DvErrorStyle::Stop) {
+                        self.dlg=Some(Dlg::ValidationAlert(validation_ui::ValidationAlert{sheet,row:r,column:c,value,message,warning:matches!(rule.error_style,DvErrorStyle::Warning)}));
+                    } else {
+                        match submit_cell_input(&mut self.wb, sheet, r, c, &text) {
+                            Ok(warning) => { self.wb.model.evaluate(); self.changed(cx); if let Some(warning)=warning {self.note=Some(warning.into());cx.notify();} }
+                            Err(e) => { self.note = Some(e.into()); cx.notify(); }
+                        }
+                    }
+                }
+                Err(e)=>{self.note=Some(e.into());cx.notify();}
             }
         }
         self.cancel(cx);
@@ -1117,6 +1156,7 @@ impl SheetView {
     pub fn insert_rows(&mut self, cx: &mut Context<Self>) {
         let (r1, _, r2, _) = self.wb.selection();
         if self.wb.model.insert_rows(self.sheet(), r1, r2 - r1 + 1).is_ok() {
+            self.wb.dv_adjust_ranges(self.sheet(), true, r1, r2 - r1 + 1, true);
             self.changed(cx);
         }
     }
@@ -1124,6 +1164,7 @@ impl SheetView {
     pub fn insert_cols(&mut self, cx: &mut Context<Self>) {
         let (_, c1, _, c2) = self.wb.selection();
         if self.wb.model.insert_columns(self.sheet(), c1, c2 - c1 + 1).is_ok() {
+            self.wb.dv_adjust_ranges(self.sheet(), false, c1, c2 - c1 + 1, true);
             self.changed(cx);
         }
     }
@@ -1131,6 +1172,7 @@ impl SheetView {
     pub fn delete_rows(&mut self, cx: &mut Context<Self>) {
         let (r1, _, r2, _) = self.wb.selection();
         if self.wb.model.delete_rows(self.sheet(), r1, r2 - r1 + 1).is_ok() {
+            self.wb.dv_adjust_ranges(self.sheet(), true, r1, r2 - r1 + 1, false);
             self.changed(cx);
         }
     }
@@ -1138,6 +1180,7 @@ impl SheetView {
     pub fn delete_cols(&mut self, cx: &mut Context<Self>) {
         let (_, c1, _, c2) = self.wb.selection();
         if self.wb.model.delete_columns(self.sheet(), c1, c2 - c1 + 1).is_ok() {
+            self.wb.dv_adjust_ranges(self.sheet(), false, c1, c2 - c1 + 1, false);
             self.changed(cx);
         }
     }
@@ -1345,6 +1388,11 @@ impl SheetView {
             Some(Dlg::PivotDelete(_)) => (crate::settings::tr("删除透视表", "Delete pivot"),crate::fd::message(crate::fd::Tone::Warning,crate::settings::tr("将删除透视表的配置和输出区域。工作表本身和区域外的数据不受影响。","This removes the pivot and its output range. The sheet and cells outside it are kept.")).into_any_element(),"pivot-delete-ok"),
             Some(Dlg::Chart(_)) => (crate::settings::tr("图表属性", "Chart properties"), self.chart_dialog(cx), "chart-ok"),
             Some(Dlg::Pivot(_)) => (crate::settings::tr("数据透视表", "Pivot table"), self.pivot_dialog(cx), "pivot-ok"),
+            Some(Dlg::DataValidation(_)) => (crate::settings::tr("数据验证", "Data Validation"), self.data_validation_dialog(cx), "dv-ok"),
+            Some(Dlg::ValidationAlert(alert)) => {
+                let tone=if alert.warning {crate::fd::Tone::Warning} else {crate::fd::Tone::Info};
+                (crate::settings::tr("数据验证","Data Validation"),crate::fd::message(tone,alert.message.clone()).into_any_element(),"dv-alert-ok")
+            }
             Some(Dlg::CellIs(op, f1, f2, preset, error)) => {
                 let op = *op;
                 let preset = *preset;
@@ -1424,8 +1472,8 @@ impl SheetView {
         let viewport_width=f32::from(_window.viewport_size().width);
         let manager=matches!(self.dlg,Some(Dlg::Names(_)|Dlg::CfManager(_)));
         let rename_backdrop=matches!(self.dlg,Some(Dlg::RenameSheet(_)));
-        let dialog_width=if manager {manager_dialog_width(viewport_width)} else {match self.dlg {Some(Dlg::Chart(_))=>(viewport_width-32.).min(720.),Some(Dlg::Pivot(_))=>680.,Some(Dlg::PageSetup(_))=>520.,Some(Dlg::CellIs(..)|Dlg::Filter(..))=>480.,_=>400.}};
-        let ok_label=match self.dlg {Some(Dlg::RenameSheet(_))=>crate::settings::tr("重命名","Rename"),Some(Dlg::Names(_))=>crate::settings::tr("保存名称","Save name"),Some(Dlg::CfManager(_))=>crate::settings::tr("保存规则","Save rule"),Some(Dlg::PivotDelete(_))=>crate::settings::tr("删除","Delete"),_=>crate::settings::tr("确定","OK")};
+        let dialog_width=if manager {manager_dialog_width(viewport_width)} else {match self.dlg {Some(Dlg::Chart(_))=>(viewport_width-32.).min(720.),Some(Dlg::Pivot(_))=>680.,Some(Dlg::PageSetup(_))=>520.,Some(Dlg::DataValidation(_))=>580.,Some(Dlg::CellIs(..)|Dlg::Filter(..))=>480.,_=>400.}};
+        let ok_label=match self.dlg {Some(Dlg::RenameSheet(_))=>crate::settings::tr("重命名","Rename"),Some(Dlg::Names(_))=>crate::settings::tr("保存名称","Save name"),Some(Dlg::CfManager(_))=>crate::settings::tr("保存规则","Save rule"),Some(Dlg::PivotDelete(_))=>crate::settings::tr("删除","Delete"),Some(Dlg::ValidationAlert(_))=>crate::settings::tr("保留输入","Keep entry"),_=>crate::settings::tr("确定","OK")};
         let cancel_label=if manager {crate::settings::tr("关闭","Close")} else {crate::settings::tr("取消","Cancel")};
         let card = crate::fd::card("sheet-dlg").debug_selector(||"sheet-dialog-card".to_string())
             .w(px(dialog_width))
@@ -1443,6 +1491,8 @@ impl SheetView {
                     Some(Dlg::CellIs(..)) => v.apply_cf(w, cx),
                     Some(Dlg::Filter(..)) => v.apply_custom_filter(w, cx),
                     Some(Dlg::PageSetup(..)) => v.apply_page_setup(w, cx),
+                    Some(Dlg::DataValidation(..)) => v.apply_data_validation_public(w, cx),
+                    Some(Dlg::ValidationAlert(..)) => v.accept_validation_alert(w, cx),
                     Some(Dlg::Pivot(..)) => v.apply_pivot(w, cx),
                     Some(Dlg::PivotDelete(part)) => { let part=part.clone(); v.close_dlg(w,cx); v.delete_pivot(&part,false,cx); },
                     Some(Dlg::Chart(..)) => v.apply_chart(w, cx),
@@ -1686,6 +1736,12 @@ impl DocView for SheetView {
         let mut v = vec![];
         if let Some(n) = &self.note {
             v.push(n.clone());
+        } else {
+            let (row,column)=self.cursor();
+            if let Some(rule)=self.wb.dv_at(self.sheet(),row,column) && rule.show_input && !rule.prompt.is_empty() {
+                let text=if rule.prompt_title.is_empty() {rule.prompt} else {format!("{}: {}",rule.prompt_title,rule.prompt)};
+                v.push(text.into());
+            }
         }
         let s = self.wb.stats();
         let (r1, c1, r2, c2) = self.wb.selection();
@@ -2017,6 +2073,49 @@ impl Render for SheetView {
                 }
             }
         }
+        // 数据验证序列: the active cell gets a dropdown arrow when its rule
+        // supplies choices; choosing one is ordinary typed input.
+        let mut dv_panel: Option<AnyElement> = None;
+        let dv_arrow = if (r1, c1) == (r2, c2) {
+            let (vr, vc) = (r1, c1);
+            let values = self.wb.dv_list_values(sheet, vr, vc);
+            if values.is_empty() {
+                None
+            } else {
+                let found = span(vr, vr, &rows).zip(span(vc, vc, &cols));
+                found.map(|((_, y1), (x0, x1))| {
+                    let filter_here = self.wb.auto_filter(sheet).is_some_and(|f| f.range.0 == vr && vc >= f.range.1 && vc <= f.range.3);
+                    let open = self.dv_menu == Some((vr, vc));
+                    if open {
+                        dv_panel = Some(self.dv_menu_el(vr, vc, x0, y1, window, cx));
+                    }
+                    div()
+                        .id("dv-arrow")
+                        .debug_selector(||"dv-arrow".to_string())
+                        .absolute()
+                        .left(px(x1 - if filter_here { 30. } else { 16. }))
+                        .top(px(y1 - 17.))
+                        .size(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(3.))
+                        .occlude()
+                        .cursor_pointer()
+                        .bg(fluent::surface())
+                        .border_1()
+                        .border_color(accent)
+                        .when(open, |d| d.bg(fluent::accent_soft(Family::Sheet)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.dv_menu = if open { None } else { Some((vr, vc)) };
+                            cx.notify();
+                        }))
+                        .child(fluent::icon("chevron_down", 9., accent))
+                        .into_any_element()
+                })
+            }
+        } else { None };
         // The cell editor over the active cell.
         let editing = self.mode != Mode::Ready;
         let editor = span(cr, cr, &rows).zip(span(cc, cc, &cols)).filter(|_| editing).map(|((y0, y1), (x0, x1))| {
@@ -2075,9 +2174,11 @@ impl Render for SheetView {
             .children(handle)
             .children(fill_prev)
             .children(arrows)
+            .children(dv_arrow)
             .children(editor)
             .children(self.floating_charts(&cols,&rows,grid_w,grid_h.max(100.),cx))
             .children(filter_panel)
+            .children(dv_panel)
             .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
                 // The fill handle sits over the corner cell; grab it first.
                 if let Some((hx, hy)) = handle_xy {
@@ -2650,6 +2751,40 @@ mod time_input_tests {
         }
         wb.model.evaluate();assert_eq!(number(&wb,5,3),43844.);assert!(matches!(cell(&wb,6,3),CellValue::String(_)));assert!(matches!(cell(&wb,7,3),CellValue::String(_)));assert!(matches!(cell(&wb,8,3),CellValue::String(_)));assert!(matches!(cell(&wb,9,3),CellValue::String(_)));
         wb.model.update_range_style(&Area {sheet:0,row:10,column:3,width:1,height:1},"num_fmt","h:mm").unwrap();submit_cell_input(&mut wb,0,10,3,"0.5").unwrap();assert_eq!(number(&wb,10,3),0.5);
+    }
+}
+
+#[cfg(test)]
+mod validation_input_tests {
+    use super::submit_cell_input;
+    use pureoffice_sheet::{DataValidation,DvErrorStyle,DvKind,Workbook};
+
+    fn rule(style:DvErrorStyle,show_error:bool)->DataValidation {
+        DataValidation{sqref:"A1".into(),kind:DvKind::Whole,operator:pureoffice_sheet::DvOperator::Between,formula1:Some("1".into()),formula2:Some("10".into()),show_error,error_style:style,error:"bad number".into(),..Default::default()}
+    }
+
+    #[test]
+    fn typed_input_follows_stop_warning_information_and_silent_error_styles() {
+        let mut wb=Workbook::new("validation input");wb.dv_add(0,rule(DvErrorStyle::Stop,true)).unwrap();
+        let before=wb.model.to_bytes();assert_eq!(submit_cell_input(&mut wb,0,1,1,"99").unwrap_err(),"bad number");assert_eq!(wb.model.to_bytes(),before);
+        submit_cell_input(&mut wb,0,1,1,"5").unwrap();
+
+        let mut wb=Workbook::new("validation warning");wb.dv_add(0,rule(DvErrorStyle::Warning,true)).unwrap();
+        let warning=submit_cell_input(&mut wb,0,1,1,"99").unwrap();assert!(warning.is_some_and(|w|w.contains("bad number")));assert_eq!(wb.model.get_cell_content(0,1,1).unwrap(),"99");
+
+        let mut wb=Workbook::new("validation information");wb.dv_add(0,rule(DvErrorStyle::Information,true)).unwrap();
+        assert!(submit_cell_input(&mut wb,0,1,1,"99").unwrap().is_some());
+
+        let mut wb=Workbook::new("validation silent");wb.dv_add(0,rule(DvErrorStyle::Stop,false)).unwrap();
+        assert!(submit_cell_input(&mut wb,0,1,1,"99").unwrap().is_none());assert_eq!(wb.model.get_cell_content(0,1,1).unwrap(),"99");
+    }
+
+    #[test]
+    fn time_validation_input_is_stored_as_a_serial_even_in_a_general_cell() {
+        let mut time=rule(DvErrorStyle::Stop,true);time.kind=DvKind::Time;time.formula1=Some("TIME(9,0,0)".into());time.formula2=Some("TIME(17,0,0)".into());
+        let mut wb=Workbook::new("validation time input");wb.dv_add(0,time).unwrap();
+        submit_cell_input(&mut wb,0,1,1,"12:00").unwrap();wb.model.evaluate();
+        assert_eq!(wb.model.get_cell_content(0,1,1).unwrap(),"0.5");
     }
 }
 
