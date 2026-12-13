@@ -7,6 +7,7 @@ use crate::theme::Theme;
 use gpui::*;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
@@ -51,8 +52,6 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextFieldEvent {
     Changed,
-    Undo,
-    Redo,
     Submit,
     /// Shift+Enter (查找: previous match).
     ShiftSubmit,
@@ -70,6 +69,20 @@ pub enum TextFieldEvent {
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(u64::MAX - 1_000_000);
+
+#[derive(Clone)]
+struct TextSnapshot {
+    text: String,
+    sel: Range<usize>,
+    reversed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldEditKind {
+    Typing,
+    Delete,
+    Other,
+}
 
 pub struct TextField {
     focus: FocusHandle,
@@ -100,7 +113,6 @@ pub struct TextField {
     pub digits: bool,
     /// Tab / Shift+Tab emit events instead of reaching the parent.
     pub tab_events: bool,
-    pub history_events: bool,
     /// Draw no caret even when focused (a field that takes keys before it
     /// looks focused, like the emoji search).
     pub hide_caret: bool,
@@ -109,6 +121,10 @@ pub struct TextField {
     selecting: bool,
     /// Typing hides the mouse pointer until it moves (see the editor's).
     pointer_hidden: bool,
+    undo: Vec<TextSnapshot>,
+    redo: Vec<TextSnapshot>,
+    composition: Option<TextSnapshot>,
+    last_edit: Option<(FieldEditKind, Instant)>,
 }
 
 impl EventEmitter<TextFieldEvent> for TextField {}
@@ -146,11 +162,14 @@ impl TextField {
             max_len: None,
             digits: false,
             tab_events: false,
-            history_events: false,
             hide_caret: false,
             mask: false,
             selecting: false,
             pointer_hidden: false,
+            undo: vec![],
+            redo: vec![],
+            composition: None,
+            last_edit: None,
         }
     }
 
@@ -182,6 +201,10 @@ impl TextField {
         self.text = s.to_string();
         self.sel = self.text.len()..self.text.len();
         self.marked = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.composition = None;
+        self.last_edit = None;
         self.keep_caret_visible();
         cx.notify();
     }
@@ -189,6 +212,7 @@ impl TextField {
     pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
         self.sel = 0..self.text.len();
         self.reversed = false;
+        self.last_edit = None;
         self.keep_caret_visible();
         cx.notify();
     }
@@ -215,6 +239,7 @@ impl TextField {
     fn move_to(&mut self, o: usize, cx: &mut Context<Self>) {
         self.sel = o..o;
         self.reversed = false;
+        self.last_edit = None;
         self.keep_caret_visible();
         cx.notify();
     }
@@ -229,6 +254,7 @@ impl TextField {
             self.reversed = !self.reversed;
             self.sel = self.sel.end..self.sel.start;
         }
+        self.last_edit = None;
         self.keep_caret_visible();
         cx.notify();
     }
@@ -241,7 +267,83 @@ impl TextField {
         self.text.grapheme_indices(true).find_map(|(i, _)| (i > o).then_some(i)).unwrap_or(self.text.len())
     }
 
+    fn snapshot(&self) -> TextSnapshot {
+        TextSnapshot { text: self.text.clone(), sel: self.sel.clone(), reversed: self.reversed }
+    }
+
+    fn push_undo(&mut self, snapshot: TextSnapshot) {
+        self.undo.push(snapshot);
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+    }
+
+    fn finish_edit(&mut self, before: TextSnapshot, kind: FieldEditKind) {
+        if self.text == before.text || self.composition.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let coalesce = kind != FieldEditKind::Other
+            && matches!(self.last_edit, Some((last, at)) if last == kind && now.duration_since(at) < Duration::from_millis(700));
+        if !coalesce {
+            self.push_undo(before);
+        }
+        self.last_edit = Some((kind, now));
+        self.redo.clear();
+    }
+
+    fn finish_composition(&mut self) {
+        if let Some(before) = self.composition.take() && self.text != before.text {
+            self.push_undo(before);
+            self.redo.clear();
+        }
+        self.last_edit = None;
+    }
+
+    fn cancel_composition(&mut self, cx: &mut Context<Self>) {
+        if let Some(before) = self.composition.take() {
+            self.restore(before, cx);
+        }
+    }
+
+    fn restore(&mut self, snapshot: TextSnapshot, cx: &mut Context<Self>) {
+        self.text = snapshot.text;
+        self.sel = snapshot.sel.start.min(self.text.len())..snapshot.sel.end.min(self.text.len());
+        self.reversed = snapshot.reversed;
+        self.marked = None;
+        self.composition = None;
+        self.last_edit = None;
+        self.keep_caret_visible();
+        cx.emit(TextFieldEvent::Changed);
+        cx.notify();
+    }
+
+    fn undo_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.composition.is_some() {
+            self.cancel_composition(cx);
+            return true;
+        }
+        let Some(snapshot) = self.undo.pop() else { return false };
+        let current = self.snapshot();
+        self.redo.push(current);
+        self.restore(snapshot, cx);
+        true
+    }
+
+    fn redo_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(snapshot) = self.redo.pop() else { return false };
+        let current = self.snapshot();
+        self.push_undo(current);
+        self.restore(snapshot, cx);
+        true
+    }
+
     fn replace(&mut self, range: Range<usize>, s: &str, cx: &mut Context<Self>) {
+        self.replace_kind(range, s, FieldEditKind::Other, cx);
+    }
+
+    fn replace_kind(&mut self, range: Range<usize>, s: &str, kind: FieldEditKind, cx: &mut Context<Self>) {
+        let before = self.snapshot();
         let mut s = if self.multiline { s.replace("\r\n", "\n").replace('\r', "\n") } else { s.replace(['\n', '\r'], " ") };
         if self.digits {
             s.retain(|c| c.is_ascii_digit());
@@ -256,6 +358,7 @@ impl TextField {
         let o = range.start + s.len();
         self.sel = o..o;
         self.reversed = false;
+        self.finish_edit(before, kind);
         self.keep_caret_visible();
         cx.emit(TextFieldEvent::Changed);
         cx.notify();
@@ -266,19 +369,13 @@ impl TextField {
             cx.emit(TextFieldEvent::BackspaceEmpty);
             return;
         }
-        if self.sel.is_empty() {
-            let p = self.prev(self.cursor());
-            self.select_to(p, cx);
-        }
-        self.replace(self.sel.clone(), "", cx);
+        let range = if self.sel.is_empty() { self.prev(self.cursor())..self.cursor() } else { self.sel.clone() };
+        self.replace_kind(range, "", FieldEditKind::Delete, cx);
     }
 
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
-        if self.sel.is_empty() {
-            let n = self.next(self.cursor());
-            self.select_to(n, cx);
-        }
-        self.replace(self.sel.clone(), "", cx);
+        let range = if self.sel.is_empty() { self.cursor()..self.next(self.cursor()) } else { self.sel.clone() };
+        self.replace_kind(range, "", FieldEditKind::Delete, cx);
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
@@ -336,7 +433,7 @@ impl TextField {
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         if !self.sel.is_empty() && !self.mask {
             crate::clipboard::write_text(self.text[self.sel.clone()].to_string(),cx);
-            self.replace(self.sel.clone(), "", cx);
+            self.replace_kind(self.sel.clone(), "", FieldEditKind::Delete, cx);
         }
     }
 
@@ -348,24 +445,24 @@ impl TextField {
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         if self.multiline {
-            return self.replace(self.sel.clone(), "\n", cx);
+            return self.replace_kind(self.sel.clone(), "\n", FieldEditKind::Typing, cx);
         }
         cx.emit(TextFieldEvent::Submit);
     }
 
     fn shift_submit(&mut self, _: &ShiftSubmit, _: &mut Window, cx: &mut Context<Self>) {
         if self.multiline {
-            return self.replace(self.sel.clone(), "\n", cx);
+            return self.replace_kind(self.sel.clone(), "\n", FieldEditKind::Typing, cx);
         }
         cx.emit(TextFieldEvent::ShiftSubmit);
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.history_events { cx.emit(TextFieldEvent::Undo); } else if !self.multiline { cx.propagate(); }
+        if self.multiline { self.undo_edit(cx); } else { cx.propagate(); }
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.history_events { cx.emit(TextFieldEvent::Redo); } else if !self.multiline { cx.propagate(); }
+        if self.multiline { self.redo_edit(cx); } else { cx.propagate(); }
     }
 
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
@@ -495,15 +592,25 @@ impl EntityInputHandler for TextField {
         self.marked.as_ref().map(|r| self.range16(r))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.marked = None;
+        self.finish_composition();
+        cx.notify();
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, s: &str, _: &mut Window, cx: &mut Context<Self>) {
         self.pointer_hidden = true;
         let r = range.map(|r| self.range8(&r)).or(self.marked.clone()).unwrap_or(self.sel.clone());
         self.marked = None;
-        self.replace(r, s, cx);
+        if s.is_empty() && self.composition.is_some() {
+            self.cancel_composition(cx);
+            return;
+        }
+        let composing = self.composition.is_some();
+        self.replace_kind(r, s, FieldEditKind::Typing, cx);
+        if composing {
+            self.finish_composition();
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -515,6 +622,14 @@ impl EntityInputHandler for TextField {
         cx: &mut Context<Self>,
     ) {
         self.pointer_hidden = true;
+        if s.is_empty() {
+            self.cancel_composition(cx);
+            return;
+        }
+        if self.composition.is_none() {
+            self.composition = Some(self.snapshot());
+            self.last_edit = None;
+        }
         let r = range.map(|r| self.range8(&r)).or(self.marked.clone()).unwrap_or(self.sel.clone());
         self.text.replace_range(r.clone(), s);
         self.marked = (!s.is_empty()).then(|| r.start..r.start + s.len());
@@ -698,7 +813,7 @@ impl Render for TextField {
 #[cfg(test)]
 mod tests {
     use super::TextField;
-    use gpui::Focusable;
+    use gpui::{EntityInputHandler, Focusable};
 
     #[gpui::test]
     fn ctrl_home_and_ctrl_end_move_multiline_caret(cx: &mut gpui::TestAppContext) {
@@ -716,5 +831,68 @@ mod tests {
         cx.simulate_keystrokes("ctrl-end");
         cx.simulate_keystrokes("y");
         field.update(cx, |field, _| assert_eq!(field.text, "xAlpha\nBetay"));
+    }
+
+    #[gpui::test]
+    fn committed_pinyin_composition_is_one_undo_step(cx: &mut gpui::TestAppContext) {
+        cx.update(super::bind_keys);
+        let window = cx.add_window(|window, cx| {
+            let mut field = TextField::new("", cx);
+            field.multiline = true;
+            field.set_text("保留", cx);
+            window.focus(&field.focus_handle(cx));
+            field
+        });
+        window.update(cx, |field, window, cx| {
+            EntityInputHandler::replace_and_mark_text_in_range(field, None, "n", None, window, cx);
+            EntityInputHandler::replace_and_mark_text_in_range(field, None, "ni", None, window, cx);
+            EntityInputHandler::replace_and_mark_text_in_range(field, None, "nihao", None, window, cx);
+            EntityInputHandler::replace_text_in_range(field, None, "你好", window, cx);
+            assert_eq!(field.text, "保留你好");
+        }).unwrap();
+        window.update(cx, |field, window, cx| {
+            field.undo(&super::Undo, window, cx);
+            assert_eq!(field.text, "保留");
+            field.redo(&super::Redo, window, cx);
+            assert_eq!(field.text, "保留你好");
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn canceled_composition_leaves_no_undo_step(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|window, cx| {
+            let mut field = TextField::new("", cx);
+            field.multiline = true;
+            field.set_text("保留", cx);
+            window.focus(&field.focus_handle(cx));
+            field
+        });
+        window.update(cx, |field, window, cx| {
+            EntityInputHandler::replace_and_mark_text_in_range(field, None, "n", None, window, cx);
+            assert_eq!(field.text, "保留n");
+            EntityInputHandler::replace_and_mark_text_in_range(field, None, "", None, window, cx);
+            assert_eq!(field.text, "保留");
+            assert!(field.undo.is_empty());
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn consecutive_typing_is_one_undo_step(cx: &mut gpui::TestAppContext) {
+        cx.update(super::bind_keys);
+        let window = cx.add_window(|window, cx| {
+            let mut field = TextField::new("", cx);
+            field.multiline = true;
+            window.focus(&field.focus_handle(cx));
+            field
+        });
+        window.update(cx, |field, window, cx| {
+            EntityInputHandler::replace_text_in_range(field, None, "a", window, cx);
+            EntityInputHandler::replace_text_in_range(field, None, "b", window, cx);
+            assert_eq!(field.text, "ab");
+        }).unwrap();
+        window.update(cx, |field, window, cx| {
+            field.undo(&super::Undo, window, cx);
+            assert_eq!(field.text, "");
+        }).unwrap();
     }
 }

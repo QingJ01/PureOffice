@@ -28,9 +28,6 @@ pub struct MdView {
     original: Option<(Vec<u8>, String)>,
     source: Option<Entity<TextField>>,
     raw_edit: Option<(crate::model::BlockId,Entity<TextField>,bool)>,
-    source_last: String,
-    source_undo: Vec<String>,
-    source_redo: Vec<String>,
     source_find: Option<(Entity<TextField>,Entity<TextField>)>,
     _subs: Vec<Subscription>,
 }
@@ -54,7 +51,7 @@ impl MdView {
             _ => {}
         })];
         let source_path=path.clone();
-        MdView { editor, path, title, dirty: false, save_pending:false, save_fingerprint:None, ribbon: Default::default(), note: None, source_path, original: None, source: None, raw_edit:None, source_last:String::new(), source_undo:vec![], source_redo:vec![], source_find:None, _subs: subs }
+        MdView { editor, path, title, dirty: false, save_pending:false, save_fingerprint:None, ribbon: Default::default(), note: None, source_path, original: None, source: None, raw_edit:None, source_find:None, _subs: subs }
     }
 
     fn fingerprint(&self, cx: &App) -> String {
@@ -177,11 +174,9 @@ impl MdView {
     }
 
     fn new_field(&mut self,text:&str,window:&mut Window,cx:&mut Context<Self>)->Entity<TextField> {
-        let field=cx.new(|cx| { let mut f=TextField::new("Markdown",cx); f.multiline=true; f.wrap=true; f.mono=true; f.history_events=true; f.size=14.; f.set_text(text,cx); f });
-        self.source_last=text.into(); self.source_undo.clear(); self.source_redo.clear();
-        self._subs.push(cx.subscribe_in(&field,window,|v,f,ev:&TextFieldEvent,_,cx| {
-            if *ev==TextFieldEvent::Changed { v.source_undo.push(std::mem::replace(&mut v.source_last,f.read(cx).text.clone())); if v.source_undo.len()>100 { v.source_undo.remove(0); } v.source_redo.clear(); v.dirty=true; cx.emit(DocViewEvent::Changed); cx.notify(); }
-            if matches!(ev,TextFieldEvent::Undo|TextFieldEvent::Redo) { v.source_history(*ev==TextFieldEvent::Redo,cx); }
+        let field=cx.new(|cx| { let mut f=TextField::new("Markdown",cx); f.multiline=true; f.wrap=true; f.mono=true; f.size=14.; f.set_text(text,cx); f });
+        self._subs.push(cx.subscribe_in(&field,window,|v,_,ev:&TextFieldEvent,_,cx| {
+            if *ev==TextFieldEvent::Changed { v.dirty=true; cx.emit(DocViewEvent::Changed); cx.notify(); }
         }));
         field
     }
@@ -203,15 +198,6 @@ impl MdView {
             }
         });}
         self.note=None;window.focus(&self.editor.focus_handle(cx));cx.emit(DocViewEvent::Changed);cx.notify();
-    }
-
-    fn source_history(&mut self, redo: bool, cx: &mut Context<Self>) {
-        let Some(source)=self.editing_field().cloned() else { return };
-        let value=if redo { self.source_redo.pop() } else { self.source_undo.pop() };
-        if let Some(text)=value {
-            let old=std::mem::replace(&mut self.source_last,text.clone()); if redo { self.source_undo.push(old); } else { self.source_redo.push(old); }
-            source.update(cx,|f,cx|f.set_text(&text,cx)); self.dirty=true; cx.emit(DocViewEvent::Changed); cx.notify();
-        }
     }
 
     fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -395,8 +381,6 @@ impl Render for MdView {
             .child(crate::fd::icon_button("md-find-close","dismiss","Close").on_click(cx.listener(|v,_,_,cx|{ v.source_find=None; cx.notify(); }))));
         let source=self.source.is_some();
         div().size_full().flex().flex_col().bg(fluent::surface()).text_color(fluent::text())
-            .on_action(cx.listener(|v,_:&crate::editor::keymap::Undo,_,cx| { if v.editing_field().is_some() { v.source_history(false,cx); } else { cx.propagate(); } }))
-            .on_action(cx.listener(|v,_:&crate::editor::keymap::Redo,_,cx| { if v.editing_field().is_some() { v.source_history(true,cx); } else { cx.propagate(); } }))
             .child(div().flex_none().h(px(40.)).flex().items_center().gap(px(12.)).px(px(12.)).border_b_1().border_color(fluent::divider())
                 .child(crate::fd::segments().child(crate::fd::segment("md-mode-visual",tr("可视化","Visual"),!source,F).on_click(cx.listener(|v,_,w,cx|{if v.source.is_some(){v.toggle_source(w,cx);}}))).child(crate::fd::segment("md-source-toggle",tr("源码","Source"),source,F).on_click(cx.listener(|v,_,w,cx|{if v.source.is_none(){v.toggle_source(w,cx);}}))))
                 .child(crate::fd::hint(if source { tr("源码模式：完整保留 Markdown 语法","Source mode: the full Markdown syntax is kept") } else { tr("复杂内容显示为源码块，双击可编辑","Complex content shows as source blocks; double-click to edit") })))
