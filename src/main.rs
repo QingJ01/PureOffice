@@ -98,7 +98,9 @@ fn set_app_icon() {
 fn open_main_window(scripted: bool, cx: &mut App) {
     // Scripted dev runs must not steal keyboard focus from whatever the
     // user is typing into.
-    let bounds = Bounds::centered(None, quick_note::main_window_size(cx), cx);
+    let wanted = quick_note::main_window_size(cx);
+    let bounds = cx.primary_display().map(|display| quick_note::fit_within_display(wanted, display.bounds()))
+        .unwrap_or_else(|| Bounds::centered(None, wanted, cx));
     let options = || WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_background: crate::theme::window_background(),

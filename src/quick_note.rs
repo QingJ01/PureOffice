@@ -49,16 +49,13 @@ pub fn open_document(document: Option<String>, cx: &mut App) {
     }
     cx.set_global(QuickWindows(alive));
     let display = previous.as_ref().and_then(|(_, d)| d.clone()).or_else(|| cx.primary_display());
-    let mut bounds = Bounds::centered(display.as_ref().map(|d| d.id()), size(px(remembered[0].max(480.)), px(remembered[1].max(480.))), cx);
-    if let Some(display) = display {
+    let wanted = size(px(remembered[0].max(480.)), px(remembered[1].max(480.)));
+    let mut bounds = display.as_ref().map(|display| fit_within_display(wanted, display.bounds()))
+        .unwrap_or_else(|| Bounds::centered(None, wanted, cx));
+    if let (Some(display), Some((last, _))) = (display, previous) {
         let screen = display.bounds();
-        bounds.size.width = bounds.size.width.min(screen.size.width - px(32.));
-        bounds.size.height = bounds.size.height.min(screen.size.height - px(64.));
-        bounds.origin = screen.origin + point((screen.size.width - bounds.size.width) / 2., (screen.size.height - bounds.size.height) / 2.);
-        if let Some((last, _)) = previous {
-            let next = last.origin + point(px(28.), px(28.));
-            if next.x + bounds.size.width <= screen.right() - px(8.) && next.y + bounds.size.height <= screen.bottom() - px(8.) { bounds.origin = next; }
-        }
+        let next = last.origin + point(px(28.), px(28.));
+        if next.x + bounds.size.width <= screen.right() - px(8.) && next.y + bounds.size.height <= screen.bottom() - px(8.) { bounds.origin = next; }
     }
     persist(cx);
     let result = cx.open_window(WindowOptions {
@@ -177,6 +174,13 @@ pub fn persist(cx: &mut App) {
 pub fn main_window_size(cx: &App) -> gpui::Size<Pixels> {
     let s = cx.global::<crate::shared_store::SharedStore>().settings().window_size.unwrap_or([1280., 800.]);
     size(px(s[0].max(480.)), px(s[1].max(480.)))
+}
+
+/// A window of `wanted` centered on `screen`, shrunk first when the logical
+/// screen is smaller (Windows high-DPI scaling shrinks these logical bounds).
+pub fn fit_within_display(wanted: Size<Pixels>, screen: Bounds<Pixels>) -> Bounds<Pixels> {
+    let available = size((screen.size.width - px(32.)).max(px(1.)), (screen.size.height - px(64.)).max(px(1.)));
+    Bounds::centered_at(screen.center(), wanted.min(&available))
 }
 
 #[cfg(target_os = "macos")]
