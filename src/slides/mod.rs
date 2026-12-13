@@ -702,7 +702,11 @@ impl SlidesView {
         self.checkpoint();
         let n = self.master_pages().iter().filter(|(_, _, is_master)| *is_master).count() + 1;
         match self.pres.add_master(&crate::localized_format!("自定义母版 {}", "Custom Master {}", n)) {
-            Ok((master, _)) => self.select_master_part(&master, cx),
+            Ok((master, _)) => {
+                self.select_master_part(&master, cx);
+                self.dirty = true;
+                cx.emit(DocViewEvent::Changed);
+            }
             Err(e) => self.note = Some(crate::localized_format!("无法插入母版：{}", "Could not insert master: {}", e).into()),
         }
         cx.notify();
@@ -715,7 +719,11 @@ impl SlidesView {
         self.checkpoint();
         let n = self.master_pages().iter().filter(|(_, _, is_master)| !is_master).count() + 1;
         match self.pres.add_master_layout(&master, &crate::localized_format!("自定义版式 {}", "Custom Layout {}", n)) {
-            Ok(layout) => self.select_master_part(&layout, cx),
+            Ok(layout) => {
+                self.select_master_part(&layout, cx);
+                self.dirty = true;
+                cx.emit(DocViewEvent::Changed);
+            }
             Err(e) => self.note = Some(crate::localized_format!("无法插入版式：{}", "Could not insert layout: {}", e).into()),
         }
         cx.notify();
@@ -733,6 +741,8 @@ impl SlidesView {
                 let next = if !is_master { parent } else { None }.filter(|p| self.pres.pkg.text(p).is_some())
                     .or_else(|| self.master_pages().into_iter().find(|(_, _, is_master)| *is_master).map(|(p, _, _)| p));
                 if let Some(next) = next { self.select_master_part(&next, cx); }
+                self.dirty = true;
+                cx.emit(DocViewEvent::Changed);
             }
             Err(e) => {
                 self.undo.pop();
