@@ -40,7 +40,7 @@ fn pc_binding(binding: KeyBinding) -> Option<KeyBinding> {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_stroke_allowed, pc_binding};
+    use super::{first_stroke_allowed, pc_binding, uses_default_key};
     use gpui::{KeyBinding, Keystroke};
 
     #[test]
@@ -48,6 +48,13 @@ mod tests {
         for key in ["f11", "shift-f11"] { assert!(first_stroke_allowed(&Keystroke::parse(key).unwrap(), true), "{key}"); }
         for key in ["a", "shift-a", "f0", "f25"] { assert!(!first_stroke_allowed(&Keystroke::parse(key).unwrap(), true), "{key}"); }
         assert!(!first_stroke_allowed(&Keystroke::parse("f11").unwrap(), false), "the global hotkey keeps requiring a modifier");
+    }
+
+    #[test]
+    fn function_key_exception_is_limited_to_the_action_default() {
+        assert!(uses_default_key("workspace::ToggleFullScreen", "f11", "f11"));
+        assert!(!uses_default_key("quick_note::QuickNew", "f5", "cmd-shift-n"));
+        assert!(!uses_default_key("global", "f11", "f11"));
     }
     #[test]
     fn pc_word_deletion_has_no_line_deletion_collision() {
@@ -126,7 +133,11 @@ pub fn windows_keys(s: &str) -> String {
 }
 
 fn first_group_hint() -> &'static str {
-    if cfg!(not(target_os = "macos")) { tr("第一组请包含 Ctrl 或 Alt，或使用功能键", "Start with Ctrl or Alt, or use a function key") } else { tr("第一组请包含 ⌘、⌃ 或 ⌥，或使用功能键", "Start with ⌘, ⌃ or ⌥, or use a function key") }
+    if cfg!(not(target_os = "macos")) { tr("第一组请包含 Ctrl 或 Alt", "Start with Ctrl or Alt") } else { tr("第一组请包含 ⌘、⌃ 或 ⌥", "Start with ⌘, ⌃ or ⌥") }
+}
+
+fn uses_default_key(id: &str, key: &str, default: &str) -> bool {
+    id != "global" && key == default
 }
 
 fn first_stroke_allowed(key: &Keystroke, allow_function_key: bool) -> bool {
@@ -310,11 +321,12 @@ fn conflicts(s: &Shortcuts, id: &str, key: &str) -> Vec<String> {
 fn change(id: &str, key: Option<String>, cx: &mut App) -> anyhow::Result<()> {
     let s = cx.global::<Shortcuts>();
     let mut custom = s.custom.clone();
-    let key = key.unwrap_or_else(|| default_key(s, id));
+    let default = default_key(s, id);
+    let key = key.unwrap_or_else(|| default.clone());
     let parsed = sequence(&key)?;
     if !parsed.is_empty() {
         anyhow::ensure!(parsed.len() <= if id == "global" { 1 } else { 4 }, tr("应用快捷键最多四组，全局快捷键只支持一组", "Use up to four strokes, or one for a global shortcut"));
-        anyhow::ensure!(first_stroke_allowed(&parsed[0], id != "global"), first_group_hint());
+        anyhow::ensure!(first_stroke_allowed(&parsed[0], uses_default_key(id, &key, &default)), first_group_hint());
         let global = s.custom.get("global").map(String::as_str).unwrap_or(GLOBAL_DEFAULT);
         if id != "global" {
             anyhow::ensure!(!overlaps(&parsed, &sequence(global)?), tr("与全局快速新建快捷键冲突，请先修改全局快捷键", "Change the global quick note shortcut first"));
@@ -409,7 +421,9 @@ impl Workspace {
         if plain && ev.keystroke.key == "backspace" { self.shortcut_strokes.pop(); self.shortcut_error = None; cx.notify(); return true; }
         if matches!(ev.keystroke.key.as_str(), "shift" | "alt" | "ctrl" | "cmd" | "fn" | "control" | "platform" | "function") { return true; }
         self.shortcut_error = None;
-        if self.shortcut_strokes.is_empty() && !first_stroke_allowed(&ev.keystroke, id != "global") {
+        let default = cx.try_global::<Shortcuts>().map(|s| default_key(s, &id)).unwrap_or_default();
+        let is_default = uses_default_key(&id, &ev.keystroke.unparse(), &default);
+        if self.shortcut_strokes.is_empty() && !first_stroke_allowed(&ev.keystroke, is_default) {
             self.shortcut_error = Some((id, first_group_hint().into()));
         } else if self.shortcut_strokes.len() >= if id == "global" { 1 } else { 4 } {
             self.shortcut_error = Some((id, tr("已达到组合键上限，请保存或按退格修改", "Save or press Backspace to edit the sequence").into()));
