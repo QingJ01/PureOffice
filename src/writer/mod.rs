@@ -2826,7 +2826,7 @@ impl EntityInputHandler for WriterView {
         if start > end { return None; }
         let hits = self.line_hits.borrow();
         let lines: Vec<_> = hits.iter().filter(|h| h.block == id).collect();
-        let hit = lines.iter().copied().find(|h| start >= h.start && start <= h.end)
+        let hit = lines.iter().copied().rfind(|h| start >= h.start && start <= h.end)
             .or_else(|| lines.last().copied())?;
         let line_end = end.min(hit.end);
         let x0 = hit.bounds.left() + hit.x_at(start.clamp(hit.start, hit.end));
@@ -2836,6 +2836,8 @@ impl EntityInputHandler for WriterView {
 
     fn character_index_for_point(&mut self, point: Point<Pixels>, window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
         let pos = self.pos_at(point, window)?;
+        let active = self.ime.as_ref().map_or(self.core.sel.head.block, |s| s.block);
+        if pos.block != active { return None; }
         let text = self.core.text_of(pos.block)?;
         Some(crate::editor::view::to16(&text.text, pos.offset))
     }
@@ -3386,6 +3388,33 @@ mod ime_tests {
         assert!(core.undo());
         assert!(apply_ime_update(&mut core, &mut marked, Some(1..1), "y"));
         assert_eq!(core.text_of(id).unwrap().text, "Ay");
+    }
+
+    #[gpui::test]
+    fn writer_ime_hit_testing_uses_visual_line_and_active_block(cx:&mut TestAppContext) {
+        let wrapped=Block::text(&"wrap ".repeat(120));
+        let other=Block::text("other paragraph");
+        let wrapped_id=wrapped.id;
+        let other_id=other.id;
+        let doc=Document {blocks:vec![wrapped,other],..Default::default()};
+        let (view,cx)=cx.add_window_view(move |window,cx|WriterView::build(doc,None,Default::default(),window,cx));
+        cx.simulate_resize(size(px(600.),px(600.)));
+        cx.update(|window,app|window.draw(app).clear());
+        cx.update(|window,app|view.update(app,|view,cx|{
+            let (start,second_top,active_point,foreign_point)={
+                let hits=view.line_hits.borrow();
+                let lines:Vec<_>=hits.iter().filter(|h|h.block==wrapped_id).cloned().collect();
+                let ix=(0..lines.len().saturating_sub(1)).find(|&i|lines[i].end==lines[i+1].start).expect("wrapped text must share a byte offset at a visual line break");
+                let second=lines[ix+1].clone();
+                let other=hits.iter().find(|h|h.block==other_id).cloned().expect("other paragraph must be painted");
+                (second.start,second.bounds.top(),point(second.bounds.left()+px(2.),second.bounds.top()+px(2.)),point(other.bounds.left()+px(2.),other.bounds.top()+px(2.)))
+            };
+            view.core.sel=Selection::caret(Pos::new(wrapped_id,start));
+            let bounds=EntityInputHandler::bounds_for_range(view,start..(start+1),Bounds::default(),window,cx).unwrap();
+            assert_eq!(bounds.top(),second_top,"a marked range starting at a wrap boundary must anchor to the next visual line");
+            assert!(EntityInputHandler::character_index_for_point(view,active_point,window,cx).is_some(),"a point in the active paragraph must still resolve");
+            assert_eq!(EntityInputHandler::character_index_for_point(view,foreign_point,window,cx),None,"a point in another paragraph has no index in the active input block");
+        }));
     }
 
     #[gpui::test]
