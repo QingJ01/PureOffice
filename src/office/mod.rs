@@ -236,6 +236,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Office")),
         KeyBinding::new("ctrl-tab", NextTab, Some("Office")),
     ]);
+    // app::bind_keys has the same key for the legacy Workspace action; this is the Office shell action.
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([KeyBinding::new("f11", ToggleFullScreen, Some("Office"))]);
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -2372,6 +2375,40 @@ mod history_shortcut_tests {
         assert!(!dispatch_history_shortcut(None,false,true,|command|commands.push(command)));
         assert!(!dispatch_history_shortcut(Some(Family::Slides),true,false,|command|commands.push(command)));
         assert!(commands.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_shortcut_tests {
+    use super::OfficeWindow;
+    use gpui::TestAppContext;
+
+    static TEST_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn f11_toggles_window_fullscreen_from_writer_body(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        cx.update(crate::app::bind_keys);
+        cx.update(super::bind_keys);
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app|{
+            office.update(app,|w,cx|w.new_doc(window,cx));
+            window.draw(app).clear();
+        });
+        let writer=cx.update(|_,app|office.read(app).active_writer_for_test());
+        cx.update(|window,app|{
+            let focus=writer.read(app).focus.clone();
+            window.focus(&focus);
+            window.draw(app).clear();
+            assert!(focus.is_focused(window));
+            assert!(!window.is_fullscreen());
+        });
+        cx.simulate_keystrokes("f11");
+        assert!(cx.update(|window,_|window.is_fullscreen()));
+        cx.simulate_keystrokes("f11");
+        assert!(!cx.update(|window,_|window.is_fullscreen()));
     }
 }
 
