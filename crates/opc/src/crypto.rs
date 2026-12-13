@@ -269,7 +269,10 @@ fn read_cfb_stream<R: std::io::Read>(mut stream:R,len:u64,max:u64,name:&str)->Re
 fn load_encrypted_streams(container:&[u8],cancelled:Option<&AtomicBool>)->Result<(Vec<u8>,Vec<u8>),CryptoError> {
     if cancelled.is_some_and(|c|c.load(Ordering::Relaxed)) { return Err(CryptoError::Cancelled); }
     if container.len()>MAX_CONTAINER_BYTES { return Err(CryptoError::Corrupt(format!("container exceeds {} bytes",MAX_CONTAINER_BYTES))); }
-    let mut cfb=cfb::CompoundFile::open_strict(std::io::Cursor::new(container)).map_err(|e|CryptoError::Corrupt(format!("invalid compound file: {e}")))?;
+    // Read files in the wild without accepting structural damage: permissive
+    // CFB parsing ignores nonessential metadata violations (stream timestamps,
+    // adjacent red nodes) but still validates the tree, chains and sizes.
+    let mut cfb=cfb::CompoundFile::open(std::io::Cursor::new(container)).map_err(|e|CryptoError::Corrupt(format!("invalid compound file: {e}")))?;
     if cancelled.is_some_and(|c|c.load(Ordering::Relaxed)) { return Err(CryptoError::Cancelled); }
     let info_path=std::path::Path::new("/").join("EncryptionInfo");
     let package_path=std::path::Path::new("/").join("EncryptedPackage");
@@ -302,7 +305,9 @@ fn decrypt_streams(info:&[u8],package:&[u8],password:&str,cancelled:Option<&Atom
     let (major, minor) = (u16::from_le_bytes([info[0], info[1]]), u16::from_le_bytes([info[2], info[3]]));
     match (major, minor) {
         (4, 4) => agile_decrypt(&info[8..], package, password, cancelled),
-        (2..=4, 2) => standard_decrypt(&info[8..], package, password, cancelled),
+        // Agile starts its XML after version + flags; Standard parsing needs
+        // the flags word because its header size follows it.
+        (2..=4, 2) => standard_decrypt(&info[4..], package, password, cancelled),
         _ => Err(CryptoError::Unsupported(format!("EncryptionInfo {major}.{minor}"))),
     }
 }
@@ -559,6 +564,9 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
+    const DIR_ENTRY_COLOR: usize=67;
+    const DIR_ENTRY_CREATION_TIME: usize=100;
+
     fn zip() -> Vec<u8> {
         // A real package, bigger than one segment so several IVs are used.
         let mut p = crate::Package::new();
@@ -594,6 +602,51 @@ mod tests {
         bytes
     }
 
+    fn dir_entry_offset(bytes:&[u8],name:&str)->usize {
+        let needle=format!("{name}\0").encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        bytes.windows(needle.len()).position(|w|w==needle).unwrap()
+    }
+
+    fn patch_dir_entry(bytes:&mut [u8],name:&str,offset:usize,data:&[u8]) {
+        let at=dir_entry_offset(bytes,name);
+        bytes[at+offset..at+offset+data.len()].copy_from_slice(data);
+    }
+
+    fn ecb_encrypt_aes128(key:&[u8;16],data:&[u8])->Vec<u8> {
+        use aes::cipher::BlockEncrypt;
+        assert!(data.len().is_multiple_of(16));
+        let c=aes::Aes128::new_from_slice(key).unwrap();
+        let mut out=data.to_vec();
+        for b in out.chunks_mut(16) { c.encrypt_block(GenericArray::from_mut_slice(b)); }
+        out
+    }
+
+    /// A small Standard-encryption fixture using the published msoffcrypto
+    /// verifier vector for `Password1234_`; no team or user data.
+    fn standard_test_container(plain:&[u8])->Vec<u8> {
+        let key:[u8;16]=[0x40,0xb1,0x3a,0x71,0xf9,0x0b,0x96,0x6e,0x37,0x54,0x08,0xf2,0xd1,0x81,0xa1,0xaa];
+        let salt=[0xe8,0x82,0x66,0x49,0x0c,0x5b,0xd1,0xee,0xbd,0x2b,0x43,0x94,0xe3,0xf8,0x30,0xef];
+        let verifier=[0x51,0x6f,0x73,0x2e,0x96,0x6f,0xac,0x17,0xb1,0xc5,0xd7,0xd8,0xcc,0x36,0xc9,0x28];
+        let verifier_hash=[0x2b,0x61,0x68,0xda,0xbe,0x29,0x11,0xad,0x2b,0xd3,0x7c,0x17,0x46,0x74,0x5c,0x14,0xd3,0xcf,0x1b,0xb1,0x40,0xa4,0x8f,0x4e,0x6f,0x3d,0x23,0x88,0x08,0x72,0xb1,0x6a];
+        let mut padded=plain.to_vec(); padded.resize(plain.len().div_ceil(16)*16,0);
+        let mut package=(plain.len() as u64).to_le_bytes().to_vec();
+        package.extend(ecb_encrypt_aes128(&key,&padded));
+        let mut header=Vec::new();
+        for word in [0x24u32,0,0x660e,0x8004,0x80,0x18,0,0] { header.extend(word.to_le_bytes()); }
+        for c in "Microsoft Enhanced RSA and AES Cryptographic Provider\0".encode_utf16() { header.extend(c.to_le_bytes()); }
+        assert_eq!(header.len(),140);
+        let mut info=vec![3,0,2,0];
+        info.extend(0x24u32.to_le_bytes());
+        info.extend((header.len() as u32).to_le_bytes());
+        info.extend(header);
+        info.extend(16u32.to_le_bytes());
+        info.extend(salt);
+        info.extend(verifier);
+        info.extend(20u32.to_le_bytes());
+        info.extend(verifier_hash);
+        container(&info,&package)
+    }
+
     #[test]
     fn agile_round_trip_and_wrong_password() {
         let plain = zip();
@@ -605,6 +658,34 @@ mod tests {
         // The DataSpaces streams are there.
         let c = crate::cfb_read::Cfb::open(&sealed).unwrap();
         assert!(c.stream("EncryptionInfo").is_some() && c.stream("EncryptedPackage").is_some());
+    }
+
+    #[test]
+    fn standard_decrypts_ecma376_aes_layout_and_rejects_wrong_password() {
+        let plain=zip();
+        let sealed=standard_test_container(&plain);
+        assert!(cfb::CompoundFile::open_strict(std::io::Cursor::new(&sealed)).is_ok());
+        assert_eq!(decrypt(&sealed,"Password1234_").unwrap(),plain.clone());
+        assert_eq!(decrypt(&sealed,"Test123"),Err(CryptoError::WrongPassword));
+        let mut adjacent_red=sealed.clone();
+        for name in ["EncryptionInfo","EncryptedPackage"] { patch_dir_entry(&mut adjacent_red,name,DIR_ENTRY_COLOR,&[0]); }
+        assert!(cfb::CompoundFile::open_strict(std::io::Cursor::new(&adjacent_red)).is_err());
+        assert_eq!(decrypt(&adjacent_red,"Password1234_").unwrap(),plain);
+    }
+
+    #[test]
+    fn decrypt_accepts_wild_cfb_metadata_without_dropping_password_checks() {
+        let plain=zip(); let sealed=encrypt_with(&plain,"wild",1000);
+        let mut adjacent_red=sealed.clone();
+        for name in ["EncryptionInfo","EncryptedPackage"] { patch_dir_entry(&mut adjacent_red,name,DIR_ENTRY_COLOR,&[0]); }
+        assert!(cfb::CompoundFile::open_strict(std::io::Cursor::new(&adjacent_red)).is_err());
+        assert_eq!(decrypt(&adjacent_red,"wild").unwrap(),plain);
+        assert_eq!(decrypt(&adjacent_red,"wrong"),Err(CryptoError::WrongPassword));
+        let mut stamped=sealed.clone();
+        patch_dir_entry(&mut stamped,"EncryptedPackage",DIR_ENTRY_CREATION_TIME,&1u64.to_le_bytes());
+        assert!(cfb::CompoundFile::open_strict(std::io::Cursor::new(&stamped)).is_err());
+        assert_eq!(decrypt(&stamped,"wild").unwrap(),plain);
+        assert_eq!(decrypt(&stamped,"wrong"),Err(CryptoError::WrongPassword));
     }
 
     #[test]
@@ -664,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_cfb_loader_rejects_malformed_and_duplicate_critical_streams() {
+    fn cfb_loader_rejects_malformed_and_duplicate_critical_streams() {
         assert!(decrypt(b"\xD0\xCF\x11\xE0", "pw").is_err());
         let duplicate=duplicate_encryption_info_container();
         assert!(decrypt(&duplicate,"pw").is_err());
