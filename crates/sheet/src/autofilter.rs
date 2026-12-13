@@ -630,8 +630,18 @@ impl crate::Workbook {
         if r2 <= r1 {
             return Ok(());
         }
+        if !self.sheet_allows(sheet, crate::protection::SheetProtectionOp::Sort) {
+            return Err("The sheet is protected; this change is not allowed".into());
+        }
         let m = &self.model;
         let seat_hidden: Vec<bool> = (r1..=r2).map(|r| m.get_model().is_row_hidden(sheet, r).unwrap_or(false)).collect();
+        if self.sheet_protection(sheet).active() {
+            let writable = (r1..=r2).zip(&seat_hidden).filter(|(_, hidden)| !visible_only || !*hidden).map(|(row, _)| row).collect::<Vec<_>>();
+            let cells = writable.len() as i64 * (c2 - c1 + 1) as i64;
+            if cells > 200_000 || writable.into_iter().any(|row| (c1..=c2).any(|column| !self.can_edit_cell(sheet, row, column))) {
+                return Err("The sheet is protected; this change is not allowed".into());
+            }
+        }
         let mut rows: Vec<(crate::calc::cell::CellValue, Vec<std::string::String>, bool)> = (r1..=r2)
             .enumerate()
             .map(|(i, r)| (m.get_model().get_cell_value_by_index(sheet, r, key).unwrap_or(crate::calc::cell::CellValue::None), (c1..=c2).map(|c| m.get_cell_content(sheet, r, c).unwrap_or_default()).collect(), seat_hidden[i]))

@@ -5,7 +5,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use pureoffice_opc::chart::{Chart,ChartKind,SeriesPlot};
 use pureoffice_sheet::pivot::{self,PivotSpec,Aggregate,PivotValue,PivotFilter,DateGrouping,DateBounds,DateUnit,NumericGrouping,ManualGrouping,ManualGroup};
-use pureoffice_sheet::{ChartRect,ChartAnchor,column_name};
+use pureoffice_sheet::{ChartRect,ChartAnchor,SheetProtectionOp as ProtectOp,column_name};
 use crate::input::{TextField,TextFieldEvent};
 use std::collections::{BTreeMap,BTreeSet};
 
@@ -333,6 +333,7 @@ fn pivot_field_title(field:usize,headers:&[String],raw_headers:&[String],layout:
 }
 impl SheetView {
     pub fn edit_chart(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::EditObjects,cx) { return; }
         self.finish_chart_drag(cx); self.commit(cx);
         let Some(obj)=self.chart_index.and_then(|i|self.wb.charts.get(i)).cloned() else { return };
         let retained_warning=obj.has_retained_source_xml();
@@ -350,6 +351,7 @@ impl SheetView {
         window.focus(&title.focus_handle(cx)); cx.notify();
     }
     pub(super) fn apply_chart(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::EditObjects,cx) { return; }
         let Some(Dlg::Chart(d))=&self.dlg else { return };
         let part=d.part.clone();let base_model=d.base_model.clone();let title=d.title.read(cx).text.clone(); let kind=d.kind;let draft=d.draft.clone();let base_range=d.base_range;let source_signature=d.source_signature.clone();let source_read=d.source_read;
         let parsed=(|| -> Result<_,String> {
@@ -472,6 +474,7 @@ impl SheetView {
         (if x<fx {x} else {sx+x-fx},if y<fy {y} else {sy+y-fy})
     }
     fn begin_chart_drag(&mut self,i:usize,resize:bool,position:Point<Pixels>,window:&mut Window,cx:&mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::EditObjects,cx) { return; }
         self.commit(cx); let Some(obj)=self.wb.charts.get(i) else { return }; let Some(rect)=self.wb.chart_rect(obj) else { return };
         self.chart_drag=Some(ChartDrag { part:obj.part.clone(),start:self.chart_world_point(position),rect,anchor:obj.anchor,resize }); self.chart_index=Some(i); self.dragging=false;
         window.focus(&self.field.focus_handle(cx)); window.prevent_default(); cx.stop_propagation(); cx.notify();
@@ -508,6 +511,7 @@ impl SheetView {
         panes
     }
     pub fn open_pivot(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::PivotTables,cx) { return; }
         self.commit(cx); let range=self.wb.selection(); let source=self.wb.sheet_name(self.sheet()).unwrap_or_default();
         let data=match pivot::source_data(&self.wb,&source,range) { Ok(data)=>data,Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); return; } };
         let field=(0..data[0].len()).rev().find(|&i|data.iter().skip(1).any(|r|r[i].is_number())).unwrap_or(data[0].len()-1);
@@ -534,6 +538,7 @@ impl SheetView {
     }
     pub fn current_pivot(&self) -> Option<usize> {let name=self.wb.sheet_name(self.sheet())?;let matches=self.wb.pivots.iter().enumerate().filter(|(_,p)|p.spec.target==name).collect::<Vec<_>>();if matches.len()==1 {return Some(matches[0].0);}let (_,row,col)=self.wb.model.get_selected_cell();matches.into_iter().find(|(_,p)|p.foreign.as_ref().is_some_and(|f|row>=f.origin.0&&col>=f.origin.1&&row<f.origin.0+f.extent.0 as i32&&col<f.origin.1+f.extent.1 as i32)).map(|(i,_)|i)}
     pub fn edit_pivot(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::PivotTables,cx) { return; }
         self.commit(cx); let Some(p)=self.current_pivot().and_then(|i|self.wb.pivots.get(i)).cloned() else { return };
         self.set_pivot_dialog(p.spec,p.snapshot,Some(p.part),window,cx);
     }
@@ -601,6 +606,7 @@ impl SheetView {
         });
     }
     pub fn apply_pivot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::PivotTables,cx) { return; }
         if matches!(self.dlg.as_ref(),Some(Dlg::Pivot(d)) if d.mode==DateGroupMode::Manual) {self.apply_manual_group_draft(cx);if matches!(self.dlg.as_ref(),Some(Dlg::Pivot(d)) if d.error.is_some()){return;}}
         if matches!(self.dlg.as_ref(),Some(Dlg::Pivot(d)) if d.mode==DateGroupMode::Numeric) {self.apply_numeric_group_draft(cx);if matches!(self.dlg.as_ref(),Some(Dlg::Pivot(d)) if d.error.is_some()){return;}}
         if matches!(self.dlg.as_ref(),Some(Dlg::Pivot(d)) if d.mode==DateGroupMode::EveryN) {self.apply_day_interval_draft(cx);if matches!(self.dlg.as_ref(),Some(Dlg::Pivot(d)) if d.error.is_some()){return;}}
@@ -613,11 +619,13 @@ impl SheetView {
         match result { Ok((i,changed))=> { if changed {self.fit_pivot_output_columns(i,window);if creating { self.chart_index=None; self.anchor=(1,1); self.wb.select((1,1),(1,1)); }self.changed(cx);} self.close_dlg(window,cx); },Err(e)=> { if let Some(Dlg::Pivot(d))=&mut self.dlg { d.error=Some(if d.mode==DateGroupMode::Manual{manual_group_error_message(&e)}else{time_group_error_message(&e)}); } cx.notify(); } }
     }
     pub fn delete_pivot(&mut self,part:&str,keep_values:bool,cx:&mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::PivotTables,cx) { return; }
         self.commit(cx);
         let Some(i)=self.wb.pivots.iter().position(|p|p.part==part) else { return };
         match self.wb.remove_pivot(i,keep_values) { Ok(())=>self.changed(cx),Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); } }
     }
     pub fn refresh_pivots(&mut self,window:&mut Window,cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::PivotTables,cx) { return; }
         let name=self.wb.sheet_name(self.sheet()).unwrap_or_default(); let ids: Vec<usize>=self.wb.pivots.iter().enumerate().filter(|(_,p)| p.spec.source==name || p.spec.target==name).map(|(i,_)|i).collect();
         if ids.is_empty() { self.note=Some("当前工作表没有可刷新透视表 / No editable pivot".into()); cx.notify(); return; }
         match self.wb.refresh_pivots(&ids) { Ok(())=>{for &i in &ids {self.fit_pivot_output_columns(i,window);}self.changed(cx)},Err(e)=> { self.note=Some(time_group_error_message(&e.to_string()).into()); cx.notify(); } }
@@ -768,6 +776,7 @@ impl SheetView {
             .child(crate::fd::subtle("pivot-delete","delete",tr("删除","Delete")).on_click(cx.listener(move |v,_,w,cx| { v.dlg=Some(Dlg::PivotDelete(part.clone())); w.focus(&v.field.focus_handle(cx)); cx.notify(); }))).into_any_element()
     }
     pub fn insert_chart(&mut self, kind: ChartKind, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::EditObjects,cx) { return; }
         let range=self.wb.selection(); let sheet=self.sheet();
         match self.wb.chart_from_range(sheet,range,kind) {
             Ok(chart) => { if let Some(part)=self.wb.add_chart(sheet,chart,Some(range)) { self.chart_index=self.wb.charts.iter().position(|c|c.part==part); self.changed(cx); } },
@@ -779,9 +788,14 @@ impl SheetView {
         if let Some(i)=self.chart_index { self.choose_chart(i,cx); } else { self.note=Some("当前工作表没有可编辑图表 / No editable charts".into()); } cx.notify();
     }
     pub fn refresh_chart(&mut self, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::EditObjects,cx) { return; }
         self.commit(cx);
         let Some(i)=self.chart_index else { return }; let Some(obj)=self.wb.charts.get(i) else { return };
         let part=obj.part.clone(); match self.wb.refresh_chart(&part) { Ok(())=>self.changed(cx),Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); } }
+    }
+    pub fn delete_chart(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::EditObjects,cx) { return; }
+        if index<self.wb.charts.len() { self.wb.charts.remove(index); self.chart_index=None; self.changed(cx); }
     }
     pub fn chart_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(i)=self.chart_index else { return div().into_any_element() }; let Some(obj)=self.wb.charts.get(i) else { return div().into_any_element() };
@@ -793,7 +807,7 @@ impl SheetView {
         if indices.len()>1 { let mut tabs=crate::fd::segments().mr(px(8.)); for j in indices { tabs=tabs.child(crate::fd::segment(("chart-select",j),crate::localized_format!("图表 {}","Chart {}",j+1),j==i,fam).on_click(cx.listener(move |v,_,_,cx|v.choose_chart(j,cx)))); } bar=bar.child(tabs); }
         bar=bar.child(crate::fd::subtle("chart-properties","settings",tr("属性","Properties")).on_click(cx.listener(|v,_,w,cx|v.edit_chart(w,cx))))
             .child(crate::fd::subtle("chart-refresh","arrow_sync",tr("刷新","Refresh")).on_click(cx.listener(|v,_,_,cx|v.refresh_chart(cx))))
-            .child(crate::fd::subtle("chart-delete","delete",tr("删除","Delete")).on_click(cx.listener(move |v,_,_,cx| { if i<v.wb.charts.len() { v.wb.charts.remove(i); v.chart_index=None; v.changed(cx); } })))
+            .child(crate::fd::subtle("chart-delete","delete",tr("删除","Delete")).on_click(cx.listener(move |v,_,_,cx| v.delete_chart(i,cx))))
             .child(div().flex_1())
             .child(crate::fd::icon_button("chart-close","dismiss","Close").size(px(28.)).on_click(cx.listener(|v,_,_,cx| { v.chart_index=None; cx.notify(); })));
         div().id("chart-panel").max_h(px(86.)).overflow_y_scroll().flex_none().border_t_1().border_color(fluent::divider()).child(bar).into_any_element()

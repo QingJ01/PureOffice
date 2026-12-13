@@ -115,6 +115,8 @@ struct RawXf {
     icv_diag: u16,
     diagonal_up: bool,
     diagonal_down: bool,
+    locked: bool,
+    hidden: bool,
     fls: u8,
     icv_fore: u16,
     icv_back: u16,
@@ -133,6 +135,8 @@ fn parse_xf(d: &[u8]) -> RawXf {
         ifmt: u16_at(d, 2),
         style: flags & 0x04 != 0,
         parent: flags >> 4,
+        locked: flags & 0x01 != 0,
+        hidden: flags & 0x02 != 0,
         atr,
         alc: alc & 0x07,
         wrap: alc & 0x08 != 0,
@@ -320,6 +324,7 @@ fn to_style(g: &Globals, ix: u16) -> Option<Style> {
     let border_fields = |xf: &RawXf| (xf.dg, xf.icv_b, xf.dg_diag, xf.icv_diag, xf.diagonal_up, xf.diagonal_down);
     let (dg, icv_b, dg_diag, icv_diag, diagonal_up, diagonal_down) = if pick(attr_set(0x08, 0x20)) { p.map_or(border_fields(x), border_fields) } else { border_fields(x) };
     let (fls, fore, back) = if pick(attr_set(0x10, 0x40)) { p.map_or((x.fls, x.icv_fore, x.icv_back), |p| (p.fls, p.icv_fore, p.icv_back)) } else { (x.fls, x.icv_fore, x.icv_back) };
+    let (locked, hidden) = if pick(attr_set(0x20, 0x80)) { p.map_or((x.locked, x.hidden), |p| (p.locked, p.hidden)) } else { (x.locked, x.hidden) };
     let alignment = if alc != 0 || alc_v != 2 || wrap {
         Some(Alignment {
             horizontal: match alc {
@@ -375,6 +380,8 @@ fn to_style(g: &Globals, ix: u16) -> Option<Style> {
             diagonal_down,
         },
         quote_prefix: false,
+        locked,
+        hidden,
     })
 }
 

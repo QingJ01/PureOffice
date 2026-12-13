@@ -8,6 +8,7 @@
 mod ribbon;
 mod analysis;
 mod names;
+mod protect;
 mod errors;
 pub(crate) mod borders;
 pub(crate) mod text;
@@ -20,7 +21,7 @@ use crate::input::{self as field, TextField, TextFieldEvent};
 use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use gpui::{prelude::FluentBuilder, *};
 use pureoffice_opc::{Family, FileKind};
-use pureoffice_sheet::{Clip, Edges, Workbook, calc, column_name, history::WorkbookHistory};
+use pureoffice_sheet::{Clip, Edges, SheetProtectionOp as ProtectOp, Workbook, calc, column_name, history::WorkbookHistory};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -122,6 +123,7 @@ pub enum Dlg {
     Pivot(analysis::PivotDialog),
     PivotDelete(String),
     Chart(analysis::ChartDialog),
+    ProtectSheet(protect::ProtectSheetDialog),
 }
 
 pub struct CfManagerDialog {
@@ -210,6 +212,9 @@ pub(super) fn swatch_row(id: &'static str, field: &Entity<TextField>, cx: &mut C
 }
 
 fn submit_cell_input(wb:&mut Workbook,sheet:u32,row:i32,column:i32,text:&str)->Result<(),String> {
+    if !wb.can_edit_cell(sheet,row,column) {
+        return Err(crate::settings::tr("工作表受保护，无法更改。","The sheet is protected; this change is not allowed.").into());
+    }
     let style=wb.model.get_cell_style(sheet,row,column)?;
     let value=if text.trim_start().starts_with('\'')||!time_only_format(&style.num_fmt) {text.to_owned()} else {
         match parse_clock_input(text) {
@@ -273,14 +278,15 @@ impl SheetView {
     }
 
     fn cf_manager_apply(&mut self,cx:&mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::FormatCells,cx) {return;};
         let Some(Dlg::CfManager(d))=&self.dlg else{return};let Some(index)=d.index else{return};let (range,formula,formula2,fill,font,bold,italic,op,stop)=(d.range.read(cx).text.trim().to_string(),d.formula.read(cx).text.trim().to_string(),d.formula2.read(cx).text.trim().to_string(),d.fill.read(cx).text.trim().to_string(),d.font.read(cx).text.trim().to_string(),d.bold,d.italic,d.op,d.stop);let Ok(mut e)=self.wb.cf_edit(self.sheet(),index) else {return};
         if !fill.is_empty() && (fill.len()!=7 || !fill.starts_with('#') || u32::from_str_radix(&fill[1..],16).is_err()) {if let Some(Dlg::CfManager(d))=&mut self.dlg {d.error=Some(crate::settings::tr("填充颜色必须是 #RRGGBB。","Fill color must be #RRGGBB.").into());}cx.notify();return;}
         if !font.is_empty() && (font.len()!=7 || !font.starts_with('#') || u32::from_str_radix(&font[1..],16).is_err()) {if let Some(Dlg::CfManager(d))=&mut self.dlg {d.error=Some(crate::settings::tr("字体颜色必须是 #RRGGBB。","Font color must be #RRGGBB.").into());}cx.notify();return;}
         e.range=range;e.formula=formula;e.formula2=(op==3||op==8).then_some(formula2).filter(|x|!x.is_empty());e.stop_if_true=stop;e.operator=match op {0=>Some(calc::cf_types::ValueOperator::GreaterThan),1=>Some(calc::cf_types::ValueOperator::LessThan),2=>Some(calc::cf_types::ValueOperator::Equal),3=>Some(calc::cf_types::ValueOperator::Between),4=>Some(calc::cf_types::ValueOperator::GreaterThanOrEqual),5=>Some(calc::cf_types::ValueOperator::LessThanOrEqual),7=>Some(calc::cf_types::ValueOperator::NotEqual),8=>Some(calc::cf_types::ValueOperator::NotBetween),_=>None};let mut f=e.format.font.unwrap_or_default();f.b=bold;f.i=italic;if !font.is_empty(){f.color=calc::types::Color::Rgb(font);}e.format.font=Some(f);if !fill.is_empty(){e.format.fill=Some(calc::types::Fill {color:calc::types::Color::Rgb(fill)});}let new_range=e.range.clone();match self.wb.cf_update(self.sheet(),index,&new_range,e) {Ok(())=>{self.wb.model.evaluate();self.changed(cx);self.select_cf_manager(Some(index),cx)},Err(err)=>{if let Some(Dlg::CfManager(d))=&mut self.dlg {d.error=Some(errors::conditional(&err));}cx.notify()}}
     }
 
-    fn cf_manager_delete(&mut self,cx:&mut Context<Self>) {let Some(Dlg::CfManager(d))=&self.dlg else{return};let Some(i)=d.index else{return};match self.wb.cf_delete(self.sheet(),i) {Ok(())=>{self.changed(cx);let n=self.wb.cf_list(self.sheet()).first().map(|v|v.index);self.select_cf_manager(n,cx)},Err(e)=>{if let Some(Dlg::CfManager(d))=&mut self.dlg {d.error=Some(errors::conditional(&e));}cx.notify()}}}
-    fn cf_manager_move(&mut self,up:bool,cx:&mut Context<Self>) {let Some(Dlg::CfManager(d))=&self.dlg else{return};let Some(i)=d.index else{return};let r=if up {self.wb.cf_move_up(self.sheet(),i)} else {self.wb.cf_move_down(self.sheet(),i)};match r {Ok(())=>{self.changed(cx);self.select_cf_manager(Some(i),cx)},Err(e)=>{if let Some(Dlg::CfManager(d))=&mut self.dlg {d.error=Some(errors::conditional(&e));}cx.notify()}}}
+    fn cf_manager_delete(&mut self,cx:&mut Context<Self>) {if !self.allow_sheet_op(ProtectOp::FormatCells,cx) {return;};let Some(Dlg::CfManager(d))=&self.dlg else{return};let Some(i)=d.index else{return};match self.wb.cf_delete(self.sheet(),i) {Ok(())=>{self.changed(cx);let n=self.wb.cf_list(self.sheet()).first().map(|v|v.index);self.select_cf_manager(n,cx)},Err(e)=>{if let Some(Dlg::CfManager(d))=&mut self.dlg {d.error=Some(errors::conditional(&e));}cx.notify()}}}
+    fn cf_manager_move(&mut self,up:bool,cx:&mut Context<Self>) {if !self.allow_sheet_op(ProtectOp::FormatCells,cx) {return;};let Some(Dlg::CfManager(d))=&self.dlg else{return};let Some(i)=d.index else{return};let r=if up {self.wb.cf_move_up(self.sheet(),i)} else {self.wb.cf_move_down(self.sheet(),i)};match r {Ok(())=>{self.changed(cx);self.select_cf_manager(Some(i),cx)},Err(e)=>{if let Some(Dlg::CfManager(d))=&mut self.dlg {d.error=Some(errors::conditional(&e));}cx.notify()}}}
 
     fn cf_manager_body(&mut self,cx:&mut Context<Self>)->AnyElement {
         let Some(Dlg::CfManager(d))=&self.dlg else{return div().into_any_element()};
@@ -393,6 +399,10 @@ impl SheetView {
     /// `stay` keeps the viewport on the anchor side — column/row header
     /// picks span to the sheet edge, whose far end would scroll it away.
     fn select2(&mut self, anchor: (i32, i32), cursor: (i32, i32), stay: bool, cx: &mut Context<Self>) {
+        if !self.selection_allowed(cursor) {
+            self.protection_stop(cx);
+            return;
+        }
         self.anchor = anchor;
         self.wb.select(anchor, cursor);
         self.history.note_navigation(&self.wb);
@@ -432,7 +442,11 @@ impl SheetView {
 
     fn begin_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (r, c) = self.cursor();
-        let text = self.wb.model.get_cell_content(self.sheet(), r, c).unwrap_or_default();
+        if !self.wb.can_edit_cell(self.sheet(), r, c) {
+            self.protection_stop(cx);
+            return;
+        }
+        let text = if self.wb.formula_hidden(self.sheet(), r, c) { String::new() } else { self.wb.model.get_cell_content(self.sheet(), r, c).unwrap_or_default() };
         self.field.update(cx, |f, cx| f.set_text(&text, cx));
         self.mode = Mode::Edit;
         window.focus(&self.field.focus_handle(cx));
@@ -447,6 +461,11 @@ impl SheetView {
         let (r, c) = self.cursor();
         let sheet = self.sheet();
         let before = self.wb.model.get_cell_content(sheet, r, c).unwrap_or_default();
+        if text != before && !self.wb.can_edit_cell(sheet, r, c) {
+            self.protection_stop(cx);
+            self.cancel(cx);
+            return;
+        }
         if text != before {
             match submit_cell_input(&mut self.wb, sheet, r, c, &text) {
                 Ok(()) => { self.wb.model.evaluate(); self.changed(cx); }
@@ -467,8 +486,12 @@ impl SheetView {
         match ev {
             TextFieldEvent::Changed if self.mode == Mode::Ready => {
                 if !self.field.read(cx).text.is_empty() {
-                    self.mode = Mode::Enter;
-                    cx.notify();
+                    if self.allow_cell_edit(cx) {
+                        self.mode = Mode::Enter;
+                        cx.notify();
+                    } else {
+                        self.field.update(cx, |f, cx| f.set_text("", cx));
+                    }
                 }
             }
             TextFieldEvent::Changed => cx.notify(),
@@ -496,7 +519,16 @@ impl SheetView {
 
     pub fn step(&mut self, dr: i32, dc: i32, cx: &mut Context<Self>) {
         let (r, c) = self.cursor();
-        let n = ((r + dr).max(1), (c + dc).max(1));
+        let mut n = ((r + dr).max(1), (c + dc).max(1));
+        // When locked cells cannot be selected, keyboard movement skips over
+        // them instead of trapping the cursor on the current cell.
+        while (1..=1_048_576).contains(&n.0) && (1..=16_384).contains(&n.1) && !self.selection_allowed(n) {
+            let next = (n.0 + dr, n.1 + dc);
+            if next.0 < 1 || next.1 < 1 || next.0 > 1_048_576 || next.1 > 16_384 {
+                break;
+            }
+            n = next;
+        }
         self.select(n, n, cx);
     }
 
@@ -506,6 +538,10 @@ impl SheetView {
         // The moving corner is the one opposite the anchor.
         let far = (if a.0 == r1 { r2 } else { r1 }, if a.1 == c1 { c2 } else { c1 });
         let to = ((far.0 + dr).max(1), (far.1 + dc).max(1));
+        if !self.selection_allowed(to) {
+            self.protection_stop(cx);
+            return;
+        }
         self.anchor = a;
         self.wb.select(a, to);
         self.history.note_navigation(&self.wb);
@@ -635,10 +671,87 @@ impl SheetView {
         }
     }
 
+    // ---- worksheet protection ----
+
+    fn protection_stop(&mut self, cx: &mut Context<Self>) {
+        self.note = Some(crate::settings::tr("工作表受保护，无法更改。", "The sheet is protected; this change is not allowed.").into());
+        cx.notify();
+    }
+
+    /// Permission gate for the active sheet. Returns false after surfacing
+    /// the standard blocked-edit note.
+    fn allow_sheet_op(&mut self, op: ProtectOp, cx: &mut Context<Self>) -> bool {
+        if self.wb.sheet_allows(self.sheet(), op) {
+            true
+        } else {
+            self.protection_stop(cx);
+            false
+        }
+    }
+
+    /// Does a rectangular target contain a locked cell? Bounded scans are
+    /// exact for normal selections; very large ranges are conservatively
+    /// treated as locked (default cells are locked).
+    fn range_has_locked(&self, r1: i32, c1: i32, r2: i32, c2: i32) -> bool {
+        let sheet = self.sheet();
+        if !self.wb.sheet_protection(sheet).active() {
+            return false;
+        }
+        let cells = (r2 - r1 + 1) as i64 * (c2 - c1 + 1) as i64;
+        if cells > 200_000 {
+            return true;
+        }
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                if self.wb.cell_locked(sheet, r, c) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn allow_range_edit(&mut self, r1: i32, c1: i32, r2: i32, c2: i32, cx: &mut Context<Self>) -> bool {
+        if self.range_has_locked(r1, c1, r2, c2) {
+            self.protection_stop(cx);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn allow_cell_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let (r, c) = self.cursor();
+        if self.wb.can_edit_cell(self.sheet(), r, c) {
+            true
+        } else {
+            self.protection_stop(cx);
+            false
+        }
+    }
+
+    /// Selection permissions apply to the cell the cursor would land on.
+    /// Range membership is not scanned for every intermediate cell.
+    fn selection_allowed(&self, cell: (i32, i32)) -> bool {
+        let sheet = self.sheet();
+        let protection = self.wb.sheet_protection(sheet);
+        if !protection.active() {
+            return true;
+        }
+        if self.wb.cell_locked(sheet, cell.0, cell.1) {
+            protection.options.select_locked
+        } else {
+            protection.options.select_unlocked
+        }
+    }
+
     // ---- commands ----
 
     pub fn clear_contents(&mut self, cx: &mut Context<Self>) {
         let a = self.wb.area();
+        if !self.allow_range_edit(a.row, a.column, a.row + a.height - 1, a.column + a.width - 1, cx) {
+            return;
+        }
         if self.wb.model.range_clear_contents(&a).is_ok() {
             self.changed(cx);
         }
@@ -657,6 +770,12 @@ impl SheetView {
             Some((c, cut)) => (Some(c.clone()), *cut),
             None => (None, false),
         };
+        let rows = text.lines().count().max(1) as i32;
+        let cols = text.lines().map(|line| line.split('\t').count()).max().unwrap_or(1).max(1) as i32;
+        let (r, c) = self.cursor();
+        if !self.allow_range_edit(r, c, r + rows - 1, c + cols - 1, cx) {
+            return;
+        }
         match self.wb.paste(clip.as_ref(), &text, cut) {
             Ok(()) => {
                 if cut {
@@ -670,6 +789,10 @@ impl SheetView {
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.wb.sheet_protection(self.sheet()).active() {
+            self.protection_stop(cx);
+            return;
+        }
         self.finish_chart_drag(cx);
         match self.history.undo(&mut self.wb) {
             Ok(true) => {
@@ -686,6 +809,10 @@ impl SheetView {
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
+        if self.wb.sheet_protection(self.sheet()).active() {
+            self.protection_stop(cx);
+            return;
+        }
         self.finish_chart_drag(cx);
         match self.history.redo(&mut self.wb) {
             Ok(true) => {
@@ -707,6 +834,9 @@ impl SheetView {
     }
 
     pub fn set_style(&mut self, path: &str, value: &str, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::FormatCells, cx) {
+            return;
+        }
         let a = self.wb.area();
         match self.wb.model.update_range_style(&a, path, value) {
             Ok(()) => self.changed(cx),
@@ -720,6 +850,9 @@ impl SheetView {
     }
 
     pub fn border(&mut self, edges: Edges, style: &str, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::FormatCells, cx) {
+            return;
+        }
         match self.wb.border(edges, style, "#000000") {
             Ok(()) => self.changed(cx),
             Err(e) => self.note = Some(e.into()),
@@ -727,6 +860,9 @@ impl SheetView {
     }
 
     pub fn set_font_name(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::FormatCells, cx) {
+            return;
+        }
         let keep = (self.anchor, self.cursor(), self.wb.selection());
         match self.wb.set_font_name(name) {
             Ok(()) => {
@@ -754,6 +890,9 @@ impl SheetView {
     }
 
     pub fn filter(&mut self, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::AutoFilter, cx) {
+            return;
+        }
         match self.wb.filter_by_active() {
             Ok(n) => {
                 self.note = Some(format!("{} {n} {}", crate::settings::tr("已隐藏", "Hid"), crate::settings::tr("行", "rows")).into());
@@ -764,6 +903,9 @@ impl SheetView {
     }
 
     pub fn clear_filter(&mut self, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::AutoFilter, cx) {
+            return;
+        }
         if self.wb.clear_filter().is_ok() {
             self.changed(cx);
         }
@@ -772,6 +914,9 @@ impl SheetView {
     /// 筛选 toggle: add an autoFilter around the cursor's table, or remove
     /// the one the cursor is in.
     pub fn toggle_filter(&mut self, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::AutoFilter, cx) {
+            return;
+        }
         match self.wb.toggle_filter() {
             Ok(_) => self.changed(cx),
             Err(e) => {
@@ -783,6 +928,9 @@ impl SheetView {
 
     /// Apply a value checklist to `col` (`None` = show all again).
     pub fn filter_values(&mut self, col: i32, keep: Option<std::collections::HashSet<String>>, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::AutoFilter, cx) {
+            return;
+        }
         if self.wb.filter_values(col, keep).is_ok() {
             self.changed(cx);
         }
@@ -810,6 +958,9 @@ impl SheetView {
 
     /// Sort the filter's table by `col` (dropdown rows call this).
     pub fn filter_sort(&mut self, col: i32, desc: bool, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::Sort, cx) {
+            return;
+        }
         match self.wb.sort_filter_col(col, desc) {
             Ok(()) => self.changed(cx),
             Err(e) => self.note = Some(e.into()),
@@ -818,6 +969,9 @@ impl SheetView {
 
     /// One of the dynamic filters (`None` clears the column's rule).
     pub fn filter_dynamic(&mut self, col: i32, kind: Option<&str>, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::AutoFilter, cx) {
+            return;
+        }
         match self.wb.filter_dynamic(col, kind) {
             Ok(()) => self.changed(cx),
             Err(e) => self.note = Some(e.into()),
@@ -826,6 +980,9 @@ impl SheetView {
 
     /// A color filter on `col`: (by_fill, "#RRGGBB"); `None` clears.
     pub fn filter_color(&mut self, col: i32, cond: Option<(bool, String)>, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::AutoFilter, cx) {
+            return;
+        }
         match self.wb.filter_color(col, cond) {
             Ok(()) => self.changed(cx),
             Err(e) => self.note = Some(e.into()),
@@ -838,6 +995,15 @@ impl SheetView {
         let Some((clip, _)) = &self.clip else { return };
         let clip = clip.clone();
         let rows = if values { Some(&clip.vals) } else if formulas { Some(&clip.text) } else { None };
+        let target_rows = rows.map_or(0, |r| r.len() as i32).max(if formats { clip.styles.len() as i32 } else { 0 });
+        let target_cols = rows.and_then(|r| r.first()).map_or(0, |r| r.len() as i32).max(if formats { clip.styles.first().map_or(0, |r| r.len() as i32) } else { 0 });
+        let (r, c) = self.cursor();
+        if rows.is_some() && !self.allow_range_edit(r, c, r + target_rows - 1, c + target_cols - 1, cx) {
+            return;
+        }
+        if formats && rows.is_none() && !self.allow_sheet_op(ProtectOp::FormatCells, cx) {
+            return;
+        }
         match self.wb.paste_part(&clip, rows, formats) {
             Ok(()) => {
                 self.wb.model.evaluate();
@@ -849,6 +1015,9 @@ impl SheetView {
 
     /// 条件格式: add a rule over the selection and re-evaluate.
     pub fn cf_add(&mut self, rule: calc::cf_types::CfRuleInput, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::FormatCells, cx) {
+            return;
+        }
         match self.wb.cf_add(rule) {
             Ok(()) => {
                 self.wb.model.evaluate();
@@ -860,6 +1029,9 @@ impl SheetView {
 
     /// 清除规则: every rule touching the selection; returns how many.
     pub fn cf_clear(&mut self, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::FormatCells, cx) {
+            return;
+        }
         let n = self.wb.cf_clear();
         if n > 0 {
             self.note = Some(format!("{} {n} {}", crate::settings::tr("已清除", "Cleared"), crate::settings::tr("条规则", "rules")).into());
@@ -975,6 +1147,9 @@ impl SheetView {
 
     /// Commit the cellIs dialog into a CF rule on the selection.
     fn apply_cf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::FormatCells, cx) {
+            return;
+        }
         let Some(Dlg::CellIs(op, f1, f2, preset, _)) = &self.dlg else { return };
         let (op, v1, v2, preset) = (*op, f1.read(cx).text.clone(), f2.read(cx).text.clone(), *preset);
         use calc::cf_types::ValueOperator as O;
@@ -1007,6 +1182,9 @@ impl SheetView {
 
     /// Commit the 自定义筛选 dialog.
     fn apply_custom_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::AutoFilter, cx) {
+            return;
+        }
         let Some(Dlg::Filter(col, op, f)) = &self.dlg else { return };
         let (col, op, val) = (*col, *op, f.read(cx).text.clone());
         use pureoffice_sheet::Cmp;
@@ -1024,6 +1202,9 @@ impl SheetView {
     }
 
     pub fn hide(&mut self, rows: bool, hidden: bool, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(if rows { ProtectOp::FormatRows } else { ProtectOp::FormatColumns }, cx) {
+            return;
+        }
         let (r1, c1, r2, c2) = self.wb.selection();
         let sheet = self.sheet();
         let res = if rows { self.wb.model.set_rows_hidden(sheet, r1, r2.min(r1 + 100_000), hidden) } else { self.wb.model.set_columns_hidden(sheet, c1, c2, hidden) };
@@ -1081,12 +1262,21 @@ impl SheetView {
     fn replace_all(&mut self, cx: &mut Context<Self>) {
         let Some((f, r)) = &self.find else { return };
         let (needle, with) = (f.read(cx).text.clone(), r.read(cx).text.clone());
+        let sheet = self.sheet();
+        let (ur, uc) = self.wb.used(sheet);
+        if self.wb.sheet_protection(sheet).active() && (1..=ur).any(|row| (1..=uc).any(|col| self.wb.model.get_cell_content(sheet, row, col).is_ok_and(|v| v.contains(&needle)) && self.wb.cell_locked(sheet, row, col))) {
+            self.protection_stop(cx);
+            return;
+        }
         let n = self.wb.replace_all(&needle, &with);
         self.note = Some(format!("{} {n} {}", crate::settings::tr("已替换", "Replaced"), crate::settings::tr("处", "cells")).into());
         if n > 0 { self.changed(cx) } else { cx.notify() }
     }
 
     pub fn clear_format(&mut self, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::FormatCells, cx) {
+            return;
+        }
         let a = self.wb.area();
         if self.wb.model.range_clear_formatting(&a).is_ok() {
             self.changed(cx);
@@ -1097,6 +1287,9 @@ impl SheetView {
     /// multi-cell selection merges centred (and a single cell splits the
     /// merge it's inside).
     pub fn merge_center(&mut self, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::FormatCells, cx) {
+            return;
+        }
         let a = self.wb.area();
         let (r1, c1, r2, c2) = self.wb.selection();
         let sheet = self.sheet();
@@ -1115,6 +1308,9 @@ impl SheetView {
     }
 
     pub fn insert_rows(&mut self, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::InsertRows, cx) {
+            return;
+        }
         let (r1, _, r2, _) = self.wb.selection();
         if self.wb.model.insert_rows(self.sheet(), r1, r2 - r1 + 1).is_ok() {
             self.changed(cx);
@@ -1122,6 +1318,9 @@ impl SheetView {
     }
 
     pub fn insert_cols(&mut self, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::InsertColumns, cx) {
+            return;
+        }
         let (_, c1, _, c2) = self.wb.selection();
         if self.wb.model.insert_columns(self.sheet(), c1, c2 - c1 + 1).is_ok() {
             self.changed(cx);
@@ -1129,6 +1328,9 @@ impl SheetView {
     }
 
     pub fn delete_rows(&mut self, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::DeleteRows, cx) {
+            return;
+        }
         let (r1, _, r2, _) = self.wb.selection();
         if self.wb.model.delete_rows(self.sheet(), r1, r2 - r1 + 1).is_ok() {
             self.changed(cx);
@@ -1136,6 +1338,9 @@ impl SheetView {
     }
 
     pub fn delete_cols(&mut self, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::DeleteColumns, cx) {
+            return;
+        }
         let (_, c1, _, c2) = self.wb.selection();
         if self.wb.model.delete_columns(self.sheet(), c1, c2 - c1 + 1).is_ok() {
             self.changed(cx);
@@ -1167,6 +1372,10 @@ impl SheetView {
             ((r2 + 1, c1), Some(format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2)))
         };
         let formula = format!("={f}({})", range.unwrap_or_default());
+        if !self.wb.can_edit_cell(sheet, target.0, target.1) {
+            self.protection_stop(cx);
+            return;
+        }
         let _ = self.wb.model.set_user_input(sheet, target.0, target.1, &formula);
         self.wb.model.evaluate();
         self.select(target, target, cx);
@@ -1175,6 +1384,9 @@ impl SheetView {
 
     /// 升序 / 降序 on the selected rows, keyed by the active cell's column.
     pub fn sort(&mut self, desc: bool, cx: &mut Context<Self>) {
+        if !self.allow_sheet_op(ProtectOp::Sort, cx) {
+            return;
+        }
         let sheet = self.sheet();
         let (r1, c1, r2, c2) = self.wb.selection();
         let (ur, uc) = self.wb.used(sheet);
@@ -1344,6 +1556,7 @@ impl SheetView {
             Some(Dlg::CfManager(_)) => (crate::settings::tr("条件格式规则管理器","Conditional Formatting Rules Manager"),self.cf_manager_body(cx),"cfm-ok"),
             Some(Dlg::PivotDelete(_)) => (crate::settings::tr("删除透视表", "Delete pivot"),crate::fd::message(crate::fd::Tone::Warning,crate::settings::tr("将删除透视表的配置和输出区域。工作表本身和区域外的数据不受影响。","This removes the pivot and its output range. The sheet and cells outside it are kept.")).into_any_element(),"pivot-delete-ok"),
             Some(Dlg::Chart(_)) => (crate::settings::tr("图表属性", "Chart properties"), self.chart_dialog(cx), "chart-ok"),
+            Some(Dlg::ProtectSheet(d)) => (if d.unprotect { crate::settings::tr("撤销工作表保护", "Unprotect Sheet") } else { crate::settings::tr("保护工作表", "Protect Sheet") }, self.protect_sheet_dialog(cx), "protect-sheet-ok"),
             Some(Dlg::Pivot(_)) => (crate::settings::tr("数据透视表", "Pivot table"), self.pivot_dialog(cx), "pivot-ok"),
             Some(Dlg::CellIs(op, f1, f2, preset, error)) => {
                 let op = *op;
@@ -1446,6 +1659,7 @@ impl SheetView {
                     Some(Dlg::Pivot(..)) => v.apply_pivot(w, cx),
                     Some(Dlg::PivotDelete(part)) => { let part=part.clone(); v.close_dlg(w,cx); v.delete_pivot(&part,false,cx); },
                     Some(Dlg::Chart(..)) => v.apply_chart(w, cx),
+                    Some(Dlg::ProtectSheet(..)) => v.apply_sheet_protection(w, cx),
                     None => {}
                 })).into_any_element(),
             ]));
@@ -2102,8 +2316,7 @@ impl Render for SheetView {
                 }
                 if ev.modifiers.shift {
                     let a = v.anchor;
-                    v.wb.select(a, cell);
-                    v.history.note_navigation(&v.wb);
+                    v.select2(a, cell, false, cx);
                 } else {
                     v.select(cell, cell, cx);
                 }
@@ -2128,9 +2341,7 @@ impl Render for SheetView {
                 }
                 if let Some(cell) = h2(ev.position, origin.get()) {
                     let a = v.anchor;
-                    v.wb.select(a, cell);
-                    v.history.note_navigation(&v.wb);
-                    cx.notify();
+                    v.select2(a, cell, false, cx);
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, cx| {
@@ -2198,7 +2409,7 @@ impl Render for SheetView {
         // Formula bar: name box + content.
         let name = if (r1, c1) == (r2, c2) { format!("{}{}", column_name(cc), cr) } else { format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2) };
         if !self.name_field.focus_handle(cx).is_focused(window) && self.name_field.read(cx).text!=name {self.name_field.update(cx,|f,cx|f.set_text(&name,cx));}
-        let content: SharedString = if editing { self.field.read(cx).text.clone().into() } else { self.wb.model.get_cell_content(sheet, cr, cc).unwrap_or_default().into() };
+        let content: SharedString = if editing { self.field.read(cx).text.clone().into() } else if self.wb.formula_hidden(sheet, cr, cc) { "".into() } else { self.wb.model.get_cell_content(sheet, cr, cc).unwrap_or_default().into() };
         let formula = div()
             .h(px(FORMULA_H))
             .flex()
@@ -2521,6 +2732,92 @@ mod navigation_tests {
         view.update(cx,|v,_|assert_eq!(v.cursor(),(1,1)));
         cx.simulate_keystrokes("ctrl-end");
         view.update(cx,|v,_|assert_eq!(v.cursor(),(4,3)));
+    }
+}
+
+#[cfg(test)]
+mod protection_ui_tests {
+    use super::{Dlg, SheetView};
+    use gpui::{px, size, Focusable};
+    use pureoffice_sheet::{SheetProtectionOptions, Workbook, calc::expressions::types::Area};
+
+    fn protected_workbook() -> Workbook {
+        let mut wb = Workbook::new("ui protection");
+        wb.model.set_user_input(0, 1, 1, "locked").unwrap();
+        wb.model.set_user_input(0, 1, 2, "open").unwrap();
+        let unlocked = Area { sheet: 0, row: 1, column: 2, width: 1, height: 1 };
+        wb.model.update_range_style(&unlocked, "protection.locked", "false").unwrap();
+        let mut options = SheetProtectionOptions::default();
+        options.select_locked = false;
+        wb.protect_sheet(0, "pw", options).unwrap();
+        wb
+    }
+
+    #[gpui::test]
+    fn protection_blocks_edits_and_disallowed_selection(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        cx.update(super::bind_keys);
+        let wb = protected_workbook();
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "ui protection".into(), window, cx));
+        cx.simulate_resize(size(px(900.), px(700.)));
+        cx.update(|window, app| view.update(app, |v, cx| {
+            window.focus(&v.field.focus_handle(cx));
+            assert_eq!(v.cursor(), (1, 1));
+            v.clear_contents(cx);
+            assert_eq!(v.wb.model.get_cell_content(0, 1, 1).unwrap(), "locked");
+            assert!(v.note.is_some());
+            v.insert_rows(cx);
+            assert_eq!(v.wb.model.get_cell_content(0, 1, 1).unwrap(), "locked");
+            v.set_style("font.b", "true", cx);
+            assert!(!v.active_style().font.b);
+        }));
+        view.update(cx, |v, cx| {
+            v.select2((1, 2), (1, 2), false, cx);
+            assert_eq!(v.cursor(), (1, 2));
+            v.clear_contents(cx);
+            assert!(v.wb.model.get_cell_content(0, 1, 2).is_err() || v.wb.model.get_cell_content(0, 1, 2).unwrap().is_empty());
+            v.select2((1, 1), (1, 1), false, cx);
+            assert_eq!(v.cursor(), (1, 2), "locked-cell selection is disallowed");
+        });
+    }
+
+    #[gpui::test]
+    fn protect_dialog_protects_and_password_unprotects(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        cx.update(super::bind_keys);
+        let wb = Workbook::new("protect dialog");
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "protect dialog".into(), window, cx));
+        cx.simulate_resize(size(px(900.), px(700.)));
+        cx.update(|window, app| view.update(app, |v, cx| {
+            v.open_sheet_protection(window, cx);
+            let Some(Dlg::ProtectSheet(d)) = &v.dlg else { panic!("protect dialog missing") };
+            assert!(!d.unprotect);
+            d.password.update(cx, |field, cx| field.set_text("pw", cx));
+            d.confirm.update(cx, |field, cx| field.set_text("typo", cx));
+            v.apply_sheet_protection(window, cx);
+            assert!(!v.wb.sheet_protection(0).active(), "mismatched confirmation must not protect");
+            let Some(Dlg::ProtectSheet(d)) = &v.dlg else { panic!("mismatched confirmation closed the dialog") };
+            assert!(d.error.is_some());
+            d.confirm.update(cx, |field, cx| field.set_text("pw", cx));
+            v.apply_sheet_protection(window, cx);
+            assert!(v.wb.sheet_protection(0).active());
+            assert!(v.dlg.is_none());
+            assert!(v.history.can_undo());
+            v.undo(cx);
+            assert!(v.wb.sheet_protection(0).active(), "undo must not bypass worksheet protection");
+            v.open_sheet_protection(window, cx);
+            let Some(Dlg::ProtectSheet(d)) = &v.dlg else { panic!("unprotect dialog missing") };
+            assert!(d.unprotect);
+            d.password.update(cx, |field, cx| field.set_text("wrong", cx));
+            v.apply_sheet_protection(window, cx);
+            assert!(v.wb.sheet_protection(0).active());
+            let Some(Dlg::ProtectSheet(d)) = &v.dlg else { panic!("wrong password closed the dialog") };
+            assert!(d.error.is_some());
+            d.password.update(cx, |field, cx| field.set_text("pw", cx));
+            v.apply_sheet_protection(window, cx);
+            assert!(!v.wb.sheet_protection(0).active());
+            assert!(v.dlg.is_none());
+        }));
     }
 }
 

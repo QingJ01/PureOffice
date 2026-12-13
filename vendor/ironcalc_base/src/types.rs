@@ -12,6 +12,14 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn default_as_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
 #[serde(untagged)]
 pub enum Color {
@@ -523,6 +531,14 @@ pub struct Style {
     pub font: Font,
     pub border: Border,
     pub quote_prefix: bool,
+    // pureoffice: OOXML cell protection (<protection locked hidden>). Excel
+    // locks every cell by default; worksheet protection is what enforces it.
+    #[serde(default = "default_as_true")]
+    #[serde(skip_serializing_if = "is_true")]
+    pub locked: bool,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "is_false")]
+    pub hidden: bool,
 }
 
 impl Default for Style {
@@ -534,6 +550,8 @@ impl Default for Style {
             font: Font::default(),
             border: Border::default(),
             quote_prefix: false,
+            locked: true,
+            hidden: false,
         }
     }
 }
@@ -722,6 +740,9 @@ pub struct CellStyleXfs {
     pub apply_protection: bool,
     pub apply_font: bool,
     pub apply_fill: bool,
+    // pureoffice: actual OOXML protection values of this xf.
+    pub locked: bool,
+    pub hidden: bool,
 }
 
 impl Default for CellStyleXfs {
@@ -737,6 +758,8 @@ impl Default for CellStyleXfs {
             apply_protection: true,
             apply_font: true,
             apply_fill: true,
+            locked: true,
+            hidden: false,
         }
     }
 }
@@ -770,7 +793,7 @@ impl Default for StyleIncludes {
     }
 }
 
-#[derive(Encode, Decode, Debug, PartialEq, Eq, Clone, Default)]
+#[derive(Encode, Decode, Debug, PartialEq, Eq, Clone)]
 pub struct CellXfs {
     pub xf_id: i32,
     pub num_fmt_id: i32,
@@ -785,6 +808,31 @@ pub struct CellXfs {
     pub apply_fill: bool,
     pub quote_prefix: bool,
     pub alignment: Option<Alignment>,
+    // pureoffice: actual OOXML protection values of this xf.
+    pub locked: bool,
+    pub hidden: bool,
+}
+
+impl Default for CellXfs {
+    fn default() -> Self {
+        CellXfs {
+            xf_id: 0,
+            num_fmt_id: 0,
+            font_id: 0,
+            fill_id: 0,
+            border_id: 0,
+            apply_number_format: false,
+            apply_border: false,
+            apply_alignment: false,
+            apply_protection: false,
+            apply_font: false,
+            apply_fill: false,
+            quote_prefix: false,
+            alignment: None,
+            locked: true,
+            hidden: false,
+        }
+    }
 }
 
 #[derive(Encode, Decode, Debug, PartialEq, Eq, Clone)]

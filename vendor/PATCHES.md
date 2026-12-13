@@ -10,6 +10,10 @@
 
 边界：`from_excel_date` 仍返回 `NaiveDate`，对 serial 0 和 60 明确报错；WEEKNUM 非 ISO 类型基于共享 serial weekday 计算，serial 0 明确拒绝；ISO WEEKNUM 类型 21 与 ISOWEEKNUM 对 serial<61 明确拒绝。DATEDIF/YEARFRAC 与金融算法不声称具备完整早期 serial 兼容，工作日只对已覆盖场景验证。bitcode 错误文本受 `cfg(debug_assertions)` 控制，测试分别精确断言 debug/release 文案，不更改 decoder 行为。引擎测试与 native 验收分别记录；当前 macOS 原生日期/WEEKNUM 主链范围见 `docs/RESTRUCTURE.md`，不代表 Office/WPS 外部互操作通过。
 
+## IronCalc 单元格保护样式
+
+`ironcalc_base 0.9.1` 的 `Style`、`CellStyleXfs`、`CellXfs` 增加 SpreadsheetML `protection` 的 `locked` / `hidden` 位；样式解析、默认样式、命名样式应用和 `update_range_style` 的 `protection.locked` / `protection.hidden` 路径同步保留这两位。`ironcalc 0.9.1` 因此完整复制到 `vendor/ironcalc` 并加入 `[patch.crates-io]`；原始归档 SHA-256：`aabf0987c9f8e941476a7bfd2564496ca9f97bbf25a7165f7d499895b35fff0c`，包声明 `MIT OR Apache-2.0`，两份许可证均随源码保留。`src/import/styles.rs` 读取 xf 下的 `<protection locked hidden>`，`src/export/styles.rs` 只在非默认状态写出该子元素，并为 cellXfs 的非默认保护显式写出 `applyProtection="1"`。工作表级 `<sheetProtection>` 状态和密码不进入 IronCalc 模型，由 `crates/sheet/src/protection.rs` 在工作簿元数据层读写和执行。Sheet crate 的 XlsxWriter／ExcelJS／xlwt 独立 fixture、XLSX／XLS 往返和 UI 测试覆盖该补丁；BIFF8 没有 OOXML 的逐项操作权限，XLS 往返只保留工作表开关、密码、对象／方案位和单元格 locked/hidden。
+
 ## XLS 日期格式与 WEEKNUM 子集
 
 `crates/sheet/src/xls.rs` 不再把 `m/d/yyyy`、`m/d/yy` 折叠到 built-in 14，而以自定义 FORMAT/XF 保留原串；`yyyy-mm-dd` 同样经自定义格式写出。回归审计原始 FORMAT ID 与 XF 引用，并覆盖 XLS 重开及再存 XLSX。此处只记录这些明确格式，不外推为所有格式保真。

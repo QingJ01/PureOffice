@@ -66,6 +66,7 @@ pub fn read(w: &mut Workbook, bytes: &[u8], kind: FileKind) -> Result<(), Error>
     w.model.resume_evaluation();
     if matches!(kind, FileKind::Xls | FileKind::Et) {
         crate::xls_styles::apply(w, bytes)?;
+        crate::xls_protection::read(w, bytes)?;
         // XF painting must precede merges: selecting a covered cell snaps to its anchor.
         let defined=if let calamine::Sheets::Xls(xls)=&book {xls.defined_names_with_scope().to_vec()} else {vec![]};
         if merged_sheets.iter().any(|m|!m.is_empty()) || !defined.is_empty() {

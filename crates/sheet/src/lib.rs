@@ -16,16 +16,19 @@ mod legacy;
 pub mod pagesetup;
 pub mod pivot;
 mod preserve;
+pub mod protection;
 mod validation;
 pub mod xls;
 mod xls_formula;
 mod xls_names;
+mod xls_protection;
 mod xls_styles;
 
 pub use autofilter::{AutoFilter, Cmp, FilterCol};
 pub use charts::{ChartAnchor, ChartMarker, ChartObject, ChartRect};
 pub use ironcalc::base::UserModel;
 pub use pagesetup::PageSetup;
+pub use protection::{SheetProtection, SheetProtectionOp, SheetProtectionOptions};
 pub use ironcalc::base as calc;
 
 /// Editable portion of a classic conditional-formatting rule. Advanced rules
@@ -96,6 +99,8 @@ pub struct Workbook {
     pub print_dirty: HashSet<String>,
     pub charts: Vec<ChartObject>,
     pub pivots: Vec<pivot::Pivot>,
+    /// Worksheet protection keyed by sheet name (like filters/page setup).
+    pub protection: HashMap<String, SheetProtection>,
     /// Opened from a 1904 workbook and converted to the 1900 date system;
     /// the next save says so (cleared by the view once saved).
     pub date1904_converted: bool,
@@ -104,7 +109,7 @@ pub struct Workbook {
 impl Workbook {
     pub fn new(name: &str) -> Workbook {
         let model = UserModel::new_empty(Box::leak(name.to_string().into_boxed_str()), LOCALE, TZ, LANG).expect("empty workbook");
-        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new(), charts: vec![], pivots: vec![], date1904_converted: false }
+        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new(), charts: vec![], pivots: vec![], protection: HashMap::new(), date1904_converted: false }
     }
 
     /// Open `bytes` as `kind` (from [`pureoffice_opc::sniff`]).
@@ -144,7 +149,8 @@ impl Workbook {
                 }
                 let charts = charts::read(&pkg);
                 let pivots = pivot::read(&pkg,&model);
-                let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), charts, pivots, date1904_converted: date1904 };
+                let protection = protection::read(&pkg);
+                let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), charts, pivots, protection, date1904_converted: date1904 };
                 if date1904 {
                     date_system::shift_dates(&mut workbook);
                 }
@@ -186,6 +192,7 @@ impl Workbook {
                     _ => preserve::retype(&fresh, kind),
                 };
                 autofilter::apply(&mut pkg, self);
+                protection::apply(&mut pkg, self);
                 pagesetup::apply(&mut pkg, self);
                 charts::apply(&mut pkg, self)?;
                 pivot::apply(&mut pkg, self);
@@ -268,6 +275,7 @@ impl Workbook {
         if let Some(filter) = self.filters.remove(&old_name) { self.filters.insert(new_name.to_string(), filter); }
         if let Some(print) = self.print.remove(&old_name) { self.print.insert(new_name.to_string(), print); }
         if self.print_dirty.remove(&old_name) { self.print_dirty.insert(new_name.to_string()); }
+        if let Some(protection) = self.protection.remove(&old_name) { self.protection.insert(new_name.to_string(), protection); }
         self.charts=renamed_charts;
         for pivot in &mut self.pivots {
             if pivot.spec.source == old_name { pivot.spec.source = new_name.to_string();if let Some(f)=&mut pivot.foreign {f.dirty=true;} }
@@ -282,6 +290,7 @@ impl Workbook {
         self.filters.remove(&name);
         self.print.remove(&name);
         self.print_dirty.remove(&name);
+        self.protection.remove(&name);
         self.charts.retain(|chart| chart.sheet != name);
         self.pivots.retain(|pivot| pivot.spec.source != name && pivot.spec.target != name);
         Ok(())
@@ -353,16 +362,26 @@ impl Workbook {
     /// Paste at the selection: our own clip when `text` is what it put on
     /// the clipboard, otherwise `text` as tab/comma separated values.
     pub fn paste(&mut self, clip: Option<&Clip>, text: &str, cut: bool) -> Result<(), String> {
+        let target_sheet = self.model.get_selected_sheet();
+        let (r1, c1, r2, c2) = self.selection();
         if let Some(c) = clip.filter(|c| c.csv == text) {
             let data: calc::ClipboardData = serde_json::from_value(c.json["data"].clone()).map_err(|e| e.to_string())?;
             let sheet = c.json["sheet"].as_u64().unwrap_or(0) as u32;
             let r: Vec<i32> = c.json["range"].as_array().map(|a| a.iter().filter_map(|v| v.as_i64()).map(|v| v as i32).collect()).unwrap_or_default();
             if r.len() == 4 {
+                let (width, height) = (r[3] - r[1] + 1, r[2] - r[0] + 1);
+                let (_, active_row, active_column) = self.model.get_selected_cell();
+                self.ensure_range_editable(target_sheet, active_row, active_column, active_row + height - 1, active_column + width - 1)?;
+                if cut {
+                    self.ensure_range_editable(sheet, r[0], r[1], r[2], r[3])?;
+                }
                 return self.model.paste_from_clipboard(sheet, (r[0], r[1], r[2], r[3]), &data, cut);
             }
         }
-        let (r1, c1, r2, c2) = self.selection();
-        let area = calc::expressions::types::Area { sheet: self.model.get_selected_sheet(), row: r1, column: c1, width: c2 - c1 + 1, height: r2 - r1 + 1 };
+        let text_rows = text.lines().count().max(1) as i32;
+        let text_cols = text.lines().map(|line| line.split('\t').count()).max().unwrap_or(1).max(1) as i32;
+        self.ensure_range_editable(target_sheet, r1, c1, r1 + text_rows - 1, c1 + text_cols - 1)?;
+        let area = calc::expressions::types::Area { sheet: target_sheet, row: r1, column: c1, width: c2 - c1 + 1, height: r2 - r1 + 1 };
         self.model.paste_csv_string(&area, text)
     }
 
@@ -373,7 +392,13 @@ impl Workbook {
     pub fn paste_part(&mut self, clip: &Clip, rows: Option<&Vec<Vec<String>>>, styles: bool) -> Result<(), String> {
         let sheet = self.model.get_selected_sheet();
         let (ar, ac, _, _) = self.selection();
+        if styles && !self.sheet_allows(sheet, SheetProtectionOp::FormatCells) {
+            return Err("The sheet is protected; this change is not allowed".into());
+        }
         if let Some(rows) = rows {
+            let target_rows = rows.len().max(1) as i32;
+            let target_cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1) as i32;
+            self.ensure_range_editable(sheet, ar, ac, ar + target_rows - 1, ac + target_cols - 1)?;
             let (dr, dc) = (ar - clip.range.0, ac - clip.range.1);
             let rows: Vec<Vec<String>> = if dr == 0 && dc == 0 {
                 rows.clone()
@@ -562,11 +587,15 @@ impl Workbook {
             return Ok(None);
         }
         if dr > 0 {
+            let (fill_r1, fill_r2) = if row > r2 { (r2 + 1, row) } else { (row, r1 - 1) };
+            self.ensure_range_editable(sheet, fill_r1, c1, fill_r2, c2)?;
             let area = Area { sheet, row: r1, column: c1, width: c2 - c1 + 1, height: r2 - r1 + 1 };
             self.model.auto_fill_rows(&area, row)?;
         }
         if dc > 0 {
+            let (fill_c1, fill_c2) = if col > c2 { (c2 + 1, col) } else { (col, c1 - 1) };
             let (ra, rb) = (r1.min(row), r2.max(row));
+            self.ensure_range_editable(sheet, ra, fill_c1, rb, fill_c2)?;
             let area = Area { sheet, row: ra, column: c1, width: c2 - c1 + 1, height: rb - ra + 1 };
             self.model.auto_fill_columns(&area, col)?;
         }

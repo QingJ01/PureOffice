@@ -3438,8 +3438,6 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 [[package]]
 name = "ironcalc"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aabf0987c9f8e941476a7bfd2564496ca9f97bbf25a7165f7d499895b35fff0c"
 dependencies = [
  "bitcode",
  "chrono",
@@ -5093,6 +5091,7 @@ dependencies = [
 name = "pureoffice_sheet"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "calamine",
  "cfb",
  "chardetng",
@@ -5102,6 +5101,8 @@ dependencies = [
  "pureoffice_opc",
  "quick-xml 0.37.5",
  "serde_json",
+ "sha1",
+ "sha2 0.10.9",
 ]
 
 [[package]]

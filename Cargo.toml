@@ -73,6 +73,7 @@ gpui = { path = "vendor/gpui" }
 taffy = { path = "vendor/taffy" }
 xattr = { path = "vendor/xattr" }
 calamine = { path = "vendor/calamine" }
+ironcalc = { path = "vendor/ironcalc" }
 ironcalc_base = { path = "vendor/ironcalc_base" }
 
 # `objc`'s msg_send! checks `feature = "cargo-clippy"`, which rustc no longer

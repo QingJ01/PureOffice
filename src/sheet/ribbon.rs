@@ -2,15 +2,19 @@
 
 use super::SheetView;
 use crate::ribbon::{Cmd, Ctl, Item, Items, Ribbon, fixed, group, palette, tab};
-use pureoffice_sheet::Edges;
+use pureoffice_sheet::{Edges, SheetProtectionOp as ProtectOp};
 use pureoffice_opc::Family;
 use pureoffice_opc::chart::ChartKind;
 use std::rc::Rc;
 
 type C = Cmd<SheetView>;
 
+fn allowed(v: &SheetView, op: ProtectOp) -> bool {
+    v.wb.sheet_allows(v.sheet(), op)
+}
+
 fn style(id: &'static str, zh: &'static str, en: &'static str, icon: &'static str, path: &'static str, value: &'static str) -> C {
-    C::new(id, zh, en, icon, move |v, _, cx| v.set_style(path, value, cx))
+    C::new(id, zh, en, icon, move |v, _, cx| v.set_style(path, value, cx)).enabled(|v| allowed(v, ProtectOp::FormatCells))
 }
 
 fn quick(id: &'static str, zh: &'static str, en: &'static str, icon: &'static str, f: &'static str) -> C {
@@ -18,10 +22,10 @@ fn quick(id: &'static str, zh: &'static str, en: &'static str, icon: &'static st
 }
 
 pub fn ribbon() -> Ribbon<SheetView> {
-    let bold = C::new("sh-b", "加粗", "Bold", "text_bold", |v, _, cx| v.toggle_style("font.b", |s| s.font.b, cx)).keys("⌘B").on(|v| v.active_style().font.b);
-    let italic = C::new("sh-i", "倾斜", "Italic", "text_italic", |v, _, cx| v.toggle_style("font.i", |s| s.font.i, cx)).keys("⌘I").on(|v| v.active_style().font.i);
-    let under = C::new("sh-u", "下划线", "Underline", "text_underline", |v, _, cx| v.toggle_style("font.u", |s| s.font.u, cx)).keys("⌘U").on(|v| v.active_style().font.u);
-    let strike = C::new("sh-s", "删除线", "Strikethrough", "text_strikethrough", |v, _, cx| v.toggle_style("font.strike", |s| s.font.strike, cx)).on(|v| v.active_style().font.strike);
+    let bold = C::new("sh-b", "加粗", "Bold", "text_bold", |v, _, cx| v.toggle_style("font.b", |s| s.font.b, cx)).keys("⌘B").on(|v| v.active_style().font.b).enabled(|v| allowed(v, ProtectOp::FormatCells));
+    let italic = C::new("sh-i", "倾斜", "Italic", "text_italic", |v, _, cx| v.toggle_style("font.i", |s| s.font.i, cx)).keys("⌘I").on(|v| v.active_style().font.i).enabled(|v| allowed(v, ProtectOp::FormatCells));
+    let under = C::new("sh-u", "下划线", "Underline", "text_underline", |v, _, cx| v.toggle_style("font.u", |s| s.font.u, cx)).keys("⌘U").on(|v| v.active_style().font.u).enabled(|v| allowed(v, ProtectOp::FormatCells));
+    let strike = C::new("sh-s", "删除线", "Strikethrough", "text_strikethrough", |v, _, cx| v.toggle_style("font.strike", |s| s.font.strike, cx)).on(|v| v.active_style().font.strike).enabled(|v| allowed(v, ProtectOp::FormatCells));
     let home = tab(
         "sh-tab-home",
         "开始",
@@ -73,18 +77,18 @@ pub fn ribbon() -> Ribbon<SheetView> {
                 ]),
             ])]),
             group("样式", "Styles", "table_simple", vec![Ctl::Col(vec![
-                Ctl::Menu { cmd: C::new("sh-cf", "条件格式", "Conditional formatting", "table_simple", |v, w, cx| v.open_cf(0, 0, w, cx)), items: cf_items(), big: false },
-                Ctl::Small(C::new("sh-cf-manager", "管理规则…", "Manage Rules…", "table_simple", |v, w, cx| v.open_cf_manager(w, cx))),
-                Ctl::Small(C::new("sh-cf-clear", "清除规则", "Clear rules", "dismiss", |v, _, cx| v.cf_clear(cx))),
+                Ctl::Menu { cmd: C::new("sh-cf", "条件格式", "Conditional formatting", "table_simple", |v, w, cx| v.open_cf(0, 0, w, cx)).enabled(|v| allowed(v, ProtectOp::FormatCells)), items: cf_items(), big: false },
+                Ctl::Small(C::new("sh-cf-manager", "管理规则…", "Manage Rules…", "table_simple", |v, w, cx| v.open_cf_manager(w, cx)).enabled(|v| allowed(v, ProtectOp::FormatCells))),
+                Ctl::Small(C::new("sh-cf-clear", "清除规则", "Clear rules", "dismiss", |v, _, cx| v.cf_clear(cx)).enabled(|v| allowed(v, ProtectOp::FormatCells))),
             ])]),
             group("单元格", "Cells", "table", vec![
                 Ctl::Col(vec![
-                    Ctl::Small(C::new("sh-ins-row", "插入行", "Insert rows", "table_insert_row", |v, _, cx| v.insert_rows(cx))),
-                    Ctl::Small(C::new("sh-ins-col", "插入列", "Insert columns", "table_insert_column", |v, _, cx| v.insert_cols(cx))),
+                    Ctl::Small(C::new("sh-ins-row", "插入行", "Insert rows", "table_insert_row", |v, _, cx| v.insert_rows(cx)).enabled(|v| allowed(v, ProtectOp::InsertRows))),
+                    Ctl::Small(C::new("sh-ins-col", "插入列", "Insert columns", "table_insert_column", |v, _, cx| v.insert_cols(cx)).enabled(|v| allowed(v, ProtectOp::InsertColumns))),
                 ]),
                 Ctl::Col(vec![
-                    Ctl::Small(C::new("sh-del-row", "删除行", "Delete rows", "table_delete_row", |v, _, cx| v.delete_rows(cx))),
-                    Ctl::Small(C::new("sh-del-col", "删除列", "Delete columns", "table_delete_column", |v, _, cx| v.delete_cols(cx))),
+                    Ctl::Small(C::new("sh-del-row", "删除行", "Delete rows", "table_delete_row", |v, _, cx| v.delete_rows(cx)).enabled(|v| allowed(v, ProtectOp::DeleteRows))),
+                    Ctl::Small(C::new("sh-del-col", "删除列", "Delete columns", "table_delete_column", |v, _, cx| v.delete_cols(cx)).enabled(|v| allowed(v, ProtectOp::DeleteColumns))),
                 ]),
                 Ctl::Menu { cmd: C::new("sh-hide", "隐藏行", "Hide rows", "eye", |v, _, cx| v.hide(true, true, cx)), items: fixed(vec![
                     Item::new("隐藏行", "Hide rows", None, |v: &mut SheetView, _, cx| v.hide(true, true, cx)),
@@ -96,8 +100,8 @@ pub fn ribbon() -> Ribbon<SheetView> {
             group("编辑", "Editing", "autosum", vec![
                 Ctl::Big(quick("sh-sum", "自动求和", "AutoSum", "autosum", "SUM")),
                 Ctl::Col(vec![
-                    Ctl::Small(C::new("sh-sort-asc", "升序", "Sort A→Z", "arrow_sort", |v, _, cx| v.sort(false, cx))),
-                    Ctl::Small(C::new("sh-clear", "清除格式", "Clear formats", "text_clear_formatting", |v, _, cx| v.clear_format(cx))),
+                    Ctl::Small(C::new("sh-sort-asc", "升序", "Sort A→Z", "arrow_sort", |v, _, cx| v.sort(false, cx)).enabled(|v| allowed(v, ProtectOp::Sort))),
+                    Ctl::Small(C::new("sh-clear", "清除格式", "Clear formats", "text_clear_formatting", |v, _, cx| v.clear_format(cx)).enabled(|v| allowed(v, ProtectOp::FormatCells))),
                     Ctl::Small(C::new("sh-find", "查找替换", "Find & replace", "search", |v, w, cx| v.open_find(w, cx)).keys("⌘F")),
                 ]),
             ]),
@@ -110,7 +114,7 @@ pub fn ribbon() -> Ribbon<SheetView> {
             Ctl::Big(C::new("sh-del-sheet", "删除工作表", "Delete sheet", "delete", |v, _, cx| if v.dlg.is_none(){v.delete_sheet(cx)}).enabled(|v|v.dlg.is_none()&&v.wb.sheet_names().len() > 1)),
         ]),
         group("分析", "Analysis", "table", vec![
-            Ctl::Menu { cmd:C::new("sh-chart", "图表", "Chart", "table", |v,_,cx| v.insert_chart(ChartKind::Column,cx)), items:fixed(vec![
+            Ctl::Menu { cmd:C::new("sh-chart", "图表", "Chart", "table", |v,_,cx| v.insert_chart(ChartKind::Column,cx)).enabled(|v| allowed(v, ProtectOp::EditObjects)), items:fixed(vec![
                 Item::new("柱形图", "Column", None, |v:&mut SheetView,_,cx| v.insert_chart(ChartKind::Column,cx)),
                 Item::new("条形图", "Bar", None, |v:&mut SheetView,_,cx| v.insert_chart(ChartKind::Bar,cx)),
                 Item::new("折线图", "Line", None, |v:&mut SheetView,_,cx| v.insert_chart(ChartKind::Line,cx)),
@@ -118,13 +122,13 @@ pub fn ribbon() -> Ribbon<SheetView> {
                 Item::new("组合图", "Combo", None, |v:&mut SheetView,_,cx| v.insert_chart(ChartKind::Combo,cx)),
                 Item::new("查看图表", "Show charts", None, |v:&mut SheetView,_,cx| v.show_chart(cx)),
             ]),big:true },
-            Ctl::Big(C::new("sh-pivot", "数据透视表", "Pivot table", "table", |v,w,cx|v.open_pivot(w,cx))),
-            Ctl::Small(C::new("sh-pivot-edit","编辑透视表","Edit pivot","text_edit_style",|v,w,cx|v.edit_pivot(w,cx)).enabled(|v|v.current_pivot().is_some())),
-            Ctl::Small(C::new("sh-chart-edit","图表属性","Chart properties","text_edit_style",|v,w,cx|v.edit_chart(w,cx)).enabled(|v|v.chart_index.is_some())),
+            Ctl::Big(C::new("sh-pivot", "数据透视表", "Pivot table", "table", |v,w,cx|v.open_pivot(w,cx)).enabled(|v| allowed(v, ProtectOp::PivotTables))),
+            Ctl::Small(C::new("sh-pivot-edit","编辑透视表","Edit pivot","text_edit_style",|v,w,cx|v.edit_pivot(w,cx)).enabled(|v|v.current_pivot().is_some()&&allowed(v, ProtectOp::PivotTables))),
+            Ctl::Small(C::new("sh-chart-edit","图表属性","Chart properties","text_edit_style",|v,w,cx|v.edit_chart(w,cx)).enabled(|v|v.chart_index.is_some()&&allowed(v, ProtectOp::EditObjects))),
         ]),
         group("行和列", "Rows & columns", "table_insert_row", vec![
-            Ctl::Big(C::new("sh-ins-row2", "插入行", "Insert rows", "table_insert_row", |v, _, cx| v.insert_rows(cx))),
-            Ctl::Big(C::new("sh-ins-col2", "插入列", "Insert columns", "table_insert_column", |v, _, cx| v.insert_cols(cx))),
+            Ctl::Big(C::new("sh-ins-row2", "插入行", "Insert rows", "table_insert_row", |v, _, cx| v.insert_rows(cx)).enabled(|v| allowed(v, ProtectOp::InsertRows))),
+            Ctl::Big(C::new("sh-ins-col2", "插入列", "Insert columns", "table_insert_column", |v, _, cx| v.insert_cols(cx)).enabled(|v| allowed(v, ProtectOp::InsertColumns))),
         ]),
     ]);
     let formulas = tab("sh-tab-formulas", "公式", "Formulas", vec![group("函数库", "Function library", "math_formula", vec![
@@ -137,17 +141,25 @@ pub fn ribbon() -> Ribbon<SheetView> {
     let data = tab("sh-tab-data", "数据", "Data", vec![
         group("数据透视表", "Pivot table", "table", vec![Ctl::Big(C::new("sh-pivot-refresh", "刷新透视表", "Refresh pivots", "arrow_sync", |v,w,cx|v.refresh_pivots(w,cx)))]),
         group("排序", "Sort", "arrow_sort", vec![
-            Ctl::Big(C::new("sh-asc", "升序", "Sort A→Z", "arrow_sort", |v, _, cx| v.sort(false, cx))),
-            Ctl::Big(C::new("sh-desc", "降序", "Sort Z→A", "arrow_sort", |v, _, cx| v.sort(true, cx))),
+            Ctl::Big(C::new("sh-asc", "升序", "Sort A→Z", "arrow_sort", |v, _, cx| v.sort(false, cx)).enabled(|v| allowed(v, ProtectOp::Sort))),
+            Ctl::Big(C::new("sh-desc", "降序", "Sort Z→A", "arrow_sort", |v, _, cx| v.sort(true, cx)).enabled(|v| allowed(v, ProtectOp::Sort))),
         ]),
         group("筛选", "Filter", "filter", vec![
-            Ctl::Big(C::new("sh-autofilter", "自动筛选", "AutoFilter", "filter", |v, _, cx| v.toggle_filter(cx)).on(|v| v.wb.auto_filter(v.sheet()).is_some())),
+            Ctl::Big(C::new("sh-autofilter", "自动筛选", "AutoFilter", "filter", |v, _, cx| v.toggle_filter(cx)).on(|v| v.wb.auto_filter(v.sheet()).is_some()).enabled(|v| allowed(v, ProtectOp::AutoFilter))),
             Ctl::Col(vec![
-                Ctl::Small(C::new("sh-filter", "按所选值筛选", "Filter by selection", "filter", |v, _, cx| v.filter(cx))),
-                Ctl::Small(C::new("sh-filter-clear", "清除筛选", "Clear filter", "dismiss", |v, _, cx| v.clear_filter(cx))),
+                Ctl::Small(C::new("sh-filter", "按所选值筛选", "Filter by selection", "filter", |v, _, cx| v.filter(cx)).enabled(|v| allowed(v, ProtectOp::AutoFilter))),
+                Ctl::Small(C::new("sh-filter-clear", "清除筛选", "Clear filter", "dismiss", |v, _, cx| v.clear_filter(cx)).enabled(|v| allowed(v, ProtectOp::AutoFilter))),
             ]),
         ]),
         group("查找", "Find", "search", vec![Ctl::Big(C::new("sh-find2", "查找替换", "Find & replace", "search", |v, w, cx| v.open_find(w, cx)))]),
+    ]);
+    let review = tab("sh-tab-review", "审阅", "Review", vec![
+        group("保护", "Protection", "lock_closed", vec![
+            Ctl::Big(C::new("sh-protect-sheet", "保护工作表", "Protect Sheet", "lock_closed", |v, w, cx| v.open_sheet_protection(w, cx)).on(|v| v.wb.sheet_protection(v.sheet()).active()).enabled(|v| v.dlg.is_none())),
+            Ctl::Big(C::new("sh-lock-cell", "锁定单元格", "Lock Cell", "lock_open", |v, _, cx| v.toggle_cell_locked(cx)).on(|v| v.active_style().locked).enabled(|v| {
+                !v.wb.sheet_protection(v.sheet()).active() || v.wb.sheet_allows(v.sheet(), pureoffice_sheet::SheetProtectionOp::FormatCells)
+            })),
+        ]),
     ]);
     let view = tab("sh-tab-view", "视图", "View", vec![
         group("冻结窗格", "Freeze panes", "table_freeze_row", vec![
@@ -174,7 +186,7 @@ pub fn ribbon() -> Ribbon<SheetView> {
     ]);
     Ribbon {
         family: Family::Sheet,
-        tabs: vec![home, insert, formulas, data, view],
+        tabs: vec![home, insert, formulas, data, review, view],
         file: Rc::new(|_v: &mut SheetView, _, _, cx| cx.emit(crate::office::DocViewEvent::Backstage)),
         state: |v| &mut v.ribbon,
     }

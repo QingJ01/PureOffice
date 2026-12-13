@@ -1,4 +1,4 @@
-use crate::{LANG, Workbook, UserModel, charts::ChartObject, pagesetup::PageSetup, pivot::Pivot, autofilter::AutoFilter};
+use crate::{LANG, Workbook, UserModel, charts::ChartObject, pagesetup::PageSetup, pivot::Pivot, autofilter::AutoFilter, protection::SheetProtection};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_ACTIONS: usize = 100;
@@ -12,6 +12,7 @@ pub(crate) struct WorkbookSnapshot {
     filters: HashMap<String, AutoFilter>,
     print: HashMap<String, PageSetup>,
     print_dirty: HashSet<String>,
+    protection: HashMap<String, SheetProtection>,
     selected_sheet: u32,
     selected_cell: (i32, i32),
     cost: usize,
@@ -25,11 +26,12 @@ impl WorkbookSnapshot {
         let filters = wb.filters.clone();
         let print = wb.print.clone();
         let print_dirty = wb.print_dirty.clone();
+        let protection = wb.protection.clone();
         let selected_sheet = wb.model.get_selected_sheet();
         let (_, row, column) = wb.model.get_selected_cell();
-        let metadata_size = format!("{charts:?}{pivots:?}{filters:?}{print:?}{print_dirty:?}").len();
+        let metadata_size = format!("{charts:?}{pivots:?}{filters:?}{print:?}{print_dirty:?}{protection:?}").len();
         let cost = model.len().saturating_add(metadata_size);
-        Self { model, charts, pivots, filters, print, print_dirty, selected_sheet, selected_cell: (row, column), cost }
+        Self { model, charts, pivots, filters, print, print_dirty, protection, selected_sheet, selected_cell: (row, column), cost }
     }
 
     fn same_document(&self, other: &Self) -> bool {
@@ -39,6 +41,7 @@ impl WorkbookSnapshot {
             && self.filters == other.filters
             && self.print == other.print
             && self.print_dirty == other.print_dirty
+            && self.protection == other.protection
     }
 
     fn refresh_model(&mut self, wb: &Workbook) {
@@ -68,6 +71,7 @@ impl WorkbookSnapshot {
         wb.filters = self.filters.clone();
         wb.print = self.print.clone();
         wb.print_dirty = self.print_dirty.clone();
+        wb.protection = self.protection.clone();
         Ok(())
     }
 }

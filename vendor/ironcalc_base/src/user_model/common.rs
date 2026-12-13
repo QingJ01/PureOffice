@@ -178,6 +178,10 @@ fn update_style(old_value: &Style, style_path: &str, value: &str) -> Result<Styl
                 style.alignment = Some(alignment)
             }
         },
+        // pureoffice: cell locking/hidden-formula attributes used when a
+        // worksheet is protected.
+        "protection.locked" => style.locked = boolean(value)?,
+        "protection.hidden" => style.hidden = boolean(value)?,
         _ => {
             return Err(format!("Invalid style path: '{style_path}'."));
         }

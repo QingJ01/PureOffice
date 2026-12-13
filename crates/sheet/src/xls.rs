@@ -84,6 +84,8 @@ struct XfKey {
     align: u8,
     fill: FillKey,
     border: BorderKey,
+    locked: bool,
+    hidden: bool,
 }
 
 struct Palette {
@@ -327,8 +329,8 @@ fn border_key(border: &Border, theme: &Theme) -> Result<BorderKey, String> {
     })
 }
 
-fn xf_key(font: u16, fmt: u16, align: u8, fill: &Fill, border: &Border, theme: &Theme) -> Result<XfKey, String> {
-    Ok(XfKey { font, fmt, align, fill: fill_key(fill, theme)?, border: border_key(border, theme)? })
+fn xf_key(font: u16, fmt: u16, align: u8, fill: &Fill, border: &Border, locked: bool, hidden: bool, theme: &Theme) -> Result<XfKey, String> {
+    Ok(XfKey { font, fmt, align, fill: fill_key(fill, theme)?, border: border_key(border, theme)?, locked, hidden })
 }
 
 fn effective_style_indices(w: &Workbook) -> BTreeSet<i32> {
@@ -434,6 +436,8 @@ fn style_for_xf(styles: &crate::calc::types::Styles, index: usize) -> Option<Sty
         font: styles.fonts.get(usize::try_from(xf.font_id).ok()?)?.clone(),
         border: styles.borders.get(usize::try_from(xf.border_id).ok()?)?.clone(),
         quote_prefix: xf.quote_prefix,
+        locked: xf.locked,
+        hidden: xf.hidden,
     })
 }
 
@@ -464,7 +468,7 @@ fn xf_record(key: XfKey, style: bool, palette: &Palette) -> Result<Vec<u8>, crat
     let mut v = Vec::with_capacity(20);
     v.extend_from_slice(&key.font.to_le_bytes());
     v.extend_from_slice(&key.fmt.to_le_bytes());
-    v.extend_from_slice(&(if style { 0xFFF5u16 } else { 0x0001 }).to_le_bytes());
+    v.extend_from_slice(&(if style { 0xFFF5u16 } else { u16::from(key.locked) | (u16::from(key.hidden) << 1) }).to_le_bytes());
     v.extend_from_slice(&[key.align, 0, 0, if style { 0 } else { 0xFC }]);
     v.extend_from_slice(&bd.to_le_bytes());
     v.extend_from_slice(&fl.to_le_bytes());
@@ -491,7 +495,7 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
     let default_fmt = format_id(&default_style.num_fmt, &mut formats);
     let default_align = alignment_byte(default_style.alignment.as_ref());
     let default_font_ix = font_index(&default_font_key, &mut fonts, &mut font_ix);
-    let default_xf_key = xf_key(default_font_ix, default_fmt, default_align, &default_style.fill, &default_style.border, &workbook.theme).map_err(crate::Error::Corrupt)?;
+    let default_xf_key = xf_key(default_font_ix, default_fmt, default_align, &default_style.fill, &default_style.border, default_style.locked, default_style.hidden, &workbook.theme).map_err(crate::Error::Corrupt)?;
     let mut xfs: Vec<XfKey> = vec![default_xf_key];
     let mut xf_ix: HashMap<XfKey, u16> = HashMap::new();
     xf_ix.insert(default_xf_key, 15);
@@ -529,7 +533,7 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
                 let font = font_index(&font_key(&style.font, &workbook.theme).map_err(crate::Error::Corrupt)?, &mut fonts, &mut font_ix);
                 let fmt = format_id(&style.num_fmt, &mut formats);
                 let align = alignment_byte(style.alignment.as_ref());
-                let key = xf_key(font, fmt, align, &style.fill, &style.border, &workbook.theme).map_err(crate::Error::Corrupt)?;
+                let key = xf_key(font, fmt, align, &style.fill, &style.border, style.locked, style.hidden, &workbook.theme).map_err(crate::Error::Corrupt)?;
                 let xf = if key == default_xf_key {
                     15
                 } else {
@@ -590,7 +594,7 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
                 }
             }
         }
-        // BOF (worksheet), DIMENSIONS, column widths, cells, WINDOW2, panes, merges, EOF.
+        // BOF (worksheet), DIMENSIONS, protection, column widths, cells, WINDOW2, panes, merges, EOF.
         rec(&mut body, 0x0809, &[0x00, 0x06, 0x10, 0x00, 0xBB, 0x0D, 0xCC, 0x07, 0, 0, 0, 0, 0x06, 0x00, 0x00, 0x00]);
         let mut dim = vec![];
         dim.extend_from_slice(&0u32.to_le_bytes());
@@ -599,6 +603,7 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
         dim.extend_from_slice(&(cols.max(0) as u16).to_le_bytes());
         dim.extend_from_slice(&0u16.to_le_bytes());
         rec(&mut body, 0x0200, &dim);
+        crate::xls_protection::export_records(&w.sheet_protection(sheet), &mut body, rec);
         for (id,data) in crate::xls_rules::filter_records(w,si as u32).0 {rec(&mut body,id,&data);}
         for c in 1..=cols.max(1) {
             let px = m.get_column_width(sheet, c).unwrap_or(90.);

@@ -100,6 +100,8 @@ impl Styles {
             apply_border: includes.border,
             apply_alignment: includes.alignment,
             apply_protection: includes.protection,
+            locked: style.locked,
+            hidden: style.hidden,
         });
         let xf_id = self.cell_style_xfs.len() as i32 - 1;
         self.cell_xfs.push(CellXfs {
@@ -118,6 +120,8 @@ impl Styles {
             // it is not a named-style category in Excel and is normalized out.
             quote_prefix: false,
             alignment: style.alignment.clone(),
+            locked: style.locked,
+            hidden: style.hidden,
         });
         xf_id
     }
@@ -138,6 +142,8 @@ impl Styles {
             apply_fill: false,
             quote_prefix: style.quote_prefix,
             alignment: style.alignment.clone(),
+            locked: style.locked,
+            hidden: style.hidden,
         });
         self.cell_xfs.len() as i32 - 1
     }
@@ -163,6 +169,8 @@ impl Styles {
                     font: self.fonts[font_id].clone(),
                     border: self.borders[border_id].clone(),
                     quote_prefix,
+                    locked: cell_xf.locked,
+                    hidden: cell_xf.hidden,
                 })
             {
                 return Some(index as i32);
@@ -267,6 +275,8 @@ impl Styles {
             apply_fill: false,
             quote_prefix: false,
             alignment: None,
+            locked: style_xf.locked,
+            hidden: style_xf.hidden,
         });
         Ok(self.cell_xfs.len() as i32 - 1)
     }
@@ -336,6 +346,8 @@ impl Styles {
             apply_alignment: !record.apply_alignment,
             apply_protection: !record.apply_protection,
             quote_prefix: current.quote_prefix,
+            locked: if record.apply_protection { record.locked } else { current.locked },
+            hidden: if record.apply_protection { record.hidden } else { current.hidden },
         };
         if let Some(index) = self.cell_xfs.iter().position(|xf| xf == &new_xf) {
             return Ok(index as i32);
@@ -381,6 +393,8 @@ impl Styles {
             font: self.fonts[style_xf.font_id as usize].clone(),
             border: self.borders[style_xf.border_id as usize].clone(),
             quote_prefix: false,
+            locked: style_xf.locked,
+            hidden: style_xf.hidden,
         })
     }
 
@@ -498,6 +512,8 @@ impl Styles {
             font: self.fonts[font_id].clone(),
             border: self.borders[border_id].clone(),
             quote_prefix,
+            locked: cell_xf.locked,
+            hidden: cell_xf.hidden,
         })
     }
 }
@@ -675,6 +691,8 @@ impl<'a> Model<'a> {
         record.apply_border = includes.border;
         record.apply_alignment = includes.alignment;
         record.apply_protection = includes.protection;
+        record.locked = style.locked;
+        record.hidden = style.hidden;
 
         for cell_xf in styles.cell_xfs.iter_mut().filter(|xf| xf.xf_id == xf_id) {
             if !cell_xf.apply_number_format {
@@ -691,6 +709,10 @@ impl<'a> Model<'a> {
             }
             if !cell_xf.apply_alignment {
                 cell_xf.alignment = style.alignment.clone();
+            }
+            if !cell_xf.apply_protection {
+                cell_xf.locked = style.locked;
+                cell_xf.hidden = style.hidden;
             }
         }
 
