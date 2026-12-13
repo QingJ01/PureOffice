@@ -32,7 +32,7 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Big(C::new("rb-paste", "粘贴", "Paste", "clipboard_paste", |v, _, cx| v.paste(cx)).keys("⌘V")),
             Ctl::Col(vec![
                 Ctl::Small(C::new("rb-cut", "剪切", "Cut", "cut", |v, _, cx| v.cut(cx)).keys("⌘X")),
-                Ctl::Small(C::new("rb-copy", "复制", "Copy", "copy", |v, _, cx| v.copy(cx)).keys("⌘C")),
+                Ctl::Small(C::new("rb-copy", "复制", "Copy", "copy", |v, _, cx| v.copy(cx)).keys(super::COPY_KEY_HINT)),
                 // M9: lit while the brush holds copied format — clearer
                 // affordance for the sticky (double-click) state.
                 Ctl::Small(C::click("rb-brush", "格式刷", "Format painter", "paint_brush", |v, n, _, cx| v.copy_format(n >= 2, cx)).on(|v| v.brush_active())),

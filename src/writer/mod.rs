@@ -26,6 +26,9 @@ use crate::page::PageSetup;
 use crate::theme::{self, Theme};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+
+const COPY_KEY_HINT: &str = if cfg!(target_os = "linux") { "Ctrl+C" } else { "⌘C" };
+
 actions!(
     writer,
     [
@@ -2071,7 +2074,7 @@ impl WriterView {
                             .py(px(4.))
                             .children([
                                 item("tm-cut", "剪切", "⌘X").on_click(cx.listener(|this, _, _, cx| this.cut(cx))).into_any_element(),
-                                item("tm-copy", "复制", "⌘C").on_click(cx.listener(|this, _, _, cx| this.copy(cx))).into_any_element(),
+                                item("tm-copy", "复制", COPY_KEY_HINT).on_click(cx.listener(|this, _, _, cx| this.copy(cx))).into_any_element(),
                                 item("tm-paste", "粘贴", "⌘V").on_click(cx.listener(|this, _, _, cx| this.paste(cx))).into_any_element(),
                                 item("tm-paste-plain", "只粘贴文本", "⇧⌘V").on_click(cx.listener(|this, _, _, cx| this.paste_plain(cx))).into_any_element(),
                                 div().h(px(1.)).mx(px(8.)).my(px(3.)).bg(Theme::line_border()).into_any_element(),
