@@ -561,6 +561,25 @@ struct ParsedForm<'a> {
     public: FormField,
     widget_dict: Dict<'a>,
     raw_rect: (f32,f32,f32,f32),
+    radios_in_unison: bool,
+}
+
+fn mark_duplicate_radio_groups_read_only(forms:&mut [ParsedForm<'_>]) {
+    let mut groups:std::collections::HashMap<FormId,Vec<usize>>=Default::default();
+    for (ix,f) in forms.iter().enumerate() {
+        if matches!(f.public.kind,FormKind::Radio {..}) {groups.entry(f.public.field).or_default().push(ix);}
+    }
+    for indices in groups.values() {
+        if indices.iter().any(|&ix|forms[ix].radios_in_unison) {continue;}
+        let mut exports:std::collections::HashMap<String,usize>=std::collections::HashMap::new();
+        for &ix in indices {
+            let FormKind::Radio {export}=&forms[ix].public.kind else {continue};
+            *exports.entry(export.clone()).or_default()+=1;
+        }
+        if exports.values().any(|n|*n>1) {
+            for &ix in indices {forms[ix].public.editable=false;}
+        }
+    }
 }
 
 fn parse_form_page<'a>(doc: &'a Doc,page_index:usize) -> Vec<ParsedForm<'a>> {
@@ -640,7 +659,7 @@ fn parse_form_page<'a>(doc: &'a Doc,page_index:usize) -> Vec<ParsedForm<'a>> {
         let editable=field_id.is_some()&&widget_id.is_some();
         out.push(ParsedForm {
             public:FormField {field:object(field_id),widget:object(widget_id),annot,page:page_index,rect:mapped,name,kind,value,readonly,editable},
-            widget_dict:widget,raw_rect:(rect.x0 as f32,rect.y0 as f32,rect.x1 as f32,rect.y1 as f32),
+            widget_dict:widget,raw_rect:(rect.x0 as f32,rect.y0 as f32,rect.x1 as f32,rect.y1 as f32),radios_in_unison:flags&(1<<25)!=0,
         });
     }
     out
@@ -840,7 +859,10 @@ impl Pdf {
     /// Unsupported field types are omitted and keep their static native appearance.
     pub fn forms(&self, ix: usize) -> Vec<FormField> {
         let Ok(doc)=Doc::new(self.bytes.clone()) else {return vec![]};
-        parse_form_page(&doc,ix).into_iter().map(|f|f.public).collect()
+        let mut all=vec![];
+        for page in 0..doc.pages().len() {all.extend(parse_form_page(&doc,page));}
+        mark_duplicate_radio_groups_read_only(&mut all);
+        all.into_iter().filter(|f|f.public.page==ix).map(|f|f.public).collect()
     }
 
     /// Supported editable annotations of page `ix`, in rendered page points.
@@ -1145,6 +1167,7 @@ impl Pdf {
         if !form_edits.is_empty() {
             let mut all=vec![];
             for ix in 0..doc.pages().iter().count() {all.extend(parse_form_page(&doc,ix));}
+            mark_duplicate_radio_groups_read_only(&mut all);
             let mut once=std::collections::HashSet::new();
             let mut rewrites:std::collections::BTreeMap<(u32,i32),std::collections::BTreeMap<Vec<u8>,Option<Vec<u8>>>>=Default::default();
             for edit in form_edits {
@@ -2012,6 +2035,20 @@ mod tests {
         assert!(raw.windows(b"<5F204E09>".len()).any(|w|w==b"<5F204E09>"));
         assert!(raw.windows(b"/Encoding /WinAnsiEncoding".len()).any(|w|w==b"/Encoding /WinAnsiEncoding"));
         assert!(!raw.windows(b"(??".len()).any(|w|w==b"(??"));
+    }
+
+    #[test]
+    fn duplicate_radio_exports_without_unison_are_read_only() {
+        let mut bytes=form_fixture();
+        let needle=b"/B 18 0 R";
+        let at=bytes.windows(needle.len()).position(|w|w==needle).expect("radio export state");
+        bytes[at+1]=b'A';
+        let pdf=Pdf::open(bytes).unwrap();
+        let radios:Vec<_>=pdf.forms(0).into_iter().filter(|f|f.name=="choose").collect();
+        assert_eq!(radios.len(),2);
+        assert!(radios.iter().all(|f|matches!(&f.kind,FormKind::Radio {export} if export=="A")));
+        assert!(radios.iter().all(|f|!f.editable));
+        assert!(pdf.update_with_forms(&[],&Default::default(),&[FormEdit {field:radios[0].field,widget:radios[0].widget,value:FormValue::Selected("A".into())}]).is_none());
     }
 
     #[test]
