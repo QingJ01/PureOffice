@@ -9,7 +9,7 @@
 | 文字 | docx、docm、dotx、dotm、doc、rtf、md、txt | wps、odt、html |
 | 表格 | xlsx、xlsm、xltx、xls、csv、tsv | xlsb、et、ods |
 | 演示 | pptx、pptm、potx、ppsx、ppt | dps |
-| PDF | 阅读、目录、搜索、选择；高亮／下划线／便签／手绘、批注撤销及原生保存；三个组件都能导出 PDF | 扫描件不含 OCR |
+| PDF | 阅读、目录、搜索、选择；扫描件本地 OCR；高亮／下划线／便签／手绘、批注撤销及原生保存；三个组件都能导出 PDF | 无 ToUnicode 字体；OCR 限中英且不覆盖表单 |
 | Markdown | md | |
 
 ## 特性

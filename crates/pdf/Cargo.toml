@@ -10,6 +10,8 @@ authors = ["PureOffice"]
 
 [dependencies]
 hayro = "0.9"
+flate2 = "1"
+tesseroxide = "0.1"
 
 [lints]
 workspace = true

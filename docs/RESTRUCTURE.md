@@ -300,7 +300,7 @@ crash630 原生批次在五个标签均有脏改动、且确认五份定时快�
 ### 其他组件与跨平台状态
 
 - 打印预览已做（writer/sheet/slides/pdf 共用 `src/print_preview.rs`；macOS 使用 PDFKit，Windows 有打印后端，Linux 经 CUPS `lp` 打印到默认打印机；Linux 未实机验收）。
-- PDF 阅读器：文字搜索、跨页选择、双击选词、页旋转／删除／重排／合并／提取／拆分；高亮、下划线、便签和手绘写入原生批注与外观流，窗格可删除／编辑便签并撤销重做；支持只读本地目录书签。macOS 原生验收覆盖四类批注、保存后与新进程读回、90°／180°基线、滚动命中、保存失败保护及崩溃恢复副本。引擎测试还覆盖 270°／文字矩阵旋转、未知批注透传与外观、间接数组、畸形输入及循环书签；外部 URI 不导航。剩：无 ToUnicode 字体／扫描件无文字层，OCR 不在当前能力内；外部软件和真实打印未验证。
+- PDF 阅读器：文字搜索、跨页选择、双击选词、扫描件本地 OCR（英语／简体中文）、页旋转／删除／重排／合并／提取／拆分；高亮、下划线、便签和手绘写入原生批注与外观流，窗格可删除／编辑便签并撤销重做；支持只读本地目录书签。macOS 原生验收覆盖四类批注、保存后与新进程读回、90°／180°基线、滚动命中、保存失败保护及崩溃恢复副本。引擎测试还覆盖 270°／文字矩阵旋转、未知批注透传与外观、间接数组、畸形输入及循环书签；外部 URI 不导航。剩：无 ToUnicode 字体；OCR 不覆盖表单和其他语言；外部软件和真实打印未验证。
 - 笔记库停用代码已清理（`#[allow(dead_code)]` 摘除，`Workspace::new`/`DocOpen::path` 等删除）。
 - 深色模式：已做。设置 › 外观可选跟随系统 / 浅色 / 深色（`settings::sync_dark` → `theme::set_dark`）；外壳用 `fluent::*` 的 Fluent 2 深色 token（窗口 0x1F1F1F、卡片 0x2D2D2D），文档内容经 `theme::adapt` 自动反相，纸面仍白。细节：对话框「×」走 `fluent::hover/pressed`（浅色 0xF0F0F0/0xE0E0E0 ↔ 深色 0x383838/0x4D4D4D）、说明文字走 `c(0x999999)` 适配、stub 占位页和 writer 纸面一样在 `theme::light` 区、toast 深色取 0x3B3B3B。截图见 docs/screenshots/dark/（d* 系列：首页 / Ribbon / 查找栏；m* 系列为旧笔记 UI）。
 - 表格新功能截图：自动筛选面板与筛选结果（`sheet-autofilter-panel.png` / `sheet-autofilter-filtered.png`）、排序（`sheet-sort.png`）、填充柄（`sheet-fill-handle.png`）、条件格式对话框 / cellIs / 色阶 + 数据条（`sheet-cf-*.png`）、选择性粘贴菜单与结果（`sheet-paste-special-*.png`），都在 docs/screenshots/。

@@ -68,6 +68,8 @@ pub struct PdfView {
     pane_w: f32,
     cache: HashMap<(usize, u32), Arc<RenderImage>>,
     pending: HashSet<(usize, u32)>,
+    /// Visible-page text-layer warmups in flight, keyed with the pdf generation.
+    ocr_pending: HashSet<(u64, usize)>,
     generation: u64,
     pane_h: Rc<std::cell::Cell<f32>>,
     pub ribbon: crate::ribbon::RibbonState,
@@ -77,6 +79,8 @@ pub struct PdfView {
     query: String,
     hits: Vec<Hit>,
     hit: usize,
+    /// A search is running off-thread (OCR on scans can take seconds per page).
+    searching: bool,
     /// Text of the pages touched by selections, by page (rotated to view).
     chars: HashMap<usize, Rc<Vec<Char>>>,
     /// The selection: anchor and cursor across pages.
@@ -138,6 +142,7 @@ impl PdfView {
                     v.find = None;
                     v.hits.clear();
                     v.query.clear();
+                    v.searching=false;
                     window.focus(&v.focus);
                     cx.notify();
                 }
@@ -364,7 +369,7 @@ impl PdfView {
                         v.drag_at = None;
                         v.autoscrolled = None;
                         v.find = None;
-                        v.query.clear(); v.hit=0;
+                        v.query.clear(); v.hit=0; v.searching=false;
                         v.order = (0..v.pdf.as_ref().map(|p| p.len()).unwrap_or(0)).collect();
                         v.thumb_drag = None;
                         v.thumb_target = None;
@@ -542,7 +547,7 @@ impl PdfView {
                 self.order = (0..fresh.len()).collect();
                 self.annots = (0..fresh.len()).filter_map(|i| { let a = fresh.annots(i); (!a.is_empty()).then_some((i, a)) }).collect();
                 self.title=path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||self.title.clone());
-                self.generation=self.generation.wrapping_add(1); self.pending.clear(); self.hits.clear(); self.query.clear(); self.hit=0;
+                self.generation=self.generation.wrapping_add(1); self.pending.clear(); self.hits.clear(); self.query.clear(); self.hit=0; self.searching=false;
                 self.saved_pdf=Some(fresh.clone()); self.pdf = Some(fresh); self.path = Some(path); self.cache.clear(); self.chars.clear();
                 self.new_annots.clear(); self.removed_annots.clear(); self.rot.clear(); self.gone.clear(); self.sel = None;
                 self.changed = false; self.note = None;
@@ -553,19 +558,44 @@ impl PdfView {
         cx.notify();
     }
 
-    /// Search when the query changed, then move to the next / previous hit.
-    fn step(&mut self, dir: i32, query: String, cx: &mut Context<Self>) {
-        if query != self.query {
-            self.hits = self.pdf.as_ref().map(|p| p.search(&query)).unwrap_or_default();
-            self.query = query;
-            self.hit = if dir > 0 { 0 } else { self.hits.len().saturating_sub(1) };
-        } else if !self.hits.is_empty() {
-            self.hit = (self.hit as i32 + dir).rem_euclid(self.hits.len() as i32) as usize;
-        }
+    fn scroll_to_hit(&mut self) {
         if let Some(h) = self.hits.get(self.hit) {
             // Scroll so the match sits a third of the way down the pane.
             let y = self.y_of(h.page) + h.rects[0].1 * self.zoom - 160.;
             self.scroll.set_offset(point(px(0.), px(-y.max(0.))));
+        }
+    }
+
+    /// Search off-thread when the query changed, then move to the next /
+    /// previous hit. Scans can need OCR, which must never freeze the window.
+    fn step(&mut self, dir: i32, query: String, cx: &mut Context<Self>) {
+        if query != self.query {
+            self.query = query.clone();
+            self.hits.clear();
+            self.hit = 0;
+            self.searching = self.pdf.is_some();
+            if let Some(pdf) = self.pdf.clone() {
+                let generation = self.generation;
+                let q = query.clone();
+                let task = cx.background_executor().spawn(async move { pdf.search(&q) });
+                cx.spawn(async move |this, cx| {
+                    let hits = task.await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.query != query || v.generation != generation {
+                            return;
+                        }
+                        v.searching = false;
+                        v.hits = hits;
+                        v.hit = if dir > 0 { 0 } else { v.hits.len().saturating_sub(1) };
+                        v.scroll_to_hit();
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        } else if !self.hits.is_empty() {
+            self.hit = (self.hit as i32 + dir).rem_euclid(self.hits.len() as i32) as usize;
+            self.scroll_to_hit();
         }
         cx.notify();
     }
@@ -674,7 +704,23 @@ impl PdfView {
             return;
         }
         let generation=self.generation;
-        let task = cx.background_executor().spawn(async move { if key==THUMB_KEY {pdf.render(ix,scale)} else {pdf.render_editor(ix, scale)} });
+        let render = pdf.clone();
+        let task = cx.background_executor().spawn(async move { if key==THUMB_KEY {render.render(ix,scale)} else {render.render_editor(ix, scale)} });
+        if key != THUMB_KEY && self.zoom >= 0.5 && self.ocr_pending.insert((generation, ix)) {
+            // Warm the shared text-layer cache after queuing the pixels. Pages
+            // with embedded text return quickly; scans OCR off the UI thread.
+            // Very small zooms can fit dozens of pages, so those wait for search.
+            let warm = pdf.clone();
+            let warm_task = cx.background_executor().spawn(async move { warm.chars(ix); });
+            cx.spawn_in(window, async move |this, cx| {
+                warm_task.await;
+                this.update(cx, |v, _| {
+                    v.ocr_pending.remove(&(generation, ix));
+                })
+                .ok();
+            })
+            .detach();
+        }
         cx.spawn_in(window, async move |this, cx| {
             let bm = task.await;
             this.update(cx, |v, cx| {
@@ -777,7 +823,7 @@ impl DocView for PdfView {
             }
             window.focus(&v.focus);cx.notify();
         });
-        PdfView { pdf, path, title, save_pending:false, save_fingerprint, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), generation:0, pane_h:Rc::new(std::cell::Cell::new(600.)), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, chars: HashMap::new(), sel: None, dragging: false, drag_at: None, autoscrolled: None, menu: None, annots, new_annots: HashMap::new(), removed_annots:HashMap::new(),undo:vec![],redo:vec![],saved_pdf,tool:Tool::Select,stroke:None,annotations_open:false,outline_open:false,bookmarks,dialogs,note_target:None, rot: HashMap::new(), gone: HashSet::new(), order, rail_scroll: ScrollHandle::new(), rail_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), thumb_drag: None, thumb_target: None, changed, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![sub] }
+        PdfView { pdf, path, title, save_pending:false, save_fingerprint, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), ocr_pending: HashSet::new(), generation:0, pane_h:Rc::new(std::cell::Cell::new(600.)), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, searching: false, chars: HashMap::new(), sel: None, dragging: false, drag_at: None, autoscrolled: None, menu: None, annots, new_annots: HashMap::new(), removed_annots:HashMap::new(),undo:vec![],redo:vec![],saved_pdf,tool:Tool::Select,stroke:None,annotations_open:false,outline_open:false,bookmarks,dialogs,note_target:None, rot: HashMap::new(), gone: HashSet::new(), order, rail_scroll: ScrollHandle::new(), rail_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), thumb_drag: None, thumb_target: None, changed, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![sub] }
     }
 
     fn title(&self, _cx: &App) -> SharedString {
@@ -1088,7 +1134,7 @@ impl Render for PdfView {
             div().relative().w(px(RAIL_W)).h_full().flex_none().child(rail)
                 .child(canvas({let o=self.rail_origin.clone();move |b,_,_|o.set(b.origin)},|_,_,_,_|{}).absolute().top_0().left_0().size_full())
         });
-        let status = (!self.query.is_empty()).then(|| if self.hits.is_empty() { crate::settings::tr("无匹配", "No matches").to_string() } else { format!("{} / {}", self.hit + 1, self.hits.len()) });
+        let status = (!self.query.is_empty()).then(|| if self.searching { crate::settings::tr("正在识别…", "Recognizing…").to_string() } else if self.hits.is_empty() { crate::settings::tr("无匹配", "No matches").to_string() } else { format!("{} / {}", self.hit + 1, self.hits.len()) });
         let bar = self.find.clone().map(|f| {
             let btn = |id: &'static str, icon: &'static str| div().id(id).size(px(24.)).flex().items_center().justify_center().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(fluent::hover())).child(fluent::icon(icon, 14., fluent::text_secondary()));
             div()
@@ -1107,7 +1153,7 @@ impl Render for PdfView {
                 .child(btn("pdf-find-next", "chevron_down").on_click(cx.listener(|v, _, _, cx| { let q = v.find.as_ref().map(|f| f.read(cx).text.clone()).unwrap_or_default(); v.step(1, q, cx) })))
                 .child(div().text_size(px(12.)).text_color(fluent::text_secondary()).children(status))
                 .child(div().flex_1())
-                .child(btn("pdf-find-close", "dismiss").on_click(cx.listener(|v, _, window, cx| { v.find = None; v.hits.clear(); v.query.clear(); window.focus(&v.focus); cx.notify() })))
+                .child(btn("pdf-find-close", "dismiss").on_click(cx.listener(|v, _, window, cx| { v.find = None; v.hits.clear(); v.query.clear(); v.searching=false; window.focus(&v.focus); cx.notify() })))
         });
         let notice=self.note.clone().map(|note|div().id("pdf-notice").flex_none().flex().items_center().gap(px(12.)).px(px(12.)).py(px(8.)).bg(fluent::surface()).text_color(fluent::text()).text_size(px(12.)).border_b_1().border_color(fluent::stroke()).child(div().flex_1().min_w_0().child(note)).child(div().id("pdf-notice-close").cursor_pointer().px(px(8.)).child(crate::settings::tr("关闭","Dismiss")).on_click(cx.listener(|v,_,_,cx| { v.note=None; cx.notify(); }))));
         let content = div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col().children(notice).children(bar).child(body);

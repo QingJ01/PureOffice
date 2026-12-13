@@ -16,6 +16,8 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use std::sync::{Arc, OnceLock};
 
+mod ocr;
+
 #[derive(Debug)]
 pub enum Error {
     Invalid,
@@ -38,6 +40,8 @@ pub struct Pdf {
     bytes: Arc<Vec<u8>>,
     /// Page sizes in points (after /Rotate), in order.
     pub pages: Vec<(f32, f32)>,
+    /// Best-effort OCR results for pages that have no text layer, shared by clones.
+    ocr: Arc<Vec<OnceLock<Vec<Char>>>>,
 }
 
 /// One rendered page: straight-alpha RGBA8, `width` × `height` px.
@@ -51,8 +55,9 @@ impl Pdf {
     pub fn open(bytes: Vec<u8>) -> Result<Pdf, Error> {
         let bytes = Arc::new(bytes);
         let doc = Doc::new(bytes.clone()).map_err(|e| if format!("{e:?}").contains("ncrypt") { Error::Encrypted } else { Error::Invalid })?;
-        let pages = doc.pages().iter().map(|p| p.render_dimensions()).collect();
-        Ok(Pdf { bytes, pages })
+        let pages: Vec<_> = doc.pages().iter().map(|p| p.render_dimensions()).collect();
+        let ocr = Arc::new((0..pages.len()).map(|_| OnceLock::new()).collect());
+        Ok(Pdf { bytes, pages, ocr })
     }
 
     pub fn len(&self) -> usize {
@@ -147,13 +152,35 @@ struct Collect {
     out: Vec<Char>,
     marked_depth: usize,
     actual_text: Option<(usize,usize,String)>,
+    /// Largest image's native pixels per displayed point, for scan OCR scale.
+    scan_scale: f32,
+    scan_area: f32,
+}
+
+/// An image's native pixels per displayed point and displayed area. hayro
+/// normalizes image space by the pixel dimensions, so invert that here.
+fn scan_geometry(image_w: u32, image_h: u32, x: (f64, f64), y: (f64, f64)) -> (f32, f32) {
+    let xw = x.0.hypot(x.1);
+    let yh = y.0.hypot(y.1);
+    let area = (x.0 * y.1 - x.1 * y.0).abs() * image_w as f64 * image_h as f64;
+    let scale = if xw > 0. && yh > 0. { (1. / xw).min(1. / yh) as f32 } else { 0. };
+    (scale, area as f32)
 }
 
 impl<'a> Device<'a> for Collect {
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
     fn push_clip_path(&mut self, _: &ClipPath) {}
     fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
-    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        let o = props.transform * Point::new(0., 0.);
+        let x = props.transform * Point::new(1., 0.) - o;
+        let y = props.transform * Point::new(0., 1.) - o;
+        let (scale, area) = scan_geometry(image.width(), image.height(), (x.x, x.y), (y.x, y.y));
+        if scale > 0. && area > self.scan_area {
+            self.scan_scale = scale;
+            self.scan_area = area;
+        }
+    }
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
     fn begin_marked_content(&mut self,_tag:&[u8],properties:Option<&Dict<'_>>) {
@@ -181,10 +208,7 @@ impl<'a> Device<'a> for Collect {
         }
         self.marked_depth=self.marked_depth.saturating_sub(1);
     }
-    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
-        if matches!(mode, DrawMode::Invisible) {
-            return; // OCR layers: still searchable, so keep them below
-        }
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
         self.run(run, &props);
     }
 }
@@ -220,7 +244,8 @@ impl Collect {
 }
 
 impl Pdf {
-    /// Every character of page `ix` in drawing order, with its box.
+    /// Every character of page `ix` in drawing order, with its box. Pages
+    /// without a text layer are recognized locally on first use and cached.
     pub fn chars(&self, ix: usize) -> Vec<Char> {
         let Ok(doc) = Doc::new(self.bytes.clone()) else { return vec![] };
         let Some(page) = doc.pages().get(ix) else { return vec![] };
@@ -229,7 +254,18 @@ impl Pdf {
         let mut ctx = Context::new(page.initial_transform(true).to_kurbo(), Rect::new(0., 0., w as f64, h as f64), &cache, page.xref(), settings());
         let mut dev = Collect::default();
         interpret_page(page, &mut ctx, &mut dev);
-        dev.out
+        if !dev.out.is_empty() {
+            return dev.out;
+        }
+        let Some(cell) = self.ocr.get(ix) else { return vec![] };
+        let scan_scale = dev.scan_scale;
+        cell.get_or_init(|| {
+            let Some(&(w, h)) = self.pages.get(ix) else { return vec![] };
+            // Render scans close to their source resolution, without upscaling
+            // low-resolution fixtures or exceeding the practical OCR scale.
+            let scale = if scan_scale > 0. { scan_scale.clamp(2., 4.) } else { ocr::SCALE };
+            self.render(ix, scale).map(|bitmap| ocr::recognize(&bitmap, w, h)).unwrap_or_default()
+        }).clone()
     }
 
     /// The plain text of page `ix`: characters in drawing order, a newline
@@ -1244,6 +1280,14 @@ fn cjk_font() -> Option<hayro::hayro_interpret::font::FontData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_geometry_uses_source_pixels_per_displayed_point() {
+        // A 900×300 image painted over 450×150 points is 2 source pixels per point.
+        let (scale, area) = scan_geometry(900, 300, (0.5, 0.), (0., 0.5));
+        assert_eq!(scale, 2.);
+        assert_eq!(area, 450. * 150.);
+    }
 
     #[test]
     fn marked_actual_text_preserves_unicode_nested_spans_and_search_geometry() {
