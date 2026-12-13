@@ -2827,9 +2827,11 @@ impl EntityInputHandler for WriterView {
         let hits = self.line_hits.borrow();
         let lines: Vec<_> = hits.iter().filter(|h| h.block == id).collect();
         // Visual lines share the wrap boundary byte: an empty insertion point is the
-        // end of the preceding line, while a non-empty marked range starts where its glyph is painted.
+        // end of the preceding line unless it is a caret query at the start of live
+        // composition; a non-empty marked range starts where its glyph is painted.
+        let composing_at_start = self.ime.as_ref().is_some_and(|state| state.block == id && state.range.end > state.range.start && start == state.range.start);
         let contains = |h: &&render::LineHit| start >= h.start && start <= h.end;
-        let hit = if start == end {
+        let hit = if start == end && !composing_at_start {
             lines.iter().copied().find(contains)
         } else {
             lines.iter().copied().rfind(contains)
@@ -2882,7 +2884,7 @@ fn section_page_state(doc: &Document) -> Vec<(crate::model::BlockId, PageSetup, 
 
 #[cfg(test)]
 mod ime_tests {
-    use super::{apply_ime_update, cancel_ime, commit_ime, end_ime, input_text_for_range, marked_range16, select_ime_range, WriterView};
+    use super::{apply_ime_update, cancel_ime, commit_ime, end_ime, input_text_for_range, marked_range16, select_ime_range, ImeState, WriterView};
     use super::dialogs;
     use crate::editor::core::{Core, Pos, Selection};
     use crate::model::{Block, BlockId, BlockKind, Document, RichText, TextBox, TrackKind, TrackSettings};
@@ -3420,6 +3422,9 @@ mod ime_tests {
             assert_eq!(empty.top(),first_top,"an empty insertion point at a wrap boundary keeps the preceding line");
             let bounds=EntityInputHandler::bounds_for_range(view,start..(start+1),Bounds::default(),window,cx).unwrap();
             assert_eq!(bounds.top(),second_top,"a marked range starting at a wrap boundary must anchor to the next visual line");
+            view.ime=Some(ImeState {block:wrapped_id,range:start..(start+1),edited:false,generation:view.core.generation});
+            let composing=EntityInputHandler::bounds_for_range(view,start..start,Bounds::default(),window,cx).unwrap();
+            assert_eq!(composing.top(),second_top,"a zero-length query at the start of live composition stays on the composition line");
             assert!(EntityInputHandler::character_index_for_point(view,active_point,window,cx).is_some(),"a point in the active paragraph must still resolve");
             assert_eq!(EntityInputHandler::character_index_for_point(view,foreign_point,window,cx),None,"a point in another paragraph has no index in the active input block");
         }));
