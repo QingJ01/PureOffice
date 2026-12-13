@@ -13,6 +13,17 @@ pub fn slide(v: &mut SlidesView, ix: usize, scale: f32, chrome: bool) -> AnyElem
     scene(v,ix,scale,chrome,false)
 }
 pub(super) fn playback(v:&mut SlidesView,ix:usize,scale:f32)->AnyElement {scene(v,ix,scale,false,true)}
+
+/// A slide master or layout in master-editing view. Layouts also show the
+/// master's non-placeholder decorations as their backdrop.
+pub fn master(v: &mut SlidesView, part: &str, scale: f32, chrome: bool) -> AnyElement {
+    let (w, h) = (v.pres.size.0 as f32 * scale, v.pres.size.1 as f32 * scale);
+    let mut shapes = v.pres.master_backdrop_shapes(part);
+    let bg = v.pres.master_background(part);
+    shapes.extend(v.pres.master_shapes(part).unwrap_or(&[]).iter().cloned());
+    let els: Vec<AnyElement> = shapes.iter().map(|s| shape(v, s, scale, chrome, false)).collect();
+    div().relative().w(px(w)).h(px(h)).flex_none().overflow_hidden().bg(rgb_of(bg)).children(els).into_any_element()
+}
 fn scene(v:&mut SlidesView,ix:usize,scale:f32,chrome:bool,animate:bool)->AnyElement {
     let (w, h) = (v.pres.size.0 as f32 * scale, v.pres.size.1 as f32 * scale);
     let bg = v.pres.background(ix);

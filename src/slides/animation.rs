@@ -54,7 +54,7 @@ impl SlidesView {
         let slide=self.pres.slides.get(self.current)?;
         self.animation.owner.filter(|i|*i==self.current).filter(|_|self.animation.owner_part.as_deref()==Some(slide.part.as_str())).and(self.animation.selected).filter(|i|*i<slide.animations.effects.len())
     }
-    pub(super) fn animation_editable(&self)->bool {self.show.is_none()&&self.pres.slides.get(self.current).is_some_and(|s|s.animations.editable())}
+    pub(super) fn animation_editable(&self)->bool {!self.in_master_mode()&&self.show.is_none()&&self.pres.slides.get(self.current).is_some_and(|s|s.animations.editable())}
     fn put_animations(&mut self,effects:Vec<Animation>,cx:&mut Context<Self>)->bool {
         let Some(s)=self.pres.slides.get(self.current) else {return false;};
         if let Err(e)=s.animations.validate(&effects,&s.shapes) {self.note=Some(e.into());cx.notify();return false;}

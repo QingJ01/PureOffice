@@ -63,7 +63,7 @@ impl Render for Audience {
 
 impl SlidesView {
     pub fn start_presenter(&mut self,window:&mut Window,cx:&mut Context<Self>) {
-        if self.show.is_some()||self.gradient_pending(cx) {return;}
+        if self.show.is_some()||self.gradient_pending(cx)||self.master_mode_blocked(cx) {return;}
         self.end_edit(window,cx);if self.editing||self.pres.slides.is_empty() {return;}
         self.finish_curve_drag();self.clear_curve_mode();
         let current=window.display(cx).map(|d|d.id());let other=cx.displays().into_iter().find(|d|Some(d.id())!=current);
