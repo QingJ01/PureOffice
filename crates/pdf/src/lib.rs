@@ -703,7 +703,7 @@ fn pdf_literal(bytes:&[u8])->Vec<u8> {
 }
 
 fn form_stream(width:f32,height:f32,content:String)->Option<Vec<u8>> {
-    let body=format!("<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {} {}] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /F2 << /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 5 >> /DW 1000 >>] >> >> >> /Length {} >>\nstream\n{}\nendstream",
+    let body=format!("<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {} {}] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> /F2 << /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 5 >> /DW 1000 >>] >> >> >> /Length {} >>\nstream\n{}\nendstream",
         Pdf::pdf_num(width as f64)?,Pdf::pdf_num(height as f64)?,content.len(),content);
     Some(body.into_bytes())
 }
@@ -2010,6 +2010,7 @@ mod tests {
         assert!(raw.windows(b"/NeedAppearances true".len()).any(|w|w==b"/NeedAppearances true"));
         assert!(raw.windows(b"/AS /B".len()).any(|w|w==b"/AS /B"));
         assert!(raw.windows(b"<5F204E09>".len()).any(|w|w==b"<5F204E09>"));
+        assert!(raw.windows(b"/Encoding /WinAnsiEncoding".len()).any(|w|w==b"/Encoding /WinAnsiEncoding"));
         assert!(!raw.windows(b"(??".len()).any(|w|w==b"(??"));
     }
 
