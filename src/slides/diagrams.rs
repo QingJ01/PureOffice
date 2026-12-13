@@ -161,7 +161,9 @@ impl SlidesView {
         if old.kind==ChartKind::Combo&&(row_count<=1||col_count<=1||row_count>1_048_576||col_count>16_384||i64::from(row_count)*i64::from(col_count)>10_000){return Some(Err("Select headers, categories and numeric series (maximum 10000 cells)".into()));}
         let direct_unchanged=old.kind==ChartKind::Combo&&combo_csv_data_unchanged(&old,&rows)==Some(true);
         if foreign_combo&&!combo_csv_series_identity_unchanged(&old,&rows){return Some(Err("外来图表系列名称、数量或类别点数修改无法安全保留原始样式 / This imported chart edit changes its series names, count, or category point count and cannot safely preserve the original styles".into()));}
-        let next=if foreign_combo {
+        let next=if old.categories.is_empty()&&old.series.is_empty()&&rows.len()==1&&cols==1 {
+            let mut preserved=old.clone();preserved.title=rows[0][0].clone();preserved
+        } else if foreign_combo {
             if direct_unchanged {let mut preserved=old.clone();preserved.title=rows[0][0].clone();preserved}
             else {
                 let mut wb=pureoffice_sheet::Workbook::new("Chart");if let Err(error)=wb.fill(0,&rows){return Some(Err(error.to_string()));}
@@ -371,6 +373,18 @@ mod tests {
         let opened_chart=source.slides[0].shapes.iter().find(|shape|shape.id==id).and_then(|shape|shape.chart.as_ref()).expect("saved all-none Combo must reopen as editable");
         assert_eq!(supported,chart);assert_eq!(opened_chart,&chart);assert!(opened_chart.series.iter().all(|series|series.values.iter().all(Option::is_none)));
         (source,id,part,chart,source_xml)
+    }
+
+    #[gpui::test]
+    fn title_only_chart_csv_noop_and_title_edit(cx:&mut TestAppContext){
+        let presentation=Presentation::open(include_bytes!("../../crates/slides/tests/fixtures/libreoffice-title-only-chart.pptx")).unwrap();
+        let shape=presentation.slides[0].shapes.iter().find(|shape|shape.chart.is_some()).unwrap();let id=shape.id;let chart=shape.chart.clone().unwrap();assert!(chart.series.is_empty());
+        let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Title-only chart CSV".into(),window,cx));
+        view.update(cx,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());let history=v.undo.len();let flags=(v.dirty,v.pres.slides[0].dirty,v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().dirty);let package_before=v.pres.pkg.write();let generated=v.diagram_text().unwrap();
+            assert!(v.finish_diagram(&generated,cx).unwrap().is_ok());let shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.chart.as_ref(),Some(&chart));assert_eq!((v.dirty,v.pres.slides[0].dirty,shape.dirty),flags);assert_eq!(v.undo.len(),history);assert_eq!(v.pres.pkg.write(),package_before);
+            let (mut rows,_)=pureoffice_sheet::csv::read(generated.as_bytes(),false);rows[0][0]="Edited title-only chart".into();let edited=String::from_utf8(pureoffice_sheet::csv::write(&rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&edited,cx).unwrap().is_ok());
+            let updated=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(updated.title,"Edited title-only chart");assert!(updated.series.is_empty());assert_eq!(v.undo.len(),history+1);
+        });
     }
 
     fn assert_all_none_combo_csv_noop_and_title(cx:&mut TestAppContext,referenced_name:bool){

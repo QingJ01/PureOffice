@@ -1168,6 +1168,29 @@ fn write_demo_ppt() {
 }
 
 #[test]
+fn libreoffice_title_only_chart_imports_title_and_preserves_part() {
+    let original=include_bytes!("../tests/fixtures/libreoffice-title-only-chart.pptx");
+    let resaved=include_bytes!("../tests/fixtures/libreoffice-title-only-chart-resaved.pptx");
+    for bytes in [original.as_slice(),resaved.as_slice()] {
+        let presentation=Presentation::open(bytes).unwrap();
+        let shape=presentation.slides[0].shapes.iter().find(|shape|shape.chart_part.is_some()).unwrap();
+        assert_eq!(shape.kind,Kind::Chart);
+        let chart=shape.chart.as_ref().unwrap();
+        assert_eq!(chart.title,"Impress sales chart");
+        assert!(chart.series.is_empty());
+    }
+    let mut presentation=Presentation::open(original).unwrap();
+    let shape=presentation.slides[0].shapes.iter().find(|shape|shape.chart_part.is_some()).unwrap();
+    let part=shape.chart_part.clone().unwrap();
+    let source=presentation.pkg.get(&part).unwrap().to_vec();
+    let saved=presentation.save().unwrap();
+    assert_eq!(Package::read(&saved).unwrap().get(&part),Some(source.as_slice()));
+    presentation.slides[0].dirty=true;
+    let saved=presentation.save().unwrap();
+    assert_eq!(Package::read(&saved).unwrap().get(&part),Some(source.as_slice()));
+}
+
+#[test]
 fn combo_chart_survives_two_pptx_roundtrips_and_unsupported_combo_stays_raw() {
     let mut p=Presentation::new();let id=p.add_chart(0,combo_chart()).unwrap();
     let mut p=Presentation::open(&p.save().unwrap()).unwrap();let part=p.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart_part.clone().unwrap();

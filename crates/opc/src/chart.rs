@@ -49,6 +49,19 @@ fn points(n: &Node) -> Vec<String> {
     out
 }
 
+fn title_only_chart(root: &Node) -> Option<Chart> {
+    if root.name != "chartSpace" { return None; }
+    let chart = root.child("chart")?;
+    if chart.children.iter().any(|node| !matches!(node.name.as_str(), "title" | "autoTitleDeleted" | "plotVisOnly")) { return None; }
+    let title_node = chart.child("title")?;
+    if title_node.children.iter().any(|node| !matches!(node.name.as_str(), "tx" | "overlay" | "spPr")) { return None; }
+    let title = title_node.find("rich").or_else(|| title_node.find("v")).map(Node::texts).unwrap_or_default();
+    if title.is_empty() { return None; }
+    // LibreOffice can write the title before the first plot exists; an empty
+    // column model carries that title without inventing any series.
+    Some(Chart { title, kind: ChartKind::Column, categories: vec![], series: vec![], colors: vec![] })
+}
+
 impl Chart {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.kind != ChartKind::Combo {
@@ -104,7 +117,7 @@ impl Chart {
 
     pub fn parse(text: &str) -> Option<Self> {
         let root = xml::parse(text)?;
-        let plot = root.find("plotArea")?;
+        let Some(plot) = root.find("plotArea") else { return title_only_chart(&root); };
         if plot.children.iter().filter(|n| n.name.ends_with("Chart")).count() > 1 {
             return parse_combo(text).map(|(chart, _)| chart);
         }
