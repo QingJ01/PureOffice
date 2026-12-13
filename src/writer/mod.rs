@@ -373,11 +373,13 @@ impl WriterView {
                     }
                     if prev < total {
                         out.push(layout::Line { start: start + prev, end: start + total, h: style.line.max(f32::from(line.unwrapped_layout.ascent+line.unwrapped_layout.descent)) });
+                    } else if total == 0 {
+                        out.push(layout::Line { start, end: start, h: style.line.max(f32::from(line.unwrapped_layout.ascent+line.unwrapped_layout.descent)) });
                     }
                     start += total + 1;
                 }
                 if out.is_empty() {
-                    out.push(layout::Line { start: 0, end: b.text.text.len(), h: 0. });
+                    out.extend(layout::para_lines(&b.text.text, style, width));
                 }
                 out
             })
@@ -402,7 +404,8 @@ impl WriterView {
                     if let crate::model::BlockKind::Heading { level, .. } = block.kind
                         && level <= 3
                     {
-                        out.push(TocEntry { level, text: block.text.plain_text(), page: page_ix + 1 });
+                        // Single-line rows: soft breaks in the heading read as spaces.
+                        out.push(TocEntry { level, text: block.text.plain_text().replace('\n', " "), page: page_ix + 1 });
                     }
                 }
             }
@@ -3364,6 +3367,59 @@ mod ime_tests {
         assert!(core.undo());
         assert!(apply_ime_update(&mut core, &mut marked, Some(1..1), "y"));
         assert_eq!(core.text_of(id).unwrap().text, "Ay");
+    }
+
+    #[gpui::test]
+    fn writer_soft_break_lines_never_include_newline(cx:&mut TestAppContext) {
+        for text in ["\n","a\n","a\n\nb"] {
+            let block=Block::text(text);
+            let id=block.id;
+            let doc=Document {blocks:vec![block],..Default::default()};
+            let view=cx.add_window(|window,cx|WriterView::build(doc,None,Default::default(),window,cx));
+            view.update(cx,|view,window,_|{
+                view.repaginate(window);
+                let lines:Vec<super::layout::Line>=view.pages.pages.iter().flat_map(|page|page.bands.iter().flat_map(|band|band.placements.iter())).filter(|placed|placed.id==id).flat_map(|placed|placed.lines.iter().copied()).collect();
+                assert!(lines.iter().all(|line|!text[line.start..line.end].contains('\n')),"{text:?} produced {lines:?}");
+                let pieces:Vec<&str>=lines.iter().map(|line|&text[line.start..line.end]).collect();
+                match text {
+                    "\n"=>assert_eq!(pieces,["",""]),
+                    "a\n"=>assert_eq!(pieces,["a",""]),
+                    "a\n\nb"=>assert_eq!(pieces,["a","","b"]),
+                    _=>unreachable!(),
+                }
+            }).unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn writer_equation_after_soft_break_uses_source_offsets(cx:&mut TestAppContext) {
+        let mut rich=RichText::default();
+        rich.push("a\n",Default::default());
+        rich.push("\u{fffc}",crate::model::Marks {inline:Some(crate::docxml::to_inline(crate::model::InlineKind::Equation("x".into()))),..Default::default()});
+        let text=rich.text.clone();
+        let block=Block::new(BlockKind::Text,rich);
+        let id=block.id;
+        let doc=Document {blocks:vec![block],..Default::default()};
+        let view=cx.add_window(|window,cx|WriterView::build(doc,None,Default::default(),window,cx));
+        view.update(cx,|view,window,_|{
+            view.repaginate(window);
+            let lines:Vec<super::layout::Line>=view.pages.pages.iter().flat_map(|page|page.bands.iter().flat_map(|band|band.placements.iter())).filter(|placed|placed.id==id).flat_map(|placed|placed.lines.iter().copied()).collect();
+            let pieces:Vec<&str>=lines.iter().map(|line|&text[line.start..line.end]).collect();
+            assert_eq!(pieces,["a","\u{fffc}"]);
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn writer_nav_toc_collapses_heading_soft_breaks(cx:&mut TestAppContext) {
+        let mut block=Block::text("Requirement\n[All Documents]");
+        block.kind=BlockKind::Heading {level:1,seq_auto:false};
+        let doc=Document {blocks:vec![block],..Default::default()};
+        let view=cx.add_window(|window,cx|WriterView::build(doc,None,Default::default(),window,cx));
+        view.update(cx,|view,window,_|{
+            view.repaginate(window);
+            assert!(view.toc.iter().all(|entry|!entry.text.contains('\n')),"{:?}",view.toc);
+            assert_eq!(view.toc.first().map(|entry|entry.text.as_str()),Some("Requirement [All Documents]"));
+        }).unwrap();
     }
 
     #[gpui::test]

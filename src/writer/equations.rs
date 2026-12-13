@@ -287,10 +287,11 @@ pub fn measure(rt: &RichText, spec: &TextSpec, width: f32, eqno: &mut u32, windo
             }
             out.push(layout::Line { start: start + c[0], end: start + c[1].min(len), h: bottom - top });
         }
-        start += len;
+        start += len + 1;
     }
     if out.is_empty() {
-        out.push(layout::Line { start: 0, end: rt.text.len(), h: 0. });
+        let style = layout::RunStyle { size: spec.size, line: spec.line_height, before: 0., after: 0., indent: 0., bold: false, mono: spec.mono, strike: spec.strike_all };
+        out.extend(layout::para_lines(&rt.text, &style, width));
     }
     Some(out)
 }

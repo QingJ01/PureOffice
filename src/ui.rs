@@ -566,7 +566,12 @@ pub struct UiText {
 }
 
 pub fn ui_text(text: impl Into<SharedString>) -> UiText {
-    UiText { text: text.into(), hit: None }
+    // Single-line shaping rejects newlines; document-derived text (headings
+    // with soft breaks, titles) can carry them. Collapsing to spaces is
+    // byte-length preserving, so hit ranges stay valid.
+    let text = text.into();
+    let text = if text.contains(['\n', '\r']) { text.replace(['\n', '\r'], " ").into() } else { text };
+    UiText { text, hit: None }
 }
 
 pub struct UiTextLayout {
@@ -910,4 +915,16 @@ pub(crate) fn checkbox(on: bool) -> Div {
         .rounded(px(4.))
         .when(on, |d| d.bg(Theme::primary()).child(icon("todo-check", 12., Theme::bg_body())))
         .when(!on, |d| d.border_1().border_color(Theme::todo_box()).bg(crate::theme::raised(Theme::bg_body())))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ui_text_collapses_soft_breaks_preserving_byte_len() {
+        let t = super::ui_text("Requirement\n[All Documents]\r\nx");
+        assert!(!t.text.contains(['\n', '\r']));
+        assert_eq!(t.text.len(), "Requirement\n[All Documents]\r\nx".len());
+        assert_eq!(t.text.as_ref(), "Requirement [All Documents]  x");
+        assert!(super::ui_text("plain").text.as_ref() == "plain");
+    }
 }
