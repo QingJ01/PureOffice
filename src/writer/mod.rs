@@ -2816,12 +2816,28 @@ impl EntityInputHandler for WriterView {
         }
     }
 
-    fn bounds_for_range(&mut self, _range_utf16: std::ops::Range<usize>, _element_bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        None
+    fn bounds_for_range(&mut self, range_utf16: std::ops::Range<usize>, _element_bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        end_stale_ime(&mut self.core, &mut self.ime);
+        if self.hf_edit.is_some() || range_utf16.start > range_utf16.end { return None; }
+        let id = self.ime.as_ref().map_or(self.core.sel.head.block, |s| s.block);
+        let text = self.core.text_of(id)?;
+        let start = crate::editor::view::from16(&text.text, range_utf16.start);
+        let end = crate::editor::view::from16(&text.text, range_utf16.end);
+        if start > end { return None; }
+        let hits = self.line_hits.borrow();
+        let lines: Vec<_> = hits.iter().filter(|h| h.block == id).collect();
+        let hit = lines.iter().copied().find(|h| start >= h.start && start <= h.end)
+            .or_else(|| lines.last().copied())?;
+        let line_end = end.min(hit.end);
+        let x0 = hit.bounds.left() + hit.x_at(start.clamp(hit.start, hit.end));
+        let x1 = hit.bounds.left() + hit.x_at(line_end.clamp(hit.start, hit.end));
+        Some(Bounds::new(point(x0, hit.bounds.top()), size((x1 - x0).max(px(0.)), hit.bounds.size.height)))
     }
 
-    fn character_index_for_point(&mut self, _point: Point<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
-        None
+    fn character_index_for_point(&mut self, point: Point<Pixels>, window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        let pos = self.pos_at(point, window)?;
+        let text = self.core.text_of(pos.block)?;
+        Some(crate::editor::view::to16(&text.text, pos.offset))
     }
 }
 

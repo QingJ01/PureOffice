@@ -160,6 +160,19 @@ struct Seg {
     rich: RichText,
 }
 
+/// The IME marked range inside one shaped segment, in that segment's bytes.
+fn ime_marked_for_seg(view: &WriterView, block: BlockId, line: &Line, seg: &Seg) -> Option<std::ops::Range<usize>> {
+    let marked = view.ime.as_ref()?;
+    if marked.block != block || !super::ime_state_current(&view.core, marked) {
+        return None;
+    }
+    let seg_start = line.start + seg.rel_start;
+    let seg_end = line.start + seg.rel_end;
+    let start = marked.range.start.max(seg_start);
+    let end = marked.range.end.min(seg_end);
+    (start < end).then(|| start - seg_start..end - seg_start)
+}
+
 /// Split a line by the marks that change its size or vertical shift. Colour,
 /// weight and font family ride inside a segment (`build_runs` handles them).
 fn line_segments(block: &Block, line: &Line, style: &RunStyle, zoom: f32) -> Vec<Seg> {
@@ -333,7 +346,8 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
         .into_iter()
         .map(|(seg, eq)| {
             let spec = spec_for(&RunStyle { size: seg.size / zoom.max(0.01), ..style }, zoom);
-            let runs = if eq.is_some() { vec![] } else { build_runs(&seg.rich, &spec, None, None) };
+            let marked = ime_marked_for_seg(view, block.id, line, &seg);
+            let runs = if eq.is_some() { vec![] } else { build_runs(&seg.rich, &spec, marked.as_ref(), None) };
             let text: SharedString = seg.rich.text.clone().into();
             (seg, eq, spec, text, runs)
         })
