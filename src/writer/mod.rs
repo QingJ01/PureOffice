@@ -13,6 +13,7 @@ mod docview;
 pub(crate) mod equations;
 pub(crate) mod images; // M4-equation (task-19): KaTeX geometry + paint
 mod hf;
+mod mailmerge;
 pub mod notes; // task-30: 脚注/尾注 markers + page rail
 pub mod layout;
 pub mod pdf;
@@ -295,6 +296,8 @@ pub struct WriterView {
     /// task-35: set while a text box's body dialog is open — `EditComment`
     /// then writes `set_textbox_body` for this id.
     pub(crate) textbox_edit: Option<crate::model::BlockId>,
+    /// 邮件合并: the attached recipient table (not document content).
+    pub(crate) mailmerge: Option<mailmerge::MailMergeState>,
     /// First `katexEqnNo` per block, from the last `repaginate` — paint gives
     /// every equation the number measuring counted out.
     pub(crate) eq_nos: rustc_hash::FxHashMap<BlockId, u32>,
@@ -3708,7 +3711,7 @@ mod ime_tests {
         let (view, cx) = cx.add_window_view(|window, cx| {
             let mut view = WriterView::build(doc, None, Default::default(), window, cx);
             view.embedded = false;
-            view.ribbon.tab = 4;
+            view.ribbon.tab = 5;
             view
         });
         cx.simulate_resize(size(px(2200.), px(1000.)));
@@ -3824,7 +3827,7 @@ mod ime_tests {
             view.update(app, |view, _| {
                 view.core = Core::new(doc);
                 view.pages_stale = true;
-                view.ribbon.tab = 4;
+                view.ribbon.tab = 5;
             });
             window.draw(app).clear();
         });

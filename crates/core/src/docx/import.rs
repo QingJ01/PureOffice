@@ -3197,6 +3197,10 @@ impl Imp<'_> {
                 "w:fldSimple" => match field_op(e.attr("w:instr").unwrap_or_default()) {
                     FieldOp::Page => out.push(seg("{page}", link)),
                     FieldOp::NumPages => out.push(seg("{total}", link)),
+                    FieldOp::Merge(name) => {
+                        let marks = first_run_marks(e, link).unwrap_or_else(|| marks_of(None, link));
+                        out.push(Seg::T(crate::mailmerge::display(&name), marks));
+                    }
                     FieldOp::Keep => self.walk(&e.children, link, out, fld),
                     FieldOp::Drop => {}
                 },
@@ -3320,6 +3324,20 @@ impl Imp<'_> {
                                 FieldOp::NumPages => {
                                     out.truncate(f.segs);
                                     out.push(seg("{total}", link));
+                                }
+                                FieldOp::Merge(name) => {
+                                    // Keep the cached result's character formatting on
+                                    // the visible token; Word stores the look there.
+                                    let marks = out.iter().skip(f.segs).find_map(|seg| match seg {
+                                        Seg::T(_, marks) => Some(marks.clone()),
+                                        _ => None,
+                                    });
+                                    out.truncate(f.segs);
+                                    if let Some(marks) = marks {
+                                        out.push(Seg::T(crate::mailmerge::display(&name), marks));
+                                    } else {
+                                        out.push(seg(&crate::mailmerge::display(&name), link));
+                                    }
                                 }
                                 // Word's cached result (PAGEREF numbers, …)
                                 // stays as plain text.
@@ -4112,6 +4130,8 @@ struct Field {
 enum FieldOp {
     Page,
     NumPages,
+    /// A mail-merge placeholder (`«姓名»` in the editor).
+    Merge(String),
     /// Keep the cached text (PAGEREF, TOC numbers, …).
     Keep,
     /// Drop everything (unknown field).
@@ -4119,6 +4139,9 @@ enum FieldOp {
 }
 
 fn field_op(instr: &str) -> FieldOp {
+    if let Some(name) = crate::mailmerge::parse_word_instruction(instr) {
+        return FieldOp::Merge(name);
+    }
     let i = instr.trim().to_uppercase();
     if i.starts_with("NUMPAGES") {
         FieldOp::NumPages
@@ -4133,6 +4156,13 @@ fn field_op(instr: &str) -> FieldOp {
 
 fn seg(s: &str, link: Option<&str>) -> Seg {
     Seg::T(s.to_string(), marks_of(None, link))
+}
+
+fn first_run_marks(e: &El, link: Option<&str>) -> Option<Marks> {
+    if e.name == "w:r" {
+        return Some(marks_of(e.el("w:rPr"), link));
+    }
+    e.children.iter().filter_map(Node::el).find_map(|child| first_run_marks(child, link))
 }
 
 fn word_art_of(content: &El) -> Option<WordArt> {

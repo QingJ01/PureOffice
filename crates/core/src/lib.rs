@@ -13,6 +13,7 @@ pub mod editor;
 pub mod emoji;
 pub mod lang;
 pub mod legacy;
+pub mod mailmerge;
 pub mod markdown;
 pub mod model;
 pub(crate) mod move_revision;

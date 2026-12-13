@@ -37,7 +37,7 @@ fn file_stem(path: &std::path::Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("文档").to_string()
 }
 
-fn docx_save_toc(doc: &Document, source: Option<&pureoffice_opc::Package>) -> Result<bool, String> {
+pub(crate) fn docx_save_toc(doc: &Document, source: Option<&pureoffice_opc::Package>) -> Result<bool, String> {
     let source_toc = match source {
         Some(package) => crate::docx::source_has_toc(package).map_err(|error| error.to_string())?,
         None => true,
@@ -155,6 +155,7 @@ impl WriterView {
             note_edit_pos: None,
             sect_edit: None,
             textbox_edit: None,
+            mailmerge: None,
             eq_nos: Default::default(),
             note_nos: Default::default(),
         };
@@ -490,6 +491,9 @@ impl WriterView {
                     self.core.dirty = false;
                     self.changed(cx);
                 }
+            }
+            DialogResult::InsertMergeField { name } => {
+                self.insert_text(&pureoffice_core::mailmerge::display(name), cx);
             }
             DialogResult::FromTemplate { .. } => {
                 self.toast("从模板新建由首页处理");

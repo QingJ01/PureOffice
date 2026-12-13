@@ -194,6 +194,25 @@ pub fn ribbon() -> Ribbon<WriterView> {
         ]),
         group("校对", "Proofing", "text_t", vec![Ctl::Big(C::new("rb-word-count", "字数统计", "Word count", "text_t", |v, w, cx| v.open_word_count(w, cx)))]),
     ]);
+    let mail = tab("tab-mailings", "邮件", "Mailings", vec![
+        group("开始邮件合并", "Start mail merge", "folder_open", vec![
+            Ctl::Big(C::new("rb-mm-source", "选择收件人…", "Select recipients…", "folder_open", |v, w, cx| v.pick_mailmerge_source(w, cx))),
+            Ctl::Custom { width: 180., render: Rc::new(|v: &WriterView, _, _| {
+                let text = v.mailmerge.as_ref().map(|m| crate::localized_format!("{} · {} 条记录", "{} · {} records", m.source_name, m.recipients.len())).unwrap_or_else(|| crate::settings::tr("未选择收件人列表", "No recipient list").to_string());
+                div().w(px(180.)).text_size(px(11.)).line_height(px(15.)).text_color(crate::fluent::text_secondary()).child(text).into_any_element()
+            }) },
+        ]),
+        group("编写和插入域", "Write & insert fields", "text_t", vec![
+            Ctl::Big(C::new("rb-mm-field", "插入合并域", "Insert merge field", "text_t", |v, w, cx| v.open_merge_field_dialog(w, cx))),
+        ]),
+        group("预览结果", "Preview results", "eye", vec![
+            Ctl::Big(C::new("rb-mm-preview", "预览结果", "Preview results", "eye", |v, w, cx| v.open_merge_preview(w, cx))),
+        ]),
+        group("完成", "Finish", "save", vec![
+            Ctl::Big(C::new("rb-mm-single", "合并为单个文档…", "Merge to one document…", "save", |v, w, cx| v.merge_to_single_document(w, cx))),
+            Ctl::Big(C::new("rb-mm-individual", "合并为单独文档…", "Merge to individual documents…", "document_text", |v, w, cx| v.merge_to_individual_documents(w, cx))),
+        ]),
+    ]);
     let view = tab("tab-view", "视图", "View", vec![
         group("显示", "Show", "eye", vec![
             Ctl::Big(C::new("rb-vw-nav", "导航窗格", "Navigation", "panel_left", |v, _, cx| v.toggle_nav(cx))),
@@ -214,7 +233,7 @@ pub fn ribbon() -> Ribbon<WriterView> {
     ]);
     Ribbon {
         family: Family::Writer,
-        tabs: vec![home, insert, layout, refs, review, view],
+        tabs: vec![home, insert, layout, refs, mail, review, view],
         file: Rc::new(|_v: &mut WriterView, _, _, cx| cx.emit(DocViewEvent::Backstage)),
         state: |v| &mut v.ribbon,
     }

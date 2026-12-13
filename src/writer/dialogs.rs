@@ -87,6 +87,8 @@ pub enum DialogResult {
     /// 从模板新建: the chosen template id (`builtin_templates` or the
     /// caller-supplied list).
     FromTemplate { id: SharedString },
+    /// 邮件合并 › 插入合并域.
+    InsertMergeField { name: String },
     TrackingAuthor(String),
 }
 
@@ -121,6 +123,8 @@ pub enum Dialog {
     TocLevel(TocLevelDialog),
     About(AboutInfo),
     FromTemplate(TemplateDialog),
+    MergeField(MergeFieldDialog),
+    MergePreview(MergePreviewDialog),
     TrackingAuthor,
 }
 
@@ -143,6 +147,8 @@ impl Dialog {
             TocLevel(_) => DialogKind::TocLevel,
             About(_) => DialogKind::About,
             FromTemplate(_) => DialogKind::FromTemplate,
+            MergeField(_) => DialogKind::MergeField,
+            MergePreview(_) => DialogKind::MergePreview,
             TrackingAuthor => DialogKind::TrackingAuthor,
         }
     }
@@ -159,7 +165,8 @@ impl Dialog {
             Caption(d) => Some(&mut d.error),
             HeaderFooter(d) => Some(&mut d.error),
             TocLevel(d) => Some(&mut d.error),
-            TableSize | TableGrid | WordCount(_) | About(_) | FromTemplate(_) | TrackingAuthor => None,
+            MergeField(d) => Some(&mut d.error),
+            TableSize | TableGrid | WordCount(_) | About(_) | FromTemplate(_) | MergePreview(_) | TrackingAuthor => None,
         }
     }
 }
@@ -183,6 +190,8 @@ pub enum DialogKind {
     TocLevel,
     About,
     FromTemplate,
+    MergeField,
+    MergePreview,
     TrackingAuthor,
 }
 
@@ -205,6 +214,8 @@ impl DialogKind {
             TocLevel => "dlg-toclevel",
             About => "dlg-about",
             FromTemplate => "dlg-fromtemplate",
+            MergeField => "dlg-merge-field",
+            MergePreview => "dlg-merge-preview",
             TrackingAuthor => "dlg-track-author",
         }
     }
@@ -222,8 +233,9 @@ impl DialogKind {
             DialogKind::Comment | DialogKind::EditComment => &[Comment],
             DialogKind::Caption => &[Caption],
             DialogKind::TrackingAuthor => &[TrackAuthor],
+            DialogKind::MergeField => &[MergeField],
             DialogKind::HeaderFooter => &[HeaderText, FooterText],
-            DialogKind::TableGrid | DialogKind::WordCount | DialogKind::TocLevel | DialogKind::About | DialogKind::FromTemplate => &[],
+            DialogKind::TableGrid | DialogKind::WordCount | DialogKind::TocLevel | DialogKind::About | DialogKind::FromTemplate | DialogKind::MergePreview => &[],
         }
     }
 }
@@ -567,6 +579,17 @@ impl Dialogs {
         let templates = if templates.is_empty() { builtin_templates() } else { templates };
         self.open(Dialog::FromTemplate(TemplateDialog { templates, selected: None }), window, cx);
     }
+
+    /// 邮件合并 › 插入合并域. `headers` are the attached recipient fields;
+    /// they render as one-click choices while the box still accepts a manual name.
+    pub fn open_merge_field(&mut self, headers: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::MergeField(MergeFieldDialog { headers, error: None }), window, cx);
+    }
+
+    /// 邮件合并 › 预览结果: a read-only plain-text preview, navigable by record.
+    pub fn open_merge_preview(&mut self, previews: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::MergePreview(MergePreviewDialog { previews, index: 0 }), window, cx);
+    }
 }
 
 impl Render for Dialogs {
@@ -610,6 +633,7 @@ pub enum FieldSlot {
     HeaderText,
     FooterText,
     TrackAuthor,
+    MergeField,
 }
 
 impl FieldSlot {
@@ -618,7 +642,7 @@ impl FieldSlot {
         Self::FontName, Self::FontSize, Self::FontColor,
         Self::ParaLeft, Self::ParaRight, Self::ParaFirst, Self::ParaBefore, Self::ParaAfter, Self::ParaLine,
         Self::TableRows, Self::TableCols, Self::Equation, Self::LinkUrl, Self::LinkText,
-        Self::Comment, Self::Caption, Self::HeaderText, Self::FooterText, Self::TrackAuthor,
+        Self::Comment, Self::Caption, Self::HeaderText, Self::FooterText, Self::TrackAuthor, Self::MergeField,
     ];
 
     fn placeholder(self) -> &'static str {
@@ -641,6 +665,7 @@ impl FieldSlot {
             HeaderText => "页眉文字",
             FooterText => "页脚文字",
             TrackAuthor => "Local Author",
+            MergeField => "合并域名",
         }
     }
 }
@@ -739,6 +764,7 @@ impl Dialog {
             Comment(c) | EditComment(c) => d.set_text(FieldSlot::Comment, c.existing.clone().unwrap_or_default(), cx),
             Caption(c) => d.set_text(FieldSlot::Caption, c.existing.clone().unwrap_or_default(), cx),
             TrackingAuthor => d.set_text(FieldSlot::TrackAuthor, "Local Author", cx),
+            MergeField(m) => d.set_text(FieldSlot::MergeField, m.headers.first().cloned().unwrap_or_default(), cx),
             HeaderFooter(h) => {
                 d.set_text(FieldSlot::HeaderText, h.result.setup.header.text.clone(), cx);
                 d.set_text(FieldSlot::FooterText, h.result.setup.footer.text.clone(), cx);
@@ -913,6 +939,16 @@ impl Dialog {
                 let author = d.text(FieldSlot::TrackAuthor, cx);
                 DialogResult::TrackingAuthor(if author.is_empty() { "Local Author".into() } else { author })
             }
+            MergeField(m) => {
+                let name = d.text(FieldSlot::MergeField, cx);
+                if !pureoffice_core::mailmerge::valid_field_name(&name) {
+                    return Err(crate::settings::tr("请输入有效的合并域名", "Enter a valid merge-field name"));
+                }
+                if !m.headers.iter().any(|h| h == &name) {
+                    return Err(crate::settings::tr("收件人列表中没有这个合并域", "The recipient list has no such merge field"));
+                }
+                DialogResult::InsertMergeField { name }
+            }
             HeaderFooter(h) => {
                 let mut out = h.result.clone();
                 out.setup.header.set_text_preserving_images(d.text(FieldSlot::HeaderText, cx));
@@ -920,7 +956,7 @@ impl Dialog {
                 DialogResult::HeaderFooter(out)
             }
             TocLevel(t) => DialogResult::InsertToc { levels: t.levels },
-            TableGrid | WordCount(_) | About(_) | FromTemplate(_) => {
+            TableGrid | WordCount(_) | About(_) | FromTemplate(_) | MergePreview(_) => {
                 // Never reached through a field: grid/template clicks emit
                 // directly, read-only cards only close.
                 return Ok(DialogResult::InsertToc { levels: 3 });

@@ -626,6 +626,85 @@ pub(super) fn render_tracking_author(d: &Dialogs, cx: &mut Context<Dialogs>) -> 
         .into_any_element()
 }
 
+
+// ------------------------------------------------------------------ 邮件合并
+
+/// 插入合并域: one text box plus the attached recipient columns as choices.
+#[derive(Clone, Default)]
+pub struct MergeFieldDialog {
+    pub headers: Vec<String>,
+    pub error: Option<&'static str>,
+}
+
+pub(super) fn render_merge_field(d: &Dialogs, m: &MergeFieldDialog, cx: &mut Context<Dialogs>) -> AnyElement {
+    let weak = cx.weak_entity();
+    modal(tr("插入合并域", "Insert Merge Field"), px(560.), cx)
+        .child(dlg_field(d, tr("合并域", "Merge field"), FieldSlot::MergeField))
+        .children((!m.headers.is_empty()).then(|| {
+            dlg_row(
+                tr("可用字段", "Available fields"),
+                div().flex().flex_wrap().gap(px(6.)).children(m.headers.iter().enumerate().map(|(i, name)| {
+                    let name = name.clone();
+                    chip(("dlg-merge-choice", i), name.clone(), false).on_click(listen(&weak, move |d, _, _, cx| {
+                        d.set_text(FieldSlot::MergeField, &name, cx);
+                        cx.notify();
+                    }))
+                })),
+            )
+        }))
+        .child(error_line(d))
+        .child(ok_cancel(cx))
+        .into_any_element()
+}
+
+/// 预览结果: plain-text output for the current record. This is deliberately
+/// not a layout preview; pagination is verified in the generated document.
+#[derive(Clone)]
+pub struct MergePreviewDialog {
+    pub previews: Vec<String>,
+    pub index: usize,
+}
+
+pub(super) fn render_merge_preview(_d: &Dialogs, m: &MergePreviewDialog, cx: &mut Context<Dialogs>) -> AnyElement {
+    let weak = cx.weak_entity();
+    let total = m.previews.len();
+    let ix = m.index.min(total.saturating_sub(1));
+    let text = m.previews.get(ix).cloned().unwrap_or_default();
+    let step = |delta: isize| listen(&weak, move |d, _, _, cx| {
+        if let Some(Dialog::MergePreview(p)) = d.active.as_mut() {
+            let len = p.previews.len() as isize;
+            if len > 0 { p.index = (p.index as isize + delta).rem_euclid(len) as usize; }
+        }
+        cx.notify();
+    });
+    modal(tr("预览结果", "Preview Results"), px(620.), cx)
+        .child(dlg_row(
+            tr("记录", "Record"),
+            div().flex().items_center().gap(px(8.))
+                .child(chip("dlg-merge-prev", tr("上一条", "Previous"), false).on_click(step(-1)))
+                .child(chip("dlg-merge-next", tr("下一条", "Next"), false).on_click(step(1)))
+                .child(div().text_size(px(13.)).text_color(crate::fluent::text_secondary()).child(format!("{} / {}", ix + 1, total))),
+        ))
+        .child(
+            div()
+                .id("dlg-merge-preview-text")
+                .w_full()
+                .min_h(px(180.))
+                .max_h(px(360.))
+                .overflow_y_scroll()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(crate::fluent::stroke())
+                .p(px(12.))
+                .text_size(px(13.))
+                .line_height(px(20.))
+                .text_color(crate::fluent::text())
+                .children(text.lines().map(|line| div().child(if line.is_empty() { " ".to_string() } else { line.to_string() }).into_any_element())),
+        )
+        .child(close_row(cx))
+        .into_any_element()
+}
+
 // ------------------------------------------------------------------ 页眉页脚
 
 /// 页眉和页脚 (7.10): 文字 + 位置 + 页码 + 首页不同.

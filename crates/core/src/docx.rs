@@ -1577,9 +1577,39 @@ fn paragraph_format_properties(format: &crate::model::ParagraphFormat) -> String
     p
 }
 
-/// `<w:r>` text with `\t` → `<w:tab/>` and `\n` → `<w:br/>`.
+/// One visible `«字段»` as a real Word MERGEFIELD complex field. The cached
+/// result is the same visible token, so the document still reads correctly in
+/// Word before the recipient data is attached there.
+fn merge_field_run(rpr: &str, name: &str) -> String {
+    let instr = crate::mailmerge::word_instruction(name);
+    let cached = crate::mailmerge::display(name);
+    format!(
+        "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r>{rpr}<w:instrText xml:space=\"preserve\"> {} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r>{rpr}<w:t xml:space=\"preserve\">{}</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>",
+        xml(&instr),
+        xml(&cached),
+    )
+}
+
+/// `<w:r>` text with `\t` → `<w:tab/>`, `\n` → `<w:br/>` and visible mail
+/// merge tokens exported as real MERGEFIELD fields.
 fn run_text(rpr: &str, s: &str) -> String {
-    run_text_el(rpr, s, "w:t")
+    let fields = crate::mailmerge::field_ranges(s);
+    if fields.is_empty() {
+        return run_text_el(rpr, s, "w:t");
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    for (range, name) in fields {
+        if range.start > at {
+            out.push_str(&run_text_el(rpr, &s[at..range.start], "w:t"));
+        }
+        out.push_str(&merge_field_run(rpr, &name));
+        at = range.end;
+    }
+    if at < s.len() {
+        out.push_str(&run_text_el(rpr, &s[at..], "w:t"));
+    }
+    out
 }
 
 /// Runs with text in `el` (`w:t` or `w:delText` for w:del content).

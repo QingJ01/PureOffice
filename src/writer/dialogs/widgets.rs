@@ -47,6 +47,8 @@ pub(super) fn render_host(d: &mut Dialogs, window: &mut Window, cx: &mut Context
         Dialog::TocLevel(t) => panels::render_toc_level(d, t, cx),
         Dialog::About(a) => panels::render_about(d, a, cx),
         Dialog::FromTemplate(t) => panels::render_template(d, t, cx),
+        Dialog::MergeField(m) => forms::render_merge_field(d, m, cx),
+        Dialog::MergePreview(m) => forms::render_merge_preview(d, m, cx),
         Dialog::TableGrid => unreachable!(),
     };
     // The veil catches outside clicks (cancel) and carries the dialog keys
