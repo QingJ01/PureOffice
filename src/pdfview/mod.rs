@@ -685,7 +685,8 @@ impl PdfView {
             return;
         }
         let generation=self.generation;
-        let task = cx.background_executor().spawn(async move { if key==THUMB_KEY {pdf.render(ix,scale)} else {pdf.render_editor(ix, scale)} });
+        let preview=self.preview;
+        let task = cx.background_executor().spawn(async move { if key==THUMB_KEY||preview {pdf.render(ix,scale)} else {pdf.render_editor(ix, scale)} });
         cx.spawn_in(window, async move |this, cx| {
             let bm = task.await;
             this.update(cx, |v, cx| {
@@ -775,7 +776,7 @@ impl DocView for PdfView {
                     .collect()
             })
             .unwrap_or_default();
-        let forms=pdf.as_ref().map(forms::collect).unwrap_or_default();
+        let forms=if preview {HashMap::new()} else {pdf.as_ref().map(forms::collect).unwrap_or_default()};
         let order = pdf.as_ref().map(|p| (0..p.len()).collect()).unwrap_or_default();
         let changed=matches!(open,DocOpen::Backup(..));
         let saved_pdf=(!changed).then(||pdf.clone()).flatten();
