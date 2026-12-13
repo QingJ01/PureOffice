@@ -132,7 +132,8 @@ impl PdfView {
                 .overflow_hidden().bg(gpui::white()).border_1().border_color(if active {accent} else {fluent::stroke()})
                 .rounded(px(2.)).text_size(px((h*z*0.55).clamp(9.,14.))).text_color(fluent::text());
             let el=match &f.kind {
-                FormKind::Text {..}|FormKind::Choice {..} if active=>base.child(div().size_full().child(self.form_input.clone())).into_any_element(),
+                FormKind::Text {..}|FormKind::Choice {..} if active=>base.child(div().size_full().child(self.form_input.clone()))
+                    .on_mouse_down(MouseButton::Left,cx.listener(|_,_,_,cx|cx.stop_propagation())).into_any_element(),
                 FormKind::Text {password,..}=>{
                     let text=match &f.value {FormValue::Text(v) if *password=>"•".repeat(v.chars().count()),FormValue::Text(v)=>v.clone(),_=>String::new()};
                     base.px(px(3.)).flex().items_center().cursor_text().child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(text))
