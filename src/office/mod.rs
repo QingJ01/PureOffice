@@ -83,7 +83,6 @@ actions!(
         ShowAll,
         Minimize,
         ZoomWindow,
-        ToggleFullScreen,
         CloseWindow,
         About,
         /// 帮助菜单: 欢迎页（首页）.
@@ -188,7 +187,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action(tr("实际大小", "Actual Size"), ZoomReset),
                 MenuItem::action(tr("页宽", "Page Width"), ZoomPageWidth),
                 MenuItem::separator(),
-                MenuItem::action(tr("进入 / 退出全屏幕", "Enter / Exit Full Screen"), ToggleFullScreen),
+                MenuItem::action(tr("进入 / 退出全屏幕", "Enter / Exit Full Screen"), crate::app::ToggleFullScreen),
             ],
         },
         Menu {
@@ -236,9 +235,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Office")),
         KeyBinding::new("ctrl-tab", NextTab, Some("Office")),
     ]);
-    // app::bind_keys has the same key for the legacy Workspace action; this is the Office shell action.
-    #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([KeyBinding::new("f11", ToggleFullScreen, Some("Office"))]);
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -2248,7 +2244,7 @@ impl OfficeWindow {
             .on_action(cx.listener(|w, _: &ShowHome, _, cx| w.show_home(cx)))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
-            .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
+            .on_action(|_: &crate::app::ToggleFullScreen, window, _| window.toggle_fullscreen())
             .on_action(cx.listener(|w, _: &About, _, cx| {
                 w.about = true;
                 cx.notify();
