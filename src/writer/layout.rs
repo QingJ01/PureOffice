@@ -238,10 +238,16 @@ pub fn para_lines(text: &str, style: &RunStyle, width: f32) -> Vec<Line> {
             start = cut + usize::from(cut < text.len() && text.as_bytes().get(cut) == Some(&b' '));
             used = 0.;
             last_break = None;
-            // Re-measure what is now the head of the new line.
-            for ch in text[start..i].chars() {
-                used += char_w(ch, style.size);
+            // Re-measure what is now the head of the new line. When the
+            // break is the current space itself, there is no head yet.
+            if start <= i {
+                for ch in text[start..i].chars() {
+                    used += char_w(ch, style.size);
+                }
             }
+        }
+        if i < start {
+            continue;
         }
         if c == ' ' {
             last_break = Some(i + 1);
@@ -1129,6 +1135,16 @@ mod tests {
             let w: f32 = text[l.start..l.end].chars().map(|c| char_w(c, style.size)).sum();
             assert!(w <= 200. + style.size, "line too wide: {w}");
         }
+    }
+
+    #[test]
+    fn para_lines_breaking_on_a_second_space_does_not_slice_backwards() {
+        let style = run_style(&BlockKind::Text, 0);
+        let text = "aaa  bb";
+        let lines = para_lines(text, &style, 1.);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|line| line.start <= line.end && line.end <= text.len()));
+        assert_eq!(lines.last().unwrap().end, text.len());
     }
 
     #[test]

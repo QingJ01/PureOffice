@@ -1949,6 +1949,37 @@ mod tests {
         check_xml(&parts);
     }
 
+    #[test]
+    fn own_heading_style_spacing_is_not_reimported_as_a_paragraph_override() {
+        let doc = Document {
+            blocks: vec![
+                Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("章")),
+                Block::new(BlockKind::Heading { level: 2, seq_auto: false }, RichText::plain("节")),
+                Block::text("正文"),
+            ],
+            ..Default::default()
+        };
+        let imported = import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(imported.doc.blocks.len(), 3);
+        assert!(imported.doc.blocks.iter().all(|block| block.para.line_spacing == 0. && block.para.absolute_line_spacing.is_none()));
+
+        let mut spaced = Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("自定义"));
+        spaced.para.line_spacing = 1.25;
+        let doc = Document { blocks: vec![spaced], ..Default::default() };
+        let imported = import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(imported.doc.blocks[0].para.line_spacing, 1.25);
+    }
+
+    #[test]
+    fn whitespace_only_table_cell_paragraphs_roundtrip() {
+        let whitespace = TableCell { blocks: vec![Block::text("内容"), Block::text("       ")], ..TableCell::empty() };
+        let table = Table { column_grid: None, column_revisions: vec![None], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![whitespace]] };
+        let doc = Document { blocks: vec![Block::new(BlockKind::Table(table), RichText::default())], ..Default::default() };
+        let imported = import(&export(&doc, &Options::default()).bytes, &ImportOptions::default()).unwrap();
+        let BlockKind::Table(table) = &imported.doc.blocks[0].kind else { panic!("table missing") };
+        assert_eq!(table.rows[0][0].blocks.iter().map(|block| block.text.text.as_str()).collect::<Vec<_>>(), ["内容", "       "]);
+    }
+
     /// 批注: anchored runs become commentRangeStart/End + commentReference and
     /// word/comments.xml ships only when the document has comments.
     #[test]

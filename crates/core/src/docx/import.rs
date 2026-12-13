@@ -1420,6 +1420,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     let part = |kind: &str, fallback: &str| rel_of(kind).unwrap_or_else(|| fallback.into());
     let styles_name = part("styles", "word/styles.xml");
     let styles_xml = read(&z, &styles_name).unwrap_or_default();
+    let own_styles = styles_xml == super::STYLES;
     let numbering_name = part("numbering", "word/numbering.xml");
     let numbering_xml = read(&z, &numbering_name).unwrap_or_default();
     let rels_xml = read(&z, &pureoffice_opc::rels_name(&main)).unwrap_or_default();
@@ -1469,6 +1470,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         counters_seen: FxHashMap::default(),
         warnings: vec![],
         missing: 0,
+        own_styles,
         opts: &semantic_opts,
     };
     validate_field_revision_associations(&document, &main)?;
@@ -1526,6 +1528,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         counters_seen: FxHashMap::default(),
         warnings: vec![],
         missing: 0,
+        own_styles,
         opts,
     };
     let body_nodes = document.iter().find_map(|n| n.el()).and_then(|d| d.el("w:body")).map(|body| body.children.as_slice()).unwrap_or(&[]);
@@ -2939,6 +2942,9 @@ struct Imp<'a> {
     counters_seen: FxHashMap<u32, [bool; 9]>,
     warnings: Vec<String>,
     missing: usize,
+    /// The exact styles part written by this exporter: its heading line
+    /// spacing serializes the block style, so it is not a paragraph override.
+    own_styles: bool,
     opts: &'a ImportOptions<'a>,
 }
 
@@ -2971,8 +2977,10 @@ impl Imp<'_> {
     fn inherited_line_spacing(&self, style: Option<&str>) -> Option<crate::model::Paragraph> {
         let mut id = style.map(str::to_owned).or_else(|| self.styles.iter().find(|(_, s)| s.default).map(|(id, _)| id.clone()));
         for _ in 0..self.styles.len() {
-            let Some(current) = id.take().and_then(|id| self.styles.get(&id)) else { break };
-            if let Some(spacing) = current.line_spacing { return Some(spacing); }
+            let Some(current_id) = id.take() else { break };
+            let Some(current) = self.styles.get(&current_id) else { break };
+            let builtin_heading = self.own_styles && current_id.strip_prefix("Heading").is_some_and(|level| level.len() == 1 && level.bytes().all(|level| level.is_ascii_digit()));
+            if !builtin_heading && let Some(spacing) = current.line_spacing { return Some(spacing); }
             id = current.based_on.clone();
         }
         self.styles.get("").and_then(|s| s.line_spacing).filter(|p| p.absolute_line_spacing.is_some())
@@ -3642,7 +3650,7 @@ impl Imp<'_> {
             }
         }
         let mut blocks = assemble(self, items).blocks;
-        while blocks.last().is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.text.trim().is_empty() && b.children.is_empty()
+        while blocks.last().is_some_and(|b| matches!(b.kind, BlockKind::Text) && b.text.text.is_empty() && b.children.is_empty()
             && !b.text.spans().any(|(_, marks)| marks.tracked.is_some() || marks.format_revision.is_some())
             && b.paragraph_format_revision.is_none() && b.paragraph_mark.is_none()) {
             if blocks.len() > 1 && blocks[blocks.len() - 2].paragraph_mark.is_some() { break; }
