@@ -34,8 +34,11 @@ const SLIDE_CT: &str = "application/vnd.openxmlformats-officedocument.presentati
 const CHART_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 const CHART_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const DIAGRAM_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+const MEDIA_REL: &str = "http://schemas.microsoft.com/office/2007/relationships/media";
 
 pub type Rgb = u32;
+
+pub use animation::MediaTiming;
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Align {
@@ -170,6 +173,45 @@ pub enum Kind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind { Audio, Video }
+
+/// A slide audio/video object. `target` is the media part (or the external
+/// target for linked media); `file_rid` is the `a:audioFile`/`a:videoFile`
+/// relationship and `media_rid` the PowerPoint 2010 media relationship.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Media {
+    pub kind: MediaKind,
+    pub target: String,
+    pub embedded: bool,
+    pub file_rid: String,
+    pub media_rid: Option<String>,
+    pub mime: Option<String>,
+}
+
+impl Media {
+    pub fn bytes<'a>(&self, pkg: &'a Package) -> Option<&'a [u8]> {
+        self.embedded.then(|| pkg.get(&self.target)).flatten()
+    }
+}
+
+/// A simple poster frame for newly inserted media. PowerPoint and PureOffice
+/// both draw media as pictures; the playback affordance is layered in the UI.
+pub fn media_poster_png(kind: MediaKind) -> Vec<u8> {
+    let (w,h)=match kind { MediaKind::Video=>(160,90), MediaKind::Audio=>(96,96) };
+    let mut img=image::RgbaImage::new(w,h);
+    for y in 0..h { for x in 0..w {
+        let edge=x<2||y<2||x+2>=w||y+2>=h;
+        let (cx,cy,tw,th)=(w as i32/2,h as i32/2,w as i32/3,h as i32/2);
+        let dx=x as i32-(cx-tw/2);let dy=(y as i32-cy).abs();
+        let play=dx>=0&&dx<=tw&&dy<=th/2-dx*th/(2*tw.max(1));
+        img.put_pixel(x,y,image::Rgba(if edge {[0x7A,0x86,0x95,255]} else if play {[255,255,255,255]} else {[0x24,0x2B,0x35,255]}));
+    }}
+    let mut out=std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).write_to(&mut out,image::ImageFormat::Png).expect("generated PNG");
+    out.into_inner()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectorRefs {
     pub start_id:u32,
     pub start_site:u32,
@@ -294,6 +336,8 @@ pub struct Shape {
     pub diagram_parts: Option<DiagramParts>,
     /// Picture made here: its relationship id in the slide's rels.
     pub embed: Option<String>,
+    /// Audio/video represented as a media picture.
+    pub media: Option<Media>,
     pub table: Vec<Vec<TextBody>>,
     /// Column widths in EMU (`a:gridCol/@w`); empty = evenly divided.
     pub table_cols: Vec<i64>,
@@ -310,7 +354,7 @@ pub struct Shape {
 
 impl Shape {
     pub fn new(id: u32, name: &str, geom: &str, (x, y, w, h): (i64, i64, i64, i64)) -> Shape {
-        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, connector_refs:None,text: None,text_margins:DEFAULT_TEXT_MARGINS,text_margins_explicit:false, ph: None, image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
+        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, connector_refs:None,text: None,text_margins:DEFAULT_TEXT_MARGINS,text_margins_explicit:false, ph: None, image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, media: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
     }
 
     /// Moves or resizes the frame; a group's children (absolute coordinates) follow it.
@@ -759,7 +803,7 @@ impl Presentation {
         for rel in &mut rels { if !rel.external && let Some(target)=copies.get(&rel.target) {rel.target=target.clone();} }
         self.pkg.set_rels(&part, &rels.into_iter().filter(|r| r.short_kind() != "notesSlide").collect::<Vec<_>>());
         let mut copy = s;
-        if copy.animations.editable()&&!copy.animations.effects.is_empty() {
+        if copy.animations.editable()&&(!copy.animations.effects.is_empty()||!copy.animations.media.is_empty()) {
             fn collect(shapes:&[Shape],ids:&mut Vec<u32>) {for s in shapes {ids.push(s.id);if s.diagram_parts.is_none(){collect(&s.children,ids);}}}
             let mut ids=vec![];collect(&copy.shapes,&mut ids);
             let base=ids.iter().copied().max().unwrap_or(1).saturating_add(1);
@@ -769,6 +813,7 @@ impl Presentation {
                     if let Some(refs)=&mut s.connector_refs{refs.start_id=map.get(&refs.start_id).copied().unwrap_or(refs.start_id);refs.end_id=map.get(&refs.end_id).copied().unwrap_or(refs.end_id);}s.raw=animation::remap_xml(&s.raw,map);if s.diagram_parts.is_none(){change(&mut s.children,map);}}}
                 change(&mut copy.shapes,&map);copy.src=animation::remap_xml(&copy.src,&map);
                 for a in &mut copy.animations.effects {a.shape=map[&a.shape];}
+                copy.animations.media.retain(|m|map.contains_key(&m.shape));for m in &mut copy.animations.media {m.shape=map[&m.shape];}
                 copy.animations.dirty=true;copy.dirty=true;
             }
         }
@@ -798,6 +843,40 @@ impl Presentation {
         rels.push(Rel { id: id.clone(), kind: format!("{REL}/image"), target: part.clone(), external: false });
         self.pkg.set_rels(&sp, &rels);
         (part, id)
+    }
+
+    /// Add an embedded audio/video part for slide `ix`; returns its model.
+    pub fn add_media(&mut self, ix: usize, bytes: Vec<u8>, ext: &str, kind: MediaKind) -> Media {
+        let ext = ext.to_ascii_lowercase();
+        let ct = match (kind, ext.as_str()) {
+            (MediaKind::Video,"mp4") => "video/mp4",
+            (MediaKind::Video,"mov") => "video/quicktime",
+            (MediaKind::Video,"m4v") => "video/x-m4v",
+            (MediaKind::Video,"avi") => "video/avi",
+            (MediaKind::Video,"mpg" | "mpeg") => "video/mpeg",
+            (MediaKind::Video,"wmv") => "video/x-ms-wmv",
+            (MediaKind::Video,"webm") => "video/webm",
+            (MediaKind::Video,"mkv") => "video/x-matroska",
+            (MediaKind::Audio,"mp3") => "audio/mpeg",
+            (MediaKind::Audio,"m4a") => "audio/mp4",
+            (MediaKind::Audio,"wav") => "audio/wav",
+            (MediaKind::Audio,"aac") => "audio/aac",
+            (MediaKind::Audio,"flac") => "audio/flac",
+            (MediaKind::Audio,"ogg" | "opus") => "audio/ogg",
+            (MediaKind::Audio,"wma") => "audio/x-ms-wma",
+            (MediaKind::Audio,_) => "application/octet-stream",
+            (MediaKind::Video,_) => "application/octet-stream",
+        };
+        let part = self.pkg.free_name("ppt/media", "media", &ext);
+        self.pkg.put(&part, bytes, Some(ct));
+        let sp = self.slides[ix].part.clone();
+        let mut rels = self.pkg.rels(&sp);
+        let media_rid = next_rel_id(&rels);
+        rels.push(Rel { id: media_rid.clone(), kind: MEDIA_REL.into(), target: part.clone(), external: false });
+        let file_rid = next_rel_id(&rels);
+        rels.push(Rel { id: file_rid.clone(), kind: format!("{REL}/{}", if kind == MediaKind::Video { "video" } else { "audio" }), target: part.clone(), external: false });
+        self.pkg.set_rels(&sp, &rels);
+        Media { kind, target: part, embedded: true, file_rid, media_rid: Some(media_rid), mime: Some(ct.into()) }
     }
 
     /// Insert an editable native chart on slide `ix`; returns its shape id.
@@ -838,6 +917,22 @@ impl Presentation {
         self.slides[ix].shapes.push(shape);
         self.slides[ix].dirty = true;
         Ok(id)
+    }
+
+    /// Drop slide-local media relationships after its shape was removed, and
+    /// remove the embedded part once no slide relationship uses it anymore.
+    pub fn drop_media(&mut self, ix: usize, media: &Media) {
+        fn uses(shapes:&[Shape],rid:&str)->bool {shapes.iter().any(|s|s.media.as_ref().is_some_and(|m|m.file_rid==rid||m.media_rid.as_deref()==Some(rid))||uses(&s.children,rid))}
+        let Some(slide)=self.slides.get(ix) else {return;};
+        let mut rels=self.pkg.rels(&slide.part);
+        let before=rels.len();
+        for rid in std::iter::once(&media.file_rid).chain(media.media_rid.iter()) {
+            if !uses(&slide.shapes,rid) {rels.retain(|r|r.id!=*rid);}
+        }
+        if rels.len()!=before {self.pkg.set_rels(&slide.part,&rels);}
+        if media.embedded&&!self.slides.iter().any(|s|self.pkg.rels(&s.part).iter().any(|r|!r.external&&r.target==media.target)) {
+            self.pkg.remove(&media.target);
+        }
     }
 
     pub fn remove_chart(&mut self, ix: usize, id: u32) -> bool {
@@ -933,10 +1028,23 @@ impl Presentation {
         fn propagate(shape:&mut Shape)->Result<bool,String>{let mut dirty=shape.dirty;for child in &mut shape.children{dirty|=propagate(child)?;}if dirty&&shape.kind==Kind::Group&&shape.diagram_parts.is_none(){if shape.raw.is_empty(){shape.dirty=true;}else{shape.invalidate_group_xml()?;}}Ok(dirty)}
         let mut slides=self.slides.clone();for slide in &mut slides{for shape in &mut slide.shapes{propagate(shape)?;}}self.slides=slides;
         let chart_writes=self.validate_chart_models()?;
-        fn validate_native(pkg:&Package,candidate:&mut Package,shapes:&[Shape])->Result<(),String>{
+        fn validate_native(pkg:&Package,candidate:&mut Package,slide_part:&str,shapes:&[Shape])->Result<(),String>{
             let mut pending:Vec<_>=shapes.iter().collect();
             while let Some(shape)=pending.pop(){
                 if shape.dirty&&shape.kind==Kind::Group&&shape.diagram_parts.is_none()&&!shape.raw.is_empty(){group_children_xml(shape)?;}
+                if let Some(media)=&shape.media {
+                    if shape.kind!=Kind::Picture{return Err("Media metadata is attached to a non-picture shape".into());}
+                    let file_rel=pkg.target(slide_part,&media.file_rid).ok_or_else(||"Slide media file relationship is missing".to_string())?;
+                    let expected=match media.kind {MediaKind::Video=>"video",MediaKind::Audio=>"audio"};
+                    if file_rel.short_kind()!=expected{return Err("Slide media file relationship has the wrong type".into());}
+                    if media.embedded {
+                        let playback_rel=media.media_rid.as_ref().map(|rid|pkg.target(slide_part,rid).ok_or_else(||"Slide media playback relationship is missing".to_string())).transpose()?;
+                        if let Some(rel)=&playback_rel && (rel.external||rel.kind!=MEDIA_REL){return Err("Slide media playback relationship does not match its media part".into());}
+                        let file_matches=!file_rel.external&&file_rel.target==media.target;
+                        let playback_matches=playback_rel.as_ref().is_some_and(|rel|!rel.external&&rel.target==media.target);
+                        if !(file_matches||playback_matches)||!pkg.has(&media.target){return Err("Embedded slide media part or relationship is missing".into());}
+                    }
+                }
                 if shape.kind==Kind::SmartArt&&shape.smart_art.is_none(){return Err("Native SmartArt is missing its model".into());}
                 if let Some(art)=&shape.smart_art{if shape.kind!=Kind::SmartArt{return Err("SmartArt model is attached to a non-SmartArt shape".into());}art.validate()?;let parts=shape.diagram_parts.as_ref().ok_or_else(||"Native SmartArt is missing its diagram parts".to_string())?;if !smartart_ooxml::valid_parts(pkg,parts){return Err("Native SmartArt diagram parts are invalid or incomplete".into());}let existing=smartart_ooxml::model(pkg,parts).ok_or_else(||"Native SmartArt diagram parts are invalid or incomplete".to_string())?;if existing!=*art{smartart_ooxml::prepare_write(candidate,parts,art,shape.w,shape.h)?;}}
                 pending.extend(shape.children.iter());
@@ -944,7 +1052,7 @@ impl Presentation {
             Ok(())
         }
         fn validate_native_candidate(pkg:&Package,shapes:&[Shape])->Result<(),String>{let mut pending:Vec<_>=shapes.iter().collect();while let Some(shape)=pending.pop(){if let Some(art)=&shape.smart_art{let parts=shape.diagram_parts.as_ref().ok_or_else(||"Native SmartArt is missing its diagram parts".to_string())?;if smartart_ooxml::model(pkg,parts).as_ref()!=Some(art){return Err("Native SmartArt candidate parts do not match their models".into());}}pending.extend(shape.children.iter());}Ok(())}
-        let mut native_candidate=self.pkg.clone();for slide in &self.slides{validate_native(&self.pkg,&mut native_candidate,&slide.shapes)?;}
+        let mut native_candidate=self.pkg.clone();for slide in &self.slides{validate_native(&self.pkg,&mut native_candidate,&slide.part,&slide.shapes)?;}
         for slide in &self.slides{validate_native_candidate(&native_candidate,&slide.shapes)?;}
         fn prepare(shapes: &[Shape], seen: &mut HashSet<String>, writes: &mut Vec<(String,Vec<u8>,String,Vec<u8>)>) -> Result<(),String> {
             for shape in shapes {
@@ -1393,6 +1501,31 @@ fn read_shadow(sppr: Option<&El>, theme: &Theme) -> Option<ShadowSpec> {
     })
 }
 
+fn read_media(nvpr: Option<&El>, ctx: &Ctx) -> Option<Media> {
+    let nvpr = nvpr?;
+    let (kind, node) = if let Some(n) = nvpr.el("videoFile") {
+        (MediaKind::Video, n)
+    } else {
+        let n = nvpr.el("audioFile").or_else(|| nvpr.el("wavAudioFile"))?;
+        (MediaKind::Audio, n)
+    };
+    let file_rid = node.attr("link").or_else(|| node.attr("embed"))?.to_string();
+    let p14 = nvpr.find("media");
+    let media_rid = p14.and_then(|m| m.attr("embed").or_else(|| m.attr("link"))).map(str::to_string);
+    let rel = |id: Option<&str>| id.and_then(|id| ctx.rels.iter().find(|r| r.id == id));
+    let file_rel = rel(Some(&file_rid));
+    let media_rel = rel(media_rid.as_deref());
+    let chosen = file_rel.filter(|r| !r.external).or(media_rel.filter(|r| !r.external)).or(file_rel).or(media_rel)?;
+    Some(Media {
+        kind,
+        target: chosen.target.clone(),
+        embedded: !chosen.external,
+        file_rid,
+        media_rid,
+        mime: node.attr("contentType").map(str::to_string).or_else(|| (!chosen.external).then(|| ctx.pkg.content_type(&chosen.target).map(str::to_string)).flatten()),
+    })
+}
+
 fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
     let raw = src.get(e.span.0..e.span.1).unwrap_or("").to_string();
     let nv = e.kids.iter().find(|k| k.local().starts_with("nv"));
@@ -1420,7 +1553,7 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
     let fill_grad=read_grad(sppr,ctx.theme);let shadow=read_shadow(sppr,ctx.theme);
     let connector_refs=e.path(&["nvCxnSpPr","cNvCxnSpPr"]).and_then(|cxn|Some(ConnectorRefs {start_id:cxn.el("stCxn")?.int("id")?.try_into().ok()?,start_site:cxn.el("stCxn")?.int("idx").unwrap_or(0).try_into().ok()?,end_id:cxn.el("endCxn")?.int("id")?.try_into().ok()?,end_site:cxn.el("endCxn")?.int("idx").unwrap_or(0).try_into().ok()?}));
     let margins_body=e.el("txBody").and_then(|body|body.el("bodyPr"));let text_margins=margins_body.map(|body|[body.int("lIns").unwrap_or(DEFAULT_TEXT_MARGINS[0]),body.int("tIns").unwrap_or(DEFAULT_TEXT_MARGINS[1]),body.int("rIns").unwrap_or(DEFAULT_TEXT_MARGINS[2]),body.int("bIns").unwrap_or(DEFAULT_TEXT_MARGINS[3])]).unwrap_or(DEFAULT_TEXT_MARGINS);let text_margins_explicit=margins_body.is_some_and(|body|["lIns","tIns","rIns","bIns"].iter().any(|name|body.attr(name).is_some()));
-    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, original_gradient:fill_grad.clone(),original_shadow:shadow,shadow_changed:false,fill_grad,shadow,path: None, freeform: None, line, arrow,connector_refs,text: None,text_margins,text_margins_explicit, ph: ph.clone(), image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![],table_rows:vec![],table_cells:vec![],table_losses:vec![], children: vec![], raw, dirty: false, restyled: false };
+    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, original_gradient:fill_grad.clone(),original_shadow:shadow,shadow_changed:false,fill_grad,shadow,path: None, freeform: None, line, arrow,connector_refs,text: None,text_margins,text_margins_explicit, ph: ph.clone(), image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, media: None, table: vec![], table_cols: vec![],table_rows:vec![],table_cells:vec![],table_losses:vec![], children: vec![], raw, dirty: false, restyled: false };
     match e.local() {
         "sp" | "cxnSp" => {
             s.text = e.el("txBody").map(|t| read_text(t, ctx, ph.as_ref().map(|(a, b)| (a.as_str(), *b)), style_text));
@@ -1433,6 +1566,7 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
             s.kind = Kind::Picture;
             let rid = e.find("blip").and_then(|b| b.attr("r:embed"));
             s.image = rid.and_then(|r| ctx.rels.iter().find(|x| x.id == r)).map(|r| r.target.clone());
+            s.media = read_media(e.path(&["nvPicPr", "nvPr"]), ctx);
         }
         "graphicFrame" => {
             if let Some(tbl) = e.find("tbl") {
@@ -1728,6 +1862,24 @@ fn group_children_xml(s:&Shape)->Result<String,String>{
     edits.sort_by_key(|(span,_)|*span);let mut out=String::new();let mut pos=0;for ((a,b),xml) in edits{out.push_str(&s.raw[pos..a]);out.push_str(&xml);pos=b;}out.push_str(&s.raw[pos..]);Ok(out)
 }
 
+fn media_pic_xml(s: &Shape, media: &Media) -> String {
+    let file = match media.kind { MediaKind::Video => "videoFile", MediaKind::Audio => "audioFile" };
+    let ext = media.media_rid.as_ref().map(|rid| format!(
+        r#"<p:extLst><p:ext uri="{{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}}"><p14:media xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main" r:embed="{}"/></p:ext></p:extLst>"#,
+        esc(rid)
+    )).unwrap_or_default();
+    format!(
+        r#"<p:pic><p:nvPicPr><p:cNvPr id="{}" name="{}"><a:hlinkClick r:id="" action="ppaction://media"/></p:cNvPr><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr><a:{} r:link="{}"/>{}</p:nvPr></p:nvPicPr><p:blipFill><a:blip r:embed="{}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#,
+        s.id,
+        esc(&s.name),
+        file,
+        esc(&media.file_rid),
+        ext,
+        esc(s.embed.as_deref().unwrap_or("")),
+        xfrm_xml(s)
+    )
+}
+
 /// A shape's XML: the original when untouched; otherwise the original with
 /// its frame and text replaced, or a fresh element for new shapes.
 fn shape_xml(s: &Shape) -> String {
@@ -1810,13 +1962,17 @@ fn shape_xml(s: &Shape) -> String {
             esc(s.embed.as_deref().unwrap_or(""))
         ),
         Kind::SmartArt => smartart_ooxml::frame_xml(s, s.diagram_parts.as_ref().expect("native SmartArt has diagram parts")),
-        Kind::Picture => format!(
-            r#"<p:pic><p:nvPicPr><p:cNvPr id="{}" name="{}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="{}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#,
-            s.id,
-            esc(&s.name),
-            esc(s.embed.as_deref().unwrap_or("")),
-            xfrm_xml(s)
-        ),
+        Kind::Picture => if let Some(media)=&s.media {
+            media_pic_xml(s,media)
+        } else {
+            format!(
+                r#"<p:pic><p:nvPicPr><p:cNvPr id="{}" name="{}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="{}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#,
+                s.id,
+                esc(&s.name),
+                esc(s.embed.as_deref().unwrap_or("")),
+                xfrm_xml(s)
+            )
+        },
         _ => {
             let tx = if s.name.starts_with("TextBox") { r#" txBox="1""# } else { "" };
             let text = s.text.as_ref().map(|t| txbody_xml_margins(t, "p:txBody",s.text_margins,s.text_margins_explicit||s.text_margins!=DEFAULT_TEXT_MARGINS)).unwrap_or_default();

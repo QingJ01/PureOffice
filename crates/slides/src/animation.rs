@@ -1,4 +1,4 @@
-use crate::{Direction,Shape,xml::{El,parse}};
+use crate::{Direction,MediaKind,Shape,xml::{El,parse}};
 use std::collections::{HashMap,HashSet};
 
 const LEGACY_WARNING_URI:&str="urn:pureoffice:legacy-animation-warnings";
@@ -117,9 +117,24 @@ pub struct Animation {
 impl Animation {
     pub fn new(shape:u32,effect:Effect,exit:bool) -> Self {Self {shape,effect,exit,direction:Direction::Left,trigger:Trigger::Click,duration_ms:500,delay_ms:0}}
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct MediaTiming {
+    pub shape:u32,
+    pub kind:MediaKind,
+    pub volume:u32,
+    pub mute:bool,
+    pub num_slides:u32,
+    pub show_when_stopped:bool,
+    pub full_screen:bool,
+}
+impl MediaTiming {
+    pub fn new(shape:u32,kind:MediaKind)->Self {Self {shape,kind,volume:80000,mute:false,num_slides:1,show_when_stopped:true,full_screen:false}}
+}
 #[derive(Clone,Debug,Default,PartialEq)]
 pub struct Animations {
     pub effects:Vec<Animation>,
+    /// Click-to-play audio/video nodes kept editable beside object animations.
+    pub media:Vec<MediaTiming>,
     pub warnings:Vec<String>,
     pub dirty:bool,
 }
@@ -136,7 +151,7 @@ impl Animations {
     pub fn replace(&mut self,effects:Vec<Animation>,shapes:&[Shape]) -> Result<(),String> {self.validate(&effects,shapes)?;if effects!=self.effects {self.effects=effects;self.dirty=true;}Ok(())}
     pub fn reconcile(&mut self,shapes:&[Shape]) {
         if !self.editable() {return;}
-        let mut known=HashSet::new();ids(shapes,&mut known);let before=self.effects.len();self.effects.retain(|a|known.contains(&a.shape));self.dirty|=before!=self.effects.len();
+        let mut known=HashSet::new();ids(shapes,&mut known);let before=(self.effects.len(),self.media.len());self.effects.retain(|a|known.contains(&a.shape));self.media.retain(|m|known.contains(&m.shape));self.dirty|=before!=(self.effects.len(),self.media.len());
     }
     pub fn schedule(&self) -> Vec<Scheduled> {
         let mut out=vec![];let (mut build,mut start,mut end)=(0,0u64,0u64);
@@ -186,6 +201,32 @@ fn walk<'a>(e:&'a El,out:&mut Vec<&'a El>)->bool {
     true
 }
 fn number(e:&El,key:&str)->Option<u32> {e.attr(key)?.parse().ok()}
+fn truth(v:Option<&str>)->bool {matches!(v,Some("1"|"true"|"on"))}
+fn boolean(v:&str)->Option<bool> {match v {"1"|"true"=>Some(true),"0"|"false"=>Some(false),_=>None}}
+fn media_node(e:&El)->Option<MediaTiming> {
+    let kind=match e.local() {"video"=>MediaKind::Video,"audio"=>MediaKind::Audio,_=>return None};
+    if e.kids.len()!=1||e.attrs.iter().any(|(k,_)|k!="fullScrn") {return None;}
+    let full_screen=kind==MediaKind::Video&&truth(e.attr("fullScrn"));
+    let media=e.el("cMediaNode")?;
+    if media.kids.len()!=2||media.els("cTn").count()!=1||media.els("tgtEl").count()!=1||media.attrs.iter().any(|(k,_)|!matches!(k.as_str(),"vol"|"mute"|"numSld"|"showWhenStopped")) {return None;}
+    let volume=match media.attr("vol") {Some(v)=>v.parse().ok()?,None=>80000};
+    let mute=media.attr("mute").map(boolean).unwrap_or(Some(false))?;
+    let num_slides=match media.attr("numSld") {Some(v)=>v.parse().ok()?,None=>1};
+    let show_when_stopped=media.attr("showWhenStopped").map(boolean).unwrap_or(Some(true))?;
+    if volume>100000||num_slides==0 {return None;}
+    let ctn=media.el("cTn")?;
+    if ctn.attr("id").and_then(|v|v.parse::<u32>().ok()).is_none()||ctn.attr("fill")!=Some("hold")||ctn.attr("display").is_some_and(|v|v!="0")||ctn.attr("masterRel").is_some_and(|v|v!="sameClick")||ctn.attrs.iter().any(|(k,_)|!matches!(k.as_str(),"id"|"fill"|"display"|"masterRel")) {return None;}
+    let start=ctn.el("stCondLst")?;
+    if ctn.kids.len()!=1||start.kids.len()!=1 {return None;}
+    let cond=start.kids.first()?;
+    if cond.local()!="cond"||cond.attr("delay")!=Some("indefinite")||cond.attrs.len()!=1||!cond.kids.is_empty() {return None;}
+    let target=media.el("tgtEl")?;
+    if target.kids.len()!=1 {return None;}
+    let sp=target.kids.first()?;
+    if sp.local()!="spTgt"||sp.attrs.len()!=1||!sp.kids.is_empty() {return None;}
+    let shape=number(sp,"spid")?;
+    Some(MediaTiming {shape,kind,volume,mute,num_slides,show_when_stopped,full_screen})
+}
 fn direction(n:u32)->Option<Direction> {match n {8=>Some(Direction::Left),2=>Some(Direction::Right),1=>Some(Direction::Up),4=>Some(Direction::Down),_=>None}}
 fn subtype(d:Direction)->u32 {match d {Direction::Left=>8,Direction::Right=>2,Direction::Up=>1,Direction::Down=>4}}
 fn effect_nodes<'a>(e:&'a El,offset:u64,out:&mut Vec<(&'a El,u64)>) {
@@ -195,14 +236,23 @@ fn effect_nodes<'a>(e:&'a El,offset:u64,out:&mut Vec<(&'a El,u64)>) {
 }
 pub(crate) fn read(root:&El,shapes:&[Shape])->Animations {
     let warnings=legacy_warnings(root);
-    if !warnings.is_empty() {return Animations {effects:Vec::new(),warnings,dirty:false};}
+    if !warnings.is_empty() {return Animations {effects:Vec::new(),media:Vec::new(),warnings,dirty:false};}
     let Some(timing)=root.el("timing") else {return Animations::default();};
     let mut all=vec![];let bounded=walk(timing,&mut all);let mut out=Animations::default();
     let mut warn=|s:&str|out.warnings.push(s.to_string());
     if !bounded {warn("时间树超出节点／深度预算 / Timing tree exceeds node/depth budget");return out;}
     let mut ids_seen=HashSet::new();
+    let mut media_covered=HashSet::new();
+    for e in &all {
+        if let Some(media)=media_node(e) {
+            out.media.push(media);
+            let mut descendants=vec![];walk(e,&mut descendants);
+            media_covered.extend(descendants.into_iter().map(|n|n as *const _ as usize));
+        }
+    }
     for e in &all {
         if e.local()=="cTn"&&let Some(id)=number(e,"id")&&!ids_seen.insert(id) {warn("重复的时间节点 ID / Duplicate timing node ID");}
+        if media_covered.contains(&(*e as *const El as usize)) {continue;}
         match e.local() {
             "animMotion"=>warn("运动路径 / Motion paths"),
             "audio"|"video"|"sndTgt"|"sndAc"=>warn("声音或媒体时间节点 / Sound or media timing"),
@@ -310,41 +360,55 @@ pub(crate) fn read(root:&El,shapes:&[Shape])->Animations {
         previous_id=number(e,"id");
         out.effects.push(Animation {shape,effect,exit,direction:dir,trigger,duration_ms:dur,delay_ms:delay});
     }
-    if out.effects.is_empty() {out.warnings.push("未识别的时间树 / Unrecognized timing tree".into());}
+    if out.effects.is_empty()&&out.media.is_empty() {out.warnings.push("未识别的时间树 / Unrecognized timing tree".into());}
     let mut known=HashSet::new();ids(shapes,&mut known);
-    if out.effects.iter().any(|a|!known.contains(&a.shape)||a.duration_ms>60_000||a.delay_ms>60_000) {out.warnings.push("目标无效或时间超界 / Invalid target or timing limit".into());}
+    if out.effects.iter().any(|a|!known.contains(&a.shape)||a.duration_ms>60_000||a.delay_ms>60_000)||out.media.iter().any(|m|!known.contains(&m.shape)) {out.warnings.push("目标无效或时间超界 / Invalid target or timing limit".into());}
     out.warnings.sort();out.warnings.dedup();if !out.editable() {out.effects.clear();}out
 }
 
+fn media_xml(media:&MediaTiming,index:usize)->String {
+    let tag=match media.kind {MediaKind::Video=>"video",MediaKind::Audio=>"audio"};
+    let full=if media.full_screen {r#" fullScrn="1""#} else {""};
+    let mute=if media.mute {r#" mute="1""#} else {""};
+    let slides=if media.num_slides!=1 {format!(r#" numSld="{}""#,media.num_slides)} else {String::new()};
+    let stopped=if media.show_when_stopped {""} else {r#" showWhenStopped="0""#};
+    format!(r#"<p:{tag}{full}><p:cMediaNode vol="{}"{mute}{slides}{stopped}><p:cTn id="{}" fill="hold" display="0"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="{}"/></p:tgtEl></p:cMediaNode></p:{tag}>"#,media.volume,20000+index*2,media.shape)
+}
+
 pub(crate) fn write(set:&Animations)->String {
-    if set.effects.is_empty() {return String::new();}
-    let mut xml=String::from(r#"<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>"#);
-    let schedule=set.schedule();let mut group=None;
-    for (i,a) in set.effects.iter().enumerate() {
-        if group!=Some(schedule[i].build) {
-            if group.is_some() {xml.push_str("</p:childTnLst></p:cTn></p:par>");}
-            let delay=if schedule[i].build==0 {"0"}else{"indefinite"};
-            xml.push_str(&format!(r#"<p:par><p:cTn id="{}" fill="hold"><p:stCondLst><p:cond delay="{delay}"/></p:stCondLst><p:childTnLst>"#,6000+schedule[i].build));group=Some(schedule[i].build);
+    if set.effects.is_empty()&&set.media.is_empty() {return String::new();}
+    let mut xml=String::from(r#"<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst>"#);
+    for (i,media) in set.media.iter().enumerate() {xml.push_str(&media_xml(media,i));}
+    if !set.effects.is_empty() {
+        xml.push_str(r#"<p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>"#);
+        let schedule=set.schedule();let mut group=None;
+        for (i,a) in set.effects.iter().enumerate() {
+            if group!=Some(schedule[i].build) {
+                if group.is_some() {xml.push_str("</p:childTnLst></p:cTn></p:par>");}
+                let delay=if schedule[i].build==0 {"0"}else{"indefinite"};
+                xml.push_str(&format!(r#"<p:par><p:cTn id="{}" fill="hold"><p:stCondLst><p:cond delay="{delay}"/></p:stCondLst><p:childTnLst>"#,6000+schedule[i].build));group=Some(schedule[i].build);
+            }
+            let id=10+i*10;let (preset,filter)=match a.effect {Effect::Appear=>(1,""),Effect::Fade=>(10,"fade"),Effect::Fly=>(2,""),Effect::Wipe=>(22,"wipe"),Effect::Zoom=>(23,"zoom")};
+            let class=if a.exit {"exit"}else{"entr"};let node=match a.trigger {Trigger::Click=>"clickEffect",Trigger::WithPrevious=>"withEffect",Trigger::AfterPrevious=>"afterEffect"};
+            let condition=format!(r#"<p:cond delay="{}"/>"#,schedule[i].start);
+            let sub=if matches!(a.effect,Effect::Fly|Effect::Wipe) {subtype(a.direction)}else if a.effect==Effect::Zoom {16}else{0};
+            xml.push_str(&format!(r#"<p:par><p:cTn id="{id}" presetID="{preset}" presetClass="{class}" presetSubtype="{sub}" nodeType="{node}" dur="{}" fill="hold"><p:stCondLst>{condition}</p:stCondLst><p:childTnLst>"#,a.duration_ms));
+            let target=format!(r#"<p:tgtEl><p:spTgt spid="{}"/></p:tgtEl>"#,a.shape);
+            let visibility=if a.exit&&a.effect==Effect::Appear {"hidden"}else{"visible"};
+            xml.push_str(&format!(r#"<p:set><p:cBhvr><p:cTn id="{}" dur="1" fill="hold"/>{target}<p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="{visibility}"/></p:to></p:set>"#,id+1));
+            if a.effect==Effect::Fly {
+                let (attr,off)=match a.direction {Direction::Left=>("ppt_x","-1"),Direction::Right=>("ppt_x","2"),Direction::Up=>("ppt_y","-1"),Direction::Down=>("ppt_y","2")};let base=format!("#{attr}");
+                let (from,to)=if a.exit {(base.as_str(),off)}else{(off,base.as_str())};
+                xml.push_str(&format!(r#"<p:anim calcmode="lin" valueType="num"><p:cBhvr additive="base"><p:cTn id="{}" dur="{}" fill="hold"/>{target}<p:attrNameLst><p:attrName>{attr}</p:attrName></p:attrNameLst></p:cBhvr><p:from><p:strVal val="{from}"/></p:from><p:to><p:strVal val="{to}"/></p:to></p:anim>"#,id+2,a.duration_ms));
+            } else if a.effect!=Effect::Appear {
+                let direction=match a.direction {Direction::Left=>"left",Direction::Right=>"right",Direction::Up=>"up",Direction::Down=>"down"};let filter=if a.effect==Effect::Wipe {format!("{filter}({direction})")}else if a.effect==Effect::Zoom {if a.exit {"zoom(out)"}else{"zoom(in)"}.into()}else{filter.into()};
+                xml.push_str(&format!(r#"<p:animEffect transition="{}" filter="{filter}"><p:cBhvr><p:cTn id="{}" dur="{}" fill="hold"/>{target}</p:cBhvr></p:animEffect>"#,if a.exit {"out"}else{"in"},id+2,a.duration_ms));
+            }
+            xml.push_str("</p:childTnLst></p:cTn></p:par>");
         }
-        let id=10+i*10;let (preset,filter)=match a.effect {Effect::Appear=>(1,""),Effect::Fade=>(10,"fade"),Effect::Fly=>(2,""),Effect::Wipe=>(22,"wipe"),Effect::Zoom=>(23,"zoom")};
-        let class=if a.exit {"exit"}else{"entr"};let node=match a.trigger {Trigger::Click=>"clickEffect",Trigger::WithPrevious=>"withEffect",Trigger::AfterPrevious=>"afterEffect"};
-        let condition=format!(r#"<p:cond delay="{}"/>"#,schedule[i].start);
-        let sub=if matches!(a.effect,Effect::Fly|Effect::Wipe) {subtype(a.direction)}else if a.effect==Effect::Zoom {16}else{0};
-        xml.push_str(&format!(r#"<p:par><p:cTn id="{id}" presetID="{preset}" presetClass="{class}" presetSubtype="{sub}" nodeType="{node}" dur="{}" fill="hold"><p:stCondLst>{condition}</p:stCondLst><p:childTnLst>"#,a.duration_ms));
-        let target=format!(r#"<p:tgtEl><p:spTgt spid="{}"/></p:tgtEl>"#,a.shape);
-        let visibility=if a.exit&&a.effect==Effect::Appear {"hidden"}else{"visible"};
-        xml.push_str(&format!(r#"<p:set><p:cBhvr><p:cTn id="{}" dur="1" fill="hold"/>{target}<p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="{visibility}"/></p:to></p:set>"#,id+1));
-        if a.effect==Effect::Fly {
-            let (attr,off)=match a.direction {Direction::Left=>("ppt_x","-1"),Direction::Right=>("ppt_x","2"),Direction::Up=>("ppt_y","-1"),Direction::Down=>("ppt_y","2")};let base=format!("#{attr}");
-            let (from,to)=if a.exit {(base.as_str(),off)}else{(off,base.as_str())};
-            xml.push_str(&format!(r#"<p:anim calcmode="lin" valueType="num"><p:cBhvr additive="base"><p:cTn id="{}" dur="{}" fill="hold"/>{target}<p:attrNameLst><p:attrName>{attr}</p:attrName></p:attrNameLst></p:cBhvr><p:from><p:strVal val="{from}"/></p:from><p:to><p:strVal val="{to}"/></p:to></p:anim>"#,id+2,a.duration_ms));
-        } else if a.effect!=Effect::Appear {
-            let direction=match a.direction {Direction::Left=>"left",Direction::Right=>"right",Direction::Up=>"up",Direction::Down=>"down"};let filter=if a.effect==Effect::Wipe {format!("{filter}({direction})")}else if a.effect==Effect::Zoom {if a.exit {"zoom(out)"}else{"zoom(in)"}.into()}else{filter.into()};
-            xml.push_str(&format!(r#"<p:animEffect transition="{}" filter="{filter}"><p:cBhvr><p:cTn id="{}" dur="{}" fill="hold"/>{target}</p:cBhvr></p:animEffect>"#,if a.exit {"out"}else{"in"},id+2,a.duration_ms));
-        }
-        xml.push_str("</p:childTnLst></p:cTn></p:par>");
+        xml.push_str("</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn><p:prevCondLst><p:cond evt=\"onPrev\" delay=\"0\"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt=\"onNext\" delay=\"0\"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq>");
     }
-    xml.push_str("</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn><p:prevCondLst><p:cond evt=\"onPrev\" delay=\"0\"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond evt=\"onNext\" delay=\"0\"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>");xml
+    xml.push_str("</p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>");xml
 }
 pub(crate) fn apply(xml:&mut String,set:&Animations) {
     if !set.dirty||!set.editable() {return;}

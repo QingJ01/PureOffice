@@ -62,6 +62,22 @@ impl Render for Audience {
 }
 
 impl SlidesView {
+    pub(super) fn show_media_hit(&self,i:usize,p:(f32,f32),scale:f32) -> Option<pureoffice_slides::Shape> {
+        fn walk(shapes:&[pureoffice_slides::Shape],p:(f32,f32),scale:f32)->Option<pureoffice_slides::Shape> {
+            for s in shapes.iter().rev() {
+                if s.media.is_some() {
+                    let (x,y)=super::freeform::inverse_point(s,p,scale);
+                    if (0. ..=1.).contains(&x)&&(0. ..=1.).contains(&y) {return Some(s.clone());}
+                }
+                if let Some(hit)=walk(&s.children,p,scale) {return Some(hit);}
+            }
+            None
+        }
+        walk(&self.pres.slides.get(i)?.shapes,p,scale)
+    }
+}
+
+impl SlidesView {
     pub fn start_presenter(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         if self.show.is_some()||self.gradient_pending(cx) {return;}
         self.end_edit(window,cx);if self.editing||self.pres.slides.is_empty() {return;}

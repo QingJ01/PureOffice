@@ -171,6 +171,11 @@ pub fn ribbon() -> Ribbon<SlidesView> {
         group("幻灯片", "Slides", "slide_add", vec![Ctl::Menu { cmd: C::new("sl-new2", "新建幻灯片", "New slide", "slide_add", |v, _, cx| v.new_slide(cx)), items: layouts(), big: true }]),
         group("文本", "Text", "textbox", vec![Ctl::Big(C::new("sl-textbox", "文本框", "Text box", "textbox", |v, _, cx| v.insert_shape("rect", true, cx)))]),
         group("图像", "Images", "image", vec![Ctl::Big(C::new("sl-picture", "图片", "Picture", "image", |v, w, cx| v.insert_picture(w, cx)))]),
+        group("媒体", "Media", "play", vec![
+            Ctl::Big(C::new("sl-video", "视频", "Video", "play", |v, w, cx| v.insert_video(w, cx))),
+            Ctl::Big(C::new("sl-audio", "音频", "Audio", "play", |v, w, cx| v.insert_audio(w, cx))),
+            Ctl::Small(C::new("sl-media-play", "播放媒体", "Play media", "play", |v, _, cx| v.play_selected_media(cx)).enabled(|v| v.media_selected())),
+        ]),
         group("表格行与列", "Table rows & columns", "table", vec![
             Ctl::Small(C::new("sl-trow", "插入行", "Insert row", "row_insert", |v, w, cx| v.table_insert(true, w, cx)).enabled(is_table)),
             Ctl::Small(C::new("sl-tcol", "插入列", "Insert column", "column_insert", |v, w, cx| v.table_insert(false, w, cx)).enabled(is_table)),

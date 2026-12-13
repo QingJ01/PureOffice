@@ -60,6 +60,7 @@ impl Presentation {
                     Kind::Chart|Kind::SmartArt=>r.add("slides.diagrams","图表和 SmartArt 必须保存为 PPTX 系列格式","Charts and SmartArt require a PPTX-family format",true),
                     _=>{}
                 }
+                if s.media.is_some() {r.add("slides.media","音频和视频必须保存为 PPTX 系列格式","Audio and video require a PPTX-family format",true);}
                 if s.diagram_parts.is_some() { r.add("slides.diagrams","含图示部件的演示必须保存为 PPTX 系列格式","Presentations with diagram parts require a PPTX-family format",true); }
                 if s.fill_grad.is_some()||s.shadow.is_some()||s.path.is_some()||s.freeform.is_some()||s.raw.contains("effectLst")||s.raw.contains("effectDag") {
                     r.add("slides.effects","渐变、阴影、复杂效果和自由曲线不能完整保留","Gradients, shadows, complex effects and freeform geometry are not fully preserved",false);

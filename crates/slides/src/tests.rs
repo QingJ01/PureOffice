@@ -31,6 +31,100 @@ fn explicit_zero_and_partial_text_margins_roundtrip_with_ooxml_defaults(){
 }
 
 #[test]
+fn media_insert_roundtrips_and_survives_frame_edits() {
+    let mut p=Presentation::new();
+    let media=p.add_media(0,b"fake mp4 bytes".to_vec(),"mp4",MediaKind::Video);
+    let (poster,poster_rid)=p.add_image(0,media_poster_png(MediaKind::Video),"png");
+    let id=p.next_shape_id(0);
+    let mut shape=Shape::new(id,"clip.mp4","rect",(1_000_000,900_000,4_000_000,2_250_000));
+    shape.kind=Kind::Picture;shape.image=Some(poster);shape.embed=Some(poster_rid);shape.media=Some(media.clone());p.slides[0].shapes.push(shape);p.slides[0].animations.media.push(MediaTiming::new(id,MediaKind::Video));p.slides[0].animations.dirty=true;p.slides[0].dirty=true;
+    let bytes=p.save().unwrap();
+    let mut open=Presentation::open(&bytes).unwrap();
+    let shape=open.slides[0].shapes.iter().find(|s|s.id==id).unwrap();
+    assert_eq!(shape.kind,Kind::Picture);
+    assert_eq!(shape.media.as_ref().unwrap().kind,MediaKind::Video);
+    assert_eq!(shape.media.as_ref().unwrap().target,media.target);
+    assert_eq!(shape.media.as_ref().unwrap().bytes(&open.pkg),Some(&b"fake mp4 bytes"[..]));
+    assert_eq!(open.pkg.content_type(&media.target),Some("video/mp4"));
+    let slide_part=open.slides[0].part.clone();let xml=open.pkg.text(&slide_part).unwrap();
+    assert!(xml.contains("<a:videoFile"),"{xml}");assert!(xml.contains("p14:media"),"{xml}");assert!(xml.contains("ppaction://media"),"{xml}");assert!(xml.contains("<p:video>"),"{xml}");assert!(xml.contains("<p:cMediaNode"),"{xml}");
+    assert!(open.slides[0].animations.editable(),"{:?}",open.slides[0].animations.warnings);assert_eq!(open.slides[0].animations.media,vec![MediaTiming::new(id,MediaKind::Video)]);
+    let file_rel=open.pkg.target(&slide_part,&media.file_rid).unwrap();assert_eq!(file_rel.short_kind(),"video");assert_eq!(file_rel.target,media.target);
+    let playback_rel=open.pkg.target(&slide_part,media.media_rid.as_deref().unwrap()).unwrap();assert_eq!(playback_rel.kind,MEDIA_REL);assert_eq!(playback_rel.target,media.target);
+    open.slides[0].shapes.iter_mut().find(|s|s.id==id).unwrap().set_frame((2_000_000,1_200_000,3_000_000,1_687_500));open.slides[0].dirty=true;
+    let moved=Presentation::open(&open.save().unwrap()).unwrap();
+    let shape=moved.slides[0].shapes.iter().find(|s|s.id==id).unwrap();
+    assert_eq!((shape.x,shape.y,shape.w,shape.h),(2_000_000,1_200_000,3_000_000,1_687_500));
+    assert_eq!(shape.media.as_ref().unwrap().bytes(&moved.pkg),Some(&b"fake mp4 bytes"[..]));
+    let xml=moved.pkg.text(&moved.slides[0].part).unwrap();assert!(xml.contains("<a:videoFile"),"{xml}");assert!(xml.contains("ppaction://media"),"{xml}");
+}
+
+#[test]
+fn audio_media_uses_audio_relationship_and_legacy_ppt_is_blocked() {
+    let mut p=Presentation::new();
+    let media=p.add_media(0,b"fake mp3 bytes".to_vec(),"mp3",MediaKind::Audio);
+    let (poster,poster_rid)=p.add_image(0,media_poster_png(MediaKind::Audio),"png");
+    let id=p.next_shape_id(0);let mut shape=Shape::new(id,"sound.mp3","rect",(0,0,1_000_000,1_000_000));
+    shape.kind=Kind::Picture;shape.image=Some(poster);shape.embed=Some(poster_rid);shape.media=Some(media.clone());p.slides[0].shapes.push(shape);p.slides[0].animations.media.push(MediaTiming::new(id,MediaKind::Audio));p.slides[0].animations.dirty=true;p.slides[0].dirty=true;
+    let bytes=p.save().unwrap();let mut open=Presentation::open(&bytes).unwrap();
+    assert_eq!(open.pkg.target(&open.slides[0].part,&media.file_rid).unwrap().short_kind(),"audio");
+    assert_eq!(open.pkg.content_type(&media.target),Some("audio/mpeg"));
+    let xml=open.pkg.text(&open.slides[0].part).unwrap();assert!(xml.contains("<a:audioFile"),"{xml}");assert!(xml.contains("<p:audio>"),"{xml}");
+    assert!(open.compatibility_report(FileKind::Ppt).has("slides.media"));
+    assert!(open.save_as(FileKind::Ppt).is_err());
+}
+
+#[test]
+fn dropped_media_relationships_and_orphan_part_are_removed() {
+    let mut p=Presentation::new();
+    let media=p.add_media(0,b"fake mp4 bytes".to_vec(),"mp4",MediaKind::Video);
+    let (poster,poster_rid)=p.add_image(0,media_poster_png(MediaKind::Video),"png");
+    let mut shape=Shape::new(p.next_shape_id(0),"clip.mp4","rect",(0,0,1_000_000,600_000));
+    let media_id=shape.id;
+    shape.kind=Kind::Picture;shape.image=Some(poster);shape.embed=Some(poster_rid);shape.media=Some(media.clone());p.slides[0].shapes.push(shape);p.slides[0].animations.media.push(MediaTiming::new(media_id,MediaKind::Video));p.slides[0].animations.dirty=true;p.slides[0].dirty=true;
+    let mut p=Presentation::open(&p.save().unwrap()).unwrap();
+    let duplicate=p.duplicate_slide(0);
+    let copied_shape=p.slides[duplicate].shapes.iter().find(|s|s.media.is_some()).unwrap().id;
+    assert_ne!(copied_shape,media_id);assert_eq!(p.slides[duplicate].animations.media,vec![MediaTiming::new(copied_shape,MediaKind::Video)]);
+    p.slides[0].shapes.retain(|s|s.media.is_none());p.drop_media(0,&media);p.slides[0].dirty=true;
+    assert!(p.pkg.has(&media.target),"the duplicate slide still uses the media part");
+    p.slides[duplicate].shapes.retain(|s|s.media.is_none());p.drop_media(duplicate,&media);p.slides[duplicate].dirty=true;
+    let open=Presentation::open(&p.save().unwrap()).unwrap();
+    assert!(!open.pkg.has(&media.target));
+    for slide in &open.slides {
+        assert!(open.pkg.target(&slide.part,&media.file_rid).is_none());
+        assert!(open.pkg.target(&slide.part,media.media_rid.as_deref().unwrap()).is_none());
+    }
+}
+
+#[test]
+fn python_pptx_video_imports_with_editable_media_timing() {
+    let bytes=include_bytes!("../tests/fixtures/python-pptx-video.pptx");
+    let mut p=Presentation::open(bytes).unwrap();
+    let shape=p.slides[0].shapes.iter().find(|s|s.media.is_some()).unwrap();
+    assert_eq!(shape.media.as_ref().unwrap().kind,MediaKind::Video);
+    assert_eq!(shape.media.as_ref().unwrap().bytes(&p.pkg).map(<[u8]>::len),Some(1707));
+    assert!(p.slides[0].animations.editable(),"{:?}",p.slides[0].animations.warnings);
+    assert_eq!(p.slides[0].animations.media,vec![MediaTiming::new(shape.id,MediaKind::Video)]);
+    let id=shape.id;
+    let effect=crate::animation::Animation::new(id,crate::animation::Effect::Fade,false);
+    let shapes=p.slides[0].shapes.clone();p.slides[0].animations.replace(vec![effect.clone()],&shapes).unwrap();p.slides[0].animations.dirty=true;p.slides[0].dirty=true;
+    let open=Presentation::open(&p.save().unwrap()).unwrap();
+    assert!(open.slides[0].animations.editable(),"{:?}",open.slides[0].animations.warnings);
+    assert_eq!(open.slides[0].animations.media,vec![MediaTiming::new(id,MediaKind::Video)]);
+    assert_eq!(open.slides[0].animations.effects,vec![effect]);
+    let xml=open.pkg.text(&open.slides[0].part).unwrap();assert!(xml.contains("<p:video>"),"{xml}");assert!(xml.contains("<p:seq"),"{xml}");assert!(xml.contains("spTgt spid"),"{xml}");
+}
+
+#[test]
+fn media_poster_is_valid_png() {
+    for kind in [MediaKind::Video,MediaKind::Audio] {
+        let png=media_poster_png(kind);let image=image::load_from_memory(&png).unwrap();
+        assert!(image.width()>0&&image.height()>0);
+    }
+}
+
+#[test]
 fn presentation_open_round_trips_and_rejects_oversized_parts() {
     let mut source = Presentation::new();
     let valid = source.save().unwrap();

@@ -23,7 +23,7 @@ use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use gpui::*;
 use gpui::prelude::FluentBuilder;
 use pureoffice_opc::{Family, FileKind};
-use pureoffice_slides::{Kind, Para, Presentation, Run, Shape, Slide, TextBody, TransitionKind};
+use pureoffice_slides::{Kind, MediaKind, MediaTiming, Para, Presentation, Run, Shape, Slide, TextBody, TransitionKind};
 use pureoffice_slides::freeform::{Geometry, Handle, Segment};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -627,6 +627,99 @@ impl SlidesView {
         .detach();
     }
 
+    pub fn insert_video(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.insert_media(MediaKind::Video,window,cx); }
+    pub fn insert_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.insert_media(MediaKind::Audio,window,cx); }
+
+    fn insert_media(&mut self, kind: MediaKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_edit(window,cx); if self.editing { return; }
+        let picked = crate::devtools::take_pick();
+        let extensions:Vec<SharedString>=match kind {
+            MediaKind::Video=>&["mp4","mov","m4v","avi","mpg","mpeg","wmv","webm","mkv"][..],
+            MediaKind::Audio=>&["mp3","m4a","wav","aac","flac","ogg","opus","wma"][..],
+        }.iter().map(|e|SharedString::from(*e)).collect();
+        let rx = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None, extensions: Some(extensions) }));
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match rx {
+                Some(rx) => rx.await.ok().and_then(Result::ok).flatten().and_then(|v| v.into_iter().next()),
+                None => picked.and_then(|v| v.into_iter().next()),
+            };
+            let Some(path) = path else { return };
+            use std::io::Read as _;
+            let bytes=std::fs::File::open(&path).ok().and_then(|file|{let mut bytes=Vec::new();file.take(64*1024*1024+1).read_to_end(&mut bytes).ok().map(|_|bytes)});
+            let Some(bytes) = bytes else { return };
+            this.update(cx, |v, cx| {
+                if bytes.len()>64*1024*1024 { v.note=Some(crate::settings::tr("媒体文件超过 64 MB 上限","Media file exceeds the 64 MB limit").into());cx.notify();return; }
+                v.checkpoint();
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or(if kind==MediaKind::Video {"mp4"} else {"mp3"}).to_string();
+                let media = v.pres.add_media(v.current, bytes, &ext, kind);
+                let (poster_part, poster_rid) = v.pres.add_image(v.current, pureoffice_slides::media_poster_png(kind), "png");
+                let (w, h) = v.pres.size;
+                let (pw,ph)=if kind==MediaKind::Video {(w/2,w/2*9/16)}else{(h/4,h/4)};
+                let id = v.pres.next_shape_id(v.current);
+                let file_name=path.file_name().and_then(|n|n.to_str()).unwrap_or(if kind==MediaKind::Video {"Video"} else {"Audio"});
+                let mut s = Shape::new(id, file_name, "rect", ((w - pw) / 2, (h - ph) / 2, pw, ph));
+                s.kind = Kind::Picture;
+                s.image = Some(poster_part);
+                s.embed = Some(poster_rid);
+                s.media = Some(media);
+                v.clear_curve_mode();
+                if let Some(list) = v.active_vec_mut() {
+                    list.push(s);
+                    v.selected = Some(list.len() - 1);
+                }
+                if let Some(slide)=v.pres.slides.get_mut(v.current) {
+                    slide.animations.media.push(MediaTiming::new(id,kind));
+                    slide.animations.dirty=true;
+                }
+                v.changed(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn media_selected(&self) -> bool {
+        self.selected.and_then(|i| self.active_shape(i)).is_some_and(|s| s.media.is_some())
+    }
+
+    pub fn play_selected_media(&mut self, cx: &mut Context<Self>) {
+        let Some(shape)=self.selected.and_then(|i|self.active_shape(i)).cloned() else {return;};
+        self.play_media_shape(&shape,cx);
+    }
+
+    pub(super) fn play_media_shape(&mut self, shape: &Shape, cx: &mut Context<Self>) {
+        let Some(media)=&shape.media else {return;};
+        let target=if media.embedded {
+            let Some(bytes)=media.bytes(&self.pres.pkg) else {self.note=Some(crate::settings::tr("媒体数据缺失，无法播放","Media data is missing; cannot play").into());cx.notify();return;};
+            use sha2::Digest;
+            let hash=format!("{:x}",sha2::Sha256::digest(bytes));
+            let ext=media.target.rsplit('.').next().filter(|e|e.len()<=8&&!e.contains('/')).unwrap_or(if media.kind==MediaKind::Video {"mp4"} else {"mp3"});
+            let dir=crate::office::app_dir().join("media");
+            if let Err(e)=std::fs::create_dir_all(&dir) {self.note=Some(crate::localized_format!("无法准备媒体：{}","Unable to prepare media: {}",e).into());cx.notify();return;}
+            let file=dir.join(format!("pureoffice-{}.{ext}",&hash[..16]));
+            if let Err(e)=std::fs::write(&file,bytes) {self.note=Some(crate::localized_format!("无法写出媒体：{}","Unable to write media: {}",e).into());cx.notify();return;}
+            file.to_string_lossy().into_owned()
+        } else if media.target.contains("://") {
+            media.target.clone()
+        } else {
+            let base=self.path.as_deref().and_then(|p|p.parent()).map(PathBuf::from).unwrap_or_default();
+            base.join(&media.target).to_string_lossy().into_owned()
+        };
+        let result={
+            #[cfg(target_os="macos")]
+            {std::process::Command::new("open").arg(&target).spawn()}
+            #[cfg(target_os="windows")]
+            {std::process::Command::new("cmd").args(["/C","start","",""]).arg(&target).spawn()}
+            #[cfg(all(unix,not(target_os="macos")))]
+            {std::process::Command::new("xdg-open").arg(&target).spawn()}
+        };
+        match result {
+            Ok(_) => self.note=None,
+            Err(e) => self.note=Some(crate::localized_format!("无法播放媒体：{}","Unable to play media: {}",e).into()),
+        }
+        cx.notify();
+    }
+
     /// The current table's width vector in EMU (padded to `cols`).
     fn table_widths(s: &Shape, cols: usize) -> Vec<i64> {
         pureoffice_slides::tables::sizes(s.w,&s.table_cols,cols)
@@ -713,13 +806,17 @@ impl SlidesView {
         }
         self.checkpoint();
         ixs.sort_unstable_by(|a, b| b.cmp(a));
+        fn collect_media(shape:&Shape,out:&mut Vec<pureoffice_slides::Media>) {if let Some(media)=&shape.media {out.push(media.clone());}for child in &shape.children {collect_media(child,out);}}
+        let mut removed=vec![];
         if let Some(v) = self.active_vec_mut() {
             for i in ixs {
                 if i < v.len() {
+                    collect_media(&v[i],&mut removed);
                     v.remove(i);
                 }
             }
         }
+        for media in removed {self.pres.drop_media(self.current,&media);}
         self.clear_sel();
         self.changed(cx);
     }
@@ -1418,7 +1515,12 @@ impl Render for SlidesView {
                 let s2 = (f32::from(vp.width) * 0.68 / sw).min(f32::from(vp.height) / sh);
                 let (lw, lh) = (sw * s2, sh * s2);
                 let left = div().flex_1().h_full().flex().items_center().justify_center().child(div().w(px(lw)).h(px(lh)).child(draw::playback(self, i, s2)))
-                    .on_mouse_down(MouseButton::Left,cx.listener(|v,_,w,cx| {w.focus(&v.focus);v.navigate_show("right",w,cx);}));
+                    .on_mouse_down(MouseButton::Left,cx.listener(move |v,ev:&MouseDownEvent,w,cx| {
+                        w.focus(&v.focus);
+                        let left_w=f32::from(vp.width)*0.68;
+                        let p=(f32::from(ev.position.x)-(left_w-lw)/2.,f32::from(ev.position.y)-(f32::from(vp.height)-lh)/2.);
+                        if let Some(shape)=v.show_media_hit(i,p,s2) {v.play_media_shape(&shape,cx);} else {v.navigate_show("right",w,cx);}
+                    }));
                 let mut right = div().w(px(f32::from(vp.width) * 0.32)).h_full().flex().flex_col().gap(px(12.)).p(px(18.)).bg(rgb(0x1E1E1E));
                 right = right
                     .child(div().text_size(px(26.)).text_color(gpui::white()).child(clock))
@@ -1447,8 +1549,15 @@ impl Render for SlidesView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_mouse_down(MouseButton::Left, cx.listener(|v, _, window, cx| {
-                    v.navigate_show("right",window,cx);
+                .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
+                    let s=(f32::from(vp.width)/sw).min(f32::from(vp.height)/sh);
+                    let (w0,h0)=(sw*s,sh*s);
+                    let p=(f32::from(ev.position.x)-(f32::from(vp.width)-w0)/2.,f32::from(ev.position.y)-(f32::from(vp.height)-h0)/2.);
+                    if let Some(shape)=v.show_media_hit(i,p,s) {
+                        v.play_media_shape(&shape,cx);
+                    } else {
+                        v.navigate_show("right",window,cx);
+                    }
                 }))
                 .child(slide);
             return div()
@@ -1711,6 +1820,9 @@ impl Render for SlidesView {
                         if kind == Kind::Table {
                             let (row,col)=sh.cell_at(ex,ey).unwrap_or((0,0));
                             v.begin_table_cell(at, row, col, window, cx);
+                        } else if sh.media.is_some() {
+                            let shape=sh.clone();
+                            v.play_media_shape(&shape,cx);
                         } else {
                             v.begin_edit(window, cx);
                         }

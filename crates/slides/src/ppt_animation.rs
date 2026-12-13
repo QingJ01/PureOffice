@@ -147,8 +147,8 @@ fn parse_slide(b:&[u8],root:&Rec,shapes:&[Shape])->Result<Vec<Animation>,&'stati
 pub(super) fn read_slide(b:&[u8],root:&Rec,shapes:&[Shape],inherited:bool)->Animations {
     let result=if inherited {Err("animated master relationship is unsupported")}else{parse_slide(b,root,shapes)};
     match result {
-        Ok(effects)=>Animations {dirty:!effects.is_empty(),effects,warnings:Vec::new()},
-        Err(reason)=>Animations {dirty:false,effects:Vec::new(),warnings:vec![format!("旧版 PPT 动画未导入，整页保持静态只读 / Legacy PPT animation was not imported; slide remains static and read-only: {reason}")]},
+        Ok(effects)=>Animations {dirty:!effects.is_empty(),effects,media:Vec::new(),warnings:Vec::new()},
+        Err(reason)=>Animations {dirty:false,effects:Vec::new(),media:Vec::new(),warnings:vec![format!("旧版 PPT 动画未导入，整页保持静态只读 / Legacy PPT animation was not imported; slide remains static and read-only: {reason}")]},
     }
 }
 

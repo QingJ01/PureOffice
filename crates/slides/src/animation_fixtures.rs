@@ -185,7 +185,7 @@ fn legacy_animation_warning_marker_survives_save_duplicate_and_reopen() {
     let foreign=r#"<p:ext uri="urn:foreign"><x:payload xmlns:x="urn:foreign-payload"/></p:ext>"#;
     p.slides[0].src=p.slides[0].src.replace("</p:sld>",&format!("<p:extLst>{foreign}</p:extLst></p:sld>"));
     p.slides[0].src=animation::set_legacy_warnings(&p.slides[0].src,std::slice::from_ref(&warning)).unwrap();
-    p.slides[0].animations=Animations {effects:Vec::new(),warnings:vec![warning.clone()],dirty:false};p.slides[0].shapes.push(Shape::new(20,"Edited static shape","rect",(0,0,100,100)));p.slides[0].dirty=true;
+    p.slides[0].animations=Animations {effects:Vec::new(),media:Vec::new(),warnings:vec![warning.clone()],dirty:false};p.slides[0].shapes.push(Shape::new(20,"Edited static shape","rect",(0,0,100,100)));p.slides[0].dirty=true;
     p.duplicate_slide(0);p.move_slide(0,3);p.delete_slide(1);
     let bytes=p.clone().save().unwrap();let q=Presentation::open(&bytes).unwrap();
     assert_eq!(q.slides.len(),3);assert!(!q.slides[0].animations.editable());assert!(q.slides[1].animations.editable());assert!(!q.slides[2].animations.editable());
