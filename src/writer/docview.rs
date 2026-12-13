@@ -726,7 +726,8 @@ fn open_path(path: &std::path::Path, opened: &crate::crypt::OpenedBytes) -> Resu
         K::Rtf => (doc(pureoffice_core::rtf::import(bytes)), true),
         K::Odt => {
             let root = media_root();
-            (doc(pureoffice_core::odt::import_opts(bytes, &pureoffice_core::odt::ImportOptions { library_root: Some(&root) }).ok_or("Cannot parse ODT; source retained")?), false)
+            let library_root = opened.protected_origin.is_none().then_some(root.as_path());
+            (doc(pureoffice_core::odt::import_opts(bytes, &pureoffice_core::odt::ImportOptions { library_root }).ok_or("Cannot parse ODT; source retained")?), false)
         }
         K::Html => (doc(Document { blocks: crate::paste::html_to_blocks(&text()), ..Default::default() }), false),
         K::Markdown => (doc(Document { blocks: crate::markdown::from_markdown(&text()), ..Default::default() }), true),
