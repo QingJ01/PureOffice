@@ -440,7 +440,7 @@ mod tests {
         let content = r##"<?xml version="1.0"?>
 <office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0">
 <office:automatic-styles><style:style style:name="fr1" style:family="graphic"><style:graphic-properties style:horizontal-pos="center"/></style:style></office:automatic-styles>
-<office:body><office:text><text:p text:style-name="Figure"><draw:frame draw:style-name="fr1" text:anchor-type="paragraph" svg:width="10mm" svg:height="5mm"><draw:image xlink:href="Pictures/vector.svm"/><draw:image xlink:href="Pictures/pixel.png"/><svg:title>metadata not body text</svg:title></draw:frame>Figure <text:sequence>13</text:sequence>: Snap-rectangle</text:p></office:text></office:body></office:document-content>"##;
+<office:body><office:text><text:p text:style-name="Text_20_body"><draw:frame text:anchor-type="paragraph"><draw:text-box><text:p text:style-name="Figure"><draw:frame draw:style-name="fr1" text:anchor-type="paragraph" svg:width="10mm" svg:height="5mm"><draw:image xlink:href="Pictures/vector.svm"/><draw:image xlink:href="Pictures/pixel.png"/><svg:title>metadata not body text</svg:title></draw:frame>Figure <text:sequence>13</text:sequence>: Snap-rectangle</text:p></draw:text-box></draw:frame>The attributes continue.</text:p></office:text></office:body></office:document-content>"##;
         let styles = r##"<?xml version="1.0"?>
 <office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:xlink="http://www.w3.org/1999/xlink"><office:styles><style:page-layout style:name="Mpm1"><style:page-layout-properties><style:background-image xlink:href="Pictures/cover.png"/></style:page-layout-properties></style:page-layout><style:master-page style:name="Cover" style:page-layout-name="Mpm1"/></office:styles></office:document-styles>"##;
         odt_package(content, styles)
@@ -471,6 +471,7 @@ mod tests {
         assert!((images[1].2.unwrap() - 18.9).abs() < 0.1, "{images:?}");
         assert_eq!(images[1].3.as_deref(), Some("Figure 13: Snap-rectangle"));
         assert!(!doc.blocks.iter().any(|b| b.text.text.contains("metadata not body text")));
+        assert!(doc.blocks.iter().any(|b| b.text.text.contains("The attributes continue.")));
         assert_eq!(doc.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Image { .. })).count(), 2, "unsupported VCLMTF must not become a duplicate image");
 
         let out = crate::docx::export(&doc, &crate::docx::Options { library_root: Some(&root), ..Default::default() });
