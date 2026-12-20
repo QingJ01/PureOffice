@@ -818,10 +818,10 @@ fn adjust_anchored_formulas(rule: &mut DataValidation, sqref: &str, shift: Shift
 }
 
 /// Relative references in a rule's formulas are written for the top-left
-/// of the bounding box of its ranges, the anchor IronCalc also uses for
-/// conditional formatting.
+/// cell of its first range: the anchor IronCalc uses for conditional
+/// formatting (`cf_sqref_anchor`) and this rule set used before.
 fn sqref_anchor(sqref: &str) -> Option<(i32, i32)> {
-    sqref_ranges(sqref).into_iter().map(|r| (r.0, r.1)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+    sqref_ranges(sqref).first().map(|r| (r.0, r.1))
 }
 
 fn shift_rule_formulas(rule: &mut DataValidation, dr: i32, dc: i32) {
@@ -1315,8 +1315,9 @@ mod tests {
         assert_eq!(w.dv_list(0)[0].sqref,"A2:A5 D1:E2");
         w.dv_adjust_ranges(0,false,1,3,false);
         assert_eq!(w.dv_list(0)[0].sqref,"A1:B2");
-        // The A1 anchor went; old D1 becomes the anchor, whose C3 + 3 columns = F3 lands on C3.
-        assert_eq!(w.dv_list(0)[0].formula1.as_deref(),Some("C3"));
+        // The A2 anchor (first range) went; old D1 becomes the anchor. B3 was A2 + (1,2), so
+        // D1 + (1,2) = F2, which lands on C2 once A:C are gone.
+        assert_eq!(w.dv_list(0)[0].formula1.as_deref(),Some("C2"));
         assert_eq!(w.dv_list(0)[0].formula2.as_deref(),Some("$A$4"));
         w.dv_adjust_ranges(0,true,1,5,false);
         w.dv_adjust_ranges(0,true,1,2,false);
