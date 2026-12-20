@@ -110,6 +110,27 @@ mod tests {
     }
 
     #[test]
+    fn typed_placeholder_keeps_following_the_layout_frame_until_moved() {
+        let mut p=Presentation::new();let layout=p.layouts().into_iter().find(|(_,n)|n=="标题和内容").unwrap().0;let at=p.add_slide(Some(0),Some(&layout));
+        let is_title=|s:&Shape|s.ph.as_ref().is_some_and(|ph|ph.0=="title");let is_body=|s:&Shape|s.ph.as_ref().is_some_and(|ph|ph.0!="title");
+        // Type into the title; move the body, which makes its frame its own.
+        let slide=&mut p.slides[at];let title=slide.shapes.iter_mut().find(|s|is_title(s)).unwrap();assert!(title.frame_inherited());title.text.as_mut().unwrap().paras[0].runs[0].text="Typed title".into();title.dirty=true;
+        let body=slide.shapes.iter_mut().find(|s|is_body(s)).unwrap();assert!(body.frame_inherited());let own=(body.x+50_000,body.y,body.w,body.h);body.set_frame(own);body.dirty=true;assert!(!body.frame_inherited());slide.dirty=true;
+        assert!(p.ensure_master_part(&layout));for s in p.master_shapes_mut(&layout).unwrap().iter_mut().filter(|s|s.ph.is_some()) {s.set_frame((s.x+254_000,s.y+127_000,s.w,s.h-127_000));}p.master_changed(&layout).unwrap();
+        let moved=p.master_shapes(&layout).unwrap().iter().find(|s|is_title(s)).map(|s|(s.x,s.y,s.w,s.h)).unwrap();
+        let check=|p:&Presentation,when:&str|{let title=p.slides[at].shapes.iter().find(|s|is_title(s)).unwrap();assert_eq!((title.x,title.y,title.w,title.h),moved,"{when}: the typed title follows the layout");assert_eq!(title.text.as_ref().unwrap().plain(),"Typed title");
+            let body=p.slides[at].shapes.iter().find(|s|is_body(s)).unwrap();assert_eq!((body.x,body.y,body.w,body.h),own,"{when}: the moved body keeps its own frame");};
+        check(&p,"before saving");let saved=p.save().unwrap();
+        let xml=Package::read(&saved).unwrap().text(&p.slides[at].part).unwrap();let sps:Vec<&str>=xml.split("<p:sp>").skip(1).collect();assert_eq!(sps.len(),2);
+        let (title_sp,body_sp)=if sps[0].contains("type=\"title\"") {(sps[0],sps[1])} else {(sps[1],sps[0])};
+        assert!(title_sp.contains("type=\"title\"")&&!title_sp.contains("xfrm"),"an inherited frame is not written");assert!(body_sp.contains("<a:xfrm>"),"a moved frame is written");
+        let mut q=Presentation::open(&saved).unwrap();check(&q,"after reopening");
+        // Reopened, the typed title still follows a later layout move.
+        assert!(q.ensure_master_part(&layout));let s=q.master_shapes_mut(&layout).unwrap().iter_mut().find(|s|is_title(s)).unwrap();s.set_frame((s.x-127_000,s.y,s.w,s.h));let again=(s.x,s.y,s.w,s.h);q.master_changed(&layout).unwrap();
+        let title=q.slides[at].shapes.iter().find(|s|is_title(s)).unwrap();assert_eq!((title.x,title.y,title.w,title.h),again);
+    }
+
+    #[test]
     fn inserted_layout_placeholder_is_used_by_new_slides() {
         let mut p=Presentation::new();let blank=p.layouts().into_iter().find(|(_,n)|n=="空白"||n=="Blank").unwrap().0;assert!(p.ensure_master_part(&blank));let id=p.master_next_shape_id(&blank);let mut ph=Shape::new(id,"Inserted body","rect",(1_000_000,2_000_000,5_000_000,2_000_000));ph.ph=Some(("body".into(),Some(77)));ph.text=Some(TextBody{scale:1.,..Default::default()});p.master_shapes_mut(&blank).unwrap().push(ph);p.master_changed(&blank).unwrap();
         let at=p.add_slide(Some(0),Some(&blank));assert!(p.slides[at].shapes.iter().any(|s|s.ph.as_ref().is_some_and(|ph|ph.0=="body"&&ph.1==Some(77))));let q=Presentation::open(&p.save().unwrap()).unwrap();assert!(q.slides[at].shapes.iter().any(|s|s.ph.as_ref().is_some_and(|ph|ph.0=="body"&&ph.1==Some(77))));

@@ -286,6 +286,9 @@ pub struct Shape {
     pub text_margins_explicit: bool,
     /// Placeholder (type, idx).
     pub ph: Option<(String, Option<u32>)>,
+    /// The frame a placeholder without an `xfrm` of its own takes from its layout
+    /// or master. While the frame still equals it, it stays inherited.
+    pub inherited_frame: Option<(i64, i64, i64, i64)>,
     /// Picture: the media part.
     pub image: Option<String>,
     pub chart: Option<Chart>,
@@ -310,7 +313,13 @@ pub struct Shape {
 
 impl Shape {
     pub fn new(id: u32, name: &str, geom: &str, (x, y, w, h): (i64, i64, i64, i64)) -> Shape {
-        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, connector_refs:None,text: None,text_margins:DEFAULT_TEXT_MARGINS,text_margins_explicit:false, ph: None, image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
+        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, connector_refs:None,text: None,text_margins:DEFAULT_TEXT_MARGINS,text_margins_explicit:false, ph: None, inherited_frame: None, image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
+    }
+
+    /// Whether the frame is still the one inherited from the layout or master:
+    /// such a frame is not written, so the placeholder keeps following it.
+    pub fn frame_inherited(&self) -> bool {
+        self.inherited_frame == Some((self.x, self.y, self.w, self.h)) && self.rot == 0. && !self.flip_h && !self.flip_v
     }
 
     /// Moves or resizes the frame; a group's children (absolute coordinates) follow it.
@@ -1106,6 +1115,12 @@ impl Presentation {
                     child_dirty |= refresh(child, ctx);
                 }
                 if shape.dirty || child_dirty || shape.raw.is_empty() {
+                    // Local edits (text) leave an inherited frame inherited: follow the
+                    // layout. Once its placeholder is gone the frame becomes the shape's own.
+                    if shape.frame_inherited() {
+                        shape.inherited_frame = inherited_xfrm(&shape.ph, ctx);
+                        if let Some((x, y, w, h)) = shape.inherited_frame { (shape.x, shape.y, shape.w, shape.h) = (x, y, w, h); }
+                    }
                     return true;
                 }
                 if let Some(el) = parse(&shape.raw)
@@ -1827,6 +1842,10 @@ fn read_shadow(sppr: Option<&El>, theme: &Theme) -> Option<ShadowSpec> {
     })
 }
 
+fn inherited_xfrm(ph: &Option<(String, Option<u32>)>, ctx: &Ctx) -> Option<(i64, i64, i64, i64)> {
+    ph.as_ref().and_then(|(t, i)| ctx.ph(t, *i).into_iter().find_map(|p| p.xfrm))
+}
+
 fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
     let raw = src.get(e.span.0..e.span.1).unwrap_or("").to_string();
     let nv = e.kids.iter().find(|k| k.local().starts_with("nv"));
@@ -1836,7 +1855,7 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
     let ph = nv.and_then(|n| n.path(&["nvPr", "ph"])).map(|p| (p.attr("type").unwrap_or("").to_string(), p.attr("idx").and_then(|i| i.parse().ok())));
     let sppr = e.el("spPr").or_else(|| e.el("grpSpPr"));
     let own_xfrm = sppr.and_then(|s| s.el("xfrm")).or_else(|| e.el("xfrm"));
-    let inherited = ph.as_ref().and_then(|(t, i)| ctx.ph(t, *i).into_iter().find_map(|p| p.xfrm));
+    let inherited = inherited_xfrm(&ph, ctx);
     let (x, y, w, h) = own_xfrm.and_then(xfrm).or(inherited).unwrap_or((0, 0, 0, 0));
     let rot = own_xfrm.and_then(|x| x.int("rot")).map(|r| r as f32 / 60000.).unwrap_or(0.);
     let style = e.el("style");
@@ -1854,7 +1873,7 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
     let fill_grad=read_grad(sppr,ctx.theme);let shadow=read_shadow(sppr,ctx.theme);
     let connector_refs=e.path(&["nvCxnSpPr","cNvCxnSpPr"]).and_then(|cxn|Some(ConnectorRefs {start_id:cxn.el("stCxn")?.int("id")?.try_into().ok()?,start_site:cxn.el("stCxn")?.int("idx").unwrap_or(0).try_into().ok()?,end_id:cxn.el("endCxn")?.int("id")?.try_into().ok()?,end_site:cxn.el("endCxn")?.int("idx").unwrap_or(0).try_into().ok()?}));
     let margins_body=e.el("txBody").and_then(|body|body.el("bodyPr"));let text_margins=margins_body.map(|body|[body.int("lIns").unwrap_or(DEFAULT_TEXT_MARGINS[0]),body.int("tIns").unwrap_or(DEFAULT_TEXT_MARGINS[1]),body.int("rIns").unwrap_or(DEFAULT_TEXT_MARGINS[2]),body.int("bIns").unwrap_or(DEFAULT_TEXT_MARGINS[3])]).unwrap_or(DEFAULT_TEXT_MARGINS);let text_margins_explicit=margins_body.is_some_and(|body|["lIns","tIns","rIns","bIns"].iter().any(|name|body.attr(name).is_some()));
-    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, original_gradient:fill_grad.clone(),original_shadow:shadow,shadow_changed:false,fill_grad,shadow,path: None, freeform: None, line, arrow,connector_refs,text: None,text_margins,text_margins_explicit, ph: ph.clone(), image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![],table_rows:vec![],table_cells:vec![],table_losses:vec![], children: vec![], raw, dirty: false, restyled: false };
+    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, original_gradient:fill_grad.clone(),original_shadow:shadow,shadow_changed:false,fill_grad,shadow,path: None, freeform: None, line, arrow,connector_refs,text: None,text_margins,text_margins_explicit, ph: ph.clone(), inherited_frame: if own_xfrm.is_none() { inherited } else { None }, image: None, chart: None, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![],table_rows:vec![],table_cells:vec![],table_losses:vec![], children: vec![], raw, dirty: false, restyled: false };
     match e.local() {
         "sp" | "cxnSp" => {
             s.text = e.el("txBody").map(|t| read_text(t, ctx, ph.as_ref().map(|(a, b)| (a.as_str(), *b)), style_text));
@@ -2185,7 +2204,7 @@ fn sppr_xml(s: &Shape) -> String {
         format!(r#"<a:prstGeom prst="{}"><a:avLst/></a:prstGeom>"#, esc(&s.geom))
     };
     let eff=effects_xml(s);
-    format!("<p:spPr>{}{geom}{fill}{ln}{eff}</p:spPr>", xfrm_xml(s))
+    format!("<p:spPr>{}{geom}{fill}{ln}{eff}</p:spPr>", if s.frame_inherited() { String::new() } else { xfrm_xml(s) })
 }
 
 fn group_children_xml(s:&Shape)->Result<String,String>{
@@ -2226,6 +2245,7 @@ fn shape_xml(s: &Shape) -> String {
         match sppr.and_then(|p| p.el("xfrm")) {
             _ if s.restyled && s.kind == Kind::Shape && sppr.is_some() => edits.push((at(sppr.unwrap()), sppr_xml(s))),
             Some(x) => edits.push((at(x), xfrm_xml(s))),
+            None if s.frame_inherited() => {}
             None => {
                 if let Some(p) = sppr {
                     // `<p:spPr/>` or `<p:spPr>…`: put the frame first.
