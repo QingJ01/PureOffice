@@ -298,4 +298,13 @@ mod tests {
         assert_eq!(reveal_offset(100.,120.,500.,600.),Some(100.-GAP));
         assert_eq!(reveal_offset(100.,900.,500.,600.),Some(100.-GAP),"a field taller than the pane aligns its top");
     }
+
+    #[gpui::test]
+    fn print_preview_draws_native_appearances_only(cx:&mut TestAppContext) {
+        let bytes=form_pdf();
+        let (editor,cx)=open(cx,file(&bytes));
+        editor.update(cx,|v,_|assert!(!v.annots.is_empty()&&!v.forms.is_empty()));
+        let (preview,cx)=open(cx,DocOpen::Preview {title:"preview".into(),bytes});
+        preview.update(cx,|v,_|assert!(v.preview&&v.annots.is_empty()&&v.forms.is_empty(),"the preview bitmap already has these; overlays would draw them twice"));
+    }
 }

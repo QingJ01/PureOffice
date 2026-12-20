@@ -796,9 +796,12 @@ impl DocView for PdfView {
         };
         let preview = matches!(open, DocOpen::Preview { .. });
         // `annots()` already maps to rendered (post-/Rotate) space, so the
-        // view frame only differs by `self.rot` deltas — zero at open.
+        // view frame only differs by `self.rot` deltas — zero at open. Print
+        // preview renders native appearances (`Pdf::render`), so it gets no
+        // overlays: they would paint every annotation a second time.
         let annots: HashMap<usize, Vec<Anno>> = pdf
             .as_ref()
+            .filter(|_| !preview)
             .map(|p| {
                 (0..p.len())
                     .filter_map(|i| {
