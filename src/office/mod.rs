@@ -2374,14 +2374,14 @@ mod history_shortcut_tests {
     }
 }
 
-#[cfg(test)]
+// F11 is the Windows/Linux default only; on macOS the module would be all dead code.
+#[cfg(all(test, not(target_os = "macos")))]
 mod fullscreen_shortcut_tests {
     use super::OfficeWindow;
     use gpui::TestAppContext;
 
     static TEST_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
 
-    #[cfg(not(target_os = "macos"))]
     #[gpui::test]
     fn f11_toggles_window_fullscreen_from_writer_body(cx:&mut TestAppContext) {
         let _serial=TEST_LOCK.lock().unwrap();
