@@ -16,6 +16,15 @@ pub(super) fn collect(pdf:&Pdf)->HashMap<usize,Vec<FormField>> {
     out
 }
 
+/// The scroll offset (distance from the top) that brings the span
+/// `top..bottom` into a `pane`-high viewport now at `view`, moving as little
+/// as possible; `None` when it is already fully visible.
+pub(super) fn reveal_offset(top:f32,bottom:f32,view:f32,pane:f32)->Option<f32> {
+    if top>=view&&bottom<=view+pane {return None;}
+    // Too tall to fit, or above the viewport: align its top.
+    Some((if top<view||bottom-top>pane-2.*GAP {top-GAP} else {bottom+GAP-pane}).max(0.))
+}
+
 impl PdfView {
     pub(super) fn form_at(&self,page:usize,id:FormId)->Option<FormField> {
         self.forms.get(&page)?.iter().find(|f|f.widget==id||f.field==id).cloned()
@@ -114,6 +123,9 @@ impl PdfView {
             (None,true)=>all.len()-1,
         };
         let (_,page,form)=all[next].clone();
+        // Overlays only mount on pages near the viewport, so scroll first.
+        let z=self.zoom;let top=self.y_of(page)+form.rect.1*z;
+        if let Some(y)=reveal_offset(top,top+form.rect.3*z,-f32::from(self.scroll.offset().y),self.pane_h.get()) {self.scroll.set_offset(point(px(0.),px(-y)));}
         self.open_form_text(page,form.widget,window,cx);
     }
 
@@ -200,7 +212,8 @@ impl PdfView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: its glob of gpui would turn `#[test]` into `gpui::test`.
-    use super::super::{PdfView,split_files};
+    use super::reveal_offset;
+    use super::super::{GAP,PdfView,split_files};
     use crate::office::{DocOpen,DocView};
     use gpui::{Entity,TestAppContext,VisualTestContext,px,size};
     use pureoffice_pdf::{FormValue,Pdf};
@@ -264,5 +277,25 @@ mod tests {
             assert!(carries(&files[1],"typed-on-page-two")&&!carries(&files[1],"kept-on-page-one"));
             assert_eq!(Pdf::open(files[1].clone()).unwrap().forms(0)[0].value,FormValue::Text("typed-on-page-two".into()));
         });
+    }
+
+    #[gpui::test]
+    fn tab_scrolls_the_next_form_field_into_view(cx:&mut TestAppContext) {
+        let (view,cx)=open(cx,file(&form_pdf()));
+        for page in [0,1] {
+            cx.update(|window,app|view.update(app,|v,cx|v.step_form(false,window,cx)));
+            cx.update(|window,app|window.draw(app).clear());
+            view.update(cx,|v,_|{
+                let active=v.active_form.clone().expect("Tab opens the next field");
+                assert_eq!(active.page,page);
+                let f=v.form_at(page,active.widget).unwrap();
+                let top=v.y_of(page)+f.rect.1*v.zoom;let view_top=-f32::from(v.scroll.offset().y);
+                assert!(top>=view_top&&top+f.rect.3*v.zoom<=view_top+v.pane_h.get(),"field {page} at {top} outside the viewport from {view_top} ({})",v.pane_h.get());
+            });
+        }
+        assert_eq!(reveal_offset(100.,120.,0.,600.),None);
+        assert_eq!(reveal_offset(700.,720.,0.,600.),Some(720.+GAP-600.));
+        assert_eq!(reveal_offset(100.,120.,500.,600.),Some(100.-GAP));
+        assert_eq!(reveal_offset(100.,900.,500.,600.),Some(100.-GAP),"a field taller than the pane aligns its top");
     }
 }
