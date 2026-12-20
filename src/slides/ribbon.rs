@@ -241,6 +241,25 @@ pub fn ribbon() -> Ribbon<SlidesView> {
             Ctl::Small(C::new("sl-smartart-layout-copy","执行布局副本","Execute layout copy","shapes",|v,w,cx|v.execute_layout_copy(w,cx)).enabled(has_foreign_smartart)),
         ]),
     ]);
+    let view = tab("sl-view", "视图", "View", vec![
+        group("母版", "Master", "slide_layout", vec![
+            Ctl::Big(C::new("sl-master-view", "幻灯片母版", "Slide Master", "slide_layout", |v, w, cx| v.toggle_master_view(w, cx)).on(|v| v.in_master_mode())),
+            Ctl::Col(vec![
+                Ctl::Small(C::new("sl-master-insert", "插入母版", "Insert master", "slide_layout", |v, _, cx| v.insert_master(cx)).enabled(|v| v.in_master_mode())),
+                Ctl::Small(C::new("sl-master-layout", "插入版式", "Insert layout", "slide_layout", |v, _, cx| v.insert_master_layout(cx)).enabled(|v| v.in_master_mode())),
+                Ctl::Small(C::new("sl-master-delete", "删除", "Delete", "delete", |v, _, cx| v.delete_master_page(cx)).enabled(|v| v.in_master_mode())),
+            ]),
+            Ctl::Menu { cmd: C::new("sl-master-ph", "插入占位符", "Insert placeholder", "textbox", |v, _, cx| v.insert_master_placeholder("body", cx)).enabled(|v| v.in_master_mode()), items: fixed(vec![
+                Item::new("标题", "Title", Some("textbox"), |v: &mut SlidesView, _, cx| v.insert_master_placeholder("title", cx)),
+                Item::new("副标题", "Subtitle", Some("textbox"), |v: &mut SlidesView, _, cx| v.insert_master_placeholder("subTitle", cx)),
+                Item::new("正文", "Body", Some("textbox"), |v: &mut SlidesView, _, cx| v.insert_master_placeholder("body", cx)),
+                Item::new("日期", "Date", Some("textbox"), |v: &mut SlidesView, _, cx| v.insert_master_placeholder("dt", cx)),
+                Item::new("页脚", "Footer", Some("textbox"), |v: &mut SlidesView, _, cx| v.insert_master_placeholder("ftr", cx)),
+                Item::new("幻灯片编号", "Slide number", Some("textbox"), |v: &mut SlidesView, _, cx| v.insert_master_placeholder("sldNum", cx)),
+            ]), big: false },
+            Ctl::Menu { cmd: C::new("sl-master-bg", "母版背景", "Master background", "paint_brush", |v, _, cx| { let c = v.last_fill; v.set_master_background(Some(c), cx) }).enabled(|v| v.in_master_mode()), items: palette(Some(("自动", "Automatic")), |v: &mut SlidesView, c, _, cx| v.set_master_background(c, cx)), big: false },
+        ]),
+    ]);
     let show = tab("sl-show", "放映", "Slide Show", vec![
         group("开始放映", "Start", "play", vec![
             Ctl::Big(C::new("sl-play", "从头开始", "From beginning", "play", |v, w, cx| v.start_show(0, w, cx)).keys("F5")),
@@ -259,12 +278,12 @@ pub fn ribbon() -> Ribbon<SlidesView> {
             Ctl::Menu {cmd:C::new("sl-animation-trigger","开始","Start","play",|v,_,cx|v.change_animation(|a|a.trigger=Trigger::Click,cx)).enabled(animation_selected),items:animation_triggers(),big:false},
         ]),
         group("管理","Manage","play",vec![
-            Ctl::Big(C::new("sl-animation-pane","动画窗格","Animation pane","play",|v,_,cx|v.toggle_animation_pane(cx)).on(|v|v.animation.pane)),
+            Ctl::Big(C::new("sl-animation-pane","动画窗格","Animation pane","play",|v,_,cx|v.toggle_animation_pane(cx)).on(|v|v.animation.pane).enabled(|v|!v.in_master_mode())),
             Ctl::Small(C::new("sl-animation-up","提前","Move earlier","arrow_up",|v,_,cx|v.move_animation(-1,cx)).enabled(animation_selected)),
             Ctl::Small(C::new("sl-animation-down","推后","Move later","arrow_down",|v,_,cx|v.move_animation(1,cx)).enabled(animation_selected)),
             Ctl::Small(C::new("sl-animation-delete","删除动画","Delete animation","dismiss",|v,_,cx|v.delete_animation(cx)).enabled(animation_selected)),
             Ctl::Big(C::new("sl-animation-preview","预览","Preview","play",|v,w,cx|v.start_show(v.current,w,cx))),
         ]),
     ]);
-    Ribbon { family: Family::Slides, tabs: vec![home, insert, format, animations, show], file: Rc::new(|_v: &mut SlidesView, _, _, cx| cx.emit(DocViewEvent::Backstage)), state: |v| &mut v.ribbon }
+    Ribbon { family: Family::Slides, tabs: vec![home, insert, format, view, animations, show], file: Rc::new(|_v: &mut SlidesView, _, _, cx| cx.emit(DocViewEvent::Backstage)), state: |v| &mut v.ribbon }
 }

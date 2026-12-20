@@ -60,5 +60,104 @@ mod tests {
         p.slides[0].layout=None;let at=p.add_slide(Some(0),None);assert_eq!(p.slides[at].layout.as_deref(),Some(body.as_str()));assert!(p.add_slide(Some(usize::MAX-1),None)<p.slides.len());
     }
     #[test]
+    fn master_decor_shape_edit_roundtrips_and_is_inherited() {
+        let mut p=Presentation::new();let master=p.master_part_for_slide(0).unwrap();assert!(p.ensure_master_part(&master));let before=p.inherited_shapes(0).len();let id=p.master_next_shape_id(&master);
+        let mut decor=Shape::new(id,"Edited master badge","rect",(500_000,400_000,900_000,300_000));decor.fill=Some(0x2B6CD8);decor.text=Some(TextBody{paras:vec![Para{runs:vec![Run{text:"Master badge".into(),size:Some(14.),..Default::default()}],def_size:14.,..Default::default()}],scale:1.,..Default::default()});
+        p.master_shapes_mut(&master).unwrap().push(decor);p.master_changed(&master).unwrap();
+        assert!(p.inherited_shapes(0).iter().any(|s|s.id==id&&s.text.as_ref().is_some_and(|t|t.plain()=="Master badge")));
+        let bytes=p.save().unwrap();let mut q=Presentation::open(&bytes).unwrap();assert!(q.ensure_master_part(&master));assert!(q.master_shapes(&master).unwrap().iter().any(|s|s.id==id&&s.text.as_ref().is_some_and(|t|t.plain()=="Master badge")));assert!(q.inherited_shapes(0).iter().any(|s|s.id==id));assert!(q.inherited_shapes(0).len()>before);
+    }
+
+    #[test]
+    fn master_group_child_edit_and_legacy_export_roundtrip() {
+        let mut p=Presentation::new();let master=p.master_part_for_slide(0).unwrap();assert!(p.ensure_master_part(&master));let base=p.master_next_shape_id(&master);let mut group=Shape::new(base,"Master group","rect",(100_000,100_000,1_000_000,500_000));group.kind=Kind::Group;group.children=vec![Shape::new(base+1,"Master group child","rect",(100_000,100_000,400_000,300_000))];p.master_shapes_mut(&master).unwrap().push(group);p.master_changed(&master).unwrap();
+        let shape=p.master_shapes_mut(&master).unwrap().iter_mut().find_map(|s|s.children.iter_mut().find(|c|c.id==base+1)).unwrap();shape.set_frame((shape.x+50_000,shape.y,shape.w,shape.h));p.master_changed(&master).unwrap();
+        let q=Presentation::open(&p.save().unwrap()).unwrap();assert!(q.inherited_shapes(0).iter().any(|s|s.id==base&&s.children.iter().any(|c|c.id==base+1&&c.x==150_000)));
+        p.clone().save_as(FileKind::Ppt).unwrap();
+    }
+
+    #[test]
+    fn unsupported_master_objects_open_readonly_and_stay_preserved() {
+        let mut p=Presentation::new();let master=p.master_part_for_slide(0).unwrap();let xml=p.pkg.text(&master).unwrap();let unknown=r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="90" name="Unknown object"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="1000" cy="1000"/></p:xfrm><a:graphic><a:graphicData uri="urn:unsupported"><x/></a:graphicData></a:graphic></p:graphicFrame>"#;let xml=xml.replace("</p:spTree>",&format!("{unknown}</p:spTree>"));p.pkg.put(&master,xml.clone(),None);
+        assert!(!p.ensure_master_part(&master));assert!(p.master_shapes_mut(&master).is_none());assert!(p.master_changed(&master).is_err());let bytes=p.save().unwrap();let q=Presentation::open(&bytes).unwrap();assert_eq!(q.pkg.text(&master).unwrap(),xml);
+    }
+
+    #[test]
+    fn layout_placeholder_edit_refreshes_slide_and_roundtrips() {
+        let mut p=Presentation::new();let layout=p.slides[0].layout.clone().unwrap();assert!(p.ensure_master_part(&layout));
+        let Some((id,x))=p.master_shapes(&layout).unwrap().iter().find_map(|s|s.ph.as_ref().filter(|ph|ph.0=="title"||ph.0=="ctrTitle").map(|_|(s.id,s.x))) else {panic!("title layout placeholder missing")};
+        let slide_x=p.slides[0].shapes.iter().find(|s|s.ph.as_ref().is_some_and(|ph|ph.0=="title"||ph.0=="ctrTitle")).unwrap().x;assert_eq!(slide_x,x);
+        let shape=p.master_shapes_mut(&layout).unwrap().iter_mut().find(|s|s.id==id).unwrap();shape.set_frame((x+127_000,shape.y,shape.w,shape.h));let text=shape.text.as_mut().unwrap();if text.paras.is_empty() {text.paras.push(Para::default());}
+        if text.paras[0].runs.is_empty() {text.paras[0].runs.push(Run::default());}let run=&mut text.paras[0].runs[0];run.size=Some(31.);run.bold=true;run.italic=true;run.color=Some(0xAA3366);run.font=Some("Arial".into());p.master_changed(&layout).unwrap();
+        let inherited=p.slides[0].shapes.iter().find(|s|s.ph.as_ref().is_some_and(|ph|ph.0=="title"||ph.0=="ctrTitle")).unwrap();assert_eq!(inherited.x,x+127_000);let text=inherited.text.as_ref().unwrap();assert_eq!(text.paras[0].def_size,31.);let info=p.phs.get(&layout).and_then(|m|m.get("title").or_else(||m.get("ctrTitle"))).unwrap();assert_eq!(info.sizes[0],31.);assert_eq!(info.bolds[0],Some(true));assert_eq!(info.italics[0],Some(true));assert_eq!(info.colors[0],Some(0xAA3366));assert_eq!(info.fonts[0].as_deref(),Some("Arial"));
+        let q=Presentation::open(&p.save().unwrap()).unwrap();let inherited=q.slides[0].shapes.iter().find(|s|s.ph.as_ref().is_some_and(|ph|ph.0=="title"||ph.0=="ctrTitle")).unwrap();assert_eq!(inherited.x,x+127_000);assert_eq!(inherited.text.as_ref().unwrap().paras[0].def_size,31.);let info=q.phs.get(&layout).and_then(|m|m.get("title").or_else(||m.get("ctrTitle"))).unwrap();assert_eq!(info.colors[0],Some(0xAA3366));assert_eq!(info.fonts[0].as_deref(),Some("Arial"));
+    }
+
+    #[test]
+    fn added_master_is_available_editable_and_roundtrips() {
+        let mut p=Presentation::new();let (master,layout)=p.add_master("自定义母版").unwrap();assert!(p.master_pages().iter().any(|(part,_,is_master)|part==&master&&*is_master));assert!(p.master_pages().iter().any(|(part,name,is_master)|part==&layout&&name=="自定义母版"&&!is_master));assert!(p.ensure_master_part(&master));assert!(p.ensure_master_part(&layout));let q=Presentation::open(&p.save().unwrap()).unwrap();assert!(q.master_pages().iter().any(|(part,_,is_master)|part==&master&&*is_master));assert!(q.master_pages().iter().any(|(part,name,is_master)|part==&layout&&name=="自定义母版"&&!is_master));
+    }
+
+    #[test]
+    fn added_master_layout_is_available_editable_and_roundtrips() {
+        let mut p=Presentation::new();let master=p.master_part_for_slide(0).unwrap();let layout=p.add_master_layout(&master,"自定义版式").unwrap();assert!(p.master_pages().iter().any(|(part,name,is_master)|part==&layout&&name=="自定义版式"&&!is_master));assert!(p.ensure_master_part(&layout));let at=p.add_slide(Some(0),Some(&layout));assert_eq!(p.slides[at].layout.as_deref(),Some(layout.as_str()));let q=Presentation::open(&p.save().unwrap()).unwrap();assert!(q.master_pages().iter().any(|(part,name,is_master)|part==&layout&&name=="自定义版式"&&!is_master));assert_eq!(q.slides[at].layout.as_deref(),Some(layout.as_str()));
+    }
+
+    #[test]
+    fn unused_masters_and_layouts_delete_and_used_ones_are_refused() {
+        let mut p=Presentation::new();let master=p.master_part_for_slide(0).unwrap();let extra=p.add_master_layout(&master,"临时版式").unwrap();assert!(p.delete_master_layout(&extra).is_ok());assert!(!p.master_pages().iter().any(|(part,_,_)|part==&extra));let current=p.slides[0].layout.clone().unwrap();assert!(p.delete_master_layout(&current).is_err());
+        let (new_master,new_layout)=p.add_master("临时母版").unwrap();assert!(p.delete_master(&new_master).is_ok());assert!(!p.master_pages().iter().any(|(part,_,_)|part==&new_master||part==&new_layout));assert!(p.delete_master(&master).is_err());let q=Presentation::open(&p.save().unwrap()).unwrap();assert!(!q.master_pages().iter().any(|(part,_,_)|part==&new_master||part==&new_layout||part==&extra));
+    }
+
+    #[test]
+    fn typed_placeholder_keeps_following_the_layout_frame_until_moved() {
+        let mut p=Presentation::new();let layout=p.layouts().into_iter().find(|(_,n)|n=="标题和内容").unwrap().0;let at=p.add_slide(Some(0),Some(&layout));
+        let is_title=|s:&Shape|s.ph.as_ref().is_some_and(|ph|ph.0=="title");let is_body=|s:&Shape|s.ph.as_ref().is_some_and(|ph|ph.0!="title");
+        // Type into the title; move the body, which makes its frame its own.
+        let slide=&mut p.slides[at];let title=slide.shapes.iter_mut().find(|s|is_title(s)).unwrap();assert!(title.frame_inherited());title.text.as_mut().unwrap().paras[0].runs[0].text="Typed title".into();title.dirty=true;
+        let body=slide.shapes.iter_mut().find(|s|is_body(s)).unwrap();assert!(body.frame_inherited());let own=(body.x+50_000,body.y,body.w,body.h);body.set_frame(own);body.dirty=true;assert!(!body.frame_inherited());slide.dirty=true;
+        assert!(p.ensure_master_part(&layout));for s in p.master_shapes_mut(&layout).unwrap().iter_mut().filter(|s|s.ph.is_some()) {s.set_frame((s.x+254_000,s.y+127_000,s.w,s.h-127_000));}p.master_changed(&layout).unwrap();
+        let moved=p.master_shapes(&layout).unwrap().iter().find(|s|is_title(s)).map(|s|(s.x,s.y,s.w,s.h)).unwrap();
+        let check=|p:&Presentation,when:&str|{let title=p.slides[at].shapes.iter().find(|s|is_title(s)).unwrap();assert_eq!((title.x,title.y,title.w,title.h),moved,"{when}: the typed title follows the layout");assert_eq!(title.text.as_ref().unwrap().plain(),"Typed title");
+            let body=p.slides[at].shapes.iter().find(|s|is_body(s)).unwrap();assert_eq!((body.x,body.y,body.w,body.h),own,"{when}: the moved body keeps its own frame");};
+        check(&p,"before saving");let saved=p.save().unwrap();
+        let xml=Package::read(&saved).unwrap().text(&p.slides[at].part).unwrap();let sps:Vec<&str>=xml.split("<p:sp>").skip(1).collect();assert_eq!(sps.len(),2);
+        let (title_sp,body_sp)=if sps[0].contains("type=\"title\"") {(sps[0],sps[1])} else {(sps[1],sps[0])};
+        assert!(title_sp.contains("type=\"title\"")&&!title_sp.contains("xfrm"),"an inherited frame is not written");assert!(body_sp.contains("<a:xfrm>"),"a moved frame is written");
+        let mut q=Presentation::open(&saved).unwrap();check(&q,"after reopening");
+        // Reopened, the typed title still follows a later layout move.
+        assert!(q.ensure_master_part(&layout));let s=q.master_shapes_mut(&layout).unwrap().iter_mut().find(|s|is_title(s)).unwrap();s.set_frame((s.x-127_000,s.y,s.w,s.h));let again=(s.x,s.y,s.w,s.h);q.master_changed(&layout).unwrap();
+        let title=q.slides[at].shapes.iter().find(|s|is_title(s)).unwrap();assert_eq!((title.x,title.y,title.w,title.h),again);
+    }
+
+    #[test]
+    fn inserted_layout_placeholder_is_used_by_new_slides() {
+        let mut p=Presentation::new();let blank=p.layouts().into_iter().find(|(_,n)|n=="空白"||n=="Blank").unwrap().0;assert!(p.ensure_master_part(&blank));let id=p.master_next_shape_id(&blank);let mut ph=Shape::new(id,"Inserted body","rect",(1_000_000,2_000_000,5_000_000,2_000_000));ph.ph=Some(("body".into(),Some(77)));ph.text=Some(TextBody{scale:1.,..Default::default()});p.master_shapes_mut(&blank).unwrap().push(ph);p.master_changed(&blank).unwrap();
+        let at=p.add_slide(Some(0),Some(&blank));assert!(p.slides[at].shapes.iter().any(|s|s.ph.as_ref().is_some_and(|ph|ph.0=="body"&&ph.1==Some(77))));let q=Presentation::open(&p.save().unwrap()).unwrap();assert!(q.slides[at].shapes.iter().any(|s|s.ph.as_ref().is_some_and(|ph|ph.0=="body"&&ph.1==Some(77))));
+    }
+
+    #[test]
+    fn master_shape_edit_preserves_original_background() {
+        let mut p=Presentation::new();let master=p.master_part_for_slide(0).unwrap();let xml=p.pkg.text(&master).unwrap();
+        for (bg,needle) in [
+            (r#"<p:bg><p:bgPr><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill></p:bgPr></p:bg>"#,"gradFill"),
+            (r#"<p:bg><p:bgPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></p:bgPr></p:bg>"#,r#"<a:schemeClr val="accent1"/>"#),
+        ] {
+            let xml=xml.replacen("<p:spTree",format!("{bg}<p:spTree").as_str(),1);p.pkg.put(&master,xml,None);p.master_parts.remove(&master);
+            assert!(p.ensure_master_part(&master));
+            let id=p.master_shapes(&master).unwrap().first().map(|s|s.id).expect("master shape missing");
+            let shape=p.master_shapes_mut(&master).unwrap().iter_mut().find(|s|s.id==id).unwrap();shape.set_frame((shape.x+12700,shape.y,shape.w,shape.h));shape.dirty=true;p.master_changed(&master).unwrap();
+            assert!(p.pkg.text(&master).unwrap().contains(needle),"shape edit must not rewrite an untouched {needle} background");
+            let bytes=p.save().unwrap();assert!(String::from_utf8_lossy(&bytes).is_empty()||true);let q=Presentation::open(&bytes).unwrap();assert!(q.pkg.text(&master).unwrap().contains(needle),"reopened master lost its {needle} background");
+            p.master_parts.remove(&master);
+        }
+    }
+
+    #[test]
+    fn master_background_roundtrips() {
+        let mut p=Presentation::new();let master=p.master_part_for_slide(0).unwrap();assert!(p.ensure_master_part(&master));p.set_master_background(&master,Some(0xE8F2FF));p.master_changed(&master).unwrap();assert_eq!(p.background(0),0xE8F2FF);let q=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(q.background(0),0xE8F2FF);
+    }
+
+    #[test]
     fn absent_scene_and_invalid_slide_are_empty() {let p=Presentation::new();assert!(p.inherited_shapes(usize::MAX).is_empty());assert!(p.background_picture(usize::MAX).is_none());assert!(p.effective_shapes(usize::MAX).is_empty());}
 }

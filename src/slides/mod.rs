@@ -122,6 +122,9 @@ pub struct SlidesView {
     shadow_dialog: Option<shadow::Dialog>,
     smartart_editor: Option<smartart_editor::Dialog>,
     chart_editor: Option<chart_editor::Dialog>,
+    /// 母版视图: editing a slide master or one of its layouts instead of a slide.
+    master_mode: bool,
+    master_part: Option<String>,
 }
 
 impl SlidesView {
@@ -156,7 +159,7 @@ impl SlidesView {
                 cx.emit(DocViewEvent::Changed);
             }
         }));
-        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, save_fingerprint:None, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim:None,presenter:false,show_started:None,audience:None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None,smartart_editor:None,chart_editor:None }
+        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, master_mode:false, master_part:None, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, save_fingerprint:None, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim:None,presenter:false,show_started:None,audience:None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None,smartart_editor:None,chart_editor:None }
     }
 
     /// Record the slides before a change (撤销).
@@ -167,12 +170,23 @@ impl SlidesView {
     }
 
     pub fn changed(&mut self, cx: &mut Context<Self>) {
-        if let Some(s) = self.pres.slides.get_mut(self.current) {
+        let mut changed = true;
+        if let Some(part) = self.active_master_part().map(str::to_string) {
+            if self.pres.master_part_editable(&part) {
+                if let Err(e) = self.pres.master_changed(&part) {
+                    self.note = Some(crate::localized_format!("母版包含暂不支持完整编辑的对象：{}", "This master contains objects that cannot be fully edited: {}", e).into());
+                }
+            } else {
+                changed = false;
+            }
+        } else if let Some(s) = self.pres.slides.get_mut(self.current) {
             s.animations.reconcile(&s.shapes);
             s.dirty = true;
         }
-        self.dirty = true;
-        cx.emit(DocViewEvent::Changed);
+        if changed {
+            self.dirty = true;
+            cx.emit(DocViewEvent::Changed);
+        }
         cx.notify();
     }
 
@@ -205,6 +219,10 @@ impl SlidesView {
             s.notes_dirty = true;
         }
         self.notes_for = None;
+        if self.master_mode && self.master_part.as_deref().is_some_and(|part| self.pres.pkg.text(part).is_none()) {
+            self.master_mode = false;
+            self.master_part = None;
+        }
         self.current = self.current.min(self.pres.slides.len() - 1);
         self.sync_animation_selection_after_history(cx);
         self.selected = None;
@@ -266,7 +284,7 @@ impl SlidesView {
         let min_y = ixs.iter().map(|&i| shapes[i].y).min().unwrap_or(0);
         let max_x = ixs.iter().map(|&i| shapes[i].x + shapes[i].w).max().unwrap_or(0);
         let max_y = ixs.iter().map(|&i| shapes[i].y + shapes[i].h).max().unwrap_or(0);
-        let id = self.pres.next_shape_id(self.current);
+        let id = self.next_shape_id();
         let mut g = Shape::new(id, &format!("组合 {id}"), "rect", (min_x, min_y, max_x - min_x, max_y - min_y));
         g.kind = Kind::Group;
         g.children = ixs.iter().map(|&i| shapes[i].clone()).collect();
@@ -323,11 +341,96 @@ impl SlidesView {
         }
     }
 
-    /// Shapes of the current editing context: the slide, or a group's children.
+    fn active_master_part(&self) -> Option<&str> {
+        self.master_mode.then_some(self.master_part.as_deref()).flatten()
+    }
+
+    pub fn in_master_mode(&self) -> bool {
+        self.master_mode
+    }
+
+    pub(super) fn master_mode_blocked(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.master_mode { return false; }
+        self.note = Some(crate::settings::tr("请先关闭母版视图，再编辑幻灯片或使用放映/插图功能", "Close master view before editing slides or using slideshow/illustration features").into());
+        cx.notify();
+        true
+    }
+
+    pub fn master_pages(&self) -> Vec<(String, String, bool)> {
+        self.pres.master_pages()
+    }
+
+    fn select_master_part(&mut self, part: &str, cx: &mut Context<Self>) {
+        if self.editing { return; }
+        let editable = self.pres.ensure_master_part(part);
+        self.master_mode = true;
+        self.master_part = Some(part.to_string());
+        self.clear_sel();
+        self.group_stack.clear();
+        self.clear_curve_mode();
+        self.animation.pane = false;
+        if !editable {
+            self.note = Some(crate::settings::tr("此母版或版式包含暂不支持完整编辑的对象，已按只读打开", "This master or layout contains objects that cannot be fully edited; opened read-only").into());
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_master_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.master_mode {
+            self.close_master_view(window, cx);
+            return;
+        }
+        self.end_edit(window, cx);
+        if self.editing { return; }
+        let Some(part) = self.pres.master_part_for_slide(self.current) else {
+            self.note = Some(crate::settings::tr("此演示文稿没有幻灯片母版", "This presentation has no slide master").into());
+            cx.notify();
+            return;
+        };
+        self.select_master_part(&part, cx);
+        window.focus(&self.focus);
+    }
+
+    pub fn close_master_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_edit(window, cx);
+        if self.editing { return; }
+        self.master_mode = false;
+        self.master_part = None;
+        self.clear_sel();
+        self.group_stack.clear();
+        self.clear_curve_mode();
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    pub fn set_master_background(&mut self, color: Option<u32>, cx: &mut Context<Self>) {
+        let Some(part) = self.active_master_part().map(str::to_string) else { return };
+        if !self.pres.master_part_editable(&part) { return; }
+        self.checkpoint();
+        self.pres.set_master_background(&part, color);
+        self.changed(cx);
+    }
+
+    fn next_shape_id(&self) -> u32 {
+        if let Some(part) = self.active_master_part() {
+            self.pres.master_next_shape_id(part)
+        } else {
+            self.pres.next_shape_id(self.current)
+        }
+    }
+
+    /// Shapes of the current editing context: the slide/master, or a group's children.
     fn active_shapes(&self) -> &[Shape] {
-        let mut list: &[Shape] = match self.pres.slides.get(self.current) {
-            Some(s) => &s.shapes,
-            None => return &[],
+        let mut list: &[Shape] = if let Some(part) = self.active_master_part() {
+            match self.pres.master_shapes(part) {
+                Some(shapes) => shapes,
+                None => return &[],
+            }
+        } else {
+            match self.pres.slides.get(self.current) {
+                Some(s) => &s.shapes,
+                None => return &[],
+            }
         };
         for g in &self.group_stack {
             let Some(s) = list.get(*g) else { return &[] };
@@ -338,7 +441,12 @@ impl SlidesView {
 
     fn active_vec_mut(&mut self) -> Option<&mut Vec<Shape>> {
         let stack = self.group_stack.clone();
-        let mut v = &mut self.pres.slides.get_mut(self.current)?.shapes;
+        let mut v = if let Some(part) = self.active_master_part().map(str::to_string) {
+            if !self.pres.master_part_editable(&part) { return None; }
+            self.pres.master_shapes_mut(&part)?
+        } else {
+            &mut self.pres.slides.get_mut(self.current)?.shapes
+        };
         for g in stack {
             v = &mut v.get_mut(g)?.children;
         }
@@ -350,11 +458,7 @@ impl SlidesView {
     }
 
     fn active_shape_mut(&mut self, i: usize) -> Option<&mut Shape> {
-        let stack = self.group_stack.clone();
-        let mut v = &mut self.pres.slides.get_mut(self.current)?.shapes;
-        for g in stack {
-            v = &mut v.get_mut(g)?.children;
-        }
+        let v = self.active_vec_mut()?;
         v.get_mut(i)
     }
 
@@ -380,7 +484,8 @@ impl SlidesView {
 
     fn finish_curve_drag(&mut self) {
         let Some(drag) = self.curve_drag.take() else { return };
-        if !slides_equal(&drag.before.slides, &self.pres.slides) {
+        let master_same = self.active_master_part().is_none_or(|part| self.pres.pkg.text(part) == drag.before.pkg.text(part));
+        if !master_same || !slides_equal(&drag.before.slides, &self.pres.slides) {
             self.undo.push(drag.before);
             if self.undo.len() > 100 { self.undo.remove(0); }
             self.redo.clear();
@@ -425,7 +530,7 @@ impl SlidesView {
         self.checkpoint();
         let (w, h) = self.pres.size;
         let (sw, sh) = (w / 3, h / 3);
-        let id = self.pres.next_shape_id(self.current);
+        let id = self.next_shape_id();
         let mut s = Shape::new(id, &format!("Curve {id}"), "custom", ((w - sw) / 2, (h - sh) / 2, sw, sh));
         s.freeform = Some(Geometry::sample());
         s.fill = None;
@@ -512,7 +617,7 @@ impl SlidesView {
     // ---- slide commands
 
     pub fn new_slide(&mut self, cx: &mut Context<Self>) {
-        if self.editing { return; }
+        if self.editing || self.master_mode_blocked(cx) { return; }
         self.checkpoint();
         self.clear_curve_mode();
         self.group_stack.clear();
@@ -524,7 +629,7 @@ impl SlidesView {
     }
 
     pub fn duplicate_slide(&mut self, cx: &mut Context<Self>) {
-        if self.editing { return; }
+        if self.editing || self.master_mode_blocked(cx) { return; }
         self.checkpoint();
         self.clear_curve_mode();
         self.group_stack.clear();
@@ -535,7 +640,7 @@ impl SlidesView {
     }
 
     pub fn delete_slide(&mut self, cx: &mut Context<Self>) {
-        if self.editing { return; }
+        if self.editing || self.master_mode_blocked(cx) { return; }
         if self.pres.slides.len() > 1 {
             self.checkpoint();
             self.clear_curve_mode();
@@ -550,7 +655,7 @@ impl SlidesView {
     }
 
     pub fn move_slide(&mut self, up: bool, cx: &mut Context<Self>) {
-        if self.editing { return; }
+        if self.editing || self.master_mode_blocked(cx) { return; }
         let to = if up { self.current.checked_sub(1) } else { Some(self.current + 1).filter(|t| *t < self.pres.slides.len()) };
         if let Some(to) = to {
             self.checkpoint();
@@ -569,7 +674,7 @@ impl SlidesView {
         self.checkpoint();
         self.clear_curve_mode();
         let (w, h) = self.pres.size;
-        let id = self.pres.next_shape_id(self.current);
+        let id = self.next_shape_id();
         let name = if text { format!("TextBox {id}") } else { format!("Shape {id}") };
         let line = matches!(geom, "line" | "arrow");
         let (sw, sh) = if text { (w / 3, h / 10) } else if line { (w / 4, h / 6) } else { (w / 5, h / 4) };
@@ -591,8 +696,115 @@ impl SlidesView {
         self.changed(cx);
     }
 
+    /// Add a blank master and open it.
+    pub fn insert_master(&mut self, cx: &mut Context<Self>) {
+        if !self.master_mode { return; }
+        self.checkpoint();
+        let n = self.master_pages().iter().filter(|(_, _, is_master)| *is_master).count() + 1;
+        match self.pres.add_master(&crate::localized_format!("自定义母版 {}", "Custom Master {}", n)) {
+            Ok((master, _)) => {
+                self.select_master_part(&master, cx);
+                self.dirty = true;
+                cx.emit(DocViewEvent::Changed);
+            }
+            Err(e) => self.note = Some(crate::localized_format!("无法插入母版：{}", "Could not insert master: {}", e).into()),
+        }
+        cx.notify();
+    }
+
+    /// Add a blank layout under the current master and open it.
+    pub fn insert_master_layout(&mut self, cx: &mut Context<Self>) {
+        let Some(part) = self.active_master_part().map(str::to_string) else { return };
+        let Some(master) = self.pres.master_of_part(&part) else { return };
+        self.checkpoint();
+        let n = self.master_pages().iter().filter(|(_, _, is_master)| !is_master).count() + 1;
+        match self.pres.add_master_layout(&master, &crate::localized_format!("自定义版式 {}", "Custom Layout {}", n)) {
+            Ok(layout) => {
+                self.select_master_part(&layout, cx);
+                self.dirty = true;
+                cx.emit(DocViewEvent::Changed);
+            }
+            Err(e) => self.note = Some(crate::localized_format!("无法插入版式：{}", "Could not insert layout: {}", e).into()),
+        }
+        cx.notify();
+    }
+
+    /// Delete the current unused master/layout, then open its nearest parent.
+    pub fn delete_master_page(&mut self, cx: &mut Context<Self>) {
+        let Some(part) = self.active_master_part().map(str::to_string) else { return };
+        let Some((_, _, is_master)) = self.master_pages().into_iter().find(|(p, _, _)| p == &part) else { return };
+        let parent = self.pres.master_of_part(&part);
+        self.checkpoint();
+        let result = if is_master { self.pres.delete_master(&part) } else { self.pres.delete_master_layout(&part) };
+        match result {
+            Ok(()) => {
+                let next = if !is_master { parent } else { None }.filter(|p| self.pres.pkg.text(p).is_some())
+                    .or_else(|| self.master_pages().into_iter().find(|(_, _, is_master)| *is_master).map(|(p, _, _)| p));
+                if let Some(next) = next { self.select_master_part(&next, cx); }
+                self.dirty = true;
+                cx.emit(DocViewEvent::Changed);
+            }
+            Err(e) => {
+                self.undo.pop();
+                self.note = Some(crate::localized_format!("无法删除：{}", "Could not delete: {}", e).into());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Insert a placeholder into the current master/layout (母版视图).
+    pub fn insert_master_placeholder(&mut self, kind: &'static str, cx: &mut Context<Self>) {
+        if self.editing { return; }
+        let Some(part) = self.active_master_part().map(str::to_string) else { return };
+        if !self.pres.master_part_editable(&part) { return; }
+        fn placeholders(shapes: &[Shape], out: &mut Vec<(String, Option<u32>)>) {
+            for shape in shapes {
+                if let Some(ph) = &shape.ph { out.push(ph.clone()); }
+                placeholders(&shape.children, out);
+            }
+        }
+        let mut existing = vec![];
+        placeholders(self.active_shapes(), &mut existing);
+        if matches!(kind, "title" | "ctrTitle" | "subTitle" | "dt" | "ftr" | "sldNum") && existing.iter().any(|(t, _)| t == kind) {
+            self.note = Some(crate::settings::tr("此占位符已存在", "This placeholder already exists").into());
+            cx.notify();
+            return;
+        }
+        let idx = if matches!(kind, "body" | "obj") {
+            let used: std::collections::BTreeSet<u32> = existing.iter().filter_map(|(_, i)| *i).collect();
+            Some((1..=255).find(|i| !used.contains(i)).unwrap_or(1))
+        } else {
+            None
+        };
+        self.checkpoint();
+        self.clear_curve_mode();
+        let (w, h) = self.pres.size;
+        let id = self.next_shape_id();
+        let frame = match kind {
+            "title" | "ctrTitle" => (w / 10, h / 10, w * 4 / 5, h / 8),
+            "subTitle" => (w / 5, h * 3 / 10, w * 3 / 5, h / 8),
+            "dt" => (w / 20, h * 9 / 10, w / 4, h / 20),
+            "ftr" => (w * 3 / 8, h * 9 / 10, w / 4, h / 20),
+            "sldNum" => (w * 17 / 20, h * 9 / 10, w / 12, h / 20),
+            _ => (w / 10, h * 3 / 10, w * 4 / 5, h / 2),
+        };
+        let mut shape = Shape::new(id, &format!("Placeholder {id}"), "rect", frame);
+        shape.ph = Some((kind.into(), idx));
+        shape.text = Some(TextBody { paras: vec![Para { def_size: if matches!(kind, "title" | "ctrTitle") { 32. } else { 18. }, ..Default::default() }], scale: 1., ..Default::default() });
+        if let Some(v) = self.active_vec_mut() {
+            v.push(shape);
+            self.selected = Some(v.len() - 1);
+        }
+        self.changed(cx);
+    }
+
     pub fn insert_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_edit(window,cx); if self.editing { return; }
+        if self.master_mode {
+            self.note = Some(crate::settings::tr("母版视图暂不支持插入媒体", "Inserting media in master view is not supported yet").into());
+            cx.notify();
+            return;
+        }
         let picked = crate::devtools::take_pick();
         let rx = picked.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None, extensions: Some(vec!["png".into(), "jpg".into(), "jpeg".into(), "gif".into(), "bmp".into()]) }));
         cx.spawn_in(window, async move |this, cx| {
@@ -676,6 +888,7 @@ impl SlidesView {
 
     /// 表格: insert a row/column after the current cell (once when already there).
     pub fn table_insert(&mut self, row: bool, window:&mut Window, cx: &mut Context<Self>) {
+        if self.master_mode_blocked(cx) { return; }
         self.end_edit(window,cx);if self.editing {return;}
         let Some(s)=self.selected.and_then(|i|self.active_shape(i)).filter(|s|s.kind==Kind::Table) else {return;};let count=if row {s.table.len()} else {s.table.first().map_or(0,Vec::len)};if count==0||count>=256 {return;}
         let (r, c) = self.tcell;
@@ -690,6 +903,7 @@ impl SlidesView {
 
     /// 表格: delete the current row / column (the last one is kept).
     pub fn table_delete(&mut self, row: bool, window:&mut Window, cx: &mut Context<Self>) {
+        if self.master_mode_blocked(cx) { return; }
         self.end_edit(window,cx);if self.editing {return;}
         let Some(s)=self.selected.and_then(|i|self.active_shape(i)).filter(|s|s.kind==Kind::Table) else {return;};if (if row {s.table.len()} else {s.table.first().map_or(0,Vec::len)})<=1 {return;}
         let (r, c) = self.tcell;
@@ -700,13 +914,14 @@ impl SlidesView {
     }
 
     pub fn table_merge(&mut self,split:bool,window:&mut Window,cx:&mut Context<Self>) {
+        if self.master_mode_blocked(cx) { return; }
         self.end_edit(window,cx);if self.editing {return;}let Some(index)=self.selected else {return;};let Some(s)=self.active_shape(index).filter(|s|s.kind==Kind::Table) else {return;};let id=s.id;let (r,c)=self.tcell;let (_,r0,c0,r1,c1)=self.cell_sel.filter(|sel|sel.0==id).unwrap_or((id,r,c,r,c));let Some(range)=s.table_selection(r0,c0,r1,c1) else {return;};
         self.table_mutation(index,|s| {if split {s.table_unmerge(range);}else{s.table_merge(range);}},cx);self.tcell=(range[0],range[1]);self.cell_sel=Some((id,range[0],range[1],range[2],range[3]));cx.notify();
     }
 
     pub fn delete_shape(&mut self, cx: &mut Context<Self>) {
         if self.editing { return; }
-        if !self.pres.slides[self.current].animations.editable() {self.note=Some("此页包含只读时间树，不能删除目标 / Read-only timing: shape deletion disabled to protect targets".into());cx.notify();return;}
+        if !self.master_mode && !self.pres.slides[self.current].animations.editable() {self.note=Some("此页包含只读时间树，不能删除目标 / Read-only timing: shape deletion disabled to protect targets".into());cx.notify();return;}
         let mut ixs = self.sel_ixs();
         if ixs.is_empty() {
             return;
@@ -745,7 +960,7 @@ impl SlidesView {
 
     /// Whether every run of the selection has `get` (Ribbon toggle state).
     pub fn runs_all(&self, get: fn(&Run) -> bool) -> bool {
-        let Some(t) = self.selected.and_then(|i| self.pres.slides.get(self.current)?.shapes.get(i)).and_then(|s| s.text.as_ref()) else { return false };
+        let Some(t) = self.selected.and_then(|i| self.active_shape(i)).and_then(|s| s.text.as_ref()) else { return false };
         let mut runs = t.paras.iter().flat_map(|p| &p.runs).peekable();
         runs.peek().is_some() && runs.all(get)
     }
@@ -768,7 +983,14 @@ impl SlidesView {
         if let Some(c) = c {
             self.last_fill = c;
         }
-        if self.is_table() {let (r,col)=self.tcell;self.table_mutation(self.selected.unwrap(),|s| {if s.table.get(r).and_then(|r|r.get(col)).is_some()&&s.cell_style(r,col).fill!=c {s.set_cell_fill(r,col,c);}},cx);return;}
+        if self.is_table() {
+            if self.master_mode {
+                self.note = Some(crate::settings::tr("母版视图暂不支持编辑表格单元格", "Editing table cells in master view is not supported yet").into());
+                cx.notify();
+                return;
+            }
+            let (r,col)=self.tcell;self.table_mutation(self.selected.unwrap(),|s| {if s.table.get(r).and_then(|r|r.get(col)).is_some()&&s.cell_style(r,col).fill!=c {s.set_cell_fill(r,col,c);}},cx);return;
+        }
         self.restyle(move |s| {s.fill=c;s.fill_grad=None;}, cx);
     }
 
@@ -809,7 +1031,8 @@ impl SlidesView {
     /// backward / back.
     pub fn arrange(&mut self, to: &str, cx: &mut Context<Self>) {
         let Some(i) = self.selected else { return };
-        let n = self.pres.slides[self.current].shapes.len();
+        let n = self.active_shapes().len();
+        if n == 0 { return; }
         let j = match to {
             "front" => n - 1,
             "forward" => (i + 1).min(n - 1),
@@ -820,10 +1043,10 @@ impl SlidesView {
             return;
         }
         self.checkpoint();
-        let slide = &mut self.pres.slides[self.current];
-        let sh = slide.shapes.remove(i);
-        slide.shapes.insert(j, sh);
-        slide.dirty = true;
+        let Some(v) = self.active_vec_mut() else { return };
+        if i >= v.len() { return; }
+        let sh = v.remove(i);
+        v.insert(j, sh);
         self.clear_curve_mode();
         self.selected = Some(j);
         self.changed(cx);
@@ -870,7 +1093,7 @@ impl SlidesView {
 
     /// The first run's typeface / size, for the Ribbon boxes.
     pub fn font_value(&self) -> (String, String) {
-        let s = self.selected.and_then(|i| self.pres.slides.get(self.current)?.shapes.get(i));
+        let s = self.selected.and_then(|i| self.active_shape(i));
         let p = s.and_then(|s| s.text.as_ref()).and_then(|t| t.paras.iter().find(|p| !p.runs.is_empty()).or(t.paras.first()));
         let r = p.and_then(|p| p.runs.first());
         let font = r.and_then(|r| r.font.clone()).unwrap_or_else(|| { let f = &self.pres.theme.minor_font; if f.is_empty() { "等线".into() } else { f.clone() } });
@@ -879,7 +1102,7 @@ impl SlidesView {
     }
 
     pub fn new_slide_layout(&mut self, layout: Option<String>, cx: &mut Context<Self>) {
-        if self.editing { return; }
+        if self.editing || self.master_mode_blocked(cx) { return; }
         self.checkpoint();
         self.clear_curve_mode();
         self.current = self.pres.add_slide(Some(self.current), layout.as_deref());
@@ -1036,7 +1259,7 @@ impl SlidesView {
     }
 
     pub fn start_show(&mut self, from: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show.is_some()||self.gradient_pending(cx)||self.smartart_pending(cx)||self.chart_editor_pending(cx) {return;}
+        if self.show.is_some()||self.gradient_pending(cx)||self.smartart_pending(cx)||self.chart_editor_pending(cx)||self.master_mode_blocked(cx) {return;}
         self.end_edit(window,cx);if self.editing||self.pres.slides.is_empty() {return;}
         self.close_audience(cx);
         self.finish_curve_drag();
@@ -1147,7 +1370,12 @@ impl SlidesView {
                     cx.stop_propagation();
                     return;
                 }
-                // Esc leaves the current group first, then clears the selection.
+                // Esc leaves the current group first, then clears the selection, then leaves master view.
+                if self.master_mode && self.group_stack.is_empty() && self.selected.is_none() {
+                    self.close_master_view(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 self.group_stack.pop();
                 self.clear_sel();
                 self.cell_sel = None;
@@ -1157,7 +1385,7 @@ impl SlidesView {
             ("g", true) if k.modifiers.shift => self.ungroup_selected(cx),
             ("g", true) => self.group_selected(cx),
             ("a", true) => {
-                let n = self.pres.slides[self.current].shapes.len();
+                let n = self.active_shapes().len();
                 self.set_sel((0..n).collect());
                 cx.notify();
             }
@@ -1174,7 +1402,7 @@ impl SlidesView {
                         s.set_frame((s.x+dx,s.y+dy,s.w,s.h));
                     }
                     self.changed(cx);
-                } else {
+                } else if !self.master_mode {
                     let n = self.pres.slides.len();
                     self.clear_curve_mode();
                     let current=if matches!(dir, "up" | "left") { self.current.saturating_sub(1) } else { (self.current + 1).min(n - 1) };
@@ -1377,7 +1605,11 @@ impl DocView for SlidesView {
 
     fn status_items(&self, _cx: &App) -> Vec<SharedString> {
         let mut v: Vec<SharedString> = self.note.iter().cloned().collect();
-        v.push(crate::localized_format!("幻灯片 第 {} 张，共 {} 张", "Slide {} of {}", self.current + 1, self.pres.slides.len()).into());
+        if self.master_mode {
+            v.push(crate::settings::tr("母版视图", "Master view").into());
+        } else {
+            v.push(crate::localized_format!("幻灯片 第 {} 张，共 {} 张", "Slide {} of {}", self.current + 1, self.pres.slides.len()).into());
+        }
         v
     }
 
@@ -1471,35 +1703,95 @@ impl Render for SlidesView {
             self.notes_for = Some(self.current);
         }
         let accent = fluent::accent(Family::Slides);
-        let thumbs: Vec<AnyElement> = (0..n)
-            .map(|i| {
-                let ts = THUMB_W / sw;
-                let on = i == self.current;
-                div()
-                    .id(("slide-thumb", i))
-                    .debug_selector(move || format!("slide-thumb-{i}"))
+        let mut thumbs: Vec<AnyElement> = vec![];
+        if self.master_mode {
+            let pages = self.master_pages();
+            let mut master_no = 0usize;
+            let mut layout_no = 0usize;
+            for (page_ix, (part, name, is_master)) in pages.into_iter().enumerate() {
+                let ts = (THUMB_W - 32.) / sw;
+                if is_master { master_no += 1; layout_no = 0; } else { layout_no += 1; }
+                let label = if is_master {
+                    crate::localized_format!("母版 {}", "Master {}", master_no)
+                } else if name.is_empty() {
+                    crate::localized_format!("版式 {}", "Layout {}", layout_no)
+                } else {
+                    name
+                };
+                let on = self.master_part.as_deref() == Some(part.as_str());
+                let click_part = part.clone();
+                let preview = draw::master(self, &part, ts, false);
+                thumbs.push(div()
+                    .id(("master-thumb", page_ix))
                     .flex()
                     .gap(px(6.))
                     .px(px(8.))
                     .py(px(6.))
+                    .when(!is_master, |d| d.pl(px(10.)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |v, _, window, cx| {
                         v.end_edit(window, cx);
                         if v.editing { return; }
-                        v.clear_curve_mode();
-                        if v.current!=i {v.current=i;v.clear_animation_selection();}
-                        v.selected = None;
+                        v.select_master_part(&click_part, cx);
                         window.focus(&v.focus);
-                        cx.notify();
                     }))
-                    .child(div().w(px(18.)).text_size(px(11.)).text_color(if on { accent } else { fluent::text_secondary() }).child((i + 1).to_string()))
-                    .child(div().rounded(px(4.)).border_2().border_color(if on { accent } else { gpui::transparent_black() }).child(div().border_1().border_color(fluent::divider()).child(draw::slide(self, i, ts, false))))
-                    .into_any_element()
-            })
-            .collect();
-        let rail = div().id("slide-rail").w(px(RAIL_W)).h_full().flex_none().overflow_y_scroll().bg(fluent::window_bg()).border_r_1().border_color(fluent::divider()).py(px(6.)).children(thumbs);
+                    .child(div().w(px(34.)).text_size(px(11.)).text_color(if on { accent } else { fluent::text_secondary() }).child(label))
+                    .child(div().rounded(px(4.)).border_2().border_color(if on { accent } else { gpui::transparent_black() }).child(div().border_1().border_color(fluent::divider()).child(preview)))
+                    .into_any_element());
+            }
+        } else {
+            thumbs = (0..n)
+                .map(|i| {
+                    let ts = THUMB_W / sw;
+                    let on = i == self.current;
+                    div()
+                        .id(("slide-thumb", i))
+                        .debug_selector(move || format!("slide-thumb-{i}"))
+                        .flex()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.end_edit(window, cx);
+                            if v.editing { return; }
+                            v.clear_curve_mode();
+                            if v.current!=i {v.current=i;v.clear_animation_selection();}
+                            v.selected = None;
+                            window.focus(&v.focus);
+                            cx.notify();
+                        }))
+                        .child(div().w(px(18.)).text_size(px(11.)).text_color(if on { accent } else { fluent::text_secondary() }).child((i + 1).to_string()))
+                        .child(div().rounded(px(4.)).border_2().border_color(if on { accent } else { gpui::transparent_black() }).child(div().border_1().border_color(fluent::divider()).child(draw::slide(self, i, ts, false))))
+                        .into_any_element()
+                })
+                .collect();
+        }
+        let close_master = div()
+            .id("close-master-view")
+            .mx(px(8.))
+            .my(px(4.))
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(4.))
+            .bg(accent.opacity(0.10))
+            .text_size(px(12.))
+            .text_color(accent)
+            .cursor_pointer()
+            .child(crate::settings::tr("关闭母版视图", "Close Master View"))
+            .on_click(cx.listener(|v, _, window, cx| v.close_master_view(window, cx)));
+        let rail = div().id("slide-rail").w(px(RAIL_W)).h_full().flex_none().overflow_y_scroll().bg(fluent::window_bg()).border_r_1().border_color(fluent::divider()).py(px(6.)).when(self.master_mode, |d| d.child(close_master)).children(thumbs);
         // The canvas with selection chrome.
-        let mut canvas = div().relative().shadow_lg().child(draw::slide(self, self.current, scale, true));
+        let master_part = self.master_part.clone();
+        let mut canvas = if self.master_mode {
+            if let Some(part) = master_part.as_deref() {
+                div().relative().shadow_lg().child(draw::master(self, part, scale, true))
+            } else {
+                div().relative().shadow_lg().child(draw::slide(self, self.current, scale, true))
+            }
+        } else {
+            div().relative().shadow_lg().child(draw::slide(self, self.current, scale, true))
+        };
         for (ix, sel) in self
             .sel_ixs()
             .into_iter()
@@ -1632,7 +1924,7 @@ impl Render for SlidesView {
                 let (ex, ey) = ((mx / s) as i64, (my / s) as i64);
                 let tol = (6. / s) as i64;
                 // A 表格: column edges resize, cells select (before the shape hit).
-                if let Some((row, col, edge)) = v.table_hit(ex, ey) {
+                if !v.master_mode && let Some((row, col, edge)) = v.table_hit(ex, ey) {
                     let (id, cols) = v
                         .selected
                         .and_then(|i| v.active_shape(i))
@@ -1708,7 +2000,7 @@ impl Render for SlidesView {
                             cx.notify();
                             return;
                         }
-                        if kind == Kind::Table {
+                        if kind == Kind::Table && !v.master_mode {
                             let (row,col)=sh.cell_at(ex,ey).unwrap_or((0,0));
                             v.begin_table_cell(at, row, col, window, cx);
                         } else {
@@ -1815,7 +2107,8 @@ impl Render for SlidesView {
                 }
                 if v.drag.take().is_some() {
                     // A click without movement leaves an empty undo step; drop it.
-                    if v.undo.last().is_some_and(|u| u.slides.len() == v.pres.slides.len() && slides_equal(&u.slides, &v.pres.slides)) {
+                    let master_same = v.active_master_part().is_none_or(|part| v.undo.last().is_some_and(|u| u.pkg.text(part) == v.pres.pkg.text(part)));
+                    if master_same && v.undo.last().is_some_and(|u| u.slides.len() == v.pres.slides.len() && slides_equal(&u.slides, &v.pres.slides)) {
                         v.undo.pop();
                     }
                     cx.notify();
@@ -1851,9 +2144,8 @@ impl Render for SlidesView {
                             .border_t_1()
                             .border_color(fluent::divider())
                             .overflow_y_scroll()
-                            .cursor_text()
-                            .on_click(cx.listener(|v, _, window, cx| window.focus(&v.notes.focus_handle(cx))))
-                            .child(self.notes.clone()),
+                            .when(!self.master_mode, |d| d.cursor_text().on_click(cx.listener(|v, _, window, cx| window.focus(&v.notes.focus_handle(cx)))).child(self.notes.clone()))
+                            .when(self.master_mode, |d| d.flex().items_center().text_size(px(13.)).text_color(fluent::text_secondary()).child(crate::settings::tr("母版视图：这里的更改会影响使用此母版或版式的幻灯片", "Master view: changes here affect slides using this master or layout"))),
                     ),
             )
             .when(self.animation.pane,|d|d.child(self.animation_pane(cx)))

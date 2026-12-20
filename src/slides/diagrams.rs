@@ -74,7 +74,7 @@ impl SlidesView {
     }
 
     pub fn insert_chart(&mut self, kind: ChartKind, window: &mut Window, cx: &mut Context<Self>) {
-        self.end_edit(window,cx); if self.editing { return; }
+        self.end_edit(window,cx); if self.editing || self.master_mode_blocked(cx) { return; }
         if let Some((chart,target_id))=self.shape_mut().and_then(|shape|shape.chart.as_ref().map(|chart|(chart.clone(),shape.id))) {
             let mut candidate=chart.clone();if let Err(error)=candidate.set_kind(kind){self.note=Some(error.to_string().into());cx.notify();return;}
             if candidate==chart{return;}
@@ -112,7 +112,7 @@ impl SlidesView {
         self.checkpoint();if let Some(shape)=self.shape_mut(){shape.chart=Some(candidate);shape.chart_has_explicit_axes=axes;shape.dirty=true;}self.changed(cx);
     }
     pub fn insert_smartart(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
-        self.end_edit(window,cx); if self.editing { return; }
+        self.end_edit(window,cx); if self.editing || self.master_mode_blocked(cx) { return; }
         if self.shape_mut().is_some_and(|s|s.diagram_parts.as_ref().and_then(|p|p.foreign_text.as_ref()).is_some()) { self.note=Some("外来图示布局不可转换 / Foreign diagram layout cannot be converted".into());cx.notify();return; }
         if let Some(mut art)=self.shape_mut().and_then(|s|s.smart_art.clone()) { if let Err(error)=art.set_layout(layout){self.note=Some(error.into());cx.notify();return;}
 
