@@ -1187,7 +1187,8 @@ impl SlidesView {
                 let proto_r = proto_p.runs.first().cloned().unwrap_or_default();
                 t.paras = text.split('\n').enumerate().map(|(i, line)| {
                     let mut p = t.paras.get(i).cloned().unwrap_or_else(|| proto_p.clone());
-                    let r = p.runs.first().cloned().unwrap_or_else(|| proto_r.clone());
+                    // An empty placeholder paragraph starts from what it inherits.
+                    let r = p.runs.first().cloned().or_else(|| p.inherited.as_ref().map(|i| i.run())).unwrap_or_else(|| proto_r.clone());
                     p.runs = if line.is_empty() { vec![] } else { vec![Run { text: line.to_string(), ..r }] };
                     p
                 }).collect();

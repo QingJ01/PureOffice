@@ -607,6 +607,7 @@ fn text_body(node: &Node, graphic: &Props, styles: &Styles, warnings: &mut Vec<S
             level: 0,
             bullet: false,
             def_size: props.size.unwrap_or(18.),
+            inherited: None,
         });
     }
     body
