@@ -1,7 +1,7 @@
 use crate::{Workbook,calc};
 use calc::expressions::{lexer::{Lexer,LexerMode},parser::{new_parser_english,Node},token::TokenType,types::CellReferenceRC};
 
-fn string_literal(value:&str)->bool {
+pub(crate) fn string_literal(value:&str)->bool {
     let mut lexer=Lexer::new(value,LexerMode::A1,calc::locale::get_default_locale(),calc::language::get_default_language());
     matches!(lexer.next_token(),TokenType::String(_))&&lexer.next_token()==TokenType::EOF
 }

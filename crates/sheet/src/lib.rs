@@ -17,6 +17,7 @@ pub mod pagesetup;
 pub mod pivot;
 mod preserve;
 mod validation;
+mod data_validation;
 pub mod xls;
 mod xls_formula;
 mod xls_names;
@@ -24,6 +25,7 @@ mod xls_styles;
 
 pub use autofilter::{AutoFilter, Cmp, FilterCol};
 pub use charts::{ChartAnchor, ChartMarker, ChartObject, ChartRect};
+pub use data_validation::{DataValidation, DvErrorStyle, DvKind, DvOperator, time_serial_input};
 pub use ironcalc::base::UserModel;
 pub use pagesetup::PageSetup;
 pub use ironcalc::base as calc;
@@ -94,6 +96,10 @@ pub struct Workbook {
     pub print: HashMap<String, PageSetup>,
     /// Sheets whose print settings were edited; only these are rewritten.
     pub print_dirty: HashSet<String>,
+    /// Editable data-validation rules keyed by sheet name.
+    pub validations: HashMap<String, Vec<data_validation::DataValidation>>,
+    /// Sheets whose validation XML is rewritten on save.
+    pub validation_dirty: HashSet<String>,
     pub charts: Vec<ChartObject>,
     pub pivots: Vec<pivot::Pivot>,
     /// Opened from a 1904 workbook and converted to the 1900 date system;
@@ -104,7 +110,7 @@ pub struct Workbook {
 impl Workbook {
     pub fn new(name: &str) -> Workbook {
         let model = UserModel::new_empty(Box::leak(name.to_string().into_boxed_str()), LOCALE, TZ, LANG).expect("empty workbook");
-        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new(), charts: vec![], pivots: vec![], date1904_converted: false }
+        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new(), validations: HashMap::new(), validation_dirty: HashSet::new(), charts: vec![], pivots: vec![], date1904_converted: false }
     }
 
     /// Open `bytes` as `kind` (from [`pureoffice_opc::sniff`]).
@@ -130,6 +136,7 @@ impl Workbook {
                 // the editable copy lives on the Workbook.
                 let mut filters = HashMap::new();
                 let mut print = HashMap::new();
+                let mut validations = HashMap::new();
                 if let Some(main) = pkg.main_part() {
                     for (name, part) in preserve::sheet_parts(&pkg, &main) {
                         if let Some(xml) = pkg.text(&part) {
@@ -137,14 +144,18 @@ impl Workbook {
                                 filters.insert(name.clone(), f);
                             }
                             if let Some(ps) = pagesetup::parse(&xml) {
-                                print.insert(name, ps);
+                                print.insert(name.clone(), ps);
+                            }
+                            let rules = data_validation::parse(&xml);
+                            if !rules.is_empty() {
+                                validations.insert(name, rules);
                             }
                         }
                     }
                 }
                 let charts = charts::read(&pkg);
                 let pivots = pivot::read(&pkg,&model);
-                let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), charts, pivots, date1904_converted: date1904 };
+                let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), validations, validation_dirty: HashSet::new(), charts, pivots, date1904_converted: date1904 };
                 if date1904 {
                     date_system::shift_dates(&mut workbook);
                 }
@@ -187,6 +198,7 @@ impl Workbook {
                 };
                 autofilter::apply(&mut pkg, self);
                 pagesetup::apply(&mut pkg, self);
+                data_validation::apply(&mut pkg, self);
                 charts::apply(&mut pkg, self)?;
                 pivot::apply(&mut pkg, self);
                 preserve::write_border_styles(&mut pkg, &self.model.get_model().workbook)?;
@@ -268,6 +280,26 @@ impl Workbook {
         if let Some(filter) = self.filters.remove(&old_name) { self.filters.insert(new_name.to_string(), filter); }
         if let Some(print) = self.print.remove(&old_name) { self.print.insert(new_name.to_string(), print); }
         if self.print_dirty.remove(&old_name) { self.print_dirty.insert(new_name.to_string()); }
+        if let Some(validations) = self.validations.remove(&old_name) { self.validations.insert(new_name.to_string(), validations); }
+        // Saving matches preserved sheet XML by name: the renamed sheet's rules
+        // are written from the model, and a sheet that later takes the old
+        // name must not inherit the original rules.
+        self.validation_dirty.insert(old_name.clone());
+        self.validation_dirty.insert(new_name.to_string());
+        let mut validation_renames = vec![];
+        for (sheet_name, rules) in &mut self.validations {
+            let mut changed = false;
+            for rule in rules {
+                for slot in [&mut rule.formula1, &mut rule.formula2] {
+                    if let Some(formula) = slot.as_deref() && let Some(next) = data_validation::renamed_sheet_references(formula, &old_name, new_name) {
+                        *slot = Some(next);
+                        changed = true;
+                    }
+                }
+            }
+            if changed { validation_renames.push(sheet_name.clone()); }
+        }
+        self.validation_dirty.extend(validation_renames);
         self.charts=renamed_charts;
         for pivot in &mut self.pivots {
             if pivot.spec.source == old_name { pivot.spec.source = new_name.to_string();if let Some(f)=&mut pivot.foreign {f.dirty=true;} }
@@ -282,6 +314,8 @@ impl Workbook {
         self.filters.remove(&name);
         self.print.remove(&name);
         self.print_dirty.remove(&name);
+        self.validations.remove(&name);
+        self.validation_dirty.insert(name.clone());
         self.charts.retain(|chart| chart.sheet != name);
         self.pivots.retain(|pivot| pivot.spec.source != name && pivot.spec.target != name);
         Ok(())
@@ -303,6 +337,11 @@ pub struct Clip {
     pub vals: Vec<Vec<String>>,
     /// Cell styles for 选择性粘贴 ▸ 格式.
     pub styles: Vec<Vec<calc::types::Style>>,
+    sheet: u32,
+    /// The rectangle `validations` were clipped to: the whole selection,
+    /// since rules are sparse ranges, not per-cell data.
+    dv_range: (i32, i32, i32, i32),
+    validations: Vec<DataValidation>,
 }
 
 /// Count, numeric count, sum and average of a selection (status bar).
@@ -347,7 +386,9 @@ impl Workbook {
         let text = cells(&|r, c| m.get_cell_content(sheet, r, c).unwrap_or_default());
         let vals = cells(&|r, c| m.get_formatted_cell_value(sheet, r, c).unwrap_or_default());
         let styles = (r1..=r2).map(|r| (c1..=c2).map(|c| m.get_cell_style(sheet, r, c).unwrap_or_default()).collect::<Vec<_>>()).collect::<Vec<_>>();
-        Some(Clip { csv: json.get("csv")?.as_str()?.to_string(), json, range, text, vals, styles })
+        let dv_range = (r1, c1, sr2, sc2);
+        let validations = self.dv_clip(sheet, dv_range);
+        Some(Clip { csv: json.get("csv")?.as_str()?.to_string(), json, range, text, vals, styles, sheet, dv_range, validations })
     }
 
     /// Paste at the selection: our own clip when `text` is what it put on
@@ -355,10 +396,14 @@ impl Workbook {
     pub fn paste(&mut self, clip: Option<&Clip>, text: &str, cut: bool) -> Result<(), String> {
         if let Some(c) = clip.filter(|c| c.csv == text) {
             let data: calc::ClipboardData = serde_json::from_value(c.json["data"].clone()).map_err(|e| e.to_string())?;
-            let sheet = c.json["sheet"].as_u64().unwrap_or(0) as u32;
+            let sheet = c.sheet;
             let r: Vec<i32> = c.json["range"].as_array().map(|a| a.iter().filter_map(|v| v.as_i64()).map(|v| v as i32).collect()).unwrap_or_default();
             if r.len() == 4 {
-                return self.model.paste_from_clipboard(sheet, (r[0], r[1], r[2], r[3]), &data, cut);
+                let target_sheet = self.model.get_selected_sheet();
+                let (_, anchor_row, anchor_column) = self.model.get_selected_cell();
+                self.model.paste_from_clipboard(sheet, (r[0], r[1], r[2], r[3]), &data, cut)?;
+                self.dv_paste(target_sheet, sheet, c.dv_range, (anchor_row, anchor_column), &c.validations, cut);
+                return Ok(());
             }
         }
         let (r1, c1, r2, c2) = self.selection();
@@ -669,18 +714,18 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
     const MAX_C: i32 = 16384;
     const MAX_R: i32 = 1_048_576;
     let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + 8);
+    let mut out = Vec::with_capacity(s.len() + 8);
     let (mut i, mut in_str, mut in_quote) = (0, false, false);
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'$';
     while i < b.len() {
         let c = b[i];
         if in_str {
-            out.push(c as char);
+            out.push(c);
             // "" escapes a quote inside a string.
             if c == b'"' {
                 in_str = b.get(i + 1) == Some(&b'"');
                 if in_str {
-                    out.push('"');
+                    out.push(b'"');
                     i += 1;
                 }
             }
@@ -688,11 +733,11 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
             continue;
         }
         if in_quote {
-            out.push(c as char);
+            out.push(c);
             if c == b'\'' {
                 in_quote = b.get(i + 1) == Some(&b'\'');
                 if in_quote {
-                    out.push('\'');
+                    out.push(b'\'');
                     i += 1;
                 }
             }
@@ -702,12 +747,12 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
         match c {
             b'"' => {
                 in_str = true;
-                out.push('"');
+                out.push(c);
                 i += 1;
             }
             b'\'' => {
                 in_quote = true;
-                out.push('\'');
+                out.push(c);
                 i += 1;
             }
             // A ref candidate: [$] A..XFD [$] digits, not preceded by an
@@ -716,7 +761,7 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'$' => {
                 let prev = if i == 0 { 0 } else { b[i - 1] };
                 if is_ident(prev) || prev == b']' {
-                    out.push(c as char);
+                    out.push(c);
                     i += 1;
                     continue;
                 }
@@ -749,7 +794,7 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
                     && !txt.eq_ignore_ascii_case("true")
                     && !txt.eq_ignore_ascii_case("false");
                 if !is_ref {
-                    out.push(c as char);
+                    out.push(c);
                     i += 1;
                     continue;
                 }
@@ -759,7 +804,7 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
                     col = col * 26 + (l.to_ascii_uppercase() - b'A') as i32 + 1;
                 }
                 if col > MAX_C || row_txt.parse::<i32>().is_ok_and(|r| r > MAX_R) {
-                    out.push(c as char);
+                    out.push(c);
                     i += 1;
                     continue;
                 }
@@ -772,26 +817,26 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
                     col2 += dc;
                 }
                 if !(1..=MAX_R).contains(&row) || !(1..=MAX_C).contains(&col2) {
-                    out.push_str("#REF!");
+                    out.extend_from_slice(b"#REF!");
                 } else {
                     if abs_c {
-                        out.push('$');
+                        out.push(b'$');
                     }
-                    out.push_str(&column_name(col2));
+                    out.extend_from_slice(column_name(col2).as_bytes());
                     if abs_r {
-                        out.push('$');
+                        out.push(b'$');
                     }
-                    out.push_str(&row.to_string());
+                    out.extend_from_slice(row.to_string().as_bytes());
                 }
                 i = j;
             }
             _ => {
-                out.push(c as char);
+                out.push(c);
                 i += 1;
             }
         }
     }
-    out
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 #[cfg(test)]
@@ -1166,6 +1211,7 @@ mod tests {
         assert_eq!(shift_formula("=$A$1+$B2+C$3", 1, 1), "=$A$1+$B3+D$3");
         assert_eq!(shift_formula("=Sheet2!A1+'my s'!B2", 1, 0), "=Sheet2!A2+'my s'!B3");
         assert_eq!(shift_formula("=\"a1\"&A1", 1, 0), "=\"a1\"&A2");
+        assert_eq!(shift_formula("=IF(A1=\"是\",1,0)+'数据 表'!B2", 1, 1), "=IF(B2=\"是\",1,0)+'数据 表'!C3");
         assert_eq!(shift_formula("=A1", -1, 0), "=#REF!");
         assert_eq!(shift_formula("=LOG10(2)", 1, 1), "=LOG10(2)");
         assert_eq!(shift_formula("x=A1", 1, 1), "x=A1");

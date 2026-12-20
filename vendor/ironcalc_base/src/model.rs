@@ -657,6 +657,55 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// pureoffice: evaluates `formula` (English, `=` optional) written for
+    /// `anchor` as if it were in `cell` on `sheet`, the way a data-validation
+    /// rule applies one formula to its whole range: relative references move
+    /// with the cell and ROW()/COLUMN() see it. Nothing is written, so the cell
+    /// keeps its own value; the workbook must already be evaluated. Errors
+    /// come back as their text, like a cell value. `None` if it does not parse.
+    pub fn evaluate_formula_at(
+        &mut self,
+        formula: &str,
+        sheet: u32,
+        anchor: (i32, i32),
+        cell: (i32, i32),
+    ) -> Option<CellValue> {
+        let body = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
+        if body.is_empty() {
+            return None;
+        }
+        let sheet_name = self.workbook.worksheets.get(sheet as usize)?.get_name();
+        let context_rc = CellReferenceRC {
+            sheet: sheet_name,
+            row: anchor.0,
+            column: anchor.1,
+        };
+        let node = self.parse_internal_formula(body, &context_rc);
+        if matches!(node, Node::ParseErrorKind { .. }) {
+            return None;
+        }
+        let context = CellReferenceIndex {
+            sheet,
+            row: cell.0,
+            column: cell.1,
+        };
+        let result = match self.evaluate_node_in_context(&node, context) {
+            CalcResult::Range { left, right } if left == right => self.evaluate_cell(left),
+            CalcResult::Range { .. } => {
+                CalcResult::new_error(Error::VALUE, context, "Range".to_string())
+            }
+            CalcResult::Array(array) => top_left_of_array(&array, context),
+            result => result,
+        };
+        Some(match result {
+            CalcResult::Number(n) => CellValue::Number(n),
+            CalcResult::Boolean(b) => CellValue::Boolean(b),
+            CalcResult::String(s) => CellValue::String(s),
+            CalcResult::Error { error, .. } => CellValue::String(error.to_string()),
+            _ => CellValue::None,
+        })
+    }
+
     pub(crate) fn evaluate_node_in_context(
         &mut self,
         node: &Node,

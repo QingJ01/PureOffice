@@ -394,6 +394,18 @@ impl<'a> UserModel<'a> {
         self.model.evaluate()
     }
 
+    /// pureoffice: evaluates a rule formula written for `anchor` as if it
+    /// were in `cell`, without writing anything. See [Model::evaluate_formula_at].
+    pub fn evaluate_formula_at(
+        &mut self,
+        formula: &str,
+        sheet: u32,
+        anchor: (i32, i32),
+        cell: (i32, i32),
+    ) -> Option<crate::cell::CellValue> {
+        self.model.evaluate_formula_at(formula, sheet, anchor, cell)
+    }
+
     /// Returns the list of pending diffs and removes them from the queue
     ///
     /// This is used together with [apply_external_diffs](UserModel::apply_external_diffs) to keep two remote models
