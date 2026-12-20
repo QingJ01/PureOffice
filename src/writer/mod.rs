@@ -2816,12 +2816,38 @@ impl EntityInputHandler for WriterView {
         }
     }
 
-    fn bounds_for_range(&mut self, _range_utf16: std::ops::Range<usize>, _element_bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
-        None
+    fn bounds_for_range(&mut self, range_utf16: std::ops::Range<usize>, _element_bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        end_stale_ime(&mut self.core, &mut self.ime);
+        if self.hf_edit.is_some() || range_utf16.start > range_utf16.end { return None; }
+        let id = self.ime.as_ref().map_or(self.core.sel.head.block, |s| s.block);
+        let text = self.core.text_of(id)?;
+        let start = crate::editor::view::from16(&text.text, range_utf16.start);
+        let end = crate::editor::view::from16(&text.text, range_utf16.end);
+        if start > end { return None; }
+        let hits = self.line_hits.borrow();
+        let lines: Vec<_> = hits.iter().filter(|h| h.block == id).collect();
+        // Visual lines share the wrap boundary byte: an empty insertion point is the
+        // end of the preceding line unless it is a caret query at the start of live
+        // composition; a non-empty marked range starts where its glyph is painted.
+        let composing_at_start = self.ime.as_ref().is_some_and(|state| state.block == id && state.range.end > state.range.start && start == state.range.start);
+        let contains = |h: &&render::LineHit| start >= h.start && start <= h.end;
+        let hit = if start == end && !composing_at_start {
+            lines.iter().copied().find(contains)
+        } else {
+            lines.iter().copied().rfind(contains)
+        }.or_else(|| lines.last().copied())?;
+        let line_end = end.min(hit.end);
+        let x0 = hit.bounds.left() + hit.x_at(start.clamp(hit.start, hit.end));
+        let x1 = hit.bounds.left() + hit.x_at(line_end.clamp(hit.start, hit.end));
+        Some(Bounds::new(point(x0, hit.bounds.top()), size((x1 - x0).max(px(0.)), hit.bounds.size.height)))
     }
 
-    fn character_index_for_point(&mut self, _point: Point<Pixels>, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
-        None
+    fn character_index_for_point(&mut self, point: Point<Pixels>, window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        let pos = self.pos_at(point, window)?;
+        let active = self.ime.as_ref().map_or(self.core.sel.head.block, |s| s.block);
+        if pos.block != active { return None; }
+        let text = self.core.text_of(pos.block)?;
+        Some(crate::editor::view::to16(&text.text, pos.offset))
     }
 }
 
@@ -2858,7 +2884,7 @@ fn section_page_state(doc: &Document) -> Vec<(crate::model::BlockId, PageSetup, 
 
 #[cfg(test)]
 mod ime_tests {
-    use super::{apply_ime_update, cancel_ime, commit_ime, end_ime, input_text_for_range, marked_range16, select_ime_range, WriterView};
+    use super::{apply_ime_update, cancel_ime, commit_ime, end_ime, input_text_for_range, marked_range16, select_ime_range, ImeState, WriterView};
     use super::dialogs;
     use crate::editor::core::{Core, Pos, Selection};
     use crate::model::{Block, BlockId, BlockKind, Document, RichText, TextBox, TrackKind, TrackSettings};
@@ -3370,6 +3396,38 @@ mod ime_tests {
         assert!(core.undo());
         assert!(apply_ime_update(&mut core, &mut marked, Some(1..1), "y"));
         assert_eq!(core.text_of(id).unwrap().text, "Ay");
+    }
+
+    #[gpui::test]
+    fn writer_ime_hit_testing_uses_visual_line_and_active_block(cx:&mut TestAppContext) {
+        let wrapped=Block::text(&"wrap ".repeat(120));
+        let other=Block::text("other paragraph");
+        let wrapped_id=wrapped.id;
+        let other_id=other.id;
+        let doc=Document {blocks:vec![wrapped,other],..Default::default()};
+        let (view,cx)=cx.add_window_view(move |window,cx|WriterView::build(doc,None,Default::default(),window,cx));
+        cx.simulate_resize(size(px(600.),px(600.)));
+        cx.update(|window,app|window.draw(app).clear());
+        cx.update(|window,app|view.update(app,|view,cx|{
+            let (start,first_top,second_top,active_point,foreign_point)={
+                let hits=view.line_hits.borrow();
+                let lines:Vec<_>=hits.iter().filter(|h|h.block==wrapped_id).cloned().collect();
+                let ix=(0..lines.len().saturating_sub(1)).find(|&i|lines[i].end==lines[i+1].start).expect("wrapped text must share a byte offset at a visual line break");
+                let second=lines[ix+1].clone();
+                let other=hits.iter().find(|h|h.block==other_id).cloned().expect("other paragraph must be painted");
+                (second.start,lines[ix].bounds.top(),second.bounds.top(),point(second.bounds.left()+px(2.),second.bounds.top()+px(2.)),point(other.bounds.left()+px(2.),other.bounds.top()+px(2.)))
+            };
+            view.core.sel=Selection::caret(Pos::new(wrapped_id,start));
+            let empty=EntityInputHandler::bounds_for_range(view,start..start,Bounds::default(),window,cx).unwrap();
+            assert_eq!(empty.top(),first_top,"an empty insertion point at a wrap boundary keeps the preceding line");
+            let bounds=EntityInputHandler::bounds_for_range(view,start..(start+1),Bounds::default(),window,cx).unwrap();
+            assert_eq!(bounds.top(),second_top,"a marked range starting at a wrap boundary must anchor to the next visual line");
+            view.ime=Some(ImeState {block:wrapped_id,range:start..(start+1),edited:false,generation:view.core.generation});
+            let composing=EntityInputHandler::bounds_for_range(view,start..start,Bounds::default(),window,cx).unwrap();
+            assert_eq!(composing.top(),second_top,"a zero-length query at the start of live composition stays on the composition line");
+            assert!(EntityInputHandler::character_index_for_point(view,active_point,window,cx).is_some(),"a point in the active paragraph must still resolve");
+            assert_eq!(EntityInputHandler::character_index_for_point(view,foreign_point,window,cx),None,"a point in another paragraph has no index in the active input block");
+        }));
     }
 
     #[gpui::test]
