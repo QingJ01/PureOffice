@@ -131,6 +131,36 @@ mod tests {
     }
 
     #[test]
+    fn typed_placeholder_text_keeps_following_layout_formatting() {
+        let mut p=Presentation::new();let layout=p.layouts().into_iter().find(|(_,n)|n=="标题和内容").unwrap().0;let at=p.add_slide(Some(0),Some(&layout));
+        let is_title=|s:&Shape|s.ph.as_ref().is_some_and(|ph|ph.0=="title");let is_body=|s:&Shape|s.ph.as_ref().is_some_and(|ph|ph.0!="title");
+        // Type the title; in the body, also set a color and flip the underline by hand.
+        let slide=&mut p.slides[at];let title=slide.shapes.iter_mut().find(|s|is_title(s)).unwrap();assert!(title.text.as_ref().unwrap().paras[0].inherited.is_some(),"placeholder text records what it inherits");
+        title.text.as_mut().unwrap().paras[0].runs[0].text="Typed title".into();title.dirty=true;
+        let body=slide.shapes.iter_mut().find(|s|is_body(s)).unwrap();let run=&mut body.text.as_mut().unwrap().paras[0].runs[0];run.text="Own color".into();run.color=Some(0x112233);let underline=!run.underline;run.underline=underline;body.dirty=true;slide.dirty=true;
+        let restyle=|p:&mut Presentation,size:f32,bold:bool,color:u32,font:&str|{assert!(p.ensure_master_part(&layout));for s in p.master_shapes_mut(&layout).unwrap().iter_mut().filter(|s|s.ph.is_some()) {let t=s.text.as_mut().unwrap();if t.paras.is_empty() {t.paras.push(Para::default());}let first=&mut t.paras[0];if first.runs.is_empty() {first.runs.push(Run::default());}let r=&mut first.runs[0];r.size=Some(size);r.bold=bold;r.italic=bold;r.color=Some(color);r.font=Some(font.into());s.dirty=true;}p.master_changed(&layout).unwrap();};
+        let check=|p:&Presentation,size:f32,bold:bool,color:u32,font:&str,when:&str|{
+            let title=p.slides[at].shapes.iter().find(|s|is_title(s)).unwrap().text.as_ref().unwrap();let r=&title.paras[0].runs[0];assert_eq!(r.text,"Typed title");
+            assert_eq!((title.paras[0].def_size,r.bold,r.italic,r.color,r.font.as_deref()),(size,bold,bold,Some(color),Some(font)),"{when}: the typed title follows the layout");
+            let body=p.slides[at].shapes.iter().find(|s|is_body(s)).unwrap().text.as_ref().unwrap();let r=&body.paras[0].runs[0];assert_eq!(r.text,"Own color");
+            assert_eq!((r.color,r.underline),(Some(0x112233),underline),"{when}: formatting set by hand stays");assert_eq!((r.bold,r.font.as_deref()),(bold,Some(font)),"{when}: the rest of the body follows the layout");};
+        // A: edited (dirty) text follows a layout change in the same session.
+        restyle(&mut p,31.,true,0xAA3366,"Arial");check(&p,31.,true,0xAA3366,"Arial","after the layout change");
+        // B: inherited formatting is not written, so the saved slide still inherits it.
+        let saved=p.save().unwrap();let xml=Package::read(&saved).unwrap().text(&p.slides[at].part).unwrap();let sps:Vec<&str>=xml.split("<p:sp>").skip(1).collect();
+        let title_sp=sps.iter().find(|sp|sp.contains("type=\"title\"")).unwrap();let body_sp=sps.iter().find(|sp|!sp.contains("type=\"title\"")).unwrap();
+        assert!(title_sp.contains(r#"<a:pPr/><a:r><a:rPr lang="zh-CN"></a:rPr><a:t>Typed title</a:t>"#),"inherited formatting is not written: {title_sp}");
+        assert!(body_sp.contains("112233")&&body_sp.contains(if underline {r#"u="sng""#} else {r#"u="none""#})&&!body_sp.contains("Arial")&&!body_sp.contains(" b="),"only what the body set itself is written: {body_sp}");
+        let mut q=Presentation::open(&saved).unwrap();check(&q,31.,true,0xAA3366,"Arial","after reopening");
+        // C: the reopened slide follows the next layout change and keeps it through another save.
+        restyle(&mut q,26.,false,0x336699,"Georgia");check(&q,26.,false,0x336699,"Georgia","reopened, after another layout change");
+        let r=Presentation::open(&q.save().unwrap()).unwrap();check(&r,26.,false,0x336699,"Georgia","after saving again");
+        // Text that is not a placeholder records nothing and is written in full.
+        let plain=TextBody{paras:vec![Para{runs:vec![Run{text:"Box".into(),..Default::default()}],def_size:18.,..Default::default()}],scale:1.,..Default::default()};
+        let box_xml=txbody_xml(&plain,"p:txBody");assert!(box_xml.contains(r#"algn="l""#)&&box_xml.contains(r#"b="0""#)&&box_xml.contains(r#"<a:defRPr sz="1800"/>"#),"{box_xml}");
+    }
+
+    #[test]
     fn inserted_layout_placeholder_is_used_by_new_slides() {
         let mut p=Presentation::new();let blank=p.layouts().into_iter().find(|(_,n)|n=="空白"||n=="Blank").unwrap().0;assert!(p.ensure_master_part(&blank));let id=p.master_next_shape_id(&blank);let mut ph=Shape::new(id,"Inserted body","rect",(1_000_000,2_000_000,5_000_000,2_000_000));ph.ph=Some(("body".into(),Some(77)));ph.text=Some(TextBody{scale:1.,..Default::default()});p.master_shapes_mut(&blank).unwrap().push(ph);p.master_changed(&blank).unwrap();
         let at=p.add_slide(Some(0),Some(&blank));assert!(p.slides[at].shapes.iter().any(|s|s.ph.as_ref().is_some_and(|ph|ph.0=="body"&&ph.1==Some(77))));let q=Presentation::open(&p.save().unwrap()).unwrap();assert!(q.slides[at].shapes.iter().any(|s|s.ph.as_ref().is_some_and(|ph|ph.0=="body"&&ph.1==Some(77))));

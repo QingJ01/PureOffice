@@ -75,11 +75,51 @@ pub struct Para {
     pub bullet: bool,
     /// Inherited size in points (layout / master text styles).
     pub def_size: f32,
+    /// Placeholder text: what it inherits at its level. Only what differs is
+    /// written, so edited text keeps following the layout. None = written in full.
+    pub inherited: Option<Inherited>,
+}
+
+/// What a placeholder paragraph takes from its layout and master when it sets
+/// nothing itself: the values `read_text` falls back to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Inherited {
+    pub level: u8,
+    pub size: f32,
+    pub align: Align,
+    pub bullet: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub color: Option<Rgb>,
+    pub font: Option<String>,
+}
+
+impl Inherited {
+    /// A run that sets nothing itself.
+    pub fn run(&self) -> Run { Run { bold: self.bold, italic: self.italic, underline: self.underline, color: self.color, font: self.font.clone(), ..Default::default() } }
 }
 
 impl Para {
     pub fn text(&self) -> String {
         self.runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    /// Moves to `next` wherever the paragraph still had what it inherited before,
+    /// keeping the formatting it set itself.
+    pub fn follow_inherited(&mut self, next: Inherited) {
+        let Some(old) = self.inherited.clone().filter(|old| old.level == self.level && next.level == self.level) else { return };
+        if self.align == old.align { self.align = next.align; }
+        if self.bullet == old.bullet { self.bullet = next.bullet; }
+        if (self.def_size - old.size).abs() < 0.005 { self.def_size = next.size; }
+        for r in self.runs.iter_mut().filter(|r| r.text != "\n") {
+            if r.bold == old.bold { r.bold = next.bold; }
+            if r.italic == old.italic { r.italic = next.italic; }
+            if r.underline == old.underline { r.underline = next.underline; }
+            if r.color == old.color { r.color = next.color; }
+            if r.font == old.font { r.font = next.font.clone(); }
+        }
+        self.inherited = Some(next);
     }
 }
 
@@ -1132,6 +1172,10 @@ impl Presentation {
                         shape.inherited_frame = inherited_xfrm(&shape.ph, ctx);
                         if let Some((x, y, w, h)) = shape.inherited_frame { (shape.x, shape.y, shape.w, shape.h) = (x, y, w, h); }
                     }
+                    // Likewise the formatting its text still inherits.
+                    if let (Some((t, i)), Some(text)) = (shape.ph.clone(), shape.text.as_mut()) {
+                        for p in &mut text.paras { p.follow_inherited(inherited_style(ctx, Some((&t, i)), p.level)); }
+                    }
                     return true;
                 }
                 if let Some(el) = parse(&shape.raw)
@@ -1735,25 +1779,42 @@ fn fill(e: &El, th: &Theme) -> Option<Rgb> {
     e.el("solidFill").and_then(|f| color(f, th)).or_else(|| e.el("gradFill").and_then(|g| g.find("gs")).and_then(|gs| color(gs, th)))
 }
 
+/// The formatting a paragraph at `level` falls back to: layout and master
+/// placeholders, then the master's text styles, then fixed defaults.
+fn inherited_style(ctx: &Ctx, ph: Option<(&str, Option<u32>)>, level: u8) -> Inherited {
+    let infos = ph.map(|(t, i)| ctx.ph(t, i)).unwrap_or_default();
+    let kind = ph.map(|p| ph_kind(p.0)).unwrap_or(2);
+    let lvl = level as usize;
+    let from = |v: &Vec<f32>| v.get(lvl).copied().filter(|s| *s > 0.);
+    let flag = |pick: fn(&PhInfo) -> &Vec<Option<bool>>| infos.iter().find_map(|i| pick(i).get(lvl).copied().flatten());
+    Inherited {
+        level,
+        size: infos.iter().find_map(|i| from(&i.sizes)).or_else(|| ctx.styles.and_then(|s| from(&s[kind]))).unwrap_or(match (kind, ph.is_some()) { (0, _) => 44., (1, true) => [28., 24., 20., 18., 18.][lvl.min(4)], _ => 18. }),
+        align: infos.iter().find_map(|i| i.aligns.get(lvl).copied().flatten()).unwrap_or_default(),
+        bullet: flag(|i| &i.bullets).unwrap_or(kind == 1 && ph.is_some_and(|p| p.0 == "body" || p.0.is_empty() || p.0 == "obj")),
+        bold: flag(|i| &i.bolds).unwrap_or(false),
+        italic: flag(|i| &i.italics).unwrap_or(false),
+        underline: flag(|i| &i.underlines).unwrap_or(false),
+        color: infos.iter().find_map(|i| i.colors.get(lvl).copied().flatten()),
+        font: infos.iter().find_map(|i| i.fonts.get(lvl).and_then(|f| f.clone())),
+    }
+}
+
 fn read_text(tb: &El, ctx: &Ctx, ph: Option<(&str, Option<u32>)>, style_color: Option<Rgb>) -> TextBody {
     let infos = ph.map(|(t, i)| ctx.ph(t, i)).unwrap_or_default();
     let body = tb.el("bodyPr");
     let anchor = body.and_then(|b| b.attr("anchor")).map(anchor).or_else(|| infos.iter().find_map(|i| i.anchor)).unwrap_or(if ph.is_some_and(|p| ph_kind(p.0) == 0) { Anchor::Middle } else { Anchor::Top });
     let scale = body.and_then(|b| b.el("normAutofit")).and_then(|n| n.int("fontScale")).map(|v| v as f32 / 100000.).unwrap_or(1.);
-    let kind = ph.map(|p| ph_kind(p.0)).unwrap_or(2);
     let own = tb.el("lstStyle").map(lvl_sizes).unwrap_or_default();
-    let size_at = |lvl: usize| -> f32 {
-        let from = |v: &Vec<f32>| v.get(lvl).copied().filter(|s| *s > 0.);
-        from(&own).or_else(|| infos.iter().find_map(|i| from(&i.sizes))).or_else(|| ctx.styles.and_then(|s| from(&s[kind]))).unwrap_or(match (kind, ph.is_some()) { (0, _) => 44., (1, true) => [28., 24., 20., 18., 18.][lvl.min(4)], _ => 18. })
-    };
     let paras = tb
         .els("p")
         .map(|p| {
             let ppr = p.el("pPr");
             let level = ppr.and_then(|x| x.int("lvl")).unwrap_or(0).clamp(0, 8) as u8;
+            let base = inherited_style(ctx, ph, level);
             let own_align = tb.el("lstStyle").map(lvl_aligns).and_then(|v| v.get(level as usize).copied().flatten());
-            let align = ppr.and_then(|x| x.attr("algn")).map(align_of).or(own_align).or_else(|| infos.iter().find_map(|i| i.aligns.get(level as usize).copied().flatten())).unwrap_or_default();
-            let bullet = if ppr.is_some_and(|x|x.el("buNone").is_some()) {false}else if ppr.is_some_and(|x|x.el("buChar").is_some()||x.el("buAutoNum").is_some()) {true}else {infos.iter().find_map(|i|i.bullets.get(level as usize).copied().flatten()).unwrap_or(kind==1&&ph.is_some_and(|p|p.0=="body"||p.0.is_empty()||p.0=="obj"))};
+            let align = ppr.and_then(|x| x.attr("algn")).map(align_of).or(own_align).unwrap_or(base.align);
+            let bullet = if ppr.is_some_and(|x|x.el("buNone").is_some()) {false}else if ppr.is_some_and(|x|x.el("buChar").is_some()||x.el("buAutoNum").is_some()) {true}else {base.bullet};
             let runs = p
                 .kids
                 .iter()
@@ -1763,18 +1824,19 @@ fn read_text(tb: &El, ctx: &Ctx, ph: Option<(&str, Option<u32>)>, style_color: O
                         Some(Run {
                             text: r.el("t").map(|t| t.text.clone()).unwrap_or_default(),
                             size: rp.and_then(|x| x.int("sz")).map(|s| s as f32 / 100.),
-                            bold: rp.and_then(|x| x.attr("b")).map(|v|v=="1"||v=="true").or_else(||infos.iter().find_map(|i|i.bolds.get(level as usize).copied().flatten())).unwrap_or(false),
-                            italic: rp.and_then(|x| x.attr("i")).map(|v| v == "1" || v == "true").or_else(||infos.iter().find_map(|i|i.italics.get(level as usize).copied().flatten())).unwrap_or(false),
-                            underline: rp.and_then(|x| x.attr("u")).map(|v| v != "none").or_else(||infos.iter().find_map(|i|i.underlines.get(level as usize).copied().flatten())).unwrap_or(false),
-                            color: rp.and_then(|x| fill(x, ctx.theme)).or_else(||infos.iter().find_map(|i|i.colors.get(level as usize).copied().flatten())),
-                            font: rp.and_then(|x| x.el("ea").or_else(|| x.el("latin"))).and_then(|f| f.attr("typeface")).filter(|t| !t.starts_with('+')).map(str::to_string).or_else(||infos.iter().find_map(|i|i.fonts.get(level as usize).and_then(|f|f.clone()))),
+                            bold: rp.and_then(|x| x.attr("b")).map(|v|v=="1"||v=="true").unwrap_or(base.bold),
+                            italic: rp.and_then(|x| x.attr("i")).map(|v| v == "1" || v == "true").unwrap_or(base.italic),
+                            underline: rp.and_then(|x| x.attr("u")).map(|v| v != "none").unwrap_or(base.underline),
+                            color: rp.and_then(|x| fill(x, ctx.theme)).or(base.color),
+                            font: rp.and_then(|x| x.el("ea").or_else(|| x.el("latin"))).and_then(|f| f.attr("typeface")).filter(|t| !t.starts_with('+')).map(str::to_string).or_else(||base.font.clone()),
                         })
                     }
                     "br" => Some(Run { text: "\n".into(), ..Default::default() }),
                     _ => None,
                 })
                 .collect();
-            Para { runs, align, level, bullet, def_size: ppr.and_then(|p|p.el("defRPr")).and_then(|r|r.int("sz")).filter(|s|*s>0).map(|s|s as f32/100.).unwrap_or_else(||size_at(level as usize)) }
+            let def_size = ppr.and_then(|p|p.el("defRPr")).and_then(|r|r.int("sz")).filter(|s|*s>0).map(|s|s as f32/100.).or_else(||own.get(level as usize).copied().filter(|s|*s>0.)).unwrap_or(base.size);
+            Para { runs, align, level, bullet, def_size, inherited: ph.is_some().then_some(base) }
         })
         .collect();
     TextBody { paras, anchor, scale, color: style_color.or_else(|| ctx.theme.color("tx1")).unwrap_or(0) }
@@ -2125,24 +2187,41 @@ fn txbody_xml_margins(t:&TextBody,tag:&str,margins:[i64;4],explicit:bool)->Strin
     let insets=if !explicit&&margins==DEFAULT_TEXT_MARGINS{String::new()}else{format!(r#" lIns="{}" tIns="{}" rIns="{}" bIns="{}""#,margins[0],margins[1],margins[2],margins[3])};let mut s = format!(r#"<{tag}><a:bodyPr anchor="{anchor}"{insets}><a:normAutofit/></a:bodyPr><a:lstStyle/>"#);
     for p in &t.paras {
         let algn = match p.align { Align::Left => "l", Align::Center => "ctr", Align::Right => "r", Align::Justify => "just" };
-        s.push_str(&format!(r#"<a:p><a:pPr algn="{algn}"{}>{}<a:defRPr sz="{}"/></a:pPr>"#, if p.level > 0 { format!(r#" lvl="{}""#, p.level) } else { String::new() }, if p.bullet { "<a:buChar char=\"•\"/>" } else { "<a:buNone/>" }, (p.def_size*100.) as i64));
+        let lvl = if p.level > 0 { format!(r#" lvl="{}""#, p.level) } else { String::new() };
+        let bullet = if p.bullet { "<a:buChar char=\"•\"/>" } else { "<a:buNone/>" };
+        // Placeholder text writes only what differs from what it inherits.
+        let inh = p.inherited.as_ref().filter(|i| i.level == p.level);
+        if let Some(i) = inh {
+            let algn = if p.align != i.align { format!(r#" algn="{algn}""#) } else { String::new() };
+            let inner = format!("{}{}", if p.bullet != i.bullet { bullet } else { "" }, if (p.def_size - i.size).abs() >= 0.005 { format!(r#"<a:defRPr sz="{}"/>"#, (p.def_size*100.) as i64) } else { String::new() });
+            s.push_str(&if inner.is_empty() { format!("<a:p><a:pPr{algn}{lvl}/>") } else { format!("<a:p><a:pPr{algn}{lvl}>{inner}</a:pPr>") });
+        } else {
+            s.push_str(&format!(r#"<a:p><a:pPr algn="{algn}"{lvl}>{bullet}<a:defRPr sz="{}"/></a:pPr>"#, (p.def_size*100.) as i64));
+        }
         for r in &p.runs {
             if r.text == "\n" {
                 s.push_str("<a:br/>");
                 continue;
             }
-            let mut attrs = format!(r#" lang="zh-CN" b="{}""#,u8::from(r.bold));
+            let mut attrs = String::from(r#" lang="zh-CN""#);
+            if inh.is_none_or(|i| r.bold != i.bold) {
+                attrs.push_str(&format!(r#" b="{}""#, u8::from(r.bold)));
+            }
             if let Some(z) = r.size {
                 attrs.push_str(&format!(r#" sz="{}""#, (z * 100.) as i64));
             }
-            if r.italic {
-                attrs.push_str(r#" i="1""#);
+            match inh {
+                Some(i) => {
+                    if r.italic != i.italic { attrs.push_str(&format!(r#" i="{}""#, u8::from(r.italic))); }
+                    if r.underline != i.underline { attrs.push_str(if r.underline { r#" u="sng""# } else { r#" u="none""# }); }
+                }
+                None => {
+                    if r.italic { attrs.push_str(r#" i="1""#); }
+                    if r.underline { attrs.push_str(r#" u="sng""#); }
+                }
             }
-            if r.underline {
-                attrs.push_str(r#" u="sng""#);
-            }
-            let mut fill = r.color.map(|c| format!(r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#, hex(c))).unwrap_or_default();
-            if let Some(f) = &r.font {
+            let mut fill = r.color.filter(|_| inh.is_none_or(|i| r.color != i.color)).map(|c| format!(r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#, hex(c))).unwrap_or_default();
+            if let Some(f) = r.font.as_ref().filter(|_| inh.is_none_or(|i| r.font != i.font)) {
                 fill.push_str(&format!(r#"<a:latin typeface="{0}"/><a:ea typeface="{0}"/>"#, esc(f)));
             }
             s.push_str(&format!(r#"<a:r><a:rPr{attrs}>{fill}</a:rPr><a:t>{}</a:t></a:r>"#, esc(&r.text)));
