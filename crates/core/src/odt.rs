@@ -7,7 +7,7 @@ use crate::model::*;
 use base64::Engine as _;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Default)]
 struct Sty {
@@ -21,11 +21,14 @@ struct Para {
     kind: BlockKind,
     align: Align,
     style: String,
+    /// A picture was lifted out of this paragraph: if nothing else is left
+    /// it carried only the picture and must not leave an empty block behind.
+    had_image: bool,
 }
 
 impl Para {
     fn continuation(&self) -> Para {
-        Para { text: RichText::default(), kind: self.kind.clone(), align: self.align, style: self.style.clone() }
+        Para { text: RichText::default(), kind: self.kind.clone(), align: self.align, style: self.style.clone(), had_image: true }
     }
 }
 
@@ -81,6 +84,16 @@ fn supported_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     None
 }
 
+/// Fully decodes (within the decoder's default memory limits) to tell a
+/// broken picture from a good one. Only paid when a frame has a fallback.
+fn decodes(bytes: &[u8]) -> bool {
+    let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() else { return false };
+    match reader.decode() {
+        Ok(_) | Err(image::ImageError::Limits(_)) => true,
+        Err(_) => false,
+    }
+}
+
 fn part_name(href: &str) -> String {
     let href = href.trim_start_matches("./").trim_start_matches('/');
     let bytes = href.as_bytes();
@@ -119,6 +132,7 @@ fn materialize_image(
     opts: &ImportOptions,
     cache: &mut HashMap<String, Option<(String, String)>>,
     ordinal: &mut usize,
+    verify: bool,
 ) -> Option<Block> {
     if href.starts_with("http://") || href.starts_with("https://") || href.starts_with("data:") {
         return Some(image_with("src".into(), href.into(), width, height, align));
@@ -130,6 +144,10 @@ fn materialize_image(
     }
     let bytes = pkg.get(&part)?;
     let (ext, mime) = supported_image(bytes)?;
+    if verify && !decodes(bytes) {
+        cache.insert(part, None);
+        return None;
+    }
     *ordinal += 1;
     let inline = || format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
     let mut stored = ("src".to_string(), inline());
@@ -170,6 +188,9 @@ fn push_para(blocks: &mut Vec<Block>, cell: &mut Option<String>, para: Para) {
         *slot = Some(caption);
         return;
     }
+    if para.had_image && para.text.text.trim().is_empty() {
+        return;
+    }
     let mut b = Block::new(para.kind, para.text);
     b.align = para.align;
     blocks.push(b);
@@ -190,18 +211,47 @@ fn emit_image(blocks: &mut Vec<Block>, cell: &mut Option<String>, paras: &mut Ve
         if let Some(next) = continuation {
             paras.push(next);
         }
+    } else if let Some(p) = paras.last_mut() {
+        p.had_image = true;
     }
     blocks.push(image);
 }
 
-fn page_covers(pkg: &pureoffice_opc::Package) -> (Vec<String>, Vec<String>) {
+/// Master-page links of paragraph / table styles: `style:master-page-name`
+/// and the parent each style inherits from.
+#[derive(Default)]
+struct MasterLinks {
+    master: HashMap<String, String>,
+    parent: HashMap<String, String>,
+}
+
+impl MasterLinks {
+    fn note(&mut self, e: &BytesStart) {
+        let Some(name) = attr(e, b"style:name") else { return };
+        if let Some(m) = attr(e, b"style:master-page-name").filter(|m| !m.is_empty()) {
+            self.master.insert(name.clone(), m);
+        }
+        if let Some(parent) = attr(e, b"style:parent-style-name") {
+            self.parent.insert(name, parent);
+        }
+    }
+}
+
+/// Cover / back-cover page backgrounds of the master pages the body uses:
+/// the default page style, those named by the styles of its paragraphs and
+/// tables, and their `style:next-style-name` successors. Unused template
+/// masters stay out of the document.
+fn page_covers(pkg: &pureoffice_opc::Package, used_styles: &HashSet<String>, mut links: MasterLinks) -> (Vec<String>, Vec<String>) {
     let Some(xml) = pkg.text("styles.xml") else { return (vec![], vec![]) };
     let mut layouts: HashMap<String, String> = HashMap::new();
     let mut layout: Option<String> = None;
     let mut masters: Vec<(String, String, String)> = vec![];
+    let mut next: HashMap<String, String> = HashMap::new();
     let mut r = Reader::from_str(&xml);
     while let Ok(ev) = r.read_event() {
         match ev {
+            // A self-closing layout has no background and no end tag to reset `layout`.
+            Event::Empty(e) if e.name().as_ref() == b"style:page-layout" => layout = None,
             Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
                 b"style:page-layout" => layout = attr(&e, b"style:name"),
                 b"style:background-image" => {
@@ -209,9 +259,20 @@ fn page_covers(pkg: &pureoffice_opc::Package) -> (Vec<String>, Vec<String>) {
                         layouts.entry(layout.clone()).or_insert(href);
                     }
                 }
+                b"style:style" => {
+                    // Automatic styles in content.xml win over same-named common ones.
+                    let mut own = MasterLinks::default();
+                    own.note(&e);
+                    for (k, v) in own.master { links.master.entry(k).or_insert(v); }
+                    for (k, v) in own.parent { links.parent.entry(k).or_insert(v); }
+                }
                 b"style:master-page" => {
+                    let name = attr(&e, b"style:name").unwrap_or_default();
+                    if let Some(n) = attr(&e, b"style:next-style-name").filter(|n| !n.is_empty()) {
+                        next.insert(name.clone(), n);
+                    }
                     if let Some(page_layout) = attr(&e, b"style:page-layout-name") {
-                        masters.push((attr(&e, b"style:name").unwrap_or_default(), attr(&e, b"style:display-name").unwrap_or_default(), page_layout));
+                        masters.push((name, attr(&e, b"style:display-name").unwrap_or_default(), page_layout));
                     }
                 }
                 _ => {}
@@ -221,9 +282,36 @@ fn page_covers(pkg: &pureoffice_opc::Package) -> (Vec<String>, Vec<String>) {
             _ => {}
         }
     }
+    let mut used: HashSet<String> = HashSet::new();
+    // Without an explicit master the document starts on the default page style.
+    if let Some((name, ..)) = masters.iter().find(|(n, ..)| n == "Standard").or(masters.first()) {
+        used.insert(name.clone());
+    }
+    for style in used_styles {
+        let mut s = style.as_str();
+        for _ in 0..16 {
+            if let Some(m) = links.master.get(s) {
+                used.insert(m.clone());
+                break;
+            }
+            let Some(parent) = links.parent.get(s) else { break };
+            s = parent;
+        }
+    }
+    let mut pending: Vec<String> = used.iter().cloned().collect();
+    while let Some(m) = pending.pop() {
+        if let Some(n) = next.get(&m)
+            && used.insert(n.clone())
+        {
+            pending.push(n.clone());
+        }
+    }
     let mut front = vec![];
     let mut back = vec![];
     for (name, display, page_layout) in masters {
+        if !used.contains(&name) {
+            continue;
+        }
         let Some(href) = layouts.get(&page_layout) else { continue };
         let label = format!("{} {}", name.replace("_20_", " "), display.replace("_20_", " ")).to_ascii_lowercase();
         if !label.contains("cover") {
@@ -240,7 +328,8 @@ fn page_covers(pkg: &pureoffice_opc::Package) -> (Vec<String>, Vec<String>) {
 pub fn import_opts(bytes: &[u8], opts: &ImportOptions) -> Option<Document> {
     let pkg = pureoffice_opc::Package::read(bytes).ok()?;
     let xml = pkg.text("content.xml")?;
-    let covers = page_covers(&pkg);
+    let mut links = MasterLinks::default();
+    let mut used_styles: HashSet<String> = HashSet::new();
     let mut styles: HashMap<String, Sty> = HashMap::new();
     let mut cur_style: Option<String> = None;
     let mut blocks: Vec<Block> = vec![];
@@ -270,7 +359,10 @@ pub fn import_opts(bytes: &[u8], opts: &ImportOptions) -> Option<Document> {
     while let Ok(ev) = r.read_event() {
         match ev {
             Event::Start(e) | Event::Empty(e) if !in_body => match e.name().as_ref() {
-                b"style:style" => cur_style = attr(&e, b"style:name"),
+                b"style:style" => {
+                    cur_style = attr(&e, b"style:name");
+                    links.note(&e);
+                }
                 b"style:text-properties" => {
                     if let Some(n) = &cur_style {
                         let s = styles.entry(n.clone()).or_default();
@@ -305,6 +397,7 @@ pub fn import_opts(bytes: &[u8], opts: &ImportOptions) -> Option<Document> {
             Event::Start(e) => match e.name().as_ref() {
                 b"text:h" | b"text:p" => {
                     let style = attr(&e, b"text:style-name").unwrap_or_default();
+                    used_styles.insert(style.clone());
                     let st = styles.get(&style).copied().unwrap_or_default();
                     let kind = if e.name().as_ref() == b"text:h" {
                         BlockKind::Heading { level: attr(&e, b"text:outline-level").and_then(|v| v.parse().ok()).unwrap_or(1u8).clamp(1, 6), seq_auto: false }
@@ -314,10 +407,13 @@ pub fn import_opts(bytes: &[u8], opts: &ImportOptions) -> Option<Document> {
                         BlockKind::Text
                     };
                     span = vec![st];
-                    paras.push(Para { text: RichText::default(), kind, align: st.align.unwrap_or_default(), style });
+                    paras.push(Para { text: RichText::default(), kind, align: st.align.unwrap_or_default(), style, had_image: false });
                 }
                 b"text:span" => span.push(attr(&e, b"text:style-name").and_then(|n| styles.get(&n).copied()).unwrap_or_default()),
                 b"text:list" => list_depth += 1,
+                b"table:table" => {
+                    used_styles.extend(attr(&e, b"table:style-name"));
+                }
                 b"table:table-cell" => cell = Some(String::new()),
                 b"table:table-row" => row.clear(),
                 b"draw:frame" => {
@@ -339,6 +435,8 @@ pub fn import_opts(bytes: &[u8], opts: &ImportOptions) -> Option<Document> {
             },
             Event::Empty(e) => {
                 match e.name().as_ref() {
+                    // An empty paragraph can still be the one that opens a cover page.
+                    b"text:h" | b"text:p" => used_styles.extend(attr(&e, b"text:style-name")),
                     b"draw:image" => {
                         if let (Some(frame), Some(href)) = (frames.last_mut(), attr(&e, b"xlink:href")) {
                             frame.images.push(ImageRef { href });
@@ -380,8 +478,11 @@ pub fn import_opts(bytes: &[u8], opts: &ImportOptions) -> Option<Document> {
                 b"table:table" => blocks.push(crate::legacy::table_block(std::mem::take(&mut rows))),
                 b"draw:frame" => {
                     if let Some(frame) = frames.pop() {
-                        for image in frame.images {
-                            if let Some(block) = materialize_image(&pkg, &image.href, frame.width, frame.height, frame.align, opts, &mut images, &mut image_count) {
+                        let candidates = frame.images.len();
+                        for (i, image) in frame.images.into_iter().enumerate() {
+                            // A signature is not a picture: when another candidate remains, a
+                            // corrupt preferred bitmap must not hide the good fallback.
+                            if let Some(block) = materialize_image(&pkg, &image.href, frame.width, frame.height, frame.align, opts, &mut images, &mut image_count, i + 1 < candidates) {
                                 emit_image(&mut blocks, &mut cell, &mut paras, block);
                                 break;
                             }
@@ -396,15 +497,16 @@ pub fn import_opts(bytes: &[u8], opts: &ImportOptions) -> Option<Document> {
             _ => {}
         }
     }
+    let covers = page_covers(&pkg, &used_styles, links);
     let mut all = vec![];
     for href in &covers.0 {
-        if let Some(b) = materialize_image(&pkg, href, None, None, Align::Center, opts, &mut images, &mut image_count) {
+        if let Some(b) = materialize_image(&pkg, href, None, None, Align::Center, opts, &mut images, &mut image_count, false) {
             all.push(b);
         }
     }
     all.append(&mut blocks);
     for href in &covers.1 {
-        if let Some(b) = materialize_image(&pkg, href, None, None, Align::Center, opts, &mut images, &mut image_count) {
+        if let Some(b) = materialize_image(&pkg, href, None, None, Align::Center, opts, &mut images, &mut image_count, false) {
             all.push(b);
         }
     }
@@ -418,20 +520,21 @@ pub fn import_opts(bytes: &[u8], opts: &ImportOptions) -> Option<Document> {
 mod tests {
     use super::*;
 
-    const PNG: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-        0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x62, 0x00, 0x01, 0x00, 0x00,
-        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
-        0x42, 0x60, 0x82,
-    ];
+    /// A PNG that really decodes (a signature alone is not a picture).
+    fn png() -> Vec<u8> {
+        let mut out = std::io::Cursor::new(vec![]);
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([30, 120, 220, 255]))).write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
 
     fn odt_package(content: &str, styles: &str) -> Vec<u8> {
         let mut pkg = pureoffice_opc::Package::new();
         pkg.put("content.xml", content.as_bytes(), Some("application/vnd.oasis.opendocument.text"));
         pkg.put("styles.xml", styles.as_bytes(), Some("application/vnd.oasis.opendocument.text"));
-        pkg.put("Pictures/pixel.png", PNG, None);
-        pkg.put("Pictures/cover.png", PNG, None);
+        pkg.put("Pictures/pixel.png", png(), None);
+        pkg.put("Pictures/cover.png", png(), None);
+        // PNG signature and header, then nothing: sniffs as PNG, cannot decode.
+        pkg.put("Pictures/broken.png", png()[..33].to_vec(), None);
         pkg.put("Pictures/vector.svm", b"VCLMTF\0not-a-bitmap", None);
         pkg.write()
     }
@@ -484,5 +587,55 @@ mod tests {
         assert_eq!(round_trip.len(), 2, "{:?}", reopened.doc.blocks);
         assert_eq!(round_trip[1].as_deref(), Some("Figure 13: Snap-rectangle"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    const NS: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0""#;
+
+    fn content(auto_styles: &str, body: &str) -> String {
+        format!(r#"<?xml version="1.0"?><office:document-content {NS}><office:automatic-styles>{auto_styles}</office:automatic-styles><office:body><office:text>{body}</office:text></office:body></office:document-content>"#)
+    }
+
+    /// Standard (plain) and Cover (with a page background) master pages.
+    fn cover_styles() -> String {
+        format!(r#"<?xml version="1.0"?><office:document-styles {NS}><office:automatic-styles><style:page-layout style:name="pm1"/><style:page-layout style:name="pm2"><style:page-layout-properties><style:background-image xlink:href="Pictures/cover.png"/></style:page-layout-properties></style:page-layout></office:automatic-styles><office:master-styles><style:master-page style:name="Standard" style:page-layout-name="pm1"/><style:master-page style:name="Cover" style:page-layout-name="pm2" style:next-style-name="Standard"/></office:master-styles></office:document-styles>"#)
+    }
+
+    fn images(doc: &Document) -> Vec<(String, Option<String>)> {
+        doc.blocks.iter().filter_map(|b| match &b.kind { BlockKind::Image { src, caption, .. } => Some((src.clone(), caption.clone())), _ => None }).collect()
+    }
+
+    #[test]
+    fn caption_paragraph_after_image_only_paragraph_attaches_to_the_image() {
+        let body = r#"<text:p text:style-name="Standard"><draw:frame svg:width="10mm" svg:height="5mm"><draw:image xlink:href="Pictures/pixel.png"/></draw:frame></text:p><text:p text:style-name="Caption">图 1：总览</text:p><text:p text:style-name="Standard"></text:p><text:p text:style-name="Standard">正文</text:p>"#;
+        let doc = import(&odt_package(&content("", body), &cover_styles())).unwrap();
+        assert_eq!(images(&doc).iter().map(|i| i.1.as_deref()).collect::<Vec<_>>(), vec![Some("图 1：总览")], "{:?}", doc.blocks);
+        let kinds: Vec<_> = doc.blocks.iter().map(|b| (matches!(b.kind, BlockKind::Image { .. }), b.text.text.as_str())).collect();
+        // No empty block left where the picture was; the source's own empty paragraph stays.
+        assert_eq!(kinds, vec![(true, ""), (false, ""), (false, "正文")]);
+    }
+
+    #[test]
+    fn corrupt_preferred_bitmap_falls_back_to_the_next_candidate() {
+        let body = r#"<text:p text:style-name="Standard"><draw:frame svg:width="10mm" svg:height="5mm"><draw:image xlink:href="Pictures/broken.png"/><draw:image xlink:href="Pictures/pixel.png"/></draw:frame>后文</text:p>"#;
+        let doc = import(&odt_package(&content("", body), &cover_styles())).unwrap();
+        let found = images(&doc);
+        assert_eq!(found.len(), 1, "{:?}", doc.blocks);
+        let data = found[0].0.strip_prefix("data:image/png;base64,").unwrap();
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(data).unwrap(), png(), "the decodable fallback wins");
+        // A lone candidate is still taken on its signature: nothing better to fall back to.
+        let body = r#"<text:p><draw:frame><draw:image xlink:href="Pictures/broken.png"/></draw:frame>后文</text:p>"#;
+        assert_eq!(images(&import(&odt_package(&content("", body), &cover_styles())).unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn cover_backgrounds_come_only_from_master_pages_in_use() {
+        let body = r#"<text:p text:style-name="Standard">正文</text:p>"#;
+        let doc = import(&odt_package(&content("", body), &cover_styles())).unwrap();
+        assert!(images(&doc).is_empty(), "an unused Cover master must not add its artwork: {:?}", doc.blocks);
+        let auto = r#"<style:style style:name="P1" style:family="paragraph" style:parent-style-name="Standard" style:master-page-name="Cover"/>"#;
+        let body = r#"<text:p text:style-name="P1">封面</text:p><text:p text:style-name="Standard">正文</text:p>"#;
+        let doc = import(&odt_package(&content(auto, body), &cover_styles())).unwrap();
+        assert_eq!(images(&doc).len(), 1, "the Cover master the first paragraph opens: {:?}", doc.blocks);
+        assert!(matches!(doc.blocks[0].kind, BlockKind::Image { .. }));
     }
 }
