@@ -1266,6 +1266,25 @@ fn impress_resaved_combo_import_edit_and_round_trip_preserve_hidden_label_positi
 }
 
 #[test]
+fn impress_resaved_combo_with_date1904_and_text_fill_marker_imports() {
+    let bytes=include_bytes!("../tests/fixtures/impress-resaved-four-series-combo-date1904.pptx");
+    let mut presentation=Presentation::open(bytes).unwrap();
+    let shape=presentation.slides[0].shapes.iter().find(|shape|shape.chart.is_some()).expect("LibreOffice-resaved combo chart should import as an editable chart");
+    let part=shape.chart_part.clone().unwrap();
+    let source=presentation.pkg.text(&part).unwrap();
+    let chart=shape.chart.as_ref().unwrap();
+    assert_eq!(chart.kind,ChartKind::Combo);
+    assert_eq!(chart.title,"Quarterly operating metrics — four series");
+    assert_eq!(chart.categories,vec!["Jan","Feb","Mar","Apr","May"]);
+    assert_eq!(chart.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Units","Profit","Margin"]);
+    assert_eq!(chart.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Line)]);
+    assert_eq!(chart.series[0].values,vec![Some(120.),Some(150.),Some(142.),Some(188.),Some(210.)]);
+    assert_eq!(chart.colors,vec![Some(0xD94F70),Some(0x65A765),Some(0x2878B5),Some(0xED8A22)]);
+    let no_op=presentation.save().unwrap();
+    assert_eq!(Package::read(&no_op).unwrap().text(&part).as_deref(),Some(source.as_str()));
+}
+
+#[test]
 fn combo_chart_referenced_series_name_survives_changed_plot_and_two_roundtrips() {
     let (mut p,id,part,source_xml)=imported_combo_with_sales_name_reference();
     let source_chart=p.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();
