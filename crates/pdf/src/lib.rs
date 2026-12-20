@@ -121,7 +121,7 @@ impl Pdf {
         // static native appearances are hidden there too; saved bytes still
         // carry generated appearances for other viewers. Only this page's
         // widgets matter here, so the whole-document radio analysis is skipped.
-        removed.extend(parse_form_page(&doc,ix).iter().map(|f|f.public.annot));
+        removed.extend(parse_form_page(&doc,ix).iter().filter(|f|!f.hidden).map(|f|f.public.annot));
         removed.sort_unstable();removed.dedup();
         if removed.is_empty() {return self.render(ix,scale);}
         let page=doc.pages().get(ix)?;let id=page.raw().obj_id()?;
@@ -563,6 +563,9 @@ struct ParsedForm<'a> {
     widget_dict: Dict<'a>,
     raw_rect: (f32,f32,f32,f32),
     radios_in_unison: bool,
+    /// /F Hidden or NoView: never shown or edited, but kept in step with
+    /// its field's value on save.
+    hidden: bool,
 }
 
 /// Every supported widget of the document in one pass; radio groups may span pages.
@@ -666,9 +669,10 @@ fn parse_form_page<'a>(doc: &'a Doc,page_index:usize) -> Vec<ParsedForm<'a>> {
             _=>continue,
         };
         let editable=field_id.is_some()&&widget_id.is_some();
+        let hidden=widget.get::<f32>(b"F").filter(|v|v.is_finite()).unwrap_or(0.) as u32&(2|32)!=0;
         out.push(ParsedForm {
             public:FormField {field:object(field_id),widget:object(widget_id),annot,page:page_index,rect:mapped,name,kind,value,readonly,editable},
-            widget_dict:widget,raw_rect:(rect.x0 as f32,rect.y0 as f32,rect.x1 as f32,rect.y1 as f32),radios_in_unison:flags&(1<<25)!=0,
+            widget_dict:widget,raw_rect:(rect.x0 as f32,rect.y0 as f32,rect.x1 as f32,rect.y1 as f32),radios_in_unison:flags&(1<<25)!=0,hidden,
         });
     }
     out
@@ -864,12 +868,13 @@ impl Pdf {
         }
     }
 
-    /// Every supported fillable widget of the document in page order, in
-    /// rendered page points, parsed in one pass. Unsupported field types
-    /// keep their static native appearance.
+    /// Every supported, visible fillable widget of the document in page
+    /// order, in rendered page points, parsed in one pass. Unsupported field
+    /// types keep their static native appearance; Hidden / NoView widgets
+    /// are left out like the renderer leaves them out.
     pub fn all_forms(&self) -> Vec<FormField> {
         let Ok(doc)=Doc::new(self.bytes.clone()) else {return vec![]};
-        parse_forms(&doc).into_iter().map(|f|f.public).collect()
+        parse_forms(&doc).into_iter().filter(|f|!f.hidden).map(|f|f.public).collect()
     }
 
     /// [`Pdf::all_forms`] of page `ix`. Radio groups can span pages, so this
@@ -1184,7 +1189,7 @@ impl Pdf {
             for edit in form_edits {
                 if !once.insert(edit.field) {return None;}
                 let target=all.iter().find(|f|f.public.field==edit.field&&f.public.widget==edit.widget)?;
-                if target.public.readonly||!target.public.editable||!edit.field.valid()||!edit.widget.valid() {return None;}
+                if target.hidden||target.public.readonly||!target.public.editable||!edit.field.valid()||!edit.widget.valid() {return None;}
                 let group:Vec<_>=all.iter().filter(|f|f.public.field==edit.field).collect();
                 let mut queue=|id:FormId,key:&[u8],value:Vec<u8>| {
                     rewrites.entry((id.obj,id.generation)).or_default().insert(key.to_vec(),Some(value));
@@ -1986,9 +1991,9 @@ mod tests {
         assert!(bm.rgba.chunks(4).any(|p| p[0] < 200));
     }
 
-    fn form_fixture()->Vec<u8> {
+    fn form_objects()->Vec<String> {
         let stream="<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 10 10] /Length 2 >>\nstream\nq\n\nendstream";
-        pdf_objects(&[
+        [
             "<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R >>",
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Annots [7 0 R 8 0 R 9 0 R 10 0 R 11 0 R] >>",
@@ -2005,7 +2010,21 @@ mod tests {
             "<< /FT /Btn /Ff 49152 /T (choose) /V /A >>",
             "<< /FT /Ch /Ff 131072 /T (city) /V (bj) /Opt [[(bj) (Beijing)] [(sh) (Shanghai)]] >>",
             stream,stream,stream,
-        ])
+        ].map(String::from).to_vec()
+    }
+
+    fn form_fixture()->Vec<u8> {
+        objects_pdf(&form_objects())
+    }
+
+    fn objects_pdf(objects:&[String])->Vec<u8> {
+        pdf_objects(&objects.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    /// Run `f` on indirect object `obj` (generation 0) of the newest revision.
+    fn with_dict<R>(bytes:&[u8],obj:u32,f:impl FnOnce(&Dict<'_>)->R)->R {
+        let doc=Doc::new(Arc::new(bytes.to_vec())).unwrap();
+        f(&doc.xref().get::<Dict>(ObjectIdentifier::new(obj,0)).unwrap())
     }
 
     #[test]
@@ -2095,6 +2114,29 @@ mod tests {
         assert!(all.iter().filter(|f|f.name=="pick").all(|f|!f.editable));
         assert!(all.iter().find(|f|f.name=="note").unwrap().editable);
         for page in 0..2 {assert_eq!(pdf.forms(page),all.iter().filter(|f|f.page==page).cloned().collect::<Vec<_>>());}
+    }
+
+    #[test]
+    fn hidden_widgets_are_not_offered_but_follow_saved_values() {
+        let mut objects=form_objects();
+        objects[9]=objects[9].replace("/Parent 14 0 R","/Parent 14 0 R /F 2 /AS /B");
+        objects[8]=objects[8].replace("/Parent 14 0 R","/Parent 14 0 R /AS /Off");
+        objects[13]=objects[13].replace("/V /A","/V /B");
+        objects[10]=objects[10].replace("/Parent 15 0 R","/Parent 15 0 R /F 32");
+        let pdf=Pdf::open(objects_pdf(&objects)).unwrap();
+        let forms=pdf.forms(0);
+        assert_eq!(forms,pdf.all_forms());
+        assert!(forms.iter().all(|f|f.widget.obj!=10&&f.name!="city"),"Hidden and NoView widgets get no overlay: {forms:?}");
+        let radio=forms.iter().find(|f|f.name=="choose").unwrap();
+        assert_eq!((radio.widget.obj,&radio.value),(9,&FormValue::Selected("B".into())));
+        assert!(pdf.render_editor(0,1.).is_some());
+        let hidden=FormEdit {field:radio.field,widget:FormId {obj:10,generation:0},value:FormValue::Selected("B".into())};
+        assert!(pdf.update_with_forms(&[],&Default::default(),&[hidden]).is_none(),"a hidden widget is not an edit target");
+        let out=pdf.update_with_forms(&[],&Default::default(),&[FormEdit {field:radio.field,widget:radio.widget,value:FormValue::Selected("A".into())}]).unwrap();
+        let state=|obj|with_dict(&out,obj,|d|d.get::<Name>(b"AS").map(|n|n.as_ref().to_vec()));
+        assert_eq!(state(9).as_deref(),Some(&b"A"[..]));
+        assert_eq!(state(10).as_deref(),Some(&b"Off"[..]),"the hidden widget of the group is switched off too");
+        assert!(Pdf::open(out).unwrap().forms(0).iter().any(|f|f.widget.obj==9&&f.value==FormValue::Selected("A".into())));
     }
 
     #[test]
