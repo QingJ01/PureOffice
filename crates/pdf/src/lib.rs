@@ -524,14 +524,15 @@ fn object_name(o: Object<'_>) -> Option<String> {
     }
 }
 
-fn choice_options<'a>(doc: &'a Doc, arr: &Array<'a>) -> Vec<FormOption> {
+/// Choice options with their raw /Opt index (unreadable items are skipped).
+fn choice_options<'a>(doc: &'a Doc, arr: &Array<'a>) -> Vec<(usize,FormOption)> {
     let mut out = vec![];
-    for item in arr.raw_iter().take(4096) {
+    for (ix,item) in arr.raw_iter().take(4096).enumerate() {
         let Some(o)=resolve_pdf_object(doc,item) else {continue};
         match o {
             Object::String(s) => {
                 let v=decode_pdf_string(s.as_bytes());
-                out.push(FormOption {export:v.clone(),label:v});
+                out.push((ix,FormOption {export:v.clone(),label:v}));
             }
             Object::Array(pair) => {
                 let mut values=vec![];
@@ -539,7 +540,7 @@ fn choice_options<'a>(doc: &'a Doc, arr: &Array<'a>) -> Vec<FormOption> {
                     if let Some(o)=resolve_pdf_object(doc,part) && let Some(text)=object_text(o) {values.push(text);}
                 }
                 if values.len()==2 {
-                    out.push(FormOption {export:values[0].clone(),label:values[1].clone()});
+                    out.push((ix,FormOption {export:values[0].clone(),label:values[1].clone()}));
                 }
             }
             _=>{}
@@ -566,6 +567,8 @@ struct ParsedForm<'a> {
     /// /F Hidden or NoView: never shown or edited, but kept in step with
     /// its field's value on save.
     hidden: bool,
+    /// Raw /Opt index of each choice option.
+    opt_index: Vec<usize>,
 }
 
 /// Every supported widget of the document in one pass; radio groups may span pages.
@@ -637,6 +640,7 @@ fn parse_form_page<'a>(doc: &'a Doc,page_index:usize) -> Vec<ParsedForm<'a>> {
         let name=names.join(".");
         let value_object=chain.iter().find_map(|(d,_)|d.get::<Object>(b"V"));
         let object=|id:Option<ObjectIdentifier>|id.map(FormId::new).unwrap_or_default();
+        let mut opt_index=vec![];
         let (kind,value)=match ft.as_ref().map(|n|n.as_ref()) {
             Some(b"Tx")=>{
                 let max_len=chain.iter().find_map(|(d,_)|d.get::<f32>(b"MaxLen")).filter(|v|v.is_finite()&&*v>=0.).map(|v|v as usize);
@@ -658,7 +662,8 @@ fn parse_form_page<'a>(doc: &'a Doc,page_index:usize) -> Vec<ParsedForm<'a>> {
             }
             Some(b"Ch")=>{
                 if flags&(1<<21)!=0 {continue;} // multi-select list boxes are not rewritten.
-                let options=chain.iter().find_map(|(d,_)|d.get::<Array>(b"Opt")).map(|a|choice_options(doc,&a)).unwrap_or_default();
+                let options:Vec<FormOption>;
+                (opt_index,options)=chain.iter().find_map(|(d,_)|d.get::<Array>(b"Opt")).map(|a|choice_options(doc,&a)).unwrap_or_default().into_iter().unzip();
                 if options.is_empty() {continue;}
                 let value=value_object.and_then(|o|match o {
                     Object::Array(a)=>a.raw_iter().next().and_then(|v|resolve_pdf_object(doc,v)).and_then(object_text),
@@ -672,7 +677,7 @@ fn parse_form_page<'a>(doc: &'a Doc,page_index:usize) -> Vec<ParsedForm<'a>> {
         let hidden=widget.get::<f32>(b"F").filter(|v|v.is_finite()).unwrap_or(0.) as u32&(2|32)!=0;
         out.push(ParsedForm {
             public:FormField {field:object(field_id),widget:object(widget_id),annot,page:page_index,rect:mapped,name,kind,value,readonly,editable},
-            widget_dict:widget,raw_rect:(rect.x0 as f32,rect.y0 as f32,rect.x1 as f32,rect.y1 as f32),radios_in_unison:flags&(1<<25)!=0,hidden,
+            widget_dict:widget,raw_rect:(rect.x0 as f32,rect.y0 as f32,rect.x1 as f32,rect.y1 as f32),radios_in_unison:flags&(1<<25)!=0,hidden,opt_index,
         });
     }
     out
@@ -1217,6 +1222,12 @@ impl Pdf {
                             let ap=alloc();
                             bodies.push((ap,0,text_form_appearance(w,h,label,false,false,*combo)?));
                             queue(f.public.widget,b"AP",format!("<< /N {ap} 0 R >>").into_bytes());
+                        }
+                        // An existing /I (selected /Opt indices) follows /V, and goes
+                        // away for a custom value, so other viewers don't keep the old pick.
+                        if doc.xref().get::<Dict>(ObjectIdentifier::new(edit.field.obj,edit.field.generation)).is_some_and(|d|d.contains_key(b"I")) {
+                            let picked=options.iter().position(|o|o.export==*value).and_then(|k|target.opt_index.get(k));
+                            rewrites.entry((edit.field.obj,edit.field.generation)).or_default().insert(b"I".to_vec(),picked.map(|i|format!("[{i}]").into_bytes()));
                         }
                     }
                     (FormKind::Checkbox {export},FormValue::Checked(checked))=>{
@@ -2137,6 +2148,26 @@ mod tests {
         assert_eq!(state(9).as_deref(),Some(&b"A"[..]));
         assert_eq!(state(10).as_deref(),Some(&b"Off"[..]),"the hidden widget of the group is switched off too");
         assert!(Pdf::open(out).unwrap().forms(0).iter().any(|f|f.widget.obj==9&&f.value==FormValue::Selected("A".into())));
+    }
+
+    #[test]
+    fn choice_selection_indices_follow_the_new_value() {
+        let mut objects=form_objects();
+        // Raw /Opt indices count the unreadable leading item, so (bj) is 1 and (sh) 2.
+        objects[14]="<< /FT /Ch /Ff 393216 /T (city) /V (bj) /I [1] /Opt [7 [(bj) (Beijing)] [(sh) (Shanghai)]] >>".into();
+        let pdf=Pdf::open(objects_pdf(&objects)).unwrap();
+        let choice=pdf.forms(0).into_iter().find(|f|f.name=="city").unwrap();
+        let pick=|value:&str|pdf.update_with_forms(&[],&Default::default(),&[FormEdit {field:choice.field,widget:choice.widget,value:FormValue::Choice(value.into())}]).unwrap();
+        let indices=|bytes:&[u8]|with_dict(bytes,15,|d|d.get::<Array>(b"I").map(|a|a.iter::<f32>().collect::<Vec<_>>()));
+        let out=pick("sh");
+        assert_eq!(indices(&out),Some(vec![2.]));
+        assert_eq!(Pdf::open(out).unwrap().forms(0).into_iter().find(|f|f.name=="city").unwrap().value,FormValue::Choice("sh".into()));
+        assert_eq!(indices(&pick("Shenzhen")),None,"a custom value selects no option");
+        // Fields without /I don't gain one.
+        let plain=Pdf::open(form_fixture()).unwrap();
+        let choice=plain.forms(0).into_iter().find(|f|f.name=="city").unwrap();
+        let out=plain.update_with_forms(&[],&Default::default(),&[FormEdit {field:choice.field,widget:choice.widget,value:FormValue::Choice("sh".into())}]).unwrap();
+        assert_eq!(indices(&out),None);
     }
 
     #[test]
