@@ -65,11 +65,11 @@ impl SlidesView {
         let mut candidate=self.pres.clone();let Some(slide)=candidate.slides.get_mut(target.0)else{return};
         let Some(shape)=shape_at_path_mut(&mut slide.shapes,&path)else{return};
         if shape.id!=target.2||shape.chart.as_ref()!=Some(&base){if let Some(dialog)=&mut self.chart_editor{dialog.error=Some(crate::settings::tr("图表模型已改变，请取消后重新打开","The chart model changed; cancel and reopen the editor").into());}cx.notify();return;}
-        shape.chart=Some(draft.clone());shape.dirty=true;slide.dirty=true;
+        shape.chart=Some(draft.clone());shape.refresh_chart_axes(&candidate.pkg);let axes=shape.chart_has_explicit_axes;shape.dirty=true;slide.dirty=true;
         if let Err(error)=candidate.save(){if let Some(dialog)=&mut self.chart_editor{dialog.error=Some(error);}cx.notify();return;}
         if draft==base{self.close_chart_editor(window,cx);return;}
         self.checkpoint();let Some(slide)=self.pres.slides.get_mut(target.0)else{return};let Some(shape)=shape_at_path_mut(&mut slide.shapes,&path)else{return};
-        shape.chart=Some(draft);shape.dirty=true;slide.dirty=true;self.close_chart_editor(window,cx);self.changed(cx);
+        shape.chart=Some(draft);shape.chart_has_explicit_axes=axes;shape.dirty=true;slide.dirty=true;self.close_chart_editor(window,cx);self.changed(cx);
     }
 
     pub(super) fn chart_editor_escape(&mut self,window:&mut Window,cx:&mut Context<Self>){self.close_chart_editor(window,cx);}
@@ -175,6 +175,21 @@ mod tests {
             let cancel=cx.debug_bounds("slides-chart-editor-cancel").unwrap();cx.simulate_click(cancel.center(),Modifiers::default());draw(cx);
             assert!(view.update(cx,|view,_|view.chart_editor.is_none()));
         }
+    }
+
+    #[gpui::test]
+    fn series_settings_kind_change_shows_the_axes_it_saves(cx:&mut TestAppContext){
+        cx.update(crate::input::bind_keys);
+        let presentation=pureoffice_slides::Presentation::open(include_bytes!("../../crates/slides/tests/fixtures/libreoffice-title-only-chart.pptx")).unwrap();
+        let id=presentation.slides[0].shapes.iter().find(|shape|shape.chart.is_some()).unwrap().id;
+        let(view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Series settings axes".into(),window,cx));
+        cx.simulate_resize(size(px(1200.),px(900.)));draw(cx);open_editor(&view,cx,id);
+        click_control(cx,"slides-chart-kind-bar");let apply=cx.debug_bounds("slides-chart-editor-apply").unwrap();cx.simulate_click(apply.center(),Modifiers::default());draw(cx);
+        view.update(cx,|view,_|{
+            assert!(view.chart_editor.is_none());let shape=view.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.chart.as_ref().unwrap().kind,ChartKind::Bar);
+            assert!(shape.chart_has_explicit_axes,"the regenerated part has axes, so the canvas and PDF draw them");
+            let reopened=pureoffice_slides::Presentation::open(&view.pres.clone().save().unwrap()).unwrap();assert!(reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_has_explicit_axes);
+        });
     }
 
     #[gpui::test]
