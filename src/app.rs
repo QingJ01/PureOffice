@@ -95,7 +95,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-shift-i", ImportDoc, None),
         KeyBinding::new("cmd-alt-home", GoHome, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
+        // Unscoped here would shadow the office shell's ⌘W CloseTab binding.
+        KeyBinding::new("cmd-w", CloseWindow, Some("Workspace")),
         KeyBinding::new("cmd-]", ToggleSidebar, None),
         KeyBinding::new("cmd-\\", ToggleSidebar, None),
         KeyBinding::new("cmd-j", FocusSearch, None),
