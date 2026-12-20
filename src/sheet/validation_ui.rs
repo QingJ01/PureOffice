@@ -282,6 +282,7 @@ impl SheetView {
     fn choose_dv_value(&mut self,row:i32,col:i32,value:String,cx:&mut Context<Self>) {
         self.dv_menu=None;
         let sheet=self.sheet();
+        let value=self.wb.dv_choice_input(sheet,row,col,&value);
         match submit_cell_input(&mut self.wb,sheet,row,col,&value) {
             Ok(warning)=>{self.wb.model.evaluate();self.changed(cx);if let Some(warning)=warning {self.note=Some(warning.into());}},
             Err(e)=>self.note=Some(e.into()),

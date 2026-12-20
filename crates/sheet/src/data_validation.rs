@@ -10,6 +10,9 @@ use quick_xml::{Reader, Writer};
 use quick_xml::events::Event;
 use std::collections::HashSet;
 
+const MAX_ROW: i32 = 1_048_576;
+const MAX_COLUMN: i32 = 16_384;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DvKind {
     Any,
@@ -347,7 +350,8 @@ fn col_number(s: &str) -> Option<i32> {
 fn ref_token(token: &str) -> Option<(i32, i32, i32, i32)> {
     let token = token.trim().replace('$', "").to_ascii_uppercase();
     if token.is_empty() || token.contains('!') { return None; }
-    if let Some(range) = crate::autofilter::ref_range(&token) { return Some(range); }
+    // ref_range also takes a bare row number as a column-0 cell: only real cells count.
+    if let Some(range) = crate::autofilter::ref_range(&token) && range.0 >= 1 && range.1 >= 1 && range.2 <= MAX_ROW && range.3 <= MAX_COLUMN { return Some(range); }
     let (a, b) = token.split_once(':')?;
     if col_number(a).is_some() && col_number(b).is_some() {
         let (c1, c2) = (col_number(a)?, col_number(b)?);
@@ -412,6 +416,11 @@ fn compare(op: DvOperator, value: f64, first: f64, second: Option<f64>) -> bool 
     }
 }
 
+/// Characters that end an unquoted sheet name before `!`.
+fn delimiter(c: u8) -> bool {
+    matches!(c, b'=' | b'+' | b'-' | b'*' | b'/' | b'^' | b'&' | b'(' | b')' | b'<' | b'>' | b',' | b';' | b':' | b'%' | b'{' | b'}' | b'[' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+}
+
 /// Rename sheet references in a validation formula, whether the formula is
 /// only a list source (`Sheet!A1:A4`) or a larger custom expression. String
 /// literals are untouched; replacements are always quoted, which is valid for
@@ -422,7 +431,6 @@ pub(crate) fn renamed_sheet_references(formula: &str, old_name: &str, new_name: 
     let replacement = format!("'{escaped}'");
     let mut out = Vec::with_capacity(formula.len() + replacement.len());
     let (mut i, mut in_str) = (0, false);
-    let delimiter = |c: u8| matches!(c, b'=' | b'+' | b'-' | b'*' | b'/' | b'^' | b'&' | b'(' | b')' | b'<' | b'>' | b',' | b';' | b':' | b'%' | b'{' | b'}' | b'[' | b']' | b' ' | b'\t' | b'\r' | b'\n');
     while i < b.len() {
         let c = b[i];
         if in_str {
@@ -537,27 +545,11 @@ fn inline_list(text: &str) -> Option<Vec<String>> {
     Some(inner.split(',').map(str::to_string).collect())
 }
 
-fn scratch_cell(wb: &UserModel<'_>, sheet: u32) -> (i32, i32) {
-    let (mut row, mut col) = wb.get_model().workbook.worksheet(sheet).map(|ws| {
-        let d = ws.dimension();
-        (d.max_row.saturating_add(1), d.max_column.saturating_add(1))
-    }).unwrap_or((1, 1));
-    row = row.clamp(1, 1_048_576);
-    col = col.clamp(1, 16384);
-    (row, col)
-}
-
-fn eval_operand(model: &mut UserModel<'_>, sheet: u32, operand: &str) -> Option<CellValue> {
-    let body = operand.trim().strip_prefix('=').unwrap_or(operand.trim());
-    if body.is_empty() { return None; }
-    let (row, col) = scratch_cell(model, sheet);
-    model.set_user_input(sheet, row, col, &format!("={body}")).ok()?;
-    model.evaluate();
-    model.get_model().get_cell_value_by_index(sheet, row, col).ok()
-}
-
-fn eval_number(model: &mut UserModel<'_>, sheet: u32, operand: Option<&str>) -> Option<f64> {
-    number(&eval_operand(model, sheet, operand?)?)
+/// A rule formula written for `anchor`, evaluated as if it were in `cell`
+/// while that cell holds the proposed value: relative references and
+/// ROW()/COLUMN() follow the validated cell.
+fn eval_at(model: &mut UserModel<'_>, sheet: u32, anchor: (i32, i32), cell: (i32, i32), formula: Option<&str>) -> Option<CellValue> {
+    model.evaluate_formula_at(formula?, sheet, anchor, cell)
 }
 
 /// Parse an ISO-style calendar date (`yyyy-mm-dd` or `yyyy/m/d`, with one-
@@ -600,10 +592,6 @@ fn range_reference(range: (i32, i32, i32, i32)) -> String {
     if (r1, c1) == (r2, c2) { format!("{}{}", column_name(c1), r1) } else { format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2) }
 }
 
-fn insert_axis(start: i32, end: i32, at: i32, count: i32) -> (i32, i32) {
-    if end < at { (start, end) } else if start >= at { (start + count, end + count) } else { (start, end + count) }
-}
-
 fn delete_axis(start: i32, end: i32, at: i32, count: i32) -> Option<(i32, i32)> {
     if end < at { return Some((start, end)); }
     if start >= at + count { return Some((start - count, end - count)); }
@@ -615,13 +603,50 @@ fn delete_axis(start: i32, end: i32, at: i32, count: i32) -> Option<(i32, i32)> 
     (new_start <= new_end).then_some((new_start, new_end))
 }
 
-fn adjust_sqref(sqref: &str, rows: bool, at: i32, count: i32, insert: bool) -> String {
-    sqref.split_whitespace().filter_map(|token| {
-        let Some((r1, c1, r2, c2)) = ref_token(token) else { return Some(token.to_string()); };
-        let range = if rows {
-            if insert { let (a, b) = insert_axis(r1, r2, at, count); Some((a, c1, b, c2)) } else { delete_axis(r1, r2, at, count).map(|(a, b)| (a, c1, b, c2)) }
-        } else if insert { let (a, b) = insert_axis(c1, c2, at, count); Some((r1, a, r2, b)) } else { delete_axis(c1, c2, at, count).map(|(a, b)| (r1, a, r2, b)) };
-        range.map(range_reference)
+/// One row/column insertion or deletion on a sheet.
+#[derive(Clone, Copy)]
+struct Shift { rows: bool, at: i32, count: i32, insert: bool }
+
+impl Shift {
+    fn max(self) -> i32 { if self.rows { MAX_ROW } else { MAX_COLUMN } }
+
+    /// A row/column number afterwards; `None` once deleted or pushed off the sheet.
+    fn pos(self, pos: i32) -> Option<i32> {
+        let moved = if pos < self.at { pos } else if self.insert { pos + self.count } else if pos < self.at + self.count { return None } else { pos - self.count };
+        (moved <= self.max()).then_some(moved)
+    }
+
+    /// A span afterwards. A span over the whole axis stays whole (a validated
+    /// column keeps covering the column); otherwise insertions inside widen
+    /// it, deletions shrink it, and a tail pushed past the sheet edge is cut.
+    fn span(self, start: i32, end: i32) -> Option<(i32, i32)> {
+        if start <= 1 && end >= self.max() { return Some((start, end)); }
+        let (start, end) = if !self.insert { delete_axis(start, end, self.at, self.count)? } else if end < self.at { (start, end) } else if start >= self.at { (start + self.count, end + self.count) } else { (start, end + self.count) };
+        (start <= self.max()).then_some((start, end.min(self.max())))
+    }
+
+    /// Where a row/column number afterwards was before; `None` if inserted.
+    fn origin(self, pos: i32) -> Option<i32> {
+        if pos < self.at { Some(pos) } else if !self.insert { Some(pos + self.count).filter(|p| *p <= self.max()) } else if pos >= self.at + self.count { Some(pos - self.count) } else { None }
+    }
+
+    fn cell(self, (row, column): (i32, i32)) -> Option<(i32, i32)> {
+        if self.rows { self.pos(row).map(|r| (r, column)) } else { self.pos(column).map(|c| (row, c)) }
+    }
+
+    fn cell_origin(self, (row, column): (i32, i32)) -> Option<(i32, i32)> {
+        if self.rows { self.origin(row).map(|r| (r, column)) } else { self.origin(column).map(|c| (row, c)) }
+    }
+
+    fn range(self, (r1, c1, r2, c2): (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+        if self.rows { self.span(r1, r2).map(|(a, b)| (a, c1, b, c2)) } else { self.span(c1, c2).map(|(a, b)| (r1, a, r2, b)) }
+    }
+}
+
+fn adjust_sqref(sqref: &str, shift: Shift) -> String {
+    sqref.split_whitespace().filter_map(|token| match ref_token(token) {
+        Some(range) => shift.range(range).map(range_reference),
+        None => Some(token.to_string()),
     }).collect::<Vec<_>>().join(" ")
 }
 
@@ -651,98 +676,174 @@ fn subtract_sqref_many(sqref: &str, cuts: &str) -> String {
     sqref_ranges(cuts).into_iter().fold(sqref.to_string(), |sqref, cut| subtract_sqref(&sqref, cut))
 }
 
-fn adjusted_axis(pos: i32, at: i32, count: i32, insert: bool) -> Option<i32> {
-    if insert {
-        Some(if pos >= at { pos + count } else { pos })
-    } else if pos < at {
-        Some(pos)
-    } else if pos < at + count {
-        None
-    } else {
-        Some(pos - count)
+/// One side of an A1 reference: a cell `$A$1`, or a bare column `$A` of a
+/// column range. `end` is the index just past it.
+#[derive(Clone, Copy)]
+struct RefPart { abs_c: bool, col: i32, abs_r: bool, row: Option<i32>, end: usize }
+
+fn ref_part(b: &[u8], i: usize) -> Option<RefPart> {
+    let abs_c = b.get(i) == Some(&b'$');
+    let cs = if abs_c { i + 1 } else { i };
+    let mut j = cs;
+    while j < b.len() && b[j].is_ascii_alphabetic() { j += 1; }
+    if !(1..=3).contains(&(j - cs)) { return None; }
+    let col = b[cs..j].iter().fold(0i32, |n, l| n * 26 + (l.to_ascii_uppercase() - b'A') as i32 + 1);
+    if col > MAX_COLUMN { return None; }
+    let abs_r = b.get(j) == Some(&b'$');
+    let rs = if abs_r { j + 1 } else { j };
+    let mut k = rs;
+    while k < b.len() && b[k].is_ascii_digit() { k += 1; }
+    if k == rs { return (!abs_r).then_some(RefPart { abs_c, col, abs_r, row: None, end: j }); }
+    let row = std::str::from_utf8(&b[rs..k]).ok()?.parse::<i32>().ok().filter(|r| (1..=MAX_ROW).contains(r))?;
+    Some(RefPart { abs_c, col, abs_r, row: Some(row), end: k })
+}
+
+fn push_part(out: &mut Vec<u8>, part: RefPart, col: i32, row: Option<i32>) {
+    if part.abs_c { out.push(b'$'); }
+    out.extend_from_slice(column_name(col).as_bytes());
+    if let Some(row) = row {
+        if part.abs_r { out.push(b'$'); }
+        out.extend_from_slice(row.to_string().as_bytes());
     }
 }
 
-/// Rewrite ordinary A1 references in a validation formula after a structural
-/// row/column insertion or deletion. Unlike copy shifting, absolute markers
-/// do not pin a reference here: `$B$2` really moves when rows/columns are
-/// inserted before it. Strings and quoted sheet names are left untouched.
-fn adjust_formula_references(formula: &str, rows: bool, at: i32, count: i32, insert: bool) -> String {
+/// Rewrite the references in a validation formula that point at the edited
+/// sheet after a structural row/column insertion or deletion. `targets` tells
+/// from a reference's sheet qualifier (`None` when bare) whether it is on the
+/// edited sheet. Unlike copy shifting, absolute markers do not pin a
+/// reference here: `$B$2` really moves when rows are inserted before it.
+/// A range moves as one, so deleting its first or last row shrinks
+/// `$D$1:$D$3` rather than breaking an end; only a fully deleted range
+/// becomes `#REF!`. Strings are left untouched.
+fn adjust_formula_references(formula: &str, shift: Shift, targets: &dyn Fn(Option<&str>) -> bool) -> String {
     let body = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
     let b = body.as_bytes();
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'$';
+    let ends_ref = |j: usize| b.get(j).is_none_or(|&n| !is_ident(n) && n != b'(' && n != b'!');
     let mut out = Vec::with_capacity(body.len() + 8);
-    let (mut i, mut in_str, mut in_quote) = (0, false, false);
+    // The sheet qualifier just read, with the index its reference starts at.
+    let mut qualifier: Option<(String, usize)> = None;
+    let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        if in_str {
-            out.push(c);
-            if c == b'"' {
-                in_str = b.get(i + 1) == Some(&b'"');
-                if in_str { out.push(b'"'); i += 1; }
+        if c == b'"' || c == b'\'' {
+            let mut name = Vec::new();
+            let mut j = i + 1;
+            while j < b.len() {
+                if b[j] == c {
+                    if b.get(j + 1) != Some(&c) { break; }
+                    j += 1;
+                }
+                name.push(b[j]);
+                j += 1;
             }
+            let end = (j + 1).min(b.len());
+            out.extend_from_slice(&b[i..end]);
+            if c == b'\'' && b.get(end) == Some(&b'!') { qualifier = Some((String::from_utf8_lossy(&name).into_owned(), end + 1)); }
+            i = end;
+            continue;
+        }
+        if c == b'!' {
+            if qualifier.as_ref().is_none_or(|q| q.1 != i + 1) {
+                let mut start = i;
+                while start > 0 && !delimiter(b[start - 1]) { start -= 1; }
+                // `[1]Sheet!A1` is another workbook: never the edited sheet.
+                let name = if start > 0 && b[start - 1] == b']' { "[external]".to_string() } else { body[start..i].to_string() };
+                qualifier = Some((name, i + 1));
+            }
+            out.push(c);
             i += 1;
             continue;
         }
-        if in_quote {
-            out.push(c);
-            if c == b'\'' {
-                in_quote = b.get(i + 1) == Some(&b'\'');
-                if in_quote { out.push(b'\''); i += 1; }
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            b'"' => { in_str = true; out.push(c); i += 1; }
-            b'\'' => { in_quote = true; out.push(c); i += 1; }
-            b'A'..=b'Z' | b'a'..=b'z' | b'$' => {
-                let prev = if i == 0 { 0 } else { b[i - 1] };
-                if is_ident(prev) || prev == b']' { out.push(c); i += 1; continue; }
-                let mut j = i;
-                let abs_c = b[j] == b'$';
-                if abs_c { j += 1; }
-                let cs = j;
-                while j < b.len() && b[j].is_ascii_alphabetic() { j += 1; }
-                let letters = j - cs;
-                let abs_r = j < b.len() && b[j] == b'$';
-                if abs_r { j += 1; }
-                let rs = j;
-                while j < b.len() && b[j].is_ascii_digit() { j += 1; }
-                let digits = j - rs;
-                if !(1..=3).contains(&letters) || digits == 0 || b.get(j).is_some_and(|&n| is_ident(n) || n == b'(') {
-                    out.push(c); i += 1; continue;
-                }
-                let mut col = 0i32;
-                for &l in &body.as_bytes()[cs..cs + letters] { col = col * 26 + (l.to_ascii_uppercase() - b'A') as i32 + 1; }
-                let Ok(row) = body[rs..rs + digits].parse::<i32>() else { out.push(c); i += 1; continue; };
-                if col > 16_384 || row > 1_048_576 { out.push(c); i += 1; continue; }
-                let (new_row, new_col) = if rows {
-                    (adjusted_axis(row, at, count, insert), Some(col))
+        let starts = (c.is_ascii_alphabetic() || c == b'$') && (i == 0 || !(is_ident(b[i - 1]) || b[i - 1] == b']'));
+        if let Some(first) = ref_part(b, i).filter(|_| starts) {
+            let second = (b.get(first.end) == Some(&b':')).then(|| ref_part(b, first.end + 1)).flatten().filter(|p| p.row.is_some() == first.row.is_some());
+            let end = second.map_or(first.end, |p| p.end);
+            if (first.row.is_some() || second.is_some()) && ends_ref(end) {
+                let sheet = qualifier.as_ref().filter(|q| q.1 == i).map(|q| q.0.as_str());
+                if !targets(sheet) {
+                    out.extend_from_slice(&b[i..end]);
+                } else if let Some(second) = second {
+                    let (c1, c2) = (first.col.min(second.col), first.col.max(second.col));
+                    let moved = match (first.row, second.row) {
+                        (Some(a), Some(z)) => shift.range((a.min(z), c1, a.max(z), c2)).map(|(r1, c1, r2, c2)| (Some(r1), c1, Some(r2), c2)),
+                        _ if shift.rows => Some((None, c1, None, c2)),
+                        _ => shift.span(c1, c2).map(|(c1, c2)| (None, c1, None, c2)),
+                    };
+                    match moved {
+                        Some((r1, c1, r2, c2)) => {
+                            push_part(&mut out, first, c1, r1);
+                            out.push(b':');
+                            push_part(&mut out, second, c2, r2);
+                        }
+                        None => out.extend_from_slice(b"#REF!"),
+                    }
                 } else {
-                    (Some(row), adjusted_axis(col, at, count, insert))
-                };
-                if let (Some(row), Some(col)) = (new_row, new_col) {
-                    if abs_c { out.push(b'$'); }
-                    out.extend_from_slice(column_name(col).as_bytes());
-                    if abs_r { out.push(b'$'); }
-                    out.extend_from_slice(row.to_string().as_bytes());
-                } else {
-                    out.extend_from_slice(b"#REF!");
+                    match first.row.and_then(|row| shift.cell((row, first.col))) {
+                        Some((row, col)) => push_part(&mut out, first, col, Some(row)),
+                        None => out.extend_from_slice(b"#REF!"),
+                    }
                 }
-                i = j;
+                i = end;
+                continue;
             }
-            _ => { out.push(c); i += 1; }
         }
+        out.push(c);
+        i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| body.to_string())
 }
 
+fn adjust_rule_formulas(rule: &mut DataValidation, shift: Shift, targets: &dyn Fn(Option<&str>) -> bool) {
+    for slot in [&mut rule.formula1, &mut rule.formula2] {
+        let Some(formula) = slot.as_deref() else { continue };
+        let adjusted = adjust_formula_references(formula, shift, targets);
+        if adjusted != formula.trim().strip_prefix('=').unwrap_or(formula.trim()) { *slot = Some(adjusted); }
+    }
+}
+
+/// Adjust the formulas of a rule whose range becomes `sqref`. They are
+/// written for the rule's anchor, so they first move to the cell that
+/// becomes the new anchor (its old one may be deleted, or a whole column
+/// keeps its first row over an insertion) and then adjust like any formula.
+fn adjust_anchored_formulas(rule: &mut DataValidation, sqref: &str, shift: Shift, targets: &dyn Fn(Option<&str>) -> bool) {
+    let (Some(old), Some(new)) = (sqref_anchor(&rule.sqref), sqref_anchor(sqref)) else { return adjust_rule_formulas(rule, shift, targets) };
+    if let Some(from) = shift.cell_origin(new) {
+        shift_rule_formulas(rule, from.0 - old.0, from.1 - old.1);
+        adjust_rule_formulas(rule, shift, targets);
+    } else {
+        adjust_rule_formulas(rule, shift, targets);
+        if let Some(moved) = shift.cell(old) { shift_rule_formulas(rule, new.0 - moved.0, new.1 - moved.1); }
+    }
+}
+
+/// Relative references in a rule's formulas are written for the top-left
+/// of the bounding box of its ranges, the anchor IronCalc also uses for
+/// conditional formatting.
+fn sqref_anchor(sqref: &str) -> Option<(i32, i32)> {
+    sqref_ranges(sqref).into_iter().map(|r| (r.0, r.1)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+}
+
+fn shift_rule_formulas(rule: &mut DataValidation, dr: i32, dc: i32) {
+    if dr == 0 && dc == 0 { return; }
+    for slot in [&mut rule.formula1, &mut rule.formula2] {
+        if let Some(formula) = slot.as_deref().map(str::trim).filter(|formula| !formula.is_empty()) {
+            let body = formula.strip_prefix('=').unwrap_or(formula);
+            *slot = Some(crate::shift_formula(&format!("={body}"), dr, dc).trim_start_matches('=').to_string());
+        }
+    }
+}
+
+/// Give `rule` a clipped or moved range; relative formula references follow
+/// its anchor, so the cells that keep the rule keep their effective formula.
+fn set_sqref(rule: &mut DataValidation, sqref: String) {
+    if let (Some(old), Some(new)) = (sqref_anchor(&rule.sqref), sqref_anchor(&sqref)) { shift_rule_formulas(rule, new.0 - old.0, new.1 - old.1); }
+    rule.sqref = sqref;
+}
+
+/// Ranges moved by a paste, cut at the sheet edge.
 fn shift_sqref(sqref: &str, dr: i32, dc: i32) -> String {
-    sqref.split_whitespace().map(|token| {
-        let Some((r1, c1, r2, c2)) = ref_token(token) else { return token.to_string(); };
-        range_reference((r1 + dr, c1 + dc, r2 + dr, c2 + dc))
-    }).collect::<Vec<_>>().join(" ")
+    sqref_ranges(sqref).into_iter().filter_map(|(r1, c1, r2, c2)| intersect_range((r1 + dr, c1 + dc, r2 + dr, c2 + dc), (1, 1, MAX_ROW, MAX_COLUMN))).map(range_reference).collect::<Vec<_>>().join(" ")
 }
 
 fn normalize_operands(rule: &mut DataValidation) {
@@ -761,7 +862,8 @@ fn normalize_operands(rule: &mut DataValidation) {
 fn without_overlaps(rules: Vec<DataValidation>, sqref: &str, skip: Option<usize>) -> Vec<DataValidation> {
     rules.into_iter().enumerate().filter_map(|(index, mut rule)| {
         if skip == Some(index) { return None; }
-        rule.sqref = subtract_sqref_many(&rule.sqref, sqref);
+        let kept = subtract_sqref_many(&rule.sqref, sqref);
+        set_sqref(&mut rule, kept);
         (!rule.sqref.is_empty()).then_some(rule)
     }).collect()
 }
@@ -847,7 +949,7 @@ impl Workbook {
             let sqref = subtract_sqref(&rule.sqref, selection);
             if sqref == rule.sqref { return Some(rule); }
             affected += 1;
-            rule.sqref = sqref;
+            set_sqref(&mut rule, sqref);
             (!rule.sqref.is_empty()).then_some(rule)
         }).collect();
         if affected > 0 {
@@ -857,29 +959,31 @@ impl Workbook {
         affected
     }
 
-    /// Adjust validation ranges after a row/column insertion or deletion on
-    /// this sheet. Unparseable foreign tokens do not block the rest; a rule
-    /// whose ranges were all deleted is removed.
+    /// Adjust validation after a row/column insertion or deletion on
+    /// `sheet`: its rules move, widen or shrink with their cells (a rule
+    /// whose ranges were all deleted goes), and references to it move in the
+    /// formulas of rules on every sheet. Unparseable foreign tokens are kept.
     pub fn dv_adjust_ranges(&mut self, sheet: u32, rows: bool, at: i32, count: i32, insert: bool) {
-        let Some(name) = self.sheet_name(sheet) else { return };
-        let Some(rules) = self.validations.get(&name).cloned() else { return };
-        let mut changed = false;
-        let rules = rules.into_iter().filter_map(|mut rule| {
-            let sqref = adjust_sqref(&rule.sqref, rows, at, count, insert);
-            if sqref != rule.sqref { changed = true; }
-            rule.sqref = sqref;
-            for slot in [&mut rule.formula1,&mut rule.formula2] {
-                if let Some(formula)=slot.as_deref() {
-                    let adjusted=adjust_formula_references(formula,rows,at,count,insert);
-                    if adjusted!=formula {changed=true;*slot=Some(adjusted);}
+        let Some(edited) = self.sheet_name(sheet) else { return };
+        let shift = Shift { rows, at, count, insert };
+        let mut dirty = vec![];
+        for (name, rules) in &mut self.validations {
+            let own = *name == edited;
+            let targets = |qualifier: Option<&str>| qualifier.map_or(own, |q| q.eq_ignore_ascii_case(&edited));
+            let before = rules.clone();
+            rules.retain_mut(|rule| {
+                if own {
+                    let sqref = adjust_sqref(&rule.sqref, shift);
+                    adjust_anchored_formulas(rule, &sqref, shift, &targets);
+                    rule.sqref = sqref;
+                } else {
+                    adjust_rule_formulas(rule, shift, &targets);
                 }
-            }
-            (!rule.sqref.is_empty()).then_some(rule)
-        }).collect::<Vec<_>>();
-        if changed {
-            self.validations.insert(name.clone(), rules);
-            self.validation_dirty.insert(name);
+                !rule.sqref.is_empty()
+            });
+            if *rules != before { dirty.push(name.clone()); }
         }
+        self.validation_dirty.extend(dirty);
     }
 
     /// Validation rules intersecting a copied range, clipped to exactly the
@@ -888,55 +992,46 @@ impl Workbook {
     pub(crate) fn dv_clip(&self, sheet: u32, copy_range: (i32, i32, i32, i32)) -> Vec<DataValidation> {
         self.dv_list(sheet).into_iter().filter_map(|mut rule| {
             let sqref = sqref_ranges(&rule.sqref).into_iter().filter_map(|range| intersect_range(range, copy_range)).map(range_reference).collect::<Vec<_>>().join(" ");
-            if sqref.is_empty() { None } else { rule.sqref = sqref; Some(rule) }
+            if sqref.is_empty() { None } else { set_sqref(&mut rule, sqref); Some(rule) }
         }).collect()
     }
 
-    /// Apply copied validation to a paste target. A normal paste first clears
-    /// validation in exactly the pasted rectangle (copying cells with no
-    /// validation clears it too), then inserts shifted clipped copies. `cut`
-    /// also removes the copied source pieces, completing the move.
+    /// Remove validation from `cut` on `sheet`; the sheet's name if it has rules.
+    fn dv_subtract(&mut self, sheet: u32, cut: (i32, i32, i32, i32)) -> Option<String> {
+        let name = self.sheet_name(sheet)?;
+        let rules = self.validations.get_mut(&name)?;
+        rules.retain_mut(|rule| {
+            let sqref = subtract_sqref(&rule.sqref, cut);
+            if sqref != rule.sqref { set_sqref(rule, sqref); }
+            !rule.sqref.is_empty()
+        });
+        Some(name)
+    }
+
+    /// Apply copied validation to a paste target. `source_range` is the
+    /// rectangle the rules were clipped to; a normal paste first clears
+    /// validation in the same-sized target (copying cells with no validation
+    /// clears it too), then inserts shifted clipped copies. `cut` also
+    /// removes validation from the source rectangle, completing the move.
     pub(crate) fn dv_paste(&mut self, target_sheet: u32, source_sheet: u32, source_range: (i32, i32, i32, i32), anchor: (i32, i32), copied: &[DataValidation], cut: bool) {
-        let width = source_range.3 - source_range.1 + 1;
-        let height = source_range.2 - source_range.0 + 1;
-        let target = (anchor.0, anchor.1, anchor.0 + height - 1, anchor.1 + width - 1);
+        let (dr, dc) = (anchor.0 - source_range.0, anchor.1 - source_range.1);
+        let target = (anchor.0, anchor.1, (source_range.2 + dr).min(MAX_ROW), (source_range.3 + dc).min(MAX_COLUMN));
         let mut dirty = vec![];
-        if let Some(name) = self.sheet_name(target_sheet) {
-            let rules = self.validations.get(&name).cloned().unwrap_or_default().into_iter().filter_map(|mut rule| {
-                let sqref = subtract_sqref(&rule.sqref, target);
-                if sqref.is_empty() { None } else { rule.sqref = sqref; Some(rule) }
-            }).collect::<Vec<_>>();
-            self.validations.insert(name.clone(), rules);
-            dirty.push(name);
-        }
-        if cut && let Some(name) = self.sheet_name(source_sheet) {
-            let rules = self.validations.get(&name).cloned().unwrap_or_default().into_iter().filter_map(|mut rule| {
-                let sqref = subtract_sqref(&rule.sqref, source_range);
-                if sqref.is_empty() { None } else { rule.sqref = sqref; Some(rule) }
-            }).collect::<Vec<_>>();
-            self.validations.insert(name.clone(), rules);
-            dirty.push(name);
-        }
+        dirty.extend(self.dv_subtract(target_sheet, target));
+        if cut { dirty.extend(self.dv_subtract(source_sheet, source_range)); }
         if !copied.is_empty() && let Some(name) = self.sheet_name(target_sheet) {
-            let (dr, dc) = (anchor.0 - source_range.0, anchor.1 - source_range.1);
-            let mut rules = self.validations.get(&name).cloned().unwrap_or_default();
+            let rules = self.validations.entry(name.clone()).or_default();
             for copied_rule in copied {
                 let mut rule = copied_rule.clone();
-                rule.sqref = shift_sqref(&rule.sqref, dr, dc);
-                if dr != 0 || dc != 0 {
-                    for slot in [&mut rule.formula1,&mut rule.formula2] {
-                        if let Some(formula)=slot.as_deref().map(str::trim).filter(|formula|!formula.is_empty()) {
-                            let body=formula.strip_prefix('=').unwrap_or(formula);
-                            *slot=Some(crate::shift_formula(&format!("={body}"),dr,dc).trim_start_matches('=').to_string());
-                        }
-                    }
-                }
+                let sqref = shift_sqref(&rule.sqref, dr, dc);
+                if sqref.is_empty() { continue; }
+                // Formulas shift like cell formulas, plus any edge clipping.
+                set_sqref(&mut rule, sqref);
                 rules.push(rule);
             }
-            self.validations.insert(name.clone(), rules);
             dirty.push(name);
         }
-        for name in dirty { self.validation_dirty.insert(name); }
+        self.validation_dirty.extend(dirty);
     }
 
     /// Validate one normalized typed input without mutating the workbook.
@@ -953,16 +1048,16 @@ impl Workbook {
         sim.set_user_input(sheet, row, column, &input)?;
         sim.evaluate();
         let value = sim.get_model().get_cell_value_by_index(sheet, row, column)?;
+        let anchor = sqref_anchor(&rule.sqref).unwrap_or((row, column));
         let pass = match rule.kind {
             DvKind::Any => true,
             DvKind::Whole | DvKind::Decimal | DvKind::Date | DvKind::Time | DvKind::TextLength => {
-                let first = eval_number(&mut sim, sheet, rule.formula1.as_deref());
-                let second = if rule.operator.needs_two() { eval_number(&mut sim, sheet, rule.formula2.as_deref()) } else { None };
+                let first = eval_at(&mut sim, sheet, anchor, (row, column), rule.formula1.as_deref()).as_ref().and_then(number);
+                let second = if rule.operator.needs_two() { eval_at(&mut sim, sheet, anchor, (row, column), rule.formula2.as_deref()).as_ref().and_then(number) } else { None };
                 let subject = if rule.kind == DvKind::TextLength {
-                    match &value {
-                        CellValue::String(s) => s.chars().count() as f64,
-                        _ => text.trim_start_matches('\'').chars().count() as f64,
-                    }
+                    // LEN of the cell itself: a number counts as its text, so `=1+1` has length 1.
+                    let own = format!("LEN({}{})", column_name(column), row);
+                    eval_at(&mut sim, sheet, (row, column), (row, column), Some(&own)).as_ref().and_then(number).unwrap_or(f64::NAN)
                 } else {
                     number(&value).unwrap_or(f64::NAN)
                 };
@@ -992,24 +1087,21 @@ impl Workbook {
                     found
                 } else { false }
             }
-            DvKind::Custom => {
-                let Some(formula) = rule.formula1.as_deref() else { return Err(validation_message(&rule)); };
-                let anchor = sqref_ranges(&rule.sqref).first().copied().unwrap_or((row, column, row, column));
-                let shifted = crate::shift_formula(&format!("={}", formula.trim().strip_prefix('=').unwrap_or(formula.trim())), row - anchor.0, column - anchor.1);
-                if shifted.contains("#REF!") { false } else {
-                    let (sr, sc) = scratch_cell(&sim, sheet);
-                    if sim.set_user_input(sheet, sr, sc, &shifted).is_err() { false } else {
-                        sim.evaluate();
-                        match sim.get_model().get_cell_value_by_index(sheet, sr, sc) {
-                            Ok(CellValue::Boolean(b)) => b,
-                            Ok(CellValue::Number(n)) => n != 0.,
-                            _ => false,
-                        }
-                    }
-                }
-            }
+            DvKind::Custom => match eval_at(&mut sim, sheet, anchor, (row, column), rule.formula1.as_deref()) {
+                Some(CellValue::Boolean(b)) => b,
+                Some(CellValue::Number(n)) => n != 0.,
+                _ => false,
+            },
         };
         if pass { Ok(()) } else { Err(validation_message(&rule)) }
+    }
+
+    /// The input that enters a dropdown choice: the item as typed when that
+    /// passes the rule, else the item as literal text, so a choice such as
+    /// `001` is not re-typed into the number 1 and then rejected.
+    pub fn dv_choice_input(&self, sheet: u32, row: i32, column: i32, choice: &str) -> String {
+        let literal = format!("'{choice}");
+        if self.validate_input(sheet, row, column, choice).is_err() && self.validate_input(sheet, row, column, &literal).is_ok() { literal } else { choice.to_string() }
     }
 
     /// Values offered by a list validation at this cell, for the in-cell dropdown.
@@ -1223,7 +1315,8 @@ mod tests {
         assert_eq!(w.dv_list(0)[0].sqref,"A2:A5 D1:E2");
         w.dv_adjust_ranges(0,false,1,3,false);
         assert_eq!(w.dv_list(0)[0].sqref,"A1:B2");
-        assert_eq!(w.dv_list(0)[0].formula1.as_deref(),Some("#REF!"));
+        // The A1 anchor went; old D1 becomes the anchor, whose C3 + 3 columns = F3 lands on C3.
+        assert_eq!(w.dv_list(0)[0].formula1.as_deref(),Some("C3"));
         assert_eq!(w.dv_list(0)[0].formula2.as_deref(),Some("$A$4"));
         w.dv_adjust_ranges(0,true,1,5,false);
         w.dv_adjust_ranges(0,true,1,2,false);
@@ -1336,5 +1429,301 @@ mod tests {
         w.select((1, 1), (4, 1));
         assert_eq!(w.dv_clear_selection(), 1);
         assert!(w.dv_list(0).is_empty());
+    }
+
+    fn sheet_xml(w:&Workbook,index:usize)->String {
+        let pkg=Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap();
+        let main=pkg.main_part().unwrap();
+        let part=crate::preserve::sheet_parts(&pkg,&main)[index].1.clone();
+        pkg.text(&part).unwrap().to_string()
+    }
+
+    #[test]
+    fn copying_whole_validated_columns_keeps_the_clip_sparse() {
+        let mut w=Workbook::new("dv whole columns");
+        w.model.set_user_input(0,1,1,"x").unwrap();
+        let mut list=rule(DvKind::List,"\"a,b\"");list.sqref="A:J".into();
+        w.dv_add(0,list).unwrap();
+        w.select((1,1),(1_048_576,10));
+        let clip=w.copy().unwrap();
+        assert_eq!((clip.text.len(),clip.text[0].len(),clip.vals.len(),clip.styles.len()),(1,1,1,1),"blank validated cells are not materialized");
+        assert_eq!(clip.validations.len(),1);
+        assert_eq!(clip.validations[0].sqref,"A1:J1048576");
+        w.select((1,12),(1,12));
+        w.paste(Some(&clip),&clip.csv,false).unwrap();
+        assert!(w.dv_at(0,1_048_576,21).is_some());
+        assert!(w.dv_at(0,1_048_576,22).is_none());
+        // Pasted lower down, the part that would fall off the sheet is cut.
+        w.select((5,24),(5,24));
+        w.paste(Some(&clip),&clip.csv,false).unwrap();
+        let pasted=w.dv_list(0).into_iter().find(|rule|rule.sqref.starts_with('X')).unwrap();
+        assert_eq!(pasted.sqref,"X5:AG1048576");
+        assert!(!sheet_xml(&w,0).contains("1048577"));
+    }
+
+    #[test]
+    fn paste_replaces_validation_across_the_copied_rectangle_and_cut_clears_it() {
+        let mut w=Workbook::new("dv paste rectangle");
+        let mut colors=rule(DvKind::List,"\"red,blue\"");colors.sqref="A1:A3".into();
+        w.dv_add(0,colors).unwrap();
+        let mut sides=rule(DvKind::List,"\"east,west\"");sides.sqref="D2:D3".into();
+        w.dv_add(0,sides).unwrap();
+        w.select((1,1),(3,1));
+        let clip=w.copy().unwrap();
+        w.select((1,4),(1,4));
+        w.paste(Some(&clip),&clip.csv,false).unwrap();
+        for row in 1..=3 {
+            assert!(w.validate_input(0,row,4,"red").is_ok(),"D{row}");
+            assert!(w.validate_input(0,row,4,"east").is_err(),"old rule still overlaps D{row}");
+        }
+        w.select((1,1),(3,1));
+        let moving=w.copy().unwrap();
+        w.select((1,6),(1,6));
+        w.paste(Some(&moving),&moving.csv,true).unwrap();
+        for row in 1..=3 {
+            assert!(w.dv_at(0,row,1).is_none(),"cut left A{row} validated");
+            assert!(w.dv_at(0,row,6).is_some());
+        }
+    }
+
+    #[test]
+    fn whole_axis_validation_survives_insertions_and_never_leaves_the_sheet() {
+        let mut w=Workbook::new("dv bounds");
+        w.model.new_sheet().unwrap();
+        let mut column=rule(DvKind::Custom,"ISODD(A1)");column.sqref="A:A".into();
+        w.dv_add(0,column).unwrap();
+        let mut tail=rule(DvKind::Whole,"1");tail.sqref="C1048570:C1048576".into();tail.formula2=Some("9".into());
+        w.dv_add(0,tail).unwrap();
+        let mut row=rule(DvKind::Whole,"1");row.sqref="3:3".into();row.formula2=Some("9".into());
+        w.dv_add(1,row).unwrap();
+        for at in [1,5] {
+            w.model.insert_rows(0,at,3).unwrap();
+            w.dv_adjust_ranges(0,true,at,3,true);
+        }
+        w.model.insert_columns(0,1,2).unwrap();
+        w.dv_adjust_ranges(0,false,1,2,true);
+        w.model.insert_columns(1,1,2).unwrap();
+        w.dv_adjust_ranges(1,false,1,2,true);
+        let rules=w.dv_list(0);
+        assert_eq!(rules[0].sqref,"C1:C1048576","a validated column stays the whole column");
+        assert_eq!(rules[0].formula1.as_deref(),Some("ISODD(C1)"),"the first row still checks itself");
+        assert_eq!(rules[1].sqref,"E1048576","the tail pushed past the last row is cut");
+        assert_eq!(w.dv_list(1)[0].sqref,"A3:XFD3","a validated row stays the whole row");
+        assert!(w.validate_input(0,1,3,"3").is_ok());
+        assert!(w.validate_input(0,2,3,"4").is_err());
+        w.model.delete_rows(0,1,2).unwrap();
+        w.dv_adjust_ranges(0,true,1,2,false);
+        assert_eq!(w.dv_list(0)[0].sqref,"C1:C1048576");
+        assert_eq!(w.dv_list(0)[0].formula1.as_deref(),Some("ISODD(C1)"));
+        for index in [0,1] {
+            let xml=sheet_xml(&w,index);
+            assert!(!xml.contains("1048577")&&!xml.contains("XFE")&&!xml.contains("XFF"),"{xml}");
+        }
+        let back=Workbook::open(&w.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"dv bounds back").unwrap();
+        assert_eq!(back.dv_list(0).iter().map(|r|r.sqref.as_str()).collect::<Vec<_>>(),vec!["C1:C1048576","E1048574"]);
+        assert_eq!(back.dv_list(1)[0].sqref,"A3:XFD3");
+    }
+
+    #[test]
+    fn structural_edits_move_only_references_to_the_edited_sheet() {
+        let mut w=Workbook::new("dv cross sheet");
+        w.rename_sheet(0,"Entry").unwrap();
+        w.model.new_sheet().unwrap();
+        w.rename_sheet(1,"Source Data").unwrap();
+        w.model.set_user_input(1,2,2,"甲").unwrap();
+        w.model.set_user_input(1,3,2,"乙").unwrap();
+        let mut list=rule(DvKind::List,"'Source Data'!$B$2:$B$3");list.sqref="A1".into();
+        w.dv_add(0,list).unwrap();
+        let mut local=rule(DvKind::Custom,"AND($C$5>0,Entry!$C$5>0,'Source Data'!$C$5>0)");local.sqref="B1".into();
+        w.dv_add(0,local).unwrap();
+        let mut source=rule(DvKind::Custom,"Entry!$D$4>0");source.sqref="D1".into();
+        w.dv_add(1,source).unwrap();
+        w.validation_dirty.clear();
+        w.model.insert_rows(1,2,1).unwrap();
+        w.dv_adjust_ranges(1,true,2,1,true);
+        assert_eq!(w.dv_list(0)[0].formula1.as_deref(),Some("'Source Data'!$B$3:$B$4"),"the source follows its sheet");
+        assert_eq!(w.dv_list(0)[1].formula1.as_deref(),Some("AND($C$5>0,Entry!$C$5>0,'Source Data'!$C$6>0)"));
+        assert_eq!(w.dv_list(1)[0].formula1.as_deref(),Some("Entry!$D$4>0"));
+        assert!(w.validation_dirty.contains("Entry"));
+        assert_eq!(w.dv_list_values(0,1,1),vec!["甲","乙"]);
+        w.model.insert_rows(0,1,1).unwrap();
+        w.dv_adjust_ranges(0,true,1,1,true);
+        assert_eq!(w.dv_list(0)[0].sqref,"A2");
+        assert_eq!(w.dv_list(0)[0].formula1.as_deref(),Some("'Source Data'!$B$3:$B$4"),"editing the validated sheet leaves the source alone");
+        assert_eq!(w.dv_list(0)[1].formula1.as_deref(),Some("AND($C$6>0,Entry!$C$6>0,'Source Data'!$C$6>0)"));
+        assert_eq!(w.dv_list(1)[0].formula1.as_deref(),Some("Entry!$D$5>0"),"other sheets' references to the edited sheet move");
+        assert!(w.validate_input(0,2,1,"乙").is_ok());
+    }
+
+    #[test]
+    fn deleting_list_source_end_rows_shrinks_the_range() {
+        let mut w=Workbook::new("dv list shrink");
+        for (row,value) in [(1,"east"),(2,"west"),(3,"north")] {w.model.set_user_input(0,row,4,value).unwrap();}
+        let mut list=rule(DvKind::List,"$D$1:$D$3");list.sqref="A5".into();
+        w.dv_add(0,list).unwrap();
+        w.model.delete_rows(0,1,1).unwrap();
+        w.dv_adjust_ranges(0,true,1,1,false);
+        assert_eq!(w.dv_list(0)[0].sqref,"A4");
+        assert_eq!(w.dv_list(0)[0].formula1.as_deref(),Some("$D$1:$D$2"));
+        assert_eq!(w.dv_list_values(0,4,1),vec!["west","north"]);
+        assert!(w.validate_input(0,4,1,"north").is_ok());
+        w.model.delete_rows(0,2,1).unwrap();
+        w.dv_adjust_ranges(0,true,2,1,false);
+        assert_eq!(w.dv_list(0)[0].formula1.as_deref(),Some("$D$1:$D$1"));
+        assert_eq!(w.dv_list_values(0,3,1),vec!["west"]);
+        w.model.delete_rows(0,1,1).unwrap();
+        w.dv_adjust_ranges(0,true,1,1,false);
+        assert_eq!(w.dv_list(0)[0].formula1.as_deref(),Some("#REF!"),"only a fully deleted source breaks");
+        let mut columns=rule(DvKind::List,"$F:$G");columns.sqref="A1".into();
+        w.dv_add(0,columns).unwrap();
+        w.dv_adjust_ranges(0,false,6,1,false);
+        assert_eq!(w.dv_at(0,1,1).unwrap().formula1.as_deref(),Some("$F:$F"));
+        w.dv_adjust_ranges(0,true,1,1,true);
+        assert_eq!(w.dv_at(0,2,1).unwrap().formula1.as_deref(),Some("$F:$F"));
+    }
+
+    #[test]
+    fn deleting_a_custom_rules_first_row_keeps_its_relative_formula() {
+        let mut w=Workbook::new("dv anchor delete");
+        let mut odd=rule(DvKind::Custom,"ISODD(A2)");odd.sqref="A2:A5".into();
+        w.dv_add(0,odd).unwrap();
+        w.model.delete_rows(0,2,1).unwrap();
+        w.dv_adjust_ranges(0,true,2,1,false);
+        assert_eq!(w.dv_list(0)[0].sqref,"A2:A4");
+        assert_eq!(w.dv_list(0)[0].formula1.as_deref(),Some("ISODD(A2)"));
+        assert!(w.validate_input(0,3,1,"5").is_ok());
+        assert!(w.validate_input(0,3,1,"6").is_err());
+    }
+
+    #[test]
+    fn renaming_or_deleting_a_sheet_keeps_imported_rules_on_the_right_sheet() {
+        let mut w=Workbook::new("foreign rename");
+        w.model.new_sheet().unwrap();
+        let mut pkg=Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap();
+        let main=pkg.main_part().unwrap();
+        for (index,(_,part)) in crate::preserve::sheet_parts(&pkg,&main).into_iter().enumerate() {
+            let list=if index==0 {"\"red,blue\""} else {"\"east,west\""};
+            let xml=pkg.text(&part).unwrap().replace("</worksheet>",&format!(r#"<dataValidations count="1"><dataValidation type="list" showErrorMessage="1" sqref="A1:A4"><formula1>{list}</formula1></dataValidation></dataValidations></worksheet>"#));
+            pkg.put(&part,xml,None);
+        }
+        let bytes=pkg.write();
+        let mut w=Workbook::open(&bytes,FileKind::Xlsx,"foreign rename").unwrap();
+        w.rename_sheet(0,"Renamed").unwrap();
+        let back=Workbook::open(&w.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"renamed back").unwrap();
+        assert_eq!(back.sheet_names(),vec!["Renamed","Sheet2"]);
+        assert!(back.validate_input(0,1,1,"red").is_ok()&&back.validate_input(0,1,1,"green").is_err(),"renamed sheet lost its rules");
+        assert!(back.validate_input(1,1,1,"west").is_ok());
+        // A sheet that later takes an old name starts without the old rules.
+        w.model.new_sheet().unwrap();
+        w.rename_sheet(2,"Sheet1").unwrap();
+        w.delete_sheet(1).unwrap();
+        w.model.new_sheet().unwrap();
+        w.rename_sheet(2,"Sheet2").unwrap();
+        let back=Workbook::open(&w.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"reused names").unwrap();
+        assert_eq!(back.sheet_names(),vec!["Renamed","Sheet1","Sheet2"]);
+        assert_eq!(back.dv_list(0).len(),1);
+        assert!(back.dv_list(1).is_empty()&&back.dv_list(2).is_empty(),"{:?}",back.validations);
+    }
+
+    #[test]
+    fn clipping_a_rule_moves_relative_formula_references_with_its_anchor() {
+        let mut w=Workbook::new("dv rebase");
+        let mut odd=rule(DvKind::Custom,"ISODD(A1)");odd.sqref="A1:A4".into();
+        w.dv_add(0,odd).unwrap();
+        w.select((2,1),(2,1));
+        let clip=w.copy().unwrap();
+        w.select((5,3),(5,3));
+        w.paste(Some(&clip),&clip.csv,false).unwrap();
+        assert_eq!(w.dv_at(0,5,3).unwrap().formula1.as_deref(),Some("ISODD(C5)"));
+        assert!(w.validate_input(0,5,3,"3").is_ok());
+        assert!(w.validate_input(0,5,3,"4").is_err());
+        w.select((1,1),(2,1));
+        assert_eq!(w.dv_clear_selection(),1);
+        assert_eq!(w.dv_at(0,3,1).unwrap().sqref,"A3:A4");
+        assert_eq!(w.dv_at(0,3,1).unwrap().formula1.as_deref(),Some("ISODD(A3)"));
+        let mut cover=rule(DvKind::Any,"");cover.formula1=None;cover.sqref="A3".into();
+        w.dv_add(0,cover).unwrap();
+        assert_eq!(w.dv_at(0,4,1).unwrap().formula1.as_deref(),Some("ISODD(A4)"));
+        assert!(w.validate_input(0,4,1,"7").is_ok());
+    }
+
+    #[test]
+    fn custom_formulas_and_bounds_evaluate_in_the_validated_cell() {
+        let mut w=Workbook::new("dv context");
+        w.model.set_user_input(0,1,1,"seed").unwrap();
+        let mut first=rule(DvKind::Custom,"ROW()=1");first.sqref="A1".into();
+        w.dv_add(0,first).unwrap();
+        assert!(w.validate_input(0,1,1,"x").is_ok(),"ROW() is the validated cell's row");
+        let mut upper=rule(DvKind::Custom,"AND(ROW()<4,COLUMN()=2)");upper.sqref="B2:B5".into();
+        w.dv_add(0,upper).unwrap();
+        assert!(w.validate_input(0,3,2,"x").is_ok());
+        assert!(w.validate_input(0,4,2,"x").is_err());
+        for (row,low,high) in [(1,"1","2"),(2,"10","20"),(3,"100","200")] {
+            w.model.set_user_input(0,row,4,low).unwrap();
+            w.model.set_user_input(0,row,5,high).unwrap();
+        }
+        w.model.evaluate();
+        let mut between=rule(DvKind::Whole,"D1");between.sqref="C1:C3".into();between.formula2=Some("E1".into());
+        w.dv_add(0,between).unwrap();
+        assert!(w.validate_input(0,2,3,"15").is_ok(),"bounds follow the validated row");
+        assert!(w.validate_input(0,2,3,"2").is_err());
+        assert!(w.validate_input(0,3,3,"150").is_ok());
+    }
+
+    #[test]
+    fn text_length_counts_the_evaluated_value() {
+        let mut w=Workbook::new("dv text length");
+        let mut one=rule(DvKind::TextLength,"1");one.operator=DvOperator::Equal;one.sqref="A1".into();
+        w.dv_add(0,one).unwrap();
+        assert!(w.validate_input(0,1,1,"=1+1").is_ok(),"=1+1 is 2: one character");
+        assert!(w.validate_input(0,1,1,"x").is_ok());
+        assert!(w.validate_input(0,1,1,"xy").is_err());
+        let mut two=rule(DvKind::TextLength,"2");two.operator=DvOperator::Equal;two.sqref="B1".into();
+        w.dv_add(0,two).unwrap();
+        assert!(w.validate_input(0,1,2,"=1000000").is_err(),"=1000000 has seven digits");
+        assert!(w.validate_input(0,1,2,"=10*2").is_ok());
+        assert!(w.validate_input(0,1,2,"'12").is_ok());
+        let mut four=rule(DvKind::TextLength,"4");four.operator=DvOperator::Equal;four.sqref="C1".into();
+        w.dv_add(0,four).unwrap();
+        assert!(w.validate_input(0,1,3,"=1=1").is_ok(),"TRUE has four characters");
+    }
+
+    #[test]
+    fn choosing_a_list_item_keeps_text_the_input_parser_would_retype() {
+        let mut w=Workbook::new("dv choice");
+        let mut codes=rule(DvKind::List,"\"001,002\"");codes.sqref="A1".into();codes.show_error=true;
+        w.dv_add(0,codes).unwrap();
+        assert!(w.validate_input(0,1,1,"001").is_err(),"typed 001 becomes the number 1");
+        let input=w.dv_choice_input(0,1,1,"001");
+        assert_eq!(input,"'001");
+        assert!(w.validate_input(0,1,1,&input).is_ok());
+        w.model.set_user_input(0,1,1,&input).unwrap();
+        w.model.evaluate();
+        assert_eq!(w.model.get_formatted_cell_value(0,1,1).unwrap(),"001");
+        let mut numbers=rule(DvKind::List,"\"1,2\"");numbers.sqref="B1".into();
+        w.dv_add(0,numbers).unwrap();
+        assert_eq!(w.dv_choice_input(0,1,2,"2"),"2","items that survive typing are entered as typed");
+    }
+
+    #[test]
+    fn date1904_validation_bounds_move_to_the_1900_epoch() {
+        let mut w=Workbook::new("dv 1904");
+        let mut date=rule(DvKind::Date,"43830");date.operator=DvOperator::Equal;date.sqref="A1".into();
+        w.dv_add(0,date).unwrap();
+        let mut whole=rule(DvKind::Whole,"43830");whole.operator=DvOperator::Equal;whole.sqref="B1".into();
+        w.dv_add(0,whole).unwrap();
+        let mut pkg=Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap();
+        let main=pkg.main_part().unwrap();
+        let xml=crate::preserve::set_child(&pkg.text(&main).unwrap(),"workbookPr",crate::preserve::BOOK_ORDER,Some("<workbookPr date1904=\"1\"/>"));
+        pkg.put(&main,xml,None);
+        let w=Workbook::open(&pkg.write(),FileKind::Xlsx,"dv 1904").unwrap();
+        assert!(w.date1904_converted);
+        assert_eq!(w.dv_list(0)[0].formula1.as_deref(),Some("45292"),"1904 serial 43830 is 2024-01-01");
+        assert_eq!(w.dv_list(0)[1].formula1.as_deref(),Some("43830"),"only date bounds are serials");
+        assert!(w.validate_input(0,1,1,"2024-01-01").is_ok());
+        let back=Workbook::open(&w.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"dv 1904 back").unwrap();
+        assert!(!back.date1904_converted);
+        assert_eq!(back.dv_list(0)[0].formula1.as_deref(),Some("45292"));
+        assert!(back.validate_input(0,1,1,"2024-01-01").is_ok());
     }
 }

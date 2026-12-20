@@ -116,6 +116,17 @@ pub(crate) fn shift_dates(wb:&mut crate::Workbook) {
             }
         }
     }
+    // Literal bounds of date validation are serials too; the sheets are
+    // rewritten since the workbook now saves in the 1900 system.
+    for (name,rules) in &mut wb.validations {
+        let mut moved=false;
+        for rule in rules.iter_mut().filter(|rule|rule.kind==crate::DvKind::Date) {
+            for slot in [&mut rule.formula1,&mut rule.formula2] {
+                if let Some(n)=slot.as_deref().and_then(|f|f.trim().parse::<f64>().ok()) {*slot=Some(format!("{}",n+EPOCH_GAP));moved=true;}
+            }
+        }
+        if moved {wb.validation_dirty.insert(name.clone());}
+    }
     wb.model.evaluate();
 }
 

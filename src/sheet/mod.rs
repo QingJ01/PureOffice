@@ -2786,6 +2786,15 @@ mod validation_input_tests {
         submit_cell_input(&mut wb,0,1,1,"12:00").unwrap();wb.model.evaluate();
         assert_eq!(wb.model.get_cell_content(0,1,1).unwrap(),"0.5");
     }
+
+    #[test]
+    fn a_stop_list_accepts_its_own_dropdown_choice() {
+        let mut list=rule(DvErrorStyle::Stop,true);list.kind=DvKind::List;list.formula1=Some("\"001,002\"".into());list.formula2=None;
+        let mut wb=Workbook::new("validation choice");wb.dv_add(0,list).unwrap();
+        let choice=wb.dv_choice_input(0,1,1,"001");
+        submit_cell_input(&mut wb,0,1,1,&choice).unwrap();wb.model.evaluate();
+        assert_eq!(wb.model.get_formatted_cell_value(0,1,1).unwrap(),"001");
+    }
 }
 
 #[cfg(test)]

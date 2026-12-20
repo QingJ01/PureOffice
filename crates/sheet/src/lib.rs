@@ -281,7 +281,11 @@ impl Workbook {
         if let Some(print) = self.print.remove(&old_name) { self.print.insert(new_name.to_string(), print); }
         if self.print_dirty.remove(&old_name) { self.print_dirty.insert(new_name.to_string()); }
         if let Some(validations) = self.validations.remove(&old_name) { self.validations.insert(new_name.to_string(), validations); }
-        if self.validation_dirty.remove(&old_name) { self.validation_dirty.insert(new_name.to_string()); }
+        // Saving matches preserved sheet XML by name: the renamed sheet's rules
+        // are written from the model, and a sheet that later takes the old
+        // name must not inherit the original rules.
+        self.validation_dirty.insert(old_name.clone());
+        self.validation_dirty.insert(new_name.to_string());
         let mut validation_renames = vec![];
         for (sheet_name, rules) in &mut self.validations {
             let mut changed = false;
@@ -311,7 +315,7 @@ impl Workbook {
         self.print.remove(&name);
         self.print_dirty.remove(&name);
         self.validations.remove(&name);
-        self.validation_dirty.remove(&name);
+        self.validation_dirty.insert(name.clone());
         self.charts.retain(|chart| chart.sheet != name);
         self.pivots.retain(|pivot| pivot.spec.source != name && pivot.spec.target != name);
         Ok(())
@@ -334,6 +338,9 @@ pub struct Clip {
     /// Cell styles for 选择性粘贴 ▸ 格式.
     pub styles: Vec<Vec<calc::types::Style>>,
     sheet: u32,
+    /// The rectangle `validations` were clipped to: the whole selection,
+    /// since rules are sparse ranges, not per-cell data.
+    dv_range: (i32, i32, i32, i32),
     validations: Vec<DataValidation>,
 }
 
@@ -371,16 +378,7 @@ impl Workbook {
         // The selection stays a full column/row (so re-selecting and headers
         // behave), but the clip's cells only materialize the used part —
         // Excel copies a million-row column as its handful of used rows.
-        let (mut ur, mut uc) = self.used(sheet);
-        for rule in self.dv_list(sheet) {
-            for range in data_validation::sqref_ranges(&rule.sqref) {
-                let (vr, vc) = (range.2.min(sr2), range.3.min(sc2));
-                if range.0 <= vr && range.1 <= vc && vr >= r1 && vc >= c1 {
-                    ur = ur.max(vr);
-                    uc = uc.max(vc);
-                }
-            }
-        }
+        let (ur, uc) = self.used(sheet);
         let (r2, c2) = (sr2.min(ur.max(r1)), sc2.min(uc.max(c1)));
         let range = (r1, c1, r2, c2);
         let m = &self.model;
@@ -388,8 +386,9 @@ impl Workbook {
         let text = cells(&|r, c| m.get_cell_content(sheet, r, c).unwrap_or_default());
         let vals = cells(&|r, c| m.get_formatted_cell_value(sheet, r, c).unwrap_or_default());
         let styles = (r1..=r2).map(|r| (c1..=c2).map(|c| m.get_cell_style(sheet, r, c).unwrap_or_default()).collect::<Vec<_>>()).collect::<Vec<_>>();
-        let validations = self.dv_clip(sheet, range);
-        Some(Clip { csv: json.get("csv")?.as_str()?.to_string(), json, range, text, vals, styles, sheet, validations })
+        let dv_range = (r1, c1, sr2, sc2);
+        let validations = self.dv_clip(sheet, dv_range);
+        Some(Clip { csv: json.get("csv")?.as_str()?.to_string(), json, range, text, vals, styles, sheet, dv_range, validations })
     }
 
     /// Paste at the selection: our own clip when `text` is what it put on
@@ -402,9 +401,8 @@ impl Workbook {
             if r.len() == 4 {
                 let target_sheet = self.model.get_selected_sheet();
                 let (_, anchor_row, anchor_column) = self.model.get_selected_cell();
-                let source_range = (r[0], r[1], r[2], r[3]);
-                self.model.paste_from_clipboard(sheet, source_range, &data, cut)?;
-                self.dv_paste(target_sheet, sheet, source_range, (anchor_row, anchor_column), &c.validations, cut);
+                self.model.paste_from_clipboard(sheet, (r[0], r[1], r[2], r[3]), &data, cut)?;
+                self.dv_paste(target_sheet, sheet, c.dv_range, (anchor_row, anchor_column), &c.validations, cut);
                 return Ok(());
             }
         }
