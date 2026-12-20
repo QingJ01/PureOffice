@@ -82,9 +82,9 @@ impl SlidesView {
             let Some(slide)=preflight.slides.get_mut(self.current) else {self.note=Some("幻灯片不存在 / The slide no longer exists".into());cx.notify();return;};
             let Some(shape)=shape_at_path_mut(&mut slide.shapes,&path) else {self.note=Some("图表目标不存在 / The chart target no longer exists".into());cx.notify();return;};
             if shape.id!=target_id||shape.chart.as_ref()!=Some(&chart){self.note=Some("图表模型已改变 / The chart model changed".into());cx.notify();return;}
-            shape.chart=Some(candidate.clone());shape.dirty=true;slide.dirty=true;
+            shape.chart=Some(candidate.clone());shape.refresh_chart_axes(&preflight.pkg);let axes=shape.chart_has_explicit_axes;shape.dirty=true;slide.dirty=true;
             if let Err(error)=preflight.save(){self.note=Some(error.into());cx.notify();return;}
-            self.checkpoint();if let Some(s)=self.shape_mut(){s.chart=Some(candidate);s.dirty=true;}self.changed(cx);
+            self.checkpoint();if let Some(s)=self.shape_mut(){s.chart=Some(candidate);s.chart_has_explicit_axes=axes;s.dirty=true;}self.changed(cx);
             return;
         }
         let series=if kind==ChartKind::Combo {vec![
@@ -107,9 +107,9 @@ impl SlidesView {
         let Some(slide)=preflight.slides.get_mut(self.current) else {self.note=Some("幻灯片不存在 / The slide no longer exists".into());cx.notify();return};
         let Some(shape)=shape_at_path_mut(&mut slide.shapes,&path) else {self.note=Some("图表目标不存在 / The chart target no longer exists".into());cx.notify();return};
         if shape.id!=target_id||shape.chart.as_ref()!=Some(&chart){self.note=Some("图表模型已改变 / The chart model changed".into());cx.notify();return;}
-        shape.chart=Some(candidate.clone());shape.dirty=true;slide.dirty=true;
+        shape.chart=Some(candidate.clone());shape.refresh_chart_axes(&preflight.pkg);let axes=shape.chart_has_explicit_axes;shape.dirty=true;slide.dirty=true;
         if let Err(error)=preflight.save(){self.note=Some(error.into());cx.notify();return;}
-        self.checkpoint();if let Some(shape)=self.shape_mut(){shape.chart=Some(candidate);shape.dirty=true;}self.changed(cx);
+        self.checkpoint();if let Some(shape)=self.shape_mut(){shape.chart=Some(candidate);shape.chart_has_explicit_axes=axes;shape.dirty=true;}self.changed(cx);
     }
     pub fn insert_smartart(&mut self, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
         self.end_edit(window,cx); if self.editing { return; }
@@ -154,7 +154,10 @@ impl SlidesView {
         let (target_id,old)={let s=self.shape_mut()?;(s.id,s.chart.as_ref()?.clone())};
         let foreign_combo=old.kind==ChartKind::Combo&&self.selected_chart_has_opaque_combo_styles();
         if let Err(error)=validate_chart_csv(text){return Some(Err(error));}
-        let (rows,_)=pureoffice_sheet::csv::read(text.as_bytes(),false);
+        // The editor writes comma CSV: a lone title holding `;` or `|` must not be split by
+        // delimiter sniffing. Pasted data (tabs from a sheet) still goes through `read`.
+        let lone_title=(old.categories.is_empty()&&old.series.is_empty()).then(||pureoffice_sheet::csv::parse(text.strip_prefix('\u{FEFF}').unwrap_or(text),',')).filter(|rows|rows.len()==1&&rows[0].len()==1);
+        let rows=lone_title.unwrap_or_else(||pureoffice_sheet::csv::read(text.as_bytes(),false).0);
         let cols=rows.first().map(Vec::len).unwrap_or(0);
         if rows.iter().any(|r|r.len()!=cols) { return Some(Err("每行列数必须一致 / Every row needs the same column count".into())); }
         let (Ok(row_count),Ok(col_count))=(i32::try_from(rows.len()),i32::try_from(cols))else{return Some(Err("图表数据范围过大 / Chart data range is too large".into()));};
@@ -197,8 +200,7 @@ impl SlidesView {
             let Some(shape)=shape_at_path_mut(&mut slide.shapes,&path)else{return Some(Err("图表目标不存在 / The chart target no longer exists".into()));};
             if shape.id!=target_id||shape.chart.as_ref()!=Some(&old){return Some(Err("图表模型已改变 / The chart model changed".into()));}
             shape.chart=Some(next.clone());shape.dirty=true;slide.dirty=true;
-            if old.kind!=ChartKind::Combo { shape.chart_has_explicit_axes=true; }
-            let explicit_axes=shape.chart_has_explicit_axes;
+            shape.refresh_chart_axes(&candidate.pkg);let explicit_axes=shape.chart_has_explicit_axes;
             if let Err(error)=candidate.save(){return Some(Err(error));}
             self.checkpoint();if let Some(s)=self.shape_mut(){s.chart=Some(next);s.chart_has_explicit_axes=explicit_axes;s.dirty=true;}self.changed(cx);
         }
@@ -375,6 +377,46 @@ mod tests {
         let opened_chart=source.slides[0].shapes.iter().find(|shape|shape.id==id).and_then(|shape|shape.chart.as_ref()).expect("saved all-none Combo must reopen as editable");
         assert_eq!(supported,chart);assert_eq!(opened_chart,&chart);assert!(opened_chart.series.iter().all(|series|series.values.iter().all(Option::is_none)));
         (source,id,part,chart,source_xml)
+    }
+
+    fn title_only_view(cx:&mut TestAppContext)->(gpui::Entity<SlidesView>,&mut gpui::VisualTestContext,u32){
+        let presentation=Presentation::open(include_bytes!("../../crates/slides/tests/fixtures/libreoffice-title-only-chart.pptx")).unwrap();
+        let id=presentation.slides[0].shapes.iter().find(|shape|shape.chart.is_some()).unwrap().id;
+        let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(presentation,None,"Title-only chart".into(),window,cx));
+        view.update(cx,|v,_|v.selected=Some(v.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap()));(view,cx,id)
+    }
+
+    #[gpui::test]
+    fn title_only_chart_title_with_semicolons_pipes_and_lines_stays_one_cell(cx:&mut TestAppContext){
+        let (view,cx,id)=title_only_view(cx);
+        view.update(cx,|v,cx|{
+            let csv=|title:&str|String::from_utf8(pureoffice_sheet::csv::write(&[vec![title.to_string()]],&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();
+            let shape=|v:&SlidesView|v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().clone();
+            // Closing the editor on the title the import produced changes nothing.
+            for title in ["销售额;利润","A|B;C|D","Sales\n2026;Q1"] {
+                let history=v.undo.len();
+                assert_eq!(v.finish_diagram(&csv(title),cx).unwrap(),Ok(()),"{title:?}");
+                let chart=shape(v).chart.unwrap();assert_eq!(chart.title,title);assert!(chart.series.is_empty()&&chart.categories.is_empty());assert_eq!(v.undo.len(),history+1);
+                let generated=v.diagram_text().unwrap();assert_eq!(v.finish_diagram(&generated,cx).unwrap(),Ok(()),"unchanged {title:?}");assert_eq!(v.undo.len(),history+1);
+            }
+            let reopened=Presentation::open(&v.pres.clone().save().unwrap()).unwrap();
+            assert_eq!(reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap().title,"Sales\n2026;Q1","a multi-line title survives saving");
+            // Pasted tab-separated data still becomes a chart, with the axes its part declares.
+            assert_eq!(v.finish_diagram("Title\tSales\nQ1\t3\nQ2\t5",cx).unwrap(),Ok(()));
+            let pasted=shape(v);let chart=pasted.chart.as_ref().unwrap();assert_eq!((chart.title.as_str(),chart.categories.len(),chart.series.len()),("Title",2,1));assert!(pasted.chart_has_explicit_axes);
+        });
+    }
+
+    #[gpui::test]
+    fn title_only_chart_kind_change_shows_the_axes_it_saves(cx:&mut TestAppContext){
+        let (view,cx,id)=title_only_view(cx);
+        cx.update(|window,app|view.update(app,|v,cx|v.insert_chart(ChartKind::Line,window,cx)));
+        view.update(cx,|v,cx|{
+            let shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.chart.as_ref().unwrap().kind,ChartKind::Line);
+            assert!(shape.chart_has_explicit_axes,"the regenerated part has axes, so the canvas and PDF draw them");
+            let reopened=Presentation::open(&v.pres.clone().save().unwrap()).unwrap();assert!(reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_has_explicit_axes);
+            v.undo(cx);let shape=v.pres.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap();assert_eq!(shape.chart.as_ref().unwrap().kind,ChartKind::Column);assert!(!shape.chart_has_explicit_axes);
+        });
     }
 
     #[gpui::test]

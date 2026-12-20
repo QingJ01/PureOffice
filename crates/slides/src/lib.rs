@@ -289,7 +289,8 @@ pub struct Shape {
     /// Picture: the media part.
     pub image: Option<String>,
     pub chart: Option<Chart>,
-    /// Whether the source chart part declares axes; empty charts without them draw no synthetic axes.
+    /// Whether the chart part declares axes; empty charts without them draw no
+    /// synthetic axes. After a chart edit, `refresh_chart_axes` brings it in step.
     pub chart_has_explicit_axes: bool,
     pub chart_part: Option<String>,
     pub smart_art: Option<smartart::SmartArt>,
@@ -313,6 +314,14 @@ pub struct Shape {
 impl Shape {
     pub fn new(id: u32, name: &str, geom: &str, (x, y, w, h): (i64, i64, i64, i64)) -> Shape {
         Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, connector_refs:None,text: None,text_margins:DEFAULT_TEXT_MARGINS,text_margins_explicit:false, ph: None, image: None, chart: None, chart_has_explicit_axes: true, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
+    }
+
+    /// Sets `chart_has_explicit_axes` from the part a save writes for the chart
+    /// model: the source part while the model matches it, else the regenerated one.
+    pub fn refresh_chart_axes(&mut self,pkg:&Package){
+        let (Some(chart),Some(source))=(self.chart.as_ref(),self.chart_part.as_deref().and_then(|part|pkg.text(part))) else {return};
+        if supported_chart(&source).as_ref()==Some(chart){self.chart_has_explicit_axes=has_explicit_axes(&source);return;}
+        if let Ok(xml)=chart_xml::prepare_changed_chart(&source,chart){self.chart_has_explicit_axes=has_explicit_axes(&xml);}
     }
 
     /// Moves or resizes the frame; a group's children (absolute coordinates) follow it.

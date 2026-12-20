@@ -1168,6 +1168,22 @@ fn write_demo_ppt() {
 }
 
 #[test]
+fn chart_axes_follow_the_part_a_save_writes() {
+    let presentation=Presentation::open(include_bytes!("../tests/fixtures/libreoffice-title-only-chart.pptx")).unwrap();
+    let mut shape=presentation.slides[0].shapes.iter().find(|shape|shape.chart_part.is_some()).unwrap().clone();
+    let source=shape.chart.clone().unwrap();assert!(!shape.chart_has_explicit_axes);
+    // A changed model regenerates the part with axes; going back to the source model drops them again.
+    for (kind,axes) in [(ChartKind::Line,true),(ChartKind::Bar,true),(ChartKind::Column,false)] {
+        let mut chart=source.clone();chart.set_kind(kind).unwrap();shape.chart=Some(chart);shape.refresh_chart_axes(&presentation.pkg);
+        assert_eq!(shape.chart_has_explicit_axes,axes,"{kind:?}");
+        let mut saved=presentation.clone();saved.slides[0].shapes.iter_mut().find(|other|other.id==shape.id).unwrap().clone_from(&shape);saved.slides[0].dirty=true;
+        let reopened=Presentation::open(&saved.save().unwrap()).unwrap();
+        assert_eq!(reopened.slides[0].shapes.iter().find(|other|other.id==shape.id).unwrap().chart_has_explicit_axes,axes,"{kind:?} after reopening");
+    }
+    let mut chart=source.clone();chart.title="Retitled".into();shape.chart=Some(chart);shape.refresh_chart_axes(&presentation.pkg);assert!(shape.chart_has_explicit_axes);
+}
+
+#[test]
 fn libreoffice_title_only_chart_imports_title_and_preserves_part() {
     let original=include_bytes!("../tests/fixtures/libreoffice-title-only-chart.pptx");
     let resaved=include_bytes!("../tests/fixtures/libreoffice-title-only-chart-resaved.pptx");
