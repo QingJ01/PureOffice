@@ -10,6 +10,10 @@
 
 边界：`from_excel_date` 仍返回 `NaiveDate`，对 serial 0 和 60 明确报错；WEEKNUM 非 ISO 类型基于共享 serial weekday 计算，serial 0 明确拒绝；ISO WEEKNUM 类型 21 与 ISOWEEKNUM 对 serial<61 明确拒绝。DATEDIF/YEARFRAC 与金融算法不声称具备完整早期 serial 兼容，工作日只对已覆盖场景验证。bitcode 错误文本受 `cfg(debug_assertions)` 控制，测试分别精确断言 debug/release 文案，不更改 decoder 行为。引擎测试与 native 验收分别记录；当前 macOS 原生日期/WEEKNUM 主链范围见 `docs/RESTRUCTURE.md`，不代表 Office/WPS 外部互操作通过。
 
+## IronCalc 规则公式按单元格求值
+
+`src/model.rs` 增加公开的 `Model::evaluate_formula_at`，`src/user_model/common.rs` 增加同名转发：把为锚点单元格书写的英文公式放到另一个单元格的上下文里求值，相对引用随单元格偏移，ROW()/COLUMN() 返回该单元格，不写入任何单元格（复用条件格式已有的 `parse_internal_formula` 与 `evaluate_node_in_context`）。单格区域取其值，多格区域为 #VALUE!，数组取左上角，错误以文本返回。数据验证用它在被验证单元格的上下文里计算自定义公式、界限和文本长度。测试：`src/test/test_evaluate_formula_at.rs`，以及 `crates/sheet/src/data_validation.rs` 的验证测试。
+
 ## XLS 日期格式与 WEEKNUM 子集
 
 `crates/sheet/src/xls.rs` 不再把 `m/d/yyyy`、`m/d/yy` 折叠到 built-in 14，而以自定义 FORMAT/XF 保留原串；`yyyy-mm-dd` 同样经自定义格式写出。回归审计原始 FORMAT ID 与 XF 引用，并覆盖 XLS 重开及再存 XLSX。此处只记录这些明确格式，不外推为所有格式保真。
