@@ -53,6 +53,11 @@ fn page_at(pages:impl IntoIterator<Item=(usize,f32,f32)>,at:(f32,f32),scroll:f32
     }best
 }
 
+/// Split output: file `i` is `sources[i]` with every other page dropped.
+fn split_files(sources:&[Pdf])->Option<Vec<Vec<u8>>> {
+    sources.iter().enumerate().map(|(i,pdf)|pdf.update(&[],&(0..sources.len()).filter(|p|*p!=i).collect())).collect()
+}
+
 pub struct PdfView {
     pdf: Option<Pdf>,
     path: Option<PathBuf>,
@@ -436,8 +441,8 @@ impl PdfView {
     /// every other page in `gone`, saved under a picked name. The document
     /// itself doesn't change.
     fn extract_pdf(&mut self, clicked: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pdf) = self.snapshot().and_then(|b|Pdf::open(b).ok()) else { self.note=Some(crate::settings::tr("无法提取完整修改；修改已保留","Cannot extract complete edits; pending edits retained").into()); cx.notify(); return };
         let keep: HashSet<usize> = self.keep_pages(clicked).into_iter().collect();
+        let Some(pdf) = self.snapshot_of(&keep).and_then(|b|Pdf::open(b).ok()) else { self.note=Some(crate::settings::tr("无法提取完整修改；修改已保留","Cannot extract complete edits; pending edits retained").into()); cx.notify(); return };
         let gone: HashSet<usize> = self.vis().iter().enumerate().filter(|(_,p)|!keep.contains(&p.0)).map(|(i,_)|i).collect();
         let out=pdf.update(&[], &gone);
         let rx = crate::transfer::save_path(&format!("{}-提取.pdf", self.title.trim_end_matches(".pdf")), cx);
@@ -452,7 +457,7 @@ impl PdfView {
     /// 「拆分 PDF」: one file per visible page, into the picked directory,
     /// named `{stem}-{view page}.pdf` in display order.
     fn split_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pdf)=self.snapshot().and_then(|b|Pdf::open(b).ok()) else { self.note=Some(crate::settings::tr("无法拆分完整修改；修改已保留","Cannot split complete edits; pending edits retained").into()); cx.notify(); return };
+        let Some(sources)=self.split_sources() else { self.note=Some(crate::settings::tr("无法拆分完整修改；修改已保留","Cannot split complete edits; pending edits retained").into()); cx.notify(); return };
         let stem = self.title.trim_end_matches(".pdf").to_string();
         let rx = crate::devtools::take_pick().and_then(|p| p.into_iter().next());
         let prompt = rx.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(crate::settings::text("拆分 PDF").into()), extensions: None }));
@@ -463,9 +468,9 @@ impl PdfView {
             };
             let Some(dir) = dir else { return };
             let result=(|| -> Result<(),String> {
-                let paths:Vec<_>=(0..pdf.len()).map(|i|dir.join(format!("{stem}-{}.pdf",i+1))).collect();
+                let paths:Vec<_>=(0..sources.len()).map(|i|dir.join(format!("{stem}-{}.pdf",i+1))).collect();
                 if paths.iter().any(|p|p.exists()) { return Err("Destination contains existing split files; choose a different directory".into()); }
-                let bytes:Option<Vec<_>>=(0..pdf.len()).map(|i|pdf.update(&[],&(0..pdf.len()).filter(|p|*p!=i).collect())).collect();
+                let bytes:Option<Vec<_>>=split_files(&sources);
                 let bytes=bytes.ok_or("Cannot serialize all split pages")?;
                 for (path,bytes) in paths.iter().zip(bytes) { pureoffice_core::store::write_atomic(path,&bytes).map_err(|e|format!("{}: {e}",path.display()))?; }
                 Ok(())
@@ -535,6 +540,33 @@ impl PdfView {
     fn snapshot(&self) -> Option<Vec<u8>> {
         let (edits, gone) = self.edits();
         self.pdf.as_ref()?.edited_bytes_with_forms(&edits, &gone, &self.order,&self.form_edits.values().cloned().collect::<Vec<_>>())
+    }
+
+    /// Pending page edits and form values that show on the file pages in
+    /// `pages`. Pages dropped from the page tree stay in the bytes, so
+    /// extracted or split files must not get values entered elsewhere.
+    fn pending_on(&self, pages: &HashSet<usize>) -> (Vec<(usize, PageEdit)>, Vec<FormEdit>) {
+        let (mut edits, _) = self.edits();
+        edits.retain(|(i, _)| pages.contains(i));
+        let forms=self.form_edits.values().filter(|e|pages.iter().any(|p|self.forms.get(p).is_some_and(|f|f.iter().any(|f|f.field==e.field)))).cloned().collect();
+        (edits, forms)
+    }
+
+    /// `snapshot` with only the edits of `pages` (see `pending_on`).
+    fn snapshot_of(&self, pages: &HashSet<usize>) -> Option<Vec<u8>> {
+        let (edits, forms) = self.pending_on(pages);
+        self.pdf.as_ref()?.edited_bytes_with_forms(&edits, &self.gone, &self.order, &forms)
+    }
+
+    /// The snapshot each split file is cut from, per visible page: pages
+    /// with their own edits get their own, the rest share an edit-free one.
+    fn split_sources(&self) -> Option<Vec<Pdf>> {
+        let base = Pdf::open(self.snapshot_of(&HashSet::new())?).ok()?;
+        self.vis().iter().map(|&(p, _, _)| {
+            let own = HashSet::from([p]);
+            let (edits, forms) = self.pending_on(&own);
+            if edits.is_empty() && forms.is_empty() { Some(base.clone()) } else { Pdf::open(self.snapshot_of(&own)?).ok() }
+        }).collect()
     }
 
     fn save_approved(&mut self, path: PathBuf, target: SaveTarget, cx: &mut Context<Self>) {

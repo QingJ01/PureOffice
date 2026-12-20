@@ -193,3 +193,73 @@ impl PdfView {
         Some(deferred(anchored().position(pos).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(3).into_any_element())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: its glob of gpui would turn `#[test]` into `gpui::test`.
+    use super::super::{PdfView,split_files};
+    use crate::office::{DocOpen,DocView};
+    use gpui::{Entity,TestAppContext,VisualTestContext,px,size};
+    use pureoffice_pdf::{FormValue,Pdf};
+    use std::collections::HashSet;
+
+    /// Two 600×900 pt pages, each with a text field near its bottom; page
+    /// one also carries a highlight.
+    fn form_pdf()->Vec<u8> {
+        let objects=[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 900] /Resources << >> /Annots [6 0 R 10 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 900] /Resources << >> /Annots [7 0 R] >>",
+            "<< /Fields [8 0 R 9 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [40 40 300 62] /Parent 8 0 R >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [40 40 300 62] /Parent 9 0 R >>",
+            "<< /FT /Tx /T (first) /V (one) >>",
+            "<< /FT /Tx /T (second) /V (two) >>",
+            "<< /Type /Annot /Subtype /Highlight /Rect [40 700 300 720] /QuadPoints [40 720 300 720 40 700 300 700] /C [1 1 0] >>",
+        ];
+        let mut out=b"%PDF-1.7\n".to_vec();let mut offsets=vec![];
+        for (i,o) in objects.iter().enumerate() {offsets.push(out.len());out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n",i+1).as_bytes());}
+        let xref=out.len();out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n",objects.len()+1).as_bytes());
+        for o in offsets {out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());}
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",objects.len()+1).as_bytes());out
+    }
+
+    fn open(cx:&mut TestAppContext,open:DocOpen)->(Entity<PdfView>,&mut VisualTestContext) {
+        let (view,cx)=cx.add_window_view(move|window,cx|PdfView::open(&open,window,cx));
+        cx.simulate_resize(size(px(900.),px(640.)));cx.update(|window,app|window.draw(app).clear());
+        (view,cx)
+    }
+
+    fn file(bytes:&[u8])->DocOpen {
+        let dir=std::env::temp_dir().join(format!("pureoffice-pdf-forms-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();let path=dir.join("form.pdf");std::fs::write(&path,bytes).unwrap();
+        DocOpen::File(path)
+    }
+
+    /// The value either as generated appearance text or as the UTF-16 /V string.
+    fn carries(bytes:&[u8],value:&str)->bool {
+        let hex:String=value.encode_utf16().map(|u|format!("{u:04X}")).collect();
+        [value.as_bytes(),hex.as_bytes()].iter().any(|n|bytes.windows(n.len()).any(|w|w==*n))
+    }
+
+    #[gpui::test]
+    fn extract_and_split_leave_out_form_values_of_other_pages(cx:&mut TestAppContext) {
+        let (view,cx)=open(cx,file(&form_pdf()));
+        view.update(cx,|v,cx|{
+            let (a,b)=(v.forms[&0][0].clone(),v.forms[&1][0].clone());
+            v.set_form_value(a.field,a.widget,FormValue::Text("kept-on-page-one".into()),cx);
+            v.set_form_value(b.field,b.widget,FormValue::Text("typed-on-page-two".into()),cx);
+            let all=v.snapshot().unwrap();
+            assert!(carries(&all,"kept-on-page-one")&&carries(&all,"typed-on-page-two"),"a save keeps every value");
+            let extracted=v.snapshot_of(&HashSet::from([0])).unwrap();
+            assert!(carries(&extracted,"kept-on-page-one"));
+            assert!(!carries(&extracted,"typed-on-page-two"),"page two is left out, so is its new value");
+            let files=split_files(&v.split_sources().unwrap()).unwrap();
+            assert_eq!(files.len(),2);
+            assert!(carries(&files[0],"kept-on-page-one")&&!carries(&files[0],"typed-on-page-two"));
+            assert!(carries(&files[1],"typed-on-page-two")&&!carries(&files[1],"kept-on-page-one"));
+            assert_eq!(Pdf::open(files[1].clone()).unwrap().forms(0)[0].value,FormValue::Text("typed-on-page-two".into()));
+        });
+    }
+}
