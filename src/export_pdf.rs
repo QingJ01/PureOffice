@@ -77,7 +77,7 @@ pub fn slides_doc(p: &Presentation) -> PdfDoc {
                 let (x, y, sw, sh) = (pt(s.x), pt(s.y), pt(s.w), pt(s.h));
                 match s.kind {
                     Kind::Chart => {
-                        if let Some(chart)=&s.chart { items.extend(crate::charts::pdf_items(chart,x,y,sw,sh)); }
+                        if let Some(chart)=&s.chart { items.extend(crate::charts::pdf_items_with_axes(chart,x,y,sw,sh,s.chart_has_explicit_axes)); }
                         continue;
                     }
                     Kind::SmartArt => {

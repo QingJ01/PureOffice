@@ -112,6 +112,7 @@ impl WriterView {
             origin: None,
             source_package: None,
             notice: None,
+            save_notice: false,
             zoom_used: Cell::new(1.),
             line_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
             cell_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
@@ -183,6 +184,12 @@ impl WriterView {
 
     pub(crate) fn toast(&mut self, message: &str) {
         self.notice=Some(message.to_string().into());
+        self.save_notice=false;
+    }
+
+    fn save_toast(&mut self, message: &str) {
+        self.toast(message);
+        self.save_notice=true;
     }
 
     pub(super) fn persist_library_page(&mut self, cx: &mut Context<Self>) {
@@ -513,7 +520,7 @@ impl WriterView {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("docx").to_ascii_lowercase();
         let root = media_root();
         if self.macro_document() && !matches!(ext.as_str(),"docm"|"dotm") {
-            self.toast(crate::settings::tr("此文档含宏，请另存为 .docm；原文件和修改均保留", "This document contains VBA; save as .docm. Original and edits retained")); cx.notify(); return;
+            self.save_toast(crate::settings::tr("此文档含宏，请另存为 .docm；原文件和修改均保留", "This document contains VBA; save as .docm. Original and edits retained")); cx.notify(); return;
         }
         let mut warnings=vec![];
         let bytes:Result<Vec<u8>,String> = match ext.as_str() {
@@ -550,15 +557,16 @@ impl WriterView {
         });
         match written {
             Ok(fingerprint) => {
-                if let Err(e)=self.protection.saved(&path,kind) { self.toast(&e); cx.notify(); return; }
+                if let Err(e)=self.protection.saved(&path,kind) { self.save_toast(&e); cx.notify(); return; }
                 self.save_fingerprint = fingerprint;
                 self.path = Some(path);
                 self.origin = None;
                 self.dirty_flag.set(false);
-                if !warnings.is_empty() { self.toast(&warnings.join("; ")); }
+                if !warnings.is_empty() { self.save_toast(&warnings.join("; ")); }
+                else if self.save_notice { self.notice=None; self.save_notice=false; }
                 cx.emit(DocViewEvent::Saved);
             }
-            Err(e) => self.toast(&e),
+            Err(e) => self.save_toast(&e),
         }
         cx.notify();
     }
@@ -724,7 +732,11 @@ fn open_path(path: &std::path::Path, opened: &crate::crypt::OpenedBytes) -> Resu
             (doc(pureoffice_core::doc::import_opts(bytes, &pureoffice_core::doc::ImportOptions { library_root: Some(&root) }).map_err(|_| "Cannot parse legacy Word file; source retained")?), kind == K::Doc)
         }
         K::Rtf => (doc(pureoffice_core::rtf::import(bytes)), true),
-        K::Odt => (doc(pureoffice_core::odt::import(bytes).ok_or("Cannot parse ODT; source retained")?), false),
+        K::Odt => {
+            let root = media_root();
+            let library_root = opened.protected_origin.is_none().then_some(root.as_path());
+            (doc(pureoffice_core::odt::import_opts(bytes, &pureoffice_core::odt::ImportOptions { library_root }).ok_or("Cannot parse ODT; source retained")?), false)
+        }
         K::Html => (doc(Document { blocks: crate::paste::html_to_blocks(&text()), ..Default::default() }), false),
         K::Markdown => (doc(Document { blocks: crate::markdown::from_markdown(&text()), ..Default::default() }), true),
         K::Txt if ext == "txt" || ext.is_empty() => {

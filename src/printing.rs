@@ -583,29 +583,45 @@ mod pdf_macos {
         }
     }
 
+    unsafe fn pdf_document(path: &std::path::Path) -> *mut Object {
+        unsafe {
+            let doc: *mut Object = msg_send![class!(PDFDocument), alloc];
+            msg_send![doc, initWithURL: ns_url(path)]
+        }
+    }
+
+    unsafe fn print_operation(doc: *mut Object, title: &str) -> *mut Object {
+        unsafe {
+            let shared: *mut Object = msg_send![class!(NSPrintInfo), sharedPrintInfo];
+            // NSPrintInfo supports copy, not mutableCopy.
+            let info: *mut Object = msg_send![shared, copy];
+            // kPDFPrintAutoRotateScaleDown — fit rotated pages to the sheet.
+            let op: *mut Object = msg_send![doc, printOperationForPrintInfo: info scalingMode: 2isize autoRotate: YES];
+            let _: () = msg_send![info, release];
+            if !op.is_null() {
+                let _: () = msg_send![op, setShowsPrintPanel: YES];
+                let _: () = msg_send![op, setShowsProgressPanel: YES];
+                let _: () = msg_send![op, setJobTitle: native::ns_string(title)];
+            }
+            op
+        }
+    }
+
     /// `NSPrintOperation` over a `PDFDocument` — PDFKit paginates and shows
     /// the system panel as a sheet on the window. Called on the async
     /// executor, so the modal loop doesn't block the main thread.
     pub async fn run(path: PathBuf, title: String, ns_view: usize, cx: &mut AsyncApp) -> Result<(), String> {
         let state=Arc::new(AtomicU8::new(0));
         unsafe {
-            let doc: *mut Object = msg_send![class!(PDFDocument), alloc];
-            let doc: *mut Object = msg_send![doc, initWithURL: ns_url(&path)];
+            let doc = pdf_document(&path);
             if doc.is_null() {
                 return Err(crate::settings::text("打印失败，请重试").into());
             }
-            let shared: *mut Object = msg_send![class!(NSPrintInfo), sharedPrintInfo];
-            let info: *mut Object = msg_send![shared, mutableCopy];
-            // kPDFPrintAutoRotateScaleDown — fit rotated pages to the sheet.
-            let op: *mut Object = msg_send![doc, printOperationForPrintInfo: info scalingMode: 2isize autoRotate: YES];
-            let _: () = msg_send![info, release];
+            let op = print_operation(doc, &title);
             if op.is_null() {
                 let _: () = msg_send![doc, release];
                 return Err(crate::settings::text("打印失败，请重试").into());
             }
-            let _: () = msg_send![op, setShowsPrintPanel: YES];
-            let _: () = msg_send![op, setShowsProgressPanel: YES];
-            let _: () = msg_send![op, setJobTitle: native::ns_string(&title)];
             let window: *mut Object = if ns_view != 0 { msg_send![ns_view as *mut Object, window] } else { std::ptr::null_mut() };
             let delegate:*mut Object=msg_send![delegate_class(),new];
             let done=Box::new(Completion { state:state.clone(),doc:doc as usize,delegate:delegate as usize });
@@ -615,4 +631,20 @@ mod pdf_macos {
         while state.load(Ordering::Acquire)==0 { cx.background_executor().timer(Duration::from_millis(50)).await; }
         if state.load(Ordering::Acquire)==1 { Ok(()) } else { Err(crate::settings::tr("打印已取消或失败","Printing was cancelled or failed").into()) }
     }
+
+    #[cfg(test)]
+    pub(super) unsafe fn print_operation_for_test(path: &std::path::Path, title: &str) -> bool {
+        unsafe {
+            let doc=pdf_document(path);
+            if doc.is_null() { return false }
+            let op=print_operation(doc,title);
+            let _:()=msg_send![doc,release];
+            !op.is_null()
+        }
+    }
 }
+
+// Outside pdf_macos: expanding #[test] around its objc macros hits the crate recursion limit.
+#[cfg(all(test, target_os = "macos"))]
+#[path = "printing_macos_tests.rs"]
+mod printing_macos_tests;

@@ -398,8 +398,13 @@ mod tests {
     fn named_font_faces_styles_metrics_and_cjk_fallback() {
         let mut run=Span {text:"iiiiWWWW".into(),font:String::new(),size:16.,bold:false,italic:false,color:crate::palette::hex(0),bg:None,underline:false,strike:false};
         let Some(name)=["Courier New","DejaVu Sans Mono","Liberation Mono"].into_iter().find(|name| {
-            run.font=(*name).into();face(&run).is_some_and(|f|ttf_parser::Face::parse(&f.data,f.index).unwrap().is_monospaced())
-        }) else {assert!(regular().is_none(),"install a monospaced system font");return;};
+            run.font=(*name).into();
+            if !face(&run).is_some_and(|f|ttf_parser::Face::parse(&f.data,f.index).unwrap().is_monospaced()) {return false;}
+            run.bold=true;run.italic=true;
+            let styled=face(&run).is_some_and(|f| {let parsed=ttf_parser::Face::parse(&f.data,f.index).unwrap();parsed.is_bold()&&parsed.is_italic()});
+            run.bold=false;run.italic=false;
+            styled
+        }) else {assert!(regular().is_none(),"install a monospaced system font with bold italic");return;};
         run.font=name.into();let mono=face(&run).unwrap();
         assert!((width(&mono,"iiii",16.)-width(&mono,"WWWW",16.)).abs()<0.01);
         run.bold=true;run.italic=true;let styled=face(&run).unwrap();let parsed=ttf_parser::Face::parse(&styled.data,styled.index).unwrap();

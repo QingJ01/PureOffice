@@ -9,13 +9,14 @@ use crate::ribbon::{Cmd, Ctl, Ribbon, group, tab};
 use crate::save_conflict::{FileFingerprint,SaveTarget};
 use gpui::{prelude::FluentBuilder, *};
 use pureoffice_opc::Family;
-use pureoffice_pdf::{Anno, Char, Hit, PageEdit, Pdf};
+use pureoffice_pdf::{Anno, Char, FormEdit, FormField, FormId, FormKind, FormValue, Hit, PageEdit, Pdf};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 mod annotations;
+mod forms;
 use annotations::{EditState, Tool};
 use pureoffice_pdf::AnnoKind;
 use crate::writer::dialogs::{Dialogs, DialogEvent, DialogResult};
@@ -50,6 +51,11 @@ fn page_at(pages:impl IntoIterator<Item=(usize,f32,f32)>,at:(f32,f32),scroll:f32
         best=Some((i,(at.0-(width-w*zoom)/2.)/zoom,(y-top)/zoom));
         top+=h*zoom+GAP;
     }best
+}
+
+/// Split output: file `i` is `sources[i]` with every other page dropped.
+fn split_files(sources:&[Pdf])->Option<Vec<Vec<u8>>> {
+    sources.iter().enumerate().map(|(i,pdf)|pdf.update(&[],&(0..sources.len()).filter(|p|*p!=i).collect())).collect()
 }
 
 pub struct PdfView {
@@ -94,6 +100,13 @@ pub struct PdfView {
     /// Highlights added this session, in view space, waiting for save.
     new_annots: HashMap<usize, Vec<Anno>>,
     removed_annots: HashMap<usize, Vec<usize>>,
+    /// Fillable widgets per page, in view space.
+    forms: HashMap<usize,Vec<FormField>>,
+    /// Latest pending value per logical form field.
+    form_edits: HashMap<FormId,FormEdit>,
+    active_form: Option<forms::ActiveForm>,
+    form_input: Entity<TextField>,
+    form_menu: Option<(usize,FormId,Point<Pixels>)>,
     undo: Vec<EditState>,
     redo: Vec<EditState>,
     saved_pdf: Option<Pdf>,
@@ -327,6 +340,7 @@ impl PdfView {
                 annotations::rotate(r,90,w,h);
             }
         }
+        self.rotate_forms(i,w,h);
         self.sel = None;
         self.changed = true;
         cx.emit(DocViewEvent::Changed);
@@ -381,6 +395,7 @@ impl PdfView {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        v.forms=v.pdf.as_ref().map(forms::collect).unwrap_or_default();v.form_edits.clear();v.active_form=None;v.form_menu=None;
                         v.changed = true;
                         v.note=Some(crate::settings::tr("已合并 PDF，待保存修改已保留","PDF merged; pending edits retained").into());
                         cx.emit(DocViewEvent::Changed);
@@ -426,8 +441,8 @@ impl PdfView {
     /// every other page in `gone`, saved under a picked name. The document
     /// itself doesn't change.
     fn extract_pdf(&mut self, clicked: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pdf) = self.snapshot().and_then(|b|Pdf::open(b).ok()) else { self.note=Some(crate::settings::tr("无法提取完整修改；修改已保留","Cannot extract complete edits; pending edits retained").into()); cx.notify(); return };
         let keep: HashSet<usize> = self.keep_pages(clicked).into_iter().collect();
+        let Some(pdf) = self.snapshot_of(&keep).and_then(|b|Pdf::open(b).ok()) else { self.note=Some(crate::settings::tr("无法提取完整修改；修改已保留","Cannot extract complete edits; pending edits retained").into()); cx.notify(); return };
         let gone: HashSet<usize> = self.vis().iter().enumerate().filter(|(_,p)|!keep.contains(&p.0)).map(|(i,_)|i).collect();
         let out=pdf.update(&[], &gone);
         let rx = crate::transfer::save_path(&format!("{}-提取.pdf", self.title.trim_end_matches(".pdf")), cx);
@@ -442,7 +457,7 @@ impl PdfView {
     /// 「拆分 PDF」: one file per visible page, into the picked directory,
     /// named `{stem}-{view page}.pdf` in display order.
     fn split_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pdf)=self.snapshot().and_then(|b|Pdf::open(b).ok()) else { self.note=Some(crate::settings::tr("无法拆分完整修改；修改已保留","Cannot split complete edits; pending edits retained").into()); cx.notify(); return };
+        let Some(sources)=self.split_sources() else { self.note=Some(crate::settings::tr("无法拆分完整修改；修改已保留","Cannot split complete edits; pending edits retained").into()); cx.notify(); return };
         let stem = self.title.trim_end_matches(".pdf").to_string();
         let rx = crate::devtools::take_pick().and_then(|p| p.into_iter().next());
         let prompt = rx.is_none().then(|| cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(crate::settings::text("拆分 PDF").into()), extensions: None }));
@@ -453,9 +468,9 @@ impl PdfView {
             };
             let Some(dir) = dir else { return };
             let result=(|| -> Result<(),String> {
-                let paths:Vec<_>=(0..pdf.len()).map(|i|dir.join(format!("{stem}-{}.pdf",i+1))).collect();
+                let paths:Vec<_>=(0..sources.len()).map(|i|dir.join(format!("{stem}-{}.pdf",i+1))).collect();
                 if paths.iter().any(|p|p.exists()) { return Err("Destination contains existing split files; choose a different directory".into()); }
-                let bytes:Option<Vec<_>>=(0..pdf.len()).map(|i|pdf.update(&[],&(0..pdf.len()).filter(|p|*p!=i).collect())).collect();
+                let bytes:Option<Vec<_>>=split_files(&sources);
                 let bytes=bytes.ok_or("Cannot serialize all split pages")?;
                 for (path,bytes) in paths.iter().zip(bytes) { pureoffice_core::store::write_atomic(path,&bytes).map_err(|e|format!("{}: {e}",path.display()))?; }
                 Ok(())
@@ -524,7 +539,34 @@ impl PdfView {
 
     fn snapshot(&self) -> Option<Vec<u8>> {
         let (edits, gone) = self.edits();
-        self.pdf.as_ref()?.edited_bytes(&edits, &gone, &self.order)
+        self.pdf.as_ref()?.edited_bytes_with_forms(&edits, &gone, &self.order,&self.form_edits.values().cloned().collect::<Vec<_>>())
+    }
+
+    /// Pending page edits and form values that show on the file pages in
+    /// `pages`. Pages dropped from the page tree stay in the bytes, so
+    /// extracted or split files must not get values entered elsewhere.
+    fn pending_on(&self, pages: &HashSet<usize>) -> (Vec<(usize, PageEdit)>, Vec<FormEdit>) {
+        let (mut edits, _) = self.edits();
+        edits.retain(|(i, _)| pages.contains(i));
+        let forms=self.form_edits.values().filter(|e|pages.iter().any(|p|self.forms.get(p).is_some_and(|f|f.iter().any(|f|f.field==e.field)))).cloned().collect();
+        (edits, forms)
+    }
+
+    /// `snapshot` with only the edits of `pages` (see `pending_on`).
+    fn snapshot_of(&self, pages: &HashSet<usize>) -> Option<Vec<u8>> {
+        let (edits, forms) = self.pending_on(pages);
+        self.pdf.as_ref()?.edited_bytes_with_forms(&edits, &self.gone, &self.order, &forms)
+    }
+
+    /// The snapshot each split file is cut from, per visible page: pages
+    /// with their own edits get their own, the rest share an edit-free one.
+    fn split_sources(&self) -> Option<Vec<Pdf>> {
+        let base = Pdf::open(self.snapshot_of(&HashSet::new())?).ok()?;
+        self.vis().iter().map(|&(p, _, _)| {
+            let own = HashSet::from([p]);
+            let (edits, forms) = self.pending_on(&own);
+            if edits.is_empty() && forms.is_empty() { Some(base.clone()) } else { Pdf::open(self.snapshot_of(&own)?).ok() }
+        }).collect()
     }
 
     fn save_approved(&mut self, path: PathBuf, target: SaveTarget, cx: &mut Context<Self>) {
@@ -543,8 +585,9 @@ impl PdfView {
                 self.annots = (0..fresh.len()).filter_map(|i| { let a = fresh.annots(i); (!a.is_empty()).then_some((i, a)) }).collect();
                 self.title=path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||self.title.clone());
                 self.generation=self.generation.wrapping_add(1); self.pending.clear(); self.hits.clear(); self.query.clear(); self.hit=0;
-                self.saved_pdf=Some(fresh.clone()); self.pdf = Some(fresh); self.path = Some(path); self.cache.clear(); self.chars.clear();
+                self.forms=forms::collect(&fresh);self.saved_pdf=Some(fresh.clone()); self.pdf = Some(fresh); self.path = Some(path); self.cache.clear(); self.chars.clear();
                 self.new_annots.clear(); self.removed_annots.clear(); self.rot.clear(); self.gone.clear(); self.sel = None;
+                self.form_edits.clear();self.active_form=None;self.form_menu=None;
                 self.changed = false; self.note = None;
                 cx.emit(DocViewEvent::Saved);
             }
@@ -674,7 +717,8 @@ impl PdfView {
             return;
         }
         let generation=self.generation;
-        let task = cx.background_executor().spawn(async move { if key==THUMB_KEY {pdf.render(ix,scale)} else {pdf.render_editor(ix, scale)} });
+        let preview=self.preview;
+        let task = cx.background_executor().spawn(async move { if key==THUMB_KEY||preview {pdf.render(ix,scale)} else {pdf.render_editor(ix, scale)} });
         cx.spawn_in(window, async move |this, cx| {
             let bm = task.await;
             this.update(cx, |v, cx| {
@@ -752,9 +796,12 @@ impl DocView for PdfView {
         };
         let preview = matches!(open, DocOpen::Preview { .. });
         // `annots()` already maps to rendered (post-/Rotate) space, so the
-        // view frame only differs by `self.rot` deltas — zero at open.
+        // view frame only differs by `self.rot` deltas — zero at open. Print
+        // preview renders native appearances (`Pdf::render`), so it gets no
+        // overlays: they would paint every annotation a second time.
         let annots: HashMap<usize, Vec<Anno>> = pdf
             .as_ref()
+            .filter(|_| !preview)
             .map(|p| {
                 (0..p.len())
                     .filter_map(|i| {
@@ -764,11 +811,23 @@ impl DocView for PdfView {
                     .collect()
             })
             .unwrap_or_default();
+        let forms=if preview {HashMap::new()} else {pdf.as_ref().map(forms::collect).unwrap_or_default()};
         let order = pdf.as_ref().map(|p| (0..p.len()).collect()).unwrap_or_default();
         let changed=matches!(open,DocOpen::Backup(..));
         let saved_pdf=(!changed).then(||pdf.clone()).flatten();
         let bookmarks=pdf.as_ref().map(Pdf::bookmarks).unwrap_or_default();
         let dialogs=cx.new(|cx|{let mut d=Dialogs::new(window,cx);d.family=Family::Pdf;d});
+        let form_input=cx.new(|cx|{let mut f=TextField::new(crate::settings::tr("表单","Form"),cx);f.tab_events=true;f.history_events=true;f});
+        let form_sub=cx.subscribe_in(&form_input,window,|v,_,ev:&TextFieldEvent,window,cx|match ev {
+            TextFieldEvent::Changed=>v.form_text_changed(cx),
+            TextFieldEvent::Submit=>v.close_form_editor(window,cx),
+            TextFieldEvent::Cancel=>v.cancel_form_editor(window,cx),
+            TextFieldEvent::Undo=>{v.history(false,cx);v.close_form_editor(window,cx);},
+            TextFieldEvent::Redo=>{v.history(true,cx);v.close_form_editor(window,cx);},
+            TextFieldEvent::Tab=>v.step_form(false,window,cx),
+            TextFieldEvent::ShiftTab=>v.step_form(true,window,cx),
+            _=>{}
+        });
         let sub=cx.subscribe_in(&dialogs,window,|v,_,ev:&DialogEvent,window,cx| {
             match ev {
                 DialogEvent::Result(DialogResult::EditComment {text,..})=>v.apply_note(text,cx),
@@ -777,7 +836,7 @@ impl DocView for PdfView {
             }
             window.focus(&v.focus);cx.notify();
         });
-        PdfView { pdf, path, title, save_pending:false, save_fingerprint, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), generation:0, pane_h:Rc::new(std::cell::Cell::new(600.)), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, chars: HashMap::new(), sel: None, dragging: false, drag_at: None, autoscrolled: None, menu: None, annots, new_annots: HashMap::new(), removed_annots:HashMap::new(),undo:vec![],redo:vec![],saved_pdf,tool:Tool::Select,stroke:None,annotations_open:false,outline_open:false,bookmarks,dialogs,note_target:None, rot: HashMap::new(), gone: HashSet::new(), order, rail_scroll: ScrollHandle::new(), rail_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), thumb_drag: None, thumb_target: None, changed, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![sub] }
+        PdfView { pdf, path, title, save_pending:false, save_fingerprint, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), generation:0, pane_h:Rc::new(std::cell::Cell::new(600.)), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, chars: HashMap::new(), sel: None, dragging: false, drag_at: None, autoscrolled: None, menu: None, annots, new_annots: HashMap::new(), removed_annots:HashMap::new(),forms,form_edits:HashMap::new(),active_form:None,form_input,form_menu:None,undo:vec![],redo:vec![],saved_pdf,tool:Tool::Select,stroke:None,annotations_open:false,outline_open:false,bookmarks,dialogs,note_target:None, rot: HashMap::new(), gone: HashSet::new(), order, rail_scroll: ScrollHandle::new(), rail_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), thumb_drag: None, thumb_target: None, changed, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![sub,form_sub] }
     }
 
     fn title(&self, _cx: &App) -> SharedString {
@@ -932,6 +991,11 @@ impl Render for PdfView {
             } else {
                 vec![]
             };
+            let form_marks: Vec<AnyElement> = if near {
+                self.form_marks(i,self.zoom,cx)
+            } else {
+                vec![]
+            };
             pages.push(
                 div()
                     .relative()
@@ -941,6 +1005,7 @@ impl Render for PdfView {
                     .bg(gpui::white())
                     .shadow_md()
                     .children(image.map(|im| img(ImageSource::Render(im)).size_full()))
+                    .children(form_marks)
                     .children(anno_marks)
                     .children(sel_marks)
                     .children(marks),
@@ -961,6 +1026,7 @@ impl Render for PdfView {
                 window.focus(&v.focus);
                 v.dragging = false;
                 v.menu = None;
+                v.close_form_editor(window,cx);
                 v.sel = None;
                 if v.annotation_down(ev.position,window,cx) {return;}
                 if let Some((page, x, y)) = v.locate(ev.position) {
@@ -1183,7 +1249,7 @@ impl Render for PdfView {
                 }
                 cx.notify();
             }))
-            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| match ev.keystroke.key.as_str() {
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
                 "pagedown" | "right" => {
                     let c = v.current();
                     v.go(c + 1, cx)
@@ -1199,6 +1265,7 @@ impl Render for PdfView {
                         cx.emit(DocViewEvent::Cancel);
                     } else {
                         v.menu = None;
+                        v.close_form_editor(window,cx);
                         v.stroke=None;v.tool=Tool::Select;v.note=None;
                         cx.notify();
                     }
@@ -1273,6 +1340,7 @@ impl Render for PdfView {
                 .with_priority(2)
                 .into_any_element()
             }))
+            .children(self.choice_menu(cx))
             .into_any_element()
     }
 }

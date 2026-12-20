@@ -1157,7 +1157,12 @@ impl DocxWriter<'_> {
                 (c[2] * 100000.).round() as u32, (c[3] * 100000.).round() as u32)
         }).unwrap_or_default();
         let doc_pr = self.images.len();
-        let ppr = self.ppr(b, None, 0, None);
+        let mut ppr = self.ppr(b, None, 0, None);
+        if matches!(b.kind, BlockKind::Image { caption: Some(_), .. }) {
+            // Keep the picture with its caption below; the importer reads this to
+            // tell the image's caption from one introducing a following table or code.
+            if ppr.is_empty() { ppr = "<w:pPr><w:keepNext/></w:pPr>".into(); } else { ppr.insert_str("<w:pPr>".len(), "<w:keepNext/>"); }
+        }
         let pic = format!(
             "<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\
              <pic:pic><pic:nvPicPr><pic:cNvPr id=\"0\" name=\"media\"/><pic:cNvPicPr/></pic:nvPicPr>\

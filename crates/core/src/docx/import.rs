@@ -2852,6 +2852,8 @@ struct Para {
     paragraph_mark: Option<crate::model::Tracked>,
     /// A paragraph border-bottom (our Divider export).
     divider: bool,
+    /// `w:keepNext`: on a picture paragraph, the caption below belongs to it.
+    keep_next: bool,
     /// Multilevel label was baked into `text`: heading numbers are fixed,
     /// `seq_auto` must not regenerate them.
     baked: bool,
@@ -2866,7 +2868,7 @@ struct Para {
 
 impl Default for Para {
     fn default() -> Self {
-        Para { move_revision: None, text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, para: crate::model::Paragraph::default(), paragraph_format_revision: None, paragraph_mark: None, divider: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![] }
+        Para { move_revision: None, text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, para: crate::model::Paragraph::default(), paragraph_format_revision: None, paragraph_mark: None, divider: false, keep_next: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![] }
     }
 }
 
@@ -3047,6 +3049,7 @@ impl Imp<'_> {
                 }
             }
             out.divider = ppr.el("w:pBdr").is_some_and(|b| b.el("w:bottom").is_some_and(|b| !matches!(b.attr("w:val"), Some("none" | "nil"))));
+            out.keep_next = ppr.el("w:keepNext").is_some_and(|k| !matches!(k.attr("w:val"), Some("0" | "false" | "off")));
         }
         let mut segs: Vec<Seg> = vec![];
         let mut fld: Option<Field> = None;
@@ -3816,6 +3819,8 @@ impl Imp<'_> {
 fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
     let mut doc = Document { blocks: vec![], ..Default::default() };
     let mut caption: Option<String> = None;
+    // The last picture paragraph asked to keep with the next one: its caption follows.
+    let mut image_keeps_caption = false;
     let mut quote: Option<Block> = None;
     fn flush_quote(doc: &mut Document, quote: &mut Option<Block>) {
         if let Some(q) = quote.take() {
@@ -3830,7 +3835,8 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
         block.paragraph_format_revision = revision.clone();
         block.paragraph_mark = mark.clone();
     }
-    for item in items {
+    let mut items = items.into_iter().peekable();
+    while let Some(item) = items.next() {
         match item {
             Item::Section { raw, setup, source_hf_refs, revision } => {
                 flush_quote(&mut doc, &mut quote);
@@ -3859,7 +3865,27 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                             doc.blocks.push(Block::new(BlockKind::Heading { level: 1, seq_auto: false }, p.text));
                         }
                     }
-                    K::Caption => caption = Some(p.text.plain_text()),
+                    K::Caption => {
+                        let text = p.text.plain_text();
+                        // Below an uncaptioned image it may be that image's caption (our export
+                        // writes them after the picture and keeps the picture with it) or one
+                        // introducing the next block: code captions are exported before the code,
+                        // table captions sit above tables.
+                        let introduces_next = !image_keeps_caption && match items.peek() {
+                            Some(Item::Table(b)) => matches!(b.kind, BlockKind::Table(_)),
+                            Some(Item::Para(next)) => matches!(classify(imp, next), K::Code),
+                            _ => false,
+                        };
+                        if !introduces_next
+                            && let Some(b) = doc.blocks.last_mut()
+                            && let BlockKind::Image { caption: slot, .. } = &mut b.kind
+                            && slot.is_none()
+                        {
+                            *slot = Some(text);
+                        } else {
+                            caption = Some(text);
+                        }
+                    }
                     K::Heading(level) => {
                         flush_quote(&mut doc, &mut quote);
                         let seq_auto = !p.baked && number_prefix_end(&p.text.text) > 0;
@@ -3929,6 +3955,9 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                             doc.blocks.push(b);
                         }
                     }
+                }
+                if !p.images.is_empty() {
+                    image_keeps_caption = p.keep_next;
                 }
                 for img in p.images {
                     flush_quote(&mut doc, &mut quote);
@@ -8222,5 +8251,90 @@ mod word_art_preflight_tests {
         assert_eq!(textbox.fill, Some(ColorName("12AB34".into())));
         assert_eq!(textbox.stroke, Some(ColorName("112233".into())));
         assert_eq!(textbox.stroke_w, 1.);
+    }
+}
+
+#[cfg(test)]
+mod caption_attachment_tests {
+    use super::*;
+
+    fn png() -> Vec<u8> {
+        let mut out = std::io::Cursor::new(vec![]);
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([40, 90, 200, 255]))).write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    fn picture(caption: Option<&str>) -> Block {
+        let src = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png()));
+        Block::new(BlockKind::Image { src_kind: "src".into(), src, width: Some(20.), height: Some(20.), caption: caption.map(Into::into), crop: None, wrap: None }, RichText::default())
+    }
+
+    fn code(caption: Option<&str>) -> Block {
+        Block::new(BlockKind::Code { lang: String::new(), caption: caption.map(Into::into), wrap: false }, RichText::plain("cargo build"))
+    }
+
+    fn table() -> Block {
+        crate::legacy::table_block(vec![vec!["甲".into(), "乙".into()]])
+    }
+
+    fn export(blocks: Vec<Block>) -> Vec<u8> {
+        let out = crate::docx::export(&Document { blocks, ..Default::default() }, &crate::docx::Options::default());
+        assert_eq!(out.missing, 0, "{:?}", out.warnings);
+        out.bytes
+    }
+
+    /// Rewrites the main part, e.g. to make an export look like an older or external file.
+    fn patch(bytes: &[u8], f: impl Fn(String) -> String) -> Vec<u8> {
+        let mut package = pureoffice_opc::Package::read(bytes).unwrap();
+        let main = package.main_part().unwrap();
+        let xml = f(package.text(&main).unwrap());
+        package.put(&main, xml.into_bytes(), None);
+        package.write()
+    }
+
+    /// (kind, caption) per block, empty text blocks dropped.
+    fn shape(bytes: &[u8]) -> Vec<(&'static str, Option<String>)> {
+        let doc = import(bytes, &ImportOptions::default()).unwrap().doc;
+        doc.blocks.iter().filter_map(|b| match &b.kind {
+            BlockKind::Image { caption, .. } => Some(("image", caption.clone())),
+            BlockKind::Code { caption, .. } => Some(("code", caption.clone())),
+            BlockKind::Table(_) => Some(("table", None)),
+            BlockKind::Text if !b.text.text.trim().is_empty() => Some(("text", Some(b.text.text.clone()))),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn code_caption_after_uncaptioned_image_stays_with_the_code() {
+        let bytes = export(vec![picture(None), code(Some("安装命令"))]);
+        assert_eq!(shape(&bytes), vec![("image", None), ("code", Some("安装命令".into()))]);
+    }
+
+    #[test]
+    fn image_caption_round_trips_before_code_and_tables() {
+        let bytes = export(vec![picture(Some("图 1：总览")), code(None)]);
+        assert_eq!(shape(&bytes), vec![("image", Some("图 1：总览".into())), ("code", None)]);
+        let bytes = export(vec![picture(Some("图 1：总览")), table()]);
+        assert_eq!(shape(&bytes), vec![("image", Some("图 1：总览".into())), ("table", None)]);
+        let bytes = export(vec![picture(Some("图 1：总览")), code(Some("安装命令"))]);
+        assert_eq!(shape(&bytes), vec![("image", Some("图 1：总览".into())), ("code", Some("安装命令".into()))]);
+    }
+
+    #[test]
+    fn external_table_caption_after_uncaptioned_image_is_not_taken_by_the_image() {
+        let bytes = export(vec![picture(None), Block::text("表 1：数据"), table()]);
+        let bytes = patch(&bytes, |xml| {
+            let at = xml.find("表 1：数据").unwrap();
+            let p = xml[..at].rfind("<w:p>").unwrap() + "<w:p>".len();
+            format!("{}<w:pPr><w:pStyle w:val=\"Caption\"/></w:pPr>{}", &xml[..p], &xml[p..])
+        });
+        assert_eq!(shape(&bytes), vec![("image", None), ("text", Some("表 1：数据".into())), ("table", None)]);
+    }
+
+    #[test]
+    fn caption_below_image_without_keep_next_still_attaches() {
+        // Older exports and external files have no keepNext on the picture paragraph.
+        let bytes = patch(&export(vec![picture(Some("图 2")), Block::text("正文")]), |xml| xml.replace("<w:keepNext/>", ""));
+        assert_eq!(shape(&bytes), vec![("image", Some("图 2".into())), ("text", Some("正文".into()))]);
     }
 }

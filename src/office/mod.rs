@@ -83,7 +83,6 @@ actions!(
         ShowAll,
         Minimize,
         ZoomWindow,
-        ToggleFullScreen,
         CloseWindow,
         About,
         /// 帮助菜单: 欢迎页（首页）.
@@ -188,7 +187,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action(tr("实际大小", "Actual Size"), ZoomReset),
                 MenuItem::action(tr("页宽", "Page Width"), ZoomPageWidth),
                 MenuItem::separator(),
-                MenuItem::action(tr("进入 / 退出全屏幕", "Enter / Exit Full Screen"), ToggleFullScreen),
+                MenuItem::action(tr("进入 / 退出全屏幕", "Enter / Exit Full Screen"), crate::app::ToggleFullScreen),
             ],
         },
         Menu {
@@ -2245,7 +2244,7 @@ impl OfficeWindow {
             .on_action(cx.listener(|w, _: &ShowHome, _, cx| w.show_home(cx)))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
-            .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
+            .on_action(|_: &crate::app::ToggleFullScreen, window, _| window.toggle_fullscreen())
             .on_action(cx.listener(|w, _: &About, _, cx| {
                 w.about = true;
                 cx.notify();
@@ -2372,6 +2371,40 @@ mod history_shortcut_tests {
         assert!(!dispatch_history_shortcut(None,false,true,|command|commands.push(command)));
         assert!(!dispatch_history_shortcut(Some(Family::Slides),true,false,|command|commands.push(command)));
         assert!(commands.is_empty());
+    }
+}
+
+// F11 is the Windows/Linux default only; on macOS the module would be all dead code.
+#[cfg(all(test, not(target_os = "macos")))]
+mod fullscreen_shortcut_tests {
+    use super::OfficeWindow;
+    use gpui::TestAppContext;
+
+    static TEST_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+
+    #[gpui::test]
+    fn f11_toggles_window_fullscreen_from_writer_body(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        cx.update(crate::app::bind_keys);
+        cx.update(super::bind_keys);
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app|{
+            office.update(app,|w,cx|w.new_doc(window,cx));
+            window.draw(app).clear();
+        });
+        let writer=cx.update(|_,app|office.read(app).active_writer_for_test());
+        cx.update(|window,app|{
+            let focus=writer.read(app).focus.clone();
+            window.focus(&focus);
+            window.draw(app).clear();
+            assert!(focus.is_focused(window));
+            assert!(!window.is_fullscreen());
+        });
+        cx.simulate_keystrokes("f11");
+        assert!(cx.update(|window,_|window.is_fullscreen()));
+        cx.simulate_keystrokes("f11");
+        assert!(!cx.update(|window,_|window.is_fullscreen()));
     }
 }
 
@@ -2863,6 +2896,30 @@ mod open_failure_atomicity_tests {
         });
         assert!(!missing.exists());
         assert_eq!(std::fs::read(&sentinel).unwrap(),sentinel_bytes);
+    }
+
+    #[gpui::test]
+    fn cmd_w_closes_writer_tab_when_writer_body_is_focused(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        cx.update(crate::office::bind_keys);
+        cx.update(crate::writer::bind_keys);
+        cx.update(crate::app::bind_keys);
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app|{
+            office.update(app,|w,cx|w.new_doc(window,cx));
+            window.draw(app).clear();
+        });
+        let writer=cx.update(|_,app|office.read(app).active_writer_for_test());
+        cx.update(|window,app|{
+            let focus=writer.read(app).focus.clone();
+            window.focus(&focus);
+            window.draw(app).clear();
+            assert!(writer.read(app).focus.is_focused(window));
+            assert_eq!(office.read(app).tabs.len(),1);
+        });
+        cx.simulate_keystrokes("cmd-w");
+        cx.update(|_,app|assert!(office.read(app).tabs.is_empty(),"⌘W must close the focused Writer tab"));
     }
 
     #[gpui::test]

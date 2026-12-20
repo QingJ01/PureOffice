@@ -147,6 +147,10 @@ pub fn ribbon() -> Ribbon<SheetView> {
                 Ctl::Small(C::new("sh-filter-clear", "清除筛选", "Clear filter", "dismiss", |v, _, cx| v.clear_filter(cx))),
             ]),
         ]),
+        group("数据验证", "Data Validation", "checkmark_square", vec![
+            Ctl::Big(C::new("sh-data-validation", "数据验证", "Data Validation", "checkmark_square", |v, w, cx| v.open_data_validation(w, cx))),
+            Ctl::Small(C::new("sh-data-validation-clear", "清除验证", "Clear validation", "dismiss", |v, _, cx| v.clear_data_validation(cx))),
+        ]),
         group("查找", "Find", "search", vec![Ctl::Big(C::new("sh-find2", "查找替换", "Find & replace", "search", |v, w, cx| v.open_find(w, cx)))]),
     ]);
     let view = tab("sh-tab-view", "视图", "View", vec![

@@ -49,6 +49,30 @@ fn points(n: &Node) -> Vec<String> {
     out
 }
 
+/// A title as the editor shows it: `a:t` runs, with a line break between
+/// paragraphs and at `a:br`. The whitespace indenting the XML is not text.
+fn title_text(title: &Node) -> String {
+    fn runs(node: &Node, out: &mut String) { for child in &node.children { match child.name.as_str() { "t" => out.push_str(&child.text), "br" => out.push('\n'), _ => runs(child, out) } } }
+    if let Some(rich) = title.find("rich") { return rich.children.iter().filter(|p| p.name == "p").map(|p| { let mut line = String::new(); runs(p, &mut line); line }).collect::<Vec<_>>().join("\n"); }
+    title.find("v").map(Node::texts).unwrap_or_default()
+}
+
+/// One `a:p` per title line, so a multi-line title reads back the same.
+fn title_paragraphs(title: &str) -> String { title.split('\n').map(|line| format!("<a:p><a:r><a:t>{}</a:t></a:r></a:p>", esc(line))).collect() }
+
+fn title_only_chart(root: &Node) -> Option<Chart> {
+    if root.name != "chartSpace" { return None; }
+    let chart = root.child("chart")?;
+    if chart.children.iter().any(|node| !matches!(node.name.as_str(), "title" | "autoTitleDeleted" | "plotVisOnly")) { return None; }
+    let title_node = chart.child("title")?;
+    if title_node.children.iter().any(|node| !matches!(node.name.as_str(), "tx" | "overlay" | "spPr")) { return None; }
+    let title = title_text(title_node);
+    if title.is_empty() { return None; }
+    // LibreOffice can write the title before the first plot exists; an empty
+    // column model carries that title without inventing any series.
+    Some(Chart { title, kind: ChartKind::Column, categories: vec![], series: vec![], colors: vec![] })
+}
+
 impl Chart {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.kind != ChartKind::Combo {
@@ -104,7 +128,7 @@ impl Chart {
 
     pub fn parse(text: &str) -> Option<Self> {
         let root = xml::parse(text)?;
-        let plot = root.find("plotArea")?;
+        let Some(plot) = root.find("plotArea") else { return title_only_chart(&root); };
         if plot.children.iter().filter(|n| n.name.ends_with("Chart")).count() > 1 {
             return parse_combo(text).map(|(chart, _)| chart);
         }
@@ -112,7 +136,7 @@ impl Chart {
             else if let Some(n) = plot.child("lineChart") { (n, ChartKind::Line) }
             else { (plot.child("pieChart")?, ChartKind::Pie) };
         if node.child("grouping").and_then(|n| n.attr("val")).is_some_and(|g| !matches!(g, "clustered" | "standard")) || plot.children.iter().filter(|n| n.name.ends_with("Chart")).count() != 1 { return None; }
-        let title = root.find("title").and_then(|n| n.find("rich").or_else(|| n.find("v"))).map(Node::texts).unwrap_or_default();
+        let title = root.find("title").map(title_text).unwrap_or_default();
         let mut chart = Chart { title, kind, categories: vec![], series: vec![], colors: vec![] };
         for s in node.children.iter().filter(|n| n.name == "ser") {
             let cat = s.child("cat");
@@ -169,7 +193,7 @@ impl Chart {
             let (cat_pos, val_pos) = if self.kind == ChartKind::Bar { ("l", "b") } else { ("b", "l") };
             format!("<c:catAx><c:axId val=\"100\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:axPos val=\"{cat_pos}\"/><c:crossAx val=\"200\"/><c:crosses val=\"autoZero\"/></c:catAx><c:valAx><c:axId val=\"200\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:axPos val=\"{val_pos}\"/><c:majorGridlines/><c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:crossAx val=\"100\"/><c:crosses val=\"autoZero\"/></c:valAx>")
         };
-        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:layout/><c:{tag}>{options}{series}{ids}</c:{tag}>{axes}</c:plotArea><c:legend><c:legendPos val=\"b\"/></c:legend><c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>", esc(&self.title))
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/>{}</c:rich></c:tx></c:title><c:plotArea><c:layout/><c:{tag}>{options}{series}{ids}</c:{tag}>{axes}</c:plotArea><c:legend><c:legendPos val=\"b\"/></c:legend><c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>", title_paragraphs(&self.title))
     }
 
     fn to_combo_xml(&self) -> String {
@@ -541,9 +565,10 @@ fn safe_text_style(text:&str,node:&Node,inherited:&NamespaceScope)->bool {
             &&node.children.iter().all(|child|safe_text_style(text,child,&scope)),
         (DRAWING_NS,"r")=>node.attrs.is_empty()&&empty&&children_are(node,&["rPr","t"])&&child_count(node,"rPr")<=1&&child_count(node,"t")==1
             &&node.children.iter().all(|child|safe_text_style(text,child,&scope)),
-        (DRAWING_NS,"rPr"|"defRPr"|"endParaRPr")=>valid_text_style_attrs(node)&&empty&&children_are(node,&["solidFill","latin","ea"])
-            &&child_count(node,"solidFill")<=1&&child_count(node,"latin")<=1&&child_count(node,"ea")<=1
+        (DRAWING_NS,"rPr"|"defRPr"|"endParaRPr")=>valid_text_style_attrs(node)&&empty&&children_are(node,&["solidFill","latin","ea","uFillTx"])
+            &&child_count(node,"solidFill")<=1&&child_count(node,"latin")<=1&&child_count(node,"ea")<=1&&child_count(node,"uFillTx")<=1
             &&node.children.iter().all(|child|safe_text_style(text,child,&scope)),
+        (DRAWING_NS,"uFillTx")=>node.attrs.is_empty()&&node.children.is_empty()&&empty,
         (DRAWING_NS,"t")=>node.attrs.is_empty()&&node.children.is_empty(),
         (DRAWING_NS,"solidFill")=>safe_style_node(text,node,inherited),
         (DRAWING_NS,"latin"|"ea")=>node_attrs_are(node,&["typeface"])&&node.attr("typeface").is_some_and(|value|!value.is_empty())&&node.children.is_empty()&&empty,
@@ -594,7 +619,7 @@ fn ancestor_is(path:&[(String,String)],namespace:&str,name:&str)->bool {
 
 fn legal_style_location(namespace:&str,name:&str,path:&[(String,String)])->bool {
     match (namespace,name) {
-        (CHART_NS,"lang"|"roundedCorners")=>parent_is(path,CHART_NS,&["chartSpace"]),
+        (CHART_NS,"lang"|"roundedCorners"|"date1904")=>parent_is(path,CHART_NS,&["chartSpace"]),
         (CHART_NS,"autoTitleDeleted")=>parent_is(path,CHART_NS,&["chart"]),
         (CHART_NS,"rich")=>parent_is(path,CHART_NS,&["tx"]),
         (CHART_NS,"overlay")=>parent_is(path,CHART_NS,&["title","legend"]),
@@ -620,15 +645,15 @@ fn legal_style_location(namespace:&str,name:&str,path:&[(String,String)])->bool 
         (DRAWING_NS,"ln")=>parent_is(path,CHART_NS,&["spPr"]),
         (DRAWING_NS,"noFill")=>parent_is(path,CHART_NS,&["spPr"])||parent_is(path,DRAWING_NS,&["ln"]),
         (DRAWING_NS,"round")=>parent_is(path,DRAWING_NS,&["ln"]),
-        (DRAWING_NS,"latin"|"ea")=>parent_is(path,DRAWING_NS,&["rPr","defRPr","endParaRPr"]),
+        (DRAWING_NS,"latin"|"ea"|"uFillTx")=>parent_is(path,DRAWING_NS,&["rPr","defRPr","endParaRPr"]),
         _=>false,
     }
 }
 
 fn style_candidate(namespace:&str,name:&str)->bool {
     match namespace {
-        CHART_NS=>matches!(name,"lang"|"roundedCorners"|"autoTitleDeleted"|"overlay"|"varyColors"|"gapWidth"|"overlap"|"marker"|"smooth"|"invertIfNegative"|"delete"|"noMultiLvlLbl"|"numFmt"|"majorTickMark"|"minorTickMark"|"tickLblPos"|"auto"|"lblAlgn"|"lblOffset"|"crossBetween"|"dLbls"|"txPr"|"spPr"|"hiLowLines"|"majorGridlines"|"rich"),
-        DRAWING_NS=>matches!(name,"bodyPr"|"lstStyle"|"p"|"pPr"|"defRPr"|"rPr"|"endParaRPr"|"r"|"t"|"solidFill"|"srgbClr"|"noFill"|"ln"|"round"|"latin"|"ea"),
+        CHART_NS=>matches!(name,"lang"|"roundedCorners"|"date1904"|"autoTitleDeleted"|"overlay"|"varyColors"|"gapWidth"|"overlap"|"marker"|"smooth"|"invertIfNegative"|"delete"|"noMultiLvlLbl"|"numFmt"|"majorTickMark"|"minorTickMark"|"tickLblPos"|"auto"|"lblAlgn"|"lblOffset"|"crossBetween"|"dLbls"|"txPr"|"spPr"|"hiLowLines"|"majorGridlines"|"rich"),
+        DRAWING_NS=>matches!(name,"bodyPr"|"lstStyle"|"p"|"pPr"|"defRPr"|"rPr"|"endParaRPr"|"r"|"t"|"solidFill"|"srgbClr"|"noFill"|"ln"|"round"|"latin"|"ea"|"uFillTx"),
         _=>false,
     }
 }
@@ -656,6 +681,7 @@ fn strip_libreoffice_style(text:&str)->Option<String> {
         if namespace==DRAWING_NS&&matches!(name,"p"|"r"|"t")&&!safe_text_style(text,node,inherited){return None;}
         let removable=match (namespace.as_str(),name) {
             (CHART_NS,"lang")=>simple_style_leaf(node,&["val"],|value|!value.is_empty()),
+            (CHART_NS,"date1904")=>simple_style_leaf(node,&["val"],|value|value=="0"),
             (CHART_NS,"roundedCorners"|"autoTitleDeleted"|"overlay"|"varyColors")=>simple_style_leaf(node,&["val"],|value|matches!(value,"0"|"1")),
             (CHART_NS,"gapWidth")=>simple_style_leaf(node,&["val"],|value|value.parse::<u16>().ok().is_some_and(|value|value<=500)),
             (CHART_NS,"overlap")=>simple_style_leaf(node,&["val"],|value|value.parse::<i16>().ok().is_some_and(|value|(-100..=100).contains(&value))),
@@ -675,7 +701,7 @@ fn strip_libreoffice_style(text:&str)->Option<String> {
             (DRAWING_NS,"bodyPr"|"lstStyle"|"pPr"|"rPr"|"defRPr"|"endParaRPr")=>rich&&safe_text_style(text,node,inherited),
             _=>false,
         };
-        if namespace==CHART_NS&&matches!(name,"lang"|"roundedCorners"|"autoTitleDeleted"|"overlay"|"varyColors"|"gapWidth"|"overlap"|"marker"|"smooth"|"invertIfNegative"|"delete"|"noMultiLvlLbl"|"numFmt"|"majorTickMark"|"minorTickMark"|"tickLblPos"|"auto"|"lblAlgn"|"lblOffset"|"crossBetween"|"dLbls"|"txPr"|"hiLowLines"|"majorGridlines") {
+        if namespace==CHART_NS&&matches!(name,"lang"|"roundedCorners"|"date1904"|"autoTitleDeleted"|"overlay"|"varyColors"|"gapWidth"|"overlap"|"marker"|"smooth"|"invertIfNegative"|"delete"|"noMultiLvlLbl"|"numFmt"|"majorTickMark"|"minorTickMark"|"tickLblPos"|"auto"|"lblAlgn"|"lblOffset"|"crossBetween"|"dLbls"|"txPr"|"hiLowLines"|"majorGridlines") {
             if !removable{return None;}edits.push(node.span);return Some(());
         }
         if namespace==CHART_NS&&name=="spPr" {
@@ -792,6 +818,11 @@ fn parse_combo(text: &str) -> Option<(Chart, Vec<usize>)> {
 }
 
 pub fn supported_chart(text: &str) -> Option<Chart> { Chart::parse(text) }
+
+pub fn has_explicit_axes(text: &str) -> bool {
+    let Some(root)=xml::parse(text) else { return false; };
+    root.find("plotArea").is_some_and(|plot|plot.children.iter().any(|node|matches!(node.name.as_str(),"catAx"|"valAx"|"dateAx"|"serAx")))
+}
 
 pub fn global_series_order(text: &str) -> Option<Vec<usize>> {
     supported_chart(text)?;
@@ -976,6 +1007,25 @@ mod tests {
         }
         let negative_pie = Chart { title: "收入".into(), kind: ChartKind::Pie, categories: vec!["一月".into()], series: vec![Series { name: "销售".into(), values: vec![Some(-2.5)], category_formula: None, value_formula: None, plot: None }], colors: vec![] };
         assert!(Chart::parse(&negative_pie.to_xml()).is_none());
+    }
+
+    #[test]
+    fn chart_title_keeps_paragraph_and_explicit_line_breaks() {
+        // LibreOffice indents the rich text; that whitespace is not part of the title.
+        let rich = "<c:title><c:tx><c:rich>\n  <a:bodyPr/>\n  <a:p>\n    <a:r><a:t>Sales</a:t></a:r>\n  </a:p>\n  <a:p><a:r><a:rPr b=\"1\"/><a:t>2026</a:t></a:r><a:br/><a:r><a:t>Q1 </a:t></a:r><a:fld id=\"x\"><a:t>plan</a:t></a:fld></a:p>\n</c:rich></c:tx><c:overlay val=\"0\"/></c:title>";
+        let title_only = format!("<c:chartSpace xmlns:c=\"c\" xmlns:a=\"a\"><c:chart>{rich}<c:autoTitleDeleted val=\"0\"/></c:chart></c:chartSpace>");
+        assert_eq!(Chart::parse(&title_only).unwrap().title, "Sales\n2026\nQ1 plan");
+        let plotted = Chart { title: "Old".into(), kind: ChartKind::Column, categories: vec!["Q1".into()], series: vec![Series { name: "S".into(), values: vec![Some(1.)], category_formula: None, value_formula: None, plot: None }], colors: vec![] };
+        let xml = plotted.to_xml().replacen("<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Old</a:t></a:r></a:p></c:rich></c:tx></c:title>", rich, 1);
+        assert_eq!(Chart::parse(&xml).unwrap().title, "Sales\n2026\nQ1 plan");
+        // Each title line is written as its own paragraph and reads back unchanged.
+        for title in ["Sales\n2026", "A\n\nB", "One line", ""] {
+            let chart = Chart { title: title.into(), ..plotted.clone() };
+            let xml = chart.to_xml();
+            assert_eq!(xml.matches("<a:p>").count(), title.split('\n').count(), "{title:?}");
+            assert_eq!(Chart::parse(&xml).unwrap(), chart);
+        }
+        assert!(plotted.to_xml().contains("<a:p><a:r><a:t>Old</a:t></a:r></a:p>"), "a one-line title is written as before");
     }
 
     #[test]

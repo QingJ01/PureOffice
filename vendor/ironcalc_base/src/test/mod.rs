@@ -110,6 +110,7 @@ mod test_datetime_format;
 mod test_datevalue_rollover;
 mod test_datevalue_timevalue_spaces;
 mod test_escape_quotes;
+mod test_evaluate_formula_at;
 mod test_even_odd;
 mod test_exp_sign;
 mod test_extend;

@@ -52,7 +52,7 @@ fn shape_body(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool,animate:bo
     let (x, y, w, h) = (s.x as f32 * scale, s.y as f32 * scale, s.w as f32 * scale, s.h as f32 * scale);
     let mut el = div().absolute().left(px(x)).top(px(y)).w(px(w.max(1.))).h(px(h.max(1.)));
     match s.kind {
-        Kind::Chart => return el.children(s.chart.as_ref().map(|c| crate::charts::view(c,(w/600.).clamp(0.15,2.)))).into_any_element(),
+        Kind::Chart => return el.children(s.chart.as_ref().map(|c| crate::charts::view_with_axes(c,(w/600.).clamp(0.15,2.),s.chart_has_explicit_axes))).into_any_element(),
         Kind::SmartArt => return el.children(s.smart_art.as_ref().map(|d| super::diagrams::smartart_view(d,w,h))).into_any_element(),
         Kind::Group => return el.left(px(0.)).top(px(0.)).size_full().children(s.children.iter().map(|c| shape(v, c, scale, chrome,animate)).collect::<Vec<_>>()).into_any_element(),
         Kind::Picture => {

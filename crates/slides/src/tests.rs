@@ -1168,6 +1168,46 @@ fn write_demo_ppt() {
 }
 
 #[test]
+fn chart_axes_follow_the_part_a_save_writes() {
+    let presentation=Presentation::open(include_bytes!("../tests/fixtures/libreoffice-title-only-chart.pptx")).unwrap();
+    let mut shape=presentation.slides[0].shapes.iter().find(|shape|shape.chart_part.is_some()).unwrap().clone();
+    let source=shape.chart.clone().unwrap();assert!(!shape.chart_has_explicit_axes);
+    // A changed model regenerates the part with axes; going back to the source model drops them again.
+    for (kind,axes) in [(ChartKind::Line,true),(ChartKind::Bar,true),(ChartKind::Column,false)] {
+        let mut chart=source.clone();chart.set_kind(kind).unwrap();shape.chart=Some(chart);shape.refresh_chart_axes(&presentation.pkg);
+        assert_eq!(shape.chart_has_explicit_axes,axes,"{kind:?}");
+        let mut saved=presentation.clone();saved.slides[0].shapes.iter_mut().find(|other|other.id==shape.id).unwrap().clone_from(&shape);saved.slides[0].dirty=true;
+        let reopened=Presentation::open(&saved.save().unwrap()).unwrap();
+        assert_eq!(reopened.slides[0].shapes.iter().find(|other|other.id==shape.id).unwrap().chart_has_explicit_axes,axes,"{kind:?} after reopening");
+    }
+    let mut chart=source.clone();chart.title="Retitled".into();shape.chart=Some(chart);shape.refresh_chart_axes(&presentation.pkg);assert!(shape.chart_has_explicit_axes);
+}
+
+#[test]
+fn libreoffice_title_only_chart_imports_title_and_preserves_part() {
+    let original=include_bytes!("../tests/fixtures/libreoffice-title-only-chart.pptx");
+    let resaved=include_bytes!("../tests/fixtures/libreoffice-title-only-chart-resaved.pptx");
+    for (bytes,explicit_axes) in [(original.as_slice(),false),(resaved.as_slice(),true)] {
+        let presentation=Presentation::open(bytes).unwrap();
+        let shape=presentation.slides[0].shapes.iter().find(|shape|shape.chart_part.is_some()).unwrap();
+        assert_eq!(shape.kind,Kind::Chart);
+        assert_eq!(shape.chart_has_explicit_axes,explicit_axes);
+        let chart=shape.chart.as_ref().unwrap();
+        assert_eq!(chart.title,"Impress sales chart");
+        assert!(chart.series.is_empty());
+    }
+    let mut presentation=Presentation::open(original).unwrap();
+    let shape=presentation.slides[0].shapes.iter().find(|shape|shape.chart_part.is_some()).unwrap();
+    let part=shape.chart_part.clone().unwrap();
+    let source=presentation.pkg.get(&part).unwrap().to_vec();
+    let saved=presentation.save().unwrap();
+    assert_eq!(Package::read(&saved).unwrap().get(&part),Some(source.as_slice()));
+    presentation.slides[0].dirty=true;
+    let saved=presentation.save().unwrap();
+    assert_eq!(Package::read(&saved).unwrap().get(&part),Some(source.as_slice()));
+}
+
+#[test]
 fn combo_chart_survives_two_pptx_roundtrips_and_unsupported_combo_stays_raw() {
     let mut p=Presentation::new();let id=p.add_chart(0,combo_chart()).unwrap();
     let mut p=Presentation::open(&p.save().unwrap()).unwrap();let part=p.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart_part.clone().unwrap();
@@ -1263,6 +1303,25 @@ fn impress_resaved_combo_import_edit_and_round_trip_preserve_hidden_label_positi
     assert_eq!(edited.matches("<c:dLblPos").count(),4);assert_eq!(edited.matches("<c:smooth val=\"1\"/>").count(),2);assert!(edited.contains("<c:marker val=\"1\"/>"));assert!(edited.contains("w=\"19080\""));
     let parsed=pureoffice_opc::chart::supported_chart(&edited).unwrap();assert_eq!(parsed,expected);assert_eq!(formulas(&parsed),original_formulas);
     let reopened=Presentation::open(&saved).unwrap();let chart=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(chart,&expected);
+}
+
+#[test]
+fn impress_resaved_combo_with_date1904_and_text_fill_marker_imports() {
+    let bytes=include_bytes!("../tests/fixtures/impress-resaved-four-series-combo-date1904.pptx");
+    let mut presentation=Presentation::open(bytes).unwrap();
+    let shape=presentation.slides[0].shapes.iter().find(|shape|shape.chart.is_some()).expect("LibreOffice-resaved combo chart should import as an editable chart");
+    let part=shape.chart_part.clone().unwrap();
+    let source=presentation.pkg.text(&part).unwrap();
+    let chart=shape.chart.as_ref().unwrap();
+    assert_eq!(chart.kind,ChartKind::Combo);
+    assert_eq!(chart.title,"Quarterly operating metrics — four series");
+    assert_eq!(chart.categories,vec!["Jan","Feb","Mar","Apr","May"]);
+    assert_eq!(chart.series.iter().map(|series|series.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Units","Profit","Margin"]);
+    assert_eq!(chart.series.iter().map(|series|series.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Line)]);
+    assert_eq!(chart.series[0].values,vec![Some(120.),Some(150.),Some(142.),Some(188.),Some(210.)]);
+    assert_eq!(chart.colors,vec![Some(0xD94F70),Some(0x65A765),Some(0x2878B5),Some(0xED8A22)]);
+    let no_op=presentation.save().unwrap();
+    assert_eq!(Package::read(&no_op).unwrap().text(&part).as_deref(),Some(source.as_str()));
 }
 
 #[test]
