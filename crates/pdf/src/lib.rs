@@ -115,14 +115,15 @@ impl Pdf {
 
     /// The editor paints managed annotations itself; retain other native appearances.
     pub fn render_editor(&self, ix:usize, scale:f32) -> Option<Bitmap> {
+        let doc=Doc::new(self.bytes.clone()).ok()?;
         let mut removed:Vec<_>=self.annots(ix).iter().filter_map(|a|a.source).collect();
         // Fillable widgets are interactive controls in the editor, so their
         // static native appearances are hidden there too; saved bytes still
-        // carry generated appearances for other viewers.
-        removed.extend(self.forms(ix).iter().map(|f|f.annot));
+        // carry generated appearances for other viewers. Only this page's
+        // widgets matter here, so the whole-document radio analysis is skipped.
+        removed.extend(parse_form_page(&doc,ix).iter().map(|f|f.public.annot));
         removed.sort_unstable();removed.dedup();
         if removed.is_empty() {return self.render(ix,scale);}
-        let doc=Doc::new(self.bytes.clone()).ok()?;
         let page=doc.pages().get(ix)?;let id=page.raw().obj_id()?;
         let body=Self::page_dict(page,&[],&removed,None)?;
         let bytes=Self::extend(self.bytes(),&doc,Self::size(&doc),&[(id.obj_number,id.gen_number,body)]);
@@ -564,6 +565,14 @@ struct ParsedForm<'a> {
     radios_in_unison: bool,
 }
 
+/// Every supported widget of the document in one pass; radio groups may span pages.
+fn parse_forms(doc:&Doc) -> Vec<ParsedForm<'_>> {
+    let mut all=vec![];
+    for page in 0..doc.pages().len() {all.extend(parse_form_page(doc,page));}
+    mark_duplicate_radio_groups_read_only(&mut all);
+    all
+}
+
 fn mark_duplicate_radio_groups_read_only(forms:&mut [ParsedForm<'_>]) {
     let mut groups:std::collections::HashMap<FormId,Vec<usize>>=Default::default();
     for (ix,f) in forms.iter().enumerate() {
@@ -855,14 +864,18 @@ impl Pdf {
         }
     }
 
-    /// Supported fillable form widgets of page `ix`, in rendered page points.
-    /// Unsupported field types are omitted and keep their static native appearance.
-    pub fn forms(&self, ix: usize) -> Vec<FormField> {
+    /// Every supported fillable widget of the document in page order, in
+    /// rendered page points, parsed in one pass. Unsupported field types
+    /// keep their static native appearance.
+    pub fn all_forms(&self) -> Vec<FormField> {
         let Ok(doc)=Doc::new(self.bytes.clone()) else {return vec![]};
-        let mut all=vec![];
-        for page in 0..doc.pages().len() {all.extend(parse_form_page(&doc,page));}
-        mark_duplicate_radio_groups_read_only(&mut all);
-        all.into_iter().filter(|f|f.public.page==ix).map(|f|f.public).collect()
+        parse_forms(&doc).into_iter().map(|f|f.public).collect()
+    }
+
+    /// [`Pdf::all_forms`] of page `ix`. Radio groups can span pages, so this
+    /// still parses the whole document: collect many pages with `all_forms`.
+    pub fn forms(&self, ix: usize) -> Vec<FormField> {
+        self.all_forms().into_iter().filter(|f|f.page==ix).collect()
     }
 
     /// Supported editable annotations of page `ix`, in rendered page points.
@@ -1165,9 +1178,7 @@ impl Pdf {
             }
         }
         if !form_edits.is_empty() {
-            let mut all=vec![];
-            for ix in 0..doc.pages().iter().count() {all.extend(parse_form_page(&doc,ix));}
-            mark_duplicate_radio_groups_read_only(&mut all);
+            let all=parse_forms(&doc);
             let mut once=std::collections::HashSet::new();
             let mut rewrites:std::collections::BTreeMap<(u32,i32),std::collections::BTreeMap<Vec<u8>,Option<Vec<u8>>>>=Default::default();
             for edit in form_edits {
@@ -2060,6 +2071,30 @@ mod tests {
         assert!(pdf.update_with_forms(&[],&Default::default(),&[FormEdit {field:text.field,widget:text.widget,value:FormValue::Text("this is definitely far too long".into())}]).is_none());
         let choice=forms.iter().find(|f|f.name=="city").unwrap();
         assert!(pdf.update_with_forms(&[],&Default::default(),&[FormEdit {field:choice.field,widget:choice.widget,value:FormValue::Choice("missing".into())}]).is_none());
+    }
+
+    #[test]
+    fn all_forms_parse_once_and_see_radio_groups_across_pages() {
+        let ap="<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 10 10] /Length 2 >>\nstream\nq\n\nendstream";
+        let pdf=Pdf::open(pdf_objects(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Annots [6 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Annots [7 0 R 8 0 R] >>",
+            "<< /Fields [9 0 R 10 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [20 90 34 104] /Parent 9 0 R /AP << /N << /A 11 0 R /Off 11 0 R >> >> >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [20 90 34 104] /Parent 9 0 R /AP << /N << /A 11 0 R /Off 11 0 R >> >> >>",
+            "<< /Type /Annot /Subtype /Widget /Rect [20 150 150 170] /Parent 10 0 R >>",
+            "<< /FT /Btn /Ff 49152 /T (pick) /V /Off /Kids [6 0 R 7 0 R] >>",
+            "<< /FT /Tx /T (note) /V (x) >>",
+            ap,
+        ])).unwrap();
+        let all=pdf.all_forms();
+        assert_eq!(all.iter().map(|f|(f.page,f.name.as_str())).collect::<Vec<_>>(),[(0,"pick"),(1,"pick"),(1,"note")]);
+        // The duplicate export spans both pages, so the single pass must still see the whole group.
+        assert!(all.iter().filter(|f|f.name=="pick").all(|f|!f.editable));
+        assert!(all.iter().find(|f|f.name=="note").unwrap().editable);
+        for page in 0..2 {assert_eq!(pdf.forms(page),all.iter().filter(|f|f.page==page).cloned().collect::<Vec<_>>());}
     }
 
     #[test]

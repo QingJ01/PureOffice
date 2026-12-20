@@ -9,8 +9,11 @@ pub(super) struct ActiveForm {
     pub checkpointed:bool,
 }
 
+/// Fillable widgets per page, parsed in one pass over the document.
 pub(super) fn collect(pdf:&Pdf)->HashMap<usize,Vec<FormField>> {
-    (0..pdf.len()).filter_map(|i|{let f=pdf.forms(i);(!f.is_empty()).then_some((i,f))}).collect()
+    let mut out:HashMap<usize,Vec<FormField>>=HashMap::new();
+    for f in pdf.all_forms() {out.entry(f.page).or_default().push(f);}
+    out
 }
 
 impl PdfView {
