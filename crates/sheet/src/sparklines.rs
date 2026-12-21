@@ -280,7 +280,8 @@ impl Workbook {
             }
             for l in g.lines.iter_mut() {
                 let Some((sh, rng)) = l.data.rsplit_once('!') else { continue };
-                if pos(sh.trim_matches('\'')).is_none() || pos(sh.trim_matches('\'')) != me { continue }
+                let from = pos(&sh.trim_matches('\'').replace("''", "'"));
+                if from.is_none() || from != me { continue }
                 let Some((r1, c1, r2, c2)) = crate::autofilter::ref_range(&rng.replace('$', "")) else { continue };
                 let (a, b) = if rows { (r1, r2) } else { (c1, c2) };
                 // Ends that fall into deleted cells clamp to what remains.
@@ -345,6 +346,28 @@ mod tests {
         let xml = Package::read(&third.save(FileKind::Xlsx).unwrap()).unwrap().text("xl/worksheets/sheet1.xml").unwrap();
         assert!(xml.contains("x14:conditionalFormattings") && !xml.contains(EXT_URI), "{xml}");
         assert!(back.compatibility_report(FileKind::Xls).issues.iter().any(|i| i.code == "sheet.sparklines"));
+    }
+
+    #[test]
+    fn renaming_a_source_sheet_rewrites_sparkline_data() {
+        let mut wb = book();
+        wb.model.new_sheet().unwrap();
+        // A sparkline on Sheet2 draws from Sheet1; one on Sheet1 from itself.
+        wb.add_sparklines(1, SparkKind::Line, (0, (1, 1, 1, 4)), (1, 1, 1, 1)).unwrap();
+        wb.add_sparklines(0, SparkKind::Line, (0, (2, 1, 2, 4)), (2, 5, 2, 5)).unwrap();
+        wb.rename_sheet(0, "O'数据 表").unwrap();
+        let data: Vec<&str> = wb.x.sparklines.iter().map(|g| g.lines[0].data.as_str()).collect();
+        assert_eq!(data, ["'O''数据 表'!A1:D1", "'O''数据 表'!A2:D2"]);
+        assert_eq!(wb.spark_values(1, data[0]), [Some(3.), Some(-1.), Some(4.), Some(1.)]);
+        // Row shifts still find the renamed sheet.
+        wb.model.insert_rows(0, 1, 1).unwrap();
+        wb.x_adjust(0, true, 1, 1, true);
+        assert_eq!(wb.x.sparklines[0].lines[0].data, "'O''数据 表'!A2:D2");
+        let bytes = wb.save(FileKind::Xlsx).unwrap();
+        let back = Workbook::open(&bytes, FileKind::Xlsx, "spark").unwrap();
+        let lines = |w: &Workbook| { let mut v: Vec<(String, (i32, i32), String)> = w.x.sparklines.iter().flat_map(|g| g.lines.iter().map(|l| (g.sheet.clone(), l.cell, l.data.clone()))).collect(); v.sort(); v };
+        assert_eq!(lines(&back), lines(&wb));
+        assert_eq!(back.spark_values(1, "'O''数据 表'!A2:D2"), [Some(3.), Some(-1.), Some(4.), Some(1.)]);
     }
 
     #[test]

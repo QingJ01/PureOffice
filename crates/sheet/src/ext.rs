@@ -65,7 +65,11 @@ impl Ext {
         if let Some(s) = self.sheets.remove(old) { self.sheets.insert(new.to_string(), s); }
         for d in self.drawings.iter_mut().filter(|d| d.sheet == old) { d.sheet = new.to_string(); }
         for t in self.tables.iter_mut().filter(|t| t.sheet == old) { t.sheet = new.to_string(); }
-        for g in self.sparklines.iter_mut().filter(|g| g.sheet == old) { g.sheet = new.to_string(); }
+        for g in self.sparklines.iter_mut() {
+            if g.sheet == old { g.sheet = new.to_string(); }
+            // Sparklines anywhere may draw from the renamed sheet.
+            for l in &mut g.lines { if let Some(d) = crate::data_validation::renamed_sheet_references(&l.data, old, new) { l.data = d; } }
+        }
         for s in self.slicers.iter_mut().filter(|s| s.sheet == old) { s.sheet = new.to_string(); }
     }
 

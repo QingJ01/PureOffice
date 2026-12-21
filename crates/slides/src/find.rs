@@ -75,6 +75,12 @@ pub fn shape_at<'a>(shapes: &'a mut [Shape], path: &[usize]) -> Option<&'a mut S
     Some(s)
 }
 
+/// Marks every shape along `path` dirty: a clean group saves its original
+/// XML, which would drop the edit inside it.
+fn dirty_path(shapes: &mut [Shape], path: &[usize]) {
+    for n in 1..=path.len() { if let Some(s) = shape_at(shapes, &path[..n]) { s.dirty = true; } }
+}
+
 /// Replaces `range` of `t` keeping the formatting of the text replaced.
 fn replace_in(t: &mut TextBody, range: Range<usize>, with: &str) {
     let style = rich::runs_in(t, range.clone()).into_iter().next().unwrap_or_else(|| rich::style_at(t, range.start));
@@ -93,13 +99,13 @@ pub fn replace(p: &mut Presentation, hit: &Hit, with: &str) -> bool {
             let Some(s) = shape_at(&mut slide.shapes, path) else { return false };
             let Some(t) = s.text.as_mut() else { return false };
             if rich::flat(t).get(hit.range.clone()).is_none() { return false; }
-            replace_in(t, hit.range.clone(), with);s.dirty = true;
+            replace_in(t, hit.range.clone(), with);dirty_path(&mut slide.shapes, path);
         }
         Place::Cell(path, r, c) => {
             let Some(s) = shape_at(&mut slide.shapes, path) else { return false };
             let Some(t) = s.table.get_mut(*r).and_then(|row| row.get_mut(*c)) else { return false };
             if rich::flat(t).get(hit.range.clone()).is_none() { return false; }
-            replace_in(t, hit.range.clone(), with);s.dirty = true;
+            replace_in(t, hit.range.clone(), with);dirty_path(&mut slide.shapes, path);
         }
     }
     slide.dirty = true;
@@ -167,5 +173,20 @@ mod tests {
         assert_eq!(find_all(&back, "globe", o).len(), 3);
         assert_eq!(back.slides[0].notes.trim(), "say globe");
         assert_eq!(back.slides[0].shapes[2].table[0][0].plain(), "cell globe");
+    }
+
+    #[test]
+    fn replacing_inside_a_loaded_group_survives_saving() {
+        // Opened from a file, the group is clean and would save its old XML.
+        let mut fresh = deck();
+        fresh.slides[0].dirty = true;
+        let mut p = Presentation::open(&fresh.save().unwrap()).unwrap();
+        assert!(!p.slides[0].shapes[1].dirty && !p.slides[0].shapes[1].children[0].dirty);
+        let hit = find_all(&p, "inside", Options::default()).remove(0);
+        assert_eq!(hit.place, Place::Shape(vec![1, 0]));
+        assert!(replace(&mut p, &hit, "within"));
+        assert!(p.slides[0].shapes[1].dirty && !p.slides[0].shapes[0].dirty);
+        let back = Presentation::open(&p.save().unwrap()).unwrap();
+        assert_eq!(back.slides[0].shapes[1].children[0].text.as_ref().map(rich::flat).as_deref(), Some("world within"));
     }
 }

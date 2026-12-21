@@ -84,6 +84,9 @@ struct RowData {
     from: i32,
     input: Vec<String>,
     styles: Vec<Style>,
+    /// 批注 and hyperlinks go where their row goes.
+    notes: Vec<Option<crate::CellComment>>,
+    links: Vec<Option<crate::calc::types::Link>>,
 }
 
 impl Workbook {
@@ -92,6 +95,8 @@ impl Workbook {
             from: r,
             input: (c1..=c2).map(|c| self.raw_input(sheet, r, c)).collect(),
             styles: (c1..=c2).map(|c| self.model.get_cell_style(sheet, r, c).unwrap_or_default()).collect(),
+            notes: (c1..=c2).map(|c| self.comment_at(sheet, r, c).cloned()).collect(),
+            links: (c1..=c2).map(|c| self.link_at(sheet, r, c)).collect(),
         }).collect()
     }
 
@@ -103,8 +108,9 @@ impl Workbook {
     }
 
     /// Write rows back from `r1` on (formulas shifted by how far they
-    /// moved), then their styles in one paste; the selection is restored.
-    fn write_rows(&mut self, sheet: u32, r1: i32, c1: i32, rows: &[RowData]) -> Result<(), String> {
+    /// moved), their notes and links over rows `r1..=end`, then their styles
+    /// in one paste; the selection is restored.
+    fn write_rows(&mut self, sheet: u32, r1: i32, c1: i32, rows: &[RowData], end: i32) -> Result<(), String> {
         if rows.is_empty() { return Ok(()) }
         self.model.pause_evaluation();
         for (i, row) in rows.iter().enumerate() {
@@ -117,6 +123,7 @@ impl Workbook {
             }
         }
         self.sync_calc();
+        self.move_attachments(sheet, r1, c1, rows, end)?;
         let styles: Vec<Vec<Style>> = rows.iter().map(|r| r.styles.clone()).collect();
         let width = styles[0].len() as i32;
         let keep_sheet = self.model.get_selected_sheet();
@@ -132,6 +139,30 @@ impl Workbook {
         Ok(())
     }
 
+    /// Notes and links inside rows `r1..=end` of the rows' columns become the
+    /// ones `rows` carry, in their new places (read-only notes stay put).
+    fn move_attachments(&mut self, sheet: u32, r1: i32, c1: i32, rows: &[RowData], end: i32) -> Result<(), String> {
+        let width = rows[0].input.len() as i32;
+        let inside = |r: i32, c: i32| (r1..=end).contains(&r) && (c1..c1 + width).contains(&c);
+        if let Some(name) = self.sheet_name(sheet) && !self.comments_locked.contains(&name) {
+            let list = self.comments.entry(name.clone()).or_default();
+            let before = list.clone();
+            list.retain(|n| !inside(n.row, n.column));
+            for (i, row) in rows.iter().enumerate() {
+                for (j, n) in row.notes.iter().enumerate() { if let Some(n) = n { list.push(crate::CellComment { row: r1 + i as i32, column: c1 + j as i32, ..n.clone() }); } }
+            }
+            list.sort_by_key(|n| (n.row, n.column));
+            if *list != before { self.comments_dirty.insert(name.clone()); }
+            if list.is_empty() { self.comments.remove(&name); }
+        }
+        let old: Vec<(i32, i32)> = self.model.get_links(sheet)?.keys().copied().filter(|&(r, c)| inside(r, c)).collect();
+        for (r, c) in old { self.model.delete_cell_link(sheet, r, c)?; }
+        for (i, row) in rows.iter().enumerate() {
+            for (j, l) in row.links.iter().enumerate() { if let Some(l) = l { self.model.set_cell_link(sheet, r1 + i as i32, c1 + j as i32, l.clone(), None)?; } }
+        }
+        Ok(())
+    }
+
     /// 自定义排序: sort the rows of the rectangle by `keys` in priority
     /// order (stable); `header` keeps the first row in place.
     pub fn sort_by_keys(&mut self, sheet: u32, range: (i32, i32, i32, i32), keys: &[SortKey], header: bool) -> Result<(), String> {
@@ -140,13 +171,14 @@ impl Workbook {
         if keys.is_empty() { return Err("Add at least one sort key".into()) }
         if keys.iter().any(|k| k.column < c1 || k.column > c2) { return Err("A sort key is outside the range".into()) }
         if r2 <= r1 { return Ok(()) }
+        if !self.range_editable(sheet, (r1, c1, r2, c2)) { return Err(crate::protection::LOCKED.into()) }
         let m = self.model.get_model();
         let mut rows: Vec<(Vec<CellValue>, RowData)> = self.read_rows(sheet, (r1, c1, r2, c2)).into_iter()
             .map(|row| (keys.iter().map(|k| m.get_cell_value_by_index(sheet, row.from, k.column).unwrap_or(CellValue::None)).collect(), row))
             .collect();
         rows.sort_by(|a, b| keys.iter().enumerate().map(|(i, k)| compare(&a.0[i], &b.0[i], k.desc)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
         let rows: Vec<RowData> = rows.into_iter().map(|r| r.1).collect();
-        self.write_rows(sheet, r1, c1, &rows)
+        self.write_rows(sheet, r1, c1, &rows, r2)
     }
 
     /// 分列: split column `column` of rows r1..=r2 into the columns from
@@ -177,6 +209,7 @@ impl Workbook {
         if columns.is_empty() { return Err("Choose at least one column".into()) }
         if columns.iter().any(|&c| c < c1 || c > c2) { return Err("A column is outside the range".into()) }
         if r2 < r1 { return Ok((0, 0)) }
+        if !self.range_editable(sheet, (r1, c1, r2, c2)) { return Err(crate::protection::LOCKED.into()) }
         let mut seen = std::collections::HashSet::new();
         let rows = self.read_rows(sheet, (r1, c1, r2, c2));
         let total = rows.len();
@@ -186,7 +219,7 @@ impl Workbook {
         }).collect();
         let removed = total - kept.len();
         if removed == 0 { return Ok((0, kept.len())) }
-        self.write_rows(sheet, r1, c1, &kept)?;
+        self.write_rows(sheet, r1, c1, &kept, r2)?;
         let area = crate::calc::expressions::types::Area { sheet, row: r1 + kept.len() as i32, column: c1, width: c2 - c1 + 1, height: removed as i32 };
         self.model.range_clear_contents(&area)?;
         self.auto_evaluate();
@@ -212,6 +245,33 @@ mod tests {
             vec!["北京".into(), "7".into(), "Q1".into()],
         ]).unwrap();
         w
+    }
+
+    #[test]
+    fn notes_and_links_move_with_sorted_and_deduplicated_rows() {
+        use crate::calc::types::Link;
+        let mut w = table();
+        let link = |t: &str| Link::External { target: t.into(), tooltip: None };
+        // 上海/5 has a note and a link; 北京/7 (row 3) a link.
+        w.set_comment(0, 2, 1, "Ann", "VIP 客户").unwrap();
+        w.set_link(0, (2, 2, 2, 2), link("https://a.example"), None).unwrap();
+        w.set_link(0, (3, 1, 3, 1), link("https://b.example"), None).unwrap();
+        w.comments_dirty.clear();
+        w.sort_by_keys(0, (1, 1, 5, 3), &[SortKey { column: 2, desc: false }], true).unwrap();
+        // Order by 销量: 上海/3, 上海/5, 北京/7, 北京/7.
+        assert_eq!((cell(&w, 3, 1), cell(&w, 3, 2)), ("上海".into(), "5".into()));
+        assert_eq!(w.comment_cells(0), [(3, 1)]);
+        assert_eq!(w.comment_at(0, 3, 1).unwrap().text, "VIP 客户");
+        assert!(w.comments_dirty.contains("Sheet1"));
+        assert_eq!(w.link_at(0, 3, 2), Some(link("https://a.example")));
+        assert_eq!(w.link_at(0, 4, 1), Some(link("https://b.example")));
+        assert_eq!(w.link_at(0, 2, 2), None);
+        // Duplicates removed: the second 北京/7 row goes with its link.
+        w.set_link(0, (5, 3, 5, 3), link("https://dup.example"), None).unwrap();
+        assert_eq!(w.remove_duplicates(0, (1, 1, 5, 3), &[1, 2], true).unwrap(), (1, 3));
+        assert_eq!(w.link_at(0, 5, 3), None);
+        assert_eq!(w.link_at(0, 4, 1), Some(link("https://b.example")));
+        assert_eq!(w.comment_cells(0), [(3, 1)]);
     }
 
     #[test]

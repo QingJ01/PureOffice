@@ -76,6 +76,7 @@ fn tool_labels(error:&str)->(&'static str,&'static str) {
     let error=error.to_ascii_lowercase();
     if error.contains("threaded") {("此工作表包含线程批注，批注只读。","This sheet has threaded comments; notes are read-only.")}
     else if error.contains("needs text") {("批注内容不能为空。","A comment needs text.")}
+    else if error.contains("locked cells") {("区域中有受保护的锁定单元格，不能更改。请先在「审阅」中撤销工作表保护。","The range has locked cells of a protected sheet. Unprotect the sheet on the Review tab first.")}
     else if error.contains("sort key") {("排序依据无效：请为每个条件选择区域内的列。","Invalid sort key: choose a column inside the range for each level.")}
     else if error.contains("at least one column")||error.contains("column is outside") {("请至少选择区域内的一列。","Choose at least one column inside the range.")}
     else if error.contains("last column") {("分列结果超出最后一列。","The split fields run past the last column.")}

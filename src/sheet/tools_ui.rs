@@ -106,6 +106,8 @@ impl SheetView {
         self.commit(cx);
         let Some(range) = self.data_range() else { return self.no_data(cx) };
         let sheet = self.sheet();
+        // The table around one unlocked cell may hold locked ones.
+        if self.refuse_area(range, cx) { return }
         let header = self.guess_header(sheet, range);
         let column = self.cursor().1.clamp(range.1, range.3);
         self.dlg = Some(Dlg::Sort(SortDialog { sheet, range, header, keys: vec![SortKey { column, desc: false }], error: None }));
@@ -248,6 +250,8 @@ impl SheetView {
         self.commit(cx);
         let Some(range) = self.data_range() else { return self.no_data(cx) };
         let sheet = self.sheet();
+        // The table around one unlocked cell may hold locked ones.
+        if self.refuse_area(range, cx) { return }
         let header = self.guess_header(sheet, range);
         self.dlg = Some(Dlg::Dedupe(DedupeDialog { sheet, range, header, columns: vec![true; (range.3 - range.1 + 1) as usize], error: None }));
         window.focus(&self.field.focus_handle(cx));

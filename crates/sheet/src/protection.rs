@@ -165,6 +165,9 @@ impl SheetExt {
     }
 }
 
+/// The error a write into locked cells of a protected sheet returns.
+pub const LOCKED: &str = "The range contains locked cells of a protected sheet";
+
 impl Workbook {
     fn sheet_ext(&self, sheet: u32) -> Option<&SheetExt> { self.sheet_name(sheet).and_then(|n| self.x.sheets.get(&n)) }
 
@@ -580,6 +583,27 @@ mod tests {
         assert!(plain.sheet_protection(0).is_none() && plain.book_protection().is_none());
         let xml = Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap().text("xl/workbook.xml").unwrap();
         assert!(!xml.contains("workbookProtection"));
+    }
+
+    #[test]
+    fn sorting_a_range_with_locked_cells_is_refused() {
+        let mut w = Workbook::new("prot");
+        w.fill(0, &[vec!["名".into(), "数".into()], vec!["b".into(), "2".into()], vec!["a".into(), "1".into()]]).unwrap();
+        // Only B2 is unlocked; sorting is allowed by the protection options.
+        w.set_cell_lock(0, (2, 2, 2, 2), CellLock { locked: false, hidden: false });
+        let mut opts = SheetProtection::new("").protected;
+        let sort = OPTIONS.iter().position(|o| o.0 == "sort").unwrap();
+        opts[sort] = false;
+        w.protect_sheet(0, "", opts);
+        let key = [crate::tools::SortKey { column: 2, desc: false }];
+        assert_eq!(w.sort_by_keys(0, (1, 1, 3, 2), &key, true), Err(LOCKED.into()));
+        assert_eq!(w.sort_rows(0, 2, 3, 1, 2, 2, false, false), Err(LOCKED.into()));
+        assert_eq!(w.remove_duplicates(0, (1, 1, 3, 2), &[1], true), Err(LOCKED.into()));
+        assert_eq!(w.model.get_formatted_cell_value(0, 2, 1).unwrap(), "b");
+        // Unlocking the rows lets the sort through.
+        w.set_cell_lock(0, (2, 1, 3, 2), CellLock { locked: false, hidden: false });
+        w.sort_by_keys(0, (1, 1, 3, 2), &key, true).unwrap();
+        assert_eq!(w.model.get_formatted_cell_value(0, 2, 1).unwrap(), "a");
     }
 
     #[test]

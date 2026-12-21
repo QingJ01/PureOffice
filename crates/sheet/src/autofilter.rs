@@ -639,6 +639,7 @@ impl crate::Workbook {
     /// last either way, numbers before text before booleans. With
     /// `visible_only` the hidden rows keep their seats (filtered sort).
     pub fn sort_rows(&mut self, sheet: u32, r1: i32, r2: i32, c1: i32, c2: i32, key: i32, desc: bool, visible_only: bool) -> Result<(), String> {
+        if r2 > r1 && !self.range_editable(sheet, (r1, c1, r2, c2)) { return Err(crate::protection::LOCKED.into()) }
         if r2 <= r1 {
             return Ok(());
         }

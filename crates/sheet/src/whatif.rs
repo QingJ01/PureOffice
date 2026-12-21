@@ -54,7 +54,7 @@ impl Workbook {
     /// `Sheet2!$A$1:$C$3`, `A1:C3` or `B2` (on `sheet`) as a sheet and a range.
     pub fn parse_area(&self, text: &str, sheet: u32) -> Option<(u32, Rect)> {
         let text = text.trim().trim_start_matches('=');
-        let (s, r) = match text.rsplit_once('!') { Some((s, r)) => (self.sheet_names().iter().position(|n| n.eq_ignore_ascii_case(s.trim_matches('\'')))? as u32, r), None => (sheet, text) };
+        let (s, r) = match text.rsplit_once('!') { Some((s, r)) => (self.sheet_names().iter().position(|n| n.eq_ignore_ascii_case(&s.trim_matches('\'').replace("''", "'")))? as u32, r), None => (sheet, text) };
         let r = r.replace('$', "");
         let range = crate::autofilter::ref_range(&r).or_else(|| crate::autofilter::cell_ref(&r).map(|(a, b)| (a, b, a, b)))?;
         Some((s, (range.0.min(range.2), range.1.min(range.3), range.0.max(range.2), range.1.max(range.3))))
@@ -106,8 +106,16 @@ impl Workbook {
                 for (i, r) in std::iter::once(r1).chain(keep.iter().copied()).enumerate() {
                     for (j, c) in (c1..=c2).enumerate() {
                         let content = self.model.get_cell_content(sheet, r, c).unwrap_or_default();
-                        let v = if content.starts_with('=') { match self.model.get_model().get_cell_value_by_index(sheet, r, c) { Ok(CellValue::Number(n)) => n.to_string(), Ok(CellValue::Boolean(b)) => if b { "TRUE".into() } else { "FALSE".into() }, Ok(CellValue::String(s)) => s, _ => String::new() } } else { content };
-                        if !v.is_empty() { self.model.set_user_input(ts, tr + i as i32, tc + j as i32, &v)?; }
+                        let value = self.model.get_model().get_cell_value_by_index(sheet, r, c);
+                        let v = if content.starts_with('=') { match &value { Ok(CellValue::Number(n)) => n.to_string(), Ok(CellValue::Boolean(b)) => if *b { "TRUE".into() } else { "FALSE".into() }, Ok(CellValue::String(s)) => s.clone(), _ => String::new() } } else { content };
+                        if v.is_empty() { continue }
+                        let (row, col) = (tr + i as i32, tc + j as i32);
+                        self.model.set_user_input(ts, row, col, &v)?;
+                        // Text stays text: '001 must not turn into 1, nor "=1+1" into a formula.
+                        if let Ok(CellValue::String(text)) = value {
+                            let same = matches!(self.model.get_model().get_cell_value_by_index(ts, row, col), Ok(CellValue::String(ref now)) if *now == text);
+                            if !same || self.model.get_cell_content(ts, row, col).unwrap_or_default().starts_with('=') { self.model.set_user_input(ts, row, col, &format!("'{text}"))?; }
+                        }
                     }
                 }
             }
@@ -348,6 +356,19 @@ mod tests {
         assert!(wb.advanced_filter(0, (1, 1, 6, 2), (0, (8, 1, 9, 2)), Some((0, 3, 2)), false).is_err());
         wb.model.set_user_input(0, 8, 1, "城市").unwrap();
         assert!(wb.advanced_filter(0, (1, 1, 6, 2), (0, (8, 1, 9, 2)), None, false).is_err());
+    }
+
+    #[test]
+    fn advanced_filter_copies_text_as_text() {
+        let mut wb = Workbook::new("adv");
+        rows(&mut wb, &[&["编号", "公式", "数"], &["'001", "=\"=1+\"&\"1\"", "7"]]);
+        wb.model.evaluate();
+        assert_eq!(wb.advanced_filter(0, (1, 1, 2, 3), (0, (5, 1, 5, 1)), Some((0, 1, 6)), false).unwrap(), 1);
+        let value = |c| wb.model.get_model().get_cell_value_by_index(0, 2, c).unwrap();
+        assert_eq!(value(6), CellValue::String("001".into()));
+        assert_eq!(value(7), CellValue::String("=1+1".into()));
+        assert!(!wb.model.get_cell_content(0, 2, 7).unwrap().starts_with("=1"));
+        assert_eq!(value(8), CellValue::Number(7.));
     }
 
     #[test]

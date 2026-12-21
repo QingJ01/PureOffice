@@ -951,6 +951,7 @@ impl SheetView {
         if self.refuse(Guard::Sort, cx) { return; }
         match self.wb.sort_filter_col(col, desc) {
             Ok(()) => self.changed(cx),
+            Err(e) if e == pureoffice_sheet::protection::LOCKED => { self.refuse(Guard::Locked, cx); }
             Err(e) => self.note = Some(e.into()),
         }
     }
@@ -1344,8 +1345,10 @@ impl SheetView {
         let (r1, c1, r2, c2) = self.wb.selection();
         let (ur, uc) = self.wb.used(sheet);
         let key = self.cursor().1.clamp(c1, c2);
-        if self.wb.sort_rows(sheet, r1, r2.min(ur), c1, c2.min(uc), key, desc, false).is_ok() {
-            self.changed(cx);
+        match self.wb.sort_rows(sheet, r1, r2.min(ur), c1, c2.min(uc), key, desc, false) {
+            Ok(()) => self.changed(cx),
+            Err(e) if e == pureoffice_sheet::protection::LOCKED => { self.refuse(Guard::Locked, cx); }
+            Err(_) => {}
         }
     }
 
