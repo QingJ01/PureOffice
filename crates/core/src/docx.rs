@@ -688,8 +688,9 @@ impl DocxWriter<'_> {
             return empty;
         }
         // 书签 close after their last run here; 域 wrap their result runs.
-        let bm = |m: &Marks| m.ext.as_deref().and_then(|e| e.bookmark.clone());
-        let last_bm: Vec<(String, usize)> = t.spans().enumerate().filter_map(|(i, (_, m))| bm(m).map(|n| (n, i))).fold(vec![], |mut acc, (n, i)| { match acc.iter_mut().find(|(a, _)| *a == n) { Some(e) => e.1 = i, None => acc.push((n, i)) } acc });
+        // Overlapping bookmarks: a run may carry several names.
+        let bm = |m: &Marks| crate::editor::fields::bookmark_names(m).map(str::to_string).collect::<Vec<_>>();
+        let last_bm: Vec<(String, usize)> = t.spans().enumerate().flat_map(|(i, (_, m))| bm(m).into_iter().map(move |n| (n, i))).fold(vec![], |mut acc, (n, i)| { match acc.iter_mut().find(|(a, _)| *a == n) { Some(e) => e.1 = i, None => acc.push((n, i)) } acc });
         let mut open_bm: Vec<(String, usize)> = vec![];
         let mut field: Option<String> = None;
         // 索引项: an XE field right after the marked text.
@@ -699,7 +700,8 @@ impl DocxWriter<'_> {
             if seg.is_empty() {
                 continue;
             }
-            if let Some(name) = bm(marks) && !open_bm.iter().any(|(n, _)| *n == name) && self.user_bookmarks.insert(name.clone()) {
+            for name in bm(marks) {
+                if open_bm.iter().any(|(n, _)| *n == name) || !self.user_bookmarks.insert(name.clone()) { continue; }
                 let id = 100_000 + self.user_bookmarks.len();
                 write!(out, "<w:bookmarkStart w:id=\"{id}\" w:name=\"{}\"/>", xml_attr(&name)).unwrap();
                 open_bm.push((name, id));

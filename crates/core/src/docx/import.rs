@@ -3357,8 +3357,12 @@ impl Imp<'_> {
         if let Some(id) = self.open_comments.first() {
             m.comment = Some(id.clone());
         }
-        if let Some((_, name)) = self.open_bookmarks.first() {
-            m.ext_mut(|e| e.bookmark = Some(name.clone()));
+        if !self.open_bookmarks.is_empty() {
+            // Every bookmark open here, overlapping ones included.
+            let mut names: Vec<&str> = vec![];
+            for (_, n) in &self.open_bookmarks { if !names.contains(&n.as_str()) { names.push(n); } }
+            let names = names.join(" ");
+            m.ext_mut(|e| e.bookmark = Some(names));
         }
         for n in &r.children {
             let Node::El(c) = n else { continue };

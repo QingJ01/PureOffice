@@ -1,5 +1,6 @@
 //! 书签 and 域. A bookmark is a mark on the characters it covers
-//! (`MarkExt::bookmark`, one paragraph); a field is the run(s) showing its
+//! (`MarkExt::bookmark`, one paragraph; overlapping bookmarks share a run as
+//! space-separated names, which names can't contain); a field is the run(s) showing its
 //! result, marked with the field code (`MarkExt::field`): 交叉引用 (`REF`,
 //! `PAGEREF`), 题注编号 (`SEQ`), 邮件合并 (`MERGEFIELD`). Updating fields
 //! rewrites those runs from the caller's evaluator.
@@ -27,7 +28,32 @@ pub fn valid_bookmark(name: &str) -> bool {
     c.next().is_some_and(|f| f.is_alphabetic() || f == '_') && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') && name.chars().count() <= 40
 }
 
-fn bookmark_of(m: &Marks) -> Option<&str> { m.ext.as_deref().and_then(|e| e.bookmark.as_deref()) }
+/// The bookmark names on a run.
+pub fn bookmark_names(m: &Marks) -> impl Iterator<Item = &str> { m.ext.as_deref().and_then(|e| e.bookmark.as_deref()).unwrap_or_default().split(' ').filter(|n| !n.is_empty()) }
+
+/// `names` (a run's bookmark value) with `name` added or (`add` false) removed.
+fn with_bookmark(names: Option<&str>, name: &str, add: bool) -> Option<String> {
+    let mut v: Vec<&str> = names.unwrap_or_default().split(' ').filter(|n| !n.is_empty() && *n != name).collect();
+    if add { v.push(name); }
+    (!v.is_empty()).then(|| v.join(" "))
+}
+
+/// Each bookmark's runs, merged where contiguous: (block, range, name).
+fn bookmark_instances(doc: &Document) -> Vec<(BlockId, Range<usize>, String)> {
+    let mut out: Vec<(BlockId, Range<usize>, String)> = vec![];
+    doc.for_each_block(|b| {
+        if !b.kind.has_text() { return; }
+        let first = out.len();
+        for (r, m) in b.text.spans() {
+            for n in bookmark_names(m) {
+                if let Some(last) = out[first..].iter_mut().rev().find(|(_, _, v)| v == n).filter(|(_, lr, _)| lr.end == r.start) { last.1.end = r.end; continue; }
+                out.push((b.id, r.clone(), n.to_string()));
+            }
+        }
+    });
+    out
+}
+
 fn field_of(m: &Marks) -> Option<&str> { m.ext.as_deref().and_then(|e| e.field.as_deref()) }
 
 /// Runs carrying the same value of `key`, merged: (block, range, value).
@@ -48,7 +74,7 @@ impl Core {
     /// Every bookmark in document order: (name, block, range).
     pub fn bookmarks(&self) -> Vec<(String, BlockId, Range<usize>)> {
         let mut seen = std::collections::HashSet::new();
-        instances(&self.doc, bookmark_of).into_iter().filter(|(_, _, n)| seen.insert(n.clone())).map(|(id, r, n)| (n, id, r)).collect()
+        bookmark_instances(&self.doc).into_iter().filter(|(_, _, n)| seen.insert(n.clone())).map(|(id, r, n)| (n, id, r)).collect()
     }
 
     pub fn bookmark(&self, name: &str) -> Option<(BlockId, Range<usize>)> {
@@ -62,9 +88,9 @@ impl Core {
     }
 
     fn strip_bookmark(&mut self, name: &str) {
-        let hits: Vec<(BlockId, Range<usize>)> = instances(&self.doc, bookmark_of).into_iter().filter(|(.., n)| n == name).map(|(id, r, _)| (id, r)).collect();
+        let hits: Vec<(BlockId, Range<usize>)> = bookmark_instances(&self.doc).into_iter().filter(|(.., n)| n == name).map(|(id, r, _)| (id, r)).collect();
         for (id, r) in hits.into_iter().rev() {
-            if let Some(t) = self.text_mut(id) { t.update_marks(r, |m| m.ext_mut(|e| e.bookmark = None)); }
+            if let Some(t) = self.text_mut(id) { t.update_marks(r, |m| m.ext_mut(|e| e.bookmark = with_bookmark(e.bookmark.as_deref(), name, false))); }
         }
     }
 
@@ -86,7 +112,8 @@ impl Core {
         self.break_coalescing();
         self.strip_bookmark(name);
         let n = name.to_string();
-        if let Some(t) = self.text_mut(s.block) { t.update_marks(range, |m| m.ext_mut(|e| e.bookmark = Some(n.clone()))); }
+        // Other bookmarks over these characters keep their extent.
+        if let Some(t) = self.text_mut(s.block) { t.update_marks(range, |m| m.ext_mut(|e| e.bookmark = with_bookmark(e.bookmark.as_deref(), &n, true))); }
         true
     }
 
@@ -176,9 +203,22 @@ impl Core {
     /// shows its bookmark's text, everything else what `eval` answers
     /// (one undo step); returns how many changed.
     pub fn update_fields(&mut self, eval: impl Fn(&Core, &str) -> Option<String>) -> usize {
+        // Sources first, then REF / PAGEREF read what they show now (a
+        // renumbered caption, say); both passes are one undo step.
+        let outer = self.in_edit_batch();
+        let n = self.update_field_pass(&eval, false);
+        if n > 0 && !outer { self.join_edit_batch(); }
+        let m = self.update_field_pass(&eval, true);
+        if n > 0 && !outer { self.end_edit_batch(); }
+        n + m
+    }
+
+    /// One pass of [`Self::update_fields`]: the references (`refs`) or everything else.
+    fn update_field_pass(&mut self, eval: &impl Fn(&Core, &str) -> Option<String>, refs: bool) -> usize {
         let mut seq: std::collections::HashMap<String, u32> = Default::default();
         let plans: Vec<(BlockId, Range<usize>, String)> = self.fields().into_iter().filter_map(|(id, r, code)| {
             let (kind, arg) = field_parts(&code);
+            if matches!(kind.as_str(), "REF" | "PAGEREF") != refs { return None; }
             let new = match kind.as_str() {
                 "SEQ" => { let n = seq.entry(arg).or_default(); *n += 1; Some(n.to_string()) }
                 "REF" => eval(self, &code).or_else(|| self.bookmark_text(&arg)),
@@ -287,9 +327,37 @@ mod tests {
         let before = c.doc.blocks.len();
         let t0 = c.insert_caption(ids[0], true, "表", "").unwrap();
         assert_eq!(text(&c, t2), "表 3 第二张");
+        assert!(text(&c, ids[0]).starts_with("表 3"), "the reference follows the renumbered caption at once");
         assert!(c.undo());
         assert_eq!(c.doc.blocks.len(), before);
         assert!(c.block(t0).is_none());
         assert_eq!(text(&c, t2), "表 2 第二张");
+        assert!(text(&c, ids[0]).starts_with("表 2"));
+    }
+
+    #[test]
+    fn overlapping_reference_bookmarks_keep_their_own_ranges() {
+        let mut c = core(&["正文"]);
+        let body = c.doc.blocks[0].id;
+        let cap = c.insert_caption(body, false, "表", "说明").unwrap();
+        // 整项题注, then 仅标签和编号 over its start.
+        let full = c.ref_bookmark(cap, 0.."表 1 说明".len()).unwrap();
+        let label = c.ref_bookmark(cap, 0.."表 1".len()).unwrap();
+        assert_ne!(full, label);
+        assert_eq!(c.bookmark_text(&full).as_deref(), Some("表 1 说明"));
+        assert_eq!(c.bookmark_text(&label).as_deref(), Some("表 1"));
+        // A bookmark moved elsewhere leaves the other one whole.
+        c.sel = Selection { anchor: Pos::new(body, 0), head: Pos::new(body, "正文".len()) };
+        assert!(c.add_bookmark(&label));
+        assert_eq!(c.bookmark_text(&full).as_deref(), Some("表 1 说明"));
+        assert!(c.add_bookmark(&format!("{label}x")) && c.delete_bookmark(&format!("{label}x")));
+        assert_eq!(c.bookmark_text(&label).as_deref(), Some("正文"));
+        c.sel = Selection { anchor: Pos::new(cap, 0), head: Pos::new(cap, "表 1".len()) };
+        assert!(c.add_bookmark(&label));
+        // DOCX keeps both ranges.
+        let bytes = crate::docx::export(&c.doc, &Default::default()).bytes;
+        let back = Core::new(crate::docx::import(&bytes, &Default::default()).unwrap().doc);
+        assert_eq!(back.bookmark_text(&full).as_deref(), Some("表 1 说明"));
+        assert_eq!(back.bookmark_text(&label).as_deref(), Some("表 1"));
     }
 }

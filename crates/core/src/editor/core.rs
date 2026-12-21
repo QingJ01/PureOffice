@@ -1126,6 +1126,10 @@ impl Core {
         self.batch_active = true;
     }
 
+    pub(super) fn in_edit_batch(&self) -> bool {
+        self.batch_active
+    }
+
     pub fn end_edit_batch(&mut self) {
         self.batch_active = false;
         self.break_coalescing();
