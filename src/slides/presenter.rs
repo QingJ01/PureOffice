@@ -69,9 +69,11 @@ impl Render for Audience {
         let vp=window.viewport_size();let slide=self.owner.update(cx,|v,_|v.show.map(|i|v.playback_frame(i,vp))).ok().flatten();
         div().size_full().bg(black()).flex().items_center().justify_center().track_focus(&self.focus).children(slide)
             .on_mouse_down(MouseButton::Left,cx.listener(|v,e:&MouseDownEvent,w,cx| {
-                w.focus(&v.focus);let vp=w.viewport_size();
-                // A clip plays in this window too; elsewhere a click goes on.
-                if !v.owner.update(cx,|o,cx|o.media_click(e.position,vp,cx)).unwrap_or(false) {v.navigate("right",cx);}
+                w.focus(&v.focus);let (vp,pos)=(w.viewport_size(),e.position);let owner=v.owner.clone();
+                // Clips, action buttons, zooms and links work in this window too (run in
+                // the controller window, like navigation); elsewhere a click goes on.
+                let hit=v.controller.update(cx,move |_,cw,cx|owner.update(cx,|o,cx|o.show_object_click(pos,vp,cw,cx)).unwrap_or(false)).unwrap_or(false);
+                if !hit {v.navigate("right",cx);}
                 cx.stop_propagation();
             }))
             .on_key_down(cx.listener(|v,e:&KeyDownEvent,_,cx| {if navigation(&e.keystroke.key,0,1).is_some() {v.navigate(&e.keystroke.key,cx);cx.stop_propagation();}}))
@@ -79,6 +81,14 @@ impl Render for Audience {
 }
 
 impl SlidesView {
+    /// A click in 放映 on a slide drawn to fill `vp`: clips, action buttons and
+    /// zooms, then hyperlinks. False when it hit none of them.
+    pub(super) fn show_object_click(&mut self,pos:Point<Pixels>,vp:Size<Pixels>,window:&mut Window,cx:&mut Context<Self>)->bool {
+        if self.ext_show_click(pos,vp,window,cx) {return true;}
+        let Some(url)=self.show.and_then(|i|self.link_at(i,pos,vp)) else {return false};
+        cx.open_url(&url);true
+    }
+
     pub fn start_presenter(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         if self.show.is_some()||self.gradient_pending(cx)||self.master_mode_blocked(cx) {return;}
         self.end_edit(window,cx);if self.editing||self.pres.slides.is_empty() {return;}

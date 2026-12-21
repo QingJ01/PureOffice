@@ -607,6 +607,24 @@ mod tests {
     }
 
     #[test]
+    fn advanced_filter_does_not_copy_over_locked_cells() {
+        let mut w = Workbook::new("prot");
+        w.fill(0, &[vec!["名".into()], vec!["a".into()], vec![], vec!["名".into()]]).unwrap();
+        w.model.new_sheet().unwrap();
+        w.model.set_user_input(1, 2, 1, "keep").unwrap();
+        // Sheet2 is protected with only A1 unlocked: copying 2 rows there would clear A2.
+        w.set_cell_lock(1, (1, 1, 1, 1), CellLock { locked: false, hidden: false });
+        w.protect_sheet(1, "", SheetProtection::new("").protected);
+        assert_eq!(w.advanced_filter(0, (1, 1, 2, 1), (0, (4, 1, 4, 1)), Some((1, 1, 1)), false), Err(LOCKED.into()));
+        assert_eq!(w.model.get_formatted_cell_value(1, 2, 1).unwrap(), "keep");
+        assert!(w.model.get_formatted_cell_value(1, 1, 1).unwrap().is_empty());
+        // Unlocked, the copy goes through.
+        w.set_cell_lock(1, (1, 1, 2, 1), CellLock { locked: false, hidden: false });
+        assert_eq!(w.advanced_filter(0, (1, 1, 2, 1), (0, (4, 1, 4, 1)), Some((1, 1, 1)), false), Ok(1));
+        assert_eq!(w.model.get_formatted_cell_value(1, 2, 1).unwrap(), "a");
+    }
+
+    #[test]
     fn foreign_protection_reads_legacy_hashes_and_stays_verbatim() {
         let mut w = Workbook::new("legacy");
         w.fill(0, &[vec!["x".into()]]).unwrap();

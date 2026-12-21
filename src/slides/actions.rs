@@ -312,4 +312,22 @@ mod tests {
         view.read_with(cx,|v,_|assert_eq!(v.show,Some(3)));
         let _:&mut VisualTestContext=cx;
     }
+
+    #[gpui::test]
+    fn presenter_view_runs_object_actions(cx:&mut TestAppContext) {
+        let (view,cx)=cx.add_window_view(|window,cx|SlidesView::build(deck(),None,"Act".into(),window,cx));
+        cx.simulate_resize(gpui::size(px(1400.),px(900.)));
+        view.update_in(cx,|v,w,cx| {v.selected=Some(0);v.set_click_action(Pick::Slide(2),cx);v.start_show(0,w,cx);v.presenter=true;});
+        cx.update(|window,app|window.draw(app).clear());
+        // The presenter slide fits the left 68% of the window.
+        let (vp,size)=view.update_in(cx,|v,w,_|(w.viewport_size(),v.pres.size));
+        let lw=f32::from(vp.width)*0.68;
+        let k=(lw/size.0 as f32).min(f32::from(vp.height)/size.1 as f32);
+        let ox=(lw-size.0 as f32*k)/2.;let oy=(f32::from(vp.height)-size.1 as f32*k)/2.;
+        cx.simulate_click(point(px(ox+(914400.+900000.)*k),px(oy+(914400.+400000.)*k)),Modifiers::none());
+        view.read_with(cx,|v,_|assert_eq!(v.show,Some(2),"the button jumps instead of going to the next slide"));
+        // Off the button, a click still goes on.
+        cx.simulate_click(point(px(ox+10.),px(oy+10.)),Modifiers::none());
+        view.read_with(cx,|v,_|assert_eq!(v.show,Some(3)));
+    }
 }

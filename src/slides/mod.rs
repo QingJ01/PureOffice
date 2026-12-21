@@ -1729,8 +1729,8 @@ impl Render for SlidesView {
                 let left = div().flex_1().h_full().flex().items_center().justify_center().child(div().w(px(lw)).h(px(lh)).child(draw::playback(self, i, s2)))
                     .on_mouse_down(MouseButton::Left,cx.listener(|v,e:&MouseDownEvent,w,cx| {
                         w.focus(&v.focus);let vp=w.viewport_size();
-                        // The slide fits the left 68% as drawn above: a click on a clip plays it.
-                        if v.media_click(e.position,size(vp.width*0.68,vp.height),cx) {return;}
+                        // The slide fits the left 68% as drawn above: clips, buttons and links work there.
+                        if v.show_object_click(e.position,size(vp.width*0.68,vp.height),w,cx) {return;}
                         v.navigate_show("right",w,cx);
                     }));
                 let mut right = div().w(px(f32::from(vp.width) * 0.32)).h_full().flex().flex_col().gap(px(12.)).p(px(18.)).bg(rgb(0x1E1E1E));
@@ -1767,8 +1767,7 @@ impl Render for SlidesView {
                 .justify_center()
                 .on_mouse_down(MouseButton::Left, cx.listener(|v, e: &MouseDownEvent, window, cx| {
                     if v.ink_down(e.position, window.viewport_size(), cx) {return;}
-                    if v.ext_show_click(e.position, window.viewport_size(), window, cx) {return;}
-                    if let Some(url)=v.show.and_then(|i|v.link_at(i,e.position,window.viewport_size())) {cx.open_url(&url);return;}
+                    if v.show_object_click(e.position, window.viewport_size(), window, cx) {return;}
                     v.navigate_show("right",window,cx);
                 }))
                 .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, window, cx| v.ink_move(e.position, window.viewport_size(), cx)))

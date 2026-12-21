@@ -1551,17 +1551,26 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                 // sectPr also produces `page` (the body-level one wins by
                 // order, see the trailing w:sectPr arm).
                 let mut skip = false;
+                let mut move_revision = move_paragraphs.next().flatten();
+                // Text of an index paragraph outside the field stays a paragraph.
+                let mut outside = |items: &mut Vec<Item>, part: Option<El>| if let Some(part) = part {
+                    let mut paragraph = imp.para(&part);
+                    paragraph.move_revision = move_revision.take();
+                    items.push(Item::Para(paragraph));
+                };
                 if let Some(open) = in_index.as_mut() {
+                    let (_, after) = index_outside(el, *open);
                     *open += field_scan(el).1;
-                    if *open <= 0 { in_index = None; }
+                    if *open <= 0 { in_index = None; outside(&mut items, after); }
                     skip = true;
                 } else if let Some((columns, open)) = index_start(el) {
                     // 索引: the generated lines become one index block.
+                    let (before, after) = index_outside(el, 0);
+                    outside(&mut items, before);
                     items.push(Item::Table(crate::index::block(columns)));
-                    if open > 0 { in_index = Some(open); }
+                    if open > 0 { in_index = Some(open); } else { outside(&mut items, after); }
                     skip = true;
                 }
-                let move_revision = move_paragraphs.next().flatten();
                 if !skip {
                     let mut paragraph = imp.para(el);
                     paragraph.move_revision = move_revision;
@@ -4473,6 +4482,63 @@ fn index_start(p: &El) -> Option<(u8, i32)> {
     Some((crate::index::parse_instr(&instr)?, balance))
 }
 
+/// Paragraph `p` cut around an `INDEX` field, `open` fields deep on entry (0:
+/// the field begins here): its content before the field and after it ends,
+/// each a paragraph with `p`'s properties, `None` when there is no content.
+fn index_outside(p: &El, open: i32) -> (Option<El>, Option<El>) {
+    fn events(e: &El, out: &mut Vec<(char, String)>) {
+        for c in e.children.iter().filter_map(Node::el) {
+            match c.name.as_str() {
+                "w:fldChar" => match c.attr("w:fldCharType") { Some("begin") => out.push(('b', String::new())), Some("separate") => out.push(('s', String::new())), Some("end") => out.push(('e', String::new())), _ => {} },
+                "w:instrText" => out.push(('i', c.text_all())),
+                _ => events(c, out),
+            }
+        }
+    }
+    fn content(e: &El) -> bool {
+        e.children.iter().filter_map(Node::el).any(|c| match c.name.as_str() {
+            "w:t" => !c.text_all().is_empty(),
+            "w:drawing" | "w:pict" | "w:object" | "w:sym" | "w:footnoteReference" | "w:endnoteReference" => true,
+            "w:pPr" | "w:instrText" | "w:delText" => false,
+            _ => content(c),
+        })
+    }
+    let kids: Vec<(usize, &El)> = p.children.iter().enumerate().filter_map(|(k, n)| n.el().filter(|e| e.name != "w:pPr").map(|e| (k, e))).collect();
+    // Before the index: fields seen (child, instruction, collecting); inside: depth.
+    let (mut pending, mut depth, mut begin, mut end): (Vec<(usize, String, bool)>, i32, Option<usize>, Option<usize>) = (vec![], open, None, None);
+    'scan: for &(k, e) in &kids {
+        let mut ev = vec![];
+        events(e, &mut ev);
+        for (kind, text) in ev {
+            if depth > 0 {
+                match kind { 'b' => depth += 1, 'e' => { depth -= 1; if depth == 0 { end = Some(k); break 'scan } } _ => {} }
+                continue;
+            }
+            match kind {
+                'b' => pending.push((k, String::new(), true)),
+                'i' => if let Some(f) = pending.last_mut() && f.2 { f.1.push_str(&text) },
+                's' | 'e' => {
+                    let Some(f) = (if kind == 's' { pending.last_mut().map(|f| { f.2 = false; f.clone() }) } else { pending.pop() }) else { continue };
+                    if crate::index::parse_instr(&f.1).is_none() { continue }
+                    begin = Some(f.0);
+                    if kind == 'e' { end = Some(k); break 'scan }
+                    depth = 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    let part = |range: &mut dyn Iterator<Item = &(usize, &El)>| {
+        let picked: Vec<usize> = range.map(|&(k, _)| k).collect();
+        let mut out = p.clone();
+        out.children = p.children.iter().enumerate().filter(|(k, n)| picked.contains(k) || n.el().is_some_and(|e| e.name == "w:pPr")).map(|(_, n)| n.clone()).collect();
+        picked.iter().any(|&k| p.children[k].el().is_some_and(content)).then_some(out)
+    };
+    let before = if open == 0 { begin.and_then(|b| part(&mut kids.iter().filter(|(k, _)| *k < b))) } else { None };
+    let after = end.and_then(|e| part(&mut kids.iter().filter(|(k, _)| *k > e)));
+    (before, after)
+}
+
 /// A paragraph's instruction text and field balance (begins − ends).
 fn field_scan(p: &El) -> (String, i32) {
     fn go(e: &El, instr: &mut String, bal: &mut i32) {
@@ -5448,6 +5514,28 @@ mod revision_import_preflight_tests {
         edit(&mut xml);
         package.put(&main, xml.into_bytes(), None);
         package.write()
+    }
+
+    #[test]
+    fn text_around_an_index_field_is_kept() {
+        let r = |t: &str| format!(r#"<w:r><w:t xml:space="preserve">{t}</w:t></w:r>"#);
+        let fc = |k: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{k}"/></w:r>"#);
+        let instr = r#"<w:r><w:instrText xml:space="preserve"> INDEX \e "	" \c "2" </w:instrText></w:r>"#;
+        // Two paragraphs: text, the field's start and first line / last line, the end, text.
+        let body = format!("<w:p>{}{}{instr}{}{}</w:p><w:p>{}{}{}</w:p><w:p>{}</w:p>", r("前言"), fc("begin"), fc("separate"), r("北京, 1"), r("上海, 2"), fc("end"), r("结语"), r("正文"));
+        let doc = super::import(&raw_docx(&wml(&body)), &ImportOptions::default()).unwrap().doc;
+        let texts: Vec<_> = doc.blocks.iter().map(|b| if crate::index::is_index(b) { "[索引]".to_string() } else { b.text.text.clone() }).collect();
+        assert_eq!(texts, ["前言", "[索引]", "结语", "正文"]);
+        // In one paragraph, with nothing outside: only the index.
+        let body = format!("<w:p>{}{instr}{}{}{}</w:p>", fc("begin"), fc("separate"), r("北京, 1"), fc("end"));
+        let doc = super::import(&raw_docx(&wml(&body)), &ImportOptions::default()).unwrap().doc;
+        assert_eq!(doc.blocks.iter().filter(|b| crate::index::is_index(b)).count(), 1);
+        assert!(doc.blocks.iter().all(|b| crate::index::is_index(b) || b.text.text.is_empty()));
+        // In one paragraph, text on both sides.
+        let body = format!("<w:p>{}{}{instr}{}{}{}{}</w:p>", r("左"), fc("begin"), fc("separate"), r("北京, 1"), fc("end"), r("右"));
+        let doc = super::import(&raw_docx(&wml(&body)), &ImportOptions::default()).unwrap().doc;
+        let texts: Vec<_> = doc.blocks.iter().map(|b| if crate::index::is_index(b) { "[索引]".to_string() } else { b.text.text.clone() }).collect();
+        assert_eq!(texts, ["左", "[索引]", "右"]);
     }
 
     fn wml(body: &str) -> String {

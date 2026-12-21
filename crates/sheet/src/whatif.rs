@@ -102,6 +102,8 @@ impl Workbook {
             Some((ts, tr, tc)) => {
                 let (w, h) = (c2 - c1, (r2 - r1) as usize);
                 if ts == sheet && tr <= r2 && tr + h as i32 >= r1 && tc <= c2 && tc + w >= c1 { return Err("复制到的位置不能与列表区域重叠 / The copy-to range can't overlap the list".into()) }
+                // The whole rectangle gets cleared, so all of it must be editable.
+                if !self.range_editable(ts, (tr, tc, tr + h as i32, tc + w)) { return Err(crate::protection::LOCKED.into()) }
                 self.model.range_clear_contents(&calc::expressions::types::Area { sheet: ts, row: tr, column: tc, width: w + 1, height: h as i32 + 1 })?;
                 for (i, r) in std::iter::once(r1).chain(keep.iter().copied()).enumerate() {
                     for (j, c) in (c1..=c2).enumerate() {
@@ -161,7 +163,12 @@ impl Workbook {
                 for _ in 0..200 {
                     let m = (a + b) / 2.;
                     let Some(fm) = f(self, m) else { break };
-                    if fm.abs() <= tol || (b - a).abs() < 1e-12 * (1. + m.abs()) { found = Some(m); break }
+                    if fm.abs() <= tol { found = Some(m); break }
+                    if (b - a).abs() < 1e-12 * (1. + m.abs()) {
+                        // The interval closed: a jump (no solution) unless the value got there.
+                        if fm.abs() <= 1e-6 * (1. + target.abs()) { found = Some(m) }
+                        break
+                    }
                     if fm.signum() == fa.signum() { (a, fa) = (m, fm) } else { b = m }
                 }
                 break
@@ -383,6 +390,13 @@ mod tests {
         assert!(wb.goal_seek(0, (2, 2), -4., (2, 1)).is_err());
         assert!((wb.model.get_cell_content(0, 2, 1).unwrap().parse::<f64>().unwrap() - y).abs() < 1e-9, "the old value comes back");
         assert!(wb.goal_seek(0, (1, 1), 1., (1, 2)).is_err());
+        // A jump over the target is no solution; the input comes back.
+        wb.model.set_user_input(0, 3, 1, "0").unwrap();
+        wb.model.set_user_input(0, 3, 2, "=IF(A3<2,-1,1)").unwrap();
+        wb.model.evaluate();
+        assert!(wb.goal_seek(0, (3, 2), 0., (3, 1)).is_err());
+        assert_eq!(wb.model.get_cell_content(0, 3, 1).unwrap(), "0");
+        assert_eq!(wb.number_at(0, 3, 2), Some(-1.));
     }
 
     #[test]

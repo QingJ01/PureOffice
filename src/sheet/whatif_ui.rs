@@ -66,7 +66,11 @@ impl SheetView {
                 self.note = Some(format!("{} {n} {}", tr("找到", "Found"), tr("条记录", "records")).into());
                 self.changed(cx);
             }
-            Err(e) => { if let Some(Dlg::X(XDialog::AdvFilter(d))) = &mut self.dlg { d.error = Self::err_text(e); } cx.notify(); }
+            Err(e) => {
+                let e = if e == pureoffice_sheet::protection::LOCKED { super::errors::tool(&e) } else { e.into() };
+                if let Some(Dlg::X(XDialog::AdvFilter(d))) = &mut self.dlg { d.error = Self::err_text(e); }
+                cx.notify();
+            }
         }
     }
 

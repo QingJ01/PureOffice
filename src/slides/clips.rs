@@ -128,13 +128,6 @@ impl SlidesView {
         cx.notify();
     }
 
-    /// A click at `pos` in 放映 drawn to fill `vp`: true when it hit a clip.
-    pub(super) fn media_click(&mut self, pos: Point<Pixels>, vp: Size<Pixels>, cx: &mut Context<Self>) -> bool {
-        let Some(i) = self.show else { return false };
-        let Some(s) = self.show_shape_at(i, pos, vp).filter(|s| s.media.is_some()) else { return false };
-        self.click_media(i, &s, cx);true
-    }
-
     fn play_media(&mut self, slide: usize, s: &Shape, cx: &mut Context<Self>) {
         let Some(m) = &s.media else { return };
         self.stop_media(cx);
