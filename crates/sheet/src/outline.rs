@@ -378,11 +378,16 @@ impl Workbook {
     /// run of equal 分类字段 values, a grand total, and the groups. Returns
     /// the grown range.
     pub fn subtotal(&mut self, sheet: u32, range: Rect, spec: &Subtotal) -> Result<Rect, String> {
-        let range = if spec.replace { self.remove_subtotals(sheet, range).unwrap_or(range) } else { range };
+        // Everything is checked before old subtotals go: a refused request changes nothing.
         let (r1, c1, r2, c2) = range;
         if r2 <= r1 { return Err("需要标题行和至少一行数据 / Needs a header row and at least one data row".into()) }
         if !(c1..=c2).contains(&spec.by) || spec.cols.is_empty() || spec.cols.iter().any(|c| !(c1..=c2).contains(c)) { return Err("请选择分类字段和汇总项 / Choose the field and the columns to total".into()) }
         if !SUBTOTAL_FUNCS.iter().any(|f| f.0 == spec.func) { return Err("unknown function".into()) }
+        let total_row = |wb: &Self, r: i32| (c1..=c2).any(|c| wb.model.get_cell_content(sheet, r, c).is_ok_and(|f| f.starts_with('=') && f.to_uppercase().contains("SUBTOTAL(")));
+        if (r1 + 1..=r2).all(|r| total_row(self, r)) { return Err("没有可汇总的数据行 / No data rows to total".into()) }
+        let range = if spec.replace { self.remove_subtotals(sheet, range).unwrap_or(range) } else { range };
+        let (r1, c1, r2, c2) = range;
+        if r2 <= r1 { return Err("需要标题行和至少一行数据 / Needs a header row and at least one data row".into()) }
         let key = |wb: &Self, r: i32| wb.model.get_formatted_cell_value(sheet, r, spec.by).unwrap_or_default();
         // Runs of equal values; existing SUBTOTAL rows end a run, and their
         // presence makes this a nested 分类汇总 inside the old groups.
@@ -559,6 +564,11 @@ mod tests {
         let count = Subtotal { func: 3, label: "计数".into(), grand: "总计数".into(), ..spec.clone() };
         let range = wb.subtotal(0, range, &count).unwrap();
         assert_eq!(range, (1, 1, 11, 3));
+        assert_eq!(text(&wb, 4, 3), "2");
+        // A refused request (no column to total) leaves the old subtotals alone.
+        let rows: Vec<String> = (1..=11).map(|r| text(&wb, r, 1)).collect();
+        assert!(wb.subtotal(0, range, &Subtotal { cols: vec![], ..count.clone() }).is_err());
+        assert_eq!((1..=11).map(|r| text(&wb, r, 1)).collect::<Vec<_>>(), rows);
         assert_eq!(text(&wb, 4, 3), "2");
         assert!((2..=11).all(|r| !wb.model.get_model().is_row_hidden(0, r).unwrap()));
         // Without replacing, a second field nests inside.

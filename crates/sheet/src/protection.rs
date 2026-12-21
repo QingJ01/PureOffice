@@ -607,6 +607,23 @@ mod tests {
     }
 
     #[test]
+    fn text_to_columns_does_not_write_into_locked_cells() {
+        let mut w = Workbook::new("prot");
+        w.model.set_user_input(0, 1, 1, "left,right").unwrap();
+        w.model.set_user_input(0, 1, 2, "keep").unwrap();
+        // A1 is unlocked, B1 (where "right" would go) is locked.
+        w.set_cell_lock(0, (1, 1, 1, 1), CellLock { locked: false, hidden: false });
+        w.protect_sheet(0, "", SheetProtection::new("").protected);
+        let split = crate::tools::Split::Delimited { chars: vec![','], merge: false };
+        assert_eq!(w.text_to_columns(0, 1, (1, 1), &split), Err(LOCKED.into()));
+        assert_eq!(w.model.get_formatted_cell_value(0, 1, 1).unwrap(), "left,right");
+        assert_eq!(w.model.get_formatted_cell_value(0, 1, 2).unwrap(), "keep");
+        w.set_cell_lock(0, (1, 2, 1, 2), CellLock { locked: false, hidden: false });
+        assert_eq!(w.text_to_columns(0, 1, (1, 1), &split), Ok(2));
+        assert_eq!(w.model.get_formatted_cell_value(0, 1, 2).unwrap(), "right");
+    }
+
+    #[test]
     fn advanced_filter_does_not_copy_over_locked_cells() {
         let mut w = Workbook::new("prot");
         w.fill(0, &[vec!["名".into()], vec!["a".into()], vec![], vec!["名".into()]]).unwrap();

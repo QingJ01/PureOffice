@@ -190,6 +190,8 @@ impl Workbook {
         }).collect();
         let widest = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
         if widest as i32 + column - 1 > 16_384 { return Err("The split fields run past the last column".into()) }
+        // Every cell the fields land in, not just the selection, must be editable.
+        if rows.iter().any(|(r, f)| !self.range_editable(sheet, (*r, column, *r, column + f.len().max(1) as i32 - 1))) { return Err(crate::protection::LOCKED.into()) }
         self.model.pause_evaluation();
         for (r, fields) in &rows {
             for (j, v) in fields.iter().enumerate() {

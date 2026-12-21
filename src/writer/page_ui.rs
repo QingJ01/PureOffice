@@ -47,10 +47,11 @@ impl WriterView {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
         let sections: Vec<BlockId> = if whole { self.core.doc.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Section { .. })).map(|b| b.id).collect() } else { self.caret_section().into_iter().collect() };
         let mut changed = false;
+        // One undo step for the command: after the first change, the rest join it.
         for id in sections {
             let Some(mut setup) = self.core.section_setup(id) else { continue };
             f(&mut setup);
-            changed |= self.core.set_section_page(id, setup);
+            if self.core.set_section_page(id, setup) { if !changed { self.core.join_edit_batch(); } changed = true; }
         }
         let mut page = false;
         if whole || self.caret_section().is_none() {
@@ -58,6 +59,7 @@ impl WriterView {
             f(&mut setup);
             page = self.core.set_page_state(setup);
         }
+        self.core.end_edit_batch();
         if changed || page {
             self.changed(cx);
             if changed { self.persist_library_document(cx); }
@@ -311,6 +313,14 @@ mod tests {
         let b = v.page_setup().borders.clone().unwrap();
         assert_eq!((b.sides, b.line.style, b.line.color, b.line.width, b.apply), ([true; 4], LineStyle::Double, 0x0070C0, 1.5, crate::page::BorderApply::NotFirst));
         assert_eq!(v.core.section_setup(section).unwrap().borders, Some(b));
+        // One undo takes the whole-document change back from every section.
+        v.core.undo();
+        v.changed(cx);
+        assert!(v.page_setup().borders.is_none() && v.core.section_setup(section).unwrap().borders.is_none());
+        v.core.redo();
+        v.changed(cx);
+        assert_eq!(v.core.section_setup(section).unwrap().borders, v.page_setup().borders);
+        assert!(v.page_setup().borders.is_some());
         // The DOCX carries all three back.
         v.set_watermark_preset(2, cx);
         let bytes = pureoffice_core::docx::export(&v.core.doc, &pureoffice_core::docx::Options { page: Some(v.page_setup()), ..Default::default() }).bytes;

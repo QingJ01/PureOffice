@@ -1119,6 +1119,13 @@ impl Core {
         self.batch_active = true;
     }
 
+    /// Later checkpoints join the undo step the last one began, until
+    /// [`Self::end_edit_batch`]: a batch begun by its first change, so a
+    /// command that changes nothing leaves no empty step.
+    pub fn join_edit_batch(&mut self) {
+        self.batch_active = true;
+    }
+
     pub fn end_edit_batch(&mut self) {
         self.batch_active = false;
         self.break_coalescing();
