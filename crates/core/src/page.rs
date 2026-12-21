@@ -301,6 +301,10 @@ pub struct PageSetup {
     pub header_first: Option<HeaderFooter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footer_first: Option<HeaderFooter>,
+    /// 页面颜色 (docx `w:document/w:background/@w:color`, RGB). Document-wide:
+    /// the writer reads it from the document setup, never from a section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_color: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -319,6 +323,7 @@ struct PageSetupSerde {
     footer_even: HeaderFooter,
     header_first: Option<HeaderFooter>,
     footer_first: Option<HeaderFooter>,
+    page_color: Option<u32>,
 }
 
 impl Default for PageSetupSerde {
@@ -338,6 +343,7 @@ impl Default for PageSetupSerde {
             footer_even: setup.footer_even,
             header_first: setup.header_first,
             footer_first: setup.footer_first,
+            page_color: setup.page_color,
         }
     }
 }
@@ -363,6 +369,7 @@ impl<'de> Deserialize<'de> for PageSetup {
             footer_even: value.footer_even,
             header_first: value.header_first,
             footer_first: value.footer_first,
+            page_color: value.page_color.map(|c| c & 0xFF_FFFF),
         };
         setup.validate_paper_size().map_err(D::Error::custom)?;
         Ok(setup)
@@ -385,6 +392,7 @@ impl Default for PageSetup {
             footer_even: HeaderFooter::default(),
             header_first: None,
             footer_first: None,
+            page_color: None,
         }
     }
 }

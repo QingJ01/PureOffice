@@ -118,7 +118,13 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(38) {
+    match rng.below(39) {
+        38 => {
+            use crate::editor::case::CaseChange::*;
+            let mode = *rng.pick(&[Upper, Lower, Sentence, Title, Toggle, HalfWidth, FullWidth]);
+            c.change_case(mode);
+            format!("change_case({mode:?})")
+        }
         37 => {
             let tables: Vec<_> = c.doc.blocks.iter().filter_map(|block| matches!(block.kind, BlockKind::Table(_)).then_some(block.id)).collect();
             if tables.is_empty() { return "tracked_table_column_skipped".into(); }

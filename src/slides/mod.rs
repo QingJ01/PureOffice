@@ -10,6 +10,10 @@ mod appearance;
 mod shadow;
 mod presenter;
 mod animation;
+mod design;
+mod format;
+mod footer;
+mod ink;
 pub(crate) mod text;
 mod ribbon;
 mod table_history;
@@ -103,6 +107,10 @@ pub struct SlidesView {
     presenter: bool,
     show_started: Option<Instant>,
     audience: Option<AnyWindowHandle>,
+    /// The window that drives 放映 navigation (自动换片 steps through it).
+    show_window: Option<AnyWindowHandle>,
+    /// Bumped on every slide change in 放映; stale 自动换片 timers stop.
+    advance_token: u64,
     show_fullscreen: bool,
     presenter_clock: u64,
     animation: animation::Ui,
@@ -120,6 +128,16 @@ pub struct SlidesView {
     _subs: Vec<Subscription>,
     gradient_dialog: Option<appearance::Dialog>,
     shadow_dialog: Option<shadow::Dialog>,
+    /// 超链接 dialog.
+    link_dialog: Option<format::Dialog>,
+    /// 页眉和页脚 dialog.
+    footer_dialog: Option<footer::Dialog>,
+    /// 幻灯片浏览 view instead of rail + canvas.
+    sorter: bool,
+    /// 放映 激光笔 / 画笔 state.
+    ink: ink::Ink,
+    /// 排练计时: seconds per slide so far, and the slide being timed.
+    rehearsal: Option<(Vec<f32>, Option<(usize, Instant)>)>,
     smartart_editor: Option<smartart_editor::Dialog>,
     chart_editor: Option<chart_editor::Dialog>,
     /// 母版视图: editing a slide master or one of its layouts instead of a slide.
@@ -159,7 +177,7 @@ impl SlidesView {
                 cx.emit(DocViewEvent::Changed);
             }
         }));
-        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, master_mode:false, master_part:None, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, save_fingerprint:None, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim:None,presenter:false,show_started:None,audience:None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None,smartart_editor:None,chart_editor:None }
+        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, master_mode:false, master_part:None, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, save_fingerprint:None, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim:None,presenter:false,show_started:None,audience:None, show_window: None, advance_token: 0, link_dialog: None, footer_dialog: None, sorter: false, ink: Default::default(), rehearsal: None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None,smartart_editor:None,chart_editor:None }
     }
 
     /// Record the slides before a change (撤销).
@@ -696,6 +714,24 @@ impl SlidesView {
         self.changed(cx);
     }
 
+    /// 插入 › 表格: a `rows`×`cols` table centred on the slide, with 表格工具 open.
+    pub fn insert_table(&mut self, rows: usize, cols: usize, cx: &mut Context<Self>) {
+        if self.editing { return; }
+        self.checkpoint();
+        self.clear_curve_mode();
+        let (w, h) = self.pres.size;
+        let (tw, th) = (w * 7 / 10, h / 18 * rows as i64);
+        let accent = *self.pres.theme.colors.get("accent1").unwrap_or(&0x2B6CD8);
+        let s = Shape::new_table(self.next_shape_id(), ((w - tw) / 2, (h - th) / 2, tw, th), rows, cols, accent);
+        if let Some(v) = self.active_vec_mut() {
+            v.push(s);
+            self.selected = Some(v.len() - 1);
+        }
+        (self.tcell, self.cell_sel) = ((0, 0), None);
+        if let Some(i) = ribbon::ribbon().tabs.iter().position(|t| t.id == "sl-table") { self.ribbon.tab = i; }
+        self.changed(cx);
+    }
+
     /// Add a blank master and open it.
     pub fn insert_master(&mut self, cx: &mut Context<Self>) {
         if !self.master_mode { return; }
@@ -874,7 +910,19 @@ impl SlidesView {
 
     /// Is the primary selection a 表格?
     pub fn is_table(&self) -> bool {
-        self.selected.and_then(|i| self.active_shape(i)).is_some_and(|s| s.kind == Kind::Table)
+        self.table_shape().is_some()
+    }
+
+    pub fn table_shape(&self) -> Option<&Shape> {
+        self.selected.and_then(|i| self.active_shape(i)).filter(|s| s.kind == Kind::Table)
+    }
+
+    /// The picked cell range of the selected table (normalised over merges).
+    pub fn cell_range(&self) -> Option<[usize; 4]> {
+        let s = self.table_shape()?;
+        let (r, c) = self.tcell;
+        let (_, r0, c0, r1, c1) = self.cell_sel.filter(|sel| sel.0 == s.id).unwrap_or((s.id, r, c, r, c));
+        s.table_selection(r0, c0, r1, c1)
     }
 
     fn finish_col_drag(&mut self)->bool {
@@ -1077,20 +1125,6 @@ impl SlidesView {
         self.changed(cx);
     }
 
-    pub fn toggle_bullets(&mut self, cx: &mut Context<Self>) {
-        if self.shape_mut().and_then(|s| s.text.as_ref()).is_none() {
-            return;
-        }
-        self.checkpoint();
-        if let Some(s) = self.shape_mut() {
-            let t = s.text.as_mut().unwrap();
-            let on = !t.paras.iter().all(|p| p.bullet);
-            t.paras.iter_mut().for_each(|p| p.bullet = on);
-            s.dirty = true;
-        }
-        self.changed(cx);
-    }
-
     /// The first run's typeface / size, for the Ribbon boxes.
     pub fn font_value(&self) -> (String, String) {
         let s = self.selected.and_then(|i| self.active_shape(i));
@@ -1204,6 +1238,8 @@ impl SlidesView {
     fn begin_transition(&mut self, cx: &mut Context<Self>) {
         let Some(i) = self.show else { return };
         self.start_object_build(0,false,cx);
+        self.schedule_advance(cx);
+        self.rehearsal_enter(Some(i));
         let t = self.pres.slides.get(i).map(|s| s.transition).unwrap_or_default();
         if t.kind == TransitionKind::None {
             self.show_anim = None;
@@ -1265,8 +1301,9 @@ impl SlidesView {
         self.close_audience(cx);
         self.finish_curve_drag();
         self.clear_curve_mode();
-        self.show = Some(from.min(self.pres.slides.len() - 1));
+        self.show = Some(self.first_visible(from.min(self.pres.slides.len() - 1)));
         self.show_started = Some(Instant::now());
+        self.show_window = Some(window.window_handle());
         self.begin_transition(cx);
         self.show_fullscreen = !window.is_fullscreen();
         if self.show_fullscreen {
@@ -1278,7 +1315,7 @@ impl SlidesView {
 
     fn end_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let restore_focus=presenter::restore_focus_after_exit(self.show.is_some(),self.editing||self.has_focused_text_field(window,cx));
-        self.close_audience(cx);self.clear_show_state();
+        self.close_audience(cx);self.clear_show_state();self.rehearsal_finish(cx);
         if self.show_fullscreen&&window.is_fullscreen() {
             window.toggle_fullscreen();
         }
@@ -1336,10 +1373,14 @@ impl SlidesView {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.chart_editor.is_some(){if ev.keystroke.key=="escape"{self.chart_editor_escape(window,cx);}cx.stop_propagation();return;}
         if let Some(dialog)=&self.smartart_editor {let text_focused=dialog.text_focused(window,cx);if ev.keystroke.key=="escape"{if !text_focused{self.smartart_escape(window,cx);}cx.stop_propagation();return;}let text_input=text_focused&&ev.keystroke.key_char.is_some()&&!ev.keystroke.modifiers.platform&&!ev.keystroke.modifiers.control;if !text_input{cx.stop_propagation();}return;}
+        if self.link_dialog.is_some() {if ev.keystroke.key=="escape" {self.close_link(window,cx);cx.stop_propagation();}return;}
+        if self.footer_dialog.is_some() {if ev.keystroke.key=="escape" {self.close_footer(window,cx);cx.stop_propagation();}return;}
         if self.gradient_dialog.is_some()||self.shadow_dialog.is_some() {if ev.keystroke.key=="escape" {if self.gradient_dialog.is_some() {self.close_gradient(window,cx);} else {self.close_shadow(window,cx);}cx.stop_propagation();}return;}
         let k = &ev.keystroke;
         let cmd = k.modifiers.platform || (cfg!(not(target_os = "macos")) && k.modifiers.control);
+        if self.sorter && self.show.is_none() && !cmd && !self.editing && self.sorter_key(&k.key, window, cx) { cx.stop_propagation(); return; }
         if self.show.is_some() {
+            if self.ink_key(&k.key, cmd, cx) { cx.stop_propagation(); return; }
             if k.key=="p" {
                     self.presenter = !self.presenter;
                     if self.presenter {
@@ -1395,6 +1436,7 @@ impl SlidesView {
             ("y", true) => self.redo(cx),
             ("d", true) => self.duplicate_slide(cx),
             ("m", true) => self.new_slide(cx),
+            ("k", true) if self.selected.is_some() => self.open_link_dialog(window, cx),
             (dir @ ("up" | "down" | "left" | "right"), false) => {
                 if self.selected.is_some() {
                     self.checkpoint();
@@ -1452,7 +1494,7 @@ impl DocView for SlidesView {
             cx.notify();
         }
     }
-    fn modal_open(&self, _cx: &App) -> bool { self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some()||self.show.is_some() }
+    fn modal_open(&self, _cx: &App) -> bool { self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some()||self.show.is_some() }
     fn pending_editor_close(&mut self,window:&mut Window,cx:&mut Context<Self>)->bool{if let Some(dialog)=&mut self.smartart_editor{dialog.error=Some("Apply or cancel the SmartArt editor before closing this tab or window".into());window.focus(&self.focus);cx.notify();true}else if self.chart_editor_pending(cx){window.focus(&self.focus);true}else{false}}
 
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -1569,7 +1611,7 @@ impl DocView for SlidesView {
             self.show.is_some(),
             self.editing,
             self.has_focused_text_field(window,cx),
-            self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),
+            self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),
         );
         match command {
             DocCommand::Undo if history_allowed=>self.undo(cx),
@@ -1592,7 +1634,7 @@ impl DocView for SlidesView {
 
     fn ribbon(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ribbon=crate::ribbon::render(&ribbon::ribbon(),self,window,cx);
-        Some(div().relative().child(ribbon).when(self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),|d|d.child(div().absolute().inset_0().bg(fluent::surface().opacity(0.5)).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()).on_scroll_wheel(|_,_,cx|cx.stop_propagation()))).into_any_element())
+        Some(div().relative().child(ribbon).when(self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),|d|d.child(div().absolute().inset_0().bg(fluent::surface().opacity(0.5)).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()).on_scroll_wheel(|_,_,cx|cx.stop_propagation()))).into_any_element())
     }
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
@@ -1674,20 +1716,32 @@ impl Render for SlidesView {
                     .child(deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(div().occlude().w(vp.width).h(vp.height).child(presenter))).with_priority(10))
                     .into_any_element();
             }
+            let fit = (f32::from(vp.width) / sw).min(f32::from(vp.height) / sh);
+            let overlay = self.ink_overlay(i, sw * fit, sh * fit);
+            let toolbar = self.show_toolbar(cx);
             let show = div()
                 .size_full()
+                .relative()
                 .bg(gpui::black())
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_mouse_down(MouseButton::Left, cx.listener(|v, _, window, cx| {
+                .on_mouse_down(MouseButton::Left, cx.listener(|v, e: &MouseDownEvent, window, cx| {
+                    if v.ink_down(e.position, window.viewport_size(), cx) {return;}
+                    if let Some(url)=v.show.and_then(|i|v.link_at(i,e.position,window.viewport_size())) {cx.open_url(&url);return;}
                     v.navigate_show("right",window,cx);
                 }))
-                .child(slide);
+                .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, window, cx| v.ink_move(e.position, window.viewport_size(), cx)))
+                .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.ink_up()))
+                .child(div().relative().child(slide).child(overlay))
+                .child(toolbar);
             return div()
                 .size_full()
                 .track_focus(&self.focus)
                 .on_key_down(cx.listener(Self::on_key))
+                // ⌘P is 打印 in the window keymap, which runs before key
+                // listeners; during the show it picks the pen instead.
+                .on_action(cx.listener(|v, _: &crate::office::PrintDoc, _, cx| v.set_show_tool(ink::Tool::Pen, cx)))
                 .child(deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(div().occlude().w(vp.width).h(vp.height).child(show))).with_priority(10))
                 .into_any_element();
         }
@@ -1762,11 +1816,26 @@ impl Render for SlidesView {
                             window.focus(&v.focus);
                             cx.notify();
                         }))
-                        .child(div().w(px(18.)).text_size(px(11.)).text_color(if on { accent } else { fluent::text_secondary() }).child((i + 1).to_string()))
-                        .child(div().rounded(px(4.)).border_2().border_color(if on { accent } else { gpui::transparent_black() }).child(div().border_1().border_color(fluent::divider()).child(draw::slide(self, i, ts, false))))
+                        .child(div().w(px(18.)).text_size(px(11.)).text_color(if on { accent } else { fluent::text_secondary() }).when(self.pres.slides[i].hidden, |d| d.line_through()).child((i + 1).to_string()))
+                        .child(div().rounded(px(4.)).border_2().border_color(if on { accent } else { gpui::transparent_black() }).child(div().border_1().border_color(fluent::divider()).when(self.pres.slides[i].hidden, |d| d.opacity(0.45)).child(draw::slide(self, i, ts, false))))
                         .into_any_element()
                 })
                 .collect();
+            // 节 headers above the first slide of each section (and 默认节 for
+            // slides before the first one).
+            if self.pres.slides.iter().any(|s| s.section.is_some()) {
+                let header = |i: usize, name: String| div().id(("slide-section", i)).px(px(10.)).pt(px(8.)).pb(px(2.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(fluent::text_secondary()).truncate().child(name).into_any_element();
+                let mut out = Vec::with_capacity(thumbs.len() + 4);
+                for (i, t) in std::mem::take(&mut thumbs).into_iter().enumerate() {
+                    match &self.pres.slides[i].section {
+                        Some((name, _)) => out.push(header(i, name.clone())),
+                        None if i == 0 => out.push(header(i, crate::settings::tr("默认节", "Default section").into())),
+                        None => {}
+                    }
+                    out.push(t);
+                }
+                thumbs = out;
+            }
         }
         let close_master = div()
             .id("close-master-view")
@@ -2119,6 +2188,10 @@ impl Render for SlidesView {
                 if v.finish_col_drag() {v.changed(cx);}
                 if v.curve_drag.is_some() { v.finish_curve_drag(); cx.notify(); }
             }));
+        if self.sorter && !self.master_mode {
+            let sorter = self.sorter_el(cx);
+            return div().size_full().flex().track_focus(&self.focus).key_context("Slides").on_key_down(cx.listener(Self::on_key)).relative().child(sorter).into_any_element();
+        }
         div()
             .size_full()
             .flex()
@@ -2152,6 +2225,8 @@ impl Render for SlidesView {
             .when(self.animation.pane,|d|d.child(self.animation_pane(cx)))
             .when(self.gradient_dialog.is_some(),|d|d.child(self.gradient_dialog_el(cx)))
             .when(self.shadow_dialog.is_some(),|d|d.child(self.shadow_dialog_el(cx)))
+            .when(self.link_dialog.is_some(),|d|d.child(self.link_dialog_el(cx)))
+            .when(self.footer_dialog.is_some(),|d|d.child(self.footer_dialog_el(cx)))
             .when(self.smartart_editor.is_some(),|d|d.child(self.smartart_editor_el(window,cx)))
             .when(self.chart_editor.is_some(),|d|d.child(self.chart_editor_el(window,cx)))
             .into_any_element()

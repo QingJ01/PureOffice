@@ -30,6 +30,9 @@
 - **SmartArt（自有图示）**：支持文字、三套配色及填充／轮廓／阴影；限 1–32 个稳定 ID 节点的增删／重排／parent、normalized frame 与显式连接；支持 Process／Hierarchy／Cycle／List／Grid／Radial／Pyramid，草稿 Apply／Cancel 与 Undo／Redo，写入 PPTX v2 部件并导出内部 PDF。复杂外来图示只读保留；List／Grid／Radial／Pyramid 为自有 `cacheLayoutOnly`，不声明任意复杂 Office/WPS 互操作。受限原生验证与未覆盖边界见[重构进度](docs/RESTRUCTURE.md#10-当前支持范围与验证状态)。
 - **艺术字与修订**：自有文字艺术字支持五种变形、效果编辑与 DOCX／DocxXML 往返，空文本仍保留样式。主文档中有效但当前模型不支持的 W14 效果及 preset/custom warp 以命名空间自包含 XML 在 DOCX／DocxXML 往返中保留，并提示其渲染外观可能不同；不承诺对这些外来效果的可视化或编辑保真。PDF 艺术字使用矢量路径并保留单份可搜索文字；倒影以裁剪后的矢量反射组和 128 段透明度近似连续淡出，单段渐变最大误差约 0.00137 opacity。非主文档 story 与 VML 艺术字仍不在此支持范围；外部办公软件互操作未验证。DocxXML 只校验实际建模 TextBox／文字样式中的 WordArt XML，不改变未知 Raw／inline 子树的原样保留路径。修订跟踪限正文段落及单个表格单元格内文字插入／删除；段落结构、格式、对象等不支持的操作在跟踪开启时拒绝并提示。macOS 原生主流程已验收（正文／单元格修订、审阅撤销重做、查找替换同步及 DOCX／PDF／恢复链）；真实 IME composition、单行粘贴和外部办公软件互操作未测。
 - **艺术字 PDF 字体兼容**：优先使用系统字形轮廓回退；仍缺字体／字形时，仅该艺术字外观改为红框内可逆的 `U+XXXX` 标量编码（无字体依赖的矢量笔画），原文仍以单份可搜索文字保留，其余内容继续导出。导出／打印／预览会提示降级，不声明该外观保真；无效几何、路径预算及 XML 错误不会被此回退掩盖。
+- **文字排版**：字体／字号框、字体颜色与突出显示调色板、清除格式、更改大小写、标题 1–6／引用／代码样式、固定值／最小值行距、段落底纹、插入符号、页面颜色
+- **表格编辑**：批注、设置单元格格式（⌘1）、垂直对齐、多关键字排序、分列、删除重复项、工作表移动／复制／隐藏／标签颜色、行高列宽与自适应、插入函数、超链接（⌘K）
+- **演示编辑**：设计页（幻灯片大小 16:9／4:3／16:10／A4，按比例缩放内容；单页背景色、应用到全部、重置）；切换页（无／切出／淡入／擦除／推进／覆盖／分割／缩放，方向、速度、自动换片、应用到全部）；文字删除线、上下标、突出显示、超链接（放映时单击打开 http/https/mailto）、编号列表、列表级别、行距与段前段后；图片按比例裁剪与重置；幻灯片浏览视图、节（新增／重命名／删除，PPTX 节列表往返）、隐藏幻灯片、循环放映、排练计时；页眉和页脚（日期、页脚文字、随增删移动自动更新的幻灯片编号域）；放映激光笔／画笔（墨迹不保存）；当前幻灯片导出 PNG。新增格式均有 PPTX 往返测试；旧 PPT 不能保存的文字格式和隐藏状态在保存前提示。上下标在画布和 PDF 中按缩小字号绘制，暂无基线偏移
 - **Markdown 保真**：未编辑保存保留原始字节；源码模式支持复杂语法、查找替换、撤销重做；恢复同时保留源码
 - **导出**：DOCX（默认）、PDF（Quartz 直绘）、DocxXML、Markdown、纯文本；PDF 与文字界面共用脚注预留／续页、尾注末页布局，保留可搜索引用与正文；打印走 NSPrintOperation
 - **本地优先**：文档在你的磁盘上，无账号、无云端、无追踪
@@ -53,7 +56,7 @@ scripts/package.sh
 
 - `src/` —— GPUI 界面（`office/` 外壳+首页，`writer/` 分页写作器，`editor/` 笔记编辑器）
 - `crates/core/` —— `pureoffice_core`：文档模型、DocxXML、DOCX / DOC / RTF / ODT、PDF 导出、打印（无 GPUI 依赖）
-- `crates/opc/`、`crates/sheet/`、`crates/slides/`、`crates/pdf/` —— OPC 与格式识别、表格、演示、PDF 渲染引擎
+- `crates/opc/`、`crates/sheet/`、`crates/slides/`、`crates/pdf/`、`crates/spell/` —— OPC 与格式识别、表格、演示、PDF 渲染、拼写检查引擎
 - `src/office/`、`src/ribbon.rs`、`src/fluent.rs` —— 外壳、Ribbon 框架、Fluent token
 - `src/sheet/`、`src/slides/`、`src/pdfview/`、`src/mdview/` —— 各组件视图
 - `assets/` —— 模板、图标、主题

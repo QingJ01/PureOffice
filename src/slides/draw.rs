@@ -227,15 +227,18 @@ fn text(t: &TextBody, scale: f32, inset_in: f32) -> AnyElement {
 }
 fn text_with_insets(t:&TextBody,scale:f32,insets:[f32;4])->AnyElement {
     let pt=EMU_PER_PT as f32*scale;let [ix,iy,rx,by]=insets.map(|v|v*scale);
-    let paras = t.paras.iter().map(|p| {
+    let paras = t.paras.iter().enumerate().map(|(pi, p)| {
         let first = p.runs.iter().find(|r| !r.text.is_empty());
         let size = first.and_then(|r| r.size).unwrap_or(p.def_size) * t.scale.max(0.3) * pt;
         let color = first.and_then(|r| r.color).unwrap_or(t.color);
         let mut s: String = p.runs.iter().map(|r| r.text.as_str()).collect();
-        if p.bullet && !s.is_empty() {
-            s = format!("•  {s}");
+        if let Some(m) = t.marker(pi).filter(|_| !s.is_empty()) {
+            s = format!("{m}  {s}");
         }
-        let mut d = div().w_full().pl(px(p.level as f32 * 0.375 * 72. * pt)).text_size(px(size.max(1.))).line_height(px((size * 1.2).max(1.))).text_color(rgb_of(color)).whitespace_normal();
+        let mut d = div().w_full().pl(px(p.level as f32 * 0.375 * 72. * pt)).pt(px(p.space_before.unwrap_or(0.) * pt)).pb(px(p.space_after.unwrap_or(0.) * pt)).text_size(px(size.max(1.))).line_height(px((size * 1.2 * p.line_spacing.unwrap_or(1.).clamp(0.5, 10.)).max(1.))).text_color(rgb_of(color)).whitespace_normal();
+        if first.is_some_and(|r| r.strike) {
+            d = d.line_through();
+        }
         d = match p.align {
             Align::Center => d.text_center(),
             Align::Right => d.text_right(),

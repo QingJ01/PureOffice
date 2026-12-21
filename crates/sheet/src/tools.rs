@@ -1,0 +1,293 @@
+//! 数据 tools on a rectangle: 自定义排序 (several keys), 分列 and 删除重复项.
+//! Rows move as raw input (formulas re-based to their new row) plus cell
+//! style, the way the 选择性粘贴 paths do; each tool is one model change the
+//! view records as a single history step.
+
+use crate::calc::cell::CellValue;
+use crate::calc::types::Style;
+use crate::{Workbook, shift_formula};
+
+/// One 排序依据: the sheet column (1-based) and its order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SortKey {
+    pub column: i32,
+    pub desc: bool,
+}
+
+/// How 分列 splits a cell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Split {
+    /// Any of `chars` separates fields; `merge` treats a run as one; text in
+    /// `"…"` keeps its delimiters (and `""` is a quote).
+    Delimited { chars: Vec<char>, merge: bool },
+    /// Break before these character positions (ascending, > 0).
+    Fixed(Vec<usize>),
+}
+
+/// The fields `text` splits into.
+pub fn split_text(text: &str, split: &Split) -> Vec<String> {
+    match split {
+        Split::Delimited { chars, merge } => {
+            let mut out = vec![];
+            let mut field = String::new();
+            let (mut quoted, mut it) = (false, text.chars().peekable());
+            let mut last_delim = false;
+            while let Some(c) = it.next() {
+                if c == '"' {
+                    if quoted && it.peek() == Some(&'"') { field.push('"'); it.next(); } else { quoted = !quoted; }
+                    last_delim = false;
+                } else if !quoted && chars.contains(&c) {
+                    if !(*merge && last_delim) { out.push(std::mem::take(&mut field)); }
+                    last_delim = true;
+                } else {
+                    field.push(c);
+                    last_delim = false;
+                }
+            }
+            out.push(field);
+            out
+        }
+        Split::Fixed(at) => {
+            let chars: Vec<char> = text.chars().collect();
+            let mut out = vec![];
+            let mut start = 0;
+            for &b in at.iter().filter(|&&b| b > 0) {
+                let b = b.min(chars.len());
+                if b <= start { continue }
+                out.push(chars[start..b].iter().collect::<String>().trim().to_string());
+                start = b;
+            }
+            out.push(chars[start.min(chars.len())..].iter().collect::<String>().trim().to_string());
+            out
+        }
+    }
+}
+
+fn rank(v: &CellValue) -> u8 {
+    match v { CellValue::Number(_) => 0, CellValue::String(_) => 1, CellValue::Boolean(_) => 2, CellValue::None => 3 }
+}
+
+/// Excel's sort order: numbers < text (case-insensitive) < booleans, blanks
+/// last in both directions.
+fn compare(a: &CellValue, b: &CellValue, desc: bool) -> std::cmp::Ordering {
+    use CellValue::*;
+    let o = match (a, b) {
+        (Number(x), Number(y)) => x.total_cmp(y),
+        (String(x), String(y)) => x.to_lowercase().cmp(&y.to_lowercase()),
+        (Boolean(x), Boolean(y)) => x.cmp(y),
+        (x, y) => rank(x).cmp(&rank(y)),
+    };
+    if matches!(a, None) || matches!(b, None) { o } else if desc { o.reverse() } else { o }
+}
+
+struct RowData {
+    from: i32,
+    input: Vec<String>,
+    styles: Vec<Style>,
+}
+
+impl Workbook {
+    fn read_rows(&self, sheet: u32, (r1, c1, r2, c2): (i32, i32, i32, i32)) -> Vec<RowData> {
+        (r1..=r2).map(|r| RowData {
+            from: r,
+            input: (c1..=c2).map(|c| self.raw_input(sheet, r, c)).collect(),
+            styles: (c1..=c2).map(|c| self.model.get_cell_style(sheet, r, c).unwrap_or_default()).collect(),
+        }).collect()
+    }
+
+    /// What typing reproduces the cell: content, with `'` for quoted text.
+    fn raw_input(&self, sheet: u32, r: i32, c: i32) -> String {
+        let content = self.model.get_cell_content(sheet, r, c).unwrap_or_default();
+        let quoted = self.model.get_cell_style(sheet, r, c).is_ok_and(|s| s.quote_prefix);
+        if quoted && !content.is_empty() && !content.starts_with('\'') { format!("'{content}") } else { content }
+    }
+
+    /// Write rows back from `r1` on (formulas shifted by how far they
+    /// moved), then their styles in one paste; the selection is restored.
+    fn write_rows(&mut self, sheet: u32, r1: i32, c1: i32, rows: &[RowData]) -> Result<(), String> {
+        if rows.is_empty() { return Ok(()) }
+        self.model.pause_evaluation();
+        for (i, row) in rows.iter().enumerate() {
+            let r = r1 + i as i32;
+            for (j, v) in row.input.iter().enumerate() {
+                let v = if v.starts_with('=') { shift_formula(v, r - row.from, 0) } else { v.clone() };
+                if v != self.raw_input(sheet, r, c1 + j as i32) {
+                    let _ = self.model.set_user_input(sheet, r, c1 + j as i32, &v);
+                }
+            }
+        }
+        self.model.resume_evaluation();
+        let styles: Vec<Vec<Style>> = rows.iter().map(|r| r.styles.clone()).collect();
+        let width = styles[0].len() as i32;
+        let keep_sheet = self.model.get_selected_sheet();
+        let (_, ar, ac) = self.model.get_selected_cell();
+        let keep = self.selection();
+        self.model.set_selected_sheet(sheet)?;
+        self.select((r1, c1), (r1 + rows.len() as i32 - 1, c1 + width - 1));
+        let pasted = self.model.on_paste_styles(&styles);
+        self.model.set_selected_sheet(keep_sheet)?;
+        self.select((ar, ac), (if ar == keep.0 { keep.2 } else { keep.0 }, if ac == keep.1 { keep.3 } else { keep.1 }));
+        pasted?;
+        self.model.evaluate();
+        Ok(())
+    }
+
+    /// 自定义排序: sort the rows of the rectangle by `keys` in priority
+    /// order (stable); `header` keeps the first row in place.
+    pub fn sort_by_keys(&mut self, sheet: u32, range: (i32, i32, i32, i32), keys: &[SortKey], header: bool) -> Result<(), String> {
+        let (r1, c1, r2, c2) = range;
+        let r1 = if header { r1 + 1 } else { r1 };
+        if keys.is_empty() { return Err("Add at least one sort key".into()) }
+        if keys.iter().any(|k| k.column < c1 || k.column > c2) { return Err("A sort key is outside the range".into()) }
+        if r2 <= r1 { return Ok(()) }
+        let m = self.model.get_model();
+        let mut rows: Vec<(Vec<CellValue>, RowData)> = self.read_rows(sheet, (r1, c1, r2, c2)).into_iter()
+            .map(|row| (keys.iter().map(|k| m.get_cell_value_by_index(sheet, row.from, k.column).unwrap_or(CellValue::None)).collect(), row))
+            .collect();
+        rows.sort_by(|a, b| keys.iter().enumerate().map(|(i, k)| compare(&a.0[i], &b.0[i], k.desc)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
+        let rows: Vec<RowData> = rows.into_iter().map(|r| r.1).collect();
+        self.write_rows(sheet, r1, c1, &rows)
+    }
+
+    /// 分列: split column `column` of rows r1..=r2 into the columns from
+    /// `column` on; returns the most fields any row produced.
+    pub fn text_to_columns(&mut self, sheet: u32, column: i32, (r1, r2): (i32, i32), split: &Split) -> Result<usize, String> {
+        let rows: Vec<(i32, Vec<String>)> = (r1..=r2).filter_map(|r| {
+            let content = self.model.get_cell_content(sheet, r, column).ok()?;
+            (!content.is_empty() && !content.starts_with('=')).then(|| (r, split_text(&content, split)))
+        }).collect();
+        let widest = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
+        if widest as i32 + column - 1 > 16_384 { return Err("The split fields run past the last column".into()) }
+        self.model.pause_evaluation();
+        for (r, fields) in &rows {
+            for (j, v) in fields.iter().enumerate() {
+                self.model.set_user_input(sheet, *r, column + j as i32, &crate::csv::cell_input(v))?;
+            }
+        }
+        self.model.resume_evaluation();
+        self.model.evaluate();
+        Ok(widest)
+    }
+
+    /// 删除重复项: keep the first row of each distinct key (the displayed
+    /// values of `columns`, case-insensitive) and close the gaps inside the
+    /// rectangle; the freed bottom rows are emptied. Returns (removed, kept).
+    pub fn remove_duplicates(&mut self, sheet: u32, range: (i32, i32, i32, i32), columns: &[i32], header: bool) -> Result<(usize, usize), String> {
+        let (r1, c1, r2, c2) = range;
+        let r1 = if header { r1 + 1 } else { r1 };
+        if columns.is_empty() { return Err("Choose at least one column".into()) }
+        if columns.iter().any(|&c| c < c1 || c > c2) { return Err("A column is outside the range".into()) }
+        if r2 < r1 { return Ok((0, 0)) }
+        let mut seen = std::collections::HashSet::new();
+        let rows = self.read_rows(sheet, (r1, c1, r2, c2));
+        let total = rows.len();
+        let kept: Vec<RowData> = rows.into_iter().filter(|row| {
+            let key: Vec<String> = columns.iter().map(|&c| self.model.get_formatted_cell_value(sheet, row.from, c).unwrap_or_default().to_lowercase()).collect();
+            seen.insert(key)
+        }).collect();
+        let removed = total - kept.len();
+        if removed == 0 { return Ok((0, kept.len())) }
+        self.write_rows(sheet, r1, c1, &kept)?;
+        let area = crate::calc::expressions::types::Area { sheet, row: r1 + kept.len() as i32, column: c1, width: c2 - c1 + 1, height: removed as i32 };
+        self.model.range_clear_contents(&area)?;
+        self.model.evaluate();
+        Ok((removed, kept.len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::WorkbookHistory;
+    use pureoffice_opc::FileKind;
+
+    fn cell(w: &Workbook, r: i32, c: i32) -> String { w.model.get_formatted_cell_value(0, r, c).unwrap() }
+
+    fn table() -> Workbook {
+        let mut w = Workbook::new("tools");
+        w.fill(0, &[
+            vec!["城市".into(), "销量".into(), "季度".into()],
+            vec!["上海".into(), "5".into(), "Q2".into()],
+            vec!["北京".into(), "7".into(), "Q1".into()],
+            vec!["上海".into(), "3".into(), "Q1".into()],
+            vec!["北京".into(), "7".into(), "Q1".into()],
+        ]).unwrap();
+        w
+    }
+
+    #[test]
+    fn multi_key_sort_keeps_header_moves_styles_and_rebases_formulas() {
+        let mut w = table();
+        w.model.set_user_input(0, 2, 4, "=B2*2").unwrap();
+        w.model.update_range_style(&crate::calc::expressions::types::Area { sheet: 0, row: 4, column: 1, width: 1, height: 1 }, "font.b", "true").unwrap();
+        w.model.evaluate();
+        w.select((3, 3), (3, 3));
+        let mut history = WorkbookHistory::new(&w);
+        w.sort_by_keys(0, (1, 1, 5, 4), &[SortKey { column: 1, desc: false }, SortKey { column: 2, desc: true }], true).unwrap();
+        assert!(history.record(&w));
+        assert_eq!(cell(&w, 1, 1), "城市");
+        let order: Vec<_> = (2..=5).map(|r| (cell(&w, r, 1), cell(&w, r, 2))).collect();
+        assert_eq!(order, [("上海", "5"), ("上海", "3"), ("北京", "7"), ("北京", "7")].map(|(a, b)| (a.to_string(), b.to_string())));
+        // The bold 上海/3 row kept its style; the formula follows its row.
+        assert!(w.model.get_cell_style(0, 3, 1).unwrap().font.b);
+        assert!(!w.model.get_cell_style(0, 4, 1).unwrap().font.b);
+        assert_eq!(w.model.get_cell_content(0, 2, 4).unwrap(), "=B2*2");
+        assert_eq!(cell(&w, 2, 4), "10");
+        w.sort_by_keys(0, (1, 1, 5, 4), &[SortKey { column: 2, desc: false }], true).unwrap();
+        assert_eq!(w.model.get_cell_content(0, 3, 4).unwrap(), "=B3*2");
+        assert_eq!(cell(&w, 3, 4), "10");
+        assert!(w.model.get_cell_style(0, 2, 1).unwrap().font.b);
+        assert_eq!(w.selection(), (3, 3, 3, 3));
+        assert!(history.record(&w));
+        assert!(history.undo(&mut w).unwrap());
+        assert!(history.undo(&mut w).unwrap());
+        assert_eq!((cell(&w, 3, 1), cell(&w, 3, 2)), ("北京".into(), "7".into()));
+        assert!(w.model.get_cell_style(0, 4, 1).unwrap().font.b);
+        let back = Workbook::open(&w.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "tools").unwrap();
+        assert_eq!(cell(&back, 3, 1), "北京");
+        assert!(w.sort_by_keys(0, (1, 1, 5, 3), &[SortKey { column: 9, desc: false }], true).is_err());
+    }
+
+    #[test]
+    fn delimited_and_fixed_width_splits() {
+        let d = |s: &str, merge| split_text(s, &Split::Delimited { chars: vec![',', ' '], merge });
+        assert_eq!(d("a,b,,c", false), vec!["a", "b", "", "c"]);
+        assert_eq!(d("a,  b", true), vec!["a", "b"]);
+        assert_eq!(d("\"x, y\",\"q\"\"t\"", false), vec!["x, y", "q\"t"]);
+        assert_eq!(split_text("2024年06月", &Split::Fixed(vec![4, 5, 7])), vec!["2024", "年", "06", "月"]);
+        assert_eq!(split_text("ab", &Split::Fixed(vec![4])), vec!["ab", ""]);
+    }
+
+    #[test]
+    fn text_to_columns_writes_fields_as_typed_values_in_one_step() {
+        let mut w = Workbook::new("split");
+        w.model.set_user_input(0, 1, 1, "张三,001,12").unwrap();
+        w.model.set_user_input(0, 2, 1, "李四,002").unwrap();
+        w.model.set_user_input(0, 3, 1, "=1+1").unwrap();
+        let mut history = WorkbookHistory::new(&w);
+        let n = w.text_to_columns(0, 1, (1, 3), &Split::Delimited { chars: vec![','], merge: false }).unwrap();
+        assert!(history.record(&w));
+        assert_eq!(n, 3);
+        assert_eq!((cell(&w, 1, 1), cell(&w, 1, 2), cell(&w, 1, 3)), ("张三".into(), "001".into(), "12".into()));
+        assert_eq!(cell(&w, 2, 2), "002");
+        assert_eq!(w.model.get_cell_content(0, 3, 1).unwrap(), "=1+1");
+        assert!(history.undo(&mut w).unwrap());
+        assert_eq!(cell(&w, 1, 1), "张三,001,12");
+        assert_eq!(cell(&w, 1, 2), "");
+    }
+
+    #[test]
+    fn remove_duplicates_keeps_first_rows_and_clears_the_tail() {
+        let mut w = table();
+        let mut history = WorkbookHistory::new(&w);
+        assert_eq!(w.remove_duplicates(0, (1, 1, 5, 3), &[1, 2, 3], true).unwrap(), (1, 3));
+        assert!(history.record(&w));
+        assert_eq!((2..=4).map(|r| cell(&w, r, 1)).collect::<Vec<_>>(), vec!["上海", "北京", "上海"]);
+        assert_eq!(cell(&w, 5, 1), "");
+        assert_eq!(w.remove_duplicates(0, (1, 1, 5, 3), &[1], true).unwrap(), (1, 3));
+        assert_eq!(cell(&w, 4, 1), "");
+        assert!(history.undo(&mut w).unwrap());
+        assert_eq!(cell(&w, 5, 1), "北京");
+        assert_eq!(w.remove_duplicates(0, (1, 1, 5, 3), &[2], false).unwrap(), (1, 4));
+    }
+}

@@ -6,6 +6,7 @@
 mod analysis;
 pub mod autofilter;
 pub mod charts;
+pub mod comments;
 pub mod csv;
 mod compatibility;
 mod date_system;
@@ -13,9 +14,12 @@ pub mod history;
 pub mod names;
 mod xls_rules;
 mod legacy;
+pub mod links;
 pub mod pagesetup;
 pub mod pivot;
 mod preserve;
+mod sheets;
+pub mod tools;
 mod validation;
 mod data_validation;
 pub mod xls;
@@ -25,6 +29,8 @@ mod xls_styles;
 
 pub use autofilter::{AutoFilter, Cmp, FilterCol};
 pub use charts::{ChartAnchor, ChartMarker, ChartObject, ChartRect};
+pub use comments::CellComment;
+pub use tools::{SortKey, Split};
 pub use data_validation::{DataValidation, DvErrorStyle, DvKind, DvOperator, time_serial_input};
 pub use ironcalc::base::UserModel;
 pub use pagesetup::PageSetup;
@@ -102,6 +108,12 @@ pub struct Workbook {
     pub validation_dirty: HashSet<String>,
     pub charts: Vec<ChartObject>,
     pub pivots: Vec<pivot::Pivot>,
+    /// Cell notes keyed by sheet name (IronCalc writes none).
+    pub comments: HashMap<String, Vec<CellComment>>,
+    /// Sheets whose comments and VML parts are rewritten on save.
+    pub comments_dirty: HashSet<String>,
+    /// Sheets with threaded comments: their notes stay read-only.
+    pub comments_locked: HashSet<String>,
     /// Opened from a 1904 workbook and converted to the 1900 date system;
     /// the next save says so (cleared by the view once saved).
     pub date1904_converted: bool,
@@ -110,7 +122,7 @@ pub struct Workbook {
 impl Workbook {
     pub fn new(name: &str) -> Workbook {
         let model = UserModel::new_empty(Box::leak(name.to_string().into_boxed_str()), LOCALE, TZ, LANG).expect("empty workbook");
-        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new(), validations: HashMap::new(), validation_dirty: HashSet::new(), charts: vec![], pivots: vec![], date1904_converted: false }
+        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new(), validations: HashMap::new(), validation_dirty: HashSet::new(), charts: vec![], pivots: vec![], comments: HashMap::new(), comments_dirty: HashSet::new(), comments_locked: HashSet::new(), date1904_converted: false }
     }
 
     /// Open `bytes` as `kind` (from [`pureoffice_opc::sniff`]).
@@ -155,7 +167,8 @@ impl Workbook {
                 }
                 let charts = charts::read(&pkg);
                 let pivots = pivot::read(&pkg,&model);
-                let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), validations, validation_dirty: HashSet::new(), charts, pivots, date1904_converted: date1904 };
+                let (comments, comments_locked) = comments::read(&pkg);
+                let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), validations, validation_dirty: HashSet::new(), charts, pivots, comments, comments_dirty: HashSet::new(), comments_locked, date1904_converted: date1904 };
                 if date1904 {
                     date_system::shift_dates(&mut workbook);
                 }
@@ -198,9 +211,11 @@ impl Workbook {
                 };
                 autofilter::apply(&mut pkg, self);
                 pagesetup::apply(&mut pkg, self);
+                sheets::apply(&mut pkg, self);
                 data_validation::apply(&mut pkg, self);
                 charts::apply(&mut pkg, self)?;
                 pivot::apply(&mut pkg, self);
+                comments::apply(&mut pkg, self)?;
                 preserve::write_border_styles(&mut pkg, &self.model.get_model().workbook)?;
                 preserve::write_cf_styles(&mut pkg, &self.model.get_model().workbook)?;
                 preserve::write_print_name_unions(&mut pkg, &self.model.get_model().workbook)?;
@@ -281,6 +296,7 @@ impl Workbook {
         if let Some(print) = self.print.remove(&old_name) { self.print.insert(new_name.to_string(), print); }
         if self.print_dirty.remove(&old_name) { self.print_dirty.insert(new_name.to_string()); }
         if let Some(validations) = self.validations.remove(&old_name) { self.validations.insert(new_name.to_string(), validations); }
+        self.comments_renamed(&old_name, new_name);
         // Saving matches preserved sheet XML by name: the renamed sheet's rules
         // are written from the model, and a sheet that later takes the old
         // name must not inherit the original rules.
@@ -316,6 +332,9 @@ impl Workbook {
         self.print_dirty.remove(&name);
         self.validations.remove(&name);
         self.validation_dirty.insert(name.clone());
+        self.comments.remove(&name);
+        self.comments_locked.remove(&name);
+        self.comments_dirty.insert(name.clone());
         self.charts.retain(|chart| chart.sheet != name);
         self.pivots.retain(|pivot| pivot.spec.source != name && pivot.spec.target != name);
         Ok(())

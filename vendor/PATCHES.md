@@ -14,6 +14,10 @@
 
 `src/model.rs` 增加公开的 `Model::evaluate_formula_at`，`src/user_model/common.rs` 增加同名转发：把为锚点单元格书写的英文公式放到另一个单元格的上下文里求值，相对引用随单元格偏移，ROW()/COLUMN() 返回该单元格，不写入任何单元格（复用条件格式已有的 `parse_internal_formula` 与 `evaluate_node_in_context`）。单格区域取其值，多格区域为 #VALUE!，数组取左上角，错误以文本返回。数据验证用它在被验证单元格的上下文里计算自定义公式、界限和文本长度。测试：`src/test/test_evaluate_formula_at.rs`，以及 `crates/sheet/src/data_validation.rs` 的验证测试。
 
+## IronCalc 函数目录
+
+`src/lib.rs` 增加公开的 `function_names(language_id)`：按 IronCalc 函数目录顺序返回所有内建函数在该语言下的名称（复用私有 `Function::into_iter` 与 `to_localized_name`），供表格「插入函数」对话框搜索。只读，不改变解析或求值。测试 `test::test_function_names` 校验名称唯一且包含常用函数。
+
 ## XLS 日期格式与 WEEKNUM 子集
 
 `crates/sheet/src/xls.rs` 不再把 `m/d/yyyy`、`m/d/yy` 折叠到 built-in 14，而以自定义 FORMAT/XF 保留原串；`yyyy-mm-dd` 同样经自定义格式写出。回归审计原始 FORMAT ID 与 XF 引用，并覆盖 XLS 重开及再存 XLSX。此处只记录这些明确格式，不外推为所有格式保真。

@@ -459,6 +459,10 @@ impl DocxWriter<'_> {
             out.push_str(" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" mc:Ignorable=\"w14\"");
         }
         out.push('>');
+        // 页面颜色: CT_Document puts w:background before w:body.
+        if let Some(c) = self.opts.page.and_then(|p| p.page_color) {
+            write!(out, "<w:background w:color=\"{:06X}\"/>", c & 0xFF_FFFF).unwrap();
+        }
         out.push_str("<w:body>");
         // A TOC field over zero headings renders as an empty 目录 in Word.
         if self.opts.toc && has_heading(&doc.blocks) {
@@ -1757,6 +1761,8 @@ fn settings_xml(page: &crate::page::PageSetup, tracking: &TrackSettings) -> Stri
     // CT_Settings orders trackRevisions before defaultTabStop, evenAndOddHeaders
     // before drawing-grid settings, and docVars after compat.
     let eo = if page.even_odd { "<w:evenAndOddHeaders/>" } else { "" };
+    // Word only paints w:background with displayBackgroundShape (after zoom).
+    let bg = if page.page_color.is_some() { "<w:displayBackgroundShape/>" } else { "" };
     let track = if tracking.enabled { "<w:trackRevisions/>" } else { "" };
     let default_author = TrackSettings::default().author;
     let nondefault_tracking = tracking != &TrackSettings::default();
@@ -1766,6 +1772,7 @@ fn settings_xml(page: &crate::page::PageSetup, tracking: &TrackSettings) -> Stri
         format!("<w:docVars><w:docVar w:name=\"PureOffice.RevisionAuthor\" w:val=\"{}\"/></w:docVars>", xml_attr(&tracking.author))
     } else { String::new() };
     let settings = SETTINGS
+        .replace("<w:bordersDoNotSurroundHeader/>", &format!("{bg}<w:bordersDoNotSurroundHeader/>"))
         .replace("<w:defaultTabStop", &format!("{track}<w:defaultTabStop"))
         .replace("<w:drawingGridVerticalSpacing", &format!("{eo}<w:drawingGridVerticalSpacing"))
         .replace("<w:compat>", &format!("{update_before_compat}<w:compat>"))
@@ -2352,6 +2359,36 @@ mod tests {
         let out = export(&doc, &Options { library_root: Some(std::path::Path::new("/nonexistent")), ..Default::default() });
         assert_eq!(out.missing, 1);
         assert!(!out.warnings.is_empty());
+    }
+
+    #[test]
+    fn page_color_and_paragraph_shading_round_trip() {
+        let mut page = PageSetup { page_color: Some(0xFFF2CC), ..Default::default() };
+        let mut doc = Document { blocks: vec![Block::text("shaded"), Block::text("plain")], ..Default::default() };
+        doc.blocks[0].bg = Some(ColorName("light-blue".into()));
+        doc.blocks[0].para.absolute_line_spacing = Some(crate::model::AbsoluteLineSpacing::AtLeast(360));
+        for _ in 0..2 {
+            let bytes = export(&doc, &Options { page: Some(&page), ..Default::default() }).bytes;
+            let pkg = pureoffice_opc::Package::read(&bytes).unwrap();
+            let main = pkg.text("word/document.xml").unwrap();
+            assert!(main.contains("<w:background w:color=\"FFF2CC\"/><w:body>"), "{main}");
+            assert!(pkg.text("word/settings.xml").unwrap().contains("<w:zoom w:percent=\"100\"/><w:displayBackgroundShape/>"));
+            let out = import(&bytes, &ImportOptions::default()).unwrap();
+            assert_eq!(out.page.page_color, Some(0xFFF2CC));
+            assert_eq!(out.doc.blocks[0].bg, Some(ColorName("light-blue".into())));
+            assert_eq!(out.doc.blocks[0].para.absolute_line_spacing, Some(crate::model::AbsoluteLineSpacing::AtLeast(360)));
+            assert!(out.doc.blocks[1].bg.is_none());
+            (doc, page) = (out.doc, out.page);
+        }
+        page.page_color = None;
+        let bytes = export(&doc, &Options { page: Some(&page), ..Default::default() }).bytes;
+        let pkg = pureoffice_opc::Package::read(&bytes).unwrap();
+        assert!(!pkg.text("word/document.xml").unwrap().contains("w:background"));
+        assert!(!pkg.text("word/settings.xml").unwrap().contains("displayBackgroundShape"));
+        assert_eq!(import(&bytes, &ImportOptions::default()).unwrap().page.page_color, None);
+        let json = serde_json::to_string(&PageSetup { page_color: Some(0x123456), ..Default::default() }).unwrap();
+        assert_eq!(serde_json::from_str::<PageSetup>(&json).unwrap().page_color, Some(0x123456));
+        assert!(!serde_json::to_string(&PageSetup::default()).unwrap().contains("page_color"));
     }
 
     #[test]

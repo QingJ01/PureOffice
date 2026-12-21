@@ -34,6 +34,7 @@ src/pdfview/  PDF 阅读         ← crates/pdf：hayro 渲染
 src/mdview/   Markdown         ← editor::Editor（下文的块编辑器）+ core::markdown
 src/export_pdf.rs  表格、演示 → core::pdf 绘制指令 → Quartz（macOS）/ krilla（其他平台）
 crates/opc/   OPC 包、sniff 格式识别、cfb_read 容错复合文档读取（所有引擎共用）
+src/spell/    拼写检查的波浪线、右键建议、拼写检查对话框 ← crates/spell：分词、内置词表、用户词典（macOS 先问 NSSpellChecker），见 docs/spell.md
 ```
 
 Writer 自身的修订跟踪在无 GPUI 的 `crates/core` 编辑内核中实现；目前只为正文段落和单个表格单元格的文字插入／删除建模，并保留插入／删除标记供审阅、撤销和重做。段落／跨段结构、多行结构粘贴、对象、格式及页眉页脚修改不建模，跟踪开启时由编辑入口拒绝并提示；这不是对所有外来修订类型的完整支持。DOCX 用 `w:trackRevisions` 和 `w:docVars` 中的 `PureOffice.RevisionAuthor` 保存本地设置，缺少该变量时使用本地默认作者；外来修订的作者不会覆盖本地设置。核心和格式往返有自动化覆盖；本批 macOS 原生主流程已验收，真实 IME composition、单行粘贴和外部办公软件互操作未测。

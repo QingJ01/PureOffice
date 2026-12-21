@@ -1610,6 +1610,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     doc.tracking.enabled = track_revisions(&settings_xml);
     doc.tracking.author = revision_author(&settings_xml).unwrap_or_else(|| TrackSettings::default().author);
     page.even_odd = imp.even_odd;
+    page.page_color = document.iter().find_map(Node::el).and_then(|root| root.el("w:background")).and_then(|bg| bg.attr("w:color"))
+        .filter(|c| c.len() == 6).and_then(|c| u32::from_str_radix(c, 16).ok());
     let extra_sections = std::mem::take(&mut imp.extra_sections);
     doc.comments = std::mem::take(&mut imp.comments).into_values().collect();
     doc.comments.sort_by_key(|c| c.id.parse::<u32>().unwrap_or(u32::MAX));

@@ -10,6 +10,7 @@ mod comment; // M2-comment (writer-dialogs): 批注 rail + 题注 wiring
 mod review;
 pub mod dialogs;
 mod docview;
+mod format;
 pub(crate) mod equations;
 pub(crate) mod images; // M4-equation (task-19): KaTeX geometry + paint
 mod hf;
@@ -259,6 +260,8 @@ pub struct WriterView {
     brush: Option<crate::model::Marks>,
     /// 双击格式刷 (M9): locked — keeps applying to selections until Esc.
     brush_sticky: bool,
+    /// The last font color / highlight / 底纹 the split buttons reapply.
+    pub(crate) fmt: format::FormatState,
     /// 写作区 right-click menu: where it opened.
     text_menu: Option<Point<Pixels>>,
     /// 图片 right-click menu: where it opened (the image is `block_sel`).
@@ -1484,19 +1487,6 @@ impl WriterView {
         self.changed(cx);
     }
 
-    /// 高亮: cycles 无 → 黄 → 无 (Ribbon A 高亮笔).
-    pub fn toggle_highlight(&mut self, cx: &mut Context<Self>) {
-        self.core.apply_marks(|m| {
-            if m.bg_color.is_some() {
-                m.bg_color = None;
-            } else {
-                m.bg_color = Some(crate::model::ColorName("light-yellow".into()));
-            }
-        });
-        self.core.dirty = false;
-        self.changed(cx);
-    }
-
     /// 分隔线 (Ribbon 插入 › 分隔线).
     pub fn insert_divider(&mut self, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
@@ -1806,9 +1796,10 @@ impl WriterView {
         self.changed(cx);
     }
 
-    /// 清除格式: drop run formatting (keeps 批注 anchors and inline objects).
+    /// 清除格式: drop run formatting (keeps 批注 anchors and inline objects);
+    /// with a bare caret, of the caret's whole paragraph.
     pub fn clear_format(&mut self, cx: &mut Context<Self>) {
-        self.core.apply_marks(|m| {
+        let clear = |m: &mut crate::model::Marks| {
             m.bold = false;
             m.italic = false;
             m.underline = false;
@@ -1820,7 +1811,13 @@ impl WriterView {
             m.font = None;
             m.color_hex = None;
             m.vert = None;
-        });
+        };
+        if self.core.sel.is_collapsed() {
+            self.core.pending_marks = None;
+            self.core.apply_marks_to_blocks(&[self.core.sel.head.block], clear);
+        } else {
+            self.core.apply_marks(clear);
+        }
         self.core.dirty = false;
         self.changed(cx);
     }

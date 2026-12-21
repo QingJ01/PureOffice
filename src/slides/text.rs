@@ -33,6 +33,14 @@ fn wrap(spans:&[Span],w:f32)->Vec<Vec<Span>> {
     out
 }
 
+/// A run as a PDF span: 上标 / 下标 draw smaller (the span has no baseline
+/// shift), 突出显示 is the span background.
+fn span(r:&pureoffice_slides::Run,p:&pureoffice_slides::Para,t:&TextBody)->Span {
+    let rgba=|c:u32|Rgba {r:(c>>16) as u8,g:(c>>8) as u8,b:c as u8,a:1.};
+    let size=(r.size.unwrap_or(p.def_size)*t.scale.max(0.3)*if r.baseline!=0 {0.65} else {1.}).clamp(1.,512.);
+    Span {text:r.text.replace('\u{b}',"\n"),font:r.font.clone().unwrap_or_default(),size,bold:r.bold,italic:r.italic,underline:r.underline||r.link.is_some(),strike:r.strike,color:rgba(if r.link.is_some()&&r.color.is_none() {0x0563C1} else {r.color.unwrap_or(t.color)}),bg:r.highlight.map(rgba)}
+}
+
 #[allow(dead_code)]
 pub fn items(t:&TextBody,x:f32,y:f32,w:f32,h:f32) -> Vec<Item> {
     items_with_insets(t,x,y,w,h,DEFAULT_INSETS)
@@ -46,16 +54,19 @@ pub fn lines(t:&TextBody,x:f32,y:f32,w:f32,h:f32) -> Vec<Item> {
 pub fn lines_with_insets(t:&TextBody,x:f32,y:f32,w:f32,h:f32,insets:[f32;4])->Vec<Item>{
     let [left,top,right,bottom]=insets;
     let mut lines=Vec::new();let mut cy=0.;
-    for p in &t.paras {
+    for (pi,p) in t.paras.iter().enumerate() {
         let size=(p.def_size*t.scale.max(0.3)).clamp(1.,512.);
-        let mut spans=p.runs.iter().map(|r| {let color=r.color.unwrap_or(t.color);Span {text:r.text.replace('\u{b}',"\n"),font:r.font.clone().unwrap_or_default(),size:(r.size.unwrap_or(p.def_size)*t.scale.max(0.3)).clamp(1.,512.),bold:r.bold,italic:r.italic,underline:r.underline,strike:false,color:Rgba {r:(color>>16) as u8,g:(color>>8) as u8,b:color as u8,a:1.},bg:None}}).collect::<Vec<_>>();
-        if p.bullet&&let Some(first)=spans.first_mut() {first.text=format!("•  {}",first.text);}
+        let mut spans=p.runs.iter().map(|r|span(r,p,t)).collect::<Vec<_>>();
+        // An empty paragraph shows no bullet (the canvas does the same).
+        if let Some(m)=t.marker(pi).filter(|_|p.runs.iter().any(|r|!r.text.is_empty()))&&let Some(first)=spans.first_mut() {first.text=format!("{m}  {}",first.text);}
         let indent=p.level as f32*27.;let room=(w-left-right-indent).max(1.);
         let align=match p.align {Align::Center=>PdfAlign::Center,Align::Right=>PdfAlign::Right,_=>PdfAlign::Left};
+        cy+=p.space_before.unwrap_or(0.);
         for spans in wrap(&spans,room) {
-            let height=spans.iter().map(|s|s.size).fold(if spans.is_empty() {size}else{0.},f32::max)*1.2;
+            let height=spans.iter().map(|s|s.size).fold(if spans.is_empty() {size}else{0.},f32::max)*1.2*p.line_spacing.unwrap_or(1.).clamp(0.5,10.);
             lines.push((cy,Item::Text {x:x+left+indent,y:0.,w:room,align,line:height,spans}));cy+=height;
         }
+        cy+=p.space_after.unwrap_or(0.);
     }
     let off=top+match t.anchor {Anchor::Top=>0.,Anchor::Middle=>((h-top-bottom-cy)/2.).max(0.),Anchor::Bottom=>(h-top-bottom-cy).max(0.)};
     lines.into_iter().map(|(dy,mut item)| {if let Item::Text {y:ty,..}=&mut item {*ty=y+off+dy;}item}).collect()
@@ -77,11 +88,11 @@ pub fn table_preview(t:&TextBody,w:f32,h:f32,scale:f32)->Option<Layer> {preview_
 
 pub fn table_items(t:&TextBody,x:f32,y:f32,w:f32,h:f32)->Vec<Item> {
     let mut lines=vec![];let mut cy=0.;
-    for p in &t.paras {
+    for (pi,p) in t.paras.iter().enumerate() {
         let indent=p.level as f32*27.;let room=(w-14.4-indent).max(1.);let align=match p.align {Align::Center=>PdfAlign::Center,Align::Right=>PdfAlign::Right,_=>PdfAlign::Left};let base=(p.def_size*t.scale.max(0.3)).clamp(1.,512.);let mut row:Vec<Span>=vec![];let mut width=0.;let mut height=base*1.2;
         let flush=|row:&mut Vec<Span>,height:f32,cy:&mut f32,lines:&mut Vec<(f32,Item)>| {lines.push((*cy,Item::Text {x:x+7.2+indent,y:0.,w:room,align,line:height,spans:std::mem::take(row)}));*cy+=height;};
         for (ri,r) in p.runs.iter().enumerate() {
-            let color=r.color.unwrap_or(t.color);let template=Span {text:String::new(),font:r.font.clone().unwrap_or_default(),size:(r.size.unwrap_or(p.def_size)*t.scale.max(0.3)).clamp(1.,512.),bold:r.bold,italic:r.italic,underline:r.underline,strike:false,color:Rgba {r:(color>>16) as u8,g:(color>>8) as u8,b:color as u8,a:1.},bg:None};let text=if ri==0&&p.bullet {format!("•  {}",r.text)} else {r.text.clone()};
+            let template=Span {text:String::new(),..span(r,p,t)};let text=if ri==0&&p.bullet&&p.runs.iter().any(|r|!r.text.is_empty()) {format!("{}  {}",t.marker(pi).unwrap_or_default(),r.text)} else {r.text.clone()};
             for word in text.split_word_bounds() {
                 let mut span=template.clone();span.text=word.into();let adv=pdf::text_width(&[span.clone()]);
                 if word.contains('\n')||word.contains('\u{b}') {flush(&mut row,height,&mut cy,&mut lines);width=0.;height=base*1.2;continue;}
@@ -131,6 +142,13 @@ mod tests {
         let mut out=vec![];for item in items {match item {Item::Text {spans,..}=>out.push(spans.clone()),Item::Clip {items,..}|Item::Transform {items,..}=>out.extend(rows(items)),_=>{}}}out
     }
     fn labels(items:&[Item])->Vec<String> {rows(items).iter().map(|r|r.iter().map(|s|s.text.as_str()).collect()).collect()}
+    #[test]
+    fn empty_bullet_paragraphs_draw_no_marker() {
+        use pureoffice_slides::{Para,Run};
+        let p=|t:&str|Para {def_size:18.,bullet:true,runs:vec![Run {text:t.into(),..Default::default()}],..Default::default()};
+        let text=TextBody {scale:1.,paras:vec![p(""),p("item")],..Default::default()};
+        assert_eq!(labels(&lines(&text,0.,0.,200.,100.)),["","•  item"],"the thumbnail and PDF match the canvas");
+    }
     #[test]
     fn explicit_insets_keep_mixed_runs_rotation_and_text_shadow() {
         use pureoffice_slides::{Para,Run,Shape,ShadowSpec};

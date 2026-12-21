@@ -11,7 +11,7 @@ impl Presentation {
         Some(layout.clone())
     }
 
-    fn inherited_parts(&self,ix:usize)->Vec<String> {
+    pub(crate) fn inherited_parts(&self,ix:usize)->Vec<String> {
         let Some(s)=self.slides.get(ix) else {return vec![];};let layout=s.layout.clone();let master=layout.as_deref().and_then(|l|self.master_of(l));master.into_iter().chain(layout).collect()
     }
     pub fn inherited_shapes(&self,ix:usize)->Vec<Shape> {

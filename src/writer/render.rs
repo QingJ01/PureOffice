@@ -930,7 +930,9 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
     let setup = &page.setup;
     let (page_w, page_h) = setup.size_px();
     let m = setup.margins;
-    let mut sheet = div().relative().flex_none().w(px(page_w * zoom)).h(px(page_h * zoom)).bg(white()).shadow(theme::shadow_panel());
+    // 页面颜色 is document-wide (the document setup, not the section's).
+    let paper: Hsla = view.page_setup().page_color.map(|c| rgb(c).into()).unwrap_or(white());
+    let mut sheet = div().relative().flex_none().w(px(page_w * zoom)).h(px(page_h * zoom)).bg(paper).shadow(theme::shadow_panel());
 
     for (section_ix, section_id) in page.section_ends.iter().copied().enumerate() {
         sheet = sheet.child(
@@ -974,6 +976,10 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
         if placed.atomic {
             col = col.child(paint_atomic(view, block, placed, page.content_w, zoom, cx));
         } else {
+            // 底纹 (`w:pPr/w:shd`): the swatch color the DOCX writer uses.
+            if let Some(bg) = block.bg.as_ref().filter(|_| block.kind.has_text()).and_then(|n| theme::bg_swatch(&n.0)) {
+                col = col.bg(bg);
+            }
             let mut row = div().flex().items_start().w_full();
             if let Some(marker) = &placed.marker {
                 row = row.child(

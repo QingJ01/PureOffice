@@ -541,6 +541,7 @@ fn push_run(out: &mut Vec<Run>, text: &str, props: &Props) {
         underline: props.underline.unwrap_or(false),
         color: props.color,
         font: props.font.clone(),
+        ..Default::default()
     });
 }
 
@@ -608,6 +609,7 @@ fn text_body(node: &Node, graphic: &Props, styles: &Styles, warnings: &mut Vec<S
             bullet: false,
             def_size: props.size.unwrap_or(18.),
             inherited: None,
+            ..Default::default()
         });
     }
     body

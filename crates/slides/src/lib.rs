@@ -65,6 +65,17 @@ pub struct Run {
     pub color: Option<Rgb>,
     /// Typeface (a:latin / a:ea); None = the theme font.
     pub font: Option<String>,
+    /// 删除线 (`strike="sngStrike"`).
+    pub strike: bool,
+    /// 上标 / 下标 in thousandths of a percent (`baseline`: 30000 / -25000).
+    pub baseline: i32,
+    /// 突出显示 (`a:highlight`).
+    pub highlight: Option<Rgb>,
+    /// 超链接: (relationship id, URL); the slide's rels hold the target.
+    pub link: Option<(String, String)>,
+    /// `a:fld/@type` (slidenum, datetime1, …): `text` is the shown value,
+    /// which [`Presentation::refresh_fields`] keeps current for slidenum.
+    pub field: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -73,6 +84,13 @@ pub struct Para {
     pub align: Align,
     pub level: u8,
     pub bullet: bool,
+    /// With `bullet`: an automatic number (`a:buAutoNum type="arabicPeriod"`).
+    pub numbered: bool,
+    /// 行距 as a multiple (`a:lnSpc/a:spcPct`); None = inherited (single).
+    pub line_spacing: Option<f32>,
+    /// 段前 / 段后 in points (`a:spcBef` / `a:spcAft` `spcPts`).
+    pub space_before: Option<f32>,
+    pub space_after: Option<f32>,
     /// Inherited size in points (layout / master text styles).
     pub def_size: f32,
     /// Placeholder text: what it inherits at its level. Only what differs is
@@ -136,6 +154,21 @@ pub struct TextBody {
 impl TextBody {
     pub fn plain(&self) -> String {
         self.paras.iter().map(|p| p.text()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The marker drawn before paragraph `i`: "•", or "3." for the third
+    /// numbered paragraph in a run at its level (deeper levels don't break it).
+    pub fn marker(&self, i: usize) -> Option<String> {
+        let p = self.paras.get(i)?;
+        if !p.bullet { return None; }
+        if !p.numbered { return Some("•".into()); }
+        let mut n = 1;
+        for q in self.paras[..i].iter().rev() {
+            if q.level > p.level { continue; }
+            if q.level < p.level || !(q.bullet && q.numbered) { break; }
+            n += 1;
+        }
+        Some(format!("{n}."))
     }
 }
 
@@ -437,6 +470,23 @@ impl Shape {
         for (i,key) in ["l","t","r","b"].iter().enumerate() {crop[i]=rect.attr(key).unwrap_or("0").parse::<f32>().ok()?/100000.;if !crop[i].is_finite()||!(0. ..=1.).contains(&crop[i]) {return None;}}
         (crop[0]+crop[2]<1.&&crop[1]+crop[3]<1.).then_some(crop)
     }
+
+    /// 裁剪: sets (or with None removes) the picture's `a:srcRect`, as fractions
+    /// [left, top, right, bottom] of the full image.
+    pub fn set_picture_crop(&mut self,crop:Option<[f32;4]>)->Result<(),String> {
+        if self.kind!=Kind::Picture {return Err("not a picture".into());}
+        if let Some(c)=crop&&(c.iter().any(|v|!v.is_finite()||*v<0.)||c[0]+c[2]>=0.99||c[1]+c[3]>=0.99) {return Err("crop leaves no picture".into());}
+        if self.raw.is_empty() {self.raw=shape_xml(self);}
+        let root=parse(&self.raw).ok_or("picture XML is damaged")?;
+        let fill=root.find("blipFill").ok_or("picture has no blipFill")?;
+        let base=root.span.0;
+        let rect=crop.filter(|c|c.iter().any(|v|*v>0.)).map(|c|{let [l,t,r,b]=c.map(|v|(v*100_000.).round() as i64);format!(r#"<a:srcRect l="{l}" t="{t}" r="{r}" b="{b}"/>"#)}).unwrap_or_default();
+        let mut raw=self.raw.clone();
+        if let Some(old)=fill.el("srcRect") {raw.replace_range(old.span.0-base..old.span.1-base,&rect);}
+        else if let Some(blip)=fill.el("blip") {raw.insert_str(blip.span.1-base,&rect);}
+        else {return Err("picture has no blip".into());}
+        self.raw=raw;self.dirty=true;Ok(())
+    }
 }
 
 /// 切换效果: how the next slide enters in 放映.
@@ -447,6 +497,19 @@ pub enum TransitionKind {
     Fade,
     Wipe,
     Push,
+    /// 切出 `p:cut`: no motion.
+    Cut,
+    /// 覆盖 `p:cover dir`.
+    Cover,
+    /// 分割 `p:split orient dir="out"`: opens from the centre line.
+    Split,
+    /// 缩放 `p:zoom`: grows from the centre.
+    Zoom,
+}
+
+impl TransitionKind {
+    /// Effects that take a direction.
+    pub fn directional(self) -> bool { matches!(self, TransitionKind::Wipe | TransitionKind::Push | TransitionKind::Cover | TransitionKind::Split) }
 }
 
 /// 切换方向: `p:wipe/@dir` / `p:push/@dir`.
@@ -484,11 +547,13 @@ pub struct Transition {
     /// Seconds (p:transition/@spd: slow 1.0, med 0.45, fast 0.25).
     pub speed: f32,
     pub dir: Direction,
+    /// 自动换片 seconds (`p:transition/@advTm`); None = on click only.
+    pub advance: Option<f32>,
 }
 
 impl Default for Transition {
     fn default() -> Self {
-        Transition { kind: TransitionKind::None, speed: 0.45, dir: Direction::Left }
+        Transition { kind: TransitionKind::None, speed: 0.45, dir: Direction::Left, advance: None }
     }
 }
 
@@ -498,6 +563,13 @@ pub struct Slide {
     pub layout: Option<String>,
     pub shapes: Vec<Shape>,
     pub bg: Option<Rgb>,
+    /// `bg` was changed in the editor: rewrite the slide's `p:bg` on save.
+    pub bg_dirty: bool,
+    /// 隐藏幻灯片 (`p:sld/@show="0"`): skipped in 放映.
+    pub hidden: bool,
+    /// 节: this slide starts a section (name, `p14:section/@id`); the section
+    /// runs to the next slide that starts one.
+    pub section: Option<(String, String)>,
     pub transition: Transition,
     pub animations: animation::Animations,
     pub dirty: bool,
@@ -639,14 +711,26 @@ impl Presentation {
         let rels = pkg.rels(&main);
         let theme = rels.iter().find(|r| r.short_kind() == "theme").and_then(|r| pkg.text(&r.target)).and_then(|x| parse(&x)).map(|t| read_theme(&t)).unwrap_or_default();
         let mut p = Presentation { pkg, size, slides: vec![], theme, main, removed: vec![], order_dirty: false, phs: HashMap::new(), styles: HashMap::new(), master_parts: HashMap::new() };
-        let ids: Vec<String> = pres.el("sldIdLst").map(|l| l.els("sldId").filter_map(|s| s.attr("r:id").map(String::from)).collect()).unwrap_or_default();
-        for id in ids {
-            if let Some(r) = rels.iter().find(|r| r.id == id) {
+        let ids: Vec<(String, String)> = pres.el("sldIdLst").map(|l| l.els("sldId").filter_map(|s| Some((s.attr("r:id")?.to_string(), s.attr("id").unwrap_or("").to_string()))).collect()).unwrap_or_default();
+        let mut slide_ids = vec![];
+        for (rid, sid) in ids {
+            if let Some(r) = rels.iter().find(|r| r.id == rid) {
                 let slide = p.read_slide(&r.target)?;
                 p.slides.push(slide);
+                slide_ids.push(sid);
+            }
+        }
+        // 节 (p14:sectionLst): each section marks the first of its slides.
+        if let Some(list) = pres.el("extLst").and_then(|e| e.els("ext").find(|x| x.attr("uri") == Some(SECTION_EXT))).and_then(|x| x.el("sectionLst")) {
+            for sec in list.els("section") {
+                let first = sec.el("sldIdLst").and_then(|l| l.els("sldId").find_map(|i| slide_ids.iter().position(|s| Some(s.as_str()) == i.attr("id"))));
+                if let Some(i) = first && p.slides[i].section.is_none() {
+                    p.slides[i].section = Some((sec.attr("name").unwrap_or("").to_string(), sec.attr("id").unwrap_or("").to_string()));
+                }
             }
         }
         p.mark_shared_foreign_diagrams();
+        p.refresh_fields();
         Ok(p)
     }
 
@@ -761,7 +845,7 @@ impl Presentation {
         let transition = read_transition(&root);
         let animations = animation::read(&root,&shapes);
         let notes = self.pkg.rels(part).into_iter().find(|r| r.short_kind() == "notesSlide").and_then(|r| self.pkg.text(&r.target)).and_then(|x| parse(&x).and_then(|n| notes_body(&n).map(|b| b.els("p").map(|p| p.find_all_text()).collect::<Vec<_>>().join("\n")))).unwrap_or_default();
-        Ok(Slide { part: part.into(), layout, shapes, bg, transition, animations, dirty: false, src, notes, notes_dirty: false })
+        Ok(Slide { part: part.into(), layout, shapes, bg, bg_dirty: false, hidden: matches!(root.attr("show"), Some("0" | "false")), section: None, transition, animations, dirty: false, src, notes, notes_dirty: false })
     }
 
     /// Effective background of slide `ix` (slide, then layout and master, else white).
@@ -790,6 +874,69 @@ impl Presentation {
         {
             let out = format!(r#"{}<p:sldSz cx="{w}" cy="{h}"/>{}"#, &x[..a], &x[b..]);
             self.pkg.put(&self.main, out, None);
+        }
+    }
+
+    /// 循环放映 (`p:presentationPr/p:showPr/@loop`): the show runs until Escape.
+    pub fn loop_show(&self) -> bool {
+        self.pres_props().and_then(|p| self.pkg.text(&p)).and_then(|x| parse(&x)).and_then(|r| r.el("showPr").and_then(|s| s.attr("loop")).map(|v| matches!(v, "1" | "true"))).unwrap_or(false)
+    }
+
+    pub fn set_loop_show(&mut self, on: bool) {
+        let Some(part) = self.pres_props() else { return };
+        let xml = self.pkg.text(&part).unwrap_or_default();
+        let Some(root) = parse(&xml) else { return };
+        let mut out = xml.clone();
+        if let Some(show) = root.el("showPr") {
+            let (a, b) = show.span;
+            let tag_end = out[a..b].find('>').map(|i| a + i).unwrap_or(b);
+            let tag = &out[a..tag_end];
+            let closed = tag.ends_with('/');
+            let mut cleaned = tag.trim_end_matches('/').split_once(" loop=\"").map(|(x, rest)| format!("{x}{}", rest.split_once('"').map(|(_, y)| y).unwrap_or(""))).unwrap_or_else(|| tag.trim_end_matches('/').to_string());
+            if on { cleaned.push_str(r#" loop="1""#); }
+            if closed { cleaned.push('/'); }
+            out.replace_range(a..tag_end, &cleaned);
+        } else if on {
+            let new = r#"<p:showPr loop="1" showNarration="1"/>"#;
+            let at = ["clrMru", "extLst"].iter().filter_map(|t| root.el(t).map(|e| e.span.0)).min();
+            match at {
+                Some(i) => out.insert_str(i, new),
+                None if out.trim_end().ends_with("/>") && root.kids.is_empty() => { let i = out.rfind("/>").unwrap_or(out.len()); let name = root.name.clone(); out.replace_range(i..i + 2, &format!(">{new}</{name}>")); }
+                None => { let i = out.rfind("</").unwrap_or(out.len()); out.insert_str(i, new); }
+            }
+        } else { return; }
+        self.pkg.put(&part, out, None);
+    }
+
+    fn pres_props(&self) -> Option<String> { self.pkg.rels(&self.main).into_iter().find(|r| r.short_kind() == "presProps").map(|r| r.target) }
+
+    /// 幻灯片大小: change the size and scale every slide's shapes (and the
+    /// layouts and masters that can be edited) to the new frame. Slide shapes
+    /// get explicit frames, so a read-only layout cannot leave them misplaced.
+    pub fn resize(&mut self, w: i64, h: i64) {
+        let (ow, oh) = self.size;
+        if ow <= 0 || oh <= 0 || w <= 0 || h <= 0 || (ow, oh) == (w, h) { return; }
+        let (sx, sy) = (w as f64 / ow as f64, h as f64 / oh as f64);
+        fn scale(s: &mut Shape, sx: f64, sy: f64, keep_inherited: bool) {
+            let f = |v: i64, k: f64| (v as f64 * k).round() as i64;
+            (s.x, s.y, s.w, s.h) = (f(s.x, sx), f(s.y, sy), f(s.w, sx), f(s.h, sy));
+            for c in &mut s.table_cols { *c = f(*c, sx); }
+            for r in &mut s.table_rows { *r = f(*r, sy); }
+            s.inherited_frame = if keep_inherited { s.inherited_frame.map(|(x, y, w, h)| (f(x, sx), f(y, sy), f(w, sx), f(h, sy))) } else { None };
+            for c in &mut s.children { scale(c, sx, sy, keep_inherited); }
+            s.dirty = true;
+        }
+        self.set_size(w, h);
+        // Slides first: once dirty, re-reading placeholders after a master
+        // change leaves them alone, so nothing is scaled twice.
+        for slide in &mut self.slides {
+            for sh in &mut slide.shapes { scale(sh, sx, sy, false); }
+            slide.dirty = true;
+        }
+        for (part, _, _) in self.master_pages() {
+            if !self.ensure_master_part(&part) { continue; }
+            if let Some(m) = self.master_parts.get_mut(&part) { for sh in &mut m.shapes { scale(sh, sx, sy, true); } }
+            let _ = self.master_changed(&part);
         }
     }
 
@@ -1224,12 +1371,16 @@ impl Presentation {
         let at = after.map(|a| a + 1).unwrap_or(self.slides.len()).min(self.slides.len());
         self.slides.insert(at, slide);
         self.order_dirty = true;
+        self.refresh_fields();
         at
     }
 
     pub fn delete_slide(&mut self, ix: usize) {
         if ix < self.slides.len() && self.slides.len() > 1 {
             let s = self.slides.remove(ix);
+            self.refresh_fields();
+            // The section keeps going from the next slide, unless that one starts its own.
+            if s.section.is_some() && let Some(next) = self.slides.get_mut(ix) && next.section.is_none() { next.section = s.section.clone(); }
             self.removed.push(s.part);
             self.order_dirty = true;
         }
@@ -1237,9 +1388,14 @@ impl Presentation {
 
     pub fn move_slide(&mut self, from: usize, to: usize) {
         if from < self.slides.len() && to < self.slides.len() && from != to {
-            let s = self.slides.remove(from);
+            let mut s = self.slides.remove(from);
+            // A section start stays where it was: the next slide takes it over,
+            // and a slide moved to the front joins the first section.
+            if let Some(sec) = s.section.take() && let Some(next) = self.slides.get_mut(from) && next.section.is_none() { next.section = Some(sec); }
             self.slides.insert(to, s);
+            if to == 0 && self.slides.len() > 1 { self.slides[0].section = self.slides[1].section.take(); }
             self.order_dirty = true;
+            self.refresh_fields();
         }
     }
 
@@ -1265,6 +1421,7 @@ impl Presentation {
         for rel in &mut rels { if !rel.external && let Some(target)=copies.get(&rel.target) {rel.target=target.clone();} }
         self.pkg.set_rels(&part, &rels.into_iter().filter(|r| r.short_kind() != "notesSlide").collect::<Vec<_>>());
         let mut copy = s;
+        copy.section = None;
         if copy.animations.editable()&&!copy.animations.effects.is_empty() {
             fn collect(shapes:&[Shape],ids:&mut Vec<u32>) {for s in shapes {ids.push(s.id);if s.diagram_parts.is_none(){collect(&s.children,ids);}}}
             let mut ids=vec![];collect(&copy.shapes,&mut ids);
@@ -1288,6 +1445,7 @@ impl Presentation {
         copy.notes_dirty = !copy.notes.is_empty();
         self.slides.insert(ix + 1, copy);
         self.order_dirty = true;
+        self.refresh_fields();
         ix + 1
     }
 
@@ -1304,6 +1462,18 @@ impl Presentation {
         rels.push(Rel { id: id.clone(), kind: format!("{REL}/image"), target: part.clone(), external: false });
         self.pkg.set_rels(&sp, &rels);
         (part, id)
+    }
+
+    /// 超链接: the relationship id of an external hyperlink to `url` from
+    /// slide `ix` (reusing one that already points there).
+    pub fn link_rel(&mut self, ix: usize, url: &str) -> String {
+        let sp = self.slides[ix].part.clone();
+        let mut rels = self.pkg.rels(&sp);
+        if let Some(r) = rels.iter().find(|r| r.external && r.kind.ends_with("/hyperlink") && r.target == url) { return r.id.clone(); }
+        let id = next_rel_id(&rels);
+        rels.push(Rel { id: id.clone(), kind: format!("{REL}/hyperlink"), target: url.into(), external: true });
+        self.pkg.set_rels(&sp, &rels);
+        id
     }
 
     /// Insert an editable native chart on slide `ix`; returns its shape id.
@@ -1503,6 +1673,7 @@ impl Presentation {
             s.animations.dirty=false;
             for sh in &mut s.shapes {settle_shape(sh);}
             s.dirty = false;
+            s.bg_dirty = false;
         }
         if self.order_dirty {
             self.write_order();
@@ -1624,6 +1795,7 @@ impl Presentation {
             list.push_str(&format!(r#"<p:sldId id="{}" r:id="{id}"/>"#, 256 + i));
         }
         list.push_str("</p:sldIdLst>");
+        let sections = self.section_ext();
         self.pkg.set_rels(&self.main, &rels);
         if let Some(x) = self.pkg.text(&self.main) {
             let out = match (x.find("<p:sldIdLst"), x.find("</p:sldIdLst>"), x.find("<p:sldIdLst/>")) {
@@ -1634,9 +1806,135 @@ impl Presentation {
                     format!("{}{list}{}", &x[..at], &x[at..])
                 }
             };
-            self.pkg.put(&self.main, out, None);
+            self.pkg.put(&self.main, set_section_ext(&out, &sections), None);
         }
     }
+
+    /// The `p14:sectionLst` extension for the current order (ids 256 + i, as
+    /// `write_order` numbers them); empty when there are no sections. Slides
+    /// before the first section go into an unnamed one, as PowerPoint requires.
+    fn section_ext(&self) -> String {
+        if self.slides.iter().all(|s| s.section.is_none()) { return String::new(); }
+        let mut out = format!(r#"<p:ext uri="{SECTION_EXT}"><p14:sectionLst xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">"#);
+        let mut open = false;
+        for (i, s) in self.slides.iter().enumerate() {
+            if i == 0 || s.section.is_some() {
+                if open { out.push_str("</p14:sldIdLst></p14:section>"); }
+                let (name, id) = s.section.clone().unwrap_or_else(|| ("默认节".into(), String::new()));
+                let id = if id.is_empty() { section_guid(&name, i) } else { id };
+                out.push_str(&format!(r#"<p14:section name="{}" id="{}"><p14:sldIdLst>"#, esc(&name), esc(&id)));
+                open = true;
+            }
+            out.push_str(&format!(r#"<p14:sldId id="{}"/>"#, 256 + i));
+        }
+        out.push_str("</p14:sldIdLst></p14:section></p14:sectionLst></p:ext>");
+        out
+    }
+
+    /// Puts each slide's number into its slidenum fields (on open and after
+    /// adding, deleting or moving slides). Only the shown value changes:
+    /// shapes are not marked dirty, so untouched imported XML stays as it was
+    /// (its cached number is recomputed by every reader, this one included).
+    pub fn refresh_fields(&mut self) {
+        fn walk(shapes: &mut [Shape], n: &str) {
+            for sh in shapes {
+                walk(&mut sh.children, n);
+                if let Some(t) = &mut sh.text {
+                    for r in t.paras.iter_mut().flat_map(|p| p.runs.iter_mut()) {
+                        if r.field.as_deref() == Some("slidenum") && r.text != n { r.text = n.to_string(); }
+                    }
+                }
+            }
+        }
+        for (i, slide) in self.slides.iter_mut().enumerate() { walk(&mut slide.shapes, &(i + 1).to_string()); }
+    }
+
+    /// 页眉和页脚 on slide `ix`: `kind` is "sldNum", "dt" or "ftr"; `text`
+    /// None removes it, otherwise the date or footer text (ignored for
+    /// sldNum, which is a slide-number field). Frames follow the layout's or
+    /// master's placeholder when there is one.
+    pub fn set_footer(&mut self, ix: usize, kind: &str, text: Option<&str>) {
+        if ix >= self.slides.len() || !matches!(kind, "sldNum" | "dt" | "ftr") { return; }
+        let is = |s: &Shape| s.ph.as_ref().is_some_and(|p| p.0 == kind);
+        let Some(text) = text else {
+            let before = self.slides[ix].shapes.len();
+            self.slides[ix].shapes.retain(|s| !is(s));
+            if self.slides[ix].shapes.len() != before { self.slides[ix].dirty = true; }
+            return;
+        };
+        let run = |t: &str| Run { text: t.into(), field: match kind { "sldNum" => Some("slidenum".into()), _ => None }, ..Default::default() };
+        let body = |t: &str| TextBody { paras: vec![Para { runs: vec![run(t)], def_size: 12., align: match kind { "dt" => Align::Left, "ftr" => Align::Center, _ => Align::Right }, ..Default::default() }], scale: 1., anchor: Anchor::Middle, ..Default::default() };
+        let shown = if kind == "sldNum" { (ix + 1).to_string() } else { text.to_string() };
+        if let Some(sh) = self.slides[ix].shapes.iter_mut().find(|s| is(s)) {
+            if sh.text.as_ref().map(|t| t.plain()) != Some(shown.clone()) { sh.text = Some(body(&shown)); sh.dirty = true; self.slides[ix].dirty = true; }
+            return;
+        }
+        let (w, h) = self.size;
+        let inherited = self.inherited_parts(ix).iter().rev().find_map(|part| {
+            let root = parse(&self.pkg.text(part)?)?;
+            root.path(&["cSld", "spTree"])?.els("sp").find(|sp| sp.path(&["nvSpPr", "nvPr", "ph"]).and_then(|p| p.attr("type")) == Some(kind))
+                .and_then(|sp| { let x = sp.path(&["spPr", "xfrm"])?; let (o, e) = (x.el("off")?, x.el("ext")?); Some((o.int("x")?, o.int("y")?, e.int("cx")?, e.int("cy")?)) })
+        });
+        let frame = inherited.unwrap_or(match kind {
+            "dt" => (w / 20, h * 9 / 10, w / 4, h / 20),
+            "ftr" => (w * 3 / 8, h * 9 / 10, w / 4, h / 20),
+            _ => (w * 17 / 20, h * 9 / 10, w / 12, h / 20),
+        });
+        let id = self.next_shape_id(ix);
+        let mut sh = Shape::new(id, &format!("{} {id}", match kind { "dt" => "Date Placeholder", "ftr" => "Footer Placeholder", _ => "Slide Number Placeholder" }), "rect", frame);
+        sh.ph = Some((kind.into(), Some(match kind { "dt" => 10, "ftr" => 11, _ => 12 })));
+        sh.inherited_frame = inherited;
+        sh.text = Some(body(&shown));
+        sh.text_margins_explicit = false;
+        self.slides[ix].shapes.push(sh);
+        self.slides[ix].dirty = true;
+    }
+
+    /// The footer text of `kind` on slide `ix`, if it has one.
+    pub fn footer(&self, ix: usize, kind: &str) -> Option<String> {
+        self.slides.get(ix)?.shapes.iter().find(|s| s.ph.as_ref().is_some_and(|p| p.0 == kind)).map(|s| s.text.as_ref().map(|t| t.plain()).unwrap_or_default())
+    }
+
+    /// 新增节 at slide `ix` (renames the section if it already starts there).
+    pub fn set_section(&mut self, ix: usize, name: Option<&str>) {
+        let Some(s) = self.slides.get_mut(ix) else { return };
+        let id = s.section.as_ref().map(|x| x.1.clone()).unwrap_or_default();
+        s.section = name.map(|n| (n.to_string(), id));
+        self.order_dirty = true;
+    }
+
+    /// The section slide `ix` belongs to: (index of its first slide, name).
+    pub fn section_of(&self, ix: usize) -> Option<(usize, String)> {
+        (0..=ix.min(self.slides.len().saturating_sub(1))).rev().find_map(|i| self.slides[i].section.as_ref().map(|s| (i, s.0.clone())))
+    }
+}
+
+const SECTION_EXT: &str = "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}";
+
+/// A stable GUID-shaped id for a section made here (FNV-1a of name and place).
+fn section_guid(name: &str, at: usize) -> String {
+    let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
+    for b in name.bytes().chain(at.to_le_bytes()) { h ^= b as u128; h = h.wrapping_mul(0x0000000001000000000000000000013B); }
+    let x = format!("{h:032X}");
+    format!("{{{}-{}-{}-{}-{}}}", &x[0..8], &x[8..12], &x[12..16], &x[16..20], &x[20..32])
+}
+
+/// Replaces (or adds, or with empty `ext` drops) the section extension in
+/// presentation.xml, keeping every other extension.
+fn set_section_ext(xml: &str, ext: &str) -> String {
+    let Some(root) = parse(xml) else { return xml.to_string() };
+    let mut out = xml.to_string();
+    let lst = root.el("extLst");
+    if let Some(old) = lst.and_then(|l| l.els("ext").find(|x| x.attr("uri") == Some(SECTION_EXT))) {
+        let only = lst.is_some_and(|l| l.kids.len() == 1);
+        if ext.is_empty() && only { let (a, b) = lst.unwrap().span; out.replace_range(a..b, ""); } else { out.replace_range(old.span.0..old.span.1, ext); }
+    } else if !ext.is_empty() {
+        match lst {
+            Some(l) => { let close = out[..l.span.1].rfind("</").unwrap_or(l.span.1); out.insert_str(close, ext); }
+            None => { let close = out.rfind("</").unwrap_or(out.len()); out.insert_str(close, &format!("<p:extLst>{ext}</p:extLst>")); }
+        }
+    }
+    out
 }
 
 impl Default for Presentation {
@@ -1829,6 +2127,11 @@ fn read_text(tb: &El, ctx: &Ctx, ph: Option<(&str, Option<u32>)>, style_color: O
                             underline: rp.and_then(|x| x.attr("u")).map(|v| v != "none").unwrap_or(base.underline),
                             color: rp.and_then(|x| fill(x, ctx.theme)).or(base.color),
                             font: rp.and_then(|x| x.el("ea").or_else(|| x.el("latin"))).and_then(|f| f.attr("typeface")).filter(|t| !t.starts_with('+')).map(str::to_string).or_else(||base.font.clone()),
+                            strike: rp.and_then(|x| x.attr("strike")).is_some_and(|v| v != "noStrike"),
+                            baseline: rp.and_then(|x| x.int("baseline")).unwrap_or(0).clamp(-100_000, 100_000) as i32,
+                            highlight: rp.and_then(|x| x.el("highlight")).and_then(|h| color(h, ctx.theme)),
+                            field: (r.local() == "fld").then(|| r.attr("type").unwrap_or("").to_string()),
+                            link: rp.and_then(|x| x.el("hlinkClick")).and_then(|h| h.attr("r:id").or_else(|| h.attr("id"))).and_then(|id| ctx.rels.iter().find(|r| r.id == id && r.kind.ends_with("/hyperlink")).map(|r| (id.to_string(), r.target.clone()))),
                         })
                     }
                     "br" => Some(Run { text: "\n".into(), ..Default::default() }),
@@ -1836,7 +2139,10 @@ fn read_text(tb: &El, ctx: &Ctx, ph: Option<(&str, Option<u32>)>, style_color: O
                 })
                 .collect();
             let def_size = ppr.and_then(|p|p.el("defRPr")).and_then(|r|r.int("sz")).filter(|s|*s>0).map(|s|s as f32/100.).or_else(||own.get(level as usize).copied().filter(|s|*s>0.)).unwrap_or(base.size);
-            Para { runs, align, level, bullet, def_size, inherited: ph.is_some().then_some(base) }
+            let numbered = bullet && ppr.is_some_and(|x| x.el("buAutoNum").is_some());
+            let pct = |tag: &str| ppr.and_then(|x| x.path(&[tag, "spcPct"])).and_then(|e| e.int("val")).map(|v| v as f32 / 100_000.).filter(|v| v.is_finite() && *v > 0.);
+            let pts = |tag: &str| ppr.and_then(|x| x.path(&[tag, "spcPts"])).and_then(|e| e.int("val")).map(|v| v as f32 / 100.).filter(|v| v.is_finite() && *v >= 0.);
+            Para { runs, align, level, bullet, numbered, line_spacing: pct("lnSpc"), space_before: pts("spcBef"), space_after: pts("spcAft"), def_size, inherited: ph.is_some().then_some(base) }
         })
         .collect();
     TextBody { paras, anchor, scale, color: style_color.or_else(|| ctx.theme.color("tx1")).unwrap_or(0) }
@@ -2106,8 +2412,21 @@ fn write_slide(s: &Slide, _pkg: &Package) -> String {
     out.push_str(&src[close..]);
     apply_transition(&mut out, s.transition);
     animation::apply(&mut out,&s.animations);
-    if let Some(c)=s.bg&&root.path(&["cSld","bg"]).is_none() {let bg=format!("<p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"{c:06X}\"/></a:solidFill></p:bgPr></p:bg>");out.insert_str(tree.span.0,&bg);}
+    if s.bg_dirty {apply_part_background(&mut out, s.bg);}
+    else if let Some(c)=s.bg&&root.path(&["cSld","bg"]).is_none() {let bg=format!("<p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"{c:06X}\"/></a:solidFill></p:bgPr></p:bg>");out.insert_str(tree.span.0,&bg);}
+    set_show_attr(&mut out, s.hidden);
     out
+}
+
+/// `show="0"` on the slide root for 隐藏幻灯片; dropped again when shown.
+fn set_show_attr(xml: &mut String, hidden: bool) {
+    let Some(root) = parse(xml) else { return };
+    let start = root.span.0;
+    let Some(end) = xml[start..].find('>').map(|i| start + i) else { return };
+    let tag = &xml[start..end];
+    let cleaned = tag.split_once(" show=\"").map(|(a, rest)| format!("{a}{}", rest.split_once('"').map(|(_, b)| b).unwrap_or(""))).unwrap_or_else(|| tag.to_string());
+    let new = if hidden { format!(r#"{} show="0""#, cleaned.trim_end_matches('/')) + if cleaned.ends_with('/') { "/" } else { "" } } else { cleaned };
+    xml.replace_range(start..end, &new);
 }
 
 fn read_transition(root: &El) -> Transition {
@@ -2123,20 +2442,36 @@ fn read_transition(root: &El) -> Transition {
         (TransitionKind::Wipe, Direction::parse(w.attr("dir")))
     } else if let Some(p) = t.el("push") {
         (TransitionKind::Push, Direction::parse(p.attr("dir")))
+    } else if let Some(c) = t.el("cover") {
+        (TransitionKind::Cover, Direction::parse(c.attr("dir")))
+    } else if let Some(p) = t.el("split") {
+        (TransitionKind::Split, if p.attr("orient") == Some("vert") { Direction::Left } else { Direction::Up })
+    } else if t.el("zoom").is_some() {
+        (TransitionKind::Zoom, Direction::Left)
+    } else if t.el("cut").is_some() {
+        (TransitionKind::Cut, Direction::Left)
     } else {
         (TransitionKind::None, Direction::Left)
     };
-    Transition { kind, speed, dir }
+    let advance = t.attr("advTm").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.).map(|ms| ms / 1000.);
+    Transition { kind, speed, dir, advance }
 }
 
 fn transition_xml(t: Transition) -> String {
     let spd = if t.speed >= 0.8 { "slow" } else if t.speed <= 0.3 { "fast" } else { "med" };
-    match t.kind {
+    let adv = t.advance.map(|s| format!(r#" advTm="{}""#, (s * 1000.).round() as i64)).unwrap_or_default();
+    let body = match t.kind {
+        TransitionKind::None if t.advance.is_none() => return String::new(),
         TransitionKind::None => String::new(),
-        TransitionKind::Fade => format!(r#"<p:transition spd="{spd}"><p:fade/></p:transition>"#),
-        TransitionKind::Wipe => format!(r#"<p:transition spd="{spd}"><p:wipe dir="{}"/></p:transition>"#, t.dir.as_str()),
-        TransitionKind::Push => format!(r#"<p:transition spd="{spd}"><p:push dir="{}"/></p:transition>"#, t.dir.as_str()),
-    }
+        TransitionKind::Fade => "<p:fade/>".into(),
+        TransitionKind::Wipe => format!(r#"<p:wipe dir="{}"/>"#, t.dir.as_str()),
+        TransitionKind::Push => format!(r#"<p:push dir="{}"/>"#, t.dir.as_str()),
+        TransitionKind::Cover => format!(r#"<p:cover dir="{}"/>"#, t.dir.as_str()),
+        TransitionKind::Split => format!(r#"<p:split orient="{}" dir="out"/>"#, if matches!(t.dir, Direction::Left | Direction::Right) { "vert" } else { "horz" }),
+        TransitionKind::Zoom => "<p:zoom/>".into(),
+        TransitionKind::Cut => "<p:cut/>".into(),
+    };
+    format!(r#"<p:transition spd="{spd}"{adv}>{body}</p:transition>"#)
 }
 
 /// Replace (or drop, or insert) the slide's `<p:transition>`; the schema wants it
@@ -2188,15 +2523,16 @@ fn txbody_xml_margins(t:&TextBody,tag:&str,margins:[i64;4],explicit:bool)->Strin
     for p in &t.paras {
         let algn = match p.align { Align::Left => "l", Align::Center => "ctr", Align::Right => "r", Align::Justify => "just" };
         let lvl = if p.level > 0 { format!(r#" lvl="{}""#, p.level) } else { String::new() };
-        let bullet = if p.bullet { "<a:buChar char=\"•\"/>" } else { "<a:buNone/>" };
+        let bullet = if p.bullet && p.numbered { "<a:buFont typeface=\"+mj-lt\"/><a:buAutoNum type=\"arabicPeriod\"/>" } else if p.bullet { "<a:buChar char=\"•\"/>" } else { "<a:buNone/>" };
+        let spacing = format!("{}{}{}", p.line_spacing.map(|v| format!(r#"<a:lnSpc><a:spcPct val="{}"/></a:lnSpc>"#, (v * 100_000.).round() as i64)).unwrap_or_default(), p.space_before.map(|v| format!(r#"<a:spcBef><a:spcPts val="{}"/></a:spcBef>"#, (v * 100.).round() as i64)).unwrap_or_default(), p.space_after.map(|v| format!(r#"<a:spcAft><a:spcPts val="{}"/></a:spcAft>"#, (v * 100.).round() as i64)).unwrap_or_default());
         // Placeholder text writes only what differs from what it inherits.
         let inh = p.inherited.as_ref().filter(|i| i.level == p.level);
         if let Some(i) = inh {
             let algn = if p.align != i.align { format!(r#" algn="{algn}""#) } else { String::new() };
-            let inner = format!("{}{}", if p.bullet != i.bullet { bullet } else { "" }, if (p.def_size - i.size).abs() >= 0.005 { format!(r#"<a:defRPr sz="{}"/>"#, (p.def_size*100.) as i64) } else { String::new() });
+            let inner = format!("{spacing}{}{}", if p.bullet != i.bullet || p.numbered { bullet } else { "" }, if (p.def_size - i.size).abs() >= 0.005 { format!(r#"<a:defRPr sz="{}"/>"#, (p.def_size*100.) as i64) } else { String::new() });
             s.push_str(&if inner.is_empty() { format!("<a:p><a:pPr{algn}{lvl}/>") } else { format!("<a:p><a:pPr{algn}{lvl}>{inner}</a:pPr>") });
         } else {
-            s.push_str(&format!(r#"<a:p><a:pPr algn="{algn}"{lvl}>{bullet}<a:defRPr sz="{}"/></a:pPr>"#, (p.def_size*100.) as i64));
+            s.push_str(&format!(r#"<a:p><a:pPr algn="{algn}"{lvl}>{spacing}{bullet}<a:defRPr sz="{}"/></a:pPr>"#, (p.def_size*100.) as i64));
         }
         for r in &p.runs {
             if r.text == "\n" {
@@ -2220,11 +2556,18 @@ fn txbody_xml_margins(t:&TextBody,tag:&str,margins:[i64;4],explicit:bool)->Strin
                     if r.underline { attrs.push_str(r#" u="sng""#); }
                 }
             }
+            if r.strike { attrs.push_str(r#" strike="sngStrike""#); }
+            if r.baseline != 0 { attrs.push_str(&format!(r#" baseline="{}""#, r.baseline)); }
             let mut fill = r.color.filter(|_| inh.is_none_or(|i| r.color != i.color)).map(|c| format!(r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#, hex(c))).unwrap_or_default();
+            if let Some(h) = r.highlight { fill.push_str(&format!(r#"<a:highlight><a:srgbClr val="{}"/></a:highlight>"#, hex(h))); }
             if let Some(f) = r.font.as_ref().filter(|_| inh.is_none_or(|i| r.font != i.font)) {
                 fill.push_str(&format!(r#"<a:latin typeface="{0}"/><a:ea typeface="{0}"/>"#, esc(f)));
             }
-            s.push_str(&format!(r#"<a:r><a:rPr{attrs}>{fill}</a:rPr><a:t>{}</a:t></a:r>"#, esc(&r.text)));
+            if let Some((id, _)) = &r.link { fill.push_str(&format!(r#"<a:hlinkClick r:id="{}"/>"#, esc(id))); }
+            match &r.field {
+                Some(ty) => s.push_str(&format!(r#"<a:fld id="{}" type="{}"><a:rPr{attrs}>{fill}</a:rPr><a:t>{}</a:t></a:fld>"#, section_guid(ty, s.len()), esc(ty), esc(&r.text))),
+                None => s.push_str(&format!(r#"<a:r><a:rPr{attrs}>{fill}</a:rPr><a:t>{}</a:t></a:r>"#, esc(&r.text))),
+            }
         }
         s.push_str(r#"<a:endParaRPr lang="zh-CN"/></a:p>"#);
     }

@@ -22,6 +22,15 @@ impl Workbook {
         if self.validations.values().any(|rules|!rules.is_empty())&&!matches!(kind,Xlsx|Xlsm|Xltx) {
             r.add("sheet.data-validation","单元格数据验证规则不能写入目标格式；保存后将丢失","Cell data validation rules cannot be written to the destination format and will be lost",false);
         }
+        if self.comments.values().any(|notes|!notes.is_empty())&&!matches!(kind,Xlsx|Xlsm|Xltx) {
+            r.add("sheet.comments","批注不能写入目标格式；保存后将丢失","Cell comments cannot be written to the destination format and will be lost",false);
+        }
+        if self.has_links()&&!matches!(kind,Xlsx|Xlsm|Xltx) {
+            r.add("sheet.links","超链接不能写入目标格式；保存后只保留显示文字","Hyperlinks cannot be written to the destination format; only their text is kept",false);
+        }
+        if kind==Xls&&(0..self.sheet_names().len() as u32).any(|s|self.tab_color(s).is_some()) {
+            r.add("sheet.tab-color","XLS 不保存工作表标签颜色","XLS does not keep sheet tab colors",false);
+        }
         if !matches!(kind,Xls|Csv|Tsv) {return r;}
         let names=self.sheet_names();
         let defined=if kind==Xls {crate::xls_names::plan(self)} else {Default::default()};let name_indexes=defined.indexes();

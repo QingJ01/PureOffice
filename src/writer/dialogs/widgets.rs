@@ -2,7 +2,7 @@
 //! modal shell, field rows, choices, checkboxes, the OK/Cancel pair — plus `render_host`, the `Dialogs::render`
 //! body that layers the scrim, the card and the popovers.
 
-use super::{forms, panels, Dialog, Dialogs, FieldSlot};
+use super::{forms, panels, symbols, Dialog, Dialogs, FieldSlot};
 use crate::input::TextField;
 use crate::settings::tr;
 use crate::fd;
@@ -47,6 +47,7 @@ pub(super) fn render_host(d: &mut Dialogs, window: &mut Window, cx: &mut Context
         Dialog::TocLevel(t) => panels::render_toc_level(d, t, cx),
         Dialog::About(a) => panels::render_about(d, a, cx),
         Dialog::FromTemplate(t) => panels::render_template(d, t, cx),
+        Dialog::Symbol(s) => symbols::render_symbols(d, s, cx),
         Dialog::TableGrid => unreachable!(),
     };
     // The veil catches outside clicks (cancel) and carries the dialog keys

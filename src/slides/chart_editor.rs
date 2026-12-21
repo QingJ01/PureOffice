@@ -197,7 +197,7 @@ mod tests {
         cx.update(crate::input::bind_keys);let mut presentation=pureoffice_slides::Presentation::new();let id=presentation.add_chart(0,combo_chart(24)).unwrap();
         let(host,cx)=cx.add_window_view(move|window,cx|{
             let slides=cx.new(|cx|SlidesView::build(presentation,None,"Series editor host layout".into(),window,cx));
-            slides.update(cx,|view,_|{view.ribbon.tab=2;view.selected=Some(view.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());view.dirty=false;view.undo.clear();view.redo.clear();});
+            slides.update(cx,|view,_|{view.ribbon.tab=crate::slides::ribbon::ribbon().tabs.iter().position(|t|t.id=="sl-format").unwrap();view.selected=Some(view.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());view.dirty=false;view.undo.clear();view.redo.clear();});
             RibbonHost{slides}
         });
         let slides=host.update(cx,|host,_|host.slides.clone());

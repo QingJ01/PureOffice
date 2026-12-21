@@ -2,6 +2,7 @@
 //! [`core::Core`].
 
 pub mod core;
+pub mod case;
 mod column_ops;
 #[cfg(test)]
 mod fuzz_tests;

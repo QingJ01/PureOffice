@@ -3,9 +3,11 @@
 
 use super::WriterView;
 use crate::office::{DocCommand, DocViewEvent};
-use crate::ribbon::{Cmd, Ctl, Item, Ribbon, fixed, group, tab};
-use crate::model::{Align, Marks, Vert};
+use super::format::{CN_SIZES, on_white};
+use crate::ribbon::{Cmd, Ctl, Item, Items, Ribbon, fixed, group, palette, tab};
+use crate::model::{Align, BlockKind, Marks, Vert};
 use gpui::*;
+use pureoffice_core::editor::case::CaseChange;
 use pureoffice_opc::Family;
 use std::rc::Rc;
 
@@ -20,6 +22,56 @@ impl WriterView {
         let h = self.core.sel.head;
         self.core.block(h.block).map(|b| b.text.marks_at(h.offset.saturating_sub(1))).unwrap_or_default()
     }
+}
+
+/// 字号: 中文字号 (Chinese UI) then the point sizes.
+fn font_sizes() -> Items<WriterView> {
+    let mut out: Vec<Item<WriterView>> = vec![];
+    if !crate::settings::english() {
+        out.extend(CN_SIZES.iter().map(|&(name, pt)| Item::text(name, None, move |v: &mut WriterView, _, cx| v.set_font_size(pt, cx))));
+    }
+    out.extend(crate::fonts::SIZES.iter().map(|&n| Item::text(n, None, move |v: &mut WriterView, _, cx| v.set_font_size(n.parse().unwrap_or(10.5), cx))));
+    fixed(out)
+}
+
+/// 字体颜色: 自动, 其他颜色… (the font dialog's hex field), the grid.
+fn font_colors() -> Items<WriterView> {
+    let grid = palette(Some(("自动", "Automatic")), |v: &mut WriterView, c, _, cx| v.set_font_color(c, cx));
+    let more = Item::new("其他颜色…", "More colors…", Some("color"), |v: &mut WriterView, w, cx| v.open_font_dialog(w, cx));
+    Rc::new(move |v| {
+        let mut out = grid(v);
+        out.insert(1, more.clone());
+        out
+    })
+}
+
+/// A swatch menu over the palette's named colors (突出显示, 底纹): the
+/// first entry (`None`) clears; `rgba` is how the color is drawn.
+fn named_swatches(names: &'static [Option<&'static str>], rgba: fn(&str) -> Option<crate::palette::Rgba>, none: (&'static str, &'static str), set: fn(&mut WriterView, Option<&'static str>, &mut Context<WriterView>)) -> Items<WriterView> {
+    let mut out = vec![Item::new(none.0, none.1, Some("dismiss"), move |v: &mut WriterView, _, cx| set(v, None, cx))];
+    for &name in names.iter().flatten() {
+        let Some(c) = rgba(name) else { continue };
+        out.push(Item { label: SharedString::default(), icon: None, swatch: Some(on_white(c)), font: None, run: Rc::new(move |v: &mut WriterView, _, _, cx| set(v, Some(name), cx)) });
+    }
+    fixed(out)
+}
+
+fn line_spacings() -> Items<WriterView> {
+    let mut out: Vec<Item<WriterView>> = [("1.0", 1.), ("1.15", 1.15), ("1.5", 1.5), ("2.0", 2.), ("2.5", 2.5), ("3.0", 3.)].iter().map(|&(l, m): &(&'static str, f32)| Item::text(l, None, move |v: &mut WriterView, _, cx| v.set_line_spacing(m, cx))).collect();
+    out.push(Item::new("其他行距选项…", "Line spacing options…", Some("settings"), |v: &mut WriterView, w, cx| v.open_para_dialog(w, cx)));
+    fixed(out)
+}
+
+/// 样式 gallery: 正文, 标题 1–6, 引用, 代码.
+fn styles() -> Items<WriterView> {
+    let mut out = vec![Item::new("正文", "Normal", Some("text_paragraph"), |v: &mut WriterView, _, cx| v.set_heading(None, cx))];
+    for level in 1..=6u8 {
+        let label = if crate::settings::english() { format!("Heading {level}") } else { format!("标题 {level}") };
+        out.push(Item::text(label, Some("text_header_1"), move |v: &mut WriterView, _, cx| v.set_heading(Some(level), cx)));
+    }
+    out.push(Item::new("引用", "Quote", Some("text_quote"), |v: &mut WriterView, _, cx| v.set_block_style(BlockKind::Quote, cx)));
+    out.push(Item::new("代码", "Code", Some("code"), |v: &mut WriterView, _, cx| v.set_block_style(BlockKind::Code { lang: "plaintext".into(), caption: None, wrap: false }, cx)));
+    fixed(out)
 }
 
 fn heading(id: &'static str, zh: &'static str, en: &'static str, level: Option<u8>) -> C {
@@ -40,9 +92,21 @@ pub fn ribbon() -> Ribbon<WriterView> {
         ]),
         group("字体", "Font", "text_font", vec![Ctl::Col(vec![
             Ctl::Row(vec![
-                Ctl::Small(C::new("rb-font", "字体…", "Font…", "text_font", |v, w, cx| v.open_font_dialog(w, cx))),
+                Ctl::Combo { id: "rb-font-name", width: 110., value: Rc::new(|v: &WriterView| v.font_value()), items: fixed(crate::fonts::NAMES.iter().map(|&n| Item::text(n, None, move |v: &mut WriterView, _, cx| v.set_font_name(n, cx)).font(crate::fonts::family(n).unwrap_or(n))).collect()) },
+                Ctl::Combo { id: "rb-font-size", width: 52., value: Rc::new(|v: &WriterView| v.size_value()), items: font_sizes() },
                 Ctl::Icon(C::new("rb-grow", "增大字号", "Grow font", "font_increase", |v, _, cx| v.grow_font(2., cx))),
                 Ctl::Icon(C::new("rb-shrink", "减小字号", "Shrink font", "font_decrease", |v, _, cx| v.grow_font(-2., cx))),
+                Ctl::Icon(C::new("rb-clear", "清除格式", "Clear formatting", "text_clear_formatting", |v, _, cx| v.clear_format(cx))),
+                Ctl::Menu { cmd: C::new("rb-case", "更改大小写", "Change case", "text_case_title", |v, _, cx| v.open_ribbon_menu("rb-case", cx)), items: fixed(vec![
+                    Item::new("句首字母大写", "Sentence case", None, |v: &mut WriterView, _, cx| v.change_case(CaseChange::Sentence, cx)),
+                    Item::new("全部小写", "lowercase", None, |v: &mut WriterView, _, cx| v.change_case(CaseChange::Lower, cx)),
+                    Item::new("全部大写", "UPPERCASE", None, |v: &mut WriterView, _, cx| v.change_case(CaseChange::Upper, cx)),
+                    Item::new("每个单词首字母大写", "Capitalize Each Word", None, |v: &mut WriterView, _, cx| v.change_case(CaseChange::Title, cx)),
+                    Item::new("切换大小写", "tOGGLE cASE", None, |v: &mut WriterView, _, cx| v.change_case(CaseChange::Toggle, cx)),
+                    Item::new("半角", "Half-width", None, |v: &mut WriterView, _, cx| v.change_case(CaseChange::HalfWidth, cx)),
+                    Item::new("全角", "Full-width", None, |v: &mut WriterView, _, cx| v.change_case(CaseChange::FullWidth, cx)),
+                ]), big: false },
+                Ctl::Icon(C::new("rb-font", "字体…", "Font…", "text_font", |v, w, cx| v.open_font_dialog(w, cx))),
             ]),
             Ctl::Row(vec![
                 Ctl::Icon(C::new("rb-b", "加粗", "Bold", "text_bold", |v, _, cx| v.bold(cx)).keys("⌘B").on(|v| v.caret_marks().bold)),
@@ -51,8 +115,8 @@ pub fn ribbon() -> Ribbon<WriterView> {
                 Ctl::Icon(C::new("rb-s", "删除线", "Strikethrough", "text_strikethrough", |v, _, cx| v.strike(cx)).on(|v| v.caret_marks().strike)),
                 Ctl::Icon(C::new("rb-sup", "上标", "Superscript", "text_superscript", |v, _, cx| { v.set_vert(Some(Vert::Superscript), cx); v.apply_brush(cx) })),
                 Ctl::Icon(C::new("rb-sub", "下标", "Subscript", "text_subscript", |v, _, cx| { v.set_vert(Some(Vert::Subscript), cx); v.apply_brush(cx) })),
-                Ctl::Icon(C::new("rb-color", "字体颜色", "Font color", "text_color", |v, w, cx| v.open_font_dialog(w, cx))),
-                Ctl::Icon(C::new("rb-hl", "突出显示", "Highlight", "highlight", |v, _, cx| v.toggle_highlight(cx))),
+                Ctl::Menu { cmd: C::new("rb-color", "字体颜色", "Font color", "text_color", |v, _, cx| { let c = v.fmt.font_color; v.set_font_color(Some(c), cx) }), items: font_colors(), big: false },
+                Ctl::Menu { cmd: C::new("rb-hl", "突出显示", "Highlight", "highlight", |v, _, cx| { let c = v.fmt.highlight; v.set_highlight(Some(c), cx) }), items: named_swatches(&crate::palette::BG_COLORS, crate::palette::bg_color, ("无颜色", "No color"), |v, c, cx| v.set_highlight(c, cx)), big: false },
             ]),
         ])]),
         group("段落", "Paragraph", "text_paragraph", vec![Ctl::Col(vec![
@@ -69,6 +133,8 @@ pub fn ribbon() -> Ribbon<WriterView> {
                 Ctl::Icon(C::new("rb-ac", "居中", "Center", "text_align_center", |v, _, cx| v.align_selection(Align::Center, cx))),
                 Ctl::Icon(C::new("rb-ar", "右对齐", "Align right", "text_align_right", |v, _, cx| v.align_selection(Align::Right, cx))),
                 Ctl::Icon(C::new("rb-aj", "两端对齐", "Justify", "text_align_justify", |v, _, cx| v.align_selection(Align::Justify, cx))),
+                Ctl::Menu { cmd: C::new("rb-spacing", "行距", "Line spacing", "text_wrap", |v, _, cx| v.open_ribbon_menu("rb-spacing", cx)), items: line_spacings(), big: false },
+                Ctl::Menu { cmd: C::new("rb-shade", "底纹", "Shading", "color", |v, _, cx| { let c = v.fmt.shading; v.set_shading(Some(c), cx) }), items: named_swatches(&crate::palette::CELL_BG_COLORS, crate::palette::bg_swatch, ("无填充", "No fill"), |v, c, cx| v.set_shading(c, cx)), big: false },
                 Ctl::Icon(C::new("rb-para", "段落设置", "Paragraph settings", "settings", |v, w, cx| v.open_para_dialog(w, cx))),
             ]),
         ])]),
@@ -77,6 +143,7 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Big(heading("rb-h1", "标题 1", "Heading 1", Some(1))),
             Ctl::Big(heading("rb-h2", "标题 2", "Heading 2", Some(2))),
             Ctl::Big(heading("rb-h3", "标题 3", "Heading 3", Some(3))),
+            Ctl::Menu { cmd: C::new("rb-styles", "更多样式", "More styles", "text_paragraph", |v, _, cx| v.open_ribbon_menu("rb-styles", cx)), items: styles(), big: true },
         ]),
         group("编辑", "Editing", "search", vec![
             Ctl::Big(C::new("rb-find", "查找替换", "Find & replace", "search", |v, w, cx| v.open_find(w, cx)).keys("⌘F")),
@@ -127,6 +194,9 @@ pub fn ribbon() -> Ribbon<WriterView> {
             Ctl::Big(C::new("rb-comment", "批注", "Comment", "comment", |v, w, cx| v.open_comment_dialog(w, cx))),
             Ctl::Big(C::new("rb-date", "日期", "Date", "calendar_ltr", |v, _, cx| v.insert_date(cx))),
         ]),
+        group("符号", "Symbols", "number_symbol", vec![
+            Ctl::Big(C::new("rb-symbol", "符号", "Symbol", "number_symbol", |v, w, cx| v.open_symbol_dialog(w, cx))),
+        ]),
     ]);
     let layout = tab("tab-layout", "页面布局", "Layout", vec![
         group("页面设置", "Page setup", "document_margins", vec![
@@ -138,6 +208,9 @@ pub fn ribbon() -> Ribbon<WriterView> {
         group("分隔符", "Breaks", "document_page_break", vec![
             Ctl::Big(C::new("rb-lay-break", "分页符", "Page break", "document_page_break", |v, w, cx| v.send_command(DocCommand::InsertPageBreak, w, cx))),
             Ctl::Big(C::new("rb-section", "分节符（下一页）", "Section break (next page)", "document_layout_top", |v, _, cx| v.insert_section_break(cx))),
+        ]),
+        group("页面背景", "Page background", "paint_brush", vec![
+            Ctl::Menu { cmd: C::new("rb-page-color", "页面颜色", "Page color", "paint_brush", |v, _, cx| v.open_ribbon_menu("rb-page-color", cx)), items: palette(Some(("无颜色", "No color")), |v: &mut WriterView, c, _, cx| v.set_page_color(c, cx)), big: true },
         ]),
         group("当前", "Current", "document", vec![Ctl::Custom { width: 160., render: Rc::new(|v: &WriterView, _, _| div().w(px(160.)).text_size(px(11.)).line_height(px(15.)).text_color(crate::fluent::text_secondary()).child(v.page_setup().summary()).into_any_element()) }]),
     ]);

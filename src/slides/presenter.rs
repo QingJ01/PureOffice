@@ -21,6 +21,18 @@ pub(super) fn navigation(key:&str,current:usize,count:usize) -> Option<Step> {
         "home"=>Step::Slide(0),"end"=>Step::Slide(count-1),_=>Step::Exit,
     })
 }
+/// `navigation` over the slides that 放映 shows: hidden ones are passed over.
+pub(super) fn visible_navigation(key:&str,current:usize,hidden:&[bool]) -> Option<Step> {
+    let n=hidden.len();let step=navigation(key,current,n)?;
+    let Step::Slide(j)=step else {return Some(step)};
+    if !hidden.get(j).copied().unwrap_or(false) {return Some(step);}
+    Some(match key {
+        "right"|"down"|"space"|"enter"|"pagedown"=>(j+1..n).find(|&k|!hidden[k]).map(Step::Slide).unwrap_or(Step::Exit),
+        "left"|"up"|"pageup"|"backspace"=>(0..j).rev().find(|&k|!hidden[k]).map(Step::Slide).unwrap_or(Step::Slide(current)),
+        "home"=>(0..n).find(|&k|!hidden[k]).map(Step::Slide).unwrap_or(step),
+        _=>(0..n).rev().find(|&k|!hidden[k]).map(Step::Slide).unwrap_or(step),
+    })
+}
 pub(super) fn shortcuts_allowed(editing:bool,text_field_focused:bool)->bool {!editing&&!text_field_focused}
 pub(super) fn restore_focus_after_exit(showing:bool,text_field_focused:bool)->bool {showing&&!text_field_focused}
 
@@ -69,8 +81,8 @@ impl SlidesView {
         let current=window.display(cx).map(|d|d.id());let other=cx.displays().into_iter().find(|d|Some(d.id())!=current);
         if other.is_none()&&window.is_fullscreen() {self.note=Some("请先退出窗口全屏，再打开单屏独立放映 / Leave full screen before opening a separate window on one display".into());cx.notify();return;}
         let bounds=other.as_ref().map(|d|WindowBounds::Fullscreen(d.bounds())).unwrap_or_else(||WindowBounds::Windowed(Bounds::centered(current,size(px(800.),px(500.)),cx)));
-        let owner=cx.weak_entity();let controller=window.window_handle();
-        self.show=Some(self.current.min(self.pres.slides.len()-1));self.presenter=true;self.show_fullscreen=false;self.show_started=Some(std::time::Instant::now());
+        let owner=cx.weak_entity();let controller=window.window_handle();self.show_window=Some(controller);
+        self.show=Some(self.first_visible(self.current.min(self.pres.slides.len()-1)));self.presenter=true;self.show_fullscreen=false;self.show_started=Some(std::time::Instant::now());
         let started=self.show_started;let display=other.map(|d|d.id());window.focus(&self.focus);
         // open_window draws synchronously; the controller must not be borrowed then.
         cx.defer(move |cx| {
@@ -90,10 +102,12 @@ impl SlidesView {
         self.clear_object_build();
         if let Some(i)=self.show.take() {self.clear_curve_mode();if self.current!=i {self.current=i;self.clear_animation_selection();}}
         self.selected=None;self.extra_sel.clear();self.group_stack.clear();self.cell_sel=None;self.drag=None;
-        self.presenter=false;self.show_started=None;self.show_anim=None;
+        self.presenter=false;self.show_started=None;self.show_anim=None;self.show_window=None;self.ink=Default::default();self.advance_token=self.advance_token.wrapping_add(1);
     }
     pub(super) fn navigate_show(&mut self,key:&str,window:&mut Window,cx:&mut Context<Self>) -> bool {
-        let Some(i)=self.show else {return false};let Some(step)=navigation(key,i,self.pres.slides.len()) else {return false};
+        let Some(i)=self.show else {return false};let hidden:Vec<bool>=self.pres.slides.iter().map(|s|s.hidden).collect();let Some(mut step)=visible_navigation(key,i,&hidden) else {return false};
+        // 循环放映: past the last slide comes the first again; only Escape ends it.
+        if step==Step::Exit&&key!="escape"&&self.pres.loop_show() {step=Step::Slide(self.first_visible(0));}
         let backward=matches!(key,"left"|"up"|"pageup"|"backspace");
         let animations=&self.pres.slides[i].animations;
         match build_navigation(key,self.animation.build,animations.builds(),self.build_elapsed(),animations.build_duration(self.animation.build)) {
@@ -114,7 +128,11 @@ impl SlidesView {
                 let (dx,dy,mw,mh,mx,my)=match kind.dir {Direction::Left=>(0.,0.,w*(1.-p),h,w*p,0.),Direction::Right=>(-w*(1.-p),0.,w*(1.-p),h,0.,0.),Direction::Up=>(0.,0.,w,h*(1.-p),0.,h*p),Direction::Down=>(0.,-h*(1.-p),w,h*(1.-p),0.,0.)};
                 div().w(px(w)).h(px(h)).overflow_hidden().child(div().w(px(w)).h(px(h)).relative().left(px(dx)).top(px(dy)).child(slide)).child(div().absolute().left(px(mx)).top(px(my)).w(px(mw)).h(px(mh)).bg(black())).into_any_element()
             }
-            (TransitionKind::Push,Some(p))=> {
+            (TransitionKind::Split|TransitionKind::Zoom,Some(p))=> {
+                let masks=super::design::reveal_masks(kind.kind,kind.dir,w,h,p);
+                div().w(px(w)).h(px(h)).relative().overflow_hidden().opacity(if kind.kind==TransitionKind::Zoom {p.max(0.2)} else {1.}).child(slide).children(masks.into_iter().filter(|m|m.2>0.&&m.3>0.).map(|(x,y,mw,mh)|div().absolute().left(px(x)).top(px(y)).w(px(mw)).h(px(mh)).bg(black()))).into_any_element()
+            }
+            (TransitionKind::Push|TransitionKind::Cover,Some(p))=> {
                 let (dx,dy)=match kind.dir {Direction::Left=>(w*(1.-p),0.),Direction::Right=>(-w*(1.-p),0.),Direction::Up=>(0.,h*(1.-p)),Direction::Down=>(0.,-h*(1.-p))};
                 div().w(px(w)).h(px(h)).overflow_hidden().child(div().w(px(w)).h(px(h)).relative().left(px(dx)).top(px(dy)).child(slide)).into_any_element()
             }
@@ -126,6 +144,16 @@ impl SlidesView {
 #[cfg(test)]
 mod tests {
     use super::{navigation,Step,build_navigation,BuildStep,restore_focus_after_exit,shortcuts_allowed};
+    #[test]
+    fn hidden_slides_are_passed_over() {
+        use super::visible_navigation;
+        let h=[false,true,false,true];
+        assert_eq!(visible_navigation("right",0,&h),Some(Step::Slide(2)));
+        assert_eq!(visible_navigation("right",2,&h),Some(Step::Exit));
+        assert_eq!(visible_navigation("left",2,&h),Some(Step::Slide(0)));
+        assert_eq!(visible_navigation("end",0,&h),Some(Step::Slide(2)));
+        assert_eq!(visible_navigation("escape",0,&h),Some(Step::Exit));
+    }
     #[test]
     fn clicks_step_builds_and_back_reverses_before_changing_slide() {
         assert_eq!(build_navigation("right",0,2,0,0),BuildStep::Start(1));

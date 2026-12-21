@@ -1,4 +1,4 @@
-//! 表格's Ribbon: 开始 / 插入 / 公式 / 数据 / 视图.
+//! 表格's Ribbon: 开始 / 插入 / 公式 / 数据 / 审阅 / 视图.
 
 use super::SheetView;
 use crate::ribbon::{Cmd, Ctl, Item, Items, Ribbon, fixed, group, palette, tab};
@@ -11,6 +11,10 @@ type C = Cmd<SheetView>;
 
 fn style(id: &'static str, zh: &'static str, en: &'static str, icon: &'static str, path: &'static str, value: &'static str) -> C {
     C::new(id, zh, en, icon, move |v, _, cx| v.set_style(path, value, cx))
+}
+
+fn valign(id: &'static str, zh: &'static str, en: &'static str, icon: &'static str, value: &'static str) -> C {
+    style(id, zh, en, icon, "alignment.vertical", value).on(move |v| v.active_style().alignment.unwrap_or_default().vertical.to_string() == value)
 }
 
 fn quick(id: &'static str, zh: &'static str, en: &'static str, icon: &'static str, f: &'static str) -> C {
@@ -52,6 +56,11 @@ pub fn ribbon() -> Ribbon<SheetView> {
             ])]),
             group("对齐方式", "Alignment", "text_align_center", vec![Ctl::Col(vec![
                 Ctl::Row(vec![
+                    Ctl::Icon(valign("sh-vt", "顶端对齐", "Top align", "align_top", "top")),
+                    Ctl::Icon(valign("sh-vm", "垂直居中", "Middle align", "align_center_horizontal", "center")),
+                    Ctl::Icon(valign("sh-vb", "底端对齐", "Bottom align", "align_bottom", "bottom")),
+                ]),
+                Ctl::Row(vec![
                     Ctl::Icon(style("sh-al", "左对齐", "Align left", "text_align_left", "alignment.horizontal", "left")),
                     Ctl::Icon(style("sh-ac", "居中", "Center", "text_align_center", "alignment.horizontal", "center")),
                     Ctl::Icon(style("sh-ar", "右对齐", "Align right", "text_align_right", "alignment.horizontal", "right")),
@@ -62,7 +71,9 @@ pub fn ribbon() -> Ribbon<SheetView> {
                         v.set_style("alignment.wrap_text", if on { "false" } else { "true" }, cx)
                     }).on(|v| v.active_style().alignment.is_some_and(|a| a.wrap_text))),
                 ]),
+            ]), Ctl::Col(vec![
                 Ctl::Small(C::new("sh-merge", "合并居中", "Merge & center", "table_cells_merge", |v, _, cx| v.merge_center(cx))),
+                Ctl::Small(C::new("sh-align-more", "对齐设置…", "Alignment settings…", "text_box_settings", |v, w, cx| v.open_format_cells(1, w, cx))),
             ])]),
             group("数字", "Number", "number_symbol", vec![Ctl::Col(vec![
                 Ctl::Combo { id: "sh-numfmt", width: 110., value: Rc::new(|v: &SheetView| format_name(&v.active_style().num_fmt).into()), items: fixed(FORMATS.iter().map(|&(zh, en, f)| Item::new(zh, en, None, move |v: &mut SheetView, _, cx| v.set_style("num_fmt", f, cx))).collect()) },
@@ -71,6 +82,7 @@ pub fn ribbon() -> Ribbon<SheetView> {
                     Ctl::Icon(style("sh-pct", "百分比", "Percent", "percent", "num_fmt", "0%")),
                     Ctl::Icon(style("sh-thou", "千位分隔", "Comma style", "text_number_format", "num_fmt", "#,##0.00")),
                 ]),
+                Ctl::Small(C::new("sh-format-cells", "设置单元格格式…", "Format cells…", "text_number_format", |v, w, cx| v.open_format_cells(0, w, cx)).keys("⌘1")),
             ])]),
             group("样式", "Styles", "table_simple", vec![Ctl::Col(vec![
                 Ctl::Menu { cmd: C::new("sh-cf", "条件格式", "Conditional formatting", "table_simple", |v, w, cx| v.open_cf(0, 0, w, cx)), items: cf_items(), big: false },
@@ -86,12 +98,25 @@ pub fn ribbon() -> Ribbon<SheetView> {
                     Ctl::Small(C::new("sh-del-row", "删除行", "Delete rows", "table_delete_row", |v, _, cx| v.delete_rows(cx))),
                     Ctl::Small(C::new("sh-del-col", "删除列", "Delete columns", "table_delete_column", |v, _, cx| v.delete_cols(cx))),
                 ]),
-                Ctl::Menu { cmd: C::new("sh-hide", "隐藏行", "Hide rows", "eye", |v, _, cx| v.hide(true, true, cx)), items: fixed(vec![
-                    Item::new("隐藏行", "Hide rows", None, |v: &mut SheetView, _, cx| v.hide(true, true, cx)),
-                    Item::new("取消隐藏行", "Unhide rows", None, |v: &mut SheetView, _, cx| v.hide(true, false, cx)),
-                    Item::new("隐藏列", "Hide columns", None, |v: &mut SheetView, _, cx| v.hide(false, true, cx)),
-                    Item::new("取消隐藏列", "Unhide columns", None, |v: &mut SheetView, _, cx| v.hide(false, false, cx)),
-                ]), big: false },
+                Ctl::Col(vec![
+                    Ctl::Menu { cmd: C::new("sh-hide", "隐藏行", "Hide rows", "eye", |v, _, cx| v.hide(true, true, cx)), items: fixed(vec![
+                        Item::new("隐藏行", "Hide rows", None, |v: &mut SheetView, _, cx| v.hide(true, true, cx)),
+                        Item::new("取消隐藏行", "Unhide rows", None, |v: &mut SheetView, _, cx| v.hide(true, false, cx)),
+                        Item::new("隐藏列", "Hide columns", None, |v: &mut SheetView, _, cx| v.hide(false, true, cx)),
+                        Item::new("取消隐藏列", "Unhide columns", None, |v: &mut SheetView, _, cx| v.hide(false, false, cx)),
+                        Item::new("隐藏工作表", "Hide sheet", None, |v: &mut SheetView, _, cx| { let s = v.sheet(); v.hide_sheet(s, cx) }),
+                        Item::new("取消隐藏工作表…", "Unhide sheet…", None, |v: &mut SheetView, w, cx| v.open_unhide(w, cx)),
+                    ]), big: false },
+                    Ctl::Menu { cmd: C::new("sh-format-menu", "格式", "Format", "table_simple", |v, w, cx| v.open_format_cells(0, w, cx)), items: fixed(vec![
+                        Item::new("行高…", "Row height…", None, |v: &mut SheetView, w, cx| v.open_size(true, w, cx)),
+                        Item::new("最适合的行高", "AutoFit row height", None, |v: &mut SheetView, w, cx| v.autofit(true, w, cx)),
+                        Item::new("列宽…", "Column width…", None, |v: &mut SheetView, w, cx| v.open_size(false, w, cx)),
+                        Item::new("最适合的列宽", "AutoFit column width", None, |v: &mut SheetView, w, cx| v.autofit(false, w, cx)),
+                        Item::new("重命名工作表", "Rename sheet", None, |v: &mut SheetView, w, cx| { let s = v.sheet(); v.open_rename_sheet(s, w, cx) }),
+                        Item::new("移动或复制工作表…", "Move or copy sheet…", None, |v: &mut SheetView, w, cx| { let s = v.sheet(); v.open_move_sheet(s, w, cx) }),
+                        Item::new("设置单元格格式…", "Format cells…", Some("text_number_format"), |v: &mut SheetView, w, cx| v.open_format_cells(0, w, cx)),
+                    ]), big: false },
+                ]),
             ]),
             group("编辑", "Editing", "autosum", vec![
                 Ctl::Big(quick("sh-sum", "自动求和", "AutoSum", "autosum", "SUM")),
@@ -107,7 +132,23 @@ pub fn ribbon() -> Ribbon<SheetView> {
         group("工作表", "Sheets", "add", vec![
             Ctl::Big(C::new("sh-new-sheet", "新建工作表", "New sheet", "add", |v, _, cx| if v.dlg.is_none(){v.add_sheet(cx)}).enabled(|v|v.dlg.is_none())),
             Ctl::Big(C::new("sh-rename-sheet", "重命名工作表", "Rename sheet", "text_edit_style", |v,w,cx| {let sheet=v.sheet();v.open_rename_sheet(sheet,w,cx)}).enabled(|v|v.dlg.is_none())),
-            Ctl::Big(C::new("sh-del-sheet", "删除工作表", "Delete sheet", "delete", |v, _, cx| if v.dlg.is_none(){v.delete_sheet(cx)}).enabled(|v|v.dlg.is_none()&&v.wb.sheet_names().len() > 1)),
+            Ctl::Big(C::new("sh-del-sheet", "删除工作表", "Delete sheet", "delete", |v, _, cx| if v.dlg.is_none(){v.delete_sheet(cx)}).enabled(|v|v.dlg.is_none()&&v.wb.visible_sheets().len() > 1)),
+            Ctl::Col(vec![
+                Ctl::Small(C::new("sh-move-sheet", "移动或复制…", "Move or copy…", "copy", |v, w, cx| { let s = v.sheet(); v.open_move_sheet(s, w, cx) }).enabled(|v| v.dlg.is_none())),
+                Ctl::Small(C::new("sh-hide-sheet", "隐藏工作表", "Hide sheet", "eye", |v, _, cx| { let s = v.sheet(); v.hide_sheet(s, cx) }).enabled(|v| v.dlg.is_none() && v.wb.visible_sheets().len() > 1)),
+                Ctl::Small(C::new("sh-unhide-sheet", "取消隐藏…", "Unhide…", "eye", |v, w, cx| v.open_unhide(w, cx)).enabled(|v| v.dlg.is_none() && !v.wb.hidden_sheets().is_empty())),
+            ]),
+            Ctl::Menu { cmd: C::new("sh-tab-color", "标签颜色", "Tab color", "color", |v, _, cx| { let s = v.sheet(); let c = v.fill_color; v.set_tab_color(s, Some(c), cx) }), items: palette(Some(("无颜色", "No color")), |v: &mut SheetView, c, _, cx| { let s = v.sheet(); v.set_tab_color(s, c, cx) }), big: false },
+        ]),
+        group("批注", "Comments", "comment", vec![
+            Ctl::Big(C::new("sh-comment-insert", "批注", "Comment", "comment", |v, w, cx| v.open_comment(w, cx)).enabled(|v| v.dlg.is_none())),
+        ]),
+        group("链接", "Links", "link", vec![
+            Ctl::Big(C::new("sh-link", "超链接", "Link", "link", |v, w, cx| v.open_link(w, cx)).keys("⌘K").enabled(|v| v.dlg.is_none())),
+            Ctl::Col(vec![
+                Ctl::Small(C::new("sh-link-open", "打开超链接", "Open link", "share", |v, _, cx| v.open_active_link(cx)).enabled(|v| { let (r, c) = v.cursor(); v.wb.link_at(v.sheet(), r, c).is_some() })),
+                Ctl::Small(C::new("sh-link-remove", "取消超链接", "Remove link", "dismiss", |v, _, cx| v.remove_links(cx)).enabled(|v| v.dlg.is_none())),
+            ]),
         ]),
         group("分析", "Analysis", "table", vec![
             Ctl::Menu { cmd:C::new("sh-chart", "图表", "Chart", "table", |v,_,cx| v.insert_chart(ChartKind::Column,cx)), items:fixed(vec![
@@ -125,9 +166,18 @@ pub fn ribbon() -> Ribbon<SheetView> {
         group("行和列", "Rows & columns", "table_insert_row", vec![
             Ctl::Big(C::new("sh-ins-row2", "插入行", "Insert rows", "table_insert_row", |v, _, cx| v.insert_rows(cx))),
             Ctl::Big(C::new("sh-ins-col2", "插入列", "Insert columns", "table_insert_column", |v, _, cx| v.insert_cols(cx))),
+            Ctl::Col(vec![
+                Ctl::Small(C::new("sh-row-height", "行高…", "Row height…", "line_horizontal_1", |v, w, cx| v.open_size(true, w, cx)).enabled(|v| v.dlg.is_none())),
+                Ctl::Small(C::new("sh-col-width", "列宽…", "Column width…", "line_thickness", |v, w, cx| v.open_size(false, w, cx)).enabled(|v| v.dlg.is_none())),
+            ]),
+            Ctl::Col(vec![
+                Ctl::Small(C::new("sh-fit-rows", "最适合的行高", "AutoFit row height", "page_fit", |v, w, cx| v.autofit(true, w, cx))),
+                Ctl::Small(C::new("sh-fit-cols", "最适合的列宽", "AutoFit column width", "page_fit", |v, w, cx| v.autofit(false, w, cx))),
+            ]),
         ]),
     ]);
     let formulas = tab("sh-tab-formulas", "公式", "Formulas", vec![group("函数库", "Function library", "math_formula", vec![
+        Ctl::Big(C::new("sh-insert-function", "插入函数", "Insert function", "math_formula", |v, w, cx| v.open_insert_function(w, cx)).keys("⇧F3").enabled(|v| v.dlg.is_none())),
         Ctl::Big(quick("sh-f-sum", "求和", "Sum", "autosum", "SUM")),
         Ctl::Big(quick("sh-f-avg", "平均值", "Average", "calculator", "AVERAGE")),
         Ctl::Big(quick("sh-f-count", "计数", "Count", "number_symbol", "COUNT")),
@@ -139,6 +189,7 @@ pub fn ribbon() -> Ribbon<SheetView> {
         group("排序", "Sort", "arrow_sort", vec![
             Ctl::Big(C::new("sh-asc", "升序", "Sort A→Z", "arrow_sort", |v, _, cx| v.sort(false, cx))),
             Ctl::Big(C::new("sh-desc", "降序", "Sort Z→A", "arrow_sort", |v, _, cx| v.sort(true, cx))),
+            Ctl::Big(C::new("sh-sort-custom", "自定义排序", "Custom sort", "arrow_sort", |v, w, cx| v.open_sort(w, cx)).enabled(|v| v.dlg.is_none())),
         ]),
         group("筛选", "Filter", "filter", vec![
             Ctl::Big(C::new("sh-autofilter", "自动筛选", "AutoFilter", "filter", |v, _, cx| v.toggle_filter(cx)).on(|v| v.wb.auto_filter(v.sheet()).is_some())),
@@ -151,7 +202,22 @@ pub fn ribbon() -> Ribbon<SheetView> {
             Ctl::Big(C::new("sh-data-validation", "数据验证", "Data Validation", "checkmark_square", |v, w, cx| v.open_data_validation(w, cx))),
             Ctl::Small(C::new("sh-data-validation-clear", "清除验证", "Clear validation", "dismiss", |v, _, cx| v.clear_data_validation(cx))),
         ]),
+        group("数据工具", "Data tools", "table", vec![
+            Ctl::Big(C::new("sh-split", "分列", "Text to columns", "table_insert_column", |v, w, cx| v.open_split(w, cx)).enabled(|v| v.dlg.is_none())),
+            Ctl::Big(C::new("sh-dedupe", "删除重复项", "Remove duplicates", "table_delete_row", |v, w, cx| v.open_dedupe(w, cx)).enabled(|v| v.dlg.is_none())),
+        ]),
         group("查找", "Find", "search", vec![Ctl::Big(C::new("sh-find2", "查找替换", "Find & replace", "search", |v, w, cx| v.open_find(w, cx)))]),
+    ]);
+    let review = tab("sh-tab-review", "审阅", "Review", vec![
+        group("批注", "Comments", "comment", vec![
+            Ctl::Big(C::new("sh-comment", "新建批注", "New comment", "comment", |v, w, cx| v.open_comment(w, cx)).keys("⇧F2").enabled(|v| v.dlg.is_none())),
+            Ctl::Big(C::new("sh-comment-delete", "删除批注", "Delete comment", "delete", |v, _, cx| v.delete_comments(cx)).enabled(|v| v.dlg.is_none())),
+            Ctl::Col(vec![
+                Ctl::Small(C::new("sh-comment-prev", "上一条批注", "Previous comment", "arrow_up", |v, _, cx| v.next_comment(true, cx))),
+                Ctl::Small(C::new("sh-comment-next", "下一条批注", "Next comment", "arrow_down", |v, _, cx| v.next_comment(false, cx))),
+                Ctl::Small(C::new("sh-comment-show", "显示所有批注", "Show all comments", "eye", |v, _, cx| { v.show_comments = !v.show_comments; cx.notify() }).on(|v| v.show_comments)),
+            ]),
+        ]),
     ]);
     let view = tab("sh-tab-view", "视图", "View", vec![
         group("冻结窗格", "Freeze panes", "table_freeze_row", vec![
@@ -178,7 +244,7 @@ pub fn ribbon() -> Ribbon<SheetView> {
     ]);
     Ribbon {
         family: Family::Sheet,
-        tabs: vec![home, insert, formulas, data, view],
+        tabs: vec![home, insert, formulas, data, review, view],
         file: Rc::new(|_v: &mut SheetView, _, _, cx| cx.emit(crate::office::DocViewEvent::Backstage)),
         state: |v| &mut v.ribbon,
     }

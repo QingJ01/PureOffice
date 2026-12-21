@@ -114,6 +114,7 @@ pub fn build_with_warnings(doc:&Document,setup:&crate::page::PageSetup,pages:&la
     let total = pages.pages.len();
     let note_nos=super::notes::note_numbers(doc);
     let (doc_w, doc_h) = setup.size_px();
+    let paper = setup.page_color.map(|c| palette::hex(c & 0xFF_FFFF));
     let mut out_pages = vec![];
     for (i, page) in pages.pages.iter().enumerate() {
         let setup = &page.setup;
@@ -122,6 +123,9 @@ pub fn build_with_warnings(doc:&Document,setup:&crate::page::PageSetup,pages:&la
         let number = i + 1;
         let mut out = PagePaint::default();
         out.size = Some((page_w * SCALE, page_h * SCALE));
+        if paper.is_some() {
+            out.items.push(Item::Rect { x: 0., y: 0., w: page_w, h: page_h, fill: paper, stroke: None });
+        }
         let hf = super::hf::page_layout(setup, number, total, page.section_first, false, false);
         paint_header_footer(&mut out, &hf.header);
         paint_header_footer(&mut out, &hf.footer);
@@ -134,6 +138,9 @@ pub fn build_with_warnings(doc:&Document,setup:&crate::page::PageSetup,pages:&la
                 if placed.atomic {
                     if let Some(warning)=paint_atomic(&mut out,toc,block,placed,(x,y,w),&note_nos,pages)? && !warnings.contains(&warning) {warnings.push(warning);}
                     continue;
+                }
+                if let Some(bg) = block.bg.as_ref().filter(|_| block.kind.has_text()).and_then(|n| theme::bg_swatch(&n.0)) {
+                    out.items.push(Item::Rect { x, y, w: (w - placed.indent_right.max(0.)).max(8.), h: placed.height(), fill: Some(rgba(bg)), stroke: None });
                 }
                 let text_x = if placed.marker.is_some() { x + layout::MARKER_W } else { x };
                 let text_w = w - if placed.marker.is_some() { layout::MARKER_W } else { 0. };

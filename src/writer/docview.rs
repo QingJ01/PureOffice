@@ -121,6 +121,7 @@ impl WriterView {
             format_marks: false,
             brush: None,
             brush_sticky: false,
+            fmt: Default::default(),
             text_menu: None,
             img_menu: None,
             img_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
@@ -233,11 +234,16 @@ impl WriterView {
     }
 
     pub fn open_font_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialogs.update(cx, |d, cx| d.open_font_dialog(Default::default(), window, cx));
+        // Seeded from the caret's run; OK applies only what the user changed.
+        let m = self.caret_marks();
+        let vert = |v| Some(m.vert == Some(v));
+        let current = super::dialogs::FontStyleResult { font: m.font.clone(), size_pt: self.size_value().parse().ok(), color: None, bold: Some(m.bold), italic: Some(m.italic), underline: Some(m.underline), strike: Some(m.strike), superscript: vert(crate::model::Vert::Superscript), subscript: vert(crate::model::Vert::Subscript) };
+        self.dialogs.update(cx, |d, cx| d.open_font_dialog(current, window, cx));
     }
 
     pub fn open_para_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialogs.update(cx, |d, cx| d.open_para_dialog(Default::default(), window, cx));
+        let current = self.paragraph_values();
+        self.dialogs.update(cx, |d, cx| d.open_para_dialog(current, window, cx));
     }
 
     pub fn open_table_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -406,7 +412,7 @@ impl WriterView {
 
     pub fn apply_dialog_result(&mut self, result: &DialogResult, window: &mut Window, cx: &mut Context<Self>) {
         let boundary = match result {
-            DialogResult::TrackingAuthor(_) | DialogResult::FromTemplate { .. } => None,
+            DialogResult::TrackingAuthor(_) | DialogResult::FromTemplate { .. } | DialogResult::InsertSymbol(_) => None,
             DialogResult::PageSetup { .. } if self.sect_edit.is_some() => None,
             DialogResult::PageSetup { .. } | DialogResult::HeaderFooter(_) | DialogResult::InsertTable { .. } | DialogResult::InsertToc { .. } => Some(crate::editor::core::TrackEditError::Structure),
             DialogResult::FontStyle(_) | DialogResult::Paragraph(_) => None,
@@ -501,6 +507,7 @@ impl WriterView {
             DialogResult::FromTemplate { .. } => {
                 self.toast("从模板新建由首页处理");
             }
+            DialogResult::InsertSymbol(text) => self.insert_text(text, cx),
         }
         self.focus.focus(window);
         cx.notify();
@@ -606,10 +613,7 @@ impl WriterView {
 
     /// 段落 → alignment + 段落属性 (M3).
     fn apply_paragraph(&mut self, para: &crate::writer::dialogs::ParaResult, _cx: &mut Context<Self>) {
-        if self.core.sel.is_collapsed() {
-            return;
-        }
-        let ids = self.core.selected_blocks();
+        let ids = self.para_targets();
         let align = para.align.map(|kind| match kind {
             "center" => crate::model::Align::Center,
             "right" => crate::model::Align::Right,
@@ -622,6 +626,7 @@ impl WriterView {
         let space_before = para.space_before_pt;
         let space_after = para.space_after_pt;
         let line_spacing = para.line_spacing;
+        let rule = para.line_rule.unwrap_or_default();
         self.core.update_paragraph_format(&ids, move |format| {
             if let Some(align) = align { format.align = align; }
             let p = &mut format.para;
@@ -643,8 +648,14 @@ impl WriterView {
                 p.space_after = crate::page::pt_to_px(v);
             }
             if let Some(v) = line_spacing {
-                p.line_spacing = v.max(0.);
-                p.absolute_line_spacing = None;
+                use crate::model::AbsoluteLineSpacing as A;
+                use crate::writer::dialogs::LineRule;
+                let twips = (v * 20.).round() as i32;
+                match rule {
+                    LineRule::Multiple => { p.line_spacing = v.max(0.); p.absolute_line_spacing = None; }
+                    LineRule::AtLeast => { p.line_spacing = 0.; p.absolute_line_spacing = Some(A::AtLeast(twips)); }
+                    LineRule::Exact => { p.line_spacing = 0.; p.absolute_line_spacing = Some(A::Exact(twips)); }
+                }
             }
         });
         self.core.dirty = false;

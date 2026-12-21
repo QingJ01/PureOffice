@@ -72,6 +72,18 @@ pub(super) fn conditional(error:&str)->SharedString {let (zh,en)=conditional_lab
 pub(super) fn defined_name(error:&str)->SharedString {let (zh,en)=name_labels(error);crate::settings::tr(zh,en).into()}
 pub(super) fn sheet_rename(error:&str)->SharedString {let (zh,en)=sheet_rename_labels(error);crate::settings::tr(zh,en).into()}
 pub(super) fn data_validation(error:&str)->SharedString {let (zh,en)=data_validation_labels(error);crate::settings::tr(zh,en).into()}
+fn tool_labels(error:&str)->(&'static str,&'static str) {
+    let error=error.to_ascii_lowercase();
+    if error.contains("threaded") {("此工作表包含线程批注，批注只读。","This sheet has threaded comments; notes are read-only.")}
+    else if error.contains("needs text") {("批注内容不能为空。","A comment needs text.")}
+    else if error.contains("sort key") {("排序依据无效：请为每个条件选择区域内的列。","Invalid sort key: choose a column inside the range for each level.")}
+    else if error.contains("at least one column")||error.contains("column is outside") {("请至少选择区域内的一列。","Choose at least one column inside the range.")}
+    else if error.contains("last column") {("分列结果超出最后一列。","The split fields run past the last column.")}
+    else if error.contains("visible sheet") {("工作簿至少要保留一张可见工作表。","A workbook must keep at least one visible sheet.")}
+    else {("操作失败，请检查所选区域后重试。","The operation failed. Check the selection and try again.")}
+}
+pub(super) fn comment(error:&str)->SharedString {let (zh,en)=tool_labels(error);crate::settings::tr(zh,en).into()}
+pub(super) fn tool(error:&str)->SharedString {let (zh,en)=tool_labels(error);crate::settings::tr(zh,en).into()}
 
 #[cfg(test)]
 mod tests {

@@ -12,6 +12,31 @@ impl Presentation {
                 if kind==FileKind::Ppt {r.add_detail("slides.animations",format!("幻灯片 {}：对象动画不能写入旧 PPT；请保存为 PPTX",i+1),format!("Slide {}: object animations cannot be written to legacy PPT; save as PPTX",i+1),false);}
             }
         }
+        if kind==FileKind::Ppt {
+            // 旧 PPT 写出只保留粗体、斜体、下划线、颜色与字号；这些段落／文字格式会丢失。
+            fn text_losses(ss:&[Shape],out:&mut Vec<&'static str>) {
+                for s in ss {
+                    for p in s.text.iter().flat_map(|t|&t.paras) {
+                        if p.numbered {out.push("编号 / numbering");}
+                        if p.line_spacing.is_some()||p.space_before.is_some()||p.space_after.is_some() {out.push("行距与段间距 / line and paragraph spacing");}
+                        for r in &p.runs {
+                            if r.strike {out.push("删除线 / strikethrough");}
+                            if r.baseline!=0 {out.push("上标与下标 / superscript and subscript");}
+                            if r.highlight.is_some() {out.push("突出显示 / highlight");}
+                            if r.link.is_some() {out.push("超链接 / hyperlinks");}
+                        }
+                    }
+                    text_losses(&s.children,out);
+                }
+            }
+            if self.slides.iter().any(|s|s.section.is_some()) {r.add_detail("slides.text","节不能写入旧 PPT".to_string(),"Sections cannot be written to legacy PPT".to_string(),false);}
+            if self.loop_show() {r.add_detail("slides.text","循环放映设置不能写入旧 PPT".to_string(),"The loop-until-Esc setting cannot be written to legacy PPT".to_string(),false);}
+            for (i,s) in self.slides.iter().enumerate() {
+                if s.hidden {r.add_detail("slides.text",format!("幻灯片 {}：隐藏状态不能写入旧 PPT",i+1),format!("Slide {}: the hidden state cannot be written to legacy PPT",i+1),false);}
+                let mut l=vec![];text_losses(&s.shapes,&mut l);l.sort();l.dedup();
+                for loss in l {let (zh,en)=loss.split_once(" / ").unwrap_or((loss,loss));r.add_detail("slides.text",format!("幻灯片 {}：{zh}不能写入旧 PPT",i+1),format!("Slide {}: {en} cannot be written to legacy PPT",i+1),false);}
+            }
+        }
         if let Some(xml)=self.pkg.text("pureoffice/legacy-ppt-losses.xml")&&let Some(root)=crate::xml::parse(&xml) {
             for loss in root.els("loss") {let text=loss.text.clone();r.add_detail("slides.import",text.clone(),text,false);}
         }
