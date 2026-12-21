@@ -11,13 +11,15 @@ use crate::Workbook;
 pub fn parse_address(address: &str, tooltip: Option<String>) -> Option<Link> {
     let a = address.trim();
     if a.is_empty() { return None }
+    // `get`, not slicing: the address may start with 数据 or another wide character.
+    let starts = |p: &str| a.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
     let scheme = a.find("://").is_some_and(|i| a[..i].chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)))
-        || ["mailto:", "file:", "tel:"].iter().any(|p| a.len() >= p.len() && a[..p.len()].eq_ignore_ascii_case(p));
+        || ["mailto:", "file:", "tel:"].iter().any(|p| starts(p));
     if let Some(location) = a.strip_prefix('#') { return Some(Link::Internal { location: location.trim().into(), tooltip }) }
     if !scheme && a.contains('!') { return Some(Link::Internal { location: a.into(), tooltip }) }
     let target = if scheme { a.into() }
         else if a.contains('@') && !a.contains(char::is_whitespace) { format!("mailto:{a}") }
-        else if a.len() > 4 && a[..4].eq_ignore_ascii_case("www.") { format!("https://{a}") }
+        else if a.len() > 4 && starts("www.") { format!("https://{a}") }
         else { a.into() };
     Some(Link::External { target, tooltip })
 }
@@ -87,6 +89,11 @@ mod tests {
         assert_eq!(parse_address("#Sheet2!B3", Some("tip".into())), Some(Link::Internal { location: "Sheet2!B3".into(), tooltip: Some("tip".into()) }));
         assert_eq!(parse_address("'My Sheet'!A1", None), Some(Link::Internal { location: "'My Sheet'!A1".into(), tooltip: None }));
         assert_eq!(parse_address("   ", None), None);
+        // Wide characters where a scheme prefix would end must not panic.
+        assert_eq!(parse_address("#数据!A1", None), Some(Link::Internal { location: "数据!A1".into(), tooltip: None }));
+        assert_eq!(parse_address("数据!A1", None), Some(Link::Internal { location: "数据!A1".into(), tooltip: None }));
+        assert_eq!(parse_address("报告文件.xlsx", None), ext("报告文件.xlsx"));
+        assert_eq!(parse_address("w数据表", None), ext("w数据表"));
         let l = parse_address("#Total", None).unwrap();
         assert_eq!(address_of(&l), "#Total");
         assert_eq!(address_of(&parse_address("www.a.b", None).unwrap()), "https://www.a.b");

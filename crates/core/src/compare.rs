@@ -174,6 +174,7 @@ fn place_marks(blocks: &mut [Block]) {
 
 /// Compare `original` with `revised`; changes are attributed to `author`.
 pub fn compare(original: &Document, revised: &Document, author: &str, date: &str) -> Compared {
+    let original = &distinct_comments(original, revised);
     let mut cx = Ctx { author: if author.trim().is_empty() { "Local Author".into() } else { author.trim().into() }, date: date.into(), next: 0, ins: 0, del: 0, objects: 0 };
     let (ka, kb): (Vec<String>, Vec<String>) = (original.blocks.iter().map(key).collect(), revised.blocks.iter().map(key).collect());
     let ops = diff(&ka, &kb);
@@ -198,10 +199,33 @@ pub fn compare(original: &Document, revised: &Document, author: &str, date: &str
         k = end;
     }
     place_marks(&mut blocks);
-    let mut doc = Document { title: revised.title.clone(), styles: revised.styles.clone(), blocks, ..Default::default() };
+    // 批注: the revised document's, and the original's that deleted text still anchors.
+    let mut anchored = std::collections::HashSet::new();
+    each_text(&blocks, &mut |t| anchored.extend(t.runs.iter().filter_map(|r| r.marks.comment.clone())));
+    let mut comments = revised.comments.clone();
+    comments.extend(original.comments.iter().filter(|c| anchored.contains(&c.id) && !revised.comments.iter().any(|r| r.id == c.id)).cloned());
+    let mut doc = Document { title: revised.title.clone(), styles: revised.styles.clone(), blocks, comments, ..Default::default() };
     if doc.blocks.is_empty() { doc.blocks.push(Block::text("")); }
     doc.tracking.author = cx.author.clone();
     Compared { doc, insertions: cx.ins, deletions: cx.del, objects: cx.objects }
+}
+
+/// The original with each comment whose id the revised document gives to a
+/// different comment renamed, anchors included, so both can be kept.
+fn distinct_comments(original: &Document, revised: &Document) -> Document {
+    let mut out = original.clone();
+    let taken = |id: &str| revised.comments.iter().chain(&original.comments).any(|c| c.id == id);
+    let mut renamed = std::collections::HashMap::new();
+    for c in &mut out.comments {
+        if !revised.comments.iter().any(|r| r.id == c.id && r != c) { continue }
+        let id = (1..).map(|n| format!("{}-{n}", c.id)).find(|id| !taken(id) && !renamed.values().any(|v| v == id)).unwrap_or_default();
+        renamed.insert(c.id.clone(), id.clone());
+        c.id = id;
+    }
+    if !renamed.is_empty() {
+        each_text_mut(&mut out.blocks, &mut |t| for r in &mut t.runs { if let Some(id) = r.marks.comment.as_ref().and_then(|c| renamed.get(c)) { r.marks.comment = Some(id.clone()); } });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -210,6 +234,38 @@ mod tests {
     use crate::editor::core::Core;
 
     fn doc(texts: &[&str]) -> Document { Document { blocks: texts.iter().map(|t| Block::text(t)).collect(), ..Default::default() } }
+
+    /// A paragraph whose first `n` bytes carry comment `id`.
+    fn noted(text: &str, n: usize, id: &str) -> Block {
+        let mut b = Block::text(text);
+        b.text.runs = vec![Run { len: n, marks: Marks { comment: Some(id.into()), ..Default::default() } }, Run { len: text.len() - n, marks: Marks::default() }];
+        b
+    }
+
+    #[test]
+    fn comments_survive_and_clashing_ids_are_kept_apart() {
+        let note = |id: &str, text: &str| Comment::new(id, "Ann", "2026-12-21", text);
+        let original = Document { blocks: vec![Block::text("Keep this."), noted("Old words stay here.", 3, "1")], comments: vec![note("1", "old note")], ..Default::default() };
+        let revised = Document { blocks: vec![noted("Keep this.", 4, "1"), Block::text("New words stay here.")], comments: vec![note("1", "new note")], ..Default::default() };
+        // The same document: every comment comes through.
+        let same = compare(&revised, &revised, "Bo", "2026-12-21").doc;
+        assert_eq!(same.comments, revised.comments);
+        assert!(comment_anchor(&same.blocks, "1").is_some());
+        // The deleted "Old" keeps its note under a new id beside the revised one.
+        let both = compare(&original, &revised, "Bo", "2026-12-21").doc;
+        let ids: Vec<(&str, &str)> = both.comments.iter().map(|c| (c.id.as_str(), c.text.as_str())).collect();
+        assert_eq!(ids, [("1", "new note"), ("1-1", "old note")]);
+        assert!(comment_anchor(&both.blocks, "1").is_some() && comment_anchor(&both.blocks, "1-1").is_some());
+        // Saved as DOCX, both notes come back.
+        let back = crate::docx::import(&crate::docx::export(&both, &Default::default()).bytes, &Default::default()).unwrap().doc;
+        let mut texts: Vec<&str> = back.comments.iter().map(|c| c.text.as_str()).collect();
+        texts.sort();
+        assert_eq!(texts, ["new note", "old note"]);
+        // Dropped text keeps its note as a deletion.
+        let gone = Document { blocks: vec![Block::text("Keep this.")], ..Default::default() };
+        let kept = compare(&original, &gone, "Bo", "2026-12-21").doc.comments;
+        assert_eq!(kept.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["old note"]);
+    }
 
     fn shown(d: &Document, kind: TrackKind) -> String {
         d.blocks.iter().map(|b| b.text.spans().filter(|(_, m)| m.tracked.as_ref().is_none_or(|t| t.kind != kind)).map(|(r, _)| b.text.text[r].to_string()).collect::<String>()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("|")

@@ -379,7 +379,21 @@ impl Workbook {
             Some(&(r1, c1, r2, c2)) if setup.fit => {
                 let sw = if setup.fit_w > 0 { aw * setup.fit_w as f32 / total(&widths, c1, c2) } else { f32::INFINITY };
                 let sh = if setup.fit_h > 0 { ah * setup.fit_h as f32 / total(&heights, r1, r2) } else { f32::INFINITY };
-                sw.min(sh).min(1.)
+                let first = sw.min(sh).min(1.);
+                // Repeated titles take room on every page after the first:
+                // shrink further until the real pagination fits.
+                let count = |s: f32, rows: bool| {
+                    let (v, (a, b), t, room) = if rows { (&heights, (r1, r2), title_rows, ah) } else { (&widths, (c1, c2), title_cols, aw) };
+                    let sized: Vec<f32> = v.iter().map(|x| x * s).collect();
+                    let lead = |at: i32| t.filter(|t| at > t.0).map_or(0., |t| (t.0.max(1)..=t.1.min(at - 1)).filter_map(|i| sized.get(i as usize - 1)).sum());
+                    bands(&sized, a, b, room, &[], lead).len() as i32
+                };
+                let fits = |s: f32| (setup.fit_h <= 0 || count(s, true) <= setup.fit_h) && (setup.fit_w <= 0 || count(s, false) <= setup.fit_w);
+                if fits(first) { first } else {
+                    let (mut lo, mut hi) = (first * 0.1, first);
+                    for _ in 0..24 { let mid = (lo + hi) / 2.; if fits(mid) { lo = mid } else { hi = mid } }
+                    lo
+                }
             }
             _ => setup.scale.clamp(10, 400) as f32 / 100.,
         };
@@ -498,5 +512,25 @@ mod tests {
         let fit = w.layout(0, 100, 3);
         assert_eq!(fit.pages.len(), 1);
         assert!(fit.scale <= 1.);
+    }
+
+    #[test]
+    fn fit_to_pages_leaves_room_for_repeated_titles() {
+        let mut w = Workbook::new("fit");
+        for r in 1..=100 { w.model.set_user_input(0, r, 1, &r.to_string()).unwrap(); }
+        for c in 1..=40 { w.model.set_user_input(0, 1, c, "x").unwrap(); }
+        w.set_print_titles(0, Some((1, 1)), Some((1, 2))).unwrap();
+        let mut ps = w.page_setup(0); ps.fit = true; ps.fit_w = 0; ps.fit_h = 2; w.set_page_setup(0, ps.clone());
+        let tall = w.layout(0, 100, 1);
+        assert_eq!(tall.pages.len(), 2, "{:?}", tall.pages);
+        assert_eq!(tall.pages[1].rows.1, 100);
+        // No smaller than needed: a little larger would spill onto a third page.
+        let titled = |scale: f32| { let h: Vec<f32> = tall.heights.iter().map(|x| x * scale).collect(); let room = tall.paper.1 - tall.margins[2] - tall.margins[3] - tall.heading; bands(&h, 1, 100, room, &[], |at| if at > 1 { h[0] } else { 0. }).len() };
+        assert_eq!(titled(tall.scale), 2);
+        assert_eq!(titled(tall.scale * 1.01), 3);
+        // Columns too: two pages wide with two repeated columns.
+        ps.fit_w = 2; ps.fit_h = 0; w.set_page_setup(0, ps);
+        let wide = w.layout(0, 1, 40);
+        assert_eq!(wide.pages.iter().map(|p| p.cols).collect::<std::collections::BTreeSet<_>>().len(), 2, "{:?}", wide.pages);
     }
 }

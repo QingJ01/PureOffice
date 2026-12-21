@@ -273,6 +273,29 @@ impl Workbook {
         self.x.tables.iter().map(|t| t.name.clone()).chain(self.defined_names().into_iter().map(|d| d.0)).collect()
     }
 
+    /// Hands the tables to IronCalc so `Table1[Column]` in formulas typed
+    /// from now on resolves against their current ranges and header names.
+    /// `gone` names tables just removed; IronCalc's other tables (ones this
+    /// model couldn't read) are kept.
+    pub(crate) fn sync_calc_tables(&mut self, gone: &[String]) {
+        let mut all = self.model.get_tables().clone();
+        let mine: Vec<calc::types::Table> = self.x.tables.iter().map(|t| {
+            let mut t = t.clone();
+            self.sync_names(&mut t);
+            calc::types::Table {
+                name: t.name.clone(), display_name: t.name.clone(), sheet_name: t.sheet.clone(), reference: span_ref(t.range),
+                totals_row_count: t.totals as u32, header_row_count: t.header as u32,
+                header_row_dxf_id: None, data_dxf_id: None, totals_row_dxf_id: None,
+                columns: t.columns.iter().map(|c| calc::types::TableColumn { id: c.id, name: c.name.clone(), totals_row_label: c.totals_label.clone(), totals_row_function: c.totals_fn.clone(), ..Default::default() }).collect(),
+                style_info: calc::types::TableStyleInfo { name: t.style.clone(), show_first_column: t.first_col, show_last_column: t.last_col, show_row_stripes: t.row_stripes, show_column_stripes: t.col_stripes },
+                has_filters: t.filter.is_some(),
+            }
+        }).collect();
+        all.retain(|k, _| !gone.iter().chain(mine.iter().map(|t| &t.name)).any(|n| n.eq_ignore_ascii_case(k)));
+        all.extend(mine.into_iter().map(|t| (t.name.clone(), t)));
+        if all != *self.model.get_tables() { self.model.set_tables(all); }
+    }
+
     /// 套用表格格式 / 插入表格: `range` becomes a table. Without a header
     /// row one is added above (`col` names it: "列1" …).
     pub fn create_table(&mut self, sheet: u32, range: Rect, header: bool, style: &str, prefix: &str, col: &str) -> Result<usize, String> {
@@ -294,6 +317,7 @@ impl Workbook {
         let mut t = Table { sheet: name, name: tname, range: (r1, c1, r2, c2), header: true, style: Some(style.to_string()), row_stripes: true, filter: Some(AutoFilter { range: (r1, c1, r2, c2), cols: vec![] }), ..Default::default() };
         self.sync_names(&mut t);
         self.x.tables.push(t);
+        self.sync_calc_tables(&[]);
         self.model.evaluate();
         Ok(self.x.tables.len() - 1)
     }
@@ -342,6 +366,7 @@ impl Workbook {
         let fr = t.filter_range();
         if let Some(f) = &mut t.filter { f.range = fr; }
         self.x.tables[i] = t;
+        self.sync_calc_tables(&[]);
         self.model.evaluate();
         Ok(())
     }
@@ -359,6 +384,7 @@ impl Workbook {
         if let Some(f) = &mut t.filter { f.range = fr; if old_c1 != range.1 { f.cols.clear(); } }
         self.sync_names(&mut t);
         self.x.tables[i] = t;
+        self.sync_calc_tables(&[]);
         Ok(())
     }
 
@@ -385,12 +411,20 @@ impl Workbook {
         }
         if t.filter.as_ref().is_some_and(|f| !f.cols.is_empty()) { let (a, b) = t.data_rows(); if b >= a { self.model.set_rows_hidden(sheet, a, b, false)?; } }
         self.x.tables.remove(i);
+        self.sync_calc_tables(&[t.name]);
         Ok(())
     }
 
     /// Typing just below a table (without a totals row) or just right of
     /// it makes it grow, like the spreadsheet apps' auto-expansion.
+    /// Also refreshes IronCalc's copy, since a header cell may have changed.
     pub fn grow_table_for(&mut self, sheet: u32, r: i32, c: i32) -> bool {
+        let grew = self.grow_table(sheet, r, c);
+        if !self.x.tables.is_empty() { self.sync_calc_tables(&[]); }
+        grew
+    }
+
+    fn grow_table(&mut self, sheet: u32, r: i32, c: i32) -> bool {
         if self.model.get_cell_content(sheet, r, c).unwrap_or_default().is_empty() { return false }
         let Some(name) = self.sheet_name(sheet) else { return false };
         let Some(i) = self.x.tables.iter().position(|t| t.sheet == name && ((r == t.range.2 + 1 && !t.totals && (t.range.1..=t.range.3).contains(&c)) || (c == t.range.3 + 1 && (t.range.0..=t.range.2).contains(&r)))) else { return false };
@@ -441,9 +475,10 @@ impl Workbook {
             let fr = t.filter_range();
             if let Some(f) = &mut t.filter { f.range = fr; }
         }
-        for i in gone.into_iter().rev() { self.x.tables.remove(i); }
+        let gone: Vec<String> = gone.into_iter().rev().map(|i| self.x.tables.remove(i).name).collect();
         let mine: Vec<usize> = self.x.tables.iter().enumerate().filter(|(_, t)| t.sheet == name && t.header).map(|(i, _)| i).collect();
         for i in mine { let mut t = self.x.tables[i].clone(); self.sync_names(&mut t); self.x.tables[i] = t; }
+        if !gone.is_empty() || self.x.tables.iter().any(|t| t.sheet == name) { self.sync_calc_tables(&gone); }
     }
 
     /// How a table cell paints under its style, if it sits in a table.
@@ -485,6 +520,7 @@ impl Workbook {
 mod tests {
     use super::*;
     use pureoffice_opc::FileKind;
+    use crate::history::WorkbookHistory;
 
     fn data() -> Workbook {
         let mut wb = Workbook::new("tables");
@@ -558,6 +594,33 @@ mod tests {
         let st = back.model.get_cell_style(0, 2, 3).unwrap();
         assert_eq!(back.model.resolve_color(&st.fill.color), "#C6EFCE");
         assert_eq!(back.model.resolve_color(&st.font.color), "#006100");
+    }
+
+    #[test]
+    fn structured_references_follow_new_grown_and_removed_tables() {
+        let mut wb = data();
+        let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "Column").unwrap();
+        let sum = |wb: &mut Workbook, r: i32| { wb.model.set_user_input(0, r, 6, "=SUM(Table1[金额])").unwrap(); wb.model.evaluate(); wb.model.get_formatted_cell_value(0, r, 6).unwrap() };
+        assert_eq!(sum(&mut wb, 1), "35");
+        // Typing below grows it; a formula typed afterwards sees the new row.
+        wb.model.set_user_input(0, 5, 1, "北").unwrap();
+        wb.model.set_user_input(0, 5, 3, "7").unwrap();
+        assert!(wb.grow_table_for(0, 5, 3));
+        assert_eq!(sum(&mut wb, 2), "42");
+        // A renamed header renames the column for new formulas.
+        wb.model.set_user_input(0, 1, 3, "Amount").unwrap();
+        wb.grow_table_for(0, 1, 3);
+        wb.model.set_user_input(0, 3, 6, "=SUM(Table1[Amount])").unwrap();
+        wb.model.evaluate();
+        assert_eq!(wb.model.get_formatted_cell_value(0, 3, 6).unwrap(), "42");
+        // Undo keeps IronCalc's copy in step with the model's.
+        let mut h = WorkbookHistory::new(&wb);
+        wb.resize_table(i, (1, 1, 3, 3)).unwrap();
+        h.record(&wb);
+        h.undo(&mut wb).unwrap();
+        assert_eq!(wb.model.get_tables()["Table1"].reference, "A1:C5");
+        wb.convert_table_to_range(i).unwrap();
+        assert!(wb.model.get_tables().is_empty());
     }
 
     #[test]

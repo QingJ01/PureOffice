@@ -904,6 +904,26 @@ hello &lt;world&gt;</t></r></text></comment><comment ref="D5" authorId="1" shape
     }
 
     #[test]
+    fn undoing_a_rename_keeps_threaded_notes_read_only() {
+        let mut src = Package::read(&sample()).unwrap();
+        let sheet = sheet_part(&src, 0);
+        src.put("xl/threadedComments/threadedComment1.xml", r#"<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"/>"#, Some("application/vnd.ms-excel.threadedcomments+xml"));
+        let mut rels = src.rels(&sheet);
+        rels.push(Rel { id: next_rel_id(&rels), kind: "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment".into(), target: "xl/threadedComments/threadedComment1.xml".into(), external: false });
+        src.set_rels(&sheet, &rels);
+        let mut w = Workbook::open(&src.write(), FileKind::Xlsx, "notes").unwrap();
+        let mut h = crate::history::WorkbookHistory::new(&w);
+        w.rename_sheet(0, "Renamed").unwrap();
+        h.record(&w);
+        assert!(w.comments_locked(0));
+        h.undo(&mut w).unwrap();
+        assert_eq!(w.sheet_name(0).as_deref(), Some("Sheet1"));
+        assert!(w.comments_locked(0) && w.set_comment(0, 3, 3, "Ann", "x").is_err());
+        h.redo(&mut w).unwrap();
+        assert!(w.comments_locked(0));
+    }
+
+    #[test]
     fn renamed_sheet_keeps_its_notes_and_the_old_name_does_not_inherit_them() {
         let mut w = Workbook::open(&sample(), FileKind::Xlsx, "notes").unwrap();
         w.rename_sheet(0, "数据").unwrap();

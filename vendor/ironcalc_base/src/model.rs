@@ -657,6 +657,15 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// pureoffice: replaces the workbook's tables (created, resized or
+    /// removed by the caller) and gives them to the parser, so formulas typed
+    /// from now on resolve `Table1[Column]` against the current ranges.
+    /// Formulas already stored keep the ranges they were parsed with.
+    pub fn set_tables(&mut self, tables: HashMap<String, Table>) {
+        self.parser.set_tables(tables.clone());
+        self.workbook.tables = tables;
+    }
+
     /// pureoffice: recalculates one sheet (Shift+F9 in manual calculation):
     /// the workbook is evaluated, then every other sheet gets back the
     /// results it had, so only `sheet` shows new values.

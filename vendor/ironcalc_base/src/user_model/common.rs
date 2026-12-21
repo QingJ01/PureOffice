@@ -394,6 +394,16 @@ impl<'a> UserModel<'a> {
         self.model.evaluate()
     }
 
+    /// pureoffice: the workbook's tables. See [Model::set_tables].
+    pub fn get_tables(&self) -> &HashMap<String, crate::types::Table> {
+        &self.model.workbook.tables
+    }
+
+    /// pureoffice: replaces the workbook's tables. See [Model::set_tables].
+    pub fn set_tables(&mut self, tables: HashMap<String, crate::types::Table>) {
+        self.model.set_tables(tables)
+    }
+
     /// pureoffice: recalculates only `sheet`. See [Model::evaluate_sheet].
     pub fn evaluate_sheet(&mut self, sheet: u32) {
         self.model.evaluate_sheet(sheet)

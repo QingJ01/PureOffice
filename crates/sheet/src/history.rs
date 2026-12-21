@@ -16,6 +16,8 @@ pub(crate) struct WorkbookSnapshot {
     validation_dirty: HashSet<String>,
     comments: HashMap<String, Vec<CellComment>>,
     comments_dirty: HashSet<String>,
+    /// Sheets whose notes are read-only; renaming or deleting a sheet changes it.
+    comments_locked: HashSet<String>,
     x: crate::ext::Ext,
     selected_sheet: u32,
     selected_cell: (i32, i32),
@@ -34,12 +36,13 @@ impl WorkbookSnapshot {
         let validation_dirty = wb.validation_dirty.clone();
         let comments = wb.comments.clone();
         let comments_dirty = wb.comments_dirty.clone();
+        let comments_locked = wb.comments_locked.clone();
         let x = wb.x.clone();
         let selected_sheet = wb.model.get_selected_sheet();
         let (_, row, column) = wb.model.get_selected_cell();
-        let metadata_size = format!("{charts:?}{pivots:?}{filters:?}{print:?}{print_dirty:?}{validations:?}{validation_dirty:?}{comments:?}").len();
+        let metadata_size = format!("{charts:?}{pivots:?}{filters:?}{print:?}{print_dirty:?}{validations:?}{validation_dirty:?}{comments:?}{comments_locked:?}").len();
         let cost = model.len().saturating_add(metadata_size).saturating_add(x.cost());
-        Self { model, charts, pivots, filters, print, print_dirty, validations, validation_dirty, comments, comments_dirty, x, selected_sheet, selected_cell: (row, column), cost }
+        Self { model, charts, pivots, filters, print, print_dirty, validations, validation_dirty, comments, comments_dirty, comments_locked, x, selected_sheet, selected_cell: (row, column), cost }
     }
 
     fn same_document(&self, other: &Self) -> bool {
@@ -53,6 +56,7 @@ impl WorkbookSnapshot {
             && self.validation_dirty == other.validation_dirty
             && self.comments == other.comments
             && self.comments_dirty == other.comments_dirty
+            && self.comments_locked == other.comments_locked
             && self.x == other.x
     }
 
@@ -87,6 +91,7 @@ impl WorkbookSnapshot {
         wb.validation_dirty = self.validation_dirty.clone();
         wb.comments = self.comments.clone();
         wb.comments_dirty = self.comments_dirty.clone();
+        wb.comments_locked = self.comments_locked.clone();
         wb.x = self.x.clone();
         wb.sync_calc();
         Ok(())
