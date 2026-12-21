@@ -2149,6 +2149,9 @@ impl OfficeWindow {
                             .track_scroll(&toast_bounds)
                             .block_mouse_except_scroll()
                             .on_mouse_move(cx.listener(|w,_,_,cx|w.set_toast_hovered(true,cx)))
+                            // Leaving the card ends the pause even onto an element that blocks the
+                            // window's own mouse-move (the Windows title bar's drag area).
+                            .on_hover(cx.listener(|w,hovered:&bool,_,cx|if !*hovered {w.set_toast_hovered(false,cx)}))
                             .on_scroll_wheel(cx.listener(|w,_,_,cx|{w.set_toast_hovered(true,cx);cx.stop_propagation();}))
                             .px(px(14.))
                             .py(px(8.))

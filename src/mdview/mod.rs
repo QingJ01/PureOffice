@@ -587,7 +587,9 @@ mod tests {
         blocks.push(crate::model::Block::text("Edited after recovery"));
         let doc=crate::model::Document {blocks,..Default::default()};
         let html=crate::markdown::export_html_document(&doc,"Recovery",Some(&source_path));
-        let expected=format!("file://{}",image_path.to_string_lossy().replace(' ',"%20"));
+        // file:///C:/… on Windows, file:///… elsewhere.
+        let url_path=image_path.to_string_lossy().replace('\\',"/").replace(' ',"%20");
+        let expected=if url_path.as_bytes().get(1)==Some(&b':') {format!("file:///{url_path}")} else {format!("file://{url_path}")};
         assert!(html.contains(&format!("src=\"{expected}\"")),"{html}");
         assert!(!html.contains("%2520"),"{html}");
         assert!(html.contains("Edited after recovery"),"{html}");

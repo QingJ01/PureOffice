@@ -3,14 +3,17 @@
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 
 os.chdir(Path(__file__).resolve().parent.parent)
 def cargo(*args, env=None):
     subprocess.run(["cargo", *args], check=True, env=env)
 
-cargo("test", "--release", "--workspace", "--locked")
+# Tests keep their document library in a temporary folder, never the user's.
+test_env = {**os.environ, "PURE_OFFICE_HOME": tempfile.mkdtemp(prefix="pureoffice-test-")}
+cargo("test", "--release", "--workspace", "--locked", env=test_env)
 cargo("test", "--release", "--locked", "-p", "pureoffice_core", "library_round_trips", "--", "--ignored",
-      env={**os.environ, "FDL_ROUNDTRIP_DIR": str(Path("guides/library/docs").resolve())})
+      env={**test_env, "FDL_ROUNDTRIP_DIR": str(Path("guides/library/docs").resolve())})
 source = Path("guides/assets")
 bundled = Path("guides/library/assets/guides")
 for image in source.rglob("*"):

@@ -508,7 +508,8 @@ mod tests {
     fn file_url_path_preserves_unix_filenames_and_directory_slashes() {
         use std::os::unix::ffi::{OsStrExt,OsStringExt};
         let mut root_name=format!("pureoffice-file-url-{}",uuid::Uuid::new_v4()).into_bytes();
-        root_name.push(0xff);
+        // A non-UTF-8 byte where the file system takes one (APFS only stores UTF-8 names).
+        if !cfg!(target_os = "macos") { root_name.push(0xff); }
         let root=std::env::temp_dir().join(std::ffi::OsString::from_vec(root_name));
         std::fs::create_dir_all(&root).unwrap();
         for (name,encoded) in [("a:","a%3A"),("b|","b%7C")] {
