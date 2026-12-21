@@ -371,7 +371,7 @@ impl SheetView {
             let result=self.wb.configure_chart_with_plots(&part,title,kind,range,plots).and_then(|_| {
                 if let Some(r)=frame { self.wb.set_chart_rect(&part,r)?; }
                 if let Some(colors)=colors {
-                    let count=if kind==ChartKind::Pie {self.wb.charts[i].chart.categories.len()}else{self.wb.charts[i].chart.series.len()};
+                    let count=if kind.point_colors() {self.wb.charts[i].chart.categories.len()}else{self.wb.charts[i].chart.series.len()};
                     let palette=if colors.is_empty(){vec![]}else{(0..count).map(|index|colors[index%colors.len()]).collect()};
                     self.wb.set_chart_colors(&part,palette)?;
                 }
@@ -415,7 +415,9 @@ impl SheetView {
         let Some(Dlg::Chart(d))=&self.dlg else { return div().into_any_element() };
         let tr=crate::settings::tr; let fam=pureoffice_opc::Family::Sheet;
         let mut kinds=crate::fd::segments().flex_wrap();
-        for (i,(kind,zh,en)) in [(ChartKind::Column,"柱形图","Column"),(ChartKind::Bar,"条形图","Bar"),(ChartKind::Line,"折线图","Line"),(ChartKind::Pie,"饼图","Pie"),(ChartKind::Combo,"组合图","Combo")].into_iter().enumerate() {
+        // The first five keep their places (柱形 … 组合); the rest follow.
+        let more=[ChartKind::StackedColumn,ChartKind::PercentColumn,ChartKind::StackedBar,ChartKind::PercentBar,ChartKind::Area,ChartKind::StackedArea,ChartKind::PercentArea,ChartKind::Scatter,ChartKind::Doughnut,ChartKind::Radar].map(|k|(k,k.label().0,k.label().1));
+        for (i,(kind,zh,en)) in [(ChartKind::Column,"柱形图","Column"),(ChartKind::Bar,"条形图","Bar"),(ChartKind::Line,"折线图","Line"),(ChartKind::Pie,"饼图","Pie"),(ChartKind::Combo,"组合图","Combo")].into_iter().chain(more).enumerate() {
             kinds=kinds.child(crate::fd::segment(("chart-kind",i),tr(zh,en),d.kind==kind,fam).debug_selector(move ||format!("chart-kind-{i}")).on_click(cx.listener(move |v,_,_,cx|v.set_chart_kind(kind,cx))));
         }
         let current=d.colors.read(cx).text.clone();
@@ -464,14 +466,14 @@ impl SheetView {
         };
         if let Some((row,col))=start { let _=self.wb.model.set_top_left_visible_cell(row,col); } cx.notify();
     }
-    fn chart_world_point(&self,position:Point<Pixels>) -> (f64,f64) {
+    pub(super) fn chart_world_point(&self,position:Point<Pixels>) -> (f64,f64) {
         let p=position-self.grid_origin.get(); let (x,y)=(f64::from(f32::from(p.x)/self.zoom),f64::from(f32::from(p.y)/self.zoom));
-        let fr=self.wb.model.get_frozen_rows_count(self.sheet()).unwrap_or(0); let fc=self.wb.model.get_frozen_columns_count(self.sheet()).unwrap_or(0); let view=self.wb.model.get_selected_view();
-        let (fx,fy)=self.wb.cell_origin(self.sheet(),(fr+1).min(1_048_576),(fc+1).min(16_384)).unwrap_or_default();
-        let (sx,sy)=self.wb.cell_origin(self.sheet(),view.top_row.max(fr+1).min(1_048_576),view.left_column.max(fc+1).min(16_384)).unwrap_or_default();
-        (if x<fx {x} else {sx+x-fx},if y<fy {y} else {sy+y-fy})
+        // The top / left pane spans (fx - tx, fy - ty) on screen; past it the main pane.
+        let ((tx,ty),(fx,fy),(sx,sy))=self.pane_origins(); let (fx,fy)=(fx-tx,fy-ty);
+        (if x<fx {tx+x} else {sx+x-fx},if y<fy {ty+y} else {sy+y-fy})
     }
     fn begin_chart_drag(&mut self,i:usize,resize:bool,position:Point<Pixels>,window:&mut Window,cx:&mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Objects, cx) { return; }
         self.commit(cx); let Some(obj)=self.wb.charts.get(i) else { return }; let Some(rect)=self.wb.chart_rect(obj) else { return };
         self.chart_drag=Some(ChartDrag { part:obj.part.clone(),start:self.chart_world_point(position),rect,anchor:obj.anchor,resize }); self.chart_index=Some(i); self.dragging=false;
         window.focus(&self.field.focus_handle(cx)); window.prevent_default(); cx.stop_propagation(); cx.notify();
@@ -485,12 +487,9 @@ impl SheetView {
     pub(super) fn finish_chart_drag(&mut self,cx:&mut Context<Self>) { if self.chart_drag.take().is_some() { self.changed(cx); } }
     pub(super) fn cancel_chart_drag(&mut self,cx:&mut Context<Self>) -> bool { let Some(d)=self.chart_drag.take() else { return false }; if let Some(obj)=self.wb.charts.iter_mut().find(|c|c.part==d.part) { obj.anchor=d.anchor; } cx.notify(); true }
     pub(super) fn floating_charts(&self,cols:&[(i32,f32,f32)],rows:&[(i32,f32,f32)],width:f32,height:f32,cx:&mut Context<Self>) -> Vec<AnyElement> {
-        let sheet=self.sheet(); let name=self.wb.sheet_name(sheet).unwrap_or_default(); let view=self.wb.model.get_selected_view(); let z=self.zoom;
-        let fr=self.wb.model.get_frozen_rows_count(sheet).unwrap_or(0); let fc=self.wb.model.get_frozen_columns_count(sheet).unwrap_or(0);
-        let fw=cols.iter().filter(|c|c.0<=fc).map(|c|c.2).sum::<f32>().min(width); let fh=rows.iter().filter(|r|r.0<=fr).map(|r|r.2).sum::<f32>().min(height);
-        let (sx,sy)=self.wb.cell_origin(sheet,view.top_row.max(fr+1).min(1_048_576),view.left_column.max(fc+1).min(16_384)).unwrap_or_default();
+        let sheet=self.sheet(); let name=self.wb.sheet_name(sheet).unwrap_or_default(); let z=self.zoom;
         let mut panes=vec![];
-        for (q,(left,top,w,h,wx,wy)) in [(0.,0.,fw,fh,0.,0.),(fw,0.,width-fw,fh,sx,0.),(0.,fh,fw,height-fh,0.,sy),(fw,fh,width-fw,height-fh,sx,sy)].into_iter().enumerate() {
+        for (q,(left,top,w,h,wx,wy)) in self.pane_quads(cols,rows,width,height).into_iter().enumerate() {
             if w<=0. || h<=0. { continue; }
             let mut charts=vec![];
             for (i,obj) in self.wb.charts.iter().enumerate().filter(|(_,c)|c.sheet==name) {
@@ -508,6 +507,7 @@ impl SheetView {
         panes
     }
     pub fn open_pivot(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Pivot, cx) { return; }
         self.commit(cx); let range=self.wb.selection(); let source=self.wb.sheet_name(self.sheet()).unwrap_or_default();
         let data=match pivot::source_data(&self.wb,&source,range) { Ok(data)=>data,Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); return; } };
         let field=(0..data[0].len()).rev().find(|&i|data.iter().skip(1).any(|r|r[i].is_number())).unwrap_or(data[0].len()-1);
@@ -534,6 +534,7 @@ impl SheetView {
     }
     pub fn current_pivot(&self) -> Option<usize> {let name=self.wb.sheet_name(self.sheet())?;let matches=self.wb.pivots.iter().enumerate().filter(|(_,p)|p.spec.target==name).collect::<Vec<_>>();if matches.len()==1 {return Some(matches[0].0);}let (_,row,col)=self.wb.model.get_selected_cell();matches.into_iter().find(|(_,p)|p.foreign.as_ref().is_some_and(|f|row>=f.origin.0&&col>=f.origin.1&&row<f.origin.0+f.extent.0 as i32&&col<f.origin.1+f.extent.1 as i32)).map(|(i,_)|i)}
     pub fn edit_pivot(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Pivot, cx) { return; }
         self.commit(cx); let Some(p)=self.current_pivot().and_then(|i|self.wb.pivots.get(i)).cloned() else { return };
         self.set_pivot_dialog(p.spec,p.snapshot,Some(p.part),window,cx);
     }
@@ -618,6 +619,7 @@ impl SheetView {
         match self.wb.remove_pivot(i,keep_values) { Ok(())=>self.changed(cx),Err(e)=> { self.note=Some(e.to_string().into()); cx.notify(); } }
     }
     pub fn refresh_pivots(&mut self,window:&mut Window,cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Pivot, cx) { return; }
         let name=self.wb.sheet_name(self.sheet()).unwrap_or_default(); let ids: Vec<usize>=self.wb.pivots.iter().enumerate().filter(|(_,p)| p.spec.source==name || p.spec.target==name).map(|(i,_)|i).collect();
         if ids.is_empty() { self.note=Some("当前工作表没有可刷新透视表 / No editable pivot".into()); cx.notify(); return; }
         match self.wb.refresh_pivots(&ids) { Ok(())=>{for &i in &ids {self.fit_pivot_output_columns(i,window);}self.changed(cx)},Err(e)=> { self.note=Some(time_group_error_message(&e.to_string()).into()); cx.notify(); } }
@@ -768,6 +770,7 @@ impl SheetView {
             .child(crate::fd::subtle("pivot-delete","delete",tr("删除","Delete")).on_click(cx.listener(move |v,_,w,cx| { v.dlg=Some(Dlg::PivotDelete(part.clone())); w.focus(&v.field.focus_handle(cx)); cx.notify(); }))).into_any_element()
     }
     pub fn insert_chart(&mut self, kind: ChartKind, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Objects, cx) { return; }
         let range=self.wb.selection(); let sheet=self.sheet();
         match self.wb.chart_from_range(sheet,range,kind) {
             Ok(chart) => { if let Some(part)=self.wb.add_chart(sheet,chart,Some(range)) { self.chart_index=self.wb.charts.iter().position(|c|c.part==part); self.changed(cx); } },
@@ -793,7 +796,7 @@ impl SheetView {
         if indices.len()>1 { let mut tabs=crate::fd::segments().mr(px(8.)); for j in indices { tabs=tabs.child(crate::fd::segment(("chart-select",j),crate::localized_format!("图表 {}","Chart {}",j+1),j==i,fam).on_click(cx.listener(move |v,_,_,cx|v.choose_chart(j,cx)))); } bar=bar.child(tabs); }
         bar=bar.child(crate::fd::subtle("chart-properties","settings",tr("属性","Properties")).on_click(cx.listener(|v,_,w,cx|v.edit_chart(w,cx))))
             .child(crate::fd::subtle("chart-refresh","arrow_sync",tr("刷新","Refresh")).on_click(cx.listener(|v,_,_,cx|v.refresh_chart(cx))))
-            .child(crate::fd::subtle("chart-delete","delete",tr("删除","Delete")).on_click(cx.listener(move |v,_,_,cx| { if i<v.wb.charts.len() { v.wb.charts.remove(i); v.chart_index=None; v.changed(cx); } })))
+            .child(crate::fd::subtle("chart-delete","delete",tr("删除","Delete")).on_click(cx.listener(move |v,_,_,cx| { if !v.refuse(super::protect_ui::Guard::Objects,cx) && i<v.wb.charts.len() { v.wb.charts.remove(i); v.chart_index=None; v.changed(cx); } })))
             .child(div().flex_1())
             .child(crate::fd::icon_button("chart-close","dismiss","Close").size(px(28.)).on_click(cx.listener(|v,_,_,cx| { v.chart_index=None; cx.notify(); })));
         div().id("chart-panel").max_h(px(86.)).overflow_y_scroll().flex_none().border_t_1().border_color(fluent::divider()).child(bar).into_any_element()
@@ -865,7 +868,7 @@ mod tests {
     fn click_dialog_control(cx:&mut gpui::VisualTestContext,selector:&'static str,fallback_y:f32) {
         use gpui::{point,px,Modifiers,ScrollDelta,ScrollWheelEvent};
         let inside=|button:gpui::Bounds<gpui::Pixels>,clip:gpui::Bounds<gpui::Pixels>|button.left()>=clip.left()&&button.right()<=clip.right()&&button.top()>=clip.top()&&button.bottom()<=clip.bottom();
-        let mut last=None;for _ in 0..16 {cx.update(|window,app|window.draw(app).clear());let clip=cx.debug_bounds("sheet-dialog-body").expect("dialog body should be visible");let button=cx.debug_bounds(selector);last=Some((button,clip));if let Some(button)=button&&inside(button,clip){cx.simulate_click(button.center(),Modifiers::default());cx.update(|window,app|window.draw(app).clear());return;}let delta_y=button.map(|button|if button.bottom()<clip.top(){160.}else if button.top()>clip.bottom(){-160.}else if button.top()<clip.top(){160.}else{-160.}).unwrap_or(fallback_y);cx.simulate_event(ScrollWheelEvent {position:point(clip.left()+clip.size.width/2.,clip.top()+clip.size.height/2.),delta:ScrollDelta::Pixels(point(px(0.),px(delta_y))),..Default::default()});}
+        let mut last=None;for _ in 0..16 {cx.update(|window,app|window.draw(app).clear());let clip=cx.debug_bounds("sheet-dialog-body").expect("dialog body should be visible");let button=cx.debug_bounds(selector);last=Some((button,clip));if let Some(button)=button&&inside(button,clip){cx.simulate_click(button.center(),Modifiers::default());cx.update(|window,app|window.draw(app).clear());return;}let delta_y=button.map(|button|if button.top()<clip.top(){f32::from(clip.top()-button.top()+px(4.)).min(160.)}else{-f32::from(button.bottom()-clip.bottom()+px(4.)).min(160.)}).unwrap_or(fallback_y);cx.simulate_event(ScrollWheelEvent {position:point(clip.left()+clip.size.width/2.,clip.top()+clip.size.height/2.),delta:ScrollDelta::Pixels(point(px(0.),px(delta_y))),..Default::default()});}
         panic!("{selector} did not become clickable inside the dialog clip: {last:?}");
     }
     fn click_dialog_footer(cx:&mut gpui::VisualTestContext,selector:&'static str) {
@@ -960,6 +963,17 @@ mod tests {
         let (view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Unrefreshable Combo".into(),window,cx));cx.simulate_resize(size(px(900.),px(720.)));cx.update(|window,app|window.draw(app).clear());cx.update(|window,app|view.update(app,|v,cx|{v.chart_index=Some(0);v.edit_chart(window,cx);}));cx.update(|window,app|window.draw(app).clear());
         view.update(cx,|v,cx|{let Dlg::Chart(dialog)=v.dlg.as_ref().unwrap()else{panic!("chart dialog missing")};assert!(dialog.retained_warning);dialog.title.update(cx,|field,cx|field.set_text("Title edited without refresh",cx));});click_dialog_footer(cx,"sheet-dialog-confirm");
         let saved=view.update(cx,|v,_|{assert!(v.dlg.is_none());assert!(v.history.can_undo());assert!(v.dirty);assert_eq!(v.wb.charts[0].chart.title,"Title edited without refresh");v.wb.save(FileKind::Xlsx).unwrap()});let package=Package::read(&saved).unwrap();let xml=package.text(&part).unwrap();assert!(xml.contains("[External.xlsx]Data!$A$2:$A$3"));assert!(xml.contains("$B$2:$B$3"));assert!(xml.contains("$C$2:$C$3"));let reopened=pureoffice_sheet::Workbook::open(&saved,FileKind::Xlsx,"Unrefreshable properties applied").unwrap();assert_eq!(reopened.charts[0].chart.title,"Title edited without refresh");assert!(reopened.charts[0].chart.series.iter().all(|series|series.category_formula.as_deref()==Some("[External.xlsx]Data!$A$2:$A$3")));assert_eq!(reopened.charts[0].chart.series[0].value_formula.as_deref(),Some("'Data'!$B$2:$B$3"));assert_eq!(reopened.charts[0].chart.series[1].value_formula.as_deref(),Some("'Data'!$C$2:$C$3"));assert_eq!(original.chart.series[0].category_formula.as_deref(),Some("[External.xlsx]Data!$A$2:$A$3"));
+    }
+    #[gpui::test]
+    fn new_chart_kinds_insert_switch_in_the_dialog_and_undo(cx:&mut gpui::TestAppContext) {
+        use super::super::SheetView;use pureoffice_opc::chart::ChartKind;
+        cx.update(crate::input::bind_keys);cx.update(super::super::bind_keys);
+        let mut wb=pureoffice_sheet::Workbook::new("Kinds");wb.fill(0,&[vec!["X".into(),"A".into(),"B".into()],vec!["1".into(),"3".into(),"4".into()],vec!["2".into(),"5".into(),"1".into()]]).unwrap();
+        let(view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Kinds".into(),window,cx));
+        cx.update(|window,app|view.update(app,|v,cx|{v.wb.select((1,1),(3,3));v.insert_chart(ChartKind::StackedColumn,cx);assert_eq!(v.wb.charts[0].chart.kind,ChartKind::StackedColumn);v.edit_chart(window,cx);}));
+        cx.update(|window,app|window.draw(app).clear());
+        click_dialog_control(cx,"chart-kind-13",-160.);click_dialog_footer(cx,"sheet-dialog-confirm");
+        view.update(cx,|v,cx|{assert!(v.dlg.is_none());assert_eq!(v.wb.charts[0].chart.kind,ChartKind::Doughnut);v.undo(cx);assert_eq!(v.wb.charts[0].chart.kind,ChartKind::StackedColumn);v.redo(cx);assert_eq!(v.wb.charts[0].chart.kind,ChartKind::Doughnut);});
     }
     #[gpui::test]
     fn combo_chart_dialog_is_responsive_scroll_isolated_and_series_buttons_are_real(cx:&mut gpui::TestAppContext) {

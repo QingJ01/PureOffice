@@ -9,13 +9,14 @@ impl Workbook {
         if kind==ChartKind::Combo && c2-c1<2 { return Err(Error::Corrupt("A combo chart needs at least two numeric series (one Column and one Line)".into())); }
         let source=self.sheet_name(sheet).ok_or_else(|| Error::Corrupt("Sheet not found".into()))?;
         let source=format!("'{}'",source.replace('\'',"''"));
-        let cats=(r1+1..=r2).map(|r| self.model.get_formatted_cell_value(sheet,r,c1).unwrap_or_default()).collect();
+        // Scatter X values keep their numbers (not the formatted text).
+        let cats=(r1+1..=r2).map(|r| match self.model.get_model().get_cell_value_by_index(sheet,r,c1) { Ok(calc::cell::CellValue::Number(n)) if kind==ChartKind::Scatter && n.is_finite() => n.to_string(), _ => self.model.get_formatted_cell_value(sheet,r,c1).unwrap_or_default() }).collect();
         let mut series=vec![];
         for col in c1+1..=c2 {
             let mut values=vec![];
             for r in r1+1..=r2 {
                 let v=match self.model.get_model().get_cell_value_by_index(sheet,r,col).map_err(Error::Corrupt)? { calc::cell::CellValue::Number(n) if n.is_finite() => Some(n), _ => None };
-                if kind==ChartKind::Pie && v.is_some_and(|v| v<0.) { return Err(Error::Corrupt("Pie values cannot be negative".into())); } values.push(v);
+                if kind.point_colors() && v.is_some_and(|v| v<0.) { return Err(Error::Corrupt("Pie values cannot be negative".into())); } values.push(v);
             }
             series.push(Series { name:self.model.get_formatted_cell_value(sheet,r1,col).unwrap_or_default(),values,category_formula:Some(format!("{source}!${}${}:${}${}",column_name(c1),r1+1,column_name(c1),r2)),value_formula:Some(format!("{source}!${}${}:${}${}",column_name(col),r1+1,column_name(col),r2)),plot:None });
         }
@@ -31,6 +32,34 @@ impl Workbook {
 mod tests {
     use super::*;
     use pureoffice_opc::chart::SeriesPlot;
+    #[test]
+    fn every_new_chart_kind_builds_from_a_range_and_round_trips_through_xlsx() {
+        use pureoffice_opc::{FileKind, Package};
+        let mut wb = Workbook::new("kinds");
+        wb.fill(0, &[vec!["X".into(), "甲".into(), "乙".into()], vec!["1".into(), "3".into(), "4".into()], vec!["2.5".into(), "5".into(), "1".into()], vec!["4".into(), "2".into(), "6".into()]]).unwrap();
+        wb.select((2, 1), (2, 1));
+        wb.model.update_range_style(&wb.area(), "num_fmt", "#,##0.00").unwrap();
+        let kinds = [ChartKind::StackedColumn, ChartKind::PercentColumn, ChartKind::StackedBar, ChartKind::PercentBar, ChartKind::Area, ChartKind::StackedArea, ChartKind::PercentArea, ChartKind::Scatter, ChartKind::Doughnut, ChartKind::Radar];
+        let parts: Vec<String> = kinds.iter().map(|&k| { let c = wb.chart_from_range(0, (1, 1, 4, 3), k).unwrap(); wb.add_chart(0, c, Some((1, 1, 4, 3))).unwrap() }).collect();
+        // Scatter keeps the X numbers, not the formatted "1.00".
+        assert_eq!(wb.charts[7].chart.categories, vec!["1", "2.5", "4"]);
+        let bytes = wb.save(FileKind::Xlsx).unwrap();
+        let pkg = Package::read(&bytes).unwrap();
+        let scatter = pkg.text(&parts[7]).unwrap();
+        assert!(scatter.contains("<c:xVal><c:numRef><c:f>&apos;Sheet1&apos;!$A$2:$A$4</c:f>"), "{scatter}");
+        let mut back = Workbook::open(&bytes, FileKind::Xlsx, "kinds").unwrap();
+        for (i, k) in kinds.iter().enumerate() { assert_eq!(back.charts[i].chart.kind, *k); assert_eq!(back.charts[i].chart, wb.charts[i].chart, "{k:?}"); }
+        // Refreshing from the cells keeps the kind and picks up new numbers.
+        back.model.set_user_input(0, 2, 2, "30").unwrap();
+        back.model.evaluate();
+        back.refresh_chart(&parts[8]).unwrap();
+        assert_eq!(back.charts[8].chart.kind, ChartKind::Doughnut);
+        assert_eq!(back.charts[8].chart.series[0].values[0], Some(30.));
+        assert!(wb.chart_from_range(0, (1, 1, 4, 3), ChartKind::Doughnut).is_ok());
+        wb.fill(0, &[vec![], vec![String::new(), "-3".into()]]).unwrap();
+        assert!(wb.chart_from_range(0, (1, 1, 4, 3), ChartKind::Doughnut).is_err());
+    }
+
     #[test]
     fn chart_source_uses_calculated_numbers_not_formatted_text() {
         let mut w=Workbook::new("Chart"); w.fill(0,&[vec!["Month".into(),"Sales".into()],vec!["Jan".into(),"10".into()],vec!["Feb".into(),"=B2*2".into()],vec!["Mar".into(),"missing".into()]]).unwrap();

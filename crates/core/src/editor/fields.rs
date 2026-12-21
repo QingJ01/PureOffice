@@ -1,0 +1,295 @@
+//! 书签 and 域. A bookmark is a mark on the characters it covers
+//! (`MarkExt::bookmark`, one paragraph); a field is the run(s) showing its
+//! result, marked with the field code (`MarkExt::field`): 交叉引用 (`REF`,
+//! `PAGEREF`), 题注编号 (`SEQ`), 邮件合并 (`MERGEFIELD`). Updating fields
+//! rewrites those runs from the caller's evaluator.
+
+use super::core::{Core, EditKind, Pos, Selection, TrackEditError};
+use crate::model::*;
+use std::ops::Range;
+
+/// A field's kind and argument: `("REF", "b1")` for `REF b1 \h`.
+pub fn field_parts(code: &str) -> (String, String) {
+    let mut it = code.split_whitespace();
+    let kind = it.next().unwrap_or_default().to_uppercase();
+    let rest: Vec<&str> = it.collect();
+    let arg = if rest.first().is_some_and(|a| a.starts_with('"')) {
+        let joined = rest.join(" ");
+        joined.trim_start_matches('"').split('"').next().unwrap_or_default().to_string()
+    } else { rest.first().copied().unwrap_or_default().to_string() };
+    (kind, arg)
+}
+
+/// Bookmark names as Word takes them: a letter (or `_` for hidden ones)
+/// first, then letters, digits and `_`, at most 40 characters.
+pub fn valid_bookmark(name: &str) -> bool {
+    let mut c = name.chars();
+    c.next().is_some_and(|f| f.is_alphabetic() || f == '_') && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') && name.chars().count() <= 40
+}
+
+fn bookmark_of(m: &Marks) -> Option<&str> { m.ext.as_deref().and_then(|e| e.bookmark.as_deref()) }
+fn field_of(m: &Marks) -> Option<&str> { m.ext.as_deref().and_then(|e| e.field.as_deref()) }
+
+/// Runs carrying the same value of `key`, merged: (block, range, value).
+fn instances(doc: &Document, key: fn(&Marks) -> Option<&str>) -> Vec<(BlockId, Range<usize>, String)> {
+    let mut out: Vec<(BlockId, Range<usize>, String)> = vec![];
+    doc.for_each_block(|b| {
+        if !b.kind.has_text() { return; }
+        for (r, m) in b.text.spans() {
+            let Some(v) = key(m) else { continue };
+            if let Some(last) = out.last_mut().filter(|(id, lr, lv)| *id == b.id && lr.end == r.start && lv == v) { last.1.end = r.end; continue; }
+            out.push((b.id, r, v.to_string()));
+        }
+    });
+    out
+}
+
+impl Core {
+    /// Every bookmark in document order: (name, block, range).
+    pub fn bookmarks(&self) -> Vec<(String, BlockId, Range<usize>)> {
+        let mut seen = std::collections::HashSet::new();
+        instances(&self.doc, bookmark_of).into_iter().filter(|(_, _, n)| seen.insert(n.clone())).map(|(id, r, n)| (n, id, r)).collect()
+    }
+
+    pub fn bookmark(&self, name: &str) -> Option<(BlockId, Range<usize>)> {
+        self.bookmarks().into_iter().find(|(n, ..)| n == name).map(|(_, id, r)| (id, r))
+    }
+
+    /// The bookmarked text (a REF field's result).
+    pub fn bookmark_text(&self, name: &str) -> Option<String> {
+        let (id, r) = self.bookmark(name)?;
+        self.text_of(id).map(|t| t.text[r].replace('\u{fffc}', ""))
+    }
+
+    fn strip_bookmark(&mut self, name: &str) {
+        let hits: Vec<(BlockId, Range<usize>)> = instances(&self.doc, bookmark_of).into_iter().filter(|(.., n)| n == name).map(|(id, r, _)| (id, r)).collect();
+        for (id, r) in hits.into_iter().rev() {
+            if let Some(t) = self.text_mut(id) { t.update_marks(r, |m| m.ext_mut(|e| e.bookmark = None)); }
+        }
+    }
+
+    /// 插入书签 over the selection's first paragraph (a caret marks the
+    /// character after it, or the one before at the paragraph end). A name
+    /// already in use moves here.
+    pub fn add_bookmark(&mut self, name: &str) -> bool {
+        if !valid_bookmark(name) { return false; }
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
+        let (s, e) = self.ordered();
+        if self.guard_pending_moves() || self.guard_move_text(&[s.block]) { return false; }
+        let Some(text) = self.text_of(s.block) else { return false };
+        if s.block == super::core::TITLE || self.is_code(s.block) || text.is_empty() { return false; }
+        let end = if e.block == s.block { e.offset } else { text.len() };
+        let range = if end > s.offset { s.offset..end }
+            else if s.offset < text.len() { s.offset..super::core::next_grapheme(&text.text, s.offset) }
+            else { super::core::prev_grapheme(&text.text, s.offset)..s.offset };
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        self.strip_bookmark(name);
+        let n = name.to_string();
+        if let Some(t) = self.text_mut(s.block) { t.update_marks(range, |m| m.ext_mut(|e| e.bookmark = Some(n.clone()))); }
+        true
+    }
+
+    pub fn delete_bookmark(&mut self, name: &str) -> bool {
+        if self.bookmark(name).is_none() { return false; }
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        self.strip_bookmark(name);
+        true
+    }
+
+    /// 定位: select the bookmarked text.
+    pub fn goto_bookmark(&mut self, name: &str) -> bool {
+        let Some((id, r)) = self.bookmark(name) else { return false };
+        self.sel = Selection { anchor: Pos::new(id, r.start), head: Pos::new(id, r.end) };
+        true
+    }
+
+    /// Every field in document order: (block, result range, code).
+    pub fn fields(&self) -> Vec<(BlockId, Range<usize>, String)> { instances(&self.doc, field_of) }
+
+    /// A hidden `_Ref…` bookmark over `range` of `block` (an existing one
+    /// covering exactly that is reused): the target of a 交叉引用.
+    pub fn ref_bookmark(&mut self, block: BlockId, range: Range<usize>) -> Option<String> {
+        if let Some((n, ..)) = self.bookmarks().into_iter().find(|(n, id, r)| n.starts_with("_Ref") && *id == block && *r == range) { return Some(n); }
+        let t = self.text_of(block)?;
+        if range.is_empty() || range.end > t.len() || !t.text.is_char_boundary(range.start) || !t.text.is_char_boundary(range.end) { return None; }
+        let used: Vec<String> = self.bookmarks().into_iter().map(|(n, ..)| n).collect();
+        let name = (1..).map(|i| format!("_Ref{}", block.0 * 100 + i)).find(|n| !used.contains(n))?;
+        let sel = self.sel;
+        self.sel = Selection { anchor: Pos::new(block, range.start), head: Pos::new(block, range.end) };
+        let ok = self.add_bookmark(&name);
+        self.sel = sel;
+        ok.then_some(name)
+    }
+
+    /// 插入题注: a centred caption paragraph `label n text` (n a `SEQ label`
+    /// field) above or below the top-level block holding `anchor`; fields
+    /// renumber. Returns the caption block.
+    pub fn insert_caption(&mut self, anchor: BlockId, above: bool, label: &str, text: &str) -> Option<BlockId> {
+        let label = label.trim();
+        if label.is_empty() || label.contains(char::is_whitespace) { return None; }
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Structure); return None; }
+        if self.guard_pending_moves() { return None; }
+        let top = match self.path(anchor)?.first()? { super::core::Seg::Child(i) | super::core::Seg::Cell(i, ..) => self.doc.blocks.get(*i)?.id };
+        let mut rt = RichText::plain(format!("{label} "));
+        let mut m = Marks::default();
+        m.ext_mut(|e| e.field = Some(format!("SEQ {label} \\* ARABIC")));
+        rt.push("1", m);
+        if !text.trim().is_empty() { rt.push(&format!(" {}", text.trim()), Marks::default()); }
+        let mut b = Block::new(BlockKind::Text, rt);
+        b.align = Align::Center;
+        b.ext_mut(|e| e.style = Some("Caption".into()));
+        let id = b.id;
+        let i = self.doc.blocks.iter().position(|x| x.id == top)?;
+        self.begin_edit_batch();
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        self.doc.blocks.insert(if above { i } else { i + 1 }, b);
+        self.generation += 1;
+        self.update_fields(|_, _| None);
+        self.end_edit_batch();
+        self.sel = Selection::caret(Pos::new(id, self.len_of(id)));
+        Some(id)
+    }
+
+    /// Insert a field showing `result` at the caret (replacing a selection).
+    pub fn insert_field(&mut self, code: &str, result: &str) -> bool {
+        if code.trim().is_empty() { return false; }
+        let block = self.sel.head.block;
+        if block == super::core::TITLE || self.is_code(block) || self.text_of(block).is_none() { return false; }
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
+        let base = self.pending_marks.clone().unwrap_or_else(|| self.text_of(block).map(|t| t.marks_at(self.sel.head.offset)).unwrap_or_default());
+        let mut marks = base.clone();
+        let code = code.trim().to_string();
+        marks.ext_mut(|e| { e.field = Some(code.clone()); e.bookmark = None; });
+        self.pending_marks = Some(marks);
+        self.insert_text(if result.is_empty() { " " } else { result });
+        let mut after = base;
+        after.ext_mut(|e| e.field = None);
+        self.pending_marks = Some(after);
+        true
+    }
+
+    /// 更新域: `SEQ` fields renumber in document order per label, `REF`
+    /// shows its bookmark's text, everything else what `eval` answers
+    /// (one undo step); returns how many changed.
+    pub fn update_fields(&mut self, eval: impl Fn(&Core, &str) -> Option<String>) -> usize {
+        let mut seq: std::collections::HashMap<String, u32> = Default::default();
+        let plans: Vec<(BlockId, Range<usize>, String)> = self.fields().into_iter().filter_map(|(id, r, code)| {
+            let (kind, arg) = field_parts(&code);
+            let new = match kind.as_str() {
+                "SEQ" => { let n = seq.entry(arg).or_default(); *n += 1; Some(n.to_string()) }
+                "REF" => eval(self, &code).or_else(|| self.bookmark_text(&arg)),
+                _ => eval(self, &code),
+            }?;
+            let new = if new.is_empty() { " ".to_string() } else { new };
+            (self.text_of(id)?.text.get(r.clone())? != new).then_some((id, r, new))
+        }).collect();
+        if plans.is_empty() { return 0; }
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return 0; }
+        let ids: Vec<BlockId> = plans.iter().map(|(id, ..)| *id).collect();
+        if self.guard_pending_moves() || self.guard_move_text(&ids) { return 0; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let n = plans.len();
+        let caret = self.sel;
+        for (id, r, new) in plans.into_iter().rev() {
+            let Some(t) = self.text_mut(id) else { continue };
+            let mut m = t.marks_at(r.start + t.text[r.start..].chars().next().map_or(0, char::len_utf8));
+            m.inline = None;
+            let mut rt = RichText::default();
+            rt.push(&new, m);
+            t.replace(r, &rt);
+        }
+        // The caret stays in its paragraph, on a character boundary.
+        let fix = |p: Pos, core: &Core| { let t = core.text_of(p.block).map(|t| t.text.as_str()).unwrap_or(""); let mut o = p.offset.min(t.len()); while !t.is_char_boundary(o) { o -= 1; } Pos::new(p.block, o) };
+        self.sel = Selection { anchor: fix(caret.anchor, self), head: fix(caret.head, self) };
+        n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn core(texts: &[&str]) -> Core {
+        Core::new(Document { blocks: texts.iter().map(|t| Block::text(t)).collect(), ..Default::default() })
+    }
+
+    #[test]
+    fn bookmarks_mark_move_delete_and_select() {
+        let mut c = core(&["第一章 总则", "见上文"]);
+        let a = c.doc.blocks[0].id;
+        c.sel = Selection { anchor: Pos::new(a, 0), head: Pos::new(a, "第一章".len()) };
+        assert!(c.add_bookmark("总则"));
+        assert_eq!(c.bookmark_text("总则").as_deref(), Some("第一章"));
+        assert!(!c.add_bookmark("1bad"));
+        // The same name moves; a caret marks the next character.
+        c.sel = Selection::caret(Pos::new(a, "第一章 ".len()));
+        assert!(c.add_bookmark("总则"));
+        assert_eq!(c.bookmark_text("总则").as_deref(), Some("总"));
+        assert_eq!(c.bookmarks().len(), 1);
+        c.sel = Selection::caret(Pos::new(a, 0));
+        assert!(c.goto_bookmark("总则"));
+        assert_eq!((c.sel.anchor.offset, c.sel.head.offset), ("第一章 ".len(), "第一章 总".len()));
+        assert!(c.delete_bookmark("总则"));
+        assert!(c.bookmarks().is_empty());
+        assert!(c.undo());
+        assert_eq!(c.bookmarks().len(), 1);
+    }
+
+    #[test]
+    fn fields_insert_and_update_from_the_evaluator() {
+        let mut c = core(&["标题文字", "参见"]);
+        let (a, b) = (c.doc.blocks[0].id, c.doc.blocks[1].id);
+        c.sel = Selection { anchor: Pos::new(a, 0), head: Pos::new(a, "标题文字".len()) };
+        c.add_bookmark("t1");
+        c.sel = Selection::caret(Pos::new(b, "参见".len()));
+        assert!(c.insert_field("REF t1 \\h", "标题文字"));
+        c.insert_text("，第");
+        assert!(c.insert_field("PAGEREF t1 \\h", "1"));
+        c.insert_text("页");
+        assert_eq!(c.text_of(b).unwrap().text, "参见标题文字，第1页");
+        assert_eq!(c.fields().iter().map(|f| f.2.as_str()).collect::<Vec<_>>(), ["REF t1 \\h", "PAGEREF t1 \\h"]);
+        // Rename the bookmarked text, then update: REF follows, PAGEREF asks the layout.
+        c.text_mut(a).unwrap().replace(0.."标题文字".len(), &RichText::plain("新标题"));
+        c.sel = Selection { anchor: Pos::new(a, 0), head: Pos::new(a, "新标题".len()) };
+        c.add_bookmark("t1");
+        let n = c.update_fields(|c, code| { let (k, arg) = field_parts(code); match k.as_str() { "REF" => c.bookmark_text(&arg), "PAGEREF" => Some("3".into()), _ => None } });
+        assert_eq!(n, 2);
+        assert_eq!(c.text_of(b).unwrap().text, "参见新标题，第3页");
+        assert_eq!(c.fields().len(), 2);
+        assert_eq!(field_parts("MERGEFIELD \"客户 姓名\" \\* MERGEFORMAT"), ("MERGEFIELD".into(), "客户 姓名".into()));
+    }
+
+    #[test]
+    fn captions_number_per_label_and_renumber_when_inserted_earlier() {
+        let mut c = core(&["甲", "乙", "丙"]);
+        let ids: Vec<BlockId> = c.doc.blocks.iter().map(|b| b.id).collect();
+        let t2 = c.insert_caption(ids[2], false, "表", "第二张").unwrap();
+        let e1 = c.insert_caption(ids[1], true, "公式", "").unwrap();
+        let t1 = c.insert_caption(ids[0], true, "表", "第一张").unwrap();
+        let text = |c: &Core, id| c.text_of(id).unwrap().text.clone();
+        assert_eq!((text(&c, t1), text(&c, t2), text(&c, e1)), ("表 1 第一张".to_string(), "表 2 第二张".to_string(), "公式 1".to_string()));
+        assert_eq!(c.block(t1).unwrap().ext().style.as_deref(), Some("Caption"));
+        assert!(c.insert_caption(ids[0], true, "", "x").is_none());
+        // A cross reference to 表 2 shows its label and number.
+        let name = c.ref_bookmark(t2, 0.."表 2".len()).unwrap();
+        assert!(name.starts_with("_Ref"));
+        assert_eq!(c.ref_bookmark(t2, 0.."表 2".len()).as_deref(), Some(name.as_str()));
+        c.sel = Selection::caret(Pos::new(ids[0], 0));
+        c.insert_field(&format!("REF {name} \\h"), "?");
+        c.update_fields(|_, _| None);
+        assert!(text(&c, ids[0]).starts_with("表 2"));
+        // One undo removes the whole caption.
+        let before = c.doc.blocks.len();
+        let t0 = c.insert_caption(ids[0], true, "表", "").unwrap();
+        assert_eq!(text(&c, t2), "表 3 第二张");
+        assert!(c.undo());
+        assert_eq!(c.doc.blocks.len(), before);
+        assert!(c.block(t0).is_none());
+        assert_eq!(text(&c, t2), "表 2 第二张");
+    }
+}

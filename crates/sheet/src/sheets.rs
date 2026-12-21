@@ -53,6 +53,7 @@ impl Workbook {
         if let Some(rules) = self.validations.get(&source).cloned() { self.validations.insert(copy.clone(), rules); }
         self.validation_dirty.insert(copy.clone());
         if !self.comments_locked.contains(&source) && let Some(notes) = self.comments.get(&source).cloned() { self.comments.insert(copy.clone(), notes); }
+        self.x.copied(&source, &copy);
         self.comments_dirty.insert(copy);
         if let Some(to) = to && to != index {
             let to = to.min(self.sheet_names().len() as u32 - 1);

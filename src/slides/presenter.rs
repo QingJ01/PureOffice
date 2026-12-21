@@ -68,7 +68,12 @@ impl Render for Audience {
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>) -> impl IntoElement {
         let vp=window.viewport_size();let slide=self.owner.update(cx,|v,_|v.show.map(|i|v.playback_frame(i,vp))).ok().flatten();
         div().size_full().bg(black()).flex().items_center().justify_center().track_focus(&self.focus).children(slide)
-            .on_mouse_down(MouseButton::Left,cx.listener(|v,_,w,cx| {w.focus(&v.focus);v.navigate("right",cx);cx.stop_propagation();}))
+            .on_mouse_down(MouseButton::Left,cx.listener(|v,e:&MouseDownEvent,w,cx| {
+                w.focus(&v.focus);let vp=w.viewport_size();
+                // A clip plays in this window too; elsewhere a click goes on.
+                if !v.owner.update(cx,|o,cx|o.media_click(e.position,vp,cx)).unwrap_or(false) {v.navigate("right",cx);}
+                cx.stop_propagation();
+            }))
             .on_key_down(cx.listener(|v,e:&KeyDownEvent,_,cx| {if navigation(&e.keystroke.key,0,1).is_some() {v.navigate(&e.keystroke.key,cx);cx.stop_propagation();}}))
     }
 }
@@ -102,7 +107,7 @@ impl SlidesView {
         self.clear_object_build();
         if let Some(i)=self.show.take() {self.clear_curve_mode();if self.current!=i {self.current=i;self.clear_animation_selection();}}
         self.selected=None;self.extra_sel.clear();self.group_stack.clear();self.cell_sel=None;self.drag=None;
-        self.presenter=false;self.show_started=None;self.show_anim=None;self.show_window=None;self.ink=Default::default();self.advance_token=self.advance_token.wrapping_add(1);
+        self.presenter=false;self.show_started=None;self.show_anim=None;self.show_window=None;self.ink=Default::default();self.advance_token=self.advance_token.wrapping_add(1);self.ext.player=None;self.clear_ext_show();
     }
     pub(super) fn navigate_show(&mut self,key:&str,window:&mut Window,cx:&mut Context<Self>) -> bool {
         let Some(i)=self.show else {return false};let hidden:Vec<bool>=self.pres.slides.iter().map(|s|s.hidden).collect();let Some(mut step)=visible_navigation(key,i,&hidden) else {return false};
@@ -115,6 +120,8 @@ impl SlidesView {
             BuildStep::Finish(build)=> {self.show_anim=None;self.start_object_build(build,true,cx);return true;},
             BuildStep::Slide=>{}
         }
+        // 缩放定位 returns and 自定义放映 order.
+        let step=self.ext_step(i,key,step);
         match step {Step::Slide(next)=> {self.show=Some(next);self.begin_transition(cx);if backward&&next!=i||key=="end" {self.start_object_build(self.pres.slides[next].animations.builds(),true,cx);}},Step::Exit=>self.end_show(window,cx)}
         cx.notify();true
     }

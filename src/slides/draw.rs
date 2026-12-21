@@ -37,8 +37,14 @@ fn shape(v:&mut SlidesView,s:&Shape,scale:f32,chrome:bool,animate:bool)->AnyElem
     let state=v.show.and_then(|i|v.pres.slides.get(i)).map(|slide|slide.animations.frame(s.id,v.animation.build,v.build_elapsed())).unwrap_or_default();
     if !state.visible||state.opacity<=0.||state.clip<=0.||state.scale<=0. {return div().into_any_element();}
     let (sw,sh)=(v.pres.size.0 as f32*scale,v.pres.size.1 as f32*scale);
-    let dx=state.dx*(sw+s.w as f32*scale)+(s.x as f32+s.w as f32/2.)*scale*(1.-state.scale);
-    let dy=state.dy*(sh+s.h as f32*scale)+(s.y as f32+s.h as f32/2.)*scale*(1.-state.scale);
+    let dx=state.dx*(sw+s.w as f32*scale)+(s.x as f32+s.w as f32/2.)*scale*(1.-state.scale)+state.mx*sw;
+    let dy=state.dy*(sh+s.h as f32*scale)+(s.y as f32+s.h as f32/2.)*scale*(1.-state.scale)+state.my*sh;
+    // 陀螺旋 and 填充颜色 draw a changed copy of the shape.
+    let changed;let s=if state.rot!=0.||state.tint.is_some() {
+        let mut c=s.clone();c.rot+=state.rot;
+        if let Some((to,p))=state.tint {let from=c.fill.unwrap_or(to);c.fill=Some(blend(from,to,p));c.fill_grad=None;}
+        changed=c;&changed
+    } else {s};
     let body=shape_body(v,s,scale*state.scale,chrome,true);
     let moved=div().absolute().left(px(dx)).top(px(dy)).w(px(sw)).h(px(sh)).opacity(state.opacity).child(body);
     if state.clip<1. {
@@ -48,7 +54,9 @@ fn shape(v:&mut SlidesView,s:&Shape,scale:f32,chrome:bool,animate:bool)->AnyElem
     }
     moved.into_any_element()
 }
+fn blend(a:u32,b:u32,t:f32)->u32 {let ch=|s:u32|{let (x,y)=(((a>>s)&0xFF) as f32,((b>>s)&0xFF) as f32);((x+(y-x)*t).round() as u32)<<s};ch(16)|ch(8)|ch(0)}
 fn shape_body(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool,animate:bool) -> AnyElement {
+    if s.hidden { return div().into_any_element(); }
     let (x, y, w, h) = (s.x as f32 * scale, s.y as f32 * scale, s.w as f32 * scale, s.h as f32 * scale);
     let mut el = div().absolute().left(px(x)).top(px(y)).w(px(w.max(1.))).h(px(h.max(1.)));
     match s.kind {
@@ -57,10 +65,14 @@ fn shape_body(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool,animate:bo
         Kind::Group => return el.left(px(0.)).top(px(0.)).size_full().children(s.children.iter().map(|c| shape(v, c, scale, chrome,animate)).collect::<Vec<_>>()).into_any_element(),
         Kind::Picture => {
             if let Some(img) = s.image.as_deref().and_then(|p| v.image(p)) {
+                // A playing video's frames cover its poster, cropped alike; not in thumbnails.
+                let badge=v.media_badge(s,scale);let live=chrome||animate;
                 if let Some([dx,dy,iw,ih])=pureoffice_core::pdf::picture_bounds(w,h,s.picture_crop()) {
-                    return el.overflow_hidden().child(gpui::img(ImageSource::Render(img)).object_fit(ObjectFit::Fill).absolute().left(px(dx)).top(px(dy)).w(px(iw)).h(px(ih))).into_any_element();
+                    let frame=if live {v.media_frame(s,Some([dx,dy,iw,ih]))} else {None};
+                    return el.overflow_hidden().child(gpui::img(ImageSource::Render(img)).object_fit(ObjectFit::Fill).absolute().left(px(dx)).top(px(dy)).w(px(iw)).h(px(ih))).children(frame).children(badge).into_any_element();
                 }
-                return el.child(gpui::img(ImageSource::Render(img)).object_fit(ObjectFit::Fill).size_full()).into_any_element();
+                let frame=if live {v.media_frame(s,None)} else {None};
+                return el.child(gpui::img(ImageSource::Render(img)).object_fit(ObjectFit::Fill).size_full()).children(frame).children(badge).into_any_element();
             }
             return el.bg(rgb(0xEEEEEE)).border_1().border_color(rgb(0xBBBBBB)).into_any_element();
         }
@@ -85,7 +97,7 @@ fn shape_body(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool,animate:bo
         Kind::Other => return el.border_1().border_color(rgb(0xAAAAAA)).bg(rgb(0xF6F6F6)).into_any_element(),
         Kind::Shape => {}
     }
-    let hidden=chrome&&v.editing&&v.selected.and_then(|i|v.active_shape(i)).is_some_and(|selected|selected.id==s.id);
+    let hidden=chrome&&v.editing&&v.rich.is_none()&&v.selected.and_then(|i|v.active_shape(i)).is_some_and(|selected|selected.id==s.id);
     let insets=s.text_margins.map(|v|v as f32/EMU_PER_PT as f32);let text_layer=if !hidden {s.text.as_ref().and_then(|t|super::text::preview_with_insets(t,s.w as f32/EMU_PER_PT as f32,s.h as f32/EMU_PER_PT as f32,s.rot,scale*EMU_PER_PT as f32,insets))} else {None};
     let shadow_layer=pureoffice_slides::shadow::layer(s,w,h,text_layer.as_ref().map(|t|&t.alpha));
     let inner=s.shadow.is_some_and(|s|s.inner);
@@ -156,6 +168,8 @@ fn shape_body(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool,animate:bo
     }
     let empty = s.text.as_ref().is_none_or(|t| t.plain().trim().is_empty());
     if let (true, true, Some((ty, _))) = (chrome, empty, &s.ph) {
+        // Typing into it: the caret instead of the prompt.
+        if v.rich.as_ref().is_some_and(|r| r.id == s.id) { return el.border_1().border_dashed().border_color(rgb(0xA6A6A6)).into_any_element(); }
         // An empty placeholder: dashed outline and the prompt PowerPoint shows.
         let prompt = match ty.as_str() {
             "title" | "ctrTitle" => crate::settings::tr("单击此处添加标题", "Click to add title"),

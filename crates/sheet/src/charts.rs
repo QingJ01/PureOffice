@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const CHART_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 const DRAWING_CT: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
 const MANIFEST: &str = "xl/pureoffice-chart-ranges.json";
-const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
-const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+pub(crate) const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(crate) const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+pub(crate) const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const MAX_ROWS: u32 = 1_048_576;
 const MAX_COLUMNS: u32 = 16_384;
@@ -92,7 +92,7 @@ fn valid_rect(rect: ChartRect) -> bool {
         && rect.x >= 0. && rect.y >= 0. && rect.width > 0. && rect.height > 0.
 }
 
-fn to_emu(pixels: f64) -> Option<i64> {
+pub(crate) fn to_emu(pixels: f64) -> Option<i64> {
     if !pixels.is_finite() || pixels < 0. { return None; }
     let emu = (pixels * EMU_PER_PIXEL).round();
     (emu.is_finite() && emu < i64::MAX as f64).then_some(emu as i64)
@@ -106,7 +106,7 @@ fn validate_chart_kind(chart: &Chart) -> Result<(), Error> {
     chart.validate().map_err(|error|Error::Corrupt(error.into()))
 }
 
-fn parse_anchor(node: &Node) -> Option<ChartAnchor> {
+pub(crate) fn parse_anchor(node: &Node) -> Option<ChartAnchor> {
     match node.name.as_str() {
         "twoCellAnchor" => Some(ChartAnchor::TwoCell { from: marker(node.child("from")?)?, to: marker(node.child("to")?)? }),
         "oneCellAnchor" => {
@@ -125,7 +125,7 @@ fn parse_anchor(node: &Node) -> Option<ChartAnchor> {
     }
 }
 
-fn drawing(pkg: &Package, sheet: &str) -> Option<String> {
+pub(crate) fn drawing(pkg: &Package, sheet: &str) -> Option<String> {
     let xml = pkg.text(sheet)?;
     let root = parse(&xml)?;
     root.children.iter().find(|n| n.name == "drawing").and_then(|n| n.attr("id"))
@@ -579,12 +579,12 @@ pub(crate) fn renamed_charts(charts:&[ChartObject],old_name:&str,new_name:&str)-
 }
 
 
-fn max_id(node: &Node) -> u32 {
+pub(crate) fn max_id(node: &Node) -> u32 {
     let own = if node.name == "cNvPr" { node.attr("id").and_then(|x| x.parse().ok()).unwrap_or(0) } else { 0 };
     node.children.iter().map(max_id).max().unwrap_or(0).max(own)
 }
 
-fn marker_xml(tag: &str, marker: ChartMarker) -> String {
+pub(crate) fn marker_xml(tag: &str, marker: ChartMarker) -> String {
     format!("<xdr:{tag}><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:{tag}>", marker.col, marker.col_off, marker.row, marker.row_off)
 }
 
@@ -656,7 +656,7 @@ fn push_marker_edits(xml: &str, parent: &Node, name: &str, marker: ChartMarker, 
     Some(())
 }
 
-fn updated_anchor(xml: &str, node: &Node, geometry: ChartAnchor) -> Option<String> {
+pub(crate) fn updated_anchor(xml: &str, node: &Node, geometry: ChartAnchor) -> Option<String> {
     let mut edits = Vec::new();
     match (node.name.as_str(), geometry) {
         ("twoCellAnchor", ChartAnchor::TwoCell { from, to }) => {
@@ -687,7 +687,7 @@ fn updated_anchor(xml: &str, node: &Node, geometry: ChartAnchor) -> Option<Strin
     Some(fragment)
 }
 
-fn append(xml: &str, fragment: &str) -> String {
+pub(crate) fn append(xml: &str, fragment: &str) -> String {
     if let Some(at) = xml.rfind("</") {
         return format!("{}{fragment}{}", &xml[..at], &xml[at..]);
     }
@@ -698,7 +698,7 @@ fn append(xml: &str, fragment: &str) -> String {
     xml.to_string()
 }
 
-fn ensure_drawing(pkg: &mut Package, sheet: &str) -> String {
+pub(crate) fn ensure_drawing(pkg: &mut Package, sheet: &str) -> String {
     if let Some(part) = drawing(pkg, sheet) {
         return part;
     }
@@ -880,7 +880,7 @@ impl Workbook {
         (size.is_finite() && size >= 0.).then_some(size)
     }
 
-    fn axis_extent(&self, sheet: u32, horizontal: bool) -> Option<f64> {
+    pub(crate) fn axis_extent(&self, sheet: u32, horizontal: bool) -> Option<f64> {
         let limit = (if horizontal { MAX_COLUMNS } else { MAX_ROWS }) as i32;
         let extent = self.axis_origin(sheet, horizontal, limit)? + self.axis_size(sheet, horizontal, limit)?;
         extent.is_finite().then_some(extent)
@@ -900,13 +900,13 @@ impl Workbook {
         Some((low as u32 - 1, offset))
     }
 
-    fn marker_at(&self, sheet: u32, x: f64, y: f64) -> Option<ChartMarker> {
+    pub(crate) fn marker_at(&self, sheet: u32, x: f64, y: f64) -> Option<ChartMarker> {
         let (col, col_off) = self.axis_marker(sheet, true, x)?;
         let (row, row_off) = self.axis_marker(sheet, false, y)?;
         Some(ChartMarker { row, col, row_off, col_off })
     }
 
-    fn marker_position(&self, sheet: u32, marker: ChartMarker) -> Option<(f64, f64)> {
+    pub(crate) fn marker_position(&self, sheet: u32, marker: ChartMarker) -> Option<(f64, f64)> {
         if marker.row >= MAX_ROWS || marker.col >= MAX_COLUMNS { return None; }
         let row = i32::try_from(marker.row.checked_add(1)?).ok()?;
         let col = i32::try_from(marker.col.checked_add(1)?).ok()?;
@@ -1044,7 +1044,7 @@ impl Workbook {
         let index=self.charts.iter().position(|chart|chart.part==part).ok_or_else(||Error::Corrupt("Chart was not found".into()))?;
         if colors.iter().flatten().any(|color|*color>0xFF_FFFF){return Err(fail("Chart colors must be 24-bit RGB values"));}
         let original=self.charts[index].clone();
-        let limit=if original.chart.kind==pureoffice_opc::chart::ChartKind::Pie {10000}else{original.chart.series.len()};
+        let limit=if original.chart.kind.point_colors() {10000}else{original.chart.series.len()};
         if colors.len()>limit{return Err(fail("Chart palette has more entries than the chart supports"));}
         let mut updated=original.clone();updated.chart.colors=colors;
         if !updated.chart.colors.iter().any(Option::is_some) {updated.chart.colors.clear();}
@@ -1745,7 +1745,7 @@ mod tests {
         let other = format!(r#"<xdr:oneCellAnchor xmlns:xdr="{XDR}"><xdr:from><xdr:col>0</xdr:col><xdr:row>0</xdr:row></xdr:from><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="99" name="other"/><xdr:cNvSpPr/></xdr:nvSpPr></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>"#);
         p.put(&draw, append(&p.text(&draw).unwrap(), &other), None);
         let unsupported = "xl/charts/chart99.xml";
-        p.put(unsupported, sample().to_xml().replace("barChart", "doughnutChart"), Some(CHART_CT));
+        p.put(unsupported, sample().to_xml().replace("barChart", "bubbleChart"), Some(CHART_CT));
         let mut rels = p.rels(&draw);
         let original_id = rels.iter().find(|r| r.target == part).unwrap().id.clone();
         let unknown_id = next_rel_id(&rels);
@@ -1856,7 +1856,7 @@ mod tests {
         assert_eq!(third_pkg.text(&part).as_deref(),Some(first_chart.as_str()));
 
         let unknown="xl/charts/chart99.xml";
-        let raw=first_chart.replace("barChart","doughnutChart");
+        let raw=first_chart.replace("barChart","bubbleChart");
         let mut pkg=Package::read(&first).unwrap();
         pkg.put(unknown,raw.as_bytes().to_vec(),Some(CHART_CT));
         let main=pkg.main_part().unwrap();

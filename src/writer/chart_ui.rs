@@ -1,0 +1,160 @@
+//! 插入 › 图表 and the 图表工具 contextual tab: the chart model shared with
+//! 表格 and 演示 (`pureoffice_opc::chart`), edited as a small data sheet.
+
+use super::WriterView;
+use super::dialogs::{FormSpec, FormValues, Row};
+use super::shapes::{cm, px_of_cm};
+use crate::model::{BlockId, ChartBlock};
+use gpui::*;
+use pureoffice_opc::chart::{Chart, ChartKind, Series, SeriesPlot};
+
+/// The chart types offered, with their names: the shared list.
+pub fn kinds() -> impl Iterator<Item = (ChartKind, &'static str, &'static str)> { ChartKind::ALL.into_iter().map(|k| { let (zh, en) = k.label(); (k, zh, en) }) }
+
+/// The data sheet as text: a header row (`类别`, series names) then one row
+/// per category; cells split by tabs (pasted from a sheet) or commas.
+pub fn data_text(c: &Chart) -> String {
+    let mut out = std::iter::once(crate::settings::tr("类别", "Category").to_string()).chain(c.series.iter().map(|s| s.name.clone())).collect::<Vec<_>>().join(",");
+    for (i, cat) in c.categories.iter().enumerate() {
+        out.push('\n');
+        out.push_str(&std::iter::once(cat.clone()).chain(c.series.iter().map(|s| s.values.get(i).copied().flatten().map(|v| v.to_string()).unwrap_or_default())).collect::<Vec<_>>().join(","));
+    }
+    out
+}
+
+/// Parse [`data_text`] back onto `base` (keeps its kind, colors, formulas
+/// and combo plots by series position). `line_series` (1-based) picks the
+/// combo series drawn as lines.
+pub fn parse_data(base: &Chart, text: &str, line_series: &str) -> Result<Chart, &'static str> {
+    let rows: Vec<Vec<String>> = text.lines().filter(|l| !l.trim().is_empty()).map(|l| l.split(if l.contains('\t') { '\t' } else { ',' }).map(|c| c.trim().to_string()).collect()).collect();
+    let Some((head, body)) = rows.split_first() else { return Err(crate::settings::tr("请填写图表数据", "Enter the chart data")) };
+    if head.len() < 2 { return Err(crate::settings::tr("至少需要一个系列", "At least one series is needed")); }
+    let mut chart = base.clone();
+    chart.categories = body.iter().map(|r| r[0].clone()).collect();
+    let lines: Vec<usize> = line_series.split([',', '，', ' ']).filter_map(|s| s.trim().parse::<usize>().ok()).collect();
+    chart.series = head[1..].iter().enumerate().map(|(i, name)| {
+        let old = base.series.get(i);
+        Ok(Series {
+            name: name.clone(),
+            values: body.iter().map(|r| { let cell = r.get(i + 1).map(String::as_str).unwrap_or(""); if cell.is_empty() { Ok(None) } else { cell.parse::<f64>().ok().filter(|v| v.is_finite()).map(Some).ok_or(crate::settings::tr("数据中有无效数字", "The data contains an invalid number")) } }).collect::<Result<_, _>>()?,
+            category_formula: old.and_then(|s| s.category_formula.clone()),
+            value_formula: old.and_then(|s| s.value_formula.clone()),
+            plot: (base.kind == ChartKind::Combo).then(|| if lines.contains(&(i + 1)) { SeriesPlot::Line } else { SeriesPlot::Column }),
+        })
+    }).collect::<Result<_, &'static str>>()?;
+    if !chart.kind.point_colors() { chart.colors.truncate(chart.series.len()); }
+    chart.validate().map_err(|_| crate::settings::tr("数据不适合该图表类型（饼图只能一个非负系列，组合图需柱形和折线系列各至少一个）", "The data does not fit this chart type (pie: one nonnegative series; combo: at least one column and one line series)"))?;
+    Ok(chart)
+}
+
+impl WriterView {
+    pub fn selected_chart(&self) -> Option<BlockId> {
+        let id = self.core.sel.head.block;
+        self.core.chart(id).map(|_| id)
+    }
+
+    pub fn insert_chart(&mut self, kind: ChartKind, cx: &mut Context<Self>) {
+        if self.reject_tracked_operation(crate::editor::core::TrackEditError::Object, cx) { return; }
+        match self.core.insert_chart(ChartBlock::sample(kind)) {
+            Some(id) => { self.core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(id, 0)); self.changed(cx); }
+            None => { if !self.show_track_error(cx) { self.toast(crate::settings::tr("图表只能插入在正文段落处", "Charts can be inserted only at a body paragraph")); } }
+        }
+    }
+
+    pub fn change_chart_type(&mut self, kind: ChartKind, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_chart() else { self.toast(crate::settings::tr("请先选择一个图表", "Select a chart first")); return };
+        let Some(mut c) = self.core.chart(id) else { return };
+        if kind == ChartKind::Pie && c.chart.series.len() > 1 { c.chart.series.truncate(1); c.chart.colors.clear(); }
+        if let Err(e) = c.chart.set_kind(kind) { self.toast(e); return; }
+        if self.core.set_chart(id, c) { self.changed(cx); } else { self.show_track_error(cx); }
+    }
+
+    /// 图表工具 › 编辑数据… (also a double-click on the chart).
+    pub fn open_chart_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_chart() else { self.toast(crate::settings::tr("请先选择一个图表", "Select a chart first")); return };
+        let Some(c) = self.core.chart(id) else { return };
+        let kinds: Vec<(&str, &str)> = kinds().map(|(_, zh, en)| (zh, en)).collect();
+        let lines = c.chart.series.iter().enumerate().filter(|(_, s)| s.plot == Some(SeriesPlot::Line)).map(|(i, _)| (i + 1).to_string()).collect::<Vec<_>>().join(",");
+        let spec = FormSpec::new("dlg-chart", "编辑图表数据", "Edit chart data", vec![
+            Row::choice("kind", "图表类型", "Chart type", &kinds, ChartKind::ALL.iter().position(|k| *k == c.chart.kind).unwrap_or(0)),
+            Row::field("title", "图表标题", "Chart title", c.chart.title.replace('\n', " ")),
+            Row::area("data", "数据（首行为系列名，首列为类别）", "Data (first row series, first column categories)", data_text(&c.chart)),
+            Row::field("lines", "组合图中显示为折线的系列", "Combo series drawn as lines", lines),
+            Row::field("w", "宽度（厘米）", "Width (cm)", cm(c.w)),
+            Row::field("h", "高度（厘米）", "Height (cm)", cm(c.h)),
+            Row::note("单元格用逗号或制表符分隔，可直接粘贴表格区域。", "Separate cells with commas or tabs; a pasted sheet range works."),
+        ]).target(id).width(560.).validate(|v| {
+            for k in ["w", "h"] { if v.num(k).is_none_or(|n| !(1. ..=40.).contains(&n)) { return Err(crate::settings::tr("宽度和高度须在 1–40 厘米之间", "Width and height must be 1–40 cm")); } }
+            let kind = ChartKind::ALL[v.choice("kind").min(ChartKind::ALL.len() - 1)];
+            let mut base = Chart { title: String::new(), kind, categories: vec![], series: vec![], colors: vec![] };
+            if kind == ChartKind::Combo && v.text("lines").is_empty() { base.kind = ChartKind::Column; }
+            parse_data(&base, v.text("data"), v.text("lines")).map(|_| ())
+        });
+        self.dialogs.update(cx, |d, cx| d.open_form(spec, window, cx));
+    }
+
+    pub(super) fn apply_chart_form(&mut self, v: &FormValues, cx: &mut Context<Self>) {
+        let Some(id) = v.target else { return };
+        let Some(mut c) = self.core.chart(id) else { return };
+        let kind = ChartKind::ALL[v.choice("kind").min(ChartKind::ALL.len() - 1)];
+        let mut lines = v.text("lines").to_string();
+        if kind == ChartKind::Combo && lines.is_empty() { lines = c.chart.series.len().to_string(); }
+        let mut base = c.chart.clone();
+        if base.kind != kind { for s in &mut base.series { s.plot = None; } base.kind = kind; }
+        match parse_data(&base, v.text("data"), &lines) {
+            Ok(mut chart) => { chart.title = v.text("title").to_string(); c.chart = chart; }
+            Err(e) => { self.toast(e); return; }
+        }
+        c.w = v.num("w").map_or(c.w, px_of_cm); c.h = v.num("h").map_or(c.h, px_of_cm);
+        if self.core.set_chart(id, c) { self.changed(cx); } else { self.show_track_error(cx); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{data_text, parse_data, ChartKind, FormValues, WriterView};
+    use crate::model::{Block, BlockKind, ChartBlock, Document};
+    use gpui::{Context, TestAppContext, Window};
+
+    #[test]
+    fn data_sheet_text_round_trips_and_rejects_bad_numbers() {
+        let c = ChartBlock::sample(ChartKind::Column).chart;
+        assert_eq!(parse_data(&c, &data_text(&c), "").unwrap(), c);
+        let pasted = parse_data(&c, "类别\tA\tB\n一月\t1\t\n二月\t2\t5", "").unwrap();
+        assert_eq!((pasted.categories.len(), pasted.series[1].values.clone()), (2, vec![None, Some(5.)]));
+        assert!(parse_data(&c, "类别,A\nx,abc", "").is_err());
+        let pie = ChartBlock::sample(ChartKind::Pie).chart;
+        assert!(parse_data(&pie, "类别,A,B\nx,1,2", "").is_err(), "a pie keeps one series");
+    }
+
+    #[gpui::test]
+    fn chart_inserts_edits_data_changes_type_and_exports(cx: &mut TestAppContext) {
+        let v = cx.add_window(|window, cx| WriterView::build(Document { blocks: vec![Block::text("正文")], ..Default::default() }, None, Default::default(), window, cx));
+        v.update(cx, run).unwrap();
+    }
+
+    fn run(v: &mut WriterView, window: &mut Window, cx: &mut Context<WriterView>) {
+        v.core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(v.core.doc.blocks[0].id, 0));
+        v.insert_chart(ChartKind::Column, cx);
+        let id = v.selected_chart().expect("the new chart is selected");
+        v.open_chart_data(window, cx);
+        v.dialogs.update(cx, |d, cx| { d.set_form_text("data", "类别,收入,增长\n一月,10,1\n二月,12,3", cx); d.set_form_text("title", "季度对比", cx); d.set_form_pick("kind", ChartKind::ALL.iter().position(|k| *k == ChartKind::Combo).unwrap(), cx); d.set_form_text("lines", "2", cx); });
+        let values: FormValues = v.dialogs.read(cx).form_values(cx).unwrap();
+        v.apply_dialog_result(&crate::writer::dialogs::DialogResult::Form(values), window, cx);
+        let c = v.core.chart(id).unwrap();
+        assert_eq!((c.chart.kind, c.chart.title.as_str(), c.chart.categories.len()), (ChartKind::Combo, "季度对比", 2));
+        assert_eq!(c.chart.series[1].plot, Some(pureoffice_opc::chart::SeriesPlot::Line));
+        v.change_chart_type(ChartKind::Bar, cx);
+        assert_eq!(v.core.chart(id).unwrap().chart.kind, ChartKind::Bar);
+        assert!(v.core.undo());
+        assert_eq!(v.core.chart(id).unwrap().chart.kind, ChartKind::Combo);
+        let doc = v.core.doc.clone();
+        let setup = v.page_setup().clone();
+        let pages = crate::writer::layout::paginate(&doc, &setup, &mut |b, s, w| crate::writer::layout::para_lines(&b.text.text, s, w));
+        let placed = pages.pages[0].bands.iter().flat_map(|b| &b.placements).find(|p| p.id == id).unwrap();
+        assert!((placed.h - c.h).abs() < 0.01 && placed.atomic);
+        let pdf = crate::writer::pdf::build(&doc, &setup, &pages, &[]).unwrap();
+        assert!(format!("{:?}", pdf.pages[0].items).contains("季度对比"), "the chart title is drawn into the PDF");
+        assert!(doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Chart(_))));
+    }
+}

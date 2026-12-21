@@ -724,7 +724,7 @@ impl FieldRevisionPreflight<'_> {
                         self.inline_nodes(&content.children, &content_scope, fields, inherited_field, consumer_active, content_consumer_path)?;
                     }
                 }
-                Some("fldSimple") if matches!(field_op(el.attr("w:instr").unwrap_or_default()), FieldOp::Keep) => {
+                Some("fldSimple") if matches!(field_op(el.attr("w:instr").unwrap_or_default()), FieldOp::Keep | FieldOp::Field) => {
                     let mut nested_fields = Vec::new();
                     self.inline_nodes(&el.children, &scope, &mut nested_fields, true, consumer_active, consumer_path)?;
                 }
@@ -1463,6 +1463,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         last_footer_first: None,
         extra_sections: vec![],
         open_comments: vec![],
+        open_bookmarks: vec![],
         cur_track: None,
         seen_nums: FxHashMap::default(),
         counters: FxHashMap::default(),
@@ -1470,6 +1471,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         warnings: vec![],
         missing: 0,
         opts: &semantic_opts,
+        watermark: None,
+        custom_styles: custom_styles(&styles_xml),
     };
     validate_field_revision_associations(&document, &main)?;
     validate_revision_semantics(&document, &mut semantic_imp, &main)?;
@@ -1483,7 +1486,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
             let mut block = Block::new(BlockKind::Text, paragraph.text.clone());
             block.align = paragraph.align; block.bg = paragraph.bg.clone(); block.para = paragraph.para;
             block.paragraph_format_revision = paragraph.paragraph_format_revision.clone(); block.paragraph_mark = paragraph.paragraph_mark.clone();
-            if marker.is_some() && (!matches!(classify(&semantic_imp, &paragraph), K::Text) || !paragraph.images.is_empty() || !paragraph.textboxes.is_empty() || paragraph.page_break || !crate::move_revision::plain(&block)) {
+            if marker.is_some() && (!matches!(classify(&semantic_imp, &paragraph), K::Text) || !paragraph.images.is_empty() || !paragraph.textboxes.is_empty() || !paragraph.charts.is_empty() || paragraph.page_break || !crate::move_revision::plain(&block)) {
                 return Err(revision_unsupported(&main, "move paragraph is not represented losslessly as plain text"));
             }
             block.move_revision = marker; projected.blocks.push(block);
@@ -1520,6 +1523,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         last_footer_first: None,
         extra_sections: vec![],
         open_comments: vec![],
+        open_bookmarks: vec![],
         cur_track: None,
         seen_nums: FxHashMap::default(),
         counters: FxHashMap::default(),
@@ -1527,6 +1531,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         warnings: vec![],
         missing: 0,
         opts,
+        watermark: None,
+        custom_styles: custom_styles(&styles_xml),
     };
     let body_nodes = document.iter().find_map(|n| n.el()).and_then(|d| d.el("w:body")).map(|body| body.children.as_slice()).unwrap_or(&[]);
     // First pass: body → flat items (paragraphs carry their style info).
@@ -1534,6 +1540,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     let source_sections = section_header_footer_refs(&z);
     let mut page = PageSetup { footer: HeaderFooter::default(), ..Default::default() };
     let mut move_paragraphs = move_paragraphs.into_iter();
+    // Inside an `INDEX` field's cached result: fields still open.
+    let mut in_index: Option<i32> = None;
     for n in body_nodes {
         let Node::El(el) = n else { continue };
         match el.name.as_str() {
@@ -1542,9 +1550,23 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                 // it becomes a Section block after the para; the LAST
                 // sectPr also produces `page` (the body-level one wins by
                 // order, see the trailing w:sectPr arm).
-                let mut paragraph = imp.para(el);
-                paragraph.move_revision = move_paragraphs.next().flatten();
-                items.push(Item::Para(paragraph));
+                let mut skip = false;
+                if let Some(open) = in_index.as_mut() {
+                    *open += field_scan(el).1;
+                    if *open <= 0 { in_index = None; }
+                    skip = true;
+                } else if let Some((columns, open)) = index_start(el) {
+                    // 索引: the generated lines become one index block.
+                    items.push(Item::Table(crate::index::block(columns)));
+                    if open > 0 { in_index = Some(open); }
+                    skip = true;
+                }
+                let move_revision = move_paragraphs.next().flatten();
+                if !skip {
+                    let mut paragraph = imp.para(el);
+                    paragraph.move_revision = move_revision;
+                    items.push(Item::Para(paragraph));
+                }
                 if let Some(sp) = el.el("w:pPr").and_then(|p| p.el("w:sectPr")) {
                     let new_page = imp.sect_pr(sp, &z, &main)?;
                     // The body's trailing sectPr is the final `page`; earlier
@@ -1610,6 +1632,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     doc.tracking.enabled = track_revisions(&settings_xml);
     doc.tracking.author = revision_author(&settings_xml).unwrap_or_else(|| TrackSettings::default().author);
     page.even_odd = imp.even_odd;
+    page.watermark = imp.watermark.take();
+    doc.styles = std::mem::take(&mut imp.custom_styles);
     page.page_color = document.iter().find_map(Node::el).and_then(|root| root.el("w:background")).and_then(|bg| bg.attr("w:color"))
         .filter(|c| c.len() == 6).and_then(|c| u32::from_str_radix(c, 16).ok());
     let extra_sections = std::mem::take(&mut imp.extra_sections);
@@ -2080,7 +2104,10 @@ fn inspect_wordart_start(event: &quick_xml::events::BytesStart<'_>, reader: &NsR
     let is_warp = local == "prstTxWarp" && (namespace == DRAWING_NS || prefix == "a");
     let is_custom_warp = local == "custTxWarp" && (namespace == DRAWING_NS || prefix == "a");
     let is_effect = namespace == W14_NS && in_run_properties && !stack.last().is_some_and(|parent| parent.in_effect);
-    let is_vml_textpath = local == "textpath" && (namespace == VML_NS || prefix == "v");
+    // 水印: a VML text path directly in a header/footer `v:shape` is the
+    // watermark the model keeps (`PageSetup::watermark`), not WordArt.
+    let is_vml_textpath = local == "textpath" && (namespace == VML_NS || prefix == "v")
+        && !(reject_wordart && stack.last().is_some_and(|parent| matches!(parent.local.as_str(), "shape" | "shapetype") && parent.namespace == VML_NS && parent.prefix == "v"));
     let in_effect = stack.last().is_some_and(|parent| parent.in_effect) || is_effect;
     if is_warp && (namespace != DRAWING_NS || prefix != "a") {
         return Err(unsupported_wordart("DrawingML preset warp uses an alternate or rebound namespace prefix / DrawingML 预设变形使用了别名或重绑定的命名空间前缀"));
@@ -2866,12 +2893,62 @@ struct Para {
     section_break: bool,
     /// 文本框 runs (task-35): each becomes its own TextBox block.
     textboxes: Vec<(crate::model::TextBox, RichText)>,
+    /// 图表 (`c:chart` graphic frames) in the paragraph.
+    charts: Vec<crate::model::ChartBlock>,
+    /// 样式 / 段落边框 / 制表位 / 首字下沉.
+    ext: Option<Box<crate::model::ParaExt>>,
 }
 
 impl Default for Para {
     fn default() -> Self {
-        Para { move_revision: None, text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, para: crate::model::Paragraph::default(), paragraph_format_revision: None, paragraph_mark: None, divider: false, keep_next: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![] }
+        Para { move_revision: None, text: RichText::default(), style: None, num: None, outline: None, align: Align::Left, bg: None, para: crate::model::Paragraph::default(), paragraph_format_revision: None, paragraph_mark: None, divider: false, keep_next: false, baked: false, page_break: false, images: vec![], section_break: false, textboxes: vec![], charts: vec![], ext: None }
     }
+}
+
+/// `w:pBdr` → 段落边框 (one line style; the sides that have a line).
+fn para_borders(b: &El) -> Option<crate::model::ParaBorders> {
+    let sides: Vec<_> = ["w:top", "w:left", "w:bottom", "w:right"].iter().map(|k| b.el(k).and_then(|e| crate::page::BorderLine::from_attrs(e.attr("w:val"), e.attr("w:sz"), e.attr("w:space"), e.attr("w:color")))).collect();
+    let line = sides.iter().flatten().next().copied()?;
+    Some(crate::model::ParaBorders { line, sides: [sides[0].is_some(), sides[1].is_some(), sides[2].is_some(), sides[3].is_some()] })
+}
+
+/// `w:tabs` → 制表位 (cleared stops dropped).
+fn tab_stops(t: &El) -> Vec<crate::model::TabStop> {
+    let mut out: Vec<_> = t.els("w:tab").filter_map(|e| {
+        let align = crate::model::TabAlign::of(e.attr("w:val")?)?;
+        let pos = e.attr("w:pos")?.parse::<f32>().ok()? / 15.;
+        Some(crate::model::TabStop { pos, align, leader: crate::model::TabLeader::of(e.attr("w:leader").unwrap_or("none")) })
+    }).collect();
+    out.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+    out
+}
+
+/// styles.xml's custom paragraph styles (`w:customStyle="1"`) → 样式.
+fn custom_styles(xml: &str) -> Vec<crate::model::StyleDef> {
+    let Ok(dom) = parse_dom(xml) else { return vec![] };
+    let Some(root) = dom.iter().find_map(Node::el) else { return vec![] };
+    root.els("w:style").filter(|s| s.attr("w:type").unwrap_or("paragraph") == "paragraph" && matches!(s.attr("w:customStyle"), Some("1" | "true"))).filter_map(|s| {
+        let id = s.attr("w:styleId")?.to_string();
+        let ppr = s.el("w:pPr");
+        let rpr = s.el("w:rPr");
+        let twips = |e: Option<&El>, a: &str| e.and_then(|e| e.attr(a)).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 15.);
+        let spacing = ppr.and_then(|p| p.el("w:spacing"));
+        let ind = ppr.and_then(|p| p.el("w:ind"));
+        let flag = |name: &str| rpr.and_then(|r| r.el(name)).map(|e| !matches!(e.attr("w:val"), Some("0" | "false" | "off")));
+        Some(crate::model::StyleDef {
+            name: s.el("w:name").map(|n| n.val().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| id.clone()),
+            based_on: s.el("w:basedOn").map(|b| b.val().to_string()),
+            font: rpr.and_then(|r| r.el("w:rFonts")).and_then(|f| f.attr("w:eastAsia").or(f.attr("w:ascii"))).map(str::to_string),
+            size: rpr.and_then(|r| r.el("w:sz")).and_then(|e| e.val().parse::<f32>().ok()).map(|v| v / 2.),
+            color: rpr.and_then(|r| r.el("w:color")).and_then(|e| u32::from_str_radix(e.val(), 16).ok()),
+            bold: flag("w:b"), italic: flag("w:i"),
+            align: ppr.and_then(|p| p.el("w:jc")).map(|e| e.val().to_string()),
+            space_before: twips(spacing, "w:before"), space_after: twips(spacing, "w:after"),
+            line_spacing: spacing.filter(|e| e.attr("w:lineRule").is_none_or(|r| r == "auto")).and_then(|e| e.attr("w:line")).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 240.),
+            indent_left: twips(ind, "w:left"), indent_first: twips(ind, "w:firstLine"),
+            id,
+        })
+    }).collect()
 }
 
 struct ImageSpec {
@@ -2899,6 +2976,7 @@ enum Seg {
     Img(ImageSpec),
     /// 文本框/形状 (task-35): `wps:wsp`/`v:shape` with `w:txbxContent`.
     TBox(crate::model::TextBox, RichText),
+    Chart(crate::model::ChartBlock),
     /// A `w:br w:type="page"` inside the paragraph.
     PageBreak,
 }
@@ -2934,6 +3012,8 @@ struct Imp<'a> {
     extra_sections: Vec<String>,
     /// comment ids whose range is currently open (inside the walk).
     open_comments: Vec<String>,
+    /// 书签 open in the paragraph being walked: (w:id, name).
+    open_bookmarks: Vec<(String, String)>,
     /// The enclosing w:ins/w:del for runs being walked (task-30).
     cur_track: Option<crate::model::Tracked>,
     /// numIds already given `seq`: continuation items get `seq: None`.
@@ -2944,6 +3024,10 @@ struct Imp<'a> {
     warnings: Vec<String>,
     missing: usize,
     opts: &'a ImportOptions<'a>,
+    /// 水印 found in a header part (document-wide in the model).
+    watermark: Option<crate::page::Watermark>,
+    /// styles.xml's custom paragraph styles.
+    custom_styles: Vec<crate::model::StyleDef>,
 }
 
 impl Imp<'_> {
@@ -2984,6 +3068,8 @@ impl Imp<'_> {
 
     fn para(&mut self, p: &El) -> Para {
         let mut out = Para::default();
+        // Bookmarks are modelled per paragraph.
+        self.open_bookmarks.clear();
         if let Some(spacing) = self.inherited_line_spacing(p.el("w:pPr").and_then(|p| p.el("w:pStyle")).map(|s| s.val())) {
             out.para.line_spacing = spacing.line_spacing; out.para.absolute_line_spacing = spacing.absolute_line_spacing;
         }
@@ -2992,6 +3078,13 @@ impl Imp<'_> {
             if let Some(s) = ppr.el("w:pStyle") {
                 out.style = Some(s.val().to_string());
             }
+            let mut ext = crate::model::ParaExt { style: out.style.clone().filter(|id| self.custom_styles.iter().any(|s| s.id == *id)), ..Default::default() };
+            ext.borders = ppr.el("w:pBdr").and_then(para_borders);
+            ext.tabs = ppr.el("w:tabs").map(tab_stops).unwrap_or_default();
+            if let Some(f) = ppr.el("w:framePr").filter(|f| matches!(f.attr("w:dropCap"), Some("drop" | "margin"))) {
+                ext.drop_cap = Some(crate::model::DropCap { lines: f.attr("w:lines").and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 10), margin: f.attr("w:dropCap") == Some("margin"), font: None, distance: f.attr("w:hSpace").and_then(|v| v.parse::<f32>().ok()).map_or(0., |v| v / 15.) });
+            }
+            out.ext = (ext != Default::default()).then(|| Box::new(ext));
             if let Some(np) = ppr.el("w:numPr") {
                 let num = np.el("w:numId").and_then(|e| e.val().parse().ok()).filter(|n| *n != 0);
                 let ilvl = np.el("w:ilvl").and_then(|e| e.val().parse().ok()).unwrap_or(0);
@@ -3061,6 +3154,7 @@ impl Imp<'_> {
                 Seg::T(t, m) => out.text.push(&t, m),
                 Seg::Img(i) => out.images.push(i),
                 Seg::TBox(tb, body) => out.textboxes.push((tb, body)),
+                Seg::Chart(c) => out.charts.push(c),
                 Seg::PageBreak => out.page_break = true,
             }
         }
@@ -3181,7 +3275,12 @@ impl Imp<'_> {
                     self.walk(&e.children, link, out, fld);
                     self.cur_track = None;
                 }
-                "w:smartTag" | "w:proofErr" | "w:customXml" | "w:bookmarkStart" => self.walk(&e.children, link, out, fld),
+                "w:smartTag" | "w:proofErr" | "w:customXml" => self.walk(&e.children, link, out, fld),
+                // Word's own hidden ones (_Toc, _GoBack) are regenerated / dropped.
+                "w:bookmarkStart" => if let (Some(id), Some(name)) = (e.attr("w:id"), e.attr("w:name")) && !name.starts_with("_Toc") && name != "_GoBack" && crate::editor::fields::valid_bookmark(name) {
+                    self.open_bookmarks.push((id.to_string(), name.to_string()));
+                },
+                "w:bookmarkEnd" => if let Some(id) = e.attr("w:id") { self.open_bookmarks.retain(|(b, _)| b != id); },
                 "w:commentRangeStart" => {
                     if let Some(id) = e.attr("w:id")
                         && self.comments.contains_key(id)
@@ -3203,6 +3302,9 @@ impl Imp<'_> {
                     FieldOp::Page => out.push(seg("{page}", link)),
                     FieldOp::NumPages => out.push(seg("{total}", link)),
                     FieldOp::Keep => self.walk(&e.children, link, out, fld),
+                    FieldOp::Field => { let at = out.len(); self.walk(&e.children, link, out, fld); mark_field(out, at, e.attr("w:instr").unwrap_or_default(), link); }
+                    FieldOp::Xe(entry) => mark_xe(out, &entry),
+                    FieldOp::Enclose(shape, text) => out.push(enclosed(&[], 0, shape, &text, link)),
                     FieldOp::Drop => {}
                 },
                 "m:oMath" | "m:oMathPara" => {
@@ -3246,9 +3348,20 @@ impl Imp<'_> {
         if let Some(id) = self.open_comments.first() {
             m.comment = Some(id.clone());
         }
+        if let Some((_, name)) = self.open_bookmarks.first() {
+            m.ext_mut(|e| e.bookmark = Some(name.clone()));
+        }
         for n in &r.children {
             let Node::El(c) = n else { continue };
             match c.name.as_str() {
+                // 拼音指南: the base runs carry the reading.
+                "w:ruby" => {
+                    let reading = c.el("w:rt").map(|rt| rt.text_all()).unwrap_or_default();
+                    let mut base = vec![];
+                    if let Some(b) = c.el("w:rubyBase") { for r2 in b.children.iter().filter_map(Node::el).filter(|e| e.name == "w:r") { self.run(r2, link, &mut base, fld); } }
+                    for s in &mut base { if let Seg::T(t, m2) = s && !t.is_empty() && !reading.trim().is_empty() { m2.ext_mut(|e| e.ruby = Some(reading.trim().to_string())); } }
+                    out.extend(base);
+                }
                 "w:footnoteReference" | "w:endnoteReference" => {
                     let end = c.name == "w:endnoteReference";
                     let id = c.attr("w:id").unwrap_or_default();
@@ -3292,6 +3405,8 @@ impl Imp<'_> {
                     // its drawing image (or the VML pict fallback).
                     if let Some(tb) = self.textbox_of(c) {
                         out.push(Seg::TBox(tb.0, tb.1));
+                    } else if let Some(chart) = self.chart_of(c) {
+                        out.push(Seg::Chart(chart));
                     } else if let Some(img) = (if c.name=="w:drawing" { Some(c) } else { c.find("w:drawing") })
                         .and_then(|d| self.drawing(d))
                         .or_else(|| (if c.name=="w:pict" { Some(c) } else { c.find("w:pict") }).and_then(|p| self.pict(p)))
@@ -3329,6 +3444,9 @@ impl Imp<'_> {
                                 // Word's cached result (PAGEREF numbers, …)
                                 // stays as plain text.
                                 FieldOp::Keep => {}
+                                FieldOp::Field => mark_field(out, f.segs, &f.instr, link),
+                                FieldOp::Xe(entry) => { out.truncate(f.segs); mark_xe(out, &entry); }
+                                FieldOp::Enclose(shape, text) => { let s = enclosed(out, f.segs, shape, &text, link); out.truncate(f.segs); out.push(s); }
                                 FieldOp::Drop => out.truncate(f.segs),
                             }
                         }
@@ -3374,7 +3492,13 @@ impl Imp<'_> {
     /// DrawingML (wps:wsp > a:prstGeom + solidFill + ln) or VML (v:shape
     /// style + fillcolor/strokecolor); body = the txbxContent's w:p runs.
     fn textbox_of(&mut self, d: &El) -> Option<(crate::model::TextBox, RichText)> {
-        let content = d.find("w:txbxContent")?;
+        // A bare preset shape (no text) imports as an empty-bodied shape;
+        // pictures, charts and groups keep their own paths.
+        let content = match d.find("w:txbxContent") {
+            Some(c) => Some(c),
+            None if d.find("wps:wsp").is_some() && d.find("pic:pic").is_none() && d.find("c:chart").is_none() && d.find("wpg:wgp").is_none() && d.find("a:prstGeom").is_some_and(|g| g.attr("prst").is_some_and(|p| crate::model::BoxShape::of(p).name() == p)) => None,
+            None => return None,
+        };
         let mut tb = crate::model::TextBox::default();
         // Size: wp:extent (EMU) or VML style width/height (pt/px).
         if let Some(e) = d.find("wp:extent") {
@@ -3407,6 +3531,11 @@ impl Imp<'_> {
         if let Some(g) = d.find("a:prstGeom") {
             tb.shape = crate::model::BoxShape::of(g.attr("prst").unwrap_or("rect"));
         }
+        // 竖排: `wps:bodyPr vert` or the VML textbox's layout flow.
+        tb.vertical = match d.find("wps:bodyPr").and_then(|b| b.attr("vert")) {
+            Some(v) => matches!(v, "eaVert" | "vert" | "wordArtVertRtl" | "mongolianVert"),
+            None => d.find("v:textbox").and_then(|t| t.attr("style")).is_some_and(|s| s.contains("layout-flow:vertical")),
+        };
         if let Some(sp_pr) = d.find_ns(WPS_NS, "spPr") {
             if let Some(solid) = sp_pr.el_ns(DRAWING_NS, "solidFill")
                 && let Some(c) = solid.find_ns(DRAWING_NS, "srgbClr").and_then(|c| c.attr("val"))
@@ -3429,6 +3558,8 @@ impl Imp<'_> {
         // Wrap: wp:anchor like images (wp:inline → None).
         if let Some(a) = d.find("wp:anchor") {
             use crate::model::ImageWrap::*;
+            let off = |k: &str| a.el(k).and_then(|p| p.el("wp:posOffset")).map_or(0., |o| o.text_all().trim().parse::<f64>().unwrap_or(0.) as f32 / 9525.);
+            tb.pos = (off("wp:positionH"), off("wp:positionV"));
             tb.wrap = Some(if a.attr("behindDoc") == Some("1") {
                 Behind
             } else if a.el("wrapTopAndBottom").is_some() {
@@ -3441,6 +3572,7 @@ impl Imp<'_> {
                 Square
             });
         }
+        let Some(content) = content else { return Some((tb, RichText::default())) };
         tb.word_art = word_art_of(content);
         if let Some(warp) = d.find("a:prstTxWarp").or_else(|| d.find("a:custTxWarp")) {
             let parsed = self.wordart_warps.get(&(warp as *const El as usize)).copied();
@@ -3472,6 +3604,19 @@ impl Imp<'_> {
             }
         }
         Some((tb, body))
+    }
+
+    /// 图表: an inline/anchored `c:chart` whose part parses as the shared
+    /// chart model (anything richer stays out, as before).
+    fn chart_of(&mut self, d: &El) -> Option<crate::model::ChartBlock> {
+        let rid = d.find("c:chart")?.attr("r:id")?;
+        let (target, external) = self.rels.get(rid)?.clone();
+        if external { return None; }
+        let (bytes, _) = self.media.get(target.trim_start_matches('/').trim_start_matches("word/"))?;
+        let chart = pureoffice_opc::chart::Chart::parse(std::str::from_utf8(bytes).ok()?)?;
+        let ext = d.find("wp:extent");
+        let dim = |k: &str| ext.map(|e| int(e.attr(k)) as f32 / 9525.).filter(|v| *v > 0.);
+        Some(crate::model::ChartBlock { chart, w: dim("cx").unwrap_or(480.), h: dim("cy").unwrap_or(288.) })
     }
 
     fn pict(&mut self, p: &El) -> Option<ImageSpec> {
@@ -3593,6 +3738,7 @@ impl Imp<'_> {
                         cell.border = Some(color);
                     }
                     cell.valign = tcpr.el("w:vAlign").and_then(|v| match v.val() { "center" => Some("center".into()), "bottom" => Some("bottom".into()), _ => None });
+                    cell.vertical = tcpr.el("w:textDirection").is_some_and(|d| matches!(d.val(), "tbRl" | "tbRlV" | "tb" | "tbV"));
                 }
                 row.push(cell);
                 for _ in 1..span {
@@ -3610,8 +3756,19 @@ impl Imp<'_> {
         }
         let mut table = Table { column_grid: None, column_revisions: vec![], col_widths: if grid.is_empty() { vec![Table::DEFAULT_WIDTH; ncols] } else { grid }, col_aligns: vec![], header_rows, header_col: false, row_revisions, rows };
         if let Some((grid, columns)) = column { table.column_grid = Some(grid); table.column_revisions = columns; }
+        // 表格样式 from the built-in library: its look sets 标题行 / 首列.
+        let tbl_pr = t.el("w:tblPr");
+        let look = tbl_pr.and_then(|p| p.el("w:tblStyle")).map(|s| s.val().to_string()).filter(|id| crate::table_style::table_style(id).is_some()).map(|style| {
+            let l = tbl_pr.and_then(|p| p.el("w:tblLook"));
+            let (first_row, last_row, first_col, banded_rows, banded_cols) = crate::table_style::parse_tbl_look(|n| l.and_then(|l| l.attr(n)).map(str::to_string));
+            if first_row && table.header_rows == 0 && table.rows.len() > 1 { table.header_rows = 1; }
+            table.header_col = first_col;
+            crate::model::TableLook { style, banded_rows, banded_cols, last_row }
+        });
         table.repair();
-        Block::new(BlockKind::Table(table), RichText::default())
+        let mut b = Block::new(BlockKind::Table(table), RichText::default());
+        if let Some(look) = look { b.ext_mut(|e| e.table = Some(look)); }
+        b
     }
 
     /// A callout: 1×1 table whose cell carries a background; a leading
@@ -3704,6 +3861,22 @@ impl Imp<'_> {
             }
         }
         page.title_page = s.el("w:titlePg").is_some_and(El::on);
+        // 页面边框 / 分栏.
+        if let Some(b) = s.el("w:pgBorders") {
+            let sides: Vec<_> = ["w:top", "w:left", "w:bottom", "w:right"].iter().map(|k| b.el(k).and_then(|e| crate::page::BorderLine::from_attrs(e.attr("w:val"), e.attr("w:sz"), e.attr("w:space"), e.attr("w:color")))).collect();
+            if let Some(line) = sides.iter().flatten().next().copied() {
+                let apply = match b.attr("w:display") { Some("firstPage") => crate::page::BorderApply::FirstOnly, Some("notFirstPage") => crate::page::BorderApply::NotFirst, _ => crate::page::BorderApply::All };
+                page.borders = Some(crate::page::PageBorders { line, sides: [sides[0].is_some(), sides[1].is_some(), sides[2].is_some(), sides[3].is_some()], from_page: b.attr("w:offsetFrom") == Some("page"), apply });
+            }
+        }
+        if let Some(c) = s.el("w:cols") {
+            let count = c.attr("w:num").and_then(|v| v.parse::<u8>().ok()).unwrap_or(1).clamp(1, 12);
+            if count > 1 {
+                let space = c.attr("w:space").and_then(|v| v.parse::<i32>().ok()).map_or(30., twips_to_px);
+                let widths: Vec<f32> = if c.attr("w:equalWidth").is_some_and(|v| v == "0" || v == "false") { c.els("w:col").filter_map(|col| col.attr("w:w").and_then(|v| v.parse::<i32>().ok()).map(twips_to_px)).collect() } else { vec![] };
+                page.columns = Some(crate::page::Columns { count, space, widths: if widths.len() == count as usize { widths } else { vec![] }, separator: c.attr("w:sep").is_some_and(|v| v == "1" || v == "true") });
+            }
+        }
         if let Some(hf) = &self.last_header { page.header = hf.clone(); }
         if let Some(hf) = &self.last_footer { page.footer = hf.clone(); }
         if let Some(hf) = &self.last_even_header { page.header_even = hf.clone(); }
@@ -3754,6 +3927,29 @@ impl Imp<'_> {
         Ok(page)
     }
 
+    /// 水印: Word/WPS write a VML `PowerPlusWaterMarkObject` (text path) or
+    /// `WordPictureWatermark` (picture) in a header paragraph.
+    fn watermark_of(&self, p: &El, z: &pureoffice_opc::Package, part: &str) -> Option<crate::page::Watermark> {
+        let shape = p.find("v:shape").filter(|s| s.attr("id").is_some_and(|id| id.starts_with("PowerPlusWaterMarkObject") || id.starts_with("WordPictureWatermark")) || s.el("v:textpath").is_some())?;
+        let style = shape.attr("style").unwrap_or("");
+        let prop = |k: &str| style.split(';').find_map(|kv| kv.trim().strip_prefix(k).map(|v| v.trim().to_string()));
+        if let Some(path) = shape.el("v:textpath") {
+            let tstyle = path.attr("style").unwrap_or("");
+            let font = tstyle.split(';').find_map(|kv| kv.trim().strip_prefix("font-family:")).map(|f| f.trim().trim_matches('"').trim_matches('\'').to_string()).unwrap_or_else(|| "宋体".into());
+            let size = tstyle.split(';').find_map(|kv| kv.trim().strip_prefix("font-size:")).and_then(|v| v.trim().trim_end_matches("pt").parse::<f32>().ok()).filter(|v| *v > 1.).unwrap_or(0.);
+            let color = shape.attr("fillcolor").map(|c| c.trim_start_matches('#')).and_then(|c| if c.len() == 6 { u32::from_str_radix(c, 16).ok() } else { match c { "silver" => Some(0xC0C0C0), "gray" => Some(0x808080), "red" => Some(0xFF0000), "black" => Some(0), _ => None } }).unwrap_or(0xC0C0C0);
+            let semi = shape.el("v:fill").and_then(|f| f.attr("opacity")).is_some_and(|o| o.trim_end_matches('f').parse::<f32>().map_or(true, |v| v < 1. || v > 1000.));
+            let diagonal = prop("rotation:").and_then(|r| r.parse::<f32>().ok()).is_some_and(|r| r.rem_euclid(180.) != 0.);
+            return Some(crate::page::Watermark::Text { text: path.attr("string").unwrap_or("").to_string(), font, size, color, semi, diagonal });
+        }
+        let data = shape.el("v:imagedata")?;
+        let target = z.rels(part).into_iter().find(|r| Some(r.id.as_str()) == data.attr("r:id"))?.target;
+        let bytes = z.get(&target)?;
+        let mime = z.content_type(&target).unwrap_or("image/png");
+        let src = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+        Some(crate::page::Watermark::Image { src, scale: 0., washout: data.attr("gain").is_some() || data.attr("blacklevel").is_some() })
+    }
+
     /// header*.xml / footer*.xml → HeaderFooter (PAGE → {page}, NUMPAGES →
     /// {total}; a trailing page field beyond the text → page_number).
     fn hf_part(&mut self, name: &str, z: &pureoffice_opc::Package) -> Option<HeaderFooter> {
@@ -3766,7 +3962,16 @@ impl Imp<'_> {
             let mut hf = HeaderFooter::default();
             // One part may carry several w:p — task-26 joins them with '\n'.
             let mut first = true;
+            // 水印 (Word wraps the gallery ones in a `Watermarks` w:sdt).
+            fn paras<'e>(e: &'e El, out: &mut Vec<&'e El>) { for c in e.children.iter().filter_map(Node::el) { if c.name == "w:p" { out.push(c); } else if matches!(c.name.as_str(), "w:sdt" | "w:sdtContent") { paras(c, out); } } }
+            let mut all = vec![];
+            paras(root, &mut all);
+            for p in &all {
+                if let Some(mark) = self.watermark_of(p, z, name) { self.watermark.get_or_insert(mark); break; }
+            }
             for p in root.els("w:p") {
+                // A paragraph that only carries the 水印 shape is not header text.
+                if p.text_all().trim().is_empty() && self.watermark_of(p, z, name).is_some() { continue; }
                 if first {
                     if let Some(jc) = p.el("w:pPr").and_then(|p| p.el("w:jc")) {
                         hf.align = match jc.val() { "left" => "left".into(), "right" => "right".into(), _ => "center".into() };
@@ -3799,7 +4004,7 @@ impl Imp<'_> {
                                 crop: image.crop,
                             });
                         }
-                        Seg::TBox(..) | Seg::PageBreak => {}
+                        Seg::TBox(..) | Seg::Chart(_) | Seg::PageBreak => {}
                     }
                 }
             }
@@ -3818,7 +4023,42 @@ impl Imp<'_> {
 
 // ---------- assembling items → blocks ----------
 
+/// 首字下沉: Word keeps the dropped letter in a framed paragraph of its
+/// own; it joins the paragraph after it, which carries the drop cap.
+fn join_drop_caps(items: Vec<Item>) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::with_capacity(items.len());
+    let mut joined = false;
+    for item in items {
+        if let Item::Para(mut p) = item {
+            let was = std::mem::take(&mut joined);
+            if !was && let Some(Item::Para(prev)) = out.last()
+                && let Some(cap) = prev.ext.as_ref().and_then(|e| e.drop_cap.clone())
+                && p.ext.as_ref().is_none_or(|e| e.drop_cap.is_none()) && !prev.text.is_empty() && prev.images.is_empty() && prev.textboxes.is_empty()
+            {
+                let Some(Item::Para(prev)) = out.pop() else { unreachable!() };
+                let mut letter = prev.text;
+                let n = letter.len();
+                // A font only the letter has is the drop cap's.
+                let mut cap = cap;
+                let font = letter.marks_at(0).font.filter(|f| p.text.runs.first().is_none_or(|r| r.marks.font.as_ref() != Some(f)));
+                if font.is_some() { cap.font = font; }
+                letter.update_marks(0..n, |m| { m.size = None; if cap.font.is_some() { m.font = None; } });
+                letter.append(&p.text);
+                p.text = letter;
+                p.ext = Some(Box::new(crate::model::ParaExt { drop_cap: Some(cap), ..p.ext.as_deref().cloned().unwrap_or_default() }));
+                joined = true;
+            }
+            out.push(Item::Para(p));
+        } else {
+            joined = false;
+            out.push(item);
+        }
+    }
+    out
+}
+
 fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
+    let items = join_drop_caps(items);
     let mut doc = Document { blocks: vec![], ..Default::default() };
     let mut caption: Option<String> = None;
     // The last picture paragraph asked to keep with the next one: its caption follows.
@@ -3867,6 +4107,18 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                             doc.blocks.push(Block::new(BlockKind::Heading { level: 1, seq_auto: false }, p.text));
                         }
                     }
+                    // 题注 numbered by a SEQ field (ours, or Word's 插入题注
+                    // away from a picture) stays a paragraph with its field.
+                    K::Caption if p.text.spans().any(|(_, m)| m.ext.as_deref().and_then(|e| e.field.as_deref()).is_some_and(|f| f.to_uppercase().starts_with("SEQ")))
+                        && !(image_keeps_caption && doc.blocks.last().is_some_and(|b| matches!(&b.kind, BlockKind::Image { caption: None, .. }))) => {
+                        flush_quote(&mut doc, &mut quote);
+                        if let Some(c) = caption.take() { doc.blocks.push(Block::new(BlockKind::Text, RichText::plain(c))); }
+                        let mut b = Block::new(BlockKind::Text, p.text);
+                        paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
+                        b.ext = p.ext.clone();
+                        b.ext_mut(|e| e.style = Some("Caption".into()));
+                        doc.blocks.push(b);
+                    }
                     K::Caption => {
                         let text = p.text.plain_text();
                         // Below an uncaptioned image it may be that image's caption (our export
@@ -3894,6 +4146,7 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         let text = if seq_auto { strip_number(p.text) } else { p.text };
                         let mut b = Block::new(BlockKind::Heading { level, seq_auto }, text);
                         paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
+                        b.ext = p.ext.clone();
                         doc.blocks.push(b);
                     }
                     K::Code => {
@@ -3912,12 +4165,14 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         let q = quote.get_or_insert_with(|| Block::new(BlockKind::Quote, RichText::default()));
                         let mut b = Block::new(BlockKind::Text, p.text);
                         paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
+                        b.ext = p.ext.clone();
                         q.children.push(b);
                     }
                     K::List => {
                         flush_quote(&mut doc, &mut quote);
                         let mut b = list_block(imp, &p);
                         paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
+                        b.ext = p.ext.clone();
                         let depth = p.num.map(|(_, ilvl)| ilvl as usize).unwrap_or(0);
                         sink(&mut doc.blocks, depth).push(b);
                     }
@@ -3939,6 +4194,7 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         }
                         let mut b = Block::new(BlockKind::Todo { done }, text);
                         paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
+                        b.ext = p.ext.clone();
                         doc.blocks.push(b);
                     }
                     K::Divider => {
@@ -3950,9 +4206,10 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                         if let Some(c) = caption.take() {
                             doc.blocks.push(Block::new(BlockKind::Text, RichText::plain(c)));
                         }
-                        if !p.text.is_empty() || p.bg.is_some() || p.paragraph_format_revision.is_some() || p.paragraph_mark.is_some() || (p.images.is_empty() && p.textboxes.is_empty() && !p.page_break && !p.section_break) {
+                        if !p.text.is_empty() || p.bg.is_some() || p.paragraph_format_revision.is_some() || p.paragraph_mark.is_some() || (p.images.is_empty() && p.textboxes.is_empty() && p.charts.is_empty() && !p.page_break && !p.section_break) {
                             let mut b = Block::new(BlockKind::Text, p.text);
                             paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
+                        b.ext = p.ext.clone();
                             b.move_revision = p.move_revision;
                             doc.blocks.push(b);
                         }
@@ -3968,6 +4225,10 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                 for (tb, body) in p.textboxes {
                     flush_quote(&mut doc, &mut quote);
                     doc.blocks.push(Block::new(BlockKind::TextBox(tb), body));
+                }
+                for c in p.charts {
+                    flush_quote(&mut doc, &mut quote);
+                    doc.blocks.push(Block::new(BlockKind::Chart(Box::new(c)), RichText::default()));
                 }
                 if p.page_break {
                     flush_quote(&mut doc, &mut quote);
@@ -4143,15 +4404,29 @@ struct Field {
 enum FieldOp {
     Page,
     NumPages,
-    /// Keep the cached text (PAGEREF, TOC numbers, …).
+    /// Keep the cached text (TOC page numbers, …).
     Keep,
+    /// A 域 we model (REF / PAGEREF / SEQ / MERGEFIELD): the cached result
+    /// carries the code.
+    Field,
+    /// 索引项: no result; the entry marks the text before it.
+    Xe(String),
+    /// 带圈字符 (`EQ \o\ac(○,字)`): the character, enclosed.
+    Enclose(crate::model::Enclose, String),
     /// Drop everything (unknown field).
     Drop,
 }
 
 fn field_op(instr: &str) -> FieldOp {
     let i = instr.trim().to_uppercase();
-    if i.starts_with("NUMPAGES") {
+    let first = i.split_whitespace().next().unwrap_or_default();
+    if let Some(entry) = crate::index::xe_entry(instr) {
+        FieldOp::Xe(entry)
+    } else if let Some((shape, text)) = eq_enclose(instr) {
+        FieldOp::Enclose(shape, text)
+    } else if matches!(first, "REF" | "SEQ" | "MERGEFIELD") || first == "PAGEREF" && !i.contains("_TOC") {
+        FieldOp::Field
+    } else if i.starts_with("NUMPAGES") {
         FieldOp::NumPages
     } else if i.starts_with("PAGEREF") || i.starts_with("TOC") || i.starts_with("HYPERLINK") {
         FieldOp::Keep
@@ -4159,6 +4434,72 @@ fn field_op(instr: &str) -> FieldOp {
         FieldOp::Page
     } else {
         FieldOp::Drop
+    }
+}
+
+/// `EQ \o\ac(○,字)` (also `\s\up 1(字)` wrapped parts) → the shape and text.
+fn eq_enclose(instr: &str) -> Option<(crate::model::Enclose, String)> {
+    let i = instr.trim();
+    if !i.get(..2).is_some_and(|k| k.eq_ignore_ascii_case("eq")) { return None; }
+    let at = i.to_ascii_lowercase().find("\\ac(")?;
+    let inner = i[at + 4..].trim_end().strip_suffix(')').unwrap_or(&i[at + 4..]);
+    // The top-level comma splits the ring from the character.
+    let mut depth = 0;
+    let comma = inner.char_indices().find(|(_, c)| { match c { '(' => depth += 1, ')' => depth -= 1, ',' if depth == 0 => return true, _ => {} } false })?.0;
+    let bare = |s: &str| { let mut s = s.trim(); while let Some(o) = s.rfind('(') { s = &s[o + 1..]; } s.trim_end_matches(')').trim().to_string() };
+    let (ring, text) = (bare(&inner[..comma]), bare(&inner[comma + 1..]));
+    let shape = match ring.chars().next()? { '○' | '◯' | '〇' => crate::model::Enclose::Circle, '□' | '◻' => crate::model::Enclose::Square, '△' => crate::model::Enclose::Triangle, '◇' => crate::model::Enclose::Diamond, _ => return None };
+    (!text.is_empty()).then_some((shape, text))
+}
+
+#[cfg(test)]
+pub(crate) fn eq_enclose_for_test(instr: &str) -> Option<(crate::model::Enclose, String)> { eq_enclose(instr) }
+
+/// The enclosed character, in the cached result's marks when there is one.
+fn enclosed(out: &[Seg], from: usize, shape: crate::model::Enclose, text: &str, link: Option<&str>) -> Seg {
+    let mut m = out.get(from..).and_then(|s| s.iter().find_map(|s| if let Seg::T(t, m) = s && !t.is_empty() { Some(m.clone()) } else { None })).unwrap_or_else(|| marks_of(None, link));
+    m.ext_mut(|e| { e.enclose = Some(shape); e.field = None; });
+    Seg::T(text.to_string(), m)
+}
+
+/// An `XE` marks the run just before it (dropped at a paragraph start).
+fn mark_xe(out: &mut [Seg], entry: &str) {
+    if let Some(Seg::T(_, m)) = out.iter_mut().rev().find(|s| matches!(s, Seg::T(t, _) if !t.is_empty())) { m.ext_mut(|e| e.index = Some(entry.to_string())); }
+}
+
+/// `INDEX` in a body paragraph: (columns, fields opened minus closed in it).
+fn index_start(p: &El) -> Option<(u8, i32)> {
+    let (instr, balance) = field_scan(p);
+    Some((crate::index::parse_instr(&instr)?, balance))
+}
+
+/// A paragraph's instruction text and field balance (begins − ends).
+fn field_scan(p: &El) -> (String, i32) {
+    fn go(e: &El, instr: &mut String, bal: &mut i32) {
+        for c in e.children.iter().filter_map(Node::el) {
+            match c.name.as_str() {
+                "w:fldChar" => match c.attr("w:fldCharType") { Some("begin") => *bal += 1, Some("end") => *bal -= 1, _ => {} },
+                "w:instrText" => instr.push_str(&c.text_all()),
+                _ => go(c, instr, bal),
+            }
+        }
+    }
+    let (mut instr, mut bal) = (String::new(), 0);
+    go(p, &mut instr, &mut bal);
+    (instr, bal)
+}
+
+/// The result runs `out[from..]` show field `instr` (a placeholder when
+/// Word kept no result).
+fn mark_field(out: &mut Vec<Seg>, from: usize, instr: &str, link: Option<&str>) {
+    let code = instr.split_whitespace().collect::<Vec<_>>().join(" ");
+    let from = from.min(out.len());
+    if !out[from..].iter().any(|s| matches!(s, Seg::T(t, _) if !t.is_empty())) {
+        let (kind, arg) = crate::editor::fields::field_parts(&code);
+        out.push(seg(&if kind == "MERGEFIELD" { format!("«{arg}»") } else { " ".into() }, link));
+    }
+    for s in &mut out[from..] {
+        if let Seg::T(_, m) = s { m.ext_mut(|e| e.field = Some(code.clone())); }
     }
 }
 
@@ -4231,6 +4572,13 @@ fn marks_of(rpr: Option<&El>, link: Option<&str>) -> Marks {
     }
     if let Some(v) = r.el("w:color").and_then(|c| c.attr("w:val")).and_then(parse_hex) {
         m.color_hex = Some(v);
+    }
+    if let Some(sp) = r.el("w:spacing").and_then(|e| e.attr("w:val")).and_then(|v| v.parse::<f32>().ok()).filter(|v| *v != 0.) {
+        m.ext_mut(|e| e.spacing = Some(sp / 20.));
+    }
+    // 双行合一.
+    if r.el("w:eastAsianLayout").and_then(|e| e.attr("w:combine")).is_some_and(|v| matches!(v, "1" | "true" | "on")) {
+        m.ext_mut(|e| e.combine = true);
     }
     m.vert = match r.el("w:vertAlign").map(|e| e.val()) {
         Some("superscript") => Some(crate::model::Vert::Superscript),

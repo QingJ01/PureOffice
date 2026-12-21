@@ -169,6 +169,7 @@ pub struct FunctionDialog {
 impl SheetView {
     /// 插入函数 (⇧F3).
     pub fn open_insert_function(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Cell, cx) { return; }
         if self.dlg.is_some() { return }
         let text = self.field.read(cx).text.clone();
         let editing = (self.mode != Mode::Ready && text.starts_with('=')).then_some(text);

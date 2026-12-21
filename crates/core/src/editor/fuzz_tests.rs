@@ -118,7 +118,106 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
     }
     let us = c.units();
     let any = |rng: &mut Rng| rng.pick(&us).id;
-    match rng.below(39) {
+    match rng.below(48) {
+        47 => {
+            // 自动更正 right after typing.
+            let b = any(rng);
+            c.sel = Selection::caret(Pos::new(b, c.len_of(b)));
+            c.insert_text(rng.pick(&["teh ", "(c)", "a--b", "再接再励", "end. it "]));
+            let head = c.sel.head;
+            let fix = c.text_of(head.block).and_then(|t| t.text.get(..head.offset)).and_then(|s| crate::autocorrect::AutoCorrect::default().fix(s));
+            if let Some(f) = fix { c.autocorrect(head.block, &f); }
+            "autocorrect".into()
+        }
+        46 => {
+            // 索引: mark / clear entries, insert an index.
+            let b = any(rng);
+            match rng.below(3) {
+                0 => { c.sel = Selection::caret(Pos::new(b, 0)); c.mark_index_entry(rng.pick(&["北京", "北京:海淀", "apple"])); "mark_index_entry".into() }
+                1 => { c.clear_index_entries(None); "clear_index_entries".into() }
+                _ => { c.insert_index(1 + rng.below(3) as u8); "insert_index".into() }
+            }
+        }
+        45 => {
+            // 大纲视图: move a section, promote / demote a heading.
+            let heads: Vec<_> = c.doc.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Heading { .. })).map(|b| b.id).collect();
+            if heads.is_empty() { return "outline_skipped".into(); }
+            let h = *rng.pick(&heads);
+            if rng.chance(50) { c.move_section(h, rng.chance(50)); "move_section".into() } else { c.shift_heading(h, if rng.chance(50) { 1 } else { -1 }); "shift_heading".into() }
+        }
+        44 => {
+            // 表格样式.
+            let ts = tables(&c.doc);
+            if ts.is_empty() { return "table_look_skipped".into(); }
+            let t = *rng.pick(&ts);
+            let style = rng.pick(&crate::table_style::TABLE_STYLES).id;
+            let (rows, last) = (rng.chance(50), rng.chance(30));
+            let head = rng.below(2);
+            if rng.chance(25) {
+                let nr = c.table(t).map_or(0, |t| t.rows.len());
+                if nr > 0 { let r = rng.below(nr); c.select_cells(CellSel { table: t, anchor: (r, 0), head: (r, 0), kind: CellSelKind::Range }); c.table_set_vertical(rng.chance(50)); }
+                return "table_set_vertical".into();
+            }
+            if rng.chance(20) { c.set_table_look(t, |l, _, _| *l = None); } else { c.set_table_look(t, |l, h, col| { *l = Some(crate::model::TableLook { style: style.into(), banded_rows: rows, banded_cols: false, last_row: last }); *h = head; *col = last; }); }
+            "set_table_look".into()
+        }
+        43 => {
+            // 书签 / 域 / 题注.
+            let b = any(rng);
+            match rng.below(5) {
+                0 => { c.sel = Selection::caret(Pos::new(b, 0)); c.add_bookmark(rng.pick(&["b1", "b2", "书签"])); "add_bookmark".into() }
+                1 => { c.delete_bookmark(rng.pick(&["b1", "b2", "书签"])); "delete_bookmark".into() }
+                2 => { c.insert_field(rng.pick(&["REF b1 \\h", "PAGEREF b2 \\h", "MERGEFIELD 姓名"]), "域"); "insert_field".into() }
+                3 => { c.update_fields(|_, code| code.starts_with("PAGEREF").then_some("7".to_string())); "update_fields".into() }
+                _ => { c.insert_caption(b, rng.chance(50), rng.pick(&["表", "图", "公式"]), "说明"); "insert_caption".into() }
+            }
+        }
+        42 => {
+            // 段落扩展: 制表位 / 段落边框 / 首字下沉.
+            let b = any(rng);
+            let pos = 10. + rng.below(500) as f32;
+            match rng.below(4) {
+                0 => c.update_para_ext(&[b], |e| e.tabs.push(crate::model::TabStop { pos, align: crate::model::TabAlign::ALL[(pos as usize) % 4].0, leader: crate::model::TabLeader::Dot })),
+                1 => c.update_para_ext(&[b], |e| e.tabs.clear()),
+                2 => c.update_para_ext(&[b], |e| e.borders = (pos > 200.).then(|| crate::model::ParaBorders { line: Default::default(), sides: [true; 4] })),
+                _ => c.update_para_ext(&[b], |e| e.drop_cap = (pos > 200.).then_some(crate::model::DropCap { lines: 3, margin: false, font: None, distance: 0. })),
+            };
+            "update_para_ext".into()
+        }
+        41 => {
+            // 样式: define / apply / delete.
+            let id = *rng.pick(&["S1", "S2", "Normal", "Heading1"]);
+            match rng.below(3) {
+                0 => { c.define_style(crate::model::StyleDef { id: id.into(), name: id.into(), based_on: rng.chance(50).then(|| (*rng.pick(&["Normal", "S1", "S2"])).to_string()), size: rng.chance(50).then(|| 8. + rng.below(20) as f32), bold: rng.chance(50).then(|| rng.chance(50)), space_before: rng.chance(50).then(|| rng.below(30) as f32), ..Default::default() }); "define_style".into() }
+                1 => { let b = any(rng); c.apply_style(&[b], id); "apply_style".into() }
+                _ => { c.delete_style(id); "delete_style".into() }
+            }
+        }
+        40 => {
+            use pureoffice_opc::chart::ChartKind;
+            let charts: Vec<_> = c.doc.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Chart(_))).map(|b| b.id).collect();
+            let kind = *rng.pick(&ChartKind::ALL);
+            if charts.is_empty() || rng.chance(30) { c.insert_chart(crate::model::ChartBlock::sample(kind)); return "insert_chart".into(); }
+            let id = *rng.pick(&charts);
+            let mut chart = c.chart(id).unwrap();
+            if rng.chance(50) { let _ = chart.chart.set_kind(kind); } else if let Some(v) = chart.chart.series.first_mut().and_then(|s| s.values.first_mut()) { *v = Some(rng.below(100) as f64); }
+            chart.w = 100. + rng.below(500) as f32;
+            c.set_chart(id, chart);
+            "set_chart".into()
+        }
+        39 => {
+            let boxes: Vec<_> = c.doc.blocks.iter().filter(|b| matches!(b.kind, BlockKind::TextBox(_))).map(|b| b.id).collect();
+            if boxes.is_empty() { return "set_textbox_skipped".into(); }
+            let id = *rng.pick(&boxes);
+            let mut t = c.textbox(id).unwrap();
+            t.shape = rng.pick(&crate::model::BoxShape::GALLERY).0;
+            t.wrap = *rng.pick(&[None, Some(crate::model::ImageWrap::InFront), Some(crate::model::ImageWrap::Square)]);
+            t.pos = (rng.below(300) as f32 - 100., rng.below(200) as f32);
+            t.w = Some(20. + rng.below(400) as f32);
+            t.fill = rng.chance(50).then(|| crate::model::ColorName("#4472C4".into()));
+            c.set_textbox(id, t);
+            "set_textbox".into()
+        }
         38 => {
             use crate::editor::case::CaseChange::*;
             let mode = *rng.pick(&[Upper, Lower, Sentence, Title, Toggle, HalfWidth, FullWidth]);

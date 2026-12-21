@@ -68,7 +68,7 @@ pub fn slides_doc(p: &Presentation) -> PdfDoc {
             let mut items = vec![Item::Rect { x: 0., y: 0., w, h, fill: Some(rgba(p.background(i))), stroke: None }];
             let mut shapes: Vec<&pureoffice_slides::Shape> = vec![];
             fn leaves<'a>(source: &'a [pureoffice_slides::Shape], out: &mut Vec<&'a pureoffice_slides::Shape>) {
-                for s in source { if s.kind==Kind::Group { leaves(&s.children,out); } else { out.push(s); } }
+                for s in source.iter().filter(|s| !s.hidden) { if s.kind==Kind::Group { leaves(&s.children,out); } else { out.push(s); } }
             }
             let mut effective=p.background_picture(i).into_iter().chain(p.inherited_shapes(i)).collect::<Vec<_>>();
             fn final_shapes(source:&[pureoffice_slides::Shape],animations:&pureoffice_slides::animation::Animations)->Vec<pureoffice_slides::Shape> {source.iter().filter(|s|animations.final_visible(s.id)).map(|s| {let mut s=s.clone();s.children=final_shapes(&s.children,animations);s}).collect()}
@@ -221,119 +221,124 @@ fn sheet_text(run:Span,alignment:Option<&pureoffice_sheet::calc::types::Alignmen
 pub fn sheet_doc(wb: &Workbook) -> PdfDoc {
     let m = &wb.model;
     let mut pages = vec![];
+    let (date,time)=pureoffice_sheet::printing::now_strings();
+    let file=wb.model.get_name();
     for (si, name) in wb.sheet_names().iter().enumerate() {
         let sheet = si as u32;
-        let (mut rows, mut cols) = wb.used(sheet);
+        let show_formulas = wb.show_formulas(sheet);
+        // Used range, merges, 迷你图 cells and floating objects all print.
+        let (rows, cols) = wb.printed_extent(sheet);
         let merges=m.get_merged_cells(sheet).unwrap_or_default();
-        for merge in &merges {rows=rows.max(merge.last_row()); cols=cols.max(merge.last_column());}
         let setup=wb.print.get(name).cloned().unwrap_or_default();
-        let (pw,ph)=match setup.paper { 1=>(612.,792.),5=>(612.,1008.),8=>(842.,1191.),11=>(420.,595.),_=>(595.,842.) };
-        let (pw,ph)=if setup.landscape { (ph,pw) } else { (pw,ph) };
-        let left=(setup.margins[0] as f32*72.).clamp(0.,pw/2.-1.); let right=(setup.margins[1] as f32*72.).clamp(0.,pw/2.-1.);
-        let top=(setup.margins[2] as f32*72.).clamp(0.,ph/2.-1.); let bottom=(setup.margins[3] as f32*72.).clamp(0.,ph/2.-1.);
-        let heading=if setup.headings { 18. } else { 0. };
-        let (aw,ah)=((pw-left-right-heading).max(1.),(ph-top-bottom-heading).max(1.));
-        // Column bands that fit the page width; rows that fit its height.
-        let mut widths: Vec<f32> = (1..=cols).map(|c| if m.get_model().is_column_hidden(sheet,c).unwrap_or(false) { 0. } else { m.get_column_width(sheet, c).unwrap_or(90.) as f32 * 0.75 }).collect();
-        let mut heights: Vec<f32> = (1..=rows).map(|r| if m.get_model().is_row_hidden(sheet,r).unwrap_or(false) { 0. } else { m.get_row_height(sheet, r).unwrap_or(25.) as f32 * 0.75 }).collect();
         let charts:Vec<_>=wb.charts.iter().filter(|c|&c.sheet==name).filter_map(|c|wb.chart_rect(c).map(|r|(c,r))).collect();
-        let rightmost=charts.iter().map(|(_,r)|(r.x+r.width) as f32*0.75).fold(0.,f32::max);
-        let lowest=charts.iter().map(|(_,r)|(r.y+r.height) as f32*0.75).fold(0.,f32::max);
-        let mut cw=widths.iter().sum::<f32>(); let mut rh=heights.iter().sum::<f32>();
-        while cw<rightmost && widths.len()<16_384 { let n=widths.len() as i32+1; let w=m.get_column_width(sheet,n).unwrap_or(90.) as f32*0.75; widths.push(w); cw+=w; }
-        while rh<lowest && heights.len()<1_048_576 { let n=heights.len() as i32+1; let h=m.get_row_height(sheet,n).unwrap_or(25.) as f32*0.75; heights.push(h); rh+=h; }
-        let total_w=widths.iter().sum::<f32>().max(1.); let total_h=heights.iter().sum::<f32>().max(1.);
-        let scale=if setup.fit {
-            let sw=if setup.fit_w>0 { aw*setup.fit_w as f32/total_w } else { f32::INFINITY };
-            let sh=if setup.fit_h>0 { ah*setup.fit_h as f32/total_h } else { f32::INFINITY };
-            sw.min(sh).min(1.)
-        } else { setup.scale.clamp(10,400) as f32/100. };
-        for width in &mut widths { *width*=scale; } for height in &mut heights { *height*=scale; }
+        let drawings:Vec<_>=wb.x.drawings.iter().filter(|d|&d.sheet==name).filter_map(|d|wb.drawing_rect(d).map(|r|(d,r))).collect();
+        let layout=wb.layout(sheet,rows,cols);
+        let (pw,ph)=layout.paper; let [left,right,top,bottom,head_y,foot_y]=layout.margins; let heading=layout.heading; let scale=layout.scale;
+        let (aw,ah)=((pw-left-right-heading).max(1.),(ph-top-bottom-heading).max(1.));
+        let widths:Vec<f32>=layout.widths.iter().map(|w|w*scale).collect(); let heights:Vec<f32>=layout.heights.iter().map(|h|h*scale).collect();
         let prefix=|values:&[f32]| { let mut out=vec![0.]; for v in values { out.push(out.last().copied().unwrap_or(0.)+v); } out };
         let xs=prefix(&widths); let ys=prefix(&heights);
-        let mut bands = vec![];
-        let mut c0 = 0;
-        while c0 < widths.len() {
-            let mut c1 = c0;
-            let mut acc = 0.;
-            while c1 < widths.len() && (acc + widths[c1] <= aw || c1 == c0) {
-                acc += widths[c1];
-                c1 += 1;
-            }
-            bands.push((c0, c1));
-            c0 = c1;
-        }
-        let mut r0 = 0;
-        while r0 < heights.len() {
-            let mut r1 = r0;
-            let mut acc = 0.;
-            while r1 < heights.len() && (acc + heights[r1] <= ah || r1 == r0) {
-                acc += heights[r1];
-                r1 += 1;
-            }
-            for &(c0, c1) in &bands {
-                let mut items = vec![];
-                let mut cell_items=vec![]; let mut border_items=vec![];
-                let mut painted_merges=std::collections::HashSet::new();
-                let tw=widths[c0..c1].iter().sum::<f32>(); let th=heights[r0..r1].iter().sum::<f32>();
-                let ox=left+heading+if setup.h_center { (aw-tw).max(0.)/2. } else { 0. };
-                let oy=top+heading+if setup.v_center { (ah-th).max(0.)/2. } else { 0. };
-                let mut y = oy;
-                if setup.headings {
-                    let mut x=ox;
-                    for c in c0..c1 { items.push(Item::Text { x,y:oy-heading,w:widths[c],align:PdfAlign::Center,line:heading,spans:vec![span(pureoffice_sheet::column_name(c as i32+1),10.,false,false,false,INK)] }); x+=widths[c]; }
+        let hf=wb.header_footer(sheet);
+        let count=layout.pages.len();
+        for (number,page) in layout.pages.iter().enumerate() {
+            // Each axis: (index 0-based, page offset, size, segment start 0-based, segment offset).
+            let axis=|rows:bool,(a,b):(i32,i32)| {
+                let sizes=if rows {&heights} else {&widths}; let pre=if rows {&ys} else {&xs};
+                let mut out=vec![]; let mut off=0.;
+                for (s,e) in layout.titles_before(rows,a).into_iter().chain([(a,b)]) {
+                    let (s0,seg_off)=((s-1) as usize,off);
+                    for i in s0..e as usize { out.push((i,seg_off+pre[i]-pre[s0],sizes[i],s0,seg_off)); }
+                    off+=pre[e as usize]-pre[s0];
                 }
-                for r in r0..r1 {
-                    if heights[r]<=0. { continue; }
-                    let mut x = ox;
-                    if setup.headings { items.push(Item::Text { x:ox-heading,y,w:heading,align:PdfAlign::Right,line:heights[r],spans:vec![span((r+1).to_string(),10.,false,false,false,INK)] }); }
-                    for c in c0..c1 {
-                        let (cw, rh) = (widths[c], heights[r]);
-                        if cw<=0. { continue; }
-                        let (row, col) = (r as i32 + 1, c as i32 + 1);
-                        let merge=merges.iter().find(|merge|row>=merge.row && row<=merge.last_row() && col>=merge.column && col<=merge.last_column());
-                        let paint=SheetPaint {scale:0.75*scale,viewport:(tw.min(aw),th.min(ah)),origin:(ox,oy)};
-                        let cell_rect=BorderRect {left:x-ox,top:y-oy,width:cw,height:rh};
-                        if let Some(merge)=merge && (row,col)!=(merge.row,merge.column) {
-                            let st=m.get_cell_style(sheet,row,col).unwrap_or_default();
-                            border_items.extend(sheet_borders(wb,&st.border,cell_rect,[row==merge.row,row==merge.last_row(),col==merge.column,col==merge.last_column()],false,paint));
-                        }
-                        let (row,col,rect)=if let Some(merge)=merge {
-                            if !painted_merges.insert((merge.row,merge.column)) {x+=cw; continue;}
-                            let (mr,mc)=(merge.row as usize-1,merge.column as usize-1);
-                            (merge.row,merge.column,BorderRect {left:xs[mc]-xs[c0],top:ys[mr]-ys[r0],width:xs[merge.last_column() as usize]-xs[mc],height:ys[merge.last_row() as usize]-ys[mr]})
-                        } else {(row,col,cell_rect)};
-                        let (px,py)=(ox+rect.left,oy+rect.top);
-                        if setup.grid {cell_items.push(Item::Rect {x:px,y:py,w:rect.width,h:rect.height,fill:None,stroke:Some(rgba(crate::theme::craft::N300))});}
-                        let st=m.get_extended_cell_style(sheet,row,col).map(|e|e.style).unwrap_or_default();
-                        if let Some(color)=borders::color(&m.resolve_color(&st.fill.color)) {cell_items.push(Item::Rect {x:px,y:py,w:rect.width,h:rect.height,fill:Some(rgba(color)),stroke:None});}
-                        border_items.extend(sheet_borders(wb,&st.border,rect,[true;4],true,paint));
-                        let text = m.get_formatted_cell_value(sheet, row, col).unwrap_or_default();
-                        if !text.is_empty() {
-                            let size = text::font_px(st.font.sz);
-                            let color=borders::color(&m.resolve_color(&st.font.color)).unwrap_or(INK);
-                            let text_span=Span {font:text::font_family(&st.font.name).into(),strike:st.font.strike,..span(text,size,st.font.b,st.font.i,st.font.u,color)};
-                            let s=paint.scale;let local=BorderRect {left:0.,top:0.,width:rect.width/s,height:rect.height/s};
-                            cell_items.push(Item::Transform {matrix:[s,0.,0.,s,px,py],items:vec![sheet_text(text_span,st.alignment.as_ref(),m.get_cell_type(sheet,row,col).ok(),local,1./0.75)]});
-                        }
-                        x += cw;
+                out
+            };
+            let (row_list,col_list)=(axis(true,page.rows),axis(false,page.cols));
+            let (c0,c1,r0,r1)=((page.cols.0-1) as usize,page.cols.1 as usize,(page.rows.0-1) as usize,page.rows.1 as usize);
+            let tw=col_list.iter().map(|c|c.2).sum::<f32>(); let th=row_list.iter().map(|r|r.2).sum::<f32>();
+            // Where the body (not the repeated titles) starts on the page.
+            let (bx,by)=(col_list.iter().find(|c|c.0==c0).map_or(0.,|c|c.1),row_list.iter().find(|r|r.0==r0).map_or(0.,|r|r.1));
+            let mut items = vec![];
+            let mut cell_items=vec![]; let mut border_items=vec![];
+            let mut painted_merges=std::collections::HashSet::new();
+            let ox=left+heading+if setup.h_center { (aw-tw).max(0.)/2. } else { 0. };
+            let oy=top+heading+if setup.v_center { (ah-th).max(0.)/2. } else { 0. };
+            if setup.headings {
+                for &(c,x,w,_,_) in &col_list { items.push(Item::Text { x:ox+x,y:oy-heading,w,align:PdfAlign::Center,line:heading,spans:vec![span(pureoffice_sheet::column_name(c as i32+1),10.,false,false,false,INK)] }); }
+            }
+            for &(r,ry,rh,rs,rso) in &row_list {
+                if rh<=0. { continue; }
+                let y=oy+ry;
+                if setup.headings { items.push(Item::Text { x:ox-heading,y,w:heading,align:PdfAlign::Right,line:rh,spans:vec![span((r+1).to_string(),10.,false,false,false,INK)] }); }
+                for &(c,cx,cw,cs,cso) in &col_list {
+                    if cw<=0. { continue; }
+                    let x=ox+cx;
+                    let (row, col) = (r as i32 + 1, c as i32 + 1);
+                    let merge=merges.iter().find(|merge|row>=merge.row && row<=merge.last_row() && col>=merge.column && col<=merge.last_column());
+                    let paint=SheetPaint {scale:0.75*scale,viewport:(tw.min(aw),th.min(ah)),origin:(ox,oy)};
+                    let cell_rect=BorderRect {left:x-ox,top:y-oy,width:cw,height:rh};
+                    if let Some(merge)=merge && (row,col)!=(merge.row,merge.column) {
+                        let st=m.get_cell_style(sheet,row,col).unwrap_or_default();
+                        border_items.extend(sheet_borders(wb,&st.border,cell_rect,[row==merge.row,row==merge.last_row(),col==merge.column,col==merge.last_column()],false,paint));
                     }
-                    y += heights[r];
+                    let (row,col,rect)=if let Some(merge)=merge {
+                        if !painted_merges.insert((merge.row,merge.column)) { continue; }
+                        let (mr,mc)=(merge.row as usize-1,merge.column as usize-1);
+                        let (lc,lr)=((merge.last_column() as usize).min(xs.len()-1),(merge.last_row() as usize).min(ys.len()-1));
+                        (merge.row,merge.column,BorderRect {left:cso+xs[mc]-xs[cs],top:rso+ys[mr]-ys[rs],width:xs[lc]-xs[mc],height:ys[lr]-ys[mr]})
+                    } else {(row,col,cell_rect)};
+                    let (px,py)=(ox+rect.left,oy+rect.top);
+                    if setup.grid {cell_items.push(Item::Rect {x:px,y:py,w:rect.width,h:rect.height,fill:None,stroke:Some(rgba(crate::theme::craft::N300))});}
+                    let st=m.get_extended_cell_style(sheet,row,col).map(|e|e.style).unwrap_or_default();
+                    // 表格 styles: under the cell's own fill, font color and borders.
+                    let tp=wb.table_paint(sheet,row,col).unwrap_or_default();
+                    if let Some(color)=borders::color(&m.resolve_color(&st.fill.color)).or(tp.fill) {cell_items.push(Item::Rect {x:px,y:py,w:rect.width,h:rect.height,fill:Some(rgba(color)),stroke:None});}
+                    if tp.top.is_some()||tp.bottom.is_some() {
+                        let line=|l:Option<(u32,bool)>|l.map(|(c,double)|pureoffice_sheet::calc::types::BorderItem {style:if double {pureoffice_sheet::calc::types::BorderStyle::Double} else {pureoffice_sheet::calc::types::BorderStyle::Thin},color:pureoffice_sheet::calc::types::Color::Rgb(format!("#{c:06X}"))});
+                        let b=pureoffice_sheet::calc::types::Border {top:line(tp.top),bottom:line(tp.bottom),..Default::default()};
+                        border_items.extend(sheet_borders(wb,&b,rect,[true;4],true,paint));
+                    }
+                    border_items.extend(sheet_borders(wb,&st.border,rect,[true;4],true,paint));
+                    // 迷你图 inside the cell.
+                    if let Some(marks)=wb.spark_marks(sheet,row,col) {
+                        let (bx,by,bw,bh)=(px+2.,py+2.,(rect.width-4.).max(1.),(rect.height-4.).max(1.));
+                        for mk in marks { cell_items.push(match mk {
+                            pureoffice_sheet::sparklines::SparkMark::Line(pts,c)=>Item::Poly {pts:pts.into_iter().map(|(x,y)|(bx+x*bw,by+y*bh)).collect(),closed:false,fill:None,stroke:Some(rgba(c)),width:1.},
+                            pureoffice_sheet::sparklines::SparkMark::Bar(x,y,w,h,c)=>Item::Rect {x:bx+x*bw,y:by+y*bh,w:w*bw,h:(h*bh).max(0.75),fill:Some(rgba(c)),stroke:None},
+                            pureoffice_sheet::sparklines::SparkMark::Dot(x,y,c)=>Item::Rect {x:bx+x*bw-1.5,y:by+y*bh-1.5,w:3.,h:3.,fill:Some(rgba(c)),stroke:None},
+                        }); }
+                    }
+                    // 显示公式 prints the formulas (hidden ones on a protected sheet stay hidden).
+                    let formula=show_formulas.then(|| m.get_cell_content(sheet,row,col).ok()).flatten().filter(|t|t.starts_with('=') && !(wb.sheet_protection(sheet).is_some() && wb.cell_lock(sheet,row,col).hidden));
+                    let text = formula.clone().unwrap_or_else(|| m.get_formatted_cell_value(sheet, row, col).unwrap_or_default());
+                    if !text.is_empty() {
+                        let size = text::font_px(st.font.sz);
+                        let own=borders::color(&m.resolve_color(&st.font.color)).filter(|c|*c!=0);
+                        let color=own.or(tp.color).unwrap_or(INK);
+                        let text_span=Span {font:text::font_family(&st.font.name).into(),strike:st.font.strike,..span(text,size,st.font.b||tp.bold,st.font.i,st.font.u,color)};
+                        let s=paint.scale;let local=BorderRect {left:0.,top:0.,width:rect.width/s,height:rect.height/s};
+                        cell_items.push(Item::Transform {matrix:[s,0.,0.,s,px,py],items:vec![sheet_text(text_span,st.alignment.as_ref(),if formula.is_some() {Some(pureoffice_sheet::calc::types::CellType::Text)} else {m.get_cell_type(sheet,row,col).ok()},local,1./0.75)]});
+                    }
                 }
-                if !border_items.is_empty() {cell_items.push(Item::Clip {x:ox,y:oy,w:tw.min(aw),h:th.min(ah),items:border_items});}
-                if !merges.is_empty() || tw>aw || th>ah {items.push(Item::Clip {x:ox,y:oy,w:tw.min(aw),h:th.min(ah),items:cell_items});}
-                else {items.extend(cell_items);}
-                for (chart,r) in &charts {
-                    let s=0.75*scale; let (x,y,w,h)=(r.x as f32*s,r.y as f32*s,r.width as f32*s,r.height as f32*s);
-                    if x+w<=xs[c0] || x>=xs[c1] || y+h<=ys[r0] || y>=ys[r1] { continue; }
-                    let (x,y)=(ox+x-xs[c0],oy+y-ys[r0]);
-                    let mut drawing=vec![Item::Rect { x,y,w,h,fill:Some(rgba(0xFFFFFF)),stroke:None }];
-                    drawing.extend(crate::charts::pdf_items(&chart.chart,x,y,w,h));
-                    items.push(Item::Clip { x:ox,y:oy,w:tw.min(aw),h:th.min(ah),items:drawing });
-                }
-                pages.push(PagePaint { items,size:Some((pw,ph)) });
             }
-            r0 = r1;
+            if !border_items.is_empty() {cell_items.push(Item::Clip {x:ox,y:oy,w:tw.min(aw),h:th.min(ah),items:border_items});}
+            if !merges.is_empty() || tw>aw || th>ah {items.push(Item::Clip {x:ox,y:oy,w:tw.min(aw),h:th.min(ah),items:cell_items});}
+            else {items.extend(cell_items);}
+            // Floating objects sit on the body, clipped off the titles.
+            let (bw,bh)=((tw-bx).min(aw-bx).max(0.),(th-by).min(ah-by).max(0.));
+            let place=|r:&pureoffice_sheet::ChartRect| { let s=0.75*scale; let (x,y,w,h)=(r.x as f32*s,r.y as f32*s,r.width as f32*s,r.height as f32*s); (x+w<xs[c0] || x>xs[c1] || y+h<ys[r0] || y>ys[r1]).then_some(()).map_or(Some((ox+bx+x-xs[c0],oy+by+y-ys[r0],w,h,s)),|_|None) };
+            for (d,r) in &drawings {
+                let Some((x,y,w,h,s))=place(r) else { continue };
+                items.push(Item::Clip { x:ox+bx,y:oy+by,w:bw,h:bh,items:crate::sheet::print::drawing_items(d,x,y,w,h,s) });
+            }
+            for (chart,r) in &charts {
+                let Some((x,y,w,h,_))=place(r) else { continue };
+                if x+w<=ox+bx || x>=ox+bx+(xs[c1]-xs[c0]) || y+h<=oy+by || y>=oy+by+(ys[r1]-ys[r0]) { continue; }
+                let mut drawing=vec![Item::Rect { x,y,w,h,fill:Some(rgba(0xFFFFFF)),stroke:None }];
+                drawing.extend(crate::charts::pdf_items(&chart.chart,x,y,w,h));
+                items.push(Item::Clip { x:ox+bx,y:oy+by,w:bw,h:bh,items:drawing });
+            }
+            items.extend(crate::sheet::print::header_footer_items(&hf,&pureoffice_sheet::printing::HfContext {page:number+1,pages:count,sheet:name,file:&file,date:&date,time:&time},(pw,ph),left,right,head_y,foot_y));
+            pages.push(PagePaint { items,size:Some((pw,ph)) });
         }
         for chart in wb.charts.iter().filter(|c|&c.sheet==name && wb.chart_rect(c).is_none()) {
             let w=pw-left-right; let h=(w*0.6).min(ph-top-bottom);
@@ -651,6 +656,27 @@ mod tests {
                 assert!(red>20,"text must reach band {page}");
             }
         }
+    }
+
+    #[test]
+    fn sheet_pdf_paints_table_styles_under_cell_formatting() {
+        let mut wb=Workbook::new("table");
+        wb.fill(0,&[vec!["名称".into(),"值".into()],vec!["a".into(),"1".into()],vec!["b".into(),"2".into()]]).unwrap();
+        wb.create_table(0,(1,1,3,2),true,"TableStyleMedium2","表","列").unwrap();
+        let head=wb.table_paint(0,1,1).unwrap().fill.unwrap();
+        let band=wb.table_paint(0,2,1).unwrap().fill.unwrap();
+        let doc=sheet_doc(&wb); let items=sheet_items(&doc.pages[0].items);
+        for want in [head,band] { assert!(items.iter().any(|i|matches!(i,Item::Rect {fill:Some(c),..} if *c==rgba(want))),"{want:06X}"); }
+        assert!(items.iter().any(|i|matches!(i,Item::Text {spans,..} if spans.iter().any(|s|s.text=="名称" && s.bold && s.color==rgba(0xFFFFFF)))));
+        assert!(items.iter().any(|i|matches!(i,Item::Text {spans,..} if spans.iter().any(|s|s.text=="a" && !s.bold && s.color==rgba(super::INK)))));
+        // 迷你图 print as polylines / bars.
+        wb.add_sparklines(0,pureoffice_sheet::sparklines::SparkKind::Line,(0,(2,2,3,2)),(4,2,4,2)).unwrap();
+        let doc=sheet_doc(&wb); let items=sheet_items(&doc.pages[0].items);
+        assert!(items.iter().any(|i|matches!(i,Item::Poly {closed:false,pts,stroke:Some(c),..} if pts.len()==2 && *c==rgba(0x376092))));
+        // 显示公式 prints formulas instead of values.
+        wb.model.set_user_input(0,5,1,"=SUM(B2:B3)").unwrap(); wb.model.evaluate(); wb.set_show_formulas(0,true);
+        let doc=sheet_doc(&wb); let items=sheet_items(&doc.pages[0].items);
+        assert!(items.iter().any(|i|matches!(i,Item::Text {spans,..} if spans.iter().any(|s|s.text=="=SUM(B2:B3)"))));
     }
 
     #[test]

@@ -1,0 +1,265 @@
+//! 文字编辑: a text body as one flat string for in-place rich editing. The
+//! paragraphs are joined by '\n' and a line break (`a:br`, a run whose text is
+//! "\n") is U+000B, as PowerPoint's own clipboard writes it. Offsets are UTF-8
+//! byte offsets into that string; every edit keeps each run's formatting.
+
+use crate::{Para, Run, TextBody};
+use std::ops::Range;
+
+/// 换行 (Shift+Enter) inside a paragraph.
+pub const BREAK: char = '\u{b}';
+
+fn run_text(r: &Run) -> &str { if r.text == "\n" { "\u{b}" } else { &r.text } }
+
+/// A paragraph's text with its line breaks as [`BREAK`].
+pub fn para_text(p: &Para) -> String { p.runs.iter().map(run_text).collect() }
+
+pub fn flat(t: &TextBody) -> String { t.paras.iter().map(para_text).collect::<Vec<_>>().join("\n") }
+
+/// The flat offset each paragraph starts at.
+pub fn starts(t: &TextBody) -> Vec<usize> {
+    let mut out = Vec::with_capacity(t.paras.len());let mut at = 0;
+    for p in &t.paras { out.push(at); at += para_text(p).len() + 1; }
+    out
+}
+
+/// (paragraph, offset in its text) of flat offset `off`, clamped to the end.
+pub fn locate(t: &TextBody, off: usize) -> (usize, usize) {
+    let mut at = 0;
+    for (i, p) in t.paras.iter().enumerate() { let n = para_text(p).len(); if off <= at + n { return (i, off - at); } at += n + 1; }
+    (t.paras.len().saturating_sub(1), t.paras.last().map(|p| para_text(p).len()).unwrap_or(0))
+}
+
+/// The paragraphs `range` touches (the caret's own for an empty range).
+pub fn paras_in(t: &TextBody, range: Range<usize>) -> Range<usize> {
+    let a = locate(t, range.start).0;let b = locate(t, range.end.max(range.start)).0;
+    a..(b + 1).min(t.paras.len()).max(a)
+}
+
+/// A body always has a paragraph to put the caret in.
+pub fn ensure_para(t: &mut TextBody) {
+    if t.paras.is_empty() { t.paras.push(Para { def_size: 18., ..Default::default() }); }
+    if t.scale == 0. { t.scale = 1.; }
+}
+
+/// Same formatting (text aside): such neighbours merge into one run.
+pub fn same_format(a: &Run, b: &Run) -> bool {
+    a.field.is_none() && b.field.is_none() && a.text != "\n" && b.text != "\n" && Run { text: String::new(), ..a.clone() } == Run { text: String::new(), ..b.clone() }
+}
+
+/// Merges neighbours of the same formatting and drops empty runs.
+pub fn normalize(p: &mut Para) {
+    p.runs.retain(|r| !r.text.is_empty());
+    let mut out: Vec<Run> = Vec::with_capacity(p.runs.len());
+    for r in p.runs.drain(..) {
+        if let Some(last) = out.last_mut() && same_format(last, &r) { last.text.push_str(&r.text); continue; }
+        out.push(r);
+    }
+    p.runs = out;
+}
+
+/// Splits `p`'s runs so one starts at `at` (a char boundary of its text) and
+/// returns its index. A field cut in two becomes plain text.
+fn split(p: &mut Para, at: usize) -> usize {
+    let mut pos = 0;
+    for i in 0..p.runs.len() {
+        let n = run_text(&p.runs[i]).len();
+        if at == pos { return i; }
+        if at < pos + n && p.runs[i].text != "\n" {
+            let mut tail = p.runs[i].clone();
+            tail.text = p.runs[i].text[at - pos..].to_string();
+            p.runs[i].text.truncate(at - pos);
+            if tail.field.is_some() { tail.field = None; p.runs[i].field = None; }
+            p.runs.insert(i + 1, tail);
+            return i + 1;
+        }
+        pos += n;
+    }
+    p.runs.len()
+}
+
+/// Replaces `range` of the flat text with `text` in `style` (its text and
+/// field ignored). '\n' starts a paragraph that keeps the first one's
+/// paragraph formatting, [`BREAK`] a line break. Returns the caret after it.
+pub fn replace(t: &mut TextBody, range: Range<usize>, text: &str, style: &Run) -> usize {
+    ensure_para(t);
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let (pa, oa) = locate(t, range.start);let (pb, ob) = locate(t, range.end.max(range.start));
+    let mut right = t.paras[pb].clone();let at = split(&mut right, ob);right.runs.drain(..at);
+    let mut cur = t.paras[pa].clone();let at = split(&mut cur, oa);cur.runs.truncate(at);
+    let template = Run { text: String::new(), field: None, ..style.clone() };
+    let proto = Para { runs: vec![], ..t.paras[pa].clone() };
+    let mut out = vec![];
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 { out.push(std::mem::replace(&mut cur, proto.clone())); }
+        for (j, seg) in line.split(BREAK).enumerate() {
+            if j > 0 { cur.runs.push(Run { text: "\n".into(), ..Default::default() }); }
+            if !seg.is_empty() { cur.runs.push(Run { text: seg.into(), ..template.clone() }); }
+        }
+    }
+    cur.runs.extend(right.runs);
+    out.push(cur);
+    for p in &mut out { normalize(p); }
+    t.paras.splice(pa..=pb, out);
+    range.start + text.len()
+}
+
+/// Applies `f` (run, its paragraph's default size) to the formatting of
+/// `range`, splitting runs at its ends.
+pub fn format(t: &mut TextBody, range: Range<usize>, f: &dyn Fn(&mut Run, f32)) {
+    if range.start >= range.end || t.paras.is_empty() { return; }
+    let (pa, oa) = locate(t, range.start);let (pb, ob) = locate(t, range.end);
+    for pi in pa..=pb {
+        let p = &mut t.paras[pi];
+        let a = if pi == pa { oa } else { 0 };let b = if pi == pb { ob } else { para_text(p).len() };
+        if a >= b { continue; }
+        let i = split(p, a);let j = split(p, b);
+        let d = p.def_size;
+        for r in &mut p.runs[i..j] { if r.text != "\n" { f(r, d); } }
+        normalize(p);
+    }
+}
+
+/// The runs (or parts of runs) `range` covers, line breaks left out.
+pub fn runs_in(t: &TextBody, range: Range<usize>) -> Vec<Run> {
+    let mut out = vec![];
+    if range.start >= range.end { return out; }
+    for (pi, start) in starts(t).into_iter().enumerate() {
+        let mut pos = start;
+        for r in &t.paras[pi].runs {
+            let n = run_text(r).len();
+            let (a, b) = (pos.max(range.start), (pos + n).min(range.end));
+            if a < b && r.text != "\n" { out.push(Run { text: r.text[a - pos..b - pos].to_string(), ..r.clone() }); }
+            pos += n;
+        }
+    }
+    out
+}
+
+/// The formatting typing at `off` takes: the run before the caret, else the
+/// one after it, else what an empty paragraph inherits or its neighbours'.
+pub fn style_at(t: &TextBody, off: usize) -> Run {
+    let (pi, o) = locate(t, off);
+    let Some(p) = t.paras.get(pi) else { return Run::default() };
+    let (mut pos, mut before, mut after) = (0, None, None);
+    for r in &p.runs {
+        let n = run_text(r).len();
+        if r.text != "\n" {
+            if pos < o && o <= pos + n { before = Some(r); }
+            if after.is_none() && pos >= o { after = Some(r); }
+        }
+        pos += n;
+    }
+    let near = || t.paras[..pi].iter().rev().chain(t.paras[pi + 1..].iter()).find_map(|q| q.runs.iter().rev().find(|r| r.text != "\n"));
+    let r = before.or(after).cloned().or_else(|| p.inherited.as_ref().map(|i| i.run())).or_else(|| near().cloned()).unwrap_or_default();
+    Run { text: String::new(), field: None, ..r }
+}
+
+/// The previous / next grapheme-free char boundary helpers for callers without
+/// a segmenter: the char boundary before / after `off` in `s`.
+pub fn prev_char(s: &str, off: usize) -> usize { s[..off.min(s.len())].char_indices().next_back().map(|(i, _)| i).unwrap_or(0) }
+pub fn next_char(s: &str, off: usize) -> usize { let off = off.min(s.len()); s[off..].chars().next().map(|c| off + c.len_utf8()).unwrap_or(s.len()) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn run(text: &str) -> Run { Run { text: text.into(), ..Default::default() } }
+    fn body(paras: &[&[Run]]) -> TextBody { TextBody { scale: 1., paras: paras.iter().map(|rs| Para { runs: rs.to_vec(), def_size: 18., ..Default::default() }).collect(), ..Default::default() } }
+
+    #[test]
+    fn flat_text_joins_paragraphs_and_marks_breaks() {
+        let t = body(&[&[run("ab"), Run { text: "\n".into(), ..Default::default() }, run("c")], &[run("d")]]);
+        assert_eq!(flat(&t), "ab\u{b}c\nd");
+        assert_eq!(starts(&t), vec![0, 5]);
+        assert_eq!(locate(&t, 4), (0, 4));
+        assert_eq!(locate(&t, 5), (1, 0));
+        assert_eq!(locate(&t, 99), (1, 1));
+    }
+
+    #[test]
+    fn formatting_part_of_a_paragraph_mixes_runs_and_merges_back() {
+        let mut t = body(&[&[run("hello world")]]);
+        format(&mut t, 6..11, &|r, _| r.bold = true);
+        assert_eq!(t.paras[0].runs.iter().map(|r| (r.text.as_str(), r.bold)).collect::<Vec<_>>(), [("hello ", false), ("world", true)]);
+        format(&mut t, 0..3, &|r, _| r.size = Some(30.));
+        assert_eq!(t.paras[0].runs.len(), 3);
+        format(&mut t, 0..3, &|r, _| r.size = None);
+        format(&mut t, 6..11, &|r, _| r.bold = false);
+        assert_eq!(t.paras[0].runs, vec![run("hello world")], "back to one run");
+    }
+
+    #[test]
+    fn typing_keeps_neighbouring_formats_and_takes_the_caret_style() {
+        let mut t = body(&[&[run("ab"), Run { text: "cd".into(), italic: true, ..Default::default() }]]);
+        let style = style_at(&t, 3);
+        assert!(style.italic && style.text.is_empty());
+        let at = replace(&mut t, 3..3, "X", &style);
+        assert_eq!(at, 4);
+        assert_eq!(flat(&t), "abcXd");
+        assert_eq!(t.paras[0].runs.len(), 2, "same format merges");
+        assert!(!style_at(&t, 2).italic && !style_at(&t, 0).italic && style_at(&t, 5).italic);
+        replace(&mut t, 2..2, "Z", &Run { bold: true, ..Default::default() });
+        assert_eq!(t.paras[0].runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["ab", "Z", "cXd"]);
+    }
+
+    #[test]
+    fn enter_splits_and_delete_joins_paragraphs() {
+        let mut t = body(&[&[run("one"), Run { text: "two".into(), bold: true, ..Default::default() }]]);
+        t.paras[0].align = crate::Align::Center;
+        let style = style_at(&t, 4);
+        let at = replace(&mut t, 4..4, "\n", &style);
+        assert_eq!((flat(&t).as_str(), at), ("onet\nwo", 5));
+        assert_eq!(t.paras.len(), 2);
+        assert_eq!(t.paras[1].align, crate::Align::Center, "the new paragraph keeps the paragraph format");
+        assert!(t.paras[1].runs[0].bold && t.paras[0].runs[1].bold);
+        replace(&mut t, 4..5, "", &Run::default());
+        assert_eq!(flat(&t), "onetwo");
+        assert_eq!(t.paras[0].runs.iter().map(|r| (r.text.as_str(), r.bold)).collect::<Vec<_>>(), [("one", false), ("two", true)]);
+        replace(&mut t, 2..2, "x\u{b}y", &Run::default());
+        assert_eq!(flat(&t), "onx\u{b}yetwo");
+        assert!(t.paras[0].runs.iter().any(|r| r.text == "\n"));
+        let n = flat(&t).len();
+        replace(&mut t, 0..n, "", &Run::default());
+        assert_eq!((t.paras.len(), t.paras[0].runs.len()), (1, 0));
+    }
+
+    #[test]
+    fn empty_paragraphs_type_in_their_inherited_or_neighbouring_style() {
+        let mut t = body(&[&[Run { text: "big".into(), size: Some(40.), ..Default::default() }], &[]]);
+        assert_eq!(style_at(&t, 4).size, Some(40.));
+        t.paras[1].inherited = Some(crate::Inherited { bold: true, ..Default::default() });
+        assert!(style_at(&t, 4).bold);
+        assert_eq!(runs_in(&t, 1..4).len(), 1);
+        assert_eq!(paras_in(&t, 1..4), 0..2);
+        assert_eq!(paras_in(&t, 1..1), 0..1);
+    }
+
+    #[test]
+    fn paragraph_indents_round_trip() {
+        let mut t = body(&[&[run("one")]]);
+        t.paras[0].indent = Some(36.);t.paras[0].first_line = Some(-18.);t.paras[0].line_spacing = Some(1.5);t.paras[0].space_before = Some(6.);t.paras[0].space_after = Some(12.);t.paras[0].align = crate::Align::Right;
+        let mut p = crate::Presentation::new();let mut s = crate::Shape::new(9, "Box", "rect", (0, 0, 3_000_000, 1_000_000));s.text = Some(t.clone());p.slides[0].shapes = vec![s];p.slides[0].dirty = true;
+        let back = crate::Presentation::open(&p.save().unwrap()).unwrap();
+        let q = &back.slides[0].shapes[0].text.as_ref().unwrap().paras[0];
+        assert_eq!((q.indent, q.first_line, q.line_spacing, q.space_before, q.space_after, q.align), (Some(36.), Some(-18.), Some(1.5), Some(6.), Some(12.), crate::Align::Right));
+        assert!(p.compatibility_report(pureoffice_opc::FileKind::Ppt).issues.iter().any(|i| i.en.contains("paragraph indents")));
+    }
+
+    #[test]
+    fn mixed_runs_round_trip_through_pptx() {
+        let mut p = crate::Presentation::new();
+        let mut s = crate::Shape::new(77, "TextBox 77", "rect", (0, 0, 3_000_000, 1_000_000));
+        let mut t = body(&[&[run("plain bold red")]]);
+        format(&mut t, 6..10, &|r, _| r.bold = true);
+        format(&mut t, 11..14, &|r, _| { r.color = Some(0xC00000); r.size = Some(28.); r.highlight = Some(0xFFFF00); });
+        format(&mut t, 0..5, &|r, _| { r.strike = true; r.baseline = 30000; r.font = Some("Arial".into()); r.spacing = 300; });
+        s.text = Some(t.clone());
+        p.slides[0].shapes.push(s);p.slides[0].dirty = true;
+        let back = crate::Presentation::open(&p.save().unwrap()).unwrap();
+        let got = back.slides[0].shapes.iter().find(|s| s.id == 77).unwrap().text.clone().unwrap();
+        let fmt = |t: &TextBody| t.paras[0].runs.iter().map(|r| (r.text.clone(), r.bold, r.color, r.size, r.highlight, r.strike, r.baseline, r.font.clone(), r.spacing)).collect::<Vec<_>>();
+        assert_eq!(fmt(&got), fmt(&t));
+        let report = p.compatibility_report(pureoffice_opc::FileKind::Ppt);
+        assert!(format!("{report:?}").contains("character spacing"), "PPT lists the 字符间距 loss");
+    }
+}

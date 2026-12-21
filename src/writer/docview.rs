@@ -118,11 +118,20 @@ impl WriterView {
             cell_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
             cell_snapshot: vec![],
             nav_open: true,
+            styles_open: false,
+            ruler_open: false,
+            outline: Default::default(),
+            merge: None,
+            ruler_drag: None,
+            ruler_tab: crate::model::TabAlign::Left,
+            ruler_bounds: Default::default(),
             format_marks: false,
             brush: None,
             brush_sticky: false,
             fmt: Default::default(),
             text_menu: None,
+            spell_menu: None,
+            spell_dialog: None,
             img_menu: None,
             img_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
             img_snapshot: vec![],
@@ -138,6 +147,7 @@ impl WriterView {
             pages_stale: true,
             embedded: true,
             toc: vec![],
+            index: vec![],
             find: None,
             find_sub: None,
             find_matches: vec![],
@@ -412,7 +422,7 @@ impl WriterView {
 
     pub fn apply_dialog_result(&mut self, result: &DialogResult, window: &mut Window, cx: &mut Context<Self>) {
         let boundary = match result {
-            DialogResult::TrackingAuthor(_) | DialogResult::FromTemplate { .. } | DialogResult::InsertSymbol(_) => None,
+            DialogResult::TrackingAuthor(_) | DialogResult::FromTemplate { .. } | DialogResult::InsertSymbol(_) | DialogResult::Form(_) => None,
             DialogResult::PageSetup { .. } if self.sect_edit.is_some() => None,
             DialogResult::PageSetup { .. } | DialogResult::HeaderFooter(_) | DialogResult::InsertTable { .. } | DialogResult::InsertToc { .. } => Some(crate::editor::core::TrackEditError::Structure),
             DialogResult::FontStyle(_) | DialogResult::Paragraph(_) => None,
@@ -508,6 +518,7 @@ impl WriterView {
                 self.toast("从模板新建由首页处理");
             }
             DialogResult::InsertSymbol(text) => self.insert_text(text, cx),
+            DialogResult::Form(values) => self.apply_form(values, window, cx),
         }
         self.focus.focus(window);
         cx.notify();
@@ -685,7 +696,7 @@ pub(crate) fn media_root() -> PathBuf {
 /// saved as .docx instead of themselves (Word 97, WPS, ODT, templates,
 /// macro templates).
 /// (document, page setup, saves as itself, source package, import warnings).
-type OpenedWriter=(Document,PageSetup,bool,Option<pureoffice_opc::Package>,Vec<String>);
+pub(super) type OpenedWriter=(Document,PageSetup,bool,Option<pureoffice_opc::Package>,Vec<String>);
 
 pub(crate) struct PreparedWriterFile {
     path: PathBuf,
@@ -720,7 +731,7 @@ impl WriterView {
     }
 }
 
-fn open_path(path: &std::path::Path, opened: &crate::crypt::OpenedBytes) -> Result<OpenedWriter,String> {
+pub(super) fn open_path(path: &std::path::Path, opened: &crate::crypt::OpenedBytes) -> Result<OpenedWriter,String> {
     use pureoffice_opc::FileKind as K;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let bytes=opened.bytes.as_slice();
@@ -769,6 +780,7 @@ impl crate::compatibility::CompatibleSave for WriterView {
     fn save_report(&self, path: &std::path::Path) -> pureoffice_opc::compatibility::Report {
         let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("").to_ascii_lowercase();
         let mut report=pureoffice_core::compatibility::report(&self.core.doc,pureoffice_opc::FileKind::from_ext(&ext));
+        pureoffice_core::compatibility::page_report(&self.core.doc,self.page_setup(),pureoffice_opc::FileKind::from_ext(&ext),&mut report);
         if self.macro_document()&&!matches!(ext.as_str(),"docm"|"dotm") {
             report.add("writer.macros","含宏文档必须保存为 .docm 或 .dotm；不允许去掉宏","Macro-enabled documents must be saved as .docm or .dotm; removing macros is blocked",true);
         }
@@ -791,7 +803,7 @@ impl EventEmitter<DocViewEvent> for WriterView {}
 
 impl DocView for WriterView {
     const FAMILY: pureoffice_opc::Family = pureoffice_opc::Family::Writer;
-    fn modal_open(&self, cx: &App) -> bool { self.save_pending||self.dialogs.read(cx).active.is_some() }
+    fn modal_open(&self, cx: &App) -> bool { self.save_pending||self.dialogs.read(cx).active.is_some()||self.spell_dialog.is_some() }
     fn can_encrypt(&self, _cx: &App) -> bool {
         // New documents save as .docx; files keep their own extension.
         self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "docx" | "docm" | "dotx" | "dotm"))
@@ -1124,6 +1136,7 @@ mod docx_save_toc_regression_tests {
             valign: None,
             colspan: 1,
             rowspan: 1,
+            vertical: false,
         };
         let table = Block::new(BlockKind::Table(Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![100.],

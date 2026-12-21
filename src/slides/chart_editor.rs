@@ -25,7 +25,7 @@ pub(super) fn has_referenced_series_names(presentation:&pureoffice_slides::Prese
         .any(|series|series.child("tx").is_some_and(|tx|tx.find("strRef").is_some()))
 }
 
-fn kind_label(kind:ChartKind)->(&'static str,&'static str){match kind{ChartKind::Column=>("柱形","Column"),ChartKind::Bar=>("条形","Bar"),ChartKind::Line=>("折线","Line"),ChartKind::Pie=>("饼图","Pie"),ChartKind::Combo=>("组合图","Combo")}}
+fn kind_label(kind:ChartKind)->(&'static str,&'static str){match kind{ChartKind::Column=>("柱形","Column"),ChartKind::Bar=>("条形","Bar"),ChartKind::Line=>("折线","Line"),ChartKind::Pie=>("饼图","Pie"),ChartKind::Combo=>("组合图","Combo"),other=>other.label()}}
 
 impl SlidesView {
     pub fn edit_chart_series(&mut self,window:&mut Window,cx:&mut Context<Self>){
@@ -79,7 +79,7 @@ impl SlidesView {
         let viewport=window.viewport_size();let width=(f32::from(viewport.width)-32.).clamp(0.,480.);
         let title=tr("图表系列设置","Chart series settings");
         let mut kinds=fd::segments();
-        for (id,kind) in [("column",ChartKind::Column),("bar",ChartKind::Bar),("line",ChartKind::Line),("pie",ChartKind::Pie),("combo",ChartKind::Combo)]{
+        for kind in ChartKind::ALL{let id=format!("{kind:?}").to_lowercase();
             let (zh,en)=kind_label(kind);let selector=format!("slides-chart-kind-{id}");let mut button=fd::segment(SharedString::from(selector.clone()),tr(zh,en),dialog.draft.kind==kind,F).debug_selector(move||selector.clone());
             button=button.on_click(cx.listener(move|view,_,_,cx|view.chart_editor_change_kind(kind,cx)));kinds=kinds.child(button);
         }

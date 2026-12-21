@@ -19,6 +19,24 @@ pub mod layout;
 pub mod pdf;
 pub mod render;
 pub mod ribbon;
+mod shapes;
+mod chart_ui;
+mod commands;
+mod page_deco;
+mod page_ui;
+mod styles_ui;
+mod ruler;
+mod refs_ui;
+mod para_ui;
+mod table_style_ui;
+mod vertical;
+mod outline_ui;
+mod merge_ui;
+mod compare_ui;
+mod index_ui;
+mod autocorrect_ui;
+mod cjk_ui;
+mod spell;
 
 use crate::editor::core::{Core, EditKind, Pos, ReviewTarget, Selection};
 use crate::editor::table_ops::{CellSel, CellSelKind};
@@ -70,6 +88,9 @@ actions!(
         Heading2,
         Heading3,
         BodyText,
+        TabKey,
+        ShiftTabKey,
+        SpellCheck,
     ]
 );
 
@@ -115,6 +136,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-2", Heading2, Some("Writer")),
         KeyBinding::new("cmd-alt-3", Heading3, Some("Writer")),
         KeyBinding::new("ctrl-cmd-0", BodyText, Some("Writer")),
+        KeyBinding::new("tab", TabKey, Some("Writer")),
+        KeyBinding::new("shift-tab", ShiftTabKey, Some("Writer")),
+        KeyBinding::new("f7", SpellCheck, Some("Writer")),
     ]);
     // The shell's root context: its menus dispatch the same commands.
     cx.bind_keys([
@@ -241,6 +265,8 @@ pub struct WriterView {
     pub embedded: bool,
     /// Headings and the page each one lands on, for the on-screen TOC.
     pub toc: Vec<TocEntry>,
+    /// 索引 lines with the pages their entries land on (after layout).
+    pub index: Vec<pureoffice_core::index::IndexLine>,
     /// 查找替换 strip and its match list.
     pub find: Option<Entity<dialogs::FindBar>>,
     find_sub: Option<Subscription>,
@@ -254,6 +280,20 @@ pub struct WriterView {
     cell_snapshot: Vec<render::CellHit>,
     /// 目录窗格 (M6): the left navigation pane listing headings.
     pub nav_open: bool,
+    /// 样式窗格 (开始 › 样式): the right-hand list of styles.
+    pub styles_open: bool,
+    /// 标尺 (视图 › 标尺) over the page area.
+    pub ruler_open: bool,
+    /// 大纲视图 in place of the pages.
+    pub outline: outline_ui::Outline,
+    /// 邮件合并's data source and preview state.
+    pub merge: Option<merge_ui::Merge>,
+    /// The ruler marker being dragged.
+    ruler_drag: Option<ruler::Drag>,
+    /// The stop a click on the ruler adds (the corner box).
+    ruler_tab: crate::model::TabAlign,
+    /// Where the ruler bar painted last frame.
+    ruler_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// 编辑标记 (M6): ¶ / · / tab arrows painted behind the text.
     pub format_marks: bool,
     /// 格式刷: formatting picked up from the caret, applied to the next selection.
@@ -264,6 +304,11 @@ pub struct WriterView {
     pub(crate) fmt: format::FormatState,
     /// 写作区 right-click menu: where it opened.
     text_menu: Option<Point<Pixels>>,
+    /// The misspelled word the open text / table menu was opened on: its
+    /// paragraph and suggestions (rows on top of the menu).
+    spell_menu: Option<(BlockId, crate::spell::SpellMenu)>,
+    /// 审阅 › 拼写检查, while open.
+    spell_dialog: Option<Entity<crate::spell::SpellDialog>>,
     /// 图片 right-click menu: where it opened (the image is `block_sel`).
     pub img_menu: Option<Point<Pixels>>,
     /// Painted image boxes this frame (the floating image bar anchors here).
@@ -358,7 +403,8 @@ impl WriterView {
                     for l in &mut lines {let rt=render::slice_rich(&b.text,l.start..l.end);let h=render::measure_inline(&rt,style,f32::MAX,window).iter().map(|l|l.h_or(style.line)).sum::<f32>();l.h=l.h.max(h);}
                     return lines;
                 }
-                if b.text.spans().any(|(_,m)|m.size.is_some()||m.font.is_some()||m.vert.is_some()) {return render::measure_inline(&b.text,style,width,window);}
+                if b.text.text.contains('\t') {return render::measure_tabbed(b,style,width,window);}
+                if b.text.spans().any(|(_,m)|m.size.is_some()||m.font.is_some()||m.vert.is_some()||m.ext.as_ref().is_some_and(|e|e.spacing.is_some()||e.combine||e.enclose.is_some()||e.ruby.is_some())) {return render::measure_inline(&b.text,style,width,window);}
                 let ts = window.text_system().clone();
                 let runs = crate::editor::text::build_runs(&b.text, &spec, None, None);
                 let wrapped = ts
@@ -396,7 +442,10 @@ impl WriterView {
         self.eq_nos = equations::eq_numbers(&self.core.doc);
         self.note_nos = notes::note_numbers(&self.core.doc);
         self.toc = self.collect_toc();
+        self.index = self.collect_index();
     }
+
+    fn collect_index(&self) -> Vec<pureoffice_core::index::IndexLine> { index_ui::index_lines(&self.core.doc, &self.pages) }
 
     /// Headings (levels 1-3) in document order with the page they land on.
     fn collect_toc(&self) -> Vec<TocEntry> {
@@ -1024,6 +1073,8 @@ impl WriterView {
     /// Caret offset inside this line, relative to the line's start bytes.
     pub fn caret_in(&self, id: BlockId, line: &layout::Line) -> Option<usize> {
         let head = self.core.sel.head;
+        // Before a 首字下沉 (outside every row) the caret sits after the letter.
+        if head.block == id && head.offset < line.start && self.core.block(id).and_then(|b| b.ext.as_ref()).is_some_and(|e| e.drop_cap.is_some()) && self.core.text_of(id).is_some_and(|t| unicode_segmentation::UnicodeSegmentation::graphemes(&t.text[..line.start], true).count() == 1) { return Some(0); }
         (head.block == id && head.offset >= line.start && head.offset <= line.end).then(|| head.offset - line.start)
     }
 
@@ -1178,6 +1229,7 @@ impl WriterView {
         }
         self.table_menu = None;
         self.text_menu = None;
+        self.spell_menu = None;
         self.img_menu = None;
         self.cell_palette = None;
         self.core.cell_sel = None;
@@ -1216,6 +1268,7 @@ impl WriterView {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ruler_move(ev, cx) { return; }
         self.on_table_move(ev, cx);
         if !self.dragging {
             return;
@@ -1227,6 +1280,7 @@ impl WriterView {
     }
 
     fn on_mouse_up(&mut self, _ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ruler_up(cx) { return; }
         let dragged = self.dragging;
         self.dragging = false;
         self.cell_drag = false;
@@ -1241,6 +1295,8 @@ impl WriterView {
 
     fn on_right_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
+        // A misspelled word: its corrections head whichever menu opens.
+        self.spell_menu = self.spell_menu_at(ev.position, window);
         if let Some(cell) = self.cell_at(ev.position) {
             self.open_table_menu(ev.position, &cell, cx);
             return;
@@ -1416,6 +1472,14 @@ impl WriterView {
         self.core.turn_into(&ids, target);
         self.core.dirty = false;
         self.changed(cx);
+    }
+
+    /// Tab: a list item nests (Shift+Tab lifts it), anything else gets a
+    /// tab character that lines up at the next 制表位.
+    pub fn tab_key(&mut self, shift: bool, cx: &mut Context<Self>) {
+        let list = self.core.block(self.core.sel.head.block).is_some_and(|b| b.kind.is_list());
+        if list && self.core.sel.is_collapsed() && (shift || self.core.sel.head.offset == 0) { self.indent(shift, cx); }
+        else if !shift { self.insert_text("\t", cx); }
     }
 
     /// 缩进 增/减 (Ribbon ⇤ ⇥).
@@ -2072,6 +2136,7 @@ impl WriterView {
                             .occlude()
                             .w(px(220.))
                             .py(px(4.))
+                            .children(self.spell_rows(cx))
                             .children([
                                 item("tm-cut", "剪切", "⌘X").on_click(cx.listener(|this, _, _, cx| this.cut(cx))).into_any_element(),
                                 item("tm-copy", "复制", COPY_KEY_HINT).on_click(cx.listener(|this, _, _, cx| this.copy(cx))).into_any_element(),
@@ -2351,6 +2416,7 @@ impl WriterView {
                             .occlude()
                             .w(px(180.))
                             .py(px(4.))
+                            .children(self.spell_rows(cx))
                             .children([
                                 item("tm-row-above", "上方插入行").on_click(cx.listener(|this, _, _, cx| this.table_row_op(true, false, cx))).into_any_element(),
                                 item("tm-row-below", "下方插入行").on_click(cx.listener(|this, _, _, cx| this.table_row_op(true, true, cx))).into_any_element(),
@@ -2375,7 +2441,8 @@ impl WriterView {
         let pages = render::render_pages(self, zoom, cx);
         let entity = cx.entity();
         let focus = self.focus.clone();
-        div()
+        let ruler = self.ruler_open.then(|| self.ruler_el(zoom, cx));
+        let area = div()
             .relative()
             .flex_1()
             .min_h_0()
@@ -2400,8 +2467,11 @@ impl WriterView {
                 )
                 .absolute()
                 .inset_0(),
-            )
-            .into_any_element()
+            );
+        match ruler {
+            Some(r) => div().flex().flex_col().flex_1().min_h_0().min_w_0().child(r).child(area).into_any_element(),
+            None => area.into_any_element(),
+        }
     }
 }
 
@@ -2507,7 +2577,11 @@ impl Render for WriterView {
                 .on_action(cx.listener(|this, _: &Heading2, _, cx| this.set_heading(Some(2), cx)))
                 .on_action(cx.listener(|this, _: &Heading3, _, cx| this.set_heading(Some(3), cx)))
                 .on_action(cx.listener(|this, _: &BodyText, _, cx| this.set_heading(None, cx)))
+                .on_action(cx.listener(|this, _: &TabKey, _, cx| this.tab_key(false, cx)))
+                .on_action(cx.listener(|this, _: &ShiftTabKey, _, cx| this.tab_key(true, cx)))
+                .on_action(cx.listener(|this, _: &SpellCheck, window, cx| this.open_spell_check(window, cx)))
                 .on_action(cx.listener(|this, _: &DismissTableMenu, _, cx| {
+                    this.spell_menu = None;
                     let closed = this.table_menu.take().is_some()
                         | this.text_menu.take().is_some()
                         | this.img_menu.take().is_some()
@@ -2554,7 +2628,8 @@ impl Render for WriterView {
                         .flex_1()
                         .min_h_0()
                         .when(self.nav_open, |d| d.child(self.nav_pane(cx)))
-                        .child(self.page_area(scale, cx))
+                        .child(if self.outline.open { self.outline_el(cx) } else { self.page_area(scale, cx) })
+                        .when(self.styles_open, |d| d.child(self.styles_pane(cx)))
                         .when(self.review_visible, |d| d.child(self.review_pane(cx))),
                 )
                 // The shell draws the status bar when the view is embedded.
@@ -2567,6 +2642,7 @@ impl Render for WriterView {
                 .children(self.image_menu_el(cx))
                 .children(self.image_bar_el(cx))
                 .child(self.dialogs.clone())
+                .children(self.spell_dialog.clone())
         })
     }
 }
@@ -2783,6 +2859,8 @@ impl EntityInputHandler for WriterView {
         };
         let error = self.core.take_track_error();
         if let Some(error) = error { self.core.reject_track_edit(error); }
+        // 自动更正 what was just typed (its own undo step).
+        if changed && error.is_none() && self.ime.is_none() && !text.is_empty() { self.autocorrect_typed(); }
         if changed || error.is_some() {
             self.changed(cx);
         }
@@ -3166,7 +3244,7 @@ mod ime_tests {
         let table = crate::model::Table { column_grid: None, column_revisions: vec![None],
             col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
             row_revisions: vec![None],
-            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
+            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false }]],
         };
         let table = Block::new(BlockKind::Table(table), RichText::default());
         let table_id = table.id;
@@ -3431,7 +3509,7 @@ mod ime_tests {
     fn writer_table_cell_gap_matches_gpui_shaped_lines(cx:&mut TestAppContext) {
         let tracked=|kind:Option<crate::model::TrackKind>|{let mut text=RichText::default();let marks=kind.map(|kind|crate::model::Tracked {kind,id:"cell-gap".into(),author:"Writer test".into(),date:"2026-03-04T05:06:07Z".into()});text.push("A\nZ",crate::model::Marks {tracked:marks,..Default::default()});text.push(" END",Default::default());Block::new(BlockKind::Text,text)};
         let blocks=vec![tracked(None),tracked(Some(crate::model::TrackKind::Ins)),tracked(Some(crate::model::TrackKind::Del)),Block::text(&"wrap ".repeat(120)),Block::text("")];let ids=blocks.iter().map(|block|block.id).collect::<Vec<_>>();
-        let rows:Vec<_>=blocks.into_iter().map(|block|vec![crate::model::TableCell {blocks:vec![block],bg:None,border:None,valign:None,colspan:1,rowspan:1}]).collect();
+        let rows:Vec<_>=blocks.into_iter().map(|block|vec![crate::model::TableCell {blocks:vec![block],bg:None,border:None,valign:None,colspan:1,rowspan:1,vertical:false}]).collect();
         let table=Block::new(BlockKind::Table(crate::model::Table { column_grid: None, column_revisions: vec![None; 1],col_widths:vec![100.],col_aligns:vec![None],header_rows:0,header_col:false,row_revisions:vec![None;rows.len()],rows}),RichText::default());let table_id=table.id;let doc=Document {blocks:vec![table],..Default::default()};
         let view=cx.add_window(|window,cx|WriterView::build(doc,None,Default::default(),window,cx));
         view.update(cx,|view,window,_|{view.repaginate(window);let table=view.core.doc.blocks.iter().find(|block|block.id==table_id).unwrap();let BlockKind::Table(table)=&table.kind else {unreachable!()};let mut tracked_heights=vec![];
@@ -3572,8 +3650,8 @@ mod ime_tests {
             header_col: false,
             row_revisions: vec![None],
             rows: vec![vec![
-                crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
-                crate::model::TableCell { blocks: vec![second_cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
+                crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false },
+                crate::model::TableCell { blocks: vec![second_cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false },
             ]],
         };
         let table = Block::new(BlockKind::Table(table), RichText::default());
@@ -3643,8 +3721,8 @@ mod ime_tests {
             header_col: false,
             row_revisions: vec![None],
             rows: vec![vec![
-                crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
-                crate::model::TableCell { blocks: vec![second_cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
+                crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false },
+                crate::model::TableCell { blocks: vec![second_cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false },
             ]],
         };
         let table = Block::new(BlockKind::Table(table), RichText::default());
@@ -3743,7 +3821,7 @@ mod ime_tests {
         let table = crate::model::Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
             row_revisions: vec![None],
-            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
+            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false }]],
         };
         let table = Block::new(BlockKind::Table(table), RichText::default());
         let table_id = table.id;
@@ -3851,7 +3929,7 @@ mod ime_tests {
         let table = crate::model::Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
             row_revisions: vec![None],
-            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
+            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false }]],
         };
         let table = Block::new(BlockKind::Table(table), RichText::default());
         let table_id = table.id;

@@ -657,6 +657,19 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// pureoffice: recalculates one sheet (Shift+F9 in manual calculation):
+    /// the workbook is evaluated, then every other sheet gets back the
+    /// results it had, so only `sheet` shows new values.
+    pub fn evaluate_sheet(&mut self, sheet: u32) {
+        let before: Vec<_> = self.workbook.worksheets.iter().map(|w| w.sheet_data.clone()).collect();
+        self.evaluate();
+        for (i, (w, data)) in self.workbook.worksheets.iter_mut().zip(before).enumerate() {
+            if i as u32 != sheet {
+                w.sheet_data = data;
+            }
+        }
+    }
+
     /// pureoffice: evaluates `formula` (English, `=` optional) written for
     /// `anchor` as if it were in `cell` on `sheet`, the way a data-validation
     /// rule applies one formula to its whole range: relative references move

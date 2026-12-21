@@ -1,0 +1,401 @@
+//! 高级筛选 (criteria range, in place or copied, 不重复记录) and 模拟分析:
+//! 单变量求解 and 模拟运算表 (one- and two-variable `TABLE()`s, saved as
+//! `<f t="dataTable">` and refreshed in place because IronCalc can't
+//! evaluate them).
+
+use crate::{Workbook, calc, column_name, printing::Rect};
+use calc::cell::CellValue;
+
+/// A 模拟运算表: `range` holds the results; the input values sit in the
+/// row above and / or the column left of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DataTable { pub range: Rect, pub row_input: Option<(i32, i32)>, pub col_input: Option<(i32, i32)> }
+
+fn cell_name((r, c): (i32, i32)) -> String { format!("{}{r}", column_name(c)) }
+
+/// `*` / `?` matching of the whole of `s` (`~` escapes).
+fn wildcard(p: &str, s: &str) -> bool {
+    let (p, s): (Vec<char>, Vec<char>) = (p.chars().collect(), s.chars().collect());
+    fn go(p: &[char], s: &[char]) -> bool {
+        match p.first() {
+            None => s.is_empty(),
+            Some('*') => (0..=s.len()).any(|i| go(&p[1..], &s[i..])),
+            Some('?') => !s.is_empty() && go(&p[1..], &s[1..]),
+            Some('~') if p.len() > 1 => s.first() == Some(&p[1]) && go(&p[2..], &s[1..]),
+            Some(c) => s.first() == Some(c) && go(&p[1..], &s[1..]),
+        }
+    }
+    go(&p, &s)
+}
+
+/// One condition of a criteria cell against a value.
+fn matches(crit: &str, num: Option<f64>, text: &str) -> bool {
+    let crit = crit.trim();
+    if crit.is_empty() { return true }
+    let (op, v) = [">=", "<=", "<>", ">", "<", "="].iter().find_map(|o| crit.strip_prefix(o).map(|v| (*o, v.trim()))).unwrap_or(("", crit));
+    let want = v.parse::<f64>().ok();
+    let (a, b) = (text.to_lowercase(), v.to_lowercase());
+    let cmp = match (num, want) { (Some(n), Some(w)) => n.partial_cmp(&w), _ if num.is_none() && want.is_none() => Some(a.cmp(&b)), _ => None };
+    let wild = wildcard;
+    match op {
+        "" => match (num, want) { (Some(n), Some(w)) => n == w, _ => if b.contains('*') || b.contains('?') { wild(&format!("{b}*"), &a) } else { a.starts_with(&b) } },
+        "=" if v.is_empty() => text.is_empty(),
+        "<>" if v.is_empty() => !text.is_empty(),
+        "=" => match (num, want) { (Some(n), Some(w)) => n == w, _ => wild(&b, &a) },
+        "<>" => !match (num, want) { (Some(n), Some(w)) => n == w, _ => wild(&b, &a) },
+        ">" => cmp == Some(std::cmp::Ordering::Greater),
+        "<" => cmp == Some(std::cmp::Ordering::Less),
+        ">=" => matches!(cmp, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)),
+        _ => matches!(cmp, Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)),
+    }
+}
+
+impl Workbook {
+    /// `Sheet2!$A$1:$C$3`, `A1:C3` or `B2` (on `sheet`) as a sheet and a range.
+    pub fn parse_area(&self, text: &str, sheet: u32) -> Option<(u32, Rect)> {
+        let text = text.trim().trim_start_matches('=');
+        let (s, r) = match text.rsplit_once('!') { Some((s, r)) => (self.sheet_names().iter().position(|n| n.eq_ignore_ascii_case(s.trim_matches('\'')))? as u32, r), None => (sheet, text) };
+        let r = r.replace('$', "");
+        let range = crate::autofilter::ref_range(&r).or_else(|| crate::autofilter::cell_ref(&r).map(|(a, b)| (a, b, a, b)))?;
+        Some((s, (range.0.min(range.2), range.1.min(range.3), range.0.max(range.2), range.1.max(range.3))))
+    }
+
+    fn number_at(&self, sheet: u32, r: i32, c: i32) -> Option<f64> {
+        match self.model.get_model().get_cell_value_by_index(sheet, r, c) { Ok(CellValue::Number(n)) => Some(n), _ => None }
+    }
+
+    /// 高级筛选: rows of `list` (header row first) that meet any row of
+    /// the criteria range (cells of a row all hold); shown in place or copied
+    /// under `copy_to`. Returns how many records matched.
+    pub fn advanced_filter(&mut self, sheet: u32, list: Rect, crit: (u32, Rect), copy_to: Option<(u32, i32, i32)>, unique: bool) -> Result<usize, String> {
+        let (r1, c1, r2, c2) = list;
+        if r2 <= r1 { return Err("列表区域需要标题行和数据 / The list range needs a header row and data".into()) }
+        let head = |s: u32, r: i32, c: i32| self.model.get_formatted_cell_value(s, r, c).unwrap_or_default().trim().to_lowercase();
+        let (cs, (k1, kc1, k2, kc2)) = crit;
+        // Criteria columns → list columns.
+        let mut map = vec![];
+        for kc in kc1..=kc2 {
+            let h = head(cs, k1, kc);
+            if h.is_empty() { continue }
+            let c = (c1..=c2).find(|&c| head(sheet, r1, c) == h).ok_or_else(|| format!("条件区域的标题“{h}”不在列表中 / The criteria header \"{h}\" is not in the list"))?;
+            map.push((kc, c));
+        }
+        let conds: Vec<Vec<(i32, String)>> = (k1 + 1..=k2).map(|kr| map.iter().map(|&(kc, c)| (c, self.model.get_formatted_cell_value(cs, kr, kc).unwrap_or_default())).filter(|x| !x.1.trim().is_empty()).collect()).collect();
+        let mut seen = std::collections::HashSet::new();
+        let keep: Vec<i32> = (r1 + 1..=r2).filter(|&r| {
+            let ok = conds.is_empty() || conds.iter().any(|row| row.iter().all(|(c, k)| matches(k, self.number_at(sheet, r, *c), &self.model.get_formatted_cell_value(sheet, r, *c).unwrap_or_default())));
+            ok && (!unique || seen.insert((c1..=c2).map(|c| self.model.get_formatted_cell_value(sheet, r, c).unwrap_or_default()).collect::<Vec<_>>()))
+        }).collect();
+        match copy_to {
+            None => {
+                self.set_hidden(sheet, true, r1 + 1, r2, false)?;
+                let mut r = r1 + 1;
+                while r <= r2 {
+                    if keep.contains(&r) { r += 1; continue }
+                    let e = (r..=r2).take_while(|x| !keep.contains(x)).last().unwrap_or(r);
+                    self.set_hidden(sheet, true, r, e, true)?;
+                    r = e + 1;
+                }
+                let name = self.sheet_name(sheet).unwrap_or_default();
+                self.x.sheet_mut(&name).adv_filter = Some(list);
+            }
+            Some((ts, tr, tc)) => {
+                let (w, h) = (c2 - c1, (r2 - r1) as usize);
+                if ts == sheet && tr <= r2 && tr + h as i32 >= r1 && tc <= c2 && tc + w >= c1 { return Err("复制到的位置不能与列表区域重叠 / The copy-to range can't overlap the list".into()) }
+                self.model.range_clear_contents(&calc::expressions::types::Area { sheet: ts, row: tr, column: tc, width: w + 1, height: h as i32 + 1 })?;
+                for (i, r) in std::iter::once(r1).chain(keep.iter().copied()).enumerate() {
+                    for (j, c) in (c1..=c2).enumerate() {
+                        let content = self.model.get_cell_content(sheet, r, c).unwrap_or_default();
+                        let v = if content.starts_with('=') { match self.model.get_model().get_cell_value_by_index(sheet, r, c) { Ok(CellValue::Number(n)) => n.to_string(), Ok(CellValue::Boolean(b)) => if b { "TRUE".into() } else { "FALSE".into() }, Ok(CellValue::String(s)) => s, _ => String::new() } } else { content };
+                        if !v.is_empty() { self.model.set_user_input(ts, tr + i as i32, tc + j as i32, &v)?; }
+                    }
+                }
+            }
+        }
+        self.model.evaluate();
+        Ok(keep.len())
+    }
+
+    /// 全部显示 after an in-place 高级筛选.
+    pub fn clear_advanced_filter(&mut self, sheet: u32) -> Result<bool, String> {
+        let name = self.sheet_name(sheet).unwrap_or_default();
+        let Some((r1, _, r2, _)) = self.x.sheet_mut(&name).adv_filter.take() else { return Ok(false) };
+        self.set_hidden(sheet, true, r1 + 1, r2, false)?;
+        Ok(true)
+    }
+
+    /// 单变量求解: the value of `changing` that makes the formula in `set`
+    /// equal `target` (secant steps, then bisection over a sign change).
+    /// The value stays in the cell; the old content comes back on failure.
+    pub fn goal_seek(&mut self, sheet: u32, set: (i32, i32), target: f64, changing: (i32, i32)) -> Result<f64, String> {
+        if !self.model.get_cell_content(sheet, set.0, set.1)?.starts_with('=') { return Err("目标单元格必须包含公式 / The set cell must contain a formula".into()) }
+        let old = self.model.get_cell_content(sheet, changing.0, changing.1)?;
+        if old.starts_with('=') { return Err("可变单元格必须包含数值 / The changing cell must contain a value".into()) }
+        let f = |wb: &mut Workbook, x: f64| -> Option<f64> {
+            wb.model.set_user_input(sheet, changing.0, changing.1, &x.to_string()).ok()?;
+            wb.model.evaluate();
+            wb.number_at(sheet, set.0, set.1).map(|y| y - target).filter(|y| y.is_finite())
+        };
+        let tol = 1e-9 * (1. + target.abs());
+        let mut x0 = old.trim().parse::<f64>().unwrap_or(0.);
+        let mut y0 = f(self, x0);
+        let mut x1 = if x0 == 0. { 1. } else { x0 * 1.01 };
+        let mut found = None;
+        if y0.is_some_and(|y| y.abs() <= tol) { found = Some(x0) }
+        for _ in 0..100 {
+            if found.is_some() { break }
+            let Some(y1) = f(self, x1) else { break };
+            if y1.abs() <= tol { found = Some(x1); break }
+            let Some(ya) = y0 else { (x0, y0) = (x1, Some(y1)); x1 += 1.; continue };
+            if ya.signum() != y1.signum() {
+                // A sign change: bisect.
+                let (mut a, mut b, mut fa) = (x0, x1, ya);
+                for _ in 0..200 {
+                    let m = (a + b) / 2.;
+                    let Some(fm) = f(self, m) else { break };
+                    if fm.abs() <= tol || (b - a).abs() < 1e-12 * (1. + m.abs()) { found = Some(m); break }
+                    if fm.signum() == fa.signum() { (a, fa) = (m, fm) } else { b = m }
+                }
+                break
+            }
+            let next = if y1 != ya { x1 - y1 * (x1 - x0) / (y1 - ya) } else { x1 * 2. + 1. };
+            if !next.is_finite() { break }
+            (x0, y0, x1) = (x1, Some(y1), next);
+        }
+        match found {
+            Some(x) => { f(self, x); Ok(x) }
+            None => { self.model.set_user_input(sheet, changing.0, changing.1, &old)?; self.model.evaluate(); Err("单变量求解未找到解 / Goal Seek may not have found a solution".into()) }
+        }
+    }
+
+    /// 模拟运算表 on `sel` (input values in its first row / column, the
+    /// formula(s) beside them); fills the results.
+    pub fn create_data_table(&mut self, sheet: u32, sel: Rect, row_input: Option<(i32, i32)>, col_input: Option<(i32, i32)>) -> Result<(), String> {
+        let (r1, c1, r2, c2) = sel;
+        if row_input.is_none() && col_input.is_none() { return Err("请输入引用行或列的单元格 / Enter a row or column input cell".into()) }
+        if r2 <= r1 || c2 <= c1 { return Err("请选择包含输入值和公式的区域 / Select the input values and formulas".into()) }
+        let dt = DataTable { range: (r1 + 1, c1 + 1, r2, c2), row_input, col_input };
+        for i in [row_input, col_input].into_iter().flatten() { if (dt.range.0..=dt.range.2).contains(&i.0) && (dt.range.1..=dt.range.3).contains(&i.1) { return Err("输入单元格不能在结果区域内 / The input cell can't be in the results".into()) } }
+        let name = self.sheet_name(sheet).ok_or("no sheet")?;
+        let s = self.x.sheet_mut(&name);
+        if s.data_tables.iter().any(|d| d.range.0.max(dt.range.0) <= d.range.2.min(dt.range.2) && d.range.1.max(dt.range.1) <= d.range.3.min(dt.range.3)) { return Err("与已有的模拟运算表重叠 / Overlaps another data table".into()) }
+        s.data_tables.push(dt.clone());
+        self.fill_data_table(sheet, &dt)
+    }
+
+    /// The data table whose results include a cell.
+    pub fn data_table_at(&self, sheet: u32, r: i32, c: i32) -> Option<DataTable> {
+        let n = self.sheet_name(sheet)?;
+        self.x.sheets.get(&n)?.data_tables.iter().find(|d| (d.range.0..=d.range.2).contains(&r) && (d.range.1..=d.range.3).contains(&c)).cloned()
+    }
+
+    pub(crate) fn fill_data_table(&mut self, sheet: u32, dt: &DataTable) -> Result<(), String> {
+        let (r1, c1, r2, c2) = dt.range;
+        let inputs: Vec<(i32, i32)> = [dt.row_input, dt.col_input].into_iter().flatten().collect();
+        let saved: Vec<String> = inputs.iter().map(|&(r, c)| self.model.get_cell_content(sheet, r, c).unwrap_or_default()).collect();
+        let mut out = vec![];
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                // Which input gets which value, and which formula is read.
+                let (sets, formula) = match (dt.row_input, dt.col_input) {
+                    (Some(ri), Some(ci)) => (vec![(ri, (r1 - 1, c)), (ci, (r, c1 - 1))], (r1 - 1, c1 - 1)),
+                    (Some(ri), None) => (vec![(ri, (r1 - 1, c))], (r, c1 - 1)),
+                    (None, Some(ci)) => (vec![(ci, (r, c1 - 1))], (r1 - 1, c)),
+                    _ => unreachable!(),
+                };
+                for (cell, from) in sets { let v = self.model.get_cell_content(sheet, from.0, from.1).unwrap_or_default(); self.model.set_user_input(sheet, cell.0, cell.1, &v)?; }
+                self.model.evaluate();
+                out.push(((r, c), self.model.get_model().get_cell_value_by_index(sheet, formula.0, formula.1).unwrap_or(CellValue::None)));
+            }
+        }
+        for (&(r, c), v) in inputs.iter().zip(&saved) { self.model.set_user_input(sheet, r, c, v)?; }
+        for ((r, c), v) in out {
+            let text = match v { CellValue::Number(n) => n.to_string(), CellValue::Boolean(b) => if b { "TRUE".into() } else { "FALSE".into() }, CellValue::String(s) => s, CellValue::None => String::new() };
+            if self.model.get_cell_content(sheet, r, c).unwrap_or_default() != text { self.model.set_user_input(sheet, r, c, &text)?; }
+        }
+        self.model.evaluate();
+        Ok(())
+    }
+
+    pub fn has_data_tables(&self) -> bool { self.x.sheets.values().any(|s| !s.data_tables.is_empty()) }
+
+    /// Recompute every 模拟运算表 (after edits in 自动 mode, or on F9).
+    pub fn refresh_data_tables(&mut self) -> Result<(), String> {
+        for (i, name) in self.sheet_names().into_iter().enumerate() {
+            let tables = self.x.sheets.get(&name).map(|s| s.data_tables.clone()).unwrap_or_default();
+            for dt in tables { self.fill_data_table(i as u32, &dt)?; }
+        }
+        Ok(())
+    }
+
+    /// Clearing a data table's results removes it.
+    pub fn drop_data_tables_in(&mut self, sheet: u32, area: Rect) {
+        let Some(n) = self.sheet_name(sheet) else { return };
+        if let Some(s) = self.x.sheets.get_mut(&n) { s.data_tables.retain(|d| !(area.0 <= d.range.0 && area.1 <= d.range.1 && area.2 >= d.range.2 && area.3 >= d.range.3)); }
+    }
+}
+
+/// Rows / columns inserted (n > 0) or deleted at `at`: tables move with
+/// their cells; one that loses cells or an input goes (its values stay).
+pub(crate) fn shift(list: &mut Vec<DataTable>, rows: bool, at: i32, n: i32) {
+    let gone = |x: i32| n < 0 && x >= at && x < at - n;
+    let mv = |x: i32| if x >= at { x + n } else { x };
+    list.retain(|d| {
+        let (a, b) = if rows { (d.range.0 - 1, d.range.2) } else { (d.range.1 - 1, d.range.3) };
+        let pick = |p: (i32, i32)| if rows { p.0 } else { p.1 };
+        !((a..=b).any(gone) || [d.row_input, d.col_input].into_iter().flatten().any(|p| gone(pick(p))) || (n > 0 && at > a && at <= b))
+    });
+    for d in list.iter_mut() {
+        if rows { d.range.0 = mv(d.range.0); d.range.2 = mv(d.range.2); } else { d.range.1 = mv(d.range.1); d.range.3 = mv(d.range.3); }
+        for p in [&mut d.row_input, &mut d.col_input].into_iter().flatten() { if rows { p.0 = mv(p.0) } else { p.1 = mv(p.1) } }
+    }
+}
+
+/// `<f t="dataTable">`s of a sheet: (anchor cell, table).
+pub(crate) fn read_sheet(xml: &str) -> Vec<DataTable> {
+    let mut out = vec![];
+    let mut from = 0;
+    while let Some(i) = xml[from..].find("t=\"dataTable\"").map(|i| from + i) {
+        from = i + 1;
+        let Some(f) = xml[..i].rfind("<f ") else { continue };
+        let tag = &xml[f..f + xml[f..].find('>').unwrap_or(0)];
+        let attr = |k: &str| tag.find(&format!(" {k}=\"")).map(|p| { let s = &tag[p + k.len() + 3..]; s[..s.find('"').unwrap_or(0)].to_string() });
+        let Some(range) = attr("ref").and_then(|r| crate::autofilter::ref_range(&r).or_else(|| crate::autofilter::cell_ref(&r).map(|(a, b)| (a, b, a, b)))) else { continue };
+        let (r1, r2) = (attr("r1").and_then(|r| crate::autofilter::cell_ref(&r)), attr("r2").and_then(|r| crate::autofilter::cell_ref(&r)));
+        let flag = |k: &str| attr(k).is_some_and(|v| v == "1" || v == "true");
+        let dt = if flag("dt2D") { DataTable { range, row_input: r1, col_input: r2 } } else if flag("dtr") { DataTable { range, row_input: r1, col_input: None } } else { DataTable { range, row_input: None, col_input: r1 } };
+        out.push(dt);
+    }
+    out
+}
+
+/// IronCalc refuses `<f t="dataTable">`: drop them (the cached values stay).
+pub(crate) fn strip(xml: &str) -> Option<String> {
+    if !xml.contains("t=\"dataTable\"") { return None }
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(i) = rest.find("t=\"dataTable\"") {
+        let f = rest[..i].rfind("<f ").unwrap_or(i);
+        out.push_str(&rest[..f]);
+        let after = &rest[f..];
+        let close = after.find('>').unwrap_or(after.len() - 1);
+        rest = if after[..close].ends_with('/') { &after[close + 1..] } else { after.find("</f>").map_or(&after[close + 1..], |e| &after[e + 4..]) };
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Writing them back: on the anchor (top-left result) cell.
+pub(crate) fn apply(pkg: &mut pureoffice_opc::Package, wb: &Workbook) {
+    let Some(main) = pkg.main_part() else { return };
+    for (name, part) in crate::preserve::sheet_parts(pkg, &main) {
+        let Some(tables) = wb.x.sheets.get(&name).map(|s| s.data_tables.clone()).filter(|t| !t.is_empty()) else { continue };
+        let Some(mut xml) = pkg.text(&part) else { continue };
+        for dt in tables {
+            let (r1, c1, r2, c2) = dt.range;
+            let mut f = format!("<f t=\"dataTable\" ref=\"{}:{}\"", cell_name((r1, c1)), cell_name((r2, c2)));
+            match (dt.row_input, dt.col_input) {
+                (Some(a), Some(b)) => f += &format!(" dt2D=\"1\" dtr=\"1\" r1=\"{}\" r2=\"{}\"", cell_name(a), cell_name(b)),
+                (Some(a), None) => f += &format!(" dt2D=\"0\" dtr=\"1\" r1=\"{}\"", cell_name(a)),
+                (None, Some(b)) => f += &format!(" dt2D=\"0\" dtr=\"0\" r1=\"{}\"", cell_name(b)),
+                _ => continue,
+            }
+            f += "/>";
+            let key = format!("<c r=\"{}\"", cell_name((r1, c1)));
+            let Some(i) = xml.find(&key) else { continue };
+            let end = i + xml[i..].find('>').unwrap_or(0);
+            if xml[..end].ends_with('/') { xml.replace_range(end - 1..end + 1, &format!(">{f}</c>")); }
+            else { xml.insert_str(end + 1, &f); }
+        }
+        pkg.put(&part, xml, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pureoffice_opc::{FileKind, Package};
+
+    fn rows(wb: &mut Workbook, rows: &[&[&str]]) {
+        for (r, row) in rows.iter().enumerate() { for (c, v) in row.iter().enumerate() { if !v.is_empty() { wb.model.set_user_input(0, r as i32 + 1, c as i32 + 1, v).unwrap(); } } }
+        wb.model.evaluate();
+    }
+
+    #[test]
+    fn criteria_operators_and_wildcards() {
+        assert!(matches(">10", Some(11.), "11") && !matches(">10", Some(10.), "10") && matches(">=10", Some(10.), "10"));
+        assert!(matches("东", None, "东部") && !matches("=东", None, "东部") && matches("=东*", None, "东部") && matches("<>西", None, "东"));
+        assert!(matches("=", None, "") && !matches("<>", None, "") && matches("5", Some(5.), "5") && matches("a?c", None, "abcd"));
+        assert!(!matches(">b", Some(3.), "3") && matches("<m", None, "apple"));
+    }
+
+    #[test]
+    fn advanced_filter_in_place_copy_and_unique() {
+        let mut wb = Workbook::new("adv");
+        rows(&mut wb, &[&["地区", "金额"], &["东", "10"], &["西", "20"], &["东", "30"], &["北", "5"], &["东", "10"], &[], &["地区", "金额"], &["东", ">15"], &["北", ""]]);
+        // (东 and >15) or 北.
+        assert_eq!(wb.advanced_filter(0, (1, 1, 6, 2), (0, (8, 1, 10, 2)), None, false).unwrap(), 2);
+        let hidden: Vec<i32> = (2..=6).filter(|&r| wb.model.get_model().is_row_hidden(0, r).unwrap()).collect();
+        assert_eq!(hidden, [2, 3, 6]);
+        assert!(wb.clear_advanced_filter(0).unwrap());
+        assert!((2..=6).all(|r| !wb.model.get_model().is_row_hidden(0, r).unwrap()));
+        // Copy 不重复记录 of 东 elsewhere.
+        wb.model.set_user_input(0, 10, 1, "").unwrap();
+        wb.model.set_user_input(0, 9, 2, "").unwrap();
+        assert_eq!(wb.advanced_filter(0, (1, 1, 6, 2), (0, (8, 1, 9, 2)), Some((0, 1, 5)), true).unwrap(), 2);
+        let got: Vec<String> = (1..=4).map(|r| format!("{}{}", wb.model.get_formatted_cell_value(0, r, 5).unwrap(), wb.model.get_formatted_cell_value(0, r, 6).unwrap())).collect();
+        assert_eq!(got, ["地区金额", "东10", "东30", ""]);
+        assert!(wb.advanced_filter(0, (1, 1, 6, 2), (0, (8, 1, 9, 2)), Some((0, 3, 2)), false).is_err());
+        wb.model.set_user_input(0, 8, 1, "城市").unwrap();
+        assert!(wb.advanced_filter(0, (1, 1, 6, 2), (0, (8, 1, 9, 2)), None, false).is_err());
+    }
+
+    #[test]
+    fn goal_seek_finds_the_input() {
+        let mut wb = Workbook::new("seek");
+        rows(&mut wb, &[&["100", "=A1*1.08+5"], &["3", "=A2^2"]]);
+        let x = wb.goal_seek(0, (1, 2), 221., (1, 1)).unwrap();
+        assert!((x - 200.).abs() < 1e-6, "{x}");
+        assert!((wb.number_at(0, 1, 2).unwrap() - 221.).abs() < 1e-6);
+        let y = wb.goal_seek(0, (2, 2), 2., (2, 1)).unwrap();
+        assert!((y.abs() - 2f64.sqrt()).abs() < 1e-6, "{y}");
+        assert!(wb.goal_seek(0, (2, 2), -4., (2, 1)).is_err());
+        assert!((wb.model.get_cell_content(0, 2, 1).unwrap().parse::<f64>().unwrap() - y).abs() < 1e-9, "the old value comes back");
+        assert!(wb.goal_seek(0, (1, 1), 1., (1, 2)).is_err());
+    }
+
+    #[test]
+    fn data_tables_fill_refresh_and_round_trip() {
+        let mut wb = Workbook::new("dt");
+        // Rate in A1, amount in A2, formula =A1*A2; a column table and a 2-D table.
+        rows(&mut wb, &[&["0.1", "1000"], &["", ""], &["", "=A1*B1"], &["0.05", ""], &["0.2", ""], &[], &["=A1*B1", "100", "200"], &["0.5", "", ""], &["2", "", ""]]);
+        wb.create_data_table(0, (3, 1, 5, 2), None, Some((1, 1))).unwrap();
+        assert_eq!((wb.model.get_formatted_cell_value(0, 4, 2).unwrap(), wb.model.get_formatted_cell_value(0, 5, 2).unwrap()), ("50".into(), "200".into()));
+        assert_eq!(wb.model.get_cell_content(0, 1, 1).unwrap(), "0.1");
+        wb.create_data_table(0, (7, 1, 9, 3), Some((1, 2)), Some((1, 1))).unwrap();
+        assert_eq!((8..=9).flat_map(|r| (2..=3).map(move |c| (r, c))).map(|(r, c)| wb.model.get_formatted_cell_value(0, r, c).unwrap()).collect::<Vec<_>>(), ["50", "100", "200", "400"]);
+        assert!(wb.data_table_at(0, 9, 3).is_some() && wb.data_table_at(0, 7, 1).is_none());
+        assert!(wb.create_data_table(0, (3, 1, 5, 2), None, Some((1, 1))).is_err());
+        // Inputs change: refresh.
+        wb.model.set_user_input(0, 1, 2, "10").unwrap();
+        wb.refresh_data_tables().unwrap();
+        assert_eq!(wb.model.get_formatted_cell_value(0, 4, 2).unwrap(), "0.5");
+        let bytes = wb.save(FileKind::Xlsx).unwrap();
+        let xml = Package::read(&bytes).unwrap().text("xl/worksheets/sheet1.xml").unwrap();
+        assert!(xml.contains("<f t=\"dataTable\" ref=\"B4:B5\" dt2D=\"0\" dtr=\"0\" r1=\"A1\"/>"), "{xml}");
+        assert!(xml.contains("<f t=\"dataTable\" ref=\"B8:C9\" dt2D=\"1\" dtr=\"1\" r1=\"B1\" r2=\"A1\"/>"));
+        let mut back = Workbook::open(&bytes, FileKind::Xlsx, "dt").unwrap();
+        assert_eq!(back.x.sheets.get("Sheet1").unwrap().data_tables, wb.x.sheets.get("Sheet1").unwrap().data_tables);
+        assert_eq!((back.model.get_formatted_cell_value(0, 5, 2).unwrap(), back.model.get_formatted_cell_value(0, 9, 3).unwrap()), ("2".into(), "400".into()));
+        back.model.set_user_input(0, 1, 2, "1").unwrap();
+        back.refresh_data_tables().unwrap();
+        assert_eq!(back.model.get_formatted_cell_value(0, 5, 2).unwrap(), "0.2");
+        assert!(back.compatibility_report(FileKind::Xls).issues.iter().any(|i| i.code == "sheet.data-table"));
+        // Rows inserted above move both tables and their inputs; inside one, it goes.
+        let mut list = back.x.sheets.get("Sheet1").unwrap().data_tables.clone();
+        shift(&mut list, true, 1, 2);
+        assert_eq!(list[0], DataTable { range: (6, 2, 7, 2), row_input: None, col_input: Some((3, 1)) });
+        shift(&mut list, true, 7, 1);
+        assert_eq!(list.len(), 1);
+    }
+}

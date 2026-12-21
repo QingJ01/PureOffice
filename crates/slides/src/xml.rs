@@ -107,3 +107,14 @@ fn start(e: &quick_xml::events::BytesStart, at: usize) -> El {
 }
 
 pub use pureoffice_opc::esc;
+
+/// `e` written back as XML (attributes and text escaped).
+pub fn to_string(e: &El) -> String {
+    let mut s = format!("<{}", e.name);
+    for (k, v) in &e.attrs { s.push_str(&format!(" {k}=\"{}\"", esc(v))); }
+    if e.kids.is_empty() && e.text.is_empty() { s.push_str("/>"); return s; }
+    s.push('>');s.push_str(&esc(&e.text));
+    for k in &e.kids { s.push_str(&to_string(k)); }
+    s.push_str(&format!("</{}>", e.name));
+    s
+}

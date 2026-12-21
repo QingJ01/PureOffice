@@ -82,6 +82,7 @@ pub fn kind_icon(k: &BlockKind) -> &'static str {
         BlockKind::Section { .. } => "columns-2",
         BlockKind::Image { .. } => "image",
         BlockKind::TextBox(_) => "text_box_settings",
+        BlockKind::Chart(_) => "chart_multiple",
         BlockKind::Table(_) => "table",
         BlockKind::Grid | BlockKind::Column { .. } => "columns-2",
         BlockKind::Raw { .. } => "file-text",

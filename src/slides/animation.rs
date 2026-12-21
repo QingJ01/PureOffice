@@ -39,7 +39,8 @@ fn sync_selection(ui:&mut Ui,current:usize,part:&str,effects:&[Animation])->Sele
     else {ui.selected_model=Some(selected.clone());SelectionSync::Refresh(field_values(selected))}
 }
 pub(super) fn effect_name(e:Effect,exit:bool)->&'static str {
-    match (e,exit) {(Effect::Appear,false)=>"出现 / Appear",(Effect::Appear,true)=>"消失 / Disappear",(Effect::Fade,false)=>"淡入 / Fade in",(Effect::Fade,true)=>"淡出 / Fade out",(Effect::Fly,false)=>"飞入 / Fly in",(Effect::Fly,true)=>"飞出 / Fly out",(Effect::Wipe,false)=>"擦入 / Wipe in",(Effect::Wipe,true)=>"擦出 / Wipe out",(Effect::Zoom,false)=>"缩放进入 / Zoom in",(Effect::Zoom,true)=>"缩放退出 / Zoom out"}
+    match (e,exit) {(Effect::Appear,false)=>"出现 / Appear",(Effect::Appear,true)=>"消失 / Disappear",(Effect::Fade,false)=>"淡入 / Fade in",(Effect::Fade,true)=>"淡出 / Fade out",(Effect::Fly,false)=>"飞入 / Fly in",(Effect::Fly,true)=>"飞出 / Fly out",(Effect::Wipe,false)=>"擦入 / Wipe in",(Effect::Wipe,true)=>"擦出 / Wipe out",(Effect::Zoom,false)=>"缩放进入 / Zoom in",(Effect::Zoom,true)=>"缩小退出 / Shrink out",
+        (Effect::Pulse,_)=>"脉冲 / Pulse",(Effect::Grow,_)=>"放大/缩小 / Grow/Shrink",(Effect::Spin,_)=>"陀螺旋 / Spin",(Effect::Transparency,_)=>"透明 / Transparency",(Effect::Color,_)=>"填充颜色 / Fill color",(Effect::Path,_)=>"动作路径 / Motion path"}
 }
 fn milliseconds(s:&str)->Option<u32> {s.trim().parse::<f64>().ok().filter(|v|v.is_finite()&&(0. ..=60.).contains(v)).map(|v|(v*1000.).round() as u32)}
 fn commit(p:&mut Presentation,undo:&mut Vec<Presentation>,redo:&mut Vec<Presentation>,slide:usize,effects:Vec<Animation>)->Result<bool,String> {
@@ -65,8 +66,20 @@ impl SlidesView {
     pub fn add_animation(&mut self,effect:Effect,exit:bool,window:&mut Window,cx:&mut Context<Self>) {
         self.end_edit(window,cx);if self.editing||!self.animation_editable() {return;}
         let Some(id)=self.selected.and_then(|i|self.active_shape(i)).map(|s|s.id) else {return;};
-        let mut effects=self.pres.slides[self.current].animations.effects.clone();effects.push(Animation::new(id,effect,exit));let i=effects.len()-1;
+        let a=if effect==Effect::Path {Animation::motion(id,3)}else{Animation::new(id,effect,exit)};self.push_animation(a,cx);
+    }
+    /// 动作路径 preset `i` on the selected shape.
+    pub fn add_motion(&mut self,i:usize,window:&mut Window,cx:&mut Context<Self>) {
+        self.end_edit(window,cx);if self.editing||!self.animation_editable() {return;}
+        let Some(id)=self.selected.and_then(|i|self.active_shape(i)).map(|s|s.id) else {return;};self.push_animation(Animation::motion(id,i),cx);
+    }
+    pub(super) fn push_animation(&mut self,a:Animation,cx:&mut Context<Self>) {
+        let mut effects=self.pres.slides[self.current].animations.effects.clone();effects.push(a);let i=effects.len()-1;
         if self.put_animations(effects,cx) {self.animation.pane=true;self.pick_animation(i,cx);}
+    }
+    /// The selected animation becomes `effect`, keeping its target, trigger and timing.
+    pub fn set_animation_effect(&mut self,effect:Effect,exit:bool,cx:&mut Context<Self>) {
+        self.change_animation(|a| {if a.effect==effect&&a.exit==exit {return;}let mut n=if effect==Effect::Path {Animation::motion(a.shape,3)}else{Animation::new(a.shape,effect,exit)};n.trigger=a.trigger;n.delay_ms=a.delay_ms;if effect.lasting()==a.effect.lasting() {n.duration_ms=a.duration_ms;}*a=n;},cx);
     }
     pub fn change_animation(&mut self,f:impl FnOnce(&mut Animation),cx:&mut Context<Self>) {
         if !self.animation_editable() {return;}let Some(i)=self.animation_index() else {return;};

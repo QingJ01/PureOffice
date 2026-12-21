@@ -18,8 +18,8 @@ devtools = []
 
 # `pureoffice_core` is the GPUI-free document engine; plain `cargo test` covers both.
 [workspace]
-members = ["crates/core", "crates/opc", "crates/sheet", "crates/pdf", "crates/slides"]
-default-members = [".", "crates/core", "crates/opc", "crates/sheet", "crates/pdf", "crates/slides"]
+members = ["crates/core", "crates/opc", "crates/sheet", "crates/pdf", "crates/slides", "crates/spell"]
+default-members = [".", "crates/core", "crates/opc", "crates/sheet", "crates/pdf", "crates/slides", "crates/spell"]
 exclude = ["vendor/ironcalc_base"]
 
 [dependencies]
@@ -28,6 +28,7 @@ pureoffice_opc = { path = "crates/opc" }
 pureoffice_sheet = { path = "crates/sheet" }
 pureoffice_pdf = { path = "crates/pdf" }
 pureoffice_slides = { path = "crates/slides" }
+pureoffice_spell = { path = "crates/spell" }
 anyhow = "1.0.104"
 async-lock = "3.4"
 dirs = "7.0.0"
@@ -57,6 +58,8 @@ gpui = { version = "0.2.2", features = ["test-support"] }
 core-graphics = "0.24"
 core-foundation = "=0.10.0"
 objc = "0.2"
+# Video frames for `gpui::surface` (放映 plays embedded clips); GPUI's own copy.
+core-video = "0.4.3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-registry = "0.5"

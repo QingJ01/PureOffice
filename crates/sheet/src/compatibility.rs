@@ -31,6 +31,7 @@ impl Workbook {
         if kind==Xls&&(0..self.sheet_names().len() as u32).any(|s|self.tab_color(s).is_some()) {
             r.add("sheet.tab-color","XLS 不保存工作表标签颜色","XLS does not keep sheet tab colors",false);
         }
+        crate::ext::compat(self,kind,&mut r);
         if !matches!(kind,Xls|Csv|Tsv) {return r;}
         let names=self.sheet_names();
         let defined=if kind==Xls {crate::xls_names::plan(self)} else {Default::default()};let name_indexes=defined.indexes();

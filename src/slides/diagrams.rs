@@ -87,7 +87,8 @@ impl SlidesView {
             self.checkpoint();if let Some(s)=self.shape_mut(){s.chart=Some(candidate);s.chart_has_explicit_axes=axes;s.dirty=true;}self.changed(cx);
             return;
         }
-        let series=if kind==ChartKind::Combo {vec![
+        // The classic four keep their one-series example; stacks, areas, rings and the rest need two to show.
+        let series=if !matches!(kind,ChartKind::Column|ChartKind::Bar|ChartKind::Line|ChartKind::Pie) {vec![
             Series{name:"销售额".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None,plot:None},
             Series{name:"利润".into(),values:vec![Some(3.),Some(7.),Some(5.)],category_formula:None,value_formula:None,plot:None},
         ]}else{vec![Series { name:"销售额".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None,plot:None }]};
@@ -99,7 +100,7 @@ impl SlidesView {
     pub fn cycle_chart_colors(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         self.end_edit(window,cx); if self.editing { return; }
         let Some((chart,target_id))=self.shape_mut().and_then(|shape|shape.chart.as_ref().map(|chart|(chart.clone(),shape.id))) else { return };
-        let n=if chart.kind==ChartKind::Pie { chart.categories.len() } else { chart.series.len() };
+        let n=if chart.kind.point_colors() { chart.categories.len() } else { chart.series.len() };
         let current=crate::charts::PALETTES.iter().position(|p|(0..n).all(|i|chart.colors.get(i).copied().flatten()==Some(p[i%p.len()]))).unwrap_or(0);
         let palette=crate::charts::PALETTES[(current+1)%crate::charts::PALETTES.len()];
         let mut candidate=chart.clone();candidate.colors=(0..n).map(|i|Some(palette[i%palette.len()])).collect();

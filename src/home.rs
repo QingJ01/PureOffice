@@ -73,7 +73,7 @@ fn thumb_blocks(blocks: &[crate::model::Block], budget: &mut usize, depth: usize
                 let nr = t.rows.len().min(6); let nc = t.col_widths.len().min(6);
                 let rows = t.rows.iter().take(nr).enumerate().map(|(r, row)| row.iter().take(nc).enumerate().map(|(c, cell)| {
                     crate::model::TableCell { blocks: thumb_blocks(&cell.blocks, budget, depth + 1, numbers, eqnos), bg: cell.bg.clone(), border: cell.border.clone(), valign: cell.valign.clone(),
-                        colspan: cell.colspan.min((nc - c) as u32), rowspan: cell.rowspan.min((nr - r) as u32) }
+                        colspan: cell.colspan.min((nc - c) as u32), rowspan: cell.rowspan.min((nr - r) as u32), vertical: cell.vertical }
                 }).collect()).collect();
                 BlockKind::Table(crate::model::Table { column_grid: None, column_revisions: vec![None; t.ncols().min(nc)], col_widths: t.col_widths.iter().take(nc).copied().collect(), col_aligns: t.col_aligns.iter().take(nc).copied().collect(), header_rows: t.header_rows.min(nr), header_col: t.header_col, row_revisions: t.row_revisions.iter().take(nr).cloned().collect(), rows })
             }

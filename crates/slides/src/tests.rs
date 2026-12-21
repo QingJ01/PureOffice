@@ -552,12 +552,25 @@ fn presentation_snapshot_restores_parts_order_and_size_after_save() {
 }
 
 #[test]
+fn new_chart_kinds_survive_pptx_round_trips() {
+    for kind in [ChartKind::StackedColumn,ChartKind::PercentBar,ChartKind::StackedArea,ChartKind::Scatter,ChartKind::Doughnut,ChartKind::Radar] {
+        let mut chart=sample_chart();chart.categories=vec!["1".into(),"3".into()];chart.set_kind(kind).unwrap();
+        let mut p=Presentation::new();let id=p.add_chart(0,chart.clone()).unwrap();
+        let reopened=Presentation::open(&p.save().unwrap()).unwrap();
+        let shape=reopened.slides[0].shapes.iter().find(|s|s.id==id).unwrap();
+        assert_eq!(shape.kind,Kind::Chart,"{kind:?}");assert_eq!(shape.chart.as_ref(),Some(&chart),"{kind:?}");
+        let again=Presentation::open(&reopened.clone().save().unwrap()).unwrap();
+        assert_eq!(again.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref(),Some(&chart),"{kind:?} twice");
+    }
+}
+
+#[test]
 fn unsupported_and_mixed_chart_frames_remain_other_and_verbatim() {
     let mut p = Presentation::new();
     let id = p.add_chart(0, sample_chart()).unwrap();
     let mut pkg = Package::read(&p.save().unwrap()).unwrap();
     let part = p.slides[0].shapes.iter().find(|s| s.id == id).unwrap().chart_part.as_ref().unwrap();
-    pkg.put(part, sample_chart().to_xml().replace("lineChart", "doughnutChart"), None);
+    pkg.put(part, sample_chart().to_xml().replace("lineChart", "bubbleChart"), None);
     let mut reopened = Presentation::open(&pkg.write()).unwrap();
     assert_eq!(reopened.slides[0].shapes.iter().find(|s| s.id == id).unwrap().kind, Kind::Other);
     let original_part = reopened.pkg.get(part).unwrap().to_vec();
@@ -832,7 +845,7 @@ fn run_and_paragraph_formatting_round_trips() {
         ],
         anchor: crate::Anchor::Top,
         scale: 1.,
-        color: 0,
+        color: 0, ..Default::default()
     });
     p.slides[0].shapes.push(s);
     p.slides[0].dirty = true;
@@ -851,7 +864,7 @@ fn run_and_paragraph_formatting_round_trips() {
 fn legacy_ppt_reports_text_formatting_it_cannot_keep() {
     let mut p = Presentation::new();
     let mut s = Shape::new(71, "文本", "rect", (0, 0, 1_000_000, 500_000));
-    s.text = Some(TextBody { paras: vec![Para { runs: vec![Run { text: "x".into(), strike: true, ..Default::default() }], line_spacing: Some(2.), def_size: 18., ..Default::default() }], anchor: crate::Anchor::Top, scale: 1., color: 0 });
+    s.text = Some(TextBody { paras: vec![Para { runs: vec![Run { text: "x".into(), strike: true, ..Default::default() }], line_spacing: Some(2.), def_size: 18., ..Default::default() }], anchor: crate::Anchor::Top, scale: 1., color: 0, ..Default::default() });
     p.slides[0].shapes.push(s);
     let report = p.compatibility_report(pureoffice_opc::FileKind::Ppt);
     let text = format!("{report:?}");
@@ -980,7 +993,7 @@ fn loop_show_round_trips() {
 #[test]
 fn numbered_markers_count_runs_at_a_level() {
     let para = |level: u8, numbered: bool| Para { bullet: true, numbered, level, def_size: 18., ..Default::default() };
-    let t = TextBody { paras: vec![para(0, true), para(1, true), para(0, true), para(0, false), para(0, true)], anchor: crate::Anchor::Top, scale: 1., color: 0 };
+    let t = TextBody { paras: vec![para(0, true), para(1, true), para(0, true), para(0, false), para(0, true)], anchor: crate::Anchor::Top, scale: 1., color: 0, ..Default::default() };
     let marks: Vec<_> = (0..5).map(|i| t.marker(i).unwrap()).collect();
     assert_eq!(marks, ["1.", "1.", "2.", "•", "1."]);
 }
@@ -1170,7 +1183,7 @@ fn write_demo_deck() {
             paras: vec![Para { runs: vec![Run { text: label.into(), size: Some(54.), color: Some(0xFFFFFF), bold: true, ..Default::default() }], align: crate::Align::Center, def_size: 54., ..Default::default() }],
             anchor: crate::Anchor::Middle,
             scale: 1.,
-            color: 0xFFFFFF,
+            color: 0xFFFFFF, ..Default::default()
         });
         p.slides[ix].shapes.push(r);
         p.slides[ix].dirty = true;
@@ -1691,4 +1704,28 @@ fn restoring_original_gradient_after_an_edited_save_round_trips(){
     let mut edited=imported.clone();edited.stops[0].0=0x00FF00;
     for grad in [edited,imported.clone()]{let shape=p.slides[0].shapes.iter_mut().find(|s|s.id==100).unwrap();shape.fill_grad=Some(grad);shape.dirty=true;shape.restyled=true;p.slides[0].dirty=true;p.save().unwrap();}
     let reopened=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(reopened.slides[0].shapes.iter().find(|s|s.id==100).unwrap().fill_grad.as_ref(),Some(&imported));
+}
+
+#[test]
+fn selection_pane_names_hidden_objects_and_order_round_trip() {
+    let mut p = Presentation::new();
+    let mut a = Shape::new(5, "Box", "rect", (0, 0, 914400, 914400));a.hidden = true;
+    p.slides[0].shapes = vec![a, Shape::new(6, "Oval", "ellipse", (0, 0, 914400, 914400))];p.slides[0].dirty = true;
+    let mut back = Presentation::open(&p.save().unwrap()).unwrap();
+    let ss = &back.slides[0].shapes;
+    assert_eq!(ss.iter().map(|s| (s.id, s.name.as_str(), s.hidden)).collect::<Vec<_>>(), vec![(5, "Box", true), (6, "Oval", false)]);
+    // Read shapes keep their own XML: only the name and 隐藏 of cNvPr change.
+    let sl = &mut back.slides[0];
+    sl.shapes[0].hidden = false;sl.shapes[0].name = "标题 \"A\" & B".into();sl.shapes[0].dirty = true;
+    sl.shapes[1].hidden = true;sl.shapes[1].dirty = true;
+    sl.shapes.swap(0, 1);sl.dirty = true;
+    let again = Presentation::open(&back.save().unwrap()).unwrap();
+    assert_eq!(again.slides[0].shapes.iter().map(|s| (s.id, s.name.as_str(), s.hidden)).collect::<Vec<_>>(), vec![(6, "Oval", true), (5, "标题 \"A\" & B", false)]);
+    assert!(again.compatibility_report(FileKind::Ppt).issues.iter().any(|i| i.en.contains("hidden objects")));
+    // Other cNvPr attributes and children are kept.
+    let mut s = Shape::from_xml(7, "Old", r#"<p:sp><p:nvSpPr><p:cNvPr id="7" name="Old" descr="alt &quot;t&quot; &gt; x"><a:hlinkClick r:id="rId3"/></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp>"#);
+    s.name = "New".into();s.hidden = true;s.dirty = true;s.action = Some(crate::action::Action::Other);
+    let xml = shape_xml(&s);
+    assert!(xml.contains(r#"<p:cNvPr id="7" name="New" descr="alt &quot;t&quot; &gt; x" hidden="1"><a:hlinkClick r:id="rId3"/></p:cNvPr>"#), "{xml}");
+    s.hidden = false;assert!(shape_xml(&s).contains(r#"<p:cNvPr id="7" name="New" descr="alt &quot;t&quot; &gt; x">"#));
 }

@@ -121,7 +121,7 @@ pub fn parse(xml: &str) -> Result<Document> {
                 && !matches!(name, "markdown-source" | "whiteboard" | "sheet" | "task" | "chat_card" | "bookmark" | "html5-block" | "okr")
                 && (name != "figure" || figure_source(element).is_some());
             if !known && !matches!(name,
-                "document" | "doc" | "fragment" | "title" | "comments" | "comment" | "tracking" | "page-break"
+                "document" | "doc" | "fragment" | "title" | "comments" | "comment" | "tracking" | "styles" | "page-break"
                 | "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" | "colgroup" | "col"
                 | "br" | "b" | "strong" | "em" | "i" | "u" | "del" | "s" | "code" | "a" | "span" | "button"
             ) { continue; }
@@ -166,6 +166,13 @@ pub fn parse(xml: &str) -> Result<Document> {
             if let Some(author) = e.attr("author") {
                 doc.tracking.author = author.to_string();
             }
+            continue;
+        }
+        // <styles defs="[…]"/>: 样式 definitions as JSON.
+        if let Node::El(e) = n
+            && e.name == "styles"
+        {
+            doc.styles = serde_json::from_str(e.attr("defs").unwrap_or("[]")).map_err(|_| anyhow!("invalid style definitions"))?;
             continue;
         }
         // <comments><comment id="…" author="…" date="…" resolved="true">…</comment></comments>
@@ -338,7 +345,7 @@ fn is_block_tag(name: &str) -> bool {
             | "checkbox" | "blockquote" | "hr" | "pre" | "img" | "table" | "grid" | "column"
             | "callout" | "whiteboard" | "source" | "figure" | "sheet" | "task" | "chat_card"
             | "bookmark" | "html5-block" | "okr" | "sub-page-list" | "countdown" | "section"
-            | "text-box"
+            | "text-box" | "chart" | "index"
     )
 }
 
@@ -460,6 +467,8 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
                 },
                 title_page: e.attr("title-page") == Some("true"),
                 even_odd: e.attr("even-odd") == Some("true"),
+                columns: e.attr("columns").map(serde_json::from_str::<crate::page::Columns>).transpose().map_err(|_| anyhow!("invalid section columns"))?.filter(|c| c.count > 1),
+                borders: e.attr("page-borders").map(serde_json::from_str).transpose().map_err(|_| anyhow!("invalid page borders"))?,
                 ..Default::default()
             };
             setup.custom_paper_mm = match (e.attr("paper-width-mm"), e.attr("paper-height-mm")) {
@@ -605,6 +614,8 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
                 stroke: e.attr("stroke").map(|s| ColorName(s.into())),
                 stroke_w: e.attr("stroke-width").and_then(parse_px).unwrap_or(1.),
                 wrap: wrap_of(e.attr("wrap")),
+                pos: (e.attr("pos-x").and_then(parse_px).unwrap_or(0.), e.attr("pos-y").and_then(parse_px).unwrap_or(0.)),
+                vertical: e.attr("text-direction") == Some("tb-rl"),
                 word_art: (e.attr("art-fill").is_some() || e.attr("art-style-present").is_some() || !warp_xml.is_empty() || !opaque_effect_xml.is_empty() || !opaque_empty_effect_runs.is_empty() || emit_native_empty_effects).then(|| WordArt {
                     fill: ColorName(e.attr("art-fill").unwrap_or("blue").into()),
                     outline: e.attr("art-outline").map(|s| ColorName(s.into())),
@@ -626,6 +637,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
             };
             Block::new(BlockKind::TextBox(t), inline_text(&e.children)?)
         }
+        "chart" => Block::new(BlockKind::Chart(Box::new(parse_chart(e)?)), RichText::default()),
         "source" => Block::new(BlockKind::File(file_of(e, FileView::Card)), RichText::default()),
         "figure" if figure_source(e).is_some() => {
             let view = if e.attr("view-type").is_some_and(|v| v.eq_ignore_ascii_case("preview")) { FileView::Preview } else { FileView::Card };
@@ -649,6 +661,7 @@ fn parse_block(e: &Element, out: &mut Vec<Block>) -> Result<()> {
         block.align = Align::Center;
     }
     block.folded = e.attr("folded") == Some("true");
+    block.ext = e.attr("para-ext").map(serde_json::from_str::<crate::model::ParaExt>).transpose().map_err(|_| anyhow!("invalid paragraph extension"))?.filter(|x| *x != Default::default()).map(Box::new);
     block.bg = parse_bg(e, &block.kind);
     block.paragraph_mark = parse_tracked_attrs(e, "pmark");
     block.paragraph_format_revision = parse_paragraph_format_revision(e);
@@ -719,10 +732,19 @@ fn parse_li(li: &Element, ordered: bool) -> Result<Block> {
     b.align = parse_align(li);
     b.folded = li.attr("folded") == Some("true");
     b.bg = parse_bg(li, &b.kind);
-    b.para.absolute_line_spacing = parse_absolute_line_spacing(li)?;
+    b.para = Paragraph {
+        indent_first: li.attr("indent-first").and_then(parse_px).unwrap_or(0.),
+        indent_left: li.attr("indent-left").and_then(parse_px).unwrap_or(0.),
+        indent_right: li.attr("indent-right").and_then(parse_px).unwrap_or(0.),
+        line_spacing: li.attr("line-spacing").and_then(|v| v.parse().ok()).unwrap_or(0.),
+        absolute_line_spacing: parse_absolute_line_spacing(li)?,
+        space_before: li.attr("space-before").and_then(parse_px).unwrap_or(0.),
+        space_after: li.attr("space-after").and_then(parse_px).unwrap_or(0.),
+    };
     b.children = nested;
     b.paragraph_mark = parse_tracked_attrs(li, "pmark");
     b.paragraph_format_revision = parse_paragraph_format_revision(li);
+    b.ext = li.attr("para-ext").map(serde_json::from_str::<crate::model::ParaExt>).transpose().map_err(|_| anyhow!("invalid paragraph extension"))?.filter(|x| *x != Default::default()).map(Box::new);
     Ok(b)
 }
 
@@ -930,6 +952,7 @@ fn parse_table(e: &Element) -> Result<Table> {
                     valign: td.attr("vertical-align").map(str::to_string),
                     colspan: colspan as u32,
                     rowspan: rowspan as u32,
+                    vertical: td.attr("text-direction") == Some("tb-rl"),
                 };
                 c += colspan;
             }
@@ -937,7 +960,10 @@ fn parse_table(e: &Element) -> Result<Table> {
         kinds.push((*head, any && all_th, first_th));
     }
     header_rows = kinds.iter().take_while(|k| k.0).count();
-    if header_rows == 0 && kinds.first().is_some_and(|k| k.1) {
+    // A bare all-<th> first row is a header; inside an explicit <tbody> it is
+    // a 标题列 (a one-column table with header_col).
+    let tbody = e.children.iter().any(|n| matches!(n, Node::El(c) if c.name == "tbody"));
+    if header_rows == 0 && !tbody && kinds.first().is_some_and(|k| k.1) {
         header_rows = 1;
     }
     let body = &kinds[header_rows.min(kinds.len())..];
@@ -1275,6 +1301,7 @@ fn walk_inline(nodes: &[Node], marks: &Marks, out: &mut RichText) -> Result<()> 
                             m.format_revision = Some(crate::model::RunFormatRevision { metadata: parse_revision_metadata(e, "format"), previous: Box::new(previous) });
                         }
                         if let Some(value)=e.attr("wordart-effects") {m.word_art_effect_xml=Some(decode_xml_list(value,OpaqueWordArtKind::Effect)?);}
+                        if let Some(value) = e.attr("ext") { m.ext = Some(Box::new(serde_json::from_str(value).map_err(|_| anyhow!("invalid character extension"))?)).filter(|x| **x != crate::model::MarkExt::default()); }
                     }
                     // <comment id="c1">…</comment>: a 批注 anchor around text.
                     // Only `id` marks the run; the note body lives in the
@@ -1347,6 +1374,9 @@ pub fn serialize(doc: &Document) -> String {
         }
         s.push_str("</comments>\n");
     }
+    if !doc.styles.is_empty() {
+        s.push_str(&format!("<styles defs=\"{}\"/>\n", esc_attr(&serde_json::to_string(&doc.styles).unwrap())));
+    }
     write_blocks(&doc.blocks, &mut s, 0);
     s
 }
@@ -1404,6 +1434,8 @@ fn para_attr(b: &Block) -> String {
         out.push_str(&format!(" line-spacing=\"{}\"", fmt_num(p.line_spacing)));
     }
     if let Some(spacing) = p.absolute_line_spacing { out.push_str(&format!(" line-rule=\"{}\" line-twips=\"{}\"", spacing.rule(), spacing.twips())); }
+    // 样式 / 段落边框 / 制表位 / 首字下沉 ride as one JSON attribute.
+    if let Some(ext) = &b.ext { out.push_str(&format!(" para-ext=\"{}\"", esc_attr(&serde_json::to_string(ext).unwrap()))); }
     out
 }
 
@@ -1668,7 +1700,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             });
             s.push_str("/>\n");
         }
-        BlockKind::Table(t) => write_table(t, s, depth),
+        BlockKind::Table(t) => write_table(t, b.ext.as_deref(), s, depth),
         BlockKind::Grid => {
             s.push_str("<grid>\n");
             for col in &b.children {
@@ -1733,6 +1765,9 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             if setup.even_odd {
                 s.push_str(" even-odd=\"true\"");
             }
+            // 分栏 / 页面边框 ride as JSON like `source-hf-refs`.
+            if let Some(c) = &setup.columns { s.push_str(&format!(" columns=\"{}\"", esc_attr(&serde_json::to_string(c).unwrap()))); }
+            if let Some(b) = &setup.borders { s.push_str(&format!(" page-borders=\"{}\"", esc_attr(&serde_json::to_string(b).unwrap()))); }
             if !raw.is_empty() {
                 s.push_str(&format!(" sect=\"{}\"", esc_attr(raw)));
             }
@@ -1771,6 +1806,7 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             }
             s.push_str("</section>\n");
         }
+        BlockKind::Chart(c) => write_chart(c, &al, s),
         BlockKind::TextBox(t) => {
             // 文本框/形状 (task-35): body is one <p> of inline text; geometry
             // rides on the tag's attrs. `shape`/`wrap` mirror docx.
@@ -1793,6 +1829,9 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             if let Some(w) = t.wrap {
                 s.push_str(&format!(" wrap=\"{}\"", wrap_name(w)));
             }
+            if t.pos.0 != 0. { s.push_str(&format!(" pos-x=\"{}\"", fmt_num(t.pos.0))); }
+            if t.pos.1 != 0. { s.push_str(&format!(" pos-y=\"{}\"", fmt_num(t.pos.1))); }
+            if t.vertical { s.push_str(" text-direction=\"tb-rl\""); }
             if let Some(art) = &t.word_art {
                 s.push_str(&format!(" art-fill=\"{}\"", esc_attr(&art.fill.0)));
                 if let Some(c) = &art.outline {
@@ -1816,6 +1855,57 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
             s.push_str("</text-box>\n");
         }
     }
+}
+
+/// `<chart type width height title colors><category>…</category><series name
+/// values plot cat-ref val-ref/></chart>`: the shared chart model, readable.
+fn parse_chart(e: &Element) -> Result<crate::model::ChartBlock> {
+    use pureoffice_opc::chart::{Chart, Series, SeriesPlot};
+    let ty = e.attr("type").unwrap_or("column");
+    let Some(&(kind, _)) = CHART_TYPES.iter().find(|(_, n)| *n == ty) else { return Err(anyhow!("unknown chart type {ty}")) };
+    let text = |e: &Element| e.children.iter().map(|n| match n { Node::Text(t) => t.as_str(), _ => "" }).collect::<String>();
+    let mut chart = Chart { title: e.attr("title").unwrap_or("").into(), kind, categories: vec![], series: vec![], colors: e.attr("colors").map(|c| c.split(',').map(|v| u32::from_str_radix(v.trim_start_matches('#'), 16).ok()).collect()).unwrap_or_default() };
+    for n in &e.children {
+        let Node::El(c) = n else { continue };
+        match c.name.as_str() {
+            "category" => chart.categories.push(text(c)),
+            "series" => chart.series.push(Series {
+                name: c.attr("name").unwrap_or("").into(),
+                values: c.attr("values").unwrap_or("").split(',').filter(|_| !c.attr("values").unwrap_or("").is_empty()).map(|v| v.trim().parse::<f64>().ok().filter(|v| v.is_finite())).collect(),
+                category_formula: c.attr("cat-ref").map(String::from), value_formula: c.attr("val-ref").map(String::from),
+                plot: match c.attr("plot") { Some("column") => Some(SeriesPlot::Column), Some("line") => Some(SeriesPlot::Line), _ => None },
+            }),
+            _ => {}
+        }
+    }
+    chart.validate().map_err(|e| anyhow!("invalid chart: {e}"))?;
+    Ok(crate::model::ChartBlock { chart, w: e.attr("width").and_then(parse_px).unwrap_or(480.), h: e.attr("height").and_then(parse_px).unwrap_or(288.) })
+}
+
+/// `<chart type>` names of the shared chart kinds.
+const CHART_TYPES: [(pureoffice_opc::chart::ChartKind, &str); 15] = {
+    use pureoffice_opc::chart::ChartKind as K;
+    [(K::Column, "column"), (K::StackedColumn, "stacked-column"), (K::PercentColumn, "percent-column"), (K::Bar, "bar"), (K::StackedBar, "stacked-bar"), (K::PercentBar, "percent-bar"),
+     (K::Line, "line"), (K::Area, "area"), (K::StackedArea, "stacked-area"), (K::PercentArea, "percent-area"), (K::Pie, "pie"), (K::Doughnut, "doughnut"), (K::Scatter, "scatter"), (K::Radar, "radar"), (K::Combo, "combo")]
+};
+
+fn write_chart(c: &crate::model::ChartBlock, al: &str, s: &mut String) {
+    use pureoffice_opc::chart::SeriesPlot;
+    let kind = CHART_TYPES.iter().find(|(k, _)| *k == c.chart.kind).map_or("column", |(_, n)| n);
+    let attr = |v: &str| esc_attr(v).replace('\n', "&#10;");
+    write!(s, "<chart type=\"{kind}\" width=\"{}\" height=\"{}\" title=\"{}\"", fmt_num(c.w), fmt_num(c.h), attr(&c.chart.title)).unwrap();
+    if !c.chart.colors.is_empty() { write!(s, " colors=\"{}\"", c.chart.colors.iter().map(|c| c.map(|c| format!("#{c:06X}")).unwrap_or_default()).collect::<Vec<_>>().join(",")).unwrap(); }
+    s.push_str(al);
+    s.push('>');
+    for cat in &c.chart.categories { write!(s, "<category>{}</category>", esc(cat)).unwrap(); }
+    for ser in &c.chart.series {
+        write!(s, "<series name=\"{}\" values=\"{}\"", attr(&ser.name), ser.values.iter().map(|v| v.map(|v| v.to_string()).unwrap_or_default()).collect::<Vec<_>>().join(",")).unwrap();
+        if let Some(p) = ser.plot { write!(s, " plot=\"{}\"", if p == SeriesPlot::Line { "line" } else { "column" }).unwrap(); }
+        if let Some(f) = &ser.category_formula { write!(s, " cat-ref=\"{}\"", attr(f)).unwrap(); }
+        if let Some(f) = &ser.value_formula { write!(s, " val-ref=\"{}\"", attr(f)).unwrap(); }
+        s.push_str("/>");
+    }
+    s.push_str("</chart>\n");
 }
 
 /// `wrap` attr → `ImageWrap` (img + text-box share the values).
@@ -1855,8 +1945,9 @@ fn fmt_num(v: f32) -> String {
 
 fn fmt_art_size(v: f32) -> String { v.to_string() }
 
-fn write_table(t: &Table, s: &mut String, depth: usize) {
+fn write_table(t: &Table, ext: Option<&crate::model::ParaExt>, s: &mut String, depth: usize) {
     s.push_str("<table");
+    if let Some(ext) = ext { s.push_str(&format!(" para-ext=\"{}\"", esc_attr(&serde_json::to_string(ext).unwrap()))); }
     if let Some(grid) = &t.column_grid {
         s.push_str(&format!(" column-grid=\"{}\" column-revisions=\"{}\"", esc_attr(&serde_json::to_string(grid).unwrap()), esc_attr(&serde_json::to_string(&t.column_revisions).unwrap())));
     }
@@ -1893,6 +1984,7 @@ fn write_table(t: &Table, s: &mut String, depth: usize) {
                 if let Some(v) = &cell.valign {
                     s.push_str(&format!(" vertical-align=\"{}\"", esc_attr(v)));
                 }
+                if cell.vertical { s.push_str(" text-direction=\"tb-rl\""); }
                 if cell.colspan > 1 {
                     s.push_str(&format!(" colspan=\"{}\"", cell.colspan));
                 }
@@ -1936,7 +2028,7 @@ fn wrappers(m: &Marks) -> Vec<(String, &'static str)> {
     if let Some(id) = &m.comment {
         w.push((format!("<comment id=\"{}\">", esc_attr(id)), "</comment>"));
     }
-    if m.text_color.is_some() || m.bg_color.is_some() || m.size.is_some() || m.font.is_some() || m.color_hex.is_some() || m.vert.is_some() || m.tracked.is_some() || m.format_revision.is_some() || m.word_art_effect_xml.is_some() {
+    if m.text_color.is_some() || m.bg_color.is_some() || m.size.is_some() || m.font.is_some() || m.color_hex.is_some() || m.vert.is_some() || m.tracked.is_some() || m.format_revision.is_some() || m.word_art_effect_xml.is_some() || m.ext.is_some() {
         let mut open = "<span".to_string();
         if let Some(c) = &m.text_color {
             open.push_str(&format!(" text-color=\"{}\"", esc_attr(&c.0)));
@@ -1986,6 +2078,8 @@ fn wrappers(m: &Marks) -> Vec<(String, &'static str)> {
             if let Some(v) = p.vert { open.push_str(match v { Vert::Superscript => " format-old-vert=\"sup\"", Vert::Subscript => " format-old-vert=\"sub\"" }); }
         }
         if let Some(effects)=&m.word_art_effect_xml {open.push_str(&format!(" wordart-effects=\"{}\"",encode_xml_list(effects)));}
+        // 字符间距 / 书签 / 中文版式.
+        if let Some(ext) = &m.ext { open.push_str(&format!(" ext=\"{}\"", esc_attr(&serde_json::to_string(ext).unwrap()))); }
         open.push('>');
         w.push((open, "</span>"));
     }

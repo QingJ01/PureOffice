@@ -26,6 +26,7 @@ impl SlidesView {
 
     /// Applies `f` to every paragraph of the selected text box (one undo step).
     pub fn style_paras(&mut self,f:impl Fn(&mut Para),cx:&mut Context<Self>) {
+        if self.rich.is_some() {return self.rich_paras(f,cx);}
         if !self.text_selected() {return;}
         self.checkpoint();
         if let Some(s)=self.shape_mut()&&let Some(t)=&mut s.text {for p in &mut t.paras {f(p);}s.dirty=true;}
@@ -33,6 +34,7 @@ impl SlidesView {
     }
 
     pub fn paras_all(&self,get:fn(&Para)->bool)->bool {
+        if let Some(ps)=self.rich_para_list() {return !ps.is_empty()&&ps.iter().all(get);}
         let Some(t)=self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.text.as_ref()) else {return false};
         !t.paras.is_empty()&&t.paras.iter().all(get)
     }
@@ -51,10 +53,12 @@ impl SlidesView {
 
     /// 增加 / 减少缩进 (list level 0..=8).
     pub fn indent_paras(&mut self,deeper:bool,cx:&mut Context<Self>) {
-        self.style_paras(move |p| {p.level=if deeper {(p.level+1).min(8)} else {p.level.saturating_sub(1)};},cx);
+        // The level's own indent again, as a dialog-set one would hide the change.
+        self.style_paras(move |p| {p.level=if deeper {(p.level+1).min(8)} else {p.level.saturating_sub(1)};p.indent=None;},cx);
     }
 
     pub fn line_spacing(&self)->Option<f32> {
+        if let Some(ps)=self.rich_para_list() {return ps.first().and_then(|p|p.line_spacing);}
         self.selected.and_then(|i|self.active_shape(i)).and_then(|s|s.text.as_ref()).and_then(|t|t.paras.first()).and_then(|p|p.line_spacing)
     }
 

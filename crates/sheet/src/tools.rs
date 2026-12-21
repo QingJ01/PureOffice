@@ -116,7 +116,7 @@ impl Workbook {
                 }
             }
         }
-        self.model.resume_evaluation();
+        self.sync_calc();
         let styles: Vec<Vec<Style>> = rows.iter().map(|r| r.styles.clone()).collect();
         let width = styles[0].len() as i32;
         let keep_sheet = self.model.get_selected_sheet();
@@ -128,7 +128,7 @@ impl Workbook {
         self.model.set_selected_sheet(keep_sheet)?;
         self.select((ar, ac), (if ar == keep.0 { keep.2 } else { keep.0 }, if ac == keep.1 { keep.3 } else { keep.1 }));
         pasted?;
-        self.model.evaluate();
+        self.auto_evaluate();
         Ok(())
     }
 
@@ -164,8 +164,7 @@ impl Workbook {
                 self.model.set_user_input(sheet, *r, column + j as i32, &crate::csv::cell_input(v))?;
             }
         }
-        self.model.resume_evaluation();
-        self.model.evaluate();
+        self.auto_evaluate();
         Ok(widest)
     }
 
@@ -190,7 +189,7 @@ impl Workbook {
         self.write_rows(sheet, r1, c1, &kept)?;
         let area = crate::calc::expressions::types::Area { sheet, row: r1 + kept.len() as i32, column: c1, width: c2 - c1 + 1, height: removed as i32 };
         self.model.range_clear_contents(&area)?;
-        self.model.evaluate();
+        self.auto_evaluate();
         Ok((removed, kept.len()))
     }
 }

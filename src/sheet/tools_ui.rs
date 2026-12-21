@@ -101,6 +101,7 @@ impl SheetView {
     // ---- 自定义排序 ----
 
     pub fn open_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Sort, cx) { return; }
         if self.dlg.is_some() { return }
         self.commit(cx);
         let Some(range) = self.data_range() else { return self.no_data(cx) };
@@ -157,6 +158,7 @@ impl SheetView {
     // ---- 分列 ----
 
     pub fn open_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Cells, cx) { return; }
         if self.dlg.is_some() { return }
         self.commit(cx);
         let sheet = self.sheet();
@@ -241,6 +243,7 @@ impl SheetView {
     // ---- 删除重复项 ----
 
     pub fn open_dedupe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Cells, cx) { return; }
         if self.dlg.is_some() { return }
         self.commit(cx);
         let Some(range) = self.data_range() else { return self.no_data(cx) };

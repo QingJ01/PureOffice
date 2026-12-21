@@ -415,6 +415,18 @@ impl crate::Workbook {
         self.filters.get(self.sheet_name(sheet).as_ref()?)
     }
 
+    /// The filter the dropdown commands act on: the open table's
+    /// ([`filter_table`](Self::filter_table)), else the sheet's.
+    pub fn active_filter(&self, sheet: u32) -> Option<&AutoFilter> { self.filter_for(self.sheet_name(sheet).as_ref()?) }
+    fn filter_for(&self, name: &str) -> Option<&AutoFilter> {
+        if let Some(t) = &self.filter_table && let Some(f) = self.x.tables.iter().find(|x| x.sheet == name && x.name == *t).and_then(|x| x.filter.as_ref()) { return Some(f) }
+        self.filters.get(name)
+    }
+    fn filter_mut(&mut self, name: &str) -> Option<&mut AutoFilter> {
+        if let Some(t) = self.filter_table.clone() && let Some(i) = self.x.tables.iter().position(|x| x.sheet == name && x.name == t && x.filter.is_some()) { return self.x.tables[i].filter.as_mut() }
+        self.filters.get_mut(name)
+    }
+
     /// Toggle 筛选: inside an existing filter removes it and unhides the
     /// rows; otherwise the current region gets a filter (top row = header).
     /// Errors when the region is a single row.
@@ -449,7 +461,7 @@ impl crate::Workbook {
     pub fn filter_values(&mut self, col: i32, values: Option<HashSet<String>>) -> Result<(), String> {
         let sheet = self.model.get_selected_sheet();
         let Some(name) = self.sheet_name(sheet).as_ref().cloned() else { return Ok(()) };
-        let Some(f) = self.filters.get_mut(&name) else { return Ok(()) };
+        let Some(f) = self.filter_mut(&name) else { return Ok(()) };
         let id = (col - f.range.1).max(0) as u32;
         f.cols.retain(|x| x.col() != id);
         if let Some(v) = values {
@@ -462,7 +474,7 @@ impl crate::Workbook {
     pub fn filter_custom(&mut self, col: i32, cond: Option<(Cmp, String)>) -> Result<(), String> {
         let sheet = self.model.get_selected_sheet();
         let Some(name) = self.sheet_name(sheet).as_ref().cloned() else { return Ok(()) };
-        let Some(f) = self.filters.get_mut(&name) else { return Ok(()) };
+        let Some(f) = self.filter_mut(&name) else { return Ok(()) };
         let id = (col - f.range.1).max(0) as u32;
         f.cols.retain(|x| x.col() != id);
         if let Some((op, val)) = cond {
@@ -476,7 +488,7 @@ impl crate::Workbook {
     pub fn filter_top10(&mut self, col: i32, cond: Option<(f64, bool, bool)>) -> Result<(), String> {
         let sheet = self.model.get_selected_sheet();
         let Some(name) = self.sheet_name(sheet).as_ref().cloned() else { return Ok(()) };
-        let Some(f) = self.filters.get_mut(&name) else { return Ok(()) };
+        let Some(f) = self.filter_mut(&name) else { return Ok(()) };
         let id = (col - f.range.1).max(0) as u32;
         f.cols.retain(|x| x.col() != id);
         if let Some((val, top, percent)) = cond {
@@ -490,7 +502,7 @@ impl crate::Workbook {
     pub fn filter_dynamic(&mut self, col: i32, kind: Option<&str>) -> Result<(), String> {
         let sheet = self.model.get_selected_sheet();
         let Some(name) = self.sheet_name(sheet).as_ref().cloned() else { return Ok(()) };
-        let Some(f) = self.filters.get_mut(&name) else { return Ok(()) };
+        let Some(f) = self.filter_mut(&name) else { return Ok(()) };
         let id = (col - f.range.1).max(0) as u32;
         f.cols.retain(|x| x.col() != id);
         if let Some(k) = kind {
@@ -525,7 +537,7 @@ impl crate::Workbook {
         } else {
             u32::MAX
         };
-        let Some(f) = self.filters.get_mut(&name) else { return Ok(()) };
+        let Some(f) = self.filter_mut(&name) else { return Ok(()) };
         let id_col = (col - f.range.1).max(0) as u32;
         f.cols.retain(|x| x.col() != id_col);
         if let Some((by_fill, rgb)) = cond {
@@ -538,7 +550,7 @@ impl crate::Workbook {
     fn apply_filter(&mut self, sheet: u32) -> Result<(), String> {
         let name = self.sheet_name(sheet);
         let Some(name) = name.as_ref() else { return Ok(()) };
-        let Some(f) = self.filters.get(name).cloned() else { return Ok(()) };
+        let Some(f) = self.filter_for(name).cloned() else { return Ok(()) };
         let (r1, c1, r2, _) = f.range;
         let today = today_serial();
         // Context each rule needs once: the column's numbers and, for color
@@ -578,7 +590,7 @@ impl crate::Workbook {
     /// text-sorted with blanks ("") last.
     pub fn filter_column_values(&self, col: i32) -> Vec<String> {
         let sheet = self.model.get_selected_sheet();
-        let Some(f) = self.auto_filter(sheet) else { return vec![] };
+        let Some(f) = self.active_filter(sheet) else { return vec![] };
         let mut seen = HashSet::new();
         let mut v = vec![];
         for r in f.range.0 + 1..=f.range.2 {
@@ -595,7 +607,7 @@ impl crate::Workbook {
     /// resolved to "#RRGGBB" — the swatches a color filter can pick.
     pub fn filter_column_colors(&self, col: i32) -> (Vec<String>, Vec<String>) {
         let sheet = self.model.get_selected_sheet();
-        let Some(f) = self.auto_filter(sheet) else { return (vec![], vec![]) };
+        let Some(f) = self.active_filter(sheet) else { return (vec![], vec![]) };
         let (mut fills, mut fonts) = (vec![], vec![]);
         for r in f.range.0 + 1..=f.range.2 {
             if let Ok(st) = self.model.get_cell_style(sheet, r, col) {
@@ -617,7 +629,7 @@ impl crate::Workbook {
     pub fn sort_filter_col(&mut self, col: i32, desc: bool) -> Result<(), String> {
         let sheet = self.model.get_selected_sheet();
         let Some(name) = self.sheet_name(sheet).as_ref().cloned() else { return Err("no filter".into()) };
-        let Some(f) = self.filters.get(&name).cloned() else { return Err("no filter".into()) };
+        let Some(f) = self.filter_for(&name).cloned() else { return Err("no filter".into()) };
         let (r1, c1, r2, c2) = f.range;
         self.sort_rows(sheet, r1 + 1, r2, c1, c2, col, desc, true)?;
         self.apply_filter(sheet)

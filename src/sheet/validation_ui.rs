@@ -71,6 +71,7 @@ fn selection_sqref(wb:&Workbook)->String {
 
 impl SheetView {
     pub fn open_data_validation(&mut self,window:&mut Window,cx:&mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Locked, cx) { return; }
         if self.dlg.is_some(){return;}
         self.commit(cx);
         let mk=|v:&mut Self,placeholder:&'static str,window:&mut Window,cx:&mut Context<Self>| {
@@ -273,7 +274,7 @@ impl SheetView {
         let (sheet,row,column,value,message)=(alert.sheet,alert.row,alert.column,alert.value.clone(),alert.message.clone());
         self.close_dlg(window,cx);
         match self.wb.model.set_user_input(sheet,row,column,&value) {
-            Ok(())=>{self.wb.model.evaluate();self.changed(cx);self.note=Some(message.into());},
+            Ok(())=>{self.wb.auto_evaluate();self.changed(cx);self.note=Some(message.into());},
             Err(e)=>self.note=Some(e.into()),
         }
         cx.notify();
@@ -284,7 +285,7 @@ impl SheetView {
         let sheet=self.sheet();
         let value=self.wb.dv_choice_input(sheet,row,col,&value);
         match submit_cell_input(&mut self.wb,sheet,row,col,&value) {
-            Ok(warning)=>{self.wb.model.evaluate();self.changed(cx);if let Some(warning)=warning {self.note=Some(warning.into());}},
+            Ok(warning)=>{self.wb.auto_evaluate();self.changed(cx);if let Some(warning)=warning {self.note=Some(warning.into());}},
             Err(e)=>self.note=Some(e.into()),
         }
         cx.notify();

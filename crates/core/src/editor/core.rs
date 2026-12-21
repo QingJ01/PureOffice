@@ -889,7 +889,7 @@ impl Core {
         if crate::move_revision::present(&self.doc) { self.reject_track_edit(TrackEditError::Structure); true } else { false }
     }
 
-    fn guard_move_text(&mut self, ids: &[BlockId]) -> bool {
+    pub(crate) fn guard_move_text(&mut self, ids: &[BlockId]) -> bool {
         if ids.iter().any(|id| self.block(*id).is_some_and(|block| block.move_revision.is_some())) {
             self.reject_track_edit(TrackEditError::Formatting); true
         } else { false }
@@ -1621,7 +1621,8 @@ impl Core {
         }
         let marks = match self.pending_marks.take() {
             Some(m) => m,
-            None => self.text_of(p.block).map(|t| t.marks_at(p.offset)).unwrap_or_default(),
+            // Typing next to a 域 result is not part of the field.
+            None => self.text_of(p.block).map(|t| t.marks_at(p.offset)).map(|mut m| { if m.ext.as_deref().is_some_and(|e| e.field.is_some()) { m.ext_mut(|e| e.field = None); } m }).unwrap_or_default(),
         };
         let mut marks = marks;
         marks.tracked = None;
@@ -1652,7 +1653,8 @@ impl Core {
             return;
         }
         self.checkpoint(EditKind::Typing);
-        let marks = self.text_of(id).map(|t| t.marks_at(range.start)).unwrap_or_default();
+        let mut marks = self.text_of(id).map(|t| t.marks_at(range.start)).unwrap_or_default();
+        if marks.ext.as_deref().is_some_and(|e| e.field.is_some()) { marks.ext_mut(|e| e.field = None); }
         let mut marks = self.pending_marks.take().unwrap_or(marks);
         marks.tracked = None;
         marks.format_revision = None;
@@ -2383,12 +2385,62 @@ impl Core {
         Some(id)
     }
 
+    /// 插入 › 图表: an atomic chart after the caret's block (top level, like
+    /// a text box), with a fresh paragraph after it. Returns the chart id.
+    pub fn insert_chart(&mut self, c: crate::model::ChartBlock) -> Option<BlockId> {
+        if self.guard_pending_moves() { return None; }
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return None; }
+        let at = self.sel.head.block;
+        if at == TITLE || self.path(at).is_none_or(|p| p.len() != 1) || c.chart.validate().is_err() { return None; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let p = self.delete_selection_inner();
+        let b = Block::new(BlockKind::Chart(Box::new(c)), RichText::default());
+        let (id, next) = (b.id, Block::text(""));
+        let next_id = next.id;
+        self.insert_after(p.block, b);
+        self.insert_after(id, next);
+        self.sel = Selection::caret(Pos::new(next_id, 0));
+        Some(id)
+    }
+
+    pub fn chart(&self, id: BlockId) -> Option<crate::model::ChartBlock> {
+        match &self.block(id)?.kind { BlockKind::Chart(c) => Some((**c).clone()), _ => None }
+    }
+
+    /// 图表 › 编辑数据 / 更改类型 / 大小: replace the chart (validated by the
+    /// shared model). `false` = unchanged or invalid.
+    pub fn set_chart(&mut self, id: BlockId, mut c: crate::model::ChartBlock) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return false; }
+        c.w = c.w.clamp(40., 2000.); c.h = c.h.clamp(40., 2000.);
+        if c.chart.validate().is_err() || self.chart(id).is_none_or(|old| old == c) { return false; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if let Some(b) = self.block_mut(id) && let BlockKind::Chart(x) = &mut b.kind { **x = c; return true; }
+        false
+    }
+
     /// The TextBox's geometry (for the edit dialog).
     pub fn textbox(&self, id: BlockId) -> Option<crate::model::TextBox> {
         match &self.block(id)?.kind {
             BlockKind::TextBox(t) => Some(t.clone()),
             _ => None,
         }
+    }
+
+    /// 形状格式: replace a shape's geometry (preset, fill, outline, size,
+    /// wrap, offset), keeping its body and WordArt. `false` = unchanged.
+    pub fn set_textbox(&mut self, id: BlockId, mut t: crate::model::TextBox) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
+        let Some(old) = self.textbox(id) else { return false };
+        t.word_art = old.word_art.clone();
+        t.w = t.w.map(|v| v.clamp(4., 2000.)); t.h = t.h.map(|v| v.clamp(4., 2000.)); t.stroke_w = t.stroke_w.clamp(0., 50.);
+        t.pos = (t.pos.0.clamp(-2000., 2000.), t.pos.1.clamp(-2000., 2000.));
+        if old == t { return false; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if let Some(b) = self.block_mut(id) && let BlockKind::TextBox(x) = &mut b.kind { *x = t; return true; }
+        false
     }
 
     pub fn set_word_art(&mut self, id: BlockId, mut art: WordArt) -> bool {
@@ -2814,6 +2866,8 @@ impl Core {
         if !nb.text.is_empty() {
             nb.bg = block.bg.clone();
         }
+        // 样式 / 边框 / 制表位 continue on the new paragraph (not 首字下沉).
+        if matches!(nb.kind, BlockKind::Text) { nb.ext = block.ext.as_ref().and_then(|e| e.for_split()); }
         let nid = nb.id;
         let has_kids = !block.children.is_empty() && !block.folded;
         if has_kids {
@@ -2852,6 +2906,7 @@ impl Core {
         next.align = block.align;
         next.bg = block.bg.clone();
         next.para = block.para;
+        next.ext = block.ext.as_ref().and_then(|e| e.for_split());
         let path = self.path(p.block).unwrap();
         let Some((list, index)) = container_mut(&mut self.doc.blocks, &path) else { self.reject_track_edit(TrackEditError::Structure); return };
         let next_id = next.id;
@@ -6905,7 +6960,7 @@ mod tests {
     fn tracked_cell_text_and_invalid_grapheme_ranges() {
         let cell_text = Block::text("中文🙂");
         let cell_id = cell_text.id;
-        let cell = TableCell { blocks: vec![cell_text], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 };
+        let cell = TableCell { blocks: vec![cell_text], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false };
         let table = Table { column_grid: None, column_revisions: vec![None; 1], col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], rows: vec![vec![cell]] };
         let table_block = Block::new(BlockKind::Table(table), RichText::default());
         let table_id = table_block.id;

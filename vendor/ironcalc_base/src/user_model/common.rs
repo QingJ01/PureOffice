@@ -394,6 +394,11 @@ impl<'a> UserModel<'a> {
         self.model.evaluate()
     }
 
+    /// pureoffice: recalculates only `sheet`. See [Model::evaluate_sheet].
+    pub fn evaluate_sheet(&mut self, sheet: u32) {
+        self.model.evaluate_sheet(sheet)
+    }
+
     /// pureoffice: evaluates a rule formula written for `anchor` as if it
     /// were in `cell`, without writing anything. See [Model::evaluate_formula_at].
     pub fn evaluate_formula_at(

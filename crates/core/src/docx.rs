@@ -148,6 +148,7 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         images: vec![],
         nums: vec![],
         next_num: 100,
+        parts: vec![],
         bookmarks: 0,
         missing: 0,
         warnings: vec![],
@@ -165,6 +166,10 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         empty_first_refs: [None, None],
         effective_header_footer_refs: Default::default(),
         even_odd: settings_page.even_odd,
+        user_bookmarks: Default::default(),
+        table_styles: vec![],
+        index_lines: crate::index::build(crate::index::entries(doc).into_iter().map(|(e, _)| (e, 0))),
+        custom_styles: doc.styles.iter().filter(|s| crate::editor::styles::builtin_level(&s.id).is_none()).map(|s| s.id.clone()).collect(),
     };
     let body = w.document(doc);
     // Footnote/endnote parts exist iff the body referenced any; their rels
@@ -186,7 +191,7 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
     put(&mut z, "docProps/app.xml", APP_PROPS.as_bytes());
     put(&mut z, "word/document.xml", body.as_bytes());
     put(&mut z, "word/_rels/document.xml.rels", w.document_rels().as_bytes());
-    put(&mut z, "word/styles.xml", STYLES.as_bytes());
+    put(&mut z, "word/styles.xml", styles_xml(&doc.styles, &w.table_styles).as_bytes());
     put(&mut z, "word/settings.xml", settings_xml(&settings_page, &doc.tracking).as_bytes());
     put(&mut z, "word/fontTable.xml", FONT_TABLE.as_bytes());
     put(&mut z, "word/numbering.xml", numbering.as_bytes());
@@ -209,6 +214,9 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
     for img in &w.images {
         put(&mut z, &format!("word/media/{}", img.name), &img.bytes);
     }
+    for (name, _, xml) in &w.parts {
+        put(&mut z, &format!("word/{name}"), xml.as_bytes());
+    }
     let bytes = z.write();
     ExportDocx { bytes, missing: w.missing, warnings: w.warnings }
 }
@@ -226,11 +234,21 @@ struct Num {
 }
 
 struct DocxWriter<'a> {
+    /// Custom 样式 ids written to styles.xml (paragraphs reference them).
+    custom_styles: Vec<String>,
+    /// 书签 written so far (a name goes out once; ids after the _Toc ones).
+    user_bookmarks: rustc_hash::FxHashSet<String>,
+    /// Built-in 表格样式 the body uses (their definitions go to styles.xml).
+    table_styles: Vec<&'static str>,
+    /// The 索引 an `INDEX` field caches (no page numbers: Word fills them).
+    index_lines: Vec<crate::index::IndexLine>,
     opts: &'a Options<'a>,
     page: &'a PageSetup,
     /// document.xml.rels entries: (rId, type suffix, target, external).
     rels: Vec<(String, &'static str, String, bool)>,
     images: Vec<Media>,
+    /// Extra parts under `word/` (charts…): (name, content type, xml).
+    parts: Vec<(String, &'static str, String)>,
     nums: Vec<Num>,
     next_num: u32,
     /// How many _TocNNNNNN bookmarks have been issued (= heading count so far).
@@ -264,6 +282,8 @@ const HEADER_FOOTER_SLOTS: [(&str, &str); 6] = [
 ];
 
 const REL_OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+/// Word's text-watermark shape type (`#_x0000_t136`, a plain text path).
+const WATERMARK_SHAPETYPE: &str = "<v:shapetype id=\"_x0000_t136\" coordsize=\"21600,21600\" o:spt=\"136\" adj=\"10800\" path=\"m@7,l@8,m@5,21600l@6,21600e\"><v:formulas><v:f eqn=\"sum #0 0 10800\"/><v:f eqn=\"prod #0 2 1\"/><v:f eqn=\"sum 21600 0 @1\"/><v:f eqn=\"sum 0 0 @2\"/><v:f eqn=\"sum 21600 0 @3\"/><v:f eqn=\"if @0 @3 0\"/><v:f eqn=\"if @0 21600 @1\"/><v:f eqn=\"if @0 0 @2\"/><v:f eqn=\"if @0 @4 21600\"/><v:f eqn=\"mid @5 @6\"/><v:f eqn=\"mid @8 @5\"/><v:f eqn=\"mid @7 @8\"/><v:f eqn=\"mid @6 @7\"/><v:f eqn=\"sum @6 0 @5\"/></v:formulas><v:path textpathok=\"t\" o:connecttype=\"custom\" o:connectlocs=\"@9,0;@10,10800;@11,21600;@12,10800\" o:connectangles=\"270,180,90,0\"/><v:textpath on=\"t\" fitshape=\"t\"/><v:handles><v:h position=\"#0,bottomRight\" xrange=\"6629,14971\"/></v:handles><o:lock v:ext=\"edit\" text=\"t\" shapetype=\"t\"/></v:shapetype>";
 
 impl DocxWriter<'_> {
     fn rel(&mut self, kind: &'static str, target: impl Into<String>, external: bool) -> String {
@@ -365,6 +385,12 @@ impl DocxWriter<'_> {
         }).collect();
         images.sort_by_key(|(offset, _)| *offset);
         let mut relationships = Vec::new();
+        if root == "w:hdr" && self.page.watermark.is_some() {
+            // VML needs its namespaces on the part root.
+            xml.insert_str(xml.len() - 1, " xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:w10=\"urn:schemas-microsoft-com:office:word\"");
+            let mark = self.watermark_xml(&mut relationships);
+            xml.push_str(&mark);
+        }
         let mut image_index = 0;
         let lines: Vec<_> = hf.text.split('\n').collect();
         let mut line_start = 0;
@@ -394,21 +420,57 @@ impl DocxWriter<'_> {
         xml
     }
 
-    fn hf_image(&mut self, image: &crate::page::HeaderFooterImage, relationships: &mut Vec<pureoffice_opc::Rel>, index: usize) -> String {
+    /// A header/footer picture's bytes: a data URI or a library path.
+    fn hf_media(&self, src: &str) -> Option<(&'static str, &'static str, Option<(u32, u32)>, Vec<u8>)> {
         let library = crate::store::Store::root_dir();
         let root = self.opts.library_root.unwrap_or(&library);
-        let media = if image.src.starts_with("http://") || image.src.starts_with("https://") {
+        if src.starts_with("http://") || src.starts_with("https://") {
             None
-        } else if image.src.starts_with("data:") {
-            decode_inline_image(&image.src).and_then(|(extension, bytes)| {
+        } else if src.starts_with("data:") {
+            decode_inline_image(src).and_then(|(extension, bytes)| {
                 let path = std::path::PathBuf::from(format!("inline{extension}"));
                 sniff(&path, &bytes).map(|(ext, mime, px)| (ext, mime, px, bytes))
             })
         } else {
-            crate::store::export_path_in(root, &image.src)
+            crate::store::export_path_in(root, src)
                 .and_then(|path| crate::store::read_bounded(&path, crate::store::EXPORT_FILE_LIMIT).ok().map(|bytes| (path, bytes)))
                 .and_then(|(path, bytes)| sniff(&path, &bytes).map(|(ext, mime, px)| (ext, mime, px, bytes)))
+        }
+    }
+
+    /// 水印 as Word writes it: a VML `PowerPlusWaterMarkObject` text path or
+    /// a washed-out `WordPictureWatermark` picture, centred on the margins
+    /// behind the text, in its own header paragraph.
+    fn watermark_xml(&mut self, relationships: &mut Vec<pureoffice_opc::Rel>) -> String {
+        let Some(wm) = self.page.watermark.clone() else { return String::new() };
+        let content_w = self.page.content_w();
+        let shape = match &wm {
+            crate::page::Watermark::Text { text, font, color, semi, diagonal, size: explicit } => {
+                let size = wm.text_size(content_w);
+                let width = (text.chars().map(|c| if c.is_ascii() { 0.55 } else { 1. }).sum::<f32>().max(1.) * size).min(content_w * 1.3 * 0.75);
+                let rotation = if *diagonal { "rotation:315;" } else { "" };
+                let opacity = if *semi { "<v:fill opacity=\".5\"/>" } else { "" };
+                format!("{WATERMARK_SHAPETYPE}<v:shape id=\"PowerPlusWaterMarkObject{n}\" o:spid=\"_x0000_s{spid}\" type=\"#_x0000_t136\" style=\"position:absolute;margin-left:0;margin-top:0;width:{width:.1}pt;height:{height:.1}pt;{rotation}z-index:-251654144;mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical:center;mso-position-vertical-relative:margin\" o:allowincell=\"f\" fillcolor=\"#{color:06X}\" stroked=\"f\">{opacity}<v:textpath style=\"font-family:&quot;{}&quot;;font-size:{fs}pt\" string=\"{}\"/><w10:wrap anchorx=\"margin\" anchory=\"margin\"/></v:shape>",
+                    xml(font), xml(text), fs = if *explicit > 0. { format!("{explicit}") } else { "1".into() }, n = self.header_footers.len() + 1, spid = 3000 + self.header_footers.len(), height = size * 1.1, color = color & 0xFF_FFFF)
+            }
+            crate::page::Watermark::Image { src, scale, washout } => {
+                let Some((ext, _, natural, bytes)) = self.hf_media(src) else { self.missing += 1; self.warnings.push("水印图片未嵌入".into()); return String::new() };
+                let name = format!("watermark{}{}", self.images.len() + 1, ext);
+                self.images.push(Media { name: name.clone(), bytes });
+                let rid = format!("rIdWm{}", relationships.len() + 1);
+                relationships.push(pureoffice_opc::Rel { id: rid.clone(), kind: format!("{REL_OFFICE}/image"), target: format!("word/media/{name}"), external: false });
+                let (nw, nh) = natural.map(|(w, h)| (w.max(1) as f32, h.max(1) as f32)).unwrap_or((200., 200.));
+                let k = if *scale > 0. { *scale } else { (content_w / nw).min(self.page.content_h() / nh) };
+                let wash = if *washout { " gain=\"19661f\" blacklevel=\"22938f\"" } else { "" };
+                format!("<v:shape id=\"WordPictureWatermark{n}\" o:spid=\"_x0000_s{spid}\" type=\"#_x0000_t75\" style=\"position:absolute;margin-left:0;margin-top:0;width:{:.1}pt;height:{:.1}pt;z-index:-251653120;mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical:center;mso-position-vertical-relative:margin\" o:allowincell=\"f\"><v:imagedata r:id=\"{rid}\" o:title=\"watermark\"{wash}/><w10:wrap anchorx=\"margin\" anchory=\"margin\"/></v:shape>",
+                    nw * k * 0.75, nh * k * 0.75, n = self.header_footers.len() + 1, spid = 3000 + self.header_footers.len())
+            }
         };
+        format!("<w:p><w:pPr><w:pStyle w:val=\"Header\"/></w:pPr><w:r><w:rPr><w:noProof/></w:rPr><w:pict>{shape}</w:pict></w:r></w:p>")
+    }
+
+    fn hf_image(&mut self, image: &crate::page::HeaderFooterImage, relationships: &mut Vec<pureoffice_opc::Rel>, index: usize) -> String {
+        let media = self.hf_media(&image.src);
         let Some((ext, _mime, natural, bytes)) = media else {
             self.missing += 1;
             self.warnings.push(format!("页眉页脚图片未嵌入: {}", image.src));
@@ -530,17 +592,34 @@ impl DocxWriter<'_> {
     /// pPr children in schema order: pStyle, numPr, shd, ind, jc.
     fn ppr(&mut self, b: &Block, style: Option<&str>, ilvl: usize, num: Option<u32>) -> String {
         let mut p = String::from("<w:pPr>");
-        if let Some(s) = style {
-            write!(p, "<w:pStyle w:val=\"{s}\"/>").unwrap();
+        let ext = b.ext.as_deref();
+        // A custom 样式 when the kind brings no style of its own.
+        let custom = ext.and_then(|e| e.style.as_deref()).filter(|id| style.is_none() && (*id == "Caption" || self.custom_styles.iter().any(|s| s == id)));
+        if let Some(s) = style.or(custom) {
+            write!(p, "<w:pStyle w:val=\"{}\"/>", xml_attr(s)).unwrap();
         }
         if let Some(num_id) = num {
             write!(p, "<w:numPr><w:ilvl w:val=\"{ilvl}\"/><w:numId w:val=\"{num_id}\"/></w:numPr>").unwrap();
+        }
+        // 段落边框 (`w:pBdr`, schema order top, left, bottom, right).
+        if let Some(bd) = ext.and_then(|e| e.borders.as_ref()) {
+            p.push_str("<w:pBdr>");
+            for (side, on) in ["top", "left", "bottom", "right"].iter().zip(bd.sides) { if on { p.push_str(&bd.line.ooxml(side)); } }
+            p.push_str("</w:pBdr>");
         }
         if let Some(mark) = &b.paragraph_mark {
             write!(p, "<w:rPr><w:{}{}/></w:rPr>", if mark.kind == crate::model::TrackKind::Ins { "ins" } else { "del" }, revision_attrs(mark)).unwrap();
         }
         if let Some(bg) = b.bg.as_ref().and_then(|c| crate::palette::bg_swatch(&c.0)) {
             write!(p, "<w:shd w:val=\"clear\" w:fill=\"{}\"/>", hex6(bg)).unwrap();
+        }
+        // 制表位.
+        if let Some(tabs) = ext.map(|e| &e.tabs).filter(|t| !t.is_empty()) {
+            p.push_str("<w:tabs>");
+            for t in tabs {
+                write!(p, "<w:tab w:val=\"{}\"{} w:pos=\"{}\"/>", t.align.ooxml(), if t.leader == crate::model::TabLeader::None { String::new() } else { format!(" w:leader=\"{}\"", t.leader.ooxml()) }, crate::page::px_to_twips(t.pos)).unwrap();
+            }
+            p.push_str("</w:tabs>");
         }
         match b.align {
             Align::Left => {}
@@ -608,10 +687,28 @@ impl DocxWriter<'_> {
             for raw in &art.opaque_empty_effect_runs { write!(empty,"<w:r>{raw}</w:r>").unwrap(); }
             return empty;
         }
-        for (range, marks) in t.spans() {
+        // 书签 close after their last run here; 域 wrap their result runs.
+        let bm = |m: &Marks| m.ext.as_deref().and_then(|e| e.bookmark.clone());
+        let last_bm: Vec<(String, usize)> = t.spans().enumerate().filter_map(|(i, (_, m))| bm(m).map(|n| (n, i))).fold(vec![], |mut acc, (n, i)| { match acc.iter_mut().find(|(a, _)| *a == n) { Some(e) => e.1 = i, None => acc.push((n, i)) } acc });
+        let mut open_bm: Vec<(String, usize)> = vec![];
+        let mut field: Option<String> = None;
+        // 索引项: an XE field right after the marked text.
+        let xe: Vec<(bool, Option<String>)> = t.spans().map(|(r, m)| (!r.is_empty(), m.ext.as_deref().and_then(|e| e.index.clone()))).collect();
+        for (i, (range, marks)) in t.spans().enumerate() {
             let seg = &t.text[range];
             if seg.is_empty() {
                 continue;
+            }
+            if let Some(name) = bm(marks) && !open_bm.iter().any(|(n, _)| *n == name) && self.user_bookmarks.insert(name.clone()) {
+                let id = 100_000 + self.user_bookmarks.len();
+                write!(out, "<w:bookmarkStart w:id=\"{id}\" w:name=\"{}\"/>", xml_attr(&name)).unwrap();
+                open_bm.push((name, id));
+            }
+            let code = marks.ext.as_deref().and_then(|e| e.field.clone());
+            if code != field {
+                if field.is_some() { out.push_str(FIELD_END); }
+                if let Some(c) = &code { write!(out, "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> {} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>", xml(c)).unwrap(); }
+                field = code;
             }
             let wid = marks.comment.as_ref().and_then(|id| self.comment_ids.get(id)).copied();
             if let Some(id) = wid {
@@ -643,16 +740,18 @@ impl DocxWriter<'_> {
                     }
                     (t.kind, a)
                 });
+                // 拼音指南 (w:ruby) / 带圈字符 (EQ \o\ac) in place of the plain run.
+                let body = east_asian_runs(&rpr, seg, marks).unwrap_or_else(|| run_text(&rpr, seg));
                 match (marks.link.as_ref().filter(|u| crate::paste::link_ok(u)), tracked) {
                     (Some(url), _) => {
                         let rid = self.rel("hyperlink", url.clone(), true);
                         write!(out, "<w:hyperlink r:id=\"{rid}\" w:history=\"1\">").unwrap();
-                        out.push_str(&run_text(&rpr, seg));
+                        out.push_str(&body);
                         out.push_str("</w:hyperlink>");
                     }
                     (None, Some((crate::model::TrackKind::Ins, a))) => {
                         write!(out, "<w:ins{a}>").unwrap();
-                        out.push_str(&run_text(&rpr, seg));
+                        out.push_str(&body);
                         out.push_str("</w:ins>");
                     }
                     (None, Some((crate::model::TrackKind::Del, a))) => {
@@ -660,13 +759,19 @@ impl DocxWriter<'_> {
                         out.push_str(&run_text_el(&rpr, seg, "w:delText"));
                         out.push_str("</w:del>");
                     }
-                    (None, None) => out.push_str(&run_text(&rpr, seg)),
+                    (None, None) => out.push_str(&body),
                 }
             }
             if let Some(id) = wid {
                 write!(out, "<w:commentRangeEnd w:id=\"{id}\"/><w:r><w:rPr><w:rStyle w:val=\"CommentReference\"/></w:rPr><w:commentReference w:id=\"{id}\"/></w:r>").unwrap();
             }
+            if let Some(e) = &xe[i].1 && xe[i + 1..].iter().find(|(seen, _)| *seen).is_none_or(|(_, n)| n.as_ref() != Some(e)) {
+                write!(out, "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> {} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>", xml(&crate::index::xe_instr(e))).unwrap();
+            }
+            open_bm.retain(|(n, id)| { let done = last_bm.iter().any(|(m, l)| m == n && *l == i); if done { write!(out, "<w:bookmarkEnd w:id=\"{id}\"/>").unwrap(); } !done });
         }
+        if field.is_some() { out.push_str(FIELD_END); }
+        for (_, id) in open_bm { write!(out, "<w:bookmarkEnd w:id=\"{id}\"/>").unwrap(); }
         if let Some(art)=art { for raw in &art.opaque_empty_effect_runs { write!(out,"<w:r>{raw}</w:r>").unwrap(); } }
         out
     }
@@ -822,6 +927,27 @@ impl DocxWriter<'_> {
                         if revision.index + 1 == revision.count { write!(out, "<w:{kind}RangeEnd w:id=\"{}\"/>", xml_attr(range)).unwrap(); }
                         continue;
                     }
+                    // 首字下沉: the letter in its own framed paragraph first.
+                    let cap = b.ext.as_ref().and_then(|e| e.drop_cap.as_ref()).and_then(|d| {
+                        use unicode_segmentation::UnicodeSegmentation;
+                        let len = b.text.text.graphemes(true).next().filter(|g| !g.trim().is_empty() && !g.contains('\u{fffc}'))?.len();
+                        Some((d, len))
+                    });
+                    if let Some((d, len)) = cap {
+                        let mut letter = b.text.slice(0..len);
+                        let size = (f32::from(d.lines.clamp(1, 10)) * 12.6).round();
+                        letter.update_marks(0..len, |m| { m.size = Some(size); if let Some(f) = &d.font { m.font = Some(f.clone()); } });
+                        let line = (f32::from(d.lines.clamp(1, 10)) * 15.6 * 20.).round();
+                        let frame = format!("<w:pPr><w:keepNext/><w:framePr w:dropCap=\"{}\" w:lines=\"{}\" w:hSpace=\"{}\" w:wrap=\"around\" w:vAnchor=\"text\" w:hAnchor=\"text\"/><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"{line}\" w:lineRule=\"exact\"/><w:textAlignment w:val=\"baseline\"/></w:pPr>", if d.margin { "margin" } else { "drop" }, d.lines.clamp(1, 10), crate::page::px_to_twips(d.distance));
+                        out.push_str(&self.para(&letter, &frame, None));
+                        let mut rest = Block::new(BlockKind::Text, b.text.slice(len..b.text.len()));
+                        (rest.align, rest.para, rest.bg) = (b.align, b.para, b.bg.clone());
+                        rest.ext = b.ext.as_deref().and_then(|e| e.for_split());
+                        let ppr = self.ppr(&rest, None, depth, None);
+                        out.push_str(&self.para(&rest.text, &ppr, None));
+                        out.push_str(&self.blocks(&b.children, depth));
+                        continue;
+                    }
                     let ppr = self.ppr(b, None, depth, None);
                     out.push_str(&self.para(&b.text, &ppr, None));
                     out.push_str(&self.blocks(&b.children, depth));
@@ -886,6 +1012,10 @@ impl DocxWriter<'_> {
                     seq = None;
                     out.push_str(&self.textbox(b, t));
                 }
+                BlockKind::Chart(c) => {
+                    seq = None;
+                    out.push_str(&self.chart(b, c));
+                }
                 BlockKind::Image { src, width, height, caption, crop, .. } => {
                     seq = None;
                     out.push_str(&self.image(b, src, *width, *height, *crop));
@@ -895,7 +1025,7 @@ impl DocxWriter<'_> {
                 }
                 BlockKind::Table(t) => {
                     seq = None;
-                    out.push_str(&self.table(t));
+                    out.push_str(&self.table(t, b.ext.as_ref().and_then(|e| e.table.as_ref())));
                 }
                 BlockKind::Grid | BlockKind::Column { .. } => {
                     seq = None;
@@ -924,6 +1054,10 @@ impl DocxWriter<'_> {
                     out.push_str(&self.ppr(b, None, depth, None));
                     out.push_str(&self.file_run(f, &run_props(&Marks::default())));
                     out.push_str("</w:p>");
+                }
+                BlockKind::Raw { tag, xml: raw } if tag == crate::index::TAG => {
+                    seq = None;
+                    out.push_str(&self.index_field(crate::index::columns(raw)));
                 }
                 BlockKind::Raw { tag, xml } => {
                     seq = None;
@@ -1011,15 +1145,24 @@ impl DocxWriter<'_> {
         s
     }
 
-    fn table(&mut self, t: &Table) -> String {
+    fn table(&mut self, t: &Table, look: Option<&crate::model::TableLook>) -> String {
         let content = self.page.content_w().max(50.);
         let widths_total: f32 = t.col_widths.iter().sum::<f32>().max(1.);
         let col_w: Vec<i32> = t.col_widths.iter().map(|w| crate::page::px_to_twips(if t.has_column_revisions() { *w } else { content * w / widths_total })).collect();
-        let mut s = String::from("<w:tbl><w:tblPr><w:tblStyle w:val=\"TableGrid\"/><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders>");
-        for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
-            write!(s, "<w:{side} w:val=\"single\" w:sz=\"4\" w:color=\"D9D9D9\"/>").unwrap();
+        // 表格样式: the style carries borders, fills and the bold parts.
+        let styled = look.and_then(|l| crate::table_style::table_style(&l.style).map(|d| (l, d)));
+        if let Some((_, d)) = styled && !self.table_styles.contains(&d.id) { self.table_styles.push(d.id); }
+        let mut s = format!("<w:tbl><w:tblPr><w:tblStyle w:val=\"{}\"/><w:tblW w:w=\"0\" w:type=\"auto\"/>", styled.map_or("TableGrid", |(_, d)| d.id));
+        if styled.is_none() {
+            s.push_str("<w:tblBorders>");
+            for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
+                write!(s, "<w:{side} w:val=\"single\" w:sz=\"4\" w:color=\"D9D9D9\"/>").unwrap();
+            }
+            s.push_str("</w:tblBorders>");
         }
-        s.push_str("</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblLook w:val=\"04A0\"/></w:tblPr><w:tblGrid>");
+        s.push_str("<w:tblLayout w:type=\"fixed\"/>");
+        s.push_str(&styled.map_or_else(|| "<w:tblLook w:val=\"04A0\"/>".to_string(), |(l, _)| crate::table_style::tbl_look_xml(t, l)));
+        s.push_str("</w:tblPr><w:tblGrid>");
         let grid_widths = t.column_grid.as_ref().map_or(col_w.as_slice(), |grid| grid.current.as_slice());
         for w in grid_widths {
             write!(s, "<w:gridCol w:w=\"{w}\"/>").unwrap();
@@ -1069,6 +1212,7 @@ impl DocxWriter<'_> {
                 if let Some(bg) = cell.bg.as_ref().and_then(|n| crate::palette::bg_swatch(&n.0)) {
                     write!(s, "<w:shd w:val=\"clear\" w:fill=\"{}\"/>", hex6(bg)).unwrap();
                 }
+                if cell.vertical { s.push_str("<w:textDirection w:val=\"tbRl\"/>"); }
                 if let Some(v) = &cell.valign {
                     let v = match v.as_str() { "center" | "middle" => "center", "bottom" => "bottom", _ => "top" };
                     write!(s, "<w:vAlign w:val=\"{v}\"/>").unwrap();
@@ -1225,11 +1369,12 @@ impl DocxWriter<'_> {
         let stroked = if t.stroke.is_some() || t.stroke_w > 0. { "t" } else { "f" };
         let vml = format!(
             "<v:shape id=\"tb{}\" o:spid=\"_x0000_s{}\" type=\"#_x0000_t75\" style=\"width:{}pt;height:{}pt\"{fill_attr}{stroke_attr} stroked=\"{stroked}\">\
-             <v:textbox><w:txbxContent><w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape>",
+             <v:textbox{}><w:txbxContent><w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape>",
             self.images.len() + 1,
             1026 + self.images.len() as u32,
             w_px * 0.75,
             h_px * 0.75,
+            if t.vertical { " style=\"layout-flow:vertical-ideographic\"" } else { "" },
             xml(&b.text.plain_text())
         );
         let warp=t.word_art.as_ref().and_then(|a|a.opaque_warp_xml.clone()).or_else(||t.word_art.as_ref().filter(|a|a.warp!=WordArtWarp::None).map(|a| {
@@ -1241,9 +1386,10 @@ impl DocxWriter<'_> {
             "<wps:wsp><wps:cNvSpPr txBox=\"1\"/><wps:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
              <a:prstGeom prst=\"{}\"><a:avLst/></a:prstGeom>{sppr_fill}{ln}</wps:spPr>\
              <wps:txbx><w:txbxContent><w:p>{}</w:p></w:txbxContent></wps:txbx>\
-             <wps:bodyPr rot=\"0\" spcFirstLastPara=\"0\" vertOverflow=\"overflow\" horzOverflow=\"overflow\" vert=\"horz\" wrap=\"none\" lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\" numCol=\"1\" spcCol=\"0\" rtlCol=\"0\" anchor=\"t\">{warp}</wps:bodyPr></wps:wsp>",
+             <wps:bodyPr rot=\"0\" spcFirstLastPara=\"0\" vertOverflow=\"overflow\" horzOverflow=\"overflow\" vert=\"{}\" wrap=\"none\" lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\" numCol=\"1\" spcCol=\"0\" rtlCol=\"0\" anchor=\"t\">{warp}</wps:bodyPr></wps:wsp>",
             t.shape.name(),
-            body
+            body,
+            if t.vertical { "eaVert" } else { "horz" }
         );
         let graphic = format!(
             "<a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\">{wps}</a:graphicData></a:graphic>"
@@ -1256,12 +1402,12 @@ impl DocxWriter<'_> {
             format!(
                 "<wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" relativeHeight=\"251658240\" behindDoc=\"{}\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\">\
                  <wp:simplePos x=\"0\" y=\"0\"/>\
-                 <wp:positionH relativeFrom=\"column\"><wp:posOffset>0</wp:posOffset></wp:positionH>\
-                 <wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>0</wp:posOffset></wp:positionV>\
+                 <wp:positionH relativeFrom=\"column\"><wp:posOffset>{}</wp:posOffset></wp:positionH>\
+                 <wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>{}</wp:posOffset></wp:positionV>\
                  <wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>\
                  <{wrap_el}/><wp:docPr id=\"{doc_pr}\" name=\"文本框 {doc_pr}\"/><wp:cNvGraphicFramePr/>\
                  {graphic}</wp:anchor>",
-                behind as i32
+                behind as i32, (t.pos.0 * 9525.).round() as i64, (t.pos.1 * 9525.).round() as i64
             )
         } else {
             format!(
@@ -1277,6 +1423,37 @@ impl DocxWriter<'_> {
              <mc:Fallback><w:pict>{vml}</w:pict></mc:Fallback>\
              </mc:AlternateContent></w:r></w:p>"
         )
+    }
+
+    /// 图表: a `word/charts/chartN.xml` part (the shared `c:chartSpace`
+    /// writer) referenced by an inline `c:chart` graphic frame.
+    fn chart(&mut self, b: &Block, c: &crate::model::ChartBlock) -> String {
+        let n = self.parts.iter().filter(|p| p.0.starts_with("charts/")).count() + 1;
+        let name = format!("charts/chart{n}.xml");
+        self.parts.push((name.clone(), "application/vnd.openxmlformats-officedocument.drawingml.chart+xml", c.chart.to_xml()));
+        let rid = self.rel("chart", name, false);
+        let (cx, cy) = ((c.w.max(1.) * 9525.) as u64, (c.h.max(1.) * 9525.) as u64);
+        let ppr = self.ppr(b, None, 0, None);
+        format!("<w:p>{ppr}<w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/><wp:docPr id=\"{}\" name=\"图表 {n}\"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"{rid}\"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>", 1200 + n)
+    }
+
+    // ---------- INDEX field ----------
+
+    /// `INDEX` spanning one paragraph per cached line (sub-entries indented);
+    /// "未找到索引项。" when nothing is marked.
+    fn index_field(&mut self, columns: u8) -> String {
+        let mut lines: Vec<(u8, String)> = self.index_lines.iter().map(|l| (l.level, crate::index::line_text(l))).collect();
+        if lines.is_empty() { lines.push((1, "未找到索引项。".into())); }
+        let n = lines.len();
+        let mut s = String::new();
+        for (i, (level, text)) in lines.into_iter().enumerate() {
+            write!(s, "<w:p><w:pPr><w:ind w:left=\"{}\" w:hanging=\"200\"/></w:pPr>", 200 + (level as u32 - 1) * 200).unwrap();
+            if i == 0 { write!(s, "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> {} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>", xml(&crate::index::instr(columns))).unwrap(); }
+            write!(s, "<w:r><w:t xml:space=\"preserve\">{}</w:t></w:r>", xml(&text)).unwrap();
+            if i + 1 == n { s.push_str("<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"); }
+            s.push_str("</w:p>");
+        }
+        s
     }
 
     // ---------- TOC field ----------
@@ -1355,6 +1532,9 @@ impl DocxWriter<'_> {
         }
         if !self.endnotes.is_empty() {
             s.push_str("<Override PartName=\"/word/endnotes.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml\"/>");
+        }
+        for (name, ct, _) in &self.parts {
+            write!(s, "<Override PartName=\"/word/{name}\" ContentType=\"{ct}\"/>").unwrap();
         }
         s.push_str("</Types>");
         s
@@ -1517,6 +1697,10 @@ fn run_props(m: &Marks) -> String {
     } else if let Some(c) = m.text_color.as_ref().and_then(|n| crate::palette::text_color(&n.0)) {
         write!(r, "<w:color w:val=\"{}\"/>", hex6(c)).unwrap();
     }
+    // 字符间距 (twentieths of a point).
+    if let Some(sp) = m.ext.as_deref().and_then(|e| e.spacing).filter(|s| *s != 0.) {
+        write!(r, "<w:spacing w:val=\"{}\"/>", (sp * 20.).round().clamp(-31680., 31680.) as i32).unwrap();
+    }
     match m.vert {
         Some(crate::model::Vert::Superscript) => r.push_str("<w:vertAlign w:val=\"superscript\"/>"),
         Some(crate::model::Vert::Subscript) => r.push_str("<w:vertAlign w:val=\"subscript\"/>"),
@@ -1530,6 +1714,8 @@ fn run_props(m: &Marks) -> String {
     if let Some(fill) = shd {
         write!(r, "<w:shd w:val=\"clear\" w:fill=\"{fill}\"/>").unwrap();
     }
+    // 双行合一.
+    if m.ext.as_deref().is_some_and(|e| e.combine) { r.push_str("<w:eastAsianLayout w:id=\"1\" w:combine=\"1\"/>"); }
     if let Some(effects)=&m.word_art_effect_xml { for effect in effects { r.push_str(effect); } }
     if let Some(change) = &m.format_revision {
         let metadata = &change.metadata;
@@ -1546,6 +1732,25 @@ fn run_props(m: &Marks) -> String {
     }
     r.push_str("</w:rPr>");
     if r == "<w:rPr></w:rPr>" { String::new() } else { r }
+}
+
+/// 拼音指南: one `w:ruby` over the run (reading at half the base size);
+/// 带圈字符: an `EQ \o\ac(○,字)` field per character with the character as
+/// its cached result.
+fn east_asian_runs(rpr: &str, seg: &str, m: &Marks) -> Option<String> {
+    let ext = m.ext.as_deref()?;
+    let half_points = (m.size.unwrap_or(10.5) * 2.).round().max(2.) as u32;
+    if let Some(shape) = ext.enclose {
+        let ring = match shape { crate::model::Enclose::Circle => '○', crate::model::Enclose::Square => '□', crate::model::Enclose::Triangle => '△', crate::model::Enclose::Diamond => '◇' };
+        let mut s = String::new();
+        for ch in seg.chars() {
+            write!(s, "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r>{rpr}<w:instrText xml:space=\"preserve\">eq \\o\\ac({ring},{})</w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>{}<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>", xml(&ch.to_string()), run_text(rpr, &ch.to_string())).unwrap();
+        }
+        return Some(s);
+    }
+    let ruby = ext.ruby.as_deref().filter(|r| !r.is_empty())?;
+    let hps = (half_points / 2).max(1);
+    Some(format!("<w:r><w:ruby><w:rubyPr><w:rubyAlign w:val=\"distributeSpace\"/><w:hps w:val=\"{hps}\"/><w:hpsRaise w:val=\"{}\"/><w:hpsBaseText w:val=\"{half_points}\"/><w:lid w:val=\"zh-CN\"/></w:rubyPr><w:rt><w:r><w:rPr><w:sz w:val=\"{hps}\"/><w:szCs w:val=\"{hps}\"/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r></w:rt><w:rubyBase>{}</w:rubyBase></w:ruby></w:r>", half_points.saturating_sub(2), xml(ruby), run_text(rpr, seg)))
 }
 
 fn revision_attrs(t: &crate::model::Tracked) -> String {
@@ -1720,7 +1925,8 @@ pub(crate) fn sect_children(page: &crate::page::PageSetup) -> String {
     let mut out = format!("<w:type w:val=\"{}\"/>", page.section_start.ooxml());
     write!(out, "<w:pgSz w:w=\"{}\" w:h=\"{}\"{}/>", s.pg_w, s.pg_h, if page.portrait { "" } else { " w:orient=\"landscape\"" }).unwrap();
     write!(out, "<w:pgMar w:top=\"{}\" w:right=\"{}\" w:bottom=\"{}\" w:left=\"{}\" w:header=\"{}\" w:footer=\"{}\" w:gutter=\"0\"/>", s.top, s.right, s.bottom, s.left, s.header, s.footer).unwrap();
-    out.push_str("<w:cols w:space=\"425\"/>");
+    if let Some(b) = &page.borders { out.push_str(&b.ooxml()); }
+    match &page.columns { Some(c) if c.count > 1 => out.push_str(&c.ooxml(page.content_w())), _ => out.push_str("<w:cols w:space=\"425\"/>") }
     if page.title_page {
         out.push_str("<w:titlePg/>");
     }
@@ -1857,6 +2063,46 @@ const THEME: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"
     <a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>\
     </a:themeElements><a:objectDefaults/><a:extraClrSchemeLst/></a:theme>";
 
+const FIELD_END: &str = "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>";
+
+/// styles.xml: the built-in set plus the document's custom 样式.
+fn styles_xml(styles: &[crate::model::StyleDef], tables: &[&str]) -> String {
+    let mut custom: String = styles.iter().filter(|s| crate::editor::styles::builtin_level(&s.id).is_none()).map(style_xml).collect();
+    custom.extend(tables.iter().filter_map(|id| crate::table_style::table_style(id)).map(crate::table_style::style_xml));
+    if custom.is_empty() { return STYLES.to_string(); }
+    let end = STYLES.rfind("</w:styles>").unwrap_or(STYLES.len());
+    format!("{}{custom}\n{}", &STYLES[..end], &STYLES[end..])
+}
+
+/// One custom paragraph `w:style` (pPr: spacing, ind, jc; rPr: rFonts, b, i, color, sz).
+fn style_xml(d: &crate::model::StyleDef) -> String {
+    let mut x = format!("<w:style w:type=\"paragraph\" w:customStyle=\"1\" w:styleId=\"{}\"><w:name w:val=\"{}\"/>", xml_attr(&d.id), xml_attr(&d.name));
+    if let Some(b) = &d.based_on { write!(x, "<w:basedOn w:val=\"{}\"/>", xml_attr(b)).unwrap(); }
+    x.push_str("<w:qFormat/><w:pPr>");
+    if d.space_before.is_some() || d.space_after.is_some() || d.line_spacing.is_some() {
+        x.push_str("<w:spacing");
+        if let Some(v) = d.space_before { write!(x, " w:before=\"{}\"", crate::page::px_to_twips(v)).unwrap(); }
+        if let Some(v) = d.space_after { write!(x, " w:after=\"{}\"", crate::page::px_to_twips(v)).unwrap(); }
+        if let Some(v) = d.line_spacing { write!(x, " w:line=\"{}\" w:lineRule=\"auto\"", (v * 240.).round() as i32).unwrap(); }
+        x.push_str("/>");
+    }
+    if d.indent_left.is_some() || d.indent_first.is_some() {
+        x.push_str("<w:ind");
+        if let Some(v) = d.indent_left { write!(x, " w:left=\"{}\"", crate::page::px_to_twips(v)).unwrap(); }
+        if let Some(v) = d.indent_first { write!(x, " w:firstLine=\"{}\"", crate::page::px_to_twips(v)).unwrap(); }
+        x.push_str("/>");
+    }
+    if let Some(a) = &d.align { write!(x, "<w:jc w:val=\"{}\"/>", xml_attr(a)).unwrap(); }
+    x.push_str("</w:pPr><w:rPr>");
+    if let Some(f) = &d.font { let f = xml_attr(f); write!(x, "<w:rFonts w:ascii=\"{f}\" w:hAnsi=\"{f}\" w:eastAsia=\"{f}\"/>").unwrap(); }
+    if let Some(b) = d.bold { x.push_str(if b { "<w:b/>" } else { "<w:b w:val=\"0\"/>" }); }
+    if let Some(i) = d.italic { x.push_str(if i { "<w:i/>" } else { "<w:i w:val=\"0\"/>" }); }
+    if let Some(c) = d.color { write!(x, "<w:color w:val=\"{:06X}\"/>", c & 0xFF_FFFF).unwrap(); }
+    if let Some(sz) = d.size { let h = (sz * 2.).round() as u32; write!(x, "<w:sz w:val=\"{h}\"/><w:szCs w:val=\"{h}\"/>").unwrap(); }
+    x.push_str("</w:rPr></w:style>");
+    x.replace("<w:pPr></w:pPr>", "").replace("<w:rPr></w:rPr>", "")
+}
+
 /// styles.xml: the 26 styleIds of §9.2 plus ListParagraph / QuoteIntense
 /// (Word built-in names so the file keeps editing naturally).
 /// pPr child order is schema-fixed: pStyle, pBdr, shd, tabs, spacing, ind, jc.
@@ -1913,6 +2159,16 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The package with `parts` (xml/rels text) replacing or adding entries.
+    fn zip_parts(parts: &std::collections::HashMap<String, String>) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+        let mut names: Vec<_> = parts.keys().collect();
+        names.sort_by_key(|n| (n.as_str() != "[Content_Types].xml", n.to_string()));
+        for name in names { z.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap(); z.write_all(parts[name].as_bytes()).unwrap(); }
+        z.finish().unwrap().into_inner()
     }
 
     fn assert_textbox_fill_xml(bytes: &[u8], expected: &str) {
@@ -2700,6 +2956,8 @@ mod tests {
             shape: crate::model::BoxShape::Ellipse,
             wrap: Some(crate::model::ImageWrap::Square),
             word_art: None,
+            pos: (0., 0.),
+            vertical: false,
         };
         let mut body = RichText::plain("框内 ");
         body.push("加粗", Marks { bold: true, ..Default::default() });
@@ -2729,6 +2987,367 @@ mod tests {
         assert_eq!(back.doc.blocks[0].text.text, "框内 加粗");
         assert!(back.doc.blocks[0].text.spans().any(|(r, m)| &back.doc.blocks[0].text.text[r] == "加粗" && m.bold));
         assert_eq!(t.word_art, None);
+    }
+
+    /// 插入 › 形状: every gallery preset keeps its geometry, colors, size,
+    /// floating offset and body through DOCX and DocxXML.
+    #[test]
+    fn shape_gallery_round_trips_geometry_offsets_and_text() {
+        use crate::model::{BoxShape, ImageWrap, TextBox};
+        let blocks: Vec<Block> = BoxShape::GALLERY.iter().enumerate().map(|(i, (shape, zh, _))| {
+            let t = TextBox { shape: *shape, w: Some(100. + i as f32 * 10.), h: Some(60.), fill: Some(ColorName("#4472C4".into())), stroke: Some(ColorName("#2F5597".into())), stroke_w: 2., wrap: (i % 2 == 0).then_some(ImageWrap::InFront), pos: if i % 2 == 0 { (12. * i as f32, 30.) } else { (0., 0.) }, ..Default::default() };
+            Block::new(BlockKind::TextBox(t), RichText::plain(if *shape == BoxShape::Line { "" } else { zh }))
+        }).collect();
+        let doc = Document { title: RichText::plain("shapes"), blocks: blocks.clone(), ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let parts = unzip(&bytes);
+        check_xml(&parts);
+        for (shape, ..) in BoxShape::GALLERY { assert!(parts["word/document.xml"].contains(&format!("prst=\"{}\"", shape.name())), "{shape:?}"); }
+        let back = import(&bytes, &ImportOptions::default()).unwrap();
+        let got: Vec<_> = back.doc.blocks.iter().filter_map(|b| match &b.kind { BlockKind::TextBox(t) => Some((t.clone(), b.text.text.clone())), _ => None }).collect();
+        assert_eq!(got.len(), blocks.len());
+        for (b, (t, text)) in blocks.iter().zip(&got) {
+            let BlockKind::TextBox(want) = &b.kind else { unreachable!() };
+            assert_eq!((t.shape, t.wrap, t.fill.as_ref().map(|c| c.0.as_str()), t.stroke.as_ref().map(|c| c.0.as_str())), (want.shape, want.wrap, Some("4472C4"), Some("2F5597")));
+            assert!((t.w.unwrap() - want.w.unwrap()).abs() < 0.5 && (t.stroke_w - 2.).abs() < 0.01, "{t:?}");
+            if want.wrap.is_some() { assert!((t.pos.0 - want.pos.0).abs() < 0.5 && (t.pos.1 - want.pos.1).abs() < 0.5, "{t:?}"); }
+            assert_eq!(text, &b.text.text);
+        }
+        let xml = crate::docxml::serialize(&back.doc);
+        let again = crate::docxml::parse(&xml).unwrap();
+        assert_eq!(crate::docxml::serialize(&again), xml);
+        assert!(xml.contains("shape=\"star5\"") && xml.contains("pos-x=\"48\""), "{xml}");
+    }
+
+    /// 插入 › 图表: every chart kind writes a `c:chartSpace` part and reads
+    /// back with its data, title, size and colors; DocxXML keeps it too.
+    #[test]
+    fn charts_round_trip_through_docx_parts_and_docxml() {
+        use crate::model::ChartBlock;
+        use pureoffice_opc::chart::ChartKind;
+        let kinds = ChartKind::ALL;
+        let blocks: Vec<Block> = kinds.iter().enumerate().map(|(i, k)| {
+            let mut c = ChartBlock::sample(*k);
+            c.chart.title = format!("图表 {i}"); c.w = 400. + i as f32 * 10.; c.h = 250.;
+            if *k == ChartKind::Column { c.chart.colors = vec![Some(0xC00000), None, Some(0x00B050)]; c.chart.series[1].values[2] = None; }
+            Block::new(BlockKind::Chart(Box::new(c)), RichText::default())
+        }).collect();
+        let doc = Document { title: RichText::plain("charts"), blocks: blocks.clone(), ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let parts = unzip(&bytes);
+        check_xml(&parts);
+        assert!(parts.contains_key("word/charts/chart5.xml") && parts["[Content_Types].xml"].contains("/word/charts/chart1.xml"));
+        assert!(parts["word/_rels/document.xml.rels"].contains("relationships/chart\" Target=\"charts/chart1.xml"));
+        let back = import(&bytes, &ImportOptions::default()).unwrap();
+        let got: Vec<_> = back.doc.blocks.iter().filter_map(|b| match &b.kind { BlockKind::Chart(c) => Some(c.as_ref().clone()), _ => None }).collect();
+        assert_eq!(got.len(), kinds.len());
+        for (want, got) in blocks.iter().zip(&got) {
+            let BlockKind::Chart(want) = &want.kind else { unreachable!() };
+            assert_eq!(got.chart, want.chart);
+            assert!((got.w - want.w).abs() < 0.5 && (got.h - want.h).abs() < 0.5);
+        }
+        let xml = crate::docxml::serialize(&back.doc);
+        assert_eq!(crate::docxml::serialize(&crate::docxml::parse(&xml).unwrap()), xml);
+        assert!(xml.contains("<chart type=\"pie\"") && xml.contains("values=\"2.4,4.4,,2.8\""), "{xml}");
+        // Saved over a source package, the chart part travels too.
+        let source = pureoffice_opc::Package::read(&bytes).unwrap();
+        let again = export_preserving(&back.doc, &Options::default(), Some(&source), pureoffice_opc::FileKind::Docx).unwrap();
+        let reread = import(&again.bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(reread.doc.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Chart(_))).count(), kinds.len());
+    }
+
+    /// 书签 (`w:bookmarkStart/End`) and 域 (REF / PAGEREF / MERGEFIELD as
+    /// complex fields) read back as the same marks; Word's own `_Toc` /
+    /// `_GoBack` bookmarks and point bookmarks are left out.
+    #[test]
+    fn bookmarks_and_fields_round_trip() {
+        let mark = |t: &str, f: &dyn Fn(&mut crate::model::MarkExt)| { let mut m = Marks::default(); m.ext_mut(f); let mut r = RichText::default(); r.push(t, m); r };
+        let mut p0 = RichText::plain("第一章 ");
+        p0.append(&mark("总则", &|e| e.bookmark = Some("总则".into())));
+        let mut bold = mark("条款", &|e| e.bookmark = Some("_Ref123".into()));
+        bold.runs[0].marks.bold = true;
+        p0.append(&bold);
+        let mut p1 = RichText::plain("参见");
+        p1.append(&mark("总则", &|e| e.field = Some("REF 总则 \\h".into())));
+        p1.append(&RichText::plain("第"));
+        p1.append(&mark("1", &|e| e.field = Some("PAGEREF 总则 \\h".into())));
+        p1.append(&RichText::plain("页，致"));
+        p1.append(&mark("«姓名»", &|e| e.field = Some("MERGEFIELD 姓名".into())));
+        // A 题注 paragraph numbered by SEQ.
+        let mut p2 = RichText::plain("表 ");
+        p2.append(&mark("1", &|e| e.field = Some("SEQ 表 \\* ARABIC".into())));
+        p2.append(&RichText::plain(" 数据"));
+        let mut cap = Block::new(BlockKind::Text, p2);
+        cap.align = crate::model::Align::Center;
+        cap.ext_mut(|e| e.style = Some("Caption".into()));
+        let mut doc = Document { blocks: vec![Block::new(BlockKind::Heading { level: 1, seq_auto: false }, p0), Block::new(BlockKind::Text, p1), cap], ..Default::default() };
+        for _ in 0..2 {
+            let bytes = export(&doc, &Default::default()).bytes;
+            let parts = unzip(&bytes);
+            check_xml(&parts);
+            let body = &parts["word/document.xml"];
+            assert!(body.contains("w:name=\"总则\"/>") && body.contains("w:name=\"_Ref123\"/>"), "{body}");
+            assert!(body.contains("<w:instrText xml:space=\"preserve\"> REF 总则 \\h </w:instrText>"), "{body}");
+            assert_eq!(body.matches("w:fldCharType=\"begin\"").count(), 4);
+            let out = import(&bytes, &ImportOptions::default()).unwrap();
+            for i in 0..2 { assert_eq!(out.doc.blocks[i].text, doc.blocks[i].text, "block {i}"); }
+            assert_eq!((&out.doc.blocks[2].text, out.doc.blocks[2].align, &out.doc.blocks[2].ext), (&doc.blocks[2].text, doc.blocks[2].align, &doc.blocks[2].ext));
+            doc = out.doc;
+        }
+        // Word's markup: hidden and point bookmarks drop, an uncached MERGEFIELD gets its «name».
+        let xml = "<w:p><w:bookmarkStart w:id=\"0\" w:name=\"_GoBack\"/><w:bookmarkEnd w:id=\"0\"/><w:bookmarkStart w:id=\"1\" w:name=\"pt\"/><w:bookmarkEnd w:id=\"1\"/><w:r><w:t>称呼</w:t></w:r><w:fldSimple w:instr=\" MERGEFIELD 称呼 \"/></w:p>";
+        let out = import(&mk_docx(&[("word/document.xml", &format!("<?xml version=\"1.0\"?><w:document xmlns:w=\"x\"><w:body>{xml}</w:body></w:document>"))]), &ImportOptions::default()).unwrap();
+        let t = &out.doc.blocks[0].text;
+        assert_eq!(t.text, "称呼«称呼»");
+        assert!(t.spans().all(|(_, m)| m.ext().bookmark.is_none()));
+        assert_eq!(t.spans().last().unwrap().1.ext().field.as_deref(), Some("MERGEFIELD 称呼"));
+    }
+
+    /// 样式 (custom styles in styles.xml + `w:pStyle`), 段落边框 (`w:pBdr`)
+    /// and 制表位 (`w:tabs`) read back the same, twice over.
+    #[test]
+    fn styles_paragraph_borders_and_tabs_round_trip() {
+        use crate::model::{ParaBorders, StyleDef, TabAlign, TabLeader, TabStop};
+        let style = StyleDef { id: "KeyPoint".into(), name: "要点".into(), based_on: Some("Normal".into()), font: Some("黑体".into()), size: Some(14.), color: Some(0x1F4E79), bold: Some(true), italic: Some(false), align: Some("center".into()), space_before: Some(12.), space_after: Some(6.), line_spacing: Some(1.5), indent_left: Some(28.), indent_first: Some(24.) };
+        let child = StyleDef { id: "KeyPoint2".into(), name: "要点二".into(), based_on: Some("KeyPoint".into()), italic: Some(true), ..Default::default() };
+        let mut doc = Document { blocks: vec![Block::text("样式段落"), Block::text("目录项\t12"), Block::text("普通")], styles: vec![style, child], ..Default::default() };
+        doc.blocks[0].ext_mut(|e| { e.style = Some("KeyPoint".into()); e.borders = Some(ParaBorders { line: crate::page::BorderLine { style: crate::page::LineStyle::Double, color: 0xC00000, width: 1.5, space: 4. }, sides: [true, true, true, true] }); });
+        doc.blocks[1].ext_mut(|e| { e.style = Some("KeyPoint2".into()); e.tabs = vec![TabStop { pos: 96., align: TabAlign::Center, leader: TabLeader::None }, TabStop { pos: 552., align: TabAlign::Right, leader: TabLeader::Dot }]; e.borders = Some(ParaBorders { line: crate::page::BorderLine { style: crate::page::LineStyle::Single, color: 0, width: 0.5, space: 1. }, sides: [false, false, true, false] }); });
+        for _ in 0..2 {
+            let bytes = export(&doc, &Default::default()).bytes;
+            let parts = unzip(&bytes);
+            check_xml(&parts);
+            assert!(parts["word/styles.xml"].contains("w:customStyle=\"1\" w:styleId=\"KeyPoint\"><w:name w:val=\"要点\"/><w:basedOn w:val=\"Normal\"/>"), "{}", parts["word/styles.xml"]);
+            let body = &parts["word/document.xml"];
+            assert!(body.contains("<w:pStyle w:val=\"KeyPoint\"/><w:pBdr><w:top w:val=\"double\" w:sz=\"12\" w:space=\"4\" w:color=\"C00000\"/>"), "{body}");
+            assert!(body.contains("<w:tabs><w:tab w:val=\"center\" w:pos=\"1440\"/><w:tab w:val=\"right\" w:leader=\"dot\" w:pos=\"8280\"/></w:tabs>"), "{body}");
+            let out = import(&bytes, &ImportOptions::default()).unwrap();
+            assert_eq!(out.doc.styles, doc.styles);
+            for i in 0..3 { assert_eq!(out.doc.blocks[i].ext, doc.blocks[i].ext, "block {i}"); }
+            doc = out.doc;
+        }
+        // DocxXML keeps them too.
+        let back = crate::docxml::parse(&crate::docxml::serialize(&doc)).unwrap();
+        assert_eq!((back.styles, back.blocks[0].ext.clone()), (doc.styles.clone(), doc.blocks[0].ext.clone()));
+    }
+
+    /// 表格样式: `w:tblStyle` + `w:tblLook` with the style's definition in
+    /// styles.xml read back as the same look, 标题行 and 首列, twice over;
+    /// an unknown style stays a plain table.
+    #[test]
+    fn table_styles_round_trip() {
+        use crate::model::{TableCell, TableLook};
+        let rows: Vec<Vec<TableCell>> = (0..4).map(|r| (0..3).map(|c| TableCell { blocks: vec![Block::text(&format!("{r}{c}"))], ..TableCell::empty() }).collect()).collect();
+        let t = Table { column_grid: None, column_revisions: vec![None; 3], col_widths: vec![100.; 3], col_aligns: vec![], header_rows: 1, header_col: true, row_revisions: vec![None; 4], rows };
+        let mut styled = Block::new(BlockKind::Table(t.clone()), RichText::default());
+        styled.ext_mut(|e| e.table = Some(TableLook { style: "GridTable4-Accent2".into(), banded_rows: true, banded_cols: false, last_row: true }));
+        let mut doc = Document { blocks: vec![styled, Block::text("间隔"), Block::new(BlockKind::Table(Table { header_col: false, ..t }), RichText::default())], ..Default::default() };
+        for _ in 0..2 {
+            let bytes = export(&doc, &Default::default()).bytes;
+            let parts = unzip(&bytes);
+            check_xml(&parts);
+            assert_eq!(parts["word/styles.xml"].matches("w:styleId=\"GridTable4-Accent2\"").count(), 1);
+            assert!(parts["word/styles.xml"].contains("<w:tblStylePr w:type=\"firstRow\"><w:rPr><w:b/><w:bCs/><w:color w:val=\"FFFFFF\"/></w:rPr><w:tcPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"ED7D31\"/>"));
+            let body = &parts["word/document.xml"];
+            assert!(body.contains("<w:tblStyle w:val=\"GridTable4-Accent2\"/>") && body.contains("w:firstRow=\"1\" w:lastRow=\"1\" w:firstColumn=\"1\" w:lastColumn=\"0\" w:noHBand=\"0\" w:noVBand=\"1\""), "{body}");
+            let out = import(&bytes, &ImportOptions::default()).unwrap();
+            let tables: Vec<_> = out.doc.blocks.iter().filter_map(|b| match &b.kind { BlockKind::Table(t) => Some((b.ext.clone(), t.header_rows, t.header_col)), _ => None }).collect();
+            assert_eq!(tables, vec![(doc.blocks[0].ext.clone(), 1, true), (None, 1, false)]);
+            doc = out.doc;
+        }
+        // A Word document's built-in style id maps onto the library; the
+        // legacy `w:val` mask says first row + first column + row bands.
+        let xml = String::from("<w:tbl><w:tblPr><w:tblStyle w:val=\"GridTable5Dark-Accent1\"/><w:tblLook w:val=\"04A0\"/></w:tblPr><w:tblGrid><w:gridCol w:w=\"2000\"/><w:gridCol w:w=\"2000\"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr><w:tr><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>");
+        let out = import(&mk_docx(&[("word/document.xml", &format!("<?xml version=\"1.0\"?><w:document xmlns:w=\"x\"><w:body>{xml}</w:body></w:document>"))]), &ImportOptions::default()).unwrap();
+        let b = out.doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Table(_))).unwrap();
+        let BlockKind::Table(t) = &b.kind else { unreachable!() };
+        assert_eq!((b.ext().table.map(|l| (l.style, l.banded_rows)), t.header_rows, t.header_col), (Some(("GridTable5Dark-Accent1".into(), true)), 1, true));
+    }
+
+    /// 竖排: text boxes (`wps:bodyPr vert="eaVert"` + the VML layout flow)
+    /// and table cells (`w:textDirection tbRl`) read back vertical.
+    #[test]
+    fn vertical_text_round_trips() {
+        let tb = crate::model::TextBox { w: Some(80.), h: Some(160.), vertical: true, ..Default::default() };
+        let mut cell = TableCell { blocks: vec![Block::text("竖排")], ..TableCell::empty() };
+        cell.vertical = true;
+        let t = Table { column_grid: None, column_revisions: vec![None; 2], col_widths: vec![100.; 2], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None; 2], rows: vec![vec![cell, TableCell::empty()], vec![TableCell::empty(), TableCell::empty()]] };
+        let mut doc = Document { blocks: vec![Block::new(BlockKind::TextBox(tb), RichText::plain("竖排文字")), Block::new(BlockKind::Table(t), RichText::default())], ..Default::default() };
+        for _ in 0..2 {
+            let bytes = export(&doc, &Default::default()).bytes;
+            let body = &unzip(&bytes)["word/document.xml"];
+            assert!(body.contains("vert=\"eaVert\"") && body.contains("layout-flow:vertical-ideographic") && body.contains("<w:textDirection w:val=\"tbRl\"/>"), "{body}");
+            let out = import(&bytes, &ImportOptions::default()).unwrap();
+            assert!(out.doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::TextBox(t) if t.vertical)));
+            let BlockKind::Table(t) = &out.doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Table(_))).unwrap().kind else { unreachable!() };
+            assert!(t.rows[0][0].vertical && !t.rows[0][1].vertical);
+            doc = out.doc;
+        }
+    }
+
+    /// 字符间距: `w:rPr/w:spacing` (twentieths of a point) both ways.
+    #[test]
+    fn east_asian_layout_round_trips() {
+        let mut t = RichText::default();
+        t.push("前", Marks::default());
+        let mut ruby = Marks::default();
+        ruby.ext_mut(|e| e.ruby = Some("pīn yīn".into()));
+        t.push("拼音", ruby);
+        let mut ring = Marks { bold: true, ..Default::default() };
+        ring.ext_mut(|e| e.enclose = Some(crate::model::Enclose::Circle));
+        t.push("甲", ring.clone());
+        ring.ext_mut(|e| e.enclose = Some(crate::model::Enclose::Diamond));
+        t.push("乙", ring);
+        let mut two = Marks::default();
+        two.ext_mut(|e| e.combine = true);
+        t.push("双行合一", two);
+        t.push("后", Marks::default());
+        let mut doc = Document { blocks: vec![Block::new(BlockKind::Text, t)], ..Default::default() };
+        for _ in 0..2 {
+            let bytes = export(&doc, &Default::default()).bytes;
+            let body = &unzip(&bytes)["word/document.xml"];
+            assert!(body.contains("<w:ruby>") && body.contains("pīn yīn</w:t></w:r></w:rt><w:rubyBase>"), "{body}");
+            assert!(body.contains("eq \\o\\ac(○,甲)") && body.contains("eq \\o\\ac(◇,乙)"), "{body}");
+            assert!(body.contains("<w:eastAsianLayout w:id=\"1\" w:combine=\"1\"/>"), "{body}");
+            let out = import(&bytes, &ImportOptions::default()).unwrap();
+            let b = &out.doc.blocks[0].text;
+            assert_eq!(b.text, "前拼音甲乙双行合一后");
+            let got: Vec<_> = b.spans().map(|(r, m)| (b.text[r].to_string(), m.ext().ruby, m.ext().enclose, m.ext().combine, m.bold)).collect();
+            assert_eq!(got, vec![
+                ("前".into(), None, None, false, false),
+                ("拼音".into(), Some("pīn yīn".into()), None, false, false),
+                ("甲".into(), None, Some(crate::model::Enclose::Circle), false, true),
+                ("乙".into(), None, Some(crate::model::Enclose::Diamond), false, true),
+                ("双行合一".into(), None, None, true, false),
+                ("后".into(), None, None, false, false),
+            ]);
+            doc = out.doc;
+        }
+        // Word's own 带圈字符 code (an enlarged ring, the character raised).
+        assert_eq!(super::import::eq_enclose_for_test("eq \\o\\ac(○,\\s\\up 1(字))"), Some((crate::model::Enclose::Circle, "字".into())));
+    }
+
+    #[test]
+    fn character_spacing_round_trips() {
+        let mut t = RichText::default();
+        t.push("普通", Marks::default());
+        let mut wide = Marks { bold: true, ..Default::default() };
+        wide.ext_mut(|e| e.spacing = Some(2.));
+        t.push("加宽", wide);
+        let mut tight = Marks::default();
+        tight.ext_mut(|e| e.spacing = Some(-0.5));
+        t.push("紧缩", tight);
+        let mut doc = Document { blocks: vec![Block::new(BlockKind::Text, t)], ..Default::default() };
+        for _ in 0..2 {
+            let bytes = export(&doc, &Default::default()).bytes;
+            let body = &unzip(&bytes)["word/document.xml"];
+            assert!(body.contains("<w:spacing w:val=\"40\"/>") && body.contains("<w:spacing w:val=\"-10\"/>"), "{body}");
+            let out = import(&bytes, &ImportOptions::default()).unwrap();
+            let got: Vec<_> = out.doc.blocks[0].text.spans().map(|(r, m)| (out.doc.blocks[0].text.text[r].to_string(), m.ext().spacing)).collect();
+            assert_eq!(got, vec![("普通".into(), None), ("加宽".into(), Some(2.)), ("紧缩".into(), Some(-0.5))]);
+            doc = out.doc;
+        }
+    }
+
+    /// 首字下沉: the letter goes out as Word's framed `w:dropCap` paragraph
+    /// and joins its paragraph again on the way back, twice over.
+    #[test]
+    fn drop_caps_round_trip() {
+        use crate::model::DropCap;
+        let mut a = Block::text("春眠不觉晓，处处闻啼鸟。夜来风雨声，花落知多少。");
+        a.ext_mut(|e| e.drop_cap = Some(DropCap { lines: 3, margin: false, font: None, distance: 6. }));
+        let mut b = Block::text("Margin cap");
+        b.ext_mut(|e| { e.drop_cap = Some(DropCap { lines: 2, margin: true, font: Some("黑体".into()), distance: 0. }); e.borders = Some(crate::model::ParaBorders { line: Default::default(), sides: [true; 4] }); });
+        let mut doc = Document { blocks: vec![a, Block::text("中间"), b], ..Default::default() };
+        for _ in 0..2 {
+            let bytes = export(&doc, &Default::default()).bytes;
+            let parts = unzip(&bytes);
+            check_xml(&parts);
+            let body = &parts["word/document.xml"];
+            assert!(body.contains("<w:framePr w:dropCap=\"drop\" w:lines=\"3\" w:hSpace=\"90\""), "{body}");
+            assert!(body.contains("<w:framePr w:dropCap=\"margin\" w:lines=\"2\""), "{body}");
+            assert!(body.contains("<w:t xml:space=\"preserve\">春</w:t>") || body.contains("<w:t>春</w:t>"), "{body}");
+            let out = import(&bytes, &ImportOptions::default()).unwrap();
+            let texts: Vec<_> = out.doc.blocks.iter().map(|b| b.text.text.clone()).collect();
+            assert_eq!(texts, doc.blocks.iter().map(|b| b.text.text.clone()).collect::<Vec<_>>());
+            for i in [0, 2] { assert_eq!(out.doc.blocks[i].ext, doc.blocks[i].ext, "block {i}"); }
+            assert!(out.doc.blocks[0].text.spans().all(|(_, m)| m.size.is_none()), "the letter's big size stays in the frame");
+            doc = out.doc;
+        }
+    }
+
+    /// 水印 / 页面边框 / 分栏: header VML watermark, `w:pgBorders` and
+    /// `w:cols` read back the same, twice over; the watermark paragraph
+    /// never leaks into the header text.
+    #[test]
+    fn watermark_page_borders_and_columns_round_trip() {
+        use crate::page::{BorderApply, BorderLine, Columns, LineStyle, PageBorders, Watermark};
+        let mut page = PageSetup::default();
+        page.header.text = "页眉文字".into();
+        page.watermark = Some(Watermark::Text { text: "机密文件".into(), font: "黑体".into(), size: 54., color: 0xFF0000, semi: true, diagonal: true });
+        page.borders = Some(PageBorders { line: BorderLine { style: LineStyle::Double, color: 0x2F5597, width: 1.5, space: 24. }, sides: [true, false, true, false], from_page: true, apply: BorderApply::NotFirst });
+        page.columns = Some(Columns { count: 2, space: 28., widths: vec![], separator: true });
+        let mut doc = Document { blocks: vec![Block::text("正文")], ..Default::default() };
+        for _ in 0..2 {
+            let bytes = export(&doc, &Options { page: Some(&page), ..Default::default() }).bytes;
+            let parts = unzip(&bytes);
+            check_xml(&parts);
+            let header = parts.iter().find(|(k, v)| k.starts_with("word/header") && v.contains("PowerPlusWaterMarkObject")).map(|(_, v)| v.clone()).expect("a header carries the watermark");
+            assert!(header.contains("string=\"机密文件\"") && header.contains("rotation:315") && header.contains("opacity"), "{header}");
+            let body = &parts["word/document.xml"];
+            assert!(body.contains("<w:pgBorders w:display=\"notFirstPage\" w:offsetFrom=\"page\"><w:top w:val=\"double\" w:sz=\"12\" w:space=\"24\" w:color=\"2F5597\"/><w:bottom"), "{body}");
+            assert!(body.contains("<w:cols w:num=\"2\" w:sep=\"1\" w:space=\"420\"/>"), "{body}");
+            let out = import(&bytes, &ImportOptions::default()).unwrap();
+            assert_eq!((&out.page.watermark, &out.page.borders, &out.page.columns), (&page.watermark, &page.borders, &page.columns));
+            assert_eq!(out.page.header.text, "页眉文字");
+            (doc, page) = (out.doc, out.page);
+        }
+        // Word's gallery watermark sits in a `Watermarks` w:sdt and uses
+        // named colors and an auto (1pt, fit-to-shape) size.
+        let bytes = export(&doc, &Options { page: Some(&page), ..Default::default() }).bytes;
+        let mut parts = unzip(&bytes);
+        let header = parts.keys().find(|k| k.starts_with("word/header") && parts[*k].contains("PowerPlusWaterMarkObject")).cloned().unwrap();
+        let xml = parts[&header].clone();
+        let start = xml.find("<w:p><w:pPr><w:pStyle w:val=\"Header\"/></w:pPr><w:r><w:rPr><w:noProof/>").unwrap();
+        let end = start + xml[start..].find("</w:p>").unwrap() + 6;
+        let sdt = format!("<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val=\"Watermarks\"/></w:docPartObj></w:sdtPr><w:sdtContent>{}</w:sdtContent></w:sdt>", xml[start..end].replace("fillcolor=\"#FF0000\"", "fillcolor=\"silver\"").replace("font-size:54pt", "font-size:1pt"));
+        parts.insert(header, format!("{}{sdt}{}", &xml[..start], &xml[end..]));
+        let out = import(&zip_parts(&parts), &ImportOptions::default()).unwrap();
+        assert!(matches!(&out.page.watermark, Some(Watermark::Text { text, size, color: 0xC0C0C0, .. }) if text == "机密文件" && *size == 0.), "{:?}", out.page.watermark);
+        assert_eq!(out.page.header.text, "页眉文字");
+        // Unequal 偏左 columns and a picture watermark.
+        let mut png = vec![];
+        image::DynamicImage::new_rgb8(4, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let src = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png));
+        page.watermark = Some(Watermark::Image { src: src.clone(), scale: 0., washout: true });
+        page.columns = Some(Columns { count: 2, space: 28., widths: vec![200., 400.], separator: false });
+        let bytes = export(&doc, &Options { page: Some(&page), ..Default::default() }).bytes;
+        let parts = unzip(&bytes);
+        assert!(parts["word/document.xml"].contains("w:equalWidth=\"0\"><w:col w:w="));
+        let out = import(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(out.page.watermark, Some(Watermark::Image { src, scale: 0., washout: true }));
+        let cols = out.page.columns.clone().unwrap();
+        assert_eq!((cols.count, cols.widths.len()), (2, 2));
+        assert!((cols.widths[1] / cols.widths[0] - 2.).abs() < 0.01, "{cols:?}");
+        let json = serde_json::to_string(&out.page).unwrap();
+        assert_eq!(serde_json::from_str::<PageSetup>(&json).unwrap(), out.page);
+    }
+
+    /// A preset shape without a text body (common in real documents) still
+    /// imports as an editable shape.
+    #[test]
+    fn bare_preset_shape_without_textbody_imports_as_shape() {
+        let t = crate::model::TextBox { shape: crate::model::BoxShape::Triangle, ..Default::default() };
+        let doc = Document { title: RichText::plain("s"), blocks: vec![Block::new(BlockKind::TextBox(t), RichText::default())], ..Default::default() };
+        let bytes = export(&doc, &Options::default()).bytes;
+        let mut parts = unzip(&bytes);
+        let body = parts["word/document.xml"].clone();
+        let start = body.find("<wps:txbx>").unwrap(); let end = body.find("</wps:txbx>").unwrap() + "</wps:txbx>".len();
+        let fb0 = body.find("<mc:Fallback>").unwrap(); let fb1 = body.find("</mc:Fallback>").unwrap() + "</mc:Fallback>".len();
+        let stripped = format!("{}{}{}", &body[..start], &body[end..fb0], &body[fb1..]);
+        parts.insert("word/document.xml".into(), stripped);
+        let back = import(&zip_parts(&parts), &ImportOptions::default()).unwrap();
+        assert!(back.doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::TextBox(t) if t.shape == crate::model::BoxShape::Triangle)), "{:?}", back.doc.blocks);
     }
 
     #[test]

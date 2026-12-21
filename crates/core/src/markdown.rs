@@ -172,6 +172,7 @@ impl Writer<'_> {
             },
             // 文本框: Markdown has no box — the body quotes as a note.
             BlockKind::TextBox(_) => indent(&text, "> "),
+            BlockKind::Chart(c) => format!("<!-- 图表: {} -->", c.chart.title.replace("--", "—")),
             BlockKind::Table(t) => {let break_markup=self.break_markup.clone();let html_document=self.html_document_paths;table(t, &mut |f| self.file_link(f),&break_markup,html_document)},
             BlockKind::Grid | BlockKind::Column { .. } => self.blocks(&b.children),
             // An add-on block: Markdown has nothing for it.

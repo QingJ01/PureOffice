@@ -19,6 +19,7 @@
 #![allow(dead_code)]
 
 mod find;
+mod form;
 mod forms;
 mod panels;
 mod symbols;
@@ -32,6 +33,7 @@ use std::collections::HashMap;
 
 #[allow(unused_imports)] // the API WriterView wires up (nothing imports it yet)
 pub use find::{FindBar, FindEvent};
+pub use form::{FormSpec, FormValues, Row};
 #[allow(unused_imports)]
 pub use forms::*;
 #[allow(unused_imports)]
@@ -93,6 +95,8 @@ pub enum DialogResult {
     TrackingAuthor(String),
     /// 插入 › 符号: the text to insert at the caret.
     InsertSymbol(String),
+    /// A declared form (`Dialogs::open_form`): values keyed by row.
+    Form(FormValues),
 }
 
 /// Event the [`Dialogs`] host emits.
@@ -128,6 +132,7 @@ pub enum Dialog {
     FromTemplate(TemplateDialog),
     TrackingAuthor,
     Symbol(SymbolDialog),
+    Form(form::FormDialog),
 }
 
 impl Dialog {
@@ -151,6 +156,7 @@ impl Dialog {
             FromTemplate(_) => DialogKind::FromTemplate,
             TrackingAuthor => DialogKind::TrackingAuthor,
             Symbol(_) => DialogKind::Symbol,
+            Form(_) => DialogKind::Form,
         }
     }
 
@@ -167,6 +173,7 @@ impl Dialog {
             HeaderFooter(d) => Some(&mut d.error),
             TocLevel(d) => Some(&mut d.error),
             Symbol(d) => Some(&mut d.error),
+            Form(d) => Some(&mut d.error),
             TableSize | TableGrid | WordCount(_) | About(_) | FromTemplate(_) | TrackingAuthor => None,
         }
     }
@@ -193,6 +200,7 @@ pub enum DialogKind {
     FromTemplate,
     TrackingAuthor,
     Symbol,
+    Form,
 }
 
 impl DialogKind {
@@ -216,6 +224,7 @@ impl DialogKind {
             FromTemplate => "dlg-fromtemplate",
             TrackingAuthor => "dlg-track-author",
             Symbol => "dlg-symbol",
+            Form => "dlg-form",
         }
     }
 
@@ -233,7 +242,7 @@ impl DialogKind {
             DialogKind::Caption => &[Caption],
             DialogKind::TrackingAuthor => &[TrackAuthor],
             DialogKind::HeaderFooter => &[HeaderText, FooterText],
-            DialogKind::TableGrid | DialogKind::WordCount | DialogKind::TocLevel | DialogKind::About | DialogKind::FromTemplate | DialogKind::Symbol => &[],
+            DialogKind::TableGrid | DialogKind::WordCount | DialogKind::TocLevel | DialogKind::About | DialogKind::FromTemplate | DialogKind::Symbol | DialogKind::Form => &[],
         }
     }
 }
@@ -264,6 +273,8 @@ pub struct Dialogs {
     pub family: pureoffice_opc::Family,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
+    /// The open form's field subscriptions (replaced on every `open_form`).
+    form_subs: Vec<Subscription>,
 }
 
 impl EventEmitter<DialogEvent> for Dialogs {}
@@ -303,7 +314,7 @@ impl Dialogs {
             }));
             fields.insert(slot, f);
         }
-        Dialogs { active: None, fields, grid_anchor: point(px(0.), px(0.)), grid_hover: (1, 1), family: pureoffice_opc::Family::Writer, focus, _subs: subs }
+        Dialogs { active: None, fields, grid_anchor: point(px(0.), px(0.)), grid_hover: (1, 1), family: pureoffice_opc::Family::Writer, focus, _subs: subs, form_subs: vec![] }
     }
 
     /// The field entity for a slot.
@@ -372,6 +383,7 @@ impl Dialogs {
     /// feature-map §7).
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.active.clone() else { return };
+        if let Dialog::Form(_) = dialog { return self.confirm_form(None, window, cx); }
         match dialog.validate(self, window, cx) {
             Ok(result) => {
                 self.active = None;
@@ -954,6 +966,7 @@ impl Dialog {
             }
             TocLevel(t) => DialogResult::InsertToc { levels: t.levels },
             Symbol(s) => s.result()?,
+            Form(f) => f.result(None, cx)?,
             TableGrid | WordCount(_) | About(_) | FromTemplate(_) => {
                 // Never reached through a field: grid/template clicks emit
                 // directly, read-only cards only close.

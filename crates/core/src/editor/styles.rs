@@ -1,0 +1,282 @@
+//! 样式: named paragraph styles. A style's properties are written onto
+//! the paragraphs that use it (their `para`, alignment and runs), so every
+//! renderer and exporter sees plain formatting; editing a style rewrites
+//! only the properties a paragraph still has from the old definition, so
+//! direct formatting on top of a style survives.
+
+use super::core::{Core, EditKind, TrackEditError};
+use crate::model::*;
+
+/// Built-in styles the 样式 gallery manages: id, 中文名, English name.
+pub const BUILTIN: [(&str, &str, &str); 4] = [("Normal", "正文", "Normal"), ("Heading1", "标题 1", "Heading 1"), ("Heading2", "标题 2", "Heading 2"), ("Heading3", "标题 3", "Heading 3")];
+
+/// A built-in style before any override: no properties of its own (the
+/// paragraph kind gives its look, `layout::run_style`).
+pub fn builtin_def(id: &str) -> Option<StyleDef> {
+    let (_, zh, _) = BUILTIN.iter().find(|(b, ..)| *b == id)?;
+    Some(StyleDef { id: id.into(), name: (*zh).into(), ..Default::default() })
+}
+
+/// The heading level a built-in id stands for (0 = 正文).
+pub fn builtin_level(id: &str) -> Option<u8> {
+    match id { "Normal" => Some(0), "Heading1" => Some(1), "Heading2" => Some(2), "Heading3" => Some(3), _ => None }
+}
+
+fn align_of(v: &str) -> Align { match v { "center" => Align::Center, "right" => Align::Right, "both" | "justify" => Align::Justify, _ => Align::Left } }
+
+/// Merge `top` over `base` (Some wins).
+fn over(base: StyleDef, top: &StyleDef) -> StyleDef {
+    StyleDef {
+        id: top.id.clone(), name: top.name.clone(), based_on: top.based_on.clone(),
+        font: top.font.clone().or(base.font), size: top.size.or(base.size), color: top.color.or(base.color),
+        bold: top.bold.or(base.bold), italic: top.italic.or(base.italic), align: top.align.clone().or(base.align),
+        space_before: top.space_before.or(base.space_before), space_after: top.space_after.or(base.space_after),
+        line_spacing: top.line_spacing.or(base.line_spacing), indent_left: top.indent_left.or(base.indent_left), indent_first: top.indent_first.or(base.indent_first),
+    }
+}
+
+/// `def` with its 基于 chain resolved against `styles` (cycle-safe).
+pub fn resolve(styles: &[StyleDef], def: &StyleDef) -> StyleDef {
+    let mut chain = vec![def.clone()];
+    let mut next = def.based_on.clone();
+    while let Some(id) = next.take() {
+        if chain.len() > 16 || chain.iter().any(|d| d.id == id) { break; }
+        let Some(parent) = styles.iter().find(|s| s.id == id).cloned().or_else(|| builtin_def(&id)) else { break };
+        next = parent.based_on.clone();
+        chain.push(parent);
+    }
+    chain.into_iter().rev().fold(StyleDef::default(), |acc, d| over(acc, &d))
+}
+
+/// Write `new` onto `b`. `old` is what the paragraph had from its previous
+/// style; `force` (applying a style) sets every property `new` defines,
+/// otherwise (a style edit) only properties still equal to `old` change.
+fn materialize(b: &mut Block, new: &StyleDef, old: &StyleDef, force: bool) {
+    fn pick<T: PartialEq + Clone>(cur: &mut T, new: Option<&T>, old: Option<&T>, unset: T, force: bool) {
+        match new {
+            Some(v) => if force || old == Some(&*cur) || (old.is_none() && *cur == unset) { *cur = v.clone(); },
+            None => if old == Some(&*cur) { *cur = unset; },
+        }
+    }
+    let p = &mut b.para;
+    pick(&mut p.space_before, new.space_before.as_ref(), old.space_before.as_ref(), 0., force);
+    pick(&mut p.space_after, new.space_after.as_ref(), old.space_after.as_ref(), 0., force);
+    pick(&mut p.indent_left, new.indent_left.as_ref(), old.indent_left.as_ref(), 0., force);
+    pick(&mut p.indent_first, new.indent_first.as_ref(), old.indent_first.as_ref(), 0., force);
+    let before = p.line_spacing;
+    pick(&mut p.line_spacing, new.line_spacing.as_ref(), old.line_spacing.as_ref(), 0., force);
+    if p.line_spacing != before { p.absolute_line_spacing = None; }
+    pick(&mut b.align, new.align.as_deref().map(align_of).as_ref(), old.align.as_deref().map(align_of).as_ref(), Align::Left, force);
+    let len = b.text.text.len();
+    if len == 0 { return; }
+    b.text.update_marks(0..len, |m| {
+        pick(&mut m.font, new.font.as_ref().map(|f| Some(f.clone())).as_ref(), old.font.as_ref().map(|f| Some(f.clone())).as_ref(), None, force);
+        pick(&mut m.size, new.size.map(Some).as_ref(), old.size.map(Some).as_ref(), None, force);
+        pick(&mut m.color_hex, new.color.map(Some).as_ref(), old.color.map(Some).as_ref(), None, force);
+        pick(&mut m.bold, new.bold.as_ref(), old.bold.as_ref(), false, force);
+        pick(&mut m.italic, new.italic.as_ref(), old.italic.as_ref(), false, force);
+    });
+}
+
+impl Core {
+    /// A style's definition: the document's, else the built-in default.
+    pub fn style_def(&self, id: &str) -> Option<StyleDef> {
+        self.doc.styles.iter().find(|s| s.id == id).cloned().or_else(|| builtin_def(id))
+    }
+
+    /// Every style the gallery offers: built-ins first, then custom ones.
+    pub fn style_list(&self) -> Vec<StyleDef> {
+        let mut out: Vec<StyleDef> = BUILTIN.iter().filter_map(|(id, ..)| self.style_def(id)).collect();
+        out.extend(self.doc.styles.iter().filter(|s| builtin_level(&s.id).is_none()).cloned());
+        out
+    }
+
+    /// The style a paragraph uses: its `ext.style`, else the built-in for its kind.
+    pub fn style_of(&self, b: &Block) -> Option<String> {
+        if let Some(id) = b.ext.as_ref().and_then(|e| e.style.clone()) { return Some(id); }
+        match &b.kind { BlockKind::Text => Some("Normal".into()), BlockKind::Heading { level, .. } if *level <= 3 => Some(format!("Heading{level}")), _ => None }
+    }
+
+    fn resolved(&self, id: &str) -> StyleDef {
+        self.style_def(id).map(|d| resolve(&self.doc.styles, &d)).unwrap_or_default()
+    }
+
+    /// Paragraphs (anywhere, cells included) whose style resolves through `id`.
+    fn users_of(&self, id: &str) -> Vec<BlockId> {
+        let mut out = vec![];
+        let styles = self.doc.styles.clone();
+        let mut uses = |b: &Block| {
+            let Some(own) = self.style_of(b) else { return };
+            let mut cur = Some(own);
+            for _ in 0..16 {
+                let Some(c) = cur.take() else { break };
+                if c == id { out.push(b.id); break; }
+                cur = styles.iter().find(|s| s.id == c).and_then(|s| s.based_on.clone());
+            }
+        };
+        self.doc.for_each_block(|b| uses(b));
+        out
+    }
+
+    /// 新建样式 / 修改样式: add or replace `def` (by id) and rewrite the
+    /// paragraphs that use it or a style based on it.
+    pub fn define_style(&mut self, def: StyleDef) -> bool {
+        if def.id.trim().is_empty() || def.name.trim().is_empty() { return false; }
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
+        if self.guard_pending_moves() { return false; }
+        if self.style_def(&def.id).is_some_and(|d| d == def) && self.doc.styles.iter().any(|s| s.id == def.id) { return false; }
+        // 基于 must not loop back to itself.
+        let mut probe = def.based_on.clone();
+        for _ in 0..16 {
+            let Some(p) = probe.take() else { break };
+            if p == def.id { return false; }
+            probe = self.doc.styles.iter().find(|s| s.id == p).and_then(|s| s.based_on.clone());
+        }
+        let users = self.users_of(&def.id);
+        let before: Vec<(BlockId, StyleDef)> = users.iter().filter_map(|id| self.block(*id).and_then(|b| self.style_of(b)).map(|s| (*id, self.resolved(&s)))).collect();
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        match self.doc.styles.iter_mut().find(|s| s.id == def.id) { Some(s) => *s = def, None => self.doc.styles.push(def) }
+        for (id, old) in before {
+            let Some(style) = self.block(id).and_then(|b| self.style_of(b)) else { continue };
+            let new = self.resolved(&style);
+            if let Some(b) = self.block_mut(id) { materialize(b, &new, &old, false); }
+        }
+        true
+    }
+
+    /// 删除样式: a custom style goes; its paragraphs fall back to 正文 and
+    /// styles based on it inherit from its parent. Built-ins drop their
+    /// override instead.
+    pub fn delete_style(&mut self, id: &str) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
+        if self.guard_pending_moves() { return false; }
+        let Some(gone) = self.doc.styles.iter().find(|s| s.id == id).cloned() else { return false };
+        let users = self.users_of(id);
+        let before: Vec<(BlockId, StyleDef)> = users.iter().filter_map(|b| self.block(*b).and_then(|blk| self.style_of(blk)).map(|s| (*b, self.resolved(&s)))).collect();
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        self.doc.styles.retain(|s| s.id != id);
+        for s in &mut self.doc.styles { if s.based_on.as_deref() == Some(id) { s.based_on = gone.based_on.clone(); } }
+        for (bid, old) in before {
+            if let Some(b) = self.block_mut(bid) && b.ext.as_ref().is_some_and(|e| e.style.as_deref() == Some(id)) { b.ext_mut(|e| e.style = None); }
+            let Some(style) = self.block(bid).and_then(|b| self.style_of(b)) else { continue };
+            let new = self.resolved(&style);
+            if let Some(b) = self.block_mut(bid) { materialize(b, &new, &old, false); }
+        }
+        true
+    }
+
+    /// 应用样式 to paragraphs: a built-in sets the kind (正文 / 标题 n), a
+    /// custom style makes them 正文 paragraphs that carry its id.
+    pub fn apply_style(&mut self, ids: &[BlockId], id: &str) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
+        if self.guard_pending_moves() || self.guard_move_text(ids) { return false; }
+        let Some(def) = self.style_def(id) else { return false };
+        let new = resolve(&self.doc.styles, &def);
+        let level = builtin_level(id).or_else(|| {
+            // A custom style based on 标题 n makes a heading of that level.
+            let mut cur = def.based_on.clone();
+            for _ in 0..16 { let c = cur.take()?; if let Some(l) = builtin_level(&c) { return Some(l); } cur = self.style_def(&c)?.based_on; }
+            None
+        }).unwrap_or(0);
+        let targets: Vec<BlockId> = ids.iter().copied().filter(|b| self.block(*b).is_some_and(|b| matches!(b.kind, BlockKind::Text | BlockKind::Heading { .. }))).collect();
+        if targets.is_empty() { return false; }
+        let olds: Vec<StyleDef> = targets.iter().map(|b| self.block(*b).and_then(|blk| self.style_of(blk)).map(|s| self.resolved(&s)).unwrap_or_default()).collect();
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let custom = builtin_level(id).is_none();
+        for (bid, old) in targets.into_iter().zip(olds) {
+            let Some(b) = self.block_mut(bid) else { continue };
+            b.kind = if level == 0 { BlockKind::Text } else { BlockKind::Heading { level, seq_auto: false } };
+            b.ext_mut(|e| e.style = custom.then(|| id.to_string()));
+            materialize(b, &new, &old, true);
+        }
+        true
+    }
+}
+
+impl Core {
+    /// 段落扩展 (制表位, 段落边框, 首字下沉…) of the text paragraphs among
+    /// `ids`; one undo step, false when nothing changed.
+    pub fn update_para_ext(&mut self, ids: &[BlockId], f: impl Fn(&mut ParaExt)) -> bool {
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
+        if self.guard_pending_moves() || self.guard_move_text(ids) { return false; }
+        let plans: Vec<(BlockId, Option<Box<ParaExt>>)> = ids.iter().filter_map(|id| {
+            let b = self.block(*id).filter(|b| b.kind.has_text() && !matches!(b.kind, BlockKind::Code { .. }))?;
+            let mut e = b.ext();
+            f(&mut e);
+            e.tabs.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+            e.tabs.dedup_by(|a, b| (a.pos - b.pos).abs() < 0.5);
+            let new = (e != ParaExt::default()).then(|| Box::new(e));
+            (new != b.ext).then_some((*id, new))
+        }).collect();
+        if plans.is_empty() { return false; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        for (id, ext) in plans { if let Some(b) = self.block_mut(id) { b.ext = ext; } }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::core::{Pos, Selection};
+
+    fn core(texts: &[&str]) -> Core {
+        let doc = Document { blocks: texts.iter().map(|t| Block::text(t)).collect(), ..Default::default() };
+        let mut c = Core::new(doc);
+        c.sel = Selection::caret(Pos::new(c.doc.blocks[0].id, 0));
+        c
+    }
+
+    #[test]
+    fn styles_apply_edit_inherit_and_delete_keeping_direct_formatting() {
+        let mut c = core(&["甲段", "乙段", "丙段"]);
+        let ids: Vec<BlockId> = c.doc.blocks.iter().map(|b| b.id).collect();
+        let base = StyleDef { id: "Body2".into(), name: "要点".into(), based_on: Some("Normal".into()), font: Some("黑体".into()), size: Some(14.), color: Some(0x1F4E79), bold: Some(true), align: Some("center".into()), space_before: Some(12.), line_spacing: Some(1.5), indent_first: Some(28.), ..Default::default() };
+        assert!(c.define_style(base.clone()));
+        let child = StyleDef { id: "Body3".into(), name: "要点二".into(), based_on: Some("Body2".into()), italic: Some(true), ..Default::default() };
+        assert!(c.define_style(child));
+        assert!(c.apply_style(&ids[..2], "Body2"));
+        assert!(c.apply_style(&ids[2..], "Body3"));
+        let b = c.block(ids[0]).unwrap();
+        assert_eq!((b.align, b.para.space_before, b.para.line_spacing, b.para.indent_first), (Align::Center, 12., 1.5, 28.));
+        let (_, m) = b.text.spans().next().unwrap();
+        assert_eq!((m.font.as_deref(), m.size, m.color_hex, m.bold, m.italic), (Some("黑体"), Some(14.), Some(0x1F4E79), true, false));
+        assert_eq!(c.block(ids[0]).unwrap().ext().style.as_deref(), Some("Body2"));
+        let (_, m) = c.block(ids[2]).unwrap().text.spans().next().unwrap();
+        assert!(m.italic && m.bold, "based-on chain");
+        // Direct formatting: 乙段 is made red by hand, then the style changes color and size.
+        c.block_mut(ids[1]).unwrap().text.update_marks(0..3, |m| m.color_hex = Some(0xFF0000));
+        let mut edited = base.clone();
+        edited.color = Some(0x00B050); edited.size = Some(16.); edited.align = None;
+        assert!(c.define_style(edited));
+        let colors: Vec<_> = ids.iter().map(|id| c.block(*id).unwrap().text.spans().next().unwrap().1.color_hex).collect();
+        assert_eq!(colors, vec![Some(0x00B050), Some(0xFF0000), Some(0x00B050)], "the hand-made red survives; inherited ones follow");
+        assert!(ids.iter().all(|id| c.block(*id).unwrap().text.spans().next().unwrap().1.size == Some(16.)));
+        assert_eq!(c.block(ids[0]).unwrap().align, Align::Left, "unset property goes back to the default");
+        // Built-in: 标题 1 makes a heading; 正文 brings it back.
+        assert!(c.apply_style(&ids[..1], "Heading1"));
+        assert!(matches!(c.block(ids[0]).unwrap().kind, BlockKind::Heading { level: 1, .. }));
+        assert_eq!(c.block(ids[0]).unwrap().ext, None);
+        assert!(c.apply_style(&ids[..1], "Normal"));
+        assert!(matches!(c.block(ids[0]).unwrap().kind, BlockKind::Text));
+        // Deleting Body2: Body3 now inherits from 正文, users fall back.
+        assert!(c.delete_style("Body2"));
+        assert_eq!(c.style_def("Body3").unwrap().based_on.as_deref(), Some("Normal"));
+        assert_eq!(c.block(ids[1]).unwrap().ext, None);
+        let (_, m) = c.block(ids[2]).unwrap().text.spans().next().unwrap();
+        assert!(m.italic && !m.bold && m.font.is_none(), "{m:?}");
+        // A loop in 基于 is refused; undo walks back.
+        assert!(!c.define_style(StyleDef { id: "Body3".into(), name: "x".into(), based_on: Some("Body3".into()), ..Default::default() }));
+        let names: Vec<_> = c.style_list().iter().map(|s| s.name.clone()).collect();
+        assert_eq!(names, vec!["正文", "标题 1", "标题 2", "标题 3", "要点二"]);
+        c.undo();
+        assert!(c.doc.styles.iter().any(|s| s.id == "Body2"));
+        // Tracking refuses.
+        c.doc.tracking.enabled = true;
+        assert!(!c.apply_style(&ids, "Body3"));
+    }
+}

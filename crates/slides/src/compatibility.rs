@@ -16,13 +16,19 @@ impl Presentation {
             // 旧 PPT 写出只保留粗体、斜体、下划线、颜色与字号；这些段落／文字格式会丢失。
             fn text_losses(ss:&[Shape],out:&mut Vec<&'static str>) {
                 for s in ss {
+                    if let Some(t)=&s.text {
+                        if t.art.is_some()||t.warp.as_deref().is_some_and(|w|w!="textNoShape") {out.push("艺术字效果 / WordArt effects");}
+                        if t.vert!=crate::art::Vert::Horz {out.push("文字方向 / text direction");}
+                    }
                     for p in s.text.iter().flat_map(|t|&t.paras) {
                         if p.numbered {out.push("编号 / numbering");}
                         if p.line_spacing.is_some()||p.space_before.is_some()||p.space_after.is_some() {out.push("行距与段间距 / line and paragraph spacing");}
+                        if p.indent.is_some()||p.first_line.is_some() {out.push("段落缩进 / paragraph indents");}
                         for r in &p.runs {
                             if r.strike {out.push("删除线 / strikethrough");}
                             if r.baseline!=0 {out.push("上标与下标 / superscript and subscript");}
                             if r.highlight.is_some() {out.push("突出显示 / highlight");}
+                            if r.spacing!=0 {out.push("字符间距 / character spacing");}
                             if r.link.is_some() {out.push("超链接 / hyperlinks");}
                         }
                     }
@@ -30,6 +36,19 @@ impl Presentation {
                 }
             }
             if self.slides.iter().any(|s|s.section.is_some()) {r.add_detail("slides.text","节不能写入旧 PPT".to_string(),"Sections cannot be written to legacy PPT".to_string(),false);}
+            fn media(ss:&[Shape])->usize {ss.iter().map(|s|usize::from(s.media.is_some())+media(&s.children)).sum()}
+            let clips=self.slides.iter().map(|s|media(&s.shapes)).sum::<usize>();
+            if clips>0 {r.add_detail("slides.images",format!("{clips} 个音频和视频只保留海报图片，不能写入旧 PPT"),format!("{clips} audio and video clips keep only their poster pictures in legacy PPT"),false);}
+            if !self.view.guides.is_empty() {r.add_detail("slides.text","参考线不能写入旧 PPT".to_string(),"Guides cannot be written to legacy PPT".to_string(),false);}
+            if !self.custom_shows.is_empty() {r.add_detail("slides.text",format!("{} 个自定义放映不能写入旧 PPT",self.custom_shows.len()),format!("Custom shows ({}) cannot be written to legacy PPT",self.custom_shows.len()),false);}
+            fn acts(ss:&[Shape])->usize {ss.iter().map(|s|usize::from(s.action.is_some())+acts(&s.children)).sum()}
+            let acted=self.slides.iter().map(|s|acts(&s.shapes)).sum::<usize>();
+            if acted>0 {r.add_detail("slides.text",format!("{acted} 个对象的动作设置和缩放定位不能写入旧 PPT"),format!("{acted} object click actions and zooms cannot be written to legacy PPT"),false);}
+            fn hidden(ss:&[Shape])->usize {ss.iter().map(|s|usize::from(s.hidden)+hidden(&s.children)).sum()}
+            let unseen=self.slides.iter().map(|s|hidden(&s.shapes)).sum::<usize>();
+            if unseen>0 {r.add_detail("slides.text",format!("{unseen} 个隐藏的对象在旧 PPT 中会显示出来"),format!("{unseen} hidden objects become visible in legacy PPT"),false);}
+            let notes=self.slides.iter().map(|s|s.comments.iter().map(|c|1+c.replies.len()).sum::<usize>()).sum::<usize>();
+            if notes>0 {r.add_detail("slides.text",format!("{notes} 条批注不能写入旧 PPT"),format!("{notes} comments cannot be written to legacy PPT"),false);}
             if self.loop_show() {r.add_detail("slides.text","循环放映设置不能写入旧 PPT".to_string(),"The loop-until-Esc setting cannot be written to legacy PPT".to_string(),false);}
             for (i,s) in self.slides.iter().enumerate() {
                 if s.hidden {r.add_detail("slides.text",format!("幻灯片 {}：隐藏状态不能写入旧 PPT",i+1),format!("Slide {}: the hidden state cannot be written to legacy PPT",i+1),false);}

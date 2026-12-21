@@ -333,6 +333,7 @@ impl R<'_> {
             // A text box reads like text on this canvas; writer lays its
             // geometry out itself.
             BlockKind::Text | BlockKind::Heading { .. } | BlockKind::TextBox(_) => self.text_block(b, env, cx),
+            BlockKind::Chart(c) => div().w(px(c.w.min(env.width))).h(px(c.h.min(480.))).child(crate::charts::view(&c.chart, 1.)).into_any_element(),
             BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => self.list_item(b, siblings, idx, env, cx),
             BlockKind::Code { lang, wrap, .. } => self.code_block(b, lang, *wrap, cx),
             // The focus decoration: a 4pt bar at the column edge, the text
@@ -1715,6 +1716,7 @@ pub(super) fn block_feishu(&self, b: &Block, siblings: &[Block], idx: usize, env
         }
         let content: AnyElement = match &b.kind {
             BlockKind::Text | BlockKind::Heading { .. } | BlockKind::TextBox(_) => self.text_block(b, env, cx),
+            BlockKind::Chart(c) => div().w(px(c.w.min(env.width))).h(px(c.h.min(480.))).child(crate::charts::view(&c.chart, 1.)).into_any_element(),
             BlockKind::Bullet | BlockKind::Ordered { .. } | BlockKind::Todo { .. } => self.list_item(b, siblings, idx, env, cx),
             BlockKind::Code { lang, wrap, .. } => self.code_block(b, lang, *wrap, cx),
             BlockKind::Quote => div()

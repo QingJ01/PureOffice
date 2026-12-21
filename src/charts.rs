@@ -1,6 +1,6 @@
 //! Chart painting shared by the sheet pane, slide canvas and slideshow.
 use gpui::{prelude::FluentBuilder,*};
-use pureoffice_opc::chart::{Chart,ChartKind,SeriesPlot};
+use pureoffice_opc::chart::{Chart,ChartKind,SeriesPlot,Stacking};
 use crate::theme::{Theme,craft,c};
 use pureoffice_core::pdf::{Item, PdfAlign, Span};
 use pureoffice_core::palette::Rgba;
@@ -18,19 +18,24 @@ pub fn view(chart: &Chart, scale: f32) -> AnyElement { view_with_axes(chart,scal
 pub fn view_with_axes(chart: &Chart, scale: f32, explicit_axes: bool) -> AnyElement {
     let chart = chart.clone(); let paint = chart.clone();
     let values: Vec<f64> = chart.series.iter().flat_map(|s| s.values.iter().flatten()).copied().filter(|v| v.is_finite()).collect();
-    let lo = values.iter().copied().fold(0.,f64::min); let hi = values.iter().copied().fold(0.,f64::max);
+    let (lo,hi)=value_range(&chart);
+    let percent=chart.kind.stacking()==Stacking::Percent;
+    let label=move |v:f64| if percent { format!("{:.0}%",v*100.) } else { format!("{v:.1}") };
+    let horizontal=chart.kind.horizontal(); let round=chart.kind.round(); let scatter=chart.kind==ChartKind::Scatter;
+    let (xlo,xhi)=scatter_x_range(&chart);
     let show_axes=explicit_axes||!values.is_empty();
     let invalid=if chart.kind==ChartKind::Combo {chart.validate().err()} else {None};
     let chart_canvas:AnyElement=if let Some(error)=invalid {div().size_full().flex().items_center().justify_center().px(px(12.)).text_color(c(craft::R500)).debug_selector(||"chart-invalid-model".to_string()).child(format!("组合图不可渲染 / Invalid combo chart: {error}")).into_any_element()} else {canvas(|_,_,_|{},move |b,_,w,_| paint_chart(&paint,b,w,show_axes)).size_full().into_any_element()};
-    let legend: Vec<(String,Hsla)> = if chart.kind == ChartKind::Pie { chart.categories.iter().enumerate().map(|(i,s)| (s.clone(),color(&chart,i))).collect() } else { chart.series.iter().enumerate().map(|(i,s)| (s.name.clone(),color(&chart,i))).collect() };
+    let legend: Vec<(String,Hsla)> = if chart.kind.point_colors() { chart.categories.iter().enumerate().map(|(i,s)| (s.clone(),color(&chart,i))).collect() } else { chart.series.iter().enumerate().map(|(i,s)| (s.name.clone(),color(&chart,i))).collect() };
     div().size_full().min_h_0().flex().flex_col().overflow_hidden().bg(Theme::bg_body()).text_color(Theme::text()).p(px(6.*scale)).gap(px(3.*scale))
         .child(div().text_size(px(15.*scale)).font_weight(FontWeight::SEMIBOLD).child(chart.title.clone()))
         .child(div().relative().flex_1().min_h(px(10.)).child(chart_canvas)
-            .when(invalid.is_none()&&show_axes,|d|d.child(div().absolute().top_0().left_0().text_size(px(9.*scale)).text_color(Theme::text_caption()).child(if matches!(chart.kind,ChartKind::Pie|ChartKind::Bar) { String::new() } else { format!("{hi:.1}") })))
-            .when(invalid.is_none()&&show_axes,|d|d.child(div().absolute().bottom_0().left_0().text_size(px(9.*scale)).text_color(Theme::text_caption()).child(if matches!(chart.kind,ChartKind::Pie|ChartKind::Bar) { String::new() } else { format!("{lo:.1}") })))
-            .when(invalid.is_none()&&chart.kind==ChartKind::Bar,|d| d.child(div().absolute().top(px(4.)).bottom(px(4.)).left_0().w(px(76.)).flex().flex_col().text_size(px(10.*scale)).children(chart.categories.iter().map(|s|div().flex_1().min_h_0().flex().items_center().overflow_hidden().child(s.clone()))))))
-        .when(invalid.is_none()&&!matches!(chart.kind,ChartKind::Bar|ChartKind::Pie),|d| d.child(div().flex().pl(px(34.)).text_size(px(10.*scale)).children(chart.categories.iter().enumerate().map(|(i,s)| div().flex_1().min_w_0().overflow_hidden().child(if i.is_multiple_of((chart.categories.len()/20).max(1)) { s.clone() } else { String::new() })))))
-        .when(invalid.is_none()&&show_axes&&chart.kind==ChartKind::Bar,|d|d.child(div().pl(px(80.)).flex().justify_between().text_size(px(9.*scale)).child(format!("{lo:.1}")).child(format!("{hi:.1}"))))
+            .when(invalid.is_none()&&show_axes,|d|d.child(div().absolute().top_0().left_0().text_size(px(9.*scale)).text_color(Theme::text_caption()).child(if round||horizontal { String::new() } else { label(hi) })))
+            .when(invalid.is_none()&&show_axes,|d|d.child(div().absolute().bottom_0().left_0().text_size(px(9.*scale)).text_color(Theme::text_caption()).child(if round||horizontal { String::new() } else { label(lo) })))
+            .when(invalid.is_none()&&horizontal,|d| d.child(div().absolute().top(px(4.)).bottom(px(4.)).left_0().w(px(76.)).flex().flex_col().text_size(px(10.*scale)).children(chart.categories.iter().map(|s|div().flex_1().min_h_0().flex().items_center().overflow_hidden().child(s.clone()))))))
+        .when(invalid.is_none()&&!horizontal&&!scatter&&!chart.kind.point_colors(),|d| d.child(div().flex().pl(px(34.)).text_size(px(10.*scale)).children(chart.categories.iter().enumerate().map(|(i,s)| div().flex_1().min_w_0().overflow_hidden().child(if i.is_multiple_of((chart.categories.len()/20).max(1)) { s.clone() } else { String::new() })))))
+        .when(invalid.is_none()&&show_axes&&horizontal,|d|d.child(div().pl(px(80.)).flex().justify_between().text_size(px(9.*scale)).child(label(lo)).child(label(hi))))
+        .when(invalid.is_none()&&show_axes&&scatter,|d|d.child(div().pl(px(34.)).flex().justify_between().text_size(px(9.*scale)).child(format!("{xlo:.1}")).child(format!("{xhi:.1}"))))
         .child(div().flex().flex_wrap().gap(px(8.*scale)).text_size(px(10.*scale)).children(legend.into_iter().map(|(name,color)| div().flex().items_center().gap(px(4.*scale)).child(div().size(px(8.*scale)).bg(color)).child(name))))
         .into_any_element()
 }
@@ -57,6 +62,7 @@ fn plot_with_axes(c: &Chart, ox: f32, oy: f32, width: f32, height: f32, explicit
     let mut out=vec![];
     let at=|(x,y):(f32,f32)| (ox+x,oy+y);
     if c.kind==ChartKind::Combo && c.validate().is_err() { return out; }
+    if let Some(items)=plot_more(c,ox,oy,width,height,explicit_axes) { return items; }
     if c.kind==ChartKind::Pie {
         let Some(s)=c.series.first() else { return out };
         let largest=s.values.iter().flatten().copied().filter(|v|v.is_finite()).fold(0.,f64::max);
@@ -114,6 +120,113 @@ fn plot_with_axes(c: &Chart, ox: f32, oy: f32, width: f32, height: f32, explicit
     out
 }
 
+/// The value axis span: stacked sums for stacked kinds, 0–1 for 100% ones,
+/// otherwise the values (always including zero).
+fn value_range(c:&Chart)->(f64,f64) {
+    let finite=|v:&Option<f64>| v.filter(|v|v.is_finite());
+    match c.kind.stacking() {
+        Stacking::Percent=>(0.,1.),
+        Stacking::Stacked=>{
+            let n=c.series.iter().map(|s|s.values.len()).max().unwrap_or(0);
+            (0..n).fold((0.,0.),|(lo,hi):(f64,f64),i| { let (neg,pos)=c.series.iter().filter_map(|s|finite(s.values.get(i)?)).fold((0.,0.),|(n,p),v| if v<0. {(n+v,p)} else {(n,p+v)}); (lo.min(neg),hi.max(pos)) })
+        }
+        Stacking::None=>{ let vals=c.series.iter().flat_map(|s|s.values.iter().filter_map(finite)); vals.fold((0.,0.),|(lo,hi),v|(f64::min(lo,v),f64::max(hi,v))) }
+    }
+}
+
+/// Scatter X values: the categories as numbers, else 1, 2, 3 ….
+fn scatter_x(c:&Chart)->Vec<f64> {
+    let parsed:Option<Vec<f64>>=c.categories.iter().map(|s|s.trim().parse::<f64>().ok().filter(|v|v.is_finite())).collect();
+    match parsed { Some(v) if !v.is_empty() => v, _ => (1..=c.categories.len().max(c.series.iter().map(|s|s.values.len()).max().unwrap_or(0))).map(|i|i as f64).collect() }
+}
+fn scatter_x_range(c:&Chart)->(f64,f64) { let xs=scatter_x(c); (xs.iter().copied().fold(0.,f64::min),xs.iter().copied().fold(0.,f64::max)) }
+
+/// A small circle (octagon) around a point.
+fn dot((x,y):(f32,f32),r:f32,color:u32)->Item { Item::Poly { pts:(0..8).map(|k|{ let a=k as f32*std::f32::consts::TAU/8.; (x+r*a.cos(),y+r*a.sin()) }).collect(),closed:true,fill:Some(rgba(color)),stroke:None,width:0. } }
+
+/// Stacked / 100% bars, areas, scatter, doughnut and radar.
+fn plot_more(c:&Chart,ox:f32,oy:f32,width:f32,height:f32,explicit_axes:bool)->Option<Vec<Item>> {
+    let kind=c.kind;
+    let stacked=kind.stacking()!=Stacking::None;
+    if !(stacked||kind.area()||matches!(kind,ChartKind::Scatter|ChartKind::Doughnut|ChartKind::Radar)) { return None; }
+    let mut out=vec![];
+    let at=|(x,y):(f32,f32)| (ox+x,oy+y);
+    let n=c.categories.len().max(c.series.iter().map(|s|s.values.len()).max().unwrap_or(0)).max(1);
+    let val=|s:usize,i:usize| c.series[s].values.get(i).copied().flatten().filter(|v|v.is_finite());
+    if kind==ChartKind::Doughnut {
+        let (cx,cy,r)=(width/2.,height/2.,width.min(height)*0.46); let hole=r*0.5; let rings=c.series.len().max(1); let band=(r-hole)/rings as f32;
+        for (k,s) in c.series.iter().enumerate() {
+            // Shares of the largest value, so huge numbers can't overflow the sum.
+            let largest=s.values.iter().flatten().copied().filter(|v|v.is_finite()).fold(0.,f64::max);
+            if largest<=0. { continue; }
+            let total:f64=s.values.iter().flatten().filter(|v|**v>0. && v.is_finite()).map(|v|v/largest).sum();
+            let (r0,r1)=(hole+band*k as f32,hole+band*(k+1) as f32-1.);
+            let mut a=-std::f64::consts::FRAC_PI_2;
+            for (i,v) in s.values.iter().enumerate() { let v=v.unwrap_or(0.); if v<=0. || !v.is_finite() { continue; }
+                let end=a+(v/largest)/total*std::f64::consts::TAU; let steps=((end-a)*24.).ceil().max(2.) as usize;
+                let arc=|rad:f32| (0..=steps).map(move |j| { let t=a+(end-a)*j as f64/steps as f64; (cx+rad*t.cos() as f32,cy+rad*t.sin() as f32) });
+                let pts:Vec<_>=arc(r1).chain(arc(r0).collect::<Vec<_>>().into_iter().rev()).map(at).collect();
+                out.push(Item::Poly { pts,closed:true,fill:Some(rgba(color_hex(c,i))),stroke:None,width:0. }); a=end;
+            }
+        }
+        return Some(out);
+    }
+    let (lo,hi)=value_range(c);
+    let span=(hi-lo).max(f64::MIN_POSITIVE);
+    if kind==ChartKind::Radar {
+        let (cx,cy,r)=(width/2.,height/2.,width.min(height)*0.42);
+        let spoke=|i:usize,f:f32| { let a=-std::f32::consts::FRAC_PI_2+i as f32*std::f32::consts::TAU/n as f32; at((cx+r*f*a.cos(),cy+r*f*a.sin())) };
+        if explicit_axes||c.series.iter().any(|s|s.values.iter().flatten().any(|v|v.is_finite())) {
+            for level in 1..=4 { out.push(Item::Poly { pts:(0..n).map(|i|spoke(i,level as f32/4.)).collect(),closed:true,fill:None,stroke:Some(rgba(craft::N300)),width:1. }); }
+            for i in 0..n { out.push(Item::Poly { pts:vec![at((cx,cy)),spoke(i,1.)],closed:false,fill:None,stroke:Some(rgba(craft::N300)),width:1. }); }
+        }
+        for (si,_) in c.series.iter().enumerate() {
+            let pts:Vec<_>=(0..n).filter_map(|i|val(si,i).map(|v|spoke(i,((v-lo)/span) as f32))).collect();
+            if pts.len()>1 { out.push(Item::Poly { pts:pts.clone(),closed:true,fill:None,stroke:Some(rgba(color_hex(c,si))),width:2. }); }
+            for p in pts { out.push(Item::Rect { x:p.0-2.,y:p.1-2.,w:4.,h:4.,fill:Some(rgba(color_hex(c,si))),stroke:None }); }
+        }
+        return Some(out);
+    }
+    let horizontal=kind.horizontal();
+    let left=if horizontal { 80. } else { 34. };
+    let (top,pw,ph)=(4.,(width-left-4.).max(1.),(height-8.).max(1.));
+    let y=|v:f64| top+ph*(1.-((v-lo)/span) as f32); let x=|v:f64| left+pw*((v-lo)/span) as f32;
+    let has_values=c.series.iter().flat_map(|s|s.values.iter().flatten()).any(|v|v.is_finite());
+    if explicit_axes||has_values {
+        let pts=if horizontal { vec![at((x(0.),top)),at((x(0.),top+ph))] } else { vec![at((left,y(0.))),at((left+pw,y(0.)))] };
+        out.push(Item::Poly { pts,closed:false,fill:None,stroke:Some(rgba(craft::N400)),width:1. });
+    }
+    if kind==ChartKind::Scatter {
+        let xs=scatter_x(c); let (xlo,xhi)=scatter_x_range(c); let xspan=(xhi-xlo).max(f64::MIN_POSITIVE);
+        for si in 0..c.series.len() { for i in 0..n { let (Some(v),Some(xv))=(val(si,i),xs.get(i)) else { continue }; out.push(dot(at((left+pw*((xv-xlo)/xspan) as f32,y(v))),3.,color_hex(c,si))); } }
+        return Some(out);
+    }
+    // Per category: where each series' piece starts and ends along the value axis.
+    let total=|i:usize| (0..c.series.len()).filter_map(|s|val(s,i)).map(f64::abs).sum::<f64>();
+    let pieces=|i:usize| { let (mut pos,mut neg)=(0.,0.); let t=total(i); (0..c.series.len()).map(|s| { let v=val(s,i).unwrap_or(0.); let v=if kind.stacking()==Stacking::Percent { if t>0. { v/t } else { 0. } } else { v };
+        if !stacked { (0.,v) } else if v<0. { let a=neg; neg+=v; (a,neg) } else { let a=pos; pos+=v; (a,pos) } }).collect::<Vec<(f64,f64)>>() };
+    let all:Vec<Vec<(f64,f64)>>=(0..n).map(pieces).collect();
+    if kind.area() {
+        let px_at=|i:usize| left+if n>1 { pw*i as f32/(n-1) as f32 } else { pw/2. };
+        let alpha=if stacked { 1. } else { 0.75 };
+        for si in 0..c.series.len() {
+            let tops:Vec<_>=(0..n).map(|i|at((px_at(i),y(all[i][si].1)))).collect();
+            let bottoms:Vec<_>=(0..n).rev().map(|i|at((px_at(i),y(all[i][si].0)))).collect();
+            let mut fill_=rgba(color_hex(c,si)); fill_.a=alpha;
+            out.push(Item::Poly { pts:tops.into_iter().chain(bottoms).collect(),closed:true,fill:Some(fill_),stroke:None,width:0. });
+        }
+        return Some(out);
+    }
+    let stride=if horizontal { ph } else { pw }/n as f32; let bw=stride*0.6;
+    for (i,col) in all.iter().enumerate() { for (si,(a,b)) in col.iter().enumerate() {
+        if val(si,i).is_none() { continue; }
+        let offset=stride*(i as f32+0.2);
+        let (rx,ry,rw,rh)=if horizontal { (x(*a).min(x(*b)),top+offset,(x(*b)-x(*a)).abs(),bw) } else { (left+offset,y(*a).min(y(*b)),bw,(y(*b)-y(*a)).abs()) };
+        out.push(Item::Rect { x:ox+rx,y:oy+ry,w:rw.max(0.),h:rh.max(0.),fill:Some(rgba(color_hex(c,si))),stroke:None });
+    } }
+    Some(out)
+}
+
 pub fn pdf_items(chart: &Chart, x: f32, y: f32, w: f32, h: f32) -> Vec<Item> { pdf_items_with_axes(chart,x,y,w,h,true) }
 
 pub fn pdf_items_with_axes(chart: &Chart, x: f32, y: f32, w: f32, h: f32, explicit_axes: bool) -> Vec<Item> {
@@ -121,7 +234,7 @@ pub fn pdf_items_with_axes(chart: &Chart, x: f32, y: f32, w: f32, h: f32, explic
     let font=(w/32.).clamp(6.,15.).min(h/6.);
     let text=|text:String,x,y,w,size,bold| Item::Text { x,y,w,align:PdfAlign::Left,line:size*1.2,spans:vec![Span { text,font:String::new(),size,bold,italic:false,color:rgba(craft::N900),bg:None,underline:false,strike:false }] };
     if chart.kind==ChartKind::Combo && let Err(error)=chart.validate() { return vec![text(format!("组合图不可渲染 / Invalid combo chart: {error}"),x,y,w,font,true)]; }
-    let legend:Vec<_>=if chart.kind==ChartKind::Pie { chart.categories.iter().collect() } else { chart.series.iter().map(|s|&s.name).collect() };
+    let legend:Vec<_>=if chart.kind.point_colors() { chart.categories.iter().collect() } else { chart.series.iter().map(|s|&s.name).collect() };
     let cols=((w/130.).floor() as usize).max(1); let rows=legend.len().div_ceil(cols);
     let lh=(font*1.2).min(h*0.25/rows.max(1) as f32);
     let top=y+font*1.5; let ph=(h-font*3.-lh*rows as f32).max(1.);
@@ -129,8 +242,8 @@ pub fn pdf_items_with_axes(chart: &Chart, x: f32, y: f32, w: f32, h: f32, explic
     let count=chart.categories.len().max(1);
     for (i,cat) in chart.categories.iter().enumerate() {
         match chart.kind {
-            ChartKind::Bar=>out.push(text(cat.clone(),x,top+4.+(ph-8.)*i as f32/count as f32,76.,font*0.7,false)),
-            ChartKind::Pie=>{},
+            k if k.horizontal()=>out.push(text(cat.clone(),x,top+4.+(ph-8.)*i as f32/count as f32,76.,font*0.7,false)),
+            k if k.round()||k==ChartKind::Scatter=>{},
             _ if i.is_multiple_of(count.div_ceil(20))=>out.push(text(cat.clone(),x+34.+(w-38.)*i as f32/count as f32,top+ph,(w-38.)/count.min(20) as f32,font*0.7,false)),
             _=>{}
         }
@@ -187,6 +300,39 @@ mod tests {
             for items in [plot(&chart,0.,0.,400.,250.),pdf_items(&chart,0.,0.,400.,250.)] {
                 assert!(items.iter().any(|i|match i { Item::Rect { fill:Some(c),.. }|Item::Poly { fill:Some(c),.. }|Item::Poly { stroke:Some(c),.. }=>(c.r,c.g,c.b)==(0x12,0x34,0x56),_=>false }));
             }
+        }
+    }
+
+    #[test]
+    fn new_kinds_stack_fill_scatter_and_ring_in_canvas_and_pdf() {
+        let two=|kind:ChartKind| Chart { title:"Mix".into(),kind,categories:vec!["1".into(),"2".into(),"4".into()],series:vec![
+            Series { name:"A".into(),values:vec![Some(10.),Some(20.),Some(30.)],category_formula:None,value_formula:None,plot:None },
+            Series { name:"B".into(),values:vec![Some(30.),None,Some(10.)],category_formula:None,value_formula:None,plot:None }],colors:vec![Some(0x112233),Some(0x445566)] };
+        let rects=|items:&[Item]| items.iter().filter_map(|i| if let Item::Rect { x,y,w,h,fill:Some(c),.. }=i { Some((*x,*y,*w,*h,c.r)) } else { None }).collect::<Vec<_>>();
+        // Stacked columns: B sits on A, so the first category's bars touch.
+        let stacked=rects(&plot(&two(ChartKind::StackedColumn),0.,0.,400.,250.));
+        let (a,b)=(stacked.iter().find(|r|r.4==0x11).unwrap(),stacked.iter().find(|r|r.4==0x44).unwrap());
+        assert!((a.0-b.0).abs()<0.01 && (b.1+b.3-a.1).abs()<0.01, "{a:?} {b:?}");
+        // 100%: the first category fills the whole plot height (10 + 30 = 100%).
+        let pct=rects(&plot(&two(ChartKind::PercentColumn),0.,0.,400.,250.));
+        let h:f32=pct.iter().filter(|r|(r.0-pct[0].0).abs()<0.01).map(|r|r.3).sum();
+        assert!((h-242.).abs()<0.5, "{h}");
+        let bars=rects(&plot(&two(ChartKind::StackedBar),0.,0.,400.,250.));
+        assert!(bars.iter().all(|r|r.2>=r.3*0.0) && bars.iter().any(|r|r.0>=80.));
+        for kind in [ChartKind::Area,ChartKind::StackedArea,ChartKind::PercentArea] { assert_eq!(plot(&two(kind),0.,0.,400.,250.).iter().filter(|i|matches!(i,Item::Poly { fill:Some(_),closed:true,.. })).count(),2,"{kind:?}"); }
+        // Scatter puts X = 4 at the right edge.
+        let dots:Vec<_>=plot(&two(ChartKind::Scatter),0.,0.,400.,250.).into_iter().filter_map(|i| if let Item::Poly { pts,fill:Some(_),.. }=i { Some(pts.iter().map(|p|p.0).sum::<f32>()/pts.len() as f32) } else { None }).collect();
+        assert_eq!(dots.len(),5); assert!(dots.iter().any(|x|(x-396.).abs()<0.5), "{dots:?}");
+        // Doughnut: two rings, five slices with point colors.
+        let ring=plot(&two(ChartKind::Doughnut),0.,0.,400.,250.);
+        assert_eq!(ring.iter().filter(|i|matches!(i,Item::Poly { fill:Some(_),.. })).count(),5);
+        let radar=plot(&two(ChartKind::Radar),0.,0.,400.,250.);
+        assert!(radar.iter().any(|i|matches!(i,Item::Poly { stroke:Some(c),width,.. } if *width==2. && c.r==0x11)));
+        for kind in ChartKind::ALL.into_iter().filter(|k|*k!=ChartKind::Combo) {
+            let items=pdf_items(&two(kind),0.,0.,400.,250.);
+            assert!(items.iter().any(|i|matches!(i,Item::Poly { fill:Some(_),.. } | Item::Rect { fill:Some(_),.. })),"{kind:?}");
+            for i in &items { match i { Item::Rect { x,y,w,h,.. }=>assert!([x,y,w,h].iter().all(|v|v.is_finite())), Item::Poly { pts,.. }=>assert!(pts.iter().all(|(x,y)|x.is_finite()&&y.is_finite())), _=>{} } }
+            let _=super::view(&two(kind),1.);
         }
     }
 

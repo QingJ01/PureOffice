@@ -71,6 +71,7 @@ mod sheet;
 mod mdview;
 mod pdfview;
 mod slides;
+mod spell;
 mod export_pdf;
 
 use pureoffice_core::{docx, docxml, lang, markdown, model, page, palette, paste, store, time};

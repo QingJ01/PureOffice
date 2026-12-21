@@ -29,6 +29,7 @@ fn openable(target: &str) -> bool {
 impl SheetView {
     /// 插入超链接 / 编辑超链接 on the selection (⌘K).
     pub fn open_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Links, cx) { return; }
         if self.dlg.is_some() { return }
         self.commit(cx);
         let sheet = self.sheet();
@@ -78,6 +79,7 @@ impl SheetView {
 
     /// 取消超链接: every link in the selection; text and formatting stay.
     pub fn remove_links(&mut self, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Links, cx) { return; }
         let sheet = self.sheet();
         match self.wb.delete_links_in(sheet, self.wb.selection()) {
             Ok(0) => { self.note = Some(crate::settings::tr("所选区域没有超链接", "No hyperlinks in the selection").into()); cx.notify(); }

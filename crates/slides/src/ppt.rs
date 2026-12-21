@@ -275,7 +275,7 @@ fn text_body_inherited(text:&str,style:Option<&[u8]>,def_size:f32,defaults:&[mas
         cur.runs.push(r);
     }
     paras.push(cur);
-    TextBody { paras, anchor: Anchor::Top, scale: 1., color: 0 }
+    TextBody { paras, anchor: Anchor::Top, scale: 1., color: 0, ..Default::default() }
 }
 
 /// MSOSPT shape types ↔ DrawingML presets.
@@ -732,7 +732,7 @@ pf.push((text.encode_utf16().count() - start + usize::from(i+1==t.paras.len()), 
     rec(0xF, 0, 0xF004, &body)
 }
 
-static DEFAULT_RUN: Run = Run { text: String::new(), size: None, bold: false, italic: false, underline: false, color: None, font: None, strike: false, baseline: 0, highlight: None, link: None, field: None };
+static DEFAULT_RUN: Run = Run { text: String::new(), size: None, bold: false, italic: false, underline: false, color: None, font: None, strike: false, baseline: 0, highlight: None, link: None, field: None, spacing: 0, scheme: Hint(None) };
 
 /// Escher shape tree: leaves become sp containers, 组合 becomes a nested
 /// `msofbtSpgrContainer` (0xF003) so the structure survives the round-trip.

@@ -17,6 +17,7 @@ pub struct CommentDialog {
 impl SheetView {
     /// 新建批注 / 编辑批注 (Shift+F2) on the active cell.
     pub fn open_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Objects, cx) { return; }
         if self.dlg.is_some() { return }
         self.commit(cx);
         let sheet = self.sheet();
@@ -66,6 +67,7 @@ impl SheetView {
 
     /// 删除批注: every note in the selection.
     pub fn delete_comments(&mut self, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Objects, cx) { return; }
         let sheet = self.sheet();
         match self.wb.delete_comments_in(sheet, self.wb.selection()) {
             Ok(0) => { self.note = Some(crate::settings::tr("所选区域没有批注", "No comments in the selection").into()); cx.notify(); }

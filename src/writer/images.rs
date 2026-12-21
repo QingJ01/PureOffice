@@ -121,6 +121,11 @@ pub struct ImgHit {
     pub bounds: Bounds<Pixels>,
 }
 
+/// Natural pixel size of an image `src` (library path or data URI).
+pub fn natural_size(src: &str) -> Option<(f32, f32)> {
+    path_of(src).and_then(|p| dims(&p)).or_else(|| inline_image(src).map(|(_, d)| d))
+}
+
 /// The visible size before any explicit `width`/`height`: the natural
 /// pixels scaled by the crop. Zoom ops take this as their 100%.
 pub fn natural_wh(b: &Block) -> (f32, f32) {

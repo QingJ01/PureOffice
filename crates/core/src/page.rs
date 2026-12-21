@@ -305,6 +305,161 @@ pub struct PageSetup {
     /// the writer reads it from the document setup, never from a section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_color: Option<u32>,
+    /// 水印: document-wide like `page_color` (every header part carries it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<Watermark>,
+    /// 页面边框 (`w:pgBorders`), per section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borders: Option<PageBorders>,
+    /// 分栏 (`w:cols`), per section; `None` = one column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Columns>,
+}
+
+/// A border line's look: `w:val` style, RGB color, width in pt and the
+/// gap to the text in pt (page and paragraph borders share it).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BorderLine {
+    pub style: LineStyle,
+    pub color: u32,
+    pub width: f32,
+    pub space: f32,
+}
+
+impl Default for BorderLine {
+    fn default() -> Self { BorderLine { style: LineStyle::Single, color: 0, width: 0.5, space: 4. } }
+}
+
+impl BorderLine {
+    /// The OOXML border element `<w:{side} …/>` (`w:sz` in eighths of a pt).
+    pub fn ooxml(&self, side: &str) -> String {
+        format!("<w:{side} w:val=\"{}\" w:sz=\"{}\" w:space=\"{}\" w:color=\"{:06X}\"/>", self.style.ooxml(), (self.width * 8.).round().clamp(2., 96.) as u32, self.space.round().clamp(0., 31.) as u32, self.color & 0xFF_FFFF)
+    }
+    /// Parse `w:val`/`w:sz`/`w:space`/`w:color` (`nil`/`none` → `None`).
+    pub fn from_attrs(val: Option<&str>, sz: Option<&str>, space: Option<&str>, color: Option<&str>) -> Option<BorderLine> {
+        let style = LineStyle::of(val?)?;
+        Some(BorderLine { style, color: color.filter(|c| c.len() == 6).and_then(|c| u32::from_str_radix(c, 16).ok()).unwrap_or(0), width: sz.and_then(|v| v.parse::<f32>().ok()).map_or(0.5, |v| v / 8.), space: space.and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.) })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineStyle { #[default] Single, Double, Dotted, Dashed, Thick, Wave }
+
+impl LineStyle {
+    pub const ALL: [(LineStyle, &'static str, &'static str); 6] = [(LineStyle::Single, "单实线", "Single"), (LineStyle::Double, "双线", "Double"), (LineStyle::Dotted, "点线", "Dotted"), (LineStyle::Dashed, "虚线", "Dashed"), (LineStyle::Thick, "粗线", "Thick"), (LineStyle::Wave, "波浪线", "Wave")];
+    pub fn ooxml(self) -> &'static str { match self { Self::Single => "single", Self::Double => "double", Self::Dotted => "dotted", Self::Dashed => "dashed", Self::Thick => "thick", Self::Wave => "wave" } }
+    pub fn of(v: &str) -> Option<Self> { match v { "nil" | "none" => None, "double" => Some(Self::Double), "dotted" => Some(Self::Dotted), "dashed" | "dashSmallGap" | "dotDash" | "dotDotDash" => Some(Self::Dashed), "thick" => Some(Self::Thick), "wave" | "doubleWave" => Some(Self::Wave), _ => Some(Self::Single) } }
+}
+
+/// 页面边框: one line on the chosen sides, measured from the text or the
+/// page edge, on all pages / only the first / all but the first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PageBorders {
+    pub line: BorderLine,
+    /// top, left, bottom, right.
+    pub sides: [bool; 4],
+    /// `w:offsetFrom="page"` (space is then from the page edge).
+    pub from_page: bool,
+    pub apply: BorderApply,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BorderApply { #[default] All, FirstOnly, NotFirst }
+
+impl BorderApply {
+    pub fn shows(self, section_first: bool) -> bool { match self { Self::All => true, Self::FirstOnly => section_first, Self::NotFirst => !section_first } }
+}
+
+impl PageBorders {
+    /// `w:pgBorders` (schema order top, left, bottom, right).
+    pub fn ooxml(&self) -> String {
+        let display = match self.apply { BorderApply::All => "", BorderApply::FirstOnly => " w:display=\"firstPage\"", BorderApply::NotFirst => " w:display=\"notFirstPage\"" };
+        let offset = if self.from_page { " w:offsetFrom=\"page\"" } else { "" };
+        let sides: String = ["top", "left", "bottom", "right"].iter().zip(self.sides).filter(|(_, on)| *on).map(|(side, _)| self.line.ooxml(side)).collect();
+        format!("<w:pgBorders{display}{offset}>{sides}</w:pgBorders>")
+    }
+    /// The border rectangle on a page of `w`×`h` px with `margins`: (x, y, w, h).
+    pub fn rect(&self, w: f32, h: f32, m: &Margins) -> (f32, f32, f32, f32) {
+        let gap = self.line.space * PX_PER_PT;
+        if self.from_page { (gap, gap, w - 2. * gap, h - 2. * gap) } else { (m.left - gap, m.top - gap, w - m.left - m.right + 2. * gap, h - m.top - m.bottom + 2. * gap) }
+    }
+}
+
+/// 分栏: `count` columns `space` px apart, equal unless `widths` (px)
+/// gives each one (偏左 / 偏右); `separator` draws 分隔线.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Columns {
+    pub count: u8,
+    pub space: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub widths: Vec<f32>,
+    #[serde(default)]
+    pub separator: bool,
+}
+
+impl Columns {
+    /// Column (x offset, width) inside a `content_w` px column area.
+    pub fn layout(&self, content_w: f32) -> Vec<(f32, f32)> {
+        let n = self.count.clamp(1, 12) as usize;
+        let space = self.space.max(0.).min(content_w / n as f32 * 0.5);
+        let widths: Vec<f32> = if self.widths.len() == n && self.widths.iter().all(|w| *w > 0.) {
+            let total: f32 = self.widths.iter().sum::<f32>();
+            let avail = content_w - space * (n - 1) as f32;
+            self.widths.iter().map(|w| w / total * avail).collect()
+        } else { vec![(content_w - space * (n - 1) as f32) / n as f32; n] };
+        let mut x = 0.;
+        widths.into_iter().map(|w| { let at = x; x += w + space; (at, w.max(8.)) }).collect()
+    }
+    /// `w:cols`.
+    pub fn ooxml(&self, content_w: f32) -> String {
+        let sep = if self.separator { " w:sep=\"1\"" } else { "" };
+        let space = px_to_twips(self.space);
+        if self.widths.len() == self.count as usize && self.count > 1 {
+            let cols: String = self.layout(content_w).iter().enumerate().map(|(i, (_, w))| format!("<w:col w:w=\"{}\"{}/>", px_to_twips(*w), if i + 1 < self.count as usize { format!(" w:space=\"{space}\"") } else { String::new() })).collect();
+            format!("<w:cols w:num=\"{}\"{sep} w:space=\"{space}\" w:equalWidth=\"0\">{cols}</w:cols>", self.count)
+        } else { format!("<w:cols w:num=\"{}\"{sep} w:space=\"{space}\"/>", self.count.max(1)) }
+    }
+}
+
+/// 水印: a big tilted or flat word behind the text, or a washed-out picture.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum Watermark {
+    Text {
+        text: String,
+        font: String,
+        /// pt; 0 = 自动 (fits the page width).
+        size: f32,
+        color: u32,
+        /// 半透明.
+        semi: bool,
+        /// 斜式 (45° up); `false` = 水平.
+        diagonal: bool,
+    },
+    Image {
+        /// A data URI or library path, like header images.
+        src: String,
+        /// Scale against the picture's size; 0 = 自动 (fits the text area).
+        scale: f32,
+        /// 冲蚀 (washed out).
+        washout: bool,
+    },
+}
+
+impl Watermark {
+    pub fn text(text: &str) -> Watermark { Watermark::Text { text: text.into(), font: "宋体".into(), size: 0., color: 0xC0C0C0, semi: true, diagonal: true } }
+    /// A text watermark's pt size: explicit, or what fills ~70% of the
+    /// content width along its slant.
+    pub fn text_size(&self, content_w: f32) -> f32 {
+        match self {
+            Watermark::Text { text, size, diagonal, .. } if *size <= 0. => {
+                let ems = text.chars().map(|c| if c.is_ascii() { 0.55 } else { 1. }).sum::<f32>().max(1.);
+                (content_w * if *diagonal { 0.95 } else { 0.75 } / ems / PX_PER_PT).clamp(12., 200.)
+            }
+            Watermark::Text { size, .. } => *size,
+            Watermark::Image { .. } => 0.,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -324,6 +479,9 @@ struct PageSetupSerde {
     header_first: Option<HeaderFooter>,
     footer_first: Option<HeaderFooter>,
     page_color: Option<u32>,
+    watermark: Option<Watermark>,
+    borders: Option<PageBorders>,
+    columns: Option<Columns>,
 }
 
 impl Default for PageSetupSerde {
@@ -344,6 +502,9 @@ impl Default for PageSetupSerde {
             header_first: setup.header_first,
             footer_first: setup.footer_first,
             page_color: setup.page_color,
+            watermark: setup.watermark,
+            borders: setup.borders,
+            columns: setup.columns,
         }
     }
 }
@@ -370,6 +531,9 @@ impl<'de> Deserialize<'de> for PageSetup {
             header_first: value.header_first,
             footer_first: value.footer_first,
             page_color: value.page_color.map(|c| c & 0xFF_FFFF),
+            watermark: value.watermark,
+            borders: value.borders,
+            columns: value.columns.filter(|c| c.count > 1),
         };
         setup.validate_paper_size().map_err(D::Error::custom)?;
         Ok(setup)
@@ -393,6 +557,9 @@ impl Default for PageSetup {
             header_first: None,
             footer_first: None,
             page_color: None,
+            watermark: None,
+            borders: None,
+            columns: None,
         }
     }
 }

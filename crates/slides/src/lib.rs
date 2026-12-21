@@ -21,6 +21,15 @@ mod smartart_ooxml;
 mod foreign_layout;
 mod chart_xml;
 pub mod xml;
+pub mod rich;
+pub mod find;
+pub mod themes;
+pub mod comments;
+pub mod media;
+pub mod art;
+pub mod guides;
+pub mod action;
+pub mod custom_shows;
 
 use pureoffice_opc::chart::{Chart, has_explicit_axes, supported_chart};
 use pureoffice_opc::{FileKind, Package, REL, Rel, next_rel_id};
@@ -76,6 +85,11 @@ pub struct Run {
     /// `a:fld/@type` (slidenum, datetime1, …): `text` is the shown value,
     /// which [`Presentation::refresh_fields`] keeps current for slidenum.
     pub field: Option<String>,
+    /// 字符间距 (`a:rPr/@spc`) in hundredths of a point; 0 = normal.
+    pub spacing: i32,
+    /// The colour as read and its scheme colour XML ("" when inherited):
+    /// written back while `color` is unchanged, so 主题 changes reach it.
+    pub scheme: Hint<Option<(Rgb, String)>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -91,6 +105,9 @@ pub struct Para {
     /// 段前 / 段后 in points (`a:spcBef` / `a:spcAft` `spcPts`).
     pub space_before: Option<f32>,
     pub space_after: Option<f32>,
+    /// 文本之前缩进 and 首行缩进 (negative: hanging) in points (`marL` / `indent`).
+    pub indent: Option<f32>,
+    pub first_line: Option<f32>,
     /// Inherited size in points (layout / master text styles).
     pub def_size: f32,
     /// Placeholder text: what it inherits at its level. Only what differs is
@@ -141,6 +158,13 @@ impl Para {
     }
 }
 
+/// Read-time context riding along with the content (the theme font a body
+/// falls back to, a colour's scheme reference) that isn't part of it: always
+/// equal, so formatting comparisons and undo see only what the user edits.
+#[derive(Clone, Debug, Default)]
+pub struct Hint<T>(pub T);
+impl<T> PartialEq for Hint<T> { fn eq(&self, _: &Self) -> bool { true } }
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextBody {
     pub paras: Vec<Para>,
@@ -149,6 +173,14 @@ pub struct TextBody {
     pub scale: f32,
     /// Default text colour (theme tx1 / placeholder style).
     pub color: Rgb,
+    /// The theme font runs without a typeface draw in (标题: major, else minor).
+    pub font: Hint<String>,
+    /// 艺术字: `a:prstTxWarp@prst` (kept as read, drawn when known).
+    pub warp: Option<String>,
+    /// 文字方向.
+    pub vert: art::Vert,
+    /// 艺术字 run effects (all runs share them).
+    pub art: Option<art::TextArt>,
 }
 
 impl TextBody {
@@ -364,6 +396,12 @@ pub struct Shape {
     pub inherited_frame: Option<(i64, i64, i64, i64)>,
     /// Picture: the media part.
     pub image: Option<String>,
+    /// 音频/视频: the picture is the poster of this media.
+    pub media: Option<media::Media>,
+    /// 选择窗格 › 隐藏 (`cNvPr hidden="1"`): kept, but drawn nowhere.
+    pub hidden: bool,
+    /// 动作设置 / 缩放定位: what a click on it does in 放映.
+    pub action: Option<action::Action>,
     pub chart: Option<Chart>,
     /// Whether the chart part declares axes; empty charts without them draw no
     /// synthetic axes. After a chart edit, `refresh_chart_axes` brings it in step.
@@ -389,7 +427,7 @@ pub struct Shape {
 
 impl Shape {
     pub fn new(id: u32, name: &str, geom: &str, (x, y, w, h): (i64, i64, i64, i64)) -> Shape {
-        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, connector_refs:None,text: None,text_margins:DEFAULT_TEXT_MARGINS,text_margins_explicit:false, ph: None, inherited_frame: None, image: None, chart: None, chart_has_explicit_axes: true, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true }
+        Shape { id, name: name.into(), kind: Kind::Shape, x, y, w, h, rot: 0., geom: geom.into(), flip_h: false, flip_v: false, fill: None, fill_grad: None, original_gradient:None,original_shadow:None,shadow_changed:false,shadow: None, path: None, freeform: None, line: None, arrow: false, connector_refs:None,text: None,text_margins:DEFAULT_TEXT_MARGINS,text_margins_explicit:false, ph: None, inherited_frame: None, image: None, chart: None, chart_has_explicit_axes: true, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![], table_rows:vec![],table_cells:vec![],table_losses:vec![],children: vec![], raw: String::new(), dirty: true, restyled: true, media: None, hidden: false, action: None }
     }
 
     /// Sets `chart_has_explicit_axes` from the part a save writes for the chart
@@ -578,6 +616,10 @@ pub struct Slide {
     pub notes: String,
     /// The notes changed (written on save, creating the page if needed).
     pub notes_dirty: bool,
+    /// 批注 on this slide (see [`comments`]).
+    pub comments: Vec<comments::Comment>,
+    /// A comment changed: every comment part is rewritten on save.
+    pub comments_dirty: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -586,10 +628,13 @@ pub struct Theme {
     pub colors: HashMap<String, Rgb>,
     pub major_font: String,
     pub minor_font: String,
+    /// The first slide master's `p:clrMap` (bg1 → lt1 …; dark themes swap them).
+    pub map: HashMap<String, String>,
 }
 
 impl Theme {
     fn color(&self, name: &str) -> Option<Rgb> {
+        if let Some(n) = self.map.get(name) && name != n { return self.colors.get(n).copied(); }
         let n = match name {
             "tx1" => "dk1",
             "bg1" => "lt1",
@@ -657,6 +702,11 @@ pub struct Presentation {
     styles: HashMap<String, [Vec<f32>; 3]>,
     /// Editable slide master/layout parts, keyed by package part.
     master_parts: HashMap<String, PartEdit>,
+    /// 参考线 and 网格 of the slide view.
+    pub view: guides::View,
+    /// 自定义放映, written when `shows_dirty` or the slide order changes.
+    pub custom_shows: Vec<custom_shows::CustomShow>,
+    pub shows_dirty: bool,
 }
 
 fn ph_kind(t: &str) -> usize {
@@ -709,8 +759,10 @@ impl Presentation {
         let sz = pres.el("sldSz");
         let size = (sz.and_then(|s| s.int("cx")).unwrap_or(12192000), sz.and_then(|s| s.int("cy")).unwrap_or(6858000));
         let rels = pkg.rels(&main);
-        let theme = rels.iter().find(|r| r.short_kind() == "theme").and_then(|r| pkg.text(&r.target)).and_then(|x| parse(&x)).map(|t| read_theme(&t)).unwrap_or_default();
-        let mut p = Presentation { pkg, size, slides: vec![], theme, main, removed: vec![], order_dirty: false, phs: HashMap::new(), styles: HashMap::new(), master_parts: HashMap::new() };
+        let mut theme: Theme = rels.iter().find(|r| r.short_kind() == "theme").and_then(|r| pkg.text(&r.target)).and_then(|x| parse(&x)).map(|t| read_theme(&t)).unwrap_or_default();
+        if let Some(map) = rels.iter().find(|r| r.short_kind() == "slideMaster").and_then(|r| pkg.text(&r.target)).and_then(|x| parse(&x)).and_then(|m| m.el("clrMap").map(|c| c.attrs.iter().map(|(k, v)| (k.rsplit(':').next().unwrap_or(k).to_string(), v.clone())).collect())) { theme.map = map; }
+        let mut p = Presentation { pkg, size, slides: vec![], theme, main, removed: vec![], order_dirty: false, phs: HashMap::new(), styles: HashMap::new(), master_parts: HashMap::new(), view: Default::default(), custom_shows: vec![], shows_dirty: false };
+        p.read_view();
         let ids: Vec<(String, String)> = pres.el("sldIdLst").map(|l| l.els("sldId").filter_map(|s| Some((s.attr("r:id")?.to_string(), s.attr("id").unwrap_or("").to_string()))).collect()).unwrap_or_default();
         let mut slide_ids = vec![];
         for (rid, sid) in ids {
@@ -731,6 +783,7 @@ impl Presentation {
         }
         p.mark_shared_foreign_diagrams();
         p.refresh_fields();
+        p.read_custom_shows();
         Ok(p)
     }
 
@@ -840,12 +893,13 @@ impl Presentation {
             self.load_phs(p);
         }
         let ctx = Ctx { theme: &self.theme, layout: layout.as_ref().and_then(|l| self.phs.get(l)), master: master.as_ref().and_then(|m| self.phs.get(m)), styles: master.as_ref().and_then(|m| self.styles.get(m)), rels: self.pkg.rels(part), pkg: &self.pkg };
-        let bg = root.path(&["cSld", "bg", "bgPr"]).and_then(|b| fill(b, &self.theme));
+        let bg = bg_color(&root, &self.theme);
         let shapes:Vec<Shape> = root.path(&["cSld", "spTree"]).map(|t| t.kids.iter().filter_map(|k| read_shape(k, &src, &ctx)).collect()).unwrap_or_default();
         let transition = read_transition(&root);
         let animations = animation::read(&root,&shapes);
         let notes = self.pkg.rels(part).into_iter().find(|r| r.short_kind() == "notesSlide").and_then(|r| self.pkg.text(&r.target)).and_then(|x| parse(&x).and_then(|n| notes_body(&n).map(|b| b.els("p").map(|p| p.find_all_text()).collect::<Vec<_>>().join("\n")))).unwrap_or_default();
-        Ok(Slide { part: part.into(), layout, shapes, bg, bg_dirty: false, hidden: matches!(root.attr("show"), Some("0" | "false")), section: None, transition, animations, dirty: false, src, notes, notes_dirty: false })
+        let comments = comments::read(self, part);
+        Ok(Slide { part: part.into(), layout, shapes, bg, bg_dirty: false, hidden: matches!(root.attr("show"), Some("0" | "false")), section: None, transition, animations, dirty: false, src, notes, notes_dirty: false, comments, comments_dirty: false })
     }
 
     /// Effective background of slide `ix` (slide, then layout and master, else white).
@@ -854,7 +908,7 @@ impl Presentation {
         if let Some(c) = s.bg {
             return c;
         }
-        let from = |part: &str| self.pkg.text(part).and_then(|x| parse(&x)).and_then(|r| r.path(&["cSld", "bg", "bgPr"]).and_then(|b| fill(b, &self.theme)));
+        let from = |part: &str| self.pkg.text(part).and_then(|x| parse(&x)).and_then(|r| bg_color(&r, &self.theme));
         let layout = s.layout.clone();
         let master = layout.as_deref().and_then(|l| self.master_of(l));
         layout.as_deref().and_then(from).or_else(|| master.as_deref().and_then(from)).unwrap_or(0xFFFFFF)
@@ -1157,7 +1211,7 @@ impl Presentation {
             }
             shapes.push(shape);
         }
-        let bg = root.path(&["cSld", "bg", "bgPr"]).and_then(|b| fill(b, &self.theme));
+        let bg = bg_color(&root, &self.theme);
         self.master_parts.insert(part.to_string(), PartEdit { src, shapes, bg, bg_dirty: false, dirty: false, editable });
         editable
     }
@@ -1443,6 +1497,7 @@ impl Presentation {
         remap(&mut copy.shapes,&copies);
         copy.part = part;
         copy.notes_dirty = !copy.notes.is_empty();
+        copy.comments_dirty = !copy.comments.is_empty();
         self.slides.insert(ix + 1, copy);
         self.order_dirty = true;
         self.refresh_fields();
@@ -1605,6 +1660,7 @@ impl Presentation {
     }
 
     pub fn save(&mut self) -> Result<Vec<u8>, String> {
+        self.drop_dangling_jumps();
         self.write_master_parts()?;
         let mut slides=self.slides.clone();for slide in &mut slides{for shape in &mut slide.shapes{propagate_group_dirty(shape)?;}}self.slides=slides;
         let chart_writes=self.validate_chart_models()?;
@@ -1644,6 +1700,12 @@ impl Presentation {
         for (data_part,data,drawing_part,drawing) in foreign_writes {
             self.pkg.put(&data_part,data,Some("application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"));
             self.pkg.put(&drawing_part,drawing,Some("application/vnd.ms-office.drawingml.diagramDrawing+xml"));
+        }
+        if self.view.dirty { self.write_view(); }
+        if self.shows_dirty { self.write_custom_shows(); }
+        if self.slides.iter().any(|s| s.comments_dirty) {
+            self.write_comments();
+            for s in &mut self.slides { s.comments_dirty = false; }
         }
         for i in 0..self.slides.len() {
             if self.slides[i].notes_dirty {
@@ -1784,6 +1846,10 @@ impl Presentation {
                 self.pkg.remove(&n.target);
                 self.pkg.remove(&pureoffice_opc::rels_name(&n.target));
             }
+            // Its comments, unless a slide still uses the part (a copy not yet saved).
+            for c in self.pkg.rels(&part).into_iter().filter(|r| r.short_kind() == "comments") {
+                if !self.slides.iter().any(|s| self.pkg.rels(&s.part).iter().any(|r| r.target == c.target)) { self.pkg.remove(&c.target); }
+            }
             self.pkg.remove(&part);
             self.pkg.remove(&pureoffice_opc::rels_name(&part));
         }
@@ -1808,6 +1874,8 @@ impl Presentation {
             };
             self.pkg.put(&self.main, set_section_ext(&out, &sections), None);
         }
+        // The relationship ids changed: the custom shows follow them.
+        self.write_custom_shows();
     }
 
     /// The `p14:sectionLst` extension for the current order (ids 256 + i, as
@@ -2072,6 +2140,11 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
     (f(h + 1. / 3.), f(h), f(h - 1. / 3.))
 }
 
+/// A part's `p:bg`: its own fill, or the theme background it refers to.
+fn bg_color(root: &El, th: &Theme) -> Option<Rgb> {
+    root.path(&["cSld", "bg", "bgPr"]).and_then(|b| fill(b, th)).or_else(|| root.path(&["cSld", "bg", "bgRef"]).and_then(|b| color(b, th)))
+}
+
 /// A `solidFill` under `e` (None for noFill / gradients we don't model).
 fn fill(e: &El, th: &Theme) -> Option<Rgb> {
     e.el("solidFill").and_then(|f| color(f, th)).or_else(|| e.el("gradFill").and_then(|g| g.find("gs")).and_then(|gs| color(gs, th)))
@@ -2126,10 +2199,16 @@ fn read_text(tb: &El, ctx: &Ctx, ph: Option<(&str, Option<u32>)>, style_color: O
                             italic: rp.and_then(|x| x.attr("i")).map(|v| v == "1" || v == "true").unwrap_or(base.italic),
                             underline: rp.and_then(|x| x.attr("u")).map(|v| v != "none").unwrap_or(base.underline),
                             color: rp.and_then(|x| fill(x, ctx.theme)).or(base.color),
+                            scheme: Hint({
+                                let c = rp.and_then(|x| fill(x, ctx.theme)).or(base.color);
+                                let own = rp.and_then(|x| x.el("solidFill")).and_then(|f| f.kids.iter().find(|k| k.local() == "schemeClr"));
+                                match (own, c) { (Some(e), Some(c)) => Some((c, xml::to_string(e))), (None, Some(c)) if rp.is_none_or(|x| x.el("solidFill").is_none() && x.el("gradFill").is_none()) => Some((c, String::new())), _ => None }
+                            }),
                             font: rp.and_then(|x| x.el("ea").or_else(|| x.el("latin"))).and_then(|f| f.attr("typeface")).filter(|t| !t.starts_with('+')).map(str::to_string).or_else(||base.font.clone()),
                             strike: rp.and_then(|x| x.attr("strike")).is_some_and(|v| v != "noStrike"),
                             baseline: rp.and_then(|x| x.int("baseline")).unwrap_or(0).clamp(-100_000, 100_000) as i32,
                             highlight: rp.and_then(|x| x.el("highlight")).and_then(|h| color(h, ctx.theme)),
+                            spacing: rp.and_then(|x| x.int("spc")).unwrap_or(0).clamp(-400_000, 400_000) as i32,
                             field: (r.local() == "fld").then(|| r.attr("type").unwrap_or("").to_string()),
                             link: rp.and_then(|x| x.el("hlinkClick")).and_then(|h| h.attr("r:id").or_else(|| h.attr("id"))).and_then(|id| ctx.rels.iter().find(|r| r.id == id && r.kind.ends_with("/hyperlink")).map(|r| (id.to_string(), r.target.clone()))),
                         })
@@ -2142,10 +2221,15 @@ fn read_text(tb: &El, ctx: &Ctx, ph: Option<(&str, Option<u32>)>, style_color: O
             let numbered = bullet && ppr.is_some_and(|x| x.el("buAutoNum").is_some());
             let pct = |tag: &str| ppr.and_then(|x| x.path(&[tag, "spcPct"])).and_then(|e| e.int("val")).map(|v| v as f32 / 100_000.).filter(|v| v.is_finite() && *v > 0.);
             let pts = |tag: &str| ppr.and_then(|x| x.path(&[tag, "spcPts"])).and_then(|e| e.int("val")).map(|v| v as f32 / 100.).filter(|v| v.is_finite() && *v >= 0.);
-            Para { runs, align, level, bullet, numbered, line_spacing: pct("lnSpc"), space_before: pts("spcBef"), space_after: pts("spcAft"), def_size, inherited: ph.is_some().then_some(base) }
+            let emu = |k: &str| ppr.and_then(|x| x.int(k)).map(|v| v.clamp(-51_206_400, 51_206_400) as f32 / EMU_PER_PT as f32);
+            Para { runs, align, level, bullet, numbered, line_spacing: pct("lnSpc"), space_before: pts("spcBef"), space_after: pts("spcAft"), indent: emu("marL"), first_line: emu("indent"), def_size, inherited: ph.is_some().then_some(base) }
         })
         .collect();
-    TextBody { paras, anchor, scale, color: style_color.or_else(|| ctx.theme.color("tx1")).unwrap_or(0) }
+    let font = if ph.is_some_and(|p| matches!(p.0, "title" | "ctrTitle")) { &ctx.theme.major_font } else { &ctx.theme.minor_font };
+    let warp = body.and_then(|b| b.el("prstTxWarp")).and_then(|w| w.attr("prst")).map(str::to_string);
+    let vert = body.and_then(|b| b.attr("vert")).map(art::Vert::of).unwrap_or_default();
+    let effects = tb.els("p").flat_map(|p| p.els("r")).find_map(|r| r.el("rPr")).and_then(|r| art::read(r, ctx.theme));
+    TextBody { paras, anchor, scale, color: style_color.or_else(|| ctx.theme.color("tx1")).unwrap_or(0), font: Hint(font.clone()), warp, vert, art: effects }
 }
 
 /// `a:custGeom` → polyline points normalized to the shape's frame.
@@ -2252,7 +2336,7 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
     let fill_grad=read_grad(sppr,ctx.theme);let shadow=read_shadow(sppr,ctx.theme);
     let connector_refs=e.path(&["nvCxnSpPr","cNvCxnSpPr"]).and_then(|cxn|Some(ConnectorRefs {start_id:cxn.el("stCxn")?.int("id")?.try_into().ok()?,start_site:cxn.el("stCxn")?.int("idx").unwrap_or(0).try_into().ok()?,end_id:cxn.el("endCxn")?.int("id")?.try_into().ok()?,end_site:cxn.el("endCxn")?.int("idx").unwrap_or(0).try_into().ok()?}));
     let margins_body=e.el("txBody").and_then(|body|body.el("bodyPr"));let text_margins=margins_body.map(|body|[body.int("lIns").unwrap_or(DEFAULT_TEXT_MARGINS[0]),body.int("tIns").unwrap_or(DEFAULT_TEXT_MARGINS[1]),body.int("rIns").unwrap_or(DEFAULT_TEXT_MARGINS[2]),body.int("bIns").unwrap_or(DEFAULT_TEXT_MARGINS[3])]).unwrap_or(DEFAULT_TEXT_MARGINS);let text_margins_explicit=margins_body.is_some_and(|body|["lIns","tIns","rIns","bIns"].iter().any(|name|body.attr(name).is_some()));
-    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, original_gradient:fill_grad.clone(),original_shadow:shadow,shadow_changed:false,fill_grad,shadow,path: None, freeform: None, line, arrow,connector_refs,text: None,text_margins,text_margins_explicit, ph: ph.clone(), inherited_frame: if own_xfrm.is_none() { inherited } else { None }, image: None, chart: None, chart_has_explicit_axes: true, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![],table_rows:vec![],table_cells:vec![],table_losses:vec![], children: vec![], raw, dirty: false, restyled: false };
+    let mut s = Shape { id, name, kind: Kind::Shape, x, y, w, h, rot, geom, flip_h, flip_v, fill: fill_c, original_gradient:fill_grad.clone(),original_shadow:shadow,shadow_changed:false,fill_grad,shadow,path: None, freeform: None, line, arrow,connector_refs,text: None,text_margins,text_margins_explicit, ph: ph.clone(), inherited_frame: if own_xfrm.is_none() { inherited } else { None }, image: None, chart: None, chart_has_explicit_axes: true, chart_part: None, smart_art: None, diagram_parts: None, embed: None, table: vec![], table_cols: vec![],table_rows:vec![],table_cells:vec![],table_losses:vec![], children: vec![], raw, dirty: false, restyled: false, media: None, hidden: matches!(c.and_then(|c| c.attr("hidden")), Some("1" | "true")), action: c.and_then(|c| action::read(c, &ctx.rels)) };
     match e.local() {
         "sp" | "cxnSp" => {
             s.text = e.el("txBody").map(|t| read_text(t, ctx, ph.as_ref().map(|(a, b)| (a.as_str(), *b)), style_text));
@@ -2265,6 +2349,7 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
             s.kind = Kind::Picture;
             let rid = e.find("blip").and_then(|b| b.attr("r:embed"));
             s.image = rid.and_then(|r| ctx.rels.iter().find(|x| x.id == r)).map(|r| r.target.clone());
+            s.media = media::read(e, &ctx.rels);
         }
         "graphicFrame" => {
             if let Some(tbl) = e.find("tbl") {
@@ -2327,8 +2412,15 @@ fn read_shape(e: &El, src: &str, ctx: &Ctx) -> Option<Shape> {
                 .collect::<Option<Vec<_>>>()?;
         }
         "AlternateContent" => {
-            let inner = e.find("Choice").or_else(|| e.find("Fallback"))?.kids.first()?;
-            let mut s2 = read_shape(inner, src, ctx)?;
+            let choice = e.find("Choice").or_else(|| e.find("Fallback"))?.kids.first().and_then(|k| read_shape(k, src, ctx));
+            let mut s2 = match choice {
+                Some(c) if c.kind != Kind::Other => c,
+                // 缩放定位 of other apps: the fallback picture and its jump.
+                other => match e.find("Fallback").and_then(|f| f.kids.first()).and_then(|k| read_shape(k, src, ctx)) {
+                    Some(mut f) => { if let Some(action::Action::Slide { back, .. }) = &mut f.action { *back = e.find("zmPr").is_some_and(|z| matches!(z.attr("returnToParent"), Some("1" | "true"))); } f }
+                    None => other?,
+                },
+            };
             s2.raw = s.raw;
             return Some(s2);
         }
@@ -2519,10 +2611,11 @@ fn txbody_xml(t: &TextBody, tag: &str) -> String {
 
 fn txbody_xml_margins(t:&TextBody,tag:&str,margins:[i64;4],explicit:bool)->String {
     let anchor = match t.anchor { Anchor::Top => "t", Anchor::Middle => "ctr", Anchor::Bottom => "b" };
-    let insets=if !explicit&&margins==DEFAULT_TEXT_MARGINS{String::new()}else{format!(r#" lIns="{}" tIns="{}" rIns="{}" bIns="{}""#,margins[0],margins[1],margins[2],margins[3])};let mut s = format!(r#"<{tag}><a:bodyPr anchor="{anchor}"{insets}><a:normAutofit/></a:bodyPr><a:lstStyle/>"#);
+    let insets=if !explicit&&margins==DEFAULT_TEXT_MARGINS{String::new()}else{format!(r#" lIns="{}" tIns="{}" rIns="{}" bIns="{}""#,margins[0],margins[1],margins[2],margins[3])};let vert=if t.vert==art::Vert::Horz {String::new()}else{format!(r#" vert="{}""#,t.vert.name())};let warp=t.warp.as_ref().map(|w|format!(r#"<a:prstTxWarp prst="{}"><a:avLst/></a:prstTxWarp>"#,esc(w))).unwrap_or_default();let mut s = format!(r#"<{tag}><a:bodyPr{vert} anchor="{anchor}"{insets}>{warp}<a:normAutofit/></a:bodyPr><a:lstStyle/>"#);
     for p in &t.paras {
         let algn = match p.align { Align::Left => "l", Align::Center => "ctr", Align::Right => "r", Align::Justify => "just" };
-        let lvl = if p.level > 0 { format!(r#" lvl="{}""#, p.level) } else { String::new() };
+        let emu = |v: f32| (v * EMU_PER_PT as f32).round() as i64;
+        let lvl = format!("{}{}{}", p.indent.map(|v| format!(r#" marL="{}""#, emu(v))).unwrap_or_default(), p.first_line.map(|v| format!(r#" indent="{}""#, emu(v))).unwrap_or_default(), if p.level > 0 { format!(r#" lvl="{}""#, p.level) } else { String::new() });
         let bullet = if p.bullet && p.numbered { "<a:buFont typeface=\"+mj-lt\"/><a:buAutoNum type=\"arabicPeriod\"/>" } else if p.bullet { "<a:buChar char=\"•\"/>" } else { "<a:buNone/>" };
         let spacing = format!("{}{}{}", p.line_spacing.map(|v| format!(r#"<a:lnSpc><a:spcPct val="{}"/></a:lnSpc>"#, (v * 100_000.).round() as i64)).unwrap_or_default(), p.space_before.map(|v| format!(r#"<a:spcBef><a:spcPts val="{}"/></a:spcBef>"#, (v * 100.).round() as i64)).unwrap_or_default(), p.space_after.map(|v| format!(r#"<a:spcAft><a:spcPts val="{}"/></a:spcAft>"#, (v * 100.).round() as i64)).unwrap_or_default());
         // Placeholder text writes only what differs from what it inherits.
@@ -2558,7 +2651,11 @@ fn txbody_xml_margins(t:&TextBody,tag:&str,margins:[i64;4],explicit:bool)->Strin
             }
             if r.strike { attrs.push_str(r#" strike="sngStrike""#); }
             if r.baseline != 0 { attrs.push_str(&format!(r#" baseline="{}""#, r.baseline)); }
-            let mut fill = r.color.filter(|_| inh.is_none_or(|i| r.color != i.color)).map(|c| format!(r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#, hex(c))).unwrap_or_default();
+            if r.spacing != 0 { attrs.push_str(&format!(r#" spc="{}""#, r.spacing)); }
+            // A colour unchanged since it was read keeps its scheme reference (or stays inherited).
+            let own = |c: Rgb| match &r.scheme.0 { Some((was, x)) if *was == c => (!x.is_empty()).then(|| format!("<a:solidFill>{x}</a:solidFill>")), _ => Some(format!(r#"<a:solidFill><a:srgbClr val="{}"/></a:solidFill>"#, hex(c))) };
+            let mut fill = r.color.filter(|_| inh.is_none_or(|i| r.color != i.color)).and_then(own).unwrap_or_default();
+            if let Some(a) = &t.art { fill = format!("{}{}{}", art::ln_xml(a), art::fill_xml(a).unwrap_or(fill), art::effects_xml(a)); }
             if let Some(h) = r.highlight { fill.push_str(&format!(r#"<a:highlight><a:srgbClr val="{}"/></a:highlight>"#, hex(h))); }
             if let Some(f) = r.font.as_ref().filter(|_| inh.is_none_or(|i| r.font != i.font)) {
                 fill.push_str(&format!(r#"<a:latin typeface="{0}"/><a:ea typeface="{0}"/>"#, esc(f)));
@@ -2668,6 +2765,35 @@ fn shape_xml(s: &Shape) -> String {
     if !s.dirty && !s.raw.is_empty() {
         return s.raw.clone();
     }
+    nv_patch(shape_body_xml(s), s)
+}
+
+/// 选择窗格 and 动作设置: the shape's own `cNvPr` takes its name, 隐藏 and
+/// click action, rewritten only when they differ from what is written.
+fn nv_patch(xml: String, s: &Shape) -> String {
+    let Some(root) = parse(&xml) else { return xml };
+    let Some(c) = root.kids.iter().find(|k| k.local().starts_with("nv")).and_then(|n| n.el("cNvPr")) else { return xml };
+    let link = c.el("hlinkClick");
+    let have = link.map(|h| &xml[h.span.0..h.span.1]);
+    // Media clips and actions kept as read leave the link alone.
+    let want = if s.media.is_some() || matches!(s.action, Some(action::Action::Other)) { have.map(str::to_string) } else { s.action.as_ref().map(action::Action::xml) };
+    if c.attr("name").unwrap_or("") == s.name && matches!(c.attr("hidden"), Some("1" | "true")) == s.hidden && want.as_deref() == have { return xml; }
+    let (a, b) = c.span;
+    let mut quote = None;
+    let Some(end) = xml.get(a..b).and_then(|open| open.char_indices().find(|&(_, ch)| match quote { Some(q) => { if ch == q { quote = None; } false } None if ch == '"' || ch == '\'' => { quote = Some(ch); false } None => ch == '>' })).map(|(i, _)| a + i) else { return xml };
+    let closed = xml[..end].ends_with('/');
+    let mut inner = if closed { String::new() } else { xml[end + 1..b].rsplit_once("</").map_or(String::new(), |(i, _)| i.to_string()) };
+    if let Some(h) = link && !closed { inner.replace_range(h.span.0 - end - 1..h.span.1 - end - 1, ""); }
+    if let Some(w) = &want { inner.insert_str(0, w); }
+    let mut attrs: Vec<(String, String)> = c.attrs.iter().filter(|(k, _)| k != "name" && k != "hidden").cloned().collect();
+    attrs.insert(attrs.iter().position(|(k, _)| k == "id").map_or(0, |i| i + 1), ("name".into(), s.name.clone()));
+    if s.hidden { attrs.push(("hidden".into(), "1".into())); }
+    let open = format!("<{}{}", c.name, attrs.iter().map(|(k, v)| format!(r#" {k}="{}""#, esc(v))).collect::<String>());
+    let el = if inner.is_empty() { format!("{open}/>") } else { format!("{open}>{inner}</{}>", c.name) };
+    format!("{}{el}{}", &xml[..a], &xml[b..])
+}
+
+fn shape_body_xml(s: &Shape) -> String {
     if s.kind==Kind::Group&&s.diagram_parts.is_none()&&!s.raw.is_empty()
         && let Ok(xml)=group_children_xml(s){return xml;}
     if !s.raw.is_empty() && s.kind!=Kind::Table
@@ -2746,9 +2872,11 @@ fn shape_xml(s: &Shape) -> String {
         ),
         Kind::SmartArt => smartart_ooxml::frame_xml(s, s.diagram_parts.as_ref().expect("native SmartArt has diagram parts")),
         Kind::Picture => format!(
-            r#"<p:pic><p:nvPicPr><p:cNvPr id="{}" name="{}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="{}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#,
+            r#"<p:pic><p:nvPicPr><p:cNvPr id="{}" name="{}"{}<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr>{}</p:nvPr></p:nvPicPr><p:blipFill><a:blip r:embed="{}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#,
             s.id,
             esc(&s.name),
+            if s.media.is_some() { r#"><a:hlinkClick r:id="" action="ppaction://media"/></p:cNvPr>"# } else { "/>" },
+            s.media.as_ref().map(media::nv_xml).unwrap_or_default(),
             esc(s.embed.as_deref().unwrap_or("")),
             xfrm_xml(s)
         ),

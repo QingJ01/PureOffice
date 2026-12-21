@@ -74,6 +74,7 @@ fn export_features_for_audit() {
         valign: None,
         colspan,
         rowspan,
+        vertical: false,
     };
     let table = BlockKind::Table(Table { column_grid: None, column_revisions: vec![],
         rows: vec![

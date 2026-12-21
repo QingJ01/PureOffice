@@ -100,6 +100,51 @@ pub struct Marks {
     pub tracked: Option<Tracked>,
     pub format_revision: Option<RunFormatRevision>,
     pub word_art_effect_xml: Option<Vec<String>>,
+    /// Less common character properties (字符间距, 书签, 中文版式).
+    pub ext: Option<Box<MarkExt>>,
+}
+
+/// 字符扩展属性: `w:spacing`, a 书签 range, 拼音指南 (`w:ruby`), 带圈字符
+/// (`w:fitText`-free `eq \o\ac` in Word; here a plain enclosure) and 双行合一
+/// (`w:eastAsianLayout w:combine`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MarkExt {
+    /// 字符间距 in pt (positive 加宽, negative 紧缩).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<f32>,
+    /// 书签 name covering this run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bookmark: Option<String>,
+    /// 拼音指南: the reading drawn above the run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ruby: Option<String>,
+    /// 带圈字符.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enclose: Option<Enclose>,
+    /// 双行合一.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub combine: bool,
+    /// 域: the run is the shown result of this field code (`REF b1 \h`,
+    /// `PAGEREF b1 \h`, `MERGEFIELD 姓名`, `SEQ 表 \* ARABIC`…).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// 索引项 (`XE "主:次"`) marked on this text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Enclose { #[default] Circle, Square, Triangle, Diamond }
+
+impl Marks {
+    pub fn ext(&self) -> MarkExt { self.ext.as_deref().cloned().unwrap_or_default() }
+    /// Edit the extension, dropping it again when it ends up empty.
+    pub fn ext_mut(&mut self, f: impl FnOnce(&mut MarkExt)) {
+        let mut e = self.ext();
+        f(&mut e);
+        self.ext = (e != MarkExt::default()).then(|| Box::new(e));
+    }
 }
 
 /// A tracked change on a run (`w:ins`/`w:del` attrs + kind).
@@ -587,6 +632,8 @@ pub struct TableCell {
     pub valign: Option<String>,
     pub colspan: u32,
     pub rowspan: u32,
+    /// 文字方向: top to bottom, columns right to left (`w:textDirection tbRl`).
+    pub vertical: bool,
 }
 
 impl TableCell {
@@ -598,12 +645,13 @@ impl TableCell {
             valign: None,
             colspan: 1,
             rowspan: 1,
+            vertical: false,
         }
     }
 
     /// A grid slot hidden under a merged cell (spans 0 × 0, no content).
     pub fn covered() -> Self {
-        TableCell { blocks: vec![], bg: None, border: None, valign: None, colspan: 0, rowspan: 0 }
+        TableCell { blocks: vec![], bg: None, border: None, valign: None, colspan: 0, rowspan: 0, vertical: false }
     }
 
     pub fn is_covered(&self) -> bool {
@@ -1132,6 +1180,8 @@ pub enum BlockKind {
     /// (one RichText; docx `w:txbxContent` / `v:textbox`). Edited through a
     /// dialog — `has_text` stays false so the caret never enters it.
     TextBox(TextBox),
+    /// 图表 (插入 › 图表): an atomic category chart, docx `c:chartSpace`.
+    Chart(Box<ChartBlock>),
     Table(Table),
     Grid,
     /// One column of a grid; children hold content.
@@ -1187,6 +1237,27 @@ impl BlockKind {
     }
 }
 
+/// 图表: the chart model shared with 表格 and 演示 (`pureoffice_opc::chart`)
+/// at a displayed size in px.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartBlock {
+    pub chart: pureoffice_opc::chart::Chart,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl ChartBlock {
+    /// A starter chart of `kind` (三个系列 × 四个类别, like the other apps).
+    pub fn sample(kind: pureoffice_opc::chart::ChartKind) -> ChartBlock {
+        use pureoffice_opc::chart::{Chart, ChartKind, Series};
+        let series = |name: &str, values: [f64; 4]| Series { name: name.into(), values: values.iter().map(|v| Some(*v)).collect(), category_formula: None, value_formula: None, plot: None };
+        let mut chart = Chart { title: "图表标题".into(), kind: ChartKind::Column, categories: ["类别 1", "类别 2", "类别 3", "类别 4"].map(String::from).to_vec(), series: vec![series("系列 1", [4.3, 2.5, 3.5, 4.5]), series("系列 2", [2.4, 4.4, 1.8, 2.8]), series("系列 3", [2., 2., 3., 5.])], colors: vec![] };
+        if kind == ChartKind::Pie { chart.series.truncate(1); }
+        let _ = chart.set_kind(kind);
+        ChartBlock { chart, w: 480., h: 288. }
+    }
+}
+
 /// A text box / preset shape (docx `wps:wsp`, VML `v:shape`).
 /// The body lives on `Block::text`; `TextBox` carries only the geometry.
 #[derive(Clone, Debug, PartialEq)]
@@ -1206,11 +1277,16 @@ pub struct TextBox {
     /// Floating wrap like an Image (`wp:anchor`); `None` = 嵌入型.
     pub wrap: Option<ImageWrap>,
     pub word_art: Option<WordArt>,
+    /// A floating shape's offset in px from its column (x) and anchor
+    /// paragraph (y): `wp:positionH/V wp:posOffset`. Ignored while 嵌入型.
+    pub pos: (f32, f32),
+    /// 竖排: top to bottom, columns right to left (`vert="eaVert"`).
+    pub vertical: bool,
 }
 
 impl Default for TextBox {
     fn default() -> Self {
-        TextBox { w: Some(200.), h: Some(80.), fill: None, stroke: None, stroke_w: 1., shape: BoxShape::Rect, wrap: None, word_art: None }
+        TextBox { w: Some(200.), h: Some(80.), fill: None, stroke: None, stroke_w: 1., shape: BoxShape::Rect, wrap: None, word_art: None, pos: (0., 0.), vertical: false }
     }
 }
 
@@ -1250,42 +1326,102 @@ impl WordArtWarp {
 }
 
 /// Preset shapes we draw + round-trip (`a:prstGeom` / VML `o:shapeType` or
-/// `path`): rect, ellipse, horizontal line, right arrow.
+/// `path`): the 插入 › 形状 gallery.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BoxShape {
     #[default]
     Rect,
+    RoundRect,
     Ellipse,
+    Triangle,
+    Diamond,
+    Hexagon,
+    Star,
     /// `line`: a stroked line (w = its length, h ignored).
     Line,
     Arrow,
+    /// 标注: a rectangle with a speech tail (`wedgeRectCallout`).
+    Callout,
 }
 
 impl BoxShape {
+    /// The 插入 › 形状 gallery: (shape, 中文, English).
+    pub const GALLERY: [(BoxShape, &'static str, &'static str); 10] = [(BoxShape::Rect, "矩形", "Rectangle"), (BoxShape::RoundRect, "圆角矩形", "Rounded rectangle"), (BoxShape::Ellipse, "椭圆", "Oval"), (BoxShape::Triangle, "三角形", "Triangle"), (BoxShape::Diamond, "菱形", "Diamond"), (BoxShape::Hexagon, "六边形", "Hexagon"), (BoxShape::Star, "五角星", "Star"), (BoxShape::Arrow, "右箭头", "Right arrow"), (BoxShape::Line, "直线", "Line"), (BoxShape::Callout, "矩形标注", "Callout")];
     /// `a:prstGeom` / docxml `shape` value.
     pub fn name(self) -> &'static str {
         match self {
             BoxShape::Rect => "rect",
+            BoxShape::RoundRect => "roundRect",
             BoxShape::Ellipse => "ellipse",
+            BoxShape::Triangle => "triangle",
+            BoxShape::Diamond => "diamond",
+            BoxShape::Hexagon => "hexagon",
+            BoxShape::Star => "star5",
             BoxShape::Line => "line",
             BoxShape::Arrow => "rightArrow",
+            BoxShape::Callout => "wedgeRectCallout",
         }
     }
     pub fn of(s: &str) -> Self {
         match s {
             "ellipse" | "oval" => BoxShape::Ellipse,
+            "roundRect" | "roundrect" => BoxShape::RoundRect,
+            "triangle" => BoxShape::Triangle,
+            "diamond" => BoxShape::Diamond,
+            "hexagon" => BoxShape::Hexagon,
+            "star5" => BoxShape::Star,
             "line" | "straightConnector1" => BoxShape::Line,
             "rightArrow" | "arrow" => BoxShape::Arrow,
+            "wedgeRectCallout" => BoxShape::Callout,
             _ => BoxShape::Rect,
         }
     }
     /// VML `o:shapeType` (plain `v:shape` ≈ rect).
     pub fn vml(self) -> &'static str {
         match self {
-            BoxShape::Rect => "rect",
-            BoxShape::Ellipse => "ellipse",
+            BoxShape::RoundRect => "roundrect",
+            BoxShape::Ellipse => "oval",
             BoxShape::Line => "line",
-            BoxShape::Arrow => "rightArrow",
+            _ => "rect",
+        }
+    }
+    /// The outline as a closed polygon in a `w`×`h` box (y down); empty for
+    /// `Line` (a stroke, not a region). Screen and PDF draw the same points.
+    pub fn outline(self, w: f32, h: f32) -> Vec<(f32, f32)> {
+        use std::f32::consts::{PI, TAU};
+        let ring = |n: usize, r: &dyn Fn(usize) -> f32, start: f32| (0..n).map(|i| { let a = start + i as f32 * TAU / n as f32; (w / 2. + w / 2. * r(i) * a.cos(), h / 2. + h / 2. * r(i) * a.sin()) }).collect::<Vec<_>>();
+        match self {
+            BoxShape::Line => vec![],
+            BoxShape::Rect => vec![(0., 0.), (w, 0.), (w, h), (0., h)],
+            BoxShape::RoundRect => {
+                let r = w.min(h) * 0.1667;
+                let mut pts = vec![];
+                for (cx, cy, a0) in [(w - r, r, -PI / 2.), (w - r, h - r, 0.), (r, h - r, PI / 2.), (r, r, PI)] {
+                    for i in 0..=6 { let a = a0 + i as f32 * PI / 12.; pts.push((cx + r * a.cos(), cy + r * a.sin())); }
+                }
+                pts
+            }
+            BoxShape::Ellipse => ring(64, &|_| 1., 0.),
+            BoxShape::Triangle => vec![(w / 2., 0.), (w, h), (0., h)],
+            BoxShape::Diamond => vec![(w / 2., 0.), (w, h / 2.), (w / 2., h), (0., h / 2.)],
+            BoxShape::Hexagon => { let d = w * 0.25; vec![(d, 0.), (w - d, 0.), (w, h / 2.), (w - d, h), (d, h), (0., h / 2.)] }
+            BoxShape::Star => ring(10, &|i| if i % 2 == 0 { 1. } else { 0.382 }, -PI / 2.),
+            BoxShape::Arrow => { let (t, s) = (h * 0.25, w - (h / 2.).min(w * 0.5)); vec![(0., t), (s, t), (s, 0.), (w, h / 2.), (s, h), (s, h - t), (0., h - t)] }
+            BoxShape::Callout => { let b = h * 0.78; vec![(0., 0.), (w, 0.), (w, b), (w * 0.42, b), (w * 0.2, h), (w * 0.25, b), (0., b)] }
+        }
+    }
+    /// Where the body text sits inside the outline: (left, top, right, bottom)
+    /// insets as fractions of the box.
+    pub fn text_inset(self) -> (f32, f32, f32, f32) {
+        match self {
+            BoxShape::Triangle => (0.25, 0.45, 0.25, 0.05),
+            BoxShape::Diamond => (0.25, 0.25, 0.25, 0.25),
+            BoxShape::Hexagon => (0.15, 0., 0.15, 0.),
+            BoxShape::Star => (0.3, 0.35, 0.3, 0.25),
+            BoxShape::Ellipse => (0.14, 0.14, 0.14, 0.14),
+            BoxShape::Arrow => (0., 0.25, 0.25, 0.25),
+            BoxShape::Callout => (0., 0., 0., 0.22),
+            _ => (0., 0., 0., 0.),
         }
     }
 }
@@ -1381,6 +1517,130 @@ pub struct Block {
     pub paragraph_mark: Option<Tracked>,
     pub section_revision: Option<SectionRevision>,
     pub move_revision: Option<MoveRevision>,
+    /// 样式、段落边框、制表位、首字下沉 (None for the common plain paragraph).
+    pub ext: Option<Box<ParaExt>>,
+}
+
+/// Paragraph properties beyond [`Paragraph`]: the applied 样式 id
+/// (`w:pStyle`), 段落边框 (`w:pBdr`), 制表位 (`w:tabs`) and 首字下沉
+/// (`w:framePr w:dropCap`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ParaExt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub borders: Option<ParaBorders>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<TabStop>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drop_cap: Option<DropCap>,
+    /// 表格样式 (table blocks only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableLook>,
+}
+
+/// A table's built-in style (`crate::table_style`) and which conditional
+/// parts show; 标题行 / 首列 are the table's own `header_rows` / `header_col`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TableLook {
+    pub style: String,
+    pub banded_rows: bool,
+    pub banded_cols: bool,
+    pub last_row: bool,
+}
+
+impl ParaExt {
+    /// What a paragraph split off by Enter keeps (not the 首字下沉).
+    pub fn for_split(&self) -> Option<Box<ParaExt>> {
+        let e = ParaExt { drop_cap: None, ..self.clone() };
+        (e != ParaExt::default()).then(|| Box::new(e))
+    }
+}
+
+/// 段落边框: one line on the chosen sides (top, left, bottom, right).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ParaBorders {
+    pub line: crate::page::BorderLine,
+    pub sides: [bool; 4],
+}
+
+/// 制表位: `pos` px from the paragraph's left edge (the text column).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TabStop {
+    pub pos: f32,
+    pub align: TabAlign,
+    pub leader: TabLeader,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TabAlign { #[default] Left, Center, Right, Decimal }
+impl TabAlign {
+    pub const ALL: [(TabAlign, &'static str, &'static str); 4] = [(TabAlign::Left, "左对齐", "Left"), (TabAlign::Center, "居中", "Center"), (TabAlign::Right, "右对齐", "Right"), (TabAlign::Decimal, "小数点对齐", "Decimal")];
+    pub fn ooxml(self) -> &'static str { match self { Self::Left => "left", Self::Center => "center", Self::Right => "right", Self::Decimal => "decimal" } }
+    pub fn of(v: &str) -> Option<Self> { match v { "left" | "start" => Some(Self::Left), "center" => Some(Self::Center), "right" | "end" => Some(Self::Right), "decimal" => Some(Self::Decimal), _ => None } }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TabLeader { #[default] None, Dot, Hyphen, Underscore, MiddleDot }
+impl TabLeader {
+    pub const ALL: [(TabLeader, &'static str, &'static str); 5] = [(TabLeader::None, "无", "None"), (TabLeader::Dot, "……", "Dots"), (TabLeader::Hyphen, "------", "Hyphens"), (TabLeader::Underscore, "______", "Underline"), (TabLeader::MiddleDot, "······", "Middle dots")];
+    pub fn ooxml(self) -> &'static str { match self { Self::None => "none", Self::Dot => "dot", Self::Hyphen => "hyphen", Self::Underscore => "underscore", Self::MiddleDot => "middleDot" } }
+    pub fn of(v: &str) -> Self { match v { "dot" => Self::Dot, "hyphen" => Self::Hyphen, "underscore" | "heavy" => Self::Underscore, "middleDot" => Self::MiddleDot, _ => Self::None } }
+    /// The fill character drawn across the tab's gap.
+    pub fn fill(self) -> Option<char> { match self { Self::None => None, Self::Dot => Some('.'), Self::Hyphen => Some('-'), Self::Underscore => Some('_'), Self::MiddleDot => Some('·') } }
+}
+
+/// 首字下沉: the first character spans `lines` lines, in the text (下沉)
+/// or in the left margin (悬挂).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DropCap {
+    pub lines: u8,
+    pub margin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    /// Gap to the text, px.
+    #[serde(default)]
+    pub distance: f32,
+}
+
+/// 样式: a named paragraph style. Applying one writes its properties onto
+/// the paragraph (and its runs); editing it rewrites the paragraphs that
+/// use it. Built-in ids (`Normal`, `Heading1`…) override those styles.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct StyleDef {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub based_on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    /// pt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    /// "left" | "center" | "right" | "both".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align: Option<String>,
+    /// px.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_before: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_after: Option<f32>,
+    /// Line spacing multiple.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_spacing: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indent_left: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indent_first: Option<f32>,
 }
 
 impl Block {
@@ -1398,7 +1658,16 @@ impl Block {
             paragraph_mark: None,
             section_revision: None,
             move_revision: None,
+            ext: None,
         }
+    }
+
+    pub fn ext(&self) -> ParaExt { self.ext.as_deref().cloned().unwrap_or_default() }
+    /// Edit the paragraph extension, dropping it again when it ends up empty.
+    pub fn ext_mut(&mut self, f: impl FnOnce(&mut ParaExt)) {
+        let mut e = self.ext();
+        f(&mut e);
+        self.ext = (e != ParaExt::default()).then(|| Box::new(e));
     }
 
     pub fn text(s: &str) -> Self {
@@ -1445,6 +1714,8 @@ pub struct Document {
     /// DocxXML round-trips, history snapshots and DOCX export.
     pub comments: Vec<Comment>,
     pub tracking: TrackSettings,
+    /// 样式 definitions (custom styles and built-in overrides).
+    pub styles: Vec<StyleDef>,
 }
 
 /// 批注: one margin note anchored to a run of text.
@@ -1483,6 +1754,7 @@ impl Default for Document {
             blocks: vec![Block::text("")],
             comments: vec![],
             tracking: TrackSettings::default(),
+            styles: vec![],
         }
     }
 }

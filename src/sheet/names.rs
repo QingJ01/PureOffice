@@ -17,6 +17,7 @@ pub struct RenameSheetDialog {
 
 impl SheetView {
     pub fn open_rename_sheet(&mut self,sheet:u32,window:&mut Window,cx:&mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Structure, cx) { return; }
         if self.dlg.is_some(){return;}
         let Some(original)=self.wb.sheet_name(sheet) else {return;};
         self.commit(cx);

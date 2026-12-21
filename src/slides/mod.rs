@@ -20,6 +20,21 @@ mod table_history;
 mod history;
 mod smartart_editor;
 mod chart_editor;
+mod textedit;
+mod extras;
+mod find;
+mod scheme;
+mod painter;
+mod comments_ui;
+mod motion;
+mod clips;
+mod wordart;
+mod textdlg;
+mod selpane;
+mod guides_ui;
+mod actions;
+mod handout;
+mod spell;
 
 use crate::fluent;
 use crate::input::{TextField, TextFieldEvent};
@@ -80,6 +95,10 @@ pub struct SlidesView {
     focus: FocusHandle,
     field: Entity<TextField>,
     editing: bool,
+    /// 文本框内编辑 of a shape's text (rich, in place); `editing` is set too.
+    rich: Option<textedit::Session>,
+    /// 查找替换 and the other later tools' state.
+    ext: extras::Extras,
     /// When editing a table cell: (shape index, row, col).
     edit_cell: Option<(usize, usize, usize)>,
     /// The table cell last clicked (row/col inserts and deletes use it).
@@ -151,6 +170,7 @@ impl SlidesView {
             let mut f = TextField::new("", cx);
             f.multiline = true;
             f.wrap = true;
+            f.spell = Some(|_| true);
             f
         });
         let subs = vec![cx.subscribe_in(&field, window, |v: &mut Self, _, ev: &TextFieldEvent, window, cx| {
@@ -163,6 +183,7 @@ impl SlidesView {
             f.multiline = true;
             f.wrap = true;
             f.size = 13.;
+            f.spell = Some(|_| true);
             f
         });
         let mut subs = subs;
@@ -177,7 +198,7 @@ impl SlidesView {
                 cx.emit(DocViewEvent::Changed);
             }
         }));
-        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, master_mode:false, master_part:None, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, save_fingerprint:None, focus: cx.focus_handle(), field, editing: false, edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim:None,presenter:false,show_started:None,audience:None, show_window: None, advance_token: 0, link_dialog: None, footer_dialog: None, sorter: false, ink: Default::default(), rehearsal: None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None,smartart_editor:None,chart_editor:None }
+        SlidesView { protection:crate::crypt::ProtectionState::default(),animation:Default::default(),pres, master_mode:false, master_part:None, current: 0, selected: None, extra_sel: Default::default(), marquee: None, marquee_origin: (0., 0.), path, title, dirty: false, save_pending: false, save_fingerprint:None, focus: cx.focus_handle(), field, editing: false, rich: None, ext: Default::default(), edit_cell: None, tcell: (0, 0), group_stack: vec![], cell_sel: None, cell_drag: false, col_drag: None, drag: None, curve_mode: false, curve_handle: None, curve_drag: None, scale: 0.0001, images: HashMap::new(), show_anim:None,presenter:false,show_started:None,audience:None, show_window: None, advance_token: 0, link_dialog: None, footer_dialog: None, sorter: false, ink: Default::default(), rehearsal: None,show_fullscreen:false,presenter_clock:0,undo: vec![], redo: vec![], show: None, ribbon: Default::default(), note: None, last_fill: 0x4472C4, last_line: 0x000000, last_font_color: 0xC00000, notes, notes_for: None, _subs: subs,gradient_dialog:None,shadow_dialog:None,smartart_editor:None,chart_editor:None }
     }
 
     /// Record the slides before a change (撤销).
@@ -212,6 +233,7 @@ impl SlidesView {
         self.finish_col_drag();
         self.finish_curve_drag();
         self.clear_curve_mode();
+        if self.rich.is_some() { return self.rich_history(false, cx); }
         if self.editing { return; }
         if history::undo(&mut self.undo,&mut self.redo,&mut self.pres) {
             self.after_history(cx);
@@ -222,6 +244,7 @@ impl SlidesView {
         self.finish_col_drag();
         self.finish_curve_drag();
         self.clear_curve_mode();
+        if self.rich.is_some() { return self.rich_history(true, cx); }
         if self.editing { return; }
         if history::redo(&mut self.undo,&mut self.redo,&mut self.pres) {
             self.after_history(cx);
@@ -701,11 +724,11 @@ impl SlidesView {
             s.line = Some((*self.pres.theme.colors.get("accent1").unwrap_or(&0x2B6CD8), 2.25));
             s.arrow = geom == "arrow";
         } else if text {
-            s.text = Some(TextBody { paras: vec![Para { runs: vec![Run { text: crate::settings::tr("单击编辑文本", "Click to edit text").into(), size: Some(18.), ..Default::default() }], def_size: 18., ..Default::default() }], scale: 1., ..Default::default() });
+            s.text = Some(TextBody { paras: vec![Para { runs: vec![Run { text: crate::settings::tr("单击编辑文本", "Click to edit text").into(), size: Some(18.), ..Default::default() }], def_size: 18., ..Default::default() }], scale: 1., font: pureoffice_slides::Hint(self.pres.theme.minor_font.clone()), ..Default::default() });
         } else {
             s.fill = Some(*self.pres.theme.colors.get("accent1").unwrap_or(&0x2B6CD8));
             s.line = None;
-            s.text = Some(TextBody { paras: vec![Para { def_size: 18., align: pureoffice_slides::Align::Center, ..Default::default() }], anchor: pureoffice_slides::Anchor::Middle, scale: 1., color: 0xFFFFFF });
+            s.text = Some(TextBody { paras: vec![Para { def_size: 18., align: pureoffice_slides::Align::Center, ..Default::default() }], anchor: pureoffice_slides::Anchor::Middle, scale: 1., color: 0xFFFFFF, font: pureoffice_slides::Hint(self.pres.theme.minor_font.clone()), ..Default::default() });
         }
         if let Some(v) = self.active_vec_mut() {
             v.push(s);
@@ -989,6 +1012,7 @@ impl SlidesView {
 
     /// Apply `f` to every run of the selected shape (B / I / U / size / colour).
     pub fn style_runs(&mut self, f: impl Fn(&mut Run, f32), cx: &mut Context<Self>) {
+        if self.rich.is_some() { return self.rich_style(f, cx); }
         if self.shape_mut().and_then(|s| s.text.as_ref()).is_none() {
             return;
         }
@@ -1008,12 +1032,14 @@ impl SlidesView {
 
     /// Whether every run of the selection has `get` (Ribbon toggle state).
     pub fn runs_all(&self, get: fn(&Run) -> bool) -> bool {
+        if let Some(runs) = self.rich_runs() { return !runs.is_empty() && runs.iter().all(get); }
         let Some(t) = self.selected.and_then(|i| self.active_shape(i)).and_then(|s| s.text.as_ref()) else { return false };
         let mut runs = t.paras.iter().flat_map(|p| &p.runs).peekable();
         runs.peek().is_some() && runs.all(get)
     }
 
     pub fn align(&mut self, a: pureoffice_slides::Align, cx: &mut Context<Self>) {
+        if self.rich.is_some() { return self.rich_paras(move |p| p.align = a, cx); }
         if self.shape_mut().and_then(|s| s.text.as_ref()).is_none() {
             return;
         }
@@ -1127,6 +1153,10 @@ impl SlidesView {
 
     /// The first run's typeface / size, for the Ribbon boxes.
     pub fn font_value(&self) -> (String, String) {
+        if let Some(r) = self.rich_runs().and_then(|r| r.into_iter().next()) {
+            let font = r.font.clone().unwrap_or_else(|| { let f = &self.pres.theme.minor_font; if f.is_empty() { "等线".into() } else { f.clone() } });
+            return (font, format!("{}", r.size.or(self.rich_def_size()).unwrap_or(18.)));
+        }
         let s = self.selected.and_then(|i| self.active_shape(i));
         let p = s.and_then(|s| s.text.as_ref()).and_then(|t| t.paras.iter().find(|p| !p.runs.is_empty()).or(t.paras.first()));
         let r = p.and_then(|p| p.runs.first());
@@ -1172,21 +1202,14 @@ impl SlidesView {
             self.note=Some(self.diagram_hint());
             let handle=self.field.focus_handle(cx); window.defer(cx,move |w,_|w.focus(&handle)); cx.notify(); return;
         }
-        let Some(s) = self.shape_mut() else { return };
-        if !matches!(s.kind, Kind::Shape) {
-            return;
-        }
-        let text = s.text.as_ref().map(|t| t.plain()).unwrap_or_default();
-        self.field.update(cx, |f, cx| {
-            f.set_text(&text, cx);
-            f.select_all_text(cx);
-        });
-        self.editing = true;
-        // After the click is done: the canvas's own focus tracking would
-        // otherwise take focus back from the field.
-        let handle = self.field.focus_handle(cx);
-        window.defer(cx, move |window, _| window.focus(&handle));
-        cx.notify();
+        self.rich_begin(None, window, cx);
+    }
+
+    /// 双击 a text box: edit it with the caret at `at` (slide px).
+    fn begin_edit_at(&mut self, at: (f32, f32), window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing || self.diagram_read_only_reason().is_some() || self.diagram_text().is_some() { return self.begin_edit(window, cx); }
+        self.clear_curve_mode();
+        self.rich_begin(Some(at), window, cx);
     }
 
     /// Put the field's lines back as paragraphs, keeping the first run's
@@ -1197,6 +1220,7 @@ impl SlidesView {
         if !self.editing {
             return;
         }
+        if self.rich_end() { window.focus(&self.focus); cx.notify(); return; }
         self.editing = false;
         let text = self.field.read(cx).text.clone();
         if let Some(result)=self.finish_diagram(&text,cx) {
@@ -1237,6 +1261,8 @@ impl SlidesView {
     /// 切换: start the animation for the current slide (no-op for 无).
     fn begin_transition(&mut self, cx: &mut Context<Self>) {
         let Some(i) = self.show else { return };
+        // A clip stops when its slide is left (and one played in the editor when the show starts).
+        self.stop_media(cx);
         self.start_object_build(0,false,cx);
         self.schedule_advance(cx);
         self.rehearsal_enter(Some(i));
@@ -1325,7 +1351,7 @@ impl SlidesView {
     }
 
     fn has_focused_text_field(&self,window:&Window,cx:&App)->bool {
-        self.field.read(cx).is_focused(window)||self.notes.focus_handle(cx).is_focused(window)||self.has_focused_field(window,cx)
+        self.field.read(cx).is_focused(window)||self.rich_focus().is_some_and(|f|f.is_focused(window))||self.ext_field_focused(window,cx)||self.notes.focus_handle(cx).is_focused(window)||self.has_focused_field(window,cx)
     }
 
     fn save_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1373,6 +1399,7 @@ impl SlidesView {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.chart_editor.is_some(){if ev.keystroke.key=="escape"{self.chart_editor_escape(window,cx);}cx.stop_propagation();return;}
         if let Some(dialog)=&self.smartart_editor {let text_focused=dialog.text_focused(window,cx);if ev.keystroke.key=="escape"{if !text_focused{self.smartart_escape(window,cx);}cx.stop_propagation();return;}let text_input=text_focused&&ev.keystroke.key_char.is_some()&&!ev.keystroke.modifiers.platform&&!ev.keystroke.modifiers.control;if !text_input{cx.stop_propagation();}return;}
+        if self.ext_modal() {self.ext_modal_key(&ev.keystroke.key,window,cx);return;}
         if self.link_dialog.is_some() {if ev.keystroke.key=="escape" {self.close_link(window,cx);cx.stop_propagation();}return;}
         if self.footer_dialog.is_some() {if ev.keystroke.key=="escape" {self.close_footer(window,cx);cx.stop_propagation();}return;}
         if self.gradient_dialog.is_some()||self.shadow_dialog.is_some() {if ev.keystroke.key=="escape" {if self.gradient_dialog.is_some() {self.close_gradient(window,cx);} else {self.close_shadow(window,cx);}cx.stop_propagation();}return;}
@@ -1392,6 +1419,7 @@ impl SlidesView {
             return;
         }
         if k.key=="f5" {self.start_show(0,window,cx);cx.stop_propagation();return;}
+        if k.key=="f7" {self.open_spell_check(window,cx);cx.stop_propagation();return;}
         if !presenter::shortcuts_allowed(self.editing,self.has_focused_text_field(window,cx)) {
             return;
         }
@@ -1399,6 +1427,9 @@ impl SlidesView {
         match (k.key.as_str(), cmd) {
             ("backspace" | "delete", false) if self.curve_mode => self.delete_curve_node(cx),
             ("backspace" | "delete", false) => self.delete_shape(cx),
+            ("escape", false) if self.painter_on() => { self.ext.painter = None; cx.notify(); }
+            ("escape", false) if self.drawing_path() => self.cancel_path_draw(cx),
+            ("enter", false) if self.drawing_path() => self.finish_path_draw(cx),
             ("escape", false) => {
                 if let Some(drag)=self.col_drag.take() {drag.cancel(&mut self.pres,&mut self.dirty);cx.notify();cx.stop_propagation();return;}
                 if self.curve_drag.is_some() {
@@ -1473,7 +1504,7 @@ impl crate::compatibility::CompatibleSave for SlidesView {
 
 impl Focusable for SlidesView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus.clone()
+        self.rich_focus().unwrap_or_else(|| self.focus.clone())
     }
 }
 
@@ -1494,7 +1525,7 @@ impl DocView for SlidesView {
             cx.notify();
         }
     }
-    fn modal_open(&self, _cx: &App) -> bool { self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some()||self.show.is_some() }
+    fn modal_open(&self, _cx: &App) -> bool { self.ext_modal()||self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some()||self.show.is_some() }
     fn pending_editor_close(&mut self,window:&mut Window,cx:&mut Context<Self>)->bool{if let Some(dialog)=&mut self.smartart_editor{dialog.error=Some("Apply or cancel the SmartArt editor before closing this tab or window".into());window.focus(&self.focus);cx.notify();true}else if self.chart_editor_pending(cx){window.focus(&self.focus);true}else{false}}
 
     fn open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -1611,11 +1642,13 @@ impl DocView for SlidesView {
             self.show.is_some(),
             self.editing,
             self.has_focused_text_field(window,cx),
-            self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),
+            self.ext_modal()||self.save_pending||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),
         );
         match command {
             DocCommand::Undo if history_allowed=>self.undo(cx),
             DocCommand::Redo if history_allowed=>self.redo(cx),
+            DocCommand::Find=>self.open_find(false,window,cx),
+            DocCommand::Replace=>self.open_find(true,window,cx),
             DocCommand::ExportPdf=> {
                 self.end_edit(window,cx); if self.editing { return; }
                 let stem = self.title.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| self.title.clone());
@@ -1634,7 +1667,8 @@ impl DocView for SlidesView {
 
     fn ribbon(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ribbon=crate::ribbon::render(&ribbon::ribbon(),self,window,cx);
-        Some(div().relative().child(ribbon).when(self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),|d|d.child(div().absolute().inset_0().bg(fluent::surface().opacity(0.5)).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()).on_scroll_wheel(|_,_,cx|cx.stop_propagation()))).into_any_element())
+        // Ribbon clicks while editing text keep the caret's focus.
+        Some(div().relative().when(self.rich.is_some(),|d|d.on_mouse_down(MouseButton::Left,|_,window,_|window.prevent_default())).child(ribbon).when(self.ext_modal()||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),|d|d.child(div().absolute().inset_0().bg(fluent::surface().opacity(0.5)).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()).on_scroll_wheel(|_,_,cx|cx.stop_propagation()))).into_any_element())
     }
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
@@ -1693,7 +1727,12 @@ impl Render for SlidesView {
                 let s2 = (f32::from(vp.width) * 0.68 / sw).min(f32::from(vp.height) / sh);
                 let (lw, lh) = (sw * s2, sh * s2);
                 let left = div().flex_1().h_full().flex().items_center().justify_center().child(div().w(px(lw)).h(px(lh)).child(draw::playback(self, i, s2)))
-                    .on_mouse_down(MouseButton::Left,cx.listener(|v,_,w,cx| {w.focus(&v.focus);v.navigate_show("right",w,cx);}));
+                    .on_mouse_down(MouseButton::Left,cx.listener(|v,e:&MouseDownEvent,w,cx| {
+                        w.focus(&v.focus);let vp=w.viewport_size();
+                        // The slide fits the left 68% as drawn above: a click on a clip plays it.
+                        if v.media_click(e.position,size(vp.width*0.68,vp.height),cx) {return;}
+                        v.navigate_show("right",w,cx);
+                    }));
                 let mut right = div().w(px(f32::from(vp.width) * 0.32)).h_full().flex().flex_col().gap(px(12.)).p(px(18.)).bg(rgb(0x1E1E1E));
                 right = right
                     .child(div().text_size(px(26.)).text_color(gpui::white()).child(clock))
@@ -1728,6 +1767,7 @@ impl Render for SlidesView {
                 .justify_center()
                 .on_mouse_down(MouseButton::Left, cx.listener(|v, e: &MouseDownEvent, window, cx| {
                     if v.ink_down(e.position, window.viewport_size(), cx) {return;}
+                    if v.ext_show_click(e.position, window.viewport_size(), window, cx) {return;}
                     if let Some(url)=v.show.and_then(|i|v.link_at(i,e.position,window.viewport_size())) {cx.open_url(&url);return;}
                     v.navigate_show("right",window,cx);
                 }))
@@ -1746,7 +1786,7 @@ impl Render for SlidesView {
                 .into_any_element();
         }
         // Canvas scale: fit the slide in the pane with a margin.
-        let pane_w = f32::from(vp.width) - RAIL_W - 64. - if self.animation.pane {280.}else{0.};
+        let pane_w = f32::from(vp.width) - RAIL_W - 64. - if self.animation.pane {280.}else{0.} - self.ext_side_w();
         let pane_h = f32::from(vp.height) - crate::ribbon::TOTAL_H - 40. - 26. - 64. - NOTES_H;
         self.scale = (pane_w / sw).min(pane_h / sh).max(0.00001);
         let scale = self.scale;
@@ -1862,6 +1902,7 @@ impl Render for SlidesView {
         } else {
             div().relative().shadow_lg().child(draw::slide(self, self.current, scale, true))
         };
+        if let Some(el) = self.spell_layer() { canvas = canvas.child(el); }
         for (ix, sel) in self
             .sel_ixs()
             .into_iter()
@@ -1877,6 +1918,8 @@ impl Render for SlidesView {
             let (x1, y1) = (f32::from(a.x.max(b.x)), f32::from(a.y.max(b.y)));
             canvas = canvas.child(div().absolute().left(px(x0)).top(px(y0)).w(px((x1 - x0).max(1.))).h(px((y1 - y0).max(1.))).bg(accent.opacity(0.12)).border_1().border_color(accent));
         }
+        canvas = self.ext_canvas(canvas, window, cx);
+        let mut rich_overlay = if self.rich.is_some() { self.rich_overlay(window, cx) } else { None };
         if let Some(sel) = self.selected.and_then(|i| self.active_shape(i)) {
             let (x, y, w, h) = (sel.x as f32 * scale, sel.y as f32 * scale, sel.w as f32 * scale, sel.h as f32 * scale);
             // 旋转手柄: a small circle above the selection top edge.
@@ -1897,6 +1940,8 @@ impl Render for SlidesView {
             if self.editing && let Some((_, er, ec)) = self.edit_cell {
                 let (cx0,cy0,cw,ch)=sel.cell_rect(er,ec).unwrap_or((sel.x,sel.y,sel.w,sel.h));let (cx0,cy0,cw,ch)=(cx0 as f32*scale,cy0 as f32*scale,cw as f32*scale,ch as f32*scale);
                 canvas = canvas.child(div().absolute().left(px(cx0)).top(px(cy0)).w(px(cw)).h(px(ch)).p(px(4.)).bg(gpui::white().opacity(0.97)).border_2().border_color(accent).child(self.field.clone()));
+            } else if self.rich.is_some() {
+                if let Some(overlay) = rich_overlay.take() { canvas = canvas.child(overlay); }
             } else if self.editing {
                 let t = sel.text.as_ref();
                 let size = t.and_then(|t| t.paras.first().map(|p| p.runs.first().and_then(|r| r.size).unwrap_or(p.def_size))).unwrap_or(18.) * pureoffice_slides::EMU_PER_PT as f32 * scale;
@@ -1928,10 +1973,13 @@ impl Render for SlidesView {
                 canvas = canvas.child(el);
             }
         }
-        let origin = std::rc::Rc::new(std::cell::Cell::new(point(px(0.), px(0.))));
+        let origin = self.ext.canvas_origin.clone();
         let (o1, o2, o3) = (origin.clone(), origin.clone(), origin);
         let canvas = canvas
             .child(canvas_probe(o1))
+            .debug_selector(|| "slide-canvas".into())
+            .when(self.painter_on(), |d| d.cursor(CursorStyle::PointingHand))
+            .on_mouse_down(MouseButton::Right, cx.listener(|v, ev: &MouseDownEvent, _, cx| v.spell_right_click(ev, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
                 let o = o2.get();
                 let (mx, my) = (f32::from(ev.position.x - o.x), f32::from(ev.position.y - o.y));
@@ -1993,6 +2041,7 @@ impl Render for SlidesView {
                 }
                 let (ex, ey) = ((mx / s) as i64, (my / s) as i64);
                 let tol = (6. / s) as i64;
+                if v.drawing_path() { v.path_click((ex, ey), ev.click_count, cx); return; }
                 // A 表格: column edges resize, cells select (before the shape hit).
                 if !v.master_mode && let Some((row, col, edge)) = v.table_hit(ex, ey) {
                     let (id, cols) = v
@@ -2023,11 +2072,17 @@ impl Render for SlidesView {
                     return;
                 }
                 let hit = v.active_shapes().iter().rposition(|sh| {
+                    if sh.hidden {return false;}
                     if sh.kind==Kind::Shape&&sh.rot.rem_euclid(360.).abs()>0.01 {
                         let (x,y)=freeform::inverse_point(sh,(mx,my),s);let (tx,ty)=(tol as f32/sh.w.max(1) as f32,tol as f32/sh.h.max(1) as f32);
                         x>=-tx&&x<=1.+tx&&y>=-ty&&y<=1.+ty
                     } else {ex>=sh.x-tol&&ex<=sh.x+sh.w+tol&&ey>=sh.y-tol&&ey<=sh.y+sh.h+tol}
                 });
+                // 格式刷: the click paints the shape under it.
+                if v.painter_on() && let Some(i) = hit {
+                    v.end_edit(window, cx); if v.editing { return; }
+                    if v.paint_shape(i, cx) { window.focus(&v.focus); return; }
+                }
                 if let (Some(i), true) = (hit, ev.modifiers.shift) {
                     v.end_edit(window, cx);
                     if v.editing { return; }
@@ -2074,7 +2129,7 @@ impl Render for SlidesView {
                             let (row,col)=sh.cell_at(ex,ey).unwrap_or((0,0));
                             v.begin_table_cell(at, row, col, window, cx);
                         } else {
-                            v.begin_edit(window, cx);
+                            v.begin_edit_at((mx, my), window, cx);
                         }
                         return;
                     }
@@ -2086,7 +2141,7 @@ impl Render for SlidesView {
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(move |v, ev: &MouseMoveEvent, _, cx| {
-                let _ = o3.get();
+                if v.guide_drag_move(ev.position, o3.get(), cx) { return; }
                 if let Some(handle) = v.curve_drag.as_ref().map(|d| d.handle) {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         v.finish_curve_drag();
@@ -2132,10 +2187,13 @@ impl Render for SlidesView {
                 let Some(d) = v.drag else { return };
                 if ev.pressed_button != Some(MouseButton::Left) { v.drag = None; return; }
                 let s = v.scale;
+                let snap = v.snapper();
                 let Some(sh) = v.shape_mut() else { return };
                 match d {
                     Drag::Move { start, orig } => {
-                        let frame=(orig.0 + (f32::from(ev.position.x - start.x) / s) as i64,orig.1 + (f32::from(ev.position.y - start.y) / s) as i64,sh.w,sh.h);sh.set_frame(frame);
+                        // 参考线 / 网格: edges or centre snap; ⌥ moves freely.
+                        let (x,y)=snap.apply(orig.0 + (f32::from(ev.position.x - start.x) / s) as i64,orig.1 + (f32::from(ev.position.y - start.y) / s) as i64,sh.w,sh.h,ev.modifiers.alt);
+                        let frame=(x,y,sh.w,sh.h);sh.set_frame(frame);
                     }
                     Drag::Resize { start, orig } => {
                         let frame=(sh.x,sh.y,(orig.0 + (f32::from(ev.position.x - start.x) / s) as i64).max(12700 * 4),(orig.1 + (f32::from(ev.position.y - start.y) / s) as i64).max(12700 * 4));sh.set_frame(frame);
@@ -2145,7 +2203,8 @@ impl Render for SlidesView {
                 sh.dirty = true;
                 v.changed(cx);
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, ev, _, cx| {
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, ev: &MouseUpEvent, _, cx| {
+                if v.guide_drop(ev.position, v.ext.canvas_origin.get(), cx) { return; }
                 if v.curve_drag.is_some() { v.finish_curve_drag(); cx.notify(); return; }
                 if let Some((a, b)) = v.marquee.take() {
                     eprintln!("MARQUEE up {:?} {:?} origin {:?} scale {}", a, b, v.marquee_origin, v.scale);
@@ -2184,7 +2243,8 @@ impl Render for SlidesView {
                     cx.notify();
                 }
             }))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, cx| {
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, ev: &MouseUpEvent, _, cx| {
+                if v.guide_drop(ev.position, v.ext.canvas_origin.get(), cx) { return; }
                 if v.finish_col_drag() {v.changed(cx);}
                 if v.curve_drag.is_some() { v.finish_curve_drag(); cx.notify(); }
             }));
@@ -2223,12 +2283,14 @@ impl Render for SlidesView {
                     ),
             )
             .when(self.animation.pane,|d|d.child(self.animation_pane(cx)))
+            .children(self.ext_panes(window,cx))
             .when(self.gradient_dialog.is_some(),|d|d.child(self.gradient_dialog_el(cx)))
             .when(self.shadow_dialog.is_some(),|d|d.child(self.shadow_dialog_el(cx)))
             .when(self.link_dialog.is_some(),|d|d.child(self.link_dialog_el(cx)))
             .when(self.footer_dialog.is_some(),|d|d.child(self.footer_dialog_el(cx)))
             .when(self.smartart_editor.is_some(),|d|d.child(self.smartart_editor_el(window,cx)))
             .when(self.chart_editor.is_some(),|d|d.child(self.chart_editor_el(window,cx)))
+            .children(self.ext_layers(window,cx))
             .into_any_element()
     }
 }

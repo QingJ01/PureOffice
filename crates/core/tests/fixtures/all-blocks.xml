@@ -1,4 +1,5 @@
 <title icon="📘" cover="covers/c1.jpg" cover-y="0.25">全部 <b>块</b> 类型</title>
+<styles defs="[{&quot;id&quot;:&quot;Quote1&quot;,&quot;name&quot;:&quot;引文&quot;,&quot;based_on&quot;:&quot;Normal&quot;,&quot;font&quot;:&quot;楷体&quot;,&quot;size&quot;:12.0,&quot;color&quot;:3355443,&quot;italic&quot;:true,&quot;align&quot;:&quot;center&quot;,&quot;space_before&quot;:8.0,&quot;line_spacing&quot;:1.5,&quot;indent_left&quot;:28.0}]"/>
 <h1 seq="auto">一级标题</h1>
 <h2 folded="true">折叠的二级标题</h2>
 <p>被折叠的段落</p>
@@ -85,13 +86,32 @@
     <tr><td><checkbox done="true">格内待办</checkbox></td><td><p></p></td><td><p>公式 <latex>\frac{1}{2}</latex></p></td></tr>
   </tbody>
 </table>
+<table para-ext="{&quot;table&quot;:{&quot;style&quot;:&quot;GridTable4-Accent1&quot;,&quot;banded_rows&quot;:true,&quot;banded_cols&quot;:false,&quot;last_row&quot;:false}}">
+  <colgroup><col width="100"/><col width="100"/></colgroup>
+  <thead>
+    <tr><th><p>样式</p></th><th><p>表</p></th></tr>
+  </thead>
+  <tbody>
+    <tr><td><p>1</p></td><td text-direction="tb-rl"><p>竖排</p></td></tr>
+  </tbody>
+</table>
 <img href="https://x/y.png" width="300" caption="图" align="center"/>
 <img href="https://x/y.png" width="300" wrap="square" align="right"/>
 <p>带注释<span track="ins" track-id="7" track-author="甲" track-date="2026-01-02">插的</span>和<span track="del">删的</span>文字<footnote>脚注正文</footnote>与<endnote>尾注正文</endnote></p>
 <section paper="A5" margin-top="96" margin-bottom="96" margin-left="120" margin-right="120" margin-header="56.667" margin-footer="66.133"><footer align="center" page-number="true"></footer></section>
+<p>分栏节</p>
+<section paper="A4" margin-top="96" margin-bottom="96" margin-left="120" margin-right="120" margin-header="56.667" margin-footer="66.133" columns="{&quot;count&quot;:2,&quot;space&quot;:28.0,&quot;widths&quot;:[200.0,350.0],&quot;separator&quot;:true}" page-borders="{&quot;line&quot;:{&quot;style&quot;:&quot;Double&quot;,&quot;color&quot;:255,&quot;width&quot;:1.5,&quot;space&quot;:24.0},&quot;sides&quot;:[true,true,true,true],&quot;from_page&quot;:true,&quot;apply&quot;:&quot;All&quot;}"><footer align="center" page-number="true"></footer></section>
 <p>分节后</p>
+<p para-ext="{&quot;style&quot;:&quot;Quote1&quot;,&quot;borders&quot;:{&quot;line&quot;:{&quot;style&quot;:&quot;Single&quot;,&quot;color&quot;:255,&quot;width&quot;:0.5,&quot;space&quot;:1.0},&quot;sides&quot;:[true,false,true,false]},&quot;tabs&quot;:[{&quot;pos&quot;:96.0,&quot;align&quot;:&quot;Right&quot;,&quot;leader&quot;:&quot;Dot&quot;}],&quot;drop_cap&quot;:{&quot;lines&quot;:3,&quot;margin&quot;:false,&quot;distance&quot;:0.0}}">扩展<span ext="{&quot;spacing&quot;:2.0,&quot;bookmark&quot;:&quot;b1&quot;}">段落</span>与<span ext="{&quot;ruby&quot;:&quot;pīn yīn&quot;,&quot;enclose&quot;:&quot;Circle&quot;}">拼音</span><span ext="{&quot;combine&quot;:true}">双行</span>，见<span ext="{&quot;field&quot;:&quot;REF b1 \\h&quot;}">段落</span></p>
+<p>索引项<span ext="{&quot;index&quot;:&quot;北京:海淀&quot;}">海淀</span></p>
+<index columns="2"/>
 <text-box shape="rect" width="240" height="120" fill="light-blue" stroke="blue" wrap="square">框内 <b>加粗</b>文字</text-box>
 <text-box shape="ellipse" width="120" height="60">椭圆</text-box>
+<text-box shape="rect" width="80" height="160" text-direction="tb-rl">竖排文字</text-box>
+<text-box shape="star5" width="120" height="110" fill="#FFC000" stroke="#C00000" stroke-width="2" wrap="front" pos-x="40" pos-y="12">星形</text-box>
+<text-box shape="wedgeRectCallout" width="180" height="90" fill="light-yellow">标注文字</text-box>
+<chart type="combo" width="400" height="240" title="销量&#10;对比" colors="#4472C4,"><category>一月</category><category>二月</category><series name="收入" values="10,12.5" plot="column"/><series name="增长" values=",3" plot="line"/></chart>
+<chart type="pie" width="300" height="200" title="份额"><category>甲</category><category>乙</category><series name="占比" values="60,40"/></chart>
 <text-box shape="rect" width="200" height="80" art-fill="red" art-outline="blue" art-outline-width="2" art-shadow="true" art-size="48">艺术字</text-box>
 <whiteboard type="blank"/>
 <sheet token="shtabc"/>

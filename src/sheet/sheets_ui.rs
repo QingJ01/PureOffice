@@ -145,6 +145,7 @@ impl SheetView {
     // ---- 工作表 ----
 
     pub fn hide_sheet(&mut self, sheet: u32, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Structure, cx) { return; }
         self.commit(cx);
         match self.wb.hide_sheet(sheet) {
             Ok(()) => {
@@ -159,6 +160,7 @@ impl SheetView {
     }
 
     pub fn open_unhide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Structure, cx) { return; }
         if self.dlg.is_some() { return }
         let sheets = self.wb.hidden_sheets();
         if sheets.is_empty() { self.note = Some(crate::settings::tr("没有隐藏的工作表", "No hidden sheets").into()); cx.notify(); return; }
@@ -195,6 +197,7 @@ impl SheetView {
     }
 
     pub fn open_move_sheet(&mut self, sheet: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Structure, cx) { return; }
         if self.dlg.is_some() { return }
         self.commit(cx);
         let before = (sheet as usize + 1).min(self.wb.sheet_names().len());
@@ -243,6 +246,7 @@ impl SheetView {
     }
 
     pub fn set_tab_color(&mut self, sheet: u32, color: Option<u32>, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Structure, cx) { return; }
         self.tab_menu = None;
         match self.wb.set_tab_color(sheet, color) { Ok(()) => self.changed(cx), Err(e) => { self.note = Some(e.into()); cx.notify(); } }
     }

@@ -592,7 +592,7 @@ fn inline_runs(node: &Node, inherited: &Props, styles: &Styles, out: &mut Vec<Ru
 fn text_body(node: &Node, graphic: &Props, styles: &Styles, warnings: &mut Vec<String>, page: usize) -> TextBody {
     let mut paragraphs = Vec::new();
     collect_paragraphs(node, &mut paragraphs);
-    let mut body = TextBody { paras: vec![], anchor: graphic.anchor.unwrap_or_default(), scale: 1., color: graphic.color.unwrap_or(0) };
+    let mut body = TextBody { paras: vec![], anchor: graphic.anchor.unwrap_or_default(), scale: 1., color: graphic.color.unwrap_or(0), ..Default::default() };
     for paragraph in paragraphs {
         let mut props = graphic.clone();
         let style = styles.resolve(paragraph.attr("text:style-name"), "paragraph");

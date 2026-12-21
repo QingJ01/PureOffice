@@ -1,11 +1,11 @@
-//! 设置单元格格式 (⌘1): 数字 / 对齐 / 字体 / 边框 / 填充 for the selection.
+//! 设置单元格格式 (⌘1): 数字 / 对齐 / 字体 / 边框 / 填充 / 保护 for the selection.
 //! The dialog starts from the active cell's style and writes back only what
 //! changed, through the same style setters as the Ribbon, in one undo step.
 
 use super::*;
 use pureoffice_sheet::Edges;
 
-pub const TABS: [(&str, &str); 5] = [("数字", "Number"), ("对齐", "Alignment"), ("字体", "Font"), ("边框", "Border"), ("填充", "Fill")];
+pub const TABS: [(&str, &str); 6] = [("数字", "Number"), ("对齐", "Alignment"), ("字体", "Font"), ("边框", "Border"), ("填充", "Fill"), ("保护", "Protection")];
 pub const CATS: [(&str, &str); 11] = [("常规", "General"), ("数值", "Number"), ("货币", "Currency"), ("会计专用", "Accounting"), ("日期", "Date"), ("时间", "Time"), ("百分比", "Percentage"), ("分数", "Fraction"), ("科学记数", "Scientific"), ("文本", "Text"), ("自定义", "Custom")];
 const CUSTOM_CAT: usize = 10;
 const SYMBOLS: [(&str, &str, &str); 5] = [("¥", "¥", "¥"), ("$", "$", "$"), ("€", "€", "€"), ("£", "£", "£"), ("无", "None", "")];
@@ -132,6 +132,9 @@ pub struct FormatDialog {
     pub line: usize,
     pub border_color: Entity<TextField>,
     pub fill: Entity<TextField>,
+    /// 保护: 锁定 / 隐藏, and what the active cell had.
+    pub lock: pureoffice_sheet::protection::CellLock,
+    pub lock_init: pureoffice_sheet::protection::CellLock,
     pub init: FormatValues,
     pub error: Option<SharedString>,
 }
@@ -159,6 +162,7 @@ impl FormatDialog {
 impl SheetView {
     /// 设置单元格格式 (⌘1) at `tab`.
     pub fn open_format_cells(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse(super::protect_ui::Guard::Format, cx) { return; }
         if self.dlg.is_some() { return }
         self.commit(cx);
         let s = self.active_style();
@@ -178,6 +182,7 @@ impl SheetView {
             fill: hex_of(&self.wb.model, &s.fill.color),
         };
         let opts = detect(&init.code);
+        let lock = { let (r, c) = self.cursor(); self.wb.cell_lock(self.sheet(), r, c) };
         let mk = |v: &mut Self, text: &str, digits: bool, window: &mut Window, cx: &mut Context<Self>| {
             let f = cx.new(|cx| { let mut f = TextField::new("", cx); f.digits = digits; f.set_text(text, cx); f });
             v._subs.push(cx.subscribe_in(&f, window, |v, field, ev: &TextFieldEvent, w, cx| match ev {
@@ -210,7 +215,7 @@ impl SheetView {
         window.focus(&code.focus_handle(cx));
         self.dlg = Some(Dlg::Format(FormatDialog {
             tab, opts, decimals, code, horizontal: init.horizontal, vertical: init.vertical, wrap: init.wrap, font: init.font.clone(), size,
-            bold: init.bold, italic: init.italic, underline: init.underline, strike: init.strike, font_color, border: None, line: 0, border_color, fill, init, error: None,
+            bold: init.bold, italic: init.italic, underline: init.underline, strike: init.strike, font_color, border: None, line: 0, border_color, fill, lock, lock_init: lock, init, error: None,
         }));
         cx.notify();
     }
@@ -246,7 +251,8 @@ impl SheetView {
         let border = d.border.map(|i| (BORDERS[i].2, LINES[d.line].2, crate::fd::parse_hex(&d.border_color.read(cx).text).map_or("#000000".to_string(), |c| format!("#{c:06X}"))));
         let init = d.init.clone();
         let writes = changes(&init, &now);
-        if writes.is_empty() && now.font == init.font && border.is_none() { return self.close_dlg(window, cx) }
+        let lock = (d.lock != d.lock_init).then_some(d.lock);
+        if writes.is_empty() && now.font == init.font && border.is_none() && lock.is_none() { return self.close_dlg(window, cx) }
         let anchor = self.anchor;
         let (r1, c1, r2, c2) = self.wb.selection();
         let far = (if anchor.0 == r1 { r2 } else { r1 }, if anchor.1 == c1 { c2 } else { c1 });
@@ -257,6 +263,7 @@ impl SheetView {
         }
         if result.is_ok() && now.font != init.font { result = self.wb.set_font_name(&now.font); }
         if result.is_ok() && let Some((edges, line, color)) = border { self.wb.select(anchor, far); result = self.wb.border(edges, line, &color); }
+        if let Some(lock) = lock { let sheet = self.sheet(); self.wb.set_cell_lock(sheet, (r1, c1, r2, c2), lock); }
         self.wb.select(anchor, far);
         self.anchor = anchor;
         self.close_dlg(window, cx);
@@ -384,6 +391,11 @@ impl SheetView {
                     .child(crate::fd::hint(tr("选中一个预置后，确定时按所选线条和颜色绘制到所选区域；不选则不更改边框。", "Pick a preset to draw it on the selection with this line and color; with none picked, borders are left as they are.")))
                     .into_any_element()
             }
+            5 => div().flex().flex_col().gap(px(12.))
+                .child(check("fmt-locked", "锁定", "Locked", d.lock.locked, |d| d.lock.locked = !d.lock.locked))
+                .child(check("fmt-hidden", "隐藏（保护后不在编辑栏显示公式）", "Hidden (formulas don't show in the formula bar once protected)", d.lock.hidden, |d| d.lock.hidden = !d.lock.hidden))
+                .child(crate::fd::hint(tr("只有保护工作表后，锁定单元格或隐藏公式才有效（审阅 › 保护工作表）。", "Locking cells or hiding formulas has no effect until you protect the sheet (Review › Protect Sheet).")))
+                .into_any_element(),
             _ => {
                 let fill = crate::fd::parse_hex(&d.fill.read(cx).text);
                 div().flex().flex_col().gap(px(12.))
