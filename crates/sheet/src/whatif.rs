@@ -123,7 +123,7 @@ impl Workbook {
         Some((s, (range.0.min(range.2), range.1.min(range.3), range.0.max(range.2), range.1.max(range.3))))
     }
 
-    fn number_at(&self, sheet: u32, r: i32, c: i32) -> Option<f64> {
+    pub(crate) fn number_at(&self, sheet: u32, r: i32, c: i32) -> Option<f64> {
         match self.model.get_model().get_cell_value_by_index(sheet, r, c) { Ok(CellValue::Number(n)) => Some(n), _ => None }
     }
 

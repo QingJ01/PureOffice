@@ -56,6 +56,18 @@ impl Table {
     /// The data rows (between header and totals).
     pub fn data_rows(&self) -> (i32, i32) { (self.range.0 + self.header as i32, self.range.2 - self.totals as i32) }
     pub fn contains(&self, r: i32, c: i32) -> bool { (self.range.0..=self.range.2).contains(&r) && (self.range.1..=self.range.3).contains(&c) }
+    /// Without a 汇总行, nor what the columns said it holds.
+    fn drop_totals(&mut self) {
+        self.totals = false;
+        for c in &mut self.columns {
+            (c.totals_fn, c.totals_label) = (None, None);
+            // A function of one's own is written out as a child.
+            if let Some(a) = c.extra.find("<totalsRowFormula") {
+                let end = |s: &str| c.extra[a..].find(s).map(|i| a + i + s.len());
+                if let Some(b) = end("</totalsRowFormula>").or_else(|| end("/>")) { c.extra.replace_range(a..b, ""); }
+            }
+        }
+    }
     fn filter_range(&self) -> Rect { (self.range.0, self.range.1, self.range.2 - self.totals as i32, self.range.3) }
 }
 
@@ -414,8 +426,7 @@ impl Workbook {
                 } else {
                     self.model.range_clear_contents(&calc::expressions::types::Area { sheet, row: r2, column: c1, width: c2 - c1 + 1, height: 1 })?;
                     t.range.2 -= 1;
-                    t.totals = false;
-                    for c in &mut t.columns { c.totals_fn = None; c.totals_label = None; }
+                    t.drop_totals();
                 }
             }
             TableFlag::Totals => {}
@@ -577,6 +588,8 @@ impl Workbook {
                 let (d1, d2) = (at, at - n - 1);
                 if d1 <= a && d2 >= b { gone.push(i); continue }
                 if rows && t.header && (d1..=d2).contains(&a) { gone.push(i); continue }
+                // The last row left is data, not the totals.
+                if rows && t.totals && (d1..=d2).contains(&b) { t.drop_totals(); }
                 (if a > d2 { a + n } else if a >= d1 { d1 } else { a }, if b > d2 { b + n } else if b >= d1 { d1 - 1 } else { b })
             };
             let nb = nb.max(na);
@@ -1010,6 +1023,43 @@ mod tests {
         wb.model.delete_columns(0, 3, 1).unwrap();
         wb.x_adjust(0, false, 3, 1, false);
         assert!(wb.model.get_cell_content(0, 8, 5).unwrap().contains("#REF!"));
+    }
+
+    /// 汇总行 deleted with its sheet row, alone or with data rows above it: the
+    /// table goes on without one, and its last record stays data.
+    #[test]
+    fn deleting_the_totals_row_turns_it_off() {
+        for (at, n, rows) in [(5, 1, 4), (4, 2, 3), (5, 3, 4), (2, 4, 1)] {
+            let mut wb = data();
+            let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "列").unwrap();
+            wb.set_table_flag(i, TableFlag::Totals, true, "汇总").unwrap();
+            wb.x.tables[i].columns[2].extra = "<calculatedColumnFormula>1+1</calculatedColumnFormula><totalsRowFormula>SUM(1)</totalsRowFormula>".into();
+            wb.model.set_user_input(0, 1, 8, "=SUM(Table1[金额])").unwrap();
+            let amounts = |wb: &Workbook| (2..=rows).map(|r| wb.number_at(0, r, 3).unwrap()).sum::<f64>();
+            wb.delete_rows_at(0, at, n).unwrap();
+            let t = wb.x.tables[i].clone();
+            assert_eq!((t.range, t.totals, t.data_rows()), ((1, 1, rows, 3), false, (2, rows)));
+            assert_eq!(t.filter.as_ref().map(|f| f.range), Some((1, 1, rows, 3)));
+            assert!(t.columns.iter().all(|c| c.totals_fn.is_none() && c.totals_label.is_none()));
+            assert_eq!(t.columns[2].extra, "<calculatedColumnFormula>1+1</calculatedColumnFormula>");
+            if rows > 1 {
+                assert_eq!(wb.number_at(0, 1, 8), Some(amounts(&wb)), "the last record counts");
+                // Off already: unchecking it takes no record away.
+                let last = |wb: &Workbook| (1..=3).map(|c| wb.model.get_cell_content(0, rows, c).unwrap()).collect::<Vec<_>>();
+                let before = last(&wb);
+                wb.set_table_flag(i, TableFlag::Totals, false, "汇总").unwrap();
+                assert_eq!((last(&wb), wb.x.tables[i].range), (before, (1, 1, rows, 3)));
+                let back = Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "tables").unwrap();
+                assert_eq!((back.x.tables[0].range, back.x.tables[0].totals, back.number_at(0, 1, 8)), ((1, 1, rows, 3), false, Some(amounts(&wb))));
+            }
+        }
+        // Only data rows deleted: the totals row stays one.
+        let mut wb = data();
+        let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "列").unwrap();
+        wb.set_table_flag(i, TableFlag::Totals, true, "汇总").unwrap();
+        wb.delete_rows_at(0, 4, 1).unwrap();
+        let t = &wb.x.tables[i];
+        assert_eq!((t.range, t.totals, t.columns[2].totals_fn.as_deref()), ((1, 1, 4, 3), true, Some("sum")));
     }
 
     #[test]
