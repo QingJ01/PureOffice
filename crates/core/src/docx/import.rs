@@ -2831,7 +2831,7 @@ fn num_format(fmt: &str, n: u32) -> String {
     }
 }
 
-fn to_roman(mut n: u32, upper: bool) -> String {
+pub(crate) fn to_roman(mut n: u32, upper: bool) -> String {
     const T: &[(u32, &str)] = &[(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")];
     let mut s = String::new();
     for &(v, sym) in T {
@@ -2855,7 +2855,7 @@ fn to_letter(n: u32, base: u8) -> String {
     s.into_iter().collect()
 }
 
-fn chinese(mut n: u32) -> String {
+pub(crate) fn chinese(mut n: u32) -> String {
     const D: &[char] = &['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
     const U: &[&str] = &["", "十", "百", "千", "万"];
     let mut digits = vec![];

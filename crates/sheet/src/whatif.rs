@@ -32,19 +32,29 @@ impl AdvFilter {
 
 fn cell_name((r, c): (i32, i32)) -> String { format!("{}{r}", column_name(c)) }
 
-/// `*` / `?` matching of the whole of `s` (`~` escapes).
-fn wildcard(p: &str, s: &str) -> bool {
-    let (p, s): (Vec<char>, Vec<char>) = (p.chars().collect(), s.chars().collect());
-    fn go(p: &[char], s: &[char]) -> bool {
-        match p.first() {
-            None => s.is_empty(),
-            Some('*') => (0..=s.len()).any(|i| go(&p[1..], &s[i..])),
-            Some('?') => !s.is_empty() && go(&p[1..], &s[1..]),
-            Some('~') if p.len() > 1 => s.first() == Some(&p[1]) && go(&p[2..], &s[1..]),
-            Some(c) => s.first() == Some(c) && go(&p[1..], &s[1..]),
+/// `*` / `?` matching of the whole of `s`, or of how it begins (`~` escapes).
+/// Only the last `*` ever takes more, so the work is at most the two lengths
+/// multiplied, however many there are.
+fn wildcard(p: &str, s: &str, begins: bool) -> bool {
+    #[derive(PartialEq)]
+    enum T { Any, One, Is(char) }
+    let mut tokens = vec![];
+    let mut it = p.chars();
+    while let Some(c) = it.next() {
+        tokens.push(match c { '*' => T::Any, '?' => T::One, '~' => T::Is(it.next().unwrap_or('~')), c => T::Is(c) });
+    }
+    if begins { tokens.push(T::Any) }
+    let s: Vec<char> = s.chars().collect();
+    let (mut i, mut j, mut star) = (0, 0, None);
+    while j < s.len() {
+        match tokens.get(i) {
+            Some(T::Any) => { i += 1; star = Some((i, j)); }
+            Some(T::One) => { i += 1; j += 1; }
+            Some(T::Is(c)) if *c == s[j] => { i += 1; j += 1; }
+            _ => match &mut star { Some((after, from)) => { *from += 1; (i, j) = (*after, *from); } None => return false },
         }
     }
-    go(&p, &s)
+    tokens[i..].iter().all(|t| *t == T::Any)
 }
 
 /// One condition of a criteria cell against a value.
@@ -61,13 +71,12 @@ fn matches(crit: &str, num: Option<f64>, text: &str) -> bool {
     let want = v.parse::<f64>().ok();
     let (a, b) = (text.to_lowercase(), v.to_lowercase());
     let cmp = match (num, want) { (Some(n), Some(w)) => n.partial_cmp(&w), _ if num.is_none() && want.is_none() => Some(a.cmp(&b)), _ => None };
-    let wild = wildcard;
     match op {
-        "" => match (num, want) { (Some(n), Some(w)) => n == w, _ => if b.contains('*') || b.contains('?') { wild(&format!("{b}*"), &a) } else { a.starts_with(&b) } },
+        "" => match (num, want) { (Some(n), Some(w)) => n == w, _ => if b.contains('*') || b.contains('?') { wildcard(&b, &a, true) } else { a.starts_with(&b) } },
         "=" if v.is_empty() => text.is_empty(),
         "<>" if v.is_empty() => !text.is_empty(),
-        "=" => match (num, want) { (Some(n), Some(w)) => n == w, _ => wild(&b, &a) },
-        "<>" => !match (num, want) { (Some(n), Some(w)) => n == w, _ => wild(&b, &a) },
+        "=" => match (num, want) { (Some(n), Some(w)) => n == w, _ => wildcard(&b, &a, false) },
+        "<>" => !match (num, want) { (Some(n), Some(w)) => n == w, _ => wildcard(&b, &a, false) },
         ">" => cmp == Some(std::cmp::Ordering::Greater),
         "<" => cmp == Some(std::cmp::Ordering::Less),
         ">=" => matches!(cmp, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)),
@@ -128,15 +137,17 @@ impl Workbook {
             None => {
                 // One in-place filter a sheet: the last one's rows come back first.
                 self.clear_advanced_filter(sheet)?;
+                // `keep` is in order; the list can be long.
+                let kept = |r: i32| keep.binary_search(&r).is_ok();
                 let mut r = r1 + 1;
                 while r <= r2 {
-                    if keep.contains(&r) { r += 1; continue }
-                    let e = (r..=r2).take_while(|x| !keep.contains(x)).last().unwrap_or(r);
+                    if kept(r) { r += 1; continue }
+                    let e = (r..=r2).take_while(|&x| !kept(x)).last().unwrap_or(r);
                     self.set_hidden(sheet, true, r, e, true)?;
                     r = e + 1;
                 }
                 let name = self.sheet_name(sheet).unwrap_or_default();
-                let out = (r1 + 1..=r2).filter(|r| !keep.contains(r)).collect();
+                let out = (r1 + 1..=r2).filter(|&r| !kept(r)).collect();
                 self.x.sheet_mut(&name).adv_filter = Some(AdvFilter { list, out });
                 // The records that match show, but for those a folded group or another filter hides.
                 self.refresh_hidden(sheet, true, r1 + 1, r2)?;
@@ -429,6 +440,39 @@ mod tests {
         assert!(matches("东", None, "东部") && !matches("=东", None, "东部") && matches("=东*", None, "东部") && matches("<>西", None, "东"));
         assert!(matches("=", None, "") && !matches("<>", None, "") && matches("5", Some(5.), "5") && matches("a?c", None, "abcd"));
         assert!(!matches(">b", Some(3.), "3") && matches("<m", None, "apple"));
+    }
+
+    /// Against the plain definition, over every short pattern and text; and a
+    /// pattern with many `*` that fails late takes no longer than any other.
+    #[test]
+    fn wildcards_match_by_definition_and_in_bounded_time() {
+        fn plain(p: &[char], s: &[char]) -> bool {
+            match p {
+                [] => s.is_empty(),
+                ['*', p @ ..] => (0..=s.len()).any(|i| plain(p, &s[i..])),
+                ['?', p @ ..] => !s.is_empty() && plain(p, &s[1..]),
+                ['~', c, p @ ..] | [c, p @ ..] => s.first() == Some(c) && plain(p, &s[1..]),
+            }
+        }
+        let all = |of: &[char], max: usize| { let mut v = vec![vec![]]; let mut from = 0; for _ in 0..max { let to = v.len(); for i in from..to { for &c in of { let mut w = v[i].clone(); w.push(c); v.push(w); } } from = to; } v };
+        let texts = all(&['a', 'b', '*', '~'], 4);
+        for p in all(&['a', 'b', '*', '?', '~'], 5) {
+            let mut begins = p.clone();
+            // A `~` with nothing after it is itself.
+            let lone = p.iter().rev().take_while(|c| **c == '~').count() % 2 == 1;
+            if lone { begins.push('~'); }
+            begins.push('*');
+            let (ps, whole) = (p.iter().collect::<String>(), if lone { &begins[..begins.len() - 1] } else { &p[..] });
+            for s in &texts {
+                let t: String = s.iter().collect();
+                assert_eq!((wildcard(&ps, &t, false), wildcard(&ps, &t, true)), (plain(whole, s), plain(&begins, s)), "{ps} {t}");
+            }
+        }
+        let start = std::time::Instant::now();
+        let (p, s) = (format!("{}b", "*a".repeat(100)), "a".repeat(32_000));
+        for _ in 0..100 { assert!(!wildcard(&p, &s, false) && wildcard(&p, &format!("{s}b"), false)); }
+        assert!(matches("*a*a?", None, "xaya1z") && !matches("=*a*a?", None, "xaya1z") && matches("甲*~", None, "甲乙~丙"));
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
     #[test]

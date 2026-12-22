@@ -2243,7 +2243,7 @@ const STYLES: &str = r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 // ---------- tests ----------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn unzip(bytes: &[u8]) -> std::collections::HashMap<String, String> {
@@ -2887,7 +2887,7 @@ mod tests {
     }
 
     /// Minimal package writer for import tests.
-    fn mk_docx(parts: &[(&str, &str)]) -> Vec<u8> {
+    pub(crate) fn mk_docx(parts: &[(&str, &str)]) -> Vec<u8> {
         use std::io::Write as _;
         let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
         for (name, data) in parts {

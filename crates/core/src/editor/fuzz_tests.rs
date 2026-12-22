@@ -168,7 +168,7 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
             match rng.below(5) {
                 0 => { c.sel = Selection::caret(Pos::new(b, 0)); c.add_bookmark(rng.pick(&["b1", "b2", "书签"])); "add_bookmark".into() }
                 1 => { c.delete_bookmark(rng.pick(&["b1", "b2", "书签"])); "delete_bookmark".into() }
-                2 => { c.insert_field(rng.pick(&["REF b1 \\h", "PAGEREF b2 \\h", "MERGEFIELD 姓名"]), "域"); "insert_field".into() }
+                2 => { c.insert_field(rng.pick(&["REF b1 \\h", "PAGEREF b2 \\h", "MERGEFIELD 姓名", "SEQ 图 \\r 10", "SEQ 图 \\c \\* roman", "SEQ 表 \\s 1", "SEQ 表 b1", "SEQ 公式 \\h", "SEQ 图 \\x"]), "域"); "insert_field".into() }
                 3 => { c.update_fields(|_, code| code.starts_with("PAGEREF").then_some("7".to_string())); "update_fields".into() }
                 _ => { c.insert_caption(b, rng.chance(50), rng.pick(&["表", "图", "公式"]), "说明"); "insert_caption".into() }
             }
