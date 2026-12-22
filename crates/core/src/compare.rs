@@ -2,21 +2,25 @@
 //! as tracked changes (w:ins / w:del runs, inserted / deleted paragraph
 //! marks), reviewed with the usual 接受 / 拒绝. Top-level paragraphs are
 //! matched first; a changed paragraph is compared word by word (a CJK
-//! character is a word). Objects that differ (tables, pictures) come from
-//! the revised document untracked and are counted in `Compared::objects`.
+//! character is a word). Objects that differ (tables, pictures, and in a
+//! paragraph footnotes and equations, by their content) come from the
+//! revised document untracked and are counted in `Compared::objects`.
 
 use crate::model::*;
+use std::borrow::Cow;
 
 pub struct Compared {
     pub doc: Document,
     pub insertions: usize,
     pub deletions: usize,
-    /// Changed non-text blocks taken from the revised document as they are.
+    /// Changed non-text blocks and inline objects taken from the revised document as they are.
     pub objects: usize,
 }
 
 /// Above this many token pairs a paragraph is replaced whole.
 const LCS_LIMIT: usize = 4_000_000;
+/// What stands for an inline object in the text.
+const OBJECT: &str = "\u{fffc}";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op { Same(usize, usize), Del(usize), Ins(usize) }
@@ -71,10 +75,34 @@ fn tokens(s: &str) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// What an inline object says, without the note ids an import numbers. An
+/// equation reads as its OMML: `x^2` comes back from DOCX as `{x}^{2}`.
+fn payload(i: &Inline) -> String {
+    match &i.kind {
+        InlineKind::Equation(src) => format!("latex\u{1}{}", crate::docx::latex_to_omml(src).unwrap_or_else(|| src.clone())),
+        InlineKind::Note(n) => format!("{}\u{1}{}", if n.end { "endnote" } else { "footnote" }, reading(&n.body)),
+        InlineKind::Other { tag } if tag == "footnote" || tag == "endnote" => format!("{tag}\u{1}{}", i.xml.split_once('>').map_or("", |x| x.1)),
+        _ => i.xml.clone(),
+    }
+}
+
+/// The text with each inline object's content spelled out.
+fn reading(t: &RichText) -> String {
+    if !t.text.contains(OBJECT) { return t.text.clone(); }
+    t.spans().map(|(r, m)| match &m.inline { Some(i) => t.text[r].replace(OBJECT, &format!("{OBJECT}{}\u{2}", payload(i))), None => t.text[r].to_string() }).collect()
+}
+
+/// The word tokens and what each reads as.
+fn words(t: &RichText) -> (Vec<std::ops::Range<usize>>, Vec<Cow<'_, str>>) {
+    let at = tokens(&t.text);
+    let said = at.iter().map(|r| match &t.text[r.clone()] { OBJECT => reading(&t.slice(r.clone())).into(), w => w.into() }).collect();
+    (at, said)
+}
+
 /// How a block reads for matching: its kind and text.
 fn key(b: &Block) -> String {
     let kind = match &b.kind { BlockKind::Text => "p".to_string(), BlockKind::Heading { level, .. } => format!("h{level}"), k => format!("{:?}", std::mem::discriminant(k)) };
-    if texty(b) { return format!("{kind}\u{1}{}", b.text.text); }
+    if texty(b) { return format!("{kind}\u{1}{}", reading(&b.text)); }
     // Objects compare whole, ids aside.
     fn unid(b: &mut Block) {
         b.id = BlockId(0);
@@ -83,7 +111,10 @@ fn key(b: &Block) -> String {
     }
     let mut b = b.clone();
     unid(&mut b);
-    each_text_mut(std::slice::from_mut(&mut b), &mut |t| for r in &mut t.runs { if r.marks.field().is_some() { r.marks.ext_mut(|e| e.field_id = None); } });
+    each_text_mut(std::slice::from_mut(&mut b), &mut |t| for r in &mut t.runs {
+        if r.marks.field().is_some() { r.marks.ext_mut(|e| e.field_id = None); }
+        if let Some(i) = &mut r.marks.inline { i.xml = payload(i); }
+    });
     format!("{kind}\u{1}{b:?}")
 }
 
@@ -103,34 +134,45 @@ impl Ctx {
     }
 }
 
+/// `t` inserted / deleted. DOCX revisions hold only text here, so an inline
+/// object stays as the revised document has it: there untracked, or gone.
 fn tracked_text(t: &RichText, mark: &Tracked) -> RichText {
-    let mut t = t.clone();
-    t.update_marks(0..t.len(), |m| m.tracked = Some(mark.clone()));
-    t
+    let mut out = RichText::default();
+    for (r, m) in t.spans() {
+        if m.inline.is_none() { out.push(&t.text[r], Marks { tracked: Some(mark.clone()), ..m.clone() }); }
+        else if mark.kind == TrackKind::Ins { out.push(&t.text[r], m.clone()); }
+    }
+    out
 }
 
-/// A whole paragraph inserted / deleted.
-fn whole(b: &Block, kind: TrackKind, cx: &mut Ctx) -> Block {
+/// A whole block inserted / deleted; None when that leaves nothing to show
+/// (a deleted object, alone in its paragraph or a block).
+fn whole(b: &Block, kind: TrackKind, cx: &mut Ctx) -> Option<Block> {
     let mut b = b.fresh_ids();
-    if !texty(&b) { cx.objects += 1; return b; }
+    let objects = if texty(&b) { b.text.text.matches(OBJECT).count() } else { 1 };
+    cx.objects += objects;
+    if !texty(&b) || kind == TrackKind::Del && objects > 0 && b.text.text.replace(OBJECT, "").is_empty() { return (kind == TrackKind::Ins).then_some(b); }
     let mark = cx.mark(kind);
     b.text = tracked_text(&b.text, &mark);
     b.paragraph_mark = Some(mark);
-    b
+    Some(b)
 }
 
 /// One paragraph changed: the revised paragraph with the original's
 /// removed words as deletions and its new words as insertions.
 fn changed(a: &Block, b: &Block, cx: &mut Ctx) -> Block {
-    let (ta, tb) = (tokens(&a.text.text), tokens(&b.text.text));
-    let sa: Vec<&str> = ta.iter().map(|r| &a.text.text[r.clone()]).collect();
-    let sb: Vec<&str> = tb.iter().map(|r| &b.text.text[r.clone()]).collect();
+    let ((ta, sa), (tb, sb)) = (words(&a.text), words(&b.text));
     let mut out = RichText::default();
     let mut current: Option<(TrackKind, Tracked)> = None;
+    // Inline objects gone and new in this changed stretch: one for one, a replaced object.
+    let (mut gone, mut new) = (0, 0);
     for op in diff(&sa, &sb) {
         let (piece, kind) = match op { Op::Same(_, j) => (b.text.slice(tb[j].clone()), None), Op::Del(i) => (a.text.slice(ta[i].clone()), Some(TrackKind::Del)), Op::Ins(j) => (b.text.slice(tb[j].clone()), Some(TrackKind::Ins)) };
+        let object = piece.text == OBJECT;
         match kind {
-            None => { current = None; out.append(&piece); }
+            None => { cx.objects += gone.max(new); (gone, new) = (0, 0); current = None; out.append(&piece); }
+            Some(TrackKind::Del) if object => gone += 1,
+            Some(TrackKind::Ins) if object => { new += 1; out.append(&piece); }
             Some(k) => {
                 if current.as_ref().is_none_or(|(c, _)| *c != k) { current = Some((k, cx.mark(k))); }
                 let mark = current.as_ref().map(|(_, m)| m.clone()).unwrap_or_else(|| cx.mark(k));
@@ -138,13 +180,14 @@ fn changed(a: &Block, b: &Block, cx: &mut Ctx) -> Block {
             }
         }
     }
+    cx.objects += gone.max(new);
     let mut nb = b.fresh_ids();
     nb.text = out;
     nb
 }
 
 /// How alike two paragraphs are (0..1, shared tokens), to pair a deleted
-/// paragraph with an inserted one as a change.
+/// paragraph with an inserted one as a change. Inline objects count as alike.
 fn similar(a: &Block, b: &Block) -> bool {
     if !(texty(a) && texty(b)) || std::mem::discriminant(&a.kind) != std::mem::discriminant(&b.kind) { return false; }
     let (ta, tb) = (tokens(&a.text.text), tokens(&b.text.text));
@@ -157,12 +200,13 @@ fn similar(a: &Block, b: &Block) -> bool {
 }
 
 /// A paragraph-mark revision joins its paragraph with the next one, so it
-/// stays only between two plain paragraphs formatted alike, the next one
-/// unmarked (what DOCX import accepts). A paragraph added or removed at the
+/// stays only between two plain paragraphs formatted alike, without notes, the
+/// next one unmarked (what DOCX import accepts). A paragraph added or removed at the
 /// end moves it to the paragraph before ("X¶Z" against "X"); otherwise the
 /// mark is dropped and accepting / rejecting leaves an empty paragraph.
 fn place_marks(blocks: &mut [Block]) {
-    let plain = |b: &Block| matches!(b.kind, BlockKind::Text) && b.children.is_empty() && b.ext.is_none() && b.paragraph_format_revision.is_none();
+    let noted = |b: &Block| b.text.runs.iter().any(|r| r.marks.inline.as_ref().is_some_and(|i| match &i.kind { InlineKind::Note(_) => true, InlineKind::Other { tag } => tag == "footnote" || tag == "endnote", _ => false }));
+    let plain = |b: &Block| matches!(b.kind, BlockKind::Text) && b.children.is_empty() && b.ext.is_none() && b.paragraph_format_revision.is_none() && !noted(b);
     let alike = |a: &Block, b: &Block| plain(a) && plain(b) && a.align == b.align && a.bg == b.bg && a.para == b.para;
     let mut wanted: Vec<Option<Tracked>> = blocks.iter_mut().map(|b| b.paragraph_mark.take()).collect();
     let tail = wanted.last_mut().and_then(Option::take);
@@ -195,8 +239,8 @@ pub fn compare(original: &Document, revised: &Document, author: &str, date: &str
             match (dels.get(di), inss.get(ii)) {
                 (Some(&i), Some(&j)) if similar(&original.blocks[i], &revised.blocks[j]) => { blocks.push(changed(&original.blocks[i], &revised.blocks[j], &mut cx)); di += 1; ii += 1; }
                 (Some(&i), Some(&j)) if !texty(&original.blocks[i]) && !texty(&revised.blocks[j]) => { cx.objects += 1; blocks.push(revised.blocks[j].fresh_ids()); di += 1; ii += 1; }
-                (Some(&i), _) if di * inss.len().max(1) <= ii * dels.len().max(1) || ii >= inss.len() => { let b = whole(&original.blocks[i], TrackKind::Del, &mut cx); if texty(&b) { blocks.push(b); } di += 1; }
-                (_, Some(&j)) => { blocks.push(whole(&revised.blocks[j], TrackKind::Ins, &mut cx)); ii += 1; }
+                (Some(&i), _) if di * inss.len().max(1) <= ii * dels.len().max(1) || ii >= inss.len() => { blocks.extend(whole(&original.blocks[i], TrackKind::Del, &mut cx)); di += 1; }
+                (_, Some(&j)) => { blocks.extend(whole(&revised.blocks[j], TrackKind::Ins, &mut cx)); ii += 1; }
                 _ => break,
             }
         }
@@ -319,6 +363,49 @@ mod tests {
         assert_eq!(shown(&back, TrackKind::Ins), shown(&r.doc, TrackKind::Ins));
         assert_eq!(shown(&back, TrackKind::Del), shown(&r.doc, TrackKind::Del));
         assert!(back.blocks.iter().any(|b| b.paragraph_mark.is_some()));
+    }
+
+    /// A reworded footnote or changed equation is a change too: the revised one
+    /// stands and is counted, and the comparison saved as DOCX opens again.
+    #[test]
+    fn changed_inline_objects_are_counted() {
+        let object = |kind: InlineKind| RichText { text: OBJECT.into(), runs: vec![Run { len: 3, marks: Marks { inline: Some(crate::docxml::to_inline(kind)), ..Default::default() } }] };
+        let note = |t: &str| InlineKind::Note(NoteBody { end: false, body: RichText::plain(t) });
+        let latex = |t: &str| InlineKind::Equation(t.into());
+        let with = |kind: InlineKind, tail: &str| { let mut b = Block::text("The rate applies"); b.text.append(&object(kind)); b.text.append(&RichText::plain(tail)); b };
+        let alone = |kind: InlineKind| Block { text: object(kind), ..Block::text("") };
+        let doc = |b: Vec<Block>| Document { blocks: [vec![Block::text("Same.")], b, vec![Block::text("End.")]].concat(), ..Default::default() };
+        let said = |d: &Document| d.blocks.iter().flat_map(|b| b.text.spans()).filter_map(|(_, m)| m.inline.as_ref().map(payload)).collect::<Vec<_>>();
+        let run = |a: Vec<Block>, b: Vec<Block>| {
+            let (a, b) = (doc(a), doc(b));
+            let r = compare(&a, &b, "Bo", "2026-12-21T00:00:00Z");
+            assert_eq!(said(&r.doc), said(&b));
+            let back = crate::docx::import(&crate::docx::export(&r.doc, &Default::default()).bytes, &Default::default()).unwrap().doc;
+            assert_eq!((said(&back), shown(&back, TrackKind::Del)), (said(&b), shown(&r.doc, TrackKind::Del)));
+            (r.insertions, r.deletions, r.objects)
+        };
+        for (old, new) in [(note("old rate"), note("new rate")), (latex("x^2"), latex("x^3"))] {
+            assert_eq!(run(vec![with(old.clone(), " from May.")], vec![with(old.clone(), " from May.")]), (0, 0, 0));
+            assert_eq!(run(vec![with(old.clone(), " from May.")], vec![with(new.clone(), " from May.")]), (0, 0, 1));
+            assert_eq!(run(vec![with(old.clone(), " from May.")], vec![with(new.clone(), " from June.")]), (1, 1, 1));
+            assert_eq!(run(vec![alone(old.clone())], vec![alone(new.clone())]), (0, 0, 1));
+            // Added or removed, alone or with its paragraph: a deleted one isn't left behind as if it were still there.
+            assert_eq!(run(vec![Block::text("The rate applies from May.")], vec![with(new.clone(), " from May.")]), (0, 0, 1));
+            assert_eq!(run(vec![with(old.clone(), " from May.")], vec![Block::text("The rate applies from May.")]), (0, 0, 1));
+            assert_eq!(run(vec![with(old.clone(), " from May.")], vec![]), (0, 1, 1));
+            assert_eq!(run(vec![], vec![with(new.clone(), " from May.")]), (1, 0, 1));
+            assert_eq!(run(vec![alone(old)], vec![]), (0, 0, 1));
+            assert_eq!(run(vec![with(latex("x^2"), "")], vec![with(latex("{x}^{2}"), "")]), (0, 0, 0));
+        }
+        // Renumbered on import, the same note is no change, in a table either.
+        let raw = |id: u32| {
+            let mut b = with(note("same"), "");
+            b.text.update_marks(16..19, |m| if let Some(i) = &mut m.inline { i.xml = format!("<footnote id=\"{id}\"/>"); });
+            let mut t = Block::text("cell"); t.children = vec![b.clone()];
+            Document { blocks: vec![b, t], ..Default::default() }
+        };
+        let r = compare(&raw(2), &raw(3), "Bo", "");
+        assert_eq!((r.insertions, r.deletions, r.objects), (0, 0, 0));
     }
 
     #[test]

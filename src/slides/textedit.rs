@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Formatted text last copied here: pasting the same plain text brings the runs back.
-static CLIP: Mutex<Option<(String, Vec<Para>)>> = Mutex::new(None);
+static CLIP: Mutex<Option<(String, TextBody)>> = Mutex::new(None);
 
 pub(super) struct Session {
     pub id: u32,
@@ -236,7 +236,7 @@ impl SlidesView {
         self.rich_move(off, extend);cx.notify();
     }
 
-    fn rich_selected(&self) -> Option<(String, Vec<Para>)> {
+    fn rich_selected(&self) -> Option<(String, TextBody)> {
         let s = self.rich.as_ref()?;if s.sel.is_empty() { return None; }
         let t = self.rich_body()?;let text = rich::flat(&t)[s.sel.clone()].to_string();
         let span = rich::paras_in(&t, s.sel.clone());let starts = rich::starts(&t);
@@ -247,13 +247,13 @@ impl SlidesView {
             p.runs = rich::copied_runs(&one, a..b.max(a));one.paras.clear();
             p
         }).collect();
-        Some((text.replace(rich::BREAK, "\n"), paras))
+        Some((text.replace(rich::BREAK, "\n"), TextBody { paras, ..t }))
     }
 
     fn rich_copy(&mut self, cut: bool, cx: &mut Context<Self>) {
-        let Some((text, paras)) = self.rich_selected() else { return };
+        let Some((text, body)) = self.rich_selected() else { return };
         crate::clipboard::write_text(text.clone(), cx);
-        *CLIP.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, paras));
+        *CLIP.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, body));
         if cut { self.rich_delete(false, cx); }
     }
 
@@ -261,14 +261,14 @@ impl SlidesView {
         let Some(text) = crate::clipboard::read_text(cx) else { return };
         let rich_clip = CLIP.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|c| c.0 == text);
         match rich_clip {
-            Some((_, paras)) => { self.rich_apply(None, cx, |t, s| {
-                let mut at = rich::replace(t, s.sel.clone(), "", &Run::default());
-                for (i, p) in paras.iter().enumerate() {
-                    if i > 0 { at = rich::replace(t, at..at, "\n", &rich::style_at(t, at)); }
-                    for r in &p.runs { at = rich::replace(t, at..at, if r.text == "\n" { "\u{b}" } else { &r.text }, r); }
+            Some((_, mut from)) => {
+                // A link's relationship id is only good on the slide (or in the file) it came from.
+                let part = self.active_master_part().map(str::to_string).or_else(|| self.pres.slides.get(self.current).map(|s| s.part.clone()));
+                if let Some(part) = part.filter(|_| self.rich.is_some()) {
+                    for r in from.paras.iter_mut().flat_map(|p| &mut p.runs) { if let Some((id, url)) = &mut r.link { *id = self.pres.part_link_rel(&part, url); } }
                 }
-                s.sel = at..at;s.reversed = false;
-            }); }
+                self.rich_apply(None, cx, |t, s| { let at = rich::paste(t, s.sel.clone(), &from);s.sel = at..at;s.reversed = false; });
+            }
             None => self.rich_insert(&text, None, cx),
         }
     }
@@ -593,6 +593,37 @@ mod tests {
         let flat = |v: &SlidesView| pureoffice_slides::rich::flat(&v.rich_body().unwrap());
         view.update(cx, |v, cx| { v.rich_copy(true, cx); assert_eq!(flat(v), ""); });
         view.update(cx, |v, cx| { v.rich_paste(cx); assert_eq!(flat(v), "one\u{b}two"); v.rich_paste(cx); assert_eq!(flat(v), "one\u{b}twoone\u{b}two"); });
+    }
+
+    /// The copied text's links work on the slide pasted into, and a second paragraph keeps its own alignment and number.
+    #[gpui::test]
+    fn pasting_on_another_slide_keeps_links_and_paragraph_formatting(cx: &mut TestAppContext) {
+        let (view, cx) = setup(cx);
+        cx.simulate_input("site");
+        cx.simulate_keystrokes("cmd-a");
+        view.update(cx, |v, cx| { let id = v.pres.link_rel(0, "https://example.com/a"); v.style_runs(move |r, _| r.link = Some((id.clone(), "https://example.com/a".into())), cx); });
+        cx.simulate_keystrokes("right enter");
+        cx.simulate_input("next");
+        view.update(cx, |v, cx| v.rich_paras(|p| { p.align = pureoffice_slides::Align::Center; p.bullet = true; p.numbered = true; }, cx));
+        cx.simulate_keystrokes("cmd-a");
+        view.update_in(cx, |v, window, cx| {
+            v.rich_copy(false, cx);
+            v.end_edit(window, cx);
+            v.new_slide(cx);
+            // The same id already goes somewhere else here.
+            v.pres.link_rel(1, "https://example.org/other");
+            v.insert_shape("rect", true, cx);
+        });
+        draw(cx);
+        view.update_in(cx, |v, window, cx| { v.begin_edit(window, cx); v.rich_paste(cx); v.end_edit(window, cx); });
+        view.update(cx, |v, _| {
+            let id = v.selected.and_then(|i| v.active_shape(i)).unwrap().id;
+            let back = pureoffice_slides::Presentation::open(&v.pres.clone().save().unwrap()).unwrap();
+            let t = back.slides[1].shapes.iter().find(|s| s.id == id).unwrap().text.clone().unwrap();
+            assert_eq!(pureoffice_slides::rich::flat(&t), "site\nnext");
+            assert_eq!(t.paras[0].runs[0].link.as_ref().map(|l| l.1.as_str()), Some("https://example.com/a"));
+            assert_eq!(t.paras.iter().map(|p| (p.align, p.numbered)).collect::<Vec<_>>(), [(t.paras[0].align, false), (pureoffice_slides::Align::Center, true)]);
+        });
     }
 
     /// 「单击此处添加标题」 and the like go as soon as the placeholder is typed

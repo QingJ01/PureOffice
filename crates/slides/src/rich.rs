@@ -3,7 +3,7 @@
 //! "\n") is U+000B, as PowerPoint's own clipboard writes it. Offsets are UTF-8
 //! byte offsets into that string; every edit keeps each run's formatting.
 
-use crate::{Para, Run, TextBody};
+use crate::{Hint, Para, Run, TextBody};
 use std::ops::Range;
 
 /// 换行 (Shift+Enter) inside a paragraph.
@@ -102,6 +102,39 @@ pub fn replace(t: &mut TextBody, range: Range<usize>, text: &str, style: &Run) -
     for p in &mut out { normalize(p); }
     t.paras.splice(pa..=pb, out);
     range.start + text.len()
+}
+
+/// Pastes the copied paragraphs of `from` over `range`; returns the caret
+/// after them. Copying several carries their paragraph formatting to every
+/// paragraph made of pasted text alone; one that joins text already there
+/// keeps its own. The size, typeface and colour the copy inherited are
+/// written out where this body would give others.
+pub fn paste(t: &mut TextBody, range: Range<usize>, from: &TextBody) -> usize {
+    let mut at = replace(t, range, "", &Run::default());
+    let (first, o) = locate(t, at);
+    let (before, after) = (o > 0, o < para_text(&t.paras[first]).len());
+    let last = from.paras.len().saturating_sub(1);
+    for (i, p) in from.paras.iter().enumerate() {
+        if i > 0 { let style = style_at(t, at); at = replace(t, at..at, "\n", &style); }
+        let own = last > 0 && (i > 0 || !before) && (i < last || !after);
+        let q = &mut t.paras[first + i];
+        if own { *q = Para { runs: std::mem::take(&mut q.runs), def_size: q.def_size, inherited: q.inherited.take(), ..p.clone() }; }
+        let size = (p.def_size > 0. && (p.def_size - q.def_size).abs() >= 0.005).then_some(p.def_size);
+        let given = q.inherited.clone().unwrap_or_default();
+        let font = (!from.font.0.is_empty() && (given.font.is_some() || from.font.0 != t.font.0)).then(|| from.font.0.clone());
+        for r in &p.runs {
+            if r.text == "\n" { at = replace(t, at..at, "\u{b}", r); continue; }
+            let mut r = r.clone();
+            r.size = r.size.or(size);
+            r.font = r.font.or_else(|| font.clone());
+            // No colour of its own: this body's. An inherited one the new place doesn't give: its own now.
+            if r.color.is_none() && r.link.is_none() { r.color = given.color; }
+            if r.color != given.color && r.scheme.0.as_ref().is_some_and(|s| s.1.is_empty()) { r.scheme = Hint(None); }
+            let text = r.text.clone();
+            at = replace(t, at..at, &text, &r);
+        }
+    }
+    at
 }
 
 /// Applies `f` (run, its paragraph's default size) to the formatting of
@@ -239,6 +272,51 @@ mod tests {
         assert_eq!(runs_in(&t, 1..4).len(), 1);
         assert_eq!(paras_in(&t, 1..4), 0..2);
         assert_eq!(paras_in(&t, 1..1), 0..1);
+    }
+
+    /// A left paragraph and a centred, numbered one at 24 pt, copied whole.
+    fn copied() -> TextBody {
+        let mut from = body(&[&[run("one")], &[run("two")]]);
+        for p in &mut from.paras { p.def_size = 24.; }
+        (from.paras[1].align, from.paras[1].bullet, from.paras[1].numbered, from.paras[1].level) = (crate::Align::Center, true, true, 1);
+        from
+    }
+
+    #[test]
+    fn pasted_paragraphs_keep_their_formatting_and_inherited_size() {
+        let mut t = body(&[&[]]);t.paras[0].align = crate::Align::Right;
+        assert_eq!(paste(&mut t, 0..0, &copied()), 7);
+        let look = |t: &TextBody| t.paras.iter().map(|p| (p.text(), p.align, p.numbered, p.level, p.runs.first().and_then(|r| r.size))).collect::<Vec<_>>();
+        assert_eq!(look(&t), [("one".into(), crate::Align::Left, false, 0, Some(24.)), ("two".into(), crate::Align::Center, true, 1, Some(24.))]);
+        assert!(t.paras.iter().all(|p| p.def_size == 18.), "typing on elsewhere keeps this box's own size");
+        // Between existing words the ends join the paragraph that was there.
+        let mut t = body(&[&[run("ab")]]);t.paras[0].align = crate::Align::Right;t.paras[0].def_size = 24.;
+        assert_eq!(paste(&mut t, 1..1, &copied()), 8);
+        assert_eq!(look(&t), [("aone".into(), crate::Align::Right, false, 0, None), ("twob".into(), crate::Align::Right, false, 0, None)]);
+        // Part of one paragraph is only text.
+        let mut t = body(&[&[]]);let mut from = copied();from.paras.remove(0);
+        paste(&mut t, 0..0, &from);
+        assert_eq!(look(&t), [("two".into(), crate::Align::Left, false, 0, Some(24.))]);
+    }
+
+    /// Placeholder text: what its layout gave it is written out in a text box, and stays inherited in the same placeholder.
+    #[test]
+    fn pasted_text_keeps_the_typeface_and_colour_it_inherited() {
+        let given = crate::Inherited { color: Some(0x2244AA), font: Some("Georgia".into()), size: 40., ..Default::default() };
+        let mut from = body(&[&[Run { scheme: Hint(Some((0x2244AA, String::new()))), ..given.run() }]]);
+        from.paras[0].runs[0].text = "Title".into();from.paras[0].def_size = 40.;from.paras[0].inherited = Some(given.clone());
+        let mut p = crate::Presentation::new();let mut s = crate::Shape::new(9, "Box", "rect", (0, 0, 3_000_000, 1_000_000));
+        let mut t = body(&[&[]]);paste(&mut t, 0..0, &from);s.text = Some(t);p.slides[0].shapes = vec![s];p.slides[0].dirty = true;
+        let back = crate::Presentation::open(&p.save().unwrap()).unwrap();
+        let r = &back.slides[0].shapes[0].text.as_ref().unwrap().paras[0].runs[0];
+        assert_eq!((r.text.as_str(), r.size, r.color, r.font.as_deref()), ("Title", Some(40.), Some(0x2244AA), Some("Georgia")));
+        let mut t = body(&[&[]]);t.paras[0].def_size = 40.;t.paras[0].inherited = Some(given);
+        paste(&mut t, 0..0, &from);
+        assert!(t.paras[0].runs[0].size.is_none() && t.paras[0].runs[0].scheme.0.is_some());
+        // The heading typeface comes along to a box in the body one.
+        let mut title = body(&[&[run("T")]]);title.font = Hint("Heading".into());
+        let mut t = body(&[&[]]);t.font = Hint("Body".into());paste(&mut t, 0..0, &title);
+        assert_eq!(t.paras[0].runs[0].font.as_deref(), Some("Heading"));
     }
 
     #[test]

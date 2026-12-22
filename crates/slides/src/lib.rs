@@ -1523,11 +1523,16 @@ impl Presentation {
     /// slide `ix` (reusing one that already points there).
     pub fn link_rel(&mut self, ix: usize, url: &str) -> String {
         let sp = self.slides[ix].part.clone();
-        let mut rels = self.pkg.rels(&sp);
+        self.part_link_rel(&sp, url)
+    }
+
+    /// The same from any part with text (a slide, layout or master).
+    pub fn part_link_rel(&mut self, part: &str, url: &str) -> String {
+        let mut rels = self.pkg.rels(part);
         if let Some(r) = rels.iter().find(|r| r.external && r.kind.ends_with("/hyperlink") && r.target == url) { return r.id.clone(); }
         let id = next_rel_id(&rels);
         rels.push(Rel { id: id.clone(), kind: format!("{REL}/hyperlink"), target: url.into(), external: true });
-        self.pkg.set_rels(&sp, &rels);
+        self.pkg.set_rels(part, &rels);
         id
     }
 

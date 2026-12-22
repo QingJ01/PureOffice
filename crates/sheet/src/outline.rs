@@ -16,9 +16,11 @@ pub struct Outline {
     /// outlineLevel of grouped rows / columns (absent = 0).
     pub rows: BTreeMap<i32, u8>,
     pub cols: BTreeMap<i32, u8>,
-    /// Summary rows / columns whose group is folded (`collapsed="1"`).
-    pub rows_collapsed: BTreeSet<i32>,
-    pub cols_collapsed: BTreeSet<i32>,
+    /// Folded groups by (summary row / column, level): nested groups ending
+    /// together share a summary, and the file's `collapsed="1"` with it. A
+    /// flag read on a row no group has is kept at level 0.
+    pub rows_collapsed: BTreeSet<(i32, u8)>,
+    pub cols_collapsed: BTreeSet<(i32, u8)>,
     /// `outlinePr summaryBelow="0"` / `summaryRight="0"`: summaries sit above / to the left.
     pub above: bool,
     pub left: bool,
@@ -33,8 +35,8 @@ impl Group { pub fn contains(&self, i: i32) -> bool { (self.start..=self.end).co
 impl Outline {
     pub fn is_empty(&self) -> bool { self.rows.is_empty() && self.cols.is_empty() && self.rows_collapsed.is_empty() && self.cols_collapsed.is_empty() }
     fn levels(&self, rows: bool) -> &BTreeMap<i32, u8> { if rows { &self.rows } else { &self.cols } }
-    fn collapsed(&self, rows: bool) -> &BTreeSet<i32> { if rows { &self.rows_collapsed } else { &self.cols_collapsed } }
-    fn axis_mut(&mut self, rows: bool) -> (&mut BTreeMap<i32, u8>, &mut BTreeSet<i32>) { if rows { (&mut self.rows, &mut self.rows_collapsed) } else { (&mut self.cols, &mut self.cols_collapsed) } }
+    fn collapsed(&self, rows: bool) -> &BTreeSet<(i32, u8)> { if rows { &self.rows_collapsed } else { &self.cols_collapsed } }
+    fn axis_mut(&mut self, rows: bool) -> (&mut BTreeMap<i32, u8>, &mut BTreeSet<(i32, u8)>) { if rows { (&mut self.rows, &mut self.rows_collapsed) } else { (&mut self.cols, &mut self.cols_collapsed) } }
     pub fn level(&self, rows: bool, i: i32) -> u8 { self.levels(rows).get(&i).copied().unwrap_or(0) }
     pub fn max_level(&self, rows: bool) -> u8 { self.levels(rows).values().copied().max().unwrap_or(0) }
 
@@ -54,20 +56,45 @@ impl Outline {
 
     /// The row / column that carries a group's +/- button and `collapsed` flag.
     pub fn summary(&self, rows: bool, g: Group) -> i32 { if (rows && self.above) || (!rows && self.left) { g.start - 1 } else { g.end + 1 } }
-    pub fn is_collapsed(&self, rows: bool, g: Group) -> bool { self.collapsed(rows).contains(&self.summary(rows, g)) }
+    pub fn is_collapsed(&self, rows: bool, g: Group) -> bool { self.collapsed(rows).contains(&(self.summary(rows, g), g.level)) }
+    fn folds(&self, rows: bool) -> Vec<Group> { if self.collapsed(rows).is_empty() { return vec![] } self.groups(rows).into_iter().filter(|g| self.is_collapsed(rows, *g)).collect() }
+    /// The rows / columns written with `collapsed="1"`.
+    fn flagged(&self, rows: bool) -> BTreeSet<i32> { self.collapsed(rows).iter().map(|c| c.0).collect() }
+
+    /// Reading: which group each `collapsed` flag folds. Of nested ones
+    /// sharing the summary, the outermost whose rows are all hidden.
+    fn read_flags(&mut self, rows: bool, flags: BTreeSet<i32>, hidden: &BTreeSet<i32>) {
+        let mut at: BTreeMap<i32, Vec<Group>> = BTreeMap::new();
+        if !flags.is_empty() { for g in self.groups(rows) { at.entry(self.summary(rows, g)).or_default().push(g); } }
+        let level = |s: &i32| match at.get(s).map(Vec::as_slice) {
+            None | Some([]) => 0,
+            Some([one]) => one.level,
+            Some(nested @ [.., inner]) => nested.iter().find(|g| (g.start..=g.end).all(|i| hidden.contains(&i))).unwrap_or(inner).level,
+        };
+        let set = flags.iter().map(|s| (*s, level(s))).collect();
+        *self.axis_mut(rows).1 = set;
+    }
 
     /// Whether `i` sits inside a folded group.
     pub fn folded(&self, rows: bool, i: i32) -> bool { self.level(rows, i) > 0 && self.groups(rows).iter().any(|g| g.contains(i) && self.is_collapsed(rows, *g)) }
 
     /// Rows / columns inserted (`n` > 0) or deleted at `at`. Inserting
-    /// inside a group widens it.
+    /// inside a group widens it; a folded group stays folded wherever its summary goes.
     pub(crate) fn shift(&mut self, rows: bool, at: i32, n: i32) {
         let inherit = if n > 0 { self.level(rows, at - 1).min(self.level(rows, at)) } else { 0 };
+        let folds = self.folds(rows);
+        let own: BTreeSet<(i32, u8)> = folds.iter().map(|g| (self.summary(rows, *g), g.level)).collect();
         let (levels, collapsed) = self.axis_mut(rows);
         let moved = |i: i32| if i < at { Some(i) } else if n > 0 { Some(i + n) } else if i < at - n { None } else { Some(i + n) };
         *levels = levels.iter().filter_map(|(&i, &l)| moved(i).map(|i| (i, l))).collect();
-        *collapsed = collapsed.iter().filter_map(|&i| moved(i)).collect();
+        *collapsed = collapsed.difference(&own).filter_map(|&(i, l)| moved(i).map(|i| (i, l))).collect();
         if inherit > 0 { for i in at..at + n { levels.insert(i, inherit); } }
+        if folds.is_empty() { return }
+        // First and last row left of each folded group.
+        let ends = |g: Group| (moved(g.start).unwrap_or(at), moved(g.end).unwrap_or(at - 1));
+        let folded: BTreeSet<(i32, i32, u8)> = folds.into_iter().map(|g| { let (a, b) = ends(g); (a, b, g.level) }).collect();
+        let now: Vec<(i32, u8)> = self.groups(rows).into_iter().filter(|g| folded.contains(&(g.start, g.end, g.level))).map(|g| (self.summary(rows, g), g.level)).collect();
+        self.axis_mut(rows).1.extend(now);
     }
 }
 
@@ -103,6 +130,7 @@ fn flag(v: Option<&str>) -> bool { v.is_some_and(|v| v == "1" || v == "true") }
 pub(crate) fn read_sheet(xml: &str, s: &mut SheetExt) {
     let Some(root) = parse(xml) else { return };
     let o = &mut s.outline;
+    let (mut flags, mut hidden) = (BTreeSet::new(), BTreeSet::new());
     if let Some(pr) = root.child("sheetPr").and_then(|p| p.child("outlinePr")) {
         o.above = pr.attr("summaryBelow").is_some_and(|v| v == "0" || v == "false");
         o.left = pr.attr("summaryRight").is_some_and(|v| v == "0" || v == "false");
@@ -114,9 +142,11 @@ pub(crate) fn read_sheet(xml: &str, s: &mut SheetExt) {
         if level == 0 && !collapsed { continue }
         for c in a.max(1)..=b.min(16384) {
             if level > 0 { o.cols.insert(c, level); }
-            if collapsed { o.cols_collapsed.insert(c); }
+            if collapsed { flags.insert(c); }
+            if flag(col.attr("hidden")) { hidden.insert(c); }
         }
     }
+    o.read_flags(false, std::mem::take(&mut flags), &std::mem::take(&mut hidden));
     let Some(data) = root.child("sheetData") else { return };
     let mut last = 0;
     for row in data.children.iter().filter(|r| r.name == "row") {
@@ -124,8 +154,10 @@ pub(crate) fn read_sheet(xml: &str, s: &mut SheetExt) {
         last = r;
         let level = row.attr("outlineLevel").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0).min(MAX_LEVEL);
         if level > 0 { o.rows.insert(r, level); }
-        if flag(row.attr("collapsed")) { o.rows_collapsed.insert(r); }
+        if flag(row.attr("collapsed")) { flags.insert(r); }
+        if level > 0 && flag(row.attr("hidden")) { hidden.insert(r); }
     }
+    o.read_flags(true, flags, &hidden);
 }
 
 /// `tag` (a start tag without its `>` / `/>`) with `name` set or removed.
@@ -185,8 +217,9 @@ pub(crate) fn apply(pkg: &mut Package, wb: &Workbook) {
 fn rows_xml(xml: &str, o: &Outline, wb: &Workbook, sheet: u32) -> String {
     let Some(root) = parse(xml) else { return xml.to_string() };
     let Some(data) = root.child("sheetData") else { return xml.to_string() };
-    let attrs = |tag: &str, r: i32| set_attr(&set_attr(tag, "outlineLevel", (o.level(true, r) > 0).then(|| o.level(true, r).to_string())), "collapsed", o.rows_collapsed.contains(&r).then(|| "1".into()));
-    let mut extra: Vec<i32> = o.rows.keys().chain(&o.rows_collapsed).copied().collect::<BTreeSet<_>>().into_iter().collect();
+    let flagged = o.flagged(true);
+    let attrs = |tag: &str, r: i32| set_attr(&set_attr(tag, "outlineLevel", (o.level(true, r) > 0).then(|| o.level(true, r).to_string())), "collapsed", flagged.contains(&r).then(|| "1".into()));
+    let mut extra: Vec<i32> = o.rows.keys().chain(&flagged).copied().collect::<BTreeSet<_>>().into_iter().collect();
     let new_row = |r: i32| { let hidden = wb.model.get_model().is_row_hidden(sheet, r).unwrap_or(false); format!("{}{}/>", attrs(&format!("<row r=\"{r}\""), r), if hidden { " hidden=\"1\"" } else { "" }) };
     let (a, b) = data.span;
     let mut out = String::from("<sheetData>");
@@ -209,7 +242,8 @@ fn rows_xml(xml: &str, o: &Outline, wb: &Workbook, sheet: u32) -> String {
 
 fn cols_xml(xml: &str, o: &Outline, wb: &Workbook, sheet: u32) -> String {
     let Some(root) = parse(xml) else { return xml.to_string() };
-    let props = |c: i32| (o.level(false, c), o.cols_collapsed.contains(&c));
+    let flagged = o.flagged(false);
+    let props = |c: i32| (o.level(false, c), flagged.contains(&c));
     let with = |tag: &str, (l, k): (u8, bool)| set_attr(&set_attr(tag, "outlineLevel", (l > 0).then(|| l.to_string())), "collapsed", k.then(|| "1".into()));
     // (min, max, start tag without min/max) of every column record, split where the outline changes.
     let mut items: Vec<(i32, i32, String)> = vec![];
@@ -218,7 +252,7 @@ fn cols_xml(xml: &str, o: &Outline, wb: &Workbook, sheet: u32) -> String {
         let (Some(a), Some(b)) = (col.attr("min").and_then(|v| v.parse::<i32>().ok()), col.attr("max").and_then(|v| v.parse::<i32>().ok())) else { continue };
         let (open, _, _) = start_tag(xml, col.span.0);
         let rest = set_attr(&set_attr(&open, "min", None), "max", None);
-        let interesting: Vec<i32> = o.cols.keys().chain(&o.cols_collapsed).copied().filter(|c| (a..=b).contains(c)).collect();
+        let interesting: Vec<i32> = o.cols.keys().chain(&flagged).copied().filter(|c| (a..=b).contains(c)).collect();
         let mut cuts: BTreeSet<i32> = BTreeSet::from([a]);
         for c in interesting { cuts.insert(c); if c < b { cuts.insert(c + 1); } }
         let cuts: Vec<i32> = cuts.into_iter().collect();
@@ -228,7 +262,7 @@ fn cols_xml(xml: &str, o: &Outline, wb: &Workbook, sheet: u32) -> String {
         }
         covered.extend(a..=b.min(16384));
     }
-    for c in o.cols.keys().chain(&o.cols_collapsed).copied().collect::<BTreeSet<_>>() {
+    for c in o.cols.keys().chain(&flagged).copied().collect::<BTreeSet<_>>() {
         if covered.contains(&c) { continue }
         let width = wb.model.get_column_width(sheet, c).ok().filter(|w| *w > 0.).unwrap_or(90.) / 9.;
         let hidden = wb.model.get_model().is_column_hidden(sheet, c).unwrap_or(false);
@@ -272,7 +306,7 @@ impl Workbook {
     /// rows / columns that change are touched (unhiding creates records).
     fn refresh_hidden(&mut self, sheet: u32, rows: bool, a: i32, b: i32) -> Result<(), String> {
         let o = self.outline(sheet);
-        let folded: Vec<Group> = o.groups(rows).into_iter().filter(|g| o.is_collapsed(rows, *g)).collect();
+        let folded = o.folds(rows);
         let want = |i: i32| folded.iter().any(|g| g.contains(i));
         let mut i = a.max(1);
         while i <= b {
@@ -289,8 +323,18 @@ impl Workbook {
     pub fn group(&mut self, sheet: u32, rows: bool, a: i32, b: i32) -> Result<(), String> {
         let o = self.outline_mut(sheet).ok_or("no sheet")?;
         if (a..=b).any(|i| o.level(rows, i) >= MAX_LEVEL) { return Err(format!("分组最多 {MAX_LEVEL} 级 / At most {MAX_LEVEL} outline levels")) }
-        let (levels, _) = o.axis_mut(rows);
+        // The new group goes outside the ones it covers: they keep their fold a level down.
+        let deeper: Vec<(i32, u8)> = o.folds(rows).into_iter().filter(|g| a <= g.start && g.end <= b).map(|g| (o.summary(rows, g), g.level)).collect();
+        let (levels, set) = o.axis_mut(rows);
         for i in a..=b { *levels.entry(i).or_insert(0) += 1; }
+        for c in &deeper { set.remove(c); }
+        set.extend(deeper.iter().map(|&(s, l)| (s, l + 1)));
+        if set.is_empty() { return Ok(()) }
+        // One cut in two stays folded where its summary still is one (the widest group there).
+        let now: Vec<(i32, u8)> = o.groups(rows).into_iter().map(|g| (o.summary(rows, g), g.level)).collect();
+        let level: BTreeMap<i32, u8> = now.iter().rev().copied().collect();
+        let set = o.collapsed(rows).iter().map(|&(s, l)| if l == 0 || now.contains(&(s, l)) { (s, l) } else { (s, level.get(&s).copied().unwrap_or(l)) }).collect();
+        *o.axis_mut(rows).1 = set;
         Ok(())
     }
 
@@ -298,31 +342,34 @@ impl Workbook {
     pub fn ungroup(&mut self, sheet: u32, rows: bool, a: i32, b: i32) -> Result<(), String> {
         let o = self.outline_mut(sheet).ok_or("no sheet")?;
         if !(a..=b).any(|i| o.level(rows, i) > 0) { return Err(not_grouped()) }
+        let folds = o.folds(rows);
         let (levels, _) = o.axis_mut(rows);
         for i in a..=b { if let Some(l) = levels.get_mut(&i) { *l -= 1; if *l == 0 { levels.remove(&i); } } }
-        // A flag stays only on a summary that still has a group.
-        let summaries: BTreeSet<i32> = o.groups(rows).iter().map(|g| o.summary(rows, *g)).collect();
-        o.axis_mut(rows).1.retain(|s| summaries.contains(s));
+        // A group wholly inside moves up a level or goes; what's left of any other keeps its fold.
+        let kept = |g: &Group| folds.iter().any(|f| if a <= f.start && f.end <= b { (f.start, f.end, f.level) == (g.start, g.end, g.level + 1) } else { f.level == g.level && f.start <= g.start && g.end <= f.end && o.summary(rows, *f) == o.summary(rows, *g) });
+        let set = o.groups(rows).into_iter().filter(kept).map(|g| (o.summary(rows, g), g.level)).collect();
+        *o.axis_mut(rows).1 = set;
         self.refresh_hidden(sheet, rows, a, b)
     }
 
     /// Fold (隐藏明细) or unfold (显示明细) one group.
     pub fn set_group_collapsed(&mut self, sheet: u32, rows: bool, g: Group, collapsed: bool) -> Result<(), String> {
         let o = self.outline_mut(sheet).ok_or("no sheet")?;
-        let s = o.summary(rows, g);
+        let s = (o.summary(rows, g), g.level);
         let (_, set) = o.axis_mut(rows);
         if collapsed { set.insert(s); } else { set.remove(&s); }
         self.refresh_hidden(sheet, rows, g.start, g.end)
     }
 
-    /// 显示/隐藏明细 at a row (column): the innermost group that holds it or
-    /// whose summary it is.
+    /// 显示/隐藏明细 at a row (column): of the groups that hold it or whose
+    /// summary it is, hides the innermost still open and shows the outermost folded.
     pub fn show_detail(&mut self, sheet: u32, rows: bool, at: i32, show: bool) -> Result<(), String> {
         let o = self.outline(sheet);
         let mut groups = o.groups(rows);
         groups.sort_by_key(|g| std::cmp::Reverse(g.level));
-        let g = if show { groups.iter().find(|g| o.summary(rows, **g) == at && o.is_collapsed(rows, **g)).or_else(|| groups.iter().find(|g| g.contains(at) && o.is_collapsed(rows, **g))) }
-            else { groups.iter().find(|g| g.contains(at) && !o.is_collapsed(rows, **g)).or_else(|| groups.iter().find(|g| o.summary(rows, **g) == at)) };
+        let (folded, ends) = (|g: &&Group| o.is_collapsed(rows, **g), |g: &&Group| o.summary(rows, **g) == at);
+        let g = if show { groups.iter().rev().find(|g| ends(g) && folded(g)).or_else(|| groups.iter().rev().find(|g| g.contains(at) && folded(g))) }
+            else { groups.iter().find(|g| g.contains(at) && !folded(g)).or_else(|| groups.iter().find(|g| ends(g) && !folded(g))).or_else(|| groups.iter().find(ends)) };
         let g = *g.ok_or_else(not_grouped)?;
         self.set_group_collapsed(sheet, rows, g, !show)
     }
@@ -331,8 +378,9 @@ impl Workbook {
     pub fn show_outline_level(&mut self, sheet: u32, rows: bool, level: u8) -> Result<(), String> {
         let o = self.outline_mut(sheet).ok_or("no sheet")?;
         let groups = o.groups(rows);
-        let folded: Vec<i32> = groups.iter().filter(|g| g.level >= level).map(|g| o.summary(rows, *g)).collect();
-        let open: Vec<i32> = groups.iter().filter(|g| g.level < level).map(|g| o.summary(rows, *g)).collect();
+        let at = |g: &Group| (o.summary(rows, *g), g.level);
+        let folded: Vec<(i32, u8)> = groups.iter().filter(|g| g.level >= level).map(at).collect();
+        let open: Vec<(i32, u8)> = groups.iter().filter(|g| g.level < level).map(at).collect();
         let (levels, set) = o.axis_mut(rows);
         for s in open { set.remove(&s); }
         set.extend(folded);
@@ -437,7 +485,7 @@ impl Workbook {
         let r2 = r2 - rows.len() as i32;
         let o = self.outline_mut(sheet).ok_or("no sheet")?;
         o.rows.retain(|r, _| !(r1..=r2 + 1).contains(r));
-        o.rows_collapsed.retain(|r| !(r1 - 1..=r2 + 1).contains(r));
+        o.rows_collapsed.retain(|(r, _)| !(r1 - 1..=r2 + 1).contains(r));
         self.refresh_hidden(sheet, true, r1, r2.max(r1))?;
         self.model.evaluate();
         Ok((r1, c1, r2, c2))
@@ -486,7 +534,7 @@ mod tests {
         let hidden = |wb: &Workbook| (1..=9).filter(|&r| wb.model.get_model().is_row_hidden(0, r).unwrap()).collect::<Vec<_>>();
         wb.show_outline_level(0, true, 2).unwrap();
         assert_eq!(hidden(&wb), vec![2, 3, 5, 6]);
-        assert!(wb.outline(0).rows_collapsed.contains(&4) && wb.outline(0).rows_collapsed.contains(&7));
+        assert!(wb.outline(0).rows_collapsed.contains(&(4, 2)) && wb.outline(0).rows_collapsed.contains(&(7, 2)));
         wb.show_outline_level(0, true, 1).unwrap();
         assert_eq!(hidden(&wb), vec![2, 3, 4, 5, 6, 7]);
         // Unfolding the outer group keeps the inner ones folded.
@@ -509,6 +557,60 @@ mod tests {
         assert!(wb.ungroup(0, true, 2, 3).is_err());
     }
 
+    /// Rows 2–6 and, inside, 4–6: both end above row 7, each folds on its own.
+    #[test]
+    fn nested_groups_with_one_summary_row_fold_separately() {
+        let hidden = |wb: &Workbook| (1..=9).filter(|&r| wb.model.get_model().is_row_hidden(0, r).unwrap()).collect::<Vec<_>>();
+        let (outer, inner) = (Group { level: 1, start: 2, end: 6 }, Group { level: 2, start: 4, end: 6 });
+        let mut wb = sales();
+        wb.group(0, true, 2, 6).unwrap();
+        wb.group(0, true, 4, 6).unwrap();
+        assert_eq!(wb.outline(0).groups(true), [outer, inner]);
+        let folds = |wb: &Workbook| { let o = wb.outline(0); (o.is_collapsed(true, outer), o.is_collapsed(true, inner)) };
+        wb.show_outline_level(0, true, 2).unwrap();
+        assert_eq!((hidden(&wb), folds(&wb)), (vec![4, 5, 6], (false, true)));
+        // Saved and read back, the hidden rows tell which one the row's flag means.
+        let again = |wb: &Workbook| Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "outline").unwrap();
+        assert_eq!((hidden(&again(&wb)), folds(&again(&wb))), (vec![4, 5, 6], (false, true)));
+        wb.set_group_collapsed(0, true, inner, false).unwrap();
+        wb.set_group_collapsed(0, true, outer, true).unwrap();
+        assert_eq!((hidden(&again(&wb)), folds(&again(&wb))), (vec![2, 3, 4, 5, 6], (true, false)));
+        // At the summary row: hiding takes the inner one first, showing the outer one.
+        wb.set_group_collapsed(0, true, outer, false).unwrap();
+        assert!(hidden(&wb).is_empty());
+        wb.show_detail(0, true, 7, false).unwrap();
+        assert_eq!(hidden(&wb), vec![4, 5, 6]);
+        wb.show_detail(0, true, 7, false).unwrap();
+        assert_eq!(folds(&wb), (true, true));
+        wb.show_detail(0, true, 7, true).unwrap();
+        assert_eq!((hidden(&wb), folds(&wb)), (vec![4, 5, 6], (false, true)));
+        // Rows above move both along.
+        wb.insert_rows_at(0, 3, 1).unwrap();
+        assert_eq!(wb.outline(0).rows_collapsed, [(8, 2)].into());
+        wb.delete_rows_at(0, 3, 1).unwrap();
+        // One more group around them, and off again: the fold stays with its group.
+        wb.group(0, true, 1, 6).unwrap();
+        assert_eq!(wb.outline(0).rows_collapsed, [(7, 3)].into());
+        wb.ungroup(0, true, 1, 6).unwrap();
+        assert_eq!((hidden(&wb), folds(&wb)), (vec![4, 5, 6], (false, true)));
+        // Ungrouping the folded one shows its rows and leaves the other open.
+        wb.ungroup(0, true, 4, 6).unwrap();
+        assert_eq!((hidden(&wb), wb.outline(0).rows_collapsed.len()), (vec![], 0));
+        // A group cutting into a folded one: what still ends at its summary stays folded.
+        wb.group(0, true, 4, 6).unwrap();
+        wb.set_group_collapsed(0, true, outer, true).unwrap();
+        wb.group(0, true, 5, 8).unwrap();
+        assert_eq!(wb.outline(0).groups(true), [Group { end: 8, ..outer }, inner, Group { level: 3, start: 5, end: 6 }]);
+        assert_eq!(wb.outline(0).rows_collapsed, [(7, 2)].into());
+        // The same for columns.
+        wb.group(0, false, 2, 5).unwrap();
+        wb.group(0, false, 4, 5).unwrap();
+        wb.show_outline_level(0, false, 2).unwrap();
+        let back = again(&wb);
+        assert_eq!(back.outline(0).cols_collapsed, [(6, 2)].into());
+        assert_eq!((2..=5).filter(|&c| back.model.get_model().is_column_hidden(0, c).unwrap()).collect::<Vec<_>>(), [4, 5]);
+    }
+
     #[test]
     fn inserted_rows_widen_groups_and_deleted_rows_shrink_them() {
         let mut wb = sales();
@@ -516,12 +618,17 @@ mod tests {
         wb.set_group_collapsed(0, true, Group { level: 1, start: 3, end: 5 }, true).unwrap();
         wb.insert_rows_at(0, 4, 2).unwrap();
         assert_eq!(wb.outline(0).groups(true), vec![Group { level: 1, start: 3, end: 7 }]);
-        assert!(wb.outline(0).rows_collapsed.contains(&8));
+        assert!(wb.outline(0).rows_collapsed.contains(&(8, 1)));
         wb.insert_rows_at(0, 3, 1).unwrap();
         assert_eq!(wb.outline(0).groups(true), vec![Group { level: 1, start: 4, end: 8 }]);
         wb.delete_rows_at(0, 5, 2).unwrap();
         assert_eq!(wb.outline(0).groups(true), vec![Group { level: 1, start: 4, end: 6 }]);
-        assert!(wb.outline(0).rows_collapsed.contains(&7));
+        assert!(wb.outline(0).rows_collapsed.contains(&(7, 1)));
+        // A row put in where the summary was, or the summary deleted: still folded.
+        wb.insert_rows_at(0, 7, 1).unwrap();
+        assert_eq!(wb.outline(0).flagged(true), [7].into());
+        wb.delete_rows_at(0, 7, 2).unwrap();
+        assert!(wb.outline(0).is_collapsed(true, Group { level: 1, start: 4, end: 6 }));
         wb.group(0, false, 2, 3).unwrap();
         wb.x_adjust(0, false, 1, 1, true);
         assert_eq!(wb.outline(0).groups(false), vec![Group { level: 1, start: 3, end: 4 }]);
