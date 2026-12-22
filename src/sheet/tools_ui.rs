@@ -25,6 +25,8 @@ pub struct SplitDialog {
     /// 固定宽度: break positions, "4, 6".
     pub breaks: Entity<TextField>,
     pub error: Option<SharedString>,
+    /// Whether the last split asked about replaces data on its right.
+    over: std::cell::RefCell<Option<(Split, bool)>>,
 }
 
 pub struct DedupeDialog {
@@ -58,6 +60,15 @@ impl SplitDialog {
             if chars.is_empty() { return Err("delims") }
             Ok(Split::Delimited { chars, merge: self.merge })
         }
+    }
+
+    /// Whether any row's fields land on data; looked up once per setting.
+    fn overwrites(&self, wb: &pureoffice_sheet::Workbook, split: &Split) -> bool {
+        let mut last = self.over.borrow_mut();
+        if let Some((s, over)) = &*last && s == split { return *over }
+        let over = wb.split_overwrites(self.sheet, self.column, self.rows, split);
+        *last = Some((split.clone(), over));
+        over
     }
 }
 
@@ -184,7 +195,7 @@ impl SheetView {
         let sample = self.wb.model.get_cell_content(sheet, rows.0, c1).unwrap_or_default();
         let delims = [sample.contains('\t'), sample.contains(','), sample.contains(';'), false];
         let delims = if delims.iter().any(|d| *d) { delims } else { [false, true, false, false] };
-        self.dlg = Some(Dlg::Split(SplitDialog { sheet, column: c1, rows, fixed: false, delims, other, merge: false, breaks, error: None }));
+        self.dlg = Some(Dlg::Split(SplitDialog { sheet, column: c1, rows, fixed: false, delims, other, merge: false, breaks, error: None, over: Default::default() }));
         window.focus(&self.field.focus_handle(cx));
         cx.notify();
     }
@@ -231,7 +242,7 @@ impl SheetView {
             }
         }).collect();
         let width = sample.iter().map(Vec::len).max().unwrap_or(1);
-        let overwrite = width > 1 && (d.rows.0..=d.rows.1.min(d.rows.0 + 5000)).any(|r| (d.column + 1..d.column + width as i32).any(|c| !self.wb.model.get_cell_content(d.sheet, r, c).unwrap_or_default().is_empty()));
+        let overwrite = split.as_ref().is_some_and(|s| d.overwrites(&self.wb, s));
         let grid = div().id("split-preview").max_h(px(150.)).overflow_y_scroll().border_1().border_color(fluent::divider()).rounded(px(4.)).text_size(px(12.)).children(sample.into_iter().enumerate().map(|(i, row)| {
             div().id(("split-row", i)).flex().border_b_1().border_color(fluent::divider()).children((0..width).map(|j| div().w(px(90.)).flex_none().px(px(6.)).py(px(3.)).border_r_1().border_color(fluent::divider()).overflow_hidden().whitespace_nowrap().child(row.get(j).cloned().unwrap_or_default())))
         }));
@@ -239,7 +250,7 @@ impl SheetView {
             .child(div().flex().child(crate::fd::segments().children(modes)))
             .child(options)
             .child(crate::fd::field(tr("数据预览", "Preview"), grid))
-            .when(overwrite, |e| e.child(crate::fd::message(crate::fd::Tone::Warning, tr("右侧单元格中已有数据，分列结果将覆盖它们。", "Cells to the right already hold data; the split fields will replace it."))))
+            .when(overwrite, |e| e.child(crate::fd::message(crate::fd::Tone::Warning, tr("右侧单元格中已有数据，分列结果将覆盖它们。", "Cells to the right already hold data; the split fields will replace it.")).debug_selector(|| "split-overwrite".to_string())))
             .child(crate::fd::hint(format!("{}{}{}:{}{}", tr("分列区域：", "Range: "), column_name(d.column), d.rows.0, column_name(d.column), d.rows.1)))
             .when_some(d.error.clone(), |e, error| e.child(crate::fd::error(error)))
             .into_any_element()
@@ -327,6 +338,40 @@ mod tests {
             assert_eq!([(1, 1), (2, 1), (2, 3)].map(|(r, c)| v.wb.model.get_formatted_cell_value(0, r, c).unwrap()), ["2", "1", "不能丢"]);
             assert!(!v.history.can_undo());
         }));
+    }
+
+    /// 分列 warns about data a row below the preview would replace, and only
+    /// about data that is really in the way.
+    #[gpui::test]
+    fn split_warns_about_rows_below_the_preview(cx: &mut gpui::TestAppContext) {
+        use super::super::{Dlg, SheetView};
+        let mut wb = pureoffice_sheet::Workbook::new("Split");
+        for r in 1..=6 { wb.model.set_user_input(0, r, 1, "one").unwrap(); wb.model.set_user_input(0, r, 2, "beside").unwrap(); }
+        wb.model.set_user_input(0, 7, 1, "left,right").unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "Split".into(), window, cx));
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+        let semicolon = [false, false, true, false];
+        // The one that warns comes last: bounds outlive the frame they are from.
+        for (b7, delims, warns) in [("", None, false), ("important", Some(semicolon), false), ("important", None, true)] {
+            cx.update(|w, a| view.update(a, |v, cx| {
+                v.wb.model.set_user_input(0, 7, 2, b7).unwrap();
+                v.wb.select((1, 1), (7, 1));
+                v.open_split(w, cx);
+                let Some(Dlg::Split(d)) = &mut v.dlg else { panic!("no dialog") };
+                if let Some(on) = delims { d.delims = on; }
+            }));
+            cx.update(|w, a| w.draw(a).clear());
+            assert_eq!(cx.debug_bounds("split-overwrite").is_some(), warns, "{b7:?} {delims:?}");
+            // Another delimiter in the same dialog asks again.
+            cx.update(|w, a| view.update(a, |v, cx| {
+                let Some(Dlg::Split(d)) = &mut v.dlg else { panic!("no dialog") };
+                for on in [semicolon, [false, true, false, false]] {
+                    d.delims = on;
+                    assert_eq!(d.overwrites(&v.wb, &d.split(cx).unwrap()), on != semicolon && !b7.is_empty());
+                }
+                v.close_dlg(w, cx);
+            }));
+        }
     }
 
     #[gpui::test]

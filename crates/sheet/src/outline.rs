@@ -439,7 +439,7 @@ impl Workbook {
         if r2 <= r1 { return Err("需要标题行和至少一行数据 / Needs a header row and at least one data row".into()) }
         if !(c1..=c2).contains(&spec.by) || spec.cols.is_empty() || spec.cols.iter().any(|c| !(c1..=c2).contains(c)) { return Err("请选择分类字段和汇总项 / Choose the field and the columns to total".into()) }
         if !SUBTOTAL_FUNCS.iter().any(|f| f.0 == spec.func) { return Err("unknown function".into()) }
-        let total_row = |wb: &Self, r: i32| (c1..=c2).any(|c| wb.model.get_cell_content(sheet, r, c).is_ok_and(|f| f.starts_with('=') && f.to_uppercase().contains("SUBTOTAL(")));
+        let total_row = |wb: &Self, r: i32| (c1..=c2).any(|c| wb.model.get_cell_content(sheet, r, c).is_ok_and(|f| f.starts_with('=') && calls_subtotal(&f)));
         if (r1 + 1..=r2).all(|r| total_row(self, r)) { return Err("没有可汇总的数据行 / No data rows to total".into()) }
         let range = if spec.replace { self.remove_subtotals(sheet, range).unwrap_or(range) } else { range };
         let (r1, c1, r2, c2) = range;
@@ -447,7 +447,7 @@ impl Workbook {
         let key = |wb: &Self, r: i32| wb.model.get_formatted_cell_value(sheet, r, spec.by).unwrap_or_default();
         // Runs of equal values; existing SUBTOTAL rows end a run, and their
         // presence makes this a nested 分类汇总 inside the old groups.
-        let summary = |wb: &Self, r: i32| (c1..=c2).any(|c| wb.model.get_cell_content(sheet, r, c).is_ok_and(|f| f.starts_with('=') && f.to_uppercase().contains("SUBTOTAL(")));
+        let summary = |wb: &Self, r: i32| (c1..=c2).any(|c| wb.model.get_cell_content(sheet, r, c).is_ok_and(|f| f.starts_with('=') && calls_subtotal(&f)));
         let mut runs: Vec<(i32, i32, String)> = vec![];
         let mut nested = false;
         let mut cur: Option<(i32, i32, String)> = None;

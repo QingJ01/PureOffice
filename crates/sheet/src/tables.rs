@@ -6,6 +6,7 @@
 //! tables keep their parts verbatim.
 
 use crate::{Workbook, autofilter::{AutoFilter, FilterCol}, calc, column_name, printing::Rect};
+use calc::expressions::{lexer::util::get_tokens, token::TokenType};
 use pureoffice_opc::{Package, REL, Rel, next_rel_id, xml::{esc, parse}};
 use std::collections::{HashMap, HashSet};
 
@@ -244,23 +245,25 @@ fn unique(name: &str, taken: &[String]) -> String {
     out
 }
 
-/// `C2:C4` in a totals formula → `C2:C7`: column `n`'s data rows, resized.
-fn swap_rows(f: &str, n: &str, old: (i32, i32), new: (i32, i32)) -> String {
-    let joins = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || "$_.!:".contains(c));
-    let mut f = f.to_string();
-    for (a, b) in [("", ""), ("", "$"), ("$", ""), ("$", "$")] {
-        let r = |(s, e): (i32, i32)| format!("{a}{n}{b}{s}:{a}{n}{b}{e}");
-        let (was, now) = (r(old), r(new));
-        let (mut out, mut at) = (String::new(), 0);
-        for (i, _) in f.match_indices(&was) {
-            let end = i + was.len();
-            out += &f[at..i];
-            out += if joins(f[..i].chars().next_back()) || joins(f[end..].chars().next()) { &was } else { &now };
-            at = end;
-        }
-        f = out + &f[at..];
+/// `C2:C4` in a totals formula on `sheet` → `C2:C7`: the data rows of the
+/// table's `cols`, resized. Only references: `"C2:C4"` is text.
+fn swap_rows(f: &str, sheet: &str, cols: (i32, i32), old: (i32, i32), new: (i32, i32)) -> String {
+    let Some(body) = f.strip_prefix('=') else { return f.to_string() };
+    let chars: Vec<char> = body.chars().collect();
+    let cell = |r: &calc::expressions::types::ParsedReference, row: i32| format!("{}{}{}{row}", if r.absolute_column { "$" } else { "" }, column_name(r.column), if r.absolute_row { "$" } else { "" });
+    let (mut out, mut at) = (String::from("="), 0);
+    for t in get_tokens(body) {
+        let TokenType::Range { sheet: on, left, right } = &t.token else { continue };
+        if (left.row, right.row) != old || ![left, right].iter().all(|r| (cols.0..=cols.1).contains(&r.column)) || on.as_ref().is_some_and(|s| !s.eq_ignore_ascii_case(sheet)) { continue }
+        // Spaces and a sheet name before the cells stay as written.
+        let (a, b) = (t.start as usize, t.end as usize);
+        let cells = a + chars[a..b].iter().rposition(|c| *c == '!' || c.is_whitespace()).map_or(0, |i| i + 1);
+        out.extend(&chars[at..cells]);
+        out += &format!("{}:{}", cell(left, new.0), cell(right, new.1));
+        at = b;
     }
-    f
+    out.extend(&chars[at..]);
+    out
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool { a.0.max(b.0) <= a.2.min(b.2) && a.1.max(b.1) <= a.3.min(b.3) }
@@ -459,7 +462,7 @@ impl Workbook {
         if moves && k1 <= k2 {
             for c in k1..=k2 {
                 let mut v = self.raw_input(sheet, from, c);
-                if v.starts_with('=') { for n in (old_c1..=old_c2).map(column_name) { v = swap_rows(&v, &n, data, t.data_rows()); } }
+                if v.starts_with('=') { v = swap_rows(&v, &t.sheet, (old_c1, old_c2), data, t.data_rows()); }
                 totals.push((c, v, self.model.get_cell_style(sheet, from, c)?));
             }
             self.model.range_clear_contents(&calc::expressions::types::Area { sheet, row: from, column: k1, width: k2 - k1 + 1, height: 1 })?;
@@ -782,9 +785,27 @@ mod tests {
 
     #[test]
     fn totals_formulas_follow_the_data_rows() {
-        let swap = |f: &str| swap_rows(f, "C", (2, 4), (2, 7));
+        let swap = |f: &str| swap_rows(f, "数据 1", (1, 3), (2, 4), (2, 7));
         assert_eq!(swap("=SUM(C2:C4)/$C$2:$C$4+C$2:C$4"), "=SUM(C2:C7)/$C$2:$C$7+C$2:C$7");
-        for f in ["=AC2:C4", "=C2:C40", "=Sheet2!C2:C4", "=SUM(C2:C3)", "=SUBTOTAL(109,Table1[金额])"] { assert_eq!(swap(f), f); }
+        // Text is no reference, also with quotes and Chinese in it.
+        assert_eq!(swap("=COUNTIF(C2:C4,\"C2:C4\")"), "=COUNTIF(C2:C7,\"C2:C4\")");
+        assert_eq!(swap("=\"金额\"\"C2:C4\"\"\"& SUM( $A2:B$4 , '数据 1'!C2:C4 )&\"C2:C4\""), "=\"金额\"\"C2:C4\"\"\"& SUM( $A2:B$7 , '数据 1'!C2:C7 )&\"C2:C4\"");
+        for f in ["=AC2:C4", "=C2:C40", "=Sheet2!C2:C4", "='C2:C4'!A1", "=SUM(C2:C3)", "=SUBTOTAL(109,Table1[金额])", "=SUM(Table1[C2:C4])", "C2:C4"] { assert_eq!(swap(f), f); }
+    }
+
+    /// 调整表格大小 moves a custom totals formula: its range grows, its
+    /// criterion stays what it was.
+    #[test]
+    fn resizing_keeps_the_text_in_a_custom_totals_formula() {
+        let mut wb = Workbook::new("custom");
+        for (r, row) in [["名称", "区域"], ["甲", "B2:B4"], ["乙", "x"], ["丙", "B2:B4"]].iter().enumerate() { for (c, v) in row.iter().enumerate() { wb.model.set_user_input(0, r as i32 + 1, c as i32 + 1, v).unwrap(); } }
+        let i = wb.create_table(0, (1, 1, 4, 2), true, "TableStyleMedium2", "Table", "Column").unwrap();
+        wb.set_table_flag(i, TableFlag::Totals, true, "汇总").unwrap();
+        wb.model.set_user_input(0, 5, 2, "=COUNTIF(B2:B4,\"B2:B4\")").unwrap();
+        wb.model.evaluate();
+        assert_eq!(wb.model.get_formatted_cell_value(0, 5, 2).unwrap(), "2");
+        wb.resize_table(i, (1, 1, 8, 2)).unwrap();
+        assert_eq!((wb.model.get_cell_content(0, 8, 2).unwrap(), wb.model.get_formatted_cell_value(0, 8, 2).unwrap()), ("=COUNTIF(B2:B7,\"B2:B4\")".into(), "2".into()));
     }
 
     #[test]

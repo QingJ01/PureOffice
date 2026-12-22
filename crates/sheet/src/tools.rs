@@ -269,6 +269,19 @@ impl Workbook {
         }
     }
 
+    /// Whether 分列 would replace something to the right of `column`: what
+    /// each row really splits into counts, not only the widest one.
+    pub fn split_overwrites(&self, sheet: u32, column: i32, (r1, r2): (i32, i32), split: &Split) -> bool {
+        let Ok(ws) = self.model.get_model().workbook.worksheet(sheet) else { return false };
+        // From the data there: most rows of a long column have none. Cells come row by row.
+        let mut row = (0, 0);
+        ws.sheet_data.cells().any(|(r, c, cell)| {
+            if c <= column || !(r1..=r2).contains(&r) || matches!(*cell, Cell::EmptyCell { .. }) { return false }
+            if row.0 != r { row = (r, self.split_source(sheet, r, column).map_or(0, |t| split_text(&t, split).len() as i32)); }
+            c < column + row.1 && self.model.get_cell_content(sheet, r, c).is_ok_and(|v| !v.is_empty())
+        })
+    }
+
     /// 分列: split column `column` of rows r1..=r2 into the columns from
     /// `column` on; returns the most fields any row produced.
     pub fn text_to_columns(&mut self, sheet: u32, column: i32, (r1, r2): (i32, i32), split: &Split) -> Result<usize, String> {
@@ -537,6 +550,29 @@ mod tests {
         assert_eq!(d("\"x, y\",\"q\"\"t\"", false), vec!["x, y", "q\"t"]);
         assert_eq!(split_text("2024年06月", &Split::Fixed(vec![4, 5, 7])), vec!["2024", "年", "06", "月"]);
         assert_eq!(split_text("ab", &Split::Fixed(vec![4])), vec!["ab", ""]);
+    }
+
+    /// Each row's own fields decide, wherever in the column it is.
+    #[test]
+    fn splits_that_replace_data_are_found_in_every_row() {
+        let split = Split::Delimited { chars: vec![','], merge: false };
+        for last in [7, 6000] {
+            let mut w = Workbook::new("over");
+            w.model.set_user_input(0, 1, 1, "a").unwrap();
+            w.model.set_user_input(0, last, 1, "left,right").unwrap();
+            w.model.set_user_input(0, last, 3, "beside").unwrap();
+            assert!(!w.split_overwrites(0, 1, (1, last), &split), "C{last} is out of reach");
+            w.model.set_user_input(0, 1, 2, "kept").unwrap();
+            assert!(!w.split_overwrites(0, 1, (1, last), &split), "row 1 stays one field");
+            w.model.set_user_input(0, last, 2, "important").unwrap();
+            assert!(w.split_overwrites(0, 1, (1, last), &split), "B{last}");
+            assert!(!w.split_overwrites(0, 1, (1, last - 1), &split) && !w.split_overwrites(0, 1, (1, last), &Split::Delimited { chars: vec![';'], merge: false }));
+            // A formula stays unsplit; an empty field replaces what is there too.
+            w.model.set_user_input(0, last, 1, "=\"a,b\"").unwrap();
+            assert!(!w.split_overwrites(0, 1, (1, last), &split));
+            w.model.set_user_input(0, last, 1, "ab").unwrap();
+            assert!(w.split_overwrites(0, 1, (1, last), &Split::Fixed(vec![4])));
+        }
     }
 
     #[test]
