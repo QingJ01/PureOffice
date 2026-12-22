@@ -33,6 +33,25 @@ mod tests {
     use gpui::{Focusable as _, TestAppContext};
     use pureoffice_sheet::calcmode::CalcMode;
 
+    /// A formula typed in manual mode shows its result, and the file saves.
+    #[gpui::test]
+    fn a_formula_typed_in_manual_mode_is_calculated(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind_keys); cx.update(super::super::bind_keys);
+        let mut wb = pureoffice_sheet::Workbook::new("calc");
+        wb.model.set_user_input(0, 1, 1, "4").unwrap();
+        wb.set_calc_mode(CalcMode::Manual);
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "calc".into(), window, cx));
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(700.)));
+        cx.update(|window, app| view.update(app, |v, cx| { v.wb.select((2, 1), (2, 1)); window.focus(&v.field.focus_handle(cx)); }));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_input("=A1+1");
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |v, _| {
+            assert_eq!(v.wb.model.get_formatted_cell_value(0, 2, 1).unwrap(), "5");
+            assert!(v.wb.save(pureoffice_opc::FileKind::Xlsx).is_ok());
+        });
+    }
+
     #[gpui::test]
     fn manual_mode_waits_for_f9_and_undoes(cx: &mut TestAppContext) {
         cx.update(crate::input::bind_keys); cx.update(super::super::bind_keys);

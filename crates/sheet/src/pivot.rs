@@ -678,7 +678,7 @@ fn write_at(wb:&mut Workbook,sheet:u32,rows:&[Vec<Value>],old:(usize,usize),orig
             let input = match value { Value::String(s) => format!("'{s}"), Value::Null => String::new(), _ => value.to_string() };
             wb.model.set_user_input(sheet, r as i32+origin.0, c as i32+origin.1, &input).map_err(Error::Corrupt)?;
         } } Ok(())
-    })(); wb.model.resume_evaluation(); wb.model.evaluate(); result
+    })(); wb.auto_evaluate(); result
 }
 
 pub fn read(pkg: &Package,model:&UserModel<'_>) -> Vec<Pivot> {

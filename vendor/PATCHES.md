@@ -18,6 +18,20 @@
 
 `src/model.rs` 增加公开的 `Model::evaluate_sheet(sheet)`，`src/user_model/common.rs` 增加同名转发：先整体求值，再把其他工作表的 `sheet_data` 换回求值前的副本，只有指定工作表显示新结果。表格「手动计算」模式下的「计算工作表」（Shift+F9）用它。与 Excel 的差别：被计算的工作表引用其他表时用的是这些表的新结果，而不是它们屏幕上未更新的旧值。测试：`src/test/test_evaluate_sheet.rs`，以及 `crates/sheet/src/calcmode.rs` 的手动计算测试。
 
+## IronCalc 手动计算保留结果
+
+`src/evaluation.rs` 增加公开的 `Model::evaluate_pending()` 和 `Model::has_pending_formulas()`，`src/user_model/common.rs` 增加同名转发：只计算还没有结果的公式（暂停计算时输入的），它们读取其他公式当前显示的结果；已有结果的公式保持原样，HYPERLINK 公式的链接和条件格式按显示的结果重新得出。上游在暂停期间输入的公式显示 `#ERROR!`，此时导出 xlsx 会直接 panic。
+
+- `Model::from_workbook` 计算条件格式前先把已有结果的公式记为已计算（`keep_results`），上游会顺带重算规则涉及的单元格。
+- `Evaluation` 增加 `paused`，由 `pause_evaluation` / `resume_evaluation` 设置：暂停时，新建、重命名、移动工作表和改定义名称（`src/new_empty.rs` 的 `reset_parsed_structures`）不再整体求值；删除工作表仍整体求值，让引用它的公式显示 `#REF!`。
+- `src/user_model/autofill.rs` 的填充改用 `evaluate_if_not_paused`。
+
+`crates/sheet/src/calcmode.rs` 用它实现「手动计算」：打开文件、撤销和输入公式都保留尚未更新的旧结果。测试：`src/test/user_model/test_evaluate_pending.rs`，以及 `crates/sheet/src/calcmode.rs` 的手动计算测试。
+
+## IronCalc 粘贴文字的大小
+
+`src/user_model/clipboard.rs` 把 `paste_csv_string` 的解析移到 `csv_records`，并公开 `csv_size(csv)`：返回粘贴会写入的行数和列数。受保护的工作表用它在写入前检查整个目标区域（`crates/sheet/src/lib.rs` 的 `Workbook::paste`）。测试：`test_evaluate_pending.rs` 的 `csv_size_is_what_a_paste_writes`，以及 `crates/sheet/src/protection.rs` 的测试。
+
 ## IronCalc 表格同步
 
 `src/expressions/parser/mod.rs` 增加 `Parser::set_tables`，`src/model.rs` 增加公开的 `Model::set_tables(tables)`，`src/user_model/common.rs` 增加 `get_tables` 和 `set_tables` 转发：替换 `workbook.tables` 并交给解析器。上游的解析器只在创建时拿一份表格列表，表格「套用表格格式」新建、调整大小、自动扩展、改标题名或删除表后，`Table1[列]` 仍按旧的列表解析（新表直接报错）。`crates/sheet/src/tables.rs` 的 `sync_calc_tables` 在每次表结构变化后调用它。`crates/sheet/src/tables.rs` 的测试是 `structured_references_follow_new_grown_and_removed_tables` 和 `structured_references_survive_structure_edits_copies_and_files`，引擎侧是 `src/test/test_set_tables.rs`。

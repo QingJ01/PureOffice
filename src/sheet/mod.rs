@@ -450,6 +450,8 @@ impl SheetView {
 
     pub fn changed(&mut self, cx: &mut Context<Self>) {
         self.x.arrows.clear();
+        // Manual calculation: whatever the command entered has its result.
+        self.wb.sync_calc();
         // 模拟运算表 follow their inputs (IronCalc can't evaluate TABLE()).
         if self.wb.has_data_tables() && self.wb.data_tables_auto() && let Err(e) = self.wb.refresh_data_tables() { self.note = Some(errors::data_table(&e)); }
         if !self.history.record(&self.wb) {
@@ -800,8 +802,15 @@ impl SheetView {
                 self.wb.auto_evaluate();
                 self.changed(cx);
             }
-            Err(e) => self.note = Some(e.into()),
+            Err(e) => self.paste_failed(e, cx),
         }
+    }
+
+    /// Why nothing was pasted.
+    fn paste_failed(&mut self, e: String, cx: &mut Context<Self>) {
+        if e == pureoffice_sheet::protection::LOCKED { self.refuse(Guard::Locked, cx); return }
+        self.note = Some(e.into());
+        cx.notify();
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
@@ -995,7 +1004,7 @@ impl SheetView {
                 self.wb.auto_evaluate();
                 self.changed(cx)
             }
-            Err(e) => self.note = Some(e.into()),
+            Err(e) => self.paste_failed(e, cx),
         }
     }
 

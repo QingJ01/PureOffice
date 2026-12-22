@@ -46,6 +46,29 @@ pub struct Clipboard {
     pub(crate) range: (i32, i32, i32, i32),
 }
 
+/// The rows of a tab separated text and the width of the widest.
+fn csv_records(csv: &str) -> (Vec<Vec<String>>, i32) {
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut max_width: i32 = 0;
+    let csv_reader = Cursor::new(csv);
+    let mut reader = ReaderBuilder::new()
+        .delimiter(b'\t')
+        .has_headers(false)
+        .from_reader(csv_reader);
+    for r in reader.records().flatten() {
+        let row_data: Vec<String> = r.iter().map(|v| v.to_string()).collect();
+        max_width = max_width.max(row_data.len() as i32);
+        records.push(row_data);
+    }
+    (records, max_width)
+}
+
+/// pureoffice: the rows and columns `UserModel::paste_csv_string` writes.
+pub fn csv_size(csv: &str) -> (i32, i32) {
+    let (records, width) = csv_records(csv);
+    (records.len() as i32, width)
+}
+
 impl<'a> UserModel<'a> {
     // Applies the merge containment rule to a paste into `target_area`
     // (whose top-left cell is the paste anchor). The paste footprint is the
@@ -689,18 +712,7 @@ impl<'a> UserModel<'a> {
         let sheet = area.sheet;
 
         // First pass: parse all records so we know the full extent before touching any cells.
-        let mut records: Vec<Vec<String>> = Vec::new();
-        let mut max_width: i32 = 0;
-        let csv_reader = Cursor::new(csv);
-        let mut reader = ReaderBuilder::new()
-            .delimiter(b'\t')
-            .has_headers(false)
-            .from_reader(csv_reader);
-        for r in reader.records().flatten() {
-            let row_data: Vec<String> = r.iter().map(|v| v.to_string()).collect();
-            max_width = max_width.max(row_data.len() as i32);
-            records.push(row_data);
-        }
+        let (records, max_width) = csv_records(csv);
         if records.is_empty() {
             return Ok(());
         }

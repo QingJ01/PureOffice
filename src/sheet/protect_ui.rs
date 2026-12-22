@@ -340,6 +340,24 @@ mod tests {
     }
 
     #[gpui::test]
+    fn pasting_past_the_unlocked_cells_says_why_not(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind_keys); cx.update(super::super::bind_keys);
+        let mut wb = Workbook::new("paste");
+        wb.fill(0, &[vec!["free".into(), "keep".into()], vec!["1".into(), "2".into()]]).unwrap();
+        wb.set_cell_lock(0, (1, 1, 1, 1), CellLock { locked: false, hidden: false });
+        wb.protect_sheet(0, "", pureoffice_sheet::protection::SheetProtection::new("").protected);
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "paste".into(), window, cx));
+        view.update(cx, |v, cx| {
+            v.wb.select((2, 1), (2, 2));
+            v.clip = v.wb.copy().map(|c| (c, false));
+            v.select((1, 1), (1, 1), cx);
+            v.paste_part(true, false, false, cx);
+            assert!(v.note.as_ref().is_some_and(|n| *n != pureoffice_sheet::protection::LOCKED));
+            assert_eq!([1, 2].map(|c| v.wb.model.get_cell_content(0, 1, c).unwrap()), ["free", "keep"]);
+        });
+    }
+
+    #[gpui::test]
     fn a_sheet_that_allows_formatting_still_keeps_its_locks(cx: &mut TestAppContext) {
         cx.update(crate::input::bind_keys); cx.update(super::super::bind_keys);
         let mut wb = Workbook::new("fmt");

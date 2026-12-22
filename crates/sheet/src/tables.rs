@@ -311,9 +311,12 @@ impl Workbook {
         let all = self.calc_tables(&[]);
         let key = |t: &calc::types::Table| (t.sheet_name.clone(), t.reference.clone(), t.totals_row_count, t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
         let had = self.model.get_tables();
-        if all.len() == had.len() && all.iter().all(|(n, t)| had.get(n).is_some_and(|h| key(h) == key(t))) { return Ok(None) }
+        // Every formula needs a result to be written.
+        let pending = self.model.has_pending_formulas();
+        if !pending && all.len() == had.len() && all.iter().all(|(n, t)| had.get(n).is_some_and(|h| key(h) == key(t))) { return Ok(None) }
         let mut m = calc::UserModel::from_bytes(&self.model.to_bytes(), crate::LANG)?;
         m.set_tables(all);
+        if pending { m.evaluate_pending(); }
         Ok(Some(m))
     }
 
@@ -337,6 +340,19 @@ impl Workbook {
         all
     }
 
+    /// Whether a table other than `own`, or a merged cell, has any of the
+    /// cells of `rect`.
+    fn taken(&self, sheet: u32, own: Option<usize>, rect: Rect) -> bool {
+        let name = self.sheet_name(sheet);
+        self.x.tables.iter().enumerate().any(|(i, t)| own != Some(i) && Some(&t.sheet) == name.as_ref() && overlaps(t.range, rect))
+            || self.model.get_merged_cells(sheet).unwrap_or_default().iter().any(|m| overlaps((m.row, m.column, m.last_row(), m.last_column()), rect))
+    }
+
+    /// Whether table `own` (or a new one) can write over row `r` under `cols`.
+    fn row_free(&self, sheet: u32, own: Option<usize>, r: i32, (c1, c2): (i32, i32)) -> bool {
+        !self.taken(sheet, own, (r, c1, r, c2)) && (c1..=c2).all(|c| self.model.get_cell_content(sheet, r, c).unwrap_or_default().is_empty())
+    }
+
     /// 套用表格格式 / 插入表格: `range` becomes a table. Without a header
     /// row one is added above (`col` names it: "列1" …).
     pub fn create_table(&mut self, sheet: u32, range: Rect, header: bool, style: &str, prefix: &str, col: &str) -> Result<usize, String> {
@@ -346,11 +362,14 @@ impl Workbook {
         if self.x.tables.iter().any(|t| t.sheet == name && overlaps(t.range, range)) { return Err("表不能与其他表重叠 / Tables can't overlap".into()) }
         if self.model.get_merged_cells(sheet).unwrap_or_default().iter().any(|m| overlaps((m.row, m.column, m.last_row(), m.last_column()), range)) { return Err("表中不能有合并单元格 / A table can't contain merged cells".into()) }
         if !header {
-            let free = r1 > 1 && (c1..=c2).all(|c| self.model.get_cell_content(sheet, r1 - 1, c).unwrap_or_default().is_empty());
-            if free { r1 -= 1; } else { self.insert_rows_at(sheet, r1, 1)?; r2 += 1; }
+            if r1 > 1 && self.row_free(sheet, None, r1 - 1, (c1, c2)) { r1 -= 1; } else { self.insert_rows_at(sheet, r1, 1)?; r2 += 1; }
             for (i, c) in (c1..=c2).enumerate() { self.model.set_user_input(sheet, r1, c, &format!("{col}{}", i + 1))?; }
         }
-        if r2 == r1 { r2 += 1; }
+        if r2 == r1 {
+            // A header alone gets a data row: the one below, when no other table has it.
+            if self.taken(sheet, None, (r2 + 1, c1, r2 + 1, c2)) { self.insert_rows_at(sheet, r2 + 1, 1)?; }
+            r2 += 1;
+        }
         // A sheet filter over the same cells gives way to the table's own.
         if self.filters.get(&name).is_some_and(|f| overlaps(f.range, (r1, c1, r2, c2))) { self.filters.remove(&name); }
         let names = self.table_names();
@@ -381,7 +400,7 @@ impl Workbook {
                 let (r1, c1, r2, c2) = t.range;
                 if on {
                     let below = r2 + 1;
-                    if (c1..=c2).any(|c| !self.model.get_cell_content(sheet, below, c).unwrap_or_default().is_empty()) { self.insert_rows_at(sheet, below, 1)?; }
+                    if !self.row_free(sheet, Some(i), below, (c1, c2)) { self.insert_rows_at(sheet, below, 1)?; }
                     self.model.set_user_input(sheet, below, c1, label)?;
                     if c2 > c1 || !t.header {
                         let n = column_name(c2);
@@ -436,7 +455,7 @@ impl Workbook {
         if moves {
             let filled = |wb: &Self, r: i32| (range.1..=range.3).any(|c| !wb.model.get_cell_content(sheet, r, c).unwrap_or_default().is_empty());
             let at = range.2 + (grows && filled(self, range.2)) as i32;
-            if filled(self, at) { self.insert_rows_at(sheet, at, 1)?; }
+            if !self.row_free(sheet, Some(i), at, (range.1, range.3)) { self.insert_rows_at(sheet, at, 1)?; }
             range.2 = at;
         }
         let mut t = self.x.tables[i].clone();
@@ -628,6 +647,42 @@ mod tests {
     use super::*;
     use pureoffice_opc::FileKind;
     use crate::history::WorkbookHistory;
+
+    /// Rows a table takes beside its own may be blank and still another's.
+    #[test]
+    fn tables_do_not_take_rows_from_their_neighbours() {
+        let table = |wb: &mut Workbook, range, header| wb.create_table(0, range, header, "TableStyleMedium2", "T", "Col").unwrap();
+        let ranges = |wb: &Workbook| wb.x.tables.iter().map(|t| t.range).collect::<Vec<_>>();
+        let cell = |wb: &Workbook, r, c| wb.model.get_cell_content(0, r, c).unwrap();
+        // A1:B3 ends in a blank row; the table made of A4:B5 has no header.
+        let mut wb = Workbook::new("tables");
+        for (r, c, v) in [(1, 1, "a"), (1, 2, "b"), (2, 1, "1"), (4, 1, "x"), (5, 2, "y")] { wb.model.set_user_input(0, r, c, v).unwrap(); }
+        table(&mut wb, (1, 1, 3, 2), true);
+        table(&mut wb, (4, 1, 5, 2), false);
+        assert_eq!(ranges(&wb), [(1, 1, 3, 2), (4, 1, 6, 2)]);
+        assert_eq!([(3, 1), (4, 1), (4, 2), (5, 1), (6, 2)].map(|(r, c)| cell(&wb, r, c)), ["", "Col1", "Col2", "x", "y"]);
+        let back = Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "tables").unwrap();
+        assert_eq!(ranges(&back), ranges(&wb));
+        // A free blank row is used as before, one in a merged cell is not.
+        let mut wb = Workbook::new("tables");
+        for r in [4, 9] { wb.model.set_user_input(0, r, 1, "x").unwrap(); }
+        wb.model.merge_cells(&calc::expressions::types::Area { sheet: 0, row: 7, column: 1, width: 2, height: 2 }).unwrap();
+        table(&mut wb, (9, 1, 10, 2), false);
+        table(&mut wb, (4, 1, 5, 2), false);
+        assert_eq!(ranges(&wb), [(9, 1, 11, 2), (3, 1, 5, 2)]);
+        // A header alone, and a 汇总行, right above a table without headers.
+        let mut wb = Workbook::new("tables");
+        for (r, c, v) in [(1, 1, "a"), (2, 1, "h"), (3, 1, "1")] { wb.model.set_user_input(0, r, c, v).unwrap(); }
+        table(&mut wb, (2, 1, 3, 1), true);
+        table(&mut wb, (1, 1, 1, 1), true);
+        assert_eq!((ranges(&wb), cell(&wb, 3, 1)), (vec![(3, 1, 4, 1), (1, 1, 2, 1)], "h".into()));
+        wb.x.tables[0].header = false;
+        wb.model.set_user_input(0, 3, 1, "").unwrap();
+        wb.set_table_flag(1, TableFlag::Totals, true, "Sum").unwrap();
+        assert_eq!((ranges(&wb), cell(&wb, 3, 1), cell(&wb, 5, 1)), (vec![(4, 1, 5, 1), (1, 1, 3, 1)], "Sum".into(), "1".into()));
+        wb.resize_table(1, (1, 1, 3, 1)).unwrap();
+        assert_eq!(ranges(&wb), [(4, 1, 5, 1), (1, 1, 3, 1)]);
+    }
 
     fn data() -> Workbook {
         let mut wb = Workbook::new("tables");

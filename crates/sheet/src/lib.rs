@@ -163,9 +163,12 @@ impl Workbook {
                 preserve::restore_border_styles(&pkg, &mut wb)?;
                 preserve::restore_cf_styles(&pkg, &mut wb)?;
                 preserve::restore_print_name_unions(&pkg, &mut wb)?;
+                // Manual calculation shows the results it was saved with, but
+                // not those reckoned with 1904 dates.
+                let saved = !date1904 && calcmode::keep_saved(&pkg, &mut wb);
                 let model = calc::Model::from_workbook(wb, LANG).map_err(Error::Corrupt)?;
                 let mut model = UserModel::from_model(model);
-                model.evaluate();
+                if saved { model.pause_evaluation(); model.evaluate_pending(); } else { model.evaluate(); }
                 // Sheet-level <autoFilter>s: IronCalc keeps none, and the
                 // preservation splice only copies the original verbatim, so
                 // the editable copy lives on the Workbook.
@@ -442,7 +445,8 @@ impl Workbook {
     }
 
     /// Paste at the selection: our own clip when `text` is what it put on
-    /// the clipboard, otherwise `text` as tab/comma separated values.
+    /// the clipboard, otherwise `text` as tab/comma separated values. All of
+    /// what it writes over must be unlocked, not only the selected cells.
     pub fn paste(&mut self, clip: Option<&Clip>, text: &str, cut: bool) -> Result<(), String> {
         if let Some(c) = clip.filter(|c| c.csv == text) {
             let data: calc::ClipboardData = serde_json::from_value(c.json["data"].clone()).map_err(|e| e.to_string())?;
@@ -451,6 +455,8 @@ impl Workbook {
             if r.len() == 4 {
                 let target_sheet = self.model.get_selected_sheet();
                 let (_, anchor_row, anchor_column) = self.model.get_selected_cell();
+                let target = (anchor_row, anchor_column, anchor_row + r[2] - r[0], anchor_column + r[3] - r[1]);
+                if !self.range_editable(target_sheet, target) || cut && !self.range_editable(sheet, (r[0], r[1], r[2], r[3])) { return Err(protection::LOCKED.into()) }
                 self.model.paste_from_clipboard(sheet, (r[0], r[1], r[2], r[3]), &data, cut)?;
                 self.dv_paste(target_sheet, sheet, c.dv_range, (anchor_row, anchor_column), &c.validations, cut);
                 return Ok(());
@@ -458,6 +464,8 @@ impl Workbook {
         }
         let (r1, c1, r2, c2) = self.selection();
         let area = calc::expressions::types::Area { sheet: self.model.get_selected_sheet(), row: r1, column: c1, width: c2 - c1 + 1, height: r2 - r1 + 1 };
+        let (h, w) = calc::csv_size(text);
+        if h > 0 && !self.range_editable(area.sheet, (r1, c1, r1 + h - 1, c1 + w - 1)) { return Err(protection::LOCKED.into()) }
         self.model.paste_csv_string(&area, text)
     }
 
@@ -467,7 +475,10 @@ impl Workbook {
     /// `vals` (displayed); `styles` alone writes only the copied styles.
     pub fn paste_part(&mut self, clip: &Clip, rows: Option<&Vec<Vec<String>>>, styles: bool) -> Result<(), String> {
         let sheet = self.model.get_selected_sheet();
-        let (ar, ac, _, _) = self.selection();
+        let (ar, ac, ar2, ac2) = self.selection();
+        // Styles fill a larger selection too.
+        let (br, bc) = (ar + clip.range.2 - clip.range.0, ac + clip.range.3 - clip.range.1);
+        if !self.range_editable(sheet, if styles { (ar, ac, br.max(ar2), bc.max(ac2)) } else { (ar, ac, br, bc) }) { return Err(protection::LOCKED.into()) }
         if let Some(rows) = rows {
             let (dr, dc) = (ar - clip.range.0, ac - clip.range.1);
             let rows: Vec<Vec<String>> = if dr == 0 && dc == 0 {
@@ -729,12 +740,12 @@ impl Workbook {
         let rule=if let Some(operator)=edit.operator {calc::cf_types::CfRuleInput::CellIs {operator,formula:edit.formula,formula2:edit.formula2,format:edit.format,stop_if_true:edit.stop_if_true}} else {calc::cf_types::CfRuleInput::Formula {formula:edit.formula,format:edit.format,stop_if_true:edit.stop_if_true}};
         let rule=self.validate_cf_input(rule,sheet)?;
         let mut check=UserModel::from_bytes(&self.model.to_bytes(),LANG)?;check.update_conditional_formatting(sheet,index as u32,range,rule.clone())?;
-        self.model.update_conditional_formatting(sheet,index as u32,range,rule)?;self.model.evaluate();Ok(())
+        self.model.update_conditional_formatting(sheet,index as u32,range,rule)?;self.auto_evaluate();Ok(())
     }
 
-    pub fn cf_delete(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.delete_conditional_formatting(sheet,index as u32)?;self.model.evaluate();Ok(())}
-    pub fn cf_move_up(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.raise_conditional_formatting_priority(sheet,index as u32)?;self.model.evaluate();Ok(())}
-    pub fn cf_move_down(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.lower_conditional_formatting_priority(sheet,index as u32)?;self.model.evaluate();Ok(())}
+    pub fn cf_delete(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.delete_conditional_formatting(sheet,index as u32)?;self.auto_evaluate();Ok(())}
+    pub fn cf_move_up(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.raise_conditional_formatting_priority(sheet,index as u32)?;self.auto_evaluate();Ok(())}
+    pub fn cf_move_down(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.lower_conditional_formatting_priority(sheet,index as u32)?;self.auto_evaluate();Ok(())}
 
     /// Delete every CF rule of `sheet` whose range touches the selection.
     pub fn cf_clear(&mut self) -> usize {
@@ -753,7 +764,7 @@ impl Workbook {
             let _ = self.model.delete_conditional_formatting(sheet, *i);
         }
         if !done.is_empty() {
-            self.model.evaluate();
+            self.auto_evaluate();
         }
         done.len()
     }

@@ -549,6 +549,47 @@ mod tests {
         w.model.update_range_style(&w.area(), "font.b", "true").unwrap();
     }
 
+    /// A paste is as large as what was copied, whatever is selected.
+    #[test]
+    fn a_paste_reaching_locked_cells_is_refused_whole() {
+        let mut w = Workbook::new("paste");
+        for (r, c, v) in [(1, 1, "keep"), (1, 2, "=2*3"), (5, 1, "p"), (5, 2, "q")] { w.model.set_user_input(0, r, c, v).unwrap(); }
+        w.model.evaluate();
+        for free in [(1, 1, 1, 1), (3, 1, 6, 2)] { w.set_cell_lock(0, free, CellLock { locked: false, hidden: false }); }
+        w.protect_sheet(0, "", SheetProtection::new("").protected);
+        w.select((5, 1), (5, 2));
+        let clip = w.copy().unwrap();
+        let cells = |w: &Workbook, r: i32| [1, 2].map(|c| w.model.get_cell_content(0, r, c).unwrap());
+        let locked = Err(LOCKED.to_string());
+        w.select((1, 1), (1, 1));
+        assert_eq!(w.paste(Some(&clip), &clip.csv, false), locked);
+        assert_eq!(w.paste(Some(&clip), &clip.csv, true), locked);
+        assert_eq!(w.paste(None, "x\ty", false), locked);
+        assert_eq!(w.paste(None, "x\ny", false), locked);
+        assert_eq!(w.paste_part(&clip, Some(&clip.vals), false), locked);
+        assert_eq!(w.paste_part(&clip, Some(&clip.text), true), locked);
+        assert_eq!(w.paste_part(&clip, None, true), locked);
+        assert_eq!((cells(&w, 1), cells(&w, 5)), (["keep".into(), "=2*3".into()], ["p".into(), "q".into()]));
+        // What fits the unlocked cells goes in.
+        assert_eq!(w.paste(None, "x", false), Ok(()));
+        w.select((3, 1), (3, 1));
+        assert_eq!(w.paste(Some(&clip), &clip.csv, true), Ok(()));
+        assert_eq!((cells(&w, 1), cells(&w, 3), cells(&w, 5)), (["x".into(), "=2*3".into()], ["p".into(), "q".into()], [String::new(), String::new()]));
+        assert_eq!(w.paste_part(&clip, Some(&clip.vals), true), Ok(()));
+        assert_eq!(w.paste(None, "1\t2\n3\t4", false), Ok(()));
+        assert_eq!((cells(&w, 3), cells(&w, 4)), (["1".into(), "2".into()], ["3".into(), "4".into()]));
+        // Cut before its cells were locked: they stay.
+        w.select((4, 1), (4, 2));
+        let clip = w.copy().unwrap();
+        w.unprotect_sheet(0, "");
+        w.set_cell_lock(0, (4, 1, 4, 2), CellLock { locked: true, hidden: false });
+        w.protect_sheet(0, "", SheetProtection::new("").protected);
+        w.select((5, 1), (5, 1));
+        assert_eq!(w.paste(Some(&clip), &clip.csv, true), locked);
+        assert_eq!(w.paste(Some(&clip), &clip.csv, false), Ok(()));
+        assert_eq!((cells(&w, 4), cells(&w, 5)), (["3".into(), "4".into()], ["3".into(), "4".into()]));
+    }
+
     #[test]
     fn locks_protection_and_passwords_round_trip() {
         let mut w = Workbook::new("prot");

@@ -1,8 +1,10 @@
 //! 计算选项: 自动 / 除模拟运算表外自动 / 手动 (`<calcPr calcMode>`), with
 //! 开始计算 (F9) and 计算工作表 (Shift+F9). Manual mode pauses IronCalc's
-//! evaluation; edits then keep the old results until a recalculation.
+//! evaluation; edits then keep the old results until a recalculation, a file
+//! too, and only a formula just entered is calculated, from those results.
 
-use crate::Workbook;
+use crate::{Workbook, calc};
+use calc::types::{Cell, FormulaValue};
 use pureoffice_opc::xml::{esc, parse};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,6 +22,31 @@ pub(crate) fn read(pkg: &pureoffice_opc::Package, x: &mut crate::ext::Ext) {
     // Cached results are ours after a save, so no forced full calculation is kept.
     let extra = pr.attrs.iter().filter(|(k, _)| !matches!(k.as_str(), "calcMode" | "fullCalcOnLoad")).cloned().collect();
     x.book.calc = CalcPr { mode, extra };
+}
+
+/// Whether the workbook opens with the results it was saved with: calculation
+/// is manual and the file asks for no full calculation. Formulas saved without
+/// a result (other programs leave them out) are marked to be calculated.
+pub(crate) fn keep_saved(pkg: &pureoffice_opc::Package, wb: &mut calc::types::Workbook) -> bool {
+    let Some(main) = pkg.main_part() else { return false };
+    let Some(root) = pkg.text(&main).and_then(|t| parse(&t)) else { return false };
+    let Some(pr) = root.child("calcPr") else { return false };
+    if pr.attr("calcMode") != Some("manual") || matches!(pr.attr("fullCalcOnLoad"), Some("1" | "true")) { return false }
+    for (name, part) in crate::preserve::sheet_parts(pkg, &main) {
+        let Some(ws) = wb.worksheets.iter_mut().find(|w| w.name == name) else { continue };
+        let Some(root) = pkg.text(&part).and_then(|t| parse(&t)) else { continue };
+        let mut row = 0;
+        for line in root.child("sheetData").iter().flat_map(|d| &d.children) {
+            row = line.attr("r").and_then(|r| r.parse().ok()).unwrap_or(row + 1);
+            let mut col = 0;
+            for cell in &line.children {
+                (row, col) = cell.attr("r").and_then(crate::autofilter::cell_ref).unwrap_or((row, col + 1));
+                if cell.child("f").is_none() || cell.child("v").is_some() { continue }
+                if let Some(Cell::CellFormula { v, .. } | Cell::ArrayFormula { v, .. }) = ws.sheet_data.cell_mut(row, col) { *v = FormulaValue::Unevaluated; }
+            }
+        }
+    }
+    true
 }
 
 pub(crate) fn apply(pkg: &mut pureoffice_opc::Package, wb: &Workbook) {
@@ -46,11 +73,14 @@ impl Workbook {
     }
 
     /// IronCalc's own evaluation follows the mode (after opening or undo).
+    /// Manual calculation still gives a formula just entered its result.
     pub fn sync_calc(&mut self) {
-        if self.calc_mode() == CalcMode::Manual { self.model.pause_evaluation() } else { self.model.resume_evaluation() }
+        if self.calc_mode() != CalcMode::Manual { return self.model.resume_evaluation() }
+        self.model.pause_evaluation();
+        self.model.evaluate_pending();
     }
 
-    /// After an edit: evaluates unless calculation is manual.
+    /// After an edit: evaluates, all of it unless calculation is manual.
     pub fn auto_evaluate(&mut self) {
         self.sync_calc();
         if self.calc_mode() != CalcMode::Manual { self.model.evaluate(); }
@@ -131,6 +161,68 @@ mod tests {
         let mut r = pureoffice_opc::compatibility::Report::default();
         crate::ext::compat(&other, FileKind::Ods, &mut r);
         assert!(r.issues.iter().any(|i| i.code == "sheet.calc-mode"));
+    }
+
+    /// Saved before F9, a manual workbook opens with the results it showed.
+    #[test]
+    fn results_waiting_for_f9_round_trip() {
+        let mut wb = Workbook::new("calc");
+        for (r, c, v) in [(1, 1, "1"), (1, 2, "=A1*10"), (1, 3, "=B1&\"\"")] { wb.model.set_user_input(0, r, c, v).unwrap(); }
+        wb.select((1, 2), (1, 2));
+        wb.cf_add(calc::cf_types::CfRuleInput::CellIs { operator: calc::cf_types::ValueOperator::GreaterThan, formula: "40".into(), formula2: None, format: crate::fill_style(Some("#FFC7CE"), None), stop_if_true: false }).unwrap();
+        wb.set_calc_mode(CalcMode::Manual);
+        wb.model.set_user_input(0, 1, 1, "5").unwrap();
+        // A formula entered meanwhile is calculated from what is shown.
+        wb.model.set_user_input(0, 2, 1, "=B1+1").unwrap();
+        assert!(Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "calc").is_ok_and(|b| shown(&b, 0, 2, 1) == "11"), "saved straight after typing");
+        wb.auto_evaluate();
+        let all = |wb: &Workbook| [(1, 1), (1, 2), (1, 3), (2, 1)].map(|(r, c)| shown(wb, 0, r, c));
+        let tinted = |wb: &Workbook| wb.model.get_extended_cell_style(0, 1, 2).unwrap().style.fill.color != calc::types::Color::None;
+        assert_eq!(all(&wb), ["5", "10", "10", "11"]);
+        let bytes = wb.save(FileKind::Xlsx).unwrap();
+        let mut back = Workbook::open(&bytes, FileKind::Xlsx, "calc").unwrap();
+        assert_eq!((all(&back), back.calc_mode(), tinted(&back)), (all(&wb), CalcMode::Manual, false));
+        // Undo, other changes and another save leave them alone too.
+        let mut h = crate::history::WorkbookHistory::new(&back);
+        back.model.set_user_input(0, 1, 1, "6").unwrap();
+        back.auto_evaluate();
+        h.record(&back);
+        assert!(h.undo(&mut back).unwrap());
+        assert_eq!((all(&back), tinted(&back)), (all(&wb), false));
+        assert_eq!(back.save(FileKind::Xlsx).map(|b| all(&Workbook::open(&b, FileKind::Xlsx, "calc").unwrap())).unwrap(), all(&wb));
+        back.cf_delete(0, 0).unwrap();
+        assert_eq!(all(&back), all(&wb), "removing a rule is no F9");
+        back.recalc().unwrap();
+        assert_eq!(all(&back), ["5", "50", "50", "51"]);
+        // A file that asks for a full calculation gets it.
+        let mut pkg = Package::read(&bytes).unwrap();
+        let book = pkg.text("xl/workbook.xml").unwrap();
+        pkg.put("xl/workbook.xml", book.replace("<calcPr calcMode=\"manual\"/>", "<calcPr calcMode=\"manual\" fullCalcOnLoad=\"1\"/>"), None);
+        let full = Workbook::open(&pkg.write(), FileKind::Xlsx, "calc").unwrap();
+        assert_eq!((all(&full), full.calc_mode()), (["5", "50", "50", "51"].map(String::from), CalcMode::Manual));
+        // Another program's formula without a result is calculated, the rest is not.
+        let mut pkg = Package::read(&bytes).unwrap();
+        let part = "xl/worksheets/sheet1.xml";
+        let xml = pkg.text(part).unwrap();
+        let (a, b) = xml.split_once("<c r=\"A2\"").unwrap();
+        let (cell, rest) = b.split_once("</c>").unwrap();
+        assert!(cell.contains("<v>11</v>"), "{cell}");
+        pkg.put(part, format!("{a}<c r=\"A2\"{}</c>{rest}", cell.replace("<v>11</v>", "")), None);
+        assert_eq!(all(&Workbook::open(&pkg.write(), FileKind::Xlsx, "calc").unwrap()), all(&wb));
+    }
+
+    #[test]
+    fn creating_a_pivot_keeps_manual_results() {
+        let mut wb = Workbook::new("calc");
+        wb.fill(0, &[vec!["Region".into(), "Sales".into()], vec!["East".into(), "10".into()]]).unwrap();
+        for (c, v) in [(5, "1"), (6, "=E1*10")] { wb.model.set_user_input(0, 1, c, v).unwrap(); }
+        wb.set_calc_mode(CalcMode::Manual);
+        wb.model.set_user_input(0, 1, 5, "5").unwrap();
+        let spec = crate::pivot::PivotSpec { source: wb.sheet_name(0).unwrap(), range: (1, 1, 2, 2), rows:vec![0],columns:vec![],values:vec![crate::pivot::PivotValue { field:1,aggregate:crate::pivot::Aggregate::Sum }],filters:vec![],date_group:None,numeric_group:None, manual_groups:vec![],target: String::new() };
+        wb.create_pivot(spec).unwrap();
+        assert_eq!(shown(&wb, 0, 1, 6), "10");
+        wb.model.set_user_input(0, 1, 5, "7").unwrap();
+        assert_eq!(shown(&wb, 0, 1, 6), "10", "calculation is still manual");
     }
 
     #[test]

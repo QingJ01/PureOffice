@@ -2033,6 +2033,8 @@ impl<'a> Model<'a> {
 
         model.parse_formulas();
         model.parse_defined_names();
+        // pureoffice: the rules read the results the workbook came with.
+        model.keep_results();
         model.evaluate_conditional_formatting();
 
         Ok(model)

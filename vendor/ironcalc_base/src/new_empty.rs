@@ -181,7 +181,12 @@ impl<'a> Model<'a> {
         self.parse_formulas();
         self.parsed_defined_names = HashMap::new();
         self.parse_defined_names();
-        self.evaluate();
+        // pureoffice: paused evaluation keeps the results there are.
+        if self.evaluation.paused {
+            self.evaluate_pending();
+        } else {
+            self.evaluate();
+        }
     }
 
     /// Gets the base name for new sheets
@@ -525,6 +530,10 @@ impl<'a> Model<'a> {
         };
         self.workbook.worksheets.remove(sheet_index as usize);
         self.reset_parsed_structures();
+        // pureoffice: formulas that read the sheet show so, paused or not.
+        if self.evaluation.paused {
+            self.evaluate();
+        }
         Ok(())
     }
 

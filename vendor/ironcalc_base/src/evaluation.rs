@@ -47,7 +47,7 @@ use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::token::Error;
 use crate::expressions::types::CellReferenceIndex;
 use crate::model::Model;
-use crate::types::{ArrayKind, Cell, Worksheet};
+use crate::types::{ArrayKind, Cell, FormulaValue, Worksheet};
 
 /// The hasher of the maps the evaluation keeps about positions. Their keys are
 /// three small integers and every formula looks several of them up, which
@@ -421,6 +421,9 @@ pub(crate) struct Evaluation {
     /// restart, the cells stay on `stack`, still `Evaluating`, to be run again
     /// from the top once the recursion has unwound.
     pub(crate) unwinding: bool,
+    /// pureoffice: evaluation is paused. What evaluates on its own, such as a
+    /// new or renamed sheet, then keeps the results there are.
+    pub(crate) paused: bool,
 }
 
 /// How deep the recursion may go when nobody has said otherwise, in formulas
@@ -471,6 +474,7 @@ impl Default for Evaluation {
             max_stack: DEFAULT_MAX_STACK,
             stack_base: 0,
             unwinding: false,
+            paused: false,
         }
     }
 }
@@ -530,6 +534,93 @@ impl<'a> Model<'a> {
             self.restore_dynamic_spills(&spills_before);
         }
         self.evaluation.restarts_in_last_evaluation = log.restarts;
+        self.evaluate_conditional_formatting();
+    }
+
+    /// pureoffice: starts over with every formula that has a result counted as
+    /// calculated: reading it gives that result and does not run it. Returns the
+    /// formulas without one, entered while evaluation was paused.
+    pub(crate) fn keep_results(&mut self) -> Vec<CellReferenceIndex> {
+        let mut pending = Vec::new();
+        let mut cells = HashMap::default();
+        for (sheet, worksheet) in self.sheets_with_formulas() {
+            for (row, column, cell) in worksheet.sheet_data.cells() {
+                let (Cell::CellFormula { v, .. } | Cell::ArrayFormula { v, .. }) = &*cell else {
+                    continue;
+                };
+                let position = CellReferenceIndex { sheet, row, column };
+                if matches!(v, FormulaValue::Unevaluated) {
+                    pending.push(position);
+                } else {
+                    cells.insert(key(position), CellState::Evaluated);
+                }
+            }
+        }
+        let old = std::mem::take(&mut self.evaluation);
+        self.evaluation = Evaluation {
+            cells,
+            anchor_order: old.anchor_order,
+            max_depth: old.max_depth,
+            max_stack: old.max_stack,
+            paused: old.paused,
+            ..Evaluation::default()
+        };
+        pending
+    }
+
+    /// pureoffice: whether a formula was entered while evaluation was paused
+    /// and has no result yet. Such a workbook cannot be exported.
+    pub fn has_pending_formulas(&self) -> bool {
+        self.sheets_with_formulas().any(|(_, worksheet)| {
+            worksheet.sheet_data.cells().any(|(_, _, cell)| {
+                matches!(
+                    &*cell,
+                    Cell::CellFormula {
+                        v: FormulaValue::Unevaluated,
+                        ..
+                    } | Cell::ArrayFormula {
+                        v: FormulaValue::Unevaluated,
+                        ..
+                    }
+                )
+            })
+        })
+    }
+
+    /// pureoffice: manual calculation. Only formulas without a result are
+    /// evaluated, from the results the others hold, however old; those stay as
+    /// they are. The links of HYPERLINK formulas and conditional formatting
+    /// follow the results shown.
+    pub fn evaluate_pending(&mut self) {
+        let pending = self.keep_results();
+        self.links.clear();
+        self.clear_variable_stack();
+        self.clear_lambdas();
+        for cell in pending {
+            self.evaluate_cell(cell);
+        }
+        // HYPERLINK attaches its link as it runs: the formulas that keep their
+        // result run for that alone, and nothing is stored.
+        let mut linking = Vec::new();
+        for (sheet, worksheet) in self.sheets_with_formulas() {
+            let formulas = &worksheet.shared_formulas;
+            if !formulas.iter().any(|f| f.contains("HYPERLINK(")) {
+                continue;
+            }
+            for (row, column, cell) in worksheet.sheet_data.cells() {
+                if let Some(cell) = FormulaCell::of(&cell) {
+                    let position = CellReferenceIndex { sheet, row, column };
+                    if formulas[cell.f as usize].contains("HYPERLINK(")
+                        && !self.links.contains_key(&key(position))
+                    {
+                        linking.push((position, cell.f));
+                    }
+                }
+            }
+        }
+        for (position, formula) in linking {
+            self.compute_formula(position, formula);
+        }
         self.evaluate_conditional_formatting();
     }
 

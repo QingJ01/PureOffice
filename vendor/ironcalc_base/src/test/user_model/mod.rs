@@ -15,6 +15,7 @@ mod test_delete_row_column_formatting;
 mod test_diff_queue;
 mod test_duplicate_sheet;
 mod test_dynamic_arrays;
+mod test_evaluate_pending;
 mod test_evaluation;
 mod test_fn_formulatext;
 mod test_general;
