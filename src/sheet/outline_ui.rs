@@ -132,7 +132,7 @@ impl SheetView {
         let sheet = self.sheet();
         match self.wb.subtotal(sheet, range, &spec) {
             Ok((r1, c1, r2, c2)) => { self.wb.select((r1, c1), (r2, c2)); self.close_dlg(window, cx); self.changed(cx); }
-            Err(e) => { if let Some(Dlg::X(XDialog::Subtotal(d))) = &mut self.dlg { d.error = Some(e.into()); } cx.notify(); }
+            Err(e) => { if let Some(Dlg::X(XDialog::Subtotal(d))) = &mut self.dlg { d.error = Some(super::errors::engine(&e)); } cx.notify(); }
         }
     }
 

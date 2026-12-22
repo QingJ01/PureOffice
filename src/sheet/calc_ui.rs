@@ -14,7 +14,7 @@ impl SheetView {
     /// F9: every formula and 模拟运算表.
     pub fn recalc(&mut self, cx: &mut Context<Self>) {
         self.commit(cx);
-        if let Err(e) = self.wb.recalc() { self.note = Some(e.into()); }
+        if let Err(e) = self.wb.recalc() { self.note = Some(super::errors::data_table(&e)); }
         self.changed(cx);
     }
 
@@ -22,7 +22,7 @@ impl SheetView {
     pub fn recalc_sheet(&mut self, cx: &mut Context<Self>) {
         self.commit(cx);
         let s = self.sheet();
-        if let Err(e) = self.wb.recalc_sheet(s) { self.note = Some(e.into()); }
+        if let Err(e) = self.wb.recalc_sheet(s) { self.note = Some(super::errors::data_table(&e)); }
         self.changed(cx);
     }
 }

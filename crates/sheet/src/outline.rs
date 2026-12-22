@@ -430,6 +430,10 @@ impl Workbook {
     /// run of equal 分类字段 values, a grand total, and the groups. Returns
     /// the grown range.
     pub fn subtotal(&mut self, sheet: u32, range: Rect, spec: &Subtotal) -> Result<Rect, String> {
+        self.all_or_nothing(|wb| wb.add_subtotals(sheet, range, spec))
+    }
+
+    fn add_subtotals(&mut self, sheet: u32, range: Rect, spec: &Subtotal) -> Result<Rect, String> {
         // Everything is checked before old subtotals go: a refused request changes nothing.
         let (r1, c1, r2, c2) = range;
         if r2 <= r1 { return Err("需要标题行和至少一行数据 / Needs a header row and at least one data row".into()) }
@@ -752,6 +756,21 @@ mod tests {
         wb.model.evaluate();
         assert!(wb.remove_subtotals(0, (1, 1, 7, 3)).is_err(), "no subtotals here");
         assert_eq!(wb.model.get_formatted_cell_value(0, 3, 1).unwrap(), "东");
+    }
+
+    /// A total that would land under a merged cell: no row of the ones
+    /// already put in stays.
+    #[test]
+    fn a_refused_subtotal_changes_nothing() {
+        let mut wb = Workbook::new("merged");
+        for (r, row) in [["地区", "金额"], ["东", "1"], ["西", ""], ["北", "3"]].iter().enumerate() { for (c, v) in row.iter().enumerate() { wb.model.set_user_input(0, r as i32 + 1, c as i32 + 1, v).unwrap(); } }
+        wb.model.merge_cells(&crate::calc::expressions::types::Area { sheet: 0, row: 2, column: 2, width: 1, height: 2 }).unwrap();
+        wb.select((1, 1), (4, 2));
+        let all = |wb: &Workbook| ((1..=9).flat_map(|r| (1..=2).map(move |c| wb.model.get_cell_content(0, r, c).unwrap())).collect::<Vec<_>>(), wb.selection(), wb.outline(0).rows);
+        let before = all(&wb);
+        let spec = Subtotal { by: 1, func: 9, cols: vec![2], replace: true, label: "汇总".into(), grand: "总计".into() };
+        assert!(wb.subtotal(0, (1, 1, 4, 2), &spec).unwrap_err().contains("merged cell"));
+        assert_eq!(all(&wb), before);
     }
 
     #[test]

@@ -118,6 +118,18 @@ fn in_array(ws: &Worksheet, r: i32, c: i32, cse: bool) -> bool {
 }
 
 impl Workbook {
+    /// Refuses unless the engine takes input in every one of `cells`. For
+    /// cells whose content is to come back later (`restore`), a value a
+    /// dynamic array spilled there is no content of theirs either.
+    pub(crate) fn takes_input(&self, sheet: u32, cells: impl IntoIterator<Item = (i32, i32)>, restore: bool) -> Result<(), String> {
+        let ws = self.model.get_model().workbook.worksheet(sheet)?;
+        for (r, c) in cells {
+            if ws.is_covered_cell(r, c) { return Err(MERGED.into()) }
+            if in_array(ws, r, c, !restore) { return Err(ARRAY.into()) }
+        }
+        Ok(())
+    }
+
     /// Why `rows` can't go to `seats` (both as in [`Self::write_rows`]; the
     /// seats left over are emptied). Asked before a cell changes: the engine
     /// refuses single cells, which would leave the rows half moved.
@@ -266,11 +278,7 @@ impl Workbook {
         // Every cell the fields land in, not just the selection, must be editable.
         if rows.iter().any(|(r, f)| !self.range_editable(sheet, (*r, column, *r, column + f.len().max(1) as i32 - 1))) { return Err(crate::protection::LOCKED.into()) }
         // … and take input.
-        let ws = self.model.get_model().workbook.worksheet(sheet)?;
-        for (r, c) in rows.iter().flat_map(|(r, f)| (0..f.len() as i32).map(move |j| (*r, column + j))) {
-            if ws.is_covered_cell(r, c) { return Err(MERGED.into()) }
-            if in_array(ws, r, c, true) { return Err(ARRAY.into()) }
-        }
+        self.takes_input(sheet, rows.iter().flat_map(|(r, f)| (0..f.len() as i32).map(move |j| (*r, column + j))), false)?;
         self.model.pause_evaluation();
         let mut written = Ok(());
         for (r, fields) in &rows {

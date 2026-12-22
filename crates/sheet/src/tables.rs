@@ -365,6 +365,11 @@ impl Workbook {
     /// 表设计 check boxes. 汇总行 adds (or clears) a row: a label under the
     /// first column and SUBTOTAL(109) under the last.
     pub fn set_table_flag(&mut self, i: usize, flag: TableFlag, on: bool, label: &str) -> Result<(), String> {
+        if flag == TableFlag::Totals { return self.all_or_nothing(|wb| wb.put_table_flag(i, flag, on, label)) }
+        self.put_table_flag(i, flag, on, label)
+    }
+
+    fn put_table_flag(&mut self, i: usize, flag: TableFlag, on: bool, label: &str) -> Result<(), String> {
         let t = self.x.tables.get(i).ok_or("no table")?.clone();
         let sheet = self.sheet_names().iter().position(|n| *n == t.sheet).ok_or("no sheet")? as u32;
         let (mut t, mut shown) = (t, None);
@@ -415,6 +420,10 @@ impl Workbook {
     /// takes in the 汇总行, which moves to its last row; data already there
     /// stays: rows that leave go below the totals, rows that join above them.
     pub fn resize_table(&mut self, i: usize, range: Rect) -> Result<(), String> {
+        self.all_or_nothing(|wb| wb.put_table_range(i, range))
+    }
+
+    fn put_table_range(&mut self, i: usize, range: Rect) -> Result<(), String> {
         let t = self.x.tables.get(i).ok_or("no table")?;
         if range.0 != t.range.0 || range.2 <= range.0 + t.totals as i32 || range.3 < range.1 { return Err("标题行必须保持不变，且至少有一行数据 / Keep the header row and at least one data row".into()) }
         if self.x.tables.iter().enumerate().any(|(j, o)| j != i && o.sheet == t.sheet && overlaps(o.range, range)) { return Err("表不能与其他表重叠 / Tables can't overlap".into()) }

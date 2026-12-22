@@ -70,8 +70,9 @@ impl Workbook {
     pub fn recalc_sheet(&mut self, sheet: u32) -> Result<(), String> {
         self.model.evaluate_sheet(sheet);
         let name = self.sheet_name(sheet).unwrap_or_default();
-        for dt in self.x.sheets.get(&name).map(|s| s.data_tables.clone()).unwrap_or_default() { self.fill_data_table(sheet, &dt, true)?; }
-        Ok(())
+        let mut done = Ok(());
+        for dt in self.x.sheets.get(&name).map(|s| s.data_tables.clone()).unwrap_or_default() { done = done.and(self.fill_data_table(sheet, &dt, true)); }
+        done
     }
 }
 

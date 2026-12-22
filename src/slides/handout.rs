@@ -49,17 +49,30 @@ pub fn handout_doc(p:&Presentation,kind:Handout)->PdfDoc {
             }
         }
         Handout::Notes => {
-            let k=cw/sw;let h=sh*k;
+            // The slide takes the width of the page, but no more than a bit over
+            // half its height: a portrait one leaves room for the notes too.
+            let gap=24.;let k=(cw/sw).min((ch-gap)*0.55/sh);let (w,h)=(sw*k,sh*k);
             for (i,page) in slides.pages.iter().enumerate() {
-                let mut items=place(&page.items,sw,sh,MARGIN,MARGIN,k);
+                let mut items=place(&page.items,sw,sh,MARGIN+(cw-w)/2.,MARGIN,k);
                 let notes=p.slides.get(i).map(|s|s.notes.as_str()).unwrap_or("");
                 if !notes.trim().is_empty() {
                     let paras=notes.split('\n').map(|l|pureoffice_slides::Para {runs:vec![pureoffice_slides::Run {text:l.into(),size:Some(12.),..Default::default()}],def_size:12.,..Default::default()}).collect();
                     let body=pureoffice_slides::TextBody {paras,scale:1.,color:0x262626,..Default::default()};
-                    let top=MARGIN+h+24.;
-                    items.extend(super::text::lines_with_insets(&body,MARGIN,top,cw,A4.1-MARGIN-18.-top,[0.,0.,0.,0.]));
+                    let (top,bottom)=(MARGIN+h+gap,MARGIN+ch);
+                    // Notes longer than the page go on on the next one.
+                    let mut up=0.;
+                    for mut item in super::text::lines_with_insets(&body,MARGIN,top,cw,bottom-top,[0.,0.,0.,0.]) {
+                        if let Item::Text {y,line,..}=&mut item {
+                            if *y-up+*line>bottom&&*y-up>MARGIN {
+                                items.push(page_number(pages.len()+1));pages.push(PagePaint {items:std::mem::take(&mut items),size:None});
+                                up=*y-MARGIN;
+                            }
+                            *y-=up;
+                        }
+                        items.push(item);
+                    }
                 }
-                items.push(page_number(i+1));pages.push(PagePaint {items,size:None});
+                items.push(page_number(pages.len()+1));pages.push(PagePaint {items,size:None});
             }
         }
     }
@@ -116,6 +129,28 @@ mod tests {
         let bytes=pureoffice_core::pdf::render(&handout_doc(&p,Handout::Slides(6))).unwrap();
         let pdf=pureoffice_pdf::Pdf::open(bytes).unwrap();assert_eq!(pdf.len(),2);
         let text=pdf.text(0);for i in 1..=6 {assert!(text.contains(&format!("Slide{i}")),"{text}");}
+    }
+
+    /// 竖版幻灯片: the slide is bounded by the page's height too, so its notes
+    /// stay on the page; landscape decks keep the page's full width.
+    #[test]
+    fn notes_pages_leave_room_for_the_notes() {
+        fn texts(items:&[Item])->Vec<(f32,f32,String)> {items.iter().filter_map(|i|if let Item::Text {y,line,spans,..}=i {Some((*y,*line,spans.iter().map(|s|s.text.as_str()).collect()))} else {None}).collect()}
+        let slide=|items:&[Item]|items.iter().find_map(|i|if let Item::Transform {matrix,..}=i {Some(*matrix)} else {None}).unwrap();
+        for (w,h,k,left) in [(960.,540.,511.28/960.,42.),(720.,540.,511.28/720.,42.),(540.,960.,0.4101,(595.28-540.*0.4101)/2.)] {
+            let mut p=deck(1);p.size=((w*12700.) as i64,(h*12700.) as i64);p.slides[0].notes="Remember the demo".into();
+            let doc=handout_doc(&p,Handout::Notes);assert_eq!(doc.pages.len(),1);
+            let items=&doc.pages[0].items;let m=slide(items);
+            assert!((m[0]-k).abs()<0.001&&(m[4]-left).abs()<0.5&&m[5]==42.,"{w}×{h}: {m:?}");
+            let note=texts(items).into_iter().find(|t|t.2.contains("Remember")).unwrap();
+            assert!(note.0>=42.+h*m[3]&&note.0+note.1<842.-42.,"{w}×{h}: {note:?}");
+        }
+        // Long notes go on on the next page, none lost or off the page.
+        let mut p=deck(2);p.size=(540*12700,960*12700);p.slides[0].notes=(1..=90).map(|i|format!("Line{i}.")).collect::<Vec<_>>().join("\n");
+        let doc=handout_doc(&p,Handout::Notes);assert_eq!(doc.pages.len(),4);
+        let all:Vec<_>=doc.pages.iter().flat_map(|p|texts(&p.items)).filter(|t|t.2.starts_with("Line")).collect();
+        assert_eq!(all.iter().map(|t|t.2.clone()).collect::<Vec<_>>(),(1..=90).map(|i|format!("Line{i}.")).collect::<Vec<_>>());
+        assert!(all.iter().all(|t|t.0>=42.&&t.0+t.1<=842.-42.-18.+0.5),"{all:?}");
     }
 
     #[test]

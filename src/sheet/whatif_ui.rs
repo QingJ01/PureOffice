@@ -14,7 +14,7 @@ fn abs_ref((r1, c1, r2, c2): (i32, i32, i32, i32)) -> String {
 }
 
 impl SheetView {
-    fn err_text(e: impl Into<SharedString>) -> Option<SharedString> { Some(e.into()) }
+    fn err_text(e: impl Into<SharedString>) -> Option<SharedString> { Some(super::errors::engine(&e.into())) }
 
     /// 高级筛选: the list is the selection or the data around the cursor.
     pub fn open_adv_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -67,7 +67,6 @@ impl SheetView {
                 self.changed(cx);
             }
             Err(e) => {
-                let e = if e == pureoffice_sheet::protection::LOCKED { super::errors::tool(&e) } else { e.into() };
                 if let Some(Dlg::X(XDialog::AdvFilter(d))) = &mut self.dlg { d.error = Self::err_text(e); }
                 cx.notify();
             }
@@ -217,6 +216,19 @@ mod tests {
             v.wb.model.set_user_input(0, 5, 2, "=A10*1000").unwrap();
             v.wb.model.evaluate();
         });
+        // 模拟运算表 with an input cell under a merged one: the dialog says so.
+        cx.update(|window, app| view.update(app, |v, cx| {
+            v.wb.model.merge_cells(&pureoffice_sheet::calc::expressions::types::Area { sheet: 0, row: 10, column: 4, width: 2, height: 1 }).unwrap();
+            v.wb.select((5, 1), (8, 2)); v.open_data_table(window, cx);
+        }));
+        set(cx, &view, |v| match &v.dlg { Some(Dlg::X(XDialog::DataTable(d))) => d.col.clone(), _ => panic!() }, "$E$10");
+        cx.update(|window, app| view.update(app, |v, cx| v.apply_data_table(window, cx)));
+        cx.update(|window, app| view.update(app, |v, cx| {
+            let Some(Dlg::X(XDialog::DataTable(d))) = &v.dlg else { panic!("the dialog stays open") };
+            assert_eq!(d.error, Some(super::super::errors::tool(pureoffice_sheet::tools::MERGED)));
+            assert!(!v.wb.has_data_tables());
+            v.close_dlg(window, cx);
+        }));
         // 模拟运算表 on A5:B8 with column input A10.
         cx.update(|window, app| view.update(app, |v, cx| { v.wb.select((5, 1), (8, 2)); v.open_data_table(window, cx); }));
         set(cx, &view, |v| match &v.dlg { Some(Dlg::X(XDialog::DataTable(d))) => d.col.clone(), _ => panic!() }, "$A$10");

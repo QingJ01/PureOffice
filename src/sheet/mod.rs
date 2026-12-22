@@ -451,7 +451,7 @@ impl SheetView {
     pub fn changed(&mut self, cx: &mut Context<Self>) {
         self.x.arrows.clear();
         // 模拟运算表 follow their inputs (IronCalc can't evaluate TABLE()).
-        if self.wb.has_data_tables() && self.wb.data_tables_auto() && let Err(e) = self.wb.refresh_data_tables() { self.note = Some(e.into()); }
+        if self.wb.has_data_tables() && self.wb.data_tables_auto() && let Err(e) = self.wb.refresh_data_tables() { self.note = Some(errors::data_table(&e)); }
         if !self.history.record(&self.wb) {
             cx.notify();
             return;

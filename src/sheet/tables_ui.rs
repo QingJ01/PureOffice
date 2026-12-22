@@ -85,7 +85,7 @@ impl SheetView {
         };
         match result {
             Ok(()) => { self.close_dlg(window, cx); self.changed(cx); }
-            Err(e) => { if let Some(Dlg::X(XDialog::Table(d))) = &mut self.dlg { d.error = Some(e.into()); } cx.notify(); }
+            Err(e) => { if let Some(Dlg::X(XDialog::Table(d))) = &mut self.dlg { d.error = Some(super::errors::engine(&e)); } cx.notify(); }
         }
     }
 
@@ -97,7 +97,7 @@ impl SheetView {
         let on = !match flag { TableFlag::Totals => t.totals, TableFlag::RowStripes => t.row_stripes, TableFlag::ColStripes => t.col_stripes, TableFlag::FirstCol => t.first_col, TableFlag::LastCol => t.last_col, TableFlag::Filter => t.filter.is_some() };
         match self.wb.set_table_flag(i, flag, on, crate::settings::tr("汇总", "Total")) {
             Ok(()) => self.changed(cx),
-            Err(e) => { self.note = Some(e.into()); cx.notify(); }
+            Err(e) => { self.note = Some(super::errors::engine(&e)); cx.notify(); }
         }
     }
 

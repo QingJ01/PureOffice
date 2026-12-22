@@ -88,6 +88,11 @@ impl Workbook {
     /// the criteria range (cells of a row all hold); shown in place or copied
     /// under `copy_to`. Returns how many records matched.
     pub fn advanced_filter(&mut self, sheet: u32, list: Rect, crit: (u32, Rect), copy_to: Option<(u32, i32, i32)>, unique: bool) -> Result<usize, String> {
+        if copy_to.is_some() { return self.all_or_nothing(|wb| wb.run_advanced_filter(sheet, list, crit, copy_to, unique)) }
+        self.run_advanced_filter(sheet, list, crit, copy_to, unique)
+    }
+
+    fn run_advanced_filter(&mut self, sheet: u32, list: Rect, crit: (u32, Rect), copy_to: Option<(u32, i32, i32)>, unique: bool) -> Result<usize, String> {
         let (r1, c1, r2, c2) = list;
         if r2 <= r1 { return Err("列表区域需要标题行和数据 / The list range needs a header row and data".into()) }
         let head = |s: u32, r: i32, c: i32| self.model.get_formatted_cell_value(s, r, c).unwrap_or_default().trim().to_lowercase();
@@ -175,6 +180,7 @@ impl Workbook {
         // As stored (a date's hidden time too), to start from and to put back.
         let old = self.raw_input(sheet, changing.0, changing.1);
         if old.starts_with('=') { return Err("可变单元格必须包含数值 / The changing cell must contain a value".into()) }
+        self.takes_input(sheet, [changing], true)?;
         let f = |wb: &mut Workbook, x: f64| -> Option<f64> {
             wb.model.set_user_input(sheet, changing.0, changing.1, &x.to_string()).ok()?;
             wb.model.evaluate();
@@ -228,8 +234,11 @@ impl Workbook {
         let name = self.sheet_name(sheet).ok_or("no sheet")?;
         let s = self.x.sheet_mut(&name);
         if s.data_tables.iter().any(|d| d.range.0.max(dt.range.0) <= d.range.2.min(dt.range.2) && d.range.1.max(dt.range.1) <= d.range.3.min(dt.range.3)) { return Err("与已有的模拟运算表重叠 / Overlaps another data table".into()) }
-        s.data_tables.push(dt.clone());
-        self.fill_data_table(sheet, &dt, false)
+        if !self.range_editable(sheet, dt.range) { return Err(crate::protection::LOCKED.into()) }
+        // Only a table that could be filled is one.
+        self.fill_data_table(sheet, &dt, false)?;
+        self.x.sheet_mut(&name).data_tables.push(dt);
+        Ok(())
     }
 
     /// The data table whose results include a cell.
@@ -239,11 +248,14 @@ impl Workbook {
     }
 
     /// Fill a table's results; `only_sheet` (计算工作表) leaves the other
-    /// sheets' results as they were, all the way through.
+    /// sheets' results as they were, all the way through. The input cells
+    /// have their own content again afterwards, also when it fails.
     pub(crate) fn fill_data_table(&mut self, sheet: u32, dt: &DataTable, only_sheet: bool) -> Result<(), String> {
         let eval = |wb: &mut Self| if only_sheet { wb.model.evaluate_sheet(sheet) } else { wb.model.evaluate() };
         let (r1, c1, r2, c2) = dt.range;
         let inputs: Vec<(i32, i32)> = [dt.row_input, dt.col_input].into_iter().flatten().collect();
+        self.takes_input(sheet, inputs.iter().copied(), true)?;
+        self.takes_input(sheet, (r1..=r2).flat_map(|r| (c1..=c2).map(move |c| (r, c))), false)?;
         let saved: Vec<String> = inputs.iter().map(|&(r, c)| self.raw_input(sheet, r, c)).collect();
         // The input values as they are now: a formula among them goes in as its
         // value (=A1+1 written into A1 would be circular).
@@ -252,8 +264,8 @@ impl Workbook {
             typed(&m.get_cell_value_by_index(sheet, r, c).unwrap_or(CellValue::None), m.get_cell_type(sheet, r, c).is_ok_and(|t| t == CellType::ErrorValue))
         };
         let heads: std::collections::HashMap<(i32, i32), String> = (c1..=c2).map(|c| (r1 - 1, c)).chain((r1..=r2).map(|r| (r, c1 - 1))).map(|(r, c)| ((r, c), value(self, r, c))).collect();
-        let mut out = vec![];
-        for r in r1..=r2 {
+        let (mut out, mut tried) = (vec![], Ok(()));
+        'cells: for r in r1..=r2 {
             for c in c1..=c2 {
                 // Which input gets which value, and which formula is read.
                 let (sets, formula) = match (dt.row_input, dt.col_input) {
@@ -262,12 +274,14 @@ impl Workbook {
                     (None, Some(ci)) => (vec![(ci, (r, c1 - 1))], (r1 - 1, c)),
                     _ => unreachable!(),
                 };
-                for (cell, from) in sets { self.model.set_user_input(sheet, cell.0, cell.1, heads.get(&from).map_or("", String::as_str))?; }
+                for (cell, from) in sets { tried = tried.and_then(|_| self.model.set_user_input(sheet, cell.0, cell.1, heads.get(&from).map_or("", String::as_str))); }
+                if tried.is_err() { break 'cells }
                 eval(self);
                 out.push(((r, c), value(self, formula.0, formula.1)));
             }
         }
-        for (&(r, c), v) in inputs.iter().zip(&saved) { self.model.set_user_input(sheet, r, c, v)?; }
+        for (&(r, c), v) in inputs.iter().zip(&saved) { tried = tried.and(self.model.set_user_input(sheet, r, c, v)); }
+        if tried.is_err() { eval(self); return tried }
         for ((r, c), text) in out {
             // Results are values: text stays text ("001", "=1+1"), an error an error.
             if self.raw_input(sheet, r, c) != text { self.model.set_user_input(sheet, r, c, &text)?; }
@@ -278,13 +292,15 @@ impl Workbook {
 
     pub fn has_data_tables(&self) -> bool { self.x.sheets.values().any(|s| !s.data_tables.is_empty()) }
 
-    /// Recompute every 模拟运算表 (after edits in 自动 mode, or on F9).
+    /// Recompute every 模拟运算表 (after edits in 自动 mode, or on F9). One
+    /// that can't be filled keeps its results and doesn't hold up the others.
     pub fn refresh_data_tables(&mut self) -> Result<(), String> {
+        let mut done = Ok(());
         for (i, name) in self.sheet_names().into_iter().enumerate() {
             let tables = self.x.sheets.get(&name).map(|s| s.data_tables.clone()).unwrap_or_default();
-            for dt in tables { self.fill_data_table(i as u32, &dt, false)?; }
+            for dt in tables { done = done.and(self.fill_data_table(i as u32, &dt, false)); }
         }
-        Ok(())
+        done
     }
 
     /// Clearing a data table's results removes it.
@@ -589,6 +605,65 @@ mod tests {
         let m = wb.model.get_model();
         assert_eq!((m.get_cell_type(0, 4, 2).unwrap(), m.get_cell_type(0, 6, 2).unwrap()), (CellType::ErrorValue, CellType::ErrorValue));
         assert_eq!(m.get_cell_value_by_index(0, 5, 2).unwrap(), CellValue::Number(0.5));
+    }
+
+    /// B2 lies under the merged B1:B2, so it can't be tried out: A1 keeps its
+    /// value, no table stays behind, and a corrected request works.
+    #[test]
+    fn a_refused_data_table_changes_nothing() {
+        let area = |row, column, width, height| calc::expressions::types::Area { sheet: 0, row, column, width, height };
+        let all = |wb: &Workbook| (1..=8).flat_map(|r| (1..=5).map(move |c| (r, c))).map(|(r, c)| (wb.model.get_cell_content(0, r, c).unwrap(), wb.model.get_formatted_cell_value(0, r, c).unwrap())).collect::<Vec<_>>();
+        let book = || {
+            let mut wb = Workbook::new("dt");
+            rows(&mut wb, &[&["3", "4"], &[], &["", "", "=A1*B1", "7"], &["", "", "5", ""]]);
+            wb.model.merge_cells(&area(1, 2, 1, 2)).unwrap();
+            wb
+        };
+        let (merged, array) = (Err(crate::tools::MERGED.to_string()), Err(crate::tools::ARRAY.to_string()));
+        let mut wb = book();
+        let before = all(&wb);
+        assert_eq!(wb.create_data_table(0, (3, 3, 4, 4), Some((1, 1)), Some((2, 2))), merged);
+        assert_eq!((all(&wb), wb.has_data_tables()), (before.clone(), false));
+        wb.create_data_table(0, (3, 3, 4, 4), Some((1, 1)), Some((1, 2))).unwrap();
+        assert_eq!((wb.model.get_formatted_cell_value(0, 4, 4).unwrap(), wb.model.get_cell_content(0, 1, 1).unwrap()), ("35".into(), "3".into()));
+        // A result cell under a merged cell, a value an array gives as input.
+        let mut wb = book();
+        wb.model.merge_cells(&area(4, 4, 2, 1)).unwrap();
+        wb.model.set_user_input(0, 6, 1, "=SEQUENCE(3)").unwrap();
+        wb.model.evaluate();
+        let before = all(&wb);
+        assert_eq!(wb.create_data_table(0, (3, 3, 4, 5), Some((1, 1)), Some((1, 2))), merged);
+        assert_eq!(wb.create_data_table(0, (3, 3, 4, 4), Some((1, 1)), Some((7, 1))), array);
+        assert_eq!(wb.goal_seek(0, (3, 3), 24., (2, 2)).map(|_| ()), merged);
+        assert_eq!(wb.goal_seek(0, (3, 3), 24., (7, 1)).map(|_| ()), array);
+        assert_eq!((all(&wb), wb.has_data_tables()), (before, false));
+        // An input cell merged away later: that table stays as it is, the next follows.
+        let mut wb = Workbook::new("later");
+        rows(&mut wb, &[&["2", "", "3"], &["", "=A1*10", "", "=C1*10"], &["4", "", "5", ""]]);
+        wb.create_data_table(0, (2, 1, 3, 2), None, Some((1, 1))).unwrap();
+        wb.create_data_table(0, (2, 3, 3, 4), None, Some((1, 3))).unwrap();
+        let shown = |wb: &Workbook| [(3, 2), (3, 4)].map(|(r, c)| wb.model.get_formatted_cell_value(0, r, c).unwrap());
+        assert_eq!(shown(&wb), ["40", "50"]);
+        wb.model.set_user_input(0, 1, 1, "").unwrap();
+        wb.x.sheet_mut("Sheet1").data_tables[0].col_input = Some((1, 2));
+        wb.model.merge_cells(&area(1, 1, 2, 1)).unwrap();
+        for (r, c, v) in [(3, 1, "6"), (3, 3, "7")] { wb.model.set_user_input(0, r, c, v).unwrap(); }
+        assert_eq!(wb.refresh_data_tables(), merged);
+        assert_eq!(shown(&wb), ["40", "70"]);
+    }
+
+    /// Records copied onto merged cells: what the clearing took comes back.
+    #[test]
+    fn a_refused_copy_of_records_changes_nothing() {
+        let mut wb = Workbook::new("adv");
+        rows(&mut wb, &[&["地区", "金额", "", "旧", "数据"], &["东", "10", "", "留", ""], &["西", "20", "", "", ""], &["地区"], &["东"]]);
+        wb.model.merge_cells(&calc::expressions::types::Area { sheet: 0, row: 2, column: 4, width: 2, height: 1 }).unwrap();
+        wb.select((2, 1), (3, 2));
+        let all = |wb: &Workbook| ((1..=6).flat_map(|r| (1..=6).map(move |c| wb.model.get_cell_content(0, r, c).unwrap())).collect::<Vec<_>>(), wb.selection(), wb.model.get_merged_cells(0).unwrap().len());
+        let before = all(&wb);
+        assert!(wb.advanced_filter(0, (1, 1, 3, 2), (0, (4, 1, 5, 1)), Some((0, 1, 4)), false).unwrap_err().contains("merged cell"));
+        assert_eq!(all(&wb), before);
+        assert_eq!(wb.advanced_filter(0, (1, 1, 3, 2), (0, (4, 1, 5, 1)), Some((0, 1, 7)), false), Ok(1));
     }
 
     #[test]

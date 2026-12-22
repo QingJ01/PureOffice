@@ -4,6 +4,20 @@ use std::collections::{HashMap, HashSet, VecDeque};
 const MAX_ACTIONS: usize = 100;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
+impl Workbook {
+    /// Runs `f`, several changes that only make sense together: when one of
+    /// them is refused, the ones before it are taken back.
+    pub(crate) fn all_or_nothing<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        let before = WorkbookSnapshot::capture(self);
+        let ((_, r, c), s) = (self.model.get_selected_cell(), self.selection());
+        f(self).or_else(|e| {
+            before.restore(self).map_err(|undo| format!("{e}; rollback failed: {undo}"))?;
+            self.select((r, c), (if r == s.0 { s.2 } else { s.0 }, if c == s.1 { s.3 } else { s.1 }));
+            Err(e)
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct WorkbookSnapshot {
     model: Vec<u8>,
