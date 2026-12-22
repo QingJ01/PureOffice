@@ -547,7 +547,7 @@ impl crate::Workbook {
     }
 
     /// Re-hide the rows of `sheet`'s filter ranges.
-    fn apply_filter(&mut self, sheet: u32) -> Result<(), String> {
+    pub(crate) fn apply_filter(&mut self, sheet: u32) -> Result<(), String> {
         let name = self.sheet_name(sheet);
         let Some(name) = name.as_ref() else { return Ok(()) };
         let Some(f) = self.filter_for(name).cloned() else { return Ok(()) };

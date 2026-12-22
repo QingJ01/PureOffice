@@ -118,7 +118,9 @@ impl Workbook {
                     let value = self.model.get_model().get_cell_value_by_index(sheet, r, c);
                     // Numbers by value (a date's hidden time kept), formulas by their result.
                     let v = match &value { Ok(CellValue::Number(n)) => n.to_string(), _ if !content.starts_with('=') => content, Ok(CellValue::Boolean(b)) => if *b { "TRUE".into() } else { "FALSE".into() }, Ok(CellValue::String(s)) => s.clone(), _ => String::new() };
-                    (v, match value { Ok(CellValue::String(text)) => Some(text), _ => None })
+                    // An error's value is a string too, but it is copied as the error.
+                    let is_text = self.model.get_cell_type(sheet, r, c).is_ok_and(|t| t == calc::types::CellType::Text);
+                    (v, match value { Ok(CellValue::String(text)) if is_text => Some(text), _ => None })
                 }).collect()).collect();
                 self.model.range_clear_contents(&calc::expressions::types::Area { sheet: ts, row: tr, column: tc, width: w + 1, height: h as i32 + 1 })?;
                 for (i, row) in rows.into_iter().enumerate() {
@@ -126,16 +128,17 @@ impl Workbook {
                         if v.is_empty() { continue }
                         let (row, col) = (tr + i as i32, tc + j as i32);
                         self.model.set_user_input(ts, row, col, &v)?;
-                        // Text stays text: '001 must not turn into 1, nor "=1+1" into a formula.
+                        // Text stays text: '001 must not turn into 1, "=1+1" into a formula or "#N/A" into an error.
                         if let Some(text) = text {
-                            let same = matches!(self.model.get_model().get_cell_value_by_index(ts, row, col), Ok(CellValue::String(ref now)) if *now == text);
+                            let same = self.model.get_cell_type(ts, row, col).is_ok_and(|t| t == calc::types::CellType::Text) && matches!(self.model.get_model().get_cell_value_by_index(ts, row, col), Ok(CellValue::String(ref now)) if *now == text);
                             if !same || self.model.get_cell_content(ts, row, col).unwrap_or_default().starts_with('=') { self.model.set_user_input(ts, row, col, &format!("'{text}"))?; }
                         }
                     }
                 }
             }
         }
-        self.model.evaluate();
+        // Manual calculation keeps its cached results until F9.
+        self.auto_evaluate();
         Ok(keep.len())
     }
 
@@ -406,6 +409,34 @@ mod tests {
         wb.model.evaluate();
         assert_eq!(wb.advanced_filter(0, (1, 1, 2, 3), (0, (5, 1, 5, 1)), Some((0, 1, 6)), false).unwrap(), 1);
         assert_eq!(wb.model.get_model().get_cell_value_by_index(0, 2, 8).unwrap(), CellValue::Number(45292.5));
+    }
+
+    #[test]
+    fn advanced_filter_tells_error_text_from_errors() {
+        use calc::types::CellType::{ErrorValue, Text};
+        let mut wb = Workbook::new("adv");
+        rows(&mut wb, &[&["甲", "乙", "丙"], &["=\"#DIV/0!\"", "=1/0", "'#N/A"]]);
+        wb.model.evaluate();
+        assert_eq!(wb.advanced_filter(0, (1, 1, 2, 3), (0, (5, 1, 5, 1)), Some((0, 1, 6)), false).unwrap(), 1);
+        assert_eq!([6, 7, 8].map(|c| wb.model.get_cell_type(0, 2, c).unwrap()), [Text, ErrorValue, Text]);
+        assert_eq!([6, 7, 8].map(|c| wb.model.get_formatted_cell_value(0, 2, c).unwrap()), ["#DIV/0!", "#DIV/0!", "#N/A"]);
+    }
+
+    #[test]
+    fn advanced_filter_leaves_manual_calculation_alone() {
+        let mut wb = Workbook::new("adv");
+        rows(&mut wb, &[&["地区", "", "1", "=C1*10"], &["东"], &["西"], &[], &["地区"], &["东"]]);
+        wb.model.evaluate();
+        wb.set_calc_mode(crate::calcmode::CalcMode::Manual);
+        wb.model.set_user_input(0, 1, 3, "5").unwrap();
+        let shown = |wb: &Workbook| wb.model.get_formatted_cell_value(0, 1, 4).unwrap();
+        assert_eq!(wb.advanced_filter(0, (1, 1, 3, 1), (0, (5, 1, 6, 1)), None, false).unwrap(), 1);
+        assert_eq!(wb.advanced_filter(0, (1, 1, 3, 1), (0, (5, 1, 6, 1)), Some((0, 1, 8)), false).unwrap(), 1);
+        assert_eq!((shown(&wb), wb.model.get_formatted_cell_value(0, 2, 8).unwrap()), ("10".into(), "东".into()));
+        // Nor does 全部替换, which only writes constants.
+        assert_eq!((wb.replace_all("西", "南"), shown(&wb)), (1, "10".into()));
+        wb.recalc().unwrap();
+        assert_eq!(shown(&wb), "50");
     }
 
     #[test]

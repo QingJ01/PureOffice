@@ -633,7 +633,7 @@ impl Workbook {
             }
         }
         if n > 0 {
-            self.model.evaluate();
+            self.auto_evaluate();
         }
         n
     }

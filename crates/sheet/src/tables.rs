@@ -396,15 +396,27 @@ impl Workbook {
         let t = self.x.tables.get(i).ok_or("no table")?;
         if range.0 != t.range.0 || range.2 <= range.0 || range.3 < range.1 { return Err("标题行必须保持不变，且至少有一行数据 / Keep the header row and at least one data row".into()) }
         if self.x.tables.iter().enumerate().any(|(j, o)| j != i && o.sheet == t.sheet && overlaps(o.range, range)) { return Err("表不能与其他表重叠 / Tables can't overlap".into()) }
+        let sheet = self.sheet_names().iter().position(|n| *n == t.sheet).ok_or("no sheet")? as u32;
         let mut t = t.clone();
         let old_c1 = t.range.1;
+        // Rows the filter hid: those that leave the table must not stay hidden.
+        let filtered = t.filter.as_ref().filter(|f| !f.cols.is_empty()).map(|_| t.data_rows());
         t.range = range;
         if old_c1 != range.1 { t.columns.clear(); }
         let fr = t.filter_range();
-        if let Some(f) = &mut t.filter { f.range = fr; if old_c1 != range.1 { f.cols.clear(); } }
+        if let Some(f) = &mut t.filter { f.range = fr; if old_c1 != range.1 { f.cols.clear(); } f.cols.retain(|c| (c.col() as i32) <= range.3 - range.1); }
         self.sync_names(&mut t);
+        let name = t.name.clone();
         self.x.tables[i] = t;
+        self.drop_orphan_slicers();
         self.sync_calc_tables(&[]);
+        if let Some((a, b)) = filtered {
+            if b >= a { self.model.set_rows_hidden(sheet, a, b, false)?; }
+            let prev = self.filter_table.replace(name);
+            let r = self.apply_filter(sheet);
+            self.filter_table = prev;
+            r?;
+        }
         Ok(())
     }
 
@@ -616,6 +628,34 @@ mod tests {
         let st = back.model.get_cell_style(0, 2, 3).unwrap();
         assert_eq!(back.model.resolve_color(&st.fill.color), "#C6EFCE");
         assert_eq!(back.model.resolve_color(&st.font.color), "#006100");
+    }
+
+    #[test]
+    fn resizing_a_filtered_table_releases_the_rows_that_leave() {
+        let mut wb = data();
+        let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "表", "列").unwrap();
+        let hidden = |wb: &Workbook| (2..=5).filter(|&r| wb.model.get_model().is_row_hidden(0, r).unwrap()).collect::<Vec<_>>();
+        let pick = |wb: &mut Workbook, col: i32, v: &str| {
+            let prev = wb.filter_table.replace("表1".into());
+            wb.model.set_selected_cell(2, 1).unwrap();
+            wb.filter_values(col, Some([v.to_string()].into_iter().collect())).unwrap();
+            wb.filter_table = prev;
+        };
+        pick(&mut wb, 2, "乙");
+        assert_eq!(hidden(&wb), [2, 4]);
+        // Row 4 leaves and shows; row 2 is still filtered out.
+        wb.resize_table(i, (1, 1, 3, 3)).unwrap();
+        assert_eq!(hidden(&wb), [2]);
+        assert_eq!(wb.x.tables[i].filter.as_ref().unwrap().cols.len(), 1);
+        // Back again the filter covers it; without its column it hides nothing.
+        wb.resize_table(i, (1, 1, 4, 3)).unwrap();
+        assert_eq!(hidden(&wb), [2, 4]);
+        wb.resize_table(i, (1, 1, 4, 1)).unwrap();
+        assert!(hidden(&wb).is_empty() && wb.x.tables[i].filter.as_ref().unwrap().cols.is_empty());
+        // Rows hidden by hand in an unfiltered table are not the filter's.
+        wb.model.set_rows_hidden(0, 4, 4, true).unwrap();
+        wb.resize_table(i, (1, 1, 3, 1)).unwrap();
+        assert_eq!(hidden(&wb), [4]);
     }
 
     #[test]

@@ -100,6 +100,8 @@ impl Workbook {
                 let v = content.trim_start_matches('\'').trim();
                 (!v.is_empty() && v.parse::<f64>().is_ok()).then_some(Check::NumberAsText)
             } else { None };
+            // 隐藏 on a protected sheet: the cell and its result, not the formula.
+            let content = if self.formula_hidden(s, r, c) { String::new() } else { content };
             if let Some(kind) = kind { out.push(Finding { sheet: s, row: r, col: c, kind, value, content }); }
         }
         out
@@ -178,6 +180,13 @@ mod tests {
         wb.convert_text_number(0, 6, 1).unwrap();
         assert_eq!(wb.model.get_cell_type(0, 6, 1).unwrap(), calc::types::CellType::Number);
         assert_eq!(wb.check_errors().len(), 1);
+        // A formula hidden on a protected sheet is listed without its text.
+        assert!(wb.check_errors()[0].content.starts_with('='));
+        wb.set_cell_lock(0, (2, 2, 2, 2), crate::protection::CellLock { locked: true, hidden: true });
+        assert!(wb.check_errors()[0].content.starts_with('='), "not protected yet");
+        wb.protect_sheet(0, "", Default::default());
+        let found = wb.check_errors();
+        assert_eq!((found[0].row, found[0].col, found[0].value.as_str(), found[0].content.as_str()), (2, 2, "#DIV/0!", ""));
     }
 
     #[test]

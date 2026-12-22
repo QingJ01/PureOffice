@@ -1151,16 +1151,23 @@ impl SlidesView {
         self.changed(cx);
     }
 
+    /// The face the selected text draws in where a run names none: its body's
+    /// theme font (标题 the major one, else the minor).
+    pub(super) fn body_font(&self) -> String {
+        let body = self.rich_body().or_else(|| self.selected.and_then(|i| self.active_shape(i)).and_then(|s| s.text.clone()));
+        [body.map(|t| t.font.0).unwrap_or_default(), self.pres.theme.minor_font.clone()].into_iter().find(|f| !f.is_empty()).unwrap_or_else(|| "等线".into())
+    }
+
     /// The first run's typeface / size, for the Ribbon boxes.
     pub fn font_value(&self) -> (String, String) {
         if let Some(r) = self.rich_runs().and_then(|r| r.into_iter().next()) {
-            let font = r.font.clone().unwrap_or_else(|| { let f = &self.pres.theme.minor_font; if f.is_empty() { "等线".into() } else { f.clone() } });
+            let font = r.font.clone().unwrap_or_else(|| self.body_font());
             return (font, format!("{}", r.size.or(self.rich_def_size()).unwrap_or(18.)));
         }
         let s = self.selected.and_then(|i| self.active_shape(i));
         let p = s.and_then(|s| s.text.as_ref()).and_then(|t| t.paras.iter().find(|p| !p.runs.is_empty()).or(t.paras.first()));
         let r = p.and_then(|p| p.runs.first());
-        let font = r.and_then(|r| r.font.clone()).unwrap_or_else(|| { let f = &self.pres.theme.minor_font; if f.is_empty() { "等线".into() } else { f.clone() } });
+        let font = r.and_then(|r| r.font.clone()).unwrap_or_else(|| self.body_font());
         let size = p.map(|p| r.and_then(|r| r.size).unwrap_or(p.def_size)).map(|z| format!("{z}")).unwrap_or_default();
         (font, size)
     }

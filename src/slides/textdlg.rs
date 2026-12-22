@@ -10,7 +10,9 @@ use pureoffice_slides::{Align,Para,Run};
 
 /// Font: 0 face, 1 size, 2 colour, 3 offset %, 4 spacing pt.
 /// Paragraph: 0 before text, 1 special by, 2 before, 3 after, 4 line spacing.
-pub(super) struct TextDlg {pub para:bool,fields:[Entity<TextField>;5],flags:[Option<bool>;4],script:Option<i8>,align:Option<Align>,special:Option<u8>,pub error:Option<String>}
+/// `was` is what the fields opened with: one left as it was sets nothing, so
+/// inherited settings (a theme font, a placeholder's size) stay inherited.
+pub(super) struct TextDlg {pub para:bool,fields:[Entity<TextField>;5],was:[String;5],flags:[Option<bool>;4],script:Option<i8>,align:Option<Align>,special:Option<u8>,pub error:Option<String>}
 
 /// One value when all agree.
 fn common<T:PartialEq>(mut it:impl Iterator<Item=T>)->Option<T> {let first=it.next()?;it.all(|v|v==first).then_some(first)}
@@ -71,7 +73,7 @@ impl SlidesView {
              common(paras.iter().map(|p|p.space_before.unwrap_or(0.))).map(num).unwrap_or_default(),common(paras.iter().map(|p|p.space_after.unwrap_or(0.))).map(num).unwrap_or_default(),
              common(paras.iter().map(|p|p.line_spacing.unwrap_or(1.))).map(num).unwrap_or_default()]
         } else {
-            let theme=self.pres.theme.minor_font.clone();
+            let theme=self.body_font();
             [common(runs.iter().map(|(r,_)|r.font.clone().unwrap_or_else(||theme.clone()))).unwrap_or_default(),common(runs.iter().map(|(r,d)|r.size.unwrap_or(*d))).map(num).unwrap_or_default(),
              common(runs.iter().map(|(r,_)|r.color)).flatten().map(|c|format!("{c:06X}")).unwrap_or_default(),common(runs.iter().map(|(r,_)|r.baseline.abs())).filter(|b|*b!=0).map(|b|num(b as f32/1000.)).unwrap_or_default(),
              common(runs.iter().map(|(r,_)|r.spacing)).map(|s|num(s as f32/100.)).unwrap_or_default()]
@@ -83,7 +85,7 @@ impl SlidesView {
         let fields=std::array::from_fn(|i|cx.new(|cx| {let mut f=TextField::new("",cx);f.text=text[i].clone();f}));
         for f in &fields {self._subs.push(cx.subscribe_in(f,window,|v,_,ev,w,cx|match ev {TextFieldEvent::Submit=>v.apply_text_dlg(w,cx),TextFieldEvent::Cancel=>v.close_text_dlg(w,cx),TextFieldEvent::Changed=>cx.notify(),_=>{}}));}
         window.focus(&fields[if para {0} else {1}].focus_handle(cx));
-        self.ext.text_dlg=Some(TextDlg {para,fields,flags,script,align,special,error:None});cx.notify();
+        self.ext.text_dlg=Some(TextDlg {para,fields,was:text,flags,script,align,special,error:None});cx.notify();
     }
     pub(super) fn close_text_dlg(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         self.ext.text_dlg=None;
@@ -92,7 +94,10 @@ impl SlidesView {
     }
     pub(super) fn apply_text_dlg(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         let Some(d)=&self.ext.text_dlg else {return};
-        let t=d.fields.each_ref().map(|f|f.read(cx).text.clone());let t=t.each_ref().map(|s|s.as_str());
+        let t=d.fields.each_ref().map(|f|f.read(cx).text.clone());
+        // The offset and the special indent go with their switch, so those are read as they stand.
+        let with=if d.para {1} else {3};
+        let t:[&str;5]=std::array::from_fn(|i|if i!=with&&t[i]==d.was[i] {""} else {t[i].as_str()});
         if d.para {
             match para_values(t,d.align,d.special) {
                 Ok(set)=> {self.close_text_dlg(window,cx);if set!=ParaSet::default() {self.style_paras(move |p|set.apply(p),cx);}}
@@ -210,5 +215,31 @@ mod tests {
         });
         cx.update(|window,app|window.draw(app).clear());
         let _:&mut VisualTestContext=cx;
+    }
+
+    /// A title draws in the theme's major font: the dialog shows that one, and
+    /// OK without touching it (or the size) leaves both inherited.
+    #[gpui::test]
+    fn font_dialog_keeps_inherited_settings_inherited(cx:&mut TestAppContext) {
+        let mut p=Presentation::new();
+        p.theme.major_font="黑体".into();p.theme.minor_font="宋体".into();
+        let mut s=Shape::new(9,"Title","rect",(914400,914400,4572000,1828800));
+        s.text=Some(TextBody {paras:vec![Para {runs:vec![Run {text:"标题".into(),..Default::default()}],def_size:44.,..Default::default()}],scale:1.,font:pureoffice_slides::Hint("黑体".into()),..Default::default()});
+        p.slides[0].shapes=vec![s];
+        let (view,cx)=cx.add_window_view(|window,cx|SlidesView::build(p,None,"Dlg".into(),window,cx));
+        view.update_in(cx,|v,w,cx| {
+            let run=|v:&SlidesView|v.pres.slides[0].shapes[0].text.as_ref().unwrap().paras[0].runs[0].clone();
+            v.selected=Some(0);assert_eq!(v.font_value(),("黑体".into(),"44".into()));
+            v.open_text_dlg(false,w,cx);
+            let f=v.ext.text_dlg.as_ref().unwrap().fields.clone();assert_eq!((f[0].read(cx).text.as_str(),f[1].read(cx).text.as_str()),("黑体","44"));
+            v.apply_text_dlg(w,cx);assert_eq!((run(v).font,run(v).size),(None,None));
+            v.open_text_dlg(false,w,cx);if let Some(d)=&mut v.ext.text_dlg {d.flags[0]=Some(true);}
+            v.apply_text_dlg(w,cx);assert_eq!((run(v).font,run(v).size,run(v).bold),(None,None,true));
+            v.open_text_dlg(false,w,cx);let f=v.ext.text_dlg.as_ref().unwrap().fields.clone();f[0].update(cx,|t,cx|t.set_text("宋体",cx));
+            v.apply_text_dlg(w,cx);assert_eq!(run(v).font.as_deref(),Some("宋体"),"a face that was picked is written");
+            v.open_text_dlg(true,w,cx);v.apply_text_dlg(w,cx);
+            let q=v.pres.slides[0].shapes[0].text.as_ref().unwrap().paras[0].clone();
+            assert_eq!((q.indent,q.space_before,q.space_after),(None,None,None));
+        });
     }
 }
