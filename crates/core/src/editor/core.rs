@@ -1532,7 +1532,7 @@ impl Core {
             }
             segments.push((start..end, marks));
         }
-        let insertion_marks = source.marks_at(range.start);
+        let insertion_marks = self.empty_para_marks(id).unwrap_or_else(|| source.marks_at(range.start));
         if segments.iter().any(|(_, marks)| marks.tracked.is_none() && marks.format_revision.is_some()) { self.reject_track_edit(TrackEditError::Formatting); return; }
 
         let has_deletion = segments.iter().any(|(_, m)| m.tracked.is_none());
@@ -1657,7 +1657,7 @@ impl Core {
         let marks = match self.pending_marks.take() {
             Some(m) => m,
             // Typing next to a 域 result is not part of the field.
-            None => self.text_of(p.block).map(|t| t.marks_at(p.offset)).map(|mut m| { if m.ext.as_deref().is_some_and(|e| e.field.is_some()) { m.ext_mut(|e| e.field = None); } m }).unwrap_or_default(),
+            None => self.empty_para_marks(p.block).or_else(|| self.text_of(p.block).map(|t| t.marks_at(p.offset))).map(|mut m| { if m.ext.as_deref().is_some_and(|e| e.field.is_some()) { m.ext_mut(|e| e.field = None); } m }).unwrap_or_default(),
         };
         let mut marks = marks;
         marks.tracked = None;
@@ -1688,7 +1688,7 @@ impl Core {
             return;
         }
         self.checkpoint(EditKind::Typing);
-        let mut marks = self.text_of(id).map(|t| t.marks_at(range.start)).unwrap_or_default();
+        let mut marks = self.empty_para_marks(id).or_else(|| self.text_of(id).map(|t| t.marks_at(range.start))).unwrap_or_default();
         if marks.ext.as_deref().is_some_and(|e| e.field.is_some()) { marks.ext_mut(|e| e.field = None); }
         let mut marks = self.pending_marks.take().unwrap_or(marks);
         marks.tracked = None;

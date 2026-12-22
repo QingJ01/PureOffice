@@ -243,8 +243,8 @@ impl SlidesView {
         let paras = span.map(|pi| {
             let a = s.sel.start.max(starts[pi]) - starts[pi];let b = s.sel.end.min(starts[pi] + rich::para_text(&t.paras[pi]).len()).saturating_sub(starts[pi]);
             let mut p = t.paras[pi].clone();let mut one = TextBody { paras: vec![p.clone()], scale: 1., ..Default::default() };
-            p.runs = rich::runs_in(&one, a..b.max(a));one.paras.clear();
-            if a < b { let txt = rich::para_text(&t.paras[pi]); for (i, r) in p.runs.iter_mut().enumerate() { if r.text == "\u{b}" || (i == 0 && txt.is_empty()) { r.text = "\n".into(); } } }
+            // Shift+Enter breaks travel too ("\n" runs; pasting turns them back).
+            p.runs = rich::copied_runs(&one, a..b.max(a));one.paras.clear();
             p
         }).collect();
         Some((text.replace(rich::BREAK, "\n"), paras))
@@ -581,6 +581,18 @@ mod tests {
         cx.simulate_keystrokes("cmd-a");
         cx.simulate_keystrokes("backspace");
         view.update(cx, |v, _| assert_eq!(pureoffice_slides::rich::flat(&v.rich_body().unwrap()), ""));
+    }
+
+    #[gpui::test]
+    fn cut_and_paste_keep_shift_enter_breaks(cx: &mut TestAppContext) {
+        let (view, cx) = setup(cx);
+        cx.simulate_input("one");
+        cx.simulate_keystrokes("shift-enter");
+        cx.simulate_input("two");
+        cx.simulate_keystrokes("cmd-a");
+        let flat = |v: &SlidesView| pureoffice_slides::rich::flat(&v.rich_body().unwrap());
+        view.update(cx, |v, cx| { v.rich_copy(true, cx); assert_eq!(flat(v), ""); });
+        view.update(cx, |v, cx| { v.rich_paste(cx); assert_eq!(flat(v), "one\u{b}two"); v.rich_paste(cx); assert_eq!(flat(v), "one\u{b}twoone\u{b}two"); });
     }
 
     /// 「单击此处添加标题」 and the like go as soon as the placeholder is typed

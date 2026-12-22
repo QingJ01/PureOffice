@@ -111,18 +111,23 @@ impl Workbook {
                 if ts == sheet && tr <= r2 && tr + h as i32 >= r1 && tc <= c2 && tc + w >= c1 { return Err("复制到的位置不能与列表区域重叠 / The copy-to range can't overlap the list".into()) }
                 // The whole rectangle gets cleared, so all of it must be editable.
                 if !self.range_editable(ts, (tr, tc, tr + h as i32, tc + w)) { return Err(crate::protection::LOCKED.into()) }
+                // Every value first: clearing and writing recalculate, and the
+                // records' formulas may read the cells being overwritten.
+                let rows: Vec<Vec<(String, Option<String>)>> = std::iter::once(r1).chain(keep.iter().copied()).map(|r| (c1..=c2).map(|c| {
+                    let content = self.model.get_cell_content(sheet, r, c).unwrap_or_default();
+                    let value = self.model.get_model().get_cell_value_by_index(sheet, r, c);
+                    // Numbers by value (a date's hidden time kept), formulas by their result.
+                    let v = match &value { Ok(CellValue::Number(n)) => n.to_string(), _ if !content.starts_with('=') => content, Ok(CellValue::Boolean(b)) => if *b { "TRUE".into() } else { "FALSE".into() }, Ok(CellValue::String(s)) => s.clone(), _ => String::new() };
+                    (v, match value { Ok(CellValue::String(text)) => Some(text), _ => None })
+                }).collect()).collect();
                 self.model.range_clear_contents(&calc::expressions::types::Area { sheet: ts, row: tr, column: tc, width: w + 1, height: h as i32 + 1 })?;
-                for (i, r) in std::iter::once(r1).chain(keep.iter().copied()).enumerate() {
-                    for (j, c) in (c1..=c2).enumerate() {
-                        let content = self.model.get_cell_content(sheet, r, c).unwrap_or_default();
-                        let value = self.model.get_model().get_cell_value_by_index(sheet, r, c);
-                        // Numbers by value (a date's hidden time kept), formulas by their result.
-                        let v = match &value { Ok(CellValue::Number(n)) => n.to_string(), _ if !content.starts_with('=') => content, Ok(CellValue::Boolean(b)) => if *b { "TRUE".into() } else { "FALSE".into() }, Ok(CellValue::String(s)) => s.clone(), _ => String::new() };
+                for (i, row) in rows.into_iter().enumerate() {
+                    for (j, (v, text)) in row.into_iter().enumerate() {
                         if v.is_empty() { continue }
                         let (row, col) = (tr + i as i32, tc + j as i32);
                         self.model.set_user_input(ts, row, col, &v)?;
                         // Text stays text: '001 must not turn into 1, nor "=1+1" into a formula.
-                        if let Ok(CellValue::String(text)) = value {
+                        if let Some(text) = text {
                             let same = matches!(self.model.get_model().get_cell_value_by_index(ts, row, col), Ok(CellValue::String(ref now)) if *now == text);
                             if !same || self.model.get_cell_content(ts, row, col).unwrap_or_default().starts_with('=') { self.model.set_user_input(ts, row, col, &format!("'{text}"))?; }
                         }
@@ -400,6 +405,16 @@ mod tests {
         wb.model.evaluate();
         assert_eq!(wb.advanced_filter(0, (1, 1, 2, 3), (0, (5, 1, 5, 1)), Some((0, 1, 6)), false).unwrap(), 1);
         assert_eq!(wb.model.get_model().get_cell_value_by_index(0, 2, 8).unwrap(), CellValue::Number(45292.5));
+    }
+
+    #[test]
+    fn advanced_filter_copies_values_taken_before_the_destination_is_cleared() {
+        let mut wb = Workbook::new("adv");
+        // A2 reads D2, which the copy overwrites.
+        rows(&mut wb, &[&["Value", "", "", "", "", "Value"], &["=D2+1", "", "", "10", "", ">5"]]);
+        wb.model.evaluate();
+        assert_eq!(wb.advanced_filter(0, (1, 1, 2, 1), (0, (1, 6, 2, 6)), Some((0, 1, 4)), false).unwrap(), 1);
+        assert_eq!(wb.model.get_model().get_cell_value_by_index(0, 2, 4).unwrap(), CellValue::Number(11.), "the 11 that matched, not 1");
     }
 
     #[test]

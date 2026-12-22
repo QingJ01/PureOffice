@@ -121,7 +121,13 @@ pub fn format(t: &mut TextBody, range: Range<usize>, f: &dyn Fn(&mut Run, f32)) 
 }
 
 /// The runs (or parts of runs) `range` covers, line breaks left out.
-pub fn runs_in(t: &TextBody, range: Range<usize>) -> Vec<Run> {
+pub fn runs_in(t: &TextBody, range: Range<usize>) -> Vec<Run> { covered(t, range, false) }
+
+/// The runs `range` covers with its line breaks (`"\n"` runs): what copying
+/// carries.
+pub fn copied_runs(t: &TextBody, range: Range<usize>) -> Vec<Run> { covered(t, range, true) }
+
+fn covered(t: &TextBody, range: Range<usize>, breaks: bool) -> Vec<Run> {
     let mut out = vec![];
     if range.start >= range.end { return out; }
     for (pi, start) in starts(t).into_iter().enumerate() {
@@ -129,7 +135,8 @@ pub fn runs_in(t: &TextBody, range: Range<usize>) -> Vec<Run> {
         for r in &t.paras[pi].runs {
             let n = run_text(r).len();
             let (a, b) = (pos.max(range.start), (pos + n).min(range.end));
-            if a < b && r.text != "\n" { out.push(Run { text: r.text[a - pos..b - pos].to_string(), ..r.clone() }); }
+            if a < b && r.text == "\n" { if breaks { out.push(r.clone()); } }
+            else if a < b { out.push(Run { text: r.text[a - pos..b - pos].to_string(), ..r.clone() }); }
             pos += n;
         }
     }

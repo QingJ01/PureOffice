@@ -101,6 +101,17 @@ impl Core {
         self.style_def(id).map(|d| resolve(&self.doc.styles, &d)).unwrap_or_default()
     }
 
+    /// What typing into an empty paragraph starts with: its style's character
+    /// formatting. A paragraph with text carries that in its runs; an empty
+    /// one has none to inherit, so a 24 pt red style would type plain.
+    pub(super) fn empty_para_marks(&self, id: BlockId) -> Option<Marks> {
+        let b = self.block(id)?;
+        if !b.text.text.is_empty() || !matches!(b.kind, BlockKind::Text | BlockKind::Heading { .. }) { return None; }
+        let def = self.resolved(&self.style_of(b)?);
+        if def.font.is_none() && def.size.is_none() && def.color.is_none() && def.bold.is_none() && def.italic.is_none() { return None; }
+        Some(Marks { font: def.font, size: def.size, color_hex: def.color, bold: def.bold.unwrap_or(false), italic: def.italic.unwrap_or(false), ..Default::default() })
+    }
+
     /// Paragraphs (anywhere, cells included) whose style resolves through `id`.
     fn users_of(&self, id: &str) -> Vec<BlockId> {
         let mut out = vec![];
@@ -278,5 +289,28 @@ mod tests {
         // Tracking refuses.
         c.doc.tracking.enabled = true;
         assert!(!c.apply_style(&ids, "Body3"));
+    }
+
+    #[test]
+    fn an_empty_paragraph_types_in_its_styles_character_format() {
+        let mut c = core(&["", "", ""]);
+        let ids: Vec<BlockId> = c.doc.blocks.iter().map(|b| b.id).collect();
+        assert!(c.define_style(StyleDef { id: "Big".into(), name: "大红".into(), size: Some(24.), color: Some(0xC00000), bold: Some(true), ..Default::default() }));
+        assert!(c.apply_style(&ids, "Big"));
+        let first = |c: &Core, id| c.block(id).unwrap().text.spans().next().map(|(_, m)| (m.size, m.color_hex, m.bold));
+        // Typing (keyboard), the input-method path and a tracked insertion.
+        c.sel = Selection::caret(Pos::new(ids[0], 0));
+        c.insert_text("甲");
+        c.replace_in_block(ids[1], 0..0, "乙");
+        c.doc.tracking.enabled = true;
+        c.sel = Selection::caret(Pos::new(ids[2], 0));
+        c.insert_text("丙");
+        for &id in &ids { assert_eq!(first(&c, id), Some((Some(24.), Some(0xC00000), true))); }
+        // A paragraph with text keeps typing in its runs' format, not the style's.
+        c.doc.tracking.enabled = false;
+        c.block_mut(ids[0]).unwrap().text.update_marks(0..3, |m| m.color_hex = Some(0x0000FF));
+        c.sel = Selection::caret(Pos::new(ids[0], 3));
+        c.insert_text("x");
+        assert_eq!(c.block(ids[0]).unwrap().text.spans().map(|(_, m)| m.color_hex).collect::<Vec<_>>(), [Some(0x0000FF)]);
     }
 }
