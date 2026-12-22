@@ -41,6 +41,15 @@ fn greeting() -> &'static str {
     }
 }
 
+/// Laid over a piece of chrome (title bar, Ribbon, status bar) while the
+/// active document has a modal up: clicks and hover stop here, so tabs,
+/// commands and their tooltips are out of reach and the dialog keeps focus.
+/// Over the title bar it still moves the window.
+pub(super) fn modal_shield(id: &'static str, title_bar: bool) -> Stateful<Div> {
+    let shield = div().id(id).debug_selector(move || id.to_string()).absolute().inset_0().occlude();
+    if title_bar { shield.title_bar() } else { shield }
+}
+
 /// The extensions 打开… accepts.
 pub fn open_extensions() -> Vec<SharedString> {
     ["docx", "docm", "dotx", "dotm", "doc", "wps", "rtf", "odt", "html", "htm", "xml", "docxxml", "md", "markdown", "txt", "xlsx", "xlsm", "xltx", "xls", "xlsb", "et", "ods", "csv", "tsv", "pdf", "pptx", "pptm", "potx", "ppsx", "ppt", "dps"].iter().map(|s| SharedString::from(*s)).collect()
@@ -84,7 +93,6 @@ impl OfficeWindow {
             let d = &self.tabs[ix].view;
             let (title, path, dirty, family) = (d.title(cx), d.path(cx), d.dirty(cx), d.family());
             let on = self.active == Some(ix) && !self.backstage;
-            let (tip_title, tip_path) = (title.clone(), path.clone());
             bar = bar.child(
                 self.tab_button(("tab", ix), on)
                     .max_w(px(220.))
@@ -93,7 +101,7 @@ impl OfficeWindow {
                         w.backstage = false;
                         w.switch_tab(ix, window, cx)
                     }))
-                    .tooltip(move |_window, cx| tab_tip(tip_title.clone(), tip_path.clone(), dirty, cx))
+                    .tip_label(tab_tip(&title, path.as_deref(), dirty), crate::ui::TipSide::Below)
                     .child(family_img(family, 16.))
                     .child(div().min_w_0().flex_1().text_size(px(13.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(ui_text(title)))
                     .when(dirty, |d| d.child(div().size(px(6.)).rounded_full().bg(fluent::accent(family)).flex_shrink_0()))
@@ -192,7 +200,9 @@ impl OfficeWindow {
                 .child(fluent::icon(if on { "lock_closed" } else { "lock_open" }, 16., if on { fluent::accent(family) } else { fluent::text_secondary() }))
                 .child(div().text_size(px(12.)).text_color(if on { fluent::accent(family) } else { fluent::text_secondary() }).child(if on { crate::settings::tr("已加密", "Encrypted") } else { crate::settings::tr("加密", "Encrypt") }))
         });
+        let modal = self.doc_modal(cx);
         bar.child(div().flex_1()).children(self.search_box(cx)).child(div().flex_1()).children(lock).child(div().no_drag().pr(px(6.)).text_size(px(12.)).text_color(fluent::text_secondary()).child(APP_NAME))
+            .when(modal, |b| b.child(modal_shield("title-modal-shield", true)))
     }
 
     /// Commands of the active document matching the search text.
@@ -564,7 +574,8 @@ impl OfficeWindow {
                 .child(btn("st-out", "zoom_out", crate::settings::tr("缩小", "Zoom out")).on_click(cx.listener(|w, _, window, cx| w.command_active(DocCommand::ZoomOut, window, cx))))
                 .child(div().w(px(36.)).flex().justify_center().child(ui_text(format!("{}%", st.zoom))))
                 .child(btn("st-in", "zoom_in", crate::settings::tr("放大", "Zoom in")).on_click(cx.listener(|w, _, window, cx| w.command_active(DocCommand::ZoomIn, window, cx))))
-                .child(btn("st-fit", "page_fit", crate::settings::tr("适应窗口", "Fit")).on_click(cx.listener(|w, _, window, cx| w.command_active(DocCommand::ZoomPageWidth, window, cx)))),
+                .child(btn("st-fit", "page_fit", crate::settings::tr("适应窗口", "Fit")).on_click(cx.listener(|w, _, window, cx| w.command_active(DocCommand::ZoomPageWidth, window, cx))))
+                .when(self.doc_modal(cx), |d| d.child(modal_shield("status-modal-shield", false))),
         )
     }
 }

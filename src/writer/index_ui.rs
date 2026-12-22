@@ -128,7 +128,7 @@ mod tests {
         let placed = v.pages.pages[0].bands.iter().flat_map(|b| b.placements.iter()).find(|p| p.id == idx).unwrap();
         assert!(placed.h >= 8. + 2. * super::layout::INDEX_LINE, "{}", placed.h);
         let _ = v.index_el("<index columns=\"2\"/>", 400., 1.);
-        let pdf = super::super::pdf::to_pdf_doc_with_warnings(v).unwrap().0;
+        let pdf = super::super::pdf::to_pdf_doc_with_warnings(v, window).unwrap().0;
         let text: String = pdf.pages[0].items.iter().filter_map(|i| match i { pureoffice_core::pdf::Item::Text { spans, .. } => Some(spans.iter().map(|s| s.text.as_str()).collect::<String>()), _ => None }).collect();
         assert!(text.contains("北京, 1") && text.contains("上海, 1"), "{text}");
         let ribbon: Vec<_> = super::super::ribbon::ribbon().commands().iter().map(|c| c.id).collect();

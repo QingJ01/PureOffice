@@ -113,6 +113,20 @@ fn outline_runs(text:&str,font:&str,size:f32)->Result<Vec<OutlineRun>,PrepareErr
     }).collect()
 }
 
+/// Pre-positioned glyphs (character, pen x, baseline y in px) of one face at
+/// `size` px as a single path — an equation's KaTeX run in a PDF. Also the
+/// indices of characters the face does not map, for the caller to draw as
+/// text in a fallback font. `None` path: nothing had an outline.
+pub fn glyph_outlines(data:&[u8],glyphs:&[(char,f32,f32)],size:f32)->(Option<Path>,Vec<usize>) {
+    let Ok(face)=ttf_parser::Face::parse(data,0) else {return (None,(0..glyphs.len()).collect())};
+    let scale=size/face.units_per_em() as f32;let mut path=PathBuilder::new();let (mut verbs,mut overflow,mut missing)=(0,false,vec![]);
+    for (i,&(ch,x,y)) in glyphs.iter().enumerate() {
+        let Some(id)=face.glyph_index(ch).filter(|g|g.0!=0) else {missing.push(i);continue};
+        face.outline_glyph(id,&mut Outline {path:&mut path,x,y,scale,verbs:&mut verbs,overflow:&mut overflow,limit:MAX_PATH_VERBS});
+    }
+    (if overflow {None} else {path.finish()},missing)
+}
+
 fn path(art:&WordArt,text:&str,w:f32,h:f32,font:&str) -> Result<Option<(Path,[f32;4])>,PrepareError> {
     if text.trim().is_empty() {return Ok(None);}
     let size=art.font_size.clamp(8.,144.); let mut path=PathBuilder::new(); let mut count=0; let mut verbs=0; let mut overflow=false;let mut missing=false;
@@ -260,6 +274,25 @@ mod tests {
         let colors=Colors {fill:Rgba {r:20,g:70,b:160,a:1.},gradient:None,outline:None,glow:None,shadow:Rgba {r:0,g:0,b:0,a:0.4}};
         let art=WordArt::default();
         assert!(prepare_with_font(&art,"مرحبا",240.,80.,&colors,"Noto Sans CJK SC").is_ok());
+    }
+
+    #[test]
+    fn glyph_outlines_place_glyphs_and_report_unmapped_characters() {
+        let data=include_bytes!("../../../assets/fonts/katex/KaTeX_Main-Regular.ttf");
+        let (path,missing)=glyph_outlines(data,&[('E',0.,20.),(' ',12.,20.),('中',20.,20.),('m',30.,20.)],18.);
+        let b=path.unwrap().bounds();assert_eq!(missing,vec![2]);
+        assert!(b.left()>=0.&&b.left()<2.&&b.right()>40.&&b.bottom()<=20.5&&b.top()>5.,"{b:?}");
+    }
+
+    #[test]
+    fn system_ui_font_requests_still_yield_outlines() {
+        // Recent macOS ships SFNS.ttf with outlines ttf-parser cannot read:
+        // the document's system font must fall back to a face that has paths.
+        let colors=Colors {fill:Rgba {r:20,g:70,b:160,a:1.},gradient:None,outline:None,glow:None,shadow:Rgba {r:0,g:0,b:0,a:0.4}};
+        for font in ["",".SystemUIFont"] {
+            let prepared=prepare_with_font_checked(&WordArt::default(),"ArtWord",240.,90.,&colors,font).unwrap();
+            assert!(!prepared.layers.is_empty()&&prepared.bounds.is_some_and(|b|b[2]-b[0]>50.),"{font:?} drew nothing");
+        }
     }
 
     #[test]

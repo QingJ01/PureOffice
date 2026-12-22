@@ -70,15 +70,52 @@ fn face_data(id:fontdb::ID)->Option<(Arc<Vec<u8>>,u32)> {
     Some(loaded)
 }
 
-fn system_face_for_char(ch:char,span:&Span)->Option<Face> {
-    static CACHE:OnceLock<Mutex<HashMap<(char,bool,bool),Option<Face>>>>=OnceLock::new();
-    let cache=CACHE.get_or_init(Default::default);let key=(ch,span.bold,span.italic);
+/// Discards outline verbs: only whether a glyph has an outline matters.
+struct NoOutline;
+impl ttf_parser::OutlineBuilder for NoOutline {fn move_to(&mut self,_:f32,_:f32) {} fn line_to(&mut self,_:f32,_:f32) {} fn quad_to(&mut self,_:f32,_:f32,_:f32,_:f32) {} fn curve_to(&mut self,_:f32,_:f32,_:f32,_:f32,_:f32,_:f32) {} fn close(&mut self) {}}
+
+/// Whether ttf-parser can turn `ch` in this face into a path. Recent macOS
+/// (the macos-15 CI runner too) ships the system UI font, SFNS.ttf, with
+/// outlines it cannot read: the cmap maps every letter, every path is empty.
+fn outlines(face:&ttf_parser::Face,ch:char)->bool {
+    face.glyph_index(ch).filter(|g|g.0!=0).is_some_and(|g|ch.is_whitespace()||face.outline_glyph(g,&mut NoOutline).is_some())
+}
+
+/// A face WordArt can draw: a probe glyph (the first of a few common
+/// letters it maps) has an outline.
+fn outline_capable(face:&Face)->bool {
+    ttf_parser::Face::parse(&face.data,face.index).ok().is_some_and(|f|['H','a','0','中','あ','가','ا','א'].into_iter().find(|ch|f.glyph_index(*ch).is_some_and(|g|g.0!=0)).is_none_or(|ch|outlines(&f,ch)))
+}
+
+/// Stand-in for a requested face that cannot be outlined: an outline-capable
+/// sans serif at the same weight and slant, Arial first (installed on every
+/// desktop platform, Helvetica's metrics).
+fn outline_substitute(span:&Span)->Option<Face> {
+    static CACHE:OnceLock<Mutex<HashMap<(bool,bool),Option<Face>>>>=OnceLock::new();
+    let cache=CACHE.get_or_init(Default::default);let key=(span.bold,span.italic);
     if let Ok(cache)=cache.lock() && let Some(face)=cache.get(&key) {return face.clone();}
     let db=database();
-    let id=db.faces().find_map(|info|db.with_face_data(info.id,|data,index| {
+    let found=[fontdb::Family::Name("Arial"),fontdb::Family::Name("Helvetica Neue"),fontdb::Family::Name("Helvetica"),fontdb::Family::SansSerif].into_iter().find_map(|family| {
+        let id=db.query(&fontdb::Query {families:&[family],weight:if span.bold {fontdb::Weight::BOLD} else {fontdb::Weight::NORMAL},style:if span.italic {fontdb::Style::Italic} else {fontdb::Style::Normal},..Default::default()})?;
+        let (data,index)=face_data(id)?;let face=Face {data,index,bold:span.bold,italic:span.italic};
+        outline_capable(&face).then_some(face)
+    }).or_else(||if span.bold {bold()} else {regular()}.filter(|f|outline_capable(f)).cloned());
+    if let Ok(mut cache)=cache.lock() {cache.insert(key,found.clone());}
+    found
+}
+
+/// `outline`: WordArt paths, so the face must outline `ch`, and LastResort
+/// (macOS maps every code point to its placeholder boxes) does not count —
+/// a character only it covers is a missing glyph.
+fn system_face_for_char(ch:char,span:&Span,outline:bool)->Option<Face> {
+    static CACHE:OnceLock<Mutex<HashMap<(char,bool,bool,bool),Option<Face>>>>=OnceLock::new();
+    let cache=CACHE.get_or_init(Default::default);let key=(ch,span.bold,span.italic,outline);
+    if let Ok(cache)=cache.lock() && let Some(face)=cache.get(&key) {return face.clone();}
+    let db=database();
+    let id=db.faces().filter(|info|!outline||info.post_script_name!="LastResort").find_map(|info|db.with_face_data(info.id,|data,index| {
         let face=ttf_parser::Face::parse(data,index).ok()?;
         face.glyph_index(ch).filter(|glyph|glyph.0!=0)?;
-        Some(info.id)
+        (!outline||outlines(&face,ch)).then_some(info.id)
     }).flatten());
     let found=id.and_then(face_data).map(|(data,index)|Face {data,index,bold:span.bold,italic:span.italic});
     if let Ok(mut cache)=cache.lock() {if cache.len()>=512 {cache.clear();}cache.insert(key,found.clone());}
@@ -101,10 +138,15 @@ fn face(span: &Span) -> Option<Face> {
     if span.bold {bold()} else {regular()}.cloned()
 }
 
-fn runs(span:&Span) -> Vec<(Face,&str)> {
-    let Some(primary)=face(span) else {return vec![]};
-    let fallback=if span.bold {bold()} else {regular()};
-    let system=face(&Span {text:String::new(),font:String::new(),size:span.size,bold:span.bold,italic:span.italic,color:span.color,bg:None,underline:false,strike:false});
+fn runs(span:&Span) -> Vec<(Face,&str)> {runs_for(span,false)}
+
+/// `outline`: faces for WordArt paths — ones ttf-parser cannot outline are
+/// swapped for `outline_substitute`, and per-character fallback skips them.
+fn runs_for(span:&Span,outline:bool) -> Vec<(Face,&str)> {
+    let usable=|face:Option<Face>|if outline {face.and_then(|f|if outline_capable(&f) {Some(f)} else {outline_substitute(span)})} else {face};
+    let Some(primary)=usable(face(span)) else {return vec![]};
+    let fallback=if span.bold {bold()} else {regular()}.filter(|f|!outline||outline_capable(f));
+    let system=usable(face(&Span {text:String::new(),font:String::new(),size:span.size,bold:span.bold,italic:span.italic,color:span.color,bg:None,underline:false,strike:false}));
     let parsed=ttf_parser::Face::parse(&primary.data,primary.index).ok();
     let parsed_system=system.as_ref().and_then(|face|ttf_parser::Face::parse(&face.data,face.index).ok());
     let parsed_fallback=fallback.and_then(|face|ttf_parser::Face::parse(&face.data,face.index).ok());
@@ -114,7 +156,7 @@ fn runs(span:&Span) -> Vec<(Face,&str)> {
             else if parsed_system.as_ref().is_some_and(|f|f.glyph_index(ch).is_some()) {system.as_ref().unwrap()}
             else if parsed_fallback.as_ref().is_some_and(|f|f.glyph_index(ch).is_some()) {fallback.unwrap()}
             else if ttf_parser::Face::parse(&previous.data,previous.index).ok().and_then(|f|f.glyph_index(ch)).is_some_and(|glyph|glyph.0!=0) {&previous}
-            else {dynamic.entry(ch).or_insert_with(||system_face_for_char(ch,span).unwrap_or_else(||primary.clone()))};
+            else {dynamic.entry(ch).or_insert_with(||system_face_for_char(ch,span,outline).unwrap_or_else(||primary.clone()))};
         if i>start&&(!Arc::ptr_eq(&previous.data,&selected.data)||previous.index!=selected.index) {out.push((previous.clone(),&span.text[start..i]));start=i;}
         previous=selected.clone();
     }
@@ -123,7 +165,7 @@ fn runs(span:&Span) -> Vec<(Face,&str)> {
 
 pub(crate) fn outline_runs(font:&str,text:&str)->Vec<(Arc<Vec<u8>>,u32,String)> {
     let span=Span {text:text.into(),font:font.into(),size:12.,bold:true,italic:false,color:crate::palette::Rgba {r:0,g:0,b:0,a:1.},bg:None,underline:false,strike:false};
-    runs(&span).into_iter().map(|(face,text)|(face.data,face.index,text.into())).collect()
+    runs_for(&span,true).into_iter().map(|(face,text)|(face.data,face.index,text.into())).collect()
 }
 
 fn variations(f:&Face,size:f32)->Vec<(ttf_parser::Tag,f32)> {
@@ -386,7 +428,7 @@ mod tests {
         let span=Span {text:"AمرحباZ".into(),font:"Noto Sans CJK SC".into(),size:16.,bold:false,italic:false,color:crate::palette::hex(0),bg:None,underline:false,strike:false};
         let primary=face(&span).unwrap();let parsed=ttf_parser::Face::parse(&primary.data,primary.index).unwrap();
         assert!("مرحبا".chars().all(|ch|parsed.glyph_index(ch).is_none_or(|glyph|glyph.0==0)));
-        let first=system_face_for_char('م',&span).unwrap();let second=system_face_for_char('ر',&span).unwrap();
+        let first=system_face_for_char('م',&span,false).unwrap();let second=system_face_for_char('ر',&span,false).unwrap();
         assert!(Arc::ptr_eq(&first.data,&second.data));
         let resolved=runs(&span);
         assert_eq!(resolved.iter().map(|(_,text)|*text).collect::<String>(),span.text);

@@ -550,7 +550,7 @@ pub fn ribbon() -> Ribbon<SlidesView> {
 mod tests {
     use super::SlidesView;
     use crate::office::DocView;
-    use gpui::{AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window, div, px, size};
+    use gpui::{AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, Modifiers, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window, div, px, size};
 
     /// The office window's part: the view hands its ribbon up.
     struct Host { slides: Entity<SlidesView> }
@@ -562,6 +562,68 @@ mod tests {
     }
 
     fn draw(cx: &mut VisualTestContext) { cx.update(|window, app| window.draw(app).clear()); }
+
+    /// The office window around the view: its root takes the focus of clicks
+    /// that nothing inside keeps.
+    struct Shell { slides: Entity<SlidesView>, focus: FocusHandle }
+    impl Render for Shell {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let ribbon = self.slides.update(cx, |v, cx| v.ribbon(window, cx).expect("Slides ribbon"));
+            div().size_full().flex().flex_col().track_focus(&self.focus).key_context("Office").child(ribbon).child(div().flex_1().child(self.slides.clone()))
+        }
+    }
+
+    #[gpui::test]
+    fn cmd_m_adds_a_slide_after_ribbon_clicks_but_not_while_typing(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        // ⌘M is also the window's 最小化 binding.
+        cx.update(crate::app::bind_keys);
+        let (shell, cx) = cx.add_window_view(|window, cx| Shell { slides: cx.new(|cx| SlidesView::build(pureoffice_slides::Presentation::new(), None, "New slide".into(), window, cx)), focus: cx.focus_handle() });
+        let view = shell.update(cx, |h, _| h.slides.clone());
+        cx.simulate_resize(size(px(1500.), px(1000.)));
+        draw(cx);
+        let state = |cx: &mut VisualTestContext| view.update(cx, |v, _| (v.pres.slides.len(), v.current));
+        // A shape selected on the canvas: the new slide goes after the current one.
+        view.update_in(cx, |v, window, cx| { v.selected = Some(0); window.focus(&v.focus); cx.notify(); });
+        draw(cx);
+        cx.simulate_keystrokes("cmd-m");
+        assert_eq!(state(cx), (2, 1));
+        view.update(cx, |v, _| assert_eq!(v.selected, None));
+        // After Ribbon commands (复制幻灯片, 上移) and with a shape selected, ⌘M still reaches the slides.
+        for id in ["sl-dup", "sl-up"] {
+            draw(cx);
+            let at = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} on the Ribbon")).center();
+            let before = state(cx);
+            cx.simulate_click(at, Modifiers::default());
+            view.update(cx, |v, cx| { v.selected = Some(0); cx.notify(); });
+            draw(cx);
+            let shell_focus = shell.update(cx, |s, _| s.focus.clone());
+            assert!(!cx.update(|window, _| shell_focus.is_focused(window)), "{id}: the shell does not take the keys");
+            let mid = state(cx);
+            cx.simulate_keystrokes("cmd-m");
+            assert_eq!(state(cx), (mid.0 + 1, mid.1 + 1), "{id} (from {before:?}): ⌘M adds after the current slide");
+        }
+        // Typing in a text box: ⌘M adds nothing and the caret stays.
+        view.update_in(cx, |v, window, cx| { v.selected = Some(0); v.begin_edit(window, cx); });
+        cx.run_until_parked();
+        draw(cx);
+        let before = state(cx);
+        cx.simulate_keystrokes("cmd-m");
+        assert_eq!(state(cx), before);
+        cx.simulate_input("abc");
+        view.update(cx, |v, _| { assert!(v.rich.is_some()); assert_eq!(pureoffice_slides::rich::flat(&v.rich_body().unwrap()), "abc"); });
+        // A Ribbon click while typing keeps the caret.
+        let bold = cx.debug_bounds("sl-b").expect("加粗").center();
+        cx.simulate_click(bold, Modifiers::default());
+        draw(cx);
+        view.update_in(cx, |v, window, _| assert!(v.rich_focus().is_some_and(|f| f.is_focused(window)), "still typing after the Ribbon click"));
+        cx.simulate_keystrokes("escape");
+        // Typing notes: ⌘M adds nothing either.
+        view.update_in(cx, |v, window, cx| window.focus(&v.notes.focus_handle(cx)));
+        let before = state(cx);
+        cx.simulate_keystrokes("cmd-m");
+        assert_eq!(state(cx), before);
+    }
 
     #[gpui::test]
     fn table_tools_show_only_while_a_table_is_selected(cx: &mut TestAppContext) {

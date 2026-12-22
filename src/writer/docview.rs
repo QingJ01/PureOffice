@@ -882,7 +882,7 @@ impl DocView for WriterView {
         if self.pages_stale || self.pages.pages.is_empty() {
             self.repaginate(window);
         }
-        let (doc,warnings)=match super::pdf::to_pdf_doc_with_warnings(self) {Ok(doc)=>doc,Err(e)=>{self.toast(&format!("PDF 预览失败 / Preview failed: {e}"));cx.notify();return None;}};
+        let (doc,warnings)=match super::pdf::to_pdf_doc_with_warnings(self, window) {Ok(doc)=>doc,Err(e)=>{self.toast(&format!("PDF 预览失败 / Preview failed: {e}"));cx.notify();return None;}};
         if let Some(warning)=warnings.first() {self.toast(warning);cx.notify();}
         pureoffice_core::pdf::render(&doc).ok()
     }

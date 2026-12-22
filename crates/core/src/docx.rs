@@ -2356,6 +2356,40 @@ mod tests {
         assert_eq!(imported.doc.tracking.author, doc.tracking.author);
     }
 
+    /// Typing and backspacing under 修订 continue one revision each; the
+    /// merged runs export as one w:ins / w:del and come back as one change.
+    #[test]
+    fn continued_typing_revisions_round_trip_as_one_change() {
+        use crate::editor::core::{Core, Pos, Selection};
+        let mut doc = Document { blocks: vec![Block::text("abc")], ..Default::default() };
+        doc.tracking.enabled = true;
+        doc.tracking.author = "Ada".into();
+        let mut core = Core::new(doc);
+        let id = core.doc.blocks[0].id;
+        core.sel = Selection::caret(Pos::new(id, 1));
+        for ch in ["修", "订", "x", "y"] { core.insert_text(ch); core.break_coalescing(); }
+        core.sel = Selection::caret(Pos::new(id, core.len_of(id)));
+        for _ in 0..2 { core.backspace(); core.break_coalescing(); }
+        let changes = |text: &RichText| -> Vec<(String, Tracked)> {
+            let mut out: Vec<(String, Tracked)> = Vec::new();
+            for (r, m) in text.spans() {
+                let Some(t) = &m.tracked else { continue };
+                match out.last_mut() { Some((s, last)) if last == t => s.push_str(&text.text[r]), _ => out.push((text.text[r].to_string(), t.clone())) }
+            }
+            out
+        };
+        let before = changes(core.text_of(id).unwrap());
+        assert_eq!(before.iter().map(|(s, t)| (s.as_str(), t.kind)).collect::<Vec<_>>(), vec![("修订xy", TrackKind::Ins), ("bc", TrackKind::Del)]);
+        let bytes = export(&core.doc, &Options::default()).bytes;
+        let body = unzip(&bytes)["word/document.xml"].clone();
+        assert_eq!((body.matches("<w:ins ").count(), body.matches("<w:del ").count()), (1, 1), "{body}");
+        let imported = import(&bytes, &ImportOptions::default()).unwrap();
+        let paragraph = imported.doc.blocks.iter().find(|b| b.text.text == "a修订xybc").unwrap();
+        assert_eq!(changes(&paragraph.text), before);
+        let reparsed = crate::docxml::parse(&crate::docxml::serialize(&core.doc)).unwrap();
+        assert_eq!(changes(&reparsed.blocks[0].text), before);
+    }
+
     #[test]
     fn writer_revision_metadata_round_trips_through_docx() {
         let mut doc = Document::default();

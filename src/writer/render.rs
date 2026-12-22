@@ -1330,8 +1330,7 @@ pub fn desk() -> Hsla {
 
 /// The status bar's fields.
 pub fn status_text(view: &WriterView) -> Vec<String> {
-    let doc = &view.core.doc;
-    let words = crate::docinfo::word_count(&doc.blocks.iter().map(|b| b.text.plain_text()).collect::<Vec<_>>().join(""));
+    let words = view.document_word_count();
     let page = view.current_page();
     vec![
         format!("页码: {}/{}", page.max(1), view.pages.len().max(1)),

@@ -1678,6 +1678,10 @@ impl Interactivity {
                             } else {
                                 None
                             };
+                            // pureoffice: let `prepaint_tooltip` see whether this hitbox is covered.
+                            if let (Some(tooltip_id), Some(hitbox)) = (self.tooltip_id, hitbox.as_ref()) {
+                                window.set_tooltip_source(tooltip_id, hitbox.id);
+                            }
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
@@ -2714,6 +2718,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
 /// TODO: There's a minor bug due to the use of absolute bounds while checking during prepaint - it
 /// does not know if the hitbox is occluded. In the case where a tooltip gets displayed and then
 /// gets occluded after display, it will stick around until the mouse exits the hover bounds.
+/// (pureoffice: fixed for div tooltips: `Window::prepaint_tooltip` hit-tests the owner's hitbox.)
 fn handle_tooltip_mouse_move(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
@@ -2826,7 +2831,9 @@ fn handle_tooltip_check_visible_and_update(
         CancelHide(AnyTooltip),
     }
 
-    let is_hovered = check_is_hovered(window)
+    // pureoffice: `tooltip_source_covered` means the owner's hitbox lost the hover this frame
+    // (an overlay or modal veil now lies over it), which the bounds check cannot see.
+    let is_hovered = (!window.tooltip_source_covered && check_is_hovered(window))
         || (tooltip_is_hoverable && tooltip_bounds.contains(&window.mouse_position()));
     let action = match active_tooltip.borrow().as_ref() {
         Some(ActiveTooltip::Visible { tooltip, .. }) => {

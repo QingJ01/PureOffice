@@ -38,9 +38,9 @@ pub fn export_pdf(view: &mut WriterView, window: &mut Window, cx: &mut Context<W
     let picked = crate::transfer::save_path(&name, cx);
     cx.spawn_in(window, async move |this, cx| {
         let Some(path) = picked.await else { return };
-        this.update(cx, |view, cx| {
+        this.update_in(cx, |view, window, cx| {
             if let Err(e)=validate_word_art(&view.core.doc) {view.toast(&e); cx.notify(); return;}
-            let (doc,warnings) = match to_pdf_doc_with_warnings(view) {Ok(doc)=>doc,Err(e)=>{view.toast(&format!("PDF 导出失败 / Export failed: {e}"));cx.notify();return;}};
+            let (doc,warnings) = match to_pdf_doc_with_warnings(view, window) {Ok(doc)=>doc,Err(e)=>{view.toast(&format!("PDF 导出失败 / Export failed: {e}"));cx.notify();return;}};
             if let Err(e) = pdf::write(&doc, &path) {
                 eprintln!("export pdf: {e}");
                 view.toast(&format!("PDF 导出失败 / Export failed: {e}")); cx.notify();
@@ -68,7 +68,7 @@ pub fn print_doc(view: &mut WriterView, window: &mut Window, cx: &mut Context<Wr
     if view.pages_stale || view.pages.pages.is_empty() {
         view.repaginate(window);
     }
-    let (doc,warnings) = match to_pdf_doc_with_warnings(view) {Ok(doc)=>doc,Err(e)=>{view.toast(&format!("PDF 打印失败 / Print failed: {e}"));cx.notify();return;}};
+    let (doc,warnings) = match to_pdf_doc_with_warnings(view, window) {Ok(doc)=>doc,Err(e)=>{view.toast(&format!("PDF 打印失败 / Print failed: {e}"));cx.notify();return;}};
     if let Some(warning)=warnings.first() {view.toast(warning);cx.notify();}
     let title = view.document_title();
     if let Err(e) = pureoffice_core::print::print(&doc, &title) {
@@ -84,9 +84,16 @@ pub fn to_pdf_doc(view: &WriterView) -> Result<PdfDoc, String> {
     build(&view.core.doc, view.page_setup(), &view.pages, &view.toc)
 }
 
-pub fn to_pdf_doc_with_warnings(view:&WriterView)->Result<(PdfDoc,Vec<&'static str>),String> {
-    build_with_warnings(&view.core.doc,view.page_setup(),&view.pages,&view.toc)
+/// Export, print and 打印预览: equations laid out with the window's text
+/// system, as on screen.
+pub fn to_pdf_doc_with_warnings(view:&WriterView,window:&mut Window)->Result<(PdfDoc,Vec<&'static str>),String> {
+    build_with_warnings(&view.core.doc,view.page_setup(),&view.pages,&view.toc,&mut |src,row_w,no,color|Some(super::equations::eq_geom(0,src,crate::editor::math::FONT_PX,row_w,color,no,window)))
 }
+
+/// Lays an inline equation out for the PDF: (LaTeX source, row width, its
+/// first `katexEqnNo`, ink) → its box. `None` (no window) leaves the room
+/// blank.
+pub type EqLayout<'a> = &'a mut dyn FnMut(&str,f32,u32,Hsla)->Option<super::equations::EqGeom>;
 
 pub fn validate_word_art(doc:&Document) -> Result<Vec<&'static str>,String> {
     let mut error=None;
@@ -106,14 +113,21 @@ pub fn validate_word_art(doc:&Document) -> Result<Vec<&'static str>,String> {
 /// `Pages` → paint ops; pure, so tests can drive it without a `WriterView`.
 #[cfg(test)]
 pub fn build(doc: &Document, setup: &crate::page::PageSetup, pages: &layout::Pages, toc: &[TocEntry]) -> Result<PdfDoc,String> {
-    build_with_warnings(doc,setup,pages,toc).map(|(doc,_)|doc)
+    build_with_warnings(doc,setup,pages,toc,&mut |_,_,_,_|None).map(|(doc,_)|doc)
 }
 
-pub fn build_with_warnings(doc:&Document,setup:&crate::page::PageSetup,pages:&layout::Pages,toc:&[TocEntry])->Result<(PdfDoc,Vec<&'static str>),String> {
+/// Paper is light: `Theme::*` ink is the light palette whatever the window
+/// shows (dark mode printed near-white text).
+pub fn build_with_warnings(doc:&Document,setup:&crate::page::PageSetup,pages:&layout::Pages,toc:&[TocEntry],eq:EqLayout)->Result<(PdfDoc,Vec<&'static str>),String> {
+    theme::light(||build_light(doc,setup,pages,toc,eq))
+}
+
+fn build_light(doc:&Document,setup:&crate::page::PageSetup,pages:&layout::Pages,toc:&[TocEntry],eq:EqLayout)->Result<(PdfDoc,Vec<&'static str>),String> {
     let mut warnings=Vec::new();
     let total = pages.pages.len();
     let note_nos=super::notes::note_numbers(doc);
     let index=super::index_ui::index_lines(doc,pages);
+    let eq_first=super::equations::eq_numbers(doc);
     let (doc_w, doc_h) = setup.size_px();
     let paper = setup.page_color.map(|c| palette::hex(c & 0xFF_FFFF));
     let watermark = setup.watermark.clone();
@@ -187,12 +201,21 @@ pub fn build_with_warnings(doc:&Document,setup:&crate::page::PageSetup,pages:&la
                         ly += line.h_or(placed.style.line);
                         continue;
                     }
-                    paint_rich(&mut out,&slice,&spec,(text_x + extra,ly,(text_w - extra).max(8.)),match placed.align {
+                    let align=match placed.align {
                             Align::Center => PdfAlign::Center,
                             Align::Right => PdfAlign::Right,
                             Align::Justify => PdfAlign::Left,
                             Align::Left => PdfAlign::Left,
-                        },line.h_or(placed.style.line));
+                        };
+                    let row=(text_x + extra,ly,(text_w - extra).max(8.));
+                    let eqs=super::equations::eq_spans(&slice);
+                    if eqs.is_empty() {paint_rich(&mut out,&slice,&spec,row,align,line.h_or(placed.style.line));}
+                    else {
+                        // `katexEqnNo`: the block's first plus those of earlier lines.
+                        let mut no=eq_first.get(&block.id).copied().unwrap_or(0)+super::equations::eq_spans(&block.text).iter().filter(|(ix,_)|*ix<line.start).map(|(_,src)|crate::editor::math::numbers_in(src)).sum::<u32>();
+                        let geoms=eqs.iter().map(|(ix,src)|{let g=eq(src,row.2,no,spec.color);no+=crate::editor::math::numbers_in(src);(*ix,g)}).collect::<Vec<_>>();
+                        paint_with_equations(&mut out,&slice,&spec,row,align,line.h_or(placed.style.line),&geoms);
+                    }
                     ly += line.h_or(placed.style.line);
                 }
             }
@@ -383,6 +406,25 @@ fn paint_rich(out:&mut PagePaint,rt:&RichText,spec:&TextSpec,(x,y,w):(f32,f32,f3
     let spans=spans_for(rt,spec);
     if !rt.spans().any(|(_,m)|m.vert.is_some()) {out.items.push(Item::Text {x,y,w,align,line,spans});return;}
     let groups=rt.spans().map(|(range,m)| {let rich=super::render::slice_rich(rt,range);let spans=spans_for(&rich,spec);let dy=layout::vert_offset(m.vert,m.size.map(|v|v*crate::page::PX_PER_PT).unwrap_or(spec.size));(spans,dy)}).collect();out.items.push(Item::TextRow {x,y,w,align,line,groups});
+}
+
+/// A line holding inline equations: its text pieces as text, each U+FFFC as
+/// the formula's vectors in its advance (on screen it is shaped as an
+/// invisible stand-in; the text renderers would print it as "–"). The box's
+/// middle sits on the line's middle, as `equations::measure` sizes the row.
+fn paint_with_equations(out:&mut PagePaint,rt:&RichText,spec:&TextSpec,(x,y,w):(f32,f32,f32),align:PdfAlign,line:f32,eqs:&[(usize,Option<super::equations::EqGeom>)]) {
+    type Piece<'a>=(Option<RichText>,Option<&'a super::equations::EqGeom>,f32);
+    let text=|pieces:&mut Vec<Piece>,r:std::ops::Range<usize>| if r.start<r.end {let rich=super::render::slice_rich(rt,r);let pw=pdf::text_width(&spans_for(&rich,spec));pieces.push((Some(rich),None,pw));};
+    let mut pieces:Vec<Piece>=vec![];let mut cur=0;
+    for (ix,g) in eqs {text(&mut pieces,cur..*ix);pieces.push((None,g.as_ref(),g.as_ref().map_or(0.,|g|g.adv)));cur=ix+'\u{fffc}'.len_utf8();}
+    text(&mut pieces,cur..rt.text.len());
+    let total:f32=pieces.iter().map(|p|p.2).sum();
+    let mut cx=x+match align {PdfAlign::Center=>((w-total)/2.).max(0.),PdfAlign::Right=>(w-total).max(0.),_=>0.};
+    for (rich,geom,pw) in pieces {
+        if let Some(rich)=rich {paint_rich(out,&rich,spec,(cx,y,pw+1.),PdfAlign::Left,line);}
+        if let Some(g)=geom {out.items.extend(g.pdf_items((cx,y+line/2.)));}
+        cx+=pw;
+    }
 }
 
 /// 竖排: one character per item, as `vertical::place` lays them out.
@@ -1216,13 +1258,13 @@ mod tests {
         let warnings=validate_word_art(&doc).unwrap();assert_eq!(warnings,vec![pureoffice_core::wordart::PDF_FONT_WARNING]);
         let mut setup=crate::page::PageSetup::default();setup.footer.page_number=false;
         let pages=layout::paginate(&doc,&setup,&mut |b,s,w|layout::para_lines(&b.text.text,s,w));
-        let (painted,assembly_warnings)=build_with_warnings(&doc,&setup,&pages,&[]).unwrap();assert_eq!(warnings,assembly_warnings);
+        let (painted,assembly_warnings)=build_with_warnings(&doc,&setup,&pages,&[],&mut |_,_,_,_|None).unwrap();assert_eq!(warnings,assembly_warnings);
         for renderer in [pdf::render,pureoffice_core::pdf_portable::render] {
             let parsed=pureoffice_pdf::Pdf::open(renderer(&painted).unwrap()).unwrap();let text=(0..painted.pages.len()).map(|i|parsed.text(i)).collect::<Vec<_>>().join("\n");
             for source in [source,"AzureRim","Ordinary body survives"] {assert_eq!(text.matches(source).count(),1,"{text:?}");}
         }
         let BlockKind::TextBox(textbox)=&mut doc.blocks[0].kind else {unreachable!()};textbox.word_art.as_mut().unwrap().outline_width=f32::NAN;
-        assert!(validate_word_art(&doc).is_err());assert!(build_with_warnings(&doc,&setup,&pages,&[]).is_err());
+        assert!(validate_word_art(&doc).is_err());assert!(build_with_warnings(&doc,&setup,&pages,&[],&mut |_,_,_,_|None).is_err());
     }
 
     #[test]
@@ -1278,6 +1320,43 @@ mod tests {
     }
     use super::*;
     use crate::model::Run;
+
+    /// 打印预览 / 导出 PDF of `行内公式 E = mc^2 结束`: the formula is KaTeX
+    /// glyph outlines in its advance between the text pieces — never the
+    /// U+FFFC the text renderers print as "–".
+    #[gpui::test]
+    fn inline_equation_prints_as_vectors_between_its_text(cx:&mut gpui::TestAppContext) {
+        let mut text=RichText::plain("行内公式 ");text.push("\u{fffc}",crate::model::Marks {inline:Some(crate::docxml::to_inline(crate::model::InlineKind::Equation("E = mc^2".into()))),..Default::default()});text.push(" 结束",Default::default());
+        let doc=Document {blocks:vec![Block::new(BlockKind::Text,text)],..Default::default()};
+        let v=cx.add_window(|window,cx|WriterView::build(doc,None,Default::default(),window,cx));
+        v.update(cx,|v,window,_| {
+            v.repaginate(window);
+            let items=to_pdf_doc_with_warnings(v,window).unwrap().0.pages.remove(0).items;
+            let texts:Vec<(f32,String)>=items.iter().filter_map(|i|match i {Item::Text {x,spans,..}=>Some((*x,spans.iter().map(|s|s.text.as_str()).collect())),_=>None}).collect();
+            assert!(texts.iter().all(|(_,t)|!t.contains('\u{fffc}')&&!t.contains('–')),"{texts:?}");
+            let at=|want:&str|texts.iter().find(|(_,t)|t.trim()==want).map(|(x,_)|*x).unwrap_or_else(||panic!("{want} in {texts:?}"));
+            let glyphs:Vec<f32>=items.iter().filter_map(|i|match i {Item::ArtPath {layer}=>Some(layer.transform[4]),_=>None}).collect();
+            assert!(!glyphs.is_empty(),"formula glyphs");
+            let (before,after)=(at("行内公式"),at("结束"));
+            assert!(glyphs.iter().all(|x|*x>before&&*x<after),"formula between its text: {before} {glyphs:?} {after}");
+            // The window-less builder leaves the room blank instead.
+            let blank=build(&v.core.doc,v.page_setup(),&v.pages,&v.toc).unwrap();
+            assert_eq!(count_item(&blank.pages[0].items,&|i|matches!(i,Item::ArtPath {..})),0);
+            // KaTeX's SVG pieces (the √) print as paths clipped to their box.
+            let id=v.core.doc.blocks[0].id;let pos=crate::editor::core::Pos::new(id,"行内公式 ".len());
+            v.core.set_equation_source(pos,"\\sqrt{x}");v.pages_stale=true;v.repaginate(window);
+            let items=to_pdf_doc_with_warnings(v,window).unwrap().0.pages.remove(0).items;
+            let clips:Vec<_>=items.iter().filter_map(|i|match i {Item::Clip {x,y,w,h,items}=>Some(([*x,*y,*w,*h],items)),_=>None}).collect();
+            assert!(!clips.is_empty(),"√ piece");
+            for ([x,y,w,h],inner) in clips {
+                assert!(inner.iter().any(|i|matches!(i,Item::ArtPath {..})));
+                for i in inner {if let Item::ArtPath {layer}=i {
+                    let b=layer.path.bounds();let t=layer.transform;let (l,top)=(t[0]*b.left()+t[2]*b.top()+t[4],t[1]*b.left()+t[3]*b.top()+t[5]);
+                    assert!(l<x+w&&l>=x-w&&top<y+h&&top>=y-h,"path at ({l},{top}) outside its box {:?}",[x,y,w,h]);
+                }}
+            }
+        }).unwrap();
+    }
 
     /// End-to-end without a window: a document → `para_lines` pagination →
     /// paint ops → Quartz. The artifact it writes is the M2 sample.

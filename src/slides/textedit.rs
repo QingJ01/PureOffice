@@ -583,6 +583,46 @@ mod tests {
         view.update(cx, |v, _| assert_eq!(pureoffice_slides::rich::flat(&v.rich_body().unwrap()), ""));
     }
 
+    /// 「单击此处添加标题」 and the like go as soon as the placeholder is typed
+    /// into, and stay gone once it has text.
+    #[gpui::test]
+    fn placeholders_drop_their_prompt_while_and_after_typing(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+        cx.update(crate::input::bind_keys);
+        let (host, cx) = cx.add_window_view(|window, cx| Host { slides: cx.new(|cx| SlidesView::build(pureoffice_slides::Presentation::new(), None, "Prompt".into(), window, cx)) });
+        let view = host.update(cx, |h, _| h.slides.clone());
+        cx.simulate_resize(size(px(1500.), px(1000.)));
+        // Slide 1: title and subtitle; slide 2 (新建幻灯片): title and body.
+        view.update(cx, |v, cx| v.new_slide(cx));
+        draw(cx);
+        let prompt = |v: &SlidesView, slide: usize, i: usize| super::super::draw::prompt(v, &v.pres.slides[slide].shapes[i]);
+        for slide in [0, 1] {
+            let n = view.update(cx, |v, cx| { v.current = slide; v.selected = None; cx.notify(); v.pres.slides[slide].shapes.len() });
+            draw(cx);
+            for i in 0..n {
+                let kind = view.update(cx, |v, _| v.pres.slides[slide].shapes[i].ph.clone().unwrap().0);
+                view.update(cx, |v, _| assert!(prompt(v, slide, i).is_some(), "{kind}: prompts while empty"));
+                view.update_in(cx, |v, w, cx| { v.selected = Some(i); v.begin_edit(w, cx); });
+                cx.run_until_parked();
+                draw(cx);
+                view.update(cx, |v, _| assert_eq!(prompt(v, slide, i), None, "{kind}: the caret, not the prompt"));
+                // An input method's marked text, then the committed words.
+                view.update_in(cx, |v, w, cx| v.replace_and_mark_text_in_range(None, "nian", None, w, cx));
+                view.update(cx, |v, _| assert_eq!(prompt(v, slide, i), None, "{kind}: none under marked text"));
+                view.update_in(cx, |v, w, cx| v.replace_text_in_range(None, "年度", w, cx));
+                cx.simulate_input(" Q4");
+                draw(cx);
+                view.update(cx, |v, _| { assert_eq!(v.pres.slides[slide].shapes[i].text.as_ref().unwrap().plain(), "年度 Q4"); assert_eq!(prompt(v, slide, i), None, "{kind}: none under the typed text"); });
+                cx.simulate_keystrokes("escape");
+                draw(cx);
+                view.update(cx, |v, _| { assert!(!v.editing); assert_eq!(prompt(v, slide, i), None, "{kind}: none once typed"); });
+            }
+        }
+        // The field over a placeholder (the editor before in-place editing) hides its prompt too.
+        view.update(cx, |v, cx| { v.new_slide(cx); v.selected = Some(0); v.editing = true; });
+        view.update(cx, |v, _| { let c = v.current; assert_eq!(prompt(v, c, 0), None); assert!(prompt(v, c, 1).is_some(), "the other placeholder still prompts"); });
+    }
+
     #[gpui::test]
     fn clicking_places_the_caret_and_drag_selects(cx: &mut TestAppContext) {
         let (view, cx) = setup(cx);

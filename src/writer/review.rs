@@ -26,12 +26,25 @@ fn changes(blocks: &[Block], out: &mut Vec<Change>) {
             let start = Pos::new(b.id, 0);
             out.push(Change { start, end: Pos::new(b.id, b.text.len()), kind: ReviewKind::Move, id: revision.name.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone(), label: crate::settings::tr("移动", "Move").into(), text: b.text.text.clone() });
         }
+        // Runs of one revision split by formatting are one entry.
+        let (mut text_ix, mut format_ix) = (None::<usize>, None::<usize>);
+        let add = |ix: &mut Option<usize>, change: Change, out: &mut Vec<Change>| {
+            if let Some(last) = ix.and_then(|i| out.get_mut(i))
+                && !change.id.is_empty() && last.end == change.start && (&last.id, &last.author, &last.label) == (&change.id, &change.author, &change.label)
+            {
+                last.end = change.end;
+                last.text.push_str(&change.text);
+            } else {
+                *ix = Some(out.len());
+                out.push(change);
+            }
+        };
         for (r, m) in b.text.spans() {
             if let Some(tracked) = &m.tracked {
-                out.push(Change { start: Pos::new(b.id, r.start), end: Pos::new(b.id, r.end), kind: ReviewKind::Text, id: tracked.id.clone(), author: tracked.author.clone(), date: tracked.date.clone(), label: if tracked.kind == crate::model::TrackKind::Ins { crate::settings::tr("插入", "Insertion").into() } else { crate::settings::tr("删除", "Deletion").into() }, text: b.text.text[r.clone()].to_string() });
+                add(&mut text_ix, Change { start: Pos::new(b.id, r.start), end: Pos::new(b.id, r.end), kind: ReviewKind::Text, id: tracked.id.clone(), author: tracked.author.clone(), date: tracked.date.clone(), label: if tracked.kind == crate::model::TrackKind::Ins { crate::settings::tr("插入", "Insertion").into() } else { crate::settings::tr("删除", "Deletion").into() }, text: b.text.text[r.clone()].to_string() }, out);
             }
             if let Some(revision) = &m.format_revision {
-                out.push(Change { start: Pos::new(b.id, r.start), end: Pos::new(b.id, r.end), kind: ReviewKind::RunFormat, id: revision.metadata.id.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone(), label: crate::settings::tr("格式更改", "Formatting").into(), text: b.text.text[r].to_string() });
+                add(&mut format_ix, Change { start: Pos::new(b.id, r.start), end: Pos::new(b.id, r.end), kind: ReviewKind::RunFormat, id: revision.metadata.id.clone(), author: revision.metadata.author.clone(), date: revision.metadata.date.clone(), label: crate::settings::tr("格式更改", "Formatting").into(), text: b.text.text[r].to_string() }, out);
             }
         }
         if let Some(revision) = &b.paragraph_format_revision {
@@ -132,5 +145,18 @@ mod tests {
             view.core.set_tracking(false, "Ada"); let before = view.core.doc.clone(); view.dirty_flag.set(false);
             view.table_op(super::super::TableOp::InsertRowBelow, cx); assert_eq!(view.core.doc, before); assert!(!view.dirty_flag.get());
         }).unwrap();
+    }
+
+    /// One revision whose runs differ in formatting is one 修订 entry.
+    #[test]
+    fn one_revision_split_by_formatting_is_one_entry() {
+        let t = |id: &str| Some(Tracked { kind: TrackKind::Ins, id: id.into(), author: "Ada".into(), date: "2026-01-01T00:00:00Z".into() });
+        let mut text = RichText::default();
+        text.push("粗", Marks { bold: true, tracked: t("5"), ..Default::default() });
+        text.push("细", Marks { tracked: t("5"), ..Default::default() });
+        text.push(" ", Marks::default());
+        text.push("另", Marks { tracked: t("6"), ..Default::default() });
+        let mut rows = vec![]; changes(&[Block::new(BlockKind::Text, text)], &mut rows);
+        assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.text.as_str(), r.end.offset - r.start.offset)).collect::<Vec<_>>(), vec![("5", "粗细", 6), ("6", "另", 3)]);
     }
 }

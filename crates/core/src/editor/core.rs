@@ -1449,9 +1449,15 @@ impl Core {
         Tracked {
             kind,
             id,
-            author: if self.doc.tracking.author.trim().is_empty() { "Local Author".into() } else { self.doc.tracking.author.trim().into() },
+            author: self.track_author(),
             date: format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{:02}Z", secs % 60),
         }
+    }
+
+    /// The author new revisions are recorded under.
+    fn track_author(&self) -> String {
+        let author = self.doc.tracking.author.trim();
+        if author.is_empty() { "Local Author".into() } else { author.into() }
     }
 
     fn tracked_replace_range(&mut self, id: BlockId, range: Range<usize>, replacement: &str, kind: EditKind) {
@@ -1534,21 +1540,25 @@ impl Core {
         if !has_deletion && !removes_own_insert && replacement.is_empty() {
             return;
         }
+        // Typing or deleting next to (or over) this author's own revision of
+        // the same kind continues it — one id, one 修订 entry — as WPS and
+        // Word do, instead of a new revision per keystroke.
+        let author = self.track_author();
+        let own = |m: Option<&Marks>, kind: TrackKind| m.and_then(|m| m.tracked.as_ref()).filter(|t| t.kind == kind && t.author == author && !t.id.is_empty()).cloned();
+        let left = source.spans().find(|(r, _)| r.start < range.start && range.start <= r.end).map(|(_, m)| m);
+        let right = source.spans().find(|(r, _)| r.start <= range.end && range.end < r.end).map(|(_, m)| m);
+        let inside = |kind: TrackKind| segments.iter().find_map(|(_, m)| own(Some(m), kind));
         let deletion = if has_deletion {
-            let Some(id) = self.allocate_track_id() else {
-                self.reject_track_edit(TrackEditError::IdExhausted);
-                return;
-            };
-            Some(self.track_metadata(TrackKind::Del, id))
-        } else {
-            None
-        };
-        let insertion = if !replacement.is_empty() {
-            let Some(id) = self.allocate_track_id() else {
-                self.reject_track_edit(TrackEditError::IdExhausted);
-                return;
-            };
-            Some(self.track_metadata(TrackKind::Ins, id))
+            match inside(TrackKind::Del).or_else(|| own(left, TrackKind::Del)).or_else(|| replacement.is_empty().then(|| own(right, TrackKind::Del)).flatten()) {
+                Some(tracked) => Some(tracked),
+                None => {
+                    let Some(id) = self.allocate_track_id() else {
+                        self.reject_track_edit(TrackEditError::IdExhausted);
+                        return;
+                    };
+                    Some(self.track_metadata(TrackKind::Del, id))
+                }
+            }
         } else {
             None
         };
@@ -1566,6 +1576,20 @@ impl Core {
             }
             changed_old.append(&piece);
         }
+        // The new text sits between the kept deletions and `right`; `left`
+        // and replaced own insertions only touch it when nothing is kept.
+        let reuse = if changed_old.is_empty() { inside(TrackKind::Ins).or_else(|| own(left, TrackKind::Ins)) } else { None };
+        let insertion = if replacement.is_empty() {
+            None
+        } else if let Some(tracked) = reuse.or_else(|| own(right, TrackKind::Ins)) {
+            Some(tracked)
+        } else {
+            let Some(id) = self.allocate_track_id() else {
+                self.reject_track_edit(TrackEditError::IdExhausted);
+                return;
+            };
+            Some(self.track_metadata(TrackKind::Ins, id))
+        };
         let mut inserted_marks = self.pending_marks.clone().unwrap_or(insertion_marks);
         inserted_marks.tracked = None;
         inserted_marks.format_revision = None;
@@ -6859,8 +6883,70 @@ mod tests {
         c.insert_text("中");
         let ids: Vec<_> = c.text_of(id).unwrap().spans().filter_map(|(_, m)| m.tracked.as_ref().map(|t| t.id.clone())).collect();
         assert!(ids.windows(2).any(|pair| pair[0] != pair[1]));
+        // Typing on after one's own insertion continues that revision.
+        assert_eq!(ids.last(), ids.get(1));
         c.backspace();
-        assert!(!c.text_of(id).unwrap().spans().any(|(_, m)| m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins && t.id == ids.last().unwrap().as_str())));
+        let text = c.text_of(id).unwrap();
+        assert_eq!(text.text, "甲🙂");
+        assert!(text.spans().any(|(r, m)| &text.text[r] == "🙂" && m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins && t.id == ids[1])));
+    }
+
+    /// 修订 lists consecutive typing by one author as one change (WPS/Word):
+    /// keystrokes next to, inside or right before the author's insertion
+    /// join it, pauses that break undo coalescing included; backspace and
+    /// forward delete grow the adjacent deletion the same way.
+    #[test]
+    fn tracked_typing_and_deleting_continue_one_revision() {
+        let revisions = |c: &Core, id: BlockId| -> Vec<(String, Tracked)> {
+            let text = c.text_of(id).unwrap();
+            let mut out: Vec<(String, Tracked)> = Vec::new();
+            for (r, m) in text.spans() {
+                let Some(t) = &m.tracked else { continue };
+                match out.last_mut() { Some((s, last)) if last == t => s.push_str(&text.text[r]), _ => out.push((text.text[r].to_string(), t.clone())) }
+            }
+            out
+        };
+        let mut c = tracked_doc(RichText::plain("ab"), "Ada");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(id, 1));
+        for (i, ch) in "修订测试abcdefgh".chars().enumerate() {
+            if i == 6 { c.break_coalescing(); }
+            c.insert_text(&ch.to_string());
+        }
+        let typed = revisions(&c, id);
+        assert_eq!(typed.len(), 1, "{typed:?}");
+        assert_eq!((typed[0].0.as_str(), typed[0].1.kind, typed[0].1.author.as_str()), ("修订测试abcdefgh", TrackKind::Ins, "Ada"));
+        c.sel = Selection::caret(Pos::new(id, 1 + "修订".len()));
+        c.insert_text("X");
+        c.sel = Selection::caret(Pos::new(id, 1));
+        c.replace_in_block(id, 1..1, "Y");
+        assert_eq!(c.text_of(id).unwrap().text, "aY修订X测试abcdefghb");
+        assert_eq!(revisions(&c, id), vec![("Y修订X测试abcdefgh".to_string(), typed[0].1.clone())]);
+        assert!(c.review_by_id(ReviewKind::Text, &typed[0].1.id, false));
+        assert_eq!(c.text_of(id).unwrap().text, "ab");
+
+        // Another author's adjacent insertion is not continued.
+        let mut text = RichText::default();
+        text.push("x", Marks { tracked: Some(Tracked { kind: TrackKind::Ins, id: "7".into(), author: "Other".into(), date: "2026-01-01T00:00:00Z".into() }), ..Default::default() });
+        let mut c = tracked_doc(text, "Ada");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(id, 1));
+        c.insert_text("y");
+        let ids: Vec<_> = revisions(&c, id).into_iter().map(|(s, t)| (s, t.id, t.author)).collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], ("x".into(), "7".into(), "Other".into()));
+        assert_ne!(ids[1].1, "7");
+
+        let mut c = tracked_doc(RichText::plain("abcdef"), "Ada");
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(id, 6));
+        for _ in 0..3 { c.backspace(); c.break_coalescing(); }
+        c.sel = Selection::caret(Pos::new(id, 0));
+        for _ in 0..2 { c.delete_forward(); c.break_coalescing(); }
+        let deleted = revisions(&c, id);
+        assert_eq!(deleted.iter().map(|(s, t)| (s.as_str(), t.kind)).collect::<Vec<_>>(), vec![("ab", TrackKind::Del), ("def", TrackKind::Del)]);
+        assert_ne!(deleted[0].1.id, deleted[1].1.id);
+        assert_eq!(c.text_of(id).unwrap().text, "abcdef");
     }
 
     #[test]

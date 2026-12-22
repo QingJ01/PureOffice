@@ -80,6 +80,8 @@ diff -ru $R/calamine-0.38.0/src vendor/calamine/src
 | 22 | `platform/mac/window.rs`、`window.rs` | 窗口释放时退役输入和异步激活回调；回调运行后不再回填已关闭窗口；关闭后忽略排队事件并停止合成拖动计时器；输入／激活错误附带回调上下文 | 避免放映窗口按 Esc／末页点击退出后，迟到的事件再访问已移除窗口（`window not found`） |
 | 23 | `window.rs`、`window/prompts.rs` | 按 GPUI 实际字体与换行布局测量 prompt 详情，并以保守 glyph-width 上界保护缺少真实字体度量的平台；超过窗口预算时使用回退卡片，标题和操作区固定，正文在有界视口内滚动；遮罩在正文完成内部滚动后截断滚轮冒泡，阻断背景鼠标按下及左／右键抬起、点击和快捷键传播，Escape 仍取消 | 长兼容性警告不再把标题、取消和保存操作挤出屏幕 |
 | 24 | `window/prompts.rs` | 短版和可滚动的回退提示共用阻挡鼠标命中背景的全窗遮罩 | 点击提示按钮或遮罩不再误操作表格等背景内容 |
+| 25 | `window.rs`、`elements/div.rs` | 提示请求记下所属元素本帧的 hitbox（`set_tooltip_source`）；`prepaint_tooltip` 先对本帧全部 hitbox 做一次命中测试，所属 hitbox 不再处于悬停（被之后绘制的遮挡层盖住）时，可见性检查按未悬停处理并清掉提示。上游原来只比较鼠标位置和元素的旧边界（源码里的 TODO） | 打开打印预览、全屏放映或模态对话框时，正在显示的功能区提示立即消失，不再留在覆盖层上面 |
+| 26 | `platform/test/window.rs` | 测试窗口的 `start_window_move` 改为空操作（原来 `unimplemented!()`） | GPUI 测试可以点击标题栏拖动区域（模态对话框打开时盖在标题栏上的遮挡层） |
 
 
 ## taffy 0.9.0

@@ -167,15 +167,11 @@ fn shape_body(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool,animate:bo
         }
     }
     let empty = s.text.as_ref().is_none_or(|t| t.plain().trim().is_empty());
-    if let (true, true, Some((ty, _))) = (chrome, empty, &s.ph) {
-        // Typing into it: the caret instead of the prompt.
-        if v.rich.as_ref().is_some_and(|r| r.id == s.id) { return el.border_1().border_dashed().border_color(rgb(0xA6A6A6)).into_any_element(); }
-        // An empty placeholder: dashed outline and the prompt PowerPoint shows.
-        let prompt = match ty.as_str() {
-            "title" | "ctrTitle" => crate::settings::tr("单击此处添加标题", "Click to add title"),
-            "subTitle" => crate::settings::tr("单击此处添加副标题", "Click to add subtitle"),
-            _ => crate::settings::tr("单击此处添加文本", "Click to add text"),
-        };
+    if chrome && empty && s.ph.is_some() {
+        // An empty placeholder: dashed outline and the prompt PowerPoint shows;
+        // while it is typed into, the caret instead.
+        el = el.border_1().border_dashed().border_color(rgb(0xA6A6A6));
+        let Some(prompt) = prompt(v, s) else { return el.into_any_element() };
         let mut t = s.text.clone().unwrap_or_default();
         let p = t.paras.first().cloned().unwrap_or_default();
         t.paras = vec![pureoffice_slides::Para { runs: vec![pureoffice_slides::Run { text: prompt.into(), color: Some(0x8C8C8C), ..Default::default() }], bullet: false, ..p }];
@@ -183,7 +179,7 @@ fn shape_body(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool,animate:bo
             t.scale = 1.;
         }
         if inner&&let Some(layer)=&shadow_layer {el=el.child(super::appearance::layer_image(layer));}
-        return el.border_1().border_dashed().border_color(rgb(0xA6A6A6)).child(text(&t, scale, 0.1)).into_any_element();
+        return el.child(text(&t, scale, 0.1)).into_any_element();
     }
     if let Some(t) = &s.text {
         if let Some(layer)=text_layer {
@@ -192,6 +188,19 @@ fn shape_body(v: &mut SlidesView, s: &Shape, scale: f32, chrome: bool,animate:bo
     }
     if inner&&let Some(layer)=&shadow_layer {el=el.child(super::appearance::layer_image(layer));}
     el.into_any_element()
+}
+
+/// What an empty placeholder says on the canvas. Nothing once it has text,
+/// nor while it is typed into (in place, or in the field over it).
+pub(super) fn prompt(v: &SlidesView, s: &Shape) -> Option<&'static str> {
+    let (ty, _) = s.ph.as_ref()?;
+    let typing = v.rich.as_ref().is_some_and(|r| r.id == s.id) || (v.editing && v.selected.and_then(|i| v.active_shape(i)).is_some_and(|sel| sel.id == s.id));
+    if typing || s.text.as_ref().is_some_and(|t| !t.plain().trim().is_empty()) { return None; }
+    Some(match ty.as_str() {
+        "title" | "ctrTitle" => crate::settings::tr("单击此处添加标题", "Click to add title"),
+        "subTitle" => crate::settings::tr("单击此处添加副标题", "Click to add subtitle"),
+        _ => crate::settings::tr("单击此处添加文本", "Click to add text"),
+    })
 }
 
 /// Fill and stroke an outline whose frame starts at `o`; lines get a

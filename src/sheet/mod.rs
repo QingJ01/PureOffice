@@ -1877,7 +1877,7 @@ impl DocView for SheetView {
             self.ribbon.open_group=None;
         }
         let r = ribbon::ribbon();
-        Some(div().relative().w_full().on_mouse_down(MouseButton::Left,cx.listener(Self::retain_input_focus)).child(crate::ribbon::render(&r,self,window,cx)).when(modal,|d|d.child(sheet_ribbon_pointer_shield())).into_any_element())
+        Some(div().relative().w_full().on_mouse_down(MouseButton::Left,cx.listener(Self::retain_input_focus)).child(crate::ribbon::render(&r,self,window,cx)).into_any_element())
     }
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {
@@ -2734,13 +2734,6 @@ fn rename_backdrop_shield(on_click:impl Fn(&ClickEvent,&mut Window,&mut App)+'st
         .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
         .on_mouse_up(MouseButton::Left,|_,_,cx|cx.stop_propagation())
         .on_click(on_click)
-}
-
-fn sheet_ribbon_pointer_shield()->impl IntoElement {
-    div().id("sheet-modal-ribbon-shield").absolute().inset_0().occlude()
-        .on_mouse_down(MouseButton::Left,|_,window,cx|{window.prevent_default();cx.stop_propagation();})
-        .on_mouse_up(MouseButton::Left,|_,window,cx|{window.prevent_default();cx.stop_propagation();})
-        .on_click(|_,window,cx|{window.prevent_default();cx.stop_propagation();})
 }
 
 fn hex(v: u32) -> Hsla {

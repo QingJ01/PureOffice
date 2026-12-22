@@ -502,35 +502,25 @@ impl Dialogs {
 
     /// 字数统计 helper: counts over a DocxXML block tree (children and
     /// table cells included). `pages` comes from `layout::Pages::len()`
-    /// since pagination decides the printed page count.
+    /// since pagination decides the printed page count. 字数 is the status
+    /// bar's `blocks_word_count`; paragraph ends are not characters.
     pub fn count(doc_blocks: &[Block], pages: usize) -> WordCounts {
-        let mut text = String::new();
-        let mut paras = 0usize;
-        fn walk(blocks: &[Block], text: &mut String, paras: &mut usize) {
+        fn walk(blocks: &[Block], c: &mut WordCounts) {
             for b in blocks {
-                *paras += 1;
-                if !text.is_empty() && !b.text.text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&b.text.text);
-                walk(&b.children, text, paras);
+                c.paragraphs += 1;
+                c.chars_no_space += crate::docinfo::char_count(&b.text.text);
+                c.chars += b.text.text.chars().filter(|ch| !matches!(ch, '\u{fffc}' | '\n')).count();
+                walk(&b.children, c);
                 if let BlockKind::Table(t) = &b.kind {
-                    for row in &t.rows {
-                        for cell in row {
-                            walk(&cell.blocks, text, paras);
-                        }
+                    for cell in t.rows.iter().flatten() {
+                        walk(&cell.blocks, c);
                     }
                 }
             }
         }
-        walk(doc_blocks, &mut text, &mut paras);
-        WordCounts {
-            pages,
-            words: crate::docinfo::word_count(&text),
-            chars_no_space: crate::docinfo::char_count(&text),
-            chars: text.chars().filter(|c| *c != '\u{fffc}').count(),
-            paragraphs: paras,
-        }
+        let mut c = WordCounts { pages, words: crate::docinfo::blocks_word_count(doc_blocks), ..Default::default() };
+        walk(doc_blocks, &mut c);
+        c
     }
 
     /// 超链接 (7.8). `selected_text` seeds 显示文字.
@@ -1133,5 +1123,32 @@ mod tests {
         assert!(saved.iter().all(|image|image.offset<=core.page_state().setup().header.text.len()&&core.page_state().setup().header.text.is_char_boundary(image.offset)));
         assert!(core.undo());
         assert_eq!(core.page_state().setup().header.images,old_images);
+    }
+
+    /// 字数 in the status bar and in 字数统计 are one rule: CJK characters
+    /// one each, Latin words as words, paragraph ends ending words, nested
+    /// blocks and table cells included (the status bar used to join top-level
+    /// paragraphs without a break and skip quotes and tables).
+    #[gpui::test]
+    fn status_bar_word_count_matches_word_count_dialog(cx: &mut gpui::TestAppContext) {
+        use crate::model::{Block, BlockKind, Document, RichText, Table, TableCell};
+        use crate::office::DocView;
+        let mut quote = Block::new(BlockKind::Quote, RichText::plain("引用 quoted text"));
+        quote.children.push(Block::text("child 子段"));
+        let cell = TableCell { blocks: vec![Block::text("单元格 cell")], ..TableCell::empty() };
+        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], column_revisions: vec![None], column_grid: None, rows: vec![vec![cell]] };
+        let blocks = vec![Block::text("你好，世界！hello"), Block::text("world 2025"), quote, Block::new(BlockKind::Table(table), RichText::default())];
+        let counts = super::Dialogs::count(&blocks, 1);
+        // 你好，世界！ 6 + hello, world 2025, 引用 2 + quoted text, child + 子段 2, 单元格 3 + cell.
+        assert_eq!(counts.words, 6 + 1 + 2 + 2 + 2 + 1 + 2 + 3 + 1);
+        assert_eq!(counts.chars_no_space, "你好，世界！helloworld2025引用quotedtextchild子段单元格cell".chars().count());
+        assert_eq!(counts.chars, counts.chars_no_space + 5);
+        let view = cx.add_window(|window, cx| super::super::WriterView::build(Document { blocks, ..Default::default() }, None, Default::default(), window, cx));
+        view.update(cx, |view, _, cx| {
+            assert_eq!(view.document_word_count(), counts.words);
+            assert_eq!(view.word_count(cx), counts.words);
+            assert!(super::super::render::status_text(view).contains(&format!("字数: {}", counts.words)));
+            assert_eq!(super::Dialogs::count(&view.core.doc.blocks, 1).words, counts.words);
+        }).unwrap();
     }
 }

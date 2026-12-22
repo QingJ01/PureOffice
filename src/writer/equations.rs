@@ -224,6 +224,34 @@ pub fn paint_eq(geom: &EqGeom, origin: Point<Pixels>, selected: bool, window: &m
     }
 }
 
+impl EqGeom {
+    /// The equation as PDF paint ops, `origin` as in `paint_eq` (box left
+    /// edge, the line's middle). An empty formula's 添加 LaTeX 公式 prompt is
+    /// an editing aid and prints nothing; 无效公式 keeps its grey chip.
+    pub fn pdf_items(&self, (ox, oy): (f32, f32)) -> Vec<pureoffice_core::pdf::Item> {
+        use pureoffice_core::pdf::{Item, PdfAlign, Span};
+        match &self.body {
+            EqBody::Math { math, at, tag_at } => {
+                let mut out = math.pdf_items(ox + at[0], oy + at[1]);
+                if let (Some(tag), Some(t)) = (&math.tag, tag_at) {
+                    out.extend(tag.pdf_items(ox + t[0], oy + t[1]));
+                }
+                out
+            }
+            EqBody::Text { icon: None, .. } => vec![],
+            EqBody::Text { line, at, .. } => {
+                let ink = |c: Hsla| { let g: Rgba = c.into(); pureoffice_core::palette::rgba((g.r * 255.).round() as u8, (g.g * 255.).round() as u8, (g.b * 255.).round() as u8, g.a) };
+                let (asc, desc) = (f32::from(line.ascent), f32::from(line.descent));
+                let span = Span { text: line.text.to_string(), font: theme::UI_FONT.into(), size: 14., bold: false, italic: false, color: ink(Theme::text()), bg: None, underline: false, strike: false };
+                vec![
+                    Item::Rect { x: ox + self.view[0], y: oy + self.view[1], w: self.view[2], h: self.view[3], fill: Some(ink(theme::c(craft::N100))), stroke: None },
+                    Item::Text { x: ox + at[0], y: oy + at[1] - asc, w: f32::from(line.width) + 14., align: PdfAlign::Left, line: asc + desc, spans: vec![span] },
+                ]
+            }
+        }
+    }
+}
+
 // -------------------------------------------------------------- measure
 
 /// Break a block containing equations into `layout::Line`s with real row

@@ -9,7 +9,7 @@
 //! all the wiring needs later.
 //!
 //! Layout mirrors the binary evidence (`src/office/mod.rs` symbols):
-//! `OfficeWindow`, `TabTip`, actions `NewDoc, OpenDoc, OpenFile, SaveDoc,
+//! `OfficeWindow`, actions `NewDoc, OpenDoc, OpenFile, SaveDoc,
 //! PrevTab, NextTab, CloseTab, ImportDocx, ExportPdf, …`.
 
 mod chrome;
@@ -42,7 +42,7 @@ const BACKUP_SECS: u64 = 30;
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 const NAV_W: f32 = 208.;
 /// The strip reserves space for the macOS traffic lights.
-const TRAFFIC_GAP: f32 = if cfg!(target_os = "macos") { 76. } else { 8. };
+pub(crate) const TRAFFIC_GAP: f32 = if cfg!(target_os = "macos") { 76. } else { 8. };
 
 actions!(
     office,
@@ -612,38 +612,17 @@ fn template_xml(id: &str) -> Option<&'static [u8]> {
     crate::assets::FILES.iter().find(|(name, _)| *name == want.as_str()).map(|(_, bytes)| *bytes)
 }
 
-/// The tooltip card under a document tab (`office::TabTip` in the binary):
-/// title, file path, and the dirty state.
-pub struct TabTip {
-    pub title: SharedString,
-    pub path: Option<PathBuf>,
-    pub dirty: bool,
-}
-
-impl Render for TabTip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let line = self
-            .path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| crate::settings::tr("尚未保存为文件", "Not saved to a file").to_string());
-        div()
-            .px(px(8.))
-            .py(px(6.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(div().text_size(px(12.)).text_color(Theme::text()).child(ui_text(self.title.clone())))
-            .child(div().text_size(px(11.)).text_color(c(0x999999)).child(ui_text(line)))
-            .when(self.dirty, |d| {
-                d.child(div().text_size(px(11.)).text_color(c(craft::B500)).child(crate::settings::tr("有未保存的修改", "Unsaved changes")))
-            })
+/// The tooltip under a document tab: title, file path and the dirty state,
+/// in the shell's opaque tooltip bubble (`ui::Tooltip`) like every other
+/// chrome tip.
+fn tab_tip(title: &str, path: Option<&std::path::Path>, dirty: bool) -> String {
+    let path = path.map(|p| p.display().to_string()).unwrap_or_else(|| crate::settings::tr("尚未保存为文件", "Not saved to a file").to_string());
+    let mut tip = format!("{title}\n{path}");
+    if dirty {
+        tip.push('\n');
+        tip.push_str(crate::settings::tr("有未保存的修改", "Unsaved changes"));
     }
-}
-
-/// Rich tooltip, as an `AnyView` for `Stateful::tooltip`.
-fn tab_tip(title: SharedString, path: Option<PathBuf>, dirty: bool, cx: &mut App) -> AnyView {
-    cx.new(|_| TabTip { title, path, dirty }).into()
+    tip
 }
 
 /// One left-nav row of the start page.
@@ -1396,6 +1375,12 @@ impl OfficeWindow {
         self.active.and_then(|i| self.tabs.get(i))
     }
 
+    /// The active document has a modal up (dialog, save prompt, slide show):
+    /// the chrome around it is shielded ([`chrome::modal_shield`]).
+    fn doc_modal(&self, cx: &App) -> bool {
+        !self.backstage && self.active_tab().is_some_and(|t| t.view.modal_open(cx))
+    }
+
     /// The active tab's PDF view, if it is one (devtools `pdf-*` commands).
     #[cfg(feature = "devtools")]
     pub fn pdf_view(&self) -> Option<Entity<crate::pdfview::PdfView>> {
@@ -1691,9 +1676,10 @@ impl OfficeWindow {
 
     /// The centered cards: About, 键盘快捷键 and the 退出保存确认 (§5).
     fn overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        // 打印预览 covers everything when open.
+        // 打印预览 covers everything when open, and takes the mouse from the
+        // chrome under it (no Ribbon clicks or tooltips through the page).
         if self.preview.is_some() {
-            return self.print_preview_card(cx);
+            return self.print_preview_card(cx).map(|card| div().absolute().inset_0().occlude().child(card).into_any_element());
         }
         if let Some(card) = self.unlock_card(cx) {
             return Some(mask(card));
@@ -2036,7 +2022,7 @@ const SHORTCUT_GROUPS: &[(&str, &[(&str, &str, &str)])] = &[
 
 /// The dim mask behind a centered card (same shape as transfer.rs's mask).
 fn mask(dialog: impl IntoElement) -> AnyElement {
-    deferred(div().absolute().inset_0().flex().items_center().justify_center().p(px(16.)).bg(crate::fd::scrim_color()).child(dialog)).into_any_element()
+    deferred(div().absolute().inset_0().occlude().flex().items_center().justify_center().p(px(16.)).bg(crate::fd::scrim_color()).child(dialog)).into_any_element()
 }
 
 /// The paper-skeleton thumbnails the reference start page draws. `kind`
@@ -2123,6 +2109,9 @@ impl OfficeWindow {
                 .and_then(|view| view.ribbon(window, cx)),
             None => None,
         };
+        // A document modal shields the Ribbon like the title bar and status bar.
+        let modal = self.doc_modal(cx);
+        let ribbon = ribbon.map(|r| div().relative().flex_none().child(r).when(modal, |d| d.child(chrome::modal_shield("ribbon-modal-shield", false))));
         let toast_scroll=self.toast_scroll.clone();
         let toast_bounds=self.toast_bounds.clone();
         let toast = self.toast.borrow().as_ref().map(|(text, _)| {
@@ -2408,6 +2397,29 @@ mod fullscreen_shortcut_tests {
         assert!(cx.update(|window,_|window.is_fullscreen()));
         cx.simulate_keystrokes("f11");
         assert!(!cx.update(|window,_|window.is_fullscreen()));
+    }
+}
+
+#[cfg(test)]
+mod print_preview_tests {
+    use super::OfficeWindow;
+    use gpui::{Modifiers, TestAppContext};
+
+    /// 视图 › 打印预览 in 文字 opens the preview (the ⌘P path), and the
+    /// preview's 返回 clears the macOS traffic lights.
+    #[gpui::test]
+    fn writer_view_tab_print_preview_opens_clear_of_the_traffic_lights(cx:&mut TestAppContext) {
+        let _settings=crate::settings::test_preferences_guard();
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app|{office.update(app,|w,cx|w.new_doc(window,cx));window.draw(app).clear();});
+        let writer=cx.update(|_,app|office.read(app).active_writer_for_test());
+        cx.update(|window,app|{writer.update(app,|v,_|v.ribbon.tab=5);window.draw(app).clear();});
+        let button=cx.debug_bounds("rb-print-preview").expect("视图 › 打印预览");
+        cx.simulate_click(button.center(),Modifiers::none());
+        assert!(cx.update(|_,app|office.read(app).preview.is_some()),"the ribbon button opens 打印预览");
+        cx.update(|window,app|window.draw(app).clear());
+        let back=cx.debug_bounds("pp-close").expect("返回");
+        assert!(f32::from(back.left())>=super::TRAFFIC_GAP,"返回 at {:?}",back);
     }
 }
 
@@ -3553,5 +3565,132 @@ mod quit_guard_tests {
     fn application_menu_uses_the_global_quit_action() {
         let gpui::MenuItem::Action{action,..}=quit_menu_item() else { panic!("quit menu item must dispatch an action"); };
         assert!(action.as_any().is::<crate::app::Quit>());
+    }
+}
+
+#[cfg(test)]
+mod modal_chrome_tests {
+    use super::{OfficeWindow,TRAFFIC_GAP,chrome::TITLE_H};
+    use crate::ui::take_painted_tips;
+    use crate::writer::WriterView;
+    use gpui::{Entity,Modifiers,Pixels,Point,TestAppContext,VisualTestContext,point,px};
+    use std::time::Duration;
+
+    static TEST_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+
+    fn draw(cx:&mut VisualTestContext) { cx.update(|window,app|window.draw(app).clear()); }
+
+    fn click(cx:&mut VisualTestContext,at:Point<Pixels>) { cx.simulate_click(at,Modifiers::default()); draw(cx); }
+
+    /// Rests the pointer on `at` past the tooltip delay, then draws.
+    fn hover(cx:&mut VisualTestContext,at:Point<Pixels>) {
+        cx.simulate_mouse_move(at,None,Modifiers::default());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        draw(cx);
+    }
+
+    /// A Writer tab whose text is selected, so 加粗 changes the document.
+    fn writer(office:&Entity<OfficeWindow>,cx:&mut VisualTestContext)->Entity<WriterView> {
+        cx.update(|window,app|office.update(app,|w,cx|w.new_doc(window,cx)));
+        let writer=cx.update(|_,app|office.read(app).active_writer_for_test());
+        cx.update(|window,app|writer.update(app,|v,cx|{v.core.insert_text("modal chrome");v.select_all(cx);window.focus(&v.focus);}));
+        draw(cx);
+        writer
+    }
+
+    fn generation(writer:&Entity<WriterView>,cx:&mut VisualTestContext)->u64 { cx.update(|_,app|writer.read(app).core.generation) }
+
+    #[gpui::test]
+    fn document_dialog_shields_ribbon_tabs_and_status_bar(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let _settings=crate::settings::test_preferences_guard();
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        let writer=writer(&office,cx);
+        let bold=cx.debug_bounds("rb-b").expect("加粗").center();
+        let home=point(px(TRAFFIC_GAP+12.),px(TITLE_H/2.));
+        cx.update(|window,app|writer.update(app,|v,cx|v.open_font_dialog(window,cx)));
+        draw(cx);
+        let title=cx.debug_bounds("title-modal-shield").expect("title bar shield");
+        assert!(title.contains(&home)&&title.size.height==px(TITLE_H));
+        assert!(cx.debug_bounds("ribbon-modal-shield").expect("Ribbon shield").contains(&bold));
+        assert_eq!(cx.debug_bounds("status-modal-shield").expect("status bar shield").bottom(),cx.update(|window,_|window.viewport_size().height));
+        let (focused,before)=(cx.update(|window,app|window.focused(app)),generation(&writer,cx));
+        // 加粗 under the dialog, then the 首页 tab: neither runs, the dialog keeps focus.
+        click(cx,bold);
+        click(cx,home);
+        cx.update(|window,app|{
+            assert_eq!(writer.read(app).core.generation,before,"a Ribbon command ran under the dialog");
+            assert_eq!(office.read(app).active,Some(0),"the document tab switched under the dialog");
+            assert!(writer.read(app).dialogs.read(app).active.is_some());
+            assert_eq!(window.focused(app),focused,"the dialog lost focus");
+        });
+        // Closed: the same clicks reach 加粗 and the 首页 tab again.
+        cx.update(|window,app|writer.update(app,|v,cx|v.dialogs.update(cx,|d,cx|d.cancel(window,cx))));
+        draw(cx);
+        click(cx,bold);
+        assert_ne!(generation(&writer,cx),before);
+        click(cx,home);
+        assert_eq!(cx.update(|_,app|office.read(app).active),None);
+    }
+
+    #[gpui::test]
+    fn covered_ribbon_tooltip_hides_and_tab_tooltip_uses_shell_bubble(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let _settings=crate::settings::test_preferences_guard();
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        let writer=writer(&office,cx);
+        let bold=cx.debug_bounds("rb-b").expect("加粗").center();
+        // The document tab's tooltip is the shell's opaque bubble.
+        take_painted_tips();
+        hover(cx,point(px(TRAFFIC_GAP+100.),px(TITLE_H/2.)));
+        let title=cx.update(|_,app|office.read(app).tabs[0].view.title(app));
+        assert!(take_painted_tips().iter().any(|tip|tip.starts_with(title.as_ref())),"no shell tooltip for the tab {title}");
+        // A Ribbon tooltip goes as soon as a dialog, the 关于 card or the print preview covers it.
+        let covers:[(&str,fn(&mut OfficeWindow,&Entity<WriterView>,&mut gpui::Window,&mut gpui::Context<OfficeWindow>));3]=[
+            ("dialog",|_,writer,window,cx|writer.update(cx,|v,cx|v.open_font_dialog(window,cx))),
+            ("about card",|w,_,_,cx|{w.about=true;cx.notify();}),
+            ("print preview",|w,_,window,cx|w.open_print_preview(window,cx)),
+        ];
+        for (what,cover) in covers {
+            hover(cx,point(bold.x,bold.y+px(40.)));
+            hover(cx,bold);
+            assert!(!take_painted_tips().is_empty(),"no Ribbon tooltip before the {what}");
+            let before=generation(&writer,cx);
+            cx.update(|window,app|office.update(app,|w,cx|cover(w,&writer,window,cx)));
+            draw(cx);
+            draw(cx);
+            assert!(take_painted_tips().is_empty(),"the Ribbon tooltip stayed over the {what}");
+            click(cx,bold);
+            assert_eq!(generation(&writer,cx),before,"加粗 ran through the {what}");
+            cx.update(|window,app|office.update(app,|w,cx|{
+                w.about=false;w.preview=None;
+                writer.update(cx,|v,cx|v.dialogs.update(cx,|d,cx|if d.active.is_some() {d.cancel(window,cx)}));
+                cx.notify();
+            }));
+            draw(cx);
+        }
+    }
+
+    #[gpui::test]
+    fn slide_show_drops_the_ribbon_tooltip_under_it(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        let _settings=crate::settings::test_preferences_guard();
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        cx.update(|window,app|office.update(app,|w,cx|w.new_of(pureoffice_opc::Family::Slides,window,cx)));
+        draw(cx);
+        let slides=cx.update(|_,app|{let w=office.read(app);w.tabs[w.active.unwrap()].view.view().downcast::<crate::slides::SlidesView>().unwrap()});
+        let new_slide=cx.debug_bounds("sl-new").expect("新建幻灯片").center();
+        take_painted_tips();
+        hover(cx,new_slide);
+        assert!(!take_painted_tips().is_empty(),"no Ribbon tooltip before the show");
+        cx.update(|window,app|slides.update(app,|v,cx|v.start_show(0,window,cx)));
+        draw(cx);
+        draw(cx);
+        assert!(take_painted_tips().is_empty(),"the Ribbon tooltip stayed over the slide show");
+        let count=cx.update(|_,app|slides.read(app).pres.slides.len());
+        cx.simulate_click(new_slide,Modifiers::default());
+        draw(cx);
+        assert_eq!(cx.update(|_,app|slides.read(app).pres.slides.len()),count,"新建幻灯片 ran under the show");
     }
 }

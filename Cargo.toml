@@ -42,6 +42,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = "0.6"
 rustc-hash = "2.1"
 katex-rs = { version = "0.3", default-features = false }
+# KaTeX's SVG pieces as vector paths in PDF export (already built for gpui).
+usvg = { version = "0.45", default-features = false }
 regex = "1"
 html5ever = "0.27"
 markup5ever_rcdom = "0.3"

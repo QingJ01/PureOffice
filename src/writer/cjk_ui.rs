@@ -133,7 +133,7 @@ mod tests {
         assert!(height(v, 0) > plain_h, "the reading keeps room above: {} vs {plain_h}", height(v, 0));
         // The canvas paints; the PDF carries the readings, the rings and both rows.
         cx.notify();
-        let pdf = super::super::pdf::to_pdf_doc_with_warnings(v).unwrap().0;
+        let pdf = super::super::pdf::to_pdf_doc_with_warnings(v, window).unwrap().0;
         let texts: Vec<String> = pdf.pages[0].items.iter().filter_map(|i| match i { pureoffice_core::pdf::Item::Text { spans, .. } => Some(spans.iter().map(|s| s.text.as_str()).collect::<String>()), _ => None }).collect();
         for want in ["pīn", "yīn", "□", "甲", "乙", "双行", "合一"] { assert!(texts.iter().any(|t| t == want), "{want} in {texts:?}"); }
         let rows: Vec<f32> = pdf.pages[0].items.iter().filter_map(|i| match i { pureoffice_core::pdf::Item::Text { spans, y, .. } if spans.first().is_some_and(|s| s.text == "双行" || s.text == "合一") => Some(*y), _ => None }).collect();

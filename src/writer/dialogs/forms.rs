@@ -6,7 +6,6 @@
 use super::{widgets::*, Dialog, Dialogs, FieldSlot};
 use crate::page::{HeaderFooter, PageSetup};
 use crate::settings::{label, tr};
-use crate::theme;
 use gpui::*;
 
 // ------------------------------------------------------------------ 页面设置
@@ -256,9 +255,8 @@ pub(super) fn render_font(d: &Dialogs, s: &FontStyleDialog, window: &mut Window,
         cx.notify();
     });
 
-    // 字体 row: editable field + ▼ toggle; the dropdown anchors under it.
-    let mut font_row = div()
-        .relative()
+    // 字体 row: editable field + ▼ toggle; the list opens under it.
+    let font_row = div()
         .flex()
         .items_center()
         .gap(px(12.))
@@ -300,13 +298,11 @@ pub(super) fn render_font(d: &Dialogs, s: &FontStyleDialog, window: &mut Window,
                         })),
                 ),
         );
-    if s.fonts_open {
-        let typed = d.text(FieldSlot::FontName, cx);
-        font_row = font_row.child(font_dropdown(&typed, &weak, window));
-    }
+    let fonts = s.fonts_open.then(|| font_dropdown(&d.text(FieldSlot::FontName, cx), &weak, window));
 
     modal(tr("字体与字形效果", "Font and Effects"), px(620.), cx)
         .child(font_row)
+        .children(fonts)
         .child(dlg_field(d, tr("字号（磅）", "Size (pt)"), FieldSlot::FontSize))
         .child(dlg_field(d, tr("颜色（#RRGGBB，留空为自动）", "Colour (#RRGGBB, empty = auto)"), FieldSlot::FontColor))
         .child(dlg_row(
@@ -326,7 +322,10 @@ pub(super) fn render_font(d: &Dialogs, s: &FontStyleDialog, window: &mut Window,
 }
 
 /// 字体下拉: the Ribbon preset list (6.1) + system fonts, filtered by the
-/// typed name. Anchored under the 字体 row; a click fills the field.
+/// typed name. A list box in the flow under the 字体 row, as in WPS, lined
+/// up with the input column of `dlg_row` (150 label + 12 gap, 280 wide): a
+/// popup anchored in the row was painted under the rows after it. A click
+/// fills the field.
 fn font_dropdown(typed: &str, weak: &WeakEntity<Dialogs>, window: &Window) -> Stateful<Div> {
     let mut names: Vec<String> = ["宋体", "黑体", "楷体", "仿宋", "微软雅黑", "等线", "华文宋体", "华文楷体", "Times New Roman", "Arial", "Calibri", "Helvetica", "Georgia", "Verdana", "Courier New", "Menlo"]
         .iter()
@@ -342,25 +341,21 @@ fn font_dropdown(typed: &str, weak: &WeakEntity<Dialogs>, window: &Window) -> St
     names.truncate(12);
     div()
         .id("dlg-font-drop")
-        .occlude()
-        .absolute()
-        .top(px(36.))
-        .left(px(246.))
-        .right_0()
+        .ml(px(162.))
+        .w(px(280.))
+        .flex_none()
         .bg(crate::fluent::surface())
         .border_1()
         .border_color(crate::fluent::stroke())
-        .rounded(px(8.))
-        .shadow(theme::shadow_menu())
-        .py(px(4.))
-        .max_h(px(320.))
-        .overflow_y_hidden()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .rounded(px(4.))
+        .p(px(4.))
+        .max_h(px(176.))
+        .overflow_y_scroll()
         .children(names.into_iter().enumerate().map(|(i, name)| {
             div()
                 .id(("dlg-font-opt", i))
                 .h(px(26.))
-                .px(px(10.))
+                .px(px(6.))
                 .flex()
                 .items_center()
                 .rounded(px(6.))

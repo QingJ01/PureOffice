@@ -1667,8 +1667,9 @@ impl DocView for SlidesView {
 
     fn ribbon(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ribbon=crate::ribbon::render(&ribbon::ribbon(),self,window,cx);
-        // Ribbon clicks while editing text keep the caret's focus.
-        Some(div().relative().when(self.rich.is_some(),|d|d.on_mouse_down(MouseButton::Left,|_,window,_|window.prevent_default())).child(ribbon).when(self.ext_modal()||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),|d|d.child(div().absolute().inset_0().bg(fluent::surface().opacity(0.5)).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()).on_scroll_wheel(|_,_,cx|cx.stop_propagation()))).into_any_element())
+        // Ribbon clicks leave the keys with the slides (the caret, the notes,
+        // else the canvas for ⌘M, ⌘D, Delete…), not with the shell around them.
+        Some(div().relative().on_mouse_down(MouseButton::Left,cx.listener(|v,_,window,cx|if !window.default_prevented() {if !v.focus.contains_focused(window,cx) {window.focus(&v.focus);}window.prevent_default();})).child(ribbon).when(self.ext_modal()||self.gradient_dialog.is_some()||self.shadow_dialog.is_some()||self.link_dialog.is_some()||self.footer_dialog.is_some()||self.smartart_editor.is_some()||self.chart_editor.is_some(),|d|d.child(div().absolute().inset_0().bg(fluent::surface().opacity(0.5)).on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation()).on_scroll_wheel(|_,_,cx|cx.stop_propagation()))).into_any_element())
     }
 
     fn backup_snapshot(&self, _cx: &App) -> Option<Vec<u8>> {

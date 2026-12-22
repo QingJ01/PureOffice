@@ -168,7 +168,7 @@ fn styles() -> Items<WriterView> {
     let mut out = vec![Item::new("正文", "Normal", Some("text_paragraph"), |v: &mut WriterView, _, cx| v.set_heading(None, cx))];
     for level in 1..=6u8 {
         let label = if crate::settings::english() { format!("Heading {level}") } else { format!("标题 {level}") };
-        out.push(Item::text(label, Some("text_header_1"), move |v: &mut WriterView, _, cx| v.set_heading(Some(level), cx)));
+        out.push(Item::text(label, Some(crate::fluent::heading_icon(level)), move |v: &mut WriterView, _, cx| v.set_heading(Some(level), cx)));
     }
     out.push(Item::new("引用", "Quote", Some("text_quote"), |v: &mut WriterView, _, cx| v.set_block_style(BlockKind::Quote, cx)));
     out.push(Item::new("代码", "Code", Some("code"), |v: &mut WriterView, _, cx| v.set_block_style(BlockKind::Code { lang: "plaintext".into(), caption: None, wrap: false }, cx)));
@@ -176,7 +176,7 @@ fn styles() -> Items<WriterView> {
 }
 
 fn heading(id: &'static str, zh: &'static str, en: &'static str, level: Option<u8>) -> C {
-    C::new(id, zh, en, if level.is_some() { "text_header_1" } else { "text_paragraph" }, move |v, _, cx| v.set_heading(level, cx))
+    C::new(id, zh, en, level.map_or("text_paragraph", crate::fluent::heading_icon), move |v, _, cx| v.set_heading(level, cx))
 }
 
 pub fn ribbon() -> Ribbon<WriterView> {

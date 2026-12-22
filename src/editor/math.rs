@@ -68,7 +68,7 @@ fn register_svg(markup: String) -> SharedString {
 
 #[derive(Clone)]
 enum Item {
-    Text { x: f32, y: f32, line: ShapedLine },
+    Text { x: f32, y: f32, line: ShapedLine, font: Font, color: Hsla },
     Rect { x: f32, y: f32, w: f32, h: f32, color: Hsla },
     Svg { x: f32, y: f32, w: f32, h: f32, path: SharedString, color: Hsla },
 }
@@ -99,7 +99,7 @@ impl Math {
     pub fn paint(&self, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
         for it in &self.items {
             match it {
-                Item::Text { x, y, line } => {
+                Item::Text { x, y, line, .. } => {
                     let lh = line.ascent + line.descent;
                     let _ = line.paint(point(origin.x + px(*x), origin.y + px(*y) - line.ascent), lh, window, cx);
                 }
@@ -124,6 +124,99 @@ thread_local! {
     static CTX: katex::KatexContext = katex::KatexContext::default();
     static CACHE: RefCell<HashMap<Key, Option<Rc<Math>>>> = RefCell::new(HashMap::new());
     static NUMBERS: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
+}
+
+/// The bundled KaTeX face nearest to `font` (the family's only face when it
+/// has one, as CoreText picks it).
+fn katex_face(font: &Font) -> Option<&'static [u8]> {
+    let want = match (font.weight >= FontWeight::BOLD, font.style == FontStyle::Italic) {
+        (false, false) => "Regular",
+        (true, false) => "Bold",
+        (false, true) => "Italic",
+        (true, true) => "BoldItalic",
+    };
+    let prefix = format!("fonts/katex/{}-", font.family);
+    let faces: Vec<_> = crate::assets::FILES.iter().filter(|(p, _)| p.starts_with(&prefix) && p.ends_with(".ttf")).collect();
+    faces.iter().find(|(p, _)| p[prefix.len()..].trim_end_matches(".ttf") == want).or(faces.first()).map(|(_, b)| *b)
+}
+
+fn ink(c: Hsla) -> pureoffice_core::palette::Rgba {
+    let g: Rgba = c.into();
+    pureoffice_core::palette::rgba((g.r * 255.).round() as u8, (g.g * 255.).round() as u8, (g.b * 255.).round() as u8, g.a)
+}
+
+/// KaTeX's SVG piece as filled / stroked paths in its `w`×`h` box at (x, y).
+fn svg_items(markup: &[u8], (x, y): (f32, f32), color: Hsla) -> Vec<pureoffice_core::pdf::Item> {
+    use pureoffice_core::wordart::{ArtFill, ArtLayer, ArtPaint};
+    fn walk(g: &usvg::Group, (x, y): (f32, f32), color: Hsla, out: &mut Vec<pureoffice_core::pdf::Item>) {
+        for node in g.children() {
+            match node {
+                usvg::Node::Group(g) => walk(g, (x, y), color, out),
+                usvg::Node::Path(p) => {
+                    let t = p.abs_transform();
+                    let transform = [t.sx, t.ky, t.kx, t.sy, t.tx + x, t.ty + y];
+                    let path = std::sync::Arc::new(p.data().clone());
+                    if p.fill().is_some() {
+                        out.push(pureoffice_core::pdf::Item::ArtPath { layer: ArtLayer { path: path.clone(), transform, paint: ArtPaint::Fill(ArtFill::Solid(ink(color))) } });
+                    }
+                    if let Some(s) = p.stroke() {
+                        out.push(pureoffice_core::pdf::Item::ArtPath { layer: ArtLayer { path, transform, paint: ArtPaint::Stroke { color: ink(color), width: s.width().get() } } });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = vec![];
+    if let Ok(tree) = usvg::Tree::from_data(markup, &usvg::Options::default()) {
+        walk(tree.root(), (x, y), color, &mut out);
+    }
+    out
+}
+
+impl Math {
+    /// The equation as PDF paint ops (px, baseline origin at `(ox, oy)`):
+    /// glyphs as outlines of the bundled KaTeX faces at the positions GPUI
+    /// shaped them, rules as rects, SVG pieces as paths. Characters the
+    /// KaTeX face lacks (CJK in `\text`) stay text in the fallback font.
+    pub fn pdf_items(&self, ox: f32, oy: f32) -> Vec<pureoffice_core::pdf::Item> {
+        use pureoffice_core::pdf::{Item as P, PdfAlign, Span};
+        use pureoffice_core::wordart::{ArtFill, ArtLayer, ArtPaint};
+        let mut out = vec![];
+        for it in &self.items {
+            match it {
+                Item::Text { x, y, line, font, color } => {
+                    let size = f32::from(line.font_size);
+                    let glyphs: Vec<(char, f32, f32)> = line.runs.iter().flat_map(|r| &r.glyphs).filter_map(|g| Some((line.text.get(g.index..)?.chars().next()?, f32::from(g.position.x), f32::from(g.position.y)))).collect();
+                    let (path, missing) = katex_face(font).map_or_else(|| (None, (0..glyphs.len()).collect()), |data| pureoffice_core::wordart::glyph_outlines(data, &glyphs, size));
+                    if let Some(path) = path {
+                        out.push(P::ArtPath { layer: ArtLayer { path: std::sync::Arc::new(path), transform: [1., 0., 0., 1., ox + x, oy + y], paint: ArtPaint::Fill(ArtFill::Solid(ink(*color))) } });
+                    }
+                    // Unmapped characters, consecutive ones as one run.
+                    let (asc, desc) = (f32::from(line.ascent), f32::from(line.descent));
+                    let mut k = 0;
+                    while k < missing.len() {
+                        let mut end = k + 1;
+                        while end < missing.len() && missing[end] == missing[end - 1] + 1 { end += 1; }
+                        let text: String = missing[k..end].iter().map(|&i| glyphs[i].0).collect();
+                        let gx = glyphs[missing[k]].1;
+                        let span = Span { text, font: "PingFang SC".into(), size, bold: font.weight >= FontWeight::BOLD, italic: font.style == FontStyle::Italic, color: ink(*color), bg: None, underline: false, strike: false };
+                        out.push(P::Text { x: ox + x + gx, y: oy + y - asc, w: f32::from(line.width) - gx + size, align: PdfAlign::Left, line: asc + desc, spans: vec![span] });
+                        k = end;
+                    }
+                }
+                Item::Rect { x, y, w, h, color } => out.push(P::Rect { x: ox + x, y: oy + y, w: *w, h: *h, fill: Some(ink(*color)), stroke: None }),
+                // Clipped to its box: KaTeX's stretchy pieces (√ vinculum,
+                // arrows) are 400em paths the viewport cuts to length.
+                Item::Svg { x, y, w, h, path, color } => {
+                    if let Some(markup) = svg_asset(path) {
+                        out.push(P::Clip { x: ox + x, y: oy + y, w: *w, h: *h, items: svg_items(&markup, (ox + x, oy + y), *color) });
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 /// How many `(n)` equation numbers `src` shows (`\begin{equation}`,
@@ -592,7 +685,7 @@ impl Engine<'_> {
         };
         let run = TextRun {
             len: t.len(),
-            font,
+            font: font.clone(),
             color: cx.color,
             background_color: None,
             underline: None,
@@ -603,7 +696,7 @@ impl Engine<'_> {
         // The inline box of `line-height: 1.2`.
         let half = (1.2 * cx.fs - asc - desc) / 2.;
         let w = f32::from(line.width);
-        out.items.push(Item::Text { x: out.w, y: 0., line });
+        out.items.push(Item::Text { x: out.w, y: 0., line, font, color: cx.color });
         out.w += w;
         out.h = out.h.max(asc + half);
         out.d = out.d.max(desc + half);

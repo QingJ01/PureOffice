@@ -166,18 +166,10 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-/// Days since 1970-01-01 → (year, month, day); Howard Hinnant's civil_from_days.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+/// The local date of unix time `secs` as 2026-11-08.
+fn date_text(secs: u64) -> String {
+    let (y, m, d, ..) = pureoffice_core::time::civil(secs);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// 页眉/页脚 in-place editing: which band of which sheet is live (M5).
@@ -1044,10 +1036,10 @@ impl WriterView {
         cx.notify();
     }
 
-    /// 字数 for the shell's status bar.
+    /// 字数 for the status bar: the same count as 字数统计 (every block,
+    /// nested and in tables; each paragraph ends its last word).
     pub(crate) fn document_word_count(&self) -> usize {
-        let text: String = self.core.doc.blocks.iter().map(|b| b.text.plain_text()).collect::<Vec<_>>().join("");
-        crate::docinfo::word_count(&text)
+        crate::docinfo::blocks_word_count(&self.core.doc.blocks)
     }
 
     /// 1-based page scroll band, excluding the stack's outer padding.
@@ -1722,13 +1714,7 @@ impl WriterView {
 
     /// 日期 (Ribbon 插入 › 日期): today as 2026-11-08.
     pub fn insert_date(&mut self, cx: &mut Context<Self>) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0) as i64;
-        // Days since the epoch → civil date (avoid a chrono dependency here).
-        let (y, m, d) = civil_from_days(now / 86_400 + 719_468);
-        self.insert_text(&format!("{y:04}-{m:02}-{d:02}"), cx);
+        self.insert_text(&date_text(pureoffice_core::time::now()), cx);
     }
 
     /// 页码 (Ribbon 插入 › 页码): the footer shows PAGE numbers.
@@ -3667,7 +3653,9 @@ mod ime_tests {
             core.insert_text(inserted);
             core.break_coalescing();
         }
-        assert_eq!(core.text_of(body_id).unwrap().spans().filter(|(_, marks)| marks.tracked.is_some()).count(), 5);
+        // Keystrokes that continue one author's insertion are one revision.
+        let body_text = core.text_of(body_id).unwrap();
+        assert_eq!(body_text.spans().filter(|(_, marks)| marks.tracked.is_some()).map(|(r, _)| &body_text.text[r]).collect::<Vec<_>>(), ["12345"]);
         let doc = core.doc;
         let view = cx.add_window(|window, cx| {
             WriterView::build(doc, None, Default::default(), window, cx)
@@ -3765,7 +3753,7 @@ mod ime_tests {
         view.update(cx, |view, _| {
             let text = view.core.text_of(cell_id).unwrap();
             assert_eq!(text.text, "CELL baselinea🙂");
-            assert_eq!(text.spans().filter(|(_, marks)| marks.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins && t.author == author)).count(), 2);
+            assert_eq!(text.spans().filter(|(_, marks)| marks.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins && t.author == author)).map(|(r, _)| &text.text[r]).collect::<Vec<_>>(), ["a🙂"]);
         });
     }
 
@@ -3835,12 +3823,16 @@ mod ime_tests {
         seed.sel = Selection { anchor: Pos::new(id, deletion), head: Pos::new(id, deletion + 1) };
         seed.delete_selection();
         seed.break_coalescing();
-        for inserted in ["甲", "乙", "丙", "丁", "戊", "己", "庚"] {
+        // Seven separate revisions: one 审阅者 each, or the keystrokes (and
+        // the " OK" typed below) would continue one revision.
+        for (i, inserted) in ["甲", "乙", "丙", "丁", "戊", "己", "庚"].into_iter().enumerate() {
+            seed.doc.tracking.author = format!("{author}{i}");
             let end = seed.len_of(id);
             seed.sel = Selection::caret(Pos::new(id, end));
             seed.insert_text(inserted);
             seed.break_coalescing();
         }
+        seed.doc.tracking.author = author.into();
         let cell_end_before_input = seed.len_of(id);
         let doc = seed.doc;
         cx.update(super::bind_keys);
@@ -3943,12 +3935,16 @@ mod ime_tests {
         seed.sel = Selection { anchor: Pos::new(id, deletion), head: Pos::new(id, deletion + 1) };
         seed.delete_selection();
         seed.break_coalescing();
-        for inserted in ["甲", "乙", "丙", "丁", "戊", "己", "庚"] {
+        // Seven separate revisions: one 审阅者 each, or the keystrokes (and
+        // the " OK" typed below) would continue one revision.
+        for (i, inserted) in ["甲", "乙", "丙", "丁", "戊", "己", "庚"].into_iter().enumerate() {
+            seed.doc.tracking.author = format!("{author}{i}");
             let end = seed.len_of(id);
             seed.sel = Selection::caret(Pos::new(id, end));
             seed.insert_text(inserted);
             seed.break_coalescing();
         }
+        seed.doc.tracking.author = author.into();
         let doc = seed.doc;
 
         cx.update(super::bind_keys);
@@ -4034,12 +4030,15 @@ mod ime_tests {
         seed.sel = Selection { anchor: Pos::new(id, deleted), head: Pos::new(id, deleted + 1) };
         seed.delete_selection();
         seed.break_coalescing();
-        for inserted in ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛"] {
+        // Eight separate revisions (one 审阅者 each) after the deletion.
+        for (i, inserted) in ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛"].into_iter().enumerate() {
+            seed.doc.tracking.author = format!("审阅者{i}");
             let end = seed.len_of(id);
             seed.sel = Selection::caret(Pos::new(id, end));
             seed.insert_text(inserted);
             seed.break_coalescing();
         }
+        seed.doc.tracking.author = "审阅者<&>\"🙂".into();
         let tracked = seed.text_of(id).unwrap().spans().filter(|(_, marks)| marks.tracked.is_some()).count();
         assert_eq!(tracked, 9);
         seed.dirty = false;
@@ -6169,5 +6168,38 @@ mod ime_tests {
         assert!(initial_status_matches&&accepted_status_matches&&undo_status_matches&&status_identities_match&&accepted_status_advanced&&undo_status_advanced
             &&accepted_changed&&accepted_has_no_tracked_spans&&total_page_changed&&current_page_covered&&document_eq&&setup_eq&&layout_eq&&frame_stability,
             "natural Fluent page status must match the stable Writer page_info after review/undo; see OFFICE_STAGE, OFFICE_FINAL, and *_DIFF output");
+    }
+
+    /// 便签 / 批注 body (PDF note dialog): the field fills its 72px box, so a
+    /// click below the text line focuses it too (it used to fill one line).
+    #[gpui::test]
+    fn comment_body_click_below_the_text_line_focuses_the_field(cx: &mut TestAppContext) {
+        use gpui::Focusable;
+        cx.update(crate::input::bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(Document::default(), None, Default::default(), window, cx));
+        cx.simulate_resize(size(px(1000.), px(800.)));
+        cx.update(|window, app| view.update(app, |view, cx| view.dialogs.update(cx, |d, cx| d.open_comment_edit("pdf-note", "", window, cx))));
+        cx.update(|window, app| window.draw(app).clear());
+        let body = cx.debug_bounds("dlg-comment-body").unwrap();
+        assert!(body.size.height > px(60.), "{body:?}");
+        let field = view.update(cx, |view, cx| view.dialogs.read(cx).field(dialogs::FieldSlot::Comment).clone());
+        cx.update(|window, app| view.read(app).focus.focus(window));
+        cx.update(|window, app| assert!(!field.read(app).focus_handle(app).is_focused(window)));
+        cx.simulate_click(point(body.center().x, body.bottom() - px(8.)), Modifiers::default());
+        cx.update(|window, app| assert!(field.read(app).focus_handle(app).is_focused(window)));
+        cx.simulate_input("便签");
+        assert_eq!(field.read_with(cx, |f, _| f.text.clone()), "便签");
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    #[test]
+    fn inserted_date_is_today_not_shifted_by_epoch_offsets() {
+        // Noon UTC stays the same date for any offset within ±12 h.
+        let noon = pureoffice_core::time::days_from_civil(2026, 12, 21) * 86_400 + 43_200;
+        assert_eq!(super::date_text(noon as u64), "2026-12-21");
+        let leap = pureoffice_core::time::days_from_civil(2028, 2, 29) * 86_400 + 43_200;
+        assert_eq!(super::date_text(leap as u64), "2028-02-29");
     }
 }
