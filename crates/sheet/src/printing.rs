@@ -362,7 +362,8 @@ impl Workbook {
 
     /// Pagination of `sheet` whose content reaches `rows` × `cols` (used
     /// range, merges and floating objects): print area, titles, scaling and
-    /// manual breaks applied. Pages run across, then down.
+    /// manual breaks applied. Pages run across, then down. A print area prints
+    /// whole, blank cells included; whole columns or rows end with the content.
     pub fn layout(&self, sheet: u32, rows: i32, cols: i32) -> Layout {
         let setup = self.page_setup(sheet);
         let (pw, ph) = match setup.paper { 1 => (612., 792.), 5 => (612., 1008.), 8 => (842., 1191.), 11 => (420., 595.), _ => (595., 842.) };
@@ -372,16 +373,18 @@ impl Workbook {
         let top = (m[2] as f32 * 72.).clamp(0., ph / 2. - 1.); let bottom = (m[3] as f32 * 72.).clamp(0., ph / 2. - 1.);
         let heading = if setup.headings { 18. } else { 0. };
         let (aw, ah) = ((pw - left - right - heading).max(1.), (ph - top - bottom - heading).max(1.));
-        let areas = self.print_area(sheet);
+        let mut areas: Vec<Rect> = self.print_area(sheet).into_iter().map(|(r1, c1, r2, c2)| (r1, c1, if r2 == ROWS { rows.max(r1) } else { r2 }, if c2 == COLS { cols.max(c1) } else { c2 })).collect();
+        if areas.is_empty() && rows > 0 && cols > 0 { areas.push((1, 1, rows, cols)); }
         let (title_rows, title_cols) = self.print_titles(sheet);
-        let mut need = (rows, cols);
-        for a in &areas { need = (need.0.max(a.2.min(rows.max(a.0))), need.1.max(a.3.min(cols.max(a.1)))); }
+        let mut need = areas.iter().fold((rows, cols), |n, a| (n.0.max(a.2), n.1.max(a.3)));
         if let Some(t) = title_rows { need.0 = need.0.max(t.1) }
         if let Some(t) = title_cols { need.1 = need.1.max(t.1) }
         let m = self.model.get_model();
         let widths: Vec<f32> = (1..=need.1).map(|c| if m.is_column_hidden(sheet, c).unwrap_or(false) { 0. } else { self.model.get_column_width(sheet, c).unwrap_or(90.) as f32 * 0.75 }).collect();
-        let heights: Vec<f32> = (1..=need.0).map(|r| if m.is_row_hidden(sheet, r).unwrap_or(false) { 0. } else { self.model.get_row_height(sheet, r).unwrap_or(25.) as f32 * 0.75 }).collect();
-        let areas: Vec<Rect> = if areas.is_empty() { if rows > 0 && cols > 0 { vec![(1, 1, rows, cols)] } else { vec![] } } else { areas.into_iter().map(|(r1, c1, r2, c2)| (r1, c1, r2.min(need.0.max(r1)), c2.min(need.1.max(c1)))).collect() };
+        // Rows without a record have the default height; asking the model for
+        // each would search its records once per row of a long print area.
+        let known: std::collections::HashSet<i32> = m.workbook.worksheet(sheet).map(|w| w.rows.iter().map(|r| r.r).collect()).unwrap_or_default();
+        let heights: Vec<f32> = (1..=need.0).map(|r| if !known.contains(&r) { calc::ROW_HEIGHT_FACTOR as f32 * 16. * 0.75 } else if m.is_row_hidden(sheet, r).unwrap_or(false) { 0. } else { self.model.get_row_height(sheet, r).unwrap_or(25.) as f32 * 0.75 }).collect();
         let total = |v: &[f32], a: i32, b: i32| v[(a - 1) as usize..b as usize].iter().sum::<f32>().max(1.);
         let scale = match areas.first() {
             Some(&(r1, c1, r2, c2)) if setup.fit => {
@@ -539,6 +542,37 @@ mod tests {
         let fit = w.layout(0, 100, 3);
         assert_eq!(fit.pages.len(), 1);
         assert!(fit.scale <= 1.);
+    }
+
+    /// A print area keeps its blank rows and columns: pages, manual breaks and
+    /// 缩放到页 all count them. Whole columns or rows stop at the content.
+    #[test]
+    fn a_print_area_past_the_data_prints_whole() {
+        let mut w = Workbook::new("blank");
+        for r in 1..=10 { w.model.set_user_input(0, r, 1, "x").unwrap(); }
+        w.model.set_rows_height(0, 60, 60, 100.).unwrap();
+        w.set_print_area(0, Some((1, 1, 100, 2))).unwrap();
+        w.insert_page_break(0, 50, 1);
+        let rows = |l: &Layout| l.pages.iter().map(|p| p.rows).collect::<Vec<_>>();
+        let l = w.layout(0, 10, 1);
+        assert_eq!((l.heights.len(), l.widths.len(), l.heights[0], l.heights[59]), (100, 2, 18.75, 75.));
+        assert_eq!(rows(&l), [(1, 39), (40, 49), (50, 85), (86, 100)]);
+        assert!(l.pages.iter().all(|p| p.cols == (1, 2)));
+        // A saved file and the page break preview agree.
+        let back = Workbook::open(&w.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "x").unwrap();
+        let p = back.page_preview(0);
+        assert_eq!((p.pages.clone(), p.rows.clone(), p.cols), (l.pages, vec![(40, false), (50, true), (86, false)], vec![]));
+        // One page tall: scaled for all 100 rows, not the 10 with data.
+        let mut ps = w.page_setup(0); ps.fit = true; ps.fit_w = 1; ps.fit_h = 1; w.set_page_setup(0, ps.clone());
+        let fit = w.layout(0, 10, 1);
+        assert_eq!(rows(&fit), [(1, 100)]);
+        assert!(fit.scale < 0.45, "{}", fit.scale);
+        ps.fit = false; w.set_page_setup(0, ps);
+        w.reset_page_breaks(0);
+        for (area, page) in [((1, 1, ROWS, 2), Page { rows: (1, 10), cols: (1, 2) }), ((3, 1, 20, COLS), Page { rows: (3, 20), cols: (1, 1) }), ((15, 4, ROWS, 5), Page { rows: (15, 15), cols: (4, 5) }), ((12, 3, 14, 3), Page { rows: (12, 14), cols: (3, 3) })] {
+            w.set_print_area(0, Some(area)).unwrap();
+            assert_eq!(w.layout(0, 10, 1).pages, [page], "{area:?}");
+        }
     }
 
     #[test]

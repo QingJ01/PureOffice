@@ -125,5 +125,10 @@ pub(crate) mod tests {
         assert!(second.contains(&"第 2 页 / 共 3 页".to_string()) && second.contains(&"Sheet1 报表".to_string()));
         let pdf = pureoffice_pdf::Pdf::open(pureoffice_core::pdf::render(&doc).unwrap()).unwrap();
         assert!(pdf.text(2).contains("第 3 页 / 共 3 页"));
+        // The area's blank rows print too.
+        w.set_print_area(0, Some((1, 1, 200, 2))).unwrap();
+        let doc = crate::export_pdf::sheet_doc(&w);
+        assert_eq!(doc.pages.len(), 6);
+        assert!(text(&doc.pages[5].items).contains(&"第 6 页 / 共 6 页".to_string()));
     }
 }

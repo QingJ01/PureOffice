@@ -5,6 +5,7 @@
 use crate::Workbook;
 use crate::printing::Page;
 use pureoffice_opc::xml::parse;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewMode { #[default] Normal, PageBreakPreview, PageLayout }
@@ -64,13 +65,12 @@ impl Workbook {
         let (r, c) = self.printed_extent(sheet);
         let layout = self.layout(sheet, r, c);
         let (rb, cb) = self.page_breaks(sheet);
-        let mut rows: Vec<(i32, bool)> = vec![];
-        let mut cols: Vec<(i32, bool)> = vec![];
-        for p in &layout.pages {
-            if layout.pages.iter().any(|q| q.rows.1 + 1 == p.rows.0 && q.cols == p.cols) && !rows.iter().any(|x| x.0 == p.rows.0) { rows.push((p.rows.0, rb.contains(&p.rows.0))); }
-            if layout.pages.iter().any(|q| q.cols.1 + 1 == p.cols.0 && q.rows == p.rows) && !cols.iter().any(|x| x.0 == p.cols.0) { cols.push((p.cols.0, cb.contains(&p.cols.0))); }
-        }
-        rows.sort_unstable(); cols.sort_unstable();
+        // A break is where one page goes on from another (not where an area starts).
+        let below: HashSet<_> = layout.pages.iter().map(|p| (p.rows.1 + 1, p.cols)).collect();
+        let beside: HashSet<_> = layout.pages.iter().map(|p| (p.cols.1 + 1, p.rows)).collect();
+        let starts = |at: BTreeSet<i32>, manual: &[i32]| at.into_iter().map(|i| (i, manual.contains(&i))).collect();
+        let rows = starts(layout.pages.iter().filter(|p| below.contains(&(p.rows.0, p.cols))).map(|p| p.rows.0).collect(), &rb);
+        let cols = starts(layout.pages.iter().filter(|p| beside.contains(&(p.cols.0, p.rows))).map(|p| p.cols.0).collect(), &cb);
         PagePreview { pages: layout.pages, rows, cols, fit: self.page_setup(sheet).fit }
     }
 }
