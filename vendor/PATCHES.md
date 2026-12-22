@@ -18,6 +18,10 @@
 
 `src/model.rs` 增加公开的 `Model::evaluate_sheet(sheet)`，`src/user_model/common.rs` 增加同名转发：先整体求值，再把其他工作表的 `sheet_data` 换回求值前的副本，只有指定工作表显示新结果。表格「手动计算」模式下的「计算工作表」（Shift+F9）用它。与 Excel 的差别：被计算的工作表引用其他表时用的是这些表的新结果，而不是它们屏幕上未更新的旧值。测试：`src/test/test_evaluate_sheet.rs`，以及 `crates/sheet/src/calcmode.rs` 的手动计算测试。
 
+## IronCalc 记录运行时才知道的引用
+
+`src/model.rs` 增加公开的 `Model::watch_computed_ranges(on)`，`src/user_model/common.rs` 增加同名转发：打开后，求值时记下公式文字里看不出的引用区域，即 INDIRECT、OFFSET 的结果，以及一端由它们算出的 `A1:OFFSET(…)`，连同读它的单元格；每次调用返回上次以来记下的内容。`src/functions/lookup_and_reference/mod.rs` 的 `fn_indirect`、`fn_offset` 和 `src/model.rs` 的 `get_range` 各记一次，条件格式的公式不记。默认关闭，不影响求值结果。`crates/sheet/src/whatif.rs` 用它决定模拟运算表的刷新顺序。测试：`src/test/test_computed_ranges.rs`。
+
 ## IronCalc 手动计算保留结果
 
 `src/evaluation.rs` 增加公开的 `Model::evaluate_pending()` 和 `Model::has_pending_formulas()`，`src/user_model/common.rs` 增加同名转发：只计算还没有结果的公式（暂停计算时输入的），它们读取其他公式当前显示的结果；已有结果的公式保持原样，HYPERLINK 公式的链接和条件格式按显示的结果重新得出。上游在暂停期间输入的公式显示 `#ERROR!`，此时导出 xlsx 会直接 panic。

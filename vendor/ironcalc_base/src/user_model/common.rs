@@ -417,6 +417,14 @@ impl<'a> UserModel<'a> {
         self.model.has_pending_formulas()
     }
 
+    /// pureoffice: see [Model::watch_computed_ranges].
+    pub fn watch_computed_ranges(
+        &mut self,
+        on: bool,
+    ) -> std::collections::HashSet<crate::model::ComputedRange> {
+        self.model.watch_computed_ranges(on)
+    }
+
     /// pureoffice: recalculates only `sheet`. See [Model::evaluate_sheet].
     pub fn evaluate_sheet(&mut self, sheet: u32) {
         self.model.evaluate_sheet(sheet)

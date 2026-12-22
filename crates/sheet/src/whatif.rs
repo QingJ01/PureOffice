@@ -22,8 +22,33 @@ pub struct AdvFilter { pub list: Rect, pub out: std::collections::BTreeSet<i32> 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AdvCopy { pub at: (i32, i32), pub width: i32, pub rows: Vec<u64> }
 
+/// Data tables whose results never settle, as each changes what another reads.
+pub const CIRCLE: &str = "The data tables read each other in a circle";
+/// How often tables that read each other are filled before giving up.
+const ROUNDS: usize = 20;
+
 /// Cells that hold a formula or part of its spilled result: (sheet, column, row).
 type Formulas = BTreeSet<(u32, i32, i32)>;
+
+/// What formula cells (sheet, row, column) read: as `written`, and the ranges
+/// that turned up as they were `computed` (INDIRECT, OFFSET).
+#[derive(Default)]
+struct Reads { written: HashMap<(u32, i32, i32), Vec<Source>>, computed: HashMap<(u32, i32, i32), HashSet<Source>> }
+
+/// The 模拟运算表 to fill, by sheet, then as they were made; others name them by index.
+#[derive(PartialEq)]
+struct Plan {
+    tables: Vec<(u32, DataTable)>,
+    /// The order: a table comes after those it reads. Several in one group read each other.
+    groups: Vec<Vec<usize>>,
+    /// For each table, those it reads that the values it tries out change:
+    /// they are filled again for every one of them.
+    along: Vec<Vec<usize>>,
+}
+
+impl DataTable {
+    fn inputs(&self) -> impl Iterator<Item = (i32, i32)> { [self.row_input, self.col_input].into_iter().flatten() }
+}
 
 impl AdvFilter {
     /// `n` rows (`rows`) or columns put in at `at`, or taken out (`n` < 0).
@@ -277,10 +302,9 @@ impl Workbook {
         let s = self.x.sheet_mut(&name);
         if s.data_tables.iter().any(|d| d.range.0.max(dt.range.0) <= d.range.2.min(dt.range.2) && d.range.1.max(dt.range.1) <= d.range.3.min(dt.range.3)) { return Err("与已有的模拟运算表重叠 / Overlaps another data table".into()) }
         if !self.range_editable(sheet, dt.range) { return Err(crate::protection::LOCKED.into()) }
+        self.x.sheet_mut(&name).data_tables.push(dt.clone());
         // Only a table that could be filled is one.
-        self.fill_data_table(sheet, &dt, false)?;
-        self.x.sheet_mut(&name).data_tables.push(dt);
-        Ok(())
+        self.fill_data_tables(None, Some(&(sheet, dt))).inspect_err(|_| { self.x.sheet_mut(&name).data_tables.pop(); })
     }
 
     /// The data table whose results include a cell.
@@ -289,74 +313,60 @@ impl Workbook {
         self.x.sheets.get(&n)?.data_tables.iter().find(|d| (d.range.0..=d.range.2).contains(&r) && (d.range.1..=d.range.3).contains(&c)).cloned()
     }
 
-    /// Fill a table's results; `only_sheet` (计算工作表) leaves the other
-    /// sheets' results as they were, all the way through. The input cells
-    /// have their own content again afterwards, also when it fails.
-    pub(crate) fn fill_data_table(&mut self, sheet: u32, dt: &DataTable, only_sheet: bool) -> Result<(), String> {
-        let eval = |wb: &mut Self| if only_sheet { wb.model.evaluate_sheet(sheet) } else { wb.model.evaluate() };
-        let (r1, c1, r2, c2) = dt.range;
-        let inputs: Vec<(i32, i32)> = [dt.row_input, dt.col_input].into_iter().flatten().collect();
-        self.takes_input(sheet, inputs.iter().copied(), true)?;
-        self.takes_input(sheet, (r1..=r2).flat_map(|r| (c1..=c2).map(move |c| (r, c))), false)?;
-        let saved: Vec<String> = inputs.iter().map(|&(r, c)| self.raw_input(sheet, r, c)).collect();
-        // The input values as they are now: a formula among them goes in as its
-        // value (=A1+1 written into A1 would be circular).
-        let value = |wb: &Self, r: i32, c: i32| {
-            let m = wb.model.get_model();
-            typed(&m.get_cell_value_by_index(sheet, r, c).unwrap_or(CellValue::None), m.get_cell_type(sheet, r, c).is_ok_and(|t| t == CellType::ErrorValue))
-        };
-        let heads: std::collections::HashMap<(i32, i32), String> = (c1..=c2).map(|c| (r1 - 1, c)).chain((r1..=r2).map(|r| (r, c1 - 1))).map(|(r, c)| ((r, c), value(self, r, c))).collect();
-        let (mut out, mut tried) = (vec![], Ok(()));
-        'cells: for r in r1..=r2 {
-            for c in c1..=c2 {
-                // Which input gets which value, and which formula is read.
-                let (sets, formula) = match (dt.row_input, dt.col_input) {
-                    (Some(ri), Some(ci)) => (vec![(ri, (r1 - 1, c)), (ci, (r, c1 - 1))], (r1 - 1, c1 - 1)),
-                    (Some(ri), None) => (vec![(ri, (r1 - 1, c))], (r, c1 - 1)),
-                    (None, Some(ci)) => (vec![(ci, (r, c1 - 1))], (r1 - 1, c)),
-                    _ => unreachable!(),
-                };
-                for (cell, from) in sets { tried = tried.and_then(|_| self.model.set_user_input(sheet, cell.0, cell.1, heads.get(&from).map_or("", String::as_str))); }
-                if tried.is_err() { break 'cells }
-                eval(self);
-                out.push(((r, c), value(self, formula.0, formula.1)));
-            }
-        }
-        for (&(r, c), v) in inputs.iter().zip(&saved) { tried = tried.and(self.model.set_user_input(sheet, r, c, v)); }
-        if tried.is_err() { eval(self); return tried }
-        for ((r, c), text) in out {
-            // Results are values: text stays text ("001", "=1+1"), an error an error.
-            if self.raw_input(sheet, r, c) != text { self.model.set_user_input(sheet, r, c, &text)?; }
-        }
-        eval(self);
-        Ok(())
-    }
-
-    pub fn has_data_tables(&self) -> bool { self.x.sheets.values().any(|s| !s.data_tables.is_empty()) }
-
-    /// Recompute every 模拟运算表 (after edits in 自动 mode, or on F9). One
-    /// that can't be filled keeps its results and doesn't hold up the others.
-    pub fn refresh_data_tables(&mut self) -> Result<(), String> {
-        let mut done = Ok(());
-        for (sheet, dt) in self.data_tables_in_order(None) { done = done.and(self.fill_data_table(sheet, &dt, false)); }
-        done
-    }
-
-    /// The tables (of one sheet), each after those whose results it reads,
-    /// itself or through other formulas; else by sheet, then as they were made.
-    pub(crate) fn data_tables_in_order(&self, only: Option<u32>) -> Vec<(u32, DataTable)> {
+    /// Fill the tables (`just` one, or all of them), each after those whose
+    /// results it reads. `only` (计算工作表) fills those of one sheet and leaves
+    /// the other sheets' results as they were, all the way through. One that
+    /// can't be filled keeps its results and doesn't hold up the others.
+    pub(crate) fn fill_data_tables(&mut self, only: Option<u32>, just: Option<&(u32, DataTable)>) -> Result<(), String> {
         let mut tables = vec![];
         for (i, name) in (0..).zip(self.sheet_names()) {
             if only.is_none_or(|s| s == i) && let Some(s) = self.x.sheets.get(&name) { tables.extend(s.data_tables.iter().map(|d| (i, d.clone()))); }
         }
+        let which: Vec<usize> = (0..tables.len()).filter(|&i| just.is_none_or(|j| *j == tables[i])).collect();
+        self.model.pause_evaluation();
+        let (several, mut reads) = (tables.len() > 1, Reads::default());
+        if several {
+            self.model.watch_computed_ranges(true);
+            self.evaluate_for(only);
+            self.note_computed(&mut reads);
+        }
+        let mut plan = self.plan_tables(tables, &mut reads);
+        let done = loop {
+            let done = self.settle(&plan, &which, only);
+            // Filling them may have shown cells read that no formula names.
+            if !several || !self.note_computed(&mut reads) { break done }
+            let next = self.plan_tables(plan.tables.clone(), &mut reads);
+            if next == plan { break done }
+            plan = next;
+        };
+        self.model.watch_computed_ranges(false);
+        if self.calc_mode() != crate::calcmode::CalcMode::Manual { self.model.resume_evaluation(); }
+        done
+    }
+
+    fn evaluate_for(&mut self, only: Option<u32>) { if let Some(sheet) = only { self.model.evaluate_sheet(sheet) } else { self.model.evaluate() } }
+
+    /// Takes down what formulas read since the last time; whether any of it is new.
+    fn note_computed(&mut self, reads: &mut Reads) -> bool {
+        let mut new = false;
+        for (cell, a, b) in self.model.watch_computed_ranges(true) {
+            let source = Source { sheet: a.sheet, range: (a.row.min(b.row), a.column.min(b.column), a.row.max(b.row), a.column.max(b.column)) };
+            new |= reads.computed.entry((cell.sheet, cell.row, cell.column)).or_default().insert(source);
+        }
+        new
+    }
+
+    /// Which tables read which, themselves or through other formulas.
+    fn plan_tables(&self, tables: Vec<(u32, DataTable)>, known: &mut Reads) -> Plan {
         let n = tables.len();
-        if n < 2 { return tables }
+        if n < 2 { return Plan { tables, groups: vec![vec![0]; n], along: vec![vec![]; n] } }
         let m = self.model.get_model();
         let formulas: Formulas = m.get_all_cells().into_iter()
             .filter(|x| m.workbook.worksheets[x.index as usize].cell(x.row, x.column).is_some_and(|c| c.has_formula() || matches!(*c, Cell::SpillCell { .. })))
             .map(|x| (x.index, x.column, x.row)).collect();
-        let mut known = HashMap::new();
-        let (mut reads, open): (Vec<Vec<bool>>, Vec<bool>) = tables.iter().map(|(sheet, dt)| {
+        // Whether a table reads another's results, and another's input cells.
+        let (mut reads, mut tried) = (vec![vec![false; n]; n], vec![vec![false; n]; n]);
+        for (i, (sheet, dt)) in tables.iter().enumerate() {
             let (r1, c1, r2, c2) = dt.range;
             let source = |a, b, c, d| Source { sheet: *sheet, range: (a, b, c, d) };
             let (above, left) = (source(r1 - 1, c1, r1 - 1, c2), source(r1, c1 - 1, r2, c1 - 1));
@@ -365,51 +375,133 @@ impl Workbook {
                 (Some(_), None) => (vec![above], left),
                 _ => (vec![left], above),
             };
-            let mut reads = vec![false; n];
-            let mut open = self.follow(values, formulas.clone(), &tables, &mut known, &mut reads);
+            let own: Vec<_> = dt.inputs().map(|(r, c)| (*sheet, c, r)).collect();
+            self.follow(values, formulas.clone(), &[], &tables, known, (&mut reads[i], &mut tried[i]));
             // The formula reads the values tried out, not what the input cells hold.
-            let mut rest = formulas.clone();
-            for (r, c) in [dt.row_input, dt.col_input].into_iter().flatten() { rest.remove(&(*sheet, c, r)); }
-            open |= self.follow(vec![formula], rest, &tables, &mut known, &mut reads);
-            (reads, open)
-        }).unzip();
-        // And what those read in turn.
-        for k in 0..n { for i in 0..n { if reads[i][k] { for j in 0..n { if reads[k][j] { reads[i][j] = true; } } } } }
-        let (mut todo, mut order) = ((0..n).collect::<Vec<_>>(), vec![]);
-        while !todo.is_empty() {
-            // Tables that read each other keep their order; one that may read anything waits for the rest.
-            let ready = |i: usize| todo.iter().all(|&j| !reads[i][j] || reads[j][i]);
-            let next = (0..todo.len()).filter(|&k| ready(todo[k])).min_by_key(|&k| open[todo[k]]).unwrap_or(0);
-            order.push(tables[todo.remove(next)].clone());
+            self.follow(vec![formula], formulas.clone(), &own, &tables, known, (&mut reads[i], &mut tried[i]));
         }
-        order
+        // And what those read in turn.
+        for k in 0..n { for i in 0..n { if reads[i][k] { for j in 0..n { reads[i][j] |= reads[k][j]; } } } }
+        let along = (0..n).map(|i| (0..n).filter(|&j| reads[i][j] && !reads[j][i] && (tried[j][i] || (0..n).any(|k| reads[j][k] && tried[k][i]))).collect()).collect();
+        let (mut todo, mut groups) = ((0..n).collect::<Vec<_>>(), vec![]);
+        while let Some(&first) = todo.iter().find(|&&i| todo.iter().all(|&j| !reads[i][j] || reads[j][i])) {
+            let (group, rest) = todo.iter().partition(|&&j| j == first || reads[first][j]);
+            (todo, _) = (rest, groups.push(group));
+        }
+        Plan { tables, groups, along }
     }
 
-    /// Marks in `reads` the tables whose results the cells `from` read, through
-    /// any of `formulas`; whether one of them may read other cells too.
-    fn follow(&self, from: Vec<Source>, mut formulas: Formulas, tables: &[(u32, DataTable)], known: &mut HashMap<(u32, i32, i32), (Vec<Source>, bool)>, reads: &mut [bool]) -> bool {
+    /// Marks the tables whose results the cells `from` read, through any of
+    /// `formulas`, and those whose input cells they read; cells in `not` have
+    /// other values then.
+    fn follow(&self, from: Vec<Source>, mut formulas: Formulas, not: &[(u32, i32, i32)], tables: &[(u32, DataTable)], known: &mut Reads, (reads, tried): (&mut [bool], &mut [bool])) {
+        for cell in not { formulas.remove(cell); }
         let sheets = &self.model.get_model().workbook.worksheets;
-        let (mut todo, mut seen, mut open) = (from, HashSet::new(), false);
+        let (mut todo, mut seen) = (from, HashSet::new());
         while let Some(source) = todo.pop() {
             if !seen.insert(source) { continue }
             let Source { sheet, range: (r1, c1, r2, c2) } = source;
-            for (hit, (s, dt)) in reads.iter_mut().zip(tables) {
+            for (i, (s, dt)) in tables.iter().enumerate().filter(|(_, t)| t.0 == sheet) {
                 let d = dt.range;
-                *hit |= *s == sheet && d.0.max(r1) <= d.2.min(r2) && d.1.max(c1) <= d.3.min(c2);
+                reads[i] |= d.0.max(r1) <= d.2.min(r2) && d.1.max(c1) <= d.3.min(c2);
+                tried[i] |= dt.inputs().any(|(r, c)| (r1..=r2).contains(&r) && (c1..=c2).contains(&c) && !not.contains(&(*s, c, r)));
             }
             let mut at = (sheet, c1, r1);
             while let Some(&(s, c, r)) = formulas.range(at..).next() && s == sheet && c <= c2 {
                 if r < r1 { at = (s, c, r1); continue }
                 if r > r2 { at = (s, c + 1, r1); continue }
                 formulas.remove(&(s, c, r));
+                if let Some(more) = known.computed.get(&(s, r, c)) { todo.extend(more.iter().copied()); }
                 if let Some(&Cell::SpillCell { a: (r, c), .. }) = sheets[s as usize].cell(r, c).as_deref() { todo.push(Source { sheet, range: (r, c, r, c) }); continue }
-                let (more, any) = known.entry((s, r, c)).or_insert_with(|| self.reads(s, r, c));
-                todo.extend(more.iter().copied());
-                open |= *any;
+                todo.extend(known.written.entry((s, r, c)).or_insert_with(|| self.precedents(s, r, c)).iter().copied());
             }
         }
-        open
     }
+
+    /// Fill those of `which`, in the plan's order; tables that read each other
+    /// until none of their results changes any more.
+    fn settle(&mut self, plan: &Plan, which: &[usize], only: Option<u32>) -> Result<(), String> {
+        let mut done = Ok(());
+        for group in &plan.groups {
+            let group: Vec<usize> = group.iter().copied().filter(|i| which.contains(i)).collect();
+            if let [i] = group[..] { done = done.and(self.fill_data_table(plan, i, only).map(|_| ())); }
+            if group.len() < 2 { continue }
+            let (before, mut end) = (self.table_results(plan, &group), Err(CIRCLE.to_string()));
+            for _ in 0..ROUNDS {
+                let (mut changed, mut filled) = (false, Ok(()));
+                for &i in &group { match self.fill_data_table(plan, i, only) { Ok(c) => changed |= c, Err(e) => filled = filled.and(Err(e)) } }
+                if !changed { end = filled; break }
+            }
+            if end.as_ref().is_err_and(|e| e == CIRCLE) { self.put_results(before); self.evaluate_for(only); }
+            done = done.and(end);
+        }
+        done
+    }
+
+    /// What the result cells of some tables hold, for [`Self::put_results`].
+    fn table_results(&self, plan: &Plan, which: &[usize]) -> Vec<(u32, i32, i32, String)> {
+        which.iter().map(|&i| &plan.tables[i]).flat_map(|(s, dt)| {
+            let (r1, c1, r2, c2) = dt.range;
+            (r1..=r2).flat_map(move |r| (c1..=c2).map(move |c| (*s, r, c)))
+        }).map(|(s, r, c)| (s, r, c, self.raw_input(s, r, c))).collect()
+    }
+
+    fn put_results(&mut self, list: Vec<(u32, i32, i32, String)>) {
+        // They were there, so the cells take them.
+        for (s, r, c, v) in list { if self.raw_input(s, r, c) != v { let _ = self.model.set_user_input(s, r, c, &v); } }
+    }
+
+    /// Fill one table's results; whether any changed. The input cells have
+    /// their own content again afterwards, also when it fails.
+    fn fill_data_table(&mut self, plan: &Plan, i: usize, only: Option<u32>) -> Result<bool, String> {
+        let ((sheet, dt), along) = (&plan.tables[i], &plan.along[i]);
+        let (sheet, (r1, c1, r2, c2)) = (*sheet, dt.range);
+        let inputs: Vec<(i32, i32)> = dt.inputs().collect();
+        self.takes_input(sheet, inputs.iter().copied(), true)?;
+        self.takes_input(sheet, (r1..=r2).flat_map(|r| (c1..=c2).map(move |c| (r, c))), false)?;
+        let saved: Vec<String> = inputs.iter().map(|&(r, c)| self.raw_input(sheet, r, c)).collect();
+        let others = self.table_results(plan, along);
+        // The input values as they are now: a formula among them goes in as its
+        // value (=A1+1 written into A1 would be circular).
+        let value = |wb: &Self, (r, c): (i32, i32)| {
+            let m = wb.model.get_model();
+            typed(&m.get_cell_value_by_index(sheet, r, c).unwrap_or(CellValue::None), m.get_cell_type(sheet, r, c).is_ok_and(|t| t == CellType::ErrorValue))
+        };
+        // Which input gets which value, and which results then come from which formula.
+        type Trial = (Vec<((i32, i32), String)>, Vec<((i32, i32), (i32, i32))>);
+        let trials: Vec<Trial> = match (dt.row_input, dt.col_input) {
+            (Some(ri), Some(ci)) => (r1..=r2).flat_map(|r| (c1..=c2).map(move |c| (r, c))).map(|(r, c)| (vec![(ri, value(self, (r1 - 1, c))), (ci, value(self, (r, c1 - 1)))], vec![((r, c), (r1 - 1, c1 - 1))])).collect(),
+            (Some(ri), None) => (c1..=c2).map(|c| (vec![(ri, value(self, (r1 - 1, c)))], (r1..=r2).map(|r| ((r, c), (r, c1 - 1))).collect())).collect(),
+            (None, Some(ci)) => (r1..=r2).map(|r| (vec![(ci, value(self, (r, c1 - 1)))], (c1..=c2).map(|c| ((r, c), (r1 - 1, c))).collect())).collect(),
+            _ => vec![],
+        };
+        let (mut out, mut tried) = (vec![], Ok(()));
+        for (sets, from) in trials {
+            for ((r, c), v) in sets { tried = tried.and_then(|_| self.model.set_user_input(sheet, r, c, &v)); }
+            if tried.is_err() { break }
+            self.evaluate_for(only);
+            // One of them that can't be filled is reported in its own turn.
+            if !along.is_empty() { let _ = self.settle(plan, along, only); }
+            out.extend(from.into_iter().map(|(to, from)| (to, value(self, from))));
+        }
+        for (&(r, c), v) in inputs.iter().zip(&saved) { tried = tried.and(self.model.set_user_input(sheet, r, c, v)); }
+        self.put_results(others);
+        let mut changed = false;
+        if tried.is_ok() {
+            for ((r, c), text) in out {
+                changed |= value(self, (r, c)) != text;
+                // Results are values: text stays text ("001", "=1+1"), an error an error.
+                if self.raw_input(sheet, r, c) != text { tried = tried.and(self.model.set_user_input(sheet, r, c, &text)); }
+            }
+        }
+        self.evaluate_for(only);
+        tried.map(|_| changed)
+    }
+
+    pub fn has_data_tables(&self) -> bool { self.x.sheets.values().any(|s| !s.data_tables.is_empty()) }
+
+    /// Recompute every 模拟运算表 (after edits in 自动 mode, or on F9).
+    pub fn refresh_data_tables(&mut self) -> Result<(), String> { self.fill_data_tables(None, None) }
 
     /// Clearing a data table's results removes it.
     pub fn drop_data_tables_in(&mut self, sheet: u32, area: Rect) {
@@ -752,8 +844,6 @@ mod tests {
     /// formula, by its input values, through names, other formulas and sheets.
     #[test]
     fn data_tables_fill_after_the_tables_they_read() {
-        fn cells(wb: &mut Workbook, list: &[(u32, i32, i32, &str)]) { for &(s, r, c, v) in list { wb.model.set_user_input(s, r, c, v).unwrap(); } wb.model.evaluate(); }
-        fn shown(wb: &Workbook, s: u32, r: i32, c: i32) -> String { wb.model.get_formatted_cell_value(s, r, c).unwrap() }
         // A1:B2 tries X1 in =X1*E2; D1:E2 gives E2, trying Y1 in =Y1*Z1.
         let mut wb = Workbook::new("two");
         cells(&mut wb, &[(0, 1, 24, "1"), (0, 1, 25, "1"), (0, 1, 26, "1"), (0, 2, 1, "2"), (0, 1, 2, "=X1*E2"), (0, 2, 4, "3"), (0, 1, 5, "=Y1*Z1")]);
@@ -792,14 +882,129 @@ mod tests {
             }
         }
 
-        // Tables that read each other are each filled once, in the order made, before one that reads them.
-        let mut wb = Workbook::new("circle");
-        cells(&mut wb, &[(0, 1, 10, "1"), (0, 2, 1, "1"), (0, 1, 2, "=J1*(D2+F2)"), (0, 2, 3, "1"), (0, 1, 4, "=J1+F2"), (0, 2, 5, "1"), (0, 1, 6, "=J1+D2")]);
-        for c in [1, 3, 5] { wb.create_data_table(0, (1, c, 2, c + 1), None, Some((1, 10))).unwrap(); }
-        assert_eq!(wb.data_tables_in_order(None).iter().map(|t| t.1.range.1).collect::<Vec<_>>(), [4, 6, 2]);
+    }
+
+    fn cells(wb: &mut Workbook, list: &[(u32, i32, i32, &str)]) { for &(s, r, c, v) in list { wb.model.set_user_input(s, r, c, v).unwrap(); } wb.model.evaluate(); }
+    fn shown(wb: &Workbook, s: u32, r: i32, c: i32) -> String { wb.model.get_formatted_cell_value(s, r, c).unwrap() }
+
+    /// A table whose tried values change another it reads: that one is filled
+    /// for each of them, and shows its own results again afterwards.
+    #[test]
+    fn a_data_table_carries_the_tables_it_reads_along() {
+        // D1:E3 tries Y1 in =Y1*X1; A1:B3 tries X1 and reads E2, in different ways.
+        for (link, want) in [("=E2", [30, 60]), ("=SUM(E2:E3)", [70, 140]), ("=INDIRECT(\"E\"&2)", [30, 60]), ("=OFFSET(E1,X1/10,0)", [30, 80])] {
+            let mut wb = Workbook::new("along");
+            cells(&mut wb, &[(0, 1, 24, "1"), (0, 1, 25, "1"), (0, 2, 1, "10"), (0, 3, 1, "20"), (0, 1, 2, link), (0, 2, 4, "3"), (0, 3, 4, "4"), (0, 1, 5, "=Y1*X1")]);
+            wb.create_data_table(0, (1, 4, 3, 5), None, Some((1, 25))).unwrap();
+            wb.create_data_table(0, (1, 1, 3, 2), None, Some((1, 24))).unwrap();
+            let all = |wb: &Workbook| [shown(wb, 0, 2, 2), shown(wb, 0, 3, 2), shown(wb, 0, 2, 5), shown(wb, 0, 3, 5)];
+            let want = [want[0], want[1], 3, 4].map(|v: i32| v.to_string());
+            assert_eq!(all(&wb), want, "{link}: as soon as it is made");
+            wb.refresh_data_tables().unwrap();
+            assert_eq!(all(&wb), want, "{link}");
+            assert_eq!([(1, 24), (1, 25)].map(|(r, c)| wb.raw_input(0, r, c)), ["1", "1"]);
+            wb.recalc_sheet(0).unwrap();
+            assert_eq!(all(&wb), want, "{link}: 计算工作表");
+            // Edits calculate at once again.
+            wb.model.set_user_input(0, 1, 24, "2").unwrap();
+            assert_eq!(shown(&wb, 0, 1, 5), "2");
+        }
+        // One input cell for both: the other table's input values follow it.
+        let mut wb = Workbook::new("same");
+        cells(&mut wb, &[(0, 1, 24, "1"), (0, 2, 1, "10"), (0, 1, 2, "=E2"), (0, 2, 4, "=X1+1"), (0, 1, 5, "=X1*2")]);
+        for c in [1, 4] { wb.create_data_table(0, (1, c, 2, c + 1), None, Some((1, 24))).unwrap(); }
         wb.refresh_data_tables().unwrap();
-        let sum = [4, 6].map(|c| shown(&wb, 0, 2, c).parse::<i32>().unwrap()).iter().sum::<i32>();
-        assert_eq!(shown(&wb, 0, 2, 2), sum.to_string());
+        assert_eq!((shown(&wb, 0, 2, 2), shown(&wb, 0, 2, 5)), ("22".into(), "4".into()));
+    }
+
+    /// Tables that read each other are filled until they settle; a circle
+    /// never does, keeps its results and is reported.
+    #[test]
+    fn data_tables_that_read_each_other_settle_or_stay() {
+        for wrap in [|a: &str| a.to_string(), |a: &str| format!("INDIRECT(\"{a}\")")] {
+            // B2 = E2 and E3 = B3, never the other way round.
+            let mut wb = Workbook::new("both");
+            cells(&mut wb, &[(0, 1, 10, "1"), (0, 1, 11, "7"), (0, 2, 1, "1"), (0, 3, 1, "2"), (0, 1, 2, &format!("=IF(J1=1,{}+1,K1)", wrap("E2"))), (0, 2, 4, "1"), (0, 3, 4, "2"), (0, 1, 5, &format!("=IF(J1=1,K1*10,{}+2)", wrap("B3")))]);
+            for c in [1, 4] { wb.create_data_table(0, (1, c, 3, c + 1), None, Some((1, 10))).unwrap(); }
+            for k in [7, 8] {
+                cells(&mut wb, &[(0, 1, 11, &k.to_string())]);
+                wb.refresh_data_tables().unwrap();
+                assert_eq!([(2, 2), (3, 2), (2, 5), (3, 5)].map(|(r, c)| shown(&wb, 0, r, c)), [k * 10 + 1, k, k * 10, k + 2].map(|v| v.to_string()));
+            }
+            // D2 = F2 + 1 and F2 = D2 + 1; A1:B2 has nothing to do with it.
+            let mut wb = Workbook::new("circle");
+            cells(&mut wb, &[(0, 1, 10, "1"), (0, 2, 1, "1"), (0, 1, 2, "=J1*K1"), (0, 1, 11, "4"), (0, 2, 3, "1"), (0, 1, 4, &format!("=J1+{}", wrap("F2"))), (0, 2, 5, "1"), (0, 1, 6, &format!("=J1+{}", wrap("D2")))]);
+            for c in [1, 3, 5] { wb.create_data_table(0, (1, c, 2, c + 1), None, Some((1, 10))).unwrap(); }
+            let all = |wb: &Workbook| [2, 4, 6].map(|c| shown(wb, 0, 2, c));
+            assert_eq!(all(&wb), ["4", "1", "2"]);
+            cells(&mut wb, &[(0, 1, 11, "5")]);
+            for _ in 0..2 {
+                assert_eq!(wb.refresh_data_tables(), Err(CIRCLE.to_string()));
+                assert_eq!(all(&wb), ["5", "1", "2"]);
+            }
+        }
+    }
+
+    /// Random tables on two sheets that read each other's results, in their
+    /// formulas and input values, by reference, INDIRECT or OFFSET, made in any
+    /// order: each result is what working it out from the definition gives.
+    #[test]
+    fn data_tables_agree_with_their_definition() {
+        /// `n` + `x`·inputs + the results (table, row) `of` others.
+        #[derive(Default)]
+        struct Sum { n: i64, x: [i64; 4], of: Vec<(usize, usize)> }
+        struct T { input: usize, heads: [Sum; 2], formula: Sum }
+        fn sum(ts: &[T], s: &Sum, env: [i64; 4]) -> i64 { s.n + (0..4).map(|k| s.x[k] * env[k]).sum::<i64>() + s.of.iter().map(|&(t, row)| result(ts, t, row, env)).sum::<i64>() }
+        fn result(ts: &[T], t: usize, row: usize, env: [i64; 4]) -> i64 {
+            let mut tried = env;
+            tried[ts[t].input] = sum(ts, &ts[t].heads[row], env);
+            sum(ts, &ts[t].formula, tried)
+        }
+        // Inputs 0 and 1 are X20 and Y20 of Sheet1, 2 and 3 of Sheet2; a table sits on its input's sheet.
+        let place = |ts: &[T], t: usize| (ts[t].input as u32 / 2, 1, 1 + 3 * t as i32);
+        for seed in 0..150u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut roll = |n: u64| { state ^= state << 13; state ^= state >> 7; state ^= state << 17; (state >> 20) % n };
+            let count = 2 + roll(3) as usize;
+            let mut ts: Vec<T> = vec![];
+            for t in 0..count {
+                let mut any = |others: u64| {
+                    let mut s = Sum { n: roll(5) as i64, ..Default::default() };
+                    for x in &mut s.x { if roll(3) == 0 { *x = 1 + roll(2) as i64; } }
+                    if t > 0 { for _ in 0..roll(others) { s.of.push((roll(t as u64) as usize, roll(2) as usize)); } }
+                    s
+                };
+                let (formula, heads) = (any(3), [any(2), any(2)]);
+                ts.push(T { input: roll(4) as usize, heads, formula });
+            }
+            let mut wb = Workbook::new("random");
+            wb.model.new_sheet().unwrap();
+            let mut write = |s: &Sum| {
+                let mut f = format!("={}", s.n);
+                for (k, x) in s.x.iter().enumerate().filter(|x| *x.1 != 0) { f += &format!("+{x}*Sheet{}!{}20", k / 2 + 1, ["X", "Y"][k % 2]); }
+                for &(t, row) in &s.of {
+                    let (sheet, _, c) = place(&ts, t);
+                    let cell = format!("Sheet{}!{}{}", sheet + 1, column_name(c + 1), row + 2);
+                    f += &match roll(4) { 0 => format!("+INDIRECT(\"{cell}\")"), 1 => format!("+OFFSET(Sheet{}!Z1,{},{})", sheet + 1, row + 1, c + 1 - 26), _ => format!("+{cell}") };
+                }
+                f
+            };
+            for (t, table) in ts.iter().enumerate() {
+                let (sheet, r, c) = place(&ts, t);
+                cells(&mut wb, &[(sheet, r, c + 1, &write(&table.formula)), (sheet, r + 1, c, &write(&table.heads[0])), (sheet, r + 2, c, &write(&table.heads[1]))]);
+            }
+            let mut order: Vec<usize> = (0..count).collect();
+            for i in (1..count).rev() { order.swap(i, roll(i as u64 + 1) as usize); }
+            for t in order { let (s, r, c) = place(&ts, t); wb.create_data_table(s, (r, c, r + 2, c + 1), None, Some((20, 24 + ts[t].input as i32 % 2))).unwrap(); }
+            for env in [[1, 2, 3, 4], [5, 0, 2, 7]] {
+                for (k, v) in env.iter().enumerate() { wb.model.set_user_input(k as u32 / 2, 20, 24 + k as i32 % 2, &v.to_string()).unwrap(); }
+                wb.refresh_data_tables().unwrap();
+                for t in 0..count {
+                    let (s, r, c) = place(&ts, t);
+                    for row in 0..2 { assert_eq!(wb.number_at(s, r + 1 + row as i32, c + 1), Some(result(&ts, t, row, env) as f64), "seed {seed}, table {t}, row {row}, {env:?}"); }
+                }
+            }
+        }
     }
 
     /// B2 lies under the merged B1:B2, so it can't be tried out: A1 keeps its

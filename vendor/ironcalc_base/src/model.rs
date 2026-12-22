@@ -1,7 +1,7 @@
 #![deny(missing_docs)]
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::vec::Vec;
 
@@ -233,7 +233,13 @@ pub struct Model<'a> {
     /// (`parse_formulas`), extended when a formula is added. See
     /// `shared_formula_index`.
     pub(crate) shared_formula_lookup: Vec<SharedFormulaLookup>,
+    /// pureoffice: see [Model::watch_computed_ranges]. `None`: not watching.
+    pub(crate) computed_ranges: Option<HashSet<ComputedRange>>,
 }
+
+/// pureoffice: a formula cell and the corners of a range it reads that its
+/// text does not name. See [Model::watch_computed_ranges].
+pub type ComputedRange = (CellReferenceIndex, CellReferenceIndex, CellReferenceIndex);
 
 /// Formula text to index in `Worksheet::shared_formulas`, for one sheet.
 #[derive(Default)]
@@ -458,6 +464,7 @@ impl<'a> Model<'a> {
                     && left2.row == right2.row
                     && left2.column == right2.column
                 {
+                    self.note_computed_range(cell, left1, right2);
                     return CalcResult::Range {
                         left: left1,
                         right: right2,
@@ -758,6 +765,26 @@ impl<'a> Model<'a> {
             .filter(|t| t.sheet_name == on_sheet)
             .find_map(|t| resolve(t).filter(|n| absolute_area(n) == Some(area)));
         Some(renamed.unwrap_or(plain))
+    }
+
+    /// pureoffice: whether evaluation notes, from now on, the ranges that
+    /// only become known as it runs: what INDIRECT and OFFSET give, and ranges
+    /// with such an end. Returns those noted since the last call, each with
+    /// the cell whose formula asked for it.
+    pub fn watch_computed_ranges(&mut self, on: bool) -> HashSet<ComputedRange> {
+        let next = on.then(HashSet::new);
+        std::mem::replace(&mut self.computed_ranges, next).unwrap_or_default()
+    }
+
+    pub(crate) fn note_computed_range(
+        &mut self,
+        cell: CellReferenceIndex,
+        left: CellReferenceIndex,
+        right: CellReferenceIndex,
+    ) {
+        if let Some(noted) = &mut self.computed_ranges {
+            noted.insert((cell, left, right));
+        }
     }
 
     /// pureoffice: recalculates one sheet (Shift+F9 in manual calculation):
@@ -2016,6 +2043,7 @@ impl<'a> Model<'a> {
             workbook,
             parsed_formulas,
             shared_formula_lookup: Vec::new(),
+            computed_ranges: None,
             shared_strings,
             parsed_defined_names: HashMap::new(),
             parser,

@@ -97,6 +97,7 @@ pub(super) fn engine(error:&str)->SharedString {
 /// A 模拟运算表 that couldn't follow an edit.
 pub(super) fn data_table(error:&str)->SharedString {
     let e=error.to_ascii_lowercase();
+    if error==pureoffice_sheet::whatif::CIRCLE {return crate::settings::tr("模拟运算表没有更新：几张表互相引用，得不出稳定的结果。","The data tables weren't updated: they read each other in a circle.").into()}
     if e.contains("merged cell")||e.contains("array formula") {crate::settings::tr("模拟运算表没有更新：它的输入单元格或结果在合并单元格或数组公式里。","A data table wasn't updated: an input cell or result is in a merged cell or an array formula.").into()} else {engine(error)}
 }
 

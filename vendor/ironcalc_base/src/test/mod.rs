@@ -111,6 +111,7 @@ mod test_datevalue_rollover;
 mod test_datevalue_timevalue_spaces;
 mod test_escape_quotes;
 mod test_evaluate_formula_at;
+mod test_computed_ranges;
 mod test_evaluate_sheet;
 mod test_set_tables;
 mod test_even_odd;

@@ -99,9 +99,7 @@ impl Workbook {
     /// 计算工作表 (Shift+F9): only this sheet shows new results.
     pub fn recalc_sheet(&mut self, sheet: u32) -> Result<(), String> {
         self.model.evaluate_sheet(sheet);
-        let mut done = Ok(());
-        for (_, dt) in self.data_tables_in_order(Some(sheet)) { done = done.and(self.fill_data_table(sheet, &dt, true)); }
-        done
+        self.fill_data_tables(Some(sheet), None)
     }
 }
 
