@@ -5,6 +5,7 @@
 
 use crate::{Workbook, calc, column_name, printing::Rect};
 use calc::cell::CellValue;
+use calc::types::CellType;
 
 /// A 模拟运算表: `range` holds the results; the input values sit in the
 /// row above and / or the column left of it.
@@ -29,9 +30,10 @@ fn wildcard(p: &str, s: &str) -> bool {
 }
 
 /// One condition of a criteria cell against a value.
-/// What typing gives back `v` as a value: text keeps its quote.
-fn typed(v: &CellValue) -> String {
-    match v { CellValue::Number(n) => n.to_string(), CellValue::Boolean(b) => if *b { "TRUE".into() } else { "FALSE".into() }, CellValue::String(s) if !s.is_empty() => format!("'{s}"), _ => String::new() }
+/// What typing gives back `v` as a value: text keeps its quote, an error
+/// (`#DIV/0!`) goes in bare so it stays an error.
+fn typed(v: &CellValue, error: bool) -> String {
+    match v { CellValue::Number(n) => n.to_string(), CellValue::Boolean(b) => if *b { "TRUE".into() } else { "FALSE".into() }, CellValue::String(s) if error => s.clone(), CellValue::String(s) if !s.is_empty() => format!("'{s}"), _ => String::new() }
 }
 
 fn matches(crit: &str, num: Option<f64>, text: &str) -> bool {
@@ -215,7 +217,10 @@ impl Workbook {
         let saved: Vec<String> = inputs.iter().map(|&(r, c)| self.raw_input(sheet, r, c)).collect();
         // The input values as they are now: a formula among them goes in as its
         // value (=A1+1 written into A1 would be circular).
-        let value = |wb: &Self, r: i32, c: i32| typed(&wb.model.get_model().get_cell_value_by_index(sheet, r, c).unwrap_or(CellValue::None));
+        let value = |wb: &Self, r: i32, c: i32| {
+            let m = wb.model.get_model();
+            typed(&m.get_cell_value_by_index(sheet, r, c).unwrap_or(CellValue::None), m.get_cell_type(sheet, r, c).is_ok_and(|t| t == CellType::ErrorValue))
+        };
         let heads: std::collections::HashMap<(i32, i32), String> = (c1..=c2).map(|c| (r1 - 1, c)).chain((r1..=r2).map(|r| (r, c1 - 1))).map(|(r, c)| ((r, c), value(self, r, c))).collect();
         let mut out = vec![];
         for r in r1..=r2 {
@@ -229,14 +234,13 @@ impl Workbook {
                 };
                 for (cell, from) in sets { self.model.set_user_input(sheet, cell.0, cell.1, heads.get(&from).map_or("", String::as_str))?; }
                 self.model.evaluate();
-                out.push(((r, c), self.model.get_model().get_cell_value_by_index(sheet, formula.0, formula.1).unwrap_or(CellValue::None)));
+                out.push(((r, c), value(self, formula.0, formula.1)));
             }
         }
         for (&(r, c), v) in inputs.iter().zip(&saved) { self.model.set_user_input(sheet, r, c, v)?; }
-        for ((r, c), v) in out {
-            // Results are values: text stays text ("001", "=1+1").
-            let same = self.model.get_model().get_cell_value_by_index(sheet, r, c).is_ok_and(|now| now == v) && !self.model.get_cell_content(sheet, r, c).unwrap_or_default().starts_with('=');
-            if !same { self.model.set_user_input(sheet, r, c, &typed(&v))?; }
+        for ((r, c), text) in out {
+            // Results are values: text stays text ("001", "=1+1"), an error an error.
+            if self.raw_input(sheet, r, c) != text { self.model.set_user_input(sheet, r, c, &text)?; }
         }
         self.model.evaluate();
         Ok(())
@@ -425,6 +429,13 @@ mod tests {
         // Refreshing again leaves the text results alone.
         wb.refresh_data_tables().unwrap();
         assert_eq!(value(&wb, 3), CellValue::String("011".into()));
+        // An error result stays an error: SUM over it is an error too, not 0.
+        let mut wb = Workbook::new("dt");
+        rows(&mut wb, &[&["1"], &[], &["", "=1/A1"], &["0", ""], &["2", ""], &["", "=SUM(B4)"]]);
+        wb.create_data_table(0, (3, 1, 5, 2), None, Some((1, 1))).unwrap();
+        let m = wb.model.get_model();
+        assert_eq!((m.get_cell_type(0, 4, 2).unwrap(), m.get_cell_type(0, 6, 2).unwrap()), (CellType::ErrorValue, CellType::ErrorValue));
+        assert_eq!(m.get_cell_value_by_index(0, 5, 2).unwrap(), CellValue::Number(0.5));
     }
 
     #[test]

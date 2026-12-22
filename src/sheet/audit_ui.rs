@@ -127,7 +127,8 @@ impl SheetView {
     fn fix_finding(&mut self, cx: &mut Context<Self>) {
         let Some(Dlg::X(XDialog::Errors(d))) = &self.dlg else { return };
         let Some(f) = d.items.get(d.sel).cloned() else { return };
-        if self.refuse(super::protect_ui::Guard::Cell, cx) { return }
+        // The finding's own cell: the list can move on without moving the cursor.
+        if !self.wb.range_editable(f.sheet, (f.row, f.col, f.row, f.col)) { self.refuse(super::protect_ui::Guard::Locked, cx); return }
         if self.wb.convert_text_number(f.sheet, f.row, f.col).is_ok() {
             self.changed(cx);
             if let Some(Dlg::X(XDialog::Errors(d))) = &mut self.dlg { d.items.remove(d.sel); d.sel = d.sel.min(d.items.len().saturating_sub(1)); }
@@ -260,6 +261,25 @@ mod tests {
         view.update(cx, |v, _| {
             assert_eq!(v.cursor(), (4, 1));
             assert_eq!(v.wb.model.get_cell_type(0, 4, 1).unwrap(), pureoffice_sheet::calc::types::CellType::Number);
+        });
+        // On a protected sheet, converting moves the list on but not the cursor:
+        // the next conversion is checked against its own (locked) cell.
+        view.update(cx, |v, cx| {
+            use pureoffice_sheet::protection::{CellLock, SheetProtection};
+            v.wb.model.set_user_input(0, 6, 1, "'8").unwrap();
+            v.wb.model.set_user_input(0, 7, 1, "'9").unwrap();
+            v.wb.set_cell_lock(0, (6, 1, 6, 1), CellLock { locked: false, hidden: false });
+            v.wb.protect_sheet(0, "", SheetProtection::new("").protected);
+            v.wb.model.evaluate();
+            v.dlg = None;
+            v.open_error_check(cx);
+            v.go_to_finding(1, cx);
+            assert_eq!(v.cursor(), (6, 1));
+            v.fix_finding(cx);
+            assert_eq!(v.wb.model.get_cell_type(0, 6, 1).unwrap(), pureoffice_sheet::calc::types::CellType::Number);
+            v.fix_finding(cx);
+            assert_eq!(v.wb.model.get_cell_content(0, 7, 1).unwrap(), "'9", "the locked cell stays text");
+            assert!(v.note.is_some());
         });
     }
 }

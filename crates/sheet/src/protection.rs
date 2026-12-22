@@ -607,6 +607,18 @@ mod tests {
     }
 
     #[test]
+    fn error_check_conversion_leaves_locked_cells_alone() {
+        let mut w = Workbook::new("prot");
+        w.model.set_user_input(0, 1, 1, "'1").unwrap();
+        w.model.set_user_input(0, 2, 1, "'2").unwrap();
+        w.set_cell_lock(0, (1, 1, 1, 1), CellLock { locked: false, hidden: false });
+        w.protect_sheet(0, "", SheetProtection::new("").protected);
+        assert_eq!(w.convert_text_number(0, 1, 1), Ok(()));
+        assert_eq!(w.convert_text_number(0, 2, 1), Err(LOCKED.into()));
+        assert_eq!(w.model.get_cell_content(0, 2, 1).unwrap(), "'2");
+    }
+
+    #[test]
     fn text_to_columns_does_not_write_into_locked_cells() {
         let mut w = Workbook::new("prot");
         w.model.set_user_input(0, 1, 1, "left,right").unwrap();

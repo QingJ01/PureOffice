@@ -40,7 +40,7 @@ impl WriterView {
     }
 
     fn save_comparison(&mut self, result: &Compared, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let bytes = pureoffice_core::docx::export(&result.doc, &pureoffice_core::docx::Options { page: Some(self.page_setup()), ..Default::default() }).bytes;
+        let bytes = match self.generated_docx(&result.doc) { Ok(b) => b, Err(e) => { self.toast(&e); cx.notify(); return; } };
         self.write_and_open(path, bytes, window, cx);
         let mut note = crate::localized_format!("比较完成：{} 处插入，{} 处删除", "Compared: {} insertions, {} deletions", result.insertions, result.deletions);
         if result.objects > 0 { note += &crate::localized_format!("；{} 个对象按修订版保留", "; {} objects kept from the revised document", result.objects); }
@@ -52,7 +52,7 @@ impl WriterView {
 #[cfg(test)]
 mod tests {
     use super::WriterView;
-    use crate::model::{Block, Document, TrackKind};
+    use crate::model::{Block, BlockKind, Document, TrackKind};
     use gpui::{Context, TestAppContext, Window};
 
     #[gpui::test]
@@ -77,6 +77,19 @@ mod tests {
         assert!(runs.iter().any(|(k, t)| *k == TrackKind::Ins && t.contains("新增条款")), "{runs:?}");
         let ribbon: Vec<_> = super::super::ribbon::ribbon().commands().iter().map(|c| c.id).collect();
         assert!(ribbon.contains(&"rb-compare"));
+        // A picture imported into the app's media folder goes into the result;
+        // one that can't be found refuses instead of dropping it.
+        const PNG: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x62, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82];
+        let home = std::path::PathBuf::from(std::env::var_os("PURE_OFFICE_HOME").expect("PURE_OFFICE_HOME must isolate Writer test data"));
+        let name = format!("assets/compare-{}.png", uuid::Uuid::new_v4());
+        std::fs::create_dir_all(home.join("assets")).unwrap();
+        std::fs::write(home.join(&name), PNG).unwrap();
+        let image = |src: &str| Block::new(BlockKind::Image { src_kind: "path".into(), src: src.into(), width: Some(1.), height: Some(1.), caption: None, crop: None, wrap: None }, Default::default());
+        let pictured = Document { blocks: vec![Block::text("图"), image(&name)], ..Default::default() };
+        let bytes = v.generated_docx(&pictured).unwrap();
+        assert!(pureoffice_opc::Package::read(&bytes).unwrap().has("word/media/image1.png"));
+        assert!(v.generated_docx(&Document { blocks: vec![image("assets/missing.png")], ..Default::default() }).is_err());
+        std::fs::remove_file(home.join(&name)).ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

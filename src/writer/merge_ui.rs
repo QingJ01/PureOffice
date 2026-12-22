@@ -90,10 +90,19 @@ impl WriterView {
     }
 
     /// The merged document's DOCX bytes (all records).
-    pub fn merged_docx(&self) -> Option<Vec<u8>> {
+    pub fn merged_docx(&self) -> Option<Result<Vec<u8>, String>> {
         let m = self.merge.as_ref()?;
         let doc = mail_merge::merge(&self.core.doc, &m.data, 0..m.data.rows.len());
-        Some(pureoffice_core::docx::export(&doc, &pureoffice_core::docx::Options { page: Some(self.page_setup()), ..Default::default() }).bytes)
+        Some(self.generated_docx(&doc))
+    }
+
+    /// A generated document (合并结果, 比较结果) as DOCX: pictures come from the
+    /// app's media folder, as when saving; one that can't be found refuses.
+    pub(super) fn generated_docx(&self, doc: &crate::model::Document) -> Result<Vec<u8>, String> {
+        let root = super::docview::media_root();
+        let out = pureoffice_core::docx::export(doc, &pureoffice_core::docx::Options { library_root: Some(&root), page: Some(self.page_setup()), ..Default::default() });
+        if out.missing > 0 { return Err(crate::localized_format!("{} 张图片找不到，未保存", "{} pictures could not be found; nothing was saved", out.missing)); }
+        Ok(out.bytes)
     }
 
     /// 完成并合并 › 编辑单个文档: save the merged document, then open it as
@@ -110,8 +119,11 @@ impl WriterView {
     }
 
     fn write_merged(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bytes) = self.merged_docx() else { return };
-        self.write_and_open(path, bytes, window, cx);
+        match self.merged_docx() {
+            Some(Ok(bytes)) => self.write_and_open(path, bytes, window, cx),
+            Some(Err(e)) => { self.toast(&e); cx.notify(); }
+            None => {}
+        }
     }
 
     /// A generated document (合并结果, 比较结果) written to `path`, then

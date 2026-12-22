@@ -102,6 +102,7 @@ impl Workbook {
 
     /// 转换为数字 for a 以文本形式存储的数字 finding.
     pub fn convert_text_number(&mut self, sheet: u32, r: i32, c: i32) -> Result<(), String> {
+        if !self.range_editable(sheet, (r, c, r, c)) { return Err(crate::protection::LOCKED.into()) }
         let v = self.model.get_cell_content(sheet, r, c)?.trim_start_matches('\'').trim().to_string();
         if v.parse::<f64>().is_err() { return Err("不是数字 / Not a number".into()) }
         let area = calc::expressions::types::Area { sheet, row: r, column: c, width: 1, height: 1 };

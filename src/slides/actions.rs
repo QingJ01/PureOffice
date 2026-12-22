@@ -115,11 +115,12 @@ impl SlidesView {
         if key=="escape" {return step;}
         let forward=matches!(key,"right"|"down"|"space"|"enter"|"pagedown");
         if forward&&let Some((back,t))=self.ext.actions.zoom_return&&t==i {self.ext.actions.zoom_return=None;return Step::Slide(back);}
+        let looping=self.pres.loop_show();
         if let Some((list,pos))=&mut self.ext.actions.playing {
             if list.is_empty() {return Step::Exit;}
             // A jump that left the show's order continues from where it was.
             let p=if list.get(*pos)==Some(&i) {*pos} else {list.iter().position(|&s|s==i).unwrap_or(*pos)};
-            let next=match key {"home"=>Some(0),"end"=>Some(list.len()-1),_ if forward=>(p+1<list.len()).then_some(p+1),_=>Some(p.saturating_sub(1))};
+            let next=match key {"home"=>Some(0),"end"=>Some(list.len()-1),_ if forward=>(p+1<list.len()).then_some(p+1).or(looping.then_some(0)),_=>Some(p.saturating_sub(1))};
             return match next {Some(n)=> {*pos=n;Step::Slide(list[n])},None=>Step::Exit};
         }
         step
@@ -301,6 +302,12 @@ mod tests {
             v.navigate_show("right",w,cx);assert_eq!(v.show,Some(1));
             v.navigate_show("left",w,cx);assert_eq!(v.show,Some(3));
             v.navigate_show("right",w,cx);v.navigate_show("right",w,cx);assert_eq!(v.show,None,"the show ends after its last slide");
+            // 循环放映: the custom show starts over; Escape still ends it.
+            v.pres.set_loop_show(true);
+            v.play_custom_show(0,w,cx);v.navigate_show("right",w,cx);v.navigate_show("right",w,cx);assert_eq!(v.show,Some(3),"a looping show starts over");
+            v.navigate_show("right",w,cx);assert_eq!(v.show,Some(1));
+            v.navigate_show("escape",w,cx);assert_eq!(v.show,None);
+            v.pres.set_loop_show(false);
         });
         // A click on the object in the show runs its action.
         view.update_in(cx,|v,w,cx|v.start_show(0,w,cx));
