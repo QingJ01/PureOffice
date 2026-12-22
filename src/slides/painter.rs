@@ -6,7 +6,7 @@
 
 use super::SlidesView;
 use gpui::*;
-use pureoffice_slides::{Align, Gradient, Kind, Para, Rgb, Run, ShadowSpec, Shape, rich};
+use pureoffice_slides::{Align, Gradient, Kind, Para, Rgb, ShadowSpec, Shape, rich};
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
@@ -16,16 +16,10 @@ pub(super) struct Look { fill: Option<Rgb>, grad: Option<Gradient>, line: Option
 pub(super) struct Painter {
     /// None when copied from text (only the text format paints).
     pub look: Option<Look>,
-    pub run: Option<Run>,
+    pub run: Option<rich::RunLook>,
     pub para: Option<(Align, Option<f32>, Option<f32>, Option<f32>)>,
     pub sticky: bool,
     started: Instant,
-}
-
-/// The character format of `src` on `r` (its text, link and field stay).
-pub(super) fn paint_run(r: &mut Run, src: &Run) {
-    let keep = (std::mem::take(&mut r.text), r.link.take(), r.field.take());
-    *r = Run { text: keep.0, link: keep.1, field: keep.2, ..src.clone() };
 }
 
 fn paint_para(p: &mut Para, (align, line, before, after): (Align, Option<f32>, Option<f32>, Option<f32>)) { p.align = align;p.line_spacing = line;p.space_before = before;p.space_after = after; }
@@ -41,13 +35,12 @@ impl SlidesView {
         }
         let para = |p: &Para| (p.align, p.line_spacing, p.space_before, p.space_after);
         let painter = if self.rich.is_some() {
-            let run = self.rich_runs().and_then(|r| r.into_iter().next()).map(|r| Run { text: String::new(), ..r });
-            Painter { look: None, run, para: self.rich_para_list().and_then(|p| p.first().map(para)), sticky: false, started: Instant::now() }
+            Painter { look: None, run: self.rich_look(), para: self.rich_para_list().and_then(|p| p.first().map(para)), sticky: false, started: Instant::now() }
         } else {
             let Some(s) = self.selected.and_then(|i| self.active_shape(i)) else { return };
             if s.kind != Kind::Shape { self.note = Some(crate::settings::tr("格式刷可复制形状和文字的格式", "The format painter copies shape and text formats").into()); cx.notify(); return; }
-            let first = s.text.as_ref().and_then(|t| t.paras.iter().find_map(|p| p.runs.iter().find(|r| r.text != "\n").map(|r| (r.clone(), para(p)))));
-            Painter { look: Some(Look { fill: s.fill, grad: s.fill_grad.clone(), line: s.line, shadow: s.shadow }), run: first.as_ref().map(|f| Run { text: String::new(), field: None, link: None, ..f.0.clone() }), para: first.map(|f| f.1), sticky: false, started: Instant::now() }
+            let first = s.text.as_ref().and_then(|t| t.paras.iter().find_map(|p| p.runs.iter().find(|r| r.text != "\n").map(|r| (rich::look(t, p, r), para(p)))));
+            Painter { look: Some(Look { fill: s.fill, grad: s.fill_grad.clone(), line: s.line, shadow: s.shadow }), para: first.as_ref().map(|f| f.1), run: first.map(|f| f.0), sticky: false, started: Instant::now() }
         };
         self.ext.painter = Some(painter);
         cx.notify();
@@ -74,7 +67,7 @@ impl SlidesView {
         let Some(p) = self.ext.painter.clone() else { return false };
         let Some(s) = self.rich.as_ref() else { return false };
         if s.sel.is_empty() { return false; }
-        if let Some(run) = p.run.clone() { self.rich_style(move |r, _| paint_run(r, &run), cx); }
+        if let Some(run) = &p.run { self.rich_paint(run, cx); }
         if let Some(para) = p.para { self.rich_paras(move |q| paint_para(q, para), cx); }
         self.painter_done();
         cx.notify();
@@ -89,7 +82,7 @@ fn apply(s: &mut Shape, p: &Painter) {
         s.restyled = true;
     }
     if let Some(t) = &mut s.text {
-        if let Some(run) = &p.run { let n = rich::flat(t).len(); rich::format(t, 0..n, &|r, _| paint_run(r, run)); }
+        if let Some(run) = &p.run { let n = rich::flat(t).len(); rich::paint(t, 0..n, run); }
         if let Some(para) = p.para { for q in &mut t.paras { paint_para(q, para); } }
     }
     s.dirty = true;
@@ -146,6 +139,35 @@ mod tests {
         cx.simulate_keystrokes("escape");
         view.update(cx, |v, _| assert!(!v.painter_on()));
         let _ = EMU_PER_PT;
+    }
+
+    /// A title's 44 pt comes from its layout, the body's 18 pt from its own.
+    #[gpui::test]
+    fn inherited_sizes_and_colours_paint_too(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        let mut p = deck();
+        for (s, size, color, font) in [(0, 44., 0x1F3864, "Heading"), (1, 18., 0, "Body"), (2, 18., 0, "Body")] {
+            let t = p.slides[0].shapes[s].text.as_mut().unwrap();
+            t.color = color;t.font = pureoffice_slides::Hint(font.into());t.paras[0].def_size = size;t.paras[0].runs[0].size = None;
+        }
+        let (view, cx) = cx.add_window_view(|window, cx| SlidesView::build(p, None, "Paint".into(), window, cx));
+        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+        draw(cx);
+        let look = |v: &SlidesView, s: usize| v.pres.slides[0].shapes[s].text.as_ref().unwrap().paras[0].runs.iter().map(|r| (r.text.clone(), r.size, r.color, r.font.clone())).collect::<Vec<_>>();
+        let title = |t: &str| (t.to_string(), Some(44.), Some(0x1F3864), Some("Heading".to_string()));
+        // The selected shape's.
+        view.update(cx, |v, cx| { v.selected = Some(0); v.toggle_painter(cx); assert!(v.paint_shape(1, cx)); assert_eq!(look(v, 1), [title("target words")]); });
+        // The edited text's, onto part of another box.
+        view.update_in(cx, |v, w, cx| { v.selected = Some(0); v.begin_edit(w, cx); });
+        cx.run_until_parked();
+        view.update(cx, |v, cx| v.toggle_painter(cx));
+        view.update_in(cx, |v, w, cx| { v.end_edit(w, cx); v.selected = Some(2); v.begin_edit(w, cx); });
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            v.rich.as_mut().unwrap().sel = 0..2;
+            assert!(v.paint_selection(cx));
+            assert_eq!(look(v, 2), [title("th"), ("ird".into(), None, None, None)]);
+        });
     }
 
     #[gpui::test]

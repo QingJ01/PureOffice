@@ -607,7 +607,8 @@ fn element_text_span(xml: &str, node: &Node) -> Option<std::ops::Range<usize>> {
     (end >= start).then_some(node.span.0 + start..node.span.0 + end)
 }
 
-fn attribute_value_span(xml: &str, node: &Node, wanted: &str) -> Option<std::ops::Range<usize>> {
+/// Where the value of `node`'s attribute `wanted` (a local name, or one with its prefix) is.
+pub(crate) fn attribute_value_span(xml: &str, node: &Node, wanted: &str) -> Option<std::ops::Range<usize>> {
     let raw = xml.get(node.span.0..node.span.1)?;
     let tag_end = raw.find('>')?;
     let bytes = raw.as_bytes();
@@ -629,7 +630,7 @@ fn attribute_value_span(xml: &str, node: &Node, wanted: &str) -> Option<std::ops
         let value_start = at;
         while at < tag_end && bytes[at] != quote { at += 1; }
         if at >= tag_end { return None; }
-        if name.rsplit(':').next() == Some(wanted) {
+        if name == wanted || name.rsplit(':').next() == Some(wanted) {
             return Some(node.span.0 + value_start..node.span.0 + at);
         }
         at += 1;

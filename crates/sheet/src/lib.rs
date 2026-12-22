@@ -191,13 +191,14 @@ impl Workbook {
                 let charts = charts::read(&pkg);
                 let pivots = pivot::read(&pkg,&model);
                 let (comments, comments_locked) = comments::read(&pkg);
-                let x = ext::read(&pkg, &model);
+                let mut x = ext::read(&pkg, &model);
+                let pane_starts = std::mem::take(&mut x.pane_starts);
                 let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), validations, validation_dirty: HashSet::new(), charts, pivots, comments, comments_dirty: HashSet::new(), comments_locked, date1904_converted: date1904, x_orig: x.clone(), x, filter_table: None };
                 if date1904 {
                     date_system::shift_dates(&mut workbook);
                 }
                 charts::format_loaded_categories(&mut workbook);
-                workbook.restore_splits();
+                workbook.restore_splits(pane_starts);
                 workbook.sync_calc();
                 Ok(workbook)
             }
@@ -657,11 +658,12 @@ impl Workbook {
         Ok(hidden)
     }
 
-    /// 清除筛选: show every row of the used range again.
+    /// 清除筛选: show every row of the used range again but those in folded groups.
     pub fn clear_filter(&mut self) -> Result<(), String> {
         let sheet = self.model.get_selected_sheet();
         let (rows, _) = self.used(sheet);
-        let hidden: Vec<i32> = (1..=rows).filter(|&r| self.model.get_model().is_row_hidden(sheet, r).unwrap_or(false)).collect();
+        let folded = self.outline(sheet).folds(true);
+        let hidden: Vec<i32> = (1..=rows).filter(|&r| self.is_hidden(sheet, true, r) && !folded.iter().any(|g| g.contains(r))).collect();
         for r in hidden {
             self.model.set_rows_hidden(sheet, r, r, false)?;
         }

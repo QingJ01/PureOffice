@@ -31,6 +31,10 @@
 - 导出 xlsx 时写 `Table1[列]`；列名含字母、数字、空格、下划线以外的字符时仍写区域。
 - `Model::get_cell_formula_ranges` 返回把结构化引用换成区域的公式，供追踪引用单元格和 XLS 导出使用。
 
+## IronCalc 视图位置
+
+`src/user_model/ui.rs` 增加公开的 `UserModel::get_top_left_visible_cell(sheet)`：返回任一工作表视图的首个可见行、列，不必先选中该表。上游只能通过 `get_selected_view` 读当前工作表。保存拆分窗口时用它写出主窗格的滚动位置（`crates/sheet/src/panes.rs`）。测试在 `src/test/user_model/test_view.rs`。
+
 ## IronCalc 函数目录
 
 `src/lib.rs` 增加公开的 `function_names(language_id)`：按 IronCalc 函数目录顺序返回所有内建函数在该语言下的名称（复用私有 `Function::into_iter` 与 `to_localized_name`），供表格「插入函数」对话框搜索。只读，不改变解析或求值。测试 `test::test_function_names` 校验名称唯一且包含常用函数。

@@ -1,7 +1,8 @@
 //! 拆分窗口: a top / left pane that scrolls on its own. At run time it rides
 //! on IronCalc's frozen-pane counts (the pane's size) plus the first row /
-//! column it shows; in the file it is `<pane state="split">` (sizes in
-//! twips), which IronCalc neither reads nor writes.
+//! column it shows; the main pane scrolls as the sheet's view does. In the
+//! file it is `<pane state="split">` (sizes in twips) with each pane's first
+//! cell, which IronCalc neither reads nor writes.
 
 use crate::{Workbook, column_name};
 use pureoffice_opc::xml::parse;
@@ -13,8 +14,9 @@ pub struct Split { pub top: i32, pub left: i32, pub rows: i32, pub cols: i32 }
 /// Pixels → twips (0.75 pt per pixel, 20 twips per point).
 const TWIPS: f64 = 15.;
 
-/// `<pane state="split">` of the first sheet view, as a split.
-pub(crate) fn read_sheet(xml: &str, model: &crate::UserModel, sheet: u32) -> Option<Split> {
+/// `<pane state="split">` of the first sheet view: the split, and the main
+/// pane's first row and column.
+pub(crate) fn read_sheet(xml: &str, model: &crate::UserModel, sheet: u32) -> Option<(Split, (i32, i32))> {
     let root = parse(xml)?;
     let view = root.child("sheetViews")?.child("sheetView")?;
     let pane = view.child("pane")?;
@@ -32,7 +34,8 @@ pub(crate) fn read_sheet(xml: &str, model: &crate::UserModel, sheet: u32) -> Opt
         n.max(1)
     };
     let s = Split { top, left, rows: count(tw("ySplit"), top, true), cols: count(tw("xSplit"), left, false) };
-    (s.rows > 0 || s.cols > 0).then_some(s)
+    let main = pane.attr("topLeftCell").and_then(crate::autofilter::cell_ref).unwrap_or(((s.top + s.rows).min(1_048_576), (s.left + s.cols).min(16_384)));
+    (s.rows > 0 || s.cols > 0).then_some((s, main))
 }
 
 /// Saving: the frozen pane IronCalc wrote becomes the split pane.
@@ -48,9 +51,13 @@ pub(crate) fn apply(pkg: &mut pureoffice_opc::Package, wb: &Workbook) {
         let mut pane = String::from("<pane");
         if s.cols > 0 { pane += &format!(" xSplit=\"{}\"", px(false, s.left, s.cols).round()); }
         if s.rows > 0 { pane += &format!(" ySplit=\"{}\"", px(true, s.top, s.rows).round()); }
+        // The main pane is where its own scrolling left it. Side by side, the
+        // panes show the same rows; one above the other, the same columns.
+        let (row, col) = wb.model.get_top_left_visible_cell(sheet as u32).unwrap_or((s.top + s.rows, s.left + s.cols));
+        let (top, left) = (if s.rows > 0 { s.top } else { row }, if s.cols > 0 { s.left } else { col });
         let active = match (s.rows > 0, s.cols > 0) { (true, true) => "bottomRight", (true, false) => "bottomLeft", _ => "topRight" };
-        pane += &format!(" topLeftCell=\"{}{}\" activePane=\"{active}\" state=\"split\"/>", column_name(s.left + s.cols), s.top + s.rows);
-        let tag = crate::outline::set_attr(&tag, "topLeftCell", Some(format!("{}{}", column_name(s.left), s.top)));
+        pane += &format!(" topLeftCell=\"{}{}\" activePane=\"{active}\" state=\"split\"/>", column_name(col), row);
+        let tag = crate::outline::set_attr(&tag, "topLeftCell", Some(format!("{}{}", column_name(left), top)));
         // The view's body: drop the frozen pane, keep its selections.
         let (body, tail) = if closed { (String::new(), &xml[end..]) } else {
             let close = xml[end..].find("</sheetView>").map_or(end, |i| end + i);
@@ -85,14 +92,18 @@ impl Workbook {
         before != (s.top, s.left)
     }
 
-    /// After opening: the split panes' sizes as frozen counts.
-    pub(crate) fn restore_splits(&mut self) {
+    /// After opening: the split panes' sizes as frozen counts, and the main
+    /// panes scrolled to their `starts` (first row and column by sheet).
+    pub(crate) fn restore_splits(&mut self, starts: Vec<(u32, (i32, i32))>) {
         for (i, name) in self.sheet_names().into_iter().enumerate() {
             if let Some(s) = self.x.sheets.get(&name).and_then(|x| x.split) {
                 let _ = self.model.set_frozen_rows_count(i as u32, s.rows);
                 let _ = self.model.set_frozen_columns_count(i as u32, s.cols);
             }
         }
+        let selected = self.model.get_selected_sheet();
+        for (sheet, (row, col)) in starts { if self.model.set_selected_sheet(sheet).is_ok() { let _ = self.model.set_top_left_visible_cell(row, col); } }
+        let _ = self.model.set_selected_sheet(selected);
     }
 }
 
@@ -109,6 +120,7 @@ mod tests {
         assert_eq!((wb.model.get_frozen_rows_count(0).unwrap(), wb.model.get_frozen_columns_count(0).unwrap()), (3, 2));
         assert!(wb.scroll_split(0, 2, -5));
         assert_eq!(wb.split(0), Some(Split { top: 7, left: 1, rows: 3, cols: 2 }));
+        wb.model.set_top_left_visible_cell(10, 3).unwrap();
         let bytes = wb.save(FileKind::Xlsx).unwrap();
         let xml = Package::read(&bytes).unwrap().text("xl/worksheets/sheet1.xml").unwrap();
         let row = wb.model.get_row_height(0, 7).unwrap() * 3. * TWIPS;
@@ -132,5 +144,38 @@ mod tests {
         pkg.put("xl/worksheets/sheet1.xml", format!("{}<pane ySplit=\"{}\" topLeftCell=\"A20\" activePane=\"bottomLeft\"/>{}", &x[..i], (wb.model.get_row_height(0, 7).unwrap() * 4. * TWIPS).round(), &x[e..]), None);
         let excel = Workbook::open(&pkg.write(), FileKind::Xlsx, "split").unwrap();
         assert_eq!(excel.split(0), Some(Split { top: 7, left: 1, rows: 4, cols: 0 }));
+        assert_eq!(excel.model.get_top_left_visible_cell(0).unwrap(), (20, 1));
+    }
+
+    #[test]
+    fn each_pane_reopens_where_it_was_scrolled() {
+        // Split at C5 with the main pane scrolled to C50, on a sheet that isn't the one shown.
+        let mut wb = Workbook::new("split");
+        for _ in 0..3 { wb.model.new_sheet().unwrap(); }
+        let splits = [Split { top: 1, left: 1, rows: 4, cols: 2 }, Split { top: 3, left: 1, rows: 4, cols: 0 }, Split { top: 1, left: 2, rows: 0, cols: 2 }];
+        let starts = [(50, 3), (30, 8), (40, 9)];
+        for (i, (s, at)) in splits.into_iter().zip(starts).enumerate() {
+            wb.model.set_selected_sheet(i as u32).unwrap();
+            wb.set_split(i as u32, Some(s)).unwrap();
+            wb.model.set_top_left_visible_cell(at.0, at.1).unwrap();
+        }
+        wb.model.set_selected_sheet(3).unwrap();
+        let bytes = wb.save(FileKind::Xlsx).unwrap();
+        let pkg = Package::read(&bytes).unwrap();
+        // One above the other the panes share their columns, side by side their rows.
+        for (i, (view, main)) in [("A1", "C50"), ("H3", "H30"), ("B40", "I40")].into_iter().enumerate() {
+            let xml = pkg.text(&format!("xl/worksheets/sheet{}.xml", i + 1)).unwrap();
+            let root = parse(&xml).unwrap();
+            let v = root.child("sheetViews").unwrap().child("sheetView").unwrap();
+            assert_eq!((v.attr("topLeftCell"), v.child("pane").unwrap().attr("topLeftCell")), (Some(view), Some(main)), "{xml}");
+        }
+        let back = Workbook::open(&bytes, FileKind::Xlsx, "split").unwrap();
+        for (i, at) in starts.into_iter().enumerate() { assert_eq!(back.model.get_top_left_visible_cell(i as u32).unwrap(), at); }
+        assert_eq!([0, 1, 2].map(|i| back.split(i).map(|s| (s.rows, s.cols))), splits.map(|s| Some((s.rows, s.cols))));
+        assert_eq!((back.split(0).unwrap().top, back.split(1).unwrap().top, back.split(2).unwrap().left), (1, 3, 2));
+        assert_eq!(back.model.get_selected_sheet(), 0, "scrolling them back leaves the first sheet shown");
+        // And saves the same again.
+        let again = Package::read(&back.save(FileKind::Xlsx).unwrap()).unwrap();
+        for i in 1..=3 { let part = format!("xl/worksheets/sheet{i}.xml"); let pane = |p: &Package| { let x = p.text(&part).unwrap(); let a = x.find("<sheetView ").unwrap(); x[a..x.find("</sheetView>").unwrap()].to_string() }; assert_eq!(pane(&pkg), pane(&again)); }
     }
 }

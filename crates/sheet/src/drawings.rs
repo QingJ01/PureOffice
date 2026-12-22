@@ -3,7 +3,8 @@
 //! charts (`xdr:pic` / `xdr:sp` / `xdr:cxnSp` under the same anchors the
 //! charts use). A drawing read from the file remembers its anchor XML: saved
 //! unchanged it is left alone, moved it only gets new markers, otherwise it
-//! is rewritten. Anchors this module does not recognise are never touched.
+//! is rewritten; a copy of its sheet starts from the same XML. Anchors this
+//! module does not recognise are never touched.
 
 use crate::charts::{self, A, ChartAnchor, ChartMarker, ChartRect, R, XDR};
 use crate::{Error, Workbook};
@@ -64,7 +65,13 @@ pub struct Drawing {
 /// Where a drawing was read from: its drawing part, `cNvPr` id, the anchor
 /// XML and the drawing as parsed (to tell what changed).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Origin { part: String, id: u32, base: Box<Drawing> }
+pub(crate) struct Origin { part: String, id: u32, anchor: Arc<Markup>, base: Box<Drawing> }
+
+/// An anchor's XML that stands on its own, in another drawing part too: the
+/// part's root declarations are on it, and each relationship it names comes
+/// with the bytes and content type of the part it leads to.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Markup { xml: String, links: Vec<(Rel, Option<(Blob, String)>)> }
 
 impl Drawing {
     pub fn is_picture(&self) -> bool { matches!(self.kind, DrawKind::Picture { .. }) }
@@ -101,8 +108,72 @@ fn body_text(sp: &Node) -> String {
     body.children.iter().filter(|p| p.name == "p").map(|p| p.children.iter().filter(|r| matches!(r.name.as_str(), "r" | "fld")).filter_map(|r| r.child("t")).map(|t| t.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n")
 }
 
-/// The drawing an anchor holds, when it is one this module models.
-fn recognize(anchor: &Node, sheet: &str, part: &str, pkg: &Package, rels: &[Rel]) -> Option<Drawing> {
+/// `own`, an element's XML, with the declarations of `outer` its tag lacks.
+fn declare(own: &str, outer: &[(String, String)]) -> String {
+    let at = own.find(|c: char| c.is_whitespace() || matches!(c, '>' | '/')).unwrap_or(own.len());
+    let has = parse(own).map(|n| n.attrs).unwrap_or_default();
+    let more: String = outer.iter().filter(|(k, _)| (k.starts_with("xmlns") || k.ends_with(":Ignorable")) && !has.iter().any(|x| x.0 == *k)).map(|(k, v)| format!(" {k}=\"{}\"", esc(v))).collect();
+    format!("{}{more}{}", &own[..at], &own[at..])
+}
+
+/// The attributes under `anchor` that name a relationship: (element, attribute, id).
+fn rel_attrs(anchor: &Node) -> Vec<(&Node, &str, &str)> {
+    fn walk<'a>(n: &'a Node, out: &mut Vec<&'a Node>) { out.push(n); for c in &n.children { walk(c, out); } }
+    let mut all = vec![];
+    walk(anchor, &mut all);
+    let prefixes: HashSet<&str> = all.iter().flat_map(|n| &n.attrs).filter(|(_, v)| v.ends_with("/officeDocument/relationships") || v.ends_with("/officeDocument/2006/relationships")).filter_map(|(k, _)| k.strip_prefix("xmlns:")).collect();
+    all.into_iter().flat_map(|n| n.attrs.iter().map(move |(k, v)| (n, k.as_str(), v.as_str()))).filter(|(_, k, v)| !v.is_empty() && k.split_once(':').is_some_and(|(p, _)| prefixes.contains(p))).collect()
+}
+
+impl Markup {
+    /// The anchor `a` of a drawing part (its XML `xml`, its root `root`) that holds `d`.
+    fn read(xml: &str, root: &Node, a: &Node, d: &Drawing, pkg: &Package, rels: &[Rel]) -> Markup {
+        let xml = declare(&xml[a.span.0..a.span.1], &root.attrs);
+        let own = parse(&xml).unwrap_or_default();
+        let used: HashSet<&str> = rel_attrs(&own).into_iter().map(|x| x.2).collect();
+        let links = rels.iter().filter(|r| used.contains(r.id.as_str())).map(|r| {
+            let data = pkg.get(&r.target).filter(|_| !r.external).map(|bytes| {
+                // The picture itself is shared with the drawing.
+                let blob = match &d.kind { DrawKind::Picture { data, .. } if data.0.as_slice() == bytes => data.clone(), _ => Blob(Arc::new(bytes.to_vec())) };
+                (blob, pkg.content_type(&r.target).unwrap_or_default().to_string())
+            });
+            (r.clone(), data)
+        }).collect();
+        Markup { xml, links }
+    }
+
+    /// The XML for a drawing part with `rels`, which get what it uses. None
+    /// when it names a relationship that wasn't there.
+    fn rebound(&self, pkg: &mut Package, rels: &mut Vec<Rel>) -> Option<String> {
+        let own = parse(&self.xml)?;
+        let mut edits = rel_attrs(&own).into_iter().map(|(n, k, id)| Some((charts::attribute_value_span(&self.xml, n, k)?, self.links.iter().position(|l| l.0.id == id)?))).collect::<Option<Vec<_>>>()?;
+        let ids: Vec<String> = self.links.iter().map(|(rel, data)| {
+            let target = match data {
+                // The part went with its sheet: write it again.
+                Some((blob, ty)) if pkg.get(&rel.target) != Some(blob.0.as_slice()) => {
+                    let (dir, file) = rel.target.rsplit_once('/').unwrap_or(("xl/media", &rel.target));
+                    let (stem, ext) = file.rsplit_once('.').unwrap_or((file, "bin"));
+                    let part = pkg.free_name(dir, stem.trim_end_matches(|c: char| c.is_ascii_digit()), ext);
+                    pkg.put(&part, blob.0.as_slice(), None);
+                    pkg.default_type(ext, ty);
+                    part
+                }
+                _ => rel.target.clone(),
+            };
+            if let Some(r) = rels.iter().find(|r| (&r.kind, &r.target, r.external) == (&rel.kind, &target, rel.external)) { return r.id.clone() }
+            let id = next_rel_id(rels);
+            rels.push(Rel { id: id.clone(), target, ..rel.clone() });
+            id
+        }).collect();
+        edits.sort_by_key(|e| e.0.start);
+        let mut xml = self.xml.clone();
+        for (span, link) in edits.into_iter().rev() { xml.replace_range(span, &ids[link]); }
+        Some(xml)
+    }
+}
+
+/// The drawing an anchor holds, when it is one this module models, and its `cNvPr` id.
+fn recognize(anchor: &Node, sheet: &str, pkg: &Package, rels: &[Rel]) -> Option<(u32, Drawing)> {
     let geometry = charts::parse_anchor(anchor)?;
     let obj = anchor.children.iter().find(|n| matches!(n.name.as_str(), "pic" | "sp" | "cxnSp"))?;
     let nv = obj.children.iter().find(|n| n.name.starts_with("nv"))?;
@@ -110,7 +181,7 @@ fn recognize(anchor: &Node, sheet: &str, part: &str, pkg: &Package, rels: &[Rel]
     let id: u32 = cnv.attr("id")?.parse().ok()?;
     let name = cnv.attr("name").unwrap_or_default().to_string();
     let flip = obj.child("spPr").and_then(|p| p.child("xfrm")).and_then(|x| x.attr("flipV")).is_some_and(|v| v == "1" || v == "true");
-    let mut d = match obj.name.as_str() {
+    let d = match obj.name.as_str() {
         "pic" => {
             let embed = obj.child("blipFill")?.child("blip")?.attr("embed")?;
             let rel = rels.iter().find(|r| r.id == embed && !r.external)?;
@@ -136,8 +207,7 @@ fn recognize(anchor: &Node, sheet: &str, part: &str, pkg: &Package, rels: &[Rel]
             Drawing { sheet: sheet.into(), kind: DrawKind::Shape(kind), anchor: geometry, name, text: body_text(obj), fill, line, flip, origin: None }
         }
     };
-    d.origin = Some(Origin { part: part.into(), id, base: Box::new(d.bare()) });
-    Some(d)
+    Some((id, d))
 }
 
 /// Where a shape anchor's text body is in the part's XML.
@@ -154,9 +224,14 @@ pub(crate) fn read(pkg: &Package) -> Vec<Drawing> {
     let mut out = vec![];
     for (name, sheet) in crate::preserve::sheet_parts(pkg, &main) {
         let Some(part) = charts::drawing(pkg, &sheet) else { continue };
-        let Some(root) = pkg.text(&part).and_then(|x| parse(&x)) else { continue };
+        let Some(xml) = pkg.text(&part) else { continue };
+        let Some(root) = parse(&xml) else { continue };
         let rels = pkg.rels(&part);
-        out.extend(anchors(&root).filter_map(|a| recognize(a, &name, &part, pkg, &rels)));
+        out.extend(anchors(&root).filter_map(|a| {
+            let (id, d) = recognize(a, &name, pkg, &rels)?;
+            let anchor = Arc::new(Markup::read(&xml, &root, a, &d, pkg, &rels));
+            Some(Drawing { origin: Some(Origin { part: part.clone(), id, anchor, base: Box::new(d.clone()) }), ..d })
+        }));
     }
     out
 }
@@ -207,6 +282,37 @@ fn anchor_xml(d: &Drawing, id: u32, embed: &str, rect: Option<ChartRect>, body: 
     format!(r#"<xdr:{tag} xmlns:xdr="{XDR}" xmlns:a="{A}" xmlns:r="{R}"{edit}>{position}{body}<xdr:clientData/></xdr:{tag}>"#)
 }
 
+/// `d` as its anchor `a` in `xml` should now read, in a part with `rels`;
+/// None as it is. Moved, only its markers change; a sheet's new name is no
+/// change of its drawings'.
+fn updated(d: &Drawing, o: &Origin, id: u32, xml: &str, a: &Node, rect: Option<ChartRect>, pkg: &mut Package, rels: &mut Vec<Rel>) -> Option<String> {
+    let now = Drawing { sheet: o.base.sheet.clone(), ..d.bare() };
+    if now == *o.base { return None }
+    if (Drawing { anchor: o.base.anchor, ..now.clone() }) == *o.base && let Some(moved) = charts::updated_anchor(xml, a, d.anchor) { return Some(moved) }
+    let same = matches!((&now.kind, &o.base.kind), (DrawKind::Picture { data: x, .. }, DrawKind::Picture { data: y, .. }) if x == y);
+    let embed = if same { a.find("blip").and_then(|b| b.attr("embed")).unwrap_or_default().to_string() } else { add_image(pkg, rels, &now) };
+    // Text not edited: its body stays as read (runs, sizes, colours), only
+    // the shape's own properties are rewritten.
+    let body = obj_body(a).filter(|_| now.text == o.base.text).map(|(s, e)| &xml[s..e]);
+    Some(anchor_xml(&now, id, &embed, rect, body))
+}
+
+/// The anchor `d` was read from as `id` in another part, whose `rels` get what it uses.
+fn copied(d: &Drawing, o: &Origin, id: u32, rect: Option<ChartRect>, pkg: &mut Package, rels: &mut Vec<Rel>) -> Option<String> {
+    let mut xml = o.anchor.rebound(pkg, rels)?;
+    let own = parse(&xml)?;
+    if let Some(next) = updated(d, o, id, &xml, &own, rect, pkg, rels) { xml = declare(&next, &own.attrs); }
+    let span = charts::attribute_value_span(&xml, parse(&xml)?.find("cNvPr")?, "id")?;
+    xml.replace_range(span, &id.to_string());
+    Some(xml)
+}
+
+/// Every `cNvPr` id under `node`.
+fn shape_ids(node: &Node, out: &mut HashSet<u32>) {
+    if node.name == "cNvPr" { out.extend(node.attr("id").and_then(|x| x.parse::<u32>().ok())); }
+    for c in &node.children { shape_ids(c, out); }
+}
+
 pub(crate) fn apply(pkg: &mut Package, wb: &Workbook) {
     let Some(main) = pkg.main_part() else { return };
     for (name, sheet) in crate::preserve::sheet_parts(pkg, &main) {
@@ -224,44 +330,39 @@ pub(crate) fn apply(pkg: &mut Package, wb: &Workbook) {
         let mut edits = vec![];
         let mut kept = HashSet::new();
         let sheet_index = wb.sheet_names().iter().position(|n| *n == name).map(|i| i as u32);
+        let rect = |d: &Drawing| sheet_index.and_then(|s| wb.anchor_rect(s, d.anchor));
         for a in anchors(&root) {
-            let Some(found) = recognize(a, &name, &draw, pkg, &rels) else { continue };
-            let Some(origin) = found.origin else { continue };
-            let Some(d) = wanted.iter().find(|d| d.origin.as_ref().is_some_and(|o| o.part == origin.part && o.id == origin.id)) else {
+            let Some((id, _)) = recognize(a, &name, pkg, &rels) else { continue };
+            let Some((d, o)) = wanted.iter().find_map(|d| d.origin.as_ref().filter(|o| o.part == draw && o.id == id).map(|o| (d, o))) else {
                 edits.push((a.span, String::new()));
                 continue;
             };
-            kept.insert(origin.id);
-            let o = d.origin.as_ref().expect("origin");
-            let now = d.bare();
-            if now == *o.base { continue }
-            if (Drawing { anchor: o.base.anchor, ..now.clone() }) == *o.base && let Some(updated) = charts::updated_anchor(&xml, a, d.anchor) {
-                edits.push((a.span, updated));
-                continue;
-            }
-            let embed = a.find("blip").and_then(|b| b.attr("embed")).unwrap_or_default().to_string();
-            let embed = if matches!((&now.kind, &o.base.kind), (DrawKind::Picture { data: x, .. }, DrawKind::Picture { data: y, .. }) if x == y) { embed } else { add_image(pkg, &mut rels, &draw, &now) };
-            // Text not edited: its body stays as read (runs, sizes, colours), only
-            // the shape's own properties are rewritten.
-            let body = obj_body(a).filter(|_| now.text == o.base.text).map(|(s, e)| xml[s..e].to_string());
-            edits.push((a.span, anchor_xml(&now, o.id, &embed, sheet_index.and_then(|s| wb.anchor_rect(s, d.anchor)), body.as_deref())));
+            kept.insert(id);
+            if let Some(next) = updated(d, o, id, &xml, a, rect(d), pkg, &mut rels) { edits.push((a.span, next)); }
         }
         edits.sort_by_key(|(span, _)| span.0);
         for ((start, end), rep) in edits.into_iter().rev() { xml.replace_range(start..end, &rep); }
-        let mut id = parse(&xml).map(|r| charts::max_id(&r)).unwrap_or(0);
-        for d in wanted.iter().filter(|d| !d.origin.as_ref().is_some_and(|o| o.part == draw && kept.contains(&o.id))) {
-            id += 1;
-            let embed = if d.is_picture() { add_image(pkg, &mut rels, &draw, d) } else { String::new() };
-            xml = charts::append(&xml, &anchor_xml(d, id, &embed, sheet_index.and_then(|s| wb.anchor_rect(s, d.anchor)), None));
+        let added: Vec<&&Drawing> = wanted.iter().filter(|d| !d.origin.as_ref().is_some_and(|o| o.part == draw && kept.contains(&o.id))).collect();
+        let mut taken = HashSet::new();
+        if let Some(root) = parse(&xml) { shape_ids(&root, &mut taken); }
+        let mut last = taken.iter().copied().chain(added.iter().filter_map(|d| d.origin.as_ref().map(|o| o.id))).max().unwrap_or(0);
+        for d in added {
+            // A copy keeps its id where that is free: connectors name the shapes they join by it.
+            let id = d.origin.as_ref().map(|o| o.id).filter(|id| taken.insert(*id)).unwrap_or_else(|| { last += 1; last });
+            let anchor = d.origin.as_ref().and_then(|o| copied(d, o, id, rect(d), pkg, &mut rels)).unwrap_or_else(|| {
+                let embed = if d.is_picture() { add_image(pkg, &mut rels, d) } else { String::new() };
+                anchor_xml(d, id, &embed, rect(d), None)
+            });
+            xml = charts::append(&xml, &anchor);
         }
         // Image relationships no anchor uses any more.
-        rels.retain(|r| !r.kind.ends_with("/image") || xml.contains(&format!("\"{}\"", r.id)));
+        rels.retain(|r| !r.kind.ends_with("/image") || xml.contains(&format!("\"{}\"", r.id)) || xml.contains(&format!("'{}'", r.id)));
         pkg.put(&draw, xml, None);
         pkg.set_rels(&draw, &rels);
     }
 }
 
-fn add_image(pkg: &mut Package, rels: &mut Vec<Rel>, draw: &str, d: &Drawing) -> String {
+fn add_image(pkg: &mut Package, rels: &mut Vec<Rel>, d: &Drawing) -> String {
     let DrawKind::Picture { data, ext } = &d.kind else { return String::new() };
     let ext = if ext == "jpg" { "jpeg" } else { ext.as_str() };
     let part = pkg.free_name("xl/media", "image", ext);
@@ -269,7 +370,6 @@ fn add_image(pkg: &mut Package, rels: &mut Vec<Rel>, draw: &str, d: &Drawing) ->
     pkg.default_type(ext, mime(ext));
     let id = next_rel_id(rels);
     rels.push(Rel { id: id.clone(), kind: format!("{REL}/image"), target: part, external: false });
-    let _ = draw;
     id
 }
 
@@ -457,6 +557,90 @@ mod tests {
         w.x.drawings[0].text = "new".into();
         let xml = Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap().text(part).unwrap();
         assert!(xml.contains("<a:t>new</a:t>") && !xml.contains("Bold"), "{xml}");
+    }
+
+    /// A sheet with a cropped picture that has a link, an SVG twin and a shadow, joined to a shape by a connector.
+    fn cropped() -> Workbook {
+        let mut w = Workbook::new("draw");
+        w.fill(0, &[vec!["a".into()]]).unwrap();
+        w.add_picture(0, png(), "png", (200., 100.)).unwrap();
+        w.add_shape(0, ShapeKind::TextBox).unwrap();
+        w.add_shape(0, ShapeKind::Line).unwrap();
+        let mut pkg = Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap();
+        let part = "xl/drawings/drawing1.xml";
+        let mut rels = pkg.rels(part);
+        rels.push(Rel { id: "rId7".into(), kind: format!("{REL}/hyperlink"), target: "https://example.com/a?b=1&c=2".into(), external: true });
+        rels.push(Rel { id: "rId8".into(), kind: format!("{REL}/image"), target: "xl/media/image8.svg".into(), external: false });
+        pkg.set_rels(part, &rels);
+        pkg.put("xl/media/image8.svg", "<svg/>", None);
+        pkg.default_type("svg", "image/svg+xml");
+        let xml = pkg.text(part).unwrap();
+        // The prefixes of the extension and of the link are declared outside the anchor.
+        let xml = xml.replacen("<xdr:wsDr ", "<xdr:wsDr xmlns:v=\"http://schemas.microsoft.com/office/drawing/2016/SVG/main\" xmlns:q=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" ", 1)
+            .replacen("name=\"Picture 1\"/>", "name=\"Picture 1\" descr=\"rId8\"><a:hlinkClick q:id=\"rId7\"/></xdr:cNvPr>", 1)
+            .replacen("\"/><a:stretch>", "\"><a:extLst><a:ext uri=\"{96DAC541-7B7A-43D3-8B79-37D633B846F1}\"><v:svgBlip q:embed=\"rId8\"/></a:ext></a:extLst></a:blip><a:srcRect l=\"10000\" r=\"25000\"/><a:stretch>", 1)
+            .replacen("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>", "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:effectLst><a:outerShdw blurRad=\"50800\"/></a:effectLst></xdr:spPr></xdr:pic>", 1);
+        assert!(["q:embed", "a:srcRect", "outerShdw", "q:id"].iter().all(|x| xml.contains(x)), "{xml}");
+        pkg.put(part, xml, None);
+        Workbook::open(&pkg.write(), FileKind::Xlsx, "x").unwrap()
+    }
+
+    /// The picture's anchor on `sheet` with where its relationships lead: (XML, image, link, SVG).
+    fn picture_on(pkg: &Package, sheet: &str) -> (String, String, String, String) {
+        let (_, sheet) = crate::preserve::sheet_parts(pkg, &pkg.main_part().unwrap()).into_iter().find(|s| s.0 == sheet).unwrap();
+        let part = charts::drawing(pkg, &sheet).unwrap();
+        let xml = pkg.text(&part).unwrap();
+        let root = parse(&xml).unwrap();
+        let a = anchors(&root).find(|a| a.child("pic").is_some()).unwrap();
+        let to = |el: &str, k: &str| pkg.target(&part, a.find(el).unwrap().attr(k).unwrap()).unwrap().target;
+        (xml[a.span.0..a.span.1].to_string(), to("blip", "embed"), to("hlinkClick", "id"), to("svgBlip", "embed"))
+    }
+
+    #[test]
+    fn a_copied_sheets_pictures_keep_what_is_not_modelled() {
+        let whole = |xml: &str| ["<a:srcRect l=\"10000\" r=\"25000\"/>", "outerShdw", "svgBlip", "descr=\"rId8\""].iter().all(|x| xml.contains(x));
+        let mut w = cropped();
+        assert_eq!(w.x.drawings.len(), 3);
+        let copy = w.copy_sheet(0, None).unwrap();
+        let again = w.copy_sheet(copy, None).unwrap();
+        // The copy's picture moves, its text box is recoloured.
+        let name = w.sheet_name(copy).unwrap();
+        let on = |w: &Workbook, k: usize| w.x.drawings.iter().enumerate().filter(|(_, d)| d.sheet == name).nth(k).unwrap().0;
+        let (pic, text) = (on(&w, 0), on(&w, 1));
+        let r = w.drawing_rect(&w.x.drawings[pic]).unwrap();
+        w.set_drawing_rect(pic, ChartRect { x: r.x + 200., ..r }).unwrap();
+        w.x.drawings[text].fill = Some(0x00B050);
+        let pkg = Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap();
+        for s in [0, copy, again] {
+            let (xml, image, link, svg) = picture_on(&pkg, &w.sheet_name(s).unwrap());
+            assert!(whole(&xml), "{xml}");
+            assert_eq!((pkg.get(&image), link.as_str(), pkg.get(&svg)), (Some(png().as_slice()), "https://example.com/a?b=1&c=2", Some(b"<svg/>".as_slice())));
+        }
+        assert_eq!(pkg.content_type("xl/media/image8.svg"), Some("image/svg+xml"));
+        let back = Workbook::open(&pkg.write(), FileKind::Xlsx, "x").unwrap();
+        assert_eq!(back.x.drawings.len(), 9);
+        for (a, b) in w.x.drawings.iter().zip(&back.x.drawings) { assert_eq!(a.bare(), b.bare()); }
+        assert_eq!(back.drawing_rect(&back.x.drawings[pic]).unwrap().x, r.x + 200.);
+        // The ids are the ones the original's connectors know.
+        let ids = |s: &str| back.x.drawings.iter().filter(|d| d.sheet == s).map(|d| d.origin.as_ref().unwrap().id).collect::<Vec<_>>();
+        assert_eq!(ids(&w.sheet_name(0).unwrap()), ids(&name));
+    }
+
+    #[test]
+    fn a_renamed_sheets_or_a_deleted_ones_pictures_keep_their_crop() {
+        let mut w = cropped();
+        let before = Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap().text("xl/drawings/drawing1.xml");
+        w.rename_sheet(0, "改名").unwrap();
+        assert_eq!(Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap().text("xl/drawings/drawing1.xml"), before);
+        let copy = w.copy_sheet(0, None).unwrap();
+        let name = w.sheet_name(copy).unwrap();
+        w.delete_sheet(0).unwrap();
+        let w = reopen(&w);
+        assert_eq!(w.x.drawings.len(), 3);
+        let pkg = Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap();
+        let (xml, image, link, svg) = picture_on(&pkg, &name);
+        assert!(xml.contains("a:srcRect") && xml.contains("outerShdw"), "{xml}");
+        assert_eq!((pkg.get(&image), link.as_str(), pkg.get(&svg)), (Some(png().as_slice()), "https://example.com/a?b=1&c=2", Some(b"<svg/>".as_slice())));
     }
 
     #[test]

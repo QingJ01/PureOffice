@@ -299,6 +299,18 @@ impl SlidesView {
         self.rich_apply(None, cx, |t, _| rich::format(t, range.clone(), &f));
     }
 
+    /// 格式刷 over the selected text.
+    pub(super) fn rich_paint(&mut self, look: &rich::RunLook, cx: &mut Context<Self>) {
+        let Some(s) = self.rich.as_mut() else { return };let range = s.sel.clone();s.refocus = true;
+        self.rich_apply(None, cx, |t, _| rich::paint(t, range, look));
+    }
+
+    /// How the selection's first text looks, or what the caret would type.
+    pub(super) fn rich_look(&self) -> Option<rich::RunLook> {
+        let s = self.rich.as_ref()?;let t = self.rich_body()?;
+        rich::look_in(&t, s.sel.clone()).or_else(|| Some(rich::look(&t, t.paras.get(rich::locate(&t, s.sel.start).0)?, self.rich_runs()?.first()?)))
+    }
+
     /// Paragraph commands while editing: the paragraphs the selection touches.
     pub(super) fn rich_paras(&mut self, f: impl Fn(&mut Para), cx: &mut Context<Self>) {
         let Some(s) = self.rich.as_mut() else { return };let range = s.sel.clone();s.refocus = true;

@@ -55,6 +55,8 @@ pub struct Ext {
     pub slicers: Vec<crate::slicers::Slicer>,
     pub sheets: HashMap<String, SheetExt>,
     pub book: BookExt,
+    /// First row and column of the main pane by split sheet, until opening scrolls there.
+    pub(crate) pane_starts: Vec<(u32, (i32, i32))>,
 }
 
 impl Ext {
@@ -84,7 +86,8 @@ impl Ext {
 
     pub(crate) fn copied(&mut self, from: &str, to: &str) {
         if let Some(s) = self.sheets.get(from).cloned() { self.sheets.insert(to.to_string(), s); }
-        let copies: Vec<Drawing> = self.drawings.iter().filter(|d| d.sheet == from).map(|d| Drawing { sheet: to.to_string(), origin: None, ..d.clone() }).collect();
+        // With the anchor each was read from: what isn't modelled (a crop, effects, links) goes along.
+        let copies: Vec<Drawing> = self.drawings.iter().filter(|d| d.sheet == from).map(|d| Drawing { sheet: to.to_string(), ..d.clone() }).collect();
         self.drawings.extend(copies);
         // Copied tables need workbook-unique names.
         let copies: Vec<crate::tables::Table> = self.tables.iter().filter(|t| t.sheet == from).cloned().collect();
@@ -119,7 +122,10 @@ pub(crate) fn read(pkg: &pureoffice_opc::Package, model: &crate::UserModel) -> E
             crate::outline::read_sheet(&xml, &mut s);
             s.show_formulas = crate::audit::read_sheet(&xml);
             s.data_tables = crate::whatif::read_sheet(&xml);
-            if let Some(i) = sheets.iter().position(|n| *n == name) { s.split = crate::panes::read_sheet(&xml, model, i as u32); }
+            if let Some(i) = sheets.iter().position(|n| *n == name) && let Some((split, main)) = crate::panes::read_sheet(&xml, model, i as u32) {
+                s.split = Some(split);
+                x.pane_starts.push((i as u32, main));
+            }
             s.view = crate::pagebreak::read_sheet(&xml);
             if s != SheetExt::default() { x.sheets.insert(name, s); }
         }

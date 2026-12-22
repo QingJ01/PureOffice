@@ -110,7 +110,6 @@ impl Workbook {
             None => {
                 // One in-place filter a sheet: the last one's rows come back first.
                 self.clear_advanced_filter(sheet)?;
-                self.set_hidden(sheet, true, r1 + 1, r2, false)?;
                 let mut r = r1 + 1;
                 while r <= r2 {
                     if keep.contains(&r) { r += 1; continue }
@@ -121,6 +120,8 @@ impl Workbook {
                 let name = self.sheet_name(sheet).unwrap_or_default();
                 let out = (r1 + 1..=r2).filter(|r| !keep.contains(r)).collect();
                 self.x.sheet_mut(&name).adv_filter = Some(AdvFilter { list, out });
+                // The records that match show, but for those a folded group or another filter hides.
+                self.refresh_hidden(sheet, true, r1 + 1, r2)?;
             }
             Some((ts, tr, tc)) => {
                 let (w, h) = (c2 - c1, (r2 - r1) as usize);
@@ -162,7 +163,7 @@ impl Workbook {
     pub fn clear_advanced_filter(&mut self, sheet: u32) -> Result<bool, String> {
         let name = self.sheet_name(sheet).unwrap_or_default();
         let Some(AdvFilter { list: (r1, _, r2, _), .. }) = self.x.sheet_mut(&name).adv_filter.take() else { return Ok(false) };
-        self.set_hidden(sheet, true, r1 + 1, r2, false)?;
+        self.refresh_hidden(sheet, true, r1 + 1, r2)?;
         Ok(true)
     }
 
@@ -406,6 +407,63 @@ mod tests {
         assert!(wb.advanced_filter(0, (1, 1, 6, 2), (0, (8, 1, 9, 2)), Some((0, 3, 2)), false).is_err());
         wb.model.set_user_input(0, 8, 1, "城市").unwrap();
         assert!(wb.advanced_filter(0, (1, 1, 6, 2), (0, (8, 1, 9, 2)), None, false).is_err());
+    }
+
+    #[test]
+    fn filters_leave_folded_groups_folded() {
+        use crate::outline::Group;
+        let hidden = |wb: &Workbook| (1..=7).filter(|&r| wb.model.get_model().is_row_hidden(0, r).unwrap()).collect::<Vec<_>>();
+        let book = || {
+            let mut wb = Workbook::new("folded");
+            rows(&mut wb, &[&["地区", "金额", "", "金额"], &["东", "10", "", ">5"], &["西", "20"], &["东", "3"], &["北", "4"], &["东", "50"]]);
+            wb.group(0, true, 2, 4).unwrap();
+            wb.set_group_collapsed(0, true, Group { level: 1, start: 2, end: 4 }, true).unwrap();
+            assert_eq!(hidden(&wb), [2, 3, 4]);
+            wb
+        };
+        let unfold = |wb: &mut Workbook, open: bool| wb.set_group_collapsed(0, true, Group { level: 1, start: 2, end: 4 }, !open).unwrap();
+        // 高级筛选 in place: 2, 3 and 6 match, 4 and 5 don't.
+        let mut wb = book();
+        assert_eq!(wb.advanced_filter(0, (1, 1, 6, 2), (0, (1, 4, 2, 4)), None, false).unwrap(), 3);
+        assert_eq!(hidden(&wb), [2, 3, 4, 5]);
+        unfold(&mut wb, true);
+        assert_eq!(hidden(&wb), [4, 5]);
+        unfold(&mut wb, false);
+        assert!(wb.clear_advanced_filter(0).unwrap());
+        assert_eq!(hidden(&wb), [2, 3, 4]);
+        // The filter buttons: set, changed, cleared, turned off.
+        let only = |v: &str| Some([v.to_string()].into_iter().collect());
+        let mut wb = book();
+        wb.select((1, 1), (1, 1));
+        wb.toggle_filter().unwrap();
+        wb.filter_values(1, only("东")).unwrap();
+        assert_eq!(hidden(&wb), [2, 3, 4, 5]);
+        unfold(&mut wb, true);
+        assert_eq!(hidden(&wb), [3, 5]);
+        unfold(&mut wb, false);
+        wb.filter_values(1, None).unwrap();
+        assert_eq!(hidden(&wb), [2, 3, 4]);
+        wb.filter_values(1, only("东")).unwrap();
+        wb.clear_filter().unwrap();
+        assert_eq!(hidden(&wb), [2, 3, 4]);
+        wb.filter_values(1, only("东")).unwrap();
+        assert!(!wb.toggle_filter().unwrap());
+        assert_eq!(hidden(&wb), [2, 3, 4]);
+        // A table's: resized, its buttons turned off, turned back into a range.
+        for step in 0..3 {
+            let mut wb = book();
+            let i = wb.create_table(0, (1, 1, 6, 2), true, "TableStyleMedium2", "表", "列").unwrap();
+            wb.filter_table = Some(wb.x.tables[i].name.clone());
+            wb.filter_values(1, only("北")).unwrap();
+            wb.filter_table = None;
+            assert_eq!(hidden(&wb), [2, 3, 4, 6]);
+            match step {
+                0 => { wb.resize_table(i, (1, 1, 3, 2)).unwrap(); wb.resize_table(i, (1, 1, 5, 2)).unwrap(); }
+                1 => wb.set_table_flag(i, crate::tables::TableFlag::Filter, false, "").unwrap(),
+                _ => wb.convert_table_to_range(i).unwrap(),
+            }
+            assert_eq!(hidden(&wb), [2, 3, 4], "step {step}");
+        }
     }
 
     #[test]

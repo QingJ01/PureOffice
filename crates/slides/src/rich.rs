@@ -3,7 +3,7 @@
 //! "\n") is U+000B, as PowerPoint's own clipboard writes it. Offsets are UTF-8
 //! byte offsets into that string; every edit keeps each run's formatting.
 
-use crate::{Hint, Para, Run, TextBody};
+use crate::{Hint, Inherited, Para, Rgb, Run, TextBody};
 use std::ops::Range;
 
 /// 换行 (Shift+Enter) inside a paragraph.
@@ -139,7 +139,9 @@ pub fn paste(t: &mut TextBody, range: Range<usize>, from: &TextBody) -> usize {
 
 /// Applies `f` (run, its paragraph's default size) to the formatting of
 /// `range`, splitting runs at its ends.
-pub fn format(t: &mut TextBody, range: Range<usize>, f: &dyn Fn(&mut Run, f32)) {
+pub fn format(t: &mut TextBody, range: Range<usize>, f: &dyn Fn(&mut Run, f32)) { format_in(t, range, &|r, d, _| f(r, d)); }
+
+fn format_in(t: &mut TextBody, range: Range<usize>, f: &dyn Fn(&mut Run, f32, &Inherited)) {
     if range.start >= range.end || t.paras.is_empty() { return; }
     let (pa, oa) = locate(t, range.start);let (pb, ob) = locate(t, range.end);
     for pi in pa..=pb {
@@ -148,9 +150,42 @@ pub fn format(t: &mut TextBody, range: Range<usize>, f: &dyn Fn(&mut Run, f32)) 
         if a >= b { continue; }
         let i = split(p, a);let j = split(p, b);
         let d = p.def_size;
-        for r in &mut p.runs[i..j] { if r.text != "\n" { f(r, d); } }
+        let given = p.inherited.clone().filter(|i| i.level == p.level).unwrap_or_default();
+        for r in &mut p.runs[i..j] { if r.text != "\n" { f(r, d, &given); } }
         normalize(p);
     }
+}
+
+/// 格式刷: a run's format and the size, typeface and colour it shows where it
+/// sets none itself.
+#[derive(Clone, Debug)]
+pub struct RunLook { run: Run, size: f32, font: String, color: Rgb }
+
+/// How `run`, in paragraph `p` of `t`, looks.
+pub fn look(t: &TextBody, p: &Para, run: &Run) -> RunLook {
+    RunLook { run: Run { text: String::new(), link: None, field: None, ..run.clone() }, size: p.def_size, font: t.font.0.clone(), color: t.color }
+}
+
+/// How the first text of `range` looks.
+pub fn look_in(t: &TextBody, range: Range<usize>) -> Option<RunLook> {
+    starts(t).into_iter().zip(&t.paras).find_map(|(at, p)| {
+        let part = at.max(range.start)..(at + para_text(p).len()).min(range.end);
+        runs_in(t, part).first().map(|r| look(t, p, r))
+    })
+}
+
+/// Gives the text of `range` that look; its words, links and fields stay.
+/// What the copied run inherited is written out where this body would show
+/// something else.
+pub fn paint(t: &mut TextBody, range: Range<usize>, look: &RunLook) {
+    let (font, color) = (t.font.0.clone(), t.color);
+    format_in(t, range, &|r, size, given| {
+        *r = Run { text: std::mem::take(&mut r.text), link: r.link.take(), field: r.field.take(), ..look.run.clone() };
+        if r.size.is_none() && look.size > 0. && (look.size - size).abs() >= 0.005 { r.size = Some(look.size); }
+        if r.font.is_none() && !look.font.is_empty() && (given.font.is_some() || look.font != font) { r.font = Some(look.font.clone()); }
+        if r.color.is_none() && (given.color.is_some() || look.color != color) { r.color = Some(look.color); }
+        if r.color != given.color && r.scheme.0.as_ref().is_some_and(|s| s.1.is_empty()) { r.scheme = Hint(None); }
+    });
 }
 
 /// The runs (or parts of runs) `range` covers, line breaks left out.
@@ -297,6 +332,39 @@ mod tests {
         let mut t = body(&[&[]]);let mut from = copied();from.paras.remove(0);
         paste(&mut t, 0..0, &from);
         assert_eq!(look(&t), [("two".into(), crate::Align::Left, false, 0, Some(24.))]);
+    }
+
+    /// 格式刷 carries the look a run inherits, and leaves it inherited where the target gives the same.
+    #[test]
+    fn painting_writes_out_what_the_copied_run_inherited() {
+        let given = crate::Inherited { color: Some(0x2244AA), font: Some("Georgia".into()), size: 44., ..Default::default() };
+        let heading = |given: &crate::Inherited| {
+            let mut t = body(&[&[Run { text: "Title".into(), scheme: Hint(given.color.map(|c| (c, String::new()))), ..given.run() }]]);
+            t.paras[0].def_size = given.size;t.paras[0].inherited = Some(given.clone());t
+        };
+        let title = heading(&given);
+        let mut plain = body(&[&[run("one ")], &[run("two")]]);
+        paint(&mut plain, 4..8, &look_in(&title, 0..5).unwrap());
+        let mut p = crate::Presentation::new();let mut s = crate::Shape::new(9, "Box", "rect", (0, 0, 3_000_000, 1_000_000));
+        s.text = Some(plain);p.slides[0].shapes = vec![s];p.slides[0].dirty = true;
+        let back = crate::Presentation::open(&p.save().unwrap()).unwrap();
+        let t = back.slides[0].shapes[0].text.as_ref().unwrap();
+        let of = |r: &Run| (r.text.clone(), r.size, r.color, r.font.clone());
+        assert_eq!(of(&t.paras[0].runs[0]), ("one ".into(), None, None, None));
+        assert_eq!(of(&t.paras[1].runs[0]), ("two".into(), Some(44.), Some(0x2244AA), Some("Georgia".into())));
+        // Another title of the same kind goes on inheriting.
+        let mut same = heading(&given);
+        paint(&mut same, 0..5, &look_in(&title, 0..5).unwrap());
+        assert!(same == title && same.paras[0].runs[0].scheme.0.is_some());
+        // A plain box's own look, theme typeface and default colour included, over a title's.
+        let mut t = heading(&given);t.font = Hint("Heading".into());
+        let mut from = body(&[&[run("x")]]);from.font = Hint("Body".into());from.color = 0x111111;
+        paint(&mut t, 0..5, &look_in(&from, 0..1).unwrap());
+        assert_eq!(of(&t.paras[0].runs[0]), ("Title".into(), Some(18.), Some(0x111111), Some("Body".into())));
+        // From a selection that starts at a paragraph's end: the next one's text.
+        let mut two = body(&[&[run("ab")], &[run("cd")]]);two.paras[1].def_size = 30.;
+        assert_eq!(look_in(&two, 2..4).unwrap().size, 30.);
+        assert!(look_in(&two, 2..3).is_none());
     }
 
     /// Placeholder text: what its layout gave it is written out in a text box, and stays inherited in the same placeholder.

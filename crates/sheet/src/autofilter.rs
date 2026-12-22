@@ -441,11 +441,9 @@ impl crate::Workbook {
             && c <= f.range.3
         {
             self.filters.remove(&name);
+            // All but what a folded group or another filter hides.
             let (ur, _) = self.used(sheet);
-            let hidden: Vec<i32> = (1..=ur).filter(|&r| self.model.get_model().is_row_hidden(sheet, r).unwrap_or(false)).collect();
-            for r in hidden {
-                self.model.set_rows_hidden(sheet, r, r, false)?;
-            }
+            self.refresh_hidden(sheet, true, 1, ur)?;
             return Ok(false);
         }
         let (r1, c1, r2, c2) = self.region(sheet, r, c);
@@ -546,13 +544,15 @@ impl crate::Workbook {
         self.apply_filter(sheet)
     }
 
-    /// Re-hide the rows of `sheet`'s filter ranges.
+    /// Re-hide the rows of `sheet`'s filter ranges; those in a folded group
+    /// stay hidden whether they pass or not.
     pub(crate) fn apply_filter(&mut self, sheet: u32) -> Result<(), String> {
         let name = self.sheet_name(sheet);
         let Some(name) = name.as_ref() else { return Ok(()) };
         let Some(f) = self.filter_for(name).cloned() else { return Ok(()) };
-        let out = self.filtered_out(sheet, &f);
-        for r in f.range.0 + 1..=f.range.2 { self.model.set_rows_hidden(sheet, r, r, out.contains(&r))?; }
+        let out = self.filter_excluded(sheet);
+        let folded = self.outline(sheet).folds(true);
+        for r in f.range.0 + 1..=f.range.2 { self.model.set_rows_hidden(sheet, r, r, out.contains(&r) || folded.iter().any(|g| g.contains(r)))?; }
         Ok(())
     }
 

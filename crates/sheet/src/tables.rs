@@ -367,7 +367,7 @@ impl Workbook {
     pub fn set_table_flag(&mut self, i: usize, flag: TableFlag, on: bool, label: &str) -> Result<(), String> {
         let t = self.x.tables.get(i).ok_or("no table")?.clone();
         let sheet = self.sheet_names().iter().position(|n| *n == t.sheet).ok_or("no sheet")? as u32;
-        let mut t = t;
+        let (mut t, mut shown) = (t, None);
         match flag {
             TableFlag::Totals if on != t.totals => {
                 let (r1, c1, r2, c2) = t.range;
@@ -397,13 +397,14 @@ impl Workbook {
             TableFlag::FirstCol => t.first_col = on,
             TableFlag::LastCol => t.last_col = on,
             TableFlag::Filter => {
-                if !on && t.filter.as_ref().is_some_and(|f| !f.cols.is_empty()) { let (a, b) = t.data_rows(); if b >= a { self.model.set_rows_hidden(sheet, a, b, false)?; } }
+                if !on && t.filter.as_ref().is_some_and(|f| !f.cols.is_empty()) { shown = Some(t.data_rows()); }
                 t.filter = on.then(|| AutoFilter { range: t.filter_range(), cols: vec![] });
             }
         }
         let fr = t.filter_range();
         if let Some(f) = &mut t.filter { f.range = fr; }
         self.x.tables[i] = t;
+        if let Some((a, b)) = shown { self.refresh_hidden(sheet, true, a, b)?; }
         self.sync_calc_tables(&[]);
         // Manual calculation keeps its cached results until F9.
         self.auto_evaluate();
@@ -470,7 +471,7 @@ impl Workbook {
             pasted?;
         }
         if let Some((a, b)) = filtered {
-            if b >= a { self.model.set_rows_hidden(sheet, a, b, false)?; }
+            self.refresh_hidden(sheet, true, a, b)?;
             let prev = self.filter_table.replace(name);
             let r = self.apply_filter(sheet);
             self.filter_table = prev;
@@ -501,8 +502,8 @@ impl Workbook {
                 }
             }
         }
-        if t.filter.as_ref().is_some_and(|f| !f.cols.is_empty()) { let (a, b) = t.data_rows(); if b >= a { self.model.set_rows_hidden(sheet, a, b, false)?; } }
         self.x.tables.remove(i);
+        if t.filter.as_ref().is_some_and(|f| !f.cols.is_empty()) { let (a, b) = t.data_rows(); self.refresh_hidden(sheet, true, a, b)?; }
         self.drop_orphan_slicers();
         self.sync_calc_tables(&[t.name]);
         Ok(())
