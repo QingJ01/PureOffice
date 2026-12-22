@@ -427,7 +427,14 @@ impl Workbook {
         Ok(())
     }
 
+    /// Rows deleted, likewise. A table that would be left without data keeps a blank row.
     pub fn delete_rows_at(&mut self, sheet: u32, at: i32, n: i32) -> Result<(), String> {
+        let keep = self.emptied_tables(sheet, at, at + n - 1);
+        if keep.is_empty() { return self.take_rows(sheet, at, n) }
+        self.all_or_nothing(|wb| wb.empty_tables(sheet, (at, at + n - 1), &keep))
+    }
+
+    pub(crate) fn take_rows(&mut self, sheet: u32, at: i32, n: i32) -> Result<(), String> {
         self.model.delete_rows(sheet, at, n)?;
         self.dv_adjust_ranges(sheet, true, at, n, false);
         self.comments_adjust(sheet, true, at, n, false);

@@ -8,7 +8,7 @@
 use crate::{Workbook, autofilter::{AutoFilter, FilterCol}, calc, column_name, printing::Rect};
 use calc::expressions::{lexer::util::get_tokens, token::TokenType};
 use pureoffice_opc::{Package, REL, Rel, next_rel_id, xml::{esc, parse}};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const TABLE_CT: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
 
@@ -576,6 +576,57 @@ impl Workbook {
         true
     }
 
+    /// The tables that stay when rows `a..=b` are deleted, but lose all their data.
+    pub(crate) fn emptied_tables(&self, sheet: u32, a: i32, b: i32) -> Vec<usize> {
+        self.tables_on(sheet).into_iter().filter(|(_, t)| {
+            let (d1, d2) = t.data_rows();
+            let goes = a <= t.range.0 && (t.header || b >= t.range.2);
+            d1 <= d2 && a <= d1 && b >= d2 && !goes
+        }).map(|(i, _)| i).collect()
+    }
+
+    /// Rows `a..=b` deleted, but for the first data row of each of `tables`,
+    /// which stays blank: a table has at least one, and what refers to its
+    /// columns still does.
+    pub(crate) fn empty_tables(&mut self, sheet: u32, (a, b): (i32, i32), tables: &[usize]) -> Result<(), String> {
+        let area = |(r1, c1, r2, c2): Rect| calc::expressions::types::Area { sheet, row: r1, column: c1, width: c2 - c1 + 1, height: r2 - r1 + 1 };
+        let name = self.sheet_name(sheet).ok_or("no sheet")?;
+        let mut keep = BTreeSet::new();
+        for &i in tables {
+            let t = self.x.tables[i].clone();
+            let (d1, d2) = t.data_rows();
+            keep.insert(d1);
+            // Totals written over the data rows go over the one left.
+            for c in (t.range.1..=t.range.3).filter(|_| t.totals && t.range.2 > b) {
+                let v = self.raw_input(sheet, t.range.2, c);
+                let f = swap_rows(&v, &t.sheet, (t.range.1, t.range.3), (d1, d2), (d1, d1));
+                if f != v { self.model.set_user_input(sheet, t.range.2, c, &f)?; }
+            }
+        }
+        // The rows kept lose their comments, data tables and sparklines too.
+        let folded = self.outline(sheet).folds(true);
+        for &r in &keep {
+            for insert in [false, true] { self.comments_adjust(sheet, true, r, 1, insert); }
+            if let Some(s) = self.x.sheets.get_mut(&name) { for n in [-1, 1] { crate::whatif::shift(&mut s.data_tables, true, r, n); } }
+            self.clear_sparklines(sheet, (r, 1, r, i32::MAX));
+            // A filter hid it: there would be no row to see.
+            if self.is_hidden(sheet, true, r) && !folded.iter().any(|g| g.contains(r)) { self.set_hidden(sheet, true, r, r, false)?; }
+        }
+        for m in self.model.get_merged_cells(sheet)?.iter().filter(|m| m.row >= a && m.last_row() <= b) { self.model.unmerge_cells(&area((m.row, m.column, m.last_row(), m.last_column())))?; }
+        // All of them, or part of an array formula would be left.
+        let (rows, cols) = self.used(sheet);
+        if a <= rows { self.model.range_clear_contents(&area((a, 1, b.min(rows), cols)))?; }
+        // The table's columns keep their look for the next record.
+        for &r in &keep { for c in 1..=cols { if self.table_at(sheet, r, c).is_none() { self.model.range_clear_formatting(&area((r, c, r, c)))?; } } }
+        let mut end = b;
+        for &r in keep.iter().rev() {
+            if r < end { self.take_rows(sheet, r + 1, end - r)?; }
+            end = r - 1;
+        }
+        if a <= end { self.take_rows(sheet, a, end - a + 1)?; }
+        Ok(())
+    }
+
     /// Rows / columns inserted or deleted on `sheet`: tables move, grow and shrink.
     pub(crate) fn tables_shift(&mut self, sheet: u32, rows: bool, at: i32, n: i32) {
         let Some(name) = self.sheet_name(sheet) else { return };
@@ -1029,7 +1080,7 @@ mod tests {
     /// table goes on without one, and its last record stays data.
     #[test]
     fn deleting_the_totals_row_turns_it_off() {
-        for (at, n, rows) in [(5, 1, 4), (4, 2, 3), (5, 3, 4), (2, 4, 1)] {
+        for (at, n, rows) in [(5, 1, 4), (4, 2, 3), (5, 3, 4)] {
             let mut wb = data();
             let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "列").unwrap();
             wb.set_table_flag(i, TableFlag::Totals, true, "汇总").unwrap();
@@ -1042,16 +1093,14 @@ mod tests {
             assert_eq!(t.filter.as_ref().map(|f| f.range), Some((1, 1, rows, 3)));
             assert!(t.columns.iter().all(|c| c.totals_fn.is_none() && c.totals_label.is_none()));
             assert_eq!(t.columns[2].extra, "<calculatedColumnFormula>1+1</calculatedColumnFormula>");
-            if rows > 1 {
-                assert_eq!(wb.number_at(0, 1, 8), Some(amounts(&wb)), "the last record counts");
-                // Off already: unchecking it takes no record away.
-                let last = |wb: &Workbook| (1..=3).map(|c| wb.model.get_cell_content(0, rows, c).unwrap()).collect::<Vec<_>>();
-                let before = last(&wb);
-                wb.set_table_flag(i, TableFlag::Totals, false, "汇总").unwrap();
-                assert_eq!((last(&wb), wb.x.tables[i].range), (before, (1, 1, rows, 3)));
-                let back = Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "tables").unwrap();
-                assert_eq!((back.x.tables[0].range, back.x.tables[0].totals, back.number_at(0, 1, 8)), ((1, 1, rows, 3), false, Some(amounts(&wb))));
-            }
+            assert_eq!(wb.number_at(0, 1, 8), Some(amounts(&wb)), "the last record counts");
+            // Off already: unchecking it takes no record away.
+            let last = |wb: &Workbook| (1..=3).map(|c| wb.model.get_cell_content(0, rows, c).unwrap()).collect::<Vec<_>>();
+            let before = last(&wb);
+            wb.set_table_flag(i, TableFlag::Totals, false, "汇总").unwrap();
+            assert_eq!((last(&wb), wb.x.tables[i].range), (before, (1, 1, rows, 3)));
+            let back = Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "tables").unwrap();
+            assert_eq!((back.x.tables[0].range, back.x.tables[0].totals, back.number_at(0, 1, 8)), ((1, 1, rows, 3), false, Some(amounts(&wb))));
         }
         // Only data rows deleted: the totals row stays one.
         let mut wb = data();
@@ -1060,6 +1109,87 @@ mod tests {
         wb.delete_rows_at(0, 4, 1).unwrap();
         let t = &wb.x.tables[i];
         assert_eq!((t.range, t.totals, t.columns[2].totals_fn.as_deref()), ((1, 1, 4, 3), true, Some("sum")));
+    }
+
+    /// Deleting every record leaves a blank one: a table of only a header isn't one.
+    #[test]
+    fn deleting_every_record_leaves_a_blank_row() {
+        let text = |wb: &Workbook, r: i32, c: i32| wb.model.get_cell_content(0, r, c).unwrap();
+        let cell = |r: i32, c: i32| calc::expressions::types::Area { sheet: 0, row: r, column: c, width: 1, height: 1 };
+        // The rows deleted, and whether there is a totals row before and after.
+        for (at, n, totals, stays) in [(2, 3, false, false), (2, 5, false, false), (2, 3, true, true), (2, 4, true, false), (2, 6, true, false)] {
+            let mut wb = data();
+            let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "列").unwrap();
+            wb.set_table_flag(i, TableFlag::Totals, totals, "汇总").unwrap();
+            wb.model.update_range_style(&cell(2, 3), "num_fmt", "0.00").unwrap();
+            wb.model.set_user_input(0, 1, 8, "=SUM(Table1[金额])").unwrap();
+            // Beside the table, and below it.
+            for r in 2..=4 { wb.model.set_user_input(0, r, 5, "旁").unwrap(); wb.model.update_range_style(&cell(r, 5), "font.b", "true").unwrap(); }
+            wb.model.set_user_input(0, 9, 1, "下").unwrap();
+            wb.model.merge_cells(&calc::expressions::types::Area { width: 2, height: 2, ..cell(2, 6) }).unwrap();
+            for r in [2, 9] { wb.set_comment(0, r, 1, "我", "注").unwrap(); }
+            wb.add_sparklines(0, crate::sparklines::SparkKind::Line, (0, (2, 3, 4, 3)), (2, 4, 2, 4)).unwrap();
+            wb.delete_rows_at(0, at, n).unwrap();
+            let t = wb.x.tables[i].clone();
+            let end = 2 + stays as i32;
+            assert_eq!((t.range, t.totals, t.data_rows(), t.filter.as_ref().map(|f| f.range)), ((1, 1, end, 3), stays, (2, 2), Some((1, 1, 2, 3))), "{at} {n}");
+            assert!((1..=8).all(|c| text(&wb, 2, c).is_empty()) && wb.comment_at(0, 2, 1).is_none() && wb.x.sparklines.is_empty() && wb.model.get_merged_cells(0).unwrap().is_empty());
+            let style = |c: i32| wb.model.get_cell_style(0, 2, c).unwrap();
+            assert_eq!((style(3).num_fmt.as_str(), style(5).font.b), ("0.00", false));
+            // One row fewer goes than was asked for.
+            assert_eq!((text(&wb, 9 - n + 1, 1).as_str(), wb.comment_at(0, 9 - n + 1, 1).is_some()), ("下", true));
+            if stays { assert_eq!((text(&wb, 3, 1).as_str(), text(&wb, 3, 3).as_str(), wb.number_at(0, 3, 3)), ("汇总", "=SUBTOTAL(109,C2:C2)", Some(0.0))); }
+            // The next record counts again, here and in the file.
+            assert_eq!((text(&wb, 1, 8).as_str(), wb.number_at(0, 1, 8)), ("=SUM(Table1[金额])", Some(0.0)));
+            wb.model.set_user_input(0, 2, 3, "7").unwrap();
+            let back = Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "tables").unwrap();
+            for wb in [&wb, &back] {
+                assert_eq!((wb.x.tables[0].range, wb.x.tables[0].totals, wb.number_at(0, 1, 8)), ((1, 1, end, 3), stays, Some(7.0)));
+                if stays { assert_eq!(wb.number_at(0, 3, 3), Some(7.0)); }
+            }
+            // The only record there is goes the same way.
+            wb.delete_rows_at(0, 2, 1).unwrap();
+            assert_eq!((wb.x.tables[i].range, text(&wb, 2, 3).as_str(), text(&wb, 1, 8).as_str()), ((1, 1, end, 3), "", "=SUM(Table1[金额])"));
+            // With its header row the table goes.
+            wb.delete_rows_at(0, 1, 2).unwrap();
+            assert!(wb.x.tables.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_blank_row_of_an_emptied_table_shows_and_several_tables_each_keep_one() {
+        // The filter hid the first record.
+        let mut wb = data();
+        let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "列").unwrap();
+        wb.filter_table = Some(wb.x.tables[i].name.clone());
+        wb.filter_values(0, Some(HashSet::from(["西".to_string()]))).unwrap();
+        assert!(wb.is_hidden(0, true, 2));
+        wb.delete_rows_at(0, 2, 3).unwrap();
+        assert!(!wb.is_hidden(0, true, 2));
+        // One with a header; one without, that starts lower, over its totals.
+        let mut wb = data();
+        let a = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "列").unwrap();
+        for r in 2..=5 { wb.model.set_user_input(0, r, 5, &if r == 2 { "数".to_string() } else { r.to_string() }).unwrap(); }
+        let b = wb.create_table(0, (2, 5, 5, 5), true, "TableStyleMedium2", "Table", "列").unwrap();
+        wb.x.tables[b].header = false;
+        wb.x.tables[b].range = (3, 5, 5, 5);
+        wb.x.tables[b].totals = true;
+        wb.model.set_user_input(0, 5, 5, "=SUM(E3:E4)").unwrap();
+        wb.delete_rows_at(0, 2, 3).unwrap();
+        assert_eq!((wb.x.tables[a].range, wb.x.tables[b].range, wb.x.tables[b].data_rows()), ((1, 1, 3, 3), (3, 5, 4, 5), (3, 3)));
+        assert_eq!((wb.model.get_cell_content(0, 4, 5).unwrap().as_str(), wb.number_at(0, 4, 5)), ("=SUM(E3:E3)", Some(0.0)));
+        // An array formula that goes on below: refused, and nothing changed.
+        let mut wb = data();
+        wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "列").unwrap();
+        wb.model.set_user_array_formula(0, 3, 6, 1, 4, "=A1:A4").unwrap();
+        assert!(wb.delete_rows_at(0, 2, 3).is_err());
+        assert_eq!((wb.x.tables[0].range, wb.number_at(0, 2, 3)), ((1, 1, 4, 3), Some(10.0)));
+        // One that ends with them goes along.
+        let mut wb = data();
+        wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "列").unwrap();
+        wb.model.set_user_array_formula(0, 2, 6, 1, 3, "=A1:A3").unwrap();
+        wb.delete_rows_at(0, 2, 3).unwrap();
+        assert_eq!((wb.x.tables[0].range, wb.model.get_cell_content(0, 2, 6).unwrap().as_str()), ((1, 1, 2, 3), ""));
     }
 
     #[test]

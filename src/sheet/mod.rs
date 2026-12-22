@@ -1309,12 +1309,7 @@ impl SheetView {
     pub fn delete_rows(&mut self, cx: &mut Context<Self>) {
         if self.refuse(Guard::DeleteRows, cx) || !self.settle(cx) { return; }
         let (r1, _, r2, _) = self.wb.selection();
-        if self.wb.model.delete_rows(self.sheet(), r1, r2 - r1 + 1).is_ok() {
-            self.wb.dv_adjust_ranges(self.sheet(), true, r1, r2 - r1 + 1, false);
-            self.wb.comments_adjust(self.sheet(), true, r1, r2 - r1 + 1, false);
-            self.wb.x_adjust(self.sheet(), true, r1, r2 - r1 + 1, false);
-            self.changed(cx);
-        }
+        if self.wb.delete_rows_at(self.sheet(), r1, r2 - r1 + 1).is_ok() { self.changed(cx); }
     }
 
     pub fn delete_cols(&mut self, cx: &mut Context<Self>) {
