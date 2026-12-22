@@ -9,7 +9,9 @@ use gpui::*;
 use pureoffice_slides::Kind;
 
 #[derive(Default)]
-pub(super) struct SelPane {pub show:bool,renaming:Option<(usize,Entity<TextField>)>}
+pub(super) struct SelPane {pub show:bool,
+    /// The object being renamed, by id: its row may move meanwhile.
+    renaming:Option<(u32,Entity<TextField>)>}
 
 /// The row being dragged (its shape index) and the ghost drawn under the pointer.
 #[derive(Clone)]
@@ -66,11 +68,12 @@ impl SlidesView {
     }
 
     /// Drag in the pane: the object at stack index `from` goes to `to` (0 = bottom).
-    pub fn move_shape_to(&mut self,from:usize,to:usize,cx:&mut Context<Self>) {
+    pub fn move_shape_to(&mut self,from:usize,to:usize,window:&mut Window,cx:&mut Context<Self>) {
         let n=self.active_shapes().len();if from>=n||to>=n||from==to {return;}
-        self.checkpoint();self.clear_curve_mode();
-        let Some(v)=self.active_vec_mut() else {return};
-        let s=v.remove(from);v.insert(to,s);
+        // A cell being edited is known by its table's place: it is written first.
+        self.end_edit(window,cx);if self.editing {return;}
+        if !self.restack(|v| {let s=v.remove(from);v.insert(to,s);},cx) {return;}
+        self.clear_curve_mode();
         // Indices of the other selected objects shift with the move.
         let map=|i:usize|if i==from {to} else if from<to&&i>from&&i<=to {i-1} else if to<from&&i>=to&&i<from {i+1} else {i};
         self.selected=self.selected.map(map);self.extra_sel=self.extra_sel.iter().map(|&i|map(i)).collect();
@@ -78,27 +81,27 @@ impl SlidesView {
     }
 
     fn start_rename(&mut self,i:usize,window:&mut Window,cx:&mut Context<Self>) {
-        let Some(s)=self.active_shape(i) else {return};let name=default_name(s);
+        let Some(s)=self.active_shape(i) else {return};let (id,name)=(s.id,default_name(s));
         let f=cx.new(|cx| {let mut f=TextField::new("",cx);f.text=name;f});
         self._subs.push(cx.subscribe_in(&f,window,move |v,f,ev,w,cx|match ev {
-            TextFieldEvent::Submit=> {let t=f.read(cx).text.clone();v.ext.selpane.renaming=None;v.rename_shape(i,&t,cx);w.focus(&v.focus);cx.notify();}
+            TextFieldEvent::Submit=> {let t=f.read(cx).text.clone();v.ext.selpane.renaming=None;if let Some(i)=v.active_shapes().iter().position(|s|s.id==id) {v.rename_shape(i,&t,cx);}w.focus(&v.focus);cx.notify();}
             TextFieldEvent::Cancel=> {v.ext.selpane.renaming=None;w.focus(&v.focus);cx.notify();}
             _=>{}
         }));
-        window.focus(&f.focus_handle(cx));self.ext.selpane.renaming=Some((i,f));cx.notify();
+        window.focus(&f.focus_handle(cx));self.ext.selpane.renaming=Some((id,f));cx.notify();
     }
     pub(super) fn selpane_focused(&self,window:&Window,cx:&App)->bool {self.ext.selpane.renaming.as_ref().is_some_and(|(_,f)|f.read(cx).is_focused(window))}
 
     pub(super) fn selpane_el(&mut self,cx:&mut Context<Self>)->AnyElement {
         let tr=crate::settings::tr;let accent=fluent::accent(pureoffice_opc::Family::Slides);
-        let shapes:Vec<(usize,String,bool,Kind,usize)>=self.active_shapes().iter().enumerate().rev().map(|(i,s)|(i,default_name(s),s.hidden,s.kind.clone(),s.children.len())).collect();
+        let shapes:Vec<(usize,u32,String,bool,Kind,usize)>=self.active_shapes().iter().enumerate().rev().map(|(i,s)|(i,s.id,default_name(s),s.hidden,s.kind.clone(),s.children.len())).collect();
         let button=|id:&'static str,label:&'static str,icon:&'static str|div().id(id).h(px(26.)).px(px(8.)).flex().items_center().gap(px(4.)).rounded(px(4.)).cursor_pointer().text_size(px(12.)).hover(|s|s.bg(fluent::hover())).child(fluent::icon(icon,14.,fluent::text_secondary())).child(label);
         let mut list=div().id("slide-selpane-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().py(px(4.));
         if shapes.is_empty() {list=list.child(div().p(px(12.)).text_size(px(12.)).text_color(fluent::text_secondary()).child(tr("此幻灯片上没有对象。","There are no objects on this slide.")));}
-        for (i,name,hidden,kind,kids) in shapes {
+        for (i,id,name,hidden,kind,kids) in shapes {
             let on=self.selected==Some(i)||self.extra_sel.contains(&i);
             let label:AnyElement=match &self.ext.selpane.renaming {
-                Some((r,f)) if *r==i=>div().flex_1().min_w_0().h(px(24.)).px(px(4.)).border_1().border_color(accent).rounded(px(3.)).bg(fluent::surface()).child(f.clone()).into_any_element(),
+                Some((r,f)) if *r==id=>div().flex_1().min_w_0().h(px(24.)).px(px(4.)).border_1().border_color(accent).rounded(px(3.)).bg(fluent::surface()).child(f.clone()).into_any_element(),
                 _=>div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().when(hidden,|d|d.text_color(fluent::text_secondary()).line_through())
                     .child(if kind==Kind::Group {format!("{name}{}",crate::localized_format!("（{} 项）"," ({} items)",kids))} else {name.clone()}).into_any_element(),
             };
@@ -111,7 +114,7 @@ impl SlidesView {
                 .on_click(cx.listener(move |v,e:&ClickEvent,w,cx| {if e.click_count()>=2 {v.start_rename(i,w,cx);} else {v.selpane_pick(i,e.modifiers().platform,w,cx);}}))
                 .on_drag(Row(i,name.clone().into()),|row,_,_,cx|cx.new(|_|row.clone()))
                 .drag_over::<Row>(move |s,_,_,_|s.border_t_2().border_color(accent))
-                .on_drop(cx.listener(move |v,r:&Row,_,cx|v.move_shape_to(r.0,i,cx)));
+                .on_drop(cx.listener(move |v,r:&Row,w,cx|v.move_shape_to(r.0,i,w,cx)));
             list=list.child(row);
         }
         div().id("slide-selpane").debug_selector(||"slide-selpane".into()).w(px(260.)).flex_none().h_full().flex().flex_col().bg(fluent::surface()).border_l_1().border_color(fluent::divider())
@@ -121,8 +124,8 @@ impl SlidesView {
             .child(div().px(px(6.)).py(px(4.)).flex().flex_wrap().gap(px(2.)).border_b_1().border_color(fluent::divider())
                 .child(button("slide-selpane-show-all",tr("全部显示","Show all"),"eye").on_click(cx.listener(|v,_,w,cx|v.set_all_hidden(false,w,cx))))
                 .child(button("slide-selpane-hide-all",tr("全部隐藏","Hide all"),"dismiss").on_click(cx.listener(|v,_,w,cx|v.set_all_hidden(true,w,cx))))
-                .child(button("slide-selpane-up",tr("上移一层","Bring forward"),"arrow_up").on_click(cx.listener(|v,_,_,cx|v.arrange("forward",cx))))
-                .child(button("slide-selpane-down",tr("下移一层","Send backward"),"arrow_down").on_click(cx.listener(|v,_,_,cx|v.arrange("backward",cx)))))
+                .child(button("slide-selpane-up",tr("上移一层","Bring forward"),"arrow_up").on_click(cx.listener(|v,_,w,cx|v.arrange("forward",w,cx))))
+                .child(button("slide-selpane-down",tr("下移一层","Send backward"),"arrow_down").on_click(cx.listener(|v,_,w,cx|v.arrange("backward",w,cx)))))
             .child(list)
             .child(div().px(px(12.)).py(px(6.)).text_size(px(11.)).text_color(fluent::text_secondary()).child(tr("双击重命名，拖动调整叠放次序。","Double-click to rename; drag to reorder.")))
             .into_any_element()
@@ -134,6 +137,91 @@ mod tests {
     use super::super::SlidesView;
     use gpui::{Modifiers,TestAppContext,VisualTestContext};
     use pureoffice_slides::{Presentation,Shape};
+
+    /// A deck as read from a file: a group whose children have coordinates of
+    /// their own, one of them a group too, and other things in its XML.
+    fn grouped()->Presentation {
+        use pureoffice_slides::Kind;
+        let shape=|id:u32,name:&str,x:i64|Shape::new(id,name,"rect",(x,2000,1000,1000));
+        let mut inner=Shape::new(30,"Inner","rect",(7000,2000,3000,1000));inner.kind=Kind::Group;inner.children=vec![shape(31,"I1",7000),shape(32,"I2",8000),shape(33,"I3",9000)];
+        let mut group=Shape::new(20,"Outer","rect",(1000,2000,9000,1000));group.kind=Kind::Group;group.children=vec![shape(21,"A",1000),shape(22,"B",3000),shape(23,"C",5000),inner];
+        let mut p=Presentation::new();p.slides[0].shapes=vec![shape(10,"Below",0),group];p.slides[0].dirty=true;
+        let mut pkg=pureoffice_opc::Package::read(&p.save().unwrap()).unwrap();let part=p.slides[0].part.clone();
+        let xml=pkg.text(&part).unwrap().replace(r#"<a:chOff x="1000" y="2000"/><a:chExt cx="9000" cy="1000"/>"#,r#"<a:chOff x="0" y="0"/><a:chExt cx="18000" cy="4000"/>"#);
+        let end=xml.rfind("</p:grpSp>").unwrap();let xml=format!("{}<!--kept--><p:extLst><p:ext uri=\"{{X}}\"/></p:extLst>{}",&xml[..end],&xml[end..]);
+        assert!(xml.contains("cx=\"18000\""));pkg.put(&part,xml,None);
+        Presentation::open(&pkg.write()).unwrap()
+    }
+    type Row=(u32,i64,i64,i64);
+    fn rows(shapes:&[Shape])->Vec<(Row,Vec<Row>)> {let row=|s:&Shape|(s.id,s.x,s.w,s.h);shapes.iter().map(|s|(row(s),s.children.iter().map(row).collect())).collect()}
+
+    /// 组合 from a file: its children in another order, fewer, grouped and
+    /// ungrouped, saved and read back as they were on screen.
+    #[gpui::test]
+    fn changes_inside_a_group_from_a_file_are_saved(cx:&mut TestAppContext) {
+        let (view,cx)=cx.add_window_view(|window,cx|SlidesView::build(grouped(),None,"Group".into(),window,cx));
+        view.update_in(cx,|v,w,cx| {
+            let ids=|v:&SlidesView|v.active_shapes().iter().map(|s|s.id).collect::<Vec<_>>();
+            // Each step on screen is what a saved copy has, and undo takes it back.
+            let same=|v:&SlidesView,what:&str| {
+                let mut p=v.pres.clone();let bytes=p.save().unwrap_or_else(|e|panic!("{what}: {e}"));let back=Presentation::open(&bytes).unwrap();
+                assert_eq!(rows(&back.slides[0].shapes),rows(&v.pres.slides[0].shapes),"{what}");
+                let at=v.pres.slides[0].shapes[1].children.iter().position(|s|s.id==30);
+                if let Some(i)=at {assert_eq!(rows(&back.slides[0].shapes[1].children)[i],rows(&v.pres.slides[0].shapes[1].children)[i],"{what}");}
+                let xml=p.pkg.text(&p.slides[0].part).unwrap();assert!(xml.contains("<!--kept--><p:extLst>"),"{what}: {xml}");
+                // Saving again keeps it.
+                p.slides[0].shapes[0].x+=1;p.slides[0].shapes[0].dirty=true;p.slides[0].dirty=true;
+                assert_eq!(rows(&Presentation::open(&p.save().unwrap()).unwrap().slides[0].shapes)[1],rows(&v.pres.slides[0].shapes)[1],"{what}, saved twice");
+            };
+            let start=rows(&v.pres.slides[0].shapes);
+            v.group_stack=vec![1];v.selected=Some(0);
+            v.move_shape_to(0,2,w,cx);assert_eq!((ids(v),v.selected),(vec![22,23,21,30],Some(2)));same(v,"dragged");
+            v.arrange("front",w,cx);assert_eq!((ids(v),v.selected),(vec![22,23,30,21],Some(3)));same(v,"to the front");
+            v.selected=Some(0);v.delete_shape(cx);assert_eq!(ids(v),vec![23,30,21]);same(v,"deleted");
+            // In the group inside it.
+            v.group_stack=vec![1,1];v.selected=Some(2);v.arrange("back",w,cx);assert_eq!(ids(v),vec![33,31,32]);same(v,"in the inner group");
+            v.group_stack=vec![1];v.selected=Some(0);v.extra_sel=[2].into();v.group_selected(cx);
+            assert_eq!(ids(v).len(),2);assert_eq!(v.active_shapes()[0].children.iter().map(|s|s.id).collect::<Vec<_>>(),vec![23,21]);same(v,"grouped");
+            v.selected=Some(1);v.extra_sel.clear();v.ungroup_selected(cx);assert_eq!(ids(v)[1..],[33,31,32]);same(v,"ungrouped");
+            for _ in 0..6 {v.undo(cx);}
+            assert_eq!(rows(&v.pres.slides[0].shapes),start);assert!(v.undo.is_empty());
+        });
+    }
+
+    /// A group the file has something of that can't be kept: said so, unchanged.
+    #[gpui::test]
+    fn a_group_that_cant_be_kept_refuses_a_new_order(cx:&mut TestAppContext) {
+        let mut p=grouped();let part=p.slides[0].part.clone();
+        let xml=p.pkg.text(&part).unwrap().replacen(r#" id="22""#,r#" id="21""#,1);p.pkg.put(&part,xml,None);
+        let p=Presentation::open(&p.pkg.write()).unwrap();
+        let (view,cx)=cx.add_window_view(|window,cx|SlidesView::build(p,None,"Group".into(),window,cx));
+        view.update_in(cx,|v,w,cx| {
+            let before=rows(&v.pres.slides[0].shapes);v.group_stack=vec![1];v.selected=Some(0);
+            v.move_shape_to(0,2,w,cx);v.arrange("front",w,cx);v.delete_shape(cx);
+            assert_eq!((rows(&v.pres.slides[0].shapes),v.selected,v.undo.len()),(before,Some(0),0));
+            assert!(v.note.as_ref().is_some_and(|n|n.contains("没有改动")||n.contains("nothing was changed")),"{:?}",v.note);
+            assert!(v.pres.clone().save().is_ok());
+        });
+    }
+
+    /// A cell being edited is written to its own table before the order changes.
+    #[gpui::test]
+    fn a_cell_draft_stays_with_its_table_when_the_order_changes(cx:&mut TestAppContext) {
+        for arrange in [false,true] {
+            let mut p=Presentation::new();
+            p.slides[0].shapes=vec![Shape::new_table(5,(0,0,1828800,914400),2,2,0x4472C4),Shape::new_table(6,(0,1828800,1828800,914400),2,2,0x4472C4)];
+            let (view,cx)=cx.add_window_view(|window,cx|SlidesView::build(p,None,"Cells".into(),window,cx));
+            view.update_in(cx,|v,w,cx| {
+                v.begin_table_cell(0,0,0,w,cx);v.field.update(cx,|f,cx|f.set_text("草稿",cx));
+                if arrange {v.arrange("forward",w,cx);} else {v.move_shape_to(0,1,w,cx);}
+                v.end_edit(w,cx);
+                let cells=v.pres.slides[0].shapes.iter().map(|s|(s.id,s.table[0][0].plain())).collect::<Vec<_>>();
+                assert_eq!(cells,vec![(6,String::new()),(5,"草稿".into())]);assert_eq!((v.selected,v.editing),(Some(1),false));
+                v.undo(cx);v.undo(cx);
+                assert_eq!(v.pres.slides[0].shapes.iter().map(|s|(s.id,s.table[0][0].plain())).collect::<Vec<_>>(),vec![(5,String::new()),(6,String::new())]);
+            });
+        }
+    }
 
     #[gpui::test]
     fn selection_pane_selects_renames_hides_and_reorders(cx:&mut TestAppContext) {
@@ -157,7 +245,7 @@ mod tests {
             v.selpane_pick(2,false,w,cx);assert_eq!(v.selected,None,"hidden objects can't be picked");
             v.rename_shape(1,"  圆形  ",cx);assert_eq!(v.pres.slides[0].shapes[1].name,"圆形");
             v.selected=Some(0);v.extra_sel.clear();
-            v.move_shape_to(0,2,cx);
+            v.move_shape_to(0,2,w,cx);
             assert_eq!(v.pres.slides[0].shapes.iter().map(|s|s.id).collect::<Vec<_>>(),vec![6,7,5]);assert_eq!(v.selected,Some(2),"the selection follows the object");
             let saved=Presentation::open(&v.pres.clone().save().unwrap()).unwrap();
             assert_eq!(saved.slides[0].shapes.iter().map(|s|(s.id,s.name.as_str(),s.hidden)).collect::<Vec<_>>(),vec![(6,"圆形",false),(7,"Front",true),(5,"Back",false)]);
@@ -172,7 +260,7 @@ mod tests {
         let row=cx.debug_bounds("slide-selpane-row-1").expect("row");
         cx.simulate_event(gpui::MouseDownEvent {position:row.center(),button:gpui::MouseButton::Left,modifiers:Modifiers::none(),click_count:2,first_mouse:false});
         cx.simulate_event(gpui::MouseUpEvent {position:row.center(),button:gpui::MouseButton::Left,modifiers:Modifiers::none(),click_count:2});
-        view.read_with(cx,|v,_|assert!(v.ext.selpane.renaming.as_ref().is_some_and(|r|r.0==1)));
+        view.read_with(cx,|v,_|assert!(v.ext.selpane.renaming.as_ref().is_some_and(|r|r.0==6)));
         let _:&mut VisualTestContext=cx;
     }
 }

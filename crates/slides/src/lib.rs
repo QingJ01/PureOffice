@@ -502,6 +502,31 @@ impl Shape {
         let mut next=self.clone();normalize(&mut next,false)?;*self=next;Ok(())
     }
 
+    /// Changes which children a group has or their order. One read from a file
+    /// gets a place for each in its XML, everything else in it kept; one that
+    /// can't be kept whole refuses and stays as it was.
+    pub fn edit_children(&mut self,f:impl FnOnce(&mut Vec<Shape>)->Result<(),String>)->Result<(),String> {
+        let mut next=self.clone();
+        // In slide coordinates, as the children are: they may go to another group.
+        next.invalidate_group_xml()?;
+        f(&mut next.children)?;
+        if !next.raw.is_empty() {
+            let root=parse(&next.raw).ok_or("Cannot preserve malformed imported group XML")?;
+            let old:Vec<_>=root.kids.iter().filter(|e|GROUP_CHILDREN.contains(&e.local())).map(|e|e.span).collect();
+            let at=old.first().map(|s|s.0).or_else(||root.el("grpSpPr").map(|e|e.span.1)).ok_or("Cannot preserve empty imported group properties")?;
+            let mut raw=next.raw[..at].to_string();
+            for child in &next.children {raw.push_str(&shape_xml(child));}
+            let mut pos=at;
+            for (a,b) in old {raw.push_str(&next.raw[pos..a]);pos=b;}
+            raw.push_str(&next.raw[pos..]);
+            next.raw=raw;group_children_xml(&next)?;
+        }
+        *self=next;Ok(())
+    }
+
+    /// Brings the XML of the groups in this shape in step with changes inside.
+    pub fn settle_groups(&mut self)->Result<(),String> {propagate_group_dirty(self).map(|_|())}
+
     pub fn picture_crop(&self)->Option<[f32;4]> {
         let root=parse(&self.raw)?;let rect=root.find("srcRect")?;
         let mut crop=[0.;4];
@@ -2744,10 +2769,13 @@ fn sppr_xml(s: &Shape) -> String {
     format!("<p:spPr>{}{geom}{fill}{ln}{eff}</p:spPr>", if s.frame_inherited() { String::new() } else { xfrm_xml(s) })
 }
 
+/// The objects a `grpSp` can hold.
+const GROUP_CHILDREN:[&str;7]=["sp","grpSp","graphicFrame","pic","cxnSp","AlternateContent","contentPart"];
+
 fn group_children_xml(s:&Shape)->Result<String,String>{
     let root=parse(&s.raw).filter(|e|e.local()=="grpSp").ok_or_else(||"Cannot preserve imported group wrapper".to_string())?;
     let mut slots=Vec::new();let mut ids=HashSet::new();
-    for child in &root.kids{if matches!(child.local(),"sp"|"grpSp"|"graphicFrame"|"pic"|"cxnSp"|"AlternateContent"|"contentPart"){
+    for child in &root.kids{if GROUP_CHILDREN.contains(&child.local()){
         let id=child.find("cNvPr").and_then(|e|e.int("id")).and_then(|id|u32::try_from(id).ok()).ok_or_else(||"Cannot preserve imported group child identity".to_string())?;
         if !ids.insert(id){return Err("Cannot preserve duplicate imported group child IDs".into());}slots.push((id,child.span));
     }}

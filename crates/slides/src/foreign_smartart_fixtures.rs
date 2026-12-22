@@ -457,3 +457,18 @@ fn optional_external_poi_default_snake_executes_identically_with_missing_or_pois
 fn optional_external_libreoffice_linear_rule_reports_geometry_or_exact_unsupported_layout(){
     let Ok(path)=std::env::var("PUREOFFICE_LO_SMARTART")else{return;};let bytes=std::fs::read(path).unwrap();let p=Presentation::open(&bytes).unwrap();let source=diagram(&p,0).clone();match p.execute_foreign_layout_copy(0,&source){Err(error)=>{println!("LibreOffice hProcess3 unsupported: {error}; no geometry pass (cached shapes were not used)");assert!(!error.is_empty());},Ok(copy)=>{let shape=copy.children.iter().find(|shape|shape.name.to_ascii_lowercase().contains("background")).expect("hProcess3 execution omitted its background arrow");let width=(shape.w as f64/360.).round()as i64;let height=(shape.h as f64/360.).round()as i64;let left=(shape.x-source.x) as f64/360.;println!("LibreOffice hProcess3 background arrow: width={width} height={height} left_delta={left}");assert!(width>17500);assert!(left.abs()<=1.);assert!(height<=10092);}}
 }
+
+/// 组合 read from a file takes its children in another order, fewer, or new
+/// ones between them, saved and read back; one that can't be kept stays as it was.
+#[test]
+fn imported_group_children_change_order_and_number_and_round_trip(){
+    let child=|id:u32,x:i64|Shape::new(id,"Child","rect",(x,200,100,100));
+    let mut p=Presentation::new();let mut group=Shape::new(900,"Group","rect",(100,200,2000,3000));group.kind=Kind::Group;group.children=vec![child(901,100),child(902,300),child(903,500)];p.slides[0].shapes.push(group);p.slides[0].dirty=true;
+    let mut p=Presentation::open(&p.save().unwrap()).unwrap();let at=p.slides[0].shapes.iter().position(|s|s.id==900).unwrap();
+    let ids=|p:&Presentation|p.slides[0].shapes[at].children.iter().map(|s|(s.id,s.x)).collect::<Vec<_>>();
+    p.slides[0].shapes[at].edit_children(|v|{v.swap(0,2);v.insert(1,child(904,700));v.pop();Ok(())}).unwrap();p.slides[0].dirty=true;
+    for _ in 0..2{let want=vec![(903,500),(904,700),(902,300)];assert_eq!(ids(&p),want);p=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(ids(&p),want);p.slides[0].dirty=true;}
+    let group=&mut p.slides[0].shapes[at];let before=format!("{group:?}");
+    assert!(group.edit_children(|v|{v.clear();Err("no".into())}).is_err());assert!(group.edit_children(|v|{let twice=v[0].clone();v.push(twice);Ok(())}).unwrap_err().contains("duplicate"));
+    assert_eq!(format!("{group:?}"),before);
+}

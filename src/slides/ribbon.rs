@@ -154,7 +154,7 @@ fn shapes() -> Items<SlidesView> {
 }
 
 fn arrange() -> Items<SlidesView> {
-    let a = |zh, en, icon, to: &'static str| Item::new(zh, en, Some(icon), move |v: &mut SlidesView, _, cx| v.arrange(to, cx));
+    let a = |zh, en, icon, to: &'static str| Item::new(zh, en, Some(icon), move |v: &mut SlidesView, w, cx| v.arrange(to, w, cx));
     fixed(vec![
         a("置于顶层", "Bring to front", "position_to_front", "front"),
         a("上移一层", "Bring forward", "position_forward", "forward"),
@@ -231,7 +231,7 @@ fn font_group() -> crate::ribbon::Group<SlidesView> {
 fn drawing_group() -> crate::ribbon::Group<SlidesView> {
     group("绘图", "Drawing", "shapes", vec![
         Ctl::Menu { cmd: C::new("sl-shapes", "形状", "Shapes", "shapes", |v, _, cx| v.insert_shape("rect", false, cx)), items: shapes(), big: true },
-        Ctl::Menu { cmd: C::new("sl-arrange", "排列", "Arrange", "position_to_front", |v, _, cx| v.arrange("front", cx)).enabled(has_sel), items: arrange(), big: true },
+        Ctl::Menu { cmd: C::new("sl-arrange", "排列", "Arrange", "position_to_front", |v, w, cx| v.arrange("front", w, cx)).enabled(has_sel), items: arrange(), big: true },
         Ctl::Row(vec![
             Ctl::Col(vec![
                 Ctl::Row(vec![
@@ -408,8 +408,8 @@ pub fn ribbon() -> Ribbon<SlidesView> {
         ]),
         group("排列", "Arrange", "position_to_front", vec![
             Ctl::Col(vec![
-                Ctl::Small(C::new("sl-front", "置于顶层", "Bring to front", "position_to_front", |v, _, cx| v.arrange("front", cx)).enabled(has_sel)),
-                Ctl::Small(C::new("sl-back", "置于底层", "Send to back", "position_to_back", |v, _, cx| v.arrange("back", cx)).enabled(has_sel)),
+                Ctl::Small(C::new("sl-front", "置于顶层", "Bring to front", "position_to_front", |v, w, cx| v.arrange("front", w, cx)).enabled(has_sel)),
+                Ctl::Small(C::new("sl-back", "置于底层", "Send to back", "position_to_back", |v, w, cx| v.arrange("back", w, cx)).enabled(has_sel)),
                 Ctl::Small(C::new("sl-selpane", "选择窗格", "Selection Pane", "select_all_on", |v, _, cx| v.toggle_selpane(cx)).on(|v| v.selpane_on())),
             ]),
             Ctl::Menu { cmd: C::new("sl-align2", "对齐", "Align", "align_left", |v, _, cx| v.align_shape("center", cx)).enabled(has_sel), items: aligns(), big: true },

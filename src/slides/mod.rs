@@ -319,7 +319,6 @@ impl SlidesView {
         if ixs.len() < 2 {
             return;
         }
-        self.checkpoint();
         let shapes = self.active_shapes();
         let min_x = ixs.iter().map(|&i| shapes[i].x).min().unwrap_or(0);
         let min_y = ixs.iter().map(|&i| shapes[i].y).min().unwrap_or(0);
@@ -328,55 +327,49 @@ impl SlidesView {
         let id = self.next_shape_id();
         let mut g = Shape::new(id, &format!("组合 {id}"), "rect", (min_x, min_y, max_x - min_x, max_y - min_y));
         g.kind = Kind::Group;
-        g.children = ixs.iter().map(|&i| shapes[i].clone()).collect();
         let at = *ixs.iter().min().unwrap();
-        let mut sorted = ixs.clone();
-        sorted.sort_unstable_by(|a, b| b.cmp(a));
-        if let Some(v) = self.active_vec_mut() {
+        let done = self.restack(|v| {
+            g.children = ixs.iter().map(|&i| v[i].clone()).collect();
+            let mut sorted = ixs.clone();
+            sorted.sort_unstable_by(|a, b| b.cmp(a));
             for i in sorted {
                 v.remove(i);
             }
             v.insert(at, g);
-        }
+        }, cx);
+        if !done { return; }
         self.set_sel(vec![at]);
         self.changed(cx);
     }
 
     /// 取消组合 (⇧⌘G): replaces every selected group with its children.
     pub fn ungroup_selected(&mut self, cx: &mut Context<Self>) {
+        if self.editing { return; }
         if !self.pres.slides[self.current].animations.editable() {self.note=Some("只读时间树：不能取消组合 / Read-only timing: cannot ungroup targets".into());cx.notify();return;}
         let ixs = self.sel_ixs();
         let groups: Vec<usize> = ixs
             .iter()
             .copied()
-            .filter(|&i| self.active_shape(i).is_some_and(|s| s.kind == Kind::Group && s.diagram_parts.is_none()))
+            .filter(|&i| self.active_shape(i).is_some_and(|s| s.kind == Kind::Group && s.diagram_parts.is_none() && !s.children.is_empty()))
             .collect();
         if groups.is_empty() {
             return;
         }
-        self.checkpoint();
-        let mut first_at = usize::MAX;
         let mut added: Vec<usize> = vec![];
-        let mut offset = 0i64;
-        for i in groups {
-            let at = i as i64 + offset;
-            let Some(v) = self.active_vec_mut() else { continue };
-            let Some(g) = v.get(at as usize).cloned() else { continue };
-            let kids = g.children;
-            if kids.is_empty() {
-                continue;
+        let done = self.restack(|v| {
+            let mut offset = 0;
+            for i in groups {
+                let at = i + offset;
+                let kids = v.remove(at).children;
+                offset += kids.len() - 1;
+                for (k, mut c) in kids.into_iter().enumerate() {
+                    c.dirty = true;
+                    v.insert(at + k, c);
+                    added.push(at + k);
+                }
             }
-            first_at = first_at.min(at as usize);
-            v.remove(at as usize);
-            let n = kids.len() as i64;
-            for (k, mut c) in kids.into_iter().enumerate() {
-                c.dirty = true;
-                v.insert((at + k as i64) as usize, c);
-                added.push((at + k as i64) as usize);
-            }
-            offset += n - 1;
-        }
-        if !added.is_empty() {
+        }, cx);
+        if done {
             self.set_sel(added);
             self.changed(cx);
         }
@@ -480,18 +473,51 @@ impl SlidesView {
         list
     }
 
+    /// The shapes of the slide or master itself, whichever group is open.
+    fn root_vec_mut(&mut self) -> Option<&mut Vec<Shape>> {
+        if let Some(part) = self.active_master_part().map(str::to_string) {
+            if !self.pres.master_part_editable(&part) { return None; }
+            self.pres.master_shapes_mut(&part)
+        } else {
+            Some(&mut self.pres.slides.get_mut(self.current)?.shapes)
+        }
+    }
+
     fn active_vec_mut(&mut self) -> Option<&mut Vec<Shape>> {
         let stack = self.group_stack.clone();
-        let mut v = if let Some(part) = self.active_master_part().map(str::to_string) {
-            if !self.pres.master_part_editable(&part) { return None; }
-            self.pres.master_shapes_mut(&part)?
-        } else {
-            &mut self.pres.slides.get_mut(self.current)?.shapes
-        };
+        let mut v = self.root_vec_mut()?;
         for g in stack {
             v = &mut v.get_mut(g)?.children;
         }
         Some(v)
+    }
+
+    /// Takes objects out of the slide (or the opened group), or changes their
+    /// order, as an undo step. A group from a file that can't be written back
+    /// that way says so instead, and nothing changes.
+    fn restack(&mut self, f: impl FnOnce(&mut Vec<Shape>), cx: &mut Context<Self>) -> bool {
+        if self.finish_col_drag() { self.changed(cx); }
+        self.finish_curve_drag();
+        let stack = self.group_stack.clone();
+        let Some(mut list) = self.root_vec_mut().map(|v| v.clone()) else { return false };
+        let done = match stack.split_first() {
+            None => { f(&mut list); Ok(()) }
+            Some((&top, path)) => {
+                let Some(shape) = list.get_mut(top) else { return false };
+                let mut group = Some(&mut *shape);
+                for &i in path { group = group.and_then(|g| g.children.get_mut(i)); }
+                let Some(group) = group else { return false };
+                group.edit_children(|v| { f(v); Ok(()) }).and_then(|_| shape.settle_groups())
+            }
+        };
+        if let Err(e) = done {
+            self.note = Some(crate::localized_format!("无法完整保留此组合的原有内容，没有改动：{}", "This group can't be kept intact, so nothing was changed: {}", e).into());
+            cx.notify();
+            return false;
+        }
+        self.checkpoint();
+        if let Some(v) = self.root_vec_mut() { *v = list; }
+        true
     }
 
     fn active_shape(&self, i: usize) -> Option<&Shape> {
@@ -997,15 +1023,13 @@ impl SlidesView {
         if ixs.is_empty() {
             return;
         }
-        self.checkpoint();
         ixs.sort_unstable_by(|a, b| b.cmp(a));
-        if let Some(v) = self.active_vec_mut() {
-            for i in ixs {
-                if i < v.len() {
-                    v.remove(i);
-                }
+        let done = self.restack(|v| for i in ixs {
+            if i < v.len() {
+                v.remove(i);
             }
-        }
+        }, cx);
+        if !done { return; }
         self.clear_sel();
         self.changed(cx);
     }
@@ -1103,7 +1127,7 @@ impl SlidesView {
 
     /// 排列: move the selection in the z-order. `to`: front / forward /
     /// backward / back.
-    pub fn arrange(&mut self, to: &str, cx: &mut Context<Self>) {
+    pub fn arrange(&mut self, to: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(i) = self.selected else { return };
         let n = self.active_shapes().len();
         if n == 0 { return; }
@@ -1113,17 +1137,7 @@ impl SlidesView {
             "backward" => i.saturating_sub(1),
             _ => 0,
         };
-        if j == i {
-            return;
-        }
-        self.checkpoint();
-        let Some(v) = self.active_vec_mut() else { return };
-        if i >= v.len() { return; }
-        let sh = v.remove(i);
-        v.insert(j, sh);
-        self.clear_curve_mode();
-        self.selected = Some(j);
-        self.changed(cx);
+        self.move_shape_to(i, j, window, cx);
     }
 
     /// 对齐 against the slide (one object, as PowerPoint does).
