@@ -63,8 +63,8 @@ impl SheetView {
             Guard::FormatCols => wb.sheet_allows(sheet, "formatColumns"),
             Guard::InsertRows => wb.sheet_allows(sheet, "insertRows"),
             Guard::InsertCols => wb.sheet_allows(sheet, "insertColumns"),
-            Guard::DeleteRows => wb.sheet_allows(sheet, "deleteRows") && wb.range_editable(sheet, wb.selection()),
-            Guard::DeleteCols => wb.sheet_allows(sheet, "deleteColumns") && wb.range_editable(sheet, wb.selection()),
+            Guard::DeleteRows => { let (r1, _, r2, _) = wb.selection(); wb.can_delete(sheet, true, r1, r2) }
+            Guard::DeleteCols => { let (_, c1, _, c2) = wb.selection(); wb.can_delete(sheet, false, c1, c2) }
             Guard::Sort => wb.sheet_allows(sheet, "sort") && wb.range_editable(sheet, wb.selection()),
             Guard::Filter => wb.sheet_allows(sheet, "autoFilter"),
             Guard::Objects => wb.sheet_allows(sheet, "objects"),
@@ -313,6 +313,29 @@ mod tests {
             // Toggle from the Review tab.
             v.toggle_cell_lock(cx);
             assert!(!v.wb.cell_lock(0, 2, 2).locked);
+        });
+    }
+
+    #[gpui::test]
+    fn deleting_a_row_or_column_spares_the_locked_cells_in_it(cx: &mut TestAppContext) {
+        let mut wb = Workbook::new("del");
+        wb.fill(0, &[vec!["open".into(), "locked".into()], vec!["locked".into(), "locked".into()], vec!["open".into(), "open".into()]]).unwrap();
+        let open = CellLock { locked: false, hidden: false };
+        wb.set_cell_lock(0, (1, 1, 1, 1), open);
+        wb.set_cell_lock(0, (3, 1, 3, 16_384), open);
+        // Protected, but deleting rows and columns allowed.
+        let mut protected = pureoffice_sheet::protection::SheetProtection::new("").protected;
+        for (i, o) in pureoffice_sheet::protection::OPTIONS.iter().enumerate() { if o.0.starts_with("delete") { protected[i] = false; } }
+        wb.protect_sheet(0, "", protected);
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "del".into(), window, cx));
+        view.update(cx, |v, cx| {
+            v.select((1, 1), (1, 1), cx);
+            v.delete_rows(cx); v.delete_cols(cx);
+            assert_eq!((cell(v, 1, 1), cell(v, 1, 2), cell(v, 2, 1)), ("open".into(), "locked".into(), "locked".into()));
+            assert!(v.note.take().is_some());
+            v.select((3, 1), (3, 1), cx);
+            v.delete_rows(cx);
+            assert_eq!((cell(v, 3, 1), cell(v, 2, 2)), (String::new(), "locked".into()));
         });
     }
 

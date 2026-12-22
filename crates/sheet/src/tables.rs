@@ -244,6 +244,25 @@ fn unique(name: &str, taken: &[String]) -> String {
     out
 }
 
+/// `C2:C4` in a totals formula → `C2:C7`: column `n`'s data rows, resized.
+fn swap_rows(f: &str, n: &str, old: (i32, i32), new: (i32, i32)) -> String {
+    let joins = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || "$_.!:".contains(c));
+    let mut f = f.to_string();
+    for (a, b) in [("", ""), ("", "$"), ("$", ""), ("$", "$")] {
+        let r = |(s, e): (i32, i32)| format!("{a}{n}{b}{s}:{a}{n}{b}{e}");
+        let (was, now) = (r(old), r(new));
+        let (mut out, mut at) = (String::new(), 0);
+        for (i, _) in f.match_indices(&was) {
+            let end = i + was.len();
+            out += &f[at..i];
+            out += if joins(f[..i].chars().next_back()) || joins(f[end..].chars().next()) { &was } else { &now };
+            at = end;
+        }
+        f = out + &f[at..];
+    }
+    f
+}
+
 fn overlaps(a: Rect, b: Rect) -> bool { a.0.max(b.0) <= a.2.min(b.2) && a.1.max(b.1) <= a.3.min(b.3) }
 
 impl Workbook {
@@ -264,7 +283,7 @@ impl Workbook {
             let base = if text.trim().is_empty() { format!("Column{}", i + 1) } else { text };
             let name = unique(&base, &taken);
             taken.push(name.clone());
-            if let Some(col) = t.columns.get_mut(i) { col.name = name; } else { t.columns.push(TableColumn { id: i as u32 + 1, name, ..Default::default() }); }
+            if let Some(col) = t.columns.get_mut(i) { col.name = name; } else { let id = t.columns.iter().map(|c| c.id).max().unwrap_or(0) + 1; t.columns.push(TableColumn { id, name, ..Default::default() }); }
         }
         t.columns.truncate((t.range.3 - t.range.1 + 1) as usize);
     }
@@ -391,25 +410,65 @@ impl Workbook {
         Ok(())
     }
 
-    /// 调整表格大小: same header row, at least one data row, no overlap.
+    /// 调整表格大小: same header row, at least one data row, no overlap. `range`
+    /// takes in the 汇总行, which moves to its last row; data already there
+    /// stays: rows that leave go below the totals, rows that join above them.
     pub fn resize_table(&mut self, i: usize, range: Rect) -> Result<(), String> {
         let t = self.x.tables.get(i).ok_or("no table")?;
-        if range.0 != t.range.0 || range.2 <= range.0 || range.3 < range.1 { return Err("标题行必须保持不变，且至少有一行数据 / Keep the header row and at least one data row".into()) }
+        if range.0 != t.range.0 || range.2 <= range.0 + t.totals as i32 || range.3 < range.1 { return Err("标题行必须保持不变，且至少有一行数据 / Keep the header row and at least one data row".into()) }
         if self.x.tables.iter().enumerate().any(|(j, o)| j != i && o.sheet == t.sheet && overlaps(o.range, range)) { return Err("表不能与其他表重叠 / Tables can't overlap".into()) }
         let sheet = self.sheet_names().iter().position(|n| *n == t.sheet).ok_or("no sheet")? as u32;
-        let mut t = t.clone();
-        let old_c1 = t.range.1;
+        let (moves, grows) = (t.totals && range.2 != t.range.2, range.2 > t.range.2);
+        let mut range = range;
+        if moves {
+            let filled = |wb: &Self, r: i32| (range.1..=range.3).any(|c| !wb.model.get_cell_content(sheet, r, c).unwrap_or_default().is_empty());
+            let at = range.2 + (grows && filled(self, range.2)) as i32;
+            if filled(self, at) { self.insert_rows_at(sheet, at, 1)?; }
+            range.2 = at;
+        }
+        let mut t = self.x.tables[i].clone();
+        let (_, old_c1, from, old_c2) = t.range;
+        let data = t.data_rows();
         // Rows the filter hid: those that leave the table must not stay hidden.
-        let filtered = t.filter.as_ref().filter(|f| !f.cols.is_empty()).map(|_| t.data_rows());
+        let filtered = t.filter.as_ref().filter(|f| !f.cols.is_empty()).map(|_| data);
+        // Columns keep their id, totals and filter by their place in the sheet.
+        let mut next = t.columns.iter().map(|c| c.id).max().unwrap_or(0);
+        let mut taken: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
+        t.columns = (range.1..=range.3).map(|c| usize::try_from(c - old_c1).ok().and_then(|k| t.columns.get(k)).cloned().unwrap_or_else(|| {
+            next += 1;
+            taken.push(unique(&format!("Column{next}"), &taken));
+            TableColumn { id: next, name: taken[taken.len() - 1].clone(), ..Default::default() }
+        })).collect();
         t.range = range;
-        if old_c1 != range.1 { t.columns.clear(); }
         let fr = t.filter_range();
-        if let Some(f) = &mut t.filter { f.range = fr; if old_c1 != range.1 { f.cols.clear(); } f.cols.retain(|c| (c.col() as i32) <= range.3 - range.1); }
+        if let Some(f) = &mut t.filter { f.range = fr; shift_filter_cols(f, 0, old_c1 - range.1); f.cols.retain(|c| (c.col() as i32) <= range.3 - range.1); }
         self.sync_names(&mut t);
+        // The totals of the columns that stay, over the new rows.
+        let (k1, k2) = (old_c1.max(range.1), old_c2.min(range.3));
+        let mut totals = vec![];
+        if moves && k1 <= k2 {
+            for c in k1..=k2 {
+                let mut v = self.model.get_cell_content(sheet, from, c)?;
+                if v.starts_with('=') { for n in (old_c1..=old_c2).map(column_name) { v = swap_rows(&v, &n, data, t.data_rows()); } }
+                totals.push((c, v, self.model.get_cell_style(sheet, from, c)?));
+            }
+            self.model.range_clear_contents(&calc::expressions::types::Area { sheet, row: from, column: k1, width: k2 - k1 + 1, height: 1 })?;
+        }
         let name = t.name.clone();
         self.x.tables[i] = t;
         self.drop_orphan_slicers();
         self.sync_calc_tables(&[]);
+        if !totals.is_empty() {
+            for (c, v, _) in totals.iter().filter(|x| !x.1.is_empty()) { self.model.set_user_input(sheet, range.2, *c, v)?; }
+            // on_paste_styles works on the selection; put it back after.
+            let (keep_sheet, (_, ar, ac), keep) = (self.model.get_selected_sheet(), self.model.get_selected_cell(), self.selection());
+            self.model.set_selected_sheet(sheet)?;
+            self.select((range.2, k1), (range.2, k2));
+            let pasted = self.model.on_paste_styles(&[totals.into_iter().map(|x| x.2).collect()]);
+            self.model.set_selected_sheet(keep_sheet)?;
+            self.select((ar, ac), (if ar == keep.0 { keep.2 } else { keep.0 }, if ac == keep.1 { keep.3 } else { keep.1 }));
+            pasted?;
+        }
         if let Some((a, b)) = filtered {
             if b >= a { self.model.set_rows_hidden(sheet, a, b, false)?; }
             let prev = self.filter_table.replace(name);
@@ -417,6 +476,7 @@ impl Workbook {
             self.filter_table = prev;
             r?;
         }
+        if moves { self.auto_evaluate(); }
         Ok(())
     }
 
@@ -656,6 +716,65 @@ mod tests {
         wb.model.set_rows_hidden(0, 4, 4, true).unwrap();
         wb.resize_table(i, (1, 1, 3, 1)).unwrap();
         assert_eq!(hidden(&wb), [4]);
+    }
+
+    #[test]
+    fn resizing_moves_the_totals_row_and_keeps_the_data() {
+        let mut wb = data();
+        let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "表", "列").unwrap();
+        wb.set_table_flag(i, TableFlag::Totals, true, "汇总").unwrap();
+        wb.model.update_range_style(&calc::expressions::types::Area { sheet: 0, row: 5, column: 3, width: 1, height: 1 }, "num_fmt", "0.00").unwrap();
+        wb.model.set_user_input(0, 1, 6, "=SUM($C$3:$C$4)").unwrap();
+        wb.model.evaluate();
+        let row = |wb: &Workbook, r: i32| (1..=3).map(|c| wb.model.get_formatted_cell_value(0, r, c).unwrap()).collect::<Vec<_>>().join(",");
+        let cell = |wb: &Workbook, r: i32, c: i32| wb.model.get_cell_content(0, r, c).unwrap();
+        // Shrunk to one data row: the totals move up, the rows that leave go below them.
+        assert!(wb.resize_table(i, (1, 1, 2, 3)).is_err(), "no data row left");
+        wb.resize_table(i, (1, 1, 3, 3)).unwrap();
+        assert_eq!((wb.x.tables[i].range, wb.x.tables[i].data_rows()), ((1, 1, 3, 3), (2, 2)));
+        assert_eq!([2, 3, 4, 5, 6].map(|r| row(&wb, r)), ["东,甲,10", "汇总,,10.00", "东,乙,20", "西,甲,5", ",,"]);
+        assert_eq!((cell(&wb, 3, 3), cell(&wb, 1, 6)), ("=SUBTOTAL(109,C2:C2)".into(), "=SUM($C$4:$C$5)".into()));
+        // Grown over them again: they join above the totals.
+        wb.resize_table(i, (1, 1, 5, 3)).unwrap();
+        assert_eq!(wb.x.tables[i].range, (1, 1, 6, 3));
+        assert_eq!([3, 4, 5, 6].map(|r| row(&wb, r)), [",,", "东,乙,20", "西,甲,5", "汇总,,35.00"]);
+        assert_eq!(cell(&wb, 6, 3), "=SUBTOTAL(109,C2:C5)");
+        // Over blank rows they take the last one.
+        wb.resize_table(i, (1, 1, 8, 3)).unwrap();
+        assert_eq!((wb.x.tables[i].range, row(&wb, 6), row(&wb, 8)), ((1, 1, 8, 3), ",,".into(), "汇总,,35.00".into()));
+        // Turning them off clears only them.
+        wb.set_table_flag(i, TableFlag::Totals, false, "").unwrap();
+        assert_eq!([2, 4, 5, 8].map(|r| row(&wb, r)), ["东,甲,10", "东,乙,20", "西,甲,5", ",,"]);
+    }
+
+    #[test]
+    fn resizing_the_left_edge_keeps_columns_filters_and_totals() {
+        let mut wb = data();
+        let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "表", "列").unwrap();
+        wb.set_table_flag(i, TableFlag::Totals, true, "汇总").unwrap();
+        let prev = wb.filter_table.replace("表1".into());
+        wb.model.set_selected_cell(2, 1).unwrap();
+        wb.filter_values(2, Some(["乙".to_string()].into_iter().collect())).unwrap();
+        wb.filter_table = prev;
+        let ids: Vec<u32> = wb.x.tables[i].columns.iter().map(|c| c.id).collect();
+        let hidden = |wb: &Workbook| (2..=5).filter(|&r| wb.model.get_model().is_row_hidden(0, r).unwrap()).collect::<Vec<_>>();
+        wb.resize_table(i, (1, 2, 5, 3)).unwrap();
+        let t = &wb.x.tables[i];
+        assert_eq!(t.columns.iter().map(|c| (c.id, c.name.as_str(), c.totals_fn.as_deref())).collect::<Vec<_>>(), [(ids[1], "产品", None), (ids[2], "金额", Some("sum"))]);
+        assert_eq!((t.filter.as_ref().unwrap().cols[0].col(), hidden(&wb)), (0, vec![2, 4]));
+        // Back out to the left: a new column, the others as they were.
+        wb.resize_table(i, (1, 1, 5, 3)).unwrap();
+        let t = &wb.x.tables[i];
+        assert_eq!(t.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["地区", "产品", "金额"]);
+        assert!(t.columns[0].id > ids[2] && t.columns[2].totals_fn.is_some());
+        assert_eq!((t.filter.as_ref().unwrap().cols[0].col(), hidden(&wb)), (1, vec![2, 4]));
+    }
+
+    #[test]
+    fn totals_formulas_follow_the_data_rows() {
+        let swap = |f: &str| swap_rows(f, "C", (2, 4), (2, 7));
+        assert_eq!(swap("=SUM(C2:C4)/$C$2:$C$4+C$2:C$4"), "=SUM(C2:C7)/$C$2:$C$7+C$2:C$7");
+        for f in ["=AC2:C4", "=C2:C40", "=Sheet2!C2:C4", "=SUM(C2:C3)", "=SUBTOTAL(109,Table1[金额])"] { assert_eq!(swap(f), f); }
     }
 
     #[test]

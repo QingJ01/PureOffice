@@ -209,6 +209,12 @@ impl Workbook {
         match self.sheet_ext(sheet) { Some(s) if s.protection.is_some() => s.all_unlocked(rect), _ => true }
     }
 
+    /// Whether rows (else columns) `a..=b` may be deleted: they go whole, so
+    /// every cell in them must be unlocked, not only the selected ones.
+    pub fn can_delete(&self, sheet: u32, rows: bool, a: i32, b: i32) -> bool {
+        self.sheet_allows(sheet, if rows { "deleteRows" } else { "deleteColumns" }) && self.range_editable(sheet, if rows { (a, 1, b, COLS) } else { (1, a, ROWS, b) })
+    }
+
     /// 隐藏: the formula bar shows nothing for this cell.
     pub fn formula_hidden(&self, sheet: u32, row: i32, col: i32) -> bool {
         self.sheet_ext(sheet).is_some_and(|s| s.protection.is_some() && s.lock_at(row, col).hidden)
@@ -686,5 +692,23 @@ mod tests {
         // Relocking part of a range wins over the earlier unlock.
         w.set_cell_lock(0, (6, 1, 6, 1), CellLock::default());
         assert!(!w.range_editable(0, (5, 1, 7, 2)) && w.range_editable(0, (5, 1, 5, 2)));
+    }
+
+    #[test]
+    fn rows_and_columns_are_deleted_only_when_wholly_unlocked() {
+        let mut w = Workbook::new("delete");
+        let unlocked = CellLock { locked: false, hidden: false };
+        w.set_cell_lock(0, (1, 1, 1, 1), unlocked);
+        assert!(w.can_delete(0, true, 1, 1), "nothing is locked on an unprotected sheet");
+        let mut protected = SheetProtection::new("").protected;
+        for (i, o) in OPTIONS.iter().enumerate() { if matches!(o.0, "deleteRows" | "deleteColumns") { protected[i] = false; } }
+        w.protect_sheet(0, "", protected);
+        assert!(w.range_editable(0, (1, 1, 1, 1)) && !w.can_delete(0, true, 1, 1) && !w.can_delete(0, false, 1, 1));
+        w.set_cell_lock(0, (2, 1, 3, COLS), unlocked);
+        w.set_cell_lock(0, (1, 4, ROWS, 4), unlocked);
+        assert!(w.can_delete(0, true, 2, 3) && !w.can_delete(0, true, 1, 2));
+        assert!(w.can_delete(0, false, 4, 4) && !w.can_delete(0, false, 4, 5));
+        w.protect_sheet(0, "", SheetProtection::new("").protected);
+        assert!(!w.can_delete(0, true, 2, 3), "the option is off");
     }
 }

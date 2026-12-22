@@ -129,6 +129,8 @@ impl SlidesView {
         self.end_edit(window, cx);if self.editing { return; }
         self.checkpoint();
         if !find::replace(&mut self.pres, &hit, &with) { self.undo.pop(); return; }
+        // The notes field still holds the old text, and writes it back when typed in.
+        if hit.place == Place::Notes { self.notes_for = None; }
         self.changed(cx);
         let q = self.find_query(cx);
         let Some(f) = self.ext.find.as_mut() else { return };
@@ -150,7 +152,7 @@ impl SlidesView {
         self.end_edit(window, cx);if self.editing { return; }
         self.checkpoint();
         let n = find::replace_all(&mut self.pres, &q, &with, opts);
-        if n == 0 { self.undo.pop(); } else { self.changed(cx); }
+        if n == 0 { self.undo.pop(); } else { if opts.notes { self.notes_for = None; } self.changed(cx); }
         if let Some(f) = self.ext.find.as_mut() { f.at = None; f.status = Some(crate::localized_format!("已替换 {} 处", "Replaced {}", n).into()); }
         self.find_refresh(cx);
     }
@@ -209,7 +211,7 @@ impl SlidesView {
 #[cfg(test)]
 mod tests {
     use super::super::SlidesView;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Focusable as _, Modifiers, TestAppContext, VisualTestContext};
     use pureoffice_slides::{Para, Presentation, Run, Shape, TextBody};
 
     fn deck() -> Presentation {
@@ -259,6 +261,35 @@ mod tests {
         view.update_in(cx, |v, w, cx| v.open_find(false, w, cx));
         cx.simulate_keystrokes("escape");
         view.update(cx, |v, _| assert!(v.ext.find.is_none()));
+    }
+
+    #[gpui::test]
+    fn replacing_in_notes_refreshes_the_notes_field(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        let mut p = deck();
+        p.slides[1].notes = "beta one, beta two, beta three".into();
+        let (view, cx) = cx.add_window_view(|window, cx| SlidesView::build(p, None, "Notes".into(), window, cx));
+        cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
+        view.update_in(cx, |v, w, cx| {
+            v.current = 1;v.pres.slides[1].shapes.clear();v.open_find(true, w, cx);
+            let f = v.ext.find.as_ref().unwrap();let (query, with) = (f.query.clone(), f.with.clone());
+            query.update(cx, |f, cx| f.set_text("beta", cx));with.update(cx, |f, cx| f.set_text("delta", cx));
+            v.find_toggle(2, cx);
+        });
+        draw(cx);
+        let field = |v: &SlidesView, cx: &gpui::App| v.notes.read(cx).text.clone();
+        view.update(cx, |v, cx| assert_eq!(field(v, cx), "beta one, beta two, beta three"));
+        // 替换 one, then 全部替换 the rest: the field follows both.
+        view.update_in(cx, |v, w, cx| { let i = v.ext.find.as_ref().unwrap().hits.iter().position(|h| h.slide == 1).unwrap(); v.show_hit(i, w, cx); v.find_replace(w, cx); });
+        draw(cx);
+        view.update(cx, |v, cx| { assert_eq!(v.current, 1); assert_eq!(field(v, cx), "delta one, beta two, beta three"); });
+        view.update_in(cx, |v, w, cx| v.find_replace_all(w, cx));
+        draw(cx);
+        view.update(cx, |v, cx| assert_eq!(field(v, cx), "delta one, delta two, delta three"));
+        // Typing in the notes keeps the replacements.
+        view.update_in(cx, |v, w, cx| w.focus(&v.notes.focus_handle(cx)));
+        cx.simulate_input("!");
+        view.update(cx, |v, _| { let n = &v.pres.slides[1].notes; assert!(n.contains('!') && !n.contains("beta") && n.matches("delta").count() == 3, "{n}"); });
     }
 
     #[gpui::test]
