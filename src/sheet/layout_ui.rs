@@ -97,6 +97,14 @@ impl SheetView {
                 cx.notify();
             })).into_any_element()
         }));
+        // The file's own first / even pages print theirs, not what is typed here.
+        let hf = self.wb.header_footer(self.sheet());
+        let apart = match (hf.first.is_some(), hf.even.is_some()) {
+            (true, true) => Some(tr("首页和偶数页使用文件里另设的页眉页脚，这里的内容只用于其余奇数页。", "The first page and even pages use their own header and footer from the file; these apply to the other odd pages.")),
+            (true, false) => Some(tr("首页使用文件里另设的页眉页脚，这里的内容用于其余各页。", "The first page uses its own header and footer from the file; these apply to the other pages.")),
+            (false, true) => Some(tr("偶数页使用文件里另设的页眉页脚，这里的内容只用于奇数页。", "Even pages use their own header and footer from the file; these apply to odd pages.")),
+            _ => None,
+        };
         div().flex().flex_col().gap(px(10.))
             .child(crate::fd::section(tr("打印区域", "Print area")))
             .child(row("打印区域", "Print area", &d.area))
@@ -107,6 +115,7 @@ impl SheetView {
             .child(crate::fd::section(tr("页眉", "Header"))).child(sections(0))
             .child(crate::fd::section(tr("页脚", "Footer"))).child(sections(3))
             .child(crate::fd::field(tr("插入到当前位置", "Insert into the focused box"), codes))
+            .children(apart.map(crate::fd::hint))
             .children(d.error.clone().map(crate::fd::error))
             .into_any_element()
     }

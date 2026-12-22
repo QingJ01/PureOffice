@@ -189,7 +189,7 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
             // 样式: define / apply / delete.
             let id = *rng.pick(&["S1", "S2", "Normal", "Heading1"]);
             match rng.below(3) {
-                0 => { c.define_style(crate::model::StyleDef { id: id.into(), name: id.into(), based_on: rng.chance(50).then(|| (*rng.pick(&["Normal", "S1", "S2"])).to_string()), size: rng.chance(50).then(|| 8. + rng.below(20) as f32), bold: rng.chance(50).then(|| rng.chance(50)), space_before: rng.chance(50).then(|| rng.below(30) as f32), ..Default::default() }); "define_style".into() }
+                0 => { c.define_style(crate::model::StyleDef { id: id.into(), name: id.into(), based_on: rng.chance(50).then(|| (*rng.pick(&["Normal", "Heading1", "Heading2", "S1", "S2"])).to_string()), size: rng.chance(50).then(|| 8. + rng.below(20) as f32), bold: rng.chance(50).then(|| rng.chance(50)), space_before: rng.chance(50).then(|| rng.below(30) as f32), ..Default::default() }); "define_style".into() }
                 1 => { let b = any(rng); c.apply_style(&[b], id); "apply_style".into() }
                 _ => { c.delete_style(id); "delete_style".into() }
             }

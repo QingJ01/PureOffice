@@ -61,7 +61,8 @@ pub(crate) fn drawing_items(d: &Drawing, x: f32, y: f32, w: f32, h: f32, s: f32)
 pub(crate) fn header_footer_items(hf: &pureoffice_sheet::printing::HeaderFooter, cx: &pureoffice_sheet::printing::HfContext, (pw, ph): (f32, f32), left: f32, right: f32, head: f32, foot: f32) -> Vec<Item> {
     let mut out = vec![];
     let w = (pw - left - right).max(1.);
-    for (sections, y) in [(&hf.header, head), (&hf.footer, ph - foot - 12.)] {
+    let (header, footer) = hf.on_page(cx.page);
+    for (sections, y) in [(header, head), (footer, ph - foot - 12.)] {
         for (text, align) in sections.iter().zip([PdfAlign::Left, PdfAlign::Center, PdfAlign::Right]) {
             let text = pureoffice_sheet::printing::render_section(text, cx);
             if text.is_empty() { continue }
@@ -125,6 +126,17 @@ pub(crate) mod tests {
         assert!(second.contains(&"第 2 页 / 共 3 页".to_string()) && second.contains(&"Sheet1 报表".to_string()));
         let pdf = pureoffice_pdf::Pdf::open(pureoffice_core::pdf::render(&doc).unwrap()).unwrap();
         assert!(pdf.text(2).contains("第 3 页 / 共 3 页"));
+        // A file whose first and even pages have their own; the even footer is blank.
+        let mut pkg = pureoffice_opc::Package::read(&w.save(pureoffice_opc::FileKind::Xlsx).unwrap()).unwrap();
+        let xml = pkg.text("xl/worksheets/sheet1.xml").unwrap();
+        let (a, b) = (xml.find("<headerFooter>").unwrap(), xml.find("</headerFooter>").unwrap());
+        let xml = format!("{}<headerFooter differentFirst=\"1\" differentOddEven=\"1\">{}<evenHeader>&amp;C偶数页</evenHeader><firstHeader>&amp;C封面</firstHeader><firstFooter>&amp;R首页脚</firstFooter>{}", &xml[..a], &xml[a + "<headerFooter>".len()..b], &xml[b..]);
+        pkg.put("xl/worksheets/sheet1.xml", xml, None);
+        let own = Workbook::open(&pkg.write(), pureoffice_opc::FileKind::Xlsx, "report").unwrap();
+        let doc = crate::export_pdf::sheet_doc(&own);
+        let marks = ["封面", "首页脚", "偶数页", "Sheet1 报表", "第 1 页 / 共 3 页", "第 2 页 / 共 3 页", "第 3 页 / 共 3 页"];
+        let found: Vec<Vec<String>> = doc.pages.iter().map(|p| text(&p.items).into_iter().filter(|t| marks.contains(&t.as_str())).collect()).collect();
+        assert_eq!(found, [vec!["封面", "首页脚"], vec!["偶数页"], vec!["Sheet1 报表", "第 3 页 / 共 3 页"]]);
         // The area's blank rows print too.
         w.set_print_area(0, Some((1, 1, 200, 2))).unwrap();
         let doc = crate::export_pdf::sheet_doc(&w);

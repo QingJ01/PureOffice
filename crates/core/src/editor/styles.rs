@@ -78,6 +78,18 @@ pub fn resolve(styles: &[StyleDef], def: &StyleDef) -> StyleDef {
     chain.into_iter().rev().fold(StyleDef::default(), |acc, d| over(acc, &d))
 }
 
+/// The heading level of a paragraph a style can be on (0 = 正文).
+fn level_in(b: &Block) -> Option<u8> {
+    match b.kind { BlockKind::Text => Some(0), BlockKind::Heading { level, .. } => Some(level), _ => None }
+}
+
+/// Make `b` a heading of `level` (0 = 正文). A fold goes with the heading it
+/// hid the section of, as in `Core::turn_into`.
+fn set_level(b: &mut Block, level: u8, seq_auto: bool) {
+    if matches!(b.kind, BlockKind::Heading { .. }) != (level > 0) { b.folded = false; }
+    b.kind = if level == 0 { BlockKind::Text } else { BlockKind::Heading { level, seq_auto } };
+}
+
 /// Write `new` onto `b`. `old` is what the paragraph had from its previous
 /// style; `force` (applying a style) sets every property `new` defines,
 /// otherwise (a style edit) only properties still equal to `old` change.
@@ -143,6 +155,31 @@ impl Core {
         }).unwrap_or(0)
     }
 
+    /// What `users` have from their styles right now: their properties and
+    /// heading level, to tell later what was set by hand.
+    fn from_styles(&self, users: &[BlockId]) -> Vec<(BlockId, StyleDef, u8)> {
+        users.iter().filter_map(|id| {
+            let style = self.style_of(self.block(*id)?)?;
+            Some((*id, self.resolved(&style), self.style_def(&style).map_or(0, |d| self.level_of(&d))))
+        }).collect()
+    }
+
+    /// Bring paragraphs up to date with their styles after those changed. A
+    /// paragraph still at the level its style gave follows it to the new one
+    /// (基于 went from 标题 1 to 标题 2 or 正文); one moved off it stays.
+    fn follow_styles(&mut self, before: Vec<(BlockId, StyleDef, u8)>) {
+        for (id, old, was) in before {
+            let Some(style) = self.block(id).and_then(|b| self.style_of(b)) else { continue };
+            let (new, level) = (self.resolved(&style), self.style_def(&style).map_or(0, |d| self.level_of(&d)));
+            let Some(b) = self.block_mut(id) else { continue };
+            if level != was && level_in(b) == Some(was) {
+                let seq_auto = matches!(b.kind, BlockKind::Heading { seq_auto: true, .. });
+                set_level(b, level, seq_auto);
+            }
+            materialize(b, &new, &old, false);
+        }
+    }
+
     /// Whether text in `def` is bold / italic, all told: what it says itself,
     /// what it is based on says, else a heading's own weight.
     pub fn style_look(&self, def: &StyleDef) -> (bool, bool) {
@@ -198,16 +235,11 @@ impl Core {
             if p == def.id { return false; }
             probe = self.doc.styles.iter().find(|s| s.id == p).and_then(|s| s.based_on.clone());
         }
-        let users = self.users_of(&def.id);
-        let before: Vec<(BlockId, StyleDef)> = users.iter().filter_map(|id| self.block(*id).and_then(|b| self.style_of(b)).map(|s| (*id, self.resolved(&s)))).collect();
+        let before = self.from_styles(&self.users_of(&def.id));
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         match self.doc.styles.iter_mut().find(|s| s.id == def.id) { Some(s) => *s = def, None => self.doc.styles.push(def) }
-        for (id, old) in before {
-            let Some(style) = self.block(id).and_then(|b| self.style_of(b)) else { continue };
-            let new = self.resolved(&style);
-            if let Some(b) = self.block_mut(id) { materialize(b, &new, &old, false); }
-        }
+        self.follow_styles(before);
         true
     }
 
@@ -218,18 +250,15 @@ impl Core {
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Formatting); return false; }
         if self.guard_pending_moves() { return false; }
         let Some(gone) = self.doc.styles.iter().find(|s| s.id == id).cloned() else { return false };
-        let users = self.users_of(id);
-        let before: Vec<(BlockId, StyleDef)> = users.iter().filter_map(|b| self.block(*b).and_then(|blk| self.style_of(blk)).map(|s| (*b, self.resolved(&s)))).collect();
+        let before = self.from_styles(&self.users_of(id));
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         self.doc.styles.retain(|s| s.id != id);
         for s in &mut self.doc.styles { if s.based_on.as_deref() == Some(id) { s.based_on = gone.based_on.clone(); } }
-        for (bid, old) in before {
-            if let Some(b) = self.block_mut(bid) && b.ext.as_ref().is_some_and(|e| e.style.as_deref() == Some(id)) { b.ext_mut(|e| e.style = None); }
-            let Some(style) = self.block(bid).and_then(|b| self.style_of(b)) else { continue };
-            let new = self.resolved(&style);
-            if let Some(b) = self.block_mut(bid) { materialize(b, &new, &old, false); }
+        for (bid, ..) in &before {
+            if let Some(b) = self.block_mut(*bid) && b.ext.as_ref().is_some_and(|e| e.style.as_deref() == Some(id)) { b.ext_mut(|e| e.style = None); }
         }
+        self.follow_styles(before);
         true
     }
 
@@ -249,7 +278,7 @@ impl Core {
         let custom = builtin_level(id).is_none();
         for (bid, old) in targets.into_iter().zip(olds) {
             let Some(b) = self.block_mut(bid) else { continue };
-            b.kind = if level == 0 { BlockKind::Text } else { BlockKind::Heading { level, seq_auto: false } };
+            set_level(b, level, false);
             b.ext_mut(|e| e.style = custom.then(|| id.to_string()));
             materialize(b, &new, &old, true);
         }
@@ -339,6 +368,45 @@ mod tests {
         // Tracking refuses.
         c.doc.tracking.enabled = true;
         assert!(!c.apply_style(&ids, "Body3"));
+    }
+
+    /// 基于 changed: the style's paragraphs (and those of styles based on it)
+    /// become headings of the new level, or 正文; one moved off the level its
+    /// style gave keeps its own.
+    #[test]
+    fn a_new_base_moves_the_styles_paragraphs_to_its_heading_level() {
+        let mut c = core(&["章", "节", "手动", "列表", "正文"]);
+        let ids: Vec<BlockId> = c.doc.blocks.iter().map(|b| b.id).collect();
+        let levels = |c: &Core| ids[..4].iter().map(|id| level_in(c.block(*id).unwrap())).collect::<Vec<_>>();
+        let on = |base: &str| StyleDef { id: "Chapter".into(), name: "章".into(), based_on: Some(base.into()), size: Some(20.), ..Default::default() };
+        assert!(c.define_style(on("Heading1")));
+        assert!(c.define_style(StyleDef { id: "Part".into(), name: "节".into(), based_on: Some("Chapter".into()), ..Default::default() }));
+        assert!(c.apply_style(&[ids[0], ids[2], ids[3]], "Chapter") && c.apply_style(&ids[1..2], "Part"));
+        c.turn_into(&ids[2..3], BlockKind::Heading { level: 3, seq_auto: false });
+        c.turn_into(&ids[3..4], BlockKind::Bullet);
+        c.block_mut(ids[0]).unwrap().kind = BlockKind::Heading { level: 1, seq_auto: true };
+        c.block_mut(ids[0]).unwrap().folded = true;
+        assert_eq!(levels(&c), [Some(1), Some(1), Some(3), None]);
+        assert!(c.define_style(on("Heading2")));
+        assert_eq!(levels(&c), [Some(2), Some(2), Some(3), None]);
+        assert!(matches!(c.block(ids[0]).unwrap(), Block { kind: BlockKind::Heading { seq_auto: true, .. }, folded: true, .. }), "numbering and fold stay");
+        // What another paragraph gets from the style now is the same.
+        assert!(c.apply_style(&ids[4..], "Chapter"));
+        assert_eq!(level_in(c.block(ids[4]).unwrap()), Some(2));
+        assert!(c.define_style(StyleDef { bold: Some(false), ..on("Normal") }));
+        assert_eq!(levels(&c), [Some(0), Some(0), Some(3), None]);
+        assert!(!c.block(ids[0]).unwrap().folded, "正文 hides no section");
+        assert!(c.block(ids[0]).unwrap().text.spans().all(|(_, m)| !m.bold && m.ext.is_none() && m.size == Some(20.)));
+        // Back to a heading, now one that is not bold.
+        assert!(c.define_style(StyleDef { bold: Some(false), ..on("Heading3") }));
+        assert_eq!(levels(&c), [Some(3), Some(3), Some(3), None]);
+        assert!(c.block(ids[1]).unwrap().text.spans().all(|(_, m)| m.regular()));
+        c.undo(); c.undo();
+        assert_eq!(levels(&c), [Some(2), Some(2), Some(3), None]);
+        // An edit that leaves 基于 alone leaves the levels alone, and so does deleting.
+        assert!(c.define_style(StyleDef { size: Some(30.), ..on("Heading2") }) && c.delete_style("Chapter"));
+        assert_eq!(levels(&c), [Some(2), Some(2), Some(3), None]);
+        assert_eq!(c.block(ids[1]).unwrap().ext().style.as_deref(), Some("Part"));
     }
 
     /// A heading is bold of itself: a style that is not bold makes its runs

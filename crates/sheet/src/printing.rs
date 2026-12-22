@@ -23,9 +23,23 @@ pub struct HeaderFooter {
     /// carried verbatim when the odd header/footer are rewritten.
     pub(crate) attrs: String,
     pub(crate) extra: String,
+    /// What the first page / even pages print instead (header, footer), when
+    /// the file sets them apart (`differentFirst`, `differentOddEven`); one
+    /// it leaves out is blank there.
+    pub first: Option<Sections>,
+    pub even: Option<Sections>,
 }
 
+/// The three sections of a header and of a footer.
+pub type Sections = ([String; 3], [String; 3]);
+
 impl HeaderFooter {
+    /// The header and footer of the sheet's `page`th page (from 1).
+    pub fn on_page(&self, page: usize) -> (&[String; 3], &[String; 3]) {
+        let own = match page { 1 if self.first.is_some() => &self.first, p if p % 2 == 0 => &self.even, _ => &None };
+        own.as_ref().map_or((&self.header, &self.footer), |(h, f)| (h, f))
+    }
+
     pub fn is_empty(&self) -> bool { self.header.iter().chain(&self.footer).all(|s| s.is_empty()) && self.extra.is_empty() }
 }
 
@@ -166,6 +180,9 @@ pub(crate) fn read_sheet(xml: &str, ext: &mut crate::ext::SheetExt) {
         let text = |n: &str| hf.child(n).map(|c| c.texts()).unwrap_or_default();
         ext.hf.header = split_sections(&text("oddHeader"));
         ext.hf.footer = split_sections(&text("oddFooter"));
+        let apart = |flag: &str, header: &str, footer: &str| hf.attr(flag).is_some_and(|v| v == "1" || v == "true").then(|| (split_sections(&text(header)), split_sections(&text(footer))));
+        ext.hf.first = apart("differentFirst", "firstHeader", "firstFooter");
+        ext.hf.even = apart("differentOddEven", "evenHeader", "evenFooter");
         let tag = &xml[hf.span.0..hf.span.1];
         let open_end = tag.find('>').unwrap_or(0);
         let open = &tag[..open_end];
@@ -511,8 +528,27 @@ mod tests {
         assert_eq!(w.header_footer(0).header[1], "Title");
         let mut f = w.header_footer(0).footer; f[2] = "&P".into();
         w.set_header_footer(0, w.header_footer(0).header, f);
+        assert_eq!((w.header_footer(0).on_page(1).0[0].as_str(), w.header_footer(0).on_page(2).1[2].as_str()), ("Cover", "&P"));
         let xml = Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap().text(part).unwrap();
         assert!(xml.contains("<headerFooter differentFirst=\"1\"><oddHeader>&amp;CTitle</oddHeader><oddFooter>&amp;R&amp;P</oddFooter><firstHeader>&amp;LCover</firstHeader></headerFooter>"), "{xml}");
+    }
+
+    /// The first page and even pages have their own header and footer when the
+    /// file says so, blank ones included.
+    #[test]
+    fn first_and_even_pages_have_their_own_header_and_footer() {
+        let read = |xml: &str| { let mut e = crate::ext::SheetExt::default(); read_sheet(&format!("<worksheet>{xml}</worksheet>"), &mut e); e.hf };
+        let mid = |hf: &HeaderFooter| (1..=4).map(|p| { let (h, f) = hf.on_page(p); format!("{}|{}", h[1], f[1]) }).collect::<Vec<_>>();
+        let all = "<oddHeader>&amp;Codd</oddHeader><oddFooter>&amp;Cof</oddFooter><evenHeader>&amp;Ceven</evenHeader><evenFooter>&amp;Cef</evenFooter><firstHeader>&amp;Cfirst</firstHeader><firstFooter>&amp;Cff</firstFooter>";
+        for (attrs, want) in [
+            ("", ["odd|of", "odd|of", "odd|of", "odd|of"]),
+            ("differentFirst=\"0\" differentOddEven=\"false\"", ["odd|of", "odd|of", "odd|of", "odd|of"]),
+            ("differentFirst=\"1\"", ["first|ff", "odd|of", "odd|of", "odd|of"]),
+            ("differentOddEven=\"true\"", ["odd|of", "even|ef", "odd|of", "even|ef"]),
+            ("differentFirst=\"1\" differentOddEven=\"1\"", ["first|ff", "even|ef", "odd|of", "even|ef"]),
+        ] { assert_eq!(mid(&read(&format!("<headerFooter {attrs}>{all}</headerFooter>"))), want, "{attrs}"); }
+        let blank = read("<headerFooter differentFirst=\"1\" differentOddEven=\"1\"><oddHeader>&amp;Codd</oddHeader><evenFooter>&amp;Cef</evenFooter></headerFooter>");
+        assert_eq!(mid(&blank), ["|", "|ef", "odd|", "|ef"]);
     }
 
     #[test]
