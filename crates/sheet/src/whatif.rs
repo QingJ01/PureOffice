@@ -29,6 +29,11 @@ fn wildcard(p: &str, s: &str) -> bool {
 }
 
 /// One condition of a criteria cell against a value.
+/// What typing gives back `v` as a value: text keeps its quote.
+fn typed(v: &CellValue) -> String {
+    match v { CellValue::Number(n) => n.to_string(), CellValue::Boolean(b) => if *b { "TRUE".into() } else { "FALSE".into() }, CellValue::String(s) if !s.is_empty() => format!("'{s}"), _ => String::new() }
+}
+
 fn matches(crit: &str, num: Option<f64>, text: &str) -> bool {
     let crit = crit.trim();
     if crit.is_empty() { return true }
@@ -207,7 +212,11 @@ impl Workbook {
     pub(crate) fn fill_data_table(&mut self, sheet: u32, dt: &DataTable) -> Result<(), String> {
         let (r1, c1, r2, c2) = dt.range;
         let inputs: Vec<(i32, i32)> = [dt.row_input, dt.col_input].into_iter().flatten().collect();
-        let saved: Vec<String> = inputs.iter().map(|&(r, c)| self.model.get_cell_content(sheet, r, c).unwrap_or_default()).collect();
+        let saved: Vec<String> = inputs.iter().map(|&(r, c)| self.raw_input(sheet, r, c)).collect();
+        // The input values as they are now: a formula among them goes in as its
+        // value (=A1+1 written into A1 would be circular).
+        let value = |wb: &Self, r: i32, c: i32| typed(&wb.model.get_model().get_cell_value_by_index(sheet, r, c).unwrap_or(CellValue::None));
+        let heads: std::collections::HashMap<(i32, i32), String> = (c1..=c2).map(|c| (r1 - 1, c)).chain((r1..=r2).map(|r| (r, c1 - 1))).map(|(r, c)| ((r, c), value(self, r, c))).collect();
         let mut out = vec![];
         for r in r1..=r2 {
             for c in c1..=c2 {
@@ -218,15 +227,16 @@ impl Workbook {
                     (None, Some(ci)) => (vec![(ci, (r, c1 - 1))], (r1 - 1, c)),
                     _ => unreachable!(),
                 };
-                for (cell, from) in sets { let v = self.model.get_cell_content(sheet, from.0, from.1).unwrap_or_default(); self.model.set_user_input(sheet, cell.0, cell.1, &v)?; }
+                for (cell, from) in sets { self.model.set_user_input(sheet, cell.0, cell.1, heads.get(&from).map_or("", String::as_str))?; }
                 self.model.evaluate();
                 out.push(((r, c), self.model.get_model().get_cell_value_by_index(sheet, formula.0, formula.1).unwrap_or(CellValue::None)));
             }
         }
         for (&(r, c), v) in inputs.iter().zip(&saved) { self.model.set_user_input(sheet, r, c, v)?; }
         for ((r, c), v) in out {
-            let text = match v { CellValue::Number(n) => n.to_string(), CellValue::Boolean(b) => if b { "TRUE".into() } else { "FALSE".into() }, CellValue::String(s) => s, CellValue::None => String::new() };
-            if self.model.get_cell_content(sheet, r, c).unwrap_or_default() != text { self.model.set_user_input(sheet, r, c, &text)?; }
+            // Results are values: text stays text ("001", "=1+1").
+            let same = self.model.get_model().get_cell_value_by_index(sheet, r, c).is_ok_and(|now| now == v) && !self.model.get_cell_content(sheet, r, c).unwrap_or_default().starts_with('=');
+            if !same { self.model.set_user_input(sheet, r, c, &typed(&v))?; }
         }
         self.model.evaluate();
         Ok(())
@@ -397,6 +407,24 @@ mod tests {
         assert!(wb.goal_seek(0, (3, 2), 0., (3, 1)).is_err());
         assert_eq!(wb.model.get_cell_content(0, 3, 1).unwrap(), "0");
         assert_eq!(wb.number_at(0, 3, 2), Some(-1.));
+    }
+
+    #[test]
+    fn data_tables_take_input_values_and_keep_text_results() {
+        let mut wb = Workbook::new("dt");
+        // A1 = 10; B3 = A1*3; the input column holds a formula on A1 (A4 = A1+1).
+        rows(&mut wb, &[&["10"], &[], &["", "=A1*3", "=TEXT(A1,\"000\")", "=\"=\"&A1"], &["=A1+1", "", "", ""]]);
+        wb.model.evaluate();
+        wb.create_data_table(0, (3, 1, 4, 4), None, Some((1, 1))).unwrap();
+        let value = |wb: &Workbook, c| wb.model.get_model().get_cell_value_by_index(0, 4, c).unwrap();
+        assert_eq!(value(&wb, 2), CellValue::Number(33.), "the input's value (11), not its formula");
+        assert_eq!(value(&wb, 3), CellValue::String("011".into()));
+        assert_eq!(value(&wb, 4), CellValue::String("=11".into()));
+        assert!(!wb.model.get_cell_content(0, 4, 4).unwrap().starts_with("=1"));
+        assert_eq!(wb.model.get_cell_content(0, 1, 1).unwrap(), "10", "the input comes back");
+        // Refreshing again leaves the text results alone.
+        wb.refresh_data_tables().unwrap();
+        assert_eq!(value(&wb, 3), CellValue::String("011".into()));
     }
 
     #[test]

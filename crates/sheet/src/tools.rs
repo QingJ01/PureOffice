@@ -101,7 +101,7 @@ impl Workbook {
     }
 
     /// What typing reproduces the cell: content, with `'` for quoted text.
-    fn raw_input(&self, sheet: u32, r: i32, c: i32) -> String {
+    pub(crate) fn raw_input(&self, sheet: u32, r: i32, c: i32) -> String {
         let content = self.model.get_cell_content(sheet, r, c).unwrap_or_default();
         let quoted = self.model.get_cell_style(sheet, r, c).is_ok_and(|s| s.quote_prefix);
         if quoted && !content.is_empty() && !content.starts_with('\'') { format!("'{content}") } else { content }
