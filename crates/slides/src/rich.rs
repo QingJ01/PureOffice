@@ -111,8 +111,8 @@ fn put(t: &mut TextBody, range: Range<usize>, text: &str, style: &Run) -> usize 
 /// after them. Copying several carries their paragraph formatting to every
 /// paragraph made of pasted text alone; one that joins text already there
 /// keeps its own. The size, typeface and colour the copy inherited are
-/// written out where this body would give others. A field copied whole stays
-/// one.
+/// written out where this body would give others (the text colours of two
+/// themes count as the same). A field copied whole stays one.
 pub fn paste(t: &mut TextBody, range: Range<usize>, from: &TextBody) -> usize {
     let mut at = replace(t, range, "", &Run::default());
     let (first, o) = locate(t, at);
@@ -126,13 +126,15 @@ pub fn paste(t: &mut TextBody, range: Range<usize>, from: &TextBody) -> usize {
         let size = (p.def_size > 0. && (p.def_size - q.def_size).abs() >= 0.005).then_some(p.def_size);
         let given = q.inherited.clone().unwrap_or_default();
         let font = (!from.font.0.is_empty() && (given.font.is_some() || from.font.0 != t.font.0)).then(|| from.font.0.clone());
+        let own = from.own_color.0 || t.own_color.0 || given.color.is_some();
+        let color = if own && from.color != given.color.unwrap_or(t.color) { Some(from.color) } else { given.color };
         for r in &p.runs {
             if r.text == "\n" { at = replace(t, at..at, "\u{b}", r); continue; }
             let mut r = r.clone();
             r.size = r.size.or(size);
             r.font = r.font.or_else(|| font.clone());
-            // No colour of its own: this body's. An inherited one the new place doesn't give: its own now.
-            if r.color.is_none() && r.link.is_none() { r.color = given.color; }
+            // An inherited colour the new place doesn't give: its own now.
+            if r.color.is_none() && r.link.is_none() { r.color = color; }
             if r.color != given.color && r.scheme.0.as_ref().is_some_and(|s| s.1.is_empty()) { r.scheme = Hint(None); }
             let text = r.text.clone();
             at = put(t, at..at, &text, &r);
@@ -426,6 +428,38 @@ mod tests {
         let mut title = body(&[&[run("T")]]);title.font = Hint("Heading".into());
         let mut t = body(&[&[]]);t.font = Hint("Body".into());paste(&mut t, 0..0, &title);
         assert_eq!(t.paras[0].runs[0].font.as_deref(), Some("Heading"));
+    }
+
+    /// A shape's style colours its text without a word in the runs: the text takes that along.
+    #[test]
+    fn pasted_text_keeps_the_colour_of_its_shapes_style() {
+        let mut p = crate::Presentation::new();let mut s = crate::Shape::new(9, "Box", "rect", (0, 0, 3_000_000, 1_000_000));
+        s.text = Some(body(&[&[run("red")]]));p.slides[0].shapes = vec![s];p.slides[0].dirty = true;
+        let mut pkg = pureoffice_opc::Package::read(&p.save().unwrap()).unwrap();let part = p.slides[0].part.clone();
+        let style = r#"</p:spPr><p:style><a:lnRef idx="0"><a:srgbClr val="000000"/></a:lnRef><a:fillRef idx="0"><a:srgbClr val="000000"/></a:fillRef><a:effectRef idx="0"><a:srgbClr val="000000"/></a:effectRef><a:fontRef idx="minor"><a:srgbClr val="C00000"/></a:fontRef></p:style>"#;
+        let xml = pkg.text(&part).unwrap().replacen("</p:spPr>", style, 1);pkg.put(&part, xml, None);
+        let from = crate::Presentation::open(&pkg.write()).unwrap().slides[0].shapes[0].text.clone().unwrap();
+        assert_eq!((from.color, from.own_color.0, from.paras[0].runs[0].color), (0xC00000, true, None));
+        let color = |t: &mut TextBody, from: &TextBody| { let at = flat(t).len();paste(t, at..at, from);t.paras[0].runs.last().unwrap().color };
+        // Into a plain box, saved and read back.
+        let mut t = body(&[&[run("x ")]]);
+        assert_eq!(color(&mut t, &from), Some(0xC00000));
+        p.slides[0].shapes[0].text = Some(t);p.slides[0].dirty = true;
+        let back = crate::Presentation::open(&p.save().unwrap()).unwrap();
+        assert_eq!(back.slides[0].shapes[0].text.as_ref().unwrap().paras[0].runs.iter().map(|r| r.color).collect::<Vec<_>>(), [None, Some(0xC00000)]);
+        // Into the same kind of shape it goes on following the style.
+        let mut same = from.clone();
+        assert_eq!(color(&mut same, &from), None);
+        // Plain text stays black in it, and in a placeholder of another colour.
+        let plain = body(&[&[run("black")]]);
+        assert_eq!(color(&mut from.clone(), &plain), Some(0));
+        let mut title = body(&[&[]]);title.paras[0].inherited = Some(crate::Inherited { color: Some(0x2244AA), ..Default::default() });
+        assert_eq!((color(&mut title.clone(), &plain), color(&mut title, &from)), (Some(0), Some(0xC00000)));
+        // Between themes plain text takes the new one's; a link its own colour.
+        let mut dark = body(&[&[]]);dark.color = 0xFFFFFF;
+        assert_eq!(color(&mut dark, &plain), None);
+        let mut link = from.clone();link.paras[0].runs[0].link = Some(("rId1".into(), "https://example.com/".into()));
+        assert_eq!(color(&mut body(&[&[]]), &link), None);
     }
 
     #[test]

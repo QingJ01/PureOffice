@@ -75,6 +75,7 @@ impl SheetView {
 
     /// 全部显示 after an in-place 高级筛选.
     pub fn clear_adv_filter(&mut self, cx: &mut Context<Self>) {
+        if !self.settle(cx) { return }
         let sheet = self.sheet();
         if self.wb.clear_advanced_filter(sheet).unwrap_or(false) { self.changed(cx) }
     }

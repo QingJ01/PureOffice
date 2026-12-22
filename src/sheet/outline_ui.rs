@@ -39,7 +39,7 @@ impl SheetView {
 
     /// 组合.
     pub fn group_selection(&mut self, rows: Option<bool>, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Locked, cx) { return }
+        if self.refuse(Guard::Locked, cx) || !self.settle(cx) { return }
         let (rows, a, b) = self.outline_span(rows);
         let r = self.wb.group(self.sheet(), rows, a, b);
         self.outline_note(r, cx);
@@ -47,7 +47,7 @@ impl SheetView {
 
     /// 取消组合.
     pub fn ungroup_selection(&mut self, rows: Option<bool>, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Locked, cx) { return }
+        if self.refuse(Guard::Locked, cx) || !self.settle(cx) { return }
         let (rows, a, b) = self.outline_span(rows);
         let r = self.wb.ungroup(self.sheet(), rows, a, b);
         self.outline_note(r, cx);
@@ -55,7 +55,7 @@ impl SheetView {
 
     /// 显示明细 / 隐藏明细 at the active cell: its row's group, else its column's.
     pub fn outline_detail(&mut self, show: bool, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Locked, cx) { return }
+        if self.refuse(Guard::Locked, cx) || !self.settle(cx) { return }
         let (r, c) = self.cursor();
         let sheet = self.sheet();
         let r = self.wb.show_detail(sheet, true, r, show).or_else(|_| self.wb.show_detail(sheet, false, c, show));
@@ -64,14 +64,14 @@ impl SheetView {
 
     /// A level button: show levels before `level`.
     pub fn outline_level(&mut self, rows: bool, level: u8, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Locked, cx) { return }
+        if self.refuse(Guard::Locked, cx) || !self.settle(cx) { return }
         let r = self.wb.show_outline_level(self.sheet(), rows, level);
         self.outline_note(r, cx);
     }
 
     /// A +/- button.
     pub fn toggle_outline_group(&mut self, rows: bool, g: Group, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Locked, cx) { return }
+        if self.refuse(Guard::Locked, cx) || !self.settle(cx) { return }
         let sheet = self.sheet();
         let folded = self.wb.outline(sheet).is_collapsed(rows, g);
         let r = self.wb.set_group_collapsed(sheet, rows, g, !folded);
@@ -80,7 +80,7 @@ impl SheetView {
 
     /// 清除分级显示.
     pub fn clear_outline(&mut self, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Locked, cx) { return }
+        if self.refuse(Guard::Locked, cx) || !self.settle(cx) { return }
         let r = self.wb.clear_outline(self.sheet());
         self.outline_note(r, cx);
     }

@@ -553,6 +553,13 @@ impl SheetView {
         self.cancel(cx);
     }
 
+    /// Before a command that hides, shows or moves cells: what is being typed
+    /// goes into the cell it was typed in. False while 数据验证 asks about it.
+    fn settle(&mut self, cx: &mut Context<Self>) -> bool {
+        self.commit(cx);
+        !matches!(self.dlg, Some(Dlg::ValidationAlert(_)))
+    }
+
     fn cancel(&mut self, cx: &mut Context<Self>) {
         if self.cancel_chart_drag(cx) { return; }
         self.mode = Mode::Ready;
@@ -898,6 +905,7 @@ impl SheetView {
     }
 
     pub fn clear_filter(&mut self, cx: &mut Context<Self>) {
+        if !self.settle(cx) { return }
         if self.wb.clear_filter().is_ok() {
             self.changed(cx);
         }
@@ -906,7 +914,7 @@ impl SheetView {
     /// 筛选 toggle: add an autoFilter around the cursor's table, or remove
     /// the one the cursor is in.
     pub fn toggle_filter(&mut self, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Filter, cx) { return; }
+        if self.refuse(Guard::Filter, cx) || !self.settle(cx) { return; }
         // Inside a table the button shows / hides the table's own arrows.
         if self.current_table().is_some() { return self.table_flag(pureoffice_sheet::tables::TableFlag::Filter, cx) }
         match self.wb.toggle_filter() {
@@ -920,6 +928,7 @@ impl SheetView {
 
     /// Apply a value checklist to `col` (`None` = show all again).
     pub fn filter_values(&mut self, col: i32, keep: Option<std::collections::HashSet<String>>, cx: &mut Context<Self>) {
+        if !self.settle(cx) { return }
         if self.wb.filter_values(col, keep).is_ok() {
             self.changed(cx);
         }
@@ -948,7 +957,7 @@ impl SheetView {
 
     /// Sort the filter's table by `col` (dropdown rows call this).
     pub fn filter_sort(&mut self, col: i32, desc: bool, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Sort, cx) { return; }
+        if self.refuse(Guard::Sort, cx) || !self.settle(cx) { return; }
         match self.wb.sort_filter_col(col, desc) {
             Ok(()) => self.changed(cx),
             Err(e) if e == pureoffice_sheet::protection::LOCKED => { self.refuse(Guard::Locked, cx); }
@@ -958,6 +967,7 @@ impl SheetView {
 
     /// One of the dynamic filters (`None` clears the column's rule).
     pub fn filter_dynamic(&mut self, col: i32, kind: Option<&str>, cx: &mut Context<Self>) {
+        if !self.settle(cx) { return }
         match self.wb.filter_dynamic(col, kind) {
             Ok(()) => self.changed(cx),
             Err(e) => self.note = Some(e.into()),
@@ -966,6 +976,7 @@ impl SheetView {
 
     /// A color filter on `col`: (by_fill, "#RRGGBB"); `None` clears.
     pub fn filter_color(&mut self, col: i32, cond: Option<(bool, String)>, cx: &mut Context<Self>) {
+        if !self.settle(cx) { return }
         match self.wb.filter_color(col, cond) {
             Ok(()) => self.changed(cx),
             Err(e) => self.note = Some(e.into()),
@@ -1168,7 +1179,7 @@ impl SheetView {
     }
 
     pub fn hide(&mut self, rows: bool, hidden: bool, cx: &mut Context<Self>) {
-        if self.refuse(if rows { Guard::FormatRows } else { Guard::FormatCols }, cx) { return }
+        if self.refuse(if rows { Guard::FormatRows } else { Guard::FormatCols }, cx) || !self.settle(cx) { return }
         let (r1, c1, r2, c2) = self.wb.selection();
         let sheet = self.sheet();
         let res = if rows { self.wb.model.set_rows_hidden(sheet, r1, r2.min(r1 + 100_000), hidden) } else { self.wb.model.set_columns_hidden(sheet, c1, c2, hidden) };
@@ -1263,7 +1274,7 @@ impl SheetView {
     }
 
     pub fn insert_rows(&mut self, cx: &mut Context<Self>) {
-        if self.refuse(Guard::InsertRows, cx) { return; }
+        if self.refuse(Guard::InsertRows, cx) || !self.settle(cx) { return; }
         let (r1, _, r2, _) = self.wb.selection();
         if self.wb.model.insert_rows(self.sheet(), r1, r2 - r1 + 1).is_ok() {
             self.wb.dv_adjust_ranges(self.sheet(), true, r1, r2 - r1 + 1, true);
@@ -1274,7 +1285,7 @@ impl SheetView {
     }
 
     pub fn insert_cols(&mut self, cx: &mut Context<Self>) {
-        if self.refuse(Guard::InsertCols, cx) { return; }
+        if self.refuse(Guard::InsertCols, cx) || !self.settle(cx) { return; }
         let (_, c1, _, c2) = self.wb.selection();
         if self.wb.model.insert_columns(self.sheet(), c1, c2 - c1 + 1).is_ok() {
             self.wb.dv_adjust_ranges(self.sheet(), false, c1, c2 - c1 + 1, true);
@@ -1285,7 +1296,7 @@ impl SheetView {
     }
 
     pub fn delete_rows(&mut self, cx: &mut Context<Self>) {
-        if self.refuse(Guard::DeleteRows, cx) { return; }
+        if self.refuse(Guard::DeleteRows, cx) || !self.settle(cx) { return; }
         let (r1, _, r2, _) = self.wb.selection();
         if self.wb.model.delete_rows(self.sheet(), r1, r2 - r1 + 1).is_ok() {
             self.wb.dv_adjust_ranges(self.sheet(), true, r1, r2 - r1 + 1, false);
@@ -1296,7 +1307,7 @@ impl SheetView {
     }
 
     pub fn delete_cols(&mut self, cx: &mut Context<Self>) {
-        if self.refuse(Guard::DeleteCols, cx) { return; }
+        if self.refuse(Guard::DeleteCols, cx) || !self.settle(cx) { return; }
         let (_, c1, _, c2) = self.wb.selection();
         if self.wb.model.delete_columns(self.sheet(), c1, c2 - c1 + 1).is_ok() {
             self.wb.dv_adjust_ranges(self.sheet(), false, c1, c2 - c1 + 1, false);
@@ -1340,7 +1351,7 @@ impl SheetView {
 
     /// 升序 / 降序 on the selected rows, keyed by the active cell's column.
     pub fn sort(&mut self, desc: bool, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Sort, cx) { return; }
+        if self.refuse(Guard::Sort, cx) || !self.settle(cx) { return; }
         let sheet = self.sheet();
         let (r1, c1, r2, c2) = self.wb.selection();
         let (ur, uc) = self.wb.used(sheet);
@@ -2286,6 +2297,7 @@ impl Render for SheetView {
                         .when(open, |d| d.bg(fluent::accent_soft(Family::Sheet)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |v, _, _, cx| {
+                            if !v.settle(cx) { return }
                             v.filter_menu = if open { None } else { Some(c) };
                             v.wb.filter_table = owner2.clone();
                             cx.notify();

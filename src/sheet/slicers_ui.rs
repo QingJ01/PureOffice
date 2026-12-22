@@ -58,7 +58,7 @@ impl SheetView {
 
     /// Clicking a value: it alone (⌘ / ⇧ toggles it among the others); `None` clears.
     pub fn slicer_pick(&mut self, i: usize, value: Option<String>, add: bool, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Filter, cx) { return }
+        if self.refuse(Guard::Filter, cx) || !self.settle(cx) { return }
         self.x.slicer = Some(i);
         match self.wb.slicer_pick(i, value.as_deref(), add) {
             Ok(()) => self.changed(cx),
@@ -141,6 +141,7 @@ impl SheetView {
 mod tests {
     use super::super::SheetView;
     use gpui::Modifiers;
+    use pureoffice_sheet::{DvErrorStyle, DvKind, DvOperator};
 
     #[gpui::test]
     fn insert_slicer_pick_values_move_and_delete(cx: &mut gpui::TestAppContext) {
@@ -187,5 +188,62 @@ mod tests {
             v.undo(cx);
             assert_eq!(v.wb.x.slicers.len(), 1);
         });
+    }
+
+    /// What is being typed goes into the cell it was typed in, not into the
+    /// one the cursor lands on when a command hides or moves that row.
+    #[gpui::test]
+    fn typing_ends_before_rows_are_hidden_or_moved(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        cx.update(super::super::bind_keys);
+        let mut wb = pureoffice_sheet::Workbook::new("Pending");
+        for (r, row) in [["Area", "Sum"], ["East", "10"], ["West", "20"]].iter().enumerate() { for (c, v) in row.iter().enumerate() { wb.model.set_user_input(0, r as i32 + 1, c as i32 + 1, v).unwrap(); } }
+        wb.create_table(0, (1, 1, 3, 2), true, "TableStyleMedium2", "Table", "Column").unwrap();
+        wb.add_slicer(0, 0, "Area", 0).unwrap();
+        wb.group(0, true, 2, 2).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "Pending".into(), window, cx));
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            cx.update(|window, app| window.draw(app).clear());
+            let b = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not on screen"));
+            cx.simulate_click(b.center(), Modifiers::default());
+        };
+        let start = |cx: &mut gpui::VisualTestContext, text: &str| {
+            cx.update(|window, app| view.update(app, |v, cx| { v.select((2, 2), (2, 2), cx); v.begin_edit(window, cx); v.field.update(cx, |f, cx| f.set_text(text, cx)); }));
+        };
+        let cells = |v: &SheetView, rows: std::ops::RangeInclusive<i32>| rows.map(|r| [1, 2].map(|c| v.wb.model.get_cell_content(0, r, c).unwrap())).collect::<Vec<_>>();
+        let row = |a: &str, b: &str| [a.to_string(), b.to_string()];
+        let hidden = |v: &SheetView, r: i32| v.wb.model.get_model().is_row_hidden(0, r).unwrap();
+        // West in the slicer hides row 2; Enter then only moves on.
+        start(cx, "99");
+        click(cx, "slicer-0-item-1");
+        view.update(cx, |v, _| assert!(hidden(v, 2)));
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |v, cx| {
+            assert_eq!(cells(v, 2..=3), [row("East", "99"), row("West", "20")]);
+            v.undo(cx);
+            assert!(!hidden(v, 2) && cells(v, 2..=2) == [row("East", "99")], "the filter and the typing are an undo step each");
+        });
+        // A group's button, 隐藏行, and rows put in above.
+        start(cx, "98");
+        click(cx, "outline-row-toggle-1-2");
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |v, cx| { assert_eq!(cells(v, 2..=3), [row("East", "98"), row("West", "20")]);v.outline_level(true, 2, cx); });
+        start(cx, "97");
+        view.update(cx, |v, cx| v.hide(true, true, cx));
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |v, cx| { assert_eq!(cells(v, 2..=3), [row("East", "97"), row("West", "20")]);v.undo(cx); });
+        start(cx, "96");
+        view.update(cx, |v, cx| v.insert_rows(cx));
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |v, _| assert_eq!(cells(v, 2..=4), [row("", ""), row("East", "96"), row("West", "20")]));
+        // 数据验证 asks about the value first: nothing is filtered meanwhile.
+        view.update(cx, |v, _| {
+            let rule = pureoffice_sheet::DataValidation { sqref: "B2:B9".into(), kind: DvKind::Whole, operator: DvOperator::LessThan, formula1: Some("50".into()), error_style: DvErrorStyle::Warning, show_error: true, ..Default::default() };
+            v.wb.dv_add(0, rule).unwrap();
+        });
+        start(cx, "77");
+        click(cx, "slicer-0-item-1");
+        view.update(cx, |v, _| assert!(matches!(v.dlg, Some(super::super::Dlg::ValidationAlert(_))) && (2..=4).all(|r| !hidden(v, r))));
     }
 }

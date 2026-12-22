@@ -754,7 +754,7 @@ impl SlidesView {
         } else {
             s.fill = Some(*self.pres.theme.colors.get("accent1").unwrap_or(&0x2B6CD8));
             s.line = None;
-            s.text = Some(TextBody { paras: vec![Para { def_size: 18., align: pureoffice_slides::Align::Center, ..Default::default() }], anchor: pureoffice_slides::Anchor::Middle, scale: 1., color: 0xFFFFFF, font: pureoffice_slides::Hint(self.pres.theme.minor_font.clone()), ..Default::default() });
+            s.text = Some(TextBody { paras: vec![Para { def_size: 18., align: pureoffice_slides::Align::Center, ..Default::default() }], anchor: pureoffice_slides::Anchor::Middle, scale: 1., color: 0xFFFFFF, own_color: pureoffice_slides::Hint(true), font: pureoffice_slides::Hint(self.pres.theme.minor_font.clone()), ..Default::default() });
         }
         if let Some(v) = self.active_vec_mut() {
             v.push(s);

@@ -173,6 +173,8 @@ pub struct TextBody {
     pub scale: f32,
     /// Default text colour (theme tx1 / placeholder style).
     pub color: Rgb,
+    /// That colour is the shape's own (its style's), not just the theme's text colour.
+    pub own_color: Hint<bool>,
     /// The theme font runs without a typeface draw in (标题: major, else minor).
     pub font: Hint<String>,
     /// 艺术字: `a:prstTxWarp@prst` (kept as read, drawn when known).
@@ -2259,7 +2261,7 @@ fn read_text(tb: &El, ctx: &Ctx, ph: Option<(&str, Option<u32>)>, style_color: O
     let warp = body.and_then(|b| b.el("prstTxWarp")).and_then(|w| w.attr("prst")).map(str::to_string);
     let vert = body.and_then(|b| b.attr("vert")).map(art::Vert::of).unwrap_or_default();
     let effects = tb.els("p").flat_map(|p| p.els("r")).find_map(|r| r.el("rPr")).and_then(|r| art::read(r, ctx.theme));
-    TextBody { paras, anchor, scale, color: style_color.or_else(|| ctx.theme.color("tx1")).unwrap_or(0), font: Hint(font.clone()), warp, vert, art: effects }
+    TextBody { paras, anchor, scale, color: style_color.or_else(|| ctx.theme.color("tx1")).unwrap_or(0), own_color: Hint(style_color.is_some()), font: Hint(font.clone()), warp, vert, art: effects }
 }
 
 /// `a:custGeom` → polyline points normalized to the shape's frame.

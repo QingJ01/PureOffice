@@ -186,11 +186,12 @@ impl crate::Workbook {
         list.retain(|&b| b > 1);
         list.dedup();
         s.shift_locks(rows, at, n);
-        s.outline.shift(rows, at, n);
+        let opened = s.outline.shift(rows, at, n);
         crate::whatif::shift(&mut s.data_tables, rows, at, n);
         if let Some(f) = &mut s.adv_filter { f.shift(rows, at, n); }
         self.tables_shift(sheet, rows, at, n);
         self.filter_shift(sheet, rows, at, n);
         self.sparklines_shift(sheet, rows, at, n);
+        for (a, b) in opened { let _ = self.refresh_hidden(sheet, rows, a, b); }
     }
 }
