@@ -88,7 +88,7 @@ impl SheetView {
     /// 分类汇总: on the selection, or the data region around the active cell.
     pub fn open_subtotal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.dlg.is_some() || self.refuse(Guard::Locked, cx) { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let sheet = self.sheet();
         let (r1, c1, r2, c2) = self.wb.selection();
         let range = if (r1, c1) == (r2, c2) { self.wb.region(sheet, r1, c1) } else { (r1, c1, r2, c2) };

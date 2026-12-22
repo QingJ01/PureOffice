@@ -81,7 +81,7 @@ impl SheetView {
     /// 行高… / 列宽…, seeded with the active row's (column's) size.
     pub fn open_size(&mut self, rows: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.dlg.is_some() || self.refuse_size(rows, cx) { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let (r, c) = self.cursor();
         let sheet = self.sheet();
         let current = if rows { self.wb.model.get_row_height(sheet, r).unwrap_or(DEF_ROW_H) / calc::ROW_HEIGHT_FACTOR } else { self.wb.model.get_column_width(sheet, c).unwrap_or(DEF_COL_W) / calc::COLUMN_WIDTH_FACTOR };
@@ -172,7 +172,7 @@ impl SheetView {
         if self.dlg.is_some() { return }
         let sheets = self.wb.hidden_sheets();
         if sheets.is_empty() { self.note = Some(crate::settings::tr("没有隐藏的工作表", "No hidden sheets").into()); cx.notify(); return; }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         self.dlg = Some(Dlg::Unhide(UnhideDialog { sheets, chosen: 0 }));
         window.focus(&self.field.focus_handle(cx));
         cx.notify();
@@ -207,7 +207,7 @@ impl SheetView {
     pub fn open_move_sheet(&mut self, sheet: u32, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse(super::protect_ui::Guard::Structure, cx) { return; }
         if self.dlg.is_some() { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let before = (sheet as usize + 1).min(self.wb.sheet_names().len());
         self.dlg = Some(Dlg::MoveSheet(MoveSheetDialog { sheet, before, copy: false }));
         window.focus(&self.field.focus_handle(cx));

@@ -73,7 +73,7 @@ impl SheetView {
     pub fn open_data_validation(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         if self.refuse(super::protect_ui::Guard::Locked, cx) { return; }
         if self.dlg.is_some(){return;}
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let mk=|v:&mut Self,placeholder:&'static str,window:&mut Window,cx:&mut Context<Self>| {
             let f=cx.new(|cx|TextField::new(placeholder,cx));
             let sub=cx.subscribe_in(&f,window,|v,_,ev:&TextFieldEvent,window,cx|match ev {

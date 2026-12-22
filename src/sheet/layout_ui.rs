@@ -67,7 +67,7 @@ impl SheetView {
     /// 打印标题 / 页眉页脚: one dialog for the sheet's print layout.
     pub fn open_print_setup(&mut self, header: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.dlg.is_some() { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let sheet = self.sheet();
         let name = self.wb.sheet_name(sheet).unwrap_or_default();
         let area = self.wb.print_area(sheet).iter().map(|a| pureoffice_sheet::printing::abs_ref(&name, *a)).map(|s| s.rsplit('!').next().unwrap_or_default().to_string()).collect::<Vec<_>>().join(",");

@@ -43,8 +43,10 @@ impl Workbook {
     }
 
     /// Link every cell of `range` to `link`; `label` (when given) becomes the
-    /// text of the first cell, like Excel does for a selection.
+    /// text of the first cell, like Excel does for a selection. A locked cell
+    /// takes a link where the sheet allows it, but no other text.
     pub fn set_link(&mut self, sheet: u32, (r1, c1, r2, c2): (i32, i32, i32, i32), link: Link, label: Option<&str>) -> Result<(), String> {
+        if let Some(label) = label && label != self.model.get_formatted_cell_value(sheet, r1, c1)? && !self.range_editable(sheet, (r1, c1, r1, c1)) { return Err(crate::protection::LOCKED.into()) }
         for r in r1..=r2 {
             for c in c1..=c2 { self.model.set_cell_link(sheet, r, c, link.clone(), label.filter(|_| (r, c) == (r1, c1)))?; }
         }
@@ -97,6 +99,23 @@ mod tests {
         let l = parse_address("#Total", None).unwrap();
         assert_eq!(address_of(&l), "#Total");
         assert_eq!(address_of(&parse_address("www.a.b", None).unwrap()), "https://www.a.b");
+    }
+
+    #[test]
+    fn a_locked_cells_text_stays_when_it_is_linked() {
+        let mut w = Workbook::new("locked");
+        w.model.set_user_input(0, 1, 1, "=2*3").unwrap();
+        w.model.evaluate();
+        w.set_cell_lock(0, (2, 1, 2, 1), crate::protection::CellLock { locked: false, hidden: false });
+        w.protect_sheet(0, "", crate::protection::SheetProtection::new("").protected);
+        let link = parse_address("https://example.com", None).unwrap();
+        // Refused whole: not even the other cells of the range are linked.
+        assert_eq!(w.set_link(0, (1, 1, 2, 1), link.clone(), Some("six")), Err(crate::protection::LOCKED.into()));
+        assert!(w.model.get_cell_content(0, 1, 1).unwrap() == "=2*3" && !w.has_links());
+        w.set_link(0, (1, 1, 1, 1), link.clone(), Some("6")).unwrap();
+        w.set_link(0, (2, 1, 2, 1), link, Some("open")).unwrap();
+        assert_eq!([1, 2].map(|r| w.model.get_cell_content(0, r, 1).unwrap()), ["=2*3", "open"]);
+        assert!([1, 2].iter().all(|&r| w.link_at(0, r, 1).is_some()));
     }
 
     #[test]

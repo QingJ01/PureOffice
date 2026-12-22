@@ -77,7 +77,7 @@ impl SheetView {
     /// 错误检查.
     pub fn open_error_check(&mut self, cx: &mut Context<Self>) {
         if self.dlg.is_some() { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let items = self.wb.check_errors();
         if items.is_empty() { self.note = Some(crate::settings::tr("已完成对整个工作簿的错误检查。", "The error check is complete for the entire workbook.").into()); return cx.notify() }
         self.dlg = Some(Dlg::X(XDialog::Errors(ErrorsDialog { items, sel: 0 })));

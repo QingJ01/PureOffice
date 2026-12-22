@@ -14,7 +14,7 @@ impl SheetView {
     /// 插入切片器: for the table under the cursor, one panel per checked column.
     pub fn open_slicer(&mut self, cx: &mut Context<Self>) {
         if self.dlg.is_some() || self.refuse(Guard::Objects, cx) { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let Some(table) = self.current_table() else {
             self.note = Some(crate::settings::tr("请将光标放在表格中，再插入切片器。", "Put the cursor in a table to insert a slicer.").into());
             return cx.notify();

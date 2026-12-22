@@ -19,7 +19,7 @@ impl SheetView {
     pub fn open_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse(super::protect_ui::Guard::Objects, cx) { return; }
         if self.dlg.is_some() { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let sheet = self.sheet();
         if self.wb.comments_locked(sheet) {
             self.note = Some(crate::settings::tr("此工作表包含线程批注，批注只读", "This sheet has threaded comments; notes are read-only").into());

@@ -107,7 +107,7 @@ impl SheetView {
     /// 保护工作表 / 撤销工作表保护 (and the same for the workbook).
     pub fn toggle_protection(&mut self, book: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.dlg.is_some() { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let sheet = self.sheet();
         let (on, has_password) = if book { let p = self.wb.book_protection(); (p.is_some(), p.is_some_and(|p| p.password.is_set())) } else { let p = self.wb.sheet_protection(sheet); (p.is_some(), p.is_some_and(|p| p.password.is_set())) };
         if on && !has_password {

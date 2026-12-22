@@ -20,7 +20,7 @@ impl SheetView {
         if self.refuse(super::protect_ui::Guard::Structure, cx) { return; }
         if self.dlg.is_some(){return;}
         let Some(original)=self.wb.sheet_name(sheet) else {return;};
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let name=cx.new(|cx|{let mut f=TextField::new(crate::settings::tr("工作表名称", "Sheet name"),cx);f.set_text(&original,cx);f.select_all_text(cx);f});
         let sub=cx.subscribe_in(&name,window,|v,_,ev:&TextFieldEvent,window,cx|match ev {
             TextFieldEvent::Submit=>v.apply_rename_sheet(window,cx),
@@ -50,7 +50,7 @@ impl SheetView {
     }
 
     pub fn open_names(&mut self,window:&mut Window,cx:&mut Context<Self>) {
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let name=cx.new(|cx|TextField::new(crate::settings::tr("名称","Name"),cx));
         let refers=cx.new(|cx| {let mut f=TextField::new(crate::settings::tr("引用位置","Refers to"),cx);f.set_text(&format!("={}",self.wb.selection_reference()),cx);f});
         for field in [&name,&refers] {

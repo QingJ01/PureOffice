@@ -164,7 +164,7 @@ impl SheetView {
     pub fn open_format_cells(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse(super::protect_ui::Guard::Format, cx) { return; }
         if self.dlg.is_some() { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let s = self.active_style();
         let a = s.alignment.clone().unwrap_or_default();
         let init = FormatValues {

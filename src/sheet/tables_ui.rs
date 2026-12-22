@@ -39,7 +39,7 @@ impl SheetView {
     /// selection or the data region around the active cell.
     pub fn open_table(&mut self, style: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
         if self.dlg.is_some() || self.refuse(Guard::Locked, cx) { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         if let (Some(i), Some(style)) = (self.current_table(), style) { self.wb.set_table_style(i, Some(style)); return self.changed(cx) }
         let sheet = self.sheet();
         let (r1, c1, r2, c2) = self.wb.selection();

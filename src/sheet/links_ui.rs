@@ -30,13 +30,13 @@ impl SheetView {
     /// 插入超链接 / 编辑超链接 on the selection (⌘K).
     pub fn open_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse(super::protect_ui::Guard::Links, cx) { return; }
-        if self.dlg.is_some() { return }
-        self.commit(cx);
+        if self.dlg.is_some() || !self.settle(cx) { return }
         let sheet = self.sheet();
         let range = self.wb.selection();
         let (row, column) = self.cursor();
         let existing = self.wb.link_at(sheet, row, column);
-        let label_before = self.wb.model.get_formatted_cell_value(sheet, row, column).unwrap_or_default();
+        // The label is the text of the first cell, not always the active one.
+        let label_before = self.wb.model.get_formatted_cell_value(sheet, range.0, range.1).unwrap_or_default();
         let tr = crate::settings::tr;
         let mk = |v: &mut Self, ph: &'static str, text: &str, window: &mut Window, cx: &mut Context<Self>| {
             let f = cx.new(|cx| { let mut f = TextField::new(ph, cx); f.set_text(text, cx); f });
@@ -91,6 +91,7 @@ impl SheetView {
     /// Follow the link of `cell` (⌘-click or 打开超链接): web and mail
     /// addresses go to the system, places in the workbook are selected.
     pub fn follow_link(&mut self, (row, column): (i32, i32), cx: &mut Context<Self>) {
+        if !self.settle(cx) { return }
         let tr = crate::settings::tr;
         let sheet = self.sheet();
         let Some(link) = self.wb.link_at(sheet, row, column) else { self.note = Some(tr("此单元格没有超链接", "This cell has no hyperlink").into()); cx.notify(); return };
@@ -146,6 +147,102 @@ impl SheetView {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{ext::XDialog, Dlg, SheetView};
+    use gpui::Modifiers;
+    use pureoffice_sheet::links::parse_address;
+    use pureoffice_sheet::protection::{SheetProtection, OPTIONS};
+    use pureoffice_sheet::{DvErrorStyle, DvKind, DvOperator};
+
+    fn open(wb: pureoffice_sheet::Workbook, cx: &mut gpui::TestAppContext) -> (gpui::Entity<SheetView>, &mut gpui::VisualTestContext) {
+        cx.update(crate::input::bind_keys);
+        cx.update(super::super::bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "Links".into(), window, cx));
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+        (view, cx)
+    }
+    fn typing(view: &gpui::Entity<SheetView>, at: (i32, i32), text: &str, cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, app| view.update(app, |v, cx| { v.select(at, at, cx); v.begin_edit(window, cx); v.field.update(cx, |f, cx| f.set_text(text, cx)); }));
+    }
+    fn cell(v: &SheetView, r: i32, c: i32) -> String { v.wb.model.get_cell_content(0, r, c).unwrap() }
+
+    /// 打开超链接 while its cell is being edited: the text goes into that
+    /// cell, not the one the link leads to, and a value 数据验证 asks about
+    /// is answered first, by the link and by every dialog.
+    #[gpui::test]
+    fn following_a_link_and_opening_dialogs_end_the_edit(cx: &mut gpui::TestAppContext) {
+        let mut wb = pureoffice_sheet::Workbook::new("Links");
+        for (r, c, v) in [(1, 1, "go"), (2, 2, "there"), (4, 1, "1"), (5, 1, "2")] { wb.model.set_user_input(0, r, c, v).unwrap(); }
+        wb.set_link(0, (1, 1, 1, 1), parse_address("#B2", None).unwrap(), None).unwrap();
+        let (view, cx) = open(wb, cx);
+        typing(&view, (1, 1), "draft", cx);
+        view.update(cx, |v, cx| v.open_active_link(cx));
+        view.update(cx, |v, _| assert_eq!(v.cursor(), (2, 2)));
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |v, _| assert_eq!((cell(v, 1, 1), cell(v, 2, 2)), ("draft".into(), "there".into())));
+        view.update(cx, |v, _| {
+            let rule = pureoffice_sheet::DataValidation { sqref: "A1:A9".into(), kind: DvKind::Whole, operator: DvOperator::LessThan, formula1: Some("50".into()), error_style: DvErrorStyle::Warning, show_error: true, ..Default::default() };
+            v.wb.dv_add(0, rule).unwrap();
+        });
+        type Open = fn(&mut SheetView, &mut gpui::Window, &mut gpui::Context<SheetView>);
+        let commands: [(&str, Open); 11] = [
+            ("open link", |v, _, cx| v.open_active_link(cx)), ("link", |v, w, cx| v.open_link(w, cx)), ("comment", |v, w, cx| v.open_comment(w, cx)),
+            ("format", |v, w, cx| v.open_format_cells(0, w, cx)), ("names", |v, w, cx| v.open_names(w, cx)), ("validation", |v, w, cx| v.open_data_validation(w, cx)),
+            ("function", |v, w, cx| v.open_insert_function(w, cx)), ("sort", |v, w, cx| v.open_sort(w, cx)), ("dedupe", |v, w, cx| v.open_dedupe(w, cx)),
+            ("goal seek", |v, w, cx| v.open_goal_seek(w, cx)), ("protect", |v, w, cx| v.toggle_protection(false, w, cx)),
+        ];
+        for (name, run) in commands {
+            typing(&view, (1, 1), "77", cx);
+            cx.update(|window, app| view.update(app, |v, cx| run(v, window, cx)));
+            view.update(cx, |v, _| {
+                assert!(matches!(&v.dlg, Some(Dlg::ValidationAlert(a)) if (a.row, a.column, a.value.as_str()) == (1, 1, "77")), "{name}");
+                assert_eq!((v.cursor(), cell(v, 1, 1)), ((1, 1), "draft".into()), "{name}");
+            });
+            cx.update(|window, app| view.update(app, |v, cx| v.close_dlg(window, cx)));
+        }
+        // Accepted, the value is in its cell and the dialog opens the next time.
+        typing(&view, (1, 1), "77", cx);
+        cx.update(|window, app| view.update(app, |v, cx| { v.open_goal_seek(window, cx); v.accept_validation_alert(window, cx); v.open_goal_seek(window, cx); }));
+        view.update(cx, |v, _| assert!(cell(v, 1, 1) == "77" && matches!(v.dlg, Some(Dlg::X(XDialog::GoalSeek(_))))));
+    }
+
+    /// Protected but for links: a locked cell can be linked, not reworded.
+    #[gpui::test]
+    fn the_dialog_leaves_the_text_of_locked_cells_alone(cx: &mut gpui::TestAppContext) {
+        let mut wb = pureoffice_sheet::Workbook::new("Links");
+        for (r, c, v) in [(1, 1, "=1+1"), (2, 1, "top")] { wb.model.set_user_input(0, r, c, v).unwrap(); }
+        wb.model.evaluate();
+        let mut protected = SheetProtection::new("").protected;
+        protected[OPTIONS.iter().position(|o| o.0 == "insertHyperlinks").unwrap()] = false;
+        wb.protect_sheet(0, "", protected);
+        let (view, cx) = open(wb, cx);
+        let confirm = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, app| window.draw(app).clear());
+            let b = cx.debug_bounds("sheet-dialog-confirm").unwrap();
+            cx.simulate_click(b.center(), Modifiers::default());
+        };
+        let fill = |label: Option<&str>, cx: &mut gpui::VisualTestContext| view.update(cx, |v, cx| {
+            let Some(Dlg::Link(d)) = &v.dlg else { panic!("{:?}", v.note) };
+            let (text, address) = (d.label.clone(), d.address.clone());
+            if let Some(label) = label { text.update(cx, |f, cx| f.set_text(label, cx)); }
+            address.update(cx, |f, cx| f.set_text("https://example.com", cx));
+        });
+        cx.update(|window, app| view.update(app, |v, cx| { v.select((1, 1), (1, 1), cx); v.open_link(window, cx); }));
+        fill(Some("Example"), cx);
+        confirm(cx);
+        view.update(cx, |v, _| {
+            assert!(matches!(&v.dlg, Some(Dlg::Link(d)) if d.error.is_some()), "the dialog says why");
+            assert!(cell(v, 1, 1) == "=1+1" && v.wb.link_at(0, 1, 1).is_none());
+        });
+        fill(Some("2"), cx);
+        confirm(cx);
+        view.update(cx, |v, _| assert!(v.dlg.is_none() && cell(v, 1, 1) == "=1+1" && v.wb.link_at(0, 1, 1).is_some()));
+        // Selected upwards from an empty cell: the first cell's text is offered, and kept.
+        cx.update(|window, app| view.update(app, |v, cx| { v.wb.unprotect_sheet(0, ""); v.select((3, 1), (2, 1), cx); v.open_link(window, cx); }));
+        fill(None, cx);
+        confirm(cx);
+        view.update(cx, |v, _| assert!(cell(v, 2, 1) == "top" && [2, 3].iter().all(|&r| v.wb.link_at(0, r, 1).is_some())));
+    }
+
     #[test]
     fn only_web_and_mail_targets_are_handed_to_the_system() {
         for t in ["https://example.com", "HTTP://a.b", "mailto:x@y.z", "ftp://h/f"] { assert!(super::openable(t), "{t}"); }

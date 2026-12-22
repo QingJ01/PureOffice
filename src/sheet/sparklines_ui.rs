@@ -20,7 +20,7 @@ impl SheetView {
     /// column right of it (one sparkline per row).
     pub fn open_sparklines(&mut self, kind: SparkKind, window: &mut Window, cx: &mut Context<Self>) {
         if self.dlg.is_some() || self.refuse(Guard::Locked, cx) { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let (r1, c1, r2, c2) = self.wb.selection();
         let at = if (r1, c1) == (r2, c2) { String::new() } else { abs_ref((r1, c2 + 1, r2, c2 + 1)) };
         let data = self.x_field("$A$1:$D$4", &abs_ref((r1, c1, r2, c2)), window, cx);

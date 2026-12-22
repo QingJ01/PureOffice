@@ -333,7 +333,7 @@ fn pivot_field_title(field:usize,headers:&[String],raw_headers:&[String],layout:
 }
 impl SheetView {
     pub fn edit_chart(&mut self,window:&mut Window,cx:&mut Context<Self>) {
-        self.finish_chart_drag(cx); self.commit(cx);
+        self.finish_chart_drag(cx); if !self.settle(cx) { return }
         let Some(obj)=self.chart_index.and_then(|i|self.wb.charts.get(i)).cloned() else { return };
         let retained_warning=obj.has_retained_source_xml();
         let source_signature=chart_source_signature(&self.wb,&obj.part,obj.range,obj.chart.kind).ok();

@@ -386,28 +386,25 @@ impl Workbook {
         let known: std::collections::HashSet<i32> = m.workbook.worksheet(sheet).map(|w| w.rows.iter().map(|r| r.r).collect()).unwrap_or_default();
         let heights: Vec<f32> = (1..=need.0).map(|r| if !known.contains(&r) { calc::ROW_HEIGHT_FACTOR as f32 * 16. * 0.75 } else if m.is_row_hidden(sheet, r).unwrap_or(false) { 0. } else { self.model.get_row_height(sheet, r).unwrap_or(25.) as f32 * 0.75 }).collect();
         let total = |v: &[f32], a: i32, b: i32| v[(a - 1) as usize..b as usize].iter().sum::<f32>().max(1.);
-        let scale = match areas.first() {
-            Some(&(r1, c1, r2, c2)) if setup.fit => {
-                let sw = if setup.fit_w > 0 { aw * setup.fit_w as f32 / total(&widths, c1, c2) } else { f32::INFINITY };
-                let sh = if setup.fit_h > 0 { ah * setup.fit_h as f32 / total(&heights, r1, r2) } else { f32::INFINITY };
-                let first = sw.min(sh).min(1.);
-                // Repeated titles take room on every page after the first:
-                // shrink further until the real pagination fits.
-                let count = |s: f32, rows: bool| {
-                    let (v, (a, b), t, room) = if rows { (&heights, (r1, r2), title_rows, ah) } else { (&widths, (c1, c2), title_cols, aw) };
-                    let sized: Vec<f32> = v.iter().map(|x| x * s).collect();
-                    let lead = |at: i32| t.filter(|t| at > t.0).map_or(0., |t| (t.0.max(1)..=t.1.min(at - 1)).filter_map(|i| sized.get(i as usize - 1)).sum());
-                    bands(&sized, a, b, room, &[], lead).len() as i32
-                };
-                let fits = |s: f32| (setup.fit_h <= 0 || count(s, true) <= setup.fit_h) && (setup.fit_w <= 0 || count(s, false) <= setup.fit_w);
-                if fits(first) { first } else {
-                    let (mut lo, mut hi) = (first * 0.1, first);
-                    for _ in 0..24 { let mid = (lo + hi) / 2.; if fits(mid) { lo = mid } else { hi = mid } }
-                    lo
-                }
+        let scale = if setup.fit && !areas.is_empty() {
+            // One scale for the sheet: each print area fits the pages asked for.
+            let mut ways = vec![];
+            if setup.fit_h > 0 { ways.push((&heights, ah, setup.fit_h, title_rows, areas.iter().map(|a| (a.0, a.2)).collect::<Vec<_>>())); }
+            if setup.fit_w > 0 { ways.push((&widths, aw, setup.fit_w, title_cols, areas.iter().map(|a| (a.1, a.3)).collect())); }
+            let first = ways.iter().flat_map(|(v, room, pages, _, spans)| spans.iter().map(move |&(a, b)| room * *pages as f32 / total(v, a, b))).fold(1., f32::min);
+            // Repeated titles take room on every page after the first:
+            // shrink further until the real pagination fits.
+            let fits = |s: f32| ways.iter().all(|(v, room, pages, t, spans)| {
+                let sized: Vec<f32> = v.iter().map(|x| x * s).collect();
+                let lead = |at: i32| t.filter(|t| at > t.0).map_or(0., |t| (t.0.max(1)..=t.1.min(at - 1)).filter_map(|i| sized.get(i as usize - 1)).sum());
+                spans.iter().all(|&(a, b)| bands(&sized, a, b, *room, &[], lead).len() as i32 <= *pages)
+            });
+            if fits(first) { first } else {
+                let (mut lo, mut hi) = (first * 0.1, first);
+                for _ in 0..24 { let mid = (lo + hi) / 2.; if fits(mid) { lo = mid } else { hi = mid } }
+                lo
             }
-            _ => setup.scale.clamp(10, 400) as f32 / 100.,
-        };
+        } else { setup.scale.clamp(10, 400) as f32 / 100. };
         let (sw, sh): (Vec<f32>, Vec<f32>) = (widths.iter().map(|w| w * scale).collect(), heights.iter().map(|h| h * scale).collect());
         let name = self.sheet_name(sheet).unwrap_or_default();
         let ext = self.x.sheet(&name);
@@ -573,6 +570,36 @@ mod tests {
             w.set_print_area(0, Some(area)).unwrap();
             assert_eq!(w.layout(0, 10, 1).pages, [page], "{area:?}");
         }
+    }
+
+    /// 缩放到页 with several print areas: each fits, whichever comes first.
+    #[test]
+    fn fit_to_pages_counts_every_print_area() {
+        let mut w = Workbook::new("areas");
+        w.model.set_user_input(0, 200, 26, "x").unwrap();
+        let (narrow, wide, tall) = ((1, 1, 2, 1), (1, 3, 2, 26), (5, 1, 200, 1));
+        let mut ps = w.page_setup(0); ps.fit = true;
+        for titles in [None, Some((1, 1))] {
+            w.set_print_titles(0, titles, titles).unwrap();
+            for (fit_w, fit_h) in [(1, 0), (0, 1), (2, 1), (2, 3)] {
+                (ps.fit_w, ps.fit_h) = (fit_w, fit_h);
+                w.set_page_setup(0, ps.clone());
+                let mut scales = vec![];
+                for areas in [vec![narrow, wide, tall], vec![tall, wide, narrow], vec![wide, tall, narrow]] {
+                    w.set_print_area(0, areas.clone()).unwrap();
+                    let l = w.layout(0, 200, 26);
+                    // How many pages wide and tall each area is.
+                    let size = |a: Rect| { let of = |f: fn(&Page) -> (i32, i32)| l.pages.iter().filter(|p| p.rows.0 >= a.0 && p.rows.1 <= a.2 && p.cols.0 >= a.1 && p.cols.1 <= a.3).map(f).collect::<std::collections::BTreeSet<_>>().len() as i32; (of(|p| p.cols), of(|p| p.rows)) };
+                    for a in areas { let s = size(a); assert!(s.0 > 0 && (fit_w == 0 || s.0 <= fit_w) && (fit_h == 0 || s.1 <= fit_h), "{a:?} {s:?} for {fit_w}×{fit_h}"); }
+                    scales.push(l.scale);
+                }
+                assert!(scales[0] < 1. && scales.iter().all(|s| *s == scales[0]), "{scales:?}");
+            }
+        }
+        // The areas alone need less shrinking than together.
+        ps.fit_w = 1; ps.fit_h = 0; w.set_page_setup(0, ps);
+        w.set_print_area(0, vec![narrow, tall]).unwrap();
+        assert_eq!(w.layout(0, 200, 26).scale, 1.);
     }
 
     #[test]

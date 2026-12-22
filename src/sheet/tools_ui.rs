@@ -114,7 +114,7 @@ impl SheetView {
     pub fn open_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse(super::protect_ui::Guard::Sort, cx) { return; }
         if self.dlg.is_some() { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let Some(range) = self.data_range() else { return self.no_data(cx) };
         let sheet = self.sheet();
         // The table around one unlocked cell may hold locked ones.
@@ -173,7 +173,7 @@ impl SheetView {
     pub fn open_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse(super::protect_ui::Guard::Cells, cx) { return; }
         if self.dlg.is_some() { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let sheet = self.sheet();
         let (r1, c1, r2, c2) = self.wb.selection();
         if c1 != c2 { self.note = Some(crate::settings::tr("分列一次只能处理一列", "Text to columns works on one column at a time").into()); cx.notify(); return; }
@@ -261,7 +261,7 @@ impl SheetView {
     pub fn open_dedupe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse(super::protect_ui::Guard::Cells, cx) { return; }
         if self.dlg.is_some() { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let Some(range) = self.data_range() else { return self.no_data(cx) };
         let sheet = self.sheet();
         // The table around one unlocked cell may hold locked ones.

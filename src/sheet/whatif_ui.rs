@@ -19,7 +19,7 @@ impl SheetView {
     /// 高级筛选: the list is the selection or the data around the cursor.
     pub fn open_adv_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dlg.is_some() || self.refuse(Guard::Filter, cx) { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let sheet = self.sheet();
         let (r1, c1, r2, c2) = self.wb.selection();
         let list = if (r1, c1) == (r2, c2) { self.wb.region(sheet, r1, c1) } else { (r1, c1, r2, c2) };
@@ -82,7 +82,7 @@ impl SheetView {
 
     pub fn open_goal_seek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dlg.is_some() || self.refuse(Guard::Cells, cx) { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let (r, c) = self.cursor();
         let set = self.x_field("$B$1", &abs_ref((r, c, r, c)), window, cx);
         let target = self.x_field("0", "", window, cx);
@@ -127,7 +127,7 @@ impl SheetView {
 
     pub fn open_data_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dlg.is_some() || self.refuse(Guard::Cells, cx) { return }
-        self.commit(cx);
+        if !self.settle(cx) { return }
         let (r1, c1, r2, c2) = self.wb.selection();
         if r2 <= r1 || c2 <= c1 { self.note = Some(crate::settings::tr("请先选择包含输入值和公式的区域。", "Select the input values and the formulas first.").into()); return cx.notify() }
         let row = self.x_field("$B$1", "", window, cx);
