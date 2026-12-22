@@ -3226,7 +3226,7 @@ impl Imp<'_> {
             match s {
                 Seg::T(t, m) => out.text.push(&t, m),
                 Seg::Img(i) => out.images.push(i),
-                Seg::TBox(tb, body) => out.textboxes.push((tb, body)),
+                Seg::TBox(tb, mut body) => { forget_regular(&mut body); out.textboxes.push((tb, body)) }
                 Seg::Chart(c) => out.charts.push(c),
                 Seg::PageBreak => out.page_break = true,
             }
@@ -3255,7 +3255,8 @@ impl Imp<'_> {
             if i > 0 {
                 out.push("\n", Marks::default());
             }
-            let para = self.para(p);
+            let mut para = self.para(p);
+            forget_regular(&mut para.text);
             out.append(&para.text);
         }
         out
@@ -4173,8 +4174,9 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                 }
                 doc.blocks.push(b);
             }
-            Item::Para(p) => {
+            Item::Para(mut p) => {
                 let kind = classify(imp, &p);
+                if !matches!(kind, K::Heading(_)) { forget_regular(&mut p.text); }
                 match kind {
                     K::Skip => continue,
                     K::Title => {
@@ -4682,12 +4684,20 @@ fn word_art_of(content: &El) -> Option<WordArt> {
     Some(art)
 }
 
+/// Outside a heading 不加粗 needs no saying: text is not bold there anyway.
+fn forget_regular(t: &mut RichText) {
+    let says = |m: &Marks| m.ext.as_deref().is_some_and(|e| e.regular) || m.format_revision.as_ref().is_some_and(|r| r.previous.ext.is_some());
+    if !t.spans().any(|(_, m)| says(m)) { return; }
+    t.update_marks(0..t.len(), |m| { m.set_regular(false); if let Some(r) = &mut m.format_revision { r.previous.set_regular(false); } });
+}
+
 /// `w:rPr` → Marks; `link` comes from the enclosing w:hyperlink.
 fn marks_of(rpr: Option<&El>, link: Option<&str>) -> Marks {
     let mut m = Marks { link: link.map(str::to_string), ..Default::default() };
     let Some(r) = rpr else { return m };
     let has = |n: &str| r.el(n).is_some_and(|e| e.on());
     m.bold = has("w:b") || has("w:bCs");
+    if !m.bold && r.el("w:b").is_some() { m.set_regular(true); }
     m.italic = has("w:i") || has("w:iCs");
     m.underline = r.el("w:u").is_some_and(|u| u.on());
     m.strike = has("w:strike") || has("w:dstrike");

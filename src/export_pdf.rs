@@ -312,8 +312,8 @@ pub fn sheet_doc(wb: &Workbook) -> PdfDoc {
                     let text = formula.clone().unwrap_or_else(|| m.get_formatted_cell_value(sheet, row, col).unwrap_or_default());
                     if !text.is_empty() {
                         let size = text::font_px(st.font.sz);
-                        let own=borders::color(&m.resolve_color(&st.font.color)).filter(|c|*c!=0);
-                        let color=own.or(tp.color).unwrap_or(INK);
+                        let own=borders::color(&m.resolve_color(&st.font.color)).filter(|c|*c!=0||tp.color.is_some());
+                        let color=wb.table_text(&tp,&st.font.color).or(own).unwrap_or(INK);
                         let text_span=Span {font:text::font_family(&st.font.name).into(),strike:st.font.strike,..span(text,size,st.font.b||tp.bold,st.font.i,st.font.u,color)};
                         let s=paint.scale;let local=BorderRect {left:0.,top:0.,width:rect.width/s,height:rect.height/s};
                         cell_items.push(Item::Transform {matrix:[s,0.,0.,s,px,py],items:vec![sheet_text(text_span,st.alignment.as_ref(),if formula.is_some() {Some(pureoffice_sheet::calc::types::CellType::Text)} else {m.get_cell_type(sheet,row,col).ok()},local,1./0.75)]});
@@ -669,6 +669,10 @@ mod tests {
         for want in [head,band] { assert!(items.iter().any(|i|matches!(i,Item::Rect {fill:Some(c),..} if *c==rgba(want))),"{want:06X}"); }
         assert!(items.iter().any(|i|matches!(i,Item::Text {spans,..} if spans.iter().any(|s|s.text=="名称" && s.bold && s.color==rgba(0xFFFFFF)))));
         assert!(items.iter().any(|i|matches!(i,Item::Text {spans,..} if spans.iter().any(|s|s.text=="a" && !s.bold && s.color==rgba(super::INK)))));
+        // Black set by hand is the cell's own colour, not the automatic one.
+        wb.model.update_range_style(&pureoffice_sheet::calc::expressions::types::Area {sheet:0,row:1,column:2,width:1,height:1},"font.color","#000000").unwrap();
+        let doc=sheet_doc(&wb); let items=sheet_items(&doc.pages[0].items);
+        for (text,want) in [("名称",0xFFFFFF),("值",0)] { assert!(items.iter().any(|i|matches!(i,Item::Text {spans,..} if spans.iter().any(|s|s.text==text && s.bold && s.color==rgba(want)))),"{text}"); }
         // 迷你图 print as polylines / bars.
         wb.add_sparklines(0,pureoffice_sheet::sparklines::SparkKind::Line,(0,(2,2,3,2)),(4,2,4,2)).unwrap();
         let doc=sheet_doc(&wb); let items=sheet_items(&doc.pages[0].items);

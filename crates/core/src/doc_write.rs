@@ -215,7 +215,7 @@ impl Flat {
     fn rich(&mut self, t: &RichText, base: &Chp) {
         for (range, m) in t.spans() {
             let start=self.text.len() as u32;
-            let c = Chp { bold: base.bold || m.bold, italic: base.italic || m.italic, underline: m.underline, strike: m.strike, hps: m.size.map(|s| (s * 2.).round() as u16).unwrap_or(base.hps), del: m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Del), ins: m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins), ..Default::default() };
+            let c = Chp { bold: m.bold || base.bold && !m.regular(), italic: base.italic || m.italic, underline: m.underline, strike: m.strike, hps: m.size.map(|s| (s * 2.).round() as u16).unwrap_or(base.hps), del: m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Del), ins: m.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins), ..Default::default() };
             // A run may carry an inline object (task-40: footnotes): split
             // at U+FFFC and emit each object as its special char.
             let mut rest = &t.text[range];

@@ -524,7 +524,7 @@ impl Workbook {
                 let own = self.model.get_cell_style(sheet, r, c)?;
                 if let Some(f) = p.fill && own.fill.color == calc::types::Color::None { self.model.update_range_style(&area, "fill.bg_color", &format!("#{f:06X}"))?; }
                 if p.bold { self.model.update_range_style(&area, "font.b", "true")?; }
-                if let Some(f) = p.color { self.model.update_range_style(&area, "font.color", &format!("#{f:06X}"))?; }
+                if let Some(f) = self.table_text(&p, &own.font.color) { self.model.update_range_style(&area, "font.color", &format!("#{f:06X}"))?; }
                 for (edge, line) in [("Bottom", p.bottom), ("Top", p.top)] {
                     let Some((col, double)) = line else { continue };
                     let item = serde_json::json!({ "style": if double { "double" } else { "thin" }, "color": format!("#{col:06X}") });
@@ -605,6 +605,19 @@ impl Workbook {
         for i in mine { let mut t = self.x.tables[i].clone(); self.sync_names(&mut t); self.x.tables[i] = t; }
         self.drop_orphan_slicers();
         if !gone.is_empty() || self.x.tables.iter().any(|t| t.sheet == name) { self.sync_calc_tables(&gone); }
+    }
+
+    /// The text colour a table style gives a cell whose own font colour is
+    /// `own`: only one that is automatic, or as the Normal style has it. Black
+    /// set by hand stays black.
+    pub fn table_text(&self, paint: &TablePaint, own: &calc::types::Color) -> Option<u32> {
+        let s = &self.model.get_model().workbook.styles;
+        let normal = || {
+            let xf = s.cell_styles.iter().find(|c| c.name.eq_ignore_ascii_case("normal")).map_or(0, |c| c.xf_id);
+            let font = s.cell_style_xfs.get(xf as usize).map_or(0, |x| x.font_id);
+            s.fonts.get(font as usize).is_some_and(|f| f.color == *own)
+        };
+        paint.color.filter(|_| *own == calc::types::Color::None || normal())
     }
 
     /// How a table cell paints under its style, if it sits in a table.
@@ -756,6 +769,40 @@ mod tests {
         let st = back.model.get_cell_style(0, 2, 3).unwrap();
         assert_eq!(back.model.resolve_color(&st.fill.color), "#C6EFCE");
         assert_eq!(back.model.resolve_color(&st.font.color), "#006100");
+    }
+
+    /// A table style colours only text whose colour is automatic (or as 常规
+    /// has it, the way Excel writes it): black set by hand stays black, also
+    /// through a file and in the cells 转换为区域 leaves.
+    #[test]
+    fn black_set_by_hand_keeps_its_colour_in_a_table() {
+        use calc::types::Color;
+        let mut wb = data();
+        let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "表", "列").unwrap();
+        let cell = |c| calc::expressions::types::Area { sheet: 0, row: 1, column: c, width: 1, height: 1 };
+        wb.model.update_range_style(&cell(2), "font.color", "#000000").unwrap();
+        wb.model.update_range_style(&cell(2), "fill.bg_color", "#FFFFFF").unwrap();
+        wb.model.update_range_style(&cell(3), "font.color", "#C00000").unwrap();
+        let text = |wb: &Workbook| [1, 2, 3].map(|c| wb.table_text(&wb.table_paint(0, 1, c).unwrap(), &wb.model.get_cell_style(0, 1, c).unwrap().font.color));
+        assert_eq!(text(&wb), [Some(0xFFFFFF), None, None]);
+        let bytes = wb.save(FileKind::Xlsx).unwrap();
+        let mut back = Workbook::open(&bytes, FileKind::Xlsx, "tables").unwrap();
+        assert_eq!(text(&back), text(&wb));
+        // Excel's own files: every font says `theme="1"`, 常规's too.
+        let mut pkg = Package::read(&bytes).unwrap();
+        let mut styles = pkg.text("xl/styles.xml").unwrap();
+        let (a, b) = (styles.find("<fonts").unwrap(), styles.find("</fonts>").unwrap());
+        let first = a + styles[a..b].find("</font>").unwrap();
+        assert!(!styles[a..first].contains("<color"), "{styles}");
+        styles.insert_str(first, "<color theme=\"1\"/>");
+        pkg.put("xl/styles.xml", styles, None);
+        let excel = Workbook::open(&pkg.write(), FileKind::Xlsx, "tables").unwrap();
+        assert_eq!(excel.model.get_cell_style(0, 1, 1).unwrap().font.color, Color::Theme(1, 0.));
+        assert_eq!(text(&excel), text(&wb));
+        for wb in [&mut wb, &mut back] {
+            wb.convert_table_to_range(i).unwrap();
+            assert_eq!([1, 2, 3].map(|c| wb.model.resolve_color(&wb.model.get_cell_style(0, 1, c).unwrap().font.color)), ["#FFFFFF", "#000000", "#C00000"]);
+        }
     }
 
     #[test]

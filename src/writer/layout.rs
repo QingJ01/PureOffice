@@ -389,7 +389,7 @@ fn fingerprint(doc: &Document, setup: &PageSetup) -> u64 {
             BlockKind::Text => 0,
         });
     }
-    doc.for_each_block(|b| {for byte in b.text.text.bytes() {mix(byte as u64);}for (_,m) in b.text.spans() {mix(m.size.map(f32::to_bits).unwrap_or(0) as u64);mix(m.bold as u64);mix(m.italic as u64);mix(match m.vert {Some(crate::model::Vert::Superscript)=>1,Some(crate::model::Vert::Subscript)=>2,None=>0});if let Some(font)=&m.font {for b in font.bytes() {mix(b as u64);}}}});
+    doc.for_each_block(|b| {for byte in b.text.text.bytes() {mix(byte as u64);}for (_,m) in b.text.spans() {mix(m.size.map(f32::to_bits).unwrap_or(0) as u64);mix(m.bold as u64 + 2 * m.regular() as u64);mix(m.italic as u64);mix(match m.vert {Some(crate::model::Vert::Superscript)=>1,Some(crate::model::Vert::Subscript)=>2,None=>0});if let Some(font)=&m.font {for b in font.bytes() {mix(b as u64);}}}});
     h
 }
 

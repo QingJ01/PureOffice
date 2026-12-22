@@ -246,7 +246,7 @@ fn thumb_block_in(b: &crate::model::Block, depth: usize, inherited: Hsla, quote:
     if b.kind.has_text() {
         let runs = b.text.runs.iter().map(|r| {
             let mut f = font(if r.marks.code { theme::MONO_FONT } else { theme::UI_FONT });
-            f.weight = if r.marks.bold { FontWeight::BOLD } else { bs::weight(&b.kind) };
+            f.weight = if r.marks.bold { FontWeight::BOLD } else if r.marks.regular() { FontWeight::NORMAL } else { bs::weight(&b.kind) };
             if r.marks.italic || quote { f.style = FontStyle::Italic; }
             let mut ink = if r.marks.link.is_some() { Theme::link() } else { r.marks.text_color.as_ref().and_then(|c| theme::text_color(&c.0)).map(bs::display_ink).unwrap_or(color) };
             if done { ink.a = 0.5; }

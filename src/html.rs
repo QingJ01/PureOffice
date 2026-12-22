@@ -429,6 +429,7 @@ fn inline(t: &RichText) -> String {
         if let Some(c) = m.bg_color.as_ref().and_then(|c| theme::bg_color(&c.0)) {
             let _ = write!(style, "background:{};", css(c));
         }
+        if m.regular() { style.push_str("font-weight:400;"); }
         if !style.is_empty() {
             x = format!("<span style=\"{style}\">{x}</span>");
         }

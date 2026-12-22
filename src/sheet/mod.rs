@@ -2139,13 +2139,11 @@ impl Render for SheetView {
                     if f.strike {
                         el = el.line_through();
                     }
-                    // A table's header / dark-row text color shows where the cell keeps the automatic (black) font.
-                    let auto = f.color == calc::types::Color::None || self.wb.model.resolve_color(&f.color).eq_ignore_ascii_case("#000000");
-                    if let Some(p) = paint.as_ref() {
-                        if p.bold { el = el.font_weight(FontWeight::BOLD); }
-                        if auto && let Some(col) = p.color { el = el.text_color(rgb(col)); }
-                    }
-                    if !(auto && paint.as_ref().is_some_and(|p| p.color.is_some())) && f.color != calc::types::Color::None && let Some(col) = parse_color(&self.wb.model.resolve_color(&f.color)) {
+                    // A table's header / dark-row text color shows where the cell keeps the automatic font color.
+                    if paint.as_ref().is_some_and(|p| p.bold) { el = el.font_weight(FontWeight::BOLD); }
+                    if let Some(col) = paint.as_ref().and_then(|p| self.wb.table_text(p, &f.color)) {
+                        el = el.text_color(rgb(col));
+                    } else if f.color != calc::types::Color::None && let Some(col) = parse_color(&self.wb.model.resolve_color(&f.color)) {
                         el = el.text_color(col);
                     }
                     el = el.font_family(text::font_family(&f.name));

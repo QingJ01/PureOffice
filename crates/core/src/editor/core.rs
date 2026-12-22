@@ -224,6 +224,7 @@ fn marks_metadata_equal(left: &Marks, right: &Marks) -> bool {
     let mut right = right.clone();
     for marks in [&mut left, &mut right] {
         marks.bold = false;
+        marks.set_regular(false);
         marks.italic = false;
         marks.underline = false;
         marks.strike = false;
@@ -3617,6 +3618,10 @@ impl Core {
                 // Headings, lists and text can all hold children, so the
                 // subtree stays attached; a code block can't, its children follow it instead.
                 b.kind = k;
+                // 不加粗 is only said in headings.
+                if !matches!(b.kind, BlockKind::Heading { .. }) && b.text.spans().any(|(_, m)| m.ext.as_deref().is_some_and(|e| e.regular)) {
+                    b.text.update_marks(0..b.text.len(), |m| m.set_regular(false));
+                }
                 if !b.kind.nests() {
                     let kids = std::mem::take(&mut b.children);
                     self.insert_all_after(id, kids);

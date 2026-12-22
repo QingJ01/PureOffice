@@ -99,11 +99,17 @@ fn materialize(b: &mut Block, new: &StyleDef, old: &StyleDef, force: bool) {
     pick(&mut b.align, new.align.as_deref().map(align_of).as_ref(), old.align.as_deref().map(align_of).as_ref(), Align::Left, force);
     let len = b.text.text.len();
     if len == 0 { return; }
+    let heading = matches!(b.kind, BlockKind::Heading { .. });
     b.text.update_marks(0..len, |m| {
         pick(&mut m.font, new.font.as_ref().map(|f| Some(f.clone())).as_ref(), old.font.as_ref().map(|f| Some(f.clone())).as_ref(), None, force);
         pick(&mut m.size, new.size.map(Some).as_ref(), old.size.map(Some).as_ref(), None, force);
         pick(&mut m.color_hex, new.color.map(Some).as_ref(), old.color.map(Some).as_ref(), None, force);
-        pick(&mut m.bold, new.bold.as_ref(), old.bold.as_ref(), false, force);
+        // A heading is bold of itself, so its runs say 不加粗 outright; those
+        // from before they did have what the old style says.
+        let mut bold = if m.bold { Some(true) } else if m.regular() || heading && old.bold == Some(false) { Some(false) } else { None };
+        if heading { pick(&mut bold, new.bold.map(Some).as_ref(), old.bold.map(Some).as_ref(), None, force); m.bold = bold == Some(true); }
+        else { pick(&mut m.bold, new.bold.as_ref(), old.bold.as_ref(), false, force); }
+        m.set_regular(heading && bold == Some(false));
         pick(&mut m.italic, new.italic.as_ref(), old.italic.as_ref(), false, force);
     });
 }
@@ -127,6 +133,23 @@ impl Core {
         match &b.kind { BlockKind::Text => Some("Normal".into()), BlockKind::Heading { level, .. } if *level <= 3 => Some(format!("Heading{level}")), _ => None }
     }
 
+    /// The heading level `def` gives its paragraphs (0 = 正文): a custom style
+    /// based on 标题 n makes a heading of that level.
+    fn level_of(&self, def: &StyleDef) -> u8 {
+        builtin_level(&def.id).or_else(|| {
+            let mut cur = def.based_on.clone();
+            for _ in 0..16 { let c = cur.take()?; if let Some(l) = builtin_level(&c).or_else(|| named_level(&c)) { return Some(l); } cur = self.style_def(&c)?.based_on; }
+            None
+        }).unwrap_or(0)
+    }
+
+    /// Whether text in `def` is bold / italic, all told: what it says itself,
+    /// what it is based on says, else a heading's own weight.
+    pub fn style_look(&self, def: &StyleDef) -> (bool, bool) {
+        let all = resolve(&self.doc.styles, def);
+        (all.bold.unwrap_or_else(|| self.level_of(def) > 0), all.italic.unwrap_or(false))
+    }
+
     fn resolved(&self, id: &str) -> StyleDef {
         self.style_def(id).map(|d| resolve(&self.doc.styles, &d)).unwrap_or_default()
     }
@@ -139,7 +162,9 @@ impl Core {
         if !b.text.text.is_empty() || !matches!(b.kind, BlockKind::Text | BlockKind::Heading { .. }) { return None; }
         let def = self.resolved(&self.style_of(b)?);
         if def.font.is_none() && def.size.is_none() && def.color.is_none() && def.bold.is_none() && def.italic.is_none() { return None; }
-        Some(Marks { font: def.font, size: def.size, color_hex: def.color, bold: def.bold.unwrap_or(false), italic: def.italic.unwrap_or(false), ..Default::default() })
+        let mut m = Marks { font: def.font, size: def.size, color_hex: def.color, bold: def.bold.unwrap_or(false), italic: def.italic.unwrap_or(false), ..Default::default() };
+        m.set_regular(def.bold == Some(false) && matches!(b.kind, BlockKind::Heading { .. }));
+        Some(m)
     }
 
     /// Paragraphs (anywhere, cells included) whose style resolves through `id`.
@@ -215,12 +240,7 @@ impl Core {
         if self.guard_pending_moves() || self.guard_move_text(ids) { return false; }
         let Some(def) = self.style_def(id) else { return false };
         let new = resolve(&self.doc.styles, &def);
-        let level = builtin_level(id).or_else(|| {
-            // A custom style based on 标题 n makes a heading of that level.
-            let mut cur = def.based_on.clone();
-            for _ in 0..16 { let c = cur.take()?; if let Some(l) = builtin_level(&c).or_else(|| named_level(&c)) { return Some(l); } cur = self.style_def(&c)?.based_on; }
-            None
-        }).unwrap_or(0);
+        let level = self.level_of(&def);
         let targets: Vec<BlockId> = ids.iter().copied().filter(|b| self.block(*b).is_some_and(|b| matches!(b.kind, BlockKind::Text | BlockKind::Heading { .. }))).collect();
         if targets.is_empty() { return false; }
         let olds: Vec<StyleDef> = targets.iter().map(|b| self.block(*b).and_then(|blk| self.style_of(blk)).map(|s| self.resolved(&s)).unwrap_or_default()).collect();
@@ -319,6 +339,48 @@ mod tests {
         // Tracking refuses.
         c.doc.tracking.enabled = true;
         assert!(!c.apply_style(&ids, "Body3"));
+    }
+
+    /// A heading is bold of itself: a style that is not bold makes its runs
+    /// say so, and they stop when the style or the heading goes.
+    #[test]
+    fn a_heading_style_switched_to_not_bold_reaches_its_paragraphs() {
+        let mut c = core(&["章", "手动", "", "正文"]);
+        let ids: Vec<BlockId> = c.doc.blocks.iter().map(|b| b.id).collect();
+        let look = |c: &Core, i: usize| c.block(ids[i]).unwrap().text.spans().next().map(|(_, m)| (m.bold, m.regular()));
+        let base = StyleDef { id: "Chapter".into(), name: "章".into(), based_on: Some("Heading1".into()), ..Default::default() };
+        assert!(c.define_style(base.clone()) && c.style_look(&base) == (true, false));
+        assert!(c.apply_style(&ids[..3], "Chapter"));
+        assert_eq!(look(&c, 0), Some((false, false)));
+        assert!(c.define_style(StyleDef { bold: Some(true), ..base.clone() }));
+        assert_eq!(look(&c, 0), Some((true, false)));
+        let off = StyleDef { bold: Some(false), ..base.clone() };
+        assert!(c.define_style(off.clone()) && c.style_look(&off) == (false, false));
+        assert_eq!((look(&c, 0), look(&c, 1)), (Some((false, true)), Some((false, true))));
+        // The empty paragraph types that way too.
+        c.replace_in_block(ids[2], 0..0, "新");
+        assert_eq!(look(&c, 2), Some((false, true)));
+        c.undo(); c.undo();
+        assert_eq!(look(&c, 0), Some((true, false)));
+        c.redo();
+        assert_eq!(look(&c, 0), Some((false, true)));
+        // Bold set by hand survives an edit of the style; the rest follows it.
+        c.block_mut(ids[1]).unwrap().text.update_marks(0..3, |m| m.bold = true);
+        assert!(c.define_style(StyleDef { size: Some(20.), ..off.clone() }));
+        assert_eq!((look(&c, 0), look(&c, 1)), (Some((false, true)), Some((true, false))));
+        assert!(c.define_style(base.clone()));
+        assert_eq!((look(&c, 0), look(&c, 1)), (Some((false, false)), Some((true, false))));
+        // A document from before runs said so: the next edit of the style adds it.
+        assert!(c.define_style(off.clone()));
+        c.block_mut(ids[0]).unwrap().text.update_marks(0..3, |m| m.set_regular(false));
+        assert!(c.define_style(StyleDef { size: Some(30.), ..off }));
+        assert_eq!(look(&c, 0), Some((false, true)));
+        // No heading, no need to say it.
+        c.turn_into(&ids[..1], BlockKind::Text);
+        assert_eq!(c.block(ids[0]).unwrap().text.spans().next().unwrap().1.ext, None);
+        assert!(c.apply_style(&ids[..1], "Chapter") && look(&c, 0) == Some((false, true)));
+        assert!(c.apply_style(&ids[..1], "Normal"));
+        assert_eq!(c.block(ids[0]).unwrap().text.spans().next().unwrap().1.ext, None);
     }
 
     #[test]

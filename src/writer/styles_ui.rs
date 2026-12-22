@@ -45,7 +45,7 @@ impl WriterView {
             Some(id) => self.core.style_def(id).unwrap_or_default(),
             None => {
                 let n = (1..).find(|n| self.core.style_def(&format!("Style{n}")).is_none()).unwrap_or(1);
-                StyleDef { id: format!("Style{n}"), name: format!("{}{n}", tr("样式", "Style ")), based_on: Some(self.current_style().unwrap_or_else(|| "Normal".into())), ..Default::default() }
+                StyleDef { id: format!("Style{n}"), name: format!("{}{n}", tr("样式", "Style ")), ..self.style_seed() }
             }
         };
         let list = self.core.style_list();
@@ -53,7 +53,8 @@ impl WriterView {
         bases.extend(list.iter().filter(|s| s.id != def.id).map(|s| s.name.clone()));
         let base_ix = def.based_on.as_ref().and_then(|b| list.iter().filter(|s| s.id != def.id).position(|s| s.id == *b)).map_or(0, |i| i + 1);
         let aligns: Vec<(&str, &str)> = ALIGNS.iter().map(|(_, zh, en)| (*zh, *en)).collect();
-        let bi = |v: Option<bool>| v.unwrap_or(false);
+        // Checked when the text is bold / italic, a heading's own weight and 基于 included.
+        let look = self.core.style_look(&def);
         let mut rows = vec![
             Row::field("name", "名称", "Name", def.name.clone()),
             Row::field("id", "样式 ID", "Style ID", def.id.clone()),
@@ -61,8 +62,8 @@ impl WriterView {
             Row::field("font", "字体", "Font", def.font.clone().unwrap_or_default()),
             Row::field("size", "字号（磅）", "Size (pt)", num(def.size)),
             Row::field("color", "颜色", "Color", def.color.map(|c| format!("#{c:06X}")).unwrap_or_default()),
-            Row::check("bold", "加粗", "Bold", bi(def.bold)),
-            Row::check("italic", "倾斜", "Italic", bi(def.italic)),
+            Row::check("bold", "加粗", "Bold", look.0),
+            Row::check("italic", "倾斜", "Italic", look.1),
             Row::choice("align", "对齐", "Alignment", &aligns, ALIGNS.iter().position(|(v, ..)| Some(*v) == def.align.as_deref()).unwrap_or(0)),
             Row::field("before", "段前（磅）", "Before (pt)", num(def.space_before.map(|v| v / PT))),
             Row::field("after", "段后（磅）", "After (pt)", num(def.space_after.map(|v| v / PT))),
@@ -83,24 +84,29 @@ impl WriterView {
         self.dialogs.update(cx, |d, cx| d.open_form(spec, window, cx));
     }
 
+    /// What a new style starts from: 基于 the caret's paragraph style.
+    fn style_seed(&self) -> StyleDef { StyleDef { based_on: Some(self.current_style().unwrap_or_else(|| "Normal".into())), ..Default::default() } }
+
     pub(super) fn apply_style_form(&mut self, v: &FormValues, cx: &mut Context<Self>) {
         let id = v.text("id").trim().to_string();
         let list: Vec<StyleDef> = self.core.style_list().into_iter().filter(|s| s.id != id).collect();
         let opt = |k: &str| v.num(k).filter(|_| !v.text(k).trim().is_empty());
         let c = v.text("color").trim().trim_start_matches('#');
-        let old = self.core.style_def(&id).unwrap_or_default();
-        // A check box left as it was keeps "not set".
-        let flag = |k: &str, was: Option<bool>| if v.check(k) == was.unwrap_or(false) { was } else { Some(v.check(k)) };
-        let def = StyleDef {
+        let old = self.core.style_def(&id).unwrap_or_else(|| self.style_seed());
+        let mut def = StyleDef {
             id: id.clone(), name: v.text("name").trim().to_string(),
             based_on: v.list("base").filter(|i| *i > 0).and_then(|i| list.get(i - 1)).map(|s| s.id.clone()),
             font: Some(v.text("font").trim().to_string()).filter(|f| !f.is_empty()),
             size: opt("size"), color: (!c.is_empty()).then(|| u32::from_str_radix(c, 16).ok()).flatten(),
-            bold: flag("bold", old.bold), italic: flag("italic", old.italic),
+            bold: old.bold, italic: old.italic,
             align: Some(ALIGNS[v.choice("align").min(ALIGNS.len() - 1)].0.to_string()).filter(|a| !a.is_empty()),
             space_before: opt("before").map(|p| p * PT), space_after: opt("after").map(|p| p * PT),
             line_spacing: opt("line"), indent_left: opt("left").map(px_of_cm), indent_first: opt("first").map(px_of_cm),
         };
+        // A check box that agrees with what the style looks like anyway keeps "not set".
+        let look = self.core.style_look(&def);
+        if v.check("bold") != look.0 { def.bold = Some(v.check("bold")); }
+        if v.check("italic") != look.1 { def.italic = Some(v.check("italic")); }
         let new = self.core.style_def(&id).is_none() || self.core.doc.styles.iter().all(|s| s.id != id) && pureoffice_core::editor::styles::builtin_level(&id).is_none();
         if self.core.define_style(def) {
             // A new style is applied to the paragraphs it was made from.
@@ -118,8 +124,9 @@ impl WriterView {
             let on = current.as_deref() == Some(s.id.as_str());
             let id = s.id.clone();
             let mut name = div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(s.name.clone());
-            if s.bold == Some(true) || pureoffice_core::editor::styles::builtin_level(&s.id).is_some_and(|l| l > 0) { name = name.font_weight(FontWeight::BOLD); }
-            if s.italic == Some(true) { name = name.italic(); }
+            let (bold, italic) = self.core.style_look(&s);
+            if bold { name = name.font_weight(FontWeight::BOLD); }
+            if italic { name = name.italic(); }
             if let Some(c) = s.color { name = name.text_color(crate::theme::c(c)); }
             list = list.child(div().id(("style-row", i)).h(px(26.)).mx(px(4.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(3.)).text_size(px(12.)).text_color(Theme::text()).cursor_pointer()
                 .when(on, |d| d.bg(Theme::fill_turninto_active()))
@@ -184,6 +191,28 @@ mod tests {
         v.delete_named_style(&id, cx);
         assert!(v.core.doc.styles.is_empty());
         assert_eq!(v.core.block(a).unwrap().ext, None);
+        // 标题 is bold of itself: its box starts checked, and only taking the check out makes it 不加粗.
+        let look = |v: &WriterView| { let b = v.core.block(b).unwrap(); let m = b.text.spans().next().unwrap().1.clone(); (matches!(b.kind, BlockKind::Heading { .. }), m.bold, m.regular()) };
+        v.open_style_dialog(None, window, cx);
+        v.dialogs.update(cx, |d, cx| d.set_form_text("name", "章", cx));
+        let values = v.dialogs.read(cx).form_values(cx).unwrap();
+        assert!(values.check("bold") && !values.check("italic"));
+        v.apply_form(&values, window, cx);
+        let id = v.current_style().unwrap();
+        assert_eq!((v.core.style_def(&id).unwrap().bold, look(v)), (None, (true, false, false)));
+        for (on, want) in [(0, (true, false, true)), (1, (true, true, false))] {
+            v.open_style_dialog(Some(id.clone()), window, cx);
+            v.dialogs.update(cx, |d, cx| d.set_form_pick("bold", on, cx));
+            let values = v.dialogs.read(cx).form_values(cx).unwrap();
+            v.apply_form(&values, window, cx);
+            assert_eq!((v.core.style_def(&id).unwrap().bold, look(v)), (Some(on == 1), want));
+        }
+        // 基于 changed to 正文 with the check left in: it is what the style then says.
+        v.open_style_dialog(None, window, cx);
+        v.dialogs.update(cx, |d, cx| { d.set_form_text("name", "段", cx); d.set_form_pick("base", 1, cx); });
+        let values = v.dialogs.read(cx).form_values(cx).unwrap();
+        v.apply_form(&values, window, cx);
+        assert_eq!((v.core.style_def(&v.current_style().unwrap()).unwrap().bold, look(v)), (Some(true), (false, true, false)));
         // The ribbon exposes the pane and the dialogs.
         let ids: Vec<_> = super::super::ribbon::ribbon().commands().iter().map(|c| c.id).collect();
         for id in ["rb-styles-pane", "rb-style-new", "rb-style-modify"] { assert!(ids.contains(&id), "{id}"); }

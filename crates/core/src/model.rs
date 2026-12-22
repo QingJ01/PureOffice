@@ -140,6 +140,10 @@ pub struct MarkExt {
     /// 索引项 (`XE "主:次"`) marked on this text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
+    /// 不加粗, said outright (`w:b w:val="0"`): a heading is bold of itself,
+    /// so `Marks::bold` being off is not enough there. Kept in headings only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub regular: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -147,6 +151,9 @@ pub enum Enclose { #[default] Circle, Square, Triangle, Diamond }
 
 impl Marks {
     pub fn ext(&self) -> MarkExt { self.ext.as_deref().cloned().unwrap_or_default() }
+    /// Not bold even in a heading (see [`MarkExt::regular`]).
+    pub fn regular(&self) -> bool { !self.bold && self.ext.as_deref().is_some_and(|e| e.regular) }
+    pub fn set_regular(&mut self, on: bool) { if on != self.ext.as_deref().is_some_and(|e| e.regular) { self.ext_mut(|e| e.regular = on); } }
     /// The run is no part of a 域 (typing beside one, its value merged in).
     pub fn clear_field(&mut self) { self.ext_mut(|e| { e.field = None; e.field_id = None; }); }
     /// The 域 the run shows: its code and which one it is.

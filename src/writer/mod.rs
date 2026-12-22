@@ -1517,6 +1517,7 @@ impl WriterView {
         let brush: &'static crate::model::Marks = Box::leak(Box::new(brush.clone()));
         self.core.apply_marks(move |m| {
             m.bold = brush.bold;
+            m.set_regular(brush.regular());
             m.italic = brush.italic;
             m.underline = brush.underline;
             m.strike = brush.strike;
@@ -1851,6 +1852,7 @@ impl WriterView {
     pub fn clear_format(&mut self, cx: &mut Context<Self>) {
         let clear = |m: &mut crate::model::Marks| {
             m.bold = false;
+            m.set_regular(false);
             m.italic = false;
             m.underline = false;
             m.strike = false;

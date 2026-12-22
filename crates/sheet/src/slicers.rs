@@ -237,6 +237,14 @@ fn remove_name(book: &str, name: &str) -> String {
     out
 }
 
+/// Numbers by value, then text, then blanks: one order for a column that mixes
+/// them (sorting by an order that isn't one can panic).
+fn slicer_order(x: &str, y: &str) -> std::cmp::Ordering {
+    let rank = |s: &str| match s.parse::<f64>() { Ok(n) => (0, n), _ => (1 + s.is_empty() as u8, 0.) };
+    let (a, b) = (rank(x), rank(y));
+    a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then_with(|| x.cmp(y))
+}
+
 impl Workbook {
     pub fn slicers_on(&self, sheet: u32) -> Vec<(usize, &Slicer)> {
         let Some(name) = self.sheet_name(sheet) else { return vec![] };
@@ -284,7 +292,7 @@ impl Workbook {
         let col = t.range.1 + k as i32;
         let (a, b) = t.data_rows();
         let mut values: Vec<String> = (a..=b).map(|r| self.model.get_formatted_cell_value(sheet, r, col).unwrap_or_default()).collect();
-        values.sort_by(|x, y| match (x.parse::<f64>(), y.parse::<f64>()) { (Ok(p), Ok(q)) => p.total_cmp(&q), _ => x.cmp(y) });
+        values.sort_by(|x, y| slicer_order(x, y));
         values.dedup();
         let picked = t.filter.as_ref().and_then(|f| f.cols.iter().find_map(|c| match c { crate::FilterCol::Values { col: id, values } if *id == k as u32 => Some(values.clone()), _ => None }));
         Some((ti, col, values.into_iter().map(|v| { let on = picked.as_ref().is_none_or(|p| p.contains(&v)); (v, on) }).collect()))
@@ -388,6 +396,32 @@ mod tests {
         let again = Workbook::open(&back.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "slicers").unwrap();
         assert_eq!((again.x.slicers.len(), again.x.drawings.len()), (1, 1));
         assert!(again.slicer_items(0).is_some());
+    }
+
+    /// Numbers and text in one column have one order (sorting used to panic).
+    #[test]
+    fn slicer_values_that_mix_numbers_and_text_sort() {
+        let mut wb = Workbook::new("mixed");
+        wb.model.set_user_input(0, 1, 1, "编号").unwrap();
+        for r in 0..120i32 {
+            let v = match r % 6 { 0 => format!("{r}a"), 1 => r.to_string(), 2 => format!("'{}", r % 7), 3 => String::new(), 4 => format!("-{r}"), _ => format!("甲{r}") };
+            wb.model.set_user_input(0, r + 2, 1, &v).unwrap();
+        }
+        wb.model.set_user_input(0, 122, 1, "完").unwrap();
+        wb.create_table(0, (1, 1, 122, 1), true, "TableStyleMedium2", "表", "列").unwrap();
+        let i = wb.add_slicer(0, 0, "编号", 0).unwrap();
+        let got: Vec<String> = wb.slicer_items(i).unwrap().2.into_iter().map(|x| x.0).collect();
+        let numbers: Vec<f64> = got.iter().map_while(|v| v.parse().ok()).collect();
+        assert!(numbers.len() > 40 && numbers.is_sorted() && got[numbers.len()..].iter().all(|v| v.parse::<f64>().is_err()), "{got:?}");
+        assert!(got.iter().collect::<std::collections::HashSet<_>>().len() == got.len());
+        let sort = |v: &[&str]| { let mut v: Vec<String> = v.iter().map(|s| s.to_string()).collect(); v.sort_by(|x, y| slicer_order(x, y)); v };
+        assert_eq!(sort(&["1a", "", "10", "2", "1.0", "b", "1", "-3"]), ["-3", "1", "1.0", "2", "10", "1a", "b", ""]);
+        // Whatever the three values are, their order is an order.
+        let v = ["2", "10", "1a", "", "inf", "NaN", "-0", "0", "甲"];
+        for a in v { for b in v { for c in v {
+            assert_eq!(slicer_order(a, b), slicer_order(b, a).reverse());
+            if slicer_order(a, b).is_le() && slicer_order(b, c).is_le() { assert!(slicer_order(a, c).is_le(), "{a} {b} {c}"); }
+        } } }
     }
 
     #[test]

@@ -589,7 +589,9 @@ impl DocxWriter<'_> {
             write!(s, "<w:bookmarkStart w:id=\"{id}\" w:name=\"_Toc{id:06}\"/>").unwrap();
         }
         let style = self.style_props(ppr.split_once("<w:pStyle w:val=\"").and_then(|(_, s)| s.split_once('"')).map(|s| s.0));
-        let outer = std::mem::replace(&mut self.style_bi, (style.bold == Some(true), style.italic == Some(true)));
+        // A heading's run that is not bold and doesn't say so outright is bold
+        // here all the same (only headings have a bookmark).
+        let outer = std::mem::replace(&mut self.style_bi, (style.bold == Some(true) && bookmark.is_none(), style.italic == Some(true)));
         s.push_str(&self.runs(text));
         self.style_bi = outer;
         if let Some(id) = bookmark {
@@ -990,9 +992,11 @@ impl DocxWriter<'_> {
                     let bookmark = self.bookmarks;
                     let mut text = b.text.clone();
                     if let Some(order) = self.heading_orders.get(&b.id) {
-                        let (bold, italic) = text.spans().next().map_or((false, false), |(_, m)| (m.bold, m.italic));
+                        let first = text.spans().next().map(|(_, m)| m.clone()).unwrap_or_default();
+                        let mut like = Marks { bold: first.bold, italic: first.italic, ..Default::default() };
+                        like.set_regular(first.regular());
                         let mut numbered = RichText::default();
-                        numbered.push(&format!("{order} "), Marks { bold, italic, ..Default::default() });
+                        numbered.push(&format!("{order} "), like);
                         numbered.append(&text);
                         text = numbered;
                     }
@@ -1714,7 +1718,7 @@ fn run_props_in(m: &Marks, style_bi: (bool, bool)) -> String {
     }
     if m.bold {
         r.push_str("<w:b/><w:bCs/>");
-    } else if style_bi.0 {
+    } else if style_bi.0 || m.regular() {
         r.push_str("<w:b w:val=\"0\"/><w:bCs w:val=\"0\"/>");
     }
     if m.italic {
@@ -3305,6 +3309,54 @@ pub(crate) mod tests {
         let mut c = Core::new(doc);
         assert!(c.define_style(StyleDef { size: Some(30.), ..chapter }));
         assert_eq!([0, 1, 4, 7].map(|i| c.doc.blocks[i].text.spans().next().unwrap().1.size), [Some(30.), Some(30.), Some(30.), None]);
+    }
+
+    /// 不加粗 in a heading is written and read as such (also as the format a
+    /// tracked change had before); elsewhere it needs no saying.
+    #[test]
+    fn a_heading_that_is_not_bold_round_trips() {
+        use crate::{editor::core::Core, model::StyleDef};
+        let mut c = Core::new(Document { blocks: ["一章", "二章", "三章", "正文"].iter().map(|t| Block::text(t)).collect(), ..Default::default() });
+        let ids: Vec<_> = c.doc.blocks.iter().map(|b| b.id).collect();
+        let style = StyleDef { id: "Chapter".into(), name: "章".into(), based_on: Some("Heading1".into()), bold: Some(false), ..Default::default() };
+        assert!(c.define_style(style.clone()) && c.apply_style(&ids[..2], "Chapter"));
+        // Under a style that is bold, a run with nothing of its own stays a bold heading.
+        let strong = StyleDef { id: "Strong".into(), name: "粗".into(), bold: Some(true), ..style.clone() };
+        assert!(c.define_style(strong) && c.apply_style(&ids[2..3], "Strong"));
+        c.block_mut(ids[2]).unwrap().text.update_marks(0..3, |m| m.bold = false);
+        c.doc.tracking.enabled = true;
+        c.doc.tracking.author = "甲".into();
+        c.sel = crate::editor::core::Selection { anchor: crate::editor::core::Pos::new(ids[1], 0), head: crate::editor::core::Pos::new(ids[1], 6) };
+        c.apply_marks(|m| m.bold = true);
+        c.doc.tracking.enabled = false;
+        c.block_mut(ids[0]).unwrap().kind = BlockKind::Heading { level: 1, seq_auto: true };
+        let look = |d: &Document| d.blocks.iter().map(|b| (b.kind.clone(), b.text.spans().map(|(r, m)| (r.len(), m.bold, m.regular(), m.format_revision.as_ref().map(|r| (r.previous.bold, r.previous.regular())))).collect::<Vec<_>>())).collect::<Vec<_>>();
+        let want = look(&c.doc);
+        assert_eq!(want[0].1, [(6, false, true, None)]);
+        assert_eq!(want[1].1, [(6, true, false, Some((false, true)))]);
+        assert_eq!(want[2].1[0], (3, false, false, None));
+        let mut doc = c.doc.clone();
+        for _ in 0..2 {
+            let bytes = export(&doc, &Default::default()).bytes;
+            let parts = unzip(&bytes);
+            check_xml(&parts);
+            // The first with the number in front of it, and what the second was.
+            assert_eq!(parts["word/document.xml"].matches("<w:b w:val=\"0\"/>").count(), 2, "{}", parts["word/document.xml"]);
+            doc = import(&bytes, &ImportOptions::default()).unwrap().doc;
+            assert_eq!(look(&doc), want);
+        }
+        assert_eq!(look(&crate::docxml::parse(&crate::docxml::serialize(&doc)).unwrap()), want);
+        // 正文 (and a table cell) with `w:b` off, as other programs write it.
+        let body = r#"<w:p><w:r><w:rPr><w:b w:val="0"/><w:rPrChange w:id="1" w:author="a" w:date="2024-01-01T00:00:00Z"><w:rPr><w:b w:val="0"/><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>平</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:b w:val="0"/></w:rPr><w:t>格</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let mut parts = unzip(&export(&Document { blocks: vec![Block::text("占位")], ..Default::default() }, &Default::default()).bytes);
+        let xml = &parts["word/document.xml"];
+        let (a, b) = (xml.find("<w:p>").unwrap(), xml.find("<w:sectPr").unwrap());
+        let xml = format!("{}{body}{}", &xml[..a], &xml[b..]);
+        parts.insert("word/document.xml".into(), xml);
+        let got = import(&zip_parts(&parts), &ImportOptions::default()).unwrap().doc;
+        let mut seen = 0;
+        got.for_each_block(|b| for (_, m) in b.text.spans() { seen += 1; assert!(m.ext.is_none() && m.format_revision.as_ref().is_none_or(|r| r.previous.ext.is_none()), "{m:?}"); });
+        assert!(seen >= 1);
     }
 
     /// 正文 and 标题 1–3 modified in the document: the definitions come back as

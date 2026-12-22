@@ -370,7 +370,7 @@ fn spans_for(rt: &RichText, spec: &TextSpec) -> Vec<Span> {
                 text: rt.text[a..b].to_string(),
                 font: family,
                 size: m.size.map(|pt|pt*crate::page::PX_PER_PT).unwrap_or(spec.size),
-                bold: if m.code && !spec.mono { m.bold && bold() } else { m.bold || spec.weight.0 >= 600. },
+                bold: if m.code && !spec.mono { m.bold && bold() } else { m.bold || spec.weight.0 >= 600. && !m.regular() },
                 italic: m.italic || spec.italic,
                 color,
                 bg,
@@ -663,6 +663,23 @@ mod tests {
     fn text_count(items:&[super::Item], needle:&str)->usize {items.iter().map(|item|match item {super::Item::Text {spans,..}=>spans.iter().map(|s|s.text.matches(needle).count()).sum(),super::Item::TextRow {groups,..}=>groups.iter().flat_map(|(spans,_)|spans).map(|s|s.text.matches(needle).count()).sum(),super::Item::Clip {items,..}|super::Item::Transform {items,..}|super::Item::Opacity {items,..}=>text_count(items,needle),_=>0}).sum()}
     fn strip_transparent_text(items:&mut Vec<super::Item>) {items.retain(|item|!matches!(item,super::Item::Text {spans,..} if !spans.is_empty()&&spans.iter().all(|s|s.color.a==0.)));for item in items {match item {super::Item::Clip {items,..}|super::Item::Transform {items,..}|super::Item::Opacity {items,..}=>strip_transparent_text(items),_=>{}}}}
     fn differing_pixels(a:&[u8],b:&[u8])->usize {a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).filter(|(x,y)|x[..3]!=y[..3]).count()}
+
+    /// A heading's runs are bold in the PDF unless they say 不加粗.
+    #[test]
+    fn a_heading_that_is_not_bold_prints_so() {
+        use crate::model::{Block, BlockKind, Marks, RichText};
+        let mut regular = Marks::default();
+        regular.set_regular(true);
+        let mut t = RichText::plain("甲");
+        t.push("乙", regular.clone());
+        t.push("丙", Marks { bold: true, ..regular });
+        let doc = crate::model::Document { blocks: vec![Block::new(BlockKind::Heading { level: 1, seq_auto: false }, t)], ..Default::default() };
+        let setup = crate::page::PageSetup::default();
+        let pages = super::layout::paginate(&doc, &setup, &mut |b, s, w| super::layout::para_lines(&b.text.text, s, w));
+        let out = super::build(&doc, &setup, &pages, &[]).unwrap();
+        let bold: Vec<_> = out.pages[0].items.iter().flat_map(item_spans).filter(|s| "甲乙丙".contains(&s.text)).map(|s| (s.text.clone(), s.bold)).collect();
+        assert_eq!(bold, [("甲".into(), true), ("乙".into(), false), ("丙".into(), true)]);
+    }
 
     /// 水印 / 页面边框 / 分栏 reach the PDF: the turned, faded watermark text
     /// stays searchable, borders stroke in their color, columns keep each

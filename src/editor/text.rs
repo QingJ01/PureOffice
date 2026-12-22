@@ -554,7 +554,7 @@ fn font_for(spec: &TextSpec, m: &Marks) -> Font {
         family,
         features: FontFeatures::default(),
         fallbacks: Some(FontFallbacks::from_fonts(vec!["PingFang SC".into(), "Apple Color Emoji".into()])),
-        weight: if m.bold { bold_weight() } else { spec.weight },
+        weight: if m.bold { bold_weight() } else if m.regular() { FontWeight::NORMAL } else { spec.weight },
         style: if m.italic || spec.italic { FontStyle::Italic } else { FontStyle::Normal },
     }
 }
@@ -1436,6 +1436,19 @@ pub fn hit_test(cache: &LayoutCache, p: Point<Pixels>, candidates: &[BlockId]) -
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    /// 不加粗 beats the weight a heading's text has of itself; 加粗 beats both.
+    #[test]
+    fn a_heading_run_can_be_regular() {
+        use crate::model::{BlockKind, Marks};
+        let spec = crate::writer::render::spec_for(&crate::writer::layout::run_style(&BlockKind::Heading { level: 1, seq_auto: false }, 0), 1.);
+        let mut m = Marks::default();
+        assert!(super::font_for(&spec, &m).weight.0 >= 600.);
+        m.set_regular(true);
+        assert_eq!(super::font_for(&spec, &m).weight, gpui::FontWeight::NORMAL);
+        m.bold = true;
+        assert!(super::font_for(&spec, &m).weight.0 >= 600.);
+    }
+
     /// Editor text shapes CJK through CoreText's PingFang fallback, while CJK
     /// punctuation loads the PingFang SC family (`CJK_PUNCT_FONT`): both must
     /// keep drawing the right glyphs.

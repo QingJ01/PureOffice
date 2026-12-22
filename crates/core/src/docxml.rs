@@ -1288,6 +1288,7 @@ fn walk_inline(nodes: &[Node], marks: &Marks, out: &mut RichText) -> Result<()> 
                         if e.attr("format-track") == Some("true") {
                             let mut previous = Marks::default();
                             previous.bold = e.attr("format-old-bold") == Some("true");
+                            previous.set_regular(e.attr("format-old-regular") == Some("true"));
                             previous.italic = e.attr("format-old-italic") == Some("true");
                             previous.underline = e.attr("format-old-underline") == Some("true");
                             previous.strike = e.attr("format-old-strike") == Some("true");
@@ -2067,7 +2068,7 @@ fn wrappers(m: &Marks) -> Vec<(String, &'static str)> {
             open.push_str(" format-track=\"true\"");
             open.push_str(&revision_metadata_attrs("format", &r.metadata));
             let p = &r.previous;
-            for (name, value) in [("bold", p.bold), ("italic", p.italic), ("underline", p.underline), ("strike", p.strike), ("code", p.code)] {
+            for (name, value) in [("bold", p.bold), ("regular", p.regular()), ("italic", p.italic), ("underline", p.underline), ("strike", p.strike), ("code", p.code)] {
                 if value { open.push_str(&format!(" format-old-{name}=\"true\"")); }
             }
             if let Some(c) = &p.text_color { open.push_str(&format!(" format-old-text-color=\"{}\"", esc_attr(&c.0))); }
