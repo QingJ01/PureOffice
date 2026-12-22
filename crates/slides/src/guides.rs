@@ -2,7 +2,7 @@
 //! (`p:slideViewPr/p:cSldViewPr/p:guideLst`, positions in 1/8 pt), whether
 //! objects snap to the grid, guide visibility and the grid spacing.
 
-use crate::xml::{El, parse};
+use crate::xml::{El, parse, start_tag};
 use crate::{EMU_PER_PT, Presentation};
 use pureoffice_opc::{REL, Rel, next_rel_id};
 
@@ -52,18 +52,32 @@ fn slide_view_xml(v: &View, cview: &str) -> String {
     format!(r#"<p:slideViewPr><p:cSldViewPr snapToGrid="{}" snapToObjects="{}" showGuides="{}">{cview}<p:guideLst>{guides}</p:guideLst></p:cSldViewPr></p:slideViewPr>"#, u8::from(v.snap_grid), u8::from(v.snap_objects), u8::from(v.show_guides))
 }
 
+/// `xml` with a root that can take our elements: an empty one (`<p:viewPr/>`)
+/// is opened, and the prefixes they use are declared.
+fn open_root(xml: &str, root: &El) -> String {
+    let (end, empty) = start_tag(xml, root);
+    let mut tag = xml[root.span.0..end - 1 - empty as usize].trim_end().to_string();
+    for ns in NS.split(' ') {
+        let prefix = ns.split('=').next().unwrap_or_default();
+        if prefix != "xmlns:r" && !root.attrs.iter().any(|(k, _)| k == prefix) { tag.push(' '); tag.push_str(ns); }
+    }
+    let close = if empty { format!("</{}>", root.name) } else { String::new() };
+    format!("{}{tag}>{close}{}", &xml[..root.span.0], &xml[end..])
+}
+
 /// `xml` with the slide view and grid of `v`; everything else is kept.
 pub(crate) fn patch(xml: Option<&str>, v: &View) -> String {
     const CVIEW: &str = r#"<p:cViewPr varScale="1"><p:scale><a:sx n="100" d="100"/><a:sy n="100" d="100"/></p:scale><p:origin x="0" y="0"/></p:cViewPr>"#;
     let grid = format!(r#"<p:gridSpacing cx="{0}" cy="{0}"/>"#, v.grid);
-    let Some((xml, root)) = xml.and_then(|x| parse(x).map(|r| (x, r))).filter(|(_, r)| r.local() == "viewPr") else {
+    let opened = xml.and_then(|x| parse(x).filter(|r| r.local() == "viewPr").map(|r| open_root(x, &r)));
+    let Some((xml, root)) = opened.as_deref().and_then(|x| parse(x).map(|r| (x, r))) else {
         return format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{}<p:viewPr {NS}>{}{grid}</p:viewPr>"#, "\n", slide_view_xml(v, CVIEW));
     };
     let raw = |e: &El| &xml[e.span.0..e.span.1];
     let old = root.el("slideViewPr");
     let cview = old.and_then(|s| s.path(&["cSldViewPr", "cViewPr"])).map(raw).unwrap_or(CVIEW);
     let mut edits: Vec<((usize, usize), String)> = vec![];
-    let after_root = || xml[root.span.0..].find('>').map(|i| root.span.0 + i + 1).unwrap_or(root.span.0);
+    let after_root = || start_tag(xml, &root).0;
     match old {
         Some(s) => edits.push((s.span, slide_view_xml(v, cview))),
         None => { let at = root.el("normalViewPr").map_or_else(after_root, |n| n.span.1); edits.push(((at, at), slide_view_xml(v, cview))); }
@@ -109,6 +123,24 @@ mod tests {
         assert!(xml.contains("<p:normalViewPr>") && xml.contains(r#"<p:guide orient="horz" pos="2160"/>"#), "{xml}");
     }
 
+    /// A file whose view settings are an empty element keeps an edit through
+    /// save and reopen.
+    #[test]
+    fn an_empty_view_props_part_takes_guides_and_grid() {
+        let mut p = Presentation::new();
+        p.pkg.put("ppt/viewProps.xml", format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:viewPr {NS}/>"), Some(VIEW_CT));
+        let mut p = Presentation::open(&p.save().unwrap()).unwrap();
+        assert_eq!(p.pkg.text("ppt/viewProps.xml").unwrap().matches("viewPr").count(), 1);
+        assert_eq!(p.view, View::default());
+        p.view.guides = vec![Guide { horz: false, pos: 6_096_000 }];
+        p.view.show_guides = true; p.view.grid = 180_000; p.view.dirty = true;
+        let mut back = Presentation::open(&p.save().unwrap()).unwrap();
+        assert_eq!((&back.view.guides, back.view.show_guides, back.view.grid), (&p.view.guides, true, 180_000));
+        back.view.grid = 91_440; back.view.dirty = true;
+        let again = Presentation::open(&back.save().unwrap()).unwrap();
+        assert_eq!((again.view.guides, again.view.grid), (p.view.guides, 91_440));
+    }
+
     #[test]
     fn foreign_view_props_keep_their_other_views() {
         let xml = format!(r#"<?xml version="1.0"?><p:viewPr {NS} lastView="sldView"><p:normalViewPr><p:restoredLeft sz="15620"/></p:normalViewPr><p:slideViewPr><p:cSldViewPr snapToGrid="0"><p:cViewPr><p:scale><a:sx n="75" d="100"/><a:sy n="75" d="100"/></p:scale><p:origin x="10" y="20"/></p:cViewPr><p:guideLst><p:guide orient="horz" pos="1620"/><p:guide pos="2880"/></p:guideLst></p:cSldViewPr></p:slideViewPr><p:notesTextViewPr><p:cViewPr><p:scale><a:sx n="1" d="1"/><a:sy n="1" d="1"/></p:scale><p:origin x="0" y="0"/></p:cViewPr></p:notesTextViewPr><p:extLst/></p:viewPr>"#);
@@ -119,6 +151,21 @@ mod tests {
         let out = patch(Some(&xml), &w);
         assert!(out.contains(r#"<a:sx n="75" d="100"/>"#) && out.contains("<p:notesTextViewPr>") && out.contains(r#"<p:gridSpacing cx="91440" cy="91440"/><p:extLst/>"#), "{out}");
         assert_eq!(read(&out).guides, w.guides);
+        // An empty root is opened, not followed by the settings, whatever it
+        // declares; what it says itself stays.
+        for (xml, keeps) in [
+            (format!(r#"<?xml version="1.0"?><p:viewPr {NS} lastView="sldView"/>"#), r#" lastView="sldView">"#),
+            ("<p:viewPr xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" />\n<!-- </x> -->".into(), "<!-- </x> -->"),
+            (r#"<viewPr xmlns="http://schemas.openxmlformats.org/presentationml/2006/main" x='a>b/>'></viewPr>"#.into(), "x='a>b/>'"),
+        ] {
+            let out = patch(Some(&xml), &w);
+            assert_eq!(read(&out), w, "{out}");
+            let root = parse(&out).unwrap();
+            assert!(out.contains(keeps) && out[root.span.0..root.span.1].contains("gridSpacing"), "{out}");
+            assert!(out[root.span.1..].trim().is_empty() || out[root.span.1..].trim().starts_with("<!--"), "one top-level element: {out}");
+            for ns in ["xmlns:a=", "xmlns:p="] { assert_eq!(out.matches(ns).count(), 1, "{out}"); }
+            assert_eq!(patch(Some(&out), &w), out, "the same again");
+        }
         // No part at all: a new one.
         assert_eq!(read(&patch(None, &w)), w);
     }

@@ -448,18 +448,22 @@ impl Core {
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         let n = plans.len();
-        let caret = self.sel;
+        let Selection { mut anchor, mut head } = self.sel;
         for (id, r, new) in plans.into_iter().rev() {
             let Some(t) = self.text_mut(id) else { continue };
             let mut m = t.marks_at(r.start + t.text[r.start..].chars().next().map_or(0, char::len_utf8));
             m.inline = None;
             let mut rt = RichText::default();
             rt.push(&new, m);
-            t.replace(r, &rt);
+            t.replace(r.clone(), &rt);
+            // The caret stays beside the text it was beside: what follows the
+            // field moves with it, inside the result the end is the limit.
+            for p in [&mut anchor, &mut head] {
+                if p.block != id || p.offset <= r.start { continue; }
+                p.offset = if p.offset >= r.end { p.offset - r.len() + new.len() } else { r.start + new.floor_char_boundary(p.offset - r.start) };
+            }
         }
-        // The caret stays in its paragraph, on a character boundary.
-        let fix = |p: Pos, core: &Core| { let t = core.text_of(p.block).map(|t| t.text.as_str()).unwrap_or(""); let mut o = p.offset.min(t.len()); while !t.is_char_boundary(o) { o -= 1; } Pos::new(p.block, o) };
-        self.sel = Selection { anchor: fix(caret.anchor, self), head: fix(caret.head, self) };
+        self.sel = Selection { anchor, head };
         n
     }
 }
@@ -524,6 +528,54 @@ mod tests {
         c.sel = Selection::caret(Pos::new(b, 0));
         c.paste_blocks(vec![copy]);
         assert_eq!(c.fields().len(), 6);
+    }
+
+    /// The caret and a selection keep their place in the text while the
+    /// results before them get longer and shorter.
+    #[test]
+    fn the_selection_moves_with_results_that_change_length() {
+        let mut c = core(&["", "别段"]);
+        let (a, b) = (c.doc.blocks[0].id, c.doc.blocks[1].id);
+        c.sel = Selection::caret(Pos::new(a, 0));
+        c.insert_text("Dear ");
+        assert!(c.insert_field("MERGEFIELD name", "Ann"));
+        assert!(c.insert_field("MERGEFIELD title", "博士"));
+        c.insert_text(", welcome");
+        let fill = |c: &mut Core, name: &str, title: &str| { c.update_fields(|_, code| Some(if code.contains("name") { name } else { title }.to_string())); };
+        let around = |c: &Core| { let t = &c.text_of(a).unwrap().text; let (x, y) = (c.sel.anchor.offset, c.sel.head.offset); (t[..x.min(y)].to_string(), t[x.min(y)..x.max(y)].to_string(), x <= y) };
+        // Right after both, right between them, and right before.
+        for (at, long, short) in [("Dear Ann博士".len(), "Dear Alexander教授先生", "Dear Al师"), ("Dear Ann".len(), "Dear Alexander", "Dear Al"), ("Dear ".len(), "Dear ", "Dear ")] {
+            fill(&mut c, "Ann", "博士");
+            c.sel = Selection::caret(Pos::new(a, at));
+            fill(&mut c, "Alexander", "教授先生");
+            assert_eq!(around(&c).0, long);
+            fill(&mut c, "Al", "师");
+            assert_eq!(around(&c).0, short);
+        }
+        // A selection, either way round: the text after, and a whole result.
+        fill(&mut c, "Ann", "博士");
+        let end = c.text_of(a).unwrap().text.len();
+        c.sel = Selection { anchor: Pos::new(a, end), head: Pos::new(a, end - "welcome".len()) };
+        fill(&mut c, "Alexander", "教授先生");
+        assert_eq!(around(&c), ("Dear Alexander教授先生, ".into(), "welcome".into(), false));
+        c.sel = Selection { anchor: Pos::new(a, 5), head: Pos::new(a, "Dear Alexander".len()) };
+        fill(&mut c, "Bo", "");
+        assert_eq!(around(&c), ("Dear ".into(), "Bo".into(), true));
+        // Inside a result: within the new one, never inside a character.
+        fill(&mut c, "Ann", "abcd");
+        c.sel = Selection::caret(Pos::new(a, "Dear Annabcd".len() - 2));
+        fill(&mut c, "Ann", "博士");
+        assert_eq!(around(&c).0, "Dear Ann");
+        // Typing goes on where it was; another paragraph's caret doesn't move; undo.
+        c.sel = Selection::caret(Pos::new(a, "Dear Ann博士".len()));
+        fill(&mut c, "Alexander", "教授");
+        c.insert_text("!");
+        assert_eq!(c.text_of(a).unwrap().text, "Dear Alexander教授!, welcome");
+        c.sel = Selection::caret(Pos::new(b, 3));
+        fill(&mut c, "Al", "师");
+        assert_eq!(c.sel, Selection::caret(Pos::new(b, 3)));
+        assert!(c.undo());
+        assert_eq!(c.text_of(a).unwrap().text, "Dear Alexander教授!, welcome");
     }
 
     #[test]

@@ -54,6 +54,23 @@ impl El {
     }
 }
 
+/// Just past the start tag of `e` in the `xml` it was parsed from (a `>` in
+/// an attribute's value is not its end), and whether that is all of it
+/// (`<p:viewPr/>`).
+pub fn start_tag(xml: &str, e: &El) -> (usize, bool) {
+    let raw = &xml.as_bytes()[e.span.0..e.span.1];
+    let mut quote = None;
+    for (i, &c) in raw.iter().enumerate() {
+        match quote {
+            Some(q) => if c == q { quote = None; },
+            None if c == b'"' || c == b'\'' => quote = Some(c),
+            None if c == b'>' => return (e.span.0 + i + 1, raw[i - 1] == b'/'),
+            None => {}
+        }
+    }
+    (e.span.1, false)
+}
+
 /// Parse `xml` into its root element.
 pub fn parse(xml: &str) -> Option<El> {
     let mut r = Reader::from_str(xml);

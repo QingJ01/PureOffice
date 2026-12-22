@@ -2030,6 +2030,7 @@ fn set_section_ext(xml: &str, ext: &str) -> String {
         if ext.is_empty() && only { let (a, b) = lst.unwrap().span; out.replace_range(a..b, ""); } else { out.replace_range(old.span.0..old.span.1, ext); }
     } else if !ext.is_empty() {
         match lst {
+            Some(l) if xml::start_tag(&out, l).1 => out.replace_range(l.span.0..l.span.1, &format!("<p:extLst>{ext}</p:extLst>")),
             Some(l) => { let close = out[..l.span.1].rfind("</").unwrap_or(l.span.1); out.insert_str(close, ext); }
             None => { let close = out.rfind("</").unwrap_or(out.len()); out.insert_str(close, &format!("<p:extLst>{ext}</p:extLst>")); }
         }

@@ -946,6 +946,15 @@ fn sections_round_trip_and_follow_slide_edits() {
     let u = Presentation::open(&t.save().unwrap()).unwrap();
     assert!(u.slides.iter().all(|s| s.section.is_none()));
     assert!(!u.pkg.text("ppt/presentation.xml").unwrap().contains("sectionLst"));
+    // An empty extension list takes them too.
+    let mut e = Presentation::open(&t.save().unwrap()).unwrap();
+    let main = e.pkg.text("ppt/presentation.xml").unwrap().replace("</p:presentation>", "<p:extLst/></p:presentation>");
+    e.pkg.put("ppt/presentation.xml", main, None);
+    let mut e = Presentation::open(&e.save().unwrap()).unwrap();
+    assert!(e.pkg.text("ppt/presentation.xml").unwrap().contains("<p:extLst/>"));
+    e.set_section(1, Some("后半"));
+    let e = Presentation::open(&e.save().unwrap()).unwrap();
+    assert_eq!(names(&e)[1].as_deref(), Some("后半"));
     let details = |p: &Presentation| format!("{:?}", p.compatibility_report(pureoffice_opc::FileKind::Ppt));
     assert!(details(&q).contains("Sections cannot"), "legacy PPT warns before dropping sections");
     assert!(!details(&u).contains("Sections cannot"));

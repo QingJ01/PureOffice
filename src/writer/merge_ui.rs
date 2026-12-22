@@ -171,6 +171,8 @@ mod tests {
         assert_eq!(v.core.doc.blocks[0].text.text, "您好，«姓名»");
         v.toggle_merge_preview(cx);
         assert_eq!(v.core.doc.blocks[0].text.text, "您好，张三");
+        // The caret right after the field stays there when the name got shorter.
+        assert_eq!(v.core.sel.head.offset, "您好，张三".len());
         v.merge_step(1, cx);
         assert_eq!((v.core.doc.blocks[0].text.text.as_str(), v.merge_label().as_str()), ("您好，李四", "2 / 2"));
         v.merge_step(1, cx);
