@@ -647,6 +647,24 @@ mod tests {
         });
     }
 
+    /// 插入 › 形状, typed into, saved and opened: white on the fill, as on screen.
+    #[gpui::test]
+    fn a_new_shapes_text_is_white_after_saving(cx: &mut TestAppContext) {
+        let (view, cx) = setup(cx);
+        view.update_in(cx, |v, window, cx| { v.end_edit(window, cx);v.insert_shape("rect", false, cx);v.begin_edit(window, cx); });
+        cx.run_until_parked();
+        draw(cx);
+        cx.simulate_input("white");
+        view.update_in(cx, |v, window, cx| {
+            v.end_edit(window, cx);
+            let back = pureoffice_slides::Presentation::open(&v.pres.clone().save().unwrap()).unwrap();
+            for p in [&v.pres, &back] {
+                let t = p.slides[0].shapes.last().unwrap().text.as_ref().unwrap();
+                assert_eq!((t.plain().as_str(), t.paras[0].runs[0].color.unwrap_or(t.color)), ("white", 0xFFFFFF));
+            }
+        });
+    }
+
     /// A slide number copied from one slide shows the number of the slide it
     /// is pasted into and goes on following it; part of one is only digits.
     #[gpui::test]

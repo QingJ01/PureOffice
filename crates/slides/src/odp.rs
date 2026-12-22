@@ -1237,6 +1237,17 @@ mod tests {
         assert_eq!(reopened.pkg.content_type(SOURCE_PART), Some(SOURCE_CT));
     }
 
+    /// A text colour from the box's own style is in the pptx it is saved as.
+    #[test]
+    fn a_graphic_styles_text_colour_is_saved() {
+        let content = CONTENT.replace(r##"draw:textarea-vertical-align="middle"/></style:style>"##, r##"draw:textarea-vertical-align="middle"/><style:text-properties fo:color="#00AA55"/></style:style>"##);
+        let mut p = import(&package_with(MANIFEST, &content, STYLES)).unwrap().0;
+        let look = |p: &Presentation| { let t = p.slides[0].shapes.iter().find(|s| s.name == "Text frame").unwrap().text.clone().unwrap();(t.color, t.own_color.0, t.paras[0].runs.iter().take(2).map(|r| r.color).collect::<Vec<_>>()) };
+        assert_eq!(look(&p), (0x00AA55, true, vec![Some(0x00AA55), Some(0xC00000)]));
+        let back = Presentation::open(&p.save().unwrap()).unwrap();
+        assert_eq!(look(&back), look(&p));
+    }
+
     #[test]
     fn oversized_source_odp_save_fails_closed_without_losing_document_or_source() {
         let source=oversized_source();

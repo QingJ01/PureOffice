@@ -2828,6 +2828,15 @@ fn nv_patch(xml: String, s: &Shape) -> String {
     format!("{}{el}{}", &xml[..a], &xml[b..])
 }
 
+/// The style of a new shape whose text has a colour of its own, as
+/// PowerPoint's shapes have one: what is typed later, or while the shape is
+/// still empty, takes it too. Its other parts refer to nothing.
+fn style_xml(s: &Shape) -> String {
+    let Some(t) = s.text.as_ref().filter(|t| t.own_color.0) else { return String::new() };
+    let none = |tag: &str| format!(r#"<a:{tag} idx="0"><a:scrgbClr r="0" g="0" b="0"/></a:{tag}>"#);
+    format!(r#"<p:style>{}{}{}<a:fontRef idx="minor"><a:srgbClr val="{}"/></a:fontRef></p:style>"#, none("lnRef"), none("fillRef"), none("effectRef"), hex(t.color))
+}
+
 fn shape_body_xml(s: &Shape) -> String {
     if s.kind==Kind::Group&&s.diagram_parts.is_none()&&!s.raw.is_empty()
         && let Ok(xml)=group_children_xml(s){return xml;}
@@ -2857,8 +2866,10 @@ fn shape_body_xml(s: &Shape) -> String {
                 }
             }
         }
-        if let (Some(t), Some(tb)) = (&s.text, e.el("txBody")) {
-            edits.push((at(tb), txbody_xml_margins(t, "p:txBody",s.text_margins,s.text_margins_explicit||s.text_margins!=DEFAULT_TEXT_MARGINS)));
+        if let Some(t) = &s.text {
+            // A shape read without text gets its first after its style.
+            let place = e.el("txBody").map(at).or_else(|| { let end = at(e.el("style").or(sppr).filter(|_| e.local() == "sp")?).1; Some((end, end)) });
+            if let Some(place) = place { edits.push((place, txbody_xml_margins(t, "p:txBody",s.text_margins,s.text_margins_explicit||s.text_margins!=DEFAULT_TEXT_MARGINS))); }
         }
         edits.sort_by_key(|e| e.0.0);
         let mut out = String::new();
@@ -2919,7 +2930,7 @@ fn shape_body_xml(s: &Shape) -> String {
             let tx = if s.name.starts_with("TextBox") { r#" txBox="1""# } else { "" };
             let text = s.text.as_ref().map(|t| txbody_xml_margins(t, "p:txBody",s.text_margins,s.text_margins_explicit||s.text_margins!=DEFAULT_TEXT_MARGINS)).unwrap_or_default();
             let ph=s.ph.as_ref().map(|(t,i)|format!("<p:ph type=\"{}\"{}/>",esc(t),i.map(|i|format!(" idx=\"{i}\"")).unwrap_or_default())).unwrap_or_default();
-            if let Some(refs)=s.connector_refs{format!(r#"<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="{}" name="{}"/><p:cNvCxnSpPr><a:stCxn id="{}" idx="{}"/><a:endCxn id="{}" idx="{}"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr>{}{text}</p:cxnSp>"#,s.id,esc(&s.name),refs.start_id,refs.start_site,refs.end_id,refs.end_site,sppr_xml(s))}else{format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{}" name="{}"/><p:cNvSpPr{tx}/><p:nvPr>{ph}</p:nvPr></p:nvSpPr>{}{text}</p:sp>"#, s.id, esc(&s.name), sppr_xml(s))}
+            if let Some(refs)=s.connector_refs{format!(r#"<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="{}" name="{}"/><p:cNvCxnSpPr><a:stCxn id="{}" idx="{}"/><a:endCxn id="{}" idx="{}"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr>{}{text}</p:cxnSp>"#,s.id,esc(&s.name),refs.start_id,refs.start_site,refs.end_id,refs.end_site,sppr_xml(s))}else{format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{}" name="{}"/><p:cNvSpPr{tx}/><p:nvPr>{ph}</p:nvPr></p:nvSpPr>{}{}{text}</p:sp>"#, s.id, esc(&s.name), sppr_xml(s), style_xml(s))}
         }
     }
 }

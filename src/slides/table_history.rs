@@ -18,7 +18,10 @@ pub(super) fn mutate(p:&mut Presentation,undo:&mut Vec<Presentation>,redo:&mut V
 pub(super) fn set_text(s:&mut Shape,row:usize,col:usize,text:&str) {
     let Some((row,col))=s.cell_anchor(row,col) else {return;};
     let Some(cell)=s.table.get_mut(row).and_then(|r|r.get_mut(col)) else {return;};if cell.plain()==text {return;}
-    let proto=cell.paras.first().cloned().unwrap_or_default();let run=proto.runs.first().cloned().unwrap_or_default();cell.paras=text.split('\n').map(|line|Para {runs:if line.is_empty() {vec![]} else {vec![Run {text:line.into(),..run.clone()}]},..proto.clone()}).collect();
+    let proto=cell.paras.first().cloned().unwrap_or_default();let run=proto.runs.first().cloned().unwrap_or_default();
+    // Emptied, the cell keeps its formatting on an empty run for what is typed next, like a new table's header.
+    let run=if text.is_empty() {Run {link:None,field:None,..run}} else {run};let keep=text.is_empty()&&run!=Run {text:run.text.clone(),..Default::default()};
+    cell.paras=text.split('\n').map(|line|Para {runs:if line.is_empty()&&!keep {vec![]} else {vec![Run {text:line.into(),..run.clone()}]},..proto.clone()}).collect();
 }
 
 pub(super) struct Drag {pub before:Presentation,pub was_dirty:bool,slide:usize,path:Vec<usize>,col:usize,start_x:f32,scale:f32,widths:Vec<i64>}
@@ -57,6 +60,19 @@ mod tests {
 
     fn deck()->Presentation {let mut p=Presentation::new();let mut s=Shape::new(1,"Table","rect",(0,0,9144000,5486400));s.kind=Kind::Table;s.table=vec![vec![TextBody {scale:1.,..Default::default()};3];3];p.slides[0].shapes=vec![s];p}
     fn same(p:&Presentation,q:&Presentation) {assert!(crate::slides::slides_equal(&p.slides,&q.slides));}
+
+    /// A header cell emptied and typed into again, here or after a save.
+    #[test]
+    fn an_emptied_cell_keeps_its_formatting() {
+        let mut p=Presentation::new();p.slides[0].shapes=vec![Shape::new_table(1,(0,0,9144000,5486400),2,2,0x2B6CD8)];p.slides[0].dirty=true;
+        let look=|p:&Presentation,r:usize|p.slides[0].shapes[0].table[r][0].paras[0].runs.iter().map(|r|(r.text.clone(),r.bold,r.color)).collect::<Vec<_>>();
+        for reopen in [false,true] {
+            for r in 0..2 {set_text(&mut p.slides[0].shapes[0],r,0,"Name");set_text(&mut p.slides[0].shapes[0],r,0,"");}
+            assert_eq!((look(&p,0),look(&p,1)),(vec![(String::new(),true,Some(0xFFFFFF))],vec![]));
+            p.slides[0].shapes[0].dirty=true;p.slides[0].dirty=true;if reopen {p=Presentation::open(&p.save().unwrap()).unwrap();}
+            set_text(&mut p.slides[0].shapes[0],0,0,"Total");assert_eq!(look(&p,0),[("Total".into(),true,Some(0xFFFFFF))]);
+        }
+    }
 
     #[test]
     fn table_mutation_sequence_has_one_to_one_undo_redo() {

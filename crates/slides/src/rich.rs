@@ -462,6 +462,58 @@ mod tests {
         assert_eq!(color(&mut body(&[&[]]), &link), None);
     }
 
+    /// A new filled shape's white text is still white when the file is opened again, typed before or after.
+    #[test]
+    fn a_shapes_own_text_colour_round_trips() {
+        let again = |p: &mut crate::Presentation| { p.slides[0].dirty = true;crate::Presentation::open(&p.save().unwrap()).unwrap() };
+        let xml = |p: &crate::Presentation| p.pkg.text(&p.slides[0].part).unwrap();
+        let shape = |id: u32, name: &str, runs: &[Run], own: bool| {
+            let mut s = crate::Shape::new(id, name, "rect", (0, 0, 3_000_000, 1_000_000));let mut t = body(&[runs]);
+            if own { s.fill = Some(0x2B6CD8);t.color = 0xFFFFFF;t.own_color = Hint(true); }
+            s.text = Some(t);s
+        };
+        let look = |p: &crate::Presentation| p.slides[0].shapes.iter().map(|s| { let t = s.text.as_ref().unwrap();(flat(t), t.color, t.own_color.0, t.paras[0].runs.first().and_then(|r| r.color), s.fill, s.line) }).collect::<Vec<_>>();
+        let mut p = crate::Presentation::new();
+        p.slides[0].shapes = vec![shape(5, "Shape 5", &[run("typed")], true), shape(6, "Shape 6", &[], true), shape(7, "TextBox 7", &[run("plain")], false)];
+        let mut back = again(&mut p);
+        let (white, plain) = (|t: &str| (t.to_string(), 0xFFFFFF, true, None, Some(0x2B6CD8), None), |t: &str| (t.to_string(), 0, false, None, None, None));
+        assert_eq!(look(&back), [white("typed"), white(""), plain("plain")]);
+        assert_eq!(xml(&back).matches("<p:style>").count(), 2, "a text box goes on following the theme");
+        // Edited after that, with the fill gone: the style stays one, and gives no fill or line of its own.
+        for s in &mut back.slides[0].shapes { let t = s.text.as_mut().unwrap();let n = flat(t).len();replace(t, n..n, "!", &Run::default());s.dirty = true; }
+        let s = &mut back.slides[0].shapes[0];s.fill = None;s.restyled = true;
+        let last = again(&mut back);
+        assert_eq!(look(&last), [("typed!".into(), 0xFFFFFF, true, None, None, None), white("!"), plain("plain!")]);
+        assert_eq!(xml(&last).matches("<p:style>").count(), 2);
+    }
+
+    /// Another program's shape keeps the style it came with, and one read
+    /// without any text body keeps what is typed into it.
+    #[test]
+    fn typing_into_opened_shapes_keeps_their_style_and_the_text() {
+        let style = r#"<p:style><a:lnRef idx="2"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style>"#;
+        let sp = |id: u32, rest: &str| format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="Shape {id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3000000" cy="1000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>{rest}</p:sp>"#);
+        let mut p = crate::Presentation::new();p.slides[0].shapes.clear();p.slides[0].dirty = true;
+        let mut pkg = pureoffice_opc::Package::read(&p.save().unwrap()).unwrap();let part = p.slides[0].part.clone();
+        let words = "<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>words</a:t></a:r></a:p></p:txBody>";
+        let shapes = [sp(5, &format!("{style}{words}")), sp(6, style), sp(7, "")].concat();
+        let xml = pkg.text(&part).unwrap().replacen("</p:spTree>", &format!("{shapes}</p:spTree>"), 1);pkg.put(&part, xml, None);
+        let mut p = crate::Presentation::open(&pkg.write()).unwrap();
+        assert_eq!(p.slides[0].shapes.iter().map(|s| s.text.as_ref().map(flat)).collect::<Vec<_>>(), [Some("words".into()), None, None]);
+        for s in &mut p.slides[0].shapes {
+            let t = s.text.get_or_insert_with(|| body(&[&[]]));let n = flat(t).len();replace(t, n..n, " typed", &Run::default());s.dirty = true;
+        }
+        // One of them restyled at the same time.
+        p.slides[0].shapes[1].fill = Some(0x00FF00);p.slides[0].shapes[1].restyled = true;p.slides[0].dirty = true;
+        let back = crate::Presentation::open(&p.save().unwrap()).unwrap();
+        let xml = back.pkg.text(&part).unwrap();
+        assert_eq!((xml.matches(style).count(), xml.matches("<p:style>").count(), xml.matches("<p:txBody>").count()), (2, 2, 3), "{xml}");
+        assert!(xml.contains(&format!("{style}<p:txBody>")) && !xml.contains("FFFFFF"), "{xml}");
+        let look: Vec<_> = back.slides[0].shapes.iter().map(|s| { let t = s.text.as_ref().unwrap();(flat(t), t.color, t.own_color.0) }).collect();
+        assert_eq!(look, [("words typed".into(), 0xFFFFFF, true), (" typed".into(), 0xFFFFFF, true), (" typed".into(), 0, false)]);
+        assert_eq!(back.slides[0].shapes[1].fill, Some(0x00FF00));
+    }
+
     #[test]
     fn paragraph_indents_round_trip() {
         let mut t = body(&[&[run("one")]]);
