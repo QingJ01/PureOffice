@@ -62,9 +62,9 @@ impl Workbook {
                             if row.height!=0.&&(!row.height.is_finite()||!(0.1..=409.6).contains(&row.height)) {r.add("sheet.row-height","XLS 行高须为 0.1–409.6 磅（零行高按隐藏行保存）；请另存为 .xlsx","XLS row heights must be 0.1–409.6 points (zero-height rows are saved as hidden); save as .xlsx",true);}
                         }
                     }
-                    for (row,col,_) in ws.sheet_data.cells() {
+                    for (row,col,cell) in ws.sheet_data.cells() {
                         let content=self.content_in_ranges(si,row,col);
-                        if content.starts_with('=')&&crate::xls_formula::compile_with_names(&content,&names,&name_indexes,si as usize).is_none() {
+                        if cell.has_formula()&&crate::xls_formula::compile_with_names(&content,&names,&name_indexes,si as usize).is_none() {
                             r.add("sheet.formulas","部分公式无法转为 XLS，保存后只能保留计算结果","Some formulas cannot be compiled to XLS and will be saved as calculated values only",false);
                         }
                         if content.encode_utf16().count()>32767 {r.add("sheet.string-limit","单元格文本超出 XLS 的 32767 字符限制；请缩短内容","Cell text exceeds the XLS limit of 32767 characters; shorten the content",true);}

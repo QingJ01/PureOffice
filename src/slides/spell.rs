@@ -223,19 +223,18 @@ impl SlidesView {
         self.changed(cx);
         true
     }
-
-    /// 审阅 › 拼写检查 (F7).
-    pub(super) fn open_spell_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show.is_some() { return }
-        self.end_edit(window, cx);
-        if self.editing { return }
-        self.ext.spell.menu = None;
-        crate::spell::open_dialog(self, window, cx)
-    }
 }
 
 impl SpellSource for SlidesView {
     type Key = (usize, Place);
+
+    fn spell_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.show.is_some() { return false }
+        self.end_edit(window, cx);
+        if self.editing { return false }
+        self.ext.spell.menu = None;
+        true
+    }
 
     /// Slide by slide in z order, notes last on each (like 查找).
     fn spell_segments(&self, _: &App) -> Vec<((usize, Place), String)> {

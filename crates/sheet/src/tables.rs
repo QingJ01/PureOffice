@@ -448,7 +448,7 @@ impl Workbook {
         let mut totals = vec![];
         if moves && k1 <= k2 {
             for c in k1..=k2 {
-                let mut v = self.model.get_cell_content(sheet, from, c)?;
+                let mut v = self.raw_input(sheet, from, c);
                 if v.starts_with('=') { for n in (old_c1..=old_c2).map(column_name) { v = swap_rows(&v, &n, data, t.data_rows()); } }
                 totals.push((c, v, self.model.get_cell_style(sheet, from, c)?));
             }

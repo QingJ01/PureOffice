@@ -41,6 +41,11 @@ pub fn explain(value: &str) -> (&'static str, &'static str) {
 }
 
 impl Workbook {
+    /// Whether a cell holds a formula: text can begin with `=` too.
+    pub fn has_formula(&self, sheet: u32, r: i32, c: i32) -> bool {
+        self.model.get_model().workbook.worksheet(sheet).ok().and_then(|w| w.cell(r, c)).is_some_and(|c| c.has_formula())
+    }
+
     /// A cell's content, with the cells `Table1[列]` stands for in its place.
     pub(crate) fn content_in_ranges(&self, sheet: u32, r: i32, c: i32) -> String {
         self.model.get_model().get_cell_formula_ranges(sheet, r, c).ok().flatten().unwrap_or_else(|| self.model.get_cell_content(sheet, r, c).unwrap_or_default())

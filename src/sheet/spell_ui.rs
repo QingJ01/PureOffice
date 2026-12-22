@@ -105,18 +105,18 @@ impl SheetView {
             Err(e) => { self.note = Some(e.into()); cx.notify(); false }
         }
     }
-
-    /// 审阅 › 拼写检查 (F7): what is being typed goes in first.
-    pub(super) fn open_spell_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dlg.is_some() { return }
-        self.commit(cx);
-        self.x.spell.menu = None;
-        crate::spell::open_dialog(self, window, cx)
-    }
 }
 
 impl SpellSource for SheetView {
     type Key = (u32, i32, i32);
+
+    /// What is being typed goes in first, unless a rule asks about it.
+    fn spell_prepare(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.dlg.is_some() { return false }
+        self.commit(cx);
+        self.x.spell.menu = None;
+        self.dlg.is_none()
+    }
 
     fn spell_segments(&self, _: &App) -> Vec<((u32, i32, i32), String)> {
         let sheet = self.sheet();
@@ -261,6 +261,27 @@ mod tests {
         assert_eq!(content(&view, cx, 3, 1), "Teh end");
         view.update(cx, |v, cx| v.undo(cx));
         assert_eq!(content(&view, cx, 1, 1), "We recieve mail");
+
+        // From the Ribbon while B4 is being typed: the text goes into B4, not where the first word is.
+        view.update_in(cx, |v, window, cx| {
+            v.select((4, 2), (4, 2), cx);
+            v.begin_edit(window, cx);
+            v.field.update(cx, |f, cx| f.set_text("Anothr note", cx));
+            v.mode = Mode::Enter;
+            let crate::ribbon::Ctl::Big(cmd) = crate::spell::ribbon_group::<SheetView>("check", "live").ctls.remove(0) else { panic!("拼写检查 comes first") };
+            (cmd.run)(v, 1, window, cx);
+        });
+        draw(cx);
+        assert_eq!(content(&view, cx, 4, 2), "Anothr note");
+        let word = |cx: &mut VisualTestContext| view.read_with(cx, |v, cx| (v.cursor(), v.mode == Mode::Ready, v.x.spell.dialog.as_ref().unwrap().read(cx).word().map(String::from)));
+        assert_eq!(word(cx), ((4, 2), true, Some("Anothr".into())));
+        click(cx, "spell-ignore");
+        assert_eq!(word(cx), ((1, 1), true, Some("recieve".into())));
+        click(cx, "spell-close");
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert_eq!((content(&view, cx, 1, 1), content(&view, cx, 4, 2)), ("We recieve mail".into(), "Anothr note".into()));
+        view.update(cx, |v, cx| v.undo(cx));
 
         // 输入时检查拼写 off: nothing drawn, no menu.
         draw(cx);

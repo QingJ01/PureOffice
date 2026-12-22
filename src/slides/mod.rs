@@ -1426,7 +1426,7 @@ impl SlidesView {
             return;
         }
         if k.key=="f5" {self.start_show(0,window,cx);cx.stop_propagation();return;}
-        if k.key=="f7" {self.open_spell_check(window,cx);cx.stop_propagation();return;}
+        if k.key=="f7" {crate::spell::open_dialog(self,window,cx);cx.stop_propagation();return;}
         if !presenter::shortcuts_allowed(self.editing,self.has_focused_text_field(window,cx)) {
             return;
         }

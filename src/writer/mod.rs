@@ -2565,7 +2565,7 @@ impl Render for WriterView {
                 .on_action(cx.listener(|this, _: &BodyText, _, cx| this.set_heading(None, cx)))
                 .on_action(cx.listener(|this, _: &TabKey, _, cx| this.tab_key(false, cx)))
                 .on_action(cx.listener(|this, _: &ShiftTabKey, _, cx| this.tab_key(true, cx)))
-                .on_action(cx.listener(|this, _: &SpellCheck, window, cx| this.open_spell_check(window, cx)))
+                .on_action(cx.listener(|this, _: &SpellCheck, window, cx| crate::spell::open_dialog(this, window, cx)))
                 .on_action(cx.listener(|this, _: &DismissTableMenu, _, cx| {
                     this.spell_menu = None;
                     let closed = this.table_menu.take().is_some()

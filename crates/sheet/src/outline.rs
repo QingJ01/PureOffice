@@ -57,7 +57,7 @@ impl Outline {
     /// The row / column that carries a group's +/- button and `collapsed` flag.
     pub fn summary(&self, rows: bool, g: Group) -> i32 { if (rows && self.above) || (!rows && self.left) { g.start - 1 } else { g.end + 1 } }
     pub fn is_collapsed(&self, rows: bool, g: Group) -> bool { self.collapsed(rows).contains(&(self.summary(rows, g), g.level)) }
-    fn folds(&self, rows: bool) -> Vec<Group> { if self.collapsed(rows).is_empty() { return vec![] } self.groups(rows).into_iter().filter(|g| self.is_collapsed(rows, *g)).collect() }
+    pub(crate) fn folds(&self, rows: bool) -> Vec<Group> { if self.collapsed(rows).is_empty() { return vec![] } self.groups(rows).into_iter().filter(|g| self.is_collapsed(rows, *g)).collect() }
     /// The rows / columns written with `collapsed="1"`.
     fn flagged(&self, rows: bool) -> BTreeSet<i32> { self.collapsed(rows).iter().map(|c| c.0).collect() }
 
@@ -283,7 +283,7 @@ impl Workbook {
     pub fn outline(&self, sheet: u32) -> Outline { self.sheet_name(sheet).map(|n| self.x.sheet(&n).outline).unwrap_or_default() }
     fn outline_mut(&mut self, sheet: u32) -> Option<&mut Outline> { let n = self.sheet_name(sheet)?; Some(&mut self.x.sheet_mut(&n).outline) }
 
-    fn is_hidden(&self, sheet: u32, rows: bool, i: i32) -> bool {
+    pub(crate) fn is_hidden(&self, sheet: u32, rows: bool, i: i32) -> bool {
         if rows { self.model.get_model().is_row_hidden(sheet, i).unwrap_or(false) } else { self.model.get_model().is_column_hidden(sheet, i).unwrap_or(false) }
     }
 

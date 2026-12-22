@@ -20,6 +20,9 @@ use std::rc::Rc;
 pub trait SpellSource: Focusable + Sized + 'static {
     /// Names one run: a paragraph id, (sheet, row, column), (slide, shape, paragraph).
     type Key: Clone + PartialEq + 'static;
+    /// Finish what is being edited (it goes into the document) before the
+    /// text is read; false when the dialog can't open now.
+    fn spell_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool;
     /// Every run to check, in reading order.
     fn spell_segments(&self, cx: &App) -> Vec<(Self::Key, String)>;
     /// Put `text` in place of bytes `range` of run `key`, as one undo step;
@@ -39,6 +42,7 @@ pub trait SpellSource: Focusable + Sized + 'static {
 /// Open 拼写检查 for `v` (the 审阅 command, F7); focuses it when open already.
 pub fn open_dialog<V: SpellSource>(v: &mut V, window: &mut Window, cx: &mut Context<V>) {
     if let Some(d) = v.spell_dialog().clone() { d.update(cx, |d, cx| d.focus_field(window, cx)); return }
+    if !v.spell_prepare(window, cx) { return }
     let segments = v.spell_segments(cx);
     let start = v.spell_start(cx).and_then(|(k, ix)| { let i = segments.iter().position(|s| s.0 == k)?; Some((i, word_start(&segments[i].1, ix))) }).unwrap_or((0, 0));
     let (keys, texts): (Vec<V::Key>, Vec<String>) = segments.into_iter().unzip();
@@ -389,6 +393,7 @@ mod tests {
 
     impl SpellSource for Doc {
         type Key = u32;
+        fn spell_prepare(&mut self, _: &mut Window, _: &mut Context<Self>) -> bool { true }
         fn spell_segments(&self, _: &App) -> Vec<(u32, String)> { self.paras.clone() }
         fn spell_replace(&mut self, key: &u32, range: Range<usize>, text: &str, _: &mut Window, cx: &mut Context<Self>) -> bool {
             if self.locked { return false }

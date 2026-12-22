@@ -90,8 +90,8 @@ struct RowData {
 }
 
 impl Workbook {
-    fn read_rows(&self, sheet: u32, (r1, c1, r2, c2): (i32, i32, i32, i32)) -> Vec<RowData> {
-        (r1..=r2).map(|r| RowData {
+    fn read_rows(&self, sheet: u32, rows: &[i32], (c1, c2): (i32, i32)) -> Vec<RowData> {
+        rows.iter().map(|&r| RowData {
             from: r,
             input: (c1..=c2).map(|c| self.raw_input(sheet, r, c)).collect(),
             styles: (c1..=c2).map(|c| self.model.get_cell_style(sheet, r, c).unwrap_or_default()).collect(),
@@ -102,10 +102,10 @@ impl Workbook {
 
     /// What typing reproduces the cell: a formula as written, a constant by
     /// its value (a number in full, not as its date format shows it; text
-    /// with `'`, so "001" or "5%" stay text).
+    /// with `'`, so "001", "5%" or a file's "=1+1" stay text).
     pub(crate) fn raw_input(&self, sheet: u32, r: i32, c: i32) -> String {
         let content = self.model.get_cell_content(sheet, r, c).unwrap_or_default();
-        if content.is_empty() || content.starts_with('=') { return content }
+        if content.is_empty() || self.has_formula(sheet, r, c) { return content }
         let m = self.model.get_model();
         match m.get_cell_value_by_index(sheet, r, c) {
             Ok(CellValue::Number(n)) => n.to_string(),
@@ -114,14 +114,13 @@ impl Workbook {
         }
     }
 
-    /// Write rows back from `r1` on (formulas shifted by how far they
-    /// moved), their notes and links over rows `r1..=end`, then their styles
-    /// in one paste; the selection is restored.
-    fn write_rows(&mut self, sheet: u32, r1: i32, c1: i32, rows: &[RowData], end: i32) -> Result<(), String> {
+    /// Write rows back into the first of `seats` (sheet rows, ascending;
+    /// formulas shifted by how far they moved), their notes and links over
+    /// all of them, then their styles; the selection is restored.
+    fn write_rows(&mut self, sheet: u32, seats: &[i32], c1: i32, rows: &[RowData]) -> Result<(), String> {
         if rows.is_empty() { return Ok(()) }
         self.model.pause_evaluation();
-        for (i, row) in rows.iter().enumerate() {
-            let r = r1 + i as i32;
+        for (&r, row) in seats.iter().zip(rows) {
             for (j, v) in row.input.iter().enumerate() {
                 let v = if v.starts_with('=') { shift_formula(v, r - row.from, 0) } else { v.clone() };
                 if v != self.raw_input(sheet, r, c1 + j as i32) {
@@ -130,15 +129,20 @@ impl Workbook {
             }
         }
         self.sync_calc();
-        self.move_attachments(sheet, r1, c1, rows, end)?;
-        let styles: Vec<Vec<Style>> = rows.iter().map(|r| r.styles.clone()).collect();
-        let width = styles[0].len() as i32;
+        self.move_attachments(sheet, seats, c1, rows)?;
+        let width = rows[0].styles.len() as i32;
         let keep_sheet = self.model.get_selected_sheet();
         let (_, ar, ac) = self.model.get_selected_cell();
         let keep = self.selection();
         self.model.set_selected_sheet(sheet)?;
-        self.select((r1, c1), (r1 + rows.len() as i32 - 1, c1 + width - 1));
-        let pasted = self.model.on_paste_styles(&styles);
+        // One paste a run of rows in a row.
+        let (mut pasted, mut from) = (Ok(()), 0);
+        for run in seats[..rows.len()].chunk_by(|a, b| a + 1 == *b) {
+            let styles: Vec<Vec<Style>> = rows[from..from + run.len()].iter().map(|r| r.styles.clone()).collect();
+            from += run.len();
+            self.select((run[0], c1), (run[run.len() - 1], c1 + width - 1));
+            pasted = pasted.and_then(|_| self.model.on_paste_styles(&styles));
+        }
         self.model.set_selected_sheet(keep_sheet)?;
         self.select((ar, ac), (if ar == keep.0 { keep.2 } else { keep.0 }, if ac == keep.1 { keep.3 } else { keep.1 }));
         pasted?;
@@ -146,17 +150,17 @@ impl Workbook {
         Ok(())
     }
 
-    /// Notes and links inside rows `r1..=end` of the rows' columns become the
+    /// Notes and links inside rows `seats` of the rows' columns become the
     /// ones `rows` carry, in their new places (read-only notes stay put).
-    fn move_attachments(&mut self, sheet: u32, r1: i32, c1: i32, rows: &[RowData], end: i32) -> Result<(), String> {
+    fn move_attachments(&mut self, sheet: u32, seats: &[i32], c1: i32, rows: &[RowData]) -> Result<(), String> {
         let width = rows[0].input.len() as i32;
-        let inside = |r: i32, c: i32| (r1..=end).contains(&r) && (c1..c1 + width).contains(&c);
+        let inside = |r: i32, c: i32| seats.binary_search(&r).is_ok() && (c1..c1 + width).contains(&c);
         if let Some(name) = self.sheet_name(sheet) && !self.comments_locked.contains(&name) {
             let list = self.comments.entry(name.clone()).or_default();
             let before = list.clone();
             list.retain(|n| !inside(n.row, n.column));
-            for (i, row) in rows.iter().enumerate() {
-                for (j, n) in row.notes.iter().enumerate() { if let Some(n) = n { list.push(crate::CellComment { row: r1 + i as i32, column: c1 + j as i32, ..n.clone() }); } }
+            for (&r, row) in seats.iter().zip(rows) {
+                for (j, n) in row.notes.iter().enumerate() { if let Some(n) = n { list.push(crate::CellComment { row: r, column: c1 + j as i32, ..n.clone() }); } }
             }
             list.sort_by_key(|n| (n.row, n.column));
             if *list != before { self.comments_dirty.insert(name.clone()); }
@@ -164,14 +168,15 @@ impl Workbook {
         }
         let old: Vec<(i32, i32)> = self.model.get_links(sheet)?.keys().copied().filter(|&(r, c)| inside(r, c)).collect();
         for (r, c) in old { self.model.delete_cell_link(sheet, r, c)?; }
-        for (i, row) in rows.iter().enumerate() {
-            for (j, l) in row.links.iter().enumerate() { if let Some(l) = l { self.model.set_cell_link(sheet, r1 + i as i32, c1 + j as i32, l.clone(), None)?; } }
+        for (&r, row) in seats.iter().zip(rows) {
+            for (j, l) in row.links.iter().enumerate() { if let Some(l) = l { self.model.set_cell_link(sheet, r, c1 + j as i32, l.clone(), None)?; } }
         }
         Ok(())
     }
 
     /// 自定义排序: sort the rows of the rectangle by `keys` in priority
-    /// order (stable); `header` keeps the first row in place.
+    /// order (stable); `header` keeps the first row in place. Hidden rows
+    /// keep theirs too, like Excel, so what a filter leaves out stays out.
     pub fn sort_by_keys(&mut self, sheet: u32, range: (i32, i32, i32, i32), keys: &[SortKey], header: bool) -> Result<(), String> {
         let (r1, c1, r2, c2) = range;
         let r1 = if header { r1 + 1 } else { r1 };
@@ -180,12 +185,13 @@ impl Workbook {
         if r2 <= r1 { return Ok(()) }
         if !self.range_editable(sheet, (r1, c1, r2, c2)) { return Err(crate::protection::LOCKED.into()) }
         let m = self.model.get_model();
-        let mut rows: Vec<(Vec<CellValue>, RowData)> = self.read_rows(sheet, (r1, c1, r2, c2)).into_iter()
+        let seats: Vec<i32> = (r1..=r2).filter(|&r| !m.is_row_hidden(sheet, r).unwrap_or(false)).collect();
+        let mut rows: Vec<(Vec<CellValue>, RowData)> = self.read_rows(sheet, &seats, (c1, c2)).into_iter()
             .map(|row| (keys.iter().map(|k| m.get_cell_value_by_index(sheet, row.from, k.column).unwrap_or(CellValue::None)).collect(), row))
             .collect();
         rows.sort_by(|a, b| keys.iter().enumerate().map(|(i, k)| compare(&a.0[i], &b.0[i], k.desc)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal));
         let rows: Vec<RowData> = rows.into_iter().map(|r| r.1).collect();
-        self.write_rows(sheet, r1, c1, &rows, r2)
+        self.write_rows(sheet, &seats, c1, &rows)
     }
 
     /// What 分列 splits in a cell: its text without the `'` typed to keep it
@@ -193,7 +199,7 @@ impl Workbook {
     /// or a formula.
     pub fn split_source(&self, sheet: u32, r: i32, c: i32) -> Option<String> {
         let content = self.model.get_cell_content(sheet, r, c).ok()?;
-        if content.is_empty() || content.starts_with('=') { return None }
+        if content.is_empty() || self.has_formula(sheet, r, c) { return None }
         match self.model.get_model().get_cell_value_by_index(sheet, r, c) {
             Ok(CellValue::String(s)) => Some(s),
             _ => Some(content),
@@ -229,7 +235,8 @@ impl Workbook {
         if r2 < r1 { return Ok((0, 0)) }
         if !self.range_editable(sheet, (r1, c1, r2, c2)) { return Err(crate::protection::LOCKED.into()) }
         let mut seen = std::collections::HashSet::new();
-        let rows = self.read_rows(sheet, (r1, c1, r2, c2));
+        let seats: Vec<i32> = (r1..=r2).collect();
+        let rows = self.read_rows(sheet, &seats, (c1, c2));
         let total = rows.len();
         let kept: Vec<RowData> = rows.into_iter().filter(|row| {
             let key: Vec<String> = columns.iter().map(|&c| self.model.get_formatted_cell_value(sheet, row.from, c).unwrap_or_default().to_lowercase()).collect();
@@ -237,10 +244,18 @@ impl Workbook {
         }).collect();
         let removed = total - kept.len();
         if removed == 0 { return Ok((0, kept.len())) }
-        self.write_rows(sheet, r1, c1, &kept, r2)?;
+        let filtered = self.filter_excluded(sheet);
+        self.write_rows(sheet, &seats, c1, &kept)?;
         let area = crate::calc::expressions::types::Area { sheet, row: r1 + kept.len() as i32, column: c1, width: c2 - c1 + 1, height: removed as i32 };
         self.model.range_clear_contents(&area)?;
         self.auto_evaluate();
+        // The records moved up: filters hide the ones they leave out where they are now.
+        if let Some(f) = self.sheet_name(sheet).and_then(|n| self.x.sheets.get_mut(&n)?.adv_filter.as_mut()) && f.list.1 <= c2 && c1 <= f.list.3 {
+            let moved: Vec<i32> = seats.iter().zip(&kept).filter(|(_, k)| f.out.contains(&k.from)).map(|(&r, _)| r).collect();
+            f.out.retain(|r| !(r1..=r2).contains(r));
+            f.out.extend(moved);
+        }
+        self.refilter(sheet, (r1, r2), &filtered)?;
         Ok((removed, kept.len()))
     }
 }
@@ -397,6 +412,75 @@ mod tests {
         assert!(history.undo(&mut w).unwrap());
         assert_eq!(cell(&w, 1, 1), "张三,001,12");
         assert_eq!(cell(&w, 1, 2), "");
+    }
+
+    /// `wb` through a file, its text cells no longer marked with `'`.
+    fn unquoted(wb: &Workbook) -> Workbook {
+        let mut pkg = pureoffice_opc::Package::read(&wb.save(FileKind::Xlsx).unwrap()).unwrap();
+        let xml = pkg.text("xl/styles.xml").unwrap();
+        assert!(xml.contains("quotePrefix=\"1\""), "{xml}");
+        pkg.put("xl/styles.xml", xml.replace("quotePrefix=\"1\"", ""), None);
+        Workbook::open(&pkg.write(), FileKind::Xlsx, "tools").unwrap()
+    }
+
+    #[test]
+    fn text_that_looks_like_a_formula_stays_text() {
+        let mut w = table();
+        for (r, t) in [(2, "'=1+1"), (3, "'=B3"), (4, "'001"), (5, "'=1+1")] { w.model.set_user_input(0, r, 1, t).unwrap(); }
+        w.model.set_user_input(0, 2, 4, "=B2*2").unwrap();
+        w.model.evaluate();
+        let mut w = unquoted(&w);
+        assert_eq!((w.model.get_cell_content(0, 2, 1).unwrap(), w.has_formula(0, 2, 1), w.has_formula(0, 2, 4)), ("=1+1".into(), false, true));
+        let column = |w: &Workbook| (2..=5).map(|r| {
+            assert!(!w.has_formula(0, r, 1), "row {r}");
+            match w.model.get_model().get_cell_value_by_index(0, r, 1).unwrap() { CellValue::String(s) => s, v => format!("{v:?}") }
+        }).collect::<Vec<_>>();
+        w.sort_by_keys(0, (1, 1, 5, 4), &[SortKey { column: 2, desc: false }], true).unwrap();
+        assert_eq!(column(&w), ["001", "=1+1", "=B3", "=1+1"]);
+        assert_eq!((w.model.get_cell_content(0, 3, 4).unwrap(), cell(&w, 3, 4)), ("=B3*2".into(), "10".into()));
+        // To .xls and back, too.
+        assert_eq!(column(&Workbook::open(&w.save(FileKind::Xls).unwrap(), FileKind::Xls, "tools").unwrap()), column(&w));
+        assert_eq!(w.remove_duplicates(0, (1, 1, 5, 4), &[1], true).unwrap(), (1, 3));
+        assert_eq!(column(&w)[..3], ["001", "=1+1", "=B3"]);
+        w.text_to_columns(0, 1, (3, 3), &Split::Delimited { chars: vec!['+'], merge: false }).unwrap();
+        assert_eq!((column(&w)[1].as_str(), cell(&w, 3, 2)), ("=1", "1".into()));
+    }
+
+    #[test]
+    fn sorting_and_deduplicating_keep_filters_right() {
+        use std::collections::HashSet;
+        let hidden = |w: &Workbook| (1..=8).filter(|&r| w.model.get_model().is_row_hidden(0, r).unwrap()).collect::<Vec<_>>();
+        let names = |w: &Workbook| (2..=5).map(|r| cell(w, r, 1) + &cell(w, r, 2)).collect::<Vec<_>>();
+        let mut w = table();
+        w.model.set_selected_cell(2, 1).unwrap();
+        w.toggle_filter().unwrap();
+        w.filter_values(1, Some(HashSet::from(["上海".to_string()]))).unwrap();
+        w.set_comment(0, 2, 1, "Ann", "VIP").unwrap();
+        w.model.update_range_style(&crate::calc::expressions::types::Area { sheet: 0, row: 2, column: 1, width: 1, height: 1 }, "font.b", "true").unwrap();
+        assert_eq!(hidden(&w), [3, 5]);
+        // Only what shows is sorted, notes and formats along.
+        w.sort_by_keys(0, (1, 1, 5, 3), &[SortKey { column: 2, desc: false }], true).unwrap();
+        assert_eq!((names(&w), hidden(&w)), (["上海3", "北京7", "上海5", "北京7"].map(String::from).to_vec(), vec![3, 5]));
+        assert_eq!((w.comment_cells(0), w.model.get_cell_style(0, 4, 1).unwrap().font.b, w.model.get_cell_style(0, 2, 1).unwrap().font.b), (vec![(4, 1)], true, false));
+        // So does the filter button's own sort.
+        w.sort_filter_col(2, true).unwrap();
+        assert_eq!((names(&w), hidden(&w), w.comment_cells(0)), (["上海5", "北京7", "上海3", "北京7"].map(String::from).to_vec(), vec![3, 5], vec![(2, 1)]));
+        // Records that move up are hidden or shown for what they hold.
+        assert_eq!(w.remove_duplicates(0, (1, 1, 5, 3), &[3], true).unwrap(), (2, 2));
+        assert_eq!((names(&w)[..2].to_vec(), hidden(&w)), (["上海5", "北京7"].map(String::from).to_vec(), vec![3, 4, 5]));
+        w.clear_filter().unwrap();
+        assert!(hidden(&w).is_empty());
+
+        // An in-place 高级筛选: 销量 >= 5, and a record above a hidden one goes.
+        let mut w = Workbook::new("adv");
+        w.fill(0, &["n k", "9 a", "9 a", "1 b", "7 c"].map(|l| l.split(' ').map(String::from).collect::<Vec<_>>())).unwrap();
+        w.model.set_user_input(0, 1, 5, "n").unwrap();
+        w.model.set_user_input(0, 2, 5, ">=5").unwrap();
+        w.model.evaluate();
+        w.advanced_filter(0, (1, 1, 5, 2), (0, (1, 5, 2, 5)), None, false).unwrap();
+        assert_eq!(hidden(&w), [4]);
+        assert_eq!(w.remove_duplicates(0, (1, 1, 5, 2), &[1, 2], true).unwrap(), (1, 3));
+        assert_eq!((cell(&w, 3, 2), cell(&w, 4, 2), hidden(&w)), ("b".into(), "c".into(), vec![3]));
     }
 
     #[test]

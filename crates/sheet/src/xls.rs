@@ -521,7 +521,8 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
                 let v = m.get_model().get_cell_value_by_index(sheet, r, c).unwrap_or(CellValue::None);
                 let style_index = m.get_model().get_cell_style_index(sheet, r, c).unwrap_or(0);
                 let content = w.content_in_ranges(sheet, r, c);
-                if matches!(v, CellValue::None) && style_index == 0 && !content.starts_with('=') {
+                let formula = w.has_formula(sheet, r, c);
+                if matches!(v, CellValue::None) && style_index == 0 && !formula {
                     continue;
                 }
                 let style = if merges.iter().any(|g|g.intersects(r,c,1,1)) {
@@ -545,7 +546,7 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
                 head.extend_from_slice(&rw.to_le_bytes());
                 head.extend_from_slice(&col.to_le_bytes());
                 head.extend_from_slice(&xf.to_le_bytes());
-                if let Some(rgce) = content.starts_with('=').then(|| crate::xls_formula::compile_with_names(&content,&names,&name_indexes,si)).flatten() {
+                if let Some(rgce) = formula.then(|| crate::xls_formula::compile_with_names(&content,&names,&name_indexes,si)).flatten() {
                     has_weeknum|=crate::xls_formula::uses_weeknum(&content);
                     // FORMULA: cached result, fAlwaysCalc | fCalcOnLoad, then the tokens.
                     let mut f = head;

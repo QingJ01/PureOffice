@@ -580,6 +580,19 @@ impl crate::Workbook {
         else if at.max(a) <= last.min(b) { crate::tables::shift_filter_cols(f, (at.max(a) - a) as u32, at.max(a) - last.min(b) - 1); }
     }
 
+    /// Rows `a..=b` hold other records now: hide the ones the filters leave
+    /// out and show those `before` left out that they no longer do.
+    pub(crate) fn refilter(&mut self, sheet: u32, (a, b): (i32, i32), before: &BTreeSet<i32>) -> Result<(), String> {
+        let out = self.filter_excluded(sheet);
+        let folded = self.outline(sheet).folds(true);
+        for r in a..=b {
+            let hidden = self.is_hidden(sheet, true, r);
+            let hide = out.contains(&r) || hidden && (!before.contains(&r) || folded.iter().any(|g| g.contains(r)));
+            if hide != hidden { self.set_hidden(sheet, true, r, r, hide)?; }
+        }
+        Ok(())
+    }
+
     /// Every row a filter on `sheet` leaves out: its own, its tables' and
     /// an in-place 高级筛选's.
     pub(crate) fn filter_excluded(&self, sheet: u32) -> BTreeSet<i32> {
@@ -670,55 +683,8 @@ impl crate::Workbook {
         let Some(name) = self.sheet_name(sheet).as_ref().cloned() else { return Err("no filter".into()) };
         let Some(f) = self.filter_for(&name).cloned() else { return Err("no filter".into()) };
         let (r1, c1, r2, c2) = f.range;
-        self.sort_rows(sheet, r1 + 1, r2, c1, c2, col, desc, true)?;
+        self.sort_by_keys(sheet, (r1, c1, r2, c2), &[crate::SortKey { column: col, desc }], true)?;
         self.apply_filter(sheet)
-    }
-
-    /// Sort `r1..=r2` across `c1..=c2` by column `key` (1-based): blanks
-    /// last either way, numbers before text before booleans. With
-    /// `visible_only` the hidden rows keep their seats (filtered sort).
-    pub fn sort_rows(&mut self, sheet: u32, r1: i32, r2: i32, c1: i32, c2: i32, key: i32, desc: bool, visible_only: bool) -> Result<(), String> {
-        if r2 > r1 && !self.range_editable(sheet, (r1, c1, r2, c2)) { return Err(crate::protection::LOCKED.into()) }
-        if r2 <= r1 {
-            return Ok(());
-        }
-        let m = &self.model;
-        let seat_hidden: Vec<bool> = (r1..=r2).map(|r| m.get_model().is_row_hidden(sheet, r).unwrap_or(false)).collect();
-        let mut rows: Vec<(crate::calc::cell::CellValue, Vec<std::string::String>, bool)> = (r1..=r2)
-            .enumerate()
-            .map(|(i, r)| (m.get_model().get_cell_value_by_index(sheet, r, key).unwrap_or(crate::calc::cell::CellValue::None), (c1..=c2).map(|c| m.get_cell_content(sheet, r, c).unwrap_or_default()).collect(), seat_hidden[i]))
-            .collect();
-        use crate::calc::cell::CellValue::*;
-        let rank = |v: &crate::calc::cell::CellValue| match v { Number(_) => 0, String(_) => 1, Boolean(_) => 2, None => 3 };
-        rows.sort_by(|a, b| {
-            let o = match (&a.0, &b.0) {
-                (Number(x), Number(y)) => x.total_cmp(y),
-                (String(x), String(y)) => x.cmp(y),
-                (x, y) => rank(x).cmp(&rank(y)),
-            };
-            if matches!(a.0, None) || matches!(b.0, None) { o } else if desc { o.reverse() } else { o }
-        });
-        // With visible_only the sorted visible rows fill the visible seats in
-        // order; hidden rows are left alone.
-        let mut writes: Vec<(i32, Vec<std::string::String>)> = vec![];
-        let mut it = rows.iter().filter(|r| !visible_only || !r.2);
-        for (i, r) in (r1..=r2).enumerate() {
-            if visible_only && seat_hidden[i] {
-                continue;
-            }
-            if let Some((_, cells, _)) = it.next() {
-                writes.push((r, cells.clone()));
-            }
-        }
-        self.model.pause_evaluation();
-        for (r, cells) in writes {
-            for (j, v) in cells.iter().enumerate() {
-                let _ = self.model.set_user_input(sheet, r, c1 + j as i32, v);
-            }
-        }
-        self.model.resume_evaluation();
-        self.model.evaluate();
-        Ok(())
     }
 }
 

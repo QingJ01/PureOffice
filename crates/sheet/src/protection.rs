@@ -603,7 +603,7 @@ mod tests {
         w.protect_sheet(0, "", opts);
         let key = [crate::tools::SortKey { column: 2, desc: false }];
         assert_eq!(w.sort_by_keys(0, (1, 1, 3, 2), &key, true), Err(LOCKED.into()));
-        assert_eq!(w.sort_rows(0, 2, 3, 1, 2, 2, false, false), Err(LOCKED.into()));
+        assert_eq!(w.sort_by_keys(0, (2, 1, 3, 2), &key, false), Err(LOCKED.into()));
         assert_eq!(w.remove_duplicates(0, (1, 1, 3, 2), &[1], true), Err(LOCKED.into()));
         assert_eq!(w.model.get_formatted_cell_value(0, 2, 1).unwrap(), "b");
         // Unlocking the rows lets the sort through.

@@ -107,17 +107,16 @@ impl WriterView {
         self.changed(cx);
         self.core.text_of(id).map(|t| &t.text) != before.as_ref()
     }
-
-    /// 审阅 › 拼写检查 (F7).
-    pub(super) fn open_spell_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.text_menu = None;
-        self.table_menu = None;
-        crate::spell::open_dialog(self, window, cx)
-    }
 }
 
 impl SpellSource for WriterView {
     type Key = BlockId;
+
+    fn spell_prepare(&mut self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        self.text_menu = None;
+        self.table_menu = None;
+        true
+    }
 
     fn spell_segments(&self, _: &App) -> Vec<(BlockId, String)> {
         self.core.units().into_iter().filter(|u| u.text && u.id != TITLE && !self.core.is_code(u.id))
