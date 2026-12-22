@@ -5,7 +5,7 @@
 use pureoffice_opc::{Package, esc};
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// A comparison inside `<customFilters>`.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -551,6 +551,47 @@ impl crate::Workbook {
         let name = self.sheet_name(sheet);
         let Some(name) = name.as_ref() else { return Ok(()) };
         let Some(f) = self.filter_for(name).cloned() else { return Ok(()) };
+        let out = self.filtered_out(sheet, &f);
+        for r in f.range.0 + 1..=f.range.2 { self.model.set_rows_hidden(sheet, r, r, out.contains(&r))?; }
+        Ok(())
+    }
+
+    /// The sheet's filter follows `n` rows (`rows`) or columns put in at
+    /// `at` or taken out (`n` < 0), and goes with its header row.
+    pub(crate) fn filter_shift(&mut self, sheet: u32, rows: bool, at: i32, n: i32) {
+        let Some(name) = self.sheet_name(sheet) else { return };
+        let Some(f) = self.filters.get_mut(&name) else { return };
+        let (a, b) = if rows { (f.range.0, f.range.2) } else { (f.range.1, f.range.3) };
+        // The last one taken out.
+        let last = at - n - 1;
+        let (na, nb) = if n > 0 { (if at <= a { a + n } else { a }, if at <= b { b + n } else { b }) } else {
+            if at <= a && (b <= last || rows && a <= last) {
+                let filtered = !f.cols.is_empty();
+                self.filters.remove(&name);
+                // What it hid shows again.
+                if rows && filtered { let _ = self.refresh_hidden(sheet, true, at, b + n); }
+                return;
+            }
+            (if a > last { a + n } else { a.min(at) }, if b > last { b + n } else { b.min(at - 1) })
+        };
+        if rows { (f.range.0, f.range.2) = (na, nb); return }
+        (f.range.1, f.range.3) = (na, nb);
+        if n > 0 { if at > a && at <= b { crate::tables::shift_filter_cols(f, (at - a) as u32, n); } }
+        else if at.max(a) <= last.min(b) { crate::tables::shift_filter_cols(f, (at.max(a) - a) as u32, at.max(a) - last.min(b) - 1); }
+    }
+
+    /// Every row a filter on `sheet` leaves out: its own, its tables' and
+    /// an in-place 高级筛选's.
+    pub(crate) fn filter_excluded(&self, sheet: u32) -> BTreeSet<i32> {
+        let Some(name) = self.sheet_name(sheet) else { return BTreeSet::new() };
+        let mut out = self.x.sheets.get(&name).and_then(|s| s.adv_filter.as_ref()).map(|f| f.out.clone()).unwrap_or_default();
+        let tables = self.x.tables.iter().filter(|t| t.sheet == name).filter_map(|t| t.filter.as_ref());
+        for f in self.filters.get(&name).into_iter().chain(tables).filter(|f| !f.cols.is_empty()) { out.extend(self.filtered_out(sheet, f)); }
+        out
+    }
+
+    /// The data rows that fail one of `f`'s conditions.
+    fn filtered_out(&self, sheet: u32, f: &AutoFilter) -> BTreeSet<i32> {
         let (r1, c1, r2, _) = f.range;
         let today = today_serial();
         // Context each rule needs once: the column's numbers and, for color
@@ -568,8 +609,8 @@ impl crate::Workbook {
             };
             (nums, rgb)
         }).collect();
-        for r in r1 + 1..=r2 {
-            let show = f.cols.iter().zip(&ctx).all(|(fc, (nums, frgb))| {
+        (r1 + 1..=r2).filter(|&r| {
+            !f.cols.iter().zip(&ctx).all(|(fc, (nums, frgb))| {
                 let c = c1 + fc.col() as i32;
                 if let FilterCol::Color { by_fill, .. } = fc {
                     let Some(want) = frgb else { return true };
@@ -580,10 +621,8 @@ impl crate::Workbook {
                 let shown = self.model.get_formatted_cell_value(sheet, r, c).unwrap_or_default();
                 let raw = self.model.get_cell_content(sheet, r, c).unwrap_or_default();
                 passes(fc, &shown, &raw, nums, today)
-            });
-            self.model.set_rows_hidden(sheet, r, r, !show)?;
-        }
-        Ok(())
+            })
+        }).collect()
     }
 
     /// The distinct formatted values of a filter column's data rows,
@@ -755,6 +794,47 @@ mod tests {
         let main = pkg.main_part().unwrap();
         let (_, part) = crate::preserve::sheet_parts(&pkg, &main)[0].clone();
         assert!(!pkg.text(&part).unwrap().contains("<autoFilter"));
+    }
+
+    #[test]
+    fn the_filter_follows_inserted_and_deleted_rows_and_columns() {
+        let mut w = Workbook::new("f");
+        w.fill(0, &["城市,销量,备注", "北京,3,x", "上海,5,y", "北京,7,z"].map(|r| r.split(',').map(String::from).collect())).unwrap();
+        w.model.set_selected_cell(1, 1).unwrap();
+        w.toggle_filter().unwrap();
+        w.filter_values(1, Some(HashSet::from(["北京".to_string()]))).unwrap();
+        w.filter_custom(2, Some((Cmp::Gt, "4".into()))).unwrap();
+        let hidden = |w: &Workbook| (1..=9).filter(|&r| w.model.get_model().is_row_hidden(0, r).unwrap()).collect::<Vec<_>>();
+        let state = |w: &Workbook| { let f = w.auto_filter(0).unwrap(); (f.range, f.cols.iter().map(FilterCol::col).collect::<Vec<_>>()) };
+        assert_eq!((hidden(&w), state(&w)), (vec![2, 3], ((1, 1, 4, 3), vec![0, 1])));
+        let columns = |w: &mut Workbook, at: i32, n: i32| {
+            if n > 0 { w.model.insert_columns(0, at, n).unwrap() } else { w.model.delete_columns(0, at, -n).unwrap() }
+            w.x_adjust(0, false, at, n.abs(), n > 0);
+        };
+        // Above and inside; left of it and inside.
+        w.insert_rows_at(0, 1, 2).unwrap();
+        w.insert_rows_at(0, 5, 1).unwrap();
+        assert_eq!((hidden(&w), state(&w)), (vec![4, 6], ((3, 1, 7, 3), vec![0, 1])));
+        columns(&mut w, 1, 1);
+        columns(&mut w, 3, 1);
+        assert_eq!(state(&w), ((3, 2, 7, 5), vec![0, 2]));
+        assert_eq!(w.filter_excluded(0), [4, 5, 6].into());
+        // A group over it opens with the filtered rows still hidden.
+        w.group(0, true, 4, 7).unwrap();
+        w.show_outline_level(0, true, 1).unwrap();
+        w.show_outline_level(0, true, 2).unwrap();
+        assert_eq!(hidden(&w), [4, 5, 6]);
+        w.clear_outline(0).unwrap();
+        let back = Workbook::open(&w.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "f").unwrap();
+        assert_eq!(state(&back), state(&w));
+        // Out again: the last row, a column to its left, a filtered one.
+        w.delete_rows_at(0, 7, 2).unwrap();
+        columns(&mut w, 1, -1);
+        columns(&mut w, 1, -1);
+        assert_eq!(state(&w), ((3, 1, 6, 3), vec![1]));
+        // The header row takes the filter along, and its rows show.
+        w.delete_rows_at(0, 2, 2).unwrap();
+        assert!(w.auto_filter(0).is_none() && hidden(&w).is_empty());
     }
 
     #[test]

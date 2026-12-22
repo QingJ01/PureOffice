@@ -198,7 +198,7 @@ pub(crate) fn apply(pkg: &mut Package, wb: &Workbook) {
 }
 
 /// `col id`s ≥ `from` move by `n` (columns inserted / deleted inside a filter).
-fn shift_filter_cols(f: &mut AutoFilter, from: u32, n: i32) {
+pub(crate) fn shift_filter_cols(f: &mut AutoFilter, from: u32, n: i32) {
     let gone = |c: u32| n < 0 && c >= from && c < from + n.unsigned_abs();
     let moved = |c: u32| if c >= from { (c as i32 + n).max(0) as u32 } else { c };
     f.cols = f.cols.drain(..).filter(|fc| !gone(fc.col())).map(|fc| match fc {

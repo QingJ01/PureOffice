@@ -9,24 +9,27 @@ use crate::settings::tr;
 use gpui::*;
 use pureoffice_core::index::{self, IndexLine};
 
-/// Every entry with the page its block (or the top-level block holding it)
-/// starts on.
+/// Every entry with the page its marked text starts on (inside a table or
+/// another block laid out whole, that block's page).
 pub fn index_lines(doc: &Document, pages: &layout::Pages) -> Vec<IndexLine> {
     let entries = index::entries(doc);
     if entries.is_empty() { return vec![]; }
-    let mut first: std::collections::HashMap<BlockId, usize> = Default::default();
+    // Each part of a block with its page and the offset its lines start at.
+    let mut parts: std::collections::HashMap<BlockId, Vec<(usize, usize)>> = Default::default();
     for (page_ix, page) in pages.pages.iter().enumerate() {
-        for band in &page.bands { for placed in &band.placements { first.entry(placed.id).or_insert(page_ix + 1); } }
+        for band in &page.bands { for placed in &band.placements { parts.entry(placed.id).or_default().push((page_ix + 1, placed.lines.first().map_or(0, |l| l.start))); } }
     }
-    let mut top: std::collections::HashMap<BlockId, BlockId> = Default::default();
-    fn walk(b: &crate::model::Block, t: BlockId, top: &mut std::collections::HashMap<BlockId, BlockId>) {
-        top.insert(b.id, t);
-        b.children.iter().for_each(|c| walk(c, t, top));
-        if let BlockKind::Table(tb) = &b.kind { tb.rows.iter().flatten().flat_map(|c| c.blocks.iter()).for_each(|c| walk(c, t, top)); }
+    let mut parent: std::collections::HashMap<BlockId, BlockId> = Default::default();
+    fn walk(b: &crate::model::Block, parent: &mut std::collections::HashMap<BlockId, BlockId>) {
+        let cells = if let BlockKind::Table(tb) = &b.kind { Some(tb.rows.iter().flatten().flat_map(|c| c.blocks.iter())) } else { None };
+        for c in b.children.iter().chain(cells.into_iter().flatten()) { parent.insert(c.id, b.id); walk(c, parent); }
     }
-    for b in &doc.blocks { walk(b, b.id, &mut top); }
-    let page_of = |id: BlockId| first.get(&id).or_else(|| top.get(&id).and_then(|t| first.get(t))).copied().unwrap_or(0);
-    index::build(entries.into_iter().map(|(e, id)| (e, page_of(id))))
+    for b in &doc.blocks { walk(b, &mut parent); }
+    let page_of = |id: BlockId, at: usize| {
+        if let Some(own) = parts.get(&id) { return own.iter().rev().find(|p| p.1 <= at).unwrap_or(&own[0]).0; }
+        std::iter::successors(parent.get(&id), |b| parent.get(b)).find_map(|b| parts.get(b)).map_or(0, |p| p[0].0)
+    };
+    index::build(entries.into_iter().map(|(e, id, at)| (e, page_of(id, at))))
 }
 
 /// The lines in reading order per column: column-major, `per` lines each.
@@ -102,6 +105,38 @@ mod tests {
         let doc = Document { blocks: vec![Block::text("北京是首都。"), Block::text("上海是城市。北京也是城市。")], ..Default::default() };
         let v = cx.add_window(|window, cx| WriterView::build(doc, None, Default::default(), window, cx));
         v.update(cx, run).unwrap();
+    }
+
+    /// Marks in a paragraph (a list item, a quote) running over pages, and in tables.
+    #[test]
+    fn index_pages_are_where_the_marked_text_is() {
+        use crate::model::{BlockKind, RichText};
+        let mark = |b: &mut Block, r: std::ops::Range<usize>, e: &str| b.text.update_marks(r, |m| m.ext_mut(|x| x.index = Some(e.into())));
+        let mut long = Block::text(&"字".repeat(6000));
+        let end = long.text.len();
+        mark(&mut long, 0..3, "甲");
+        mark(&mut long, end - 3..end, "甲");
+        mark(&mut long, end - 9..end - 6, "乙");
+        let cell = |e: &str| {
+            let mut t = pureoffice_core::legacy::table_block(vec![vec!["表".into()]]);
+            if let BlockKind::Table(tb) = &mut t.kind { mark(&mut tb.rows[0][0].blocks[0], 0..3, e); }
+            t
+        };
+        let mut quote = Block::new(BlockKind::Quote, RichText::default());
+        quote.children = vec![long.clone(), cell("丁")];
+        fn fresh(b: &mut Block) { b.id = crate::model::BlockId::new(); b.children.iter_mut().for_each(fresh); }
+        fresh(&mut quote);
+        let doc = Document { blocks: vec![long, cell("丙"), Block::new(BlockKind::PageBreak, RichText::default()), quote], ..Default::default() };
+        let pages = super::layout::paginate(&doc, &crate::page::PageSetup::default(), &mut |b, s, w| super::layout::para_lines(&b.text.text, s, w));
+        let of = |id| pages.pages.iter().enumerate().filter(|(_, p)| p.bands.iter().flat_map(|b| &b.placements).any(|p| p.id == id)).map(|(i, _)| i + 1).collect::<Vec<_>>();
+        let (first, second) = (of(doc.blocks[0].id), of(doc.blocks[3].children[0].id));
+        assert!(first.len() > 1 && second.len() > 1, "{first:?} {second:?}");
+        let (a, b) = (*first.last().unwrap(), *second.last().unwrap());
+        let lines = super::index_lines(&doc, &pages);
+        let page = |e: &str| lines.iter().find(|l| l.text == e).unwrap().pages.clone();
+        assert_eq!(page("甲"), [first[0], a, second[0], b]);
+        assert_eq!(page("乙"), [a, b]);
+        assert_eq!((page("丙"), page("丁")), (of(doc.blocks[1].id), of(doc.blocks[3].children[1].id)));
     }
 
     fn run(v: &mut WriterView, window: &mut Window, cx: &mut Context<WriterView>) {

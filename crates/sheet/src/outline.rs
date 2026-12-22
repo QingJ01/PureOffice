@@ -302,17 +302,20 @@ impl Workbook {
         Ok(())
     }
 
-    /// Hide what folded groups cover in `a..=b` and show the rest; only
-    /// rows / columns that change are touched (unhiding creates records).
-    fn refresh_hidden(&mut self, sheet: u32, rows: bool, a: i32, b: i32) -> Result<(), String> {
+    /// Hide what folded groups cover in `a..=b` and show the rest, but for
+    /// hidden rows a filter leaves out; only rows / columns that change are
+    /// touched (unhiding creates records).
+    pub(crate) fn refresh_hidden(&mut self, sheet: u32, rows: bool, a: i32, b: i32) -> Result<(), String> {
         let o = self.outline(sheet);
         let folded = o.folds(rows);
+        let filtered = if rows { self.filter_excluded(sheet) } else { BTreeSet::new() };
         let want = |i: i32| folded.iter().any(|g| g.contains(i));
+        let settled = |wb: &Self, i: i32| { let hidden = wb.is_hidden(sheet, rows, i); hidden == want(i) || hidden && filtered.contains(&i) };
         let mut i = a.max(1);
         while i <= b {
-            if self.is_hidden(sheet, rows, i) == want(i) { i += 1; continue }
+            if settled(self, i) { i += 1; continue }
             let mut j = i;
-            while j < b && want(j + 1) == want(i) && self.is_hidden(sheet, rows, j + 1) != want(i) { j += 1; }
+            while j < b && want(j + 1) == want(i) && !settled(self, j + 1) { j += 1; }
             self.set_hidden(sheet, rows, i, j, want(i))?;
             i = j + 1;
         }
@@ -396,11 +399,12 @@ impl Workbook {
         let (above, left) = (o.above, o.left);
         *o = Outline { above, left, ..Default::default() };
         // With no folded group left, refreshing shows what the groups hid.
+        let filtered = self.filter_excluded(sheet);
         for (rows, keys) in [(true, &old.rows), (false, &old.cols)] {
             let (Some(&a), Some(&b)) = (keys.keys().next(), keys.keys().last()) else { continue };
             let summaries: Vec<i32> = old.groups(rows).iter().map(|g| old.summary(rows, *g)).collect();
             let (a, b) = (summaries.iter().copied().fold(a, i32::min), summaries.iter().copied().fold(b, i32::max));
-            for i in a.max(1)..=b { if old.folded(rows, i) && self.is_hidden(sheet, rows, i) { self.set_hidden(sheet, rows, i, i, false)?; } }
+            for i in a.max(1)..=b { if old.folded(rows, i) && self.is_hidden(sheet, rows, i) && !(rows && filtered.contains(&i)) { self.set_hidden(sheet, rows, i, i, false)?; } }
         }
         Ok(())
     }
@@ -555,6 +559,71 @@ mod tests {
         wb.clear_outline(0).unwrap();
         assert!(wb.outline(0).is_empty() && hidden(&wb).is_empty());
         assert!(wb.ungroup(0, true, 2, 3).is_err());
+    }
+
+    #[test]
+    fn unfolding_leaves_the_rows_filters_hide() {
+        use std::collections::HashSet;
+        let hidden = |wb: &Workbook| (1..=9).filter(|&r| wb.model.get_model().is_row_hidden(0, r).unwrap()).collect::<Vec<_>>();
+        let only = |s: &str| Some(HashSet::from([s.to_string()]));
+        let g = Group { level: 1, start: 2, end: 5 };
+        // Whichever way the group opens or goes, rows 2, 3 and 7 stay filtered out.
+        let check = |wb: &mut Workbook| {
+            assert_eq!(hidden(wb), [2, 3, 7]);
+            wb.group(0, true, 2, 5).unwrap();
+            wb.set_group_collapsed(0, true, g, true).unwrap();
+            assert_eq!(hidden(wb), [2, 3, 4, 5, 7]);
+            wb.set_group_collapsed(0, true, g, false).unwrap();
+            assert_eq!(hidden(wb), [2, 3, 7]);
+            wb.show_outline_level(0, true, 1).unwrap();
+            wb.show_outline_level(0, true, 2).unwrap();
+            assert_eq!(hidden(wb), [2, 3, 7]);
+            wb.show_outline_level(0, true, 1).unwrap();
+            wb.ungroup(0, true, 2, 5).unwrap();
+            assert_eq!(hidden(wb), [2, 3, 7]);
+            wb.group(0, true, 2, 5).unwrap();
+            wb.show_outline_level(0, true, 1).unwrap();
+            wb.clear_outline(0).unwrap();
+            assert_eq!(hidden(wb), [2, 3, 7]);
+            wb.group(0, true, 2, 5).unwrap();
+            wb.show_outline_level(0, true, 1).unwrap();
+            wb.remove_subtotals(0, (1, 1, 7, 3)).unwrap();
+            assert_eq!(hidden(wb), [2, 3, 7]);
+        };
+        // The sheet's own filter, as set and as read back.
+        let mut wb = sales();
+        wb.select((1, 1), (1, 1));
+        wb.toggle_filter().unwrap();
+        wb.filter_values(1, only("西")).unwrap();
+        let mut back = Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "outline").unwrap();
+        check(&mut wb);
+        check(&mut back);
+        // A row hidden by hand is no filter's: it shows with the rest.
+        wb.model.set_rows_hidden(0, 4, 4, true).unwrap();
+        wb.group(0, true, 2, 5).unwrap();
+        wb.set_group_collapsed(0, true, g, true).unwrap();
+        wb.set_group_collapsed(0, true, g, false).unwrap();
+        assert_eq!(hidden(&wb), [2, 3, 7]);
+        // A table's filter.
+        let mut wb = sales();
+        let i = wb.create_table(0, (1, 1, 7, 3), true, "TableStyleMedium2", "Table", "Column").unwrap();
+        wb.filter_table = Some(wb.x.tables[i].name.clone());
+        wb.filter_values(1, only("西")).unwrap();
+        wb.filter_table = None;
+        check(&mut wb);
+        // An in-place 高级筛选, whose rows move with the sheet.
+        let mut wb = sales();
+        for (r, v) in [(1, "地区"), (2, "西")] { wb.model.set_user_input(0, r, 5, v).unwrap(); }
+        wb.advanced_filter(0, (1, 1, 7, 3), (0, (1, 5, 2, 5)), None, false).unwrap();
+        check(&mut wb);
+        wb.insert_rows_at(0, 1, 1).unwrap();
+        wb.delete_rows_at(0, 3, 1).unwrap();
+        wb.group(0, true, 2, 5).unwrap();
+        wb.set_group_collapsed(0, true, g, true).unwrap();
+        wb.set_group_collapsed(0, true, g, false).unwrap();
+        assert_eq!(hidden(&wb), [3, 7]);
+        wb.clear_advanced_filter(0).unwrap();
+        assert!(hidden(&wb).is_empty());
     }
 
     /// Rows 2–6 and, inside, 4–6: both end above row 7, each folds on its own.

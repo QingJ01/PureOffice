@@ -344,6 +344,26 @@ mod tests {
         assert!(w.sort_by_keys(0, (1, 1, 5, 3), &[SortKey { column: 9, desc: false }], true).is_err());
     }
 
+    /// A table column may be called like a cell: rows that move keep naming it.
+    #[test]
+    fn moved_rows_keep_the_columns_of_structured_references() {
+        let mut w = Workbook::new("structured");
+        w.fill(0, &[vec!["A1".into(), "A2".into()], vec!["1".into(), "10".into()], vec!["2".into(), "20".into()]]).unwrap();
+        w.create_table(0, (1, 1, 3, 2), true, "TableStyleMedium2", "Table", "Column").unwrap();
+        for (r, key) in [(1, "2"), (2, "3"), (3, "1"), (4, "1")] {
+            w.model.set_user_input(0, r, 5, key).unwrap();
+            w.model.set_user_input(0, r, 6, "=SUM(Table1[A1])").unwrap();
+            w.model.set_user_input(0, r, 7, &format!("=E{r}*10")).unwrap();
+        }
+        w.model.evaluate();
+        let shown = |w: &Workbook, r: i32| (w.model.get_cell_content(0, r, 6).unwrap(), cell(w, r, 6), w.model.get_cell_content(0, r, 7).unwrap(), cell(w, r, 7));
+        let row = |r: i32, key: i32| ("=SUM(Table1[A1])".to_string(), "3".to_string(), format!("=E{r}*10"), (key * 10).to_string());
+        w.sort_by_keys(0, (1, 5, 4, 7), &[SortKey { column: 5, desc: false }], false).unwrap();
+        assert_eq!((1..=4).map(|r| shown(&w, r)).collect::<Vec<_>>(), [row(1, 1), row(2, 1), row(3, 2), row(4, 3)]);
+        assert_eq!(w.remove_duplicates(0, (1, 5, 4, 7), &[5], false).unwrap().0, 1);
+        assert_eq!((1..=3).map(|r| shown(&w, r)).collect::<Vec<_>>(), [row(1, 1), row(2, 2), row(3, 3)]);
+    }
+
     #[test]
     fn delimited_and_fixed_width_splits() {
         let d = |s: &str, merge| split_text(s, &Split::Delimited { chars: vec![',', ' '], merge });

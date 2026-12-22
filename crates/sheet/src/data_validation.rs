@@ -719,7 +719,7 @@ fn adjust_formula_references(formula: &str, shift: Shift, targets: &dyn Fn(Optio
     let body = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
     let b = body.as_bytes();
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'$';
-    let ends_ref = |j: usize| b.get(j).is_none_or(|&n| !is_ident(n) && n != b'(' && n != b'!');
+    let ends_ref = |j: usize| b.get(j).is_none_or(|&n| !is_ident(n) && n != b'(' && n != b'!' && n != b'[');
     let mut out = Vec::with_capacity(body.len() + 8);
     // The sheet qualifier just read, with the index its reference starts at.
     let mut qualifier: Option<(String, usize)> = None;
@@ -740,6 +740,12 @@ fn adjust_formula_references(formula: &str, shift: Shift, targets: &dyn Fn(Optio
             let end = (j + 1).min(b.len());
             out.extend_from_slice(&b[i..end]);
             if c == b'\'' && b.get(end) == Some(&b'!') { qualifier = Some((String::from_utf8_lossy(&name).into_owned(), end + 1)); }
+            i = end;
+            continue;
+        }
+        if c == b'[' {
+            let end = crate::bracket_end(b, i);
+            out.extend_from_slice(&b[i..end]);
             i = end;
             continue;
         }

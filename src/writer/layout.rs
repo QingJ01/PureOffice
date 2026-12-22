@@ -668,7 +668,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
     doc.for_each_block(|b| {
         if matches!(b.kind, BlockKind::Heading { level, .. } if level <= 3) { headings += 1; }
     });
-    let headings = (headings, pureoffice_core::index::build(pureoffice_core::index::entries(doc).into_iter().map(|(e, _)| (e, 0))).len());
+    let headings = (headings, pureoffice_core::index::build(pureoffice_core::index::entries(doc).into_iter().map(|(e, ..)| (e, 0))).len());
     let mut pages = vec![];
     let mut inlines = std::collections::HashMap::new();
     let mut table_rows = std::collections::HashMap::new();

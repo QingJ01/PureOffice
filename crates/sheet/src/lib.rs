@@ -779,10 +779,24 @@ pub fn column_name(mut c: i32) -> String {
     String::from_utf8(s).unwrap_or_default()
 }
 
+/// Past the bracket matching the `[` at `i` of a formula: a structured
+/// reference's columns (`[[#This Row],[A1]]`, `'` escaping the next character)
+/// or an external workbook (`[1]`). The end when it never closes.
+pub(crate) fn bracket_end(b: &[u8], mut i: usize) -> usize {
+    let mut depth = 0;
+    while i < b.len() {
+        match b[i] { b'\'' => i += 1, b'[' => depth += 1, b']' => depth -= 1, _ => {} }
+        i += 1;
+        if depth == 0 { break }
+    }
+    i.min(b.len())
+}
+
 /// Shift every relative A1 reference in a `=…` formula by (dr, dc), as a
 /// copy-paste does. `$` anchors pin that axis; a ref moved off the grid
 /// becomes `#REF!`. Strings ("…"), quoted sheet names ('…') and booleans
-/// (`TRUE`/`FALSE`) are left alone.
+/// (`TRUE`/`FALSE`) are left alone, and so are the tables and columns of
+/// structured references (`Table1[A1]`).
 pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
     if !s.starts_with('=') {
         return s.to_string();
@@ -821,6 +835,11 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
             continue;
         }
         match c {
+            b'[' => {
+                let end = bracket_end(b, i);
+                out.extend_from_slice(&b[i..end]);
+                i = end;
+            }
             b'"' => {
                 in_str = true;
                 out.push(c);
@@ -866,7 +885,7 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
                 let txt = &s[i..j];
                 let is_ref = (1..=3).contains(&n_letters)
                     && n_digits >= 1
-                    && b.get(j).is_none_or(|&n| !is_ident(n) && n != b'(')
+                    && b.get(j).is_none_or(|&n| !is_ident(n) && n != b'(' && n != b'[')
                     && !txt.eq_ignore_ascii_case("true")
                     && !txt.eq_ignore_ascii_case("false");
                 if !is_ref {
@@ -1325,6 +1344,12 @@ mod tests {
         assert_eq!(shift_formula("=TRUE+A1", 1, 1), "=TRUE+B2");
         assert_eq!(shift_formula("=A1:A1048575", 1, 0), "=A2:A1048576");
         assert_eq!(shift_formula("=A1048576", 1, 0), "=#REF!");
+        // Structured references keep their table and columns, whatever they are called.
+        assert_eq!(shift_formula("=SUM(Table1[A1])+A1", 1, 0), "=SUM(Table1[A1])+A2");
+        assert_eq!(shift_formula("=SUM(T1[[#This Row],[Q1]:[Q4]])*B2+T1[B2]", 1, 1), "=SUM(T1[[#This Row],[Q1]:[Q4]])*C3+T1[B2]");
+        assert_eq!(shift_formula("=T1[a'[b']]+A1+T1[[x'']]+A1+T1[\"]&A1", 1, 0), "=T1[a'[b']]+A2+T1[[x'']]+A2+T1[\"]&A2");
+        assert_eq!(shift_formula("=[1]Sheet1!A1+'[b.xlsx]A1'!A1+[@A1]", 1, 0), "=[1]Sheet1!A2+'[b.xlsx]A1'!A2+[@A1]");
+        assert_eq!(shift_formula("=A1+T1[A1", 1, 0), "=A2+T1[A1");
     }
 
     #[test]

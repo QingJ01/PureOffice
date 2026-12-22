@@ -12,6 +12,19 @@ use calc::types::CellType;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DataTable { pub range: Rect, pub row_input: Option<(i32, i32)>, pub col_input: Option<(i32, i32)> }
 
+/// An in-place 高级筛选: its list and the rows it left out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AdvFilter { pub list: Rect, pub out: std::collections::BTreeSet<i32> }
+
+impl AdvFilter {
+    /// `n` rows (`rows`) or columns put in at `at`, or taken out (`n` < 0).
+    pub(crate) fn shift(&mut self, rows: bool, at: i32, n: i32) {
+        let (lo, hi) = if rows { (&mut self.list.0, &mut self.list.2) } else { (&mut self.list.1, &mut self.list.3) };
+        for x in [lo, hi] { if *x >= at { *x = (*x + n).max(at) } }
+        if rows { self.out = self.out.iter().filter(|&&r| r < at || r >= at - n).map(|&r| if r < at { r } else { r + n }).collect(); }
+    }
+}
+
 fn cell_name((r, c): (i32, i32)) -> String { format!("{}{r}", column_name(c)) }
 
 /// `*` / `?` matching of the whole of `s` (`~` escapes).
@@ -106,7 +119,8 @@ impl Workbook {
                     r = e + 1;
                 }
                 let name = self.sheet_name(sheet).unwrap_or_default();
-                self.x.sheet_mut(&name).adv_filter = Some(list);
+                let out = (r1 + 1..=r2).filter(|r| !keep.contains(r)).collect();
+                self.x.sheet_mut(&name).adv_filter = Some(AdvFilter { list, out });
             }
             Some((ts, tr, tc)) => {
                 let (w, h) = (c2 - c1, (r2 - r1) as usize);
@@ -147,7 +161,7 @@ impl Workbook {
     /// 全部显示 after an in-place 高级筛选.
     pub fn clear_advanced_filter(&mut self, sheet: u32) -> Result<bool, String> {
         let name = self.sheet_name(sheet).unwrap_or_default();
-        let Some((r1, _, r2, _)) = self.x.sheet_mut(&name).adv_filter.take() else { return Ok(false) };
+        let Some(AdvFilter { list: (r1, _, r2, _), .. }) = self.x.sheet_mut(&name).adv_filter.take() else { return Ok(false) };
         self.set_hidden(sheet, true, r1 + 1, r2, false)?;
         Ok(true)
     }

@@ -26,8 +26,8 @@ pub struct SheetExt {
     pub show_formulas: bool,
     /// 模拟运算表.
     pub data_tables: Vec<crate::whatif::DataTable>,
-    /// The list an in-place 高级筛选 hid rows of (not saved).
-    pub adv_filter: Option<crate::printing::Rect>,
+    /// The in-place 高级筛选 in effect (not saved).
+    pub adv_filter: Option<crate::whatif::AdvFilter>,
     /// 拆分窗口.
     pub split: Option<crate::panes::Split>,
     /// 分页预览 / 页面布局 view.
@@ -180,8 +180,9 @@ impl crate::Workbook {
         s.shift_locks(rows, at, n);
         s.outline.shift(rows, at, n);
         crate::whatif::shift(&mut s.data_tables, rows, at, n);
-        if let Some(a) = &mut s.adv_filter { let (lo, hi) = if rows { (&mut a.0, &mut a.2) } else { (&mut a.1, &mut a.3) }; for x in [lo, hi] { if *x >= at { *x = (*x + n).max(at) } } }
+        if let Some(f) = &mut s.adv_filter { f.shift(rows, at, n); }
         self.tables_shift(sheet, rows, at, n);
+        self.filter_shift(sheet, rows, at, n);
         self.sparklines_shift(sheet, rows, at, n);
     }
 }

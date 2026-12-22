@@ -168,7 +168,7 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         even_odd: settings_page.even_odd,
         user_bookmarks: Default::default(),
         table_styles: vec![],
-        index_lines: crate::index::build(crate::index::entries(doc).into_iter().map(|(e, _)| (e, 0))),
+        index_lines: crate::index::build(crate::index::entries(doc).into_iter().map(|(e, ..)| (e, 0))),
         custom_styles: doc.styles.iter().filter(|s| crate::editor::styles::builtin_level(&s.id).is_none()).map(|s| s.id.clone()).collect(),
     };
     let body = w.document(doc);

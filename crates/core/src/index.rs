@@ -47,17 +47,17 @@ pub fn xe_instr(entry: &str) -> String { format!("XE \"{}\"", entry.replace('"',
 
 fn index_of(m: &Marks) -> Option<&str> { m.ext.as_deref().and_then(|e| e.index.as_deref()) }
 
-/// Every marked entry in document order with the block holding it (one per
-/// marked range).
-pub fn entries(doc: &Document) -> Vec<(String, BlockId)> {
-    let mut out: Vec<(String, BlockId)> = vec![];
+/// Every marked entry in document order with the block holding it and where
+/// in its text it starts (one per marked range).
+pub fn entries(doc: &Document) -> Vec<(String, BlockId, usize)> {
+    let mut out: Vec<(String, BlockId, usize)> = vec![];
     doc.for_each_block(|b| {
         if !b.kind.has_text() { return; }
         let mut last: Option<(usize, String)> = None;
         for (r, m) in b.text.spans() {
             let Some(e) = index_of(m) else { last = None; continue };
             if last.as_ref().is_some_and(|(end, v)| *end == r.start && v == e) { last = Some((r.end, e.to_string())); continue; }
-            out.push((e.to_string(), b.id));
+            out.push((e.to_string(), b.id, r.start));
             last = Some((r.end, e.to_string()));
         }
     });
@@ -203,7 +203,7 @@ mod tests {
         c.sel = Selection { anchor: Pos::new(b, 0), head: Pos::new(b, "上海".len()) };
         assert!(c.mark_index_entry("城市:上海"));
         assert!(c.insert_index(2));
-        assert_eq!(entries(&c.doc), [("北京".to_string(), a), ("城市:上海".to_string(), b)]);
+        assert_eq!(entries(&c.doc), [("北京".to_string(), a, 0), ("城市:上海".to_string(), b, 0)]);
         assert!(c.doc.blocks.iter().any(is_index));
         // DOCX: XE after the marked text, INDEX around the index paragraphs.
         let bytes = crate::docx::export(&c.doc, &Default::default()).bytes;
@@ -212,7 +212,7 @@ mod tests {
         assert!(body.contains("北京</w:t></w:r><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> XE \"北京\" </w:instrText>"), "{body}");
         assert!(body.contains("INDEX \\e"));
         let back = crate::docx::import(&bytes, &Default::default()).unwrap().doc;
-        let found: Vec<_> = entries(&back).into_iter().map(|(e, _)| e).collect();
+        let found: Vec<_> = entries(&back).into_iter().map(|(e, ..)| e).collect();
         assert_eq!(found, ["北京", "城市:上海"]);
         assert_eq!(back.blocks[0].text.text, "北京是首都。", "XE leaves no text behind");
         let idx: Vec<_> = back.blocks.iter().filter(|b| is_index(b)).collect();
