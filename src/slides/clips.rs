@@ -14,7 +14,7 @@ fn tr(zh: &'static str, en: &'static str) -> &'static str { crate::settings::tr(
 
 /// Where a video is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Clip { Playing, Paused, Ended }
+pub(super) enum Clip { Playing, Paused, #[cfg_attr(not(target_os = "macos"), allow(dead_code))] Ended }
 /// What a click in 放映 does to a video.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Click { Start, Pause, Resume, Restart }

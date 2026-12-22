@@ -668,8 +668,11 @@ mod tests {
     }
 
     fn wordart_scene(art:&crate::model::WordArt,text:&str,colors:&crate::wordart::Colors)->(std::sync::Arc<Vec<u8>>,PdfDoc) {
+        // Vectors in the raster's own font (the system one, as on screen and in a
+        // default document): "Arial" matched it only on macOS, where the system
+        // font has no outlines and Arial stands in; Windows draws Segoe UI.
         let (w,h)=(160.,80.);let png=crate::wordart::render(art,text,w,h,colors).unwrap();
-        let mut items=vec![Item::Rect {x:0.,y:0.,w,h,fill:Some(palette::hex(0xFFFFFF)),stroke:None}];items.extend(wordart_items(art,text,w,h,colors,"Arial",32.).unwrap());
+        let mut items=vec![Item::Rect {x:0.,y:0.,w,h,fill:Some(palette::hex(0xFFFFFF)),stroke:None}];items.extend(wordart_items(art,text,w,h,colors,"",32.).unwrap());
         (png,PdfDoc {w:w*0.75,h:h*0.75,scale:0.75,pages:vec![PagePaint {size:None,items}]})
     }
 
