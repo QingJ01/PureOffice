@@ -79,9 +79,20 @@ impl SlidesView {
         cx.notify();
     }
 
+    /// Puts back the text being edited and finds the matches in it: those from
+    /// before are not where they were. Typing in the bar goes on. False when the edit can't end.
+    fn find_settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let typing = self.ext.find.as_ref().and_then(|f| [&f.query, &f.with].into_iter().map(|t| t.focus_handle(cx)).find(|h| h.is_focused(window)));
+        self.end_edit(window, cx);
+        if self.editing { return false; }
+        if let Some(h) = typing { window.focus(&h); }
+        self.find_refresh(cx);
+        true
+    }
+
     /// 查找下一个 / 上一个: from the current match, else from the current slide.
     pub fn find_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.find_refresh(cx);
+        if !self.find_settle(window, cx) { return; }
         let current = self.current;
         let q = self.find_query(cx);
         let Some(f) = self.ext.find.as_mut() else { return };
@@ -121,12 +132,11 @@ impl SlidesView {
 
     /// 替换: the current match (finding one first), then on to the next.
     pub fn find_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.find_refresh(cx);
+        if !self.find_settle(window, cx) { return; }
         let Some(f) = self.ext.find.as_ref() else { return };
         let Some(i) = f.at else { return self.find_step(true, window, cx) };
         let Some(hit) = f.hits.get(i).cloned() else { return };
         let with = f.with.read(cx).text.clone();
-        self.end_edit(window, cx);if self.editing { return; }
         self.checkpoint();
         if !find::replace(&mut self.pres, &hit, &with) { self.undo.pop(); return; }
         // The notes field still holds the old text, and writes it back when typed in.
@@ -148,8 +158,7 @@ impl SlidesView {
         let q = self.find_query(cx);
         let Some(f) = self.ext.find.as_ref() else { return };
         let (with, opts) = (f.with.read(cx).text.clone(), f.opts);
-        if q.is_empty() { return; }
-        self.end_edit(window, cx);if self.editing { return; }
+        if q.is_empty() || !self.find_settle(window, cx) { return; }
         self.checkpoint();
         let n = find::replace_all(&mut self.pres, &q, &with, opts);
         if n == 0 { self.undo.pop(); } else { if opts.notes { self.notes_for = None; } self.changed(cx); }
@@ -290,6 +299,50 @@ mod tests {
         view.update_in(cx, |v, w, cx| w.focus(&v.notes.focus_handle(cx)));
         cx.simulate_input("!");
         view.update(cx, |v, _| { let n = &v.pres.slides[1].notes; assert!(n.contains('!') && !n.contains("beta") && n.matches("delta").count() == 3, "{n}"); });
+    }
+
+    /// A cell still being edited when 替换, 查找下一个 or 全部替换 is used: they work on what it says now.
+    #[gpui::test]
+    fn replacing_puts_back_the_cell_being_edited_first(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        let mut p = Presentation::new();
+        let cell = |s: &str| TextBody { scale: 1., paras: vec![Para { def_size: 14., runs: vec![Run { text: s.into(), ..Default::default() }], ..Default::default() }], ..Default::default() };
+        let mut t = Shape::new(5, "Table", "rect", (0, 0, 2_000_000, 1_000_000));t.kind = pureoffice_slides::Kind::Table;
+        t.table = vec![vec![cell("cat dog"), cell("a cat")]];p.slides[0].shapes = vec![t];
+        let (view, cx) = cx.add_window_view(|window, cx| SlidesView::build(p, None, "Find".into(), window, cx));
+        cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
+        let cells = |v: &SlidesView| v.pres.slides[0].shapes[0].table[0].iter().map(|c| c.plain()).collect::<Vec<_>>();
+        let at = |v: &SlidesView| { let f = v.ext.find.as_ref().unwrap();(f.at, f.at.map(|i| f.hits[i].range.clone())) };
+        view.update_in(cx, |v, w, cx| {
+            v.open_find(true, w, cx);
+            let f = v.ext.find.as_ref().unwrap();let (query, with) = (f.query.clone(), f.with.clone());
+            query.update(cx, |f, cx| f.set_text("cat", cx));with.update(cx, |f, cx| f.set_text("cow", cx));
+            v.find_step(true, w, cx);
+            assert_eq!(at(v), (Some(0), Some(0..3)));
+        });
+        let edit = |cx: &mut VisualTestContext, text: &str| {
+            view.update_in(cx, |v, w, cx| { v.begin_table_cell(0, 0, 0, w, cx);v.field.update(cx, |f, cx| f.set_text(text, cx)); });
+            draw(cx);
+            // Back in the bar, the cell is still being edited.
+            view.update_in(cx, |v, w, cx| { assert!(v.editing);w.focus(&v.ext.find.as_ref().unwrap().with.focus_handle(cx)); });
+            draw(cx);
+        };
+        edit(cx, "big cat dog");
+        let button = cx.debug_bounds("slides-find-replace").expect("替换");
+        cx.simulate_click(button.center(), Modifiers::default());
+        view.update(cx, |v, _| { assert_eq!(cells(v), ["big cat dog", "a cat"], "no match there any more: on to the next");assert_eq!(at(v), (Some(0), Some(4..7))); });
+        cx.simulate_click(button.center(), Modifiers::default());
+        view.update(cx, |v, _| { assert_eq!(cells(v), ["big cow dog", "a cat"]);assert_eq!(at(v), (Some(0), Some(2..5))); });
+        // Enter in 替换为 does the same, and the bar keeps the caret.
+        edit(cx, "cat, big cow dog");
+        cx.simulate_keystrokes("enter");
+        view.update_in(cx, |v, w, cx| { assert_eq!(cells(v), ["cat, big cow dog", "a cow"]);assert!(v.ext.find.as_ref().unwrap().with.focus_handle(cx).is_focused(w)); });
+        view.update(cx, |v, cx| { v.undo(cx);assert_eq!(cells(v), ["cat, big cow dog", "a cat"]);v.undo(cx);assert_eq!(cells(v), ["big cow dog", "a cat"]); });
+        // 查找下一个 finds what was just typed.
+        edit(cx, "no match");
+        view.update_in(cx, |v, w, cx| { v.find_step(true, w, cx);assert_eq!((v.tcell, at(v)), ((0, 1), (Some(0), Some(2..5)))); });
+        edit(cx, "cat cat");
+        view.update_in(cx, |v, w, cx| { v.find_replace_all(w, cx);assert_eq!(cells(v), ["cow cow", "a cow"]); });
     }
 
     #[gpui::test]

@@ -1229,6 +1229,8 @@ impl SheetView {
     }
 
     fn find_next(&mut self, cx: &mut Context<Self>) {
+        // What is being typed in a cell counts too.
+        if !self.settle(cx) { return }
         let Some((f, _)) = &self.find else { return };
         let needle = f.read(cx).text.clone();
         match self.wb.find(&needle) {
@@ -1244,7 +1246,7 @@ impl SheetView {
     }
 
     fn replace_all(&mut self, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Locked, cx) { return; }
+        if self.refuse(Guard::Locked, cx) || !self.settle(cx) { return; }
         let Some((f, r)) = &self.find else { return };
         let (needle, with) = (f.read(cx).text.clone(), r.read(cx).text.clone());
         let n = self.wb.replace_all(&needle, &with);
@@ -2901,6 +2903,31 @@ mod navigation_tests {
     use super::SheetView;
     use gpui::{px,size,Focusable};
     use pureoffice_sheet::Workbook;
+
+    /// 查找 and 全部替换 with a cell still being typed in: it counts, and does
+    /// not come back over the replacement.
+    #[gpui::test]
+    fn finding_and_replacing_settle_the_cell_being_typed(cx:&mut gpui::TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        cx.update(super::bind_keys);
+        let mut wb=Workbook::new("find");
+        wb.fill(0,&[vec!["cat".into(),"a cat".into()]]).unwrap();
+        let (view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"find".into(),window,cx));
+        cx.simulate_resize(size(px(900.),px(700.)));
+        let cells=|v:&SheetView|[1,2].map(|c|v.wb.model.get_cell_content(0,1,c).unwrap());
+        for (typed,next) in [("big cat",(1,2)),("dog",(1,2))] {
+            view.update_in(cx,|v,w,cx|{v.open_find(w,cx);let (f,r)=v.find.clone().unwrap();f.update(cx,|f,cx|f.set_text("cat",cx));r.update(cx,|f,cx|f.set_text("cow",cx));v.select((1,1),(1,1),cx);w.focus(&v.field.focus_handle(cx));});
+            cx.update(|window,app|window.draw(app).clear());
+            cx.simulate_input(typed);
+            view.update_in(cx,|v,w,cx|{assert!(v.mode!=super::Mode::Ready);let f=v.find.clone().unwrap().0;w.focus(&f.focus_handle(cx));v.find_next(cx);});
+            view.update(cx,|v,_|assert_eq!((cells(v),v.cursor(),v.mode==super::Mode::Ready),([typed.into(),"a cat".into()],next,true)));
+        }
+        view.update_in(cx,|v,w,cx|{v.select((1,1),(1,1),cx);w.focus(&v.field.focus_handle(cx));});
+        cx.update(|window,app|window.draw(app).clear());
+        cx.simulate_input("cat cat");
+        view.update(cx,|v,cx|{v.replace_all(cx);assert_eq!(cells(v),["cow cow","a cow"]);assert!(v.mode==super::Mode::Ready);});
+        view.update(cx,|v,cx|{v.commit(cx);assert_eq!(cells(v),["cow cow","a cow"]);v.undo(cx);assert_eq!(cells(v),["cat cat","a cat"]);});
+    }
 
     #[gpui::test]
     fn ctrl_home_and_ctrl_end_use_sheet_bounds(cx:&mut gpui::TestAppContext) {
