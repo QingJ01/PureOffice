@@ -28,6 +28,8 @@ pub struct SheetExt {
     pub data_tables: Vec<crate::whatif::DataTable>,
     /// The in-place 高级筛选 in effect (not saved).
     pub adv_filter: Option<crate::whatif::AdvFilter>,
+    /// What 高级筛选 last copied onto this sheet (not saved).
+    pub adv_copy: Option<crate::whatif::AdvCopy>,
     /// 拆分窗口.
     pub split: Option<crate::panes::Split>,
     /// 分页预览 / 页面布局 view.

@@ -16,6 +16,11 @@ pub struct DataTable { pub range: Rect, pub row_input: Option<(i32, i32)>, pub c
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AdvFilter { pub list: Rect, pub out: std::collections::BTreeSet<i32> }
 
+/// Records 高级筛选 copied: where to, how wide, and a mark of each row as it
+/// was written, to tell that it is still that.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AdvCopy { pub at: (i32, i32), pub width: i32, pub rows: Vec<u64> }
+
 impl AdvFilter {
     /// `n` rows (`rows`) or columns put in at `at`, or taken out (`n` < 0).
     pub(crate) fn shift(&mut self, rows: bool, at: i32, n: i32) {
@@ -84,6 +89,14 @@ impl Workbook {
         match self.model.get_model().get_cell_value_by_index(sheet, r, c) { Ok(CellValue::Number(n)) => Some(n), _ => None }
     }
 
+    /// The mark of a row's cells in [`AdvCopy`].
+    fn row_mark(&self, sheet: u32, r: i32, (c1, c2): (i32, i32)) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for c in c1..=c2 { self.model.get_cell_content(sheet, r, c).unwrap_or_default().hash(&mut h); }
+        h.finish()
+    }
+
     /// 高级筛选: rows of `list` (header row first) that meet any row of
     /// the criteria range (cells of a row all hold); shown in place or copied
     /// under `copy_to`. Returns how many records matched.
@@ -129,10 +142,22 @@ impl Workbook {
                 self.refresh_hidden(sheet, true, r1 + 1, r2)?;
             }
             Some((ts, tr, tc)) => {
-                let (w, h) = (c2 - c1, (r2 - r1) as usize);
-                if ts == sheet && tr <= r2 && tr + h as i32 >= r1 && tc <= c2 && tc + w >= c1 { return Err("复制到的位置不能与列表区域重叠 / The copy-to range can't overlap the list".into()) }
-                // The whole rectangle gets cleared, so all of it must be editable.
-                if !self.range_editable(ts, (tr, tc, tr + h as i32, tc + w)) { return Err(crate::protection::LOCKED.into()) }
+                let (w, h) = (c2 - c1, keep.len() as i32);
+                let meet = |a: Rect, b: Rect| a.0 <= b.2 && a.2 >= b.0 && a.1 <= b.3 && a.3 >= b.1;
+                let to = (tr, tc, tr + h, tc + w);
+                if ts == sheet && meet(to, list) { return Err("复制到的位置不能与列表区域重叠 / The copy-to range can't overlap the list".into()) }
+                // Only what the records take is cleared, and what is left of the last
+                // copy to this place: under a shorter result it would read as matches.
+                let name = self.sheet_name(ts).unwrap_or_default();
+                let mut clear = vec![to];
+                if let Some(last) = self.x.sheets.get(&name).and_then(|s| s.adv_copy.as_ref()).filter(|l| l.at == (tr, tc)) {
+                    for (r, mark) in (tr..).zip(&last.rows) {
+                        let row = (r, tc, r, tc + last.width);
+                        if r <= to.2 && last.width <= w || ts == sheet && meet(row, list) || ts == cs && meet(row, crit.1) || self.row_mark(ts, r, (row.1, row.3)) != *mark { continue }
+                        match clear.last_mut().filter(|a| a.2 + 1 == r && a.3 == row.3) { Some(a) => a.2 = r, None => clear.push(row) }
+                    }
+                }
+                if clear.iter().any(|a| !self.range_editable(ts, *a)) { return Err(crate::protection::LOCKED.into()) }
                 // Every value first: clearing and writing recalculate, and the
                 // records' formulas may read the cells being overwritten.
                 let rows: Vec<Vec<(String, Option<String>)>> = std::iter::once(r1).chain(keep.iter().copied()).map(|r| (c1..=c2).map(|c| {
@@ -144,7 +169,7 @@ impl Workbook {
                     let is_text = self.model.get_cell_type(sheet, r, c).is_ok_and(|t| t == calc::types::CellType::Text);
                     (v, match value { Ok(CellValue::String(text)) if is_text => Some(text), _ => None })
                 }).collect()).collect();
-                self.model.range_clear_contents(&calc::expressions::types::Area { sheet: ts, row: tr, column: tc, width: w + 1, height: h as i32 + 1 })?;
+                for (a, b, c, d) in clear { self.model.range_clear_contents(&calc::expressions::types::Area { sheet: ts, row: a, column: b, width: d - b + 1, height: c - a + 1 })?; }
                 for (i, row) in rows.into_iter().enumerate() {
                     for (j, (v, text)) in row.into_iter().enumerate() {
                         if v.is_empty() { continue }
@@ -157,6 +182,8 @@ impl Workbook {
                         }
                     }
                 }
+                let rows = (tr..=to.2).map(|r| self.row_mark(ts, r, (tc, to.3))).collect();
+                self.x.sheet_mut(&name).adv_copy = Some(AdvCopy { at: (tr, tc), width: w, rows });
             }
         }
         // Manual calculation keeps its cached results until F9.
@@ -650,6 +677,33 @@ mod tests {
         for (r, c, v) in [(3, 1, "6"), (3, 3, "7")] { wb.model.set_user_input(0, r, c, v).unwrap(); }
         assert_eq!(wb.refresh_data_tables(), merged);
         assert_eq!(shown(&wb), ["40", "70"]);
+    }
+
+    /// Copied records replace the cells they take and no others; a shorter
+    /// result leaves none of the last one's records below it.
+    #[test]
+    fn copied_records_only_replace_the_cells_they_take() {
+        let mut wb = Workbook::new("adv");
+        rows(&mut wb, &[&["地区", "金额", ""], &["东", "10"], &["西", "20"], &["东", "30"], &["东", "40"], &["北", "5"], &[], &["地区"], &["西"]]);
+        for (r, c, v) in [(1, 5, "旧"), (3, 5, "别动"), (6, 6, "=1+1"), (3, 7, "旁边")] { wb.model.set_user_input(0, r, c, v).unwrap(); }
+        let shown = |wb: &Workbook| (1..=6).map(|r| (5..=7).map(|c| wb.model.get_cell_content(0, r, c).unwrap()).collect::<Vec<_>>().join("|")).collect::<Vec<_>>();
+        let run = |wb: &mut Workbook, region: &str, list: Rect| { wb.model.set_user_input(0, 9, 1, region).unwrap(); wb.advanced_filter(0, list, (0, (8, 1, 9, 1)), Some((0, 1, 5)), false).unwrap() };
+        assert_eq!(run(&mut wb, "西", (1, 1, 6, 2)), 1);
+        assert_eq!(shown(&wb), ["地区|金额|", "西|20|", "别动||旁边", "||", "||", "|=1+1|"]);
+        // Three records, one of them changed by hand, then one again.
+        assert_eq!(run(&mut wb, "东", (1, 1, 6, 2)), 3);
+        assert_eq!(shown(&wb), ["地区|金额|", "东|10|", "东|30|旁边", "东|40|", "||", "|=1+1|"]);
+        wb.model.set_user_input(0, 4, 6, "41").unwrap();
+        assert_eq!(run(&mut wb, "西", (1, 1, 6, 2)), 1);
+        assert_eq!(shown(&wb), ["地区|金额|", "西|20|", "||旁边", "东|41|", "||", "|=1+1|"]);
+        // A narrower list: the last copy's other column goes with it.
+        assert_eq!(run(&mut wb, "北", (1, 1, 6, 1)), 1);
+        assert_eq!(shown(&wb), ["地区||", "北||", "||旁边", "东|41|", "||", "|=1+1|"]);
+        // Above the list with room for the records found, not for all of them.
+        let mut wb = Workbook::new("above");
+        rows(&mut wb, &[&[], &[], &[], &["地区"], &["东"], &["西"], &["东"], &[], &["地区"], &["西"]]);
+        assert_eq!(wb.advanced_filter(0, (4, 1, 7, 1), (0, (9, 1, 10, 1)), Some((0, 1, 1)), false), Ok(1));
+        assert_eq!((1..=7).map(|r| wb.model.get_cell_content(0, r, 1).unwrap()).collect::<Vec<_>>(), ["地区", "西", "", "地区", "东", "西", "东"]);
     }
 
     /// Records copied onto merged cells: what the clearing took comes back.
