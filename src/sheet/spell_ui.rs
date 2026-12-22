@@ -94,15 +94,17 @@ impl SheetView {
     }
 
     /// Bytes `range` of a constant cell's content become `to`: one undo step.
-    fn spell_write(&mut self, sheet: u32, row: i32, col: i32, range: Range<usize>, to: &str, cx: &mut Context<Self>) -> bool {
+    /// Where `to` ends, None when the cell can't change.
+    fn spell_write(&mut self, sheet: u32, row: i32, col: i32, range: Range<usize>, to: &str, cx: &mut Context<Self>) -> Option<usize> {
         let content = self.wb.model.get_cell_content(sheet, row, col).unwrap_or_default();
-        if content.starts_with('=') || content.get(range.clone()).is_none() { return false }
-        if !self.wb.range_editable(sheet, (row, col, row, col)) { self.refuse(protect_ui::Guard::Locked, cx); return false }
+        if content.starts_with('=') || content.get(range.clone()).is_none() { return None }
+        if !self.wb.range_editable(sheet, (row, col, row, col)) { self.refuse(protect_ui::Guard::Locked, cx); return None }
+        let end = range.start + to.len();
         let mut text = content;
         text.replace_range(range, to);
         match submit_cell_input(&mut self.wb, sheet, row, col, &text) {
-            Ok(warning) => { self.wb.auto_evaluate(); self.changed(cx); if let Some(w) = warning { self.note = Some(w.into()) } cx.notify(); true }
-            Err(e) => { self.note = Some(e.into()); cx.notify(); false }
+            Ok(warning) => { self.wb.auto_evaluate(); self.changed(cx); if let Some(w) = warning { self.note = Some(w.into()) } cx.notify(); Some(end) }
+            Err(e) => { self.note = Some(e.into()); cx.notify(); None }
         }
     }
 }
@@ -126,7 +128,7 @@ impl SpellSource for SheetView {
         cells.into_iter().filter_map(|(r, c)| Some(((sheet, r, c), self.wb.model.get_cell_content(sheet, r, c).ok().filter(|t| !t.starts_with('='))?))).collect()
     }
 
-    fn spell_replace(&mut self, key: &(u32, i32, i32), range: Range<usize>, text: &str, _: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn spell_replace(&mut self, key: &(u32, i32, i32), range: Range<usize>, text: &str, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
         self.spell_write(key.0, key.1, key.2, range, text, cx)
     }
 

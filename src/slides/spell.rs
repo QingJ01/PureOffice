@@ -214,14 +214,16 @@ impl SlidesView {
         cx.notify();
     }
 
-    /// `range` of the text at `place` becomes `to`, keeping its formatting: one undo step.
-    fn spell_replace_at(&mut self, slide: usize, place: Place, range: Range<usize>, to: &str, cx: &mut Context<Self>) -> bool {
+    /// `range` of the text at `place` becomes `to`, keeping its formatting: one
+    /// undo step. Where `to` ends, None when it can't change.
+    fn spell_replace_at(&mut self, slide: usize, place: Place, range: Range<usize>, to: &str, cx: &mut Context<Self>) -> Option<usize> {
         self.checkpoint();
         let notes = place == Place::Notes;
-        if !find::replace(&mut self.pres, &Hit { slide, place, range }, to) { self.undo.pop(); return false }
+        let end = range.start + to.len();
+        if !find::replace(&mut self.pres, &Hit { slide, place, range }, to) { self.undo.pop(); return None }
         if notes { self.notes_for = None }
         self.changed(cx);
-        true
+        Some(end)
     }
 }
 
@@ -251,7 +253,7 @@ impl SpellSource for SlidesView {
         out
     }
 
-    fn spell_replace(&mut self, key: &(usize, Place), range: Range<usize>, text: &str, _: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn spell_replace(&mut self, key: &(usize, Place), range: Range<usize>, text: &str, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
         self.spell_replace_at(key.0, key.1.clone(), range, text, cx)
     }
 

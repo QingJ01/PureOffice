@@ -12,7 +12,9 @@ use pureoffice_slides::{Align,Para,Run};
 /// Paragraph: 0 before text, 1 special by, 2 before, 3 after, 4 line spacing.
 /// `was` is what the fields opened with: one left as it was sets nothing, so
 /// inherited settings (a theme font, a placeholder's size) stay inherited.
-pub(super) struct TextDlg {pub para:bool,fields:[Entity<TextField>;5],was:[String;5],flags:[Option<bool>;4],script:Option<i8>,align:Option<Align>,special:Option<u8>,pub error:Option<String>}
+/// The same goes for 上标 / 下标 and 特殊格式 with their amounts: `script` and
+/// `special` hold what is chosen now and what was at first.
+pub(super) struct TextDlg {pub para:bool,fields:[Entity<TextField>;5],was:[String;5],flags:[Option<bool>;4],script:[Option<i8>;2],align:Option<Align>,special:[Option<u8>;2],pub error:Option<String>}
 
 /// One value when all agree.
 fn common<T:PartialEq>(mut it:impl Iterator<Item=T>)->Option<T> {let first=it.next()?;it.all(|v|v==first).then_some(first)}
@@ -85,7 +87,7 @@ impl SlidesView {
         let fields=std::array::from_fn(|i|cx.new(|cx| {let mut f=TextField::new("",cx);f.text=text[i].clone();f}));
         for f in &fields {self._subs.push(cx.subscribe_in(f,window,|v,_,ev,w,cx|match ev {TextFieldEvent::Submit=>v.apply_text_dlg(w,cx),TextFieldEvent::Cancel=>v.close_text_dlg(w,cx),TextFieldEvent::Changed=>cx.notify(),_=>{}}));}
         window.focus(&fields[if para {0} else {1}].focus_handle(cx));
-        self.ext.text_dlg=Some(TextDlg {para,fields,was:text,flags,script,align,special,error:None});cx.notify();
+        self.ext.text_dlg=Some(TextDlg {para,fields,was:text,flags,script:[script;2],align,special:[special;2],error:None});cx.notify();
     }
     pub(super) fn close_text_dlg(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         self.ext.text_dlg=None;
@@ -95,16 +97,20 @@ impl SlidesView {
     pub(super) fn apply_text_dlg(&mut self,window:&mut Window,cx:&mut Context<Self>) {
         let Some(d)=&self.ext.text_dlg else {return};
         let t=d.fields.each_ref().map(|f|f.read(cx).text.clone());
-        // The offset and the special indent go with their switch, so those are read as they stand.
+        // The offset and the special indent go with their switch: read as they stand when
+        // either changed. Otherwise (a blank one: mixed) each run or paragraph keeps its own.
         let with=if d.para {1} else {3};
-        let t:[&str;5]=std::array::from_fn(|i|if i!=with&&t[i]==d.was[i] {""} else {t[i].as_str()});
+        let typed=!t[with].trim().is_empty()&&t[with]!=d.was[with];
+        let (script,special)=(d.script[0].filter(|_|typed||d.script[0]!=d.script[1]),d.special[0].filter(|_|typed||d.special[0]!=d.special[1]));
+        let set=script.is_some()||special.is_some();
+        let t:[&str;5]=std::array::from_fn(|i| {let leave=if i==with {!set&&!typed} else {t[i]==d.was[i]};if leave {""} else {t[i].as_str()}});
         if d.para {
-            match para_values(t,d.align,d.special) {
+            match para_values(t,d.align,special) {
                 Ok(set)=> {self.close_text_dlg(window,cx);if set!=ParaSet::default() {self.style_paras(move |p|set.apply(p),cx);}}
                 Err(e)=> {if let Some(d)=&mut self.ext.text_dlg {d.error=Some(e);}cx.notify();}
             }
         } else {
-            match font_values(t,d.flags,d.script) {
+            match font_values(t,d.flags,script) {
                 Ok(set)=> {self.close_text_dlg(window,cx);if set!=FontSet::default() {self.style_runs(move |r,_|set.apply(r),cx);}}
                 Err(e)=> {if let Some(d)=&mut self.ext.text_dlg {d.error=Some(e);}cx.notify();}
             }
@@ -124,7 +130,7 @@ impl SlidesView {
             }
             let mut special=fd::segments();
             for (i,(zh,en)) in [("无","None"),("首行缩进","First line"),("悬挂缩进","Hanging")].into_iter().enumerate() {
-                special=special.child(fd::segment(("para-special",i),tr(zh,en),d.special==Some(i as u8),F).on_click(cx.listener(move |v,_,_,cx| {if let Some(d)=&mut v.ext.text_dlg {d.special=Some(i as u8);}cx.notify();})));
+                special=special.child(fd::segment(("para-special",i),tr(zh,en),d.special[0]==Some(i as u8),F).on_click(cx.listener(move |v,_,_,cx| {if let Some(d)=&mut v.ext.text_dlg {d.special[0]=Some(i as u8);}cx.notify();})));
             }
             body=body.child(fd::field(tr("对齐方式","Alignment"),div().flex().child(aligns)))
                 .child(fd::section(tr("缩进","Indentation")))
@@ -144,7 +150,7 @@ impl SlidesView {
                 .on_click(cx.listener(move |v,_,_,cx| {if let Some(d)=&mut v.ext.text_dlg {d.flags[i]=Some(d.flags[i]!=Some(true));}cx.notify();}));
             let mut script=fd::segments();
             for (i,(s,zh,en)) in [(0i8,"无","None"),(1,"上标","Superscript"),(-1,"下标","Subscript")].into_iter().enumerate() {
-                script=script.child(fd::segment(("font-script",i),tr(zh,en),d.script==Some(s),F).on_click(cx.listener(move |v,_,_,cx| {if let Some(d)=&mut v.ext.text_dlg {d.script=Some(s);}cx.notify();})));
+                script=script.child(fd::segment(("font-script",i),tr(zh,en),d.script[0]==Some(s),F).on_click(cx.listener(move |v,_,_,cx| {if let Some(d)=&mut v.ext.text_dlg {d.script[0]=Some(s);}cx.notify();})));
             }
             body=body.child(div().flex().gap(px(12.)).child(div().flex_1().min_w_0().child(fd::field(tr("字体","Font"),fd::input(&d.fields[0])))).child(div().w(px(120.)).child(fd::field(tr("字号","Size"),fd::input_unit(&d.fields[1],"pt")))))
                 .child(fd::field(tr("字体颜色","Font color"),div().flex().flex_col().gap(px(8.)).child(palette).child(div().flex().items_center().gap(px(4.)).child(div().text_color(fluent::text_secondary()).child("#")).child(fd::input(&d.fields[2]).w(px(88.))))))
@@ -197,13 +203,13 @@ mod tests {
             v.selected=Some(0);v.open_text_dlg(false,w,cx);
             let d=v.ext.text_dlg.as_ref().unwrap();assert_eq!(d.fields[1].read(cx).text,"20");assert_eq!(d.flags,[Some(false);4]);
             let f=d.fields.clone();f[0].update(cx,|t,cx|t.set_text("黑体",cx));f[4].update(cx,|t,cx|t.set_text("2",cx));
-            if let Some(d)=&mut v.ext.text_dlg {d.flags[0]=Some(true);d.script=Some(1);}
+            if let Some(d)=&mut v.ext.text_dlg {d.flags[0]=Some(true);d.script[0]=Some(1);}
             let n=v.undo.len();v.apply_text_dlg(w,cx);assert_eq!(v.undo.len(),n+1,"one undo step");assert!(v.ext.text_dlg.is_none());
             let r=v.pres.slides[0].shapes[0].text.as_ref().unwrap().paras[0].runs[0].clone();
             assert_eq!((r.font.as_deref(),r.bold,r.baseline,r.spacing,r.size),(Some("黑体"),true,30000,200,Some(20.)));
             v.open_text_dlg(true,w,cx);
             let f=v.ext.text_dlg.as_ref().unwrap().fields.clone();f[0].update(cx,|t,cx|t.set_text("36",cx));f[1].update(cx,|t,cx|t.set_text("18",cx));f[2].update(cx,|t,cx|t.set_text("12",cx));
-            if let Some(d)=&mut v.ext.text_dlg {d.special=Some(1);d.align=Some(Align::Right);}
+            if let Some(d)=&mut v.ext.text_dlg {d.special[0]=Some(1);d.align=Some(Align::Right);}
             v.apply_text_dlg(w,cx);
             let q=v.pres.slides[0].shapes[0].text.as_ref().unwrap().paras[0].clone();
             assert_eq!((q.indent,q.first_line,q.space_before,q.align),(Some(36.),Some(18.),Some(12.),Align::Right));
@@ -215,6 +221,47 @@ mod tests {
         });
         cx.update(|window,app|window.draw(app).clear());
         let _:&mut VisualTestContext=cx;
+    }
+
+    /// Runs that are all superscript (or paragraphs all indented) by different
+    /// amounts keep them unless the switch or the amount changes.
+    #[gpui::test]
+    fn mixed_offsets_and_indents_stay_unless_chosen(cx:&mut TestAppContext) {
+        let run=|t:&str,b:i32|Run {text:t.into(),baseline:b,..Default::default()};
+        let mut p=Presentation::new();let mut s=Shape::new(9,"Box","rect",(914400,914400,4572000,1828800));
+        s.text=Some(TextBody {paras:vec![Para {runs:vec![run("a",10_000),run("b",20_000)],def_size:18.,first_line:Some(10.),..Default::default()},Para {runs:vec![run("c",33_333)],def_size:18.,first_line:Some(20.),..Default::default()}],scale:1.,..Default::default()});
+        p.slides[0].shapes=vec![s];
+        let (view,cx)=cx.add_window_view(|window,cx|SlidesView::build(p,None,"Dlg".into(),window,cx));
+        view.update_in(cx,|v,w,cx| {
+            v.selected=Some(0);
+            type Set<'a>=&'a dyn Fn(&mut super::TextDlg,&mut gpui::Context<SlidesView>);
+            fn go(v:&mut SlidesView,para:bool,w:&mut gpui::Window,cx:&mut gpui::Context<SlidesView>,f:Set) {
+                v.selected=Some(0);v.open_text_dlg(para,w,cx);let mut d=v.ext.text_dlg.take().unwrap();f(&mut d,cx);v.ext.text_dlg=Some(d);
+                v.apply_text_dlg(w,cx);assert!(v.ext.text_dlg.is_none(),"{:?}",v.ext.text_dlg.as_ref().unwrap().error);
+            }
+            let body=|v:&SlidesView|v.pres.slides[0].shapes[0].text.clone().unwrap();
+            let offs=|v:&SlidesView|body(v).paras.iter().flat_map(|p|p.runs.iter().map(|r|r.baseline).collect::<Vec<_>>()).collect::<Vec<_>>();
+            let firsts=|v:&SlidesView|body(v).paras.iter().map(|p|p.first_line).collect::<Vec<_>>();
+            // OK as it is, another font, and there and back again: every offset stays.
+            go(v,false,w,cx,&|_,_|{});assert_eq!(offs(v),[10_000,20_000,33_333]);
+            go(v,false,w,cx,&|d,cx|d.fields[0].update(cx,|t,cx|t.set_text("黑体",cx)));assert_eq!(offs(v),[10_000,20_000,33_333]);assert!(body(v).paras[1].runs[0].font.as_deref()==Some("黑体"));
+            go(v,false,w,cx,&|d,_|{d.script[0]=Some(-1);d.script[0]=Some(1);});assert_eq!(offs(v),[10_000,20_000,33_333]);
+            // An amount, or the other switch, is for all of them.
+            go(v,false,w,cx,&|d,cx|d.fields[3].update(cx,|t,cx|t.set_text("15",cx)));assert_eq!(offs(v),[15_000;3]);v.undo(cx);
+            go(v,false,w,cx,&|d,_|d.script[0]=Some(-1));assert_eq!(offs(v),[-25_000;3]);v.undo(cx);
+            go(v,false,w,cx,&|d,_|d.script[0]=Some(0));assert_eq!(offs(v),[0;3]);v.undo(cx);
+            assert_eq!(offs(v),[10_000,20_000,33_333]);
+            // 首行缩进 by different amounts.
+            go(v,true,w,cx,&|_,_|{});assert_eq!(firsts(v),[Some(10.),Some(20.)]);
+            go(v,true,w,cx,&|d,cx|d.fields[2].update(cx,|t,cx|t.set_text("6",cx)));assert_eq!((firsts(v),body(v).paras[0].space_before),(vec![Some(10.),Some(20.)],Some(6.)));
+            go(v,true,w,cx,&|d,_|d.special[0]=Some(2));assert_eq!(firsts(v),[Some(-18.);2]);v.undo(cx);
+            go(v,true,w,cx,&|d,cx|d.fields[1].update(cx,|t,cx|t.set_text("12",cx)));assert_eq!(firsts(v),[Some(12.);2]);
+            // One amount for all, changed to the other switch, goes along.
+            go(v,true,w,cx,&|d,_|d.special[0]=Some(2));assert_eq!(firsts(v),[Some(-12.);2]);
+            // An odd offset shows rounded and stays exact; one too small to type is no error.
+            for r in v.pres.slides[0].shapes[0].text.as_mut().unwrap().paras.iter_mut().flat_map(|p|&mut p.runs) {r.baseline=333;}
+            go(v,false,w,cx,&|_,_|{});assert_eq!(offs(v),[333;3]);
+        });
     }
 
     /// A title draws in the theme's major font: the dialog shows that one, and

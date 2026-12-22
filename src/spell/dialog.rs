@@ -25,9 +25,11 @@ pub trait SpellSource: Focusable + Sized + 'static {
     fn spell_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool;
     /// Every run to check, in reading order.
     fn spell_segments(&self, cx: &App) -> Vec<(Self::Key, String)>;
-    /// Put `text` in place of bytes `range` of run `key`, as one undo step;
-    /// false when that text cannot change (protected, read-only).
-    fn spell_replace(&mut self, key: &Self::Key, range: Range<usize>, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool;
+    /// Put `text` in place of bytes `range` of run `key`, as one undo step.
+    /// Returns the byte where it ends in the run now, which is where what
+    /// followed the word begins: with 修订 on the old word may still be
+    /// before it. None when that text cannot change (protected, read-only).
+    fn spell_replace(&mut self, key: &Self::Key, range: Range<usize>, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<usize>;
     /// Bring the word into view and select it.
     fn spell_reveal(&mut self, key: &Self::Key, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>);
     /// Where checking starts (the caret's run and byte); None starts at the beginning.
@@ -74,7 +76,7 @@ const CONTEXT: usize = 60;
 trait Link {
     /// Every run's text now, in the order the dialog opened with; None once the view is gone.
     fn texts(&self, cx: &App) -> Option<Vec<String>>;
-    fn replace(&self, seg: usize, range: Range<usize>, text: &str, window: &mut Window, cx: &mut App) -> bool;
+    fn replace(&self, seg: usize, range: Range<usize>, text: &str, window: &mut Window, cx: &mut App) -> Option<usize>;
     fn reveal(&self, seg: usize, range: Range<usize>, window: &mut Window, cx: &mut App);
     fn close(&self, window: &mut Window, cx: &mut App);
 }
@@ -83,8 +85,8 @@ struct ViewLink<V: SpellSource> { view: WeakEntity<V>, keys: Vec<V::Key> }
 
 impl<V: SpellSource> Link for ViewLink<V> {
     fn texts(&self, cx: &App) -> Option<Vec<String>> { Some(align(&self.keys, self.view.upgrade()?.read(cx).spell_segments(cx))) }
-    fn replace(&self, seg: usize, range: Range<usize>, text: &str, window: &mut Window, cx: &mut App) -> bool {
-        self.view.update(cx, |v, cx| v.spell_replace(&self.keys[seg], range, text, window, cx)).unwrap_or(false)
+    fn replace(&self, seg: usize, range: Range<usize>, text: &str, window: &mut Window, cx: &mut App) -> Option<usize> {
+        self.view.update(cx, |v, cx| v.spell_replace(&self.keys[seg], range, text, window, cx)).ok().flatten()
     }
     fn reveal(&self, seg: usize, range: Range<usize>, window: &mut Window, cx: &mut App) {
         self.view.update(cx, |v, cx| v.spell_reveal(&self.keys[seg], range, window, cx)).ok();
@@ -220,8 +222,8 @@ impl SpellDialog {
             let Some(texts) = self.link.texts(cx) else { return self.close(window, cx) };
             let issue = self.find_in(&texts);
             if let Some(i) = &issue && let Some(to) = self.change_all.iter().find(|c| c.0 == i.word).map(|c| c.1.clone()) {
-                let ok = self.replace_in(i.seg, i.range.clone(), &to, window, cx);
-                self.at = (i.step, if ok { i.range.start + to.len() } else { i.range.end });
+                let end = self.replace_in(i.seg, i.range.clone(), &to, window, cx);
+                self.at = (i.step, end.unwrap_or(i.range.end));
                 continue;
             }
             if let Some(i) = &issue { self.link.reveal(i.seg, i.range.clone(), window, cx) }
@@ -229,15 +231,16 @@ impl SpellDialog {
         }
     }
 
-    /// Replace in the document, keeping `start` and `at` on the same text.
-    fn replace_in(&mut self, seg: usize, range: Range<usize>, to: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.link.replace(seg, range.clone(), to, window, cx) { return false }
-        let shift = |o: &mut usize| if *o >= range.end { *o = *o + to.len() - range.len() } else if *o > range.start { *o = range.start + to.len() };
+    /// Replace in the document, keeping `start` and `at` on the same text;
+    /// where the new text ends, None when it can't change.
+    fn replace_in(&mut self, seg: usize, range: Range<usize>, to: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        let end = self.link.replace(seg, range.clone(), to, window, cx)?;
+        let shift = |o: &mut usize| if *o >= range.end { *o = *o - range.end + end } else if *o > range.start { *o = end };
         let current = (self.start.0 + self.at.0) % self.n.max(1);
         if seg == self.start.0 { shift(&mut self.start.1) }
         if seg == current { shift(&mut self.at.1) }
         self.changes += 1;
-        true
+        Some(end)
     }
 
     fn cannot_change(&mut self, cx: &mut Context<Self>) {
@@ -252,8 +255,8 @@ impl SpellDialog {
         if to == i.word { return self.skip(window, cx) }
         let current = self.link.texts(cx).is_some_and(|t| t.get(i.seg).and_then(|s| s.get(i.range.clone())) == Some(i.word.as_str()));
         if !current { self.at = (i.step, i.range.start); return self.advance(window, cx) }
-        if !self.replace_in(i.seg, i.range.clone(), &to, window, cx) { return self.cannot_change(cx) }
-        self.at = (i.step, i.range.start + to.len());
+        let Some(end) = self.replace_in(i.seg, i.range.clone(), &to, window, cx) else { return self.cannot_change(cx) };
+        self.at = (i.step, end);
         self.advance(window, cx)
     }
 
@@ -266,14 +269,13 @@ impl SpellDialog {
         let mut this_one = false;
         for (seg, text) in texts.iter().enumerate() {
             for r in speller().misspelled(text).into_iter().rev().filter(|r| text[r.clone()] == i.word) {
-                let ok = self.replace_in(seg, r.clone(), &to, window, cx);
-                if seg == i.seg && r == i.range { this_one = ok }
+                let end = self.replace_in(seg, r.clone(), &to, window, cx);
+                // Go on after this one; the changes before it move that along.
+                if seg == i.seg && r == i.range && let Some(end) = end { (this_one, self.at.1) = (true, end) }
             }
         }
         if !this_one { return self.cannot_change(cx) }
         self.change_all.push((i.word.clone(), to.clone()));
-        // `at` was the word's start and moved with the changes before it.
-        self.at.1 += to.len();
         self.advance(window, cx)
     }
 
@@ -387,7 +389,7 @@ mod tests {
     use std::cell::RefCell;
 
     /// A document of plain paragraphs, keyed by a paragraph id.
-    struct Doc { focus: FocusHandle, paras: Vec<(u32, String)>, caret: Option<(u32, usize)>, revealed: Rc<RefCell<Vec<(u32, String)>>>, locked: bool, dialog: Option<Entity<SpellDialog>> }
+    struct Doc { focus: FocusHandle, paras: Vec<(u32, String)>, caret: Option<(u32, usize)>, revealed: Rc<RefCell<Vec<(u32, String)>>>, locked: bool, tracked: bool, dialog: Option<Entity<SpellDialog>> }
 
     impl Focusable for Doc { fn focus_handle(&self, _: &App) -> FocusHandle { self.focus.clone() } }
 
@@ -395,12 +397,15 @@ mod tests {
         type Key = u32;
         fn spell_prepare(&mut self, _: &mut Window, _: &mut Context<Self>) -> bool { true }
         fn spell_segments(&self, _: &App) -> Vec<(u32, String)> { self.paras.clone() }
-        fn spell_replace(&mut self, key: &u32, range: Range<usize>, text: &str, _: &mut Window, cx: &mut Context<Self>) -> bool {
-            if self.locked { return false }
+        fn spell_replace(&mut self, key: &u32, range: Range<usize>, text: &str, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+            if self.locked { return None }
             let p = &mut self.paras.iter_mut().find(|p| p.0 == *key).unwrap().1;
-            p.replace_range(range, text);
+            // 修订: the old word stays, blanked for the speller.
+            let old = if self.tracked { " ".repeat(range.len()) } else { String::new() };
+            let end = range.start + old.len() + text.len();
+            p.replace_range(range, &(old + text));
             cx.notify();
-            true
+            Some(end)
         }
         fn spell_reveal(&mut self, key: &u32, range: Range<usize>, _: &mut Window, _: &mut Context<Self>) {
             let p = &self.paras.iter().find(|p| p.0 == *key).unwrap().1;
@@ -422,7 +427,7 @@ mod tests {
         let revealed = Rc::new(RefCell::new(vec![]));
         let paras: Vec<(u32, String)> = paras.iter().enumerate().map(|(i, p)| (i as u32 * 10, p.to_string())).collect();
         let r = revealed.clone();
-        let (doc, cx) = cx.add_window_view(move |_, cx| Doc { focus: cx.focus_handle(), paras, caret, revealed: r, locked: false, dialog: None });
+        let (doc, cx) = cx.add_window_view(move |_, cx| Doc { focus: cx.focus_handle(), paras, caret, revealed: r, locked: false, tracked: false, dialog: None });
         cx.simulate_resize(size(px(900.), px(700.)));
         doc.update_in(cx, |d, w, cx| { w.focus(&d.focus); open_dialog(d, w, cx) });
         draw(cx);
@@ -472,6 +477,25 @@ mod tests {
         click(cx, "spell-close");
         assert!(doc.read_with(cx, |d, _| d.dialog.is_none()));
         assert!(cx.update(|w, app| doc.read(app).focus.is_focused(w)), "focus returns to the document");
+    }
+
+    /// 修订 keeps the replaced words in the text: checking goes on after the
+    /// new ones and wraps round to the word it began at, wherever that is now.
+    #[gpui::test]
+    fn progress_follows_text_that_keeps_the_old_words(cx: &mut TestAppContext) {
+        let _lock = super::super::test_lock();
+        const TEXT: &str = "recieve mispelled recieve then lettr";
+        for (caret, all, order) in [(18, true, &["recieve", "lettr", "mispelled"][..]), (18, false, &["recieve", "lettr", "recieve", "mispelled"]), (0, true, &["recieve", "mispelled", "lettr"]), (31, true, &["lettr", "recieve", "mispelled"])] {
+            let (doc, cx, _) = doc(cx, &[TEXT, "fine"], Some((0, caret)));
+            doc.update(cx, |d, _| d.tracked = true);
+            for w in order {
+                assert_eq!(word(&doc, cx).as_deref(), Some(*w), "from {caret}, all: {all}");
+                click(cx, if all { "spell-change-all" } else { "spell-change" });
+            }
+            assert!(doc.read_with(cx, |d, cx| d.dialog.as_ref().unwrap().read(cx).is_done()));
+            let now = texts(&doc, cx)[0].split_whitespace().map(String::from).collect::<Vec<_>>();
+            assert_eq!(now, ["receive", "misspelled", "receive", "then", "letter"], "from {caret}, all: {all}");
+        }
     }
 
     #[gpui::test]

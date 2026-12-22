@@ -4,7 +4,7 @@
 //! aside). The squiggles are painted per line in `render::paint_line`.
 
 use super::WriterView;
-use crate::editor::core::{EditKind, Pos, Selection, TITLE};
+use crate::editor::core::{Pos, Selection, TITLE};
 use crate::model::{BlockId, BlockKind, Marks, RichText, TrackKind};
 use crate::spell::{MenuChoice, SpellDialog, SpellMenu, SpellSource};
 use crate::theme::Theme;
@@ -93,19 +93,21 @@ impl WriterView {
         cx.notify();
     }
 
-    /// `range` of paragraph `id` becomes `to`: checkpoint → Core → changed,
-    /// so it is one undo step (tracked when 修订 is on). False when the
-    /// text did not change (a protected or moved paragraph).
-    fn spell_replace_in(&mut self, id: BlockId, range: Range<usize>, to: &str, cx: &mut Context<Self>) -> bool {
-        let before = self.core.text_of(id).map(|t| t.text.clone());
-        if before.as_deref().is_none_or(|t| t.get(range.clone()).is_none()) { return false }
+    /// `range` of paragraph `id` becomes `to`, as an undo step of its own
+    /// (tracked when 修订 is on: the old word stays, marked deleted). Where
+    /// `to` ends, None when nothing changed (a protected or moved paragraph).
+    fn spell_replace_in(&mut self, id: BlockId, range: Range<usize>, to: &str, cx: &mut Context<Self>) -> Option<usize> {
+        let text = &self.core.text_of(id)?.text;
+        text.get(range.clone())?;
+        let after = text.len() - range.end;
         self.core.cell_sel = None;
         self.core.break_coalescing();
-        if !self.core.doc.tracking.enabled { self.core.checkpoint(EditKind::Typing) }
+        let generation = self.core.generation;
         self.core.replace_in_block(id, range, to);
         self.core.break_coalescing();
+        let end = (self.core.generation != generation).then(|| self.core.len_of(id).saturating_sub(after));
         self.changed(cx);
-        self.core.text_of(id).map(|t| &t.text) != before.as_ref()
+        end
     }
 }
 
@@ -123,7 +125,7 @@ impl SpellSource for WriterView {
             .filter_map(|u| Some((u.id, prose(self.core.text_of(u.id)?).into_owned()))).collect()
     }
 
-    fn spell_replace(&mut self, key: &BlockId, range: Range<usize>, text: &str, _: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn spell_replace(&mut self, key: &BlockId, range: Range<usize>, text: &str, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
         self.spell_replace_in(*key, range, text, cx)
     }
 
@@ -268,6 +270,41 @@ mod tests {
         cx.simulate_keystrokes("cmd-z");
         draw(cx);
         assert_eq!(text(&view, cx, p1_id), "We recieve mail today.");
+
+        // 修订 on: the old words stay, and checking still finds what is between
+        // them and stops where it began; a word can be marked deleted outright.
+        const TRACKED: &str = "recieve mispelled recieve";
+        view.update(cx, |v, _| {
+            v.core.replace_in_block(p1_id, 0.."We recieve mail today.".len(), TRACKED);
+            v.core.doc.tracking.enabled = true;
+            v.core.sel = Selection::caret(Pos::new(p1_id, "recieve mispelled ".len()));
+        });
+        draw(cx);
+        cx.simulate_keystrokes("f7");
+        draw(cx);
+        let dialog = view.read_with(cx, |v, _| v.spell_dialog.clone()).unwrap();
+        let word = |cx: &mut VisualTestContext| dialog.read_with(cx, |d, _| d.word().map(String::from));
+        assert_eq!(word(cx).as_deref(), Some("recieve"));
+        click(cx, "spell-change-all");
+        assert_eq!(text(&view, cx, p1_id), "recievereceive mispelled recievereceive");
+        while word(cx).is_some_and(|w| w != "mispelled") { click(cx, "spell-ignore") }
+        assert_eq!(word(cx).as_deref(), Some("mispelled"), "the word between the two is still checked");
+        assert_eq!(view.read_with(cx, |v, _| (v.core.sel.anchor.offset, v.core.sel.head.offset)), (15, 24));
+        cx.simulate_keystrokes("backspace enter");
+        draw(cx);
+        assert!(dialog.read_with(cx, |d, _| d.is_done() && d.changes() == 3), "marking it deleted is a change");
+        assert_eq!(text(&view, cx, p1_id), "recievereceive mispelled recievereceive");
+        click(cx, "spell-close");
+        // Each is an undo step.
+        for left in ["receive receive", "receive mispelled receive", "recieve mispelled receive", TRACKED] {
+            assert_eq!(view.read_with(cx, |v, _| prose(v.core.text_of(p1_id).unwrap()).split_whitespace().collect::<Vec<_>>().join(" ")), left);
+            if left != TRACKED { cx.simulate_keystrokes("cmd-z"); draw(cx); }
+        }
+        view.update(cx, |v, _| {
+            v.core.doc.tracking.enabled = false;
+            v.core.replace_in_block(p1_id, 0..TRACKED.len(), "We recieve mail today.");
+        });
+        draw(cx);
 
         // 输入时检查拼写 off: no squiggles, no suggestions on right-click.
         cx.update(|_, cx| set_enabled(false, cx));
