@@ -170,6 +170,8 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         table_styles: vec![],
         index_lines: crate::index::build(crate::index::entries(doc).into_iter().map(|(e, ..)| (e, 0))),
         custom_styles: doc.styles.iter().filter(|s| crate::editor::styles::builtin_level(&s.id).is_none()).map(|s| (s.id.clone(), crate::editor::styles::heading_level(&doc.styles, &s.id))).collect(),
+        styles: &doc.styles,
+        style_bi: (false, false),
     };
     let body = w.document(doc);
     // Footnote/endnote parts exist iff the body referenced any; their rels
@@ -192,7 +194,7 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
     put(&mut z, "word/document.xml", body.as_bytes());
     put(&mut z, "word/_rels/document.xml.rels", w.document_rels().as_bytes());
     put(&mut z, "word/styles.xml", styles_xml(&doc.styles, &w.table_styles).as_bytes());
-    put(&mut z, "word/settings.xml", settings_xml(&settings_page, &doc.tracking).as_bytes());
+    put(&mut z, "word/settings.xml", settings_xml(&settings_page, &doc.tracking, &doc.styles).as_bytes());
     put(&mut z, "word/fontTable.xml", FONT_TABLE.as_bytes());
     put(&mut z, "word/numbering.xml", numbering.as_bytes());
     put(&mut z, "word/theme/theme1.xml", THEME.as_bytes());
@@ -237,6 +239,10 @@ struct DocxWriter<'a> {
     /// Custom 样式 written to styles.xml (paragraphs reference them): the id
     /// and, for one built on 标题 n, its heading level.
     custom_styles: Vec<(String, Option<u8>)>,
+    /// The document's 样式, modified built-ins included.
+    styles: &'a [crate::model::StyleDef],
+    /// Bold / italic of the style of the paragraph being written.
+    style_bi: (bool, bool),
     /// 书签 written so far (a name goes out once; ids after the _Toc ones).
     user_bookmarks: rustc_hash::FxHashSet<String>,
     /// Built-in 表格样式 the body uses (their definitions go to styles.xml).
@@ -582,7 +588,10 @@ impl DocxWriter<'_> {
         if let Some(id) = bookmark {
             write!(s, "<w:bookmarkStart w:id=\"{id}\" w:name=\"_Toc{id:06}\"/>").unwrap();
         }
+        let style = self.style_props(ppr.split_once("<w:pStyle w:val=\"").and_then(|(_, s)| s.split_once('"')).map(|s| s.0));
+        let outer = std::mem::replace(&mut self.style_bi, (style.bold == Some(true), style.italic == Some(true)));
         s.push_str(&self.runs(text));
+        self.style_bi = outer;
         if let Some(id) = bookmark {
             write!(s, "<w:bookmarkEnd w:id=\"{id}\"/>").unwrap();
         }
@@ -596,6 +605,13 @@ impl DocxWriter<'_> {
         self.custom_styles.iter().find(|(s, _)| s == id)
     }
 
+    /// What a paragraph takes from its style (`None`: 正文) as far as the
+    /// document's own definitions say; the paragraph has to switch off what
+    /// it doesn't want of that.
+    fn style_props(&self, id: Option<&str>) -> crate::model::StyleDef {
+        self.styles.iter().find(|s| s.id == id.unwrap_or("Normal")).map(|d| crate::editor::styles::resolve(self.styles, d)).unwrap_or_default()
+    }
+
     /// pPr children in schema order: pStyle, numPr, shd, ind, jc.
     fn ppr(&mut self, b: &Block, style: Option<&str>, ilvl: usize, num: Option<u32>) -> String {
         let mut p = String::from("<w:pPr>");
@@ -605,6 +621,8 @@ impl DocxWriter<'_> {
         if let Some(s) = style.or(custom) {
             write!(p, "<w:pStyle w:val=\"{}\"/>", xml_attr(s)).unwrap();
         }
+        let of_style = self.style_props(style.or(custom));
+        let off = |v: Option<f32>| v.is_some_and(|v| v != 0.);
         // A paragraph moved off its style's heading level says so itself (9 = 正文).
         let level = if let BlockKind::Heading { level, .. } = b.kind { Some(level.clamp(1, 9)) } else { None };
         let outline = custom.and_then(|_| self.custom_style(b)).filter(|s| s.1 != level).map(|_| level.map_or(9, |l| l - 1));
@@ -632,32 +650,32 @@ impl DocxWriter<'_> {
             p.push_str("</w:tabs>");
         }
         match b.align {
-            Align::Left => {}
+            Align::Left => if of_style.align.as_deref().is_some_and(|a| a != "left") { p.push_str("<w:jc w:val=\"left\"/>") },
             Align::Center => p.push_str("<w:jc w:val=\"center\"/>"),
             Align::Right => p.push_str("<w:jc w:val=\"right\"/>"),
             Align::Justify => p.push_str("<w:jc w:val=\"both\"/>"),
         }
         // M3 段落属性: indents (px→twips) and spacing (`w:line` is 240ths of a line).
         let para = b.para;
-        if para.indent_first != 0. || para.indent_left != 0. || para.indent_right != 0. {
+        if para.indent_first != 0. || para.indent_left != 0. || para.indent_right != 0. || off(of_style.indent_left) || off(of_style.indent_first) {
             p.push_str("<w:ind");
-            if para.indent_left != 0. {
+            if para.indent_left != 0. || off(of_style.indent_left) {
                 write!(p, " w:left=\"{}\"", crate::page::px_to_twips(para.indent_left)).unwrap();
             }
             if para.indent_right != 0. {
                 write!(p, " w:right=\"{}\"", crate::page::px_to_twips(para.indent_right)).unwrap();
             }
-            if para.indent_first != 0. {
+            if para.indent_first != 0. || off(of_style.indent_first) {
                 write!(p, " w:firstLine=\"{}\"", crate::page::px_to_twips(para.indent_first)).unwrap();
             }
             p.push_str("/>");
         }
-        if para.absolute_line_spacing.is_some() || para.line_spacing != 0. || para.space_before != 0. || para.space_after != 0. {
+        if para.absolute_line_spacing.is_some() || para.line_spacing != 0. || para.space_before != 0. || para.space_after != 0. || off(of_style.space_before) || off(of_style.space_after) {
             p.push_str("<w:spacing");
-            if para.space_before != 0. {
+            if para.space_before != 0. || off(of_style.space_before) {
                 write!(p, " w:before=\"{}\"", crate::page::px_to_twips(para.space_before)).unwrap();
             }
-            if para.space_after != 0. {
+            if para.space_after != 0. || off(of_style.space_after) {
                 write!(p, " w:after=\"{}\"", crate::page::px_to_twips(para.space_after)).unwrap();
             }
             if let Some(spacing) = para.absolute_line_spacing {
@@ -738,7 +756,7 @@ impl DocxWriter<'_> {
                     let base = base.strip_suffix("</w:rPr>").unwrap_or("<w:rPr>");
                     let mut props=if opaque.is_some(){String::new()}else{art_props.clone().unwrap_or_default()};if let Some(opaque)=opaque {props.push_str(&opaque.join(""));}
                     format!("{base}{props}</w:rPr>")
-                } else { run_props(marks) };
+                } else { run_props_in(marks, self.style_bi) };
                 // 修订 (task-30): wrap the run set in w:ins/w:del.
                 let tracked = marks.tracked.as_ref().map(|t| {
                     let mut a = String::new();
@@ -972,7 +990,9 @@ impl DocxWriter<'_> {
                     let bookmark = self.bookmarks;
                     let mut text = b.text.clone();
                     if let Some(order) = self.heading_orders.get(&b.id) {
-                        let mut numbered = RichText::plain(format!("{order} "));
+                        let (bold, italic) = text.spans().next().map_or((false, false), |(_, m)| (m.bold, m.italic));
+                        let mut numbered = RichText::default();
+                        numbered.push(&format!("{order} "), Marks { bold, italic, ..Default::default() });
                         numbered.append(&text);
                         text = numbered;
                     }
@@ -1680,7 +1700,11 @@ pub(crate) fn word_art_props(art: &WordArt) -> String {
 
 /// `<w:rPr>` fragment for a run's marks ("" when plain). Child order is
 /// schema-fixed: rStyle, rFonts, b, i, u, strike, color, shd.
-fn run_props(m: &Marks) -> String {
+fn run_props(m: &Marks) -> String { run_props_in(m, (false, false)) }
+
+/// [`run_props`] in a paragraph whose style is bold / italic: a run that
+/// isn't says so.
+fn run_props_in(m: &Marks, style_bi: (bool, bool)) -> String {
     let mut r = String::from("<w:rPr>");
     if m.link.is_some() {
         r.push_str("<w:rStyle w:val=\"Hyperlink\"/>");
@@ -1690,9 +1714,13 @@ fn run_props(m: &Marks) -> String {
     }
     if m.bold {
         r.push_str("<w:b/><w:bCs/>");
+    } else if style_bi.0 {
+        r.push_str("<w:b w:val=\"0\"/><w:bCs w:val=\"0\"/>");
     }
     if m.italic {
         r.push_str("<w:i/><w:iCs/>");
+    } else if style_bi.1 {
+        r.push_str("<w:i w:val=\"0\"/><w:iCs w:val=\"0\"/>");
     }
     if m.underline {
         r.push_str("<w:u w:val=\"single\"/>");
@@ -1978,8 +2006,13 @@ pub(crate) fn section_revision_same_stories(current: &PageSetup, previous: &Page
         && current.header_first == previous.header_first && current.footer_first == previous.footer_first
 }
 
+/// The document variable (Word keeps those) with the definitions of the
+/// modified built-in 样式, as JSON: styles.xml has them merged with what the
+/// style looks like anyway.
+const STYLES_VAR: &str = "PureOffice.Styles";
+
 /// settings.xml; `w:evenAndOddHeaders` when the doc has odd/even headers.
-fn settings_xml(page: &crate::page::PageSetup, tracking: &TrackSettings) -> String {
+fn settings_xml(page: &crate::page::PageSetup, tracking: &TrackSettings, styles: &[crate::model::StyleDef]) -> String {
     // CT_Settings orders trackRevisions before defaultTabStop, evenAndOddHeaders
     // before drawing-grid settings, and docVars after compat.
     let eo = if page.even_odd { "<w:evenAndOddHeaders/>" } else { "" };
@@ -1990,15 +2023,17 @@ fn settings_xml(page: &crate::page::PageSetup, tracking: &TrackSettings) -> Stri
     let nondefault_tracking = tracking != &TrackSettings::default();
     let update = "<w:updateFields w:val=\"true\"/>";
     let update_before_compat = if nondefault_tracking { update } else { "" };
-    let author = if tracking.author != default_author {
-        format!("<w:docVars><w:docVar w:name=\"PureOffice.RevisionAuthor\" w:val=\"{}\"/></w:docVars>", xml_attr(&tracking.author))
-    } else { String::new() };
+    let var = |name: &str, value: &str| format!("<w:docVar w:name=\"{name}\" w:val=\"{}\"/>", xml_attr(value));
+    let mut vars = if tracking.author != default_author { var("PureOffice.RevisionAuthor", &tracking.author) } else { String::new() };
+    let builtins: Vec<_> = styles.iter().filter(|s| crate::editor::styles::builtin_level(&s.id).is_some()).collect();
+    if !builtins.is_empty() { vars += &var(STYLES_VAR, &serde_json::to_string(&builtins).unwrap()); }
+    if !vars.is_empty() { vars = format!("<w:docVars>{vars}</w:docVars>"); }
     let settings = SETTINGS
         .replace("<w:bordersDoNotSurroundHeader/>", &format!("{bg}<w:bordersDoNotSurroundHeader/>"))
         .replace("<w:defaultTabStop", &format!("{track}<w:defaultTabStop"))
         .replace("<w:drawingGridVerticalSpacing", &format!("{eo}<w:drawingGridVerticalSpacing"))
         .replace("<w:compat>", &format!("{update_before_compat}<w:compat>"))
-        .replace("</w:compat>", &format!("</w:compat>{author}"));
+        .replace("</w:compat>", &format!("</w:compat>{vars}"));
     if nondefault_tracking { settings } else { settings.replace("</w:settings>", &format!("{update}</w:settings>")) }
 }
 
@@ -2081,20 +2116,70 @@ const THEME: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"
 
 const FIELD_END: &str = "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>";
 
-/// styles.xml: the built-in set plus the document's custom 样式.
+/// styles.xml: the built-in set, 正文 and 标题 1–3 as the document modified
+/// them, plus its custom 样式.
 fn styles_xml(styles: &[crate::model::StyleDef], tables: &[&str]) -> String {
+    let changed = |id: &str| styles.iter().find(|s| s.id == id && crate::editor::styles::builtin_level(id).is_some());
+    // 正文 changes the 正文 paragraphs only: the rest of the set stops being
+    // based on it and keeps what it had from there.
+    let apart = changed("Normal").is_some();
+    let builtin = if styles.iter().all(|s| changed(&s.id).is_none()) { STYLES.to_string() } else {
+        STYLES.split_inclusive('\n').map(|line| {
+            let id = line.split_once("w:styleId=\"").and_then(|(_, s)| s.split_once('"')).map_or("", |s| s.0);
+            match changed(id) {
+                Some(d) => builtin_style_xml(d, styles, apart) + "\n",
+                None if apart && line.contains(ON_NORMAL) => off_normal(line),
+                None => line.to_string(),
+            }
+        }).collect()
+    };
     let mut custom: String = styles.iter().filter(|s| crate::editor::styles::builtin_level(&s.id).is_none()).map(style_xml).collect();
     custom.extend(tables.iter().filter_map(|id| crate::table_style::table_style(id)).map(crate::table_style::style_xml));
-    if custom.is_empty() { return STYLES.to_string(); }
-    let end = STYLES.rfind("</w:styles>").unwrap_or(STYLES.len());
-    format!("{}{custom}\n{}", &STYLES[..end], &STYLES[end..])
+    if custom.is_empty() { return builtin; }
+    let end = builtin.rfind("</w:styles>").unwrap_or(builtin.len());
+    format!("{}{custom}\n{}", &builtin[..end], &builtin[end..])
 }
 
-/// One custom paragraph `w:style` (pPr: spacing, ind, jc; rPr: rFonts, b, i, color, sz).
+const ON_NORMAL: &str = "<w:basedOn w:val=\"Normal\"/>";
+
+/// A built-in style on its own, justified as 正文 is before any change.
+fn off_normal(style: &str) -> String {
+    let style = style.replace(ON_NORMAL, "");
+    if style.contains("<w:jc ") { return style; }
+    let jc = "<w:jc w:val=\"both\"/>";
+    for before in ["<w:outlineLvl ", "</w:pPr>"] { if let Some(at) = style.find(before) { return format!("{}{jc}{}", &style[..at], &style[at..]); } }
+    let at = style.find("<w:rPr>").or(style.find("</w:style>")).unwrap_or(style.len());
+    format!("{}<w:pPr>{jc}</w:pPr>{}", &style[..at], &style[at..])
+}
+
+/// 正文 / 标题 1–3 with the document's changes over what it looks like
+/// anyway (the way [`STYLES`] writes it). 正文 can't be 基于 another style in
+/// Word; its element carries what it has from there.
+fn builtin_style_xml(d: &crate::model::StyleDef, styles: &[crate::model::StyleDef], apart: bool) -> String {
+    use crate::editor::styles::{builtin_level, over, resolve};
+    let level = builtin_level(&d.id).unwrap_or(0);
+    let mut look = import::builtin_defs(STYLES).into_iter().find(|s| s.id == d.id).unwrap_or_default();
+    if apart && level > 0 { look.align = Some("both".into()); }
+    let (ppr, rpr) = style_props_xml(&over(look, &resolve(styles, d)));
+    if level == 0 { return format!("<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/><w:pPr>{ppr}</w:pPr><w:rPr>{rpr}</w:rPr></w:style>"); }
+    let base = d.based_on.as_deref().or((!apart).then_some("Normal")).map(|b| format!("<w:basedOn w:val=\"{}\"/>", xml_attr(b))).unwrap_or_default();
+    format!("<w:style w:type=\"paragraph\" w:styleId=\"{}\"><w:name w:val=\"heading {level}\"/>{base}<w:next w:val=\"Normal\"/><w:qFormat/>\
+        <w:pPr><w:keepNext/><w:keepLines/>{ppr}<w:outlineLvl w:val=\"{}\"/></w:pPr><w:rPr>{rpr}</w:rPr></w:style>", d.id, level - 1)
+}
+
+/// One custom paragraph `w:style`.
 fn style_xml(d: &crate::model::StyleDef) -> String {
     let mut x = format!("<w:style w:type=\"paragraph\" w:customStyle=\"1\" w:styleId=\"{}\"><w:name w:val=\"{}\"/>", xml_attr(&d.id), xml_attr(&d.name));
     if let Some(b) = &d.based_on { write!(x, "<w:basedOn w:val=\"{}\"/>", xml_attr(b)).unwrap(); }
-    x.push_str("<w:qFormat/><w:pPr>");
+    let (ppr, rpr) = style_props_xml(d);
+    write!(x, "<w:qFormat/><w:pPr>{ppr}</w:pPr><w:rPr>{rpr}</w:rPr></w:style>").unwrap();
+    x.replace("<w:pPr></w:pPr>", "").replace("<w:rPr></w:rPr>", "")
+}
+
+/// A definition's own properties: inside its pPr (spacing, ind, jc) and its
+/// rPr (rFonts, b, i, color, sz).
+fn style_props_xml(d: &crate::model::StyleDef) -> (String, String) {
+    let mut x = String::new();
     if d.space_before.is_some() || d.space_after.is_some() || d.line_spacing.is_some() {
         x.push_str("<w:spacing");
         if let Some(v) = d.space_before { write!(x, " w:before=\"{}\"", crate::page::px_to_twips(v)).unwrap(); }
@@ -2109,14 +2194,13 @@ fn style_xml(d: &crate::model::StyleDef) -> String {
         x.push_str("/>");
     }
     if let Some(a) = &d.align { write!(x, "<w:jc w:val=\"{}\"/>", xml_attr(a)).unwrap(); }
-    x.push_str("</w:pPr><w:rPr>");
+    let ppr = std::mem::take(&mut x);
     if let Some(f) = &d.font { let f = xml_attr(f); write!(x, "<w:rFonts w:ascii=\"{f}\" w:hAnsi=\"{f}\" w:eastAsia=\"{f}\"/>").unwrap(); }
     if let Some(b) = d.bold { x.push_str(if b { "<w:b/>" } else { "<w:b w:val=\"0\"/>" }); }
     if let Some(i) = d.italic { x.push_str(if i { "<w:i/>" } else { "<w:i w:val=\"0\"/>" }); }
     if let Some(c) = d.color { write!(x, "<w:color w:val=\"{:06X}\"/>", c & 0xFF_FFFF).unwrap(); }
     if let Some(sz) = d.size { let h = (sz * 2.).round() as u32; write!(x, "<w:sz w:val=\"{h}\"/><w:szCs w:val=\"{h}\"/>").unwrap(); }
-    x.push_str("</w:rPr></w:style>");
-    x.replace("<w:pPr></w:pPr>", "").replace("<w:rPr></w:rPr>", "")
+    (ppr, x)
 }
 
 /// styles.xml: the 26 styleIds of §9.2 plus ListParagraph / QuoteIntense
@@ -2339,7 +2423,7 @@ mod tests {
     #[test]
     fn tracking_setting_round_trips_and_explicit_false_is_respected() {
         let default = SETTINGS.replace("</w:settings>", "<w:updateFields w:val=\"true\"/></w:settings>");
-        assert_eq!(settings_xml(&PageSetup::default(), &TrackSettings::default()), default);
+        assert_eq!(settings_xml(&PageSetup::default(), &TrackSettings::default(), &[]), default);
         let mut doc = Document::default();
         doc.tracking.enabled = true;
         doc.tracking.author = "本地 & <评审> \"甲\"".into();
@@ -2353,7 +2437,7 @@ mod tests {
         assert!(settings.find("<w:trackRevisions").unwrap() < settings.find("<w:defaultTabStop").unwrap());
         let mut page = PageSetup::default();
         page.even_odd = true;
-        let ordered = settings_xml(&page, &doc.tracking);
+        let ordered = settings_xml(&page, &doc.tracking, &[]);
         assert!(ordered.find("<w:defaultTabStop").unwrap() < ordered.find("<w:evenAndOddHeaders").unwrap());
         assert!(ordered.find("<w:evenAndOddHeaders").unwrap() < ordered.find("<w:drawingGridVerticalSpacing").unwrap());
         let default_core = pureoffice_opc::Package::read(&export(&Document::default(), &Options::default()).bytes).unwrap();
@@ -3221,6 +3305,97 @@ mod tests {
         let mut c = Core::new(doc);
         assert!(c.define_style(StyleDef { size: Some(30.), ..chapter }));
         assert_eq!([0, 1, 4, 7].map(|i| c.doc.blocks[i].text.spans().next().unwrap().1.size), [Some(30.), Some(30.), Some(30.), None]);
+    }
+
+    /// 正文 and 标题 1–3 modified in the document: the definitions come back as
+    /// they were (twice over), new paragraphs and later edits use them, and
+    /// they reach only the paragraphs they reach here.
+    #[test]
+    fn modified_builtin_styles_round_trip() {
+        use crate::{editor::core::Core, model::StyleDef};
+        let def = |id: &str| crate::editor::styles::builtin_def(id).unwrap();
+        let mut c = Core::new(Document { blocks: ["正文", "居左不加粗", "章", "节", "清单", "自定义", "四级"].iter().map(|t| Block::text(t)).collect(), ..Default::default() });
+        let ids: Vec<_> = c.doc.blocks.iter().map(|b| b.id).collect();
+        // 22 pt is what 标题 1 has anyway; set by hand it is still a setting.
+        let normal = StyleDef { font: Some("楷体".into()), size: Some(14.), bold: Some(true), align: Some("center".into()), space_after: Some(8.), line_spacing: Some(1.75), indent_first: Some(28.), ..def("Normal") };
+        let one = StyleDef { size: Some(22.), color: Some(0xC00000), space_before: Some(10.3), name: "章标题".into(), ..def("Heading1") };
+        let two = StyleDef { italic: Some(true), based_on: Some("Style1".into()), ..def("Heading2") };
+        let own = StyleDef { id: "Style1".into(), name: "要点".into(), based_on: Some("Heading1".into()), indent_left: Some(20.), ..Default::default() };
+        for d in [&normal, &one, &own, &two] { assert!(c.define_style(d.clone())); }
+        for (i, id) in [(2, "Heading1"), (3, "Heading2"), (5, "Style1")] { assert!(c.apply_style(&ids[i..=i], id)); }
+        c.turn_into(&ids[4..5], BlockKind::Bullet);
+        c.turn_into(&ids[6..7], BlockKind::Heading { level: 4, seq_auto: false });
+        for i in [1, 4, 6] {
+            let b = c.block_mut(ids[i]).unwrap();
+            (b.align, b.para) = (Align::Left, crate::model::Paragraph { line_spacing: b.para.line_spacing, ..Default::default() });
+            let n = b.text.len();
+            b.text.update_marks(0..n, |m| *m = Marks::default());
+        }
+        let look = |d: &Document| d.blocks.iter().map(|b| {
+            let m = b.text.spans().next().unwrap().1.clone();
+            let p = b.para;
+            (b.kind.clone(), b.ext().style, b.align, (p.space_before.round(), p.space_after, p.indent_left, p.indent_first), (m.font, m.size, m.color_hex, m.bold, m.italic))
+        }).collect::<Vec<_>>();
+        let want = look(&c.doc);
+        let styles = vec![normal.clone(), one.clone(), two.clone(), own.clone()];
+        let mut doc = c.doc.clone();
+        for _ in 0..2 {
+            let bytes = export(&doc, &Default::default()).bytes;
+            let parts = unzip(&bytes);
+            check_xml(&parts);
+            let xml = &parts["word/styles.xml"];
+            let style = |id: &str| xml.lines().find(|l| l.contains(&format!("w:styleId=\"{id}\""))).unwrap().to_string();
+            assert!(style("Normal").contains("w:default=\"1\"") && style("Normal").contains("<w:sz w:val=\"28\"/>"), "{xml}");
+            // What 标题 1 has anyway stays under the changes, for other programs.
+            for has in ["<w:name w:val=\"heading 1\"/>", "w:line=\"576\"", "w:eastAsia=\"宋体\"", "<w:color w:val=\"C00000\"/>", "<w:outlineLvl w:val=\"0\"/>"] { assert!(style("Heading1").contains(has), "{has}: {}", style("Heading1")); }
+            assert!(style("Heading2").contains("<w:basedOn w:val=\"Style1\"/>") && style("Heading2").contains("w:left=\"300\"") && style("Heading2").contains("C00000"), "{}", style("Heading2"));
+            for id in ["Heading1", "Heading4", "ListParagraph", "Caption", "TOC1"] { assert!(!style(id).contains(ON_NORMAL) && style(id).contains("<w:jc w:val=\"both\"/>"), "{}", style(id)); }
+            // The plain paragraph switches off what 正文 now has.
+            let body = &parts["word/document.xml"];
+            let plain = &body[..body.find("居左不加粗").unwrap()];
+            let plain = &plain[plain.rfind("<w:p>").unwrap()..];
+            for has in ["<w:jc w:val=\"left\"/>", "w:firstLine=\"0\"", "w:after=\"0\"", "<w:b w:val=\"0\"/>"] { assert!(plain.contains(has), "{has}: {plain}"); }
+            let out = import(&bytes, &ImportOptions::default()).unwrap().doc;
+            assert_eq!(out.styles, styles);
+            assert_eq!(look(&out), want);
+            doc = out;
+        }
+        // A new paragraph gets the modified look; a later change reaches the old ones.
+        doc.blocks.push(Block::text("新章"));
+        let mut c = Core::new(doc);
+        let ids: Vec<_> = c.doc.blocks.iter().map(|b| b.id).collect();
+        assert!(c.apply_style(&ids[7..], "Heading1"));
+        let color = |c: &Core, i: usize| c.doc.blocks[i].text.spans().next().unwrap().1.color_hex;
+        assert_eq!((color(&c, 7), c.doc.blocks[7].para.space_before), (Some(0xC00000), 10.3));
+        assert!(c.define_style(StyleDef { color: Some(0x00B050), ..one.clone() }));
+        assert_eq!([0, 2, 3, 5, 7].map(|i| color(&c, i)), [None, Some(0x00B050), Some(0x00B050), Some(0x00B050), Some(0x00B050)]);
+        // 恢复默认: nothing is left of it in the file.
+        for id in ["Normal", "Heading1", "Heading2", "Style1"] { assert!(c.delete_style(id)); }
+        let parts = unzip(&export(&c.doc, &Default::default()).bytes);
+        assert_eq!(parts["word/styles.xml"], STYLES);
+        assert!(!parts["word/settings.xml"].contains(STYLES_VAR));
+    }
+
+    /// Another program changes 标题 1 in a file of ours, under the ids a
+    /// Chinese Word uses: its change counts, the rest of the definition stays.
+    #[test]
+    fn builtin_styles_modified_elsewhere_are_followed() {
+        use crate::model::StyleDef;
+        let one = StyleDef { size: Some(26.), color: Some(0xC00000), space_after: Some(10.3), ..crate::editor::styles::builtin_def("Heading1").unwrap() };
+        let doc = Document { blocks: vec![Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("章"))], styles: vec![one.clone()], ..Default::default() };
+        let mut parts = unzip(&export(&doc, &Default::default()).bytes);
+        let reopen = |parts: &std::collections::HashMap<String, String>| import(&zip_parts(parts), &ImportOptions::default()).unwrap().doc;
+        let xml = parts["word/styles.xml"].replace("\"Heading1\"", "\"1\"").replace("\"Normal\"", "\"a\"").replace("<w:name w:val=\"a\"/>", "<w:name w:val=\"Normal\"/>");
+        let body = parts["word/document.xml"].replace("\"Heading1\"", "\"1\"");
+        parts.extend([("word/styles.xml".to_string(), xml.clone()), ("word/document.xml".to_string(), body)]);
+        let back = reopen(&parts);
+        assert_eq!((back.styles, back.blocks[0].kind.clone()), (vec![one.clone()], doc.blocks[0].kind.clone()));
+        parts.insert("word/styles.xml".into(), xml.replace("C00000", "0070C0").replace("<w:sz w:val=\"52\"/>", "<w:i/><w:sz w:val=\"52\"/>"));
+        assert_eq!(reopen(&parts).styles, [StyleDef { color: Some(0x0070C0), italic: Some(true), ..one }]);
+        // Without our note the file's own 标题 1 is no change of the user's.
+        let settings = parts["word/settings.xml"].replace(STYLES_VAR, "Other");
+        parts.insert("word/settings.xml".into(), settings);
+        assert!(reopen(&parts).styles.is_empty());
     }
 
     /// Custom styles in a Chinese Word's file, whose 标题 n are called `1`, `2`:

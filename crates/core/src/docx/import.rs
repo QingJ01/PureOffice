@@ -1645,7 +1645,8 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     doc.tracking.author = revision_author(&settings_xml).unwrap_or_else(|| TrackSettings::default().author);
     page.even_odd = imp.even_odd;
     page.watermark = imp.watermark.take();
-    doc.styles = std::mem::take(&mut imp.custom_styles);
+    doc.styles = modified_builtins(&styles_xml, &settings_xml, &imp.custom_styles);
+    doc.styles.append(&mut imp.custom_styles);
     page.page_color = document.iter().find_map(Node::el).and_then(|root| root.el("w:background")).and_then(|bg| bg.attr("w:color"))
         .filter(|c| c.len() == 6).and_then(|c| u32::from_str_radix(c, 16).ok());
     let extra_sections = std::mem::take(&mut imp.extra_sections);
@@ -2717,14 +2718,18 @@ fn track_revisions(xml: &str) -> bool {
     root.els("w:trackRevisions").any(El::on)
 }
 
-fn revision_author(xml: &str) -> Option<String> {
+fn doc_var(xml: &str, name: &str) -> Option<String> {
     let dom = parse_dom(xml).ok()?;
     let root = dom.iter().find_map(Node::el)?;
     root.els("w:docVars")
         .flat_map(|vars| vars.els("w:docVar"))
-        .find(|var| var.attr("w:name") == Some("PureOffice.RevisionAuthor"))
+        .find(|var| var.attr("w:name") == Some(name))
         .and_then(|var| var.attr("w:val"))
         .map(str::to_owned)
+}
+
+fn revision_author(xml: &str) -> Option<String> {
+    doc_var(xml, "PureOffice.RevisionAuthor")
 }
 
 pub(super) fn section_header_footer_refs(source: &pureoffice_opc::Package) -> Vec<(String, SectionHeaderFooterRefs)> {
@@ -2940,6 +2945,36 @@ fn tab_stops(t: &El) -> Vec<crate::model::TabStop> {
 
 /// styles.xml's custom paragraph styles (`w:customStyle="1"`) → 样式.
 fn custom_styles(xml: &str) -> Vec<crate::model::StyleDef> {
+    paragraph_styles(xml, true)
+}
+
+/// 正文 and 标题 1–3 as styles.xml has them, under our ids.
+pub(super) fn builtin_defs(xml: &str) -> Vec<crate::model::StyleDef> {
+    let mut all = paragraph_styles(xml, false);
+    all.retain(|s| crate::editor::styles::builtin_level(&s.id).is_some());
+    all
+}
+
+/// The built-in 样式 modified here: the definitions our save noted in the
+/// settings, with what another program has changed in styles.xml since.
+/// Another file's own 正文 / 标题 n say nothing about our paragraphs (their
+/// look isn't on them), so those aren't taken for changes.
+fn modified_builtins(styles_xml: &str, settings_xml: &str, custom: &[crate::model::StyleDef]) -> Vec<crate::model::StyleDef> {
+    let noted = doc_var(settings_xml, super::STYLES_VAR).and_then(|v| serde_json::from_str::<Vec<crate::model::StyleDef>>(&v).ok()).unwrap_or_default();
+    let mut out: Vec<crate::model::StyleDef> = vec![];
+    for d in noted { if crate::editor::styles::builtin_level(&d.id).is_some() && out.iter().all(|s| s.id != d.id) { out.push(d); } }
+    if out.is_empty() { return out }
+    let written = builtin_defs(&super::styles_xml(&[&out[..], custom].concat(), &[]));
+    let now = builtin_defs(styles_xml);
+    let of = |list: &[crate::model::StyleDef], id: &str| list.iter().find(|s| s.id == id).cloned();
+    out.into_iter().map(|d| match (of(&written, &d.id), of(&now, &d.id)) {
+        (Some(written), Some(now)) => crate::editor::styles::changed_since(d, &written, &now),
+        _ => d,
+    }).collect()
+}
+
+/// The paragraph styles of styles.xml, the custom ones or the built-ins.
+fn paragraph_styles(xml: &str, customs: bool) -> Vec<crate::model::StyleDef> {
     let Ok(dom) = parse_dom(xml) else { return vec![] };
     let Some(root) = dom.iter().find_map(Node::el) else { return vec![] };
     let custom = |s: &El| matches!(s.attr("w:customStyle"), Some("1" | "true"));
@@ -2949,8 +2984,9 @@ fn custom_styles(xml: &str) -> Vec<crate::model::StyleDef> {
         let name = root.els("w:style").find(|p| p.attr("w:styleId") == Some(id) && !custom(p)).and_then(|p| p.el("w:name")).map(|n| n.val()).unwrap_or_default();
         match named_level(name) { Some(l) => format!("Heading{l}"), None if name.eq_ignore_ascii_case("normal") => "Normal".into(), None => id.to_string() }
     };
-    root.els("w:style").filter(|s| s.attr("w:type").unwrap_or("paragraph") == "paragraph" && custom(s)).filter_map(|s| {
-        let id = s.attr("w:styleId")?.to_string();
+    root.els("w:style").filter(|s| s.attr("w:type").unwrap_or("paragraph") == "paragraph" && custom(s) == customs).filter_map(|s| {
+        let id = s.attr("w:styleId")?;
+        let id = if customs { id.to_string() } else { parent(id) };
         let ppr = s.el("w:pPr");
         let rpr = s.el("w:rPr");
         let twips = |e: Option<&El>, a: &str| e.and_then(|e| e.attr(a)).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 15.);

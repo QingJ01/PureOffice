@@ -4,8 +4,15 @@
 //! view records as a single history step.
 
 use crate::calc::cell::CellValue;
-use crate::calc::types::Style;
+use crate::calc::types::{ArrayKind, Cell, Style, Worksheet};
 use crate::{Workbook, shift_formula};
+
+/// A merged cell is in the way: rows only trade places when their merged
+/// cells are alike (Excel asks for the same size), and a covered cell takes
+/// no input.
+pub const MERGED: &str = "Merged cells are in the way";
+/// Cells of an array formula only change together.
+pub const ARRAY: &str = "Part of an array formula cannot be changed";
 
 /// One 排序依据: the sheet column (1-based) and its order.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,7 +96,44 @@ struct RowData {
     links: Vec<Option<crate::calc::types::Link>>,
 }
 
+/// A merged cell as one of its rows sees it: how far up it starts, its first
+/// column, how far down it ends, its last column.
+type MergedRow = (i32, i32, i32, i32);
+
+/// The merged cells of each of the rows r1..=r2 inside columns c1..=c2.
+fn merged_rows(ws: &Worksheet, (r1, c1, r2, c2): (i32, i32, i32, i32)) -> std::collections::HashMap<i32, Vec<MergedRow>> {
+    let mut out: std::collections::HashMap<i32, Vec<MergedRow>> = Default::default();
+    for m in ws.merged_cells.iter().filter(|m| m.column <= c2 && m.last_column() >= c1) {
+        for r in m.row.max(r1)..=m.last_row().min(r2) { out.entry(r).or_default().push((m.row - r, m.column, m.last_row() - r, m.last_column())); }
+    }
+    out.values_mut().for_each(|row| row.sort_unstable());
+    out
+}
+
+/// Whether the cell belongs to an array of several cells (its formula or a
+/// value it fills in); `cse`: only one entered with Ctrl+Shift+Enter.
+fn in_array(ws: &Worksheet, r: i32, c: i32, cse: bool) -> bool {
+    let formula = |r, c| matches!(ws.cell(r, c).as_deref(), Some(Cell::ArrayFormula { r: (w, h), kind, .. }) if (*w > 1 || *h > 1) && (!cse || *kind == ArrayKind::Cse));
+    match ws.cell(r, c).as_deref() { Some(Cell::SpillCell { a, .. }) => formula(a.0, a.1), _ => formula(r, c) }
+}
+
 impl Workbook {
+    /// Why `rows` can't go to `seats` (both as in [`Self::write_rows`]; the
+    /// seats left over are emptied). Asked before a cell changes: the engine
+    /// refuses single cells, which would leave the rows half moved.
+    fn check_move(&self, sheet: u32, seats: &[i32], (c1, c2): (i32, i32), rows: &[RowData]) -> Result<(), String> {
+        let (Some(&first), Some(&last)) = (seats.first(), seats.last()) else { return Ok(()) };
+        let ws = self.model.get_model().workbook.worksheet(sheet)?;
+        let merged = merged_rows(ws, (first, c1, last, c2));
+        let array = |r: i32| (c1..=c2).any(|c| in_array(ws, r, c, false));
+        for (&r, row) in seats.iter().zip(rows).filter(|(r, row)| **r != row.from) {
+            if merged.get(&r) != merged.get(&row.from) { return Err(MERGED.into()) }
+            if array(r) || array(row.from) { return Err(ARRAY.into()) }
+        }
+        if seats[rows.len()..].iter().any(|&r| array(r)) { return Err(ARRAY.into()) }
+        Ok(())
+    }
+
     fn read_rows(&self, sheet: u32, rows: &[i32], (c1, c2): (i32, i32)) -> Vec<RowData> {
         rows.iter().map(|&r| RowData {
             from: r,
@@ -116,19 +160,26 @@ impl Workbook {
 
     /// Write rows back into the first of `seats` (sheet rows, ascending;
     /// formulas shifted by how far they moved), their notes and links over
-    /// all of them, then their styles; the selection is restored.
+    /// all of them, then their styles; the selection is restored. Refuses
+    /// before changing anything when they can't all go there.
     fn write_rows(&mut self, sheet: u32, seats: &[i32], c1: i32, rows: &[RowData]) -> Result<(), String> {
         if rows.is_empty() { return Ok(()) }
+        let c2 = c1 + rows[0].input.len() as i32 - 1;
+        self.check_move(sheet, seats, (c1, c2), rows)?;
+        let merged = merged_rows(self.model.get_model().workbook.worksheet(sheet)?, (seats[0], c1, seats[seats.len() - 1], c2));
+        // What a file left under a merged cell shows nowhere and stays there.
+        let covered = |r: i32, c: i32| merged.get(&r).is_some_and(|row| row.iter().any(|m| (m.1..=m.3).contains(&c) && (m.0, m.1) != (0, c)));
         self.model.pause_evaluation();
-        for (&r, row) in seats.iter().zip(rows) {
+        let mut written = Ok(());
+        for (&r, row) in seats.iter().zip(rows).filter(|(r, row)| **r != row.from) {
             for (j, v) in row.input.iter().enumerate() {
+                let c = c1 + j as i32;
                 let v = if v.starts_with('=') { shift_formula(v, r - row.from, 0) } else { v.clone() };
-                if v != self.raw_input(sheet, r, c1 + j as i32) {
-                    let _ = self.model.set_user_input(sheet, r, c1 + j as i32, &v);
-                }
+                if !covered(r, c) && v != self.raw_input(sheet, r, c) { written = written.and_then(|_| self.model.set_user_input(sheet, r, c, &v)); }
             }
         }
         self.sync_calc();
+        written?;
         self.move_attachments(sheet, seats, c1, rows)?;
         let width = rows[0].styles.len() as i32;
         let keep_sheet = self.model.get_selected_sheet();
@@ -214,14 +265,21 @@ impl Workbook {
         if widest as i32 + column - 1 > 16_384 { return Err("The split fields run past the last column".into()) }
         // Every cell the fields land in, not just the selection, must be editable.
         if rows.iter().any(|(r, f)| !self.range_editable(sheet, (*r, column, *r, column + f.len().max(1) as i32 - 1))) { return Err(crate::protection::LOCKED.into()) }
+        // … and take input.
+        let ws = self.model.get_model().workbook.worksheet(sheet)?;
+        for (r, c) in rows.iter().flat_map(|(r, f)| (0..f.len() as i32).map(move |j| (*r, column + j))) {
+            if ws.is_covered_cell(r, c) { return Err(MERGED.into()) }
+            if in_array(ws, r, c, true) { return Err(ARRAY.into()) }
+        }
         self.model.pause_evaluation();
+        let mut written = Ok(());
         for (r, fields) in &rows {
             for (j, v) in fields.iter().enumerate() {
-                self.model.set_user_input(sheet, *r, column + j as i32, &crate::csv::cell_input(v))?;
+                written = written.and_then(|_| self.model.set_user_input(sheet, *r, column + j as i32, &crate::csv::cell_input(v)));
             }
         }
         self.auto_evaluate();
-        Ok(widest)
+        written.map(|_| widest)
     }
 
     /// 删除重复项: keep the first row of each distinct key (the displayed
@@ -324,6 +382,90 @@ mod tests {
         assert_eq!(w.link_at(0, 5, 3), None);
         assert_eq!(w.link_at(0, 4, 1), Some(link("https://b.example")));
         assert_eq!(w.comment_cells(0), [(3, 1)]);
+    }
+
+    /// Everything a refused tool must leave alone.
+    fn state(w: &Workbook) -> (Vec<String>, Vec<bool>, Vec<(i32, i32)>, Vec<(i32, i32)>, (i32, i32, i32, i32), usize) {
+        let cells = || (1..=8).flat_map(|r| (1..=5).map(move |c| (r, c)));
+        let mut links: Vec<_> = w.model.get_links(0).unwrap().keys().copied().collect();
+        links.sort_unstable();
+        (cells().map(|(r, c)| format!("{}|{}", w.model.get_cell_content(0, r, c).unwrap(), cell(w, r, c))).collect(),
+         cells().map(|(r, c)| w.model.get_cell_style(0, r, c).unwrap().font.b).collect(),
+         w.comment_cells(0), links, w.selection(), w.model.get_merged_cells(0).unwrap().len())
+    }
+
+    #[test]
+    fn rows_with_unlike_merged_cells_are_refused_whole() {
+        use crate::calc::expressions::types::Area;
+        use crate::calc::types::Link;
+        let area = |row, column, width, height| Area { sheet: 0, row, column, width, height };
+        let mut w = Workbook::new("merged");
+        w.fill(0, &[vec!["2".into(), "标题".into(), String::new()], vec!["1".into(), "乙".into(), "不能丢".into()]]).unwrap();
+        w.model.merge_cells(&area(1, 2, 2, 1)).unwrap();
+        w.model.update_range_style(&area(2, 3, 1, 1), "font.b", "true").unwrap();
+        w.set_comment(0, 2, 3, "Ann", "看这里").unwrap();
+        w.set_link(0, (2, 2, 2, 2), Link::External { target: "https://a.example".into(), tooltip: None }, None).unwrap();
+        w.select((2, 1), (2, 1));
+        let key = [SortKey { column: 1, desc: false }];
+        let before = state(&w);
+        assert_eq!(w.sort_by_keys(0, (1, 1, 2, 3), &key, false), Err(MERGED.into()));
+        assert_eq!(state(&w), before);
+        // Later edits still calculate.
+        w.model.set_user_input(0, 5, 1, "=A1+A2").unwrap();
+        assert_eq!(cell(&w, 5, 1), "3");
+        w.model.set_user_input(0, 5, 1, "").unwrap();
+        // Already in order: nothing moves, nothing to refuse.
+        w.sort_by_keys(0, (1, 1, 2, 3), &[SortKey { column: 1, desc: true }], false).unwrap();
+        assert_eq!(state(&w).0, before.0);
+        // The same merged cells in both rows: they trade places.
+        w.model.set_user_input(0, 2, 3, "").unwrap();
+        w.model.merge_cells(&area(2, 2, 2, 1)).unwrap();
+        w.sort_by_keys(0, (1, 1, 2, 3), &key, false).unwrap();
+        assert_eq!([(1, 1), (1, 2), (2, 1), (2, 2)].map(|(r, c)| cell(&w, r, c)), ["1", "乙", "2", "标题"]);
+        // A merged cell over several rows can't be pulled apart either.
+        let mut w = Workbook::new("tall");
+        w.fill(0, &[vec!["甲".into(), "3".into()], vec![String::new(), "1".into()], vec!["丙".into(), "2".into()]]).unwrap();
+        w.model.merge_cells(&area(1, 1, 1, 2)).unwrap();
+        let before = state(&w);
+        assert_eq!(w.sort_by_keys(0, (1, 1, 3, 2), &[SortKey { column: 2, desc: false }], false), Err(MERGED.into()));
+        assert_eq!(state(&w), before);
+    }
+
+    #[test]
+    fn duplicates_and_splits_stop_before_merged_and_array_cells() {
+        use crate::calc::expressions::types::Area;
+        let area = |row, column, width, height| Area { sheet: 0, row, column, width, height };
+        // Row 5 would move up onto the merged cell of row 4.
+        let mut w = Workbook::new("dup");
+        w.fill(0, &[vec!["城市".into(), "销量".into(), "季度".into()], vec!["上海".into(), "5".into(), "Q2".into()], vec!["上海".into(), "5".into(), "Q2".into()], vec!["合计".into(), "12".into(), String::new()], vec!["北京".into(), "7".into(), "不能丢".into()]]).unwrap();
+        w.model.merge_cells(&area(4, 2, 2, 1)).unwrap();
+        let before = state(&w);
+        assert_eq!(w.remove_duplicates(0, (1, 1, 5, 3), &[1, 2], true), Err(MERGED.into()));
+        assert_eq!(state(&w), before);
+        // 分列 into a merged cell and into an array.
+        let split = Split::Delimited { chars: vec![','], merge: false };
+        for array in [false, true] {
+            let mut w = Workbook::new("split");
+            w.fill(0, &[vec!["甲,乙".into()], vec!["丙,丁".into()]]).unwrap();
+            if array { w.model.set_user_array_formula(0, 1, 2, 1, 2, "={5;6}").unwrap(); } else { w.model.merge_cells(&area(2, 1, 2, 1)).unwrap(); }
+            let before = state(&w);
+            assert_eq!(w.text_to_columns(0, 1, (1, 2), &split), Err(if array { ARRAY } else { MERGED }.into()));
+            assert_eq!(state(&w), before);
+        }
+        // An array inside the rows: neither sorted nor cleared away.
+        for dynamic in [false, true] {
+            let mut w = Workbook::new("array");
+            w.fill(0, &[vec!["3".into()], vec!["1".into()], vec!["1".into()]]).unwrap();
+            if dynamic { w.model.set_user_input(0, 1, 2, "=SEQUENCE(3)").unwrap(); } else { w.model.set_user_array_formula(0, 1, 2, 1, 3, "={7;8;9}").unwrap(); }
+            w.model.evaluate();
+            let before = state(&w);
+            assert_eq!(w.sort_by_keys(0, (1, 1, 3, 2), &[SortKey { column: 1, desc: false }], false), Err(ARRAY.into()));
+            assert_eq!(w.remove_duplicates(0, (1, 1, 3, 2), &[1], false), Err(ARRAY.into()));
+            assert_eq!(state(&w), before);
+            // Beside it is fine.
+            w.sort_by_keys(0, (1, 1, 3, 1), &[SortKey { column: 1, desc: false }], false).unwrap();
+            assert_eq!((cell(&w, 1, 1), cell(&w, 3, 1), cell(&w, 3, 2)), ("1".into(), "3".into(), before.0[11].split('|').nth(1).unwrap().to_string()));
+        }
     }
 
     #[test]

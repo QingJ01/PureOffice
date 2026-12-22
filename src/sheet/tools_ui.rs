@@ -307,6 +307,28 @@ mod tests {
     /// A dialog without text fields keeps focus in the sheet: typing does
     /// not reach the cell and Esc closes it. A single column inside a table
     /// sorts the whole table.
+    /// A sort merged cells stop says so and leaves no step to undo.
+    #[gpui::test]
+    fn a_refused_sort_says_why_and_records_nothing(cx: &mut gpui::TestAppContext) {
+        use super::super::{Dlg, SheetView};
+        let mut wb = pureoffice_sheet::Workbook::new("Merged");
+        wb.fill(0, &[vec!["2".into(), "标题".into(), String::new()], vec!["1".into(), "乙".into(), "不能丢".into()]]).unwrap();
+        wb.model.merge_cells(&pureoffice_sheet::calc::expressions::types::Area { sheet: 0, row: 1, column: 2, width: 2, height: 1 }).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "Merged".into(), window, cx));
+        cx.update(|w, a| view.update(a, |v, cx| {
+            let why = super::errors::tool(pureoffice_sheet::tools::MERGED);
+            v.wb.select((1, 1), (2, 3));
+            v.sort(false, cx);
+            assert_eq!(v.note, Some(why.clone()));
+            v.open_sort(w, cx);
+            v.apply_sort(w, cx);
+            let Some(Dlg::Sort(d)) = &v.dlg else { panic!("the dialog stays open") };
+            assert_eq!(d.error, Some(why));
+            assert_eq!([(1, 1), (2, 1), (2, 3)].map(|(r, c)| v.wb.model.get_formatted_cell_value(0, r, c).unwrap()), ["2", "1", "不能丢"]);
+            assert!(!v.history.can_undo());
+        }));
+    }
+
     #[gpui::test]
     fn field_less_dialogs_swallow_typing_and_close_on_escape(cx: &mut gpui::TestAppContext) {
         use super::super::{Dlg, SheetView};

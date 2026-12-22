@@ -952,7 +952,7 @@ impl SheetView {
         match self.wb.sort_filter_col(col, desc) {
             Ok(()) => self.changed(cx),
             Err(e) if e == pureoffice_sheet::protection::LOCKED => { self.refuse(Guard::Locked, cx); }
-            Err(e) => self.note = Some(e.into()),
+            Err(e) => { self.note = Some(errors::tool(&e)); cx.notify(); }
         }
     }
 
@@ -1348,7 +1348,7 @@ impl SheetView {
         match self.wb.sort_by_keys(sheet, (r1, c1, r2.min(ur), c2.min(uc)), &[pureoffice_sheet::SortKey { column: key, desc }], false) {
             Ok(()) => self.changed(cx),
             Err(e) if e == pureoffice_sheet::protection::LOCKED => { self.refuse(Guard::Locked, cx); }
-            Err(_) => {}
+            Err(e) => { self.note = Some(errors::tool(&e)); cx.notify(); }
         }
     }
 

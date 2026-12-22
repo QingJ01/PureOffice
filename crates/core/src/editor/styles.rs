@@ -42,8 +42,20 @@ pub fn heading_level(styles: &[StyleDef], id: &str) -> Option<u8> {
 
 fn align_of(v: &str) -> Align { match v { "center" => Align::Center, "right" => Align::Right, "both" | "justify" => Align::Justify, _ => Align::Left } }
 
+/// Every property of a definition, in one order (what `f` is called with).
+macro_rules! each_prop { ($f:ident) => { $f!(font); $f!(size); $f!(color); $f!(bold); $f!(italic); $f!(align); $f!(space_before); $f!(space_after); $f!(line_spacing); $f!(indent_left); $f!(indent_first); } }
+
+/// `def` with the changes another program made to it: what a file says `now`
+/// where that isn't what was `written`.
+pub(crate) fn changed_since(mut def: StyleDef, written: &StyleDef, now: &StyleDef) -> StyleDef {
+    macro_rules! take { ($p:ident) => { if now.$p != written.$p { def.$p = now.$p.clone(); } } }
+    each_prop!(take);
+    take!(based_on);
+    def
+}
+
 /// Merge `top` over `base` (Some wins).
-fn over(base: StyleDef, top: &StyleDef) -> StyleDef {
+pub(crate) fn over(base: StyleDef, top: &StyleDef) -> StyleDef {
     StyleDef {
         id: top.id.clone(), name: top.name.clone(), based_on: top.based_on.clone(),
         font: top.font.clone().or(base.font), size: top.size.or(base.size), color: top.color.or(base.color),
