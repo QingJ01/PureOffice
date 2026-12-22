@@ -136,8 +136,14 @@ pub fn parse_ref(s: &str) -> Option<Rect> {
     Some((rect.0.min(rect.2), rect.1.min(rect.3), rect.0.max(rect.2), rect.1.max(rect.3)))
 }
 
-/// A comma union of references (commas inside quoted sheet names kept).
-pub fn parse_union(s: &str) -> Vec<Rect> {
+/// The references in a comma union, unreadable ones left out.
+pub fn parse_union(s: &str) -> Vec<Rect> { union_parts(s).iter().filter_map(|p| parse_ref(p)).collect() }
+
+/// A comma union as typed: `None` when any part isn't a reference.
+pub fn parse_areas(s: &str) -> Option<Vec<Rect>> { union_parts(s).iter().map(|p| parse_ref(p)).collect() }
+
+/// The parts of a comma union (commas inside quoted sheet names kept).
+fn union_parts(s: &str) -> Vec<String> {
     let s = s.trim().trim_start_matches('=');
     let (mut parts, mut cur, mut quoted) = (vec![], String::new(), false);
     for c in s.chars() {
@@ -145,7 +151,7 @@ pub fn parse_union(s: &str) -> Vec<Rect> {
         if c == ',' && !quoted { parts.push(std::mem::take(&mut cur)) } else { cur.push(c) }
     }
     parts.push(cur);
-    parts.iter().filter_map(|p| parse_ref(p)).collect()
+    parts
 }
 
 /// Manual 分页符: the first row (column) of each new page, ascending.
@@ -271,17 +277,19 @@ impl Workbook {
         self.model = crate::UserModel::from_model(calc::Model::from_workbook(book, crate::LANG)?);
         let _ = self.model.set_selected_sheet(s);
         self.select((r, c), (if r == range.0 { range.2 } else { range.0 }, if c == range.1 { range.3 } else { range.1 }));
-        self.model.evaluate();
+        // The new model starts out calculating; manual mode keeps its results.
+        self.auto_evaluate();
         Ok(())
     }
 
     /// 打印区域: the areas of `sheet`'s `_xlnm.Print_Area` (empty: all).
     pub fn print_area(&self, sheet: u32) -> Vec<Rect> { self.builtin_name(sheet, "_xlnm.Print_Area").map(|f| parse_union(&f)).unwrap_or_default() }
 
-    /// 设置打印区域 / 取消打印区域.
-    pub fn set_print_area(&mut self, sheet: u32, area: Option<Rect>) -> Result<(), String> {
+    /// 设置打印区域 (one or several) / 取消打印区域 (none).
+    pub fn set_print_area(&mut self, sheet: u32, areas: impl IntoIterator<Item = Rect>) -> Result<(), String> {
         let name = self.sheet_name(sheet).ok_or("Invalid sheet")?;
-        self.set_builtin_name(sheet, "_xlnm.Print_Area", area.map(|a| abs_ref(&name, a)))
+        let refs: Vec<String> = areas.into_iter().map(|a| abs_ref(&name, a)).collect();
+        self.set_builtin_name(sheet, "_xlnm.Print_Area", (!refs.is_empty()).then(|| refs.join(",")))
     }
 
     /// 打印标题: rows repeated at the top, columns repeated at the left.
@@ -425,11 +433,30 @@ mod tests {
     fn references_and_sections_parse() {
         assert_eq!(parse_union("'My, Sheet'!$A:$B,'My, Sheet'!$1:$2"), vec![(1, 1, ROWS, 2), (1, 1, 2, COLS)]);
         assert_eq!(parse_ref("Sheet1!$C$3:$A$1"), Some((1, 1, 3, 3)));
+        assert_eq!(parse_areas("$A$1:$B$2, D1:E2"), Some(vec![(1, 1, 2, 2), (1, 4, 2, 5)]));
+        assert!(parse_areas("$A$1:$B$2,nope").is_none() && parse_areas("A1,").is_none());
         assert_eq!(abs_ref("Sheet 1", (2, 1, 3, COLS)), "'Sheet 1'!$2:$3");
         assert_eq!(split_sections("&L左&C第 &P 页&R&&&D"), ["左".to_string(), "第 &P 页".into(), "&&&D".into()]);
         assert_eq!(join_sections(&["".into(), "x".into(), "&P".into()]), "&Cx&R&P");
         let cx = HfContext { page: 2, pages: 5, sheet: "S", file: "f.xlsx", date: "2026/1/2", time: "9:05" };
         assert_eq!(render_section("&\"Arial,Bold\"&12第 &P/&N 页 &A &F &D &T &K00FF00&&", &cx), "第 2/5 页 S f.xlsx 2026/1/2 9:05 &");
+    }
+
+    #[test]
+    fn several_print_areas_round_trip_and_leave_manual_calculation_alone() {
+        let mut w = Workbook::new("areas");
+        w.model.set_user_input(0, 1, 1, "1").unwrap();
+        w.model.set_user_input(0, 1, 2, "=A1*10").unwrap();
+        w.set_calc_mode(crate::calcmode::CalcMode::Manual);
+        w.model.set_user_input(0, 1, 1, "5").unwrap();
+        let areas = vec![(1, 1, 2, 2), (1, 4, 2, 5)];
+        w.set_print_area(0, areas.clone()).unwrap();
+        assert_eq!((w.print_area(0), w.model.get_formatted_cell_value(0, 1, 2).unwrap()), (areas.clone(), "10".into()));
+        // Still manual for the edits that follow.
+        w.model.set_user_input(0, 1, 1, "6").unwrap();
+        assert_eq!(w.model.get_formatted_cell_value(0, 1, 2).unwrap(), "10");
+        let back = Workbook::open(&w.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "x").unwrap();
+        assert_eq!(back.print_area(0), areas);
     }
 
     #[test]

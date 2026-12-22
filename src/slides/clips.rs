@@ -7,7 +7,7 @@
 
 use super::SlidesView;
 use gpui::*;
-use pureoffice_slides::{Kind, Shape, media};
+use pureoffice_slides::{Direction, Kind, Shape, animation::Frame, media};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn tr(zh: &'static str, en: &'static str) -> &'static str { crate::settings::tr(zh, en) }
@@ -188,16 +188,21 @@ impl SlidesView {
 
     /// The topmost shape under `pos` while 放映 slide `i` fills `vp`.
     pub(super) fn show_shape_at(&self, i: usize, pos: Point<Pixels>, vp: Size<Pixels>) -> Option<Shape> {
+        self.show_hits(i, pos, vp, |s| s.action.is_some()).first().map(|s| (*s).clone())
+    }
+
+    /// What shows under `pos` while 放映 slide `i` fills `vp`, topmost first,
+    /// animations as they stand now. Groups give their members, except those
+    /// `whole` takes as one object.
+    pub(super) fn show_hits(&self, i: usize, pos: Point<Pixels>, vp: Size<Pixels>, whole: fn(&Shape) -> bool) -> Vec<&Shape> {
         let (sw, sh) = (self.pres.size.0 as f32, self.pres.size.1 as f32);
-        let k = (f32::from(vp.width) / sw).min(f32::from(vp.height) / sh);if !(k.is_finite() && k > 0.) { return None; }
+        let k = (f32::from(vp.width) / sw).min(f32::from(vp.height) / sh);if !(k.is_finite() && k > 0.) { return vec![]; }
         let x = (f32::from(pos.x) - (f32::from(vp.width) - sw * k) / 2.) / k;let y = (f32::from(pos.y) - (f32::from(vp.height) - sh * k) / 2.) / k;
-        fn find(shapes: &[Shape], x: f32, y: f32) -> Option<Shape> {
-            shapes.iter().rev().filter(|s| !s.hidden).find_map(|s| {
-                if !(x >= s.x as f32 && x <= (s.x + s.w) as f32 && y >= s.y as f32 && y <= (s.y + s.h) as f32) { return None; }
-                if s.kind == Kind::Group && s.action.is_none() { find(&s.children, x, y) } else { Some(s.clone()) }
-            })
-        }
-        find(&self.pres.slides.get(i)?.shapes, x, y)
+        let Some(slide) = self.pres.slides.get(i) else { return vec![] };
+        let (build, time) = (self.animation.build, self.build_elapsed());
+        let mut out = vec![];
+        hits(&slide.shapes, (x, y), (sw, sh), &|id| slide.animations.frame(id, build, time), whole, &mut out);
+        out
     }
 
     /// The playing video's latest frame over clip `s`: at `at` (x, y, w, h
@@ -221,6 +226,27 @@ impl SlidesView {
         let size = (s.w.min(s.h) as f32 * scale * 0.3).clamp(12., 28.);
         Some(div().absolute().left(px(4.)).bottom(px(4.)).size(px(size)).rounded(px(size / 2.)).bg(gpui::black().opacity(0.55))
             .flex().items_center().justify_center().child(crate::fluent::icon(if playing { "subtract" } else { "play" }, size * 0.6, gpui::white())).into_any_element())
+    }
+}
+
+/// The shapes drawn at `p` (EMU), topmost first: `draw::shape`'s placing of
+/// each animation frame, undone.
+fn hits<'a>(shapes: &'a [Shape], p: (f32, f32), slide: (f32, f32), frame: &dyn Fn(u32) -> Frame, whole: fn(&Shape) -> bool, out: &mut Vec<&'a Shape>) {
+    let within = |(x, y): (f32, f32), (l, t, w, h): (f32, f32, f32, f32)| x >= l && x <= l + w && y >= t && y <= t + h;
+    for s in shapes.iter().rev().filter(|s| !s.hidden) {
+        let f = frame(s.id);
+        if !f.visible || f.opacity <= 0. || f.clip <= 0. || f.scale <= 0. { continue; }
+        let (l, t, w, h) = (s.x as f32, s.y as f32, s.w as f32, s.h as f32);
+        // 擦除 has uncovered only part of the box.
+        let open = match f.direction { Direction::Left => (l, t, w * f.clip, h), Direction::Right => (l + w * (1. - f.clip), t, w * f.clip, h), Direction::Up => (l, t, w, h * f.clip), Direction::Down => (l, t + h * (1. - f.clip), w, h * f.clip) };
+        if f.clip < 1. && !within(p, open) { continue; }
+        let (cx, cy) = (l + w / 2., t + h / 2.);
+        let q = ((p.0 - f.dx * (slide.0 + w) - f.mx * slide.0 - cx * (1. - f.scale)) / f.scale, (p.1 - f.dy * (slide.1 + h) - f.my * slide.1 - cy * (1. - f.scale)) / f.scale);
+        if s.kind == Kind::Group && !whole(s) { hits(&s.children, q, slide, frame, whole, out); continue; }
+        // Only plain shapes are drawn turned.
+        let (sin, cos) = if s.kind == Kind::Shape { (s.rot + f.rot).to_radians().sin_cos() } else { (0., 1.) };
+        let (dx, dy) = (q.0 - cx, q.1 - cy);
+        if within((cx + dx * cos + dy * sin, cy - dx * sin + dy * cos), (l, t, w, h)) { out.push(s); }
     }
 }
 

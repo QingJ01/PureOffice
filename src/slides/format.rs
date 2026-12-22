@@ -113,16 +113,7 @@ impl SlidesView {
     /// The web or mail address under `pos` while 放映 slide `i` fills `vp`
     /// (topmost shape whose text carries a link); file links are not opened.
     pub(super) fn link_at(&self,i:usize,pos:Point<Pixels>,vp:Size<Pixels>)->Option<String> {
-        let (sw,sh)=(self.pres.size.0 as f32,self.pres.size.1 as f32);
-        let s=(f32::from(vp.width)/sw).min(f32::from(vp.height)/sh);if !(s.is_finite()&&s>0.) {return None;}
-        let x=(f32::from(pos.x)-(f32::from(vp.width)-sw*s)/2.)/s;let y=(f32::from(pos.y)-(f32::from(vp.height)-sh*s)/2.)/s;
-        fn find(shapes:&[pureoffice_slides::Shape],x:f32,y:f32)->Option<String> {
-            shapes.iter().rev().find_map(|sh| {
-                if !(x>=sh.x as f32&&x<=(sh.x+sh.w) as f32&&y>=sh.y as f32&&y<=(sh.y+sh.h) as f32) {return None;}
-                find(&sh.children,x,y).or_else(||sh.text.as_ref()?.paras.iter().flat_map(|p|&p.runs).find_map(|r|r.link.as_ref().map(|l|l.1.clone())))
-            })
-        }
-        find(&self.pres.slides.get(i)?.shapes,x,y).filter(|u|{let l=u.to_ascii_lowercase();l.starts_with("http://")||l.starts_with("https://")||l.starts_with("mailto:")})
+        self.show_hits(i,pos,vp,|_|false).into_iter().find_map(|sh|sh.text.as_ref()?.paras.iter().flat_map(|p|&p.runs).find_map(|r|r.link.as_ref().map(|l|l.1.clone()))).filter(|u|{let l=u.to_ascii_lowercase();l.starts_with("http://")||l.starts_with("https://")||l.starts_with("mailto:")})
     }
 
     pub(super) fn close_link(&mut self,window:&mut Window,cx:&mut Context<Self>) {self.link_dialog=None;window.focus(&self.focus);cx.notify();}

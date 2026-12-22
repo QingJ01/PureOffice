@@ -4,7 +4,7 @@
 
 use super::*;
 use super::ext::XDialog;
-use pureoffice_sheet::printing::{parse_ref, split_sections, join_sections};
+use pureoffice_sheet::printing::{parse_areas, parse_ref, split_sections, join_sections};
 
 pub struct PrintSetupDialog {
     area: Entity<TextField>,
@@ -118,7 +118,7 @@ impl SheetView {
         let sections: Vec<String> = d.sections.iter().map(|f| f.read(cx).text.clone()).collect();
         let bad = |zh: &'static str, en: &'static str| -> SharedString { crate::settings::tr(zh, en).into() };
         let parsed = (|| -> Result<_, SharedString> {
-            let area = if area.is_empty() { None } else { Some(parse_ref(&area).ok_or_else(|| bad("打印区域不是有效的区域", "The print area is not a valid range"))?) };
+            let area = if area.is_empty() { vec![] } else { parse_areas(&area).ok_or_else(|| bad("打印区域不是有效的区域", "The print area is not a valid range"))? };
             let rows = if rows.is_empty() { None } else { let r = parse_ref(&rows).filter(|r| r.1 == 1 && r.3 == 16_384).ok_or_else(|| bad("顶端标题行应写成 $1:$2 这样的整行引用", "Rows to repeat must be whole rows like $1:$2"))?; Some((r.0, r.2)) };
             let cols = if cols.is_empty() { None } else { let c = parse_ref(&cols).filter(|c| c.0 == 1 && c.2 == 1_048_576).ok_or_else(|| bad("左端标题列应写成 $A:$B 这样的整列引用", "Columns to repeat must be whole columns like $A:$B"))?; Some((c.1, c.3)) };
             Ok((area, rows, cols))
@@ -128,7 +128,9 @@ impl SheetView {
         // Round-trip each section through the codec so stray `&L` text stays put.
         let section = |i: usize| split_sections(&join_sections(&[String::new(), sections[i].clone(), String::new()]))[1].clone();
         let (header, footer) = ([section(0), section(1), section(2)], [section(3), section(4), section(5)]);
-        let result = self.wb.set_print_area(sheet, area).and_then(|_| self.wb.set_print_titles(sheet, rows, cols));
+        // Names that didn't change stay as they are.
+        let result = if area == self.wb.print_area(sheet) { Ok(()) } else { self.wb.set_print_area(sheet, area) }
+            .and_then(|_| if (rows, cols) == self.wb.print_titles(sheet) { Ok(()) } else { self.wb.set_print_titles(sheet, rows, cols) });
         if let Err(e) = result { if let Some(Dlg::X(XDialog::PrintSetup(d))) = &mut self.dlg { d.error = Some(e.into()); } cx.notify(); return }
         self.wb.set_header_footer(sheet, header, footer);
         self.close_dlg(window, cx);
@@ -172,6 +174,33 @@ mod tests {
             assert!(!v.wb.page_setup(0).fit && v.wb.page_setup(0).scale == 75);
             v.page_break(0, cx);
         });
+    }
+
+    #[gpui::test]
+    fn several_print_areas_survive_the_dialog(cx: &mut TestAppContext) {
+        let mut wb = Workbook::new("areas");
+        wb.set_print_area(0, [(1, 1, 2, 2), (1, 4, 2, 5)]).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "areas".into(), window, cx));
+        let field = |v: &SheetView, footer: bool| { let Some(super::Dlg::X(super::XDialog::PrintSetup(d))) = &v.dlg else { panic!() }; if footer { d.sections[4].clone() } else { d.area.clone() } };
+        // Only the footer changes.
+        cx.update(|window, app| view.update(app, |v, cx| {
+            v.open_print_setup(true, window, cx);
+            assert_eq!(field(v, false).read(cx).text, "$A$1:$B$2,$D$1:$E$2");
+            field(v, true).update(cx, |f, cx| f.set_text("&P", cx));
+            v.apply_print_setup(window, cx);
+            assert!(v.dlg.is_none());
+            assert_eq!((v.wb.print_area(0), v.wb.header_footer(0).footer[1].as_str()), (vec![(1, 1, 2, 2), (1, 4, 2, 5)], "&P"));
+        }));
+        // Areas can be typed too; a part that isn't one is refused.
+        cx.update(|window, app| view.update(app, |v, cx| {
+            v.open_print_setup(true, window, cx);
+            field(v, false).update(cx, |f, cx| f.set_text("A1:B2, nope", cx));
+            v.apply_print_setup(window, cx);
+            assert!(v.dlg.is_some());
+            field(v, false).update(cx, |f, cx| f.set_text("A1:B2, D5:E9", cx));
+            v.apply_print_setup(window, cx);
+            assert_eq!((v.dlg.is_none(), v.wb.print_area(0)), (true, vec![(1, 1, 2, 2), (5, 4, 9, 5)]));
+        }));
     }
 
     #[gpui::test]

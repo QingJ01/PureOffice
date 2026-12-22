@@ -321,6 +321,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn clicks_find_animated_objects_where_they_show(cx:&mut TestAppContext) {
+        use pureoffice_slides::{Kind,animation::{Animation,Effect,Trigger}};
+        let mut p=deck();
+        let mut link=Shape::new(6,"Link","rect",(914400,3657600,1828800,914400));
+        link.text=Some(pureoffice_slides::TextBody {scale:1.,paras:vec![pureoffice_slides::Para {def_size:18.,runs:vec![pureoffice_slides::Run {text:"site".into(),link:Some(("rId9".into(),"https://example.com/".into())),..Default::default()}],..Default::default()}],..Default::default()});
+        p.slides[0].shapes[0].action=Some(Action::End);p.slides[0].shapes.push(link);
+        // Click 1: the button appears and the link with it. Click 2: the button moves right by 0.4 slides and doubles.
+        let step=|mut a:Animation,first:bool| {a.duration_ms=0;if !first {a.trigger=Trigger::WithPrevious;}a};
+        let mut path=Animation::motion(5,0);path.path=vec![(0.,0.),(0.4,0.)];path.curve=false;
+        let mut grow=Animation::new(5,Effect::Grow,false);grow.amount=2.;
+        p.slides[0].animations.effects=vec![step(Animation::new(5,Effect::Appear,false),true),step(Animation::new(6,Effect::Appear,false),false),step(path,true),step(grow,false)];
+        let (view,cx)=cx.add_window_view(|window,cx|SlidesView::build(p,None,"Anim".into(),window,cx));
+        cx.simulate_resize(gpui::size(px(1400.),px(900.)));
+        view.update_in(cx,|v,w,cx|v.start_show(0,w,cx));
+        cx.update(|window,app|window.draw(app).clear());
+        let (vp,size)=view.update_in(cx,|v,w,_|(w.viewport_size(),v.pres.size));
+        let k=(f32::from(vp.width)/size.0 as f32).min(f32::from(vp.height)/size.1 as f32);
+        let (ox,oy)=((f32::from(vp.width)-size.0 as f32*k)/2.,(f32::from(vp.height)-size.1 as f32*k)/2.);
+        let at=move |x:f32,y:f32|point(px(ox+x*k),px(oy+y*k));
+        let (home,site)=(at(1828800.,1371600.),at(1828800.,4114800.));
+        // Neither shows yet: the click goes on to the first build instead of ending the show.
+        view.read_with(cx,|v,_| {assert!(v.show_shape_at(0,home,vp).is_none());assert!(v.link_at(0,site,vp).is_none());});
+        cx.simulate_click(home,Modifiers::none());
+        view.read_with(cx,|v,_| {assert_eq!((v.show,v.animation.build),(Some(0),1));assert_eq!(v.show_shape_at(0,home,vp).map(|s|s.id),Some(5));assert_eq!(v.link_at(0,site,vp).as_deref(),Some("https://example.com/"));});
+        view.update_in(cx,|v,w,cx|v.navigate_show("right",w,cx));
+        // Moved and grown: its old place is free, the new one (past the old size too) is not.
+        let moved=0.4*size.0 as f32;
+        view.read_with(cx,|v,_| {
+            assert_eq!(v.animation.build,2);assert!(v.show_shape_at(0,at(914400.+100.,1371600.),vp).is_none());
+            assert_eq!(v.show_shape_at(0,at(1828800.+moved+1700000.,1371600.+800000.),vp).map(|s|s.id),Some(5));
+        });
+        cx.simulate_click(at(1828800.+moved,1371600.),Modifiers::none());
+        view.read_with(cx,|v,_|assert_eq!(v.show,None,"the button ends the show where it stands"));
+        // A turned shape is hit where it is drawn; members of a group follow it.
+        view.update_in(cx,|v,w,cx| {
+            let mut bar=Shape::new(7,"Bar","rect",(3657600,2743200,1828800,182880));bar.rot=90.;
+            let mut g=Shape::new(8,"Group","rect",(3657600,2743200,1828800,182880));g.kind=Kind::Group;g.children=vec![bar];
+            v.pres.slides[0].shapes=vec![g];v.pres.slides[0].animations.effects.clear();v.start_show(0,w,cx);
+            assert!(v.show_shape_at(0,at(3657600.+100000.,2834640.),vp).is_none());
+            assert_eq!(v.show_shape_at(0,at(4572000.,2834640.+800000.),vp).map(|s|s.id),Some(7));
+        });
+    }
+
+    #[gpui::test]
     fn presenter_view_runs_object_actions(cx:&mut TestAppContext) {
         let (view,cx)=cx.add_window_view(|window,cx|SlidesView::build(deck(),None,"Act".into(),window,cx));
         cx.simulate_resize(gpui::size(px(1400.),px(900.)));

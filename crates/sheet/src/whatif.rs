@@ -95,6 +95,8 @@ impl Workbook {
         }).collect();
         match copy_to {
             None => {
+                // One in-place filter a sheet: the last one's rows come back first.
+                self.clear_advanced_filter(sheet)?;
                 self.set_hidden(sheet, true, r1 + 1, r2, false)?;
                 let mut r = r1 + 1;
                 while r <= r2 {
@@ -390,6 +392,21 @@ mod tests {
         assert!(wb.advanced_filter(0, (1, 1, 6, 2), (0, (8, 1, 9, 2)), Some((0, 3, 2)), false).is_err());
         wb.model.set_user_input(0, 8, 1, "城市").unwrap();
         assert!(wb.advanced_filter(0, (1, 1, 6, 2), (0, (8, 1, 9, 2)), None, false).is_err());
+    }
+
+    #[test]
+    fn a_new_advanced_filter_releases_the_last_ones_rows() {
+        let mut wb = Workbook::new("adv");
+        rows(&mut wb, &[&["地区", "", "地区"], &["东", "", "东"], &["西"], &["东"], &["东"], &["西"]]);
+        let hidden = |wb: &Workbook| (2..=6).filter(|&r| wb.model.get_model().is_row_hidden(0, r).unwrap()).collect::<Vec<_>>();
+        wb.advanced_filter(0, (1, 1, 6, 1), (0, (1, 3, 2, 3)), None, false).unwrap();
+        assert_eq!(hidden(&wb), [3, 6]);
+        // A refused one changes nothing.
+        assert!(wb.advanced_filter(0, (3, 1, 6, 1), (0, (1, 3, 2, 3)), None, false).is_err());
+        assert_eq!(hidden(&wb), [3, 6]);
+        wb.advanced_filter(0, (1, 1, 3, 1), (0, (1, 3, 2, 3)), None, false).unwrap();
+        assert_eq!(hidden(&wb), [3], "row 6 is outside the new list");
+        assert!(wb.clear_advanced_filter(0).unwrap() && hidden(&wb).is_empty());
     }
 
     #[test]
