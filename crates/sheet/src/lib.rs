@@ -230,7 +230,8 @@ impl Workbook {
         if let Some(e)=self.compatibility_report(kind).error() {return Err(Error::Corrupt(e));}
         match kind {
             Xlsx | Xlsm | Xltx => {
-                let fresh = ironcalc::export::save_xlsx_to_writer(self.model.get_model(), std::io::Cursor::new(vec![])).map_err(|e| Error::Corrupt(e.to_string()))?.into_inner();
+                let synced = self.model_for_file().map_err(Error::Corrupt)?;
+                let fresh = ironcalc::export::save_xlsx_to_writer(synced.as_ref().unwrap_or(&self.model).get_model(), std::io::Cursor::new(vec![])).map_err(|e| Error::Corrupt(e.to_string()))?.into_inner();
                 let mut pkg = match &self.source {
                     Source::Ooxml(orig) => preserve::merge(orig, &fresh, kind),
                     _ => preserve::retype(&fresh, kind),
@@ -324,6 +325,7 @@ impl Workbook {
         if let Some(validations) = self.validations.remove(&old_name) { self.validations.insert(new_name.to_string(), validations); }
         self.comments_renamed(&old_name, new_name);
         self.x.renamed(&old_name, new_name);
+        self.sync_calc_tables(&[]);
         // Saving matches preserved sheet XML by name: the renamed sheet's rules
         // are written from the model, and a sheet that later takes the old
         // name must not inherit the original rules.

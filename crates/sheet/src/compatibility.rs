@@ -63,7 +63,7 @@ impl Workbook {
                         }
                     }
                     for (row,col,_) in ws.sheet_data.cells() {
-                        let content=self.model.get_cell_content(si,row,col).unwrap_or_default();
+                        let content=self.content_in_ranges(si,row,col);
                         if content.starts_with('=')&&crate::xls_formula::compile_with_names(&content,&names,&name_indexes,si as usize).is_none() {
                             r.add("sheet.formulas","部分公式无法转为 XLS，保存后只能保留计算结果","Some formulas cannot be compiled to XLS and will be saved as calculated values only",false);
                         }

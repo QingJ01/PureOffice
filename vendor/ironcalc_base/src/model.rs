@@ -15,14 +15,16 @@ use crate::{
         lexer::LexerMode,
         parser::{
             move_formula::{move_formula, MoveContext},
-            new_parser_english,
+            new_parser_english, parse_range,
             static_analysis::StaticResult,
             stringify::{
-                rename_defined_name_in_node, to_english_string, to_localized_string, to_rc_format,
+                rename_defined_name_in_node, to_english_string, to_localized_string,
+                to_plain_string, to_rc_format,
             },
+            table_ref::{absolute_area, table_of, visit_references, TableRef},
             ArrayNode, CompletionContext, NamedVariable, Node, Parser,
         },
-        token::{get_error_by_name, Error, OpProduct, OpSum, OpUnary},
+        token::{get_error_by_name, Error, OpProduct, OpSum, OpUnary, TableReference},
         types::*,
         utils::{self, is_valid_column_number, is_valid_identifier, is_valid_row},
     },
@@ -301,6 +303,7 @@ impl<'a> Model<'a> {
                 absolute_column,
                 row,
                 column,
+                table: _,
             } => {
                 let mut row1 = *row;
                 let mut column1 = *column;
@@ -334,6 +337,7 @@ impl<'a> Model<'a> {
                 absolute_column2,
                 row2,
                 column2,
+                table: _,
             } => {
                 let mut row_left = *row1;
                 let mut column_left = *column1;
@@ -660,10 +664,95 @@ impl<'a> Model<'a> {
     /// pureoffice: replaces the workbook's tables (created, resized or
     /// removed by the caller) and gives them to the parser, so formulas typed
     /// from now on resolve `Table1[Column]` against the current ranges.
-    /// Formulas already stored keep the ranges they were parsed with.
-    pub fn set_tables(&mut self, tables: HashMap<String, Table>) {
+    /// Structured references in stored formulas are resolved again: they follow
+    /// a table that grew, shrank or moved, and a renamed table or column. One
+    /// whose table or column is gone stays as a plain range. Returns whether
+    /// any formula changed; the caller evaluates.
+    pub fn set_tables(&mut self, tables: HashMap<String, Table>) -> bool {
         self.parser.set_tables(tables.clone());
-        self.workbook.tables = tables;
+        let old = std::mem::replace(&mut self.workbook.tables, tables);
+        let mut changed = false;
+        for sheet in 0..self.parsed_formulas.len() {
+            for index in 0..self.parsed_formulas[sheet].len() {
+                let mut node = (*self.parsed_formulas[sheet][index].0).clone();
+                let mut edited = false;
+                visit_references(&mut node, &mut |n| {
+                    if let Some(new) = self.resolve_table_ref(sheet, n, &old) {
+                        edited |= *n != new;
+                        *n = new;
+                    }
+                });
+                if edited {
+                    if let Some(ws) = self.workbook.worksheets.get_mut(sheet) {
+                        ws.shared_formulas[index] = to_rc_format(&node);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.parsed_formulas = vec![];
+            self.parse_formulas();
+        }
+        changed
+    }
+
+    /// What a structured reference in a formula of `sheet` refers to now, or
+    /// `None` for any other reference. `old` are the tables until now.
+    fn resolve_table_ref(
+        &mut self,
+        sheet: usize,
+        node: &Node,
+        old: &HashMap<String, Table>,
+    ) -> Option<Node> {
+        let mut plain = node.clone();
+        let label = table_of(&mut plain)?.take()?;
+        let area = absolute_area(node)?;
+        let on_sheet = self.workbook.worksheets.get(area.0 as usize)?.get_name();
+        let context = CellReferenceRC {
+            sheet: self.workbook.worksheets.get(sheet)?.get_name(),
+            row: 1,
+            column: 1,
+        };
+        let before = old.get(&label.table);
+        let first_column = |t: &Table| parse_range(&t.reference).map(|r| r.0).ok();
+        let tables = &self.workbook.tables;
+        let parser = &mut self.parser;
+        let mut resolve = |table: &Table| -> Option<Node> {
+            // A column that lost its name is found by its id, unless the table
+            // starts at another column: then the ids are given out anew.
+            let column = |name: &String| -> Option<String> {
+                if table.columns.iter().any(|c| c.name == *name) {
+                    return Some(name.clone());
+                }
+                let before = before.filter(|b| first_column(b) == first_column(table))?;
+                let id = before.columns.iter().find(|c| c.name == *name)?.id;
+                Some(table.columns.iter().find(|c| c.id == id)?.name.clone())
+            };
+            let columns = match &label.columns {
+                None => None,
+                Some(TableReference::ColumnReference(c)) => {
+                    Some(TableReference::ColumnReference(column(c)?))
+                }
+                Some(TableReference::RangeReference((a, b))) => {
+                    Some(TableReference::RangeReference((column(a)?, column(b)?)))
+                }
+            };
+            let text = TableRef::new(&table.name, &label.specifier, &columns)?.text();
+            Some(parser.parse(&text, &context)).filter(|n| absolute_area(n).is_some())
+        };
+        if let Some(table) = tables
+            .get(&label.table)
+            .filter(|t| t.sheet_name == on_sheet)
+        {
+            return Some(resolve(table).unwrap_or(plain));
+        }
+        // Renamed, or the formula came along with a copy of the sheet.
+        let renamed = tables
+            .values()
+            .filter(|t| t.sheet_name == on_sheet)
+            .find_map(|t| resolve(t).filter(|n| absolute_area(n) == Some(area)));
+        Some(renamed.unwrap_or(plain))
     }
 
     /// pureoffice: recalculates one sheet (Shift+F9 in manual calculation):
@@ -749,6 +838,7 @@ impl<'a> Model<'a> {
                 absolute_column,
                 row,
                 column,
+                table: _,
             } => {
                 let mut row1 = *row;
                 let mut column1 = *column;
@@ -782,6 +872,7 @@ impl<'a> Model<'a> {
                 absolute_row1,
                 absolute_column2,
                 sheet_name: _,
+                table: _,
             } => {
                 let r1 = if *absolute_row1 {
                     *row1
@@ -2244,6 +2335,35 @@ impl<'a> Model<'a> {
             },
             None => Ok(None),
         }
+    }
+
+    /// pureoffice: like [Model::get_cell_formula], with the ranges structured
+    /// references stand for instead of the references.
+    pub fn get_cell_formula_ranges(
+        &self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+    ) -> Result<Option<String>, String> {
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let Some(index) = worksheet.cell(row, column).and_then(|c| c.get_formula()) else {
+            return Ok(None);
+        };
+        let (formula, _static_result) = self
+            .parsed_formulas
+            .get(sheet as usize)
+            .ok_or("missing sheet")?
+            .get(index as usize)
+            .ok_or("missing formula")?;
+        let cell_ref = CellReferenceRC {
+            sheet: worksheet.get_name(),
+            row,
+            column,
+        };
+        Ok(Some(format!(
+            "={}",
+            to_plain_string(formula, &cell_ref, self.locale, self.language)
+        )))
     }
 
     /// Returns the text for the formula in (`sheet`, `row`, `column`) in English if any

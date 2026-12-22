@@ -215,6 +215,41 @@ fn prefix_bound_variables(node: &mut Node, bound: &mut Vec<String>) {
     }
 }
 
+/// pureoffice: a range written as a structured reference, `range` being its
+/// text as a plain one. Stored formulas (R1C1) keep both, and so does a formula
+/// whose range moved, until the table's new place is known (`set_tables`).
+fn stringify_table_ref(
+    table: &super::table_ref::TableRef,
+    range: String,
+    context: Option<&CellReferenceRC>,
+    moved: bool,
+    deleted: bool,
+    export_to_excel: bool,
+) -> String {
+    if deleted {
+        range
+    } else if context.is_none() || moved {
+        range + &table.suffix()
+    } else if export_to_excel {
+        table.file_text().unwrap_or(range)
+    } else {
+        table.text()
+    }
+}
+
+/// pureoffice: like [`to_localized_string`], with the ranges of structured
+/// references instead of the references.
+pub fn to_plain_string(
+    node: &Node,
+    context: &CellReferenceRC,
+    locale: &Locale,
+    language: &Language,
+) -> String {
+    let mut node = node.clone();
+    super::table_ref::drop_table_refs(&mut node);
+    to_localized_string(&node, context, locale, language)
+}
+
 pub fn to_string_displaced(
     node: &Node,
     context: &CellReferenceRC,
@@ -552,20 +587,32 @@ fn stringify(
             row,
             absolute_row,
             absolute_column,
-        } => stringify_reference(
-            context,
-            displace_data,
-            &Reference {
-                sheet_name,
-                sheet_index: *sheet_index,
-                row: *row,
-                column: *column,
-                absolute_row: *absolute_row,
-                absolute_column: *absolute_column,
-            },
-            false,
-            false,
-        ),
+            table,
+        } => {
+            let write = |displace_data: &DisplaceData| {
+                stringify_reference(
+                    context,
+                    displace_data,
+                    &Reference {
+                        sheet_name,
+                        sheet_index: *sheet_index,
+                        row: *row,
+                        column: *column,
+                        absolute_row: *absolute_row,
+                        absolute_column: *absolute_column,
+                    },
+                    false,
+                    false,
+                )
+            };
+            let reference = write(displace_data);
+            let Some(table) = table else {
+                return reference;
+            };
+            let deleted = reference == "#REF!";
+            let moved = reference != write(&DisplaceData::None);
+            stringify_table_ref(table, reference, context, moved, deleted, export_to_excel)
+        }
         RangeKind {
             sheet_name,
             sheet_index,
@@ -577,6 +624,7 @@ fn stringify(
             absolute_column2,
             row2,
             column2,
+            table,
         } => {
             // Note that open ranges SUM(A:A) or SUM(1:1) will be treated as normal ranges in the R1C1 (internal) representation
             // A:A will be R1C[0]:R1048576C[0]
@@ -614,7 +662,57 @@ fn stringify(
                 full_row,
                 full_column,
             );
-            format!("{s1}:{s2}")
+            let Some(table) = table else {
+                return format!("{s1}:{s2}");
+            };
+            // The rows of a table that are left are still the table's: unlike
+            // a plain range, it does not lose the end that was deleted.
+            let (mut first, mut last) = (*row1, *row2);
+            let (mut s1, mut s2) = (s1, s2);
+            if let DisplaceData::Row { sheet, row, delta } = displace_data {
+                let gone = *row..row - delta;
+                if sheet == sheet_index && gone.contains(&first) != gone.contains(&last) {
+                    if gone.contains(&first) {
+                        first = gone.end;
+                    } else {
+                        last = row - 1;
+                    }
+                    let end = |sheet_name, row, column| {
+                        stringify_reference(
+                            context,
+                            displace_data,
+                            &Reference {
+                                sheet_name,
+                                sheet_index: *sheet_index,
+                                row,
+                                column,
+                                absolute_row: true,
+                                absolute_column: true,
+                            },
+                            false,
+                            false,
+                        )
+                    };
+                    s1 = end(sheet_name, first, *column1);
+                    s2 = end(&None, last, *column2);
+                }
+            }
+            let deleted = s1 == "#REF!" || s2 == "#REF!";
+            let range = format!("{s1}:{s2}");
+            let moved = !matches!(displace_data, DisplaceData::None) && {
+                let mut plain = node.clone();
+                super::table_ref::drop_table_refs(&mut plain);
+                range
+                    != stringify(
+                        &plain,
+                        context,
+                        &DisplaceData::None,
+                        false,
+                        locale,
+                        language,
+                    )
+            };
+            stringify_table_ref(table, range, context, moved, deleted, export_to_excel)
         }
         WrongRangeKind {
             sheet_name,

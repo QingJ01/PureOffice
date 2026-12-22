@@ -114,12 +114,11 @@ fn fill(b: &mut Block, data: &MergeData, record: usize) {
             let mut clean = m.clone();
             clean.comment = None;
             clean.ext_mut(|e| e.bookmark = None);
-            let code = m.ext.as_deref().and_then(|e| e.field.clone());
-            match code.as_deref().and_then(|c| merge_name(c).map(|n| (c.to_string(), n))) {
-                Some((code, name)) => {
+            match m.field().and_then(|f| merge_name(f.0).map(|n| (f, n))) {
+                Some((field, name)) => {
                     // One value for the whole field, however many runs it spans.
-                    while spans.get(i + 1).is_some_and(|(_, n)| n.ext.as_deref().and_then(|e| e.field.as_deref()) == Some(code.as_str())) { i += 1; }
-                    clean.ext_mut(|e| e.field = None);
+                    while spans.get(i + 1).is_some_and(|(_, n)| n.field() == Some(field)) { i += 1; }
+                    clean.clear_field();
                     clean.inline = None;
                     let v = data.value(record, &name).unwrap_or_default();
                     if !v.is_empty() { t.push(v, clean); }

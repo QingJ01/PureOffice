@@ -1657,6 +1657,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     if doc.blocks.is_empty() {
         doc.blocks.push(Block::text(""));
     }
+    crate::editor::fields::number_fields(&mut doc.blocks, 1);
     Ok(ImportDocx { doc, page, missing: imp.missing, warnings: imp.warnings, extra_sections })
 }
 
@@ -4471,7 +4472,7 @@ pub(crate) fn eq_enclose_for_test(instr: &str) -> Option<(crate::model::Enclose,
 /// The enclosed character, in the cached result's marks when there is one.
 fn enclosed(out: &[Seg], from: usize, shape: crate::model::Enclose, text: &str, link: Option<&str>) -> Seg {
     let mut m = out.get(from..).and_then(|s| s.iter().find_map(|s| if let Seg::T(t, m) = s && !t.is_empty() { Some(m.clone()) } else { None })).unwrap_or_else(|| marks_of(None, link));
-    m.ext_mut(|e| { e.enclose = Some(shape); e.field = None; });
+    m.ext_mut(|e| { e.enclose = Some(shape); e.field = None; e.field_id = None; });
     Seg::T(text.to_string(), m)
 }
 
@@ -4568,8 +4569,10 @@ fn mark_field(out: &mut Vec<Seg>, from: usize, instr: &str, link: Option<&str>) 
         let (kind, arg) = crate::editor::fields::field_parts(&code);
         out.push(seg(&if kind == "MERGEFIELD" { format!("«{arg}»") } else { " ".into() }, link));
     }
+    // Its own id: the field right before may have the same code.
+    let id = out[..from].iter().filter_map(|s| if let Seg::T(_, m) = s { m.field()?.1 } else { None }).max().unwrap_or(0) + 1;
     for s in &mut out[from..] {
-        if let Seg::T(_, m) = s { m.ext_mut(|e| e.field = Some(code.clone())); }
+        if let Seg::T(_, m) = s { m.ext_mut(|e| { e.field = Some(code.clone()); e.field_id = Some(id); }); }
     }
 }
 

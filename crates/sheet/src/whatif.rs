@@ -152,7 +152,8 @@ impl Workbook {
     /// The value stays in the cell; the old content comes back on failure.
     pub fn goal_seek(&mut self, sheet: u32, set: (i32, i32), target: f64, changing: (i32, i32)) -> Result<f64, String> {
         if !self.model.get_cell_content(sheet, set.0, set.1)?.starts_with('=') { return Err("目标单元格必须包含公式 / The set cell must contain a formula".into()) }
-        let old = self.model.get_cell_content(sheet, changing.0, changing.1)?;
+        // As stored (a date's hidden time too), to start from and to put back.
+        let old = self.raw_input(sheet, changing.0, changing.1);
         if old.starts_with('=') { return Err("可变单元格必须包含数值 / The changing cell must contain a value".into()) }
         let f = |wb: &mut Workbook, x: f64| -> Option<f64> {
             wb.model.set_user_input(sheet, changing.0, changing.1, &x.to_string()).ok()?;
@@ -160,7 +161,7 @@ impl Workbook {
             wb.number_at(sheet, set.0, set.1).map(|y| y - target).filter(|y| y.is_finite())
         };
         let tol = 1e-9 * (1. + target.abs());
-        let mut x0 = old.trim().parse::<f64>().unwrap_or(0.);
+        let mut x0 = self.number_at(sheet, changing.0, changing.1).unwrap_or(0.);
         let mut y0 = f(self, x0);
         let mut x1 = if x0 == 0. { 1. } else { x0 * 1.01 };
         let mut found = None;
@@ -435,6 +436,13 @@ mod tests {
         wb.model.evaluate();
         assert!(wb.goal_seek(0, (3, 2), 0., (3, 1)).is_err());
         assert_eq!(wb.model.get_cell_content(0, 3, 1).unwrap(), "0");
+        // A date whose format hides its time gets back exactly what it held.
+        wb.model.set_user_input(0, 4, 1, "45292.5").unwrap();
+        wb.model.update_range_style(&calc::expressions::types::Area { sheet: 0, row: 4, column: 1, width: 1, height: 1 }, "num_fmt", "yyyy-mm-dd").unwrap();
+        wb.model.set_user_input(0, 4, 2, "=1").unwrap();
+        wb.model.evaluate();
+        assert!(wb.goal_seek(0, (4, 2), 2., (4, 1)).is_err());
+        assert_eq!(wb.model.get_model().get_cell_value_by_index(0, 4, 1).unwrap(), CellValue::Number(45292.5));
         assert_eq!(wb.number_at(0, 3, 2), Some(-1.));
     }
 

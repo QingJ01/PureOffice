@@ -4,6 +4,7 @@ use crate::cut_paste::cf_sqref_anchor;
 use crate::expressions::parser::stringify::{
     to_localized_string, to_string_displaced, DisplaceData,
 };
+use crate::expressions::parser::table_ref::drop_table_refs;
 use crate::expressions::parser::Parser as ExprParser;
 use crate::expressions::types::CellReferenceRC;
 use crate::expressions::utils;
@@ -239,7 +240,9 @@ fn displace_cf_formula_str(
     let trimmed = formula.trim();
     let has_eq = trimmed.starts_with('=');
     let body = if has_eq { &trimmed[1..] } else { trimmed };
-    let node = parser.parse(body, context);
+    // pureoffice: these stay plain ranges, as Excel has no others here.
+    let mut node = parser.parse(body, context);
+    drop_table_refs(&mut node);
     let displaced = to_string_displaced(
         &node,
         context,

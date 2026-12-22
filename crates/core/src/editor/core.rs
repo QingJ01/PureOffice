@@ -62,7 +62,8 @@ fn track_id_key(id: &str) -> Option<String> {
     Some(if normalized.is_empty() { "0".into() } else { normalized.into() })
 }
 
-fn tracked_ids(doc: &Document) -> HashSet<String> {
+/// Every revision id `doc` uses (normalized: `007` is `7`).
+pub(crate) fn tracked_ids(doc: &Document) -> HashSet<String> {
     fn scan_text(text: &RichText, ids: &mut HashSet<String>) {
         for run in &text.runs {
             if let Some(id) = run.marks.tracked.as_ref().and_then(|t| track_id_key(&t.id)) {
@@ -1657,7 +1658,7 @@ impl Core {
         let marks = match self.pending_marks.take() {
             Some(m) => m,
             // Typing next to a 域 result is not part of the field.
-            None => self.empty_para_marks(p.block).or_else(|| self.text_of(p.block).map(|t| t.marks_at(p.offset))).map(|mut m| { if m.ext.as_deref().is_some_and(|e| e.field.is_some()) { m.ext_mut(|e| e.field = None); } m }).unwrap_or_default(),
+            None => self.empty_para_marks(p.block).or_else(|| self.text_of(p.block).map(|t| t.marks_at(p.offset))).map(|mut m| { if m.field().is_some() { m.clear_field(); } m }).unwrap_or_default(),
         };
         let mut marks = marks;
         marks.tracked = None;
@@ -1689,7 +1690,7 @@ impl Core {
         }
         self.checkpoint(EditKind::Typing);
         let mut marks = self.empty_para_marks(id).or_else(|| self.text_of(id).map(|t| t.marks_at(range.start))).unwrap_or_default();
-        if marks.ext.as_deref().is_some_and(|e| e.field.is_some()) { marks.ext_mut(|e| e.field = None); }
+        if marks.field().is_some() { marks.clear_field(); }
         let mut marks = self.pending_marks.take().unwrap_or(marks);
         marks.tracked = None;
         marks.format_revision = None;
@@ -5049,6 +5050,7 @@ impl Core {
         }
         let mut blocks: Vec<Block> = blocks.iter().map(|b| b.fresh_ids()).collect();
         for block in &mut blocks { clear_history(block); }
+        super::fields::number_fields(&mut blocks, super::fields::next_field_id(&self.doc));
         // One table pasted into a table fills its cells.
         if self.paste_table_matrix(&blocks) {
             return;

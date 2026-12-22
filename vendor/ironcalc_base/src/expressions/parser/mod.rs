@@ -54,6 +54,7 @@ mod lambda;
 pub mod move_formula;
 pub mod static_analysis;
 pub mod stringify;
+pub mod table_ref;
 
 #[cfg(test)]
 mod tests;
@@ -152,6 +153,8 @@ pub enum Node {
         absolute_column: bool,
         row: i32,
         column: i32,
+        /// pureoffice: the structured reference it was written as.
+        table: Option<Box<table_ref::TableRef>>,
     },
     RangeKind {
         sheet_name: Option<String>,
@@ -164,6 +167,8 @@ pub enum Node {
         absolute_column2: bool,
         row2: i32,
         column2: i32,
+        /// pureoffice: the structured reference it was written as.
+        table: Option<Box<table_ref::TableRef>>,
     },
     WrongReferenceKind {
         sheet_name: Option<String>,
@@ -712,6 +717,28 @@ impl<'a> Parser<'a> {
         Ok(row)
     }
 
+    /// pureoffice: the structured reference stored after a range, if any. See
+    /// [`table_ref::TableRef::suffix`].
+    fn parse_table_suffix(&mut self) -> Result<Option<Box<table_ref::TableRef>>, Node> {
+        if self.lexer.peek_token() != TokenType::LeftBrace {
+            return Ok(None);
+        }
+        self.lexer.advance_token();
+        if let TokenType::String(text) = self.lexer.next_token() {
+            if let Some(table) = table_ref::TableRef::parse(&text.replace("\"\"", "\"")) {
+                if self.lexer.expect(TokenType::RightBrace).is_ok() {
+                    return Ok(Some(table));
+                }
+            }
+        }
+        Err(Node::ParseErrorKind {
+            formula: self.lexer.get_formula(),
+            expecting: vec![ExpectedTokens::Other],
+            position: self.lexer.get_position() as usize,
+            message: "Unexpected token: '{'".to_string(),
+        })
+    }
+
     fn parse_primary(&mut self) -> Node {
         let next_token = self.lexer.next_token();
         match next_token {
@@ -781,6 +808,10 @@ impl<'a> Parser<'a> {
                 absolute_column,
                 absolute_row,
             } => {
+                let table = match self.parse_table_suffix() {
+                    Ok(t) => t,
+                    Err(error) => return error,
+                };
                 let context = &self.context;
                 let sheet_index = match &sheet {
                     Some(name) => self.get_sheet_index_by_name(name),
@@ -805,6 +836,7 @@ impl<'a> Parser<'a> {
                         column,
                         absolute_row,
                         absolute_column,
+                        table,
                     },
                     None => Node::WrongReferenceKind {
                         sheet_name: sheet,
@@ -816,6 +848,10 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenType::Range { sheet, left, right } => {
+                let table = match self.parse_table_suffix() {
+                    Ok(t) => t,
+                    Err(error) => return error,
+                };
                 let context = &self.context;
                 let sheet_index = match &sheet {
                     Some(name) => self.get_sheet_index_by_name(name),
@@ -869,6 +905,7 @@ impl<'a> Parser<'a> {
                         absolute_column2,
                         absolute_row1,
                         absolute_row2,
+                        table,
                     },
                     None => Node::WrongRangeKind {
                         sheet_name: sheet,
@@ -1144,6 +1181,7 @@ impl<'a> Parser<'a> {
                 // We will try to convert to a normal reference
                 // table_name[column_name] => cell1:cell2
                 // table_name[[#This Row], [column_name]:[column_name]] => cell1:cell2
+                let table_ref = table_ref::TableRef::new(&table_name, &specifier, &table_reference);
                 let context = &self.context;
                 let context_sheet_index = match self.get_sheet_index_by_name(&context.sheet) {
                     Some(i) => i,
@@ -1244,6 +1282,7 @@ impl<'a> Parser<'a> {
                         absolute_column2: true,
                         row2: row_end,
                         column2: column_end,
+                        table: table_ref,
                     },
                     Some(TableReference::ColumnReference(s)) => {
                         let column_index = match get_table_column_by_name(&s, table) {
@@ -1265,6 +1304,7 @@ impl<'a> Parser<'a> {
                                 absolute_column: true,
                                 row: row_start,
                                 column: column_index,
+                                table: table_ref,
                             };
                         }
                         Node::RangeKind {
@@ -1278,6 +1318,7 @@ impl<'a> Parser<'a> {
                             absolute_column2: true,
                             row2: row_end,
                             column2: column_index,
+                            table: table_ref,
                         }
                     }
                     Some(TableReference::RangeReference((left, right))) => {
@@ -1319,6 +1360,7 @@ impl<'a> Parser<'a> {
                             absolute_column2: true,
                             row2: row_end,
                             column2: right_column_index,
+                            table: table_ref,
                         }
                     }
                 }

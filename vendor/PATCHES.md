@@ -20,7 +20,16 @@
 
 ## IronCalc 表格同步
 
-`src/expressions/parser/mod.rs` 增加 `Parser::set_tables`，`src/model.rs` 增加公开的 `Model::set_tables(tables)`，`src/user_model/common.rs` 增加 `get_tables` 和 `set_tables` 转发：替换 `workbook.tables` 并交给解析器。上游的解析器只在创建时拿一份表格列表，表格「套用表格格式」新建、调整大小、自动扩展、改标题名或删除表后，`Table1[列]` 仍按旧的列表解析（新表直接报错）。`crates/sheet/src/tables.rs` 的 `sync_calc_tables` 在每次表结构变化后调用它。与 Excel 的差别：IronCalc 在解析时就把结构化引用换成固定区域存下，已经输入的公式不随表扩展，只有之后输入的公式用新范围。测试：`src/test/test_set_tables.rs`，以及 `crates/sheet/src/tables.rs` 的 `structured_references_follow_new_grown_and_removed_tables`。
+`src/expressions/parser/mod.rs` 增加 `Parser::set_tables`，`src/model.rs` 增加公开的 `Model::set_tables(tables)`，`src/user_model/common.rs` 增加 `get_tables` 和 `set_tables` 转发：替换 `workbook.tables` 并交给解析器。上游的解析器只在创建时拿一份表格列表，表格「套用表格格式」新建、调整大小、自动扩展、改标题名或删除表后，`Table1[列]` 仍按旧的列表解析（新表直接报错）。`crates/sheet/src/tables.rs` 的 `sync_calc_tables` 在每次表结构变化后调用它。`crates/sheet/src/tables.rs` 的测试是 `structured_references_follow_new_grown_and_removed_tables` 和 `structured_references_survive_structure_edits_copies_and_files`，引擎侧是 `src/test/test_set_tables.rs`。
+
+上游在解析时就把 `Table1[列]` 换成固定区域，丢掉了引用本身，已经输入的公式不随表扩展。现在 `Node::ReferenceKind` 和 `Node::RangeKind` 多一个字段 `table`（新文件 `src/expressions/parser/table_ref.rs`），记下这块区域当初写成的结构化引用：
+
+- 求值仍用区域；公式栏、复制和填充显示 `Table1[列]`。手写的 `$B$2:$B$4` 没有这个标记，永远不跟着表变。
+- 内部存的 R1C1 文本是区域加后缀：`R2C2:R4C2{"Table1[列]"}`，解析器认这个后缀。插入或删除行列使区域移动时，临时文本也带后缀；CF 规则里的公式不带。
+- `Model::set_tables` 按新的表重新解析所有带标记的引用：表扩展、缩小、移动后跟着走，表或列改名后换成新名字（列按 id 对应），工作表副本里的指向副本自己的表；表或列已经没有时去掉标记，留下区域。返回是否有公式变化，由调用方重算。
+- `#This Row` 随单元格变化，而公式是共享存储的，所以不记标记，行为同上游。
+- 导出 xlsx 时写 `Table1[列]`；列名含字母、数字、空格、下划线以外的字符时仍写区域。
+- `Model::get_cell_formula_ranges` 返回把结构化引用换成区域的公式，供追踪引用单元格和 XLS 导出使用。
 
 ## IronCalc 函数目录
 

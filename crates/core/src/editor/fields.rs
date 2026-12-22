@@ -54,20 +54,40 @@ fn bookmark_instances(doc: &Document) -> Vec<(BlockId, Range<usize>, String)> {
     out
 }
 
-fn field_of(m: &Marks) -> Option<&str> { m.ext.as_deref().and_then(|e| e.field.as_deref()) }
-
-/// Runs carrying the same value of `key`, merged: (block, range, value).
-fn instances(doc: &Document, key: fn(&Marks) -> Option<&str>) -> Vec<(BlockId, Range<usize>, String)> {
+/// Each field's runs, merged: (block, range, code).
+fn field_instances(doc: &Document) -> Vec<(BlockId, Range<usize>, String)> {
     let mut out: Vec<(BlockId, Range<usize>, String)> = vec![];
     doc.for_each_block(|b| {
         if !b.kind.has_text() { return; }
+        let mut open: Option<(usize, (&str, Option<u32>))> = None;
         for (r, m) in b.text.spans() {
-            let Some(v) = key(m) else { continue };
-            if let Some(last) = out.last_mut().filter(|(id, lr, lv)| *id == b.id && lr.end == r.start && lv == v) { last.1.end = r.end; continue; }
-            out.push((b.id, r, v.to_string()));
+            let Some(f) = m.field() else { open = None; continue };
+            if open == Some((r.start, f)) && let Some(last) = out.last_mut() { last.1.end = r.end; } else { out.push((b.id, r.clone(), f.0.to_string())); }
+            open = Some((r.end, f));
         }
     });
     out
+}
+
+/// The first id no field of `doc` has.
+pub(super) fn next_field_id(doc: &Document) -> u32 {
+    let mut max = 0;
+    doc.for_each_block(|b| for (_, m) in b.text.spans() { max = max.max(m.field().and_then(|f| f.1).unwrap_or(0)); });
+    max.saturating_add(1)
+}
+
+/// Gives each field in `blocks` an id of its own, from `next` on (imported
+/// text, or a paste that may land beside the fields it was copied from).
+pub(crate) fn number_fields(blocks: &mut [Block], mut next: u32) {
+    each_text_mut(blocks, &mut |t| {
+        let mut open: Option<((String, Option<u32>), u32)> = None;
+        for r in &mut t.runs {
+            let Some(was) = r.marks.field().map(|(c, i)| (c.to_string(), i)) else { open = None; continue };
+            let id = match &open { Some((k, id)) if *k == was => *id, _ => { next = next.saturating_add(1); next - 1 } };
+            r.marks.ext_mut(|e| e.field_id = Some(id));
+            open = Some((was, id));
+        }
+    });
 }
 
 impl Core {
@@ -134,7 +154,7 @@ impl Core {
     }
 
     /// Every field in document order: (block, result range, code).
-    pub fn fields(&self) -> Vec<(BlockId, Range<usize>, String)> { instances(&self.doc, field_of) }
+    pub fn fields(&self) -> Vec<(BlockId, Range<usize>, String)> { field_instances(&self.doc) }
 
     /// A hidden `_Ref…` bookmark over `range` of `block` (an existing one
     /// covering exactly that is reused): the target of a 交叉引用.
@@ -162,7 +182,8 @@ impl Core {
         let top = match self.path(anchor)?.first()? { super::core::Seg::Child(i) | super::core::Seg::Cell(i, ..) => self.doc.blocks.get(*i)?.id };
         let mut rt = RichText::plain(format!("{label} "));
         let mut m = Marks::default();
-        m.ext_mut(|e| e.field = Some(format!("SEQ {label} \\* ARABIC")));
+        let fid = next_field_id(&self.doc);
+        m.ext_mut(|e| { e.field = Some(format!("SEQ {label} \\* ARABIC")); e.field_id = Some(fid); });
         rt.push("1", m);
         if !text.trim().is_empty() { rt.push(&format!(" {}", text.trim()), Marks::default()); }
         let mut b = Block::new(BlockKind::Text, rt);
@@ -190,11 +211,12 @@ impl Core {
         let base = self.pending_marks.clone().unwrap_or_else(|| self.text_of(block).map(|t| t.marks_at(self.sel.head.offset)).unwrap_or_default());
         let mut marks = base.clone();
         let code = code.trim().to_string();
-        marks.ext_mut(|e| { e.field = Some(code.clone()); e.bookmark = None; });
+        let fid = next_field_id(&self.doc);
+        marks.ext_mut(|e| { e.field = Some(code); e.field_id = Some(fid); e.bookmark = None; });
         self.pending_marks = Some(marks);
         self.insert_text(if result.is_empty() { " " } else { result });
         let mut after = base;
-        after.ext_mut(|e| e.field = None);
+        after.clear_field();
         self.pending_marks = Some(after);
         true
     }
@@ -278,6 +300,38 @@ mod tests {
         assert!(c.bookmarks().is_empty());
         assert!(c.undo());
         assert_eq!(c.bookmarks().len(), 1);
+    }
+
+    #[test]
+    fn identical_fields_in_a_row_stay_separate() {
+        use crate::mail_merge::{MergeData, merge};
+        let mut c = core(&["", ""]);
+        let (a, b) = (c.doc.blocks[0].id, c.doc.blocks[1].id);
+        c.sel = Selection::caret(Pos::new(a, 0));
+        assert!(c.insert_field("MERGEFIELD 姓名", "«姓名»") && c.insert_field("MERGEFIELD 姓名", "«姓名»"));
+        c.insert_text("！");
+        let texts = |c: &Core, id| c.fields().into_iter().filter(|f| f.0 == id).map(|(id, r, _)| c.text_of(id).unwrap().text[r].to_string()).collect::<Vec<_>>();
+        assert_eq!(texts(&c, a), ["«姓名»", "«姓名»"]);
+        // Previewing a record fills each; typing after them is in neither.
+        assert_eq!(c.update_fields(|_, _| Some("张三".into())), 2);
+        assert_eq!(c.text_of(a).unwrap().text, "张三张三！");
+        assert_eq!(texts(&c, a), ["张三", "张三"]);
+        let data = MergeData { headers: vec!["姓名".into()], rows: vec![vec!["李四".into()]] };
+        assert_eq!(merge(&c.doc, &data, 0..1).blocks[0].text.text, "李四李四！");
+        // DocxXML and docx keep the two apart.
+        let back = Core::new(crate::docxml::parse(&crate::docxml::serialize(&c.doc)).unwrap());
+        assert_eq!(back.fields().len(), 2);
+        let bytes = crate::docx::export(&c.doc, &Default::default()).bytes;
+        let back = crate::docx::import::import(&bytes, &crate::docx::import::ImportOptions::default()).unwrap().doc;
+        assert_eq!(Core::new(back.clone()).fields().len(), 2);
+        assert_eq!(merge(&back, &data, 0..1).blocks[0].text.text, "李四李四！");
+        // A copy pasted right beside its original is one more field.
+        let copy = c.block(a).unwrap().clone();
+        c.sel = Selection::caret(Pos::new(b, 0));
+        c.paste_blocks(vec![copy.clone()]);
+        c.sel = Selection::caret(Pos::new(b, 0));
+        c.paste_blocks(vec![copy]);
+        assert_eq!(c.fields().len(), 6);
     }
 
     #[test]

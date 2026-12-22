@@ -83,17 +83,21 @@ fn key(b: &Block) -> String {
     }
     let mut b = b.clone();
     unid(&mut b);
+    each_text_mut(std::slice::from_mut(&mut b), &mut |t| for r in &mut t.runs { if r.marks.field().is_some() { r.marks.ext_mut(|e| e.field_id = None); } });
     format!("{kind}\u{1}{b:?}")
 }
 
 /// Comparable as text: a paragraph-like block without children.
 fn texty(b: &Block) -> bool { b.kind.has_text() && b.children.is_empty() && !matches!(b.kind, BlockKind::Code { .. }) }
 
-struct Ctx { author: String, date: String, next: u64, ins: usize, del: usize, objects: usize }
+/// `used`: revision ids the documents already have (kept revisions keep
+/// theirs), which new ones skip: accepting one must not take another along.
+struct Ctx { author: String, date: String, next: u64, used: std::collections::HashSet<String>, ins: usize, del: usize, objects: usize }
 
 impl Ctx {
     fn mark(&mut self, kind: TrackKind) -> Tracked {
         self.next += 1;
+        while self.used.contains(&self.next.to_string()) { self.next += 1; }
         if kind == TrackKind::Ins { self.ins += 1 } else { self.del += 1 }
         Tracked { kind, id: self.next.to_string(), author: self.author.clone(), date: self.date.clone() }
     }
@@ -175,7 +179,7 @@ fn place_marks(blocks: &mut [Block]) {
 /// Compare `original` with `revised`; changes are attributed to `author`.
 pub fn compare(original: &Document, revised: &Document, author: &str, date: &str) -> Compared {
     let original = &distinct_comments(original, revised);
-    let mut cx = Ctx { author: if author.trim().is_empty() { "Local Author".into() } else { author.trim().into() }, date: date.into(), next: 0, ins: 0, del: 0, objects: 0 };
+    let mut cx = Ctx { author: if author.trim().is_empty() { "Local Author".into() } else { author.trim().into() }, date: date.into(), next: 0, used: crate::editor::core::tracked_ids(original).into_iter().chain(crate::editor::core::tracked_ids(revised)).collect(), ins: 0, del: 0, objects: 0 };
     let (ka, kb): (Vec<String>, Vec<String>) = (original.blocks.iter().map(key).collect(), revised.blocks.iter().map(key).collect());
     let ops = diff(&ka, &kb);
     let mut blocks = vec![];
@@ -269,6 +273,22 @@ mod tests {
 
     fn shown(d: &Document, kind: TrackKind) -> String {
         d.blocks.iter().map(|b| b.text.spans().filter(|(_, m)| m.tracked.as_ref().is_none_or(|t| t.kind != kind)).map(|(r, _)| b.text.text[r].to_string()).collect::<String>()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("|")
+    }
+
+    /// A pending revision the revised document already had keeps its id, and
+    /// no change found here takes the same one.
+    #[test]
+    fn new_revisions_skip_the_ids_already_there() {
+        let pending = |id: &str| { let mut b = Block::text("Kept words."); b.text.update_marks(0..4, |m| m.tracked = Some(Tracked { kind: TrackKind::Ins, id: id.into(), author: "Ann".into(), date: String::new() })); b };
+        let original = Document { blocks: vec![pending("1"), Block::text("The quick brown fox jumps.")], ..Default::default() };
+        let revised = Document { blocks: vec![pending("1"), Block::text("The quick red fox jumps.")], ..Default::default() };
+        let r = compare(&original, &revised, "Bob", "");
+        let ids = |b: &Block| b.text.runs.iter().filter_map(|r| r.marks.tracked.as_ref().map(|t| t.id.clone())).collect::<Vec<_>>();
+        assert_eq!((ids(&r.doc.blocks[0]), ids(&r.doc.blocks[1])), (vec!["1".into()], vec!["2".into(), "3".into()]));
+        // Rejecting the old one leaves the comparison's changes alone.
+        let mut c = Core::new(r.doc);
+        assert!(c.review_by_id(crate::editor::core::ReviewKind::Text, "1", false));
+        assert_eq!((c.doc.blocks[0].text.text.as_str(), ids(&c.doc.blocks[1])), (" words.", vec!["2".into(), "3".into()]));
     }
 
     #[test]

@@ -2,9 +2,13 @@
 
 use std::collections::HashMap;
 
+use crate::expressions::parser::stringify::to_plain_string;
 use crate::expressions::parser::tests::utils::{new_parser, to_english_localized_string};
+use crate::expressions::parser::Node;
 use crate::expressions::types::CellReferenceRC;
 use crate::expressions::utils::{number_to_column, parse_reference_a1};
+use crate::language::get_default_language;
+use crate::locale::get_default_locale;
 use crate::types::{Table, TableColumn, TableStyleInfo};
 
 fn create_test_table(
@@ -52,6 +56,16 @@ fn create_test_table(
     table
 }
 
+// pureoffice: the reference is kept and shown; this is the range behind it.
+fn ranges(t: &Node, cell_reference: &CellReferenceRC) -> String {
+    to_plain_string(
+        t,
+        cell_reference,
+        get_default_locale(),
+        get_default_language(),
+    )
+}
+
 #[test]
 fn simple_table() {
     let worksheets = vec!["Sheet One".to_string(), "Second Sheet".to_string()];
@@ -84,9 +98,10 @@ fn simple_table() {
     };
     let formula = "SUBTOTAL(109, tblIncome[Jan])";
     let t = parser.parse(formula, &cell_reference);
+    assert_eq!(ranges(&t, &cell_reference), "SUBTOTAL(109,$A$2:$A$3)");
     assert_eq!(
         to_english_localized_string(&t, &cell_reference),
-        "SUBTOTAL(109,$A$2:$A$3)"
+        "SUBTOTAL(109,tblIncome[Jan])"
     );
 
     // Cell A3 in 'Second Sheet'
@@ -97,8 +112,9 @@ fn simple_table() {
     };
     let formula = "SUBTOTAL(109, tblIncome[Jan])";
     let t = parser.parse(formula, &cell_reference);
+    assert_eq!(ranges(&t, &cell_reference), "SUBTOTAL(109,'Sheet One'!$A$2:$A$3)");
     assert_eq!(
         to_english_localized_string(&t, &cell_reference),
-        "SUBTOTAL(109,'Sheet One'!$A$2:$A$3)"
+        "SUBTOTAL(109,tblIncome[Jan])"
     );
 }

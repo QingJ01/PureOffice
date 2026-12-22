@@ -520,7 +520,7 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
             for c in 1..=used_cols {
                 let v = m.get_model().get_cell_value_by_index(sheet, r, c).unwrap_or(CellValue::None);
                 let style_index = m.get_model().get_cell_style_index(sheet, r, c).unwrap_or(0);
-                let content = m.get_cell_content(sheet, r, c).unwrap_or_default();
+                let content = w.content_in_ranges(sheet, r, c);
                 if matches!(v, CellValue::None) && style_index == 0 && !content.starts_with('=') {
                     continue;
                 }

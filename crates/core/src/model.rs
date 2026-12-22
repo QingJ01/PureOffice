@@ -129,6 +129,10 @@ pub struct MarkExt {
     /// `PAGEREF b1 \h`, `MERGEFIELD 姓名`, `SEQ 表 \* ARABIC`…).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
+    /// Which field `field` belongs to, so that two in a row with the same
+    /// code («姓名»«姓名») stay two. Absent in documents from before it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_id: Option<u32>,
     /// 索引项 (`XE "主:次"`) marked on this text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
@@ -139,6 +143,10 @@ pub enum Enclose { #[default] Circle, Square, Triangle, Diamond }
 
 impl Marks {
     pub fn ext(&self) -> MarkExt { self.ext.as_deref().cloned().unwrap_or_default() }
+    /// The run is no part of a 域 (typing beside one, its value merged in).
+    pub fn clear_field(&mut self) { self.ext_mut(|e| { e.field = None; e.field_id = None; }); }
+    /// The 域 the run shows: its code and which one it is.
+    pub fn field(&self) -> Option<(&str, Option<u32>)> { self.ext.as_deref().and_then(|e| e.field.as_deref().map(|f| (f, e.field_id))) }
     /// Edit the extension, dropping it again when it ends up empty.
     pub fn ext_mut(&mut self, f: impl FnOnce(&mut MarkExt)) {
         let mut e = self.ext();

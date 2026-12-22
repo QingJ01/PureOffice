@@ -400,7 +400,7 @@ impl<'a> UserModel<'a> {
     }
 
     /// pureoffice: replaces the workbook's tables. See [Model::set_tables].
-    pub fn set_tables(&mut self, tables: HashMap<String, crate::types::Table>) {
+    pub fn set_tables(&mut self, tables: HashMap<String, crate::types::Table>) -> bool {
         self.model.set_tables(tables)
     }
 

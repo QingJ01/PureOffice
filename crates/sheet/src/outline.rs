@@ -426,10 +426,11 @@ impl Workbook {
         Ok((r1, c1, last + 1, c2))
     }
 
-    /// 全部删除: the SUBTOTAL rows in `range` and its row groups go.
+    /// 全部删除: the SUBTOTAL rows in `range` (a formula calling it, not
+    /// `"SUBTOTAL("` as text) and its row groups go.
     pub fn remove_subtotals(&mut self, sheet: u32, range: Rect) -> Result<Rect, String> {
         let (r1, c1, r2, c2) = range;
-        let rows: Vec<i32> = (r1..=r2).filter(|&r| (c1..=c2).any(|c| self.model.get_cell_content(sheet, r, c).is_ok_and(|f| f.starts_with('=') && f.to_uppercase().contains("SUBTOTAL(")))).collect();
+        let rows: Vec<i32> = (r1..=r2).filter(|&r| (c1..=c2).any(|c| self.model.get_cell_content(sheet, r, c).is_ok_and(|f| f.starts_with('=') && calls_subtotal(&f)))).collect();
         let o = self.outline(sheet);
         if rows.is_empty() && !(r1..=r2).any(|r| o.level(true, r) > 0) { return Err("所选区域没有分类汇总 / No subtotals here".into()) }
         for &r in rows.iter().rev() { self.delete_rows_at(sheet, r, 1)?; }
@@ -441,6 +442,24 @@ impl Workbook {
         self.model.evaluate();
         Ok((r1, c1, r2, c2))
     }
+}
+
+/// Whether formula `f` calls SUBTOTAL: the name outside "strings" and
+/// 'sheet names', not the tail of a longer one.
+fn calls_subtotal(f: &str) -> bool {
+    let (b, up) = (f.as_bytes(), f.to_ascii_uppercase());
+    let (mut i, mut quote) = (0, None);
+    while i < b.len() {
+        match (quote, b[i]) {
+            (Some(q), c) if c == q => { if b.get(i + 1) == Some(&q) { i += 1 } else { quote = None } }
+            (Some(_), _) => {}
+            (None, c @ (b'"' | b'\'')) => quote = Some(c),
+            (None, _) if up.as_bytes()[i..].starts_with(b"SUBTOTAL(") && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'.'))) => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -544,6 +563,19 @@ mod tests {
         assert!(!xml.contains("outlineLevel") && !xml.contains("collapsed="), "{xml}");
         assert!(!cleared.compatibility_report(FileKind::Xls).issues.iter().any(|i| i.code == "sheet.outline"));
         assert!(again.compatibility_report(FileKind::Xls).issues.iter().any(|i| i.code == "sheet.outline"));
+    }
+
+    #[test]
+    fn only_real_subtotal_calls_mark_subtotal_rows() {
+        for (f, yes) in [("=SUBTOTAL(9,C2:C4)", true), ("=1+subtotal(3,A:A)", true), ("='SUBTOTAL(x'!A1+SUBTOTAL(9,B2)", true), ("=\"SUBTOTAL(\"", false), ("=\"a\"\"SUBTOTAL(\"", false), ("='SUBTOTAL(x'!A1", false), ("=MYSUBTOTAL(1)", false), ("=\"中文\"&\"文\"", false)] {
+            assert_eq!(calls_subtotal(f), yes, "{f}");
+        }
+        // A row whose formula only spells it in a string stays.
+        let mut wb = sales();
+        wb.model.set_user_input(0, 3, 3, "=\"SUBTOTAL(\"").unwrap();
+        wb.model.evaluate();
+        assert!(wb.remove_subtotals(0, (1, 1, 7, 3)).is_err(), "no subtotals here");
+        assert_eq!(wb.model.get_formatted_cell_value(0, 3, 1).unwrap(), "东");
     }
 
     #[test]

@@ -41,9 +41,14 @@ pub fn explain(value: &str) -> (&'static str, &'static str) {
 }
 
 impl Workbook {
+    /// A cell's content, with the cells `Table1[列]` stands for in its place.
+    pub(crate) fn content_in_ranges(&self, sheet: u32, r: i32, c: i32) -> String {
+        self.model.get_model().get_cell_formula_ranges(sheet, r, c).ok().flatten().unwrap_or_else(|| self.model.get_cell_content(sheet, r, c).unwrap_or_default())
+    }
+
     /// The ranges a cell's formula reads (named ranges resolved), in formula order, without repeats.
     pub fn precedents(&self, sheet: u32, r: i32, c: i32) -> Vec<Source> {
-        let content = self.model.get_cell_content(sheet, r, c).unwrap_or_default();
+        let content = self.content_in_ranges(sheet, r, c);
         let Some(formula) = content.strip_prefix('=') else { return vec![] };
         let mut out = vec![];
         self.sources(sheet, formula, &mut out, 0);

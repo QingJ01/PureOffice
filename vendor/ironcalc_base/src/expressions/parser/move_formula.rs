@@ -121,6 +121,7 @@ fn to_string_moved(
             absolute_column,
             row,
             column,
+            table,
         } => {
             let reference_row = if *absolute_row {
                 *row
@@ -149,6 +150,9 @@ fn to_string_moved(
                 new_column = column + move_context.column_delta;
             } else {
                 // If the reference is not in the area we are moving the reference remains unchanged
+                if let Some(table) = table {
+                    return table.text();
+                }
                 new_row = *row;
                 new_column = *column;
                 if move_context.target_sheet_name != move_context.source_sheet_name
@@ -188,6 +192,7 @@ fn to_string_moved(
             absolute_column2,
             row2,
             column2,
+            table,
         } => {
             let full_row = *absolute_row1 && *absolute_row2 && (*row1 == 1) && (*row2 == LAST_ROW);
             let full_column = *absolute_column1
@@ -241,6 +246,9 @@ fn to_string_moved(
                 new_column2 = column2 + move_context.column_delta;
             } else {
                 // If the reference is not in the area we are moving the context remains unchanged
+                if let Some(table) = table {
+                    return table.text();
+                }
                 new_row1 = *row1;
                 new_column1 = *column1;
                 new_row2 = *row2;

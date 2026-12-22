@@ -692,7 +692,7 @@ impl DocxWriter<'_> {
         let bm = |m: &Marks| crate::editor::fields::bookmark_names(m).map(str::to_string).collect::<Vec<_>>();
         let last_bm: Vec<(String, usize)> = t.spans().enumerate().flat_map(|(i, (_, m))| bm(m).into_iter().map(move |n| (n, i))).fold(vec![], |mut acc, (n, i)| { match acc.iter_mut().find(|(a, _)| *a == n) { Some(e) => e.1 = i, None => acc.push((n, i)) } acc });
         let mut open_bm: Vec<(String, usize)> = vec![];
-        let mut field: Option<String> = None;
+        let mut field: Option<(&str, Option<u32>)> = None;
         // 索引项: an XE field right after the marked text.
         let xe: Vec<(bool, Option<String>)> = t.spans().map(|(r, m)| (!r.is_empty(), m.ext.as_deref().and_then(|e| e.index.clone()))).collect();
         for (i, (range, marks)) in t.spans().enumerate() {
@@ -706,10 +706,10 @@ impl DocxWriter<'_> {
                 write!(out, "<w:bookmarkStart w:id=\"{id}\" w:name=\"{}\"/>", xml_attr(&name)).unwrap();
                 open_bm.push((name, id));
             }
-            let code = marks.ext.as_deref().and_then(|e| e.field.clone());
+            let code = marks.field();
             if code != field {
                 if field.is_some() { out.push_str(FIELD_END); }
-                if let Some(c) = &code { write!(out, "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> {} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>", xml(c)).unwrap(); }
+                if let Some((c, _)) = code { write!(out, "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> {} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>", xml(c)).unwrap(); }
                 field = code;
             }
             let wid = marks.comment.as_ref().and_then(|id| self.comment_ids.get(id)).copied();
@@ -3117,6 +3117,8 @@ mod tests {
         cap.align = crate::model::Align::Center;
         cap.ext_mut(|e| e.style = Some("Caption".into()));
         let mut doc = Document { blocks: vec![Block::new(BlockKind::Heading { level: 1, seq_auto: false }, p0), Block::new(BlockKind::Text, p1), cap], ..Default::default() };
+        // Fields come back numbered in order.
+        crate::editor::fields::number_fields(&mut doc.blocks, 1);
         for _ in 0..2 {
             let bytes = export(&doc, &Default::default()).bytes;
             let parts = unzip(&bytes);
