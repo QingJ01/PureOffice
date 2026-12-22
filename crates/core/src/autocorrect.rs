@@ -3,7 +3,7 @@
 //! as an undo step of its own (`Core::autocorrect`).
 
 use crate::editor::core::{Core, Pos, Selection};
-use crate::model::BlockId;
+use crate::model::{BlockId, TrackKind};
 use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -121,6 +121,26 @@ impl AutoCorrect {
 }
 
 impl Core {
+    /// The fix for what was just typed before the caret. Text 修订 keeps as
+    /// deleted is not read: `teh` corrected to `The` is not the word `tehThe`.
+    pub fn autocorrect_fix(&self, ac: &AutoCorrect) -> Option<Fix> {
+        let head = self.sel.head;
+        if self.sel.anchor != head { return None; }
+        let text = self.text_of(head.block)?;
+        // What is left, and where each piece of it starts here and there.
+        let (mut live, mut pieces) = (String::new(), vec![]);
+        for (r, marks) in text.spans().take_while(|(r, _)| r.start < head.offset) {
+            if marks.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Del) { continue; }
+            pieces.push((live.len(), r.start));
+            live.push_str(text.text.get(r.start..r.end.min(head.offset))?);
+        }
+        let fix = ac.fix(&live)?;
+        let (a, b) = (pieces.iter().rfind(|p| p.0 <= fix.range.start)?, pieces.iter().rfind(|p| p.0 < fix.range.end)?);
+        let range = a.1 + fix.range.start - a.0..b.1 + fix.range.end - b.0;
+        // A word with a deletion inside stays as it was typed.
+        (range.len() == fix.range.len()).then_some(Fix { range, with: fix.with })
+    }
+
     /// Apply `fix` to the text before the caret in `block` as an undo step
     /// of its own (the caret stays after what was typed).
     pub fn autocorrect(&mut self, block: BlockId, fix: &Fix) -> bool {
@@ -133,8 +153,8 @@ impl Core {
         self.pending_marks = pending;
         self.break_coalescing();
         if self.generation == generation { return false; }
-        let len = self.len_of(block);
-        let offset = (caret.offset + fix.with.len()).saturating_sub(fix.range.len()).min(len);
+        // From where the new text ends: with 修订 on the old text may still be before it.
+        let offset = (self.sel.head.offset + caret.offset - fix.range.end).min(self.len_of(block));
         self.sel = Selection::caret(Pos::new(block, offset));
         true
     }
@@ -183,5 +203,54 @@ mod tests {
         assert_eq!(c.sel.head.offset, 4);
         c.undo();
         assert_eq!(c.doc.blocks[0].text.text, "teh ", "undo takes back only the correction");
+    }
+
+    /// 修订 keeps the corrected word as deleted text: typing goes on after
+    /// the correction, and what was deleted is not corrected again.
+    #[test]
+    fn corrections_with_tracked_changes_keep_the_caret_after_what_was_typed() {
+        let start = |text: &str| {
+            let mut c = Core::new(Document { blocks: vec![Block::text(text)], ..Default::default() });
+            c.sel = Selection::caret(Pos::new(c.doc.blocks[0].id, text.len()));
+            c.set_tracking(true, "A");
+            c
+        };
+        let typed = |c: &mut Core, s: &str| for ch in s.chars() {
+            c.insert_text(&ch.to_string());
+            if let Some(f) = c.autocorrect_fix(&AutoCorrect::default()) { let id = c.sel.head.block; assert!(c.autocorrect(id, &f)); }
+        };
+        let live = |c: &Core| { let t = &c.doc.blocks[0].text; t.spans().filter(|(_, m)| m.tracked.as_ref().is_none_or(|t| t.kind != TrackKind::Del)).map(|(r, _)| &t.text[r]).collect::<String>() };
+        let mut c = start("teh");
+        typed(&mut c, " ");
+        assert_eq!((c.doc.blocks[0].text.text.as_str(), c.sel.head.offset), ("tehThe ", 7));
+        typed(&mut c, "cat");
+        assert_eq!((c.doc.blocks[0].text.text.as_str(), c.sel.head.offset), ("tehThe cat", 10));
+        // Back to the end of the corrected word and on: it is `The` now.
+        for _ in 0..4 { c.backspace(); }
+        typed(&mut c, " dog. adn ");
+        assert_eq!((c.doc.blocks[0].text.text.as_str(), live(&c).as_str()), ("tehThe dog. And ", "The dog. And "));
+        // Chinese, a symbol and a dash, begun before 修订 was on.
+        for (text, more, whole, left) in [("再接再", "励，好", "再接再再接再厉，好", "再接再厉，好"), ("见(c", ")！", "见(c©！", "见©！"), ("a--", "b c", "a--—b c", "a—b c")] {
+            let mut c = start(text);
+            typed(&mut c, more);
+            assert_eq!((c.doc.blocks[0].text.text.as_str(), live(&c).as_str(), c.sel.head.offset), (whole, left, whole.len()));
+        }
+        // Deleted text and what is typed after it make no word or symbol together.
+        let mut c = start("x (c");
+        for _ in 0..2 { c.backspace(); }
+        typed(&mut c, ") ");
+        assert_eq!((c.doc.blocks[0].text.text.len(), live(&c).as_str()), ("x (c) ".len(), "x ) "));
+        // Off again, a word with a deletion inside is left alone and keeps it.
+        let mut c = start("tehx");
+        let id = c.doc.blocks[0].id;
+        c.replace_in_block(id, 1..2, "");
+        c.replace_in_block(id, 2..3, "");
+        c.set_tracking(false, "A");
+        c.sel = Selection::caret(Pos::new(id, 4));
+        let before = c.doc.blocks[0].text.clone();
+        assert!(c.autocorrect_fix(&AutoCorrect { table: vec![("tx".into(), "text".into())], capitalize: false, ..Default::default() }).is_none());
+        c.insert_text(" ");
+        assert!(c.autocorrect_fix(&AutoCorrect { table: vec![("tx".into(), "text".into())], capitalize: false, ..Default::default() }).is_none());
+        assert_eq!(c.doc.blocks[0].text.slice(0..4), before);
     }
 }

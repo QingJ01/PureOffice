@@ -35,7 +35,7 @@ impl WriterView {
         if !ac.enabled { return false; }
         let head = self.core.sel.head;
         if self.core.sel.anchor != head || self.core.is_code(head.block) || head.block == crate::editor::core::TITLE { return false; }
-        let Some(fix) = self.core.text_of(head.block).and_then(|t| t.text.get(..head.offset)).and_then(|before| ac.fix(before)) else { return false };
+        let Some(fix) = self.core.autocorrect_fix(&ac) else { return false };
         self.core.autocorrect(head.block, &fix)
     }
 
@@ -98,6 +98,13 @@ mod tests {
         // Undo takes back the last correction only.
         v.core.undo();
         assert_eq!(v.core.doc.blocks[0].text.text, "teh the cat. It is © 2026 — ok 新文挡");
+        // With 修订 on, a word from before stays as deleted text; typing goes on after the new one.
+        v.core.insert_text(" teh");
+        v.core.set_tracking(true, "Ada");
+        typed(v, " cat", window, cx);
+        let text = &v.core.doc.blocks[0].text.text;
+        assert!(text.ends_with(" tehthe cat"), "{text}");
+        assert_eq!(v.core.sel.head.offset, text.len());
         let ribbon: Vec<_> = super::super::ribbon::ribbon().commands().iter().map(|c| c.id).collect();
         assert!(ribbon.contains(&"rb-autocorrect"));
         super::set_settings(pureoffice_core::autocorrect::AutoCorrect { enabled: false, ..Default::default() });

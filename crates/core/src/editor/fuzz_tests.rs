@@ -124,9 +124,10 @@ fn step(c: &mut Core, rng: &mut Rng) -> String {
             let b = any(rng);
             c.sel = Selection::caret(Pos::new(b, c.len_of(b)));
             c.insert_text(rng.pick(&["teh ", "(c)", "a--b", "再接再励", "end. it "]));
-            let head = c.sel.head;
-            let fix = c.text_of(head.block).and_then(|t| t.text.get(..head.offset)).and_then(|s| crate::autocorrect::AutoCorrect::default().fix(s));
-            if let Some(f) = fix { c.autocorrect(head.block, &f); }
+            let (head, tail) = (c.sel.head, c.len_of(c.sel.head.block) - c.sel.head.offset);
+            if let Some(f) = c.autocorrect_fix(&crate::autocorrect::AutoCorrect::default()) && c.autocorrect(head.block, &f) {
+                assert_eq!(c.len_of(head.block) - c.sel.head.offset, tail, "the caret stays after what was typed");
+            }
             "autocorrect".into()
         }
         46 => {
