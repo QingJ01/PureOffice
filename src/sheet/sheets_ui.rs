@@ -66,6 +66,12 @@ pub(crate) fn fit_rows(wb: &Workbook, sheet: u32, rows: (i32, i32), cols: (i32, 
 impl SheetView {
     // ---- 行高 / 列宽 ----
 
+    /// A protected sheet may forbid 设置行格式 / 设置列格式: every route to a
+    /// size (the 格式 menu included) asks here.
+    fn refuse_size(&mut self, rows: bool, cx: &mut Context<Self>) -> bool {
+        self.refuse(if rows { super::protect_ui::Guard::FormatRows } else { super::protect_ui::Guard::FormatCols }, cx)
+    }
+
     fn size_spans(&self) -> ((i32, i32), (i32, i32)) {
         let (r1, c1, r2, c2) = self.wb.selection();
         let (ur, uc) = self.wb.used(self.sheet());
@@ -74,7 +80,7 @@ impl SheetView {
 
     /// 行高… / 列宽…, seeded with the active row's (column's) size.
     pub fn open_size(&mut self, rows: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dlg.is_some() { return }
+        if self.dlg.is_some() || self.refuse_size(rows, cx) { return }
         self.commit(cx);
         let (r, c) = self.cursor();
         let sheet = self.sheet();
@@ -100,6 +106,7 @@ impl SheetView {
             cx.notify();
             return;
         };
+        if self.refuse_size(rows, cx) { return }
         let sheet = self.sheet();
         let ((r1, r2), (c1, c2)) = self.size_spans();
         let result = if rows { self.wb.model.set_rows_height(sheet, r1, r2, v * calc::ROW_HEIGHT_FACTOR) } else { self.wb.model.set_columns_width(sheet, c1, c2, v * calc::COLUMN_WIDTH_FACTOR) };
@@ -109,6 +116,7 @@ impl SheetView {
 
     /// 最适合的列宽 / 行高 for the selection.
     pub fn autofit(&mut self, rows: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.refuse_size(rows, cx) { return }
         self.commit(cx);
         let sheet = self.sheet();
         let ((r1, r2), (c1, c2)) = self.size_spans();

@@ -261,6 +261,17 @@ mod tests {
         view.update(cx, |v, _| assert_eq!(cell(v, 2, 1), "new"));
         // The Ribbon greys formatting out.
         view.update(cx, |v, _| { let r = super::super::ribbon::ribbon(); let bold = r.commands().into_iter().find(|c| c.id == "sh-b").unwrap(); assert!(!(bold.enabled.unwrap())(v)); });
+        // So are 格式 › 行高 / 列宽 / 最适合的…, which are menu items, not guarded commands.
+        cx.update(|window, app| view.update(app, |v, cx| {
+            let width = v.wb.model.get_column_width(0, 1).unwrap();
+            v.open_size(true, window, cx);
+            assert!(v.dlg.is_none() && v.note.is_some());
+            v.open_size(false, window, cx);
+            assert!(v.dlg.is_none());
+            v.autofit(false, window, cx);
+            assert_eq!(v.wb.model.get_column_width(0, 1).unwrap(), width);
+            v.note = None;
+        }));
         // Wrong password keeps it protected; the right one lifts it.
         cx.update(|window, app| view.update(app, |v, cx| v.toggle_protection(false, window, cx)));
         cx.update(|window, app| window.draw(app).clear());

@@ -278,18 +278,20 @@ impl Workbook {
                 for l in g.lines.iter_mut() { if rows { l.cell.0 = mv(l.cell.0) } else { l.cell.1 = mv(l.cell.1) } }
                 g.lines.retain(|l| l.cell.0 > 0 && l.cell.1 > 0);
             }
-            for l in g.lines.iter_mut() {
-                let Some((sh, rng)) = l.data.rsplit_once('!') else { continue };
+            g.lines.retain_mut(|l| {
+                let Some((sh, rng)) = l.data.rsplit_once('!') else { return true };
                 let from = pos(&sh.trim_matches('\'').replace("''", "'"));
-                if from.is_none() || from != me { continue }
-                let Some((r1, c1, r2, c2)) = crate::autofilter::ref_range(&rng.replace('$', "")) else { continue };
+                if from.is_none() || from != me { return true }
+                let Some((r1, c1, r2, c2)) = crate::autofilter::ref_range(&rng.replace('$', "")) else { return true };
                 let (a, b) = if rows { (r1, r2) } else { (c1, c2) };
                 // Ends that fall into deleted cells clamp to what remains.
                 let (na, nb) = (if mv(a) < 0 { at } else { mv(a) }, if mv(b) < 0 { at - 1 } else { mv(b) });
-                if nb < na { continue }
+                // The whole source deleted: the sparkline goes, rather than plot what moved in.
+                if nb < na { return false }
                 let (r1, c1, r2, c2) = if rows { (na, c1, nb, c2) } else { (r1, na, r2, nb) };
                 l.data = format!("{sh}!{}{r1}:{}{r2}", column_name(c1), column_name(c2));
-            }
+                true
+            });
         }
         self.x.sparklines.retain(|g| !g.lines.is_empty());
     }
@@ -400,5 +402,18 @@ mod tests {
         wb.model.delete_rows(0, 2, 1).unwrap();
         wb.x_adjust(0, true, 2, 1, false);
         assert_eq!(wb.x.sparklines[0].lines.iter().map(|l| (l.cell, l.data.as_str())).collect::<Vec<_>>(), [((2, 5), "Sheet1!A2:D2")]);
+    }
+
+    #[test]
+    fn a_sparkline_whose_whole_source_is_deleted_goes() {
+        let mut wb = book();
+        wb.model.new_sheet().unwrap();
+        // On Sheet2: one from Sheet1!A1:D1, one from Sheet1!A2:H2.
+        wb.add_sparklines(1, SparkKind::Line, (0, (1, 1, 1, 4)), (1, 1, 1, 1)).unwrap();
+        wb.add_sparklines(1, SparkKind::Line, (0, (2, 1, 2, 8)), (2, 1, 2, 1)).unwrap();
+        wb.model.delete_columns(0, 1, 4).unwrap();
+        wb.x_adjust(0, false, 1, 4, false);
+        let lines: Vec<_> = wb.x.sparklines.iter().flat_map(|g| g.lines.iter().map(|l| (l.cell, l.data.clone()))).collect();
+        assert_eq!(lines, [((2, 1), "Sheet1!A2:D2".to_string())], "the one with nothing left goes; the other keeps what remains");
     }
 }

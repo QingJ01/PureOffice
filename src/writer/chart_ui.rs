@@ -12,21 +12,49 @@ use pureoffice_opc::chart::{Chart, ChartKind, Series, SeriesPlot};
 pub fn kinds() -> impl Iterator<Item = (ChartKind, &'static str, &'static str)> { ChartKind::ALL.into_iter().map(|k| { let (zh, en) = k.label(); (k, zh, en) }) }
 
 /// The data sheet as text: a header row (`类别`, series names) then one row
-/// per category; cells split by tabs (pasted from a sheet) or commas.
+/// per category; cells split by tabs (pasted from a sheet) or commas, a
+/// cell holding either (or a quote) written in quotes as CSV does.
 pub fn data_text(c: &Chart) -> String {
-    let mut out = std::iter::once(crate::settings::tr("类别", "Category").to_string()).chain(c.series.iter().map(|s| s.name.clone())).collect::<Vec<_>>().join(",");
+    let row = |cells: Vec<String>| cells.iter().map(|s| quote_cell(s)).collect::<Vec<_>>().join(",");
+    let mut out = row(std::iter::once(crate::settings::tr("类别", "Category").to_string()).chain(c.series.iter().map(|s| s.name.clone())).collect());
     for (i, cat) in c.categories.iter().enumerate() {
         out.push('\n');
-        out.push_str(&std::iter::once(cat.clone()).chain(c.series.iter().map(|s| s.values.get(i).copied().flatten().map(|v| v.to_string()).unwrap_or_default())).collect::<Vec<_>>().join(","));
+        out.push_str(&row(std::iter::once(cat.clone()).chain(c.series.iter().map(|s| s.values.get(i).copied().flatten().map(|v| v.to_string()).unwrap_or_default())).collect()));
     }
     out
+}
+
+fn quote_cell(s: &str) -> String {
+    if s.contains([',', '"', '\t']) || s.trim() != s { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
+}
+
+/// One line's cells: split by tabs when one stands outside quotes, else by
+/// commas; a quoted cell keeps its separators and `""` is a quote.
+fn split_cells(line: &str) -> Vec<String> {
+    let mut quoted = false;
+    let tabs = line.chars().any(|c| { if c == '"' { quoted = !quoted; } c == '\t' && !quoted });
+    let sep = if tabs { '\t' } else { ',' };
+    let (mut cells, mut cell, mut quoted, mut was_quoted) = (vec![], String::new(), false, false);
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => { chars.next(); cell.push('"'); }
+            '"' if quoted => quoted = false,
+            '"' if cell.trim().is_empty() && !was_quoted => { cell.clear(); quoted = true; was_quoted = true; }
+            c if c == sep && !quoted => { cells.push(if was_quoted { std::mem::take(&mut cell) } else { cell.trim().to_string() }); cell.clear(); was_quoted = false; }
+            c if was_quoted && !quoted && c.is_whitespace() => {}
+            c => cell.push(c),
+        }
+    }
+    cells.push(if was_quoted { cell } else { cell.trim().to_string() });
+    cells
 }
 
 /// Parse [`data_text`] back onto `base` (keeps its kind, colors, formulas
 /// and combo plots by series position). `line_series` (1-based) picks the
 /// combo series drawn as lines.
 pub fn parse_data(base: &Chart, text: &str, line_series: &str) -> Result<Chart, &'static str> {
-    let rows: Vec<Vec<String>> = text.lines().filter(|l| !l.trim().is_empty()).map(|l| l.split(if l.contains('\t') { '\t' } else { ',' }).map(|c| c.trim().to_string()).collect()).collect();
+    let rows: Vec<Vec<String>> = text.lines().filter(|l| !l.trim().is_empty()).map(split_cells).collect();
     let Some((head, body)) = rows.split_first() else { return Err(crate::settings::tr("请填写图表数据", "Enter the chart data")) };
     if head.len() < 2 { return Err(crate::settings::tr("至少需要一个系列", "At least one series is needed")); }
     let mut chart = base.clone();
@@ -125,6 +153,15 @@ mod tests {
         assert!(parse_data(&c, "类别,A\nx,abc", "").is_err());
         let pie = ChartBlock::sample(ChartKind::Pie).chart;
         assert!(parse_data(&pie, "类别,A,B\nx,1,2", "").is_err(), "a pie keeps one series");
+        // Labels holding commas, tabs or quotes come back as they were.
+        let mut odd = c.clone();
+        odd.categories[0] = "2024,2025".into();
+        odd.categories[1] = "a\tb".into();
+        odd.series[0].name = "Sales \"Q1\"".into();
+        let text = data_text(&odd);
+        assert_eq!(parse_data(&odd, &text, "").unwrap(), odd, "{text}");
+        let pasted = parse_data(&c, "类别\tA\tB\n\"x,y\"\t1\t2", "").unwrap();
+        assert_eq!(pasted.categories[0], "x,y");
     }
 
     #[gpui::test]

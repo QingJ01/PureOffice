@@ -83,6 +83,70 @@ pub struct TablePaint {
 }
 
 fn flag(v: Option<&str>) -> bool { v.is_some_and(|v| v == "1" || v == "true") }
+/// `f` with each absolute range on `sheet` over exactly rows `rows`, inside
+/// columns `cols`, moved to rows `to` (`own` is the formula's own sheet).
+fn follow_ranges(f: &str, own: &str, sheet: &str, cols: (i32, i32), rows: (i32, i32), to: (i32, i32)) -> Option<String> {
+    let (mut out, mut i, mut quoted, mut changed) = (String::with_capacity(f.len()), 0, false, false);
+    while let Some(ch) = f[i..].chars().next() {
+        if ch == '"' { quoted = !quoted }
+        if !quoted && ch == '$' && let Some((len, (r1, c1, r2, c2))) = abs_range(&f[i..]) {
+            let on = sheet_before(&f[..i]).unwrap_or_else(|| own.to_string());
+            if on == sheet && (r1, r2) == rows && c1 >= cols.0 && c2 <= cols.1 {
+                out += &format!("${}${}:${}${}", column_name(c1), to.0, column_name(c2), to.1);
+                (i, changed) = (i + len, true);
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
+/// `$B$2:$C$9` at the start of `s`: its length and (r1, c1, r2, c2).
+fn abs_range(s: &str) -> Option<(usize, Rect)> {
+    let b = s.as_bytes();
+    let cell = |i: &mut usize| -> Option<(i32, i32)> {
+        if b.get(*i) != Some(&b'$') { return None }
+        let start = *i + 1;
+        *i = start;
+        while b.get(*i).is_some_and(u8::is_ascii_uppercase) { *i += 1 }
+        let col = b[start..*i].iter().try_fold(0i32, |n, c| n.checked_mul(26)?.checked_add((c - b'A' + 1) as i32)).filter(|c| *c > 0)?;
+        if b.get(*i) != Some(&b'$') { return None }
+        let start = *i + 1;
+        *i = start;
+        while b.get(*i).is_some_and(u8::is_ascii_digit) { *i += 1 }
+        Some((s[start..*i].parse().ok()?, col))
+    };
+    let mut i = 0;
+    let (r1, c1) = cell(&mut i)?;
+    if b.get(i) != Some(&b':') { return None }
+    i += 1;
+    let (r2, c2) = cell(&mut i)?;
+    // Part of a longer name or reference: not this range.
+    if b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$' || *c == b':') { return None }
+    Some((i, (r1, c1, r2, c2)))
+}
+
+/// The sheet a reference names just before it (`Name!`, `'Na''me'!`).
+fn sheet_before(head: &str) -> Option<String> {
+    let head = head.strip_suffix('!')?;
+    if let Some(q) = head.strip_suffix('\'') {
+        let mut name = vec![];
+        let mut chars = q.chars().rev().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\'' { name.push(c); continue }
+            if chars.peek() != Some(&'\'') { return Some(name.into_iter().rev().collect()) }
+            chars.next();
+            name.push('\'');
+        }
+        None
+    } else {
+        let name: Vec<char> = head.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.').collect();
+        (!name.is_empty()).then(|| name.into_iter().rev().collect())
+    }
+}
+
 fn span_ref((r1, c1, r2, c2): Rect) -> String { format!("{}{r1}:{}{r2}", column_name(c1), column_name(c2)) }
 
 /// Attributes not in `known`, as ` k="v"` text.
@@ -377,13 +441,15 @@ impl Workbook {
         if range.0 != t.range.0 || range.2 <= range.0 || range.3 < range.1 { return Err("标题行必须保持不变，且至少有一行数据 / Keep the header row and at least one data row".into()) }
         if self.x.tables.iter().enumerate().any(|(j, o)| j != i && o.sheet == t.sheet && overlaps(o.range, range)) { return Err("表不能与其他表重叠 / Tables can't overlap".into()) }
         let mut t = t.clone();
+        let old = t.clone();
         let old_c1 = t.range.1;
         t.range = range;
         if old_c1 != range.1 { t.columns.clear(); }
         let fr = t.filter_range();
         if let Some(f) = &mut t.filter { f.range = fr; if old_c1 != range.1 { f.cols.clear(); } }
         self.sync_names(&mut t);
-        self.x.tables[i] = t;
+        self.x.tables[i] = t.clone();
+        self.follow_table_rows(&old, &t);
         self.sync_calc_tables(&[]);
         Ok(())
     }
@@ -419,7 +485,9 @@ impl Workbook {
     /// it makes it grow, like the spreadsheet apps' auto-expansion.
     /// Also refreshes IronCalc's copy, since a header cell may have changed.
     pub fn grow_table_for(&mut self, sheet: u32, r: i32, c: i32) -> bool {
+        let before = if self.x.tables.is_empty() { vec![] } else { self.x.tables.clone() };
         let grew = self.grow_table(sheet, r, c);
+        if grew { for (old, new) in before.iter().zip(self.x.tables.clone()) { if old.name == new.name { self.follow_table_rows(old, &new); } } }
         if !self.x.tables.is_empty() { self.sync_calc_tables(&[]); }
         grew
     }
@@ -479,6 +547,27 @@ impl Workbook {
         let mine: Vec<usize> = self.x.tables.iter().enumerate().filter(|(_, t)| t.sheet == name && t.header).map(|(i, _)| i).collect();
         for i in mine { let mut t = self.x.tables[i].clone(); self.sync_names(&mut t); self.x.tables[i] = t; }
         if !gone.is_empty() || self.x.tables.iter().any(|t| t.sheet == name) { self.sync_calc_tables(&gone); }
+    }
+
+    /// Formulas read a table's columns as `Table1[金额]` parsed: an absolute
+    /// range over exactly its data rows (IronCalc keeps the range, not the
+    /// name). When the table grows or shrinks those ranges follow it, so a
+    /// total takes in the added records.
+    fn follow_table_rows(&mut self, old: &Table, new: &Table) {
+        let ((oa, ob), (na, nb)) = (old.data_rows(), new.data_rows());
+        // Columns that moved (another first column) have no mapping.
+        if old.sheet != new.sheet || old.range.1 != new.range.1 || (oa, ob) == (na, nb) || ob < oa || nb < na { return }
+        let names = self.sheet_names();
+        let mut edits = vec![];
+        for (si, ws) in self.model.get_model().workbook.worksheets.iter().enumerate() {
+            let Some(own) = names.get(si) else { continue };
+            for (r, c, cell) in ws.sheet_data.cells() {
+                if !matches!(*cell, calc::types::Cell::CellFormula { .. }) { continue }
+                let Ok(f) = self.model.get_cell_content(si as u32, r, c) else { continue };
+                if let Some(g) = follow_ranges(&f, own, &new.sheet, (old.range.1, old.range.3), (oa, ob), (na, nb)) { edits.push((si as u32, r, c, g)); }
+            }
+        }
+        for (s, r, c, f) in edits { let _ = self.model.set_user_input(s, r, c, &f); }
     }
 
     /// How a table cell paints under its style, if it sits in a table.
@@ -602,11 +691,17 @@ mod tests {
         let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "Column").unwrap();
         let sum = |wb: &mut Workbook, r: i32| { wb.model.set_user_input(0, r, 6, "=SUM(Table1[金额])").unwrap(); wb.model.evaluate(); wb.model.get_formatted_cell_value(0, r, 6).unwrap() };
         assert_eq!(sum(&mut wb, 1), "35");
-        // Typing below grows it; a formula typed afterwards sees the new row.
+        // One on another sheet, and a plain relative range that is no table's.
+        wb.model.new_sheet().unwrap();
+        wb.model.set_user_input(1, 1, 1, "=SUM(Table1[金额])").unwrap();
+        wb.model.set_user_input(0, 9, 6, "=SUM(C2:C4)").unwrap();
+        // Typing below grows it; formulas already there and typed afterwards see the new row.
         wb.model.set_user_input(0, 5, 1, "北").unwrap();
         wb.model.set_user_input(0, 5, 3, "7").unwrap();
         assert!(wb.grow_table_for(0, 5, 3));
         assert_eq!(sum(&mut wb, 2), "42");
+        let shown = |wb: &Workbook, s: u32, r: i32, c: i32| wb.model.get_formatted_cell_value(s, r, c).unwrap();
+        assert_eq!((shown(&wb, 0, 1, 6), shown(&wb, 1, 1, 1), shown(&wb, 0, 9, 6)), ("42".into(), "42".into(), "35".into()));
         // A renamed header renames the column for new formulas.
         wb.model.set_user_input(0, 1, 3, "Amount").unwrap();
         wb.grow_table_for(0, 1, 3);
@@ -616,6 +711,9 @@ mod tests {
         // Undo keeps IronCalc's copy in step with the model's.
         let mut h = WorkbookHistory::new(&wb);
         wb.resize_table(i, (1, 1, 3, 3)).unwrap();
+        // 调整表格大小 shrinks the totals with it.
+        wb.model.evaluate();
+        assert_eq!(wb.model.get_cell_content(0, 1, 6).unwrap(), "=SUM($C$2:$C$3)");
         h.record(&wb);
         h.undo(&mut wb).unwrap();
         assert_eq!(wb.model.get_tables()["Table1"].reference, "A1:C5");
