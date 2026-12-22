@@ -237,6 +237,23 @@ fn stringify_table_ref(
     }
 }
 
+/// pureoffice: the ends of a range once the `count` rows or columns from `at`
+/// are deleted. One that goes moves to the nearest cell left, as in Excel; when
+/// the whole range goes both stay, to be written as `#REF!`.
+fn kept_ends(first: i32, last: i32, at: i32, count: i32) -> (i32, i32) {
+    // The cells of a shared formula can have them the other way around.
+    if first > last {
+        let (last, first) = kept_ends(last, first, at, count);
+        return (first, last);
+    }
+    let gone = at..at + count;
+    match (gone.contains(&first), gone.contains(&last)) {
+        (true, false) => (gone.end, last),
+        (false, true) => (first, at - 1),
+        _ => (first, last),
+    }
+}
+
 /// pureoffice: like [`to_localized_string`], with the ranges of structured
 /// references instead of the references.
 pub fn to_plain_string(
@@ -634,14 +651,47 @@ fn stringify(
                 && *absolute_column2
                 && (*column1 == 1)
                 && (*column2 == LAST_COLUMN);
+            let (mut row1, mut row2) = (*row1, *row2);
+            let (mut column1, mut column2) = (*column1, *column2);
+            if let Some(context) = context {
+                // An end that is not absolute is relative to the formula's cell.
+                let keep = |ends: (&mut i32, &mut i32), base: (i32, i32), at: i32, count: i32| {
+                    let (first, last) =
+                        kept_ends(*ends.0 + base.0, *ends.1 + base.1, at, count);
+                    (*ends.0, *ends.1) = (first - base.0, last - base.1);
+                };
+                let base = |absolute: bool, cell: i32| if absolute { 0 } else { cell };
+                match displace_data {
+                    DisplaceData::Row { sheet, row, delta }
+                        if sheet == sheet_index && *delta < 0 && !full_row =>
+                    {
+                        let cell = context.row;
+                        let base = (base(*absolute_row1, cell), base(*absolute_row2, cell));
+                        keep((&mut row1, &mut row2), base, *row, -delta);
+                    }
+                    DisplaceData::Column {
+                        sheet,
+                        column,
+                        delta,
+                    } if sheet == sheet_index && *delta < 0 && !full_column => {
+                        let cell = context.column;
+                        let base = (
+                            base(*absolute_column1, cell),
+                            base(*absolute_column2, cell),
+                        );
+                        keep((&mut column1, &mut column2), base, *column, -delta);
+                    }
+                    _ => {}
+                }
+            }
             let s1 = stringify_reference(
                 context,
                 displace_data,
                 &Reference {
                     sheet_name,
                     sheet_index: *sheet_index,
-                    row: *row1,
-                    column: *column1,
+                    row: row1,
+                    column: column1,
                     absolute_row: *absolute_row1,
                     absolute_column: *absolute_column1,
                 },
@@ -654,8 +704,8 @@ fn stringify(
                 &Reference {
                     sheet_name: &None,
                     sheet_index: *sheet_index,
-                    row: *row2,
-                    column: *column2,
+                    row: row2,
+                    column: column2,
                     absolute_row: *absolute_row2,
                     absolute_column: *absolute_column2,
                 },
@@ -665,38 +715,6 @@ fn stringify(
             let Some(table) = table else {
                 return format!("{s1}:{s2}");
             };
-            // The rows of a table that are left are still the table's: unlike
-            // a plain range, it does not lose the end that was deleted.
-            let (mut first, mut last) = (*row1, *row2);
-            let (mut s1, mut s2) = (s1, s2);
-            if let DisplaceData::Row { sheet, row, delta } = displace_data {
-                let gone = *row..row - delta;
-                if sheet == sheet_index && gone.contains(&first) != gone.contains(&last) {
-                    if gone.contains(&first) {
-                        first = gone.end;
-                    } else {
-                        last = row - 1;
-                    }
-                    let end = |sheet_name, row, column| {
-                        stringify_reference(
-                            context,
-                            displace_data,
-                            &Reference {
-                                sheet_name,
-                                sheet_index: *sheet_index,
-                                row,
-                                column,
-                                absolute_row: true,
-                                absolute_column: true,
-                            },
-                            false,
-                            false,
-                        )
-                    };
-                    s1 = end(sheet_name, first, *column1);
-                    s2 = end(&None, last, *column2);
-                }
-            }
             let deleted = s1 == "#REF!" || s2 == "#REF!";
             let range = format!("{s1}:{s2}");
             let moved = !matches!(displace_data, DisplaceData::None) && {

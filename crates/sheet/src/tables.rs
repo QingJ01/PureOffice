@@ -591,18 +591,7 @@ impl Workbook {
     pub(crate) fn empty_tables(&mut self, sheet: u32, (a, b): (i32, i32), tables: &[usize]) -> Result<(), String> {
         let area = |(r1, c1, r2, c2): Rect| calc::expressions::types::Area { sheet, row: r1, column: c1, width: c2 - c1 + 1, height: r2 - r1 + 1 };
         let name = self.sheet_name(sheet).ok_or("no sheet")?;
-        let mut keep = BTreeSet::new();
-        for &i in tables {
-            let t = self.x.tables[i].clone();
-            let (d1, d2) = t.data_rows();
-            keep.insert(d1);
-            // Totals written over the data rows go over the one left.
-            for c in (t.range.1..=t.range.3).filter(|_| t.totals && t.range.2 > b) {
-                let v = self.raw_input(sheet, t.range.2, c);
-                let f = swap_rows(&v, &t.sheet, (t.range.1, t.range.3), (d1, d2), (d1, d1));
-                if f != v { self.model.set_user_input(sheet, t.range.2, c, &f)?; }
-            }
-        }
+        let keep: BTreeSet<i32> = tables.iter().map(|&i| self.x.tables[i].data_rows().0).collect();
         // The rows kept lose their comments, data tables and sparklines too.
         let folded = self.outline(sheet).folds(true);
         for &r in &keep {
@@ -1109,6 +1098,37 @@ mod tests {
         wb.delete_rows_at(0, 4, 1).unwrap();
         let t = &wb.x.tables[i];
         assert_eq!((t.range, t.totals, t.columns[2].totals_fn.as_deref()), ((1, 1, 4, 3), true, Some("sum")));
+    }
+
+    /// Formulas over the records go on over those left, whichever are deleted.
+    #[test]
+    fn totals_and_sums_follow_when_the_first_or_last_record_goes() {
+        let read = |wb: &Workbook, r: i32, c: i32| (wb.model.get_cell_content(0, r, c).unwrap(), wb.number_at(0, r, c));
+        for (at, n, end, sum) in [(4, 1, 3, 30.0), (2, 1, 3, 25.0), (3, 2, 2, 10.0), (2, 2, 2, 5.0), (3, 1, 3, 15.0)] {
+            let mut wb = data();
+            let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "列").unwrap();
+            wb.set_table_flag(i, TableFlag::Totals, true, "汇总").unwrap();
+            for (c, f) in [(6, "=SUM(C2:C4)"), (7, "=SUM(Table1[金额])"), (8, "=COUNTA(Table1[#Data])")] { wb.model.set_user_input(0, 1, c, f).unwrap(); }
+            wb.delete_rows_at(0, at, n).unwrap();
+            let file = Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "tables").unwrap();
+            for wb in [&wb, &file] {
+                assert_eq!(read(wb, end + 1, 3), (format!("=SUBTOTAL(109,C2:C{end})"), Some(sum)), "{at} {n}");
+                assert_eq!(read(wb, 1, 6), (format!("=SUM(C2:C{end})"), Some(sum)));
+                assert_eq!(read(wb, 1, 7), ("=SUM(Table1[金额])".into(), Some(sum)));
+                assert_eq!(read(wb, 1, 8).1, Some(3.0 * (end - 1) as f64));
+            }
+        }
+        // The first and the last column.
+        for (at, left) in [(1, ["产品", "金额"]), (3, ["地区", "产品"])] {
+            let mut wb = data();
+            wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "列").unwrap();
+            for (c, f) in [(6, "=COUNTA(A2:C4)"), (7, "=COUNTA(Table1[#Data])"), (8, "=COUNTA(Table1[[地区]:[金额]])")] { wb.model.set_user_input(0, 1, c, f).unwrap(); }
+            wb.model.delete_columns(0, at, 1).unwrap();
+            wb.x_adjust(0, false, at, 1, false);
+            assert_eq!(wb.x.tables[0].columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), left);
+            assert_eq!([5, 6, 7].map(|c| read(&wb, 1, c).1), [Some(6.0); 3]);
+            assert_eq!([5, 6, 7].map(|c| read(&wb, 1, c).0), ["=COUNTA(A2:B4)", "=COUNTA(Table1[#Data])", "=COUNTA($A$2:$B$4)"]);
+        }
     }
 
     /// Deleting every record leaves a blank one: a table of only a header isn't one.

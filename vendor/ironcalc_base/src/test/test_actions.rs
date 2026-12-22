@@ -195,9 +195,75 @@ fn test_delete_columns() {
     // A long as the borders of the range are not included that's ok.
     assert_eq!(model._get_formula("A2"), *"=SUM(C4:K4)");
 
-    // FIXME: In Excel this would be (lower limit won't change)
-    // assert_eq!(model._get_formula("A3"), *"=SUM(E4:K4)");
-    assert_eq!(model._get_formula("A3"), *"=SUM(#REF!:K4)");
+    // pureoffice: the end that was deleted moves to the first column left.
+    assert_eq!(model._get_formula("A3"), *"=SUM(D4:K4)");
+}
+
+// pureoffice: a range loses the cells deleted at its ends, not the ends.
+#[test]
+fn test_delete_the_ends_of_a_range() {
+    let setup = |formulas: &[&str]| {
+        let mut model = new_empty_model();
+        model.new_sheet();
+        // B2:E5 holds 1..=16.
+        for i in 0..16 {
+            model
+                .set_user_input(0, 2 + i / 4, 2 + i % 4, (i + 1).to_string())
+                .unwrap();
+        }
+        for (i, f) in formulas.iter().enumerate() {
+            for sheet in [0, 1] {
+                let f = if sheet == 0 { f.to_string() } else { f.replace('(', "(Sheet1!") };
+                model.set_user_input(sheet, 20 + i as i32, 10, f).unwrap();
+            }
+        }
+        model
+    };
+    let check = |model: &mut Model, row: i32, column: i32, expected: &[(&str, &str)]| {
+        model.evaluate();
+        for (i, (formula, value)) in expected.iter().enumerate() {
+            for (sheet, row, column) in [(0, row, column), (1, 20, 10)] {
+                let row = row + i as i32;
+                let want = if sheet == 0 || formula.contains("#REF!") {
+                    formula.to_string()
+                } else {
+                    formula.replace('(', "(Sheet1!")
+                };
+                assert_eq!(model.get_cell_formula(sheet, row, column).unwrap().unwrap(), want);
+                assert_eq!(model.get_formatted_cell_value(sheet, row, column).unwrap(), *value, "{want}");
+            }
+        }
+    };
+    let ranges = ["=SUM(B2:B5)", "=SUM($B$2:C$5)", "=SUM(B3:E4)", "=SUM(B:B)", "=SUM(3:4)"];
+    // Rows: the first one, the last one, both of the inner range, more than the range.
+    let mut model = setup(&ranges);
+    model.delete_rows(0, 2, 1).unwrap();
+    check(&mut model, 19, 10, &[("=SUM(B2:B4)", "27"), ("=SUM($B$2:C$4)", "57"), ("=SUM(B2:E3)", "68"), ("=SUM(B:B)", "27"), ("=SUM(2:3)", "68")]);
+    let mut model = setup(&ranges);
+    model.delete_rows(0, 5, 1).unwrap();
+    check(&mut model, 19, 10, &[("=SUM(B2:B4)", "15"), ("=SUM($B$2:C$4)", "33"), ("=SUM(B3:E4)", "68"), ("=SUM(B:B)", "15"), ("=SUM(3:4)", "68")]);
+    let mut model = setup(&ranges);
+    model.delete_rows(0, 1, 3).unwrap();
+    check(&mut model, 17, 10, &[("=SUM(B1:B2)", "22"), ("=SUM($B$1:C$2)", "46"), ("=SUM(B1:E1)", "42"), ("=SUM(B:B)", "22"), ("=SUM(1:1)", "42")]);
+    let mut model = setup(&ranges);
+    model.delete_rows(0, 4, 9).unwrap();
+    check(&mut model, 11, 10, &[("=SUM(B2:B3)", "6"), ("=SUM($B$2:C$3)", "14"), ("=SUM(B3:E3)", "26"), ("=SUM(B:B)", "6"), ("=SUM(3:3)", "26")]);
+    // Columns.
+    let ranges = ["=SUM(B2:E2)", "=SUM($B2:C$5)", "=SUM(B:C)", "=SUM(2:2)"];
+    let mut model = setup(&ranges);
+    model.delete_columns(0, 1, 2).unwrap();
+    check(&mut model, 20, 8, &[("=SUM(A2:C2)", "9"), ("=SUM($A2:A$5)", "32"), ("=SUM(A:A)", "32"), ("=SUM(2:2)", "9")]);
+    let mut model = setup(&ranges);
+    model.delete_columns(0, 3, 4).unwrap();
+    check(&mut model, 20, 6, &[("=SUM(B2:B2)", "1"), ("=SUM($B2:B$5)", "28"), ("=SUM(B:B)", "28"), ("=SUM(2:2)", "1")]);
+    // All of it: there is nothing left to refer to.
+    let mut model = setup(&["=SUM(B2:B5)"]);
+    model.delete_rows(0, 2, 4).unwrap();
+    assert_eq!(model.get_cell_formula(0, 16, 10).unwrap().unwrap(), "=SUM(#REF!:#REF!)");
+    // Rows of another sheet don't matter.
+    let mut model = setup(&["=SUM(B2:B5)"]);
+    model.delete_rows(1, 2, 1).unwrap();
+    assert_eq!(model.get_cell_formula(0, 20, 10).unwrap().unwrap(), "=SUM(B2:B5)");
 }
 
 #[test]
