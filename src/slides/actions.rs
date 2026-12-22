@@ -110,7 +110,8 @@ impl SlidesView {
     }
     fn show_jump(&mut self,j:usize,cx:&mut Context<Self>) {self.clear_object_build();self.show_anim=None;self.show=Some(j);self.begin_transition(cx);cx.notify();}
 
-    /// The slide change of a 放映 step, after 缩放定位 and 自定义放映 have their say.
+    /// The slide change of a 放映 step (a key, a click, an action button), after
+    /// 缩放定位, 自定义放映 and 循环放映 have their say.
     pub(super) fn ext_step(&mut self,i:usize,key:&str,step:Step)->Step {
         if key=="escape" {return step;}
         let forward=matches!(key,"right"|"down"|"space"|"enter"|"pagedown");
@@ -123,7 +124,8 @@ impl SlidesView {
             let next=match key {"home"=>Some(0),"end"=>Some(list.len()-1),_ if forward=>(p+1<list.len()).then_some(p+1).or(looping.then_some(0)),_=>Some(p.saturating_sub(1))};
             return match next {Some(n)=> {*pos=n;Step::Slide(list[n])},None=>Step::Exit};
         }
-        step
+        // 循环放映: past the last slide comes the first again; only Escape ends it.
+        if step==Step::Exit&&looping {Step::Slide(self.first_visible(0))} else {step}
     }
     pub(super) fn clear_ext_show(&mut self) {self.ext.actions.playing=None;self.ext.actions.zoom_return=None;}
 
@@ -307,7 +309,17 @@ mod tests {
             v.play_custom_show(0,w,cx);v.navigate_show("right",w,cx);v.navigate_show("right",w,cx);assert_eq!(v.show,Some(3),"a looping show starts over");
             v.navigate_show("right",w,cx);assert_eq!(v.show,Some(1));
             v.navigate_show("escape",w,cx);assert_eq!(v.show,None);
+            // So does the whole deck, by an action button as by a key; hidden slides stay out.
+            v.pres.slides[0].hidden=true;v.pres.slides[4].hidden=true;
+            v.start_show(3,w,cx);v.run_action(&Action::Next,w,cx);assert_eq!(v.show,Some(1),"Next on the last slide starts over");
+            v.run_action(&Action::Last,w,cx);assert_eq!(v.show,Some(3));
+            v.navigate_show("right",w,cx);assert_eq!(v.show,Some(1));
+            v.run_action(&Action::End,w,cx);assert_eq!(v.show,None,"结束放映 still ends it");
+            v.play_custom_show(0,w,cx);v.run_action(&Action::Next,w,cx);v.run_action(&Action::Next,w,cx);assert_eq!(v.show,Some(3),"a custom show starts over from its own first slide");
+            v.navigate_show("escape",w,cx);
             v.pres.set_loop_show(false);
+            v.start_show(3,w,cx);v.run_action(&Action::Next,w,cx);assert_eq!(v.show,None,"without looping the show ends");
+            v.pres.slides[0].hidden=false;v.pres.slides[4].hidden=false;
         });
         // A click on the object in the show runs its action.
         view.update_in(cx,|v,w,cx|v.start_show(0,w,cx));

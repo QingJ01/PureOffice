@@ -9,16 +9,44 @@ use super::core::{Core, EditKind, Pos, Selection, TrackEditError};
 use crate::model::*;
 use std::ops::Range;
 
-/// A field's kind and argument: `("REF", "b1")` for `REF b1 \h`.
+/// A field's kind and argument: `("REF", "b1")` for `REF b1 \h`. A quoted
+/// argument is taken as it stands, every space included.
 pub fn field_parts(code: &str) -> (String, String) {
-    let mut it = code.split_whitespace();
-    let kind = it.next().unwrap_or_default().to_uppercase();
-    let rest: Vec<&str> = it.collect();
-    let arg = if rest.first().is_some_and(|a| a.starts_with('"')) {
-        let joined = rest.join(" ");
-        joined.trim_start_matches('"').split('"').next().unwrap_or_default().to_string()
-    } else { rest.first().copied().unwrap_or_default().to_string() };
-    (kind, arg)
+    let code = code.trim_start();
+    let (kind, rest) = code.split_at(code.find(char::is_whitespace).unwrap_or(code.len()));
+    let rest = rest.trim_start();
+    let arg = match rest.strip_prefix('"') { Some(q) => unquote(q), None => rest.split_whitespace().next().unwrap_or_default().to_string() };
+    (kind.to_uppercase(), arg)
+}
+
+/// The text up to the closing quote; `\"` and `\\` are the characters themselves.
+fn unquote(q: &str) -> String {
+    let mut out = String::new();
+    let mut it = q.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => break,
+            '\\' if matches!(it.peek(), Some('"' | '\\')) => out.extend(it.next()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `text` as a quoted field argument ([`field_parts`] reads it back).
+pub fn quote_arg(text: &str) -> String { format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")) }
+
+/// A field code as a file has it (split over runs, padded with spaces) on one
+/// line: whitespace becomes single spaces, except inside quotes.
+pub fn tidy_code(code: &str) -> String {
+    let (mut out, mut quoted, mut escaped) = (String::new(), false, false);
+    for c in code.trim().chars() {
+        if !quoted && c.is_whitespace() { if !out.ends_with(' ') { out.push(' '); } escaped = false; continue; }
+        if c == '"' && !escaped { quoted = !quoted; }
+        escaped = c == '\\' && !escaped;
+        out.push(c);
+    }
+    out
 }
 
 /// Bookmark names as Word takes them: a letter (or `_` for hidden ones)
@@ -370,6 +398,20 @@ mod tests {
         assert_eq!(c.text_of(b).unwrap().text, "参见新标题，第3页");
         assert_eq!(c.fields().len(), 2);
         assert_eq!(field_parts("MERGEFIELD \"客户 姓名\" \\* MERGEFORMAT"), ("MERGEFIELD".into(), "客户 姓名".into()));
+    }
+
+    #[test]
+    fn quoted_arguments_keep_their_spaces_quotes_and_backslashes() {
+        for (code, kind, arg) in [
+            ("MERGEFIELD \"Customer  Name\" \\* MERGEFORMAT", "MERGEFIELD", "Customer  Name"),
+            ("  mergefield   \" a\tb \"  ", "MERGEFIELD", " a\tb "),
+            ("REF  b1   \\h", "REF", "b1"), ("SEQ 图", "SEQ", "图"), ("PAGE", "PAGE", ""), ("", "", ""), ("XE \"未闭合  引号", "XE", "未闭合  引号"),
+        ] { assert_eq!(field_parts(code), (kind.to_string(), arg.to_string()), "{code}"); }
+        for arg in ["Customer  Name", "他说\"好\"", "C:\\表", "末尾\\", "\\\"", "a \\\\ b"] {
+            let code = format!("XE {} \\h", quote_arg(arg));
+            assert_eq!(field_parts(&code).1, arg, "{code}");
+            assert_eq!(tidy_code(&format!("\n  XE   {}\t\\h ", quote_arg(arg))), code);
+        }
     }
 
     #[test]

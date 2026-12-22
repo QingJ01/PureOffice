@@ -169,7 +169,7 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         user_bookmarks: Default::default(),
         table_styles: vec![],
         index_lines: crate::index::build(crate::index::entries(doc).into_iter().map(|(e, ..)| (e, 0))),
-        custom_styles: doc.styles.iter().filter(|s| crate::editor::styles::builtin_level(&s.id).is_none()).map(|s| s.id.clone()).collect(),
+        custom_styles: doc.styles.iter().filter(|s| crate::editor::styles::builtin_level(&s.id).is_none()).map(|s| (s.id.clone(), crate::editor::styles::heading_level(&doc.styles, &s.id))).collect(),
     };
     let body = w.document(doc);
     // Footnote/endnote parts exist iff the body referenced any; their rels
@@ -234,8 +234,9 @@ struct Num {
 }
 
 struct DocxWriter<'a> {
-    /// Custom 样式 ids written to styles.xml (paragraphs reference them).
-    custom_styles: Vec<String>,
+    /// Custom 样式 written to styles.xml (paragraphs reference them): the id
+    /// and, for one built on 标题 n, its heading level.
+    custom_styles: Vec<(String, Option<u8>)>,
     /// 书签 written so far (a name goes out once; ids after the _Toc ones).
     user_bookmarks: rustc_hash::FxHashSet<String>,
     /// Built-in 表格样式 the body uses (their definitions go to styles.xml).
@@ -589,15 +590,24 @@ impl DocxWriter<'_> {
         s
     }
 
+    /// The custom 样式 of `b` among those written, with its heading level.
+    fn custom_style(&self, b: &Block) -> Option<&(String, Option<u8>)> {
+        let id = b.ext.as_deref()?.style.as_deref()?;
+        self.custom_styles.iter().find(|(s, _)| s == id)
+    }
+
     /// pPr children in schema order: pStyle, numPr, shd, ind, jc.
     fn ppr(&mut self, b: &Block, style: Option<&str>, ilvl: usize, num: Option<u32>) -> String {
         let mut p = String::from("<w:pPr>");
         let ext = b.ext.as_deref();
         // A custom 样式 when the kind brings no style of its own.
-        let custom = ext.and_then(|e| e.style.as_deref()).filter(|id| style.is_none() && (*id == "Caption" || self.custom_styles.iter().any(|s| s == id)));
+        let custom = ext.and_then(|e| e.style.as_deref()).filter(|id| style.is_none() && (*id == "Caption" || self.custom_style(b).is_some()));
         if let Some(s) = style.or(custom) {
             write!(p, "<w:pStyle w:val=\"{}\"/>", xml_attr(s)).unwrap();
         }
+        // A paragraph moved off its style's heading level says so itself (9 = 正文).
+        let level = if let BlockKind::Heading { level, .. } = b.kind { Some(level.clamp(1, 9)) } else { None };
+        let outline = custom.and_then(|_| self.custom_style(b)).filter(|s| s.1 != level).map(|_| level.map_or(9, |l| l - 1));
         if let Some(num_id) = num {
             write!(p, "<w:numPr><w:ilvl w:val=\"{ilvl}\"/><w:numId w:val=\"{num_id}\"/></w:numPr>").unwrap();
         }
@@ -657,6 +667,7 @@ impl DocxWriter<'_> {
             }
             p.push_str("/>");
         }
+        if let Some(l) = outline { write!(p, "<w:outlineLvl w:val=\"{l}\"/>").unwrap(); }
         if let Some(change) = &b.paragraph_format_revision {
             let m = &change.metadata;
             write!(p, "<w:pPrChange w:id=\"{}\" w:author=\"{}\" w:date=\"{}\">", xml_attr(&m.id), xml_attr(&m.author), xml_attr(&iso_date(&m.date).unwrap_or_else(|| m.date.clone()))).unwrap();
@@ -965,7 +976,10 @@ impl DocxWriter<'_> {
                         numbered.append(&text);
                         text = numbered;
                     }
-                    let ppr = self.ppr(b, Some(HEADING[level as usize - 1]), depth, None);
+                    // A custom 样式 built on a heading stands for it; one made for
+                    // body text would lose the heading's look in Word.
+                    let own = self.custom_style(b).is_some_and(|s| s.1.is_some());
+                    let ppr = self.ppr(b, (!own).then_some(HEADING[level as usize - 1]), depth, None);
                     out.push_str(&self.para(&text, &ppr, Some(bookmark)));
                     out.push_str(&self.blocks(&b.children, depth));
                 }
@@ -3167,6 +3181,75 @@ mod tests {
         // DocxXML keeps them too.
         let back = crate::docxml::parse(&crate::docxml::serialize(&doc)).unwrap();
         assert_eq!((back.styles, back.blocks[0].ext.clone()), (doc.styles.clone(), doc.blocks[0].ext.clone()));
+    }
+
+    /// A custom 样式 基于 标题 n stays on its headings: same style, same level,
+    /// twice over, and editing the style after reopening reaches them. A
+    /// paragraph moved off that level (or a heading in a body-text style)
+    /// keeps its own.
+    #[test]
+    fn custom_heading_styles_round_trip() {
+        use crate::{editor::core::Core, model::StyleDef};
+        let style = |id: &str, name: &str, base: &str| StyleDef { id: id.into(), name: name.into(), based_on: Some(base.into()), ..Default::default() };
+        let mut c = Core::new(Document { blocks: ["章", "节", "小节", "四级", "降级", "转正文", "正文样式", "普通标题"].iter().map(|t| Block::text(t)).collect(), ..Default::default() });
+        let ids: Vec<_> = c.doc.blocks.iter().map(|b| b.id).collect();
+        let chapter = StyleDef { size: Some(26.), color: Some(0x1F4E79), ..style("Style1", "章标题", "Heading1") };
+        for d in [chapter.clone(), style("Style2", "节标题", "Style1"), style("Style3", "小节标题", "Heading3"), style("Style4", "标题 4", "Heading3"), StyleDef { size: Some(14.), ..style("Style5", "要点", "Normal") }] { assert!(c.define_style(d)); }
+        for (i, id) in ["Style1", "Style2", "Style3", "Style4", "Style1", "Style1", "Style5", "Heading2"].iter().enumerate() { assert!(c.apply_style(&ids[i..=i], id)); }
+        c.turn_into(&ids[4..5], BlockKind::Heading { level: 2, seq_auto: false });
+        c.turn_into(&ids[5..6], BlockKind::Text);
+        c.turn_into(&ids[6..7], BlockKind::Heading { level: 1, seq_auto: false });
+        let look = |d: &Document| d.blocks.iter().map(|b| (if let BlockKind::Heading { level, .. } = b.kind { level } else { 0 }, b.ext().style)).collect::<Vec<_>>();
+        let own = |id: &str| Some(id.to_string());
+        let want = vec![(1, own("Style1")), (1, own("Style2")), (3, own("Style3")), (3, own("Style4")), (2, own("Style1")), (0, own("Style1")), (1, None), (2, None)];
+        let mut doc = c.doc.clone();
+        for _ in 0..2 {
+            let bytes = export(&doc, &Default::default()).bytes;
+            let parts = unzip(&bytes);
+            check_xml(&parts);
+            let body = &parts["word/document.xml"];
+            // Only what the style doesn't say is written on the paragraph.
+            assert_eq!(body.matches("<w:pStyle w:val=\"Style1\"/>").count(), 3, "{body}");
+            assert_eq!(body.matches("<w:outlineLvl").count(), 3, "{body}");
+            assert!(body.contains("<w:outlineLvl w:val=\"9\"/>") && body.contains("<w:pStyle w:val=\"Heading1\"/>"), "{body}");
+            let out = import(&bytes, &ImportOptions::default()).unwrap().doc;
+            assert_eq!((look(&out), &out.styles), (want.clone(), &c.doc.styles));
+            doc = out;
+        }
+        let xml = crate::docxml::parse(&crate::docxml::serialize(&doc)).unwrap();
+        assert_eq!(look(&xml), want);
+        let mut c = Core::new(doc);
+        assert!(c.define_style(StyleDef { size: Some(30.), ..chapter }));
+        assert_eq!([0, 1, 4, 7].map(|i| c.doc.blocks[i].text.spans().next().unwrap().1.size), [Some(30.), Some(30.), Some(30.), None]);
+    }
+
+    /// Custom styles in a Chinese Word's file, whose 标题 n are called `1`, `2`:
+    /// the level comes through 基于, the nearest `w:outlineLvl` wins (9 = body
+    /// text), and all of it survives our own save.
+    #[test]
+    fn custom_heading_styles_of_other_files_keep_their_level() {
+        let style = |id: &str, name: &str, base: &str, ppr: &str| format!("<w:style w:type=\"paragraph\" w:customStyle=\"1\" w:styleId=\"{id}\"><w:name w:val=\"{name}\"/><w:basedOn w:val=\"{base}\"/><w:pPr>{ppr}</w:pPr></w:style>");
+        let styles = format!("<w:styles xmlns:w=\"x\"><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"a\"><w:name w:val=\"Normal\"/></w:style>\
+            <w:style w:type=\"paragraph\" w:styleId=\"1\"><w:name w:val=\"heading 1\"/><w:basedOn w:val=\"a\"/><w:pPr><w:outlineLvl w:val=\"0\"/></w:pPr></w:style>\
+            <w:style w:type=\"paragraph\" w:styleId=\"5\"><w:name w:val=\"heading 5\"/><w:basedOn w:val=\"a\"/><w:pPr><w:outlineLvl w:val=\"4\"/></w:pPr></w:style>{}{}{}{}{}</w:styles>",
+            style("a0", "章", "1", ""), style("a1", "五级", "5", ""), style("a2", "附录", "a0", "<w:outlineLvl w:val=\"2\"/>"), style("a3", "目录题", "1", "<w:outlineLvl w:val=\"9\"/>"), style("a4", "正文缩进", "a", ""));
+        let p = |style: &str, ppr: &str| format!("<w:p><w:pPr><w:pStyle w:val=\"{style}\"/>{ppr}</w:pPr><w:r><w:t>{style}</w:t></w:r></w:p>");
+        let main = format!("<w:document xmlns:w=\"x\"><w:body>{}{}{}{}{}{}{}</w:body></w:document>", p("a0", ""), p("a1", ""), p("a2", ""), p("a3", ""), p("a4", ""), p("a4", "<w:outlineLvl w:val=\"1\"/>"), p("a0", "<w:outlineLvl w:val=\"9\"/>"));
+        let doc = import(&mk_docx(&[("word/styles.xml", &styles), ("word/document.xml", &main)]), &ImportOptions::default()).unwrap().doc;
+        let look = |d: &Document| d.blocks.iter().map(|b| (if let BlockKind::Heading { level, .. } = b.kind { level } else { 0 }, b.ext().style.unwrap_or_default())).collect::<Vec<_>>();
+        let want = [(1, "a0"), (5, "a1"), (3, "a2"), (0, "a3"), (0, "a4"), (2, "a4"), (0, "a0")].map(|(l, s)| (l, s.to_string()));
+        assert_eq!(look(&doc), want);
+        assert_eq!(doc.styles.iter().map(|s| s.based_on.as_deref().unwrap()).collect::<Vec<_>>(), ["Heading1", "Heading5", "a0", "Heading1", "Normal"]);
+        let again = import(&export(&doc, &Default::default()).bytes, &ImportOptions::default()).unwrap().doc;
+        // A heading in a body-text style is saved as the plain 标题 2.
+        let mut saved = want.clone();
+        saved[5].1.clear();
+        assert_eq!(look(&again), saved);
+        // 应用样式 gives the same level.
+        let mut c = crate::editor::core::Core::new(Document { blocks: vec![Block::text("x")], styles: again.styles, ..Default::default() });
+        let id = c.doc.blocks[0].id;
+        assert!(c.apply_style(&[id], "a1"));
+        assert_eq!(c.block(id).unwrap().kind, BlockKind::Heading { level: 5, seq_auto: false });
     }
 
     /// 表格样式: `w:tblStyle` + `w:tblLook` with the style's definition in

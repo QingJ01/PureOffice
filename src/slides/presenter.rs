@@ -120,9 +120,7 @@ impl SlidesView {
         self.presenter=false;self.show_started=None;self.show_anim=None;self.show_window=None;self.ink=Default::default();self.advance_token=self.advance_token.wrapping_add(1);self.ext.player=None;self.clear_ext_show();
     }
     pub(super) fn navigate_show(&mut self,key:&str,window:&mut Window,cx:&mut Context<Self>) -> bool {
-        let Some(i)=self.show else {return false};let hidden:Vec<bool>=self.pres.slides.iter().map(|s|s.hidden).collect();let Some(mut step)=visible_navigation(key,i,&hidden) else {return false};
-        // 循环放映: past the last slide comes the first again; only Escape ends it.
-        if step==Step::Exit&&key!="escape"&&self.pres.loop_show() {step=Step::Slide(self.first_visible(0));}
+        let Some(i)=self.show else {return false};let hidden:Vec<bool>=self.pres.slides.iter().map(|s|s.hidden).collect();let Some(step)=visible_navigation(key,i,&hidden) else {return false};
         let backward=matches!(key,"left"|"up"|"pageup"|"backspace");
         let animations=&self.pres.slides[i].animations;
         match build_navigation(key,self.animation.build,animations.builds(),self.build_elapsed(),animations.build_duration(self.animation.build)) {
@@ -130,7 +128,7 @@ impl SlidesView {
             BuildStep::Finish(build)=> {self.show_anim=None;self.start_object_build(build,true,cx);return true;},
             BuildStep::Slide=>{}
         }
-        // 缩放定位 returns and 自定义放映 order.
+        // 缩放定位 returns, 自定义放映 order and 循环放映.
         let step=self.ext_step(i,key,step);
         match step {Step::Slide(next)=> {self.show=Some(next);self.begin_transition(cx);if backward&&next!=i||key=="end" {self.start_object_build(self.pres.slides[next].animations.builds(),true,cx);}},Step::Exit=>self.end_show(window,cx)}
         cx.notify();true

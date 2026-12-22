@@ -43,7 +43,7 @@ pub fn xe_entry(instr: &str) -> Option<String> {
     (kind == "XE" && !arg.trim().is_empty()).then(|| arg.trim().to_string())
 }
 
-pub fn xe_instr(entry: &str) -> String { format!("XE \"{}\"", entry.replace('"', "")) }
+pub fn xe_instr(entry: &str) -> String { format!("XE {}", crate::editor::fields::quote_arg(entry)) }
 
 fn index_of(m: &Marks) -> Option<&str> { m.ext.as_deref().and_then(|e| e.index.as_deref()) }
 
@@ -192,6 +192,7 @@ mod tests {
         assert_eq!(parse_instr(&instr(3)), Some(3));
         assert_eq!(columns(&index_xml(2)), 2);
         assert_eq!(xe_entry("XE \"北京:海淀\""), Some("北京:海淀".into()));
+        for e in ["北京:海淀", "\"引号\"  条目", "路径\\"] { assert_eq!(xe_entry(&xe_instr(e)), Some(e.into())); }
     }
 
     #[test]

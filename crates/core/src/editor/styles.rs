@@ -22,6 +22,24 @@ pub fn builtin_level(id: &str) -> Option<u8> {
     match id { "Normal" => Some(0), "Heading1" => Some(1), "Heading2" => Some(2), "Heading3" => Some(3), _ => None }
 }
 
+/// `Heading 3` / `标题 3` (a style's id or name) → 3.
+pub fn named_level(s: &str) -> Option<u8> {
+    let s = s.to_lowercase();
+    s.strip_prefix("heading").or_else(|| s.strip_prefix("标题")).and_then(|s| s.trim().parse::<u8>().ok()).map(|l| l.clamp(1, 9))
+}
+
+/// The heading level a DOCX reader takes from a custom style: called 标题 n
+/// itself, or 基于 one that is; None for a style of body text.
+pub fn heading_level(styles: &[StyleDef], id: &str) -> Option<u8> {
+    let mut cur = id.to_string();
+    for _ in 0..=16 {
+        let def = styles.iter().find(|s| s.id == cur);
+        if let Some(l) = named_level(&cur).or_else(|| named_level(&def?.name)) { return Some(l); }
+        cur = def?.based_on.clone()?;
+    }
+    None
+}
+
 fn align_of(v: &str) -> Align { match v { "center" => Align::Center, "right" => Align::Right, "both" | "justify" => Align::Justify, _ => Align::Left } }
 
 /// Merge `top` over `base` (Some wins).
@@ -188,7 +206,7 @@ impl Core {
         let level = builtin_level(id).or_else(|| {
             // A custom style based on 标题 n makes a heading of that level.
             let mut cur = def.based_on.clone();
-            for _ in 0..16 { let c = cur.take()?; if let Some(l) = builtin_level(&c) { return Some(l); } cur = self.style_def(&c)?.based_on; }
+            for _ in 0..16 { let c = cur.take()?; if let Some(l) = builtin_level(&c).or_else(|| named_level(&c)) { return Some(l); } cur = self.style_def(&c)?.based_on; }
             None
         }).unwrap_or(0);
         let targets: Vec<BlockId> = ids.iter().copied().filter(|b| self.block(*b).is_some_and(|b| matches!(b.kind, BlockKind::Text | BlockKind::Heading { .. }))).collect();

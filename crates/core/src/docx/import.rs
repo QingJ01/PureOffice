@@ -3,6 +3,7 @@
 //! shape as `docxml`, and maps pStyle/numbering/tables/drawings/fields back
 //! onto the block model.
 
+use crate::editor::styles::named_level;
 use crate::model::*;
 use crate::page::{HeaderFooter, Margins, MAX_PAGE_TWIPS, PageSetup, Paper, mm_to_px, px_to_mm, twips_to_px};
 use anyhow::Result;
@@ -2536,6 +2537,8 @@ struct StyleInfo {
     /// The style's own list: (numId, ilvl).
     num: Option<(u32, u32)>,
     based_on: Option<String>,
+    /// The style's own `w:outlineLvl` (heading level - 1; 9 = body text).
+    outline: Option<u8>,
     default: bool,
     line_spacing: Option<crate::model::Paragraph>,
     indent: Option<El>,
@@ -2559,10 +2562,10 @@ fn styles(xml: &str) -> FxHashMap<String, StyleInfo> {
         });
         let line_spacing = s.el("w:pPr").filter(|p| p.el("w:spacing").and_then(|s| s.attr("w:line")).is_some()).map(|p| parse_paragraph_properties(p).2);
         let table_paragraph_properties = (s.attr("w:type") == Some("table")).then(|| s.el("w:pPr").into_iter().chain(s.els("w:tblStylePr").filter_map(|p| p.el("w:pPr"))).any(|p| p.children.iter().any(|node| node.el().is_some())));
-        out.insert(id.to_string(), StyleInfo { name, num, based_on: s.el("w:basedOn").map(|e| e.val().to_owned()).filter(|id| root.els("w:style").any(|parent| parent.attr("w:styleId") == Some(id.as_str()) && parent.attr("w:type").unwrap_or("paragraph") == s.attr("w:type").unwrap_or("paragraph"))), default: s.attr("w:type") == Some("paragraph") && matches!(s.attr("w:default"), Some("1" | "true")), line_spacing, indent: s.el("w:pPr").and_then(|p| p.el("w:ind")).cloned(), table_paragraph_properties, table_default: s.attr("w:type") == Some("table") && matches!(s.attr("w:default"), Some("1" | "true")) });
+        out.insert(id.to_string(), StyleInfo { name, num, based_on: s.el("w:basedOn").map(|e| e.val().to_owned()).filter(|id| root.els("w:style").any(|parent| parent.attr("w:styleId") == Some(id.as_str()) && parent.attr("w:type").unwrap_or("paragraph") == s.attr("w:type").unwrap_or("paragraph"))), outline: s.el("w:pPr").and_then(|p| p.el("w:outlineLvl")).and_then(|e| e.val().parse().ok()), default: s.attr("w:type") == Some("paragraph") && matches!(s.attr("w:default"), Some("1" | "true")), line_spacing, indent: s.el("w:pPr").and_then(|p| p.el("w:ind")).cloned(), table_paragraph_properties, table_default: s.attr("w:type") == Some("table") && matches!(s.attr("w:default"), Some("1" | "true")) });
     }
     if let Some(ppr) = root.el("w:docDefaults").and_then(|d| d.el("w:pPrDefault")).and_then(|d| d.el("w:pPr")) {
-        out.insert(String::new(), StyleInfo { name: String::new(), num: None, based_on: None, default: false, line_spacing: Some(parse_paragraph_properties(ppr).2), indent: ppr.el("w:ind").cloned(), table_paragraph_properties: None, table_default: false });
+        out.insert(String::new(), StyleInfo { name: String::new(), num: None, based_on: None, outline: None, default: false, line_spacing: Some(parse_paragraph_properties(ppr).2), indent: ppr.el("w:ind").cloned(), table_paragraph_properties: None, table_default: false });
     }
     out
 }
@@ -2939,7 +2942,14 @@ fn tab_stops(t: &El) -> Vec<crate::model::TabStop> {
 fn custom_styles(xml: &str) -> Vec<crate::model::StyleDef> {
     let Ok(dom) = parse_dom(xml) else { return vec![] };
     let Some(root) = dom.iter().find_map(Node::el) else { return vec![] };
-    root.els("w:style").filter(|s| s.attr("w:type").unwrap_or("paragraph") == "paragraph" && matches!(s.attr("w:customStyle"), Some("1" | "true"))).filter_map(|s| {
+    let custom = |s: &El| matches!(s.attr("w:customStyle"), Some("1" | "true"));
+    // Word's built-ins go by their names (a Chinese Word gives them the ids
+    // `1`, `2`, `a`…); ours are Heading1–9 and Normal.
+    let parent = |id: &str| {
+        let name = root.els("w:style").find(|p| p.attr("w:styleId") == Some(id) && !custom(p)).and_then(|p| p.el("w:name")).map(|n| n.val()).unwrap_or_default();
+        match named_level(name) { Some(l) => format!("Heading{l}"), None if name.eq_ignore_ascii_case("normal") => "Normal".into(), None => id.to_string() }
+    };
+    root.els("w:style").filter(|s| s.attr("w:type").unwrap_or("paragraph") == "paragraph" && custom(s)).filter_map(|s| {
         let id = s.attr("w:styleId")?.to_string();
         let ppr = s.el("w:pPr");
         let rpr = s.el("w:rPr");
@@ -2949,7 +2959,7 @@ fn custom_styles(xml: &str) -> Vec<crate::model::StyleDef> {
         let flag = |name: &str| rpr.and_then(|r| r.el(name)).map(|e| !matches!(e.attr("w:val"), Some("0" | "false" | "off")));
         Some(crate::model::StyleDef {
             name: s.el("w:name").map(|n| n.val().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| id.clone()),
-            based_on: s.el("w:basedOn").map(|b| b.val().to_string()),
+            based_on: s.el("w:basedOn").map(|b| parent(b.val())),
             font: rpr.and_then(|r| r.el("w:rFonts")).and_then(|f| f.attr("w:eastAsia").or(f.attr("w:ascii"))).map(str::to_string),
             size: rpr.and_then(|r| r.el("w:sz")).and_then(|e| e.val().parse::<f32>().ok()).map(|v| v / 2.),
             color: rpr.and_then(|r| r.el("w:color")).and_then(|e| u32::from_str_radix(e.val(), 16).ok()),
@@ -3068,6 +3078,19 @@ impl Imp<'_> {
             id = current.based_on.clone();
         }
         self.styles.get("").is_some_and(inherits)
+    }
+
+    /// The heading level (1–9) a style gives: 标题 n itself or, for a style
+    /// 基于 one, that heading's unless a nearer `w:outlineLvl` says otherwise.
+    fn style_level(&self, id: &str) -> Option<u8> {
+        let (mut id, mut outline) = (id.to_string(), None);
+        for _ in 0..self.styles.len() {
+            let style = self.styles.get(&id)?;
+            if let Some(l) = named_level(&id).or_else(|| named_level(&style.name)) { return outline.map_or(Some(l), |o: u8| (o < 9).then_some(o + 1)); }
+            outline = outline.or(style.outline);
+            id = style.based_on.clone()?;
+        }
+        None
     }
 
     fn inherited_line_spacing(&self, style: Option<&str>) -> Option<crate::model::Paragraph> {
@@ -4279,11 +4302,6 @@ fn classify(imp: &Imp, p: &Para) -> K {
     let style = p.style.as_deref().unwrap_or_default();
     let name = imp.styles.get(style).map(|s| s.name.clone()).unwrap_or_default();
     let id = style.to_lowercase();
-    let level_of = |s: &str| {
-        s.strip_prefix("heading")
-            .or_else(|| s.strip_prefix("标题"))
-            .and_then(|s| s.trim().parse::<u8>().ok())
-    };
     if id == "title" || name == "title" {
         return K::Title;
     }
@@ -4293,8 +4311,12 @@ fn classify(imp: &Imp, p: &Para) -> K {
     if p.num.is_some() {
         return K::List;
     }
-    if let Some(l) = level_of(&id).or_else(|| level_of(&name)) {
-        return K::Heading(l.clamp(1, 9));
+    // The paragraph's own `w:outlineLvl` (9 = body text), then its style's;
+    // Word's 标题 n stays the level it is called.
+    let level = p.outline.map_or_else(|| imp.style_level(style), |o| (o < 9).then_some(o + 1));
+    let custom = imp.custom_styles.iter().any(|s| s.id == style);
+    if let Some(l) = if custom { level } else { named_level(&id).or_else(|| named_level(&name)) } {
+        return K::Heading(l);
     }
     if id == "code" || name == "code" {
         return K::Code;
@@ -4305,8 +4327,8 @@ fn classify(imp: &Imp, p: &Para) -> K {
     if id == "caption" || name == "caption" || name == "题注" {
         return K::Caption;
     }
-    if let Some(l) = p.outline {
-        return K::Heading(l.saturating_add(1).clamp(1, 9));
+    if let Some(l) = level {
+        return K::Heading(l);
     }
     if p.divider && p.text.text.trim().is_empty() {
         return K::Divider;
@@ -4568,7 +4590,7 @@ fn field_scan(p: &El) -> (String, i32) {
 /// The result runs `out[from..]` show field `instr` (a placeholder when
 /// Word kept no result).
 fn mark_field(out: &mut Vec<Seg>, from: usize, instr: &str, link: Option<&str>) {
-    let code = instr.split_whitespace().collect::<Vec<_>>().join(" ");
+    let code = crate::editor::fields::tidy_code(instr);
     let from = from.min(out.len());
     if !out[from..].iter().any(|s| matches!(s, Seg::T(t, _) if !t.is_empty())) {
         let (kind, arg) = crate::editor::fields::field_parts(&code);

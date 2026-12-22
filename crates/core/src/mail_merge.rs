@@ -3,7 +3,7 @@
 //! 预览结果 rewrites their results (`Core::update_fields`), 合并到新文档
 //! builds one copy per record with the fields turned into plain text.
 
-use crate::editor::fields::field_parts;
+use crate::editor::fields::{field_parts, quote_arg};
 use crate::model::*;
 
 /// The records: the first row names the columns.
@@ -40,9 +40,12 @@ impl MergeData {
         MergeData::from_csv(&text)
     }
 
-    /// A record's value for a field name (case-insensitive, like Word).
+    /// A record's value for a field name (case-insensitive, like Word). A
+    /// column whose name differs only in its spaces is the last resort: files
+    /// written before fields kept them have one space where the header has two.
     pub fn value(&self, record: usize, name: &str) -> Option<&str> {
-        let col = self.headers.iter().position(|h| h == name).or_else(|| self.headers.iter().position(|h| h.eq_ignore_ascii_case(name)))?;
+        let col = self.headers.iter().position(|h| h == name).or_else(|| self.headers.iter().position(|h| h.eq_ignore_ascii_case(name)))
+            .or_else(|| self.headers.iter().position(|h| h.split_whitespace().map(str::to_lowercase).eq(name.split_whitespace().map(str::to_lowercase))))?;
         self.rows.get(record)?.get(col).map(String::as_str)
     }
 }
@@ -73,7 +76,7 @@ pub fn parse_csv(text: &str) -> Vec<Vec<String>> {
 
 /// The field code `插入合并域` writes for a column.
 pub fn merge_code(name: &str) -> String {
-    if name.contains(char::is_whitespace) || name.contains('"') { format!("MERGEFIELD \"{}\" \\* MERGEFORMAT", name.replace('"', "")) } else { format!("MERGEFIELD {name} \\* MERGEFORMAT") }
+    if name.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\\')) { format!("MERGEFIELD {} \\* MERGEFORMAT", quote_arg(name)) } else { format!("MERGEFIELD {name} \\* MERGEFORMAT") }
 }
 
 /// What a field shows when not previewing: «name».
@@ -181,5 +184,33 @@ mod tests {
         assert_eq!(back.blocks[0].text.text, "尊敬的«客户 姓名»");
         let xml = crate::docxml::serialize(&c.doc);
         assert_eq!(Core::new(crate::docxml::parse(&xml).unwrap()).fields().len(), 2);
+    }
+
+    /// A column's exact name, inner spaces, quotes and backslashes included,
+    /// finds its values: in the preview, the merge and after DOCX / DocxXML.
+    #[test]
+    fn column_names_with_repeated_spaces_and_quotes_keep_their_values() {
+        let data = MergeData::from_csv("Customer  Name,Customer Name,\"代号 \"\"甲\"\"\",a\\b\nAnn  Lee,wrong,A1,x\n").unwrap();
+        assert_eq!(data.headers, ["Customer  Name", "Customer Name", "代号 \"甲\"", "a\\b"]);
+        let values = ["Ann  Lee", "wrong", "A1", "x"];
+        let mut c = Core::new(Document { blocks: data.headers.iter().map(|_| Block::text("值：")).collect(), ..Default::default() });
+        let ids: Vec<_> = c.doc.blocks.iter().map(|b| b.id).collect();
+        for (id, h) in ids.iter().zip(&data.headers) {
+            c.sel = Selection::caret(Pos::new(*id, c.len_of(*id)));
+            assert!(c.insert_field(&merge_code(h), &placeholder(h)));
+        }
+        let texts = |d: &Document| d.blocks.iter().map(|b| b.text.text.trim_start_matches("值：").to_string()).collect::<Vec<_>>();
+        let docx = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()).unwrap().doc;
+        let xml = crate::docxml::parse(&crate::docxml::serialize(&c.doc)).unwrap();
+        for d in [c.doc.clone(), docx, xml] {
+            assert_eq!(texts(&merge(&d, &data, 0..1)), values);
+            let mut c = Core::new(d);
+            assert_eq!(c.fields().into_iter().map(|(_, _, code)| merge_name(&code).unwrap()).collect::<Vec<_>>(), data.headers);
+            c.update_fields(|_, code| field_value(&data, Some(0), code));
+            assert_eq!(texts(&c.doc), values);
+        }
+        // A field saved before its spaces were kept still finds the column.
+        let one = MergeData::from_csv("Customer  Name\nAnn\n").unwrap();
+        assert_eq!(field_value(&one, Some(0), "MERGEFIELD \"customer name\" \\* MERGEFORMAT").as_deref(), Some("Ann"));
     }
 }
