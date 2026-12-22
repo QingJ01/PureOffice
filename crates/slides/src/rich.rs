@@ -81,13 +81,16 @@ fn split(p: &mut Para, at: usize) -> usize {
 /// Replaces `range` of the flat text with `text` in `style` (its text and
 /// field ignored). '\n' starts a paragraph that keeps the first one's
 /// paragraph formatting, [`BREAK`] a line break. Returns the caret after it.
-pub fn replace(t: &mut TextBody, range: Range<usize>, text: &str, style: &Run) -> usize {
+pub fn replace(t: &mut TextBody, range: Range<usize>, text: &str, style: &Run) -> usize { put(t, range, text, &Run { field: None, ..style.clone() }) }
+
+/// [`replace`], the text being the field of `style` when it has one.
+fn put(t: &mut TextBody, range: Range<usize>, text: &str, style: &Run) -> usize {
     ensure_para(t);
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let (pa, oa) = locate(t, range.start);let (pb, ob) = locate(t, range.end.max(range.start));
     let mut right = t.paras[pb].clone();let at = split(&mut right, ob);right.runs.drain(..at);
     let mut cur = t.paras[pa].clone();let at = split(&mut cur, oa);cur.runs.truncate(at);
-    let template = Run { text: String::new(), field: None, ..style.clone() };
+    let template = Run { text: String::new(), field: style.field.clone().filter(|_| !text.contains(['\n', BREAK])), ..style.clone() };
     let proto = Para { runs: vec![], ..t.paras[pa].clone() };
     let mut out = vec![];
     for (i, line) in text.split('\n').enumerate() {
@@ -108,7 +111,8 @@ pub fn replace(t: &mut TextBody, range: Range<usize>, text: &str, style: &Run) -
 /// after them. Copying several carries their paragraph formatting to every
 /// paragraph made of pasted text alone; one that joins text already there
 /// keeps its own. The size, typeface and colour the copy inherited are
-/// written out where this body would give others.
+/// written out where this body would give others. A field copied whole stays
+/// one.
 pub fn paste(t: &mut TextBody, range: Range<usize>, from: &TextBody) -> usize {
     let mut at = replace(t, range, "", &Run::default());
     let (first, o) = locate(t, at);
@@ -131,7 +135,7 @@ pub fn paste(t: &mut TextBody, range: Range<usize>, from: &TextBody) -> usize {
             if r.color.is_none() && r.link.is_none() { r.color = given.color; }
             if r.color != given.color && r.scheme.0.as_ref().is_some_and(|s| s.1.is_empty()) { r.scheme = Hint(None); }
             let text = r.text.clone();
-            at = replace(t, at..at, &text, &r);
+            at = put(t, at..at, &text, &r);
         }
     }
     at
@@ -188,7 +192,8 @@ pub fn paint(t: &mut TextBody, range: Range<usize>, look: &RunLook) {
     });
 }
 
-/// The runs (or parts of runs) `range` covers, line breaks left out.
+/// The runs (or parts of runs) `range` covers, line breaks left out. Part of
+/// a field is plain text.
 pub fn runs_in(t: &TextBody, range: Range<usize>) -> Vec<Run> { covered(t, range, false) }
 
 /// The runs `range` covers with its line breaks (`"\n"` runs): what copying
@@ -204,7 +209,7 @@ fn covered(t: &TextBody, range: Range<usize>, breaks: bool) -> Vec<Run> {
             let n = run_text(r).len();
             let (a, b) = (pos.max(range.start), (pos + n).min(range.end));
             if a < b && r.text == "\n" { if breaks { out.push(r.clone()); } }
-            else if a < b { out.push(Run { text: r.text[a - pos..b - pos].to_string(), ..r.clone() }); }
+            else if a < b { out.push(Run { text: r.text[a - pos..b - pos].to_string(), field: r.field.clone().filter(|_| b - a == n), ..r.clone() }); }
             pos += n;
         }
     }
@@ -332,6 +337,42 @@ mod tests {
         let mut t = body(&[&[]]);let mut from = copied();from.paras.remove(0);
         paste(&mut t, 0..0, &from);
         assert_eq!(look(&t), [("two".into(), crate::Align::Left, false, 0, Some(24.))]);
+    }
+
+    /// 幻灯片编号 and the like: whole they stay fields wherever they are pasted, in part they are text.
+    #[test]
+    fn fields_copied_whole_are_pasted_as_fields() {
+        let num = |t: &str| Run { text: t.into(), field: Some("slidenum".into()), bold: true, ..Default::default() };
+        let from = body(&[&[run("p. "), num("12"), num("12"), run(" of")]]);
+        let copy = |r: Range<usize>| { let mut c = from.clone();c.paras[0].runs = copied_runs(&from, r);c };
+        let look = |t: &TextBody| t.paras.iter().map(|p| p.runs.iter().map(|r| (r.text.clone(), r.field.is_some(), r.bold)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let f = |t: &str, field: bool, bold: bool| (t.to_string(), field, bold);
+        // Between words of its own format, and beside another field.
+        let mut t = body(&[&[Run { bold: true, ..run("ab") }]]);
+        assert_eq!(paste(&mut t, 1..1, &copy(3..5)), 3);
+        assert_eq!(look(&t), [[f("a", false, true), f("12", true, true), f("b", false, true)]]);
+        assert_eq!(paste(&mut t, 3..3, &copy(3..7)), 7);
+        assert_eq!(look(&t)[0].iter().filter(|r| r.1).count(), 3);
+        // The end of one and the whole of the next.
+        let mut t = body(&[&[]]);
+        paste(&mut t, 0..0, &copy(4..8));
+        assert_eq!(look(&t), [[f("2", false, true), f("12", true, true), f(" ", false, false)]]);
+        // Pasted into the middle of a field: that one is text now.
+        let mut t = body(&[&[num("34")]]);
+        paste(&mut t, 1..1, &copy(3..5));
+        assert_eq!(look(&t), [[f("3", false, true), f("12", true, true), f("4", false, true)]]);
+        // Typing over or beside it is text, and so is replacing it.
+        let mut t = copy(3..5);let style = Run { field: Some("slidenum".into()), ..style_at(&t, 2) };
+        replace(&mut t, 2..2, "x", &style);
+        assert_eq!(look(&t), [[f("12", true, true), f("x", false, true)]]);
+        // Saved as a field, and it follows the slide.
+        let mut p = crate::Presentation::new();let mut s = crate::Shape::new(9, "Box", "rect", (0, 0, 3_000_000, 1_000_000));
+        let mut t = body(&[&[run("No. ")]]);paste(&mut t, 4..4, &copy(3..5));s.text = Some(t);p.slides[0].shapes = vec![s];p.slides[0].dirty = true;
+        let mut back = crate::Presentation::open(&p.save().unwrap()).unwrap();
+        let shown = |p: &crate::Presentation, i: usize| flat(p.slides[i].shapes.iter().find(|s| s.id == 9).unwrap().text.as_ref().unwrap());
+        assert_eq!(shown(&back, 0), "No. 1");
+        back.add_slide(Some(0), None);back.move_slide(0, 1);
+        assert_eq!(shown(&back, 1), "No. 2");
     }
 
     /// 格式刷 carries the look a run inherits, and leaves it inherited where the target gives the same.

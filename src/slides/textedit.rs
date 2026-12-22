@@ -265,7 +265,12 @@ impl SlidesView {
                 // A link's relationship id is only good on the slide (or in the file) it came from.
                 let part = self.active_master_part().map(str::to_string).or_else(|| self.pres.slides.get(self.current).map(|s| s.part.clone()));
                 if let Some(part) = part.filter(|_| self.rich.is_some()) {
-                    for r in from.paras.iter_mut().flat_map(|p| &mut p.runs) { if let Some((id, url)) = &mut r.link { *id = self.pres.part_link_rel(&part, url); } }
+                    // A slide number is this slide's from now on.
+                    let number = if self.master_mode { "‹#›".into() } else { (self.current + 1).to_string() };
+                    for r in from.paras.iter_mut().flat_map(|p| &mut p.runs) {
+                        if let Some((id, url)) = &mut r.link { *id = self.pres.part_link_rel(&part, url); }
+                        if r.field.as_deref() == Some("slidenum") { r.text.clone_from(&number); }
+                    }
                 }
                 self.rich_apply(None, cx, |t, s| { let at = rich::paste(t, s.sel.clone(), &from);s.sel = at..at;s.reversed = false; });
             }
@@ -493,6 +498,8 @@ impl EntityInputHandler for SlidesView {
 
 #[cfg(test)]
 mod tests {
+    /// What was copied is one for the whole app: tests that copy take turns.
+    static CLIP_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::super::SlidesView;
     use crate::office::DocView;
     use gpui::{AppContext, Context, Entity, IntoElement, Modifiers, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window, div, px, size};
@@ -597,6 +604,7 @@ mod tests {
 
     #[gpui::test]
     fn cut_and_paste_keep_shift_enter_breaks(cx: &mut TestAppContext) {
+        let _clip = CLIP_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let (view, cx) = setup(cx);
         cx.simulate_input("one");
         cx.simulate_keystrokes("shift-enter");
@@ -610,6 +618,7 @@ mod tests {
     /// The copied text's links work on the slide pasted into, and a second paragraph keeps its own alignment and number.
     #[gpui::test]
     fn pasting_on_another_slide_keeps_links_and_paragraph_formatting(cx: &mut TestAppContext) {
+        let _clip = CLIP_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let (view, cx) = setup(cx);
         cx.simulate_input("site");
         cx.simulate_keystrokes("cmd-a");
@@ -635,6 +644,51 @@ mod tests {
             assert_eq!(pureoffice_slides::rich::flat(&t), "site\nnext");
             assert_eq!(t.paras[0].runs[0].link.as_ref().map(|l| l.1.as_str()), Some("https://example.com/a"));
             assert_eq!(t.paras.iter().map(|p| (p.align, p.numbered)).collect::<Vec<_>>(), [(t.paras[0].align, false), (pureoffice_slides::Align::Center, true)]);
+        });
+    }
+
+    /// A slide number copied from one slide shows the number of the slide it
+    /// is pasted into and goes on following it; part of one is only digits.
+    #[gpui::test]
+    fn a_pasted_slide_number_follows_its_new_slide(cx: &mut TestAppContext) {
+        let _clip = CLIP_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (view, cx) = setup(cx);
+        view.update_in(cx, |v, window, cx| {
+            let text = |v: &SlidesView, slide: usize| pureoffice_slides::rich::flat(v.pres.slides[slide].shapes.last().unwrap().text.as_ref().unwrap());
+            v.end_edit(window, cx);
+            for _ in 0..11 { v.new_slide(cx); }
+            assert_eq!((v.current, v.pres.slides.len()), (11, 12));
+            v.insert_shape("rect", true, cx);
+            let i = v.selected.unwrap();
+            let run = |t: &str, field: Option<&str>| Run { text: t.into(), field: field.map(Into::into), ..Default::default() };
+            v.active_vec_mut().unwrap()[i].text.as_mut().unwrap().paras[0].runs = vec![run("第", None), run("12", Some("slidenum")), run("页", None)];
+            v.begin_edit(window, cx);
+            v.rich_apply(None, cx, |_, s| s.sel = 0.."第12页".len());
+            v.rich_copy(false, cx);
+            v.end_edit(window, cx);
+            v.current = 1;
+            v.insert_shape("rect", true, cx);v.begin_edit(window, cx);
+            let all = |v: &SlidesView| 0..pureoffice_slides::rich::flat(&v.rich_body().unwrap()).len();
+            let r = all(v);v.rich_apply(None, cx, |_, s| s.sel = r);
+            v.rich_paste(cx);
+            assert_eq!(v.rich.as_ref().unwrap().sel, "第2页".len().."第2页".len(), "the caret is after it");
+            v.end_edit(window, cx);
+            assert_eq!(text(v, 1), "第2页");
+            v.pres.move_slide(1, 4);
+            assert_eq!(text(v, 4), "第5页");
+            let back = pureoffice_slides::Presentation::open(&v.pres.clone().save().unwrap()).unwrap();
+            assert_eq!(back.slides[4].shapes.last().unwrap().text.as_ref().unwrap().paras[0].runs[1].field.as_deref(), Some("slidenum"));
+            // Only the "1" of "12".
+            v.current = 11;v.selected = Some(i);v.begin_edit(window, cx);
+            v.rich_apply(None, cx, |_, s| s.sel = 0.."第1".len());
+            v.rich_copy(false, cx);
+            v.end_edit(window, cx);
+            v.current = 2;
+            v.insert_shape("rect", true, cx);v.begin_edit(window, cx);
+            let r = all(v);v.rich_apply(None, cx, |_, s| s.sel = r);
+            v.rich_paste(cx);v.end_edit(window, cx);
+            v.pres.refresh_fields();
+            assert_eq!(text(v, 2), "第1");
         });
     }
 
