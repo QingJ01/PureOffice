@@ -52,8 +52,8 @@ impl SheetView {
     }
 
     pub fn open_table_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_table().is_none() || self.dlg.is_some() || self.refuse(Guard::Locked, cx) || !self.settle(cx) { return }
         let Some(i) = self.current_table() else { return };
-        if self.dlg.is_some() || self.refuse(Guard::Locked, cx) { return }
         let (a, b, c, d) = self.wb.x.tables[i].range;
         let range = self.x_field("$A$1:$D$10", &format!("${}${a}:${}${c}", pureoffice_sheet::column_name(b), pureoffice_sheet::column_name(d)), window, cx);
         window.focus(&range.focus_handle(cx));
@@ -91,8 +91,8 @@ impl SheetView {
 
     /// A 表设计 check box.
     pub fn table_flag(&mut self, flag: TableFlag, cx: &mut Context<Self>) {
+        if self.current_table().is_none() || self.refuse(Guard::Locked, cx) || !self.settle(cx) { return }
         let Some(i) = self.current_table() else { return };
-        if self.refuse(Guard::Locked, cx) { return }
         let t = &self.wb.x.tables[i];
         let on = !match flag { TableFlag::Totals => t.totals, TableFlag::RowStripes => t.row_stripes, TableFlag::ColStripes => t.col_stripes, TableFlag::FirstCol => t.first_col, TableFlag::LastCol => t.last_col, TableFlag::Filter => t.filter.is_some() };
         match self.wb.set_table_flag(i, flag, on, crate::settings::tr("汇总", "Total")) {
@@ -107,8 +107,8 @@ impl SheetView {
 
     /// 转换为区域.
     pub fn convert_table(&mut self, cx: &mut Context<Self>) {
+        if self.current_table().is_none() || self.refuse(Guard::Locked, cx) || !self.settle(cx) { return }
         let Some(i) = self.current_table() else { return };
-        if self.refuse(Guard::Locked, cx) { return }
         match self.wb.convert_table_to_range(i) {
             Ok(()) => self.changed(cx),
             Err(e) => { self.note = Some(e.into()); cx.notify(); }
@@ -184,6 +184,45 @@ mod tests {
             assert!(v.wb.x.tables.is_empty());
             assert!(v.wb.model.get_cell_style(0, 1, 1).unwrap().font.b);
         });
+    }
+
+    /// What is being typed goes into its record before the table's rows move.
+    #[gpui::test]
+    fn table_commands_put_in_what_is_being_typed_first(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        cx.update(super::super::bind_keys);
+        let mut wb = data();
+        let i = wb.create_table(0, (1, 1, 4, 2), true, "TableStyleMedium2", "表", "列").unwrap();
+        wb.set_table_flag(i, TableFlag::Totals, true, "汇总").unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "Tables".into(), window, cx));
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+        fn draft(v: &mut SheetView, (r, c): (i32, i32), text: &str, window: &mut gpui::Window, cx: &mut gpui::Context<SheetView>) {
+            v.wb.select((r, c), (r, c));
+            v.begin_edit(window, cx);
+            v.field.update(cx, |f, cx| f.set_text(text, cx));
+        }
+        let at = |v: &SheetView, r: i32, c: i32| v.wb.model.get_formatted_cell_value(0, r, c).unwrap();
+        // 调整表格大小: the totals go to row 3, the record that was there below them.
+        cx.update(|window, app| view.update(app, |v, cx| { draft(v, (3, 2), "99", window, cx); v.open_table_resize(window, cx); }));
+        view.update(cx, |v, cx| {
+            assert_eq!((v.mode, at(v, 3, 2)), (super::super::Mode::Ready, "99".to_string()));
+            let Some(Dlg::X(XDialog::Table(d))) = &v.dlg else { panic!("no dialog") };
+            d.range.clone().update(cx, |f, cx| f.set_text("$A$1:$B$3", cx));
+        });
+        click(cx, "sheet-dialog-confirm");
+        view.update(cx, |v, cx| {
+            assert!(v.dlg.is_none());
+            v.commit(cx);
+            assert_eq!((v.wb.x.tables[0].range, at(v, 3, 2), at(v, 4, 1), at(v, 4, 2)), ((1, 1, 3, 2), "10".into(), "西".into(), "99".into()));
+        });
+        // 汇总行 taken off: a label typed there goes with it, not into a record of its own.
+        cx.update(|window, app| view.update(app, |v, cx| { draft(v, (3, 1), "合计", window, cx); v.table_flag(TableFlag::Totals, cx); v.commit(cx); }));
+        view.update(cx, |v, _| assert_eq!((v.wb.x.tables[0].range, v.wb.x.tables[0].totals, at(v, 3, 1)), ((1, 1, 2, 2), false, String::new())));
+        // 数据验证 asks about what was typed: the command waits.
+        let rule = pureoffice_sheet::DataValidation { kind: pureoffice_sheet::DvKind::Whole, formula1: Some("1".into()), formula2: Some("9".into()), sqref: "B2".into(), show_error: true, error_style: pureoffice_sheet::DvErrorStyle::Warning, ..Default::default() };
+        view.update(cx, |v, _| v.wb.dv_add(0, rule).unwrap());
+        cx.update(|window, app| view.update(app, |v, cx| { draft(v, (2, 2), "50", window, cx); v.open_table_resize(window, cx); }));
+        view.update(cx, |v, _| assert!(matches!(v.dlg, Some(Dlg::ValidationAlert(_)))));
     }
 
     #[gpui::test]
