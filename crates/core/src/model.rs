@@ -119,6 +119,10 @@ pub struct MarkExt {
     /// 拼音指南: the reading drawn above the run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ruby: Option<String>,
+    /// Which reading `ruby` is, so that two in a row that read the same
+    /// (人人: rén rén) stay two. Absent in documents from before it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ruby_id: Option<u32>,
     /// 带圈字符.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enclose: Option<Enclose>,
@@ -147,6 +151,8 @@ impl Marks {
     pub fn clear_field(&mut self) { self.ext_mut(|e| { e.field = None; e.field_id = None; }); }
     /// The 域 the run shows: its code and which one it is.
     pub fn field(&self) -> Option<(&str, Option<u32>)> { self.ext.as_deref().and_then(|e| e.field.as_deref().map(|f| (f, e.field_id))) }
+    /// The 拼音指南 over the run: its reading and which one it is.
+    pub fn ruby(&self) -> Option<(&str, Option<u32>)> { self.ext.as_deref().and_then(|e| e.ruby.as_deref().map(|r| (r, e.ruby_id))) }
     /// Edit the extension, dropping it again when it ends up empty.
     pub fn ext_mut(&mut self, f: impl FnOnce(&mut MarkExt)) {
         let mut e = self.ext();

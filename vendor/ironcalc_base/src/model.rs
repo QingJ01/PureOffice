@@ -15,7 +15,7 @@ use crate::{
         lexer::LexerMode,
         parser::{
             move_formula::{move_formula, MoveContext},
-            new_parser_english, parse_range,
+            new_parser_english,
             static_analysis::StaticResult,
             stringify::{
                 rename_defined_name_in_node, to_english_string, to_localized_string,
@@ -715,19 +715,24 @@ impl<'a> Model<'a> {
             column: 1,
         };
         let before = old.get(&label.table);
-        let first_column = |t: &Table| parse_range(&t.reference).map(|r| r.0).ok();
+        let distinct_ids = |t: &Table| {
+            let ids: std::collections::HashSet<u32> = t.columns.iter().map(|c| c.id).collect();
+            ids.len() == t.columns.len()
+        };
         let tables = &self.workbook.tables;
         let parser = &mut self.parser;
         let mut resolve = |table: &Table| -> Option<Node> {
-            // A column that lost its name is found by its id, unless the table
-            // starts at another column: then the ids are given out anew.
+            // The column's id tells it from another that has its name now. The
+            // name decides when the table until now had no such column, or the
+            // ids (a file's) are not one a column.
+            let by_id = before.filter(|b| distinct_ids(b) && distinct_ids(table));
             let column = |name: &String| -> Option<String> {
-                if table.columns.iter().any(|c| c.name == *name) {
-                    return Some(name.clone());
-                }
-                let before = before.filter(|b| first_column(b) == first_column(table))?;
-                let id = before.columns.iter().find(|c| c.name == *name)?.id;
-                Some(table.columns.iter().find(|c| c.id == id)?.name.clone())
+                let was = by_id.and_then(|b| b.columns.iter().find(|c| c.name == *name));
+                let now = table.columns.iter().find(|c| match was {
+                    Some(was) => c.id == was.id,
+                    None => c.name == *name,
+                });
+                Some(now?.name.clone())
             };
             let columns = match &label.columns {
                 None => None,

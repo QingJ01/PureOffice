@@ -13,7 +13,7 @@ pub fn kinds() -> impl Iterator<Item = (ChartKind, &'static str, &'static str)> 
 
 /// The data sheet as text: a header row (`类别`, series names) then one row
 /// per category; cells split by tabs (pasted from a sheet) or commas, a
-/// cell holding either (or a quote) written in quotes as CSV does.
+/// cell holding either (or a quote, a line break) written in quotes as CSV does.
 pub fn data_text(c: &Chart) -> String {
     let row = |cells: Vec<String>| cells.iter().map(|s| quote_cell(s)).collect::<Vec<_>>().join(",");
     let mut out = row(std::iter::once(crate::settings::tr("类别", "Category").to_string()).chain(c.series.iter().map(|s| s.name.clone())).collect());
@@ -25,17 +25,39 @@ pub fn data_text(c: &Chart) -> String {
 }
 
 fn quote_cell(s: &str) -> String {
-    if s.contains([',', '"', '\t']) || s.trim() != s { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
+    if s.contains([',', '"', '\t', '\n', '\r']) || s.trim() != s { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
 }
 
-/// One line's cells: split by tabs when one stands outside quotes, else by
+/// The rows of the data sheet: its lines, but for the breaks inside quoted
+/// cells. A quote that doesn't open and close a whole cell is just text.
+fn split_rows(text: &str) -> Vec<&str> {
+    let b = text.as_bytes();
+    // Past the closing quote of the cell opening at `i`.
+    let close = |i: usize| {
+        let mut j = i + 1;
+        while *b.get(j)? != b'"' || b.get(j + 1) == Some(&b'"') { j += if b[j] == b'"' { 2 } else { 1 }; }
+        let rest = text[j + 1..].trim_start_matches([' ', '\u{3000}']);
+        (rest.is_empty() || rest.starts_with([',', '\t', '\n', '\r'])).then_some(j + 1)
+    };
+    let (mut rows, mut from, mut i, mut opens) = (vec![], 0, 0, true);
+    while i < b.len() {
+        if b[i] == b'"' && opens && let Some(end) = close(i) { (i, opens) = (end, false); continue; }
+        if b[i] == b'\n' { rows.push(&text[from..i]); from = i + 1; }
+        opens = matches!(b[i], b',' | b'\t' | b'\n') || opens && b[i] == b' ';
+        i += 1;
+    }
+    rows.push(&text[from..]);
+    rows.into_iter().map(|r| r.strip_suffix('\r').unwrap_or(r)).filter(|r| !r.trim().is_empty()).collect()
+}
+
+/// One row's cells: split by tabs when one stands outside quotes, else by
 /// commas; a quoted cell keeps its separators and `""` is a quote.
-fn split_cells(line: &str) -> Vec<String> {
+fn split_cells(row: &str) -> Vec<String> {
     let mut quoted = false;
-    let tabs = line.chars().any(|c| { if c == '"' { quoted = !quoted; } c == '\t' && !quoted });
+    let tabs = row.chars().any(|c| { if c == '"' { quoted = !quoted; } c == '\t' && !quoted });
     let sep = if tabs { '\t' } else { ',' };
     let (mut cells, mut cell, mut quoted, mut was_quoted) = (vec![], String::new(), false, false);
-    let mut chars = line.chars().peekable();
+    let mut chars = row.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '"' if quoted && chars.peek() == Some(&'"') => { chars.next(); cell.push('"'); }
@@ -54,7 +76,7 @@ fn split_cells(line: &str) -> Vec<String> {
 /// and combo plots by series position). `line_series` (1-based) picks the
 /// combo series drawn as lines.
 pub fn parse_data(base: &Chart, text: &str, line_series: &str) -> Result<Chart, &'static str> {
-    let rows: Vec<Vec<String>> = text.lines().filter(|l| !l.trim().is_empty()).map(split_cells).collect();
+    let rows: Vec<Vec<String>> = split_rows(text).into_iter().map(split_cells).collect();
     let Some((head, body)) = rows.split_first() else { return Err(crate::settings::tr("请填写图表数据", "Enter the chart data")) };
     if head.len() < 2 { return Err(crate::settings::tr("至少需要一个系列", "At least one series is needed")); }
     let mut chart = base.clone();
@@ -130,7 +152,8 @@ impl WriterView {
         let mut base = c.chart.clone();
         if base.kind != kind { for s in &mut base.series { s.plot = None; } base.kind = kind; }
         match parse_data(&base, v.text("data"), &lines) {
-            Ok(mut chart) => { chart.title = v.text("title").to_string(); c.chart = chart; }
+            // The one-line field shows a title's line breaks as spaces: untouched, they stay.
+            Ok(mut chart) => { if v.text("title") != c.chart.title.replace('\n', " ") { chart.title = v.text("title").to_string(); } c.chart = chart; }
             Err(e) => { self.toast(e); return; }
         }
         c.w = v.num("w").map_or(c.w, px_of_cm); c.h = v.num("h").map_or(c.h, px_of_cm);
@@ -164,6 +187,24 @@ mod tests {
         assert_eq!(pasted.categories[0], "x,y");
     }
 
+    #[test]
+    fn labels_with_line_breaks_stay_one_label() {
+        let c = ChartBlock::sample(ChartKind::Column).chart;
+        let mut odd = c.clone();
+        odd.categories[0] = "North\nSouth".into();
+        odd.categories[1] = "\n\"a\",\r\nb\n".into();
+        odd.series[0].name = "2024\n收入".into();
+        let text = data_text(&odd);
+        assert_eq!(parse_data(&odd, &text, "").unwrap(), odd, "{text}");
+        // As a sheet copies it, with a blank line and Windows line ends.
+        let pasted = parse_data(&c, "类别\tA\r\n\r\n \"x\n\ny\" \t1\r\nz\t2\r\n", "").unwrap();
+        assert_eq!((pasted.categories, pasted.series[0].values.clone()), (vec!["x\n\ny".to_string(), "z".into()], vec![Some(1.), Some(2.)]));
+        // A stray quote doesn't swallow the rows after it.
+        let stray = parse_data(&c, "类别,A\n5\" 管,1\n6\" 管,2\n甲\",3", "").unwrap();
+        assert_eq!((stray.categories, stray.series[0].values.clone()), (vec!["5\" 管".to_string(), "6\" 管".into(), "甲\"".into()], vec![Some(1.), Some(2.), Some(3.)]));
+        assert_eq!(super::split_rows("a,\"b\nc,\"d\ne"), ["a,\"b", "c,\"d", "e"]);
+    }
+
     #[gpui::test]
     fn chart_inserts_edits_data_changes_type_and_exports(cx: &mut TestAppContext) {
         let v = cx.add_window(|window, cx| WriterView::build(Document { blocks: vec![Block::text("正文")], ..Default::default() }, None, Default::default(), window, cx));
@@ -193,5 +234,15 @@ mod tests {
         let pdf = crate::writer::pdf::build(&doc, &setup, &pages, &[]).unwrap();
         assert!(format!("{:?}", pdf.pages[0].items).contains("季度对比"), "the chart title is drawn into the PDF");
         assert!(doc.blocks.iter().any(|b| matches!(&b.kind, BlockKind::Chart(_))));
+        // Opening 编辑数据 and confirming changes nothing, line breaks included.
+        let mut c = c;
+        c.chart.title = "季度\n对比".into();
+        c.chart.categories[0] = "一月\n上旬".into();
+        assert!(v.core.set_chart(id, c));
+        let before = v.core.chart(id).unwrap().chart;
+        v.open_chart_data(window, cx);
+        let values: FormValues = v.dialogs.read(cx).form_values(cx).unwrap();
+        v.apply_dialog_result(&crate::writer::dialogs::DialogResult::Form(values), window, cx);
+        assert_eq!(v.core.chart(id).unwrap().chart, before);
     }
 }

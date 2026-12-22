@@ -3118,7 +3118,7 @@ mod tests {
         cap.ext_mut(|e| e.style = Some("Caption".into()));
         let mut doc = Document { blocks: vec![Block::new(BlockKind::Heading { level: 1, seq_auto: false }, p0), Block::new(BlockKind::Text, p1), cap], ..Default::default() };
         // Fields come back numbered in order.
-        crate::editor::fields::number_fields(&mut doc.blocks, 1);
+        crate::editor::fields::number_occurrences(&mut doc.blocks);
         for _ in 0..2 {
             let bytes = export(&doc, &Default::default()).bytes;
             let parts = unzip(&bytes);
@@ -3260,6 +3260,17 @@ mod tests {
                 ("后".into(), None, None, false, false),
             ]);
             doc = out.doc;
+        }
+        // One reading a character, side by side and the same: two guides, not one.
+        let mut t = RichText::default();
+        for (s, id) in [("人", 1), ("人", 2), ("们", 3)] { let mut m = Marks::default(); m.ext_mut(|e| { e.ruby = Some("rén".into()); e.ruby_id = Some(id); }); t.push(s, m); }
+        let mut doc = Document { blocks: vec![Block::new(BlockKind::Text, t)], ..Default::default() };
+        for _ in 0..2 {
+            let bytes = export(&doc, &Default::default()).bytes;
+            assert_eq!(unzip(&bytes)["word/document.xml"].matches("<w:ruby>").count(), 3);
+            let back = import(&bytes, &ImportOptions::default()).unwrap().doc;
+            assert_eq!(back.blocks[0].text, doc.blocks[0].text);
+            doc = back;
         }
         // Word's own 带圈字符 code (an enlarged ring, the character raised).
         assert_eq!(super::import::eq_enclose_for_test("eq \\o\\ac(○,\\s\\up 1(字))"), Some((crate::model::Enclose::Circle, "字".into())));

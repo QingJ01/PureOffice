@@ -1464,6 +1464,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         extra_sections: vec![],
         open_comments: vec![],
         open_bookmarks: vec![],
+        rubies: 0,
         cur_track: None,
         seen_nums: FxHashMap::default(),
         counters: FxHashMap::default(),
@@ -1524,6 +1525,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
         extra_sections: vec![],
         open_comments: vec![],
         open_bookmarks: vec![],
+        rubies: 0,
         cur_track: None,
         seen_nums: FxHashMap::default(),
         counters: FxHashMap::default(),
@@ -1657,7 +1659,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     if doc.blocks.is_empty() {
         doc.blocks.push(Block::text(""));
     }
-    crate::editor::fields::number_fields(&mut doc.blocks, 1);
+    crate::editor::fields::number_occurrences(&mut doc.blocks);
     Ok(ImportDocx { doc, page, missing: imp.missing, warnings: imp.warnings, extra_sections })
 }
 
@@ -3024,6 +3026,8 @@ struct Imp<'a> {
     open_comments: Vec<String>,
     /// 书签 open in the paragraph being walked: (w:id, name).
     open_bookmarks: Vec<(String, String)>,
+    /// 拼音指南 read so far: each gets its own id.
+    rubies: u32,
     /// The enclosing w:ins/w:del for runs being walked (task-30).
     cur_track: Option<crate::model::Tracked>,
     /// numIds already given `seq`: continuation items get `seq: None`.
@@ -3373,7 +3377,8 @@ impl Imp<'_> {
                     let reading = c.el("w:rt").map(|rt| rt.text_all()).unwrap_or_default();
                     let mut base = vec![];
                     if let Some(b) = c.el("w:rubyBase") { for r2 in b.children.iter().filter_map(Node::el).filter(|e| e.name == "w:r") { self.run(r2, link, &mut base, fld); } }
-                    for s in &mut base { if let Seg::T(t, m2) = s && !t.is_empty() && !reading.trim().is_empty() { m2.ext_mut(|e| e.ruby = Some(reading.trim().to_string())); } }
+                    self.rubies += 1;
+                    for s in &mut base { if let Seg::T(t, m2) = s && !t.is_empty() && !reading.trim().is_empty() { m2.ext_mut(|e| { e.ruby = Some(reading.trim().to_string()); e.ruby_id = Some(self.rubies); }); } }
                     out.extend(base);
                 }
                 "w:footnoteReference" | "w:endnoteReference" => {

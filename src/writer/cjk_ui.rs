@@ -19,32 +19,37 @@ impl WriterView {
         let parts: Vec<&str> = reading.split_whitespace().collect();
         let chars: Vec<(usize, char)> = if s.block == e.block { self.core.text_of(s.block).map(|t| t.text[s.offset..e.offset].char_indices().collect()).unwrap_or_default() } else { vec![] };
         if !reading.is_empty() && parts.len() > 1 && parts.len() == chars.len() {
-            let sel = self.core.sel;
+            let (sel, id) = (self.core.sel, self.core.next_ruby_id());
             self.core.begin_edit_batch();
-            for ((i, ch), r) in chars.iter().zip(&parts) {
+            for (((i, ch), r), id) in chars.iter().zip(&parts).zip(id..) {
                 let at = s.offset + i;
                 self.core.sel = Selection { anchor: Pos::new(s.block, at), head: Pos::new(s.block, at + ch.len_utf8()) };
                 let r = r.to_string();
-                self.core.apply_marks(move |m| m.ext_mut(|x| x.ruby = Some(r.clone())));
+                self.core.apply_marks(move |m| m.ext_mut(|x| { x.ruby = Some(r.clone()); x.ruby_id = Some(id); }));
             }
             self.core.end_edit_batch();
             self.core.sel = sel;
             self.changed(cx);
             return;
         }
-        let r = (!reading.is_empty()).then_some(reading);
-        self.style_runs(move |m| m.ext_mut(|x| x.ruby = r.clone()), cx);
+        let r = (!reading.is_empty()).then(|| (reading, self.core.next_ruby_id()));
+        self.style_runs(move |m| m.ext_mut(|x| (x.ruby, x.ruby_id) = r.clone().unzip()), cx);
     }
 
     pub fn open_ruby_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (s, e) = self.core.ordered();
         let base = if s.block == e.block { self.core.text_of(s.block).and_then(|t| t.text.get(s.offset..e.offset)).unwrap_or("").to_string() } else { String::new() };
-        // The readings already there, one per character.
-        let mut have = vec![];
+        // The readings already there, each once.
+        let mut have: Vec<&str> = vec![];
         if let Some(t) = self.core.text_of(s.block) && s.block == e.block {
-            for (r, m) in t.spans().filter(|(r, _)| r.start < e.offset && r.end > s.offset) { if let Some(x) = m.ext().ruby && !have.last().is_some_and(|l: &(std::ops::Range<usize>, String)| l.1 == x && l.0.end == r.start) { have.push((r, x)); } }
+            let mut open = None;
+            for (r, m) in t.spans().filter(|(r, _)| r.start < e.offset && r.end > s.offset) {
+                let Some(x) = m.ruby() else { continue };
+                if open != Some((r.start, x)) { have.push(x.0); }
+                open = Some((r.end, x));
+            }
         }
-        let current = have.iter().map(|(_, r)| r.as_str()).collect::<Vec<_>>().join(" ");
+        let current = have.join(" ");
         let spec = FormSpec::new("dlg-ruby", "拼音指南", "Phonetic guide", vec![
             Row::field("base", "基准文字", "Base text", base),
             Row::field("ruby", "拼音文字", "Ruby text", current),
@@ -81,7 +86,7 @@ impl WriterView {
     }
 
     pub fn clear_east_asian(&mut self, cx: &mut Context<Self>) {
-        self.style_runs(|m| m.ext_mut(|x| { x.ruby = None; x.enclose = None; x.combine = false; }), cx);
+        self.style_runs(|m| m.ext_mut(|x| { x.ruby = None; x.ruby_id = None; x.enclose = None; x.combine = false; }), cx);
     }
 }
 
@@ -135,6 +140,29 @@ mod tests {
         cx.notify();
         let pdf = super::super::pdf::to_pdf_doc_with_warnings(v, window).unwrap().0;
         let texts: Vec<String> = pdf.pages[0].items.iter().filter_map(|i| match i { pureoffice_core::pdf::Item::Text { spans, .. } => Some(spans.iter().map(|s| s.text.as_str()).collect::<String>()), _ => None }).collect();
+        // The same reading twice in a row stays two, on the page and copied beside itself.
+        let id = v.core.doc.blocks[1].id;
+        let pick = |v: &mut WriterView, a: usize, b: usize| v.core.sel = Selection { anchor: Pos::new(id, a * c), head: Pos::new(id, b * c) };
+        let rubies = |v: &WriterView| v.core.doc.blocks[1].text.spans().filter(|(_, m)| m.ruby().is_some()).map(|(r, m)| (r.len() / c, m.ruby().unwrap().0.to_string())).collect::<Vec<_>>();
+        pick(v, 0, 2);
+        v.set_ruby("rén rén", cx);
+        assert_eq!(rubies(v), [(1, "rén".to_string()), (1, "rén".into())]);
+        v.open_ruby_dialog(window, cx);
+        assert_eq!(v.dialogs.read(cx).form_values(cx).unwrap().text("ruby"), "rén rén");
+        let copied = { let b = &v.core.doc.blocks[1]; let mut one = Block::text(""); one.text = b.text.slice(c..2 * c); one };
+        pick(v, 2, 2);
+        v.core.paste_blocks(vec![copied]);
+        assert_eq!(rubies(v).len(), 3);
+        v.repaginate(window);
+        let again = super::super::pdf::to_pdf_doc_with_warnings(v, window).unwrap().0;
+        let shown = again.pages[0].items.iter().filter(|i| matches!(i, pureoffice_core::pdf::Item::Text { spans, .. } if spans.len() == 1 && spans[0].text == "rén")).count();
+        assert_eq!(shown, 3);
+        // One reading over the whole selection is one.
+        pick(v, 0, 3);
+        v.set_ruby("rén", cx);
+        assert_eq!(rubies(v), [(3, "rén".to_string())]);
+        v.set_ruby("", cx);
+        assert!(v.core.doc.blocks[1].text.spans().all(|(_, m)| m.ext.is_none()));
         for want in ["pīn", "yīn", "□", "甲", "乙", "双行", "合一"] { assert!(texts.iter().any(|t| t == want), "{want} in {texts:?}"); }
         let rows: Vec<f32> = pdf.pages[0].items.iter().filter_map(|i| match i { pureoffice_core::pdf::Item::Text { spans, y, .. } if spans.first().is_some_and(|s| s.text == "双行" || s.text == "合一") => Some(*y), _ => None }).collect();
         assert!(rows.len() == 2 && rows[1] > rows[0], "two rows: {rows:?}");

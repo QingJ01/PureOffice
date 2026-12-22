@@ -819,6 +819,26 @@ mod tests {
         assert_eq!((formula(&wb, 1), shown(&wb, 0, 1, 6)), ("=SUM($C$2:$C$5)".into(), "42".into()));
     }
 
+    /// A header renamed to another column's name: formulas stay with their columns.
+    #[test]
+    fn structured_references_keep_their_column_when_another_takes_its_name() {
+        let mut wb = data();
+        let i = wb.create_table(0, (1, 1, 4, 3), true, "TableStyleMedium2", "Table", "Column").unwrap();
+        wb.model.set_user_input(0, 1, 6, "=SUM(Table1[金额])").unwrap();
+        wb.model.set_user_input(0, 2, 6, "=COUNTA(Table1[[产品]:[金额]])").unwrap();
+        wb.model.evaluate();
+        let at = |wb: &Workbook, r: i32| (wb.model.get_cell_content(0, r, 6).unwrap(), wb.model.get_formatted_cell_value(0, r, 6).unwrap());
+        wb.model.set_user_input(0, 1, 1, "金额").unwrap();
+        wb.grow_table_for(0, 1, 1);
+        assert_eq!((at(&wb, 1), at(&wb, 2)), (("=SUM(Table1[金额2])".into(), "35".into()), ("=COUNTA(Table1[[产品]:[金额2]])".into(), "6".into())));
+        // The first column leaves and the last one gets its name back.
+        wb.resize_table(i, (1, 2, 4, 3)).unwrap();
+        assert_eq!(at(&wb, 1), ("=SUM(Table1[金额])".into(), "35".into()));
+        // In again on the left, taking the name.
+        wb.resize_table(i, (1, 1, 4, 3)).unwrap();
+        assert_eq!(at(&wb, 1), ("=SUM(Table1[金额2])".into(), "35".into()));
+    }
+
     #[test]
     fn structured_references_survive_structure_edits_copies_and_files() {
         let mut wb = data();

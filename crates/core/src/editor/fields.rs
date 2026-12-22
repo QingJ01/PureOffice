@@ -69,28 +69,42 @@ fn field_instances(doc: &Document) -> Vec<(BlockId, Range<usize>, String)> {
     out
 }
 
-/// The first id no field of `doc` has.
-pub(super) fn next_field_id(doc: &Document) -> u32 {
+/// A run's 域 or 拼音指南: what it says and which one it is.
+type Occurrence = fn(&Marks) -> Option<(&str, Option<u32>)>;
+
+/// The first id no `of` of `doc` has.
+fn next_id(doc: &Document, of: Occurrence) -> u32 {
     let mut max = 0;
-    doc.for_each_block(|b| for (_, m) in b.text.spans() { max = max.max(m.field().and_then(|f| f.1).unwrap_or(0)); });
+    doc.for_each_block(|b| for (_, m) in b.text.spans() { max = max.max(of(m).and_then(|f| f.1).unwrap_or(0)); });
     max.saturating_add(1)
 }
 
-/// Gives each field in `blocks` an id of its own, from `next` on (imported
-/// text, or a paste that may land beside the fields it was copied from).
-pub(crate) fn number_fields(blocks: &mut [Block], mut next: u32) {
-    each_text_mut(blocks, &mut |t| {
-        let mut open: Option<((String, Option<u32>), u32)> = None;
-        for r in &mut t.runs {
-            let Some(was) = r.marks.field().map(|(c, i)| (c.to_string(), i)) else { open = None; continue };
-            let id = match &open { Some((k, id)) if *k == was => *id, _ => { next = next.saturating_add(1); next - 1 } };
-            r.marks.ext_mut(|e| e.field_id = Some(id));
-            open = Some((was, id));
-        }
-    });
+/// Gives each field and each 拼音指南 in `blocks` an id of its own (imported text).
+pub(crate) fn number_occurrences(blocks: &mut [Block]) { renumber(blocks, (1, 1)); }
+
+/// The same for a paste into `doc`: it may land beside what it was copied from.
+pub(super) fn number_pasted(blocks: &mut [Block], doc: &Document) { renumber(blocks, (next_id(doc, Marks::field), next_id(doc, Marks::ruby))); }
+
+fn renumber(blocks: &mut [Block], (field, ruby): (u32, u32)) {
+    fn number(blocks: &mut [Block], mut next: u32, of: Occurrence, set: fn(&mut MarkExt, u32)) {
+        each_text_mut(blocks, &mut |t| {
+            let mut open: Option<((String, Option<u32>), u32)> = None;
+            for r in &mut t.runs {
+                let Some(was) = of(&r.marks).map(|(c, i)| (c.to_string(), i)) else { open = None; continue };
+                let id = match &open { Some((k, id)) if *k == was => *id, _ => { next = next.saturating_add(1); next - 1 } };
+                r.marks.ext_mut(|e| set(e, id));
+                open = Some((was, id));
+            }
+        });
+    }
+    number(blocks, field, Marks::field, |e, id| e.field_id = Some(id));
+    number(blocks, ruby, Marks::ruby, |e, id| e.ruby_id = Some(id));
 }
 
 impl Core {
+    /// The first id no 拼音指南 has.
+    pub fn next_ruby_id(&self) -> u32 { next_id(&self.doc, Marks::ruby) }
+
     /// Every bookmark in document order: (name, block, range).
     pub fn bookmarks(&self) -> Vec<(String, BlockId, Range<usize>)> {
         let mut seen = std::collections::HashSet::new();
@@ -182,7 +196,7 @@ impl Core {
         let top = match self.path(anchor)?.first()? { super::core::Seg::Child(i) | super::core::Seg::Cell(i, ..) => self.doc.blocks.get(*i)?.id };
         let mut rt = RichText::plain(format!("{label} "));
         let mut m = Marks::default();
-        let fid = next_field_id(&self.doc);
+        let fid = next_id(&self.doc, Marks::field);
         m.ext_mut(|e| { e.field = Some(format!("SEQ {label} \\* ARABIC")); e.field_id = Some(fid); });
         rt.push("1", m);
         if !text.trim().is_empty() { rt.push(&format!(" {}", text.trim()), Marks::default()); }
@@ -211,7 +225,7 @@ impl Core {
         let base = self.pending_marks.clone().unwrap_or_else(|| self.text_of(block).map(|t| t.marks_at(self.sel.head.offset)).unwrap_or_default());
         let mut marks = base.clone();
         let code = code.trim().to_string();
-        let fid = next_field_id(&self.doc);
+        let fid = next_id(&self.doc, Marks::field);
         marks.ext_mut(|e| { e.field = Some(code); e.field_id = Some(fid); e.bookmark = None; });
         self.pending_marks = Some(marks);
         self.insert_text(if result.is_empty() { " " } else { result });

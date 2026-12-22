@@ -142,10 +142,12 @@ impl SlidesView {
     }
 
     /// 自动换片: after the slide's time (plus its transition), step on —
-    /// through any remaining builds, then to the next slide.
+    /// through any remaining builds, then to the next slide. 排练计时 sets
+    /// new times, so the old ones don't run in it.
     pub(super) fn schedule_advance(&mut self, cx: &mut Context<Self>) {
         self.advance_token = self.advance_token.wrapping_add(1);
         let (Some(i), Some(win)) = (self.show, self.show_window) else { return };
+        if self.rehearsal.is_some() { return; }
         let t = self.pres.slides.get(i).map(|s| s.transition).unwrap_or_default();
         let Some(secs) = t.advance else { return };
         let token = self.advance_token;
@@ -265,8 +267,43 @@ pub(super) fn reveal_masks(kind: TransitionKind, dir: Direction, w: f32, h: f32,
 
 #[cfg(test)]
 mod tests {
-    use super::reveal_masks;
-    use pureoffice_slides::{Direction, TransitionKind};
+    use super::{SlidesView, reveal_masks};
+    use pureoffice_slides::{Direction, Presentation, TransitionKind};
+    use std::time::Duration;
+
+    #[gpui::test]
+    fn rehearsing_waits_for_the_presenter_not_the_old_timings(cx: &mut gpui::TestAppContext) {
+        let mut p = Presentation::new();
+        while p.slides.len() < 3 { p.add_slide(Some(p.slides.len() - 1), None); }
+        for s in &mut p.slides { s.transition.advance = Some(5.); }
+        let (view, cx) = cx.add_window_view(|window, cx| SlidesView::build(p, None, "Rehearse".into(), window, cx));
+        let wait = |cx: &mut gpui::VisualTestContext, secs: u64| { cx.executor().advance_clock(Duration::from_secs(secs)); cx.run_until_parked(); };
+        // An ordinary show steps on by itself.
+        view.update_in(cx, |v, w, cx| v.start_show(0, w, cx));
+        wait(cx, 6);
+        view.update_in(cx, |v, w, cx| { assert_eq!(v.show, Some(1)); v.navigate_show("escape", w, cx); });
+        // Rehearsing stays on each slide however long it takes.
+        view.update_in(cx, |v, w, cx| v.rehearse(w, cx));
+        wait(cx, 60);
+        view.update_in(cx, |v, w, cx| {
+            assert_eq!(v.show, Some(0));
+            v.navigate_show("right", w, cx);
+        });
+        wait(cx, 60);
+        view.update_in(cx, |v, w, cx| {
+            assert_eq!(v.show, Some(1));
+            // The clock here is the real one: book 12 s for the second slide.
+            v.rehearsal.as_mut().unwrap().0[1] = 12.;
+            v.navigate_show("escape", w, cx);
+            assert_eq!(v.pres.slides.iter().map(|s| s.transition.advance).collect::<Vec<_>>(), [Some(1.), Some(12.), Some(5.)], "a slide not reached keeps its time");
+        });
+        // The new times run in the next show.
+        view.update_in(cx, |v, w, cx| v.start_show(1, w, cx));
+        wait(cx, 6);
+        view.read_with(cx, |v, _| assert_eq!(v.show, Some(1)));
+        wait(cx, 7);
+        view.read_with(cx, |v, _| assert_eq!(v.show, Some(2)));
+    }
 
     #[test]
     fn reveal_masks_open_from_the_centre() {

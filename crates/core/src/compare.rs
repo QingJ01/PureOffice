@@ -112,7 +112,7 @@ fn key(b: &Block) -> String {
     let mut b = b.clone();
     unid(&mut b);
     each_text_mut(std::slice::from_mut(&mut b), &mut |t| for r in &mut t.runs {
-        if r.marks.field().is_some() { r.marks.ext_mut(|e| e.field_id = None); }
+        if r.marks.field().is_some() || r.marks.ruby().is_some() { r.marks.ext_mut(|e| { e.field_id = None; e.ruby_id = None; }); }
         if let Some(i) = &mut r.marks.inline { i.xml = payload(i); }
     });
     format!("{kind}\u{1}{b:?}")

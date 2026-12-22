@@ -70,6 +70,39 @@ fn set_tables_reaches_the_parser() {
     assert_eq!(model.get_cell_formula(0, 1, 4).unwrap().unwrap(), "=SUM($B$2:$B$3)");
 }
 
+// pureoffice: a reference follows its column when another takes its name.
+#[test]
+fn columns_are_told_apart_by_id() {
+    let mut model = new_empty_model();
+    for (c, amount) in [(1, "1"), (2, "10")] {
+        model.set_user_input(0, 2, c, amount.to_string()).unwrap();
+    }
+    let named = |reference: &str, columns: &[(u32, &str)]| {
+        let mut t = table(reference);
+        t.columns = columns.iter().map(|&(id, name)| TableColumn { id, name: name.to_string(), ..Default::default() }).collect();
+        HashMap::from([("Sales".to_string(), t)])
+    };
+    let read = |model: &mut crate::Model| {
+        model.evaluate();
+        (model.get_cell_formula(0, 1, 4).unwrap().unwrap(), model.get_formatted_cell_value(0, 1, 4).unwrap())
+    };
+    model.set_tables(named("A1:B2", &[(1, "Item"), (2, "Amount")]));
+    model.set_user_input(0, 1, 4, "=SUM(Sales[Amount])".to_string()).unwrap();
+    // Item renamed to Amount: the second column is Amount2 now.
+    assert!(model.set_tables(named("A1:B2", &[(1, "Amount"), (2, "Amount2")])));
+    assert_eq!(read(&mut model), ("=SUM(Sales[Amount2])".to_string(), "10".to_string()));
+    // Names swapped.
+    model.set_tables(named("A1:B2", &[(1, "Amount2"), (2, "Amount")]));
+    assert_eq!(read(&mut model), ("=SUM(Sales[Amount])".to_string(), "10".to_string()));
+    // Its column out of the table: the cells stay, not the column named like it.
+    let mut out = crate::Model::from_bytes(&model.to_bytes(), "en").unwrap();
+    out.set_tables(named("A1:A2", &[(1, "Amount")]));
+    assert_eq!(read(&mut out), ("=SUM($B$2)".to_string(), "10".to_string()));
+    // Ids that tell nothing apart: the name decides.
+    model.set_tables(named("A1:B2", &[(0, "Amount"), (0, "Item")]));
+    assert_eq!(read(&mut model), ("=SUM(Sales[Amount])".to_string(), "1".to_string()));
+}
+
 // pureoffice: every form of the reference is stored, shown and moved with rows.
 #[test]
 fn structured_references_keep_their_form() {

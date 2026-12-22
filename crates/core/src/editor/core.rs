@@ -5050,7 +5050,7 @@ impl Core {
         }
         let mut blocks: Vec<Block> = blocks.iter().map(|b| b.fresh_ids()).collect();
         for block in &mut blocks { clear_history(block); }
-        super::fields::number_fields(&mut blocks, super::fields::next_field_id(&self.doc));
+        super::fields::number_pasted(&mut blocks, &self.doc);
         // One table pasted into a table fills its cells.
         if self.paste_table_matrix(&blocks) {
             return;
