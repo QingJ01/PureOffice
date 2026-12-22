@@ -202,7 +202,7 @@ impl Workbook {
         let s = self.x.sheet_mut(&name);
         if s.data_tables.iter().any(|d| d.range.0.max(dt.range.0) <= d.range.2.min(dt.range.2) && d.range.1.max(dt.range.1) <= d.range.3.min(dt.range.3)) { return Err("与已有的模拟运算表重叠 / Overlaps another data table".into()) }
         s.data_tables.push(dt.clone());
-        self.fill_data_table(sheet, &dt)
+        self.fill_data_table(sheet, &dt, false)
     }
 
     /// The data table whose results include a cell.
@@ -211,7 +211,10 @@ impl Workbook {
         self.x.sheets.get(&n)?.data_tables.iter().find(|d| (d.range.0..=d.range.2).contains(&r) && (d.range.1..=d.range.3).contains(&c)).cloned()
     }
 
-    pub(crate) fn fill_data_table(&mut self, sheet: u32, dt: &DataTable) -> Result<(), String> {
+    /// Fill a table's results; `only_sheet` (计算工作表) leaves the other
+    /// sheets' results as they were, all the way through.
+    pub(crate) fn fill_data_table(&mut self, sheet: u32, dt: &DataTable, only_sheet: bool) -> Result<(), String> {
+        let eval = |wb: &mut Self| if only_sheet { wb.model.evaluate_sheet(sheet) } else { wb.model.evaluate() };
         let (r1, c1, r2, c2) = dt.range;
         let inputs: Vec<(i32, i32)> = [dt.row_input, dt.col_input].into_iter().flatten().collect();
         let saved: Vec<String> = inputs.iter().map(|&(r, c)| self.raw_input(sheet, r, c)).collect();
@@ -233,7 +236,7 @@ impl Workbook {
                     _ => unreachable!(),
                 };
                 for (cell, from) in sets { self.model.set_user_input(sheet, cell.0, cell.1, heads.get(&from).map_or("", String::as_str))?; }
-                self.model.evaluate();
+                eval(self);
                 out.push(((r, c), value(self, formula.0, formula.1)));
             }
         }
@@ -242,7 +245,7 @@ impl Workbook {
             // Results are values: text stays text ("001", "=1+1"), an error an error.
             if self.raw_input(sheet, r, c) != text { self.model.set_user_input(sheet, r, c, &text)?; }
         }
-        self.model.evaluate();
+        eval(self);
         Ok(())
     }
 
@@ -252,7 +255,7 @@ impl Workbook {
     pub fn refresh_data_tables(&mut self) -> Result<(), String> {
         for (i, name) in self.sheet_names().into_iter().enumerate() {
             let tables = self.x.sheets.get(&name).map(|s| s.data_tables.clone()).unwrap_or_default();
-            for dt in tables { self.fill_data_table(i as u32, &dt)?; }
+            for dt in tables { self.fill_data_table(i as u32, &dt, false)?; }
         }
         Ok(())
     }

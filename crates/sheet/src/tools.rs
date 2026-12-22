@@ -100,11 +100,18 @@ impl Workbook {
         }).collect()
     }
 
-    /// What typing reproduces the cell: content, with `'` for quoted text.
+    /// What typing reproduces the cell: a formula as written, a constant by
+    /// its value (a number in full, not as its date format shows it; text
+    /// with `'`, so "001" or "5%" stay text).
     pub(crate) fn raw_input(&self, sheet: u32, r: i32, c: i32) -> String {
         let content = self.model.get_cell_content(sheet, r, c).unwrap_or_default();
-        let quoted = self.model.get_cell_style(sheet, r, c).is_ok_and(|s| s.quote_prefix);
-        if quoted && !content.is_empty() && !content.starts_with('\'') { format!("'{content}") } else { content }
+        if content.is_empty() || content.starts_with('=') { return content }
+        let m = self.model.get_model();
+        match m.get_cell_value_by_index(sheet, r, c) {
+            Ok(CellValue::Number(n)) => n.to_string(),
+            Ok(CellValue::String(t)) if m.get_cell_type(sheet, r, c).is_ok_and(|k| k == crate::calc::types::CellType::Text) => format!("'{t}"),
+            _ => content,
+        }
     }
 
     /// Write rows back from `r1` on (formulas shifted by how far they
@@ -233,6 +240,25 @@ impl Workbook {
 mod tests {
     use super::*;
     use crate::history::WorkbookHistory;
+
+    #[test]
+    fn raw_input_keeps_constants_by_value() {
+        let mut w = Workbook::new("raw");
+        // A date with a time the format hides, text that looks like a number.
+        w.model.set_user_input(0, 1, 1, "45292.5").unwrap();
+        w.model.update_range_style(&crate::calc::expressions::types::Area { sheet: 0, row: 1, column: 1, width: 1, height: 1 }, "num_fmt", "yyyy-mm-dd").unwrap();
+        w.model.set_user_input(0, 2, 1, "'001").unwrap();
+        w.model.set_user_input(0, 3, 1, "=A1+1").unwrap();
+        w.model.set_user_input(0, 4, 1, "45000").unwrap();
+        w.model.evaluate();
+        assert_eq!(w.model.get_cell_content(0, 1, 1).unwrap(), "2024-01-01");
+        assert_eq!((w.raw_input(0, 1, 1), w.raw_input(0, 2, 1), w.raw_input(0, 3, 1)), ("45292.5".into(), "'001".into(), "=A1+1".into()));
+        // Sorting moves the date with its time.
+        w.sort_by_keys(0, (1, 1, 4, 1), &[SortKey { column: 1, desc: false }], false).unwrap();
+        let values: Vec<_> = (1..=4).map(|r| w.model.get_model().get_cell_value_by_index(0, r, 1).unwrap()).collect();
+        assert!(values.contains(&CellValue::Number(45292.5)), "{values:?}");
+        assert!(values.contains(&CellValue::String("001".into())), "{values:?}");
+    }
     use pureoffice_opc::FileKind;
 
     fn cell(w: &Workbook, r: i32, c: i32) -> String { w.model.get_formatted_cell_value(0, r, c).unwrap() }

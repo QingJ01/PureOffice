@@ -70,7 +70,7 @@ impl Workbook {
     pub fn recalc_sheet(&mut self, sheet: u32) -> Result<(), String> {
         self.model.evaluate_sheet(sheet);
         let name = self.sheet_name(sheet).unwrap_or_default();
-        for dt in self.x.sheets.get(&name).map(|s| s.data_tables.clone()).unwrap_or_default() { self.fill_data_table(sheet, &dt)?; }
+        for dt in self.x.sheets.get(&name).map(|s| s.data_tables.clone()).unwrap_or_default() { self.fill_data_table(sheet, &dt, true)?; }
         Ok(())
     }
 }
@@ -130,5 +130,23 @@ mod tests {
         let mut r = pureoffice_opc::compatibility::Report::default();
         crate::ext::compat(&other, FileKind::Ods, &mut r);
         assert!(r.issues.iter().any(|i| i.code == "sheet.calc-mode"));
+    }
+
+    #[test]
+    fn sheet_recalculation_with_a_data_table_leaves_other_sheets_alone() {
+        let mut wb = Workbook::new("calc");
+        wb.model.new_sheet().unwrap();
+        // Sheet1: input A1, formula B3 and a column table A4:B5; Sheet2 reads A1.
+        for (s, r, c, v) in [(0, 1, 1, "1"), (0, 3, 2, "=A1*2"), (0, 4, 1, "3"), (0, 5, 1, "4"), (1, 1, 1, "=Sheet1!A1+100")] { wb.model.set_user_input(s, r, c, v).unwrap(); }
+        wb.model.evaluate();
+        wb.create_data_table(0, (3, 1, 5, 2), None, Some((1, 1))).unwrap();
+        wb.set_calc_mode(CalcMode::Manual);
+        wb.model.set_user_input(0, 1, 1, "5").unwrap();
+        wb.model.set_user_input(0, 4, 1, "6").unwrap();
+        wb.recalc_sheet(0).unwrap();
+        assert_eq!((shown(&wb, 0, 3, 2), shown(&wb, 0, 4, 2)), ("10".into(), "12".into()), "this sheet and its table are recalculated");
+        assert_eq!(shown(&wb, 1, 1, 1), "101", "the other sheet keeps its results until it is recalculated");
+        wb.recalc().unwrap();
+        assert_eq!(shown(&wb, 1, 1, 1), "105");
     }
 }
