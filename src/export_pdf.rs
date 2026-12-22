@@ -677,6 +677,11 @@ mod tests {
         wb.add_sparklines(0,pureoffice_sheet::sparklines::SparkKind::Line,(0,(2,2,3,2)),(4,2,4,2)).unwrap();
         let doc=sheet_doc(&wb); let items=sheet_items(&doc.pages[0].items);
         assert!(items.iter().any(|i|matches!(i,Item::Poly {closed:false,pts,stroke:Some(c),..} if pts.len()==2 && *c==rgba(0x376092))));
+        // A blank cell between the values breaks the line.
+        for (c,v) in [(4,"1"),(5,"2"),(7,"3"),(8,"4")] { wb.model.set_user_input(0,2,c,v).unwrap(); }
+        wb.add_sparklines(0,pureoffice_sheet::sparklines::SparkKind::Line,(0,(2,4,2,8)),(4,2,4,2)).unwrap();
+        let doc=sheet_doc(&wb); let items=sheet_items(&doc.pages[0].items);
+        assert_eq!(items.iter().filter_map(|i|if let Item::Poly {closed:false,pts,stroke:Some(c),..}=i {(*c==rgba(0x376092)).then_some(pts.len())} else {None}).collect::<Vec<_>>(),[2,2]);
         // 显示公式 prints formulas instead of values.
         wb.model.set_user_input(0,5,1,"=SUM(B2:B3)").unwrap(); wb.model.evaluate(); wb.set_show_formulas(0,true);
         let doc=sheet_doc(&wb); let items=sheet_items(&doc.pages[0].items);

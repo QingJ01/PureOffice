@@ -52,31 +52,37 @@ impl Workbook {
     }
 
     /// The ranges a cell's formula reads (named ranges resolved), in formula order, without repeats.
-    pub fn precedents(&self, sheet: u32, r: i32, c: i32) -> Vec<Source> {
+    pub fn precedents(&self, sheet: u32, r: i32, c: i32) -> Vec<Source> { self.reads(sheet, r, c).0 }
+
+    /// The same, and whether it may read other cells too, which ones being
+    /// known only once it is evaluated (INDIRECT, OFFSET).
+    pub(crate) fn reads(&self, sheet: u32, r: i32, c: i32) -> (Vec<Source>, bool) {
         let content = self.content_in_ranges(sheet, r, c);
-        let Some(formula) = content.strip_prefix('=') else { return vec![] };
         let mut out = vec![];
-        self.sources(sheet, formula, &mut out, 0);
-        out
+        let open = content.strip_prefix('=').is_some_and(|formula| self.sources(sheet, formula, &mut out, 0));
+        (out, open)
     }
 
-    fn sources(&self, sheet: u32, formula: &str, out: &mut Vec<Source>, depth: u8) {
+    fn sources(&self, sheet: u32, formula: &str, out: &mut Vec<Source>, depth: u8) -> bool {
         let names = self.sheet_names();
+        let mut open = false;
         let at = |s: &Option<String>| match s { None => Some(sheet), Some(n) => names.iter().position(|x| x.eq_ignore_ascii_case(n)).map(|i| i as u32) };
         let mut push = |s: Source| if !out.contains(&s) { out.push(s) };
         for t in get_tokens(formula) {
             match t.token {
                 TokenType::Reference { sheet: s, row, column, .. } => if let Some(s) = at(&s) { push(Source { sheet: s, range: (row, column, row, column) }) },
                 TokenType::Range { sheet: s, left, right } => if let Some(s) = at(&s) { push(Source { sheet: s, range: (left.row.min(right.row), left.column.min(right.column), left.row.max(right.row).min(1_048_576), left.column.max(right.column).min(16_384)) }) },
+                TokenType::Ident(name) if ["INDIRECT", "OFFSET"].iter().any(|f| name.eq_ignore_ascii_case(f)) => open = true,
                 TokenType::Ident(name) if depth < 4 => {
                     // A defined name: its own references (sheet scope first).
                     let defs = self.defined_names();
                     let def = defs.iter().find(|d| d.0.eq_ignore_ascii_case(&name) && d.1 == Some(sheet)).or_else(|| defs.iter().find(|d| d.0.eq_ignore_ascii_case(&name) && d.1.is_none()));
-                    if let Some(d) = def { let mut inner = vec![]; self.sources(sheet, d.2.trim_start_matches('='), &mut inner, depth + 1); for s in inner { push(s) } }
+                    if let Some(d) = def { let mut inner = vec![]; open |= self.sources(sheet, d.2.trim_start_matches('='), &mut inner, depth + 1); for s in inner { push(s) } }
                 }
                 _ => {}
             }
         }
+        open
     }
 
     /// The formula cells (any sheet) that read `sheet!r c`.

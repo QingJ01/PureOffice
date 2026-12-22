@@ -56,8 +56,12 @@ impl SparkGroup {
     pub fn new(sheet: &str, kind: SparkKind) -> SparkGroup {
         // The spreadsheet apps' default look: dark blue series, red highlights.
         let colors = [("colorSeries", 0x376092), ("colorNegative", 0xD00000), ("colorAxis", 0x000000), ("colorMarkers", 0xD00000), ("colorFirst", 0xD00000), ("colorLast", 0xD00000), ("colorHigh", 0xD00000), ("colorLow", 0xD00000)];
-        SparkGroup { sheet: sheet.into(), kind, points: vec![], colors: colors.iter().map(|(k, c)| (k.to_string(), SparkColor::Rgb(*c))).collect(), lines: vec![], extra_attrs: String::new(), extra: String::new() }
+        // Blank cells are gaps, said outright: without it the format means zeros.
+        SparkGroup { sheet: sheet.into(), kind, points: vec![], colors: colors.iter().map(|(k, c)| (k.to_string(), SparkColor::Rgb(*c))).collect(), lines: vec![], extra_attrs: " displayEmptyCellsAs=\"gap\"".into(), extra: String::new() }
     }
+    /// What a line does at a blank cell: "gap" (breaks), "span" (goes on to
+    /// the next value) or, as when the file doesn't say, "zero".
+    pub fn blanks(&self) -> &str { self.extra_attrs.split(" displayEmptyCellsAs=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("zero") }
     pub fn color(&self, key: &str) -> Option<&SparkColor> { self.colors.iter().find(|c| c.0 == key).map(|c| &c.1) }
     pub fn has(&self, p: SparkPoint) -> bool { self.points.contains(&p) }
 }
@@ -152,8 +156,9 @@ pub(crate) fn apply(pkg: &mut pureoffice_opc::Package, wb: &Workbook) {
 pub fn marks(g: &SparkGroup, values: &[Option<f64>], resolve: &dyn Fn(&SparkColor) -> u32) -> Vec<SparkMark> {
     let col = |k: &str, d: u32| g.color(k).map(resolve).unwrap_or(d);
     let series = col("colorSeries", 0x376092);
-    let nums: Vec<(usize, f64)> = values.iter().enumerate().filter_map(|(i, v)| v.map(|v| (i, v))).collect();
-    if nums.is_empty() { return vec![] }
+    if values.iter().all(Option::is_none) { return vec![] }
+    let blank = (g.kind == SparkKind::Line && g.blanks() == "zero").then_some(0.);
+    let nums: Vec<(usize, f64)> = values.iter().enumerate().filter_map(|(i, v)| v.or(blank).map(|v| (i, v))).collect();
     let n = values.len().max(1) as f32;
     let (lo, hi) = nums.iter().fold((f64::MAX, f64::MIN), |(a, b), &(_, v)| (a.min(v), b.max(v)));
     let (first, last) = (nums[0].0, nums[nums.len() - 1].0);
@@ -166,11 +171,16 @@ pub fn marks(g: &SparkGroup, values: &[Option<f64>], resolve: &dyn Fn(&SparkColo
         SparkKind::Line => {
             let y = |v: f64| if hi == lo { 0.5 } else { (pad + (1. - 2. * pad) * (hi - v) / (hi - lo)) as f32 };
             let x = |i: usize| if values.len() == 1 { 0.5 } else { 0.04 + 0.92 * i as f32 / (n - 1.) };
-            let mut out = vec![SparkMark::Line(nums.iter().map(|&(i, v)| (x(i), y(v))).collect(), series)];
+            // One line per run of values; a value with a gap on both sides is a dot.
+            let mut runs: Vec<Vec<(usize, f64)>> = vec![];
             for &(i, v) in &nums {
-                let c = point_color(i, v).or_else(|| g.has(SparkPoint::Markers).then(|| col("colorMarkers", 0xD00000)));
-                if let Some(c) = c { out.push(SparkMark::Dot(x(i), y(v), c)); }
+                match runs.last_mut() { Some(run) if g.blanks() == "span" || run[run.len() - 1].0 + 1 == i => run.push((i, v)), _ => runs.push(vec![(i, v)]) }
             }
+            let mut out: Vec<SparkMark> = runs.iter().filter(|run| run.len() > 1).map(|run| SparkMark::Line(run.iter().map(|&(i, v)| (x(i), y(v))).collect(), series)).collect();
+            for run in &runs { for &(i, v) in run {
+                let c = point_color(i, v).or_else(|| g.has(SparkPoint::Markers).then(|| col("colorMarkers", 0xD00000))).or((run.len() == 1).then_some(series));
+                if let Some(c) = c { out.push(SparkMark::Dot(x(i), y(v), c)); }
+            } }
             out
         }
         SparkKind::Column | SparkKind::WinLoss => {
@@ -326,7 +336,7 @@ mod tests {
         assert_eq!(bars.len(), 3, "zero draws nothing");
         let bytes = wb.save(FileKind::Xlsx).unwrap();
         let xml = Package::read(&bytes).unwrap().text("xl/worksheets/sheet1.xml").unwrap();
-        for needle in ["<x14:sparklineGroup high=\"1\" markers=\"1\"><x14:colorSeries rgb=\"FF376092\"/>", "<xm:f>Sheet1!A1:D1</xm:f><xm:sqref>E1</xm:sqref>", "<x14:sparklineGroup type=\"stacked\">"] { assert!(xml.contains(needle), "{needle}: {xml}"); }
+        for needle in ["<x14:sparklineGroup high=\"1\" markers=\"1\" displayEmptyCellsAs=\"gap\"><x14:colorSeries rgb=\"FF376092\"/>", "<xm:f>Sheet1!A1:D1</xm:f><xm:sqref>E1</xm:sqref>", "<x14:sparklineGroup type=\"stacked\" displayEmptyCellsAs=\"gap\">"] { assert!(xml.contains(needle), "{needle}: {xml}"); }
         let mut back = Workbook::open(&bytes, FileKind::Xlsx, "spark").unwrap();
         assert_eq!(back.x.sparklines, wb.x.sparklines);
         // A foreign group (theme colors, unknown attributes) and another extension survive an edit.
@@ -348,6 +358,42 @@ mod tests {
         let xml = Package::read(&third.save(FileKind::Xlsx).unwrap()).unwrap().text("xl/worksheets/sheet1.xml").unwrap();
         assert!(xml.contains("x14:conditionalFormattings") && !xml.contains(EXT_URI), "{xml}");
         assert!(back.compatibility_report(FileKind::Xls).issues.iter().any(|i| i.code == "sheet.sparklines"));
+    }
+
+    /// A line stops at a blank cell, goes on past it or drops to zero, as the
+    /// group says; the other kinds leave the place empty.
+    #[test]
+    fn lines_break_at_blank_cells_unless_told_otherwise() {
+        let mut wb = Workbook::new("gaps");
+        for (c, v) in [(1, "1"), (3, "3"), (4, "2"), (6, "文字"), (7, "4")] { wb.model.set_user_input(0, 1, c, v).unwrap(); }
+        wb.model.evaluate();
+        wb.add_sparklines(0, SparkKind::Line, (0, (1, 1, 1, 7)), (2, 1, 2, 1)).unwrap();
+        // The columns each line runs over, and those with a dot.
+        let at = |x: f32| ((x - 0.04) / 0.92 * 6.).round() as i32 + 1;
+        let drawn = |wb: &Workbook| {
+            let m = wb.spark_marks(0, 2, 1).unwrap();
+            let lines: Vec<Vec<i32>> = m.iter().filter_map(|m| if let SparkMark::Line(p, _) = m { Some(p.iter().map(|p| at(p.0)).collect()) } else { None }).collect();
+            let dots: Vec<(i32, u32)> = m.iter().filter_map(|m| if let SparkMark::Dot(x, _, c) = m { Some((at(*x), *c)) } else { None }).collect();
+            (lines, dots)
+        };
+        let gaps = (vec![vec![3, 4]], vec![(1, 0x376092), (7, 0x376092)]);
+        assert_eq!(drawn(&wb), gaps, "values on their own are dots");
+        let back = Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "gaps").unwrap();
+        assert_eq!((back.x.sparklines[0].blanks(), drawn(&back)), ("gap", gaps));
+        wb.set_spark_point(0, SparkPoint::High, true);
+        assert_eq!(drawn(&wb).1, [(1, 0x376092), (7, 0xD00000)], "one dot each");
+        wb.set_spark_point(0, SparkPoint::High, false);
+        wb.x.sparklines[0].extra_attrs = " displayEmptyCellsAs=\"span\" manualMax=\"9\"".into();
+        assert_eq!(drawn(&wb), (vec![vec![1, 3, 4, 7]], vec![]));
+        // Not said, as in files by others: zeros, which are then the lowest points.
+        wb.x.sparklines[0].extra_attrs.clear();
+        wb.set_spark_point(0, SparkPoint::Low, true);
+        assert_eq!(drawn(&wb), (vec![vec![1, 2, 3, 4, 5, 6, 7]], vec![(2, 0xD00000), (5, 0xD00000), (6, 0xD00000)]));
+        wb.set_spark_kind(0, SparkKind::Column);
+        assert_eq!(wb.spark_marks(0, 2, 1).unwrap().len(), 4);
+        for c in 1..=7 { wb.model.set_user_input(0, 1, c, "").unwrap(); }
+        wb.set_spark_kind(0, SparkKind::Line);
+        assert_eq!(wb.spark_marks(0, 2, 1).unwrap(), [], "nothing to plot");
     }
 
     #[test]
