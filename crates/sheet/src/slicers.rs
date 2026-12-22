@@ -28,7 +28,12 @@ pub struct Slicer {
     /// The `slicerCacheDefinition` name (also a defined name).
     pub cache: String,
     pub table: String,
+    /// The column's name when the slicer was made or read; renaming the
+    /// header doesn't change which column it is.
     pub column: String,
+    /// The table column's id (`tableColumn id`, as the cache part keeps it):
+    /// what the slicer follows through header renames and column moves.
+    pub column_id: u32,
     pub anchor: ChartAnchor,
     /// The slicer part and the cache part it was read from.
     pub origin: Option<(String, String)>,
@@ -52,7 +57,7 @@ pub(crate) fn read(pkg: &Package, x: &mut crate::ext::Ext) {
         let (Some(tid), Some(cid)) = (tc.attr("tableId").and_then(|v| v.parse::<u32>().ok()), tc.attr("column").and_then(|v| v.parse::<u32>().ok())) else { continue };
         let Some(t) = x.tables.iter().find(|t| t.id == tid) else { continue };
         let Some(col) = t.columns.iter().find(|c| c.id == cid) else { continue };
-        caches.push((root.attr("name").unwrap_or_default().to_string(), rel.target.clone(), t.name.clone(), col.name.clone()));
+        caches.push((root.attr("name").unwrap_or_default().to_string(), rel.target.clone(), t.name.clone(), col.name.clone(), cid));
     }
     if caches.is_empty() { return }
     for (sheet, part) in preserve::sheet_parts(pkg, &main) {
@@ -64,7 +69,7 @@ pub(crate) fn read(pkg: &Package, x: &mut crate::ext::Ext) {
                 let Some(c) = caches.iter().find(|c| c.0 == cache) else { continue };
                 let anchor = drawing.as_ref().and_then(|d| d.children.iter().find(|a| a.find("slicer").is_some_and(|n| n.attr("name") == Some(name)))).and_then(charts::parse_anchor);
                 let Some(anchor) = anchor else { continue };
-                x.slicers.push(Slicer { sheet: sheet.clone(), name: name.into(), caption: s.attr("caption").unwrap_or(name).into(), cache: cache.into(), table: c.2.clone(), column: c.3.clone(), anchor, origin: Some((rel.target.clone(), c.1.clone())) });
+                x.slicers.push(Slicer { sheet: sheet.clone(), name: name.into(), caption: s.attr("caption").unwrap_or(name).into(), cache: cache.into(), table: c.2.clone(), column: c.3.clone(), column_id: c.4, anchor, origin: Some((rel.target.clone(), c.1.clone())) });
             }
         }
     }
@@ -192,9 +197,10 @@ pub(crate) fn apply(pkg: &mut Package, wb: &Workbook) {
             slicer_ids.push(rid);
             for s in fresh {
                 let (tid, cols) = table_id_of(pkg, &s.table).unwrap_or((0, vec![]));
-                let cid = cols.iter().find(|c| c.1 == s.column).map(|c| c.0).unwrap_or(1);
+                // By id: the header may have been renamed since (the table part has the new name).
+                let (cid, source) = cols.iter().find(|c| c.0 == s.column_id).or_else(|| cols.iter().find(|c| c.1 == s.column)).map_or((s.column_id, s.column.as_str()), |c| (c.0, c.1.as_str()));
                 let cpart = pkg.free_name("xl/slicerCaches", "slicerCache", "xml");
-                pkg.put(&cpart, format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<slicerCacheDefinition xmlns=\"{X14}\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"x\" xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" sourceName=\"{}\"><extLst><x:ext uri=\"{{2F2917AC-EB37-4324-AD4E-5DD8C200BD13}}\" xmlns:x15=\"{X15}\"><x15:tableSlicerCache tableId=\"{tid}\" column=\"{cid}\"/></x:ext></extLst></slicerCacheDefinition>", esc(&s.cache), esc(&s.column)), Some(CACHE_CT));
+                pkg.put(&cpart, format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<slicerCacheDefinition xmlns=\"{X14}\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"x\" xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" sourceName=\"{}\"><extLst><x:ext uri=\"{{2F2917AC-EB37-4324-AD4E-5DD8C200BD13}}\" xmlns:x15=\"{X15}\"><x15:tableSlicerCache tableId=\"{tid}\" column=\"{cid}\"/></x:ext></extLst></slicerCacheDefinition>", esc(&s.cache), esc(source)), Some(CACHE_CT));
                 let bid = next_rel_id(&book_rels);
                 book_rels.push(Rel { id: bid.clone(), kind: CACHE_REL.into(), target: cpart, external: false });
                 cache_ids.push(bid);
@@ -240,6 +246,7 @@ impl Workbook {
     /// 插入切片器 for a table column, beside the table.
     pub fn add_slicer(&mut self, sheet: u32, table: usize, column: &str, nth: usize) -> Result<usize, String> {
         let t = self.x.tables.get(table).ok_or("no table")?.clone();
+        let column_id = t.columns.iter().find(|c| c.name == column).ok_or("no column")?.id;
         let names: Vec<String> = self.x.slicers.iter().map(|s| s.name.clone()).chain(self.defined_names().into_iter().map(|d| d.0)).collect();
         let base: String = column.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
         let name = (1..).map(|i| if i == 1 { base.clone() } else { format!("{base} {i}") }).find(|n| !self.x.slicers.iter().any(|s| s.name == *n)).unwrap_or_default();
@@ -248,8 +255,14 @@ impl Workbook {
         let rect = ChartRect { x: x + nth as f64 * 24., y: y + nth as f64 * 24., width: 180., height: 240. };
         let zero = ChartMarker { row: 0, col: 0, row_off: 0, col_off: 0 };
         let anchor = self.rect_anchor(sheet, ChartAnchor::TwoCell { from: zero, to: zero }, rect).ok_or("no position")?;
-        self.x.slicers.push(Slicer { sheet: t.sheet.clone(), name: name.clone(), caption: column.to_string(), cache, table: t.name, column: column.to_string(), anchor, origin: None });
+        self.x.slicers.push(Slicer { sheet: t.sheet.clone(), name: name.clone(), caption: column.to_string(), cache, table: t.name, column: column.to_string(), column_id, anchor, origin: None });
         Ok(self.x.slicers.len() - 1)
+    }
+
+    /// Slicers go with their table column (deleted, or the table converted to a range).
+    pub(crate) fn drop_orphan_slicers(&mut self) {
+        let tables = &self.x.tables;
+        self.x.slicers.retain(|s| tables.iter().any(|t| t.name == s.table && t.columns.iter().any(|c| c.id == s.column_id)));
     }
 
     pub fn remove_slicer(&mut self, i: usize) -> bool { if i < self.x.slicers.len() { self.x.slicers.remove(i); true } else { false } }
@@ -267,7 +280,7 @@ impl Workbook {
         let s = self.x.slicers.get(i)?;
         let (ti, t) = self.x.tables.iter().enumerate().find(|(_, t)| t.name == s.table)?;
         let sheet = self.sheet_names().iter().position(|n| *n == t.sheet)? as u32;
-        let k = t.columns.iter().position(|c| c.name == s.column)?;
+        let k = t.columns.iter().position(|c| c.id == s.column_id)?;
         let col = t.range.1 + k as i32;
         let (a, b) = t.data_rows();
         let mut values: Vec<String> = (a..=b).map(|r| self.model.get_formatted_cell_value(sheet, r, col).unwrap_or_default()).collect();
@@ -375,5 +388,30 @@ mod tests {
         let again = Workbook::open(&back.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "slicers").unwrap();
         assert_eq!((again.x.slicers.len(), again.x.drawings.len()), (1, 1));
         assert!(again.slicer_items(0).is_some());
+    }
+
+    #[test]
+    fn a_slicer_keeps_its_column_through_header_renames_and_column_moves() {
+        let mut wb = book();
+        wb.add_slicer(0, 0, "金额", 0).unwrap();
+        let values = |wb: &Workbook| wb.slicer_items(0).map(|x| x.2.into_iter().map(|v| v.0).collect::<Vec<_>>());
+        // Rename the header, then insert a table column before it (which refreshes the names).
+        wb.model.set_user_input(0, 1, 2, "收入").unwrap();
+        wb.model.insert_columns(0, 2, 1).unwrap();
+        wb.x_adjust(0, false, 2, 1, true);
+        assert_eq!(wb.x.tables[0].columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["地区", "Column2", "收入"]);
+        assert_eq!(values(&wb).unwrap(), ["5", "10", "20", "30"]);
+        let pkg = Package::read(&wb.save(FileKind::Xlsx).unwrap()).unwrap();
+        let cache = pkg.text("xl/slicerCaches/slicerCache1.xml").unwrap();
+        let table = pkg.text("xl/tables/table1.xml").unwrap();
+        assert!(table.contains("<tableColumn id=\"2\" name=\"收入\""), "{table}");
+        assert!(cache.contains("column=\"2\"") && cache.contains("sourceName=\"收入\""), "{cache}");
+        let back = Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "slicers").unwrap();
+        assert_eq!(values(&back).unwrap(), ["5", "10", "20", "30"], "still 金额's values, not the first column's");
+        // Deleting its column takes the slicer with it; an unrelated one stays.
+        wb.add_slicer(0, 0, "地区", 1).unwrap();
+        wb.model.delete_columns(0, 3, 1).unwrap();
+        wb.x_adjust(0, false, 3, 1, false);
+        assert_eq!(wb.x.slicers.iter().map(|s| s.column.as_str()).collect::<Vec<_>>(), ["地区"]);
     }
 }

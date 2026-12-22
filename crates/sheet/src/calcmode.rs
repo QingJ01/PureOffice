@@ -145,6 +145,21 @@ mod tests {
     }
 
     #[test]
+    fn table_edits_keep_manual_results() {
+        let mut wb = Workbook::new("calc");
+        for (r, c, v) in [(1, 1, "1"), (1, 2, "=A1*10"), (3, 1, "名称"), (4, 1, "x")] { wb.model.set_user_input(0, r, c, v).unwrap(); }
+        wb.model.evaluate();
+        wb.set_calc_mode(CalcMode::Manual);
+        wb.model.set_user_input(0, 1, 1, "5").unwrap();
+        let t = wb.create_table(0, (3, 1, 4, 1), true, "TableStyleMedium2", "Table", "Column").unwrap();
+        assert_eq!(shown(&wb, 0, 1, 2), "10", "creating a table is no F9");
+        wb.set_table_flag(t, crate::tables::TableFlag::RowStripes, false, "").unwrap();
+        assert_eq!(shown(&wb, 0, 1, 2), "10", "nor is a 表设计 check box");
+        wb.recalc().unwrap();
+        assert_eq!(shown(&wb, 0, 1, 2), "50");
+    }
+
+    #[test]
     fn sheet_recalculation_with_a_data_table_leaves_other_sheets_alone() {
         let mut wb = Workbook::new("calc");
         wb.model.new_sheet().unwrap();

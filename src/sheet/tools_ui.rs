@@ -224,8 +224,11 @@ impl SheetView {
         // the right get overwritten.
         let split = d.split(cx).ok();
         let sample: Vec<Vec<String>> = (d.rows.0..=d.rows.1.min(d.rows.0 + 5)).map(|r| {
-            let s = self.wb.model.get_cell_content(d.sheet, r, d.column).unwrap_or_default();
-            match &split { Some(sp) if !s.starts_with('=') && !s.is_empty() => pureoffice_sheet::tools::split_text(&s, sp), _ => vec![s] }
+            match (&split, self.wb.split_source(d.sheet, r, d.column)) {
+                (Some(sp), Some(t)) => pureoffice_sheet::tools::split_text(&t, sp),
+                (_, Some(t)) => vec![t],
+                _ => vec![self.wb.model.get_cell_content(d.sheet, r, d.column).unwrap_or_default()],
+            }
         }).collect();
         let width = sample.iter().map(Vec::len).max().unwrap_or(1);
         let overwrite = width > 1 && (d.rows.0..=d.rows.1.min(d.rows.0 + 5000)).any(|r| (d.column + 1..d.column + width as i32).any(|c| !self.wb.model.get_cell_content(d.sheet, r, c).unwrap_or_default().is_empty()));

@@ -382,7 +382,7 @@ impl Workbook {
         self.sync_names(&mut t);
         self.x.tables.push(t);
         self.sync_calc_tables(&[]);
-        self.model.evaluate();
+        self.auto_evaluate();
         Ok(self.x.tables.len() - 1)
     }
 
@@ -431,7 +431,8 @@ impl Workbook {
         if let Some(f) = &mut t.filter { f.range = fr; }
         self.x.tables[i] = t;
         self.sync_calc_tables(&[]);
-        self.model.evaluate();
+        // Manual calculation keeps its cached results until F9.
+        self.auto_evaluate();
         Ok(())
     }
 
@@ -477,6 +478,7 @@ impl Workbook {
         }
         if t.filter.as_ref().is_some_and(|f| !f.cols.is_empty()) { let (a, b) = t.data_rows(); if b >= a { self.model.set_rows_hidden(sheet, a, b, false)?; } }
         self.x.tables.remove(i);
+        self.drop_orphan_slicers();
         self.sync_calc_tables(&[t.name]);
         Ok(())
     }
@@ -546,6 +548,7 @@ impl Workbook {
         let gone: Vec<String> = gone.into_iter().rev().map(|i| self.x.tables.remove(i).name).collect();
         let mine: Vec<usize> = self.x.tables.iter().enumerate().filter(|(_, t)| t.sheet == name && t.header).map(|(i, _)| i).collect();
         for i in mine { let mut t = self.x.tables[i].clone(); self.sync_names(&mut t); self.x.tables[i] = t; }
+        self.drop_orphan_slicers();
         if !gone.is_empty() || self.x.tables.iter().any(|t| t.sheet == name) { self.sync_calc_tables(&gone); }
     }
 

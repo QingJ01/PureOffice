@@ -188,13 +188,22 @@ impl Workbook {
         self.write_rows(sheet, r1, c1, &rows, r2)
     }
 
+    /// What 分列 splits in a cell: its text without the `'` typed to keep it
+    /// text (that marks the input, it isn't data); `None` for an empty cell
+    /// or a formula.
+    pub fn split_source(&self, sheet: u32, r: i32, c: i32) -> Option<String> {
+        let content = self.model.get_cell_content(sheet, r, c).ok()?;
+        if content.is_empty() || content.starts_with('=') { return None }
+        match self.model.get_model().get_cell_value_by_index(sheet, r, c) {
+            Ok(CellValue::String(s)) => Some(s),
+            _ => Some(content),
+        }
+    }
+
     /// 分列: split column `column` of rows r1..=r2 into the columns from
     /// `column` on; returns the most fields any row produced.
     pub fn text_to_columns(&mut self, sheet: u32, column: i32, (r1, r2): (i32, i32), split: &Split) -> Result<usize, String> {
-        let rows: Vec<(i32, Vec<String>)> = (r1..=r2).filter_map(|r| {
-            let content = self.model.get_cell_content(sheet, r, column).ok()?;
-            (!content.is_empty() && !content.starts_with('=')).then(|| (r, split_text(&content, split)))
-        }).collect();
+        let rows: Vec<(i32, Vec<String>)> = (r1..=r2).filter_map(|r| Some((r, split_text(&self.split_source(sheet, r, column)?, split)))).collect();
         let widest = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
         if widest as i32 + column - 1 > 16_384 { return Err("The split fields run past the last column".into()) }
         // Every cell the fields land in, not just the selection, must be editable.
@@ -358,6 +367,13 @@ mod tests {
         assert_eq!((cell(&w, 1, 1), cell(&w, 1, 2), cell(&w, 1, 3)), ("张三".into(), "001".into(), "12".into()));
         assert_eq!(cell(&w, 2, 2), "002");
         assert_eq!(w.model.get_cell_content(0, 3, 1).unwrap(), "=1+1");
+        // A typed `'` keeps text text; it is not part of the first field.
+        w.model.set_user_input(0, 5, 1, "'001,002").unwrap();
+        w.model.set_user_input(0, 6, 1, "'0012345").unwrap();
+        w.text_to_columns(0, 1, (5, 5), &Split::Delimited { chars: vec![','], merge: false }).unwrap();
+        assert_eq!((w.model.get_cell_content(0, 5, 1).unwrap(), cell(&w, 5, 1), cell(&w, 5, 2)), ("'001".into(), "001".into(), "002".into()));
+        w.text_to_columns(0, 1, (6, 6), &Split::Fixed(vec![3])).unwrap();
+        assert_eq!((cell(&w, 6, 1), cell(&w, 6, 2)), ("001".into(), "2345".into()));
         assert!(history.undo(&mut w).unwrap());
         assert_eq!(cell(&w, 1, 1), "张三,001,12");
         assert_eq!(cell(&w, 1, 2), "");

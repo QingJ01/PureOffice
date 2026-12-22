@@ -251,7 +251,8 @@ impl SheetView {
         let border = d.border.map(|i| (BORDERS[i].2, LINES[d.line].2, crate::fd::parse_hex(&d.border_color.read(cx).text).map_or("#000000".to_string(), |c| format!("#{c:06X}"))));
         let init = d.init.clone();
         let writes = changes(&init, &now);
-        let lock = (d.lock != d.lock_init).then_some(d.lock);
+        // The 保护 tab is read-only on a protected sheet; never unlock through it.
+        let lock = (d.lock != d.lock_init && !self.wb.is_sheet_protected(self.sheet())).then_some(d.lock);
         if writes.is_empty() && now.font == init.font && border.is_none() && lock.is_none() { return self.close_dlg(window, cx) }
         let anchor = self.anchor;
         let (r1, c1, r2, c2) = self.wb.selection();
@@ -391,6 +392,11 @@ impl SheetView {
                     .child(crate::fd::hint(tr("选中一个预置后，确定时按所选线条和颜色绘制到所选区域；不选则不更改边框。", "Pick a preset to draw it on the selection with this line and color; with none picked, borders are left as they are.")))
                     .into_any_element()
             }
+            5 if self.wb.is_sheet_protected(self.sheet()) => div().flex().flex_col().gap(px(12.))
+                .child(crate::fd::checkbox("fmt-locked", tr("锁定", "Locked"), d.lock.locked, Family::Sheet).opacity(0.5))
+                .child(crate::fd::checkbox("fmt-hidden", tr("隐藏（保护后不在编辑栏显示公式）", "Hidden (formulas don't show in the formula bar once protected)"), d.lock.hidden, Family::Sheet).opacity(0.5))
+                .child(crate::fd::hint(tr("工作表受保护时不能更改锁定和隐藏。请先在「审阅」中撤销工作表保护。", "Locked and Hidden can't change while the sheet is protected. Unprotect it on the Review tab first.")))
+                .into_any_element(),
             5 => div().flex().flex_col().gap(px(12.))
                 .child(check("fmt-locked", "锁定", "Locked", d.lock.locked, |d| d.lock.locked = !d.lock.locked))
                 .child(check("fmt-hidden", "隐藏（保护后不在编辑栏显示公式）", "Hidden (formulas don't show in the formula bar once protected)", d.lock.hidden, |d| d.lock.hidden = !d.lock.hidden))

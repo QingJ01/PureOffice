@@ -93,8 +93,10 @@ impl SheetView {
     }
 
     /// 锁定单元格: lock or unlock the selection (hidden-formula flag kept).
+    /// Not while the sheet is protected, even one that allows formatting:
+    /// unlocking would open the cells it protects.
     pub fn toggle_cell_lock(&mut self, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Format, cx) { return }
+        if self.refuse(Guard::Locked, cx) { return }
         let (sheet, (r, c)) = (self.sheet(), self.cursor());
         let now = self.wb.cell_lock(sheet, r, c);
         self.wb.set_cell_lock(sheet, self.wb.selection(), CellLock { locked: !now.locked, hidden: now.hidden });
@@ -179,13 +181,13 @@ fn guard_of(id: &str) -> Option<Guard> {
         "sh-paste" | "sh-cut" | "sh-split" | "sh-dedupe" => Guard::Cells,
         "sh-insert-function" | "sh-sum" | "sh-f-sum" | "sh-f-avg" | "sh-f-count" | "sh-f-max" | "sh-f-min" => Guard::Cell,
         "sh-b" | "sh-i" | "sh-u" | "sh-s" | "sh-grow" | "sh-shrink" | "sh-border" | "sh-fill" | "sh-color" | "sh-wrap" | "sh-align-more" | "sh-format-cells" | "sh-brush" | "sh-clear"
-        | "sh-al" | "sh-ac" | "sh-ar" | "sh-vt" | "sh-vm" | "sh-vb" | "sh-cny" | "sh-pct" | "sh-thou" | "sh-lock-cells" | "sh-cell-styles" => Guard::Format,
+        | "sh-al" | "sh-ac" | "sh-ar" | "sh-vt" | "sh-vm" | "sh-vb" | "sh-cny" | "sh-pct" | "sh-thou" | "sh-cell-styles" => Guard::Format,
         "sh-merge" | "sh-cf" | "sh-cf-manager" | "sh-cf-clear" | "sh-data-validation" | "sh-data-validation-clear"
         | "sh-group" | "sh-ungroup" | "sh-subtotal" | "sh-show-detail" | "sh-hide-detail" | "sh-clear-outline"
         | "sh-table" | "sh-table-format" | "sh-table-resize" | "sh-table-convert" | "sh-table-style" | "sh-table-header-filter" | "sh-table-totals"
         | "sh-table-row-bands" | "sh-table-col-bands" | "sh-table-first-col" | "sh-table-last-col"
         | "sh-spark-line" | "sh-spark-column" | "sh-spark-winloss" | "sh-spark-to-line" | "sh-spark-to-column" | "sh-spark-to-winloss" | "sh-spark-high" | "sh-spark-low"
-        | "sh-spark-negative" | "sh-spark-first" | "sh-spark-last" | "sh-spark-markers" | "sh-spark-color" | "sh-spark-marker-color" | "sh-spark-clear" => Guard::Locked,
+        | "sh-spark-negative" | "sh-spark-first" | "sh-spark-last" | "sh-spark-markers" | "sh-spark-color" | "sh-spark-marker-color" | "sh-spark-clear" | "sh-lock-cells" => Guard::Locked,
         "sh-ins-row" | "sh-ins-row2" => Guard::InsertRows,
         "sh-ins-col" | "sh-ins-col2" => Guard::InsertCols,
         "sh-del-row" => Guard::DeleteRows,
@@ -311,6 +313,39 @@ mod tests {
             // Toggle from the Review tab.
             v.toggle_cell_lock(cx);
             assert!(!v.wb.cell_lock(0, 2, 2).locked);
+        });
+    }
+
+    #[gpui::test]
+    fn a_sheet_that_allows_formatting_still_keeps_its_locks(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind_keys); cx.update(super::super::bind_keys);
+        let mut wb = Workbook::new("fmt");
+        wb.fill(0, &[vec!["keep".into()]]).unwrap();
+        // Protected, but 设置单元格格式 allowed.
+        let mut protected = pureoffice_sheet::protection::SheetProtection::new("").protected;
+        protected[2] = false;
+        wb.protect_sheet(0, "", protected);
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "fmt".into(), window, cx));
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        view.update(cx, |v, cx| {
+            assert!(v.allowed(super::Guard::Format) && v.wb.cell_lock(0, 1, 1).locked);
+            v.toggle_cell_lock(cx);
+            assert!(v.wb.cell_lock(0, 1, 1).locked && v.note.is_some());
+            let r = super::super::ribbon::ribbon();
+            let lock = r.commands().into_iter().find(|c| c.id == "sh-lock-cells").unwrap();
+            assert!(!(lock.enabled.unwrap())(v), "锁定单元格 greys out");
+            v.note = None;
+        });
+        // 设置单元格格式 still opens, but its 保护 tab can't unlock.
+        cx.update(|window, app| view.update(app, |v, cx| v.open_format_cells(5, window, cx)));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|_, app| view.update(app, |v, _| { let Some(super::Dlg::Format(d)) = &mut v.dlg else { panic!() }; d.lock.locked = false; }));
+        let ok = cx.debug_bounds("sheet-dialog-confirm").unwrap();
+        cx.simulate_click(ok.center(), Modifiers::default());
+        view.update(cx, |v, cx| {
+            assert!(v.dlg.is_none() && v.wb.cell_lock(0, 1, 1).locked);
+            assert!(!v.wb.range_editable(0, (1, 1, 1, 1)));
+            let _ = cx;
         });
     }
 }
