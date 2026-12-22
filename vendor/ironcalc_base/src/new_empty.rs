@@ -363,6 +363,13 @@ impl<'a> Model<'a> {
         }
         new_worksheet.shared_formulas = shared_formulas;
         self.parser.set_lexer_mode(LexerMode::A1);
+        // pureoffice: the copy's conditional formatting reads the copy too.
+        self.rename_sheet_in_cf(
+            &mut new_worksheet.conditional_formatting,
+            &source_name,
+            source_index,
+            &new_name,
+        );
 
         // Insert the copy right after the source sheet.
         let new_index = source_index as usize + 1;
@@ -489,6 +496,15 @@ impl<'a> Model<'a> {
 
         // Set the mode back to A1
         self.parser.set_lexer_mode(LexerMode::A1);
+
+        // pureoffice: conditional formatting anywhere may name the sheet.
+        for index in 0..self.workbook.worksheets.len() {
+            let worksheet = &mut self.workbook.worksheets[index];
+            let host = worksheet.get_name();
+            let mut rules = std::mem::take(&mut worksheet.conditional_formatting);
+            self.rename_sheet_in_cf(&mut rules, &host, sheet_index, new_name);
+            self.workbook.worksheets[index].conditional_formatting = rules;
+        }
 
         // We reparse all the defined names formulas
         let mut defined_names = Vec::new();
@@ -689,7 +705,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
-    use crate::cf_types::{CfRuleInput, ValueOperator};
+    use crate::cf_types::{CfRule, CfRuleInput, ValueOperator};
     use crate::test::util::new_empty_model;
     use crate::types::{Color, Dxf, Fill};
 
@@ -944,6 +960,70 @@ mod tests {
         assert_eq!(copy_rules.len(), 1);
         assert_eq!(copy_rules[0].range, "A1:A10");
         assert_eq!(copy_rules[0].cf_rule, source_rules[0].cf_rule);
+    }
+
+    #[test]
+    fn test_conditional_formatting_names_the_copied_or_renamed_sheet() {
+        let mut model = new_empty_model();
+        model.new_sheet();
+        let formulas = |model: &Model, sheet: u32| -> Vec<String> {
+            let rules = model.workbook.worksheet(sheet).unwrap();
+            rules
+                .conditional_formatting
+                .iter()
+                .map(|cf| match &cf.cf_rule {
+                    CfRule::Formula { formula, .. } => formula.clone(),
+                    CfRule::CellIs {
+                        formula, formula2, ..
+                    } => format!("{formula}|{}", formula2.clone().unwrap_or_default()),
+                    _ => String::new(),
+                })
+                .collect()
+        };
+        for formula in [
+            "=Sheet1!$D$1>A1",
+            "Sheet2!$D$1>A1",
+            "A1=\"Sheet1!D1\"",
+            "SUM( A1,1 )>2",
+        ] {
+            model
+                .add_conditional_formatting(
+                    0,
+                    "A1:A3",
+                    CfRuleInput::Formula {
+                        formula: formula.to_string(),
+                        format: red_fill(),
+                        stop_if_true: false,
+                    },
+                )
+                .unwrap();
+        }
+        model
+            .add_conditional_formatting(
+                1,
+                "B2",
+                CfRuleInput::CellIs {
+                    operator: ValueOperator::Between,
+                    formula: "Sheet1!$D$1".to_string(),
+                    formula2: Some("Sheet1!$D$2".to_string()),
+                    format: red_fill(),
+                    stop_if_true: false,
+                },
+            )
+            .unwrap();
+        let source = formulas(&model, 0);
+
+        let (_, copy) = model.duplicate_sheet(0).unwrap();
+        assert_eq!(formulas(&model, 0), source);
+        let copied = formulas(&model, copy);
+        assert_eq!(copied[0], source[0].replace("Sheet1!", "'Sheet1 (1)'!"));
+        assert_eq!(copied[1..], source[1..]);
+
+        model.rename_sheet_by_index(0, "Data").unwrap();
+        assert_eq!(formulas(&model, 0)[0], source[0].replace("Sheet1!", "Data!"));
+        assert_eq!(formulas(&model, 0)[1..], source[1..]);
+        assert_eq!(formulas(&model, copy), copied);
+        assert_eq!(formulas(&model, 2), ["Data!$D$1|Data!$D$2"]);
     }
 
     #[test]

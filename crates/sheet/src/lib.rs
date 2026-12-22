@@ -338,14 +338,7 @@ impl Workbook {
         let mut validation_renames = vec![];
         for (sheet_name, rules) in &mut self.validations {
             let mut changed = false;
-            for rule in rules {
-                for slot in [&mut rule.formula1, &mut rule.formula2] {
-                    if let Some(formula) = slot.as_deref() && let Some(next) = data_validation::renamed_sheet_references(formula, &old_name, new_name) {
-                        *slot = Some(next);
-                        changed = true;
-                    }
-                }
-            }
+            for rule in rules { changed |= rule.rename_sheet(&old_name, new_name); }
             if changed { validation_renames.push(sheet_name.clone()); }
         }
         self.validation_dirty.extend(validation_renames);

@@ -45,6 +45,10 @@
 - 导出 xlsx 时写 `Table1[列]`；列名含字母、数字、空格、下划线以外的字符时仍写区域。
 - `Model::get_cell_formula_ranges` 返回把结构化引用换成区域的公式，供追踪引用单元格和 XLS 导出使用。
 
+## IronCalc 条件格式跟随工作表
+
+`src/new_empty.rs` 的 `duplicate_sheet` 和 `rename_sheet_by_index` 同时改写条件格式公式里的工作表名：副本里指向原表自己的引用改为指向副本，重命名后所有工作表的规则都用新名字；指向其他工作表的引用、文字里的表名和没有涉及的公式保持原样。上游只处理单元格公式和定义名称，规则仍指向原表，或在重命名后失效。`src/actions.rs` 增加 `Model::rename_sheet_in_cf`，并把逐项改写规则公式的函数改成接收一个改写函数（`map_cf_rule_formulas`），与插入删除行列共用。测试：`src/new_empty.rs` 的 `test_conditional_formatting_names_the_copied_or_renamed_sheet`，以及 `crates/sheet/src/sheets.rs` 的 `a_copys_rules_read_the_copy`。
+
 ## IronCalc 视图位置
 
 `src/user_model/ui.rs` 增加公开的 `UserModel::get_top_left_visible_cell(sheet)`：返回任一工作表视图的首个可见行、列，不必先选中该表。上游只能通过 `get_selected_view` 读当前工作表。保存拆分窗口时用它写出主窗格的滚动位置（`crates/sheet/src/panes.rs`）。测试在 `src/test/user_model/test_view.rs`。

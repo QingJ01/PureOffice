@@ -50,7 +50,11 @@ impl Workbook {
         let Some(copy) = self.sheet_name(index) else { return Err("Copied sheet is missing".into()) };
         if let Some(filter) = self.filters.get(&source).cloned() { self.filters.insert(copy.clone(), filter); }
         if let Some(print) = self.print.get(&source).cloned() { self.print.insert(copy.clone(), print); self.print_dirty.insert(copy.clone()); }
-        if let Some(rules) = self.validations.get(&source).cloned() { self.validations.insert(copy.clone(), rules); }
+        if let Some(mut rules) = self.validations.get(&source).cloned() {
+            // As in the copied cells' formulas, the sheet's own name now means the copy.
+            for rule in &mut rules { rule.rename_sheet(&source, &copy); }
+            self.validations.insert(copy.clone(), rules);
+        }
         self.validation_dirty.insert(copy.clone());
         if !self.comments_locked.contains(&source) && let Some(notes) = self.comments.get(&source).cloned() { self.comments.insert(copy.clone(), notes); }
         self.x.copied(&source, &copy);
@@ -215,6 +219,50 @@ mod tests {
         assert!(w.comment_at(0, 1, 1).is_some());
         assert!(history.redo(&mut w).unwrap());
         assert_eq!(w.sheet_names().len(), 4);
+    }
+
+    /// 数据验证 and 条件格式 of a copy that name their own sheet read the copy,
+    /// also after saving; what they say of other sheets stays.
+    #[test]
+    fn a_copys_rules_read_the_copy() {
+        use crate::calc::cf_types::CfRuleInput;
+        use crate::data_validation::{DataValidation, DvKind, DvOperator};
+        let mut w = Workbook::new("rules");
+        w.model.new_sheet().unwrap();
+        w.rename_sheet(0, "甲's").unwrap();
+        for (r, v) in ["一", "二", "三"].iter().enumerate() { w.model.set_user_input(0, r as i32 + 1, 1, v).unwrap(); w.model.set_user_input(1, r as i32 + 1, 1, &format!("外{v}")).unwrap(); }
+        w.model.set_user_input(0, 1, 4, "5").unwrap();
+        w.model.set_user_input(0, 1, 3, "3").unwrap();
+        let rule = |sqref: &str, kind, f1: &str, f2: Option<&str>| DataValidation { sqref: sqref.into(), kind, operator: DvOperator::Between, formula1: Some(f1.into()), formula2: f2.map(Into::into), show_error: true, ..Default::default() };
+        w.dv_add(0, rule("B1", DvKind::List, "'甲''s'!$A$1:$A$3", None)).unwrap();
+        w.dv_add(0, rule("B2", DvKind::List, "Sheet2!$A$1:$A$3", None)).unwrap();
+        w.dv_add(0, rule("B3", DvKind::Whole, "Sheet2!$D$1", Some("'甲''s'!$D$1"))).unwrap();
+        w.model.add_conditional_formatting(0, "C1", CfRuleInput::Formula { formula: "'甲''s'!$D$1>4".into(), format: crate::fill_style(Some("#FF0000"), None), stop_if_true: false }).unwrap();
+        let before = w.dv_list(0);
+        let copy = w.copy_sheet(0, None).unwrap();
+        let name = w.sheet_name(copy).unwrap();
+        let quoted = format!("'{}'", name.replace('\'', "''"));
+        assert_eq!(w.dv_list(0), before, "the source keeps its own");
+        let formulas = |w: &Workbook| w.dv_list(copy).into_iter().map(|r| (r.formula1.unwrap(), r.formula2)).collect::<Vec<_>>();
+        let want = vec![(format!("{quoted}!$A$1:$A$3"), None), ("Sheet2!$A$1:$A$3".to_string(), None), ("Sheet2!$D$1".to_string(), Some(format!("{quoted}!$D$1")))];
+        assert_eq!(formulas(&w), want);
+        let red = |w: &Workbook, sheet| w.model.get_extended_cell_style(sheet, 1, 3).unwrap().style.fill.color != Color::None;
+        assert!(red(&w, 0) && red(&w, copy));
+        // A change on the copy counts there, and only there.
+        w.model.set_user_input(copy, 2, 1, "新").unwrap();
+        w.model.set_user_input(copy, 1, 4, "1").unwrap();
+        let back = Workbook::open(&w.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "rules").unwrap();
+        for w in [&w, &back] {
+            assert_eq!(formulas(w), want);
+            assert_eq!((w.dv_list_values(copy, 1, 2), w.dv_list_values(0, 1, 2)), (vec!["一".into(), "新".into(), "三".into()], vec!["一".into(), "二".into(), "三".into()]));
+            assert_eq!(w.dv_list_values(copy, 2, 2), ["外一", "外二", "外三"]);
+            assert_eq!((red(w, 0), red(w, copy)), (true, false));
+        }
+        // Renaming takes the conditional format along too.
+        w.rename_sheet(0, "乙").unwrap();
+        assert!(red(&w, 0) && !red(&w, copy));
+        w.model.set_user_input(0, 1, 4, "0").unwrap();
+        assert!(!red(&w, 0));
     }
 
     #[test]

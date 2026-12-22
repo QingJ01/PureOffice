@@ -141,6 +141,17 @@ pub struct DataValidation {
     pub error: String,
 }
 
+impl DataValidation {
+    /// The rule's formulas name the sheet `old` as `new`; whether any did.
+    pub(crate) fn rename_sheet(&mut self, old: &str, new: &str) -> bool {
+        let mut changed = false;
+        for slot in [&mut self.formula1, &mut self.formula2] {
+            if let Some(next) = slot.as_deref().and_then(|f| renamed_sheet_references(f, old, new)) { *slot = Some(next); changed = true; }
+        }
+        changed
+    }
+}
+
 impl Default for DataValidation {
     fn default() -> Self {
         Self {
