@@ -94,7 +94,12 @@ impl Ext {
             (t.sheet, t.part, t.id) = (to.to_string(), None, 0);
             self.tables.push(t);
         }
-        let copies: Vec<crate::sparklines::SparkGroup> = self.sparklines.iter().filter(|g| g.sheet == from).map(|g| crate::sparklines::SparkGroup { sheet: to.to_string(), ..g.clone() }).collect();
+        // The copy's sparklines draw from the copy where they drew from their own sheet.
+        let copies: Vec<crate::sparklines::SparkGroup> = self.sparklines.iter().filter(|g| g.sheet == from).map(|g| {
+            let mut g = crate::sparklines::SparkGroup { sheet: to.to_string(), ..g.clone() };
+            for l in &mut g.lines { if let Some(d) = crate::data_validation::renamed_sheet_references(&l.data, from, to) { l.data = d; } }
+            g
+        }).collect();
         self.sparklines.extend(copies);
     }
 

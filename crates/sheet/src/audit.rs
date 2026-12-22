@@ -108,7 +108,7 @@ impl Workbook {
         let area = calc::expressions::types::Area { sheet, row: r, column: c, width: 1, height: 1 };
         if self.model.get_cell_style(sheet, r, c)?.num_fmt == "@" { self.model.update_range_style(&area, "num_fmt", "general")?; }
         self.model.set_user_input(sheet, r, c, &v)?;
-        self.model.evaluate();
+        self.auto_evaluate();
         Ok(())
     }
 

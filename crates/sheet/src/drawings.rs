@@ -140,6 +140,11 @@ fn recognize(anchor: &Node, sheet: &str, part: &str, pkg: &Package, rels: &[Rel]
     Some(d)
 }
 
+/// Where a shape anchor's text body is in the part's XML.
+fn obj_body(anchor: &Node) -> Option<(usize, usize)> {
+    anchor.children.iter().find(|n| n.name == "sp")?.child("txBody").map(|b| b.span)
+}
+
 fn anchors(root: &Node) -> impl Iterator<Item = &Node> {
     root.children.iter().filter(|a| matches!(a.name.as_str(), "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor"))
 }
@@ -169,8 +174,9 @@ pub fn text_color(fill: Option<u32>) -> u32 {
     if r * 299 + g * 587 + b * 114 > 150_000 { 0 } else { 0xFFFFFF }
 }
 
-/// A fresh anchor for `d` (cNvPr `id`; `embed` is a picture's image rel).
-fn anchor_xml(d: &Drawing, id: u32, embed: &str, rect: Option<ChartRect>) -> String {
+/// A fresh anchor for `d` (cNvPr `id`; `embed` is a picture's image rel);
+/// `body` is a shape's text body kept as read.
+fn anchor_xml(d: &Drawing, id: u32, embed: &str, rect: Option<ChartRect>, body: Option<&str>) -> String {
     let (tag, position) = match d.anchor {
         ChartAnchor::TwoCell { from, to } => ("twoCellAnchor", format!("{}{}", charts::marker_xml("from", from), charts::marker_xml("to", to))),
         ChartAnchor::OneCell { from, width, height } => ("oneCellAnchor", format!("{}<xdr:ext cx=\"{width}\" cy=\"{height}\"/>", charts::marker_xml("from", from))),
@@ -194,7 +200,7 @@ fn anchor_xml(d: &Drawing, id: u32, embed: &str, rect: Option<ChartRect>) -> Str
                 d.text.split('\n').map(|t| format!("<a:p><a:pPr algn=\"{algn}\"/><a:r><a:rPr lang=\"zh-CN\" sz=\"1100\">{}</a:rPr><a:t>{}</a:t></a:r></a:p>", color_xml(ink), esc(t))).collect()
             };
             let anchor = if *kind == ShapeKind::TextBox { "t" } else { "ctr" };
-            let text = if *kind == ShapeKind::Line { String::new() } else { format!(r#"<xdr:txBody><a:bodyPr vertOverflow="clip" horzOverflow="clip" wrap="square" rtlCol="0" anchor="{anchor}"/><a:lstStyle/>{paras}</xdr:txBody>"#) };
+            let text = if *kind == ShapeKind::Line { String::new() } else if let Some(body) = body { body.to_string() } else { format!(r#"<xdr:txBody><a:bodyPr vertOverflow="clip" horzOverflow="clip" wrap="square" rtlCol="0" anchor="{anchor}"/><a:lstStyle/>{paras}</xdr:txBody>"#) };
             format!(r#"<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="{id}" name="{name}"/><xdr:cNvSpPr{txbox}/></xdr:nvSpPr><xdr:spPr>{xfrm}<a:prstGeom prst="{}"><a:avLst/></a:prstGeom>{fill}{line}</xdr:spPr>{text}</xdr:sp>"#, kind.prst())
         }
     };
@@ -235,7 +241,10 @@ pub(crate) fn apply(pkg: &mut Package, wb: &Workbook) {
             }
             let embed = a.find("blip").and_then(|b| b.attr("embed")).unwrap_or_default().to_string();
             let embed = if matches!((&now.kind, &o.base.kind), (DrawKind::Picture { data: x, .. }, DrawKind::Picture { data: y, .. }) if x == y) { embed } else { add_image(pkg, &mut rels, &draw, &now) };
-            edits.push((a.span, anchor_xml(&now, o.id, &embed, sheet_index.and_then(|s| wb.anchor_rect(s, d.anchor)))));
+            // Text not edited: its body stays as read (runs, sizes, colours), only
+            // the shape's own properties are rewritten.
+            let body = obj_body(a).filter(|_| now.text == o.base.text).map(|(s, e)| xml[s..e].to_string());
+            edits.push((a.span, anchor_xml(&now, o.id, &embed, sheet_index.and_then(|s| wb.anchor_rect(s, d.anchor)), body.as_deref())));
         }
         edits.sort_by_key(|(span, _)| span.0);
         for ((start, end), rep) in edits.into_iter().rev() { xml.replace_range(start..end, &rep); }
@@ -243,7 +252,7 @@ pub(crate) fn apply(pkg: &mut Package, wb: &Workbook) {
         for d in wanted.iter().filter(|d| !d.origin.as_ref().is_some_and(|o| o.part == draw && kept.contains(&o.id))) {
             id += 1;
             let embed = if d.is_picture() { add_image(pkg, &mut rels, &draw, d) } else { String::new() };
-            xml = charts::append(&xml, &anchor_xml(d, id, &embed, sheet_index.and_then(|s| wb.anchor_rect(s, d.anchor))));
+            xml = charts::append(&xml, &anchor_xml(d, id, &embed, sheet_index.and_then(|s| wb.anchor_rect(s, d.anchor)), None));
         }
         // Image relationships no anchor uses any more.
         rels.retain(|r| !r.kind.ends_with("/image") || xml.contains(&format!("\"{}\"", r.id)));
@@ -421,6 +430,33 @@ mod tests {
         assert_eq!(back.x.drawings.len(), 1);
         assert_eq!(back.drawing_rect(&back.x.drawings[0]).unwrap().x, r.x + 200.);
         assert_eq!(back.charts.len(), 1);
+    }
+
+    #[test]
+    fn recolouring_keeps_an_imported_text_body() {
+        let mut w = Workbook::new("draw");
+        w.add_shape(0, ShapeKind::TextBox).unwrap();
+        w.x.drawings[0].text = "plain".into();
+        let mut pkg = Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap();
+        // Rich runs another application wrote: bold, a size and a colour.
+        let part = "xl/drawings/drawing1.xml";
+        let xml = pkg.text(part).unwrap();
+        let start = xml.find("<xdr:txBody>").unwrap();
+        let end = xml.find("</xdr:txBody>").unwrap() + "</xdr:txBody>".len();
+        let rich = r#"<xdr:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr algn="r"/><a:r><a:rPr lang="en-US" sz="1800" b="1"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill></a:rPr><a:t>Bold</a:t></a:r><a:r><a:rPr lang="en-US" sz="900"/><a:t> small</a:t></a:r></a:p></xdr:txBody>"#;
+        pkg.put(part, format!("{}{rich}{}", &xml[..start], &xml[end..]), None);
+        let mut w = Workbook::open(&pkg.write(), FileKind::Xlsx, "x").unwrap();
+        assert_eq!(w.x.drawings[0].text, "Bold small");
+        w.x.drawings[0].fill = Some(0x00B050);
+        let saved = Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap();
+        let xml = saved.text(part).unwrap();
+        assert!(xml.contains(rich), "{xml}");
+        assert!(xml.contains("00B050"), "{xml}");
+        // Editing the text itself writes the new text.
+        let mut w = Workbook::open(&saved.write(), FileKind::Xlsx, "x").unwrap();
+        w.x.drawings[0].text = "new".into();
+        let xml = Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap().text(part).unwrap();
+        assert!(xml.contains("<a:t>new</a:t>") && !xml.contains("Bold"), "{xml}");
     }
 
     #[test]

@@ -371,6 +371,26 @@ mod tests {
     }
 
     #[test]
+    fn copied_sheet_sparklines_draw_from_the_copy() {
+        let mut wb = book();
+        wb.model.new_sheet().unwrap();
+        // On Sheet1: one from its own row 1, one from Sheet2.
+        wb.add_sparklines(0, SparkKind::Line, (0, (1, 1, 1, 4)), (1, 5, 1, 5)).unwrap();
+        wb.add_sparklines(0, SparkKind::Line, (1, (1, 1, 1, 4)), (2, 5, 2, 5)).unwrap();
+        let copy = wb.copy_sheet(0, None).unwrap();
+        let name = wb.sheet_name(copy).unwrap();
+        let mut data: Vec<String> = wb.x.sparklines.iter().filter(|g| g.sheet == name).flat_map(|g| g.lines.iter().map(|l| l.data.clone())).collect();
+        data.sort();
+        let own = format!("{}!A1:D1", if name.chars().all(|c| c.is_alphanumeric() || c == '_') { name.clone() } else { format!("'{name}'") });
+        assert_eq!(data, [own.clone(), "Sheet2!A1:D1".to_string()]);
+        // Editing the copy's data moves its sparkline, not the original's.
+        wb.model.set_user_input(copy, 1, 1, "9").unwrap();
+        wb.model.evaluate();
+        assert_eq!(wb.spark_values(copy, &own)[0], Some(9.));
+        assert_eq!(wb.spark_values(0, "Sheet1!A1:D1")[0], Some(3.));
+    }
+
+    #[test]
     fn sparklines_follow_inserted_rows() {
         let mut wb = book();
         wb.add_sparklines(0, SparkKind::Column, (0, (1, 1, 2, 4)), (1, 5, 2, 5)).unwrap();

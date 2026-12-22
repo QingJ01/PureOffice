@@ -133,6 +133,18 @@ mod tests {
     }
 
     #[test]
+    fn converting_a_text_number_keeps_manual_results() {
+        let mut wb = Workbook::new("calc");
+        for (r, c, v) in [(1, 1, "1"), (1, 2, "=A1*10"), (2, 1, "'7")] { wb.model.set_user_input(0, r, c, v).unwrap(); }
+        wb.model.evaluate();
+        wb.set_calc_mode(CalcMode::Manual);
+        wb.model.set_user_input(0, 1, 1, "5").unwrap();
+        wb.convert_text_number(0, 2, 1).unwrap();
+        assert_eq!(wb.model.get_cell_type(0, 2, 1).unwrap(), crate::calc::types::CellType::Number);
+        assert_eq!(shown(&wb, 0, 1, 2), "10", "F9 has not been pressed");
+    }
+
+    #[test]
     fn sheet_recalculation_with_a_data_table_leaves_other_sheets_alone() {
         let mut wb = Workbook::new("calc");
         wb.model.new_sheet().unwrap();

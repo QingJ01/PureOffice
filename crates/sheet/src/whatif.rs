@@ -116,7 +116,8 @@ impl Workbook {
                     for (j, c) in (c1..=c2).enumerate() {
                         let content = self.model.get_cell_content(sheet, r, c).unwrap_or_default();
                         let value = self.model.get_model().get_cell_value_by_index(sheet, r, c);
-                        let v = if content.starts_with('=') { match &value { Ok(CellValue::Number(n)) => n.to_string(), Ok(CellValue::Boolean(b)) => if *b { "TRUE".into() } else { "FALSE".into() }, Ok(CellValue::String(s)) => s.clone(), _ => String::new() } } else { content };
+                        // Numbers by value (a date's hidden time kept), formulas by their result.
+                        let v = match &value { Ok(CellValue::Number(n)) => n.to_string(), _ if !content.starts_with('=') => content, Ok(CellValue::Boolean(b)) => if *b { "TRUE".into() } else { "FALSE".into() }, Ok(CellValue::String(s)) => s.clone(), _ => String::new() };
                         if v.is_empty() { continue }
                         let (row, col) = (tr + i as i32, tc + j as i32);
                         self.model.set_user_input(ts, row, col, &v)?;
@@ -393,6 +394,12 @@ mod tests {
         assert_eq!(value(7), CellValue::String("=1+1".into()));
         assert!(!wb.model.get_cell_content(0, 2, 7).unwrap().starts_with("=1"));
         assert_eq!(value(8), CellValue::Number(7.));
+        // A date whose format hides its time is copied by value.
+        wb.model.set_user_input(0, 2, 3, "45292.5").unwrap();
+        wb.model.update_range_style(&calc::expressions::types::Area { sheet: 0, row: 2, column: 3, width: 1, height: 1 }, "num_fmt", "yyyy-mm-dd").unwrap();
+        wb.model.evaluate();
+        assert_eq!(wb.advanced_filter(0, (1, 1, 2, 3), (0, (5, 1, 5, 1)), Some((0, 1, 6)), false).unwrap(), 1);
+        assert_eq!(wb.model.get_model().get_cell_value_by_index(0, 2, 8).unwrap(), CellValue::Number(45292.5));
     }
 
     #[test]
