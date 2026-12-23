@@ -494,7 +494,7 @@ impl Workbook {
             if nested && let Some(o) = self.outline_mut(sheet) { match o.level(true, s) { 0 => o.rows.remove(&(e + 1)), l => o.rows.insert(e + 1, l) }; }
             self.group(sheet, true, s, e)?;
         }
-        self.model.evaluate();
+        self.auto_evaluate();
         Ok((r1, c1, last + 1, c2))
     }
 
@@ -511,7 +511,7 @@ impl Workbook {
         o.rows.retain(|r, _| !(r1..=r2 + 1).contains(r));
         o.rows_collapsed.retain(|(r, _)| !(r1 - 1..=r2 + 1).contains(r));
         self.refresh_hidden(sheet, true, r1, r2.max(r1))?;
-        self.model.evaluate();
+        self.auto_evaluate();
         Ok((r1, c1, r2, c2))
     }
 }
@@ -838,6 +838,28 @@ mod tests {
 
     /// A total that would land under a merged cell: no row of the ones
     /// already put in stays.
+    /// 手动计算: subtotals get their results, other formulas wait for F9.
+    #[test]
+    fn subtotals_leave_other_formulas_alone_in_manual_mode() {
+        use crate::calcmode::CalcMode;
+        let mut wb = sales();
+        wb.model.new_sheet().unwrap();
+        // One on another sheet, one beside the list.
+        for (s, r, c, v) in [(1, 1, 1, "1"), (1, 1, 2, "=A1*10"), (0, 1, 6, "=Sheet2!A1*10")] { wb.model.set_user_input(s, r, c, v).unwrap(); }
+        wb.model.evaluate();
+        wb.set_calc_mode(CalcMode::Manual);
+        wb.model.set_user_input(1, 1, 1, "5").unwrap();
+        let text = |wb: &Workbook, s: u32, r: i32, c: i32| wb.model.get_formatted_cell_value(s, r, c).unwrap();
+        let spec = Subtotal { by: 1, func: 9, cols: vec![3], replace: true, label: "汇总".into(), grand: "总计".into() };
+        let range = wb.subtotal(0, (1, 1, 7, 3), &spec).unwrap();
+        assert_eq!([4, 8, 10, 11].map(|r| text(&wb, 0, r, 3)), ["30", "13", "4", "47"]);
+        assert_eq!((text(&wb, 1, 1, 2), text(&wb, 0, 1, 6)), ("10".into(), "10".into()));
+        wb.remove_subtotals(0, range).unwrap();
+        assert_eq!((text(&wb, 1, 1, 2), text(&wb, 0, 1, 6)), ("10".into(), "10".into()));
+        wb.recalc().unwrap();
+        assert_eq!((text(&wb, 1, 1, 2), text(&wb, 0, 1, 6)), ("50".into(), "50".into()));
+    }
+
     #[test]
     fn a_refused_subtotal_changes_nothing() {
         let mut wb = Workbook::new("merged");

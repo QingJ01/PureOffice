@@ -270,7 +270,7 @@ pub fn ribbon() -> Ribbon<SlidesView> {
             ]),
             Ctl::Menu { cmd: C::new("sl-section", "节", "Section", "text_paragraph", |v, w, cx| v.open_section_dialog(w, cx)).enabled(not_master), items: fixed(vec![
                 Item::new("新增节", "Add section", Some("add"), |v: &mut SlidesView, w, cx| v.open_section_dialog(w, cx)),
-                Item::new("重命名节", "Rename section", Some("edit"), |v: &mut SlidesView, w, cx| { if let Some((at, _)) = v.pres.section_of(v.current) { v.current = at; } v.open_section_dialog(w, cx) }),
+                Item::new("重命名节", "Rename section", Some("edit"), |v: &mut SlidesView, w, cx| { v.end_edit(w, cx); if let Some((at, _)) = v.pres.section_of(v.current).filter(|_| !v.editing) { v.go_to_slide(at); } v.open_section_dialog(w, cx) }),
                 Item::new("删除节", "Remove section", Some("delete"), |v: &mut SlidesView, _, cx| v.remove_section(cx)),
             ]), big: false },
         ]),

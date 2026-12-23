@@ -1738,3 +1738,35 @@ fn selection_pane_names_hidden_objects_and_order_round_trip() {
     assert!(xml.contains(r#"<p:cNvPr id="7" name="New" descr="alt &quot;t&quot; &gt; x" hidden="1"><a:hlinkClick r:id="rId3"/></p:cNvPr>"#), "{xml}");
     s.hidden = false;assert!(shape_xml(&s).contains(r#"<p:cNvPr id="7" name="New" descr="alt &quot;t&quot; &gt; x">"#));
 }
+
+/// `<p:sldIdLst />` from another program is a list already: slides and layouts go into it, not into a second one.
+#[test]
+fn empty_id_lists_are_filled_however_they_are_written() {
+    fn swap(pkg: &mut pureoffice_opc::Package, part: &str, list: &str, new: &str) {
+        let xml = pkg.text(part).unwrap();
+        let (a, b) = crate::xml::child_span(&xml, list).unwrap();
+        pkg.put(part, format!("{}{new}{}", &xml[..a], &xml[b..]), None);
+    }
+    let one = |p: &Presentation, part: &str, tag: &str| assert_eq!(p.pkg.text(part).unwrap().matches(tag).count(), 1, "{tag}");
+    const MAIN: &str = "ppt/presentation.xml";
+    for form in ["<X/>", "<X />", "<X></X>", "<X></X >"] {
+        let mut p = Presentation::new();
+        swap(&mut p.pkg, MAIN, "sldIdLst", &form.replace('X', "p:sldIdLst"));
+        let mut p = Presentation::open(&p.pkg.write()).unwrap();
+        p.add_slide(None, None);
+        let n = p.slides.len();
+        let back = Presentation::open(&p.save().unwrap()).unwrap();
+        assert_eq!(back.slides.len(), n, "{form}");
+        one(&back, MAIN, "<p:sldIdLst");
+
+        let mut p = Presentation::new();
+        let master = p.slide_masters()[0].clone();
+        swap(&mut p.pkg, &master, "sldLayoutIdLst", &form.replace('X', "p:sldLayoutIdLst"));
+        let mut p = Presentation::open(&p.pkg.write()).unwrap();
+        let layout = p.add_master_layout(&master, "新版式").unwrap();
+        let back = Presentation::open(&p.save().unwrap()).unwrap();
+        one(&back, &master, "<p:sldLayoutIdLst");
+        assert!(back.layouts().iter().any(|l| l.0 == layout && l.1 == "新版式"), "{form}");
+        assert_eq!(back.pkg.text(&master).unwrap().matches("<p:sldLayoutId ").count(), 1, "{form}");
+    }
+}

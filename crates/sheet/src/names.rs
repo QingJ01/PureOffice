@@ -43,11 +43,11 @@ impl Workbook {
         } else {formula.to_string()};
         check.is_valid_defined_name(name,scope,&formula)?;
         if let Some((old,old_scope))=old {self.model.update_defined_name(old,old_scope,name,scope,&formula)?;} else {self.model.new_defined_name(name,scope,&formula)?;}
-        self.model.evaluate();Ok(())
+        self.auto_evaluate();Ok(())
     }
 
     pub fn remove_defined_name(&mut self,name:&str,scope:Option<u32>) -> Result<(),String> {
-        self.model.delete_defined_name(name,scope)?;self.model.evaluate();Ok(())
+        self.model.delete_defined_name(name,scope)?;self.auto_evaluate();Ok(())
     }
 
     pub fn name_box(&mut self,input:&str) -> Result<(NameRange,bool),String> {
@@ -79,6 +79,18 @@ mod tests {
         w.remove_defined_name("Amount",None).unwrap();h.record(&w);assert_ne!(w.model.get_formatted_cell_value(0,1,2).unwrap(),"10");h.undo(&mut w).unwrap();assert_eq!(w.model.get_formatted_cell_value(0,1,2).unwrap(),"10");
         h.redo(&mut w).unwrap();assert_ne!(w.model.get_formatted_cell_value(0,1,2).unwrap(),"10");h.undo(&mut w).unwrap();
         let back=Workbook::open(&w.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"recovery").unwrap();assert_eq!(back.model.get_defined_name_list(),w.model.get_defined_name_list());assert_eq!(back.model.get_formatted_cell_value(0,1,2).unwrap(),"10");
+    }
+
+    #[test]
+    fn names_leave_results_alone_in_manual_mode() {
+        let mut w=Workbook::new("names");for (r,c,v) in [(1,1,"1"),(1,2,"=A1*10")] {w.model.set_user_input(0,r,c,v).unwrap();}
+        w.model.evaluate();w.set_calc_mode(crate::calcmode::CalcMode::Manual);w.model.set_user_input(0,1,1,"5").unwrap();
+        let shown=|w:&Workbook,c:i32|w.model.get_formatted_cell_value(0,1,c).unwrap();
+        w.set_defined_name(None,"Rate",None,"=Sheet1!$A$1").unwrap();w.model.set_user_input(0,1,3,"=Rate+1").unwrap();w.auto_evaluate();
+        assert_eq!((shown(&w,2),shown(&w,3)),("10".into(),"6".into()));
+        w.set_defined_name(Some(("Rate",None)),"Factor",None,"=Sheet1!$A$1").unwrap();assert_eq!(shown(&w,2),"10");
+        w.remove_defined_name("Factor",None).unwrap();assert_eq!(shown(&w,2),"10");
+        w.recalc().unwrap();assert_eq!(shown(&w,2),"50");
     }
 
     #[test]

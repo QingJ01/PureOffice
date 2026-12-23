@@ -1094,12 +1094,16 @@ impl Presentation {
         self.pkg.set_rels(&layout, &[Rel { id: "rId1".into(), kind: format!("{REL}/slideMaster"), target: master.into(), external: false }]);
         let rid = crate::inheritance::add_rel(&mut self.pkg, master, "slideLayout", &layout);
         let src = self.pkg.text(master).ok_or_else(|| "slide master does not exist".to_string())?;
-        let next_id = parse(&src).and_then(|root| root.el("sldLayoutIdLst").map(|list| list.els("sldLayoutId").filter_map(|e| e.int("id")).max().unwrap_or(2147483648) + 1)).unwrap_or(2147483649);
+        let root = parse(&src);
+        let old = root.as_ref().and_then(|root| root.el("sldLayoutIdLst"));
+        let next_id = old.map(|list| list.els("sldLayoutId").filter_map(|e| e.int("id")).max().unwrap_or(2147483648) + 1).unwrap_or(2147483649);
         let item = format!(r#"<p:sldLayoutId id="{next_id}" r:id="{rid}"/>"#);
-        let out = if src.contains("<p:sldLayoutIdLst/>") {
-            src.replace("<p:sldLayoutIdLst/>", &format!("<p:sldLayoutIdLst>{item}</p:sldLayoutIdLst>"))
-        } else if src.contains("</p:sldLayoutIdLst>") {
-            src.replace("</p:sldLayoutIdLst>", &format!("{item}</p:sldLayoutIdLst>"))
+        let out = if let Some(list) = old {
+            let (a, b) = list.span;
+            match src[a..b].rfind("</") {
+                Some(end) => format!("{}{item}{}", &src[..a + end], &src[a + end..]),
+                None => format!("{}<p:sldLayoutIdLst>{item}</p:sldLayoutIdLst>{}", &src[..a], &src[b..]),
+            }
         } else {
             let at = ["<p:transition", "<p:timing", "<p:hf", "<p:txStyles", "</p:sldMaster>"].into_iter().filter_map(|tag| src.find(tag)).min().unwrap_or(src.len());
             format!("{}<p:sldLayoutIdLst>{item}</p:sldLayoutIdLst>{}", &src[..at], &src[at..])
@@ -1896,10 +1900,9 @@ impl Presentation {
         let sections = self.section_ext();
         self.pkg.set_rels(&self.main, &rels);
         if let Some(x) = self.pkg.text(&self.main) {
-            let out = match (x.find("<p:sldIdLst"), x.find("</p:sldIdLst>"), x.find("<p:sldIdLst/>")) {
-                (_, _, Some(a)) => format!("{}{list}{}", &x[..a], &x[a + "<p:sldIdLst/>".len()..]),
-                (Some(a), Some(b), _) => format!("{}{list}{}", &x[..a], &x[b + "</p:sldIdLst>".len()..]),
-                _ => {
+            let out = match xml::child_span(&x, "sldIdLst") {
+                Some((a, b)) => format!("{}{list}{}", &x[..a], &x[b..]),
+                None => {
                     let at = x.find("<p:sldSz").unwrap_or(x.len());
                     format!("{}{list}{}", &x[..at], &x[at..])
                 }

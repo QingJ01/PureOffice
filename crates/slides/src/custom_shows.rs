@@ -1,7 +1,7 @@
 //! 自定义放映 (`p:custShowLst` in presentation.xml): named slide sequences,
 //! each slide through its presentation relationship.
 
-use crate::xml::{esc, parse};
+use crate::xml::{child_span, esc, parse};
 use crate::Presentation;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,8 +28,8 @@ impl Presentation {
     pub(crate) fn write_custom_shows(&mut self) {
         let Some(x) = self.pkg.text(&self.main) else { return };
         let rels = self.pkg.rels(&self.main);
-        let had = x.contains("<p:custShowLst");
-        if self.custom_shows.is_empty() && !had { return; }
+        let old = child_span(&x, "custShowLst");
+        if self.custom_shows.is_empty() && old.is_none() { return; }
         let list = if self.custom_shows.is_empty() { String::new() } else {
             let shows: String = self.custom_shows.iter().map(|c| {
                 let sld: String = c.slides.iter().filter_map(|p| rels.iter().find(|r| r.short_kind() == "slide" && &r.target == p)).map(|r| format!(r#"<p:sld r:id="{}"/>"#, r.id)).collect();
@@ -37,10 +37,9 @@ impl Presentation {
             }).collect();
             format!("<p:custShowLst>{shows}</p:custShowLst>")
         };
-        let out = match (x.find("<p:custShowLst/>"), x.find("<p:custShowLst"), x.find("</p:custShowLst>")) {
-            (Some(a), _, _) => format!("{}{list}{}", &x[..a], &x[a + "<p:custShowLst/>".len()..]),
-            (_, Some(a), Some(b)) => format!("{}{list}{}", &x[..a], &x[b + "</p:custShowLst>".len()..]),
-            _ => {
+        let out = match old {
+            Some((a, b)) => format!("{}{list}{}", &x[..a], &x[b..]),
+            None => {
                 // Schema order: after the slide size and fonts, before photoAlbum … extLst.
                 let at = ["<p:photoAlbum", "<p:custDataLst", "<p:kinsoku", "<p:defaultTextStyle", "<p:modifyVerifier", "<p:extLst", "</p:presentation>"].iter().find_map(|t| x.find(t)).unwrap_or(x.len());
                 format!("{}{list}{}", &x[..at], &x[at..])
@@ -83,5 +82,26 @@ mod tests {
         let x = Presentation::open(&none.save().unwrap()).unwrap();
         assert!(x.custom_shows.is_empty() && !x.pkg.text("ppt/presentation.xml").unwrap().contains("custShow"));
         assert!(p.compatibility_report(pureoffice_opc::FileKind::Ppt).issues.iter().any(|i| i.en.contains("Custom shows")));
+    }
+
+    /// Other programs write an empty list in more than one way: it is replaced, not joined by a second one.
+    #[test]
+    fn an_empty_list_from_a_file_is_replaced_however_it_is_written() {
+        const MAIN: &str = "ppt/presentation.xml";
+        for empty in ["<p:custShowLst/>", "<p:custShowLst />", "<p:custShowLst\n/>", "<p:custShowLst></p:custShowLst>", "<p:custShowLst> </p:custShowLst >"] {
+            let mut p = Presentation::new();
+            let xml = p.pkg.text(MAIN).unwrap();
+            let at = ["<p:defaultTextStyle", "<p:extLst", "</p:presentation>"].iter().find_map(|t| xml.find(t)).unwrap();
+            p.pkg.put(MAIN, format!("{}{empty}{}", &xml[..at], &xml[at..]), None);
+            let mut p = Presentation::open(&p.pkg.write()).unwrap();
+            assert!(p.custom_shows.is_empty());
+            p.custom_shows = vec![CustomShow { name: "短版".into(), id: 0, slides: vec![p.slides[0].part.clone()] }];
+            p.shows_dirty = true;
+            let mut back = Presentation::open(&p.save().unwrap()).unwrap();
+            assert_eq!((&back.custom_shows, back.pkg.text(MAIN).unwrap().matches("<p:custShowLst").count()), (&p.custom_shows, 1), "{empty:?}");
+            back.custom_shows.clear();
+            back.shows_dirty = true;
+            assert!(!Presentation::open(&back.save().unwrap()).unwrap().pkg.text(MAIN).unwrap().contains("custShowLst"), "{empty:?}");
+        }
     }
 }

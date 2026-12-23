@@ -54,6 +54,10 @@ impl El {
     }
 }
 
+/// Where the child `local` of the root is in `xml`, however it is written
+/// (`<p:custShowLst />` is a list too).
+pub fn child_span(xml: &str, local: &str) -> Option<(usize, usize)> { parse(xml)?.el(local).map(|e| e.span) }
+
 /// Just past the start tag of `e` in the `xml` it was parsed from (a `>` in
 /// an attribute's value is not its end), and whether that is all of it
 /// (`<p:viewPr/>`).

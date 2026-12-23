@@ -225,7 +225,7 @@ impl SlidesView {
             let t = self.pres.slides[i].transition;
             div().id(("sorter-card", i)).flex().flex_col().gap(px(4.)).cursor_pointer()
                 .on_click(cx.listener(move |v, e: &ClickEvent, window, cx| {
-                    if v.current != i { v.current = i; v.clear_animation_selection(); }
+                    v.go_to_slide(i);
                     if e.click_count() >= 2 { v.sorter = false; }
                     window.focus(&v.focus);
                     cx.notify();

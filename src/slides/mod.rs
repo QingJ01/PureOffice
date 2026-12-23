@@ -266,7 +266,7 @@ impl SlidesView {
         }
         self.current = self.current.min(self.pres.slides.len() - 1);
         self.sync_animation_selection_after_history(cx);
-        self.selected = None;
+        self.clear_sel();
         self.dirty = true;
         cx.emit(DocViewEvent::Changed);
         cx.notify();
@@ -293,6 +293,16 @@ impl SlidesView {
         self.clear_curve_mode();
         self.selected = None;
         self.extra_sel.clear();
+    }
+
+    /// Another slide comes up: nothing picked on the old one carries over.
+    pub(super) fn go_to_slide(&mut self, i: usize) {
+        if self.current == i { return; }
+        self.current = i;
+        self.clear_sel();
+        self.group_stack.clear();
+        self.cell_sel = None;
+        self.clear_animation_selection();
     }
 
     /// ⇧-click: add/remove a shape from the selection.
@@ -691,7 +701,7 @@ impl SlidesView {
         self.cell_sel = None;
         self.current = self.pres.add_slide(Some(self.current), None);
         self.clear_animation_selection();
-        self.selected = None;
+        self.clear_sel();
         self.changed(cx);
     }
 
@@ -703,6 +713,7 @@ impl SlidesView {
         self.cell_sel = None;
         self.current = self.pres.duplicate_slide(self.current);
         self.clear_animation_selection();
+        self.clear_sel();
         self.changed(cx);
     }
 
@@ -716,7 +727,7 @@ impl SlidesView {
             self.pres.delete_slide(self.current);
             self.current = self.current.min(self.pres.slides.len() - 1);
             self.clear_animation_selection();
-            self.selected = None;
+            self.clear_sel();
             self.changed(cx);
         }
     }
@@ -1190,9 +1201,8 @@ impl SlidesView {
         if self.editing || self.master_mode_blocked(cx) { return; }
         self.checkpoint();
         self.clear_curve_mode();
-        self.current = self.pres.add_slide(Some(self.current), layout.as_deref());
-        self.clear_animation_selection();
-        self.selected = None;
+        let i = self.pres.add_slide(Some(self.current), layout.as_deref());
+        self.go_to_slide(i);
         self.changed(cx);
     }
 
@@ -1501,7 +1511,7 @@ impl SlidesView {
                     let n = self.pres.slides.len();
                     self.clear_curve_mode();
                     let current=if matches!(dir, "up" | "left") { self.current.saturating_sub(1) } else { (self.current + 1).min(n - 1) };
-                    if current!=self.current {self.current=current;self.clear_animation_selection();}
+                    self.go_to_slide(current);
                     cx.notify();
                 }
             }
@@ -1871,9 +1881,8 @@ impl Render for SlidesView {
                         .on_click(cx.listener(move |v, _, window, cx| {
                             v.end_edit(window, cx);
                             if v.editing { return; }
-                            v.clear_curve_mode();
-                            if v.current!=i {v.current=i;v.clear_animation_selection();}
-                            v.selected = None;
+                            v.go_to_slide(i);
+                            v.clear_sel();
                             window.focus(&v.focus);
                             cx.notify();
                         }))

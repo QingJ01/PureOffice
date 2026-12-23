@@ -165,7 +165,7 @@ impl SlidesView {
         };
         self.end_edit(window, cx);if self.editing { return; }
         let (s, c) = all[next];
-        if self.current != s { self.current = s; self.selected = None; self.group_stack.clear(); self.clear_animation_selection(); }
+        self.go_to_slide(s);
         self.ext.comments.show = true;self.ext.comments.selected = Some(c);
         cx.notify();
     }
@@ -279,6 +279,44 @@ mod tests {
             assert!(v.pres.slides[0].comments[0].replies.is_empty());
         });
         view.update_in(cx, |v, w, cx| { v.step_comment(true, w, cx); assert_eq!(v.ext.comments.selected, Some(0)); v.toggle_comments(cx); assert!(!v.ext.comments.show); });
+    }
+
+    /// Shapes picked on one slide aren't picked on the next, however it comes up.
+    #[gpui::test]
+    fn another_slide_starts_with_nothing_selected(cx: &mut TestAppContext) {
+        use pureoffice_slides::{Presentation, comments::Comment};
+        cx.update(crate::input::bind_keys);
+        let mut p = Presentation::new();
+        p.add_slide(None, None);
+        p.slides[1].comments = vec![Comment { author: "A".into(), initials: "A".into(), time: "2026-01-01T09:30:00.000".into(), text: "二".into(), x: 127_000, y: 127_000, replies: vec![] }];
+        let (view, cx) = cx.add_window_view(|window, cx| SlidesView::build(p, None, "Selection".into(), window, cx));
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
+        view.update_in(cx, |v, _, cx| {
+            for i in [1, 0] { v.current = i; for _ in 0..3 { v.insert_shape("rect", false, cx); } }
+            v.checkpoint();v.pres.slides[1].hidden = true;v.changed(cx);
+        });
+        let n = view.update(cx, |v, _| v.pres.slides[1].shapes.len());
+        let pick = |v: &mut SlidesView| { v.current = 0; v.selected = Some(0); v.extra_sel = [1, 2].into(); assert_eq!(v.sel_ixs().len(), 3); };
+        let none = |v: &mut SlidesView, how: &str, cx: &mut gpui::Context<SlidesView>| {
+            assert_eq!(v.sel_ixs(), Vec::<usize>::new(), "{how}");
+            v.delete_shape(cx);
+            if v.current == 1 && v.pres.slides.len() == 2 { assert_eq!(v.pres.slides[1].shapes.len(), n, "{how}"); }
+        };
+        view.update_in(cx, |v, w, cx| {
+            pick(v);v.step_comment(true, w, cx);assert_eq!(v.current, 1);none(v, "next comment", cx);
+            pick(v);v.undo(cx);none(v, "undo", cx);
+            pick(v);
+        });
+        draw(cx);
+        let thumb = cx.debug_bounds("slide-thumb-1").expect("thumbnail");
+        cx.simulate_click(thumb.center(), Modifiers::default());
+        view.update_in(cx, |v, _, cx| {
+            assert_eq!(v.current, 1);none(v, "thumbnail", cx);
+            pick(v);v.duplicate_slide(cx);none(v, "duplicate", cx);
+            pick(v);v.new_slide(cx);none(v, "new slide", cx);
+            pick(v);v.new_slide_layout(None, cx);none(v, "new slide by layout", cx);
+            pick(v);v.delete_slide(cx);none(v, "delete slide", cx);
+        });
     }
 
     /// A draft stays with the slide and comment it was started on while the
