@@ -29,9 +29,9 @@ impl SheetView {
         let (row, column) = self.cursor();
         let existing = self.wb.comment_at(sheet, row, column).cloned();
         let author_text = existing.as_ref().map(|c| c.author.clone()).unwrap_or_else(|| self.comment_author.clone());
-        let author = cx.new(|cx| { let mut f = TextField::new(crate::settings::tr("作者", "Author"), cx); f.set_text(&author_text, cx); f });
+        let author = cx.new(|cx| { let mut f = TextField::new(("作者", "Author"), cx); f.set_text(&author_text, cx); f });
         let text = cx.new(|cx| {
-            let mut f = TextField::new(crate::settings::tr("批注内容", "Comment text"), cx);
+            let mut f = TextField::new(("批注内容", "Comment text"), cx);
             f.multiline = true;
             f.wrap = true;
             f.set_text(existing.as_ref().map_or("", |c| c.text.as_str()), cx);

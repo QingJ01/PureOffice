@@ -548,7 +548,7 @@ fn font_for(spec: &TextSpec, m: &Marks) -> Font {
         theme::mono_font().into()
     } else if let Some(name) = &m.font {
         // M3: a run's own 字体 (DialogResult::FontStyle / DocxXML `font=`).
-        name.clone().into()
+        crate::fonts::drawn(name).to_string().into()
     } else if let Some(f) = spec.font { f.into() } else if spec.doc_font { theme::body_font().into() } else { theme::UI_FONT.into() };
     Font {
         family,

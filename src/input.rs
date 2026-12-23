@@ -69,6 +69,29 @@ pub enum TextFieldEvent {
     ShiftTab,
 }
 
+/// What an empty field says, in the UI language of the moment: a field can
+/// outlive a switch of it.
+#[derive(Clone)]
+pub enum Placeholder {
+    One(SharedString),
+    /// 中文, English.
+    Both(&'static str, &'static str),
+}
+
+impl Placeholder {
+    fn text(&self, english: bool) -> SharedString {
+        match self {
+            Placeholder::One(s) => crate::settings::localize(s, english).to_string().into(),
+            Placeholder::Both(zh, en) => if english { *en } else { *zh }.into(),
+        }
+    }
+}
+
+impl From<&'static str> for Placeholder { fn from(s: &'static str) -> Self { Placeholder::One(s.into()) } }
+impl From<String> for Placeholder { fn from(s: String) -> Self { Placeholder::One(s.into()) } }
+impl From<SharedString> for Placeholder { fn from(s: SharedString) -> Self { Placeholder::One(s) } }
+impl From<(&'static str, &'static str)> for Placeholder { fn from((zh, en): (&'static str, &'static str)) -> Self { Placeholder::Both(zh, en) } }
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(u64::MAX - 1_000_000);
 
 pub struct TextField {
@@ -77,7 +100,7 @@ pub struct TextField {
     sel: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
-    placeholder: SharedString,
+    placeholder: Placeholder,
     cache: LayoutCache,
     scroll: ScrollHandle,
     scroll_caret_pending: bool,
@@ -85,8 +108,12 @@ pub struct TextField {
     id: BlockId,
     pub size: f32,
     pub line_height: f32,
-    pub placeholder_color: Hsla,
-    pub color: Hsla,
+    /// Asked for at each draw: the look can change under an open field.
+    pub placeholder_color: fn() -> Hsla,
+    pub color: fn() -> Hsla,
+    /// Made inside `theme::light`, for a dialog that is light in either look:
+    /// drawn light too.
+    light: bool,
     pub align: Align,
     /// Wrap long text onto more lines instead of scrolling it.
     pub wrap: bool,
@@ -124,7 +151,7 @@ impl Focusable for TextField {
 }
 
 impl TextField {
-    pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+    pub fn new(placeholder: impl Into<Placeholder>, cx: &mut Context<Self>) -> Self {
         TextField {
             focus: cx.focus_handle(),
             text: String::new(),
@@ -140,8 +167,9 @@ impl TextField {
             // macOS's control text: 13pt.
             size: 13.,
             line_height: 20.,
-            placeholder_color: Theme::text_placeholder(),
-            color: Theme::text(),
+            placeholder_color: Theme::text_placeholder,
+            color: Theme::text,
+            light: crate::theme::light_only(),
             align: Align::Left,
             wrap: false,
             scroll_y: false,
@@ -159,7 +187,9 @@ impl TextField {
         }
     }
 
-    pub fn set_placeholder(&mut self, s: impl Into<SharedString>, cx: &mut Context<Self>) {
+    fn ink(&self, color: fn() -> Hsla) -> Hsla { if self.light { crate::theme::light(color) } else { color() } }
+
+    pub fn set_placeholder(&mut self, s: impl Into<Placeholder>, cx: &mut Context<Self>) {
         self.placeholder = s.into();
         cx.notify();
     }
@@ -610,7 +640,7 @@ impl Render for TextField {
         spec.doc_font = false;
         spec.size = self.size;
         spec.line_height = self.line_height;
-        spec.color = self.color;
+        spec.color = self.ink(self.color);
         spec.wrap = self.wrap;
         spec.mono = self.mono;
         let el = RichTextElement {
@@ -618,8 +648,8 @@ impl Render for TextField {
             text: RichText::plain(if self.mask { masked(&self.text) } else { self.text.clone() }),
             spec,
             align: self.align,
-            placeholder: Some(crate::settings::label(self.placeholder.clone()).into()),
-            placeholder_color: Some(self.placeholder_color),
+            placeholder: Some(self.placeholder.text(crate::settings::english())),
+            placeholder_color: Some(self.ink(self.placeholder_color)),
             placeholder_dx: 0.,
             selection: (focused && !self.sel.is_empty()).then(|| self.sel.clone()),
             caret: Some(self.cursor()),
@@ -687,7 +717,7 @@ impl Render for TextField {
             .on_mouse_move(cx.listener(Self::on_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_up))
-            .text_color(self.color)
+            .text_color(self.ink(self.color))
             .child(content)
             .children(squiggles)
             .child(
@@ -738,5 +768,27 @@ mod tests {
         cx.simulate_keystrokes("ctrl-end");
         cx.simulate_keystrokes("y");
         field.update(cx, |field, _| assert_eq!(field.text, "xAlpha\nBetay"));
+    }
+
+    /// A field made in one look and language and still there in the other.
+    #[gpui::test]
+    fn an_open_field_follows_the_look_and_the_language(cx: &mut gpui::TestAppContext) {
+        use crate::theme::{looking, Theme};
+        let (field, cx) = cx.add_window_view(|_, cx| looking(false, || TextField::new(("搜索命令", "Search commands"), cx)));
+        field.update(cx, |field, cx| {
+            for dark in [false, true] {
+                looking(dark, || {
+                    assert_eq!(field.ink(field.color), Theme::text());
+                    assert_eq!(field.ink(field.placeholder_color), Theme::text_placeholder());
+                });
+            }
+            assert_ne!(looking(false, || field.ink(field.color)), looking(true, || field.ink(field.color)));
+            // The page's dialogs stay light, and so do their fields.
+            let paper = looking(true, || crate::theme::light(|| TextField::new("", cx)));
+            assert_eq!(looking(true, || paper.ink(paper.color)), looking(false, Theme::text));
+            assert_eq!((field.placeholder.text(false).as_ref(), field.placeholder.text(true).as_ref()), ("搜索命令", "Search commands"));
+            field.set_placeholder("批注内容", cx);
+            assert_eq!((field.placeholder.text(false).as_ref(), field.placeholder.text(true).as_ref()), ("批注内容", "Comment text"));
+        });
     }
 }

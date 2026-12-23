@@ -97,7 +97,7 @@ impl SlidesView {
         self.end_edit(window,cx);if self.editing {return;}
         let current=self.pres.slides.get(self.current).and_then(|s|s.section.as_ref()).map(|s|s.0.clone());
         let n=self.pres.slides.iter().filter(|s|s.section.is_some()).count();
-        let field=cx.new(|cx| {let mut f=TextField::new(crate::settings::tr("节名称","Section name"),cx);f.text=current.unwrap_or_else(||crate::localized_format!("第 {} 节","Section {}",n+1));f.select_all_text(cx);f});
+        let field=cx.new(|cx| {let mut f=TextField::new(("节名称","Section name"), cx);f.text=current.unwrap_or_else(||crate::localized_format!("第 {} 节","Section {}",n+1));f.select_all_text(cx);f});
         self._subs.push(cx.subscribe_in(&field,window,|v,_,ev,w,cx|match ev {TextFieldEvent::Submit=>v.apply_link(false,w,cx),TextFieldEvent::Cancel=>v.close_link(w,cx),TextFieldEvent::Changed=>cx.notify(),_=>{}}));
         window.focus(&field.focus_handle(cx));
         self.link_dialog=Some(Dialog {field,target:(self.current,0),error:None,section:true});cx.notify();

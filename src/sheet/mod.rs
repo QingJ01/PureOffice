@@ -415,7 +415,7 @@ impl SheetView {
     }
     fn build(wb: Workbook, path: Option<PathBuf>, title: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let history = WorkbookHistory::new(&wb);
-        let name_field=cx.new(|cx|TextField::new("名称 / 地址",cx));
+        let name_field=cx.new(|cx|TextField::new(("名称 / 地址","Name / address"),cx));
         let name_focus=cx.on_focus(&name_field.focus_handle(cx),window,|v,_,cx|v.name_field.update(cx,|f,cx|f.select_all_text(cx)));
         let name_sub=cx.subscribe_in(&name_field,window,|v,_,ev:&TextFieldEvent,w,cx|match ev {
             TextFieldEvent::Submit=>v.submit_name_box(w,cx),
@@ -1056,8 +1056,8 @@ impl SheetView {
     /// Open the cellIs dialog with `op` (0..5) and `preset` (0..3).
     pub fn open_cf(&mut self, op: usize, preset: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse(Guard::Locked, cx) { return; }
-        let f1 = cx.new(|cx| TextField::new(crate::settings::tr("值", "Value"), cx));
-        let f2 = cx.new(|cx| TextField::new(crate::settings::tr("到", "and"), cx));
+        let f1 = cx.new(|cx| TextField::new(("值", "Value"), cx));
+        let f2 = cx.new(|cx| TextField::new(("到", "and"), cx));
         let sub = cx.subscribe_in(&f1, window, |v, _, ev: &TextFieldEvent, window, cx| match ev {
             TextFieldEvent::Submit => v.apply_cf(window, cx),
             TextFieldEvent::Cancel => v.close_dlg(window, cx),
@@ -1076,7 +1076,7 @@ impl SheetView {
 
     /// Open the 自定义筛选 dialog for `col`.
     pub fn open_custom_filter(&mut self, col: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let f = cx.new(|cx| TextField::new(crate::settings::tr("值", "Value"), cx));
+        let f = cx.new(|cx| TextField::new(("值", "Value"), cx));
         let sub = cx.subscribe_in(&f, window, |v, _, ev: &TextFieldEvent, window, cx| match ev {
             TextFieldEvent::Submit => v.apply_custom_filter(window, cx),
             TextFieldEvent::Cancel => v.close_dlg(window, cx),
@@ -1221,8 +1221,8 @@ impl SheetView {
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit(cx);
         if self.find.is_none() {
-            let f = cx.new(|cx| TextField::new(crate::settings::tr("查找内容", "Find"), cx));
-            let r = cx.new(|cx| TextField::new(crate::settings::tr("替换为", "Replace with"), cx));
+            let f = cx.new(|cx| TextField::new(("查找内容", "Find"), cx));
+            let r = cx.new(|cx| TextField::new(("替换为", "Replace with"), cx));
             let sub = cx.subscribe_in(&f, window, |v, _, ev: &TextFieldEvent, window, cx| match ev {
                 TextFieldEvent::Submit => v.find_next(cx),
                 TextFieldEvent::Cancel => v.close_find(window, cx),
@@ -2623,6 +2623,7 @@ impl Render for SheetView {
                     .border_color(fluent::stroke())
                     .rounded(px(4.))
                     .text_size(px(13.))
+                    .text_color(fluent::text())
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .cursor_text()

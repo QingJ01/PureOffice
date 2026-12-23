@@ -92,7 +92,7 @@ impl SheetView {
         let Some(d) = self.wb.x.drawings.get(i) else { return };
         if d.is_picture() || d.shape() == Some(ShapeKind::Line) { return }
         let text = d.text.clone();
-        let field = cx.new(|cx| { let mut f = TextField::new(crate::settings::tr("形状中的文字", "Text in the shape"), cx); f.multiline = true; f.wrap = true; f.spell = Some(|_| true); f.set_text(&text, cx); f });
+        let field = cx.new(|cx| { let mut f = TextField::new(("形状中的文字", "Text in the shape"), cx); f.multiline = true; f.wrap = true; f.spell = Some(|_| true); f.set_text(&text, cx); f });
         self._subs.push(cx.subscribe_in(&field, window, |v, _, ev: &TextFieldEvent, w, cx| if let TextFieldEvent::Cancel = ev { v.close_dlg(w, cx) }));
         window.focus(&field.focus_handle(cx));
         self.dlg = Some(Dlg::X(XDialog::ShapeText(ShapeTextDialog { index: i, text: field })));

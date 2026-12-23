@@ -1289,6 +1289,9 @@ impl Pdf {
     /// `merge` both end here — `Size` covers every emitted id.
     fn extend(bytes: &[u8], doc: &Doc, size: u32, bodies: &[(u32, i32, Vec<u8>)]) -> Vec<u8> {
         let mut out = bytes.to_vec();
+        // Many files end right after `%%EOF`: readers that go by lines need
+        // the first object to start a new one.
+        if !matches!(out.last(), Some(b'\n' | b'\r')) { out.push(b'\n'); }
         let mut entries: Vec<(u32, i32, u64)> = vec![];
         for (n, g, body) in bodies {
             entries.push((*n, *g, out.len() as u64));
@@ -2222,6 +2225,31 @@ mod tests {
         let (a, b) = word_at(&chars, ix).unwrap();
         assert!(b > a && a <= ix && ix <= b, "{a}..={b} around {ix}");
         assert!(text_of(&chars[a..=b]).contains("列表项"), "word covers the hit: {}", text_of(&chars[a..=b]));
+    }
+
+    /// Whatever the file ended with, `%%EOF` stays alone on its line, and the
+    /// update is one newline longer at most.
+    #[test]
+    fn an_update_starts_on_a_new_line() {
+        let sample = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/artifacts/m2-sample.pdf")).unwrap();
+        let bare = sample.trim_ascii_end().to_vec();
+        assert!(bare.ends_with(b"%%EOF"));
+        for (end, glue) in [("", "\n"), ("\n", ""), ("\r\n", ""), ("\r", ""), (" ", "\n")] {
+            let bytes = [&bare, end.as_bytes()].concat();
+            let ink = Anno { kind: AnnoKind::Ink(vec![vec![(20., 20.), (60., 40.), (90., 30.)]]), rects: vec![(20., 20., 70., 20.)], color: [1., 0., 0.], ..Default::default() };
+            let mut out = bytes.clone();
+            for round in 1..=2 {
+                out = Pdf::open(out).unwrap().update(&[(0, PageEdit { annotations: vec![ink.clone()], ..Default::default() })], &Default::default()).unwrap();
+                assert_eq!(Pdf::open(out.clone()).unwrap().annots(0).len(), round, "{end:?}");
+            }
+            assert!(out.starts_with(&bytes));
+            let tail = &out[bytes.len()..];
+            assert!(tail.starts_with(glue.as_bytes()) && tail[glue.len()].is_ascii_digit(), "{end:?}");
+            let line_end = |b: Option<&u8>| matches!(b, None | Some(b'\n' | b'\r'));
+            for at in (0..out.len() - 4).filter(|&i| i >= bare.len() && out[i..].starts_with(b"%%EOF")) {
+                assert!(line_end(out.get(at - 1)) && line_end(out.get(at + 5)), "{end:?} at {at}");
+            }
+        }
     }
 
     #[test]

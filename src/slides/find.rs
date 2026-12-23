@@ -36,8 +36,8 @@ impl SlidesView {
         let picked = self.rich.as_ref().filter(|s| !s.sel.is_empty()).and_then(|s| self.rich_body().map(|t| pureoffice_slides::rich::flat(&t)[s.sel.clone()].to_string())).filter(|t| !t.contains(['\n', '\u{b}']));
         self.end_edit(window, cx);if self.editing { return; }
         if self.ext.find.is_none() {
-            let query = cx.new(|cx| TextField::new(tr("查找内容", "Find"), cx));
-            let with = cx.new(|cx| TextField::new(tr("替换为", "Replace with"), cx));
+            let query = cx.new(|cx| TextField::new(("查找内容", "Find"), cx));
+            let with = cx.new(|cx| TextField::new(("替换为", "Replace with"), cx));
             let a = cx.subscribe_in(&query, window, |v, _, ev: &TextFieldEvent, window, cx| match ev {
                 TextFieldEvent::Submit => v.find_step(true, window, cx),
                 TextFieldEvent::ShiftSubmit => v.find_step(false, window, cx),

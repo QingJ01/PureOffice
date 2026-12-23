@@ -20,7 +20,7 @@ impl SlidesView {
         let i=self.current;let p=&self.pres;
         let existing_text=p.footer(i,"ftr").or_else(||(0..p.slides.len()).find_map(|j|p.footer(j,"ftr"))).unwrap_or_default();
         let existing_date=p.footer(i,"dt").unwrap_or_else(today);
-        let text=cx.new(|cx| {let mut f=TextField::new(crate::settings::tr("页脚文字","Footer text"),cx);f.text=existing_text;f});
+        let text=cx.new(|cx| {let mut f=TextField::new(("页脚文字","Footer text"), cx);f.text=existing_text;f});
         let date_text=cx.new(|cx| {let mut f=TextField::new("2026/01/01",cx);f.text=existing_date;f});
         for f in [&text,&date_text] {self._subs.push(cx.subscribe_in(f,window,|v,_,ev,w,cx|match ev {TextFieldEvent::Submit=>v.apply_footer(false,w,cx),TextFieldEvent::Cancel=>v.close_footer(w,cx),TextFieldEvent::Changed=>cx.notify(),_=>{}}));}
         self.footer_dialog=Some(Dialog {date:p.footer(i,"dt").is_some(),number:p.footer(i,"sldNum").is_some(),footer:p.footer(i,"ftr").is_some(),skip_title:true,text,date_text});

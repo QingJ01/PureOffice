@@ -587,6 +587,18 @@ impl WriterView {
         self.core.select_cells(CellSel { table, anchor: (r, c), head: (r, c), kind: CellSelKind::Range });
     }
 
+    /// A structure edit from the bar: at the caret, or where the pointer last
+    /// was in the bar's table when the caret is somewhere else.
+    fn bar_op(&mut self, op: TableOp, cx: &mut Context<Self>) {
+        let Some(table) = self.bar_table() else { return };
+        self.cell_palette = None;
+        if self.core.cell_of(self.core.sel.head.block).is_none_or(|(t, ..)| t != table) {
+            let (r, c) = self.core.cell_sel.map(|s| s.head).or(self.hover_cell).unwrap_or((0, 0));
+            self.core.caret_in_cell(table, r, c);
+        }
+        self.table_op(op, cx);
+    }
+
     /// 标题行 / 标题列 toggle (existing `table_toggle_header_*` ops).
     pub fn table_header_op(&mut self, col: bool, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
@@ -622,6 +634,7 @@ impl WriterView {
     }
 
     /// Scripted variant: `name` applies directly (no panel), `None` opens it.
+    #[cfg(feature = "devtools")]
     pub fn table_color_cmd(&mut self, borders: bool, name: Option<ColorName>, cx: &mut Context<Self>) {
         self.table_seed_sel();
         if name.is_some() {
@@ -2112,7 +2125,7 @@ impl WriterView {
                 .text_color(Theme::text())
                 .cursor_pointer()
                 .hover(|s| s.bg(Theme::fill_hover()))
-                .child(label)
+                .child(crate::settings::label(label))
                 .child(div().text_size(px(10.5)).text_color(Theme::text_caption()).child(crate::shortcuts::keys(hint)))
         };
         Some(
@@ -2155,21 +2168,6 @@ impl WriterView {
             left = Some(left.map_or(h.bounds.left(), |v: Pixels| v.min(h.bounds.left())));
             top = Some(top.map_or(h.bounds.top(), |v: Pixels| v.min(h.bounds.top())));
         }
-        let op_btn_color = |id: &'static str, label: &'static str, borders: bool| {
-            div()
-                .id(id)
-                .h(px(22.))
-                .px(px(7.))
-                .flex()
-                .items_center()
-                .rounded(px(3.))
-                .text_size(px(11.))
-                .text_color(Theme::text())
-                .cursor_pointer()
-                .hover(|s| s.bg(Theme::fill_hover()))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.table_color_cmd(borders, None, cx)))
-        };
         let (left, top) = (left?, top?);
         let mk = |id: &'static str, label: &'static str| {
             div()
@@ -2183,9 +2181,10 @@ impl WriterView {
                 .text_color(Theme::text())
                 .cursor_pointer()
                 .hover(|s| s.bg(Theme::fill_hover()))
-                .child(label)
+                .debug_selector(move || id.into())
+                .child(crate::settings::label(label))
         };
-        let op_btn = |id, label, op: TableOp| mk(id, label).on_click(cx.listener(move |this, _, _, cx| this.table_op(op, cx)));
+        let op_btn = |id, label, op: TableOp| mk(id, label).on_click(cx.listener(move |this, _, _, cx| this.bar_op(op, cx)));
         let cmd = |id, label, f: fn(&mut Self, &mut Context<Self>)| mk(id, label).on_click(cx.listener(move |this, _, _, cx| f(this, cx)));
         Some(
             deferred(
@@ -2193,16 +2192,13 @@ impl WriterView {
                     .anchor(Corner::TopLeft)
                     .position(point(left, top - px(30.)))
                     .child(
-                        crate::ui::popover()
-                            .id("table-bar")
+                        self.float_bar("table-bar", cx)
                             .flex()
                             .gap(px(1.))
                             .p(px(3.))
                             .children([
                                 cmd("tb-hrow", "标题行", |this, cx| this.table_header_op(false, cx)).into_any_element(),
                                 cmd("tb-hcol", "标题列", |this, cx| this.table_header_op(true, cx)).into_any_element(),
-                                op_btn_color("tb-border", "边框色", true).into_any_element(),
-                                op_btn_color("tb-fill", "底纹", false).into_any_element(),
                                 op_btn("tb-merge", "合并", TableOp::Merge).into_any_element(),
                                 op_btn("tb-split", "拆分", TableOp::Split).into_any_element(),
                                 op_btn("tb-row", "＋行", TableOp::InsertRowBelow).into_any_element(),
@@ -2221,6 +2217,15 @@ impl WriterView {
             )
             .into_any_element(),
         )
+    }
+
+    /// The shell of a bar over the page. The mouse stops at it: a press that
+    /// reached the page would move the caret, and the bar be gone before the
+    /// click. A drag that crosses it goes on in the page.
+    fn float_bar(&self, id: &'static str, cx: &Context<Self>) -> Stateful<Div> {
+        let dragging = self.dragging || self.cell_drag || self.col_drag.is_some();
+        crate::ui::popover().id(id).debug_selector(move || format!("writer-{id}")).when(!dragging, |d| d.occlude())
+            .on_any_mouse_down(cx.listener(|this, _, window, _| window.focus(&this.focus)))
     }
 
     /// The swatch panel the table bar's 边框颜色 / 单元格背景 opens.
@@ -2286,7 +2291,7 @@ impl WriterView {
                 .text_color(Theme::text())
                 .cursor_pointer()
                 .hover(|s| s.bg(Theme::fill_hover()))
-                .child(label)
+                .child(crate::settings::label(label))
                 .on_click(cx.listener(move |this, _, _, cx| this.image_op(op, cx)))
         };
         Some(
@@ -2348,7 +2353,8 @@ impl WriterView {
                 .text_color(Theme::text())
                 .cursor_pointer()
                 .hover(|s| s.bg(Theme::fill_hover()))
-                .child(label)
+                .child(crate::settings::label(label))
+                .debug_selector(move || id.into())
                 .on_click(cx.listener(move |this, _, window, cx| this.image_op_win(op, window, cx)))
         };
         Some(
@@ -2357,9 +2363,7 @@ impl WriterView {
                     .anchor(Corner::TopLeft)
                     .position(point(at.x, at.y - px(30.)))
                     .child(
-                        crate::ui::popover()
-                            .id("image-bar")
-                            .debug_selector(|| "writer-image-bar".into())
+                        self.float_bar("image-bar", cx)
                             .flex()
                             .gap(px(1.))
                             .p(px(3.))
@@ -2391,7 +2395,7 @@ impl WriterView {
                 .text_color(Theme::text())
                 .cursor_pointer()
                 .hover(|s| s.bg(Theme::fill_hover()))
-                .child(label)
+                .child(crate::settings::label(label))
         };
         Some(
             deferred(
@@ -5089,6 +5093,60 @@ mod ime_tests {
         }
     }
 
+    /// A click on the table's bar works the bar, not the page below it.
+    #[gpui::test]
+    fn writer_table_bar_takes_its_clicks(cx: &mut TestAppContext) {
+        prepare_page_setup_test(cx);
+        let doc = Document { blocks: vec![Block::text("上文"), Block::text("紧挨着表格的一段")], ..Default::default() };
+        let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, Default::default(), window, cx));
+        cx.simulate_resize(size(px(1600.), px(1200.)));
+        view.update(cx, |view, cx| {
+            let last = view.core.doc.blocks[1].id;
+            view.core.sel = Selection::caret(Pos::new(last, 0));
+            view.insert_table(3, 3, cx);
+        });
+        draw_scroll_field(cx);
+        draw_scroll_field(cx);
+        let table = |view: &WriterView| view.core.doc.blocks.iter().find_map(|b| if let BlockKind::Table(t) = &b.kind { Some((b.id, t.clone())) } else { None }).unwrap();
+        let center = |view: &WriterView, r: usize, c: usize| view.cell_hits.borrow().iter().find(|h| (h.row, h.col) == (r, c)).unwrap().bounds.center();
+        let at = view.update(cx, |view, _| center(view, 0, 0));
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        cx.simulate_click(at, Modifiers::default());
+        draw_scroll_field(cx);
+        cx.simulate_input("甲");
+        draw_scroll_field(cx);
+        // 「＋行」 goes on into the row it adds.
+        for (button, rows, header, at) in [("tb-row", 4, 0, 1), ("tb-hrow", 4, 1, 1), ("tb-row", 5, 1, 2)] {
+            click_dialog_control(cx, button);
+            view.update(cx, |view, _| {
+                let (id, t) = table(view);
+                assert_eq!((t.rows.len(), t.header_rows), (rows, header), "{button}");
+                assert_eq!(t.rows[0][0].blocks[0].text.text, "甲");
+                assert_eq!(view.core.cell_of(view.core.sel.head.block), Some((id, at, 0)), "{button}");
+            });
+        }
+        // The bar of a table that is only pointed at, the caret elsewhere: the
+        // row goes below the cell under the pointer.
+        view.update(cx, |view, cx| {
+            let first = view.core.doc.blocks[0].id;
+            view.core.cell_sel = None;
+            view.core.sel = Selection::caret(Pos::new(first, 0));
+            cx.notify();
+        });
+        draw_scroll_field(cx);
+        let at = view.update(cx, |view, _| center(view, 2, 1));
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        draw_scroll_field(cx);
+        let kept = view.update(cx, |view, _| table(view).1.rows[2][0].blocks[0].id);
+        click_dialog_control(cx, "tb-row");
+        view.update(cx, |view, _| {
+            let (id, t) = table(view);
+            assert_eq!(t.rows.len(), 6);
+            assert_eq!(t.rows[2][0].blocks[0].id, kept);
+            assert_eq!(view.core.cell_of(view.core.sel.head.block), Some((id, 3, 0)));
+        });
+    }
+
     /// The picture's bar floats over the page, not over a dialog and its fields.
     #[gpui::test]
     fn writer_image_bar_makes_way_for_dialogs(cx: &mut TestAppContext) {
@@ -5105,6 +5163,10 @@ mod ime_tests {
         open_page_setup_dialog(&view, cx);
         assert!(cx.debug_bounds("dlg-modal").is_some() && cx.debug_bounds("writer-image-bar").is_none());
         click_dialog_control(cx, "dlg-cancel");
+        assert!(cx.debug_bounds("writer-image-bar").is_some());
+        // Its buttons take their clicks, and the picture stays selected.
+        click_dialog_control(cx, "ib-reset");
+        view.update(cx, |view, _| assert!(!matches!(view.core.block(id).unwrap().kind, BlockKind::Image { width: Some(300.), .. })));
         assert!(cx.debug_bounds("writer-image-bar").is_some());
     }
 

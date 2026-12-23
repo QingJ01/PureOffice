@@ -1166,7 +1166,7 @@ fn watermark_el(mark: &crate::page::Watermark, page: &layout::Page, zoom: f32) -
             if let Ok(png) = pureoffice_core::watermark::raster(text, font, &geom, cw, ch) && let Ok(image) = art_image(png) {
                 return layer.child(img(image).size_full().object_fit(ObjectFit::Fill)).into_any_element();
             }
-            layer.flex().items_center().justify_center().opacity(geom.alpha).text_size(px(geom.size * zoom)).text_color(rgb(geom.color)).font_family(font.clone()).child(text.clone()).into_any_element()
+            layer.flex().items_center().justify_center().opacity(geom.alpha).text_size(px(geom.size * zoom)).text_color(rgb(geom.color)).font_family(crate::fonts::drawn(font).to_string()).child(text.clone()).into_any_element()
         }
         crate::page::Watermark::Image { src, scale, washout } => {
             let natural = images::natural_size(src).unwrap_or((cw, ch));
@@ -1276,7 +1276,7 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
                 let font = block.ext.as_ref().and_then(|e| e.drop_cap.as_ref()).and_then(|d| d.font.clone()).or(m.font.clone());
                 let x = if g.margin { -(g.size * 0.8 + 4.) } else { placed.indent_first.max(0.) } + if placed.marker.is_some() { layout::MARKER_W } else { 0. };
                 col = col.child(div().absolute().left(px(x * zoom)).top(px(-g.size * 0.08 * zoom)).text_size(px(g.size * zoom)).line_height(px(g.size * 1.15 * zoom)).text_color(ink)
-                    .when_some(font, |d, f| d.font_family(SharedString::from(f))).when(m.bold, |d| d.font_weight(FontWeight::BOLD)).child(block.text.text[..g.len].to_string()));
+                    .when_some(font, |d, f| d.font_family(crate::fonts::drawn(&f).to_string())).when(m.bold, |d| d.font_weight(FontWeight::BOLD)).child(block.text.text[..g.len].to_string()));
             }
             // 段落边框 around the text (drawn past the column into the spacing).
             if let Some(bd) = block.ext.as_ref().and_then(|e| e.borders.clone()) {

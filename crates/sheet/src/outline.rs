@@ -292,16 +292,28 @@ impl Workbook {
     }
 
     /// IronCalc moves a selection that gets hidden to a whole row / column;
-    /// keep the selection, or just step the cursor past what was hidden.
+    /// keep the selection and step the cursor past what was hidden: to a cell
+    /// that still shows in it, or out of it when none does.
     pub(crate) fn set_hidden(&mut self, sheet: u32, rows: bool, a: i32, b: i32, hidden: bool) -> Result<(), String> {
         let v = self.model.get_selected_view();
         if rows { self.model.set_rows_hidden(sheet, a, b, hidden)? } else { self.model.set_columns_hidden(sheet, a, b, hidden)? }
         if hidden && v.sheet == sheet {
             let n = self.model.get_selected_view();
-            let moved = if rows { (a..=b).contains(&v.row) } else { (a..=b).contains(&v.column) };
             let [r1, c1, r2, c2] = v.range;
-            if !moved { self.select((v.row, v.column), (if r1 == v.row { r2 } else { r1 }, if c1 == v.column { c2 } else { c1 })) }
-            else if rows { self.select((n.row, v.column), (n.row, v.column)) } else { self.select((v.row, n.column), (v.row, n.column)) }
+            let (r1, c1, r2, c2) = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+            let (from, to, active, next) = if rows { (r1, r2, v.row, n.row) } else { (c1, c2, v.column, n.column) };
+            let inside = if (a..=b).contains(&active) {
+                Some(next).filter(|i| (b + 1..=to).contains(i)).or_else(|| (from..a).rev().find(|&i| !self.is_hidden(sheet, rows, i)))
+            } else { Some(active) };
+            let at = |i: i32| if rows { (i, v.column) } else { (v.row, i) };
+            match inside {
+                Some(i) => {
+                    self.select((r1, c1), (r2, c2));
+                    let _ = self.model.set_selected_cell(at(i).0, at(i).1);
+                    let _ = self.model.set_selected_range(r1, c1, r2, c2);
+                }
+                None => self.select(at(next), at(next)),
+            }
         }
         Ok(())
     }

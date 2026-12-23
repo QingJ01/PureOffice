@@ -166,7 +166,7 @@ impl BtnUi {
             cx.new(|cx| {
                 let mut f = TextField::new(ph, cx);
                 f.tab_events = true;
-                f.placeholder_color = Theme::text_placeholder();
+                f.placeholder_color = Theme::text_placeholder;
                 f.size = 13.;
                 f.line_height = 20.;
                 f

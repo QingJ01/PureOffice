@@ -196,8 +196,6 @@ pub(crate) fn refresh_all(this: &mut Workspace, cx: &mut Context<Workspace>) {
 pub(crate) fn refresh_open(cx: &mut App) { refresh_others(None, cx); }
 
 fn refresh_workspace(ws: &mut Workspace, cx: &mut Context<Workspace>) {
-    ws.settings_filter.update(cx, |f, cx| { f.placeholder_color = Theme::text_disabled(); f.set_placeholder(tr("搜索快捷键", "Search shortcuts"), cx) });
-    ws.search.update(cx, |f, _| f.placeholder_color = Theme::text_disabled());
     if let Some(editor) = &ws.editor {
         editor.update(cx, |e, cx| { e.cache.borrow_mut().clear(); e.refresh_theme(); cx.notify(); });
     }
@@ -1254,6 +1252,66 @@ pub(crate) fn localize(text: &str, english: bool) -> &str {
         "垂直居中" => "Align middle",
         "底部对齐" => "Align bottom",
         "标题行" => "Header row",
+        // The page's menus and bars, dialogs' fields, templates and file kinds.
+        "只粘贴文本" => "Paste text only",
+        "字体…" => "Font…",
+        "段落…" => "Paragraph…",
+        "合并" => "Merge",
+        "拆分" => "Split",
+        "＋行" => "+ Row",
+        "＋列" => "+ Column",
+        "−行" => "− Row",
+        "−列" => "− Column",
+        "均分" => "Distribute",
+        "单元格背景" => "Cell background",
+        "删除表格" => "Delete table",
+        "放大图片 (+25%)" => "Enlarge (+25%)",
+        "缩小图片 (-20%)" => "Shrink (-20%)",
+        "重置大小" => "Reset size",
+        "嵌入型（在文字中）" => "In line with text",
+        "四周型环绕" => "Square wrapping",
+        "紧密型环绕" => "Tight wrapping",
+        "上下型环绕" => "Top and bottom wrapping",
+        "浮于文字上方" => "In front of text",
+        "衬于文字下方" => "Behind text",
+        "删除图片" => "Delete picture",
+        "居中" => "Center",
+        "上方插入行" => "Insert row above",
+        "下方插入行" => "Insert row below",
+        "左侧插入列" => "Insert column left",
+        "右侧插入列" => "Insert column right",
+        "插入批注" => "Insert comment",
+        "超链接…" => "Link…",
+        "查找内容" => "Find",
+        "文字内容" => "Text",
+        "批注内容" => "Comment text",
+        "厘米" => "cm",
+        "字体名" => "Font name",
+        "磅" => "pt",
+        "字符" => "characters",
+        "倍" => "times",
+        "显示文字" => "Text to display",
+        "题注" => "Caption",
+        "页眉文字" => "Header text",
+        "页脚文字" => "Footer text",
+        "DOC · 兼容模式" => "DOC · Compatibility mode",
+        "WPS · 兼容模式" => "WPS · Compatibility mode",
+        "ODT · 兼容模式" => "ODT · Compatibility mode",
+        "兼容模式" => "Compatibility mode",
+        "模板" => "Template",
+        "DOCM · 宏已保留（不运行）" => "DOCM · Macros kept (not run)",
+        "纯文本" => "Plain text",
+        "A4 · 宋体五号 · 标准页边距" => "A4 · SimSun 10.5 pt · standard margins",
+        "工作报告" => "Work report",
+        "标题、目录、分章节正文与数据表" => "Title, contents, chapters and data tables",
+        "会议纪要" => "Meeting minutes",
+        "会议信息表、议题与决议、待办事项" => "Meeting details, topics, decisions and to-dos",
+        "公文通知" => "Official notice",
+        "红头标题、仿宋正文、落款" => "Red letterhead, FangSong body and signature",
+        "个人简历" => "Resume",
+        "基本信息、教育与工作经历" => "Profile, education and work experience",
+        "学术论文" => "Academic paper",
+        "摘要、关键词、章节与公式" => "Abstract, keywords, sections and equations",
         "标题列" => "Header column",
         "均分列宽" => "Distribute columns evenly",
         "粘贴或输入链接" => "Paste or enter a link",
@@ -1407,7 +1465,12 @@ mod localization_tests {
             }
         }
         let pattern = regex::Regex::new(r#"settings::(?:text|label)\("([^"\\]*)""#).unwrap();
-        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &pattern);
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        walk(&src, &pattern);
+        // What fields say while empty, and the page's bars and menus.
+        walk(&src, &regex::Regex::new(r#"(?:TextField::new|set_placeholder)\("([^"\\]*)""#).unwrap());
+        walk(&src.join("writer"), &regex::Regex::new(r#"\b(?:op_btn|cmd|item|btn|mk)\("[^"]*", "([^"\\]*)""#).unwrap());
+        for t in crate::office::templates() { check(t.name); check(t.desc); }
         for item in crate::editor::menus::SLASH_ITEMS { check(item.label); }
         for item in crate::editor::menus::TURN_ITEMS { check(item.label); check(item.tip); if let Some(md) = item.md { check(md); } }
         for group in crate::editor::menus::GROUPS { check(group.title); }

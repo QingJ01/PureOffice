@@ -453,7 +453,7 @@ impl OfficeWindow {
                 .on_click(cx.listener(move |w, _, window, cx| w.new_from_template(id, window, cx)))
                 .child(div().w(px(150.)).h(px(186.)).rounded(px(6.)).border_1().border_color(fluent::divider()).bg(fluent::surface()).overflow_hidden().hover(|d| d.border_color(fluent::accent(Family::Writer)).shadow_md()).child(template_thumb(t.thumb)))
                 .child(div().text_size(px(13.)).text_color(fluent::text()).child(ui_text(t.name)))
-                .child(div().w(px(150.)).text_size(px(11.)).line_height(px(15.)).text_color(fluent::text_secondary()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(t.desc))
+                .child(div().w(px(150.)).text_size(px(11.)).line_height(px(15.)).text_color(fluent::text_secondary()).whitespace_nowrap().overflow_hidden().text_ellipsis().child(ui_text(t.desc)))
         }))
     }
 

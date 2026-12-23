@@ -145,7 +145,7 @@ pub struct PdfView {
 impl PdfView {
     fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.find.is_none() {
-            let f = cx.new(|cx| TextField::new(crate::settings::tr("查找内容", "Find"), cx));
+            let f = cx.new(|cx| TextField::new(("查找内容", "Find"), cx));
             let sub = cx.subscribe_in(&f, window, |v, f, ev: &TextFieldEvent, window, cx| match ev {
                 TextFieldEvent::Submit => v.step(1, f.read(cx).text.clone(), cx),
                 TextFieldEvent::ShiftSubmit => v.step(-1, f.read(cx).text.clone(), cx),
@@ -825,7 +825,7 @@ impl DocView for PdfView {
         let saved_pdf=(!changed).then(||pdf.clone()).flatten();
         let bookmarks=pdf.as_ref().map(Pdf::bookmarks).unwrap_or_default();
         let dialogs=cx.new(|cx|{let mut d=Dialogs::new(window,cx);d.family=Family::Pdf;d});
-        let form_input=cx.new(|cx|{let mut f=TextField::new(crate::settings::tr("表单","Form"),cx);f.tab_events=true;f.history_events=true;f});
+        let form_input=cx.new(|cx|{let mut f=TextField::new(("表单","Form"), cx);f.tab_events=true;f.history_events=true;f});
         let form_sub=cx.subscribe_in(&form_input,window,|v,_,ev:&TextFieldEvent,window,cx|match ev {
             TextFieldEvent::Changed=>v.form_text_changed(cx),
             TextFieldEvent::Submit=>v.close_form_editor(window,cx),
