@@ -113,6 +113,8 @@ struct RevisionFrame {
 struct RevisionWrapper {
     depth: usize,
     insert: bool,
+    /// Inside a w:hyperlink.
+    linked: bool,
     text_nodes: usize,
 }
 
@@ -210,9 +212,12 @@ fn check_property_revision(stack: &[RevisionFrame], frame: &RevisionFrame, attrs
         let path: Vec<&str> = stack.iter().map(|p| p.raw.as_str()).collect();
         let run_body: &[&str] = &["w:document", "w:body", "w:p", "w:r", "w:rPr"];
         let run_cell: &[&str] = &["w:document", "w:body", "w:tbl", "w:tr", "w:tc", "w:p", "w:r", "w:rPr"];
+        // The base text of a 拼音指南 is runs of its own.
+        let mut run_path = path.clone();
+        if path.ends_with(&["w:r", "w:ruby", "w:rubyBase", "w:r", "w:rPr"]) { run_path.drain(path.len() - 4..path.len() - 1); }
         let para_body: &[&str] = &["w:document", "w:body", "w:p", "w:pPr"];
         let para_cell: &[&str] = &["w:document", "w:body", "w:tbl", "w:tr", "w:tc", "w:p", "w:pPr"];
-        let path_ok = if frame.local == "rPrChange" { path.as_slice() == run_body || path.as_slice() == run_cell }
+        let path_ok = if frame.local == "rPrChange" { run_path.as_slice() == run_body || run_path.as_slice() == run_cell }
             else { path.as_slice() == para_body || path.as_slice() == para_cell };
         if frame.raw != format!("w:{}", frame.local) || frame.namespace != WORD_NS || !parent_ok || !path_ok { return Err(fail()); }
         let mut seen_attrs = HashSet::new();
@@ -228,10 +233,11 @@ fn check_property_revision(stack: &[RevisionFrame], frame: &RevisionFrame, attrs
     if relative == 1 {
         if frame.local != expected || attrs.iter().any(|a| a.raw != "xmlns" && !a.raw.starts_with("xmlns:")) { return Err(fail()); }
     } else if relative == 2 {
-        let allowed = if expected == "rPr" { matches!(frame.local.as_str(), "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "rFonts" | "shd" | "color" | "sz" | "szCs" | "vertAlign") }
+        let allowed = if expected == "rPr" { matches!(frame.local.as_str(), "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "rFonts" | "shd" | "color" | "sz" | "szCs" | "vertAlign" | "spacing" | "eastAsianLayout") }
             else { matches!(frame.local.as_str(), "shd" | "jc" | "ind" | "spacing") };
         if stack.last().is_none_or(|p| p.local != expected) || !allowed { return Err(fail()); }
         let allowed_attrs: &[&str] = match frame.local.as_str() {
+            "spacing" if expected == "rPr" => &["val"], "eastAsianLayout" => &["id", "combine"],
             "rFonts" => &["ascii", "hAnsi", "eastAsia"], "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "color" | "sz" | "szCs" | "vertAlign" | "jc" => &["val"],
             "shd" => &["val", "fill"], "ind" => &["left", "right", "firstLine"], "spacing" => &["before", "after", "line", "lineRule"], _ => &[],
         };
@@ -246,7 +252,8 @@ fn check_property_revision(stack: &[RevisionFrame], frame: &RevisionFrame, attrs
 
 fn check_run_property_attributes(attrs: &[RevisionAttribute], local: &str, part: &str) -> Result<(), ImportError> {
     let consumed: &[&str] = match local {
-        "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "dstrike" | "color" | "sz" | "szCs" | "vertAlign" | "highlight" => &["val"],
+        "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "dstrike" | "color" | "sz" | "szCs" | "vertAlign" | "highlight" | "spacing" => &["val"],
+        "eastAsianLayout" => &["combine"],
         "rFonts" => &["ascii", "eastAsia"],
         "shd" => &["fill"],
         _ => &[],
@@ -287,6 +294,23 @@ fn check_tracked_descendant(stack: &mut [RevisionFrame], frame: &RevisionFrame, 
         }
         1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "t" && wrapper.insert => {}
         1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "delText" && !wrapper.insert => {}
+        // A 域's parts; which fields may be tracked, `FieldRevisionPreflight` decides.
+        1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == if wrapper.insert { "instrText" } else { "delInstrText" } => {}
+        1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && frame.local == "fldChar" => {
+            let mut kinds = attrs.iter().filter(|attr| attr.raw != "xmlns" && !attr.raw.starts_with("xmlns:"));
+            let kind = kinds.next().is_some_and(|attr| attr.raw == "w:fldCharType" && attr.namespace == WORD_NS && matches!(attr.value.as_str(), "begin" | "separate" | "end"));
+            if !kind || kinds.next().is_some() { return Err(revision_unsupported(part, "tracked field character attributes are not consumed losslessly")); }
+            if empty { wrapper.text_nodes += 1; }
+            tracked_token = true;
+        }
+        // 拼音指南: the reading and the base text, each in runs.
+        _ if tracked_ruby_part(&stack[wrapper.depth..], &frame.local, wrapper.insert) => {
+            if frame.local == "rPr" {
+                let run = stack.last_mut().unwrap();
+                if run.rpr_seen { return Err(revision_unsupported(part, "duplicate w:rPr in tracked run")); }
+                run.rpr_seen = true;
+            }
+        }
         1 if stack.last().is_some_and(|parent| parent.raw == "w:r") && matches!(frame.local.as_str(), "tab" | "br") => {
             if frame.local == "tab" {
                 if attrs.iter().any(|attr| attr.raw != "xmlns" && !attr.raw.starts_with("xmlns:")) {
@@ -304,7 +328,9 @@ fn check_tracked_descendant(stack: &mut [RevisionFrame], frame: &RevisionFrame, 
             if empty { wrapper.text_nodes += 1; }
             tracked_token = true;
         }
-        2 if stack.last().is_some_and(|parent| parent.raw == "w:rPr") && matches!(frame.local.as_str(), "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "dstrike" | "rFonts" | "shd" | "color" | "sz" | "szCs" | "vertAlign" | "highlight") => {
+        // How a link looks, which the model has from the link itself.
+        2 if wrapper.linked && stack.last().is_some_and(|parent| parent.raw == "w:rPr") && frame.local == "rStyle" && attrs.iter().all(|attr| attr.raw == "w:val" && attr.value == "Hyperlink") => {}
+        2 | 5 if stack.last().is_some_and(|parent| parent.raw == "w:rPr") && matches!(frame.local.as_str(), "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "dstrike" | "rFonts" | "shd" | "color" | "sz" | "szCs" | "vertAlign" | "highlight" | "spacing" | "eastAsianLayout") => {
             let properties = &mut stack.last_mut().unwrap().rpr_properties;
             if !properties.insert(frame.local.clone()) { return Err(revision_unsupported(part, "duplicate run property in tracked run")); }
             check_run_property_attributes(attrs, &frame.local, part)?;
@@ -312,6 +338,19 @@ fn check_tracked_descendant(stack: &mut [RevisionFrame], frame: &RevisionFrame, 
         _ => return Err(revision_unsupported(part, "tracked wrapper contains non-text or unsupported inline content")),
     }
     Ok(tracked_token)
+}
+
+/// `local` belongs at `path` (below the wrapper) in an inserted or deleted `w:ruby`.
+fn tracked_ruby_part(path: &[RevisionFrame], local: &str, insert: bool) -> bool {
+    let path: Vec<&str> = path.iter().map(|frame| frame.local.as_str()).collect();
+    match path.as_slice() {
+        ["r"] => local == "ruby",
+        ["r", "ruby"] => matches!(local, "rubyPr" | "rt" | "rubyBase"),
+        ["r", "ruby", "rubyPr"] => matches!(local, "rubyAlign" | "hps" | "hpsRaise" | "hpsBaseText" | "lid"),
+        ["r", "ruby", "rt" | "rubyBase"] => local == "r",
+        ["r", "ruby", "rt" | "rubyBase", "r"] => local == "rPr" || local == if insert { "t" } else { "delText" },
+        _ => false,
+    }
 }
 
 fn capture_revision_story_ref(frame: &RevisionFrame, attrs: &[RevisionAttribute], stack: &[RevisionFrame], refs: &mut RevisionStoryRefs) {
@@ -381,10 +420,11 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
         if !empty { stack.push(frame); }
         return Ok(());
     }
-    if is_unmodeled_revision(&frame.namespace, &frame.local) {
+    let deleted_code = frame.local == "delInstrText" && wrapper.as_ref().is_some_and(|active| !active.insert);
+    if is_unmodeled_revision(&frame.namespace, &frame.local) && !deleted_code {
         return Err(revision_unsupported(part, "unmodeled formatting or structural revision"));
     }
-    if is_revision_element(&frame.namespace, &frame.local) {
+    if is_revision_element(&frame.namespace, &frame.local) && !deleted_code {
         let row_marker = matches!(frame.raw.as_str(), "w:ins" | "w:del") && supported_row_revision_path(stack);
         if row_marker {
             if !is_main || !empty { return Err(revision_unsupported(part, "table row marker is not a canonical empty main-body trPr child")); }
@@ -400,13 +440,15 @@ fn scan_revision_element(reader: &NsReader<&[u8]>, event: &quick_xml::events::By
             return Ok(());
         }
         if !is_main { return Err(unsupported_revision_context(part, stack, "tracked text outside the supported main-document body")); }
-        if frame.raw != format!("w:{}", frame.local) || !supported_revision_path(stack) {
+        // Text of a link is revised inside its w:hyperlink.
+        let linked = stack.last().is_some_and(|parent| parent.raw == "w:hyperlink" && parent.namespace == WORD_NS);
+        if frame.raw != format!("w:{}", frame.local) || !supported_revision_path(&stack[..stack.len() - usize::from(linked)]) {
             return Err(unsupported_revision_context(part, stack, "tracked wrapper is outside a canonical body paragraph or table-cell paragraph"));
         }
         if wrapper.is_some() { return Err(revision_unsupported(part, "nested tracked wrappers are not supported")); }
         check_revision_wrapper_attributes(&attrs, part)?;
         if empty { return Err(revision_unsupported(part, "empty tracked wrapper has no text")); }
-        *wrapper = Some(RevisionWrapper { depth, insert: frame.local == "ins", text_nodes: 0 });
+        *wrapper = Some(RevisionWrapper { depth, insert: frame.local == "ins", linked, text_nodes: 0 });
     } else if let Some(active) = wrapper.as_mut() {
         frame.tracked_token = check_tracked_descendant(stack, &frame, &attrs, active, part, empty)?;
     }
@@ -478,7 +520,7 @@ fn scan_revision_part(xml: &str, part: &str, is_main: bool, limits: RevisionLimi
                 let text = text.unescape().map_err(|e| ImportError::Malformed(format!("{part}: XML text: {e}")))?;
                 if stack.is_empty() && !text.trim().is_empty() { return Err(ImportError::Malformed(format!("{part}: non-whitespace text outside the XML root"))); }
                 if let Some(active) = wrapper.as_mut() {
-                    if stack.last().is_some_and(|frame| frame.namespace == WORD_NS && matches!(frame.raw.as_str(), "w:t" | "w:delText")) {
+                    if stack.last().is_some_and(|frame| frame.namespace == WORD_NS && matches!(frame.raw.as_str(), "w:t" | "w:delText" | "w:instrText" | "w:delInstrText")) {
                         if !text.is_empty() { active.text_nodes += 1; }
                     } else if !text.trim().is_empty() {
                         return Err(revision_unsupported(part, "tracked wrapper contains text outside w:t or w:delText"));
@@ -491,7 +533,7 @@ fn scan_revision_part(xml: &str, part: &str, is_main: bool, limits: RevisionLimi
                     return Err(revision_unsupported(part, "tracked tab or break element has CDATA content"));
                 }
                 if let Some(active) = wrapper.as_mut() {
-                    if stack.last().is_some_and(|frame| frame.namespace == WORD_NS && matches!(frame.raw.as_str(), "w:t" | "w:delText")) {
+                    if stack.last().is_some_and(|frame| frame.namespace == WORD_NS && matches!(frame.raw.as_str(), "w:t" | "w:delText" | "w:instrText" | "w:delInstrText")) {
                         if !text.into_inner().is_empty() { active.text_nodes += 1; }
                     } else {
                         return Err(revision_unsupported(part, "tracked wrapper contains CDATA outside a text node"));
@@ -607,8 +649,18 @@ impl FieldNamespaceScope {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum ComplexFieldPhase { Instruction, Result, Unknown }
+
+/// A complex field the preflight is inside of.
+struct OpenField {
+    phase: ComplexFieldPhase,
+    instr: String,
+    /// All of it so far is in this paragraph, in the markup the importer reads.
+    read: bool,
+    /// Tracked text, or a tracked part of the field itself, is in it.
+    tracked: bool,
+}
 
 #[derive(Clone, Copy)]
 enum ComplexFieldChar { Begin, Separate, End, Unknown }
@@ -653,11 +705,20 @@ fn find_descendant_with_scope<'a>(el: &'a El, name: &str, parent: &FieldNamespac
 
 struct FieldRevisionPreflight<'a> {
     part: &'a str,
-    fields: Vec<ComplexFieldPhase>,
+    fields: Vec<OpenField>,
+    in_revision: bool,
 }
 
+/// Tracked text may be in a 域 the model keeps (its runs carry the code, its
+/// result can be partly revised) when the field stays in one paragraph and
+/// holds no other field.
 impl FieldRevisionPreflight<'_> {
-    fn field_char(&mut self, el: &El, scope: &FieldNamespaceScope, fields: &mut Vec<ComplexFieldPhase>, consumer_active: &mut bool, consumer_path: bool) {
+    fn unsupported(&self) -> ImportError {
+        revision_unsupported(self.part, "tracked text occurs inside a complex field whose association is not preserved")
+    }
+
+    fn field_char(&mut self, el: &El, scope: &FieldNamespaceScope, fields: &mut Vec<OpenField>, consumer_active: &mut bool, consumer_path: bool) -> Result<(), ImportError> {
+        let was_active = *consumer_active;
         if consumer_path && el.name == "w:fldChar" {
             match el.attr("w:fldCharType") {
                 Some("begin") if !*consumer_active => *consumer_active = true,
@@ -665,39 +726,58 @@ impl FieldRevisionPreflight<'_> {
                 _ => {}
             }
         }
-        if !is_complex_field_element(el) { return; }
+        if !is_complex_field_element(el) { return Ok(()); }
+        let read = consumer_path && el.name == "w:fldChar" && el.attr("w:fldCharType").is_some();
+        let tracked = self.in_revision;
         match complex_field_char(el, scope) {
-            ComplexFieldChar::Begin => fields.push(ComplexFieldPhase::Instruction),
-            ComplexFieldChar::Unknown => fields.push(ComplexFieldPhase::Unknown),
-            ComplexFieldChar::Separate => {
-                if let Some(phase) = fields.last_mut() { *phase = ComplexFieldPhase::Result; }
+            kind @ (ComplexFieldChar::Begin | ComplexFieldChar::Unknown) => {
+                if tracked && (was_active || !fields.is_empty()) || fields.iter().any(|field| field.tracked) { return Err(self.unsupported()); }
+                let phase = if matches!(kind, ComplexFieldChar::Begin) { ComplexFieldPhase::Instruction } else { ComplexFieldPhase::Unknown };
+                fields.push(OpenField { phase, instr: String::new(), read, tracked });
             }
-            ComplexFieldChar::End => { fields.pop(); }
+            ComplexFieldChar::Separate => match fields.last_mut() {
+                Some(field) => { field.phase = ComplexFieldPhase::Result; field.read &= read; field.tracked |= tracked; }
+                None if tracked => return Err(self.unsupported()),
+                None => {}
+            },
+            ComplexFieldChar::End => match fields.pop() {
+                Some(field) => if (field.tracked || tracked) && !(field.read && read && was_active && matches!(field_op(&field.instr), FieldOp::Field | FieldOp::Enclose(..))) { return Err(self.unsupported()); },
+                None if tracked => return Err(self.unsupported()),
+                None => {}
+            },
         }
+        Ok(())
     }
 
     fn paragraph(&mut self, p: &El, parent: &FieldNamespaceScope) -> Result<(), ImportError> {
         let scope = parent.nested(p);
         let mut consumer_active = false;
         let mut fields = std::mem::take(&mut self.fields);
-        let result = self.inline_nodes(&p.children, &scope, &mut fields, false, &mut consumer_active, true);
+        self.inline_nodes(&p.children, &scope, &mut fields, false, &mut consumer_active, true)?;
+        // What is still open goes on in the next paragraph, which the model can't follow.
+        if fields.iter().any(|field| field.tracked) { return Err(self.unsupported()); }
+        fields.iter_mut().for_each(|field| field.read = false);
         self.fields = fields;
-        result
+        Ok(())
     }
 
     fn inline_nodes(
         &mut self,
         nodes: &[Node],
         parent: &FieldNamespaceScope,
-        fields: &mut Vec<ComplexFieldPhase>,
+        fields: &mut Vec<OpenField>,
         inherited_field: bool,
         consumer_active: &mut bool,
         consumer_path: bool,
     ) -> Result<(), ImportError> {
         for el in nodes.iter().filter_map(Node::el) {
             let scope = parent.nested(el);
-            if is_tracked_revision_wrapper(el) && (inherited_field || !fields.is_empty() || *consumer_active) {
-                return Err(revision_unsupported(self.part, "tracked text occurs inside a complex field whose association is not preserved"));
+            let revision = is_tracked_revision_wrapper(el);
+            if revision && (inherited_field || !fields.is_empty() || *consumer_active) {
+                match fields.as_mut_slice() {
+                    [field] if !inherited_field && *consumer_active && field.read => field.tracked = true,
+                    _ => return Err(self.unsupported()),
+                }
             }
             let word_local = is_wordprocessing_namespace(&el.namespace_uri).then(|| el.name.rsplit(':').next().unwrap_or(&el.name));
             let consumer_local = el.name.strip_prefix("w:");
@@ -708,12 +788,22 @@ impl FieldRevisionPreflight<'_> {
                     for child in el.children.iter().filter_map(Node::el) {
                         let child_scope = scope.nested(child);
                         if child.name == "w:fldChar" || is_complex_field_element(child) {
-                            self.field_char(child, &child_scope, fields, consumer_active, consumer_path);
+                            self.field_char(child, &child_scope, fields, consumer_active, consumer_path)?;
+                        } else if consumer_path && let Some(field) = fields.last_mut() {
+                            match child.name.as_str() {
+                                "w:instrText" | "w:delInstrText" => field.instr.push_str(&child.text_all()),
+                                // Before the result, text is dropped.
+                                "w:t" | "w:delText" | "w:tab" | "w:br" | "w:ruby" if self.in_revision && field.phase != ComplexFieldPhase::Result => return Err(self.unsupported()),
+                                _ => {}
+                            }
                         }
                     }
                 }
                 Some("hyperlink" | "smartTag" | "proofErr" | "customXml" | "bookmarkStart" | "ins" | "del") => {
+                    let outer = self.in_revision;
+                    self.in_revision |= revision;
                     self.inline_nodes(&el.children, &scope, fields, inherited_field, consumer_active, consumer_path)?;
+                    self.in_revision = outer;
                 }
                 Some("sdt") => {
                     if let Some(content) = el.children.iter().filter_map(Node::el).find(|child| {
@@ -819,7 +909,7 @@ fn validate_field_revision_associations(document: &[Node], part: &str) -> Result
     let root_scope = FieldNamespaceScope::default().nested(root);
     let Some(body) = root.el("w:body") else { return Ok(()); };
     let body_scope = root_scope.nested(body);
-    let mut preflight = FieldRevisionPreflight { part, fields: Vec::new() };
+    let mut preflight = FieldRevisionPreflight { part, fields: Vec::new(), in_revision: false };
     for child in body.children.iter().filter_map(Node::el) {
         preflight.body_item(child, &body_scope)?;
     }
@@ -877,7 +967,8 @@ fn validate_run_property_state(rpr: &El, skip_change: bool, part: &str) -> Resul
             "rFonts" => &["ascii", "eastAsia", "hAnsi"],
             "shd" => &["val", "fill"],
             "color" => &["val"],
-            "sz" | "szCs" | "vertAlign" => &["val"],
+            "sz" | "szCs" | "vertAlign" | "spacing" => &["val"],
+            "eastAsianLayout" => &["id", "combine"],
             _ => return Err(revision_property_error(part, "run revision contains a property the marks model cannot preserve")),
         };
         validate_property_attributes(child, attrs, part)?;
@@ -917,6 +1008,12 @@ fn validate_run_property_state(rpr: &El, skip_change: bool, part: &str) -> Resul
             }
             "vertAlign" => if !matches!(child.val(), "superscript" | "subscript") {
                 return Err(revision_property_error(part, "vertical alignment value is not modeled"));
+            },
+            "spacing" => if property_number(child, "w:val", -31680, 31680, part)?.is_none() {
+                return Err(revision_property_error(part, "revision character spacing has no numeric value"));
+            },
+            "eastAsianLayout" => if !matches!(child.attr("w:combine"), Some("1" | "true" | "on")) {
+                return Err(revision_property_error(part, "East Asian layout is not a modeled two-lines-in-one"));
             },
             _ => unreachable!(),
         }
@@ -1543,7 +1640,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     let source_sections = section_header_footer_refs(&z);
     let mut page = PageSetup { footer: HeaderFooter::default(), ..Default::default() };
     let mut move_paragraphs = move_paragraphs.into_iter();
-    // Inside an `INDEX` field's cached result: fields still open.
+    // Inside an `INDEX` or `TOC` field's cached result: fields still open.
     let mut in_index: Option<i32> = None;
     for n in body_nodes {
         let Node::El(el) = n else { continue };
@@ -1555,7 +1652,7 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                 // order, see the trailing w:sectPr arm).
                 let mut skip = false;
                 let mut move_revision = move_paragraphs.next().flatten();
-                // Text of an index paragraph outside the field stays a paragraph.
+                // Text of such a paragraph outside the field stays a paragraph.
                 let mut outside = |items: &mut Vec<Item>, part: Option<El>| if let Some(part) = part {
                     let mut paragraph = imp.para(&part);
                     paragraph.move_revision = move_revision.take();
@@ -1566,11 +1663,11 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
                     *open += field_scan(el).1;
                     if *open <= 0 { in_index = None; outside(&mut items, after); }
                     skip = true;
-                } else if let Some((columns, open)) = index_start(el) {
-                    // 索引: the generated lines become one index block.
+                } else if let Some((block, open)) = index_start(el) {
+                    // 索引 / 目录: the generated lines become one block.
                     let (before, after) = index_outside(el, 0);
                     outside(&mut items, before);
-                    items.push(Item::Table(crate::index::block(columns)));
+                    items.push(Item::Table(block));
                     if open > 0 { in_index = Some(open); } else { outside(&mut items, after); }
                     skip = true;
                 }
@@ -1617,7 +1714,15 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
             "w:tbl" => items.push(Item::Table(imp.table(el))),
             "w:sdt" => {
                 if el.find("w:docPartGallery").is_some_and(|g| g.val() == "Table of Contents") {
-                    imp.warnings.push("目录字段未导入；重新导出可再生成".into());
+                    // 目录: its title stays text, the generated lines become one block.
+                    let mut instr = String::new();
+                    for p in el.el("w:sdtContent").into_iter().flat_map(|c| c.els("w:p")) {
+                        instr.push_str(&field_scan(p).0);
+                        if !instr.is_empty() { continue; }
+                        let title = imp.para(p);
+                        if !title.text.text.trim().is_empty() && !is_toc_line(&imp, &title) { items.push(Item::Para(title)); }
+                    }
+                    items.push(Item::Table(crate::toc::block(crate::toc::parse_instr(&instr).unwrap_or(3))));
                 } else if let Some(c) = el.find("w:sdtContent") {
                     for n in &c.children {
                         let Node::El(e) = n else { continue };
@@ -1636,6 +1741,11 @@ pub fn import(bytes: &[u8], opts: &ImportOptions) -> Result<ImportDocx, ImportEr
     // Second pass: assemble items into blocks (quote/code runs, captions,
     // todo markers, heading numbers, list nesting).
     let mut doc = assemble(&mut imp, items);
+    let mut toc = false;
+    doc.for_each_block(|b| toc |= crate::toc::is_toc(b));
+    if !toc && (doc_xml.contains("TOC") || doc_xml.contains("Table of Contents")) && source_has_toc(&z).unwrap_or(false) {
+        imp.warnings.push("目录字段未导入".into());
+    }
     crate::move_revision::validate(&doc).map_err(|reason| revision_unsupported(&main, reason))?;
     crate::column_revision::validate(&doc).map_err(|reason| revision_unsupported(&main, reason))?;
     if document_has_opaque_wordart(&doc.blocks) {
@@ -3231,6 +3341,10 @@ impl Imp<'_> {
                 Seg::PageBreak => out.page_break = true,
             }
         }
+        // 独立成行: an equation alone in its paragraph stands where `m:jc` says, else in the middle.
+        if out.text.text == "\u{fffc}" && let Some(m) = p.find("m:oMathPara") {
+            out.align = match m.el("m:oMathParaPr").and_then(|p| p.el("m:jc")).and_then(|j| j.attr("m:val")) { Some("left") => Align::Left, Some("right") => Align::Right, _ => Align::Center };
+        }
         // Multilevel numbering (headings "1.1", composed lvlText): bake the
         // label into the text like the export does — it stops being a List.
         if let Some((num, ilvl)) = out.num
@@ -3493,7 +3607,7 @@ impl Imp<'_> {
                         out.push(Seg::Img(img));
                     }
                 }
-                "w:instrText" => {
+                "w:instrText" | "w:delInstrText" => {
                     if let Some(f) = fld.as_mut() {
                         f.instr.push_str(&c.text_all());
                     }
@@ -3511,6 +3625,7 @@ impl Imp<'_> {
                     }
                     Some("end") => {
                         if let Some(f) = fld.take() {
+                            let blank = !out.iter().skip(f.segs).any(|s| matches!(s, Seg::T(t, _) if !t.is_empty()));
                             match field_op(&f.instr) {
                                 FieldOp::Page => {
                                     out.truncate(f.segs);
@@ -3528,6 +3643,8 @@ impl Imp<'_> {
                                 FieldOp::Enclose(shape, text) => { let s = enclosed(out, f.segs, shape, &text, link); out.truncate(f.segs); out.push(s); }
                                 FieldOp::Drop => out.truncate(f.segs),
                             }
+                            // Inserted or deleted without a result: so is what stands in for it.
+                            if blank { for s in out.iter_mut().skip(f.segs) { if let Seg::T(_, m) = s { m.tracked = self.cur_track.clone(); } } }
                         }
                     }
                     _ => {}
@@ -4178,7 +4295,19 @@ fn assemble(imp: &mut Imp, items: Vec<Item>) -> Document {
                 let kind = classify(imp, &p);
                 if !matches!(kind, K::Heading(_)) { forget_regular(&mut p.text); }
                 match kind {
-                    K::Skip => continue,
+                    // 目录 lines without their field: one 目录 stands for them.
+                    K::Skip => if !p.text.text.trim().is_empty() && !doc.blocks.last().is_some_and(crate::toc::is_toc) {
+                        flush_quote(&mut doc, &mut quote);
+                        doc.blocks.push(crate::toc::block(3));
+                    },
+                    // The 目录's title keeps the look of its style.
+                    K::TocTitle => {
+                        flush_quote(&mut doc, &mut quote);
+                        p.text.update_marks(0..p.text.len(), |m| { m.bold = true; m.size.get_or_insert(16.); });
+                        let mut b = Block::new(BlockKind::Text, p.text);
+                        paragraph_properties(&mut b, p.align, &p.bg, &p.para, &p.paragraph_format_revision, &p.paragraph_mark);
+                        doc.blocks.push(b);
+                    }
                     K::Title => {
                         flush_quote(&mut doc, &mut quote);
                         if doc.title.text.trim().is_empty() {
@@ -4332,6 +4461,7 @@ enum K {
     Todo(bool),
     Divider,
     Text,
+    TocTitle,
     Skip,
 }
 
@@ -4342,6 +4472,9 @@ fn classify(imp: &Imp, p: &Para) -> K {
     let id = style.to_lowercase();
     if id == "title" || name == "title" {
         return K::Title;
+    }
+    if id == "tocheading" || name.starts_with("toc heading") || name.starts_with("toc 标题") || name == "目录标题" {
+        return K::TocTitle;
     }
     if is_toc_style(&id, &name) {
         return K::Skip;
@@ -4387,6 +4520,9 @@ fn is_toc_style(id: &str, name: &str) -> bool {
     let name = name.to_lowercase();
     id.starts_with("toc") || name.starts_with("toc ") || name.contains("table of contents") || name == "目录标题"
 }
+
+/// A generated line of a 目录.
+fn is_toc_line(imp: &Imp, p: &Para) -> bool { matches!(classify(imp, p), K::Skip) }
 
 fn list_block(imp: &mut Imp, p: &Para) -> Block {
     match p.num {
@@ -4546,25 +4682,46 @@ fn mark_xe(out: &mut [Seg], entry: &str) {
     if let Some(Seg::T(_, m)) = out.iter_mut().rev().find(|s| matches!(s, Seg::T(t, _) if !t.is_empty())) { m.ext_mut(|e| e.index = Some(entry.to_string())); }
 }
 
-/// `INDEX` in a body paragraph: (columns, fields opened minus closed in it).
-fn index_start(p: &El) -> Option<(u8, i32)> {
-    let (instr, balance) = field_scan(p);
-    Some((crate::index::parse_instr(&instr)?, balance))
+/// The block an `INDEX` or `TOC` field stands for.
+fn index_block(instr: &str) -> Option<Block> {
+    crate::index::parse_instr(instr).map(crate::index::block).or_else(|| crate::toc::parse_instr(instr).map(crate::toc::block))
 }
 
-/// Paragraph `p` cut around an `INDEX` field, `open` fields deep on entry (0:
+/// `INDEX` or `TOC` in a body paragraph: (its block, fields opened minus closed in it).
+fn index_start(p: &El) -> Option<(Block, i32)> {
+    let mut ev = vec![];
+    for c in p.children.iter().filter_map(Node::el) { field_events(c, &mut ev); }
+    // Fields begun here: (instruction, collecting).
+    let mut open: Vec<(String, bool)> = vec![];
+    let mut found = None;
+    for (kind, text) in ev {
+        match kind {
+            'b' => open.push((String::new(), true)),
+            'i' => if let Some(f) = open.last_mut() && f.1 { f.0.push_str(&text) },
+            's' => if let Some(f) = open.last_mut() { f.1 = false; found = found.or_else(|| index_block(&f.0)); },
+            _ => if let Some(f) = open.pop() { found = found.or_else(|| index_block(&f.0)); },
+        }
+    }
+    Some((found.or_else(|| open.iter().find_map(|f| index_block(&f.0)))?, field_scan(p).1))
+}
+
+/// The field parts in `e`, in order: `b`egin, `i`nstruction, `s`eparator, `e`nd.
+fn field_events(e: &El, out: &mut Vec<(char, String)>) {
+    let simple = e.name == "w:fldSimple";
+    match e.name.as_str() {
+        "w:fldChar" => match e.attr("w:fldCharType") { Some("begin") => out.push(('b', String::new())), Some("separate") => out.push(('s', String::new())), Some("end") => out.push(('e', String::new())), _ => {} },
+        "w:instrText" => return out.push(('i', e.text_all())),
+        _ if simple => out.extend([('b', String::new()), ('i', e.attr("w:instr").unwrap_or_default().to_string()), ('s', String::new())]),
+        _ => {}
+    }
+    for c in e.children.iter().filter_map(Node::el) { field_events(c, out); }
+    if simple { out.push(('e', String::new())); }
+}
+
+/// Paragraph `p` cut around an `INDEX` or `TOC` field, `open` fields deep on entry (0:
 /// the field begins here): its content before the field and after it ends,
 /// each a paragraph with `p`'s properties, `None` when there is no content.
 fn index_outside(p: &El, open: i32) -> (Option<El>, Option<El>) {
-    fn events(e: &El, out: &mut Vec<(char, String)>) {
-        for c in e.children.iter().filter_map(Node::el) {
-            match c.name.as_str() {
-                "w:fldChar" => match c.attr("w:fldCharType") { Some("begin") => out.push(('b', String::new())), Some("separate") => out.push(('s', String::new())), Some("end") => out.push(('e', String::new())), _ => {} },
-                "w:instrText" => out.push(('i', c.text_all())),
-                _ => events(c, out),
-            }
-        }
-    }
     fn content(e: &El) -> bool {
         e.children.iter().filter_map(Node::el).any(|c| match c.name.as_str() {
             "w:t" => !c.text_all().is_empty(),
@@ -4578,7 +4735,7 @@ fn index_outside(p: &El, open: i32) -> (Option<El>, Option<El>) {
     let (mut pending, mut depth, mut begin, mut end): (Vec<(usize, String, bool)>, i32, Option<usize>, Option<usize>) = (vec![], open, None, None);
     'scan: for &(k, e) in &kids {
         let mut ev = vec![];
-        events(e, &mut ev);
+        field_events(e, &mut ev);
         for (kind, text) in ev {
             if depth > 0 {
                 match kind { 'b' => depth += 1, 'e' => { depth -= 1; if depth == 0 { end = Some(k); break 'scan } } _ => {} }
@@ -4589,7 +4746,7 @@ fn index_outside(p: &El, open: i32) -> (Option<El>, Option<El>) {
                 'i' => if let Some(f) = pending.last_mut() && f.2 { f.1.push_str(&text) },
                 's' | 'e' => {
                     let Some(f) = (if kind == 's' { pending.last_mut().map(|f| { f.2 = false; f.clone() }) } else { pending.pop() }) else { continue };
-                    if crate::index::parse_instr(&f.1).is_none() { continue }
+                    if index_block(&f.1).is_none() { continue }
                     begin = Some(f.0);
                     if kind == 'e' { end = Some(k); break 'scan }
                     depth = 1;
@@ -4616,6 +4773,7 @@ fn field_scan(p: &El) -> (String, i32) {
             match c.name.as_str() {
                 "w:fldChar" => match c.attr("w:fldCharType") { Some("begin") => *bal += 1, Some("end") => *bal -= 1, _ => {} },
                 "w:instrText" => instr.push_str(&c.text_all()),
+                "w:fldSimple" => { instr.push_str(c.attr("w:instr").unwrap_or_default()); go(c, instr, bal); }
                 _ => go(c, instr, bal),
             }
         }
@@ -5495,8 +5653,7 @@ mod revision_import_preflight_tests {
         assert!(source_has_toc(&package).unwrap());
         let imported = super::import(&package.write(), &ImportOptions::default()).unwrap();
         assert_eq!(imported.doc.blocks.len(), 1);
-        assert!(matches!(&imported.doc.blocks[0].kind, BlockKind::Text));
-        assert!(imported.doc.blocks[0].text.is_empty());
+        assert!(crate::toc::is_toc(&imported.doc.blocks[0]));
     }
 
     #[test]
@@ -6112,6 +6269,21 @@ mod revision_import_preflight_tests {
         assert_eq!(marks.format_revision.as_ref().unwrap().previous.size, Some(10.));
     }
 
+    /// Word tracks a change of the spacing or of 双行合一 itself: rejected, the old comes back.
+    #[test]
+    fn character_spacing_histories_import_and_reject() {
+        let doc = |current: &str, previous: &str| super::import(&raw_docx(&wml(&format!(r#"<w:p><w:r><w:rPr>{current}<w:rPrChange w:id="1" w:author="A"><w:rPr>{previous}</w:rPr></w:rPrChange></w:rPr><w:t>字</w:t></w:r></w:p>"#))), &ImportOptions::default()).unwrap().doc;
+        let (wide, narrow, two) = (r#"<w:spacing w:val="40"/>"#, r#"<w:spacing w:val="-15"/>"#, r#"<w:eastAsianLayout w:id="5" w:combine="1"/>"#);
+        for (current, previous, now, old) in [(wide, "", (Some(2.), false), (None, false)), ("", narrow, (None, false), (Some(-0.75), false)), (two, wide, (None, true), (Some(2.), false))] {
+            for (accept, expected) in [(true, now), (false, old)] {
+                let mut core = crate::editor::core::Core::new(doc(current, previous));
+                assert_eq!(core.review_all(accept), 1);
+                let ext = core.doc.blocks[0].text.runs[0].marks.ext();
+                assert_eq!((ext.spacing, ext.combine), expected, "{current} {previous}");
+            }
+        }
+    }
+
     #[test]
     fn property_histories_reject_unmodeled_values_duplicates_and_object_runs() {
         let run = |current: &str, previous: &str| format!(r#"<w:p><w:r><w:rPr>{current}<w:rPrChange w:id="1"><w:rPr>{previous}</w:rPr></w:rPrChange></w:rPr><w:t>x</w:t></w:r></w:p>"#);
@@ -6145,6 +6317,13 @@ mod revision_import_preflight_tests {
             run(r#"<w:shd w:val="clear" w:fill="00FBBFBC"/>"#, ""),
             run("", r##"<w:shd w:val="clear" w:fill="#FBBFBC"/>"##),
             run(r#"<w:color w:val="auto"/>"#, ""),
+            run(r#"<w:spacing w:val="NaN"/>"#, ""),
+            run("", r#"<w:spacing w:val="31681"/>"#),
+            run(r#"<w:spacing/>"#, ""),
+            run("", r#"<w:spacing w:before="20"/>"#),
+            run(r#"<w:eastAsianLayout w:id="1" w:vert="1"/>"#, ""),
+            run("", r#"<w:eastAsianLayout w:id="1" w:combine="1" w:combineBrackets="round"/>"#),
+            run("", r#"<w:eastAsianLayout w:id="1"/>"#),
             run("", r#"<w:color w:val="auto"/>"#),
             run("", r#"<w:shd w:val="clear" w:fill="010203"/>"#),
             run(r#"<w:b/><w:b/>"#, ""),
@@ -6433,6 +6612,50 @@ mod revision_import_preflight_tests {
         for token in ["<w:tab/>", "<w:br/>"] {
             let body = format!(r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:ins w:id="2" w:author="A"><w:r>{token}</w:r></w:ins><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#);
             assert_field_rejected_before_media(&wml(&body), "same-paragraph-field-token");
+        }
+    }
+
+    /// A merge field inserted or deleted with its code, as Word writes it, and
+    /// one whose result alone was revised.
+    #[test]
+    fn tracked_merge_fields_import_as_word_writes_them() {
+        let part = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
+        for (wrapper, code, text, kind) in [("ins", "instrText", "t", TrackKind::Ins), ("del", "delInstrText", "delText", TrackKind::Del)] {
+            let wrap = |xml: &str| format!(r#"<w:{wrapper} w:id="7" w:author="A" w:date="2024-05-06T07:08:09Z">{xml}</w:{wrapper}>"#);
+            let (begin, separate, end) = (part("begin"), part("separate"), part("end"));
+            let code = format!(r#"<w:r><w:{code} xml:space="preserve"> MERGEFIELD 姓名 </w:{code}></w:r>"#);
+            let said = |t: &str| format!("<w:r><w:{text}>{t}</w:{text}></w:r>");
+            let whole = [
+                wrap(&[&begin, &code, &separate, &said("张三"), &end].map(String::as_str).concat()),
+                [&begin, &code, &separate, &said("张三"), &end].map(|x| wrap(x)).concat(),
+                // Only the result.
+                format!(r#"{begin}<w:r><w:instrText> MERGEFIELD 姓名 </w:instrText></w:r>{separate}{}{end}"#, wrap(&said("张三"))),
+            ];
+            for field in &whole {
+                let doc = super::import(&raw_docx(&wml(&format!("<w:p><w:r><w:t>前</w:t></w:r>{field}<w:r><w:t>后</w:t></w:r></w:p>"))), &ImportOptions::default()).unwrap().doc;
+                let t = &doc.blocks[0].text;
+                let runs: Vec<_> = t.spans().map(|(r, m)| (&t.text[r], m.field().map(|f| f.0), m.tracked.as_ref().map(|t| (t.kind, t.id.as_str())))).collect();
+                assert_eq!(runs, [("前", None, None), ("张三", Some("MERGEFIELD 姓名"), Some((kind, "7"))), ("后", None, None)], "{field}");
+            }
+            // Without a result the stand-in is revised too.
+            let doc = super::import(&raw_docx(&wml(&format!("<w:p>{}</w:p>", wrap(&[&begin, &code, &end].map(String::as_str).concat())))), &ImportOptions::default()).unwrap().doc;
+            assert_eq!(doc.blocks[0].text.text, "«姓名»");
+            assert_eq!(doc.blocks[0].text.runs[0].marks.tracked.as_ref().map(|t| t.kind), Some(kind));
+            // What the model can't keep is refused as before.
+            let page = code.replace("MERGEFIELD 姓名", "PAGE");
+            for (name, body) in [
+                ("another-field", format!("<w:p>{}</w:p>", wrap(&[&begin, &page, &separate, &said("1"), &end].map(String::as_str).concat()))),
+                ("text-in-code", format!("<w:p>{}</w:p>", wrap(&[&begin, &code, &said("x"), &separate, &end].map(String::as_str).concat()))),
+                ("nested", format!("<w:p>{}</w:p>", wrap(&[&begin, &code, &separate, &begin, &code, &separate, &said("x"), &end, &end].map(String::as_str).concat()))),
+                ("nested-untracked", format!("<w:p>{}{begin}{end}{}</w:p>", wrap(&[&begin, &code, &separate, &said("x")].map(String::as_str).concat()), wrap(&end))),
+                ("unclosed", format!("<w:p>{}</w:p><w:p>{}</w:p>", wrap(&[&begin, &code, &separate, &said("x")].map(String::as_str).concat()), wrap(&end))),
+                ("next-paragraph", format!("<w:p>{begin}<w:r><w:instrText> MERGEFIELD 姓名 </w:instrText></w:r>{separate}</w:p><w:p>{}</w:p><w:p>{end}</w:p>", wrap(&said("x")))),
+                ("end-alone", format!("<w:p>{}</w:p>", wrap(&end))),
+            ] {
+                assert_field_rejected_before_media(&wml(&body), &format!("{wrapper}-{name}"));
+            }
+            let other = if wrapper == "ins" { code.replace("instrText", "delInstrText") } else { code.replace("delInstrText", "instrText") };
+            assert_unsupported(&wml(&format!("<w:p>{}</w:p>", wrap(&[&begin, &other, &separate, &said("x"), &end].map(String::as_str).concat()))));
         }
     }
 

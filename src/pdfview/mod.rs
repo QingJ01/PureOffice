@@ -82,6 +82,8 @@ pub struct PdfView {
     find: Option<Entity<TextField>>,
     query: String,
     hits: Vec<Hit>,
+    /// The scroll offset the current hit was shown at: until it changes, the hit's page is the current one.
+    hit_at: f32,
     hit: usize,
     /// Text of the pages touched by selections, by page (rotated to view).
     chars: HashMap<usize, Rc<Vec<Char>>>,
@@ -608,7 +610,9 @@ impl PdfView {
         if let Some(h) = self.hits.get(self.hit) {
             // Scroll so the match sits a third of the way down the pane.
             let y = self.y_of(h.page) + h.rects[0].1 * self.zoom - 160.;
-            self.scroll.set_offset(point(px(0.), px(-y.max(0.))));
+            let max = self.vis().iter().map(|(_, _, h)| h * self.zoom + GAP).sum::<f32>() + GAP - self.pane_h.get();
+            self.hit_at = -y.min(max).max(0.);
+            self.scroll.set_offset(point(px(0.), px(self.hit_at)));
         }
         cx.notify();
     }
@@ -625,8 +629,12 @@ impl PdfView {
         y
     }
 
-    /// The page occupying the most of the viewport (0-based among visible).
+    /// The page occupying the most of the viewport (0-based among visible),
+    /// or the one with the match 查找 just went to: near the foot of a page
+    /// that is the page above.
     pub fn current(&self) -> usize {
+        if let Some(h) = self.hits.get(self.hit) && (f32::from(self.scroll.offset().y) - self.hit_at).abs() < 1.
+            && let Some(at) = self.vis().iter().position(|(i, _, _)| *i == h.page) { return at }
         most_visible_page(self.vis().iter().map(|(_,_,h)|h*self.zoom),-f32::from(self.scroll.offset().y),self.pane_h.get())
     }
 
@@ -836,7 +844,7 @@ impl DocView for PdfView {
             }
             window.focus(&v.focus);cx.notify();
         });
-        PdfView { pdf, path, title, save_pending:false, save_fingerprint, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), generation:0, pane_h:Rc::new(std::cell::Cell::new(600.)), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit: 0, chars: HashMap::new(), sel: None, dragging: false, drag_at: None, autoscrolled: None, menu: None, annots, new_annots: HashMap::new(), removed_annots:HashMap::new(),forms,form_edits:HashMap::new(),active_form:None,form_input,form_menu:None,undo:vec![],redo:vec![],saved_pdf,tool:Tool::Select,stroke:None,annotations_open:false,outline_open:false,bookmarks,dialogs,note_target:None, rot: HashMap::new(), gone: HashSet::new(), order, rail_scroll: ScrollHandle::new(), rail_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), thumb_drag: None, thumb_target: None, changed, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![sub,form_sub] }
+        PdfView { pdf, path, title, save_pending:false, save_fingerprint, focus: cx.focus_handle(), zoom: 1., fit_width: true, thumbs: !preview, scroll: ScrollHandle::new(), pane_w: 800., cache: HashMap::new(), pending: HashSet::new(), generation:0, pane_h:Rc::new(std::cell::Cell::new(600.)), ribbon: Default::default(), note, find: None, query: String::new(), hits: vec![], hit_at: 0., hit: 0, chars: HashMap::new(), sel: None, dragging: false, drag_at: None, autoscrolled: None, menu: None, annots, new_annots: HashMap::new(), removed_annots:HashMap::new(),forms,form_edits:HashMap::new(),active_form:None,form_input,form_menu:None,undo:vec![],redo:vec![],saved_pdf,tool:Tool::Select,stroke:None,annotations_open:false,outline_open:false,bookmarks,dialogs,note_target:None, rot: HashMap::new(), gone: HashSet::new(), order, rail_scroll: ScrollHandle::new(), rail_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), thumb_drag: None, thumb_target: None, changed, origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))), preview, _subs: vec![sub,form_sub] }
     }
 
     fn title(&self, _cx: &App) -> SharedString {

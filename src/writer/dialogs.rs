@@ -490,9 +490,9 @@ impl Dialogs {
         cx.notify();
     }
 
-    /// 插入公式 (7.5). `latex` pre-fills when editing an existing formula.
-    pub fn open_equation_dialog(&mut self, latex: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.open(Dialog::Equation(EquationDialog { latex: latex.to_string(), display: crate::editor::math::is_block(latex), ..Default::default() }), window, cx);
+    /// 插入公式 (7.5). `latex` and `display` pre-fill when editing an existing formula.
+    pub fn open_equation_dialog(&mut self, latex: &str, display: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::Equation(EquationDialog { latex: latex.to_string(), display, ..Default::default() }), window, cx);
     }
 
     /// 字数统计 (7.7) — a read-only card, 关闭 only.

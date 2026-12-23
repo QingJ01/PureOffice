@@ -13,16 +13,21 @@ pub const PALETTES: [[u32;6];3]=[
 fn color_hex(chart:&Chart,i: usize) -> u32 { chart.colors.get(i).copied().flatten().unwrap_or(PALETTES[0][i%6]) }
 fn color(chart:&Chart,i: usize) -> Hsla { c(color_hex(chart,i)) }
 fn rgba(hex: u32) -> Rgba { Rgba { r:(hex>>16) as u8,g:(hex>>8) as u8,b:hex as u8,a:1. } }
+/// What an axis says at its two ends, lowest first: the value axis, and a 散点图's X axis.
+/// The canvas and the exported page label them alike.
+fn axis_ends(c:&Chart)->[[String;2];2] {
+    let percent=c.kind.stacking()==Stacking::Percent;
+    let label=|v:f64| if percent { format!("{:.0}%",v*100.) } else { format!("{v:.1}") };
+    let ((lo,hi),(xlo,xhi))=(value_range(c),scatter_x_range(c));
+    [[label(lo),label(hi)],[format!("{xlo:.1}"),format!("{xhi:.1}")]]
+}
 pub fn view(chart: &Chart, scale: f32) -> AnyElement { view_with_axes(chart,scale,true) }
 
 pub fn view_with_axes(chart: &Chart, scale: f32, explicit_axes: bool) -> AnyElement {
     let chart = chart.clone(); let paint = chart.clone();
     let values: Vec<f64> = chart.series.iter().flat_map(|s| s.values.iter().flatten()).copied().filter(|v| v.is_finite()).collect();
-    let (lo,hi)=value_range(&chart);
-    let percent=chart.kind.stacking()==Stacking::Percent;
-    let label=move |v:f64| if percent { format!("{:.0}%",v*100.) } else { format!("{v:.1}") };
+    let [[lo,hi],[xlo,xhi]]=axis_ends(&chart);
     let horizontal=chart.kind.horizontal(); let round=chart.kind.round(); let scatter=chart.kind==ChartKind::Scatter;
-    let (xlo,xhi)=scatter_x_range(&chart);
     let show_axes=explicit_axes||!values.is_empty();
     let invalid=if chart.kind==ChartKind::Combo {chart.validate().err()} else {None};
     let chart_canvas:AnyElement=if let Some(error)=invalid {div().size_full().flex().items_center().justify_center().px(px(12.)).text_color(c(craft::R500)).debug_selector(||"chart-invalid-model".to_string()).child(format!("组合图不可渲染 / Invalid combo chart: {error}")).into_any_element()} else {canvas(|_,_,_|{},move |b,_,w,_| paint_chart(&paint,b,w,show_axes)).size_full().into_any_element()};
@@ -30,12 +35,11 @@ pub fn view_with_axes(chart: &Chart, scale: f32, explicit_axes: bool) -> AnyElem
     div().size_full().min_h_0().flex().flex_col().overflow_hidden().bg(Theme::bg_body()).text_color(Theme::text()).p(px(6.*scale)).gap(px(3.*scale))
         .child(div().text_size(px(15.*scale)).font_weight(FontWeight::SEMIBOLD).child(chart.title.clone()))
         .child(div().relative().flex_1().min_h(px(10.)).child(chart_canvas)
-            .when(invalid.is_none()&&show_axes,|d|d.child(div().absolute().top_0().left_0().text_size(px(9.*scale)).text_color(Theme::text_caption()).child(if round||horizontal { String::new() } else { label(hi) })))
-            .when(invalid.is_none()&&show_axes,|d|d.child(div().absolute().bottom_0().left_0().text_size(px(9.*scale)).text_color(Theme::text_caption()).child(if round||horizontal { String::new() } else { label(lo) })))
+            .when(invalid.is_none()&&show_axes&&!round&&!horizontal,|d|d.child(div().absolute().top_0().left_0().text_size(px(9.*scale)).text_color(Theme::text_caption()).child(hi.clone())).child(div().absolute().bottom_0().left_0().text_size(px(9.*scale)).text_color(Theme::text_caption()).child(lo.clone())))
             .when(invalid.is_none()&&horizontal,|d| d.child(div().absolute().top(px(4.)).bottom(px(4.)).left_0().w(px(76.)).flex().flex_col().text_size(px(10.*scale)).children(chart.categories.iter().map(|s|div().flex_1().min_h_0().flex().items_center().overflow_hidden().child(s.clone()))))))
         .when(invalid.is_none()&&!horizontal&&!scatter&&!chart.kind.point_colors(),|d| d.child(div().flex().pl(px(34.)).text_size(px(10.*scale)).children(chart.categories.iter().enumerate().map(|(i,s)| div().flex_1().min_w_0().overflow_hidden().child(if i.is_multiple_of((chart.categories.len()/20).max(1)) { s.clone() } else { String::new() })))))
-        .when(invalid.is_none()&&show_axes&&horizontal,|d|d.child(div().pl(px(80.)).flex().justify_between().text_size(px(9.*scale)).child(label(lo)).child(label(hi))))
-        .when(invalid.is_none()&&show_axes&&scatter,|d|d.child(div().pl(px(34.)).flex().justify_between().text_size(px(9.*scale)).child(format!("{xlo:.1}")).child(format!("{xhi:.1}"))))
+        .when(invalid.is_none()&&show_axes&&horizontal,|d|d.child(div().pl(px(80.)).flex().justify_between().text_size(px(9.*scale)).child(lo).child(hi)))
+        .when(invalid.is_none()&&show_axes&&scatter,|d|d.child(div().pl(px(34.)).flex().justify_between().text_size(px(9.*scale)).child(xlo).child(xhi)))
         .child(div().flex().flex_wrap().gap(px(8.*scale)).text_size(px(10.*scale)).children(legend.into_iter().map(|(name,color)| div().flex().items_center().gap(px(4.*scale)).child(div().size(px(8.*scale)).bg(color)).child(name))))
         .into_any_element()
 }
@@ -249,6 +253,17 @@ pub fn pdf_items_with_axes(chart: &Chart, x: f32, y: f32, w: f32, h: f32, explic
             _=>{}
         }
     }
+    // The ends of the axes, where the canvas has them: beside the plot, or under it for 条形图 and X values.
+    let has_values=chart.series.iter().flat_map(|s|s.values.iter().flatten()).any(|v|v.is_finite());
+    if (explicit_axes||has_values)&&!chart.kind.round() {
+        let size=font*0.6;let line=size*1.2;let [value,across]=axis_ends(chart);
+        let end=|text:String,x:f32,y:f32,w:f32,align|Item::Text { x,y,w,align,line,spans:vec![Span { text,font:String::new(),size,bold:false,italic:false,color:rgba(craft::N600),bg:None,underline:false,strike:false }] };
+        let mut under=|[lo,hi]:[String;2],left:f32| { let room=(w-left).max(1.);out.push(end(lo,x+left,top+ph,room,PdfAlign::Left));out.push(end(hi,x+left,top+ph,room,PdfAlign::Right)); };
+        if chart.kind.horizontal() { under(value,80.); } else {
+            if chart.kind==ChartKind::Scatter { under(across,34.); }
+            let [lo,hi]=value;out.push(end(hi,x,top,w,PdfAlign::Left));out.push(end(lo,x,top+ph-line,w,PdfAlign::Left));
+        }
+    }
     for (i,name) in legend.into_iter().enumerate() {
         let lx=x+(i%cols) as f32*w/cols as f32; let ly=y+h-lh*rows as f32+(i/cols) as f32*lh;
         out.push(Item::Rect { x:lx,y:ly,w:lh*0.6,h:lh*0.6,fill:Some(rgba(color_hex(chart,i))),stroke:None });
@@ -285,6 +300,28 @@ mod tests {
             assert!(items.iter().any(|i|matches!(i,Item::Poly { fill:Some(_),.. } | Item::Rect { fill:Some(_),.. })));
         }
     }
+    /// The value axis is labelled in an exported PDF as on the canvas.
+    #[test]
+    fn exported_charts_label_the_ends_of_their_axes() {
+        let labels=|kind:ChartKind,explicit:bool,values:Vec<Option<f64>>| super::pdf_items_with_axes(&sample(kind,values),20.,30.,400.,250.,explicit).into_iter().filter_map(|i| match i { Item::Text { x,y,w,align,spans,.. } if spans[0].text.ends_with(".0")||spans[0].text.ends_with('%')=>Some((spans[0].text.clone(),x,y,w,align)),_=>None }).collect::<Vec<_>>();
+        let data=||vec![Some(12.),Some(27.),Some(18.)];
+        for kind in [ChartKind::Column,ChartKind::StackedColumn,ChartKind::Line,ChartKind::Area,ChartKind::Combo] {
+            let mut c=sample(kind,data());if kind==ChartKind::Combo { c.series[0].plot=Some(SeriesPlot::Column);let mut line=c.series[0].clone();line.plot=Some(SeriesPlot::Line);c.series.push(line); }
+            let ends=pdf_items(&c,20.,30.,400.,250.).into_iter().filter_map(|i| match i { Item::Text { x,y,spans,.. } if spans[0].text.ends_with(".0")=>Some((spans[0].text.clone(),x,y)),_=>None }).collect::<Vec<_>>();
+            let base=pdf_items(&c,20.,30.,400.,250.).into_iter().find_map(|i| if let Item::Poly { pts,width,.. }=i&&width==1. { Some(pts[0].1) } else { None }).unwrap();
+            assert_eq!(ends.iter().map(|e|(e.0.as_str(),e.1)).collect::<Vec<_>>(),[("27.0",20.),("0.0",20.)],"{kind:?}");
+            assert!((base-ends[1].2).abs()<12.&&ends[0].2<ends[1].2-120.,"{kind:?} {ends:?} {base}");
+        }
+        assert_eq!(labels(ChartKind::PercentColumn,true,data()).iter().map(|l|l.0.as_str()).collect::<Vec<_>>(),["100%","0%"]);
+        let bar=labels(ChartKind::Bar,true,data());
+        assert_eq!((bar[0].0.as_str(),bar[1].0.as_str(),bar[0].2==bar[1].2,bar[1].4),("0.0","27.0",true,super::PdfAlign::Right));
+        let mut scatter=sample(ChartKind::Scatter,data());scatter.categories=vec!["1".into(),"2".into(),"4".into()];
+        let text=pdf_items(&scatter,0.,0.,400.,250.).into_iter().filter_map(|i| if let Item::Text { spans,.. }=i { Some(spans[0].text.clone()) } else { None }).collect::<Vec<_>>();
+        for want in ["0.0","4.0","27.0"] { assert!(text.iter().any(|t|t==want),"{want} {text:?}"); }
+        assert!(labels(ChartKind::Pie,true,data()).is_empty()&&labels(ChartKind::Radar,true,data()).is_empty());
+        assert!(labels(ChartKind::Column,false,vec![None,None,None]).is_empty());
+    }
+
     #[test]
     fn chart_plot_keeps_missing_line_gaps_and_finite_extremes() {
         let items=plot(&sample(ChartKind::Line,vec![Some(-1e308),None,Some(1e308)]),0.,0.,400.,250.);

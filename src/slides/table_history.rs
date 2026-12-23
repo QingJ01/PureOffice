@@ -58,6 +58,34 @@ mod tests {
         for expected in stages[..stages.len()-1].iter().rev() {let previous=undo.pop().unwrap();redo.push(std::mem::replace(&mut p,previous));same(&p,expected);}assert!(undo.is_empty());for expected in stages.iter().skip(1) {let next=redo.pop().unwrap();undo.push(std::mem::replace(&mut p,next));same(&p,expected);}assert!(redo.is_empty());let n=undo.len();let before=p.clone();let drag=Drag::new(&p,dirty,0,vec![0],0,0.,0.0001).unwrap();drag.update(&mut p,10.);drag.cancel(&mut p,&mut dirty);same(&p,&before);assert_eq!(undo.len(),n);assert!(!mutate(&mut p,&mut undo,&mut redo,0,&[0],|s|{s.table_unmerge([0,0,0,0]);}));assert_eq!(undo.len(),n);
     }
 
+    /// Typing in one cell, then going straight to another by mouse: the text stays in the first.
+    #[gpui::test]
+    fn clicking_another_cell_stores_the_one_being_edited(cx:&mut gpui::TestAppContext) {
+        use crate::slides::SlidesView;use gpui::{Modifiers,MouseButton,MouseDownEvent,MouseUpEvent,VisualTestContext,point,px,size};
+        cx.update(crate::input::bind_keys);
+        let mut p=deck();p.slides[0].shapes[0].set_frame((0,0,9000000,3600000));
+        let (view,cx)=cx.add_window_view(|w,cx|SlidesView::build(p,None,"Cells".into(),w,cx));
+        cx.simulate_resize(size(px(1400.),px(900.)));
+        fn draw(cx:&mut VisualTestContext) {cx.run_until_parked();cx.update(|w,app|w.draw(app).clear());}
+        let press=|cx:&mut VisualTestContext,row:usize,col:usize,times:usize| {
+            draw(cx);
+            let at=view.read_with(cx,|v,_|{let o=v.ext.canvas_origin.get();point(o.x+px((col as f32+0.5)*3000000.*v.scale),o.y+px((row as f32+0.5)*1200000.*v.scale))});
+            for click_count in 1..=times {
+                cx.simulate_event(MouseDownEvent {position:at,modifiers:Modifiers::none(),button:MouseButton::Left,click_count,first_mouse:false});
+                cx.simulate_event(MouseUpEvent {position:at,modifiers:Modifiers::none(),button:MouseButton::Left,click_count});
+            }
+            draw(cx);
+        };
+        let cells=|cx:&mut VisualTestContext|view.read_with(cx,|v,_|v.pres.slides[0].shapes[0].table.iter().map(|r|r.iter().map(TextBody::plain).collect::<Vec<_>>().join(",")).collect::<Vec<_>>());
+        press(cx,0,0,2);cx.simulate_input("first");
+        press(cx,1,1,2);assert_eq!(cells(cx),["first,,",",,",",,"]);
+        // A click inside the cell being edited places its caret; it is still being edited.
+        cx.simulate_input("second");press(cx,1,1,1);view.read_with(cx,|v,_|assert_eq!((v.editing,v.edit_cell),(true,Some((0,1,1)))));
+        press(cx,2,2,1);assert_eq!(cells(cx),["first,,",",second,",",,"]);
+        view.read_with(cx,|v,_|assert_eq!((v.editing,v.tcell,v.undo.len()),(false,(2,2),2)));
+        view.update(cx,|v,cx|v.undo(cx));assert_eq!(cells(cx),["first,,",",,",",,"]);
+    }
+
     fn deck()->Presentation {let mut p=Presentation::new();let mut s=Shape::new(1,"Table","rect",(0,0,9144000,5486400));s.kind=Kind::Table;s.table=vec![vec![TextBody {scale:1.,..Default::default()};3];3];p.slides[0].shapes=vec![s];p}
     fn same(p:&Presentation,q:&Presentation) {assert!(crate::slides::slides_equal(&p.slides,&q.slides));}
 

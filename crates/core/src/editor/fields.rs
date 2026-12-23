@@ -212,7 +212,8 @@ fn next_id(doc: &Document, of: Occurrence) -> u32 {
 pub(crate) fn number_occurrences(blocks: &mut [Block]) { renumber(blocks, (1, 1)); }
 
 /// The same for a paste into `doc`: it may land beside what it was copied from.
-pub(super) fn number_pasted(blocks: &mut [Block], doc: &Document) { renumber(blocks, (next_id(doc, Marks::field), next_id(doc, Marks::ruby))); }
+/// (And for the text a comparison brings back.)
+pub(crate) fn number_pasted(blocks: &mut [Block], doc: &Document) { renumber(blocks, (next_id(doc, Marks::field), next_id(doc, Marks::ruby))); }
 
 fn renumber(blocks: &mut [Block], (field, ruby): (u32, u32)) {
     fn number(blocks: &mut [Block], mut next: u32, of: Occurrence, set: fn(&mut MarkExt, u32)) {

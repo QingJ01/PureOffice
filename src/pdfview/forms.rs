@@ -299,6 +299,31 @@ mod tests {
         assert_eq!(reveal_offset(100.,900.,500.,600.),Some(100.-GAP),"a field taller than the pane aligns its top");
     }
 
+    /// The status bar names the page 查找 went to, also when the match sits at
+    /// its foot and the next page fills the window; scrolling on, the page shown.
+    #[gpui::test]
+    fn a_match_in_a_page_footer_counts_as_that_page(cx:&mut TestAppContext) {
+        use pureoffice_core::{palette::hex,pdf::{Item,PagePaint,PdfAlign,PdfDoc,Span}};
+        let footer=|i:usize| {
+            let span=Span {text:format!("Phase 4 footer {i}"),font:"Arial".into(),size:12.,bold:false,italic:false,color:hex(0),bg:None,underline:false,strike:false};
+            PagePaint {items:vec![Item::Text {x:80.,y:1060.,w:400.,align:PdfAlign::Left,line:0.,spans:vec![span]}],size:None}
+        };
+        let doc=PdfDoc {w:595.,h:842.,scale:0.75,pages:(1..=3).map(footer).collect()};
+        let (view,cx)=open(cx,file(&pureoffice_core::pdf_portable::render(&doc).unwrap()));
+        for n in [0,1,2,0] {
+            view.update(cx,|v,cx| {
+                v.step(1,"Phase 4 footer".into(),cx);
+                assert_eq!((v.hits.len(),v.hit,v.current()),(3,n,n));
+            });
+            cx.update(|window,app|window.draw(app).clear());
+            view.update(cx,|v,cx| {
+                assert_eq!(v.current(),n,"after drawing");
+                assert!(v.status_items(cx).last().unwrap().contains(&(n+1).to_string()));
+            });
+        }
+        view.update(cx,|v,cx| {v.go(2,cx);assert_eq!(v.current(),2);v.go(1,cx);assert_eq!(v.current(),1);});
+    }
+
     #[gpui::test]
     fn print_preview_draws_native_appearances_only(cx:&mut TestAppContext) {
         let bytes=form_pdf();

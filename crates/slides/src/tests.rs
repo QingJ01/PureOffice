@@ -928,18 +928,27 @@ fn sections_round_trip_and_follow_slide_edits() {
     let ids: Vec<String> = q.slides.iter().filter_map(|s| s.section.as_ref().map(|x| x.1.clone())).collect();
     assert!(ids.iter().all(|id| id.starts_with('{') && id.len() == 38), "{ids:?}");
     assert_eq!(q.section_of(2), Some((1, "第二部分 & more".into())));
+    // A slide moved to the front joins the first section.
+    let mut m = q.clone();
+    m.move_slide(2, 0);
+    assert_eq!(names(&m), [Some("默认节".into()), None, Some("第二部分 & more".into()), Some("结尾".into())]);
     // Deleting a section's first slide hands the section to the next slide.
     q.delete_slide(1);
     assert_eq!(names(&q)[1].as_deref(), Some("第二部分 & more"));
-    // Moving a slide out leaves the section start behind; a section left
-    // with no slides goes (the model has no empty sections).
+    // The only slide of a section takes it along: the model has no empty ones.
     q.move_slide(1, 2);
-    assert_eq!(names(&q), [Some("默认节".into()), Some("结尾".into()), None]);
+    assert_eq!(names(&q), [Some("默认节".into()), Some("结尾".into()), Some("第二部分 & more".into())]);
     q.move_slide(2, 0);
-    assert_eq!(names(&q), [Some("默认节".into()), None, Some("结尾".into())], "a slide moved to the front joins the first section");
+    assert_eq!(names(&q), [Some("第二部分 & more".into()), Some("默认节".into()), Some("结尾".into())]);
+    let mut lab = Presentation::new();
+    for _ in 0..2 { lab.add_slide(None, None); }
+    lab.set_section(2, Some("Object Lab"));
+    lab.move_slide(2, 1);
+    let lab = Presentation::open(&lab.save().unwrap()).unwrap();
+    assert_eq!(names(&lab), [Some("默认节".into()), Some("Object Lab".into()), None]);
     let r = Presentation::open(&q.save().unwrap()).unwrap();
     assert_eq!(names(&r), names(&q));
-    assert_eq!(r.slides.iter().filter_map(|s| s.section.as_ref().map(|x| x.1.clone())).collect::<Vec<_>>(), [ids[0].clone(), ids[2].clone()], "ids survive");
+    assert_eq!(r.slides.iter().filter_map(|s| s.section.as_ref().map(|x| x.1.clone())).collect::<Vec<_>>(), [ids[1].clone(), ids[0].clone(), ids[2].clone()], "ids survive");
     // Removing every section drops the extension.
     let mut t = r;
     for i in 0..t.slides.len() { t.set_section(i, None); }

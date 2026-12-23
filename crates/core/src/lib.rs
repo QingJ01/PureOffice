@@ -30,6 +30,7 @@ pub mod table_style;
 pub mod mail_merge;
 pub mod compare;
 pub mod index;
+pub mod toc;
 pub mod autocorrect;
 pub mod time;
 pub mod watermark;

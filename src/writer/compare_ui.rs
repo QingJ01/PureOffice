@@ -39,7 +39,7 @@ impl WriterView {
         }).detach();
     }
 
-    fn save_comparison(&mut self, result: &Compared, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_comparison(&mut self, result: &Compared, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let bytes = match self.generated_docx(&result.doc) { Ok(b) => b, Err(e) => { self.toast(&e); cx.notify(); return; } };
         self.write_and_open(path, bytes, window, cx);
         let mut note = crate::localized_format!("比较完成：{} 处插入，{} 处删除", "Compared: {} insertions, {} deletions", result.insertions, result.deletions);

@@ -35,6 +35,7 @@ mod guides_ui;
 mod actions;
 mod handout;
 mod spell;
+mod thumb_menu;
 
 use crate::fluent;
 use crate::input::{TextField, TextFieldEvent};
@@ -1207,6 +1208,9 @@ impl SlidesView {
     }
 
     fn begin_table_cell(&mut self, shape: usize, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // What was typed elsewhere is stored first: the cells share one field.
+        self.end_edit(window, cx);
+        if self.editing { return; }
         let Some(sh) = self.active_shape(shape) else { return };
         let Some((row,col))=sh.cell_anchor(row,col) else {return;};
         let text = sh.table.get(row).and_then(|r| r.get(col)).map(|c| c.plain()).unwrap_or_default();
@@ -1458,6 +1462,7 @@ impl SlidesView {
         match (k.key.as_str(), cmd) {
             ("backspace" | "delete", false) if self.curve_mode => self.delete_curve_node(cx),
             ("backspace" | "delete", false) => self.delete_shape(cx),
+            ("escape", false) if self.ext.thumb_menu.take().is_some() => cx.notify(),
             ("escape", false) if self.painter_on() => { self.ext.painter = None; cx.notify(); }
             ("escape", false) if self.drawing_path() => self.cancel_path_draw(cx),
             ("enter", false) if self.drawing_path() => self.finish_path_draw(cx),
@@ -1534,8 +1539,8 @@ impl crate::compatibility::CompatibleSave for SlidesView {
 }
 
 impl Focusable for SlidesView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.rich_focus().unwrap_or_else(|| self.focus.clone())
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.rich_focus().unwrap_or_else(|| if self.editing { self.field.focus_handle(cx) } else { self.focus.clone() })
     }
 }
 
@@ -1886,6 +1891,7 @@ impl Render for SlidesView {
                             window.focus(&v.focus);
                             cx.notify();
                         }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, window, cx| { cx.stop_propagation(); v.open_thumb_menu(i, ev.position, window, cx) }))
                         .child(div().w(px(18.)).text_size(px(11.)).text_color(if on { accent } else { fluent::text_secondary() }).when(self.pres.slides[i].hidden, |d| d.line_through()).child((i + 1).to_string()))
                         .child(div().rounded(px(4.)).border_2().border_color(if on { accent } else { gpui::transparent_black() }).child(div().border_1().border_color(fluent::divider()).when(self.pres.slides[i].hidden, |d| d.opacity(0.45)).child(draw::slide(self, i, ts, false))))
                         .into_any_element()
@@ -2086,6 +2092,12 @@ impl Render for SlidesView {
                         window.focus(&v.focus);
                         return;
                     }
+                    if v.editing {
+                        // Inside the cell being edited, the field takes the click.
+                        if let Some((at, er, ec)) = v.edit_cell && v.selected == Some(at) && v.active_shape(at).and_then(|s| s.cell_anchor(row, col)) == Some((er, ec)) { return; }
+                        v.end_edit(window, cx);
+                        if v.editing { return; }
+                    }
                     v.tcell = (row, col);
                     let (r0,c0)=if ev.modifiers.shift {v.cell_sel.filter(|s|s.0==id).map(|s|(s.1,s.2)).unwrap_or((row,col))}else{(row,col)};
                     v.cell_sel = Some((id, r0, c0, row, col));
@@ -2142,16 +2154,12 @@ impl Render for SlidesView {
                 if let Some(sh) = hit.and_then(|i| v.active_shape(i)) {
                     if ev.click_count >= 2 {
                         let kind = sh.kind.clone();
-                        let rows = sh.table.len().max(1);
-                        let cols = sh.table.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
                         let at = hit.unwrap();
-                        eprintln!("DCLICK table at {at} size {rows}x{cols}");
                         if kind == Kind::Group && v.active_shape(at).is_some_and(|s|s.diagram_parts.is_none()) {
                             v.clear_curve_mode();
                             v.group_stack.push(at);
                             v.clear_sel();
                             v.cell_sel = None;
-                            v.dirty = false;
                             cx.notify();
                             return;
                         }
@@ -2237,7 +2245,6 @@ impl Render for SlidesView {
                 if v.guide_drop(ev.position, v.ext.canvas_origin.get(), cx) { return; }
                 if v.curve_drag.is_some() { v.finish_curve_drag(); cx.notify(); return; }
                 if let Some((a, b)) = v.marquee.take() {
-                    eprintln!("MARQUEE up {:?} {:?} origin {:?} scale {}", a, b, v.marquee_origin, v.scale);
                     // 框选: everything the rubber band touches.
                     let (ox, oy) = v.marquee_origin;
                     let (x0, y0) = (f32::from(a.x.min(b.x)) - ox, f32::from(a.y.min(b.y)) - oy);

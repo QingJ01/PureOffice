@@ -46,8 +46,6 @@ use crate::theme::{self, Theme};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-const COPY_KEY_HINT: &str = if cfg!(target_os = "linux") { "Ctrl+C" } else { "⌘C" };
-
 actions!(
     writer,
     [
@@ -364,6 +362,9 @@ pub struct TocEntry {
     pub page: usize,
 }
 
+/// The entries of a 目录 of 标题 1 to `levels`.
+fn toc_entries(toc: &[TocEntry], levels: u8) -> Vec<&TocEntry> { toc.iter().filter(|e| e.level <= levels).collect() }
+
 impl WriterView {
     pub fn page_setup(&self) -> &PageSetup { self.core.page_state().setup() }
 
@@ -439,7 +440,7 @@ impl WriterView {
 
     fn collect_index(&self) -> Vec<pureoffice_core::index::IndexLine> { index_ui::index_lines(&self.core.doc, &self.pages) }
 
-    /// Headings (levels 1-3) in document order with the page they land on.
+    /// Headings in document order with the page they land on.
     fn collect_toc(&self) -> Vec<TocEntry> {
         let mut out = vec![];
         for (page_ix, page) in self.pages.pages.iter().enumerate() {
@@ -449,9 +450,7 @@ impl WriterView {
                         continue;
                     }
                     let Some(block) = render::find_block(&self.core.doc, placed.id) else { continue };
-                    if let crate::model::BlockKind::Heading { level, .. } = block.kind
-                        && level <= 3
-                    {
+                    if let crate::model::BlockKind::Heading { level, .. } = block.kind {
                         out.push(TocEntry { level, text: block.text.plain_text(), page: page_ix + 1 });
                     }
                 }
@@ -988,7 +987,8 @@ impl WriterView {
         let mut out = vec![];
         for page in &self.pages.pages {
             for band in &page.bands {
-                for placed in &band.placements {
+                // A 目录's lines are entries, not text.
+                for placed in band.placements.iter().filter(|p| !p.atomic) {
                     for line in &placed.lines {
                         out.push((placed.id, line.start, line.end));
                     }
@@ -1238,7 +1238,8 @@ impl WriterView {
             {
                 self.eq_edit_pos = Some(eq_pos);
                 self.core.sel = Selection::caret(Pos::new(pos.block, eq_pos.offset));
-                self.dialogs.update(cx, |d, cx| d.open_equation_dialog(&src, window, cx));
+                let display = self.equation_display(eq_pos);
+                self.dialogs.update(cx, |d, cx| d.open_equation_dialog(&src, display, window, cx));
                 cx.notify();
                 return;
             }
@@ -2022,7 +2023,8 @@ impl WriterView {
     /// 目录窗格 (M6): headings → level indent + page number, click to jump.
     fn nav_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut list = div().flex().flex_col().gap(px(1.)).py(px(4.));
-        if self.toc.is_empty() {
+        let shown = toc_entries(&self.toc, 3);
+        if shown.is_empty() {
             list = list.child(
                 div()
                     .px(px(12.))
@@ -2033,8 +2035,8 @@ impl WriterView {
                     .child(crate::settings::text("文档中没有标题。为段落设置“标题 1/2/3”样式后，会在这里显示文档结构。")),
             );
         } else {
-            for (i, e) in self.toc.iter().enumerate() {
-                let page = e.page;
+            for (i, e) in shown.into_iter().enumerate() {
+                let page = e.page.saturating_sub(1);
                 list = list.child(
                     div()
                         .id(("nav-row", i))
@@ -2111,7 +2113,7 @@ impl WriterView {
                 .cursor_pointer()
                 .hover(|s| s.bg(Theme::fill_hover()))
                 .child(label)
-                .child(div().text_size(px(10.5)).text_color(Theme::text_caption()).child(hint))
+                .child(div().text_size(px(10.5)).text_color(Theme::text_caption()).child(crate::shortcuts::keys(hint)))
         };
         Some(
             deferred(
@@ -2127,11 +2129,11 @@ impl WriterView {
                             .children(self.spell_rows(cx))
                             .children([
                                 item("tm-cut", "剪切", "⌘X").on_click(cx.listener(|this, _, _, cx| this.cut(cx))).into_any_element(),
-                                item("tm-copy", "复制", COPY_KEY_HINT).on_click(cx.listener(|this, _, _, cx| this.copy(cx))).into_any_element(),
+                                item("tm-copy", "复制", "⌘C").on_click(cx.listener(|this, _, _, cx| this.copy(cx))).into_any_element(),
                                 item("tm-paste", "粘贴", "⌘V").on_click(cx.listener(|this, _, _, cx| this.paste(cx))).into_any_element(),
                                 item("tm-paste-plain", "只粘贴文本", "⇧⌘V").on_click(cx.listener(|this, _, _, cx| this.paste_plain(cx))).into_any_element(),
                                 div().h(px(1.)).mx(px(8.)).my(px(3.)).bg(Theme::line_border()).into_any_element(),
-                                item("tm-font", "字体…", "⌘T").on_click(cx.listener(|this, _, window, cx| this.open_font_dialog(window, cx))).into_any_element(),
+                                item("tm-font", "字体…", "").on_click(cx.listener(|this, _, window, cx| this.open_font_dialog(window, cx))).into_any_element(),
                                 item("tm-para", "段落…", "").on_click(cx.listener(|this, _, window, cx| this.open_para_dialog(window, cx))).into_any_element(),
                                 item("tm-comment", "插入批注", "⌥⌘M").on_click(cx.listener(|this, _, window, cx| this.open_comment_dialog(window, cx))).into_any_element(),
                                 item("tm-link", "超链接…", "⌘K").on_click(cx.listener(|this, _, window, cx| this.open_link_dialog(window, cx))).into_any_element(),
@@ -2217,7 +2219,6 @@ impl WriterView {
                             ]),
                     ),
             )
-            .with_priority(2)
             .into_any_element(),
         )
     }
@@ -2264,7 +2265,6 @@ impl WriterView {
                             .child(grid),
                     ),
             )
-            .with_priority(3)
             .into_any_element(),
         )
     }
@@ -2359,6 +2359,7 @@ impl WriterView {
                     .child(
                         crate::ui::popover()
                             .id("image-bar")
+                            .debug_selector(|| "writer-image-bar".into())
                             .flex()
                             .gap(px(1.))
                             .p(px(3.))
@@ -2370,7 +2371,6 @@ impl WriterView {
                             ]),
                     ),
             )
-            .with_priority(2)
             .into_any_element(),
         )
     }
@@ -2622,13 +2622,12 @@ impl Render for WriterView {
                 )
                 // The shell draws the status bar when the view is embedded.
                 .when(!self.embedded, |d| d.child(self.status_bar(cx)))
-                .children(self.table_bar_el(cx))
-                .children(self.table_palette_el(cx))
+                // The bars float over the page only: a dialog covers them. They come first of the
+                // deferred layers, so menus, and the shell's own dialogs, are above them.
+                .when(!crate::office::DocView::modal_open(self, cx), |d| d.children(self.table_bar_el(cx)).children(self.table_palette_el(cx)).children(self.image_bar_el(cx)))
                 .children(self.table_menu_el(cx))
-                .children(self.table_palette_el(cx))
                 .children(self.text_menu_el(cx))
                 .children(self.image_menu_el(cx))
-                .children(self.image_bar_el(cx))
                 .child(self.dialogs.clone())
                 .children(self.spell_dialog.clone())
         })
@@ -5088,6 +5087,25 @@ mod ime_tests {
             cx.update(|window, app| window.draw(app).clear());
             view.update(cx, |view, cx| assert!(view.dialogs.read(cx).active.is_none(), "{name} must cancel cleanly"));
         }
+    }
+
+    /// The picture's bar floats over the page, not over a dialog and its fields.
+    #[gpui::test]
+    fn writer_image_bar_makes_way_for_dialogs(cx: &mut TestAppContext) {
+        prepare_page_setup_test(cx);
+        let image = Block::new(BlockKind::Image { src_kind: "path".into(), src: "missing.png".into(), width: Some(300.), height: Some(200.), caption: None, crop: None, wrap: None }, Default::default());
+        let id = image.id;
+        let doc = Document { blocks: vec![Block::text("图"), image], ..Default::default() };
+        let (view, cx) = cx.add_window_view(move |window, cx| WriterView::build(doc, None, Default::default(), window, cx));
+        cx.simulate_resize(size(px(1600.), px(1200.)));
+        draw_scroll_field(cx);
+        draw_scroll_field(cx);
+        // Bounds stay known once drawn: the dialog comes first.
+        view.update(cx, |view, cx| { view.core.select_block(id); cx.notify(); });
+        open_page_setup_dialog(&view, cx);
+        assert!(cx.debug_bounds("dlg-modal").is_some() && cx.debug_bounds("writer-image-bar").is_none());
+        click_dialog_control(cx, "dlg-cancel");
+        assert!(cx.debug_bounds("writer-image-bar").is_some());
     }
 
     #[cfg(unix)]

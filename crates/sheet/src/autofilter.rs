@@ -428,8 +428,8 @@ impl crate::Workbook {
     }
 
     /// Toggle 筛选: inside an existing filter removes it and unhides the
-    /// rows; otherwise the current region gets a filter (top row = header).
-    /// Errors when the region is a single row.
+    /// rows; otherwise the selected cells get one (top row = header), or with
+    /// one cell selected its region. Errors when that is a single row.
     pub fn toggle_filter(&mut self) -> Result<bool, String> {
         let sheet = self.model.get_selected_sheet();
         let Some(name) = self.sheet_name(sheet).as_ref().cloned() else { return Ok(false) };
@@ -446,12 +446,25 @@ impl crate::Workbook {
             self.refresh_hidden(sheet, true, 1, ur)?;
             return Ok(false);
         }
-        let (r1, c1, r2, c2) = self.region(sheet, r, c);
+        let (r1, c1, r2, c2) = self.filter_area(sheet, (r, c));
         if r2 <= r1 {
             return Err("no table at the selection".into());
         }
         self.filters.insert(name, AutoFilter { range: (r1, c1, r2, c2), cols: vec![] });
         Ok(true)
+    }
+
+    /// What 筛选 covers: several selected cells as they are (whole columns and
+    /// rows as far as they are used, a row of titles down to the end of its
+    /// data), otherwise the region around the cell.
+    fn filter_area(&self, sheet: u32, (r, c): (i32, i32)) -> (i32, i32, i32, i32) {
+        let (r1, c1, r2, c2) = self.selection();
+        let one = (r1, c1) == (r2, c2) || self.model.get_merged_cells(sheet).unwrap_or_default().iter().any(|m| (m.row, m.column, m.last_row(), m.last_column()) == (r1, c1, r2, c2));
+        let region = self.region(sheet, r, c);
+        if one { return region }
+        let (ur, uc) = self.used(sheet);
+        let r2 = if r1 == r2 { region.2 } else { r2 };
+        (r1, c1, r2.min(ur), c2.min(uc.max(c1)))
     }
 
     /// Replace (or clear, with `None`) the value filter on column `col`,
@@ -728,6 +741,22 @@ mod tests {
         assert!(out.contains(r##"<autoFilter ref="A2:B5">"##) && out.contains(r##"<top10 top="1" percent="0" val="3"/>"##), "{out}");
         let f2 = parse(&format!("<worksheet>{out}</worksheet>")).unwrap();
         assert_eq!(f.cols.len(), f2.cols.len());
+    }
+
+    #[test]
+    fn a_filter_covers_the_selected_cells_and_no_more() {
+        let mut w = Workbook::new("f");
+        for r in 1..=5 { for c in 1..=3 { w.model.set_user_input(0, r, c, &format!("{r}{c}")).unwrap(); } }
+        for c in 4..=7 { w.model.set_user_input(0, 1, c, "=1+1").unwrap(); }
+        w.model.set_user_input(0, 6, 4, "x").unwrap();
+        for (from, to, want) in [((1, 1), (5, 3), (1, 1, 5, 3)), ((1, 1), (1, 3), (1, 1, 6, 3)), ((1, 2), (1_048_576, 3), (1, 2, 6, 3)), ((2, 2), (2, 2), (1, 1, 6, 7))] {
+            w.select(from, to);
+            assert!(w.toggle_filter().unwrap());
+            assert_eq!(w.auto_filter(0).unwrap().range, want);
+            let xml = { let pkg = Package::read(&w.save(FileKind::Xlsx).unwrap()).unwrap(); let (_, part) = crate::preserve::sheet_parts(&pkg, &pkg.main_part().unwrap())[0].clone(); pkg.text(&part).unwrap() };
+            assert!(xml.contains(&format!("<autoFilter ref=\"{}{}:{}{}\"", crate::column_name(want.1), want.0, crate::column_name(want.3), want.2)), "{xml}");
+            assert!(!w.toggle_filter().unwrap());
+        }
     }
 
     #[test]

@@ -1298,6 +1298,8 @@ fn walk_inline(nodes: &[Node], marks: &Marks, out: &mut RichText) -> Result<()> 
                             previous.size = e.attr("format-old-size").and_then(|v| v.parse().ok());
                             previous.font = e.attr("format-old-font").map(str::to_string);
                             previous.color_hex = e.attr("format-old-color").and_then(parse_hex);
+                            let (spacing, combine) = (e.attr("format-old-spacing").and_then(|v| v.parse().ok()), e.attr("format-old-combine") == Some("true"));
+                            previous.ext_mut(|e| { e.spacing = spacing; e.combine = combine; });
                             previous.vert = match e.attr("format-old-vert") { Some("sup") => Some(Vert::Superscript), Some("sub") => Some(Vert::Subscript), _ => None };
                             m.format_revision = Some(crate::model::RunFormatRevision { metadata: parse_revision_metadata(e, "format"), previous: Box::new(previous) });
                         }
@@ -2081,6 +2083,9 @@ fn wrappers(m: &Marks) -> Vec<(String, &'static str)> {
             if let Some(v) = p.size { open.push_str(&format!(" format-old-size=\"{}\"", fmt_num(v))); }
             if let Some(v) = &p.font { open.push_str(&format!(" format-old-font=\"{}\"", esc_attr(v))); }
             if let Some(v) = p.color_hex { open.push_str(&format!(" format-old-color=\"#{v:06X}\"")); }
+            let ext = p.ext();
+            if let Some(v) = ext.spacing { open.push_str(&format!(" format-old-spacing=\"{}\"", fmt_num(v))); }
+            if ext.combine { open.push_str(" format-old-combine=\"true\""); }
             if let Some(v) = p.vert { open.push_str(match v { Vert::Superscript => " format-old-vert=\"sup\"", Vert::Subscript => " format-old-vert=\"sub\"" }); }
         }
         if let Some(effects)=&m.word_art_effect_xml {open.push_str(&format!(" wordart-effects=\"{}\"",encode_xml_list(effects)));}

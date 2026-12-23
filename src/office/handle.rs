@@ -132,7 +132,9 @@ impl<D: DocView> DocHandle for Entity<D> {
                 cx.notify();
             }
             DocViewEvent::Backstage => {
+                // The shell takes the keys: Esc goes back to the document.
                 this.backstage = true;
+                _window.focus(&this.focus);
                 cx.notify();
             }
             // Esc inside the print preview's PdfView — never emitted by a tab.

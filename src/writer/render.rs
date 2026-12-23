@@ -904,9 +904,10 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
         // M4-image: the real bitmap through the shared picture cache.
         BlockKind::Image { .. } => images::image_el(view, block, placed, w, zoom, cx),
         BlockKind::Raw { tag, xml } if tag == pureoffice_core::index::TAG => view.index_el(xml, w, zoom),
-        BlockKind::Raw { tag, .. } if tag == "toc" => {
+        BlockKind::Raw { tag, xml } if tag == pureoffice_core::toc::TAG => {
             let mut list = div().w_full().flex().flex_col().py(px(4. * zoom));
-            if view.toc.is_empty() {
+            let entries = super::toc_entries(&view.toc, pureoffice_core::toc::levels(xml));
+            if entries.is_empty() {
                 list = list.child(
                     div()
                         .h(px(20. * zoom))
@@ -915,7 +916,7 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
                         .child(crate::settings::text("目录（无标题）")),
                 );
             }
-            for (i, entry) in view.toc.iter().enumerate() {
+            for (i, entry) in placed.lines.iter().filter_map(|l| Some((l.start, *entries.get(l.start)?))) {
                 let page = entry.page;
                 let indent = (entry.level.saturating_sub(1)) as f32 * 16. * zoom;
                 list = list.child(

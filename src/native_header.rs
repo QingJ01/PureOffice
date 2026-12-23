@@ -17,7 +17,8 @@ pub struct NativeSidebar { view: RefCell<Option<SidebarView>> }
 struct SidebarView { view: *mut Object, frame: CGRect }
 impl NativeSidebar {
     pub fn sync(&self, width: f32, window: &Window) {
-        if !supported() { return; }
+        // Test windows have no native view.
+        if cfg!(test) || !supported() { return; }
         let Ok(handle) = HasWindowHandle::window_handle(window) else { return; };
         let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return; };
         unsafe {

@@ -447,11 +447,20 @@ pub fn index_h(lines: usize, xml: &str) -> f32 {
 
 pub const INDEX_LINE: f32 = 20.;
 
+/// A 目录 entry's height, and the room around the entries.
+pub const TOC_LINE: f32 = 22.;
+pub const TOC_PAD: f32 = 12.;
+
+/// What the generated blocks print: how many headings of each level, and
+/// how many lines an index has.
+#[derive(Clone, Copy, Default)]
+struct Generated { headings: [usize; 9], index_lines: usize }
+
 /// 拼音指南: the room a paragraph's lines keep above the text, as a share
 /// of the font size.
 pub const RUBY_ROOM: f32 = 0.8;
 
-fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure, counters: &mut [u32], (headings, index_lines): (usize, usize)) -> Vec<Chunk> {
+fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure, counters: &mut [u32], generated: Generated) -> Vec<Chunk> {
     let mut rows = vec![];
     flatten(&doc.blocks, 0, &mut rows);
     let mut out = Vec::with_capacity(rows.len());
@@ -480,17 +489,21 @@ fn chunks(doc: &Document, content_w: f32, content_h: f32, measure: Measure, coun
         // 右缩进 narrows the column as a whole.
         let right = para.indent_right.max(0.);
         if !can_break(&b.kind) {
-            let h = if matches!(&b.kind, BlockKind::Raw { tag, .. } if tag == "toc") {
-                12. + headings as f32 * 22.
+            let mut lines = vec![];
+            let h = if let BlockKind::Raw { tag, xml } = &b.kind && tag == pureoffice_core::toc::TAG {
+                // 目录: a line per entry, its number as the range; a long one splits between pages.
+                let n = generated.headings[..pureoffice_core::toc::levels(xml) as usize].iter().sum::<usize>().max(1);
+                lines = (0..n).map(|i| Line { start: i, end: i + 1, h: TOC_LINE }).collect();
+                TOC_PAD + n as f32 * TOC_LINE
             } else if let BlockKind::Raw { tag, xml } = &b.kind && tag == pureoffice_core::index::TAG {
-                index_h(index_lines, xml)
+                index_h(generated.index_lines, xml)
             } else {
                 atomic_h(b, (content_w - style.indent - right).max(8.), content_h)
             };
             out.push(Chunk {
                 id: b.id,
                 style,
-                lines: vec![],
+                lines,
                 marker,
                 atomic: true,
                 h,
@@ -664,11 +677,10 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
 
     let note_numbers = super::notes::note_numbers(doc);
     let mut counters = vec![0];
-    let mut headings = 0usize;
+    let mut generated = Generated { index_lines: pureoffice_core::index::build(pureoffice_core::index::entries(doc).into_iter().map(|(e, ..)| (e, 0))).len(), ..Default::default() };
     doc.for_each_block(|b| {
-        if matches!(b.kind, BlockKind::Heading { level, .. } if level <= 3) { headings += 1; }
+        if let BlockKind::Heading { level, .. } = b.kind { generated.headings[level.clamp(1, 9) as usize - 1] += 1; }
     });
-    let headings = (headings, pureoffice_core::index::build(pureoffice_core::index::entries(doc).into_iter().map(|(e, ..)| (e, 0))).len());
     let mut pages = vec![];
     let mut inlines = std::collections::HashMap::new();
     let mut table_rows = std::collections::HashMap::new();
@@ -686,7 +698,7 @@ pub fn paginate(doc: &Document, setup: &PageSetup, measure: Measure) -> Pages {
             continue;
         }
         let segment_doc = Document { blocks: flow.blocks, ..Default::default() };
-        let mut part = paginate_segment(&segment_doc, &flow.setup, &mut *measure, &note_numbers, &mut counters, headings, &mut endnotes);
+        let mut part = paginate_segment(&segment_doc, &flow.setup, &mut *measure, &note_numbers, &mut counters, generated, &mut endnotes);
         for page in &mut part.pages {
             let mut targets = vec![];
             for placed in page.bands.iter().flat_map(|band| &band.placements) {
@@ -742,7 +754,7 @@ fn paginate_segment(
     measure: Measure,
     note_numbers: &rustc_hash::FxHashMap<BlockId, u32>,
     counters: &mut [u32],
-    headings: (usize, usize),
+    generated: Generated,
     endnotes: &mut Vec<super::notes::Endnote>,
 ) -> Pages {
     let content_w = setup.content_w();
@@ -758,7 +770,7 @@ fn paginate_segment(
         BlockKind::TextBox(t) if t.word_art.is_none()=>{let mut s=RunStyle::new(11.,14.,0.,0.);s.line=b.para.line_height(s.line);let w=t.w.unwrap_or(200.).min(content_w);let inner=if matches!(t.shape,crate::model::BoxShape::Rect|crate::model::BoxShape::Ellipse|crate::model::BoxShape::Line) {w-16.} else {let (l,_,r,_)=t.shape.text_inset();w*(1.-l-r)-12.};inlines.insert(b.id,measure_paragraph(b,&s,inner.max(1.),measure));},
         BlockKind::Table(t)=>{let total=t.col_widths.iter().sum::<f32>().max(1.);let mut heights=vec![26f32;t.rows.len()];let mut spans=vec![];for (r,row) in t.rows.iter().enumerate() {for (c,cell) in row.iter().enumerate().filter(|(_,c)|!c.is_covered()) {let w=(content_w*t.col_widths.iter().skip(c).take(cell.colspan.max(1) as usize).sum::<f32>()/total-12.).max(1.);let mut h=4.;for block in &cell.blocks {let mut s=run_style(&block.kind,0);s.line=block.para.line_height(s.line);let lines=measure_paragraph(block,&s,w,measure);h+=lines.iter().map(|l|l.h_or(s.line)).sum::<f32>();inlines.insert(block.id,lines);}let children=cell.blocks.iter().map(|block|cell_rich_child_count(block,inlines.get(&block.id).map(|lines|lines.as_slice()))).sum::<usize>();h+=CELL_RICH_GAP*children.saturating_sub(1) as f32;if cell.vertical {h=super::vertical::cell_height(cell,w,h);}let span=cell.rowspan.max(1) as usize;spans.push((r,span,h));}}for (r,span,h) in spans {let end=(r+span).min(heights.len());if end>r {let have=heights[r..end].iter().sum::<f32>();let extra=(h-have).max(0.)/(end-r) as f32;for row in &mut heights[r..end] {*row+=extra;}}}table_rows.insert(b.id,heights);},_=>{}
     });
-    let mut list = chunks(doc, content_w, content_h, measure, counters, headings);for c in &mut list {if let Some(rows)=table_rows.get(&c.id) {c.h=rows.iter().sum::<f32>()+4.;}
+    let mut list = chunks(doc, content_w, content_h, measure, counters, generated);for c in &mut list {if let Some(rows)=table_rows.get(&c.id) {c.h=rows.iter().sum::<f32>()+4.;}
         if let Some(lines)=inlines.get(&c.id) {c.h=c.h.max(lines.iter().map(|l|l.h_or(14.)).sum::<f32>()+8.);}}
     let mut notes=super::notes::Flow::new_with_numbers(doc,content_w,measure,note_numbers);
     let mut pages: Vec<Page> = vec![];
@@ -839,6 +851,31 @@ fn paginate_segment(
         }
         let before = if y == 0. { c.top } else { c.before };
         let avail = content_h - y - before;
+        if c.atomic && !c.lines.is_empty() {
+            let mut from = 0;
+            while from < c.lines.len() {
+                let before = if from > 0 { 0. } else if y == 0. { c.top } else { c.before };
+                let room = content_h - y - before - super::notes::height(&page) - TOC_PAD;
+                let n = (room / TOC_LINE + 0.001).floor().max(0.) as usize;
+                if n == 0 && y > 0. {
+                    flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w, &mut col, false);
+                    continue;
+                }
+                let to = (from + n.max(1)).min(c.lines.len());
+                let h = TOC_PAD + (to - from) as f32 * TOC_LINE;
+                let placed = Placed {
+                    id: c.id, style: c.style, lines: c.lines[from..to].to_vec(), y: y + before, x: c.x,
+                    marker: None, atomic: true, overlay: false, h,
+                    continued: from > 0, align: c.align, indent_first: 0., indent_right: c.indent_right,
+                };
+                push_placed(&mut page, in_col(placed, col));
+                y += before + h + c.after;
+                from = to;
+                if from < c.lines.len() { flush(&mut pages, &mut page, &mut y, &mut float_y, &mut float_w, &mut col, false); }
+            }
+            i += 1;
+            continue;
+        }
         if c.atomic {
             let refs=find(&doc.blocks,c.id).map(|b|notes.atomic_refs(b)).unwrap_or_default();
             let added=notes.height(&refs);
@@ -1047,7 +1084,7 @@ mod tests {
     fn pr18_round4_0003_saved_body_keeps_its_22px_line_box() {
         let doc = Document { blocks: vec![Block::text("line\nline")], ..Default::default() };
         let reopened = crate::docx::import(&crate::docx::export(&doc, &Default::default()).bytes, &Default::default()).unwrap().doc;
-        let parts = chunks(&reopened, 400., 600., &mut rich_measure, &mut [0; 32], (0, 0));
+        let parts = chunks(&reopened, 400., 600., &mut rich_measure, &mut [0; 32], Generated::default());
         assert_eq!(parts[0].style.line, 22.); assert_eq!(parts[0].lines[0].h, 22.);
     }
 
@@ -1056,7 +1093,7 @@ mod tests {
         for spacing in [crate::model::AbsoluteLineSpacing::Exact(480), crate::model::AbsoluteLineSpacing::AtLeast(480)] {
             let mut block = Block::text("line"); block.para.absolute_line_spacing = Some(spacing);
             let document = Document { blocks: vec![block], ..Default::default() };
-            let parts = chunks(&document, 400., 600., &mut rich_measure, &mut [0; 32], (0, 0));
+            let parts = chunks(&document, 400., 600., &mut rich_measure, &mut [0; 32], Generated::default());
             assert_eq!(parts[0].style.line, 32.); assert_eq!(parts[0].lines[0].h, 32.);
         }
     }
@@ -1258,6 +1295,22 @@ mod tests {
 
     fn heading(level: u8, text: &str) -> Block {
         Block::new(BlockKind::Heading { level, seq_auto: false }, RichText::plain(text))
+    }
+
+    /// 目录: only its own levels take room, and a long one runs on over pages.
+    #[test]
+    fn a_long_toc_splits_between_pages() {
+        let mut blocks = vec![para("封面"), pureoffice_core::toc::block(1), pureoffice_core::toc::block(2)];
+        blocks.extend((0..100).map(|i| heading(1 + (i % 2) as u8, "标题")));
+        let d = doc(blocks);
+        let pages = paginate_est(&d, &PageSetup::default());
+        for (block, entries) in [(1, 50), (2, 100)] {
+            let parts: Vec<(usize, &Placed)> = pages.pages.iter().enumerate().flat_map(|(i, p)| p.bands.iter().flat_map(move |b| b.placements.iter().map(move |q| (i, q)))).filter(|(_, p)| p.id == d.blocks[block].id).collect();
+            assert!(parts.len() > 1 && parts.windows(2).all(|w| w[0].0 + 1 == w[1].0));
+            assert!(parts.iter().enumerate().all(|(i, (_, p))| p.continued == (i > 0) && p.h == TOC_PAD + p.lines.len() as f32 * TOC_LINE));
+            assert!(parts.iter().all(|(i, p)| p.y + p.h <= pages.pages[*i].content_h + 0.1));
+            assert_eq!(parts.iter().flat_map(|(_, p)| p.lines.iter().map(|l| l.start)).collect::<Vec<_>>(), (0..entries).collect::<Vec<_>>());
+        }
     }
 
     fn doc(blocks: Vec<Block>) -> Document {

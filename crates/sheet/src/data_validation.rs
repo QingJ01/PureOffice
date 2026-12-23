@@ -616,7 +616,7 @@ fn delete_axis(start: i32, end: i32, at: i32, count: i32) -> Option<(i32, i32)> 
 
 /// One row/column insertion or deletion on a sheet.
 #[derive(Clone, Copy)]
-struct Shift { rows: bool, at: i32, count: i32, insert: bool }
+pub(crate) struct Shift { pub(crate) rows: bool, pub(crate) at: i32, pub(crate) count: i32, pub(crate) insert: bool }
 
 impl Shift {
     fn max(self) -> i32 { if self.rows { MAX_ROW } else { MAX_COLUMN } }
@@ -649,7 +649,7 @@ impl Shift {
         if self.rows { self.origin(row).map(|r| (r, column)) } else { self.origin(column).map(|c| (row, c)) }
     }
 
-    fn range(self, (r1, c1, r2, c2): (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    pub(crate) fn range(self, (r1, c1, r2, c2): (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
         if self.rows { self.span(r1, r2).map(|(a, b)| (a, c1, b, c2)) } else { self.span(c1, c2).map(|(a, b)| (r1, a, r2, b)) }
     }
 }
@@ -726,7 +726,7 @@ fn push_part(out: &mut Vec<u8>, part: RefPart, col: i32, row: Option<i32>) {
 /// A range moves as one, so deleting its first or last row shrinks
 /// `$D$1:$D$3` rather than breaking an end; only a fully deleted range
 /// becomes `#REF!`. Strings are left untouched.
-fn adjust_formula_references(formula: &str, shift: Shift, targets: &dyn Fn(Option<&str>) -> bool) -> String {
+pub(crate) fn adjust_formula_references(formula: &str, shift: Shift, targets: &dyn Fn(Option<&str>) -> bool) -> String {
     let body = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
     let b = body.as_bytes();
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'$';

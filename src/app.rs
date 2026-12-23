@@ -338,10 +338,15 @@ fn notify_system(title: &str, body: &str) {
 // document (docs/RESTRUCTURE.md §10).
 impl Workspace {
     pub fn new_document_window(document: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build_window(true, document, window, cx)
+        Self::build_window(true, document, None, window, cx)
     }
 
-    fn build_window(quick: bool, document: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// A window that opens on 设置 or 回收站, without a document.
+    pub fn new_view_window(view: View, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build_window(true, None, Some(view), window, cx)
+    }
+
+    fn build_window(quick: bool, document: Option<String>, view: Option<View>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::settings::load();
         if !cx.has_global::<SharedStore>() { cx.set_global(SharedStore::open().expect("open document library")); }
         let mut store = cx.global::<SharedStore>().clone();
@@ -480,6 +485,7 @@ impl Workspace {
         // An empty library opens on 主页's empty state; only a quick note
         // window starts a document of its own.
         match document.or_else(|| (!quick).then(|| ws.entries.first().map(|e| e.id.clone())).flatten()) {
+            _ if view.is_some() => { window.focus(&ws.focus); ws.show_view(view.unwrap(), cx) }
             Some(id) => ws.open(&id, window, cx),
             None if quick => ws.new_doc(window, cx),
             None => ws.view = View::Home,
@@ -1375,7 +1381,7 @@ impl Render for Workspace {
                 .into_any_element(),
             View::Home => self.render_home(window, cx),
             View::Folder => self.render_folder(window, cx),
-            View::Trash => self.render_trash(cx),
+            View::Trash => self.render_trash(window, cx),
             View::Settings => self.render_settings(cx),
         };
         let move_dlg = self.render_move_dialog(cx);

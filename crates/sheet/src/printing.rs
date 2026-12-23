@@ -259,7 +259,11 @@ impl Layout {
 
 /// Greedy bands over `sizes[a-1..b]` that fit `room` (the first band may
 /// lose `lead(start)` to repeated titles); manual `breaks` start new bands.
-fn bands(sizes: &[f32], a: i32, b: i32, room: f32, breaks: &[i32], lead: impl Fn(i32) -> f32) -> Vec<(i32, i32)> {
+/// An automatic break goes before a chart or picture (`keep`: its first and
+/// last row / column) it would cut, unless that one needs more than a page.
+fn bands(sizes: &[f32], a: i32, b: i32, room: f32, breaks: &[i32], keep: &[(i32, i32)], lead: impl Fn(i32) -> f32) -> Vec<(i32, i32)> {
+    let whole = |&(first, last): &(i32, i32)| sizes[first as usize - 1..last as usize].iter().sum::<f32>() <= room - lead(first) + 0.01 && !breaks.iter().any(|b| (first + 1..=last).contains(b));
+
     let mut out = vec![];
     let mut s = a;
     while s <= b {
@@ -269,6 +273,7 @@ fn bands(sizes: &[f32], a: i32, b: i32, room: f32, breaks: &[i32], lead: impl Fn
             acc += sizes[e as usize - 1];
             e += 1;
         }
+        while e <= b && !breaks.contains(&e) && let Some(k) = keep.iter().find(|k| k.0 > s && k.0 < e && k.1 >= e && whole(k)) { e = k.0; }
         out.push((s, e - 1));
         s = e;
     }
@@ -414,7 +419,7 @@ impl Workbook {
             let fits = |s: f32| ways.iter().all(|(v, room, pages, t, spans)| {
                 let sized: Vec<f32> = v.iter().map(|x| x * s).collect();
                 let lead = |at: i32| t.filter(|t| at > t.0).map_or(0., |t| (t.0.max(1)..=t.1.min(at - 1)).filter_map(|i| sized.get(i as usize - 1)).sum());
-                spans.iter().all(|&(a, b)| bands(&sized, a, b, *room, &[], lead).len() as i32 <= *pages)
+                spans.iter().all(|&(a, b)| bands(&sized, a, b, *room, &[], &[], lead).len() as i32 <= *pages)
             });
             if fits(first) { first } else {
                 let (mut lo, mut hi) = (first * 0.1, first);
@@ -430,14 +435,46 @@ impl Workbook {
         let mut layout = Layout { paper: (pw, ph), margins: [left, right, top, bottom, (setup.margins[4] as f32 * 72.).max(0.), (setup.margins[5] as f32 * 72.).max(0.)], scale, heading, widths, heights, title_rows, title_cols, pages: vec![] };
         let lead = |rows: bool, at: i32| layout.titles_before(rows, at).map_or(0., |(a, b)| layout.span(rows, a, b));
         let mut pages = vec![];
+        let objects = self.object_cells(sheet, &layout);
         for &(r1, c1, r2, c2) in &areas {
-            let col_bands = bands(&sw, c1, c2, aw, &cb, |s| lead(false, s));
-            for rows in bands(&sh, r1, r2, ah, &rb, |s| lead(true, s)) {
+            let within: Vec<Rect> = objects.iter().filter(|o| o.0 <= r2 && o.2 >= r1 && o.1 <= c2 && o.3 >= c1).map(|o| (o.0.max(r1), o.1.max(c1), o.2.min(r2), o.3.min(c2))).collect();
+            // Moving a column break must not split a table that was whole on its
+            // page; and a sheet made to fit keeps the pages it was measured for.
+            let filled = if within.is_empty() { Default::default() } else { self.filled_columns(sheet, (r1, r2)) };
+            let keep_cols: Vec<(i32, i32)> = within.iter().filter(|o| !(setup.fit && setup.fit_w > 0) && !(o.1..=o.3).any(|c| filled.contains(&c))).map(|o| (o.1, o.3)).collect();
+            let keep_rows: Vec<(i32, i32)> = within.iter().filter(|_| !(setup.fit && setup.fit_h > 0)).map(|o| (o.0, o.2)).collect();
+            let col_bands = bands(&sw, c1, c2, aw, &cb, &keep_cols, |s| lead(false, s));
+            for rows in bands(&sh, r1, r2, ah, &rb, &keep_rows, |s| lead(true, s)) {
                 for &cols in &col_bands { pages.push(Page { rows, cols }); }
             }
         }
         layout.pages = pages;
         layout
+    }
+
+    /// The cells the charts, pictures and shapes of `sheet` lie over.
+    fn object_cells(&self, sheet: u32, layout: &Layout) -> Vec<Rect> {
+        let Some(name) = self.sheet_name(sheet) else { return vec![] };
+        let rects = self.charts.iter().filter(|c| c.sheet == name).filter_map(|c| self.chart_rect(c)).chain(self.x.drawings.iter().filter(|d| d.sheet == name).filter_map(|d| self.drawing_rect(d)));
+        // First and last row / column between two points (a hair over an edge doesn't count).
+        let span = |sizes: &[f32], from: f64, to: f64| {
+            let (from, to, mut at, mut hit) = (from as f32 * 0.75 + 0.5, to as f32 * 0.75 - 0.5, 0., None);
+            for (i, size) in sizes.iter().enumerate() {
+                if at >= to { break }
+                at += size;
+                if at > from { hit = Some((hit.map_or(i as i32 + 1, |h: (i32, i32)| h.0), i as i32 + 1)); }
+            }
+            hit
+        };
+        rects.filter_map(|r| { let ((c1, c2), (r1, r2)) = (span(&layout.widths, r.x, r.x + r.width)?, span(&layout.heights, r.y, r.y + r.height)?); Some((r1, c1, r2, c2)) }).collect()
+    }
+
+    /// The columns with something in rows `r1..=r2`.
+    fn filled_columns(&self, sheet: u32, (r1, r2): (i32, i32)) -> std::collections::HashSet<i32> {
+        let m = self.model.get_model();
+        let mut out: std::collections::HashSet<i32> = m.workbook.worksheet(sheet).map(|w| w.sheet_data.cells().filter(|(r, _, cell)| (r1..=r2).contains(r) && !matches!(cell.as_ref(), calc::types::Cell::EmptyCell { .. })).map(|(_, c, _)| c).collect()).unwrap_or_default();
+        for m in self.model.get_merged_cells(sheet).unwrap_or_default() { if m.row <= r2 && m.last_row() >= r1 { out.extend(m.column..=m.last_column()); } }
+        out
     }
 }
 
@@ -639,6 +676,38 @@ mod tests {
     }
 
     #[test]
+    fn automatic_breaks_go_before_a_chart_or_picture_they_would_cut() {
+        use crate::charts::ChartRect;
+        let mut w = Workbook::new("cut");
+        w.fill(0, &[vec!["月".into(), "量".into()], vec!["一".into(), "3".into()], vec!["二".into(), "4".into()]]).unwrap();
+        let chart = w.chart_from_range(0, (1, 1, 3, 2), pureoffice_opc::chart::ChartKind::Line).unwrap();
+        let part = w.add_chart(0, chart, Some((1, 1, 3, 2))).unwrap();
+        // Which pages hold a part of the chart (90 × 25 px cells).
+        let holds = |w: &Workbook| { let (rows, cols) = w.printed_extent(0); let l = w.layout(0, rows, cols); let o = w.object_cells(0, &l)[0]; l.pages.iter().filter(|p| p.rows.0 <= o.2 && p.rows.1 >= o.0 && p.cols.0 <= o.3 && p.cols.1 >= o.1).cloned().collect::<Vec<_>>() };
+        // Columns F–K, past the right edge of the first page.
+        w.set_chart_rect(&part, ChartRect { x: 460., y: 100., width: 500., height: 180. }).unwrap();
+        assert_eq!(holds(&w), [Page { rows: (1, 12), cols: (6, 11) }]);
+        // Down over the first page's end: the rows from there go to the next.
+        w.set_chart_rect(&part, ChartRect { x: 100., y: 900., width: 300., height: 280. }).unwrap();
+        assert_eq!(holds(&w), [Page { rows: (37, 48), cols: (1, 5) }]);
+        // A table that reaches under the chart stays whole; the chart is cut.
+        w.set_chart_rect(&part, ChartRect { x: 460., y: 100., width: 500., height: 180. }).unwrap();
+        w.model.set_user_input(0, 1, 6, "合计").unwrap();
+        assert_eq!(holds(&w).len(), 2);
+        w.model.range_clear_contents(&crate::calc::expressions::types::Area { sheet: 0, row: 1, column: 6, width: 1, height: 1 }).unwrap();
+        assert_eq!(holds(&w).len(), 1);
+        // A manual break is where the user put it, and a chart wider than a page is cut.
+        w.insert_page_break(0, 1, 8);
+        assert_eq!(holds(&w).iter().map(|p| p.cols).collect::<Vec<_>>(), [(1, 7), (8, 11)]);
+        w.reset_page_breaks(0);
+        w.set_chart_rect(&part, ChartRect { x: 460., y: 100., width: 900., height: 180. }).unwrap();
+        assert!(holds(&w).len() > 1);
+        // Made to fit one page wide it is there already.
+        let mut ps = w.page_setup(0); ps.fit = true; ps.fit_w = 1; ps.fit_h = 0; w.set_page_setup(0, ps);
+        assert_eq!(holds(&w).len(), 1);
+    }
+
+    #[test]
     fn fit_to_pages_leaves_room_for_repeated_titles() {
         let mut w = Workbook::new("fit");
         for r in 1..=100 { w.model.set_user_input(0, r, 1, &r.to_string()).unwrap(); }
@@ -649,7 +718,7 @@ mod tests {
         assert_eq!(tall.pages.len(), 2, "{:?}", tall.pages);
         assert_eq!(tall.pages[1].rows.1, 100);
         // No smaller than needed: a little larger would spill onto a third page.
-        let titled = |scale: f32| { let h: Vec<f32> = tall.heights.iter().map(|x| x * scale).collect(); let room = tall.paper.1 - tall.margins[2] - tall.margins[3] - tall.heading; bands(&h, 1, 100, room, &[], |at| if at > 1 { h[0] } else { 0. }).len() };
+        let titled = |scale: f32| { let h: Vec<f32> = tall.heights.iter().map(|x| x * scale).collect(); let room = tall.paper.1 - tall.margins[2] - tall.margins[3] - tall.heading; bands(&h, 1, 100, room, &[], &[], |at| if at > 1 { h[0] } else { 0. }).len() };
         assert_eq!(titled(tall.scale), 2);
         assert_eq!(titled(tall.scale * 1.01), 3);
         // Columns too: two pages wide with two repeated columns.

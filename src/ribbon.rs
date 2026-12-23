@@ -41,7 +41,7 @@ impl<V: 'static> Cmd<V> {
         Cmd { id, zh, en, icon, keys: None, run: Rc::new(run), on: None, enabled: None }
     }
     pub fn keys(mut self, k: &'static str) -> Self {
-        self.keys = Some(k);
+        self.keys = Some(crate::shortcuts::keys(k));
         self
     }
     pub fn on(mut self, f: impl Fn(&V) -> bool + 'static) -> Self {

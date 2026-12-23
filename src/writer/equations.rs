@@ -115,7 +115,7 @@ pub fn eq_geom(ix: usize, src: &str, font_px: f32, row_w: f32, color: Hsla, eqno
         let font = Font {
             family: theme::UI_FONT.into(),
             features: FontFeatures::default(),
-            fallbacks: Some(FontFallbacks::from_fonts(vec!["PingFang SC".into()])),
+            fallbacks: Some(crate::theme::fallbacks(false)),
             weight: FontWeight::NORMAL,
             style: FontStyle::Normal,
         };

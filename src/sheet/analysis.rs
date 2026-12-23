@@ -34,6 +34,12 @@ fn chart_source_chart(wb:&pureoffice_sheet::Workbook,part:&str,range:Option<(i32
     }
 }
 
+/// Whether the chart is as it was, its data aside (that follows the cells).
+fn same_but_data(a:&pureoffice_sheet::ChartObject,b:&pureoffice_sheet::ChartObject)->bool {
+    let plain=|c:&pureoffice_sheet::ChartObject| { let mut c=c.clone();c.chart.categories.clear();for s in &mut c.chart.series { s.name.clear();s.values.clear();s.x=None; }c };
+    a==b||plain(a)==plain(b)
+}
+
 fn chart_source_signature(wb:&pureoffice_sheet::Workbook,part:&str,range:Option<(i32,i32,i32,i32)>,kind:ChartKind)->Result<ChartSourceSignature,String> {
     Ok(ChartSourceSignature::new(range,&chart_source_chart(wb,part,range,kind)?))
 }
@@ -356,7 +362,7 @@ impl SheetView {
             let range=chart_range(&d.range.read(cx).text)?; let colors=if d.colors.read(cx).text==d.colors_text { None } else { Some(chart_colors(&d.colors.read(cx).text)?) };
             let frame=if let Some(fields)=&d.frame && fields.iter().enumerate().any(|(i,f)|d.frame_text.as_ref().is_some_and(|v|v[i]!=f.read(cx).text)) { let mut values=[0.;4]; for (i,f) in fields.iter().enumerate() { values[i]=f.read(cx).text.trim().parse::<f64>().map_err(|_|"位置和尺寸须为数字 / Invalid position or size")?; } Some(ChartRect { x:values[0],y:values[1],width:values[2],height:values[3] }) } else { None };
             let current_model=self.wb.charts.iter().find(|chart|chart.part==part).ok_or("图表已不存在 / Chart no longer exists")?;
-            if current_model!=&base_model { return Err("图表已更改，请关闭并重新打开属性 / Chart changed while properties were open".into()); }
+            if !same_but_data(current_model,&base_model) { return Err("图表已更改，请关闭并重新打开属性 / Chart changed while properties were open".into()); }
             if range.is_some()||source_read {
                 let source_range=range.or(base_range);let expected=source_signature.as_ref().ok_or("请读取系列数据后再应用 / Read series before applying")?;
                 if expected.range!=source_range { return Err("数据区域已更改，请重新读取系列 / Data range changed; read series again".into()); }
@@ -1016,7 +1022,7 @@ mod tests {
         cx.update(crate::input::bind_keys);cx.update(super::super::bind_keys);let wb=combo_workbook(3);let(view,cx)=cx.add_window_view(|window,cx|SheetView::build(wb,None,"Combo draft".into(),window,cx));cx.simulate_resize(size(px(1100.),px(820.)));cx.update(|window,app|window.draw(app).clear());
         cx.update(|window,app|view.update(app,|v,cx|{v.chart_index=Some(0);v.edit_chart(window,cx);}));cx.update(|window,app|window.draw(app).clear());let original_draft=view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};d.draft.clone()});view.update(cx,|v,cx|{let Dlg::Chart(d)=v.dlg.as_mut().unwrap() else{panic!("chart dialog missing")};d.range.update(cx,|field,cx|field.set_text("not a range",cx));});click_dialog_control(cx,"chart-read-series",-160.);view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert!(d.error.is_some());assert_eq!(d.draft,original_draft);});view.update(cx,|v,cx|{let Dlg::Chart(d)=v.dlg.as_mut().unwrap() else{panic!("chart dialog missing")};d.range.update(cx,|field,cx|field.set_text("A1:D4",cx));});click_dialog_control(cx,"chart-read-series",-160.);let baseline=view.update(cx,|v,_|(v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.history.can_redo(),v.dirty));
         click_dialog_control(cx,"chart-series-0-line",-160.);click_dialog_control(cx,"chart-kind-4",-160.);view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert_eq!(d.draft.series[0].plot,Some(SeriesPlot::Line));});click_dialog_control(cx,"chart-kind-0",-160.);click_dialog_control(cx,"chart-kind-4",-160.);view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert_eq!(d.draft.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Column),Some(SeriesPlot::Line)]);});
-        view.update(cx,|v,cx|{v.wb.model.set_user_input(0,4,4,"111").unwrap();v.wb.model.evaluate();v.changed(cx);});let stale_base=view.update(cx,|v,_|(v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.history.can_redo(),v.dirty));assert_eq!(stale_base.1,baseline.1);click_dialog_footer(cx,"sheet-dialog-confirm");
+        view.update(cx,|v,cx|{v.wb.model.set_user_input(0,4,4,"111").unwrap();v.wb.model.evaluate();v.changed(cx);});let stale_base=view.update(cx,|v,_|(v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.history.can_redo(),v.dirty));assert_eq!(stale_base.1[0].chart.series[2].values[2],Some(111.));assert_eq!(stale_base.1[0].range,baseline.1[0].range);click_dialog_footer(cx,"sheet-dialog-confirm");
         view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().expect("base source change must keep dialog open") else{panic!("chart dialog missing")};assert!(d.error.as_deref().is_some_and(|e|e.contains("Source data changed")));assert_eq!((v.wb.model.to_bytes(),v.wb.charts.clone(),v.history.can_undo(),v.history.can_redo(),v.dirty),stale_base);});click_dialog_control(cx,"chart-read-series",-160.);
         view.update(cx,|v,_|{let Dlg::Chart(d)=v.dlg.as_ref().unwrap() else{panic!("chart dialog missing")};assert_eq!(d.draft.series.len(),3);assert_eq!(d.draft.series[2].values[2],Some(111.));assert_eq!(d.draft.series[0].plot,Some(SeriesPlot::Column));});
         view.update(cx,|v,cx|{let Dlg::Chart(d)=v.dlg.as_mut().unwrap() else{panic!("chart dialog missing")};d.range.update(cx,|field,cx|field.set_text("A1:C4",cx));});click_dialog_footer(cx,"sheet-dialog-confirm");

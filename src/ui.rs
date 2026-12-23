@@ -566,7 +566,7 @@ pub fn is_cjk_punct(ch: char) -> bool {
 /// Font for full-width punctuation. When CoreText falls back from the
 /// system UI font it squeezes these (an opening paren after a CJK
 /// character loses ~5px). Browsers draw them full width with PingFang SC.
-pub const CJK_PUNCT_FONT: &str = "PingFang SC";
+pub const CJK_PUNCT_FONT: &str = theme::CJK_FONT;
 
 /// Single-line UI text that keeps full-width punctuation at full width,
 /// with an optional colored range (search hits). Inherits the parent text
