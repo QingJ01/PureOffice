@@ -984,6 +984,33 @@ fn footers_and_slide_number_fields_round_trip_and_renumber() {
     assert_eq!((r.footer(0, "ftr"), r.footer(1, "ftr").as_deref()), (None, Some("机密 & 内部")));
 }
 
+/// 幻灯片编号起始值: numbers count from the file's `firstSlideNum`.
+#[test]
+fn slide_numbers_start_where_the_file_says() {
+    const MAIN: &str = "ppt/presentation.xml";
+    let mut p = Presentation::new();
+    for _ in 0..2 { p.add_slide(Some(p.slides.len() - 1), None); }
+    for i in 0..3 { p.set_footer(i, "sldNum", Some("")); }
+    let saved = Presentation::open(&p.save().unwrap()).unwrap();
+    let shown = |p: &Presentation| (0..p.slides.len()).map(|i| p.footer(i, "sldNum").unwrap_or_default()).collect::<Vec<_>>();
+    for (attr, want) in [("10", ["10", "11", "12"]), ("0", ["0", "1", "2"]), ("x", ["1", "2", "3"])] {
+        let mut q = saved.clone();
+        let main = q.pkg.text(MAIN).unwrap().replacen("<p:presentation ", &format!(r#"<p:presentation firstSlideNum="{attr}" "#), 1);
+        q.pkg.put(MAIN, main, None);
+        let mut q = Presentation::open(&q.pkg.write()).unwrap();
+        assert_eq!(shown(&q), want, "{attr}");
+        // Moved, added and numbered anew, they still count from there; so does the saved file.
+        q.move_slide(2, 0);
+        assert_eq!(shown(&q), want, "{attr}");
+        q.set_footer(1, "sldNum", None);q.set_footer(1, "sldNum", Some(""));
+        assert_eq!(shown(&q), want, "{attr}");
+        q.delete_slide(0);
+        let back = Presentation::open(&q.save().unwrap()).unwrap();
+        assert_eq!(shown(&back), want[..2], "{attr}");
+        assert!(back.pkg.text(MAIN).unwrap().contains(&format!(r#"firstSlideNum="{attr}""#)));
+    }
+}
+
 #[test]
 fn loop_show_round_trips() {
     let mut p = Presentation::new();

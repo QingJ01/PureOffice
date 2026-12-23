@@ -467,6 +467,39 @@ impl SheetView {
         cx.notify();
     }
 
+    /// Shows another sheet. What was picked on the one before isn't any more.
+    fn show_sheet(&mut self, sheet: u32) {
+        let _ = self.wb.model.set_selected_sheet(sheet);
+        self.sheet_shown();
+    }
+
+    /// After another sheet came up: its own cell is the anchor and no chart, picture, shape or slicer is picked.
+    fn sheet_shown(&mut self) {
+        self.chart_index = None;
+        self.x.drawing = None;
+        self.x.slicer = None;
+        let (_, r, c) = self.wb.model.get_selected_cell();
+        self.anchor = (r, c);
+    }
+
+    /// Undo and redo can bring up another sheet or put objects back before the picked one.
+    fn step_history(&mut self, step: impl FnOnce(&mut Self) -> Result<bool, String>) -> Result<bool, String> {
+        let at = |v: &Self| (v.sheet(), v.wb.x.drawings.len(), v.wb.x.slicers.len());
+        let before = at(self);
+        let done = step(self)?;
+        if done {
+            if at(self) != before { self.sheet_shown(); }
+            self.anchor = self.cursor();
+            self.chart_index = None;
+        }
+        Ok(done)
+    }
+
+    /// Delete and Backspace over the grid: the picked slicer, picture or shape, else the cells' contents.
+    fn delete_picked(&mut self, cx: &mut Context<Self>) {
+        if self.slicer_selected() { self.delete_slicer(cx) } else if self.drawing_selected() { self.delete_drawing(cx) } else { self.clear_contents(cx) }
+    }
+
     fn select(&mut self, anchor: (i32, i32), cursor: (i32, i32), cx: &mut Context<Self>) {
         self.select2(anchor, cursor, false, cx)
     }
@@ -601,8 +634,7 @@ impl SheetView {
             }
             TextFieldEvent::Cancel if self.mode == Mode::Ready && (self.cancel_brush(cx) || self.cancel_drawing(cx)) => {}
             TextFieldEvent::Cancel => self.cancel(cx),
-            TextFieldEvent::BackspaceEmpty if self.mode == Mode::Ready && self.drawing_selected() => self.delete_drawing(cx),
-            TextFieldEvent::BackspaceEmpty if self.mode == Mode::Ready => self.clear_contents(cx),
+            TextFieldEvent::BackspaceEmpty if self.mode == Mode::Ready => self.delete_picked(cx),
             _ => {}
         }
     }
@@ -685,16 +717,8 @@ impl SheetView {
                     self.step(0, if s { -1 } else { 1 }, cx);
                     true
                 }
-                ("delete", false, _) | ("backspace", false, _) if self.slicer_selected() => {
-                    self.delete_slicer(cx);
-                    true
-                }
-                ("delete", false, _) | ("backspace", false, _) if self.drawing_selected() => {
-                    self.delete_drawing(cx);
-                    true
-                }
                 ("delete", false, _) | ("backspace", false, _) => {
-                    self.clear_contents(cx);
+                    self.delete_picked(cx);
                     true
                 }
                 ("f2", _, false) => {
@@ -815,12 +839,8 @@ impl SheetView {
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         self.finish_chart_drag(cx);
-        match self.history.undo(&mut self.wb) {
-            Ok(true) => {
-                self.anchor = self.cursor();
-                self.chart_index = None;
-                self.notify_changed(cx);
-            }
+        match self.step_history(|v| v.history.undo(&mut v.wb)) {
+            Ok(true) => self.notify_changed(cx),
             Ok(false) => {}
             Err(e) => {
                 self.note = Some(e.into());
@@ -831,12 +851,8 @@ impl SheetView {
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
         self.finish_chart_drag(cx);
-        match self.history.redo(&mut self.wb) {
-            Ok(true) => {
-                self.anchor = self.cursor();
-                self.chart_index = None;
-                self.notify_changed(cx);
-            }
+        match self.step_history(|v| v.history.redo(&mut v.wb)) {
+            Ok(true) => self.notify_changed(cx),
             Ok(false) => {}
             Err(e) => {
                 self.note = Some(e.into());
@@ -1407,7 +1423,7 @@ impl SheetView {
         if self.refuse(Guard::Structure, cx) { return; }
         if self.wb.model.new_sheet().is_ok() {
             let n = self.wb.sheet_names().len() as u32;
-            let _ = self.wb.model.set_selected_sheet(n - 1);
+            self.show_sheet(n - 1);
             self.changed(cx);
         }
     }
@@ -1418,12 +1434,10 @@ impl SheetView {
         if self.wb.sheet_names().len() > 1 && (!self.wb.sheet_visible(sheet) || self.wb.visible_sheets().len() > 1) {
             match self.wb.delete_sheet(sheet) {
                 Ok(()) => {
-                    self.chart_index = None;
                     // Never land on a hidden sheet.
                     let now = self.sheet();
                     if !self.wb.sheet_visible(now) && let Some(&next) = self.wb.visible_sheets().iter().find(|&&s| s >= now).or(self.wb.visible_sheets().last()) { let _ = self.wb.model.set_selected_sheet(next); }
-                    let (_, r, c) = self.wb.model.get_selected_cell();
-                    self.anchor = (r, c);
+                    self.sheet_shown();
                     self.changed(cx);
                 }
                 Err(e) => self.note = Some(e.into()),
@@ -2628,6 +2642,7 @@ impl Render for SheetView {
                 let color = tab_colors[i];
                 div()
                     .id(("sheet-tab", i))
+                    .debug_selector(move || format!("sheet-tab-{i}"))
                     .h(px(24.))
                     .px(px(12.))
                     .flex()
@@ -2642,11 +2657,8 @@ impl Render for SheetView {
                     .on_mouse_down(MouseButton::Right,cx.listener(move |v,ev:&MouseDownEvent,_,cx| {
                         if v.dlg.is_some(){return;}
                         v.commit(cx);
-                        let _ = v.wb.model.set_selected_sheet(i as u32);
+                        v.show_sheet(i as u32);
                         v.history.note_navigation(&v.wb);
-                        v.chart_index=None;
-                        let (_, r, c) = v.wb.model.get_selected_cell();
-                        v.anchor = (r, c);
                         v.tab_menu = Some((i as u32, ev.position));
                         cx.stop_propagation();
                         cx.notify();
@@ -2654,11 +2666,8 @@ impl Render for SheetView {
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if v.dlg.is_some(){return;}
                         v.commit(cx);
-                        let _ = v.wb.model.set_selected_sheet(i as u32);
+                        v.show_sheet(i as u32);
                         v.history.note_navigation(&v.wb);
-                        v.chart_index=None;
-                        let (_, r, c) = v.wb.model.get_selected_cell();
-                        v.anchor = (r, c);
                         cx.notify();
                     }))
                     .child(n)
@@ -2702,8 +2711,8 @@ impl Render for SheetView {
             .capture_action(cx.listener(|v, _: &field::Copy, w, cx| v.ready(w, cx, |v, cx| v.copy(false, cx))))
             .capture_action(cx.listener(|v, _: &field::Cut, w, cx| v.ready(w, cx, |v, cx| v.copy(true, cx))))
             .capture_action(cx.listener(|v, _: &field::Paste, w, cx| v.ready(w, cx, |v, cx| v.paste(cx))))
-            .capture_action(cx.listener(|v, _: &field::Delete, w, cx| v.ready(w, cx, |v, cx| if v.drawing_selected() { v.delete_drawing(cx) } else { v.clear_contents(cx) })))
-            .capture_action(cx.listener(|v, _: &field::Backspace, w, cx| v.ready(w, cx, |v, cx| v.clear_contents(cx))))
+            .capture_action(cx.listener(|v, _: &field::Delete, w, cx| v.ready(w, cx, |v, cx| v.delete_picked(cx))))
+            .capture_action(cx.listener(|v, _: &field::Backspace, w, cx| v.ready(w, cx, |v, cx| v.delete_picked(cx))))
             .capture_action(cx.listener(|v, _: &field::SelectAll, w, cx| v.ready(w, cx, |v, cx| { let (r, c) = v.wb.used(v.sheet()); v.select((1, 1), (r.max(1), c.max(1)), cx) })))
             .capture_action(cx.listener(|v, _: &field::Home, w, cx| v.ready(w, cx, |v, cx| { let r = v.cursor().0; v.select((r, 1), (r, 1), cx) })))
             .capture_action(cx.listener(|v, _: &field::DocumentHome, w, cx| v.ready(w, cx, |v, cx| v.select((1, 1), (1, 1), cx))))

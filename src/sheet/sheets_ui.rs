@@ -158,9 +158,7 @@ impl SheetView {
         match self.wb.hide_sheet(sheet) {
             Ok(()) => {
                 if let Some(&next) = self.wb.visible_sheets().iter().find(|&&s| s > sheet).or(self.wb.visible_sheets().last()) { let _ = self.wb.model.set_selected_sheet(next); }
-                self.chart_index = None;
-                let (_, r, c) = self.wb.model.get_selected_cell();
-                self.anchor = (r, c);
+                self.sheet_shown();
                 self.changed(cx);
             }
             Err(e) => { self.note = Some(errors::tool(&e)); cx.notify(); }
@@ -183,7 +181,7 @@ impl SheetView {
         let Some(&(sheet, _)) = d.sheets.get(d.chosen) else { return };
         self.close_dlg(window, cx);
         match self.wb.unhide_sheet(sheet) {
-            Ok(()) => { self.chart_index = None; let (_, r, c) = self.wb.model.get_selected_cell(); self.anchor = (r, c); self.changed(cx) }
+            Ok(()) => { self.sheet_shown(); self.changed(cx) }
             Err(e) => { self.note = Some(errors::tool(&e)); cx.notify(); }
         }
     }
@@ -227,7 +225,7 @@ impl SheetView {
             self.wb.move_sheet(sheet, to).and_then(|_| self.wb.model.set_selected_sheet(to))
         };
         match result {
-            Ok(()) => { self.chart_index = None; let (_, r, c) = self.wb.model.get_selected_cell(); self.anchor = (r, c); self.changed(cx) }
+            Ok(()) => { self.sheet_shown(); self.changed(cx) }
             Err(e) => { self.note = Some(errors::tool(&e)); cx.notify(); }
         }
     }
@@ -278,7 +276,7 @@ impl SheetView {
         };
         let rows = vec![
             item(0, "插入工作表", "Insert sheet", true, |v, _, _, cx| v.add_sheet(cx)),
-            item(1, "删除工作表", "Delete sheet", visible > 1, |v, s, _, cx| { let _ = v.wb.model.set_selected_sheet(s); v.delete_sheet(cx) }),
+            item(1, "删除工作表", "Delete sheet", visible > 1, |v, s, _, cx| { v.show_sheet(s); v.delete_sheet(cx) }),
             item(2, "重命名", "Rename", true, |v, s, w, cx| v.open_rename_sheet(s, w, cx)),
             item(3, "移动或复制…", "Move or copy…", true, |v, s, w, cx| v.open_move_sheet(s, w, cx)),
             item(4, "隐藏工作表", "Hide sheet", visible > 1, |v, s, _, cx| v.hide_sheet(s, cx)),

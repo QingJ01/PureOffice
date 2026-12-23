@@ -133,7 +133,7 @@ impl SpellSource for SheetView {
     }
 
     fn spell_reveal(&mut self, key: &(u32, i32, i32), _: Range<usize>, _: &mut Window, cx: &mut Context<Self>) {
-        if key.0 != self.sheet() && self.wb.model.set_selected_sheet(key.0).is_err() { return }
+        if key.0 != self.sheet() { self.show_sheet(key.0); if key.0 != self.sheet() { return } }
         self.select((key.1, key.2), (key.1, key.2), cx);
     }
 

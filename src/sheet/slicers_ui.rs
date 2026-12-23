@@ -48,10 +48,17 @@ impl SheetView {
     }
 
     /// The selected slicer (its tab shows).
-    pub fn slicer_selected(&self) -> bool { self.x.slicer.is_some_and(|i| i < self.wb.x.slicers.len()) }
+    pub fn slicer_selected(&self) -> bool { self.picked_slicer().is_some() }
+
+    /// Its index, when it is on the sheet that shows.
+    pub(super) fn picked_slicer(&self) -> Option<usize> {
+        let i = self.x.slicer?;
+        (self.wb.x.slicers.get(i)?.sheet == self.wb.sheet_name(self.sheet())?).then_some(i)
+    }
 
     pub fn delete_slicer(&mut self, cx: &mut Context<Self>) {
-        let Some(i) = self.x.slicer.take() else { return };
+        let Some(i) = self.picked_slicer() else { return };
+        self.x.slicer = None;
         if self.refuse(Guard::Objects, cx) { return }
         if self.wb.remove_slicer(i) { self.changed(cx) }
     }
@@ -60,6 +67,7 @@ impl SheetView {
     pub fn slicer_pick(&mut self, i: usize, value: Option<String>, add: bool, cx: &mut Context<Self>) {
         if self.refuse(Guard::Filter, cx) || !self.settle(cx) { return }
         self.x.slicer = Some(i);
+        self.x.drawing = None;
         match self.wb.slicer_pick(i, value.as_deref(), add) {
             Ok(()) => self.changed(cx),
             Err(e) => { self.note = Some(e.into()); cx.notify(); }
@@ -188,6 +196,16 @@ mod tests {
             v.undo(cx);
             assert_eq!(v.wb.x.slicers.len(), 1);
         });
+        // Delete takes the picked slicer, not the cells; on another sheet it leaves it alone.
+        for (sheet, left) in [(1, 1), (0, 0)] {
+            cx.update(|window, app| view.update(app, |v, cx| {
+                if sheet == 1 { v.add_sheet(cx); v.show_sheet(0); v.x.slicer = Some(0); v.show_sheet(1); assert!(!v.slicer_selected()); } else { v.show_sheet(0); v.x.slicer = Some(0); assert!(v.slicer_selected()); }
+                window.focus(&gpui::Focusable::focus_handle(&v.field, cx));
+            }));
+            cx.update(|window, app| window.draw(app).clear());
+            cx.simulate_keystrokes("delete");
+            view.update(cx, |v, _| { assert_eq!(v.wb.x.slicers.len(), left); assert_eq!(v.wb.model.get_cell_content(0, 2, 1).unwrap(), "东"); });
+        }
     }
 
     /// What is being typed goes into the cell it was typed in, not into the

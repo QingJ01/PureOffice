@@ -100,7 +100,7 @@ impl SheetView {
             Link::External { .. } => { self.note = Some(tr("只能打开网址和邮件地址的链接", "Only web and email links can be opened").into()); cx.notify(); }
             Link::Internal { location, .. } => match self.wb.link_destination(&location, sheet) {
                 Some((to, r, c)) if self.wb.sheet_visible(to) => {
-                    if to != sheet { let _ = self.wb.model.set_selected_sheet(to); }
+                    if to != sheet { self.show_sheet(to); }
                     self.select((r, c), (r, c), cx);
                 }
                 Some(_) => { self.note = Some(tr("链接指向隐藏的工作表", "The link points to a hidden sheet").into()); cx.notify(); }

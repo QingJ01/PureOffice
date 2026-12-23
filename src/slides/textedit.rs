@@ -266,7 +266,7 @@ impl SlidesView {
                 let part = self.active_master_part().map(str::to_string).or_else(|| self.pres.slides.get(self.current).map(|s| s.part.clone()));
                 if let Some(part) = part.filter(|_| self.rich.is_some()) {
                     // A slide number is this slide's from now on.
-                    let number = if self.master_mode { "‹#›".into() } else { (self.current + 1).to_string() };
+                    let number = if self.master_mode { "‹#›".into() } else { self.pres.slide_number(self.current).to_string() };
                     for r in from.paras.iter_mut().flat_map(|p| &mut p.runs) {
                         if let Some((id, url)) = &mut r.link { *id = self.pres.part_link_rel(&part, url); }
                         if r.field.as_deref() == Some("slidenum") { r.text.clone_from(&number); }
@@ -694,6 +694,13 @@ mod tests {
             assert_eq!(text(v, 1), "第2页");
             v.pres.move_slide(1, 4);
             assert_eq!(text(v, 4), "第5页");
+            // Numbered from 10 on, the same paste shows 11.
+            v.pres.first_number = 10;v.current = 1;
+            v.insert_shape("rect", true, cx);v.begin_edit(window, cx);
+            let r = all(v);v.rich_apply(None, cx, |_, s| s.sel = r);
+            v.rich_paste(cx);v.end_edit(window, cx);
+            assert_eq!(text(v, 1), "第11页");
+            v.delete_shape(cx);v.pres.first_number = 1;
             let back = pureoffice_slides::Presentation::open(&v.pres.clone().save().unwrap()).unwrap();
             assert_eq!(back.slides[4].shapes.last().unwrap().text.as_ref().unwrap().paras[0].runs[1].field.as_deref(), Some("slidenum"));
             // Only the "1" of "12".

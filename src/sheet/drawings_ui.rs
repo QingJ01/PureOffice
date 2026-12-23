@@ -19,8 +19,13 @@ fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
 }
 
 impl SheetView {
-    pub fn drawing_selected(&self) -> bool { self.x.drawing.is_some_and(|i| i < self.wb.x.drawings.len()) }
-    fn selected_drawing(&self) -> Option<&Drawing> { self.wb.x.drawings.get(self.x.drawing?) }
+    /// The picked picture or shape, when it is on the sheet that shows.
+    fn picked_drawing(&self) -> Option<usize> {
+        let i = self.x.drawing?;
+        (self.wb.x.drawings.get(i)?.sheet == self.wb.sheet_name(self.sheet())?).then_some(i)
+    }
+    pub fn drawing_selected(&self) -> bool { self.picked_drawing().is_some() }
+    fn selected_drawing(&self) -> Option<&Drawing> { self.wb.x.drawings.get(self.picked_drawing()?) }
     pub fn shape_selected(&self) -> bool { self.selected_drawing().is_some_and(|d| !d.is_picture()) }
 
     /// 插入 › 图片: pick a file (the harness answers `pick` first).
@@ -59,6 +64,7 @@ impl SheetView {
 
     fn select_drawing(&mut self, i: usize, cx: &mut Context<Self>) {
         self.x.drawing = Some(i);
+        self.x.slicer = None;
         self.chart_index = None;
         // 形状格式 comes up as the contextual tab.
         if let Some(t) = super::ribbon::ribbon().tabs.iter().position(|t| t.id == "sh-tab-shape") { self.ribbon.tab = t; }
@@ -67,13 +73,14 @@ impl SheetView {
 
     pub fn delete_drawing(&mut self, cx: &mut Context<Self>) {
         if self.refuse(super::protect_ui::Guard::Objects, cx) { return; }
-        let Some(i) = self.x.drawing.take() else { return };
+        let Some(i) = self.picked_drawing() else { return };
+        self.x.drawing = None;
         if self.wb.remove_drawing(i) { self.changed(cx); }
     }
 
     pub fn set_drawing_color(&mut self, line: bool, c: Option<u32>, cx: &mut Context<Self>) {
         if self.refuse(super::protect_ui::Guard::Objects, cx) { return; }
-        let Some(d) = self.x.drawing.and_then(|i| self.wb.x.drawings.get_mut(i)) else { return };
+        let Some(d) = self.picked_drawing().and_then(|i| self.wb.x.drawings.get_mut(i)) else { return };
         if d.is_picture() { return }
         if line { d.line = c } else { d.fill = c }
         self.changed(cx);
@@ -81,7 +88,7 @@ impl SheetView {
 
     pub fn open_shape_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse(super::protect_ui::Guard::Objects, cx) { return; }
-        let Some(i) = self.x.drawing else { return };
+        let Some(i) = self.picked_drawing() else { return };
         let Some(d) = self.wb.x.drawings.get(i) else { return };
         if d.is_picture() || d.shape() == Some(ShapeKind::Line) { return }
         let text = d.text.clone();
@@ -257,6 +264,52 @@ mod tests {
         cx.update(|window, app| window.draw(app).clear());
         cx.simulate_keystrokes("delete");
         view.update(cx, |v, cx| { assert!(v.wb.x.drawings.is_empty()); v.undo(cx); assert_eq!(v.wb.x.drawings.first().map(|d| d.fill), Some(Some(0x00FF00)), "{:?}", v.wb.x.drawings); v.undo(cx); assert_eq!(v.wb.x.drawings[0].fill, Some(0x4472C4)); v.undo(cx); assert_eq!(v.wb.drawing_rect(&v.wb.x.drawings[0]).unwrap().x, before.x); });
+    }
+
+    /// Delete never reaches a shape on a sheet that isn't showing, whichever way the other one came up.
+    #[gpui::test]
+    fn another_sheet_starts_without_a_picked_shape(cx: &mut TestAppContext) {
+        let (view, cx) = view(cx);
+        cx.update(|window, app| view.update(app, |v, cx| {
+            v.wb.model.set_user_input(0, 1, 1, "x").unwrap();v.changed(cx);
+            v.add_sheet(cx);
+            v.wb.model.set_user_input(1, 1, 1, "y").unwrap();v.changed(cx);
+            v.show_sheet(0);
+            window.focus(&v.field.focus_handle(cx));
+            v.insert_shape(ShapeKind::Rect, cx);
+            assert!(v.drawing_selected());
+            v.wb.set_defined_name(None, "Far", None, "=Sheet2!$A$1").unwrap();v.changed(cx);
+        }));
+        let cell = |v: &SheetView, s: u32| v.wb.model.get_cell_content(s, 1, 1).unwrap();
+        for way in ["tab", "name box", "undo"] {
+            view.update(cx, |v, _| { v.show_sheet(0); v.x.drawing = Some(0); assert!(v.drawing_selected(), "{way}"); });
+            cx.update(|window, app| window.draw(app).clear());
+            match way {
+                "tab" => { let tab = cx.debug_bounds("sheet-tab-1").unwrap(); cx.simulate_click(tab.center(), Modifiers::default()); }
+                "name box" => cx.update(|window, app| view.update(app, |v, cx| { v.name_field.update(cx, |f, cx| f.set_text("Far", cx)); v.submit_name_box(window, cx) })),
+                // The deletion undone was made on the other sheet.
+                _ => view.update(cx, |v, cx| { v.undo(cx); }),
+            }
+            view.update(cx, |v, _| { assert_eq!((v.sheet(), v.x.drawing, v.drawing_selected()), (1, None, false), "{way}"); assert_eq!(cell(v, 1), "y", "{way}"); });
+            cx.update(|window, app| { let f = view.read(app).field.focus_handle(app); window.focus(&f); window.draw(app).clear(); });
+            cx.simulate_keystrokes("delete");
+            view.update(cx, |v, cx| {
+                assert_eq!((v.wb.x.drawings.len(), cell(v, 1), cell(v, 0)), (1, "".into(), "x".into()), "{way}");
+                if way == "tab" { v.undo(cx); assert_eq!(cell(v, 1), "y"); }
+            });
+        }
+        // An index left over from another sheet is no selection either.
+        view.update(cx, |v, cx| { v.x.drawing = Some(0); assert!(!v.drawing_selected() && !v.shape_selected()); v.delete_drawing(cx); v.set_drawing_color(false, Some(1), cx); assert_eq!(v.wb.x.drawings[0].fill, Some(0x4472C4)); });
+    }
+
+    /// Backspace deletes the picked shape as Delete does, not the cells under it.
+    #[gpui::test]
+    fn backspace_deletes_the_picked_shape(cx: &mut TestAppContext) {
+        let (view, cx) = view(cx);
+        cx.update(|window, app| view.update(app, |v, cx| { v.wb.model.set_user_input(0, 1, 1, "x").unwrap(); window.focus(&v.field.focus_handle(cx)); v.insert_shape(ShapeKind::Rect, cx); }));
+        cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_keystrokes("backspace");
+        view.update(cx, |v, _| assert_eq!((v.wb.x.drawings.len(), v.wb.model.get_cell_content(0, 1, 1).unwrap()), (0, "x".into())));
     }
 
     #[gpui::test]

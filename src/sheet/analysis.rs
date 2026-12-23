@@ -611,7 +611,7 @@ impl SheetView {
         let result:Result<(usize,bool),String>=if d.source.read(cx).text.trim()!=spec.source || parse_range(&d.range.read(cx).text,false).ok().flatten()!=Some(spec.range) { Err("源或范围已修改，请先点击读取字段 / Reload fields before applying".into()) }
         else if let Some(part)=part.as_deref() { configure_pivot_if_changed(&mut self.wb,part,spec) }
         else { self.wb.create_pivot(spec).map(|index|(index,true)).map_err(|e|e.to_string()) };
-        match result { Ok((i,changed))=> { if changed {self.fit_pivot_output_columns(i,window);if creating { self.chart_index=None; self.anchor=(1,1); self.wb.select((1,1),(1,1)); }self.changed(cx);} self.close_dlg(window,cx); },Err(e)=> { if let Some(Dlg::Pivot(d))=&mut self.dlg { d.error=Some(if d.mode==DateGroupMode::Manual{manual_group_error_message(&e)}else{time_group_error_message(&e)}); } cx.notify(); } }
+        match result { Ok((i,changed))=> { if changed {self.fit_pivot_output_columns(i,window);if creating { self.sheet_shown(); self.anchor=(1,1); self.wb.select((1,1),(1,1)); }self.changed(cx);} self.close_dlg(window,cx); },Err(e)=> { if let Some(Dlg::Pivot(d))=&mut self.dlg { d.error=Some(if d.mode==DateGroupMode::Manual{manual_group_error_message(&e)}else{time_group_error_message(&e)}); } cx.notify(); } }
     }
     pub fn delete_pivot(&mut self,part:&str,keep_values:bool,cx:&mut Context<Self>) {
         self.commit(cx);

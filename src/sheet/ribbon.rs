@@ -392,7 +392,7 @@ fn shape_tab() -> crate::ribbon::Tab<SheetView> {
 fn slicer_tab() -> crate::ribbon::Tab<SheetView> {
     crate::ribbon::contextual_tab("sh-tab-slicer", "切片器", "Slicer", |v: &SheetView| v.slicer_selected(), vec![
         group("切片器", "Slicer", "panel_left", vec![
-            Ctl::Big(C::new("sh-slicer-clear", "清除筛选器", "Clear Filter", "filter", |v, _, cx| if let Some(i) = v.x.slicer { v.slicer_pick(i, None, false, cx) })),
+            Ctl::Big(C::new("sh-slicer-clear", "清除筛选器", "Clear Filter", "filter", |v, _, cx| if let Some(i) = v.picked_slicer() { v.slicer_pick(i, None, false, cx) })),
             Ctl::Big(C::new("sh-slicer-delete", "删除", "Delete", "delete", |v, _, cx| v.delete_slicer(cx))),
         ]),
     ])

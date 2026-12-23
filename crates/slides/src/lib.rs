@@ -734,6 +734,8 @@ pub struct Presentation {
     /// 自定义放映, written when `shows_dirty` or the slide order changes.
     pub custom_shows: Vec<custom_shows::CustomShow>,
     pub shows_dirty: bool,
+    /// 幻灯片编号起始值 (`firstSlideNum`): the number of the first slide.
+    pub first_number: i32,
 }
 
 fn ph_kind(t: &str) -> usize {
@@ -788,7 +790,7 @@ impl Presentation {
         let rels = pkg.rels(&main);
         let mut theme: Theme = rels.iter().find(|r| r.short_kind() == "theme").and_then(|r| pkg.text(&r.target)).and_then(|x| parse(&x)).map(|t| read_theme(&t)).unwrap_or_default();
         if let Some(map) = rels.iter().find(|r| r.short_kind() == "slideMaster").and_then(|r| pkg.text(&r.target)).and_then(|x| parse(&x)).and_then(|m| m.el("clrMap").map(|c| c.attrs.iter().map(|(k, v)| (k.rsplit(':').next().unwrap_or(k).to_string(), v.clone())).collect())) { theme.map = map; }
-        let mut p = Presentation { pkg, size, slides: vec![], theme, main, removed: vec![], order_dirty: false, phs: HashMap::new(), styles: HashMap::new(), master_parts: HashMap::new(), view: Default::default(), custom_shows: vec![], shows_dirty: false };
+        let mut p = Presentation { pkg, size, slides: vec![], theme, main, removed: vec![], order_dirty: false, phs: HashMap::new(), styles: HashMap::new(), master_parts: HashMap::new(), view: Default::default(), custom_shows: vec![], shows_dirty: false, first_number: pres.int("firstSlideNum").and_then(|n| i32::try_from(n).ok()).unwrap_or(1) };
         p.read_view();
         let ids: Vec<(String, String)> = pres.el("sldIdLst").map(|l| l.els("sldId").filter_map(|s| Some((s.attr("r:id")?.to_string(), s.attr("id").unwrap_or("").to_string()))).collect()).unwrap_or_default();
         let mut slide_ids = vec![];
@@ -1934,6 +1936,9 @@ impl Presentation {
         out
     }
 
+    /// The number slide `ix` shows in its slidenum fields.
+    pub fn slide_number(&self, ix: usize) -> i64 { i64::from(self.first_number) + ix as i64 }
+
     /// Puts each slide's number into its slidenum fields (on open and after
     /// adding, deleting or moving slides). Only the shown value changes:
     /// shapes are not marked dirty, so untouched imported XML stays as it was
@@ -1949,7 +1954,7 @@ impl Presentation {
                 }
             }
         }
-        for (i, slide) in self.slides.iter_mut().enumerate() { walk(&mut slide.shapes, &(i + 1).to_string()); }
+        for i in 0..self.slides.len() { let n = self.slide_number(i).to_string(); walk(&mut self.slides[i].shapes, &n); }
     }
 
     /// 页眉和页脚 on slide `ix`: `kind` is "sldNum", "dt" or "ftr"; `text`
@@ -1967,7 +1972,7 @@ impl Presentation {
         };
         let run = |t: &str| Run { text: t.into(), field: match kind { "sldNum" => Some("slidenum".into()), _ => None }, ..Default::default() };
         let body = |t: &str| TextBody { paras: vec![Para { runs: vec![run(t)], def_size: 12., align: match kind { "dt" => Align::Left, "ftr" => Align::Center, _ => Align::Right }, ..Default::default() }], scale: 1., anchor: Anchor::Middle, ..Default::default() };
-        let shown = if kind == "sldNum" { (ix + 1).to_string() } else { text.to_string() };
+        let shown = if kind == "sldNum" { self.slide_number(ix).to_string() } else { text.to_string() };
         if let Some(sh) = self.slides[ix].shapes.iter_mut().find(|s| is(s)) {
             if sh.text.as_ref().map(|t| t.plain()) != Some(shown.clone()) { sh.text = Some(body(&shown)); sh.dirty = true; self.slides[ix].dirty = true; }
             return;

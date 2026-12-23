@@ -94,7 +94,7 @@ impl SheetView {
         match self.wb.name_box(&input) {
             Ok((range,created))=>{
                 if created {self.changed(cx);}
-                let _=self.wb.model.set_selected_sheet(range.sheet);self.select2(range.first,range.last,true,cx);
+                if range.sheet!=self.sheet() {self.show_sheet(range.sheet);}self.select2(range.first,range.last,true,cx);
                 self.name_error=false;self.note=None;window.focus(&self.field.focus_handle(cx));
             }
             Err(e)=>{self.name_error=true;self.note=Some(e.into());cx.notify();},

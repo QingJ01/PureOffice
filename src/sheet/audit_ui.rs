@@ -88,7 +88,7 @@ impl SheetView {
         let Some(Dlg::X(XDialog::Errors(d))) = &mut self.dlg else { return };
         let Some(f) = d.items.get(i).cloned() else { return };
         d.sel = i;
-        if self.sheet() != f.sheet { let _ = self.wb.model.set_selected_sheet(f.sheet); }
+        if self.sheet() != f.sheet { self.show_sheet(f.sheet); }
         self.wb.select((f.row, f.col), (f.row, f.col));
         self.scroll_into_view((f.row, f.col));
         cx.notify();
