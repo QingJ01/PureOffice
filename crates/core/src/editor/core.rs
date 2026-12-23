@@ -1769,7 +1769,9 @@ impl Core {
         self.break_coalescing();
         let p = self.delete_selection_inner();
         self.sel = Selection::caret(p);
-        self.place_alone(crate::docxml::to_inline(InlineKind::Equation(src.to_string())))
+        let mut own = RichText::default();
+        own.push(EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation(src.to_string()))), ..Default::default() });
+        self.place_alone(own)
     }
 
     /// 独立成行 on or off for the equation at `p`: its own centred paragraph,
@@ -1778,26 +1780,28 @@ impl Core {
         if self.guard_pending_moves() { return; }
         if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return; }
         let Some(block) = self.block(p.block) else { return };
-        let Some(obj) = self.object_at(p).filter(|o| o.equation().is_some()).cloned() else { return };
+        if self.object_at(p).is_none_or(|o| o.equation().is_none()) { return; }
         if block.is_display_equation() == display || self.is_code(p.block) { return; }
+        // With its marks: a 批注 or 书签 on it goes along.
+        let range = p.offset..p.offset + EQUATION.len();
+        let own = block.text.slice(range.clone());
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
         if !display {
             if let Some(b) = self.block_mut(p.block) { b.align = Align::Left; }
             return;
         }
-        if let Some(t) = self.text_mut(p.block) { t.replace(p.offset..p.offset + EQUATION.len(), &RichText::default()); }
+        if let Some(t) = self.text_mut(p.block) { t.replace(range, &RichText::default()); }
         self.sel = Selection::caret(p);
-        self.place_alone(obj);
+        self.place_alone(own);
     }
 
-    /// `obj` at the caret in a centred paragraph of its own (no checkpoint).
-    fn place_alone(&mut self, obj: Inline) -> Option<Pos> {
+    /// The equation `text` at the caret in a centred paragraph of its own (no checkpoint).
+    fn place_alone(&mut self, text: RichText) -> Option<Pos> {
         let p = self.sel.head;
         if self.is_code(p.block) || p.block == TITLE { return None; }
         let block = self.block(p.block)?.clone();
-        let mut own = Block::new(BlockKind::Text, RichText::default());
-        own.text.push(EQUATION, Marks { inline: Some(obj), ..Default::default() });
+        let mut own = Block::new(BlockKind::Text, text);
         own.align = Align::Center;
         let mut id = own.id;
         if block.text.is_empty() && matches!(block.kind, BlockKind::Text) {
@@ -6697,6 +6701,26 @@ mod tests {
         c.set_equation_display(p, false);
         assert_eq!(shape(&c), vec![row("a", false), row("∑", false), row("b", false)]);
         assert_eq!(c.equation_source(p).as_deref(), Some("z"));
+        // A 批注 and a 书签 on it go along, in a line with text, alone in one and
+        // at a list item, and stay when it goes back; saved, they are still on it.
+        for (xml, offset) in [("<title>T</title><p>ab</p>", 1), ("<title>T</title><p></p>", 0), ("<title>T</title><ul><li>ab</li></ul>", 2)] {
+            let mut c = doc(xml);
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, offset));
+            let p = c.insert_equation("z").unwrap();
+            c.doc.comments.push(crate::model::Comment::new("1", "Bo", "2026-12-23", "对吗"));
+            c.text_mut(p.block).unwrap().update_marks(p.offset..p.offset + EQUATION.len(), |m| m.comment = Some("1".into()));
+            c.sel = Selection { anchor: p, head: Pos::new(b, offset + EQUATION.len()) };
+            assert!(c.add_bookmark("式一"));
+            let marked = |d: &Document| { let mut out = vec![]; d.for_each_block(|b| for (_, m) in b.text.spans() { if m.inline.as_ref().is_some_and(|i| i.equation().is_some()) { out.push((b.is_display_equation(), m.comment.is_some(), m.ext().bookmark)); } }); out };
+            for display in [true, false, true] {
+                let at = c.bookmark("式一").unwrap();
+                c.set_equation_display(Pos::new(at.0, at.1.start), display);
+                assert_eq!(marked(&c.doc), [(display, true, Some("式一".into()))], "{xml}");
+                let back = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()).unwrap().doc;
+                assert_eq!(marked(&back), marked(&c.doc), "{xml}");
+            }
+        }
     }
 
     #[test]

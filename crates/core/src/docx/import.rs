@@ -3502,6 +3502,7 @@ impl Imp<'_> {
                     let latex = crate::docx::omml::omml_to_latex_el(e);
                     let src = if latex.is_empty() { e.text_all() } else { latex };
                     m.inline = Some(crate::docxml::to_inline(InlineKind::Equation(src)));
+                    self.anchor(&mut m);
                     out.push(Seg::T("\u{fffc}".into(), m));
                 }
                 _ => {}
@@ -3521,18 +3522,8 @@ impl Imp<'_> {
         marks
     }
 
-    fn run(&mut self, r: &El, link: Option<&str>, out: &mut Vec<Seg>, fld: &mut Option<Field>) {
-        let mut m = self.wordart_marks(r, link);
-        if let Some(change) = r.el("w:rPr").and_then(|rpr| rpr.el("w:rPrChange")) {
-            let previous = marks_of(change.el("w:rPr"), None);
-            m.format_revision = Some(crate::model::RunFormatRevision {
-                metadata: crate::model::RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() },
-                previous: Box::new(previous),
-            });
-        }
-        // Comment anchors tag every covered run; w:ins/w:del runs keep the
-        // tracked-change marks the walk set.
-        m.tracked = self.cur_track.clone();
+    /// The comment and the bookmarks open here tag every run and equation they cover.
+    fn anchor(&self, m: &mut Marks) {
         if let Some(id) = self.open_comments.first() {
             m.comment = Some(id.clone());
         }
@@ -3543,6 +3534,20 @@ impl Imp<'_> {
             let names = names.join(" ");
             m.ext_mut(|e| e.bookmark = Some(names));
         }
+    }
+
+    fn run(&mut self, r: &El, link: Option<&str>, out: &mut Vec<Seg>, fld: &mut Option<Field>) {
+        let mut m = self.wordart_marks(r, link);
+        if let Some(change) = r.el("w:rPr").and_then(|rpr| rpr.el("w:rPrChange")) {
+            let previous = marks_of(change.el("w:rPr"), None);
+            m.format_revision = Some(crate::model::RunFormatRevision {
+                metadata: crate::model::RevisionMetadata { id: change.attr("w:id").unwrap_or_default().into(), author: change.attr("w:author").unwrap_or_default().into(), date: change.attr("w:date").unwrap_or_default().into() },
+                previous: Box::new(previous),
+            });
+        }
+        // w:ins/w:del runs keep the tracked-change marks the walk set.
+        m.tracked = self.cur_track.clone();
+        self.anchor(&mut m);
         for n in &r.children {
             let Node::El(c) = n else { continue };
             match c.name.as_str() {

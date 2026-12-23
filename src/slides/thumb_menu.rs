@@ -1,7 +1,6 @@
 //! Right-click menu of a slide in the thumbnail rail.
 
 use super::SlidesView;
-use crate::fluent;
 use gpui::{prelude::FluentBuilder, *};
 
 impl SlidesView {
@@ -53,13 +52,13 @@ impl SlidesView {
                 let i = ix;
                 ix += 1;
                 rows.push(crate::ui::menu_row(("slide-menu", i), group.clone()).debug_selector(move || format!("slide-menu-{i}")).when(!enabled, |e| e.opacity(0.4))
-                    .child(div().text_size(px(13.)).whitespace_nowrap().text_color(fluent::text()).child(crate::settings::tr(zh, en)))
+                    .child(div().text_size(px(13.)).whitespace_nowrap().child(crate::settings::tr(zh, en)))
                     .on_click(cx.listener(move |v, _, w, cx| { v.ext.thumb_menu = None; if enabled { run(v, w, cx); } cx.notify(); }))
                     .into_any_element());
             }
         }
         let panel = deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(
-            div().id("slide-menu").occlude().bg(fluent::surface()).border_1().border_color(fluent::divider()).rounded(px(8.)).shadow_lg().py(px(4.)).w(px(180.)).children(rows),
+            crate::ui::popover().id("slide-menu").occlude().py(px(4.)).w(px(180.)).children(rows),
         )).with_priority(2);
         Some(div().absolute().size(px(0.)).child(backdrop).child(panel).into_any_element())
     }
