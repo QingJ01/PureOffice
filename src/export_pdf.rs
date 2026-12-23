@@ -990,8 +990,12 @@ mod tests {
         let first=sheet_doc(&wb); assert_eq!(first.pages.len(),1,"No detached chart page");
         let clip=first.pages[0].items.iter().find_map(|i|if let Item::Clip { x,y,items,.. }=i && items.iter().any(|i|matches!(i,Item::Rect {w,h,..} if *w==225. && *h==135.)) { Some((*x,*y,items)) } else { None }).unwrap();
         assert!(clip.2.iter().any(|i|matches!(i,Item::Rect { x,y,w,h,.. } if (*x-clip.0-75.).abs()<0.01 && (*y-clip.1-75.).abs()<0.01 && *w==225. && *h==135.)));
-        wb.set_chart_rect(&part,ChartRect { x:450.,y:100.,width:500.,height:180. }).unwrap();
-        let doc=sheet_doc(&wb); assert!(doc.pages.len()>1); assert_eq!(doc.pages.iter().filter(|p|p.items.iter().any(|i|matches!(i,Item::Clip { .. }))).count(),2);
+        // One that fits on a page goes to the next page whole; a wider one is cut.
+        for (width,pages) in [(500.,1),(800.,2)] {
+            wb.set_chart_rect(&part,ChartRect { x:450.,y:100.,width,height:180. }).unwrap();
+            let doc=sheet_doc(&wb); assert!(doc.pages.len()>1); assert_eq!(doc.pages.iter().filter(|p|p.items.iter().any(|i|matches!(i,Item::Clip { .. }))).count(),pages,"{width}");
+        }
+        let doc=sheet_doc(&wb);
         for render in [pureoffice_core::pdf::render,pureoffice_core::pdf_portable::render] { let pdf=pureoffice_pdf::Pdf::open(render(&doc).unwrap()).unwrap(); assert_eq!(pdf.len(),doc.pages.len()); assert!(pdf.render(1,1.).is_some()); }
     }
 }

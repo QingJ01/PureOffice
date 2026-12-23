@@ -304,7 +304,16 @@ pub fn shadow_document() -> Vec<BoxShadow> { vec![BoxShadow { color:rgbaf(0,0,0,
 pub const UI_FONT: &str = ".SystemUIFont";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const UI_FONT: &str = "Noto Sans";
-pub const NUMERAL_FONT: &str = if cfg!(any(target_os = "macos", target_os = "windows")) { "Helvetica Neue" } else { UI_FONT };
+/// Latin numerals and quotation marks. Named per platform like the faces
+/// below: a family that isn't installed is looked for, and logged, every time.
+pub const NUMERAL_FONT: &str = if cfg!(target_os = "macos") { "Helvetica Neue" } else if cfg!(target_os = "windows") { "Segoe UI" } else { UI_FONT };
+/// The platform's Chinese UI face, and its emoji.
+pub const CJK_FONT: &str = if cfg!(target_os = "macos") { "PingFang SC" } else if cfg!(target_os = "windows") { "Microsoft YaHei" } else { "Noto Sans CJK SC" };
+const EMOJI_FONT: &str = if cfg!(target_os = "macos") { "Apple Color Emoji" } else if cfg!(target_os = "windows") { "Segoe UI Emoji" } else { "Noto Color Emoji" };
+/// What characters missing from the text's own font are drawn with.
+pub fn fallbacks(emoji: bool) -> gpui::FontFallbacks {
+    gpui::FontFallbacks::from_fonts(std::iter::once(CJK_FONT).chain(emoji.then_some(EMOJI_FONT)).map(Into::into).collect())
+}
 /// Platform monospace font.
 #[cfg(target_os = "macos")]
 pub const MONO_FONT: &str = ".AppleSystemUIFontMonospaced";

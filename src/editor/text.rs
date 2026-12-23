@@ -308,7 +308,7 @@ fn doc_geom(ix: usize, l: &crate::model::InlineDocLink, spec: &TextSpec, row_w: 
     let font = Font {
         family: theme::UI_FONT.into(),
         features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(vec!["PingFang SC".into(), "Apple Color Emoji".into()])),
+        fallbacks: Some(crate::theme::fallbacks(true)),
         weight: if spec.weight.0 > 500. { spec.weight } else { FontWeight(500.) },
         style: FontStyle::Normal,
     };
@@ -343,7 +343,7 @@ fn reminder_geom(ix: usize, r: &crate::model::InlineReminder, spec: &TextSpec, w
     let font = Font {
         family: theme::UI_FONT.into(),
         features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(vec!["PingFang SC".into(), "Apple Color Emoji".into()])),
+        fallbacks: Some(crate::theme::fallbacks(true)),
         weight: spec.weight,
         style: FontStyle::Normal,
     };
@@ -378,7 +378,7 @@ fn file_geom(ix: usize, f: &crate::model::FileBlock, spec: &TextSpec, row_w: f32
     let font = Font {
         family: theme::UI_FONT.into(),
         features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(vec!["PingFang SC".into(), "Apple Color Emoji".into()])),
+        fallbacks: Some(crate::theme::fallbacks(true)),
         weight: spec.weight,
         style: FontStyle::Normal,
     };
@@ -409,7 +409,7 @@ fn button_geom(ix: usize, b: &crate::model::InlineButton, editing: bool, spec: &
     let font = Font {
         family: theme::UI_FONT.into(),
         features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(vec!["PingFang SC".into(), "Apple Color Emoji".into()])),
+        fallbacks: Some(crate::theme::fallbacks(true)),
         weight,
         style: FontStyle::Normal,
     };
@@ -452,7 +452,7 @@ fn eq_geom(ix: usize, src: &str, fs: f32, row_w: f32, color: Hsla, eqno: u32, wi
         let font = Font {
             family: theme::UI_FONT.into(),
             features: FontFeatures::default(),
-            fallbacks: Some(FontFallbacks::from_fonts(vec!["PingFang SC".into()])),
+            fallbacks: Some(crate::theme::fallbacks(false)),
             weight: FontWeight::NORMAL,
             style: FontStyle::Normal,
         };
@@ -553,7 +553,7 @@ fn font_for(spec: &TextSpec, m: &Marks) -> Font {
     Font {
         family,
         features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(vec!["PingFang SC".into(), "Apple Color Emoji".into()])),
+        fallbacks: Some(crate::theme::fallbacks(true)),
         weight: if m.bold { bold_weight() } else if m.regular() { FontWeight::NORMAL } else { spec.weight },
         style: if m.italic || spec.italic { FontStyle::Italic } else { FontStyle::Normal },
     }
@@ -581,7 +581,7 @@ fn span_color(spec: &TextSpec, m: &Marks) -> Hsla {
 
 use crate::editor_ui::{CJK_PUNCT_FONT, is_cjk_punct};
 
-const QUOTE_FONT: &str = "Helvetica Neue";
+const QUOTE_FONT: &str = crate::theme::NUMERAL_FONT;
 
 /// Shaped in place of an equation's U+FFFC: same UTF-8 length, a glyph of
 /// the text font (so the line's ascent is unchanged).

@@ -451,21 +451,24 @@ impl Workbook {
     /// Rows/columns inserted (`n` > 0) or deleted (`n` < 0) at 1-based `at`:
     /// cell-anchored drawings move with their cells.
     pub(crate) fn drawings_shift(&mut self, sheet: &str, rows: bool, at: i32, n: i32) {
-        let shift = |m: &mut ChartMarker| {
-            let v = if rows { &mut m.row } else { &mut m.col };
-            let i = *v as i32 + 1;
-            if n > 0 && i >= at { *v = (*v as i32 + n) as u32 }
-            else if n < 0 && i >= at { *v = (i + n).max(at).saturating_sub(1).max(0) as u32 }
-        };
         // 切片器 panels move with the cells like pictures.
         let slicers = self.x.slicers.iter_mut().filter(|s| s.sheet == sheet).map(|s| &mut s.anchor);
-        for a in self.x.drawings.iter_mut().filter(|d| d.sheet == sheet).map(|d| &mut d.anchor).chain(slicers) {
-            match a {
-                ChartAnchor::TwoCell { from, to } => { shift(from); shift(to); }
-                ChartAnchor::OneCell { from, .. } => shift(from),
-                ChartAnchor::Absolute { .. } => {}
-            }
-        }
+        for a in self.x.drawings.iter_mut().filter(|d| d.sheet == sheet).map(|d| &mut d.anchor).chain(slicers) { shift_anchor(a, rows, at, n); }
+    }
+}
+
+/// Rows/columns inserted (`n` > 0) or deleted (`n` < 0) at 1-based `at`: where an object is after that.
+pub(crate) fn shift_anchor(anchor: &mut ChartAnchor, rows: bool, at: i32, n: i32) {
+    let shift = |m: &mut ChartMarker| {
+        let v = if rows { &mut m.row } else { &mut m.col };
+        let i = *v as i32 + 1;
+        if n > 0 && i >= at { *v = (*v as i32 + n) as u32 }
+        else if n < 0 && i >= at { *v = (i + n).max(at).saturating_sub(1).max(0) as u32 }
+    };
+    match anchor {
+        ChartAnchor::TwoCell { from, to } => { shift(from); shift(to); }
+        ChartAnchor::OneCell { from, .. } => shift(from),
+        ChartAnchor::Absolute { .. } => {}
     }
 }
 

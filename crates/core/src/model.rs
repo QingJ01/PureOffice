@@ -1665,6 +1665,13 @@ pub struct StyleDef {
 }
 
 impl Block {
+    /// 独立成行 (DOCX `m:oMathPara`): an equation alone in its paragraph,
+    /// centred or at the right.
+    pub fn is_display_equation(&self) -> bool {
+        matches!(self.kind, BlockKind::Text) && matches!(self.align, Align::Center | Align::Right) && self.text.text == "\u{fffc}"
+            && self.text.spans().all(|(_, m)| m.inline.as_ref().is_some_and(|o| o.equation().is_some()))
+    }
+
     pub fn new(kind: BlockKind, text: RichText) -> Self {
         Block {
             id: BlockId::new(),

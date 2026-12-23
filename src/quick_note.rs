@@ -1,3 +1,4 @@
+use crate::app::View;
 use gpui::*;
 
 actions!(quick_note, [QuickNew]);
@@ -35,7 +36,20 @@ pub fn open_last(cx: &mut App) {
     open_document(Some(id), cx);
 }
 
-pub fn open_document(document: Option<String>, cx: &mut App) {
+pub fn open_document(document: Option<String>, cx: &mut App) { open_window(document, None, cx); }
+
+/// 设置 / 回收站 from the document windows: a notes window that is open shows
+/// `view`, else a new one opens on it.
+pub fn open_view(view: View, cx: &mut App) {
+    for handle in cx.windows() {
+        if let Some(handle) = handle.downcast::<crate::app::Workspace>()
+            && handle.update(cx, |w, window, cx| { w.show_view(view, cx); if !crate::devtools::scripted() { window.activate_window(); } }).is_ok()
+        { if !crate::devtools::scripted() { cx.activate(true); } return; }
+    }
+    open_window(None, Some(view), cx);
+}
+
+fn open_window(document: Option<String>, view: Option<View>, cx: &mut App) {
     let stored = cx.try_global::<crate::shared_store::SharedStore>().and_then(|s| s.settings().quick_note_size);
     let remembered = cx.try_global::<Sizes>().and_then(|s| s.quick).or(stored).unwrap_or([640., 800.]);
     let mut previous = None;
@@ -67,15 +81,24 @@ pub fn open_document(document: Option<String>, cx: &mut App) {
         app_id: Some(crate::APP_ID.into()),
         window_decorations: if cfg!(target_os = "linux") { Some(WindowDecorations::Client) } else { None },
         titlebar: Some(TitlebarOptions {
-            title: Some(crate::settings::text("PureOffice · 快速笔记").into()),
+            title: Some(match view {
+                Some(View::Settings) => crate::settings::tr("PureOffice · 设置", "PureOffice · Settings"),
+                Some(View::Trash) => crate::settings::tr("PureOffice · 回收站", "PureOffice · Trash"),
+                _ => crate::settings::text("PureOffice · 快速笔记"),
+            }.into()),
             appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
             traffic_light_position: Some(point(px(20.), px(crate::app::HEADER_H / 2. - 7.))),
         }),
         window_min_size: Some(size(px(480.), px(480.))),
+        focus: !crate::devtools::scripted(),
         ..Default::default()
-    }, |window, cx| cx.new(|cx| crate::app::Workspace::new_document_window(document, window, cx)));
+    }, |window, cx| cx.new(|cx| match view {
+        Some(view) => crate::app::Workspace::new_view_window(view, window, cx),
+        None => crate::app::Workspace::new_document_window(document, window, cx),
+    }));
     match result {
-        Ok(handle) => { cx.global_mut::<QuickWindows>().0.push(handle); cx.activate(true); },
+        // Scripted runs leave the keyboard with whatever the user is doing.
+        Ok(handle) => { cx.global_mut::<QuickWindows>().0.push(handle); if !crate::devtools::scripted() { cx.activate(true); } },
         Err(e) => eprintln!("无法打开快速笔记：{e}"),
     }
 }
@@ -149,7 +172,8 @@ pub fn hotkey_error() -> Option<String> { HOTKEY_ERROR.lock().unwrap().clone() }
 /// Register the global hotkey from the shortcuts file.
 pub fn register(cx: &mut App) -> bool {
     let r = set_hotkey(&crate::shortcuts::global_key(), cx);
-    if let Err(e) = &r { eprintln!("全局快捷键注册失败：{e}"); }
+    // Elsewhere there is none to register: 设置 says so, the log needn't.
+    if let Err(e) = &r && cfg!(target_os = "macos") { eprintln!("全局快捷键注册失败：{e}"); }
     r.is_ok()
 }
 

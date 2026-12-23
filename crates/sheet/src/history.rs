@@ -142,6 +142,14 @@ impl WorkbookHistory {
         true
     }
 
+    /// What was just recorded had this effect as well: still one step.
+    pub fn amend(&mut self, wb: &Workbook) {
+        let Some(current) = self.undo.back_mut() else { return };
+        let next = WorkbookSnapshot::capture(wb);
+        self.bytes = self.bytes.saturating_sub(current.cost).saturating_add(next.cost);
+        *current = next;
+    }
+
     pub fn note_navigation(&mut self, wb: &Workbook) {
         let Some(current) = self.undo.back_mut() else { return };
         let (_, row, column) = wb.model.get_selected_cell();

@@ -1,6 +1,7 @@
 //! Native chart parts and drawing anchors; unsupported chart types stay in the source package.
 
 use crate::{Error, Source, Workbook, calc};
+use crate::data_validation::{Shift, adjust_formula_references};
 use pureoffice_opc::chart::{Chart, ChartKind, SeriesPlot, global_series_order, supported_chart};
 use pureoffice_opc::xml::{Node, esc, parse};
 use pureoffice_opc::{Package, REL, Rel, next_rel_id};
@@ -525,9 +526,12 @@ fn renamed_sheet_formula(formula:&str,old_name:&str,new_name:&str)->Option<Strin
     Some(format!("{}{}{}",&formula[..start],replacement,&formula[bang..]))
 }
 
-fn renamed_formula_fragment(xml:&str,node:&Node,old_name:&str,new_name:&str)->Result<Option<String>,Error> {
-    let Some(formula)=renamed_sheet_formula(&node.texts(),old_name,new_name) else {return Ok(None)};
-    if !node.children.is_empty(){return Err(fail("Cannot safely rename a structured chart formula"));}
+/// What a chart formula becomes (`None`: it stays as it is).
+type Rewrite<'a>=&'a dyn Fn(&str)->Option<String>;
+
+fn rewritten_formula_fragment(xml:&str,node:&Node,rewrite:Rewrite)->Result<Option<String>,Error> {
+    let Some(formula)=rewrite(&node.texts()) else {return Ok(None)};
+    if !node.children.is_empty(){return Err(fail("Cannot safely rewrite a structured chart formula"));}
     let raw=xml.get(node.span.0..node.span.1).ok_or_else(||fail("Invalid chart formula span"))?;
     let end=opening_tag_end(raw).ok_or_else(||fail("Invalid chart formula tag"))?;
     let close=raw.rfind("</").ok_or_else(||fail("Invalid chart formula closing tag"))?;
@@ -535,9 +539,9 @@ fn renamed_formula_fragment(xml:&str,node:&Node,old_name:&str,new_name:&str)->Re
     Ok(Some(format!("{}{}{}",&raw[..=end],esc(&formula),&raw[close..])))
 }
 
-fn renamed_chart_xml(xml:&str,old_name:&str,new_name:&str)->Result<String,Error> {
-    let root=parse(xml).ok_or_else(||fail("Malformed retained chart XML during worksheet rename"))?;
-    let plot=root.find("plotArea").ok_or_else(||fail("Retained chart has no plot area during worksheet rename"))?;
+fn rewritten_chart_xml(xml:&str,rewrite:Rewrite)->Result<String,Error> {
+    let root=parse(xml).ok_or_else(||fail("Malformed retained chart XML while updating its references"))?;
+    let plot=root.find("plotArea").ok_or_else(||fail("Retained chart has no plot area while updating its references"))?;
     let mut edits=vec![];
     for kind in plot.children.iter().filter(|node|node.name.ends_with("Chart")) {
         for series in kind.children.iter().filter(|node|node.name=="ser") {
@@ -545,34 +549,39 @@ fn renamed_chart_xml(xml:&str,old_name:&str,new_name:&str)->Result<String,Error>
                 let Some(slot)=series.child(slot) else {continue};
                 for reference in slot.children.iter().filter(|node|matches!(node.name.as_str(),"strRef"|"numRef"|"multiLvlStrRef")) {
                     for formula in reference.children.iter().filter(|node|node.name=="f") {
-                        if let Some(replacement)=renamed_formula_fragment(xml,formula,old_name,new_name)? {edits.push((formula.span,replacement));}
+                        if let Some(replacement)=rewritten_formula_fragment(xml,formula,rewrite)? {edits.push((formula.span,replacement));}
                     }
                 }
             }
         }
     }
-    let mut renamed=xml.to_string();edits.sort_by_key(|(span,_)|std::cmp::Reverse(span.0));
-    for ((start,end),replacement) in edits {renamed.replace_range(start..end,&replacement);}
-    Ok(renamed)
+    let mut rewritten=xml.to_string();edits.sort_by_key(|(span,_)|std::cmp::Reverse(span.0));
+    for ((start,end),replacement) in edits {rewritten.replace_range(start..end,&replacement);}
+    Ok(rewritten)
+}
+
+/// Every reference of `chart` through `rewrite`, its source XML kept in step.
+fn rewrite_references(chart:&mut ChartObject,rewrite:Rewrite)->Result<(),Error> {
+    if let Some(retained)=&chart.retained && retained.model!=chart.chart {return Err(fail("Chart properties changed outside chart mutation APIs"));}
+    let original_model=chart.chart.clone();let original_xml=chart.retained.as_ref().map(|retained|retained.xml.clone());
+    let rewritten_xml=original_xml.as_deref().map(|xml|rewritten_chart_xml(xml,rewrite)).transpose()?;
+    for series in &mut chart.chart.series {
+        for formula in [&mut series.category_formula,&mut series.value_formula].into_iter().flatten() {if let Some(next)=rewrite(formula) {*formula=next;}}
+    }
+    validate_chart_kind(&chart.chart)?;
+    if let Some(retained)=&mut chart.retained {
+        let xml_changed=rewritten_xml.as_ref().is_some_and(|xml|original_xml.as_deref()!=Some(xml.as_str()));
+        if chart.chart!=original_model&&!xml_changed{return Err(fail("Could not reconcile imported chart references"));}
+        if let Some(xml)=rewritten_xml {retained.xml=xml;}
+        if chart.chart!=original_model||xml_changed {retained.model=chart.chart.clone();}
+    }
+    Ok(())
 }
 
 pub(crate) fn renamed_charts(charts:&[ChartObject],old_name:&str,new_name:&str)->Result<Vec<ChartObject>,Error> {
     let mut renamed=charts.to_vec();
     for chart in &mut renamed {
-        if let Some(retained)=&chart.retained && retained.model!=chart.chart {return Err(fail("Chart properties changed outside chart mutation APIs"));}
-        let original_model=chart.chart.clone();let original_xml=chart.retained.as_ref().map(|retained|retained.xml.clone());
-        let renamed_xml=original_xml.as_deref().map(|xml|renamed_chart_xml(xml,old_name,new_name)).transpose()?;
-        for series in &mut chart.chart.series {
-            if let Some(formula)=&mut series.category_formula && let Some(next)=renamed_sheet_formula(formula,old_name,new_name) {*formula=next;}
-            if let Some(formula)=&mut series.value_formula && let Some(next)=renamed_sheet_formula(formula,old_name,new_name) {*formula=next;}
-        }
-        validate_chart_kind(&chart.chart)?;
-        if let Some(retained)=&mut chart.retained {
-            let xml_changed=renamed_xml.as_ref().is_some_and(|xml|original_xml.as_deref()!=Some(xml.as_str()));
-            if chart.chart!=original_model&&!xml_changed{return Err(fail("Could not reconcile imported chart references during worksheet rename"));}
-            if let Some(xml)=renamed_xml {retained.xml=xml;}
-            if chart.chart!=original_model||xml_changed {retained.model=chart.chart.clone();}
-        }
+        rewrite_references(chart,&|formula|renamed_sheet_formula(formula,old_name,new_name))?;
         if chart.sheet.eq_ignore_ascii_case(old_name){chart.sheet=new_name.to_string();}
     }
     Ok(renamed)
@@ -1059,9 +1068,48 @@ impl Workbook {
     pub fn refresh_chart(&mut self, part: &str) -> Result<(), Error> {
         let index = self.charts.iter().position(|chart| chart.part == part)
             .ok_or_else(|| Error::Corrupt("Chart was not found".into()))?;
-        let original = self.charts[index].clone();
-        validate_chart_kind(&original.chart)?;
-        let mut updated = original;
+        self.charts[index] = self.refreshed_chart(index)?;
+        Ok(())
+    }
+
+    /// Every chart reads its cells again after they changed; one whose source
+    /// can't be read keeps what it shows. Whether any chart is different now.
+    pub fn refresh_charts(&mut self) -> bool {
+        let mut any = false;
+        for index in 0..self.charts.len() {
+            if self.charts.iter().filter(|c| c.part == self.charts[index].part).count() > 1 { continue; }
+            let Ok(next) = self.refreshed_chart(index) else { continue };
+            // An unchanged chart keeps its source XML too.
+            if next.chart != self.charts[index].chart { self.charts[index] = next; any = true; }
+        }
+        any
+    }
+
+    /// Rows/columns inserted or deleted on `sheet`: the charts on it move with
+    /// their cells, and every chart's source follows, whatever sheet it is on.
+    pub(crate) fn charts_shift(&mut self, sheet: &str, shift: Shift) {
+        let n = if shift.insert { shift.count } else { -shift.count };
+        for chart in &mut self.charts {
+            let on = chart.sheet == sheet;
+            if on && let Some(anchor) = &mut chart.anchor { crate::drawings::shift_anchor(anchor, shift.rows, shift.at, n); }
+            if on && let Some(range @ (r1, c1, ..)) = chart.range {
+                let head = if shift.rows { r1 } else { c1 };
+                chart.range = shift.range(range).filter(|(r1, c1, r2, c2)| r2 > r1 && c2 > c1);
+                // Without its row of names (or column of categories) the range
+                // would take data for them: the series' own references go on.
+                if !shift.insert && (shift.at..shift.at + shift.count).contains(&head) { chart.range = None; }
+                if chart.range.is_none() && chart.retained.is_none() { chart.retained = Some(RetainedChartXml { xml: chart.chart.to_xml(), model: chart.chart.clone() }); }
+            }
+            let _ = rewrite_references(chart, &|formula| {
+                let next = adjust_formula_references(formula, shift, &|name| name.map_or(on, |name| name.eq_ignore_ascii_case(sheet)));
+                (next != formula.trim().trim_start_matches('=')).then_some(next)
+            });
+        }
+    }
+
+    fn refreshed_chart(&self, index: usize) -> Result<ChartObject, Error> {
+        let mut updated = self.charts[index].clone();
+        validate_chart_kind(&updated.chart)?;
         if let Some(range) = updated.range {
             let sheet = self.sheet_names().iter().position(|name| name == &updated.sheet)
                 .ok_or_else(|| Error::Corrupt("Chart worksheet was deleted".into()))? as u32;
@@ -1079,15 +1127,14 @@ impl Workbook {
             updated.chart = chart;
             updated.retained = None;
         } else {
-            if self.charts.iter().filter(|chart| chart.part == part).count() > 1 {
+            if self.charts.iter().filter(|chart| chart.part == updated.part).count() > 1 {
                 return Err(Error::Corrupt("Chart part is shared by multiple owners; source refresh is disabled".into()));
             }
             let (chart, xml) = refresh_foreign_chart(self, &updated)?;
             updated.chart = chart.clone();
             updated.retained = Some(RetainedChartXml { xml, model: chart });
         }
-        self.charts[index] = updated;
-        Ok(())
+        Ok(updated)
     }
 
     /// Add a chart already populated with numeric series; returns its stable part path.
@@ -1166,6 +1213,84 @@ mod tests {
         let mut pkg=Package::read(&bytes).unwrap();
         pkg.put(&part,hand_authored_chart(horizontal,pie),Some(CHART_CT));
         (pkg.write(),part)
+    }
+
+    fn xlsx(wb:&Workbook)->Workbook {Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"again").unwrap()}
+    fn set(wb:&mut Workbook,cells:&[(i32,i32,&str)]) {for (r,c,v) in cells {wb.model.set_user_input(0,*r,*c,v).unwrap();}wb.model.evaluate();}
+
+    /// Own and imported charts read their cells again after an edit, also after a save and reopen.
+    #[test]
+    fn charts_follow_their_cells_after_reopening() {
+        let mut wb=Workbook::new("live");
+        set(&mut wb,&[(1,1,"月"),(1,2,"量"),(2,1,"一"),(2,2,"3"),(3,1,"二"),(3,2,"1")]);
+        let chart=wb.chart_from_range(0,(1,1,3,2),ChartKind::Column).unwrap();
+        wb.add_chart(0,chart,Some((1,1,3,2))).unwrap();
+        let mut back=xlsx(&wb);
+        let untouched=back.charts.clone();
+        assert!(!back.refresh_charts());assert_eq!(back.charts,untouched);
+        set(&mut back,&[(2,1,"二"),(2,2,"1"),(3,1,"一"),(3,2,"3")]);
+        assert!(back.refresh_charts());
+        assert_eq!((back.charts[0].chart.categories.clone(),back.charts[0].chart.series[0].values.clone()),(vec!["二".to_string(),"一".into()],vec![Some(1.),Some(3.)]));
+        assert_eq!(xlsx(&back).charts[0].chart,back.charts[0].chart);
+        // No numbers left: the chart keeps what it shows.
+        let kept=back.charts.clone();set(&mut back,&[(2,2,""),(3,2,"")]);
+        assert!(!back.refresh_charts());assert_eq!(back.charts,kept);
+
+        let (bytes,part)=foreign_fixture(false,false);
+        let mut wb=Workbook::open(&bytes,FileKind::Xlsx,"foreign").unwrap();
+        wb.refresh_charts();set(&mut wb,&[(2,2,"77"),(4,1,"Dec")]);
+        assert!(wb.refresh_charts());
+        let shown=|wb:&Workbook|{let c=&wb.charts.iter().find(|c|c.part==part).unwrap().chart;(c.series[0].values.clone(),c.categories.clone())};
+        assert_eq!(shown(&wb),(vec![Some(77.),Some(20.),Some(30.)],vec!["Jan".to_string(),"Feb".into(),"Dec".into()]));
+        let again=xlsx(&wb);assert_eq!(shown(&again),shown(&wb));
+        assert!(wb.charts[0].retained.as_ref().unwrap().xml.contains("markerSentinel"));
+    }
+
+    /// Rows and columns inserted and deleted: the source, the anchor and the file's references follow.
+    #[test]
+    fn charts_follow_inserted_and_deleted_rows_and_columns() {
+        let mut wb=Workbook::new("shift");
+        set(&mut wb,&[(1,1,"月"),(1,2,"量"),(1,3,"利"),(2,1,"一"),(2,2,"3"),(2,3,"5"),(3,1,"二"),(3,2,"1"),(3,3,"6")]);
+        let chart=wb.chart_from_range(0,(1,1,3,3),ChartKind::Column).unwrap();
+        wb.add_chart(0,chart,Some((1,1,3,3))).unwrap();
+        for reopen in [false,true] {
+            let mut wb=if reopen {xlsx(&wb)}else{xlsx(&wb).tap_unretained()};
+            let row=|wb:&Workbook|match wb.charts[0].anchor.unwrap() {ChartAnchor::OneCell{from,..}=>from.row,_=>panic!()};
+            let before=row(&wb);
+            wb.insert_rows_at(0,1,2).unwrap();
+            assert_eq!((wb.charts[0].range,row(&wb)),(Some((3,1,5,3)),before+2));
+            wb.model.insert_columns(0,1,1).unwrap();wb.x_adjust(0,false,1,1,true);
+            assert_eq!(wb.charts[0].range,Some((3,2,5,4)));
+            assert_eq!(wb.charts[0].chart.series[1].value_formula.as_deref(),Some("'Sheet1'!$D$4:$D$5"));
+            set(&mut wb,&[(4,3,"30")]);assert!(wb.refresh_charts());
+            let saved=xlsx(&wb);
+            assert_eq!((saved.charts[0].range,&saved.charts[0].chart),(wb.charts[0].range,&wb.charts[0].chart));
+            assert_eq!(saved.charts[0].chart.series[0].values,vec![Some(30.),Some(1.)]);
+            // A series goes with its column.
+            wb.model.delete_columns(0,3,1).unwrap();wb.x_adjust(0,false,3,1,false);wb.refresh_charts();
+            assert_eq!(wb.charts[0].chart.series.iter().map(|s|s.name.as_str()).collect::<Vec<_>>(),["利"]);
+            // Without the row of names the data doesn't become the names.
+            wb.delete_rows_at(0,3,1).unwrap();wb.refresh_charts();
+            assert_eq!((wb.charts[0].range,wb.charts[0].chart.series[0].name.as_str(),wb.charts[0].chart.series[0].values.clone()),(None,"利",vec![Some(5.),Some(6.)]));
+            set(&mut wb,&[(3,3,"55")]);assert!(wb.refresh_charts());
+            assert_eq!(xlsx(&wb).charts[0].chart.series[0].values,vec![Some(55.),Some(6.)]);
+        }
+        // An imported chart on another sheet: its references move, its own place doesn't.
+        let (bytes,_)=foreign_fixture(false,false);
+        let mut wb=Workbook::open(&bytes,FileKind::Xlsx,"foreign").unwrap();
+        let anchor=wb.charts[0].anchor;
+        wb.insert_rows_at(0,1,1).unwrap();
+        assert_eq!(wb.charts[0].anchor,anchor);
+        set(&mut wb,&[(3,2,"77")]);assert!(wb.refresh_charts());
+        let xml=wb.charts[0].retained.as_ref().unwrap().xml.replace("&apos;","'");
+        assert!(xml.contains("'O''Brien Data'!$B$3:$B$5")&&xml.contains("'O''Brien Data'!$B$2<")&&xml.contains("'O''Brien Data'!$A$3:$A$5"),"{xml}");
+        let again=xlsx(&wb);
+        assert_eq!(again.charts[0].chart,wb.charts[0].chart);assert_eq!(again.charts[0].chart.series[0].values[0],Some(77.));
+    }
+
+    impl Workbook {
+        /// As if the charts had just been made here.
+        fn tap_unretained(mut self)->Self {for c in &mut self.charts {c.retained=None;}self}
     }
 
     /// An imported scatter chart: each series' X values survive a new title,

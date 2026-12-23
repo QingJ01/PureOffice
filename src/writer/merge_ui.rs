@@ -131,7 +131,8 @@ impl WriterView {
     pub(super) fn write_and_open(&mut self, path: PathBuf, bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(e) = std::fs::write(&path, bytes) { self.toast(&crate::localized_format!("无法保存：{}", "Could not save: {}", e)); cx.notify(); return; }
         if let Some(Some(office)) = window.root::<crate::office::OfficeWindow>() {
-            office.update(cx, |o, cx| o.open_path(path, window, cx));
+            // The shell looks at every tab, this one included: only once this update is over.
+            window.defer(cx, move |window, cx| office.update(cx, |o, cx| o.open_path(path, window, cx)));
         } else {
             self.toast(&crate::localized_format!("已保存到 {}", "Saved to {}", path.display()));
             cx.notify();
@@ -149,6 +150,43 @@ mod tests {
     fn merge_source_fields_preview_and_new_document(cx: &mut TestAppContext) {
         let v = cx.add_window(|window, cx| WriterView::build(Document { blocks: vec![Block::text("您好，")], ..Default::default() }, None, Default::default(), window, cx));
         v.update(cx, run).unwrap();
+    }
+
+    /// The shell asks every tab for its path when it opens a file: 合并到新文档 and
+    /// 比较文档 save from inside a tab, which is being updated at that moment.
+    #[gpui::test]
+    fn a_generated_document_opens_in_the_shell_it_was_made_in(cx: &mut TestAppContext) {
+        let _settings = crate::settings::test_preferences_guard();
+        let dir = std::env::temp_dir().join(format!("pureoffice-merge-open-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (csv, original) = (dir.join("名单.csv"), dir.join("原文.docx"));
+        std::fs::write(&csv, "姓名\n张三\n李四\n").unwrap();
+        std::fs::write(&original, pureoffice_core::docx::export(&Document { blocks: vec![Block::text("您好")], ..Default::default() }, &Default::default()).bytes).unwrap();
+        let (office, cx) = cx.add_window_view(crate::office::OfficeWindow::new);
+        cx.update(|window, app| { office.update(app, |o, cx| o.new_doc(window, cx)); window.draw(app).clear(); });
+        let writer = cx.update(|_, app| office.read(app).active_writer_for_test());
+        let (merged, compared) = (dir.join("合并.docx"), dir.join("比较.docx"));
+        writer.update_in(cx, |v, window, cx| {
+            v.use_merge_source(&csv, cx);
+            v.insert_merge_field("姓名", cx);
+            v.write_merged(merged.clone(), window, cx);
+        });
+        let shown = |office: &gpui::Entity<crate::office::OfficeWindow>, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, app| { window.draw(app).clear(); let v = office.read(app).active_writer_for_test(); let v = v.read(app); (v.path.clone(), v.core.doc.blocks.iter().map(|b| b.text.text.clone()).filter(|t| !t.is_empty()).collect::<Vec<_>>()) })
+        };
+        assert_eq!(shown(&office, cx), (Some(merged), vec!["张三".to_string(), "李四".into()]));
+        // From the merged document, which has no fields left.
+        let result = cx.update(|_, app| office.read(app).active_writer_for_test());
+        result.update_in(cx, |v, window, cx| { let r = v.compare_with(&original).unwrap(); v.save_comparison(&r, compared.clone(), window, cx); });
+        assert_eq!(shown(&office, cx).0, Some(compared));
+        // And from the main document, whose field is new against the original.
+        let compared = dir.join("比较域.docx");
+        writer.update_in(cx, |v, window, cx| { let r = v.compare_with(&original).unwrap(); v.save_comparison(&r, compared.clone(), window, cx); });
+        assert_eq!(shown(&office, cx).0, Some(compared));
+        let result = cx.update(|_, app| office.read(app).active_writer_for_test());
+        result.read_with(cx, |v, _| assert!(v.core.doc.blocks.iter().flat_map(|b| b.text.spans()).any(|(_, m)| m.field().is_some() && m.tracked.is_some())));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn run(v: &mut WriterView, window: &mut Window, cx: &mut Context<WriterView>) {

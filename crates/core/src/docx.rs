@@ -44,7 +44,8 @@ pub struct Options<'a> {
     pub sub_pages: &'a [String],
     /// Page setup; None exports stock A4 like the reference build.
     pub page: Option<&'a PageSetup>,
-    /// Write a real TOC field (目录) before the body.
+    /// Write a real TOC field (目录) before the body, unless the document
+    /// has a 目录 of its own.
     pub toc: bool,
 }
 
@@ -149,7 +150,6 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         nums: vec![],
         next_num: 100,
         parts: vec![],
-        bookmarks: 0,
         missing: 0,
         warnings: vec![],
         heading_orders: crate::editor::core::heading_orders(&doc.blocks),
@@ -169,6 +169,7 @@ fn export_inner(doc: &Document, opts: &Options, source: Option<&pureoffice_opc::
         user_bookmarks: Default::default(),
         table_styles: vec![],
         index_lines: crate::index::build(crate::index::entries(doc).into_iter().map(|(e, ..)| (e, 0))),
+        toc_heads: vec![],
         custom_styles: doc.styles.iter().filter(|s| crate::editor::styles::builtin_level(&s.id).is_none()).map(|s| (s.id.clone(), crate::editor::styles::heading_level(&doc.styles, &s.id))).collect(),
         styles: &doc.styles,
         style_bi: (false, false),
@@ -249,6 +250,9 @@ struct DocxWriter<'a> {
     table_styles: Vec<&'static str>,
     /// The 索引 an `INDEX` field caches (no page numbers: Word fills them).
     index_lines: Vec<crate::index::IndexLine>,
+    /// The headings written so far (level, text), what a `TOC` field caches;
+    /// the Nth has the bookmark `_Toc00000N`.
+    toc_heads: Vec<(u8, String)>,
     opts: &'a Options<'a>,
     page: &'a PageSetup,
     /// document.xml.rels entries: (rId, type suffix, target, external).
@@ -258,8 +262,6 @@ struct DocxWriter<'a> {
     parts: Vec<(String, &'static str, String)>,
     nums: Vec<Num>,
     next_num: u32,
-    /// How many _TocNNNNNN bookmarks have been issued (= heading count so far).
-    bookmarks: u32,
     missing: usize,
     warnings: Vec<String>,
     heading_orders: rustc_hash::FxHashMap<BlockId, String>,
@@ -534,8 +536,10 @@ impl DocxWriter<'_> {
         }
         out.push_str("<w:body>");
         // A TOC field over zero headings renders as an empty 目录 in Word.
-        if self.opts.toc && has_heading(&doc.blocks) {
-            out.push_str(&self.toc(doc));
+        let mut own = false;
+        doc.for_each_block(|b| own |= crate::toc::is_toc(b));
+        if self.opts.toc && !own && has_heading(&doc.blocks) {
+            out.push_str(&toc_mark(3, true));
         }
         let title = doc.title.text.trim();
         if !title.is_empty() {
@@ -549,6 +553,12 @@ impl DocxWriter<'_> {
         out.push_str(&sect_children(self.page));
         out.push_str("</w:sectPr>");
         out.push_str("</w:body></w:document>");
+        // 目录 fields cache the headings, all known by now.
+        while let Some(at) = out.find(TOC_MARK) {
+            let arg = at + TOC_MARK.len();
+            let toc = self.toc(out[arg..arg + 1].parse().unwrap_or(3), &out[arg + 1..arg + 2] == "1");
+            out.replace_range(at..arg + 4, &toc);
+        }
         out
     }
 
@@ -724,6 +734,8 @@ impl DocxWriter<'_> {
         let last_bm: Vec<(String, usize)> = t.spans().enumerate().flat_map(|(i, (_, m))| bm(m).into_iter().map(move |n| (n, i))).fold(vec![], |mut acc, (n, i)| { match acc.iter_mut().find(|(a, _)| *a == n) { Some(e) => e.1 = i, None => acc.push((n, i)) } acc });
         let mut open_bm: Vec<(String, usize)> = vec![];
         let mut field: Option<(&str, Option<u32>)> = None;
+        // What closes the open 域, and the 索引项 that wait for it: fields don't nest here.
+        let (mut field_end, mut after_field) = (String::new(), String::new());
         // 索引项: an XE field right after the marked text.
         let xe: Vec<(bool, Option<String>)> = t.spans().map(|(r, m)| (!r.is_empty(), m.ext.as_deref().and_then(|e| e.index.clone()))).collect();
         for (i, (range, marks)) in t.spans().enumerate() {
@@ -739,8 +751,21 @@ impl DocxWriter<'_> {
             }
             let code = marks.field();
             if code != field {
-                if field.is_some() { out.push_str(FIELD_END); }
-                if let Some((c, _)) = code { write!(out, "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> {} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>", xml(c)).unwrap(); }
+                out.push_str(&std::mem::take(&mut field_end));
+                out.push_str(&std::mem::take(&mut after_field));
+                if let Some((c, _)) = code {
+                    // 修订: a field inserted or deleted whole takes its code along
+                    // (as Word writes it); else only the result's changed runs.
+                    let mut result = t.spans().skip(i).filter(|(r, _)| !r.is_empty()).map(|(_, m)| m).take_while(|m| m.field() == code);
+                    let track = marks.tracked.as_ref().filter(|a| result.all(|m| m.inline.is_none() && m.tracked.as_ref().is_some_and(|b| b.kind == a.kind)));
+                    let (open, close, instr) = match track {
+                        Some(t) if t.kind == crate::model::TrackKind::Ins => (format!("<w:ins{}>", revision_attrs(t)), "</w:ins>", "w:instrText"),
+                        Some(t) => (format!("<w:del{}>", revision_attrs(t)), "</w:del>", "w:delInstrText"),
+                        None => (String::new(), "", "w:instrText"),
+                    };
+                    write!(out, "{open}<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><{instr} xml:space=\"preserve\"> {} </{instr}></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>{close}", xml(c)).unwrap();
+                    field_end = format!("{open}<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>{close}");
+                }
                 field = code;
             }
             let wid = marks.comment.as_ref().and_then(|id| self.comment_ids.get(id)).copied();
@@ -760,50 +785,38 @@ impl DocxWriter<'_> {
                     format!("{base}{props}</w:rPr>")
                 } else { run_props_in(marks, self.style_bi) };
                 // 修订 (task-30): wrap the run set in w:ins/w:del.
-                let tracked = marks.tracked.as_ref().map(|t| {
-                    let mut a = String::new();
-                    if !t.id.is_empty() {
-                        write!(a, " w:id=\"{}\"", xml_attr(&t.id)).unwrap();
-                    }
-                    if !t.author.is_empty() {
-                        write!(a, " w:author=\"{}\"", xml_attr(&t.author)).unwrap();
-                    }
-                    if !t.date.is_empty() {
-                        write!(a, " w:date=\"{}\"", xml_attr(&iso_date(&t.date).unwrap_or_else(|| t.date.clone()))).unwrap();
-                    }
-                    (t.kind, a)
-                });
+                let tracked = marks.tracked.as_ref().map(|t| (t.kind, revision_attrs(t)));
                 // 拼音指南 (w:ruby) / 带圈字符 (EQ \o\ac) in place of the plain run.
-                let body = east_asian_runs(&rpr, seg, marks).unwrap_or_else(|| run_text(&rpr, seg));
-                match (marks.link.as_ref().filter(|u| crate::paste::link_ok(u)), tracked) {
-                    (Some(url), _) => {
+                // (带圈 is a field too, which a tracked 域 can't hold.)
+                let ringed = field.is_some() && tracked.is_some() && marks.ext.as_deref().is_some_and(|e| e.enclose.is_some());
+                let special = east_asian_runs(&rpr, seg, marks).filter(|_| !ringed);
+                let body = match tracked {
+                    Some((crate::model::TrackKind::Del, a)) => {
+                        // Deleted, its text and code have names of their own.
+                        let gone = |s: String| ["t", "instrText"].iter().fold(s, |s, el| { let del = if *el == "t" { "delText" } else { "delInstrText" }; s.replace(&format!("<w:{el} "), &format!("<w:{del} ")).replace(&format!("</w:{el}>"), &format!("</w:{del}>")) });
+                        format!("<w:del{a}>{}</w:del>", special.map(gone).unwrap_or_else(|| run_text_el(&rpr, seg, "w:delText")))
+                    }
+                    Some((crate::model::TrackKind::Ins, a)) => format!("<w:ins{a}>{}</w:ins>", special.unwrap_or_else(|| run_text(&rpr, seg))),
+                    None => special.unwrap_or_else(|| run_text(&rpr, seg)),
+                };
+                match marks.link.as_ref().filter(|u| crate::paste::link_ok(u)) {
+                    Some(url) => {
                         let rid = self.rel("hyperlink", url.clone(), true);
-                        write!(out, "<w:hyperlink r:id=\"{rid}\" w:history=\"1\">").unwrap();
-                        out.push_str(&body);
-                        out.push_str("</w:hyperlink>");
+                        write!(out, "<w:hyperlink r:id=\"{rid}\" w:history=\"1\">{body}</w:hyperlink>").unwrap();
                     }
-                    (None, Some((crate::model::TrackKind::Ins, a))) => {
-                        write!(out, "<w:ins{a}>").unwrap();
-                        out.push_str(&body);
-                        out.push_str("</w:ins>");
-                    }
-                    (None, Some((crate::model::TrackKind::Del, a))) => {
-                        write!(out, "<w:del{a}>").unwrap();
-                        out.push_str(&run_text_el(&rpr, seg, "w:delText"));
-                        out.push_str("</w:del>");
-                    }
-                    (None, None) => out.push_str(&body),
+                    None => out.push_str(&body),
                 }
             }
             if let Some(id) = wid {
                 write!(out, "<w:commentRangeEnd w:id=\"{id}\"/><w:r><w:rPr><w:rStyle w:val=\"CommentReference\"/></w:rPr><w:commentReference w:id=\"{id}\"/></w:r>").unwrap();
             }
             if let Some(e) = &xe[i].1 && xe[i + 1..].iter().find(|(seen, _)| *seen).is_none_or(|(_, n)| n.as_ref() != Some(e)) {
-                write!(out, "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> {} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>", xml(&crate::index::xe_instr(e))).unwrap();
+                write!(if field.is_some() { &mut after_field } else { &mut out }, "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> {} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>", xml(&crate::index::xe_instr(e))).unwrap();
             }
             open_bm.retain(|(n, id)| { let done = last_bm.iter().any(|(m, l)| m == n && *l == i); if done { write!(out, "<w:bookmarkEnd w:id=\"{id}\"/>").unwrap(); } !done });
         }
-        if field.is_some() { out.push_str(FIELD_END); }
+        out.push_str(&field_end);
+        out.push_str(&after_field);
         for (_, id) in open_bm { write!(out, "<w:bookmarkEnd w:id=\"{id}\"/>").unwrap(); }
         if let Some(art)=art { for raw in &art.opaque_empty_effect_runs { write!(out,"<w:r>{raw}</w:r>").unwrap(); } }
         out
@@ -982,14 +995,19 @@ impl DocxWriter<'_> {
                         continue;
                     }
                     let ppr = self.ppr(b, None, depth, None);
-                    out.push_str(&self.para(&b.text, &ppr, None));
+                    let mut p = self.para(&b.text, &ppr, None);
+                    // 独立成行: Word places it by `m:jc`, not `w:jc`.
+                    if b.is_display_equation() && p.matches("<m:oMath>").count() == 1 {
+                        p = p.replace("<m:oMath>", &format!("<m:oMathPara><m:oMathParaPr><m:jc m:val=\"{}\"/></m:oMathParaPr><m:oMath>", if b.align == Align::Right { "right" } else { "center" })).replace("</m:oMath>", "</m:oMath></m:oMathPara>");
+                    }
+                    out.push_str(&p);
                     out.push_str(&self.blocks(&b.children, depth));
                 }
                 BlockKind::Heading { level, .. } => {
                     seq = None;
                     let level = (*level).clamp(1, 9);
-                    self.bookmarks += 1;
-                    let bookmark = self.bookmarks;
+                    self.toc_heads.push((level, b.text.plain_text()));
+                    let bookmark = self.toc_heads.len() as u32;
                     let mut text = b.text.clone();
                     if let Some(order) = self.heading_orders.get(&b.id) {
                         let first = text.spans().next().map(|(_, m)| m.clone()).unwrap_or_default();
@@ -1098,6 +1116,10 @@ impl DocxWriter<'_> {
                 BlockKind::Raw { tag, xml: raw } if tag == crate::index::TAG => {
                     seq = None;
                     out.push_str(&self.index_field(crate::index::columns(raw)));
+                }
+                BlockKind::Raw { tag, xml: raw } if tag == crate::toc::TAG => {
+                    seq = None;
+                    out.push_str(&toc_mark(crate::toc::levels(raw), false));
                 }
                 BlockKind::Raw { tag, xml } => {
                     seq = None;
@@ -1501,29 +1523,25 @@ impl DocxWriter<'_> {
     /// `TOC \o "1-3" \h \z \u` inside a sdt, with cached PAGEREF entries so
     /// the .docx already shows a 目录 before Word regenerates it (F9).
     /// Bookmarks are `_Toc00000N` for the Nth heading, matching `para`.
-    fn toc(&mut self, doc: &Document) -> String {
-        let mut heads: Vec<(u8, String)> = vec![];
-        doc.for_each_block(|b| {
-            if let BlockKind::Heading { level, .. } = &b.kind {
-                heads.push((*level, b.text.plain_text()));
-            }
-        });
+    fn toc(&self, levels: u8, title: bool) -> String {
+        let instr = xml(&crate::toc::instr(levels));
+        let heads: Vec<(usize, &(u8, String))> = self.toc_heads.iter().enumerate().filter(|(_, (level, _))| *level <= levels).collect();
         let mut s = String::from("<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val=\"Table of Contents\"/><w:docPartUnique/></w:docPartObj></w:sdtPr><w:sdtContent>");
-        s.push_str("<w:p><w:pPr><w:pStyle w:val=\"TOCHeading\"/><w:jc w:val=\"center\"/></w:pPr><w:r><w:t>目录</w:t></w:r></w:p>");
+        if title { s.push_str("<w:p><w:pPr><w:pStyle w:val=\"TOCHeading\"/><w:jc w:val=\"center\"/></w:pPr><w:r><w:t>目录</w:t></w:r></w:p>"); }
         let n = heads.len();
-        for (i, (level, title)) in heads.into_iter().enumerate() {
-            let style = format!("TOC{}", level.clamp(1, 3));
-            let bid = i as u32 + 1;
+        for (i, (at, (level, title))) in heads.into_iter().enumerate() {
+            let style = format!("TOC{}", level.clamp(&1, &9));
+            let bid = at + 1;
             s.push_str("<w:p><w:pPr>");
             write!(s, "<w:pStyle w:val=\"{style}\"/><w:tabs><w:tab w:val=\"right\" w:leader=\"dot\" w:pos=\"8306\"/></w:tabs>").unwrap();
             s.push_str("</w:pPr>");
             if i == 0 {
                 s.push_str("<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>");
-                s.push_str("<w:r><w:instrText xml:space=\"preserve\"> TOC \\o \"1-3\" \\h \\z \\u </w:instrText></w:r>");
+                write!(s, "<w:r><w:instrText xml:space=\"preserve\"> {instr} </w:instrText></w:r>").unwrap();
                 s.push_str("<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>");
             }
             write!(s, "<w:hyperlink w:anchor=\"_Toc{bid:06}\" w:history=\"1\">").unwrap();
-            write!(s, "<w:r><w:t xml:space=\"preserve\">{}</w:t></w:r>", xml(&title)).unwrap();
+            write!(s, "<w:r><w:t xml:space=\"preserve\">{}</w:t></w:r>", xml(title)).unwrap();
             s.push_str("<w:r><w:tab/></w:r>");
             s.push_str("<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>");
             write!(s, "<w:r><w:instrText xml:space=\"preserve\"> PAGEREF _Toc{bid:06} \\h </w:instrText></w:r>").unwrap();
@@ -1535,7 +1553,7 @@ impl DocxWriter<'_> {
             s.push_str("</w:p>");
         }
         if n == 0 {
-            s.push_str("<w:p><w:pPr><w:pStyle w:val=\"TOC1\"/></w:pPr><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> TOC \\o \"1-3\" \\h \\z \\u </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>右键更新目录</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>");
+            write!(s, "<w:p><w:pPr><w:pStyle w:val=\"TOC1\"/></w:pPr><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> {instr} </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>右键更新目录</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>").unwrap();
         }
         s.push_str("</w:sdtContent></w:sdt>");
         s
@@ -1938,6 +1956,10 @@ fn jpeg_size(b: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Where a 目录 goes until the headings are written (text can't hold a raw `<`).
+const TOC_MARK: &str = "<pureoffice-toc ";
+fn toc_mark(levels: u8, title: bool) -> String { format!("{TOC_MARK}{}{}/>", levels.clamp(1, 9), title as u8) }
+
 /// Any heading anywhere (containers nest them; used to decide TOC emission).
 fn has_heading(blocks: &[Block]) -> bool {
     blocks.iter().any(|b| matches!(b.kind, BlockKind::Heading { .. }) || has_heading(&b.children))
@@ -2118,8 +2140,6 @@ const THEME: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"
     <a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>\
     </a:themeElements><a:objectDefaults/><a:extraClrSchemeLst/></a:theme>";
 
-const FIELD_END: &str = "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>";
-
 /// styles.xml: the built-in set, 正文 and 标题 1–3 as the document modified
 /// them, plus its custom 样式.
 fn styles_xml(styles: &[crate::model::StyleDef], tables: &[&str]) -> String {
@@ -2229,6 +2249,12 @@ const STYLES: &str = r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="39"/><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:ind w:left="0"/></w:pPr></w:style>
 <w:style w:type="paragraph" w:styleId="TOC2"><w:name w:val="toc 2"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="39"/><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:ind w:left="420"/></w:pPr></w:style>
 <w:style w:type="paragraph" w:styleId="TOC3"><w:name w:val="toc 3"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="39"/><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:ind w:left="840"/></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="TOC4"><w:name w:val="toc 4"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="39"/><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:ind w:left="1260"/></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="TOC5"><w:name w:val="toc 5"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="39"/><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:ind w:left="1680"/></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="TOC6"><w:name w:val="toc 6"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="39"/><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:ind w:left="2100"/></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="TOC7"><w:name w:val="toc 7"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="39"/><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:ind w:left="2520"/></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="TOC8"><w:name w:val="toc 8"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="39"/><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:ind w:left="2940"/></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="TOC9"><w:name w:val="toc 9"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="39"/><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:ind w:left="3360"/></w:pPr></w:style>
 <w:style w:type="paragraph" w:styleId="Header"><w:name w:val="header"/><w:basedOn w:val="Normal"/><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="auto"/></w:pBdr><w:tabs><w:tab w:val="center" w:pos="4153"/><w:tab w:val="right" w:pos="8306"/></w:tabs><w:snapToGrid w:val="0"/><w:jc w:val="center"/></w:pPr><w:rPr><w:sz w:val="18"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="Footer"><w:name w:val="footer"/><w:basedOn w:val="Normal"/><w:pPr><w:tabs><w:tab w:val="center" w:pos="4153"/><w:tab w:val="right" w:pos="8306"/></w:tabs><w:snapToGrid w:val="0"/><w:jc w:val="left"/></w:pPr><w:rPr><w:sz w:val="18"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:rPr><w:rFonts w:ascii="Arial" w:eastAsia="黑体"/><w:sz w:val="20"/></w:rPr></w:style>
@@ -2791,7 +2817,7 @@ pub(crate) mod tests {
         page.header.text = "页眉文字".into();
         page.header.page_number = true;
         page.title_page = true;
-        let bytes = export(&fixture_doc(), &Options { sub_pages: &["子页A".into()], page: Some(&page), toc: true, ..Default::default() }).bytes;
+        let bytes = export(&fixture_doc(), &Options { sub_pages: &["子页A".into()], page: Some(&page), ..Default::default() }).bytes;
         let out = import(&bytes, &ImportOptions::default()).unwrap();
         let (doc, page) = (&out.doc, &out.page);
         assert_eq!(doc.title.text, "导出测试");
@@ -4001,6 +4027,93 @@ pub(crate) mod tests {
         assert!(matches!(kids[0].kind, BlockKind::Bullet));
         assert_eq!(kids[1].children.len(), 1, "三级 nested");
         assert_eq!(kids[1].children[0].text.text, "三级");
+    }
+
+    /// 独立成行 is Word's `m:oMathPara`, an equation in the line a bare `m:oMath`.
+    #[test]
+    fn display_equations_round_trip_as_omath_para() {
+        let eq = |align| { let mut b = Block::new(BlockKind::Text, RichText::default()); b.text.push("\u{fffc}", Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation("\\frac{1}{2}+x^2".into()))), ..Default::default() }); b.align = align; b };
+        let mut inline = Block::text("式 ");
+        inline.text.append(&eq(Align::Left).text);
+        inline.align = Align::Center;
+        let doc = Document { blocks: vec![eq(Align::Center), inline, eq(Align::Right), eq(Align::Left)], ..Default::default() };
+        let mut bytes = export(&doc, &Options::default()).bytes;
+        for _ in 0..2 {
+            let body = unzip(&bytes)["word/document.xml"].clone();
+            assert_eq!((body.matches("<m:oMathPara>").count(), body.matches("</m:oMath></m:oMathPara></w:p>").count(), body.matches("<m:oMath>").count()), (2, 2, 4), "{body}");
+            let back = import(&bytes, &ImportOptions::default()).unwrap().doc;
+            assert_eq!(back.blocks.iter().map(|b| (b.align, b.is_display_equation(), b.text.text.clone())).collect::<Vec<_>>(), doc.blocks.iter().map(|b| (b.align, b.is_display_equation(), b.text.text.clone())).collect::<Vec<_>>());
+            bytes = export(&back, &Options::default()).bytes;
+        }
+        // Word leaves `m:jc` out for one in the middle.
+        let word = |ppr: &str| { let xml = format!(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p><m:oMathPara>{ppr}<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></m:oMathPara></w:p></w:body></w:document>"#); import(&mk_docx(&[("word/document.xml", &xml)]), &ImportOptions::default()).unwrap().doc.blocks[0].align };
+        assert_eq!((word(""), word(r#"<m:oMathParaPr><m:jc m:val="left"/></m:oMathParaPr>"#)), (Align::Center, Align::Left));
+    }
+
+    /// A 目录 keeps its place, levels and title; only its levels are cached.
+    #[test]
+    fn toc_block_round_trips_in_place() {
+        let head = |level, t: &str| Block::new(BlockKind::Heading { level, seq_auto: false }, RichText::plain(t));
+        let doc = Document { blocks: vec![Block::text("封面"), crate::toc::block(2), head(1, "一 <a>"), head(3, "细"), head(2, "二"), Block::text("正文")], ..Default::default() };
+        let mut bytes = export(&doc, &Options { toc: true, ..Default::default() });
+        for _ in 0..3 {
+            assert!(bytes.warnings.is_empty(), "{:?}", bytes.warnings);
+            let body = unzip(&bytes.bytes)["word/document.xml"].clone();
+            assert_eq!(body.matches("docPartGallery").count(), 1);
+            assert!(body.contains("TOC \\o \"1-2\"") && body.contains(">一 &lt;a&gt;<") && !body.contains("TOCHeading"), "{body}");
+            for (n, listed) in [(1, true), (2, false), (3, true)] {
+                assert!(body.contains(&format!("w:name=\"_Toc{n:06}\"")));
+                assert_eq!(body.contains(&format!("PAGEREF _Toc{n:06} ")), listed, "{n}");
+            }
+            let back = import(&bytes.bytes, &ImportOptions::default()).unwrap();
+            assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+            let shape = |d: &Document| d.blocks.iter().map(|b| (b.kind.clone(), b.text.plain_text())).collect::<Vec<_>>();
+            assert_eq!(shape(&back.doc), shape(&doc));
+            bytes = export(&back.doc, &Options::default());
+        }
+        // Without headings it stays too.
+        let empty = Document { blocks: vec![crate::toc::block(3), Block::text("正文")], ..Default::default() };
+        let back = import(&export(&empty, &Options::default()).bytes, &ImportOptions::default()).unwrap().doc;
+        assert_eq!(back.blocks.len(), 2);
+        assert!(crate::toc::is_toc(&back.blocks[0]));
+    }
+
+    /// The ways a 目录 is written in other files: with a title in its control,
+    /// bare across paragraphs, in one field, as styled lines.
+    #[test]
+    fn toc_fields_of_other_writers_become_one_block() {
+        let fld = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
+        let run = |t: &str| format!("<w:r><w:t>{t}</w:t></w:r>");
+        let line = |inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr>{inner}</w:p>"#);
+        let field = format!("{}<w:r><w:instrText> TOC \\o &quot;1-4&quot; \\h </w:instrText></w:r>{}", fld("begin"), fld("separate"));
+        let page = format!("{}<w:r><w:instrText> PAGEREF _Toc1 \\h </w:instrText></w:r>{}{}{}", fld("begin"), fld("separate"), run("1"), fld("end"));
+        let lines = format!("{}{}", line(&format!("{field}{}{page}", run("甲"))), line(&format!("{}{page}", run("乙"))));
+        let closing = format!("<w:p>{}</w:p>", fld("end"));
+        let title = r#"<w:p><w:pPr><w:pStyle w:val="TOCHeading"/><w:jc w:val="center"/></w:pPr><w:r><w:t>目　录</w:t></w:r></w:p>"#;
+        let sdt = |inner: &str| format!(r#"<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr><w:sdtContent>{inner}</w:sdtContent></w:sdt>"#);
+        let simple = format!(r#"<w:p>{}<w:fldSimple w:instr=" TOC \o &quot;1-4&quot; ">{}</w:fldSimple></w:p>"#, run("前"), run("甲"));
+        for (body, title, levels) in [
+            (sdt(&format!("{title}{lines}{closing}")), Some("目　录"), 4),
+            (format!("{title}{lines}{closing}"), Some("目　录"), 4),
+            (simple, Some("前"), 4),
+            (format!("{}{}", line(&run("甲\t1")), line(&run("乙\t2"))), None, 3),
+        ] {
+            let xml = format!(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>甲</w:t></w:r></w:p></w:body></w:document>"#);
+            let out = import(&mk_docx(&[("word/document.xml", &xml)]), &ImportOptions::default()).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            let blocks = &out.doc.blocks;
+            let at = title.is_some() as usize;
+            assert_eq!(blocks.len(), at + 2, "{blocks:?}");
+            if let Some(t) = title { assert!(blocks[0].kind == BlockKind::Text && blocks[0].text.text == t); }
+            assert_eq!(blocks[at].kind, crate::toc::block(levels).kind);
+            assert_eq!(blocks[at + 1].text.text, "甲");
+        }
+        // 图表目录 stays the text it is; a 目录 the body can't hold is said to be lost.
+        let figures = format!("<w:p>{}<w:r><w:instrText> TOC \\h \\c &quot;图&quot; </w:instrText></w:r>{}{}{}</w:p>", fld("begin"), fld("separate"), run("图 1"), fld("end"));
+        let doc = |body: &str| import(&mk_docx(&[("word/document.xml", &format!(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#))]), &ImportOptions::default()).unwrap();
+        assert_eq!(doc(&figures).doc.blocks[0].text.text, "图 1");
+        let cell = format!("<w:tbl><w:tblGrid><w:gridCol w:w=\"2000\"/><w:gridCol w:w=\"2000\"/></w:tblGrid><w:tr><w:tc>{}<w:p/></w:tc><w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr></w:tbl>", sdt(&lines));
+        assert!(doc(&cell).warnings.iter().any(|w| w.contains("目录字段未导入")));
     }
 
     #[test]

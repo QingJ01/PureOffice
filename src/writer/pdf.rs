@@ -361,7 +361,7 @@ fn spans_for(rt: &RichText, spec: &TextSpec) -> Vec<Span> {
             let mut family = if spec.mono || m.code { editor_theme::mono_font().to_string() } else { m.font.clone().unwrap_or_else(||spec.font.map(str::to_string).unwrap_or_else(doc_font)) };
             if !spec.mono && !m.code {
                 if rt.text[a..b].chars().all(is_quote) {
-                    family = "Helvetica Neue".to_string();
+                    family = theme::NUMERAL_FONT.to_string();
                 } else if rt.text[a..b].chars().all(is_cjk_punct) {
                     family = CJK_PUNCT_FONT.to_string();
                 }
@@ -565,10 +565,14 @@ fn paint_atomic(out: &mut PagePaint,(toc,index): (&[TocEntry],&[pureoffice_core:
         }
         BlockKind::Image { src, caption, crop, .. } => {
             if let Some(bytes) = image_bytes(src) {
-                let h = caption.as_ref().map_or(placed.h, |_| placed.h - 14.);
-                out.items.push(Item::Image { bytes, x, y, w, h, crop: super::images::pdf_crop_insets(*crop) });
-                if let Some(cap) = caption {
-                    out.items.push(Item::Text { x, y: y + placed.h - 14., w, align: PdfAlign::Center, line: 0., spans: vec![Span { text: cap.clone(), font: doc_font(), size: 11., bold: false, italic: false, color: rgba(Theme::text_caption()), bg: None, underline: false, strike: false }] });
+                let cap = caption.as_ref().filter(|c| !c.is_empty());
+                let (dx, dw, dh) = super::images::frame(block, w, placed.h - if cap.is_some() { super::images::CAPTION_H } else { 0. });
+                out.items.push(Item::Picture { bytes, x: x + dx, y, w: dw, h: dh, crop: super::images::pdf_crop_insets(*crop) });
+                if let Some(cap) = cap {
+                    // Under the picture's middle, with the room the column leaves there.
+                    let mid = dx + dw / 2.;
+                    let half = mid.min(w - mid);
+                    out.items.push(Item::Text { x: x + mid - half, y: y + placed.h - 14., w: half * 2., align: PdfAlign::Center, line: 0., spans: vec![Span { text: cap.clone(), font: doc_font(), size: 11., bold: false, italic: false, color: rgba(Theme::text_caption()), bg: None, underline: false, strike: false }] });
                 }
             } else {
                 // Same placeholder the screen draws: bordered box + 图片/caption.
@@ -592,13 +596,14 @@ fn paint_atomic(out: &mut PagePaint,(toc,index): (&[TocEntry],&[pureoffice_core:
                 }
             }
         }
-        BlockKind::Raw { tag, .. } if tag == "toc" => {
+        BlockKind::Raw { tag, xml } if tag == pureoffice_core::toc::TAG => {
             // The on-screen 目录: indented entries with right page numbers.
             let mut ty = y + 4.;
-            if toc.is_empty() {
+            let entries = super::toc_entries(toc, pureoffice_core::toc::levels(xml));
+            if entries.is_empty() {
                 out.items.push(Item::Text { x, y: ty, w, align: PdfAlign::Left, line: 20., spans: vec![Span { text: crate::settings::text("目录（无标题）").to_string(), font: doc_font(), size: 11., bold: false, italic: false, color: rgba(Theme::text_caption()), bg: None, underline: false, strike: false }] });
             }
-            for entry in toc {
+            for entry in placed.lines.iter().filter_map(|l| entries.get(l.start)) {
                 let ex = x + (entry.level.saturating_sub(1)) as f32 * 16.;
                 out.items.push(Item::Text { x: ex, y: ty, w, align: PdfAlign::Left, line: 22., spans: vec![Span { text: entry.text.clone(), font: doc_font(), size: if entry.level == 1 { 12. } else { 11. }, bold: false, italic: false, color: rgba(Theme::text()), bg: None, underline: false, strike: false }] });
                 out.items.push(Item::Text { x, y: ty, w: w - 4., align: PdfAlign::Right, line: 22., spans: vec![Span { text: entry.page.to_string(), font: doc_font(), size: 11., bold: false, italic: false, color: rgba(Theme::text_caption()), bg: None, underline: false, strike: false }] });
@@ -866,6 +871,37 @@ mod tests {
         assert!(differing_pixels(&rendered.rgba, &without.rgba) > 100, "PDF raster is unchanged after removing H/F image items");
     }
 
+    /// A picture is exported where the page shows it: its alignment, its own
+    /// size (enlarged ones too) and the caption under it.
+    #[test]
+    fn pictures_keep_their_alignment_and_size_in_the_pdf() {
+        use base64::Engine as _;
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbImage::from_pixel(40, 20, image::Rgb([200, 0, 0])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let src = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png.into_inner()));
+        let picture = |align, width: Option<f32>, caption: Option<&str>| {
+            let mut b = Block::new(BlockKind::Image { src_kind: "src".into(), src: src.clone(), width, height: width.map(|w| w / 2.), caption: caption.map(Into::into), crop: None, wrap: None }, RichText::default());
+            b.align = align;
+            b
+        };
+        let setup = crate::page::PageSetup::default();
+        let (left, w) = (setup.margins.left, setup.content_w());
+        for (align, width, want) in [(Align::Left, None, (0., 40.)), (Align::Center, Some(200.), ((w - 200.) / 2., 200.)), (Align::Right, Some(200.), (w - 200., 200.)), (Align::Right, None, (w - 40., 40.))] {
+            for caption in [None, Some("图 1")] {
+                let doc = Document { blocks: vec![picture(align, width, caption)], ..Default::default() };
+                let pages = layout::paginate(&doc, &setup, &mut |b, s, w| layout::para_lines(&b.text.text, s, w));
+                let out = build(&doc, &setup, &pages, &[]).unwrap();
+                let items = &out.pages[0].items;
+                let Some(super::Item::Picture { x, w: dw, h, .. }) = items.iter().find(|i| matches!(i, super::Item::Picture { .. })) else { panic!("{items:?}") };
+                assert!((x - left - want.0).abs() < 0.1 && (dw - want.1).abs() < 0.1 && (h - want.1 / 2.).abs() < 0.1, "{align:?} {x} {dw} {h}");
+                if caption.is_some() {
+                    let Some(super::Item::Text { x: tx, w: tw, .. }) = items.iter().find(|i| matches!(i, super::Item::Text { spans, .. } if spans.iter().any(|s| s.text == "图 1"))) else { panic!() };
+                    assert!((tx + tw / 2. - x - dw / 2.).abs() < 0.1);
+                }
+            }
+        }
+    }
+
     #[test]
     fn body_writer_pdf_crop_uses_screen_endpoints_and_keeps_header_insets() {
         use base64::Engine as _;
@@ -907,10 +943,10 @@ mod tests {
             pureoffice_pdf::Pdf::open(pureoffice_core::pdf_portable::render(doc).unwrap()).unwrap().render(0,1.).unwrap()
         }
         fn item_for<'a>(items:&'a [super::Item],source:&[u8])->&'a super::Item {
-            items.iter().find(|item|matches!(item,super::Item::Image {bytes,..} if bytes.as_slice()==source)).unwrap()
+            items.iter().find(|item|matches!(item,super::Item::Image {bytes,..}|super::Item::Picture {bytes,..} if bytes.as_slice()==source)).unwrap()
         }
         fn pixel(bitmap:&pureoffice_pdf::Bitmap,item:&super::Item,u:f32,v:f32)->[u8;3] {
-            let super::Item::Image {x,y,w,h,..}=item else {unreachable!()};
+            let (super::Item::Image {x,y,w,h,..}|super::Item::Picture {x,y,w,h,..})=item else {unreachable!()};
             let px=((*x+*w*u)*0.75).floor().max(0.) as usize;
             let py=((*y+*h*v)*0.75).floor().max(0.) as usize;
             let at=(py*bitmap.width as usize+px)*4;
@@ -925,7 +961,7 @@ mod tests {
         let body=item_for(&output.pages[0].items,&body_bytes);
         assert_eq!(pixel(&bitmap,body,0.1,0.1),grid[0][1]);
         assert_eq!(pixel(&bitmap,body,0.9,0.9),grid[3][3]);
-        assert!(matches!(body,super::Item::Image {crop:Some(crop),..} if *crop==inset_crop));
+        assert!(matches!(body,super::Item::Picture {crop:Some(crop),..} if *crop==inset_crop));
         let header=item_for(&output.pages[0].items,&header_bytes);
         assert!(matches!(header,super::Item::Image {crop:Some(crop),..} if *crop==header_crop));
         assert_eq!(pixel(&bitmap,header,0.1,0.1),grid[0][1].map(|channel|255-channel));

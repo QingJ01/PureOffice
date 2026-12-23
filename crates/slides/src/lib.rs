@@ -1474,10 +1474,11 @@ impl Presentation {
         if from < self.slides.len() && to < self.slides.len() && from != to {
             let mut s = self.slides.remove(from);
             // A section start stays where it was: the next slide takes it over,
-            // and a slide moved to the front joins the first section.
-            if let Some(sec) = s.section.take() && let Some(next) = self.slides.get_mut(from) && next.section.is_none() { next.section = Some(sec); }
+            // and a slide moved to the front joins the first section. The only
+            // slide of a section takes it along (there are no empty sections).
+            if s.section.is_some() && let Some(next) = self.slides.get_mut(from) && next.section.is_none() { next.section = s.section.take(); }
             self.slides.insert(to, s);
-            if to == 0 && self.slides.len() > 1 { self.slides[0].section = self.slides[1].section.take(); }
+            if to == 0 && self.slides.len() > 1 && self.slides[0].section.is_none() { self.slides[0].section = self.slides[1].section.take(); }
             self.order_dirty = true;
             self.refresh_fields();
         }

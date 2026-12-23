@@ -172,6 +172,16 @@ pub(crate) fn header_footer_natural_size(src: &str) -> Option<(f32, f32)> {
     path.as_deref().and_then(dims).or_else(|| inline_image(src).map(|(_, size)| size))
 }
 
+/// Where the picture stands in a column `container` wide and `max_h` tall
+/// (without the caption), for the PDF: (x, w, h).
+pub fn frame(b: &Block, container: f32, max_h: f32) -> (f32, f32, f32) {
+    let BlockKind::Image { src, width, height, crop, .. } = &b.kind else { return (0., 0., 0.) };
+    let natural = path_of(src).and_then(|p| dims(&p)).or_else(||inline_image(src).map(|(_,d)|d));
+    let (w, h, ..) = display(*width, *height, *crop, natural, container, max_h.max(MIN));
+    let x = match b.align { Align::Center => (container - w) / 2., Align::Right => container - w, _ => 0. };
+    (x, w, h)
+}
+
 /// The block's layout height: image box (and the caption band). `max_h` is
 /// the page's content height — the atomic rule already gives an oversized
 /// image its own page; capping here keeps the paint inside the sheet.

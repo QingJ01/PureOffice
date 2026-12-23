@@ -19,6 +19,8 @@ pub(super) struct Extras {
     pub canvas_origin: std::rc::Rc<std::cell::Cell<Point<Pixels>>>,
     /// 拼写检查: the dialog and the right-click menu.
     pub spell: super::spell::SpellUi,
+    /// Where the right-click menu of the thumbnail shown is open.
+    pub thumb_menu: Option<Point<Pixels>>,
 }
 
 impl SlidesView {
@@ -50,6 +52,7 @@ impl SlidesView {
         out.extend(self.actions_dialog_el(cx));
         out.extend(self.ext.spell.dialog.clone().map(|d| d.into_any_element()));
         out.extend(self.spell_menu_el(_window, cx));
+        out.extend(self.thumb_menu_el(_window, cx));
         out
     }
 

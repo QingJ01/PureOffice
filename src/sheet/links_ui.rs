@@ -6,6 +6,9 @@ use super::*;
 use pureoffice_sheet::calc::types::Link;
 use pureoffice_sheet::links::{address_of, parse_address, tooltip_of};
 
+/// Held while clicking a cell to follow its link.
+const CMD: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
+
 pub struct LinkDialog {
     pub sheet: u32,
     pub range: (i32, i32, i32, i32),
@@ -125,7 +128,7 @@ impl SheetView {
             .child(crate::fd::row(tr("显示文字", "Text"), 84., crate::fd::input(&d.label)))
             .child(crate::fd::row(tr("地址", "Address"), 84., div().id("sheet-link-address").debug_selector(|| "sheet-link-address".to_string()).flex_1().child(crate::fd::input(&d.address))))
             .child(crate::fd::row(tr("屏幕提示", "ScreenTip"), 84., crate::fd::input(&d.tooltip)))
-            .child(crate::fd::hint(tr("链接到本工作簿中的位置：输入 #工作表!A1 或 #名称。按住 ⌘ 单击单元格可打开链接。", "To link to a place in this workbook, type #Sheet!A1 or #Name. ⌘-click a cell to open its link.")))
+            .child(crate::fd::hint(crate::localized_format!("链接到本工作簿中的位置：输入 #工作表!A1 或 #名称。按住 {} 单击单元格可打开链接。", "To link to a place in this workbook, type #Sheet!A1 or #Name. {}-click a cell to open its link.", CMD)))
             .when_some(d.error.clone(), |e, error| e.child(crate::fd::error(error)))
             .into_any_element()
     }
@@ -134,13 +137,12 @@ impl SheetView {
     pub(super) fn link_card(&self, link: &Link, (x0, y1): (f32, f32), grid_w: f32) -> AnyElement {
         const W: f32 = 260.;
         let left = x0.min(grid_w - W - 4.).max(0.);
-        let tr = crate::settings::tr;
         let what = tooltip_of(link).map(str::to_string).unwrap_or_else(|| match link { Link::External { target, .. } => target.clone(), Link::Internal { location, .. } => location.clone() });
         div().id("link-card").absolute().left(px(left)).top(px(y1 + 4.)).max_w(px(W)).overflow_hidden()
             .px(px(8.)).py(px(5.)).rounded(px(4.)).border_1().border_color(fluent::stroke()).bg(fluent::surface()).shadow_md()
             .text_size(px(12.)).line_height(px(17.)).text_color(fluent::text())
             .child(div().truncate().child(what))
-            .child(div().text_color(fluent::text_secondary()).child(tr("⌘+单击以打开链接", "⌘-click to follow")))
+            .child(div().text_color(fluent::text_secondary()).child(crate::localized_format!("{}+单击以打开链接", "{}-click to follow", CMD)))
             .into_any_element()
     }
 }

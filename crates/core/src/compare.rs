@@ -92,9 +92,19 @@ fn reading(t: &RichText) -> String {
     t.spans().map(|(r, m)| match &m.inline { Some(i) => t.text[r].replace(OBJECT, &format!("{OBJECT}{}\u{2}", payload(i))), None => t.text[r].to_string() }).collect()
 }
 
-/// The word tokens and what each reads as.
+/// The word tokens and what each reads as. A 域 result and a 拼音指南 are one
+/// word each: half of one is no field, no reading.
 fn words(t: &RichText) -> (Vec<std::ops::Range<usize>>, Vec<Cow<'_, str>>) {
-    let at = tokens(&t.text);
+    type Whole<'a> = (Option<(&'a str, Option<u32>)>, Option<(&'a str, Option<u32>)>);
+    let mut parts: Vec<(std::ops::Range<usize>, Whole)> = vec![];
+    for (r, m) in t.spans().filter(|(r, _)| !r.is_empty()) {
+        let whole = (m.field(), m.ruby());
+        match parts.last_mut() { Some((p, w)) if *w == whole => p.end = r.end, _ => parts.push((r, whole)) }
+    }
+    let mut at = vec![];
+    for (r, whole) in parts {
+        if whole == (None, None) || t.text[r.clone()].contains(OBJECT) { at.extend(tokens(&t.text[r.clone()]).into_iter().map(|w| r.start + w.start..r.start + w.end)); } else { at.push(r); }
+    }
     let said = at.iter().map(|r| match &t.text[r.clone()] { OBJECT => reading(&t.slice(r.clone())).into(), w => w.into() }).collect();
     (at, said)
 }
@@ -139,7 +149,8 @@ impl Ctx {
 fn tracked_text(t: &RichText, mark: &Tracked) -> RichText {
     let mut out = RichText::default();
     for (r, m) in t.spans() {
-        if m.inline.is_none() { out.push(&t.text[r], Marks { tracked: Some(mark.clone()), ..m.clone() }); }
+        // A pending format change goes: text new or gone as a whole has the format it has.
+        if m.inline.is_none() { out.push(&t.text[r], Marks { tracked: Some(mark.clone()), format_revision: None, ..m.clone() }); }
         else if mark.kind == TrackKind::Ins { out.push(&t.text[r], m.clone()); }
     }
     out
@@ -222,7 +233,7 @@ fn place_marks(blocks: &mut [Block]) {
 
 /// Compare `original` with `revised`; changes are attributed to `author`.
 pub fn compare(original: &Document, revised: &Document, author: &str, date: &str) -> Compared {
-    let original = &distinct_comments(original, revised);
+    let original = &distinct_ids(original, revised);
     let mut cx = Ctx { author: if author.trim().is_empty() { "Local Author".into() } else { author.trim().into() }, date: date.into(), next: 0, used: crate::editor::core::tracked_ids(original).into_iter().chain(crate::editor::core::tracked_ids(revised)).collect(), ins: 0, del: 0, objects: 0 };
     let (ka, kb): (Vec<String>, Vec<String>) = (original.blocks.iter().map(key).collect(), revised.blocks.iter().map(key).collect());
     let ops = diff(&ka, &kb);
@@ -259,8 +270,9 @@ pub fn compare(original: &Document, revised: &Document, author: &str, date: &str
 }
 
 /// The original with each comment whose id the revised document gives to a
-/// different comment renamed, anchors included, so both can be kept.
-fn distinct_comments(original: &Document, revised: &Document) -> Document {
+/// different comment renamed, anchors included, so both can be kept. Its 域 and
+/// 拼音指南 get ids the revised ones don't have: next to each other they stay two.
+fn distinct_ids(original: &Document, revised: &Document) -> Document {
     let mut out = original.clone();
     let taken = |id: &str| revised.comments.iter().chain(&original.comments).any(|c| c.id == id);
     let mut renamed = std::collections::HashMap::new();
@@ -273,6 +285,7 @@ fn distinct_comments(original: &Document, revised: &Document) -> Document {
     if !renamed.is_empty() {
         each_text_mut(&mut out.blocks, &mut |t| for r in &mut t.runs { if let Some(id) = r.marks.comment.as_ref().and_then(|c| renamed.get(c)) { r.marks.comment = Some(id.clone()); } });
     }
+    crate::editor::fields::number_pasted(&mut out.blocks, revised);
     out
 }
 
@@ -406,6 +419,145 @@ mod tests {
         };
         let r = compare(&raw(2), &raw(3), "Bo", "");
         assert_eq!((r.insertions, r.deletions, r.objects), (0, 0, 0));
+    }
+
+    /// Fields, readings, rings, spacing and links: whatever changes into
+    /// whatever, the comparison opens again as DOCX with every change on it.
+    #[test]
+    fn comparisons_with_fields_and_formats_open_again() {
+        let part = |t: &str, f: &dyn Fn(&mut Marks)| { let mut r = RichText::plain(t); r.update_marks(0..t.len(), f); r };
+        let field = |t: &str, code: &str, id: u32| part(t, &|m| m.ext_mut(|e| { e.field = Some(code.into()); e.field_id = Some(id); }));
+        let ext = |t: &str, f: &dyn Fn(&mut MarkExt)| part(t, &|m| m.ext_mut(|e| f(e)));
+        let (name, title) = ("MERGEFIELD 姓名", "MERGEFIELD 称呼");
+        // No two say the same: text that differs in its format alone isn't compared.
+        let middles: Vec<Vec<RichText>> = vec![
+            vec![RichText::plain("客户")],
+            vec![field("«姓名»", name, 1)],
+            vec![field("«称呼»", title, 1)],
+            vec![field("张三", name, 1)],
+            vec![field("«姓名»", name, 1), field("«姓名»", name, 2)],
+            vec![field("张三", name, 1), field("王五", name, 2)],
+            vec![field("王五", name, 1)],
+            vec![{ let mut f = field("«姓名», MD", name, 1); f.update_marks(0..3, |m| m.bold = true); f }],
+            vec![{ let mut f = field("李四", name, 1); f.update_marks(0..6, |m| m.ext_mut(|e| e.index = Some("人名".into()))); f }],
+            vec![ext("拼音", &|e| { e.ruby = Some("pīnyīn".into()); e.ruby_id = Some(1); })],
+            vec![ext("圈", &|e| e.enclose = Some(Enclose::Circle))],
+            vec![ext("疏排", &|e| e.spacing = Some(2.))],
+            vec![ext("合一", &|e| e.combine = true)],
+            vec![part("链接", &|m| m.link = Some("https://example.com/".into()))],
+        ];
+        let block = |parts: &[RichText]| { let mut b = Block::text("尊敬的"); for p in parts { b.text.append(p); } b.text.append(&RichText::plain("您好")); b };
+        let doc = |b: Vec<Block>| Document { blocks: [vec![Block::text("开头")], b, vec![Block::text("结尾")]].concat(), ..Default::default() };
+        let fields = |d: &Document| d.blocks.iter().flat_map(|b| b.text.spans().filter_map(|(r, m)| Some((b.text.text[r].to_string(), m.field()?.0.to_string(), m.tracked.as_ref().map(|t| t.kind))))).collect::<Vec<_>>();
+        let look = |d: &Document| d.blocks.iter().map(|b| b.text.spans().map(|(r, m)| (b.text.text[r].to_string(), m.bold, m.link.clone(), { let mut e = m.ext(); (e.ruby_id, e.field_id) = (None, None); e }, m.tracked.is_some())).collect::<Vec<_>>()).filter(|b| !b.is_empty()).collect::<Vec<_>>();
+        let check = |a: &Document, b: &Document| {
+            let r = compare(a, b, "Bo", "2026-12-22T00:00:00Z").doc;
+            let mut back = r.clone();
+            // Saved twice: what was read back is written the same.
+            for _ in 0..2 { back = crate::docx::import(&crate::docx::export(&back, &Default::default()).bytes, &Default::default()).unwrap_or_else(|e| panic!("{} → {}: {e:?}", a.blocks[1].text.text, b.blocks[1].text.text)).doc; }
+            for (kind, side) in [(TrackKind::Ins, a), (TrackKind::Del, b)] { assert_eq!((shown(&back, kind), shown(&r, kind)), (shown(side, kind), shown(side, kind))); }
+            assert_eq!(fields(&back), fields(&r));
+            // Accepted it is the revised document, rejected the original, fields and all.
+            for (accept, side) in [(true, b), (false, a)] {
+                let mut c = Core::new(back.clone());
+                c.review_all(accept);
+                assert_eq!(c.fields().len(), Core::new(side.clone()).fields().len(), "{accept}: {} → {}", a.blocks[1].text.text, b.blocks[1].text.text);
+                assert_eq!(look(&c.doc), look(side));
+            }
+        };
+        for (i, a) in middles.iter().enumerate() {
+            for (_, b) in middles.iter().enumerate().filter(|(j, _)| *j != i) { check(&doc(vec![block(a)]), &doc(vec![block(b)])); }
+            // The whole paragraph, and one with nothing else in it.
+            for b in [block(a), { let mut b = Block::text(""); for p in a { b.text.append(p); } b }] {
+                check(&doc(vec![]), &doc(vec![b.clone()]));
+                check(&doc(vec![b]), &doc(vec![]));
+            }
+        }
+        // A format change still pending in text that is new, or gone.
+        let mut pending = block(&middles[9]);
+        pending.text.update_marks(0..pending.text.len(), |m| m.format_revision = Some(RunFormatRevision { metadata: RevisionMetadata { id: "3".into(), author: "Ann".into(), date: "2026-12-21T00:00:00Z".into() }, previous: Box::new(Marks { bold: true, ..Default::default() }) }));
+        for (a, b) in [(vec![], vec![pending.clone()]), (vec![pending.clone()], vec![]), (vec![pending.clone()], vec![block(&middles[1])])] {
+            let r = compare(&doc(a), &doc(b), "Bo", "").doc;
+            assert!(crate::docx::import(&crate::docx::export(&r, &Default::default()).bytes, &Default::default()).is_ok());
+        }
+        // A changed field is one deletion and one insertion, its code with it.
+        let r = compare(&doc(vec![block(&middles[1])]), &doc(vec![block(&middles[2])]), "Bo", "");
+        assert_eq!((r.insertions, r.deletions), (1, 1));
+        let bytes = crate::docx::export(&r.doc, &Default::default()).bytes;
+        let xml = pureoffice_opc::Package::read(&bytes).unwrap().text("word/document.xml").unwrap();
+        assert!(xml.contains("<w:delInstrText xml:space=\"preserve\"> MERGEFIELD 姓名 </w:delInstrText>") && xml.contains("<w:instrText xml:space=\"preserve\"> MERGEFIELD 称呼 </w:instrText>"), "{xml}");
+    }
+
+    /// 修订 on: a merge field deleted, and one typed into, still opens.
+    #[test]
+    fn merge_fields_edited_with_tracking_on_open_again() {
+        use crate::editor::core::{Pos, Selection};
+        let mut c = Core::new(doc(&["尊敬的您好"]));
+        let id = c.doc.blocks[0].id;
+        c.sel = Selection::caret(Pos::new(id, "尊敬的".len()));
+        assert!(c.insert_field("MERGEFIELD 姓名", "«姓名»"));
+        c.doc.tracking.enabled = true;
+        let (from, to) = ("尊敬的".len(), "尊敬的«姓名»".len());
+        let reopened = |c: &Core| crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()).unwrap().doc;
+        // Part of it, then all of it.
+        for (a, b, left) in [(from + 2, from + 5, "尊敬的«名»您好"), (from, to, "尊敬的您好")] {
+            c.sel = Selection { anchor: Pos::new(id, a), head: Pos::new(id, b) };
+            c.delete_selection();
+            let back = reopened(&c);
+            assert_eq!((shown(&back, TrackKind::Del), shown(&back, TrackKind::Ins)), (left.into(), "尊敬的«姓名»您好".into()));
+        }
+        // Typed right after the field, the text is no part of it.
+        c.sel = Selection::caret(Pos::new(id, to));
+        c.insert_text("先生");
+        let back = reopened(&c);
+        let typed = back.blocks[0].text.spans().find(|(r, _)| &back.blocks[0].text.text[r.clone()] == "先生").unwrap().1;
+        assert!(typed.field().is_none() && typed.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins));
+    }
+
+    /// 修订 on, the format of any text changed: it opens again with the change
+    /// pending, and rejecting that gives back the old format and nothing less.
+    #[test]
+    fn format_changes_on_special_text_open_again_and_reject() {
+        use crate::editor::core::{Pos, Selection};
+        let kinds: [(&str, fn(&mut MarkExt)); 9] = [
+            ("plain", |_| {}),
+            ("spacing", |e| e.spacing = Some(2.)),
+            ("narrow", |e| e.spacing = Some(-0.75)),
+            ("combine", |e| e.combine = true),
+            ("ruby", |e| { e.ruby = Some("pīnyīn".into()); e.ruby_id = Some(1); }),
+            ("ring", |e| e.enclose = Some(Enclose::Square)),
+            ("field", |e| { e.field = Some("MERGEFIELD 姓名".into()); e.field_id = Some(1); }),
+            ("bookmark", |e| e.bookmark = Some("标记".into())),
+            ("both", |e| { e.spacing = Some(1.); e.combine = true; e.ruby = Some("pīnyīn".into()); e.ruby_id = Some(1); }),
+        ];
+        for (name, set) in kinds {
+            let mut b = Block::text("前字后");
+            b.text.update_marks(3..6, |m| { m.italic = true; m.ext_mut(set); });
+            let mut c = Core::new(Document { blocks: vec![b], ..Default::default() });
+            let original = c.doc.blocks[0].text.clone();
+            assert!(c.set_tracking(true, "Bo"));
+            let select = |c: &mut Core| { let id = c.doc.blocks[0].id; c.sel = Selection { anchor: Pos::new(id, 3), head: Pos::new(id, 6) }; };
+            select(&mut c);
+            c.toggle_mark(|m| m.bold, |m, on| m.bold = on);
+            let docx = |d: &Document| crate::docx::import(&crate::docx::export(d, &Default::default()).bytes, &Default::default()).unwrap_or_else(|e| panic!("{name}: {e:?}")).doc;
+            let docxml = |d: &Document| crate::docxml::parse(&crate::docxml::serialize(d)).unwrap();
+            for (way, back) in [("docx", docx(&docx(&c.doc))), ("docxml", docxml(&docxml(&c.doc))), ("as edited", c.doc.clone())] {
+                assert!(back.blocks[0].text.spans().any(|(_, m)| m.bold && m.format_revision.is_some()), "{name} {way}");
+                for accept in [true, false] {
+                    let mut c = Core::new(back.clone());
+                    assert_eq!(c.review_all(accept), 1, "{name} {way}");
+                    let mut expected = original.clone();
+                    if accept { expected.update_marks(3..6, |m| m.bold = true); }
+                    assert_eq!(c.doc.blocks[0].text, expected, "{name} {way} {accept}");
+                }
+                // Changed back by hand, nothing is pending.
+                let mut c = Core::new(back);
+                c.set_tracking(true, "Bo");
+                select(&mut c);
+                c.toggle_mark(|m| m.bold, |m, on| m.bold = on);
+                assert_eq!(c.doc.blocks[0].text, original, "{name} {way}");
+            }
+        }
     }
 
     #[test]

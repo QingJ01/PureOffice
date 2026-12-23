@@ -89,7 +89,12 @@ impl Workspace {
             .map_or_else(|| crate::settings::label("我的文档"), |e| display_title(&e.title))
     }
 
-    pub(crate) fn render_trash(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_trash(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // Beside an open sidebar a small window has no room for four columns:
+        // the place goes under the title and the days left get a narrow one.
+        let main = f32::from(window.viewport_size().width) - if self.sidebar_open { self.sidebar_w(window) } else { 0. };
+        let narrow = main < 620.;
+        let left_w = if narrow { 92. } else { 168. };
         // 清空回收站: a labelled button, only when there is something to empty.
         let empty = (!self.trash.is_empty()).then(|| div().id("trash-empty").no_drag().flex_none().mr(px(8.)).h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.))
             .rounded(px(9.)).cursor_pointer().hover(|s| s.bg(Theme::fill_hover())).active(|s| s.bg(Theme::fill_pressed()))
@@ -125,15 +130,17 @@ impl Workspace {
             .items_center()
             .border_b_1()
             .border_color(list_line())
-            .child(col(None, "标题"))
-            .child(col(Some(168.), "位置"))
-            .child(col(Some(168.), "剩余时间"))
+            .child(col(None, "标题").when(narrow, |d| d.pl(px(8.))))
+            .when(!narrow, |d| d.child(col(Some(168.), "位置")))
+            .child(col(Some(left_w), "剩余时间").pl(px(if narrow { 8. } else { 20. })))
             .child(div().w(px(48.)).flex_none());
         let mut list = div().id("trash-list").flex_1().min_h_0().overflow_y_scroll().px(px(24.)).pb(px(24.));
         for (i, t) in self.trash.iter().enumerate() {
             let (id, id2) = (t.id.clone(), t.id.clone());
             let menu_open = self.trash_menu.as_ref().is_some_and(|(m, _, _)| *m == t.id);
             let title = display_title(&t.title);
+            let place = |size: f32| div().min_w_0().flex().items_center().gap(px(4.)).child(icon("library", size, Theme::icon()))
+                .child(div().min_w_0().text_size(px(if narrow { 12. } else { 13. })).text_color(Theme::text_caption()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(self.trash_location(t))));
             let more = div()
                 .id(SharedString::from(format!("trash-more-{}", t.id)))
                 .size(px(24.))
@@ -171,27 +178,19 @@ impl Workspace {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .pl(px(24.))
+                            .pl(px(if narrow { 8. } else { 24. }))
                             .flex()
                             .items_center()
                             .child(match &t.icon {
                                 Some(e) => div().size(px(24.)).mr(px(10.)).flex_none().flex().items_center().justify_center().text_size(px(18.)).child(e.clone()),
                                 None => doc_icon(),
                             })
-                            .child(div().min_w_0().text_size(px(15.)).line_height(px(22.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(title))),
+                            .child(div().min_w_0().flex_1().debug_selector(move || format!("trash-title-{i}"))
+                                .child(div().min_w_0().text_size(px(15.)).line_height(px(22.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(title)))
+                                .when(narrow, |d| d.child(place(14.)))),
                     )
-                    .child(
-                        div()
-                            .w(px(168.))
-                            .flex_none()
-                            .pl(px(16.))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(icon("library", 16., Theme::icon()))
-                            .child(div().min_w_0().text_size(px(13.)).text_color(Theme::text_caption()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(ui_text(self.trash_location(t)))),
-                    )
-                    .child(div().w(px(168.)).flex_none().pl(px(20.)).text_size(px(13.)).text_color(Theme::text_caption()).child(remaining(t.deleted)))
+                    .when(!narrow, |d| d.child(place(16.).w(px(168.)).flex_none().pl(px(16.))))
+                    .child(div().w(px(left_w)).flex_none().pl(px(if narrow { 8. } else { 20. })).text_size(px(13.)).text_color(Theme::text_caption()).child(remaining(t.deleted)))
                     .child(div().w(px(48.)).flex_none().flex().justify_end().pr(px(12.)).child(more)),
             );
         }

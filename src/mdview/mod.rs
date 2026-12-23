@@ -220,7 +220,8 @@ impl MdView {
         if let Some(source)=self.source.take() {
             let text=source.read(cx).text.clone();
             let blocks=markdown_visual_blocks(&text,self.source_path.as_deref().or(self.path.as_deref()));
-            self.editor.update(cx,|e,cx| { e.core=crate::editor::core::Core::new(Document { blocks,..Default::default() }); if let Some(b)=e.core.doc.blocks.first() { e.core.sel=crate::editor::core::Selection::caret(crate::editor::core::Pos::new(b.id,0)); } cx.notify(); });
+            // As a new revision of the same editor: it lays its rows out again only for a new one.
+            self.editor.update(cx,|e,cx| { e.receive_document(&crate::editor::core::Core::new(Document { blocks,..Default::default() }),cx); if let Some(b)=e.core.doc.blocks.first() { e.core.sel=crate::editor::core::Selection::caret(crate::editor::core::Pos::new(b.id,0)); } });
             self.original=Some((text.into_bytes(),self.fingerprint(cx)));
             self.note=Some("普通块可直接编辑；复杂语法保留为源码块，双击编辑 / Complex syntax is preserved in editable source blocks".into());
         } else { let text=String::from_utf8(self.bytes(cx)).unwrap_or_default(); self.open_source(&text,window,cx); }
@@ -463,6 +464,7 @@ fn read_markdown(path: &std::path::Path) -> anyhow::Result<(Document, Vec<u8>, F
 fn markdown_visual_blocks(source:&str,source_path:Option<&std::path::Path>)->Vec<crate::model::Block> {
     let mut blocks=crate::markdown::from_markdown(source);
     if let Some(dir)=source_path.and_then(|path|path.parent()) { crate::transfer::resolve_images(&mut blocks,dir); }
+    if blocks.is_empty() { blocks.push(crate::model::Block::text("")); }
     blocks
 }
 
@@ -529,6 +531,26 @@ mod tests {
     fn markdown_menu_excludes_lossy_blocks() {
         for k in [SlashKind::Countdown, SlashKind::Reminder, SlashKind::Button, SlashKind::Grid, SlashKind::Callout] { assert!(!k.markdown()); }
         for k in [SlashKind::Table, SlashKind::Code, SlashKind::Todo, SlashKind::Image] { assert!(k.markdown()); }
+    }
+
+    /// Everything typed in the source shows the first time it is switched to the visual page, and
+    /// after every later edit of the source.
+    #[gpui::test]
+    fn switching_to_the_visual_page_shows_what_the_source_says(cx:&mut gpui::TestAppContext) {
+        use crate::office::{DocOpen,DocView};
+        cx.update(crate::input::bind_keys);
+        let (view,cx)=cx.add_window_view(|w,cx|super::MdView::open(&DocOpen::Blank,w,cx));
+        let draw=|cx:&mut gpui::VisualTestContext| { cx.run_until_parked(); cx.update(|w,app|w.draw(app).clear()); };
+        draw(cx);
+        for (source,blocks) in [("# 标题\n\n第一段\n\n- 甲\n- 乙\n",4),("只有一段\n",1),("",1),("# 甲\n\n乙\n",2)] {
+            view.update_in(cx,|v,w,cx| { v.toggle_source(w,cx); v.source.as_ref().unwrap().update(cx,|f,cx|f.set_text(source,cx)); });
+            draw(cx);
+            view.update_in(cx,|v,w,cx|v.toggle_source(w,cx));
+            draw(cx);
+            // The list's rows: the header, the blocks, the space after them.
+            let rows=view.read_with(cx,|v,cx| { let e=v.editor.read(cx); assert_eq!(e.core.doc.blocks.len(),blocks,"{source}"); e.list.item_count() });
+            assert_eq!(rows,blocks+2,"{source:?}");
+        }
     }
 
     #[test]

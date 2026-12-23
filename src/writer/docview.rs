@@ -37,18 +37,6 @@ fn file_stem(path: &std::path::Path) -> String {
     path.file_stem().and_then(|s| s.to_str()).unwrap_or("文档").to_string()
 }
 
-fn docx_save_toc(doc: &Document, source: Option<&pureoffice_opc::Package>) -> Result<bool, String> {
-    let source_toc = match source {
-        Some(package) => crate::docx::source_has_toc(package).map_err(|error| error.to_string())?,
-        None => true,
-    };
-    let mut raw_toc = false;
-    doc.for_each_block(|block| {
-        if matches!(&block.kind, BlockKind::Raw { tag, .. } if tag == "toc") { raw_toc = true; }
-    });
-    Ok(source_toc || raw_toc)
-}
-
 impl WriterView {
     /// The constructor for every `DocOpen` the shell can send.
     pub(crate) fn from_open(open: &DocOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -59,8 +47,6 @@ impl WriterView {
                     .and_then(|b| std::str::from_utf8(b).ok())
                     .and_then(|s| crate::docxml::parse(s).ok())
                     .unwrap_or_default();
-                // `<toc levels="…"/>` stays a `Raw` block for now; M2 turns it
-                // into a live TOC block (see docs/m2a.md).
                 (doc, None, template_meta(id).page_setup)
             }
             DocOpen::File(_) | DocOpen::PreparedZip { .. } | DocOpen::DecryptedFile { .. } => {
@@ -261,7 +247,12 @@ impl WriterView {
     }
 
     pub fn open_equation_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialogs.update(cx, |d, cx| d.open_equation_dialog("", window, cx));
+        self.dialogs.update(cx, |d, cx| d.open_equation_dialog("", false, window, cx));
+    }
+
+    /// Whether the equation at `pos` shows as 独立成行.
+    pub(super) fn equation_display(&self, pos: Pos) -> bool {
+        self.core.equation_source(pos).is_some_and(|src| crate::editor::math::is_block(&src)) || self.core.block(pos.block).is_some_and(Block::is_display_equation)
     }
 
     pub fn open_link_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -448,12 +439,17 @@ impl WriterView {
                 else { self.show_track_error(cx); }
             }
             DialogResult::InsertTable { rows, cols } => self.insert_table(*rows, *cols, cx),
-            DialogResult::InsertEquation { latex, .. } => {
+            DialogResult::InsertEquation { latex, display } => {
                 // M4-equation: a dialog opened by double-clicking an equation
                 // edits it in place (`EditKind::Equation` coalesces keystrokes).
-                self.core.checkpoint(EditKind::Other);
                 if let Some(pos) = self.eq_edit_pos.take() {
+                    let shown = self.equation_display(pos);
+                    self.core.begin_edit_batch();
                     self.core.set_equation_source(pos, latex);
+                    if *display != shown { self.core.set_equation_display(pos, *display); }
+                    self.core.end_edit_batch();
+                } else if *display {
+                    self.core.insert_display_equation(latex);
                 } else {
                     self.core.insert_equation(latex);
                 }
@@ -473,11 +469,8 @@ impl WriterView {
                 self.changed(cx);
             }
             DialogResult::InsertToc { levels } => {
-                // A `Raw` block keeps the request in the file; M2 turns it into
-                // a real TOC block with page numbers.
-                let xml = format!("<toc levels=\"1-{levels}\"/>");
                 self.core.checkpoint(EditKind::Other);
-                self.core.insert_blocks(vec![Block::new(BlockKind::Raw { tag: "toc".into(), xml }, RichText::default())]);
+                self.core.insert_blocks(vec![pureoffice_core::toc::block(*levels as u8)]);
                 self.core.dirty = false;
                 self.changed(cx);
             }
@@ -554,15 +547,14 @@ impl WriterView {
                 Ok(text.join("\n").into_bytes())
             }
             _ => {
-                docx_save_toc(&self.core.doc, self.source_package.as_ref()).and_then(|toc| {
-                    crate::docx::export_preserving(
-                        &self.core.doc,
-                        &crate::docx::Options { library_root: Some(&root), sub_pages: &[], page: Some(self.page_setup()), toc },
-                        self.source_package.as_ref(),pureoffice_opc::FileKind::from_ext(&ext),
-                    ).and_then(|out| {
-                        if out.missing>0 { return Err(format!("{} media items could not be embedded; original retained",out.missing)); }
-                        warnings=out.warnings; Ok(out.bytes)
-                    })
+                crate::docx::export_preserving(
+                    &self.core.doc,
+                    // A 目录 is a block of the document, written where it stands.
+                    &crate::docx::Options { library_root: Some(&root), sub_pages: &[], page: Some(self.page_setup()), toc: false },
+                    self.source_package.as_ref(),pureoffice_opc::FileKind::from_ext(&ext),
+                ).and_then(|out| {
+                    if out.missing>0 { return Err(format!("{} media items could not be embedded; original retained",out.missing)); }
+                    warnings=out.warnings; Ok(out.bytes)
                 })
             }
         };
@@ -955,10 +947,10 @@ impl WriterView {
 
 #[cfg(test)]
 mod docx_save_toc_regression_tests {
-    use super::docx_save_toc;
     use crate::docx::{ImportOptions, Options, export, export_preserving, import};
     use crate::editor::core::Core;
-    use crate::model::{Block, BlockKind, Document, Marks, RichText, Table, TableCell, TrackKind, Tracked};
+    use crate::model::{Block, BlockKind, Document, Marks, RichText, TrackKind, Tracked};
+    use pureoffice_core::toc;
     use pureoffice_opc::{FileKind, Package};
 
     #[test]
@@ -985,6 +977,36 @@ mod docx_save_toc_regression_tests {
         let broken=crate::crypt::OpenedBytes {bytes:std::sync::Arc::new(b"not a DOCX".to_vec()),fingerprint:None,protected_origin:None,kind:Some(FileKind::Docx)};
         assert!(super::open_path(std::path::Path::new("broken.docx"),&broken).is_err());
         assert!(import(&broken.bytes,&ImportOptions::default()).is_err());
+    }
+
+    /// 公式 dialog: 独立成行 puts the formula in a paragraph of its own, which
+    /// Word gets as `m:oMathPara`; ticking or clearing it later is one undo step.
+    #[gpui::test]
+    fn display_equations_follow_the_dialog_checkbox(cx: &mut gpui::TestAppContext) {
+        use super::super::{WriterView, dialogs::DialogResult};
+        use crate::model::Align;
+        let doc = Document { blocks: vec![Block::text("前后")], ..Default::default() };
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(doc, None, Default::default(), window, cx));
+        cx.update(|window, app| view.update(app, |v, cx| {
+            let own = |v: &WriterView| v.core.doc.blocks.iter().filter(|b| b.is_display_equation()).count();
+            let pos = |v: &WriterView| v.core.doc.blocks.iter().find_map(|b| b.text.text.find('\u{fffc}').map(|at| crate::editor::core::Pos::new(b.id, at))).unwrap();
+            let xml = |v: &WriterView| Package::read(&export(&v.core.doc, &Options::default()).bytes).unwrap().text("word/document.xml").unwrap().to_string();
+            let id = v.core.doc.blocks[0].id;
+            v.core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(id, "前".len()));
+            v.apply_dialog_result(&DialogResult::InsertEquation { latex: "x^2".into(), display: true }, window, cx);
+            assert_eq!((v.core.doc.blocks.len(), own(v)), (3, 1));
+            assert!(v.equation_display(pos(v)) && xml(v).contains("<m:oMathPara>"));
+            assert_eq!(v.core.doc.blocks[1].align, Align::Center);
+            // The same dialog on the formula, box cleared: inline again.
+            v.eq_edit_pos = Some(pos(v));
+            v.apply_dialog_result(&DialogResult::InsertEquation { latex: "y".into(), display: false }, window, cx);
+            assert!(own(v) == 0 && !v.equation_display(pos(v)) && !xml(v).contains("<m:oMathPara>"));
+            v.core.undo();
+            assert!(own(v) == 1 && v.core.equation_source(pos(v)).as_deref() == Some("x^2"), "one undo step");
+            v.eq_edit_pos = Some(pos(v));
+            v.apply_dialog_result(&DialogResult::InsertEquation { latex: "z".into(), display: true }, window, cx);
+            assert_eq!((own(v), v.core.doc.blocks.len()), (1, 3));
+        }));
     }
 
     fn heading_doc() -> Document {
@@ -1053,15 +1075,20 @@ mod docx_save_toc_regression_tests {
     fn assert_preserving_toc_roundtrips(mut source: Package, label: &str) {
         assert!(crate::docx::source_has_toc(&source).unwrap(), "{label}: source TOC");
         let mut current = import(&source.write(), &ImportOptions::default()).unwrap().doc;
-        assert!(!current.blocks.is_empty(), "{label}: imported headings");
+        let place = |doc: &Document| { assert_eq!(doc.blocks.iter().filter(|b| toc::is_toc(b)).count(), 1, "{label}"); doc.blocks.iter().position(toc::is_toc).unwrap() };
+        let at = place(&current);
         for pass in 0..2 {
-            let toc = docx_save_toc(&current, Some(&source)).unwrap();
-            assert!(toc, "{label} pass {pass}: helper decision");
-            let saved = export_preserving(&current, &Options { toc, ..Default::default() }, Some(&source), FileKind::Docx).unwrap();
+            let saved = export_preserving(&current, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+            assert!(saved.warnings.is_empty(), "{label} pass {pass}: {:?}", saved.warnings);
             assert_toc_saved(&saved.bytes, &format!("{label} pass {pass}"));
             source = Package::read(&saved.bytes).unwrap();
             current = import(&saved.bytes, &ImportOptions::default()).unwrap().doc;
+            assert_eq!(place(&current), at, "{label} pass {pass}");
         }
+        // Deleted, it stays deleted.
+        current.blocks.retain(|b| !toc::is_toc(b));
+        let saved = export_preserving(&current, &Options::default(), Some(&source), FileKind::Docx).unwrap();
+        assert!(!crate::docx::source_has_toc(&Package::read(&saved.bytes).unwrap()).unwrap(), "{label}");
     }
 
     fn source_with_used_toc_style(doc: &Document) -> Package {
@@ -1090,9 +1117,7 @@ mod docx_save_toc_regression_tests {
         let mut current = import(&bytes, &ImportOptions::default()).unwrap().doc;
         assert_heading_projection(&expected, &current, "initial import");
         for pass in 0..2 {
-            let toc = docx_save_toc(&current, Some(&source)).unwrap();
-            assert!(!toc, "pass {pass}");
-            let saved = export_preserving(&current, &Options { toc, ..Default::default() }, Some(&source), FileKind::Docx).unwrap();
+            let saved = export_preserving(&current, &Options::default(), Some(&source), FileKind::Docx).unwrap();
             let saved_package = Package::read(&saved.bytes).unwrap();
             let main = saved_package.main_part().unwrap();
             let xml = saved_package.text(&main).unwrap();
@@ -1118,56 +1143,6 @@ mod docx_save_toc_regression_tests {
     }
 
     #[test]
-    fn writer_toc_decision_preserves_defaults_source_and_raw_intent() {
-        let doc = heading_doc();
-        assert!(docx_save_toc(&doc, None).unwrap());
-
-        let empty_source = Package::read(&export(&Document::default(), &Options::default()).bytes).unwrap();
-        assert!(!docx_save_toc(&doc, Some(&empty_source)).unwrap());
-
-        let mut nested = Block::new(BlockKind::Quote, RichText::default());
-        nested.children.push(Block::new(BlockKind::Raw { tag: "toc".into(), xml: String::new() }, RichText::default()));
-        assert!(docx_save_toc(&Document { blocks: vec![nested], ..Default::default() }, Some(&empty_source)).unwrap());
-
-        let cell = TableCell {
-            blocks: vec![Block::new(BlockKind::Raw { tag: "toc".into(), xml: String::new() }, RichText::default())],
-            bg: None,
-            border: None,
-            valign: None,
-            colspan: 1,
-            rowspan: 1,
-            vertical: false,
-        };
-        let table = Block::new(BlockKind::Table(Table { column_grid: None, column_revisions: vec![None; 1],
-            col_widths: vec![100.],
-            col_aligns: vec![None],
-            header_rows: 0,
-            header_col: false,
-            row_revisions: vec![None],
-            rows: vec![vec![cell]],
-        }), RichText::default());
-        assert!(docx_save_toc(&Document { blocks: vec![table], ..Default::default() }, Some(&empty_source)).unwrap());
-
-        let toc_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr></w:sdt></w:body></w:document>"#;
-        let mut source = Package::new();
-        source.put("word/document.xml", toc_xml.as_bytes().to_vec(), None);
-        let source = Package::read(&source.write()).unwrap();
-        assert!(docx_save_toc(&Document::default(), Some(&source)).unwrap());
-
-        let headings = Document { blocks: vec![Block::new(BlockKind::Heading { level: 1, seq_auto: false }, RichText::plain("Heading"))], ..Default::default() };
-        let toc_off = Package::read(&export(&headings, &Options { toc: false, ..Default::default() }).bytes).unwrap();
-        let toc_on = Package::read(&export(&headings, &Options { toc: true, ..Default::default() }).bytes).unwrap();
-        assert!(!toc_off.text(&toc_off.main_part().unwrap()).unwrap().contains("docPartGallery"));
-        assert!(toc_on.text(&toc_on.main_part().unwrap()).unwrap().contains("docPartGallery"));
-        let no_headings = Package::read(&export(&Document::default(), &Options { toc: true, ..Default::default() }).bytes).unwrap();
-        assert!(!no_headings.text(&no_headings.main_part().unwrap()).unwrap().contains("docPartGallery"));
-
-        let mut malformed = Package::new();
-        malformed.put("word/document.xml", b"<w:document".to_vec(), None);
-        assert!(docx_save_toc(&Document::default(), Some(&malformed)).is_err());
-    }
-
-    #[test]
     fn writer_toc_preserving_saves_roundtrip_source_and_explicit_intents() {
         let headings = heading_doc();
         let sdt_source = Package::read(&export(&headings, &Options { toc: true, ..Default::default() }).bytes).unwrap();
@@ -1181,26 +1156,16 @@ mod docx_save_toc_regression_tests {
         assert!(crate::docx::source_has_toc(&style_source).unwrap(), "used TOC style should trigger regeneration");
         assert_preserving_toc_roundtrips(style_source, "source TOC style");
 
+        // One inserted into a file without any is written; headings alone make none.
         let empty_source = Package::read(&export(&Document::default(), &Options::default()).bytes).unwrap();
-        let raw_doc = Document {
-            blocks: vec![
-                headings.blocks[0].clone(),
-                Block::new(BlockKind::Raw { tag: "toc".into(), xml: String::new() }, RichText::default()),
-            ],
-            ..Default::default()
-        };
-        let raw_toc = docx_save_toc(&raw_doc, Some(&empty_source)).unwrap();
-        assert!(raw_toc, "Raw TOC intent");
-        let raw_saved = export_preserving(&raw_doc, &Options { toc: raw_toc, ..Default::default() }, Some(&empty_source), FileKind::Docx).unwrap();
-        assert_toc_saved(&raw_saved.bytes, "Raw TOC intent save");
-
-        let default_toc = docx_save_toc(&headings, None).unwrap();
-        assert!(default_toc, "source=None default");
-        let default_saved = export_preserving(&headings, &Options { toc: default_toc, ..Default::default() }, None, FileKind::Docx).unwrap();
-        assert_toc_saved(&default_saved.bytes, "source=None default save");
-
-        let mut malformed = Package::new();
-        malformed.put("word/document.xml", b"<w:document".to_vec(), None);
-        assert!(docx_save_toc(&raw_doc, Some(&malformed)).is_err(), "source errors take precedence over Raw intent");
+        let inserted = Document { blocks: vec![headings.blocks[0].clone(), toc::block(2)], ..Default::default() };
+        for source in [Some(&empty_source), None] {
+            let saved = export_preserving(&inserted, &Options::default(), source, FileKind::Docx).unwrap();
+            assert_toc_saved(&saved.bytes, "inserted");
+            let back = import(&saved.bytes, &ImportOptions::default()).unwrap().doc;
+            assert_eq!(back.blocks[1].kind, inserted.blocks[1].kind);
+            let plain = export_preserving(&headings, &Options::default(), source, FileKind::Docx).unwrap();
+            assert!(!crate::docx::source_has_toc(&Package::read(&plain.bytes).unwrap()).unwrap());
+        }
     }
 }

@@ -450,6 +450,8 @@ impl SheetView {
 
     pub fn changed(&mut self, cx: &mut Context<Self>) {
         self.x.arrows.clear();
+        // Something was allowed since the last refusal.
+        if self.refused().is_some() { self.note = None; }
         // Manual calculation: whatever the command entered has its result.
         self.wb.sync_calc();
         // 模拟运算表 follow their inputs (IronCalc can't evaluate TABLE()).
@@ -458,6 +460,8 @@ impl SheetView {
             cx.notify();
             return;
         }
+        // 图表 show what the cells say now, as part of the same step.
+        if self.wb.refresh_charts() { self.history.amend(&self.wb); }
         self.notify_changed(cx);
     }
 
@@ -1925,7 +1929,7 @@ impl DocView for SheetView {
     fn status_items(&self, _cx: &App) -> Vec<SharedString> {
         let mut v = vec![];
         if self.x.brush.is_some() { v.push(crate::settings::tr("格式刷：选择要应用格式的单元格，按 Esc 退出","Format painter: select the cells to format, Esc to stop").into()); }
-        if let Some(n) = &self.note {
+        if let Some(n) = self.current_note() {
             v.push(n.clone());
         } else {
             let (row,column)=self.cursor();
@@ -2341,7 +2345,10 @@ impl Render for SheetView {
             } else {
                 let found = span(vr, vr, &rows).zip(span(vc, vc, &cols));
                 found.map(|((_, y1), (x0, x1))| {
+                    // Beside the cell, clear of its value and the fill handle; inside it
+                    // only when the window ends there (left of a filter's arrow).
                     let filter_here = self.wb.auto_filter(sheet).is_some_and(|f| f.range.0 == vr && vc >= f.range.1 && vc <= f.range.3);
+                    let left = if x1 + 18. <= self.grid_size.0 { x1 + 4. } else if filter_here { x1 - 30. } else { x1 - 16. };
                     let open = self.dv_menu == Some((vr, vc));
                     if open {
                         dv_panel = Some(self.dv_menu_el(vr, vc, x0, y1, window, cx));
@@ -2350,7 +2357,7 @@ impl Render for SheetView {
                         .id("dv-arrow")
                         .debug_selector(||"dv-arrow".to_string())
                         .absolute()
-                        .left(px(x1 - if filter_here { 30. } else { 16. }))
+                        .left(px(left))
                         .top(px(y1 - 17.))
                         .size(px(14.))
                         .flex()
@@ -3120,6 +3127,57 @@ mod validation_input_tests {
         let choice=wb.dv_choice_input(0,1,1,"001");
         submit_cell_input(&mut wb,0,1,1,&choice).unwrap();wb.model.evaluate();
         assert_eq!(wb.model.get_formatted_cell_value(0,1,1).unwrap(),"001");
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::{FileKind, SheetView, Workbook};
+    use gpui::{Entity, TestAppContext, px};
+    use pureoffice_opc::chart::ChartKind;
+
+    fn open(wb: Workbook, cx: &mut TestAppContext) -> (Entity<SheetView>, &mut gpui::VisualTestContext) {
+        cx.update(crate::input::bind_keys); cx.update(super::bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "live".into(), window, cx));
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        (view, cx)
+    }
+
+    /// 图表 of a reopened file follow a sort of their cells, in the same undo step.
+    #[gpui::test]
+    fn sorting_the_source_redraws_the_chart(cx: &mut TestAppContext) {
+        let mut wb = Workbook::new("live");
+        wb.fill(0, &[vec!["月".into(), "量".into()], vec!["一".into(), "3".into()], vec!["二".into(), "1".into()], vec!["三".into(), "2".into()]]).unwrap();
+        let chart = wb.chart_from_range(0, (1, 1, 4, 2), ChartKind::Column).unwrap();
+        wb.add_chart(0, chart, Some((1, 1, 4, 2))).unwrap();
+        let wb = Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "live").unwrap();
+        let (view, cx) = open(wb, cx);
+        let shown = |v: &SheetView| { let c = &v.wb.charts[0].chart; (c.categories.join(""), c.series[0].values.iter().map(|v| v.unwrap()).collect::<Vec<_>>()) };
+        view.update(cx, |v, cx| {
+            let before = shown(v);
+            // Picking cells alone doesn't make a step.
+            v.select((2, 2), (4, 2), cx); v.changed(cx); assert!(!v.dirty);
+            v.select((4, 2), (2, 1), cx);
+            v.sort(false, cx);
+            assert_eq!(shown(v), ("二三一".to_string(), vec![1., 2., 3.]));
+            v.undo(cx); assert_eq!(shown(v), before);
+            v.redo(cx); assert_eq!(shown(v), ("二三一".to_string(), vec![1., 2., 3.]));
+        });
+    }
+
+    /// The choices' arrow stands beside the cell, not over its value.
+    #[gpui::test]
+    fn the_validation_arrow_is_beside_its_cell(cx: &mut TestAppContext) {
+        use pureoffice_sheet::{DataValidation, DvKind, DvOperator};
+        let mut wb = Workbook::new("dv");
+        wb.fill(0, &[vec!["3".into()]]).unwrap();
+        wb.dv_add(0, DataValidation { sqref: "A1".into(), kind: DvKind::List, operator: DvOperator::Between, formula1: Some("\"1,2,3\"".into()), in_cell_dropdown: true, ..Default::default() }).unwrap();
+        let width = wb.model.get_column_width(0, 1).unwrap() as f32;
+        let (view, cx) = open(wb, cx);
+        cx.update(|window, app| { view.update(app, |v, cx| v.select((1, 1), (1, 1), cx)); window.draw(app).clear(); });
+        let arrow = cx.debug_bounds("dv-arrow").unwrap();
+        let grid = view.update(cx, |v, _| v.grid_origin.get());
+        assert!(f32::from(arrow.left() - grid.x) >= width, "{arrow:?} {grid:?} {width}");
     }
 }
 

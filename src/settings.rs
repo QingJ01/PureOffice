@@ -74,6 +74,9 @@ impl Preferences {
 fn path() -> std::path::PathBuf { crate::shared_store::library_dir().join("preferences.json") }
 
 pub fn load() {
+    // A test that opens a notes window keeps what is in force, see `prefs`.
+    #[cfg(test)]
+    if !path().exists() { prefs(); return; }
     let p = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice::<Preferences>(&b).ok()).unwrap_or_default();
     apply(p);
 }
@@ -105,6 +108,17 @@ pub fn apply_appearance(pref: &str) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = pref;
+}
+
+/// [`apply_appearance`] while the app runs. AppKit tells every window about
+/// the new look before the call returns, and GPUI reads the app in answer:
+/// that must happen outside the update the click came in.
+fn switch_appearance(pref: String, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        apply_appearance(&pref);
+        // 跟随系统 is known only now.
+        cx.update(|cx| { sync_dark(cx); refresh_open(cx); }).ok();
+    }).detach();
 }
 
 /// Draw light or dark as the preference and the system say; true when the look changed.
@@ -173,25 +187,33 @@ pub(crate) fn save(p: &Preferences) -> anyhow::Result<()> {
 
 /// Redraw every window's document after the theme or language changed.
 pub(crate) fn refresh_all(this: &mut Workspace, cx: &mut Context<Workspace>) {
-    fn refresh(ws: &mut Workspace, cx: &mut Context<Workspace>) {
-        ws.settings_filter.update(cx, |f, cx| { f.placeholder_color = Theme::text_disabled(); f.set_placeholder(tr("搜索快捷键", "Search shortcuts"), cx) });
-        ws.search.update(cx, |f, _| f.placeholder_color = Theme::text_disabled());
-        if let Some(editor) = &ws.editor {
-            editor.update(cx, |e, cx| { e.cache.borrow_mut().clear(); e.refresh_theme(); cx.notify(); });
-        }
-        cx.notify();
+    refresh_workspace(this, cx);
+    let me = cx.entity_id();
+    refresh_others(Some(me), cx);
+}
+
+/// [`refresh_all`] from outside a workspace.
+pub(crate) fn refresh_open(cx: &mut App) { refresh_others(None, cx); }
+
+fn refresh_workspace(ws: &mut Workspace, cx: &mut Context<Workspace>) {
+    ws.settings_filter.update(cx, |f, cx| { f.placeholder_color = Theme::text_disabled(); f.set_placeholder(tr("搜索快捷键", "Search shortcuts"), cx) });
+    ws.search.update(cx, |f, _| f.placeholder_color = Theme::text_disabled());
+    if let Some(editor) = &ws.editor {
+        editor.update(cx, |e, cx| { e.cache.borrow_mut().clear(); e.refresh_theme(); cx.notify(); });
     }
-    refresh(this, cx);
+    cx.notify();
+}
+
+fn refresh_others(me: Option<EntityId>, cx: &mut App) {
     // The other windows. Skip this workspace, and never read a window that is
     // mid-update (the one a click came from): GPUI panics on that, so ask
     // `is_active` first, which is None for a window on the update stack.
-    let me = cx.entity_id();
     for w in cx.windows() {
         if let Some(h) = w.downcast::<Workspace>()
             && h.is_active(cx).is_some()
-            && h.entity(cx).is_ok_and(|e| e.entity_id() != me)
+            && h.entity(cx).is_ok_and(|e| Some(e.entity_id()) != me)
         {
-            let _ = h.update(cx, |ws, _, cx| refresh(ws, cx));
+            let _ = h.update(cx, |ws, _, cx| refresh_workspace(ws, cx));
         }
     }
     crate::app::set_menus(cx);
@@ -517,7 +539,7 @@ impl Workspace {
         if p.quick_hotkey != old.quick_hotkey {
             if p.quick_hotkey { crate::quick_note::register(cx); } else { crate::quick_note::suspend_hotkey(); }
         }
-        if p.appearance != old.appearance { apply_appearance(&p.appearance); }
+        if p.appearance != old.appearance { switch_appearance(p.appearance.clone(), cx); }
         if p.spell_check != old.spell_check { cx.refresh_windows(); }
         if p.theme_id() != old.theme_id() || p.english != old.english || sync_dark(cx) {
             refresh_all(self, cx);

@@ -180,6 +180,7 @@ impl crate::Workbook {
         let Some(name) = self.sheet_name(sheet) else { return };
         let n = if insert { count } else { -count };
         self.drawings_shift(&name, rows, at, n);
+        self.charts_shift(&name, crate::data_validation::Shift { rows, at, count, insert });
         let s = self.x.sheet_mut(&name);
         let list = if rows { &mut s.row_breaks } else { &mut s.col_breaks };
         for b in list.iter_mut() { if *b >= at { *b = if n > 0 { *b + n } else { (*b + n).max(at) } } }

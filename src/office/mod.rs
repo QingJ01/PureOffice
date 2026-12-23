@@ -71,6 +71,10 @@ actions!(
         CloseTab,
         /// 关闭全部标签.
         CloseAllTabs,
+        /// 新建标签 ⌘T.
+        NewTab,
+        /// 回收站 (设置 is `app::OpenSettings`).
+        OpenTrash,
         /// 上一个标签 ⌃⇧⇥.
         PrevTab,
         /// 下一个标签 ⌃⇥.
@@ -113,6 +117,9 @@ pub fn set_menus(cx: &mut App) {
             name: APP_NAME.into(),
             items: vec![
                 MenuItem::action(tr("关于 PureOffice", "About PureOffice"), About),
+                MenuItem::separator(),
+                MenuItem::action(tr("设置…", "Settings…"), crate::app::OpenSettings),
+                MenuItem::action(tr("回收站", "Trash"), OpenTrash),
                 MenuItem::separator(),
                 MenuItem::os_submenu(tr("服务", "Services"), SystemMenuType::Services),
                 MenuItem::separator(),
@@ -196,6 +203,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action(tr("最小化", "Minimize"), Minimize),
                 MenuItem::action(tr("缩放", "Zoom"), ZoomWindow),
                 MenuItem::separator(),
+                MenuItem::action(tr("新建标签", "New Tab"), NewTab),
                 MenuItem::action(tr("上一个标签", "Previous Tab"), PrevTab),
                 MenuItem::action(tr("下一个标签", "Next Tab"), NextTab),
                 MenuItem::action(tr("关闭标签", "Close Tab"), CloseTab),
@@ -221,6 +229,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-shift-z", crate::editor::keymap::Redo, Some(SLIDES_HISTORY_KEY_CONTEXT)),
         KeyBinding::new("secondary-y", crate::editor::keymap::Redo, Some(SLIDES_HISTORY_KEY_CONTEXT)),
         KeyBinding::new("cmd-n", NewDoc, Some("Office")),
+        KeyBinding::new("cmd-t", NewTab, Some("Office")),
         KeyBinding::new("cmd-o", OpenDoc, Some("Office")),
         KeyBinding::new("cmd-s", SaveDoc, Some("Office")),
         KeyBinding::new("cmd-shift-s", SaveDocAs, Some("Office")),
@@ -597,7 +606,7 @@ pub fn templates() -> &'static [Template] {
         Template { id: "blank", name: "空白文档", desc: "A4 · 宋体五号 · 标准页边距", thumb: 0 },
         Template { id: "report", name: "工作报告", desc: "标题、目录、分章节正文与数据表", thumb: 1 },
         Template { id: "minutes", name: "会议纪要", desc: "会议信息表、议题与决议、待办事项", thumb: 2 },
-        Template { id: "gongwen", name: "公文通知", desc: "红头标题、仿宋正文、落款", thumb: 3 },
+        Template { id: "notice", name: "公文通知", desc: "红头标题、仿宋正文、落款", thumb: 3 },
         Template { id: "resume", name: "个人简历", desc: "基本信息、教育与工作经历", thumb: 4 },
         Template { id: "paper", name: "学术论文", desc: "摘要、关键词、章节与公式", thumb: 5 },
     ];
@@ -771,6 +780,10 @@ pub struct OfficeWindow {
     about: bool,
     /// 帮助 › 键盘快捷键 sheet.
     shortcuts: bool,
+    /// The document tabs' strip, and the (active tab, tabs, window width) it was last scrolled for.
+    tab_scroll: ScrollHandle,
+    tab_shown: (Option<usize>, usize, i32),
+    tab_follow: u8,
     /// The title bar's ＋ menu is open.
     new_menu: bool,
     /// 文件 → Backstage over the active document.
@@ -803,16 +816,19 @@ impl OfficeWindow {
         });
         let search_sub = cx.subscribe_in(&search, window, |w: &mut Self, _, ev: &crate::input::TextFieldEvent, window, cx| w.on_search(*ev, window, cx));
         // The system switched between light and dark (or the app's own look changed).
-        let appear_sub = cx.observe_window_appearance(window, |_, _, cx| if crate::settings::sync_dark(cx) { cx.notify(); });
+        let appear_sub = cx.observe_window_appearance(window, |_, _, cx| if crate::settings::sync_dark(cx) { cx.defer(crate::settings::refresh_open); });
+        let this_focus = cx.focus_handle();
+        // A click on the chrome lands on the shell: the document gets the keyboard back.
+        let shell_sub = cx.on_focus(&this_focus, window, |shell, window, cx| shell.restore_document_focus(None, false, window, cx));
         let focus_sub = cx.on_focus_lost(window, |shell, window, cx| shell.restore_document_focus(None, false, window, cx));
         let activation_sub = cx.observe_window_activation(window, |shell, window, cx| {
             if window.is_window_active() { shell.restore_document_focus(None, false, window, cx); }
         });
         let mut this = OfficeWindow {
-            focus: cx.focus_handle(),
+            focus: this_focus,
             active: None,
             tabs: vec![],
-            _subs: vec![appear_sub, focus_sub, activation_sub],
+            _subs: vec![appear_sub, shell_sub, focus_sub, activation_sub],
             nav: HomeNav::Start,
             recent: recent_docs(),
             backup_list: backups(),
@@ -835,6 +851,9 @@ impl OfficeWindow {
             protect: None,
             about: false,
             shortcuts: false,
+            tab_scroll: ScrollHandle::new(),
+            tab_shown: (None, 0, 0),
+            tab_follow: 0,
             new_menu: false,
             backstage: false,
             preview: None,
@@ -1179,6 +1198,12 @@ impl OfficeWindow {
         self.add_tab(DocOpen::Blank, window, cx);
     }
 
+    /// ⌘T: a blank document of the kind in front, a text one from the start page or a PDF.
+    pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let family = self.active_tab().map(|t| t.view.family()).filter(|f| chrome::NEW_KINDS.contains(f)).unwrap_or(pureoffice_opc::Family::Writer);
+        self.new_of(family, window, cx);
+    }
+
     /// 从模板新建 (start page tiles and the file menu).
     pub fn new_from_template(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         if id == "blank" {
@@ -1196,6 +1221,7 @@ impl OfficeWindow {
         }
         if self.tabs[ix].view.dirty(cx) && !self.write_backup_now(cx) { return; }
         self.active = Some(ix);
+        self.backstage = false;
         let handle = self.tabs[ix].view.focus_handle(cx);
         window.focus(&handle);
         cx.notify();
@@ -1423,6 +1449,7 @@ impl OfficeWindow {
             DocOpen::Backup(m, _) => m.id.clone(),
             _ => uuid::Uuid::new_v4().to_string(),
         };
+        self.backstage = false;
         self.tabs.push(Tab { backup_id, view, _sub: sub });
         self.active = Some(self.tabs.len() - 1);
         let handle = self.tabs[self.tabs.len() - 1].view.focus_handle(cx);
@@ -1742,7 +1769,7 @@ impl OfficeWindow {
                 rows = rows.child(
                     div().h(px(28.)).flex().items_center().justify_between().border_b_1().border_color(fluent::divider())
                         .child(div().text_size(px(13.)).child(crate::settings::tr(zh, en)))
-                        .child(div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(fluent::window_bg()).border_1().border_color(fluent::divider()).text_size(px(12.)).text_color(fluent::text_secondary()).child(*keys)),
+                        .child(div().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(fluent::window_bg()).border_1().border_color(fluent::divider()).text_size(px(12.)).text_color(fluent::text_secondary()).child(crate::shortcuts::keys(keys))),
                 );
             }
         }
@@ -2014,6 +2041,7 @@ const SHORTCUT_GROUPS: &[(&str, &[(&str, &str, &str)])] = &[
     (
         "窗口",
         &[
+            ("⌘T", "新建标签", "New Tab"),
             ("⌃⇥", "下一个标签", "Next Tab"),
             ("⌃⇧⇥", "上一个标签", "Previous Tab"),
         ],
@@ -2231,6 +2259,10 @@ impl OfficeWindow {
                     w.close_tab(0, window, cx);
                 }
             }))
+            .on_action(cx.listener(|w, _: &NewTab, window, cx| w.new_tab(window, cx)))
+            .on_action(|_: &crate::app::OpenSettings, _, cx| chrome::open_notes_view(crate::app::View::Settings, cx))
+            .on_action(|_: &OpenTrash, _, cx| chrome::open_notes_view(crate::app::View::Trash, cx))
+            .on_key_down(cx.listener(|w, ev: &KeyDownEvent, window, cx| if w.backstage && ev.keystroke.key == "escape" { w.close_backstage(window, cx); cx.stop_propagation(); }))
             .on_action(cx.listener(|w, _: &PrevTab, window, cx| w.cycle_tab(true, window, cx)))
             .on_action(cx.listener(|w, _: &NextTab, window, cx| w.cycle_tab(false, window, cx)))
             .on_action(cx.listener(|w, _: &ShowHome, _, cx| w.show_home(cx)))
@@ -2256,10 +2288,10 @@ impl OfficeWindow {
             .on_action(cx.listener(|w, _: &ZoomReset, window, cx| w.command_active(DocCommand::ZoomReset, window, cx)))
             .on_action(cx.listener(|w, _: &ZoomPageWidth, window, cx| w.command_active(DocCommand::ZoomPageWidth, window, cx)))
             .on_action(cx.listener(|w, _: &ToggleNav, window, cx| w.command_active(DocCommand::ToggleNav, window, cx)))
-            .child(self.title_bar(cx))
+            .child(self.title_bar(window, cx))
             .children(ribbon)
             .child(div().flex_1().min_h_0().min_w_0().w_full().flex().flex_col().child(body))
-            .children(self.fluent_status(cx))
+            .children(self.fluent_status(f32::from(window.viewport_size().width) < 600., cx))
             .children(toast)
             .children(self.overlay(cx))
             .into_any_element()
@@ -2911,6 +2943,23 @@ mod open_failure_atomicity_tests {
         });
         assert!(!missing.exists());
         assert_eq!(std::fs::read(&sentinel).unwrap(),sentinel_bytes);
+    }
+
+    /// Every tile of the start page has the document it says it opens, page setup included.
+    #[gpui::test]
+    fn every_template_tile_opens_its_document(cx:&mut TestAppContext) {
+        let _serial=TEST_LOCK.lock().unwrap();
+        let _settings=crate::settings::test_preferences_guard();
+        let (office,cx)=cx.add_window_view(OfficeWindow::new);
+        for t in super::templates() {
+            assert!(super::template_xml(t.id).is_some(),"{}.xml",t.id);
+            assert!(crate::assets::FILES.iter().any(|(name,_)|*name==format!("templates/{}.json",t.id)),"{}.json",t.id);
+            cx.update(|window,app| { office.update(app,|w,cx|w.new_from_template(t.id,window,cx)); window.draw(app).clear(); });
+            let blocks=cx.update(|_,app|office.read(app).active_writer_for_test().read(app).core.doc.blocks.len());
+            assert_eq!(blocks>1,t.id!="blank","{}",t.id);
+        }
+        let text=cx.update(|window,app| { office.update(app,|w,cx|w.new_from_template("notice",window,cx)); office.read(app).active_writer_for_test().read(app).core.doc.blocks.iter().map(|b|b.text.text.clone()).collect::<String>() });
+        assert!(text.contains("通知"),"{text}");
     }
 
     #[gpui::test]

@@ -74,14 +74,27 @@ impl SheetView {
         }
     }
 
-    /// Whether `g` is refused; says why in the status note.
-    pub fn refuse(&mut self, g: Guard, cx: &mut Context<Self>) -> bool {
-        if self.allowed(g) { return false }
-        self.note = Some(if g == Guard::Structure {
+    /// What the status note says when something is refused: `book` for the workbook's structure.
+    fn refusal(book: bool) -> &'static str {
+        if book {
             crate::settings::tr("工作簿结构受保护，不能添加、删除、重命名、移动或隐藏工作表。请先在「审阅」中撤销工作簿保护。", "The workbook structure is protected: sheets can't be added, deleted, renamed, moved or hidden. Unprotect the workbook on the Review tab first.")
         } else {
             crate::settings::tr("您试图更改的单元格或对象受保护，因而是只读的。若要修改，请先在「审阅」中撤销工作表保护（可能需要密码）。", "The cell or object you're trying to change is protected and therefore read-only. To change it, unprotect the sheet on the Review tab (you might need a password).")
-        }.into());
+        }
+    }
+
+    /// The status note is a refusal: whether by the workbook's structure.
+    pub(super) fn refused(&self) -> Option<bool> { let n = self.note.as_ref()?; [true, false].into_iter().find(|&book| n.as_ref() == Self::refusal(book)) }
+
+    /// The status note, unless it refuses for a protection there isn't any more (or not on this sheet).
+    pub(super) fn current_note(&self) -> Option<&SharedString> {
+        self.note.as_ref().filter(|_| match self.refused() { Some(true) => self.wb.structure_locked(), Some(false) => self.wb.is_sheet_protected(self.sheet()), None => true })
+    }
+
+    /// Whether `g` is refused; says why in the status note.
+    pub fn refuse(&mut self, g: Guard, cx: &mut Context<Self>) -> bool {
+        if self.allowed(g) { return false }
+        self.note = Some(Self::refusal(g == Guard::Structure).into());
         cx.notify();
         true
     }
@@ -281,8 +294,18 @@ mod tests {
         cx.simulate_keystrokes("enter");
         view.update(cx, |v, _| { assert!(v.dlg.is_some() && v.wb.is_sheet_protected(0)); });
         cx.update(|_, app| view.update(app, |v, cx| { let Some(super::Dlg::X(super::XDialog::Unprotect(d))) = &v.dlg else { panic!() }; d.password.update(cx, |f, cx| f.set_text("pw", cx)); }));
+        // The refusal in the status bar goes with the protection.
+        view.update(cx, |v, cx| { assert!(v.refuse(super::Guard::Cells, cx)); let note = v.note.clone().unwrap(); assert!(crate::office::DocView::status_items(v, cx).contains(&note)); });
         cx.simulate_keystrokes("enter");
-        view.update(cx, |v, cx| { assert!(v.dlg.is_none() && !v.wb.is_sheet_protected(0)); v.undo(cx); assert!(v.wb.is_sheet_protected(0)); });
+        view.update(cx, |v, cx| { assert!(v.dlg.is_none() && !v.wb.is_sheet_protected(0)); assert!(v.note.is_none()); v.undo(cx); assert!(v.wb.is_sheet_protected(0)); });
+        // Nor is it shown on a sheet that isn't protected.
+        view.update(cx, |v, cx| {
+            assert!(v.refuse(super::Guard::Cells, cx));
+            v.add_sheet(cx);
+            assert_eq!(v.sheet(), 1);
+            v.note = Some(SheetView::refusal(false).into());
+            assert!(v.current_note().is_none() && !crate::office::DocView::status_items(v, cx).contains(v.note.as_ref().unwrap()));
+        });
     }
 
     #[gpui::test]

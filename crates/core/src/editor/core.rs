@@ -204,8 +204,21 @@ fn formatting_snapshot(marks: &Marks) -> Marks {
     snapshot
 }
 
+/// `now` with the format it had before. What the text is stays as it is (a 域,
+/// a 拼音指南, a ring, a bookmark): files don't keep that in the old format, and
+/// it doesn't change while 修订 is on.
+fn before_format(now: &Marks, mut previous: Marks) -> Marks {
+    previous.tracked = now.tracked.clone();
+    previous.comment = now.comment.clone();
+    previous.inline = now.inline.clone();
+    previous.link = now.link.clone();
+    let (ext, old) = (now.ext(), previous.ext());
+    previous.ext_mut(|e| *e = crate::model::MarkExt { spacing: old.spacing, combine: old.combine, regular: old.regular, ..ext });
+    previous
+}
+
 fn track_format_mutation(marks: &mut Marks, metadata: Option<&crate::model::RevisionMetadata>, mutate: &impl Fn(&mut Marks)) {
-    let old = marks.format_revision.as_ref().map(|r| (*r.previous).clone()).unwrap_or_else(|| formatting_snapshot(marks));
+    let old = marks.format_revision.as_ref().map(|r| formatting_snapshot(&before_format(marks, (*r.previous).clone()))).unwrap_or_else(|| formatting_snapshot(marks));
     let existing = marks.format_revision.as_ref().map(|r| r.metadata.clone());
     let mut updated = marks.clone();
     mutate(&mut updated);
@@ -1534,7 +1547,9 @@ impl Core {
             }
             segments.push((start..end, marks));
         }
-        let insertion_marks = self.empty_para_marks(id).unwrap_or_else(|| source.marks_at(range.start));
+        let mut insertion_marks = self.empty_para_marks(id).unwrap_or_else(|| source.marks_at(range.start));
+        // As untracked: typing next to a 域 result is not part of the field.
+        if insertion_marks.field().is_some() { insertion_marks.clear_field(); }
         if segments.iter().any(|(_, marks)| marks.tracked.is_none() && marks.format_revision.is_some()) { self.reject_track_edit(TrackEditError::Formatting); return; }
 
         let has_deletion = segments.iter().any(|(_, m)| m.tracked.is_none());
@@ -1745,6 +1760,74 @@ impl Core {
         self.insert_object(InlineKind::Equation(src.to_string()))
     }
 
+    /// Insert an equation 独立成行: in a centred paragraph of its own, with
+    /// the text after the caret going on below it; returns its position.
+    pub fn insert_display_equation(&mut self, src: &str) -> Option<Pos> {
+        if self.guard_pending_moves() { return None; }
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return None; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        let p = self.delete_selection_inner();
+        self.sel = Selection::caret(p);
+        let mut own = RichText::default();
+        own.push(EQUATION, Marks { inline: Some(crate::docxml::to_inline(InlineKind::Equation(src.to_string()))), ..Default::default() });
+        self.place_alone(own)
+    }
+
+    /// 独立成行 on or off for the equation at `p`: its own centred paragraph,
+    /// or in the line (at the left when nothing else is there).
+    pub fn set_equation_display(&mut self, p: Pos, display: bool) {
+        if self.guard_pending_moves() { return; }
+        if self.doc.tracking.enabled { self.reject_track_edit(TrackEditError::Object); return; }
+        let Some(block) = self.block(p.block) else { return };
+        if self.object_at(p).is_none_or(|o| o.equation().is_none()) { return; }
+        if block.is_display_equation() == display || self.is_code(p.block) { return; }
+        // With its marks: a 批注 or 书签 on it goes along.
+        let range = p.offset..p.offset + EQUATION.len();
+        let own = block.text.slice(range.clone());
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if !display {
+            if let Some(b) = self.block_mut(p.block) { b.align = Align::Left; }
+            return;
+        }
+        if let Some(t) = self.text_mut(p.block) { t.replace(range, &RichText::default()); }
+        self.sel = Selection::caret(p);
+        self.place_alone(own);
+    }
+
+    /// The equation `text` at the caret in a centred paragraph of its own (no checkpoint).
+    fn place_alone(&mut self, text: RichText) -> Option<Pos> {
+        let p = self.sel.head;
+        if self.is_code(p.block) || p.block == TITLE { return None; }
+        let block = self.block(p.block)?.clone();
+        let mut own = Block::new(BlockKind::Text, text);
+        own.align = Align::Center;
+        let mut id = own.id;
+        if block.text.is_empty() && matches!(block.kind, BlockKind::Text) {
+            id = p.block;
+            let b = self.block_mut(id)?;
+            (b.text, b.align) = (own.text, own.align);
+        } else if p.offset == 0 && !block.text.is_empty() && !block.kind.is_list() {
+            self.insert_before(p.block, own);
+        } else {
+            // Under a list item, so that its numbering goes on.
+            let inside = !block.folded && (block.kind.is_list() || !block.children.is_empty());
+            let tail = self.text_mut(p.block)?.split_off(p.offset);
+            let mut below = vec![own];
+            if !tail.is_empty() {
+                let mut b = Block::new(if inside { BlockKind::Text } else { block.kind.clone().reset_for_split() }, tail);
+                (b.align, b.bg, b.para) = (block.align, block.bg.clone(), block.para);
+                b.ext = block.ext.as_ref().and_then(|e| e.for_split());
+                below.push(b);
+            }
+            if inside { self.block_mut(p.block)?.children.splice(0..0, below); } else { let after = self.fold_end(p.block); self.insert_all_after(after, below); }
+        }
+        self.pending_marks = None;
+        self.sel = Selection::caret(Pos::new(id, EQUATION.len()));
+        Some(Pos::new(id, 0))
+    }
+
     /// Insert a 按钮 at the caret; returns its position.
     pub fn insert_button(&mut self, b: &InlineButton) -> Option<Pos> {
         self.insert_object(InlineKind::Button(b.clone()))
@@ -1833,12 +1916,7 @@ impl Core {
                 if !drop {
                     if let Some(revision) = marks.format_revision.take() {
                         if !accept {
-                            let mut previous = *revision.previous;
-                            previous.tracked = marks.tracked.clone();
-                            previous.comment = marks.comment.clone();
-                            previous.inline = marks.inline.clone();
-                            previous.link = marks.link.clone();
-                            marks = previous;
+                            marks = before_format(&marks, *revision.previous);
                         }
                         changed = true;
                     }
@@ -2041,12 +2119,7 @@ impl Core {
                     {
                         if !accept {
                             let revision = marks.format_revision.take().unwrap();
-                            let mut previous = *revision.previous;
-                            previous.tracked = marks.tracked.clone();
-                            previous.comment = marks.comment.clone();
-                            previous.inline = marks.inline.clone();
-                            previous.link = marks.link.clone();
-                            marks = previous;
+                            marks = before_format(&marks, *revision.previous);
                         } else { marks.format_revision = None; }
                         local = true;
                     }
@@ -2899,7 +2972,8 @@ impl Core {
             if tail.is_empty() { new_kind } else { block.kind.clone().reset_for_split() },
             tail,
         );
-        nb.align = block.align;
+        // Text below an equation 独立成行 doesn't stand in the middle with it.
+        nb.align = if block.is_display_equation() { Align::Left } else { block.align };
         if !nb.text.is_empty() {
             nb.bg = block.bg.clone();
         }
@@ -6577,6 +6651,74 @@ mod tests {
                     assert_eq!(c.sel.head.offset, t.len());
                 }
                 None => assert!(!t.contains(EQUATION), "{typed_text}"),
+            }
+        }
+    }
+
+    #[test]
+    fn display_equations_stand_in_a_paragraph_of_their_own() {
+        let shape = |c: &Core| c.doc.blocks.iter().map(|b| (b.text.text.replace(EQUATION, "∑"), b.is_display_equation(), b.children.iter().map(|b| b.text.text.replace(EQUATION, "∑")).collect::<Vec<_>>())).collect::<Vec<_>>();
+        let row = |t: &str, d: bool| (t.to_string(), d, vec![]);
+        // At the end, in the middle and at the start of a paragraph; in an empty one.
+        for (offset, want) in [
+            (4, vec![row("abcd", false), row("∑", true), row("", false)]),
+            (2, vec![row("ab", false), row("∑", true), row("cd", false), row("", false)]),
+            (0, vec![row("∑", true), row("abcd", false), row("", false)]),
+        ] {
+            let mut c = doc("<title>T</title><p>abcd</p><p></p>");
+            let before = c.doc.clone();
+            let first = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(first, offset));
+            let p = c.insert_display_equation("x^2").unwrap();
+            assert_eq!(shape(&c), want);
+            assert_eq!((c.equation_source(p).as_deref(), c.sel), (Some("x^2"), Selection::caret(Pos::new(p.block, EQUATION.len()))));
+            // Enter below it goes back to the left.
+            c.enter();
+            assert_eq!(c.block(c.sel.head.block).unwrap().align, Align::Left);
+            c.undo();
+            c.undo();
+            assert_eq!(c.doc, before);
+        }
+        let mut c = doc("<title>T</title><p>abcd</p><p></p>");
+        let empty = id(&c, 2);
+        c.sel = Selection::caret(Pos::new(empty, 0));
+        assert_eq!(c.insert_display_equation("y").unwrap().block, empty);
+        // A list item keeps it, so the numbers go on.
+        let mut c = doc("<title>T</title><ol><li seq=\"1\">ab</li><li seq=\"auto\">c</li></ol>");
+        let item = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(item, 1));
+        c.insert_display_equation("y").unwrap();
+        assert_eq!(shape(&c)[0], ("a".to_string(), false, vec!["∑".to_string(), "b".to_string()]));
+        assert_eq!(c.doc.blocks.len(), 2);
+        // The checkbox on an equation in the line, and off again.
+        let mut c = doc("<title>T</title><p>ab</p>");
+        let b = id(&c, 1);
+        c.sel = Selection::caret(Pos::new(b, 1));
+        let p = c.insert_equation("z").unwrap();
+        c.set_equation_display(p, true);
+        assert_eq!(shape(&c), vec![row("a", false), row("∑", true), row("b", false)]);
+        let p = Pos::new(c.doc.blocks[1].id, 0);
+        c.set_equation_display(p, false);
+        assert_eq!(shape(&c), vec![row("a", false), row("∑", false), row("b", false)]);
+        assert_eq!(c.equation_source(p).as_deref(), Some("z"));
+        // A 批注 and a 书签 on it go along, in a line with text, alone in one and
+        // at a list item, and stay when it goes back; saved, they are still on it.
+        for (xml, offset) in [("<title>T</title><p>ab</p>", 1), ("<title>T</title><p></p>", 0), ("<title>T</title><ul><li>ab</li></ul>", 2)] {
+            let mut c = doc(xml);
+            let b = id(&c, 1);
+            c.sel = Selection::caret(Pos::new(b, offset));
+            let p = c.insert_equation("z").unwrap();
+            c.doc.comments.push(crate::model::Comment::new("1", "Bo", "2026-12-23", "对吗"));
+            c.text_mut(p.block).unwrap().update_marks(p.offset..p.offset + EQUATION.len(), |m| m.comment = Some("1".into()));
+            c.sel = Selection { anchor: p, head: Pos::new(b, offset + EQUATION.len()) };
+            assert!(c.add_bookmark("式一"));
+            let marked = |d: &Document| { let mut out = vec![]; d.for_each_block(|b| for (_, m) in b.text.spans() { if m.inline.as_ref().is_some_and(|i| i.equation().is_some()) { out.push((b.is_display_equation(), m.comment.is_some(), m.ext().bookmark)); } }); out };
+            for display in [true, false, true] {
+                let at = c.bookmark("式一").unwrap();
+                c.set_equation_display(Pos::new(at.0, at.1.start), display);
+                assert_eq!(marked(&c.doc), [(display, true, Some("式一".into()))], "{xml}");
+                let back = crate::docx::import(&crate::docx::export(&c.doc, &Default::default()).bytes, &Default::default()).unwrap().doc;
+                assert_eq!(marked(&back), marked(&c.doc), "{xml}");
             }
         }
     }

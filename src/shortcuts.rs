@@ -125,6 +125,7 @@ pub fn windows_keys(s: &str) -> String {
             "↑" => { key = "Home".into(); ctrl = true; } "↓" => { key = "End".into(); ctrl = true; }
             _ => ctrl = true,
         } }
+        if key == "⇥" { key = "Tab".into(); }
         let parts: Vec<&str> = [(ctrl, "Ctrl"), (alt, "Alt"), (shift, "Shift")].into_iter().filter(|(on, _)| *on).map(|(_, n)| n).chain(Some(key.as_str())).collect();
         out.push_str(&parts.join(if spaced { " + " } else { "+" }));
         i = j + key_len;
@@ -539,6 +540,7 @@ mod key_text_tests {
         assert_eq!(w("搜索(⌘ + J)"), "搜索(Ctrl + J)");
         assert_eq!(w("⌘ + ⌥ + Home"), "Ctrl + Alt + Home");
         assert_eq!(w("⌘C / ⌘X / ⌘V"), "Ctrl+C / Ctrl+X / Ctrl+V");
+        assert_eq!(w("⌃⇧⇥ / ⌥⌘M / ⌘="), "Ctrl+Shift+Tab / Ctrl+Alt+M / Ctrl+=");
         assert_eq!(w("⌘⇧← / ⌘⇧↓"), "Shift+Home / Ctrl+Shift+End");
         assert_eq!(w("按 ⌘ N 新建，⌘ ,"), "按 Ctrl+N 新建，Ctrl+,");
         assert_eq!(w("On macOS, <code>⌘ ⌃ ⇧ 4</code>"), "On macOS, <code>⌘ ⌃ ⇧ 4</code>");

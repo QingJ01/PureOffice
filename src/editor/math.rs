@@ -200,7 +200,7 @@ impl Math {
                         while end < missing.len() && missing[end] == missing[end - 1] + 1 { end += 1; }
                         let text: String = missing[k..end].iter().map(|&i| glyphs[i].0).collect();
                         let gx = glyphs[missing[k]].1;
-                        let span = Span { text, font: "PingFang SC".into(), size, bold: font.weight >= FontWeight::BOLD, italic: font.style == FontStyle::Italic, color: ink(*color), bg: None, underline: false, strike: false };
+                        let span = Span { text, font: crate::theme::CJK_FONT.into(), size, bold: font.weight >= FontWeight::BOLD, italic: font.style == FontStyle::Italic, color: ink(*color), bg: None, underline: false, strike: false };
                         out.push(P::Text { x: ox + x + gx, y: oy + y - asc, w: f32::from(line.width) - gx + size, align: PdfAlign::Left, line: asc + desc, spans: vec![span] });
                         k = end;
                     }
@@ -679,7 +679,7 @@ impl Engine<'_> {
         let font = Font {
             family: cx.family.into(),
             features: FontFeatures::default(),
-            fallbacks: Some(FontFallbacks::from_fonts(vec!["PingFang SC".into()])),
+            fallbacks: Some(crate::theme::fallbacks(false)),
             weight: if cx.bold { FontWeight::BOLD } else { FontWeight::NORMAL },
             style: if cx.italic { FontStyle::Italic } else { FontStyle::Normal },
         };
