@@ -1,7 +1,7 @@
 #![deny(missing_docs)]
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::vec::Vec;
 
@@ -18,11 +18,13 @@ use crate::{
             new_parser_english,
             static_analysis::StaticResult,
             stringify::{
-                rename_defined_name_in_node, to_english_string, to_localized_string, to_rc_format,
+                rename_defined_name_in_node, to_english_string, to_localized_string,
+                to_plain_string, to_rc_format,
             },
+            table_ref::{absolute_area, table_of, visit_references, TableRef},
             ArrayNode, CompletionContext, NamedVariable, Node, Parser,
         },
-        token::{get_error_by_name, Error, OpProduct, OpSum, OpUnary},
+        token::{get_error_by_name, Error, OpProduct, OpSum, OpUnary, TableReference},
         types::*,
         utils::{self, is_valid_column_number, is_valid_identifier, is_valid_row},
     },
@@ -231,7 +233,13 @@ pub struct Model<'a> {
     /// (`parse_formulas`), extended when a formula is added. See
     /// `shared_formula_index`.
     pub(crate) shared_formula_lookup: Vec<SharedFormulaLookup>,
+    /// pureoffice: see [Model::watch_computed_ranges]. `None`: not watching.
+    pub(crate) computed_ranges: Option<HashSet<ComputedRange>>,
 }
+
+/// pureoffice: a formula cell and the corners of a range it reads that its
+/// text does not name. See [Model::watch_computed_ranges].
+pub type ComputedRange = (CellReferenceIndex, CellReferenceIndex, CellReferenceIndex);
 
 /// Formula text to index in `Worksheet::shared_formulas`, for one sheet.
 #[derive(Default)]
@@ -301,6 +309,7 @@ impl<'a> Model<'a> {
                 absolute_column,
                 row,
                 column,
+                table: _,
             } => {
                 let mut row1 = *row;
                 let mut column1 = *column;
@@ -334,6 +343,7 @@ impl<'a> Model<'a> {
                 absolute_column2,
                 row2,
                 column2,
+                table: _,
             } => {
                 let mut row_left = *row1;
                 let mut column_left = *column1;
@@ -454,6 +464,7 @@ impl<'a> Model<'a> {
                     && left2.row == right2.row
                     && left2.column == right2.column
                 {
+                    self.note_computed_range(cell, left1, right2);
                     return CalcResult::Range {
                         left: left1,
                         right: right2,
@@ -657,6 +668,138 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// pureoffice: replaces the workbook's tables (created, resized or
+    /// removed by the caller) and gives them to the parser, so formulas typed
+    /// from now on resolve `Table1[Column]` against the current ranges.
+    /// Structured references in stored formulas are resolved again: they follow
+    /// a table that grew, shrank or moved, and a renamed table or column. One
+    /// whose table or column is gone stays as a plain range. Returns whether
+    /// any formula changed; the caller evaluates.
+    pub fn set_tables(&mut self, tables: HashMap<String, Table>) -> bool {
+        self.parser.set_tables(tables.clone());
+        let old = std::mem::replace(&mut self.workbook.tables, tables);
+        let mut changed = false;
+        for sheet in 0..self.parsed_formulas.len() {
+            for index in 0..self.parsed_formulas[sheet].len() {
+                let mut node = (*self.parsed_formulas[sheet][index].0).clone();
+                let mut edited = false;
+                visit_references(&mut node, &mut |n| {
+                    if let Some(new) = self.resolve_table_ref(sheet, n, &old) {
+                        edited |= *n != new;
+                        *n = new;
+                    }
+                });
+                if edited {
+                    if let Some(ws) = self.workbook.worksheets.get_mut(sheet) {
+                        ws.shared_formulas[index] = to_rc_format(&node);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.parsed_formulas = vec![];
+            self.parse_formulas();
+        }
+        changed
+    }
+
+    /// What a structured reference in a formula of `sheet` refers to now, or
+    /// `None` for any other reference. `old` are the tables until now.
+    fn resolve_table_ref(
+        &mut self,
+        sheet: usize,
+        node: &Node,
+        old: &HashMap<String, Table>,
+    ) -> Option<Node> {
+        let mut plain = node.clone();
+        let label = table_of(&mut plain)?.take()?;
+        let area = absolute_area(node)?;
+        let on_sheet = self.workbook.worksheets.get(area.0 as usize)?.get_name();
+        let context = CellReferenceRC {
+            sheet: self.workbook.worksheets.get(sheet)?.get_name(),
+            row: 1,
+            column: 1,
+        };
+        let before = old.get(&label.table);
+        let distinct_ids = |t: &Table| {
+            let ids: std::collections::HashSet<u32> = t.columns.iter().map(|c| c.id).collect();
+            ids.len() == t.columns.len()
+        };
+        let tables = &self.workbook.tables;
+        let parser = &mut self.parser;
+        let mut resolve = |table: &Table| -> Option<Node> {
+            // The column's id tells it from another that has its name now. The
+            // name decides when the table until now had no such column, or the
+            // ids (a file's) are not one a column.
+            let by_id = before.filter(|b| distinct_ids(b) && distinct_ids(table));
+            let column = |name: &String| -> Option<String> {
+                let was = by_id.and_then(|b| b.columns.iter().find(|c| c.name == *name));
+                let now = table.columns.iter().find(|c| match was {
+                    Some(was) => c.id == was.id,
+                    None => c.name == *name,
+                });
+                Some(now?.name.clone())
+            };
+            let columns = match &label.columns {
+                None => None,
+                Some(TableReference::ColumnReference(c)) => {
+                    Some(TableReference::ColumnReference(column(c)?))
+                }
+                Some(TableReference::RangeReference((a, b))) => {
+                    Some(TableReference::RangeReference((column(a)?, column(b)?)))
+                }
+            };
+            let text = TableRef::new(&table.name, &label.specifier, &columns)?.text();
+            Some(parser.parse(&text, &context)).filter(|n| absolute_area(n).is_some())
+        };
+        if let Some(table) = tables
+            .get(&label.table)
+            .filter(|t| t.sheet_name == on_sheet)
+        {
+            return Some(resolve(table).unwrap_or(plain));
+        }
+        // Renamed, or the formula came along with a copy of the sheet.
+        let renamed = tables
+            .values()
+            .filter(|t| t.sheet_name == on_sheet)
+            .find_map(|t| resolve(t).filter(|n| absolute_area(n) == Some(area)));
+        Some(renamed.unwrap_or(plain))
+    }
+
+    /// pureoffice: whether evaluation notes, from now on, the ranges that
+    /// only become known as it runs: what INDIRECT and OFFSET give, and ranges
+    /// with such an end. Returns those noted since the last call, each with
+    /// the cell whose formula asked for it.
+    pub fn watch_computed_ranges(&mut self, on: bool) -> HashSet<ComputedRange> {
+        let next = on.then(HashSet::new);
+        std::mem::replace(&mut self.computed_ranges, next).unwrap_or_default()
+    }
+
+    pub(crate) fn note_computed_range(
+        &mut self,
+        cell: CellReferenceIndex,
+        left: CellReferenceIndex,
+        right: CellReferenceIndex,
+    ) {
+        if let Some(noted) = &mut self.computed_ranges {
+            noted.insert((cell, left, right));
+        }
+    }
+
+    /// pureoffice: recalculates one sheet (Shift+F9 in manual calculation):
+    /// the workbook is evaluated, then every other sheet gets back the
+    /// results it had, so only `sheet` shows new values.
+    pub fn evaluate_sheet(&mut self, sheet: u32) {
+        let before: Vec<_> = self.workbook.worksheets.iter().map(|w| w.sheet_data.clone()).collect();
+        self.evaluate();
+        for (i, (w, data)) in self.workbook.worksheets.iter_mut().zip(before).enumerate() {
+            if i as u32 != sheet {
+                w.sheet_data = data;
+            }
+        }
+    }
+
     /// pureoffice: evaluates `formula` (English, `=` optional) written for
     /// `anchor` as if it were in `cell` on `sheet`, the way a data-validation
     /// rule applies one formula to its whole range: relative references move
@@ -727,6 +870,7 @@ impl<'a> Model<'a> {
                 absolute_column,
                 row,
                 column,
+                table: _,
             } => {
                 let mut row1 = *row;
                 let mut column1 = *column;
@@ -760,6 +904,7 @@ impl<'a> Model<'a> {
                 absolute_row1,
                 absolute_column2,
                 sheet_name: _,
+                table: _,
             } => {
                 let r1 = if *absolute_row1 {
                     *row1
@@ -1898,6 +2043,7 @@ impl<'a> Model<'a> {
             workbook,
             parsed_formulas,
             shared_formula_lookup: Vec::new(),
+            computed_ranges: None,
             shared_strings,
             parsed_defined_names: HashMap::new(),
             parser,
@@ -1915,6 +2061,8 @@ impl<'a> Model<'a> {
 
         model.parse_formulas();
         model.parse_defined_names();
+        // pureoffice: the rules read the results the workbook came with.
+        model.keep_results();
         model.evaluate_conditional_formatting();
 
         Ok(model)
@@ -2222,6 +2370,35 @@ impl<'a> Model<'a> {
             },
             None => Ok(None),
         }
+    }
+
+    /// pureoffice: like [Model::get_cell_formula], with the ranges structured
+    /// references stand for instead of the references.
+    pub fn get_cell_formula_ranges(
+        &self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+    ) -> Result<Option<String>, String> {
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let Some(index) = worksheet.cell(row, column).and_then(|c| c.get_formula()) else {
+            return Ok(None);
+        };
+        let (formula, _static_result) = self
+            .parsed_formulas
+            .get(sheet as usize)
+            .ok_or("missing sheet")?
+            .get(index as usize)
+            .ok_or("missing formula")?;
+        let cell_ref = CellReferenceRC {
+            sheet: worksheet.get_name(),
+            row,
+            column,
+        };
+        Ok(Some(format!(
+            "={}",
+            to_plain_string(formula, &cell_ref, self.locale, self.language)
+        )))
     }
 
     /// Returns the text for the formula in (`sheet`, `row`, `column`) in English if any

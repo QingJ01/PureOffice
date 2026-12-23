@@ -73,7 +73,7 @@ fn thumb_blocks(blocks: &[crate::model::Block], budget: &mut usize, depth: usize
                 let nr = t.rows.len().min(6); let nc = t.col_widths.len().min(6);
                 let rows = t.rows.iter().take(nr).enumerate().map(|(r, row)| row.iter().take(nc).enumerate().map(|(c, cell)| {
                     crate::model::TableCell { blocks: thumb_blocks(&cell.blocks, budget, depth + 1, numbers, eqnos), bg: cell.bg.clone(), border: cell.border.clone(), valign: cell.valign.clone(),
-                        colspan: cell.colspan.min((nc - c) as u32), rowspan: cell.rowspan.min((nr - r) as u32) }
+                        colspan: cell.colspan.min((nc - c) as u32), rowspan: cell.rowspan.min((nr - r) as u32), vertical: cell.vertical }
                 }).collect()).collect();
                 BlockKind::Table(crate::model::Table { column_grid: None, column_revisions: vec![None; t.ncols().min(nc)], col_widths: t.col_widths.iter().take(nc).copied().collect(), col_aligns: t.col_aligns.iter().take(nc).copied().collect(), header_rows: t.header_rows.min(nr), header_col: t.header_col, row_revisions: t.row_revisions.iter().take(nr).cloned().collect(), rows })
             }
@@ -246,7 +246,7 @@ fn thumb_block_in(b: &crate::model::Block, depth: usize, inherited: Hsla, quote:
     if b.kind.has_text() {
         let runs = b.text.runs.iter().map(|r| {
             let mut f = font(if r.marks.code { theme::MONO_FONT } else { theme::UI_FONT });
-            f.weight = if r.marks.bold { FontWeight::BOLD } else { bs::weight(&b.kind) };
+            f.weight = if r.marks.bold { FontWeight::BOLD } else if r.marks.regular() { FontWeight::NORMAL } else { bs::weight(&b.kind) };
             if r.marks.italic || quote { f.style = FontStyle::Italic; }
             let mut ink = if r.marks.link.is_some() { Theme::link() } else { r.marks.text_color.as_ref().and_then(|c| theme::text_color(&c.0)).map(bs::display_ink).unwrap_or(color) };
             if done { ink.a = 0.5; }

@@ -25,7 +25,7 @@ pub(super) fn has_referenced_series_names(presentation:&pureoffice_slides::Prese
         .any(|series|series.child("tx").is_some_and(|tx|tx.find("strRef").is_some()))
 }
 
-fn kind_label(kind:ChartKind)->(&'static str,&'static str){match kind{ChartKind::Column=>("柱形","Column"),ChartKind::Bar=>("条形","Bar"),ChartKind::Line=>("折线","Line"),ChartKind::Pie=>("饼图","Pie"),ChartKind::Combo=>("组合图","Combo")}}
+fn kind_label(kind:ChartKind)->(&'static str,&'static str){match kind{ChartKind::Column=>("柱形","Column"),ChartKind::Bar=>("条形","Bar"),ChartKind::Line=>("折线","Line"),ChartKind::Pie=>("饼图","Pie"),ChartKind::Combo=>("组合图","Combo"),other=>other.label()}}
 
 impl SlidesView {
     pub fn edit_chart_series(&mut self,window:&mut Window,cx:&mut Context<Self>){
@@ -79,7 +79,7 @@ impl SlidesView {
         let viewport=window.viewport_size();let width=(f32::from(viewport.width)-32.).clamp(0.,480.);
         let title=tr("图表系列设置","Chart series settings");
         let mut kinds=fd::segments();
-        for (id,kind) in [("column",ChartKind::Column),("bar",ChartKind::Bar),("line",ChartKind::Line),("pie",ChartKind::Pie),("combo",ChartKind::Combo)]{
+        for kind in ChartKind::ALL{let id=format!("{kind:?}").to_lowercase();
             let (zh,en)=kind_label(kind);let selector=format!("slides-chart-kind-{id}");let mut button=fd::segment(SharedString::from(selector.clone()),tr(zh,en),dialog.draft.kind==kind,F).debug_selector(move||selector.clone());
             button=button.on_click(cx.listener(move|view,_,_,cx|view.chart_editor_change_kind(kind,cx)));kinds=kinds.child(button);
         }
@@ -115,7 +115,7 @@ mod tests {
     use pureoffice_opc::chart::{Chart,ChartKind,Series,SeriesPlot};
 
     fn combo_chart(count:usize)->Chart{
-        let series=(0..count).map(|index|Series{name:format!("Series {index}"),values:vec![Some(index as f64+1.),None,Some(index as f64+3.)],category_formula:None,value_formula:None,plot:Some(if index+1==count{SeriesPlot::Line}else{SeriesPlot::Column})}).collect();
+        let series=(0..count).map(|index|Series{name:format!("Series {index}"),values:vec![Some(index as f64+1.),None,Some(index as f64+3.)],category_formula:None,value_formula:None,plot:Some(if index+1==count{SeriesPlot::Line}else{SeriesPlot::Column}),x:None}).collect();
         Chart{title:"Series editor".into(),kind:ChartKind::Combo,categories:vec!["A".into(),"B".into(),"C".into()],series,colors:vec![]}
     }
     fn referenced_name_presentation()->(pureoffice_slides::Presentation,u32,String){
@@ -197,7 +197,7 @@ mod tests {
         cx.update(crate::input::bind_keys);let mut presentation=pureoffice_slides::Presentation::new();let id=presentation.add_chart(0,combo_chart(24)).unwrap();
         let(host,cx)=cx.add_window_view(move|window,cx|{
             let slides=cx.new(|cx|SlidesView::build(presentation,None,"Series editor host layout".into(),window,cx));
-            slides.update(cx,|view,_|{view.ribbon.tab=2;view.selected=Some(view.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());view.dirty=false;view.undo.clear();view.redo.clear();});
+            slides.update(cx,|view,_|{view.ribbon.tab=crate::slides::ribbon::ribbon().tabs.iter().position(|t|t.id=="sl-format").unwrap();view.selected=Some(view.pres.slides[0].shapes.iter().position(|shape|shape.id==id).unwrap());view.dirty=false;view.undo.clear();view.redo.clear();});
             RibbonHost{slides}
         });
         let slides=host.update(cx,|host,_|host.slides.clone());

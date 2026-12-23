@@ -77,6 +77,16 @@ pub use model::get_milliseconds_since_epoch;
 pub use model::FmtSettings;
 pub use model::Model;
 pub use user_model::BorderArea;
+pub use user_model::csv_size;
 pub use user_model::ClipboardData;
 pub use user_model::UserModel;
 pub use utils::get_all_timezones;
+
+/// PureOffice: the names of every built-in function in `language_id`, in the
+/// order of IronCalc's function catalogue (for an insert-function picker).
+pub fn function_names(language_id: &str) -> Result<Vec<String>, String> {
+    let language = language::get_language(language_id)?;
+    Ok(functions::Function::into_iter()
+        .map(|f| f.to_localized_name(language))
+        .collect())
+}

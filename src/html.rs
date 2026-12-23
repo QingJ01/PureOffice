@@ -199,6 +199,17 @@ impl Writer<'_> {
                 self.blocks(&b.children, depth, out);
                 out.push_str("</div></div>");
             }
+            // 图表: the title and its data as a table (no canvas in HTML).
+            BlockKind::Chart(c) => {
+                let _ = write!(out, "<figure class=\"chart\"><figcaption>{}</figcaption><table>", esc(&c.chart.title));
+                let (zh, en) = pureoffice_opc::chart::X_HEAD;
+                for (i, row) in c.chart.data_rows("", crate::settings::tr(zh, en)).iter().enumerate() {
+                    out.push_str("<tr>");
+                    for (j, cell) in row.iter().enumerate() { let tag = if i == 0 || j == 0 { "th" } else { "td" }; let _ = write!(out, "<{tag}>{}</{tag}>", esc(cell)); }
+                    out.push_str("</tr>");
+                }
+                out.push_str("</table></figure>");
+            }
             BlockKind::Divider => out.push_str("<hr>"),
             BlockKind::PageBreak => out.push_str("<hr class=\"page-break\" style=\"border:none;border-top:1px dashed #ccc\">"),
             BlockKind::Section { .. } => out.push_str("<hr class=\"section-break\" style=\"border:none;border-top:1px double #ccc\">"),
@@ -417,6 +428,7 @@ fn inline(t: &RichText) -> String {
         if let Some(c) = m.bg_color.as_ref().and_then(|c| theme::bg_color(&c.0)) {
             let _ = write!(style, "background:{};", css(c));
         }
+        if m.regular() { style.push_str("font-weight:400;"); }
         if !style.is_empty() {
             x = format!("<span style=\"{style}\">{x}</span>");
         }

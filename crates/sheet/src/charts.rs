@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const CHART_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 const DRAWING_CT: &str = "application/vnd.openxmlformats-officedocument.drawing+xml";
 const MANIFEST: &str = "xl/pureoffice-chart-ranges.json";
-const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
-const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+pub(crate) const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(crate) const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+pub(crate) const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const MAX_ROWS: u32 = 1_048_576;
 const MAX_COLUMNS: u32 = 16_384;
@@ -92,7 +92,7 @@ fn valid_rect(rect: ChartRect) -> bool {
         && rect.x >= 0. && rect.y >= 0. && rect.width > 0. && rect.height > 0.
 }
 
-fn to_emu(pixels: f64) -> Option<i64> {
+pub(crate) fn to_emu(pixels: f64) -> Option<i64> {
     if !pixels.is_finite() || pixels < 0. { return None; }
     let emu = (pixels * EMU_PER_PIXEL).round();
     (emu.is_finite() && emu < i64::MAX as f64).then_some(emu as i64)
@@ -106,7 +106,7 @@ fn validate_chart_kind(chart: &Chart) -> Result<(), Error> {
     chart.validate().map_err(|error|Error::Corrupt(error.into()))
 }
 
-fn parse_anchor(node: &Node) -> Option<ChartAnchor> {
+pub(crate) fn parse_anchor(node: &Node) -> Option<ChartAnchor> {
     match node.name.as_str() {
         "twoCellAnchor" => Some(ChartAnchor::TwoCell { from: marker(node.child("from")?)?, to: marker(node.child("to")?)? }),
         "oneCellAnchor" => {
@@ -125,7 +125,7 @@ fn parse_anchor(node: &Node) -> Option<ChartAnchor> {
     }
 }
 
-fn drawing(pkg: &Package, sheet: &str) -> Option<String> {
+pub(crate) fn drawing(pkg: &Package, sheet: &str) -> Option<String> {
     let xml = pkg.text(sheet)?;
     let root = parse(&xml)?;
     root.children.iter().find(|n| n.name == "drawing").and_then(|n| n.attr("id"))
@@ -541,7 +541,7 @@ fn renamed_chart_xml(xml:&str,old_name:&str,new_name:&str)->Result<String,Error>
     let mut edits=vec![];
     for kind in plot.children.iter().filter(|node|node.name.ends_with("Chart")) {
         for series in kind.children.iter().filter(|node|node.name=="ser") {
-            for slot in ["tx","cat","val"] {
+            for slot in ["tx","cat","val","xVal","yVal"] {
                 let Some(slot)=series.child(slot) else {continue};
                 for reference in slot.children.iter().filter(|node|matches!(node.name.as_str(),"strRef"|"numRef"|"multiLvlStrRef")) {
                     for formula in reference.children.iter().filter(|node|node.name=="f") {
@@ -579,12 +579,12 @@ pub(crate) fn renamed_charts(charts:&[ChartObject],old_name:&str,new_name:&str)-
 }
 
 
-fn max_id(node: &Node) -> u32 {
+pub(crate) fn max_id(node: &Node) -> u32 {
     let own = if node.name == "cNvPr" { node.attr("id").and_then(|x| x.parse().ok()).unwrap_or(0) } else { 0 };
     node.children.iter().map(max_id).max().unwrap_or(0).max(own)
 }
 
-fn marker_xml(tag: &str, marker: ChartMarker) -> String {
+pub(crate) fn marker_xml(tag: &str, marker: ChartMarker) -> String {
     format!("<xdr:{tag}><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:{tag}>", marker.col, marker.col_off, marker.row, marker.row_off)
 }
 
@@ -607,7 +607,8 @@ fn element_text_span(xml: &str, node: &Node) -> Option<std::ops::Range<usize>> {
     (end >= start).then_some(node.span.0 + start..node.span.0 + end)
 }
 
-fn attribute_value_span(xml: &str, node: &Node, wanted: &str) -> Option<std::ops::Range<usize>> {
+/// Where the value of `node`'s attribute `wanted` (a local name, or one with its prefix) is.
+pub(crate) fn attribute_value_span(xml: &str, node: &Node, wanted: &str) -> Option<std::ops::Range<usize>> {
     let raw = xml.get(node.span.0..node.span.1)?;
     let tag_end = raw.find('>')?;
     let bytes = raw.as_bytes();
@@ -629,7 +630,7 @@ fn attribute_value_span(xml: &str, node: &Node, wanted: &str) -> Option<std::ops
         let value_start = at;
         while at < tag_end && bytes[at] != quote { at += 1; }
         if at >= tag_end { return None; }
-        if name.rsplit(':').next() == Some(wanted) {
+        if name == wanted || name.rsplit(':').next() == Some(wanted) {
             return Some(node.span.0 + value_start..node.span.0 + at);
         }
         at += 1;
@@ -656,7 +657,7 @@ fn push_marker_edits(xml: &str, parent: &Node, name: &str, marker: ChartMarker, 
     Some(())
 }
 
-fn updated_anchor(xml: &str, node: &Node, geometry: ChartAnchor) -> Option<String> {
+pub(crate) fn updated_anchor(xml: &str, node: &Node, geometry: ChartAnchor) -> Option<String> {
     let mut edits = Vec::new();
     match (node.name.as_str(), geometry) {
         ("twoCellAnchor", ChartAnchor::TwoCell { from, to }) => {
@@ -687,7 +688,7 @@ fn updated_anchor(xml: &str, node: &Node, geometry: ChartAnchor) -> Option<Strin
     Some(fragment)
 }
 
-fn append(xml: &str, fragment: &str) -> String {
+pub(crate) fn append(xml: &str, fragment: &str) -> String {
     if let Some(at) = xml.rfind("</") {
         return format!("{}{fragment}{}", &xml[..at], &xml[at..]);
     }
@@ -698,7 +699,7 @@ fn append(xml: &str, fragment: &str) -> String {
     xml.to_string()
 }
 
-fn ensure_drawing(pkg: &mut Package, sheet: &str) -> String {
+pub(crate) fn ensure_drawing(pkg: &mut Package, sheet: &str) -> String {
     if let Some(part) = drawing(pkg, sheet) {
         return part;
     }
@@ -880,7 +881,7 @@ impl Workbook {
         (size.is_finite() && size >= 0.).then_some(size)
     }
 
-    fn axis_extent(&self, sheet: u32, horizontal: bool) -> Option<f64> {
+    pub(crate) fn axis_extent(&self, sheet: u32, horizontal: bool) -> Option<f64> {
         let limit = (if horizontal { MAX_COLUMNS } else { MAX_ROWS }) as i32;
         let extent = self.axis_origin(sheet, horizontal, limit)? + self.axis_size(sheet, horizontal, limit)?;
         extent.is_finite().then_some(extent)
@@ -900,13 +901,13 @@ impl Workbook {
         Some((low as u32 - 1, offset))
     }
 
-    fn marker_at(&self, sheet: u32, x: f64, y: f64) -> Option<ChartMarker> {
+    pub(crate) fn marker_at(&self, sheet: u32, x: f64, y: f64) -> Option<ChartMarker> {
         let (col, col_off) = self.axis_marker(sheet, true, x)?;
         let (row, row_off) = self.axis_marker(sheet, false, y)?;
         Some(ChartMarker { row, col, row_off, col_off })
     }
 
-    fn marker_position(&self, sheet: u32, marker: ChartMarker) -> Option<(f64, f64)> {
+    pub(crate) fn marker_position(&self, sheet: u32, marker: ChartMarker) -> Option<(f64, f64)> {
         if marker.row >= MAX_ROWS || marker.col >= MAX_COLUMNS { return None; }
         let row = i32::try_from(marker.row.checked_add(1)?).ok()?;
         let col = i32::try_from(marker.col.checked_add(1)?).ok()?;
@@ -1044,7 +1045,7 @@ impl Workbook {
         let index=self.charts.iter().position(|chart|chart.part==part).ok_or_else(||Error::Corrupt("Chart was not found".into()))?;
         if colors.iter().flatten().any(|color|*color>0xFF_FFFF){return Err(fail("Chart colors must be 24-bit RGB values"));}
         let original=self.charts[index].clone();
-        let limit=if original.chart.kind==pureoffice_opc::chart::ChartKind::Pie {10000}else{original.chart.series.len()};
+        let limit=if original.chart.kind.point_colors() {10000}else{original.chart.series.len()};
         if colors.len()>limit{return Err(fail("Chart palette has more entries than the chart supports"));}
         let mut updated=original.clone();updated.chart.colors=colors;
         if !updated.chart.colors.iter().any(Option::is_some) {updated.chart.colors.clear();}
@@ -1126,7 +1127,7 @@ mod tests {
             title: "Quarterly".into(),
             kind: ChartKind::Column,
             categories: vec!["Q1".into(), "Q2".into()],
-            series: vec![Series { name: "Sales".into(), values: vec![Some(2.), Some(3.)], category_formula: None, value_formula: None, plot: None }],
+            series: vec![Series { name: "Sales".into(), values: vec![Some(2.), Some(3.)], category_formula: None, value_formula: None, plot: None, x: None }],
             colors: vec![],
         }
     }
@@ -1158,13 +1159,50 @@ mod tests {
         let cat=if horizontal {"'O''Brien Data'!$B$1:$D$1"} else {"'O''Brien Data'!$A$2:$A$4"};
         let defs=if horizontal {[("Sales","'O''Brien Data'!$A$2","'O''Brien Data'!$B$2:$D$2"),("Profit","'O''Brien Data'!$A$3","'O''Brien Data'!$B$3:$D$3")]} else {[("Sales","'O''Brien Data'!$B$1","'O''Brien Data'!$B$2:$B$4"),("Profit","'O''Brien Data'!$C$1","'O''Brien Data'!$C$2:$C$4")]};
         let count=if pie {1} else {2};
-        let series=defs.iter().take(count).map(|(name,_,value)|Series{name:(*name).into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some(cat.into()),value_formula:Some((*value).into()),plot:None}).collect();
+        let series=defs.iter().take(count).map(|(name,_,value)|Series{name:(*name).into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some(cat.into()),value_formula:Some((*value).into()),plot:None,x:None}).collect();
         let chart=Chart{title:"Imported title".into(),kind:if pie {ChartKind::Pie}else{ChartKind::Column},categories:vec!["old-0".into(),"old-1".into(),"old-2".into()],series,colors:vec![Some(0x112233)]};
         let part=wb.add_chart(1,chart,None).unwrap();
         let bytes=wb.save(FileKind::Xlsx).unwrap();
         let mut pkg=Package::read(&bytes).unwrap();
         pkg.put(&part,hand_authored_chart(horizontal,pie),Some(CHART_CT));
         (pkg.write(),part)
+    }
+
+    /// An imported scatter chart: each series' X values survive a new title,
+    /// and a renamed sheet is renamed in its references.
+    #[test]
+    fn imported_scatter_keeps_each_series_x_values_and_follows_a_sheet_name() {
+        let mut wb=Workbook::new("scatter");
+        for (r,row) in [["X1","A","X2","B"],["1","3","100","5"],["2","4","200","6"]].iter().enumerate() {for (c,v) in row.iter().enumerate() {wb.model.set_user_input(0,r as i32+1,c as i32+1,v).unwrap();}}
+        wb.rename_sheet(0,"Data").unwrap();
+        let at=|col:char|Some(format!("'Data'!${col}$2:${col}$3"));
+        let chart=Chart{title:"Trials".into(),kind:ChartKind::Scatter,categories:vec!["1".into(),"2".into()],series:vec![
+            Series{name:"A".into(),values:vec![Some(3.),Some(4.)],category_formula:at('A'),value_formula:at('B'),plot:None,x:None},
+            Series{name:"B".into(),values:vec![Some(5.),Some(6.)],category_formula:at('C'),value_formula:at('D'),plot:None,x:Some(vec!["100".into(),"200".into()])}],colors:vec![]};
+        let part=wb.add_chart(0,chart.clone(),None).unwrap();
+        let mut wb=Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"scatter").unwrap();
+        assert_eq!(wb.charts[0].chart,chart);
+        wb.rename_sheet(0,"New Data").unwrap();
+        wb.configure_chart(&part,"Edited".into(),ChartKind::Scatter,None).unwrap();
+        let saved=wb.save(FileKind::Xlsx).unwrap();let back=Workbook::open(&saved,FileKind::Xlsx,"scatter").unwrap();
+        let mut want=chart;want.title="Edited".into();
+        for s in &mut want.series {for f in [&mut s.category_formula,&mut s.value_formula] {*f=f.as_ref().map(|f|f.replace("Data","New Data"));}}
+        assert_eq!(back.charts[0].chart,want);
+        assert!(!Package::read(&saved).unwrap().text(&part).unwrap().contains("'Data'!"));
+    }
+
+    /// Every kind of chart takes a new title and colors after the file is opened again.
+    #[test]
+    fn reopened_charts_of_every_kind_take_a_new_title_and_colors() {
+        for kind in ChartKind::ALL.into_iter().filter(|kind|*kind!=ChartKind::Combo) {
+            let mut chart=sample();chart.categories=vec!["1".into(),"2".into()];chart.set_kind(kind).unwrap();
+            let mut wb=Workbook::new("kinds");let part=wb.add_chart(0,chart.clone(),None).unwrap();
+            let mut wb=Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"kinds").unwrap();
+            wb.configure_chart(&part,"Edited".into(),kind,None).unwrap_or_else(|e|panic!("{kind:?}: {e}"));
+            wb.set_chart_colors(&part,vec![Some(0x123456)]).unwrap_or_else(|e|panic!("{kind:?}: {e}"));
+            chart.title="Edited".into();chart.colors=vec![Some(0x123456)];
+            assert_eq!(Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"kinds").unwrap().charts[0].chart,chart,"{kind:?}");
+        }
     }
 
     fn without_series_name_cache(xml:&str)->String {
@@ -1745,7 +1783,7 @@ mod tests {
         let other = format!(r#"<xdr:oneCellAnchor xmlns:xdr="{XDR}"><xdr:from><xdr:col>0</xdr:col><xdr:row>0</xdr:row></xdr:from><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="99" name="other"/><xdr:cNvSpPr/></xdr:nvSpPr></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>"#);
         p.put(&draw, append(&p.text(&draw).unwrap(), &other), None);
         let unsupported = "xl/charts/chart99.xml";
-        p.put(unsupported, sample().to_xml().replace("barChart", "doughnutChart"), Some(CHART_CT));
+        p.put(unsupported, sample().to_xml().replace("barChart", "bubbleChart"), Some(CHART_CT));
         let mut rels = p.rels(&draw);
         let original_id = rels.iter().find(|r| r.target == part).unwrap().id.clone();
         let unknown_id = next_rel_id(&rels);
@@ -1856,7 +1894,7 @@ mod tests {
         assert_eq!(third_pkg.text(&part).as_deref(),Some(first_chart.as_str()));
 
         let unknown="xl/charts/chart99.xml";
-        let raw=first_chart.replace("barChart","doughnutChart");
+        let raw=first_chart.replace("barChart","bubbleChart");
         let mut pkg=Package::read(&first).unwrap();
         pkg.put(unknown,raw.as_bytes().to_vec(),Some(CHART_CT));
         let main=pkg.main_part().unwrap();
@@ -1934,11 +1972,11 @@ mod tests {
         for kind in [ChartKind::Column, ChartKind::Bar, ChartKind::Line, ChartKind::Pie] {
             let pie = kind == ChartKind::Pie;
             let series = if pie {
-                vec![Series { name: "Slices".into(), values: vec![Some(1.), Some(2.), Some(3.), Some(4.)], category_formula: None, value_formula: None, plot: None }]
+                vec![Series { name: "Slices".into(), values: vec![Some(1.), Some(2.), Some(3.), Some(4.)], category_formula: None, value_formula: None, plot: None, x: None }]
             } else {
                 vec![
-                    Series { name: "Default".into(), values: vec![Some(1.), Some(2.), Some(3.), Some(4.)], category_formula: None, value_formula: None, plot: None },
-                    Series { name: "Colored".into(), values: vec![Some(4.), Some(3.), Some(2.), Some(1.)], category_formula: None, value_formula: None, plot: None },
+                    Series { name: "Default".into(), values: vec![Some(1.), Some(2.), Some(3.), Some(4.)], category_formula: None, value_formula: None, plot: None, x: None },
+                    Series { name: "Colored".into(), values: vec![Some(4.), Some(3.), Some(2.), Some(1.)], category_formula: None, value_formula: None, plot: None, x: None },
                 ]
             };
             let colors = if pie { vec![None, Some(0x123456), None, Some(0xABCDEF)] } else { vec![None, Some(0x123456)] };

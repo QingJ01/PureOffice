@@ -54,6 +54,27 @@ impl El {
     }
 }
 
+/// Where the child `local` of the root is in `xml`, however it is written
+/// (`<p:custShowLst />` is a list too).
+pub fn child_span(xml: &str, local: &str) -> Option<(usize, usize)> { parse(xml)?.el(local).map(|e| e.span) }
+
+/// Just past the start tag of `e` in the `xml` it was parsed from (a `>` in
+/// an attribute's value is not its end), and whether that is all of it
+/// (`<p:viewPr/>`).
+pub fn start_tag(xml: &str, e: &El) -> (usize, bool) {
+    let raw = &xml.as_bytes()[e.span.0..e.span.1];
+    let mut quote = None;
+    for (i, &c) in raw.iter().enumerate() {
+        match quote {
+            Some(q) => if c == q { quote = None; },
+            None if c == b'"' || c == b'\'' => quote = Some(c),
+            None if c == b'>' => return (e.span.0 + i + 1, raw[i - 1] == b'/'),
+            None => {}
+        }
+    }
+    (e.span.1, false)
+}
+
 /// Parse `xml` into its root element.
 pub fn parse(xml: &str) -> Option<El> {
     let mut r = Reader::from_str(xml);
@@ -107,3 +128,15 @@ fn start(e: &quick_xml::events::BytesStart, at: usize) -> El {
 }
 
 pub use pureoffice_opc::esc;
+pub use pureoffice_opc::xml::without_attr;
+
+/// `e` written back as XML (attributes and text escaped).
+pub fn to_string(e: &El) -> String {
+    let mut s = format!("<{}", e.name);
+    for (k, v) in &e.attrs { s.push_str(&format!(" {k}=\"{}\"", esc(v))); }
+    if e.kids.is_empty() && e.text.is_empty() { s.push_str("/>"); return s; }
+    s.push('>');s.push_str(&esc(&e.text));
+    for k in &e.kids { s.push_str(&to_string(k)); }
+    s.push_str(&format!("</{}>", e.name));
+    s
+}

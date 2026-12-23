@@ -19,5 +19,5 @@ pub use common::UserModel;
 #[cfg(test)]
 pub use ui::SelectedView;
 
-pub use clipboard::ClipboardData;
+pub use clipboard::{csv_size, ClipboardData};
 pub use common::BorderArea;

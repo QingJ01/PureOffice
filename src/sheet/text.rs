@@ -135,7 +135,7 @@ mod tests {
 
         assert!(history.undo(&mut wb).unwrap());assert!(wb.pivots.is_empty());assert_eq!(wb.sheet_names().len(),1);
         assert!(history.redo(&mut wb).unwrap());assert_eq!(wb.pivots[0].auto_fit_widths,witnesses);let sheet=output_sheet(&wb);assert!(wb.model.get_column_width(sheet,1).unwrap()>90.);assert!(wb.model.get_column_width(sheet,2).unwrap()>90.);
-        let chart=Chart {title:"Anchored".into(),kind:ChartKind::Column,categories:vec!["A".into()],series:vec![Series {name:"Value".into(),values:vec![Some(1.)],category_formula:None,value_formula:None,plot:None}],colors:vec![]};
+        let chart=Chart {title:"Anchored".into(),kind:ChartKind::Column,categories:vec!["A".into()],series:vec![Series {name:"Value".into(),values:vec![Some(1.)],category_formula:None,value_formula:None,plot:None,x:None}],colors:vec![]};
         let part=wb.add_chart(sheet,chart,Some((1,3,3,4))).unwrap();let object=wb.charts.iter().find(|chart|chart.part==part).unwrap();let rect=wb.chart_rect(object).unwrap();
         assert_eq!((rect.x,rect.y),wb.cell_origin(sheet,4,3).unwrap());assert!(rect.x>0.);
     }

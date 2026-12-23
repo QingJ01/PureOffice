@@ -67,7 +67,7 @@ pub fn display_text(rt: &RichText, mut foot_no: u32) -> RichText {
 }
 
 pub fn style() -> super::layout::RunStyle {
-    super::layout::RunStyle {size:10.5,line:14.,before:0.,after:0.,indent:0.,bold:false,mono:false,strike:false}
+    super::layout::RunStyle {size:10.5,line:14.,before:0.,after:0.,indent:0.,bold:false,mono:false,strike:false,ink:None}
 }
 
 #[derive(Clone,Debug)]

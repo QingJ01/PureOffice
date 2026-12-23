@@ -1,0 +1,17 @@
+# Spelling: splitting text into words, the built-in English word list,
+# suggestions and the user dictionary. No GPUI; the app plugs the system
+# checker (macOS NSSpellChecker) in through `Backend`.
+[package]
+name = "pureoffice_spell"
+version = "0.1.0"
+edition = "2024"
+description = "Spell checking engine for PureOffice"
+license = "MIT"
+authors = ["PureOffice"]
+
+[dependencies]
+unicode-segmentation = "1.13.3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[lints]
+workspace = true

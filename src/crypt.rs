@@ -23,6 +23,8 @@ impl FileIdentity {
     }
 
     pub fn matches_path(&self, path: &Path) -> io::Result<bool> {
+        // A folder is never the protected file (Windows can't open one as a file).
+        if path.is_dir() { return Ok(false); }
         match File::open(path) {
             Ok(file) => {
                 let handle=same_file::Handle::from_file(file)?;

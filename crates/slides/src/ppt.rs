@@ -267,7 +267,7 @@ fn text_body_inherited(text:&str,style:Option<&[u8]>,def_size:f32,defaults:&[mas
                 if let Some(r) = run.take() {
                     cur.runs.push(r);
                 }
-                run = Some(Run { text: ch.to_string(), size, bold, italic, underline, color, font: None });
+                run = Some(Run { text: ch.to_string(), size, bold, italic, underline, color, ..Default::default() });
             }
         }
     }
@@ -275,7 +275,7 @@ fn text_body_inherited(text:&str,style:Option<&[u8]>,def_size:f32,defaults:&[mas
         cur.runs.push(r);
     }
     paras.push(cur);
-    TextBody { paras, anchor: Anchor::Top, scale: 1., color: 0 }
+    TextBody { paras, anchor: Anchor::Top, scale: 1., color: 0, ..Default::default() }
 }
 
 /// MSOSPT shape types ↔ DrawingML presets.
@@ -303,6 +303,10 @@ fn transition_atom(t: Transition) -> Vec<u8> {
         TransitionKind::Fade => 1,
         TransitionKind::Wipe => 2,
         TransitionKind::Push => 3,
+        TransitionKind::Cut => 4,
+        TransitionKind::Cover => 5,
+        TransitionKind::Split => 6,
+        TransitionKind::Zoom => 7,
     };
     let speed: u8 = if t.speed >= 0.8 { 2 } else if t.speed <= 0.3 { 0 } else { 1 };
     let dir: u8 = match t.dir {
@@ -314,7 +318,9 @@ fn transition_atom(t: Transition) -> Vec<u8> {
     let mut body = effect.to_le_bytes().to_vec();
     body.push(speed);
     body.push(dir);
-    body.extend_from_slice(&[0, 0]);
+    // 自动换片 in tenths of a second; 0 = on click (older files wrote zero).
+    let advance = t.advance.map(|s| (s * 10.).round().clamp(1., u16::MAX as f32) as u16).unwrap_or(0);
+    body.extend_from_slice(&advance.to_le_bytes());
     rec(0, 0, 0x03F9, &body)
 }
 
@@ -325,6 +331,10 @@ fn read_transition(b: &[u8], sc: &Rec) -> Transition {
         1 => TransitionKind::Fade,
         2 => TransitionKind::Wipe,
         3 => TransitionKind::Push,
+        4 => TransitionKind::Cut,
+        5 => TransitionKind::Cover,
+        6 => TransitionKind::Split,
+        7 => TransitionKind::Zoom,
         _ => TransitionKind::None,
     };
     let speed = match b.get(atom.start + 4).copied() {
@@ -338,7 +348,8 @@ fn read_transition(b: &[u8], sc: &Rec) -> Transition {
         Some(3) => crate::Direction::Down,
         _ => crate::Direction::Left,
     };
-    Transition { kind, speed, dir }
+    let advance = b.get(atom.start + 6..atom.start + 8).map(|v| u16::from_le_bytes([v[0], v[1]])).filter(|v| *v > 0).map(|v| v as f32 / 10.);
+    Transition { kind, speed, dir, advance }
 }
 
 fn shape_of(b: &[u8], sp: &Rec, outline: &[String], id: &mut u32) -> Option<Shape> {
@@ -721,7 +732,7 @@ pf.push((text.encode_utf16().count() - start + usize::from(i+1==t.paras.len()), 
     rec(0xF, 0, 0xF004, &body)
 }
 
-static DEFAULT_RUN: Run = Run { text: String::new(), size: None, bold: false, italic: false, underline: false, color: None, font: None };
+static DEFAULT_RUN: Run = Run { text: String::new(), size: None, bold: false, italic: false, underline: false, color: None, font: None, strike: false, baseline: 0, highlight: None, link: None, field: None, spacing: 0, scheme: Hint(None) };
 
 /// Escher shape tree: leaves become sp containers, 组合 becomes a nested
 /// `msofbtSpgrContainer` (0xF003) so the structure survives the round-trip.

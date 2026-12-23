@@ -64,7 +64,7 @@ pub fn spec_for(style: &RunStyle, zoom: f32) -> TextSpec {
         size: (style.size * zoom).max(1.),
         line_height: (style.line * zoom).max(1.),
         weight: if style.bold { FontWeight::SEMIBOLD } else { FontWeight::NORMAL },
-        color: Theme::text(),
+        color: style.ink.map_or_else(Theme::text, |c| rgb(c).into()),
         mono: style.mono,
         strike_all: style.strike,
         wrap: true,
@@ -75,6 +75,21 @@ pub fn spec_for(style: &RunStyle, zoom: f32) -> TextSpec {
         font: if style.mono { Some(theme::MONO_FONT) } else { None },
         italic: false,
     }
+}
+
+/// A run of 删除线 (or a tracked deletion): its bytes and the line's colour.
+pub(super) type Strike = (std::ops::Range<usize>, Hsla);
+
+/// The runs of `rt`, and the strikes `build_runs` leaves to its caller.
+pub(super) fn build_line(rt: &RichText, spec: &TextSpec, marked: Option<&std::ops::Range<usize>>) -> (Vec<TextRun>, Vec<Strike>) {
+    let runs = build_runs(rt, spec, marked, None);
+    let (mut strikes, mut at) = (vec![], 0);
+    for r in &runs {
+        let struck = rt.spans().find(|(s, _)| s.contains(&at)).is_some_and(|(_, m)| (m.strike || spec.strike_all || m.tracked.as_ref().is_some_and(|t| t.kind == crate::model::TrackKind::Del)) && m.inline.is_none());
+        if struck { strikes.push((at..at + r.len, r.color)); }
+        at += r.len;
+    }
+    (runs, strikes)
 }
 
 /// A byte slice of a `RichText`, with its runs clipped to the slice.
@@ -96,7 +111,42 @@ pub fn slice_rich(rt: &RichText, range: std::ops::Range<usize>) -> RichText {
 }
 
 pub(super) fn measure_inline(rt:&RichText,style:&RunStyle,width:f32,window:&mut Window)->Vec<Line> {
-    layout::rich_lines(rt,style,width,&mut |text,marks,size| {let mut rich=RichText::default();rich.push(text,marks.clone());let spec=spec_for(&RunStyle {size,..*style},1.);let runs=build_runs(&rich,&spec,None,None);let s=window.text_system().shape_line(text.to_string().into(),px(size),&runs,None);(f32::from(s.width),f32::from(s.ascent),f32::from(s.descent))})
+    layout::rich_lines(rt,style,width,&mut |text,marks,size| shape_metrics(text,marks,size,style,window))
+}
+
+fn shape_metrics(text:&str,marks:&crate::model::Marks,size:f32,style:&RunStyle,window:&mut Window)->(f32,f32,f32) {
+    // 双行合一: half-size text in two rows, so half the half-size advance.
+    let combine=marks.ext.as_deref().is_some_and(|e|e.combine);let size=if combine {size*0.5} else {size};
+    let mut rich=RichText::default();rich.push(text,marks.clone());let spec=spec_for(&RunStyle {size,..*style},1.);let runs=build_runs(&rich,&spec,None,None);let s=window.text_system().shape_line(text.to_string().into(),px(size),&runs,None);
+    // 字符间距 after every character.
+    let gap=letter_gap(marks)*unicode_segmentation::UnicodeSegmentation::graphemes(text,true).count() as f32;
+    (f32::from(s.width)*if combine {0.5} else {1.}+gap,f32::from(s.ascent),f32::from(s.descent))
+}
+
+/// Room each 带圈字符 takes beyond its glyph, as a share of the font size.
+pub(super) const ENCLOSE_GAP: f32 = 0.3;
+
+/// A run's 字符间距 in unzoomed px (带圈字符 add room for the ring).
+pub(super) fn letter_gap(marks:&crate::model::Marks)->f32 {
+    let e=marks.ext.as_deref();
+    e.and_then(|e|e.spacing).map_or(0.,|pt|pt*crate::page::PX_PER_PT)+if e.is_some_and(|e|e.enclose.is_some()) {marks.size.map_or(layout::BODY_SIZE,|pt|pt*crate::page::PX_PER_PT)*ENCLOSE_GAP} else {0.}
+}
+
+/// 中文版式 drawn around a segment.
+#[derive(Clone)]
+enum Deco { None, Ruby(SharedString), Enclose(&'static str), Combine(SharedString, Vec<TextRun>) }
+
+/// The ring glyph of a 带圈字符.
+pub(super) fn ring(e: crate::model::Enclose) -> &'static str { match e { crate::model::Enclose::Circle => "○", crate::model::Enclose::Square => "□", crate::model::Enclose::Triangle => "△", crate::model::Enclose::Diamond => "◇" } }
+
+/// Where a 双行合一 run splits: the first row takes the extra character.
+pub(super) fn combine_split(s: &str) -> usize { let n = s.chars().count(); s.char_indices().nth(n.div_ceil(2)).map_or(s.len(), |(i, _)| i) }
+
+/// A paragraph with tabs: wrapped against its 制表位 (`paint_line` lays
+/// the same stops out).
+pub(super) fn measure_tabbed(b:&Block,style:&RunStyle,width:f32,window:&mut Window)->Vec<Line> {
+    let (o0,o1)=layout::tab_origins(b,style);let stops=b.ext.as_ref().map(|e|e.tabs.clone()).unwrap_or_default();
+    layout::rich_lines_tabbed(&b.text,style,width,Some((&stops,o0,o1)),&mut |text,marks,size| shape_metrics(text,marks,size,style,window))
 }
 
 fn highlight_rects(runs:&[TextRun],origin:Point<Pixels>,height:Pixels,x_for:impl Fn(usize)->Pixels)->Vec<(Bounds<Pixels>,Hsla)> {
@@ -178,11 +228,15 @@ fn ime_marked_for_seg(view: &WriterView, block: BlockId, line: &Line, seg: &Seg)
 fn line_segments(block: &Block, line: &Line, style: &RunStyle, zoom: f32) -> Vec<Seg> {
     let base = style.size * zoom;
     let mut out: Vec<Seg> = vec![];
-    let mut push = |rel_start: usize, rel_end: usize, size: f32, vert: Option<crate::model::Vert>, rich: RichText| {
+    // 字符间距: spaced runs go one character per segment (never merged).
+    let mut solo = false;
+    let mut push = |rel_start: usize, rel_end: usize, size: f32, vert: Option<crate::model::Vert>, rich: RichText, spaced: bool| {
         if rel_end <= rel_start {
             return;
         }
-        if let Some(last) = out.last_mut()
+        let was = std::mem::replace(&mut solo, spaced);
+        if !was && !spaced
+            && let Some(last) = out.last_mut()
             && last.size == size
             && last.vert == vert
         {
@@ -200,7 +254,16 @@ fn line_segments(block: &Block, line: &Line, style: &RunStyle, zoom: f32) -> Vec
             continue;
         }
         let size = marks.size.map(|pt| pt * crate::page::PX_PER_PT * zoom).unwrap_or(base);
-        push(s - line.start, e - line.start, size, marks.vert, slice_rich(&block.text, s..e));
+        // 拼音指南 / 双行合一 runs are segments of their own (the latter half size).
+        let ea = marks.ext.as_deref().is_some_and(|e| e.combine || e.ruby.is_some());
+        let size = if marks.ext.as_deref().is_some_and(|e| e.combine) { size * 0.5 } else { size };
+        if letter_gap(marks) != 0. {
+            for (i, g) in unicode_segmentation::UnicodeSegmentation::grapheme_indices(&block.text.text[s..e], true) {
+                push(s + i - line.start, s + i + g.len() - line.start, size, marks.vert, slice_rich(&block.text, s + i..s + i + g.len()), true);
+            }
+            continue;
+        }
+        push(s - line.start, e - line.start, size, marks.vert, slice_rich(&block.text, s..e), ea);
     }
     if out.is_empty() {
         let plain = slice_rich(&block.text, line.start..line.end.min(block.text.text.len()));
@@ -214,6 +277,8 @@ fn line_segments(block: &Block, line: &Line, style: &RunStyle, zoom: f32) -> Vec
 enum PaintedSeg {
     Text(ShapedLine),
     Eq(usize),
+    /// A tab laid out against the 制表位: its advance and leader.
+    Tab(Pixels, crate::model::TabLeader),
 }
 
 struct Painted {
@@ -284,7 +349,9 @@ fn justify_pieces(segs: Vec<Seg>) -> Vec<Seg> {
 fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, first: bool, last: bool, zoom: f32) -> AnyElement {
     let style = placed.style;
     let lh = px((line.h_or(style.line) * zoom).max(1.));
-    let justify = placed.align == crate::model::Align::Justify && !last;
+    // 制表位 (the measurer wrapped the paragraph against the same stops).
+    let tabbed = block.text.text.get(line.start..line.end).is_some_and(|t| t.contains('\t'));
+    let justify = placed.align == crate::model::Align::Justify && !last && !tabbed;
     let mut raw = line_segments(block, line, &style, zoom);
     if justify {
         raw = justify_pieces(raw);
@@ -342,16 +409,61 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
             }
         }
     }
-    let segments: Vec<(Seg, Option<(String, u32)>, TextSpec, SharedString, Vec<TextRun>)> = pieces
+    // Each tab becomes its own piece, sized when the line is laid out.
+    let mut is_tab = vec![];
+    if tabbed {
+        let mut out = vec![];
+        for (seg, eq) in pieces {
+            if eq.is_some() || !seg.rich.text.contains('\t') { is_tab.push(false); out.push((seg, eq)); continue; }
+            let sub = |a: usize, b: usize| (Seg { rel_start: seg.rel_start + a, rel_end: seg.rel_start + b, size: seg.size, vert: seg.vert, rich: slice_rich(&seg.rich, a..b) }, None);
+            let mut cur = 0;
+            for (i, _) in seg.rich.text.match_indices('\t') {
+                if i > cur { out.push(sub(cur, i)); is_tab.push(false); }
+                out.push(sub(i, i + 1)); is_tab.push(true);
+                cur = i + 1;
+            }
+            if cur < seg.rich.text.len() { out.push(sub(cur, seg.rich.text.len())); is_tab.push(false); }
+        }
+        pieces = out;
+    } else {
+        is_tab = vec![false; pieces.len()];
+    }
+    let tab_stops: Vec<crate::model::TabStop> = if tabbed { block.ext.as_ref().map(|e| e.tabs.clone()).unwrap_or_default() } else { vec![] };
+    let tab_origin = { let (o0, o1) = layout::tab_origins(block, &style); if first { o0 } else { o1 } };
+    let mut strikes: Vec<Vec<Strike>> = vec![];
+    let mut segments: Vec<(Seg, Option<(String, u32)>, TextSpec, SharedString, Vec<TextRun>)> = pieces
         .into_iter()
-        .map(|(seg, eq)| {
+        .zip(is_tab.iter())
+        .map(|((seg, eq), tab)| {
             let spec = spec_for(&RunStyle { size: seg.size / zoom.max(0.01), ..style }, zoom);
             let marked = ime_marked_for_seg(view, block.id, line, &seg);
-            let runs = if eq.is_some() { vec![] } else { build_runs(&seg.rich, &spec, marked.as_ref(), None) };
+            let (runs, struck) = if eq.is_some() || *tab { (vec![], vec![]) } else { build_line(&seg.rich, &spec, marked.as_ref()) };
+            strikes.push(struck);
             let text: SharedString = seg.rich.text.clone().into();
             (seg, eq, spec, text, runs)
         })
         .collect();
+    // 中文版式: 双行合一 shapes its first row here (the second paints below
+    // it), 拼音指南 and 带圈字符 paint over the shaped text.
+    let mut decos: Vec<Deco> = vec![];
+    for (seg, eq, spec, text, runs) in segments.iter_mut() {
+        let ext = if eq.is_some() { None } else { seg.rich.spans().next().and_then(|(_, m)| m.ext.as_deref().cloned()) };
+        decos.push(match ext {
+            Some(e) if e.combine && seg.rich.text.chars().count() > 1 => {
+                let mid = combine_split(&seg.rich.text);
+                let (top, bottom) = (slice_rich(&seg.rich, 0..mid), slice_rich(&seg.rich, mid..seg.rich.text.len()));
+                *text = top.text.clone().into();
+                *runs = build_runs(&top, spec, None, None);
+                Deco::Combine(bottom.text.clone().into(), build_runs(&bottom, spec, None, None))
+            }
+            Some(e) if e.enclose.is_some() => Deco::Enclose(ring(e.enclose.unwrap_or_default())),
+            Some(e) if e.ruby.as_deref().is_some_and(|r| !r.is_empty()) => Deco::Ruby(e.ruby.unwrap_or_default().into()),
+            _ => Deco::None,
+        });
+    }
+    let base_runs: Vec<Option<TextRun>> = segments.iter().map(|(.., runs)| runs.first().cloned()).collect();
+    // 拼音指南 lines keep the reading's room above the text.
+    let ruby_shift = if decos.iter().any(|d| matches!(d, Deco::Ruby(_))) { style.size * layout::RUBY_ROOM * zoom / 2. } else { 0. };
     let verts: Vec<Option<crate::model::Vert>> = segments.iter().map(|(seg, _, _, _, _)| seg.vert).collect();
     // 编辑标记 (M6): ¶ on the paragraph's last line, · for spaces, → for tabs.
     let marks = view.format_marks;
@@ -363,24 +475,35 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
     // Per-piece sizes for the equation middle (the paint closure can't borrow
     // `segments` — prepaint already moved it).
     let sizes: Vec<f32> = segments.iter().map(|(seg, ..)| seg.size).collect();
+    // 字符间距 after each spaced character (zoomed px).
+    let gaps: Vec<Pixels> = segments.iter().map(|(seg, ..)| px(block.text.spans().find(|(r, _)| r.start <= line.start + seg.rel_start && line.start + seg.rel_start < r.end).map_or(0., |(_, m)| letter_gap(m)) * zoom)).collect();
+    // A 带圈字符 sits in the middle of its room.
+    let pre: Vec<Pixels> = gaps.iter().zip(&decos).map(|(g, d)| if matches!(d, Deco::Enclose(_)) { *g / 2. } else { px(0.) }).collect();
     let backgrounds:Vec<Vec<TextRun>>=segments.iter().map(|(_,_,_,_,runs)|runs.clone()).collect();
-    // 首行缩进 shifts only the first line of the paragraph.
-    let extra = if first { px(placed.indent_first * zoom) } else { px(0.) };
+    // 首行缩进 shifts only the first line of the paragraph; 首字下沉 its first rows.
+    let cap_inset = layout::drop_cap(block, &style).filter(|_| !placed.continued).filter(|g| placed.lines.iter().take(g.lines).any(|l| l.start == line.start)).map_or(0., |g| g.w);
+    let extra = px(((if first { placed.indent_first } else { 0. }) + cap_inset) * zoom);
     let selection = view.selection_in(block.id, line);
     let caret = view.caret_in(block.id, line);
-    let align = placed.align;
+    let align = if tabbed { crate::model::Align::Left } else { placed.align };
+    let leader_ink = Theme::text();
     let hit = view.line_hits.clone();
     let block_id = block.id;
     let start = line.start;
     let line_end = line.end;
     let source_text=slice_rich(&block.text,line.start..line.end).text;
+    let spell = super::spell::for_block(view, block.id, &block.kind, &block.text);
     canvas(
         move |bounds, window, _cx| {
             let row_w = (f32::from(bounds.size.width) - f32::from(extra)).max(8.);
             let mut shaped_segs = vec![];
             let mut eqs: Vec<Rc<equations::EqGeom>> = vec![];
             let mut x = px(0.);
-            for (seg, eq, spec, text, runs) in &segments {
+            for (k, (seg, eq, spec, text, runs)) in segments.iter().enumerate() {
+                if is_tab[k] {
+                    shaped_segs.push((x, PaintedSeg::Tab(px(0.), crate::model::TabLeader::None), seg.rel_start));
+                    continue;
+                }
                 if let Some((src, no)) = eq {
                     // The formula's advance: hit-testing sees a 3-byte run so
                     // a click lands at its start or end.
@@ -392,8 +515,25 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                     continue;
                 }
                 let shaped = window.text_system().shape_line(text.clone(), px(spec.size), runs, None);
+                x += pre[k];
                 x += shaped.width;
                 shaped_segs.push((x - shaped.width, PaintedSeg::Text(shaped), seg.rel_start));
+                x += gaps[k] - pre[k];
+            }
+            if tabbed {
+                // 制表位 in unzoomed px, then back to the zoomed row.
+                let z = zoom.max(0.01);
+                let tp: Vec<layout::TabPiece> = shaped_segs.iter().map(|(_, s, _)| match s {
+                    PaintedSeg::Tab(..) => layout::TabPiece { tab: true, w: 0., dec: None },
+                    PaintedSeg::Text(sh) => layout::TabPiece { tab: false, w: f32::from(sh.width) / z, dec: sh.text.find('.').map(|i| f32::from(sh.x_for_index(i)) / z) },
+                    PaintedSeg::Eq(j) => layout::TabPiece { tab: false, w: eqs[*j].adv / z, dec: None },
+                }).collect();
+                let at = layout::tab_positions(tab_origin, &tab_stops, &tp, row_w / z);
+                for ((sx, seg, _), (px0, w, leader)) in shaped_segs.iter_mut().zip(at) {
+                    *sx = px(px0 * z);
+                    if let PaintedSeg::Tab(tw, l) = seg { *tw = px(w * z); *l = leader; }
+                }
+                x = shaped_segs.last().map_or(px(0.), |(sx, s, _)| *sx + match s { PaintedSeg::Text(t) => t.width, PaintedSeg::Eq(j) => px(eqs[*j].adv), PaintedSeg::Tab(w, _) => *w });
             }
             let mut total_w = x;
             if justify && shaped_segs.len() > 1 {
@@ -403,19 +543,20 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                 let n = shaped_segs.len();
                 for i in 0..n {
                     shaped_segs[i].0 = cx0;
-                    let w=match &shaped_segs[i].1 {PaintedSeg::Text(s)=>s.width,PaintedSeg::Eq(j)=>px(eqs[*j].adv)};
+                    let w=match &shaped_segs[i].1 {PaintedSeg::Text(s)=>s.width,PaintedSeg::Eq(j)=>px(eqs[*j].adv),PaintedSeg::Tab(w,_)=>*w};
                     cx0 += w + if i + 1 < n { gap } else { px(0.) };
                 }
                 total_w = px(row_w);
             }
             let pilcrow = pilcrow_runs.as_ref().map(|runs| window.text_system().shape_line("\u{b6}".into(), px(11. * zoom), runs, None));
-            let mut stops=vec![];for ((seg,..),(x,shaped,_)) in segments.iter().zip(&shaped_segs) {let local=match shaped {PaintedSeg::Text(s)=>caret_stops(&source_text[seg.rel_start..seg.rel_end],&s.text,s.width,|i|s.x_for_index(i)),PaintedSeg::Eq(j)=>vec![(0,px(0.)),(seg.rel_end-seg.rel_start,px(eqs[*j].adv))]};for (off,pos) in local {stops.push((seg.rel_start+off,*x+pos));}}stops.dedup_by_key(|(i,_)|*i);
+            let mut stops=vec![];for ((seg,..),(x,shaped,_)) in segments.iter().zip(&shaped_segs) {let local=match shaped {PaintedSeg::Text(s)=>caret_stops(&source_text[seg.rel_start..seg.rel_end],&s.text,s.width,|i|s.x_for_index(i)),PaintedSeg::Eq(j)=>vec![(0,px(0.)),(seg.rel_end-seg.rel_start,px(eqs[*j].adv))],PaintedSeg::Tab(w,_)=>vec![(0,px(0.)),(1,*w)]};for (off,pos) in local {stops.push((seg.rel_start+off,*x+pos));}}stops.dedup_by_key(|(i,_)|*i);
             let geometry=LineHit {block:block_id,start,end:line_end,bounds,dx:line_dx(align,bounds.size.width,total_w,extra),stops};hit.borrow_mut().push(geometry.clone());
             Painted { segs: shaped_segs, eqs, total_w, selection, caret, pilcrow,hit:geometry }
         },
         move |bounds, painted, window, cx| {
             let dx=painted.hit.dx;
             let (_,baseline)=layout::line_box(f32::from(lh),painted.segs.iter().enumerate().filter_map(|(i,(_,seg,_))|if let PaintedSeg::Text(s)=seg {Some((f32::from(s.ascent),f32::from(s.descent),layout::vert_offset(verts.get(i).copied().flatten(),sizes.get(i).copied().unwrap_or(style.size*zoom))))} else {None}));
+            let baseline=baseline+ruby_shift;
             for (i,(x,seg,_)) in painted.segs.iter().enumerate() {let PaintedSeg::Text(s)=seg else {continue};let dy=layout::vert_offset(verts.get(i).copied().flatten(),sizes.get(i).copied().unwrap_or(style.size*zoom));let origin=point(bounds.left()+dx+*x,bounds.top()+px(baseline+dy)-s.ascent);for (rect,color) in highlight_rects(&backgrounds[i],origin,s.ascent+s.descent,|offset|s.x_for_index(offset)) {window.paint_quad(fill(rect,color));}}
             // Equations show their own selected background instead
             // (`.equation-leaf ::selection` is transparent).
@@ -444,7 +585,50 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                 let PaintedSeg::Text(shaped) = seg else { continue };
                 let vert_dy=layout::vert_offset(verts.get(i).copied().flatten(),sizes.get(i).copied().unwrap_or(style.size*zoom));
                 let top = bounds.top()+px(baseline+vert_dy)-shaped.ascent;
-                let _ = shaped.paint(point(bounds.left() + dx + *x, top), shaped.ascent + shaped.descent, window, cx);
+                let x0 = bounds.left() + dx + *x;
+                let h = shaped.ascent + shaped.descent;
+                let size_i = sizes.get(i).copied().unwrap_or(style.size * zoom);
+                let extra = |s: &SharedString, size: f32, window: &mut Window| base_runs[i].clone().map(|r| window.text_system().shape_line(s.clone(), px(size), &[TextRun { len: s.len(), background_color: None, underline: None, strikethrough: None, ..r }], None));
+                match &decos[i] {
+                    // 双行合一: the first row above the line's middle, the second below.
+                    Deco::Combine(bottom, bruns) => {
+                        let mid = bounds.top() + lh / 2.;
+                        let _ = shaped.paint(point(x0, mid - h), h, window, cx);
+                        let b = window.text_system().shape_line(bottom.clone(), px(size_i), bruns, None);
+                        let _ = b.paint(point(x0, mid), b.ascent + b.descent, window, cx);
+                    }
+                    _ => { let _ = shaped.paint(point(x0, top), h, window, cx); }
+                }
+                let y = if matches!(decos[i], Deco::Combine(..)) { bounds.top() + lh / 2. } else { top + h / 2. };
+                for (r, color) in &strikes[i] {
+                    let (a, b) = (shaped.x_for_index(r.start), shaped.x_for_index(r.end));
+                    window.paint_quad(fill(Bounds::new(point(x0 + a, y), size(b - a, px(zoom.max(1.)))), *color));
+                }
+                match &decos[i] {
+                    // 拼音指南: the reading centred above the text.
+                    Deco::Ruby(r) => if let Some(rs) = extra(r, size_i * 0.5, window) {
+                        let _ = rs.paint(point(x0 + (shaped.width - rs.width) / 2., top - (rs.ascent + rs.descent)), rs.ascent + rs.descent, window, cx);
+                    },
+                    // 带圈字符: the ring around the character.
+                    Deco::Enclose(g) => if let Some(rs) = extra(&SharedString::from(*g), size_i * 1.35, window) {
+                        let rh = rs.ascent + rs.descent;
+                        let _ = rs.paint(point(x0 + (shaped.width - rs.width) / 2., top + (h - rh) / 2.), rh, window, cx);
+                    },
+                    _ => {}
+                }
+            }
+            // 前导符 of the tabs.
+            for (x, seg, _) in &painted.segs {
+                let PaintedSeg::Tab(w, leader) = seg else { continue };
+                if *leader == crate::model::TabLeader::None || *w < px(4.) { continue; }
+                let (x0, x1) = (bounds.left() + dx + *x + px(2.), bounds.left() + dx + *x + *w - px(2.));
+                let base = bounds.top() + px(baseline);
+                let unit = px(zoom.max(0.5));
+                match leader {
+                    crate::model::TabLeader::Underscore => window.paint_quad(fill(Bounds::new(point(x0, base), size(x1 - x0, unit)), leader_ink)),
+                    crate::model::TabLeader::Hyphen => { let mut cx0 = x0; while cx0 + unit * 3. <= x1 { window.paint_quad(fill(Bounds::new(point(cx0, base - lh / 6.), size(unit * 3., unit)), leader_ink)); cx0 += unit * 5.; } }
+                    _ => { let y = if *leader == crate::model::TabLeader::MiddleDot { base - lh / 5. } else { base - unit * 1.5 }; let mut cx0 = x0; while cx0 + unit * 1.5 <= x1 { window.paint_quad(fill(Bounds::new(point(cx0, y), size(unit * 1.5, unit * 1.5)), leader_ink)); cx0 += unit * 4.; } }
+                }
             }
             // The line's baseline approximated from its text runs: the box's
             // vertical centre sits EQ_MIDDLE·fs above it (the same
@@ -471,6 +655,12 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
             if marks {
                 let mark = Theme::text_caption();
                 for (x, seg, _start) in &painted.segs {
+                    if let PaintedSeg::Tab(..) = seg {
+                        let mid = bounds.top() + lh / 2.;
+                        window.paint_quad(fill(Bounds::new(point(bounds.left() + dx + *x + px(1.), mid), size(px(8.), px(1.))), mark));
+                        window.paint_quad(fill(Bounds::new(point(bounds.left() + dx + *x + px(7.), mid - px(2.)), size(px(3.), px(3.))), mark));
+                        continue;
+                    }
                     let PaintedSeg::Text(shaped) = seg else { continue };
                     for (ci, ch) in shaped.text.char_indices() {
                         let sx = *x + shaped.x_for_index(ci);
@@ -494,6 +684,10 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                     let _ = p.paint(point(bounds.left() + x, top), p.ascent + p.descent, window, cx);
                 }
             }
+            // 拼写检查: red squiggles under misspelled words.
+            if let Some(spell) = &spell {
+                super::spell::paint_line(window, spell, start..line_end, bounds, bounds.top() + px(baseline), zoom, |i| bounds.left() + painted.hit.x_at(i));
+            }
             if let Some(off) = painted.caret {
                 let x = x_for_rel(&painted, off);
                 window.paint_quad(fill(Bounds::new(point(bounds.left() + dx + x, bounds.top()), size(px(1.5), lh)), Theme::caret()).corner_radii(px(1.)));
@@ -509,7 +703,9 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
 /// A table cell's content: text plus inline 公式 (`U+FFFC` runs). A cell that is
 /// just one formula renders it at the cell's size; a formula in mixed text gets
 /// its own row (flex-wrap), so it is never clipped mid-glyph.
-fn cell_rich(view:&WriterView,placed:&Placed,cell: &crate::model::TableCell, width: f32, height: f32, zoom: f32,header:bool) -> AnyElement {
+fn cell_rich(view:&WriterView,placed:&Placed,cell: &crate::model::TableCell, width: f32, height: f32, zoom: f32,header:bool,ink:Option<u32>) -> AnyElement {
+    // 竖排: the cell's text down in columns (`width`/`height` are zoomed).
+    if cell.vertical { return super::vertical::element(&super::vertical::cell_paras(cell, &view.note_nos, header, ink), (width / zoom.max(0.01) - 10.).max(8.), (height / zoom.max(0.01) - 4.).max(8.), zoom); }
     let mut col = div().flex().flex_col().gap(px(layout::CELL_RICH_GAP * zoom)).w_full();
     for b in &cell.blocks {
         let spans: Vec<(std::ops::Range<usize>, Option<String>)> = b
@@ -521,7 +717,7 @@ fn cell_rich(view:&WriterView,placed:&Placed,cell: &crate::model::TableCell, wid
             })
             .collect();
         let formulas = spans.iter().filter(|(_, s)| s.is_some()).count();
-        if formulas==0&&let Some(lines)=view.pages.inlines.get(&b.id) {let mut p=placed.clone();p.style=layout::run_style(&b.kind,0);p.style.bold|=header;p.align=b.align;for (i,l) in lines.iter().enumerate() {col=col.child(paint_line(view,b,l,&p,i==0,i+1==lines.len(),zoom));}continue;}
+        if formulas==0&&let Some(lines)=view.pages.inlines.get(&b.id) {let mut p=placed.clone();p.style=layout::run_style(&b.kind,0);p.style.bold|=header;p.style.ink=ink;p.align=b.align;for (i,l) in lines.iter().enumerate() {col=col.child(paint_line(view,b,l,&p,i==0,i+1==lines.len(),zoom));}continue;}
         let has_text = spans.iter().any(|(r, s)| s.is_none() && !b.text.text[r.clone()].trim().is_empty());
         if formulas == 1 && !has_text
             && let Some((_, Some(src))) = spans.iter().find(|(_, s)| s.is_some())
@@ -645,6 +841,7 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
             let total: f32 = t.col_widths.iter().sum::<f32>().max(1.);
             let sel = view.cell_selection(block.id);
             let text_cell=(!view.core.sel.is_collapsed()&&view.core.sel.anchor.block==view.core.sel.head.block).then(||view.core.cell_of(view.core.sel.head.block)).flatten();
+            let look = block.ext.as_ref().and_then(|e| e.table.as_ref());
             let mut table = div().w_full().flex().flex_col();
             for (r, row) in t.rows.iter().enumerate() {
                 let mut tr = div().flex().w_full();
@@ -657,10 +854,12 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
                     let w = (avail * span_w / total).max(8.);
                     let h=view.pages.table_rows.get(&block.id).map(|rows|rows.iter().skip(r).take(cell.rowspan.max(1) as usize).sum::<f32>()).unwrap_or_else(||cell_height(cell))*zoom;
                     let selected=sel.map_or(text_cell==Some((block.id,r,c)),|(r0,c0,r1,c1)|r>=r0&&r<=r1&&c>=c0&&c<=c1);
-                    let header = r < t.header_rows || (t.header_col && c == 0);
-                    let fill = cell.bg.as_ref().and_then(|n| theme::block_bg(&n.0)).or(header.then(Theme::table_header));
-                    let line = cell.border.as_ref().and_then(|n| theme::callout_border_swatch(&n.0)).unwrap_or_else(Theme::line_border);
-                    let content = cell_rich(view,placed,cell, w, h, zoom,header);
+                    // 表格样式 fills, borders and header ink; the cell's own colours win.
+                    let styled = look.map(|l| pureoffice_core::table_style::cell_look(t, l, r, c));
+                    let header = styled.map_or(r < t.header_rows || (t.header_col && c == 0), |s| s.bold);
+                    let fill = cell.bg.as_ref().and_then(|n| theme::block_bg(&n.0)).or_else(|| match styled { Some(s) => s.fill.map(|f| rgb(f).into()), None => header.then(Theme::table_header) });
+                    let line = cell.border.as_ref().and_then(|n| theme::callout_border_swatch(&n.0)).or_else(|| styled.and_then(|s| s.border).map(|b| rgb(b).into())).unwrap_or_else(Theme::line_border);
+                    let content = cell_rich(view,placed,cell, w, h, zoom,header,styled.and_then(|s| s.text));
                     let hits = view.cell_hits.clone();
                     let (table_id, rr, cc) = (block.id, r, c);
                     let last_col = c + span >= t.ncols();
@@ -703,7 +902,8 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
             table.into_any_element()
         }
         // M4-image: the real bitmap through the shared picture cache.
-        BlockKind::Image { .. } => images::image_el(view, block, placed, w - placed.indent_right.max(0.), zoom, cx),
+        BlockKind::Image { .. } => images::image_el(view, block, placed, w, zoom, cx),
+        BlockKind::Raw { tag, xml } if tag == pureoffice_core::index::TAG => view.index_el(xml, w, zoom),
         BlockKind::Raw { tag, .. } if tag == "toc" => {
             let mut list = div().w_full().flex().flex_col().py(px(4. * zoom));
             if view.toc.is_empty() {
@@ -772,6 +972,20 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
         }
         // task-35: a text box — bordered box with its body; double-click
         // edits the body (and later geometry) via the shared text dialog.
+        // 图表: the shared chart view (表格 / 演示 paint the same) at its
+        // size; click selects, double-click edits the data.
+        BlockKind::Chart(c) => {
+            let id = block.id;
+            let selected = view.core.sel.head.block == id;
+            div().w(px(c.w.min(w) * zoom)).h(px(placed.h * zoom)).border_1().border_color(if selected { Theme::caret() } else { Theme::line_border() })
+                .child(crate::charts::view(&c.chart, zoom)).cursor_pointer()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
+                    v.core.sel = crate::editor::core::Selection::caret(crate::editor::core::Pos::new(id, 0));
+                    cx.stop_propagation(); cx.notify();
+                    if ev.click_count == 2 { v.open_chart_data(window, cx); }
+                }))
+                .into_any_element()
+        }
         BlockKind::TextBox(t) => {
             let id = block.id;
             let bw = (t.w.unwrap_or(200.).min(w)) * zoom;
@@ -805,6 +1019,22 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
                 box_ = box_.child(face.child(layer(0., 0., word_art_color(&art.fill.0))));
                 }
             } else { match t.shape {
+                // 形状 gallery presets: the shared outline (also used by the
+                // PDF) filled and stroked on a canvas, the body inset on top.
+                shape if !matches!(shape, crate::model::BoxShape::Rect | crate::model::BoxShape::Ellipse | crate::model::BoxShape::Line) => {
+                    let (bh, sw) = (placed.h * zoom, t.stroke_w.max(0.) * zoom);
+                    let pts = shape.outline(bw, bh);
+                    box_ = box_.relative().child(canvas(|_, _, _| {}, move |b, _, window, _| {
+                        let path = |mut p: PathBuilder| { for (i, (x, y)) in pts.iter().enumerate() { let q = b.origin + point(px(*x), px(*y)); if i == 0 { p.move_to(q); } else { p.line_to(q); } } p.close(); p.build().ok() };
+                        if let Some(f) = fill && let Some(p) = path(PathBuilder::fill()) { window.paint_path(p, f); }
+                        if sw > 0. && let Some(p) = path(PathBuilder::stroke(px(sw))) { window.paint_path(p, edge); }
+                    }).absolute().top_0().left_0().size_full());
+                    let (l, tp, r, bt) = shape.text_inset();
+                    let mut inner = div().absolute().left(px(bw * l)).top(px(bh * tp)).right(px(bw * r)).bottom(px(bh * bt)).flex().flex_col().justify_center().px(px(6. * zoom)).overflow_hidden();
+                    if t.vertical {inner=inner.items_center().child(super::vertical::element(&super::vertical::box_paras(block,&view.note_nos,placed.style),(bw*(1.-l-r)/zoom-12.).max(8.),(placed.h*(1.-tp-bt)).max(8.),zoom));}
+                    else if let Some(lines)=view.pages.inlines.get(&block.id) {let mut p=placed.clone();p.style=RunStyle {size:11.,line:14.,..p.style};p.align=crate::model::Align::Center;for (i,l) in lines.iter().enumerate() {inner=inner.child(paint_line(view,block,l,&p,i==0,i+1==lines.len(),zoom));}}
+                    box_ = box_.child(inner);
+                }
                 crate::model::BoxShape::Line => {
                     // 直线形状: a stroked line across the box's width.
                     box_ = box_.child(div().w_full().h(px((t.stroke_w.max(1.) * zoom).max(1.))).bg(edge));
@@ -829,10 +1059,8 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
                     } else {
                         inner = inner.rounded(px(2.));
                     }
-                    if t.shape == crate::model::BoxShape::Arrow {
-                        inner = inner.child("➜ ");
-                    }
-                    if let Some(lines)=view.pages.inlines.get(&block.id) {let mut p=placed.clone();p.style=RunStyle {size:11.,line:14.,..p.style};for (i,l) in lines.iter().enumerate() {inner=inner.child(paint_line(view,block,l,&p,i==0,i+1==lines.len(),zoom));}} else {inner=inner.child(block.text.plain_text());}
+                    if t.vertical {inner=inner.child(super::vertical::element(&super::vertical::box_paras(block,&view.note_nos,placed.style),(bw/zoom-16.).max(8.),(placed.h-8.).max(8.),zoom));}
+                    else if let Some(lines)=view.pages.inlines.get(&block.id) {let mut p=placed.clone();p.style=RunStyle {size:11.,line:14.,..p.style};for (i,l) in lines.iter().enumerate() {inner=inner.child(paint_line(view,block,l,&p,i==0,i+1==lines.len(),zoom));}} else {inner=inner.child(block.text.plain_text());}
                     box_ = box_.child(inner);
                 }
             }
@@ -925,12 +1153,37 @@ fn header_footer_story(story: &super::hf::Story, editing: bool, zoom: f32) -> An
     layer.into_any_element()
 }
 
+/// 水印 on the canvas: the rotated text raster (or flat text when no outline
+/// font has the glyphs), or the picture, faded, centred in the text area.
+fn watermark_el(mark: &crate::page::Watermark, page: &layout::Page, zoom: f32) -> AnyElement {
+    let m = page.setup.margins;
+    let (cw, ch) = (page.content_w, page.content_h);
+    let layer = div().absolute().left(px(m.left * zoom)).top(px(m.top * zoom)).w(px(cw * zoom)).h(px(ch * zoom));
+    match mark {
+        crate::page::Watermark::Text { text, font, .. } => {
+            let Some(geom) = pureoffice_core::watermark::text_mark(mark, cw, ch) else { return div().into_any_element() };
+            if let Ok(png) = pureoffice_core::watermark::raster(text, font, &geom, cw, ch) && let Ok(image) = art_image(png) {
+                return layer.child(img(image).size_full().object_fit(ObjectFit::Fill)).into_any_element();
+            }
+            layer.flex().items_center().justify_center().opacity(geom.alpha).text_size(px(geom.size * zoom)).text_color(rgb(geom.color)).font_family(font.clone()).child(text.clone()).into_any_element()
+        }
+        crate::page::Watermark::Image { src, scale, washout } => {
+            let natural = images::natural_size(src).unwrap_or((cw, ch));
+            let (x, y, w, h) = pureoffice_core::watermark::image_box(*scale, natural, cw, ch);
+            layer.child(div().absolute().left(px(x * zoom)).top(px(y * zoom)).opacity(pureoffice_core::watermark::image_alpha(*washout))
+                .child(images::header_footer_image_el(src, Some(w), Some(h), None, zoom))).into_any_element()
+        }
+    }
+}
+
 /// One sheet, its header/footer and everything placed on it.
 pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: usize, zoom: f32, cx: &mut Context<WriterView>) -> AnyElement {
     let setup = &page.setup;
     let (page_w, page_h) = setup.size_px();
     let m = setup.margins;
-    let mut sheet = div().relative().flex_none().w(px(page_w * zoom)).h(px(page_h * zoom)).bg(white()).shadow(theme::shadow_panel());
+    // 页面颜色 is document-wide (the document setup, not the section's).
+    let paper: Hsla = view.page_setup().page_color.map(|c| rgb(c).into()).unwrap_or(white());
+    let mut sheet = div().relative().flex_none().w(px(page_w * zoom)).h(px(page_h * zoom)).bg(paper).shadow(theme::shadow_panel());
 
     for (section_ix, section_id) in page.section_ends.iter().copied().enumerate() {
         sheet = sheet.child(
@@ -963,6 +1216,25 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
     let hf = super::hf::page_layout(setup, number, total, page.section_first, edit_header, edit_footer);
     if hf.header.visible { sheet = sheet.child(header_footer_story(&hf.header, edit_header, zoom)); }
     if hf.footer.visible { sheet = sheet.child(header_footer_story(&hf.footer, edit_footer, zoom)); }
+    // 水印 (document-wide, behind the text), 页面边框 and 分隔线.
+    if page.note_title.is_none() && let Some(mark) = &view.page_setup().watermark {
+        sheet = sheet.child(watermark_el(mark, page, zoom));
+    }
+    let mut strokes = page.setup.borders.as_ref().map(|b| super::page_deco::border_strokes(b, setup, page.section_first)).unwrap_or_default();
+    let border_ink: Hsla = page.setup.borders.as_ref().map_or(Theme::text(), |b| rgb(b.line.color).into());
+    let rules: Vec<_> = super::page_deco::column_rules(page).into_iter().map(|(x, y0, y1)| super::page_deco::Stroke { pts: vec![(x, y0), (x, y1)], width: 0.75 }).collect();
+    let rule_from = strokes.len();
+    strokes.extend(rules);
+    if !strokes.is_empty() {
+        let rule_ink: Hsla = Theme::text();
+        sheet = sheet.child(canvas(|_, _, _| {}, move |b, _, window, _| {
+            for (i, s) in strokes.iter().enumerate() {
+                let mut p = PathBuilder::stroke(px((s.width * zoom).max(0.5)));
+                for (j, (x, y)) in s.pts.iter().enumerate() { let q = b.origin + point(px(x * zoom), px(y * zoom)); if j == 0 { p.move_to(q); } else { p.line_to(q); } }
+                if let Ok(path) = p.build() { window.paint_path(path, if i < rule_from { border_ink } else { rule_ink }); }
+            }
+        }).absolute().top_0().left_0().size_full());
+    }
 
     let paint_placed = |view: &WriterView, placed: &layout::Placed, sheet: Div, zoom: f32, cx: &mut Context<WriterView>| {
         let Some(block) = find_block(&view.core.doc, placed.id) else { return sheet };
@@ -972,8 +1244,13 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
             .top(px((m.top + placed.y) * zoom))
             .w(px((page.content_w - placed.x - placed.indent_right.max(0.)).max(8.) * zoom));
         if placed.atomic {
-            col = col.child(paint_atomic(view, block, placed, page.content_w, zoom, cx));
+            // In a column the rest of the text area is right indent.
+            col = col.child(paint_atomic(view, block, placed, page.content_w - placed.indent_right.max(0.), zoom, cx));
         } else {
+            // 底纹 (`w:pPr/w:shd`): the swatch color the DOCX writer uses.
+            if let Some(bg) = block.bg.as_ref().filter(|_| block.kind.has_text()).and_then(|n| theme::bg_swatch(&n.0)) {
+                col = col.bg(bg);
+            }
             let mut row = div().flex().items_start().w_full();
             if let Some(marker) = &placed.marker {
                 row = row.child(
@@ -991,6 +1268,27 @@ pub fn paint_page(view: &WriterView, page: &layout::Page, number: usize, total: 
                 lines = lines.child(paint_line(view, block, line, placed, i == 0, i + 1 == placed.lines.len(), zoom));
             }
             col = col.child(row.child(lines));
+            // 首字下沉: the letter over the first rows (or in the margin).
+            if let Some(g) = layout::drop_cap(block, &placed.style).filter(|_| !placed.continued) {
+                let m = block.text.marks_at(0);
+                let ink = m.color_hex.map(|c| Hsla::from(rgb(c))).or_else(|| m.text_color.as_ref().and_then(|n| theme::text_color(&n.0))).unwrap_or_else(Theme::text);
+                let font = block.ext.as_ref().and_then(|e| e.drop_cap.as_ref()).and_then(|d| d.font.clone()).or(m.font.clone());
+                let x = if g.margin { -(g.size * 0.8 + 4.) } else { placed.indent_first.max(0.) } + if placed.marker.is_some() { layout::MARKER_W } else { 0. };
+                col = col.child(div().absolute().left(px(x * zoom)).top(px(-g.size * 0.08 * zoom)).text_size(px(g.size * zoom)).line_height(px(g.size * 1.15 * zoom)).text_color(ink)
+                    .when_some(font, |d, f| d.font_family(SharedString::from(f))).when(m.bold, |d| d.font_weight(FontWeight::BOLD)).child(block.text.text[..g.len].to_string()));
+            }
+            // 段落边框 around the text (drawn past the column into the spacing).
+            if let Some(bd) = block.ext.as_ref().and_then(|e| e.borders.clone()) {
+                let (w, h) = ((page.content_w - placed.x - placed.indent_right.max(0.)).max(8.), placed.height());
+                let ink = theme::c(bd.line.color);
+                col = col.child(canvas(|_, _, _| {}, move |b, _, window, _| {
+                    for s in super::page_deco::para_border_strokes(&bd, (0., 0., w, h)) {
+                        let mut p = PathBuilder::stroke(px((s.width * zoom).max(0.5)));
+                        for (j, (x, y)) in s.pts.iter().enumerate() { let q = b.origin + point(px(x * zoom), px(y * zoom)); if j == 0 { p.move_to(q); } else { p.line_to(q); } }
+                        if let Ok(path) = p.build() { window.paint_path(path, ink); }
+                    }
+                }).absolute().top_0().left_0().size_full());
+            }
         }
         sheet.child(col)
     };
@@ -1054,8 +1352,7 @@ pub fn desk() -> Hsla {
 
 /// The status bar's fields.
 pub fn status_text(view: &WriterView) -> Vec<String> {
-    let doc = &view.core.doc;
-    let words = crate::docinfo::word_count(&doc.blocks.iter().map(|b| b.text.plain_text()).collect::<Vec<_>>().join(""));
+    let words = view.document_word_count();
     let page = view.current_page();
     vec![
         format!("页码: {}/{}", page.max(1), view.pages.len().max(1)),

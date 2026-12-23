@@ -22,6 +22,16 @@ impl Workbook {
         if self.validations.values().any(|rules|!rules.is_empty())&&!matches!(kind,Xlsx|Xlsm|Xltx) {
             r.add("sheet.data-validation","单元格数据验证规则不能写入目标格式；保存后将丢失","Cell data validation rules cannot be written to the destination format and will be lost",false);
         }
+        if self.comments.values().any(|notes|!notes.is_empty())&&!matches!(kind,Xlsx|Xlsm|Xltx) {
+            r.add("sheet.comments","批注不能写入目标格式；保存后将丢失","Cell comments cannot be written to the destination format and will be lost",false);
+        }
+        if self.has_links()&&!matches!(kind,Xlsx|Xlsm|Xltx) {
+            r.add("sheet.links","超链接不能写入目标格式；保存后只保留显示文字","Hyperlinks cannot be written to the destination format; only their text is kept",false);
+        }
+        if kind==Xls&&(0..self.sheet_names().len() as u32).any(|s|self.tab_color(s).is_some()) {
+            r.add("sheet.tab-color","XLS 不保存工作表标签颜色","XLS does not keep sheet tab colors",false);
+        }
+        crate::ext::compat(self,kind,&mut r);
         if !matches!(kind,Xls|Csv|Tsv) {return r;}
         let names=self.sheet_names();
         let defined=if kind==Xls {crate::xls_names::plan(self)} else {Default::default()};let name_indexes=defined.indexes();
@@ -52,9 +62,9 @@ impl Workbook {
                             if row.height!=0.&&(!row.height.is_finite()||!(0.1..=409.6).contains(&row.height)) {r.add("sheet.row-height","XLS 行高须为 0.1–409.6 磅（零行高按隐藏行保存）；请另存为 .xlsx","XLS row heights must be 0.1–409.6 points (zero-height rows are saved as hidden); save as .xlsx",true);}
                         }
                     }
-                    for (row,col,_) in ws.sheet_data.cells() {
-                        let content=self.model.get_cell_content(si,row,col).unwrap_or_default();
-                        if content.starts_with('=')&&crate::xls_formula::compile_with_names(&content,&names,&name_indexes,si as usize).is_none() {
+                    for (row,col,cell) in ws.sheet_data.cells() {
+                        let content=self.content_in_ranges(si,row,col);
+                        if cell.has_formula()&&crate::xls_formula::compile_with_names(&content,&names,&name_indexes,si as usize).is_none() {
                             r.add("sheet.formulas","部分公式无法转为 XLS，保存后只能保留计算结果","Some formulas cannot be compiled to XLS and will be saved as calculated values only",false);
                         }
                         if content.encode_utf16().count()>32767 {r.add("sheet.string-limit","单元格文本超出 XLS 的 32767 字符限制；请缩短内容","Cell text exceeds the XLS limit of 32767 characters; shorten the content",true);}

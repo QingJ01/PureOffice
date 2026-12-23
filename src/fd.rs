@@ -199,11 +199,14 @@ pub fn input_unit(field: &Entity<crate::input::TextField>, unit: &'static str) -
     input(field).gap(px(6.)).child(div().flex_none().text_size(px(12.)).text_color(fluent::text_secondary()).child(unit))
 }
 
-/// A multi-line text box.
+/// A multi-line text box. The field fills it, so a click anywhere inside
+/// (not just on the text lines) focuses it.
 pub fn text_area(field: &Entity<crate::input::TextField>, height: f32) -> Div {
     div()
         .h(px(height))
         .min_w_0()
+        .flex()
+        .flex_col()
         .px(px(10.))
         .py(px(6.))
         .bg(fluent::surface())

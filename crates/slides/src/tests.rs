@@ -73,15 +73,15 @@ fn sample_chart() -> Chart {
         title: "Quarterly".into(),
         kind: ChartKind::Line,
         categories: vec!["Q1".into(), "Q2".into()],
-        series: vec![Series { name: "Sales".into(), values: vec![Some(2.), Some(4.)], category_formula: None, value_formula: None, plot: None }],
+        series: vec![Series { name: "Sales".into(), values: vec![Some(2.), Some(4.)], category_formula: None, value_formula: None, plot: None, x: None }],
         colors: vec![],
     }
 }
 
 fn combo_chart() -> Chart {
     Chart { title:"Sales and margin".into(),kind:ChartKind::Combo,categories:vec!["A".into(),"B".into(),"C".into()],series:vec![
-        Series{name:"Sales".into(),values:vec![Some(2.),Some(-4.),Some(6.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)},
-        Series{name:"Margin".into(),values:vec![Some(1.),None,Some(3.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line)},
+        Series{name:"Sales".into(),values:vec![Some(2.),Some(-4.),Some(6.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None},
+        Series{name:"Margin".into(),values:vec![Some(1.),None,Some(3.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line),x:None},
     ],colors:vec![] }
 }
 
@@ -93,7 +93,7 @@ fn replace_first_combo_series_tx(source:&str,replacement:&str)->String {
 
 fn imported_combo_with_sales_name_reference() -> (Presentation,u32,String,String) {
     let mut chart=combo_chart();
-    chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)});
+    chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None});
     for (index,series) in chart.series.iter_mut().enumerate(){let column=['B','C','D'][index];series.category_formula=Some("Data!$A$2:$A$4".into());series.value_formula=Some(format!("Data!${column}$2:${column}$4"));}
     let mut p=Presentation::new();let id=p.add_chart(0,chart).unwrap();
     let mut pkg=Package::read(&p.save().unwrap()).unwrap();
@@ -552,12 +552,25 @@ fn presentation_snapshot_restores_parts_order_and_size_after_save() {
 }
 
 #[test]
+fn new_chart_kinds_survive_pptx_round_trips() {
+    for kind in [ChartKind::StackedColumn,ChartKind::PercentBar,ChartKind::StackedArea,ChartKind::Scatter,ChartKind::Doughnut,ChartKind::Radar] {
+        let mut chart=sample_chart();chart.categories=vec!["1".into(),"3".into()];chart.set_kind(kind).unwrap();
+        let mut p=Presentation::new();let id=p.add_chart(0,chart.clone()).unwrap();
+        let reopened=Presentation::open(&p.save().unwrap()).unwrap();
+        let shape=reopened.slides[0].shapes.iter().find(|s|s.id==id).unwrap();
+        assert_eq!(shape.kind,Kind::Chart,"{kind:?}");assert_eq!(shape.chart.as_ref(),Some(&chart),"{kind:?}");
+        let again=Presentation::open(&reopened.clone().save().unwrap()).unwrap();
+        assert_eq!(again.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref(),Some(&chart),"{kind:?} twice");
+    }
+}
+
+#[test]
 fn unsupported_and_mixed_chart_frames_remain_other_and_verbatim() {
     let mut p = Presentation::new();
     let id = p.add_chart(0, sample_chart()).unwrap();
     let mut pkg = Package::read(&p.save().unwrap()).unwrap();
     let part = p.slides[0].shapes.iter().find(|s| s.id == id).unwrap().chart_part.as_ref().unwrap();
-    pkg.put(part, sample_chart().to_xml().replace("lineChart", "doughnutChart"), None);
+    pkg.put(part, sample_chart().to_xml().replace("lineChart", "bubbleChart"), None);
     let mut reopened = Presentation::open(&pkg.write()).unwrap();
     assert_eq!(reopened.slides[0].shapes.iter().find(|s| s.id == id).unwrap().kind, Kind::Other);
     let original_part = reopened.pkg.get(part).unwrap().to_vec();
@@ -758,13 +771,277 @@ fn speaker_notes_round_trip() {
 }
 
 #[test]
-fn transition_round_trips() {
+fn new_transitions_and_auto_advance_round_trip() {
+    for kind in [TransitionKind::Cut, TransitionKind::Cover, TransitionKind::Split, TransitionKind::Zoom] {
+        let mut p = Presentation::new();
+        let dir = if kind == TransitionKind::Split { Direction::Up } else if kind.directional() { Direction::Down } else { Direction::Left };
+        let t = Transition { kind, speed: 1.0, dir, advance: Some(3.5) };
+        p.slides[0].transition = t;
+        p.slides[0].dirty = true;
+        let q = Presentation::open(&p.save().unwrap()).unwrap();
+        assert_eq!(q.slides[0].transition, t, "{kind:?} survives pptx");
+        let r = crate::ppt::import(&crate::ppt::export(&q)).unwrap();
+        assert_eq!(r.slides[0].transition, t, "{kind:?} survives ppt");
+    }
+    // Auto-advance without an effect still writes a transition element.
     let mut p = Presentation::new();
-    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left };
+    p.slides[0].transition = Transition { advance: Some(2.), ..Transition::default() };
+    p.slides[0].dirty = true;
+    let q = Presentation::open(&p.save().unwrap()).unwrap();
+    assert_eq!(q.slides[0].transition.advance, Some(2.));
+    assert_eq!(q.slides[0].transition.kind, TransitionKind::None);
+}
+
+#[test]
+fn slide_background_replaces_and_clears() {
+    let mut p = Presentation::new();
+    p.slides[0].bg = Some(0x112233);
+    p.slides[0].bg_dirty = true;
     p.slides[0].dirty = true;
     let mut q = Presentation::open(&p.save().unwrap()).unwrap();
-    assert_eq!(q.slides[0].transition, Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left });
-    q.slides[0].transition = Transition { kind: TransitionKind::Wipe, speed: 1.0, dir: Direction::Right };
+    assert_eq!(q.slides[0].bg, Some(0x112233));
+    q.slides[0].bg = Some(0x445566);
+    q.slides[0].bg_dirty = true;
+    q.slides[0].dirty = true;
+    let mut r = Presentation::open(&q.save().unwrap()).unwrap();
+    assert_eq!(r.slides[0].bg, Some(0x445566), "an existing p:bg is replaced");
+    r.slides[0].bg = None;
+    r.slides[0].bg_dirty = true;
+    r.slides[0].dirty = true;
+    let s = Presentation::open(&r.save().unwrap()).unwrap();
+    assert_eq!(s.slides[0].bg, None, "reset drops the slide's own background");
+}
+
+#[test]
+fn resize_scales_slide_shapes() {
+    let mut p = Presentation::new();
+    let mut r = Shape::new(90, "box", "rect", (1_219_200, 685_800, 2_438_400, 1_371_600));
+    r.fill = Some(0xFF0000);
+    p.slides[0].shapes.push(r);
+    p.slides[0].dirty = true;
+    let before: Vec<(u32, i64, i64)> = p.slides[0].shapes.iter().map(|s| (s.id, s.x + s.w / 2, s.w)).collect();
+    p.resize(9_144_000, 6_858_000);
+    let q = Presentation::open(&p.save().unwrap()).unwrap();
+    for (id, centre, w) in before {
+        let s = q.slides[0].shapes.iter().find(|s| s.id == id).unwrap();
+        assert!(((s.x + s.w / 2) - centre * 3 / 4).abs() <= 2 && (s.w - w * 3 / 4).abs() <= 2, "{} is scaled once", s.name);
+    }
+    assert_eq!(q.size, (9_144_000, 6_858_000));
+    let b = q.slides[0].shapes.iter().find(|s| s.id == 90).unwrap();
+    assert_eq!((b.x, b.y, b.w, b.h), (914_400, 685_800, 1_828_800, 1_371_600));
+    for s in &q.slides[0].shapes { assert!(s.x + s.w <= 9_144_000 + 1, "{} fits the new width", s.name); }
+}
+
+#[test]
+fn run_and_paragraph_formatting_round_trips() {
+    let mut p = Presentation::new();
+    let link = p.link_rel(0, "https://example.com/a?b=1&c=2");
+    assert_eq!(p.link_rel(0, "https://example.com/a?b=1&c=2"), link, "the same address reuses its relationship");
+    let mut s = Shape::new(70, "文本", "rect", (100_000, 100_000, 4_000_000, 2_000_000));
+    s.text = Some(TextBody {
+        paras: vec![
+            Para { runs: vec![Run { text: "删除".into(), strike: true, highlight: Some(0xFFFF00), ..Default::default() }, Run { text: "2".into(), baseline: 30000, ..Default::default() }], bullet: true, numbered: true, line_spacing: Some(1.5), space_before: Some(6.), space_after: Some(12.), def_size: 18., ..Default::default() },
+            Para { runs: vec![Run { text: "链接".into(), link: Some((link.clone(), "https://example.com/a?b=1&c=2".into())), baseline: -25000, ..Default::default() }], bullet: true, numbered: true, level: 1, def_size: 18., ..Default::default() },
+        ],
+        anchor: crate::Anchor::Top,
+        scale: 1.,
+        color: 0, ..Default::default()
+    });
+    p.slides[0].shapes.push(s);
+    p.slides[0].dirty = true;
+    let q = Presentation::open(&p.save().unwrap()).unwrap();
+    let t = q.slides[0].shapes.iter().find(|s| s.id == 70).unwrap().text.clone().unwrap();
+    let (a, b) = (&t.paras[0], &t.paras[1]);
+    assert!(a.runs[0].strike && a.runs[0].highlight == Some(0xFFFF00));
+    assert_eq!((a.runs[1].baseline, b.runs[0].baseline), (30000, -25000));
+    assert!(a.bullet && a.numbered && b.numbered);
+    assert_eq!((a.line_spacing, a.space_before, a.space_after), (Some(1.5), Some(6.), Some(12.)));
+    assert_eq!(b.runs[0].link.as_ref().map(|l| l.1.as_str()), Some("https://example.com/a?b=1&c=2"));
+    assert_eq!((t.marker(0).as_deref(), t.marker(1).as_deref()), (Some("1."), Some("1.")), "a deeper level starts its own count");
+}
+
+#[test]
+fn legacy_ppt_reports_text_formatting_it_cannot_keep() {
+    let mut p = Presentation::new();
+    let mut s = Shape::new(71, "文本", "rect", (0, 0, 1_000_000, 500_000));
+    s.text = Some(TextBody { paras: vec![Para { runs: vec![Run { text: "x".into(), strike: true, ..Default::default() }], line_spacing: Some(2.), def_size: 18., ..Default::default() }], anchor: crate::Anchor::Top, scale: 1., color: 0, ..Default::default() });
+    p.slides[0].shapes.push(s);
+    let report = p.compatibility_report(pureoffice_opc::FileKind::Ppt);
+    let text = format!("{report:?}");
+    assert!(text.contains("删除线") && text.contains("行距"), "{text}");
+    assert!(!format!("{:?}", p.compatibility_report(pureoffice_opc::FileKind::Pptx)).contains("删除线"));
+}
+
+#[test]
+fn hidden_slides_round_trip() {
+    let mut p = Presentation::new();
+    p.add_slide(None, None);
+    p.slides[1].hidden = true;
+    p.slides[1].dirty = true;
+    let mut q = Presentation::open(&p.save().unwrap()).unwrap();
+    assert!(!q.slides[0].hidden && q.slides[1].hidden);
+    assert!(q.pkg.text(&q.slides[1].part).unwrap().contains(r#"show="0""#));
+    q.slides[1].hidden = false;
+    q.slides[1].dirty = true;
+    let r = Presentation::open(&q.save().unwrap()).unwrap();
+    assert!(!r.slides[1].hidden);
+    assert!(!r.pkg.text(&r.slides[1].part).unwrap().contains(" show="), "showing drops the attribute");
+}
+
+#[test]
+fn picture_crop_sets_replaces_and_clears() {
+    let mut p = Presentation::new();
+    let png: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let (part, rid) = p.add_image(0, png.to_vec(), "png");
+    let mut pic = Shape::new(80, "图片", "rect", (0, 0, 1_000_000, 1_000_000));
+    pic.kind = Kind::Picture;
+    pic.image = Some(part);
+    pic.embed = Some(rid);
+    pic.set_picture_crop(Some([0.1, 0., 0.2, 0.25])).unwrap();
+    p.slides[0].shapes.push(pic);
+    p.slides[0].dirty = true;
+    let mut q = Presentation::open(&p.save().unwrap()).unwrap();
+    let got = q.slides[0].shapes.iter().find(|s| s.id == 80).unwrap().picture_crop().unwrap();
+    assert!((got[0] - 0.1).abs() < 1e-4 && (got[2] - 0.2).abs() < 1e-4 && (got[3] - 0.25).abs() < 1e-4);
+    let s = q.slides[0].shapes.iter_mut().find(|s| s.id == 80).unwrap();
+    s.set_picture_crop(Some([0.05; 4])).unwrap();
+    assert!(s.set_picture_crop(Some([0.5, 0., 0.5, 0.])).is_err(), "nothing would remain");
+    q.slides[0].dirty = true;
+    let mut r = Presentation::open(&q.save().unwrap()).unwrap();
+    assert_eq!(r.slides[0].shapes.iter().find(|s| s.id == 80).unwrap().picture_crop().map(|c| (c[0] * 100.).round()), Some(5.));
+    r.slides[0].shapes.iter_mut().find(|s| s.id == 80).unwrap().set_picture_crop(None).unwrap();
+    r.slides[0].dirty = true;
+    let t = Presentation::open(&r.save().unwrap()).unwrap();
+    assert_eq!(t.slides[0].shapes.iter().find(|s| s.id == 80).unwrap().picture_crop(), None);
+}
+
+#[test]
+fn sections_round_trip_and_follow_slide_edits() {
+    let mut p = Presentation::new();
+    for _ in 0..3 { p.add_slide(Some(p.slides.len() - 1), None); }
+    p.set_section(1, Some("第二部分 & more"));
+    p.set_section(3, Some("结尾"));
+    let mut q = Presentation::open(&p.save().unwrap()).unwrap();
+    let names = |p: &Presentation| p.slides.iter().map(|s| s.section.as_ref().map(|x| x.0.clone())).collect::<Vec<_>>();
+    // Slide 0 comes before any named section, so it is saved into an unnamed one.
+    assert_eq!(names(&q), [Some("默认节".into()), Some("第二部分 & more".into()), None, Some("结尾".into())]);
+    let ids: Vec<String> = q.slides.iter().filter_map(|s| s.section.as_ref().map(|x| x.1.clone())).collect();
+    assert!(ids.iter().all(|id| id.starts_with('{') && id.len() == 38), "{ids:?}");
+    assert_eq!(q.section_of(2), Some((1, "第二部分 & more".into())));
+    // Deleting a section's first slide hands the section to the next slide.
+    q.delete_slide(1);
+    assert_eq!(names(&q)[1].as_deref(), Some("第二部分 & more"));
+    // Moving a slide out leaves the section start behind; a section left
+    // with no slides goes (the model has no empty sections).
+    q.move_slide(1, 2);
+    assert_eq!(names(&q), [Some("默认节".into()), Some("结尾".into()), None]);
+    q.move_slide(2, 0);
+    assert_eq!(names(&q), [Some("默认节".into()), None, Some("结尾".into())], "a slide moved to the front joins the first section");
+    let r = Presentation::open(&q.save().unwrap()).unwrap();
+    assert_eq!(names(&r), names(&q));
+    assert_eq!(r.slides.iter().filter_map(|s| s.section.as_ref().map(|x| x.1.clone())).collect::<Vec<_>>(), [ids[0].clone(), ids[2].clone()], "ids survive");
+    // Removing every section drops the extension.
+    let mut t = r;
+    for i in 0..t.slides.len() { t.set_section(i, None); }
+    let u = Presentation::open(&t.save().unwrap()).unwrap();
+    assert!(u.slides.iter().all(|s| s.section.is_none()));
+    assert!(!u.pkg.text("ppt/presentation.xml").unwrap().contains("sectionLst"));
+    // An empty extension list takes them too.
+    let mut e = Presentation::open(&t.save().unwrap()).unwrap();
+    let main = e.pkg.text("ppt/presentation.xml").unwrap().replace("</p:presentation>", "<p:extLst/></p:presentation>");
+    e.pkg.put("ppt/presentation.xml", main, None);
+    let mut e = Presentation::open(&e.save().unwrap()).unwrap();
+    assert!(e.pkg.text("ppt/presentation.xml").unwrap().contains("<p:extLst/>"));
+    e.set_section(1, Some("后半"));
+    let e = Presentation::open(&e.save().unwrap()).unwrap();
+    assert_eq!(names(&e)[1].as_deref(), Some("后半"));
+    let details = |p: &Presentation| format!("{:?}", p.compatibility_report(pureoffice_opc::FileKind::Ppt));
+    assert!(details(&q).contains("Sections cannot"), "legacy PPT warns before dropping sections");
+    assert!(!details(&u).contains("Sections cannot"));
+}
+
+#[test]
+fn footers_and_slide_number_fields_round_trip_and_renumber() {
+    let mut p = Presentation::new();
+    for _ in 0..2 { p.add_slide(Some(p.slides.len() - 1), None); }
+    for i in 0..3 { p.set_footer(i, "sldNum", Some("")); p.set_footer(i, "ftr", Some("机密 & 内部")); }
+    p.set_footer(1, "dt", Some("2026/12/20"));
+    let mut q = Presentation::open(&p.save().unwrap()).unwrap();
+    assert_eq!((0..3).map(|i| q.footer(i, "sldNum")).collect::<Vec<_>>(), [Some("1".into()), Some("2".into()), Some("3".into())]);
+    assert_eq!(q.footer(2, "ftr").as_deref(), Some("机密 & 内部"));
+    assert_eq!((q.footer(0, "dt"), q.footer(1, "dt").as_deref()), (None, Some("2026/12/20")));
+    let num = q.slides[0].shapes.iter().find(|s| s.ph.as_ref().is_some_and(|p| p.0 == "sldNum")).unwrap();
+    assert_eq!(num.text.as_ref().unwrap().paras[0].runs[0].field.as_deref(), Some("slidenum"));
+    assert!(q.pkg.text(&q.slides[0].part).unwrap().contains(r#"type="slidenum""#), "written as a field, not plain text");
+    // Moving and deleting slides renumbers the fields.
+    q.move_slide(2, 0);
+    assert_eq!(q.footer(0, "sldNum").as_deref(), Some("1"));
+    assert_eq!(q.footer(1, "sldNum").as_deref(), Some("2"));
+    q.delete_slide(0);
+    q.set_footer(0, "ftr", None);
+    let r = Presentation::open(&q.save().unwrap()).unwrap();
+    assert_eq!((0..2).map(|i| r.footer(i, "sldNum")).collect::<Vec<_>>(), [Some("1".into()), Some("2".into())]);
+    assert_eq!((r.footer(0, "ftr"), r.footer(1, "ftr").as_deref()), (None, Some("机密 & 内部")));
+}
+
+/// 幻灯片编号起始值: numbers count from the file's `firstSlideNum`.
+#[test]
+fn slide_numbers_start_where_the_file_says() {
+    const MAIN: &str = "ppt/presentation.xml";
+    let mut p = Presentation::new();
+    for _ in 0..2 { p.add_slide(Some(p.slides.len() - 1), None); }
+    for i in 0..3 { p.set_footer(i, "sldNum", Some("")); }
+    let saved = Presentation::open(&p.save().unwrap()).unwrap();
+    let shown = |p: &Presentation| (0..p.slides.len()).map(|i| p.footer(i, "sldNum").unwrap_or_default()).collect::<Vec<_>>();
+    for (attr, want) in [("10", ["10", "11", "12"]), ("0", ["0", "1", "2"]), ("x", ["1", "2", "3"])] {
+        let mut q = saved.clone();
+        let main = q.pkg.text(MAIN).unwrap().replacen("<p:presentation ", &format!(r#"<p:presentation firstSlideNum="{attr}" "#), 1);
+        q.pkg.put(MAIN, main, None);
+        let mut q = Presentation::open(&q.pkg.write()).unwrap();
+        assert_eq!(shown(&q), want, "{attr}");
+        // Moved, added and numbered anew, they still count from there; so does the saved file.
+        q.move_slide(2, 0);
+        assert_eq!(shown(&q), want, "{attr}");
+        q.set_footer(1, "sldNum", None);q.set_footer(1, "sldNum", Some(""));
+        assert_eq!(shown(&q), want, "{attr}");
+        q.delete_slide(0);
+        let back = Presentation::open(&q.save().unwrap()).unwrap();
+        assert_eq!(shown(&back), want[..2], "{attr}");
+        assert!(back.pkg.text(MAIN).unwrap().contains(&format!(r#"firstSlideNum="{attr}""#)));
+    }
+}
+
+#[test]
+fn loop_show_round_trips() {
+    let mut p = Presentation::new();
+    assert!(!p.loop_show());
+    p.set_loop_show(true);
+    let mut q = Presentation::open(&p.save().unwrap()).unwrap();
+    assert!(q.loop_show());
+    q.set_loop_show(true);
+    assert_eq!(q.pkg.text("ppt/presProps.xml").unwrap().matches("loop=").count(), 1, "setting twice adds one attribute");
+    q.set_loop_show(false);
+    let r = Presentation::open(&q.save().unwrap()).unwrap();
+    assert!(!r.loop_show());
+    assert!(r.pkg.text("ppt/presProps.xml").unwrap().contains("showPr"), "other show settings stay");
+}
+
+#[test]
+fn numbered_markers_count_runs_at_a_level() {
+    let para = |level: u8, numbered: bool| Para { bullet: true, numbered, level, def_size: 18., ..Default::default() };
+    let t = TextBody { paras: vec![para(0, true), para(1, true), para(0, true), para(0, false), para(0, true)], anchor: crate::Anchor::Top, scale: 1., color: 0, ..Default::default() };
+    let marks: Vec<_> = (0..5).map(|i| t.marker(i).unwrap()).collect();
+    assert_eq!(marks, ["1.", "1.", "2.", "•", "1."]);
+}
+
+#[test]
+fn transition_round_trips() {
+    let mut p = Presentation::new();
+    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left, advance: None };
+    p.slides[0].dirty = true;
+    let mut q = Presentation::open(&p.save().unwrap()).unwrap();
+    assert_eq!(q.slides[0].transition, Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left, advance: None });
+    q.slides[0].transition = Transition { kind: TransitionKind::Wipe, speed: 1.0, dir: Direction::Right, advance: None };
     q.slides[0].dirty = true;
     let r = Presentation::open(&q.save().unwrap()).unwrap();
     assert_eq!(r.slides[0].transition.kind, TransitionKind::Wipe);
@@ -905,7 +1182,7 @@ fn save_as_preserves_vba_and_rejects_non_macro_outputs() {
 fn write_demo_deck() {
     let Ok(path) = std::env::var("SLIDES_DEMO_DECK") else { return };
     let mut p = Presentation::new();
-    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left };
+    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left, advance: None };
     let mut g = Shape::new(10, "组合 1", "rect", (900_000, 1_400_000, 4_200_000, 1_600_000));
     g.kind = Kind::Group;
     let mut a = Shape::new(11, "矩形 2", "roundRect", (1_000_000, 1_500_000, 1_800_000, 1_300_000));
@@ -931,9 +1208,9 @@ fn write_demo_deck() {
     p.slides[0].shapes.push(Shape::from_xml(61, "自由曲线 1", tri));
     p.slides[0].dirty = true;
     let w = p.add_slide(None, None);
-    p.slides[w].transition = Transition { kind: TransitionKind::Wipe, speed: 0.6, dir: Direction::Down };
+    p.slides[w].transition = Transition { kind: TransitionKind::Wipe, speed: 0.6, dir: Direction::Down, advance: None };
     let psh = p.add_slide(None, None);
-    p.slides[psh].transition = Transition { kind: TransitionKind::Push, speed: 0.6, dir: Direction::Left };
+    p.slides[psh].transition = Transition { kind: TransitionKind::Push, speed: 0.6, dir: Direction::Left, advance: None };
     // Full-bleed coloured slides so the animation is visible in the harness.
     for (ix, color, label) in [(w, 0x2B6CD8, "擦除 Wipe"), (psh, 0xE81123, "推进 Push")] {
         let mut r = Shape::new(30 + ix as u32, "色块", "rect", (0, 0, p.size.0, p.size.1));
@@ -942,7 +1219,7 @@ fn write_demo_deck() {
             paras: vec![Para { runs: vec![Run { text: label.into(), size: Some(54.), color: Some(0xFFFFFF), bold: true, ..Default::default() }], align: crate::Align::Center, def_size: 54., ..Default::default() }],
             anchor: crate::Anchor::Middle,
             scale: 1.,
-            color: 0xFFFFFF,
+            color: 0xFFFFFF, ..Default::default()
         });
         p.slides[ix].shapes.push(r);
         p.slides[ix].dirty = true;
@@ -1124,7 +1401,7 @@ fn ppt_keeps_table_cell_text() {
 #[test]
 fn ppt_keeps_transitions_and_groups() {
     let mut p = Presentation::new();
-    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left };
+    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left, advance: None };
     let mut g = Shape::new(10, "组合 1", "rect", (1_000_000, 1_000_000, 4_000_000, 2_000_000));
     g.kind = Kind::Group;
     let mut a = Shape::new(11, "a", "rect", (1_100_000, 1_100_000, 1_500_000, 1_000_000));
@@ -1150,7 +1427,7 @@ fn ppt_keeps_transitions_and_groups() {
 fn write_demo_ppt() {
     let Ok(path) = std::env::var("SLIDES_DEMO_PPT") else { return };
     let mut p = Presentation::new();
-    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left };
+    p.slides[0].transition = Transition { kind: TransitionKind::Fade, speed: 0.45, dir: Direction::Left, advance: None };
     let mut g = Shape::new(10, "组合 1", "rect", (1_000_000, 1_400_000, 4_200_000, 1_600_000));
     g.kind = Kind::Group;
     let mut a = Shape::new(11, "矩形 2", "roundRect", (1_100_000, 1_500_000, 1_800_000, 1_300_000));
@@ -1224,7 +1501,7 @@ fn combo_chart_survives_two_pptx_roundtrips_and_unsupported_combo_stays_raw() {
 
 #[test]
 fn combo_chart_property_edits_keep_global_series_identity() {
-    let mut chart=combo_chart();chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)});chart.colors=vec![Some(0x112233),Some(0x445566),Some(0x778899)];chart.title="Edited title".into();
+    let mut chart=combo_chart();chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None});chart.colors=vec![Some(0x112233),Some(0x445566),Some(0x778899)];chart.title="Edited title".into();
     let mut p=Presentation::new();let id=p.add_chart(0,chart.clone()).unwrap();let mut p=Presentation::open(&p.save().unwrap()).unwrap();let saved=p.save().unwrap();p=Presentation::open(&saved).unwrap();
     let actual=p.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(actual.title,"Edited title");assert_eq!(actual.series.iter().map(|s|s.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Margin","Cost"]);assert_eq!(actual.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Column)]);assert_eq!(actual.colors,chart.colors);
 }
@@ -1414,7 +1691,7 @@ fn combo_chart_name_reference_edits_reject_without_package_or_flag_changes() {
 
 #[test]
 fn literal_combo_chart_plot_edit_still_saves_without_name_references() {
-    let mut chart=combo_chart();chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)});
+    let mut chart=combo_chart();chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None});
     let mut presentation=Presentation::new();let id=presentation.add_chart(0,chart).unwrap();presentation=Presentation::open(&presentation.save().unwrap()).unwrap();
     let part=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.clone().unwrap();let shape=presentation.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap();shape.chart.as_mut().unwrap().series[2].plot=Some(SeriesPlot::Line);shape.dirty=true;presentation.slides[0].dirty=true;
     let reopened=Presentation::open(&presentation.save().unwrap()).unwrap();let xml=reopened.pkg.text(&part).unwrap();let chart=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();
@@ -1463,4 +1740,91 @@ fn restoring_original_gradient_after_an_edited_save_round_trips(){
     let mut edited=imported.clone();edited.stops[0].0=0x00FF00;
     for grad in [edited,imported.clone()]{let shape=p.slides[0].shapes.iter_mut().find(|s|s.id==100).unwrap();shape.fill_grad=Some(grad);shape.dirty=true;shape.restyled=true;p.slides[0].dirty=true;p.save().unwrap();}
     let reopened=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(reopened.slides[0].shapes.iter().find(|s|s.id==100).unwrap().fill_grad.as_ref(),Some(&imported));
+}
+
+#[test]
+fn selection_pane_names_hidden_objects_and_order_round_trip() {
+    let mut p = Presentation::new();
+    let mut a = Shape::new(5, "Box", "rect", (0, 0, 914400, 914400));a.hidden = true;
+    p.slides[0].shapes = vec![a, Shape::new(6, "Oval", "ellipse", (0, 0, 914400, 914400))];p.slides[0].dirty = true;
+    let mut back = Presentation::open(&p.save().unwrap()).unwrap();
+    let ss = &back.slides[0].shapes;
+    assert_eq!(ss.iter().map(|s| (s.id, s.name.as_str(), s.hidden)).collect::<Vec<_>>(), vec![(5, "Box", true), (6, "Oval", false)]);
+    // Read shapes keep their own XML: only the name and 隐藏 of cNvPr change.
+    let sl = &mut back.slides[0];
+    sl.shapes[0].hidden = false;sl.shapes[0].name = "标题 \"A\" & B".into();sl.shapes[0].dirty = true;
+    sl.shapes[1].hidden = true;sl.shapes[1].dirty = true;
+    sl.shapes.swap(0, 1);sl.dirty = true;
+    let again = Presentation::open(&back.save().unwrap()).unwrap();
+    assert_eq!(again.slides[0].shapes.iter().map(|s| (s.id, s.name.as_str(), s.hidden)).collect::<Vec<_>>(), vec![(6, "Oval", true), (5, "标题 \"A\" & B", false)]);
+    assert!(again.compatibility_report(FileKind::Ppt).issues.iter().any(|i| i.en.contains("hidden objects")));
+    // Other cNvPr attributes and children are kept.
+    let mut s = Shape::from_xml(7, "Old", r#"<p:sp><p:nvSpPr><p:cNvPr id="7" name="Old" descr="alt &quot;t&quot; &gt; x"><a:hlinkClick r:id="rId3"/></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp>"#);
+    s.name = "New".into();s.hidden = true;s.dirty = true;s.action = Some(crate::action::Action::Other);
+    let xml = shape_xml(&s);
+    assert!(xml.contains(r#"<p:cNvPr id="7" name="New" descr="alt &quot;t&quot; &gt; x" hidden="1"><a:hlinkClick r:id="rId3"/></p:cNvPr>"#), "{xml}");
+    s.hidden = false;assert!(shape_xml(&s).contains(r#"<p:cNvPr id="7" name="New" descr="alt &quot;t&quot; &gt; x">"#));
+}
+
+/// `<p:sldIdLst />` from another program is a list already: slides and layouts go into it, not into a second one.
+#[test]
+fn empty_id_lists_are_filled_however_they_are_written() {
+    fn swap(pkg: &mut pureoffice_opc::Package, part: &str, list: &str, new: &str) {
+        let xml = pkg.text(part).unwrap();
+        let (a, b) = crate::xml::child_span(&xml, list).unwrap();
+        pkg.put(part, format!("{}{new}{}", &xml[..a], &xml[b..]), None);
+    }
+    let one = |p: &Presentation, part: &str, tag: &str| assert_eq!(p.pkg.text(part).unwrap().matches(tag).count(), 1, "{tag}");
+    const MAIN: &str = "ppt/presentation.xml";
+    for form in ["<X/>", "<X />", "<X></X>", "<X></X >"] {
+        let mut p = Presentation::new();
+        swap(&mut p.pkg, MAIN, "sldIdLst", &form.replace('X', "p:sldIdLst"));
+        let mut p = Presentation::open(&p.pkg.write()).unwrap();
+        p.add_slide(None, None);
+        let n = p.slides.len();
+        let back = Presentation::open(&p.save().unwrap()).unwrap();
+        assert_eq!(back.slides.len(), n, "{form}");
+        one(&back, MAIN, "<p:sldIdLst");
+
+        let mut p = Presentation::new();
+        let master = p.slide_masters()[0].clone();
+        swap(&mut p.pkg, &master, "sldLayoutIdLst", &form.replace('X', "p:sldLayoutIdLst"));
+        let mut p = Presentation::open(&p.pkg.write()).unwrap();
+        let layout = p.add_master_layout(&master, "新版式").unwrap();
+        let back = Presentation::open(&p.save().unwrap()).unwrap();
+        one(&back, &master, "<p:sldLayoutIdLst");
+        assert!(back.layouts().iter().any(|l| l.0 == layout && l.1 == "新版式"), "{form}");
+        assert_eq!(back.pkg.text(&master).unwrap().matches("<p:sldLayoutId ").count(), 1, "{form}");
+    }
+}
+
+/// 隐藏幻灯片 and 循环放映 over attributes another program wrote in single quotes.
+#[test]
+fn show_and_loop_replace_single_quoted_attributes() {
+    let mut p=Presentation::new();p.slides[0].hidden=true;p.slides[0].dirty=true;p.set_loop_show(true);p.save().unwrap();
+    let props=p.pkg.parts.iter().map(|(n,_)|n).find(|n|n.ends_with("presProps.xml")).unwrap().clone();let slide=p.slides[0].part.clone();
+    for (part,from,to) in [(&props," loop=\"1\""," loop = '1'"),(&slide," show=\"0\""," show='0'")] { let xml=p.pkg.text(part).unwrap();assert_eq!(xml.matches(from).count(),1,"{xml}");p.pkg.put(part,xml.replace(from,to),None); }
+    let mut q=Presentation::open(&p.pkg.write()).unwrap();assert!(q.loop_show()&&q.slides[0].hidden);
+    for on in [true,false] {
+        q.set_loop_show(on);q.slides[0].hidden=on;q.slides[0].dirty=true;
+        q=Presentation::open(&q.save().unwrap()).unwrap();assert_eq!((q.loop_show(),q.slides[0].hidden),(on,on));
+        for (part,name) in [(&props,"loop"),(&slide,"show")] { let xml=q.pkg.text(part).unwrap();assert_eq!(xml.matches(&format!(" {name}=")).count()+xml.matches(&format!(" {name} =")).count(),usize::from(on),"{xml}"); }
+    }
+}
+
+/// An imported scatter chart whose series each have X values of their own keeps them through an edit.
+#[test]
+fn imported_scatter_series_keep_their_own_x_values() {
+    let mut p=Presentation::new();let id=p.add_chart(0,sample_chart()).unwrap();let mut pkg=Package::read(&p.save().unwrap()).unwrap();
+    let part=p.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart_part.clone().unwrap();
+    let ser=|i:usize,name:&str,col:&str,xs:[&str;2],ys:[&str;2]| { let cache=|v:[&str;2]|format!("<c:numCache><c:formatCode>General</c:formatCode><c:ptCount val='2'/><c:pt idx='0'><c:v>{}</c:v></c:pt><c:pt idx='1'><c:v>{}</c:v></c:pt></c:numCache>",v[0],v[1]);
+        format!("<c:ser><c:idx val='{i}'/><c:order val='{i}'/><c:tx><c:v>{name}</c:v></c:tx><c:xVal><c:numRef><c:f>Sheet1!${col}$2:${col}$3</c:f>{}</c:numRef></c:xVal><c:yVal><c:numRef><c:f>Sheet1!$Z$2:$Z$3</c:f>{}</c:numRef></c:yVal></c:ser>",cache(xs),cache(ys)) };
+    pkg.put(&part,format!("<?xml version='1.0'?><c:chartSpace xmlns:c='http://schemas.openxmlformats.org/drawingml/2006/chart' xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main'><c:chart><c:plotArea><c:scatterChart><c:scatterStyle val='lineMarker'/>{}{}<c:axId val='1'/><c:axId val='2'/></c:scatterChart></c:plotArea></c:chart></c:chartSpace>",ser(0,"A","A",["1","2"],["3","4"]),ser(1,"B","C",["100","200"],["5","6"])),None);
+    let mut p=Presentation::open(&pkg.write()).unwrap();
+    let chart=|p:&Presentation|p.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.clone().unwrap();
+    let mut want=chart(&p);assert_eq!((want.kind,want.categories.clone(),want.series[0].x.clone(),want.series[1].x.clone()),(ChartKind::Scatter,vec!["1".into(),"2".into()],None,Some(vec!["100".into(),"200".into()])));
+    want.title="Edited".into();want.series[1].values[0]=Some(9.);
+    let shape=p.slides[0].shapes.iter_mut().find(|s|s.id==id).unwrap();shape.chart=Some(want.clone());shape.dirty=true;p.slides[0].dirty=true;
+    let back=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(chart(&back),want);
+    let xml=back.pkg.text(&part).unwrap();assert!(xml.contains("Sheet1!$C$2:$C$3</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"2\"/><c:pt idx=\"0\"><c:v>100</c:v>"),"{xml}");
 }

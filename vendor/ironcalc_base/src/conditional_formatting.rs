@@ -137,6 +137,8 @@ impl<'a> Model<'a> {
     /// processed last). The result for each cell is stored in
     /// `cf_cache` and consumed by `get_extended_style_for_cell`.
     pub fn evaluate_conditional_formatting(&mut self) {
+        // pureoffice: what a rule reads is not read by the cell's formula.
+        let noted = self.computed_ranges.take();
         self.cf_cache.clear();
         let sheet_count = self.workbook.worksheets.len();
         for sheet_idx in 0..sheet_count {
@@ -154,6 +156,7 @@ impl<'a> Model<'a> {
                 self.apply_cf_rule(sheet_idx as u32, &cf.cf_rule, &ranges);
             }
         }
+        self.computed_ranges = noted;
     }
 
     // -----------------------------------------------------------------------

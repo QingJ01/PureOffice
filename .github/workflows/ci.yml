@@ -38,10 +38,10 @@ jobs:
           rustup component add clippy
           rustup target add x86_64-apple-darwin
 
+      # Saved by successful runs only, pull requests included: a cache is never
+      # replaced under its key, so one from a cancelled run would stay partial.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
           env-vars: MACOSX_DEPLOYMENT_TARGET
 
       - name: Build application
@@ -57,13 +57,17 @@ jobs:
           SIGNING_IDENTITY: '-'
         run: scripts/release.sh
 
+      # Intel is a second full build, so pull requests skip it; run the workflow
+      # by hand on a branch to check it there.
       - name: Cross-compile and package Intel
+        if: github.event_name != 'pull_request'
         env:
           SIGNING_IDENTITY: '-'
           MACOS_TARGET: x86_64-apple-darwin
         run: scripts/release.sh
 
       - name: Test Intel update validation under Rosetta
+        if: github.event_name != 'pull_request'
         run: |
           sudo softwareupdate --install-rosetta --agree-to-license
           cargo test --release --locked --target x86_64-apple-darwin --bin pureoffice update::tests
@@ -81,14 +85,12 @@ jobs:
   windows-build:
     name: Windows x64 build
     runs-on: windows-2022
-    timeout-minutes: 45
+    # Without a cache a slow runner needs more than 45 minutes.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install toolchain
         run: rustup component add clippy
@@ -120,8 +122,6 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libwayland-dev libx11-xcb-dev libvulkan-dev libssl-dev python3 imagemagick fonts-noto-core fonts-noto-cjk
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
 
       - name: Build application
         run: cargo build --release --locked

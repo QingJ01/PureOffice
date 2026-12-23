@@ -259,3 +259,17 @@ fn scroll_offsets_sum_rounded_sizes() {
     assert_eq!(model.get_scroll_y(), Ok(35.0));
     assert_eq!(model.get_scroll_x(), Ok(172.0));
 }
+
+#[test]
+fn top_left_visible_cell_of_any_sheet() {
+    let model = new_empty_model();
+    let mut model = UserModel::from_model(model);
+    model.new_sheet().unwrap();
+    model.set_selected_sheet(0).unwrap();
+    model.set_top_left_visible_cell(50, 3).unwrap();
+    model.set_selected_sheet(1).unwrap();
+
+    assert_eq!(model.get_top_left_visible_cell(0), Ok((50, 3)));
+    assert_eq!(model.get_top_left_visible_cell(1), Ok((1, 1)));
+    assert!(model.get_top_left_visible_cell(2).is_err());
+}

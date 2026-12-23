@@ -82,6 +82,11 @@ pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg().path(SharedString::from(format!("fluent/{name}.svg"))).size(px(size)).flex_none().text_color(color)
 }
 
+/// 标题 n's icon (H1–H6).
+pub fn heading_icon(level: u8) -> &'static str {
+    match level { 2 => "text_header_2", 3 => "text_header_3", 4 => "text_header_4", 5 => "text_header_5", 6 => "text_header_6", _ => "text_header_1" }
+}
+
 /// Component names the UI shows (never the Microsoft product names).
 pub fn family_name(f: Family) -> &'static str {
     match f {

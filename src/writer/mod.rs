@@ -10,6 +10,7 @@ mod comment; // M2-comment (writer-dialogs): 批注 rail + 题注 wiring
 mod review;
 pub mod dialogs;
 mod docview;
+mod format;
 pub(crate) mod equations;
 pub(crate) mod images; // M4-equation (task-19): KaTeX geometry + paint
 mod hf;
@@ -18,6 +19,24 @@ pub mod layout;
 pub mod pdf;
 pub mod render;
 pub mod ribbon;
+mod shapes;
+mod chart_ui;
+mod commands;
+mod page_deco;
+mod page_ui;
+mod styles_ui;
+mod ruler;
+mod refs_ui;
+mod para_ui;
+mod table_style_ui;
+mod vertical;
+mod outline_ui;
+mod merge_ui;
+mod compare_ui;
+mod index_ui;
+mod autocorrect_ui;
+mod cjk_ui;
+mod spell;
 
 use crate::editor::core::{Core, EditKind, Pos, ReviewTarget, Selection};
 use crate::editor::table_ops::{CellSel, CellSelKind};
@@ -69,6 +88,9 @@ actions!(
         Heading2,
         Heading3,
         BodyText,
+        TabKey,
+        ShiftTabKey,
+        SpellCheck,
     ]
 );
 
@@ -114,6 +136,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-2", Heading2, Some("Writer")),
         KeyBinding::new("cmd-alt-3", Heading3, Some("Writer")),
         KeyBinding::new("ctrl-cmd-0", BodyText, Some("Writer")),
+        KeyBinding::new("tab", TabKey, Some("Writer")),
+        KeyBinding::new("shift-tab", ShiftTabKey, Some("Writer")),
+        KeyBinding::new("f7", SpellCheck, Some("Writer")),
     ]);
     // The shell's root context: its menus dispatch the same commands.
     cx.bind_keys([
@@ -141,18 +166,10 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-/// Days since 1970-01-01 → (year, month, day); Howard Hinnant's civil_from_days.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+/// The local date of unix time `secs` as 2026-11-08.
+fn date_text(secs: u64) -> String {
+    let (y, m, d, ..) = pureoffice_core::time::civil(secs);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// 页眉/页脚 in-place editing: which band of which sheet is live (M5).
@@ -240,6 +257,8 @@ pub struct WriterView {
     pub embedded: bool,
     /// Headings and the page each one lands on, for the on-screen TOC.
     pub toc: Vec<TocEntry>,
+    /// 索引 lines with the pages their entries land on (after layout).
+    pub index: Vec<pureoffice_core::index::IndexLine>,
     /// 查找替换 strip and its match list.
     pub find: Option<Entity<dialogs::FindBar>>,
     find_sub: Option<Subscription>,
@@ -253,14 +272,35 @@ pub struct WriterView {
     cell_snapshot: Vec<render::CellHit>,
     /// 目录窗格 (M6): the left navigation pane listing headings.
     pub nav_open: bool,
+    /// 样式窗格 (开始 › 样式): the right-hand list of styles.
+    pub styles_open: bool,
+    /// 标尺 (视图 › 标尺) over the page area.
+    pub ruler_open: bool,
+    /// 大纲视图 in place of the pages.
+    pub outline: outline_ui::Outline,
+    /// 邮件合并's data source and preview state.
+    pub merge: Option<merge_ui::Merge>,
+    /// The ruler marker being dragged.
+    ruler_drag: Option<ruler::Drag>,
+    /// The stop a click on the ruler adds (the corner box).
+    ruler_tab: crate::model::TabAlign,
+    /// Where the ruler bar painted last frame.
+    ruler_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// 编辑标记 (M6): ¶ / · / tab arrows painted behind the text.
     pub format_marks: bool,
     /// 格式刷: formatting picked up from the caret, applied to the next selection.
     brush: Option<crate::model::Marks>,
     /// 双击格式刷 (M9): locked — keeps applying to selections until Esc.
     brush_sticky: bool,
+    /// The last font color / highlight / 底纹 the split buttons reapply.
+    pub(crate) fmt: format::FormatState,
     /// 写作区 right-click menu: where it opened.
     text_menu: Option<Point<Pixels>>,
+    /// The misspelled word the open text / table menu was opened on: its
+    /// paragraph and suggestions (rows on top of the menu).
+    spell_menu: Option<(BlockId, crate::spell::SpellMenu)>,
+    /// 审阅 › 拼写检查, while open.
+    spell_dialog: Option<Entity<crate::spell::SpellDialog>>,
     /// 图片 right-click menu: where it opened (the image is `block_sel`).
     pub img_menu: Option<Point<Pixels>>,
     /// Painted image boxes this frame (the floating image bar anchors here).
@@ -355,7 +395,8 @@ impl WriterView {
                     for l in &mut lines {let rt=render::slice_rich(&b.text,l.start..l.end);let h=render::measure_inline(&rt,style,f32::MAX,window).iter().map(|l|l.h_or(style.line)).sum::<f32>();l.h=l.h.max(h);}
                     return lines;
                 }
-                if b.text.spans().any(|(_,m)|m.size.is_some()||m.font.is_some()||m.vert.is_some()) {return render::measure_inline(&b.text,style,width,window);}
+                if b.text.text.contains('\t') {return render::measure_tabbed(b,style,width,window);}
+                if b.text.spans().any(|(_,m)|m.size.is_some()||m.font.is_some()||m.vert.is_some()||m.ext.as_ref().is_some_and(|e|e.spacing.is_some()||e.combine||e.enclose.is_some()||e.ruby.is_some())) {return render::measure_inline(&b.text,style,width,window);}
                 let ts = window.text_system().clone();
                 let runs = crate::editor::text::build_runs(&b.text, &spec, None, None);
                 let wrapped = ts
@@ -393,7 +434,10 @@ impl WriterView {
         self.eq_nos = equations::eq_numbers(&self.core.doc);
         self.note_nos = notes::note_numbers(&self.core.doc);
         self.toc = self.collect_toc();
+        self.index = self.collect_index();
     }
+
+    fn collect_index(&self) -> Vec<pureoffice_core::index::IndexLine> { index_ui::index_lines(&self.core.doc, &self.pages) }
 
     /// Headings (levels 1-3) in document order with the page they land on.
     fn collect_toc(&self) -> Vec<TocEntry> {
@@ -992,10 +1036,10 @@ impl WriterView {
         cx.notify();
     }
 
-    /// 字数 for the shell's status bar.
+    /// 字数 for the status bar: the same count as 字数统计 (every block,
+    /// nested and in tables; each paragraph ends its last word).
     pub(crate) fn document_word_count(&self) -> usize {
-        let text: String = self.core.doc.blocks.iter().map(|b| b.text.plain_text()).collect::<Vec<_>>().join("");
-        crate::docinfo::word_count(&text)
+        crate::docinfo::blocks_word_count(&self.core.doc.blocks)
     }
 
     /// 1-based page scroll band, excluding the stack's outer padding.
@@ -1021,6 +1065,8 @@ impl WriterView {
     /// Caret offset inside this line, relative to the line's start bytes.
     pub fn caret_in(&self, id: BlockId, line: &layout::Line) -> Option<usize> {
         let head = self.core.sel.head;
+        // Before a 首字下沉 (outside every row) the caret sits after the letter.
+        if head.block == id && head.offset < line.start && self.core.block(id).and_then(|b| b.ext.as_ref()).is_some_and(|e| e.drop_cap.is_some()) && self.core.text_of(id).is_some_and(|t| unicode_segmentation::UnicodeSegmentation::graphemes(&t.text[..line.start], true).count() == 1) { return Some(0); }
         (head.block == id && head.offset >= line.start && head.offset <= line.end).then(|| head.offset - line.start)
     }
 
@@ -1175,6 +1221,7 @@ impl WriterView {
         }
         self.table_menu = None;
         self.text_menu = None;
+        self.spell_menu = None;
         self.img_menu = None;
         self.cell_palette = None;
         self.core.cell_sel = None;
@@ -1213,6 +1260,7 @@ impl WriterView {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ruler_move(ev, cx) { return; }
         self.on_table_move(ev, cx);
         if !self.dragging {
             return;
@@ -1224,6 +1272,7 @@ impl WriterView {
     }
 
     fn on_mouse_up(&mut self, _ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ruler_up(cx) { return; }
         let dragged = self.dragging;
         self.dragging = false;
         self.cell_drag = false;
@@ -1238,6 +1287,8 @@ impl WriterView {
 
     fn on_right_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
+        // A misspelled word: its corrections head whichever menu opens.
+        self.spell_menu = self.spell_menu_at(ev.position, window);
         if let Some(cell) = self.cell_at(ev.position) {
             self.open_table_menu(ev.position, &cell, cx);
             return;
@@ -1415,6 +1466,14 @@ impl WriterView {
         self.changed(cx);
     }
 
+    /// Tab: a list item nests (Shift+Tab lifts it), anything else gets a
+    /// tab character that lines up at the next 制表位.
+    pub fn tab_key(&mut self, shift: bool, cx: &mut Context<Self>) {
+        let list = self.core.block(self.core.sel.head.block).is_some_and(|b| b.kind.is_list());
+        if list && self.core.sel.is_collapsed() && (shift || self.core.sel.head.offset == 0) { self.indent(shift, cx); }
+        else if !shift { self.insert_text("\t", cx); }
+    }
+
     /// 缩进 增/减 (Ribbon ⇤ ⇥).
     pub fn indent(&mut self, out: bool, cx: &mut Context<Self>) {
         if self.reject_tracked_operation(crate::editor::core::TrackEditError::Structure, cx) { return; }
@@ -1458,6 +1517,7 @@ impl WriterView {
         let brush: &'static crate::model::Marks = Box::leak(Box::new(brush.clone()));
         self.core.apply_marks(move |m| {
             m.bold = brush.bold;
+            m.set_regular(brush.regular());
             m.italic = brush.italic;
             m.underline = brush.underline;
             m.strike = brush.strike;
@@ -1479,19 +1539,6 @@ impl WriterView {
     pub fn set_vert(&mut self, vert: Option<crate::model::Vert>, cx: &mut Context<Self>) {
         self.core.apply_marks(move |m| {
             m.vert = if m.vert == vert { None } else { vert };
-        });
-        self.core.dirty = false;
-        self.changed(cx);
-    }
-
-    /// 高亮: cycles 无 → 黄 → 无 (Ribbon A 高亮笔).
-    pub fn toggle_highlight(&mut self, cx: &mut Context<Self>) {
-        self.core.apply_marks(|m| {
-            if m.bg_color.is_some() {
-                m.bg_color = None;
-            } else {
-                m.bg_color = Some(crate::model::ColorName("light-yellow".into()));
-            }
         });
         self.core.dirty = false;
         self.changed(cx);
@@ -1668,13 +1715,7 @@ impl WriterView {
 
     /// 日期 (Ribbon 插入 › 日期): today as 2026-11-08.
     pub fn insert_date(&mut self, cx: &mut Context<Self>) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0) as i64;
-        // Days since the epoch → civil date (avoid a chrono dependency here).
-        let (y, m, d) = civil_from_days(now / 86_400 + 719_468);
-        self.insert_text(&format!("{y:04}-{m:02}-{d:02}"), cx);
+        self.insert_text(&date_text(pureoffice_core::time::now()), cx);
     }
 
     /// 页码 (Ribbon 插入 › 页码): the footer shows PAGE numbers.
@@ -1806,10 +1847,12 @@ impl WriterView {
         self.changed(cx);
     }
 
-    /// 清除格式: drop run formatting (keeps 批注 anchors and inline objects).
+    /// 清除格式: drop run formatting (keeps 批注 anchors and inline objects);
+    /// with a bare caret, of the caret's whole paragraph.
     pub fn clear_format(&mut self, cx: &mut Context<Self>) {
-        self.core.apply_marks(|m| {
+        let clear = |m: &mut crate::model::Marks| {
             m.bold = false;
+            m.set_regular(false);
             m.italic = false;
             m.underline = false;
             m.strike = false;
@@ -1820,7 +1863,13 @@ impl WriterView {
             m.font = None;
             m.color_hex = None;
             m.vert = None;
-        });
+        };
+        if self.core.sel.is_collapsed() {
+            self.core.pending_marks = None;
+            self.core.apply_marks_to_blocks(&[self.core.sel.head.block], clear);
+        } else {
+            self.core.apply_marks(clear);
+        }
         self.core.dirty = false;
         self.changed(cx);
     }
@@ -2075,6 +2124,7 @@ impl WriterView {
                             .occlude()
                             .w(px(220.))
                             .py(px(4.))
+                            .children(self.spell_rows(cx))
                             .children([
                                 item("tm-cut", "剪切", "⌘X").on_click(cx.listener(|this, _, _, cx| this.cut(cx))).into_any_element(),
                                 item("tm-copy", "复制", COPY_KEY_HINT).on_click(cx.listener(|this, _, _, cx| this.copy(cx))).into_any_element(),
@@ -2354,6 +2404,7 @@ impl WriterView {
                             .occlude()
                             .w(px(180.))
                             .py(px(4.))
+                            .children(self.spell_rows(cx))
                             .children([
                                 item("tm-row-above", "上方插入行").on_click(cx.listener(|this, _, _, cx| this.table_row_op(true, false, cx))).into_any_element(),
                                 item("tm-row-below", "下方插入行").on_click(cx.listener(|this, _, _, cx| this.table_row_op(true, true, cx))).into_any_element(),
@@ -2378,7 +2429,8 @@ impl WriterView {
         let pages = render::render_pages(self, zoom, cx);
         let entity = cx.entity();
         let focus = self.focus.clone();
-        div()
+        let ruler = self.ruler_open.then(|| self.ruler_el(zoom, cx));
+        let area = div()
             .relative()
             .flex_1()
             .min_h_0()
@@ -2403,8 +2455,11 @@ impl WriterView {
                 )
                 .absolute()
                 .inset_0(),
-            )
-            .into_any_element()
+            );
+        match ruler {
+            Some(r) => div().flex().flex_col().flex_1().min_h_0().min_w_0().child(r).child(area).into_any_element(),
+            None => area.into_any_element(),
+        }
     }
 }
 
@@ -2510,7 +2565,11 @@ impl Render for WriterView {
                 .on_action(cx.listener(|this, _: &Heading2, _, cx| this.set_heading(Some(2), cx)))
                 .on_action(cx.listener(|this, _: &Heading3, _, cx| this.set_heading(Some(3), cx)))
                 .on_action(cx.listener(|this, _: &BodyText, _, cx| this.set_heading(None, cx)))
+                .on_action(cx.listener(|this, _: &TabKey, _, cx| this.tab_key(false, cx)))
+                .on_action(cx.listener(|this, _: &ShiftTabKey, _, cx| this.tab_key(true, cx)))
+                .on_action(cx.listener(|this, _: &SpellCheck, window, cx| crate::spell::open_dialog(this, window, cx)))
                 .on_action(cx.listener(|this, _: &DismissTableMenu, _, cx| {
+                    this.spell_menu = None;
                     let closed = this.table_menu.take().is_some()
                         | this.text_menu.take().is_some()
                         | this.img_menu.take().is_some()
@@ -2557,7 +2616,8 @@ impl Render for WriterView {
                         .flex_1()
                         .min_h_0()
                         .when(self.nav_open, |d| d.child(self.nav_pane(cx)))
-                        .child(self.page_area(scale, cx))
+                        .child(if self.outline.open { self.outline_el(cx) } else { self.page_area(scale, cx) })
+                        .when(self.styles_open, |d| d.child(self.styles_pane(cx)))
                         .when(self.review_visible, |d| d.child(self.review_pane(cx))),
                 )
                 // The shell draws the status bar when the view is embedded.
@@ -2570,6 +2630,7 @@ impl Render for WriterView {
                 .children(self.image_menu_el(cx))
                 .children(self.image_bar_el(cx))
                 .child(self.dialogs.clone())
+                .children(self.spell_dialog.clone())
         })
     }
 }
@@ -2786,6 +2847,8 @@ impl EntityInputHandler for WriterView {
         };
         let error = self.core.take_track_error();
         if let Some(error) = error { self.core.reject_track_edit(error); }
+        // 自动更正 what was just typed (its own undo step).
+        if changed && error.is_none() && self.ime.is_none() && !text.is_empty() { self.autocorrect_typed(); }
         if changed || error.is_some() {
             self.changed(cx);
         }
@@ -3169,7 +3232,7 @@ mod ime_tests {
         let table = crate::model::Table { column_grid: None, column_revisions: vec![None],
             col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
             row_revisions: vec![None],
-            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
+            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false }]],
         };
         let table = Block::new(BlockKind::Table(table), RichText::default());
         let table_id = table.id;
@@ -3434,7 +3497,7 @@ mod ime_tests {
     fn writer_table_cell_gap_matches_gpui_shaped_lines(cx:&mut TestAppContext) {
         let tracked=|kind:Option<crate::model::TrackKind>|{let mut text=RichText::default();let marks=kind.map(|kind|crate::model::Tracked {kind,id:"cell-gap".into(),author:"Writer test".into(),date:"2026-03-04T05:06:07Z".into()});text.push("A\nZ",crate::model::Marks {tracked:marks,..Default::default()});text.push(" END",Default::default());Block::new(BlockKind::Text,text)};
         let blocks=vec![tracked(None),tracked(Some(crate::model::TrackKind::Ins)),tracked(Some(crate::model::TrackKind::Del)),Block::text(&"wrap ".repeat(120)),Block::text("")];let ids=blocks.iter().map(|block|block.id).collect::<Vec<_>>();
-        let rows:Vec<_>=blocks.into_iter().map(|block|vec![crate::model::TableCell {blocks:vec![block],bg:None,border:None,valign:None,colspan:1,rowspan:1}]).collect();
+        let rows:Vec<_>=blocks.into_iter().map(|block|vec![crate::model::TableCell {blocks:vec![block],bg:None,border:None,valign:None,colspan:1,rowspan:1,vertical:false}]).collect();
         let table=Block::new(BlockKind::Table(crate::model::Table { column_grid: None, column_revisions: vec![None; 1],col_widths:vec![100.],col_aligns:vec![None],header_rows:0,header_col:false,row_revisions:vec![None;rows.len()],rows}),RichText::default());let table_id=table.id;let doc=Document {blocks:vec![table],..Default::default()};
         let view=cx.add_window(|window,cx|WriterView::build(doc,None,Default::default(),window,cx));
         view.update(cx,|view,window,_|{view.repaginate(window);let table=view.core.doc.blocks.iter().find(|block|block.id==table_id).unwrap();let BlockKind::Table(table)=&table.kind else {unreachable!()};let mut tracked_heights=vec![];
@@ -3575,8 +3638,8 @@ mod ime_tests {
             header_col: false,
             row_revisions: vec![None],
             rows: vec![vec![
-                crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
-                crate::model::TableCell { blocks: vec![second_cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
+                crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false },
+                crate::model::TableCell { blocks: vec![second_cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false },
             ]],
         };
         let table = Block::new(BlockKind::Table(table), RichText::default());
@@ -3592,7 +3655,9 @@ mod ime_tests {
             core.insert_text(inserted);
             core.break_coalescing();
         }
-        assert_eq!(core.text_of(body_id).unwrap().spans().filter(|(_, marks)| marks.tracked.is_some()).count(), 5);
+        // Keystrokes that continue one author's insertion are one revision.
+        let body_text = core.text_of(body_id).unwrap();
+        assert_eq!(body_text.spans().filter(|(_, marks)| marks.tracked.is_some()).map(|(r, _)| &body_text.text[r]).collect::<Vec<_>>(), ["12345"]);
         let doc = core.doc;
         let view = cx.add_window(|window, cx| {
             WriterView::build(doc, None, Default::default(), window, cx)
@@ -3646,8 +3711,8 @@ mod ime_tests {
             header_col: false,
             row_revisions: vec![None],
             rows: vec![vec![
-                crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
-                crate::model::TableCell { blocks: vec![second_cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 },
+                crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false },
+                crate::model::TableCell { blocks: vec![second_cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false },
             ]],
         };
         let table = Block::new(BlockKind::Table(table), RichText::default());
@@ -3690,7 +3755,7 @@ mod ime_tests {
         view.update(cx, |view, _| {
             let text = view.core.text_of(cell_id).unwrap();
             assert_eq!(text.text, "CELL baselinea🙂");
-            assert_eq!(text.spans().filter(|(_, marks)| marks.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins && t.author == author)).count(), 2);
+            assert_eq!(text.spans().filter(|(_, marks)| marks.tracked.as_ref().is_some_and(|t| t.kind == TrackKind::Ins && t.author == author)).map(|(r, _)| &text.text[r]).collect::<Vec<_>>(), ["a🙂"]);
         });
     }
 
@@ -3746,7 +3811,7 @@ mod ime_tests {
         let table = crate::model::Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
             row_revisions: vec![None],
-            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
+            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false }]],
         };
         let table = Block::new(BlockKind::Table(table), RichText::default());
         let table_id = table.id;
@@ -3760,12 +3825,16 @@ mod ime_tests {
         seed.sel = Selection { anchor: Pos::new(id, deletion), head: Pos::new(id, deletion + 1) };
         seed.delete_selection();
         seed.break_coalescing();
-        for inserted in ["甲", "乙", "丙", "丁", "戊", "己", "庚"] {
+        // Seven separate revisions: one 审阅者 each, or the keystrokes (and
+        // the " OK" typed below) would continue one revision.
+        for (i, inserted) in ["甲", "乙", "丙", "丁", "戊", "己", "庚"].into_iter().enumerate() {
+            seed.doc.tracking.author = format!("{author}{i}");
             let end = seed.len_of(id);
             seed.sel = Selection::caret(Pos::new(id, end));
             seed.insert_text(inserted);
             seed.break_coalescing();
         }
+        seed.doc.tracking.author = author.into();
         let cell_end_before_input = seed.len_of(id);
         let doc = seed.doc;
         cx.update(super::bind_keys);
@@ -3854,7 +3923,7 @@ mod ime_tests {
         let table = crate::model::Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![120.], col_aligns: vec![None], header_rows: 0, header_col: false,
             row_revisions: vec![None],
-            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1 }]],
+            rows: vec![vec![crate::model::TableCell { blocks: vec![cell], bg: None, border: None, valign: None, colspan: 1, rowspan: 1, vertical: false }]],
         };
         let table = Block::new(BlockKind::Table(table), RichText::default());
         let table_id = table.id;
@@ -3868,12 +3937,16 @@ mod ime_tests {
         seed.sel = Selection { anchor: Pos::new(id, deletion), head: Pos::new(id, deletion + 1) };
         seed.delete_selection();
         seed.break_coalescing();
-        for inserted in ["甲", "乙", "丙", "丁", "戊", "己", "庚"] {
+        // Seven separate revisions: one 审阅者 each, or the keystrokes (and
+        // the " OK" typed below) would continue one revision.
+        for (i, inserted) in ["甲", "乙", "丙", "丁", "戊", "己", "庚"].into_iter().enumerate() {
+            seed.doc.tracking.author = format!("{author}{i}");
             let end = seed.len_of(id);
             seed.sel = Selection::caret(Pos::new(id, end));
             seed.insert_text(inserted);
             seed.break_coalescing();
         }
+        seed.doc.tracking.author = author.into();
         let doc = seed.doc;
 
         cx.update(super::bind_keys);
@@ -3959,12 +4032,15 @@ mod ime_tests {
         seed.sel = Selection { anchor: Pos::new(id, deleted), head: Pos::new(id, deleted + 1) };
         seed.delete_selection();
         seed.break_coalescing();
-        for inserted in ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛"] {
+        // Eight separate revisions (one 审阅者 each) after the deletion.
+        for (i, inserted) in ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛"].into_iter().enumerate() {
+            seed.doc.tracking.author = format!("审阅者{i}");
             let end = seed.len_of(id);
             seed.sel = Selection::caret(Pos::new(id, end));
             seed.insert_text(inserted);
             seed.break_coalescing();
         }
+        seed.doc.tracking.author = "审阅者<&>\"🙂".into();
         let tracked = seed.text_of(id).unwrap().spans().filter(|(_, marks)| marks.tracked.is_some()).count();
         assert_eq!(tracked, 9);
         seed.dirty = false;
@@ -6094,5 +6170,38 @@ mod ime_tests {
         assert!(initial_status_matches&&accepted_status_matches&&undo_status_matches&&status_identities_match&&accepted_status_advanced&&undo_status_advanced
             &&accepted_changed&&accepted_has_no_tracked_spans&&total_page_changed&&current_page_covered&&document_eq&&setup_eq&&layout_eq&&frame_stability,
             "natural Fluent page status must match the stable Writer page_info after review/undo; see OFFICE_STAGE, OFFICE_FINAL, and *_DIFF output");
+    }
+
+    /// 便签 / 批注 body (PDF note dialog): the field fills its 72px box, so a
+    /// click below the text line focuses it too (it used to fill one line).
+    #[gpui::test]
+    fn comment_body_click_below_the_text_line_focuses_the_field(cx: &mut TestAppContext) {
+        use gpui::Focusable;
+        cx.update(crate::input::bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| WriterView::build(Document::default(), None, Default::default(), window, cx));
+        cx.simulate_resize(size(px(1000.), px(800.)));
+        cx.update(|window, app| view.update(app, |view, cx| view.dialogs.update(cx, |d, cx| d.open_comment_edit("pdf-note", "", window, cx))));
+        cx.update(|window, app| window.draw(app).clear());
+        let body = cx.debug_bounds("dlg-comment-body").unwrap();
+        assert!(body.size.height > px(60.), "{body:?}");
+        let field = view.update(cx, |view, cx| view.dialogs.read(cx).field(dialogs::FieldSlot::Comment).clone());
+        cx.update(|window, app| view.read(app).focus.focus(window));
+        cx.update(|window, app| assert!(!field.read(app).focus_handle(app).is_focused(window)));
+        cx.simulate_click(point(body.center().x, body.bottom() - px(8.)), Modifiers::default());
+        cx.update(|window, app| assert!(field.read(app).focus_handle(app).is_focused(window)));
+        cx.simulate_input("便签");
+        assert_eq!(field.read_with(cx, |f, _| f.text.clone()), "便签");
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    #[test]
+    fn inserted_date_is_today_not_shifted_by_epoch_offsets() {
+        // Noon UTC stays the same date for any offset within ±12 h.
+        let noon = pureoffice_core::time::days_from_civil(2026, 12, 21) * 86_400 + 43_200;
+        assert_eq!(super::date_text(noon as u64), "2026-12-21");
+        let leap = pureoffice_core::time::days_from_civil(2028, 2, 29) * 86_400 + 43_200;
+        assert_eq!(super::date_text(leap as u64), "2028-02-29");
     }
 }

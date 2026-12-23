@@ -374,6 +374,7 @@ impl<'a> UserModel<'a> {
     /// * [UserModel::resume_evaluation]
     pub fn pause_evaluation(&mut self) {
         self.pause_evaluation = true;
+        self.model.evaluation.paused = true;
     }
 
     /// Resumes automatic evaluation.
@@ -383,6 +384,7 @@ impl<'a> UserModel<'a> {
     /// * [UserModel::pause_evaluation]
     pub fn resume_evaluation(&mut self) {
         self.pause_evaluation = false;
+        self.model.evaluation.paused = false;
     }
 
     /// Forces an evaluation of the model
@@ -392,6 +394,40 @@ impl<'a> UserModel<'a> {
     /// * [UserModel::pause_evaluation]
     pub fn evaluate(&mut self) {
         self.model.evaluate()
+    }
+
+    /// pureoffice: the workbook's tables. See [Model::set_tables].
+    pub fn get_tables(&self) -> &HashMap<String, crate::types::Table> {
+        &self.model.workbook.tables
+    }
+
+    /// pureoffice: replaces the workbook's tables. See [Model::set_tables].
+    pub fn set_tables(&mut self, tables: HashMap<String, crate::types::Table>) -> bool {
+        self.model.set_tables(tables)
+    }
+
+    /// pureoffice: evaluates only formulas without a result. See
+    /// [Model::evaluate_pending].
+    pub fn evaluate_pending(&mut self) {
+        self.model.evaluate_pending()
+    }
+
+    /// pureoffice: see [Model::has_pending_formulas].
+    pub fn has_pending_formulas(&self) -> bool {
+        self.model.has_pending_formulas()
+    }
+
+    /// pureoffice: see [Model::watch_computed_ranges].
+    pub fn watch_computed_ranges(
+        &mut self,
+        on: bool,
+    ) -> std::collections::HashSet<crate::model::ComputedRange> {
+        self.model.watch_computed_ranges(on)
+    }
+
+    /// pureoffice: recalculates only `sheet`. See [Model::evaluate_sheet].
+    pub fn evaluate_sheet(&mut self, sheet: u32) {
+        self.model.evaluate_sheet(sheet)
     }
 
     /// pureoffice: evaluates a rule formula written for `anchor` as if it

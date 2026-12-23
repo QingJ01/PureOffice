@@ -159,6 +159,8 @@ pub struct Tab<V> {
     pub groups: Vec<Group<V>>,
     /// Shown only while its object is selected (表格设计, 图片格式).
     pub contextual: bool,
+    /// When a contextual tab is shown; None = always.
+    pub show: Option<fn(&V) -> bool>,
 }
 
 pub fn group<V>(zh: &'static str, en: &'static str, icon: &'static str, ctls: Vec<Ctl<V>>) -> Group<V> {
@@ -166,7 +168,12 @@ pub fn group<V>(zh: &'static str, en: &'static str, icon: &'static str, ctls: Ve
 }
 
 pub fn tab<V>(id: &'static str, zh: &'static str, en: &'static str, groups: Vec<Group<V>>) -> Tab<V> {
-    Tab { id, zh, en, groups, contextual: false }
+    Tab { id, zh, en, groups, contextual: false, show: None }
+}
+
+/// A tab that appears, in the accent colour, only while `show` holds.
+pub fn contextual_tab<V>(id: &'static str, zh: &'static str, en: &'static str, show: fn(&V) -> bool, groups: Vec<Group<V>>) -> Tab<V> {
+    Tab { id, zh, en, groups, contextual: true, show: Some(show) }
 }
 
 #[derive(Default, Clone)]
@@ -261,7 +268,10 @@ fn ctl_w<V: 'static>(c: &Ctl<V>, fit: Fit) -> f32 {
         Ctl::Big(x) if fit == Fit::Full => (text_w(x.label()) + 14.).max(48.),
         Ctl::Big(x) | Ctl::Small(x) if fit != Fit::Compact => text_w(x.label()) + 36.,
         Ctl::Big(_) | Ctl::Small(_) | Ctl::Icon(_) => 28.,
-        Ctl::Col(v) => v.iter().map(|c| ctl_w(c, fit)).fold(0., f32::max),
+        Ctl::Col(v) => v.iter().map(|c| match c {
+            Ctl::Menu { cmd, big: false, .. } if fit != Fit::Compact => ctl_w(&Ctl::Small(cmd.clone()), fit) + 14.,
+            c => ctl_w(c, fit),
+        }).fold(0., f32::max),
         Ctl::Row(v) => v.iter().map(|c| ctl_w(c, fit)).sum::<f32>() + 2. * v.len() as f32,
         Ctl::Custom { width, .. } | Ctl::Combo { width, .. } => *width,
         Ctl::Menu { cmd, big, .. } => ctl_w(&if *big { Ctl::Big(cmd.clone()) } else { Ctl::Icon(cmd.clone()) }, fit) + 14.,
@@ -277,7 +287,8 @@ fn group_w<V: 'static>(g: &Group<V>, fit: Fit) -> f32 {
 }
 
 /// Per-group fit for `avail` px: shrink the rightmost group one step at a
-/// time until everything fits.
+/// time until everything fits. A step that would make a group wider (big
+/// buttons turning into labelled small ones) is skipped for that group.
 fn fits<V: 'static>(groups: &[Group<V>], avail: f32) -> Vec<Fit> {
     let mut f = vec![Fit::Full; groups.len()];
     let total = |f: &[Fit]| groups.iter().zip(f).map(|(g, &x)| group_w(g, x)).sum::<f32>();
@@ -286,13 +297,20 @@ fn fits<V: 'static>(groups: &[Group<V>], avail: f32) -> Vec<Fit> {
             if total(&f) <= avail {
                 return f;
             }
-            f[i] = step;
+            if group_w(&groups[i], step) < group_w(&groups[i], f[i]) {
+                f[i] = step;
+            }
         }
     }
     f
 }
 
 pub fn render<V: Render + 'static>(r: &Ribbon<V>, view: &mut V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
+    let shown: Vec<bool> = r.tabs.iter().map(|t| t.show.is_none_or(|f| f(view))).collect();
+    // The selection left a contextual tab: back to the first one.
+    if !shown.get((r.state)(view).tab).copied().unwrap_or(false) {
+        (r.state)(view).tab = 0;
+    }
     let st = (r.state)(view).clone();
     let accent = fluent::accent(r.family);
     let tab_ix = st.tab.min(r.tabs.len().saturating_sub(1));
@@ -315,7 +333,7 @@ pub fn render<V: Render + 'static>(r: &Ribbon<V>, view: &mut V, window: &mut Win
             .on_click(cx.listener(move |v, ev: &ClickEvent, w, cx| (file_run)(v, ev.click_count(), w, cx)))
             .child(crate::ui::ui_text(crate::settings::tr("文件", "File"))),
     );
-    for (i, t) in r.tabs.iter().enumerate() {
+    for (i, t) in r.tabs.iter().enumerate().filter(|&(i, _)| shown[i]) {
         let on = i == tab_ix;
         row = row.child(
             div()
@@ -376,7 +394,7 @@ pub fn render<V: Render + 'static>(r: &Ribbon<V>, view: &mut V, window: &mut Win
         let mut col = div().flex().flex_col().h_full().px(px(6.)).border_r_1().border_color(fluent::divider());
         let content = if f == Fit::Folded {
             let open = st.open_group == Some(gi);
-            let mut b = big_button(SharedString::from(format!("rb-fold-{gi}")), g.icon, crate::settings::tr(g.zh, g.en), true, false, simplified)
+            let mut b = big_button(SharedString::from(format!("rb-fold-{gi}")), g.icon, crate::settings::tr(g.zh, g.en), true, false, simplified, true)
                 .on_click(cx.listener(move |v, _, _, cx| {
                     let s = state(v);
                     s.open_group = if s.open_group == Some(gi) { None } else { Some(gi) };
@@ -443,12 +461,16 @@ impl<V> Copy for Env<V> {}
 
 fn ctl<V: Render + 'static>(c: &Ctl<V>, fit: Fit, env: Env<V>, view: &V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
     match c {
-        Ctl::Menu { cmd, items, big } => menu_el(cmd, items, *big && fit == Fit::Full, env, view, window, cx),
+        Ctl::Menu { cmd, items, big } => menu_el(cmd, items, if *big && fit == Fit::Full { Kind::Big } else { Kind::Icon }, env, view, window, cx),
         Ctl::Combo { id, width, value, items } => combo_el(id, *width, value(view), items, env, view, window, cx),
         Ctl::Big(x) if fit == Fit::Full => cmd_el(x, Kind::Big, view, cx),
         Ctl::Big(x) | Ctl::Small(x) if fit != Fit::Compact => cmd_el(x, Kind::Small, view, cx),
         Ctl::Big(x) | Ctl::Small(x) | Ctl::Icon(x) => cmd_el(x, Kind::Icon, view, cx),
-        Ctl::Col(v) => div().flex().flex_col().justify_center().gap(px(1.)).children(v.iter().map(|c| ctl(c, fit, env, view, window, cx)).collect::<Vec<_>>()).into_any_element(),
+        // A small menu stacked in a column shows its label, like the rows beside it.
+        Ctl::Col(v) => div().flex().flex_col().justify_center().gap(px(1.)).children(v.iter().map(|c| match c {
+            Ctl::Menu { cmd, items, big: false } if fit != Fit::Compact => menu_el(cmd, items, Kind::Small, env, view, window, cx),
+            c => ctl(c, fit, env, view, window, cx),
+        }).collect::<Vec<_>>()).into_any_element(),
         Ctl::Row(v) => div().flex().items_center().gap(px(2.)).children(v.iter().map(|c| ctl(c, fit, env, view, window, cx)).collect::<Vec<_>>()).into_any_element(),
         Ctl::Custom { render, .. } => render(view, window, cx),
     }
@@ -467,7 +489,7 @@ fn cmd_el<V: Render + 'static>(x: &Cmd<V>, kind: Kind, view: &V, cx: &mut Contex
     let run = x.run.clone();
     let label = x.label();
     let el = match kind {
-        Kind::Big => big_button(SharedString::from(x.id), x.icon, label, false, on, false),
+        Kind::Big => big_button(SharedString::from(x.id), x.icon, label, false, on, false, enabled),
         _ => div()
             .id(SharedString::from(x.id))
             .h(px(26.))
@@ -490,7 +512,8 @@ fn cmd_el<V: Render + 'static>(x: &Cmd<V>, kind: Kind, view: &V, cx: &mut Contex
         .into_any_element()
 }
 
-fn big_button(id: SharedString, icon: &'static str, label: &'static str, caret: bool, on: bool, compact: bool) -> Stateful<Div> {
+fn big_button(id: SharedString, icon: &'static str, label: &'static str, caret: bool, on: bool, compact: bool, enabled: bool) -> Stateful<Div> {
+    let ink = if enabled { fluent::text() } else { fluent::text_disabled() };
     if compact {
         return div()
             .id(id)
@@ -518,7 +541,7 @@ fn big_button(id: SharedString, icon: &'static str, label: &'static str, caret: 
         .gap(px(4.))
         .rounded(px(4.))
         .when(on, |d| d.bg(fluent::checked()))
-        .child(fluent::icon(icon, 28., fluent::text()))
+        .child(fluent::icon(icon, 28., ink))
         .child(
             div()
                 .flex()
@@ -526,7 +549,7 @@ fn big_button(id: SharedString, icon: &'static str, label: &'static str, caret: 
                 .gap(px(2.))
                 .text_size(px(12.))
                 .line_height(px(15.))
-                .text_color(fluent::text())
+                .text_color(ink)
                 .child(crate::ui::ui_text(label))
                 .when(caret, |d| d.child(fluent::icon("chevron_down", 10., fluent::text_secondary()))),
         )
@@ -649,8 +672,9 @@ fn caret<V: Render + 'static>(id: &'static str, h: f32, env: Env<V>, enabled: bo
     } else { d }
 }
 
-fn menu_el<V: Render + 'static>(cmd: &Cmd<V>, items: &Items<V>, big: bool, env: Env<V>, view: &V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
-    let face = cmd_el(cmd, if big { Kind::Big } else { Kind::Icon }, view, cx);
+fn menu_el<V: Render + 'static>(cmd: &Cmd<V>, items: &Items<V>, kind: Kind, env: Env<V>, view: &V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
+    let big = kind == Kind::Big;
+    let face = cmd_el(cmd, kind, view, cx);
     let open = menu_open(cmd, env.open, view);
     let mut d = div().relative().flex().items_center().child(face);
     if !env.nested {

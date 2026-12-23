@@ -6,7 +6,6 @@
 use super::{widgets::*, Dialog, Dialogs, FieldSlot};
 use crate::page::{HeaderFooter, PageSetup};
 use crate::settings::{label, tr};
-use crate::theme;
 use gpui::*;
 
 // ------------------------------------------------------------------ 页面设置
@@ -256,15 +255,14 @@ pub(super) fn render_font(d: &Dialogs, s: &FontStyleDialog, window: &mut Window,
         cx.notify();
     });
 
-    // 字体 row: editable field + ▼ toggle; the dropdown anchors under it.
-    let mut font_row = div()
-        .relative()
+    // 字体 row: editable field + ▼ toggle; the list opens under it.
+    let font_row = div()
         .flex()
         .items_center()
-        .gap(px(16.))
+        .gap(px(12.))
         .child(
             div()
-                .w(px(230.))
+                .w(px(150.))
                 .flex_none()
                 .text_size(px(13.))
                 .line_height(px(20.))
@@ -275,6 +273,7 @@ pub(super) fn render_font(d: &Dialogs, s: &FontStyleDialog, window: &mut Window,
             div()
                 .flex_1()
                 .min_w_0()
+                .max_w(px(310.))
                 .flex()
                 .items_center()
                 .gap(px(4.))
@@ -299,13 +298,11 @@ pub(super) fn render_font(d: &Dialogs, s: &FontStyleDialog, window: &mut Window,
                         })),
                 ),
         );
-    if s.fonts_open {
-        let typed = d.text(FieldSlot::FontName, cx);
-        font_row = font_row.child(font_dropdown(&typed, &weak, window));
-    }
+    let fonts = s.fonts_open.then(|| font_dropdown(&d.text(FieldSlot::FontName, cx), &weak, window));
 
     modal(tr("字体与字形效果", "Font and Effects"), px(620.), cx)
         .child(font_row)
+        .children(fonts)
         .child(dlg_field(d, tr("字号（磅）", "Size (pt)"), FieldSlot::FontSize))
         .child(dlg_field(d, tr("颜色（#RRGGBB，留空为自动）", "Colour (#RRGGBB, empty = auto)"), FieldSlot::FontColor))
         .child(dlg_row(
@@ -325,7 +322,10 @@ pub(super) fn render_font(d: &Dialogs, s: &FontStyleDialog, window: &mut Window,
 }
 
 /// 字体下拉: the Ribbon preset list (6.1) + system fonts, filtered by the
-/// typed name. Anchored under the 字体 row; a click fills the field.
+/// typed name. A list box in the flow under the 字体 row, as in WPS, lined
+/// up with the input column of `dlg_row` (150 label + 12 gap, 280 wide): a
+/// popup anchored in the row was painted under the rows after it. A click
+/// fills the field.
 fn font_dropdown(typed: &str, weak: &WeakEntity<Dialogs>, window: &Window) -> Stateful<Div> {
     let mut names: Vec<String> = ["宋体", "黑体", "楷体", "仿宋", "微软雅黑", "等线", "华文宋体", "华文楷体", "Times New Roman", "Arial", "Calibri", "Helvetica", "Georgia", "Verdana", "Courier New", "Menlo"]
         .iter()
@@ -341,25 +341,21 @@ fn font_dropdown(typed: &str, weak: &WeakEntity<Dialogs>, window: &Window) -> St
     names.truncate(12);
     div()
         .id("dlg-font-drop")
-        .occlude()
-        .absolute()
-        .top(px(36.))
-        .left(px(246.))
-        .right_0()
+        .ml(px(162.))
+        .w(px(280.))
+        .flex_none()
         .bg(crate::fluent::surface())
         .border_1()
         .border_color(crate::fluent::stroke())
-        .rounded(px(8.))
-        .shadow(theme::shadow_menu())
-        .py(px(4.))
-        .max_h(px(320.))
-        .overflow_y_hidden()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .rounded(px(4.))
+        .p(px(4.))
+        .max_h(px(176.))
+        .overflow_y_scroll()
         .children(names.into_iter().enumerate().map(|(i, name)| {
             div()
                 .id(("dlg-font-opt", i))
                 .h(px(26.))
-                .px(px(10.))
+                .px(px(6.))
                 .flex()
                 .items_center()
                 .rounded(px(6.))
@@ -379,7 +375,8 @@ fn font_dropdown(typed: &str, weak: &WeakEntity<Dialogs>, window: &Window) -> St
 
 // ------------------------------------------------------------------ 段落
 
-/// 段落设置 (7.3): `None` 不改该项.
+/// 段落设置 (7.3): `None` 不改该项. The dialog opens seeded with the
+/// values the target paragraphs share; untouched fields come back `None`.
 #[derive(Clone, Debug, Default)]
 pub struct ParaResult {
     /// "left" | "center" | "right" | "justify".
@@ -389,15 +386,34 @@ pub struct ParaResult {
     pub first_line_chars: Option<f32>,
     pub space_before_pt: Option<f32>,
     pub space_after_pt: Option<f32>,
-    /// 行距（倍）.
+    /// 行距: a multiple (多倍) or points (最小值 / 固定值), per `line_rule`.
     pub line_spacing: Option<f32>,
+    /// None = 多倍.
+    pub line_rule: Option<LineRule>,
+}
+
+/// 行距规则: docx `w:spacing/@w:lineRule` auto / atLeast / exact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineRule {
+    #[default]
+    Multiple,
+    AtLeast,
+    Exact,
 }
 
 #[derive(Clone, Default)]
 pub struct ParagraphDialog {
     pub current: ParaResult,
     pub align: Option<&'static str>,
+    /// The 行距 rule the user picked (None: the seeded one).
+    pub rule: Option<LineRule>,
     pub error: Option<&'static str>,
+}
+
+impl ParagraphDialog {
+    pub fn rule(&self) -> LineRule {
+        self.rule.or(self.current.line_rule).unwrap_or_default()
+    }
 }
 
 pub(super) fn render_paragraph(d: &Dialogs, p: &ParagraphDialog, cx: &mut Context<Dialogs>) -> AnyElement {
@@ -406,6 +422,20 @@ pub(super) fn render_paragraph(d: &Dialogs, p: &ParagraphDialog, cx: &mut Contex
     let set_align = |a: &'static str| listen(&weak, move |d, _, _, cx| {
         if let Some(Dialog::Paragraph(s)) = d.active.as_mut() {
             s.align = Some(a);
+        }
+        cx.notify();
+    });
+    let rule = p.rule();
+    // Switching the rule refills the value in its unit (Word: 1 倍 / 12 磅).
+    let set_rule = |r: LineRule| listen(&weak, move |d, _, _, cx| {
+        let mut changed = false;
+        if let Some(Dialog::Paragraph(s)) = d.active.as_mut() && s.rule() != r {
+            s.rule = Some(r);
+            changed = true;
+        }
+        if changed {
+            d.set_text(FieldSlot::ParaLine, if r == LineRule::Multiple { "1" } else { "12" }, cx);
+            d.field(FieldSlot::ParaLine).update(cx, |f, cx| f.set_placeholder(if r == LineRule::Multiple { "倍" } else { "磅" }, cx));
         }
         cx.notify();
     });
@@ -424,7 +454,15 @@ pub(super) fn render_paragraph(d: &Dialogs, p: &ParagraphDialog, cx: &mut Contex
         .child(dlg_field(d, tr("首行缩进（字符）", "First-line indent (chars)"), FieldSlot::ParaFirst))
         .child(dlg_field(d, tr("段前（磅）", "Before (pt)"), FieldSlot::ParaBefore))
         .child(dlg_field(d, tr("段后（磅）", "After (pt)"), FieldSlot::ParaAfter))
-        .child(dlg_field(d, tr("行距（倍）", "Line spacing (×)"), FieldSlot::ParaLine))
+        .child(dlg_row(
+            tr("行距", "Line spacing"),
+            div().flex().gap(px(6.)).children([
+                chip("dlg-para-multiple", tr("多倍行距", "Multiple"), rule == LineRule::Multiple).on_click(set_rule(LineRule::Multiple)),
+                chip("dlg-para-atleast", tr("最小值", "At least"), rule == LineRule::AtLeast).on_click(set_rule(LineRule::AtLeast)),
+                chip("dlg-para-exact", tr("固定值", "Exactly"), rule == LineRule::Exact).on_click(set_rule(LineRule::Exact)),
+            ]),
+        ))
+        .child(dlg_field(d, if rule == LineRule::Multiple { tr("设置值（倍）", "At (×)") } else { tr("设置值（磅）", "At (pt)") }, FieldSlot::ParaLine))
         .child(error_line(d))
         .child(ok_cancel(cx))
         .into_any_element()

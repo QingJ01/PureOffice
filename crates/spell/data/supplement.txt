@@ -1,0 +1,111 @@
+# Words added to Webster's Second (web2) for PureOffice's built-in list,
+# written for this project (MIT, like the rest of it). `examples/gen_dict.rs`
+# reads this file: words are separated by spaces or new lines, `#` starts a
+# comment, `-word` removes a web2 entry that masks a common typo. web2's
+# one- and two-letter lower-case words are dropped unless listed here.
+
+# One- and two-letter words.
+a I am an as at be by do go he hi if in is it me my no of oh ok on or ox so to up us we
+ah eh ha ho id lo ma pa ye yo ex ad ax co re um uh
+
+# web2 entries that hide common typos (contractions without the apostrophe, archaic spellings).
+-untill -tha -theyre -doesnt -didnt -dont -thats -whats -wasnt -arent -werent -havent -wouldnt -shouldnt
+-theres -youve -theyll -weve -belive -sence -calender
+
+# Contractions.
+don't doesn't didn't can't won't isn't aren't wasn't weren't hasn't haven't hadn't shouldn't wouldn't couldn't
+mustn't needn't shan't mightn't ain't let's it's that's there's here's what's who's where's when's why's how's
+he's she's I'm I've I'd I'll you're you've you'd you'll we're we've we'd we'll they're they've they'd they'll
+he'd he'll she'd she'll it'd it'll that'll there'll who'd who'll what'll o'clock y'all ma'am
+
+# Titles.
+Mr Mrs Ms Dr St Jr Sr Prof
+
+# Modern and everyday words web2 lacks.
+email emails internet online offline website webpage homepage download upload app blog blogger vlog podcast
+smartphone laptop desktop username password login logout signup setup startup backup workflow spreadsheet database
+metadata dataset toolbar sidebar checkbox dropdown popup screenshot touchscreen browser chatbot hashtag emoji wifi
+bluetooth inbox voicemail cellphone ebook ecommerce multimedia hyperlink url okay cybersecurity malware spyware
+firewall router smartwatch gigabyte megabyte kilobyte terabyte pixel bitmap codec plugin webcam livestream streaming
+selfie texting analytics blockchain cryptocurrency bitcoin crowdfunding freelance freelancer multitasking outsource
+rebrand brainstorm feedback workspace teamwork lifestyle healthcare childcare wellbeing mindset skillset roadmap
+timeline deadline checklist onboarding hotspot touchpad trackpad gameplay videogame esports nickname emoticon
+unsubscribe slideshow dashboard programmer programming avatar software hardware firmware middleware frontend backend
+fullscreen screensaver smartboard printout scanner copier headset earphones earbuds microphone livestreaming upgrade
+downgrade update reboot debug debugger compile compiler runtime javascript html css json xml api apis pdf pdfs
+spam spammer phishing online lockdown pandemic vaccine telecommute telework remote homeschool carpool rideshare
+microwave smartphone nonprofit nonetheless whereas meanwhile someday anytime anymore anyway anyways everyday
+cannot gonna wanna gotta kinda sorta yeah yep nope hmm wow ouch hey okay alright
+
+# British spellings the rules do not derive.
+grey mum maths cosy kerb plough pyjamas sceptic sceptical storey whilst amongst programme cheque tyre aluminium
+jewellery manoeuvre paediatric encyclopaedia aeroplane draught moustache anaesthetic enrol fulfil instalment
+judgement ageing acknowledgement learnt spelt dreamt burnt leant
+
+# Places.
+Africa African Asia Asian Europe European Antarctica Arctic Atlantic Pacific Oceania Caribbean Mediterranean
+Scandinavia Scandinavian Balkans Siberia Himalaya Himalayas Sahara Amazon Andes Alps Tibet Macau Macao Hong Kong
+England Britain Scotland Wales Zealand
+Afghanistan Albania Algeria Andorra Angola Argentina Armenia Australia Austria Azerbaijan Bahamas Bahrain Bangladesh
+Barbados Belarus Belgium Belize Benin Bhutan Bolivia Bosnia Botswana Brazil Brunei Bulgaria Burundi Cambodia
+Cameroon Canada Chad Chile China Colombia Congo Croatia Cuba Cyprus Czech Czechia Denmark Djibouti Dominica Ecuador
+Egypt Eritrea Estonia Eswatini Ethiopia Fiji Finland France Gabon Gambia Georgia Germany Ghana Greece Grenada
+Guatemala Guinea Guyana Haiti Honduras Hungary Iceland India Indonesia Iran Iraq Ireland Israel Italy Jamaica Japan
+Jordan Kazakhstan Kenya Kiribati Korea Kosovo Kuwait Kyrgyzstan Laos Latvia Lebanon Lesotho Liberia Libya
+Liechtenstein Lithuania Luxembourg Madagascar Malawi Malaysia Maldives Mali Malta Mauritania Mauritius Mexico
+Micronesia Moldova Monaco Mongolia Montenegro Morocco Mozambique Myanmar Namibia Nauru Nepal Netherlands Nicaragua
+Niger Nigeria Norway Oman Pakistan Palau Palestine Panama Paraguay Peru Philippines Poland Portugal Qatar Romania
+Russia Rwanda Samoa Senegal Serbia Seychelles Singapore Slovakia Slovenia Somalia Spain Sudan Suriname Sweden
+Switzerland Syria Taiwan Tajikistan Tanzania Thailand Togo Tonga Trinidad Tobago Tunisia Turkey Turkmenistan Tuvalu
+Uganda Ukraine Uruguay Uzbekistan Vanuatu Vatican Venezuela Vietnam Yemen Zambia Zimbabwe
+Afghan Albanian Algerian American Argentine Argentinian Armenian Australian Austrian Bangladeshi Belgian Bolivian
+Brazilian British Bulgarian Burmese Cambodian Canadian Chilean Chinese Colombian Croatian Cuban Danish Dutch
+Ecuadorian Egyptian English Estonian Ethiopian Filipino Finnish French Georgian German Ghanaian Greek Haitian
+Hungarian Icelandic Indian Indonesian Iranian Iraqi Irish Israeli Italian Jamaican Japanese Jordanian Kazakh Kenyan
+Korean Kuwaiti Lao Latvian Lebanese Libyan Lithuanian Malaysian Maltese Mexican Mongolian Moroccan Nepali Nepalese
+Nigerian Norwegian Pakistani Palestinian Panamanian Peruvian Polish Portuguese Romanian Russian Rwandan Saudi
+Scottish Senegalese Serbian Singaporean Slovak Slovenian Somali Spanish Sudanese Swedish Swiss Syrian Taiwanese
+Thai Tibetan Tunisian Turkish Ugandan Ukrainian Uruguayan Uzbek Venezuelan Vietnamese Welsh Yemeni Zambian Zimbabwean
+Arabic Hebrew Hindi Urdu Bengali Punjabi Tamil Telugu Marathi Gujarati Persian Farsi Swahili Mandarin Cantonese
+Esperanto Latin Sanskrit Catalan Basque Galician
+Alabama Alaska Arizona Arkansas California Colorado Connecticut Delaware Florida Hawaii Idaho Illinois Indiana Iowa
+Kansas Kentucky Louisiana Maine Maryland Massachusetts Michigan Minnesota Mississippi Missouri Montana Nebraska
+Nevada Hampshire Jersey York Carolina Dakota Ohio Oklahoma Oregon Pennsylvania Rhode Tennessee Texas Utah Vermont
+Virginia Washington Wisconsin Wyoming
+Amsterdam Athens Bangkok Barcelona Beijing Berlin Boston Brussels Budapest Cairo Chengdu Chicago Chongqing Copenhagen
+Delhi Dubai Dublin Edinburgh Frankfurt Geneva Guangzhou Hangzhou Hanoi Helsinki Istanbul Jakarta Kyoto Lisbon London
+Madrid Manchester Manila Melbourne Miami Milan Montreal Moscow Mumbai Munich Nairobi Nanjing Osaka Oslo Ottawa Paris
+Prague Rome Seattle Seoul Shanghai Shenzhen Stockholm Sydney Taipei Tianjin Tokyo Toronto Vancouver Venice Vienna
+Warsaw Wuhan Xiamen Zurich Atlanta Dallas Houston Philadelphia Phoenix Denver Detroit Vegas Angeles Francisco Diego
+Orleans Brooklyn Manhattan Oxford Cambridge Liverpool Glasgow Florence Naples Lyon Marseille Hamburg Cologne Rio
+Janeiro Buenos Aires Santiago Lima Bogota Havana Kiev Kyiv Johannesburg Lagos Casablanca Jerusalem Tehran Baghdad
+Riyadh Doha Karachi Lahore Kolkata Bangalore Chennai Hyderabad Kathmandu Dhaka Colombo Yangon Phnom Penh Kuala Lumpur
+Harbin Shenyang Dalian Qingdao Xian Suzhou Kunming
+
+# Irregular verb forms and plurals (web2 lists head words only).
+arose arisen awoke awoken was were been bore borne born beaten became began begun bent bound bit bitten bled blew
+blown broke broken bred brought built burnt burst bought caught chose chosen clung came crept dealt dug dove did done
+drew drawn dreamt drank drunk drove driven ate eaten fell fallen fed felt fought found fled flung flew flown forbade
+forbidden forgot forgotten forgave forgiven froze frozen got gotten gave given went gone ground grew grown hung had
+heard hid hidden held hurt kept knelt knew known laid led leant leapt learnt left lent lay lain lit lost made meant
+met misled mistook mistaken misunderstood overcame overtook overtaken paid proven quit rid rode ridden rang rung rose
+risen ran sawn said saw seen sought sold sent sewn shook shaken shed shone shot shown shrank shrunk shut sang sung
+sank sunk sat slept slid slung slit smelt spoke spoken sped spelt spent spilt spun spat split spoilt spread sprang
+sprung stood stole stolen stuck stung stank stunk strode stridden struck stricken strung strove striven swore sworn
+swept swollen swam swum swung took taken taught tore torn told thought threw thrown thrust trod trodden underwent
+undergone understood undertook undertaken upset woke woken wore worn wove woven wept won wound withdrew withdrawn
+withheld withstood wrung wrote written outdid outdone rebuilt redid redone rewrote rewritten undid undone upheld
+foresaw foreseen overheard overthrew overthrown overrode overridden outgrew outgrown outran misread mislaid misspelt
+misspelled misspell input output dwelt knit bade befell beheld clad forsook forsaken hewn mown shorn slain smitten
+sown strewn throve wed
+men women children people feet teeth geese mice lice oxen dice data criteria phenomena analyses bases crises theses
+hypotheses diagnoses oases parentheses axes indices appendices matrices vertices cacti fungi nuclei radii stimuli
+syllabi alumni knives lives wives leaves halves selves shelves wolves loaves thieves calves elves scarves hooves
+potatoes tomatoes heroes echoes vetoes sheep deer fish species series aircraft themselves ourselves yourselves
+
+# Everyday and computing words web2 lacks.
+box goodbye byte numeric keyword dialog catalog analog coordinate filename whitespace boolean hexadecimal octal
+lowercase uppercase timestamp timezone bandwidth subdirectory widget namespace subroutine newline timeout hostname
+filesystem backslash callback pathname descriptor unicode checksum initialization initialize substring scrollbar
+menubar wildcard passphrase lookup toolkit endpoint versa etc info intro misc wiki debug debugging subcommand
+cafe decor touche

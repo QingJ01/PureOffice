@@ -23,6 +23,17 @@ pub fn sizes(total:i64,values:&[i64],n:usize)->Vec<i64> {
 }
 
 impl Shape {
+    /// 插入 › 表格: `rows`×`cols` empty cells in the banded default style, an
+    /// `accent` header row with white bold text over two light tints of it.
+    /// The header's style rides an empty run: typed text copies the first run.
+    pub fn new_table(id:u32,frame:(i64,i64,i64,i64),rows:usize,cols:usize,accent:Rgb)->Shape {
+        let tint=|keep:f32|[16,8,0].into_iter().map(|sh| {let c=((accent>>sh)&0xFF) as f32;((c*keep+255.*(1.-keep)).round() as u32)<<sh}).sum::<u32>();
+        let (rows,cols)=(rows.max(1),cols.max(1));let mut s=Shape::new(id,&format!("表格 {id}"),"rect",frame);s.kind=Kind::Table;
+        let header=vec![Run {bold:true,color:Some(0xFFFFFF),..Default::default()}];
+        s.table=(0..rows).map(|r|vec![TextBody {paras:vec![Para {def_size:18.,runs:if r==0 {header.clone()} else {vec![]},..Default::default()}],scale:1.,color:if r==0 {0xFFFFFF} else {0x000000},own_color:crate::Hint(r==0),..Default::default()};cols]).collect();
+        let rule=Some(Border {color:0xFFFFFF,width:1.});
+        s.table_cells=(0..rows).map(|r|vec![CellStyle {fill:Some(match r {0=>accent,r if r%2==1=>tint(0.25),_=>tint(0.12)}),borders:[rule;4],..Default::default()};cols]).collect();s
+    }
     pub fn table_widths(&self)->Vec<i64> {sizes(self.w,&self.table_cols,self.table.iter().map(Vec::len).max().unwrap_or(0))}
     pub fn table_heights(&self)->Vec<i64> {sizes(self.h,&self.table_rows,self.table.len())}
     pub fn cell_style(&self,r:usize,c:usize)->CellStyle {
@@ -94,9 +105,15 @@ pub(crate) fn read(s:&mut Shape,tbl:&xml::El,ctx:&Ctx) {
     if tbl.el("tblPr").is_some_and(|p|p.el("tableStyleId").is_some()||p.el("tableStyle").is_some()) {s.table_losses.push("表格主题样式 / Table theme style".into());}s.table_losses.sort();s.table_losses.dedup();
 }
 
+/// A cell has no style to hold its own text colour: its runs name it.
+fn cell_xml(t:&TextBody)->String {
+    if !t.own_color.0 {return txbody_xml(t,"a:txBody");}
+    let mut t=t.clone();for r in t.paras.iter_mut().flat_map(|p|&mut p.runs).filter(|r|r.link.is_none()) {r.color.get_or_insert(t.color);}txbody_xml(&t,"a:txBody")
+}
+
 pub(crate) fn xml(s:&Shape)->String {
     let grid:String=s.table_widths().iter().map(|w|format!("<a:gridCol w=\"{w}\"/>")).collect();let hs=s.table_heights();
-    let rows:String=s.table.iter().enumerate().map(|(r,row)| {let cells:String=row.iter().enumerate().map(|(c,text)| {let st=s.cell_style(r,c);let mut props=String::new();for (name,index) in [("lnL",0),("lnR",2),("lnT",1),("lnB",3)] {props+=&match st.borders[index] {Some(b)=>format!("<a:{name} w=\"{}\"><a:solidFill><a:srgbClr val=\"{:06X}\"/></a:solidFill><a:prstDash val=\"solid\"/></a:{name}>",(b.width*EMU_PER_PT as f32).round() as i64,b.color),None=>format!("<a:{name}><a:noFill/></a:{name}>")};}props+=&st.fill.map(|color|format!("<a:solidFill><a:srgbClr val=\"{color:06X}\"/></a:solidFill>")).unwrap_or_else(||"<a:noFill/>".into());let attrs=format!(" gridSpan=\"{}\" rowSpan=\"{}\" hMerge=\"{}\" vMerge=\"{}\"",st.grid_span,st.row_span,u8::from(st.h_merge),u8::from(st.v_merge));format!("<a:tc{attrs}>{}<a:tcPr>{props}</a:tcPr></a:tc>",txbody_xml(text,"a:txBody"))}).collect();format!("<a:tr h=\"{}\">{cells}</a:tr>",hs[r])}).collect();
+    let rows:String=s.table.iter().enumerate().map(|(r,row)| {let cells:String=row.iter().enumerate().map(|(c,text)| {let st=s.cell_style(r,c);let mut props=String::new();for (name,index) in [("lnL",0),("lnR",2),("lnT",1),("lnB",3)] {props+=&match st.borders[index] {Some(b)=>format!("<a:{name} w=\"{}\"><a:solidFill><a:srgbClr val=\"{:06X}\"/></a:solidFill><a:prstDash val=\"solid\"/></a:{name}>",(b.width*EMU_PER_PT as f32).round() as i64,b.color),None=>format!("<a:{name}><a:noFill/></a:{name}>")};}props+=&st.fill.map(|color|format!("<a:solidFill><a:srgbClr val=\"{color:06X}\"/></a:solidFill>")).unwrap_or_else(||"<a:noFill/>".into());let attrs=format!(" gridSpan=\"{}\" rowSpan=\"{}\" hMerge=\"{}\" vMerge=\"{}\"",st.grid_span,st.row_span,u8::from(st.h_merge),u8::from(st.v_merge));format!("<a:tc{attrs}>{}<a:tcPr>{props}</a:tcPr></a:tc>",cell_xml(text))}).collect();format!("<a:tr h=\"{}\">{cells}</a:tr>",hs[r])}).collect();
     format!("<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{}\" name=\"{}\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr/><a:tblGrid>{grid}</a:tblGrid>{rows}</a:tbl></a:graphicData></a:graphic>{}</p:graphicFrame>",s.id,esc(&s.name),s.x,s.y,s.w,s.h,losses_xml(s))
 }
 
@@ -108,6 +125,24 @@ pub(crate) fn losses_xml(s:&Shape)->String {
 mod tests {
     use super::*;
     fn grid()->Shape {let mut s=Shape::new(1,"spans","rect",(0,0,4000,4000));s.kind=Kind::Table;s.table=vec![vec![TextBody {scale:1.,..Default::default()};4];4];for r in 0..4 {for c in 0..4 {s.table[r][c].paras=vec![Para {runs:vec![Run {text:format!("{r}{c}"),..Default::default()}],def_size:14.,..Default::default()}];}}s}
+    #[test]
+    fn new_table_saves_its_banded_style() {
+        let mut p=Presentation::new();p.slides[0].shapes.push(Shape::new_table(7,(100,200,3000,900),3,4,0x2B6CD8));p.slides[0].dirty=true;
+        let q=Presentation::open(&p.save().unwrap()).unwrap();let t=q.slides[0].shapes.iter().find(|s|s.kind==Kind::Table).expect("table survives");
+        assert_eq!((t.table.len(),t.table[0].len(),t.x,t.y,t.w,t.h),(3,4,100,200,3000,900));
+        let fills:Vec<_>=(0..3).map(|r|t.cell_style(r,1).fill).collect();assert_eq!(fills,[Some(0x2B6CD8),Some(0xCADAF5),Some(0xE6EDFA)]);
+        assert_eq!(t.cell_style(2,3).borders[3],Some(Border {color:0xFFFFFF,width:1.}));let head=&t.table[0][0].paras[0].runs;assert!(head.first().is_some_and(|r|r.bold&&r.color==Some(0xFFFFFF)),"the header's white bold run survives: {head:?}");
+    }
+    /// Header text without a colour of its own is as white in the file as on screen; other rows name none.
+    #[test]
+    fn header_text_stays_white_after_its_run_formatting_went() {
+        let mut p=Presentation::new();let mut s=Shape::new_table(7,(100,200,3000,900),2,3,0x2B6CD8);
+        for (r,c) in [(0,0),(0,1),(1,0)] {s.table[r][c].paras[0].runs=vec![Run {text:"x".into(),color:(c==1).then_some(0xC00000),..Default::default()}];}
+        s.table[0][2].paras[0].runs=vec![Run {text:"link".into(),link:Some(("rId9".into(),"https://example.com/".into())),..Default::default()}];
+        p.slides[0].shapes=vec![s];p.slides[0].dirty=true;let q=Presentation::open(&p.save().unwrap()).unwrap();
+        let color=|r:usize,c:usize|q.slides[0].shapes[0].table[r][c].paras[0].runs[0].color;
+        assert_eq!([color(0,0),color(0,1),color(0,2),color(1,0)],[Some(0xFFFFFF),Some(0xC00000),None,None]);
+    }
     #[test]
     fn rectangular_merges_geometry_selection_and_unmerge_preserve_text() {
         let mut s=grid();assert!(s.table_merge([0,0,0,3]));assert!(s.table_merge([1,0,3,0]));assert!(s.table_merge([1,1,2,2]));assert_eq!(s.table_spans().unwrap().len(),8);assert_eq!(s.cell_rect(1,1),Some((1000,1000,2000,2000)));assert!(s.cell_rect(2,2).is_none());assert_eq!(s.cell_at(2500,2500),Some((1,1)));assert_eq!(s.cell_at(10,3999),Some((1,0)));assert_eq!(s.cell_anchor(2,2),Some((1,1)));assert_eq!(s.table_selection(2,2,3,3),Some([1,1,3,3]));assert_eq!(s.table[1][1].plain(),"11\n12\n21\n22");assert!(s.table[2][2].plain().is_empty());assert!(!s.table_merge([1,1,2,2]));assert!(s.table_unmerge([2,2,2,2]));assert_eq!(s.cell_at(2500,2500),Some((2,2)));assert_eq!(s.table[1][1].plain(),"11\n12\n21\n22");assert!(!s.table_unmerge([2,2,2,2]));assert!(s.table_spans().is_some());

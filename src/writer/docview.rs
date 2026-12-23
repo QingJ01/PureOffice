@@ -118,10 +118,20 @@ impl WriterView {
             cell_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
             cell_snapshot: vec![],
             nav_open: true,
+            styles_open: false,
+            ruler_open: false,
+            outline: Default::default(),
+            merge: None,
+            ruler_drag: None,
+            ruler_tab: crate::model::TabAlign::Left,
+            ruler_bounds: Default::default(),
             format_marks: false,
             brush: None,
             brush_sticky: false,
+            fmt: Default::default(),
             text_menu: None,
+            spell_menu: None,
+            spell_dialog: None,
             img_menu: None,
             img_hits: std::rc::Rc::new(std::cell::RefCell::new(vec![])),
             img_snapshot: vec![],
@@ -137,6 +147,7 @@ impl WriterView {
             pages_stale: true,
             embedded: true,
             toc: vec![],
+            index: vec![],
             find: None,
             find_sub: None,
             find_matches: vec![],
@@ -233,11 +244,16 @@ impl WriterView {
     }
 
     pub fn open_font_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialogs.update(cx, |d, cx| d.open_font_dialog(Default::default(), window, cx));
+        // Seeded from the caret's run; OK applies only what the user changed.
+        let m = self.caret_marks();
+        let vert = |v| Some(m.vert == Some(v));
+        let current = super::dialogs::FontStyleResult { font: m.font.clone(), size_pt: self.size_value().parse().ok(), color: None, bold: Some(m.bold), italic: Some(m.italic), underline: Some(m.underline), strike: Some(m.strike), superscript: vert(crate::model::Vert::Superscript), subscript: vert(crate::model::Vert::Subscript) };
+        self.dialogs.update(cx, |d, cx| d.open_font_dialog(current, window, cx));
     }
 
     pub fn open_para_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialogs.update(cx, |d, cx| d.open_para_dialog(Default::default(), window, cx));
+        let current = self.paragraph_values();
+        self.dialogs.update(cx, |d, cx| d.open_para_dialog(current, window, cx));
     }
 
     pub fn open_table_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -406,7 +422,7 @@ impl WriterView {
 
     pub fn apply_dialog_result(&mut self, result: &DialogResult, window: &mut Window, cx: &mut Context<Self>) {
         let boundary = match result {
-            DialogResult::TrackingAuthor(_) | DialogResult::FromTemplate { .. } => None,
+            DialogResult::TrackingAuthor(_) | DialogResult::FromTemplate { .. } | DialogResult::InsertSymbol(_) | DialogResult::Form(_) => None,
             DialogResult::PageSetup { .. } if self.sect_edit.is_some() => None,
             DialogResult::PageSetup { .. } | DialogResult::HeaderFooter(_) | DialogResult::InsertTable { .. } | DialogResult::InsertToc { .. } => Some(crate::editor::core::TrackEditError::Structure),
             DialogResult::FontStyle(_) | DialogResult::Paragraph(_) => None,
@@ -501,6 +517,8 @@ impl WriterView {
             DialogResult::FromTemplate { .. } => {
                 self.toast("从模板新建由首页处理");
             }
+            DialogResult::InsertSymbol(text) => self.insert_text(text, cx),
+            DialogResult::Form(values) => self.apply_form(values, window, cx),
         }
         self.focus.focus(window);
         cx.notify();
@@ -606,10 +624,7 @@ impl WriterView {
 
     /// 段落 → alignment + 段落属性 (M3).
     fn apply_paragraph(&mut self, para: &crate::writer::dialogs::ParaResult, _cx: &mut Context<Self>) {
-        if self.core.sel.is_collapsed() {
-            return;
-        }
-        let ids = self.core.selected_blocks();
+        let ids = self.para_targets();
         let align = para.align.map(|kind| match kind {
             "center" => crate::model::Align::Center,
             "right" => crate::model::Align::Right,
@@ -622,6 +637,7 @@ impl WriterView {
         let space_before = para.space_before_pt;
         let space_after = para.space_after_pt;
         let line_spacing = para.line_spacing;
+        let rule = para.line_rule.unwrap_or_default();
         self.core.update_paragraph_format(&ids, move |format| {
             if let Some(align) = align { format.align = align; }
             let p = &mut format.para;
@@ -643,8 +659,14 @@ impl WriterView {
                 p.space_after = crate::page::pt_to_px(v);
             }
             if let Some(v) = line_spacing {
-                p.line_spacing = v.max(0.);
-                p.absolute_line_spacing = None;
+                use crate::model::AbsoluteLineSpacing as A;
+                use crate::writer::dialogs::LineRule;
+                let twips = (v * 20.).round() as i32;
+                match rule {
+                    LineRule::Multiple => { p.line_spacing = v.max(0.); p.absolute_line_spacing = None; }
+                    LineRule::AtLeast => { p.line_spacing = 0.; p.absolute_line_spacing = Some(A::AtLeast(twips)); }
+                    LineRule::Exact => { p.line_spacing = 0.; p.absolute_line_spacing = Some(A::Exact(twips)); }
+                }
             }
         });
         self.core.dirty = false;
@@ -674,7 +696,7 @@ pub(crate) fn media_root() -> PathBuf {
 /// saved as .docx instead of themselves (Word 97, WPS, ODT, templates,
 /// macro templates).
 /// (document, page setup, saves as itself, source package, import warnings).
-type OpenedWriter=(Document,PageSetup,bool,Option<pureoffice_opc::Package>,Vec<String>);
+pub(super) type OpenedWriter=(Document,PageSetup,bool,Option<pureoffice_opc::Package>,Vec<String>);
 
 pub(crate) struct PreparedWriterFile {
     path: PathBuf,
@@ -709,7 +731,7 @@ impl WriterView {
     }
 }
 
-fn open_path(path: &std::path::Path, opened: &crate::crypt::OpenedBytes) -> Result<OpenedWriter,String> {
+pub(super) fn open_path(path: &std::path::Path, opened: &crate::crypt::OpenedBytes) -> Result<OpenedWriter,String> {
     use pureoffice_opc::FileKind as K;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let bytes=opened.bytes.as_slice();
@@ -758,6 +780,7 @@ impl crate::compatibility::CompatibleSave for WriterView {
     fn save_report(&self, path: &std::path::Path) -> pureoffice_opc::compatibility::Report {
         let ext=path.extension().and_then(|e|e.to_str()).unwrap_or("").to_ascii_lowercase();
         let mut report=pureoffice_core::compatibility::report(&self.core.doc,pureoffice_opc::FileKind::from_ext(&ext));
+        pureoffice_core::compatibility::page_report(&self.core.doc,self.page_setup(),pureoffice_opc::FileKind::from_ext(&ext),&mut report);
         if self.macro_document()&&!matches!(ext.as_str(),"docm"|"dotm") {
             report.add("writer.macros","含宏文档必须保存为 .docm 或 .dotm；不允许去掉宏","Macro-enabled documents must be saved as .docm or .dotm; removing macros is blocked",true);
         }
@@ -780,7 +803,7 @@ impl EventEmitter<DocViewEvent> for WriterView {}
 
 impl DocView for WriterView {
     const FAMILY: pureoffice_opc::Family = pureoffice_opc::Family::Writer;
-    fn modal_open(&self, cx: &App) -> bool { self.save_pending||self.dialogs.read(cx).active.is_some() }
+    fn modal_open(&self, cx: &App) -> bool { self.save_pending||self.dialogs.read(cx).active.is_some()||self.spell_dialog.is_some() }
     fn can_encrypt(&self, _cx: &App) -> bool {
         // New documents save as .docx; files keep their own extension.
         self.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_none_or(|e| matches!(e.to_ascii_lowercase().as_str(), "docx" | "docm" | "dotx" | "dotm"))
@@ -859,7 +882,7 @@ impl DocView for WriterView {
         if self.pages_stale || self.pages.pages.is_empty() {
             self.repaginate(window);
         }
-        let (doc,warnings)=match super::pdf::to_pdf_doc_with_warnings(self) {Ok(doc)=>doc,Err(e)=>{self.toast(&format!("PDF 预览失败 / Preview failed: {e}"));cx.notify();return None;}};
+        let (doc,warnings)=match super::pdf::to_pdf_doc_with_warnings(self, window) {Ok(doc)=>doc,Err(e)=>{self.toast(&format!("PDF 预览失败 / Preview failed: {e}"));cx.notify();return None;}};
         if let Some(warning)=warnings.first() {self.toast(warning);cx.notify();}
         pureoffice_core::pdf::render(&doc).ok()
     }
@@ -1113,6 +1136,7 @@ mod docx_save_toc_regression_tests {
             valign: None,
             colspan: 1,
             rowspan: 1,
+            vertical: false,
         };
         let table = Block::new(BlockKind::Table(Table { column_grid: None, column_revisions: vec![None; 1],
             col_widths: vec![100.],

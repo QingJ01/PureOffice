@@ -6,16 +6,33 @@
 mod analysis;
 pub mod autofilter;
 pub mod charts;
+pub mod comments;
 pub mod csv;
+pub mod drawings;
+pub mod ext;
 mod compatibility;
 mod date_system;
 pub mod history;
 pub mod names;
 mod xls_rules;
 mod legacy;
+pub mod links;
 pub mod pagesetup;
 pub mod pivot;
+pub mod printing;
+pub mod protection;
+pub mod outline;
+pub mod tables;
+pub mod audit;
+pub mod whatif;
+pub mod sparklines;
+pub mod slicers;
+pub mod panes;
+pub mod calcmode;
+pub mod pagebreak;
 mod preserve;
+mod sheets;
+pub mod tools;
 mod validation;
 mod data_validation;
 pub mod xls;
@@ -25,6 +42,8 @@ mod xls_styles;
 
 pub use autofilter::{AutoFilter, Cmp, FilterCol};
 pub use charts::{ChartAnchor, ChartMarker, ChartObject, ChartRect};
+pub use comments::CellComment;
+pub use tools::{SortKey, Split};
 pub use data_validation::{DataValidation, DvErrorStyle, DvKind, DvOperator, time_serial_input};
 pub use ironcalc::base::UserModel;
 pub use pagesetup::PageSetup;
@@ -102,15 +121,28 @@ pub struct Workbook {
     pub validation_dirty: HashSet<String>,
     pub charts: Vec<ChartObject>,
     pub pivots: Vec<pivot::Pivot>,
+    /// Cell notes keyed by sheet name (IronCalc writes none).
+    pub comments: HashMap<String, Vec<CellComment>>,
+    /// Sheets whose comments and VML parts are rewritten on save.
+    pub comments_dirty: HashSet<String>,
+    /// Sheets with threaded comments: their notes stay read-only.
+    pub comments_locked: HashSet<String>,
     /// Opened from a 1904 workbook and converted to the 1900 date system;
     /// the next save says so (cleared by the view once saved).
     pub date1904_converted: bool,
+    /// The later features' state (drawings, protection, outline …).
+    pub x: ext::Ext,
+    /// `x` as read from the file: saving rewrites only what differs.
+    pub(crate) x_orig: ext::Ext,
+    /// The table whose 筛选 dropdown is open: the filter commands act on
+    /// it instead of the sheet's own filter.
+    pub filter_table: Option<String>,
 }
 
 impl Workbook {
     pub fn new(name: &str) -> Workbook {
         let model = UserModel::new_empty(Box::leak(name.to_string().into_boxed_str()), LOCALE, TZ, LANG).expect("empty workbook");
-        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new(), validations: HashMap::new(), validation_dirty: HashSet::new(), charts: vec![], pivots: vec![], date1904_converted: false }
+        Workbook { model, kind: FileKind::Xlsx, source: Source::New, filters: HashMap::new(), print: HashMap::new(), print_dirty: HashSet::new(), validations: HashMap::new(), validation_dirty: HashSet::new(), charts: vec![], pivots: vec![], comments: HashMap::new(), comments_dirty: HashSet::new(), comments_locked: HashSet::new(), date1904_converted: false, x: Default::default(), x_orig: Default::default(), filter_table: None }
     }
 
     /// Open `bytes` as `kind` (from [`pureoffice_opc::sniff`]).
@@ -124,13 +156,19 @@ impl Workbook {
                 if date1904 {
                     date_system::clear_flag(&mut pkg)?;
                 }
-                let mut wb = ironcalc::import::load_from_xlsx_bytes(input.as_bytes(), name, LOCALE, TZ).map_err(|e| Error::Corrupt(e.to_string()))?;
+                // IronCalc refuses data table formulas: read a copy without them.
+                let fixes: Vec<(String, String)> = pkg.main_part().map(|main| preserve::sheet_parts(&pkg, &main).into_iter().filter_map(|(_, part)| pkg.text(&part).and_then(|x| whatif::strip(&x)).map(|x| (part, x))).collect()).unwrap_or_default();
+                let stripped = (!fixes.is_empty()).then(|| { let mut p = pkg.clone(); for (part, xml) in fixes { p.put(&part, xml, None); } p.write() });
+                let mut wb = ironcalc::import::load_from_xlsx_bytes(stripped.as_deref().unwrap_or(input.as_bytes()), name, LOCALE, TZ).map_err(|e| Error::Corrupt(e.to_string()))?;
                 preserve::restore_border_styles(&pkg, &mut wb)?;
                 preserve::restore_cf_styles(&pkg, &mut wb)?;
                 preserve::restore_print_name_unions(&pkg, &mut wb)?;
+                // Manual calculation shows the results it was saved with, but
+                // not those reckoned with 1904 dates.
+                let saved = !date1904 && calcmode::keep_saved(&pkg, &mut wb);
                 let model = calc::Model::from_workbook(wb, LANG).map_err(Error::Corrupt)?;
                 let mut model = UserModel::from_model(model);
-                model.evaluate();
+                if saved { model.pause_evaluation(); model.evaluate_pending(); } else { model.evaluate(); }
                 // Sheet-level <autoFilter>s: IronCalc keeps none, and the
                 // preservation splice only copies the original verbatim, so
                 // the editable copy lives on the Workbook.
@@ -155,11 +193,16 @@ impl Workbook {
                 }
                 let charts = charts::read(&pkg);
                 let pivots = pivot::read(&pkg,&model);
-                let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), validations, validation_dirty: HashSet::new(), charts, pivots, date1904_converted: date1904 };
+                let (comments, comments_locked) = comments::read(&pkg);
+                let mut x = ext::read(&pkg, &model);
+                let pane_starts = std::mem::take(&mut x.pane_starts);
+                let mut workbook=Workbook { model, kind, source: Source::Ooxml(pkg), filters, print, print_dirty: HashSet::new(), validations, validation_dirty: HashSet::new(), charts, pivots, comments, comments_dirty: HashSet::new(), comments_locked, date1904_converted: date1904, x_orig: x.clone(), x, filter_table: None };
                 if date1904 {
                     date_system::shift_dates(&mut workbook);
                 }
                 charts::format_loaded_categories(&mut workbook);
+                workbook.restore_splits(pane_starts);
+                workbook.sync_calc();
                 Ok(workbook)
             }
             Csv | Tsv => {
@@ -191,16 +234,20 @@ impl Workbook {
         if let Some(e)=self.compatibility_report(kind).error() {return Err(Error::Corrupt(e));}
         match kind {
             Xlsx | Xlsm | Xltx => {
-                let fresh = ironcalc::export::save_xlsx_to_writer(self.model.get_model(), std::io::Cursor::new(vec![])).map_err(|e| Error::Corrupt(e.to_string()))?.into_inner();
+                let synced = self.model_for_file().map_err(Error::Corrupt)?;
+                let fresh = ironcalc::export::save_xlsx_to_writer(synced.as_ref().unwrap_or(&self.model).get_model(), std::io::Cursor::new(vec![])).map_err(|e| Error::Corrupt(e.to_string()))?.into_inner();
                 let mut pkg = match &self.source {
                     Source::Ooxml(orig) => preserve::merge(orig, &fresh, kind),
                     _ => preserve::retype(&fresh, kind),
                 };
                 autofilter::apply(&mut pkg, self);
                 pagesetup::apply(&mut pkg, self);
+                sheets::apply(&mut pkg, self);
                 data_validation::apply(&mut pkg, self);
                 charts::apply(&mut pkg, self)?;
+                ext::apply(&mut pkg, self);
                 pivot::apply(&mut pkg, self);
+                comments::apply(&mut pkg, self)?;
                 preserve::write_border_styles(&mut pkg, &self.model.get_model().workbook)?;
                 preserve::write_cf_styles(&mut pkg, &self.model.get_model().workbook)?;
                 preserve::write_print_name_unions(&mut pkg, &self.model.get_model().workbook)?;
@@ -230,8 +277,7 @@ impl Workbook {
                 self.model.set_user_input(sheet, r as i32 + 1, c as i32 + 1, &csv::cell_input(v)).map_err(Error::Corrupt)?;
             }
         }
-        self.model.resume_evaluation();
-        self.model.evaluate();
+        self.auto_evaluate();
         Ok(())
     }
 
@@ -281,6 +327,9 @@ impl Workbook {
         if let Some(print) = self.print.remove(&old_name) { self.print.insert(new_name.to_string(), print); }
         if self.print_dirty.remove(&old_name) { self.print_dirty.insert(new_name.to_string()); }
         if let Some(validations) = self.validations.remove(&old_name) { self.validations.insert(new_name.to_string(), validations); }
+        self.comments_renamed(&old_name, new_name);
+        self.x.renamed(&old_name, new_name);
+        self.sync_calc_tables(&[]);
         // Saving matches preserved sheet XML by name: the renamed sheet's rules
         // are written from the model, and a sheet that later takes the old
         // name must not inherit the original rules.
@@ -289,14 +338,7 @@ impl Workbook {
         let mut validation_renames = vec![];
         for (sheet_name, rules) in &mut self.validations {
             let mut changed = false;
-            for rule in rules {
-                for slot in [&mut rule.formula1, &mut rule.formula2] {
-                    if let Some(formula) = slot.as_deref() && let Some(next) = data_validation::renamed_sheet_references(formula, &old_name, new_name) {
-                        *slot = Some(next);
-                        changed = true;
-                    }
-                }
-            }
+            for rule in rules { changed |= rule.rename_sheet(&old_name, new_name); }
             if changed { validation_renames.push(sheet_name.clone()); }
         }
         self.validation_dirty.extend(validation_renames);
@@ -316,8 +358,12 @@ impl Workbook {
         self.print_dirty.remove(&name);
         self.validations.remove(&name);
         self.validation_dirty.insert(name.clone());
+        self.comments.remove(&name);
+        self.comments_locked.remove(&name);
+        self.comments_dirty.insert(name.clone());
         self.charts.retain(|chart| chart.sheet != name);
         self.pivots.retain(|pivot| pivot.spec.source != name && pivot.spec.target != name);
+        self.x.deleted(&name);
         Ok(())
     }
 }
@@ -392,7 +438,8 @@ impl Workbook {
     }
 
     /// Paste at the selection: our own clip when `text` is what it put on
-    /// the clipboard, otherwise `text` as tab/comma separated values.
+    /// the clipboard, otherwise `text` as tab/comma separated values. All of
+    /// what it writes over must be unlocked, not only the selected cells.
     pub fn paste(&mut self, clip: Option<&Clip>, text: &str, cut: bool) -> Result<(), String> {
         if let Some(c) = clip.filter(|c| c.csv == text) {
             let data: calc::ClipboardData = serde_json::from_value(c.json["data"].clone()).map_err(|e| e.to_string())?;
@@ -401,6 +448,8 @@ impl Workbook {
             if r.len() == 4 {
                 let target_sheet = self.model.get_selected_sheet();
                 let (_, anchor_row, anchor_column) = self.model.get_selected_cell();
+                let target = (anchor_row, anchor_column, anchor_row + r[2] - r[0], anchor_column + r[3] - r[1]);
+                if !self.range_editable(target_sheet, target) || cut && !self.range_editable(sheet, (r[0], r[1], r[2], r[3])) { return Err(protection::LOCKED.into()) }
                 self.model.paste_from_clipboard(sheet, (r[0], r[1], r[2], r[3]), &data, cut)?;
                 self.dv_paste(target_sheet, sheet, c.dv_range, (anchor_row, anchor_column), &c.validations, cut);
                 return Ok(());
@@ -408,6 +457,8 @@ impl Workbook {
         }
         let (r1, c1, r2, c2) = self.selection();
         let area = calc::expressions::types::Area { sheet: self.model.get_selected_sheet(), row: r1, column: c1, width: c2 - c1 + 1, height: r2 - r1 + 1 };
+        let (h, w) = calc::csv_size(text);
+        if h > 0 && !self.range_editable(area.sheet, (r1, c1, r1 + h - 1, c1 + w - 1)) { return Err(protection::LOCKED.into()) }
         self.model.paste_csv_string(&area, text)
     }
 
@@ -417,7 +468,10 @@ impl Workbook {
     /// `vals` (displayed); `styles` alone writes only the copied styles.
     pub fn paste_part(&mut self, clip: &Clip, rows: Option<&Vec<Vec<String>>>, styles: bool) -> Result<(), String> {
         let sheet = self.model.get_selected_sheet();
-        let (ar, ac, _, _) = self.selection();
+        let (ar, ac, ar2, ac2) = self.selection();
+        // Styles fill a larger selection too.
+        let (br, bc) = (ar + clip.range.2 - clip.range.0, ac + clip.range.3 - clip.range.1);
+        if !self.range_editable(sheet, if styles { (ar, ac, br.max(ar2), bc.max(ac2)) } else { (ar, ac, br, bc) }) { return Err(protection::LOCKED.into()) }
         if let Some(rows) = rows {
             let (dr, dc) = (ar - clip.range.0, ac - clip.range.1);
             let rows: Vec<Vec<String>> = if dr == 0 && dc == 0 {
@@ -438,6 +492,33 @@ impl Workbook {
             self.model.on_paste_styles(&clip.styles)?;
             self.select((fr, fc), (if fr == r1 { r2 } else { r1 }, if fc == c1 { c2 } else { c1 }));
         }
+        Ok(())
+    }
+
+    /// 格式刷 source: the selection's cell styles, a whole row/column cut to
+    /// the used part (at least one cell).
+    pub fn pick_styles(&self) -> Vec<Vec<calc::types::Style>> {
+        let sheet = self.model.get_selected_sheet();
+        let (r1, c1, r2, c2) = self.selection();
+        let (ur, uc) = self.used(sheet);
+        let (r2, c2) = (r2.min(ur.max(r1)), c2.min(uc.max(c1)));
+        (r1..=r2).map(|r| (c1..=c2).map(|c| self.model.get_cell_style(sheet, r, c).unwrap_or_default()).collect()).collect()
+    }
+
+    /// 格式刷 target: tile `styles` over the selection — a smaller selection
+    /// grows to the source's size, a whole row/column stops at the used part —
+    /// and select the painted rectangle.
+    pub fn brush(&mut self, styles: &[Vec<calc::types::Style>]) -> Result<(), String> {
+        let (h, w) = (styles.len() as i32, styles.first().map_or(0, |r| r.len()) as i32);
+        if h == 0 || w == 0 { return Ok(()) }
+        let sheet = self.model.get_selected_sheet();
+        let (r1, c1, r2, c2) = self.selection();
+        let (ur, uc) = self.used(sheet);
+        let r2 = if r2 >= 1_048_576 { ur.max(r1 + h - 1) } else { r2.max(r1 + h - 1) }.min(1_048_576);
+        let c2 = if c2 >= 16_384 { uc.max(c1 + w - 1) } else { c2.max(c1 + w - 1) }.min(16_384);
+        self.select((r1, c1), (r2, c2));
+        self.model.on_paste_styles(styles)?;
+        self.select((r1, c1), (r2, c2));
         Ok(())
     }
 
@@ -557,7 +638,7 @@ impl Workbook {
             }
         }
         if n > 0 {
-            self.model.evaluate();
+            self.auto_evaluate();
         }
         n
     }
@@ -581,11 +662,12 @@ impl Workbook {
         Ok(hidden)
     }
 
-    /// 清除筛选: show every row of the used range again.
+    /// 清除筛选: show every row of the used range again but those in folded groups.
     pub fn clear_filter(&mut self) -> Result<(), String> {
         let sheet = self.model.get_selected_sheet();
         let (rows, _) = self.used(sheet);
-        let hidden: Vec<i32> = (1..=rows).filter(|&r| self.model.get_model().is_row_hidden(sheet, r).unwrap_or(false)).collect();
+        let folded = self.outline(sheet).folds(true);
+        let hidden: Vec<i32> = (1..=rows).filter(|&r| self.is_hidden(sheet, true, r) && !folded.iter().any(|g| g.contains(r))).collect();
         for r in hidden {
             self.model.set_rows_hidden(sheet, r, r, false)?;
         }
@@ -651,12 +733,12 @@ impl Workbook {
         let rule=if let Some(operator)=edit.operator {calc::cf_types::CfRuleInput::CellIs {operator,formula:edit.formula,formula2:edit.formula2,format:edit.format,stop_if_true:edit.stop_if_true}} else {calc::cf_types::CfRuleInput::Formula {formula:edit.formula,format:edit.format,stop_if_true:edit.stop_if_true}};
         let rule=self.validate_cf_input(rule,sheet)?;
         let mut check=UserModel::from_bytes(&self.model.to_bytes(),LANG)?;check.update_conditional_formatting(sheet,index as u32,range,rule.clone())?;
-        self.model.update_conditional_formatting(sheet,index as u32,range,rule)?;self.model.evaluate();Ok(())
+        self.model.update_conditional_formatting(sheet,index as u32,range,rule)?;self.auto_evaluate();Ok(())
     }
 
-    pub fn cf_delete(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.delete_conditional_formatting(sheet,index as u32)?;self.model.evaluate();Ok(())}
-    pub fn cf_move_up(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.raise_conditional_formatting_priority(sheet,index as u32)?;self.model.evaluate();Ok(())}
-    pub fn cf_move_down(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.lower_conditional_formatting_priority(sheet,index as u32)?;self.model.evaluate();Ok(())}
+    pub fn cf_delete(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.delete_conditional_formatting(sheet,index as u32)?;self.auto_evaluate();Ok(())}
+    pub fn cf_move_up(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.raise_conditional_formatting_priority(sheet,index as u32)?;self.auto_evaluate();Ok(())}
+    pub fn cf_move_down(&mut self,sheet:u32,index:usize)->Result<(),String> {self.model.lower_conditional_formatting_priority(sheet,index as u32)?;self.auto_evaluate();Ok(())}
 
     /// Delete every CF rule of `sheet` whose range touches the selection.
     pub fn cf_clear(&mut self) -> usize {
@@ -675,7 +757,7 @@ impl Workbook {
             let _ = self.model.delete_conditional_formatting(sheet, *i);
         }
         if !done.is_empty() {
-            self.model.evaluate();
+            self.auto_evaluate();
         }
         done.len()
     }
@@ -703,10 +785,24 @@ pub fn column_name(mut c: i32) -> String {
     String::from_utf8(s).unwrap_or_default()
 }
 
+/// Past the bracket matching the `[` at `i` of a formula: a structured
+/// reference's columns (`[[#This Row],[A1]]`, `'` escaping the next character)
+/// or an external workbook (`[1]`). The end when it never closes.
+pub(crate) fn bracket_end(b: &[u8], mut i: usize) -> usize {
+    let mut depth = 0;
+    while i < b.len() {
+        match b[i] { b'\'' => i += 1, b'[' => depth += 1, b']' => depth -= 1, _ => {} }
+        i += 1;
+        if depth == 0 { break }
+    }
+    i.min(b.len())
+}
+
 /// Shift every relative A1 reference in a `=…` formula by (dr, dc), as a
 /// copy-paste does. `$` anchors pin that axis; a ref moved off the grid
 /// becomes `#REF!`. Strings ("…"), quoted sheet names ('…') and booleans
-/// (`TRUE`/`FALSE`) are left alone.
+/// (`TRUE`/`FALSE`) are left alone, and so are the tables and columns of
+/// structured references (`Table1[A1]`).
 pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
     if !s.starts_with('=') {
         return s.to_string();
@@ -745,6 +841,11 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
             continue;
         }
         match c {
+            b'[' => {
+                let end = bracket_end(b, i);
+                out.extend_from_slice(&b[i..end]);
+                i = end;
+            }
             b'"' => {
                 in_str = true;
                 out.push(c);
@@ -790,7 +891,7 @@ pub fn shift_formula(s: &str, dr: i32, dc: i32) -> String {
                 let txt = &s[i..j];
                 let is_ref = (1..=3).contains(&n_letters)
                     && n_digits >= 1
-                    && b.get(j).is_none_or(|&n| !is_ident(n) && n != b'(')
+                    && b.get(j).is_none_or(|&n| !is_ident(n) && n != b'(' && n != b'[')
                     && !txt.eq_ignore_ascii_case("true")
                     && !txt.eq_ignore_ascii_case("false");
                 if !is_ref {
@@ -885,6 +986,37 @@ mod tests {
         let mut fake = [0u8; 22];
         fake[..4].copy_from_slice(b"PK\x05\x06");
         with_comment(bytes, &fake)
+    }
+
+    #[test]
+    fn format_painter_tiles_styles_and_grows_small_targets() {
+        let mut w = Workbook::new("brush");
+        w.fill(0, &[vec!["a".into(), "b".into()], vec!["1".into(), "2".into()]]).unwrap();
+        w.select((1, 1), (1, 1));
+        w.model.update_range_style(&w.area(), "font.b", "true").unwrap();
+        w.select((1, 2), (1, 2));
+        w.model.update_range_style(&w.area(), "fill.color", "#FFFF00").unwrap();
+        w.select((1, 1), (1, 2));
+        let styles = w.pick_styles();
+        assert_eq!((styles.len(), styles[0].len()), (1, 2));
+        // A single target cell grows to the 1×2 source.
+        w.select((3, 1), (3, 1));
+        w.brush(&styles).unwrap();
+        assert_eq!(w.selection(), (3, 1, 3, 2));
+        assert!(w.model.get_cell_style(0, 3, 1).unwrap().font.b);
+        assert_eq!(w.model.get_cell_style(0, 3, 2).unwrap().fill, w.model.get_cell_style(0, 1, 2).unwrap().fill);
+        assert_ne!(w.model.get_cell_style(0, 3, 2).unwrap().fill, w.model.get_cell_style(0, 3, 1).unwrap().fill);
+        // A larger target tiles; values stay.
+        w.select((5, 1), (6, 4));
+        w.brush(&styles).unwrap();
+        assert!(w.model.get_cell_style(0, 6, 3).unwrap().font.b && !w.model.get_cell_style(0, 6, 4).unwrap().font.b);
+        // A whole column stops at the used part.
+        w.select((1, 3), (1_048_576, 3));
+        w.brush(&[vec![w.model.get_cell_style(0, 1, 1).unwrap()]]).unwrap();
+        assert_eq!(w.selection(), (1, 3, 6, 3));
+        assert_eq!(w.model.get_formatted_cell_value(0, 2, 1).unwrap(), "1");
+        w.model.undo().unwrap();
+        assert!(!w.model.get_cell_style(0, 2, 3).unwrap().font.b);
     }
 
     #[test]
@@ -1218,6 +1350,12 @@ mod tests {
         assert_eq!(shift_formula("=TRUE+A1", 1, 1), "=TRUE+B2");
         assert_eq!(shift_formula("=A1:A1048575", 1, 0), "=A2:A1048576");
         assert_eq!(shift_formula("=A1048576", 1, 0), "=#REF!");
+        // Structured references keep their table and columns, whatever they are called.
+        assert_eq!(shift_formula("=SUM(Table1[A1])+A1", 1, 0), "=SUM(Table1[A1])+A2");
+        assert_eq!(shift_formula("=SUM(T1[[#This Row],[Q1]:[Q4]])*B2+T1[B2]", 1, 1), "=SUM(T1[[#This Row],[Q1]:[Q4]])*C3+T1[B2]");
+        assert_eq!(shift_formula("=T1[a'[b']]+A1+T1[[x'']]+A1+T1[\"]&A1", 1, 0), "=T1[a'[b']]+A2+T1[[x'']]+A2+T1[\"]&A2");
+        assert_eq!(shift_formula("=[1]Sheet1!A1+'[b.xlsx]A1'!A1+[@A1]", 1, 0), "=[1]Sheet1!A2+'[b.xlsx]A1'!A2+[@A1]");
+        assert_eq!(shift_formula("=A1+T1[A1", 1, 0), "=A2+T1[A1");
     }
 
     #[test]

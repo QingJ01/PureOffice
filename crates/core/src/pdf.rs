@@ -488,6 +488,14 @@ pub(crate) mod macos {
             Item::Opacity {alpha,items} => {
                 if !alpha.is_finite() {return;}
                 cx.save();
+                // A group of one clipped run clips outside the layer: Quartz
+                // rounds a clip set inside a transparency layer out to whole
+                // points (a 0.225pt band came out as `0 37 45 1 re`), so the
+                // WordArt reflection's thin fade bands printed far too faint.
+                let items=match items.as_slice() {
+                    [Item::Clip {x,y,w,h,items}]=>{if *w<=0.||*h<=0. {cx.restore();return;}cx.clip_to_rect(CGRect::new(&CGPoint::new(pt(*x,doc),doc.h as f64-pt(*y,doc)-pt(*h,doc)),&CGSize::new(pt(*w,doc),pt(*h,doc))));items}
+                    items=>items,
+                };
                 unsafe {let raw=cx.as_ptr() as core_graphics::sys::CGContextRef;CGContextSetAlpha(raw,alpha.clamp(0.,1.) as f64);CGContextBeginTransparencyLayer(raw,std::ptr::null());}
                 for item in items {draw_item(cx,doc,item);}
                 unsafe {CGContextEndTransparencyLayer(cx.as_ptr() as core_graphics::sys::CGContextRef);}
@@ -660,8 +668,11 @@ mod tests {
     }
 
     fn wordart_scene(art:&crate::model::WordArt,text:&str,colors:&crate::wordart::Colors)->(std::sync::Arc<Vec<u8>>,PdfDoc) {
+        // Vectors in the raster's own font (the system one, as on screen and in a
+        // default document): "Arial" matched it only on macOS, where the system
+        // font has no outlines and Arial stands in; Windows draws Segoe UI.
         let (w,h)=(160.,80.);let png=crate::wordart::render(art,text,w,h,colors).unwrap();
-        let mut items=vec![Item::Rect {x:0.,y:0.,w,h,fill:Some(palette::hex(0xFFFFFF)),stroke:None}];items.extend(wordart_items(art,text,w,h,colors,"Arial",32.).unwrap());
+        let mut items=vec![Item::Rect {x:0.,y:0.,w,h,fill:Some(palette::hex(0xFFFFFF)),stroke:None}];items.extend(wordart_items(art,text,w,h,colors,"",32.).unwrap());
         (png,PdfDoc {w:w*0.75,h:h*0.75,scale:0.75,pages:vec![PagePaint {size:None,items}]})
     }
 
@@ -697,6 +708,18 @@ mod tests {
     }
 
     fn has_pdf_operator(streams:&[Vec<u8>],operator:&[u8])->bool {streams.iter().any(|s|s.split(|b|b.is_ascii_whitespace()).any(|token|token==operator))}
+
+    #[test]
+    fn thin_opacity_bands_keep_their_coverage_in_both_renderers() {
+        // The reflection fade: many sub-pixel clipped groups at the same alpha.
+        let flip=Item::Transform {matrix:[1.,0.,0.,-1.,0.,60.],items:vec![test_art(test_rect_path(10.,10.,40.,40.),crate::wordart::ArtPaint::Fill(crate::wordart::ArtFill::Solid(palette::hex(0))))]};
+        let mut items=vec![Item::Rect {x:0.,y:0.,w:60.,h:60.,fill:Some(palette::hex(0xFFFFFF)),stroke:None}];
+        items.extend((0..134).map(|b|Item::Opacity {alpha:0.35,items:vec![Item::Clip {x:0.,y:10.+b as f32*0.3,w:60.,h:0.3,items:vec![flip.clone()]}]}));
+        let doc=PdfDoc {w:45.,h:45.,scale:0.75,pages:vec![PagePaint {size:None,items}]};
+        let ink=|bytes:Vec<u8>| {let bm=pureoffice_pdf::Pdf::open(bytes).unwrap().render(0,96./72.).unwrap();let i=((30*bm.width+30)*4) as usize;bm.rgba[i]};
+        let (native,portable)=(ink(render(&doc).unwrap()),ink(crate::pdf_portable::render(&doc).unwrap()));
+        assert!(native.abs_diff(portable)<=3&&native<200,"native {native} portable {portable}");
+    }
 
     #[test]
     fn wordart_missing_glyph_keeps_other_content_and_original_search_text() {

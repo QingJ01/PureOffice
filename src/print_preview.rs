@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use crate::fluent;
 use crate::office::OfficeWindow;
+use crate::ui::TitleBarExt;
 
 /// One open print preview: the `PdfView` that draws it and a snapshot of
 /// the bytes for the 打印 button (the view's own copy may differ once page
@@ -55,18 +56,22 @@ pub fn card(view: Entity<crate::pdfview::PdfView>, title: &str, cx: &mut Context
                 .h(px(52.))
                 .w_full()
                 .flex_none()
-                .px(px(12.))
+                // The bar spans the window top: clear the traffic lights and
+                // drag the window like the shell title bar does.
+                .pl(px(crate::office::TRAFFIC_GAP.max(12.)))
+                .pr(px(12.))
+                .title_bar()
                 .flex()
                 .items_center()
                 .gap(px(8.))
                 .bg(fluent::surface())
                 .border_b_1()
                 .border_color(fluent::divider())
-                .child(crate::fd::subtle("pp-close", "arrow_undo", tr("返回", "Back")).on_click(cx.listener(|w, _, window, cx| w.close_print_preview(window, cx))))
+                .child(crate::fd::subtle("pp-close", "arrow_undo", tr("返回", "Back")).debug_selector(|| "pp-close".into()).no_drag().on_click(cx.listener(|w, _, window, cx| w.close_print_preview(window, cx))))
                 .child(div().w(px(1.)).h(px(20.)).bg(fluent::divider()))
                 .child(fluent::icon("print", 18., fluent::text_secondary()))
                 .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(format!("{}  ·  {}", tr("打印预览", "Print preview"), title)))
-                .child(crate::fd::primary("pp-print", tr("打印…", "Print…"), pureoffice_opc::Family::Writer).on_click(cx.listener(|w, _, window, cx| w.print_preview_job(window, cx)))),
+                .child(crate::fd::primary("pp-print", tr("打印…", "Print…"), pureoffice_opc::Family::Writer).no_drag().on_click(cx.listener(|w, _, window, cx| w.print_preview_job(window, cx)))),
         )
         .child(div().flex_1().min_h_0().child(view))
         .into_any_element()
@@ -86,8 +91,8 @@ struct PrintSnapshot(std::path::PathBuf);
 impl PrintSnapshot {
     fn new(bytes:&[u8]) -> std::io::Result<Self> {
         let dir=std::env::temp_dir().join(format!("pureoffice-print-{}",uuid::Uuid::new_v4()));
-        let mut builder=std::fs::DirBuilder::new();
-        #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
+        let builder=std::fs::DirBuilder::new();
+        #[cfg(unix)] let builder={ use std::os::unix::fs::DirBuilderExt; let mut b=builder; b.mode(0o700); b };
         builder.create(&dir)?; let snapshot=Self(dir);
         std::fs::write(snapshot.path(),bytes)?;
         Ok(snapshot)

@@ -296,6 +296,13 @@ impl<'a> UserModel<'a> {
         }
     }
 
+    /// Returns the first visible row and column of the worksheet with index `sheet`,
+    /// whether or not it is the selected one
+    pub fn get_top_left_visible_cell(&self, sheet: u32) -> Result<(i32, i32), String> {
+        let view = self.sheet_view(sheet)?;
+        Ok((view.top_row, view.left_column))
+    }
+
     /// Sets the the selected sheet
     pub fn set_selected_sheet(&mut self, sheet: u32) -> Result<(), String> {
         if self.model.workbook.worksheet(sheet).is_err() {

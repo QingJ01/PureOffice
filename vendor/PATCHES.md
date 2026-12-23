@@ -14,6 +14,61 @@
 
 `src/model.rs` 增加公开的 `Model::evaluate_formula_at`，`src/user_model/common.rs` 增加同名转发：把为锚点单元格书写的英文公式放到另一个单元格的上下文里求值，相对引用随单元格偏移，ROW()/COLUMN() 返回该单元格，不写入任何单元格（复用条件格式已有的 `parse_internal_formula` 与 `evaluate_node_in_context`）。单格区域取其值，多格区域为 #VALUE!，数组取左上角，错误以文本返回。数据验证用它在被验证单元格的上下文里计算自定义公式、界限和文本长度。测试：`src/test/test_evaluate_formula_at.rs`，以及 `crates/sheet/src/data_validation.rs` 的验证测试。
 
+## IronCalc 单表重算
+
+`src/model.rs` 增加公开的 `Model::evaluate_sheet(sheet)`，`src/user_model/common.rs` 增加同名转发：先整体求值，再把其他工作表的 `sheet_data` 换回求值前的副本，只有指定工作表显示新结果。表格「手动计算」模式下的「计算工作表」（Shift+F9）用它。与 Excel 的差别：被计算的工作表引用其他表时用的是这些表的新结果，而不是它们屏幕上未更新的旧值。测试：`src/test/test_evaluate_sheet.rs`，以及 `crates/sheet/src/calcmode.rs` 的手动计算测试。
+
+## IronCalc 记录运行时才知道的引用
+
+`src/model.rs` 增加公开的 `Model::watch_computed_ranges(on)`，`src/user_model/common.rs` 增加同名转发：打开后，求值时记下公式文字里看不出的引用区域，即 INDIRECT、OFFSET 的结果，以及一端由它们算出的 `A1:OFFSET(…)`，连同读它的单元格；每次调用返回上次以来记下的内容。`src/functions/lookup_and_reference/mod.rs` 的 `fn_indirect`、`fn_offset` 和 `src/model.rs` 的 `get_range` 各记一次，条件格式的公式不记。默认关闭，不影响求值结果。`crates/sheet/src/whatif.rs` 用它决定模拟运算表的刷新顺序。测试：`src/test/test_computed_ranges.rs`。
+
+## IronCalc 手动计算保留结果
+
+`src/evaluation.rs` 增加公开的 `Model::evaluate_pending()` 和 `Model::has_pending_formulas()`，`src/user_model/common.rs` 增加同名转发：只计算还没有结果的公式（暂停计算时输入的），它们读取其他公式当前显示的结果；已有结果的公式保持原样，HYPERLINK 公式的链接和条件格式按显示的结果重新得出。上游在暂停期间输入的公式显示 `#ERROR!`，此时导出 xlsx 会直接 panic。
+
+- `Model::from_workbook` 计算条件格式前先把已有结果的公式记为已计算（`keep_results`），上游会顺带重算规则涉及的单元格。
+- `Evaluation` 增加 `paused`，由 `pause_evaluation` / `resume_evaluation` 设置：暂停时，新建、重命名、移动工作表和改定义名称（`src/new_empty.rs` 的 `reset_parsed_structures`）不再整体求值；删除工作表仍整体求值，让引用它的公式显示 `#REF!`。
+- `src/user_model/autofill.rs` 的填充改用 `evaluate_if_not_paused`。
+
+`crates/sheet/src/calcmode.rs` 用它实现「手动计算」：打开文件、撤销和输入公式都保留尚未更新的旧结果。测试：`src/test/user_model/test_evaluate_pending.rs`，以及 `crates/sheet/src/calcmode.rs` 的手动计算测试。
+
+## IronCalc 粘贴文字的大小
+
+`src/user_model/clipboard.rs` 把 `paste_csv_string` 的解析移到 `csv_records`，并公开 `csv_size(csv)`：返回粘贴会写入的行数和列数。受保护的工作表用它在写入前检查整个目标区域（`crates/sheet/src/lib.rs` 的 `Workbook::paste`）。测试：`test_evaluate_pending.rs` 的 `csv_size_is_what_a_paste_writes`，以及 `crates/sheet/src/protection.rs` 的测试。
+
+## IronCalc 表格同步
+
+`src/expressions/parser/mod.rs` 增加 `Parser::set_tables`，`src/model.rs` 增加公开的 `Model::set_tables(tables)`，`src/user_model/common.rs` 增加 `get_tables` 和 `set_tables` 转发：替换 `workbook.tables` 并交给解析器。上游的解析器只在创建时拿一份表格列表，表格「套用表格格式」新建、调整大小、自动扩展、改标题名或删除表后，`Table1[列]` 仍按旧的列表解析（新表直接报错）。`crates/sheet/src/tables.rs` 的 `sync_calc_tables` 在每次表结构变化后调用它。`crates/sheet/src/tables.rs` 的测试是 `structured_references_follow_new_grown_and_removed_tables` 和 `structured_references_survive_structure_edits_copies_and_files`，引擎侧是 `src/test/test_set_tables.rs`。
+
+上游在解析时就把 `Table1[列]` 换成固定区域，丢掉了引用本身，已经输入的公式不随表扩展。现在 `Node::ReferenceKind` 和 `Node::RangeKind` 多一个字段 `table`（新文件 `src/expressions/parser/table_ref.rs`），记下这块区域当初写成的结构化引用：
+
+- 求值仍用区域；公式栏、复制和填充显示 `Table1[列]`。手写的 `$B$2:$B$4` 没有这个标记，永远不跟着表变。
+- 内部存的 R1C1 文本是区域加后缀：`R2C2:R4C2{"Table1[列]"}`，解析器认这个后缀。插入或删除行列使区域移动时，临时文本也带后缀；CF 规则里的公式不带。
+- `Model::set_tables` 按新的表重新解析所有带标记的引用：表扩展、缩小、移动后跟着走，表或列改名后换成新名字（列先按 id 对应，别的列改成同名时不会错指；旧表里没有这一列或 id 有重复时才按名字），工作表副本里的指向副本自己的表；表或列已经没有时去掉标记，留下区域。返回是否有公式变化，由调用方重算。
+- `#This Row` 随单元格变化，而公式是共享存储的，所以不记标记，行为同上游。
+- 导出 xlsx 时写 `Table1[列]`；列名含字母、数字、空格、下划线以外的字符时仍写区域。
+- `Model::get_cell_formula_ranges` 返回把结构化引用换成区域的公式，供追踪引用单元格和 XLS 导出使用。
+
+## IronCalc 删除行列时缩小引用区域
+
+`src/expressions/parser/stringify.rs`：删除的行或列只包含区域的首端或尾端时，这一端移到剩下的第一个或最后一个单元格，与 Excel 一致，例如 `SUM(C2:C4)` 删掉第 4 行后是 `SUM(C2:C3)`；上游写成 `SUM(C2:#REF!)`，公式报错。整块区域都被删除时仍是 `#REF!`。普通区域和结构化引用走同一条路，表格原来单独的处理去掉了。测试：`src/test/test_actions.rs` 的 `test_delete_the_ends_of_a_range`，以及 `crates/sheet/src/tables.rs` 的 `totals_and_sums_follow_when_the_first_or_last_record_goes`；上游 `test_delete_columns` 里注明与 Excel 不符的断言改成了 Excel 的结果。
+
+## IronCalc 构建脚本不再每次重编
+
+`build.rs` 不再调用 git，也不再监视 `.git/HEAD`、`.git/refs`：`INFO("release")` 固定返回引擎自己的版本（`v0.9.1`）。上游用 `git describe` 取版本号，放进本仓库后取到的是 PureOffice 的提交号；它监视的 `.git/HEAD` 在 `vendor/ironcalc_base` 里不存在，cargo 因此认为引擎每次都有改动，每条 cargo 命令都要重编引擎、`ironcalc`、`pureoffice_sheet` 和主程序。测试：`src/test/test_cell_info_n_sheets.rs`。
+
+## IronCalc 条件格式跟随工作表
+
+`src/new_empty.rs` 的 `duplicate_sheet` 和 `rename_sheet_by_index` 同时改写条件格式公式里的工作表名：副本里指向原表自己的引用改为指向副本，重命名后所有工作表的规则都用新名字；指向其他工作表的引用、文字里的表名和没有涉及的公式保持原样。上游只处理单元格公式和定义名称，规则仍指向原表，或在重命名后失效。`src/actions.rs` 增加 `Model::rename_sheet_in_cf`，并把逐项改写规则公式的函数改成接收一个改写函数（`map_cf_rule_formulas`），与插入删除行列共用。测试：`src/new_empty.rs` 的 `test_conditional_formatting_names_the_copied_or_renamed_sheet`，以及 `crates/sheet/src/sheets.rs` 的 `a_copys_rules_read_the_copy`。
+
+## IronCalc 视图位置
+
+`src/user_model/ui.rs` 增加公开的 `UserModel::get_top_left_visible_cell(sheet)`：返回任一工作表视图的首个可见行、列，不必先选中该表。上游只能通过 `get_selected_view` 读当前工作表。保存拆分窗口时用它写出主窗格的滚动位置（`crates/sheet/src/panes.rs`）。测试在 `src/test/user_model/test_view.rs`。
+
+## IronCalc 函数目录
+
+`src/lib.rs` 增加公开的 `function_names(language_id)`：按 IronCalc 函数目录顺序返回所有内建函数在该语言下的名称（复用私有 `Function::into_iter` 与 `to_localized_name`），供表格「插入函数」对话框搜索。只读，不改变解析或求值。测试 `test::test_function_names` 校验名称唯一且包含常用函数。
+
 ## XLS 日期格式与 WEEKNUM 子集
 
 `crates/sheet/src/xls.rs` 不再把 `m/d/yyyy`、`m/d/yy` 折叠到 built-in 14，而以自定义 FORMAT/XF 保留原串；`yyyy-mm-dd` 同样经自定义格式写出。回归审计原始 FORMAT ID 与 XF 引用，并覆盖 XLS 重开及再存 XLSX。此处只记录这些明确格式，不外推为所有格式保真。
@@ -68,6 +123,8 @@ diff -ru $R/calamine-0.38.0/src vendor/calamine/src
 | 22 | `platform/mac/window.rs`、`window.rs` | 窗口释放时退役输入和异步激活回调；回调运行后不再回填已关闭窗口；关闭后忽略排队事件并停止合成拖动计时器；输入／激活错误附带回调上下文 | 避免放映窗口按 Esc／末页点击退出后，迟到的事件再访问已移除窗口（`window not found`） |
 | 23 | `window.rs`、`window/prompts.rs` | 按 GPUI 实际字体与换行布局测量 prompt 详情，并以保守 glyph-width 上界保护缺少真实字体度量的平台；超过窗口预算时使用回退卡片，标题和操作区固定，正文在有界视口内滚动；遮罩在正文完成内部滚动后截断滚轮冒泡，阻断背景鼠标按下及左／右键抬起、点击和快捷键传播，Escape 仍取消 | 长兼容性警告不再把标题、取消和保存操作挤出屏幕 |
 | 24 | `window/prompts.rs` | 短版和可滚动的回退提示共用阻挡鼠标命中背景的全窗遮罩 | 点击提示按钮或遮罩不再误操作表格等背景内容 |
+| 25 | `window.rs`、`elements/div.rs` | 提示请求记下所属元素本帧的 hitbox（`set_tooltip_source`）；`prepaint_tooltip` 先对本帧全部 hitbox 做一次命中测试，所属 hitbox 不再处于悬停（被之后绘制的遮挡层盖住）时，可见性检查按未悬停处理并清掉提示。上游原来只比较鼠标位置和元素的旧边界（源码里的 TODO） | 打开打印预览、全屏放映或模态对话框时，正在显示的功能区提示立即消失，不再留在覆盖层上面 |
+| 26 | `platform/test/window.rs` | 测试窗口的 `start_window_move` 改为空操作（原来 `unimplemented!()`） | GPUI 测试可以点击标题栏拖动区域（模态对话框打开时盖在标题栏上的遮挡层） |
 
 
 ## taffy 0.9.0

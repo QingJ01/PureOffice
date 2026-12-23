@@ -271,6 +271,16 @@ const TIP_BG: u32 = 0x2a2c2f;
 /// Tooltips stay dark in both looks (a step lighter on the dark page).
 fn tip_bg() -> Hsla { if theme::dark() { theme::rgbaf(0x3a, 0x3b, 0x3d, 1.) } else { theme::rgbaf((TIP_BG >> 16) as u8, (TIP_BG >> 8) as u8, TIP_BG as u8, 1.) } }
 
+#[cfg(test)]
+thread_local! { static PAINTED_TIPS: RefCell<Vec<SharedString>> = const { RefCell::new(Vec::new()) }; }
+
+/// Labels of the tooltips painted since the last call (only a tooltip that
+/// is really shown gets painted).
+#[cfg(test)]
+pub(crate) fn take_painted_tips() -> Vec<SharedString> {
+    PAINTED_TIPS.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
 impl Render for Tooltip {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let lines: Vec<SharedString> = self.label.split('\n').map(|l| SharedString::from(l.to_string())).collect();
@@ -287,6 +297,8 @@ impl Render for Tooltip {
             .flex()
             .flex_col()
             .children(lines.iter().map(|l| ui_text(l.clone())));
+        #[cfg(test)]
+        let bubble = { let label = self.label.clone(); bubble.child(canvas(|_, _, _| {}, move |_, _, _, _| PAINTED_TIPS.with(|p| p.borrow_mut().push(label.clone()))).absolute().size_0()) };
         let Some(anchor) = self.anchor else {
             return div().pl(px(8.)).pt(px(10.)).child(bubble).into_any_element();
         };

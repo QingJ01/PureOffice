@@ -946,11 +946,17 @@ impl<'a> Model<'a> {
         };
 
         match parsed_reference {
-            Ok(ParsedReference::CellReference(reference)) => CalcResult::Range {
-                left: reference,
-                right: reference,
-            },
-            Ok(ParsedReference::Range(left, right)) => CalcResult::Range { left, right },
+            Ok(ParsedReference::CellReference(reference)) => {
+                self.note_computed_range(cell, reference, reference);
+                CalcResult::Range {
+                    left: reference,
+                    right: reference,
+                }
+            }
+            Ok(ParsedReference::Range(left, right)) => {
+                self.note_computed_range(cell, left, right);
+                CalcResult::Range { left, right }
+            }
             Err(message) => CalcResult::Error {
                 error: Error::REF,
                 origin: cell,
@@ -1070,6 +1076,7 @@ impl<'a> Model<'a> {
             row: row_end,
             column: column_end,
         };
+        self.note_computed_range(cell, left, right);
         CalcResult::Range { left, right }
     }
 

@@ -16,6 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 static FEISHU: AtomicBool = AtomicBool::new(false);
 static ENGLISH: AtomicBool = AtomicBool::new(true);
 static MOTION_HIGH: AtomicBool = AtomicBool::new(false);
+static SPELL_CHECK: AtomicBool = AtomicBool::new(true);
 static PREFS: RwLock<Option<Preferences>> = RwLock::new(None);
 
 /// The active document theme draws blocks the 飞书 way (else Craft's).
@@ -24,6 +25,16 @@ pub(crate) fn set_base(feishu: bool) { FEISHU.store(feishu, Ordering::Relaxed); 
 pub fn english() -> bool { ENGLISH.load(Ordering::Relaxed) }
 /// 外观 › 动画 is 丰富: folding, the selection and hover animate too (else they answer at once).
 pub fn motion_high() -> bool { MOTION_HIGH.load(Ordering::Relaxed) }
+/// 输入时检查拼写: misspelled words get red squiggles (src/spell).
+pub fn spell_check() -> bool { SPELL_CHECK.load(Ordering::Relaxed) }
+/// Turn 输入时检查拼写 on or off and save it with the other preferences.
+/// Tests only flip the switch: saving re-applies every preference, which
+/// would change the language and theme under tests running alongside.
+pub fn set_spell_check(on: bool) -> anyhow::Result<()> {
+    SPELL_CHECK.store(on, Ordering::Relaxed);
+    if cfg!(test) { return Ok(()) }
+    let mut p = prefs(); p.spell_check = on; save(&p)
+}
 pub fn tr(zh: &'static str, en: &'static str) -> &'static str { if english() { en } else { zh } }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -46,10 +57,12 @@ pub struct Preferences {
     pub seen_version: String,
     /// 动画: "high" animates folding, the selection and hover; empty keeps them instant.
     pub motion: String,
+    /// 输入时检查拼写.
+    pub spell_check: bool,
 }
 
 impl Default for Preferences {
-    fn default() -> Self { Preferences { theme: String::new(), feishu: true, english: false, remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new() } }
+    fn default() -> Self { Preferences { theme: String::new(), feishu: true, english: false, remote_images: true, quick_hotkey: true, auto_update: true, appearance: String::new(), seen_version: String::new(), motion: String::new(), spell_check: true } }
 }
 
 impl Preferences {
@@ -69,6 +82,7 @@ fn apply(p: Preferences) {
     FEISHU.store(p.feishu, Ordering::Relaxed);
     ENGLISH.store(p.english, Ordering::Relaxed);
     MOTION_HIGH.store(p.motion == "high", Ordering::Relaxed);
+    SPELL_CHECK.store(p.spell_check, Ordering::Relaxed);
     // Before the themes are read (startup) the base comes from `feishu`.
     themes::select(&p.theme_id());
     *PREFS.write().unwrap() = Some(p);
@@ -107,6 +121,11 @@ pub fn sync_dark(cx: &App) -> bool {
 
 /// The current preferences (loaded on first use).
 pub fn prefs() -> Preferences {
+    // Tests share these globals: they start from what is in force, never from
+    // the defaults of an empty library, which would switch language and theme
+    // under tests running alongside.
+    #[cfg(test)]
+    { let mut w = PREFS.write().unwrap(); if w.is_none() { *w = Some(in_force()); } }
     if PREFS.read().unwrap().is_none() { load(); }
     PREFS.read().unwrap().clone().unwrap_or_default()
 }
@@ -118,15 +137,20 @@ pub(crate) struct TestPreferencesGuard(Option<Preferences>);
 pub(crate) fn test_preferences_guard() -> TestPreferencesGuard {
     let mut prefs=PREFS.write().unwrap();
     let previous=prefs.clone();
-    if prefs.is_none() {
-        let mut current=Preferences::default();
-        current.feishu=FEISHU.load(Ordering::Relaxed);
-        current.english=ENGLISH.load(Ordering::Relaxed);
-        current.motion=if MOTION_HIGH.load(Ordering::Relaxed) {"high"} else {""}.into();
-        current.appearance=if theme::dark() {"dark"} else {"light"}.into();
-        *prefs=Some(current);
-    }
+    if prefs.is_none() { *prefs=Some(in_force()); }
     TestPreferencesGuard(previous)
+}
+
+/// The preferences the globals currently say.
+#[cfg(test)]
+fn in_force() -> Preferences {
+    let mut current=Preferences::default();
+    current.feishu=FEISHU.load(Ordering::Relaxed);
+    current.english=ENGLISH.load(Ordering::Relaxed);
+    current.motion=if MOTION_HIGH.load(Ordering::Relaxed) {"high"} else {""}.into();
+    current.spell_check=SPELL_CHECK.load(Ordering::Relaxed);
+    current.appearance=if theme::dark() {"dark"} else {"light"}.into();
+    current
 }
 
 #[cfg(test)]
@@ -494,6 +518,7 @@ impl Workspace {
             if p.quick_hotkey { crate::quick_note::register(cx); } else { crate::quick_note::suspend_hotkey(); }
         }
         if p.appearance != old.appearance { apply_appearance(&p.appearance); }
+        if p.spell_check != old.spell_check { cx.refresh_windows(); }
         if p.theme_id() != old.theme_id() || p.english != old.english || sync_dark(cx) {
             refresh_all(self, cx);
         }
@@ -633,6 +658,8 @@ impl Workspace {
                     segmented("lang", &["简体中文", "English"], p.english as usize, |w, i, cx| w.set_pref(|p| p.english = i == 1, cx), cx)).into_any_element(),
                 row(tr("自动下载网络图片", "Download web images"), desc(tr("关闭后不联网，网络图片显示为占位，点击单独加载。", "When off the app stays offline; web images show a placeholder you can click to load.")),
                     switch("pref-remote", p.remote_images).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.remote_images = !p.remote_images, cx)))).into_any_element(),
+                row(tr("输入时检查拼写", "Check spelling as you type"), desc(tr("用红色波浪线标出拼错的英文单词。", "Underlines misspelled English words with a red squiggle.")),
+                    switch("pref-spell", p.spell_check).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.spell_check = !p.spell_check, cx)))).into_any_element(),
                 row(tr("自动检查更新", "Check for updates automatically"), desc(tr("只读取一份版本信息，不发送任何数据；新版本由你决定何时下载安装。", "Reads a version file and sends nothing about you; you decide when to download and install.")),
                     switch("pref-update", p.auto_update).on_click(cx.listener(|w, _, _, cx| w.set_pref(|p| p.auto_update = !p.auto_update, cx)))).into_any_element(),
             ]))

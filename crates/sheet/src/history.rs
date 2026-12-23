@@ -1,8 +1,22 @@
-use crate::{LANG, Workbook, UserModel, charts::ChartObject, data_validation::DataValidation, pagesetup::PageSetup, pivot::Pivot, autofilter::AutoFilter};
+use crate::{LANG, Workbook, UserModel, CellComment, charts::ChartObject, data_validation::DataValidation, pagesetup::PageSetup, pivot::Pivot, autofilter::AutoFilter};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_ACTIONS: usize = 100;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+impl Workbook {
+    /// Runs `f`, several changes that only make sense together: when one of
+    /// them is refused, the ones before it are taken back.
+    pub(crate) fn all_or_nothing<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        let before = WorkbookSnapshot::capture(self);
+        let ((_, r, c), s) = (self.model.get_selected_cell(), self.selection());
+        f(self).or_else(|e| {
+            before.restore(self).map_err(|undo| format!("{e}; rollback failed: {undo}"))?;
+            self.select((r, c), (if r == s.0 { s.2 } else { s.0 }, if c == s.1 { s.3 } else { s.1 }));
+            Err(e)
+        })
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct WorkbookSnapshot {
@@ -14,6 +28,11 @@ pub(crate) struct WorkbookSnapshot {
     print_dirty: HashSet<String>,
     validations: HashMap<String, Vec<DataValidation>>,
     validation_dirty: HashSet<String>,
+    comments: HashMap<String, Vec<CellComment>>,
+    comments_dirty: HashSet<String>,
+    /// Sheets whose notes are read-only; renaming or deleting a sheet changes it.
+    comments_locked: HashSet<String>,
+    x: crate::ext::Ext,
     selected_sheet: u32,
     selected_cell: (i32, i32),
     cost: usize,
@@ -29,11 +48,15 @@ impl WorkbookSnapshot {
         let print_dirty = wb.print_dirty.clone();
         let validations = wb.validations.clone();
         let validation_dirty = wb.validation_dirty.clone();
+        let comments = wb.comments.clone();
+        let comments_dirty = wb.comments_dirty.clone();
+        let comments_locked = wb.comments_locked.clone();
+        let x = wb.x.clone();
         let selected_sheet = wb.model.get_selected_sheet();
         let (_, row, column) = wb.model.get_selected_cell();
-        let metadata_size = format!("{charts:?}{pivots:?}{filters:?}{print:?}{print_dirty:?}{validations:?}{validation_dirty:?}").len();
-        let cost = model.len().saturating_add(metadata_size);
-        Self { model, charts, pivots, filters, print, print_dirty, validations, validation_dirty, selected_sheet, selected_cell: (row, column), cost }
+        let metadata_size = format!("{charts:?}{pivots:?}{filters:?}{print:?}{print_dirty:?}{validations:?}{validation_dirty:?}{comments:?}{comments_locked:?}").len();
+        let cost = model.len().saturating_add(metadata_size).saturating_add(x.cost());
+        Self { model, charts, pivots, filters, print, print_dirty, validations, validation_dirty, comments, comments_dirty, comments_locked, x, selected_sheet, selected_cell: (row, column), cost }
     }
 
     fn same_document(&self, other: &Self) -> bool {
@@ -45,6 +68,10 @@ impl WorkbookSnapshot {
             && self.print_dirty == other.print_dirty
             && self.validations == other.validations
             && self.validation_dirty == other.validation_dirty
+            && self.comments == other.comments
+            && self.comments_dirty == other.comments_dirty
+            && self.comments_locked == other.comments_locked
+            && self.x == other.x
     }
 
     fn refresh_model(&mut self, wb: &Workbook) {
@@ -76,6 +103,11 @@ impl WorkbookSnapshot {
         wb.print_dirty = self.print_dirty.clone();
         wb.validations = self.validations.clone();
         wb.validation_dirty = self.validation_dirty.clone();
+        wb.comments = self.comments.clone();
+        wb.comments_dirty = self.comments_dirty.clone();
+        wb.comments_locked = self.comments_locked.clone();
+        wb.x = self.x.clone();
+        wb.sync_calc();
         Ok(())
     }
 }

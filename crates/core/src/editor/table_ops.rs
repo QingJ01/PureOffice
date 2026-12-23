@@ -350,6 +350,15 @@ impl Core {
         self.edit_cells(|c| c.border = border.clone());
     }
 
+    /// 竖排文字 (`w:textDirection tbRl`) for the selected cells; false when
+    /// nothing changes.
+    pub fn table_set_vertical(&mut self, on: bool) -> bool {
+        let Some((id, _)) = self.cell_range() else { return false };
+        let cells = self.selected_cells();
+        if self.table(id).is_none_or(|t| cells.iter().all(|&(r, c)| t.rows[r][c].vertical == on)) { return false; }
+        self.edit_table(id, |t| cells.iter().for_each(|&(r, c)| t.rows[r][c].vertical = on))
+    }
+
     /// "middle" / "bottom"; top is the default (None).
     pub fn table_set_valign(&mut self, v: Option<&str>) {
         self.edit_cells(|c| c.valign = v.map(str::to_string));
@@ -387,6 +396,29 @@ impl Core {
 
     pub fn table_toggle_header_col(&mut self, table: BlockId) {
         self.edit_table(table, |t| t.header_col = !t.header_col);
+    }
+
+    /// 表格样式: sets, changes or (`None`) clears the table's built-in style,
+    /// with its 标题行 count and 首列 flag. One undo step; false when nothing
+    /// changes.
+    pub fn set_table_look(&mut self, table: BlockId, f: impl FnOnce(&mut Option<crate::model::TableLook>, &mut usize, &mut bool)) -> bool {
+        if self.guard_pending_table_rows(table) { return false; }
+        if self.doc.tracking.enabled { self.reject_track_edit(super::core::TrackEditError::Formatting); return false; }
+        let Some(Block { kind: BlockKind::Table(t), ext: old, .. }) = self.block(table) else { return false };
+        let mut ext = old.as_deref().cloned().unwrap_or_default();
+        let (mut rows, mut col) = (t.header_rows, t.header_col);
+        f(&mut ext.table, &mut rows, &mut col);
+        if ext.table.as_ref().is_some_and(|l| crate::table_style::table_style(&l.style).is_none()) { ext.table = None; }
+        let rows = rows.min(t.rows.len());
+        let new = (ext != Default::default()).then(|| Box::new(ext));
+        if new == *old && (rows, col) == (t.header_rows, t.header_col) { return false; }
+        self.checkpoint(EditKind::Other);
+        self.break_coalescing();
+        if let Some(b) = self.block_mut(table) {
+            b.ext = new;
+            if let BlockKind::Table(t) = &mut b.kind { t.header_rows = rows; t.header_col = col; t.repair(); }
+        }
+        true
     }
 
     /// Moves the selected rows / columns before boundary `to`; they stay

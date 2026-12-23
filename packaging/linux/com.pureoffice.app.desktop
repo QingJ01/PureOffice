@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=PureOffice
+GenericName=Office Suite
+GenericName[zh_CN]=办公套件
+Comment=Documents, spreadsheets, presentations, PDF and Markdown
+Comment[zh_CN]=文字、表格、演示、PDF 和 Markdown
+Exec=pureoffice %F
+Icon=com.pureoffice.app
+Terminal=false
+StartupWMClass=com.pureoffice.app
+Categories=Office;WordProcessor;Spreadsheet;Presentation;
+MimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/msword;application/rtf;application/vnd.oasis.opendocument.text;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.ms-excel;application/vnd.oasis.opendocument.spreadsheet;text/csv;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/vnd.ms-powerpoint;application/pdf;text/markdown;

@@ -106,6 +106,10 @@ pub struct TextField {
     pub hide_caret: bool,
     /// A password field: drawn as dots, never copied or cut.
     pub mask: bool,
+    /// Red squiggles under misspelled words while 输入时检查拼写 is on (the
+    /// word at the caret aside), for text this accepts (a cell editor turns
+    /// formulas away): cell editors and text boxes, not dialogs. None: off.
+    pub spell: Option<fn(&str) -> bool>,
     selecting: bool,
     /// Typing hides the mouse pointer until it moves (see the editor's).
     pointer_hidden: bool,
@@ -149,6 +153,7 @@ impl TextField {
             history_events: false,
             hide_caret: false,
             mask: false,
+            spell: None,
             selecting: false,
             pointer_hidden: false,
         }
@@ -427,6 +432,15 @@ impl TextField {
         self.cache.borrow().get(&self.id).map(|l| l.index_for(p)).unwrap_or(0).min(self.text.len())
     }
 
+    /// The text index nearest window point `p` (last frame's layout): where
+    /// a right-click looks for a misspelled word.
+    pub fn offset_at(&self, p: Point<Pixels>) -> usize { self.index_for(p) }
+
+    /// Put `s` in place of `range`, as typing would (the caret goes after it).
+    pub fn replace_range(&mut self, range: Range<usize>, s: &str, cx: &mut Context<Self>) {
+        if range.start <= range.end && self.text.get(range.clone()).is_some() { self.replace(range, s, cx) }
+    }
+
     fn on_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
         let i = self.index_for(ev.position);
@@ -620,6 +634,13 @@ impl Render for TextField {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let pointer_hidden = self.pointer_hidden;
+        let squiggles = (self.spell.is_some_and(|check| check(&self.text)) && !self.mask && crate::spell::enabled()).then(|| {
+            let (text, cache, id, caret) = (self.text.clone(), self.cache.clone(), self.id, focused.then(|| self.cursor()));
+            crate::spell::layer(1., move |_, _, _| {
+                let ranges = crate::spell::without_caret(&crate::spell::misspelled(&text), caret);
+                cache.borrow().get(&id).map(|l| crate::spell::layout_squiggles(l, &ranges)).unwrap_or_default()
+            })
+        });
         let content = if self.scroll_y {
             div().id(("text-field-content", self.id.0)).debug_selector(|| "text-field-scroll-content".into()).child(el).into_any_element()
         } else {
@@ -668,6 +689,7 @@ impl Render for TextField {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_up))
             .text_color(self.color)
             .child(content)
+            .children(squiggles)
             .child(
                 canvas(
                     |_, _, _| (),

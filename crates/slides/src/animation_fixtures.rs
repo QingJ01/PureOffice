@@ -38,6 +38,8 @@ fn fixture()->Package {
     p
 }
 fn open(p:&Package)->Presentation {Presentation::open(&p.write()).unwrap()}
+/// The fixture with slide 1's timing replaced.
+fn fixture_with(timing_xml:&str)->Package {let mut p=fixture();let part="ppt/slides/slide1.xml";let xml=p.text(part).unwrap().replace(&timing(),timing_xml);p.put(part,xml,None);p}
 fn timing_part(p:&Package,part:&str)->String {let src=p.text(part).unwrap();let root=xml::parse(&src).unwrap();root.el("timing").map(|e|src[e.span.0..e.span.1].to_string()).unwrap_or_default()}
 
 #[test]
@@ -61,6 +63,55 @@ fn every_supported_effect_direction_and_trigger_roundtrips() {
         for trigger in [Trigger::Click,Trigger::WithPrevious,Trigger::AfterPrevious] {let mut a=Animation::new(2,effect,exit);a.direction=dir;a.trigger=trigger;a.duration_ms=if effects.len()%2==0 {125}else{0};a.delay_ms=23;effects.push(a);}
     }}}
     let s=&mut p.slides[0];s.animations.replace(effects.clone(),&s.shapes).unwrap();let mut q=Presentation::open(&p.save().unwrap()).unwrap();assert!(q.slides[0].animations.editable(),"{:?}",q.slides[0].animations.warnings);assert_eq!(q.slides[0].animations.effects,effects);assert_eq!(Presentation::open(&q.save().unwrap()).unwrap().slides[0].animations.effects,effects);
+}
+
+#[test]
+fn emphasis_effects_and_motion_paths_roundtrip() {
+    let mut p=open(&fixture());let mut effects=vec![];
+    for effect in [Effect::Pulse,Effect::Grow,Effect::Spin,Effect::Transparency,Effect::Color] {for trigger in [Trigger::Click,Trigger::AfterPrevious] {let mut a=Animation::new(2,effect,false);a.trigger=trigger;effects.push(a);}}
+    effects[3].amount=0.5;effects[5].amount = -180.;effects[7].amount=0.25;effects[9].color=0x00B050;
+    for i in 0..animation::motion_presets().len() {effects.push(Animation::motion(3,i));}
+    let mut custom=Animation::new(3,Effect::Path,false);custom.path=vec![(0.,0.),(0.1,-0.05),(0.125,0.3)];custom.accel=50_000;custom.decel=50_000;custom.duration_ms=1500;effects.push(custom);
+    let s=&mut p.slides[0];s.animations.replace(effects.clone(),&s.shapes).unwrap();
+    let mut q=Presentation::open(&p.save().unwrap()).unwrap();
+    assert!(q.slides[0].animations.editable(),"{:?}",q.slides[0].animations.warnings);assert_eq!(q.slides[0].animations.effects,effects);
+    let xml=q.pkg.text(&q.slides[0].part).unwrap();
+    for needle in [r#"presetID="26" presetClass="emph""#,r#"<p:animRot by="-10800000">"#,r#"<p:by x="50000" y="50000"/>"#,r#"prLst="opacity: 0.25""#,r#"val="00B050""#,r#"path="M 0 0 L 0 0.25 E""#,r#"path="M 0 0 C 0 0.2 0.25 0.2 0.25 0 E""#,r#"accel="50000" decel="50000""#] {assert!(xml.contains(needle),"{needle}");}
+    assert_eq!(Presentation::open(&q.save().unwrap()).unwrap().slides[0].animations.effects,effects);
+}
+
+#[test]
+fn powerpoint_style_paths_with_easing_and_rotation_centre_stay_editable() {
+    let body=format!(r#"{HEAD}<p:par><p:cTn id="3" fill="hold"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="5" presetID="42" presetClass="path" presetSubtype="0" accel="50000" decel="50000" fill="hold" nodeType="clickEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:animMotion origin="layout" path="M -4.58333E-6 -4.07407E-6 L -4.58333E-6 0.24722 E" pathEditMode="relative" rAng="0" ptsTypes="AA"><p:cBhvr><p:cTn id="6" dur="2000" fill="hold"/><p:tgtEl><p:spTgt spid="2"/></p:tgtEl><p:attrNameLst><p:attrName>ppt_x</p:attrName><p:attrName>ppt_y</p:attrName></p:attrNameLst></p:cBhvr><p:rCtr x="0" y="12361"/></p:animMotion></p:childTnLst></p:cTn></p:par><p:par><p:cTn id="7" presetID="6" presetClass="emph" presetSubtype="0" fill="hold" nodeType="withEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:animScale><p:cBhvr><p:cTn id="8" dur="2000" fill="hold"/><p:tgtEl><p:spTgt spid="2"/></p:tgtEl></p:cBhvr><p:by x="150000" y="150000"/></p:animScale></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>{TAIL}"#);
+    let p=open(&fixture_with(&body));let a=&p.slides[0].animations;
+    assert!(a.editable(),"{:?}",a.warnings);
+    assert_eq!((a.effects[0].effect,a.effects[0].preset,a.effects[0].accel,a.effects[0].duration_ms),(Effect::Path,42,50_000,2000));
+    assert!((a.effects[0].path[1].1-0.24722).abs()<1e-6);assert_eq!((a.effects[1].effect,a.effects[1].amount),(Effect::Grow,1.5));
+    // Eased: slower than linear at the start, at the end of the path when done.
+    let early=a.frame(2,1,200);assert!(early.my>0.&&early.my<0.24722*0.1,"{}",early.my);
+    let done=a.frame(2,1,2000);assert!((done.my-0.24722).abs()<1e-4&&(done.scale-1.5).abs()<1e-4&&done.visible);
+}
+
+#[test]
+fn emphasis_plays_and_holds_while_the_shape_stays_visible() {
+    let shapes=[Shape::new(2,"Target","rect",(0,0,10,10))];let mut set=Animations::default();
+    let mut grow=Animation::new(2,Effect::Grow,false);grow.duration_ms=1000;
+    let mut spin=Animation::new(2,Effect::Spin,false);spin.duration_ms=1000;spin.amount=90.;
+    let mut fade=Animation::new(2,Effect::Transparency,false);fade.duration_ms=1000;
+    let mut color=Animation::new(2,Effect::Color,false);color.duration_ms=1000;color.color=0x123456;color.trigger=Trigger::WithPrevious;
+    let mut pulse=Animation::new(2,Effect::Pulse,false);pulse.amount=1.2;
+    let path=Animation::motion(2,3);
+    let mut out=Animation::new(2,Effect::Fade,true);out.duration_ms=1000;
+    set.replace(vec![grow,spin,fade,color,pulse,path,out],&shapes).unwrap();
+    let f=set.frame(2,0,0);assert!(f.visible&&f.scale==1.&&f.rot==0.,"visible before its emphasis");
+    assert!((set.frame(2,1,500).scale-1.25).abs()<1e-4);
+    let f=set.frame(2,2,500);assert!((f.scale-1.5).abs()<1e-4&&(f.rot-45.).abs()<1e-3,"grow holds while spin plays");
+    let f=set.frame(2,3,500);assert!((f.opacity-0.75).abs()<1e-4&&f.tint.is_some_and(|(c,p)|c==0x123456&&(p-0.5).abs()<1e-4));
+    let f=set.frame(2,4,250);assert!((f.scale-1.5*1.2).abs()<1e-3,"pulse peaks halfway");assert!((set.frame(2,4,500).scale-1.5).abs()<1e-3,"and comes back");
+    let f=set.frame(2,5,2000);assert!((f.mx-0.25).abs()<1e-4&&f.my==0.);
+    assert!(set.frame(2,6,500).visible&&!set.frame(2,6,1000).visible&&!set.final_visible(2));
+    let mut bad=Animation::motion(2,0);bad.path.truncate(1);assert!(set.replace(vec![bad],&shapes).is_err());
+    let mut bad=Animation::new(2,Effect::Spin,false);bad.exit=true;assert!(set.replace(vec![bad],&shapes).is_err());
 }
 
 struct RecoveryTemp(std::path::PathBuf);

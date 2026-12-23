@@ -357,7 +357,7 @@ impl DocView for MdView {
 
     fn status_items(&self, cx: &App) -> Vec<SharedString> {
         let doc = &self.editor.read(cx).core.doc;
-        let words: usize = doc.blocks.iter().map(|b| crate::docinfo::word_count(&b.text.text)).sum();
+        let words = crate::docinfo::blocks_word_count(&doc.blocks);
         let mut v: Vec<SharedString> = self.note.iter().cloned().collect();
         v.push(crate::localized_format!("字数: {}", "Words: {}", words).into());
         v
@@ -486,8 +486,8 @@ fn ribbon() -> Ribbon<MdView> {
         group("段落", "Paragraph", "text_paragraph", vec![
             Ctl::Big(C::new("md-p", "正文", "Text", "text_paragraph", |v, w, cx| v.slash(SlashKind::Text, w, cx))),
             Ctl::Big(C::new("md-h1", "标题 1", "Heading 1", "text_header_1", |v, w, cx| v.slash(SlashKind::Heading(1), w, cx))),
-            Ctl::Big(C::new("md-h2", "标题 2", "Heading 2", "text_header_1", |v, w, cx| v.slash(SlashKind::Heading(2), w, cx))),
-            Ctl::Big(C::new("md-h3", "标题 3", "Heading 3", "text_header_1", |v, w, cx| v.slash(SlashKind::Heading(3), w, cx))),
+            Ctl::Big(C::new("md-h2", "标题 2", "Heading 2", "text_header_2", |v, w, cx| v.slash(SlashKind::Heading(2), w, cx))),
+            Ctl::Big(C::new("md-h3", "标题 3", "Heading 3", "text_header_3", |v, w, cx| v.slash(SlashKind::Heading(3), w, cx))),
             Ctl::Col(vec![
                 Ctl::Small(C::new("md-ul", "无序列表", "Bullets", "text_bullet_list_ltr", |v, w, cx| v.slash(SlashKind::Bullet, w, cx))),
                 Ctl::Small(C::new("md-ol", "有序列表", "Numbering", "text_number_list_ltr", |v, w, cx| v.slash(SlashKind::Ordered, w, cx))),
@@ -587,7 +587,9 @@ mod tests {
         blocks.push(crate::model::Block::text("Edited after recovery"));
         let doc=crate::model::Document {blocks,..Default::default()};
         let html=crate::markdown::export_html_document(&doc,"Recovery",Some(&source_path));
-        let expected=format!("file://{}",image_path.to_string_lossy().replace(' ',"%20"));
+        // file:///C:/… on Windows, file:///… elsewhere.
+        let url_path=image_path.to_string_lossy().replace('\\',"/").replace(' ',"%20");
+        let expected=if url_path.as_bytes().get(1)==Some(&b':') {format!("file:///{url_path}")} else {format!("file://{url_path}")};
         assert!(html.contains(&format!("src=\"{expected}\"")),"{html}");
         assert!(!html.contains("%2520"),"{html}");
         assert!(html.contains("Edited after recovery"),"{html}");

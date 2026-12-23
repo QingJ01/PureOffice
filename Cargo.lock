@@ -4997,6 +4997,7 @@ dependencies = [
  "base64",
  "core-foundation 0.10.0",
  "core-graphics 0.24.0",
+ "core-video",
  "dirs 7.0.0",
  "gpui",
  "html5ever",
@@ -5011,6 +5012,7 @@ dependencies = [
  "pureoffice_pdf",
  "pureoffice_sheet",
  "pureoffice_slides",
+ "pureoffice_spell",
  "quick-xml 0.37.5",
  "raw-window-handle",
  "regex",
@@ -5020,6 +5022,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "unicode-segmentation",
+ "usvg",
  "uuid",
  "webview2-com",
  "windows 0.61.3",
@@ -5116,6 +5119,14 @@ dependencies = [
  "quick-xml 0.37.5",
  "serde_json",
  "tiny-skia",
+]
+
+[[package]]
+name = "pureoffice_spell"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "unicode-segmentation",
 ]
 
 [[package]]

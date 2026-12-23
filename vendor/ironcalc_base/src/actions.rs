@@ -1,9 +1,11 @@
-use crate::cf_types::{CfRule, Cfvo};
+use crate::cf_types::{CfRule, Cfvo, ConditionalFormatting};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::cut_paste::cf_sqref_anchor;
 use crate::expressions::parser::stringify::{
-    to_localized_string, to_string_displaced, DisplaceData,
+    rename_sheet_in_node, to_english_string, to_localized_string, to_string_displaced,
+    DisplaceData,
 };
+use crate::expressions::parser::table_ref::drop_table_refs;
 use crate::expressions::parser::Parser as ExprParser;
 use crate::expressions::types::CellReferenceRC;
 use crate::expressions::utils;
@@ -239,7 +241,9 @@ fn displace_cf_formula_str(
     let trimmed = formula.trim();
     let has_eq = trimmed.starts_with('=');
     let body = if has_eq { &trimmed[1..] } else { trimmed };
-    let node = parser.parse(body, context);
+    // pureoffice: these stay plain ranges, as Excel has no others here.
+    let mut node = parser.parse(body, context);
+    drop_table_refs(&mut node);
     let displaced = to_string_displaced(
         &node,
         context,
@@ -254,25 +258,21 @@ fn displace_cf_formula_str(
     }
 }
 
-fn displace_cfvo(
-    parser: &mut ExprParser<'_>,
+fn map_cfvo(
     cfvo: Cfvo,
-    context: &CellReferenceRC,
-    data: &DisplaceData,
+    map: &mut dyn FnMut(&str) -> String,
 ) -> Cfvo {
     if let Cfvo::Formula(f) = cfvo {
-        Cfvo::Formula(displace_cf_formula_str(parser, &f, context, data))
+        Cfvo::Formula(map(&f))
     } else {
         cfvo
     }
 }
 
-/// Displaces all formula fields inside a `CfRule`.
-fn displace_cf_rule_formulas(
-    parser: &mut ExprParser<'_>,
+/// Rewrites all formula fields inside a `CfRule` with `map`.
+fn map_cf_rule_formulas(
     rule: CfRule,
-    context: &CellReferenceRC,
-    data: &DisplaceData,
+    map: &mut dyn FnMut(&str) -> String,
 ) -> CfRule {
     match rule {
         CfRule::Formula {
@@ -280,7 +280,7 @@ fn displace_cf_rule_formulas(
             dxf_id,
             stop_if_true,
         } => CfRule::Formula {
-            formula: displace_cf_formula_str(parser, &formula, context, data),
+            formula: map(&formula),
             dxf_id,
             stop_if_true,
         },
@@ -292,8 +292,8 @@ fn displace_cf_rule_formulas(
             stop_if_true,
         } => CfRule::CellIs {
             operator,
-            formula: displace_cf_formula_str(parser, &formula, context, data),
-            formula2: formula2.map(|f| displace_cf_formula_str(parser, &f, context, data)),
+            formula: map(&formula),
+            formula2: formula2.map(|f| map(&f)),
             dxf_id,
             stop_if_true,
         },
@@ -301,7 +301,7 @@ fn displace_cf_rule_formulas(
             thresholds: thresholds
                 .into_iter()
                 .map(|mut t| {
-                    t.cfvo = displace_cfvo(parser, t.cfvo, context, data);
+                    t.cfvo = map_cfvo(t.cfvo, map);
                     t
                 })
                 .collect(),
@@ -314,8 +314,8 @@ fn displace_cf_rule_formulas(
             is_gradient,
             show_value,
         } => CfRule::DataBar {
-            min: min.map(|c| displace_cfvo(parser, c, context, data)),
-            max: max.map(|c| displace_cfvo(parser, c, context, data)),
+            min: min.map(|c| map_cfvo(c, map)),
+            max: max.map(|c| map_cfvo(c, map)),
             positive_color,
             negative_color,
             is_gradient,
@@ -328,7 +328,7 @@ fn displace_cf_rule_formulas(
             thresholds: thresholds
                 .into_iter()
                 .map(|mut t| {
-                    t.cfvo = displace_cfvo(parser, t.cfvo, context, data);
+                    t.cfvo = map_cfvo(t.cfvo, map);
                     t
                 })
                 .collect(),
@@ -344,7 +344,7 @@ fn displace_cf_rule_formulas(
             color,
             thresholds: thresholds
                 .into_iter()
-                .map(|(cfvo, strict)| (displace_cfvo(parser, cfvo, context, data), strict))
+                .map(|(cfvo, strict)| (map_cfvo(cfvo, map), strict))
                 .collect(),
             show_value,
         },
@@ -437,13 +437,49 @@ impl<'a> Model<'a> {
                 row: anchor_row,
                 column: anchor_col,
             };
-            let new_rule =
-                displace_cf_rule_formulas(&mut self.parser, rule, &context, displace_data);
+            let new_rule = map_cf_rule_formulas(rule, &mut |formula| {
+                displace_cf_formula_str(&mut self.parser, formula, &context, displace_data)
+            });
             self.workbook.worksheets[sheet as usize].conditional_formatting[idx].range = new_range;
             self.workbook.worksheets[sheet as usize].conditional_formatting[idx].cf_rule = new_rule;
         }
         self.parser.set_locale(locale);
         self.parser.set_language(language);
+    }
+
+    /// pureoffice: `rules`, read as rules of the sheet called `host`, name the
+    /// sheet at `sheet_index` by `new_name`: a renamed sheet's new name, or the
+    /// copy of a sheet for the copy's own rules. Others stay as written.
+    pub(crate) fn rename_sheet_in_cf(
+        &mut self,
+        rules: &mut [ConditionalFormatting],
+        host: &str,
+        sheet_index: u32,
+        new_name: &str,
+    ) {
+        let context = CellReferenceRC {
+            sheet: host.to_string(),
+            row: 1,
+            column: 1,
+        };
+        for cf in rules {
+            cf.cf_rule = map_cf_rule_formulas(cf.cf_rule.clone(), &mut |formula| {
+                let trimmed = formula.trim();
+                let body = trimmed.strip_prefix('=').unwrap_or(trimmed);
+                let mut node = self.parse_internal_formula(body, &context);
+                drop_table_refs(&mut node);
+                let before = to_english_string(&node, &context);
+                rename_sheet_in_node(&mut node, sheet_index, new_name);
+                let after = to_english_string(&node, &context);
+                if before == after {
+                    formula.to_string()
+                } else if trimmed.starts_with('=') {
+                    format!("={after}")
+                } else {
+                    after
+                }
+            });
+        }
     }
 
     /// Retrieves the column indices for a specific row in a given sheet, sorted in ascending or descending order.

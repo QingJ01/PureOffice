@@ -172,6 +172,7 @@ impl Writer<'_> {
             },
             // 文本框: Markdown has no box — the body quotes as a note.
             BlockKind::TextBox(_) => indent(&text, "> "),
+            BlockKind::Chart(c) => format!("<!-- 图表: {} -->", c.chart.title.replace("--", "—")),
             BlockKind::Table(t) => {let break_markup=self.break_markup.clone();let html_document=self.html_document_paths;table(t, &mut |f| self.file_link(f),&break_markup,html_document)},
             BlockKind::Grid | BlockKind::Column { .. } => self.blocks(&b.children),
             // An add-on block: Markdown has nothing for it.
@@ -507,7 +508,8 @@ mod tests {
     fn file_url_path_preserves_unix_filenames_and_directory_slashes() {
         use std::os::unix::ffi::{OsStrExt,OsStringExt};
         let mut root_name=format!("pureoffice-file-url-{}",uuid::Uuid::new_v4()).into_bytes();
-        root_name.push(0xff);
+        // A non-UTF-8 byte where the file system takes one (APFS only stores UTF-8 names).
+        if !cfg!(target_os = "macos") { root_name.push(0xff); }
         let root=std::env::temp_dir().join(std::ffi::OsString::from_vec(root_name));
         std::fs::create_dir_all(&root).unwrap();
         for (name,encoded) in [("a:","a%3A"),("b|","b%7C")] {

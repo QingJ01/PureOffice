@@ -86,6 +86,10 @@ pub fn read(w: &mut Workbook, bytes: &[u8], kind: FileKind) -> Result<(), Error>
             if let crate::Source::Legacy {filters_lost:f,conditional_lost:c}=&mut w.source {*f=filters_lost;*c=conditional_lost;}
         }
     }
+    // Hidden sheets (BOUNDSHEET hsState); one sheet always stays visible.
+    let hidden:Vec<u32>=book.sheets_metadata().iter().enumerate().filter(|(_,s)|s.visible!=calamine::SheetVisible::Visible).map(|(i,_)|i as u32).collect();
+    if hidden.len()<names.len() {for i in hidden {let _=w.model.hide_sheet(i);}}
+    if let Some(&first)=w.visible_sheets().first() {let _=w.model.set_selected_sheet(first);}
     w.model.evaluate();
     if xls_date1904 {crate::date_system::shift_dates(w);w.date1904_converted=true;}
     Ok(())

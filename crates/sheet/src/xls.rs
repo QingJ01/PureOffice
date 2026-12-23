@@ -475,6 +475,7 @@ fn xf_record(key: XfKey, style: bool, palette: &Palette) -> Result<Vec<u8>, crat
 pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
     let m = &w.model;
     let names = w.sheet_names();
+    let first_visible = w.visible_sheets().first().copied().unwrap_or(0) as u16;
     let defined=crate::xls_names::plan(w);let name_indexes=defined.indexes();
     if defined.invalid {return Err(crate::Error::Corrupt("Invalid XLS defined name".into()));}
     let workbook = &m.get_model().workbook;
@@ -519,8 +520,9 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
             for c in 1..=used_cols {
                 let v = m.get_model().get_cell_value_by_index(sheet, r, c).unwrap_or(CellValue::None);
                 let style_index = m.get_model().get_cell_style_index(sheet, r, c).unwrap_or(0);
-                let content = m.get_cell_content(sheet, r, c).unwrap_or_default();
-                if matches!(v, CellValue::None) && style_index == 0 && !content.starts_with('=') {
+                let content = w.content_in_ranges(sheet, r, c);
+                let formula = w.has_formula(sheet, r, c);
+                if matches!(v, CellValue::None) && style_index == 0 && !formula {
                     continue;
                 }
                 let style = if merges.iter().any(|g|g.intersects(r,c,1,1)) {
@@ -544,7 +546,7 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
                 head.extend_from_slice(&rw.to_le_bytes());
                 head.extend_from_slice(&col.to_le_bytes());
                 head.extend_from_slice(&xf.to_le_bytes());
-                if let Some(rgce) = content.starts_with('=').then(|| crate::xls_formula::compile_with_names(&content,&names,&name_indexes,si)).flatten() {
+                if let Some(rgce) = formula.then(|| crate::xls_formula::compile_with_names(&content,&names,&name_indexes,si)).flatten() {
                     has_weeknum|=crate::xls_formula::uses_weeknum(&content);
                     // FORMULA: cached result, fAlwaysCalc | fCalcOnLoad, then the tokens.
                     let mut f = head;
@@ -642,7 +644,7 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
         if fr > 0 || fc > 0 {
             grbit |= 0x0008 | 0x0100;
         }
-        if si == 0 {
+        if si as u16 == first_visible {
             grbit |= 0x0200 | 0x0400;
         }
         let mut w2 = vec![];
@@ -689,7 +691,12 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
     for ty in [0x0019u16, 0x0012, 0x0013, 0x01AF, 0x01BC, 0x0040, 0x008D] {
         rec(&mut g, ty, &[0, 0]);
     }
-    rec(&mut g, 0x003D, &[0x68, 0x01, 0x0E, 0x01, 0x5C, 0x3A, 0xBE, 0x23, 0x38, 0, 0, 0, 0, 0, 0x01, 0, 0x58, 0x02]);
+    // WINDOW1: the active / first shown tab must be a visible sheet.
+    let mut window1 = vec![0x68, 0x01, 0x0E, 0x01, 0x5C, 0x3A, 0xBE, 0x23, 0x38, 0];
+    window1.extend_from_slice(&first_visible.to_le_bytes());
+    window1.extend_from_slice(&first_visible.to_le_bytes());
+    window1.extend_from_slice(&[0x01, 0, 0x58, 0x02]);
+    rec(&mut g, 0x003D, &window1);
     rec(&mut g, 0x0022, &[0, 0]);
     rec(&mut g, 0x000E, &[1, 0]);
     rec(&mut g, 0x01B7, &[0, 0]);
@@ -735,9 +742,11 @@ pub fn export(w: &Workbook) -> Result<Vec<u8>, crate::Error> {
     // BOUNDSHEET offsets are filled in once the globals' length is known.
     let bs_at: Vec<usize> = names
         .iter()
-        .map(|n| {
+        .enumerate()
+        .map(|(i, n)| {
             let at = g.len() + 4;
-            let mut v = vec![0, 0, 0, 0, 0, 0];
+            // hsState: 1 = hidden (very hidden is kept as hidden).
+            let mut v = vec![0, 0, 0, 0, u8::from(!w.sheet_visible(i as u32)), 0];
             v.extend_from_slice(&ustr8(n));
             rec(&mut g, 0x0085, &v);
             at

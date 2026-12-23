@@ -16,7 +16,7 @@
 ## 代码
 
 - **不跑 rustfmt。** 代码是刻意的紧凑风格，新代码照周围代码的风格写，注释密度也一样。
-- **引擎 crate 都不依赖 GPUI**：`crates/opc`（OPC 包、格式识别、CFB 读取）、`crates/core`（文字与 Markdown、doc/rtf/odt、PDF 导出）、`crates/sheet`（表格，IronCalc）、`crates/slides`（演示，pptx/ppt）、`crates/pdf`（PDF 渲染，hayro）。格式读写改动必须带往返测试。
+- **引擎 crate 都不依赖 GPUI**：`crates/opc`（OPC 包、格式识别、CFB 读取）、`crates/core`（文字与 Markdown、doc/rtf/odt、PDF 导出）、`crates/sheet`（表格，IronCalc）、`crates/slides`（演示，pptx/ppt）、`crates/pdf`（PDF 渲染，hayro）、`crates/spell`（拼写检查，见 docs/spell.md）。格式读写改动必须带往返测试。
 - **文档引擎在 `crates/core`（`pureoffice_core`），不依赖 GPUI。** 模型、格式、编辑内核、文档库、导入和 Markdown 导出放这里，只能引用 core 里的模块；界面代码放根 crate。见 docs/ARCHITECTURE.md。
 - **改文档结构只经过 `editor::Core`。** 顺序是：`checkpoint` → Core 方法 → `Editor::changed()`。新增结构性操作时，同时在 `fuzz_tests.rs` 的 `step` 里加一种随机操作。
 - 能有子级的只有 `BlockKind::nests()` 的 block 和容器（引用、高亮块、分栏、列）。代码块里没有样式和行内对象。

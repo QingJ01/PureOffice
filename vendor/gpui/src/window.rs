@@ -650,6 +650,9 @@ pub(crate) struct TooltipBounds {
 pub(crate) struct TooltipRequest {
     id: TooltipId,
     tooltip: AnyTooltip,
+    // pureoffice: the hitbox of the element that owns the tooltip this frame
+    // (`set_tooltip_source`), so `prepaint_tooltip` can tell when it is covered.
+    source: Option<HitboxId>,
 }
 
 pub(crate) struct DeferredDraw {
@@ -846,6 +849,8 @@ pub struct Window {
     next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
+    // pureoffice: set by `prepaint_tooltip` around a tooltip's visibility check.
+    pub(crate) tooltip_source_covered: bool,
     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
@@ -1232,6 +1237,7 @@ impl Window {
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
+            tooltip_source_covered: false,
             dirty_views: FxHashSet::default(),
             focus_listeners: SubscriberSet::new(),
             focus_lost_listeners: SubscriberSet::new(),
@@ -2111,6 +2117,10 @@ impl Window {
     }
 
     fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> {
+        // pureoffice: this frame's hitboxes are all in by now. A tooltip whose owner is no longer
+        // hovered by them (a full-window overlay or a modal veil was painted over it) hides at
+        // once, instead of staying until the mouse leaves the owner's old bounds.
+        let hit_test = self.next_frame.hit_test(self.mouse_position);
         // Use indexing instead of iteration to avoid borrowing self for the duration of the loop.
         for tooltip_request_index in (0..self.next_frame.tooltip_requests.len()).rev() {
             let Some(Some(tooltip_request)) = self
@@ -2160,8 +2170,13 @@ impl Window {
             // It's possible for an element to have an active tooltip while not being painted (e.g.
             // via the `visible_on_hover` method). Since mouse listeners are not active in this
             // case, instead update the tooltip's visibility here.
+            // pureoffice: tell the check whether the owner's hitbox lost the hover (see above).
+            self.tooltip_source_covered = tooltip_request.source.is_some_and(|source| {
+                !hit_test.ids.iter().take(hit_test.hover_hitbox_count).any(|id| *id == source)
+            });
             let is_visible =
                 (tooltip_request.tooltip.check_visible_and_update)(tooltip_bounds, self, cx);
+            self.tooltip_source_covered = false;
             if !is_visible {
                 continue;
             }
@@ -2400,8 +2415,16 @@ impl Window {
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
         self.next_frame
             .tooltip_requests
-            .push(Some(TooltipRequest { id, tooltip }));
+            .push(Some(TooltipRequest { id, tooltip, source: None }));
         id
+    }
+
+    // pureoffice: ties a tooltip request of this frame to the hitbox of the element that owns
+    // it; `prepaint_tooltip` hides the tooltip when that hitbox is covered.
+    pub(crate) fn set_tooltip_source(&mut self, id: TooltipId, source: HitboxId) {
+        if let Some(request) = self.next_frame.tooltip_requests.iter_mut().rev().flatten().find(|request| request.id == id) {
+            request.source = Some(source);
+        }
     }
 
     /// Invoke the given function with the given content mask after intersecting it

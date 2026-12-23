@@ -19,8 +19,10 @@
 #![allow(dead_code)]
 
 mod find;
+mod form;
 mod forms;
 mod panels;
+mod symbols;
 mod widgets;
 
 use crate::input::{TextField, TextFieldEvent};
@@ -31,10 +33,13 @@ use std::collections::HashMap;
 
 #[allow(unused_imports)] // the API WriterView wires up (nothing imports it yet)
 pub use find::{FindBar, FindEvent};
+pub use form::{FormSpec, FormValues, Row};
 #[allow(unused_imports)]
 pub use forms::*;
 #[allow(unused_imports)]
 pub use panels::*;
+#[allow(unused_imports)]
+pub use symbols::*;
 use widgets::render_host;
 
 actions!(writer_dialog, [DialogConfirm, DialogCancel, DialogTab, DialogShiftTab]);
@@ -88,6 +93,10 @@ pub enum DialogResult {
     /// caller-supplied list).
     FromTemplate { id: SharedString },
     TrackingAuthor(String),
+    /// 插入 › 符号: the text to insert at the caret.
+    InsertSymbol(String),
+    /// A declared form (`Dialogs::open_form`): values keyed by row.
+    Form(FormValues),
 }
 
 /// Event the [`Dialogs`] host emits.
@@ -122,6 +131,8 @@ pub enum Dialog {
     About(AboutInfo),
     FromTemplate(TemplateDialog),
     TrackingAuthor,
+    Symbol(SymbolDialog),
+    Form(form::FormDialog),
 }
 
 impl Dialog {
@@ -144,6 +155,8 @@ impl Dialog {
             About(_) => DialogKind::About,
             FromTemplate(_) => DialogKind::FromTemplate,
             TrackingAuthor => DialogKind::TrackingAuthor,
+            Symbol(_) => DialogKind::Symbol,
+            Form(_) => DialogKind::Form,
         }
     }
 
@@ -159,6 +172,8 @@ impl Dialog {
             Caption(d) => Some(&mut d.error),
             HeaderFooter(d) => Some(&mut d.error),
             TocLevel(d) => Some(&mut d.error),
+            Symbol(d) => Some(&mut d.error),
+            Form(d) => Some(&mut d.error),
             TableSize | TableGrid | WordCount(_) | About(_) | FromTemplate(_) | TrackingAuthor => None,
         }
     }
@@ -184,6 +199,8 @@ pub enum DialogKind {
     About,
     FromTemplate,
     TrackingAuthor,
+    Symbol,
+    Form,
 }
 
 impl DialogKind {
@@ -206,6 +223,8 @@ impl DialogKind {
             About => "dlg-about",
             FromTemplate => "dlg-fromtemplate",
             TrackingAuthor => "dlg-track-author",
+            Symbol => "dlg-symbol",
+            Form => "dlg-form",
         }
     }
 
@@ -223,7 +242,7 @@ impl DialogKind {
             DialogKind::Caption => &[Caption],
             DialogKind::TrackingAuthor => &[TrackAuthor],
             DialogKind::HeaderFooter => &[HeaderText, FooterText],
-            DialogKind::TableGrid | DialogKind::WordCount | DialogKind::TocLevel | DialogKind::About | DialogKind::FromTemplate => &[],
+            DialogKind::TableGrid | DialogKind::WordCount | DialogKind::TocLevel | DialogKind::About | DialogKind::FromTemplate | DialogKind::Symbol | DialogKind::Form => &[],
         }
     }
 }
@@ -254,6 +273,8 @@ pub struct Dialogs {
     pub family: pureoffice_opc::Family,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
+    /// The open form's field subscriptions (replaced on every `open_form`).
+    form_subs: Vec<Subscription>,
 }
 
 impl EventEmitter<DialogEvent> for Dialogs {}
@@ -293,7 +314,7 @@ impl Dialogs {
             }));
             fields.insert(slot, f);
         }
-        Dialogs { active: None, fields, grid_anchor: point(px(0.), px(0.)), grid_hover: (1, 1), family: pureoffice_opc::Family::Writer, focus, _subs: subs }
+        Dialogs { active: None, fields, grid_anchor: point(px(0.), px(0.)), grid_hover: (1, 1), family: pureoffice_opc::Family::Writer, focus, _subs: subs, form_subs: vec![] }
     }
 
     /// The field entity for a slot.
@@ -362,6 +383,7 @@ impl Dialogs {
     /// feature-map §7).
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.active.clone() else { return };
+        if let Dialog::Form(_) = dialog { return self.confirm_form(None, window, cx); }
         match dialog.validate(self, window, cx) {
             Ok(result) => {
                 self.active = None;
@@ -480,35 +502,25 @@ impl Dialogs {
 
     /// 字数统计 helper: counts over a DocxXML block tree (children and
     /// table cells included). `pages` comes from `layout::Pages::len()`
-    /// since pagination decides the printed page count.
+    /// since pagination decides the printed page count. 字数 is the status
+    /// bar's `blocks_word_count`; paragraph ends are not characters.
     pub fn count(doc_blocks: &[Block], pages: usize) -> WordCounts {
-        let mut text = String::new();
-        let mut paras = 0usize;
-        fn walk(blocks: &[Block], text: &mut String, paras: &mut usize) {
+        fn walk(blocks: &[Block], c: &mut WordCounts) {
             for b in blocks {
-                *paras += 1;
-                if !text.is_empty() && !b.text.text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&b.text.text);
-                walk(&b.children, text, paras);
+                c.paragraphs += 1;
+                c.chars_no_space += crate::docinfo::char_count(&b.text.text);
+                c.chars += b.text.text.chars().filter(|ch| !matches!(ch, '\u{fffc}' | '\n')).count();
+                walk(&b.children, c);
                 if let BlockKind::Table(t) = &b.kind {
-                    for row in &t.rows {
-                        for cell in row {
-                            walk(&cell.blocks, text, paras);
-                        }
+                    for cell in t.rows.iter().flatten() {
+                        walk(&cell.blocks, c);
                     }
                 }
             }
         }
-        walk(doc_blocks, &mut text, &mut paras);
-        WordCounts {
-            pages,
-            words: crate::docinfo::word_count(&text),
-            chars_no_space: crate::docinfo::char_count(&text),
-            chars: text.chars().filter(|c| *c != '\u{fffc}').count(),
-            paragraphs: paras,
-        }
+        let mut c = WordCounts { pages, words: crate::docinfo::blocks_word_count(doc_blocks), ..Default::default() };
+        walk(doc_blocks, &mut c);
+        c
     }
 
     /// 超链接 (7.8). `selected_text` seeds 显示文字.
@@ -555,6 +567,11 @@ impl Dialogs {
     /// 插入目录级别 (引用→目录). `levels` = current TOC depth (1-3).
     pub fn open_toc_level(&mut self, levels: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.open(Dialog::TocLevel(TocLevelDialog { levels: levels.clamp(1, 3), ..Default::default() }), window, cx);
+    }
+
+    /// 插入 › 符号.
+    pub fn open_symbol_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Dialog::Symbol(SymbolDialog::default()), window, cx);
     }
 
     /// 关于 PureOffice (1.3): the version card.
@@ -719,6 +736,7 @@ impl Dialog {
             }
             Paragraph(s) => {
                 let c = &s.current;
+                d.field(FieldSlot::ParaLine).update(cx, |f, cx| f.set_placeholder(if s.rule() == LineRule::Multiple { "倍" } else { "磅" }, cx));
                 let mut put = |slot: FieldSlot, v: Option<f32>| d.set_text(slot, v.map(cm).unwrap_or_default(), cx);
                 put(FieldSlot::ParaLeft, c.indent_left_chars);
                 put(FieldSlot::ParaRight, c.indent_right_chars);
@@ -826,13 +844,16 @@ impl Dialog {
                 DialogResult::PageSetup { setup, custom_paper_mm: custom }
             }
             FontStyle(s) => {
-                let mut out = s.current.clone();
+                // The fields open with the caret's values; one still showing
+                // its seed is left alone so OK never rewrites a mixed selection.
+                let seed = &s.current;
+                let mut out = FontStyleResult::default();
                 let font = d.text(FieldSlot::FontName, cx);
-                if !font.is_empty() {
+                if !font.is_empty() && seed.font.as_deref() != Some(font.as_str()) {
                     out.font = Some(font);
                 }
                 let size_s = d.text(FieldSlot::FontSize, cx);
-                if !size_s.is_empty() {
+                if !size_s.is_empty() && seed.size_pt.map(format_cm).as_deref() != Some(size_s.as_str()) {
                     let v: f32 = size_s.parse().map_err(|_| crate::settings::tr("字号或颜色无效", "Invalid size or colour"))?;
                     if !(1.0..=400.).contains(&v) {
                         return Err(crate::settings::tr("字号或颜色无效", "Invalid size or colour"));
@@ -840,36 +861,50 @@ impl Dialog {
                     out.size_pt = Some(v);
                 }
                 let color = d.text(FieldSlot::FontColor, cx);
-                if !color.is_empty() {
+                if !color.is_empty() && seed.color.as_deref() != Some(color.as_str()) {
                     if parse_hex(&color).is_none() {
                         return Err(crate::settings::tr("字号或颜色无效", "Invalid size or colour"));
                     }
                     out.color = Some(normalize_hex(&color));
                 }
-                out.bold = s.bold.or(out.bold);
-                out.italic = s.italic.or(out.italic);
-                out.underline = s.underline.or(out.underline);
-                out.strike = s.strike.or(out.strike);
-                out.superscript = s.superscript.or(out.superscript);
-                out.subscript = s.subscript.or(out.subscript);
+                // Only the chips the user clicked.
+                (out.bold, out.italic, out.underline, out.strike, out.superscript, out.subscript) = (s.bold, s.italic, s.underline, s.strike, s.superscript, s.subscript);
                 DialogResult::FontStyle(out)
             }
             Paragraph(p) => {
-                let num = |slot: FieldSlot| -> Result<Option<f32>, &'static str> {
+                // A field still showing its seeded value is left alone, so
+                // OK never rewrites what the user did not touch.
+                let num = |slot: FieldSlot, seeded: Option<f32>| -> Result<Option<f32>, &'static str> {
                     let s = d.text(slot, cx);
-                    if s.is_empty() {
+                    if s.is_empty() || seeded.is_some_and(|v| s == format_cm(v)) {
                         return Ok(None);
                     }
                     s.parse::<f32>().map(Some).map_err(|_| crate::settings::tr("请输入有效数值", "Enter a number"))
                 };
-                let mut out = p.current.clone();
-                out.indent_left_chars = num(FieldSlot::ParaLeft)?;
-                out.indent_right_chars = num(FieldSlot::ParaRight)?;
-                out.first_line_chars = num(FieldSlot::ParaFirst)?;
-                out.space_before_pt = num(FieldSlot::ParaBefore)?;
-                out.space_after_pt = num(FieldSlot::ParaAfter)?;
-                out.line_spacing = num(FieldSlot::ParaLine)?;
-                out.align = p.align.or(out.align);
+                let c = &p.current;
+                let rule = p.rule();
+                let mut out = ParaResult {
+                    align: p.align,
+                    indent_left_chars: num(FieldSlot::ParaLeft, c.indent_left_chars)?,
+                    indent_right_chars: num(FieldSlot::ParaRight, c.indent_right_chars)?,
+                    first_line_chars: num(FieldSlot::ParaFirst, c.first_line_chars)?,
+                    space_before_pt: num(FieldSlot::ParaBefore, c.space_before_pt)?,
+                    space_after_pt: num(FieldSlot::ParaAfter, c.space_after_pt)?,
+                    line_spacing: num(FieldSlot::ParaLine, if p.rule.is_some_and(|r| Some(r) != c.line_rule) { None } else { c.line_spacing })?,
+                    line_rule: None,
+                };
+                if p.rule.is_some_and(|r| Some(r) != c.line_rule.or(Some(LineRule::Multiple))) && out.line_spacing.is_none() {
+                    return Err(crate::settings::tr("请输入行距", "Enter the line spacing"));
+                }
+                if let Some(v) = out.line_spacing {
+                    if rule != LineRule::Multiple && !(0.5..=1584.).contains(&v) {
+                        return Err(crate::settings::tr("行距应在 0.5～1584 磅之间", "Line spacing must be 0.5-1584 pt"));
+                    }
+                    if rule == LineRule::Multiple && !(0.0..=132.).contains(&v) {
+                        return Err(crate::settings::tr("请输入有效数值", "Enter a number"));
+                    }
+                    out.line_rule = Some(rule);
+                }
                 DialogResult::Paragraph(out)
             }
             TableSize => {
@@ -920,6 +955,8 @@ impl Dialog {
                 DialogResult::HeaderFooter(out)
             }
             TocLevel(t) => DialogResult::InsertToc { levels: t.levels },
+            Symbol(s) => s.result()?,
+            Form(f) => f.result(None, cx)?,
             TableGrid | WordCount(_) | About(_) | FromTemplate(_) => {
                 // Never reached through a field: grid/template clicks emit
                 // directly, read-only cards only close.
@@ -993,6 +1030,69 @@ mod tests {
     }
 
     #[gpui::test]
+    fn paragraph_dialog_leaves_seeded_fields_and_maps_line_rules(cx: &mut gpui::TestAppContext) {
+        use super::{Dialog, DialogResult, FieldSlot, LineRule, ParaResult, ParagraphDialog};
+        let current = ParaResult { indent_left_chars: Some(30. / 14.), line_spacing: Some(24.), line_rule: Some(LineRule::Exact), align: Some("left"), ..Default::default() };
+        let (dialogs, test_ctx) = cx.add_window_view(super::Dialogs::new);
+        let result = |test_ctx: &mut gpui::VisualTestContext| test_ctx.update(|window, app| {
+            let d = dialogs.read(app);
+            d.active.as_ref().unwrap().validate(d, window, app).map(|r| match r { DialogResult::Paragraph(p) => p, _ => unreachable!() })
+        });
+        test_ctx.update(|window, app| dialogs.update(app, |d, cx| d.open(Dialog::Paragraph(ParagraphDialog { current: current.clone(), ..Default::default() }), window, cx)));
+        let untouched = result(test_ctx).unwrap();
+        assert!(untouched.indent_left_chars.is_none() && untouched.line_spacing.is_none() && untouched.line_rule.is_none() && untouched.align.is_none());
+        test_ctx.update(|_, app| dialogs.update(app, |d, cx| {
+            if let Some(Dialog::Paragraph(p)) = d.active.as_mut() { p.rule = Some(LineRule::AtLeast); }
+            d.set_text(FieldSlot::ParaLine, "18", cx);
+        }));
+        let at_least = result(test_ctx).unwrap();
+        assert_eq!((at_least.line_rule, at_least.line_spacing), (Some(LineRule::AtLeast), Some(18.)));
+        test_ctx.update(|_, app| dialogs.update(app, |d, cx| d.set_text(FieldSlot::ParaLine, "0.1", cx)));
+        assert!(result(test_ctx).is_err());
+        test_ctx.update(|_, app| dialogs.update(app, |d, cx| d.set_text(FieldSlot::ParaLine, "", cx)));
+        assert!(result(test_ctx).is_err(), "a changed rule needs a value");
+        test_ctx.update(|_, app| dialogs.update(app, |d, cx| {
+            if let Some(Dialog::Paragraph(p)) = d.active.as_mut() { p.rule = Some(LineRule::Multiple); }
+            d.set_text(FieldSlot::ParaLine, "1.5", cx);
+        }));
+        let multiple = result(test_ctx).unwrap();
+        assert_eq!((multiple.line_rule, multiple.line_spacing), (Some(LineRule::Multiple), Some(1.5)));
+    }
+
+    #[gpui::test]
+    fn font_dialog_shows_the_caret_values_and_applies_only_edits(cx: &mut gpui::TestAppContext) {
+        use super::{Dialog, DialogResult, FieldSlot, FontStyleDialog, FontStyleResult};
+        let current = FontStyleResult { font: Some("Arial".into()), size_pt: Some(10.5), bold: Some(true), italic: Some(false), ..Default::default() };
+        let (dialogs, test_ctx) = cx.add_window_view(super::Dialogs::new);
+        let result = |test_ctx: &mut gpui::VisualTestContext| test_ctx.update(|window, app| {
+            let d = dialogs.read(app);
+            d.active.as_ref().unwrap().validate(d, window, app).map(|r| match r { DialogResult::FontStyle(f) => f, _ => unreachable!() })
+        });
+        test_ctx.update(|window, app| dialogs.update(app, |d, cx| d.open(Dialog::FontStyle(FontStyleDialog { current: current.clone(), ..Default::default() }), window, cx)));
+        let shown = test_ctx.update(|_, app| (dialogs.read(app).text(FieldSlot::FontName, app), dialogs.read(app).text(FieldSlot::FontSize, app)));
+        assert_eq!(shown, ("Arial".to_string(), "10.5".to_string()));
+        let untouched = result(test_ctx).unwrap();
+        assert!(untouched.font.is_none() && untouched.size_pt.is_none() && untouched.bold.is_none() && untouched.italic.is_none(), "OK on a mixed selection rewrites nothing");
+        test_ctx.update(|_, app| dialogs.update(app, |d, cx| {
+            d.set_text(FieldSlot::FontSize, "14", cx);
+            if let Some(Dialog::FontStyle(s)) = d.active.as_mut() { s.italic = Some(true); }
+        }));
+        let edited = result(test_ctx).unwrap();
+        assert_eq!((edited.font, edited.size_pt, edited.bold, edited.italic), (None, Some(14.), None, Some(true)));
+    }
+
+    #[gpui::test]
+    fn symbol_dialog_needs_a_pick(cx: &mut gpui::TestAppContext) {
+        use super::{Dialog, DialogResult};
+        let (dialogs, test_ctx) = cx.add_window_view(super::Dialogs::new);
+        test_ctx.update(|window, app| dialogs.update(app, |d, cx| d.open_symbol_dialog(window, cx)));
+        let validate = |test_ctx: &mut gpui::VisualTestContext| test_ctx.update(|window, app| { let d = dialogs.read(app); d.active.as_ref().unwrap().validate(d, window, app) });
+        assert!(validate(test_ctx).is_err());
+        test_ctx.update(|_, app| dialogs.update(app, |d, _| if let Some(Dialog::Symbol(s)) = d.active.as_mut() { s.picked = Some('※'); }));
+        assert!(matches!(validate(test_ctx), Ok(DialogResult::InsertSymbol(s)) if s == "※"));
+    }
+
+    #[gpui::test]
     fn shortened_header_footer_dialog_text_keeps_unicode_multiline_images_in_undoable_model(cx: &mut gpui::TestAppContext) {
         let old_text="这是一个很长的页眉🙂\n末尾文字".to_string();
         let mut setup=PageSetup::default();
@@ -1023,5 +1123,32 @@ mod tests {
         assert!(saved.iter().all(|image|image.offset<=core.page_state().setup().header.text.len()&&core.page_state().setup().header.text.is_char_boundary(image.offset)));
         assert!(core.undo());
         assert_eq!(core.page_state().setup().header.images,old_images);
+    }
+
+    /// 字数 in the status bar and in 字数统计 are one rule: CJK characters
+    /// one each, Latin words as words, paragraph ends ending words, nested
+    /// blocks and table cells included (the status bar used to join top-level
+    /// paragraphs without a break and skip quotes and tables).
+    #[gpui::test]
+    fn status_bar_word_count_matches_word_count_dialog(cx: &mut gpui::TestAppContext) {
+        use crate::model::{Block, BlockKind, Document, RichText, Table, TableCell};
+        use crate::office::DocView;
+        let mut quote = Block::new(BlockKind::Quote, RichText::plain("引用 quoted text"));
+        quote.children.push(Block::text("child 子段"));
+        let cell = TableCell { blocks: vec![Block::text("单元格 cell")], ..TableCell::empty() };
+        let table = Table { col_widths: vec![100.], col_aligns: vec![], header_rows: 0, header_col: false, row_revisions: vec![None], column_revisions: vec![None], column_grid: None, rows: vec![vec![cell]] };
+        let blocks = vec![Block::text("你好，世界！hello"), Block::text("world 2025"), quote, Block::new(BlockKind::Table(table), RichText::default())];
+        let counts = super::Dialogs::count(&blocks, 1);
+        // 你好，世界！ 6 + hello, world 2025, 引用 2 + quoted text, child + 子段 2, 单元格 3 + cell.
+        assert_eq!(counts.words, 6 + 1 + 2 + 2 + 2 + 1 + 2 + 3 + 1);
+        assert_eq!(counts.chars_no_space, "你好，世界！helloworld2025引用quotedtextchild子段单元格cell".chars().count());
+        assert_eq!(counts.chars, counts.chars_no_space + 5);
+        let view = cx.add_window(|window, cx| super::super::WriterView::build(Document { blocks, ..Default::default() }, None, Default::default(), window, cx));
+        view.update(cx, |view, _, cx| {
+            assert_eq!(view.document_word_count(), counts.words);
+            assert_eq!(view.word_count(cx), counts.words);
+            assert!(super::super::render::status_text(view).contains(&format!("字数: {}", counts.words)));
+            assert_eq!(super::Dialogs::count(&view.core.doc.blocks, 1).words, counts.words);
+        }).unwrap();
     }
 }

@@ -563,8 +563,46 @@ pub fn verify_integrity(container: &[u8], password: &str) -> Result<bool, Crypto
     decrypt_streams(&info,&package,password,None).map(|_|true)
 }
 
+/// 保护工作表 / 保护工作簿 / 限制编辑 passwords (`sheetProtection`,
+/// `workbookProtection`, `w:documentProtection`): base64 hash and salt of
+/// SHA-512 over salt + UTF-16LE password, then `spin` rounds with the
+/// iterator appended (not prepended, as encryption does).
+pub fn protection_hash(password: &str, spin: u32) -> (String, String) {
+    let salt = random(16);
+    let e = &base64::engine::general_purpose::STANDARD;
+    (e.encode(protection_spun(Hash::Sha512, &salt, password, spin)), e.encode(&salt))
+}
+
+/// Whether `password` matches a stored protection hash (`algorithm` as the
+/// file names it: SHA-512, SHA-384, SHA-256 or SHA-1).
+pub fn protection_verify(password: &str, algorithm: &str, hash: &str, salt: &str, spin: u32) -> bool {
+    let hash_kind = match algorithm.to_ascii_uppercase().replace('-', "").as_str() { "SHA512" => Hash::Sha512, "SHA384" => Hash::Sha384, "SHA256" => Hash::Sha256, "SHA1" => Hash::Sha1, _ => return false };
+    let (Ok(want), Ok(salt)) = (b64(hash), b64(salt)) else { return false };
+    spin <= MAX_SPIN_COUNT && password.len() <= 4096 && constant_time_eq(&protection_spun(hash_kind, &salt, password, spin), &want)
+}
+
+fn protection_spun(hash: Hash, salt: &[u8], password: &str, spin: u32) -> Vec<u8> {
+    let mut h = hash.digest(&[salt, &utf16(password)]);
+    for i in 0..spin { h = hash.digest(&[&h, &i.to_le_bytes()]); }
+    h
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn protection_hashes_verify_with_iterator_after_the_hash() {
+        let (hash, salt) = super::protection_hash("密码 pw", 1000);
+        assert!(super::protection_verify("密码 pw", "SHA-512", &hash, &salt, 1000));
+        assert!(!super::protection_verify("密码 px", "SHA-512", &hash, &salt, 1000));
+        assert!(!super::protection_verify("密码 pw", "SHA-512", &hash, &salt, 999));
+        assert!(!super::protection_verify("密码 pw", "MD5", &hash, &salt, 1000));
+        // Iterator appended: H1 = SHA-512(H0 ‖ 0u32).
+        use sha2::Digest;
+        let salt_bytes = super::b64(&salt).unwrap();
+        let h0 = sha2::Sha512::digest([salt_bytes.as_slice(), &super::utf16("a")].concat());
+        let h1 = sha2::Sha512::digest([h0.as_slice(), &0u32.to_le_bytes()].concat());
+        assert_eq!(super::protection_spun(super::Hash::Sha512, &salt_bytes, "a", 1), h1.to_vec());
+    }
     use super::*;
     use std::io::{Read, Write};
 
