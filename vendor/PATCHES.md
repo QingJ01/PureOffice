@@ -53,6 +53,10 @@
 
 `src/expressions/parser/stringify.rs`：删除的行或列只包含区域的首端或尾端时，这一端移到剩下的第一个或最后一个单元格，与 Excel 一致，例如 `SUM(C2:C4)` 删掉第 4 行后是 `SUM(C2:C3)`；上游写成 `SUM(C2:#REF!)`，公式报错。整块区域都被删除时仍是 `#REF!`。普通区域和结构化引用走同一条路，表格原来单独的处理去掉了。测试：`src/test/test_actions.rs` 的 `test_delete_the_ends_of_a_range`，以及 `crates/sheet/src/tables.rs` 的 `totals_and_sums_follow_when_the_first_or_last_record_goes`；上游 `test_delete_columns` 里注明与 Excel 不符的断言改成了 Excel 的结果。
 
+## IronCalc 构建脚本不再每次重编
+
+`build.rs` 不再调用 git，也不再监视 `.git/HEAD`、`.git/refs`：`INFO("release")` 固定返回引擎自己的版本（`v0.9.1`）。上游用 `git describe` 取版本号，放进本仓库后取到的是 PureOffice 的提交号；它监视的 `.git/HEAD` 在 `vendor/ironcalc_base` 里不存在，cargo 因此认为引擎每次都有改动，每条 cargo 命令都要重编引擎、`ironcalc`、`pureoffice_sheet` 和主程序。测试：`src/test/test_cell_info_n_sheets.rs`。
+
 ## IronCalc 条件格式跟随工作表
 
 `src/new_empty.rs` 的 `duplicate_sheet` 和 `rename_sheet_by_index` 同时改写条件格式公式里的工作表名：副本里指向原表自己的引用改为指向副本，重命名后所有工作表的规则都用新名字；指向其他工作表的引用、文字里的表名和没有涉及的公式保持原样。上游只处理单元格公式和定义名称，规则仍指向原表，或在重命名后失效。`src/actions.rs` 增加 `Model::rename_sheet_in_cf`，并把逐项改写规则公式的函数改成接收一个改写函数（`map_cf_rule_formulas`），与插入删除行列共用。测试：`src/new_empty.rs` 的 `test_conditional_formatting_names_the_copied_or_renamed_sheet`，以及 `crates/sheet/src/sheets.rs` 的 `a_copys_rules_read_the_copy`。

@@ -81,3 +81,14 @@ fn cell_filename() {
 
     assert_eq!(model._get_text("A1"), *"[Expenses.xlsx]2026");
 }
+
+#[test]
+fn info_release_is_the_engine_version() {
+    let mut model = new_empty_model();
+    model._set("A1", "=INFO(\"release\")");
+    model.evaluate();
+    assert_eq!(
+        model._get_text("A1"),
+        concat!("v", env!("CARGO_PKG_VERSION"))
+    );
+}

@@ -12,7 +12,9 @@ def cargo(*args, env=None):
 # Tests keep their document library in a temporary folder, never the user's.
 test_env = {**os.environ, "PURE_OFFICE_HOME": tempfile.mkdtemp(prefix="pureoffice-test-")}
 cargo("test", "--release", "--workspace", "--locked", env=test_env)
-cargo("test", "--release", "--locked", "-p", "pureoffice_core", "library_round_trips", "--", "--ignored",
+# The whole workspace again, not `-p pureoffice_core`: another package selection
+# has other dependency features and compiles most of them a second time.
+cargo("test", "--release", "--workspace", "--locked", "library_round_trips", "--", "--ignored",
       env={**test_env, "FDL_ROUNDTRIP_DIR": str(Path("guides/library/docs").resolve())})
 source = Path("guides/assets")
 bundled = Path("guides/library/assets/guides")
