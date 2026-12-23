@@ -92,6 +92,7 @@ pub(super) fn tool(error:&str)->SharedString {let (zh,en)=tool_labels(error);cra
 /// already are.
 pub(super) fn engine(error:&str)->SharedString {
     let e=error.to_ascii_lowercase();
+    if error==pureoffice_sheet::tables::MERGED {return crate::fd::bi(error).into();}
     if ["merged cell","array formula","locked cells"].iter().any(|k|e.contains(k)) {tool(error)} else {error.to_string().into()}
 }
 /// A 模拟运算表 that couldn't follow an edit.
@@ -135,6 +136,7 @@ mod tests {
         // The engine's own words too; ours stay.
         assert_eq!(super::engine("Cannot edit a cell that is part of a merged cell"),super::tool(pureoffice_sheet::tools::MERGED));
         assert_eq!(super::engine("Cannot clear the range because it contains array formulas"),super::tool(pureoffice_sheet::tools::ARRAY));
+        assert_eq!(super::engine(pureoffice_sheet::tables::MERGED),super::SharedString::from(crate::fd::bi(pureoffice_sheet::tables::MERGED)));
         assert_eq!(super::engine("表不能与其他表重叠 / Tables can't overlap").as_ref(),"表不能与其他表重叠 / Tables can't overlap");
     }
 

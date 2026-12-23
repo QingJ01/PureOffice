@@ -24,8 +24,9 @@ pub struct SortKey {
 /// How 分列 splits a cell.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Split {
-    /// Any of `chars` separates fields; `merge` treats a run as one; text in
-    /// `"…"` keeps its delimiters (and `""` is a quote).
+    /// Any of `chars` separates fields; `merge` treats a run as one; a field
+    /// in `"…"` keeps its delimiters (and `""` is a quote). A quote further
+    /// into a field is text like any other (5" board).
     Delimited { chars: Vec<char>, merge: bool },
     /// Break before these character positions (ascending, > 0).
     Fixed(Vec<usize>),
@@ -38,17 +39,16 @@ pub fn split_text(text: &str, split: &Split) -> Vec<String> {
             let mut out = vec![];
             let mut field = String::new();
             let (mut quoted, mut it) = (false, text.chars().peekable());
-            let mut last_delim = false;
+            let mut starts = true;
             while let Some(c) = it.next() {
-                if c == '"' {
+                let first = std::mem::replace(&mut starts, false);
+                if c == '"' && (quoted || first) {
                     if quoted && it.peek() == Some(&'"') { field.push('"'); it.next(); } else { quoted = !quoted; }
-                    last_delim = false;
                 } else if !quoted && chars.contains(&c) {
-                    if !(*merge && last_delim) { out.push(std::mem::take(&mut field)); }
-                    last_delim = true;
+                    if !(*merge && first && !out.is_empty()) { out.push(std::mem::take(&mut field)); }
+                    starts = true;
                 } else {
                     field.push(c);
-                    last_delim = false;
                 }
             }
             out.push(field);
@@ -548,6 +548,12 @@ mod tests {
         assert_eq!(d("a,b,,c", false), vec!["a", "b", "", "c"]);
         assert_eq!(d("a,  b", true), vec!["a", "b"]);
         assert_eq!(d("\"x, y\",\"q\"\"t\"", false), vec!["x, y", "q\"t"]);
+        // Only a quote that begins a field encloses it.
+        let c = |s: &str, merge| split_text(s, &Split::Delimited { chars: vec![','], merge });
+        assert_eq!(c("5\" board,red", false), vec!["5\" board", "red"]);
+        assert_eq!(c("a\"\"b,6\",\"7\" x,y\"", false), vec!["a\"\"b", "6\"", "7 x", "y\""]);
+        assert_eq!(c("\"5\"\" board, long\",,\"\",\"\"\"\"", false), vec!["5\" board, long", "", "", "\""]);
+        assert_eq!(c(",,\"a,b\",,,2\",3", true), vec!["", "a,b", "2\"", "3"]);
         assert_eq!(split_text("2024年06月", &Split::Fixed(vec![4, 5, 7])), vec!["2024", "年", "06", "月"]);
         assert_eq!(split_text("ab", &Split::Fixed(vec![4])), vec!["ab", ""]);
     }

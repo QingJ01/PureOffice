@@ -77,6 +77,21 @@ pub fn spec_for(style: &RunStyle, zoom: f32) -> TextSpec {
     }
 }
 
+/// A run of 删除线 (or a tracked deletion): its bytes and the line's colour.
+pub(super) type Strike = (std::ops::Range<usize>, Hsla);
+
+/// The runs of `rt`, and the strikes `build_runs` leaves to its caller.
+pub(super) fn build_line(rt: &RichText, spec: &TextSpec, marked: Option<&std::ops::Range<usize>>) -> (Vec<TextRun>, Vec<Strike>) {
+    let runs = build_runs(rt, spec, marked, None);
+    let (mut strikes, mut at) = (vec![], 0);
+    for r in &runs {
+        let struck = rt.spans().find(|(s, _)| s.contains(&at)).is_some_and(|(_, m)| (m.strike || spec.strike_all || m.tracked.as_ref().is_some_and(|t| t.kind == crate::model::TrackKind::Del)) && m.inline.is_none());
+        if struck { strikes.push((at..at + r.len, r.color)); }
+        at += r.len;
+    }
+    (runs, strikes)
+}
+
 /// A byte slice of a `RichText`, with its runs clipped to the slice.
 pub fn slice_rich(rt: &RichText, range: std::ops::Range<usize>) -> RichText {
     let start = range.start.min(rt.text.len());
@@ -415,13 +430,15 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
     }
     let tab_stops: Vec<crate::model::TabStop> = if tabbed { block.ext.as_ref().map(|e| e.tabs.clone()).unwrap_or_default() } else { vec![] };
     let tab_origin = { let (o0, o1) = layout::tab_origins(block, &style); if first { o0 } else { o1 } };
+    let mut strikes: Vec<Vec<Strike>> = vec![];
     let mut segments: Vec<(Seg, Option<(String, u32)>, TextSpec, SharedString, Vec<TextRun>)> = pieces
         .into_iter()
         .zip(is_tab.iter())
         .map(|((seg, eq), tab)| {
             let spec = spec_for(&RunStyle { size: seg.size / zoom.max(0.01), ..style }, zoom);
             let marked = ime_marked_for_seg(view, block.id, line, &seg);
-            let runs = if eq.is_some() || *tab { vec![] } else { build_runs(&seg.rich, &spec, marked.as_ref(), None) };
+            let (runs, struck) = if eq.is_some() || *tab { (vec![], vec![]) } else { build_line(&seg.rich, &spec, marked.as_ref()) };
+            strikes.push(struck);
             let text: SharedString = seg.rich.text.clone().into();
             (seg, eq, spec, text, runs)
         })
@@ -582,6 +599,11 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
                     }
                     _ => { let _ = shaped.paint(point(x0, top), h, window, cx); }
                 }
+                let y = if matches!(decos[i], Deco::Combine(..)) { bounds.top() + lh / 2. } else { top + h / 2. };
+                for (r, color) in &strikes[i] {
+                    let (a, b) = (shaped.x_for_index(r.start), shaped.x_for_index(r.end));
+                    window.paint_quad(fill(Bounds::new(point(x0 + a, y), size(b - a, px(zoom.max(1.)))), *color));
+                }
                 match &decos[i] {
                     // 拼音指南: the reading centred above the text.
                     Deco::Ruby(r) => if let Some(rs) = extra(r, size_i * 0.5, window) {
@@ -683,7 +705,7 @@ fn paint_line(view: &WriterView, block: &Block, line: &Line, placed: &Placed, fi
 /// its own row (flex-wrap), so it is never clipped mid-glyph.
 fn cell_rich(view:&WriterView,placed:&Placed,cell: &crate::model::TableCell, width: f32, height: f32, zoom: f32,header:bool,ink:Option<u32>) -> AnyElement {
     // 竖排: the cell's text down in columns (`width`/`height` are zoomed).
-    if cell.vertical { return super::vertical::element(&super::vertical::cell_text(cell), (width / zoom.max(0.01) - 10.).max(8.), (height / zoom.max(0.01) - 4.).max(8.), layout::BODY_SIZE, ink.map(|c| rgb(c).into()), header, zoom); }
+    if cell.vertical { return super::vertical::element(&super::vertical::cell_paras(cell, &view.note_nos, header, ink), (width / zoom.max(0.01) - 10.).max(8.), (height / zoom.max(0.01) - 4.).max(8.), zoom); }
     let mut col = div().flex().flex_col().gap(px(layout::CELL_RICH_GAP * zoom)).w_full();
     for b in &cell.blocks {
         let spans: Vec<(std::ops::Range<usize>, Option<String>)> = b
@@ -1009,7 +1031,7 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
                     }).absolute().top_0().left_0().size_full());
                     let (l, tp, r, bt) = shape.text_inset();
                     let mut inner = div().absolute().left(px(bw * l)).top(px(bh * tp)).right(px(bw * r)).bottom(px(bh * bt)).flex().flex_col().justify_center().px(px(6. * zoom)).overflow_hidden();
-                    if t.vertical {inner=inner.items_center().child(super::vertical::element(&block.text.plain_text(),(bw*(1.-l-r)/zoom-12.).max(8.),(placed.h*(1.-tp-bt)).max(8.),11.,None,false,zoom));}
+                    if t.vertical {inner=inner.items_center().child(super::vertical::element(&super::vertical::box_paras(block,&view.note_nos,placed.style),(bw*(1.-l-r)/zoom-12.).max(8.),(placed.h*(1.-tp-bt)).max(8.),zoom));}
                     else if let Some(lines)=view.pages.inlines.get(&block.id) {let mut p=placed.clone();p.style=RunStyle {size:11.,line:14.,..p.style};p.align=crate::model::Align::Center;for (i,l) in lines.iter().enumerate() {inner=inner.child(paint_line(view,block,l,&p,i==0,i+1==lines.len(),zoom));}}
                     box_ = box_.child(inner);
                 }
@@ -1037,7 +1059,7 @@ fn paint_atomic(view: &WriterView, block: &Block, placed: &Placed, content_w: f3
                     } else {
                         inner = inner.rounded(px(2.));
                     }
-                    if t.vertical {inner=inner.child(super::vertical::element(&block.text.plain_text(),(bw/zoom-16.).max(8.),(placed.h-8.).max(8.),11.,None,false,zoom));}
+                    if t.vertical {inner=inner.child(super::vertical::element(&super::vertical::box_paras(block,&view.note_nos,placed.style),(bw/zoom-16.).max(8.),(placed.h-8.).max(8.),zoom));}
                     else if let Some(lines)=view.pages.inlines.get(&block.id) {let mut p=placed.clone();p.style=RunStyle {size:11.,line:14.,..p.style};for (i,l) in lines.iter().enumerate() {inner=inner.child(paint_line(view,block,l,&p,i==0,i+1==lines.len(),zoom));}} else {inner=inner.child(block.text.plain_text());}
                     box_ = box_.child(inner);
                 }

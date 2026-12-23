@@ -1291,12 +1291,14 @@ impl SheetView {
         });
         let res = if a.width == 1 && a.height == 1 || overlap {
             self.wb.model.unmerge_cells(&a)
+        } else if self.wb.meets_table(sheet, (r1, c1, r2, c2)) {
+            Err(pureoffice_sheet::tables::MERGED.into())
         } else {
             self.wb.model.merge_cells_center(&a)
         };
         match res {
             Ok(()) => self.changed(cx),
-            Err(e) => self.note = Some(e.into()),
+            Err(e) => { self.note = Some(errors::engine(&e)); cx.notify(); }
         }
     }
 

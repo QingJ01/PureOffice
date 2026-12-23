@@ -225,6 +225,25 @@ mod tests {
         view.update(cx, |v, _| assert!(matches!(v.dlg, Some(Dlg::ValidationAlert(_)))));
     }
 
+    /// 合并居中 leaves a table alone, and works beside it.
+    #[gpui::test]
+    fn cells_of_a_table_are_not_merged(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        cx.update(super::super::bind_keys);
+        let mut wb = data();
+        wb.create_table(0, (1, 1, 4, 2), true, "TableStyleMedium2", "表", "列").unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "Tables".into(), window, cx));
+        view.update(cx, |v, cx| {
+            for (to, merged) in [((5, 2), 0), ((6, 4), 1)] {
+                v.note = None;
+                v.wb.select((if merged == 0 { 4 } else { 6 }, 1), to);
+                v.merge_center(cx);
+                assert_eq!(v.wb.model.get_merged_cells(0).unwrap().len(), merged);
+                assert_eq!(v.note, (merged == 0).then(|| super::super::errors::engine(pureoffice_sheet::tables::MERGED)));
+            }
+        });
+    }
+
     #[gpui::test]
     fn cell_styles_apply_named_styles(cx: &mut gpui::TestAppContext) {
         cx.update(crate::input::bind_keys);

@@ -10,6 +10,9 @@ use calc::expressions::{lexer::util::get_tokens, token::TokenType};
 use pureoffice_opc::{Package, REL, Rel, next_rel_id, xml::{esc, parse}};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// A table and merged cells don't go together, whichever comes first.
+pub const MERGED: &str = "表中不能有合并单元格 / A table can't contain merged cells";
+
 pub const TABLE_CT: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -360,6 +363,11 @@ impl Workbook {
             || self.model.get_merged_cells(sheet).unwrap_or_default().iter().any(|m| overlaps((m.row, m.column, m.last_row(), m.last_column()), rect))
     }
 
+    /// Whether `rect` has cells of a table: those can't be merged.
+    pub fn meets_table(&self, sheet: u32, rect: Rect) -> bool {
+        self.tables_on(sheet).iter().any(|(_, t)| overlaps(t.range, rect))
+    }
+
     /// Whether table `own` (or a new one) can write over row `r` under `cols`.
     fn row_free(&self, sheet: u32, own: Option<usize>, r: i32, (c1, c2): (i32, i32)) -> bool {
         !self.taken(sheet, own, (r, c1, r, c2)) && (c1..=c2).all(|c| self.model.get_cell_content(sheet, r, c).unwrap_or_default().is_empty())
@@ -372,7 +380,7 @@ impl Workbook {
         let (mut r1, c1, mut r2, c2) = range;
         if r2 < r1 || c2 < c1 || c2 - c1 > 16383 { return Err("无效的区域 / Invalid range".into()) }
         if self.x.tables.iter().any(|t| t.sheet == name && overlaps(t.range, range)) { return Err("表不能与其他表重叠 / Tables can't overlap".into()) }
-        if self.model.get_merged_cells(sheet).unwrap_or_default().iter().any(|m| overlaps((m.row, m.column, m.last_row(), m.last_column()), range)) { return Err("表中不能有合并单元格 / A table can't contain merged cells".into()) }
+        if self.taken(sheet, None, range) { return Err(MERGED.into()) }
         if !header {
             if r1 > 1 && self.row_free(sheet, None, r1 - 1, (c1, c2)) { r1 -= 1; } else { self.insert_rows_at(sheet, r1, 1)?; r2 += 1; }
             for (i, c) in (c1..=c2).enumerate() { self.model.set_user_input(sheet, r1, c, &format!("{col}{}", i + 1))?; }
@@ -452,6 +460,7 @@ impl Workbook {
     /// 调整表格大小: same header row, at least one data row, no overlap. `range`
     /// takes in the 汇总行, which moves to its last row; data already there
     /// stays: rows that leave go below the totals, rows that join above them.
+    /// No cell of it is merged, as in a new table.
     pub fn resize_table(&mut self, i: usize, range: Rect) -> Result<(), String> {
         self.all_or_nothing(|wb| wb.put_table_range(i, range))
     }
@@ -461,6 +470,7 @@ impl Workbook {
         if range.0 != t.range.0 || range.2 <= range.0 + t.totals as i32 || range.3 < range.1 { return Err("标题行必须保持不变，且至少有一行数据 / Keep the header row and at least one data row".into()) }
         if self.x.tables.iter().enumerate().any(|(j, o)| j != i && o.sheet == t.sheet && overlaps(o.range, range)) { return Err("表不能与其他表重叠 / Tables can't overlap".into()) }
         let sheet = self.sheet_names().iter().position(|n| *n == t.sheet).ok_or("no sheet")? as u32;
+        if self.taken(sheet, Some(i), range) { return Err(MERGED.into()) }
         let (moves, grows) = (t.totals && range.2 != t.range.2, range.2 > t.range.2);
         let mut range = range;
         if moves {
@@ -566,7 +576,7 @@ impl Workbook {
         let Some(i) = self.x.tables.iter().position(|t| t.sheet == name && ((r == t.range.2 + 1 && !t.totals && (t.range.1..=t.range.3).contains(&c)) || (c == t.range.3 + 1 && (t.range.0..=t.range.2).contains(&r)))) else { return false };
         let mut range = self.x.tables[i].range;
         if r == range.2 + 1 { range.2 += 1 } else { range.3 += 1 }
-        if self.x.tables.iter().enumerate().any(|(j, o)| j != i && o.sheet == name && overlaps(o.range, range)) { return false }
+        if self.taken(sheet, Some(i), range) { return false }
         let t = &mut self.x.tables[i];
         t.range = range;
         if let Some(f) = &mut t.filter { f.range = (range.0, range.1, range.2 - t.totals as i32, range.3); }
@@ -748,6 +758,37 @@ mod tests {
         assert_eq!((ranges(&wb), cell(&wb, 3, 1), cell(&wb, 5, 1)), (vec![(4, 1, 5, 1), (1, 1, 3, 1)], "Sum".into(), "1".into()));
         wb.resize_table(1, (1, 1, 3, 1)).unwrap();
         assert_eq!(ranges(&wb), [(4, 1, 5, 1), (1, 1, 3, 1)]);
+    }
+
+    /// Merged cells are refused in a table that grows as in a new one.
+    #[test]
+    fn a_table_does_not_grow_into_merged_cells() {
+        let ranges = |wb: &Workbook| wb.x.tables.iter().map(|t| t.range).collect::<Vec<_>>();
+        let merge = |wb: &mut Workbook, (r1, c1, r2, c2): Rect| wb.model.merge_cells(&calc::expressions::types::Area { sheet: 0, row: r1, column: c1, width: c2 - c1 + 1, height: r2 - r1 + 1 }).unwrap();
+        for totals in [false, true] {
+            let mut wb = Workbook::new("tables");
+            wb.fill(0, &[vec!["a".into(), "b".into()], vec!["1".into(), "2".into()], vec!["3".into(), "4".into()]]).unwrap();
+            wb.create_table(0, (1, 1, 3, 2), true, "TableStyleMedium2", "Table", "Col").unwrap();
+            if totals { wb.set_table_flag(0, TableFlag::Totals, true, "Sum").unwrap(); }
+            let end = 3 + totals as i32;
+            merge(&mut wb, (end + 1, 1, end + 1, 2));
+            merge(&mut wb, (2, 4, 3, 4));
+            let before = wb.x.tables.clone();
+            // Rows, columns, and a merged cell in the middle of what is added.
+            for range in [(1, 1, end + 1, 2), (1, 1, end + 3, 2), (1, 1, end, 4), (1, 1, end + 1, 1)] {
+                assert_eq!(wb.resize_table(0, range), Err(MERGED.into()), "{range:?}");
+                assert_eq!(wb.x.tables, before);
+            }
+            // Typing there doesn't take the table along either.
+            wb.model.set_user_input(0, end + 1, 1, "x").unwrap();
+            assert!(!wb.grow_table_for(0, end + 1, 1));
+            assert!(wb.meets_table(0, (3, 2, 9, 9)) && !wb.meets_table(0, (end + 1, 1, end + 1, 2)));
+            // Next to the merged cells there is room.
+            wb.resize_table(0, (1, 1, end, 3)).unwrap();
+            assert_eq!(ranges(&wb), [(1, 1, end, 3)]);
+            let back = Workbook::open(&wb.save(FileKind::Xlsx).unwrap(), FileKind::Xlsx, "tables").unwrap();
+            assert_eq!((ranges(&back), back.model.get_merged_cells(0).unwrap().len()), (ranges(&wb), 2));
+        }
     }
 
     fn data() -> Workbook {

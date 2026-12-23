@@ -375,7 +375,7 @@ fn spans_for(rt: &RichText, spec: &TextSpec) -> Vec<Span> {
                 color,
                 bg,
                 underline: link_line || m.underline || tracked_ins,
-                strike: m.strike || tracked_del,
+                strike: m.strike || tracked_del || spec.strike_all,
             });
         }
     }
@@ -427,11 +427,14 @@ fn paint_with_equations(out:&mut PagePaint,rt:&RichText,spec:&TextSpec,(x,y,w):(
     }
 }
 
-/// 竖排: one character per item, as `vertical::place` lays them out.
-fn paint_vertical(out:&mut PagePaint,text:&str,(x,y,w,h):(f32,f32,f32,f32),size:f32,color:Rgba,bold:bool) {
-    let step=size*1.2;let rows=((h-4.)/step).floor().max(1.) as usize;
-    for (g,gx,gy) in super::vertical::place(text,w,step,rows) {
-        out.items.push(Item::Text {x:x+gx,y:y+gy,w:step,align:PdfAlign::Center,line:step,spans:vec![Span {text:g,font:doc_font(),size,bold,italic:false,color,bg:None,underline:false,strike:false}]});
+/// 竖排: one character per item with its run's formatting, as
+/// `vertical::place` lays them out.
+fn paint_vertical(out:&mut PagePaint,paras:&[super::vertical::Para],(x,y,w,h):(f32,f32,f32,f32)) {
+    for g in super::vertical::place(paras,w,h-4.).0 {
+        let Some((text,style))=paras.get(g.para) else {continue};
+        let spec=super::render::spec_for(style,1.);
+        // Twice the square: a 带圈字符 is wider than its own.
+        paint_rich(out,&g.rich(text),&spec,(x+g.x-g.step/2.,y+g.y,g.step*2.),PdfAlign::Center,g.step);
     }
 }
 
@@ -505,7 +508,7 @@ fn paint_atomic(out: &mut PagePaint,(toc,index): (&[TocEntry],&[pureoffice_core:
                 }
                 if t.vertical && t.shape!=BoxShape::Line {
                     let (l,tp,r,bt)=t.shape.text_inset();
-                    paint_vertical(out,&display.plain_text(),(x+bw*l+8.,y+h*tp+4.,(bw*(1.-l-r)-16.).max(8.),(h*(1.-tp-bt)-8.).max(8.)),11.,rgba(Theme::text()),false);
+                    paint_vertical(out,&super::vertical::box_paras(block,note_nos,placed.style),(x+bw*l+8.,y+h*tp+4.,(bw*(1.-l-r)-16.).max(8.),(h*(1.-tp-bt)-8.).max(8.)));
                     return Ok(None);
                 }
                 if !matches!(t.shape,BoxShape::Rect|BoxShape::Ellipse|BoxShape::Line) {
@@ -548,11 +551,13 @@ fn paint_atomic(out: &mut PagePaint,(toc,index): (&[TocEntry],&[pureoffice_core:
                 for (c, cell) in t.rows[r].iter().enumerate() {
                     let cw = widths.get(c).copied().unwrap_or(w / n as f32);
                     if !cell.is_covered() {
+                        // A merged cell is as wide as its columns.
+                        let mw: f32 = widths.iter().skip(c).take(cell.colspan.max(1) as usize).sum();
                         let styled = look.map(|l| pureoffice_core::table_style::cell_look(t, l, r, c));
                         let fill = cell.bg.as_ref().and_then(|n| theme::block_bg(&n.0)).map(rgba).or_else(|| styled.and_then(|s| s.fill).map(palette::hex));
-                        out.items.push(Item::Rect { x: cx, y: top, w: cw, h: heights.iter().skip(r).take(cell.rowspan.max(1) as usize).sum(), fill, stroke: Some(table_line) });
-                        if cell.vertical {let ch:f32=heights.iter().skip(r).take(cell.rowspan.max(1) as usize).sum();paint_vertical(out,&super::vertical::cell_text(cell),(cx+5.,top+2.,(cw-10.).max(8.),(ch-4.).max(8.)),layout::BODY_SIZE,styled.and_then(|s|s.text).map_or_else(||rgba(Theme::text()),palette::hex),styled.is_some_and(|s|s.bold));cx+=cw;continue;}
-                        let mut cy=top+3.;for b in &cell.blocks {let mut style=layout::run_style(&b.kind,0);if let Some(s)=styled {style.bold|=s.bold;style.ink=s.text;}let spec=super::render::spec_for(&style,1.);if let Some(lines)=pages.inlines.get(&b.id) {for l in lines {let text=super::render::slice_rich(&b.text,l.start..l.end);let text=super::notes::display_text(&text,note_nos.get(&b.id).copied().unwrap_or(1));paint_rich(out,&text,&spec,(cx+6.,cy,cw-12.),PdfAlign::Left,l.h_or(style.line));cy+=l.h_or(style.line);}}}
+                        out.items.push(Item::Rect { x: cx, y: top, w: mw, h: heights.iter().skip(r).take(cell.rowspan.max(1) as usize).sum(), fill, stroke: Some(table_line) });
+                        if cell.vertical {let ch:f32=heights.iter().skip(r).take(cell.rowspan.max(1) as usize).sum();let paras=super::vertical::cell_paras(cell,note_nos,styled.is_some_and(|s|s.bold),styled.and_then(|s|s.text));paint_vertical(out,&paras,(cx+5.,top+2.,(mw-10.).max(8.),(ch-4.).max(8.)));cx+=cw;continue;}
+                        let mut cy=top+3.;for b in &cell.blocks {let mut style=layout::run_style(&b.kind,0);if let Some(s)=styled {style.bold|=s.bold;style.ink=s.text;}let spec=super::render::spec_for(&style,1.);if let Some(lines)=pages.inlines.get(&b.id) {for l in lines {let text=super::render::slice_rich(&b.text,l.start..l.end);let text=super::notes::display_text(&text,note_nos.get(&b.id).copied().unwrap_or(1));paint_rich(out,&text,&spec,(cx+6.,cy,mw-12.),PdfAlign::Left,l.h_or(style.line));cy+=l.h_or(style.line);}}}
                     }
                     cx += cw;
                 }
