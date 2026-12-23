@@ -12,7 +12,7 @@ use crate::ext::{Ext, SheetExt};
 use crate::printing::Rect;
 use crate::Workbook;
 use pureoffice_opc::Package;
-use pureoffice_opc::xml::{Node, parse};
+use pureoffice_opc::xml::{Node, parse, without_attr};
 use std::collections::{HashMap, HashSet};
 
 const ROWS: i32 = 1_048_576;
@@ -256,7 +256,7 @@ fn xf_lock(xf: &str) -> CellLock {
 fn with_lock(xf: &str, lock: CellLock) -> String {
     let mut s = xf.to_string();
     if let (Some(a), Some(b)) = (s.find("<protection"), s.find("<protection").and_then(|a| s[a..].find("/>").map(|e| a + e + 2))) { s.replace_range(a..b, ""); }
-    if let Some(i) = s.find(" applyProtection=\"") { let e = s[i + 18..].find('"').map_or(s.len(), |e| i + 19 + e); s.replace_range(i..e, ""); }
+    s = without_attr(&s, "applyProtection");
     let attrs = format!("{}{}", if lock.locked { "" } else { " locked=\"0\"" }, if lock.hidden { " hidden=\"1\"" } else { "" });
     let prot = format!("<protection{attrs}/>");
     let open_end = s.find('>').unwrap_or(s.len());
@@ -433,9 +433,7 @@ fn plan(xml: &str, locks: &[(Rect, CellLock)]) -> Option<Plan> {
 }
 
 fn set_attr(tag: &str, name: &str, value: Option<String>) -> String {
-    let mut s = tag.to_string();
-    let key = format!(" {name}=\"");
-    if let Some(i) = s.find(&key) { let e = s[i + key.len()..].find('"').map_or(s.len(), |e| i + key.len() + e + 1); s.replace_range(i..e, ""); }
+    let mut s = without_attr(tag, name);
     if let Some(v) = value { let at = s.find(|c: char| c.is_whitespace() || c == '>' || c == '/').unwrap_or(s.len()); s.insert_str(at, &format!(" {name}=\"{v}\"")); }
     s
 }

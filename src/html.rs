@@ -201,12 +201,11 @@ impl Writer<'_> {
             }
             // 图表: the title and its data as a table (no canvas in HTML).
             BlockKind::Chart(c) => {
-                let _ = write!(out, "<figure class=\"chart\"><figcaption>{}</figcaption><table><tr><th></th>", esc(&c.chart.title));
-                for s in &c.chart.series { let _ = write!(out, "<th>{}</th>", esc(&s.name)); }
-                out.push_str("</tr>");
-                for (i, cat) in c.chart.categories.iter().enumerate() {
-                    let _ = write!(out, "<tr><th>{}</th>", esc(cat));
-                    for s in &c.chart.series { let _ = write!(out, "<td>{}</td>", s.values.get(i).copied().flatten().map(|v| v.to_string()).unwrap_or_default()); }
+                let _ = write!(out, "<figure class=\"chart\"><figcaption>{}</figcaption><table>", esc(&c.chart.title));
+                let (zh, en) = pureoffice_opc::chart::X_HEAD;
+                for (i, row) in c.chart.data_rows("", crate::settings::tr(zh, en)).iter().enumerate() {
+                    out.push_str("<tr>");
+                    for (j, cell) in row.iter().enumerate() { let tag = if i == 0 || j == 0 { "th" } else { "td" }; let _ = write!(out, "<{tag}>{}</{tag}>", esc(cell)); }
                     out.push_str("</tr>");
                 }
                 out.push_str("</table></figure>");

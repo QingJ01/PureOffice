@@ -1,6 +1,6 @@
 //! Chart painting shared by the sheet pane, slide canvas and slideshow.
 use gpui::{prelude::FluentBuilder,*};
-use pureoffice_opc::chart::{Chart,ChartKind,SeriesPlot,Stacking};
+use pureoffice_opc::chart::{Chart,ChartKind,Series,SeriesPlot,Stacking};
 use crate::theme::{Theme,craft,c};
 use pureoffice_core::pdf::{Item, PdfAlign, Span};
 use pureoffice_core::palette::Rgba;
@@ -134,12 +134,13 @@ fn value_range(c:&Chart)->(f64,f64) {
     }
 }
 
-/// Scatter X values: the categories as numbers, else 1, 2, 3 ….
-fn scatter_x(c:&Chart)->Vec<f64> {
-    let parsed:Option<Vec<f64>>=c.categories.iter().map(|s|s.trim().parse::<f64>().ok().filter(|v|v.is_finite())).collect();
-    match parsed { Some(v) if !v.is_empty() => v, _ => (1..=c.categories.len().max(c.series.iter().map(|s|s.values.len()).max().unwrap_or(0))).map(|i|i as f64).collect() }
+/// A scatter series' X values as numbers, else 1, 2, 3 ….
+fn scatter_x(c:&Chart,s:&Series)->Vec<f64> {
+    let xs=c.series_x(s);
+    let parsed:Option<Vec<f64>>=xs.iter().map(|s|s.trim().parse::<f64>().ok().filter(|v|v.is_finite())).collect();
+    match parsed { Some(v) if !v.is_empty() => v, _ => (1..=xs.len().max(s.values.len())).map(|i|i as f64).collect() }
 }
-fn scatter_x_range(c:&Chart)->(f64,f64) { let xs=scatter_x(c); (xs.iter().copied().fold(0.,f64::min),xs.iter().copied().fold(0.,f64::max)) }
+fn scatter_x_range(c:&Chart)->(f64,f64) { c.series.iter().flat_map(|s|scatter_x(c,s)).fold((0.,0.),|(lo,hi),x|(f64::min(lo,x),f64::max(hi,x))) }
 
 /// A small circle (octagon) around a point.
 fn dot((x,y):(f32,f32),r:f32,color:u32)->Item { Item::Poly { pts:(0..8).map(|k|{ let a=k as f32*std::f32::consts::TAU/8.; (x+r*a.cos(),y+r*a.sin()) }).collect(),closed:true,fill:Some(rgba(color)),stroke:None,width:0. } }
@@ -197,8 +198,8 @@ fn plot_more(c:&Chart,ox:f32,oy:f32,width:f32,height:f32,explicit_axes:bool)->Op
         out.push(Item::Poly { pts,closed:false,fill:None,stroke:Some(rgba(craft::N400)),width:1. });
     }
     if kind==ChartKind::Scatter {
-        let xs=scatter_x(c); let (xlo,xhi)=scatter_x_range(c); let xspan=(xhi-xlo).max(f64::MIN_POSITIVE);
-        for si in 0..c.series.len() { for i in 0..n { let (Some(v),Some(xv))=(val(si,i),xs.get(i)) else { continue }; out.push(dot(at((left+pw*((xv-xlo)/xspan) as f32,y(v))),3.,color_hex(c,si))); } }
+        let (xlo,xhi)=scatter_x_range(c); let xspan=(xhi-xlo).max(f64::MIN_POSITIVE);
+        for (si,s) in c.series.iter().enumerate() { let xs=scatter_x(c,s); for i in 0..n { let (Some(v),Some(xv))=(val(si,i),xs.get(i)) else { continue }; out.push(dot(at((left+pw*((xv-xlo)/xspan) as f32,y(v))),3.,color_hex(c,si))); } }
         return Some(out);
     }
     // Per category: where each series' piece starts and ends along the value axis.
@@ -262,7 +263,7 @@ mod tests {
     use pureoffice_core::pdf::Item;
     use pureoffice_opc::chart::{Chart, ChartKind, Series, SeriesPlot};
     fn sample(kind:ChartKind,values:Vec<Option<f64>>) -> Chart {
-        Chart { title:"Quarterly revenue".into(),kind,categories:vec!["A".into(),"B".into(),"C".into()],series:vec![Series { name:"Revenue".into(),values,category_formula:None,value_formula:None,plot:None }],colors:vec![] }
+        Chart { title:"Quarterly revenue".into(),kind,categories:vec!["A".into(),"B".into(),"C".into()],series:vec![Series { name:"Revenue".into(),values,category_formula:None,value_formula:None,plot:None,x:None }],colors:vec![] }
     }
     #[test]
     fn empty_chart_without_explicit_axes_draws_no_synthetic_axis() {
@@ -306,8 +307,8 @@ mod tests {
     #[test]
     fn new_kinds_stack_fill_scatter_and_ring_in_canvas_and_pdf() {
         let two=|kind:ChartKind| Chart { title:"Mix".into(),kind,categories:vec!["1".into(),"2".into(),"4".into()],series:vec![
-            Series { name:"A".into(),values:vec![Some(10.),Some(20.),Some(30.)],category_formula:None,value_formula:None,plot:None },
-            Series { name:"B".into(),values:vec![Some(30.),None,Some(10.)],category_formula:None,value_formula:None,plot:None }],colors:vec![Some(0x112233),Some(0x445566)] };
+            Series { name:"A".into(),values:vec![Some(10.),Some(20.),Some(30.)],category_formula:None,value_formula:None,plot:None,x:None },
+            Series { name:"B".into(),values:vec![Some(30.),None,Some(10.)],category_formula:None,value_formula:None,plot:None,x:None }],colors:vec![Some(0x112233),Some(0x445566)] };
         let rects=|items:&[Item]| items.iter().filter_map(|i| if let Item::Rect { x,y,w,h,fill:Some(c),.. }=i { Some((*x,*y,*w,*h,c.r)) } else { None }).collect::<Vec<_>>();
         // Stacked columns: B sits on A, so the first category's bars touch.
         let stacked=rects(&plot(&two(ChartKind::StackedColumn),0.,0.,400.,250.));
@@ -323,6 +324,13 @@ mod tests {
         // Scatter puts X = 4 at the right edge.
         let dots:Vec<_>=plot(&two(ChartKind::Scatter),0.,0.,400.,250.).into_iter().filter_map(|i| if let Item::Poly { pts,fill:Some(_),.. }=i { Some(pts.iter().map(|p|p.0).sum::<f32>()/pts.len() as f32) } else { None }).collect();
         assert_eq!(dots.len(),5); assert!(dots.iter().any(|x|(x-396.).abs()<0.5), "{dots:?}");
+        // A series with X values of its own is drawn at those, and the axis reaches them.
+        let mut own=two(ChartKind::Scatter); own.series[1].x=Some(vec!["100".into(),"150".into(),"200".into()]);
+        for items in [plot(&own,0.,0.,400.,250.),pdf_items(&own,0.,0.,400.,250.)] {
+            let at=|red:u8| items.iter().filter_map(|i| if let Item::Poly { pts,fill:Some(c),.. }=i && c.r==red { Some(pts.iter().map(|p|p.0).sum::<f32>()/pts.len() as f32) } else { None }).collect::<Vec<_>>();
+            let (a,b)=(at(0x11),at(0x44));
+            assert!(a.len()==3 && a.iter().all(|x|*x<50.) && b.len()==2 && (b[0]-215.).abs()<1. && (b[1]-396.).abs()<0.5, "{a:?} {b:?}");
+        }
         // Doughnut: two rings, five slices with point colors.
         let ring=plot(&two(ChartKind::Doughnut),0.,0.,400.,250.);
         assert_eq!(ring.iter().filter(|i|matches!(i,Item::Poly { fill:Some(_),.. })).count(),5);
@@ -338,9 +346,9 @@ mod tests {
 
     fn combo_chart()->Chart {
         Chart {title:"Combo".into(),kind:ChartKind::Combo,categories:vec!["A".into(),"B".into(),"C".into()],series:vec![
-            Series{name:"Column A".into(),values:vec![Some(10.),Some(20.),Some(30.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)},
-            Series{name:"Line".into(),values:vec![Some(100.),Some(90.),Some(80.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line)},
-            Series{name:"Column B".into(),values:vec![Some(40.),Some(50.),Some(60.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)},
+            Series{name:"Column A".into(),values:vec![Some(10.),Some(20.),Some(30.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None},
+            Series{name:"Line".into(),values:vec![Some(100.),Some(90.),Some(80.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line),x:None},
+            Series{name:"Column B".into(),values:vec![Some(40.),Some(50.),Some(60.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None},
         ],colors:vec![Some(0xF01010),Some(0x10B020),Some(0x1030F0)]}
     }
 

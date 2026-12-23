@@ -18,7 +18,7 @@ impl Workbook {
                 let v=match self.model.get_model().get_cell_value_by_index(sheet,r,col).map_err(Error::Corrupt)? { calc::cell::CellValue::Number(n) if n.is_finite() => Some(n), _ => None };
                 if kind.point_colors() && v.is_some_and(|v| v<0.) { return Err(Error::Corrupt("Pie values cannot be negative".into())); } values.push(v);
             }
-            series.push(Series { name:self.model.get_formatted_cell_value(sheet,r1,col).unwrap_or_default(),values,category_formula:Some(format!("{source}!${}${}:${}${}",column_name(c1),r1+1,column_name(c1),r2)),value_formula:Some(format!("{source}!${}${}:${}${}",column_name(col),r1+1,column_name(col),r2)),plot:None });
+            series.push(Series { name:self.model.get_formatted_cell_value(sheet,r1,col).unwrap_or_default(),values,category_formula:Some(format!("{source}!${}${}:${}${}",column_name(c1),r1+1,column_name(c1),r2)),value_formula:Some(format!("{source}!${}${}:${}${}",column_name(col),r1+1,column_name(col),r2)),plot:None,x:None });
         }
         if !series.iter().flat_map(|s| &s.values).any(Option::is_some) { return Err(Error::Corrupt("The selected data contains no numeric values".into())); }
         let mut chart=Chart { title:self.model.get_formatted_cell_value(sheet,r1,c1).unwrap_or_default(),kind:ChartKind::Column,categories:cats,series,colors:vec![] };

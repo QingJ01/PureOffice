@@ -1420,7 +1420,7 @@ impl SheetView {
     }
 
     pub fn add_sheet(&mut self, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Structure, cx) { return; }
+        if self.refuse(Guard::Structure, cx) || !self.settle(cx) { return; }
         if self.wb.model.new_sheet().is_ok() {
             let n = self.wb.sheet_names().len() as u32;
             self.show_sheet(n - 1);
@@ -1429,7 +1429,7 @@ impl SheetView {
     }
 
     pub fn delete_sheet(&mut self, cx: &mut Context<Self>) {
-        if self.refuse(Guard::Structure, cx) { return; }
+        if self.refuse(Guard::Structure, cx) || !self.settle(cx) { return; }
         let sheet = self.sheet();
         if self.wb.sheet_names().len() > 1 && (!self.wb.sheet_visible(sheet) || self.wb.visible_sheets().len() > 1) {
             match self.wb.delete_sheet(sheet) {
@@ -2564,7 +2564,7 @@ impl Render for SheetView {
                 .text_color(if on { accent } else { fluent::text_secondary() })
                 .when(on, |d| d.bg(fluent::accent_soft(Family::Sheet)).border_b_2().border_color(accent))
                 .cursor_pointer()
-                .on_click(cx.listener(move |v, _, _, cx| v.select2((1, c), (1_048_576, c), true, cx)))
+                .on_click(cx.listener(move |v, _, _, cx| if v.settle(cx) { v.select2((1, c), (1_048_576, c), true, cx) }))
                 .child(column_name(c))
         }));
         let row_heads = div().relative().w(px(ROW_HEAD_W)).h_full().overflow_hidden().bg(head_bg).border_r_1().border_color(fluent::stroke()).children(rows.iter().map(|&(r, y, h)| {
@@ -2584,7 +2584,7 @@ impl Render for SheetView {
                 .text_color(if on { accent } else { fluent::text_secondary() })
                 .when(on, |d| d.bg(fluent::accent_soft(Family::Sheet)))
                 .cursor_pointer()
-                .on_click(cx.listener(move |v, _, _, cx| v.select2((r, 1), (r, 16384), true, cx)))
+                .on_click(cx.listener(move |v, _, _, cx| if v.settle(cx) { v.select2((r, 1), (r, 16384), true, cx) }))
                 .child(r.to_string())
         }));
         // Formula bar: name box + content.
@@ -3001,7 +3001,7 @@ mod foreign_chart_recovery_tests {
     fn refreshed_chart_survives_recovery_serialization() {
         let mut wb=Workbook::new("Chart recovery");wb.rename_sheet(0,"Data").unwrap();wb.model.new_sheet().unwrap();wb.rename_sheet(1,"Display").unwrap();
         for (row,col,value) in [(1,1,"Category"),(2,1,"A"),(3,1,"B"),(4,1,"C"),(1,2,"Sales"),(2,2,"10"),(3,2,"20"),(4,2,"30")] {wb.model.set_user_input(0,row,col,value).unwrap();}
-        wb.model.evaluate();let chart=Chart{title:"Imported".into(),kind:ChartKind::Column,categories:vec!["old A".into(),"old B".into(),"old C".into()],series:vec![Series{name:"Sales".into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some("'Data'!$A$2:$A$4".into()),value_formula:Some("'Data'!$B$2:$B$4".into()),plot:None}],colors:vec![]};let part=wb.add_chart(1,chart,None).unwrap();
+        wb.model.evaluate();let chart=Chart{title:"Imported".into(),kind:ChartKind::Column,categories:vec!["old A".into(),"old B".into(),"old C".into()],series:vec![Series{name:"Sales".into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some("'Data'!$A$2:$A$4".into()),value_formula:Some("'Data'!$B$2:$B$4".into()),plot:None,x:None}],colors:vec![]};let part=wb.add_chart(1,chart,None).unwrap();
         let opened=Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"Chart recovery").unwrap();let mut wb=opened;assert!(wb.charts[0].range.is_none());wb.model.set_user_input(0,3,2,"27").unwrap();wb.model.evaluate();wb.refresh_chart(&part).unwrap();let saved=wb.save(FileKind::Xlsx).unwrap();
         let id=format!("chart-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let dir=recovery_home(&id);let meta=pureoffice_core::recovery::BackupMeta{id:id.clone(),title:"Chart recovery".into(),path:None,saved_at:1,kind:"xlsx".into()};pureoffice_core::recovery::write(&dir.0,&meta,&saved).unwrap();let bytes=pureoffice_core::recovery::read(&dir.0,&id).unwrap();let restored=Workbook::open(&bytes,FileKind::Xlsx,"Recovered chart").unwrap();
         assert!(restored.charts[0].range.is_none());assert_eq!(restored.charts[0].chart.categories,vec!["A","B","C"]);assert_eq!(restored.charts[0].chart.series[0].values,vec![Some(10.),Some(27.),Some(30.)]);assert_eq!(restored.charts[0].chart.series[0].value_formula.as_deref(),Some("'Data'!$B$2:$B$4"));
@@ -3012,8 +3012,8 @@ mod foreign_chart_recovery_tests {
         let mut wb=Workbook::new("Combo recovery");wb.rename_sheet(0,"Data").unwrap();wb.model.new_sheet().unwrap();wb.rename_sheet(1,"Display").unwrap();
         for (row,col,value) in [(1,1,"Category"),(2,1,"A"),(3,1,"B"),(4,1,"C"),(1,2,"Sales"),(2,2,"10"),(3,2,"20"),(4,2,"30"),(1,3,"Profit"),(2,3,"2"),(3,3,"4"),(4,3,"6")] {wb.model.set_user_input(0,row,col,value).unwrap();}
         wb.model.evaluate();let chart=Chart {title:"Imported Combo".into(),kind:ChartKind::Combo,categories:vec!["old A".into(),"old B".into(),"old C".into()],series:vec![
-            Series{name:"Sales".into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some("'Data'!$A$2:$A$4".into()),value_formula:Some("'Data'!$B$2:$B$4".into()),plot:Some(SeriesPlot::Column)},
-            Series{name:"Profit".into(),values:vec![Some(4.),Some(5.),Some(6.)],category_formula:Some("'Data'!$A$2:$A$4".into()),value_formula:Some("'Data'!$C$2:$C$4".into()),plot:Some(SeriesPlot::Line)},
+            Series{name:"Sales".into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some("'Data'!$A$2:$A$4".into()),value_formula:Some("'Data'!$B$2:$B$4".into()),plot:Some(SeriesPlot::Column),x:None},
+            Series{name:"Profit".into(),values:vec![Some(4.),Some(5.),Some(6.)],category_formula:Some("'Data'!$A$2:$A$4".into()),value_formula:Some("'Data'!$C$2:$C$4".into()),plot:Some(SeriesPlot::Line),x:None},
         ],colors:vec![Some(0x123456),Some(0x654321)]};let part=wb.add_chart(1,chart,None).unwrap();let mut wb=Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"Combo recovery").unwrap();
         assert!(wb.charts[0].range.is_none());wb.model.set_user_input(0,3,3,"27").unwrap();wb.model.evaluate();wb.refresh_chart(&part).unwrap();let refreshed=wb.charts[0].chart.clone();let saved=wb.save(FileKind::Xlsx).unwrap();
         let id=format!("combo-chart-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());let dir=recovery_home(&id);let meta=pureoffice_core::recovery::BackupMeta{id:id.clone(),title:"Combo recovery".into(),path:None,saved_at:1,kind:"xlsx".into()};pureoffice_core::recovery::write(&dir.0,&meta,&saved).unwrap();let bytes=pureoffice_core::recovery::read(&dir.0,&id).unwrap();let restored=Workbook::open(&bytes,FileKind::Xlsx,"Recovered Combo chart").unwrap();

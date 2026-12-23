@@ -4,7 +4,7 @@
 //! rewritten and the deck read back, so every scheme colour and theme font
 //! (placeholders, shapes, text) follows.
 
-use crate::xml::{esc, parse};
+use crate::xml::{esc, parse, start_tag, without_attr};
 use crate::{Error, Presentation, Rgb};
 
 /// dk1 lt1 dk2 lt2 accent1–6 hlink folHlink, in `a:clrScheme` order.
@@ -73,6 +73,22 @@ fn font_scheme_xml(f: &FontScheme) -> String {
     format!(r#"<a:fontScheme name="{}">{}{}</a:fontScheme>"#, esc(f.zh), one("majorFont", f.major), one("minorFont", f.minor))
 }
 
+/// Names the theme, however its old name is quoted.
+fn name_theme(xml: &mut String, name: &str) -> bool {
+    let Some(root) = parse(xml).filter(|r| r.local() == "theme") else { return false };
+    let (end, closed) = start_tag(xml, &root);
+    let tag = root.span.0..end - 1 - closed as usize;
+    let new = format!("{} name=\"{}\"", without_attr(&xml[tag.clone()], "name"), esc(name));
+    xml.replace_range(tag, &new);true
+}
+
+/// The `a:` prefix, for a theme part written with another one.
+fn declare_a(xml: &mut String) {
+    let Some(root) = parse(xml).filter(|r| !r.attrs.iter().any(|(k, _)| k == "xmlns:a")) else { return };
+    let (end, closed) = start_tag(xml, &root);
+    xml.insert_str(end - 1 - closed as usize, r#" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#);
+}
+
 /// Replaces the element at `path` under the root of `xml` with `new`.
 fn replace_el(xml: &mut String, path: &[&str], new: &str) -> bool {
     let Some(root) = parse(xml) else { return false };
@@ -114,6 +130,7 @@ impl Presentation {
         if parts.is_empty() { return Err("this presentation has no theme part".into()); }
         for part in parts {
             let Some(mut xml) = self.pkg.text(&part) else { continue };
+            declare_a(&mut xml);
             if !f(&mut xml) { return Err(format!("cannot update theme part {part}")); }
             self.pkg.put(&part, xml, None);
         }
@@ -135,14 +152,9 @@ impl Presentation {
     /// 主题: colours, fonts, master background and light/dark mapping together.
     pub fn apply_theme(&mut self, t: &Theme) -> Result<(), String> {
         let (colors, fonts) = (clr_scheme_xml(&COLOR_SCHEMES[t.colors]), font_scheme_xml(&FONT_SCHEMES[t.fonts]));
-        let name = esc(t.zh);
         self.reread(|p| {
             p.patch_themes(&|x| {
-                let named = match parse(x) { Some(root) if root.local() == "theme" => { let at = x.find("<a:theme").unwrap_or(0);let end = x[at..].find('>').map(|e| at + e).unwrap_or(at);let head = &x[at..end];
-                    let new = match head.find(" name=\"") { Some(n) => { let s = n + 7;let e = head[s..].find('"').map(|e| s + e).unwrap_or(s);format!("{}{}{}", &head[..s], name, &head[e..]) } None => format!("{head} name=\"{name}\"") };
-                    x.replace_range(at..end, &new);true }
-                    _ => false };
-                named && replace_el(x, &["themeElements", "clrScheme"], &colors) && replace_el(x, &["themeElements", "fontScheme"], &fonts)
+                name_theme(x, t.zh) && replace_el(x, &["themeElements", "clrScheme"], &colors) && replace_el(x, &["themeElements", "fontScheme"], &fonts)
             })?;
             for m in p.slide_masters() {
                 let Some(mut xml) = p.pkg.text(&m) else { continue };
@@ -211,6 +223,38 @@ mod tests {
         // Saved and opened again, still there.
         let back = Presentation::open(&p.save().unwrap()).unwrap();
         assert_eq!((back.color_scheme(), back.theme.minor_font.as_str()), (ocean.colors, "宋体"));
+    }
+
+    /// Another program's theme part: single quotes, a declaration, a prefix of its own.
+    #[test]
+    fn a_theme_goes_over_an_imported_one_however_it_is_written() {
+        const NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+        for prefix in ["a:", "", "d:"] {
+            let mut p = Presentation::new();
+            let part = p.theme_parts()[0].clone();
+            let xml = p.pkg.text(&part).unwrap();
+            let root = parse(&xml).unwrap();
+            let decl = if prefix.is_empty() { "xmlns".to_string() } else { format!("xmlns:{}", prefix.trim_end_matches(':')) };
+            let body = xml[start_tag(&xml, &root).0..root.span.1].replace("</a:theme>", "").replace("<a:", &format!("<{prefix}")).replace("</a:", &format!("</{prefix}"));
+            p.pkg.put(&part, format!("<?xml version='1.0' encoding='UTF-8'?>\n<!-- <a:theme name=\"no\"> --><{prefix}theme {decl}='{NS}' name = 'Bob&apos;s > \"Imported\"'>{body}</{prefix}theme>"), None);
+            let mut p = Presentation::open(&p.pkg.write()).unwrap();
+            let t = &THEMES[1];
+            p.apply_theme(t).unwrap();
+            let back = Presentation::open(&p.save().unwrap()).unwrap();
+            let xml = back.pkg.text(&part).unwrap();
+            // Well-formed (no attribute twice), named once, every prefix declared.
+            let mut r = quick_xml::NsReader::from_str(&xml);
+            loop {
+                let (ns, ev) = r.read_resolved_event().unwrap();
+                match ev {
+                    quick_xml::events::Event::Eof => break,
+                    quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e) => { assert!(!matches!(ns, quick_xml::name::ResolveResult::Unknown(_)), "{xml}"); assert!(e.attributes().all(|a| a.is_ok()), "{xml}"); }
+                    _ => {}
+                }
+            }
+            assert_eq!(parse(&xml).unwrap().attr("name"), Some(t.zh), "{xml}");
+            assert_eq!((back.color_scheme(), back.theme.minor_font.as_str()), (COLOR_SCHEMES[t.colors].colors, FONT_SCHEMES[t.fonts].minor.1), "{prefix}");
+        }
     }
 
     #[test]

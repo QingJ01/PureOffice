@@ -1859,7 +1859,8 @@ fn write_block(b: &Block, s: &mut String, depth: usize) {
 }
 
 /// `<chart type width height title colors><category>…</category><series name
-/// values plot cat-ref val-ref/></chart>`: the shared chart model, readable.
+/// values plot cat-ref val-ref/></chart>`: the shared chart model, readable. A
+/// scatter series with X values of its own is `<series … own-x="true"><x>…`.
 fn parse_chart(e: &Element) -> Result<crate::model::ChartBlock> {
     use pureoffice_opc::chart::{Chart, Series, SeriesPlot};
     let ty = e.attr("type").unwrap_or("column");
@@ -1875,6 +1876,7 @@ fn parse_chart(e: &Element) -> Result<crate::model::ChartBlock> {
                 values: c.attr("values").unwrap_or("").split(',').filter(|_| !c.attr("values").unwrap_or("").is_empty()).map(|v| v.trim().parse::<f64>().ok().filter(|v| v.is_finite())).collect(),
                 category_formula: c.attr("cat-ref").map(String::from), value_formula: c.attr("val-ref").map(String::from),
                 plot: match c.attr("plot") { Some("column") => Some(SeriesPlot::Column), Some("line") => Some(SeriesPlot::Line), _ => None },
+                x: c.attr("own-x").map(|_| c.children.iter().filter_map(|n| match n { Node::El(x) if x.name == "x" => Some(text(x)), _ => None }).collect()),
             }),
             _ => {}
         }
@@ -1904,7 +1906,10 @@ fn write_chart(c: &crate::model::ChartBlock, al: &str, s: &mut String) {
         if let Some(p) = ser.plot { write!(s, " plot=\"{}\"", if p == SeriesPlot::Line { "line" } else { "column" }).unwrap(); }
         if let Some(f) = &ser.category_formula { write!(s, " cat-ref=\"{}\"", attr(f)).unwrap(); }
         if let Some(f) = &ser.value_formula { write!(s, " val-ref=\"{}\"", attr(f)).unwrap(); }
-        s.push_str("/>");
+        let Some(x) = &ser.x else { s.push_str("/>"); continue };
+        s.push_str(" own-x=\"true\">");
+        for x in x { write!(s, "<x>{}</x>", esc(x)).unwrap(); }
+        s.push_str("</series>");
     }
     s.push_str("</chart>\n");
 }

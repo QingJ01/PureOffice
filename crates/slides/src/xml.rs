@@ -128,6 +128,7 @@ fn start(e: &quick_xml::events::BytesStart, at: usize) -> El {
 }
 
 pub use pureoffice_opc::esc;
+pub use pureoffice_opc::xml::without_attr;
 
 /// `e` written back as XML (attributes and text escaped).
 pub fn to_string(e: &El) -> String {

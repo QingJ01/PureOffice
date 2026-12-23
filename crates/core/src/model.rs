@@ -1271,7 +1271,7 @@ impl ChartBlock {
     /// A starter chart of `kind` (三个系列 × 四个类别, like the other apps).
     pub fn sample(kind: pureoffice_opc::chart::ChartKind) -> ChartBlock {
         use pureoffice_opc::chart::{Chart, ChartKind, Series};
-        let series = |name: &str, values: [f64; 4]| Series { name: name.into(), values: values.iter().map(|v| Some(*v)).collect(), category_formula: None, value_formula: None, plot: None };
+        let series = |name: &str, values: [f64; 4]| Series { name: name.into(), values: values.iter().map(|v| Some(*v)).collect(), category_formula: None, value_formula: None, plot: None, x: None };
         let mut chart = Chart { title: "图表标题".into(), kind: ChartKind::Column, categories: ["类别 1", "类别 2", "类别 3", "类别 4"].map(String::from).to_vec(), series: vec![series("系列 1", [4.3, 2.5, 3.5, 4.5]), series("系列 2", [2.4, 4.4, 1.8, 2.8]), series("系列 3", [2., 2., 3., 5.])], colors: vec![] };
         if kind == ChartKind::Pie { chart.series.truncate(1); }
         let _ = chart.set_kind(kind);

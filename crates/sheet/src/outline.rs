@@ -5,7 +5,7 @@
 //! rows' and columns' hidden flags; the levels live on [`SheetExt`].
 
 use crate::{Workbook, column_name, ext::SheetExt, printing::Rect};
-use pureoffice_opc::{Package, xml::parse};
+use pureoffice_opc::{Package, xml::{parse, without_attr}};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Excel's deepest outline level.
@@ -168,9 +168,7 @@ pub(crate) fn read_sheet(xml: &str, s: &mut SheetExt) {
 
 /// `tag` (a start tag without its `>` / `/>`) with `name` set or removed.
 pub(crate) fn set_attr(tag: &str, name: &str, value: Option<String>) -> String {
-    let mut s = tag.to_string();
-    let key = format!(" {name}=\"");
-    if let Some(i) = s.find(&key) { let e = s[i + key.len()..].find('"').map_or(s.len(), |e| i + key.len() + e + 1); s.replace_range(i..e, ""); }
+    let mut s = without_attr(tag, name);
     if let Some(v) = value { s.push_str(&format!(" {name}=\"{v}\"")); }
     s
 }

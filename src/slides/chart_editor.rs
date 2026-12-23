@@ -115,7 +115,7 @@ mod tests {
     use pureoffice_opc::chart::{Chart,ChartKind,Series,SeriesPlot};
 
     fn combo_chart(count:usize)->Chart{
-        let series=(0..count).map(|index|Series{name:format!("Series {index}"),values:vec![Some(index as f64+1.),None,Some(index as f64+3.)],category_formula:None,value_formula:None,plot:Some(if index+1==count{SeriesPlot::Line}else{SeriesPlot::Column})}).collect();
+        let series=(0..count).map(|index|Series{name:format!("Series {index}"),values:vec![Some(index as f64+1.),None,Some(index as f64+3.)],category_formula:None,value_formula:None,plot:Some(if index+1==count{SeriesPlot::Line}else{SeriesPlot::Column}),x:None}).collect();
         Chart{title:"Series editor".into(),kind:ChartKind::Combo,categories:vec!["A".into(),"B".into(),"C".into()],series,colors:vec![]}
     }
     fn referenced_name_presentation()->(pureoffice_slides::Presentation,u32,String){

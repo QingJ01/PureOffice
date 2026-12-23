@@ -34,7 +34,7 @@ pub mod custom_shows;
 use pureoffice_opc::chart::{Chart, has_explicit_axes, supported_chart};
 use pureoffice_opc::{FileKind, Package, REL, Rel, next_rel_id};
 use std::collections::{HashMap,HashSet};
-use xml::{El, esc, parse};
+use xml::{El, esc, parse, start_tag, without_attr};
 
 pub const EMU_PER_PT: f64 = 12700.;
 pub const DEFAULT_TEXT_MARGINS:[i64;4]=[91_440,45_720,91_440,45_720];
@@ -971,14 +971,11 @@ impl Presentation {
         let Some(root) = parse(&xml) else { return };
         let mut out = xml.clone();
         if let Some(show) = root.el("showPr") {
-            let (a, b) = show.span;
-            let tag_end = out[a..b].find('>').map(|i| a + i).unwrap_or(b);
-            let tag = &out[a..tag_end];
-            let closed = tag.ends_with('/');
-            let mut cleaned = tag.trim_end_matches('/').split_once(" loop=\"").map(|(x, rest)| format!("{x}{}", rest.split_once('"').map(|(_, y)| y).unwrap_or(""))).unwrap_or_else(|| tag.trim_end_matches('/').to_string());
+            let (end, closed) = start_tag(&xml, show);
+            let tag = show.span.0..end - 1 - closed as usize;
+            let mut cleaned = without_attr(&xml[tag.clone()], "loop");
             if on { cleaned.push_str(r#" loop="1""#); }
-            if closed { cleaned.push('/'); }
-            out.replace_range(a..tag_end, &cleaned);
+            out.replace_range(tag, &cleaned);
         } else if on {
             let new = r#"<p:showPr loop="1" showNarration="1"/>"#;
             let at = ["clrMru", "extLst"].iter().filter_map(|t| root.el(t).map(|e| e.span.0)).min();
@@ -2554,12 +2551,11 @@ fn write_slide(s: &Slide, _pkg: &Package) -> String {
 /// `show="0"` on the slide root for 隐藏幻灯片; dropped again when shown.
 fn set_show_attr(xml: &mut String, hidden: bool) {
     let Some(root) = parse(xml) else { return };
-    let start = root.span.0;
-    let Some(end) = xml[start..].find('>').map(|i| start + i) else { return };
-    let tag = &xml[start..end];
-    let cleaned = tag.split_once(" show=\"").map(|(a, rest)| format!("{a}{}", rest.split_once('"').map(|(_, b)| b).unwrap_or(""))).unwrap_or_else(|| tag.to_string());
-    let new = if hidden { format!(r#"{} show="0""#, cleaned.trim_end_matches('/')) + if cleaned.ends_with('/') { "/" } else { "" } } else { cleaned };
-    xml.replace_range(start..end, &new);
+    let (end, closed) = start_tag(xml, &root);
+    let tag = root.span.0..end - 1 - closed as usize;
+    let mut new = without_attr(&xml[tag.clone()], "show");
+    if hidden { new.push_str(r#" show="0""#); }
+    xml.replace_range(tag, &new);
 }
 
 fn read_transition(root: &El) -> Transition {

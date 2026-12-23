@@ -541,7 +541,7 @@ fn renamed_chart_xml(xml:&str,old_name:&str,new_name:&str)->Result<String,Error>
     let mut edits=vec![];
     for kind in plot.children.iter().filter(|node|node.name.ends_with("Chart")) {
         for series in kind.children.iter().filter(|node|node.name=="ser") {
-            for slot in ["tx","cat","val"] {
+            for slot in ["tx","cat","val","xVal","yVal"] {
                 let Some(slot)=series.child(slot) else {continue};
                 for reference in slot.children.iter().filter(|node|matches!(node.name.as_str(),"strRef"|"numRef"|"multiLvlStrRef")) {
                     for formula in reference.children.iter().filter(|node|node.name=="f") {
@@ -1127,7 +1127,7 @@ mod tests {
             title: "Quarterly".into(),
             kind: ChartKind::Column,
             categories: vec!["Q1".into(), "Q2".into()],
-            series: vec![Series { name: "Sales".into(), values: vec![Some(2.), Some(3.)], category_formula: None, value_formula: None, plot: None }],
+            series: vec![Series { name: "Sales".into(), values: vec![Some(2.), Some(3.)], category_formula: None, value_formula: None, plot: None, x: None }],
             colors: vec![],
         }
     }
@@ -1159,13 +1159,50 @@ mod tests {
         let cat=if horizontal {"'O''Brien Data'!$B$1:$D$1"} else {"'O''Brien Data'!$A$2:$A$4"};
         let defs=if horizontal {[("Sales","'O''Brien Data'!$A$2","'O''Brien Data'!$B$2:$D$2"),("Profit","'O''Brien Data'!$A$3","'O''Brien Data'!$B$3:$D$3")]} else {[("Sales","'O''Brien Data'!$B$1","'O''Brien Data'!$B$2:$B$4"),("Profit","'O''Brien Data'!$C$1","'O''Brien Data'!$C$2:$C$4")]};
         let count=if pie {1} else {2};
-        let series=defs.iter().take(count).map(|(name,_,value)|Series{name:(*name).into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some(cat.into()),value_formula:Some((*value).into()),plot:None}).collect();
+        let series=defs.iter().take(count).map(|(name,_,value)|Series{name:(*name).into(),values:vec![Some(1.),Some(2.),Some(3.)],category_formula:Some(cat.into()),value_formula:Some((*value).into()),plot:None,x:None}).collect();
         let chart=Chart{title:"Imported title".into(),kind:if pie {ChartKind::Pie}else{ChartKind::Column},categories:vec!["old-0".into(),"old-1".into(),"old-2".into()],series,colors:vec![Some(0x112233)]};
         let part=wb.add_chart(1,chart,None).unwrap();
         let bytes=wb.save(FileKind::Xlsx).unwrap();
         let mut pkg=Package::read(&bytes).unwrap();
         pkg.put(&part,hand_authored_chart(horizontal,pie),Some(CHART_CT));
         (pkg.write(),part)
+    }
+
+    /// An imported scatter chart: each series' X values survive a new title,
+    /// and a renamed sheet is renamed in its references.
+    #[test]
+    fn imported_scatter_keeps_each_series_x_values_and_follows_a_sheet_name() {
+        let mut wb=Workbook::new("scatter");
+        for (r,row) in [["X1","A","X2","B"],["1","3","100","5"],["2","4","200","6"]].iter().enumerate() {for (c,v) in row.iter().enumerate() {wb.model.set_user_input(0,r as i32+1,c as i32+1,v).unwrap();}}
+        wb.rename_sheet(0,"Data").unwrap();
+        let at=|col:char|Some(format!("'Data'!${col}$2:${col}$3"));
+        let chart=Chart{title:"Trials".into(),kind:ChartKind::Scatter,categories:vec!["1".into(),"2".into()],series:vec![
+            Series{name:"A".into(),values:vec![Some(3.),Some(4.)],category_formula:at('A'),value_formula:at('B'),plot:None,x:None},
+            Series{name:"B".into(),values:vec![Some(5.),Some(6.)],category_formula:at('C'),value_formula:at('D'),plot:None,x:Some(vec!["100".into(),"200".into()])}],colors:vec![]};
+        let part=wb.add_chart(0,chart.clone(),None).unwrap();
+        let mut wb=Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"scatter").unwrap();
+        assert_eq!(wb.charts[0].chart,chart);
+        wb.rename_sheet(0,"New Data").unwrap();
+        wb.configure_chart(&part,"Edited".into(),ChartKind::Scatter,None).unwrap();
+        let saved=wb.save(FileKind::Xlsx).unwrap();let back=Workbook::open(&saved,FileKind::Xlsx,"scatter").unwrap();
+        let mut want=chart;want.title="Edited".into();
+        for s in &mut want.series {for f in [&mut s.category_formula,&mut s.value_formula] {*f=f.as_ref().map(|f|f.replace("Data","New Data"));}}
+        assert_eq!(back.charts[0].chart,want);
+        assert!(!Package::read(&saved).unwrap().text(&part).unwrap().contains("'Data'!"));
+    }
+
+    /// Every kind of chart takes a new title and colors after the file is opened again.
+    #[test]
+    fn reopened_charts_of_every_kind_take_a_new_title_and_colors() {
+        for kind in ChartKind::ALL.into_iter().filter(|kind|*kind!=ChartKind::Combo) {
+            let mut chart=sample();chart.categories=vec!["1".into(),"2".into()];chart.set_kind(kind).unwrap();
+            let mut wb=Workbook::new("kinds");let part=wb.add_chart(0,chart.clone(),None).unwrap();
+            let mut wb=Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"kinds").unwrap();
+            wb.configure_chart(&part,"Edited".into(),kind,None).unwrap_or_else(|e|panic!("{kind:?}: {e}"));
+            wb.set_chart_colors(&part,vec![Some(0x123456)]).unwrap_or_else(|e|panic!("{kind:?}: {e}"));
+            chart.title="Edited".into();chart.colors=vec![Some(0x123456)];
+            assert_eq!(Workbook::open(&wb.save(FileKind::Xlsx).unwrap(),FileKind::Xlsx,"kinds").unwrap().charts[0].chart,chart,"{kind:?}");
+        }
     }
 
     fn without_series_name_cache(xml:&str)->String {
@@ -1935,11 +1972,11 @@ mod tests {
         for kind in [ChartKind::Column, ChartKind::Bar, ChartKind::Line, ChartKind::Pie] {
             let pie = kind == ChartKind::Pie;
             let series = if pie {
-                vec![Series { name: "Slices".into(), values: vec![Some(1.), Some(2.), Some(3.), Some(4.)], category_formula: None, value_formula: None, plot: None }]
+                vec![Series { name: "Slices".into(), values: vec![Some(1.), Some(2.), Some(3.), Some(4.)], category_formula: None, value_formula: None, plot: None, x: None }]
             } else {
                 vec![
-                    Series { name: "Default".into(), values: vec![Some(1.), Some(2.), Some(3.), Some(4.)], category_formula: None, value_formula: None, plot: None },
-                    Series { name: "Colored".into(), values: vec![Some(4.), Some(3.), Some(2.), Some(1.)], category_formula: None, value_formula: None, plot: None },
+                    Series { name: "Default".into(), values: vec![Some(1.), Some(2.), Some(3.), Some(4.)], category_formula: None, value_formula: None, plot: None, x: None },
+                    Series { name: "Colored".into(), values: vec![Some(4.), Some(3.), Some(2.), Some(1.)], category_formula: None, value_formula: None, plot: None, x: None },
                 ]
             };
             let colors = if pie { vec![None, Some(0x123456), None, Some(0xABCDEF)] } else { vec![None, Some(0x123456)] };

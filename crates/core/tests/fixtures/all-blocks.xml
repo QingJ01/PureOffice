@@ -112,6 +112,7 @@
 <text-box shape="wedgeRectCallout" width="180" height="90" fill="light-yellow">标注文字</text-box>
 <chart type="combo" width="400" height="240" title="销量&#10;对比" colors="#4472C4,"><category>一月</category><category>二月</category><series name="收入" values="10,12.5" plot="column"/><series name="增长" values=",3" plot="line"/></chart>
 <chart type="pie" width="300" height="200" title="份额"><category>甲</category><category>乙</category><series name="占比" values="60,40"/></chart>
+<chart type="scatter" width="300" height="200" title="对照"><category>1</category><category>2</category><series name="甲" values="3,4"/><series name="乙" values="5,6,7" own-x="true"><x>100</x><x>200</x><x>&lt;远&gt;</x></series><series name="丙" values="8" own-x="true"></series></chart>
 <text-box shape="rect" width="200" height="80" art-fill="red" art-outline="blue" art-outline-width="2" art-shadow="true" art-size="48">艺术字</text-box>
 <whiteboard type="blank"/>
 <sheet token="shtabc"/>

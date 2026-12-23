@@ -45,7 +45,15 @@ pub struct Series {
     pub category_formula: Option<String>,
     pub value_formula: Option<String>,
     pub plot: Option<SeriesPlot>,
+    /// 散点图: this series' own X values, when they aren't the chart's
+    /// `categories`. The other kinds keep them, unused, for switching back.
+    pub x: Option<Vec<String>>,
 }
+
+/// The heading of a column of [`Series::x`] in the data sheets of the chart
+/// editors, 中文 / English.
+pub const X_HEAD: (&str, &str) = ("X 值（下一系列）", "X values (next series)");
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chart {
     pub title: String,
@@ -105,6 +113,58 @@ fn title_only_chart(root: &Node) -> Option<Chart> {
 }
 
 impl Chart {
+    /// A scatter series' X values: its own, else the ones the chart shares.
+    pub fn series_x<'a>(&'a self, s: &'a Series) -> &'a [String] { s.x.as_deref().unwrap_or(&self.categories) }
+
+    /// The data sheet: `corner` and the series names, then a row per category.
+    /// X values a scatter series has to itself are a column of their own
+    /// before its values, headed `x_head`.
+    pub fn data_rows(&self, corner: &str, x_head: &str) -> Vec<Vec<String>> {
+        let own = |s: &Series| s.x.is_some() && self.kind == ChartKind::Scatter;
+        let mut n = self.categories.len();
+        if self.series.iter().any(own) { n = self.series.iter().map(|s| s.values.len().max(self.series_x(s).len())).fold(n, usize::max); }
+        let mut rows = vec![vec![corner.to_string()]];
+        rows.extend((0..n).map(|i| vec![self.categories.get(i).cloned().unwrap_or_default()]));
+        for s in &self.series {
+            if own(s) { for (i, row) in rows.iter_mut().enumerate() { row.push(if i == 0 { x_head.into() } else { self.series_x(s).get(i - 1).cloned().unwrap_or_default() }); } }
+            for (i, row) in rows.iter_mut().enumerate() { row.push(if i == 0 { s.name.clone() } else { s.values.get(i - 1).copied().flatten().map(|v| v.to_string()).unwrap_or_default() }); }
+        }
+        rows
+    }
+
+    /// Takes the columns headed [`X_HEAD`] back out of a data sheet: for each
+    /// series column left, the X values it had to itself.
+    pub fn take_x_columns(rows: &mut [Vec<String>]) -> Vec<Option<Vec<String>>> {
+        let (mut own, mut col) = (vec![], 1);
+        while col < rows.first().map_or(0, Vec::len) {
+            let x_at = |c: usize| rows[0].get(c).map(|h| h == X_HEAD.0 || h == X_HEAD.1);
+            own.push((x_at(col) == Some(true) && x_at(col + 1) == Some(false)).then(|| {
+                let mut x: Vec<String> = rows.iter_mut().map(|r| if col < r.len() { r.remove(col) } else { String::new() }).collect();
+                x.remove(0);
+                x
+            }));
+            col += 1;
+        }
+        own
+    }
+
+    /// Gives a scatter chart read from a data sheet the columns
+    /// [`Chart::take_x_columns`] took out. Such series are not all as long, so
+    /// the blank cells below the shorter ones are no points.
+    pub fn set_own_x(&mut self, own: Vec<Option<Vec<String>>>) {
+        if self.kind != ChartKind::Scatter || own.iter().all(Option::is_none) { return; }
+        fn end<T>(v: &[T], filled: impl Fn(&T) -> bool) -> usize { v.iter().rposition(filled).map_or(0, |i| i + 1) }
+        let text = |s: &String| !s.trim().is_empty();
+        let shared = self.series.iter().zip(&own).filter(|(_, x)| x.is_none()).map(|(s, _)| end(&s.values, Option::is_some)).fold(end(&self.categories, text), usize::max);
+        self.categories.truncate(shared);
+        for (s, x) in self.series.iter_mut().zip(own) {
+            let Some(mut x) = x else { s.values.truncate(shared); continue };
+            x.truncate(end(&x, text));
+            s.values.truncate(end(&s.values, Option::is_some).max(x.len()));
+            s.x = Some(x).filter(|x| *x != self.categories);
+        }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.kind != ChartKind::Combo {
             if self.series.iter().any(|series| series.plot.is_some()) { return Err("Only combo charts may assign a plot per series"); }
@@ -181,18 +241,23 @@ impl Chart {
         let (cat_tag, val_tag) = if kind == ChartKind::Scatter { ("xVal", "yVal") } else { ("cat", "val") };
         let title = root.find("title").map(title_text).unwrap_or_default();
         let mut chart = Chart { title, kind, categories: vec![], series: vec![], colors: vec![] };
+        let mut xs = vec![];
         for s in node.children.iter().filter(|n| n.name == "ser") {
             let cat = s.child(cat_tag);
-            if chart.categories.is_empty() { chart.categories = cat.and_then(|n| n.find("strCache").or_else(|| n.find("strLit")).or_else(|| n.find("numCache")).or_else(|| n.find("numLit"))).map(points).unwrap_or_default(); }
+            let labels = || cat.and_then(|n| n.find("strCache").or_else(|| n.find("strLit")).or_else(|| n.find("numCache")).or_else(|| n.find("numLit"))).map(points).unwrap_or_default();
+            if kind == ChartKind::Scatter { xs.push(labels()); }
+            if chart.categories.is_empty() { chart.categories = labels(); }
             let val = s.child(val_tag)?;
             let values = val.find("numCache").or_else(|| val.find("numLit")).map(points).unwrap_or_default().iter().map(|s| s.parse::<f64>().ok().filter(|v| v.is_finite())).collect();
             chart.series.push(Series { name: s.child("tx").and_then(|n| n.find("v")).map(Node::texts).unwrap_or_default(), values,
-                category_formula: cat.and_then(|n| n.find("f")).map(Node::texts), value_formula: val.find("f").map(Node::texts), plot: None });
+                category_formula: cat.and_then(|n| n.find("f")).map(Node::texts), value_formula: val.find("f").map(Node::texts), plot: None, x: None });
             if !kind.point_colors() {
                 let sppr = if kind == ChartKind::Scatter { s.child("marker").and_then(|m| m.child("spPr")).or_else(|| s.child("spPr")) } else { s.child("spPr") };
                 chart.colors.push(sppr.and_then(|sp|color_from_sppr(sp,kind.lines() && kind != ChartKind::Scatter)));
             }
         }
+        // Every scatter series says where its own points are.
+        for (s, x) in chart.series.iter_mut().zip(xs) { if x != chart.categories { s.x = Some(x); } }
         if kind.point_colors() {
             for series in node.children.iter().filter(|n| n.name == "ser") {
                 for point in series.children.iter().filter(|n| n.name == "dPt") {
@@ -216,16 +281,17 @@ impl Chart {
     }
 
     fn series_xml(&self, i: usize, s: &Series) -> String {
-        let cats: String = self.categories.iter().enumerate().map(|(i, c)| format!("<c:pt idx=\"{i}\"><c:v>{}</c:v></c:pt>", esc(c))).collect();
-        let cp = format!("<c:ptCount val=\"{}\"/>{cats}", self.categories.len());
-        // Scatter X values are numbers when every category reads as one.
-        let numeric_x = self.kind == ChartKind::Scatter && !self.categories.is_empty() && self.categories.iter().all(|c| c.trim().parse::<f64>().is_ok_and(f64::is_finite));
+        let labels = if self.kind == ChartKind::Scatter { self.series_x(s) } else { &self.categories };
+        let cats: String = labels.iter().enumerate().map(|(i, c)| format!("<c:pt idx=\"{i}\"><c:v>{}</c:v></c:pt>", esc(c))).collect();
+        let cp = format!("<c:ptCount val=\"{}\"/>{cats}", labels.len());
+        // Scatter X values are numbers when every one of them reads as one.
+        let numeric_x = self.kind == ChartKind::Scatter && !labels.is_empty() && labels.iter().all(|c| c.trim().parse::<f64>().is_ok_and(f64::is_finite));
         let cat = match (&s.category_formula, numeric_x) {
             (Some(f), false) => format!("<c:strRef><c:f>{}</c:f><c:strCache>{cp}</c:strCache></c:strRef>", esc(f)),
             (None, false) => format!("<c:strLit>{cp}</c:strLit>"),
             (f, true) => {
-                let pts: String = self.categories.iter().enumerate().map(|(i, c)| format!("<c:pt idx=\"{i}\"><c:v>{}</c:v></c:pt>", esc(c.trim()))).collect();
-                let cache = format!("<c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>{pts}", self.categories.len());
+                let pts: String = labels.iter().enumerate().map(|(i, c)| format!("<c:pt idx=\"{i}\"><c:v>{}</c:v></c:pt>", esc(c.trim()))).collect();
+                let cache = format!("<c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>{pts}", labels.len());
                 match f { Some(f) => format!("<c:numRef><c:f>{}</c:f><c:numCache>{cache}</c:numCache></c:numRef>", esc(f)), None => format!("<c:numLit>{cache}</c:numLit>") }
             }
         };
@@ -239,7 +305,9 @@ impl Chart {
             self.colors.iter().take(10000).enumerate().filter_map(|(idx, color)| color.map(|color| format!("<c:dPt><c:idx val=\"{idx}\"/>{}</c:dPt>", color_sppr(color)))).collect()
         } else { String::new() };
         let (cat_tag, val_tag) = if self.kind == ChartKind::Scatter { ("xVal", "yVal") } else { ("cat", "val") };
-        format!("<c:ser><c:idx val=\"{i}\"/><c:order val=\"{i}\"/><c:tx><c:v>{}</c:v></c:tx>{color}{pie_colors}<c:{cat_tag}>{cat}</c:{cat_tag}><c:{val_tag}>{val}</c:{val_tag}></c:ser>", esc(&s.name))
+        // A scatter series without any X values counts 1, 2, 3 ….
+        let cat = if self.kind == ChartKind::Scatter && s.category_formula.is_none() && s.x.as_ref().is_some_and(Vec::is_empty) { String::new() } else { format!("<c:{cat_tag}>{cat}</c:{cat_tag}>") };
+        format!("<c:ser><c:idx val=\"{i}\"/><c:order val=\"{i}\"/><c:tx><c:v>{}</c:v></c:tx>{color}{pie_colors}{cat}<c:{val_tag}>{val}</c:{val_tag}></c:ser>", esc(&s.name))
     }
 
     fn to_single_type_xml(&self) -> String {
@@ -505,7 +573,7 @@ fn strict_series(series: &StrictNode, plot: SeriesPlot) -> Option<(Series, Vec<S
     let (value_formula, values) = strict_values(value)?;
     let name = match series.child(CHART_NS, "tx") { Some(title) => strict_text(title, true)?, None => String::new() };
     let color = match series.child(CHART_NS, "spPr") { Some(properties) => strict_color(properties, plot == SeriesPlot::Line)?, None => None };
-    Some((Series { name, values, category_formula, value_formula, plot: Some(plot) }, categories, color, idx, order))
+    Some((Series { name, values, category_formula, value_formula, plot: Some(plot),x:None }, categories, color, idx, order))
 }
 
 fn strict_rgb_fill(fill: Option<&StrictNode>) -> Option<Option<u32>> {
@@ -900,7 +968,7 @@ pub fn global_series_order(text: &str) -> Option<Vec<usize>> {
     let root = xml::parse(text)?;
     let plot = root.find("plotArea")?;
     if plot.children.iter().filter(|node| node.name.ends_with("Chart")).count() > 1 { return parse_combo(text).map(|(_, order)| order); }
-    let node = plot.children.iter().find(|node| matches!(node.name.as_str(), "barChart" | "lineChart" | "pieChart"))?;
+    let node = plot.children.iter().find(|node| node.name.ends_with("Chart"))?;
     Some(node.children.iter().filter(|series| series.name == "ser").enumerate().map(|(index, _)| index).collect())
 }
 
@@ -1025,10 +1093,10 @@ mod tests {
         Chart {
             title: "Income & costs".into(), kind: ChartKind::Combo, categories: vec!["Q1".into(), "Q2".into()],
             series: vec![
-                Series { name: "Column one".into(), values: vec![Some(10.), None], category_formula: Some("Data!$A$2:$A$3".into()), value_formula: Some("Data!$B$2:$B$3".into()), plot: Some(SeriesPlot::Column) },
-                Series { name: "Line one".into(), values: vec![Some(2.), Some(4.)], category_formula: Some("Data!$A$2:$A$3".into()), value_formula: Some("Data!$C$2:$C$3".into()), plot: Some(SeriesPlot::Line) },
-                Series { name: "Column two".into(), values: vec![Some(30.), Some(40.)], category_formula: Some("Data!$A$2:$A$3".into()), value_formula: Some("Data!$D$2:$D$3".into()), plot: Some(SeriesPlot::Column) },
-                Series { name: "Line two".into(), values: vec![Some(5.), Some(6.)], category_formula: Some("Data!$A$2:$A$3".into()), value_formula: Some("Data!$E$2:$E$3".into()), plot: Some(SeriesPlot::Line) },
+                Series { name: "Column one".into(), values: vec![Some(10.), None], category_formula: Some("Data!$A$2:$A$3".into()), value_formula: Some("Data!$B$2:$B$3".into()), plot: Some(SeriesPlot::Column), x: None },
+                Series { name: "Line one".into(), values: vec![Some(2.), Some(4.)], category_formula: Some("Data!$A$2:$A$3".into()), value_formula: Some("Data!$C$2:$C$3".into()), plot: Some(SeriesPlot::Line), x: None },
+                Series { name: "Column two".into(), values: vec![Some(30.), Some(40.)], category_formula: Some("Data!$A$2:$A$3".into()), value_formula: Some("Data!$D$2:$D$3".into()), plot: Some(SeriesPlot::Column), x: None },
+                Series { name: "Line two".into(), values: vec![Some(5.), Some(6.)], category_formula: Some("Data!$A$2:$A$3".into()), value_formula: Some("Data!$E$2:$E$3".into()), plot: Some(SeriesPlot::Line), x: None },
             ],
             colors: vec![Some(0x12_34_56), Some(0x65_43_21), None, Some(0xAB_CDEF)],
         }
@@ -1073,18 +1141,18 @@ mod tests {
     fn chart_round_trip_all_kinds() {
         for kind in [ChartKind::Column, ChartKind::Bar, ChartKind::Line, ChartKind::Pie] {
             let values = if kind == ChartKind::Pie { vec![Some(2.5), None, Some(7.)] } else { vec![Some(-2.5), None, Some(7.)] };
-            let c = Chart { title: "收入 & 成本".into(), kind, categories: vec!["一月".into(), "二月".into(), "三月".into()], series: vec![Series { name: "销售".into(), values, category_formula: Some("'Data'!$A$2:$A$4".into()), value_formula: Some("'Data'!$B$2:$B$4".into()), plot: None }], colors: if kind == ChartKind::Pie { vec![Some(0x4472C4), None, Some(0xED7D31)] } else { vec![Some(0x4472C4)] } };
+            let c = Chart { title: "收入 & 成本".into(), kind, categories: vec!["一月".into(), "二月".into(), "三月".into()], series: vec![Series { name: "销售".into(), values, category_formula: Some("'Data'!$A$2:$A$4".into()), value_formula: Some("'Data'!$B$2:$B$4".into()), plot: None, x: None }], colors: if kind == ChartKind::Pie { vec![Some(0x4472C4), None, Some(0xED7D31)] } else { vec![Some(0x4472C4)] } };
             assert_eq!(Chart::parse(&c.to_xml()).unwrap(), c);
         }
-        let negative_pie = Chart { title: "收入".into(), kind: ChartKind::Pie, categories: vec!["一月".into()], series: vec![Series { name: "销售".into(), values: vec![Some(-2.5)], category_formula: None, value_formula: None, plot: None }], colors: vec![] };
+        let negative_pie = Chart { title: "收入".into(), kind: ChartKind::Pie, categories: vec!["一月".into()], series: vec![Series { name: "销售".into(), values: vec![Some(-2.5)], category_formula: None, value_formula: None, plot: None, x: None }], colors: vec![] };
         assert!(Chart::parse(&negative_pie.to_xml()).is_none());
     }
 
     #[test]
     fn new_chart_kinds_round_trip_with_their_grouping_and_axes() {
         let two = |kind: ChartKind, cats: Vec<&str>| Chart { title: "新图表".into(), kind, categories: cats.iter().map(|c| c.to_string()).collect(),
-            series: vec![Series { name: "甲".into(), values: vec![Some(1.), None, Some(3.)], category_formula: Some("'Data'!$A$2:$A$4".into()), value_formula: Some("'Data'!$B$2:$B$4".into()), plot: None },
-                Series { name: "乙".into(), values: vec![Some(2.), Some(5.), Some(1.5)], category_formula: Some("'Data'!$A$2:$A$4".into()), value_formula: Some("'Data'!$C$2:$C$4".into()), plot: None }],
+            series: vec![Series { name: "甲".into(), values: vec![Some(1.), None, Some(3.)], category_formula: Some("'Data'!$A$2:$A$4".into()), value_formula: Some("'Data'!$B$2:$B$4".into()), plot: None, x: None },
+                Series { name: "乙".into(), values: vec![Some(2.), Some(5.), Some(1.5)], category_formula: Some("'Data'!$A$2:$A$4".into()), value_formula: Some("'Data'!$C$2:$C$4".into()), plot: None, x: None }],
             colors: if kind.point_colors() { vec![Some(0x4472C4), None, Some(0xED7D31)] } else { vec![Some(0x4472C4), Some(0x70AD47)] } };
         let marks = [(ChartKind::StackedColumn, "<c:grouping val=\"stacked\"/>"), (ChartKind::PercentColumn, "<c:grouping val=\"percentStacked\"/>"), (ChartKind::StackedBar, "<c:barDir val=\"bar\"/><c:grouping val=\"stacked\"/>"), (ChartKind::PercentBar, "<c:barDir val=\"bar\"/><c:grouping val=\"percentStacked\"/>"),
             (ChartKind::Area, "<c:areaChart><c:grouping val=\"standard\"/>"), (ChartKind::StackedArea, "<c:areaChart><c:grouping val=\"stacked\"/>"), (ChartKind::PercentArea, "<c:areaChart><c:grouping val=\"percentStacked\"/>"),
@@ -1096,6 +1164,42 @@ mod tests {
             assert_eq!(Chart::parse(&xml).unwrap(), chart, "{kind:?}");
             assert!(has_explicit_axes(&xml) != kind.point_colors(), "{kind:?}");
         }
+        // A series with X values of its own keeps them: numbers, text, fewer
+        // than the others or none at all.
+        for own in [vec!["100", "200", "3e2"], vec!["x", "", "2"], vec!["100"], vec![]] {
+            let mut c = two(ChartKind::Scatter, vec!["1", "2.5", "4"]);
+            c.series[1].category_formula = (!own.is_empty()).then(|| "'Data'!$E$2:$E$4".to_string());
+            c.series[1].x = Some(own.iter().map(|x| x.to_string()).collect());
+            let xml = c.to_xml_validated().unwrap();
+            assert_eq!((xml.matches("<c:xVal>").count(), xml.contains("$E$2:$E$4</c:f><c:numCache>")), (1 + !own.is_empty() as usize, own.first() == Some(&"100")), "{xml}");
+            assert_eq!(Chart::parse(&xml).unwrap(), c, "{own:?}");
+            // …in the data sheet too, where a changed cell is all that changes.
+            let sheet = |c: &Chart, edit: &dyn Fn(&mut Vec<Vec<String>>)| {
+                let mut rows = c.data_rows("", X_HEAD.1);
+                edit(&mut rows);
+                let own = Chart::take_x_columns(&mut rows);
+                let mut back = c.clone();
+                back.categories = rows[1..].iter().map(|r| r[0].clone()).collect();
+                for (i, s) in back.series.iter_mut().enumerate() { s.x = None; s.name = rows[0][i + 1].clone(); s.values = rows[1..].iter().map(|r| r[i + 1].parse().ok()).collect(); }
+                back.set_own_x(own);
+                back
+            };
+            assert_eq!(c.data_rows("", X_HEAD.0)[0], ["", "甲", X_HEAD.0, "乙"]);
+            assert_eq!(sheet(&c, &|_| {}), c, "{own:?}");
+            let longer = sheet(&c, &|rows| rows.push(["", "", "7", "8"].map(String::from).to_vec()));
+            assert_eq!((longer.categories.len(), longer.series[0].values.len(), longer.series[1].values.last(), longer.series[1].x.as_ref().unwrap()[3].as_str()), (3, 3, Some(&Some(8.)), "7"));
+            assert_eq!(sheet(&c, &|rows| for r in rows { r.remove(2); }).series[1].x, None);
+            // Another kind and back: the X values are still there, and no other kind writes them.
+            let mut turned = c.clone();
+            turned.set_kind(ChartKind::Column).unwrap();
+            assert_eq!((turned.data_rows("", X_HEAD.0)[0].len(), Chart::parse(&turned.to_xml()).unwrap().series[1].x.as_ref()), (3, None));
+            turned.set_kind(ChartKind::Scatter).unwrap();
+            assert_eq!(turned, c);
+        }
+        // The same X values again are the shared ones.
+        let mut same = two(ChartKind::Scatter, vec!["1", "2.5", "4"]);
+        same.set_own_x(vec![None, Some(["1", "2.5", "4"].map(String::from).to_vec())]);
+        assert_eq!(same, two(ChartKind::Scatter, vec!["1", "2.5", "4"]));
         // Text X values stay text; a negative doughnut is refused.
         let text_x = two(ChartKind::Scatter, vec!["a", "b", "c"]);
         assert!(text_x.to_xml().contains("<c:xVal><c:strRef>"));
@@ -1118,7 +1222,7 @@ mod tests {
         let rich = "<c:title><c:tx><c:rich>\n  <a:bodyPr/>\n  <a:p>\n    <a:r><a:t>Sales</a:t></a:r>\n  </a:p>\n  <a:p><a:r><a:rPr b=\"1\"/><a:t>2026</a:t></a:r><a:br/><a:r><a:t>Q1 </a:t></a:r><a:fld id=\"x\"><a:t>plan</a:t></a:fld></a:p>\n</c:rich></c:tx><c:overlay val=\"0\"/></c:title>";
         let title_only = format!("<c:chartSpace xmlns:c=\"c\" xmlns:a=\"a\"><c:chart>{rich}<c:autoTitleDeleted val=\"0\"/></c:chart></c:chartSpace>");
         assert_eq!(Chart::parse(&title_only).unwrap().title, "Sales\n2026\nQ1 plan");
-        let plotted = Chart { title: "Old".into(), kind: ChartKind::Column, categories: vec!["Q1".into()], series: vec![Series { name: "S".into(), values: vec![Some(1.)], category_formula: None, value_formula: None, plot: None }], colors: vec![] };
+        let plotted = Chart { title: "Old".into(), kind: ChartKind::Column, categories: vec!["Q1".into()], series: vec![Series { name: "S".into(), values: vec![Some(1.)], category_formula: None, value_formula: None, plot: None, x: None }], colors: vec![] };
         let xml = plotted.to_xml().replacen("<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Old</a:t></a:r></a:p></c:rich></c:tx></c:title>", rich, 1);
         assert_eq!(Chart::parse(&xml).unwrap().title, "Sales\n2026\nQ1 plan");
         // Each title line is written as its own paragraph and reads back unchanged.
@@ -1136,9 +1240,9 @@ mod tests {
         let mut chart = Chart {
             title: "Colors".into(), kind: ChartKind::Line, categories: vec!["A".into()],
             series: vec![
-                Series { name: "One".into(), values: vec![Some(1.)], category_formula: None, value_formula: None, plot: None },
-                Series { name: "Two".into(), values: vec![Some(2.)], category_formula: None, value_formula: None, plot: None },
-                Series { name: "Three".into(), values: vec![Some(3.)], category_formula: None, value_formula: None, plot: None },
+                Series { name: "One".into(), values: vec![Some(1.)], category_formula: None, value_formula: None, plot: None, x: None },
+                Series { name: "Two".into(), values: vec![Some(2.)], category_formula: None, value_formula: None, plot: None, x: None },
+                Series { name: "Three".into(), values: vec![Some(3.)], category_formula: None, value_formula: None, plot: None, x: None },
             ],
             colors: vec![None, Some(0x12_34_56), None],
         };
@@ -1186,7 +1290,7 @@ mod tests {
         for (kind, expected) in baselines {
             let chart = Chart {
                 title: "Baseline".into(), kind, categories: vec!["A".into(), "B".into()],
-                series: vec![Series { name: "Series".into(), values: vec![Some(1.), None], category_formula: None, value_formula: None, plot: None }],
+                series: vec![Series { name: "Series".into(), values: vec![Some(1.), None], category_formula: None, value_formula: None, plot: None, x: None }],
                 colors: vec![],
             };
             assert_eq!(format!("{:x}", Sha256::digest(chart.to_xml().as_bytes())), expected, "{kind:?}");
@@ -1396,7 +1500,7 @@ mod tests {
     #[test]
     fn single_type_parse_keeps_its_existing_axis_tolerance() {
         let chart = Chart { title: "Single".into(), kind: ChartKind::Column, categories: vec!["A".into()],
-            series: vec![Series { name: "One".into(), values: vec![Some(1.)], category_formula: None, value_formula: None, plot: None }], colors: vec![] };
+            series: vec![Series { name: "One".into(), values: vec![Some(1.)], category_formula: None, value_formula: None, plot: None, x: None }], colors: vec![] };
         let with_log_axis = chart.to_xml().replace("<c:orientation val=\"minMax\"/>", "<c:orientation val=\"minMax\"/><c:logBase val=\"10\"/>");
         assert!(Chart::parse(&with_log_axis).is_some());
     }
@@ -1414,7 +1518,7 @@ mod tests {
         chart.series.truncate(1);
         chart.colors.truncate(1);
         chart.series[0].values = vec![Some(1.); 5_000];
-        chart.series.push(Series { name: "Line".into(), values: vec![Some(2.); 5_000], category_formula: None, value_formula: None, plot: Some(SeriesPlot::Line) });
+        chart.series.push(Series { name: "Line".into(), values: vec![Some(2.); 5_000], category_formula: None, value_formula: None, plot: Some(SeriesPlot::Line), x: None });
         chart.series[0].plot = Some(SeriesPlot::Column);
         assert!(chart.validate().is_ok());
         chart.series[1].values.push(Some(2.));
@@ -1425,6 +1529,7 @@ mod tests {
         too_many.series = (0..65).map(|index| Series {
             name: format!("Series {index}"), values: vec![], category_formula: None, value_formula: None,
             plot: Some(if index % 2 == 0 { SeriesPlot::Column } else { SeriesPlot::Line }),
+            x: None,
         }).collect();
         too_many.colors.clear();
         assert!(too_many.validate().is_err());
@@ -1490,7 +1595,7 @@ mod tests {
         assert!(chart.set_kind(ChartKind::Pie).is_err());
         assert_eq!(chart, combo_before_pie);
 
-        let mut invalid = Chart { kind: ChartKind::Column, series: vec![Series { name: "One".into(), values: vec![], category_formula: None, value_formula: None, plot: None }], ..chart.clone() };
+        let mut invalid = Chart { kind: ChartKind::Column, series: vec![Series { name: "One".into(), values: vec![], category_formula: None, value_formula: None, plot: None, x: None }], ..chart.clone() };
         let before = invalid.clone();
         assert!(invalid.set_kind(ChartKind::Combo).is_err());
         assert_eq!(invalid, before);

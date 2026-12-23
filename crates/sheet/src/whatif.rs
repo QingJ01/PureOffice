@@ -5,6 +5,7 @@
 
 use crate::{Workbook, audit::Source, calc, column_name, printing::Rect};
 use calc::cell::CellValue;
+use pureoffice_opc::xml::raw_attr;
 use calc::types::{Cell, CellType};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -526,15 +527,25 @@ pub(crate) fn shift(list: &mut Vec<DataTable>, rows: bool, at: i32, n: i32) {
     }
 }
 
+/// The next `<f t="dataTable" …>`: where it starts, and its start tag up to the `>`.
+fn next_table(xml: &str) -> Option<(usize, &str)> {
+    let mut from = 0;
+    while let Some(i) = xml[from..].find("dataTable").map(|i| from + i) {
+        from = i + 1;
+        let Some(f) = xml[..i].rfind("<f ") else { continue };
+        let tag = &xml[f..xml[f..].find('>').map_or(xml.len(), |e| f + e)];
+        if f + tag.len() > i && raw_attr(tag, "t") == Some("dataTable") { return Some((f, tag)) }
+    }
+    None
+}
+
 /// `<f t="dataTable">`s of a sheet: (anchor cell, table).
 pub(crate) fn read_sheet(xml: &str) -> Vec<DataTable> {
     let mut out = vec![];
-    let mut from = 0;
-    while let Some(i) = xml[from..].find("t=\"dataTable\"").map(|i| from + i) {
-        from = i + 1;
-        let Some(f) = xml[..i].rfind("<f ") else { continue };
-        let tag = &xml[f..f + xml[f..].find('>').unwrap_or(0)];
-        let attr = |k: &str| tag.find(&format!(" {k}=\"")).map(|p| { let s = &tag[p + k.len() + 3..]; s[..s.find('"').unwrap_or(0)].to_string() });
+    let mut rest = xml;
+    while let Some((f, tag)) = next_table(rest) {
+        rest = &rest[f + tag.len()..];
+        let attr = |k: &str| raw_attr(tag, k).map(str::to_string);
         let Some(range) = attr("ref").and_then(|r| crate::autofilter::ref_range(&r).or_else(|| crate::autofilter::cell_ref(&r).map(|(a, b)| (a, b, a, b)))) else { continue };
         let (r1, r2) = (attr("r1").and_then(|r| crate::autofilter::cell_ref(&r)), attr("r2").and_then(|r| crate::autofilter::cell_ref(&r)));
         let flag = |k: &str| attr(k).is_some_and(|v| v == "1" || v == "true");
@@ -546,11 +557,10 @@ pub(crate) fn read_sheet(xml: &str) -> Vec<DataTable> {
 
 /// IronCalc refuses `<f t="dataTable">`: drop them (the cached values stay).
 pub(crate) fn strip(xml: &str) -> Option<String> {
-    if !xml.contains("t=\"dataTable\"") { return None }
+    next_table(xml)?;
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
-    while let Some(i) = rest.find("t=\"dataTable\"") {
-        let f = rest[..i].rfind("<f ").unwrap_or(i);
+    while let Some((f, _)) = next_table(rest) {
         out.push_str(&rest[..f]);
         let after = &rest[f..];
         let close = after.find('>').unwrap_or(after.len() - 1);
@@ -1113,6 +1123,13 @@ mod tests {
         let xml = Package::read(&bytes).unwrap().text("xl/worksheets/sheet1.xml").unwrap();
         assert!(xml.contains("<f t=\"dataTable\" ref=\"B4:B5\" dt2D=\"0\" dtr=\"0\" r1=\"A1\"/>"), "{xml}");
         assert!(xml.contains("<f t=\"dataTable\" ref=\"B8:C9\" dt2D=\"1\" dtr=\"1\" r1=\"B1\" r2=\"A1\"/>"));
+        // Written in single quotes they are the same tables.
+        let mut pkg = Package::read(&bytes).unwrap();
+        let mut single = xml.clone();
+        for tag in ["B4:B5", "B8:C9"] { let at = single.find(&format!("<f t=\"dataTable\" ref=\"{tag}")).unwrap(); let end = at + single[at..].find('>').unwrap(); let to = single[at..end].replace('"', "'"); single.replace_range(at..end, &to); }
+        assert_eq!((read_sheet(&single), strip(&single)), (read_sheet(&xml), strip(&xml)));
+        for (from, to) in [("<f t=\"dataTable\" ref=\"B4:B5\"", "<f t='dataTable' ref='B4:B5'"), ("<f t=\"dataTable\" ref=\"B8:C9\"", "<f t='dataTable' ref='B8:C9'")] { pkg.put("xl/worksheets/sheet1.xml", pkg.text("xl/worksheets/sheet1.xml").unwrap().replace(from, to), None); }
+        assert_eq!(Workbook::open(&pkg.write(), FileKind::Xlsx, "dt").unwrap().x.sheets.get("Sheet1").unwrap().data_tables, wb.x.sheets.get("Sheet1").unwrap().data_tables);
         let mut back = Workbook::open(&bytes, FileKind::Xlsx, "dt").unwrap();
         assert_eq!(back.x.sheets.get("Sheet1").unwrap().data_tables, wb.x.sheets.get("Sheet1").unwrap().data_tables);
         assert_eq!((back.model.get_formatted_cell_value(0, 5, 2).unwrap(), back.model.get_formatted_cell_value(0, 9, 3).unwrap()), ("2".into(), "400".into()));

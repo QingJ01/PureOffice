@@ -3168,6 +3168,7 @@ pub(crate) mod tests {
             let mut c = ChartBlock::sample(*k);
             c.chart.title = format!("图表 {i}"); c.w = 400. + i as f32 * 10.; c.h = 250.;
             if *k == ChartKind::Column { c.chart.colors = vec![Some(0xC00000), None, Some(0x00B050)]; c.chart.series[1].values[2] = None; }
+            if *k == ChartKind::Scatter { c.chart.series[1].x = Some(vec!["10".into(), "20.5".into()]); }
             Block::new(BlockKind::Chart(Box::new(c)), RichText::default())
         }).collect();
         let doc = Document { title: RichText::plain("charts"), blocks: blocks.clone(), ..Default::default() };

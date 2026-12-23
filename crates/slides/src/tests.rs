@@ -73,15 +73,15 @@ fn sample_chart() -> Chart {
         title: "Quarterly".into(),
         kind: ChartKind::Line,
         categories: vec!["Q1".into(), "Q2".into()],
-        series: vec![Series { name: "Sales".into(), values: vec![Some(2.), Some(4.)], category_formula: None, value_formula: None, plot: None }],
+        series: vec![Series { name: "Sales".into(), values: vec![Some(2.), Some(4.)], category_formula: None, value_formula: None, plot: None, x: None }],
         colors: vec![],
     }
 }
 
 fn combo_chart() -> Chart {
     Chart { title:"Sales and margin".into(),kind:ChartKind::Combo,categories:vec!["A".into(),"B".into(),"C".into()],series:vec![
-        Series{name:"Sales".into(),values:vec![Some(2.),Some(-4.),Some(6.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)},
-        Series{name:"Margin".into(),values:vec![Some(1.),None,Some(3.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line)},
+        Series{name:"Sales".into(),values:vec![Some(2.),Some(-4.),Some(6.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None},
+        Series{name:"Margin".into(),values:vec![Some(1.),None,Some(3.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line),x:None},
     ],colors:vec![] }
 }
 
@@ -93,7 +93,7 @@ fn replace_first_combo_series_tx(source:&str,replacement:&str)->String {
 
 fn imported_combo_with_sales_name_reference() -> (Presentation,u32,String,String) {
     let mut chart=combo_chart();
-    chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)});
+    chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None});
     for (index,series) in chart.series.iter_mut().enumerate(){let column=['B','C','D'][index];series.category_formula=Some("Data!$A$2:$A$4".into());series.value_formula=Some(format!("Data!${column}$2:${column}$4"));}
     let mut p=Presentation::new();let id=p.add_chart(0,chart).unwrap();
     let mut pkg=Package::read(&p.save().unwrap()).unwrap();
@@ -1501,7 +1501,7 @@ fn combo_chart_survives_two_pptx_roundtrips_and_unsupported_combo_stays_raw() {
 
 #[test]
 fn combo_chart_property_edits_keep_global_series_identity() {
-    let mut chart=combo_chart();chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)});chart.colors=vec![Some(0x112233),Some(0x445566),Some(0x778899)];chart.title="Edited title".into();
+    let mut chart=combo_chart();chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None});chart.colors=vec![Some(0x112233),Some(0x445566),Some(0x778899)];chart.title="Edited title".into();
     let mut p=Presentation::new();let id=p.add_chart(0,chart.clone()).unwrap();let mut p=Presentation::open(&p.save().unwrap()).unwrap();let saved=p.save().unwrap();p=Presentation::open(&saved).unwrap();
     let actual=p.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(actual.title,"Edited title");assert_eq!(actual.series.iter().map(|s|s.name.as_str()).collect::<Vec<_>>(),vec!["Sales","Margin","Cost"]);assert_eq!(actual.series.iter().map(|s|s.plot).collect::<Vec<_>>(),vec![Some(SeriesPlot::Column),Some(SeriesPlot::Line),Some(SeriesPlot::Column)]);assert_eq!(actual.colors,chart.colors);
 }
@@ -1691,7 +1691,7 @@ fn combo_chart_name_reference_edits_reject_without_package_or_flag_changes() {
 
 #[test]
 fn literal_combo_chart_plot_edit_still_saves_without_name_references() {
-    let mut chart=combo_chart();chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)});
+    let mut chart=combo_chart();chart.series.push(Series{name:"Cost".into(),values:vec![Some(5.),Some(7.),Some(9.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None});
     let mut presentation=Presentation::new();let id=presentation.add_chart(0,chart).unwrap();presentation=Presentation::open(&presentation.save().unwrap()).unwrap();
     let part=presentation.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart_part.clone().unwrap();let shape=presentation.slides[0].shapes.iter_mut().find(|shape|shape.id==id).unwrap();shape.chart.as_mut().unwrap().series[2].plot=Some(SeriesPlot::Line);shape.dirty=true;presentation.slides[0].dirty=true;
     let reopened=Presentation::open(&presentation.save().unwrap()).unwrap();let xml=reopened.pkg.text(&part).unwrap();let chart=reopened.slides[0].shapes.iter().find(|shape|shape.id==id).unwrap().chart.as_ref().unwrap();
@@ -1796,4 +1796,35 @@ fn empty_id_lists_are_filled_however_they_are_written() {
         assert!(back.layouts().iter().any(|l| l.0 == layout && l.1 == "新版式"), "{form}");
         assert_eq!(back.pkg.text(&master).unwrap().matches("<p:sldLayoutId ").count(), 1, "{form}");
     }
+}
+
+/// 隐藏幻灯片 and 循环放映 over attributes another program wrote in single quotes.
+#[test]
+fn show_and_loop_replace_single_quoted_attributes() {
+    let mut p=Presentation::new();p.slides[0].hidden=true;p.slides[0].dirty=true;p.set_loop_show(true);p.save().unwrap();
+    let props=p.pkg.parts.iter().map(|(n,_)|n).find(|n|n.ends_with("presProps.xml")).unwrap().clone();let slide=p.slides[0].part.clone();
+    for (part,from,to) in [(&props," loop=\"1\""," loop = '1'"),(&slide," show=\"0\""," show='0'")] { let xml=p.pkg.text(part).unwrap();assert_eq!(xml.matches(from).count(),1,"{xml}");p.pkg.put(part,xml.replace(from,to),None); }
+    let mut q=Presentation::open(&p.pkg.write()).unwrap();assert!(q.loop_show()&&q.slides[0].hidden);
+    for on in [true,false] {
+        q.set_loop_show(on);q.slides[0].hidden=on;q.slides[0].dirty=true;
+        q=Presentation::open(&q.save().unwrap()).unwrap();assert_eq!((q.loop_show(),q.slides[0].hidden),(on,on));
+        for (part,name) in [(&props,"loop"),(&slide,"show")] { let xml=q.pkg.text(part).unwrap();assert_eq!(xml.matches(&format!(" {name}=")).count()+xml.matches(&format!(" {name} =")).count(),usize::from(on),"{xml}"); }
+    }
+}
+
+/// An imported scatter chart whose series each have X values of their own keeps them through an edit.
+#[test]
+fn imported_scatter_series_keep_their_own_x_values() {
+    let mut p=Presentation::new();let id=p.add_chart(0,sample_chart()).unwrap();let mut pkg=Package::read(&p.save().unwrap()).unwrap();
+    let part=p.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart_part.clone().unwrap();
+    let ser=|i:usize,name:&str,col:&str,xs:[&str;2],ys:[&str;2]| { let cache=|v:[&str;2]|format!("<c:numCache><c:formatCode>General</c:formatCode><c:ptCount val='2'/><c:pt idx='0'><c:v>{}</c:v></c:pt><c:pt idx='1'><c:v>{}</c:v></c:pt></c:numCache>",v[0],v[1]);
+        format!("<c:ser><c:idx val='{i}'/><c:order val='{i}'/><c:tx><c:v>{name}</c:v></c:tx><c:xVal><c:numRef><c:f>Sheet1!${col}$2:${col}$3</c:f>{}</c:numRef></c:xVal><c:yVal><c:numRef><c:f>Sheet1!$Z$2:$Z$3</c:f>{}</c:numRef></c:yVal></c:ser>",cache(xs),cache(ys)) };
+    pkg.put(&part,format!("<?xml version='1.0'?><c:chartSpace xmlns:c='http://schemas.openxmlformats.org/drawingml/2006/chart' xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main'><c:chart><c:plotArea><c:scatterChart><c:scatterStyle val='lineMarker'/>{}{}<c:axId val='1'/><c:axId val='2'/></c:scatterChart></c:plotArea></c:chart></c:chartSpace>",ser(0,"A","A",["1","2"],["3","4"]),ser(1,"B","C",["100","200"],["5","6"])),None);
+    let mut p=Presentation::open(&pkg.write()).unwrap();
+    let chart=|p:&Presentation|p.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.clone().unwrap();
+    let mut want=chart(&p);assert_eq!((want.kind,want.categories.clone(),want.series[0].x.clone(),want.series[1].x.clone()),(ChartKind::Scatter,vec!["1".into(),"2".into()],None,Some(vec!["100".into(),"200".into()])));
+    want.title="Edited".into();want.series[1].values[0]=Some(9.);
+    let shape=p.slides[0].shapes.iter_mut().find(|s|s.id==id).unwrap();shape.chart=Some(want.clone());shape.dirty=true;p.slides[0].dirty=true;
+    let back=Presentation::open(&p.save().unwrap()).unwrap();assert_eq!(chart(&back),want);
+    let xml=back.pkg.text(&part).unwrap();assert!(xml.contains("Sheet1!$C$2:$C$3</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"2\"/><c:pt idx=\"0\"><c:v>100</c:v>"),"{xml}");
 }

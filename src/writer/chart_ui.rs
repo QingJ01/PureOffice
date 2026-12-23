@@ -15,13 +15,8 @@ pub fn kinds() -> impl Iterator<Item = (ChartKind, &'static str, &'static str)> 
 /// per category; cells split by tabs (pasted from a sheet) or commas, a
 /// cell holding either (or a quote, a line break) written in quotes as CSV does.
 pub fn data_text(c: &Chart) -> String {
-    let row = |cells: Vec<String>| cells.iter().map(|s| quote_cell(s)).collect::<Vec<_>>().join(",");
-    let mut out = row(std::iter::once(crate::settings::tr("类别", "Category").to_string()).chain(c.series.iter().map(|s| s.name.clone())).collect());
-    for (i, cat) in c.categories.iter().enumerate() {
-        out.push('\n');
-        out.push_str(&row(std::iter::once(cat.clone()).chain(c.series.iter().map(|s| s.values.get(i).copied().flatten().map(|v| v.to_string()).unwrap_or_default())).collect()));
-    }
-    out
+    let (zh, en) = pureoffice_opc::chart::X_HEAD;
+    c.data_rows(crate::settings::tr("类别", "Category"), crate::settings::tr(zh, en)).iter().map(|row| row.iter().map(|s| quote_cell(s)).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join("\n")
 }
 
 fn quote_cell(s: &str) -> String {
@@ -76,7 +71,8 @@ fn split_cells(row: &str) -> Vec<String> {
 /// and combo plots by series position). `line_series` (1-based) picks the
 /// combo series drawn as lines.
 pub fn parse_data(base: &Chart, text: &str, line_series: &str) -> Result<Chart, &'static str> {
-    let rows: Vec<Vec<String>> = split_rows(text).into_iter().map(split_cells).collect();
+    let mut rows: Vec<Vec<String>> = split_rows(text).into_iter().map(split_cells).collect();
+    let own_x = Chart::take_x_columns(&mut rows);
     let Some((head, body)) = rows.split_first() else { return Err(crate::settings::tr("请填写图表数据", "Enter the chart data")) };
     if head.len() < 2 { return Err(crate::settings::tr("至少需要一个系列", "At least one series is needed")); }
     let mut chart = base.clone();
@@ -90,8 +86,10 @@ pub fn parse_data(base: &Chart, text: &str, line_series: &str) -> Result<Chart, 
             category_formula: old.and_then(|s| s.category_formula.clone()),
             value_formula: old.and_then(|s| s.value_formula.clone()),
             plot: (base.kind == ChartKind::Combo).then(|| if lines.contains(&(i + 1)) { SeriesPlot::Line } else { SeriesPlot::Column }),
+            x: None,
         })
     }).collect::<Result<_, &'static str>>()?;
+    chart.set_own_x(own_x);
     if !chart.kind.point_colors() { chart.colors.truncate(chart.series.len()); }
     chart.validate().map_err(|_| crate::settings::tr("数据不适合该图表类型（饼图只能一个非负系列，组合图需柱形和折线系列各至少一个）", "The data does not fit this chart type (pie: one nonnegative series; combo: at least one column and one line series)"))?;
     Ok(chart)
@@ -176,6 +174,18 @@ mod tests {
         assert!(parse_data(&c, "类别,A\nx,abc", "").is_err());
         let pie = ChartBlock::sample(ChartKind::Pie).chart;
         assert!(parse_data(&pie, "类别,A,B\nx,1,2", "").is_err(), "a pie keeps one series");
+        // A scatter series with X values of its own has them beside its values.
+        let mut scatter = c.clone();
+        scatter.set_kind(ChartKind::Scatter).unwrap();
+        scatter.series[1].x = Some(vec!["100".into(), "200".into()]);
+        scatter.series[1].values.truncate(2);
+        let text = data_text(&scatter);
+        assert_eq!(parse_data(&scatter, &text, "").unwrap(), scatter, "{text}");
+        let moved = parse_data(&scatter, &text.replacen(",100,", ",150,", 1), "").unwrap();
+        assert_eq!((moved.series[1].x.as_ref().unwrap()[0].as_str(), &moved.series[0], &moved.categories), ("150", &scatter.series[0], &scatter.categories));
+        let mut column = scatter.clone();
+        column.kind = ChartKind::Column;
+        assert_eq!(parse_data(&column, &text, "").unwrap().series.len(), c.series.len(), "the X column is no series");
         // Labels holding commas, tabs or quotes come back as they were.
         let mut odd = c.clone();
         odd.categories[0] = "2024,2025".into();

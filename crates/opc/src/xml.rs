@@ -27,3 +27,49 @@ pub fn parse(xml: &str) -> Option<Node> {
 }
 
 pub fn esc(s: &str) -> String { quick_xml::escape::escape(s).into_owned() }
+
+/// Where attribute `name` is in the start tag opening `tag`, in either kind
+/// of quotes: from the space before it past its closing quote, and its value.
+fn attr_span(tag: &str, name: &str) -> Option<((usize, usize), (usize, usize))> {
+    let b = tag.as_bytes();
+    let skip = |mut i: usize| { while b.get(i).is_some_and(u8::is_ascii_whitespace) { i += 1; } i };
+    let mut i = b.iter().position(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))?;
+    loop {
+        let (from, key) = (i, skip(i));
+        i = key;
+        while b.get(i).is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, b'=' | b'>' | b'/')) { i += 1; }
+        let end = i;
+        i = skip(i);
+        if end == key || b.get(i) != Some(&b'=') { return None; }
+        i = skip(i + 1);
+        let quote = *b.get(i).filter(|q| matches!(q, b'"' | b'\''))?;
+        let at = i + 1;
+        i = at + b[at..].iter().position(|&c| c == quote)?;
+        if &tag[key..end] == name { return Some(((from, i + 1), (at, i))); }
+        i += 1;
+    }
+}
+
+/// The value of `name` in a start tag, as written (entities stay).
+pub fn raw_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> { attr_span(tag, name).map(|(_, (a, b))| &tag[a..b]) }
+
+/// The start tag without `name`; rewriting an attribute never leaves two of it.
+pub fn without_attr(tag: &str, name: &str) -> String {
+    let mut s = tag.to_string();
+    if let Some(((a, b), _)) = attr_span(tag, name) { s.replace_range(a..b, ""); }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attributes_are_found_in_either_kind_of_quotes() {
+        let tag = "<a:theme xmlns:a='urn:a'\n  title=' name=\"no\" ' name = 'It&apos;s > this' x:name=\"q\"";
+        assert_eq!((raw_attr(tag, "name"), raw_attr(tag, "x:name"), raw_attr(tag, "xmlns:a"), raw_attr(tag, "a")), (Some("It&apos;s > this"), Some("q"), Some("urn:a"), None));
+        assert_eq!(without_attr(tag, "name"), "<a:theme xmlns:a='urn:a'\n  title=' name=\"no\" ' x:name=\"q\"");
+        for tag in ["<c", "<c/>", "<xf><alignment name=\"1\"/></xf>", "<c r='A1'/>", "<c name", "<c name=x>", "<c name=\"x"] { assert_eq!(without_attr(tag, "name"), tag); }
+        assert_eq!((without_attr("<c s=\"1\"/>", "s"), without_attr("<c r=\"A1\" s='1'", "s")), ("<c/>".into(), "<c r=\"A1\"".into()));
+    }
+}

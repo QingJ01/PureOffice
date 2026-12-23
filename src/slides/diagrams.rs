@@ -89,9 +89,9 @@ impl SlidesView {
         }
         // The classic four keep their one-series example; stacks, areas, rings and the rest need two to show.
         let series=if !matches!(kind,ChartKind::Column|ChartKind::Bar|ChartKind::Line|ChartKind::Pie) {vec![
-            Series{name:"销售额".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None,plot:None},
-            Series{name:"利润".into(),values:vec![Some(3.),Some(7.),Some(5.)],category_formula:None,value_formula:None,plot:None},
-        ]}else{vec![Series { name:"销售额".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None,plot:None }]};
+            Series{name:"销售额".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None,plot:None,x:None},
+            Series{name:"利润".into(),values:vec![Some(3.),Some(7.),Some(5.)],category_formula:None,value_formula:None,plot:None,x:None},
+        ]}else{vec![Series { name:"销售额".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None,plot:None,x:None }]};
         let mut chart=Chart { title:"季度销售".into(),kind:if kind==ChartKind::Combo{ChartKind::Column}else{kind},categories:vec!["第一季度".into(),"第二季度".into(),"第三季度".into()],series,colors:vec![] };
         if kind==ChartKind::Combo&& let Err(error)=chart.set_kind(kind){self.note=Some(error.to_string().into());cx.notify();return;}
         let mut candidate=self.pres.clone();let id=match candidate.add_chart(self.current,chart){Ok(id)=>id,Err(error)=>{self.note=Some(error.into());cx.notify();return;}};
@@ -136,8 +136,7 @@ impl SlidesView {
         let s=self.shape_mut()?;
         if let Some(d)=&s.smart_art { return Some(d.text()); }
         if let Some(text)=s.diagram_parts.as_ref().and_then(|p|p.foreign_text.as_ref()).filter(|text|text.editable()) { return Some(text.text()); }
-        let chart=s.chart.as_ref()?; let mut head=vec![chart.title.clone()]; head.extend(chart.series.iter().map(|s|s.name.clone()));
-        let mut rows=vec![head]; for (i,cat) in chart.categories.iter().enumerate() { let mut row=vec![cat.clone()]; row.extend(chart.series.iter().map(|s|s.values.get(i).and_then(|v|*v).map(|v|v.to_string()).unwrap_or_default())); rows.push(row); }
+        let chart=s.chart.as_ref()?; let (zh,en)=pureoffice_opc::chart::X_HEAD; let rows=chart.data_rows(&chart.title,crate::settings::tr(zh,en));
         String::from_utf8(pureoffice_sheet::csv::write(&rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).ok()
     }
     pub fn finish_diagram(&mut self, text: &str, cx: &mut Context<Self>) -> Option<Result<(),String>> {
@@ -158,9 +157,10 @@ impl SlidesView {
         // The editor writes comma CSV: a lone title holding `;` or `|` must not be split by
         // delimiter sniffing. Pasted data (tabs from a sheet) still goes through `read`.
         let lone_title=(old.categories.is_empty()&&old.series.is_empty()).then(||pureoffice_sheet::csv::parse(text.strip_prefix('\u{FEFF}').unwrap_or(text),',')).filter(|rows|rows.len()==1&&rows[0].len()==1);
-        let rows=lone_title.unwrap_or_else(||pureoffice_sheet::csv::read(text.as_bytes(),false).0);
+        let mut rows=lone_title.unwrap_or_else(||pureoffice_sheet::csv::read(text.as_bytes(),false).0);
         let cols=rows.first().map(Vec::len).unwrap_or(0);
         if rows.iter().any(|r|r.len()!=cols) { return Some(Err("每行列数必须一致 / Every row needs the same column count".into())); }
+        let own_x=Chart::take_x_columns(&mut rows); let cols=rows.first().map(Vec::len).unwrap_or(0);
         let (Ok(row_count),Ok(col_count))=(i32::try_from(rows.len()),i32::try_from(cols))else{return Some(Err("图表数据范围过大 / Chart data range is too large".into()));};
         if old.kind==ChartKind::Combo&&(row_count<=1||col_count<=1||row_count>1_048_576||col_count>16_384||i64::from(row_count)*i64::from(col_count)>10_000){return Some(Err("Select headers, categories and numeric series (maximum 10000 cells)".into()));}
         let direct_unchanged=old.kind==ChartKind::Combo&&combo_csv_data_unchanged(&old,&rows)==Some(true);
@@ -191,7 +191,7 @@ impl SlidesView {
             } else {
                 let mut candidate=match wb.chart_from_range(0,(1,1,row_count,col_count),old.kind){Ok(c)=>c,Err(e)=>return Some(Err(e.to_string()))};
                 for series in &mut candidate.series{series.category_formula=None;series.value_formula=None;}
-                candidate.colors=old.colors.clone();candidate
+                candidate.set_own_x(own_x);candidate.colors=old.colors.clone();candidate
             }
         };
         if let Err(error)=next.validate(){return Some(Err(error.into()));}
@@ -330,9 +330,9 @@ mod tests {
 
     fn combo_chart()->Chart {
         Chart{title:"Combo".into(),kind:ChartKind::Combo,categories:vec!["A".into(),"B".into(),"C".into()],series:vec![
-            Series{name:"Sales".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)},
-            Series{name:"Margin".into(),values:vec![Some(3.),Some(7.),Some(5.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line)},
-            Series{name:"Cost".into(),values:vec![Some(4.),Some(8.),Some(6.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)},
+            Series{name:"Sales".into(),values:vec![Some(10.),Some(20.),Some(15.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None},
+            Series{name:"Margin".into(),values:vec![Some(3.),Some(7.),Some(5.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line),x:None},
+            Series{name:"Cost".into(),values:vec![Some(4.),Some(8.),Some(6.)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None},
         ],colors:vec![Some(0x123456),Some(0x234567),Some(0x345678)]}
     }
 
@@ -349,22 +349,22 @@ mod tests {
 
     fn quoted_csv_chart()->Chart {
         Chart{title:"Revenue, \"net\"\nactual".into(),kind:ChartKind::Combo,categories:vec!["Q1, \"early\"\nJan".into(),"Q2".into()],series:vec![
-            Series{name:"Sales, \"gross\"".into(),values:vec![Some(1.5),Some(2.5)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column)},
-            Series{name:"Margin\npercent".into(),values:vec![Some(0.25),Some(0.5)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line)},
+            Series{name:"Sales, \"gross\"".into(),values:vec![Some(1.5),Some(2.5)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Column),x:None},
+            Series{name:"Margin\npercent".into(),values:vec![Some(0.25),Some(0.5)],category_formula:None,value_formula:None,plot:Some(SeriesPlot::Line),x:None},
         ],colors:vec![]}
     }
 
     fn source_bound_short_combo_chart()->Chart {
         Chart{title:"Source, \"bound\"\nchart".into(),kind:ChartKind::Combo,categories:vec!["001".into(),"002".into(),"003".into()],series:vec![
-            Series{name:"Sales".into(),values:vec![Some(1.5),Some(2.5)],category_formula:Some("Data!$A$2:$A$4".into()),value_formula:Some("Data!$B$2:$B$4".into()),plot:Some(SeriesPlot::Column)},
-            Series{name:"Margin".into(),values:vec![Some(0.25),Some(0.5),Some(0.75)],category_formula:Some("Data!$A$2:$A$4".into()),value_formula:Some("Data!$C$2:$C$4".into()),plot:Some(SeriesPlot::Line)},
+            Series{name:"Sales".into(),values:vec![Some(1.5),Some(2.5)],category_formula:Some("Data!$A$2:$A$4".into()),value_formula:Some("Data!$B$2:$B$4".into()),plot:Some(SeriesPlot::Column),x:None},
+            Series{name:"Margin".into(),values:vec![Some(0.25),Some(0.5),Some(0.75)],category_formula:Some("Data!$A$2:$A$4".into()),value_formula:Some("Data!$C$2:$C$4".into()),plot:Some(SeriesPlot::Line),x:None},
         ],colors:vec![Some(0x123456),Some(0x234567)]}
     }
 
     fn all_none_combo_fixture(referenced_name:bool)->(Presentation,u32,String,Chart,String){
         let chart=Chart{title:"All-none source".into(),kind:ChartKind::Combo,categories:vec!["001".into(),"002".into(),"003".into()],series:vec![
-            Series{name:"Sales".into(),values:vec![None,None,None],category_formula:Some("Data!$A$2:$A$4".into()),value_formula:Some("Data!$B$2:$B$4".into()),plot:Some(SeriesPlot::Column)},
-            Series{name:"Margin".into(),values:vec![None,None,None],category_formula:Some("Data!$A$2:$A$4".into()),value_formula:Some("Data!$C$2:$C$4".into()),plot:Some(SeriesPlot::Line)},
+            Series{name:"Sales".into(),values:vec![None,None,None],category_formula:Some("Data!$A$2:$A$4".into()),value_formula:Some("Data!$B$2:$B$4".into()),plot:Some(SeriesPlot::Column),x:None},
+            Series{name:"Margin".into(),values:vec![None,None,None],category_formula:Some("Data!$A$2:$A$4".into()),value_formula:Some("Data!$C$2:$C$4".into()),plot:Some(SeriesPlot::Line),x:None},
         ],colors:vec![Some(0x123456),Some(0x234567)]};
         assert_eq!(chart.validate(),Ok(()));
         let mut presentation=Presentation::new();let id=presentation.add_chart(0,chart.clone()).unwrap();let bytes=presentation.save().unwrap();
@@ -515,6 +515,20 @@ mod tests {
             let unchanged=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(unchanged,&chart);assert_eq!(v.undo.len(),undo_before);assert_eq!(v.dirty,dirty_before);assert_eq!(v.pres.slides[0].dirty,slide_dirty_before);
             let mut edited_rows=rows;edited_rows[1][1]="9.5".into();let edited=String::from_utf8(pureoffice_sheet::csv::write(&edited_rows,&pureoffice_sheet::csv::TextFormat::default_for(false))).unwrap();assert!(v.finish_diagram(&edited,cx).unwrap().is_ok());
             let updated=v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref().unwrap();assert_eq!(updated.title,chart.title);assert_eq!(updated.categories,chart.categories);assert_eq!(updated.series[0].name,chart.series[0].name);assert_eq!(updated.series[1].name,chart.series[1].name);assert_eq!(updated.series[0].values[0],Some(9.5));assert!(updated.series.iter().all(|series|series.category_formula.is_none()&&series.value_formula.is_none()));assert_eq!(v.undo.len(),undo_before+1);assert!(v.dirty);
+        });
+    }
+
+    /// The data sheet of a scatter chart shows and keeps the X values a series has to itself.
+    #[gpui::test]
+    fn scatter_csv_keeps_the_x_values_of_each_series(cx:&mut TestAppContext){
+        let series=|name:&str,values:&[f64],x:Option<&[&str]>|Series{name:name.into(),values:values.iter().map(|v|Some(*v)).collect(),category_formula:None,value_formula:None,plot:None,x:x.map(|x|x.iter().map(|x|x.to_string()).collect())};
+        let chart=Chart{title:"Trials".into(),kind:ChartKind::Scatter,categories:vec!["1".into(),"2".into()],series:vec![series("A",&[3.,4.],None),series("B",&[5.,6.,7.],Some(&["100","200","300"]))],colors:vec![]};
+        let mut pres=Presentation::new();let id=pres.add_chart(0,chart.clone()).unwrap();let (view,cx)=cx.add_window_view(move|window,cx|SlidesView::build(pres,None,"Scatter CSV".into(),window,cx));
+        view.update(cx,|v,cx|{v.selected=Some(v.pres.slides[0].shapes.iter().position(|s|s.id==id).unwrap());
+            let live=|v:&SlidesView|v.pres.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.clone().unwrap();
+            let text=v.diagram_text().unwrap();let undo=v.undo.len();v.finish_diagram(&text,cx).unwrap().unwrap();assert_eq!((live(v),v.undo.len()),(chart.clone(),undo),"nothing edited, nothing changed");
+            v.finish_diagram(&text.replacen("200","250",1),cx).unwrap().unwrap();let mut want=chart.clone();want.series[1].x.as_mut().unwrap()[1]="250".into();assert_eq!(live(v),want);
+            let reopened=Presentation::open(&v.pres.clone().save().unwrap()).unwrap();assert_eq!(reopened.slides[0].shapes.iter().find(|s|s.id==id).unwrap().chart.as_ref(),Some(&want));
         });
     }
 

@@ -79,6 +79,7 @@ impl SheetView {
     /// 上一条 / 下一条批注: the note after (or before) the active cell in
     /// row-major order, wrapping.
     pub fn next_comment(&mut self, back: bool, cx: &mut Context<Self>) {
+        if !self.settle(cx) { return }
         let cells = self.wb.comment_cells(self.sheet());
         if cells.is_empty() { self.note = Some(crate::settings::tr("此工作表没有批注", "This sheet has no comments").into()); cx.notify(); return; }
         let here = self.cursor();
@@ -114,6 +115,56 @@ impl SheetView {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{DEF_COL_W, DEF_ROW_H, Dlg, HEAD_H, Mode, ROW_HEAD_W, SheetView};
+    use gpui::{Focusable, Modifiers, TestAppContext, point, px, size};
+    use pureoffice_sheet::Workbook;
+
+    /// Going elsewhere from a cell being typed in stores the text where it was typed.
+    #[gpui::test]
+    fn leaving_a_cell_mid_edit_stores_it_there(cx: &mut TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        cx.update(super::super::bind_keys);
+        let mut wb = Workbook::new("Notes");
+        for (r, v) in ["a", "b", "c"].iter().enumerate() { wb.model.set_user_input(0, r as i32 + 1, 1, v).unwrap(); }
+        wb.set_comment(0, 2, 1, "me", "note").unwrap();
+        let rule = pureoffice_sheet::DataValidation { kind: pureoffice_sheet::DvKind::Whole, formula1: Some("1".into()), formula2: Some("9".into()), sqref: "B1".into(), show_error: true, error_style: pureoffice_sheet::DvErrorStyle::Warning, ..Default::default() };
+        wb.dv_add(0, rule).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| SheetView::build(wb, None, "Notes".into(), window, cx));
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        let cell = |v: &SheetView, s: u32, r: i32, c: i32| v.wb.model.get_cell_content(s, r, c).unwrap();
+        for way in ["next", "previous", "column", "row", "new sheet"] {
+            cx.update(|window, app| {
+                view.update(app, |v, cx| { v.show_sheet(0); v.select((1, 1), (1, 1), cx); v.begin_edit(window, cx); v.field.update(cx, |f, cx| f.set_text(way, cx)); });
+                window.draw(app).clear();
+            });
+            match way {
+                "next" => view.update(cx, |v, cx| v.next_comment(false, cx)),
+                "previous" => view.update(cx, |v, cx| v.next_comment(true, cx)),
+                "column" | "row" => {
+                    let grid = cx.debug_bounds("sheet-grid").unwrap().origin;
+                    let at = if way == "column" { point(px(DEF_COL_W as f32 * 2.5), px(-HEAD_H / 2.)) } else { point(px(-ROW_HEAD_W / 2.), px(DEF_ROW_H as f32 * 2.5)) };
+                    cx.simulate_click(grid + at, Modifiers::default());
+                    view.update(cx, |v, _| assert_eq!(v.wb.selection(), if way == "column" { (1, 3, 1_048_576, 3) } else { (3, 1, 3, 16384) }, "{way}"));
+                }
+                _ => view.update(cx, |v, cx| v.add_sheet(cx)),
+            }
+            cx.update(|window, app| { let f = view.read(app).field.focus_handle(app); window.focus(&f); window.draw(app).clear(); });
+            cx.simulate_keystrokes("enter");
+            view.update(cx, |v, _| {
+                assert!(v.mode == Mode::Ready, "{way}");
+                assert_eq!((cell(v, 0, 1, 1), cell(v, 0, 2, 1), cell(v, 0, 3, 1), cell(v, 0, 1, 3)), (way.into(), "b".into(), "c".into(), "".into()), "{way}");
+                if way == "new sheet" { assert_eq!((v.sheet(), cell(v, 1, 1, 1)), (1, "".into())); }
+            });
+        }
+        // 数据验证 asks first: nothing moves until it is answered.
+        cx.update(|window, app| view.update(app, |v, cx| {
+            v.show_sheet(0); v.select((1, 2), (1, 2), cx); v.begin_edit(window, cx); v.field.update(cx, |f, cx| f.set_text("50", cx));
+            v.next_comment(false, cx);
+            assert!(matches!(v.dlg, Some(Dlg::ValidationAlert(_))));
+            assert_eq!((v.cursor(), cell(v, 0, 1, 2)), ((1, 2), "".into()));
+        }));
+    }
+
     #[test]
     fn comment_commands_are_in_review_and_insert_tabs() {
         let ribbon = super::super::ribbon::ribbon();
