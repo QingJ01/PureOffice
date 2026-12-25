@@ -8,7 +8,7 @@ use pureoffice_core::pdf::{Item, PagePaint, PdfAlign, PdfDoc, Span};
 use pureoffice_sheet::Workbook;
 use pureoffice_slides::{EMU_PER_PT, Kind, Presentation};
 use crate::sheet::borders::{self, BorderRect, BorderSide};
-use crate::sheet::text;
+use crate::sheet::{spill, text};
 
 fn rgba(c: u32) -> Rgba {
     Rgba { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8, a: 1. }
@@ -225,10 +225,13 @@ pub fn sheet_doc(wb: &Workbook) -> PdfDoc {
     let file=wb.model.get_name();
     for (si, name) in wb.sheet_names().iter().enumerate() {
         let sheet = si as u32;
-        let show_formulas = wb.show_formulas(sheet);
         // Used range, merges, 迷你图 cells and floating objects all print.
         let (rows, cols) = wb.printed_extent(sheet);
         let merges=m.get_merged_cells(sheet).unwrap_or_default();
+        // Text running on over empty cells prints there too, on columns past the used ones as well.
+        let measure=|s:&pureoffice_sheet::calc::types::Style,bold:bool,t:&str|pureoffice_core::pdf::text_width(&[Span {font:text::font_family(&s.font.name).into(),..span(t.into(),text::font_px(s.font.sz),s.font.b||bold,s.font.i,false,INK)}]);
+        let cols=spill::reach(wb,sheet,cols,&measure);
+        let spills:std::collections::HashMap<i32,Vec<spill::Spill>>=(1..=rows).filter_map(|r|{let s=spill::row_spills(wb,sheet,r,&merges,(1,16_384),1.,&|c|spill::column_width(wb,sheet,c),&|c|spill::shown(wb,sheet,r,c),&measure);(!s.is_empty()).then_some((r,s))}).collect();
         let setup=wb.print.get(name).cloned().unwrap_or_default();
         let charts:Vec<_>=wb.charts.iter().filter(|c|&c.sheet==name).filter_map(|c|wb.chart_rect(c).map(|r|(c,r))).collect();
         let drawings:Vec<_>=wb.x.drawings.iter().filter(|d|&d.sheet==name).filter_map(|d|wb.drawing_rect(d).map(|r|(d,r))).collect();
@@ -240,6 +243,21 @@ pub fn sheet_doc(wb: &Workbook) -> PdfDoc {
         let xs=prefix(&widths); let ys=prefix(&heights);
         let hf=wb.header_footer(sheet);
         let count=layout.pages.len();
+        // A cell's text at its place on the page; `over` is the part of a run-on
+        // one that shows: where it starts from the cell's left edge, and its width.
+        let cell_text=|row:i32,col:i32,st:&pureoffice_sheet::calc::types::Style,tp:&pureoffice_sheet::tables::TablePaint,rect:BorderRect,at:(f32,f32),s:f32,over:Option<(f32,f32)>| {
+            // 显示公式 prints the formulas (hidden ones on a protected sheet stay hidden).
+            let (text,formula)=spill::shown(wb,sheet,row,col);
+            if text.is_empty() {return None;}
+            let own=borders::color(&m.resolve_color(&st.font.color)).filter(|c|*c!=0||tp.color.is_some());
+            let color=wb.table_text(tp,&st.font.color).or(own).unwrap_or(INK);
+            let text=if over.is_some() {text::single_line(text)} else {text};
+            let text_span=Span {font:text::font_family(&st.font.name).into(),strike:st.font.strike,..span(text,text::font_px(st.font.sz),st.font.b||tp.bold,st.font.i,st.font.u,color)};
+            let local=BorderRect {left:0.,top:0.,width:rect.width/s,height:rect.height/s};
+            let mut item=sheet_text(text_span,st.alignment.as_ref(),if formula {Some(pureoffice_sheet::calc::types::CellType::Text)} else {m.get_cell_type(sheet,row,col).ok()},local,1./0.75);
+            if let (Item::Clip {x,w,..},Some(o))=(&mut item,over) {(*x,*w)=o;}
+            Some(Item::Transform {matrix:[s,0.,0.,s,at.0,at.1],items:vec![item]})
+        };
         for (number,page) in layout.pages.iter().enumerate() {
             // Each axis: (index 0-based, page offset, size, segment start 0-based, segment offset).
             let axis=|rows:bool,(a,b):(i32,i32)| {
@@ -260,6 +278,9 @@ pub fn sheet_doc(wb: &Workbook) -> PdfDoc {
             let mut items = vec![];
             let mut cell_items=vec![]; let mut border_items=vec![];
             let mut painted_merges=std::collections::HashSet::new();
+            // The runs of columns side by side: the repeated titles and the body.
+            let mut runs:Vec<(usize,usize,usize,f32)>=vec![];
+            for c in &col_list {match runs.last_mut() {Some(r) if r.1+1==c.0&&r.2==c.3=>r.1=c.0,_=>runs.push((c.0,c.0,c.3,c.4))}}
             let ox=left+heading+if setup.h_center { (aw-tw).max(0.)/2. } else { 0. };
             let oy=top+heading+if setup.v_center { (ah-th).max(0.)/2. } else { 0. };
             if setup.headings {
@@ -268,6 +289,7 @@ pub fn sheet_doc(wb: &Workbook) -> PdfDoc {
             for &(r,ry,rh,rs,rso) in &row_list {
                 if rh<=0. { continue; }
                 let y=oy+ry;
+                let row_spills=spills.get(&(r as i32+1)).map_or(&[][..],|s|s);
                 if setup.headings { items.push(Item::Text { x:ox-heading,y,w:heading,align:PdfAlign::Right,line:rh,spans:vec![span((r+1).to_string(),10.,false,false,false,INK)] }); }
                 for &(c,cx,cw,cs,cso) in &col_list {
                     if cw<=0. { continue; }
@@ -287,7 +309,13 @@ pub fn sheet_doc(wb: &Workbook) -> PdfDoc {
                         (merge.row,merge.column,BorderRect {left:cso+xs[mc]-xs[cs],top:rso+ys[mr]-ys[rs],width:xs[lc]-xs[mc],height:ys[lr]-ys[mr]})
                     } else {(row,col,cell_rect)};
                     let (px,py)=(ox+rect.left,oy+rect.top);
-                    if setup.grid {cell_items.push(Item::Rect {x:px,y:py,w:rect.width,h:rect.height,fill:None,stroke:Some(rgba(crate::theme::craft::N300))});}
+                    if setup.grid {
+                        // Text running on hides the lines it crosses.
+                        let (l,r)=(row_spills.iter().any(|s|s.crosses(col-1)),row_spills.iter().any(|s|s.crosses(col)));
+                        let color=rgba(crate::theme::craft::N300);let (x1,y1)=(px+rect.width,py+rect.height);
+                        if !l&&!r {cell_items.push(Item::Rect {x:px,y:py,w:rect.width,h:rect.height,fill:None,stroke:Some(color)});}
+                        else {cell_items.extend([(px,py,x1,py,true),(px,y1,x1,y1,true),(px,py,px,y1,!l),(x1,py,x1,y1,!r)].into_iter().filter(|e|e.4).map(|(x0,y0,x1,y1,_)|Item::Line {x0,y0,x1,y1,color,width:1.}));}
+                    }
                     let st=m.get_extended_cell_style(sheet,row,col).map(|e|e.style).unwrap_or_default();
                     // 表格 styles: under the cell's own fill, font color and borders.
                     let tp=wb.table_paint(sheet,row,col).unwrap_or_default();
@@ -307,16 +335,18 @@ pub fn sheet_doc(wb: &Workbook) -> PdfDoc {
                             pureoffice_sheet::sparklines::SparkMark::Dot(x,y,c)=>Item::Rect {x:bx+x*bw-1.5,y:by+y*bh-1.5,w:3.,h:3.,fill:Some(rgba(c)),stroke:None},
                         }); }
                     }
-                    // 显示公式 prints the formulas (hidden ones on a protected sheet stay hidden).
-                    let formula=show_formulas.then(|| m.get_cell_content(sheet,row,col).ok()).flatten().filter(|t|t.starts_with('=') && !(wb.sheet_protection(sheet).is_some() && wb.cell_lock(sheet,row,col).hidden));
-                    let text = formula.clone().unwrap_or_else(|| m.get_formatted_cell_value(sheet, row, col).unwrap_or_default());
-                    if !text.is_empty() {
-                        let size = text::font_px(st.font.sz);
-                        let own=borders::color(&m.resolve_color(&st.font.color)).filter(|c|*c!=0||tp.color.is_some());
-                        let color=wb.table_text(&tp,&st.font.color).or(own).unwrap_or(INK);
-                        let text_span=Span {font:text::font_family(&st.font.name).into(),strike:st.font.strike,..span(text,size,st.font.b||tp.bold,st.font.i,st.font.u,color)};
-                        let s=paint.scale;let local=BorderRect {left:0.,top:0.,width:rect.width/s,height:rect.height/s};
-                        cell_items.push(Item::Transform {matrix:[s,0.,0.,s,px,py],items:vec![sheet_text(text_span,st.alignment.as_ref(),if formula.is_some() {Some(pureoffice_sheet::calc::types::CellType::Text)} else {m.get_cell_type(sheet,row,col).ok()},local,1./0.75)]});
+                    if !row_spills.iter().any(|s|s.col==col) {cell_items.extend(cell_text(row,col,&st,&tp,rect,(px,py),paint.scale,None));}
+                }
+                // Over the cells beside it, on every page it reaches.
+                for sp in row_spills {
+                    let (row,c)=(r as i32+1,sp.col as usize-1);
+                    let st=m.get_extended_cell_style(sheet,row,sp.col).map(|e|e.style).unwrap_or_default();let tp=wb.table_paint(sheet,row,sp.col).unwrap_or_default();
+                    for &(a,b,cs,cso) in &runs {
+                        let (first,last)=((sp.first as usize-1).max(a),(sp.last as usize-1).min(b));
+                        if first>last||c+1>=xs.len() {continue;}
+                        let s=0.75*scale;let left=cso+xs[c]-xs[cs];
+                        let rect=BorderRect {left,top:ry,width:widths[c],height:rh};
+                        cell_items.extend(cell_text(row,sp.col,&st,&tp,rect,(ox+left,oy+ry),s,Some(((xs[first]-xs[c])/s,(xs[last+1]-xs[first])/s))));
                     }
                 }
             }
@@ -498,7 +528,7 @@ mod tests {
         });
         assert_eq!(custom.model.get_column_width(target,1).unwrap(),120.);
 
-        let mut ordinary=Workbook::new("Ordinary sheet");ordinary.model.set_user_input(0,1,1,"'A long ordinary worksheet label").unwrap();let doc=sheet_doc(&ordinary);
+        let mut ordinary=Workbook::new("Ordinary sheet");ordinary.model.set_user_input(0,1,1,"'A long ordinary worksheet label").unwrap();ordinary.model.set_user_input(0,1,2,"x").unwrap();let doc=sheet_doc(&ordinary);
         let (clip_width,_,_)=text_box_for_label(&doc.pages[0].items,"A long ordinary worksheet label").unwrap();assert!((clip_width-90.).abs()<0.01);
     }
     #[test]
@@ -594,7 +624,7 @@ mod tests {
         wb.model.set_user_input(0,1,3,"中文").unwrap();
         let mut fallback=Style::default();fallback.font.name="PureOffice Missing Font".into();fallback.font.color=Color::Rgb("#0000FF".into());
         wb.model.set_selected_cell(1,3).unwrap();wb.model.on_paste_styles(&[vec![fallback]]).unwrap();
-        wb.model.set_user_input(0,2,3,"UNWRAPPED TEXT MUST NOT OVERFLOW INTO EMPTY D2").unwrap();
+        wb.model.set_user_input(0,2,3,"UNWRAPPED TEXT MUST NOT OVERFLOW INTO D2").unwrap();wb.model.set_user_input(0,2,4,"x").unwrap();
         let mut clipped=Style::default();clipped.font.color=Color::Rgb("#FF0000".into());
         wb.model.set_selected_cell(2,3).unwrap();wb.model.on_paste_styles(&[vec![clipped]]).unwrap();
         wb.model.set_user_input(0,3,4,"42").unwrap();
@@ -619,7 +649,7 @@ mod tests {
             let magenta=|bytes:&[u8]|bytes.as_chunks::<4>().0.iter().filter(|p|p[0]>180 && p[1]<80 && p[2]>180).count();
             assert!(magenta(&bm.rgba)>magenta(&no.rgba)+10,"strike must add visible ink");
             let red=(200..285).flat_map(|y|(650..825).map(move |x|(x,y))).filter(|&(x,y)| {let i=(y*bm.width as usize+x)*4;bm.rgba[i]>180 && bm.rgba[i+1]<80 && bm.rgba[i+2]<80}).count();
-            assert_eq!(red,0,"unwrapped text must clip before the empty neighbor");
+            assert_eq!(red,0,"unwrapped text must clip before the filled neighbor");
         }
     }
 
@@ -964,6 +994,32 @@ mod tests {
         for (line,segment) in lines.iter().zip(path.windows(2)){assert!((line.0-segment[0].0*100.).abs()<1e-4&&(line.1-segment[0].1*50.).abs()<1e-4&&(line.2-segment[1].0*100.).abs()<1e-4&&(line.3-segment[1].1*50.).abs()<1e-4);}
         art.set_connection_waypoints(edge,vec![(0.4,0.32),(0.6,0.66)]).unwrap();let path=art.connector_paths()[0].clone();let items=diagram_items(&art,0.,0.,100.,50.);let lines=items.iter().filter_map(|item|if let Item::Line{x0,y0,x1,y1,..}=item{Some((*x0,*y0,*x1,*y1))}else{None}).collect::<Vec<_>>();assert_eq!(lines.len(),path.len()-1);for (line,segment) in lines.iter().zip(path.windows(2)){assert!((line.0-segment[0].0*100.).abs()<1e-4&&(line.1-segment[0].1*50.).abs()<1e-4&&(line.2-segment[1].0*100.).abs()<1e-4&&(line.3-segment[1].1*50.).abs()<1e-4);}
         let mut touching=SmartArt::from_text(Layout::Grid,"A\nB").unwrap();touching.set_connections(Some(vec![edge])).unwrap();touching.set_node_frame(1,Frame::new(0.1,0.2,0.2,0.2)).unwrap();touching.set_node_frame(2,Frame::new(0.3,0.2,0.2,0.2)).unwrap();touching.set_connection_route(edge,Some(ElbowAxis::Horizontal)).unwrap();assert_eq!(touching.connector_paths()[0].len(),1);assert!(diagram_items(&touching,0.,0.,100.,50.).iter().all(|item|!matches!(item,Item::Line{..})));
+    }
+
+    #[test]
+    fn long_text_prints_over_the_empty_cells_beside_it() {
+        // F is on the second page and the last used column; G is empty.
+        let mut wb=Workbook::new("Run on");
+        for (c,t) in ["Region","Item","Sales","Cost","Profit","Formula witness"].into_iter().enumerate() {wb.model.set_user_input(0,1,c as i32+1,t).unwrap();wb.model.set_user_input(0,2,c as i32+1,"1").unwrap();}
+        wb.model.set_columns_width(0,1,1,300.).unwrap();
+        let name=wb.sheet_name(0).unwrap();wb.print.insert(name.clone(),pureoffice_sheet::PageSetup {grid:true,..Default::default()});
+        fn clip<'a>(items:&'a [Item],text:&str)->Option<(f32,f32,&'a Item)> {items.iter().find_map(|i|match i {
+            Item::Clip {x,w,items,..} if items.iter().any(|i|matches!(i,Item::Text {spans,..} if spans[0].text==text))=>Some((*x,*w,i)),
+            Item::Clip {items,..}|Item::Transform {items,..}=>clip(items,text),_=>None})}
+        let measured=|t:&str|pureoffice_core::pdf::text_width(&[pureoffice_core::pdf::Span {font:crate::sheet::text::font_family("").into(),..span(t.into(),crate::sheet::text::font_px(11),false,false,false,0)}]);
+        assert!(measured("Formula witness")+6.>90.,"too long for the default column");
+        let doc=sheet_doc(&wb);assert_eq!(doc.pages.len(),2);
+        let (x,w,_)=clip(&doc.pages[1].items,"Formula witness").unwrap();assert_eq!((x,w),(0.,180.),"over F1 and the empty G1");
+        assert_eq!(clip(&doc.pages[0].items,"Region").unwrap().1,300.);
+        for render in [pureoffice_core::pdf::render,pureoffice_core::pdf_portable::render] {let pdf=pureoffice_pdf::Pdf::open(render(&doc).unwrap()).unwrap();assert!(pdf.text(1).contains("Formula witness"),"{:?}",pdf.text(1));}
+        // Something in G1 stops it at the cell's edge again.
+        wb.model.set_user_input(0,1,7,"x").unwrap();
+        assert_eq!(clip(&sheet_doc(&wb).pages[1].items,"Formula witness").unwrap().1,90.);
+        // Cut by a page break, it goes on on the next page.
+        wb.model.set_user_input(0,1,7,"").unwrap();wb.insert_page_break(0,1,7);
+        let doc=sheet_doc(&wb);assert_eq!(doc.pages.len(),3);
+        assert_eq!(clip(&doc.pages[1].items,"Formula witness").map(|c|(c.0,c.1)),Some((0.,90.)));
+        assert_eq!(clip(&doc.pages[2].items,"Formula witness").map(|c|(c.0,c.1)),Some((90.,90.)));
     }
 
     #[test]

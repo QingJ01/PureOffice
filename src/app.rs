@@ -353,12 +353,12 @@ impl Workspace {
         let entries = store.list();
         let search = cx.new(|cx| {
             let mut f = TextField::new("搜索", cx);
-            f.placeholder_color = Theme::text_disabled();
+            f.placeholder_color = Theme::text_disabled;
             f
         });
         let settings_filter = cx.new(|cx| {
-            let mut f = TextField::new(crate::settings::tr("搜索快捷键", "Search shortcuts"), cx);
-            f.placeholder_color = Theme::text_disabled();
+            let mut f = TextField::new(("搜索快捷键", "Search shortcuts"), cx);
+            f.placeholder_color = Theme::text_disabled;
             f
         });
         let subs = vec![

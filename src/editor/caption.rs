@@ -61,7 +61,7 @@ impl Editor {
                 let mut f = TextField::new(if code { "请输入代码块名称" } else { "输入图片描述" }, cx);
                 // The caption: 13pt in the caption grey (its weight 300 needs
                 // a weight on TextField; the field draws regular).
-                f.color = Theme::caption();
+                f.color = Theme::caption;
                 f.size = 13.;
                 f.line_height = if code { 30. } else { 20. };
                 // Image descriptions are centred and wrap (pre-wrap).

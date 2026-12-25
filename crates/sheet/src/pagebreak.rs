@@ -61,8 +61,12 @@ impl Workbook {
     }
 
     /// The pages 分页预览 shows (the same pagination as printing).
-    pub fn page_preview(&self, sheet: u32) -> PagePreview {
+    pub fn page_preview(&self, sheet: u32) -> PagePreview { self.page_preview_to(sheet, 0) }
+
+    /// The same, with text running on as far as column `reach`.
+    pub fn page_preview_to(&self, sheet: u32, reach: i32) -> PagePreview {
         let (r, c) = self.printed_extent(sheet);
+        let c = c.max(reach);
         let layout = self.layout(sheet, r, c);
         let (rb, cb) = self.page_breaks(sheet);
         // A break is where one page goes on from another (not where an area starts).

@@ -156,7 +156,7 @@ pub struct SpellDialog {
 
 impl SpellDialog {
     fn new(link: Rc<dyn Link>, family: Family, n: usize, start: (usize, usize), window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let field = cx.new(|cx| TextField::new(tr("更改为", "Change to"), cx));
+        let field = cx.new(|cx| TextField::new(("更改为", "Change to"), cx));
         let subs = vec![cx.subscribe_in(&field, window, |d, _, ev, w, cx| match ev {
             TextFieldEvent::Submit => d.change(w, cx),
             TextFieldEvent::Cancel => d.close(w, cx),

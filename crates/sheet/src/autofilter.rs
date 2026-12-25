@@ -565,7 +565,7 @@ impl crate::Workbook {
         let Some(f) = self.filter_for(name).cloned() else { return Ok(()) };
         let out = self.filter_excluded(sheet);
         let folded = self.outline(sheet).folds(true);
-        for r in f.range.0 + 1..=f.range.2 { self.model.set_rows_hidden(sheet, r, r, out.contains(&r) || folded.iter().any(|g| g.contains(r)))?; }
+        for r in f.range.0 + 1..=f.range.2 { self.set_hidden(sheet, true, r, r, out.contains(&r) || folded.iter().any(|g| g.contains(r)))?; }
         Ok(())
     }
 
@@ -757,6 +757,44 @@ mod tests {
             assert!(xml.contains(&format!("<autoFilter ref=\"{}{}:{}{}\"", crate::column_name(want.1), want.0, crate::column_name(want.3), want.2)), "{xml}");
             assert!(!w.toggle_filter().unwrap());
         }
+    }
+
+    /// Filtering hides rows and leaves the selection alone; the active cell
+    /// steps off a row that goes.
+    #[test]
+    fn filtering_keeps_the_selection() {
+        let regions = || {
+            let mut w = Workbook::new("f");
+            let row = |a: &str, b: &str, c: &str| vec![a.to_string(), b.into(), c.into()];
+            w.fill(0, &[row("Region", "Item", "Sales"), row("North", "a", "1"), row("South", "b", "2"), row("East", "c", "3"), row("North", "d", "4"), row("South", "e", "5")]).unwrap();
+            w.select((1, 1), (6, 3));
+            assert!(w.toggle_filter().unwrap());
+            w
+        };
+        let active = |w: &Workbook| { let v = w.model.get_selected_view(); (v.row, v.column) };
+        let keep = || Some(HashSet::from(["North".to_string(), "East".to_string()]));
+        for (anchor, cursor, cell) in [((1, 1), (6, 3), (1, 1)), ((6, 3), (1, 1), (5, 3)), ((3, 2), (6, 3), (4, 2)), ((2, 1), (2, 3), (2, 1))] {
+            let mut w = regions();
+            w.select(anchor, cursor);
+            let was = w.selection();
+            w.filter_values(1, keep()).unwrap();
+            assert_eq!((1..=6).filter(|&r| w.is_hidden(0, true, r)).collect::<Vec<_>>(), [3, 6]);
+            assert_eq!((w.selection(), active(&w)), (was, cell), "{anchor:?}");
+            // The status bar adds up the rows that show.
+            if was == (1, 1, 6, 3) { let s = w.stats(); assert_eq!((s.count, s.numbers, s.sum), (12, 3, 8.)); }
+            w.filter_values(1, None).unwrap();
+            assert_eq!((w.selection(), active(&w)), (was, cell), "{anchor:?}");
+        }
+        // All of it hidden: one cell, on the next row that shows.
+        let mut w = regions();
+        w.select((3, 2), (3, 2));
+        w.filter_values(1, keep()).unwrap();
+        assert_eq!(w.selection(), (4, 2, 4, 2));
+        // 按所选单元格值筛选, from inside a selection.
+        let mut w = regions();
+        w.select((2, 1), (6, 3));
+        assert_eq!(w.filter_by_active().unwrap(), 3);
+        assert_eq!((w.selection(), active(&w)), ((2, 1, 6, 3), (2, 1)));
     }
 
     #[test]

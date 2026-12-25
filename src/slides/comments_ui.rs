@@ -62,7 +62,7 @@ impl SlidesView {
 
     fn ensure_comment_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ext.comments.field.is_none() {
-            let f = cx.new(|cx| TextField::new(tr("输入批注内容，按回车发布", "Type a comment, Enter to post"), cx));
+            let f = cx.new(|cx| TextField::new(("输入批注内容，按回车发布", "Type a comment, Enter to post"), cx));
             let sub = cx.subscribe_in(&f, window, |v, _, ev: &TextFieldEvent, window, cx| match ev {
                 TextFieldEvent::Submit => v.post_comment(window, cx),
                 TextFieldEvent::Cancel => { v.ext.comments.draft = None; window.focus(&v.focus); cx.notify(); }
@@ -72,7 +72,7 @@ impl SlidesView {
         }
         if self.ext.comments.author.is_none() {
             let name = self.comment_author(cx);
-            self.ext.comments.author = Some(cx.new(|cx| { let mut f = TextField::new(tr("作者", "Author"), cx); f.set_text(&name, cx); f }));
+            self.ext.comments.author = Some(cx.new(|cx| { let mut f = TextField::new(("作者", "Author"), cx); f.set_text(&name, cx); f }));
         }
     }
 

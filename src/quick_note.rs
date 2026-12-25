@@ -179,28 +179,46 @@ pub fn register(cx: &mut App) -> bool {
 
 /// Window sizes seen this session (quick note and main), saved on quit.
 #[derive(Clone, Copy, Default)]
-struct Sizes { quick: Option<[f32; 2]>, main: Option<[f32; 2]> }
+struct Sizes { quick: Option<[f32; 2]>, main: Option<[f32; 2]>, maximized: Option<bool> }
 impl Global for Sizes {}
 pub fn remember(window: &Window, quick: bool, cx: &mut App) {
-    if let WindowBounds::Windowed(bounds) = window.window_bounds() {
-        let s = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
-        let mut sizes = cx.try_global::<Sizes>().copied().unwrap_or_default();
-        if quick { sizes.quick = Some(s) } else { sizes.main = Some(s) }
-        cx.set_global(sizes);
+    // Windows parks a minimized window far off screen and calls it windowed.
+    if window.bounds().origin.x < px(-5000.) { return }
+    let mut sizes = cx.try_global::<Sizes>().copied().unwrap_or_default();
+    match window.window_bounds() {
+        WindowBounds::Windowed(bounds) => {
+            let s = Some([f32::from(bounds.size.width), f32::from(bounds.size.height)]);
+            if quick { sizes.quick = s } else { (sizes.main, sizes.maximized) = (s, Some(false)) }
+        }
+        WindowBounds::Maximized(_) if !quick => sizes.maximized = Some(true),
+        _ => return,
     }
+    cx.set_global(sizes);
 }
 pub fn persist(cx: &mut App) {
     let (Some(sizes), Some(store)) = (cx.try_global::<Sizes>().copied(), cx.try_global::<crate::shared_store::SharedStore>()) else { return };
     let mut settings = store.settings();
     if sizes.quick.is_some() { settings.quick_note_size = sizes.quick }
     if sizes.main.is_some() { settings.window_size = sizes.main }
+    if let Some(on) = sizes.maximized { settings.window_maximized = on }
     if let Err(e) = store.save_settings(&settings) { eprintln!("无法保存窗口尺寸：{e}"); }
 }
 
-/// The main window's size: last used, or 1280 × 800.
-pub fn main_window_size(cx: &App) -> gpui::Size<Pixels> {
-    let s = cx.global::<crate::shared_store::SharedStore>().settings().window_size.unwrap_or([1280., 800.]);
-    size(px(s[0].max(480.)), px(s[1].max(480.)))
+/// The main window opens as it was left, centred.
+pub fn main_window_bounds(cx: &App) -> WindowBounds {
+    let s = cx.global::<crate::shared_store::SharedStore>().settings();
+    let fill = cfg!(target_os = "windows") && !crate::devtools::scripted();
+    let (size, maximized) = opening(s.window_size, s.window_maximized, cx.primary_display().map(|d| d.bounds().size), fill);
+    let bounds = Bounds::centered(None, size, cx);
+    if maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }
+}
+/// The size, no larger than the screen, and whether to maximize. The first
+/// time 1280 × 800, or, with `fill` (Windows, where document windows start
+/// maximized), all of the screen, so the Ribbon shows every button.
+fn opening(left: Option<[f32; 2]>, maximized: bool, screen: Option<gpui::Size<Pixels>>, fill: bool) -> (gpui::Size<Pixels>, bool) {
+    let [mut w, mut h] = left.unwrap_or([1280., 800.]).map(px);
+    if let Some(s) = screen { (w, h) = (w.min(s.width - px(32.)), h.min(s.height - px(64.))); }
+    (size(w.max(px(480.)), h.max(px(480.))), maximized || fill && left.is_none())
 }
 
 #[cfg(target_os = "macos")]
@@ -223,4 +241,44 @@ pub fn set_hotkey(_: &str, _: &mut App) -> anyhow::Result<()> {
     let error = crate::settings::tr("当前系统暂不支持全局快捷键", "Global shortcuts are not supported on this platform yet");
     *HOTKEY_ERROR.lock().unwrap() = Some(error.into());
     Err(anyhow::anyhow!(error))
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::{main_window_bounds, opening, persist, Sizes};
+    use crate::shared_store::SharedStore;
+    use gpui::{px, size, TestAppContext, WindowBounds};
+
+    #[test]
+    fn the_main_window_opens_as_it_was_left() {
+        let screen = Some(size(px(1920.), px(1080.)));
+        let default = size(px(1280.), px(800.));
+        assert_eq!(opening(None, false, screen, false), (default, false));
+        assert_eq!(opening(None, false, screen, true), (default, true), "the first time on Windows");
+        assert_eq!(opening(Some([900., 700.]), false, screen, true), (size(px(900.), px(700.)), false), "made smaller since");
+        assert_eq!(opening(Some([900., 700.]), true, screen, false), (size(px(900.), px(700.)), true));
+        assert_eq!(opening(Some([2400., 1400.]), false, Some(size(px(1024.), px(768.))), false).0, size(px(992.), px(704.)), "a smaller screen since");
+        assert_eq!(opening(Some([10., 10.]), false, None, false).0, size(px(480.), px(480.)));
+    }
+
+    #[gpui::test]
+    fn the_office_window_remembers_its_size(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("pureoffice-window-size-{}", uuid::Uuid::new_v4()));
+        cx.update(|cx| cx.set_global(SharedStore::open_test_at(root.clone()).unwrap()));
+        let (_, cx) = cx.add_window_view(crate::office::OfficeWindow::new);
+        cx.simulate_resize(size(px(1111.), px(777.)));
+        cx.update(|_, cx| {
+            persist(cx);
+            // As the next launch finds it.
+            cx.set_global(SharedStore::open_test_at(root.clone()).unwrap());
+            let WindowBounds::Windowed(b) = main_window_bounds(cx) else { panic!("not maximized") };
+            assert_eq!(b.size, size(px(1111.), px(777.)));
+            cx.set_global(Sizes { maximized: Some(true), ..*cx.global::<Sizes>() });
+            persist(cx);
+            cx.set_global(SharedStore::open_test_at(root.clone()).unwrap());
+            let WindowBounds::Maximized(b) = main_window_bounds(cx) else { panic!("maximized") };
+            assert_eq!(b.size, size(px(1111.), px(777.)), "what it goes back to");
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

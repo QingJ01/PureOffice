@@ -287,8 +287,8 @@ pub(super) fn render_template(d: &Dialogs, t: &TemplateDialog, cx: &mut Context<
                 .gap(px(6.))
                 .cursor_pointer()
                 .child(template_thumb(tp, on, i))
-                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(crate::fluent::text()).child(tp.name.clone()))
-                .child(div().text_size(px(12.)).line_height(px(16.)).text_color(crate::fluent::text_secondary()).child(tp.desc.clone()))
+                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(crate::fluent::text()).child(crate::settings::label(tp.name.clone())))
+                .child(div().text_size(px(12.)).line_height(px(16.)).text_color(crate::fluent::text_secondary()).child(crate::settings::label(tp.desc.clone())))
                 .on_click(cx.listener(move |d, ev: &ClickEvent, window, cx| {
                     if let Some(Dialog::FromTemplate(t)) = d.active.as_mut() {
                         if t.selected == Some(i) || ev.click_count() >= 2 {

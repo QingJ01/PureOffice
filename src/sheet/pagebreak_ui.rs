@@ -64,9 +64,9 @@ impl SheetView {
     }
 
     /// The 分页预览 layer: gray outside the pages, boundaries, page numbers.
-    pub(super) fn page_overlay(&mut self, cols: &[(i32, f32, f32)], rows: &[(i32, f32, f32)], width: f32, height: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn page_overlay(&mut self, cols: &[(i32, f32, f32)], rows: &[(i32, f32, f32)], width: f32, height: f32, reach: i32, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if !self.page_break_preview() { return vec![] }
-        let preview = self.wb.page_preview(self.sheet());
+        let preview = self.wb.page_preview_to(self.sheet(), reach);
         let z = self.zoom;
         let Some(r1) = preview.pages.iter().map(|p| p.rows.0).min() else {
             return vec![div().absolute().inset_0().bg(fluent::text().opacity(0.08)).into_any_element()];

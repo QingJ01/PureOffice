@@ -809,7 +809,7 @@ impl OfficeWindow {
     /// A window with the start page and whatever `push_open` queued.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
-            let mut f = crate::input::TextField::new(crate::settings::tr("搜索命令", "Search commands"), cx);
+            let mut f = crate::input::TextField::new(("搜索命令", "Search commands"), cx);
             f.size = 12.;
             f.line_height = 18.;
             f
@@ -817,6 +817,8 @@ impl OfficeWindow {
         let search_sub = cx.subscribe_in(&search, window, |w: &mut Self, _, ev: &crate::input::TextFieldEvent, window, cx| w.on_search(*ev, window, cx));
         // The system switched between light and dark (or the app's own look changed).
         let appear_sub = cx.observe_window_appearance(window, |_, _, cx| if crate::settings::sync_dark(cx) { cx.defer(crate::settings::refresh_open); });
+        // The next launch opens it at this size.
+        cx.observe_window_bounds(window, |_, window, cx| crate::quick_note::remember(window, false, cx)).detach();
         let this_focus = cx.focus_handle();
         // A click on the chrome lands on the shell: the document gets the keyboard back.
         let shell_sub = cx.on_focus(&this_focus, window, |shell, window, cx| shell.restore_document_focus(None, false, window, cx));
@@ -1063,7 +1065,7 @@ impl OfficeWindow {
     fn open_protect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let password = Self::password_field(window, cx, crate::settings::tr("密码", "Password"));
         let confirm = cx.new(|cx| {
-            let mut f = crate::input::TextField::new(crate::settings::tr("再次输入密码", "Re-enter password"), cx);
+            let mut f = crate::input::TextField::new(("再次输入密码", "Re-enter password"), cx);
             f.mask = true;
             f
         });

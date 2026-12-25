@@ -527,8 +527,11 @@ impl Workbook {
         let (r1, c1, r2, c2) = self.selection();
         let (ur, uc) = self.used(sheet);
         let mut s = Stats::default();
-        for r in r1..=r2.min(ur) {
-            for c in c1..=c2.min(uc) {
+        // What a filter or 隐藏 leaves out isn't counted, as in Excel.
+        let gone: std::collections::HashSet<i32> = self.model.get_model().workbook.worksheet(sheet).map(|w| w.rows.iter().filter(|r| r.hidden).map(|r| r.r).collect()).unwrap_or_default();
+        let columns: Vec<i32> = (c1..=c2.min(uc)).filter(|&c| !self.is_hidden(sheet, false, c)).collect();
+        for r in (r1..=r2.min(ur)).filter(|r| !gone.contains(r)) {
+            for &c in &columns {
                 match self.model.get_model().get_cell_value_by_index(sheet, r, c) {
                     Ok(calc::cell::CellValue::Number(n)) => {
                         s.count += 1;
@@ -655,7 +658,7 @@ impl Workbook {
         let mut hidden = 0;
         for r in head + 1..=rows {
             if self.model.get_formatted_cell_value(sheet, r, c0)? != want {
-                self.model.set_rows_hidden(sheet, r, r, true)?;
+                self.set_hidden(sheet, true, r, r, true)?;
                 hidden += 1;
             }
         }

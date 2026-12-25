@@ -95,13 +95,13 @@ fn set_app_icon() {
     }
 }
 
-/// The main window, centred at the remembered size.
+/// The main window, as it was left.
 fn open_main_window(scripted: bool, cx: &mut App) {
     // Scripted dev runs must not steal keyboard focus from whatever the
     // user is typing into.
-    let bounds = Bounds::centered(None, quick_note::main_window_size(cx), cx);
+    let bounds = quick_note::main_window_bounds(cx);
     let options = || WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(bounds),
             window_background: crate::theme::window_background(),
             app_id: Some(crate::APP_ID.into()),
             window_decorations: if cfg!(target_os = "linux") { Some(WindowDecorations::Client) } else { None },
@@ -176,6 +176,7 @@ fn main() {
         settings::apply_appearance(&settings::prefs().appearance);
         settings::sync_dark(cx);
         themes::load(&settings::prefs().theme_id(), false, || cx.text_system().all_font_names());
+        if !cfg!(target_os = "macos") { fonts::init(cx.text_system().all_font_names()); }
         changelog::startup(existed);
         shortcuts::init(cx);
         match shared_store::SharedStore::open() {
@@ -187,7 +188,9 @@ fn main() {
         office::set_menus(cx);
         update::init(cx);
         open_main_window(scripted, cx);
+        cx.on_app_quit(|cx| { quick_note::persist(cx); async {} }).detach();
         cx.on_window_closed(move |cx| {
+            quick_note::persist(cx);
             if (!quick_enabled || !cfg!(target_os = "macos")) && cx.windows().is_empty() {
                 cx.quit();
             }

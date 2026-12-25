@@ -174,7 +174,7 @@ impl SheetView {
         let text = self.field.read(cx).text.clone();
         let editing = (self.mode != Mode::Ready && text.starts_with('=')).then_some(text);
         if editing.is_none() && !self.settle(cx) { return }
-        let search = cx.new(|cx| TextField::new(crate::settings::tr("搜索函数，如 SUM、查找", "Search, e.g. SUM or lookup"), cx));
+        let search = cx.new(|cx| TextField::new(("搜索函数，如 SUM、查找", "Search, e.g. SUM or lookup"), cx));
         self._subs.push(cx.subscribe_in(&search, window, |v, _, ev: &TextFieldEvent, w, cx| match ev {
             TextFieldEvent::Submit => v.apply_insert_function(w, cx),
             TextFieldEvent::Cancel => v.close_dlg(w, cx),

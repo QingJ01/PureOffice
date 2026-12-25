@@ -167,7 +167,7 @@ impl Workspace {
         self.row_menu = None;
         let search = cx.new(|cx| {
             let mut f = TextField::new("搜索目标位置", cx);
-            f.placeholder_color = Theme::text_placeholder();
+            f.placeholder_color = Theme::text_placeholder;
             f
         });
         let subs = vec![cx.subscribe_in(&search, window, |w, _, ev: &TextFieldEvent, window, cx| {

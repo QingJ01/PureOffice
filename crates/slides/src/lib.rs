@@ -15,6 +15,7 @@ pub mod odp;
 pub mod ppt;
 pub mod tables;
 mod inheritance;
+mod liststyle;
 pub mod smartart;
 mod template;
 mod smartart_ooxml;
@@ -179,6 +180,8 @@ pub struct TextBody {
     pub font: Hint<String>,
     /// 艺术字: `a:prstTxWarp@prst` (kept as read, drawn when known).
     pub warp: Option<String>,
+    /// The body's own `a:lstStyle`, written back with it.
+    pub list_style: Hint<liststyle::ListStyle>,
     /// 文字方向.
     pub vert: art::Vert,
     /// 艺术字 run effects (all runs share them).
@@ -1232,7 +1235,8 @@ impl Presentation {
             if matches!(child.local(), "nvGrpSpPr" | "grpSpPr" | "extLst") {
                 continue;
             }
-            let Some(shape) = read_shape(child, &src, &ctx) else { editable = false; continue };
+            let Some(mut shape) = read_shape(child, &src, &ctx) else { editable = false; continue };
+            if shape.ph.is_some() && let Some(t) = shape.text.as_mut() { t.record_list_style(); }
             fn unsupported(shape: &Shape) -> bool {
                 matches!(shape.kind, Kind::Chart | Kind::SmartArt | Kind::Other) || shape.diagram_parts.is_some() || shape.children.iter().any(unsupported)
             }
@@ -2268,7 +2272,7 @@ fn read_text(tb: &El, ctx: &Ctx, ph: Option<(&str, Option<u32>)>, style_color: O
     let warp = body.and_then(|b| b.el("prstTxWarp")).and_then(|w| w.attr("prst")).map(str::to_string);
     let vert = body.and_then(|b| b.attr("vert")).map(art::Vert::of).unwrap_or_default();
     let effects = tb.els("p").flat_map(|p| p.els("r")).find_map(|r| r.el("rPr")).and_then(|r| art::read(r, ctx.theme));
-    TextBody { paras, anchor, scale, color: style_color.or_else(|| ctx.theme.color("tx1")).unwrap_or(0), own_color: Hint(style_color.is_some()), font: Hint(font.clone()), warp, vert, art: effects }
+    TextBody { paras, anchor, scale, color: style_color.or_else(|| ctx.theme.color("tx1")).unwrap_or(0), own_color: Hint(style_color.is_some()), font: Hint(font.clone()), warp, list_style: Hint(liststyle::ListStyle::read(tb)), vert, art: effects }
 }
 
 /// `a:custGeom` → polyline points normalized to the shape's frame.
@@ -2649,7 +2653,7 @@ fn txbody_xml(t: &TextBody, tag: &str) -> String {
 
 fn txbody_xml_margins(t:&TextBody,tag:&str,margins:[i64;4],explicit:bool)->String {
     let anchor = match t.anchor { Anchor::Top => "t", Anchor::Middle => "ctr", Anchor::Bottom => "b" };
-    let insets=if !explicit&&margins==DEFAULT_TEXT_MARGINS{String::new()}else{format!(r#" lIns="{}" tIns="{}" rIns="{}" bIns="{}""#,margins[0],margins[1],margins[2],margins[3])};let vert=if t.vert==art::Vert::Horz {String::new()}else{format!(r#" vert="{}""#,t.vert.name())};let warp=t.warp.as_ref().map(|w|format!(r#"<a:prstTxWarp prst="{}"><a:avLst/></a:prstTxWarp>"#,esc(w))).unwrap_or_default();let mut s = format!(r#"<{tag}><a:bodyPr{vert} anchor="{anchor}"{insets}>{warp}<a:normAutofit/></a:bodyPr><a:lstStyle/>"#);
+    let insets=if !explicit&&margins==DEFAULT_TEXT_MARGINS{String::new()}else{format!(r#" lIns="{}" tIns="{}" rIns="{}" bIns="{}""#,margins[0],margins[1],margins[2],margins[3])};let vert=if t.vert==art::Vert::Horz {String::new()}else{format!(r#" vert="{}""#,t.vert.name())};let warp=t.warp.as_ref().map(|w|format!(r#"<a:prstTxWarp prst="{}"><a:avLst/></a:prstTxWarp>"#,esc(w))).unwrap_or_default();let mut s = format!(r#"<{tag}><a:bodyPr{vert} anchor="{anchor}"{insets}>{warp}<a:normAutofit/></a:bodyPr>{}"#, t.list_style_xml());
     for p in &t.paras {
         let algn = match p.align { Align::Left => "l", Align::Center => "ctr", Align::Right => "r", Align::Justify => "just" };
         let emu = |v: f32| (v * EMU_PER_PT as f32).round() as i64;

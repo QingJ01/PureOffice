@@ -279,6 +279,27 @@ mod tests {
         });
     }
 
+    /// The click that places a note opens its dialog: typing goes there, not to
+    /// the page that was clicked.
+    #[gpui::test]
+    fn a_placed_note_takes_the_typing(cx:&mut TestAppContext) {
+        cx.update(crate::input::bind_keys);
+        let (view,cx)=open(cx,file(&form_pdf()));
+        view.update(cx,|v,cx|v.set_tool(super::super::annotations::Tool::Note,cx));
+        cx.update(|window,app|window.draw(app).clear());
+        cx.simulate_click(gpui::point(px(500.),px(300.)),gpui::Modifiers::default());
+        cx.update(|window,app|window.draw(app).clear());
+        assert!(view.read_with(cx,|v,cx|v.dialogs.read(cx).active.is_some()),"the click opens the note");
+        cx.simulate_input("看这里");
+        cx.update(|window,app|window.draw(app).clear());
+        let ok=cx.debug_bounds("dlg-ok").unwrap();
+        cx.simulate_click(ok.center(),gpui::Modifiers::default());
+        view.read_with(cx,|v,cx|{
+            assert!(v.dialogs.read(cx).active.is_none());
+            assert!(v.annots.values().flatten().any(|a|a.kind==pureoffice_pdf::AnnoKind::Text("看这里".into())));
+        });
+    }
+
     #[gpui::test]
     fn tab_scrolls_the_next_form_field_into_view(cx:&mut TestAppContext) {
         let (view,cx)=open(cx,file(&form_pdf()));

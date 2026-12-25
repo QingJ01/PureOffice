@@ -498,7 +498,7 @@ impl Editor {
         if let Some(d) = &mut self.cd.dialog {
             d.by_date = by_date;
         }
-        let color = if by_date { theme::c(craft::N500) } else { Theme::text() };
+        let color: fn() -> Hsla = if by_date { || theme::c(craft::N500) } else { Theme::text };
         for f in self.cd.fields.clone() {
             f.update(cx, |f, cx| {
                 f.color = color;

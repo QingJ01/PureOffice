@@ -358,6 +358,9 @@ impl Dialogs {
         } else {
             window.focus(&self.focus);
         }
+        // Opened by a press on the page (placing a note, a double-clicked
+        // equation): the page under it would take the keyboard back.
+        window.prevent_default();
         cx.notify();
     }
 

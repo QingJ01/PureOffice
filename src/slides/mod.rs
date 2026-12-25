@@ -180,7 +180,7 @@ impl SlidesView {
             }
         })];
         let notes = cx.new(|cx| {
-            let mut f = TextField::new(crate::settings::tr("单击此处添加备注", "Click to add notes"), cx);
+            let mut f = TextField::new(("单击此处添加备注", "Click to add notes"), cx);
             f.multiline = true;
             f.wrap = true;
             f.size = 13.;

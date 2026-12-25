@@ -231,7 +231,7 @@ impl MdView {
     fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing_field().is_none() { self.editor.update(cx,|e,cx|e.open_find(replace,window,cx)); return; }
         if self.source_find.is_none() {
-            let query=cx.new(|cx|TextField::new(crate::settings::tr("查找内容","Find"),cx)); let value=cx.new(|cx|TextField::new(crate::settings::tr("替换为","Replace with"),cx));
+            let query=cx.new(|cx|TextField::new(("查找内容","Find"), cx)); let value=cx.new(|cx|TextField::new(("替换为","Replace with"), cx));
             self._subs.push(cx.subscribe_in(&query,window,|v,_,ev:&TextFieldEvent,w,cx| { if *ev==TextFieldEvent::Submit { v.find_source(false,w,cx); } }));
             self.source_find=Some((query,value));
         }

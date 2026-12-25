@@ -157,6 +157,9 @@ pub struct Settings {
     /// Main window size, remembered like the quick note window's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_size: Option<[f32; 2]>,
+    /// It was maximized; `window_size` is what it goes back to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub window_maximized: bool,
 }
 
 /// A document in the 回收站, as kept in `trash/index.json`.

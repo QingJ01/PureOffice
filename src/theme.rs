@@ -45,7 +45,23 @@ thread_local! {
     static ADAPTED: std::cell::RefCell<std::collections::HashMap<[u32; 4], Hsla>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-pub fn dark() -> bool { DARK.load(Ordering::Relaxed) && !FORCE_LIGHT.with(|f| f.get()) }
+pub fn dark() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DARK.with(|d| d.get()) { return on && !light_only() }
+    DARK.load(Ordering::Relaxed) && !light_only()
+}
+/// Inside [`light`].
+pub fn light_only() -> bool { FORCE_LIGHT.with(|f| f.get()) }
+#[cfg(test)]
+thread_local! { static TEST_DARK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+/// Run `f` in one look, on this thread only: tests alongside keep theirs.
+#[cfg(test)]
+pub(crate) fn looking<R>(dark: bool, f: impl FnOnce() -> R) -> R {
+    let was = TEST_DARK.with(|d| d.replace(Some(dark)));
+    let r = f();
+    TEST_DARK.with(|d| d.set(was));
+    r
+}
 /// Switch the look; true when it changed.
 pub fn set_dark(on: bool) -> bool { DARK.swap(on, Ordering::Relaxed) != on }
 /// Run `f` with the light colours (HTML export, printing, copy as rich text).
