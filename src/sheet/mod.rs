@@ -35,6 +35,7 @@ use protect_ui::Guard;
 pub(crate) mod print;
 pub(crate) mod borders;
 pub(crate) mod text;
+pub(crate) mod spill;
 use borders::{BorderRect, BorderSide};
 #[cfg(test)]
 use borders::cell_border_rect;
@@ -45,7 +46,7 @@ use crate::office::{DocCommand, DocOpen, DocView, DocViewEvent};
 use gpui::{prelude::FluentBuilder, *};
 use pureoffice_opc::{Family, FileKind};
 use pureoffice_sheet::{Clip, DataValidation, DvErrorStyle, Edges, Workbook, calc, column_name, history::WorkbookHistory, time_serial_input};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 const HEAD_H: f32 = 24.;
@@ -2068,6 +2069,62 @@ impl Render for SheetView {
         drawn.borrow_mut().clear();
         let spell_on = crate::spell::enabled();
         let editing_cell = (self.mode != Mode::Ready).then(|| self.cursor());
+        // 文字溢出: text running on over the empty cells beside it, in each
+        // pane by its own place on the sheet (not while its cell is edited).
+        let base = window.text_style();
+        let measure = |s: &calc::types::Style, bold: bool, t: &str| {
+            let mut spec = base.clone();
+            if s.font.b || bold { spec.font_weight = FontWeight::BOLD; }
+            if s.font.i { spec.font_style = FontStyle::Italic; }
+            spec.font_family = text::font_family(&s.font.name).into();
+            f32::from(window.text_system().shape_line(t.to_owned().into(), px(text::font_px(s.font.sz) * z), &[spec.to_run(t.len())], None).width)
+        };
+        let reach = if self.page_break_preview() { spill::reach(&self.wb, sheet, self.wb.printed_extent(sheet).1, &|s, b, t| measure(s, b, t) / z) } else { 0 };
+        let (left_pane, main_pane) = cols.split_at(split_ui::pane_len(&cols, panes.left, panes.fc));
+        let mut spills: Vec<(i32, f32, f32, f32, f32, spill::Spill)> = vec![];
+        let (mut spilled, mut crossed) = (HashSet::new(), HashSet::new());
+        for &(r, ry, rh) in &rows {
+            for pane in [left_pane, main_pane] {
+                let (Some(&(a, ax, _)), Some(&(b, bx, bw))) = (pane.first(), pane.last()) else { continue };
+                for s in spill::row_spills(&self.wb, sheet, r, &merges, (a, b), z, &column_width, &|c| spill::shown(&self.wb, sheet, r, c), &measure) {
+                    if editing_cell == Some((r, s.col)) { continue; }
+                    let at = |c: i32| if c >= a { ax + (a..c).map(column_width).sum::<f32>() } else { ax - (c..a).map(column_width).sum::<f32>() };
+                    spilled.insert((r, s.col));
+                    crossed.extend(pane.iter().filter(|c| s.crosses(c.0)).map(|c| (r, c.0)));
+                    let (x0, x1) = (at(s.first.max(a)), at(s.last.min(b) + 1).min(bx + bw));
+                    if x1 > x0 { spills.push((r, ry, rh, x0, x1 - x0, spill::Spill { x: at(s.col) + s.x - x0, ..s })); }
+                }
+            }
+        }
+        // A cell's font, size and color (its table style's where it keeps the automatic ones).
+        let dress = |mut el: Div, s: &calc::types::Style, paint: Option<&pureoffice_sheet::tables::TablePaint>| {
+            let f = &s.font;
+            if f.b {
+                el = el.font_weight(FontWeight::BOLD);
+            }
+            if f.i {
+                el = el.italic();
+            }
+            if f.u {
+                el = el.underline();
+            }
+            if f.strike {
+                el = el.line_through();
+            }
+            // A table's header / dark-row text color shows where the cell keeps the automatic font color.
+            if paint.is_some_and(|p| p.bold) { el = el.font_weight(FontWeight::BOLD); }
+            if let Some(col) = paint.and_then(|p| self.wb.table_text(p, &f.color)) {
+                el = el.text_color(rgb(col));
+            } else if f.color != calc::types::Color::None && let Some(col) = parse_color(&self.wb.model.resolve_color(&f.color)) {
+                el = el.text_color(col);
+            }
+            el = el.font_family(text::font_family(&f.name));
+            if f.sz > 0 && f.sz != 11 {
+                let sz = text::font_px(f.sz) * z;
+                el = el.text_size(px(sz)).line_height(px(sz + 4.));
+            }
+            el
+        };
         for &(r, ry, rh) in &rows {
             for &(c, cx_, cw) in &cols {
                 // Covered cells paint only the merge's perimeter edges.
@@ -2135,37 +2192,13 @@ impl Render for SheetView {
                 let ty = if text.is_empty() { None } else if formula.is_some() { Some(calc::types::CellType::Text) } else { self.wb.model.get_cell_type(sheet, r, c).ok() };
                 let mut el = div().absolute().left(px(cx_)).top(px(ry)).w(px(cw)).h(px(rh)).px(px(3. * z)).flex().items_end().pb(px(3. * z)).overflow_hidden().whitespace_nowrap().text_size(px(font)).line_height(px(font + 4.)).text_color(fluent::text());
                 if grid_lines {
-                    el = el.border_r_1().border_b_1().border_color(line);
+                    el = el.border_b_1().border_color(line).when(!crossed.contains(&(r, c)), |d| d.border_r_1());
                 }
                 if let Some(f) = fill {
                     el = el.bg(f);
                 }
                 if let Some(s) = &style {
-                    let f = &s.font;
-                    if f.b {
-                        el = el.font_weight(FontWeight::BOLD);
-                    }
-                    if f.i {
-                        el = el.italic();
-                    }
-                    if f.u {
-                        el = el.underline();
-                    }
-                    if f.strike {
-                        el = el.line_through();
-                    }
-                    // A table's header / dark-row text color shows where the cell keeps the automatic font color.
-                    if paint.as_ref().is_some_and(|p| p.bold) { el = el.font_weight(FontWeight::BOLD); }
-                    if let Some(col) = paint.as_ref().and_then(|p| self.wb.table_text(p, &f.color)) {
-                        el = el.text_color(rgb(col));
-                    } else if f.color != calc::types::Color::None && let Some(col) = parse_color(&self.wb.model.resolve_color(&f.color)) {
-                        el = el.text_color(col);
-                    }
-                    el = el.font_family(text::font_family(&f.name));
-                    if f.sz > 0 && f.sz != 11 {
-                        let sz = text::font_px(f.sz) * z;
-                        el = el.text_size(px(sz)).line_height(px(sz + 4.));
-                    }
+                    el = dress(el, s, paint.as_ref());
                     use calc::types::HorizontalAlignment as H;
                     let h = s.alignment.as_ref().map(|a| a.horizontal.clone()).unwrap_or(H::General);
                     el = match h {
@@ -2182,7 +2215,7 @@ impl Render for SheetView {
                     let col = parse_color(&self.wb.model.resolve_color(&ic.color)).unwrap_or_else(fluent::text);
                     el = el.child(div().flex_none().mr(px(1.)).text_color(col).child(cf_icon_glyph(&ic.icon))).child(div().flex_1());
                 }
-                if !text.is_empty() {
+                if !text.is_empty() && !spilled.contains(&(r, c)) {
                     // 拼写检查: constant text cells (not the one being edited).
                     let spell=spell_on&&formula.is_none()&&matches!(ty,Some(calc::types::CellType::Text))&&!(editing_cell==Some((r,c)))&&self.spell_cell(sheet,r,c);
                     let alignment=style.and_then(|s|s.alignment.as_ref());
@@ -2242,6 +2275,16 @@ impl Render for SheetView {
                     }
                 }
             }
+        }
+        for (r, ry, rh, x, w, s) in spills {
+            let Ok(style) = self.wb.model.get_extended_cell_style(sheet, r, s.col).map(|e| e.style) else { continue };
+            let paint = if has_tables { self.wb.table_paint(sheet, r, s.col) } else { None };
+            let (text, formula) = spill::shown(&self.wb, sheet, r, s.col);
+            let text = text::single_line(text);
+            let text = if spell_on && !formula && self.spell_cell(sheet, r, s.col) { spell_ui::cell_line(text, (r, s.col), 0, z, &drawn) } else { text.into_any_element() };
+            let el = div().absolute().left(px(x)).top(px(ry)).w(px(w)).h(px(rh)).flex().pb(px(3. * z)).overflow_hidden().whitespace_nowrap().text_size(px(font)).line_height(px(font + 4.)).text_color(fluent::text());
+            let el = align_cell_vertical(dress(el, &style, paint.as_ref()), style.alignment.as_ref(), z);
+            cells.push(el.debug_selector(move || format!("sheet-spill-{r}-{}", s.col)).child(div().flex_none().ml(px(s.x)).child(text)).into_any_element());
         }
         for m in &merges {
             let Some(&rect)=merge_rects.get(&(m.row,m.column)) else {continue};
@@ -2444,7 +2487,7 @@ impl Render for SheetView {
                     if let Ok(path)=path.build() {window.paint_path(path,note_color);}
                 }
             }).absolute().top_0().left_0().size_full())
-            .children(self.page_overlay(&cols,&rows,grid_w,grid_h.max(100.),cx))
+            .children(self.page_overlay(&cols,&rows,grid_w,grid_h.max(100.),reach,cx))
             .children(sel)
             .children(handle)
             .children(fill_prev)
