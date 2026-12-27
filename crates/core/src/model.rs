@@ -757,14 +757,19 @@ impl Table {
         })
     }
 
-    /// Every row is new, or every row is deleted: the table itself is, whatever its shape.
-    pub fn whole_revision(&self) -> Option<&Tracked> {
+    /// Every row is new, or every row is deleted, in one change or in several, whatever the table's shape.
+    pub fn all_rows_revised(&self) -> Option<&Tracked> {
         let first = self.row_revisions.first()?.as_ref()?;
         (self.row_revisions_aligned() && self.row_revisions.iter().all(|r| r.as_ref().is_some_and(|r| r.kind == first.kind))).then_some(first)
     }
 
+    /// The same by one author at one time: the table itself is new, or deleted.
+    pub fn whole_revision(&self) -> Option<&Tracked> {
+        self.all_rows_revised().filter(|first| self.row_revisions.iter().flatten().all(|r| (&r.author, &r.date) == (&first.author, &first.date)))
+    }
+
     pub fn row_revision_shape_valid(&self) -> bool {
-        if self.whole_revision().is_some() { return self.ncols() > 0 && !self.has_column_revisions() && self.rows.iter().all(|row| row.len() == self.ncols()); }
+        if self.all_rows_revised().is_some() { return self.ncols() > 0 && !self.has_column_revisions() && self.rows.iter().all(|row| row.len() == self.ncols()); }
         if !self.row_revisions_aligned() || self.rows.is_empty() || self.ncols() == 0
             || self.rows.iter().any(|row| row.len() != self.ncols() || row.iter().any(|cell| cell.colspan != 1 || cell.rowspan != 1))
             || self.row_revisions.iter().enumerate().any(|(row, marker)| row < self.header_rows && marker.is_some())

@@ -130,7 +130,7 @@ fn changes_in(blocks: &[Block], row: Option<&Tracked>, out: &mut Vec<Change>) {
             for (row_index, cells) in t.rows.iter().enumerate() {
                 let mark = t.row_revisions.get(row_index).and_then(Option::as_ref);
                 if let Some(revision) = mark.filter(|_| whole.is_none()).filter(own)
-                    && let Some(start) = cells.first().and_then(|cell| first_position(&cell.blocks))
+                    && let Some(start) = cells.iter().find_map(|cell| first_position(&cell.blocks))
                 {
                     let text = crate::localized_format!("第 {} 行", "Row {}", row_index + 1);
                     out.push(Change { start, end: start, kind: ReviewKind::TableRow, id: revision.id.clone(), author: revision.author.clone(), date: revision.date.clone(), label: if revision.kind == TrackKind::Ins { crate::settings::tr("插入表格行", "Table row insertion").into() } else { crate::settings::tr("删除表格行", "Table row deletion").into() }, text, new: false, part: Part::No, also: vec![] });

@@ -4010,7 +4010,7 @@ impl Imp<'_> {
         let look = tbl_pr.and_then(|p| p.el("w:tblStyle")).map(|s| s.val().to_string()).filter(|id| crate::table_style::table_style(id).is_some()).map(|style| {
             let l = tbl_pr.and_then(|p| p.el("w:tblLook"));
             let (first_row, last_row, first_col, banded_rows, banded_cols) = crate::table_style::parse_tbl_look(|n| l.and_then(|l| l.attr(n)).map(str::to_string));
-            if first_row && table.header_rows == 0 && table.rows.len() > 1 && (table.row_revisions[0].is_none() || table.whole_revision().is_some()) { table.header_rows = 1; }
+            if first_row && table.header_rows == 0 && table.rows.len() > 1 && (table.row_revisions[0].is_none() || table.all_rows_revised().is_some()) { table.header_rows = 1; }
             table.header_col = first_col;
             crate::model::TableLook { style, banded_rows, banded_cols, last_row }
         }).or_else(|| table_is_plain(t).then(|| crate::model::TableLook { style: crate::table_style::PLAIN.into(), ..Default::default() }));
@@ -4625,7 +4625,7 @@ fn list_block(imp: &mut Imp, p: &Para, prev: Option<&Block>) -> Block {
 fn new_end(b: &Block) -> bool {
     let new = |t: Option<&Tracked>| t.is_some_and(|t| t.kind == TrackKind::Ins);
     match &b.kind {
-        BlockKind::Table(t) => new(t.whole_revision()),
+        BlockKind::Table(t) => new(t.all_rows_revised()),
         _ => new(b.paragraph_mark.as_ref()) && b.children.iter().all(new_end),
     }
 }

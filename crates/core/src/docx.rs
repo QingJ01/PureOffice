@@ -934,7 +934,7 @@ impl DocxWriter<'_> {
         // number leaves it to the one that counts from it.
         let (mut old, mut left): (Option<u32>, Option<u32>) = (None, None);
         for (i, b) in bs.iter().enumerate() {
-            let new = match &b.kind { BlockKind::Table(t) => t.whole_revision(), _ => b.paragraph_mark.as_ref().filter(|mark| all_revised(b, mark)) }.is_some_and(|mark| mark.kind == TrackKind::Ins);
+            let new = match &b.kind { BlockKind::Table(t) => t.all_rows_revised(), _ => b.paragraph_mark.as_ref().filter(|mark| all_revised(b, mark)) }.is_some_and(|mark| mark.kind == TrackKind::Ins);
             if !matches!(b.kind, BlockKind::Ordered { .. }) { left = None; if !new { old = None; } }
             match &b.kind {
                 BlockKind::Ordered { seq: explicit } => {

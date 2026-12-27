@@ -38,6 +38,8 @@ pub enum TrackEditError {
     DeleteObject,
     /// What follows a paragraph has to be reviewed first.
     ReviewLater,
+    /// Some rows of a table can't be settled without the others.
+    ReviewTable,
 }
 
 impl TrackEditError {
@@ -58,6 +60,7 @@ impl TrackEditError {
             Self::PasteCells => ("修订模式下不能用粘贴的表格覆盖单元格；请关闭修订后粘贴", "Pasting cells over the cells of a table is not tracked; turn tracking off to paste them."),
             Self::PasteObject => ("修订模式下不能粘贴分节符、文本框、图表和附件；请关闭修订后粘贴", "Section breaks, text boxes, charts and attachments cannot be pasted as tracked changes; turn tracking off to paste them."),
             Self::DeleteObject => ("修订模式下不能删除分节符、目录、文本框、图表和附件；请避开它们选择，或关闭修订后删除", "Section breaks, tables of contents, text boxes, charts and attachments cannot be deleted as tracked changes; leave them out of the selection, or turn tracking off."),
+            Self::ReviewTable => ("这个表格的各行分几次修改，不能只处理其中几行；请选中整个表格后接受或拒绝，或者全部接受、全部拒绝", "The rows of this table were changed at different times and can't be reviewed separately. Select the whole table and accept or reject it, or use Accept All or Reject All."),
             Self::ReviewLater => ("这一段里或紧跟在后面的修订还没有处理，请先接受或拒绝它们", "A change in this paragraph, or right after it, is still pending; review that one first."),
             Self::InvalidPageSetup => ("纸张尺寸超出支持范围", "Paper dimensions are outside the supported range."),
         }
@@ -129,7 +132,8 @@ pub(super) fn first_block_id(blocks: &[Block]) -> Option<BlockId> {
 }
 
 pub(super) fn row_review_position(table: &Table, row: usize) -> Option<Pos> {
-    first_block_id(&table.rows.get(row)?.first()?.blocks).map(|id| Pos::new(id, 0))
+    // A cell merged into the row above has nothing in it.
+    table.rows.get(row)?.iter().find_map(|cell| first_block_id(&cell.blocks)).map(|id| Pos::new(id, 0))
 }
 
 fn collect_row_targets(blocks: &[Block], id: Option<&str>, position: Option<Pos>, out: &mut Vec<ReviewTarget>) {
@@ -150,6 +154,17 @@ fn collect_row_targets(blocks: &[Block], id: Option<&str>, position: Option<Pos>
             for cell in table.rows.iter().flatten() { collect_row_targets(&cell.blocks, id, position, out); }
         }
         collect_row_targets(&block.children, id, position, out);
+    }
+}
+
+/// Take the changes of `rows` off: true, and the row goes too.
+fn settle_rows(table: &mut Table, mut rows: Vec<(usize, bool)>) {
+    rows.sort_by_key(|(row, _)| std::cmp::Reverse(*row));
+    for (row, gone) in rows {
+        if !gone { super::revise::keep_row(table, row); continue }
+        table.rows.remove(row);
+        table.row_revisions.remove(row);
+        if row < table.header_rows { table.header_rows -= 1; }
     }
 }
 
@@ -2197,6 +2212,7 @@ impl Core {
         let mut pick = super::revise::Pick::default();
         super::revise::each_whole_table(&self.doc.blocks, &mut |b, _, _| { pick.tables.insert(b.id); });
         structural.retain(|target| target.kind != ReviewKind::TableRow || self.whole_tables(&target.id, Some(target.position)).is_empty());
+        pick.tables.extend(self.take_tables(&mut structural));
         structural.sort_by_key(|target| target.kind != ReviewKind::ParagraphFormat);
         for target in structural { if self.review_target(&target, accept) { n += 1; } }
         self.doc.for_each_block(|b| if b.paragraph_mark.is_some() { pick.ends.insert(b.id); });
@@ -2298,7 +2314,7 @@ impl Core {
         if kind == ReviewKind::TableColumn { return self.review_columns(id, accept); }
         if id.is_empty() { return false; }
         if let Some(done) = self.review_blocks(kind, id, None, accept) { return done; }
-        if kind == ReviewKind::TableRow && self.table_row_review_locations(id, accept, None).is_none() { return false; }
+        if kind == ReviewKind::TableRow && self.table_row_review_locations(id, accept, None).is_none() { return self.refuse_rows(id, None); }
         if kind == ReviewKind::TableRow { self.checkpoint_table_rows(); } else { self.checkpoint(EditKind::Other); }
         self.break_coalescing();
         self.review_by_id_inner(kind, id, accept)
@@ -2307,7 +2323,7 @@ impl Core {
     pub fn review_target(&mut self, target: &ReviewTarget, accept: bool) -> bool {
         if !target.id.is_empty() { return self.review_by_id(target.kind, &target.id, accept); }
         if let Some(done) = self.review_blocks(target.kind, "", Some(target.position), accept) { return done; }
-        if target.kind == ReviewKind::TableRow && self.table_row_review_locations("", accept, Some(target.position)).is_none() { return false; }
+        if target.kind == ReviewKind::TableRow && self.table_row_review_locations("", accept, Some(target.position)).is_none() { return self.refuse_rows("", Some(target.position)); }
         let batch = self.batch_active;
         if target.kind == ReviewKind::TableRow { self.checkpoint_table_rows(); } else { self.checkpoint(EditKind::Other); }
         self.break_coalescing();
@@ -2429,13 +2445,34 @@ impl Core {
         changed
     }
 
+    /// Say why rows that are there can't be settled.
+    fn refuse_rows(&mut self, id: &str, position: Option<Pos>) -> bool {
+        let mut rows = Vec::new();
+        collect_row_locations(&self.doc.blocks, id, position, &mut rows);
+        if !rows.is_empty() { self.reject_track_edit(TrackEditError::ReviewTable); }
+        false
+    }
+
     fn table_row_review_locations(&self, id: &str, accept: bool, position: Option<Pos>) -> Option<Vec<(BlockId, usize, Tracked)>> {
         let mut locations = Vec::new();
         collect_row_locations(&self.doc.blocks, id, position, &mut locations);
         if locations.is_empty() { return None; }
         let mut removals: HashMap<BlockId, usize> = HashMap::default();
+        let mut seen = HashSet::default();
         for (table_id, row, revision) in &locations {
             let table = self.table(*table_id)?;
+            // Of a table that is all new, or all deleted: what is left has to be a table that can be kept.
+            if table.all_rows_revised().is_some() {
+                if seen.insert(*table_id) {
+                    let mut left = table.clone();
+                    let rows: Vec<_> = locations.iter().filter(|(id, ..)| id == table_id).map(|(_, row, mark)| (*row, (mark.kind == TrackKind::Del) == accept)).collect();
+                    if rows.iter().any(|(_, gone)| *gone) && table.cells().any(|(_, _, cell)| cell.rowspan != 1) { return None; }
+                    settle_rows(&mut left, rows);
+                    let top = self.path(*table_id).is_some_and(|path| path.len() == 1);
+                    if left.rows.is_empty() || left.has_row_revisions() && left.all_rows_revised().is_none() && !(top && left.row_revision_shape_valid()) { return None; }
+                }
+                continue;
+            }
             if !rectangular_unmerged_table(table) || !table.row_revision_shape_valid() || *row < table.header_rows || self.path(*table_id).is_none_or(|path| path.len() != 1) { return None; }
             if (revision.kind == TrackKind::Del && accept) || (revision.kind == TrackKind::Ins && !accept) {
                 *removals.entry(*table_id).or_default() += 1;
@@ -2457,21 +2494,12 @@ impl Core {
         grouped.sort_by_key(|(table, _)| std::cmp::Reverse(self.path(*table).map_or(0, |path| path.len())));
         let mut removed_tables = HashSet::default();
         let mut first_removed = HashMap::default();
-        for (table_id, mut rows) in grouped {
-            rows.sort_by_key(|(row, _)| std::cmp::Reverse(*row));
+        for (table_id, rows) in grouped {
             let Some(block) = self.block_mut(table_id) else { return false };
             let BlockKind::Table(table) = &mut block.kind else { return false };
-            for (row, revision) in rows {
-                let remove = (revision.kind == TrackKind::Del && accept) || (revision.kind == TrackKind::Ins && !accept);
-                if remove {
-                    table.rows.remove(row);
-                    table.row_revisions.remove(row);
-                    removed_tables.insert(table_id);
-                    first_removed.entry(table_id).and_modify(|first: &mut usize| *first = (*first).min(row)).or_insert(row);
-                } else {
-                    super::revise::keep_row(table, row);
-                }
-            }
+            let rows: Vec<_> = rows.into_iter().map(|(row, revision)| (row, (revision.kind == TrackKind::Del) == accept)).collect();
+            if let Some(first) = rows.iter().filter(|(_, gone)| *gone).map(|(row, _)| *row).min() { removed_tables.insert(table_id); first_removed.insert(table_id, first); }
+            settle_rows(table, rows);
         }
         if let Some(table_id) = selection_table.filter(|table| removed_tables.contains(table)) {
             self.cell_sel = None;
@@ -2600,6 +2628,7 @@ impl Core {
             pick.tables.extend(whole);
             keep
         });
+        pick.tables.extend(self.take_tables(&mut structural));
         structural.sort_by_key(|target| target.kind != ReviewKind::ParagraphFormat);
         for target in structural { if self.review_target(&target, accept) { n += 1; } }
         let sel = if saved == (Selection { anchor: from, head: to }) { self.sel } else { saved };

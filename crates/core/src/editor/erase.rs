@@ -136,7 +136,7 @@ impl Core {
     pub(super) fn tracked_boundary(&mut self, id: BlockId, forward: bool) {
         let units = self.units();
         let Some(i) = units.iter().position(|u| u.id == id) else { return };
-        let gone = |b: &Block| match &b.kind { BlockKind::Table(t) => t.whole_revision(), _ => b.paragraph_mark.as_ref() }.is_some_and(|t| t.kind == TrackKind::Del);
+        let gone = |b: &Block| match &b.kind { BlockKind::Table(t) => t.all_rows_revised(), _ => b.paragraph_mark.as_ref() }.is_some_and(|t| t.kind == TrackKind::Del);
         let over = |u: &&Unit| {
             let table = if u.scope == units[i].scope { None } else { self.enclosing_table_in(u.id, units[i].scope) };
             !u.text && self.block(u.id).is_some_and(gone) || table.and_then(|t| self.block(t)).is_some_and(gone)
@@ -195,7 +195,7 @@ impl Core {
                 match piece {
                     Piece::Other { id, gone } => {
                         if !gone { stays = Some(None); }
-                        let new = |b: &Block| match &b.kind { BlockKind::Table(t) => t.whole_revision().is_some_and(own), _ => b.paragraph_mark.as_ref().is_some_and(own) };
+                        let new = |b: &Block| match &b.kind { BlockKind::Table(t) => t.all_rows_revised().is_some_and(own), _ => b.paragraph_mark.as_ref().is_some_and(own) };
                         if !gone || !blocks.get(id).is_some_and(new) { next = Some(false); }
                     }
                     Piece::Text { id, taken, past } => {
@@ -270,9 +270,9 @@ fn erase_in(list: &mut Vec<Block>, plan: &Plan, mark: &Tracked, own: &impl Fn(&T
         let b = &mut list[i];
         if plan.whole.contains(&b.id) {
             let new = match &b.kind {
-                BlockKind::Table(t) => match t.whole_revision() {
+                BlockKind::Table(t) => match t.all_rows_revised() {
                     None if t.has_pending_revisions() => return Err(TrackEditError::PendingRowRevisions),
-                    Some(_) if t.row_revisions.iter().flatten().any(|m| own(m) != t.whole_revision().is_some_and(own)) => return Err(TrackEditError::DifferentAuthorInsertion),
+                    Some(_) if t.row_revisions.iter().flatten().any(|m| own(m) != t.all_rows_revised().is_some_and(own)) => return Err(TrackEditError::DifferentAuthorInsertion),
                     mark => mark,
                 },
                 _ => b.paragraph_mark.as_ref(),

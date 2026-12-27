@@ -26,6 +26,8 @@ pub struct MdView {
     pub note: Option<SharedString>,
     source_path: Option<PathBuf>,
     original: Option<(Vec<u8>, String)>,
+    /// Counts the times `original` was taken from the source.
+    originals: u64,
     source: Option<Entity<TextField>>,
     raw_edit: Option<(crate::model::BlockId,Entity<TextField>,bool)>,
     source_last: String,
@@ -78,7 +80,7 @@ impl MdView {
             _ => {}
         })];
         let source_path=path.clone();
-        MdView { editor, path, title, dirty: false, saver:Saver::default(), ribbon: Default::default(), note: None, source_path, original: None, source: None, raw_edit:None, source_last:String::new(), source_undo:vec![], source_redo:vec![], words:Default::default(), source_find:None, _subs: subs }
+        MdView { editor, path, title, dirty: false, saver:Saver::default(), ribbon: Default::default(), note: None, source_path, original: None, originals: 0, source: None, raw_edit:None, source_last:String::new(), source_undo:vec![], source_redo:vec![], words:Default::default(), source_find:None, _subs: subs }
     }
 
     fn fingerprint(&self, cx: &App) -> String {
@@ -212,6 +214,7 @@ impl MdView {
             // As a new revision of the same editor: it lays its rows out again only for a new one.
             self.editor.update(cx,|e,cx| { e.receive_document(&crate::editor::core::Core::new(Document { blocks,..Default::default() }),cx); if let Some(b)=e.core.doc.blocks.first() { e.core.sel=crate::editor::core::Selection::caret(crate::editor::core::Pos::new(b.id,0)); } });
             self.original=Some((text.into_bytes(),self.fingerprint(cx)));
+            self.originals+=1;
             self.note=Some("普通块可直接编辑；复杂语法保留为源码块，双击编辑 / Complex syntax is preserved in editable source blocks".into());
         } else { let text=String::from_utf8(self.bytes(cx)).unwrap_or_default(); self.open_source(&text,window,cx); }
         window.focus(&self.focus_handle(cx)); cx.notify();
@@ -244,8 +247,9 @@ impl Focusable for MdView {
 impl EventEmitter<DocViewEvent> for MdView {}
 
 impl crate::compatibility::CompatibleSave for MdView {
-    /// The new [`MdView::original`]; `None` from source mode, which has its own text.
-    type Extra=Option<(Vec<u8>,String)>;
+    /// The new [`MdView::original`], unless the source gave a newer one since: [`MdView::originals`]
+    /// is what it was then. `None` from source mode, which has its own text.
+    type Extra=Option<(Vec<u8>,String,u64)>;
     fn saver_mut(&mut self) -> &mut Saver {&mut self.saver}
     fn edited(&mut self) -> &mut bool {&mut self.dirty}
 
@@ -255,6 +259,7 @@ impl crate::compatibility::CompatibleSave for MdView {
         let doc=self.editor.read(cx).core.doc.clone();
         let source=self.source.as_ref().map(|s|s.read(cx).text.clone());
         let original=self.original.clone().filter(|_|self.path.as_deref()==Some(path));
+        let originals=self.originals;
         let dir=path.parent().map(|p|p.to_path_buf()).unwrap_or_default();
         Some(Job {kind:FileKind::Markdown,protection:None,build:Box::new(move|| {
             if let Some(text)=source {return Ok((text.into_bytes(),None));}
@@ -268,7 +273,7 @@ impl crate::compatibility::CompatibleSave for MdView {
                     ex.text.into_bytes()
                 }
             };
-            Ok((bytes.clone(),Some((bytes,fingerprint))))
+            Ok((bytes.clone(),Some((bytes,fingerprint,originals))))
         })})
     }
 
@@ -276,7 +281,7 @@ impl crate::compatibility::CompatibleSave for MdView {
         self.title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.source_path = Some(path.clone());
         self.path = Some(path);
-        if original.is_some() { self.original = original; }
+        if let Some((bytes, fingerprint, at)) = original && at == self.originals { self.original = Some((bytes, fingerprint)); }
     }
 
     fn save_failed(&mut self, e: &str, _cx: &mut Context<Self>) {
@@ -633,6 +638,37 @@ mod tests {
     /// The recovery copy holds what is on screen when it is taken: the open
     /// source, the block whose source is being edited, or the file as read
     /// while the document still says the same.
+    /// The source changed while the file was written: the next save writes what it says now.
+    #[gpui::test]
+    fn a_save_keeps_the_source_changed_meanwhile(cx:&mut gpui::TestAppContext) {
+        use crate::office::{DocOpen,DocView};
+        let path=std::env::temp_dir().join(format!("pureoffice-md-save-{}.md",uuid::Uuid::new_v4()));
+        std::fs::write(&path,"a _word_\n").unwrap();
+        let (view,cx)=cx.add_window_view(|window,cx|super::MdView::open(&DocOpen::File(path.clone()),window,cx));
+        let read=||std::fs::read_to_string(&path).unwrap();
+        for (old,new) in [("_word_","*word*"),("*word*","_word_")] {
+            view.update_in(cx,|v,window,cx| {
+                v.switch_for_test(window,cx);
+                v.save(false,window,cx);
+                v.switch_for_test(window,cx);
+                v.source.clone().unwrap().update(cx,|f,cx| { let text=f.text.replace(old,new); f.set_text(&text,cx); cx.emit(crate::input::TextFieldEvent::Changed); });
+            });
+            view.update_in(cx,|v,window,cx|v.switch_for_test(window,cx));
+            cx.run_until_parked();
+            assert_eq!(read(),format!("a {old}\n"));
+            view.read_with(cx,|v,cx|assert!(v.dirty(cx)));
+            view.update_in(cx,|v,window,cx|v.save(false,window,cx));
+            cx.run_until_parked();
+            assert_eq!(read(),format!("a {new}\n"));
+            // Nothing newer: the text written is kept as it is.
+            view.update_in(cx,|v,window,cx|v.save(false,window,cx));
+            cx.run_until_parked();
+            assert_eq!(read(),format!("a {new}\n"));
+            view.update_in(cx,|v,window,cx|v.switch_for_test(window,cx));
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[gpui::test]
     fn recovery_copies_hold_the_page_the_source_and_the_open_block(cx:&mut gpui::TestAppContext) {
         use crate::office::{DocOpen,DocView};

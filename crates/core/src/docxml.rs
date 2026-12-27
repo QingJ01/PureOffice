@@ -202,7 +202,7 @@ pub fn parse(xml: &str) -> Result<Document> {
     fn validate_row_context(blocks: &[Block], top: bool) -> Result<()> {
         for block in blocks {
             if let BlockKind::Table(table) = &block.kind {
-                if table.has_row_revisions() && !top && table.whole_revision().is_none() { anyhow::bail!("table row revisions require a top-level table"); }
+                if table.has_row_revisions() && !top && table.all_rows_revised().is_none() { anyhow::bail!("table row revisions require a top-level table"); }
                 for cell in table.rows.iter().flatten() { validate_row_context(&cell.blocks, false)?; }
             }
             validate_row_context(&block.children, false)?;

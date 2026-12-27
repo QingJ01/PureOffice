@@ -124,7 +124,7 @@ fn settle_in(list: &mut Vec<Block>, pick: &Pick, accept: bool, moved: &mut Vec<(
         let b = &mut list[i];
         let whole = pick.tables.contains(&b.id);
         if let BlockKind::Table(t) = &mut b.kind {
-            let mark = t.whole_revision().filter(|_| whole).cloned();
+            let mark = t.all_rows_revised().filter(|_| whole).cloned();
             if mark.as_ref().is_some_and(gone) { list.remove(i); continue }
             for cell in t.rows.iter_mut().flatten().filter(|c| c.blocks.iter().any(|b| pick.hits(b))) { settle(&mut cell.blocks, pick, accept, moved)?; }
             // What is in the cells came, or stays, with the table.
@@ -268,7 +268,7 @@ fn past(was: &mut HashMap<BlockId, Count>, x: BlockId, end: BlockId) {
 /// All of `b` goes away in a review that has not taken it yet.
 fn pending(b: &Block, gone: &impl Fn(&Tracked) -> bool) -> bool {
     match &b.kind {
-        BlockKind::Table(t) => t.whole_revision().is_some_and(gone),
+        BlockKind::Table(t) => t.all_rows_revised().is_some_and(gone),
         k if k.is_container() => !b.children.is_empty() && b.children.iter().all(|c| pending(c, gone)),
         k if k.has_text() => b.paragraph_mark.as_ref().is_some_and(gone) && b.text.runs.iter().all(|r| r.marks.tracked.as_ref().is_some_and(gone)),
         _ => b.paragraph_mark.as_ref().is_some_and(gone),
@@ -347,6 +347,21 @@ impl Core {
         each_whole_table(&self.doc.blocks, &mut |b, t, _| {
             if t.row_revisions.iter().enumerate().any(|(r, m)| m.as_ref().is_some_and(|m| m.id == id) && at.is_none_or(|at| row_review_position(t, r) == Some(at))) { out.insert(b.id); }
         });
+        out
+    }
+
+    /// Tables whose rows are all new, or all deleted, in several changes, and all in `targets`: they
+    /// are settled as a whole, and their rows are no longer in `targets`.
+    pub(super) fn take_tables(&self, targets: &mut Vec<ReviewTarget>) -> HashSet<BlockId> {
+        let (mut out, mut rows) = (HashSet::default(), HashSet::default());
+        let listed: HashSet<_> = targets.iter().filter(|t| t.kind == ReviewKind::TableRow).map(|t| (t.position.block, t.id.clone())).collect();
+        if listed.is_empty() { return out }
+        self.doc.for_each_block(|b| if let BlockKind::Table(t) = &b.kind && t.all_rows_revised().is_some() && t.whole_revision().is_none() {
+            // (A row with nothing of its own goes with the others.)
+            let all: Vec<_> = t.row_revisions.iter().enumerate().filter_map(|(r, m)| Some((row_review_position(t, r)?.block, m.as_ref()?.id.clone()))).collect();
+            if !all.is_empty() && all.iter().all(|row| listed.contains(row)) { out.insert(b.id); rows.extend(all); }
+        });
+        targets.retain(|t| t.kind != ReviewKind::TableRow || !rows.contains(&(t.position.block, t.id.clone())));
         out
     }
 
@@ -1004,5 +1019,62 @@ pub(super) mod tests {
             }
         } }
         assert!(n > 90, "{n}");
+    }
+
+    /// A table all new, or all deleted, in several changes: each is reviewed by itself, or, where
+    /// what is left could not be kept, none of them until all are.
+    #[test]
+    fn rows_of_several_changes_are_reviewed_apart() {
+        let by = |kind, id: &str, author: &str, date: &str| Some(Tracked { kind, id: id.into(), author: author.into(), date: format!("2026-02-03T04:0{date}:00Z") });
+        let plain = "<table><tr><td><p>a</p></td><td><p>b</p></td></tr><tr><td><p>c</p></td><td><p>d</p></td></tr><tr><td><p>e</p></td><td><p>f</p></td></tr></table>";
+        let header = plain.replacen("<table><tr><td><p>a</p></td><td><p>b</p></td></tr>", "<table><thead><tr><th><p>a</p></th><th><p>b</p></th></tr></thead>", 1);
+        let merged = "<table><tr><td rowspan=\"2\"><p>a</p></td><td><p>b</p></td></tr><tr><td><p>d</p></td></tr><tr><td><p>e</p></td><td><p>f</p></td></tr></table>";
+        let letters = |c: &Core| c.units().iter().filter(|u| u.text && u.id != TITLE).map(|u| c.text_of(u.id).unwrap().text.clone()).collect::<String>();
+        for (shape, x) in [("plain", format!("<p>x</p>{plain}")), ("header", format!("<p>x</p>{header}")), ("merged", format!("<p>x</p>{merged}")), ("nested", format!("<p>x</p><table><tr><td>{plain}</td></tr></table>"))] {
+            for kind in [TrackKind::Ins, TrackKind::Del] { for (author, date) in [("Grace", "6"), ("Ada", "7")] { for ids in [["1", "2", "2"], ["", "", ""]] {
+                let mut c = doc(&x);
+                let mut table = None;
+                c.doc.for_each_block(|b| if let BlockKind::Table(t) = &b.kind && t.rows.len() == 3 { table = Some(b.id); });
+                let table = table.unwrap();
+                c.table_mut(table).unwrap().row_revisions = vec![by(kind, ids[0], "Ada", "6"), by(kind, ids[1], author, date), by(kind, ids[2], author, date)];
+                let all = letters(&c);
+                let what = format!("{shape} {kind:?} {author} {ids:?}");
+                // Rows with one id are one stop.
+                assert_eq!(stops(&c).len(), if ids[0].is_empty() { 3 } else { 2 }, "{what}");
+                // A file keeps whose each row is.
+                let back = reopened(&c, &what);
+                let mut marks = vec![];
+                back.doc.for_each_block(|b| if let BlockKind::Table(t) = &b.kind && t.rows.len() == 3 { marks = t.row_revisions.iter().flatten().map(|m| (m.kind, m.author.clone(), m.date.clone())).collect(); });
+                assert_eq!(marks, c.table(table).unwrap().row_revisions.iter().flatten().map(|m| (m.kind, m.author.clone(), m.date.clone())).collect::<Vec<_>>(), "{what}");
+                // The first change taken by itself: the other one stays as it is.
+                for accept in [true, false] {
+                    let mut one = Core::new(c.doc.clone());
+                    let first = stops(&one)[0].clone();
+                    let gone = (kind == TrackKind::Del) == accept;
+                    if one.review_target(&first, accept) {
+                        assert!(shape != "merged" || !gone, "{what}");
+                        let t = one.table(table).unwrap();
+                        assert_eq!((t.rows.len(), t.row_revisions.iter().flatten().count()), (if gone { 2 } else { 3 }, 2), "{what} {accept}");
+                        assert_eq!(t.row_revisions[t.rows.len() - 1], by(kind, ids[2], author, date));
+                        assert_eq!(letters(&one), if gone { all.replacen("ab", "", 1) } else { all.clone() }, "{what} {accept}");
+                        assert_eq!(crate::docxml::parse(&serialize(&one.doc)).unwrap().blocks.len(), one.doc.blocks.len(), "{what} {accept}");
+                        if shape != "nested" { reopened(&one, &what); }
+                        assert!(one.undo() && one.doc.blocks == c.doc.blocks, "{what} {accept}");
+                    } else {
+                        assert!(matches!(one.take_track_error(), Some(TrackEditError::ReviewTable)) && one.doc.blocks == c.doc.blocks, "{what} {accept}");
+                        assert!(shape == "merged" || shape == "nested" && !gone, "{what} {accept}");
+                    }
+                    // All of them, however that is asked for.
+                    for selected in [false, true] {
+                        let mut every = Core::new(c.doc.clone());
+                        let us: Vec<_> = every.units().iter().filter(|u| u.text && u.id != TITLE).map(|u| u.id).collect();
+                        let (from, to) = (Pos::new(us[0], 0), Pos::new(*us.last().unwrap(), 1));
+                        assert!(if selected { every.review_range(from, to, accept) } else { every.review_all(accept) } > 0, "{what}");
+                        assert!(!every.has_tracked(), "{what} {accept} {selected}");
+                        assert_eq!(letters(&every), if gone { "x".to_string() } else { all.clone() }, "{what} {accept} {selected}");
+                    }
+                }
+            } } }
+        }
     }
 }
